@@ -1,0 +1,8 @@
+pub fn checked_add(_ a: u32, _ b: u32) -> u32 {
+    a + b
+}
+
+#[arithmetic(unchecked)]
+pub fn wide(_ a: u64) -> u64 {
+    a + 1
+}

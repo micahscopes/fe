@@ -1,0 +1,58 @@
+// Signed addition of two ten-digit radix-8192 numbers (digits least significant first).
+// Same signs add the magnitudes and wrap modulo 8192^10. Opposite signs subtract the
+// smaller magnitude from the larger and keep the larger one's sign (the left sign on ties).
+
+struct Fixed10 {
+    sign: u32,
+    digits: [u32; 10],
+}
+
+#[arithmetic(unchecked)]
+fn magnitude_less(_ a: Fixed10, _ b: Fixed10) -> bool {
+    let mut i: usize = 10
+    while i > 0 {
+        i = i - 1
+        if a.digits[i] != b.digits[i] {
+            return a.digits[i] < b.digits[i]
+        }
+    }
+    false
+}
+
+#[arithmetic(unchecked)]
+fn add_magnitudes(_ res: mut Fixed10, _ a: Fixed10, _ b: Fixed10) {
+    let mut carry: u32 = 0
+    let mut i: usize = 0
+    while i < 10 {
+        let sum: u32 = a.digits[i] + b.digits[i] + carry
+        res.digits[i] = sum & 8191
+        carry = sum >> 13
+        i = i + 1
+    }
+}
+
+#[arithmetic(unchecked)]
+fn subtract_magnitudes(_ res: mut Fixed10, _ larger: Fixed10, _ smaller: Fixed10) {
+    let mut borrow: u32 = 0
+    let mut i: usize = 0
+    while i < 10 {
+        let biased: u32 = 8192 + larger.digits[i] - smaller.digits[i] - borrow
+        res.digits[i] = biased & 8191
+        borrow = 1 - (biased >> 13)
+        i = i + 1
+    }
+}
+
+#[arithmetic(unchecked)]
+pub fn fixed_add(a: Fixed10, b: Fixed10) -> Fixed10 {
+    let mut r: Fixed10 = Fixed10 { sign: a.sign, digits: [0; 10] }
+    if a.sign == b.sign {
+        add_magnitudes(mut r, a, b)
+    } else if magnitude_less(a, b) {
+        r.sign = b.sign
+        subtract_magnitudes(mut r, b, a)
+    } else {
+        subtract_magnitudes(mut r, a, b)
+    }
+    r
+}

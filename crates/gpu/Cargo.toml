@@ -10,15 +10,12 @@ publish = false
 doctest = false
 
 [dependencies]
+common.workspace = true
 hir.workspace = true
-cranelift-entity.workspace = true
-rustc-hash.workspace = true
-salsa.workspace = true
+num-traits.workspace = true
 
 [dev-dependencies]
-common.workspace = true
 driver.workspace = true
 url.workspace = true
 num-bigint.workspace = true
-num-traits.workspace = true
 naga = { version = "29", default-features = false, features = ["wgsl-in", "wgsl-out"] }

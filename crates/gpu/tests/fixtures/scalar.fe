@@ -1,0 +1,28 @@
+const LIMIT: u32 = 40
+
+#[arithmetic(unchecked)]
+fn helper(_ a: u32, _ b: u32) -> u32 {
+    if a > b {
+        a - b
+    } else {
+        b - a
+    }
+}
+
+#[arithmetic(unchecked)]
+pub fn scalar(_ n: u32, _ m: u32) -> u32 {
+    let mut acc: u32 = 0
+    let mut i: u32 = 0
+    while i < n && acc < 1000 {
+        if (i & 1) == 0 {
+            acc = acc + helper(i, m)
+        } else {
+            acc = acc + i * 3
+        }
+        if acc > LIMIT * 20 {
+            break
+        }
+        i = i + 1
+    }
+    acc
+}

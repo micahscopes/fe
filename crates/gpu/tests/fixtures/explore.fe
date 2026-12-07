@@ -1,0 +1,19 @@
+struct P {
+    a: u32,
+    b: [u32; 4],
+}
+
+#[arithmetic(unchecked)]
+fn bump(_ p: mut P, _ i: usize) {
+    p.b[i & 3] = p.b[i & 3] + p.a
+    p.a += 1
+}
+
+#[arithmetic(unchecked)]
+pub fn explore(_ x: P, _ k: usize) -> P {
+    let mut y: P = x
+    bump(mut y, k)
+    bump(mut y, k + 1)
+    let z: [u32; 2] = [y.a, y.b[1]]
+    P { a: z[0] + z[1], b: y.b }
+}
