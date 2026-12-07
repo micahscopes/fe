@@ -1,0 +1,648 @@
+//! A text printer for GIR modules, producing WGSL.
+//!
+//! One statement per line, two-space indent, no comments. A `Block` is
+//! printed as `switch 0u { default { ... } }`. WGSL has no labelled exits, so
+//! a `break` that would leave only the innermost `switch` or `loop` is the
+//! only direct form. Any other exit (a `Leave` over several blocks, a `Leave`
+//! or `Break` from inside a block that sits inside the target loop, a `Leave`
+//! through a loop) sets a flag, breaks the innermost construct and tests the
+//! flag after it. `PrintStats::flag_exits` counts those sites.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use crate::gir::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrintError {
+    Fault { function: String },
+    Malformed(String),
+}
+
+impl std::fmt::Display for PrintError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PrintError::Fault { function } => write!(
+                f,
+                "function `{function}` can reach a fault, which this printer does not support"
+            ),
+            PrintError::Malformed(m) => write!(f, "malformed GIR: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for PrintError {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrintStats {
+    pub flag_exits: usize,
+}
+
+const RESERVED: &[&str] = &[
+    "alias", "array", "atomic", "bool", "break", "case", "const", "const_assert", "continue",
+    "continuing", "default", "diagnostic", "discard", "else", "enable", "false", "fn", "for", "f16",
+    "f32", "i32", "if", "let", "loop", "override", "private", "ptr", "requires", "return", "sampler",
+    "storage", "struct", "switch", "texture_2d", "true", "u32", "uniform", "var", "vec2", "vec3",
+    "vec4", "while", "workgroup", "function", "mat2x2", "mat3x3", "mat4x4", "main", "input",
+    "output", "id", "select", "bitcast", "arrayLength",
+];
+
+fn sanitize(name: &str) -> String {
+    let mut s: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    if s.is_empty() || s.starts_with(|c: char| c.is_ascii_digit()) {
+        s.insert(0, 'v');
+    }
+    while s.starts_with("__") {
+        s.remove(0);
+    }
+    if s == "_" {
+        s = "v_".to_string();
+    }
+    s
+}
+
+fn unique(names: &mut std::collections::HashSet<String>, base: &str) -> String {
+    let mut s = sanitize(base);
+    while RESERVED.contains(&s.as_str()) || names.contains(&s) {
+        s.push('_');
+    }
+    names.insert(s.clone());
+    s
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitKind {
+    Leave,
+    Break,
+}
+
+#[derive(Clone, Debug)]
+struct PPending {
+    flag: usize,
+    target: usize,
+    kind: ExitKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PKind {
+    Switch,
+    Loop,
+}
+
+#[derive(Debug)]
+struct PFrame {
+    id: usize,
+    kind: PKind,
+    pending: Vec<PPending>,
+}
+
+struct Printer<'m> {
+    m: &'m Module,
+    struct_names: Vec<String>,
+    func_names: Vec<String>,
+    stats: PrintStats,
+}
+
+struct FnCtx<'f> {
+    f: &'f Function,
+    local_names: Vec<String>,
+    param_names: Vec<String>,
+    frames: Vec<PFrame>,
+    next_frame: usize,
+    flags: Vec<String>,
+    flag_of: HashMap<(usize, u8), usize>,
+    names: std::collections::HashSet<String>,
+}
+
+pub fn print_module(m: &Module) -> Result<String, PrintError> {
+    print_module_with_stats(m).map(|(s, _)| s)
+}
+
+pub fn print_module_with_stats(m: &Module) -> Result<(String, PrintStats), PrintError> {
+    let mut names = std::collections::HashSet::new();
+    let struct_names = m
+        .structs
+        .iter()
+        .map(|s| unique(&mut names, &s.name))
+        .collect();
+    let func_names = m
+        .functions
+        .iter()
+        .map(|f| unique(&mut names, &f.name))
+        .collect();
+    let mut p = Printer {
+        m,
+        struct_names,
+        func_names,
+        stats: PrintStats::default(),
+    };
+    let mut out = String::new();
+    for (i, s) in m.structs.iter().enumerate() {
+        let mut fnames = std::collections::HashSet::new();
+        write!(out, "struct {} {{\n", p.struct_names[i]).unwrap();
+        for (fname, ty) in &s.fields {
+            let n = unique(&mut fnames, fname);
+            writeln!(out, "  {}: {},", n, p.ty(ty)).unwrap();
+        }
+        out.push_str("}\n");
+    }
+    for i in 0..m.functions.len() {
+        p.function(i, &mut out)?;
+    }
+    if let Some(entry) = &m.entry {
+        p.entry(entry.kernel, &mut names, &mut out)?;
+    }
+    Ok((out, p.stats))
+}
+
+impl<'m> Printer<'m> {
+    fn ty(&self, t: &Ty) -> String {
+        match t {
+            Ty::Bool => "bool".into(),
+            Ty::U32 => "u32".into(),
+            Ty::I32 => "i32".into(),
+            Ty::Array { elem, len } => format!("array<{}, {}>", self.ty(elem), len),
+            Ty::Struct(id) => self.struct_names[*id].clone(),
+        }
+    }
+
+    fn entry(
+        &mut self,
+        kernel: FuncId,
+        names: &mut std::collections::HashSet<String>,
+        out: &mut String,
+    ) -> Result<(), PrintError> {
+        let k = &self.m.functions[kernel];
+        let ret = k
+            .ret
+            .as_ref()
+            .ok_or_else(|| PrintError::Malformed("kernel without result".into()))?;
+        let (in_ty, args): (String, Vec<String>) = if k.params.len() == 1 && !k.params[0].by_ref {
+            (self.ty(&k.params[0].ty), vec!["input[id.x]".to_string()])
+        } else {
+            let sname = unique(names, "KernelInput");
+            let mut fnames = std::collections::HashSet::new();
+            let mut fields = String::new();
+            let mut args = Vec::new();
+            for p in &k.params {
+                if p.by_ref {
+                    return Err(PrintError::Malformed("kernel with by-reference parameter".into()));
+                }
+                let n = unique(&mut fnames, &p.name);
+                writeln!(fields, "  {}: {},", n, self.ty(&p.ty)).unwrap();
+                args.push(format!("input[id.x].{n}"));
+            }
+            writeln!(out, "struct {sname} {{\n{fields}}}").unwrap();
+            (sname, args)
+        };
+        writeln!(out, "@group(0) @binding(0) var<storage, read> input: array<{in_ty}>;").unwrap();
+        writeln!(
+            out,
+            "@group(0) @binding(1) var<storage, read_write> output: array<{}>;",
+            self.ty(ret)
+        )
+        .unwrap();
+        writeln!(out, "@compute @workgroup_size(64)").unwrap();
+        writeln!(out, "fn main(@builtin(global_invocation_id) id: vec3<u32>) {{").unwrap();
+        writeln!(out, "  if id.x >= arrayLength(&input) {{").unwrap();
+        writeln!(out, "    return;").unwrap();
+        writeln!(out, "  }}").unwrap();
+        writeln!(
+            out,
+            "  output[id.x] = {}({});",
+            self.func_names[kernel],
+            args.join(", ")
+        )
+        .unwrap();
+        writeln!(out, "}}").unwrap();
+        Ok(())
+    }
+
+    fn function(&mut self, idx: usize, out: &mut String) -> Result<(), PrintError> {
+        let f = &self.m.functions[idx];
+        let mut names = std::collections::HashSet::new();
+        let param_names: Vec<String> = f.params.iter().map(|p| unique(&mut names, &p.name)).collect();
+        let local_names: Vec<String> = f.locals.iter().map(|l| unique(&mut names, &l.name)).collect();
+        let mut cx = FnCtx {
+            f,
+            local_names,
+            param_names,
+            frames: Vec::new(),
+            next_frame: 0,
+            flags: Vec::new(),
+            flag_of: HashMap::new(),
+            names,
+        };
+        let mut body = String::new();
+        self.stmts(&mut cx, &f.body, 1, &mut body)?;
+        let params: Vec<String> = f
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if p.by_ref {
+                    format!("{}: ptr<function, {}>", cx.param_names[i], self.ty(&p.ty))
+                } else {
+                    format!("{}: {}", cx.param_names[i], self.ty(&p.ty))
+                }
+            })
+            .collect();
+        write!(out, "fn {}({})", self.func_names[idx], params.join(", ")).unwrap();
+        if let Some(r) = &f.ret {
+            write!(out, " -> {}", self.ty(r)).unwrap();
+        }
+        out.push_str(" {\n");
+        for (i, l) in f.locals.iter().enumerate() {
+            writeln!(out, "  var {}: {};", cx.local_names[i], self.ty(&l.ty)).unwrap();
+        }
+        for fl in &cx.flags {
+            writeln!(out, "  var {fl}: bool;").unwrap();
+        }
+        out.push_str(&body);
+        out.push_str("}\n");
+        Ok(())
+    }
+
+    fn place(&self, cx: &FnCtx, p: &Place) -> Result<String, PrintError> {
+        let (mut s, mut ty, by_ref) = match p.var {
+            Var::Local(i) => (cx.local_names[i].clone(), cx.f.locals[i].ty.clone(), false),
+            Var::Param(i) => (
+                cx.param_names[i].clone(),
+                cx.f.params[i].ty.clone(),
+                cx.f.params[i].by_ref,
+            ),
+        };
+        if by_ref {
+            s = if p.path.is_empty() {
+                format!("*{s}")
+            } else {
+                format!("(*{s})")
+            };
+        }
+        for step in &p.path {
+            match (step, ty) {
+                (Step::Field(i), Ty::Struct(id)) => {
+                    let (fname, fty) = &self.m.structs[id].fields[*i];
+                    // field names are sanitized per struct in order of declaration
+                    let mut names = std::collections::HashSet::new();
+                    let mut printed = String::new();
+                    for (j, (n, _)) in self.m.structs[id].fields.iter().enumerate() {
+                        let u = unique(&mut names, n);
+                        if j == *i {
+                            printed = u;
+                        }
+                    }
+                    let _ = fname;
+                    write!(s, ".{printed}").unwrap();
+                    ty = fty.clone();
+                }
+                (Step::Index(e), Ty::Array { elem, .. }) => {
+                    write!(s, "[{}]", self.expr(cx, e)?).unwrap();
+                    ty = *elem;
+                }
+                (step, ty) => {
+                    return Err(PrintError::Malformed(format!(
+                        "place step {step:?} on type {ty}"
+                    )));
+                }
+            }
+        }
+        Ok(s)
+    }
+
+    /// A pointer to a place, for a `by_ref` argument.
+    fn place_ptr(&self, cx: &FnCtx, p: &Place) -> Result<String, PrintError> {
+        if let Var::Param(i) = p.var
+            && cx.f.params[i].by_ref
+            && p.path.is_empty()
+        {
+            return Ok(cx.param_names[i].clone());
+        }
+        Ok(format!("&{}", self.place(cx, p)?))
+    }
+
+    fn atom(&self, cx: &FnCtx, e: &Expr) -> Result<String, PrintError> {
+        let s = self.expr(cx, e)?;
+        Ok(match e {
+            Expr::ConstBool(_)
+            | Expr::ConstU32(_)
+            | Expr::Read(_)
+            | Expr::Call { .. }
+            | Expr::Cast { .. }
+            | Expr::MakeStruct { .. }
+            | Expr::MakeArray { .. }
+            | Expr::ArrayRepeat { .. }
+            | Expr::Select { .. } => s,
+            Expr::ConstI32(v) if *v >= 0 => s,
+            _ => format!("({s})"),
+        })
+    }
+
+    fn expr(&self, cx: &FnCtx, e: &Expr) -> Result<String, PrintError> {
+        Ok(match e {
+            Expr::ConstBool(b) => b.to_string(),
+            Expr::ConstU32(w) => format!("{w}u"),
+            Expr::ConstI32(w) => {
+                if *w == i32::MIN {
+                    "bitcast<i32>(2147483648u)".to_string()
+                } else {
+                    format!("{w}i")
+                }
+            }
+            Expr::Read(p) => self.place(cx, p)?,
+            Expr::Unary(op, a) => {
+                let a = self.atom(cx, a)?;
+                match op {
+                    UnOp::Neg => format!("-{a}"),
+                    UnOp::Not => format!("!{a}"),
+                    UnOp::BitNot => format!("~{a}"),
+                }
+            }
+            Expr::Binary(op, a, b) => {
+                let sym = match op {
+                    BinOp::Add => "+",
+                    BinOp::Sub => "-",
+                    BinOp::Mul => "*",
+                    BinOp::DivNonZero => "/",
+                    BinOp::RemNonZero => "%",
+                    BinOp::And | BinOp::LAnd => "&",
+                    BinOp::Or | BinOp::LOr => "|",
+                    BinOp::Xor => "^",
+                    BinOp::Shl => "<<",
+                    BinOp::Shr => ">>",
+                    BinOp::Eq => "==",
+                    BinOp::Ne => "!=",
+                    BinOp::Lt => "<",
+                    BinOp::Le => "<=",
+                    BinOp::Gt => ">",
+                    BinOp::Ge => ">=",
+                };
+                let lhs = self.atom(cx, a)?;
+                let rhs = if matches!(op, BinOp::Shl | BinOp::Shr)
+                    && self.m.expr_ty(cx.f, b) == Ty::I32
+                {
+                    format!("bitcast<u32>({})", self.expr(cx, b)?)
+                } else {
+                    self.atom(cx, b)?
+                };
+                format!("{lhs} {sym} {rhs}")
+            }
+            Expr::Cast { to, value } => {
+                let from = self.m.expr_ty(cx.f, value);
+                let v = self.expr(cx, value)?;
+                match (&from, to) {
+                    (Ty::U32, Ty::I32) => format!("bitcast<i32>({v})"),
+                    (Ty::I32, Ty::U32) => format!("bitcast<u32>({v})"),
+                    (a, b) if a == b => v,
+                    (Ty::Bool, Ty::U32) => format!("u32({v})"),
+                    (Ty::Bool, Ty::I32) => format!("i32({v})"),
+                    (a, b) => {
+                        return Err(PrintError::Malformed(format!("cast from {a} to {b}")));
+                    }
+                }
+            }
+            Expr::MakeStruct { id, fields } => {
+                let parts: Result<Vec<_>, _> = fields.iter().map(|f| self.expr(cx, f)).collect();
+                format!("{}({})", self.struct_names[*id], parts?.join(", "))
+            }
+            Expr::MakeArray { elem, items } => {
+                let parts: Result<Vec<_>, _> = items.iter().map(|f| self.expr(cx, f)).collect();
+                format!(
+                    "array<{}, {}>({})",
+                    self.ty(elem),
+                    items.len(),
+                    parts?.join(", ")
+                )
+            }
+            Expr::ArrayRepeat { elem, len, value } => {
+                let zero = matches!(
+                    **value,
+                    Expr::ConstBool(false) | Expr::ConstU32(0) | Expr::ConstI32(0)
+                );
+                if zero {
+                    format!("array<{}, {}>()", self.ty(elem), len)
+                } else {
+                    let v = self.expr(cx, value)?;
+                    format!(
+                        "array<{}, {}>({})",
+                        self.ty(elem),
+                        len,
+                        vec![v; *len as usize].join(", ")
+                    )
+                }
+            }
+            Expr::Call { func, args } => self.call(cx, *func, args)?,
+            Expr::Select { cond, a, b } => format!(
+                "select({}, {}, {})",
+                self.expr(cx, b)?,
+                self.expr(cx, a)?,
+                self.expr(cx, cond)?
+            ),
+        })
+    }
+
+    fn call(&self, cx: &FnCtx, func: FuncId, args: &[Arg]) -> Result<String, PrintError> {
+        let parts: Result<Vec<_>, _> = args
+            .iter()
+            .map(|a| match a {
+                Arg::Value(e) => self.expr(cx, e),
+                Arg::Ref(p) => self.place_ptr(cx, p),
+            })
+            .collect();
+        Ok(format!("{}({})", self.func_names[func], parts?.join(", ")))
+    }
+
+    fn stmts(
+        &mut self,
+        cx: &mut FnCtx,
+        body: &[Stmt],
+        depth: usize,
+        out: &mut String,
+    ) -> Result<(), PrintError> {
+        for s in body {
+            self.stmt(cx, s, depth, out)?;
+        }
+        Ok(())
+    }
+
+    fn stmt(
+        &mut self,
+        cx: &mut FnCtx,
+        s: &Stmt,
+        depth: usize,
+        out: &mut String,
+    ) -> Result<(), PrintError> {
+        let pad = "  ".repeat(depth);
+        match s {
+            Stmt::Assign { place, value } => {
+                writeln!(
+                    out,
+                    "{pad}{} = {};",
+                    self.place(cx, place)?,
+                    self.expr(cx, value)?
+                )
+                .unwrap();
+            }
+            Stmt::If { cond, then, els } => {
+                writeln!(out, "{pad}if {} {{", self.expr(cx, cond)?).unwrap();
+                self.stmts(cx, then, depth + 1, out)?;
+                if els.is_empty() {
+                    writeln!(out, "{pad}}}").unwrap();
+                } else {
+                    writeln!(out, "{pad}}} else {{").unwrap();
+                    self.stmts(cx, els, depth + 1, out)?;
+                    writeln!(out, "{pad}}}").unwrap();
+                }
+            }
+            Stmt::Loop { body } => {
+                writeln!(out, "{pad}loop {{").unwrap();
+                self.nested(cx, PKind::Loop, body, depth, out, |_| {})?;
+                writeln!(out, "{pad}}}").unwrap();
+                self.after_frame(cx, depth, out)?;
+            }
+            Stmt::Block { body } => {
+                writeln!(out, "{pad}switch 0u {{").unwrap();
+                writeln!(out, "{pad}  default {{").unwrap();
+                self.nested(cx, PKind::Switch, body, depth + 1, out, |_| {})?;
+                writeln!(out, "{pad}  }}").unwrap();
+                writeln!(out, "{pad}}}").unwrap();
+                self.after_frame(cx, depth, out)?;
+            }
+            Stmt::Leave(d) => {
+                let idx = cx
+                    .frames
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(_, f)| f.kind == PKind::Switch)
+                    .nth(*d as usize)
+                    .map(|(i, _)| i)
+                    .ok_or_else(|| PrintError::Malformed(format!("leave({d}) without a block")))?;
+                self.exit(cx, idx, ExitKind::Leave, None, depth, out);
+            }
+            Stmt::Break => {
+                let idx = cx
+                    .frames
+                    .iter()
+                    .rposition(|f| f.kind == PKind::Loop)
+                    .ok_or_else(|| PrintError::Malformed("break outside a loop".into()))?;
+                self.exit(cx, idx, ExitKind::Break, None, depth, out);
+            }
+            Stmt::Continue => {
+                if !cx.frames.iter().any(|f| f.kind == PKind::Loop) {
+                    return Err(PrintError::Malformed("continue outside a loop".into()));
+                }
+                writeln!(out, "{pad}continue;").unwrap();
+            }
+            Stmt::Return(None) => writeln!(out, "{pad}return;").unwrap(),
+            Stmt::Return(Some(e)) => writeln!(out, "{pad}return {};", self.expr(cx, e)?).unwrap(),
+            Stmt::Call { func, args } => {
+                writeln!(out, "{pad}{};", self.call(cx, *func, args)?).unwrap();
+            }
+            Stmt::Fault(_) => {
+                return Err(PrintError::Fault {
+                    function: cx.f.name.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn nested(
+        &mut self,
+        cx: &mut FnCtx,
+        kind: PKind,
+        body: &[Stmt],
+        depth: usize,
+        out: &mut String,
+        _f: impl FnOnce(&mut FnCtx),
+    ) -> Result<(), PrintError> {
+        cx.next_frame += 1;
+        let id = cx.next_frame;
+        cx.frames.push(PFrame {
+            id,
+            kind,
+            pending: Vec::new(),
+        });
+        self.stmts(cx, body, depth + 1, out)
+    }
+
+    /// Pops the innermost frame and prints the flag tests that it left behind.
+    fn after_frame(
+        &mut self,
+        cx: &mut FnCtx,
+        depth: usize,
+        out: &mut String,
+    ) -> Result<(), PrintError> {
+        let frame = cx.frames.pop().expect("frame");
+        let pad = "  ".repeat(depth);
+        for p in frame.pending {
+            let idx = cx
+                .frames
+                .iter()
+                .position(|f| f.id == p.target)
+                .ok_or_else(|| PrintError::Malformed("exit target vanished".into()))?;
+            writeln!(out, "{pad}if {} {{", cx.flags[p.flag]).unwrap();
+            self.exit(cx, idx, p.kind, Some(p.flag), depth + 1, out);
+            writeln!(out, "{pad}}}").unwrap();
+        }
+        Ok(())
+    }
+
+    /// Print an exit to the frame at `target`. `carried` is the flag when this
+    /// continues an exit that was already started.
+    fn exit(
+        &mut self,
+        cx: &mut FnCtx,
+        target: usize,
+        kind: ExitKind,
+        carried: Option<usize>,
+        depth: usize,
+        out: &mut String,
+    ) {
+        let pad = "  ".repeat(depth);
+        let top = cx.frames.len() - 1;
+        if target == top {
+            if let Some(fl) = carried {
+                writeln!(out, "{pad}{} = false;", cx.flags[fl]).unwrap();
+            }
+            writeln!(out, "{pad}break;").unwrap();
+            return;
+        }
+        let target_id = cx.frames[target].id;
+        let flag = match carried {
+            Some(f) => f,
+            None => {
+                let key = (target_id, kind as u8);
+                let f = match cx.flag_of.get(&key) {
+                    Some(&f) => f,
+                    None => {
+                        let n = unique(&mut cx.names, "exit");
+                        cx.flags.push(n);
+                        cx.flag_of.insert(key, cx.flags.len() - 1);
+                        cx.flags.len() - 1
+                    }
+                };
+                self.stats.flag_exits += 1;
+                writeln!(out, "{pad}{} = true;", cx.flags[f]).unwrap();
+                f
+            }
+        };
+        writeln!(out, "{pad}break;").unwrap();
+        let top_frame = &mut cx.frames[top];
+        if !top_frame
+            .pending
+            .iter()
+            .any(|p| p.flag == flag && p.target == target_id && p.kind == kind)
+        {
+            top_frame.pending.push(PPending {
+                flag,
+                target: target_id,
+                kind,
+            });
+        }
+    }
+}
