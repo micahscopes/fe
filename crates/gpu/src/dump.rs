@@ -5,8 +5,8 @@ use std::fmt::Write;
 use hir::analysis::{
     diagnostics::SpannedHirAnalysisDb,
     semantic::{
-        NBorrowRoot, NExpr, NSPlace, NSPlaceRoot, NSStmtKind, NSTerminatorKind,
-        NormalizedBindingLowering, SConst, get_or_build_semantic_instance, normalize_semantic_body,
+        NExpr, NPlace, NPlaceBase, NRootKind, NStatementKind, NSuccessor, NTerminatorKind,
+        NValueDefinition, SConst, SemanticInstance, normalize_runtime_semantic_body,
         root_semantic_instance_key,
     },
     ty::ty_check::{BodyOwner, LocalBinding},
@@ -14,73 +14,103 @@ use hir::analysis::{
 use hir::hir_def::Func;
 
 pub fn dump_normalized<'db>(db: &'db dyn SpannedHirAnalysisDb, func: Func<'db>) -> String {
-    let key = root_semantic_instance_key(db, BodyOwner::Func(func)).expect("root key");
-    let inst = get_or_build_semantic_instance(db, key);
-    let body = normalize_semantic_body(db, inst).expect("normalize");
+    let key = root_semantic_instance_key(db, BodyOwner::Func(func, None)).expect("root key");
+    let inst = SemanticInstance::new(db, key);
+    let body = normalize_runtime_semantic_body(db, inst).expect("normalize").body;
     let mut out = String::new();
     writeln!(out, "== {:?}", func.name(db).to_opt().map(|n| n.data(db).to_string())).unwrap();
-    for (i, l) in body.locals.iter().enumerate() {
+    for (i, v) in body.values.iter().enumerate() {
         writeln!(
             out,
-            "  local {i}: {} src={} lowering={}",
-            l.ty.pretty_print(db),
-            fmt_src(&l.source),
-            fmt_lowering(&l.lowering),
+            "  value {i}: {} src={} def={}",
+            v.ty.pretty_print(db),
+            fmt_src(&v.source),
+            fmt_def(&v.definition),
         )
         .unwrap();
     }
-    writeln!(
-        out,
-        "  roots: {}",
-        body.borrow_roots
-            .iter()
-            .enumerate()
-            .map(|(i, r)| format!("R{i}={}", fmt_root(r)))
-            .collect::<Vec<_>>()
-            .join(" ")
-    )
-    .unwrap();
+    for (i, r) in body.roots.iter().enumerate() {
+        writeln!(out, "  root {i}: {} {}", r.ty.pretty_print(db), fmt_root(&r.kind)).unwrap();
+    }
     for (bi, b) in body.blocks.iter().enumerate() {
-        writeln!(out, "  bb{bi}:").unwrap();
-        for s in &b.stmts {
+        writeln!(
+            out,
+            "  bb{bi}({}):",
+            b.params
+                .iter()
+                .map(|p| format!("_{}", p.as_u32()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .unwrap();
+        for s in &b.statements {
             match &s.kind {
-                NSStmtKind::Assign { dst, expr } => {
-                    writeln!(out, "    _{} = {}", dst.as_u32(), fmt_expr(db, expr)).unwrap()
+                NStatementKind::Define { result, expr } => {
+                    writeln!(out, "    _{} = {}", result.as_u32(), fmt_expr(db, expr)).unwrap()
                 }
-                NSStmtKind::Store { dst, src } => writeln!(
+                NStatementKind::Store { destination, value } => writeln!(
                     out,
                     "    store {} <- _{} ({:?})",
-                    fmt_place(dst),
-                    src.local.as_u32(),
-                    src.mode
+                    fmt_place(destination),
+                    value.value.as_u32(),
+                    value.mode
                 )
                 .unwrap(),
+                other => writeln!(out, "    {other:?}").unwrap(),
             }
         }
         match &b.terminator.kind {
-            NSTerminatorKind::Goto(t) => writeln!(out, "    goto bb{}", t.as_u32()).unwrap(),
-            NSTerminatorKind::Branch { cond, then_bb, else_bb } => writeln!(
+            NTerminatorKind::Goto(t) => writeln!(out, "    goto {}", fmt_succ(t)).unwrap(),
+            NTerminatorKind::Branch {
+                cond,
+                then_target,
+                else_target,
+            } => writeln!(
                 out,
-                "    branch _{} bb{} bb{}",
-                cond.local.as_u32(),
-                then_bb.as_u32(),
-                else_bb.as_u32()
+                "    branch _{} {} {}",
+                cond.value.as_u32(),
+                fmt_succ(then_target),
+                fmt_succ(else_target)
             )
             .unwrap(),
-            NSTerminatorKind::Return(v) => {
-                writeln!(out, "    return {:?}", v.map(|v| v.local.as_u32())).unwrap()
+            NTerminatorKind::Return(v) => {
+                writeln!(out, "    return {:?}", v.map(|v| v.value.as_u32())).unwrap()
             }
-            NSTerminatorKind::MatchEnum { .. } => writeln!(out, "    match-enum").unwrap(),
+            other => writeln!(out, "    {other:?}").unwrap(),
         }
     }
     out
+}
+
+fn fmt_succ(s: &NSuccessor) -> String {
+    format!(
+        "bb{}({})",
+        s.block.as_u32(),
+        s.args
+            .iter()
+            .map(|a| format!("_{}", a.value.as_u32()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn fmt_def(d: &NValueDefinition) -> String {
+    match d {
+        NValueDefinition::EntryParam { param } => format!("entry#{param}"),
+        NValueDefinition::BlockParam { block, index } => {
+            format!("param(bb{}, {index})", block.as_u32())
+        }
+        NValueDefinition::Statement { block, statement } => {
+            format!("stmt(bb{}, {statement})", block.as_u32())
+        }
+    }
 }
 
 fn fmt_expr<'db>(db: &'db dyn SpannedHirAnalysisDb, e: &NExpr<'db>) -> String {
     match e {
         NExpr::Call { callee, args, effect_args, .. } => {
             let name = match callee.key.owner(db) {
-                BodyOwner::Func(f) => {
+                BodyOwner::Func(f, _) => {
                     let n = f.name(db).to_opt().map(|n| n.data(db).to_string()).unwrap_or_default();
                     match f.containing_trait(db) {
                         Some(t) => format!(
@@ -94,33 +124,38 @@ fn fmt_expr<'db>(db: &'db dyn SpannedHirAnalysisDb, e: &NExpr<'db>) -> String {
             };
             format!(
                 "call {name} args={:?} eff={}",
-                args.iter().map(|a| (a.local.as_u32(), a.mode)).collect::<Vec<_>>(),
+                args.iter().map(|a| (a.value.as_u32(), a.mode)).collect::<Vec<_>>(),
                 effect_args.len(),
             )
         }
         NExpr::Const(c) => format!(
             "const {}",
             match c {
-                SConst::Value(v) => v.pretty_print(db),
+                SConst::Value(v) => v.value().pretty_print(db),
                 other => format!("{other:?}"),
             }
         ),
-        NExpr::ReadPlace { place, mode } => format!("read {} ({mode:?})", fmt_place(place)),
+        NExpr::Load { place, mode } => format!("load {} ({mode:?})", fmt_place(place)),
         NExpr::Borrow { place, kind, .. } => format!("borrow {kind:?} {}", fmt_place(place)),
-        NExpr::Use(o) => format!("use _{} ({:?})", o.local.as_u32(), o.mode),
+        NExpr::MakeView { place, .. } => format!("view {}", fmt_place(place)),
+        NExpr::Forward { src } => format!("forward _{} ({:?})", src.value.as_u32(), src.mode),
         NExpr::AggregateMake { fields, .. } => format!(
             "aggregate {:?}",
-            fields.iter().map(|f| f.local.as_u32()).collect::<Vec<_>>()
+            fields.iter().map(|f| f.value.as_u32()).collect::<Vec<_>>()
         ),
         other => format!("{other:?}"),
     }
 }
 
-fn fmt_root(r: &NBorrowRoot<'_>) -> String {
+fn fmt_root(r: &NRootKind<'_>) -> String {
     match r {
-        NBorrowRoot::Param { local, param_idx } => format!("Param(_{} #{param_idx})", local.as_u32()),
-        NBorrowRoot::LocalSlot { local } => format!("Slot(_{})", local.as_u32()),
-        NBorrowRoot::Provider { .. } => "Provider".into(),
+        NRootKind::LocalSlot { .. } => "LocalSlot".into(),
+        NRootKind::ParamPlace { param } => format!("ParamPlace(#{param})"),
+        NRootKind::Provider { .. } => "Provider".into(),
+        NRootKind::CapabilityRepresentation { carrier } => {
+            format!("CapabilityRepresentation(_{})", carrier.as_u32())
+        }
+        NRootKind::Temporary { value } => format!("Temporary(_{})", value.as_u32()),
     }
 }
 
@@ -135,24 +170,12 @@ fn fmt_src(s: &Option<LocalBinding<'_>>) -> String {
     }
 }
 
-pub fn fmt_place(p: &NSPlace<'_>) -> String {
-    let root = match &p.root {
-        NSPlaceRoot::Root(r) => format!("R{}", r.as_u32()),
-        NSPlaceRoot::CarrierDerefLocal(l) => format!("*_{}", l.as_u32()),
+pub fn fmt_place(p: &NPlace<'_>) -> String {
+    let base = match p.base {
+        NPlaceBase::Root(r) => format!("R{}", r.as_u32()),
+        NPlaceBase::CapabilityTarget { carrier } => format!("*_{}", carrier.as_u32()),
+        NPlaceBase::Deref { pointer } => format!("ptr*_{}", pointer.as_u32()),
     };
     let path: Vec<String> = p.path.iter().map(|s| format!("{s:?}")).collect();
-    format!("{root}[{}]", path.join(","))
-}
-
-fn fmt_lowering(l: &NormalizedBindingLowering<'_>) -> String {
-    match l {
-        NormalizedBindingLowering::Erased => "Erased".into(),
-        NormalizedBindingLowering::ValueLocal { place } => format!("Value({})", fmt_place(place)),
-        NormalizedBindingLowering::PlaceBoundValue { place, .. } => {
-            format!("PlaceBound({})", fmt_place(place))
-        }
-        NormalizedBindingLowering::CarrierLocal { root, provider, .. } => {
-            format!("Carrier(root={:?}, provider={})", root.map(|r| r.as_u32()), provider.is_some())
-        }
-    }
+    format!("{base}[{}]", path.join(","))
 }

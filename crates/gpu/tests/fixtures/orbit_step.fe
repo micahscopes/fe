@@ -20,7 +20,7 @@ struct Center {
 
 #[arithmetic(unchecked)]
 fn magnitude_less(_ a: Fixed8, _ b: Fixed8) -> bool {
-    let mut i: usize = 8
+    var i: usize = 8
     while i > 0 {
         i = i - 1
         if a.digits[i] != b.digits[i] {
@@ -32,8 +32,8 @@ fn magnitude_less(_ a: Fixed8, _ b: Fixed8) -> bool {
 
 #[arithmetic(unchecked)]
 fn add_magnitudes(_ res: mut Fixed8, _ a: Fixed8, _ b: Fixed8) {
-    let mut carry: u32 = 0
-    let mut i: usize = 0
+    var carry: u32 = 0
+    var i: usize = 0
     while i < 8 {
         let sum: u32 = a.digits[i] + b.digits[i] + carry
         res.digits[i] = sum & 8191
@@ -44,8 +44,8 @@ fn add_magnitudes(_ res: mut Fixed8, _ a: Fixed8, _ b: Fixed8) {
 
 #[arithmetic(unchecked)]
 fn subtract_magnitudes(_ res: mut Fixed8, _ larger: Fixed8, _ smaller: Fixed8) {
-    let mut borrow: u32 = 0
-    let mut i: usize = 0
+    var borrow: u32 = 0
+    var i: usize = 0
     while i < 8 {
         let biased: u32 = 8192 + larger.digits[i] - smaller.digits[i] - borrow
         res.digits[i] = biased & 8191
@@ -56,7 +56,7 @@ fn subtract_magnitudes(_ res: mut Fixed8, _ larger: Fixed8, _ smaller: Fixed8) {
 
 #[arithmetic(unchecked)]
 fn add_fixed(_ a: Fixed8, _ b: Fixed8) -> Fixed8 {
-    let mut r: Fixed8 = Fixed8 { sign: a.sign, digits: [0; 8] }
+    var r: Fixed8 = Fixed8 { sign: a.sign, digits: [0; 8] }
     if a.sign == b.sign {
         add_magnitudes(mut r, a, b)
     } else if magnitude_less(a, b) {
@@ -75,11 +75,11 @@ fn negate(_ a: Fixed8) -> Fixed8 {
 
 #[arithmetic(unchecked)]
 fn multiply_magnitudes(_ res: mut Fixed8, _ left: Fixed8, _ right: Fixed8) {
-    let mut guard: u32 = 0
-    let mut row: usize = 0
+    var guard: u32 = 0
+    var row: usize = 0
     while row < 8 {
-        let mut carry: u32 = 0
-        let mut column: usize = 0
+        var carry: u32 = 0
+        var column: usize = 0
         while column < 8 {
             let sum: u32 = res.digits[column] + left.digits[column] * right.digits[row] + carry
             res.digits[column] = sum & 8191
@@ -88,15 +88,15 @@ fn multiply_magnitudes(_ res: mut Fixed8, _ left: Fixed8, _ right: Fixed8) {
         }
         if row < 7 {
             guard = res.digits[0]
-            let mut shift: usize = 0
+            var shift: usize = 0
             while shift < 7 {
                 res.digits[shift] = res.digits[shift + 1]
                 shift = shift + 1
             }
             res.digits[7] = carry
         } else {
-            let mut round: u32 = guard >> 12
-            let mut k: usize = 0
+            var round: u32 = guard >> 12
+            var k: usize = 0
             while k < 8 {
                 let sum: u32 = res.digits[k] + round
                 res.digits[k] = sum & 8191
@@ -110,7 +110,7 @@ fn multiply_magnitudes(_ res: mut Fixed8, _ left: Fixed8, _ right: Fixed8) {
 
 #[arithmetic(unchecked)]
 fn mul_fixed(_ a: Fixed8, _ b: Fixed8) -> Fixed8 {
-    let mut r: Fixed8 = Fixed8 { sign: 0, digits: [0; 8] }
+    var r: Fixed8 = Fixed8 { sign: 0, digits: [0; 8] }
     if a.sign != b.sign {
         r.sign = 1
     }
@@ -127,7 +127,7 @@ fn exceeds_four(_ a: Fixed8) -> bool {
     if top < 4 {
         return false
     }
-    let mut i: usize = 0
+    var i: usize = 0
     while i < 7 {
         if a.digits[i] != 0 {
             return true
@@ -145,7 +145,7 @@ pub fn orbit_step(z: Orbit, c: Center) -> Orbit {
     let re: Fixed8 = add_fixed(add_fixed(xx, negate(yy)), c.re)
     let im: Fixed8 = add_fixed(add_fixed(xy, xy), c.im)
     let norm: Fixed8 = add_fixed(mul_fixed(re, re), mul_fixed(im, im))
-    let mut escape: u32 = 0
+    var escape: u32 = 0
     if exceeds_four(norm) {
         escape = 1
     }

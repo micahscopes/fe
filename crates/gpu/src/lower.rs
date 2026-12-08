@@ -4,17 +4,25 @@
 //! of the EVM pipeline consumes. A root function is found by name; every
 //! function it calls becomes one GIR function per semantic instance.
 //!
-//! What the normalized body looks like for this subset (observed, not assumed):
+//! What the normalized body looks like for this subset:
 //!
-//! * Operators on primitives are calls to the declaration of a core trait
-//!   method (`Add::add`, `Ord::lt`, ...). The implementation is not resolved;
-//!   the declaration, the argument type and the arithmetic mode of the calling
-//!   function decide the GIR operation.
-//! * A view parameter is a carrier local with a `Param` root; a `mut`
-//!   parameter is a carrier local of capability type, and places rooted at it
-//!   are written `CarrierDerefLocal`.
-//! * `mut x` at a call site is a `Borrow` into a fresh carrier local, which
-//!   is then the argument.
+//! * The body is in static single assignment form. A value is defined by one
+//!   statement, an entry input or a block parameter; a jump passes arguments
+//!   to the parameters of its target block. Each value becomes a GIR local
+//!   assigned where it is defined; the arguments of a jump become assignments
+//!   to the parameter locals on that edge.
+//! * A variable that is `mut`, or whose address is taken, is a root: storage
+//!   addressed by places. A root becomes a GIR local (or the GIR parameter,
+//!   for an owned parameter that is `mut`). `Store` writes a place and `Load`
+//!   reads one.
+//! * A `mut` or `ref` access is a value that names a place. It has no GIR
+//!   representation of its own: the place it reaches is resolved statically
+//!   (`NormalizedBody::carrier_target`) wherever it is used. A `mut`
+//!   parameter is an access parameter, passed by reference. A view of a place
+//!   is read as the place.
+//! * Operators on primitives are built-in operations that carry their
+//!   overflow behaviour; the declaration of a core trait method (`Add::add`,
+//!   `Ord::lt`, ...) is also accepted and classified by name, as before.
 
 use std::collections::{HashMap, HashSet};
 
@@ -22,20 +30,20 @@ use common::ingot::IngotKind;
 use hir::analysis::{
     diagnostics::SpannedHirAnalysisDb,
     semantic::{
-        NBorrowRoot, NExpr, NOperand, NSPlace, NSPlaceRoot, NSStmtKind, NSTerminatorKind,
-        NormalizedBindingLowering, NormalizedSemanticBody, SConst, SemConstId, SemConstScalar,
-        SemConstValue, SemanticInstance, SemanticInstanceKey, check_semantic_borrows,
-        check_semantic_noesc, eval_const_ref, get_or_build_semantic_instance,
-        normalize_semantic_body, owner_effect_bindings, root_semantic_instance_key,
+        BinaryOp as SBinaryOp, EvalOutcome, NDataPath, NDataProjection, NExpr, NIndex, NOperand,
+        NPlace, NPlaceBase, NRootId, NRootKind, NStatementKind, NSuccessor, NTerminatorKind,
+        NValueDefinition, NValueId, NormalizedBody, Overflow, SConst, SemConstId, SemConstScalar,
+        SemConstValue, SemanticInstance, SemanticInstanceKey, UnaryOp as SUnaryOp, CarrierBase,
+        check_semantic_accesses, eval_const_ref, normalize_runtime_semantic_body, owner_effect_bindings,
+        root_semantic_instance_key,
     },
     ty::{
-        ty_check::BodyOwner,
-        ty_def::{PrimTy, TyBase, TyData, TyId},
+        ty_check::{BodyOwner, LocalBinding},
+        ty_def::{CapabilityKind, PrimTy, TyBase, TyData, TyId},
     },
 };
-use hir::hir_def::{ArithBinOp, BinOp as HBinOp, CompBinOp, Func, LogicalBinOp, UnOp as HUnOp};
 use hir::hir_def::attr::ArithmeticMode;
-use hir::projection::{IndexSource, Projection};
+use hir::hir_def::{CompBinOp, Func};
 use num_traits::ToPrimitive;
 
 use crate::gir::*;
@@ -93,7 +101,6 @@ pub fn find_func<'db>(
     top_mod: hir::hir_def::TopLevelMod<'db>,
     name: &str,
 ) -> Option<Func<'db>> {
-    use hir::hir_def::HirIngot;
     top_mod.all_funcs(db).iter().copied().find(|f| {
         f.name(db)
             .to_opt()
@@ -114,11 +121,11 @@ pub fn lower_function_with<'db>(
     options: Options,
 ) -> Result<Lowered, LowerDiag> {
     let fname = func_name(db, func);
-    let key = root_semantic_instance_key(db, BodyOwner::Func(func)).map_err(|e| LowerDiag {
+    let key = root_semantic_instance_key(db, BodyOwner::Func(func, None)).map_err(|e| LowerDiag {
         function: fname.clone(),
         message: format!("no root semantic instance: {e:?}"),
     })?;
-    let inst = get_or_build_semantic_instance(db, key);
+    let inst = SemanticInstance::new(db, key);
     let mut lw = Lowerer {
         db,
         options,
@@ -151,7 +158,7 @@ fn func_name<'db>(db: &'db dyn SpannedHirAnalysisDb, func: Func<'db>) -> String 
 
 fn owner_name<'db>(db: &'db dyn SpannedHirAnalysisDb, owner: BodyOwner<'db>) -> String {
     match owner {
-        BodyOwner::Func(f) => func_name(db, f),
+        BodyOwner::Func(f, _) => func_name(db, f),
         other => format!("{other:?}"),
     }
 }
@@ -168,7 +175,7 @@ struct Lowerer<'db> {
     stats: LowerStats,
 }
 
-/// How a local of the semantic body is represented.
+/// How a value of the normalized body is represented.
 #[derive(Clone, Debug)]
 enum Slot<'db> {
     /// Unit, never, or otherwise without runtime representation.
@@ -178,11 +185,25 @@ enum Slot<'db> {
     /// A GIR parameter passed by value.
     Param(usize),
     /// A `mut` or `ref` parameter, passed by reference.
-    RefParam(usize),
-    /// A local that stands for a place (a `PlaceBoundValue`).
-    Alias(NSPlace<'db>),
-    /// A borrow; its place is in `carriers`.
+    RefParam,
+    /// A view of a place: reading the value reads the place.
+    Alias(NPlace<'db>),
+    /// A `mut` or `ref` access; the place it reaches is resolved where the
+    /// access is used.
     Carrier,
+}
+
+/// How a root (addressable storage) of the normalized body is represented.
+#[derive(Clone, Debug)]
+enum RootSlot {
+    /// No runtime representation.
+    Erased,
+    /// A GIR local.
+    Local(usize),
+    /// A GIR parameter that the body also writes.
+    Param(usize),
+    /// Storage this lowering does not support, with the reason.
+    Unsupported(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,36 +299,42 @@ impl<'db> Lowerer<'db> {
         let db = self.db;
         let key = inst.key(db);
         let owner = key.owner(db);
-        let BodyOwner::Func(func) = owner else {
+        let BodyOwner::Func(func, _) = owner else {
             return Err("only functions can be lowered".into());
         };
         if !owner_effect_bindings(db, owner).is_empty() {
             return Err("functions with effect arguments are not supported".into());
         }
-        if let Err(diag) = check_semantic_borrows(db, inst) {
-            return Err(format!("semantic borrow checking failed: {}", diag.message));
+        if let Err(diag) = check_semantic_accesses(db, inst) {
+            return Err(format!("semantic access checking failed: {diag}"));
         }
-        if let Err(diag) = check_semantic_noesc(db, inst) {
-            return Err(format!("semantic noesc checking failed: {}", diag.message));
-        }
-        let body = normalize_semantic_body(db, inst)
-            .map_err(|d| format!("semantic normalization failed: {:?}", d.kind))?;
+        let artifacts = normalize_runtime_semantic_body(db, inst).map_err(|failure| {
+            format!(
+                "semantic normalization failed: {:?}",
+                failure.diagnostic().map(|d| &d.kind)
+            )
+        })?;
+        let body = artifacts.body;
         if body.blocks.is_empty() {
             return Err("function has no body".into());
         }
-        let checked = owner.arithmetic_mode(db) == ArithmeticMode::Checked;
+        let checked = owner.scope().arithmetic_mode(db) == ArithmeticMode::Checked;
+        let nvalues = body.values.len();
+        let nroots = body.roots.len();
         let mut fl = FnLower {
             lw: self,
             func,
             name: name.to_string(),
             body,
             checked,
-            slots: Vec::new(),
+            slots: vec![Slot::Erased; nvalues],
+            root_slots: vec![RootSlot::Erased; nroots],
             locals: Vec::new(),
             params: Vec::new(),
-            param_of_idx: HashMap::new(),
-            carriers: HashMap::new(),
+            param_of_entry: HashMap::new(),
             const_of: HashMap::new(),
+            temp_roots: HashMap::new(),
+            keep: HashSet::new(),
             temps: 0,
         };
         fl.run()
@@ -390,8 +417,8 @@ impl<'db> Lowerer<'db> {
         let db = self.db;
         match id.value(db) {
             SemConstValue::Scalar { ty, value } => match value {
-                SemConstScalar::Bool(b) => Ok(Expr::ConstBool(b)),
-                SemConstScalar::Int { value } => match self.num_of(ty)? {
+                SemConstScalar::Bool(b) => Ok(Expr::ConstBool(*b)),
+                SemConstScalar::Int { value } => match self.num_of(*ty)? {
                     Num { kind: NumKind::I32, .. } => value
                         .to_i32()
                         .map(Expr::ConstI32)
@@ -404,7 +431,7 @@ impl<'db> Lowerer<'db> {
                 SemConstScalar::Bytes(_) => Err("byte-string constants are not supported".into()),
             },
             SemConstValue::Struct { ty, fields } | SemConstValue::Tuple { ty, elems: fields } => {
-                let Ty::Struct(sid) = self.lower_ty(ty)? else {
+                let Ty::Struct(sid) = self.lower_ty(*ty)? else {
                     return Err("struct constant of a non-struct type".into());
                 };
                 let fields = fields
@@ -414,7 +441,7 @@ impl<'db> Lowerer<'db> {
                 Ok(Expr::MakeStruct { id: sid, fields })
             }
             SemConstValue::Array { ty, elems } => {
-                let Ty::Array { elem, .. } = self.lower_ty(ty)? else {
+                let Ty::Array { elem, .. } = self.lower_ty(*ty)? else {
                     return Err("array constant of a non-array type".into());
                 };
                 let items = elems
@@ -429,19 +456,36 @@ impl<'db> Lowerer<'db> {
     }
 }
 
+fn vidx(v: NValueId) -> usize {
+    v.as_u32() as usize
+}
+
+fn bidx(b: hir::analysis::semantic::NBlockId) -> usize {
+    b.as_u32() as usize
+}
+
 struct FnLower<'a, 'db> {
     lw: &'a mut Lowerer<'db>,
     func: Func<'db>,
     name: String,
-    body: NormalizedSemanticBody<'db>,
+    body: NormalizedBody<'db>,
     checked: bool,
+    /// One per value of the body.
     slots: Vec<Slot<'db>>,
+    /// One per root of the body.
+    root_slots: Vec<RootSlot>,
     locals: Vec<LocalDecl>,
     params: Vec<Param>,
-    param_of_idx: HashMap<usize, usize>,
-    carriers: HashMap<usize, Place>,
-    /// Compiler temporaries that are assigned one scalar constant and nothing else.
+    /// The function parameter an entry input of the body stands for.
+    param_of_entry: HashMap<u32, usize>,
+    /// Values defined by a scalar constant and nothing else: the constant
+    /// stands for them everywhere.
     const_of: HashMap<usize, Expr>,
+    /// The roots of temporary storage initialized from a value, by value.
+    temp_roots: HashMap<usize, Vec<usize>>,
+    /// GIR locals that forwarding never folds into a reader: source variables
+    /// and block parameters.
+    keep: HashSet<usize>,
     temps: usize,
 }
 
@@ -451,15 +495,28 @@ impl<'a, 'db> FnLower<'a, 'db> {
     }
 
     fn run(&mut self) -> LResult<Function> {
-        self.classify_locals()?;
-        self.find_carriers()?;
-        self.find_const_temps()?;
-        let mut blocks = Vec::new();
-        let n = self.body.blocks.len();
-        for bi in 0..n {
-            blocks.push(self.lower_block(bi)?);
-        }
+        self.classify_values()?;
+        self.find_const_values()?;
         let ret = self.return_type()?;
+        let n = self.body.blocks.len();
+        let mut reachable = vec![false; n];
+        for b in self.body.reverse_postorder() {
+            reachable[bidx(b)] = true;
+        }
+        // A block the entry does not reach stays empty; the structuring drops it.
+        let mut blocks: Vec<CfgBlock> = (0..n)
+            .map(|_| CfgBlock {
+                stmts: Vec::new(),
+                term: Term::Return(None),
+            })
+            .collect();
+        let mut extra: Vec<CfgBlock> = Vec::new();
+        for bi in 0..n {
+            if reachable[bi] {
+                blocks[bi] = self.lower_block(bi, n, &mut extra, ret.is_some())?;
+            }
+        }
+        blocks.extend(extra);
         let mut cfg = Cfg { blocks, entry: 0 };
         if self.lw.options.forward_temps {
             self.forward_temps(&mut cfg);
@@ -483,8 +540,8 @@ impl<'a, 'db> FnLower<'a, 'db> {
     fn return_type(&mut self) -> LResult<Option<Ty>> {
         let mut ret: Option<Ty> = None;
         for b in &self.body.blocks {
-            if let NSTerminatorKind::Return(Some(op)) = &b.terminator.kind {
-                let lty = self.body.locals[op.local.index_usize()].ty;
+            if let NTerminatorKind::Return(Some(op)) = &b.terminator.kind {
+                let lty = self.body.values[vidx(op.value)].ty;
                 if self.lw.is_erased_ty(lty) {
                     continue;
                 }
@@ -499,33 +556,50 @@ impl<'a, 'db> FnLower<'a, 'db> {
         Ok(ret)
     }
 
-    // ----- locals and parameters -----
+    // ----- values, roots and parameters -----
 
-    fn classify_locals(&mut self) -> LResult<()> {
+    fn is_access_ty(&self, ty: TyId<'db>) -> bool {
+        ty.as_capability(self.db())
+            .is_some_and(|(k, _)| matches!(k, CapabilityKind::Mut | CapabilityKind::Ref))
+    }
+
+    fn new_local(&mut self, name: String, ty: Ty) -> usize {
+        self.locals.push(LocalDecl { name, ty });
+        self.locals.len() - 1
+    }
+
+    fn classify_values(&mut self) -> LResult<()> {
         let db = self.db();
         let nparams = self.func.params(db).count();
-        // Parameters, by position.
-        let mut param_local: Vec<Option<usize>> = vec![None; nparams];
-        for (i, l) in self.body.locals.iter().enumerate() {
-            if let Some(hir::analysis::ty::ty_check::LocalBinding::Param { idx, .. }) = l.source
+        // The entry input and the parameter place of each parameter, by position.
+        let mut entry_value: Vec<Option<usize>> = vec![None; nparams];
+        let mut place_root: Vec<Option<usize>> = vec![None; nparams];
+        for (i, v) in self.body.values.iter().enumerate() {
+            if let NValueDefinition::EntryParam { param } = v.definition
+                && let Some(LocalBinding::Param { idx, .. }) = v.source
                 && idx < nparams
             {
-                param_local[idx] = Some(i);
+                entry_value[idx] = Some(i);
+                self.param_of_entry.insert(param, idx);
+            }
+        }
+        for (i, r) in self.body.roots.iter().enumerate() {
+            if let NRootKind::ParamPlace { param } = &r.kind
+                && (*param as usize) < nparams
+            {
+                place_root[*param as usize] = Some(i);
             }
         }
         for idx in 0..nparams {
-            let li = param_local[idx].ok_or_else(|| format!("parameter {idx} has no local"))?;
-            let lty = self.body.locals[li].ty;
+            let lty = match (entry_value[idx], place_root[idx]) {
+                (Some(i), _) => self.body.values[i].ty,
+                (None, Some(i)) => self.body.roots[i].ty,
+                (None, None) => return Err(format!("parameter {idx} has no local")),
+            };
             if self.lw.is_erased_ty(lty) {
                 return Err(format!("parameter {idx} has no runtime representation"));
             }
-            let by_ref = lty.as_capability(db).is_some_and(|(k, _)| {
-                matches!(
-                    k,
-                    hir::analysis::ty::ty_def::CapabilityKind::Mut
-                        | hir::analysis::ty::ty_def::CapabilityKind::Ref
-                )
-            });
+            let by_ref = entry_value[idx].is_some() && self.is_access_ty(lty);
             let ty = self.lw.lower_ty(lty)?;
             let pname = self
                 .func
@@ -539,150 +613,167 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 ty,
                 by_ref,
             });
-            self.param_of_idx.insert(idx, idx);
         }
-        // Everything else.
-        let mut slots = Vec::new();
-        for (i, l) in self.body.locals.iter().enumerate() {
-            let slot = if let Some(hir::analysis::ty::ty_check::LocalBinding::Param { idx, .. }) =
-                l.source
-                && idx < nparams
-                && param_local[idx] == Some(i)
-            {
-                if self.params[idx].by_ref {
-                    Slot::RefParam(idx)
-                } else {
-                    Slot::Param(idx)
+        // Values stored whole in a root, which the root then holds.
+        let mut stored_to_root: HashSet<usize> = HashSet::new();
+        for b in &self.body.blocks {
+            for s in &b.statements {
+                if let NStatementKind::Store { destination, value } = &s.kind
+                    && matches!(destination.base, NPlaceBase::Root(_))
+                    && destination.path.is_empty()
+                {
+                    stored_to_root.insert(vidx(value.value));
                 }
-            } else if matches!(l.lowering, NormalizedBindingLowering::Erased)
-                || self.lw.is_erased_ty(l.ty)
-            {
-                Slot::Erased
-            } else if l.ty.as_capability(db).is_some_and(|(k, _)| {
-                matches!(
-                    k,
-                    hir::analysis::ty::ty_def::CapabilityKind::Mut
-                        | hir::analysis::ty::ty_def::CapabilityKind::Ref
-                )
-            }) {
-                Slot::Carrier
-            } else {
-                match &l.lowering {
-                    NormalizedBindingLowering::ValueLocal { place } => {
-                        match place.root {
-                            NSPlaceRoot::Root(r) => match self.body.borrow_roots.get(r.index_usize()) {
-                                Some(NBorrowRoot::LocalSlot { local }) if local.index_usize() == i => {}
-                                Some(NBorrowRoot::Provider { .. }) => {
-                                    return Err(format!(
-                                        "local {i} is backed by an effect provider, which is not supported"
-                                    ));
-                                }
-                                other => {
-                                    return Err(format!(
-                                        "local {i} is backed by a place that is not its own: {other:?}"
-                                    ));
-                                }
-                            },
-                            NSPlaceRoot::CarrierDerefLocal(_) => {
-                                return Err(format!("local {i} is backed by a dereferenced carrier"));
+            }
+        }
+        // Values.
+        for i in 0..self.body.values.len() {
+            let ty = self.body.values[i].ty;
+            let definition = self.body.values[i].definition;
+            // The value an immutable binding is assigned is a named variable,
+            // unless the binding is stored in a root of its own, which is then
+            // the variable. A value that only carries the identity of a binding
+            // it reads (a load or a copy of a parameter) or of a `var` is a
+            // temporary.
+            let defined_by_source_stmt = match definition {
+                NValueDefinition::Statement { block, statement } => self.body.blocks
+                    [bidx(block)]
+                .statements[statement as usize]
+                    .source
+                    .is_some(),
+                _ => false,
+            };
+            let is_load = matches!(
+                self.body.defining_expr(NValueId::from_u32(i as u32)),
+                Some((_, NExpr::Load { .. }))
+            );
+            let has_source = defined_by_source_stmt
+                && !is_load
+                && !stored_to_root.contains(&i)
+                && self.body.values[i].source.is_some_and(|binding| {
+                    matches!(binding, LocalBinding::Local { is_mut: false, .. })
+                });
+            let slot = match definition {
+                NValueDefinition::EntryParam { param } => match self.param_of_entry.get(&param) {
+                    Some(&idx) if self.params[idx].by_ref => Slot::RefParam,
+                    Some(&idx) => Slot::Param(idx),
+                    None => {
+                        return Err(format!("entry input {param} is not a plain parameter"));
+                    }
+                },
+                _ if self.is_access_ty(ty) => Slot::Carrier,
+                _ if self.lw.is_erased_ty(ty) => Slot::Erased,
+                _ => {
+                    let id = NValueId::from_u32(i as u32);
+                    let view = match self.body.defining_expr(id) {
+                        Some((_, NExpr::MakeView { place, .. })) => Some(place.clone()),
+                        _ => None,
+                    };
+                    // A copy of an owned parameter value stands for the parameter,
+                    // which nothing assigns.
+                    let param_copy = match self.body.defining_expr(id) {
+                        Some((_, NExpr::Forward { src })) if vidx(src.value) < i => {
+                            match self.slots[vidx(src.value)] {
+                                Slot::Param(p) => Some(p),
+                                _ => None,
                             }
                         }
-                        let ty = self.lw.lower_ty(l.ty)?;
-                        self.locals.push(LocalDecl {
-                            name: format!("v{i}"),
-                            ty,
-                        });
-                        Slot::Local(self.locals.len() - 1)
+                        _ => None,
+                    };
+                    match (view, param_copy) {
+                        (Some(place), _) => Slot::Alias(place),
+                        (None, Some(p)) => Slot::Param(p),
+                        (None, None) => {
+                            let lty = self.lw.lower_ty(ty)?;
+                            let is_param = matches!(definition, NValueDefinition::BlockParam { .. });
+                            let g = self.new_local(
+                                format!("{}{i}", if is_param { "p" } else { "v" }),
+                                lty,
+                            );
+                            if has_source || is_param {
+                                self.keep.insert(g);
+                            }
+                            Slot::Local(g)
+                        }
                     }
-                    NormalizedBindingLowering::CarrierLocal { provider: None, .. } => {
-                        // A place carrier of a plain value: it holds the value.
-                        let ty = self.lw.lower_ty(l.ty)?;
-                        self.locals.push(LocalDecl {
-                            name: format!("v{i}"),
-                            ty,
-                        });
-                        Slot::Local(self.locals.len() - 1)
-                    }
-                    NormalizedBindingLowering::PlaceBoundValue { place, .. } => {
-                        // The place is rebuilt each time it is read.
-                        Slot::Alias(place.clone())
-                    }
-                    NormalizedBindingLowering::CarrierLocal { .. } => {
-                        return Err(format!("local {i} is an effect provider carrier"));
-                    }
-                    NormalizedBindingLowering::Erased => Slot::Erased,
                 }
             };
-            slots.push(slot);
+            self.slots[i] = slot;
         }
-        self.slots = slots;
+        // Roots.
+        for i in 0..self.body.roots.len() {
+            let kind = self.body.roots[i].kind.clone();
+            let ty = self.body.roots[i].ty;
+            let slot = match kind {
+                NRootKind::ParamPlace { param } => {
+                    if (param as usize) < nparams {
+                        RootSlot::Param(param as usize)
+                    } else {
+                        RootSlot::Unsupported("a parameter place of an input that is not a parameter")
+                    }
+                }
+                NRootKind::Provider { .. } => {
+                    RootSlot::Unsupported("places in effect providers are not supported")
+                }
+                NRootKind::CapabilityRepresentation { .. } => {
+                    RootSlot::Unsupported("capability representation roots are not supported")
+                }
+                _ if self.lw.is_erased_ty(ty) => RootSlot::Erased,
+                NRootKind::LocalSlot { binding } => {
+                    let lty = self.lw.lower_ty(ty)?;
+                    let g = self.new_local(format!("r{i}"), lty);
+                    if binding.is_some() {
+                        self.keep.insert(g);
+                    }
+                    RootSlot::Local(g)
+                }
+                NRootKind::Temporary { value } => {
+                    let lty = self.lw.lower_ty(ty)?;
+                    let g = self.new_local(format!("m{i}"), lty);
+                    self.temp_roots.entry(vidx(value)).or_default().push(i);
+                    RootSlot::Local(g)
+                }
+            };
+            self.root_slots[i] = slot;
+        }
         Ok(())
     }
 
-    fn local_ty(&self, local: usize) -> TyId<'db> {
-        self.body.locals[local].ty
-    }
-
-    fn value_ty(&self, local: usize) -> TyId<'db> {
-        let ty = self.local_ty(local);
+    fn value_ty(&self, v: usize) -> TyId<'db> {
+        let ty = self.body.values[v].ty;
         ty.as_capability(self.db()).map(|(_, t)| t).unwrap_or(ty)
     }
 
     fn new_temp(&mut self, ty: Ty) -> usize {
         self.temps += 1;
-        self.locals.push(LocalDecl {
-            name: format!("t{}", self.temps),
-            ty,
-        });
-        self.locals.len() - 1
+        let name = format!("t{}", self.temps);
+        self.new_local(name, ty)
     }
 
-    /// The value of a local as an expression.
-    fn value_of(&self, local: usize) -> LResult<Expr> {
-        if let Some(c) = self.const_of.get(&local) {
+    /// The value of a body value as an expression.
+    fn value_of(&self, v: usize) -> LResult<Expr> {
+        if let Some(c) = self.const_of.get(&v) {
             return Ok(c.clone());
         }
-        match &self.slots[local] {
+        match &self.slots[v] {
             Slot::Local(g) => Ok(Expr::Read(Place::local(*g))),
             Slot::Param(p) => Ok(Expr::Read(Place::param(*p))),
             Slot::Alias(p) => Ok(Expr::Read(self.place(p)?)),
-            Slot::Erased => Err(format!("local {local} has no runtime value but is used as a value")),
-            Slot::Carrier | Slot::RefParam(_) => Err(format!(
-                "a borrow (local {local}) is used as a value, not as a direct call argument"
+            Slot::Erased => Err(format!("value {v} has no runtime value but is used as a value")),
+            Slot::Carrier | Slot::RefParam => Err(format!(
+                "an access (value {v}) is used as a value, not as a direct call argument"
             )),
         }
     }
 
-    fn place(&self, p: &NSPlace<'db>) -> LResult<Place> {
-        let mut out = match &p.root {
-            NSPlaceRoot::Root(r) => match self.body.borrow_roots.get(r.index_usize()) {
-                Some(NBorrowRoot::Param { param_idx, .. }) => {
-                    Place::param(*self.param_of_idx.get(&(*param_idx as usize)).ok_or("unknown parameter")?)
-                }
-                Some(NBorrowRoot::LocalSlot { local }) => match &self.slots[local.index_usize()] {
-                    Slot::Local(g) => Place::local(*g),
-                    Slot::Param(p) => Place::param(*p),
-                    other => {
-                        return Err(format!(
-                            "place rooted at local {} which is {other:?}",
-                            local.index_usize()
-                        ));
-                    }
-                },
-                Some(NBorrowRoot::Provider { .. }) => {
-                    return Err("places in effect providers are not supported".into());
-                }
-                None => return Err("place with an unknown root".into()),
-            },
-            NSPlaceRoot::CarrierDerefLocal(l) => self.carrier_place(l.index_usize())?,
-        };
-        for step in p.path.iter() {
+    fn data_steps(&self, path: &NDataPath, out: &mut Place) -> LResult<()> {
+        for step in path.iter() {
             match step {
-                Projection::Field(i) => out.path.push(Step::Field(*i)),
-                Projection::Index(IndexSource::Dynamic(l)) => {
-                    out.path.push(Step::Index(Box::new(self.value_of(l.index_usize())?)));
+                NDataProjection::Field(i) => out.path.push(Step::Field(usize::from(i.0))),
+                NDataProjection::Index(NIndex::Value(v)) => {
+                    out.path.push(Step::Index(Box::new(self.value_of(vidx(*v))?)));
                 }
-                Projection::Index(IndexSource::Constant(c)) => {
+                NDataProjection::Index(NIndex::Const(c)) => {
                     out.path.push(Step::Index(Box::new(Expr::ConstU32(*c as u32))));
                 }
                 other => {
@@ -690,54 +781,94 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
-    fn carrier_place(&self, local: usize) -> LResult<Place> {
-        match &self.slots[local] {
-            Slot::RefParam(p) | Slot::Param(p) => Ok(Place::param(*p)),
-            Slot::Local(g) => Ok(Place::local(*g)),
-            Slot::Carrier => self
-                .carriers
-                .get(&local)
-                .cloned()
-                .ok_or_else(|| format!("borrow in local {local} has no known place")),
-            other => Err(format!("local {local} is not a borrow ({other:?})")),
+    fn root_place(&self, root: NRootId) -> LResult<Place> {
+        match &self.root_slots[root.as_u32() as usize] {
+            RootSlot::Local(g) => Ok(Place::local(*g)),
+            RootSlot::Param(p) => Ok(Place::param(*p)),
+            RootSlot::Erased => Err("a place in storage without a runtime representation".into()),
+            RootSlot::Unsupported(why) => Err((*why).to_string()),
         }
     }
 
-    /// Record the place of every borrow carrier. A carrier is assigned by a
-    /// `Borrow` or by a copy of another carrier.
-    fn find_carriers(&mut self) -> LResult<()> {
-        let mut assigned: HashSet<usize> = HashSet::new();
-        for _ in 0..4 {
-            for bi in 0..self.body.blocks.len() {
-                for si in 0..self.body.blocks[bi].stmts.len() {
-                    let NSStmtKind::Assign { dst, expr } = self.body.blocks[bi].stmts[si].kind.clone() else {
-                        continue;
-                    };
-                    let d = dst.index_usize();
-                    if !matches!(self.slots[d], Slot::Carrier) {
-                        continue;
-                    }
-                    let place = match &expr {
-                        NExpr::Borrow { place, .. } => self.place(place),
-                        NExpr::Use(op) => self.carrier_place(op.local.index_usize()),
-                        other => {
-                            return Err(format!("borrow local {d} is assigned from {other:?}"));
-                        }
-                    };
-                    if let Ok(place) = place {
-                        if let Some(prev) = self.carriers.get(&d)
-                            && *prev != place
-                            && assigned.contains(&d)
-                        {
-                            return Err(format!("borrow local {d} is assigned two different places"));
-                        }
-                        self.carriers.insert(d, place);
-                        assigned.insert(d);
+    fn place(&self, p: &NPlace<'db>) -> LResult<Place> {
+        let mut out = match p.base {
+            NPlaceBase::Root(r) => self.root_place(r)?,
+            NPlaceBase::CapabilityTarget { carrier } => self.carrier_place(vidx(carrier))?,
+            NPlaceBase::Deref { .. } => {
+                return Err("places behind raw pointers are not supported".into());
+            }
+        };
+        self.data_steps(&p.path, &mut out)?;
+        Ok(out)
+    }
+
+    /// The place an access (a borrow, a view or an access parameter) reaches.
+    fn carrier_place(&self, v: usize) -> LResult<Place> {
+        let id = NValueId::from_u32(v as u32);
+        let target = self
+            .body
+            .carrier_target(self.db(), id)
+            .ok_or_else(|| format!("access value {v} has no statically known place"))?;
+        let mut out = match target.base {
+            CarrierBase::Root(r) => self.root_place(r)?,
+            CarrierBase::Param { param } => Place::param(
+                *self
+                    .param_of_entry
+                    .get(&param)
+                    .ok_or_else(|| format!("access input {param} is not a plain parameter"))?,
+            ),
+            CarrierBase::Grant { .. } => {
+                return Err("places granted by a projection call are not supported".into());
+            }
+            CarrierBase::Raw { .. } => {
+                return Err("places behind raw pointers are not supported".into());
+            }
+        };
+        self.data_steps(&target.path, &mut out)?;
+        Ok(out)
+    }
+
+    fn const_id(&self, c: &SConst<'db>) -> LResult<SemConstId<'db>> {
+        match c {
+            SConst::Value(v) => Ok(v.value()),
+            SConst::Ref(cref) => match eval_const_ref(self.db(), *cref) {
+                EvalOutcome::Ready(id) => Ok(id),
+                other => Err(format!("constant evaluation failed: {other:?}")),
+            },
+            other => Err(format!("constant {other:?} is not a runtime value")),
+        }
+    }
+
+    /// A value defined by a scalar constant and nothing else stands for that
+    /// constant everywhere. The assignment itself becomes dead and is removed
+    /// later.
+    fn find_const_values(&mut self) -> LResult<()> {
+        let mut found: Vec<(usize, SConst<'db>)> = Vec::new();
+        for b in &self.body.blocks {
+            for s in &b.statements {
+                if let NStatementKind::Define {
+                    result,
+                    expr: NExpr::Const(c),
+                } = &s.kind
+                {
+                    let i = vidx(*result);
+                    if self.body.values[i].source.is_none() && matches!(self.slots[i], Slot::Local(_)) {
+                        found.push((i, c.clone()));
                     }
                 }
+            }
+        }
+        for (i, c) in found {
+            let Ok(id) = self.const_id(&c) else {
+                continue;
+            };
+            if let Ok(e @ (Expr::ConstBool(_) | Expr::ConstU32(_) | Expr::ConstI32(_))) =
+                self.lw.const_expr(id)
+            {
+                self.const_of.insert(i, e);
             }
         }
         Ok(())
@@ -745,67 +876,264 @@ impl<'a, 'db> FnLower<'a, 'db> {
 
     // ----- blocks -----
 
-    fn lower_block(&mut self, bi: usize) -> LResult<CfgBlock> {
+    fn lower_block(
+        &mut self,
+        bi: usize,
+        nblocks: usize,
+        extra: &mut Vec<CfgBlock>,
+        returns_value: bool,
+    ) -> LResult<CfgBlock> {
         let mut out: Vec<Stmt> = Vec::new();
-        let nstmts = self.body.blocks[bi].stmts.len();
+        let nstmts = self.body.blocks[bi].statements.len();
         for si in 0..nstmts {
-            let kind = self.body.blocks[bi].stmts[si].kind.clone();
+            let kind = self.body.blocks[bi].statements[si].kind.clone();
             match kind {
-                NSStmtKind::Assign { dst, expr } => self.lower_assign(dst.index_usize(), &expr, &mut out)?,
-                NSStmtKind::Store { dst, src } => {
-                    let place = self.place(&dst)?;
-                    if matches!(self.slots[src.local.index_usize()], Slot::Erased) {
+                NStatementKind::Define { result, expr } => {
+                    self.lower_define(vidx(result), &expr, &mut out)?
+                }
+                NStatementKind::Store { destination, value } => {
+                    if matches!(self.slots[vidx(value.value)], Slot::Erased) {
                         continue;
                     }
-                    let value = self.value_of(src.local.index_usize())?;
+                    let place = self.place(&destination)?;
+                    let value = self.value_of(vidx(value.value))?;
                     out.push(Stmt::Assign { place, value });
                 }
+                // Closing an access, destroying a value that owns nothing on a
+                // GPU, and the bounds check of an index (the printed index
+                // access is clamped by the shader language) emit nothing.
+                NStatementKind::End { .. }
+                | NStatementKind::Drop { .. }
+                | NStatementKind::CheckIndex { .. } => {}
             }
         }
         let term = match self.body.blocks[bi].terminator.kind.clone() {
-            NSTerminatorKind::Goto(t) => Term::Goto(t.index_usize()),
-            NSTerminatorKind::Branch { cond, then_bb, else_bb } => Term::Branch {
-                cond: self.value_of(cond.local.index_usize())?,
-                then_bb: then_bb.index_usize(),
-                else_bb: else_bb.index_usize(),
-            },
-            NSTerminatorKind::Return(None) => Term::Return(None),
-            NSTerminatorKind::Return(Some(op)) => {
-                if matches!(self.slots[op.local.index_usize()], Slot::Erased) {
-                    Term::Return(None)
-                } else {
-                    Term::Return(Some(self.value_of(op.local.index_usize())?))
+            NTerminatorKind::Goto(target) => {
+                out.extend(self.edge_assigns(&target)?);
+                Term::Goto(bidx(target.block))
+            }
+            NTerminatorKind::Branch {
+                cond,
+                then_target,
+                else_target,
+            } => {
+                let cond = self.value_of(vidx(cond.value))?;
+                let then_bb = self.branch_target(&then_target, nblocks, extra)?;
+                let else_bb = self.branch_target(&else_target, nblocks, extra)?;
+                Term::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
                 }
             }
-            NSTerminatorKind::MatchEnum { .. } => {
+            NTerminatorKind::Return(None) => Term::Return(None),
+            NTerminatorKind::Return(Some(op)) => {
+                if matches!(self.slots[vidx(op.value)], Slot::Erased) {
+                    Term::Return(None)
+                } else {
+                    Term::Return(Some(self.value_of(vidx(op.value))?))
+                }
+            }
+            NTerminatorKind::MatchEnum { .. } => {
                 return Err("enum matches are not supported".into());
+            }
+            NTerminatorKind::Fail(_) => {
+                self.lw
+                    .faults
+                    .push((self.name.clone(), "a path ends in a failure".to_string()));
+                Term::Return(None)
+            }
+            NTerminatorKind::Unreachable => {
+                if returns_value {
+                    return Err(
+                        "unreachable code in a function that returns a value is not supported".into(),
+                    );
+                }
+                Term::Return(None)
+            }
+            NTerminatorKind::Yield { .. } => {
+                return Err("projections are not supported".into());
             }
         };
         Ok(CfgBlock { stmts: out, term })
     }
 
-    fn assign_local(&mut self, dst: usize, value: Expr, out: &mut Vec<Stmt>) -> LResult<()> {
-        match &self.slots[dst] {
-            Slot::Local(g) => out.push(Stmt::Assign {
-                place: Place::local(*g),
-                value,
-            }),
-            Slot::Alias(p) => {
-                // The local names a place that already holds the value.
-                let place = self.place(p)?;
-                if value != Expr::Read(place) {
-                    return Err(format!("local {dst} aliases a place but is assigned a computed value"));
+    /// The assignments that pass a jump's arguments to the parameters of its
+    /// target block. Arguments that read a parameter being assigned are staged
+    /// through temporaries, so the assignments act as one parallel copy.
+    fn edge_assigns(&mut self, succ: &NSuccessor) -> LResult<Vec<Stmt>> {
+        let params = self.body.blocks[bidx(succ.block)].params.clone();
+        let mut pairs: Vec<(usize, Expr)> = Vec::new();
+        for (p, a) in params.iter().zip(succ.args.iter()) {
+            match &self.slots[vidx(*p)] {
+                Slot::Erased => {}
+                Slot::Local(g) => {
+                    let e = self.value_of(vidx(a.value))?;
+                    if e != Expr::Read(Place::local(*g)) {
+                        pairs.push((*g, e));
+                    }
+                }
+                _ => {
+                    return Err("a block parameter that is an access or a place is not supported".into());
                 }
             }
-            other => return Err(format!("cannot assign to local {dst} ({other:?})")),
+        }
+        let overlaps = pairs.len() > 1
+            && pairs
+                .iter()
+                .any(|(_, e)| pairs.iter().any(|(g, _)| expr_reads_var(e, Var::Local(*g))));
+        let mut out = Vec::new();
+        if overlaps {
+            let mut staged = Vec::new();
+            for (g, e) in pairs {
+                let t = self.new_temp(self.locals[g].ty.clone());
+                out.push(Stmt::Assign {
+                    place: Place::local(t),
+                    value: e,
+                });
+                staged.push((g, t));
+            }
+            for (g, t) in staged {
+                out.push(Stmt::Assign {
+                    place: Place::local(g),
+                    value: Expr::Read(Place::local(t)),
+                });
+            }
+        } else {
+            for (g, e) in pairs {
+                out.push(Stmt::Assign {
+                    place: Place::local(g),
+                    value: e,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The block a branch goes to: the successor itself, or a new block that
+    /// first passes the arguments.
+    fn branch_target(
+        &mut self,
+        succ: &NSuccessor,
+        nblocks: usize,
+        extra: &mut Vec<CfgBlock>,
+    ) -> LResult<usize> {
+        let assigns = self.edge_assigns(succ)?;
+        if assigns.is_empty() {
+            return Ok(bidx(succ.block));
+        }
+        let id = nblocks + extra.len();
+        extra.push(CfgBlock {
+            stmts: assigns,
+            term: Term::Goto(bidx(succ.block)),
+        });
+        Ok(id)
+    }
+
+    fn assign_local(&mut self, dst: usize, value: Expr, out: &mut Vec<Stmt>) -> LResult<()> {
+        match &self.slots[dst] {
+            Slot::Local(g) => {
+                out.push(Stmt::Assign {
+                    place: Place::local(*g),
+                    value,
+                });
+                Ok(())
+            }
+            other => Err(format!("cannot assign to value {dst} ({other:?})")),
+        }
+    }
+
+    fn lower_define(&mut self, dst: usize, expr: &NExpr<'db>, out: &mut Vec<Stmt>) -> LResult<()> {
+        self.lower_expr(dst, expr, out)?;
+        // Temporary storage initialized from this value.
+        if let Some(roots) = self.temp_roots.get(&dst).cloned() {
+            for r in roots {
+                if let RootSlot::Local(g) = self.root_slots[r] {
+                    let value = self.value_of(dst)?;
+                    out.push(Stmt::Assign {
+                        place: Place::local(g),
+                        value,
+                    });
+                }
+            }
         }
         Ok(())
     }
 
-    fn lower_assign(&mut self, dst: usize, expr: &NExpr<'db>, out: &mut Vec<Stmt>) -> LResult<()> {
+    fn lower_unary(&mut self, op: SUnaryOp, value: &NOperand, out: &mut Vec<Stmt>) -> LResult<Expr> {
+        let (prim, overflow) = match op {
+            SUnaryOp::Neg(o) => (PrimOp::Neg, Some(o)),
+            SUnaryOp::Not => (PrimOp::Not, None),
+            SUnaryOp::BitNot => (PrimOp::BitNot, None),
+        };
+        let v = vidx(value.value);
+        let num = self.lw.num_of(self.value_ty(v))?;
+        let a = self.value_of(v)?;
+        self.with_overflow(overflow, |this| this.prim(prim, num, vec![a], out))
+    }
+
+    fn lower_binary(
+        &mut self,
+        op: SBinaryOp,
+        lhs: &NOperand,
+        rhs: &NOperand,
+        out: &mut Vec<Stmt>,
+    ) -> LResult<Expr> {
+        let (prim, overflow) = match op {
+            SBinaryOp::Add(o) => (PrimOp::Add, Some(o)),
+            SBinaryOp::Sub(o) => (PrimOp::Sub, Some(o)),
+            SBinaryOp::Mul(o) => (PrimOp::Mul, Some(o)),
+            SBinaryOp::Div(o) => (PrimOp::Div, Some(o)),
+            SBinaryOp::Rem => (PrimOp::Rem, None),
+            SBinaryOp::Shl => (PrimOp::Shl, None),
+            SBinaryOp::Shr => (PrimOp::Shr, None),
+            SBinaryOp::BitAnd => (PrimOp::And, None),
+            SBinaryOp::BitOr => (PrimOp::Or, None),
+            SBinaryOp::BitXor => (PrimOp::Xor, None),
+            SBinaryOp::Comp(c) => (
+                match c {
+                    CompBinOp::Eq => PrimOp::Eq,
+                    CompBinOp::NotEq => PrimOp::Ne,
+                    CompBinOp::Lt => PrimOp::Lt,
+                    CompBinOp::LtEq => PrimOp::Le,
+                    CompBinOp::Gt => PrimOp::Gt,
+                    CompBinOp::GtEq => PrimOp::Ge,
+                },
+                None,
+            ),
+            other @ SBinaryOp::Pow(_) => return Err(format!("operator {other:?} is not supported")),
+        };
+        let l = vidx(lhs.value);
+        let num = self.lw.num_of(self.value_ty(l))?;
+        let a = self.value_of(l)?;
+        let b = self.value_of(vidx(rhs.value))?;
+        self.with_overflow(overflow, |this| this.prim(prim, num, vec![a, b], out))
+    }
+
+    /// Run `f` with the overflow behaviour an operation names, if it names one.
+    fn with_overflow(
+        &mut self,
+        overflow: Option<Overflow>,
+        f: impl FnOnce(&mut Self) -> LResult<Expr>,
+    ) -> LResult<Expr> {
+        let saved = self.checked;
+        if let Some(o) = overflow {
+            self.checked = o == Overflow::Checked;
+        }
+        let result = f(self);
+        self.checked = saved;
+        result
+    }
+
+    fn lower_expr(&mut self, dst: usize, expr: &NExpr<'db>, out: &mut Vec<Stmt>) -> LResult<()> {
         let erased = matches!(self.slots[dst], Slot::Erased);
         match expr {
-            NExpr::Call { callee, args, effect_args, .. } => {
+            NExpr::Call {
+                callee,
+                args,
+                effect_args,
+                ..
+            } => {
                 if !effect_args.is_empty() {
                     return Err("calls with effect arguments are not supported".into());
                 }
@@ -816,79 +1144,64 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 if matches!(self.slots[dst], Slot::Carrier) {
                     Ok(())
                 } else {
-                    Err("a borrow that is not held by a carrier is not supported".into())
+                    Err("a borrow that is not held by an access value is not supported".into())
                 }
             }
-            NExpr::Use(op) if matches!(self.slots[dst], Slot::Carrier) => {
-                let _ = op;
+            NExpr::MakeView { .. } => {
+                if matches!(self.slots[dst], Slot::Alias(_)) {
+                    Ok(())
+                } else {
+                    Err("a view that is not an alias of its place is not supported".into())
+                }
+            }
+            NExpr::Forward { .. } | NExpr::ProjectValue { .. }
+                if matches!(self.slots[dst], Slot::Carrier) =>
+            {
                 Ok(())
             }
-            NExpr::Use(op) => {
-                let v = self.value_of(op.local.index_usize())?;
+            NExpr::Forward { .. } if matches!(self.slots[dst], Slot::Param(_)) => Ok(()),
+            NExpr::Forward { src } => {
+                let v = self.value_of(vidx(src.value))?;
                 self.assign_local(dst, v, out)
             }
-            NExpr::ReadPlace { place, .. } => {
+            NExpr::ProjectValue { value, path } => {
+                let base = vidx(value.value);
+                let mut place = match &self.slots[base] {
+                    Slot::Local(g) => Place::local(*g),
+                    Slot::Param(p) => Place::param(*p),
+                    Slot::Alias(p) => self.place(p)?,
+                    other => {
+                        return Err(format!("projection of value {base} ({other:?})"));
+                    }
+                };
+                self.data_steps(&path.0, &mut place)?;
+                self.assign_local(dst, Expr::Read(place), out)
+            }
+            NExpr::Load { place, .. } => {
+                if matches!(self.slots[dst], Slot::Carrier) {
+                    return Err("an access loaded from a place is not supported".into());
+                }
                 let p = self.place(place)?;
                 self.assign_local(dst, Expr::Read(p), out)
             }
             NExpr::Const(c) => {
-                let id = match c {
-                    SConst::Value(id) => *id,
-                    SConst::Ref(cref) => eval_const_ref(self.db(), *cref)
-                        .map_err(|e| format!("constant evaluation failed: {e:?}"))?,
-                };
+                let id = self.const_id(c)?;
                 let v = self.lw.const_expr(id)?;
                 self.assign_local(dst, v, out)
             }
             NExpr::Unary { op, value } => {
-                let prim = match op {
-                    HUnOp::Minus => PrimOp::Neg,
-                    HUnOp::Not => PrimOp::Not,
-                    HUnOp::BitNot => PrimOp::BitNot,
-                    other => return Err(format!("unary operator {other:?} is not supported")),
-                };
-                let num = self.lw.num_of(self.value_ty(value.local.index_usize()))?;
-                let a = self.value_of(value.local.index_usize())?;
-                let e = self.prim(prim, num, vec![a], out)?;
+                let e = self.lower_unary(*op, value, out)?;
                 self.assign_local(dst, e, out)
             }
             NExpr::Binary { op, lhs, rhs } => {
-                let prim = match op {
-                    HBinOp::Arith(a) => match a {
-                        ArithBinOp::Add => PrimOp::Add,
-                        ArithBinOp::Sub => PrimOp::Sub,
-                        ArithBinOp::Mul => PrimOp::Mul,
-                        ArithBinOp::Div => PrimOp::Div,
-                        ArithBinOp::Rem => PrimOp::Rem,
-                        ArithBinOp::BitAnd => PrimOp::And,
-                        ArithBinOp::BitOr => PrimOp::Or,
-                        ArithBinOp::BitXor => PrimOp::Xor,
-                        ArithBinOp::LShift => PrimOp::Shl,
-                        ArithBinOp::RShift => PrimOp::Shr,
-                        other => return Err(format!("operator {other:?} is not supported")),
-                    },
-                    HBinOp::Comp(c) => match c {
-                        CompBinOp::Eq => PrimOp::Eq,
-                        CompBinOp::NotEq => PrimOp::Ne,
-                        CompBinOp::Lt => PrimOp::Lt,
-                        CompBinOp::LtEq => PrimOp::Le,
-                        CompBinOp::Gt => PrimOp::Gt,
-                        CompBinOp::GtEq => PrimOp::Ge,
-                    },
-                    HBinOp::Logical(LogicalBinOp::And) => PrimOp::And,
-                    HBinOp::Logical(LogicalBinOp::Or) => PrimOp::Or,
-                    other => return Err(format!("operator {other:?} is not supported")),
-                };
-                let num = self.lw.num_of(self.value_ty(lhs.local.index_usize()))?;
-                let a = self.value_of(lhs.local.index_usize())?;
-                let b = self.value_of(rhs.local.index_usize())?;
-                let e = self.prim(prim, num, vec![a, b], out)?;
+                let e = self.lower_binary(*op, lhs, rhs, out)?;
                 self.assign_local(dst, e, out)
             }
-            NExpr::Cast { value, to } => {
-                let from = self.lw.num_of(self.value_ty(value.local.index_usize()))?;
+            NExpr::ScalarCast { value, to } => {
+                let v = vidx(value.value);
+                let from = self.lw.num_of(self.value_ty(v))?;
                 let to = self.lw.num_of(*to)?;
-                let a = self.value_of(value.local.index_usize())?;
+                let a = self.value_of(v)?;
                 let e = self.cast(from, to, a)?;
                 self.assign_local(dst, e, out)
             }
@@ -896,7 +1209,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 let Ty::Array { elem, len } = self.lw.lower_ty(*ty)? else {
                     return Err("array repeat of a non-array type".into());
                 };
-                let v = self.value_of(value.local.index_usize())?;
+                let v = self.value_of(vidx(value.value))?;
                 self.assign_local(
                     dst,
                     Expr::ArrayRepeat { elem: *elem, len, value: Box::new(v) },
@@ -907,7 +1220,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 let t = self.lw.lower_ty(*ty)?;
                 let mut vals = Vec::new();
                 for f in fields.iter() {
-                    vals.push(self.value_of(f.local.index_usize())?);
+                    vals.push(self.value_of(vidx(f.value))?);
                 }
                 let e = match t {
                     Ty::Struct(id) => Expr::MakeStruct { id, fields: vals },
@@ -916,13 +1229,16 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 };
                 self.assign_local(dst, e, out)
             }
-            NExpr::EnumMake { .. }
-            | NExpr::GetEnumTag { .. }
-            | NExpr::IsEnumVariant { .. }
-            | NExpr::ExtractEnumField { .. } => Err("enums are not supported".into()),
+            NExpr::EnumMake { .. } | NExpr::GetEnumTag { .. } | NExpr::IsEnumVariant { .. } => {
+                Err("enums are not supported".into())
+            }
             NExpr::CodeRegionRef { .. }
             | NExpr::CodeRegionOffset { .. }
             | NExpr::CodeRegionLen { .. } => Err("code regions are not supported".into()),
+            NExpr::StructuralRepack { .. } => {
+                Err("structural repacking of parameters is not supported".into())
+            }
+            NExpr::PointerCast { .. } => Err("raw pointers are not supported".into()),
         }
     }
 
@@ -936,7 +1252,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
         out: &mut Vec<Stmt>,
     ) -> LResult<()> {
         let db = self.db();
-        let BodyOwner::Func(func) = callee.owner(db) else {
+        let BodyOwner::Func(func, _) = callee.owner(db) else {
             return Err("call to something that is not a function".into());
         };
         if let Some((prim, aug)) = self.classify(func) {
@@ -948,7 +1264,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 "call to `{who}`, which has no body here (an unresolved trait method or an unsupported extern)"
             ));
         }
-        let inst = get_or_build_semantic_instance(db, callee);
+        let inst = SemanticInstance::new(db, callee);
         let id = self
             .lw
             .lower_instance(inst)
@@ -957,7 +1273,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
         // Erased arguments (unit) were not parameters; skip them.
         let live: Vec<&NOperand> = args
             .iter()
-            .filter(|a| !matches!(self.slots[a.local.index_usize()], Slot::Erased))
+            .filter(|a| !matches!(self.slots[vidx(a.value)], Slot::Erased))
             .collect();
         if live.len() != params.len() {
             return Err(format!(
@@ -969,9 +1285,9 @@ impl<'a, 'db> FnLower<'a, 'db> {
         let mut gargs = Vec::new();
         for (a, p) in live.iter().zip(params.iter()) {
             gargs.push(if p.by_ref {
-                Arg::Ref(self.carrier_place(a.local.index_usize())?)
+                Arg::Ref(self.carrier_place(vidx(a.value))?)
             } else {
-                Arg::Value(self.value_of(a.local.index_usize())?)
+                Arg::Value(self.value_of(vidx(a.value))?)
             });
         }
         let ret_unit = self.lw.module.functions[id].ret.is_none();
@@ -1059,13 +1375,13 @@ impl<'a, 'db> FnLower<'a, 'db> {
         if args.len() != prim.arity() {
             return Err(format!("{prim:?} called with {} arguments", args.len()));
         }
-        let first = args[0].local.index_usize();
+        let first = vidx(args[0].value);
         if aug {
             // `x += y`: the first argument is a borrow of the place.
             let place = self.carrier_place(first)?;
             let num = self.lw.num_of(self.value_ty(first))?;
             let cur = Expr::Read(place.clone());
-            let rhs = self.value_of(args[1].local.index_usize())?;
+            let rhs = self.value_of(vidx(args[1].value))?;
             let e = self.prim(prim, num, vec![cur, rhs], out)?;
             out.push(Stmt::Assign { place, value: e });
             return Ok(());
@@ -1073,7 +1389,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
         let num = self.lw.num_of(self.value_ty(first))?;
         let mut vals = Vec::new();
         for a in args {
-            vals.push(self.value_of(a.local.index_usize())?);
+            vals.push(self.value_of(vidx(a.value))?);
         }
         // A shift count may have another type; it is only used as a count.
         let e = self.prim(prim, num, vals, out)?;
@@ -1343,26 +1659,14 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 _ => {}
             }
         }
-        // Only compiler temporaries (not source variables, not flags) qualify.
-        let source: Vec<bool> = {
-            let mut s = vec![false; nloc];
-            for (i, slot) in self.slots.iter().enumerate() {
-                if let Slot::Local(g) = slot
-                    && self.body.locals[i].source.is_some()
-                {
-                    s[*g] = true;
-                }
-            }
-            s
-        };
+        // Only compiler temporaries (not source variables, block parameters or flags) qualify.
         let candidate: Vec<bool> = (0..nloc)
             .map(|g| {
-                !source[g]
+                !self.keep.contains(&g)
                     && defs[g] == 1
                     && uses[g] == 1
                     && def_block[g].is_some()
                     && use_blocks[g].iter().all(|&b| Some(b) == def_block[g])
-                    && self.local_is_temp(g)
             })
             .collect();
         for b in cfg.blocks.iter_mut() {
@@ -1403,13 +1707,6 @@ impl<'a, 'db> FnLower<'a, 'db> {
             }
             b.stmts = out;
         }
-    }
-
-    /// True for a GIR local that holds a compiler temporary (named `v{n}` for
-    /// an unnamed semantic local, or `t{n}`).
-    fn local_is_temp(&self, g: usize) -> bool {
-        let n = &self.locals[g].name;
-        n.starts_with('t') || n.starts_with('v')
     }
 }
 
@@ -1693,92 +1990,5 @@ fn subst_stmt(s: &mut Stmt, pending: &mut Vec<(usize, Expr)>) {
         }
         Stmt::Return(Some(e)) => subst_expr(e, pending),
         _ => {}
-    }
-}
-
-/// Small helper trait: cranelift entity ids as `usize`.
-trait IdxUsize {
-    fn index_usize(self) -> usize;
-}
-
-impl IdxUsize for hir::analysis::semantic::SLocalId {
-    fn index_usize(self) -> usize {
-        self.as_u32() as usize
-    }
-}
-
-impl IdxUsize for hir::analysis::semantic::SBlockId {
-    fn index_usize(self) -> usize {
-        self.as_u32() as usize
-    }
-}
-
-impl IdxUsize for hir::analysis::semantic::NBorrowRootId {
-    fn index_usize(self) -> usize {
-        self.as_u32() as usize
-    }
-}
-
-impl<'a, 'db> FnLower<'a, 'db> {
-    /// A compiler temporary that is assigned a scalar constant once and is
-    /// never written another way stands for that constant everywhere. The
-    /// assignment itself becomes dead and is removed later.
-    fn find_const_temps(&mut self) -> LResult<()> {
-        let n = self.body.locals.len();
-        let mut defs = vec![0usize; n];
-        let mut consts: Vec<Option<SConst<'db>>> = vec![None; n];
-        let root_local = |this: &Self, p: &NSPlace<'db>| -> Option<usize> {
-            match &p.root {
-                NSPlaceRoot::Root(r) => match this.body.borrow_roots.get(r.index_usize()) {
-                    Some(NBorrowRoot::LocalSlot { local }) => Some(local.index_usize()),
-                    _ => None,
-                },
-                NSPlaceRoot::CarrierDerefLocal(l) => Some(l.index_usize()),
-            }
-        };
-        for b in &self.body.blocks {
-            for s in &b.stmts {
-                match &s.kind {
-                    NSStmtKind::Assign { dst, expr } => {
-                        let d = dst.index_usize();
-                        defs[d] += 1;
-                        if let NExpr::Const(c) = expr {
-                            consts[d] = Some(c.clone());
-                        }
-                        if let NExpr::Borrow { place, .. } = expr
-                            && let Some(l) = root_local(self, place)
-                        {
-                            defs[l] += 2;
-                        }
-                    }
-                    NSStmtKind::Store { dst, .. } => {
-                        if let Some(l) = root_local(self, dst) {
-                            defs[l] += 2;
-                        }
-                    }
-                }
-            }
-        }
-        for i in 0..n {
-            if defs[i] != 1 || self.body.locals[i].source.is_some() {
-                continue;
-            }
-            let (Some(c), Slot::Local(_)) = (&consts[i], &self.slots[i]) else {
-                continue;
-            };
-            let id = match c {
-                SConst::Value(id) => *id,
-                SConst::Ref(cref) => match eval_const_ref(self.db(), *cref) {
-                    Ok(id) => id,
-                    Err(_) => continue,
-                },
-            };
-            if let Ok(e @ (Expr::ConstBool(_) | Expr::ConstU32(_) | Expr::ConstI32(_))) =
-                self.lw.const_expr(id)
-            {
-                self.const_of.insert(i, e);
-            }
-        }
-        Ok(())
     }
 }

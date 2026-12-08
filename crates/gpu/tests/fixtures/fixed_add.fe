@@ -9,7 +9,7 @@ struct Fixed10 {
 
 #[arithmetic(unchecked)]
 fn magnitude_less(_ a: Fixed10, _ b: Fixed10) -> bool {
-    let mut i: usize = 10
+    var i: usize = 10
     while i > 0 {
         i = i - 1
         if a.digits[i] != b.digits[i] {
@@ -21,8 +21,8 @@ fn magnitude_less(_ a: Fixed10, _ b: Fixed10) -> bool {
 
 #[arithmetic(unchecked)]
 fn add_magnitudes(_ res: mut Fixed10, _ a: Fixed10, _ b: Fixed10) {
-    let mut carry: u32 = 0
-    let mut i: usize = 0
+    var carry: u32 = 0
+    var i: usize = 0
     while i < 10 {
         let sum: u32 = a.digits[i] + b.digits[i] + carry
         res.digits[i] = sum & 8191
@@ -33,8 +33,8 @@ fn add_magnitudes(_ res: mut Fixed10, _ a: Fixed10, _ b: Fixed10) {
 
 #[arithmetic(unchecked)]
 fn subtract_magnitudes(_ res: mut Fixed10, _ larger: Fixed10, _ smaller: Fixed10) {
-    let mut borrow: u32 = 0
-    let mut i: usize = 0
+    var borrow: u32 = 0
+    var i: usize = 0
     while i < 10 {
         let biased: u32 = 8192 + larger.digits[i] - smaller.digits[i] - borrow
         res.digits[i] = biased & 8191
@@ -45,7 +45,7 @@ fn subtract_magnitudes(_ res: mut Fixed10, _ larger: Fixed10, _ smaller: Fixed10
 
 #[arithmetic(unchecked)]
 pub fn fixed_add(a: Fixed10, b: Fixed10) -> Fixed10 {
-    let mut r: Fixed10 = Fixed10 { sign: a.sign, digits: [0; 10] }
+    var r: Fixed10 = Fixed10 { sign: a.sign, digits: [0; 10] }
     if a.sign == b.sign {
         add_magnitudes(mut r, a, b)
     } else if magnitude_less(a, b) {
