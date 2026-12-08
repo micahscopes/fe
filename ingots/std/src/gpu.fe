@@ -1,0 +1,8 @@
+//! The root effect of the GPU target.
+
+/// The GPU root effect. A GPU entry receives its capabilities from it by
+/// declaring them in `uses`; nothing else can create one. It supplies no
+/// capabilities yet, so an entry that declares one is refused.
+pub struct Host { unsafe seal: Private }
+
+struct Private {}

@@ -14,10 +14,13 @@ pub enum Target {
     Native,
     /// WebAssembly: a 32-bit address space with native-style semantics.
     Wasm,
+    /// A shader target: a 32-bit address space and no contracts, operating
+    /// system or allocator.
+    Gpu,
 }
 
 impl Target {
-    pub const ALL: [Target; 3] = [Target::Evm, Target::Native, Target::Wasm];
+    pub const ALL: [Target; 4] = [Target::Evm, Target::Native, Target::Wasm, Target::Gpu];
 
     /// The target `name` names, as in `#[cfg(target = ..)]` and `fe.toml`.
     pub fn parse(name: &str) -> Option<Self> {
@@ -30,6 +33,7 @@ impl Target {
             Target::Evm => "evm",
             Target::Native => "native",
             Target::Wasm => "wasm",
+            Target::Gpu => "gpu",
         }
     }
 
@@ -39,13 +43,17 @@ impl Target {
             Target::Evm => 256,
             Target::Native => 64,
             Target::Wasm => 32,
+            Target::Gpu => 32,
         }
     }
 
     /// The memory layout of a scalar of `bits` bits. EVM memory packs a
     /// scalar into its bytes. On native and WebAssembly targets a scalar takes
     /// the integer type that holds it, as a Sonatina object field does: 1, 2,
-    /// 4, 8, 16 or 32 bytes, aligned to its size up to 16.
+    /// 4, 8, 16 or 32 bytes, aligned to its size up to 16. Shader languages
+    /// have no scalar narrower than 32 bits in host-visible memory, so on a
+    /// GPU target a scalar takes at least 4 bytes, rounded up to a power of two
+    /// and capped at 32, and is aligned to 4.
     pub fn scalar_memory_layout(self, bits: u16) -> MemoryLayout {
         match self {
             Target::Evm => MemoryLayout {
@@ -57,6 +65,13 @@ impl Target {
                 MemoryLayout {
                     size,
                     align: size.min(16),
+                }
+            }
+            Target::Gpu => {
+                let bytes = u64::from(bits).div_ceil(8).next_power_of_two();
+                MemoryLayout {
+                    size: bytes.clamp(4, 32),
+                    align: 4,
                 }
             }
         }
@@ -81,7 +96,10 @@ impl Target {
     /// Whether memory lays values out as Sonatina objects do, so that an
     /// aggregate in memory is an object in place. EVM memory packs fields.
     pub fn memory_has_object_layout(self) -> bool {
-        self != Target::Evm
+        match self {
+            Target::Evm => false,
+            Target::Native | Target::Wasm | Target::Gpu => true,
+        }
     }
 }
 

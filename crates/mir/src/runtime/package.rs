@@ -1609,6 +1609,7 @@ fn build_sectioned_package<'db>(
         Target::Evm => &[],
         Target::Native => &NativeRuntimeFunc::ALL,
         Target::Wasm => &NativeRuntimeFunc::WASM,
+        Target::Gpu => &[],
     };
     for func in runtime_funcs {
         roots.push(func.instance(db, top_mod)?);

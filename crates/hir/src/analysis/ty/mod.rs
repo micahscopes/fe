@@ -81,6 +81,7 @@ pub use provider::{
 const EVM_TARGET_TY_PATH: &[&str] = &["std", "evm", "EvmTarget"];
 const NATIVE_ROOT_EFFECT_TY_PATH: &[&str] = &["std", "native", "Host"];
 const WASM_ROOT_EFFECT_TY_PATH: &[&str] = &["std", "wasm", "Host"];
+const GPU_ROOT_EFFECT_TY_PATH: &[&str] = &["std", "gpu", "Host"];
 
 pub fn ty_is_borrow<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -968,7 +969,7 @@ pub fn resolve_contract_root_effect_ty<'db>(
 
 /// The type entries take their target capabilities from: `std::native::Host`
 /// for native `main` and tests, `std::wasm::Host` for WebAssembly exports and
-/// tests, else the contracts' root effect.
+/// tests, `std::gpu::Host` for GPU entries, else the contracts' root effect.
 pub fn resolve_func_root_effect_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
@@ -978,6 +979,7 @@ pub fn resolve_func_root_effect_ty<'db>(
         Target::Native => resolve_ty_path(db, NATIVE_ROOT_EFFECT_TY_PATH, scope, assumptions),
         Target::Evm => resolve_contract_root_effect_ty(db, scope, assumptions),
         Target::Wasm => resolve_ty_path(db, WASM_ROOT_EFFECT_TY_PATH, scope, assumptions),
+        Target::Gpu => resolve_ty_path(db, GPU_ROOT_EFFECT_TY_PATH, scope, assumptions),
     }
 }
 

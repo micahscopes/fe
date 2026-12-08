@@ -1419,6 +1419,13 @@ fn try_alloc_ptr(_ len: usize) -> Option<*u8> {
     if is_null(ptr) { Option::None } else { Option::Some(ptr) }
 }
 
+/// Allocation always fails: shader code has no allocator.
+#[cfg(target = "gpu")]
+#[inline(always)]
+fn try_alloc_ptr(_ len: usize) -> Option<*u8> {
+    Option::None
+}
+
 /// Releases an allocation made by `alloc_bytes` or `try_alloc_bytes`, or a
 /// resize of one.
 ///
@@ -1469,6 +1476,13 @@ unsafe fn try_realloc_bytes(_ ptr: *u8, used: usize, size: usize) -> Option<*u8>
 unsafe fn try_realloc_bytes(_ ptr: *u8, used: usize, size: usize) -> Option<*u8> {
     let resized = unsafe { try_realloc_raw(ptr, used, size) }
     if is_null(resized) { Option::None } else { Option::Some(resized) }
+}
+
+/// Resizing always fails: shader code has no allocator.
+#[cfg(target = "gpu")]
+#[inline(always)]
+unsafe fn try_realloc_bytes(_ ptr: *u8, used: usize, size: usize) -> Option<*u8> {
+    Option::None
 }
 
 /// Allocates `len` bytes, without initializing them or bounding `len`. The
