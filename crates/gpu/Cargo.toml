@@ -19,3 +19,5 @@ driver.workspace = true
 url.workspace = true
 num-bigint.workspace = true
 naga = { version = "29", default-features = false, features = ["wgsl-in", "wgsl-out"] }
+wgpu = { version = "29", default-features = false, features = ["std", "vulkan", "wgsl"] }
+pollster = "0.4"

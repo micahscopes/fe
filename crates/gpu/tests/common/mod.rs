@@ -6,6 +6,7 @@ use hir::hir_def::TopLevelMod;
 use std::path::PathBuf;
 use url::Url;
 
+pub mod cases;
 pub mod rng;
 pub mod vals;
 
