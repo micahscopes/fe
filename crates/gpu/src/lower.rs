@@ -340,6 +340,20 @@ impl<'db> Lowerer<'db> {
         fl.run()
     }
 
+    /// The shader type of `usize`. Shader integers are 32 bits wide, so this
+    /// holds only when the compilation target's `usize` is 32 bits.
+    fn usize_ty(&self) -> LResult<Ty> {
+        let db = self.db;
+        let target = db.compilation_settings().target(db);
+        match target.usize_bits() {
+            32 => Ok(Ty::U32),
+            bits => Err(format!(
+                "`usize` is {bits} bits under the `{}` compilation target; shader code needs a 32-bit `usize`",
+                target.name()
+            )),
+        }
+    }
+
     fn lower_ty(&mut self, ty: TyId<'db>) -> LResult<Ty> {
         let db = self.db;
         if let Some((_, inner)) = ty.as_capability(db) {
@@ -348,7 +362,8 @@ impl<'db> Lowerer<'db> {
         match ty.base_ty(db).data(db) {
             TyData::TyBase(TyBase::Prim(prim)) => match prim {
                 PrimTy::Bool => Ok(Ty::Bool),
-                PrimTy::U8 | PrimTy::U16 | PrimTy::U32 | PrimTy::Usize => Ok(Ty::U32),
+                PrimTy::U8 | PrimTy::U16 | PrimTy::U32 => Ok(Ty::U32),
+                PrimTy::Usize => self.usize_ty(),
                 PrimTy::I32 => Ok(Ty::I32),
                 PrimTy::Array => {
                     let (_, args) = ty.decompose_ty_app(db);
@@ -398,7 +413,11 @@ impl<'db> Lowerer<'db> {
                 PrimTy::Bool => Num { kind: NumKind::Bool, bits: 1 },
                 PrimTy::U8 => Num { kind: NumKind::U32, bits: 8 },
                 PrimTy::U16 => Num { kind: NumKind::U32, bits: 16 },
-                PrimTy::U32 | PrimTy::Usize => Num { kind: NumKind::U32, bits: 32 },
+                PrimTy::U32 => Num { kind: NumKind::U32, bits: 32 },
+                PrimTy::Usize => {
+                    self.usize_ty()?;
+                    Num { kind: NumKind::U32, bits: 32 }
+                }
                 PrimTy::I32 => Num { kind: NumKind::I32, bits: 32 },
                 other => {
                     return Err(format!("numeric type {other:?} is not supported"));

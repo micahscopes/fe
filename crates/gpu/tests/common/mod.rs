@@ -1,8 +1,10 @@
 #![allow(dead_code)]
 
 use common::InputDb;
+use common::compilation::Target;
 use driver::DriverDataBase;
 use hir::hir_def::TopLevelMod;
+use salsa::Setter;
 use std::path::PathBuf;
 use url::Url;
 
@@ -10,13 +12,23 @@ pub mod cases;
 pub mod rng;
 pub mod vals;
 
-/// Load a fixture from `tests/fixtures`, check that Fe accepts it, and run `f`
-/// on its top-level module.
+/// Load a fixture from `tests/fixtures`, check that Fe accepts it under the GPU target, and
+/// run `f` on its top-level module.
 pub fn with_fixture<R>(
     name: &str,
     f: impl for<'db> FnOnce(&'db DriverDataBase, TopLevelMod<'db>) -> R,
 ) -> R {
+    with_fixture_for(name, Target::Gpu, f)
+}
+
+/// As `with_fixture`, compiling for `target`.
+pub fn with_fixture_for<R>(
+    name: &str,
+    target: Target,
+    f: impl for<'db> FnOnce(&'db DriverDataBase, TopLevelMod<'db>) -> R,
+) -> R {
     let mut db = DriverDataBase::default();
+    db.compilation_settings().set_target(&mut db).to(target);
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(name);
@@ -52,4 +64,17 @@ pub fn naga_roundtrip(src: &str) -> Result<String, String> {
     .map_err(|e| format!("{e:?}\n{src}"))?;
     naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
         .map_err(|e| format!("{e:?}"))
+}
+
+/// The formatted front-end diagnostics of the standalone Fe file `source`, checked for
+/// `target`. Empty when the file is accepted.
+pub fn diagnostics_for(name: &str, source: &str, target: Target) -> String {
+    let mut db = DriverDataBase::default();
+    db.compilation_settings().set_target(&mut db).to(target);
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+    let url = Url::from_file_path(&path).expect("absolute fixture path");
+    db.workspace().touch(&mut db, url.clone(), Some(source.to_string()));
+    let file = db.workspace().get(&db, &url).expect("file should be loaded");
+    let top_mod = db.top_mod(file);
+    db.run_on_top_mod(top_mod).format_diags(&db)
 }

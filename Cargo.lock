@@ -2670,6 +2670,7 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "pollster",
+ "salsa",
  "url",
  "wgpu",
 ]
