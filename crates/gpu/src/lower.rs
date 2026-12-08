@@ -307,6 +307,7 @@ impl<'db> Lowerer<'db> {
             params: Vec::new(),
             param_of_idx: HashMap::new(),
             carriers: HashMap::new(),
+            const_of: HashMap::new(),
             temps: 0,
         };
         fl.run()
@@ -439,6 +440,8 @@ struct FnLower<'a, 'db> {
     params: Vec<Param>,
     param_of_idx: HashMap<usize, usize>,
     carriers: HashMap<usize, Place>,
+    /// Compiler temporaries that are assigned one scalar constant and nothing else.
+    const_of: HashMap<usize, Expr>,
     temps: usize,
 }
 
@@ -450,6 +453,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
     fn run(&mut self) -> LResult<Function> {
         self.classify_locals()?;
         self.find_carriers()?;
+        self.find_const_temps()?;
         let mut blocks = Vec::new();
         let n = self.body.blocks.len();
         for bi in 0..n {
@@ -635,6 +639,9 @@ impl<'a, 'db> FnLower<'a, 'db> {
 
     /// The value of a local as an expression.
     fn value_of(&self, local: usize) -> LResult<Expr> {
+        if let Some(c) = self.const_of.get(&local) {
+            return Ok(c.clone());
+        }
         match &self.slots[local] {
             Slot::Local(g) => Ok(Expr::Read(Place::local(*g))),
             Slot::Param(p) => Ok(Expr::Read(Place::param(*p))),
@@ -688,7 +695,8 @@ impl<'a, 'db> FnLower<'a, 'db> {
 
     fn carrier_place(&self, local: usize) -> LResult<Place> {
         match &self.slots[local] {
-            Slot::RefParam(p) => Ok(Place::param(*p)),
+            Slot::RefParam(p) | Slot::Param(p) => Ok(Place::param(*p)),
+            Slot::Local(g) => Ok(Place::local(*g)),
             Slot::Carrier => self
                 .carriers
                 .get(&local)
@@ -783,8 +791,11 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 value,
             }),
             Slot::Alias(p) => {
+                // The local names a place that already holds the value.
                 let place = self.place(p)?;
-                out.push(Stmt::Assign { place, value });
+                if value != Expr::Read(place) {
+                    return Err(format!("local {dst} aliases a place but is assigned a computed value"));
+                }
             }
             other => return Err(format!("cannot assign to local {dst} ({other:?})")),
         }
@@ -1705,5 +1716,69 @@ impl IdxUsize for hir::analysis::semantic::SBlockId {
 impl IdxUsize for hir::analysis::semantic::NBorrowRootId {
     fn index_usize(self) -> usize {
         self.as_u32() as usize
+    }
+}
+
+impl<'a, 'db> FnLower<'a, 'db> {
+    /// A compiler temporary that is assigned a scalar constant once and is
+    /// never written another way stands for that constant everywhere. The
+    /// assignment itself becomes dead and is removed later.
+    fn find_const_temps(&mut self) -> LResult<()> {
+        let n = self.body.locals.len();
+        let mut defs = vec![0usize; n];
+        let mut consts: Vec<Option<SConst<'db>>> = vec![None; n];
+        let root_local = |this: &Self, p: &NSPlace<'db>| -> Option<usize> {
+            match &p.root {
+                NSPlaceRoot::Root(r) => match this.body.borrow_roots.get(r.index_usize()) {
+                    Some(NBorrowRoot::LocalSlot { local }) => Some(local.index_usize()),
+                    _ => None,
+                },
+                NSPlaceRoot::CarrierDerefLocal(l) => Some(l.index_usize()),
+            }
+        };
+        for b in &self.body.blocks {
+            for s in &b.stmts {
+                match &s.kind {
+                    NSStmtKind::Assign { dst, expr } => {
+                        let d = dst.index_usize();
+                        defs[d] += 1;
+                        if let NExpr::Const(c) = expr {
+                            consts[d] = Some(c.clone());
+                        }
+                        if let NExpr::Borrow { place, .. } = expr
+                            && let Some(l) = root_local(self, place)
+                        {
+                            defs[l] += 2;
+                        }
+                    }
+                    NSStmtKind::Store { dst, .. } => {
+                        if let Some(l) = root_local(self, dst) {
+                            defs[l] += 2;
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            if defs[i] != 1 || self.body.locals[i].source.is_some() {
+                continue;
+            }
+            let (Some(c), Slot::Local(_)) = (&consts[i], &self.slots[i]) else {
+                continue;
+            };
+            let id = match c {
+                SConst::Value(id) => *id,
+                SConst::Ref(cref) => match eval_const_ref(self.db(), *cref) {
+                    Ok(id) => id,
+                    Err(_) => continue,
+                },
+            };
+            if let Ok(e @ (Expr::ConstBool(_) | Expr::ConstU32(_) | Expr::ConstI32(_))) =
+                self.lw.const_expr(id)
+            {
+                self.const_of.insert(i, e);
+            }
+        }
+        Ok(())
     }
 }

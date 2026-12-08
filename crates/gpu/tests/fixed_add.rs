@@ -93,7 +93,7 @@ fn cases() -> Vec<(Vec<u32>, u32, Vec<u32>, u32)> {
     out.push((max.clone(), 0, max.clone(), 1));
     let mut rng = Rng(0xD1B54A32D192ED03);
     while out.len() < 1000 + 80 {
-        let gen = |rng: &mut Rng| -> Vec<u32> {
+        let make = |rng: &mut Rng| -> Vec<u32> {
             // mix of dense, sparse and near-extreme digits
             (0..L)
                 .map(|_| match rng.below(4) {
@@ -103,8 +103,8 @@ fn cases() -> Vec<(Vec<u32>, u32, Vec<u32>, u32)> {
                 })
                 .collect()
         };
-        let a = gen(&mut rng);
-        let b = if rng.below(8) == 0 { a.clone() } else { gen(&mut rng) };
+        let a = make(&mut rng);
+        let b = if rng.below(8) == 0 { a.clone() } else { make(&mut rng) };
         out.push((a, rng.below(2), b, rng.below(2)));
     }
     out
