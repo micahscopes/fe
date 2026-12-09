@@ -32,8 +32,28 @@ pub fn resolve_core_trait<'db>(
     scope: ScopeId<'db>,
     segments: &[&str],
 ) -> Option<Trait<'db>> {
+    resolve_lib_trait_def(db, scope, "core", segments)
+}
+
+/// Resolve a trait of the standard library by an explicit trait path, excluding the "std" root
+/// segment. As `resolve_core_trait`, this finds the definition without lowering generic
+/// arguments, so it also resolves a trait that takes some (`resolve_lib_trait_path` does not).
+pub fn resolve_std_trait<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    segments: &[&str],
+) -> Option<Trait<'db>> {
+    resolve_lib_trait_def(db, scope, "std", segments)
+}
+
+fn resolve_lib_trait_def<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    root: &str,
+    segments: &[&str],
+) -> Option<Trait<'db>> {
     let (module_segments, [trait_name]) = segments.split_last_chunk::<1>()?;
-    let mut module_path = lib_root_path(db, scope, "core");
+    let mut module_path = lib_root_path(db, scope, root);
 
     for segment in module_segments {
         module_path = module_path.push_str(db, segment);
@@ -275,6 +295,10 @@ define_runtime_intrinsics! {
     IntrinsicKeccak256 => (Core, ["intrinsic", "__keccak256"]),
     IntrinsicKeccakWords => (Core, ["intrinsic", "__keccak_words"]),
     Clear => (Core, ["intrinsic", "clear"]),
+    GpuGlobalX => (Std, ["gpu", "sys_gpu_global_x"]),
+    GpuLen => (Std, ["gpu", "sys_gpu_len"]),
+    GpuLoad => (Std, ["gpu", "sys_gpu_load"]),
+    GpuStore => (Std, ["gpu", "sys_gpu_store"]),
 }
 
 impl RuntimeBuiltinFuncKind {
