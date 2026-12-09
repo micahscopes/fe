@@ -1,0 +1,87 @@
+//! Fields for the transform.
+//!
+//! `Field` is a commutative ring with `-1 != 1` whose non-zero elements have
+//! inverses. `NttField` adds `primitive_root(n)`: an element `r` with `r^n = 1`
+//! and `r^(n/q) != 1` for every prime `q` dividing `n`, defined when `n`
+//! divides the order of the multiplicative group. `primitive_root` returns a
+//! fixed root per size, so the roots a transform derives (`w^|F|`, `w^|G|`)
+//! agree with the field's own choice for the smaller sizes.
+//!
+//! `Fp<P, G>` is the integers modulo the prime `P` with `G` a generator of the
+//! multiplicative group. Products of two residues are formed in `u64`, so `P`
+//! must be below 2^32; a larger prime overflows. A target that needs another
+//! arithmetic (a Montgomery form, for example) supplies another type that
+//! implements `Field`; no algorithm in this ingot names a particular field.
+
+use core::{Copy, Add, Sub, Mul, Eq}
+
+pub trait Field: Copy + Eq + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> {
+    fn zero() -> Self
+    fn one() -> Self
+    fn from_u64(_ v: u64) -> Self
+    /// The multiplicative inverse of a non-zero element.
+    fn inv(self) -> Self
+}
+
+pub trait NttField: Field {
+    /// A primitive n-th root of unity; n must divide the multiplicative group's order.
+    fn primitive_root(_ n: usize) -> Self
+}
+
+/// Integers modulo the prime `P`, with `G` a generator of the multiplicative
+/// group. Requires `P < 2^32`.
+pub struct Fp<const P: u64, const G: u64> { pub v: u64 }
+
+impl<const P: u64, const G: u64> Copy for Fp<P, G> {}
+impl<const P: u64, const G: u64> Eq for Fp<P, G> {
+    fn eq(self, _ other: Self) -> bool { self.v == other.v }
+}
+impl<const P: u64, const G: u64> Add for Fp<P, G> {
+    fn add(own self, _ other: own Self) -> Self { Fp { v: (self.v + other.v) % P } }
+}
+impl<const P: u64, const G: u64> Sub for Fp<P, G> {
+    fn sub(own self, _ other: own Self) -> Self { Fp { v: (self.v + P - other.v) % P } }
+}
+impl<const P: u64, const G: u64> Mul for Fp<P, G> {
+    fn mul(own self, _ other: own Self) -> Self { Fp { v: (self.v * other.v) % P } }
+}
+
+/// `b^e` by repeated squaring.
+pub fn pow<K: Field>(_ b: own K, _ e: u64) -> K {
+    var acc = K::one()
+    var base = b
+    var k = e
+    while k > 0 {
+        if k % 2 == 1 { acc = acc * base }
+        base = base * base
+        k = k / 2
+    }
+    acc
+}
+
+/// `b^e` for a `usize` exponent; the exponent must fit in `u64`.
+pub fn pow_size<K: Field>(_ b: own K, _ e: usize) -> K {
+    let m: u64 = e.downcast().unwrap()
+    pow(b, m)
+}
+
+impl<const P: u64, const G: u64> Field for Fp<P, G> {
+    fn zero() -> Self { Fp { v: 0 } }
+    fn one() -> Self { Fp { v: 1 } }
+    fn from_u64(_ v: u64) -> Self { Fp { v: v % P } }
+    /// Fermat's little theorem: `inv(0)` is 0.
+    fn inv(self) -> Self { pow(self, P - 2) }
+}
+
+impl<const P: u64, const G: u64> NttField for Fp<P, G> {
+    fn primitive_root(_ n: usize) -> Self {
+        let m: u64 = n.downcast().unwrap()
+        assert((P - 1) % m == 0)
+        pow(Fp<P, G> { v: G }, (P - 1) / m)
+    }
+}
+
+/// Modulus 17, generator 3; 2-adicity 4, so transform sizes up to 16.
+pub type F17 = Fp<17, 3>
+/// Modulus 2^31 - 2^27 + 1, generator 31; 2-adicity 27.
+pub type BabyBear = Fp<2013265921, 31>
