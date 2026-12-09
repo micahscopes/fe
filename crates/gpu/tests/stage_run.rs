@@ -12,16 +12,14 @@ mod common;
 
 use ::common::compilation::Target;
 use common::rng::Rng;
-use common::{diagnostics_for, find_func, naga_roundtrip, with_fixture, with_source};
+use common::{device, diagnostics_for, find_func, naga_roundtrip, with_fixture, with_source};
 use fe_gpu::gir::{Access, Binding, Manifest, Module, Ty, Val};
-use fe_gpu::interp::{StageState, run, run_stage};
+use fe_gpu::interp::{Dispatch, StageState, run, run_dispatch};
 use fe_gpu::lower::{Options, lower_function, lower_function_with};
 use hir::analysis::ty::corelib::{
     RuntimeBuiltinFuncKind, resolve_lib_func_path, runtime_builtin_func_kind,
 };
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 const WGSL_DIR: &str = "/lab/argot/archives/gpu-codegen/experiment/wgsl";
 const WORKGROUP: usize = 64;
@@ -125,141 +123,29 @@ fn interpret(
         buffers: buffers.clone(),
         global_x: 0,
     };
-    for x in 0..THREADS {
-        state.global_x = x as u32;
-        run_stage(module, root, &mut state).unwrap_or_else(|e| panic!("invocation {x}: {e}"));
-    }
+    let outcome = run_dispatch(module, root, &mut state, THREADS as u32)
+        .unwrap_or_else(|e| panic!("interpreter: {e}"));
+    assert_eq!(outcome, Dispatch::Completed, "no invocation of these cases faults");
     state.buffers
 }
 
 // ----- the adapter -----
 
-struct Gpu {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-}
-
-fn open() -> (Gpu, String) {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
-    let want = std::env::var("FE_GPU_ADAPTER").ok().filter(|s| !s.is_empty());
-    let adapter = match &want {
-        Some(w) => adapters
-            .iter()
-            .find(|a| a.get_info().name.to_lowercase().contains(&w.to_lowercase()))
-            .unwrap_or_else(|| panic!("no adapter matches FE_GPU_ADAPTER={w}")),
-        None => adapters
-            .first()
-            .expect("no wgpu adapter found (is a Vulkan ICD visible?)"),
-    };
-    let name = adapter.get_info().name;
-    let (device, queue) =
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-            .expect("request_device");
-    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
-    let sink = errors.clone();
-    device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
-        sink.lock().unwrap().push(e.to_string());
-    }));
-    (Gpu { device, queue }, name)
-}
-
-fn pop_check(scope: wgpu::ErrorScopeGuard, what: &str) {
-    if let Some(e) = pollster::block_on(scope.pop()) {
-        panic!("{what}: {e}");
-    }
-}
-
-fn to_bytes(words: &[u32]) -> Vec<u8> {
-    words.iter().flat_map(|w| w.to_le_bytes()).collect()
-}
-
 /// Bind every buffer of `buffers` at its slot, dispatch `WORKGROUPS` workgroups and read back
-/// `output`. Returns the output words, the milliseconds spent creating the pipeline and the
-/// adapter name.
+/// `output`. `status` says whether the shader has a status binding; no invocation of a case of
+/// these tests may fault, so the word must stay zero. Returns the output words, the milliseconds
+/// spent creating the pipeline and the adapter name.
 fn run_on_gpu(
     text: &str,
     buffers: &BTreeMap<u32, Vec<u32>>,
     output: u32,
+    status: bool,
 ) -> (Vec<u32>, f64, String) {
-    let (g, adapter) = open();
-    let scope = g.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let module = g.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("stage"),
-        source: wgpu::ShaderSource::Wgsl(text.into()),
-    });
-    pop_check(scope, "create_shader_module");
-    let scope = g.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let t = Instant::now();
-    let pipeline = g.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("stage"),
-        layout: None,
-        module: &module,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    pop_check(scope, "create_compute_pipeline");
-    let pipeline_ms = t.elapsed().as_secs_f64() * 1000.0;
-
-    let usage =
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-    let mut gpu_buffers = BTreeMap::new();
-    for (slot, data) in buffers {
-        let buf = g.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("slot"),
-            size: (data.len() * 4) as u64,
-            usage,
-            mapped_at_creation: false,
-        });
-        g.queue.write_buffer(&buf, 0, &to_bytes(data));
-        gpu_buffers.insert(*slot, buf);
+    let run = device::run_stage(text, buffers, output, WORKGROUPS as u32, status);
+    if let Some(word) = run.status {
+        assert_eq!(word, 0, "an invocation reported a fault");
     }
-    let entries: Vec<_> = gpu_buffers
-        .iter()
-        .map(|(slot, buf)| wgpu::BindGroupEntry {
-            binding: *slot,
-            resource: buf.as_entire_binding(),
-        })
-        .collect();
-    let group = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &entries,
-    });
-    let out_bytes = (buffers[&output].len() * 4) as u64;
-    let staging = g.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("staging"),
-        size: out_bytes,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let scope = g.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let mut enc = g.device.create_command_encoder(&Default::default());
-    {
-        let mut pass = enc.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(WORKGROUPS as u32, 1, 1);
-    }
-    enc.copy_buffer_to_buffer(&gpu_buffers[&output], 0, &staging, 0, out_bytes);
-    g.queue.submit([enc.finish()]);
-    let slot = Arc::new(Mutex::new(None));
-    let s2 = slot.clone();
-    staging
-        .slice(..)
-        .map_async(wgpu::MapMode::Read, move |r| *s2.lock().unwrap() = Some(r));
-    g.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
-    slot.lock().unwrap().take().expect("map callback ran").expect("map ok");
-    pop_check(scope, "dispatch");
-    let view = staging.slice(..).get_mapped_range();
-    let out: Vec<u32> = view
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    drop(view);
-    staging.unmap();
-    (out, pipeline_ms, adapter)
+    (run.output, run.pipeline_ms, run.adapter)
 }
 
 fn mismatches(got: &[u32], want: &[u32]) -> usize {
@@ -290,16 +176,18 @@ fn run_case(case: Case) {
         let slots: Vec<u32> = manifest.buffers.iter().map(|b| b.slot).collect();
         assert_eq!(slots, case.buffers.keys().copied().collect::<Vec<_>>());
 
-        let (gpu_out, pipeline_ms, adapter) = run_on_gpu(&text, &case.buffers, case.output);
+        let (gpu_out, pipeline_ms, adapter) =
+            run_on_gpu(&text, &case.buffers, case.output, manifest.status);
         let interp_out = interpret(&lowered.module, lowered.root, &case.buffers);
         let mismatches_oracle = mismatches(&gpu_out, &case.want);
         let mismatches_interp = mismatches(&gpu_out, &interp_out[&case.output]);
         println!("ADAPTER {adapter}");
         println!(
-            "STAGERUN {} bytes={} bindings={} elements={} mismatches_oracle={} mismatches_interp={} pipeline_ms={:.2}",
+            "STAGERUN {} bytes={} bindings={} status_binding={} elements={} mismatches_oracle={} mismatches_interp={} pipeline_ms={:.2}",
             case.name,
             text.len(),
             manifest.buffers.len(),
+            manifest.status as u8,
             N,
             mismatches_oracle,
             mismatches_interp,
@@ -418,14 +306,17 @@ pub fn main() uses (at: Invocation, a: ReadBuffer<0, u32>, b: mut WriteBuffer<0,
                     slot: 0,
                     elem: Ty::U32,
                     access: Access::ReadWrite
-                }]
+                }],
+                // `load` and `store` check their index against the length of the buffer.
+                status: true,
             })
         );
         let text = fe_gpu::wgsl::print_module(&lowered.module).expect("print");
         naga_roundtrip(&text).unwrap_or_else(|e| panic!("naga rejected:\n{e}"));
-        assert_eq!(text.matches("@binding(").count(), 1, "{text}");
+        assert_eq!(text.matches("@group(0) @binding(").count(), 1, "{text}");
+        assert_eq!(text.matches("@group(1) @binding(0)").count(), 1, "{text}");
         assert!(
-            text.contains("@binding(0) var<storage, read_write> buf0: array<u32>;"),
+            text.contains("@group(0) @binding(0) var<storage, read_write> buf0: array<u32>;"),
             "{text}"
         );
         let input = words(0x5eed_0005, N);
@@ -433,7 +324,7 @@ pub fn main() uses (at: Invocation, a: ReadBuffer<0, u32>, b: mut WriteBuffer<0,
         let want: Vec<u32> = input.iter().map(|w| w.wrapping_add(1)).collect();
         let interp = interpret(&lowered.module, lowered.root, &buffers);
         assert_eq!(mismatches(&interp[&0], &want), 0, "interpreter vs oracle");
-        let (gpu_out, _, _) = run_on_gpu(&text, &buffers, 0);
+        let (gpu_out, _, _) = run_on_gpu(&text, &buffers, 0, true);
         assert_eq!(mismatches(&gpu_out, &want), 0, "adapter vs oracle");
         println!("IN_PLACE bindings=1 mismatches=0");
     });

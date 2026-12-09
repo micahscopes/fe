@@ -1,0 +1,12 @@
+// F4: an index into a fixed local array. `src[i] % 5` is 4 for some inputs, one past the end.
+
+use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
+
+pub fn main() uses (at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>) {
+    let i: usize = at.global_x() as usize
+    if i < src.len() {
+        let table: [u32; 4] = [10, 20, 30, 40]
+        let k: usize = (src.load(i) % 5) as usize
+        dst.store(i, table[k])
+    }
+}

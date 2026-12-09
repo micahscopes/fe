@@ -1,7 +1,8 @@
 //! An interpreter for GIR. Operations are exactly as defined in `gir.rs`:
 //! arithmetic wraps, shift counts must already be in range, and a division by
 //! zero or an out-of-range index is an error (the lowering is responsible for
-//! guarding them).
+//! guarding them). `Fault(code)` is not such an error but a result: `EvalError::Fault` is the
+//! ordinary way for an invocation to end.
 
 use crate::gir::*;
 
@@ -159,6 +160,49 @@ pub fn run_stage(module: &Module, func: FuncId, state: &mut StageState) -> Resul
     let result = it.call(func, Vec::new());
     *state = it.stage;
     result.map(|_| ())
+}
+
+/// What a dispatch of a stage did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dispatch {
+    /// Every invocation finished.
+    Completed,
+    /// At least one invocation faulted. `code` is that of the lowest-numbered one; the buffers
+    /// are unspecified, as they are on a device.
+    Faulted { code: u32, invocation: u32 },
+}
+
+impl Dispatch {
+    pub fn faulted(self) -> bool {
+        matches!(self, Dispatch::Faulted { .. })
+    }
+}
+
+/// Run the stage whose root is `func` for the invocations `0..invocations`, in increasing order,
+/// and report whether any of them faulted. Every invocation runs, as on a device. An error that
+/// is not a `Fault` (an index outside a buffer that the lowering should have guarded, say) is
+/// returned as an error: it is a defect, not a result.
+pub fn run_dispatch(
+    module: &Module,
+    func: FuncId,
+    state: &mut StageState,
+    invocations: u32,
+) -> Result<Dispatch, EvalError> {
+    let mut first = None;
+    for x in 0..invocations {
+        state.global_x = x;
+        match run_stage(module, func, state) {
+            Ok(()) => {}
+            Err(EvalError::Fault(code)) => {
+                first.get_or_insert((code, x));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(match first {
+        None => Dispatch::Completed,
+        Some((code, invocation)) => Dispatch::Faulted { code, invocation },
+    })
 }
 
 impl<'m> Interp<'m> {

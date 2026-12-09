@@ -147,6 +147,7 @@ fn dispatch(
     input_words: &[u32],
     n: usize,
     lay: &Layout,
+    status: bool,
 ) -> Vec<u32> {
     let in_bytes = (n * lay.in_stride) as u64;
     let out_bytes = (n * lay.out_stride) as u64;
@@ -172,14 +173,42 @@ fn dispatch(
     });
     g.queue.write_buffer(&input, 0, &to_bytes(input_words));
     let group = bind(g, pipeline, &input, &output);
+    // A kernel from which a fault is reachable has a status word at group 1; it starts zeroed.
+    let status_buf = status.then(|| {
+        g.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("status"),
+            size: 4,
+            usage: usage(wgpu::BufferUsages::COPY_SRC),
+            mapped_at_creation: false,
+        })
+    });
+    let status_staging = g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("status staging"),
+        size: 4,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let status_group = status_buf.as_ref().map(|b| {
+        g.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(1),
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: b.as_entire_binding() }],
+        })
+    });
     let mut enc = g.device.create_command_encoder(&Default::default());
     {
         let mut pass = enc.begin_compute_pass(&Default::default());
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
+        if let Some(sg) = &status_group {
+            pass.set_bind_group(1, sg, &[]);
+        }
         pass.dispatch_workgroups(n.div_ceil(WORKGROUP) as u32, 1, 1);
     }
     enc.copy_buffer_to_buffer(&output, 0, &staging, 0, out_bytes);
+    if let Some(b) = &status_buf {
+        enc.copy_buffer_to_buffer(b, 0, &status_staging, 0, 4);
+    }
     g.queue.submit([enc.finish()]);
     let slot = Arc::new(Mutex::new(None));
     let s2 = slot.clone();
@@ -190,6 +219,18 @@ fn dispatch(
     let out: Vec<u32> = view.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
     drop(view);
     staging.unmap();
+    if status {
+        let slot = Arc::new(Mutex::new(None));
+        let s2 = slot.clone();
+        status_staging.slice(..).map_async(wgpu::MapMode::Read, move |r| *s2.lock().unwrap() = Some(r));
+        g.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        slot.lock().unwrap().take().expect("map callback ran").expect("map ok");
+        let view = status_staging.slice(..).get_mapped_range();
+        let word = u32::from_le_bytes(view[..4].try_into().unwrap());
+        drop(view);
+        status_staging.unmap();
+        assert_eq!(word, 0, "a kernel of this corpus reported a fault");
+    }
     out
 }
 
@@ -220,6 +261,8 @@ fn run_variant(
     adapter: &mut Option<AdapterDesc>,
 ) -> Row {
     let lay = layout_of(text);
+    let status = text.contains("@group(1) @binding(0)");
+    println!("GPUSTATUS {} variant={variant} status_binding={}", k.name, status as u8);
     let first = &cases[0];
     let first_in = first.input_words();
     assert_eq!(first_in.len() * 4, lay.in_stride, "{}: input stride from the printed text", k.name);
@@ -254,7 +297,7 @@ fn run_variant(
         // (c) first dispatch of one element, to the end of the wait
         let scope = g.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let t = Instant::now();
-        let out = dispatch(&g, &pipeline, &first_in, 1, &lay);
+        let out = dispatch(&g, &pipeline, &first_in, 1, &lay, status);
         timing.first_dispatch_ms.push(ms(t.elapsed()));
         pop_check(scope, &format!("{} {variant}: first dispatch", k.name));
         assert_eq!(out, first.want, "{} {variant}: first element", k.name);
@@ -265,7 +308,7 @@ fn run_variant(
                 all_in.extend(c.input_words());
             }
             let scope = g.device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let out = dispatch(&g, &pipeline, &all_in, cases.len(), &lay);
+            let out = dispatch(&g, &pipeline, &all_in, cases.len(), &lay, status);
             pop_check(scope, &format!("{} {variant}: full dispatch", k.name));
             let w = lay.out_stride / 4;
             for (i, c) in cases.iter().enumerate() {

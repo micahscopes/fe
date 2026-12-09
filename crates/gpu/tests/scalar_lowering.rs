@@ -1,8 +1,8 @@
 mod common;
 
 use common::rng::Rng;
-use fe_gpu::gir::Val;
-use fe_gpu::interp::run;
+use fe_gpu::gir::{FaultKind, Val};
+use fe_gpu::interp::{EvalError, run};
 use fe_gpu::lower::{Options, lower_function, lower_function_with};
 
 fn helper(a: u32, b: u32) -> u32 {
@@ -52,13 +52,22 @@ fn scalar_lowering() {
     });
 }
 
+/// Checked arithmetic lowers to a test and a fault. The interpreter ends the invocation with
+/// the fault's code, and the printed module validates.
 #[test]
-fn checked_arithmetic_is_rejected() {
+fn checked_arithmetic_lowers_to_a_fault() {
     common::with_fixture("checked.fe", |db, top_mod| {
         let f = common::find_func(db, top_mod, "checked_add").expect("checked_add");
-        let err = lower_function(db, f).err().expect("checked arithmetic must be rejected");
-        assert!(err.message.contains("fault"), "{err}");
-        assert_eq!(err.function, "checked_add");
+        let lowered = lower_function(db, f).unwrap_or_else(|e| panic!("{e}"));
+        assert!(lowered.module.has_fault());
+        assert_eq!(lowered.module.may_fault(), vec![true]);
+        let ok = run(&lowered.module, lowered.root, vec![Val::U32(40), Val::U32(2)]).expect("run");
+        assert_eq!(ok.ret, Some(Val::U32(42)));
+        let err = run(&lowered.module, lowered.root, vec![Val::U32(u32::MAX), Val::U32(1)])
+            .expect_err("overflow faults");
+        assert_eq!(err, EvalError::Fault(FaultKind::Overflow.code()));
+        let (text, _) = common::wgsl_roundtrip(&lowered.module);
+        assert!(text.contains("fault"), "{text}");
     });
 }
 

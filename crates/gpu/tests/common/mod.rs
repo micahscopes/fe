@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use url::Url;
 
 pub mod cases;
+pub mod device;
 pub mod rng;
 pub mod vals;
 

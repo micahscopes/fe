@@ -14,8 +14,9 @@ pub fn simplify_function(f: &mut Function) {
     simplify_function_with(f, &HashSet::new());
 }
 
-/// As `simplify_function`. `writers` are the functions that write a buffer, directly or through
-/// a callee: an assignment that calls one is kept even when its target is never read.
+/// As `simplify_function`. `writers` are the functions whose call must not be dropped: those
+/// that write a buffer and those that can fault, directly or through a callee. An assignment
+/// that calls one is kept even when its target is never read.
 pub fn simplify_function_with(f: &mut Function, writers: &HashSet<FuncId>) {
     strip_tails(&mut f.body);
     flatten_blocks(&mut f.body);

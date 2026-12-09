@@ -2,7 +2,8 @@
 //!
 //! There is no jump and no pointer type. Control flow is `If`, `Loop`,
 //! `Block` (a breakable block), `Leave`, `Break`, `Continue` and `Return`.
-//! Every operation is total; faults are explicit statements.
+//! Every operation is total; a fault is the explicit statement `Fault(code)`, which ends the
+//! whole invocation (every function on the call stack) with that code.
 
 use std::fmt;
 
@@ -250,7 +251,9 @@ pub enum Stmt {
         func: FuncId,
         args: Vec<Arg>,
     },
-    /// Unused in this experiment except to reject.
+    /// Ends the invocation with this code, whatever the call depth. The meaning is an abort:
+    /// nothing after it runs. A target without exceptions turns it into a flag and early
+    /// returns (see `Module::may_fault` and the printer). The codes are `FaultKind::code`.
     Fault(u32),
     /// Update one element of the buffer bound at `slot` (stage modules only).
     BufStore {
@@ -288,6 +291,53 @@ pub struct Binding {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Manifest {
     pub buffers: Vec<Binding>,
+    /// True if a fault is reachable from the stage root. The shader then has one more binding,
+    /// `@group(1) @binding(0)`, a storage buffer of one `atomic<u32>` that receives the code of
+    /// a fault. No invocation writing it means no invocation faulted. False means the shader has
+    /// no such binding (and no fault variable).
+    pub status: bool,
+}
+
+/// The kinds of fault, with the numbers the front end gives them.
+///
+/// The normalized body names no number: an operation with `Overflow::Checked`, a division,
+/// a `CheckIndex` statement and an `assert` failure (`FailReason::Assert`) each imply one. The
+/// numbers are the `Panic(code)` values of the Fe language: `0x11` in the documentation of
+/// `hir::analysis::semantic::Overflow::Checked`, `0x12` in that of `BinaryOp`, `0x01` in that of
+/// `FailReason::Assert`, and `0x32` for an index out of bounds as the Sonatina lowering emits it
+/// (`crates/codegen/src/sonatina/lower_runtime.rs`, `PANIC_INDEX_OUT_OF_BOUNDS`). That file
+/// keeps its constants private, and this crate does not depend on it, so they are repeated here.
+/// A message of an `assert` has no number: a failing `assert` with a message gets the code of
+/// one without.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FaultKind {
+    AssertFailed,
+    Overflow,
+    DivisionByZero,
+    IndexOutOfBounds,
+}
+
+impl FaultKind {
+    pub const ALL: [FaultKind; 4] = [
+        FaultKind::AssertFailed,
+        FaultKind::Overflow,
+        FaultKind::DivisionByZero,
+        FaultKind::IndexOutOfBounds,
+    ];
+
+    /// The code a shader reports. Never zero: zero in the status word means no fault.
+    pub const fn code(self) -> u32 {
+        match self {
+            FaultKind::AssertFailed => 0x01,
+            FaultKind::Overflow => 0x11,
+            FaultKind::DivisionByZero => 0x12,
+            FaultKind::IndexOutOfBounds => 0x32,
+        }
+    }
+
+    pub fn from_code(code: u32) -> Option<FaultKind> {
+        FaultKind::ALL.into_iter().find(|k| k.code() == code)
+    }
 }
 
 /// A compute stage: the root function runs once per invocation, with no arguments and no
@@ -348,6 +398,54 @@ impl Module {
             })
         }
         self.functions.iter().any(|f| any(&f.body))
+    }
+
+    /// For each function, whether a fault is reachable from it: it contains a `Fault`, or it
+    /// calls a function that can fault. Calls are searched in every expression and statement.
+    pub fn may_fault(&self) -> Vec<bool> {
+        fn scan(body: &[Stmt], direct: &mut bool, calls: &mut Vec<FuncId>) {
+            for s in body {
+                match s {
+                    Stmt::Fault(_) => *direct = true,
+                    Stmt::Call { func, .. } => calls.push(*func),
+                    _ => {}
+                }
+                s.each_expr(&mut |e| {
+                    visit_expr(e, &mut |x| {
+                        if let Expr::Call { func, .. } = x {
+                            calls.push(*func);
+                        }
+                    })
+                });
+                match s {
+                    Stmt::If { then, els, .. } => {
+                        scan(then, direct, calls);
+                        scan(els, direct, calls);
+                    }
+                    Stmt::Loop { body } | Stmt::Block { body } => scan(body, direct, calls),
+                    _ => {}
+                }
+            }
+        }
+        let n = self.functions.len();
+        let mut may = vec![false; n];
+        let mut calls: Vec<Vec<FuncId>> = vec![Vec::new(); n];
+        for (i, f) in self.functions.iter().enumerate() {
+            scan(&f.body, &mut may[i], &mut calls[i]);
+        }
+        loop {
+            let mut changed = false;
+            for i in 0..n {
+                if !may[i] && calls[i].iter().any(|&c| may[c]) {
+                    may[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        may
     }
 
     pub fn max_params(&self) -> usize {
@@ -440,6 +538,85 @@ impl Module {
             Expr::Select { a, .. } => self.expr_ty(f, a),
             Expr::GlobalX | Expr::BufLen { .. } => Ty::U32,
             Expr::BufLoad { elem, .. } => elem.clone(),
+        }
+    }
+}
+
+/// Call `f` on `e` and on every expression inside it, including the index expressions of
+/// places and the arguments of calls.
+pub fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+    f(e);
+    let place = |p: &Place, f: &mut dyn FnMut(&Expr)| {
+        for s in &p.path {
+            if let Step::Index(i) = s {
+                visit_expr(i, f);
+            }
+        }
+    };
+    match e {
+        Expr::Read(p) => place(p, f),
+        Expr::Unary(_, a) => visit_expr(a, f),
+        Expr::Binary(_, a, b) => {
+            visit_expr(a, f);
+            visit_expr(b, f);
+        }
+        Expr::Cast { value, .. } | Expr::ArrayRepeat { value, .. } => visit_expr(value, f),
+        Expr::MakeStruct { fields, .. } => fields.iter().for_each(|x| visit_expr(x, f)),
+        Expr::MakeArray { items, .. } => items.iter().for_each(|x| visit_expr(x, f)),
+        Expr::Call { args, .. } => {
+            for a in args {
+                match a {
+                    Arg::Value(x) => visit_expr(x, f),
+                    Arg::Ref(p) => place(p, f),
+                }
+            }
+        }
+        Expr::Select { cond, a, b } => {
+            visit_expr(cond, f);
+            visit_expr(a, f);
+            visit_expr(b, f);
+        }
+        Expr::BufLoad { index, .. } => visit_expr(index, f),
+        Expr::ConstBool(_)
+        | Expr::ConstU32(_)
+        | Expr::ConstI32(_)
+        | Expr::GlobalX
+        | Expr::BufLen { .. } => {}
+    }
+}
+
+impl Stmt {
+    /// Call `f` on each expression that this statement evaluates itself: the value and the
+    /// place indices of an assignment, a condition, a returned value, call arguments, and the
+    /// operands of a buffer store. Statements nested in `If`, `Loop` and `Block` are not visited.
+    pub fn each_expr(&self, f: &mut dyn FnMut(&Expr)) {
+        let steps = |p: &Place, f: &mut dyn FnMut(&Expr)| {
+            for s in &p.path {
+                if let Step::Index(i) = s {
+                    f(i);
+                }
+            }
+        };
+        match self {
+            Stmt::Assign { place, value } => {
+                steps(place, f);
+                f(value);
+            }
+            Stmt::If { cond, .. } => f(cond),
+            Stmt::Return(Some(e)) => f(e),
+            Stmt::Call { args, .. } => {
+                for a in args {
+                    match a {
+                        Arg::Value(x) => f(x),
+                        Arg::Ref(p) => steps(p, f),
+                    }
+                }
+            }
+            Stmt::BufStore { index, value, .. } => {
+                f(index);
+                f(value);
+            }
+            _ => {}
         }
     }
 }

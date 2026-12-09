@@ -7,6 +7,16 @@
 //! or `Break` from inside a block that sits inside the target loop, a `Leave`
 //! through a loop) sets a flag, breaks the innermost construct and tests the
 //! flag after it. `PrintStats::flag_exits` counts those sites.
+//!
+//! Faults. WGSL has no exception, so a fault is a flag and early returns. A function that can
+//! fault (`Module::may_fault`) is called from a statement that is followed by a test of the
+//! module-private variable `fault`, which returns a zero value of the function's result type;
+//! `Stmt::Fault(code)` stores the code in that variable and returns the same way. A condition
+//! that calls such a function is first stored in a `let`, so the test comes before the branch.
+//! Nothing of this is printed for a module from which no fault is reachable. The entry point
+//! of a compute stage or kernel that can fault stores the code in a status buffer, at
+//! `@group(1) @binding(0)`: a struct of one `atomic<u32>`. `return` is valid in any nesting of
+//! loops and blocks, so no flag exit is needed for it.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -15,17 +25,12 @@ use crate::gir::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrintError {
-    Fault { function: String },
     Malformed(String),
 }
 
 impl std::fmt::Display for PrintError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PrintError::Fault { function } => write!(
-                f,
-                "function `{function}` can reach a fault, which this printer does not support"
-            ),
             PrintError::Malformed(m) => write!(f, "malformed GIR: {m}"),
         }
     }
@@ -125,6 +130,15 @@ struct Printer<'m> {
     buf_names: HashMap<u32, String>,
     /// The module-scope variable that holds the x position of the invocation.
     invocation: String,
+    /// For each function, whether a fault is reachable from it.
+    may_fault: Vec<bool>,
+    /// The module-scope variable that holds the code of a fault; present when any function can
+    /// fault.
+    fault: Option<String>,
+    /// The struct type and the variable of the status binding; present when the entry can fault.
+    status: Option<(String, String)>,
+    /// The module-scope names of variables, which no local of a function may take.
+    module_vars: std::collections::HashSet<String>,
     stats: PrintStats,
 }
 
@@ -153,6 +167,16 @@ pub fn print_module_with_stats(m: &Module) -> Result<(String, PrintStats), Print
             buf_names.insert(b.slot, unique(&mut names, &format!("buf{}", b.slot)));
         }
     }
+    let may_fault = m.may_fault();
+    let can_fault = |id: usize| may_fault.get(id).copied().unwrap_or(false);
+    let fault = may_fault
+        .iter()
+        .any(|&b| b)
+        .then(|| unique(&mut names, "fault"));
+    let entry_faults = m.stage.as_ref().is_some_and(|s| can_fault(s.root))
+        || m.entry.as_ref().is_some_and(|e| can_fault(e.kernel));
+    let status = entry_faults.then(|| (unique(&mut names, "Status"), unique(&mut names, "status")));
+    let module_vars = names.clone();
     let struct_names = m
         .structs
         .iter()
@@ -169,11 +193,22 @@ pub fn print_module_with_stats(m: &Module) -> Result<(String, PrintStats), Print
         func_names,
         buf_names,
         invocation,
+        may_fault,
+        fault,
+        status,
+        module_vars,
         stats: PrintStats::default(),
     };
     let mut out = String::new();
     if let Some(stage) = &m.stage {
         p.stage_declarations(stage, &mut out)?;
+    }
+    if let Some(fault) = &p.fault {
+        writeln!(out, "var<private> {fault}: u32;").unwrap();
+    }
+    if let Some((ty, var)) = &p.status {
+        writeln!(out, "struct {ty} {{\n  code: atomic<u32>,\n}}").unwrap();
+        writeln!(out, "@group(1) @binding(0) var<storage, read_write> {var}: {ty};").unwrap();
     }
     for (i, s) in m.structs.iter().enumerate() {
         let mut fnames = std::collections::HashSet::new();
@@ -251,8 +286,20 @@ impl<'m> Printer<'m> {
         writeln!(out, "fn main(@builtin(global_invocation_id) id: vec3<u32>) {{").unwrap();
         writeln!(out, "  {} = id.x;", self.invocation).unwrap();
         writeln!(out, "  {}();", self.func_names[stage.root]).unwrap();
+        self.store_status(stage.root, out);
         writeln!(out, "}}").unwrap();
         Ok(())
+    }
+
+    /// At the end of an entry point: report the code of a fault, if `root` can fault.
+    fn store_status(&self, root: FuncId, out: &mut String) {
+        if let (Some(fault), Some((_, status))) = (&self.fault, &self.status)
+            && self.may_fault[root]
+        {
+            writeln!(out, "  if {fault} != 0u {{").unwrap();
+            writeln!(out, "    atomicStore(&{status}.code, {fault});").unwrap();
+            writeln!(out, "  }}").unwrap();
+        }
     }
 
     fn entry(
@@ -304,13 +351,14 @@ impl<'m> Printer<'m> {
             args.join(", ")
         )
         .unwrap();
+        self.store_status(kernel, out);
         writeln!(out, "}}").unwrap();
         Ok(())
     }
 
     fn function(&mut self, idx: usize, out: &mut String) -> Result<(), PrintError> {
         let f = &self.m.functions[idx];
-        let mut names = std::collections::HashSet::new();
+        let mut names = self.module_vars.clone();
         let param_names: Vec<String> = f.params.iter().map(|p| unique(&mut names, &p.name)).collect();
         let local_names: Vec<String> = f.locals.iter().map(|l| unique(&mut names, &l.name)).collect();
         let mut cx = FnCtx {
@@ -566,7 +614,57 @@ impl<'m> Printer<'m> {
     ) -> Result<(), PrintError> {
         for s in body {
             self.stmt(cx, s, depth, out)?;
+            // A fault returns: what follows it in the same list never runs.
+            if matches!(s, Stmt::Fault(_)) {
+                break;
+            }
         }
+        Ok(())
+    }
+
+    /// Whether `s` itself, not a statement nested in it, evaluates a call of a function that
+    /// can fault.
+    fn calls_faulting(&self, s: &Stmt) -> bool {
+        let mut found = matches!(s, Stmt::Call { func, .. } if self.may_fault[*func]);
+        s.each_expr(&mut |e| {
+            visit_expr(e, &mut |x| {
+                if let Expr::Call { func, .. } = x
+                    && self.may_fault[*func]
+                {
+                    found = true;
+                }
+            })
+        });
+        found
+    }
+
+    /// A zero value of `t`, for a function that returns after a fault.
+    fn zero(&self, t: &Ty) -> String {
+        match t {
+            Ty::Bool => "false".into(),
+            Ty::U32 => "0u".into(),
+            Ty::I32 => "0i".into(),
+            _ => format!("{}()", self.ty(t)),
+        }
+    }
+
+    /// The return that leaves a function after a fault.
+    fn fault_return(&self, cx: &FnCtx) -> String {
+        match &cx.f.ret {
+            None => "return;".into(),
+            Some(t) => format!("return {};", self.zero(t)),
+        }
+    }
+
+    /// The test after a statement that called a function that can fault.
+    fn fault_test(&self, cx: &FnCtx, pad: &str, out: &mut String) -> Result<(), PrintError> {
+        let fault = self
+            .fault
+            .as_ref()
+            .ok_or_else(|| PrintError::Malformed("a call that can fault but no fault variable".into()))?;
+        writeln!(out, "{pad}if {fault} != 0u {{").unwrap();
+        writeln!(out, "{pad}  {}", self.fault_return(cx)).unwrap();
+        writeln!(out, "{pad}}}").unwrap();
         Ok(())
     }
 
@@ -587,9 +685,21 @@ impl<'m> Printer<'m> {
                     self.expr(cx, value)?
                 )
                 .unwrap();
+                if self.calls_faulting(s) {
+                    self.fault_test(cx, &pad, out)?;
+                }
             }
             Stmt::If { cond, then, els } => {
-                writeln!(out, "{pad}if {} {{", self.expr(cx, cond)?).unwrap();
+                let cond_text = self.expr(cx, cond)?;
+                if self.calls_faulting(s) {
+                    // The branch must not run on the value of a call that faulted.
+                    let name = unique(&mut cx.names, "cond");
+                    writeln!(out, "{pad}let {name} = {cond_text};").unwrap();
+                    self.fault_test(cx, &pad, out)?;
+                    writeln!(out, "{pad}if {name} {{").unwrap();
+                } else {
+                    writeln!(out, "{pad}if {cond_text} {{").unwrap();
+                }
                 self.stmts(cx, then, depth + 1, out)?;
                 if els.is_empty() {
                     writeln!(out, "{pad}}}").unwrap();
@@ -643,6 +753,9 @@ impl<'m> Printer<'m> {
             Stmt::Return(Some(e)) => writeln!(out, "{pad}return {};", self.expr(cx, e)?).unwrap(),
             Stmt::Call { func, args } => {
                 writeln!(out, "{pad}{};", self.call(cx, *func, args)?).unwrap();
+                if self.calls_faulting(s) {
+                    self.fault_test(cx, &pad, out)?;
+                }
             }
             Stmt::BufStore { slot, index, value, .. } => {
                 writeln!(
@@ -653,11 +766,17 @@ impl<'m> Printer<'m> {
                     self.expr(cx, value)?
                 )
                 .unwrap();
+                if self.calls_faulting(s) {
+                    self.fault_test(cx, &pad, out)?;
+                }
             }
-            Stmt::Fault(_) => {
-                return Err(PrintError::Fault {
-                    function: cx.f.name.clone(),
-                });
+            Stmt::Fault(code) => {
+                let fault = self
+                    .fault
+                    .as_ref()
+                    .ok_or_else(|| PrintError::Malformed("a fault but no fault variable".into()))?;
+                writeln!(out, "{pad}{fault} = {code}u;").unwrap();
+                writeln!(out, "{pad}{}", self.fault_return(cx)).unwrap();
             }
         }
         Ok(())

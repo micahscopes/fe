@@ -365,21 +365,107 @@ fn break_from_block_inside_loop_uses_a_flag() {
     naga_roundtrip(&text).unwrap();
 }
 
-#[test]
-fn printer_rejects_fault() {
+fn call(func: FuncId, args: Vec<Expr>) -> Expr {
+    Expr::Call {
+        func,
+        args: args.into_iter().map(Arg::Value).collect(),
+    }
+}
+
+/// `inner` faults for 0; `outer` calls it in a loop and in a condition; `top` calls `outer`;
+/// `pure` calls nothing that can fault.
+fn fault_module() -> (Module, [FuncId; 4]) {
     let mut m = Module::default();
-    m.add_function(Function {
-        name: "f".into(),
+    let param = |name: &str| Param { name: name.into(), ty: Ty::U32, by_ref: false };
+    let inner = m.add_function(Function {
+        name: "inner".into(),
+        params: vec![param("x")],
+        ret: Some(Ty::U32),
+        locals: vec![],
+        body: vec![
+            Stmt::If {
+                cond: eq(p(0), c(0)),
+                then: vec![Stmt::Fault(FaultKind::DivisionByZero.code())],
+                els: vec![],
+            },
+            Stmt::Return(Some(p(0))),
+        ],
+    });
+    let outer = m.add_function(Function {
+        name: "outer".into(),
+        params: vec![param("x")],
+        ret: Some(Ty::U32),
+        locals: vec![local("y", Ty::U32), local("i", Ty::U32)],
+        body: vec![
+            Stmt::Loop {
+                body: vec![
+                    Stmt::If { cond: Expr::bin(BinOp::Ge, l(1), c(3)), then: vec![Stmt::Break], els: vec![] },
+                    set(0, call(inner, vec![Expr::bin(BinOp::Sub, p(0), l(1))])),
+                    set(1, add(l(1), c(1))),
+                ],
+            },
+            Stmt::If {
+                cond: gt(call(inner, vec![l(0)]), c(100)),
+                then: vec![set(0, c(100))],
+                els: vec![],
+            },
+            Stmt::Return(Some(l(0))),
+        ],
+    });
+    let top = m.add_function(Function {
+        name: "top".into(),
         params: vec![],
         ret: None,
         locals: vec![],
-        body: vec![Stmt::Fault(1)],
+        body: vec![Stmt::Call { func: outer, args: vec![Arg::Value(c(7))] }],
     });
+    let pure = m.add_function(Function {
+        name: "pure".into(),
+        params: vec![param("a")],
+        ret: Some(Ty::U32),
+        locals: vec![],
+        body: vec![Stmt::Return(Some(add(p(0), c(1))))],
+    });
+    (m, [inner, outer, top, pure])
+}
+
+#[test]
+fn fault_is_a_result_of_the_interpreter() {
+    let (m, [inner, outer, _, _]) = fault_module();
     assert!(m.has_fault());
-    assert!(matches!(
-        print_module(&m),
-        Err(crate::wgsl::PrintError::Fault { .. })
-    ));
+    assert_eq!(run(&m, inner, vec![Val::U32(3)]).unwrap().ret, Some(Val::U32(3)));
+    assert_eq!(run(&m, inner, vec![Val::U32(0)]), Err(EvalError::Fault(0x12)));
+    // `outer(5)` calls `inner(5)`, `inner(4)`, `inner(3)`; `outer(2)` reaches `inner(0)` in the loop.
+    assert_eq!(run(&m, outer, vec![Val::U32(5)]).unwrap().ret, Some(Val::U32(3)));
+    assert_eq!(run(&m, outer, vec![Val::U32(2)]), Err(EvalError::Fault(0x12)));
+}
+
+#[test]
+fn printer_propagates_faults_through_calls_and_loops() {
+    let (m, ids) = fault_module();
+    assert_eq!(m.may_fault(), vec![true, true, true, false]);
+    let _ = ids;
+    let text = print_module(&m).unwrap();
+    naga_roundtrip(&text).unwrap();
+    assert!(text.contains("var<private> fault: u32;"), "{text}");
+    assert!(text.contains("fault = 18u;"), "{text}");
+    // A condition that calls `inner` is stored and tested before the branch.
+    assert!(text.contains("let cond = "), "{text}");
+    // The function that cannot fault has no test: its text is the four lines of its body.
+    let pure_fn = text.split("fn pure_(").nth(1).or_else(|| text.split("fn pure(").nth(1)).unwrap();
+    assert!(!pure_fn.contains("fault"), "{text}");
+}
+
+#[test]
+fn module_without_a_fault_prints_nothing_about_faults() {
+    let (mut m, [_, _, _, pure]) = fault_module();
+    m.functions.truncate(pure + 1);
+    m.functions.drain(0..3);
+    assert_eq!(m.may_fault(), vec![false]);
+    let text = print_module(&m).unwrap();
+    naga_roundtrip(&text).unwrap();
+    assert!(!text.contains("fault"), "{text}");
+    assert!(!text.contains("@group(1)"), "{text}");
 }
 
 #[test]

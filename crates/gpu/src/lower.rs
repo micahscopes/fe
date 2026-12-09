@@ -24,6 +24,12 @@
 //!   overflow behaviour. The only callees the lowering takes for operations are the numeric
 //!   externs of the core library (`__add_u32`, ...), as the front end resolves them; every
 //!   other callee, a method of a core operator trait included, is lowered as a call.
+//! * What can fault becomes a test and `Stmt::Fault(code)` (`FaultKind` has the codes): an
+//!   operation with `Overflow::Checked`, a division or remainder by zero (in both overflow
+//!   modes), a signed `MIN / -1` in checked mode, a `CheckIndex` statement, an access of a
+//!   stage buffer at or past its length, and a `Fail` terminator. The only test left out is that
+//!   of an index into a fixed array that is a compile-time constant below its length. How a
+//!   fault propagates is the printer's business: GIR has the abort of the invocation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -32,7 +38,7 @@ use hir::analysis::{
     semantic::{
         BinaryOp as SBinaryOp, EvalOutcome, NDataPath, NDataProjection, NExpr, NIndex, NOperand,
         NPlace, NPlaceBase, NRootId, NRootKind, NStatementKind, NSuccessor, NTerminatorKind,
-        NValueDefinition, NValueId, NormalizedBody, Overflow, SConst, SemConstId, SemConstScalar,
+        FailReason, NValueDefinition, NValueId, NormalizedBody, Overflow, SConst, SemConstId, SemConstScalar,
         SemConstValue, SemanticInstance, SemanticInstanceKey, UnaryOp as SUnaryOp, CarrierBase,
         check_semantic_accesses, eval_const_ref, normalize_runtime_semantic_body,
         root_semantic_instance_key,
@@ -199,6 +205,7 @@ pub fn stage_manifest<'db>(
     }
     Ok(is_stage.then(|| Manifest {
         buffers: by_slot.into_values().collect(),
+        status: false,
     }))
 }
 
@@ -227,25 +234,21 @@ pub fn lower_function_with<'db>(
         module: Module::default(),
         structs: HashMap::new(),
         funcs: HashMap::new(),
-        faults: Vec::new(),
         stats: LowerStats::default(),
         manifest: manifest.clone(),
         buf_writers: HashSet::new(),
     };
     let root = lw.lower_instance(inst)?;
-    if let Some((function, why)) = lw.faults.first().cloned() {
-        return Err(LowerDiag {
-            function,
-            message: format!("{why}; the function can reach a fault, which is not supported"),
-        });
-    }
-    if let Some(manifest) = &manifest {
+    // Whether a fault is reachable from the root decides whether the shader has a status binding.
+    let mut manifest = manifest;
+    if let Some(manifest) = &mut manifest {
         if lw.module.functions[root].ret.is_some() {
             return Err(LowerDiag {
                 function: fname,
                 message: "a compute stage returns nothing".into(),
             });
         }
+        manifest.status = lw.module.may_fault()[root];
         lw.module.stage = Some(Stage {
             root,
             manifest: manifest.clone(),
@@ -282,7 +285,6 @@ struct Lowerer<'db> {
     module: Module,
     structs: HashMap<TyId<'db>, StructId>,
     funcs: HashMap<SemanticInstanceKey<'db>, (FuncId, bool)>,
-    faults: Vec<(String, String)>,
     stats: LowerStats,
     /// The buffers of the stage being lowered; none when the root is not a stage.
     manifest: Option<Manifest>,
@@ -377,9 +379,6 @@ impl PrimOp {
     }
 }
 
-const FAULT_OVERFLOW: u32 = 1;
-const FAULT_DIV_ZERO: u32 = 2;
-
 impl<'db> Lowerer<'db> {
     fn lower_instance(&mut self, inst: SemanticInstance<'db>) -> Result<FuncId, LowerDiag> {
         let key = inst.key(self.db);
@@ -469,6 +468,28 @@ impl<'db> Lowerer<'db> {
         };
         let f = fl.run()?;
         Ok((f, fl.writes))
+    }
+
+    /// The value of `ty` with every word zero: what a function returns after a fault.
+    fn zero_expr(&self, ty: &Ty) -> Expr {
+        match ty {
+            Ty::Bool => Expr::ConstBool(false),
+            Ty::U32 => Expr::ConstU32(0),
+            Ty::I32 => Expr::ConstI32(0),
+            Ty::Array { elem, len } => Expr::ArrayRepeat {
+                elem: (**elem).clone(),
+                len: *len,
+                value: Box::new(self.zero_expr(elem)),
+            },
+            Ty::Struct(id) => Expr::MakeStruct {
+                id: *id,
+                fields: self.module.structs[*id]
+                    .fields
+                    .iter()
+                    .map(|(_, t)| self.zero_expr(t))
+                    .collect(),
+            },
+        }
     }
 
     /// The shader type of `usize`. Shader integers are 32 bits wide, so this
@@ -677,7 +698,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
         let mut extra: Vec<CfgBlock> = Vec::new();
         for bi in 0..n {
             if reachable[bi] {
-                blocks[bi] = self.lower_block(bi, n, &mut extra, ret.is_some())?;
+                blocks[bi] = self.lower_block(bi, n, &mut extra, &ret)?;
             }
         }
         blocks.extend(extra);
@@ -696,7 +717,14 @@ impl<'a, 'db> FnLower<'a, 'db> {
             body: stmts,
         };
         if self.lw.options.simplify {
-            crate::simplify::simplify_function_with(&mut f, &self.lw.buf_writers);
+            // A call that writes a buffer or can fault is kept even when its result is unused.
+            let mut kept = self.lw.buf_writers.clone();
+            for (id, may) in self.lw.module.may_fault().into_iter().enumerate() {
+                if may {
+                    kept.insert(id);
+                }
+            }
+            crate::simplify::simplify_function_with(&mut f, &kept);
         }
         Ok(f)
     }
@@ -916,6 +944,48 @@ impl<'a, 'db> FnLower<'a, 'db> {
         ty.as_capability(self.db()).map(|(_, t)| t).unwrap_or(ty)
     }
 
+    /// The bounds check of an index into an array of constant length: a fault unless the index
+    /// is below the length. The only check left out is that of an index that is a compile-time
+    /// constant below the length.
+    fn check_index(
+        &mut self,
+        index: NIndex,
+        array: TyId<'db>,
+        out: &mut Vec<Stmt>,
+    ) -> LResult<()> {
+        let db = self.db();
+        let array = array.as_capability(db).map(|(_, t)| t).unwrap_or(array);
+        let len = array
+            .array_len(db)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| {
+                format!("index into `{}`, which has no length that fits 32 bits", array.pretty_print(db))
+            })?;
+        let index = match index {
+            NIndex::Const(c) => Expr::ConstU32(u32::try_from(c).unwrap_or(u32::MAX)),
+            NIndex::Value(v) => {
+                let e = self.value_of(vidx(v))?;
+                // An index is read as an unsigned word.
+                match self.lw.num_of(self.value_ty(vidx(v))) {
+                    Ok(Num { kind: NumKind::I32, .. }) => {
+                        Expr::Cast { to: Ty::U32, value: Box::new(e) }
+                    }
+                    _ => e,
+                }
+            }
+        };
+        match index {
+            Expr::ConstU32(c) if c < len => {}
+            Expr::ConstU32(_) => out.push(Stmt::Fault(FaultKind::IndexOutOfBounds.code())),
+            index => self.fault_if(
+                Expr::bin(BinOp::Ge, index, Expr::ConstU32(len)),
+                FaultKind::IndexOutOfBounds,
+                out,
+            ),
+        }
+        Ok(())
+    }
+
     fn new_temp(&mut self, ty: Ty) -> usize {
         self.temps += 1;
         let name = format!("t{}", self.temps);
@@ -1053,8 +1123,9 @@ impl<'a, 'db> FnLower<'a, 'db> {
         bi: usize,
         nblocks: usize,
         extra: &mut Vec<CfgBlock>,
-        returns_value: bool,
+        ret: &Option<Ty>,
     ) -> LResult<CfgBlock> {
+        let returns_value = ret.is_some();
         let mut out: Vec<Stmt> = Vec::new();
         let nstmts = self.body.blocks[bi].statements.len();
         for si in 0..nstmts {
@@ -1071,12 +1142,13 @@ impl<'a, 'db> FnLower<'a, 'db> {
                     let value = self.value_of(vidx(value.value))?;
                     out.push(Stmt::Assign { place, value });
                 }
-                // Closing an access, destroying a value that owns nothing on a
-                // GPU, and the bounds check of an index (the printed index
-                // access is clamped by the shader language) emit nothing.
-                NStatementKind::End { .. }
-                | NStatementKind::Drop { .. }
-                | NStatementKind::CheckIndex { .. } => {}
+                // The bounds check of an index: the shader language would clamp the access.
+                NStatementKind::CheckIndex { index, array } => {
+                    self.check_index(index, array, &mut out)?
+                }
+                // Closing an access and destroying a value that owns nothing on a GPU emit
+                // nothing.
+                NStatementKind::End { .. } | NStatementKind::Drop { .. } => {}
             }
         }
         let term = match self.body.blocks[bi].terminator.kind.clone() {
@@ -1109,11 +1181,14 @@ impl<'a, 'db> FnLower<'a, 'db> {
             NTerminatorKind::MatchEnum { .. } => {
                 return Err("enum matches are not supported".into());
             }
-            NTerminatorKind::Fail(_) => {
-                self.lw
-                    .faults
-                    .push((self.name.clone(), "a path ends in a failure".to_string()));
-                Term::Return(None)
+            NTerminatorKind::Fail(reason) => {
+                let kind = match reason {
+                    FailReason::Assert { .. } => FaultKind::AssertFailed,
+                };
+                out.push(Stmt::Fault(kind.code()));
+                // Nothing after the fault runs; the return only closes the block, with a value
+                // of the function's result type when it has one.
+                Term::Return(ret.as_ref().map(|t| self.lw.zero_expr(t)))
             }
             NTerminatorKind::Unreachable => {
                 if returns_value {
@@ -1430,8 +1505,8 @@ impl<'a, 'db> FnLower<'a, 'db> {
         {
             return self.lower_gpu_adapter(dst, kind, callee, args, out);
         }
-        if let Some(prim) = numeric_extern_prim(db, func) {
-            return self.lower_prim_call(dst, prim, args, out);
+        if let Some((prim, overflow)) = numeric_extern_prim(db, func) {
+            return self.lower_prim_call(dst, prim, overflow, args, out);
         }
         if func.body(db).is_none() {
             let who = owner_name(db, callee.owner(db));
@@ -1509,8 +1584,9 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 let slot = self.slot_arg(&args[0])?;
                 let elem = self.adapter_elem(callee)?;
                 self.declared_binding(slot, Some(&elem), false)?;
-                let index = Box::new(self.value_of(vidx(args[1].value))?);
-                self.assign_local(dst, Expr::BufLoad { slot, elem, index }, out)
+                let index = self.value_of(vidx(args[1].value))?;
+                self.buffer_bounds(slot, &index, out);
+                self.assign_local(dst, Expr::BufLoad { slot, elem, index: Box::new(index) }, out)
             }
             _ => {
                 let slot = self.slot_arg(&args[0])?;
@@ -1518,11 +1594,22 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 self.declared_binding(slot, Some(&elem), true)?;
                 let index = self.value_of(vidx(args[1].value))?;
                 let value = self.value_of(vidx(args[2].value))?;
+                self.buffer_bounds(slot, &index, out);
                 self.writes = true;
                 out.push(Stmt::BufStore { slot, elem, index, value });
                 Ok(())
             }
         }
+    }
+
+    /// An index at or past the length of the buffer is a fault. The shader language would
+    /// otherwise clamp a read and drop or clamp a write without saying so.
+    fn buffer_bounds(&mut self, slot: u32, index: &Expr, out: &mut Vec<Stmt>) {
+        self.fault_if(
+            Expr::bin(BinOp::Ge, index.clone(), Expr::BufLen { slot }),
+            FaultKind::IndexOutOfBounds,
+            out,
+        );
     }
 
     fn slot_arg(&self, a: &NOperand) -> LResult<u32> {
@@ -1569,6 +1656,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
         &mut self,
         dst: usize,
         prim: PrimOp,
+        overflow: Option<Overflow>,
         args: &[NOperand],
         out: &mut Vec<Stmt>,
     ) -> LResult<()> {
@@ -1582,20 +1670,24 @@ impl<'a, 'db> FnLower<'a, 'db> {
             vals.push(self.value_of(vidx(a.value))?);
         }
         // A shift count may have another type; it is only used as a count.
-        let e = self.prim(prim, num, vals, out)?;
+        let e = self.with_overflow(overflow, |this| this.prim(prim, num, vals, out))?;
         if matches!(self.slots[dst], Slot::Erased) {
             return Ok(());
         }
         self.assign_local(dst, e, out)
     }
 
-    fn fault_if(&mut self, cond: Expr, code: u32, why: &str, out: &mut Vec<Stmt>) {
-        self.lw.faults.push((self.name.clone(), why.to_string()));
-        out.push(Stmt::If {
-            cond,
-            then: vec![Stmt::Fault(code)],
-            els: vec![],
-        });
+    /// Fault with `kind` when `cond` holds. A condition that is a constant is decided here.
+    fn fault_if(&mut self, cond: Expr, kind: FaultKind, out: &mut Vec<Stmt>) {
+        match cond {
+            Expr::ConstBool(false) => {}
+            Expr::ConstBool(true) => out.push(Stmt::Fault(kind.code())),
+            cond => out.push(Stmt::If {
+                cond,
+                then: vec![Stmt::Fault(kind.code())],
+                els: vec![],
+            }),
+        }
     }
 
     fn wrap(&self, num: Num, e: Expr) -> Expr {
@@ -1682,11 +1774,11 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 if num.kind != I32 {
                     return Err("negation of an unsigned integer".into());
                 }
+                // Only `i32::MIN` has no negation.
                 if checked {
                     self.fault_if(
                         Expr::bin(BinOp::Eq, a.clone(), Expr::ConstI32(i32::MIN)),
-                        FAULT_OVERFLOW,
-                        "checked negation",
+                        FaultKind::Overflow,
                         out,
                     );
                 }
@@ -1718,18 +1810,25 @@ impl<'a, 'db> FnLower<'a, 'db> {
                     place: Place::local(t),
                     value: Expr::bin(g, a.clone(), b.clone()),
                 });
-                let why = format!("checked {op:?}");
+                // The overflow conditions use 32-bit words only (the shader language has no wider
+                // integer), with `t` the wrapped result:
+                //   u32 add      t < a
+                //   u32 sub      b > a
+                //   u8/u16 add, mul   t > mask (the exact product of two 16-bit values fits a word)
+                //   u32 mul      a != 0 and t / a != b
+                //   i32 add      ((a ^ t) & (b ^ t)) < 0, the operands agree in sign and t does not
+                //   i32 sub      ((a ^ b) & (a ^ t)) < 0, the operands differ in sign and t does not match a
+                //   i32 mul      a == -1 and b == MIN, or (a not in {0, -1} and t / a != b)
+                // A division inside a test has a divisor that is never zero or -1.
+                let kind = FaultKind::Overflow;
                 match (num.kind, op) {
                     (U32, PrimOp::Add) if num.bits == 32 => {
-                        self.fault_if(Expr::bin(BinOp::Lt, tv.clone(), a), FAULT_OVERFLOW, &why, out)
+                        self.fault_if(Expr::bin(BinOp::Lt, tv.clone(), a), kind, out)
                     }
-                    (U32, PrimOp::Sub) => {
-                        self.fault_if(Expr::bin(BinOp::Gt, b, a), FAULT_OVERFLOW, &why, out)
-                    }
+                    (U32, PrimOp::Sub) => self.fault_if(Expr::bin(BinOp::Gt, b, a), kind, out),
                     (U32, PrimOp::Add | PrimOp::Mul) if num.bits < 32 => self.fault_if(
                         Expr::bin(BinOp::Gt, tv.clone(), Expr::ConstU32(num.mask().unwrap())),
-                        FAULT_OVERFLOW,
-                        &why,
+                        kind,
                         out,
                     ),
                     (U32, PrimOp::Mul) => {
@@ -1741,7 +1840,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
                             Expr::un(UnOp::Not, a_zero),
                             Expr::bin(BinOp::Ne, back, b),
                         );
-                        self.fault_if(bad, FAULT_OVERFLOW, &why, out)
+                        self.fault_if(bad, kind, out)
                     }
                     (I32, PrimOp::Add) => {
                         let bad = Expr::bin(
@@ -1753,7 +1852,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
                             ),
                             zero.clone(),
                         );
-                        self.fault_if(bad, FAULT_OVERFLOW, &why, out)
+                        self.fault_if(bad, kind, out)
                     }
                     (I32, PrimOp::Sub) => {
                         let bad = Expr::bin(
@@ -1765,7 +1864,32 @@ impl<'a, 'db> FnLower<'a, 'db> {
                             ),
                             zero.clone(),
                         );
-                        self.fault_if(bad, FAULT_OVERFLOW, &why, out)
+                        self.fault_if(bad, kind, out)
+                    }
+                    (I32, PrimOp::Mul) => {
+                        let a_zero = Expr::bin(BinOp::Eq, a.clone(), zero.clone());
+                        let a_neg1 = Expr::bin(BinOp::Eq, a.clone(), Expr::ConstI32(-1));
+                        let safe = Expr::select(
+                            Expr::bin(BinOp::LOr, a_zero.clone(), a_neg1.clone()),
+                            one.clone(),
+                            a.clone(),
+                        );
+                        let back = Expr::bin(BinOp::DivNonZero, tv.clone(), safe);
+                        let min_case = Expr::bin(
+                            BinOp::LAnd,
+                            a_neg1.clone(),
+                            Expr::bin(BinOp::Eq, b.clone(), Expr::ConstI32(i32::MIN)),
+                        );
+                        let general = Expr::bin(
+                            BinOp::LAnd,
+                            Expr::bin(
+                                BinOp::LAnd,
+                                Expr::un(UnOp::Not, a_zero),
+                                Expr::un(UnOp::Not, a_neg1),
+                            ),
+                            Expr::bin(BinOp::Ne, back, b),
+                        );
+                        self.fault_if(Expr::bin(BinOp::LOr, min_case, general), kind, out)
                     }
                     _ => {
                         return Err(format!("checked {op:?} on this type is not supported"));
@@ -1779,21 +1903,42 @@ impl<'a, 'db> FnLower<'a, 'db> {
                     return Err("division of booleans".into());
                 }
                 let g = if op == PrimOp::Div { BinOp::DivNonZero } else { BinOp::RemNonZero };
-                let b_zero = Expr::bin(BinOp::Eq, b.clone(), zero.clone());
-                if checked {
-                    self.fault_if(b_zero, FAULT_DIV_ZERO, "checked division by zero", out);
-                    Expr::bin(g, a, b)
-                } else {
-                    // The unchecked result of a division by zero is zero.
-                    let safe = Expr::select(b_zero.clone(), one, b);
-                    Expr::select(b_zero, zero, Expr::bin(g, a, safe))
+                // Division and remainder by zero fault in both overflow modes.
+                self.fault_if(
+                    Expr::bin(BinOp::Eq, b.clone(), zero.clone()),
+                    FaultKind::DivisionByZero,
+                    out,
+                );
+                let mut divisor = b;
+                if num.kind == I32 {
+                    // `MIN / -1` is the one signed division whose result does not fit. Checked
+                    // division faults. Wrapping division gives `MIN`, and the remainder is 0:
+                    // both are what the division by 1 gives, so that is the divisor then.
+                    let min_by_neg1 = Expr::bin(
+                        BinOp::LAnd,
+                        Expr::bin(BinOp::Eq, a.clone(), Expr::ConstI32(i32::MIN)),
+                        Expr::bin(BinOp::Eq, divisor.clone(), Expr::ConstI32(-1)),
+                    );
+                    if op == PrimOp::Div && checked {
+                        self.fault_if(min_by_neg1, FaultKind::Overflow, out);
+                    } else {
+                        divisor = Expr::select(min_by_neg1, one.clone(), divisor);
+                    }
                 }
+                Expr::bin(g, a, divisor)
             }
             PrimOp::Shl | PrimOp::Shr => {
                 let b = b_or(b)?;
                 if num.kind == Bool {
                     return Err("shift of a boolean".into());
                 }
+                // The count has the type of the operand and is read as an unsigned word, so a
+                // negative count is a large one. There is no fault for a count out of range.
+                let b = match b {
+                    Expr::ConstI32(c) => Expr::ConstU32(c as u32),
+                    b if num.kind == I32 => Expr::Cast { to: Ty::U32, value: Box::new(b) },
+                    b => b,
+                };
                 let g = if op == PrimOp::Shl { BinOp::Shl } else { BinOp::Shr };
                 // A count of 32 or more shifts every bit out (or fills with the sign).
                 let (count, big) = match &b {
@@ -1907,9 +2052,20 @@ impl<'a, 'db> FnLower<'a, 'db> {
 /// extern of a program named `__add_u32` is not one. The operand type is not part of the answer;
 /// it is the type of the operands at the call. Saturating, overflowing and `pow` externs have no
 /// primitive operation here and are refused as unsupported externs.
-fn numeric_extern_prim<'db>(db: &'db dyn SpannedHirAnalysisDb, func: Func<'db>) -> Option<PrimOp> {
+fn numeric_extern_prim<'db>(
+    db: &'db dyn SpannedHirAnalysisDb,
+    func: Func<'db>,
+) -> Option<(PrimOp, Option<Overflow>)> {
     use NumericExternIntrinsic as N;
-    Some(match core_numeric_const_intrinsic(db, func)? {
+    let intrinsic = core_numeric_const_intrinsic(db, func)?;
+    // The checked externs (`__checked_add` ...) check whatever the arithmetic mode of the
+    // function that calls them is; the wrapping ones never do.
+    let overflow = match intrinsic {
+        N::CheckedBinary(_) | N::CheckedNeg => Some(Overflow::Checked),
+        N::WrappingBinary(_) => Some(Overflow::Wrapping),
+        _ => None,
+    };
+    Some((match intrinsic {
         N::WrappingBinary(op) => match op {
             ArithBinOp::Add => PrimOp::WrapAdd,
             ArithBinOp::Sub => PrimOp::WrapSub,
@@ -1949,7 +2105,7 @@ fn numeric_extern_prim<'db>(db: &'db dyn SpannedHirAnalysisDb, func: Func<'db>) 
         N::BitNot => PrimOp::BitNot,
         N::CheckedNeg => PrimOp::Neg,
         N::SaturatingBinary(_) | N::OverflowingBinary(_) => return None,
-    })
+    }, overflow))
 }
 
 // ----- helpers for temporary forwarding -----
@@ -2129,6 +2285,10 @@ fn stmt_writes(s: &Stmt) -> Vec<Var> {
 /// pending expression may read the buffer.
 fn stmt_has_effects(s: &Stmt, writers: &HashSet<FuncId>) -> bool {
     match s {
+        // A test that only faults changes nothing but the condition it reads.
+        Stmt::If { then, els, .. } if els.is_empty() && matches!(then.as_slice(), [Stmt::Fault(_)]) => {
+            false
+        }
         Stmt::Call { .. } | Stmt::Fault(_) | Stmt::If { .. } | Stmt::BufStore { .. } => true,
         Stmt::Assign { value, .. } => expr_calls_any(value, writers),
         _ => false,
