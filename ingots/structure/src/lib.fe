@@ -8,3 +8,6 @@
 
 pub use field::{self, Field, NttField, Fp, F17, BabyBear, pow, pow_size}
 pub use monoid::{self, Monoid, Sum, Product, Count}
+pub use blocks::{self, Par1, Pair, Comp, Ap}
+pub use shapes::{self, RPow, LPow, Bush}
+pub use container::{self, Shape, MapUnder, Zip, Repeat, Transpose, LScan, Container, Index}
