@@ -103,6 +103,10 @@ struct Printer<'m> {
     m: &'m Module,
     struct_names: Vec<String>,
     func_names: Vec<String>,
+    /// The module-scope name of each stage buffer, by slot.
+    buf_names: HashMap<u32, String>,
+    /// The module-scope variable that holds the x position of the invocation.
+    invocation: String,
     stats: PrintStats,
 }
 
@@ -123,6 +127,14 @@ pub fn print_module(m: &Module) -> Result<String, PrintError> {
 
 pub fn print_module_with_stats(m: &Module) -> Result<(String, PrintStats), PrintError> {
     let mut names = std::collections::HashSet::new();
+    // Names of the stage's module-scope variables come first, so no item takes them.
+    let mut buf_names = HashMap::new();
+    let invocation = unique(&mut names, "invocation_x");
+    if let Some(stage) = &m.stage {
+        for b in &stage.manifest.buffers {
+            buf_names.insert(b.slot, unique(&mut names, &format!("buf{}", b.slot)));
+        }
+    }
     let struct_names = m
         .structs
         .iter()
@@ -137,9 +149,14 @@ pub fn print_module_with_stats(m: &Module) -> Result<(String, PrintStats), Print
         m,
         struct_names,
         func_names,
+        buf_names,
+        invocation,
         stats: PrintStats::default(),
     };
     let mut out = String::new();
+    if let Some(stage) = &m.stage {
+        p.stage_declarations(stage, &mut out)?;
+    }
     for (i, s) in m.structs.iter().enumerate() {
         let mut fnames = std::collections::HashSet::new();
         write!(out, "struct {} {{\n", p.struct_names[i]).unwrap();
@@ -155,6 +172,9 @@ pub fn print_module_with_stats(m: &Module) -> Result<(String, PrintStats), Print
     if let Some(entry) = &m.entry {
         p.entry(entry.kernel, &mut names, &mut out)?;
     }
+    if let Some(stage) = &m.stage {
+        p.stage_entry(stage, &mut out)?;
+    }
     Ok((out, p.stats))
 }
 
@@ -169,9 +189,58 @@ impl<'m> Printer<'m> {
         }
     }
 
+    /// The storage bindings of a stage and the variable that carries the invocation position
+    /// into the stage's functions (a built-in input reaches only the entry point).
+    fn stage_declarations(&self, stage: &Stage, out: &mut String) -> Result<(), PrintError> {
+        for b in &stage.manifest.buffers {
+            let access = match b.access {
+                Access::Read => "read",
+                Access::ReadWrite => "read_write",
+            };
+            if !matches!(b.elem, Ty::U32 | Ty::I32) {
+                return Err(PrintError::Malformed(format!(
+                    "buffer element type {} at slot {}",
+                    b.elem, b.slot
+                )));
+            }
+            writeln!(
+                out,
+                "@group(0) @binding({}) var<storage, {access}> {}: array<{}>;",
+                b.slot,
+                self.buf_names[&b.slot],
+                self.ty(&b.elem)
+            )
+            .unwrap();
+        }
+        writeln!(out, "var<private> {}: u32;", self.invocation).unwrap();
+        Ok(())
+    }
+
+    /// The compute entry point of a stage: it records the invocation position and runs the
+    /// stage's root function. Bounds are the stage's own business.
+    fn stage_entry(&self, stage: &Stage, out: &mut String) -> Result<(), PrintError> {
+        let root = self
+            .m
+            .functions
+            .get(stage.root)
+            .ok_or_else(|| PrintError::Malformed("stage root out of range".into()))?;
+        if !root.params.is_empty() || root.ret.is_some() {
+            return Err(PrintError::Malformed(
+                "a stage root takes no arguments and returns nothing".into(),
+            ));
+        }
+        writeln!(out, "@compute @workgroup_size(64)").unwrap();
+        writeln!(out, "fn main(@builtin(global_invocation_id) id: vec3<u32>) {{").unwrap();
+        writeln!(out, "  {} = id.x;", self.invocation).unwrap();
+        writeln!(out, "  {}();", self.func_names[stage.root]).unwrap();
+        writeln!(out, "}}").unwrap();
+        Ok(())
+    }
+
     fn entry(
         &mut self,
         kernel: FuncId,
+
         names: &mut std::collections::HashSet<String>,
         out: &mut String,
     ) -> Result<(), PrintError> {
@@ -335,7 +404,10 @@ impl<'m> Printer<'m> {
             | Expr::MakeStruct { .. }
             | Expr::MakeArray { .. }
             | Expr::ArrayRepeat { .. }
-            | Expr::Select { .. } => s,
+            | Expr::Select { .. }
+            | Expr::GlobalX
+            | Expr::BufLen { .. }
+            | Expr::BufLoad { .. } => s,
             Expr::ConstI32(v) if *v >= 0 => s,
             _ => format!("({s})"),
         })
@@ -435,6 +507,11 @@ impl<'m> Printer<'m> {
                 }
             }
             Expr::Call { func, args } => self.call(cx, *func, args)?,
+            Expr::GlobalX => self.invocation.clone(),
+            Expr::BufLen { slot } => format!("arrayLength(&{})", self.buf_name(*slot)?),
+            Expr::BufLoad { slot, index, .. } => {
+                format!("{}[{}]", self.buf_name(*slot)?, self.expr(cx, index)?)
+            }
             Expr::Select { cond, a, b } => format!(
                 "select({}, {}, {})",
                 self.expr(cx, b)?,
@@ -442,6 +519,13 @@ impl<'m> Printer<'m> {
                 self.expr(cx, cond)?
             ),
         })
+    }
+
+    fn buf_name(&self, slot: u32) -> Result<&str, PrintError> {
+        self.buf_names
+            .get(&slot)
+            .map(String::as_str)
+            .ok_or_else(|| PrintError::Malformed(format!("no buffer is bound at slot {slot}")))
     }
 
     fn call(&self, cx: &FnCtx, func: FuncId, args: &[Arg]) -> Result<String, PrintError> {
@@ -541,6 +625,16 @@ impl<'m> Printer<'m> {
             Stmt::Return(Some(e)) => writeln!(out, "{pad}return {};", self.expr(cx, e)?).unwrap(),
             Stmt::Call { func, args } => {
                 writeln!(out, "{pad}{};", self.call(cx, *func, args)?).unwrap();
+            }
+            Stmt::BufStore { slot, index, value, .. } => {
+                writeln!(
+                    out,
+                    "{pad}{}[{}] = {};",
+                    self.buf_name(*slot)?,
+                    self.expr(cx, index)?,
+                    self.expr(cx, value)?
+                )
+                .unwrap();
             }
             Stmt::Fault(_) => {
                 return Err(PrintError::Fault {

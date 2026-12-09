@@ -78,3 +78,28 @@ pub fn diagnostics_for(name: &str, source: &str, target: Target) -> String {
     let top_mod = db.top_mod(file);
     db.run_on_top_mod(top_mod).format_diags(&db)
 }
+
+/// As `with_fixture_for`, with the program given as text. `name` only names the file.
+pub fn with_source<R>(
+    name: &str,
+    source: &str,
+    target: Target,
+    f: impl for<'db> FnOnce(&'db DriverDataBase, TopLevelMod<'db>) -> R,
+) -> R {
+    let mut db = DriverDataBase::default();
+    db.compilation_settings().set_target(&mut db).to(target);
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    let url = Url::from_file_path(&path).expect("absolute fixture path");
+    db.workspace().touch(&mut db, url.clone(), Some(source.to_string()));
+    let file = db.workspace().get(&db, &url).expect("file should be loaded");
+    let top_mod = db.top_mod(file);
+    let diags = db.run_on_top_mod(top_mod);
+    assert!(
+        !diags.has_errors(&db),
+        "program {name} has errors:\n{}",
+        diags.format_diags(&db)
+    );
+    f(&db, top_mod)
+}

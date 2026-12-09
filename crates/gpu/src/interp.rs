@@ -73,10 +73,19 @@ pub fn default_val(module: &Module, ty: &Ty) -> Val {
     }
 }
 
+/// The buffers and invocation position a stage runs against. Each buffer is a vector of 32-bit
+/// words (a signed element is its bit pattern).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StageState {
+    pub buffers: std::collections::BTreeMap<u32, Vec<u32>>,
+    pub global_x: u32,
+}
+
 struct Interp<'m> {
     module: &'m Module,
     frames: Vec<Frame>,
     fuel: u64,
+    stage: StageState,
 }
 
 /// Run `func` with `args`. A `by_ref` parameter receives its argument as the
@@ -107,6 +116,7 @@ pub fn run_with_fuel(
             params: Vec::new(),
         }],
         fuel,
+        stage: StageState::default(),
     };
     let mut slots = Vec::new();
     for (i, (p, a)) in f.params.iter().zip(args).enumerate() {
@@ -130,7 +140,35 @@ pub fn run_with_fuel(
     Ok(RunOutput { ret, refs })
 }
 
+/// Run the stage whose root function is `func` once, for the invocation `state.global_x`,
+/// against `state.buffers`. An index outside a buffer is an error.
+pub fn run_stage(module: &Module, func: FuncId, state: &mut StageState) -> Result<(), EvalError> {
+    let f = &module.functions[func];
+    if !f.params.is_empty() || f.ret.is_some() {
+        return Err(EvalError::Malformed(format!(
+            "{} is not a stage root: it has parameters or a result",
+            f.name
+        )));
+    }
+    let mut it = Interp {
+        module,
+        frames: Vec::new(),
+        fuel: 50_000_000,
+        stage: std::mem::take(state),
+    };
+    let result = it.call(func, Vec::new());
+    *state = it.stage;
+    result.map(|_| ())
+}
+
 impl<'m> Interp<'m> {
+    fn buffer(&self, slot: u32) -> Result<&Vec<u32>, EvalError> {
+        self.stage
+            .buffers
+            .get(&slot)
+            .ok_or_else(|| EvalError::Malformed(format!("no buffer is bound at slot {slot}")))
+    }
+
     fn call(&mut self, func: FuncId, params: Vec<PSlot>) -> Result<Option<Val>, EvalError> {
         let module = self.module;
         let f = &module.functions[func];
@@ -221,6 +259,28 @@ impl<'m> Interp<'m> {
                 Ok(Flow::Next)
             }
             Stmt::Fault(c) => Err(EvalError::Fault(*c)),
+            Stmt::BufStore { slot, elem, index, value } => {
+                let index = self.eval(fr, index)?;
+                let value = self.eval(fr, value)?;
+                let Val::U32(i) = index else {
+                    return Err(EvalError::TypeMismatch(format!("buffer index {index:?}")));
+                };
+                let word = match (elem, value) {
+                    (Ty::U32, Val::U32(w)) => w,
+                    (Ty::I32, Val::I32(w)) => w as u32,
+                    (elem, value) => {
+                        return Err(EvalError::TypeMismatch(format!("store {value:?} as {elem}")));
+                    }
+                };
+                let words = self.stage.buffers.get_mut(slot).ok_or_else(|| {
+                    EvalError::Malformed(format!("no buffer is bound at slot {slot}"))
+                })?;
+                let len = words.len();
+                *words
+                    .get_mut(i as usize)
+                    .ok_or(EvalError::OutOfRange { index: i, len })? = word;
+                Ok(Flow::Next)
+            }
         }
     }
 
@@ -361,6 +421,23 @@ impl<'m> Interp<'m> {
                 let a = self.eval(fr, a)?;
                 let b = self.eval(fr, b)?;
                 Ok(if c { a } else { b })
+            }
+            Expr::GlobalX => Ok(Val::U32(self.stage.global_x)),
+            Expr::BufLen { slot } => Ok(Val::U32(self.buffer(*slot)?.len() as u32)),
+            Expr::BufLoad { slot, elem, index } => {
+                let index = self.eval(fr, index)?;
+                let Val::U32(i) = index else {
+                    return Err(EvalError::TypeMismatch(format!("buffer index {index:?}")));
+                };
+                let words = self.buffer(*slot)?;
+                let w = *words
+                    .get(i as usize)
+                    .ok_or(EvalError::OutOfRange { index: i, len: words.len() })?;
+                match elem {
+                    Ty::U32 => Ok(Val::U32(w)),
+                    Ty::I32 => Ok(Val::I32(w as i32)),
+                    other => Err(EvalError::TypeMismatch(format!("buffer element type {other}"))),
+                }
             }
         }
     }
@@ -511,6 +588,7 @@ impl<'m> Session<'m> {
                     Frame { locals, params: slots },
                 ],
                 fuel: 10_000_000,
+                stage: StageState::default(),
             },
         }
     }

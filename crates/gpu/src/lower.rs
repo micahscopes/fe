@@ -24,7 +24,7 @@
 //!   overflow behaviour; the declaration of a core trait method (`Add::add`,
 //!   `Ord::lt`, ...) is also accepted and classified by name, as before.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use common::ingot::IngotKind;
 use hir::analysis::{
@@ -34,16 +34,20 @@ use hir::analysis::{
         NPlace, NPlaceBase, NRootId, NRootKind, NStatementKind, NSuccessor, NTerminatorKind,
         NValueDefinition, NValueId, NormalizedBody, Overflow, SConst, SemConstId, SemConstScalar,
         SemConstValue, SemanticInstance, SemanticInstanceKey, UnaryOp as SUnaryOp, CarrierBase,
-        check_semantic_accesses, eval_const_ref, normalize_runtime_semantic_body, owner_effect_bindings,
+        check_semantic_accesses, eval_const_ref, normalize_runtime_semantic_body,
         root_semantic_instance_key,
     },
     ty::{
-        ty_check::{BodyOwner, LocalBinding},
+        corelib::{
+            RuntimeBuiltinFuncKind, concrete_usize, resolve_std_trait, runtime_builtin_func_kind,
+        },
+        ty_check::{BodyOwner, EffectParamSite, LocalBinding},
         ty_def::{CapabilityKind, PrimTy, TyBase, TyData, TyId},
     },
 };
 use hir::hir_def::attr::ArithmeticMode;
 use hir::hir_def::{CompBinOp, Func};
+use hir::semantic::EffectEnvView;
 use num_traits::ToPrimitive;
 
 use crate::gir::*;
@@ -75,6 +79,9 @@ pub struct Lowered {
     /// Index of the root function in `module.functions`.
     pub root: FuncId,
     pub stats: LowerStats,
+    /// The buffers the root binds, when it is a compute stage: an entry whose `uses` clause
+    /// names `Invocation`, `ReadBuffer` or `WriteBuffer`. The same value is `module.stage`'s.
+    pub manifest: Option<Manifest>,
 }
 
 /// Options that change the shape of the output but not its meaning.
@@ -115,12 +122,112 @@ pub fn lower_function<'db>(
     lower_function_with(db, func, Options::default())
 }
 
+/// The element types a stage buffer can hold. WGSL has no host-shareable `bool`.
+fn buffer_elem_ty<'db>(db: &'db dyn SpannedHirAnalysisDb, ty: TyId<'db>) -> Result<Ty, String> {
+    match ty.base_ty(db).data(db) {
+        TyData::TyBase(TyBase::Prim(PrimTy::U32)) => Ok(Ty::U32),
+        TyData::TyBase(TyBase::Prim(PrimTy::I32)) => Ok(Ty::I32),
+        TyData::TyBase(TyBase::Prim(PrimTy::Bool)) => Err(
+            "`bool` buffer elements are not supported: WGSL has no host-shareable `bool`".into(),
+        ),
+        _ => Err(format!(
+            "`{}` is not a supported buffer element type (`u32` and `i32` are)",
+            ty.pretty_print(db)
+        )),
+    }
+}
+
+/// The buffers a compute stage binds, read from the resolved effect requirements of `func`.
+///
+/// A requirement is a stage ability when its trait is `std::gpu::Invocation`, `ReadBuffer` or
+/// `WriteBuffer`, identified by resolving those paths, not by name. The slot and the element
+/// type are the const and type arguments of the requirement's trait instance as the front end
+/// resolved them. `Ok(None)` means `func` requires no stage ability.
+///
+/// One binding is made per slot. Two requirements on a slot must agree on the element type;
+/// a slot that is written, alone or beside a read of the same element type, is one
+/// `ReadWrite` binding.
+pub fn stage_manifest<'db>(
+    db: &'db dyn SpannedHirAnalysisDb,
+    func: Func<'db>,
+) -> Result<Option<Manifest>, LowerDiag> {
+    let fname = func_name(db, func);
+    let scope = func.scope();
+    let read = resolve_std_trait(db, scope, &["gpu", "ReadBuffer"]);
+    let write = resolve_std_trait(db, scope, &["gpu", "WriteBuffer"]);
+    let invocation = resolve_std_trait(db, scope, &["gpu", "Invocation"]);
+    let mut is_stage = false;
+    let mut by_slot: BTreeMap<u32, Binding> = BTreeMap::new();
+    for requirement in EffectEnvView::new(EffectParamSite::Func(func, None)).requirements(db) {
+        let Some(inst) = requirement.key.key_trait() else {
+            continue;
+        };
+        let def = inst.def(db);
+        let is_write = if Some(def) == write {
+            true
+        } else if Some(def) == read {
+            false
+        } else {
+            is_stage |= Some(def) == invocation;
+            continue;
+        };
+        is_stage = true;
+        let what = format!("effect `{}`", requirement.binding_name.data(db));
+        let fail = |message: String| LowerDiag {
+            function: fname.clone(),
+            message: format!("{what}: {message}"),
+        };
+        let args = inst.args(db);
+        let [_, slot, elem] = &args[..] else {
+            return Err(fail("expected a slot and an element type argument".into()));
+        };
+        let slot = concrete_usize(db, *slot)
+            .and_then(|s| u32::try_from(s).ok())
+            .ok_or_else(|| fail("the buffer slot is not a constant that fits 32 bits".into()))?;
+        let elem = buffer_elem_ty(db, *elem).map_err(&fail)?;
+        match by_slot.get_mut(&slot) {
+            None => {
+                by_slot.insert(
+                    slot,
+                    Binding {
+                        slot,
+                        elem,
+                        access: if is_write { Access::ReadWrite } else { Access::Read },
+                    },
+                );
+            }
+            Some(b) if b.elem != elem => {
+                return Err(fail(format!(
+                    "slot {slot} is required with element type `{}` and with `{elem}`; a slot is one buffer and has one element type",
+                    b.elem
+                )));
+            }
+            Some(b) => {
+                if is_write {
+                    b.access = Access::ReadWrite;
+                }
+            }
+        }
+    }
+    Ok(is_stage.then(|| Manifest {
+        buffers: by_slot.into_values().collect(),
+    }))
+}
+
 pub fn lower_function_with<'db>(
     db: &'db dyn SpannedHirAnalysisDb,
     func: Func<'db>,
     options: Options,
 ) -> Result<Lowered, LowerDiag> {
     let fname = func_name(db, func);
+    let manifest = stage_manifest(db, func)?;
+    if manifest.is_some() && func.params(db).count() != 0 {
+        return Err(LowerDiag {
+            function: fname,
+            message: "a compute stage takes no arguments: its inputs are the abilities in `uses`"
+                .into(),
+        });
+    }
     let key = root_semantic_instance_key(db, BodyOwner::Func(func, None)).map_err(|e| LowerDiag {
         function: fname.clone(),
         message: format!("no root semantic instance: {e:?}"),
@@ -134,6 +241,8 @@ pub fn lower_function_with<'db>(
         funcs: HashMap::new(),
         faults: Vec::new(),
         stats: LowerStats::default(),
+        manifest: manifest.clone(),
+        buf_writers: HashSet::new(),
     };
     let root = lw.lower_instance(inst)?;
     if let Some((function, why)) = lw.faults.first().cloned() {
@@ -142,12 +251,26 @@ pub fn lower_function_with<'db>(
             message: format!("{why}; the function can reach a fault, which is not supported"),
         });
     }
+    if let Some(manifest) = &manifest {
+        if lw.module.functions[root].ret.is_some() {
+            return Err(LowerDiag {
+                function: fname,
+                message: "a compute stage returns nothing".into(),
+            });
+        }
+        lw.module.stage = Some(Stage {
+            root,
+            manifest: manifest.clone(),
+        });
+    }
     Ok(Lowered {
         module: lw.module,
         root,
         stats: lw.stats,
+        manifest,
     })
 }
+
 
 fn func_name<'db>(db: &'db dyn SpannedHirAnalysisDb, func: Func<'db>) -> String {
     func.name(db)
@@ -173,6 +296,10 @@ struct Lowerer<'db> {
     funcs: HashMap<SemanticInstanceKey<'db>, (FuncId, bool)>,
     faults: Vec<(String, String)>,
     stats: LowerStats,
+    /// The buffers of the stage being lowered; none when the root is not a stage.
+    manifest: Option<Manifest>,
+    /// The functions that write a buffer, directly or through a callee.
+    buf_writers: HashSet<FuncId>,
 }
 
 /// How a value of the normalized body is represented.
@@ -286,24 +413,37 @@ impl<'db> Lowerer<'db> {
             body: vec![],
         });
         self.funcs.insert(key, (id, false));
-        let f = self.lower_body(inst, &name).map_err(|message| LowerDiag {
+        let (f, writes) = self.lower_body(inst, &name).map_err(|message| LowerDiag {
             function: name.clone(),
             message,
         })?;
         self.module.functions[id] = f;
+        if writes {
+            self.buf_writers.insert(id);
+        }
         self.funcs.get_mut(&key).unwrap().1 = true;
         Ok(id)
     }
 
-    fn lower_body(&mut self, inst: SemanticInstance<'db>, name: &str) -> LResult<Function> {
+    /// The function, and whether it writes a buffer (directly or through a callee).
+    fn lower_body(&mut self, inst: SemanticInstance<'db>, name: &str) -> LResult<(Function, bool)> {
         let db = self.db;
         let key = inst.key(db);
         let owner = key.owner(db);
         let BodyOwner::Func(func, _) = owner else {
             return Err("only functions can be lowered".into());
         };
-        if !owner_effect_bindings(db, owner).is_empty() {
-            return Err("functions with effect arguments are not supported".into());
+        // An effect provider is passed to a function as a root of its body. One without run-time
+        // data (the root provider of the gpu target has none) needs no representation: its
+        // operations are ordinary functions that take it as an erased argument. One with data
+        // would have to be passed, which this lowering does not do.
+        for provider in key.effect_providers(db).providers(db) {
+            if !self.is_erased_ty(provider.provider_ty) {
+                return Err(format!(
+                    "effect provider of type `{}` has run-time data, which is not supported; only providers without any (such as the root provider of the gpu target) are",
+                    provider.provider_ty.pretty_print(db)
+                ));
+            }
         }
         if let Err(diag) = check_semantic_accesses(db, inst) {
             return Err(format!("semantic access checking failed: {diag}"));
@@ -332,12 +472,15 @@ impl<'db> Lowerer<'db> {
             locals: Vec::new(),
             params: Vec::new(),
             param_of_entry: HashMap::new(),
+            gir_param: Vec::new(),
+            writes: false,
             const_of: HashMap::new(),
             temp_roots: HashMap::new(),
             keep: HashSet::new(),
             temps: 0,
         };
-        fl.run()
+        let f = fl.run()?;
+        Ok((f, fl.writes))
     }
 
     /// The shader type of `usize`. Shader integers are 32 bits wide, so this
@@ -432,6 +575,15 @@ impl<'db> Lowerer<'db> {
         ty.is_never(db) || ty.is_zero_sized(db)
     }
 
+    /// As `is_erased_ty`, and also an access (`mut` or `ref`) to a type without a representation:
+    /// there is nothing to reach.
+    fn is_erased_value_ty(&self, ty: TyId<'db>) -> bool {
+        self.is_erased_ty(ty)
+            || ty
+                .as_capability(self.db)
+                .is_some_and(|(_, inner)| self.is_erased_ty(inner))
+    }
+
     fn const_expr(&mut self, id: SemConstId<'db>) -> LResult<Expr> {
         let db = self.db;
         match id.value(db) {
@@ -497,6 +649,11 @@ struct FnLower<'a, 'db> {
     params: Vec<Param>,
     /// The function parameter an entry input of the body stands for.
     param_of_entry: HashMap<u32, usize>,
+    /// The GIR parameter of each parameter of the function; none for one without a run-time
+    /// representation, which is dropped from the signature.
+    gir_param: Vec<Option<usize>>,
+    /// Whether this function writes a buffer, directly or through a callee.
+    writes: bool,
     /// Values defined by a scalar constant and nothing else: the constant
     /// stands for them everywhere.
     const_of: HashMap<usize, Expr>,
@@ -551,7 +708,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
             body: stmts,
         };
         if self.lw.options.simplify {
-            crate::simplify::simplify_function(&mut f);
+            crate::simplify::simplify_function_with(&mut f, &self.lw.buf_writers);
         }
         Ok(f)
     }
@@ -609,14 +766,17 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 place_root[*param as usize] = Some(i);
             }
         }
+        let mut gir_param: Vec<Option<usize>> = vec![None; nparams];
         for idx in 0..nparams {
             let lty = match (entry_value[idx], place_root[idx]) {
                 (Some(i), _) => self.body.values[i].ty,
                 (None, Some(i)) => self.body.roots[i].ty,
                 (None, None) => return Err(format!("parameter {idx} has no local")),
             };
-            if self.lw.is_erased_ty(lty) {
-                return Err(format!("parameter {idx} has no runtime representation"));
+            // A parameter without a representation (an effect provider such as the gpu root)
+            // is dropped from the signature, and callers drop the matching argument.
+            if self.lw.is_erased_value_ty(lty) {
+                continue;
             }
             let by_ref = entry_value[idx].is_some() && self.is_access_ty(lty);
             let ty = self.lw.lower_ty(lty)?;
@@ -627,12 +787,19 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 .and_then(|p| p.name(db))
                 .map(|n| n.data(db).to_string())
                 .unwrap_or_else(|| format!("p{idx}"));
+            gir_param[idx] = Some(self.params.len());
             self.params.push(Param {
                 name: pname,
                 ty,
                 by_ref,
             });
         }
+        let by_body = std::mem::take(&mut self.param_of_entry);
+        self.param_of_entry = by_body
+            .into_iter()
+            .filter_map(|(entry, idx)| gir_param[idx].map(|g| (entry, g)))
+            .collect();
+        self.gir_param = gir_param;
         // Values stored whole in a root, which the root then holds.
         let mut stored_to_root: HashSet<usize> = HashSet::new();
         for b in &self.body.blocks {
@@ -673,6 +840,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
                     matches!(binding, LocalBinding::Local { is_mut: false, .. })
                 });
             let slot = match definition {
+                _ if self.lw.is_erased_value_ty(ty) => Slot::Erased,
                 NValueDefinition::EntryParam { param } => match self.param_of_entry.get(&param) {
                     Some(&idx) if self.params[idx].by_ref => Slot::RefParam,
                     Some(&idx) => Slot::Param(idx),
@@ -681,7 +849,6 @@ impl<'a, 'db> FnLower<'a, 'db> {
                     }
                 },
                 _ if self.is_access_ty(ty) => Slot::Carrier,
-                _ if self.lw.is_erased_ty(ty) => Slot::Erased,
                 _ => {
                     let id = NValueId::from_u32(i as u32);
                     let view = match self.body.defining_expr(id) {
@@ -724,13 +891,11 @@ impl<'a, 'db> FnLower<'a, 'db> {
             let kind = self.body.roots[i].kind.clone();
             let ty = self.body.roots[i].ty;
             let slot = match kind {
-                NRootKind::ParamPlace { param } => {
-                    if (param as usize) < nparams {
-                        RootSlot::Param(param as usize)
-                    } else {
-                        RootSlot::Unsupported("a parameter place of an input that is not a parameter")
-                    }
-                }
+                NRootKind::ParamPlace { param } => match self.gir_param.get(param as usize) {
+                    Some(Some(g)) => RootSlot::Param(*g),
+                    Some(None) => RootSlot::Erased,
+                    None => RootSlot::Unsupported("a parameter place of an input that is not a parameter"),
+                },
                 NRootKind::Provider { .. } => {
                     RootSlot::Unsupported("places in effect providers are not supported")
                 }
@@ -1147,17 +1312,9 @@ impl<'a, 'db> FnLower<'a, 'db> {
     fn lower_expr(&mut self, dst: usize, expr: &NExpr<'db>, out: &mut Vec<Stmt>) -> LResult<()> {
         let erased = matches!(self.slots[dst], Slot::Erased);
         match expr {
-            NExpr::Call {
-                callee,
-                args,
-                effect_args,
-                ..
-            } => {
-                if !effect_args.is_empty() {
-                    return Err("calls with effect arguments are not supported".into());
-                }
-                self.lower_call(dst, callee.key, args, out)
-            }
+            // Effect arguments are providers; the callee's own instance key says which, and
+            // `lower_body` refuses an instance whose providers have run-time data.
+            NExpr::Call { callee, args, .. } => self.lower_call(dst, callee.key, args, out),
             _ if erased => Ok(()),
             NExpr::Borrow { .. } => {
                 if matches!(self.slots[dst], Slot::Carrier) {
@@ -1274,6 +1431,17 @@ impl<'a, 'db> FnLower<'a, 'db> {
         let BodyOwner::Func(func, _) = callee.owner(db) else {
             return Err("call to something that is not a function".into());
         };
+        if let Some(kind) = runtime_builtin_func_kind(db, func)
+            && matches!(
+                kind,
+                RuntimeBuiltinFuncKind::GpuGlobalX
+                    | RuntimeBuiltinFuncKind::GpuLen
+                    | RuntimeBuiltinFuncKind::GpuLoad
+                    | RuntimeBuiltinFuncKind::GpuStore
+            )
+        {
+            return self.lower_gpu_adapter(dst, kind, callee, args, out);
+        }
         if let Some((prim, aug)) = self.classify(func) {
             return self.lower_prim_call(dst, prim, aug, args, out);
         }
@@ -1288,6 +1456,9 @@ impl<'a, 'db> FnLower<'a, 'db> {
             .lw
             .lower_instance(inst)
             .map_err(|d| format!("in callee `{}`: {}", d.function, d.message))?;
+        if self.lw.buf_writers.contains(&id) {
+            self.writes = true;
+        }
         let params = self.lw.module.functions[id].params.clone();
         // Erased arguments (unit) were not parameters; skip them.
         let live: Vec<&NOperand> = args
@@ -1316,6 +1487,94 @@ impl<'a, 'db> FnLower<'a, 'db> {
         } else {
             self.assign_local(dst, Expr::Call { func: id, args: gargs }, out)
         }
+    }
+
+    /// A call of one of the four adapters of `std::gpu`, identified by the table of built-in
+    /// operations (by resolved path, in `hir`). The slot is a constant after instance
+    /// resolution: the callee is the library's method of the impl of `ReadBuffer<SLOT, T>` or
+    /// `WriteBuffer<SLOT, T>` for the root provider, which passes its const parameter on.
+    fn lower_gpu_adapter(
+        &mut self,
+        dst: usize,
+        kind: RuntimeBuiltinFuncKind,
+        callee: SemanticInstanceKey<'db>,
+        args: &[NOperand],
+        out: &mut Vec<Stmt>,
+    ) -> LResult<()> {
+        let arity = match kind {
+            RuntimeBuiltinFuncKind::GpuGlobalX => 0,
+            RuntimeBuiltinFuncKind::GpuLen => 1,
+            RuntimeBuiltinFuncKind::GpuLoad => 2,
+            _ => 3,
+        };
+        if args.len() != arity {
+            return Err(format!("{kind:?} called with {} arguments", args.len()));
+        }
+        match kind {
+            RuntimeBuiltinFuncKind::GpuGlobalX => self.assign_local(dst, Expr::GlobalX, out),
+            RuntimeBuiltinFuncKind::GpuLen => {
+                let slot = self.slot_arg(&args[0])?;
+                self.declared_binding(slot, None, false)?;
+                self.assign_local(dst, Expr::BufLen { slot }, out)
+            }
+            RuntimeBuiltinFuncKind::GpuLoad => {
+                let slot = self.slot_arg(&args[0])?;
+                let elem = self.adapter_elem(callee)?;
+                self.declared_binding(slot, Some(&elem), false)?;
+                let index = Box::new(self.value_of(vidx(args[1].value))?);
+                self.assign_local(dst, Expr::BufLoad { slot, elem, index }, out)
+            }
+            _ => {
+                let slot = self.slot_arg(&args[0])?;
+                let elem = self.adapter_elem(callee)?;
+                self.declared_binding(slot, Some(&elem), true)?;
+                let index = self.value_of(vidx(args[1].value))?;
+                let value = self.value_of(vidx(args[2].value))?;
+                self.writes = true;
+                out.push(Stmt::BufStore { slot, elem, index, value });
+                Ok(())
+            }
+        }
+    }
+
+    fn slot_arg(&self, a: &NOperand) -> LResult<u32> {
+        match self.value_of(vidx(a.value))? {
+            Expr::ConstU32(n) => Ok(n),
+            other => Err(format!(
+                "the slot of a buffer operation is not a constant after instance resolution ({other:?})"
+            )),
+        }
+    }
+
+    /// The element type of a buffer adapter: the type argument of the extern's instance.
+    fn adapter_elem(&self, callee: SemanticInstanceKey<'db>) -> LResult<Ty> {
+        let db = self.db();
+        let [ty] = callee.subst(db).generic_args(db) else {
+            return Err("a buffer adapter instance has no element type argument".into());
+        };
+        buffer_elem_ty(db, *ty)
+    }
+
+    /// Check an operation on `slot` against the stage's manifest.
+    fn declared_binding(&self, slot: u32, elem: Option<&Ty>, write: bool) -> LResult<()> {
+        let Some(manifest) = &self.lw.manifest else {
+            return Err("a buffer operation outside a compute stage".into());
+        };
+        let Some(b) = manifest.buffers.iter().find(|b| b.slot == slot) else {
+            return Err(format!("slot {slot} is not among the buffers the stage declares"));
+        };
+        if let Some(e) = elem
+            && *e != b.elem
+        {
+            return Err(format!(
+                "slot {slot} holds `{}` but the operation uses `{e}`",
+                b.elem
+            ));
+        }
+        if write && b.access != Access::ReadWrite {
+            return Err(format!("slot {slot} is not declared writable"));
+        }
+        Ok(())
     }
 
     /// Classify a callee that is a primitive operation.
@@ -1663,6 +1922,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
     /// block, into the expression that reads it. Reads of other locals are
     /// not moved past a write to them.
     fn forward_temps(&mut self, cfg: &mut Cfg) {
+        let writers = self.lw.buf_writers.clone();
         let nloc = self.locals.len();
         let mut defs = vec![0usize; nloc];
         let mut uses = vec![0usize; nloc];
@@ -1699,6 +1959,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
                     && let Var::Local(t) = place.var
                     && candidate[t]
                     && !has_ref_call(value)
+                    && !expr_calls_any(value, &writers)
                 {
                     pending.push((t, value.clone()));
                     continue;
@@ -1707,7 +1968,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 let writes = stmt_writes(&s);
                 let mut keep = Vec::new();
                 for (t, e) in pending.drain(..) {
-                    if writes.iter().any(|w| expr_reads_var(&e, *w)) || stmt_has_effects(&s) {
+                    if writes.iter().any(|w| expr_reads_var(&e, *w)) || stmt_has_effects(&s, &writers) {
                         out.push(Stmt::Assign { place: Place::local(t), value: e });
                     } else {
                         keep.push((t, e));
@@ -1829,6 +2090,10 @@ fn count_stmt(
             }
         }
         Stmt::Return(Some(e)) => count_expr(e, bi, uses, use_blocks),
+        Stmt::BufStore { index, value, .. } => {
+            count_expr(index, bi, uses, use_blocks);
+            count_expr(value, bi, uses, use_blocks);
+        }
         _ => {}
     }
 }
@@ -1849,6 +2114,7 @@ fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             walk_expr(b, f);
         }
         Expr::Cast { value, .. } | Expr::ArrayRepeat { value, .. } => walk_expr(value, f),
+        Expr::BufLoad { index, .. } => walk_expr(index, f),
         Expr::MakeStruct { fields, .. } => fields.iter().for_each(|x| walk_expr(x, f)),
         Expr::MakeArray { items, .. } => items.iter().for_each(|x| walk_expr(x, f)),
         Expr::Call { args, .. } => {
@@ -1925,8 +2191,28 @@ fn stmt_writes(s: &Stmt) -> Vec<Var> {
     }
 }
 
-fn stmt_has_effects(s: &Stmt) -> bool {
-    matches!(s, Stmt::Call { .. } | Stmt::Fault(_) | Stmt::If { .. })
+/// Whether moving an expression past `s` could change its value or reorder an effect. A
+/// buffer write, or a call that can write one, flushes every pending expression, because a
+/// pending expression may read the buffer.
+fn stmt_has_effects(s: &Stmt, writers: &HashSet<FuncId>) -> bool {
+    match s {
+        Stmt::Call { .. } | Stmt::Fault(_) | Stmt::If { .. } | Stmt::BufStore { .. } => true,
+        Stmt::Assign { value, .. } => expr_calls_any(value, writers),
+        _ => false,
+    }
+}
+
+/// Whether `e` calls a function in `fns`.
+fn expr_calls_any(e: &Expr, fns: &HashSet<FuncId>) -> bool {
+    let mut found = false;
+    walk_expr(e, &mut |x| {
+        if let Expr::Call { func, .. } = x
+            && fns.contains(func)
+        {
+            found = true;
+        }
+    });
+    found
 }
 
 fn subst_expr(e: &mut Expr, pending: &mut Vec<(usize, Expr)>) {
@@ -1953,6 +2239,7 @@ fn subst_expr(e: &mut Expr, pending: &mut Vec<(usize, Expr)>) {
             subst_expr(b, pending);
         }
         Expr::Cast { value, .. } | Expr::ArrayRepeat { value, .. } => subst_expr(value, pending),
+        Expr::BufLoad { index, .. } => subst_expr(index, pending),
         Expr::MakeStruct { fields, .. } => fields.iter_mut().for_each(|x| subst_expr(x, pending)),
         Expr::MakeArray { items, .. } => items.iter_mut().for_each(|x| subst_expr(x, pending)),
         Expr::Call { args, .. } => {
@@ -2008,6 +2295,10 @@ fn subst_stmt(s: &mut Stmt, pending: &mut Vec<(usize, Expr)>) {
             let _ = (then, els);
         }
         Stmt::Return(Some(e)) => subst_expr(e, pending),
+        Stmt::BufStore { index, value, .. } => {
+            subst_expr(index, pending);
+            subst_expr(value, pending);
+        }
         _ => {}
     }
 }

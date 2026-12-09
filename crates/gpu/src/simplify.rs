@@ -6,12 +6,20 @@
 //! * Assignments to locals that are never read are removed, then the unused
 //!   locals are dropped.
 
+use std::collections::HashSet;
+
 use crate::gir::*;
 
 pub fn simplify_function(f: &mut Function) {
+    simplify_function_with(f, &HashSet::new());
+}
+
+/// As `simplify_function`. `writers` are the functions that write a buffer, directly or through
+/// a callee: an assignment that calls one is kept even when its target is never read.
+pub fn simplify_function_with(f: &mut Function, writers: &HashSet<FuncId>) {
     strip_tails(&mut f.body);
     flatten_blocks(&mut f.body);
-    remove_dead_locals(f);
+    remove_dead_locals(f, writers);
 }
 
 fn strip_tail_leave(body: &mut Vec<Stmt>) {
@@ -127,7 +135,12 @@ fn mark_expr(e: &Expr, read: &mut [bool]) {
             mark_expr(a, read);
             mark_expr(b, read);
         }
-        Expr::ConstBool(_) | Expr::ConstU32(_) | Expr::ConstI32(_) => {}
+        Expr::BufLoad { index, .. } => mark_expr(index, read),
+        Expr::ConstBool(_)
+        | Expr::ConstU32(_)
+        | Expr::ConstI32(_)
+        | Expr::GlobalX
+        | Expr::BufLen { .. } => {}
     }
 }
 
@@ -166,30 +179,44 @@ fn mark_stmts(body: &[Stmt], read: &mut [bool]) {
             Stmt::Loop { body } | Stmt::Block { body } => mark_stmts(body, read),
             Stmt::Return(Some(e)) => mark_expr(e, read),
             Stmt::Call { args, .. } => mark_args(args, read),
+            Stmt::BufStore { index, value, .. } => {
+                mark_expr(index, read);
+                mark_expr(value, read);
+            }
             _ => {}
         }
     }
 }
 
-fn expr_has_ref_call(e: &Expr) -> bool {
+/// Whether evaluating `e` can change something other than its value: a call that takes a place
+/// by reference, or one to a function in `writers`.
+fn expr_has_effects(e: &Expr, writers: &HashSet<FuncId>) -> bool {
     match e {
-        Expr::Call { args, .. } => args.iter().any(|a| match a {
-            Arg::Ref(_) => true,
-            Arg::Value(e) => expr_has_ref_call(e),
-        }),
-        Expr::Unary(_, a) => expr_has_ref_call(a),
-        Expr::Binary(_, a, b) => expr_has_ref_call(a) || expr_has_ref_call(b),
-        Expr::Cast { value, .. } | Expr::ArrayRepeat { value, .. } => expr_has_ref_call(value),
-        Expr::MakeStruct { fields, .. } => fields.iter().any(expr_has_ref_call),
-        Expr::MakeArray { items, .. } => items.iter().any(expr_has_ref_call),
+        Expr::Call { func, args } => {
+            writers.contains(func)
+                || args.iter().any(|a| match a {
+                    Arg::Ref(_) => true,
+                    Arg::Value(e) => expr_has_effects(e, writers),
+                })
+        }
+        Expr::Unary(_, a) => expr_has_effects(a, writers),
+        Expr::Binary(_, a, b) => expr_has_effects(a, writers) || expr_has_effects(b, writers),
+        Expr::Cast { value, .. } | Expr::ArrayRepeat { value, .. } => {
+            expr_has_effects(value, writers)
+        }
+        Expr::BufLoad { index, .. } => expr_has_effects(index, writers),
+        Expr::MakeStruct { fields, .. } => fields.iter().any(|x| expr_has_effects(x, writers)),
+        Expr::MakeArray { items, .. } => items.iter().any(|x| expr_has_effects(x, writers)),
         Expr::Select { cond, a, b } => {
-            expr_has_ref_call(cond) || expr_has_ref_call(a) || expr_has_ref_call(b)
+            expr_has_effects(cond, writers)
+                || expr_has_effects(a, writers)
+                || expr_has_effects(b, writers)
         }
         _ => false,
     }
 }
 
-fn drop_dead_assigns(body: &mut Vec<Stmt>, read: &[bool]) -> bool {
+fn drop_dead_assigns(body: &mut Vec<Stmt>, read: &[bool], writers: &HashSet<FuncId>) -> bool {
     let mut changed = false;
     let old = std::mem::take(body);
     for mut s in old {
@@ -197,17 +224,17 @@ fn drop_dead_assigns(body: &mut Vec<Stmt>, read: &[bool]) -> bool {
             Stmt::Assign { place, value } => {
                 if let Var::Local(l) = place.var
                     && !read[l]
-                    && !expr_has_ref_call(value)
+                    && !expr_has_effects(value, writers)
                 {
                     changed = true;
                     continue;
                 }
             }
             Stmt::If { then, els, .. } => {
-                changed |= drop_dead_assigns(then, read);
-                changed |= drop_dead_assigns(els, read);
+                changed |= drop_dead_assigns(then, read, writers);
+                changed |= drop_dead_assigns(els, read, writers);
             }
-            Stmt::Loop { body } | Stmt::Block { body } => changed |= drop_dead_assigns(body, read),
+            Stmt::Loop { body } | Stmt::Block { body } => changed |= drop_dead_assigns(body, read, writers),
             _ => {}
         }
         body.push(s);
@@ -243,6 +270,7 @@ fn renumber_expr(e: &mut Expr, map: &[usize]) {
             renumber_expr(a, map);
             renumber_expr(b, map);
         }
+        Expr::BufLoad { index, .. } => renumber_expr(index, map),
         _ => {}
     }
 }
@@ -271,16 +299,20 @@ fn renumber_stmts(body: &mut [Stmt], map: &[usize]) {
             Stmt::Loop { body } | Stmt::Block { body } => renumber_stmts(body, map),
             Stmt::Return(Some(e)) => renumber_expr(e, map),
             Stmt::Call { args, .. } => renumber_args(args, map),
+            Stmt::BufStore { index, value, .. } => {
+                renumber_expr(index, map);
+                renumber_expr(value, map);
+            }
             _ => {}
         }
     }
 }
 
-fn remove_dead_locals(f: &mut Function) {
+fn remove_dead_locals(f: &mut Function, writers: &HashSet<FuncId>) {
     loop {
         let mut read = vec![false; f.locals.len()];
         mark_stmts(&f.body, &mut read);
-        if !drop_dead_assigns(&mut f.body, &read) {
+        if !drop_dead_assigns(&mut f.body, &read, writers) {
             break;
         }
     }

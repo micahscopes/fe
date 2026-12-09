@@ -184,6 +184,17 @@ pub enum Expr {
         a: Box<Expr>,
         b: Box<Expr>,
     },
+    /// The x position of this invocation in the dispatch space (stage modules only).
+    GlobalX,
+    /// The number of elements of the buffer bound at `slot` (stage modules only).
+    BufLen { slot: u32 },
+    /// The element of the buffer bound at `slot` (stage modules only). `elem` is `U32`
+    /// or `I32`.
+    BufLoad {
+        slot: u32,
+        elem: Ty,
+        index: Box<Expr>,
+    },
 }
 
 impl Expr {
@@ -241,6 +252,13 @@ pub enum Stmt {
     },
     /// Unused in this experiment except to reject.
     Fault(u32),
+    /// Update one element of the buffer bound at `slot` (stage modules only).
+    BufStore {
+        slot: u32,
+        elem: Ty,
+        index: Expr,
+        value: Expr,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -249,11 +267,44 @@ pub struct ComputeEntry {
     pub kernel: FuncId,
 }
 
+/// How a stage uses a buffer. WGSL has no write-only storage, so a buffer that is written is
+/// `ReadWrite`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Access {
+    Read,
+    ReadWrite,
+}
+
+/// One buffer a stage binds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Binding {
+    pub slot: u32,
+    /// `U32` or `I32`.
+    pub elem: Ty,
+    pub access: Access,
+}
+
+/// The buffers a stage binds, in increasing slot order, one binding per slot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Manifest {
+    pub buffers: Vec<Binding>,
+}
+
+/// A compute stage: the root function runs once per invocation, with no arguments and no
+/// result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stage {
+    pub root: FuncId,
+    pub manifest: Manifest,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Module {
     pub structs: Vec<StructDef>,
     pub functions: Vec<Function>,
     pub entry: Option<ComputeEntry>,
+    /// Set for a compute stage written as an entry with buffer abilities.
+    pub stage: Option<Stage>,
 }
 
 impl Module {
@@ -387,6 +438,8 @@ impl Module {
                 .clone()
                 .expect("call used as a value has a result type"),
             Expr::Select { a, .. } => self.expr_ty(f, a),
+            Expr::GlobalX | Expr::BufLen { .. } => Ty::U32,
+            Expr::BufLoad { elem, .. } => elem.clone(),
         }
     }
 }

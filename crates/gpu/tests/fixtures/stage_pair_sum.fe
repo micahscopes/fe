@@ -1,0 +1,21 @@
+// A compute stage whose buffer accesses sit two calls below the entry: `main` calls `middle`,
+// which calls `combine`; each level declares the abilities it uses. Slot 2 receives
+// `3 * a + b` (wrapping) for every position of the first input.
+
+use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
+
+#[arithmetic(unchecked)]
+fn combine(_ i: usize) uses (a: ReadBuffer<0, u32>, b: ReadBuffer<1, u32>, dst: mut WriteBuffer<2, u32>) {
+    dst.store(i, a.load(i) * 3 + b.load(i))
+}
+
+fn middle(_ i: usize) uses (a: ReadBuffer<0, u32>, b: ReadBuffer<1, u32>, dst: mut WriteBuffer<2, u32>) {
+    combine(i)
+}
+
+pub fn main() uses (at: Invocation, a: ReadBuffer<0, u32>, b: ReadBuffer<1, u32>, dst: mut WriteBuffer<2, u32>) {
+    let i: usize = at.global_x() as usize
+    if i < a.len() {
+        middle(i)
+    }
+}
