@@ -53,7 +53,7 @@ fn layout_of(text: &str) -> Layout {
 
 fn entry_text(k: &Kernel) -> String {
     common::with_fixture(k.fixture, |db, top_mod| {
-        let f = fe_gpu::lower::find_func(db, top_mod, k.name).expect("kernel");
+        let f = common::find_func(db, top_mod, k.name).expect("kernel");
         let lowered = lower_function_with(db, f, Options::default()).unwrap_or_else(|e| panic!("{e}"));
         let mut module = lowered.module.clone();
         module.entry = Some(ComputeEntry { kernel: lowered.root });

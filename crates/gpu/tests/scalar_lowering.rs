@@ -29,7 +29,7 @@ fn reference(n: u32, m: u32) -> u32 {
 #[test]
 fn scalar_lowering() {
     common::with_fixture("scalar.fe", |db, top_mod| {
-        let f = fe_gpu::lower::find_func(db, top_mod, "scalar").expect("scalar");
+        let f = common::find_func(db, top_mod, "scalar").expect("scalar");
         let mut rng = Rng(0x9E3779B97F4A7C15);
         let mut cases: Vec<(u32, u32)> = vec![(0, 0), (1, 0), (2, 5), (60, 1), (7, 7), (u32::MAX, 3)];
         while cases.len() < 100 {
@@ -55,7 +55,7 @@ fn scalar_lowering() {
 #[test]
 fn checked_arithmetic_is_rejected() {
     common::with_fixture("checked.fe", |db, top_mod| {
-        let f = fe_gpu::lower::find_func(db, top_mod, "checked_add").expect("checked_add");
+        let f = common::find_func(db, top_mod, "checked_add").expect("checked_add");
         let err = lower_function(db, f).err().expect("checked arithmetic must be rejected");
         assert!(err.message.contains("fault"), "{err}");
         assert_eq!(err.function, "checked_add");
@@ -65,7 +65,7 @@ fn checked_arithmetic_is_rejected() {
 #[test]
 fn unsupported_type_names_type_and_function() {
     common::with_fixture("checked.fe", |db, top_mod| {
-        let f = fe_gpu::lower::find_func(db, top_mod, "wide").expect("wide");
+        let f = common::find_func(db, top_mod, "wide").expect("wide");
         let err = lower_function(db, f).err().expect("u64 is unsupported");
         assert!(err.message.contains("u64"), "{err}");
         assert_eq!(err.function, "wide");

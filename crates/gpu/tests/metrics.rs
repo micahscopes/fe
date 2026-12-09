@@ -27,7 +27,7 @@ fn measure(
     write_files: bool,
 ) -> Row {
     common::with_fixture(fixture, |db, top_mod| {
-        let f = fe_gpu::lower::find_func(db, top_mod, kernel).expect("kernel");
+        let f = common::find_func(db, top_mod, kernel).expect("kernel");
         let lowered = lower_function_with(db, f, options).unwrap_or_else(|e| panic!("{e}"));
         let module = lowered.module.clone();
         let (own, print_stats) = print_module_with_stats(&module).expect("print");

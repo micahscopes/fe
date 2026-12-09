@@ -103,3 +103,17 @@ pub fn with_source<R>(
     );
     f(&db, top_mod)
 }
+
+/// Find a function of `top_mod` by the name a test gives it. This looks up an item the test
+/// wrote; it is not how the lowering recognizes anything.
+pub fn find_func<'db>(
+    db: &'db DriverDataBase,
+    top_mod: TopLevelMod<'db>,
+    name: &str,
+) -> Option<hir::hir_def::Func<'db>> {
+    top_mod.all_funcs(db).iter().copied().find(|f| {
+        f.name(db)
+            .to_opt()
+            .is_some_and(|n| n.data(db).as_str() == name)
+    })
+}

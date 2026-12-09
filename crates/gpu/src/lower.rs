@@ -1,7 +1,7 @@
 //! Lowering from Fe's normalized semantic body to GIR.
 //!
 //! The input is the same normalized semantic body that the runtime lowering
-//! of the EVM pipeline consumes. A root function is found by name; every
+//! of the EVM pipeline consumes. The caller names the root function; every
 //! function it calls becomes one GIR function per semantic instance.
 //!
 //! What the normalized body looks like for this subset:
@@ -21,12 +21,12 @@
 //!   parameter is an access parameter, passed by reference. A view of a place
 //!   is read as the place.
 //! * Operators on primitives are built-in operations that carry their
-//!   overflow behaviour; the declaration of a core trait method (`Add::add`,
-//!   `Ord::lt`, ...) is also accepted and classified by name, as before.
+//!   overflow behaviour. The only callees the lowering takes for operations are the numeric
+//!   externs of the core library (`__add_u32`, ...), as the front end resolves them; every
+//!   other callee, a method of a core operator trait included, is lowered as a call.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use common::ingot::IngotKind;
 use hir::analysis::{
     diagnostics::SpannedHirAnalysisDb,
     semantic::{
@@ -39,14 +39,15 @@ use hir::analysis::{
     },
     ty::{
         corelib::{
-            RuntimeBuiltinFuncKind, concrete_usize, resolve_std_trait, runtime_builtin_func_kind,
+            NumericExternIntrinsic, RuntimeBuiltinFuncKind, concrete_usize, core_numeric_const_intrinsic,
+            resolve_std_trait, runtime_builtin_func_kind,
         },
         ty_check::{BodyOwner, EffectParamSite, LocalBinding},
         ty_def::{CapabilityKind, PrimTy, TyBase, TyData, TyId},
     },
 };
 use hir::hir_def::attr::ArithmeticMode;
-use hir::hir_def::{CompBinOp, Func};
+use hir::hir_def::{ArithBinOp, CompBinOp, Func};
 use hir::semantic::EffectEnvView;
 use num_traits::ToPrimitive;
 
@@ -100,19 +101,6 @@ impl Default for Options {
             simplify: true,
         }
     }
-}
-
-/// Find a function of `top_mod` by name.
-pub fn find_func<'db>(
-    db: &'db dyn SpannedHirAnalysisDb,
-    top_mod: hir::hir_def::TopLevelMod<'db>,
-    name: &str,
-) -> Option<Func<'db>> {
-    top_mod.all_funcs(db).iter().copied().find(|f| {
-        f.name(db)
-            .to_opt()
-            .is_some_and(|n| n.data(db).as_str() == name)
-    })
 }
 
 pub fn lower_function<'db>(
@@ -1442,8 +1430,8 @@ impl<'a, 'db> FnLower<'a, 'db> {
         {
             return self.lower_gpu_adapter(dst, kind, callee, args, out);
         }
-        if let Some((prim, aug)) = self.classify(func) {
-            return self.lower_prim_call(dst, prim, aug, args, out);
+        if let Some(prim) = numeric_extern_prim(db, func) {
+            return self.lower_prim_call(dst, prim, args, out);
         }
         if func.body(db).is_none() {
             let who = owner_name(db, callee.owner(db));
@@ -1577,76 +1565,10 @@ impl<'a, 'db> FnLower<'a, 'db> {
         Ok(())
     }
 
-    /// Classify a callee that is a primitive operation.
-    /// Returns the operation and whether it is an augmented assignment.
-    fn classify(&self, func: Func<'db>) -> Option<(PrimOp, bool)> {
-        let db = self.db();
-        let method = func.name(db).to_opt()?.data(db).clone();
-        if func.is_extern(db) {
-            return classify_extern(&method).map(|p| (p, false));
-        }
-        // Either the declaration of a core trait method, or an impl of it in core.
-        let trait_ = match func.containing_trait(db) {
-            Some(t) if func.body(db).is_none() => t,
-            Some(_) => return None,
-            None => match func.scope().parent_item(db) {
-                Some(hir::hir_def::ItemKind::ImplTrait(it)) => it.trait_def(db)?,
-                _ => return None,
-            },
-        };
-        if func.top_mod(db).ingot(db).kind(db) != IngotKind::Core
-            && trait_.top_mod(db).ingot(db).kind(db) != IngotKind::Core
-        {
-            return None;
-        }
-        if trait_.top_mod(db).ingot(db).kind(db) != IngotKind::Core {
-            return None;
-        }
-        let tname = trait_.name(db).to_opt()?.data(db).clone();
-        let t = tname.as_str();
-        let m = method.as_str();
-        Some(match (t, m) {
-            ("Add", "add") => (PrimOp::Add, false),
-            ("Sub", "sub") => (PrimOp::Sub, false),
-            ("Mul", "mul") => (PrimOp::Mul, false),
-            ("Div", "div") => (PrimOp::Div, false),
-            ("Rem", "rem") => (PrimOp::Rem, false),
-            ("BitAnd", "bitand") => (PrimOp::And, false),
-            ("BitOr", "bitor") => (PrimOp::Or, false),
-            ("BitXor", "bitxor") => (PrimOp::Xor, false),
-            ("Shl", "shl") => (PrimOp::Shl, false),
-            ("Shr", "shr") => (PrimOp::Shr, false),
-            ("Eq", "eq") => (PrimOp::Eq, false),
-            ("Eq", "ne") => (PrimOp::Ne, false),
-            ("Ord", "lt") => (PrimOp::Lt, false),
-            ("Ord", "le") => (PrimOp::Le, false),
-            ("Ord", "gt") => (PrimOp::Gt, false),
-            ("Ord", "ge") => (PrimOp::Ge, false),
-            ("Neg", "neg") => (PrimOp::Neg, false),
-            ("Not", "not") => (PrimOp::Not, false),
-            ("BitNot", "bit_not") => (PrimOp::BitNot, false),
-            ("WrappingAdd", "wrapping_add") => (PrimOp::WrapAdd, false),
-            ("WrappingSub", "wrapping_sub") => (PrimOp::WrapSub, false),
-            ("WrappingMul", "wrapping_mul") => (PrimOp::WrapMul, false),
-            ("AddAssign", "add_assign") => (PrimOp::Add, true),
-            ("SubAssign", "sub_assign") => (PrimOp::Sub, true),
-            ("MulAssign", "mul_assign") => (PrimOp::Mul, true),
-            ("DivAssign", "div_assign") => (PrimOp::Div, true),
-            ("RemAssign", "rem_assign") => (PrimOp::Rem, true),
-            ("ShlAssign", "shl_assign") => (PrimOp::Shl, true),
-            ("ShrAssign", "shr_assign") => (PrimOp::Shr, true),
-            ("BitAndAssign", "bitand_assign") => (PrimOp::And, true),
-            ("BitOrAssign", "bitor_assign") => (PrimOp::Or, true),
-            ("BitXorAssign", "bitxor_assign") => (PrimOp::Xor, true),
-            _ => return None,
-        })
-    }
-
     fn lower_prim_call(
         &mut self,
         dst: usize,
         prim: PrimOp,
-        aug: bool,
         args: &[NOperand],
         out: &mut Vec<Stmt>,
     ) -> LResult<()> {
@@ -1654,16 +1576,6 @@ impl<'a, 'db> FnLower<'a, 'db> {
             return Err(format!("{prim:?} called with {} arguments", args.len()));
         }
         let first = vidx(args[0].value);
-        if aug {
-            // `x += y`: the first argument is a borrow of the place.
-            let place = self.carrier_place(first)?;
-            let num = self.lw.num_of(self.value_ty(first))?;
-            let cur = Expr::Read(place.clone());
-            let rhs = self.value_of(vidx(args[1].value))?;
-            let e = self.prim(prim, num, vec![cur, rhs], out)?;
-            out.push(Stmt::Assign { place, value: e });
-            return Ok(());
-        }
         let num = self.lw.num_of(self.value_ty(first))?;
         let mut vals = Vec::new();
         for a in args {
@@ -1990,32 +1902,53 @@ impl<'a, 'db> FnLower<'a, 'db> {
     }
 }
 
-fn classify_extern(name: &str) -> Option<PrimOp> {
-    let rest = name.strip_prefix("__")?;
-    let (op, ty) = rest.rsplit_once('_')?;
-    if !matches!(ty, "u8" | "u16" | "u32" | "usize" | "i32" | "bool") {
-        return None;
-    }
-    Some(match op {
-        "add" => PrimOp::WrapAdd,
-        "sub" => PrimOp::WrapSub,
-        "mul" => PrimOp::WrapMul,
-        "div" => PrimOp::Div,
-        "rem" => PrimOp::Rem,
-        "shl" => PrimOp::Shl,
-        "shr" => PrimOp::Shr,
-        "bitand" => PrimOp::And,
-        "bitor" => PrimOp::Or,
-        "bitxor" => PrimOp::Xor,
-        "eq" => PrimOp::Eq,
-        "ne" => PrimOp::Ne,
-        "lt" => PrimOp::Lt,
-        "le" => PrimOp::Le,
-        "gt" => PrimOp::Gt,
-        "ge" => PrimOp::Ge,
-        "bitnot" => PrimOp::BitNot,
-        "neg" => PrimOp::Neg,
-        _ => return None,
+/// The primitive operation that `func` is, if the front end resolves it to one of the numeric
+/// externs of the core library. This is a decision about the declaration, not its spelling: an
+/// extern of a program named `__add_u32` is not one. The operand type is not part of the answer;
+/// it is the type of the operands at the call. Saturating, overflowing and `pow` externs have no
+/// primitive operation here and are refused as unsupported externs.
+fn numeric_extern_prim<'db>(db: &'db dyn SpannedHirAnalysisDb, func: Func<'db>) -> Option<PrimOp> {
+    use NumericExternIntrinsic as N;
+    Some(match core_numeric_const_intrinsic(db, func)? {
+        N::WrappingBinary(op) => match op {
+            ArithBinOp::Add => PrimOp::WrapAdd,
+            ArithBinOp::Sub => PrimOp::WrapSub,
+            ArithBinOp::Mul => PrimOp::WrapMul,
+            ArithBinOp::Div => PrimOp::Div,
+            ArithBinOp::Rem => PrimOp::Rem,
+            ArithBinOp::LShift => PrimOp::Shl,
+            ArithBinOp::RShift => PrimOp::Shr,
+            ArithBinOp::BitAnd => PrimOp::And,
+            ArithBinOp::BitOr => PrimOp::Or,
+            ArithBinOp::BitXor => PrimOp::Xor,
+            ArithBinOp::Pow | ArithBinOp::Range => return None,
+        },
+        N::CheckedBinary(op) => match op {
+            ArithBinOp::Add => PrimOp::Add,
+            ArithBinOp::Sub => PrimOp::Sub,
+            ArithBinOp::Mul => PrimOp::Mul,
+            ArithBinOp::Div => PrimOp::Div,
+            ArithBinOp::Rem => PrimOp::Rem,
+            _ => return None,
+        },
+        N::Comparison(op) => match op {
+            CompBinOp::Eq => PrimOp::Eq,
+            CompBinOp::NotEq => PrimOp::Ne,
+            CompBinOp::Lt => PrimOp::Lt,
+            CompBinOp::LtEq => PrimOp::Le,
+            CompBinOp::Gt => PrimOp::Gt,
+            CompBinOp::GtEq => PrimOp::Ge,
+        },
+        N::BoolBinary(op) => match op {
+            ArithBinOp::BitAnd => PrimOp::And,
+            ArithBinOp::BitOr => PrimOp::Or,
+            ArithBinOp::BitXor => PrimOp::Xor,
+            _ => return None,
+        },
+        N::BoolNot => PrimOp::Not,
+        N::BitNot => PrimOp::BitNot,
+        N::CheckedNeg => PrimOp::Neg,
+        N::SaturatingBinary(_) | N::OverflowingBinary(_) => return None,
     })
 }
 

@@ -7,7 +7,7 @@ use fe_gpu::lower::{Options, lower_function_with};
 #[test]
 fn fixed_add() {
     common::with_fixture("fixed_add.fe", |db, top_mod| {
-        let f = fe_gpu::lower::find_func(db, top_mod, "fixed_add").expect("fixed_add");
+        let f = common::find_func(db, top_mod, "fixed_add").expect("fixed_add");
         for options in [
             Options { forward_temps: true, simplify: true },
             Options { forward_temps: false, simplify: false },

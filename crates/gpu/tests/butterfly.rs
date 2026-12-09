@@ -7,7 +7,7 @@ use fe_gpu::lower::{Options, lower_function_with};
 #[test]
 fn butterfly() {
     common::with_fixture("butterfly.fe", |db, top_mod| {
-        let f = fe_gpu::lower::find_func(db, top_mod, "butterfly").expect("butterfly");
+        let f = common::find_func(db, top_mod, "butterfly").expect("butterfly");
         let cases = cases();
         for options in [
             Options { forward_temps: true, simplify: true },

@@ -6,7 +6,8 @@ mod common;
 
 use ::common::compilation::Target;
 use common::diagnostics_for;
-use fe_gpu::lower::{find_func, lower_function};
+use common::find_func;
+use fe_gpu::lower::lower_function;
 
 /// `b` needs the EVM storage capability, and `a` and the entry `main` pass the need on in
 /// their `uses` clauses, so the only thing missing on a target is a root effect that provides it.

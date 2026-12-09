@@ -12,10 +12,10 @@ mod common;
 
 use ::common::compilation::Target;
 use common::rng::Rng;
-use common::{diagnostics_for, naga_roundtrip, with_fixture, with_source};
+use common::{diagnostics_for, find_func, naga_roundtrip, with_fixture, with_source};
 use fe_gpu::gir::{Access, Binding, Manifest, Module, Ty, Val};
 use fe_gpu::interp::{StageState, run, run_stage};
-use fe_gpu::lower::{Options, find_func, lower_function, lower_function_with};
+use fe_gpu::lower::{Options, lower_function, lower_function_with};
 use hir::analysis::ty::corelib::{
     RuntimeBuiltinFuncKind, resolve_lib_func_path, runtime_builtin_func_kind,
 };

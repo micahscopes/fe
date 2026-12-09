@@ -7,7 +7,7 @@ use fe_gpu::lower::{Options, lower_function_with};
 #[test]
 fn orbit_step() {
     common::with_fixture("orbit_step.fe", |db, top_mod| {
-        let f = fe_gpu::lower::find_func(db, top_mod, "orbit_step").expect("orbit_step");
+        let f = common::find_func(db, top_mod, "orbit_step").expect("orbit_step");
         let cases = cases();
         let mut escapes = 0;
         for options in [
