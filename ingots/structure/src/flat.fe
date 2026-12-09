@@ -88,3 +88,13 @@ pub fn check_shape<S: * -> * + Container + Fft, K: NttField, const N: usize>() -
     let got: [K; N] = to_array<S::Out, K, N>(S::fft<K>(from_array<S, K, N>(xs), w))
     same(got, dft(xs, w))
 }
+
+/// Whether the transform of the ramp at shape `S` equals direct evaluation
+/// and the listed values (field elements given as `u64`), with
+/// `w = primitive_root(N)`.
+pub fn check_shape_expected<S: * -> * + Container + Fft, K: NttField, const N: usize>(_ want: own [u64; N]) -> bool {
+    let xs: [K; N] = ramp<K, N>()
+    let w = K::primitive_root(N)
+    let got: [K; N] = to_array<S::Out, K, N>(S::fft<K>(from_array<S, K, N>(xs), w))
+    same(got, dft(xs, w)) && same(got, from_u64s<K, N>(want))
+}
