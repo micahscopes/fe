@@ -311,8 +311,10 @@ impl RuntimeBuiltinFuncKind {
     }
 }
 
+/// What a numeric extern of the core library computes. The operand type is the one of its
+/// arguments, which the declaration spells in the suffix of its name (`__add_u32`).
 #[derive(Clone, Copy)]
-pub(crate) enum NumericExternIntrinsic {
+pub enum NumericExternIntrinsic {
     CheckedBinary(ArithBinOp),
     WrappingBinary(ArithBinOp),
     SaturatingBinary(OverflowArithmetic),
@@ -400,7 +402,7 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
 /// An operation whose exact result can leave its type's range, which the
 /// saturating intrinsics clamp and the overflowing ones wrap and report.
 #[derive(Clone, Copy)]
-pub(crate) enum OverflowArithmetic {
+pub enum OverflowArithmetic {
     Add,
     Sub,
     Mul,
@@ -475,7 +477,9 @@ pub(crate) fn numeric_extern_intrinsic(name: &str) -> Option<NumericExternIntrin
     })
 }
 
-pub(crate) fn core_numeric_const_intrinsic<'db>(
+/// The numeric operation `func` is, if it is a body-less extern declared by one of the numeric
+/// modules of the core ingot. A function of any other ingot is never one, whatever its name.
+pub fn core_numeric_const_intrinsic<'db>(
     db: &'db dyn HirAnalysisDb,
     func: Func<'db>,
 ) -> Option<NumericExternIntrinsic> {
