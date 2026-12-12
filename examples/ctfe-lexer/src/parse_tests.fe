@@ -1,0 +1,403 @@
+//! Compile-time and run-time tests for the Solidity and Web IDL recursive-descent parsers.
+
+use core::option::Option
+use core::result::Result
+use ingot::parse_error::{ParseError, ParseErrorKind}
+use ingot::solidity::{
+    AssignOp,
+    BinOp,
+    Mutability,
+    SolContract,
+    SolExpr,
+    SolStmtKind,
+    SolTypeKind,
+    Visibility,
+    parse_solidity,
+}
+use ingot::span::span_eq_bytes
+use ingot::webidl::{IdlDefault, IdlInterface, IdlTypeKind, parse_webidl}
+
+const fn check_vault_contract<const N: usize>(_ src: [u8; N]) -> (
+    bool,
+    usize,
+    usize,
+    usize,
+    usize,
+) {
+    let parsed: Result<ParseError, SolContract<16, 32, 64>> = parse_solidity<N, 160, 16, 32, 64>(
+        src,
+    )
+    match parsed {
+        Result::Err(_) => (false, 0, 0, 0, 0),
+        Result::Ok(c) => {
+            let name_ok = span_eq_bytes(src, c.name, b"Vault")
+            let v0_ok = c.state_var_count == 3
+                && c.state_vars[0].ty.kind == SolTypeKind::Address
+                && c.state_vars[0].visibility == Visibility::Public
+                && span_eq_bytes(src, c.state_vars[0].name, b"owner")
+            let v1_ok = c.state_vars[1].ty.kind == SolTypeKind::Uint256
+                && span_eq_bytes(src, c.state_vars[1].name, b"totalDeposits")
+            let v2_ok = c.state_vars[2].ty.kind == SolTypeKind::Bool
+                && span_eq_bytes(src, c.state_vars[2].name, b"paused")
+            let f0_ok = c.function_count == 3
+                && span_eq_bytes(src, c.functions[0].name, b"deposit")
+                && c.functions[0].param_count == 1
+                && c.functions[0].visibility == Visibility::External
+                && c.functions[0].mutability == Mutability::NonPayable
+                && c.functions[0].body_count == 2
+            let f1_ok = span_eq_bytes(src, c.functions[1].name, b"withdraw")
+                && c.functions[1].param_count == 2
+                && c.functions[1].visibility == Visibility::External
+                && c.functions[1].body_count == 3
+            let f2_ok = span_eq_bytes(src, c.functions[2].name, b"feeFor")
+                && c.functions[2].param_count == 1
+                && c.functions[2].visibility == Visibility::Public
+                && c.functions[2].mutability == Mutability::Pure
+            let ok = name_ok && v0_ok && v1_ok && v2_ok && f0_ok && f1_ok && f2_ok
+            (ok, c.state_var_count, c.function_count, c.stmt_count, c.expr_count)
+        },
+    }
+}
+
+const VAULT_SUMMARY: (bool, usize, usize, usize, usize) = check_vault_contract(
+    b"// Minimal custody vault parsed at compile time
+contract Vault {
+    address public owner;
+    uint256 public totalDeposits = 0;
+    bool paused = false;
+
+    function deposit(uint256 amount) external returns (uint256) {
+        if (!paused && amount > 0) {
+            totalDeposits += amount;
+        }
+        return totalDeposits;
+    }
+
+    function withdraw(address to, uint256 amount) external returns (bool) {
+        if (paused || amount > totalDeposits) {
+            return false;
+        } else {
+            totalDeposits -= amount;
+        }
+        uint256 fee = amount * 3 / 1000;
+        return fee >= 0;
+    }
+
+    function feeFor(uint256 amount) public pure returns (uint256) {
+        return (amount * 3 + 999) / 1000;
+    }
+}
+",
+)
+
+static_assert(VAULT_SUMMARY.0)
+static_assert(VAULT_SUMMARY.1 == 3)
+static_assert(VAULT_SUMMARY.2 == 3)
+static_assert(VAULT_SUMMARY.3 == 9)
+static_assert(VAULT_SUMMARY.4 == 32)
+
+// Real-looking WebGPU GPUDevice-style Web IDL interface (~30 lines).
+const fn check_gpu_device_idl<const N: usize>(_ src: [u8; N]) -> (
+    bool,
+    usize,
+    usize,
+    usize,
+    usize,
+) {
+    let parsed: Result<ParseError, IdlInterface<16, 16, 32>> = parse_webidl<N, 224, 16, 16, 32>(src)
+    match parsed {
+        Result::Err(_) => (false, 0, 0, 0, 0),
+        Result::Ok(iface) => {
+            let name_ok = span_eq_bytes(src, iface.name, b"GPUDevice")
+            let parent_ok = match iface.parent {
+                Option::Some(p) => span_eq_bytes(src, p, b"EventTarget"),
+                Option::None => false,
+            }
+            let a0_ok = iface.attr_count == 4
+                && iface.attributes[0].is_readonly
+                && iface.attributes[0].ty.kind == IdlTypeKind::Named
+                && span_eq_bytes(src, iface.attributes[0].name, b"queue")
+            let a2_ok = !iface.attributes[2].is_readonly
+                && iface.attributes[2].ty.kind == IdlTypeKind::DomString
+                && iface.attributes[2].ty.nullable
+                && span_eq_bytes(src, iface.attributes[2].name, b"label")
+            let o0_ok = iface.op_count == 6
+                && span_eq_bytes(src, iface.operations[0].name, b"destroy")
+                && iface.operations[0].return_ty.kind == IdlTypeKind::Undefined
+                && iface.operations[0].param_count == 0
+            let o1_ok = span_eq_bytes(src, iface.operations[1].name, b"createBuffer")
+                && iface.operations[1].param_count == 1
+            let o4_ok = span_eq_bytes(src, iface.operations[4].name, b"popErrorScope")
+                && iface.operations[4].return_ty.kind == IdlTypeKind::Promise
+            let c0_ok = iface.const_count == 1
+                && span_eq_bytes(src, iface.consts[0].name, b"MAX_BIND_GROUPS")
+            let ok = name_ok && parent_ok && a0_ok && a2_ok && o0_ok && o1_ok && o4_ok && c0_ok
+            (ok, iface.attr_count, iface.op_count, iface.param_count, iface.const_count)
+        },
+    }
+}
+
+const GPU_DEVICE_SUMMARY: (bool, usize, usize, usize, usize) = check_gpu_device_idl(
+    b"// Subset of WebGPU GPUDevice for actor/WebIDL compile-time host binding
+interface GPUDevice : EventTarget {
+    const unsigned long MAX_BIND_GROUPS = 4;
+
+    readonly attribute GPUQueue queue;
+    readonly attribute Promise<GPUDeviceLostInfo> lost;
+    attribute DOMString? label;
+    readonly attribute unsigned long long maxBufferSize;
+
+    undefined destroy();
+    GPUBuffer createBuffer(GPUBufferDescriptor descriptor);
+    GPUTexture createTexture(GPUTextureDescriptor descriptor);
+    GPUCommandEncoder createCommandEncoder(optional GPUCommandEncoderDescriptor descriptor);
+    Promise<GPUError> popErrorScope();
+    undefined pushErrorScope(DOMString filter, optional unsigned long flags = 0);
+};
+",
+)
+
+static_assert(GPU_DEVICE_SUMMARY.0)
+static_assert(GPU_DEVICE_SUMMARY.1 == 4)
+static_assert(GPU_DEVICE_SUMMARY.2 == 6)
+static_assert(GPU_DEVICE_SUMMARY.3 == 5)
+static_assert(GPU_DEVICE_SUMMARY.4 == 1)
+
+// Three malformed Solidity inputs and three malformed Web IDL inputs,
+// each checked at compile time for exact error kind and byte offset.
+const fn sol_parse_err<const N: usize>(_ src: [u8; N]) -> Option<ParseError> {
+    let parsed: Result<ParseError, SolContract<8, 16, 32>> = parse_solidity<N, 64, 8, 16, 32>(src)
+    match parsed {
+        Result::Ok(_) => Option::None,
+        Result::Err(e) => Option::Some(e),
+    }
+}
+
+const fn idl_parse_err<const N: usize>(_ src: [u8; N]) -> Option<ParseError> {
+    let parsed: Result<ParseError, IdlInterface<8, 8, 16>> = parse_webidl<N, 64, 8, 8, 16>(src)
+    match parsed {
+        Result::Ok(_) => Option::None,
+        Result::Err(e) => Option::Some(e),
+    }
+}
+
+const fn is_parse_err(_ err: Option<ParseError>, _ kind: ParseErrorKind, _ start: usize) -> bool {
+    match err {
+        Option::Some(e) => e.kind == kind && e.span.start == start,
+        Option::None => false,
+    }
+}
+
+// 1. Missing semicolon after state variable (`function` starts at byte 25).
+const SOL_ERR_MISSING_SEMI: Option<ParseError> = sol_parse_err(
+    b"contract A { uint256 x = 1 function f() {} }",
+)
+// 2. Missing contract identifier (`{` at byte 9).
+const SOL_ERR_MISSING_NAME: Option<ParseError> = sol_parse_err(b"contract { uint256 x; }")
+// 3. Invalid expression after `return` (`)` at byte 32).
+const SOL_ERR_BAD_EXPR: Option<ParseError> = sol_parse_err(
+    b"contract A { function f() { return ); } }",
+)
+
+// 4. Missing interface trailing semicolon (EOF at byte 17).
+const IDL_ERR_MISSING_SEMI: Option<ParseError> = idl_parse_err(b"interface Empty {}")
+// 5. Missing attribute name (`;` at byte 32).
+const IDL_ERR_MISSING_ATTR_NAME: Option<ParseError> = idl_parse_err(
+    b"interface A { attribute boolean ; };",
+)
+// 6. Unexpected trailing tokens after interface (`extra` at byte 20).
+const IDL_ERR_TRAILING: Option<ParseError> = idl_parse_err(b"interface A {}; extra")
+
+static_assert(is_parse_err(SOL_ERR_MISSING_SEMI, ParseErrorKind::UnexpectedToken, 27))
+static_assert(is_parse_err(SOL_ERR_MISSING_NAME, ParseErrorKind::ExpectedIdent, 9))
+static_assert(is_parse_err(SOL_ERR_BAD_EXPR, ParseErrorKind::ExpectedExpr, 35))
+static_assert(is_parse_err(IDL_ERR_MISSING_SEMI, ParseErrorKind::UnexpectedEof, 18))
+static_assert(is_parse_err(
+    IDL_ERR_MISSING_ATTR_NAME,
+    ParseErrorKind::ExpectedIdent,
+    32,
+))
+static_assert(is_parse_err(IDL_ERR_TRAILING, ParseErrorKind::TrailingTokens, 16))
+
+#[test]
+fn test_parse_compile_time_summaries() {
+    assert!(VAULT_SUMMARY.0)
+    assert!(VAULT_SUMMARY.2 == 3)
+    assert!(GPU_DEVICE_SUMMARY.0)
+    assert!(GPU_DEVICE_SUMMARY.2 == 6)
+}
+
+const fn parse_sol_small<const N: usize>(_ src: [u8; N]) -> Result<
+    ParseError,
+    SolContract<8, 16, 32>,
+> {
+    parse_solidity<N, 64, 8, 16, 32>(src)
+}
+
+const fn parse_idl_small<const N: usize>(_ src: [u8; N]) -> Result<
+    ParseError,
+    IdlInterface<8, 8, 8>,
+> {
+    parse_webidl<N, 64, 8, 8, 8>(src)
+}
+
+#[test]
+fn test_parse_solidity_precedence_and_if_else() {
+    let src = b"contract Calc { function eval(uint256 a, uint256 b) public pure returns (uint256) { uint256 r = a + b * 2; if (r > 10) { r -= 1; } else { r += 1; } return r; } }"
+    let parsed = parse_sol_small(src)
+    match parsed {
+        Result::Err(_) => assert!(false),
+        Result::Ok(c) => {
+            assert!(span_eq_bytes(src, c.name, b"Calc"))
+            assert!(c.function_count == 1)
+            let f = c.functions[0]
+            assert!(f.param_count == 2)
+            assert!(f.body_count == 3)
+
+            // First statement: `uint256 r = a + b * 2;` -> root op is Add, rhs is Mul.
+            match f.body_first {
+                Option::None => assert!(false),
+                Option::Some(s0) => {
+                    match c.stmts[s0].kind {
+                        SolStmtKind::LocalVar { init: Option::Some(init_id), .. } => {
+                            match c.exprs[init_id] {
+                                SolExpr::Binary { op: BinOp::Add, rhs, .. } => {
+                                    match c.exprs[rhs] {
+                                        SolExpr::Binary { op: BinOp::Mul, .. } => {},
+                                        _ => assert!(false),
+                                    }
+                                },
+                                _ => assert!(false),
+                            }
+                        },
+                        _ => assert!(false),
+                    }
+                    // Second statement: `if (r > 10) { r -= 1; } else { r += 1; }`
+                    match c.stmts[s0].next {
+                        Option::None => assert!(false),
+                        Option::Some(s1) => {
+                            match c.stmts[s1].kind {
+                                SolStmtKind::If {
+                                    then_first: Option::Some(t0),
+                                    else_first: Option::Some(e0),
+                                    ..,
+                                } => {
+                                    match c.stmts[t0].kind {
+                                        SolStmtKind::Assign { op: AssignOp::SubAssign, .. } => {},
+                                        _ => assert!(false),
+                                    }
+                                    match c.stmts[e0].kind {
+                                        SolStmtKind::Assign { op: AssignOp::AddAssign, .. } => {},
+                                        _ => assert!(false),
+                                    }
+                                },
+                                _ => assert!(false),
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+#[test]
+fn test_parse_webidl_fetch_response() {
+    let src = b"interface Response { readonly attribute boolean ok; readonly attribute unsigned short status; attribute USVString url; Promise<DOMString> text(); Response clone(optional boolean deep = false); };"
+    let parsed = parse_idl_small(src)
+    match parsed {
+        Result::Err(_) => assert!(false),
+        Result::Ok(iface) => {
+            assert!(span_eq_bytes(src, iface.name, b"Response"))
+            assert!(iface.attr_count == 3)
+            assert!(iface.op_count == 2)
+            assert!(iface.attributes[1].ty.kind == IdlTypeKind::UnsignedShort)
+            assert!(iface.operations[0].return_ty.kind == IdlTypeKind::Promise)
+            assert!(iface.params[0].is_optional)
+            match iface.params[0].default_val {
+                IdlDefault::Bool(false) => {},
+                _ => assert!(false),
+            }
+        },
+    }
+}
+
+#[test]
+fn test_parse_located_errors() {
+    assert!(
+        is_parse_err(SOL_ERR_MISSING_SEMI, ParseErrorKind::UnexpectedToken, 27),
+    )
+    assert!(
+        is_parse_err(SOL_ERR_MISSING_NAME, ParseErrorKind::ExpectedIdent, 9),
+    )
+    assert!(
+        is_parse_err(SOL_ERR_BAD_EXPR, ParseErrorKind::ExpectedExpr, 35),
+    )
+    assert!(
+        is_parse_err(IDL_ERR_MISSING_SEMI, ParseErrorKind::UnexpectedEof, 18),
+    )
+    assert!(
+        is_parse_err(
+            IDL_ERR_MISSING_ATTR_NAME,
+            ParseErrorKind::ExpectedIdent,
+            32,
+        ),
+    )
+    assert!(
+        is_parse_err(IDL_ERR_TRAILING, ParseErrorKind::TrailingTokens, 16),
+    )
+}
+
+const fn check_headers_idl<const N: usize>(_ src: [u8; N]) -> (bool, usize, usize) {
+    let parsed: Result<ParseError, IdlInterface<8, 8, 16>> = parse_webidl<N, 128, 8, 8, 16>(src)
+    match parsed {
+        Result::Err(_) => (false, 0, 0),
+        Result::Ok(iface) => {
+            let ok = span_eq_bytes(src, iface.name, b"Headers")
+                && iface.op_count == 4
+                && iface.operations[3].is_static
+                && span_eq_bytes(src, iface.operations[3].name, b"fromRecord")
+            (ok, iface.op_count, iface.param_count)
+        },
+    }
+}
+
+const HEADERS_SUMMARY: (bool, usize, usize) = check_headers_idl(
+    b"interface Headers {
+    undefined append(ByteString name, ByteString value);
+    ByteString? get(ByteString name);
+    boolean has(ByteString name);
+    static Headers fromRecord(optional long limit = -1);
+};
+",
+)
+
+static_assert(HEADERS_SUMMARY.0)
+static_assert(HEADERS_SUMMARY.1 == 4)
+static_assert(HEADERS_SUMMARY.2 == 5)
+
+#[test]
+fn test_parse_solidity_calls_and_else_if() {
+    let src = b"contract Router { function step(uint256 x) external pure returns (uint256) { if (x == 0) { return zero(); } else if (x == 1) { return add(x, 2); } else { return add(mul(x, 2), 1); } } }"
+    let parsed = parse_sol_small(src)
+    match parsed {
+        Result::Err(_) => assert!(false),
+        Result::Ok(c) => {
+            assert!(c.function_count == 1)
+            assert!(c.stmt_count == 5)
+            // Verify nested call `add(mul(x, 2), 1)` has 2 arguments.
+            var found_two_arg_call = false
+            for idx in 0 .. c.expr_count {
+                match c.exprs[idx] {
+                    SolExpr::Call { callee, arg_count, .. } => {
+                        if span_eq_bytes(src, callee, b"add") && arg_count == 2 {
+                            found_two_arg_call = true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            assert!(found_two_arg_call)
+        },
+    }
+}

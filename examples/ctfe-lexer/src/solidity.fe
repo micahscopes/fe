@@ -1,0 +1,1494 @@
+//! Fixed-capacity AST and recursive-descent parser for a Solidity subset.
+//!
+//! Parses `contract Name { state_vars... functions... }` with typed parameters,
+//! visibility/mutability qualifiers, return types, and function bodies covering
+//! local variables, assignments (`=`, `+=`, `-=`), `if`/`else`, `return`, and
+//! precedence-layered arithmetic, comparison, logical, and call expressions.
+
+use core::marker::Copy
+use core::ops::Eq
+use core::option::Option
+use core::result::Result
+use ingot::lexer::lex_solidity
+use ingot::parse_error::{ParseError, ParseErrorKind, TokenCursor}
+use ingot::span::Span
+use ingot::token::{LexOutput, TokenKind}
+
+pub enum SolTypeKind {
+    Uint256,
+    Uint,
+    Uint32,
+    Uint8,
+    Int256,
+    Address,
+    Bool,
+    String,
+    Bytes32,
+    Named,
+}
+
+impl Copy for SolTypeKind {}
+
+impl SolTypeKind {
+    const fn tag(self) -> u8 {
+        match self {
+            SolTypeKind::Uint256 => 0,
+            SolTypeKind::Uint => 1,
+            SolTypeKind::Uint32 => 2,
+            SolTypeKind::Uint8 => 3,
+            SolTypeKind::Int256 => 4,
+            SolTypeKind::Address => 5,
+            SolTypeKind::Bool => 6,
+            SolTypeKind::String => 7,
+            SolTypeKind::Bytes32 => 8,
+            SolTypeKind::Named => 9,
+        }
+    }
+}
+
+impl Eq for SolTypeKind {
+    const fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+pub struct SolType { pub kind: SolTypeKind, pub span: Span }
+
+impl Copy for SolType {}
+
+impl Eq for SolType {
+    const fn eq(self, _ other: Self) -> bool {
+        self.kind == other.kind && self.span == other.span
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+impl SolType {
+    pub const fn empty() -> Self {
+        Self { kind: SolTypeKind::Uint256, span: Span::empty() }
+    }
+}
+
+pub enum Visibility {
+    Unspecified,
+    Public,
+    External,
+    Internal,
+    Private,
+}
+
+impl Copy for Visibility {}
+
+impl Visibility {
+    const fn tag(self) -> u8 {
+        match self {
+            Visibility::Unspecified => 0,
+            Visibility::Public => 1,
+            Visibility::External => 2,
+            Visibility::Internal => 3,
+            Visibility::Private => 4,
+        }
+    }
+}
+
+impl Eq for Visibility {
+    const fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+pub enum Mutability {
+    NonPayable,
+    View,
+    Pure,
+    Payable,
+}
+
+impl Copy for Mutability {}
+
+impl Mutability {
+    const fn tag(self) -> u8 {
+        match self {
+            Mutability::NonPayable => 0,
+            Mutability::View => 1,
+            Mutability::Pure => 2,
+            Mutability::Payable => 3,
+        }
+    }
+}
+
+impl Eq for Mutability {
+    const fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+pub enum BinOp {
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+}
+
+impl Copy for BinOp {}
+
+impl BinOp {
+    const fn tag(self) -> u8 {
+        match self {
+            BinOp::Or => 0,
+            BinOp::And => 1,
+            BinOp::Eq => 2,
+            BinOp::Ne => 3,
+            BinOp::Lt => 4,
+            BinOp::Le => 5,
+            BinOp::Gt => 6,
+            BinOp::Ge => 7,
+            BinOp::Add => 8,
+            BinOp::Sub => 9,
+            BinOp::Mul => 10,
+            BinOp::Div => 11,
+            BinOp::Mod => 12,
+        }
+    }
+}
+
+impl Eq for BinOp {
+    const fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+pub enum UnaryOp {
+    Not,
+    Neg,
+}
+
+impl Copy for UnaryOp {}
+
+impl UnaryOp {
+    const fn tag(self) -> u8 {
+        match self {
+            UnaryOp::Not => 0,
+            UnaryOp::Neg => 1,
+        }
+    }
+}
+
+impl Eq for UnaryOp {
+    const fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+pub enum AssignOp {
+    Set,
+    AddAssign,
+    SubAssign,
+}
+
+impl Copy for AssignOp {}
+
+impl AssignOp {
+    const fn tag(self) -> u8 {
+        match self {
+            AssignOp::Set => 0,
+            AssignOp::AddAssign => 1,
+            AssignOp::SubAssign => 2,
+        }
+    }
+}
+
+impl Eq for AssignOp {
+    const fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+pub struct CallArg { pub expr: usize, pub next: Option<usize> }
+
+impl Copy for CallArg {}
+
+impl CallArg {
+    pub const fn empty() -> Self {
+        Self { expr: 0, next: Option::None }
+    }
+}
+
+pub enum SolExpr {
+    Empty,
+    Int(Span),
+    HexInt(Span),
+    Bool(bool),
+    Str(Span),
+    Ident(Span),
+    Unary {
+        pub op: UnaryOp,
+        pub operand: usize,
+        pub span: Span,
+    },
+    Binary {
+        pub op: BinOp,
+        pub lhs: usize,
+        pub rhs: usize,
+        pub span: Span,
+    },
+    Call {
+        pub callee: Span,
+        pub first_arg: Option<usize>,
+        pub arg_count: usize,
+        pub span: Span,
+    },
+}
+
+impl Copy for SolExpr {}
+
+pub enum SolStmtKind {
+    Empty,
+    LocalVar {
+        pub ty: SolType,
+        pub name: Span,
+        pub init: Option<usize>,
+    },
+    Assign {
+        pub target: Span,
+        pub op: AssignOp,
+        pub value: usize,
+    },
+    If {
+        pub cond: usize,
+        pub then_first: Option<usize>,
+        pub then_count: usize,
+        pub else_first: Option<usize>,
+        pub else_count: usize,
+    },
+    Return { pub value: Option<usize> },
+    ExprStmt { pub expr: usize },
+}
+
+impl Copy for SolStmtKind {}
+
+pub struct SolStmt { pub kind: SolStmtKind, pub span: Span, pub next: Option<usize> }
+
+impl Copy for SolStmt {}
+
+impl SolStmt {
+    pub const fn empty() -> Self {
+        Self { kind: SolStmtKind::Empty, span: Span::empty(), next: Option::None }
+    }
+}
+
+pub struct StateVar {
+    pub ty: SolType,
+    pub visibility: Visibility,
+    pub name: Span,
+    pub init: Option<usize>,
+    pub span: Span,
+}
+
+impl Copy for StateVar {}
+
+impl StateVar {
+    pub const fn empty() -> Self {
+        Self {
+            ty: SolType::empty(),
+            visibility: Visibility::Unspecified,
+            name: Span::empty(),
+            init: Option::None,
+            span: Span::empty(),
+        }
+    }
+}
+
+pub struct SolParam { pub ty: SolType, pub name: Span, pub span: Span }
+
+impl Copy for SolParam {}
+
+impl SolParam {
+    pub const fn empty() -> Self {
+        Self { ty: SolType::empty(), name: Span::empty(), span: Span::empty() }
+    }
+}
+
+pub struct SolFunction {
+    pub name: Span,
+    pub param_start: usize,
+    pub param_count: usize,
+    pub visibility: Visibility,
+    pub mutability: Mutability,
+    pub return_ty: Option<SolType>,
+    pub body_first: Option<usize>,
+    pub body_count: usize,
+    pub span: Span,
+}
+
+impl Copy for SolFunction {}
+
+impl SolFunction {
+    pub const fn empty() -> Self {
+        Self {
+            name: Span::empty(),
+            param_start: 0,
+            param_count: 0,
+            visibility: Visibility::Unspecified,
+            mutability: Mutability::NonPayable,
+            return_ty: Option::None,
+            body_first: Option::None,
+            body_count: 0,
+            span: Span::empty(),
+        }
+    }
+}
+
+/// Fixed-capacity arena tree for one parsed Solidity contract.
+pub struct SolContract<const MAX_ITEMS: usize, const MAX_STMTS: usize, const MAX_EXPRS: usize> {
+    pub name: Span,
+    pub state_vars: [StateVar; MAX_ITEMS],
+    pub state_var_count: usize,
+    pub functions: [SolFunction; MAX_ITEMS],
+    pub function_count: usize,
+    pub params: [SolParam; MAX_ITEMS],
+    pub param_count: usize,
+    pub stmts: [SolStmt; MAX_STMTS],
+    pub stmt_count: usize,
+    pub exprs: [SolExpr; MAX_EXPRS],
+    pub expr_count: usize,
+    pub call_args: [CallArg; MAX_EXPRS],
+    pub call_arg_count: usize,
+}
+
+impl<const MAX_ITEMS: usize, const MAX_STMTS: usize, const MAX_EXPRS: usize> Copy for SolContract<
+    MAX_ITEMS,
+    MAX_STMTS,
+    MAX_EXPRS,
+> {}
+
+impl<const MAX_ITEMS: usize, const MAX_STMTS: usize, const MAX_EXPRS: usize> SolContract<
+    MAX_ITEMS,
+    MAX_STMTS,
+    MAX_EXPRS,
+> {
+    pub const fn empty() -> Self {
+        Self {
+            name: Span::empty(),
+            state_vars: [StateVar::empty(); MAX_ITEMS],
+            state_var_count: 0,
+            functions: [SolFunction::empty(); MAX_ITEMS],
+            function_count: 0,
+            params: [SolParam::empty(); MAX_ITEMS],
+            param_count: 0,
+            stmts: [SolStmt::empty(); MAX_STMTS],
+            stmt_count: 0,
+            exprs: [SolExpr::Empty; MAX_EXPRS],
+            expr_count: 0,
+            call_args: [CallArg::empty(); MAX_EXPRS],
+            call_arg_count: 0,
+        }
+    }
+
+    const fn push_expr(mut self, _ expr: SolExpr, _ span: Span) -> Result<ParseError, usize> {
+        if self.expr_count >= MAX_EXPRS {
+            return Result::Err(ParseError::new(ParseErrorKind::CapacityExceeded, span))
+        }
+        let id = self.expr_count
+        self.exprs[id] = expr
+        self.expr_count += 1
+        Result::Ok(id)
+    }
+
+    const fn push_call_arg(mut self, _ expr_id: usize, _ span: Span) -> Result<ParseError, usize> {
+        if self.call_arg_count >= MAX_EXPRS {
+            return Result::Err(ParseError::new(ParseErrorKind::CapacityExceeded, span))
+        }
+        let id = self.call_arg_count
+        self.call_args[id] = CallArg { expr: expr_id, next: Option::None }
+        self.call_arg_count += 1
+        Result::Ok(id)
+    }
+
+    const fn push_stmt(mut self, _ stmt: SolStmt) -> Result<ParseError, usize> {
+        if self.stmt_count >= MAX_STMTS {
+            return Result::Err(
+                ParseError::new(ParseErrorKind::CapacityExceeded, stmt.span),
+            )
+        }
+        let id = self.stmt_count
+        self.stmts[id] = stmt
+        self.stmt_count += 1
+        Result::Ok(id)
+    }
+}
+
+const fn expr_span(_ expr: SolExpr) -> Span {
+    match expr {
+        SolExpr::Empty => Span::empty(),
+        SolExpr::Int(s) => s,
+        SolExpr::HexInt(s) => s,
+        SolExpr::Bool(_) => Span::empty(),
+        SolExpr::Str(s) => s,
+        SolExpr::Ident(s) => s,
+        SolExpr::Unary { span, .. } => span,
+        SolExpr::Binary { span, .. } => span,
+        SolExpr::Call { span, .. } => span,
+    }
+}
+
+const fn span_cover(_ a: Span, _ b: Span) -> Span {
+    if b.end() >= a.start {
+        Span::new(a.start, b.end() - a.start)
+    } else {
+        a
+    }
+}
+
+const fn builtin_type_kind(_ kind: TokenKind) -> Option<SolTypeKind> {
+    match kind {
+        TokenKind::KwUint256 => Option::Some(SolTypeKind::Uint256),
+        TokenKind::KwUint => Option::Some(SolTypeKind::Uint),
+        TokenKind::KwUint32 => Option::Some(SolTypeKind::Uint32),
+        TokenKind::KwUint8 => Option::Some(SolTypeKind::Uint8),
+        TokenKind::KwInt256 => Option::Some(SolTypeKind::Int256),
+        TokenKind::KwAddress => Option::Some(SolTypeKind::Address),
+        TokenKind::KwBool => Option::Some(SolTypeKind::Bool),
+        TokenKind::KwString => Option::Some(SolTypeKind::String),
+        TokenKind::KwBytes32 => Option::Some(SolTypeKind::Bytes32),
+        _ => Option::None,
+    }
+}
+
+const fn parse_type<const CAP: usize>(_ tokens: LexOutput<CAP>, _ cur: mut TokenCursor) -> Result<
+    ParseError,
+    SolType,
+> {
+    if cur.is_eof() {
+        return Result::Err(
+            ParseError::at_pos(ParseErrorKind::ExpectedType, cur.eof_pos),
+        )
+    }
+    let tok = cur.peek(tokens)
+    match builtin_type_kind(tok.kind) {
+        Option::Some(kind) => {
+            cur.pos += 1
+            Result::Ok(SolType { kind, span: tok.span })
+        },
+        Option::None => {
+            if tok.kind == TokenKind::Ident {
+                cur.pos += 1
+                Result::Ok(SolType { kind: SolTypeKind::Named, span: tok.span })
+            } else {
+                Result::Err(ParseError::new(ParseErrorKind::ExpectedType, tok.span))
+            }
+        },
+    }
+}
+
+const fn skip_data_location<const CAP: usize>(_ tokens: LexOutput<CAP>, _ cur: mut TokenCursor) {
+    let k = cur.peek_kind(tokens)
+    if k == TokenKind::KwMemory || k == TokenKind::KwStorage || k == TokenKind::KwCalldata {
+        cur.pos += 1
+    }
+}
+
+const fn parse_primary<
+    const CAP: usize,
+    const MAX_ITEMS: usize,
+    const MAX_STMTS: usize,
+    const MAX_EXPRS: usize,
+>(
+    _ tokens: LexOutput<CAP>,
+    _ cur: mut TokenCursor,
+    _ ast: mut SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>,
+) -> Result<ParseError, usize> {
+    if cur.is_eof() {
+        return Result::Err(
+            ParseError::at_pos(ParseErrorKind::ExpectedExpr, cur.eof_pos),
+        )
+    }
+    let tok = cur.peek(tokens)
+    if tok.kind == TokenKind::Int {
+        cur.pos += 1
+        return ast.push_expr(SolExpr::Int(tok.span), tok.span)
+    }
+    if tok.kind == TokenKind::HexInt {
+        cur.pos += 1
+        return ast.push_expr(SolExpr::HexInt(tok.span), tok.span)
+    }
+    if tok.kind == TokenKind::Str {
+        cur.pos += 1
+        return ast.push_expr(SolExpr::Str(tok.span), tok.span)
+    }
+    if tok.kind == TokenKind::KwTrue {
+        cur.pos += 1
+        return ast.push_expr(SolExpr::Bool(true), tok.span)
+    }
+    if tok.kind == TokenKind::KwFalse {
+        cur.pos += 1
+        return ast.push_expr(SolExpr::Bool(false), tok.span)
+    }
+    if tok.kind == TokenKind::Ident {
+        cur.pos += 1
+        if cur.eat(tokens, TokenKind::LParen) {
+            var first_arg: Option<usize> = Option::None
+            var last_arg: Option<usize> = Option::None
+            var arg_count: usize = 0
+            if cur.peek_kind(tokens) != TokenKind::RParen {
+                while true {
+                    let arg_expr = match parse_expr(tokens, mut cur, mut ast) {
+                        Result::Ok(id) => id,
+                        Result::Err(err) => {
+                            return Result::Err(err)
+                        },
+                    }
+                    let link_id = match ast.push_call_arg(arg_expr, tok.span) {
+                        Result::Ok(id) => id,
+                        Result::Err(err) => {
+                            return Result::Err(err)
+                        },
+                    }
+                    match last_arg {
+                        Option::None => {
+                            first_arg = Option::Some(link_id)
+                        },
+                        Option::Some(prev) => {
+                            ast.call_args[prev].next = Option::Some(link_id)
+                        },
+                    }
+                    last_arg = Option::Some(link_id)
+                    arg_count += 1
+                    if !cur.eat(tokens, TokenKind::Comma) {
+                        break
+                    }
+                }
+            }
+            let close = match cur.expect(tokens, TokenKind::RParen) {
+                Result::Ok(t) => t,
+                Result::Err(err) => {
+                    return Result::Err(err)
+                },
+            }
+            let full = span_cover(tok.span, close.span)
+            return ast.push_expr(
+                SolExpr::Call { callee: tok.span, first_arg, arg_count, span: full },
+                full,
+            )
+        }
+        return ast.push_expr(SolExpr::Ident(tok.span), tok.span)
+    }
+    if tok.kind == TokenKind::LParen {
+        cur.pos += 1
+        let inner = match parse_expr(tokens, mut cur, mut ast) {
+            Result::Ok(id) => id,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        match cur.expect(tokens, TokenKind::RParen) {
+            Result::Ok(_) => {
+                return Result::Ok(inner)
+            },
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+    }
+    Result::Err(ParseError::new(ParseErrorKind::ExpectedExpr, tok.span))
+}
+
+const fn parse_unary<
+    const CAP: usize,
+    const MAX_ITEMS: usize,
+    const MAX_STMTS: usize,
+    const MAX_EXPRS: usize,
+>(
+    _ tokens: LexOutput<CAP>,
+    _ cur: mut TokenCursor,
+    _ ast: mut SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>,
+) -> Result<ParseError, usize> {
+    let tok = cur.peek(tokens)
+    if tok.kind == TokenKind::Bang || tok.kind == TokenKind::Minus {
+        cur.pos += 1
+        let op = if tok.kind == TokenKind::Bang {
+            UnaryOp::Not
+        } else {
+            UnaryOp::Neg
+        }
+        let operand = match parse_unary(tokens, mut cur, mut ast) {
+            Result::Ok(id) => id,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        let end_span = expr_span(ast.exprs[operand])
+        let full = if end_span.len > 0 {
+            span_cover(tok.span, end_span)
+        } else {
+            tok.span
+        }
+        return ast.push_expr(SolExpr::Unary { op, operand, span: full }, full)
+    }
+    parse_primary(tokens, mut cur, mut ast)
+}
+
+const fn parse_multiplicative<
+    const CAP: usize,
+    const MAX_ITEMS: usize,
+    const MAX_STMTS: usize,
+    const MAX_EXPRS: usize,
+>(
+    _ tokens: LexOutput<CAP>,
+    _ cur: mut TokenCursor,
+    _ ast: mut SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>,
+) -> Result<ParseError, usize> {
+    var lhs = match parse_unary(tokens, mut cur, mut ast) {
+        Result::Ok(id) => id,
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    while true {
+        let k = cur.peek_kind(tokens)
+        let op = if k == TokenKind::Star {
+            BinOp::Mul
+        } else if k == TokenKind::Slash {
+            BinOp::Div
+        } else if k == TokenKind::Percent {
+            BinOp::Mod
+        } else {
+            break
+        }
+        let op_span = cur.advance(tokens).span
+        let rhs = match parse_unary(tokens, mut cur, mut ast) {
+            Result::Ok(id) => id,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        let full = span_cover(expr_span(ast.exprs[lhs]), op_span)
+        lhs = match ast.push_expr(SolExpr::Binary { op, lhs, rhs, span: full }, full) {
+            Result::Ok(id) => id,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+    }
+    Result::Ok(lhs)
+}
+
+const fn parse_additive<
+    const CAP: usize,
+    const MAX_ITEMS: usize,
+    const MAX_STMTS: usize,
+    const MAX_EXPRS: usize,
+>(
+    _ tokens: LexOutput<CAP>,
+    _ cur: mut TokenCursor,
+    _ ast: mut SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>,
+) -> Result<ParseError, usize> {
+    var lhs = match parse_multiplicative(tokens, mut cur, mut ast) {
+        Result::Ok(id) => id,
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    while true {
+        let k = cur.peek_kind(tokens)
+        let op = if k == TokenKind::Plus {
+            BinOp::Add
+        } else if k == TokenKind::Minus {
+            BinOp::Sub
+        } else {
+            break
+        }
+        let op_span = cur.advance(tokens).span
+        let rhs = match parse_multiplicative(tokens, mut cur, mut ast) {
+            Result::Ok(id) => id,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        let full = span_cover(expr_span(ast.exprs[lhs]), op_span)
+        lhs = match ast.push_expr(SolExpr::Binary { op, lhs, rhs, span: full }, full) {
+            Result::Ok(id) => id,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+    }
+    Result::Ok(lhs)
+}
+
+const fn parse_comparison<
+    const CAP: usize,
+    const MAX_ITEMS: usize,
+    const MAX_STMTS: usize,
+    const MAX_EXPRS: usize,
+>(
+    _ tokens: LexOutput<CAP>,
+    _ cur: mut TokenCursor,
+    _ ast: mut SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>,
+) -> Result<ParseError, usize> {
+    var lhs = match parse_additive(tokens, mut cur, mut ast) {
+        Result::Ok(id) => id,
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    while true {
+        let k = cur.peek_kind(tokens)
+        let op = if k == TokenKind::Lt {
+            BinOp::Lt
+        } else if k == TokenKind::LtEq {
+            BinOp::Le
+        } else if k == TokenKind::Gt {
+            BinOp::Gt
+        } else if k == TokenKind::GtEq {
+            BinOp::Ge
+        } else {
+            break
+        }
+        let op_span = cur.advance(tokens).span
+        let rhs = match parse_additive(tokens, mut cur, mut ast) {
+            Result::Ok(id) => id,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        let full = span_cover(expr_span(ast.exprs[lhs]), op_span)
+        lhs = match ast.push_expr(SolExpr::Binary { op, lhs, rhs, span: full }, full) {
+            Result::Ok(id) => id,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+    }
+    Result::Ok(lhs)
+}
+
+const fn parse_equality<
+    const CAP: usize,
+    const MAX_ITEMS: usize,
+    const MAX_STMTS: usize,
+    const MAX_EXPRS: usize,
+>(
+    _ tokens: LexOutput<CAP>,
+    _ cur: mut TokenCursor,
+    _ ast: mut SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>,
+) -> Result<ParseError, usize> {
+    var lhs = match parse_comparison(tokens, mut cur, mut ast) {
+        Result::Ok(id) => id,
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    while true {
+        let k = cur.peek_kind(tokens)
+        let op = if k == TokenKind::EqEq {
+            BinOp::Eq
+        } else if k == TokenKind::BangEq {
+            BinOp::Ne
+        } else {
+            break
+        }
+        let op_span = cur.advance(tokens).span
+        let rhs = match parse_comparison(tokens, mut cur, mut ast) {
+            Result::Ok(id) => id,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        let full = span_cover(expr_span(ast.exprs[lhs]), op_span)
+        lhs = match ast.push_expr(SolExpr::Binary { op, lhs, rhs, span: full }, full) {
+            Result::Ok(id) => id,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+    }
+    Result::Ok(lhs)
+}
+
+const fn parse_and<
+    const CAP: usize,
+    const MAX_ITEMS: usize,
+    const MAX_STMTS: usize,
+    const MAX_EXPRS: usize,
+>(
+    _ tokens: LexOutput<CAP>,
+    _ cur: mut TokenCursor,
+    _ ast: mut SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>,
+) -> Result<ParseError, usize> {
+    var lhs = match parse_equality(tokens, mut cur, mut ast) {
+        Result::Ok(id) => id,
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    while cur.peek_kind(tokens) == TokenKind::AmpAmp {
+        let op_span = cur.advance(tokens).span
+        let rhs = match parse_equality(tokens, mut cur, mut ast) {
+            Result::Ok(id) => id,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        let full = span_cover(expr_span(ast.exprs[lhs]), op_span)
+        lhs = match ast.push_expr(
+            SolExpr::Binary { op: BinOp::And, lhs, rhs, span: full },
+            full,
+        ) {
+            Result::Ok(id) => id,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+    }
+    Result::Ok(lhs)
+}
+
+const fn parse_expr<
+    const CAP: usize,
+    const MAX_ITEMS: usize,
+    const MAX_STMTS: usize,
+    const MAX_EXPRS: usize,
+>(
+    _ tokens: LexOutput<CAP>,
+    _ cur: mut TokenCursor,
+    _ ast: mut SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>,
+) -> Result<ParseError, usize> {
+    var lhs = match parse_and(tokens, mut cur, mut ast) {
+        Result::Ok(id) => id,
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    while cur.peek_kind(tokens) == TokenKind::PipePipe {
+        let op_span = cur.advance(tokens).span
+        let rhs = match parse_and(tokens, mut cur, mut ast) {
+            Result::Ok(id) => id,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        let full = span_cover(expr_span(ast.exprs[lhs]), op_span)
+        lhs = match ast.push_expr(
+            SolExpr::Binary { op: BinOp::Or, lhs, rhs, span: full },
+            full,
+        ) {
+            Result::Ok(id) => id,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+    }
+    Result::Ok(lhs)
+}
+
+struct BlockRange { first: Option<usize>, count: usize }
+
+impl Copy for BlockRange {}
+
+const fn parse_block<
+    const CAP: usize,
+    const MAX_ITEMS: usize,
+    const MAX_STMTS: usize,
+    const MAX_EXPRS: usize,
+>(
+    _ tokens: LexOutput<CAP>,
+    _ cur: mut TokenCursor,
+    _ ast: mut SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>,
+) -> Result<ParseError, BlockRange> {
+    match cur.expect(tokens, TokenKind::LBrace) {
+        Result::Ok(_) => {},
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    var first: Option<usize> = Option::None
+    var last: Option<usize> = Option::None
+    var count: usize = 0
+
+    while !cur.is_eof() && cur.peek_kind(tokens) != TokenKind::RBrace {
+        let stmt_id = match parse_stmt(tokens, mut cur, mut ast) {
+            Result::Ok(id) => id,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        match last {
+            Option::None => {
+                first = Option::Some(stmt_id)
+            },
+            Option::Some(prev) => {
+                ast.stmts[prev].next = Option::Some(stmt_id)
+            },
+        }
+        last = Option::Some(stmt_id)
+        count += 1
+    }
+
+    match cur.expect(tokens, TokenKind::RBrace) {
+        Result::Ok(_) => Result::Ok(BlockRange { first, count }),
+        Result::Err(err) => Result::Err(err),
+    }
+}
+
+const fn parse_stmt<
+    const CAP: usize,
+    const MAX_ITEMS: usize,
+    const MAX_STMTS: usize,
+    const MAX_EXPRS: usize,
+>(
+    _ tokens: LexOutput<CAP>,
+    _ cur: mut TokenCursor,
+    _ ast: mut SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>,
+) -> Result<ParseError, usize> {
+    if cur.is_eof() {
+        return Result::Err(
+            ParseError::at_pos(ParseErrorKind::ExpectedStmt, cur.eof_pos),
+        )
+    }
+    let tok = cur.peek(tokens)
+
+    // `if (<expr>) { ... } [else { ... }]`
+    if tok.kind == TokenKind::KwIf {
+        cur.pos += 1
+        match cur.expect(tokens, TokenKind::LParen) {
+            Result::Ok(_) => {},
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        let cond = match parse_expr(tokens, mut cur, mut ast) {
+            Result::Ok(id) => id,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        match cur.expect(tokens, TokenKind::RParen) {
+            Result::Ok(_) => {},
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        let then_block = match parse_block(tokens, mut cur, mut ast) {
+            Result::Ok(b) => b,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        var else_first: Option<usize> = Option::None
+        var else_count: usize = 0
+        if cur.eat(tokens, TokenKind::KwElse) {
+            if cur.peek_kind(tokens) == TokenKind::KwIf {
+                let nested_if = match parse_stmt(tokens, mut cur, mut ast) {
+                    Result::Ok(id) => id,
+                    Result::Err(err) => {
+                        return Result::Err(err)
+                    },
+                }
+                else_first = Option::Some(nested_if)
+                else_count = 1
+            } else {
+                let else_block = match parse_block(tokens, mut cur, mut ast) {
+                    Result::Ok(b) => b,
+                    Result::Err(err) => {
+                        return Result::Err(err)
+                    },
+                }
+                else_first = else_block.first
+                else_count = else_block.count
+            }
+        }
+        return ast.push_stmt(
+            SolStmt {
+                kind: SolStmtKind::If {
+                    cond,
+                    then_first: then_block.first,
+                    then_count: then_block.count,
+                    else_first,
+                    else_count,
+                },
+                span: tok.span,
+                next: Option::None,
+            },
+        )
+    }
+
+    // `return [<expr>];`
+    if tok.kind == TokenKind::KwReturn {
+        cur.pos += 1
+        let value = if cur.peek_kind(tokens) == TokenKind::Semi {
+            Option::None
+        } else {
+            match parse_expr(tokens, mut cur, mut ast) {
+                Result::Ok(id) => Option::Some(id),
+                Result::Err(err) => {
+                    return Result::Err(err)
+                },
+            }
+        }
+        let semi = match cur.expect(tokens, TokenKind::Semi) {
+            Result::Ok(t) => t,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        return ast.push_stmt(
+            SolStmt {
+                kind: SolStmtKind::Return { value },
+                span: span_cover(tok.span, semi.span),
+                next: Option::None,
+            },
+        )
+    }
+
+    // Local typed variable declaration: `<builtin-type> [data-loc] <ident> [= <expr>];`
+    if let Option::Some(_) = builtin_type_kind(tok.kind) {
+        let ty = match parse_type(tokens, mut cur) {
+            Result::Ok(t) => t,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        skip_data_location(tokens, mut cur)
+        let name = match cur.expect_ident(tokens) {
+            Result::Ok(s) => s,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        let init = if cur.eat(tokens, TokenKind::Eq) {
+            match parse_expr(tokens, mut cur, mut ast) {
+                Result::Ok(id) => Option::Some(id),
+                Result::Err(err) => {
+                    return Result::Err(err)
+                },
+            }
+        } else {
+            Option::None
+        }
+        let semi = match cur.expect(tokens, TokenKind::Semi) {
+            Result::Ok(t) => t,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        return ast.push_stmt(
+            SolStmt {
+                kind: SolStmtKind::LocalVar { ty, name, init },
+                span: span_cover(tok.span, semi.span),
+                next: Option::None,
+            },
+        )
+    }
+
+    // Assignment: `<ident> (= | += | -=) <expr>;`
+    if tok.kind == TokenKind::Ident {
+        let next_k = cur.peek_next_kind(tokens)
+        if next_k == TokenKind::Eq || next_k == TokenKind::PlusEq || next_k == TokenKind::MinusEq {
+            cur.pos += 2
+            let op = if next_k == TokenKind::Eq {
+                AssignOp::Set
+            } else if next_k == TokenKind::PlusEq {
+                AssignOp::AddAssign
+            } else {
+                AssignOp::SubAssign
+            }
+            let value = match parse_expr(tokens, mut cur, mut ast) {
+                Result::Ok(id) => id,
+                Result::Err(err) => {
+                    return Result::Err(err)
+                },
+            }
+            let semi = match cur.expect(tokens, TokenKind::Semi) {
+                Result::Ok(t) => t,
+                Result::Err(err) => {
+                    return Result::Err(err)
+                },
+            }
+            return ast.push_stmt(
+                SolStmt {
+                    kind: SolStmtKind::Assign { target: tok.span, op, value },
+                    span: span_cover(tok.span, semi.span),
+                    next: Option::None,
+                },
+            )
+        }
+    }
+
+    // Fallback: expression statement `<expr>;`
+    let expr = match parse_expr(tokens, mut cur, mut ast) {
+        Result::Ok(id) => id,
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    let semi = match cur.expect(tokens, TokenKind::Semi) {
+        Result::Ok(t) => t,
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    ast.push_stmt(
+        SolStmt {
+            kind: SolStmtKind::ExprStmt { expr },
+            span: span_cover(tok.span, semi.span),
+            next: Option::None,
+        },
+    )
+}
+
+const fn parse_visibility<const CAP: usize>(
+    _ tokens: LexOutput<CAP>,
+    _ cur: mut TokenCursor,
+) -> Option<Visibility> {
+    let k = cur.peek_kind(tokens)
+    if k == TokenKind::KwPublic {
+        cur.pos += 1
+        Option::Some(Visibility::Public)
+    } else if k == TokenKind::KwExternal {
+        cur.pos += 1
+        Option::Some(Visibility::External)
+    } else if k == TokenKind::KwInternal {
+        cur.pos += 1
+        Option::Some(Visibility::Internal)
+    } else if k == TokenKind::KwPrivate {
+        cur.pos += 1
+        Option::Some(Visibility::Private)
+    } else {
+        Option::None
+    }
+}
+
+const fn parse_function<
+    const CAP: usize,
+    const MAX_ITEMS: usize,
+    const MAX_STMTS: usize,
+    const MAX_EXPRS: usize,
+>(
+    _ tokens: LexOutput<CAP>,
+    _ cur: mut TokenCursor,
+    _ ast: mut SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>,
+) -> Result<ParseError, ()> {
+    let fn_tok = match cur.expect(tokens, TokenKind::KwFunction) {
+        Result::Ok(t) => t,
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    let name = match cur.expect_ident(tokens) {
+        Result::Ok(s) => s,
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    match cur.expect(tokens, TokenKind::LParen) {
+        Result::Ok(_) => {},
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+
+    let param_start = ast.param_count
+    var param_count: usize = 0
+    if cur.peek_kind(tokens) != TokenKind::RParen {
+        while true {
+            let p_ty = match parse_type(tokens, mut cur) {
+                Result::Ok(t) => t,
+                Result::Err(err) => {
+                    return Result::Err(err)
+                },
+            }
+            skip_data_location(tokens, mut cur)
+            let p_name = match cur.expect_ident(tokens) {
+                Result::Ok(s) => s,
+                Result::Err(err) => {
+                    return Result::Err(err)
+                },
+            }
+            if ast.param_count >= MAX_ITEMS {
+                return Result::Err(ParseError::new(ParseErrorKind::CapacityExceeded, p_name))
+            }
+            ast.params[ast.param_count] = SolParam {
+                ty: p_ty,
+                name: p_name,
+                span: span_cover(p_ty.span, p_name),
+            }
+            ast.param_count += 1
+            param_count += 1
+            if !cur.eat(tokens, TokenKind::Comma) {
+                break
+            }
+        }
+    }
+    match cur.expect(tokens, TokenKind::RParen) {
+        Result::Ok(_) => {},
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+
+    var visibility = Visibility::Unspecified
+    var mutability = Mutability::NonPayable
+    while true {
+        if let Option::Some(v) = parse_visibility(tokens, mut cur) {
+            visibility = v
+            continue
+        }
+        let k = cur.peek_kind(tokens)
+        if k == TokenKind::KwView {
+            cur.pos += 1
+            mutability = Mutability::View
+            continue
+        }
+        if k == TokenKind::KwPure {
+            cur.pos += 1
+            mutability = Mutability::Pure
+            continue
+        }
+        if k == TokenKind::KwPayable {
+            cur.pos += 1
+            mutability = Mutability::Payable
+            continue
+        }
+        break
+    }
+
+    var return_ty: Option<SolType> = Option::None
+    if cur.eat(tokens, TokenKind::KwReturns) {
+        match cur.expect(tokens, TokenKind::LParen) {
+            Result::Ok(_) => {},
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        let rty = match parse_type(tokens, mut cur) {
+            Result::Ok(t) => t,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        skip_data_location(tokens, mut cur)
+        // Optional return parameter name.
+        if cur.peek_kind(tokens) == TokenKind::Ident {
+            cur.pos += 1
+        }
+        match cur.expect(tokens, TokenKind::RParen) {
+            Result::Ok(_) => {},
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        return_ty = Option::Some(rty)
+    }
+
+    let body = match parse_block(tokens, mut cur, mut ast) {
+        Result::Ok(b) => b,
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    if ast.function_count >= MAX_ITEMS {
+        return Result::Err(
+            ParseError::new(ParseErrorKind::CapacityExceeded, fn_tok.span),
+        )
+    }
+    ast.functions[ast.function_count] = SolFunction {
+        name,
+        param_start,
+        param_count,
+        visibility,
+        mutability,
+        return_ty,
+        body_first: body.first,
+        body_count: body.count,
+        span: span_cover(fn_tok.span, name),
+    }
+    ast.function_count += 1
+    Result::Ok(())
+}
+
+const fn parse_state_var<
+    const CAP: usize,
+    const MAX_ITEMS: usize,
+    const MAX_STMTS: usize,
+    const MAX_EXPRS: usize,
+>(
+    _ tokens: LexOutput<CAP>,
+    _ cur: mut TokenCursor,
+    _ ast: mut SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>,
+) -> Result<ParseError, ()> {
+    let ty = match parse_type(tokens, mut cur) {
+        Result::Ok(t) => t,
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    let visibility = match parse_visibility(tokens, mut cur) {
+        Option::Some(v) => v,
+        Option::None => Visibility::Unspecified,
+    }
+    let name = match cur.expect_ident(tokens) {
+        Result::Ok(s) => s,
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    let init = if cur.eat(tokens, TokenKind::Eq) {
+        match parse_expr(tokens, mut cur, mut ast) {
+            Result::Ok(id) => Option::Some(id),
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+    } else {
+        Option::None
+    }
+    let semi = match cur.expect(tokens, TokenKind::Semi) {
+        Result::Ok(t) => t,
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    if ast.state_var_count >= MAX_ITEMS {
+        return Result::Err(ParseError::new(ParseErrorKind::CapacityExceeded, ty.span))
+    }
+    ast.state_vars[ast.state_var_count] = StateVar {
+        ty,
+        visibility,
+        name,
+        init,
+        span: span_cover(ty.span, semi.span),
+    }
+    ast.state_var_count += 1
+    Result::Ok(())
+}
+
+/// Parses a pre-lexed Solidity token table into a fixed-capacity contract AST.
+pub const fn parse_solidity_tokens<
+    const CAP: usize,
+    const MAX_ITEMS: usize,
+    const MAX_STMTS: usize,
+    const MAX_EXPRS: usize,
+>(_ tokens: LexOutput<CAP>, _ src_len: usize) -> Result<
+    ParseError,
+    SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>,
+> {
+    if let Option::Some(lex_err) = tokens.error {
+        return Result::Err(
+            ParseError::at_pos(ParseErrorKind::Lex(lex_err.kind), lex_err.pos),
+        )
+    }
+
+    var cur = TokenCursor::new(tokens.count, src_len)
+    var ast: SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS> = SolContract::empty()
+
+    match cur.expect(tokens, TokenKind::KwContract) {
+        Result::Ok(_) => {},
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    ast.name = match cur.expect_ident(tokens) {
+        Result::Ok(s) => s,
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    match cur.expect(tokens, TokenKind::LBrace) {
+        Result::Ok(_) => {},
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+
+    while !cur.is_eof() && cur.peek_kind(tokens) != TokenKind::RBrace {
+        let k = cur.peek_kind(tokens)
+        if k == TokenKind::KwFunction {
+            match parse_function(tokens, mut cur, mut ast) {
+                Result::Ok(_) => {},
+                Result::Err(err) => {
+                    return Result::Err(err)
+                },
+            }
+        } else if let Option::Some(_) = builtin_type_kind(k) {
+            match parse_state_var(tokens, mut cur, mut ast) {
+                Result::Ok(_) => {},
+                Result::Err(err) => {
+                    return Result::Err(err)
+                },
+            }
+        } else if k == TokenKind::Ident {
+            match parse_state_var(tokens, mut cur, mut ast) {
+                Result::Ok(_) => {},
+                Result::Err(err) => {
+                    return Result::Err(err)
+                },
+            }
+        } else {
+            return Result::Err(
+                ParseError::new(ParseErrorKind::ExpectedMember, cur.current_span(tokens)),
+            )
+        }
+    }
+
+    match cur.expect(tokens, TokenKind::RBrace) {
+        Result::Ok(_) => {},
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    if !cur.is_eof() {
+        return Result::Err(
+            ParseError::new(ParseErrorKind::TrailingTokens, cur.current_span(tokens)),
+        )
+    }
+    Result::Ok(ast)
+}
+
+/// Lexes and parses a Solidity contract literal `b"..."` in one step.
+pub const fn parse_solidity<
+    const N: usize,
+    const CAP: usize,
+    const MAX_ITEMS: usize,
+    const MAX_STMTS: usize,
+    const MAX_EXPRS: usize,
+>(_ src: [u8; N]) -> Result<ParseError, SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>> {
+    let tokens: LexOutput<CAP> = lex_solidity(src)
+    parse_solidity_tokens(tokens, N)
+}

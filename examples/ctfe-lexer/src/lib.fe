@@ -3,3 +3,35 @@
 pub use span::{ShortName, Span, span_eq_bytes, spans_eq}
 pub use token::{Language, LexError, LexErrorKind, LexOutput, Token, TokenKind}
 pub use lexer::{check_lex_law, is_trivia_segment, lex, lex_solidity, lex_webidl}
+pub use parse_error::{ParseError, ParseErrorKind, TokenCursor}
+pub use solidity::{
+    AssignOp,
+    BinOp,
+    CallArg,
+    Mutability,
+    SolContract,
+    SolExpr,
+    SolFunction,
+    SolParam,
+    SolStmt,
+    SolStmtKind,
+    SolType,
+    SolTypeKind,
+    StateVar,
+    UnaryOp,
+    Visibility,
+    parse_solidity,
+    parse_solidity_tokens,
+}
+pub use webidl::{
+    IdlAttribute,
+    IdlConst,
+    IdlDefault,
+    IdlInterface,
+    IdlOperation,
+    IdlParam,
+    IdlType,
+    IdlTypeKind,
+    parse_webidl,
+    parse_webidl_tokens,
+}
