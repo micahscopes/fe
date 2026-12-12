@@ -1,0 +1,336 @@
+//! Token, language, and lex-error types shared by the Solidity and Web IDL front-ends.
+
+use core::marker::Copy
+use core::ops::Eq
+use core::option::Option
+use ingot::span::Span
+
+/// Selects the keyword table and operator set for the shared scanner core.
+pub enum Language {
+    Solidity,
+    WebIdl,
+}
+
+impl Copy for Language {}
+
+impl Language {
+    const fn tag(self) -> u8 {
+        match self {
+            Language::Solidity => 0,
+            Language::WebIdl => 1,
+        }
+    }
+}
+
+impl Eq for Language {
+    const fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+/// Lexical token categories across the shared scanner core and both hosted languages.
+pub enum TokenKind {
+    // Sentinel for unused slots in a fixed-capacity token table.
+    Eof,
+
+    // Identifiers and literals.
+    Ident,
+    Int,
+    HexInt,
+    Str,
+
+    // Shared punctuation and delimiters.
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Semi,
+    Comma,
+    Colon,
+    Dot,
+    Question,
+
+    // Operators.
+    Eq,
+    EqEq,
+    Bang,
+    BangEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    Plus,
+    PlusEq,
+    Minus,
+    MinusEq,
+    Star,
+    Slash,
+    Percent,
+    AmpAmp,
+    PipePipe,
+
+    // Shared boolean keywords.
+    KwTrue,
+    KwFalse,
+
+    // Solidity subset keywords.
+    KwContract,
+    KwFunction,
+    KwReturns,
+    KwReturn,
+    KwIf,
+    KwElse,
+    KwUint256,
+    KwUint,
+    KwUint32,
+    KwUint8,
+    KwInt256,
+    KwAddress,
+    KwBool,
+    KwString,
+    KwBytes32,
+    KwPublic,
+    KwExternal,
+    KwInternal,
+    KwPrivate,
+    KwView,
+    KwPure,
+    KwPayable,
+    KwMemory,
+    KwStorage,
+    KwCalldata,
+
+    // Web IDL subset keywords.
+    KwInterface,
+    KwReadonly,
+    KwAttribute,
+    KwConst,
+    KwOptional,
+    KwStatic,
+    KwNull,
+    KwUndefined,
+    KwVoid,
+    KwBoolean,
+    KwByte,
+    KwOctet,
+    KwShort,
+    KwLong,
+    KwUnsigned,
+    KwFloat,
+    KwDouble,
+    KwDomString,
+    KwUsvString,
+    KwByteString,
+    KwAny,
+    KwObject,
+    KwPromise,
+    KwSequence,
+}
+
+impl Copy for TokenKind {}
+
+impl TokenKind {
+    pub const fn tag(self) -> u8 {
+        match self {
+            TokenKind::Eof => 0,
+            TokenKind::Ident => 1,
+            TokenKind::Int => 2,
+            TokenKind::HexInt => 3,
+            TokenKind::Str => 4,
+            TokenKind::LBrace => 5,
+            TokenKind::RBrace => 6,
+            TokenKind::LParen => 7,
+            TokenKind::RParen => 8,
+            TokenKind::LBracket => 9,
+            TokenKind::RBracket => 10,
+            TokenKind::Semi => 11,
+            TokenKind::Comma => 12,
+            TokenKind::Colon => 13,
+            TokenKind::Dot => 14,
+            TokenKind::Question => 15,
+            TokenKind::Eq => 16,
+            TokenKind::EqEq => 17,
+            TokenKind::Bang => 18,
+            TokenKind::BangEq => 19,
+            TokenKind::Lt => 20,
+            TokenKind::LtEq => 21,
+            TokenKind::Gt => 22,
+            TokenKind::GtEq => 23,
+            TokenKind::Plus => 24,
+            TokenKind::PlusEq => 25,
+            TokenKind::Minus => 26,
+            TokenKind::MinusEq => 27,
+            TokenKind::Star => 28,
+            TokenKind::Slash => 29,
+            TokenKind::Percent => 30,
+            TokenKind::AmpAmp => 31,
+            TokenKind::PipePipe => 32,
+            TokenKind::KwTrue => 33,
+            TokenKind::KwFalse => 34,
+            TokenKind::KwContract => 35,
+            TokenKind::KwFunction => 36,
+            TokenKind::KwReturns => 37,
+            TokenKind::KwReturn => 38,
+            TokenKind::KwIf => 39,
+            TokenKind::KwElse => 40,
+            TokenKind::KwUint256 => 41,
+            TokenKind::KwUint => 42,
+            TokenKind::KwUint32 => 43,
+            TokenKind::KwUint8 => 44,
+            TokenKind::KwInt256 => 45,
+            TokenKind::KwAddress => 46,
+            TokenKind::KwBool => 47,
+            TokenKind::KwString => 48,
+            TokenKind::KwBytes32 => 49,
+            TokenKind::KwPublic => 50,
+            TokenKind::KwExternal => 51,
+            TokenKind::KwInternal => 52,
+            TokenKind::KwPrivate => 53,
+            TokenKind::KwView => 54,
+            TokenKind::KwPure => 55,
+            TokenKind::KwPayable => 56,
+            TokenKind::KwMemory => 57,
+            TokenKind::KwStorage => 58,
+            TokenKind::KwCalldata => 59,
+            TokenKind::KwInterface => 60,
+            TokenKind::KwReadonly => 61,
+            TokenKind::KwAttribute => 62,
+            TokenKind::KwConst => 63,
+            TokenKind::KwOptional => 64,
+            TokenKind::KwStatic => 65,
+            TokenKind::KwNull => 66,
+            TokenKind::KwUndefined => 67,
+            TokenKind::KwVoid => 68,
+            TokenKind::KwBoolean => 69,
+            TokenKind::KwByte => 70,
+            TokenKind::KwOctet => 71,
+            TokenKind::KwShort => 72,
+            TokenKind::KwLong => 73,
+            TokenKind::KwUnsigned => 74,
+            TokenKind::KwFloat => 75,
+            TokenKind::KwDouble => 76,
+            TokenKind::KwDomString => 77,
+            TokenKind::KwUsvString => 78,
+            TokenKind::KwByteString => 79,
+            TokenKind::KwAny => 80,
+            TokenKind::KwObject => 81,
+            TokenKind::KwPromise => 82,
+            TokenKind::KwSequence => 83,
+        }
+    }
+}
+
+impl Eq for TokenKind {
+    const fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+/// A single lexical token carrying its kind and byte span in the source input.
+pub struct Token { pub kind: TokenKind, pub span: Span }
+
+impl Copy for Token {}
+
+impl Eq for Token {
+    const fn eq(self, _ other: Self) -> bool {
+        self.kind == other.kind && self.span == other.span
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+impl Token {
+    pub const fn empty() -> Self {
+        Self { kind: TokenKind::Eof, span: Span::empty() }
+    }
+
+    pub const fn new(_ kind: TokenKind, _ start: usize, _ len: usize) -> Self {
+        Self { kind, span: Span::new(start, len) }
+    }
+}
+
+/// Failure category returned when scanning encounters invalid input or overflows capacity.
+pub enum LexErrorKind {
+    UnterminatedString,
+    UnterminatedBlockComment,
+    InvalidHexLiteral,
+    InvalidChar,
+    TokenOverflow,
+}
+
+impl Copy for LexErrorKind {}
+
+impl LexErrorKind {
+    const fn tag(self) -> u8 {
+        match self {
+            LexErrorKind::UnterminatedString => 0,
+            LexErrorKind::UnterminatedBlockComment => 1,
+            LexErrorKind::InvalidHexLiteral => 2,
+            LexErrorKind::InvalidChar => 3,
+            LexErrorKind::TokenOverflow => 4,
+        }
+    }
+}
+
+impl Eq for LexErrorKind {
+    const fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+/// Located lexical error: `pos` is the byte offset where the offending token or byte begins.
+pub struct LexError { pub kind: LexErrorKind, pub pos: usize }
+
+impl Copy for LexError {}
+
+impl Eq for LexError {
+    const fn eq(self, _ other: Self) -> bool {
+        self.kind == other.kind && self.pos == other.pos
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+/// Fixed-capacity token table produced by the lexer, together with token count and optional error.
+pub struct LexOutput<const CAP: usize> {
+    pub tokens: [Token; CAP],
+    pub count: usize,
+    pub error: Option<LexError>,
+}
+
+impl<const CAP: usize> Copy for LexOutput<CAP> {}
+
+impl<const CAP: usize> LexOutput<CAP> {
+    pub const fn is_ok(self) -> bool {
+        match self.error {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+
+    pub const fn token_at(self, _ idx: usize) -> Token {
+        if idx < self.count {
+            self.tokens[idx]
+        } else {
+            Token::empty()
+        }
+    }
+}

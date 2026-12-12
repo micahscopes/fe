@@ -1,0 +1,630 @@
+//! Shared compile-time scanner core for the Solidity and Web IDL subsets.
+//!
+//! Meaning: a lexer maps `src: [u8; N]` to either an ordered sequence of
+//! non-overlapping non-empty tokens whose spans plus skipped trivia (whitespace
+//! and comments) partition `[0, N)`, or a located `LexError`.
+
+use core::option::Option
+use ingot::span::{Span, span_eq_bytes}
+use ingot::token::{Language, LexError, LexErrorKind, LexOutput, Token, TokenKind}
+
+// Character-class bitflags stored in a 256-byte ASCII lookup table.
+// Bit 0: whitespace, Bit 1: ident start, Bit 2: digit, Bit 3: hex digit.
+const CLS_SPACE: u8 = 1
+const CLS_IDENT_START: u8 = 2
+const CLS_DIGIT: u8 = 4
+const CLS_HEX: u8 = 8
+
+const fn build_char_class_table() -> [u8; 256] {
+    var table: [u8; 256] = [0; 256]
+    table[b' ' as usize] = CLS_SPACE
+    table[b'\t' as usize] = CLS_SPACE
+    table[b'\n' as usize] = CLS_SPACE
+    table[b'\r' as usize] = CLS_SPACE
+
+    var c: usize = b'0' as usize
+    while c <= b'9' as usize {
+        table[c] = CLS_DIGIT | CLS_HEX
+        c += 1
+    }
+
+    c = b'A' as usize
+    while c <= b'Z' as usize {
+        table[c] = CLS_IDENT_START
+        if c <= b'F' as usize {
+            table[c] |= CLS_HEX
+        }
+        c += 1
+    }
+
+    c = b'a' as usize
+    while c <= b'z' as usize {
+        table[c] = CLS_IDENT_START
+        if c <= b'f' as usize {
+            table[c] |= CLS_HEX
+        }
+        c += 1
+    }
+
+    table[b'_' as usize] = CLS_IDENT_START
+    table
+}
+
+const CHAR_CLASS: [u8; 256] = build_char_class_table()
+
+const fn is_space(_ b: u8) -> bool {
+    (CHAR_CLASS[b as usize] & CLS_SPACE) != 0
+}
+
+const fn is_ident_start(_ b: u8) -> bool {
+    (CHAR_CLASS[b as usize] & CLS_IDENT_START) != 0
+}
+
+const fn is_ident_continue(_ b: u8) -> bool {
+    (CHAR_CLASS[b as usize] & (CLS_IDENT_START | CLS_DIGIT)) != 0
+}
+
+const fn is_digit(_ b: u8) -> bool {
+    (CHAR_CLASS[b as usize] & CLS_DIGIT) != 0
+}
+
+const fn is_hex_digit(_ b: u8) -> bool {
+    (CHAR_CLASS[b as usize] & CLS_HEX) != 0
+}
+
+/// Result of skipping trivia (whitespace and comments) from `start`.
+enum TriviaStep {
+    Next(usize),
+    Err(LexError),
+}
+
+/// Advances past whitespace, `//...` line comments, and `/*...*/` block comments.
+const fn skip_trivia<const N: usize>(_ src: [u8; N], _ start: usize) -> TriviaStep {
+    var i = start
+    while i < N {
+        let b = src[i]
+        if is_space(b) {
+            i += 1
+            continue
+        }
+        if b == b'/' && i + 1 < N {
+            let next = src[i + 1]
+            if next == b'/' {
+                i += 2
+                while i < N && src[i] != b'\n' {
+                    i += 1
+                }
+                continue
+            }
+            if next == b'*' {
+                let open_pos = i
+                i += 2
+                var closed = false
+                while i + 1 < N {
+                    if src[i] == b'*' && src[i + 1] == b'/' {
+                        i += 2
+                        closed = true
+                        break
+                    }
+                    i += 1
+                }
+                if !closed {
+                    return TriviaStep::Err(
+                        LexError { kind: LexErrorKind::UnterminatedBlockComment, pos: open_pos },
+                    )
+                }
+                continue
+            }
+        }
+        break
+    }
+    TriviaStep::Next(i)
+}
+
+/// Classifies an identifier span against the Solidity keyword table.
+const fn classify_solidity_keyword<const N: usize>(_ src: [u8; N], _ span: Span) -> TokenKind {
+    let first = src[span.start]
+    if span.len == 2 {
+        if first == b'i' && span_eq_bytes(src, span, b"if") {
+            return TokenKind::KwIf
+        }
+    } else if span.len == 4 {
+        if first == b'b' && span_eq_bytes(src, span, b"bool") {
+            return TokenKind::KwBool
+        }
+        if first == b'e' && span_eq_bytes(src, span, b"else") {
+            return TokenKind::KwElse
+        }
+        if first == b'p' && span_eq_bytes(src, span, b"pure") {
+            return TokenKind::KwPure
+        }
+        if first == b't' && span_eq_bytes(src, span, b"true") {
+            return TokenKind::KwTrue
+        }
+        if first == b'u' && span_eq_bytes(src, span, b"uint") {
+            return TokenKind::KwUint
+        }
+        if first == b'v' && span_eq_bytes(src, span, b"view") {
+            return TokenKind::KwView
+        }
+    } else if span.len == 5 {
+        if first == b'f' && span_eq_bytes(src, span, b"false") {
+            return TokenKind::KwFalse
+        }
+        if first == b'u' && span_eq_bytes(src, span, b"uint8") {
+            return TokenKind::KwUint8
+        }
+    } else if span.len == 6 {
+        if first == b'i' && span_eq_bytes(src, span, b"int256") {
+            return TokenKind::KwInt256
+        }
+        if first == b'm' && span_eq_bytes(src, span, b"memory") {
+            return TokenKind::KwMemory
+        }
+        if first == b'p' && span_eq_bytes(src, span, b"public") {
+            return TokenKind::KwPublic
+        }
+        if first == b'r' && span_eq_bytes(src, span, b"return") {
+            return TokenKind::KwReturn
+        }
+        if first == b's' && span_eq_bytes(src, span, b"string") {
+            return TokenKind::KwString
+        }
+        if first == b'u' && span_eq_bytes(src, span, b"uint32") {
+            return TokenKind::KwUint32
+        }
+    } else if span.len == 7 {
+        if first == b'a' && span_eq_bytes(src, span, b"address") {
+            return TokenKind::KwAddress
+        }
+        if first == b'b' && span_eq_bytes(src, span, b"bytes32") {
+            return TokenKind::KwBytes32
+        }
+        if first == b'p' {
+            if span_eq_bytes(src, span, b"payable") {
+                return TokenKind::KwPayable
+            }
+            if span_eq_bytes(src, span, b"private") {
+                return TokenKind::KwPrivate
+            }
+        }
+        if first == b'r' && span_eq_bytes(src, span, b"returns") {
+            return TokenKind::KwReturns
+        }
+        if first == b's' && span_eq_bytes(src, span, b"storage") {
+            return TokenKind::KwStorage
+        }
+        if first == b'u' && span_eq_bytes(src, span, b"uint256") {
+            return TokenKind::KwUint256
+        }
+    } else if span.len == 8 {
+        if first == b'c' {
+            if span_eq_bytes(src, span, b"calldata") {
+                return TokenKind::KwCalldata
+            }
+            if span_eq_bytes(src, span, b"contract") {
+                return TokenKind::KwContract
+            }
+        }
+        if first == b'e' && span_eq_bytes(src, span, b"external") {
+            return TokenKind::KwExternal
+        }
+        if first == b'f' && span_eq_bytes(src, span, b"function") {
+            return TokenKind::KwFunction
+        }
+        if first == b'i' && span_eq_bytes(src, span, b"internal") {
+            return TokenKind::KwInternal
+        }
+    }
+    TokenKind::Ident
+}
+
+/// Classifies an identifier span against the Web IDL keyword table.
+const fn classify_webidl_keyword<const N: usize>(_ src: [u8; N], _ span: Span) -> TokenKind {
+    let first = src[span.start]
+    if span.len == 3 {
+        if first == b'a' && span_eq_bytes(src, span, b"any") {
+            return TokenKind::KwAny
+        }
+    } else if span.len == 4 {
+        if first == b'b' && span_eq_bytes(src, span, b"byte") {
+            return TokenKind::KwByte
+        }
+        if first == b'l' && span_eq_bytes(src, span, b"long") {
+            return TokenKind::KwLong
+        }
+        if first == b'n' && span_eq_bytes(src, span, b"null") {
+            return TokenKind::KwNull
+        }
+        if first == b't' && span_eq_bytes(src, span, b"true") {
+            return TokenKind::KwTrue
+        }
+        if first == b'v' && span_eq_bytes(src, span, b"void") {
+            return TokenKind::KwVoid
+        }
+    } else if span.len == 5 {
+        if first == b'c' && span_eq_bytes(src, span, b"const") {
+            return TokenKind::KwConst
+        }
+        if first == b'f' {
+            if span_eq_bytes(src, span, b"false") {
+                return TokenKind::KwFalse
+            }
+            if span_eq_bytes(src, span, b"float") {
+                return TokenKind::KwFloat
+            }
+        }
+        if first == b'o' && span_eq_bytes(src, span, b"octet") {
+            return TokenKind::KwOctet
+        }
+        if first == b's' && span_eq_bytes(src, span, b"short") {
+            return TokenKind::KwShort
+        }
+    } else if span.len == 6 {
+        if first == b'd' && span_eq_bytes(src, span, b"double") {
+            return TokenKind::KwDouble
+        }
+        if first == b'o' && span_eq_bytes(src, span, b"object") {
+            return TokenKind::KwObject
+        }
+        if first == b's' && span_eq_bytes(src, span, b"static") {
+            return TokenKind::KwStatic
+        }
+    } else if span.len == 7 {
+        if first == b'P' && span_eq_bytes(src, span, b"Promise") {
+            return TokenKind::KwPromise
+        }
+        if first == b'b' && span_eq_bytes(src, span, b"boolean") {
+            return TokenKind::KwBoolean
+        }
+    } else if span.len == 8 {
+        if first == b'o' && span_eq_bytes(src, span, b"optional") {
+            return TokenKind::KwOptional
+        }
+        if first == b'r' && span_eq_bytes(src, span, b"readonly") {
+            return TokenKind::KwReadonly
+        }
+        if first == b's' && span_eq_bytes(src, span, b"sequence") {
+            return TokenKind::KwSequence
+        }
+        if first == b'u' && span_eq_bytes(src, span, b"unsigned") {
+            return TokenKind::KwUnsigned
+        }
+    } else if span.len == 9 {
+        if first == b'D' && span_eq_bytes(src, span, b"DOMString") {
+            return TokenKind::KwDomString
+        }
+        if first == b'U' && span_eq_bytes(src, span, b"USVString") {
+            return TokenKind::KwUsvString
+        }
+        if first == b'a' && span_eq_bytes(src, span, b"attribute") {
+            return TokenKind::KwAttribute
+        }
+        if first == b'i' && span_eq_bytes(src, span, b"interface") {
+            return TokenKind::KwInterface
+        }
+        if first == b'u' && span_eq_bytes(src, span, b"undefined") {
+            return TokenKind::KwUndefined
+        }
+    } else if span.len == 10 {
+        if first == b'B' && span_eq_bytes(src, span, b"ByteString") {
+            return TokenKind::KwByteString
+        }
+    }
+    TokenKind::Ident
+}
+
+/// Scans one quoted string literal starting at `start` (where `src[start] == b'"'`).
+enum ScanStep {
+    Tok(Token),
+    Err(LexError),
+}
+
+const fn scan_string<const N: usize>(_ src: [u8; N], _ start: usize) -> ScanStep {
+    var i = start + 1
+    while i < N {
+        let b = src[i]
+        if b == b'"' {
+            return ScanStep::Tok(Token::new(TokenKind::Str, start, i + 1 - start))
+        }
+        if b == b'\n' {
+            return ScanStep::Err(
+                LexError { kind: LexErrorKind::UnterminatedString, pos: start },
+            )
+        }
+        if b == b'\\' {
+            if i + 1 >= N {
+                return ScanStep::Err(
+                    LexError { kind: LexErrorKind::UnterminatedString, pos: start },
+                )
+            }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    ScanStep::Err(
+        LexError { kind: LexErrorKind::UnterminatedString, pos: start },
+    )
+}
+
+/// Scans a decimal (`[0-9]+`) or hexadecimal (`0x[0-9a-fA-F]+`) integer literal.
+const fn scan_number<const N: usize>(_ src: [u8; N], _ start: usize) -> ScanStep {
+    if src[start] == b'0' && start + 1 < N && (src[start + 1] == b'x' || src[start + 1] == b'X') {
+        var i = start + 2
+        while i < N && is_hex_digit(src[i]) {
+            i += 1
+        }
+        if i == start + 2 {
+            return ScanStep::Err(
+                LexError { kind: LexErrorKind::InvalidHexLiteral, pos: start },
+            )
+        }
+        return ScanStep::Tok(Token::new(TokenKind::HexInt, start, i - start))
+    }
+
+    var i = start + 1
+    while i < N && is_digit(src[i]) {
+        i += 1
+    }
+    ScanStep::Tok(Token::new(TokenKind::Int, start, i - start))
+}
+
+/// Scans punctuation or operator starting at `start` according to `lang`.
+const fn scan_punct<const N: usize>(_ src: [u8; N], _ start: usize, _ lang: Language) -> ScanStep {
+    let b = src[start]
+    let has_next = start + 1 < N
+    let next: u8 = if has_next { src[start + 1] } else { 0 }
+
+    // Delimiters shared by both languages.
+    if b == b'{' {
+        return ScanStep::Tok(Token::new(TokenKind::LBrace, start, 1))
+    }
+    if b == b'}' {
+        return ScanStep::Tok(Token::new(TokenKind::RBrace, start, 1))
+    }
+    if b == b'(' {
+        return ScanStep::Tok(Token::new(TokenKind::LParen, start, 1))
+    }
+    if b == b')' {
+        return ScanStep::Tok(Token::new(TokenKind::RParen, start, 1))
+    }
+    if b == b'[' {
+        return ScanStep::Tok(Token::new(TokenKind::LBracket, start, 1))
+    }
+    if b == b']' {
+        return ScanStep::Tok(Token::new(TokenKind::RBracket, start, 1))
+    }
+    if b == b';' {
+        return ScanStep::Tok(Token::new(TokenKind::Semi, start, 1))
+    }
+    if b == b',' {
+        return ScanStep::Tok(Token::new(TokenKind::Comma, start, 1))
+    }
+    if b == b':' {
+        return ScanStep::Tok(Token::new(TokenKind::Colon, start, 1))
+    }
+    if b == b'.' {
+        return ScanStep::Tok(Token::new(TokenKind::Dot, start, 1))
+    }
+    if b == b'?' {
+        return ScanStep::Tok(Token::new(TokenKind::Question, start, 1))
+    }
+
+    match lang {
+        Language::Solidity => {
+            if b == b'=' {
+                if has_next && next == b'=' {
+                    return ScanStep::Tok(Token::new(TokenKind::EqEq, start, 2))
+                }
+                return ScanStep::Tok(Token::new(TokenKind::Eq, start, 1))
+            }
+            if b == b'!' {
+                if has_next && next == b'=' {
+                    return ScanStep::Tok(Token::new(TokenKind::BangEq, start, 2))
+                }
+                return ScanStep::Tok(Token::new(TokenKind::Bang, start, 1))
+            }
+            if b == b'<' {
+                if has_next && next == b'=' {
+                    return ScanStep::Tok(Token::new(TokenKind::LtEq, start, 2))
+                }
+                return ScanStep::Tok(Token::new(TokenKind::Lt, start, 1))
+            }
+            if b == b'>' {
+                if has_next && next == b'=' {
+                    return ScanStep::Tok(Token::new(TokenKind::GtEq, start, 2))
+                }
+                return ScanStep::Tok(Token::new(TokenKind::Gt, start, 1))
+            }
+            if b == b'+' {
+                if has_next && next == b'=' {
+                    return ScanStep::Tok(Token::new(TokenKind::PlusEq, start, 2))
+                }
+                return ScanStep::Tok(Token::new(TokenKind::Plus, start, 1))
+            }
+            if b == b'-' {
+                if has_next && next == b'=' {
+                    return ScanStep::Tok(Token::new(TokenKind::MinusEq, start, 2))
+                }
+                return ScanStep::Tok(Token::new(TokenKind::Minus, start, 1))
+            }
+            if b == b'*' {
+                return ScanStep::Tok(Token::new(TokenKind::Star, start, 1))
+            }
+            if b == b'/' {
+                return ScanStep::Tok(Token::new(TokenKind::Slash, start, 1))
+            }
+            if b == b'%' {
+                return ScanStep::Tok(Token::new(TokenKind::Percent, start, 1))
+            }
+            if b == b'&' && has_next && next == b'&' {
+                return ScanStep::Tok(Token::new(TokenKind::AmpAmp, start, 2))
+            }
+            if b == b'|' && has_next && next == b'|' {
+                return ScanStep::Tok(Token::new(TokenKind::PipePipe, start, 2))
+            }
+            ScanStep::Err(LexError { kind: LexErrorKind::InvalidChar, pos: start })
+        },
+        Language::WebIdl => {
+            if b == b'=' {
+                return ScanStep::Tok(Token::new(TokenKind::Eq, start, 1))
+            }
+            if b == b'<' {
+                return ScanStep::Tok(Token::new(TokenKind::Lt, start, 1))
+            }
+            if b == b'>' {
+                return ScanStep::Tok(Token::new(TokenKind::Gt, start, 1))
+            }
+            if b == b'-' {
+                return ScanStep::Tok(Token::new(TokenKind::Minus, start, 1))
+            }
+            ScanStep::Err(LexError { kind: LexErrorKind::InvalidChar, pos: start })
+        },
+    }
+}
+
+/// Shared compile-time lexer over `src: [u8; N]` parameterized by `lang`.
+pub const fn lex<const N: usize, const CAP: usize>(_ src: [u8; N], _ lang: Language) -> LexOutput<
+    CAP,
+> {
+    var tokens: [Token; CAP] = [Token::empty(); CAP]
+    var count: usize = 0
+    var i: usize = 0
+
+    while i < N {
+        match skip_trivia(src, i) {
+            TriviaStep::Err(err) => {
+                return LexOutput { tokens, count, error: Option::Some(err) }
+            },
+            TriviaStep::Next(next_pos) => {
+                i = next_pos
+            },
+        }
+        if i >= N { break }
+
+        let start = i
+        let b = src[start]
+        let step = if is_ident_start(b) {
+            var end = start + 1
+            while end < N && is_ident_continue(src[end]) {
+                end += 1
+            }
+            let span = Span::new(start, end - start)
+            let kind = match lang {
+                Language::Solidity => classify_solidity_keyword(src, span),
+                Language::WebIdl => classify_webidl_keyword(src, span),
+            }
+            ScanStep::Tok(Token { kind, span })
+        } else if is_digit(b) {
+            scan_number(src, start)
+        } else if b == b'"' {
+            scan_string(src, start)
+        } else {
+            scan_punct(src, start, lang)
+        }
+
+        match step {
+            ScanStep::Err(err) => {
+                return LexOutput { tokens, count, error: Option::Some(err) }
+            },
+            ScanStep::Tok(tok) => {
+                if count >= CAP {
+                    return LexOutput {
+                        tokens,
+                        count,
+                        error: Option::Some(
+                            LexError { kind: LexErrorKind::TokenOverflow, pos: start },
+                        ),
+                    }
+                }
+                tokens[count] = tok
+                count += 1
+                i = tok.span.end()
+            },
+        }
+    }
+
+    LexOutput { tokens, count, error: Option::None }
+}
+
+/// Lexes a Solidity subset source literal at compile time or run time.
+pub const fn lex_solidity<const N: usize, const CAP: usize>(_ src: [u8; N]) -> LexOutput<CAP> {
+    lex(src, Language::Solidity)
+}
+
+/// Lexes a Web IDL source literal at compile time or run time.
+pub const fn lex_webidl<const N: usize, const CAP: usize>(_ src: [u8; N]) -> LexOutput<CAP> {
+    lex(src, Language::WebIdl)
+}
+
+/// Verifies that `src[start..end]` consists strictly of valid trivia (whitespace and comments).
+pub const fn is_trivia_segment<const N: usize>(
+    _ src: [u8; N],
+    _ start: usize,
+    _ end: usize,
+) -> bool {
+    if start > end || end > N {
+        return false
+    }
+    var i = start
+    while i < end {
+        let b = src[i]
+        if is_space(b) {
+            i += 1
+            continue
+        }
+        if b == b'/' && i + 1 < end {
+            let next = src[i + 1]
+            if next == b'/' {
+                i += 2
+                while i < end && src[i] != b'\n' {
+                    i += 1
+                }
+                continue
+            }
+            if next == b'*' {
+                i += 2
+                var closed = false
+                while i + 1 < end {
+                    if src[i] == b'*' && src[i + 1] == b'/' {
+                        i += 2
+                        closed = true
+                        break
+                    }
+                    i += 1
+                }
+                if !closed { return false }
+                continue
+            }
+        }
+        return false
+    }
+    true
+}
+
+/// Stated lexer law: on any successful scan, token spans are non-empty, strictly
+/// ordered, non-overlapping, within bounds, and together with skipped trivia
+/// partition `[0, N)` completely.
+pub const fn check_lex_law<const N: usize, const CAP: usize>(
+    _ src: [u8; N],
+    _ out: LexOutput<CAP>,
+) -> bool {
+    if !out.is_ok() || out.count > CAP {
+        return false
+    }
+    var cursor: usize = 0
+    var idx: usize = 0
+    while idx < out.count {
+        let tok = out.tokens[idx]
+        if tok.span.len == 0 || tok.span.start < cursor || tok.span.end() > N {
+            return false
+        }
+        if !is_trivia_segment(src, cursor, tok.span.start) {
+            return false
+        }
+        cursor = tok.span.end()
+        idx += 1
+    }
+    is_trivia_segment(src, cursor, N)
+}

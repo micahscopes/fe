@@ -1,0 +1,5 @@
+//! Compile-time lexer, parser, and interface table generator over byte string literals (`b"..."`).
+
+pub use span::{ShortName, Span, span_eq_bytes, spans_eq}
+pub use token::{Language, LexError, LexErrorKind, LexOutput, Token, TokenKind}
+pub use lexer::{check_lex_law, is_trivia_segment, lex, lex_solidity, lex_webidl}
