@@ -629,7 +629,47 @@ const fn parse_primary<
     Result::Err(ParseError::new(ParseErrorKind::ExpectedExpr, tok.span))
 }
 
-const fn parse_unary<
+const fn build_bin_prec_table() -> [u8; 84] {
+    var table: [u8; 84] = [0; 84]
+    table[TokenKind::PipePipe.tag() as usize] = 1
+    table[TokenKind::AmpAmp.tag() as usize] = 2
+    table[TokenKind::EqEq.tag() as usize] = 3
+    table[TokenKind::BangEq.tag() as usize] = 3
+    table[TokenKind::Lt.tag() as usize] = 4
+    table[TokenKind::LtEq.tag() as usize] = 4
+    table[TokenKind::Gt.tag() as usize] = 4
+    table[TokenKind::GtEq.tag() as usize] = 4
+    table[TokenKind::Plus.tag() as usize] = 5
+    table[TokenKind::Minus.tag() as usize] = 5
+    table[TokenKind::Star.tag() as usize] = 6
+    table[TokenKind::Slash.tag() as usize] = 6
+    table[TokenKind::Percent.tag() as usize] = 6
+    table
+}
+
+const BIN_PREC: [u8; 84] = build_bin_prec_table()
+
+const fn token_to_binop(_ kind: TokenKind) -> BinOp {
+    match kind {
+        TokenKind::PipePipe => BinOp::Or,
+        TokenKind::AmpAmp => BinOp::And,
+        TokenKind::EqEq => BinOp::Eq,
+        TokenKind::BangEq => BinOp::Ne,
+        TokenKind::Lt => BinOp::Lt,
+        TokenKind::LtEq => BinOp::Le,
+        TokenKind::Gt => BinOp::Gt,
+        TokenKind::GtEq => BinOp::Ge,
+        TokenKind::Plus => BinOp::Add,
+        TokenKind::Minus => BinOp::Sub,
+        TokenKind::Star => BinOp::Mul,
+        TokenKind::Slash => BinOp::Div,
+        _ => BinOp::Mod,
+    }
+}
+
+/// Precedence-climbing expression parser backed by `BIN_PREC`.
+/// Avoids walking 6 recursive precedence layers for bare primary operands.
+const fn parse_expr_prec<
     const CAP: usize,
     const MAX_ITEMS: usize,
     const MAX_STMTS: usize,
@@ -638,16 +678,17 @@ const fn parse_unary<
     _ tokens: LexOutput<CAP>,
     _ cur: mut TokenCursor,
     _ ast: mut SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>,
+    _ min_prec: u8,
 ) -> Result<ParseError, usize> {
     let tok = cur.peek(tokens)
-    if tok.kind == TokenKind::Bang || tok.kind == TokenKind::Minus {
+    var lhs = if tok.kind == TokenKind::Bang || tok.kind == TokenKind::Minus {
         cur.pos += 1
         let op = if tok.kind == TokenKind::Bang {
             UnaryOp::Not
         } else {
             UnaryOp::Neg
         }
-        let operand = match parse_unary(tokens, mut cur, mut ast) {
+        let operand = match parse_expr_prec(tokens, mut cur, mut ast, 7) {
             Result::Ok(id) => id,
             Result::Err(err) => {
                 return Result::Err(err)
@@ -659,216 +700,35 @@ const fn parse_unary<
         } else {
             tok.span
         }
-        return ast.push_expr(SolExpr::Unary { op, operand, span: full }, full)
+        match ast.push_expr(SolExpr::Unary { op, operand, span: full }, full) {
+            Result::Ok(id) => id,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+    } else {
+        match parse_primary(tokens, mut cur, mut ast) {
+            Result::Ok(id) => id,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
     }
-    parse_primary(tokens, mut cur, mut ast)
-}
 
-const fn parse_multiplicative<
-    const CAP: usize,
-    const MAX_ITEMS: usize,
-    const MAX_STMTS: usize,
-    const MAX_EXPRS: usize,
->(
-    _ tokens: LexOutput<CAP>,
-    _ cur: mut TokenCursor,
-    _ ast: mut SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>,
-) -> Result<ParseError, usize> {
-    var lhs = match parse_unary(tokens, mut cur, mut ast) {
-        Result::Ok(id) => id,
-        Result::Err(err) => {
-            return Result::Err(err)
-        },
-    }
-    while true {
-        let k = cur.peek_kind(tokens)
-        let op = if k == TokenKind::Star {
-            BinOp::Mul
-        } else if k == TokenKind::Slash {
-            BinOp::Div
-        } else if k == TokenKind::Percent {
-            BinOp::Mod
-        } else {
-            break
-        }
-        let op_span = cur.advance(tokens).span
-        let rhs = match parse_unary(tokens, mut cur, mut ast) {
+    while cur.pos < cur.count {
+        let op_tok = tokens.tokens[cur.pos]
+        let prec = BIN_PREC[op_tok.kind.tag() as usize]
+        if prec < min_prec { break }
+        cur.pos += 1
+        let rhs = match parse_expr_prec(tokens, mut cur, mut ast, prec + 1) {
             Result::Ok(id) => id,
             Result::Err(err) => {
                 return Result::Err(err)
             },
         }
-        let full = span_cover(expr_span(ast.exprs[lhs]), op_span)
-        lhs = match ast.push_expr(SolExpr::Binary { op, lhs, rhs, span: full }, full) {
-            Result::Ok(id) => id,
-            Result::Err(err) => {
-                return Result::Err(err)
-            },
-        }
-    }
-    Result::Ok(lhs)
-}
-
-const fn parse_additive<
-    const CAP: usize,
-    const MAX_ITEMS: usize,
-    const MAX_STMTS: usize,
-    const MAX_EXPRS: usize,
->(
-    _ tokens: LexOutput<CAP>,
-    _ cur: mut TokenCursor,
-    _ ast: mut SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>,
-) -> Result<ParseError, usize> {
-    var lhs = match parse_multiplicative(tokens, mut cur, mut ast) {
-        Result::Ok(id) => id,
-        Result::Err(err) => {
-            return Result::Err(err)
-        },
-    }
-    while true {
-        let k = cur.peek_kind(tokens)
-        let op = if k == TokenKind::Plus {
-            BinOp::Add
-        } else if k == TokenKind::Minus {
-            BinOp::Sub
-        } else {
-            break
-        }
-        let op_span = cur.advance(tokens).span
-        let rhs = match parse_multiplicative(tokens, mut cur, mut ast) {
-            Result::Ok(id) => id,
-            Result::Err(err) => {
-                return Result::Err(err)
-            },
-        }
-        let full = span_cover(expr_span(ast.exprs[lhs]), op_span)
-        lhs = match ast.push_expr(SolExpr::Binary { op, lhs, rhs, span: full }, full) {
-            Result::Ok(id) => id,
-            Result::Err(err) => {
-                return Result::Err(err)
-            },
-        }
-    }
-    Result::Ok(lhs)
-}
-
-const fn parse_comparison<
-    const CAP: usize,
-    const MAX_ITEMS: usize,
-    const MAX_STMTS: usize,
-    const MAX_EXPRS: usize,
->(
-    _ tokens: LexOutput<CAP>,
-    _ cur: mut TokenCursor,
-    _ ast: mut SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>,
-) -> Result<ParseError, usize> {
-    var lhs = match parse_additive(tokens, mut cur, mut ast) {
-        Result::Ok(id) => id,
-        Result::Err(err) => {
-            return Result::Err(err)
-        },
-    }
-    while true {
-        let k = cur.peek_kind(tokens)
-        let op = if k == TokenKind::Lt {
-            BinOp::Lt
-        } else if k == TokenKind::LtEq {
-            BinOp::Le
-        } else if k == TokenKind::Gt {
-            BinOp::Gt
-        } else if k == TokenKind::GtEq {
-            BinOp::Ge
-        } else {
-            break
-        }
-        let op_span = cur.advance(tokens).span
-        let rhs = match parse_additive(tokens, mut cur, mut ast) {
-            Result::Ok(id) => id,
-            Result::Err(err) => {
-                return Result::Err(err)
-            },
-        }
-        let full = span_cover(expr_span(ast.exprs[lhs]), op_span)
-        lhs = match ast.push_expr(SolExpr::Binary { op, lhs, rhs, span: full }, full) {
-            Result::Ok(id) => id,
-            Result::Err(err) => {
-                return Result::Err(err)
-            },
-        }
-    }
-    Result::Ok(lhs)
-}
-
-const fn parse_equality<
-    const CAP: usize,
-    const MAX_ITEMS: usize,
-    const MAX_STMTS: usize,
-    const MAX_EXPRS: usize,
->(
-    _ tokens: LexOutput<CAP>,
-    _ cur: mut TokenCursor,
-    _ ast: mut SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>,
-) -> Result<ParseError, usize> {
-    var lhs = match parse_comparison(tokens, mut cur, mut ast) {
-        Result::Ok(id) => id,
-        Result::Err(err) => {
-            return Result::Err(err)
-        },
-    }
-    while true {
-        let k = cur.peek_kind(tokens)
-        let op = if k == TokenKind::EqEq {
-            BinOp::Eq
-        } else if k == TokenKind::BangEq {
-            BinOp::Ne
-        } else {
-            break
-        }
-        let op_span = cur.advance(tokens).span
-        let rhs = match parse_comparison(tokens, mut cur, mut ast) {
-            Result::Ok(id) => id,
-            Result::Err(err) => {
-                return Result::Err(err)
-            },
-        }
-        let full = span_cover(expr_span(ast.exprs[lhs]), op_span)
-        lhs = match ast.push_expr(SolExpr::Binary { op, lhs, rhs, span: full }, full) {
-            Result::Ok(id) => id,
-            Result::Err(err) => {
-                return Result::Err(err)
-            },
-        }
-    }
-    Result::Ok(lhs)
-}
-
-const fn parse_and<
-    const CAP: usize,
-    const MAX_ITEMS: usize,
-    const MAX_STMTS: usize,
-    const MAX_EXPRS: usize,
->(
-    _ tokens: LexOutput<CAP>,
-    _ cur: mut TokenCursor,
-    _ ast: mut SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>,
-) -> Result<ParseError, usize> {
-    var lhs = match parse_equality(tokens, mut cur, mut ast) {
-        Result::Ok(id) => id,
-        Result::Err(err) => {
-            return Result::Err(err)
-        },
-    }
-    while cur.peek_kind(tokens) == TokenKind::AmpAmp {
-        let op_span = cur.advance(tokens).span
-        let rhs = match parse_equality(tokens, mut cur, mut ast) {
-            Result::Ok(id) => id,
-            Result::Err(err) => {
-                return Result::Err(err)
-            },
-        }
-        let full = span_cover(expr_span(ast.exprs[lhs]), op_span)
+        let full = span_cover(expr_span(ast.exprs[lhs]), op_tok.span)
         lhs = match ast.push_expr(
-            SolExpr::Binary { op: BinOp::And, lhs, rhs, span: full },
+            SolExpr::Binary { op: token_to_binop(op_tok.kind), lhs, rhs, span: full },
             full,
         ) {
             Result::Ok(id) => id,
@@ -890,32 +750,7 @@ const fn parse_expr<
     _ cur: mut TokenCursor,
     _ ast: mut SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>,
 ) -> Result<ParseError, usize> {
-    var lhs = match parse_and(tokens, mut cur, mut ast) {
-        Result::Ok(id) => id,
-        Result::Err(err) => {
-            return Result::Err(err)
-        },
-    }
-    while cur.peek_kind(tokens) == TokenKind::PipePipe {
-        let op_span = cur.advance(tokens).span
-        let rhs = match parse_and(tokens, mut cur, mut ast) {
-            Result::Ok(id) => id,
-            Result::Err(err) => {
-                return Result::Err(err)
-            },
-        }
-        let full = span_cover(expr_span(ast.exprs[lhs]), op_span)
-        lhs = match ast.push_expr(
-            SolExpr::Binary { op: BinOp::Or, lhs, rhs, span: full },
-            full,
-        ) {
-            Result::Ok(id) => id,
-            Result::Err(err) => {
-                return Result::Err(err)
-            },
-        }
-    }
-    Result::Ok(lhs)
+    parse_expr_prec(tokens, mut cur, mut ast, 1)
 }
 
 struct BlockRange { first: Option<usize>, count: usize }
