@@ -150,7 +150,7 @@ use crate::analysis::{
     name_resolution::{
         ExpectedPathKind, PathRes, PathResError, PathResErrorKind, diagnostics::PathResDiag,
         method_selection::MethodSelectionError, resolve_path,
-        resolve_path_with_observer_and_minter,
+        resolve_path_with_observer_and_minter, segment_visibility_error,
     },
     ty::{
         ty_def::{TyFlags, inference_keys},
@@ -4557,7 +4557,9 @@ impl<'db> TyChecker<'db> {
             Some(impl_trait) => local_cx.for_impl_assoc_type(impl_trait),
             None => local_cx,
         };
-        let mut observe_segment = |path: PathId<'db>, reso: &mut PathRes<'db>| {
+        let mut observe_segment = |path: PathId<'db>,
+                                   reso: &mut PathRes<'db>,
+                                   assoc_trait_nameable| {
             // An alias named without all its arguments infers the rest, as a
             // generic type named without its arguments does.
             if let PathRes::TyAlias(alias, ty, args) = reso
@@ -4583,9 +4585,7 @@ impl<'db> TyChecker<'db> {
             if invisible.is_some() {
                 return;
             }
-            if !reso.is_visible_from(self.db, scope) {
-                invisible = Some((path, reso.name_span(self.db)));
-            }
+            invisible = segment_visibility_error(self.db, path, reso, assoc_trait_nameable, scope);
         };
 
         let res = resolve_path_with_observer_and_minter(
