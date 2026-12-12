@@ -118,3 +118,11 @@ pub fn find_func<'db>(
             .is_some_and(|n| n.data(db).as_str() == name)
     })
 }
+
+/// Optional output directory for tests that save generated WGSL and measurement JSON.
+/// Controlled by `FE_GPU_OUT_DIR`; when unset, tests validate in memory without writing files.
+pub fn out_dir() -> Option<PathBuf> {
+    std::env::var_os("FE_GPU_OUT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}

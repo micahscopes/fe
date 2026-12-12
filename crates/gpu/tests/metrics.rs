@@ -4,9 +4,6 @@ use fe_gpu::gir::ComputeEntry;
 use fe_gpu::lower::{Options, lower_function_with};
 use fe_gpu::wgsl::print_module_with_stats;
 use std::fmt::Write;
-use std::path::Path;
-
-const OUT_DIR: &str = "/lab/argot/archives/gpu-codegen/experiment";
 
 struct Row {
     kernel: &'static str,
@@ -33,15 +30,17 @@ fn measure(
         let (own, print_stats) = print_module_with_stats(&module).expect("print");
         let naga_text = common::naga_roundtrip(&own).unwrap_or_else(|e| panic!("naga: {e}"));
         if write_files {
-            let dir = Path::new(OUT_DIR).join("wgsl");
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join(format!("{kernel}.own.wgsl")), &own).unwrap();
-            std::fs::write(dir.join(format!("{kernel}.naga.wgsl")), &naga_text).unwrap();
             let mut with_entry = module.clone();
             with_entry.entry = Some(ComputeEntry { kernel: lowered.root });
             let (entry_text, _) = print_module_with_stats(&with_entry).expect("print entry");
             common::naga_roundtrip(&entry_text).unwrap_or_else(|e| panic!("naga (entry): {e}"));
-            std::fs::write(dir.join(format!("{kernel}.entry.wgsl")), &entry_text).unwrap();
+            if let Some(out_dir) = common::out_dir() {
+                let dir = out_dir.join("wgsl");
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join(format!("{kernel}.own.wgsl")), &own).unwrap();
+                std::fs::write(dir.join(format!("{kernel}.naga.wgsl")), &naga_text).unwrap();
+                std::fs::write(dir.join(format!("{kernel}.entry.wgsl")), &entry_text).unwrap();
+            }
         }
         Row {
             kernel,
@@ -90,6 +89,8 @@ fn metrics() {
         .unwrap();
     }
     json.push_str("]\n");
-    std::fs::create_dir_all(OUT_DIR).unwrap();
-    std::fs::write(Path::new(OUT_DIR).join("metrics.json"), json).unwrap();
+    if let Some(out_dir) = common::out_dir() {
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(out_dir.join("metrics.json"), json).unwrap();
+    }
 }

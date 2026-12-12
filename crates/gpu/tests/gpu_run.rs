@@ -15,7 +15,6 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-const OUT_DIR: &str = "/lab/argot/archives/gpu-codegen/experiment";
 const REPS: usize = 3;
 const WORKGROUP: usize = 64;
 
@@ -438,10 +437,12 @@ fn gpu_run() {
         .unwrap();
     }
     json.push_str("  ]\n}\n");
-    std::fs::create_dir_all(OUT_DIR).unwrap();
-    let path = std::path::Path::new(OUT_DIR).join(format!("gpu-run-{}.json", slug(&a.name)));
-    std::fs::write(&path, json).unwrap();
-    println!("wrote {}", path.display());
+    if let Some(out_dir) = common::out_dir() {
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let path = out_dir.join(format!("gpu-run-{}.json", slug(&a.name)));
+        std::fs::write(&path, json).unwrap();
+        println!("wrote {}", path.display());
+    }
     for r in &rows {
         assert_eq!(r.mismatches, 0, "{} {}: GPU output differs from the oracle", r.kernel, r.variant);
     }

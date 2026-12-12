@@ -17,7 +17,6 @@ use fe_gpu::interp::{Dispatch, StageState, run_dispatch};
 use fe_gpu::lower::{Options, lower_function, lower_function_with};
 use std::collections::BTreeMap;
 
-const WGSL_DIR: &str = "/lab/argot/archives/gpu-codegen/experiment/wgsl";
 const WORKGROUP: usize = 64;
 /// Not a multiple of the workgroup size, and one workgroup more than the elements need, so that
 /// some invocations lie past the end of every buffer.
@@ -134,9 +133,13 @@ fn run_cases(fixture: &str, entry: &str, cases: Vec<Case>) {
         let text = fe_gpu::wgsl::print_module(&lowered.module)
             .unwrap_or_else(|e| panic!("print failed: {e}"));
         naga_roundtrip(&text).unwrap_or_else(|e| panic!("naga rejected:\n{e}"));
-        std::fs::create_dir_all(WGSL_DIR).expect("create the wgsl directory");
         let stem = fixture.trim_end_matches(".fe");
-        std::fs::write(format!("{WGSL_DIR}/{stem}.{entry}.wgsl"), &text).expect("write wgsl");
+        if let Some(out_dir) = common::out_dir() {
+            let wgsl_dir = out_dir.join("wgsl");
+            std::fs::create_dir_all(&wgsl_dir).expect("create the wgsl directory");
+            std::fs::write(wgsl_dir.join(format!("{stem}.{entry}.wgsl")), &text)
+                .expect("write wgsl");
+        }
         println!("WGSL {stem}.{entry} status_binding={}\n{text}", manifest.status as u8);
         assert_eq!(manifest.status, text.contains("@group(1) @binding(0)"), "{text}");
         assert_eq!(manifest.status, lowered.module.may_fault()[lowered.root]);
