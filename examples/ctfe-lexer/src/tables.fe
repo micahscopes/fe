@@ -1,0 +1,474 @@
+//! Compile-time interface tables derived from parsed Solidity and Web IDL ASTs.
+//!
+//! These `const` tables stand in for item generation (which requires derive +
+//! hygienic quotation + declared-interface filling) and can be verified with
+//! `static_assert` at compile time and queried by ordinary Fe at run time.
+
+use core::marker::Copy
+use core::ops::Eq
+use core::option::Option
+use core::result::Result
+use ingot::keccak::keccak256_selector
+use ingot::parse_error::{ParseError, ParseErrorKind}
+use ingot::solidity::{Mutability, SolContract, SolType, SolTypeKind, Visibility, parse_solidity}
+use ingot::span::{ShortName, Span}
+use ingot::webidl::{IdlInterface, IdlTypeKind, parse_webidl}
+
+// ---------------------------------------------------------------------------
+// Solidity ABI selector table
+// ---------------------------------------------------------------------------
+
+pub struct SelectorEntry {
+    pub selector: u32,
+    pub name: ShortName,
+    pub param_count: usize,
+    pub mutability: Mutability,
+    pub is_getter: bool,
+    pub has_return: bool,
+}
+
+impl Copy for SelectorEntry {}
+
+impl SelectorEntry {
+    pub const fn empty() -> Self {
+        Self {
+            selector: 0,
+            name: ShortName::empty(),
+            param_count: 0,
+            mutability: Mutability::NonPayable,
+            is_getter: false,
+            has_return: false,
+        }
+    }
+}
+
+pub struct SolSelectorTable<const MAX_ENTRIES: usize> {
+    pub contract_name: ShortName,
+    pub entries: [SelectorEntry; MAX_ENTRIES],
+    pub count: usize,
+}
+
+impl<const MAX_ENTRIES: usize> Copy for SolSelectorTable<MAX_ENTRIES> {}
+
+impl<const MAX_ENTRIES: usize> SolSelectorTable<MAX_ENTRIES> {
+    pub const fn empty() -> Self {
+        Self {
+            contract_name: ShortName::empty(),
+            entries: [SelectorEntry::empty(); MAX_ENTRIES],
+            count: 0,
+        }
+    }
+
+    /// Compile-time lookup by 4-byte Ethereum ABI selector.
+    pub const fn find_const(self, _ selector: u32) -> Option<usize> {
+        var i: usize = 0
+        while i < self.count {
+            if self.entries[i].selector == selector {
+                return Option::Some(i)
+            }
+            i += 1
+        }
+        Option::None
+    }
+
+    /// Run-time lookup by 4-byte Ethereum ABI selector using an ordinary range loop.
+    pub fn lookup(self, _ selector: u32) -> Option<SelectorEntry> {
+        for idx in 0 .. self.count {
+            if self.entries[idx].selector == selector {
+                return Option::Some(self.entries[idx])
+            }
+        }
+        Option::None
+    }
+}
+
+const fn push_byte(_ buf: mut [u8; 128], _ len: mut usize, _ b: u8) -> bool {
+    if len >= 128 { return false }
+    buf[len] = b
+    len += 1
+    true
+}
+
+const fn push_slice<const M: usize>(
+    _ buf: mut [u8; 128],
+    _ len: mut usize,
+    _ src: [u8; M],
+) -> bool {
+    var i: usize = 0
+    while i < M {
+        if !push_byte(mut buf, mut len, src[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+const fn push_span<const N: usize>(
+    _ buf: mut [u8; 128],
+    _ len: mut usize,
+    _ src: [u8; N],
+    _ span: Span,
+) -> bool {
+    var i: usize = 0
+    while i < span.len {
+        if !push_byte(mut buf, mut len, src[span.start + i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+const fn push_canonical_sol_type<const N: usize>(
+    _ buf: mut [u8; 128],
+    _ len: mut usize,
+    _ src: [u8; N],
+    _ ty: SolType,
+) -> bool {
+    match ty.kind {
+        // Canonical Solidity ABI expands `uint` to `uint256`.
+        SolTypeKind::Uint | SolTypeKind::Uint256 => push_slice(mut buf, mut len, b"uint256"),
+        SolTypeKind::Uint32 => push_slice(mut buf, mut len, b"uint32"),
+        SolTypeKind::Uint8 => push_slice(mut buf, mut len, b"uint8"),
+        SolTypeKind::Int256 => push_slice(mut buf, mut len, b"int256"),
+        SolTypeKind::Address => push_slice(mut buf, mut len, b"address"),
+        SolTypeKind::Bool => push_slice(mut buf, mut len, b"bool"),
+        SolTypeKind::String => push_slice(mut buf, mut len, b"string"),
+        SolTypeKind::Bytes32 => push_slice(mut buf, mut len, b"bytes32"),
+        SolTypeKind::Named => push_span(mut buf, mut len, src, ty.span),
+    }
+}
+
+/// Parses a Solidity contract and computes its ABI selector table at compile time:
+/// public state-variable getters plus public/external functions, skipping internal/private helpers.
+pub const fn build_solidity_selector_table<
+    const N: usize,
+    const TOK_CAP: usize,
+    const MAX_ITEMS: usize,
+    const MAX_STMTS: usize,
+    const MAX_EXPRS: usize,
+    const MAX_ENTRIES: usize,
+>(_ src: [u8; N]) -> Result<ParseError, SolSelectorTable<MAX_ENTRIES>> {
+    let parsed: Result<ParseError, SolContract<MAX_ITEMS, MAX_STMTS, MAX_EXPRS>> = parse_solidity<
+        N,
+        TOK_CAP,
+        MAX_ITEMS,
+        MAX_STMTS,
+        MAX_EXPRS,
+    >(src)
+    let ast = match parsed {
+        Result::Ok(c) => c,
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+
+    var table: SolSelectorTable<MAX_ENTRIES> = SolSelectorTable::empty()
+    table.contract_name = ShortName::from_span(src, ast.name)
+
+    // 1. Public state variables expose zero-argument `view` ABI getters (`name()`).
+    var v: usize = 0
+    while v < ast.state_var_count {
+        let var_decl = ast.state_vars[v]
+        if var_decl.visibility == Visibility::Public {
+            if table.count >= MAX_ENTRIES {
+                return Result::Err(
+                    ParseError::new(ParseErrorKind::CapacityExceeded, var_decl.span),
+                )
+            }
+            var sig: [u8; 128] = [0; 128]
+            var sig_len: usize = 0
+            if !push_span(mut sig, mut sig_len, src, var_decl.name)
+                || !push_slice(mut sig, mut sig_len, b"()") {
+                return Result::Err(
+                    ParseError::new(ParseErrorKind::CapacityExceeded, var_decl.span),
+                )
+            }
+            table.entries[table.count] = SelectorEntry {
+                selector: keccak256_selector(sig, sig_len),
+                name: ShortName::from_span(src, var_decl.name),
+                param_count: 0,
+                mutability: Mutability::View,
+                is_getter: true,
+                has_return: true,
+            }
+            table.count += 1
+        }
+        v += 1
+    }
+
+    // 2. Public and external functions enter the external dispatch table.
+    var f: usize = 0
+    while f < ast.function_count {
+        let func = ast.functions[f]
+        if func.visibility == Visibility::Public || func.visibility == Visibility::External {
+            if table.count >= MAX_ENTRIES {
+                return Result::Err(
+                    ParseError::new(ParseErrorKind::CapacityExceeded, func.span),
+                )
+            }
+            var sig: [u8; 128] = [0; 128]
+            var sig_len: usize = 0
+            if !push_span(mut sig, mut sig_len, src, func.name)
+                || !push_byte(mut sig, mut sig_len, b'(') {
+                return Result::Err(
+                    ParseError::new(ParseErrorKind::CapacityExceeded, func.span),
+                )
+            }
+            var p: usize = 0
+            while p < func.param_count {
+                if p > 0 && !push_byte(mut sig, mut sig_len, b',') {
+                    return Result::Err(
+                        ParseError::new(ParseErrorKind::CapacityExceeded, func.span),
+                    )
+                }
+                let param = ast.params[func.param_start + p]
+                if !push_canonical_sol_type(mut sig, mut sig_len, src, param.ty) {
+                    return Result::Err(
+                        ParseError::new(ParseErrorKind::CapacityExceeded, func.span),
+                    )
+                }
+                p += 1
+            }
+            if !push_byte(mut sig, mut sig_len, b')') {
+                return Result::Err(
+                    ParseError::new(ParseErrorKind::CapacityExceeded, func.span),
+                )
+            }
+            let has_return = match func.return_ty {
+                Option::Some(_) => true,
+                Option::None => false,
+            }
+            table.entries[table.count] = SelectorEntry {
+                selector: keccak256_selector(sig, sig_len),
+                name: ShortName::from_span(src, func.name),
+                param_count: func.param_count,
+                mutability: func.mutability,
+                is_getter: false,
+                has_return,
+            }
+            table.count += 1
+        }
+        f += 1
+    }
+
+    Result::Ok(table)
+}
+
+// ---------------------------------------------------------------------------
+// Web IDL method & attribute dispatch table
+// ---------------------------------------------------------------------------
+
+pub enum IdlMemberKind {
+    AttrGetter,
+    AttrSetter,
+    Operation,
+    StaticOperation,
+}
+
+impl Copy for IdlMemberKind {}
+
+impl IdlMemberKind {
+    const fn tag(self) -> u8 {
+        match self {
+            IdlMemberKind::AttrGetter => 0,
+            IdlMemberKind::AttrSetter => 1,
+            IdlMemberKind::Operation => 2,
+            IdlMemberKind::StaticOperation => 3,
+        }
+    }
+}
+
+impl Eq for IdlMemberKind {
+    const fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+pub struct IdlMethodEntry {
+    pub kind: IdlMemberKind,
+    pub name: ShortName,
+    pub param_count: usize,
+    pub return_kind: IdlTypeKind,
+    pub return_nullable: bool,
+    pub is_async: bool,
+}
+
+impl Copy for IdlMethodEntry {}
+
+impl IdlMethodEntry {
+    pub const fn empty() -> Self {
+        Self {
+            kind: IdlMemberKind::Operation,
+            name: ShortName::empty(),
+            param_count: 0,
+            return_kind: IdlTypeKind::Undefined,
+            return_nullable: false,
+            is_async: false,
+        }
+    }
+}
+
+pub struct IdlMethodTable<const MAX_ENTRIES: usize> {
+    pub interface_name: ShortName,
+    pub parent_name: ShortName,
+    pub has_parent: bool,
+    pub entries: [IdlMethodEntry; MAX_ENTRIES],
+    pub count: usize,
+}
+
+impl<const MAX_ENTRIES: usize> Copy for IdlMethodTable<MAX_ENTRIES> {}
+
+impl<const MAX_ENTRIES: usize> IdlMethodTable<MAX_ENTRIES> {
+    pub const fn empty() -> Self {
+        Self {
+            interface_name: ShortName::empty(),
+            parent_name: ShortName::empty(),
+            has_parent: false,
+            entries: [IdlMethodEntry::empty(); MAX_ENTRIES],
+            count: 0,
+        }
+    }
+
+    /// Compile-time lookup by member name and kind.
+    pub const fn find_const<const M: usize>(self, _ name: [u8; M], _ kind: IdlMemberKind) -> Option<
+        usize,
+    > {
+        let needle = ShortName::from_bytes(name)
+        var i: usize = 0
+        while i < self.count {
+            if self.entries[i].kind == kind && self.entries[i].name == needle {
+                return Option::Some(i)
+            }
+            i += 1
+        }
+        Option::None
+    }
+
+    /// Run-time lookup by member name and kind using an ordinary range loop.
+    pub fn find<const M: usize>(self, _ name: [u8; M], _ kind: IdlMemberKind) -> Option<
+        IdlMethodEntry,
+    > {
+        let needle = ShortName::from_bytes(name)
+        for idx in 0 .. self.count {
+            if self.entries[idx].kind == kind && self.entries[idx].name == needle {
+                return Option::Some(self.entries[idx])
+            }
+        }
+        Option::None
+    }
+
+    /// Counts entries returning a `Promise<T>` using an ordinary range loop.
+    pub fn count_async(self) -> usize {
+        var total: usize = 0
+        for idx in 0 .. self.count {
+            if self.entries[idx].is_async {
+                total += 1
+            }
+        }
+        total
+    }
+}
+
+/// Parses a Web IDL interface and flattens its attributes (getters + writable setters)
+/// and operations into a compile-time dispatch table.
+pub const fn build_webidl_method_table<
+    const N: usize,
+    const TOK_CAP: usize,
+    const MAX_ATTRS: usize,
+    const MAX_OPS: usize,
+    const MAX_PARAMS: usize,
+    const MAX_ENTRIES: usize,
+>(_ src: [u8; N]) -> Result<ParseError, IdlMethodTable<MAX_ENTRIES>> {
+    let parsed: Result<ParseError, IdlInterface<MAX_ATTRS, MAX_OPS, MAX_PARAMS>> = parse_webidl<
+        N,
+        TOK_CAP,
+        MAX_ATTRS,
+        MAX_OPS,
+        MAX_PARAMS,
+    >(src)
+    let iface = match parsed {
+        Result::Ok(i) => i,
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+
+    var table: IdlMethodTable<MAX_ENTRIES> = IdlMethodTable::empty()
+    table.interface_name = ShortName::from_span(src, iface.name)
+    match iface.parent {
+        Option::Some(p) => {
+            table.parent_name = ShortName::from_span(src, p)
+            table.has_parent = true
+        },
+        Option::None => {},
+    }
+
+    var a: usize = 0
+    while a < iface.attr_count {
+        let attr = iface.attributes[a]
+        if table.count >= MAX_ENTRIES {
+            return Result::Err(
+                ParseError::new(ParseErrorKind::CapacityExceeded, attr.span),
+            )
+        }
+        let name = ShortName::from_span(src, attr.name)
+        table.entries[table.count] = IdlMethodEntry {
+            kind: IdlMemberKind::AttrGetter,
+            name,
+            param_count: 0,
+            return_kind: attr.ty.kind,
+            return_nullable: attr.ty.nullable,
+            is_async: attr.ty.kind == IdlTypeKind::Promise,
+        }
+        table.count += 1
+
+        if !attr.is_readonly {
+            if table.count >= MAX_ENTRIES {
+                return Result::Err(
+                    ParseError::new(ParseErrorKind::CapacityExceeded, attr.span),
+                )
+            }
+            table.entries[table.count] = IdlMethodEntry {
+                kind: IdlMemberKind::AttrSetter,
+                name,
+                param_count: 1,
+                return_kind: IdlTypeKind::Undefined,
+                return_nullable: false,
+                is_async: false,
+            }
+            table.count += 1
+        }
+        a += 1
+    }
+
+    var o: usize = 0
+    while o < iface.op_count {
+        let op = iface.operations[o]
+        if table.count >= MAX_ENTRIES {
+            return Result::Err(ParseError::new(ParseErrorKind::CapacityExceeded, op.span))
+        }
+        let kind = if op.is_static {
+            IdlMemberKind::StaticOperation
+        } else {
+            IdlMemberKind::Operation
+        }
+        table.entries[table.count] = IdlMethodEntry {
+            kind,
+            name: ShortName::from_span(src, op.name),
+            param_count: op.param_count,
+            return_kind: op.return_ty.kind,
+            return_nullable: op.return_ty.nullable,
+            is_async: op.return_ty.kind == IdlTypeKind::Promise,
+        }
+        table.count += 1
+        o += 1
+    }
+
+    Result::Ok(table)
+}

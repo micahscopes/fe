@@ -35,3 +35,13 @@ pub use webidl::{
     parse_webidl,
     parse_webidl_tokens,
 }
+pub use keccak::keccak256_selector
+pub use tables::{
+    IdlMemberKind,
+    IdlMethodEntry,
+    IdlMethodTable,
+    SelectorEntry,
+    SolSelectorTable,
+    build_solidity_selector_table,
+    build_webidl_method_table,
+}

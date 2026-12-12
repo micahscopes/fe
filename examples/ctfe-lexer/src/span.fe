@@ -70,25 +70,15 @@ pub const fn spans_eq<const N: usize>(_ src: [u8; N], _ a: Span, _ b: Span) -> b
     true
 }
 
-/// Fixed-capacity ASCII identifier copy suitable for compile-time tables
-/// queried at run time without retaining the full source buffer.
-pub struct ShortName { pub bytes: [u8; 32], pub len: usize }
+/// Word-packed ASCII identifier (up to 32 bytes) for compact compile-time tables
+/// queried at run time without retaining the full source byte buffer.
+pub struct ShortName { pub word: u256, pub len: usize }
 
 impl Copy for ShortName {}
 
 impl Eq for ShortName {
     const fn eq(self, _ other: Self) -> bool {
-        if self.len != other.len {
-            return false
-        }
-        var i: usize = 0
-        while i < self.len {
-            if self.bytes[i] != other.bytes[i] {
-                return false
-            }
-            i += 1
-        }
-        true
+        self.len == other.len && self.word == other.word
     }
 
     const fn ne(self, _ other: Self) -> bool {
@@ -98,31 +88,26 @@ impl Eq for ShortName {
 
 impl ShortName {
     pub const fn empty() -> Self {
-        Self { bytes: [0; 32], len: 0 }
+        Self { word: 0, len: 0 }
     }
 
     pub const fn from_span<const N: usize>(_ src: [u8; N], _ span: Span) -> Self {
-        var bytes: [u8; 32] = [0; 32]
+        var word: u256 = 0
         let copy_len = if span.len <= 32 { span.len } else { 32 }
         var i: usize = 0
         while i < copy_len {
-            bytes[i] = src[span.start + i]
+            let shift: u256 = ((31 - i) * 8) as u256
+            word |= (src[span.start + i] as u256) << shift
             i += 1
         }
-        Self { bytes, len: copy_len }
+        Self { word, len: copy_len }
+    }
+
+    pub const fn from_bytes<const M: usize>(_ bytes: [u8; M]) -> Self {
+        Self::from_span(bytes, Span::new(0, M))
     }
 
     pub const fn eq_bytes<const M: usize>(self, _ expected: [u8; M]) -> bool {
-        if self.len != M {
-            return false
-        }
-        var i: usize = 0
-        while i < M {
-            if self.bytes[i] != expected[i] {
-                return false
-            }
-            i += 1
-        }
-        true
+        self == Self::from_bytes(expected)
     }
 }
