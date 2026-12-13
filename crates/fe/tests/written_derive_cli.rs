@@ -446,7 +446,14 @@ impl Derive<trait Value> for Provider {
         );
     }
 
-    let output = run_fe_paths(&["check".as_ref(), root.as_os_str()]);
+    let archive = root.join("report.tar.gz");
+    let output = run_fe_paths(&[
+        "check".as_ref(),
+        "--report".as_ref(),
+        "--report-out".as_ref(),
+        archive.as_os_str(),
+        root.as_os_str(),
+    ]);
     assert_eq!(output.status.code(), Some(1));
     let report = format!(
         "{}{}",
@@ -465,5 +472,39 @@ impl Derive<trait Value> for Provider {
                 && line.contains(&format!("/{requester}/src/lib.fe:3:"))
         });
         assert!(related.is_some(), "missing {requester} request in {report}");
+    }
+
+    let listing = Command::new("tar")
+        .arg("-tzf")
+        .arg(&archive)
+        .output()
+        .unwrap();
+    assert_ok("list check report", &listing);
+    let listing = String::from_utf8(listing.stdout).unwrap();
+    let diagnostics = listing
+        .lines()
+        .find(|path| path.ends_with("/errors/diagnostics.txt"))
+        .unwrap();
+    let saved = Command::new("tar")
+        .arg("-xOzf")
+        .arg(&archive)
+        .arg(diagnostics)
+        .output()
+        .unwrap();
+    assert_ok("read check diagnostics", &saved);
+    let saved = String::from_utf8(saved.stdout).unwrap();
+    assert_eq!(
+        saved.matches("division by zero in const context").count(),
+        2,
+        "{saved}"
+    );
+    for requester in ["first", "second"] {
+        assert!(
+            saved.lines().any(|line| {
+                line.contains("for the derive requested at")
+                    && line.contains(&format!("/{requester}/src/lib.fe:3:"))
+            }),
+            "missing {requester} request in {saved}"
+        );
     }
 }

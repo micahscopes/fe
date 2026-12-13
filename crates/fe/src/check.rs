@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, fs::OpenOptions, io::Write};
 
 use camino::Utf8PathBuf;
 use common::{
@@ -40,6 +40,15 @@ fn write_report_file(report: &ReportContext, rel: &str, contents: &str) {
     let _ = std::fs::write(path, contents);
 }
 
+fn append_report_diagnostics(report: &ReportContext, name: &str, contents: &str) {
+    let path = report.root_dir.join("errors").join(name);
+    let _ = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(contents.as_bytes()));
+}
+
 fn report_generation_error(
     db: &DriverDataBase,
     err: &driver::generation::GenerationError,
@@ -63,7 +72,7 @@ fn report_generation_error(
         eprintln!("Error: {message}");
     }
     if let Some(report) = report {
-        write_report_file(report, "errors/diagnostics.txt", &format!("{message}\n"));
+        append_report_diagnostics(report, "diagnostics.txt", &format!("{message}\n"));
     }
 }
 
@@ -433,7 +442,7 @@ fn report_package_preparation_errors(
             let diagnostics = diagnostics.format(db);
             eprint!("{diagnostics}");
             if let Some(report) = report {
-                write_report_file(report, "errors/dependency_diagnostics.txt", &diagnostics);
+                append_report_diagnostics(report, "dependency_diagnostics.txt", &diagnostics);
             }
         }
     })
@@ -479,7 +488,7 @@ fn check_ingot_and_dependencies(
         diagnostics.hir.emit(db);
         if let Some(report) = report {
             let formatted = diagnostics.hir.format_diags(db);
-            write_report_file(report, "errors/diagnostics.txt", &formatted);
+            append_report_diagnostics(report, "diagnostics.txt", &formatted);
         }
     }
 
@@ -494,7 +503,7 @@ fn check_ingot_and_dependencies(
         eprint!("{formatted}");
 
         if let Some(report) = report {
-            write_report_file(report, "errors/dependency_diagnostics.txt", &formatted);
+            append_report_diagnostics(report, "dependency_diagnostics.txt", &formatted);
         }
     }
 
