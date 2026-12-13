@@ -313,10 +313,19 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
         let db = self.f_ctxt.db();
         if let Some(frame) = self.f_ctxt.quote_frames.last()
             && frame.open_names.iter().any(|(opened, _)| opened == name)
+            && !frame.reported_open_names.contains(name)
         {
             let file = frame.quote_top_mod.file(db);
             let binding =
                 open_name_binders(&self.local_binders, IdentId::new(db, name.to_string()));
+            if binding.is_none() {
+                self.f_ctxt
+                    .quote_frames
+                    .last_mut()
+                    .unwrap()
+                    .reported_open_names
+                    .insert(name.to_string());
+            }
             self.check_open_name(
                 binding,
                 name,
@@ -329,18 +338,21 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
 
     pub(super) fn validate_frame_open_names(
         &mut self,
-        frame: &super::generated::ActiveQuoteFrame<'db>,
+        frame: &mut super::generated::ActiveQuoteFrame<'db>,
     ) {
         let db = self.f_ctxt.db();
         let file = frame.quote_top_mod.file(db);
         for (name, range) in &frame.open_names {
             let binding = open_name_binders(&self.local_binders, IdentId::new(db, name.clone()));
+            if binding.is_none() && !frame.reported_open_names.insert(name.clone()) {
+                continue;
+            }
             self.check_open_name(
                 binding,
                 name,
                 file,
                 *range,
-                format!("quoted open name `{name}` has no enclosing binder"),
+                format!("quoted open name `{name}` has no enclosing binder\nA binding private to a spliced pattern fragment is unavailable here.\nWrite a binding for `{name}` in the containing quotation before inserting this fragment."),
             );
         }
     }

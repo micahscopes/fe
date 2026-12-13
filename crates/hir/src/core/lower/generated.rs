@@ -24,6 +24,7 @@ pub(crate) struct ActiveQuoteFrame<'db> {
     pub(super) is_member_quote: bool,
     pub(super) open_names: Vec<(String, parser::TextRange)>,
     pub(super) bound_names: rustc_hash::FxHashSet<String>,
+    pub(super) reported_open_names: rustc_hash::FxHashSet<String>,
     /// The open names of a where fragment that a binder of the template which
     /// splices it declares (a generic parameter): they name that binder where
     /// the fragment is spliced, so they are not resolved at the producer.

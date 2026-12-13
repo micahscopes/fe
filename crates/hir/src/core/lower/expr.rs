@@ -694,7 +694,7 @@ impl<'db> Expr<'db> {
                 producer_block,
                 holes,
             } => {
-                let (quote, frame) = ctxt.f_ctxt.resolve_quote_template(
+                let (quote, mut frame) = ctxt.f_ctxt.resolve_quote_template(
                     quote_file,
                     *quote_range,
                     *producer_module,
@@ -702,7 +702,7 @@ impl<'db> Expr<'db> {
                     true,
                     holes.clone(),
                 );
-                ctxt.validate_frame_open_names(&frame);
+                ctxt.validate_frame_open_names(&mut frame);
                 ctxt.f_ctxt.quote_frames.push(frame);
                 let expr_id = if let Some(block) = quote.body() {
                     let stmts = block.stmts().collect::<Vec<_>>();
@@ -1110,7 +1110,7 @@ impl MatchArm {
                 producer_block,
                 holes,
             } => {
-                let (quote, frame) = ctxt.f_ctxt.resolve_quote_template(
+                let (quote, mut frame) = ctxt.f_ctxt.resolve_quote_template(
                     quote_file,
                     *quote_range,
                     *producer_module,
@@ -1118,7 +1118,7 @@ impl MatchArm {
                     true,
                     holes.clone(),
                 );
-                ctxt.validate_frame_open_names(&frame);
+                ctxt.validate_frame_open_names(&mut frame);
                 ctxt.f_ctxt.quote_frames.push(frame);
                 if let Some(arm_list) = quote.arm_list() {
                     Self::lower_arm_list(ctxt, arm_list, out);

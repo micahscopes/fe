@@ -685,7 +685,8 @@ impl<'db> FileLowerCtxt<'db> {
             let db = self.db();
             let file = frame.quote_top_mod.file(db);
             for (name, range) in frame.open_names {
-                if !frame.bound_names.contains(&name) {
+                if !frame.bound_names.contains(&name) && !frame.reported_open_names.contains(&name)
+                {
                     self.file_scoped_error(
                         file,
                         range,
@@ -824,6 +825,7 @@ impl<'db> FileLowerCtxt<'db> {
                 is_member_quote: false,
                 open_names,
                 bound_names: rustc_hash::FxHashSet::default(),
+                reported_open_names: rustc_hash::FxHashSet::default(),
                 destination_names: rustc_hash::FxHashSet::default(),
                 holes,
             },
