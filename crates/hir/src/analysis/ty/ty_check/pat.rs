@@ -475,14 +475,17 @@ impl<'db> TyChecker<'db> {
         // A bare identifier is a local binding unless it names something a
         // pattern matches, like a constant or a unit variant; a function,
         // module, or trait of its name is shadowed. One that is ambiguous
-        // among things a pattern matches is an error. A generated function's
-        // bindings are fresh names, which bind whatever else is in scope: its
-        // declaration avoids only the names it mentions.
+        // among things a pattern matches is an error. A free name written in
+        // a quotation keeps the writer's scope for this decision, just as it
+        // does when resolving a qualified pattern path below. Desugared
+        // functions can also introduce fresh names with no written scope.
         if let Some(name) = path.as_ident(self.db) {
-            let generated = matches!(
-                self.env.owner(),
-                BodyOwner::Func(func, _) if is_generated_func(self.db, func)
-            );
+            let writer_scope = path.hygiene_scope(self.db);
+            let fresh = writer_scope.is_none()
+                && matches!(
+                    self.env.owner(),
+                    BodyOwner::Func(func, _) if is_generated_func(self.db, func)
+                );
             let shadowed = |res: &NameRes<'db>| {
                 matches!(
                     res.scope(),
@@ -496,10 +499,11 @@ impl<'db> TyChecker<'db> {
                     )
                 )
             };
-            let named = if generated {
+            let named = if fresh {
                 None
             } else {
-                let bucket = resolve_ident_to_bucket(self.db, *path, self.env.scope());
+                let scope = writer_scope.unwrap_or_else(|| self.env.scope());
+                let bucket = resolve_ident_to_bucket(self.db, *path, scope);
                 [NameDomain::VALUE, NameDomain::TYPE]
                     .into_iter()
                     .find_map(|domain| match bucket.pick(domain) {

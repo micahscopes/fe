@@ -4014,3 +4014,113 @@ impl<const N: usize> Derive<trait Tag> for Proof<N> where Choice<N>: Holds<Bound
         );
     }
 }
+
+#[test]
+fn quoted_patterns_choose_a_match_or_binding_in_the_writers_scope() {
+    let writer = r#"
+mod writer {
+    use core::meta::{Code, Expr}
+    const ZERO: u256 = 0
+    const input: u256 = 70
+    enum Signal { On, Off }
+    use Signal::On
+    struct Payload { pub value: (u256, u256) }
+"#;
+    let provider = r#"
+use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+const ZERO: u256 = 7
+const keep: u256 = 90
+const input: u256 = 80
+
+trait Classify { const fn classify(_ input: u256) -> u256 }
+struct Subject {}
+struct Provider {}
+impl Derive<trait Classify> for Provider {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let fragment = writer::fragment()
+        quote { const fn classify(_ input: u256) -> u256 { ${fragment} } }
+    }
+}
+impl Classify for Subject with (Provider)
+"#;
+
+    let witness = r#"
+const fn answer() -> bool {
+    let zero = <Subject as Classify>::classify(0)
+    let seven = <Subject as Classify>::classify(7)
+    zero == 100 && seven == 212 && zero == writer::authored(0) && seven == writer::authored(7)
+}
+"#;
+    let good = r#"{
+        let keep: u256 = 5
+        let signal = if input == 0 { Signal::On } else { Signal::Off }
+        let adjustment = match signal {
+            On => 0 as u256,
+            Signal::Off => input,
+        }
+        let record = Payload { value: (input, keep) }
+        match record {
+            Payload { value: (ZERO, _) } => 100,
+            Payload { value: (other, carry) } => 200 + other + carry + adjustment - input,
+        }
+    }"#;
+    let mut db = new_db();
+    let source = format!(
+        "{provider}{writer}\n    pub const fn fragment() -> Code<Expr> {{ quote(input) {{ {good} }} }}\n    pub const fn authored(_ input: u256) -> u256 {{ {good} }}\n}}\n{witness}"
+    );
+    let file = prepare_and_check_standalone(&mut db, "writer_pattern_roles", &source);
+    assert_eq!(eval_const(&db, file, "answer"), "true");
+
+    for (tag, expression, code, quoted_site) in [
+        (
+            "nonexhaustive",
+            "match input { ZERO => 100 }",
+            "8-0034",
+            "match input",
+        ),
+        (
+            "refutable",
+            "{ let ZERO: u256 = input; 5 }",
+            "8-0101",
+            "ZERO: u256 = input",
+        ),
+    ] {
+        // Give the written twin and the generated body independent files so a
+        // failure from one cannot stand in for a missing diagnostic in the other.
+        let authored = format!(
+            "{writer}    pub const fn authored(_ input: u256) -> u256 {{\n        {expression}\n    }}\n}}\n"
+        );
+        let ordinary = load_standalone(&mut db, &format!("{tag}_ordinary"), &authored);
+        let ordinary_diagnostics = collect_file_diagnostics(&db, ordinary);
+        assert_eq!(
+            ordinary_diagnostics
+                .matches(&format!("error[{code}]"))
+                .count(),
+            1,
+            "{ordinary_diagnostics}"
+        );
+
+        let generated = format!(
+            "{provider}{writer}    pub const fn fragment() -> Code<Expr> {{\n        quote(input) {{\n            {expression}\n        }}\n    }}\n}}\n"
+        );
+        let tag = format!("{tag}_quoted");
+        let offset = generated.find(quoted_site).unwrap();
+        let line = generated[..offset].lines().count();
+        let column = offset - generated[..offset].rfind('\n').unwrap();
+        let file = load_standalone(&mut db, &tag, &generated);
+        assert!(prepare_file(&mut db, file).unwrap());
+        let diagnostics = collect_file_diagnostics(&db, file);
+        assert_eq!(diagnostics.matches("error[").count(), 1, "{diagnostics}");
+        assert_eq!(
+            diagnostics.matches(&format!("error[{code}]")).count(),
+            1,
+            "{diagnostics}"
+        );
+        assert!(
+            diagnostics.contains(&format!("{tag}.fe:{line}:{column}")),
+            "{diagnostics}"
+        );
+    }
+}
