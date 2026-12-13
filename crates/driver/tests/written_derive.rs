@@ -2074,11 +2074,15 @@ fn derives_report_independent_target_and_provider_lookup_failures() {
     let error = prepare_file(&mut db, file).expect_err("both names are unbound");
     assert_eq!(error.individual_errors().count(), 2);
     let errors = error.located(&db);
-    assert!(
-        errors.contains("cannot resolve the derive provider type")
-            && errors.contains("error[2-0002]"),
-        "{errors}"
-    );
+    assert_eq!(errors.matches("error[2-0002]").count(), 2, "{errors}");
+    for (name, location) in [("MissingTrait", "2:6"), ("MissingProvider", "2:37")] {
+        let message = format!("error[2-0002]: `{name}` is not found");
+        assert!(errors.lines().any(|line| line == message), "{errors}");
+        assert!(
+            errors.contains(&format!("invalid_derive_header.fe:{location}")),
+            "{errors}"
+        );
+    }
 }
 
 #[test]
@@ -2732,24 +2736,31 @@ fn uses_equation(_ value: <Subject as Measure>::Out) -> u256 { value }
         (
             "with (Provider)",
             "with (MissingProvider)",
-            "cannot resolve the derive provider type",
+            "error[2-0002]: `MissingProvider` is not found",
         ),
         (
             "type Out = u256",
             "fn unexpected() {}",
-            "a derive interface quotation may only produce associated types or shapes",
+            "error[19-0000]: a derive interface quotation may only produce associated types or shapes",
         ),
         (
             "empty<Item>()",
             "quote { impl Measure for u256 { type Out = u256 } }",
-            "`impl` declarations are not allowed inside generated code",
+            "error[19-0000]: `impl` declarations are not allowed inside generated code",
         ),
     ] {
         let broken = with_authored_error.replace(needle, replacement);
         let file = db.workspace().update(&mut db, url.clone(), broken);
         let failure = prepare_file(&mut db, file).expect_err("generation must fail");
         let diagnostics = failure.located(&db);
-        assert!(diagnostics.contains(generation_error), "{diagnostics}");
+        assert_eq!(
+            diagnostics
+                .lines()
+                .filter(|line| *line == generation_error)
+                .count(),
+            1,
+            "{diagnostics}"
+        );
         assert_eq!(
             diagnostics.matches("error[8-0000]").count(),
             1,
@@ -2825,12 +2836,21 @@ impl Mark for First with (Broken)
         };
         let lookup_errors = errors(&lookup);
         assert_eq!(
-            lookup_errors
-                .matches("cannot resolve the derive provider type")
-                .count(),
+            lookup_errors.matches("error[2-0002]").count(),
             2,
             "{lookup_errors}"
         );
+        for (name, location) in [
+            ("MissingFirst", "src/lib.fe:3:27"),
+            ("MissingSecond", "src/more.fe:3:28"),
+        ] {
+            let message = format!("error[2-0002]: `{name}` is not found");
+            assert!(
+                lookup_errors.lines().any(|line| line == message),
+                "{lookup_errors}"
+            );
+            assert!(lookup_errors.contains(location), "{lookup_errors}");
+        }
         let body_errors = errors(&body);
         assert_eq!(
             body_errors.matches("error[8-0000]").count(),
