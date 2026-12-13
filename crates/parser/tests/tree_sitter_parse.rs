@@ -978,3 +978,38 @@ fn tree_sitter_agrees_on_quote_named_records_and_explicit_quote_bang() {
         assert!(sexp.contains("quote_expression"), "{source}: {sexp}");
     }
 }
+
+#[test]
+fn tree_sitter_keeps_splices_inside_quotation_bodies() {
+    let mut parser = new_parser();
+    for invalid in [
+        "fn f() { let x = ${value} }",
+        "fn f(_ value: ${ty}) {}",
+        "fn f(_ x: u256) { let ${bound} = x }",
+        "struct S {}\nimpl S { ${member} }",
+        "const fn f() {\n let _q = quote { ${value} + 1 }\n let _x = ${value}\n}",
+    ] {
+        let (_, errors) = parse_source_file(invalid, RecoveryMode::NoRecover);
+        assert!(!errors.is_empty(), "{invalid}");
+        assert!(!parse_errors(&mut parser, invalid).is_empty(), "{invalid}");
+    }
+
+    for valid in [
+        "const fn f() { quote { ${value} + 1 } }",
+        "const fn f() { quote { type Value = ${ty} } }",
+        "const fn f() { quote { (mut x, ${value}) } }",
+        "const fn f() { quote { ${members} } }",
+        "const fn f() { quote(quote { ${value} + 1 }) }",
+        "struct quote { x: u256 }\nfn f(_ n: u256) -> quote { quote { x: n } }",
+    ] {
+        let (_, errors) = parse_source_file(valid, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{valid}: {errors:?}");
+        let errors = parse_errors(&mut parser, valid);
+        assert!(errors.is_empty(), "{valid}: {errors:?}");
+    }
+
+    let nested = "const fn f() { quote { quote { ${inner} + 1 } + ${outer} } }";
+    let sexp = parser.parse(nested, None).unwrap().root_node().to_sexp();
+    assert!(!sexp.contains("ERROR"), "{sexp}");
+    assert_eq!(sexp.matches("quote_splice").count(), 2, "{sexp}");
+}

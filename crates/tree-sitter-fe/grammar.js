@@ -36,6 +36,9 @@ module.exports = grammar({
     $._generic_open,
     $._comparison_lt,
     $._quote_keyword,
+    $._quote_enter,
+    $._quote_leave,
+    $._quote_splice_start,
   ],
 
   word: $ => $.identifier,
@@ -1448,7 +1451,9 @@ module.exports = grammar({
       alias($._quote_keyword, 'quote'),
       optional('!'),
       optional($.quote_open_list),
+      $._quote_enter,
       field('body', choice($.block, $.quote_pattern, $.quote_where, $.match_arm_list, $.quote_members)),
+      $._quote_leave,
     ),
 
     // A quote body that reads only as a pattern, such as `(_, mut y)`, is a
@@ -1473,7 +1478,7 @@ module.exports = grammar({
 
     quote_open_list: $ => seq('(', sepTrailing($.identifier, ','), ')'),
 
-    quote_splice: $ => seq('$', '{', field('value', $._expression), '}'),
+    quote_splice: $ => seq(alias($._quote_splice_start, '$'), '{', field('value', $._expression), '}'),
 
     with_expression: $ => seq(
       'with',

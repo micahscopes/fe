@@ -1,5 +1,8 @@
 #include "tree_sitter/parser.h"
 #include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 // Must match the order in grammar.js externals array
 enum TokenType {
@@ -9,21 +12,33 @@ enum TokenType {
   GENERIC_OPEN,
   COMPARISON_LT,
   QUOTE_KEYWORD,
+  QUOTE_ENTER,
+  QUOTE_LEAVE,
+  QUOTE_SPLICE_START,
 };
 
-void *tree_sitter_fe_external_scanner_create(void) { return NULL; }
+typedef struct {
+  uint32_t quote_depth;
+} Scanner;
+
+void *tree_sitter_fe_external_scanner_create(void) {
+  return calloc(1, sizeof(Scanner));
+}
 void tree_sitter_fe_external_scanner_destroy(void *payload) {
-  (void)payload;
+  free(payload);
 }
 unsigned tree_sitter_fe_external_scanner_serialize(void *payload, char *buffer) {
-  (void)payload;
-  (void)buffer;
-  return 0;
+  const Scanner *scanner = payload;
+  if (scanner->quote_depth == 0) return 0;
+  memcpy(buffer, payload, sizeof(Scanner));
+  return sizeof(Scanner);
 }
 void tree_sitter_fe_external_scanner_deserialize(void *payload, const char *buffer, unsigned length) {
-  (void)payload;
-  (void)buffer;
-  (void)length;
+  if (length == sizeof(Scanner)) {
+    memcpy(payload, buffer, sizeof(Scanner));
+  } else {
+    memset(payload, 0, sizeof(Scanner));
+  }
 }
 
 static void advance(TSLexer *lexer) { lexer->advance(lexer, false); }
@@ -483,7 +498,7 @@ static bool scan_quote_keyword(TSLexer *lexer) {
 
 bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
                                           const bool *valid_symbols) {
-  (void)payload;
+  Scanner *scanner = payload;
 
   // Skip if in error recovery mode (all symbols valid)
   if (valid_symbols[AUTOMATIC_SEMICOLON] &&
@@ -494,6 +509,21 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
     return false;
   }
 
+  // The grammar marks the boundaries of the parsed quotation body. Its
+  // nested blocks and splices do not change which quotation is open.
+  if (valid_symbols[QUOTE_ENTER]) {
+    scanner->quote_depth++;
+    lexer->mark_end(lexer);
+    lexer->result_symbol = QUOTE_ENTER;
+    return true;
+  }
+  if (valid_symbols[QUOTE_LEAVE] && scanner->quote_depth > 0) {
+    scanner->quote_depth--;
+    lexer->mark_end(lexer);
+    lexer->result_symbol = QUOTE_LEAVE;
+    return true;
+  }
+
   // Try automatic semicolon first, but if it returns false and other tokens
   // are also valid, fall through to check them.
   if (valid_symbols[AUTOMATIC_SEMICOLON]) {
@@ -501,6 +531,19 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
       return true;
     }
     // Automatic semicolon not needed -- fall through to check other tokens
+  }
+
+  if (valid_symbols[QUOTE_SPLICE_START] && scanner->quote_depth > 0) {
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t' ||
+           lexer->lookahead == '\r' || lexer->lookahead == '\n') {
+      skip(lexer);
+    }
+    if (lexer->lookahead == '$') {
+      advance(lexer);
+      lexer->mark_end(lexer);
+      lexer->result_symbol = QUOTE_SPLICE_START;
+      return true;
+    }
   }
 
   if (valid_symbols[QUOTE_KEYWORD]) {
