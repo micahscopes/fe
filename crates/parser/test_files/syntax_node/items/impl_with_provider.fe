@@ -1,0 +1,4 @@
+impl Score for Packet with (InspectAbi)
+
+impl<T> Score for Box2<T> with (pkg::Within<T>)
+where T: Ord

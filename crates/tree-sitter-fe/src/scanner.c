@@ -8,6 +8,7 @@ enum TokenType {
   BLOCK_COMMENT_END,
   GENERIC_OPEN,
   COMPARISON_LT,
+  QUOTE_KEYWORD,
 };
 
 void *tree_sitter_fe_external_scanner_create(void) { return NULL; }
@@ -27,6 +28,20 @@ void tree_sitter_fe_external_scanner_deserialize(void *payload, const char *buff
 
 static void advance(TSLexer *lexer) { lexer->advance(lexer, false); }
 static void skip(TSLexer *lexer) { lexer->advance(lexer, true); }
+
+static bool is_ident_char(int32_t c) {
+  return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9');
+}
+
+// Consumes `word` when it is the whole identifier at the lookahead.
+static bool scan_word(TSLexer *lexer, const char *word) {
+  for (const char *c = word; *c; c++) {
+    if (lexer->lookahead != *c) return false;
+    advance(lexer);
+  }
+  return !is_ident_char(lexer->lookahead);
+}
 
 static bool is_continuation_after_newline(int32_t c) {
   switch (c) {
@@ -171,6 +186,11 @@ static bool scan_automatic_semicolon(TSLexer *lexer) {
       }
 
       return true;
+    }
+
+    if (c == 'w') {
+      // `where` continues a header across a line break; no statement or item starts with `where`.
+      return !scan_word(lexer, "where");
     }
 
     // Any other token after a newline -- insert semicolon
@@ -348,6 +368,119 @@ static bool can_follow_generic_path_expr(TSLexer *lexer) {
   return true;
 }
 
+// Lookahead after mark_end must never skip: skipping would move the start of
+// the already marked quote/generic token. The opening /* is consumed here.
+static bool advance_quote_block_comment(TSLexer *lexer) {
+  int depth = 1;
+  while (depth > 0 && !lexer->eof(lexer)) {
+    if (lexer->lookahead == '*') {
+      advance(lexer);
+      if (lexer->lookahead == '/') { advance(lexer); depth--; }
+    } else if (lexer->lookahead == '/') {
+      advance(lexer);
+      if (lexer->lookahead == '*') { advance(lexer); depth++; }
+    } else {
+      advance(lexer);
+    }
+  }
+  return depth == 0;
+}
+
+// Ignore trivia tokens, but not a standalone newline, just like the Rust
+// parser's current_kind_same_line. A newline inside a block comment remains
+// part of that single comment token.
+static bool skip_quote_trivia(TSLexer *lexer, bool allow_newlines) {
+  for (;;) {
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t' || lexer->lookahead == '\r' || (allow_newlines && lexer->lookahead == '\n')) advance(lexer);
+    if (lexer->lookahead != '/') return allow_newlines || lexer->lookahead != '\n';
+    advance(lexer);
+    if (lexer->lookahead == '/') {
+      while (!lexer->eof(lexer) && lexer->lookahead != '\n') advance(lexer);
+      if (!allow_newlines) return false;
+      continue;
+    }
+    if (lexer->lookahead != '*') return false; // A division operator is not trivia.
+    advance(lexer);
+    if (!advance_quote_block_comment(lexer)) return false;
+  }
+}
+
+static bool is_ident_start_char(int32_t c) {
+  return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static bool is_fe_keyword(const char *buf, size_t len) {
+  static const char *const KEYWORDS[] = {
+      "_",       "as",            "true",     "false",  "break",  "uses",
+      "continue","contract",      "msg",      "fn",     "mod",    "const",
+      "static_assert", "if",      "else",     "match",  "for",    "in",
+      "where",   "while",         "loop",     "pub",    "return", "yield",
+      "self",    "Self",          "struct",   "enum",   "trait",  "impl",
+      "type",    "let",           "var",      "mut",    "ref",    "own",
+      "use",     "extern",        "unsafe",   "ingot",  "super",
+  };
+  for (size_t i = 0; i < sizeof(KEYWORDS) / sizeof(KEYWORDS[0]); i++) {
+    const char *kw = KEYWORDS[i];
+    size_t j = 0;
+    while (j < len && kw[j] == buf[j]) j++;
+    if (j == len && kw[j] == '\0') return true;
+  }
+  return false;
+}
+
+// Mirrors `quote_body_looks_like_record_init` in `crates/parser/src/parser/expr_atom.rs`:
+// returns true when `{ ... }` begins with `}`, `Ident :` (not `::`), `Ident ,`,
+// or `Ident }` where `Ident` is a non-keyword identifier.
+static bool quote_body_looks_like_record_init(TSLexer *lexer) {
+  advance(lexer); // consume '{'
+  if (!skip_quote_trivia(lexer, true)) return false;
+  if (lexer->lookahead == '}') return true;
+  if (!is_ident_start_char(lexer->lookahead)) return false;
+  char buf[32];
+  size_t len = 0;
+  while (is_ident_char(lexer->lookahead)) {
+    if (len < sizeof(buf)) buf[len] = (char)lexer->lookahead;
+    len++;
+    advance(lexer);
+  }
+  if (len <= sizeof(buf) && is_fe_keyword(buf, len)) return false;
+  if (!skip_quote_trivia(lexer, true)) return false;
+  if (lexer->lookahead == ',' || lexer->lookahead == '}') return true;
+  if (lexer->lookahead == ':') {
+    advance(lexer);
+    return lexer->lookahead != ':';
+  }
+  return false;
+}
+
+static bool scan_quote_keyword(TSLexer *lexer) {
+  if (!scan_word(lexer, "quote")) return false;
+  lexer->mark_end(lexer);
+  if (!skip_quote_trivia(lexer, false)) return false;
+  bool explicit_intro = false;
+  if (lexer->lookahead == '!') {
+    explicit_intro = true;
+    advance(lexer);
+    if (!skip_quote_trivia(lexer, false)) return false;
+  }
+  if (lexer->lookahead == '(') {
+    int depth = 0;
+    do {
+      if (lexer->lookahead == '(') depth++;
+      if (lexer->lookahead == ')') depth--;
+      if (lexer->eof(lexer) || lexer->lookahead == '\n') return false;
+      if (lexer->lookahead == '"') { advance_over_string_literal(lexer); continue; }
+      if (lexer->lookahead == '/') { advance_over_comment(lexer); continue; }
+      advance(lexer);
+    } while (depth > 0);
+    if (!skip_quote_trivia(lexer, false)) return false;
+    return lexer->lookahead == '{';
+  }
+  if (lexer->lookahead != '{') return false;
+  return explicit_intro || !quote_body_looks_like_record_init(lexer);
+}
+
+
 bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
                                           const bool *valid_symbols) {
   (void)payload;
@@ -369,6 +502,18 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
     }
     // Automatic semicolon not needed -- fall through to check other tokens
   }
+
+  if (valid_symbols[QUOTE_KEYWORD]) {
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t' ||
+           lexer->lookahead == '\r' || lexer->lookahead == '\n') {
+      skip(lexer);
+    }
+    if (lexer->lookahead == 'q') {
+      lexer->result_symbol = QUOTE_KEYWORD;
+      return scan_quote_keyword(lexer);
+    }
+  }
+
 
   // Disambiguate '<': generic open vs comparison less-than.
   // When both are valid, try generic first (lookahead for matching '>').
@@ -478,6 +623,22 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
               if (bracket_depth == 0 && brace_depth == 0) goto not_generic;
               advance(lexer);
               continue;
+            case '$': {
+              advance(lexer);
+              if (!skip_quote_trivia(lexer, true) || lexer->lookahead != '{') goto not_generic;
+              int splice_depth = 1;
+              advance(lexer);
+              while (splice_depth > 0 && !lexer->eof(lexer)) {
+                if (lexer->lookahead == '"') { advance_over_string_literal(lexer); continue; }
+                if (lexer->lookahead == '/') { advance_over_comment(lexer); continue; }
+                if (lexer->lookahead == '{') splice_depth++;
+                if (lexer->lookahead == '}') splice_depth--;
+                advance(lexer);
+              }
+              if (splice_depth != 0) goto not_generic;
+              if (paren_depth == 0 && bracket_depth == 0 && brace_depth == 0) last_top_char = '$';
+              continue;
+            }
             case '|':
               advance(lexer);
               // || at top level is a boolean operator -- can't be in generics

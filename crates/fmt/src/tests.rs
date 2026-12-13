@@ -69,3 +69,113 @@ fn test_with_shorthand_preserves_content() {
         "formatter deleted with-param content! got:\n{result}"
     );
 }
+#[test]
+fn quotation_splice_documents_format_values_without_losing_categories() {
+    use crate::ast::ToDoc;
+    use parser::{RecoveryMode, SyntaxNode, ast, ast::prelude::AstNode, parse_source_file};
+
+    let source = r#"const fn make() {
+    quote {
+        impl Eq for ${type_for(1,2)} where ${bounds_for(1,2)} {
+            fn eq(self) -> bool { match self { ${pattern_for(1,2)} => true } }
+        }
+    }
+}"#;
+    let (green, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let root = SyntaxNode::new_root(green);
+    let config = crate::Config::default();
+    let ctx = crate::RewriteContext {
+        source,
+        config: &config,
+        alloc: pretty::RcAllocator,
+    };
+    let render = |doc: crate::ast::types::Doc<'_>| {
+        let mut output = Vec::new();
+        doc.render(100, &mut output).unwrap();
+        String::from_utf8(output).unwrap()
+    };
+    let ty = root
+        .descendants()
+        .filter_map(ast::Type::cast)
+        .find(|ty| matches!(ty.kind(), ast::TypeKind::QuoteHole(_)))
+        .expect("type splice");
+    assert_eq!(render(ty.to_doc(&ctx)), "${type_for(1, 2)}");
+    let pat = root
+        .descendants()
+        .filter_map(ast::Pat::cast)
+        .find(|pat| matches!(pat.kind(), ast::PatKind::QuoteHole(_)))
+        .expect("pattern splice");
+    assert_eq!(render(pat.to_doc(&ctx)), "${pattern_for(1, 2)}");
+    let clause = root
+        .descendants()
+        .find_map(ast::WhereClause::cast)
+        .expect("where clause with predicate splice");
+    assert_eq!(render(clause.to_doc(&ctx)), "where ${bounds_for(1, 2)}");
+}
+
+#[test]
+fn quotation_open_binders_and_splice_comments_survive_formatting() {
+    let source = r#"const fn make() { quote(other) {
+    impl Eq for $// type
+{record} where ${bounds} {
+        fn eq(self) -> bool { match self { ${pattern} => other.${field} == ${value} } }
+    }
+} }"#;
+    let config = crate::Config::default();
+    let formatted = crate::format_str(source, &config).expect("format valid quotation");
+    for fragment in [
+        "quote(other)",
+        "$// type\n{record}",
+        "where ${bounds}",
+        "${pattern} => other.${field} == ${value}",
+    ] {
+        assert!(formatted.contains(fragment), "{formatted}");
+    }
+    let (_, errors) = parser::parse_source_file(&formatted, parser::RecoveryMode::NoRecover);
+    assert!(errors.is_empty(), "{errors:#?}\n{formatted}");
+    assert_eq!(
+        crate::format_str(&formatted, &config).expect("format again"),
+        formatted
+    );
+}
+
+#[test]
+fn explicit_derive_headers_keep_their_provider_and_requirements() {
+    // Regression: the header printer had no case for `with (P)`, so an
+    // explicit derive request formatted as an empty handwritten impl.
+    let config = crate::Config::default();
+    for source in [
+        "impl Score for Pair with (FieldCount)\n",
+        "impl<T: Bits> Report for Envelope<T> with (providers::FirstField)\n",
+        "impl Report for Plain with (Scaled<10>)\n",
+        "impl<T> Report for Envelope<T> with (FirstField) where T: Bits\n",
+    ] {
+        let result = crate::format_str(source, &config).unwrap();
+        assert_eq!(result.trim_end(), source.trim_end());
+    }
+    let trait_header = crate::format_str("impl Score for Pair with(FieldCount)", &config).unwrap();
+    assert_eq!(
+        trait_header.trim_end(),
+        "impl Score for Pair with (FieldCount)"
+    );
+}
+
+#[test]
+fn explicit_quote_bang_and_quote_named_records_roundtrip() {
+    let config = crate::Config::default();
+    for source in [
+        "struct quote {\n    x: u256,\n}\n\nfn mk() -> quote {\n    quote { x: 42 }\n}\n",
+        "const fn p() {\n    quote! {}\n}\n",
+        "const fn p(_ x: u256) {\n    quote! { x }\n}\n",
+        "const fn p() {\n    quote!(x) { x }\n}\n",
+    ] {
+        let formatted = crate::format_str(source, &config).expect("format source");
+        let (_, errors) = parser::parse_source_file(&formatted, parser::RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{formatted}: {errors:#?}");
+        assert_eq!(
+            crate::format_str(&formatted, &config).expect("format again"),
+            formatted
+        );
+    }
+}

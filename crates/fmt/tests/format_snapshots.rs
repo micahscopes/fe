@@ -48,6 +48,22 @@ fn comments_between_methods_format_in_one_pass() {
 }
 
 #[test]
+fn derive_header_with_a_line_comment_keeps_its_keywords_apart() {
+    let config = Config::default();
+    let source = "struct Packet {}\ntrait Tr {}\nstruct F {}\nimpl Tr for Packet with (\n    // c\n    F\n)\n";
+    let formatted = format_str(source, &config).expect("format should succeed");
+    assert!(
+        formatted.contains("impl Tr for Packet with ("),
+        "{formatted}"
+    );
+    assert_eq!(
+        formatted,
+        format_str(&formatted, &config).expect("reformat should succeed"),
+        "{source}",
+    );
+}
+
+#[test]
 fn ambiguous_binary_operators_break_after_the_operator() {
     let source = r#"
 fn calculate() {
