@@ -1731,6 +1731,10 @@ impl<'db> TyCheckEnv<'db> {
         );
     }
 
+    pub(super) fn register_quote_splice(&mut self, splice: QuoteSpliceCheck<'db>) {
+        self.deferred.push(DeferredTask::QuoteSplice(splice))
+    }
+
     pub(super) fn register_field_owner(&mut self, comparison: FieldOwnerComparison<'db>) {
         self.deferred.push(DeferredTask::FieldOwner(comparison))
     }
@@ -2856,6 +2860,15 @@ pub(super) enum DeferredTask<'db> {
     Negation(PendingNegation),
     TypeEquality(TypeEquality<'db>),
     FieldOwner(FieldOwnerComparison<'db>),
+    QuoteSplice(QuoteSpliceCheck<'db>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct QuoteSpliceCheck<'db> {
+    pub slot: crate::core::meta::HoleSlot,
+    pub operand: ExprId,
+    pub scope: ScopeId<'db>,
+    pub assumptions: PredicateListId<'db>,
 }
 
 #[derive(Debug, Clone)]

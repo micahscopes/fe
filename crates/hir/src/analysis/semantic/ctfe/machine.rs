@@ -1789,8 +1789,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let code = crate::core::meta::ItemCode::for_quote_with_kind(
                     self.db, kind, key, expression, values,
                 )
-                .map_err(|message| CtfeError::InvalidOperation {
-                    origin,
+                .map_err(|(operand, message)| CtfeError::InvalidOperation {
+                    origin: operand.map_or(origin, SemOrigin::Expr),
                     message: message.into(),
                 })?;
                 self.pack_item_code(result_ty, code, origin)

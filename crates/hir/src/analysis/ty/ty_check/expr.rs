@@ -23,8 +23,8 @@ use super::{
     env::{
         BindingAccess, ClosureExpectation, EffectOrigin, EffectParamSite, ExprProp, LocalBinding,
         ParamSite, PendingEffects, PendingEffectsTarget, PendingMethodCandidate, PendingNegation,
-        Prober, ProvidedEffect, TraitObligation, TraitObligationOrigin, TyCheckEnv, hir_param,
-        string_literal_default_ty,
+        Prober, ProvidedEffect, QuoteSpliceCheck, TraitObligation, TraitObligationOrigin,
+        TyCheckEnv, hir_param, string_literal_default_ty,
     },
     merged_borrow_provider,
     path::ResolvedPathInBody,
@@ -525,7 +525,7 @@ impl<'db> TyChecker<'db> {
         let mut actual = match expr_data {
             Expr::ItemQuote(holes) => 'quote: {
                 use crate::core::meta::{
-                    Admit, hole_slot, quote_holes, quote_is_all_hole_stmts, quote_syntax_kinds,
+                    hole_slot, quote_holes, quote_is_all_hole_stmts, quote_syntax_kinds,
                 };
                 use common::generation::FrozenCodeKind;
                 let hole_tys = holes
@@ -587,14 +587,13 @@ impl<'db> TyChecker<'db> {
                         let Ok(slot) = hole_slot(quote, syntax_hole, kind) else {
                             continue;
                         };
-                        let ty = ty.fold_with(self.db, &mut self.table);
-                        if let Admit::No(reason) = slot.admits_ty(self.db, ty) {
-                            self.push_diag(BodyDiag::QuoteSpliceMismatch {
-                                primary: hole.span(self.body()).into(),
-                                reason,
-                            });
-                            incompatible_splice = true;
-                        }
+                        let splice = QuoteSpliceCheck {
+                            slot,
+                            operand: hole,
+                            scope: self.env.scope(),
+                            assumptions: self.env.assumptions(),
+                        };
+                        incompatible_splice |= !self.check_quote_splice(splice, *ty);
                     }
                     if incompatible_splice {
                         break 'quote ExprProp::invalid(self.db);
@@ -700,6 +699,38 @@ impl<'db> TyChecker<'db> {
         let typeable = Typeable::Expr(expr, actual.clone());
         actual.ty = self.unify_ty(typeable, actual.ty, expected);
         actual
+    }
+
+    pub(super) fn check_quote_splice(
+        &mut self,
+        splice: QuoteSpliceCheck<'db>,
+        ty: TyId<'db>,
+    ) -> bool {
+        use crate::core::meta::Admit;
+
+        let ty = if self.final_pass {
+            ty.fold_with(self.db, &mut Prober::new(&mut self.table, splice.scope))
+        } else {
+            ty.fold_with(self.db, &mut self.table)
+        };
+        let ty = normalize_ty(self.db, ty, splice.scope, splice.assumptions);
+        match splice.slot.admits_ty(self.db, ty) {
+            Admit::Yes => true,
+            Admit::No(reason) => {
+                self.push_diag(BodyDiag::QuoteSpliceMismatch {
+                    primary: splice.operand.span(self.body()).into(),
+                    reason,
+                });
+                false
+            }
+            Admit::Blocked => false,
+            Admit::Pending => {
+                if !self.final_pass {
+                    self.env.register_quote_splice(splice);
+                }
+                true
+            }
+        }
     }
 
     fn expr_propagates_discarded_result(&self, expr: ExprId) -> bool {

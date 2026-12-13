@@ -555,8 +555,10 @@ fn verify_expr<'db>(
             if crate::core::meta::code_kind_from_ty(db, result_ty).is_none() {
                 return Err(NormalizedBodyVerifyError::ExpressionType);
             }
+            // Some operand categories become known only for a specialized
+            // quotation. Construction checks its values against the slots.
             for &hole in holes {
-                verify_scalar_ty(db, body, hole)?;
+                operand_ty(body, hole)?;
             }
             Ok(())
         }

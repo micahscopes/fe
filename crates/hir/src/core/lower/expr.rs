@@ -57,24 +57,13 @@ impl<'db> Expr<'db> {
                         );
                         Self::Cast(value, crate::hir_def::Partial::Present(ty))
                     }
-                    Some(FrozenHoleValue::Field(_)) => {
-                        let ident = ctxt
-                            .f_ctxt
-                            .lower_field_hole_ident(hole.syntax().text_range());
-                        Self::Path(
-                            ident
-                                .to_opt()
-                                .map(|ident| PathId::from_ident(ctxt.f_ctxt.db(), ident))
-                                .into(),
-                        )
-                    }
                     Some(FrozenHoleValue::Code(code)) => {
                         return Self::lower_code(ctxt, &code, &ast);
                     }
                     _ => {
                         ctxt.f_ctxt.record_generation_error(
                             hole.syntax().text_range(),
-                            "expression quotation hole requires Code<Expr> or scalar splice",
+                            "expression quotation hole requires Code<Expr> or a Boolean or integer splice",
                         );
                         return ctxt.push_invalid_expr(HirOrigin::raw(&ast));
                     }

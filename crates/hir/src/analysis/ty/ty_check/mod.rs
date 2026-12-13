@@ -3410,12 +3410,14 @@ impl<'db> TyChecker<'db> {
         self.final_pass = true;
         let mut equalities = Vec::new();
         let mut reflected_owners = Vec::new();
+        let mut quote_splices = Vec::new();
         for task in self.env.take_deferred_tasks() {
             match task {
                 env::DeferredTask::TypeEquality(equality) => {
                     equalities.push(equality);
                 }
                 env::DeferredTask::FieldOwner(comparison) => reflected_owners.push(comparison),
+                env::DeferredTask::QuoteSplice(splice) => quote_splices.push(splice),
                 env::DeferredTask::Obligation(obligation) => {
                     let _ = self.process_trait_obligation(obligation, true);
                 }
@@ -3486,6 +3488,11 @@ impl<'db> TyChecker<'db> {
         for comparison in reflected_owners {
             self.resolve_field_owner(comparison);
         }
+        for splice in quote_splices {
+            if let Some(operand) = self.env.typed_expr(splice.operand) {
+                self.check_quote_splice(splice, operand.ty);
+            }
+        }
     }
 
     /// Resolves deferred tasks until none progresses. A method call resolves
@@ -3524,6 +3531,9 @@ impl<'db> TyChecker<'db> {
                     }
                     env::DeferredTask::FieldOwner(comparison) => {
                         progressed |= self.resolve_field_owner(comparison);
+                    }
+                    env::DeferredTask::QuoteSplice(splice) => {
+                        self.env.register_quote_splice(splice)
                     }
                     env::DeferredTask::Obligation(obligation) => {
                         match self.process_trait_obligation(obligation, false) {

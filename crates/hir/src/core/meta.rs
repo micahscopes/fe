@@ -19,7 +19,7 @@ use crate::{
             adt_def::{AdtRef, instantiate_adt_field_shape},
             const_ty::ConstTyData,
             corelib::resolve_lib_type_path,
-            ty_def::{PrimTy, TyBase, TyData, TyId, TyParam},
+            ty_def::{PrimTy, ShapeCon, TyBase, TyData, TyId, TyParam},
         },
     },
     hir_def::{Enum, EnumVariant, FieldParent, IdentId, Struct, VariantKind, scope_graph::ScopeId},
@@ -1233,18 +1233,23 @@ enum HoleClass {
     Type,
     Field,
     Variant,
+    Unsupported,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Admit {
     Yes,
     No(&'static str),
-    Unknown,
+    Pending,
+    Blocked,
 }
 
 impl HoleSlot {
-    fn refusal(self) -> &'static str {
+    fn refusal(self, class: HoleClass) -> &'static str {
         use common::generation::FrozenCodeKind;
+        if matches!(self, HoleSlot::Expr { .. }) && class == HoleClass::Field {
+            return "a reflected field needs a projection, a record label, or `field_binding`";
+        }
         match self {
             HoleSlot::Type => "type quotation hole requires a `core::meta::Type` splice",
             HoleSlot::Pat | HoleSlot::PatExpr => {
@@ -1263,7 +1268,7 @@ impl HoleSlot {
                 "field or member quotation hole requires `core::meta::Field` splice"
             }
             HoleSlot::Expr { .. } => {
-                "expression quotation hole requires `Code<Expr>`, `core::meta::Field`, or scalar splice"
+                "expression quotation hole requires `Code<Expr>` or a Boolean or integer splice"
             }
         }
     }
@@ -1286,7 +1291,7 @@ impl HoleSlot {
             HoleSlot::Expr { multi_entry_block } => {
                 matches!(
                     class,
-                    HoleClass::Scalar | HoleClass::Field | HoleClass::Code(FrozenCodeKind::Expr)
+                    HoleClass::Scalar | HoleClass::Code(FrozenCodeKind::Expr)
                 ) || multi_entry_block && class == HoleClass::Code(FrozenCodeKind::Item)
             }
         }
@@ -1294,42 +1299,70 @@ impl HoleSlot {
 
     pub(crate) fn admits_value<'db>(self, value: &SemConstValue<'db>) -> Result<(), &'static str> {
         let class = match value {
-            SemConstValue::Scalar { .. } => Some(HoleClass::Scalar),
-            SemConstValue::ItemCode { code, .. } => Some(HoleClass::Code(code.kind())),
+            SemConstValue::Scalar {
+                value: SemConstScalar::Bool(_) | SemConstScalar::Int { .. },
+                ..
+            } => HoleClass::Scalar,
+            SemConstValue::ItemCode { code, .. } => HoleClass::Code(code.kind()),
             SemConstValue::Meta { value, .. } => match value {
-                MetaValue::Type(_) => Some(HoleClass::Type),
-                MetaValue::Field(_) => Some(HoleClass::Field),
-                MetaValue::Variant(_) => Some(HoleClass::Variant),
+                MetaValue::Type(_) => HoleClass::Type,
+                MetaValue::Field(_) => HoleClass::Field,
+                MetaValue::Variant(_) => HoleClass::Variant,
             },
-            _ => None,
+            _ => HoleClass::Unsupported,
         };
-        if class.is_some_and(|class| self.admits(class)) {
-            Ok(())
-        } else {
-            Err(self.refusal())
-        }
+        self.admit_class(class)
     }
 
     pub(crate) fn admits_ty<'db>(self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Admit {
+        if ty.has_invalid(db) {
+            return Admit::Blocked;
+        }
         match hole_class_of_ty(db, ty) {
-            Some(class) if !self.admits(class) => Admit::No(self.refusal()),
-            Some(_) => Admit::Yes,
-            None => Admit::Unknown,
+            Some(class) => match self.admit_class(class) {
+                Ok(()) => Admit::Yes,
+                Err(reason) => Admit::No(reason),
+            },
+            None => Admit::Pending,
         }
     }
+
+    fn admit_class(self, class: HoleClass) -> Result<(), &'static str> {
+        if self.admits(class) {
+            Ok(())
+        } else {
+            Err(self.refusal(class))
+        }
+    }
+}
+
+/// Whether the head can still become a different type. A known nominal
+/// wrapper does not become a splice carrier when its arguments are filled.
+fn has_unsettled_hole_head(db: &dyn HirAnalysisDb, ty: TyId<'_>) -> bool {
+    matches!(
+        ty.base_ty(db).data(db),
+        TyData::TyVar(_)
+            | TyData::TyParam(_)
+            | TyData::AssocTy(_)
+            | TyData::QualifiedTy(_)
+            | TyData::TyBase(TyBase::Shape(ShapeCon::Value))
+    )
 }
 
 fn hole_class_of_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<HoleClass> {
     if let Some(kind) = code_kind_from_ty(db, ty) {
         return Some(HoleClass::Code(kind));
     }
+    let ty = ty.as_view(db).unwrap_or(ty);
     if ty.is_integral(db) || ty.is_bool(db) {
         return Some(HoleClass::Scalar);
     }
-    let ty = ty.as_view(db).unwrap_or(ty);
-    let (base, _) = ty.decompose_ty_app(db);
-    let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
+    if ty.is_never(db) || has_unsettled_hole_head(db, ty) {
         return None;
+    }
+    let (base, args) = ty.decompose_ty_app(db);
+    let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
+        return Some(HoleClass::Unsupported);
     };
     let scope = adt.scope(db);
     let is = |path| resolve_lib_type_path(db, scope, path) == Some(base);
@@ -1339,8 +1372,14 @@ fn hole_class_of_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<Ho
         Some(HoleClass::Field)
     } else if is("core::meta::Variant") {
         Some(HoleClass::Variant)
-    } else {
+    } else if is("core::meta::Code")
+        && args
+            .first()
+            .is_some_and(|arg| has_unsettled_hole_head(db, *arg))
+    {
         None
+    } else {
+        Some(HoleClass::Unsupported)
     }
 }
 
@@ -1646,6 +1685,7 @@ impl<'db> ItemCode<'db> {
             expression,
             holes,
         )
+        .map_err(|(_, reason)| reason)
     }
 
     pub(crate) fn for_quote_with_kind(
@@ -1654,7 +1694,7 @@ impl<'db> ItemCode<'db> {
         key: crate::analysis::semantic::SemanticInstanceKey<'db>,
         expression: crate::hir_def::ExprId,
         holes: Box<[SemConstId<'db>]>,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, (Option<crate::hir_def::ExprId>, &'static str)> {
         let mut value = Self {
             data: CodeData::Template {
                 kind,
@@ -1664,8 +1704,13 @@ impl<'db> ItemCode<'db> {
             },
             expanded_nodes: 0,
         };
-        value.validate(db)?;
-        value.expanded_nodes = value.expanded_node_count(db)?;
+        let mut rejected_operand = None;
+        value
+            .validate_with_site(db, &mut rejected_operand)
+            .map_err(|reason| (rejected_operand, reason))?;
+        value.expanded_nodes = value
+            .expanded_node_count(db)
+            .map_err(|reason| (None, reason))?;
         Ok(value)
     }
 
@@ -1825,6 +1870,14 @@ impl<'db> ItemCode<'db> {
     }
 
     pub(crate) fn validate(&self, db: &'db dyn HirAnalysisDb) -> Result<(), &'static str> {
+        self.validate_with_site(db, &mut None)
+    }
+
+    fn validate_with_site(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        rejected_operand: &mut Option<crate::hir_def::ExprId>,
+    ) -> Result<(), &'static str> {
         use common::generation::FrozenCodeKind;
         match &self.data {
             CodeData::Empty { .. } => return Ok(()),
@@ -1905,17 +1958,13 @@ impl<'db> ItemCode<'db> {
             FrozenCodeKind::Item | FrozenCodeKind::Arm | FrozenCodeKind::Where
         ) && is_all_code_hole_block(db, &quote, holes, *kind);
 
-        for (syntax_hole, value) in syntax_holes.iter().zip(holes.iter()) {
+        for ((syntax_hole, value), &operand) in
+            syntax_holes.iter().zip(holes.iter()).zip(source_holes)
+        {
             crate::analysis::semantic::consts::verify_sem_const_shape(db, *value)?;
-            hole_slot(&quote, syntax_hole, *kind)?.admits_value(value.value(db))?;
-            match value.value(db) {
-                SemConstValue::Scalar { .. }
-                | SemConstValue::Meta { .. }
-                | SemConstValue::ItemCode { .. } => {}
-                _ => {
-                    return Err("quotation splices require scalar, metadata, or code values");
-                }
-            }
+            hole_slot(&quote, syntax_hole, *kind)?
+                .admits_value(value.value(db))
+                .inspect_err(|_| *rejected_operand = Some(operand))?;
         }
         match *kind {
             FrozenCodeKind::Item => {
