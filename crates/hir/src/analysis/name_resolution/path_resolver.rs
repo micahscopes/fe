@@ -1977,6 +1977,7 @@ fn resolve_type_member<'db>(
     if let TyData::QualifiedTy(trait_inst) = ty.data(db) {
         // Associated type projection
         if let Some(assoc_ty) = trait_inst.project_assoc_ty(db, ident) {
+            lowering_cx.record_projection(*trait_inst);
             let ty = match assoc_at_mode_arg(db, assoc_ty, path, report_application) {
                 Some(res) => res?,
                 None => assoc_ty,
@@ -2270,6 +2271,7 @@ fn resolve_type_member<'db>(
         0 => unreachable!(),
         1 => {
             let (_, candidate) = dedup.into_iter().next().unwrap();
+            lowering_cx.record_projection(candidate.instance);
             if let Some(assoc_trait_nameable) = assoc_trait_nameable {
                 *assoc_trait_nameable = candidate.nameable;
             }
@@ -2302,7 +2304,7 @@ enum AssocConstSelection<'db> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FindAssociatedTypeError {
+enum FindAssociatedTypeError {
     InfiniteBoundRecursion,
 }
 
@@ -2752,24 +2754,6 @@ fn is_enclosing_impl<'db>(
 ) -> bool {
     matches!(implementor.origin(db), ImplementorOrigin::Hir(impl_trait)
         if scope.is_transitive_child_of(db, impl_trait.scope()))
-}
-
-pub(crate) fn find_associated_type<'db>(
-    db: &'db dyn HirAnalysisDb,
-    scope: ScopeId<'db>,
-    ty: Canonicalized<'db, TyId<'db>>,
-    name: IdentId<'db>,
-    assumptions: PredicateListId<'db>,
-) -> Result<SmallVec<(TraitInstId<'db>, TyId<'db>), 4>, FindAssociatedTypeError> {
-    find_associated_type_in_mode(
-        db,
-        scope,
-        ty,
-        name,
-        assumptions,
-        ConstBodyLowering::Eager,
-        || {},
-    )
 }
 
 /// The bounds implied by a trait's own `Self: Trait` predicate.

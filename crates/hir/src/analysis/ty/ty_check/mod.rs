@@ -2,7 +2,9 @@ mod callable;
 mod const_requirements;
 use const_requirements::PathRequirements;
 pub use const_requirements::{EvaluationStop, RequirementFailure};
-pub(crate) use const_requirements::{check_declared_type_requirements, written_type_bounds};
+pub(crate) use const_requirements::{
+    check_declared_type_requirements, written_type_bounds, written_type_trust_goals,
+};
 mod contract;
 mod effect_env;
 pub(crate) mod env;
@@ -1634,6 +1636,7 @@ fn typed_body_for_bodyless_func<'db>(
         expr_place: SecondaryMap::new(),
         expr_places: PrimaryMap::new(),
         path_applications: Vec::new(),
+        path_trust_goals: Vec::new(),
     }
     .into()
 }
@@ -1895,9 +1898,11 @@ impl<'db> TyChecker<'db> {
                     match runtime_size_bytes_with_source(self.db, ConcreteTypeView::new(ty, source))
                     {
                         Err(RuntimeSizeError::InvalidType(cause)) => {
+                            // A divergent associated type is reported at
+                            // its definition.
                             if let Some(diag) = diag_from_invalid_cause(span.clone(), &cause) {
                                 self.push_diag(diag);
-                            } else {
+                            } else if cause != InvalidCause::DivergentAssocTy {
                                 self.push_diag(BodyDiag::TypeMustBeKnown(span));
                             }
                             continue;
@@ -4546,6 +4551,12 @@ impl<'db> TyChecker<'db> {
         let table = &mut self.table;
         let mut invisible = None;
         let mut requirements = PathRequirements::default();
+        let local_cx =
+            LoweringContext::for_const_bodies(lowering_cx.const_bodies()).recording_resolutions();
+        let local_cx = match lowering_cx.impl_assoc_type() {
+            Some(impl_trait) => local_cx.for_impl_assoc_type(impl_trait),
+            None => local_cx,
+        };
         let mut observe_segment = |path: PathId<'db>,
                                    reso: &mut PathRes<'db>,
                                    assoc_trait_nameable| {
@@ -4559,10 +4570,10 @@ impl<'db> TyChecker<'db> {
                     path.generic_args(db),
                     scope,
                     assumptions,
-                    lowering_cx,
+                    &local_cx,
                 );
                 // A parameter whose declaration is invalid stands for itself.
-                (*ty, *args) = alias.instantiate(db, &given, lowering_cx, |param| {
+                (*ty, *args) = alias.instantiate(db, &given, &local_cx, |param| {
                     Some(if param.invalid_cause(db).is_some() {
                         param
                     } else {
@@ -4584,8 +4595,9 @@ impl<'db> TyChecker<'db> {
             assumptions,
             resolve_tail_as_value,
             &mut observe_segment,
-            lowering_cx,
+            &local_cx,
         );
+        requirements.projections.extend(local_cx.into_recorded().1);
 
         if let Some((path, deriv_span)) = invisible {
             let span = span.clone().segment(path.segment_index(self.db)).ident();
@@ -5097,6 +5109,9 @@ mod typed_body_tables {
         /// expression or pattern whose path it is. Const requirements check
         /// them there (`check_body_requirements`).
         pub(super) path_applications: Vec<(DynLazySpan<'db>, TyId<'db>)>,
+        /// Alias bounds and written associated-type projections recorded while
+        /// resolving the body's paths, for unsafe-impl reliance checking.
+        pub(super) path_trust_goals: Vec<TraitInstId<'db>>,
     }
 }
 use typed_body_tables::TypedBodyTables;
@@ -5443,7 +5458,7 @@ impl<'db> TypedBody<'db> {
     /// Visits the types the body's expressions, patterns, bindings and
     /// resolutions carry, but not the ambient assumptions the body was
     /// checked under, which are not dependencies of the body itself.
-    pub(super) fn visit_body_types<V>(&self, visitor: &mut V)
+    pub(crate) fn visit_body_types<V>(&self, visitor: &mut V)
     where
         V: crate::analysis::ty::visitor::TyVisitor<'db> + ?Sized,
     {
@@ -5573,6 +5588,9 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
         this.path_applications
             .iter_mut()
             .for_each(|(_, ty)| *ty = ty.fold_with(db, folder));
+        this.path_trust_goals
+            .iter_mut()
+            .for_each(|goal| *goal = goal.fold_with(db, folder));
         this.into()
     }
 }
@@ -5636,6 +5654,10 @@ impl<'db> TypedBody<'db> {
     /// path it is.
     pub(super) fn path_applications(&self) -> &[(DynLazySpan<'db>, TyId<'db>)] {
         &self.tables.path_applications
+    }
+
+    pub(crate) fn path_trust_goals(&self) -> &[TraitInstId<'db>] {
+        &self.tables.path_trust_goals
     }
 
     pub fn body(&self) -> Option<Body<'db>> {
@@ -7609,6 +7631,7 @@ impl<'db> TypedBody<'db> {
             expr_place: SecondaryMap::new(),
             expr_places: PrimaryMap::new(),
             path_applications: Vec::new(),
+            path_trust_goals: Vec::new(),
         }
         .into()
     }

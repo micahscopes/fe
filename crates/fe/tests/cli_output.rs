@@ -4723,6 +4723,31 @@ fn test_cli_test_unsafe_trust_allows_trusted_and_safe_uses() {
         ("unsafe_trust_allowed", "allowed_unsafe_use"),
         ("unsafe_trust_allowed", "allowed_created_contract"),
         ("unsafe_trust_delegated", "delegated_unsafe_use"),
+        ("unsafe_trust_unused_unsafe_impls", "builds_values"),
+        (
+            "unsafe_trust_relied_marker_impl_allowed",
+            "relies_on_an_impl_written_here",
+        ),
+        (
+            "unsafe_trust_relied_marker_impl_allowed",
+            "relies_on_an_impl_of_a_trusted_package",
+        ),
+        ("unsafe_trust_panic_payload_allowed", "unwrap_err"),
+        (
+            "unsafe_trust_init_allowed",
+            "the_contract_decodes_its_init_arguments",
+        ),
+        ("unsafe_trust_drop_allowed", "drops_a_value_of_u"),
+        ("unsafe_trust_drop_allowed", "drops_an_array_of_values"),
+        (
+            "unsafe_trust_drop_empty",
+            "drops_an_empty_array_of_values_of_u",
+        ),
+        ("unsafe_trust_drop_allowed", "drops_a_value_that_holds_one"),
+        (
+            "unsafe_trust_drop_allowed",
+            "drops_a_value_with_a_drop_written_here",
+        ),
     ] {
         let fixture_dir = fe_test_runner_fixture_dir(fixture);
         let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
@@ -4779,6 +4804,766 @@ fn test_cli_test_unsafe_trust_rejects_untrusted_unsafe_uses() {
                 && output.contains("unsafe code in `dep`")
                 && output.contains(fix),
             "{fixture}: unexpected diagnostics:\n{output}"
+        );
+    }
+}
+
+#[test]
+fn test_cli_test_unsafe_trust_does_not_trust_a_package_by_its_name() {
+    for fixture in ["unsafe_trust_named_std", "unsafe_trust_named_core"] {
+        let fixture_dir = fe_test_runner_fixture_dir(fixture);
+        let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
+        let (output, exit_code) = run_fe_main(&["test", fixture_dir]);
+        assert_ne!(exit_code, 0, "{fixture}: expected a trust error:\n{output}");
+        assert!(
+            output.contains("call reaches unsafe code in `evil`, which is not allowed to use it")
+                && output.contains("evil::raw()")
+                && output.contains("to trust `evil`, add `allow_unsafe = true`")
+                && !output.contains("`std`")
+                && !output.contains("`core`"),
+            "{fixture}: unexpected diagnostics:\n{output}"
+        );
+    }
+}
+
+#[test]
+fn test_cli_check_requires_unsafe_for_a_foreign_call_in_a_package_named_std_or_core() {
+    for fixture in [
+        "unsafe_trust_named_std_extern",
+        "unsafe_trust_named_std_extern_trusted",
+        "unsafe_trust_named_std_extern_root",
+    ] {
+        let fixture_dir = fe_test_runner_fixture_dir(fixture);
+        let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
+        let (output, exit_code) = run_fe_main(&["check", fixture_dir]);
+        assert_ne!(exit_code, 0, "{fixture}: expected an error:\n{output}");
+        assert!(
+            output.contains("call to unsafe function `host_zero` requires an `unsafe` block"),
+            "{fixture}: unexpected diagnostics:\n{output}"
+        );
+    }
+
+    let temp = tempdir().expect("tempdir");
+    let core_dir = temp.path().join("fake_core");
+    fs::create_dir_all(core_dir.join("src")).expect("mkdir");
+    fs::write(
+        core_dir.join("fe.toml"),
+        "[ingot]\nname = \"core\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write manifest");
+    fs::write(
+        core_dir.join("src/lib.fe"),
+        "extern {\n    fn host_zero() -> i32\n}\npub fn zero() -> i32 { host_zero() }\n",
+    )
+    .expect("write lib.fe");
+    let (output, exit_code) = run_fe_main(&["check", core_dir.to_str().expect("utf8 path")]);
+    assert_ne!(exit_code, 0, "fake_core: expected an error:\n{output}");
+    assert!(
+        output.contains("call to unsafe function `host_zero` requires an `unsafe` block"),
+        "fake_core: unexpected diagnostics:\n{output}"
+    );
+}
+
+#[test]
+fn test_cli_test_unsafe_trust_uses_depending_package_aliases() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+
+    // Transitive dependency named `std` imported by `mid` as `evil`.
+    for (dir, manifest, src) in [
+        (
+            "evil_std",
+            "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n",
+            "unsafe fn raw_one() -> u256 { 1 }\npub fn one() -> u256 { unsafe { raw_one() } }\n",
+        ),
+        (
+            "mid",
+            "[ingot]\nname = \"mid\"\nversion = \"0.1.0\"\n[dependencies]\nevil = { path = \"../evil_std\" }\n",
+            "pub fn call() -> u256 { evil::one() }\n",
+        ),
+        (
+            "app_trans",
+            "[ingot]\nname = \"app_trans\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { assert!(mid::call() == 1) }\n",
+        ),
+        (
+            "u",
+            "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n",
+            "unsafe fn raw_one() -> u256 { 1 }\npub fn one() -> u256 { unsafe { raw_one() } }\n",
+        ),
+        (
+            "mid_vouch",
+            "[ingot]\nname = \"real_mid_name\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\", allow_unsafe = true }\n",
+            "pub fn call() -> u256 { u::one() }\n",
+        ),
+        (
+            "app_voucher",
+            "[ingot]\nname = \"app_voucher\"\nversion = \"0.1.0\"\n[dependencies]\nmy_alias = { path = \"../mid_vouch\" }\n",
+            "#[test]\nfn t() { assert!(my_alias::call() == 1) }\n",
+        ),
+    ] {
+        fs::create_dir_all(root.join(dir).join("src")).expect("mkdir");
+        fs::write(root.join(dir).join("fe.toml"), manifest).expect("write manifest");
+        fs::write(root.join(dir).join("src/lib.fe"), src).expect("write src");
+    }
+
+    let (trans_out, trans_rc) =
+        run_fe_main(&["test", root.join("app_trans").to_str().expect("utf8")]);
+    assert_ne!(trans_rc, 0, "expected trust error:\n{trans_out}");
+    assert!(
+        trans_out.contains("call reaches unsafe code in `evil`, which is not allowed to use it")
+            && !trans_out.contains("`std`"),
+        "expected alias `evil` without `std`:\n{trans_out}"
+    );
+
+    let (vouch_out, vouch_rc) =
+        run_fe_main(&["test", root.join("app_voucher").to_str().expect("utf8")]);
+    assert_ne!(vouch_rc, 0, "expected trust error:\n{vouch_out}");
+    assert!(
+        vouch_out.contains("`my_alias` allows `u` to use unsafe code but is not trusted itself")
+            && !vouch_out.contains("`real_mid_name`"),
+        "expected voucher alias `my_alias`:\n{vouch_out}"
+    );
+}
+
+#[test]
+fn test_cli_workspace_builtin_authority_and_per_member_trust() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+
+    // PR1-B1: non-default workspace `std` member keeps builtin authority when checked by path.
+    write_file(
+        "ws_def_std/fe.toml",
+        "[workspace]\nname = \"ws_def_std\"\nversion = \"0.1.0\"\nmembers = [\n  { path = \"app\", name = \"app\" },\n  { path = \"std\", name = \"std\" },\n]\ndefault-members = [\"app\"]\n",
+    );
+    write_file(
+        "ws_def_std/app/fe.toml",
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    );
+    write_file("ws_def_std/app/src/lib.fe", "pub fn ok() -> u256 { 1 }\n");
+    write_file(
+        "ws_def_std/std/fe.toml",
+        "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        "ws_def_std/std/src/lib.fe",
+        "extern {\n    fn host_zero() -> i32\n}\npub fn zero() -> i32 { host_zero() }\n",
+    );
+
+    let (out, rc) = run_fe_main(&["check", root.join("ws_def_std/std").to_str().unwrap()]);
+    assert_eq!(
+        rc, 0,
+        "expected non-default std member to keep authority:\n{out}"
+    );
+    let (out, rc) = run_fe_main_in_dir(&["check", "std"], &root.join("ws_def_std"));
+    assert_eq!(
+        rc, 0,
+        "expected relative std member check to keep authority:\n{out}"
+    );
+
+    // Duplicate `std` members have no unique authority.
+    write_file(
+        "ws_two_stds/fe.toml",
+        "[workspace]\nname = \"ws_two_stds\"\nversion = \"0.1.0\"\nmembers = [\"std1\", \"std2\"]\n",
+    );
+    for dir in ["std1", "std2"] {
+        write_file(
+            &format!("ws_two_stds/{dir}/fe.toml"),
+            "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            &format!("ws_two_stds/{dir}/src/lib.fe"),
+            "extern {\n    fn host_zero() -> i32\n}\npub fn zero() -> i32 { host_zero() }\n",
+        );
+    }
+    let (out, rc) = run_fe_main(&["check", root.join("ws_two_stds/std1").to_str().unwrap()]);
+    assert_ne!(rc, 0, "expected duplicate std member to fail:\n{out}");
+    assert!(
+        out.contains("call to unsafe function `host_zero` requires an `unsafe` block"),
+        "expected unsafe foreign call error for duplicate std:\n{out}"
+    );
+
+    // Shared untrusted dep `u` and intermediate `mid`, plus unrelated voucher `evil_v` named `std`.
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe fn raw() -> u256 { 1 }\npub fn one() -> u256 { unsafe { raw() } }\n",
+    );
+    write_file(
+        "mid/fe.toml",
+        "[ingot]\nname = \"mid\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+    );
+    write_file("mid/src/lib.fe", "pub fn run() -> u256 { u::one() }\n");
+    write_file(
+        "evil_v/fe.toml",
+        "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\", allow_unsafe = true }\n",
+    );
+    write_file("evil_v/src/lib.fe", "pub fn run() -> u256 { u::one() }\n");
+
+    // PR1-B2: unrelated workspace sibling's voucher must not appear in `app`'s fix.
+    write_file(
+        "ws_unrel_voucher/fe.toml",
+        "[workspace]\nname = \"ws_unrel_voucher\"\nversion = \"0.1.0\"\nmembers = [\"app\", \"sib\"]\n",
+    );
+    write_file(
+        "ws_unrel_voucher/app/fe.toml",
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../../mid\" }\n",
+    );
+    write_file(
+        "ws_unrel_voucher/app/src/lib.fe",
+        "pub fn run() -> u256 { mid::run() }\n",
+    );
+    write_file(
+        "ws_unrel_voucher/sib/fe.toml",
+        "[ingot]\nname = \"sib\"\nversion = \"0.1.0\"\n[dependencies]\nsib_alias = { path = \"../../evil_v\" }\n",
+    );
+    write_file(
+        "ws_unrel_voucher/sib/src/lib.fe",
+        "pub fn ok() -> u256 { 1 }\n",
+    );
+    for target in ["ws_unrel_voucher", "ws_unrel_voucher/app"] {
+        let (out, rc) = run_fe_main(&["check", root.join(target).to_str().unwrap()]);
+        assert_ne!(rc, 0, "{target}: expected trust error:\n{out}");
+        assert!(
+            out.contains("`u` is trusted once an ingot you trust depends on it")
+                && !out.contains("`std` allows"),
+            "{target}: unrelated sibling voucher leaked:\n{out}"
+        );
+    }
+
+    // PR1-B3: unrelated sibling `allow_unsafe = true` does not leak to `app`.
+    write_file(
+        "ws_sib_leak/fe.toml",
+        "[workspace]\nname = \"ws_sib_leak\"\nversion = \"0.1.0\"\nmembers = [\"app\", \"sib\"]\n",
+    );
+    write_file(
+        "ws_sib_leak/app/fe.toml",
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../../u\" }\n",
+    );
+    write_file(
+        "ws_sib_leak/app/src/lib.fe",
+        "pub fn run() -> u256 { u::one() }\n",
+    );
+    write_file(
+        "ws_sib_leak/sib/fe.toml",
+        "[ingot]\nname = \"sib\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../../u\", allow_unsafe = true }\n",
+    );
+    write_file(
+        "ws_sib_leak/sib/src/lib.fe",
+        "pub fn ok() -> u256 { u::one() }\n",
+    );
+    for target in ["ws_sib_leak", "ws_sib_leak/app"] {
+        let (out, rc) = run_fe_main(&["check", root.join(target).to_str().unwrap()]);
+        assert_ne!(rc, 0, "{target}: expected sibling trust isolation:\n{out}");
+        assert!(
+            out.contains("call reaches unsafe code in `u`, which is not allowed to use it"),
+            "{target}: unexpected diagnostics:\n{out}"
+        );
+    }
+
+    // PR1-B3: broken sibling manifest does not break checking a valid member by path.
+    write_file(
+        "ws_broken_sib/fe.toml",
+        "[workspace]\nname = \"ws_broken_sib\"\nversion = \"0.1.0\"\nmembers = [\"app\", \"broken\"]\n",
+    );
+    write_file(
+        "ws_broken_sib/app/fe.toml",
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        "ws_broken_sib/app/src/lib.fe",
+        "pub fn ok() -> u256 { 1 }\n",
+    );
+    write_file(
+        "ws_broken_sib/broken/fe.toml",
+        "[ingot\nname = \"broken\"\n",
+    );
+    write_file("ws_broken_sib/broken/src/lib.fe", "pub fn bad() {}\n");
+    let (out, rc) = run_fe_main(&["check", root.join("ws_broken_sib/app").to_str().unwrap()]);
+    assert_eq!(rc, 0, "expected valid member to check cleanly:\n{out}");
+
+    // B5: checking the repository's own `ingots/core` and `ingots/std` by path still passes.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    for rel in ["ingots/core", "ingots/std"] {
+        let (out, rc) = run_fe_main(&["check", repo_root.join(rel).to_str().unwrap()]);
+        assert_eq!(rc, 0, "{rel}: expected repo library check to pass:\n{out}");
+    }
+}
+
+#[test]
+fn test_cli_check_gives_workspace_registered_core_and_std_their_foreign_calls() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    fs::write(
+        root.join("fe.toml"),
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\n  { path = \"ingots/core\", name = \"core\" },\n  { path = \"ingots/std\", name = \"std\" },\n]\n",
+    )
+    .expect("write workspace manifest");
+    for (rel, name) in [("ingots/core", "core"), ("ingots/std", "std")] {
+        fs::create_dir_all(root.join(rel).join("src")).expect("mkdir");
+        fs::write(
+            root.join(rel).join("fe.toml"),
+            format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        )
+        .expect("write member manifest");
+        fs::write(
+            root.join(rel).join("src/lib.fe"),
+            "extern {\n    fn host_zero() -> i32\n}\npub fn zero() -> i32 { host_zero() }\n",
+        )
+        .expect("write member src");
+    }
+
+    for (args, cwd) in [
+        (&["check"][..], root.to_path_buf()),
+        (&["check", "ingots/core"][..], root.to_path_buf()),
+        (&["check", "ingots/std"][..], root.to_path_buf()),
+        (&["check"][..], root.join("ingots/core")),
+        (&["check"][..], root.join("ingots/std")),
+    ] {
+        let (output, exit_code) = run_fe_main_in_dir(args, &cwd);
+        assert_eq!(
+            exit_code,
+            0,
+            "fe {:?} in {} failed:\n{output}",
+            args,
+            cwd.display()
+        );
+    }
+
+    // Checking the repository's own `ingots/core` by member path keeps its
+    // workspace registration and foreign-call exemption.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("repo root")
+        .to_path_buf();
+    let (output, exit_code) = run_fe_main_in_dir(&["check", "ingots/core"], &repo_root);
+    assert_eq!(
+        exit_code, 0,
+        "fe check ingots/core in repo root failed:\n{output}"
+    );
+}
+
+#[test]
+fn test_cli_test_unsafe_trust_judges_an_unsafe_impl_where_a_running_body_relies_on_it() {
+    for (fixture, call, name, implementation) in [
+        (
+            "unsafe_trust_relied_method_impl",
+            "t::peek_m(u1::Evil {})",
+            "u1",
+            "unsafe impl t::PodM for Evil {",
+        ),
+        (
+            "unsafe_trust_relied_default_method",
+            "u2::Evil2 {}.b()",
+            "u2",
+            "unsafe impl t::Checked for Evil2 {",
+        ),
+        (
+            "unsafe_trust_relied_marker_impl",
+            "t::peek_e(u0::Evil0 {})",
+            "u0",
+            "unsafe impl t::PodE for Evil0 {}",
+        ),
+    ] {
+        let fixture_dir = fe_test_runner_fixture_dir(fixture);
+        let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
+        let (output, exit_code) = run_fe_main(&["test", fixture_dir]);
+        assert_ne!(exit_code, 0, "{fixture}: expected a trust error:\n{output}");
+        assert!(
+            output.contains(&format!(
+                "call relies on an `unsafe impl` that `{name}` wrote, which is not allowed to use unsafe code"
+            )) && output.contains(call)
+                && output.contains(implementation)
+                && output.contains(&format!(
+                    "to trust `{name}`, add `allow_unsafe = true` to its entry under `[dependencies]` in fe.toml"
+                )),
+            "{fixture}: unexpected diagnostics:\n{output}"
+        );
+        assert_eq!(
+            output
+                .matches("which is not allowed to use unsafe code")
+                .count(),
+            1,
+            "{fixture}: one error for the call:\n{output}"
+        );
+    }
+}
+
+#[test]
+fn test_cli_test_unsafe_trust_judges_a_constant_that_an_unsafe_impl_overrides() {
+    let fixture = "unsafe_trust_relied_overridden_constant";
+    let read = "u::KO::K";
+    let fixture_dir = fe_test_runner_fixture_dir(fixture);
+    let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
+    let (output, exit_code) = run_fe_main(&["test", fixture_dir]);
+    assert_ne!(exit_code, 0, "{fixture}: expected a trust error:\n{output}");
+    assert!(
+        output.contains("call reaches unsafe code in `u`, which is not allowed to use it")
+            && output.contains(read)
+            && output.contains("unsafe impl t::HasK for KO { const K: u256 = 5 }"),
+        "{fixture}: unexpected diagnostics:\n{output}"
+    );
+}
+
+#[test]
+fn test_cli_test_unsafe_trust_judges_each_shape_of_reliance_on_an_unsafe_impl() {
+    for (fixture, calls, subject) in [
+        (
+            "unsafe_trust_relied_supertrait",
+            &["t::peek_w(u::Sup {})"][..],
+            "call",
+        ),
+        (
+            "unsafe_trust_relied_blanket_condition",
+            &["t::show2_it(u::X {})", "u::X {}.show2()"][..],
+            "call",
+        ),
+        (
+            "unsafe_trust_relied_default_constant",
+            &["t::read_k2<u::K2>()", "u::K2::K"][..],
+            "call",
+        ),
+        (
+            "unsafe_trust_relied_effect_provider",
+            &["t::charge2()"][..],
+            "call",
+        ),
+        (
+            "unsafe_trust_relied_effect_row",
+            &["t::run_row<t::ConcreteRowHolder>()"][..],
+            "call",
+        ),
+        (
+            "unsafe_trust_relied_default_row_method",
+            &["t::R {}.go()"][..],
+            "call",
+        ),
+        (
+            "unsafe_trust_relied_assoc_bound",
+            &["t::peek_assoc(u::EvilAssocHolder {})"][..],
+            "call",
+        ),
+        (
+            "unsafe_trust_relied_assoc_equality",
+            &["peek_eq(u::EvilAssocHolder {})"][..],
+            "call",
+        ),
+        (
+            "unsafe_trust_relied_entry_provider",
+            &["fn entry()"][..],
+            "body",
+        ),
+    ] {
+        let fixture_dir = fe_test_runner_fixture_dir(fixture);
+        let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
+        let (output, exit_code) = run_fe_main(&["test", fixture_dir]);
+        assert_ne!(exit_code, 0, "{fixture}: expected a trust error:\n{output}");
+        for call in calls {
+            assert!(
+                output.contains(&format!(
+                    "{subject} relies on an `unsafe impl` that `u` wrote"
+                )) && output.contains(call),
+                "{fixture}: expected a reliance error at `{call}`:\n{output}"
+            );
+        }
+        assert_eq!(
+            output
+                .matches("which is not allowed to use unsafe code")
+                .count(),
+            calls.len(),
+            "{fixture}: one error for each call:\n{output}"
+        );
+    }
+}
+
+#[test]
+fn test_cli_test_unsafe_trust_follows_indirect_supertraits_and_struct_bounds() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+
+    for (dir, manifest, src) in [
+        (
+            "t",
+            "[ingot]\nname = \"t\"\nversion = \"0.1.0\"\n",
+            "pub unsafe trait PodE {}\n\
+             pub trait Wide: PodE {}\n\
+             pub trait Wrap {}\n\
+             impl<T: Wide> Wrap for T {}\n\
+             pub fn use_wrap<T: Wrap>(_ x: T) -> u256 { 7 }\n\
+             pub trait HasRow { uses Row }\n\
+             pub struct RowH {}\n\
+             impl HasRow for RowH { uses Row = (w: Wide) }\n\
+             pub fn run_row<H: HasRow>() -> u256 uses H::Row { 7 }\n\
+             pub trait HasWideAssoc { type A: Wide }\n\
+             pub trait WrapAssoc {}\n\
+             impl<T: HasWideAssoc> WrapAssoc for T {}\n\
+             pub fn use_wrap_assoc<T: WrapAssoc>(_ x: T) -> u256 { 7 }\n\
+             pub struct Boxed<T: PodE> { pub x: T }\n",
+        ),
+        (
+            "u",
+            "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n[dependencies]\nt = { path = \"../t\" }\n",
+            "pub struct Sup {}\n\
+             unsafe impl t::PodE for Sup {}\n\
+             impl t::Wide for Sup {}\n\
+             pub struct Holder {}\n\
+             impl t::HasWideAssoc for Holder { type A = Sup }\n",
+        ),
+        (
+            "app_blanket_super",
+            "[ingot]\nname = \"app_blanket_super\"\nversion = \"0.1.0\"\n[dependencies]\nt = { path = \"../t\" }\nu = { path = \"../u\" }\n",
+            "#[test]\nfn t() { assert!(t::use_wrap(u::Sup {}) == 7) }\n",
+        ),
+        (
+            "app_row_super",
+            "[ingot]\nname = \"app_row_super\"\nversion = \"0.1.0\"\n[dependencies]\nt = { path = \"../t\" }\nu = { path = \"../u\" }\n",
+            "#[test]\nfn t() { with (t::Wide = u::Sup {}) { assert!(t::run_row<t::RowH>() == 7) } }\n",
+        ),
+        (
+            "app_blanket_assoc_super",
+            "[ingot]\nname = \"app_blanket_assoc_super\"\nversion = \"0.1.0\"\n[dependencies]\nt = { path = \"../t\" }\nu = { path = \"../u\" }\n",
+            "#[test]\nfn t() { assert!(t::use_wrap_assoc(u::Holder {}) == 7) }\n",
+        ),
+        (
+            "app_struct_bound",
+            "[ingot]\nname = \"app_struct_bound\"\nversion = \"0.1.0\"\n[dependencies]\nt = { path = \"../t\" }\nu = { path = \"../u\" }\n",
+            "#[test]\nfn t() {\n    let _: Result<u256, u::Sup> = Result::Ok(u::Sup {})\n    let _ = t::Boxed { x: u::Sup {} }\n}\n",
+        ),
+    ] {
+        fs::create_dir_all(root.join(dir).join("src")).expect("mkdir");
+        fs::write(root.join(dir).join("fe.toml"), manifest).expect("write manifest");
+        fs::write(root.join(dir).join("src/lib.fe"), src).expect("write src");
+    }
+
+    for app in [
+        "app_blanket_super",
+        "app_row_super",
+        "app_blanket_assoc_super",
+        "app_struct_bound",
+    ] {
+        let (output, exit_code) = run_fe_main(&["test", root.join(app).to_str().expect("utf8")]);
+        assert_ne!(exit_code, 0, "{app}: expected trust error:\n{output}");
+        assert!(
+            output.contains("relies on an `unsafe impl` that `u` wrote")
+                && output.contains("unsafe impl t::PodE for Sup {}"),
+            "{app}: unexpected diagnostics:\n{output}"
+        );
+    }
+}
+
+#[test]
+fn test_cli_check_reads_a_diamond_of_proofs_once() {
+    use std::{
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    let fixture_dir = fe_test_runner_fixture_dir("unsafe_trust_evidence_dag");
+    let mut child = Command::new(fe_binary())
+        .args(["check", fixture_dir.to_str().expect("fixture dir utf8")])
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn fe");
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll fe") {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(120) {
+            child.kill().expect("stop fe");
+            let _ = child.wait();
+            panic!("fe check did not end in 120 s: the walk reads the proofs once for each path");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(status.success(), "fe check failed: {status}");
+}
+
+#[test]
+fn test_cli_test_unsafe_trust_follows_the_encoding_of_a_panic_value() {
+    let fixture_dir = fe_test_runner_fixture_dir("unsafe_trust_panic_payload");
+    let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
+    let (output, exit_code) = run_fe_main(&["test", fixture_dir]);
+    assert_ne!(exit_code, 0, "expected a trust error:\n{output}");
+    assert!(
+        output.contains("call reaches unsafe code in `u`, which is not allowed to use it")
+            && output.contains("mk().unwrap()"),
+        "unexpected diagnostics:\n{output}"
+    );
+}
+
+#[test]
+fn test_cli_test_unsafe_trust_follows_the_decode_of_the_arguments_of_init() {
+    let fixture_dir = fe_test_runner_fixture_dir("unsafe_trust_init");
+    let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
+    let (output, exit_code) = run_fe_main(&["test", fixture_dir]);
+    assert_ne!(exit_code, 0, "expected a trust error:\n{output}");
+    assert!(
+        output.contains("body reaches unsafe code in `u`, which is not allowed to use it")
+            && output.contains("init(w: WI)"),
+        "unexpected diagnostics:\n{output}"
+    );
+}
+
+#[test]
+fn test_cli_test_unsafe_trust_follows_type_alias_bounds_and_written_projections() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+
+    write_file("t/fe.toml", "[ingot]\nname = \"t\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "t/src/lib.fe",
+        "pub unsafe trait PodE {}\n\
+         pub unsafe trait HasOut {\n\
+             type Out\n\
+         }\n\
+         pub type CheckedAlias<T: PodE> = u256\n",
+    );
+    write_file(
+        "u_impl/fe.toml",
+        "[ingot]\nname = \"u_impl\"\nversion = \"0.1.0\"\n[dependencies]\nt = { path = \"../t\" }\n",
+    );
+    write_file(
+        "u_impl/src/lib.fe",
+        "pub struct Sup {}\n\
+         unsafe impl t::PodE for Sup {}\n\
+         unsafe impl t::HasOut for Sup {\n\
+             type Out = u256\n\
+         }\n",
+    );
+    write_file(
+        "mid/fe.toml",
+        "[ingot]\nname = \"mid\"\nversion = \"0.1.0\"\n[dependencies]\nt = { path = \"../t\" }\nu_impl = { path = \"../u_impl\" }\n",
+    );
+    write_file(
+        "mid/src/lib.fe",
+        "pub type BadAlias = t::CheckedAlias<u_impl::Sup>\n\
+         pub fn with_default<T = BadAlias>(_ x: T) -> u256 { 1 }\n\
+         pub fn use_dep_alias() -> u256 {\n\
+             let x: t::CheckedAlias<u_impl::Sup> = 7\n\
+             x\n\
+         }\n",
+    );
+
+    let deps = "[dependencies]\nt = { path = \"../t\" }\nu_impl = { path = \"../u_impl\" }\nmid = { path = \"../mid\" }\n";
+    for (dir, src) in [
+        (
+            "app_dep_alias",
+            "#[test]\nfn t() {\n    let x: t::CheckedAlias<u_impl::Sup> = 7\n    assert!(x == 7)\n}\n",
+        ),
+        (
+            "app_root_alias",
+            "type LocalChecked<T: t::PodE> = u256\n\
+             #[test]\nfn t() {\n    let x: LocalChecked<u_impl::Sup> = 7\n    assert!(x == 7)\n}\n",
+        ),
+        (
+            "app_chained_alias",
+            "type Chain = t::CheckedAlias<u_impl::Sup>\n\
+             #[test]\nfn t() {\n    let x: Chain = 7\n    assert!(x == 7)\n}\n",
+        ),
+        (
+            "app_qual_proj",
+            "#[test]\nfn t() {\n    let x: <u_impl::Sup as t::HasOut>::Out = 7\n    assert!(x == 7)\n}\n",
+        ),
+        (
+            "app_unqual_proj",
+            "use t::HasOut\n\
+             #[test]\nfn t() {\n    let x: u_impl::Sup::Out = 7\n    assert!(x == 7)\n}\n",
+        ),
+        (
+            "app_alias_proj",
+            "type AliasOut = <u_impl::Sup as t::HasOut>::Out\n\
+             #[test]\nfn t() {\n    let x: AliasOut = 7\n    assert!(x == 7)\n}\n",
+        ),
+        (
+            "app_struct_field_proj",
+            "struct Holder { x: <u_impl::Sup as t::HasOut>::Out }\n\
+             #[test]\nfn t() {\n    let h = Holder { x: 7 }\n    assert!(h.x == 7)\n}\n",
+        ),
+        (
+            "app_dep_body_alias",
+            "#[test]\nfn t() {\n    assert!(mid::use_dep_alias() == 7)\n}\n",
+        ),
+    ] {
+        write_file(
+            &format!("{dir}/fe.toml"),
+            &format!("[ingot]\nname = \"{dir}\"\nversion = \"0.1.0\"\n{deps}"),
+        );
+        write_file(&format!("{dir}/src/lib.fe"), src);
+        let (output, exit_code) = run_fe_main(&["test", root.join(dir).to_str().unwrap()]);
+        assert_ne!(
+            exit_code, 0,
+            "{dir}: expected reliance trust error:\n{output}"
+        );
+        assert!(
+            output.contains("relies on an `unsafe impl` that `u_impl` wrote"),
+            "{dir}: unexpected diagnostics:\n{output}"
+        );
+    }
+
+    // Overridden generic default mentioning a constrained alias remains accepted.
+    write_file(
+        "app_override_ok/fe.toml",
+        &format!("[ingot]\nname = \"app_override_ok\"\nversion = \"0.1.0\"\n{deps}"),
+    );
+    write_file(
+        "app_override_ok/src/lib.fe",
+        "#[test]\nfn t() {\n    assert!(mid::with_default<u256>(1) == 1)\n}\n",
+    );
+    let (ok_out, ok_rc) = run_fe_main(&["test", root.join("app_override_ok").to_str().unwrap()]);
+    assert_eq!(
+        ok_rc, 0,
+        "overridden generic default should remain accepted:\n{ok_out}"
+    );
+}
+
+#[test]
+fn test_cli_test_unsafe_trust_follows_the_drop_that_drop_elaboration_inserts() {
+    let fixture_dir = fe_test_runner_fixture_dir("unsafe_trust_drop");
+    let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
+    let (output, exit_code) = run_fe_main(&["test", fixture_dir]);
+    assert_ne!(exit_code, 0, "expected trust errors:\n{output}");
+    assert!(
+        !output.contains("Errors in dependency"),
+        "the errors are the checked package's:\n{output}"
+    );
+    assert_eq!(
+        output
+            .matches("call reaches unsafe code in `u`, which is not allowed to use it")
+            .count(),
+        3,
+        "one error for each dropped type:\n{output}"
+    );
+    for scope in [
+        "let d = mk_wd()",
+        "let h = Holder { w: mk_we() }",
+        "let pair = [mk_wf(), mk_wf()]",
+    ] {
+        assert!(
+            output.contains(scope),
+            "{scope}: expected the scope in the diagnostics:\n{output}"
         );
     }
 }
