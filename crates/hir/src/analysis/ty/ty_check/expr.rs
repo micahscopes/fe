@@ -28,6 +28,7 @@ use super::{
     },
     merged_borrow_provider,
     path::ResolvedPathInBody,
+    reflected_field::FieldOwner,
     single_field_newtype_ty,
     stmt::ForLoopCall,
     ty_may_be_code_region_token,
@@ -4758,6 +4759,41 @@ impl<'db> TyChecker<'db> {
                 }
             }
         };
+        let reflected = &self.body().quote_origins(self.db).fields;
+        if let Some((splice, pattern)) = reflected.references.get(&expr).copied() {
+            // A slot denotes the nearest destructuring, even when that
+            // pattern has no component of the requested ordinal.
+            if let Some(pattern) = pattern
+                && self.env.pattern_store().root(pattern).is_none()
+            {
+                return ExprProp::invalid(self.db);
+            }
+            let resolved = match &res {
+                ResolvedPathInBody::Binding(LocalBinding::Local { pat, .. }) => {
+                    reflected.bindings.get(pat).copied()
+                }
+                _ => None,
+            };
+            let Some((parent, index)) = resolved.filter(|(parent, _)| Some(*parent) == pattern)
+            else {
+                self.push_diag(BodyDiag::ReflectedFieldSplice {
+                    site: splice.site,
+                    reason: "the selected destructuring slot does not bind this component".into(),
+                });
+                return ExprProp::invalid(self.db);
+            };
+            let Some(ty) = self.env.pat_ty(parent) else {
+                return ExprProp::invalid(self.db);
+            };
+            let owner = FieldOwner {
+                ty,
+                variant: self.pattern_variant(parent).map(usize::from),
+            };
+            if !self.check_field_splice(splice, owner, Some(index)) {
+                return ExprProp::invalid(self.db);
+            }
+        }
+
         match res {
             ResolvedPathInBody::Binding(binding) => {
                 let ty = self
@@ -5229,8 +5265,7 @@ impl<'db> TyChecker<'db> {
                 if record_like.is_record(self.db) {
                     self.env
                         .register_record_init_lowering(expr, RecordInitLowering::Struct);
-                    self.check_record_init_fields(&record_like, expr);
-                    ExprProp::new(ty, true)
+                    self.check_record_init_fields(&record_like, expr, ty)
                 } else {
                     let diag =
                         BodyDiag::record_expected(self.db, span.path().into(), Some(record_like));
@@ -5275,8 +5310,7 @@ impl<'db> TyChecker<'db> {
                         expr,
                         RecordInitLowering::EnumVariant(variant),
                     );
-                    self.check_record_init_fields(&record_like, expr);
-                    ExprProp::new(ty, true)
+                    self.check_record_init_fields(&record_like, expr, ty)
                 } else {
                     let diag = BodyDiag::record_expected(self.db, span.path().into(), None);
                     self.push_diag(diag);
@@ -5303,18 +5337,33 @@ impl<'db> TyChecker<'db> {
         }
     }
 
-    fn check_record_init_fields(&mut self, record_like: &RecordLike<'db>, expr: ExprId) {
+    fn check_record_init_fields(
+        &mut self,
+        record_like: &RecordLike<'db>,
+        expr: ExprId,
+        ty: TyId<'db>,
+    ) -> ExprProp<'db> {
         let hir_db = self.db;
 
         let Partial::Present(Expr::RecordInit(_, fields)) = expr.data(hir_db, self.body()) else {
             unreachable!()
         };
         let span = expr.span(self.body()).into_record_init_expr().fields();
+        let reflected = &self.body().quote_origins(hir_db).fields.initializers;
 
         let mut rec_checker = RecordInitChecker::new(self, record_like, MemberSite::Expr(expr));
 
         for (i, field) in fields.iter().enumerate() {
-            let label = field.label_eagerly(rec_checker.tc.db, rec_checker.tc.body());
+            let label = if let Some(splice) = reflected.get(&field.expr).copied() {
+                if !rec_checker.check_splice(splice, field.label) {
+                    let invalid = TyId::invalid(hir_db, InvalidCause::Other);
+                    rec_checker.tc.check_expr(field.expr, invalid);
+                    continue;
+                }
+                field.label
+            } else {
+                field.label_eagerly(hir_db, rec_checker.tc.body())
+            };
             let field_span: DynLazySpan<'db> = span.clone().field(i).into();
 
             let expected = match rec_checker.feed_label(label, field_span.clone()) {
@@ -5332,8 +5381,14 @@ impl<'db> TyChecker<'db> {
             rec_checker.tc.check_expr(field.expr, expected);
         }
 
+        let invalid_splice = rec_checker.invalid_splice_given;
         if let Err(diag) = rec_checker.finalize(span.into(), false) {
             self.push_diag(diag);
+        }
+        if invalid_splice {
+            ExprProp::invalid(self.db)
+        } else {
+            ExprProp::new(ty, true)
         }
     }
 
@@ -5351,7 +5406,15 @@ impl<'db> TyChecker<'db> {
         self.consume_access(*lhs);
         let lhs_place_ty = typed_lhs.ty;
 
-        if lhs_place_ty.has_invalid(self.db) {
+        let reflected = self
+            .body()
+            .quote_origins(self.db)
+            .fields
+            .projections
+            .get(&expr)
+            .copied();
+        let invalid_receiver = lhs_place_ty.has_invalid(self.db);
+        if invalid_receiver && reflected.is_none() {
             return ExprProp::invalid(self.db);
         }
 
@@ -5365,6 +5428,23 @@ impl<'db> TyChecker<'db> {
         }
 
         if let Some(resolved_field) = resolve_place_field(self.db, lhs_place_ty, *field) {
+            if let Some(splice) = reflected
+                && !self.check_field_splice(
+                    splice,
+                    FieldOwner {
+                        ty: resolved_field.base_ty,
+                        variant: None,
+                    },
+                    Some(usize::from(resolved_field.index)),
+                )
+            {
+                return ExprProp::invalid(self.db);
+            }
+            // A failed argument can leave the projection's declaration known.
+            // The splice can check that declaration, but the value is invalid.
+            if invalid_receiver {
+                return ExprProp::invalid(self.db);
+            }
             let (ty_base, ty_args) = resolved_field.base_ty.decompose_ty_app(self.db);
             // An access part of a product parameter is as writable as its
             // access.
@@ -5419,6 +5499,17 @@ impl<'db> TyChecker<'db> {
                     }
                 }
             }
+        }
+
+        if invalid_receiver {
+            return ExprProp::invalid(self.db);
+        }
+        if let Some(splice) = reflected {
+            self.push_diag(BodyDiag::ReflectedFieldSplice {
+                site: splice.site,
+                reason: "the receiver has no component selected by this field".into(),
+            });
+            return ExprProp::invalid(self.db);
         }
 
         let diag = BodyDiag::AccessedFieldNotFound {

@@ -1212,10 +1212,25 @@ impl<'db> TyChecker<'db> {
         let mut field_status_by_idx = rustc_hash::FxHashMap::default();
 
         let pat_span = pat.span(self.body()).into_record_pat();
+        let reflected = &self.body().quote_origins(hir_db).fields.patterns;
         let mut rec_checker = RecordInitChecker::new(self, &record_like, MemberSite::Pat(pat));
 
         for (i, field_pat) in fields.iter().enumerate() {
-            if field_pat.pat.is_rest(hir_db, rec_checker.tc.body()) {
+            let rest = field_pat.pat.is_rest(hir_db, rec_checker.tc.body());
+            let splice = reflected.get(&field_pat.pat).copied();
+            if let Some(splice) = splice
+                && !rec_checker.check_splice(splice, field_pat.label.to_opt())
+            {
+                let failed = TyId::invalid(hir_db, InvalidCause::Other);
+                if rest {
+                    rec_checker.tc.consume_rest_pat(field_pat.pat, failed);
+                } else {
+                    rec_checker.tc.check_pat(field_pat.pat, failed);
+                }
+                invalid = true;
+                continue;
+            }
+            if rest {
                 rec_checker.tc.consume_rest_pat(
                     field_pat.pat,
                     TyId::invalid(rec_checker.tc.db, InvalidCause::Other),
@@ -1233,7 +1248,11 @@ impl<'db> TyChecker<'db> {
                 continue;
             }
 
-            let label = field_pat.label(hir_db, rec_checker.tc.body());
+            let label = if splice.is_some() {
+                field_pat.label.to_opt()
+            } else {
+                field_pat.label(hir_db, rec_checker.tc.body())
+            };
             let expected =
                 match rec_checker.feed_label(label, pat_span.clone().fields().field(i).into()) {
                     Ok(ty) => ty,

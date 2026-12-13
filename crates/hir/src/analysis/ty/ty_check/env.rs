@@ -19,6 +19,7 @@ use thin_vec::ThinVec;
 
 use super::effect_env as keyed_effect_env;
 use super::owner::BodyOwner;
+use super::reflected_field::FieldOwnerComparison;
 use super::{
     BuiltinOp, Callable, ConstIntrinsicKind, ConstRef, SemanticExprLowering, SumShapeOp, TyChecker,
     TypedBody, TypedBodyTables, ValuePathRef, callable::EffectProviderSpecialization,
@@ -1730,6 +1731,10 @@ impl<'db> TyCheckEnv<'db> {
         );
     }
 
+    pub(super) fn register_field_owner(&mut self, comparison: FieldOwnerComparison<'db>) {
+        self.deferred.push(DeferredTask::FieldOwner(comparison))
+    }
+
     pub(super) fn register_type_equality(&mut self, equality: TypeEquality<'db>) {
         self.deferred.push(DeferredTask::TypeEquality(equality))
     }
@@ -2850,6 +2855,7 @@ pub(super) enum DeferredTask<'db> {
     Effects(PendingEffects<'db>),
     Negation(PendingNegation),
     TypeEquality(TypeEquality<'db>),
+    FieldOwner(FieldOwnerComparison<'db>),
 }
 
 #[derive(Debug, Clone)]

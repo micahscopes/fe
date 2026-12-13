@@ -3094,3 +3094,275 @@ impl Label for Subject with (Provider)
     let repaired = source.replace("assert!(false", "assert!(true");
     prepare_and_check_standalone(&mut db, "provider_assertion", &repaired);
 }
+
+#[test]
+fn reflected_fields_keep_their_applied_owner() {
+    let source = r#"
+use core::derive::Derive
+use core::meta::{Code, Item, Type, field, field_binding, type_of, type_pat, variant, variant_field, variant_pat}
+
+trait Read {
+    const fn project(self, _ other: Self) -> u256
+    const fn read_other(self, _ other: Other) -> bool
+    const fn make() -> Self
+    const fn binding(self) -> u256
+    const fn destructure(self) -> u256
+    const fn products(self) -> u256
+    const fn read_cell(self, _ cell: Cell<bool>) -> bool
+}
+struct Subject { first: u256, value: u256 }
+struct Other { value: bool }
+struct Cell<T> { value: T }
+type Alias<T> = Cell<T>
+enum Sum { Left { value: u256 }, Right { value: u256 } }
+struct Provider {}
+impl Derive<trait Read> for Provider {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let other_type = type_of<Other>()
+        let projection = field(ty, 1)
+        let other_field = field(other_type, 0)
+        let initializer = field(ty, 1)
+        let pattern = type_pat(ty, 0)
+        let binding = field_binding(field(ty, 1), 0)
+        let shadow_pattern = type_pat(ty, 0)
+        let shadow_binding = field_binding(field(ty, 1), 0)
+        let label = field(ty, 1)
+        let generic_field = field(type_of<Alias<u256>>(), 0)
+        let boolean_field = field(type_of<Alias<bool>>(), 0)
+        let tuple_type = type_of<(bool, u256)>()
+        let tuple_field = field(tuple_type, 1)
+        let tuple_pattern = type_pat(tuple_type, 1)
+        let tuple_binding = field_binding(field(tuple_type, 1), 1)
+        let right = variant(type_of<Sum>(), 1)
+        let variant_label = variant_field(right, 0)
+        let variant_pattern = variant_pat(right, 2)
+        let variant_binding = field_binding(variant_field(right, 0), 2)
+        quote {
+            const fn project(self, _ other: Self) -> u256 { other.${projection} }
+            const fn read_other(self, _ other: Other) -> bool {
+                let adjusted = ref other
+                adjusted.${other_field}
+            }
+            const fn make() -> Self { Subject { first: 11, ${initializer}: 29 } }
+            const fn binding(self) -> u256 {
+                let ${pattern} = self
+                let outer = ${binding}
+                let nested = Subject { first: 37, value: 31 }
+                let inner = {
+                    let ${shadow_pattern} = nested
+                    ${shadow_binding}
+                }
+                outer + inner
+            }
+            const fn destructure(self) -> u256 {
+                let Subject { first: _, ${label}: selected } = self
+                selected
+            }
+            const fn products(self) -> u256 {
+                let cell = Cell { ${generic_field}: self.value }
+                let tuple = (true, 2 as u256)
+                let ${tuple_pattern} = tuple
+                let tagged = Sum::Right { ${variant_label}: 3 }
+                let payload = match tagged { ${variant_pattern} => ${variant_binding}, _ => 0 }
+                cell.${generic_field} + tuple.${tuple_field} + ${tuple_binding} + payload
+            }
+            const fn read_cell(self, _ cell: Cell<bool>) -> bool { cell.${boolean_field} }
+        }
+    }
+}
+impl Read for Subject with (Provider)
+
+const fn unrelated() -> u256 { 1 }
+
+const fn answer() -> bool {
+    let made = <Subject as Read>::make()
+    let other = Subject { first: 99, value: 17 }
+    made.project(other) == 17
+        && made.read_other(Other { value: true })
+        && made.binding() == 60
+        && made.destructure() == 29
+        && made.products() == 36
+        && made.read_cell(Cell { value: true })
+}
+"#;
+
+    let mut db = new_db();
+    let file = prepare_and_check_standalone(&mut db, "reflected_fields", source);
+    let url = file.url(&db).unwrap();
+    assert_eq!(eval_const(&db, file, "answer"), "true");
+
+    let faults = [
+        (
+            "let boolean_field = field(type_of<Alias<bool>>(), 0)",
+            "let boolean_field = field(type_of<Cell<!>>(), 0)",
+            "${boolean_field}",
+        ),
+        (
+            "let projection = field(ty, 1)",
+            "let projection = field(other_type, 0)",
+            "${projection}",
+        ),
+        (
+            "let initializer = field(ty, 1)",
+            "let initializer = field(other_type, 0)",
+            "${initializer}",
+        ),
+        (
+            "let binding = field_binding(field(ty, 1), 0)",
+            "let binding = field_binding(field(other_type, 0), 0)",
+            "${binding}",
+        ),
+        (
+            "let label = field(ty, 1)",
+            "let label = field(other_type, 0)",
+            "${label}",
+        ),
+        (
+            "let variant_label = variant_field(right, 0)",
+            "let variant_label = variant_field(variant(type_of<Sum>(), 0), 0)",
+            "${variant_label}",
+        ),
+        (
+            "let variant_binding = field_binding(variant_field(right, 0), 2)",
+            "let variant_binding = field_binding(variant_field(variant(type_of<Sum>(), 0), 0), 2)",
+            "${variant_binding}",
+        ),
+        (
+            "let tuple_field = field(tuple_type, 1)",
+            "let tuple_field = field(type_of<(u256, u256)>(), 1)",
+            "${tuple_field}",
+        ),
+        (
+            "let cell = Cell { ${generic_field}: self.value }",
+            "let cell: Cell<bool> = Cell { ${generic_field}: true }",
+            "${generic_field}",
+        ),
+    ];
+
+    for (original, wrong, splice) in faults {
+        for independent_error in [false, true] {
+            let mut edited = source.replace(original, wrong);
+            if independent_error {
+                edited = edited.replace(
+                    "const fn unrelated() -> u256 { 1 }",
+                    "const fn unrelated() -> u256 { false }",
+                );
+            }
+            let at = edited.find(splice).unwrap();
+            let line = edited[..at].lines().count();
+            let column = at - edited[..at].rfind('\n').unwrap();
+            let file = db.workspace().update(&mut db, url.clone(), edited);
+            assert!(prepare_file(&mut db, file).unwrap());
+            let diagnostics = collect_file_diagnostics(&db, file);
+            assert_eq!(
+                diagnostics.matches("error[").count(),
+                1 + usize::from(independent_error),
+                "{wrong}\n{diagnostics}"
+            );
+            assert_eq!(
+                diagnostics.matches("error[8-0166]").count(),
+                1,
+                "{wrong}\n{diagnostics}"
+            );
+            assert!(
+                diagnostics.contains(&format!("reflected_fields.fe:{line}:{column}")),
+                "{wrong}\n{diagnostics}"
+            );
+            assert_eq!(
+                diagnostics.matches("error[8-0000]").count(),
+                usize::from(independent_error),
+                "{wrong}\n{diagnostics}"
+            );
+        }
+    }
+
+    let shadowed = source
+        .replace(
+            "let shadow_pattern = type_pat(ty, 0)",
+            "let shadow_pattern = type_pat(other_type, 0)",
+        )
+        .replace(
+            "let nested = Subject { first: 37, value: 31 }",
+            "let nested = Other { value: true }",
+        );
+    let file = db.workspace().update(&mut db, url.clone(), shadowed);
+    assert!(prepare_file(&mut db, file).unwrap());
+    let diagnostics = collect_file_diagnostics(&db, file);
+    assert_eq!(diagnostics.matches("error[").count(), 1, "{diagnostics}");
+    assert!(
+        diagnostics.contains("the selected destructuring slot does not bind this component"),
+        "{diagnostics}"
+    );
+
+    let inferred = source
+        .replace(
+            "Cell { ${generic_field}: self.value }",
+            "Cell { ${generic_field}: false }",
+        )
+        .replace("cell.${generic_field} +", "self.value +");
+    let file = db.workspace().update(&mut db, url.clone(), inferred);
+    assert!(prepare_file(&mut db, file).unwrap());
+    let diagnostics = collect_file_diagnostics(&db, file);
+    assert_eq!(diagnostics.matches("error[").count(), 1, "{diagnostics}");
+    assert_eq!(
+        diagnostics.matches("error[8-0166]").count(),
+        1,
+        "{diagnostics}"
+    );
+
+    let edited = source.replace(
+        "const fn unrelated() -> u256 { 1 }",
+        "const fn unrelated() -> u256 { false }",
+    );
+    let file = db.workspace().update(&mut db, url.clone(), edited);
+    assert!(prepare_file(&mut db, file).unwrap());
+    let diagnostics = collect_file_diagnostics(&db, file);
+    assert_eq!(diagnostics.matches("error[").count(), 1, "{diagnostics}");
+    assert_eq!(
+        diagnostics.matches("error[8-0000]").count(),
+        1,
+        "{diagnostics}"
+    );
+
+    let file = db.workspace().update(&mut db, url, source.into());
+    assert!(prepare_file(&mut db, file).unwrap());
+    assert!(collect_file_diagnostics(&db, file).is_empty());
+    assert_eq!(eval_const(&db, file, "answer"), "true");
+
+    let rigid = r#"
+use core::derive::Derive
+use core::meta::{Code, Item, Type, field, field_type}
+
+trait Read { const fn observe(self) -> u256 }
+struct Cell<T> { value: u256, marker: T }
+struct Pair<T, U> { left: Cell<T>, right: Cell<U> }
+struct Provider {}
+impl Derive<trait Read> for Provider {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let selected = field(field_type(field(ty, 0)), 0)
+        quote { const fn observe(self) -> u256 { self.left.${selected} } }
+    }
+}
+impl<T, U> Read for Pair<T, U> with (Provider)
+
+const fn answer() -> u256 {
+    let left = Cell { value: 13, marker: true }
+    let right = Cell { value: 27, marker: 2 as u256 }
+    Pair { left, right }.observe()
+}
+"#;
+    let mut db = new_db();
+    let file = prepare_and_check_standalone(&mut db, "rigid_field_owners", rigid);
+    assert_eq!(eval_const(&db, file, "answer"), "13");
+    let url = file.url(&db).unwrap();
+    let edited = rigid.replace("self.left.${selected}", "self.right.${selected}");
+    let file = db.workspace().update(&mut db, url, edited);
+    assert!(prepare_file(&mut db, file).unwrap());
+    let diagnostics = collect_file_diagnostics(&db, file);
+    assert_eq!(diagnostics.matches("error[").count(), 1, "{diagnostics}");
+    assert_eq!(
+        diagnostics.matches("error[8-0166]").count(),
+        1,
+        "{diagnostics}"
+    );
+}

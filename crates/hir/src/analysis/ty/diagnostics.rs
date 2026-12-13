@@ -647,6 +647,10 @@ pub enum BodyDiag<'db> {
         primary: DynLazySpan<'db>,
         reason: &'static str,
     },
+    ReflectedFieldSplice {
+        site: crate::hir_def::FieldSpliceSite,
+        reason: String,
+    },
     TypeMismatch {
         span: DynLazySpan<'db>,
         expected: TyId<'db>,
@@ -1807,6 +1811,7 @@ impl<'db> BodyDiag<'db> {
             Self::QuotedOpenNameUnbound { .. } => 140,
             Self::QuoteKindMismatch { .. } => 164,
             Self::QuoteSpliceMismatch { .. } => 165,
+            Self::ReflectedFieldSplice { .. } => 166,
         }
     }
 }

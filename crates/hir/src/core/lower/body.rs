@@ -4,8 +4,8 @@ use super::FileLowerCtxt;
 use crate::{
     hir_def::{
         BindingMarker, Body, BodyKind, BodySourceMap, Cond, CondId, Expr, ExprId, FuncParamName,
-        IdentId, NodeStore, Partial, Pat, PatId, PathId, QuoteOrigins, RecordPatField, Stmt,
-        StmtId, TopLevelMod, TrackedItemId, TrackedItemVariant,
+        IdentId, NodeStore, Partial, Pat, PatId, PathId, QuoteOrigins, RecordPatField,
+        ReflectedFields, Stmt, StmtId, TopLevelMod, TrackedItemId, TrackedItemVariant,
     },
     span::HirOrigin,
 };
@@ -153,6 +153,7 @@ pub(super) struct BodyCtxt<'ctxt, 'db> {
     pub(super) conds: NodeStore<CondId, Partial<Cond>>,
     pub(super) pats: NodeStore<PatId, Partial<Pat<'db>>>,
     pub(super) source_map: BodySourceMap,
+    pub(super) reflected_fields: ReflectedFields<'db>,
     pub(super) local_binders: Vec<LocalBinder<'db>>,
     /// How many quotations were active where this body began.
     base_frames: usize,
@@ -171,6 +172,7 @@ pub(super) struct LocalBinder<'db> {
     /// it names no constant or unit variant, which type checking decides by
     /// resolution, as for any pattern.
     pub(super) bare_pat: Option<PatId>,
+    reflected_slot: Option<(usize, PatId)>,
 }
 
 impl<'db> LocalBinder<'db> {
@@ -178,6 +180,7 @@ impl<'db> LocalBinder<'db> {
         Self {
             ident,
             bare_pat: None,
+            reflected_slot: None,
         }
     }
 }
@@ -208,6 +211,23 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
         self.record_binder(LocalBinder::certain(local_ident), display_ident);
     }
 
+    pub(super) fn record_reflected_slot(&mut self, slot: usize, pat: PatId) {
+        let ident = IdentId::new(self.f_ctxt.db(), format!("\0field-slot{slot}"));
+        self.local_binders.push(LocalBinder {
+            ident,
+            bare_pat: None,
+            reflected_slot: Some((slot, pat)),
+        });
+    }
+
+    pub(super) fn reflected_slot(&self, slot: usize) -> Option<PatId> {
+        self.local_binders
+            .iter()
+            .rev()
+            .filter_map(|binder| binder.reflected_slot)
+            .find_map(|(open_slot, pat)| (slot == open_slot).then_some(pat))
+    }
+
     /// Records the bare pattern name `pat`, which may name a constant or unit
     /// variant instead of binding.
     pub(super) fn record_bare_pat_binder(
@@ -220,6 +240,7 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
             LocalBinder {
                 ident: local_ident,
                 bare_pat: Some(pat),
+                reflected_slot: None,
             },
             display_ident,
         );
@@ -512,6 +533,7 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
             frames: self.f_ctxt.quote_chain(),
             spliced: std::mem::take(&mut self.spliced),
             spliced_pats: std::mem::take(&mut self.spliced_pats),
+            fields: std::mem::take(&mut self.reflected_fields),
         }
     }
 
@@ -526,6 +548,7 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
             conds: NodeStore::new(),
             pats: NodeStore::new(),
             source_map: BodySourceMap::default(),
+            reflected_fields: ReflectedFields::default(),
             local_binders: Vec::new(),
             base_frames,
             spliced: Vec::new(),

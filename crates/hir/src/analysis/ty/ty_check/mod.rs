@@ -18,6 +18,7 @@ mod owner;
 mod pat;
 mod path;
 mod projection;
+mod reflected_field;
 pub(crate) use projection::constructed_variant;
 mod stmt;
 
@@ -3407,11 +3408,13 @@ impl<'db> TyChecker<'db> {
         // Check retained equalities after those constraints have settled.
         self.final_pass = true;
         let mut equalities = Vec::new();
+        let mut reflected_owners = Vec::new();
         for task in self.env.take_deferred_tasks() {
             match task {
                 env::DeferredTask::TypeEquality(equality) => {
                     equalities.push(equality);
                 }
+                env::DeferredTask::FieldOwner(comparison) => reflected_owners.push(comparison),
                 env::DeferredTask::Obligation(obligation) => {
                     let _ = self.process_trait_obligation(obligation, true);
                 }
@@ -3479,6 +3482,9 @@ impl<'db> TyChecker<'db> {
         for equality in equalities {
             self.process_type_equality(equality);
         }
+        for comparison in reflected_owners {
+            self.resolve_field_owner(comparison);
+        }
     }
 
     /// Resolves deferred tasks until none progresses. A method call resolves
@@ -3514,6 +3520,9 @@ impl<'db> TyChecker<'db> {
                 match task {
                     env::DeferredTask::TypeEquality(equality) => {
                         progressed |= self.process_type_equality(equality);
+                    }
+                    env::DeferredTask::FieldOwner(comparison) => {
+                        progressed |= self.resolve_field_owner(comparison);
                     }
                     env::DeferredTask::Obligation(obligation) => {
                         match self.process_trait_obligation(obligation, false) {

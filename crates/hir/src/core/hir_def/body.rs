@@ -3,7 +3,7 @@
 // that may take many arguments depending on the number of fields in the struct.
 #![allow(clippy::too_many_arguments)]
 
-use std::hash::Hash;
+use std::{collections::BTreeMap, hash::Hash};
 
 use cranelift_entity::{EntityRef, PrimaryMap, SecondaryMap};
 use parser::ast::{self, prelude::*};
@@ -12,7 +12,7 @@ use salsa::SalsaValue;
 
 use super::{
     Cond, CondId, Expr, ExprId, Func, ItemKind, Partial, Pat, PatId, Stmt, StmtId, TopLevelMod,
-    TrackedItemId,
+    TrackedItemId, TypeId,
     scope_graph::{ScopeGraph, ScopeId},
 };
 use crate::{
@@ -66,6 +66,32 @@ pub struct QuoteOrigins<'db> {
     pub frames: Vec<TopLevelMod<'db>>,
     pub spliced: Vec<(ExprId, Vec<TopLevelMod<'db>>)>,
     pub spliced_pats: Vec<(PatId, Vec<TopLevelMod<'db>>)>,
+    pub(crate) fields: ReflectedFields<'db>,
+}
+
+/// Typed uses that came from field splices, rather than written field names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct ReflectedFields<'db> {
+    pub projections: BTreeMap<ExprId, FieldSplice<'db>>,
+    pub initializers: BTreeMap<ExprId, FieldSplice<'db>>,
+    pub patterns: BTreeMap<PatId, FieldSplice<'db>>,
+    pub references: BTreeMap<ExprId, (FieldSplice<'db>, Option<PatId>)>,
+    /// A generated binding's destructuring pattern and component ordinal.
+    pub bindings: BTreeMap<PatId, (PatId, usize)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct FieldSplice<'db> {
+    pub owner: TypeId<'db>,
+    pub variant: Option<usize>,
+    pub index: usize,
+    pub site: FieldSpliceSite,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub struct FieldSpliceSite {
+    pub file: common::file::File,
+    pub range: parser::TextRange,
 }
 
 impl<'db> QuoteOrigins<'db> {

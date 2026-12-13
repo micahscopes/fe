@@ -157,7 +157,7 @@ impl<'db> Pat<'db> {
                     let pats = (0..elems.len())
                         .map(|index| Self::push_field_binding_pat(ctxt, *slot, index, origin_ast))
                         .collect();
-                    ctxt.push_pat(Pat::Tuple(pats), HirOrigin::raw(origin_ast))
+                    Self::push_reflected_pattern(ctxt, Pat::Tuple(pats), *slot, origin_ast)
                 }
                 FrozenTy::Declared {
                     kind: FrozenDeclKind::Struct,
@@ -177,9 +177,11 @@ impl<'db> Pat<'db> {
                                 Self::push_field_binding_pat(ctxt, *slot, index, origin_ast)
                             })
                             .collect();
-                        ctxt.push_pat(
+                        Self::push_reflected_pattern(
+                            ctxt,
                             Pat::PathTuple(Partial::Present(path), pats),
-                            HirOrigin::raw(origin_ast),
+                            *slot,
+                            origin_ast,
                         )
                     } else {
                         let labels = record.field_labels(db, None).unwrap_or_default();
@@ -192,9 +194,11 @@ impl<'db> Pat<'db> {
                                 RecordPatField { label, pat }
                             })
                             .collect();
-                        ctxt.push_pat(
+                        Self::push_reflected_pattern(
+                            ctxt,
                             Pat::Record(Partial::Present(path), fields),
-                            HirOrigin::raw(origin_ast),
+                            *slot,
+                            origin_ast,
                         )
                     }
                 }
@@ -225,9 +229,11 @@ impl<'db> Pat<'db> {
                     Some(enum_path),
                 );
                 match record.variant(variant.variant_index).map(|v| v.kind()) {
-                    Some(ast::VariantKind::Unit) => ctxt.push_pat(
+                    Some(ast::VariantKind::Unit) => Self::push_reflected_pattern(
+                        ctxt,
                         Pat::Path(Partial::Present(variant_path), BindingMarker::Plain),
-                        HirOrigin::raw(origin_ast),
+                        *slot,
+                        origin_ast,
                     ),
                     Some(ast::VariantKind::Tuple(tuple)) => {
                         let count = tuple.into_iter().count();
@@ -236,9 +242,11 @@ impl<'db> Pat<'db> {
                                 Self::push_field_binding_pat(ctxt, *slot, index, origin_ast)
                             })
                             .collect();
-                        ctxt.push_pat(
+                        Self::push_reflected_pattern(
+                            ctxt,
                             Pat::PathTuple(Partial::Present(variant_path), pats),
-                            HirOrigin::raw(origin_ast),
+                            *slot,
+                            origin_ast,
                         )
                     }
                     Some(ast::VariantKind::Record(_)) => {
@@ -254,9 +262,11 @@ impl<'db> Pat<'db> {
                                 RecordPatField { label, pat }
                             })
                             .collect();
-                        ctxt.push_pat(
+                        Self::push_reflected_pattern(
+                            ctxt,
                             Pat::Record(Partial::Present(variant_path), fields),
-                            HirOrigin::raw(origin_ast),
+                            *slot,
+                            origin_ast,
                         )
                     }
                     None => {
@@ -360,6 +370,28 @@ impl<'db> Pat<'db> {
                 ctxt.push_missing_pat()
             }
         }
+    }
+
+    fn push_reflected_pattern(
+        ctxt: &mut BodyCtxt<'_, 'db>,
+        pattern: Self,
+        slot: usize,
+        origin_ast: &ast::Pat,
+    ) -> PatId {
+        let fields: Vec<_> = match &pattern {
+            Pat::Tuple(fields) | Pat::PathTuple(_, fields) => fields.clone(),
+            Pat::Record(_, fields) => fields.iter().map(|field| field.pat).collect(),
+            Pat::Path(..) => Vec::new(),
+            _ => unreachable!("reflected destructuring has a constructor pattern"),
+        };
+        let parent = ctxt.push_pat(pattern, HirOrigin::raw(origin_ast));
+        ctxt.record_reflected_slot(slot, parent);
+        for (index, field) in fields.into_iter().enumerate() {
+            ctxt.reflected_fields
+                .bindings
+                .insert(field, (parent, index));
+        }
+        parent
     }
 
     fn push_field_binding_pat(
@@ -470,17 +502,12 @@ impl<'db> Pat<'db> {
                         fields
                             .into_iter()
                             .map(|f| {
-                                let label = if let Some(hole) = f.label_hole() {
-                                    ctxt.f_ctxt
-                                        .lower_field_hole_ident(hole.syntax().text_range())
-                                } else {
-                                    IdentId::lower_token_partial(ctxt.f_ctxt, f.label())
-                                };
+                                let range = f.label_hole().map(|hole| hole.syntax().text_range());
                                 let pat = match f.expr() {
                                     Some(e) => Self::lower_expr_as_pat(ctxt, e, origin_ast),
                                     None => ctxt.push_missing_pat(),
                                 };
-                                RecordPatField { label, pat }
+                                RecordPatField::lower_label(ctxt, range, f.label(), pat)
                             })
                             .collect()
                     })
@@ -522,16 +549,33 @@ impl<'db> Pat<'db> {
 
 impl<'db> RecordPatField<'db> {
     fn lower_ast(ctxt: &mut BodyCtxt<'_, 'db>, ast: &ast::RecordPatField) -> RecordPatField<'db> {
-        let label = if let Some(hole) = ast.syntax().children().find_map(ast::QuoteHole::cast) {
-            ctxt.f_ctxt
-                .lower_field_hole_ident(hole.syntax().text_range())
-        } else {
-            IdentId::lower_token_partial(ctxt.f_ctxt, ast.name())
-        };
+        let range = ast
+            .syntax()
+            .children()
+            .find_map(ast::QuoteHole::cast)
+            .map(|hole| hole.syntax().text_range());
         let pat = ast
             .pat()
             .map(|pat| Pat::lower_ast(ctxt, pat))
             .unwrap_or_else(|| ctxt.push_missing_pat());
-        RecordPatField { label, pat }
+        Self::lower_label(ctxt, range, ast.name(), pat)
+    }
+
+    fn lower_label(
+        ctxt: &mut BodyCtxt<'_, 'db>,
+        range: Option<parser::TextRange>,
+        name: Option<parser::SyntaxToken>,
+        pat: PatId,
+    ) -> Self {
+        let label = if let Some(range) = range {
+            let (label, splice) = ctxt.f_ctxt.lower_record_field_label(range);
+            if let Some(splice) = splice {
+                ctxt.reflected_fields.patterns.insert(pat, splice);
+            }
+            label
+        } else {
+            IdentId::lower_token_partial(ctxt.f_ctxt, name)
+        };
+        Self { label, pat }
     }
 }

@@ -1,12 +1,14 @@
 use std::collections::hash_map::Entry;
 
 use crate::{
-    hir_def::{FieldParent, IdentId, VariantKind as HirVariantKind, scope_graph::ScopeId},
+    hir_def::{
+        FieldParent, FieldSplice, IdentId, VariantKind as HirVariantKind, scope_graph::ScopeId,
+    },
     span::DynLazySpan,
 };
 use rustc_hash::FxHashMap;
 
-use super::{TyChecker, env::LocalBinding, expr::MemberSite};
+use super::{TyChecker, env::LocalBinding, expr::MemberSite, reflected_field::FieldOwner};
 use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{PathRes, ResolvedVariant, diagnostics::PathResDiag},
@@ -45,6 +47,7 @@ pub(super) struct RecordInitChecker<'tc, 'db, 'a> {
     data: &'a RecordLike<'db>,
     already_given: FxHashMap<IdentId<'db>, DynLazySpan<'db>>,
     invalid_field_given: bool,
+    pub(super) invalid_splice_given: bool,
     /// The expression or pattern that initializes or destructures the record.
     site: MemberSite,
 }
@@ -66,8 +69,23 @@ impl<'tc, 'db, 'a> RecordInitChecker<'tc, 'db, 'a> {
             data,
             already_given: FxHashMap::default(),
             invalid_field_given: false,
+            invalid_splice_given: false,
             site,
         }
+    }
+
+    pub(super) fn check_splice(
+        &mut self,
+        splice: FieldSplice<'db>,
+        label: Option<IdentId<'db>>,
+    ) -> bool {
+        let index = label.and_then(|name| self.data.record_field_idx(self.tc.db, name));
+        let valid = self
+            .tc
+            .check_field_splice(splice, self.data.field_owner(), index);
+        self.invalid_splice_given |= !valid;
+        self.invalid_field_given |= !valid;
+        valid
     }
 
     /// Feed a label to the checker.
@@ -164,6 +182,19 @@ pub enum RecordLike<'db> {
 }
 
 impl<'db> RecordLike<'db> {
+    pub(super) fn field_owner(&self) -> FieldOwner<'db> {
+        match self {
+            Self::Type(ty) => FieldOwner {
+                ty: *ty,
+                variant: None,
+            },
+            Self::EnumVariant(variant) => FieldOwner {
+                ty: variant.ty,
+                variant: Some(usize::from(variant.variant.idx)),
+            },
+        }
+    }
+
     pub fn is_record(&self, db: &'db dyn HirAnalysisDb) -> bool {
         match self {
             RecordLike::Type(ty) => ty

@@ -248,10 +248,16 @@ impl<'db> Expr<'db> {
 
             ast::ExprKind::Field(field) => {
                 let receiver = Self::push_to_body_opt(ctxt, field.receiver());
-                let field = if let Some(hole) = field.field_hole() {
-                    ctxt.f_ctxt
-                        .lower_field_hole_index(hole.syntax().text_range())
-                } else if let Some(name) = field.field_name() {
+                if let Some(hole) = field.field_hole() {
+                    let range = hole.syntax().text_range();
+                    let index = ctxt.f_ctxt.lower_field_hole_index(range);
+                    let expr = ctxt.push_expr(Self::Field(receiver, index), HirOrigin::raw(&ast));
+                    if let Some(splice) = ctxt.f_ctxt.field_splice(range) {
+                        ctxt.reflected_fields.projections.insert(expr, splice);
+                    }
+                    return expr;
+                }
+                let field = if let Some(name) = field.field_name() {
                     Some(FieldIndex::Ident(IdentId::lower_token(ctxt.f_ctxt, name))).into()
                 } else if let Some(num) = field.field_index() {
                     Some(FieldIndex::Index(IntegerId::lower_ast(ctxt.f_ctxt, num))).into()
@@ -515,10 +521,18 @@ impl<'db> Expr<'db> {
         match code {
             FrozenCode::FieldBinding { field, slot } => {
                 let ident = super::field_binding_ident(db, *slot, field.index);
-                ctxt.push_expr(
+                let expr = ctxt.push_expr(
                     Self::Path(Partial::Present(PathId::from_ident(db, ident))),
                     HirOrigin::raw(origin_ast),
-                )
+                );
+                let splice = ctxt
+                    .f_ctxt
+                    .thaw_field_splice(field, origin_ast.syntax().text_range());
+                let pattern = ctxt.reflected_slot(*slot);
+                ctxt.reflected_fields
+                    .references
+                    .insert(expr, (splice, pattern));
+                expr
             }
             FrozenCode::ConstructType { ty, inits } => match ty {
                 FrozenTy::Tuple(elems) => {
@@ -1165,15 +1179,19 @@ impl<'db> CallArg<'db> {
 
 impl<'db> Field<'db> {
     fn lower_ast(ctxt: &mut BodyCtxt<'_, 'db>, ast: ast::RecordField) -> Self {
+        let expr = Expr::push_to_body_opt(ctxt, ast.expr());
         let label = if let Some(hole) = ast.label_hole() {
-            ctxt.f_ctxt
-                .lower_field_hole_ident(hole.syntax().text_range())
-                .to_opt()
+            let (label, splice) = ctxt
+                .f_ctxt
+                .lower_record_field_label(hole.syntax().text_range());
+            if let Some(splice) = splice {
+                ctxt.reflected_fields.initializers.insert(expr, splice);
+            }
+            label.to_opt()
         } else {
             ast.label()
                 .map(|label| IdentId::lower_token(ctxt.f_ctxt, label))
         };
-        let expr = Expr::push_to_body_opt(ctxt, ast.expr());
         Self { label, expr }
     }
 }

@@ -946,11 +946,57 @@ impl<'db> FileLowerCtxt<'db> {
         ))
     }
 
+    pub(super) fn field_splice(
+        &mut self,
+        range: parser::TextRange,
+    ) -> Option<crate::hir_def::FieldSplice<'db>> {
+        let common::generation::FrozenHoleValue::Field(field) = self.current_hole(range)? else {
+            return None;
+        };
+        Some(self.thaw_field_splice(&field, range))
+    }
+
+    pub(super) fn thaw_field_splice(
+        &mut self,
+        field: &common::generation::FrozenFieldRef,
+        range: parser::TextRange,
+    ) -> crate::hir_def::FieldSplice<'db> {
+        use crate::hir_def::{FieldSplice, FieldSpliceSite, TypeId};
+        use common::generation::{FrozenDeclKind, FrozenFieldOwner, FrozenTy};
+
+        let (owner, variant) = match &field.owner {
+            FrozenFieldOwner::Struct { decl, args } => (
+                FrozenTy::Declared {
+                    kind: FrozenDeclKind::Struct,
+                    decl: decl.clone(),
+                    args: args.clone(),
+                },
+                None,
+            ),
+            FrozenFieldOwner::Variant(variant) => (
+                FrozenTy::Declared {
+                    kind: FrozenDeclKind::Enum,
+                    decl: variant.decl.clone(),
+                    args: variant.args.clone(),
+                },
+                Some(variant.variant_index),
+            ),
+            FrozenFieldOwner::Tuple(elems) => (FrozenTy::Tuple(elems.clone()), None),
+        };
+        let file = self.syntax_top_mod().file(self.db());
+        FieldSplice {
+            owner: TypeId::thaw(self, &owner),
+            variant,
+            index: field.index,
+            site: FieldSpliceSite { file, range },
+        }
+    }
+
     pub(super) fn lower_field_hole_ident(
         &mut self,
         range: parser::TextRange,
     ) -> Partial<IdentId<'db>> {
-        use common::generation::{FrozenFieldOwner, FrozenHoleValue};
+        use common::generation::FrozenHoleValue;
         let Some(FrozenHoleValue::Field(field_ref)) = self.current_hole(range) else {
             self.record_generation_error(
                 range,
@@ -958,8 +1004,44 @@ impl<'db> FileLowerCtxt<'db> {
             );
             return Partial::Absent;
         };
+        let label = self.reflected_field_label(&field_ref);
+        match label {
+            Some(label) => label,
+            None => {
+                self.record_generation_error(range, "invalid field splice in record field label");
+                Partial::Absent
+            }
+        }
+    }
+
+    pub(super) fn lower_record_field_label(
+        &mut self,
+        range: parser::TextRange,
+    ) -> (
+        Partial<IdentId<'db>>,
+        Option<crate::hir_def::FieldSplice<'db>>,
+    ) {
+        let Some(common::generation::FrozenHoleValue::Field(field)) = self.current_hole(range)
+        else {
+            self.record_generation_error(
+                range,
+                "record field label hole requires a core::meta::Field splice",
+            );
+            return (Partial::Absent, None);
+        };
+        let label = self
+            .reflected_field_label(&field)
+            .unwrap_or(Partial::Absent);
+        (label, Some(self.thaw_field_splice(&field, range)))
+    }
+
+    fn reflected_field_label(
+        &mut self,
+        field_ref: &common::generation::FrozenFieldRef,
+    ) -> Option<Partial<IdentId<'db>>> {
+        use common::generation::FrozenFieldOwner;
         let db = self.db();
-        let label = match &field_ref.owner {
+        match &field_ref.owner {
             FrozenFieldOwner::Struct { decl, .. } => {
                 let record = self.authored_record_at(&decl.file, decl.range);
                 record
@@ -973,13 +1055,6 @@ impl<'db> FileLowerCtxt<'db> {
                     .and_then(|labels| labels.get(field_ref.index).copied())
             }
             FrozenFieldOwner::Tuple(_) => None,
-        };
-        match label {
-            Some(label) => label,
-            None => {
-                self.record_generation_error(range, "invalid field splice in record field label");
-                Partial::Absent
-            }
         }
     }
 

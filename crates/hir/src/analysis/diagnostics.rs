@@ -3233,6 +3233,13 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 primary.resolve(db),
                 error_code,
             ),
+            Self::ReflectedFieldSplice { site, reason } => primary_diag(
+                Severity::Error,
+                "reflected field does not match its use",
+                reason.clone(),
+                Some(Span::new(site.file, site.range, SpanKind::Original)),
+                error_code,
+            ),
             Self::QuoteSpliceMismatch { primary, reason } => primary_diag(
                 Severity::Error,
                 *reason,
