@@ -489,6 +489,7 @@ mod tests {
     use super::{Backend, WorkerError, normalize_file_uri};
     use async_lsp::MainLoop;
     use async_lsp::router::Router;
+    use common::{InputDb, generation::plans_for, ingot::Stage};
     use url::Url;
 
     #[test]
@@ -513,6 +514,115 @@ mod tests {
     fn test_backend() -> Backend {
         let (_main_loop, client_socket) = MainLoop::new_server(|_client| Router::<()>::new(()));
         Backend::new(client_socket, None, None, None)
+    }
+
+    fn write_shared_derive_workspace() -> (tempfile::TempDir, Url) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("fe.toml"),
+            "[workspace]\nmembers = [\"application_a\", \"application_b\"]\n",
+        )
+        .unwrap();
+        let leaf = r#"unsafe const fn raw() -> u256 { 7 }
+pub const fn through() -> u256 { unsafe { raw() } }
+pub const VALUE: u256 = through()
+"#;
+        let shared = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+pub trait Tag { const fn tag() -> u256 }
+pub struct Subject {}
+struct Provider {}
+
+impl Derive<trait Tag> for Provider {
+    const fn derive(_ subject: Type) -> Code<Item> {
+        if leaf::VALUE == 7 {
+            quote { const fn tag() -> u256 { 7 } }
+        } else {
+            quote { const fn tag() -> u256 { 9 } }
+        }
+    }
+}
+
+impl Tag for Subject with (Provider)
+"#;
+        let app = "use shared::{Subject, Tag}\npub const fn answer() -> u256 { <Subject as Tag>::tag() }\n";
+        for (name, dependency, source) in [
+            ("leaf", "", leaf),
+            (
+                "shared",
+                "leaf = { path = \"../leaf\", allow_unsafe = true }",
+                shared,
+            ),
+            (
+                "application_a",
+                "shared = { path = \"../shared\", allow_unsafe = true }",
+                app,
+            ),
+            ("application_b", "shared = { path = \"../shared\" }", app),
+        ] {
+            let package = root.join(name);
+            std::fs::create_dir_all(package.join("src")).unwrap();
+            std::fs::write(
+                package.join("fe.toml"),
+                format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\n{dependency}\n"),
+            )
+            .unwrap();
+            std::fs::write(package.join("src/lib.fe"), source).unwrap();
+        }
+        (temp, Url::from_directory_path(root).unwrap())
+    }
+
+    #[test]
+    fn editing_one_workspace_application_keeps_other_active_derive_denials() {
+        let (_temp, workspace) = write_shared_derive_workspace();
+        let mut backend = test_backend();
+        backend.project_ingots = driver::discover_and_init(&mut backend.db, &workspace).ingot_urls;
+        let shared = workspace.join("shared/src/lib.fe").unwrap();
+        let check_denial = |backend: &Backend| {
+            let source = backend.db.workspace().get(&backend.db, &shared).unwrap();
+            let error = backend
+                .generation_error_for_url(&shared)
+                .expect("application B still denies the shared package's derive");
+            let report = error.located(&backend.db);
+            assert!(
+                report.contains("16-0015") && report.contains("application_b"),
+                "{report}"
+            );
+            assert!(plans_for(&backend.db, source, Stage::Prepared).is_none());
+        };
+        backend.prepare_workspace();
+        check_denial(&backend);
+
+        let app = workspace.join("application_a/src/lib.fe").unwrap();
+        let file = backend.db.workspace().get(&backend.db, &app).unwrap();
+        let edited = format!(
+            "{}\npub fn extra() -> u256 {{ 1 }}\n",
+            file.text(&backend.db)
+        );
+        backend
+            .db
+            .workspace()
+            .update(&mut backend.db, app.clone(), edited);
+        backend.prepare_after_change(&app, false);
+        check_denial(&backend);
+    }
+
+    #[test]
+    fn explicitly_requested_application_ignores_a_loaded_inactive_sibling() {
+        let (_temp, workspace) = write_shared_derive_workspace();
+        let a = workspace.join("application_a/").unwrap();
+        let b = workspace.join("application_b/").unwrap();
+        let shared = workspace.join("shared/src/lib.fe").unwrap();
+        let mut backend = test_backend();
+        assert!(!driver::init_ingot(&mut backend.db, &a));
+        assert!(!driver::init_ingot(&mut backend.db, &b));
+        backend.project_ingots = vec![a.clone()];
+        backend.prepare_package_roots(&[a]);
+        let source = backend.db.workspace().get(&backend.db, &shared).unwrap();
+        assert!(plans_for(&backend.db, source, Stage::Prepared).is_some());
+        assert!(backend.generation_error_for_url(&shared).is_none());
     }
 
     /// Regression test: `spawn_on_workers` must `catch_unwind` inside the
