@@ -1907,9 +1907,7 @@ impl<'db> ItemCode<'db> {
 
         for (syntax_hole, value) in syntax_holes.iter().zip(holes.iter()) {
             crate::analysis::semantic::consts::verify_sem_const_shape(db, *value)?;
-            if !all_code_hole_block {
-                hole_slot(&quote, syntax_hole, *kind)?.admits_value(value.value(db))?;
-            }
+            hole_slot(&quote, syntax_hole, *kind)?.admits_value(value.value(db))?;
             match value.value(db) {
                 SemConstValue::Scalar { .. }
                 | SemConstValue::Meta { .. }

@@ -120,6 +120,21 @@ const fn ok_type_splice(_ t: Type) -> Code<Item> {
     }
 }
 
+const fn bad_item_splices(_ first: Code<Expr>, _ second: Code<Expr>) -> Code<Item> {
+    quote {
+        ${first}
+        ${second}
+    }
+}
+
+const fn ok_item_splice(_ item: Code<Item>) -> Code<Item> {
+    quote { ${item} }
+}
+
+const fn ok_body_splice(_ expr: Code<Expr>) -> Code<Item> {
+    quote { fn value() -> u256 { ${expr} } }
+}
+
 const fn local_quote_const() -> u256 {
     let _: Code<Expr> = quote { 1 + 2 }
     7
@@ -156,6 +171,18 @@ fn runtime_calls_local_quote() -> u256 {
             .is_empty(),
         "Type splice in type slot must succeed"
     );
+    let splice_diags = format_body_diags(&db, find_func(&db, module, "bad_item_splices"));
+    assert_eq!(
+        splice_diags
+            .matches("item quotation hole requires `Code<Item>` splice")
+            .count(),
+        2,
+        "{splice_diags}"
+    );
+    for name in ["ok_item_splice", "ok_body_splice"] {
+        let diags = format_body_diags(&db, find_func(&db, module, name));
+        assert!(diags.is_empty(), "{name}: {diags}");
+    }
 
     let runtime_diags = format_body_diags(&db, find_func(&db, module, "runtime_calls_local_quote"));
     assert!(

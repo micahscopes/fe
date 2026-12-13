@@ -577,10 +577,10 @@ impl<'db> TyChecker<'db> {
                         .unwrap_or(FrozenCodeKind::Expr)
                 });
                 if let Some(quote) = &quote
-                    && !quote_is_all_hole_stmts(quote)
                     && let Ok(syntax_holes) = quote_holes(quote)
                     && syntax_holes.len() == hole_tys.len()
                 {
+                    let mut incompatible_splice = false;
                     for ((syntax_hole, &hole), ty) in syntax_holes.iter().zip(holes).zip(&hole_tys)
                     {
                         let Ok(slot) = hole_slot(quote, syntax_hole, kind) else {
@@ -592,8 +592,11 @@ impl<'db> TyChecker<'db> {
                                 primary: hole.span(self.body()).into(),
                                 reason,
                             });
-                            break 'quote ExprProp::invalid(self.db);
+                            incompatible_splice = true;
                         }
+                    }
+                    if incompatible_splice {
+                        break 'quote ExprProp::invalid(self.db);
                     }
                 }
                 let marker_path = match kind {
@@ -693,19 +696,6 @@ impl<'db> TyChecker<'db> {
 
         actual.ty = normalize_ty(self.db, actual.ty, self.env.scope(), self.env.assumptions());
         self.report_normalization_limit(expr, actual.ty, expected);
-        if !self.is_compile_time_body()
-            && let Some(meta) = crate::core::meta::ty_contains_meta_carrier(self.db, actual.ty)
-        {
-            self.push_diag(BodyDiag::CompileTimePhase {
-                primary: expr.span(self.body()).into(),
-                message: format!(
-                    "`{}` is compile-time-only in a runtime expression",
-                    meta.pretty_print(self.db)
-                ),
-                label: BodyDiag::RUNTIME_CONTEXT_LABEL,
-            });
-            actual = ExprProp::invalid(self.db);
-        }
         let typeable = Typeable::Expr(expr, actual.clone());
         actual.ty = self.unify_ty(typeable, actual.ty, expected);
         actual
@@ -6808,16 +6798,6 @@ impl<'db> TyChecker<'db> {
         match ptr.to_node(root.syntax()).kind() {
             ast::ExprKind::Quote(quote) => Some(quote),
             _ => None,
-        }
-    }
-
-    /// Whether the body runs at compile time, where compile-time-only values
-    /// are ordinary.
-    pub(super) fn is_compile_time_body(&self) -> bool {
-        match self.env.owner() {
-            BodyOwner::Func(function, _) => function.is_const(self.db),
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } => true,
-            _ => false,
         }
     }
 }

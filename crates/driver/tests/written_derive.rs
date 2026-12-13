@@ -1455,6 +1455,8 @@ pub fn runtime_caller() -> u256 {
     let _e: Code<Expr> = make_expr()
     hidden_quote(2)
 }
+
+pub fn runtime_return() -> Type { type_of<u256>() }
 "#;
     let mut db = new_db();
     let file = load_standalone(&mut db, "runtime_escape", source);
@@ -1468,8 +1470,8 @@ pub fn runtime_caller() -> u256 {
         "runtime_escape must fail semantically, not with a parse error:\n{diags}"
     );
     assert!(
-        diags.contains("compile-time"),
-        "runtime use of Type, Code<Expr>, and const fn with local quote must report compile-time-only errors:\n{diags}"
+        diags.matches("error[8-0137]").count() == 5,
+        "expected one phase error for each of four expressions and the return type:\n{diags}"
     );
 }
 
