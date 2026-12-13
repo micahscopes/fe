@@ -71,7 +71,7 @@ impl<'db> ArgumentFailure<'db> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, SalsaValue)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub(crate) enum ArgumentFailureOrigin {
     Application,
     Input,
@@ -1332,11 +1332,12 @@ impl<'db> TyId<'db> {
                 if expected_const_ty.has_invalid(db) {
                     Err(ArgumentFailure::Unavailable(InvalidCause::Other))
                 } else {
-                    let (evaluated_const_ty, origin) =
+                    let evaluated =
                         super::const_ty::evaluate_const_ty(db, *const_ty, Some(expected_const_ty));
+                    let evaluated_const_ty = evaluated.value;
                     let evaluated_const_ty_ty = evaluated_const_ty.ty(db);
                     if let Some(cause) = evaluated_const_ty_ty.invalid_cause(db) {
-                        Err(origin.failure(cause))
+                        Err(evaluated.origin.failure(cause))
                     } else {
                         Ok(TyId::const_ty(db, evaluated_const_ty))
                     }
