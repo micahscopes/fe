@@ -91,6 +91,13 @@ pub async fn handle_execute_command(
         .map_err(|e| ResponseError::new(ErrorCode::INVALID_PARAMS, format!("invalid URI: {e}")))?;
     let internal_uri = backend.map_client_uri_to_internal(uri.clone());
 
+    if let Some(err) = backend.generation_error_for_url(&internal_uri) {
+        return Err(ResponseError::new(
+            ErrorCode::INVALID_REQUEST,
+            err.located(&backend.db),
+        ));
+    }
+
     // Derive a relative source path for the output filename
     let source_path = uri.path().rsplit('/').next().unwrap_or("output");
     let ext = kind.extension();

@@ -123,6 +123,7 @@ async fn discover_and_load_ingots(
 
     backend.project_ingots = discovered.ingot_urls;
     sync_project_target(backend);
+    backend.prepare_workspace();
 
     Ok(())
 }
@@ -506,6 +507,8 @@ fn apply_file_change(
         .and_then(|name| name.to_str())
         .is_some_and(|name| name == "fe.toml");
 
+    let mut prepared_workspace = false;
+
     match kind {
         ChangeKind::Open(contents) => {
             debug!("file opened: {:?}", &path_str);
@@ -531,6 +534,7 @@ fn apply_file_change(
                 // If a fe.toml was created, discover and load all files in the new ingot
                 if is_fe_toml && let Some(ingot_dir) = path.parent() {
                     load_ingot_files(backend, ingot_dir)?;
+                    prepared_workspace = true;
                 }
             }
         }
@@ -554,6 +558,7 @@ fn apply_file_change(
                 // If fe.toml was modified, re-scan the ingot for any new files
                 if is_fe_toml && let Some(ingot_dir) = path.parent() {
                     load_ingot_files(backend, ingot_dir)?;
+                    prepared_workspace = true;
                 }
             }
         }
@@ -588,6 +593,7 @@ fn apply_file_change(
                 }
 
                 sync_project_target(backend);
+                backend.prepare_workspace();
 
                 emit_workspace_diagnostics(backend);
                 return Ok(());
@@ -595,7 +601,17 @@ fn apply_file_change(
         }
     }
 
+    let extra_diagnostic_urls =
+        if !prepared_workspace && let Ok(url) = url::Url::from_file_path(&path) {
+            backend.prepare_after_change(&url, is_fe_toml)
+        } else {
+            Vec::new()
+        };
+
     let _ = backend.client.emit(NeedsDiagnostics(uri));
+    for extra_uri in extra_diagnostic_urls {
+        let _ = backend.client.emit(NeedsDiagnostics(extra_uri));
+    }
 
     if backend.doc_reload_tx.is_some() {
         let _ = backend.client.emit(DocReloadRequest);
@@ -654,6 +670,7 @@ fn load_ingot_files(
         backend.project_ingots.push(ingot_url);
     }
     sync_project_target(backend);
+    backend.prepare_workspace();
 
     emit_workspace_diagnostics(backend);
 
@@ -689,7 +706,7 @@ pub async fn handle_files_need_diagnostics(
         })
         .collect();
 
-    let ingots_need_diagnostics: FxHashSet<_> = pending_clear
+    let mut ingots_need_diagnostics: Vec<_> = pending_clear
         .keys()
         .filter_map(|url| {
             backend
@@ -697,13 +714,20 @@ pub async fn handle_files_need_diagnostics(
                 .workspace()
                 .containing_ingot(&backend.db, url.clone())
         })
+        .collect::<FxHashSet<_>>()
+        .into_iter()
         .collect();
+    ingots_need_diagnostics
+        .sort_by(|left, right| left.base(&backend.db).cmp(right.base(&backend.db)));
 
     tracing::debug!(
         "[fe:timing] handle_files_need_diagnostics: {} URIs -> {} ingots",
         need_diagnostics.len(),
         ingots_need_diagnostics.len()
     );
+
+    let mut combined_diagnostics =
+        FxHashMap::<Url, Vec<async_lsp::lsp_types::Diagnostic>>::default();
 
     for ingot in ingots_need_diagnostics {
         // Test-only: trigger an induced panic to verify the catch_unwind
@@ -721,39 +745,49 @@ pub async fn handle_files_need_diagnostics(
         // (parsing, type checking, etc.) can panic on malformed intermediate
         // text during editing. Without this, a panic kills the Backend actor
         // and all subsequent LSP requests fail with SendError.
-        use crate::lsp_diagnostics::LspDiagnostics;
-        let diagnostics_map = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            backend.db.diagnostics_for_ingot(ingot)
-        })) {
-            Ok(map) => map,
-            Err(panic_info) => {
-                // Salsa uses panics for query cancellation — never swallow them.
-                if panic_info.is::<salsa::Cancelled>() {
-                    std::panic::resume_unwind(panic_info);
+        use crate::lsp_diagnostics::{LspDiagnostics, generation_error_diagnostics};
+        let diagnostics_map = if let Some(error) = backend.generation_error_for_ingot(ingot) {
+            generation_error_diagnostics(&backend.db, ingot, error)
+        } else {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                backend.db.diagnostics_for_ingot(ingot)
+            })) {
+                Ok(map) => map,
+                Err(panic_info) => {
+                    // Salsa uses panics for query cancellation: never swallow them.
+                    if panic_info.is::<salsa::Cancelled>() {
+                        std::panic::resume_unwind(panic_info);
+                    }
+                    let msg = panic_info
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| panic_info.downcast_ref::<String>().map(|s| s.as_str()))
+                        .unwrap_or("<non-string panic>");
+                    error!("diagnostics_for_ingot panicked (skipping): {msg}");
+                    continue;
                 }
-                let msg = panic_info
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| panic_info.downcast_ref::<String>().map(|s| s.as_str()))
-                    .unwrap_or("<non-string panic>");
-                error!("diagnostics_for_ingot panicked (skipping): {msg}");
-                continue;
             }
         };
 
-        for (internal_uri, diags) in diagnostics_map.iter() {
-            pending_clear.remove(internal_uri);
-            let uri = backend.map_internal_uri_to_client(internal_uri.clone());
-            let mut diagnostic = diags.clone();
-            map_related_info_uris(backend, &mut diagnostic);
-            let diagnostics_params = async_lsp::lsp_types::PublishDiagnosticsParams {
-                uri: uri.clone(),
-                diagnostics: diagnostic,
-                version: None,
-            };
-            if let Err(e) = client.publish_diagnostics(diagnostics_params) {
-                error!("Failed to publish diagnostics for {}: {:?}", uri, e);
-            }
+        for (internal_uri, diags) in diagnostics_map {
+            combined_diagnostics
+                .entry(internal_uri)
+                .or_default()
+                .extend(diags);
+        }
+    }
+
+    for (internal_uri, mut diagnostic) in combined_diagnostics {
+        pending_clear.remove(&internal_uri);
+        let uri = backend.map_internal_uri_to_client(internal_uri);
+        map_related_info_uris(backend, &mut diagnostic);
+        let diagnostics_params = async_lsp::lsp_types::PublishDiagnosticsParams {
+            uri: uri.clone(),
+            diagnostics: diagnostic,
+            version: None,
+        };
+        if let Err(e) = client.publish_diagnostics(diagnostics_params) {
+            error!("Failed to publish diagnostics for {}: {:?}", uri, e);
         }
     }
 

@@ -2129,3 +2129,416 @@ async fn mock_lsp_answers_requests_about_a_document_without_a_file_name() {
         "{answer:?}"
     );
 }
+
+#[tokio::test]
+async fn standalone_generation_updates_diagnostics_and_hover_after_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let uri = Url::from_file_path(root.join("derived.fe")).unwrap();
+    let other_uri = Url::from_file_path(root.join("other.fe")).unwrap();
+
+    let valid_source = r#"use core::derive::Derive
+use core::meta::{Code, Expr, Item, Type, field, field_count}
+
+pub trait Sum {
+    fn sum(self) -> u256
+}
+
+pub struct SumDerive {}
+
+impl Derive<trait Sum> for SumDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        var expr: Code<Expr> = quote { 0 }
+        var i: usize = 0
+        while i < field_count(ty) {
+            let f = field(ty, i)
+            expr = quote { ${expr} + self.${f} }
+            i = i + 1
+        }
+        quote {
+            fn sum(self) -> u256 {
+                ${expr}
+            }
+        }
+    }
+}
+
+pub struct Pair {
+    pub a: u256,
+    pub b: u256,
+}
+
+impl Sum for Pair with (SumDerive)
+
+pub fn check(p: Pair) -> u256 {
+    p.sum()
+}
+"#;
+    let other_source = "pub fn helper(_ x: u256) -> u256 {\n    x + 1\n}\n\npub fn call_helper() -> u256 {\n    helper(1)\n}\n";
+    let broken_source = valid_source.replace(
+        "impl Sum for Pair with (SumDerive)",
+        "impl Sum for Pair with (MissingProvider)",
+    );
+    let updated_source = valid_source.replace(
+        "    pub b: u256,\n}",
+        "    pub b: u256,\n    pub c: u256,\n}",
+    );
+
+    std::fs::write(uri.to_file_path().unwrap(), valid_source).unwrap();
+    std::fs::write(other_uri.to_file_path().unwrap(), other_source).unwrap();
+
+    let mut client = MockLspClient::start().await;
+    client
+        .initialize_at(Url::from_directory_path(&root).unwrap())
+        .await;
+
+    client.clear_diagnostics();
+    client.did_open(&other_uri, other_source);
+    client.did_open(&uri, valid_source);
+
+    assert!(
+        client
+            .wait_for_diagnostics(|d| {
+                d.uri == uri
+                    && !d
+                        .diagnostics
+                        .iter()
+                        .any(|diag| diag.severity == Some(DiagnosticSeverity::ERROR))
+            })
+            .await,
+        "expected no error diagnostics on valid standalone derive, got: {:?}",
+        client.diagnostics_for_uri(&uri)
+    );
+
+    let sum_line = valid_source
+        .lines()
+        .position(|line| line.contains("p.sum()"))
+        .unwrap() as u32;
+    let sum_col = valid_source
+        .lines()
+        .nth(sum_line as usize)
+        .unwrap()
+        .find("sum")
+        .unwrap() as u32;
+    let hover = hover_at(&mut client, &uri, sum_line, sum_col).await;
+    let text = hover_text(&hover);
+    assert!(
+        text.contains("Sum::sum"),
+        "expected hover on generated method sum, got: {text}"
+    );
+
+    let other_hover = hover_at(&mut client, &other_uri, 5, 4).await;
+    assert!(
+        hover_text(&other_hover).contains("helper"),
+        "expected unrelated standalone file hover to stay valid, got: {}",
+        hover_text(&other_hover)
+    );
+
+    // Edit to a broken derive header and confirm an error diagnostic is published.
+    client.clear_diagnostics();
+    client.did_change(&uri, 2, &broken_source);
+    assert!(
+        client
+            .wait_for_diagnostics(|d| {
+                d.uri == uri
+                    && d.diagnostics
+                        .iter()
+                        .any(|diag| diag.severity == Some(DiagnosticSeverity::ERROR))
+            })
+            .await,
+        "expected error diagnostic after breaking provider, got: {:?}",
+        client.diagnostics_for_uri(&uri)
+    );
+
+    // Fix the file with an updated struct layout and verify error clears and hover works.
+    client.clear_diagnostics();
+    client.did_change(&uri, 3, &updated_source);
+    assert!(
+        client
+            .wait_for_diagnostics(|d| {
+                d.uri == uri
+                    && !d
+                        .diagnostics
+                        .iter()
+                        .any(|diag| diag.severity == Some(DiagnosticSeverity::ERROR))
+            })
+            .await,
+        "expected error diagnostics to clear after fixing derive, got: {:?}",
+        client.diagnostics_for_uri(&uri)
+    );
+
+    let updated_sum_line = updated_source
+        .lines()
+        .position(|line| line.contains("p.sum()"))
+        .unwrap() as u32;
+    let updated_hover = hover_at(&mut client, &uri, updated_sum_line, sum_col).await;
+    assert!(
+        hover_text(&updated_hover).contains("sum"),
+        "expected hover after edit recovery, got: {}",
+        hover_text(&updated_hover)
+    );
+
+    // Verify a panic during generation preparation does not kill the server actor.
+    crate::lsp_diagnostics::FORCE_PREPARATION_PANIC
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    client.clear_diagnostics();
+    client.did_change(&uri, 4, valid_source);
+    assert!(
+        client.wait_for_diagnostics(|d| d.uri == uri).await,
+        "server should stay alive after preparation panic"
+    );
+    assert!(
+        !crate::lsp_diagnostics::FORCE_PREPARATION_PANIC.load(std::sync::atomic::Ordering::SeqCst),
+        "FORCE_PREPARATION_PANIC latch was not consumed"
+    );
+
+    client.clear_diagnostics();
+    client.did_change(&uri, 5, &updated_source);
+    assert!(
+        client
+            .wait_for_diagnostics(|d| {
+                d.uri == uri
+                    && !d
+                        .diagnostics
+                        .iter()
+                        .any(|diag| diag.severity == Some(DiagnosticSeverity::ERROR))
+            })
+            .await,
+        "expected clean diagnostics after preparation panic recovery, got: {:?}",
+        client.diagnostics_for_uri(&uri)
+    );
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn package_generation_shares_one_view_for_diagnostics_hover_and_goto() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("provider/src")).unwrap();
+    std::fs::create_dir_all(root.join("app/src")).unwrap();
+    std::fs::write(
+        root.join("fe.toml"),
+        "[workspace]\nmembers = [\"provider\", \"app\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("provider/fe.toml"),
+        "[ingot]\nname = \"provider\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/fe.toml"),
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nprovider = { path = \"../provider\" }\n",
+    )
+    .unwrap();
+
+    let provider_source = r#"use core::derive::Derive
+use core::meta::{Code, Expr, Item, Type, field, field_count}
+
+pub trait Sum {
+    fn sum(self) -> u256
+}
+
+pub struct SumDerive {}
+
+impl Derive<trait Sum> for SumDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        var expr: Code<Expr> = quote { 0 }
+        var i: usize = 0
+        while i < field_count(ty) {
+            let f = field(ty, i)
+            expr = quote { ${expr} + self.${f} }
+            i = i + 1
+        }
+        quote {
+            fn sum(self) -> u256 {
+                ${expr}
+            }
+        }
+    }
+}
+"#;
+    let app_source = r#"use provider::{Sum, SumDerive}
+
+pub struct Pair {
+    pub a: u256,
+    pub b: u256,
+}
+
+impl Sum for Pair with (SumDerive)
+
+pub fn check(p: Pair) -> u256 {
+    p.sum()
+}
+"#;
+
+    let provider_uri = Url::from_file_path(root.join("provider/src/lib.fe")).unwrap();
+    let app_uri = Url::from_file_path(root.join("app/src/lib.fe")).unwrap();
+    std::fs::write(provider_uri.to_file_path().unwrap(), provider_source).unwrap();
+    std::fs::write(app_uri.to_file_path().unwrap(), app_source).unwrap();
+
+    let mut client = MockLspClient::start().await;
+    client
+        .initialize_at(Url::from_directory_path(&root).unwrap())
+        .await;
+
+    assert!(
+        client
+            .wait_for_diagnostics(|d| d.uri == app_uri && d.diagnostics.is_empty())
+            .await,
+        "expected clean diagnostics for derived package app, got: {:?}",
+        client.diagnostics_for_uri(&app_uri)
+    );
+
+    let sum_line = app_source
+        .lines()
+        .position(|line| line.contains("p.sum()"))
+        .unwrap() as u32;
+    let sum_col = app_source
+        .lines()
+        .nth(sum_line as usize)
+        .unwrap()
+        .find("sum")
+        .unwrap() as u32;
+    let hover = hover_at(&mut client, &app_uri, sum_line, sum_col).await;
+    assert!(
+        hover_text(&hover).contains("sum"),
+        "expected hover on package-derived method sum, got: {}",
+        hover_text(&hover)
+    );
+
+    let provider_ref_line = app_source
+        .lines()
+        .position(|line| line.contains("impl Sum for Pair with (SumDerive)"))
+        .unwrap() as u32;
+    let provider_ref_col = app_source
+        .lines()
+        .nth(provider_ref_line as usize)
+        .unwrap()
+        .find("SumDerive")
+        .unwrap() as u32;
+    let goto = client
+        .goto_definition(&app_uri, provider_ref_line, provider_ref_col)
+        .await
+        .expect("goto_definition failed")
+        .expect("expected definition location for SumDerive");
+    let target_uri = match goto {
+        GotoDefinitionResponse::Scalar(loc) => loc.uri,
+        GotoDefinitionResponse::Array(locs) => locs[0].uri.clone(),
+        GotoDefinitionResponse::Link(links) => links[0].target_uri.clone(),
+    };
+    assert_eq!(target_uri, provider_uri);
+
+    // Open provider before editing it so did_change updates the in-memory document.
+    client.clear_diagnostics();
+    client.did_open(&provider_uri, provider_source);
+    assert!(
+        client
+            .wait_for_diagnostics(|d| d.uri == provider_uri && d.diagnostics.is_empty())
+            .await,
+        "expected clean diagnostics after opening provider, got: {:?}",
+        client.diagnostics_for_uri(&provider_uri)
+    );
+
+    // 1. Wrong-signature edit (bool instead of u256) in the opened provider must
+    //    surface a diagnostic on either provider or app, and changing back must clear both.
+    client.clear_diagnostics();
+    let wrong_signature_provider = provider_source.replace(
+        "fn sum(self) -> u256 {\n                ${expr}\n            }",
+        "fn sum(self) -> bool {\n                true\n            }",
+    );
+    client.did_change(&provider_uri, 2, &wrong_signature_provider);
+    assert!(
+        client
+            .wait_for_diagnostics(|d| {
+                (d.uri == provider_uri || d.uri == app_uri)
+                    && d.diagnostics
+                        .iter()
+                        .any(|diag| diag.severity == Some(DiagnosticSeverity::ERROR))
+            })
+            .await,
+        "expected wrong-signature diagnostic on provider or app after editing provider, got provider={:?}, app={:?}",
+        client.diagnostics_for_uri(&provider_uri),
+        client.diagnostics_for_uri(&app_uri)
+    );
+
+    client.clear_diagnostics();
+    client.did_change(&provider_uri, 3, provider_source);
+    assert!(
+        client
+            .wait_for_diagnostics(|d| {
+                d.uri == provider_uri
+                    && !d
+                        .diagnostics
+                        .iter()
+                        .any(|diag| diag.severity == Some(DiagnosticSeverity::ERROR))
+            })
+            .await,
+        "expected provider diagnostics to clear after restoring signature, got: {:?}",
+        client.diagnostics_for_uri(&provider_uri)
+    );
+    assert!(
+        client
+            .wait_for_diagnostics(|d| {
+                d.uri == app_uri
+                    && !d
+                        .diagnostics
+                        .iter()
+                        .any(|diag| diag.severity == Some(DiagnosticSeverity::ERROR))
+            })
+            .await,
+        "expected app diagnostics to clear after restoring signature, got: {:?}",
+        client.diagnostics_for_uri(&app_uri)
+    );
+    let repaired_hover = hover_at(&mut client, &app_uri, sum_line, sum_col).await;
+    assert!(
+        hover_text(&repaired_hover).contains("sum"),
+        "expected hover after signature repair, got: {}",
+        hover_text(&repaired_hover)
+    );
+
+    // 2. Omission edit (empty<Item>()) must surface a missing-method error on app,
+    //    and restoring provider must clear app diagnostics again.
+    client.clear_diagnostics();
+    let omitted_method_provider = provider_source
+        .replace(
+            "use core::meta::{Code, Expr, Item, Type, field, field_count}",
+            "use core::meta::{Code, Item, Type, empty}",
+        )
+        .replace(
+            "        var expr: Code<Expr> = quote { 0 }\n        var i: usize = 0\n        while i < field_count(ty) {\n            let f = field(ty, i)\n            expr = quote { ${expr} + self.${f} }\n            i = i + 1\n        }\n        quote {\n            fn sum(self) -> u256 {\n                ${expr}\n            }\n        }",
+            "        empty<Item>()",
+        );
+    client.did_change(&provider_uri, 4, &omitted_method_provider);
+    assert!(
+        client
+            .wait_for_diagnostics(|d| {
+                d.uri == app_uri
+                    && d.diagnostics
+                        .iter()
+                        .any(|diag| diag.severity == Some(DiagnosticSeverity::ERROR))
+            })
+            .await,
+        "expected dependent package diagnostics after omitting derived method, got: {:?}",
+        client.diagnostics_for_uri(&app_uri)
+    );
+
+    client.clear_diagnostics();
+    client.did_change(&provider_uri, 5, provider_source);
+    assert!(
+        client
+            .wait_for_diagnostics(|d| {
+                d.uri == app_uri
+                    && !d
+                        .diagnostics
+                        .iter()
+                        .any(|diag| diag.severity == Some(DiagnosticSeverity::ERROR))
+            })
+            .await,
+        "expected app diagnostics to clear after restoring omitted method, got: {:?}",
+        client.diagnostics_for_uri(&app_uri)
+    );
+
+    client.shutdown().await;
+}

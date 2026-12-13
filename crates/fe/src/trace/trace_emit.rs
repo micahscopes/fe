@@ -149,6 +149,9 @@ fn emit_standalone_trace_bundle(
     let file = db
         .workspace()
         .update(&mut db, file_url.clone(), content.clone());
+    if let Err(err) = driver::generation::prepare_file(&mut db, file) {
+        return Err(err.located(&db));
+    }
     let top_mod = db.top_mod(file);
     ensure_target_compiles(
         &db,
@@ -224,6 +227,11 @@ fn emit_ingot_trace_bundle(
         return Err(format!(
             "{dir_path} is a workspace root; pass a member directory or member name instead"
         ));
+    }
+    if let Err(err) =
+        driver::generation::prepare_ingots_in_place(&mut db, std::slice::from_ref(&ingot_url))
+    {
+        return Err(err.located(&db));
     }
     let Some(ingot) = db.workspace().containing_ingot(&db, ingot_url.clone()) else {
         return Err(format!("no ingot found at {dir_path}"));

@@ -5,7 +5,7 @@ use std::{
 
 use common::{
     InputDb,
-    diagnostics::{CompleteDiagnostic, Severity},
+    diagnostics::{CompleteDiagnostic, DiagnosticPass, GlobalErrorCode, Severity},
     stdlib::is_embedded_builtin,
 };
 use driver::{DriverDataBase, db::DiagnosticsCollection};
@@ -284,15 +284,22 @@ impl<'db> CompilationDiagnostics<'db> {
 
 /// Splits the analysis diagnostics of a compilation of `root`'s code: an
 /// error in a dependency body the compilation reaches is the dependency's,
-/// and the rest are the root's own.
+/// and the rest are the root's own. Unsafe trust diagnostics (`16-0015`) are
+/// always `root`'s own policy errors even when the call site is inside a
+/// generated body written by a dependency provider.
 fn split_reached<'db>(
     db: &'db DriverDataBase,
     root: Ingot<'db>,
     mir: Vec<CompleteDiagnostic>,
 ) -> (Vec<CompleteDiagnostic>, DependencyIssues<'db>) {
+    let trust_code = GlobalErrorCode::new(DiagnosticPass::SemanticAccess, 15);
     let mut own = Vec::new();
     let mut reached = BTreeMap::<Url, Vec<CompleteDiagnostic>>::new();
     for diag in mir {
+        if diag.error_code == trust_code {
+            own.push(diag);
+            continue;
+        }
         match diag
             .primary_span()
             .map(|span| db.top_mod(span.file).ingot(db))

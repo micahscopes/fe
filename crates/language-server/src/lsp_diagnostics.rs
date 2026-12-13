@@ -1,8 +1,11 @@
-use async_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range, Url};
+use async_lsp::lsp_types::{
+    Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, Location, Position, Range, Url,
+};
 use camino::Utf8Path;
 use codespan_reporting::files as cs_files;
 use common::{
-    diagnostics::{CompleteDiagnostic, cmp_complete_diagnostics},
+    InputDb,
+    diagnostics::{CompleteDiagnostic, Span, SpanKind, cmp_complete_diagnostics},
     file::{File, IngotFileKind},
     ingot::IngotKind,
 };
@@ -13,7 +16,7 @@ use hir::hir_def::HirIngot;
 use hir::lower::map_file_to_mod;
 use rustc_hash::FxHashMap;
 
-use crate::util::diag_to_lsp;
+use crate::util::{diag_to_lsp, to_lsp_range_from_span};
 
 /// Test-only latch: set to `true` to force the next
 /// `handle_files_need_diagnostics` call to panic (simulating an analysis-pass
@@ -25,6 +28,12 @@ use crate::util::diag_to_lsp;
 /// directly never interact with the latch — only the mock LSP test path does.
 #[cfg(test)]
 pub(crate) static FORCE_DIAGNOSTIC_PANIC: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Test-only latch: set to `true` to force the next generation preparation call
+/// in `Backend` to panic (simulating a preparation crash).
+#[cfg(test)]
+pub(crate) static FORCE_PREPARATION_PANIC: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Wrapper type to implement codespan Files trait
@@ -192,6 +201,74 @@ impl<'a> cs_files::Files<'a> for LspDb<'a> {
 
         Ok(std::ops::Range { start, end })
     }
+}
+
+/// Build LSP diagnostics for an ingot whose generation preparation failed.
+///
+/// Clears diagnostics for every source file of `ingot` while reporting the
+/// primary generation error and any secondary related spans.
+pub(crate) fn generation_error_diagnostics(
+    db: &DriverDataBase,
+    ingot: Ingot,
+    error: &driver::generation::GenerationError,
+) -> FxHashMap<Url, Vec<Diagnostic>> {
+    let mut result = FxHashMap::<Url, Vec<Diagnostic>>::default();
+    let is_standalone = ingot.kind(db) == IngotKind::StandAlone;
+    for (url, file) in ingot.files(db).iter() {
+        if !matches!(file.kind(db), Some(IngotFileKind::Source)) {
+            continue;
+        }
+        let file_diags = result.entry(url.clone()).or_default();
+        if is_standalone {
+            file_diags.push(standalone_file_hint());
+        }
+    }
+
+    let range = db
+        .workspace()
+        .get(db, &error.file)
+        .and_then(|file| {
+            to_lsp_range_from_span(Span::new(file, error.range, SpanKind::Original), db).ok()
+        })
+        .unwrap_or_default();
+
+    let related: Vec<DiagnosticRelatedInformation> = error
+        .related
+        .iter()
+        .map(|(url, rel_range, message)| {
+            let lsp_range = db
+                .workspace()
+                .get(db, url)
+                .and_then(|file| {
+                    to_lsp_range_from_span(Span::new(file, *rel_range, SpanKind::Original), db).ok()
+                })
+                .unwrap_or_default();
+            DiagnosticRelatedInformation {
+                location: Location {
+                    uri: url.clone(),
+                    range: lsp_range,
+                },
+                message: message.clone(),
+            }
+        })
+        .collect();
+
+    result
+        .entry(error.file.clone())
+        .or_default()
+        .push(Diagnostic {
+            range,
+            severity: Some(DiagnosticSeverity::ERROR),
+            code: None,
+            source: Some("fe".to_string()),
+            message: error.cause.clone(),
+            related_information: (!related.is_empty()).then_some(related),
+            tags: None,
+            code_description: None,
+            data: None,
+        });
+
+    result
 }
 
 /// Creates a hint for standalone files (files outside of an ingot). A standalone file

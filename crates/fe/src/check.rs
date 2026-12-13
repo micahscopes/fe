@@ -38,6 +38,18 @@ fn write_report_file(report: &ReportContext, rel: &str, contents: &str) {
     let _ = std::fs::write(path, contents);
 }
 
+fn report_generation_error(
+    db: &DriverDataBase,
+    err: &driver::generation::GenerationError,
+    report: Option<&ReportContext>,
+) {
+    let message = err.located(db);
+    eprintln!("Error: {message}");
+    if let Some(report) = report {
+        write_report_file(report, "errors/diagnostics.txt", &format!("{message}\n"));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn check(
     path: &Utf8PathBuf,
@@ -269,6 +281,13 @@ fn check_ingot_url(
         return true;
     }
 
+    if let Err(err) =
+        driver::generation::prepare_ingots_in_place(db, std::slice::from_ref(ingot_url))
+    {
+        report_generation_error(db, &err, report);
+        return true;
+    }
+
     check_ingot_and_dependencies(
         db,
         ingot_url,
@@ -341,6 +360,7 @@ fn check_workspace(
     let mut checked = HashSet::new();
     let mut seen = HashSet::new();
     let mut has_errors = false;
+    let mut ready_members = Vec::new();
     for member in members {
         let member_path = dir_path.join(member.path.as_str());
         if !selected_member_paths.contains(&member_path) {
@@ -352,6 +372,40 @@ fn check_workspace(
             has_errors = true;
             continue;
         }
+        ready_members.push(member_url);
+    }
+
+    if let Err(err) = driver::generation::prepare_ingots_in_place(db, &ready_members) {
+        if ready_members.len() <= 1 {
+            report_generation_error(db, &err, report);
+            return true;
+        }
+        has_errors = true;
+        let mut reported_errors = HashSet::new();
+        for member_url in ready_members {
+            if let Err(member_err) =
+                driver::generation::prepare_ingots_in_place(db, std::slice::from_ref(&member_url))
+            {
+                let located = member_err.located(db);
+                if reported_errors.insert(located) {
+                    report_generation_error(db, &member_err, report);
+                }
+                continue;
+            }
+            let member_has_errors = check_ingot_and_dependencies(
+                db,
+                &member_url,
+                dump_mir,
+                report,
+                &mut checked,
+                &mut seen,
+            );
+            has_errors |= member_has_errors;
+        }
+        return has_errors;
+    }
+
+    for member_url in ready_members {
         let member_has_errors = check_ingot_and_dependencies(
             db,
             &member_url,
@@ -470,6 +524,10 @@ fn check_single_file(
 
     // Try to get the file and check it for errors
     if let Some(file) = db.workspace().get(db, &file_url) {
+        if let Err(err) = driver::generation::prepare_file(db, file) {
+            report_generation_error(db, &err, report);
+            return true;
+        }
         let top_mod = db.top_mod(file);
         let diagnostics = CompilationDiagnostics::for_top_mod(db, top_mod, &file_url);
         let mut has_errors = false;

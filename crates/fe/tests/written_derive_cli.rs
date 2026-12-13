@@ -1,0 +1,296 @@
+//! CLI parity tests for written derive across fmt, check, build, test, doc, lsif, and scip.
+
+use std::{fs, path::Path, process::Command};
+
+use tempfile::tempdir;
+
+fn fe_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_fe")
+}
+
+fn run_fe(args: &[&str]) -> std::process::Output {
+    Command::new(fe_bin())
+        .args(args)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap_or_else(|err| panic!("failed to spawn fe {args:?}: {err}"))
+}
+
+fn run_fe_paths(args: &[&std::ffi::OsStr]) -> std::process::Output {
+    Command::new(fe_bin())
+        .args(args)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap_or_else(|err| panic!("failed to spawn fe {args:?}: {err}"))
+}
+
+fn assert_ok(label: &str, out: &std::process::Output) {
+    assert!(
+        out.status.success(),
+        "{label} failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+fn write_package(dir: &Path, name: &str, deps: &[(&str, &str)], files: &[(&str, &str)]) {
+    fs::create_dir_all(dir.join("src")).expect("create src dir");
+    let mut toml = format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+    if !deps.is_empty() {
+        toml.push_str("\n[dependencies]\n");
+        for (dep_name, dep_path) in deps {
+            toml.push_str(&format!("{dep_name} = {{ path = \"{dep_path}\" }}\n"));
+        }
+    }
+    fs::write(dir.join("fe.toml"), toml).expect("write fe.toml");
+    for (rel, content) in files {
+        let full = dir.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        fs::write(full, content).expect("write source");
+    }
+}
+
+#[test]
+fn cli_fmt_check_test_and_error_reporting_on_standalone_derive() {
+    let temp = tempdir().expect("tempdir");
+    let ok_path = temp.path().join("standalone_derive.fe");
+    let source = r#"use core::derive::Derive
+use core::meta::{Code, Expr, Item, Type, field, field_count}
+
+pub trait Sum {
+    const fn sum(self) -> u256
+}
+
+impl Sum for u256 {
+    const fn sum(self) -> u256 {
+        self
+    }
+}
+
+pub struct SumDerive {}
+
+impl Derive<trait Sum> for SumDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        var expr: Code<Expr> = quote { 0 }
+        var i: usize = 0
+        while i < field_count(ty) {
+            let f = field(ty, i)
+            expr = quote { ${expr} + self.${f}.sum() }
+            i = i + 1
+        }
+        quote {
+            const fn sum(self) -> u256 {
+                ${expr}
+            }
+        }
+    }
+}
+
+pub struct Pair {
+    pub a: u256,
+    pub b: u256,
+}
+
+impl Sum for Pair with (SumDerive)
+
+#[test]
+fn test_derived_sum() {
+    let p = Pair { a: 19, b: 23 }
+    assert(p.sum() == 42)
+}
+"#;
+    fs::write(&ok_path, source).expect("write standalone derive");
+
+    let fmt_out = run_fe_paths(&["fmt".as_ref(), ok_path.as_os_str()]);
+    assert_ok("fe fmt standalone", &fmt_out);
+    let fmt_check = run_fe_paths(&["fmt".as_ref(), "--check".as_ref(), ok_path.as_os_str()]);
+    assert_ok("fe fmt --check standalone", &fmt_check);
+
+    let check_out = run_fe_paths(&["check".as_ref(), ok_path.as_os_str()]);
+    assert_ok("fe check standalone", &check_out);
+
+    let test_out = run_fe_paths(&["test".as_ref(), ok_path.as_os_str()]);
+    assert_ok("fe test standalone", &test_out);
+
+    // Bumper error reports a located diagnostic on CLI.
+    let bad_path = temp.path().join("requires_bumper.fe");
+    let bad_source = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type, Where, empty}
+
+pub trait Tag {
+    const fn tag() -> u256
+}
+
+pub struct Prov {}
+
+impl Derive<trait Tag> for Prov {
+    const fn requires(_ ty: Type) -> Code<Where> {
+        empty<Where>()
+    }
+
+    const fn derive(_ ty: Type) -> Code<Item> {
+        quote {
+            const fn tag() -> u256 {
+                1
+            }
+        }
+    }
+}
+
+pub struct Target {}
+
+impl Tag for Target with (Prov)
+"#;
+    fs::write(&bad_path, bad_source).expect("write bumper fixture");
+    let bad_out = run_fe_paths(&["check".as_ref(), bad_path.as_os_str()]);
+    assert!(
+        !bad_out.status.success(),
+        "requires override must fail fe check"
+    );
+    let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        bad_stderr.contains("requires") && bad_stderr.contains("where"),
+        "expected located requires/where refusal on stderr:\n{bad_stderr}"
+    );
+}
+
+#[test]
+fn cli_check_build_test_doc_lsif_and_scip_on_cross_package_derive() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+
+    write_package(
+        &root.join("provider"),
+        "provider",
+        &[],
+        &[(
+            "src/lib.fe",
+            r#"use core::derive::Derive
+use core::meta::{Code, Expr, Item, Type, field, field_count}
+
+pub trait Sum {
+    const fn sum(self) -> u256
+}
+
+impl Sum for u256 {
+    const fn sum(self) -> u256 {
+        self
+    }
+}
+
+pub struct SumDerive {}
+
+impl Derive<trait Sum> for SumDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        var expr: Code<Expr> = quote { 0 }
+        var i: usize = 0
+        while i < field_count(ty) {
+            let f = field(ty, i)
+            expr = quote { ${expr} + self.${f}.sum() }
+            i = i + 1
+        }
+        quote {
+            const fn sum(self) -> u256 {
+                ${expr}
+            }
+        }
+    }
+}
+"#,
+        )],
+    );
+
+    let app_dir = root.join("app");
+    write_package(
+        &app_dir,
+        "app",
+        &[("provider", "../provider")],
+        &[(
+            "src/lib.fe",
+            r#"use provider::{Sum, SumDerive}
+
+pub struct Pair {
+    pub a: u256,
+    pub b: u256,
+}
+
+impl Sum for Pair with (SumDerive)
+
+msg SumMsg {
+    #[selector = sol("get()")]
+    Get {} -> u256,
+}
+
+pub contract SumBox {
+    recv SumMsg {
+        Get {} -> u256 {
+            let p = Pair { a: 14, b: 28 }
+            p.sum()
+        }
+    }
+}
+
+#[test]
+fn test_cross_package_sum() {
+    let p = Pair { a: 14, b: 28 }
+    assert(p.sum() == 42)
+}
+"#,
+        )],
+    );
+
+    let app_str = app_dir.to_str().expect("utf-8 app dir");
+    let out_dir = root.join("build_out");
+    let doc_dir = root.join("doc_out");
+    let lsif_out = root.join("index.lsif");
+    let scip_out = root.join("index.scip");
+
+    assert_ok("fe check package", &run_fe(&["check", app_str]));
+    assert_ok("fe test package", &run_fe(&["test", app_str]));
+    assert_ok(
+        "fe build package",
+        &run_fe(&[
+            "build",
+            "--out-dir",
+            out_dir.to_str().expect("utf-8"),
+            app_str,
+        ]),
+    );
+    assert_ok(
+        "fe doc json package",
+        &run_fe(&[
+            "doc",
+            app_str,
+            "--output",
+            doc_dir.to_str().expect("utf-8"),
+            "json",
+        ]),
+    );
+    assert!(
+        doc_dir.join("docs.json").exists(),
+        "docs.json should be created"
+    );
+    assert_ok(
+        "fe lsif package",
+        &run_fe(&[
+            "lsif",
+            app_str,
+            "--output",
+            lsif_out.to_str().expect("utf-8"),
+        ]),
+    );
+    assert!(lsif_out.exists(), "lsif index should be created");
+    assert_ok(
+        "fe scip package",
+        &run_fe(&[
+            "scip",
+            app_str,
+            "--output",
+            scip_out.to_str().expect("utf-8"),
+        ]),
+    );
+    assert!(scip_out.exists(), "scip index should be created");
+}

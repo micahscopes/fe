@@ -246,6 +246,18 @@ fn write_report_file(report: &BuildReportContext, rel: &str, contents: &str) {
     let _ = std::fs::write(path.as_std_path(), contents);
 }
 
+fn report_generation_error(
+    db: &DriverDataBase,
+    err: &driver::generation::GenerationError,
+    report: Option<&BuildReportContext>,
+) {
+    let message = err.located(db);
+    eprintln!("Error: {message}");
+    if let Some(report) = report {
+        write_report_file(report, "errors/generation.txt", &format!("{message}\n"));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_build_manifest(
     report: &BuildReportContext,
@@ -680,6 +692,11 @@ fn build_file(
         return true;
     };
 
+    if let Err(err) = driver::generation::prepare_file(db, file) {
+        report_generation_error(db, &err, report);
+        return true;
+    }
+
     let top_mod = db.top_mod(file);
     let diagnostics = CompilationDiagnostics::for_top_mod(db, top_mod, &url);
     let mut has_errors = false;
@@ -808,6 +825,12 @@ fn build_directory(
                 eprintln!("Error: {mismatch}");
                 return true;
             }
+            if let Err(err) =
+                driver::generation::prepare_ingots_in_place(db, std::slice::from_ref(&url))
+            {
+                report_generation_error(db, &err, report);
+                return true;
+            }
             let default_out_dir = canonical.join("out");
             let out_dir = out_dir.cloned().unwrap_or(default_out_dir);
             let report_dir = report_scope_dir(
@@ -886,6 +909,22 @@ fn build_workspace(
     let out_dir = out_dir
         .cloned()
         .unwrap_or_else(|| workspace_root.join("out"));
+
+    let selected_roots: Vec<Url> = members
+        .iter()
+        .filter(|member| selected_member_paths.contains(&workspace_root.join(member.path.as_str())))
+        .map(|member| member.url.clone())
+        .collect();
+    for root in &selected_roots {
+        if let Some(mismatch) = dependency_target_mismatch(db, root) {
+            eprintln!("Error: {mismatch}");
+            return true;
+        }
+    }
+    if let Err(err) = driver::generation::prepare_ingots_in_place(db, &selected_roots) {
+        report_generation_error(db, &err, report);
+        return true;
+    }
 
     // Native and WebAssembly output is one artifact for each member, named
     // after it.

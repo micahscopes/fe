@@ -1,6 +1,8 @@
 use async_lsp::ClientSocket;
-use driver::DriverDataBase;
-use rustc_hash::FxHashSet;
+use common::{InputDb, file::IngotFileKind, ingot::IngotKind, stdlib::is_embedded_builtin};
+use driver::{DriverDataBase, generation::GenerationError};
+use hir::hir_def::HirIngot;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -55,6 +57,8 @@ pub struct Backend {
     pub(super) project_ingots: Vec<Url>,
     /// The target conflict the client was last warned about.
     pub(super) target_conflict: Option<String>,
+    /// Latest derive preparation errors, keyed by package base URL or standalone file URL.
+    pub(super) generation_errors: FxHashMap<Url, GenerationError>,
 }
 
 impl Backend {
@@ -92,6 +96,7 @@ impl Backend {
             lsp_workspace_root: None,
             project_ingots: Vec::new(),
             target_conflict: None,
+            generation_errors: FxHashMap::default(),
         }
     }
 
@@ -144,6 +149,279 @@ impl Backend {
 
     pub fn supports_definition_link(&self) -> bool {
         self.definition_link_support
+    }
+
+    pub(crate) fn preparation_root_for_ingot(&self, ingot: hir::Ingot<'_>) -> Option<Url> {
+        if ingot.kind(&self.db) == IngotKind::StandAlone {
+            ingot
+                .standalone_file(&self.db)
+                .and_then(|file| file.url(&self.db))
+        } else if !is_embedded_builtin(ingot.base(&self.db)) {
+            Some(ingot.base(&self.db).clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn preparation_root_for_url(&self, url: &Url) -> Option<Url> {
+        let ingot = self
+            .db
+            .workspace()
+            .containing_ingot(&self.db, url.clone())?;
+        self.preparation_root_for_ingot(ingot)
+    }
+
+    pub(crate) fn generation_error_for_ingot(
+        &self,
+        ingot: hir::Ingot<'_>,
+    ) -> Option<&GenerationError> {
+        self.preparation_root_for_ingot(ingot)
+            .and_then(|root| self.generation_errors.get(&root))
+    }
+
+    pub(crate) fn generation_error_for_url(&self, url: &Url) -> Option<&GenerationError> {
+        self.preparation_root_for_url(url)
+            .and_then(|root| self.generation_errors.get(&root))
+    }
+
+    fn all_package_roots(&self) -> Vec<Url> {
+        let mut seen = FxHashSet::default();
+        let mut roots = Vec::new();
+        for url in &self.project_ingots {
+            if let Some(ingot) = self.db.workspace().containing_ingot(&self.db, url.clone())
+                && ingot.kind(&self.db) != IngotKind::StandAlone
+                && !is_embedded_builtin(ingot.base(&self.db))
+            {
+                let base = ingot.base(&self.db).clone();
+                if seen.insert(base.clone()) {
+                    roots.push(base);
+                }
+            }
+        }
+        for (url, _) in self.db.workspace().all_files(&self.db) {
+            if is_embedded_builtin(&url) {
+                continue;
+            }
+            if let Some(ingot) = self.db.workspace().containing_ingot(&self.db, url)
+                && ingot.kind(&self.db) != IngotKind::StandAlone
+                && !is_embedded_builtin(ingot.base(&self.db))
+            {
+                let base = ingot.base(&self.db).clone();
+                if seen.insert(base.clone()) {
+                    roots.push(base);
+                }
+            }
+        }
+        roots.sort();
+        roots
+    }
+
+    fn ingot_depends_on(&self, candidate_root: &Url, target_root: &Url) -> bool {
+        if candidate_root == target_root {
+            return true;
+        }
+        let mut visited = FxHashSet::default();
+        let mut stack = vec![candidate_root.clone()];
+        while let Some(root) = stack.pop() {
+            if !visited.insert(root.clone()) {
+                continue;
+            }
+            let Some(ingot) = self.db.workspace().containing_ingot(&self.db, root) else {
+                continue;
+            };
+            for (_, dep) in ingot.resolved_external_ingots(&self.db).iter() {
+                let dep_base = dep.base(&self.db).clone();
+                if dep_base == *target_root {
+                    return true;
+                }
+                if !is_embedded_builtin(&dep_base) {
+                    stack.push(dep_base);
+                }
+            }
+        }
+        false
+    }
+
+    fn dependent_package_roots(&self, changed_root: &Url) -> Vec<Url> {
+        self.all_package_roots()
+            .into_iter()
+            .filter(|root| self.ingot_depends_on(root, changed_root))
+            .collect()
+    }
+
+    fn run_guarded_preparation<F>(
+        &mut self,
+        clear_urls: &[Url],
+        prepare: F,
+    ) -> Result<(), GenerationError>
+    where
+        F: FnOnce(&mut DriverDataBase) -> Result<(), GenerationError>,
+    {
+        match panic::catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if crate::lsp_diagnostics::FORCE_PREPARATION_PANIC
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                panic!("__test_induced_preparation_panic__");
+            }
+            prepare(&mut self.db)
+        })) {
+            Ok(result) => result,
+            Err(panic_info) => {
+                if panic_info.is::<salsa::Cancelled>() {
+                    panic::resume_unwind(panic_info);
+                }
+                self.db
+                    .generation_inputs()
+                    .clear_files(&mut self.db, clear_urls);
+                let msg = panic_info
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| panic_info.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("<non-string panic>");
+                tracing::error!("generation preparation panicked (skipping): {msg}");
+                Ok(())
+            }
+        }
+    }
+
+    fn package_source_urls(&self, root: &Url) -> Vec<Url> {
+        let Some(ingot) = self.db.workspace().containing_ingot(&self.db, root.clone()) else {
+            return Vec::new();
+        };
+        ingot
+            .files(&self.db)
+            .iter()
+            .filter(|(_, file)| matches!(file.kind(&self.db), Some(IngotFileKind::Source)))
+            .map(|(url, _)| url.clone())
+            .collect()
+    }
+
+    fn prepare_package_roots(&mut self, roots: &[Url]) {
+        if roots.is_empty() {
+            return;
+        }
+        let all_files: Vec<Url> = roots
+            .iter()
+            .flat_map(|root| self.package_source_urls(root))
+            .collect();
+        let batch_result = self.run_guarded_preparation(&all_files, |db| {
+            driver::generation::prepare_ingots_in_place(db, roots)
+        });
+        match batch_result {
+            Ok(()) => {
+                for root in roots {
+                    self.generation_errors.remove(root);
+                }
+            }
+            Err(err) if roots.len() == 1 => {
+                self.generation_errors.insert(roots[0].clone(), err);
+            }
+            Err(_) => {
+                for root in roots {
+                    let files = self.package_source_urls(root);
+                    let single_result = self.run_guarded_preparation(&files, |db| {
+                        driver::generation::prepare_ingots_in_place(db, std::slice::from_ref(root))
+                    });
+                    match single_result {
+                        Ok(()) => {
+                            self.generation_errors.remove(root);
+                        }
+                        Err(err) => {
+                            self.generation_errors.insert(root.clone(), err);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn prepare_standalone_file(&mut self, url: &Url) {
+        let Some(file) = self.db.workspace().get(&self.db, url) else {
+            self.db
+                .generation_inputs()
+                .clear_files(&mut self.db, std::slice::from_ref(url));
+            self.generation_errors.remove(url);
+            return;
+        };
+        let result = self.run_guarded_preparation(std::slice::from_ref(url), |db| {
+            driver::generation::prepare_file(db, file).map(|_| ())
+        });
+        match result {
+            Ok(()) => {
+                self.generation_errors.remove(url);
+            }
+            Err(err) => {
+                self.generation_errors.insert(url.clone(), err);
+            }
+        }
+    }
+
+    pub(crate) fn prepare_workspace(&mut self) {
+        self.generation_errors.clear();
+        let package_roots = self.all_package_roots();
+        self.prepare_package_roots(&package_roots);
+
+        let standalone_urls: Vec<Url> = self
+            .db
+            .workspace()
+            .all_files(&self.db)
+            .into_iter()
+            .filter_map(|(url, _)| {
+                if is_embedded_builtin(&url) || !url.path().ends_with(".fe") {
+                    return None;
+                }
+                let ingot = self
+                    .db
+                    .workspace()
+                    .containing_ingot(&self.db, url.clone())?;
+                (ingot.kind(&self.db) == IngotKind::StandAlone).then_some(url)
+            })
+            .collect();
+        for url in standalone_urls {
+            self.prepare_standalone_file(&url);
+        }
+    }
+
+    /// Re-prepare generation in place after a file change.
+    ///
+    /// Returns extra URIs in dependent packages that should also have
+    /// diagnostics recomputed.
+    pub(crate) fn prepare_after_change(&mut self, url: &Url, is_fe_toml: bool) -> Vec<Url> {
+        if is_fe_toml {
+            self.prepare_workspace();
+            return Vec::new();
+        }
+        if is_embedded_builtin(url) {
+            return Vec::new();
+        }
+        if self.db.workspace().get(&self.db, url).is_none() {
+            self.db
+                .generation_inputs()
+                .clear_files(&mut self.db, std::slice::from_ref(url));
+            self.generation_errors.remove(url);
+        }
+        let Some(ingot) = self.db.workspace().containing_ingot(&self.db, url.clone()) else {
+            return Vec::new();
+        };
+        if ingot.kind(&self.db) == IngotKind::StandAlone {
+            self.prepare_standalone_file(url);
+            return Vec::new();
+        }
+        let root = ingot.base(&self.db).clone();
+        let affected = self.dependent_package_roots(&root);
+        self.prepare_package_roots(&affected);
+
+        let mut extra_diagnostic_urls = Vec::new();
+        for dep_root in affected {
+            if dep_root == root {
+                continue;
+            }
+            if let Some(first_source) = self.package_source_urls(&dep_root).into_iter().next() {
+                extra_diagnostic_urls.push(first_source);
+            }
+        }
+        extra_diagnostic_urls
     }
 
     /// Spawn CPU-bound work on the worker pool with a cloned database (salsa snapshot).

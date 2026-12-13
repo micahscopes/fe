@@ -1352,6 +1352,12 @@ fn run_lsif(path: &Utf8PathBuf, output: Option<&Utf8PathBuf>) {
     if had_init_diagnostics {
         eprintln!("Warning: ingot had initialization diagnostics");
     }
+    if let Err(error) =
+        driver::generation::prepare_ingots_in_place(&mut db, std::slice::from_ref(&ingot_url))
+    {
+        eprintln!("Error preparing generated code: {}", error.located(&db));
+        std::process::exit(1);
+    }
 
     let result = if let Some(output_path) = output {
         let file = match std::fs::File::create(output_path.as_std_path()) {
@@ -1393,6 +1399,12 @@ fn run_scip(path: &Utf8PathBuf, output: &Utf8PathBuf) {
     let had_init_diagnostics = driver::init_ingot(&mut db, &ingot_url);
     if had_init_diagnostics {
         eprintln!("Warning: ingot had initialization diagnostics");
+    }
+    if let Err(error) =
+        driver::generation::prepare_ingots_in_place(&mut db, std::slice::from_ref(&ingot_url))
+    {
+        eprintln!("Error preparing generated code: {}", error.located(&db));
+        std::process::exit(1);
     }
 
     let result =

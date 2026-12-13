@@ -1,5 +1,5 @@
 use common::InputDb;
-use driver::DriverDataBase;
+use driver::{DriverDataBase, generation::prepare_file};
 use fmt::{Config, format_str};
 use test_utils::{fixture_shards, fixtures::Fixture};
 use url::Url;
@@ -19,6 +19,13 @@ fn check_semantic_roundtrip(db: &mut DriverDataBase, fixture: &Fixture) {
     let file_url = Url::from_file_path(fixture.path())
         .unwrap_or_else(|_| panic!("fixture path should be absolute: {}", fixture.path()));
     let file = db.workspace().touch(db, file_url, Some(formatted));
+    prepare_file(db, file).unwrap_or_else(|err| {
+        panic!(
+            "formatted output failed generation for {}: {}",
+            fixture.path(),
+            err.located(db)
+        )
+    });
     let top_mod = db.top_mod(file);
 
     let diagnostics = db.run_on_top_mod(top_mod);
