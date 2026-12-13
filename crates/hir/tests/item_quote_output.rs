@@ -60,7 +60,8 @@ fn prepare_single_db(db: &mut HirAnalysisTestDb, file: common::file::File) {
         owner,
         GenericSubst::for_body_owner(db, owner, vec![]),
         vec![value],
-    );
+    )
+    .outcome;
     let EvalOutcome::Ready(value) = outcome else {
         panic!("{outcome:?}")
     };
@@ -116,7 +117,7 @@ fn single_db_staging_checks_original_ast_and_retains_private_producer_hygiene() 
     );
     let owner = BodyOwner::Func(function, None);
     let result =
-        eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+        eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![])).outcome;
     let EvalOutcome::Ready(value) = result else {
         panic!("{result:?}")
     };
@@ -164,7 +165,7 @@ fn generated_signature_and_body_share_producer_type_identity() {
 
     let owner = BodyOwner::Func(function, None);
     let result =
-        eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+        eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![])).outcome;
     let EvalOutcome::Ready(value) = result else {
         panic!("{result:?}")
     };
@@ -211,7 +212,7 @@ fn generated_negative_signed_scalar_keeps_minimum_value() {
         .expect("generated trait method");
     let owner = BodyOwner::Func(function, None);
     let result =
-        eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+        eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![])).outcome;
     let EvalOutcome::Ready(value) = result else {
         panic!("{result:?}")
     };
@@ -253,7 +254,9 @@ const CHECK: u256 = <Target as Out>::GENERATED
         &db,
         iface_owner,
         GenericSubst::for_body_owner(&db, iface_owner, vec![]),
-    ) else {
+    )
+    .outcome
+    else {
         panic!("interface quote evaluation failed");
     };
     let SemConstValue::ItemCode {
@@ -292,7 +295,9 @@ const CHECK: u256 = <Target as Out>::GENERATED
         &db,
         body_owner,
         GenericSubst::for_body_owner(&db, body_owner, vec![]),
-    ) else {
+    )
+    .outcome
+    else {
         panic!("body quote evaluation failed");
     };
     let SemConstValue::ItemCode {
@@ -334,7 +339,8 @@ const CHECK: u256 = <Target as Out>::GENERATED
         &db,
         BodyOwner::Const(check_const),
         GenericSubst::for_body_owner(&db, BodyOwner::Const(check_const), vec![]),
-    );
+    )
+    .outcome;
     let EvalOutcome::Ready(value) = result else {
         panic!("generated const did not evaluate: {result:?}");
     };
@@ -383,6 +389,7 @@ impl Out for Pair with (Inspect)
         let owner = BodyOwner::Func(find_func(db, input_mod, name), None);
         let EvalOutcome::Ready(val) =
             eval_body_owner_const(db, owner, GenericSubst::for_body_owner(db, owner, vec![]))
+                .outcome
         else {
             panic!("quote evaluation failed for {name}");
         };

@@ -59,7 +59,8 @@ const fn make(_ subject: Type) -> Code<Item> {
         owner,
         GenericSubst::for_body_owner(&db, owner, vec![]),
         vec![argument],
-    );
+    )
+    .outcome;
     let EvalOutcome::Ready(value) = outcome else {
         panic!("{outcome:?}");
     };
@@ -242,7 +243,8 @@ const fn build_variant_match() -> Code<Expr> {
     for name in ["build_point", "build_variant_match"] {
         let owner = BodyOwner::Func(find_func(&db, module, name), None);
         let outcome =
-            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]))
+                .outcome;
         let EvalOutcome::Ready(value) = outcome else {
             panic!("{name}: {outcome:?}");
         };
@@ -281,7 +283,8 @@ fn larger_quotes_and_expanding_quotes_use_single_ctfe_step_budget() {
         db.assert_no_diags(module);
         let owner = BodyOwner::Func(find_func(&db, module, "make"), None);
         let outcome =
-            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]))
+                .outcome;
         let EvalOutcome::Ready(value) = outcome else {
             panic!("{outcome:?}");
         };
@@ -314,7 +317,7 @@ const fn explode() -> Code<Item> {
     db.assert_no_diags(module);
     let owner = BodyOwner::Func(find_func(&db, module, "explode"), None);
     let outcome =
-        eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+        eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![])).outcome;
     assert!(
         matches!(
             outcome,

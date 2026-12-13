@@ -16,7 +16,8 @@ fn eval_u256(db: &HirAnalysisTestDb, func: fe_hir::hir_def::Func<'_>) -> u64 {
         db,
         owner,
         GenericSubst::for_body_owner(db, owner, Vec::new()),
-    );
+    )
+    .outcome;
     let EvalOutcome::Ready(value) = outcome else {
         panic!("expected ready constant evaluation, got {outcome:?}");
     };
@@ -204,7 +205,8 @@ const fn open_abstract_field(_ subject: Type) -> bool {
         inspect_owner,
         GenericSubst::for_body_owner(&db, inspect_owner, Vec::new()),
         vec![arg],
-    );
+    )
+    .outcome;
     match outcome {
         EvalOutcome::Ready(val) => match val.value(&db) {
             SemConstValue::Scalar {
@@ -224,7 +226,8 @@ const fn open_abstract_field(_ subject: Type) -> bool {
         open_owner,
         GenericSubst::for_body_owner(&db, open_owner, Vec::new()),
         vec![arg],
-    );
+    )
+    .outcome;
     assert!(
         matches!(
             failed,
@@ -287,7 +290,8 @@ const fn open_projection_field(_ subject: Type) -> bool {
         &db,
         carry_opaque_owner,
         GenericSubst::for_body_owner(&db, carry_opaque_owner, Vec::new()),
-    );
+    )
+    .outcome;
     assert!(
         matches!(opaque_out, EvalOutcome::Ready(_)),
         "carrying opaque Type without opening view must succeed, got {opaque_out:?}"
@@ -319,7 +323,8 @@ const fn open_projection_field(_ subject: Type) -> bool {
         carry_fields_owner,
         GenericSubst::for_body_owner(&db, carry_fields_owner, Vec::new()),
         vec![arg],
-    );
+    )
+    .outcome;
     assert!(
         matches!(carried, EvalOutcome::Ready(_)),
         "carrying field_type of generic T and symbolic T::Out must succeed, got {carried:?}"
@@ -333,7 +338,8 @@ const fn open_projection_field(_ subject: Type) -> bool {
         open_proj_owner,
         GenericSubst::for_body_owner(&db, open_proj_owner, Vec::new()),
         vec![arg],
-    );
+    )
+    .outcome;
     assert!(
         matches!(
             proj_fail,
@@ -350,7 +356,8 @@ const fn open_projection_field(_ subject: Type) -> bool {
         &db,
         carry_owner,
         GenericSubst::for_body_owner(&db, carry_owner, vec![generic_a]),
-    );
+    )
+    .outcome;
     assert!(
         matches!(carried_a, EvalOutcome::Ready(_)),
         "carrying type_of<A>() over abstract generic param A must succeed, got {carried_a:?}"
@@ -415,7 +422,8 @@ const fn outside_sealed_fields() -> usize {
         &db,
         outside_owner,
         GenericSubst::for_body_owner(&db, outside_owner, Vec::new()),
-    );
+    )
+    .outcome;
     assert!(
         matches!(
             outcome,

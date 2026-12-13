@@ -119,7 +119,9 @@ fn eval_const(db: &DriverDataBase, file: File, name: &str) -> String {
         owner,
         GenericSubst::for_body_owner(db, owner, Vec::new()),
         Vec::new(),
-    ) {
+    )
+    .outcome
+    {
         EvalOutcome::Ready(value) => value.pretty_print(db),
         outcome => panic!("failed to evaluate `{name}`: {outcome:?}"),
     }

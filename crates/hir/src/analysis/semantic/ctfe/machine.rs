@@ -311,7 +311,7 @@ pub fn eval_const_instance_with_args<'db>(
     db: &'db dyn HirAnalysisDb,
     key: SemanticInstanceKey<'db>,
     args: Vec<SemConstId<'db>>,
-) -> EvalOutcome<'db, SemConstId<'db>> {
+) -> Evaluated<'db, SemConstId<'db>> {
     let owner = key.owner(db);
     execute_resolved_const_computation(db, key, args, CtfeConfig::default(), SemOrigin::Body(owner))
 }

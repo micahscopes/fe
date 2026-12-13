@@ -136,10 +136,6 @@ impl<'db> UnsafeTrust<'db> {
             .collect()
     }
 
-    pub(super) fn root(&self) -> Ingot<'db> {
-        self.root
-    }
-
     fn allows(&self, db: &dyn HirAnalysisDb, ingot: Ingot<'_>) -> bool {
         ingot_allowed_with_trusted(db, ingot, &self.trusted)
     }
@@ -840,7 +836,7 @@ pub struct UntrustedUnsafeUse<'db> {
     pub call: SemanticDiagnosticSpan<'db>,
     /// Why `call` stands for the run of a generated body that no call in the
     /// code names, such as a `#[test]` function that `fe test` runs.
-    pub entry: Option<EntryKind>,
+    pub(super) entry: Option<EntryKind>,
     /// The function whose body holds the unsafe code, or that relies on the
     /// `unsafe impl`.
     pub user: BodyOwner<'db>,

@@ -30,7 +30,8 @@ use hir::{
         diagnostics::DiagnosticVoucher,
         semantic::{
             CtfeError, EvalFailure, EvalOutcome, SemConstValue, SemOrigin,
-            diagnostics::span_for_origin_from_body,
+            access::EvaluationTrust,
+            diagnostics::{SemanticDiagnosticSpan, span_for_origin_from_body},
         },
         ty::{
             corelib::resolve_lib_type_path,
@@ -41,7 +42,7 @@ use hir::{
         },
     },
     core::meta::{NativeDeriveProvider, NativeDeriveProviderError, TypeHandle},
-    hir_def::{HirIngot, ImplTrait},
+    hir_def::{HirIngot, ImplTrait, ItemKind},
     span::LazySpan,
 };
 use parser::ast::{self, prelude::*};
@@ -575,7 +576,7 @@ pub fn prepare_file(db: &mut DriverDataBase, file: File) -> Result<bool, Generat
     }
     let files = [url.clone()];
     let syntaxes = [(url, root)];
-    let result = prepare_unit(db, &files, &syntaxes);
+    let result = prepare_unit(db, &files, &syntaxes, &files);
     if result.is_err() {
         db.generation_inputs().clear_files(db, &files);
     }
@@ -586,6 +587,7 @@ struct IngotPlan {
     root: url::Url,
     dependencies: Vec<usize>,
     files: Vec<url::Url>,
+    requesting_roots: Vec<url::Url>,
 }
 
 fn plan_ingots(db: &DriverDataBase, roots: &[url::Url]) -> Vec<IngotPlan> {
@@ -625,6 +627,7 @@ fn plan_ingots(db: &DriverDataBase, roots: &[url::Url]) -> Vec<IngotPlan> {
             root: base.clone(),
             dependencies,
             files,
+            requesting_roots: Vec::new(),
         });
         let done = plans.len() - 1;
         index.insert(base, done);
@@ -635,8 +638,27 @@ fn plan_ingots(db: &DriverDataBase, roots: &[url::Url]) -> Vec<IngotPlan> {
     let mut in_progress = std::collections::HashSet::new();
     let mut plans = Vec::new();
     for root in roots {
-        if let Some(ingot) = db.workspace().containing_ingot(db, root.clone()) {
-            visit(db, ingot, &mut index, &mut in_progress, &mut plans);
+        if let Some(ingot) = db.workspace().containing_ingot(db, root.clone())
+            && let Some(index) = visit(db, ingot, &mut index, &mut in_progress, &mut plans)
+        {
+            let plan = &mut plans[index];
+            if !plan.requesting_roots.contains(&plan.root) {
+                plan.requesting_roots.push(plan.root.clone());
+            }
+        }
+    }
+    // Dependency indices precede the package that uses them. Pass each active
+    // application's authority along those edges before preparing any package.
+    for index in (0..plans.len()).rev() {
+        let (dependencies, plans) = plans.split_at_mut(index);
+        let plan = &plans[0];
+        for &index in &plan.dependencies {
+            let requesting_roots = &mut dependencies[index].requesting_roots;
+            for root in &plan.requesting_roots {
+                if !requesting_roots.contains(root) {
+                    requesting_roots.push(root.clone());
+                }
+            }
         }
     }
     plans
@@ -708,7 +730,7 @@ pub fn prepare_ingots_by_package(
         let outcome = if syntaxes.is_empty() {
             Ok(false)
         } else {
-            prepare_unit(db, &plan.files, &syntaxes)
+            prepare_unit(db, &plan.files, &syntaxes, &plan.requesting_roots)
         };
         results.push((plan.root, outcome));
     }
@@ -828,6 +850,7 @@ struct AdmittedRequest<'db> {
     url: url::Url,
     file: File,
     range: parser::TextRange,
+    header: ImplTrait<'db>,
     provider: NativeDeriveProvider<'db>,
 }
 
@@ -897,6 +920,7 @@ fn admit_authored_requests<'db>(
                 url: found.url.clone(),
                 file: authored_file,
                 range: *range,
+                header: request,
                 provider,
             });
         }
@@ -1105,9 +1129,10 @@ fn prepare_unit(
     db: &mut DriverDataBase,
     unit_files: &[url::Url],
     syntaxes: &[(url::Url, ast::Root)],
+    requesting_roots: &[url::Url],
 ) -> Result<bool, GenerationError> {
     let mut progress = UnitProgress::default();
-    match prepare_unit_in_stages(db, unit_files, syntaxes, &mut progress) {
+    match prepare_unit_in_stages(db, unit_files, syntaxes, requesting_roots, &mut progress) {
         Ok(prepared) => Ok(prepared),
         Err(mut error) => {
             recover_authored_diagnostics(db, unit_files, progress, &mut error);
@@ -1167,6 +1192,7 @@ fn prepare_unit_in_stages(
     db: &mut DriverDataBase,
     unit_files: &[url::Url],
     syntaxes: &[(url::Url, ast::Root)],
+    requesting_roots: &[url::Url],
     progress: &mut UnitProgress,
 ) -> Result<bool, GenerationError> {
     let found_requests = syntaxes
@@ -1203,12 +1229,13 @@ fn prepare_unit_in_stages(
                 db,
                 ProviderEvalRequest {
                     file: request.file,
-                    stage: Stage::InterfaceInput,
+                    header: request.header,
                     provider_key: request.provider.interface_provider,
                     input: request.provider.input,
                     header_scope: request.provider.header_scope,
                     range: request.range,
                 },
+                requesting_roots,
             );
             let frozen_interface = match result {
                 Ok(code) => code,
@@ -1288,12 +1315,13 @@ fn prepare_unit_in_stages(
                 db,
                 ProviderEvalRequest {
                     file: request.file,
-                    stage: Stage::InterfaceInput,
+                    header: request.header,
                     provider_key: request.provider.derive_provider,
                     input: request.provider.input,
                     header_scope: request.provider.header_scope,
                     range: request.range,
                 },
+                requesting_roots,
             );
             let frozen_body = match result {
                 Ok(code) => code,
@@ -1520,7 +1548,7 @@ fn provider_error(
 
 struct ProviderEvalRequest<'db> {
     file: File,
-    stage: Stage,
+    header: ImplTrait<'db>,
     provider_key: hir::analysis::semantic::SemanticInstanceKey<'db>,
     input: TypeHandle<'db>,
     header_scope: hir::hir_def::scope_graph::ScopeId<'db>,
@@ -1530,10 +1558,11 @@ struct ProviderEvalRequest<'db> {
 fn evaluate_provider_instance<'db>(
     db: &'db DriverDataBase,
     request: ProviderEvalRequest<'db>,
+    requesting_roots: &[url::Url],
 ) -> Result<FrozenCode, GenerationError> {
     let ProviderEvalRequest {
         file,
-        stage,
+        header,
         provider_key,
         input,
         header_scope,
@@ -1628,9 +1657,6 @@ fn evaluate_provider_instance<'db>(
     let mut helper_diagnostics = Vec::new();
     let mut validation_diagnostics = Vec::new();
     let mut unresolved = Vec::new();
-    let mut untrusted_use = None;
-    let trust =
-        hir::analysis::semantic::access::EvaluationTrust::new(db, db.top_mod_in(file, stage));
     {
         use hir::analysis::semantic::access::SemanticAccessCheckResult;
         let mut pending = std::collections::VecDeque::from([instance]);
@@ -1641,11 +1667,6 @@ fn evaluate_provider_instance<'db>(
             }
             match hir::analysis::semantic::access::semantic_access_check_query(db, current) {
                 SemanticAccessCheckResult::Ok { .. } => {
-                    if untrusted_use.is_none() {
-                        untrusted_use = trust
-                            .untrusted_use(db, current)
-                            .map(|voucher| voucher.to_complete(db));
-                    }
                     for callee in current.callees(db) {
                         pending.push_back(hir::analysis::semantic::SemanticInstance::new(
                             db, callee.key,
@@ -1698,17 +1719,6 @@ fn evaluate_provider_instance<'db>(
             ),
         ));
     }
-    if let Some(diagnostic) = untrusted_use {
-        let header = error(
-            range,
-            "the provider runs unsafe code of a package that is not trusted".into(),
-        );
-        let (header_file, header_range) = (header.file.clone(), header.range());
-        let mut failure = diagnostic_error(db, &[diagnostic], header);
-        failure.file = header_file;
-        failure.details.range = header_range;
-        return Err(failure);
-    }
     if !unresolved.is_empty() {
         return Err(error(
             range,
@@ -1721,34 +1731,70 @@ fn evaluate_provider_instance<'db>(
 
     let arg = hir::core::meta::type_handle_argument(db, input)
         .ok_or_else(|| error(range, "missing core::meta::Type carrier".into()))?;
-    let value =
-        match hir::analysis::semantic::eval_const_instance_with_args(db, provider_key, vec![arg]) {
-            EvalOutcome::Ready(value) => value,
-            EvalOutcome::Failed(cause) => {
-                let fallback = error(range, "provider evaluation could not complete".into());
-                let failure = match &cause {
-                    EvalFailure::Ctfe(cause) => evaluation_error(db, owner, cause, fallback),
-                    EvalFailure::Invariant { origin, .. } => {
-                        if let Some(span) = span_for_origin_from_body(db, owner.body(db), *origin) {
-                            GenerationError::simple(
-                                span.file.url(db).unwrap_or(fallback.file),
-                                span.range,
-                                fallback.cause,
-                            )
-                        } else {
-                            fallback
-                        }
+    let evaluated =
+        hir::analysis::semantic::eval_const_instance_with_args(db, provider_key, vec![arg]);
+    let value = match evaluated.outcome {
+        EvalOutcome::Ready(value) => value,
+        EvalOutcome::Failed(cause) => {
+            let fallback = error(range, "provider evaluation could not complete".into());
+            let failure = match &cause {
+                EvalFailure::Ctfe(cause) => evaluation_error(db, owner, cause, fallback),
+                EvalFailure::Invariant { origin, .. } => {
+                    if let Some(span) = span_for_origin_from_body(db, owner.body(db), *origin) {
+                        GenerationError::simple(
+                            span.file.url(db).unwrap_or(fallback.file),
+                            span.range,
+                            fallback.cause,
+                        )
+                    } else {
+                        fallback
                     }
-                };
-                return Err(failure.for_request(url, range));
-            }
-            EvalOutcome::Blocked(_) => {
-                return Err(error(
-                    range,
-                    format!("provider evaluation is blocked: {BLOCKED_PROVIDER}"),
-                ));
-            }
-        };
+                }
+            };
+            return Err(failure.for_request(url, range));
+        }
+        EvalOutcome::Blocked(_) => {
+            return Err(error(
+                range,
+                format!("provider evaluation is blocked: {BLOCKED_PROVIDER}"),
+            ));
+        }
+    };
+
+    if !evaluated.evidence.is_empty() {
+        let roots = requesting_roots
+            .iter()
+            .map(|root| {
+                db.workspace()
+                    .containing_ingot(db, root.clone())
+                    .expect("a requesting package is in the database")
+            })
+            .collect::<Vec<_>>();
+        let trust = EvaluationTrust::for_roots(db, header.top_mod(db), &roots);
+        let requesting = SemanticDiagnosticSpan::Item(ItemKind::ImplTrait(header));
+        let denials =
+            trust.judge_evidence(db, evaluated.evidence, requesting, &mut Default::default());
+        if let Some(failure) = GenerationError::combine(denials.into_iter().map(|denial| {
+            let mut diagnostic = denial.to_complete(db);
+            let application = denial
+                .root
+                .config(db)
+                .as_ref()
+                .and_then(|config| config.metadata.name.clone())
+                .map_or_else(|| denial.root.base(db).to_string(), |name| name.to_string());
+            diagnostic
+                .notes
+                .push(format!("application `{application}` requested this derive"));
+            let mut failure = error(
+                range,
+                db.format_ordered_diagnostics(std::slice::from_ref(&diagnostic)),
+            );
+            failure.details.authored = Some(diagnostic);
+            failure
+        })) {
+            return Err(failure);
+        }
+    }
 
     let SemConstValue::ItemCode { code, .. } = value.value(db) else {
         return Err(error(

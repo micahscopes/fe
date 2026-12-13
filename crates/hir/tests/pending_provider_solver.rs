@@ -352,7 +352,8 @@ const fn read_tag() -> u256 {
         &db,
         read_fields_owner,
         GenericSubst::for_body_owner(&db, read_fields_owner, vec![]),
-    );
+    )
+    .outcome;
     assert!(
         matches!(
             outcome,
@@ -367,7 +368,8 @@ const fn read_tag() -> u256 {
         &db,
         read_tag_owner,
         GenericSubst::for_body_owner(&db, read_tag_owner, vec![]),
-    );
+    )
+    .outcome;
     assert!(
         matches!(
             tag_outcome,
@@ -383,7 +385,9 @@ const fn read_tag() -> u256 {
         &db,
         iface_owner,
         GenericSubst::for_body_owner(&db, iface_owner, vec![]),
-    ) else {
+    )
+    .outcome
+    else {
         panic!("make_interface failed");
     };
     let SemConstValue::ItemCode {
@@ -412,7 +416,8 @@ const fn read_tag() -> u256 {
         &db,
         closed_fields_owner,
         GenericSubst::for_body_owner(&db, closed_fields_owner, vec![]),
-    );
+    )
+    .outcome;
     assert!(
         matches!(
             closed_fields,
@@ -427,7 +432,8 @@ const fn read_tag() -> u256 {
         &db,
         closed_tag_owner,
         GenericSubst::for_body_owner(&db, closed_tag_owner, vec![]),
-    );
+    )
+    .outcome;
     assert!(
         matches!(
             closed_tag,
@@ -443,7 +449,9 @@ const fn read_tag() -> u256 {
         &db,
         body_owner,
         GenericSubst::for_body_owner(&db, body_owner, vec![]),
-    ) else {
+    )
+    .outcome
+    else {
         panic!("make_body failed");
     };
     let SemConstValue::ItemCode {
@@ -471,7 +479,8 @@ const fn read_tag() -> u256 {
         &db,
         prepared_tag_owner,
         GenericSubst::for_body_owner(&db, prepared_tag_owner, vec![]),
-    );
+    )
+    .outcome;
     assert!(
         matches!(
             prepared_tag,

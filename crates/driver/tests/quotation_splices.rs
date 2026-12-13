@@ -235,7 +235,8 @@ const fn answer() -> u256 { <Subject as Read>::read() }
                 owner,
                 GenericSubst::for_body_owner(&db, owner, Vec::new()),
                 Vec::new(),
-            );
+            )
+            .outcome;
             let EvalOutcome::Ready(value) = outcome else {
                 panic!("{outcome:?}");
             };
