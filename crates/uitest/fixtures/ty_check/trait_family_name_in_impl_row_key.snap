@@ -1,0 +1,31 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_name_in_impl_row_key.fe
+---
+error[2-0002]: `NoSuch` is not found
+   ┌─ trait_family_name_in_impl_row_key.fe:19:29
+   │
+19 │         a: Derive<trait Rel<NoSuch>>,
+   │                             ^^^^^^ `NoSuch` is not found
+
+error[2-0002]: `NoSuch` is not found
+   ┌─ trait_family_name_in_impl_row_key.fe:20:26
+   │
+20 │         b: Fam<trait Rel<NoSuch>>,
+   │                          ^^^^^^ `NoSuch` is not found
+
+error[2-0002]: `NoSuch` is not found
+   ┌─ trait_family_name_in_impl_row_key.fe:32:15
+   │
+32 │         a: Tr<NoSuch>,
+   │               ^^^^^^ `NoSuch` is not found
+
+error[8-0051]: unresolved effect
+   ┌─ trait_family_name_in_impl_row_key.fe:21:12
+   │
+21 │         c: Derive<trait NoDef>,
+   │            ^^^^^^^^^^^^^^^^^^^ cannot resolve `Derive<trait NoDef>` as a type or trait
+   │
+   = consider defining a type or trait named `Derive<trait NoDef>`
+   = or bind the effect value with `uses (name: Type)`

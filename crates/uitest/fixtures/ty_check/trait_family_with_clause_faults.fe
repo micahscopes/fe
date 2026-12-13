@@ -1,0 +1,12 @@
+// A `with` binding keyed by a family that is written wrongly names the fault in
+// its message, in words and not as the internal cause.
+trait HasItem {
+    type Item
+}
+struct Fam<P: * -> Constraint> {}
+fn unknown_binding() {
+    with (Fam<trait HasItem<NoSuch = u8>> = Fam {}) {}
+}
+fn repeated_binding() {
+    with (Fam<trait HasItem<Item = u8, Item = u16>> = Fam {}) {}
+}
