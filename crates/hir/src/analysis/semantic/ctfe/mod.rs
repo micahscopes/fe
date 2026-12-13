@@ -16,8 +16,9 @@ pub use evidence::{
     graph_unsafe_ingots, unsafe_regions,
 };
 pub use machine::{
-    CtfeConfig, CtfeError, eval_body_owner_const, eval_body_owner_const_with_args,
-    eval_const_instance, eval_const_ref,
+    CtfeConfig, CtfeError, const_body_instance, eval_body_owner_const,
+    eval_body_owner_const_with_args, eval_const_instance, eval_const_instance_with_args,
+    eval_const_ref,
 };
 pub use outcome::{
     BlockedInfo, ConstDemandKind, ConstDependency, EvalFailure, EvalOutcome, FoldAttempt,

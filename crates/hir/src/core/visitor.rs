@@ -1023,6 +1023,13 @@ pub fn walk_impl_trait<'db, V>(
         ctxt.with_new_ctxt(|span| span.ty(), |ctxt| visitor.visit_ty(ctxt, ty));
     }
 
+    if let Some(provider) = impl_trait.derive_provider(ctxt.db) {
+        ctxt.with_new_ctxt(
+            |span| span.derive_provider(),
+            |ctxt| visitor.visit_path(ctxt, provider),
+        );
+    }
+
     ctxt.with_new_ctxt(
         |span| span.attributes(),
         |ctxt| visitor.visit_attribute_list(ctxt, impl_trait.attributes(ctxt.db)),
@@ -1283,6 +1290,11 @@ pub fn walk_expr<'db, V>(
             );
         }
 
+        Expr::ItemQuote(holes) => {
+            for hole in holes {
+                visit_node_in_body!(visitor, ctxt, hole, expr);
+            }
+        }
         Expr::UnsupportedMacroCall => {}
         Expr::Assert(call_args) => {
             ctxt.with_new_ctxt(
@@ -1962,7 +1974,10 @@ where
         0
     };
     match path.kind(ctxt.db) {
-        PathKind::Ident { .. } => {
+        PathKind::Ident { .. }
+        | PathKind::BoundIngot { .. }
+        | PathKind::BoundItem { .. }
+        | PathKind::InScope { .. } => {
             if let Some(ident) = path.ident(ctxt.db).to_opt() {
                 ctxt.with_new_ctxt(
                     |span| span.segment(idx).into_atom(),
@@ -2068,7 +2083,7 @@ pub fn walk_type<'db, V>(
                 );
             }
         }
-        TypeKind::Never => {}
+        TypeKind::Primitive(..) | TypeKind::Never | TypeKind::AuthoredField(_) => {}
     }
 }
 
@@ -2284,6 +2299,7 @@ where
             ChainRoot::StaticAssert(assert_) => assert_.top_mod(self.db),
             ChainRoot::Use(use_) => use_.top_mod(self.db),
             ChainRoot::Body(body) => body.top_mod(self.db),
+            ChainRoot::AssocMember(member) => member.item().top_mod(self.db),
             ChainRoot::Stmt(_) | ChainRoot::Expr(_) | ChainRoot::Pat(_) => {
                 self.body().top_mod(self.db)
             }

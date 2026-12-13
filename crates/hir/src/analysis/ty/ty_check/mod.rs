@@ -1,10 +1,14 @@
 mod callable;
 mod const_requirements;
 use const_requirements::PathRequirements;
-pub use const_requirements::{EvaluationStop, RequirementFailure};
+pub use const_requirements::{
+    EvaluationStop, GroundBoundAdmissionCause, GroundTypeAdmissionError, GroundTypeAdmissionKind,
+    RequirementFailure, admit_adt_declaration, admit_ground_type_application,
+    admit_header_type_application,
+};
 pub(crate) use const_requirements::{
-    check_declared_type_requirements, declared_requirement_evidence, written_type_bounds,
-    written_type_consts, written_type_trust_goals,
+    check_declared_type_requirements, declared_requirement_evidence, retained_bound_requirements,
+    written_type_bounds, written_type_consts, written_type_trust_goals,
 };
 mod contract;
 mod effect_env;
@@ -29,9 +33,8 @@ pub(crate) use self::contract::{
 };
 pub(crate) use self::env::{func_declared_bounds, func_signature};
 pub use self::path::RecordLike;
-use crate::analysis::name_resolution::{ResolvedVariant, is_scope_visible_from};
+use crate::analysis::name_resolution::{ResolvedVariant, Viewer};
 pub use crate::analysis::ty::AddressSpace;
-use crate::analysis::ty::adt_def::AdtRef;
 use crate::analysis::ty::const_check::const_body_language_failure;
 use crate::analysis::ty::fold::TyFoldable;
 use crate::analysis::ty::method_table::ProbedMethod;
@@ -73,6 +76,7 @@ pub use env::{
     PatBindingMode, PathReadSemantics,
 };
 use env::{ProvidedEffect, TyCheckEnv, func_param_bindings, func_row_components};
+use expr::MemberSite;
 pub(super) use expr::TraitOps;
 use num_traits::ToPrimitive;
 pub use owner::BodyOwner;
@@ -119,7 +123,7 @@ use super::{
         lower_hir_ty_deferred,
     },
     unify::{InferenceKey, Snapshot, UnificationError, UnificationTable},
-    unsafe_check::check_unsafe_ops,
+    unsafe_check::{UnsafeOpSite, check_unsafe_ops},
 };
 use crate::analysis::semantic::SemanticCodeRegionRef;
 use crate::analysis::semantic::{
@@ -144,8 +148,8 @@ use crate::analysis::ty::{
     },
     registered_root_providers,
     ty_error::{
-        WrittenPath, check_written_path, check_written_ty, diag_from_invalid_cause,
-        emit_invalid_ty_error, written_path_diags,
+        WrittenPath, check_written_path, check_written_ty, check_written_ty_by,
+        diag_from_invalid_cause, emit_invalid_ty_error, written_path_diags,
     },
 };
 use crate::analysis::{
@@ -291,6 +295,7 @@ pub fn check_anon_const_body<'db>(
 /// evaluates.
 struct ImplTraitConsts<'db> {
     generated_origin: Option<&'static str>,
+    reports_body_errors: bool,
     policy: ConstUsePolicy,
     bodies: Vec<ImplTraitConstBody<'db>>,
 }
@@ -305,18 +310,12 @@ fn impl_trait_const_bodies<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: ImplTrait<'db>,
 ) -> Option<ImplTraitConsts<'db>> {
-    let generated_origin = match impl_trait.origin(db) {
-        crate::span::HirOrigin::Raw(_) => None,
-        crate::span::HirOrigin::Desugared(crate::span::DesugaredOrigin::Event(_)) => {
-            Some("generated `#[event]` implementation")
-        }
-        crate::span::HirOrigin::Desugared(crate::span::DesugaredOrigin::Error(_)) => {
-            Some("generated `#[error]` implementation")
-        }
-        crate::span::HirOrigin::Desugared(crate::span::DesugaredOrigin::AbiStruct(_)) => {
-            Some("generated `#[abi]` implementation")
-        }
-        _ => return None,
+    let origin = impl_trait.origin(db);
+    let generated = origin.generated();
+    let generated_origin = match generated {
+        None if matches!(origin, crate::span::HirOrigin::Raw(_)) => None,
+        Some(origin) => Some(origin.const_diag_label()?),
+        None => return None,
     };
     let implementor = lower_impl_trait(db, impl_trait)?;
     let trait_hir = implementor.trait_def(db);
@@ -367,6 +366,7 @@ fn impl_trait_const_bodies<'db>(
     }
     Some(ImplTraitConsts {
         generated_origin,
+        reports_body_errors: generated.is_none_or(|origin| origin.reports_body_errors()),
         policy,
         bodies,
     })
@@ -389,7 +389,7 @@ pub fn check_impl_trait_const_bodies<'db>(
     let mut diags = Vec::new();
     for impl_const in consts.bodies {
         let body_diags = &check_anon_const_body(db, impl_const.body, impl_const.expected).0;
-        if consts.generated_origin.is_none() {
+        if consts.reports_body_errors {
             diags.extend(body_diags.iter().cloned());
         }
         if body_diags.is_empty() {
@@ -439,7 +439,7 @@ fn trait_const_default_bodies<'db>(
     db: &'db dyn HirAnalysisDb,
     trait_: Trait<'db>,
 ) -> Vec<TraitConstDefault<'db>> {
-    if !matches!(trait_.origin(db), crate::span::HirOrigin::Raw(_)) {
+    if trait_.origin(db).generated().is_some() {
         return Vec::new();
     }
     let mut defaults = Vec::new();
@@ -1336,12 +1336,18 @@ fn infer_body_query<'db>(
         );
         return (Vec::new(), body);
     }
+    let signature = match owner {
+        BodyOwner::Func(function, mode) => signature_phase_diags(db, function, mode),
+        _ => Vec::new(),
+    };
     let Ok(mut checker) = TyChecker::new(db, owner) else {
         return match owner {
-            BodyOwner::Func(func, mode) => (
-                check_bodyless_func_effect_keys(db, func, mode),
-                typed_body_for_bodyless_func(db, func, mode),
-            ),
+            BodyOwner::Func(func, mode) => {
+                let mut diags: Vec<FuncBodyDiag<'db>> =
+                    signature.into_iter().map(Into::into).collect();
+                diags.extend(check_bodyless_func_effect_keys(db, func, mode));
+                (diags, typed_body_for_bodyless_func(db, func, mode))
+            }
             BodyOwner::Const(_)
             | BodyOwner::AnonConstBody { .. }
             | BodyOwner::ContractInit { .. }
@@ -1350,9 +1356,14 @@ fn infer_body_query<'db>(
         };
     };
 
+    for diag in signature {
+        checker.push_diag(diag);
+    }
     checker.run();
-    let (mut diags, typed_body) = checker.finish();
-    diags.extend(check_unsafe_ops(db, owner, &typed_body));
+    let (mut diags, mut typed_body) = checker.finish();
+    let (unsafe_diags, discharged) = check_unsafe_ops(db, owner, &typed_body);
+    diags.extend(unsafe_diags);
+    typed_body.tables_mut().unsafe_ops = discharged;
     if let BodyOwner::Func(func, mode) = owner
         && func.is_const(db)
         && !func.is_extern(db)
@@ -1770,7 +1781,32 @@ fn const_body_ctfe_diags_with_context<'db>(
                     EvidenceList::none(db),
                 );
                 let semantic = SemanticInstance::new(db, key);
-                if reify_runtime_const_for_ty(db, semantic, expected, value).is_none() {
+                // A declared type that names a carrier through an associated
+                // type is the carrier, as its direct spelling is.
+                let declared = normalize_ty(
+                    db,
+                    expected,
+                    body.scope(),
+                    const_body_assumptions(db, body.scope()),
+                );
+                let has_meta_carrier =
+                    crate::core::meta::ty_contains_meta_carrier(db, declared).is_some();
+                let checked_metadata = has_meta_carrier
+                    && crate::core::meta::issued_metadata_leaves(db, value)
+                    && crate::analysis::semantic::sem_const_ty(db, value) == declared
+                    && crate::analysis::semantic::consts::verify_sem_const_shape(db, value).is_ok();
+                // A completely verified compile-time token is a known constant;
+                // it is intentionally never reified into a runtime seal value.
+                if has_meta_carrier && !checked_metadata {
+                    push_const_eval_diag(
+                        &mut diags,
+                        body,
+                        context,
+                        "compile-time metadata token must be compiler-issued",
+                    );
+                } else if !checked_metadata
+                    && reify_runtime_const_for_ty(db, semantic, expected, value).is_none()
+                {
                     push_const_eval_diag(
                         &mut diags,
                         body,
@@ -1946,7 +1982,9 @@ fn typed_body_for_bodyless_func<'db>(
         yield_shapes: SecondaryMap::new(),
         place_entries: FxHashSet::default(),
         never_coercions: FxHashSet::default(),
+        cast_layers: FxHashMap::default(),
         unsafe_splits: FxHashSet::default(),
+        unsafe_ops: Vec::new(),
         product_args: FxHashSet::default(),
         value_calls: FxHashSet::default(),
         builtin_ops: FxHashMap::default(),
@@ -2011,6 +2049,9 @@ pub struct TyChecker<'db> {
     ref_part_bindings: FxHashSet<PatId>,
     /// Names bound to a shape whole, which is reported where they bind.
     shape_bindings: FxHashSet<PatId>,
+    /// Bare pattern names that name a constant or unit variant, so bind
+    /// nothing.
+    matching_bare_pats: FxHashSet<PatId>,
     /// The missing effects of `mut?` calls at `ref`, reported once the calls'
     /// modes are final: the call, the effect's binding index in its callee,
     /// and the report.
@@ -2102,6 +2143,173 @@ fn depends_on_type_inference<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> 
     let mut visitor = Computation { db, found: false };
     ty.visit_with(&mut visitor);
     visitor.found
+}
+
+/// A function that is not `const fn` runs at runtime, so no parameter type
+/// and no return type of it is compile-time-only. The one check for every
+/// function declaration, with a body or without (a trait method, an `extern`
+/// function).
+fn signature_phase_diags<'db>(
+    db: &'db dyn HirAnalysisDb,
+    function: Func<'db>,
+    mode: Option<BorrowKind>,
+) -> Vec<BodyDiag<'db>> {
+    let mut diags = Vec::new();
+    if function.is_const(db) {
+        return diags;
+    }
+    let scope = function.scope();
+    let assumptions = env::func_signature(db, function, mode);
+    for (index, ty) in function.arg_tys(db).iter().enumerate() {
+        let ty = normalize_ty(db, ty.instantiate_identity(), scope, assumptions);
+        if let Some(meta) = crate::core::meta::ty_contains_meta_carrier(db, ty) {
+            diags.push(BodyDiag::CompileTimePhase {
+                primary: function.span().params().param(index).ty().into(),
+                message: format!(
+                    "`{}` is compile-time-only in a runtime parameter",
+                    meta.pretty_print(db)
+                ),
+                label: BodyDiag::RUNTIME_CONTEXT_LABEL,
+            });
+        }
+    }
+    let return_ty = normalize_ty(db, function.return_ty(db), scope, assumptions);
+    if let Some(meta) = crate::core::meta::ty_contains_meta_carrier(db, return_ty) {
+        diags.push(BodyDiag::CompileTimePhase {
+            primary: function.span().ret_ty().into(),
+            message: format!(
+                "`{}` is compile-time-only in a runtime return type",
+                meta.pretty_print(db)
+            ),
+            label: BodyDiag::RUNTIME_CONTEXT_LABEL,
+        });
+    }
+    diags
+}
+
+fn func_is_compile_time_only_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _func: Func<'db>,
+) -> bool {
+    false
+}
+
+/// Whether calling `callable` in `scope` reaches compile-time-only reflection
+/// or quotation code.
+pub(crate) fn callable_is_compile_time_only<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    callable: &Callable<'db>,
+) -> Option<Func<'db>> {
+    let CallableDef::Func(func) = callable.callable_def else {
+        return None;
+    };
+    if func_is_compile_time_only(db, func) {
+        return Some(func);
+    }
+    if let Some(inst) = callable.trait_inst
+        && !crate::analysis::ty::visitor::collect_flags(db, inst).intersects(
+            crate::analysis::ty::ty_def::TyFlags::HAS_VAR
+                | crate::analysis::ty::ty_def::TyFlags::HAS_PARAM,
+        )
+        && let Some(method_name) = func.name(db).to_opt()
+        && let crate::analysis::ty::trait_resolution::Selection::Unique(resolved) =
+            crate::analysis::ty::trait_def::resolve_trait_impl_instance(
+                db,
+                TraitSolveCx::new(db, scope).with_assumptions(assumptions),
+                inst,
+            )
+        && matches!(
+            resolved.selected().origin(db),
+            crate::analysis::ty::trait_def::ImplementorOrigin::Hir(_)
+        )
+        && let Some(impl_method) = resolved
+            .selected()
+            .hir_impl_trait(db)
+            .methods(db)
+            .find(|method| method.name(db).to_opt() == Some(method_name))
+        && func_is_compile_time_only(db, impl_method)
+    {
+        return Some(impl_method);
+    }
+    None
+}
+
+/// Whether `func` is a `const fn` whose signature or body uses compile-time-only
+/// reflection or quotation (directly or transitively), so it can never be
+/// lowered or invoked at runtime.
+#[salsa::tracked(returns(copy), cycle_initial=func_is_compile_time_only_cycle_initial)]
+pub fn func_is_compile_time_only<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db>) -> bool {
+    if !func.is_const(db) {
+        return false;
+    }
+    if matches!(
+        crate::analysis::ty::corelib::ctfe_extern_intrinsic_kind(db, func),
+        Some(crate::analysis::ty::corelib::CtfeExternIntrinsic::Meta(_))
+    ) {
+        return true;
+    }
+    let scope = func.scope();
+    let assumptions = env::func_signature(db, func, None);
+    for ty in func.arg_tys(db).iter() {
+        let ty = normalize_ty(db, ty.instantiate_identity(), scope, assumptions);
+        if crate::core::meta::ty_contains_meta_carrier(db, ty).is_some() {
+            return true;
+        }
+    }
+    let return_ty = normalize_ty(db, func.return_ty(db), scope, assumptions);
+    if crate::core::meta::ty_contains_meta_carrier(db, return_ty).is_some() {
+        return true;
+    }
+    let Some(body) = func.body(db) else {
+        return false;
+    };
+    if body
+        .exprs(db)
+        .values()
+        .any(|expr| matches!(expr, Partial::Present(Expr::ItemQuote(_))))
+    {
+        return true;
+    }
+    let (_, typed_body) = infer_body(db, BodyOwner::Func(func, None));
+    let body_assumptions = typed_body.assumptions();
+    for prop in typed_body.tables.expr_ty.values().flatten() {
+        let ty = normalize_ty(db, prop.ty, body.scope(), body_assumptions);
+        if crate::core::meta::ty_contains_meta_carrier(db, ty).is_some() {
+            return true;
+        }
+        if let TyData::TyBase(TyBase::Func(CallableDef::Func(callee))) = ty.base_ty(db).data(db)
+            && *callee != func
+            && func_is_compile_time_only(db, *callee)
+        {
+            return true;
+        }
+    }
+    for pat_ty in typed_body.tables.pat_ty.values().flatten() {
+        let ty = normalize_ty(db, *pat_ty, body.scope(), body_assumptions);
+        if crate::core::meta::ty_contains_meta_carrier(db, ty).is_some() {
+            return true;
+        }
+    }
+    for lowering in typed_body.tables.semantic_expr_lowering.values() {
+        let callable = match lowering {
+            SemanticExprLowering::Call { callable }
+            | SemanticExprLowering::CodeRegionIntrinsic { callable, .. }
+            | SemanticExprLowering::ConstIntrinsic { callable, .. }
+            | SemanticExprLowering::SumShape {
+                method: callable, ..
+            } => callable,
+        };
+        if let Some(callee) =
+            callable_is_compile_time_only(db, body.scope(), body_assumptions, &callable)
+            && callee != func
+        {
+            return true;
+        }
+    }
+    false
 }
 
 impl<'db> TyChecker<'db> {
@@ -2584,8 +2792,28 @@ impl<'db> TyChecker<'db> {
             }
         }
     }
-    fn finish(self) -> (Vec<FuncBodyDiag<'db>>, TypedBody<'db>) {
+    fn finish(mut self) -> (Vec<FuncBodyDiag<'db>>, TypedBody<'db>) {
+        self.check_open_name_binders();
         TyCheckerFinalizer::new(self).finish()
+    }
+
+    /// Reports an open name of a spliced quote that lowering found bound only
+    /// by bare pattern names, each of which names a constant or unit variant.
+    fn check_open_name_binders(&mut self) {
+        let body = self.body();
+        for binders in &body.source_map(self.db).open_name_binders {
+            if let Some(&innermost) = binders.pats.first()
+                && binders
+                    .pats
+                    .iter()
+                    .all(|pat| self.matching_bare_pats.contains(pat))
+            {
+                self.push_diag(BodyDiag::QuotedOpenNameUnbound {
+                    primary: innermost.span(body).into(),
+                    name: binders.name.clone(),
+                });
+            }
+        }
     }
 
     pub(crate) fn snapshot_state(&mut self) -> TyCheckerSnapshot<'db> {
@@ -3092,6 +3320,20 @@ impl<'db> TyChecker<'db> {
                     ));
                     TraitObligationOutcome::Discharged
                 } else if final_pass {
+                    TraitObligationOutcome::Discharged
+                } else {
+                    TraitObligationOutcome::Requeue(obligation)
+                }
+            }
+            GoalSatisfiability::PendingProvider(request) => {
+                if final_pass {
+                    self.push_diag(TyDiagCollection::from(
+                        TraitConstraintDiag::PendingProviderEquation {
+                            span: obligation.span.clone(),
+                            request,
+                            primary_goal: goal,
+                        },
+                    ));
                     TraitObligationOutcome::Discharged
                 } else {
                     TraitObligationOutcome::Requeue(obligation)
@@ -3820,6 +4062,7 @@ impl<'db> TyChecker<'db> {
             param_pattern_sites: FxHashMap::default(),
             ref_part_bindings: FxHashSet::default(),
             shape_bindings: FxHashSet::default(),
+            matching_bare_pats: FxHashSet::default(),
             missing_effects: Vec::new(),
             effect_providers: FxHashMap::default(),
             split_demand: None,
@@ -4032,13 +4275,12 @@ impl<'db> TyChecker<'db> {
 
         // The written type's errors; its bounds are checked with every other
         // type written where it is (`written_types`).
-        let errors = check_written_ty(
+        let errors = check_written_ty_by(
             self.db,
-            self.env.scope(),
+            self.viewer(MemberSite::Current),
             hir_ty,
             span.clone(),
             self.env.assumptions(),
-            ConstBodyLowering::Eager,
         );
         let reported = !errors.is_empty();
         for diag in errors {
@@ -4724,7 +4966,7 @@ impl<'db> TyChecker<'db> {
                 let Some(LocalBinding::Local { .. }) = self.env.pat_binding(pat) else {
                     return;
                 };
-                if let Some(ident) = path.as_ident(self.db) {
+                if let Some(ident) = path.local_ident(self.db) {
                     let current = self.env.current_block_idx();
                     if self.env.get_block(current).lookup_var(ident).is_none() {
                         let binding = LocalBinding::local(
@@ -4885,9 +5127,11 @@ impl<'db> TyChecker<'db> {
         span: LazyPathSpan<'db>,
         site: DynLazySpan<'db>,
         lowering_cx: &LoweringContext<'db>,
+        member_site: MemberSite,
     ) -> Result<PathRes<'db>, PathResError<'db>> {
         let db = self.db;
         let scope = self.env.scope();
+        let viewer = self.viewer(member_site);
         let assumptions = self.env.assumptions();
         let table = &mut self.table;
         let mut invisible = None;
@@ -4898,36 +5142,39 @@ impl<'db> TyChecker<'db> {
             Some(impl_trait) => local_cx.for_impl_assoc_type(impl_trait),
             None => local_cx,
         };
-        let mut observe_segment = |path: PathId<'db>,
-                                   reso: &mut PathRes<'db>,
-                                   assoc_trait_nameable| {
-            // An alias named without all its arguments infers the rest, as a
-            // generic type named without its arguments does.
-            if let PathRes::TyAlias(alias, ty, args) = reso
-                && let Some(InvalidCause::UnboundTypeAliasParam { .. }) = ty.invalid_cause(db)
-            {
-                let given = lower_generic_arg_list(
-                    db,
-                    path.generic_args(db),
-                    scope,
-                    assumptions,
-                    &local_cx,
-                );
-                // A parameter whose declaration is invalid stands for itself.
-                (*ty, *args) = alias.instantiate(db, &given, &local_cx, |param| {
-                    Some(if param.invalid_cause(db).is_some() {
-                        param
-                    } else {
-                        table.new_var_from_param(param)
-                    })
-                });
-            }
-            requirements.add(db, reso);
-            if invisible.is_some() {
-                return;
-            }
-            invisible = segment_visibility_error(self.db, path, reso, assoc_trait_nameable, scope);
-        };
+        let mut observe_segment =
+            |path: PathId<'db>, reso: &mut PathRes<'db>, quoted_visibility: Option<bool>| {
+                // An alias named without all its arguments infers the rest, as a
+                // generic type named without its arguments does.
+                if let PathRes::TyAlias(alias, ty, args) = reso
+                    && let Some(InvalidCause::UnboundTypeAliasParam { .. }) = ty.invalid_cause(db)
+                {
+                    let given = lower_generic_arg_list(
+                        db,
+                        path.generic_args(db),
+                        scope,
+                        assumptions,
+                        &local_cx,
+                    );
+                    // A parameter whose declaration is invalid stands for itself.
+                    (*ty, *args) = alias.instantiate(db, &given, &local_cx, |param| {
+                        Some(if param.invalid_cause(db).is_some() {
+                            param
+                        } else {
+                            table.new_var_from_param(param)
+                        })
+                    });
+                }
+                requirements.add(db, reso);
+                if invisible.is_some() {
+                    return;
+                }
+                if !quoted_visibility
+                    .unwrap_or_else(|| reso.is_segment_visible_to(db, path, viewer))
+                {
+                    invisible = Some((path, reso.name_span(db)));
+                }
+            };
 
         let res = resolve_path_with_observer_and_minter(
             db,
@@ -4968,7 +5215,7 @@ impl<'db> TyChecker<'db> {
             self.db,
             path,
             span.clone(),
-            scope,
+            viewer,
             self.env.assumptions(),
             WrittenPath::Arguments { call },
         );
@@ -5345,11 +5592,13 @@ pub struct TypedBody<'db> {
     tables: Arc<TypedBodyTables<'db>>,
 }
 
-/// The field type of a transparent newtype, which a cast sees through: a
-/// one-element tuple, or a struct with one field visible from `scope`.
-pub(crate) fn transparent_newtype_field_ty<'db>(
+/// The field type of a one-field newtype: a one-element tuple or a struct
+/// with one field. Whether a cast may see through it depends on who wrote
+/// the cast, which only the type checker decides (`TyChecker::peel_newtypes`),
+/// and records as the cast's `CastLayers`: lowering and the unsafe check read
+/// the layers and do not decide again.
+pub(crate) fn single_field_newtype_ty<'db>(
     db: &'db dyn HirAnalysisDb,
-    scope: ScopeId<'db>,
     ty: TyId<'db>,
 ) -> Option<TyId<'db>> {
     if !ty.is_tuple(db) && !ty.is_struct(db) {
@@ -5358,20 +5607,25 @@ pub(crate) fn transparent_newtype_field_ty<'db>(
     let [field_ty] = ty.field_types(db)[..] else {
         return None;
     };
-    (!has_invisible_newtype_field(db, scope, ty)).then_some(field_ty)
+    Some(field_ty)
 }
 
-/// Whether `ty` is a single-field struct whose field `scope` cannot see.
-pub(crate) fn has_invisible_newtype_field<'db>(
+/// The newtype layers that a cast sees through: how many the cast peels off
+/// the type of its operand, and how many it builds around the leaf of its
+/// target type. The type checker decides them with the viewer of the cast.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) struct CastLayers {
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+}
+
+/// `ty` and the field types it peels to, `layers` of them at most.
+pub(crate) fn newtype_chain<'db>(
     db: &'db dyn HirAnalysisDb,
-    scope: ScopeId<'db>,
     ty: TyId<'db>,
-) -> bool {
-    let Some(AdtRef::Struct(s)) = ty.adt_def(db).map(|adt| adt.adt_ref(db)) else {
-        return false;
-    };
-    ty.field_types(db).len() == 1
-        && !is_scope_visible_from(db, ScopeId::Field(FieldParent::Struct(s), 0), scope)
+    layers: usize,
+) -> impl Iterator<Item = TyId<'db>> + 'db {
+    iter::successors(Some(ty), move |ty| single_field_newtype_ty(db, *ty)).take(layers + 1)
 }
 
 // A private module keeps the shared tables type out of the crate's public
@@ -5397,9 +5651,15 @@ mod typed_body_tables {
         /// The expressions of type `!` whose recorded type is the type their
         /// context expects.
         pub(super) never_coercions: FxHashSet<ExprId>,
+        /// The newtype layers that each cast sees through, as the type checker
+        /// decided them with the viewer of the cast.
+        pub(super) cast_layers: FxHashMap<ExprId, CastLayers>,
         /// The tuples that are unsafe splits: an `unsafe` block's tail tuple
         /// of accesses, granted by one session.
         pub(super) unsafe_splits: FxHashSet<ExprId>,
+        /// The unsafe operations that an `unsafe` block or `unsafe fn` allows,
+        /// as the unsafe checker found them.
+        pub(super) unsafe_ops: Vec<UnsafeOpSite>,
         /// The tuples passed to product parameters, a part each.
         pub(super) product_args: FxHashSet<ExprId>,
         /// The calls `f(..)` of callable values: the callee is the receiver
@@ -6305,6 +6565,17 @@ impl<'db> TypedBody<'db> {
         self.tables.never_coercions.contains(&expr)
     }
 
+    /// The newtype layers that the cast `expr` sees through. Lowering and the
+    /// unsafe check follow them, as the type checker decided them for the
+    /// writer of the cast.
+    pub(crate) fn cast_layers(&self, expr: ExprId) -> CastLayers {
+        self.tables
+            .cast_layers
+            .get(&expr)
+            .copied()
+            .unwrap_or_default()
+    }
+
     pub fn builtin_op(&self, expr: ExprId) -> Option<BuiltinOp> {
         self.tables.builtin_ops.get(&expr).copied()
     }
@@ -6367,6 +6638,12 @@ impl<'db> TypedBody<'db> {
 
     pub fn expr_const_ref(&self, expr: ExprId) -> Option<ConstRef<'db>> {
         self.tables.const_refs[expr]
+    }
+
+    /// The unsafe operations of the body that an `unsafe` block or `unsafe fn`
+    /// allows. Build policy judges each by the package that wrote it.
+    pub fn discharged_unsafe_ops(&self) -> &[UnsafeOpSite] {
+        &self.tables.unsafe_ops
     }
 
     pub fn value_path_ref(&self, expr: ExprId) -> Option<ValuePathRef<'db>> {
@@ -7713,7 +7990,7 @@ impl<'db> TypedBody<'db> {
             Expr::Closure { .. } => {
                 *saw_non_param = true;
             }
-            Expr::Lit(_) | Expr::Path(_) | Expr::UnsupportedMacroCall => {}
+            Expr::ItemQuote(_) | Expr::Lit(_) | Expr::Path(_) | Expr::UnsupportedMacroCall => {}
         }
     }
 
@@ -7967,7 +8244,9 @@ impl<'db> TypedBody<'db> {
             yield_shapes: SecondaryMap::new(),
             place_entries: FxHashSet::default(),
             never_coercions: FxHashSet::default(),
+            cast_layers: FxHashMap::default(),
             unsafe_splits: FxHashSet::default(),
+            unsafe_ops: Vec::new(),
             product_args: FxHashSet::default(),
             value_calls: FxHashSet::default(),
             builtin_ops: FxHashMap::default(),
@@ -8261,6 +8540,8 @@ struct TyCheckerFinalizer<'db> {
     direct_call_callees: FxHashSet<ExprId>,
     /// Literals a cast or negation already checked against its type.
     range_checked_literals: FxHashSet<ExprId>,
+    /// Whether the body runs at compile time.
+    compile_time: bool,
     /// The bounds reported where a type is written in the body, by the
     /// statement they are written in, which the types of that statement's
     /// expressions, nested ones included, are not reported for again.
@@ -8325,6 +8606,69 @@ impl<'db> Visitor<'db> for TyCheckerFinalizer<'db> {
             let prop = self.body.expr_prop(self.db, expr);
             let span = ctxt.span().unwrap();
             self.check_unknown(prop.ty, span.clone().into(), false);
+            let is_direct_call_callee =
+                matches!(expr_data, Expr::Path(..)) && self.direct_call_callees.contains(&expr);
+            // A type that inference settled after the expression was checked
+            // may be compile-time-only, as in `let x: Option<Code<Expr>> =
+            // Option::None`; or a runtime call may reach a `const fn` whose
+            // body uses compile-time reflection or quotation.
+            if !self.compile_time && self.body.body() == Some(ctxt.body()) {
+                let norm_ty = normalize_ty(self.db, prop.ty, ctxt.body().scope(), self.assumptions);
+                if let Some(meta) = crate::core::meta::ty_contains_meta_carrier(self.db, norm_ty) {
+                    self.diags.push(
+                        BodyDiag::CompileTimePhase {
+                            primary: span.clone().into(),
+                            message: format!(
+                                "`{}` is compile-time-only in a runtime expression",
+                                meta.pretty_print(self.db)
+                            ),
+                            label: BodyDiag::RUNTIME_CONTEXT_LABEL,
+                        }
+                        .into(),
+                    );
+                } else if let Some(callable) = self.body.callable_expr(expr)
+                    && let Some(callee) = callable_is_compile_time_only(
+                        self.db,
+                        ctxt.body().scope(),
+                        self.assumptions,
+                        callable,
+                    )
+                {
+                    let name = callee
+                        .name(self.db)
+                        .to_opt()
+                        .map_or("<const fn>", |ident| ident.data(self.db).as_str());
+                    self.diags.push(
+                        BodyDiag::CompileTimePhase {
+                            primary: span.clone().into(),
+                            message: format!(
+                                "`{name}` uses compile-time-only reflection or quotation and cannot be called at runtime"
+                            ),
+                            label: BodyDiag::RUNTIME_CONTEXT_LABEL,
+                        }
+                        .into(),
+                    );
+                } else if !is_direct_call_callee
+                    && let TyData::TyBase(TyBase::Func(CallableDef::Func(callee))) =
+                        norm_ty.base_ty(self.db).data(self.db)
+                    && func_is_compile_time_only(self.db, *callee)
+                {
+                    let name = callee
+                        .name(self.db)
+                        .to_opt()
+                        .map_or("<const fn>", |ident| ident.data(self.db).as_str());
+                    self.diags.push(
+                        BodyDiag::CompileTimePhase {
+                            primary: span.clone().into(),
+                            message: format!(
+                                "`{name}` uses compile-time-only reflection or quotation and cannot be used at runtime"
+                            ),
+                            label: BodyDiag::RUNTIME_CONTEXT_LABEL,
+                        }
+                        .into(),
+                    );
+                }
+            }
             // A string literal only gets an oversized `String<N>` type through
             // inference fallback; report it here instead of leaving an invalid
             // literal type for constant evaluation to trip over.
@@ -8346,8 +8690,6 @@ impl<'db> Visitor<'db> for TyCheckerFinalizer<'db> {
             {
                 self.check_int_literal_range(*int, prop.ty, span.clone().into());
             }
-            let is_direct_call_callee =
-                matches!(expr_data, Expr::Path(..)) && self.direct_call_callees.contains(&expr);
             if prop.binding.is_none() && !is_direct_call_callee {
                 self.check_wf(prop.ty, span.into());
             }
@@ -8515,6 +8857,7 @@ impl<'db> Visitor<'db> for TyCheckerFinalizer<'db> {
 impl<'db> TyCheckerFinalizer<'db> {
     fn new(mut checker: TyChecker<'db>) -> Self {
         let assumptions = checker.env.assumptions();
+        let compile_time = checker.is_compile_time_body();
         checker.resolve_deferred();
         checker.check_access_captures();
         for (_, _, diag) in std::mem::take(&mut checker.missing_effects) {
@@ -8564,6 +8907,7 @@ impl<'db> TyCheckerFinalizer<'db> {
             effect_provider_keys: checker.effect_provider_keys,
             direct_call_callees,
             range_checked_literals,
+            compile_time,
             written_goals: FxHashSet::default(),
             written_unformable: FxHashSet::default(),
             stmts: Vec::new(),
@@ -8600,7 +8944,8 @@ impl<'db> TyCheckerFinalizer<'db> {
             {
                 if !written.in_untyped_const {
                     match wf {
-                        WellFormedness::IllFormed { goal, .. } => {
+                        WellFormedness::IllFormed { goal, .. }
+                        | WellFormedness::PendingProvider { goal, .. } => {
                             self.written_goals.insert((written.stmt, goal));
                         }
                         WellFormedness::UnformableGoal(err) => {
@@ -8635,7 +8980,8 @@ impl<'db> TyCheckerFinalizer<'db> {
                     ty,
                 )
                 && match wf {
-                    WellFormedness::IllFormed { goal, .. } => {
+                    WellFormedness::IllFormed { goal, .. }
+                    | WellFormedness::PendingProvider { goal, .. } => {
                         self.written_goals.insert((projection.stmt, goal))
                     }
                     WellFormedness::UnformableGoal(err) => {
@@ -8939,6 +9285,7 @@ impl<'db> TyCheckerFinalizer<'db> {
         let wf = check_ty_wf(self.db, solve_cx, ty);
         match wf {
             WellFormedness::IllFormed { goal, .. }
+            | WellFormedness::PendingProvider { goal, .. }
                 if !reported_where_written(goal)
                     && !projection_trait_insts(self.db, ty).contains(&goal) =>
             {

@@ -39,7 +39,7 @@ pub enum FuncBodyDiag<'db> {
 impl<'db> FuncBodyDiag<'db> {
     /// How serious this is: the severity its completed diagnostic has. Only a
     /// body diagnostic can be a warning.
-    pub(crate) fn severity(&self) -> Severity {
+    pub fn severity(&self) -> Severity {
         match self {
             Self::Body(diag) => diag.severity(),
             Self::Ty(_) | Self::NameRes(_) => Severity::Error,
@@ -336,8 +336,23 @@ pub enum TyLowerDiag<'db> {
     /// Evaluation reached a body that fails its semantic analysis: the
     /// analysis's own diagnostic.
     ConstEvalBodyCheck(SemanticDiagnosticId<'db>),
+    /// Evaluation demanded an associated equation or reflection view from an
+    /// unfinished derive interface.
+    ConstEvalPendingProvider {
+        span: DynLazySpan<'db>,
+        request: ImplTrait<'db>,
+    },
+    /// Evaluation demanded a member from a derive header whose Stage-2 bodies
+    /// have not been generated yet.
+    ConstEvalDeclaredOnly {
+        span: DynLazySpan<'db>,
+        request: ImplTrait<'db>,
+    },
     TypeLoweringCycle(DynLazySpan<'db>),
     TypeNormalizationLimit(DynLazySpan<'db>),
+    /// A field type depending on its owner's parameters spliced outside an
+    /// implementation header for that owner.
+    FieldSpliceOutsideHeader(DynLazySpan<'db>),
 
     NonTrailingDefaultGenericParam(LazyGenericParamSpan<'db>),
 
@@ -509,6 +524,8 @@ impl TyLowerDiag<'_> {
             Self::ConstEvalRecursionLimitExceeded(_) => 27,
             Self::ConstEvalRecursiveConst(_) => 37,
             Self::ConstEvalBodyCheck(_) => 96,
+            Self::ConstEvalPendingProvider { .. } => 100,
+            Self::ConstEvalDeclaredOnly { .. } => 101,
             Self::TypeLoweringCycle(_) => 38,
             Self::TypeNormalizationLimit(_) => 58,
             Self::MixedRefSelfPrefixWithExplicitType { .. } => 28,
@@ -521,6 +538,7 @@ impl TyLowerDiag<'_> {
             Self::DuplicateVariantName(..) => 18,
             Self::DuplicateGenericParamName(..) => 19,
             Self::NonTrailingDefaultGenericParam(_) => 21,
+            Self::FieldSpliceOutsideHeader(_) => 99,
             Self::GenericDefaultForwardRef { .. } => 22,
             Self::ContractFieldLayoutInvariant { .. } => 46,
             Self::ContractFieldSlotNotConst { .. } => 62,
@@ -611,6 +629,24 @@ pub enum MarkerPosition {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub enum BodyDiag<'db> {
+    CompileTimePhase {
+        primary: DynLazySpan<'db>,
+        message: String,
+        label: &'static str,
+    },
+    QuotedOpenNameUnbound {
+        primary: DynLazySpan<'db>,
+        name: String,
+    },
+    QuoteKindMismatch {
+        primary: DynLazySpan<'db>,
+        found: String,
+        expected: String,
+    },
+    QuoteSpliceMismatch {
+        primary: DynLazySpan<'db>,
+        reason: &'static str,
+    },
     TypeMismatch {
         span: DynLazySpan<'db>,
         expected: TyId<'db>,
@@ -1612,8 +1648,13 @@ impl<'db> BodyDiag<'db> {
         }
     }
 
+    /// A compile-time-only value used at runtime.
+    pub(crate) const RUNTIME_CONTEXT_LABEL: &'static str =
+        "compile-time-only value cannot be used in this runtime context";
+
     pub(crate) fn local_code(&self) -> u16 {
         match self {
+            Self::CompileTimePhase { .. } => 137,
             Self::TypeMismatch { .. } => 0,
             Self::InfiniteOccurrence(..) => 1,
             Self::DuplicatedRestPat(..) => 2,
@@ -1763,6 +1804,9 @@ impl<'db> BodyDiag<'db> {
             Self::ConstFnEffectfulCall { .. } => 63,
             Self::UnsafeDerefRequiresUnsafe { .. } => 96,
             Self::UnsafeCallRequiresUnsafe { .. } => 97,
+            Self::QuotedOpenNameUnbound { .. } => 140,
+            Self::QuoteKindMismatch { .. } => 164,
+            Self::QuoteSpliceMismatch { .. } => 165,
         }
     }
 }
@@ -1839,6 +1883,14 @@ pub enum TraitConstraintDiag<'db> {
         required_by: Option<CallConstraintDiagInfo<'db>>,
     },
 
+    /// A required trait bound depends on a derive request whose Stage-1
+    /// interface equations have not been computed yet.
+    PendingProviderEquation {
+        span: DynLazySpan<'db>,
+        request: ImplTrait<'db>,
+        primary_goal: TraitInstId<'db>,
+    },
+
     InfiniteBoundRecursion(DynLazySpan<'db>, String),
 
     ConcreteTypeBound(DynLazySpan<'db>, TyId<'db>),
@@ -1856,12 +1908,24 @@ impl TraitConstraintDiag<'_> {
             Self::InfiniteBoundRecursion(..) => 4,
             Self::ConcreteTypeBound(..) => 5,
             Self::ConstTyBound(..) => 6,
+            Self::PendingProviderEquation { .. } => 7,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub enum ImplDiag<'db> {
+    UnfulfilledDeriveRequest {
+        primary: DynLazySpan<'db>,
+    },
+
+    /// An explicit override of `Derive::requires` is not yet supported;
+    /// requirements must be written in the derive header's `where` clause.
+    DeriveRequiresNotSupported {
+        primary: DynLazySpan<'db>,
+        header: DynLazySpan<'db>,
+    },
+
     ConflictMethodImpl {
         primary: CallableDef<'db>,
         conflict_with: CallableDef<'db>,
@@ -2091,7 +2155,9 @@ pub enum ImplDiag<'db> {
 
     /// A `Pinned` implementation whose space is not a state space, nor
     /// another pinned type's.
-    PinNotStateSpace { primary: DynLazySpan<'db> },
+    PinNotStateSpace {
+        primary: DynLazySpan<'db>,
+    },
 
     /// An implementation of an `unsafe trait` without `unsafe impl`, or an
     /// `unsafe impl` of a safe trait.
@@ -2110,7 +2176,9 @@ pub enum ImplDiag<'db> {
 
     /// A `Copy` implementation for a bare type parameter, which covers types
     /// whose fields, views and state the checks of a `Copy` type never see.
-    BlanketCopy { primary: DynLazySpan<'db> },
+    BlanketCopy {
+        primary: DynLazySpan<'db>,
+    },
 
     /// A `Drop` implementation for anything but a struct or enum applied to
     /// distinct generic parameters of the implementation.
@@ -2127,7 +2195,9 @@ pub enum ImplDiag<'db> {
     },
 
     /// A `drop` that declares effects, which no call site could provide.
-    DropEffects { primary: DynLazySpan<'db> },
+    DropEffects {
+        primary: DynLazySpan<'db>,
+    },
 
     /// A `Drop` implementation for a `Copy` type.
     DropOnCopy {
@@ -2188,6 +2258,8 @@ impl ImplDiag<'_> {
             Self::ShapeGrantsMut { .. } => 39,
             Self::ShapeWithoutAccess { .. } => 40,
             Self::SpreadNotListed { .. } => 37,
+            Self::UnfulfilledDeriveRequest { .. } => 42,
+            Self::DeriveRequiresNotSupported { .. } => 43,
         }
     }
 }

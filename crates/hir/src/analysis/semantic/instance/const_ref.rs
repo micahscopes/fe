@@ -427,6 +427,13 @@ pub(super) fn root_impl_env<'db>(
     .impl_env(db)
 }
 
+/// A generated call retains the proof that selected its implementation, so
+/// compiler clients can validate declaration requirements before execution.
+pub struct FinalizedGeneratedCall<'db> {
+    pub key: SemanticInstanceKey<'db>,
+    pub evidence: Option<crate::analysis::ty::evidence::EvidenceId<'db>>,
+}
+
 /// Finalizes a compiler-generated call that has no caller body through the
 /// same selection, argument mapping, signature check, and context pruning as
 /// source calls. Inherited arguments come from `trait_inst`; `own_args` are the
@@ -440,6 +447,17 @@ pub fn generated_callee_key<'db>(
     trait_inst: Option<TraitInstId<'db>>,
     own_args: &[TyId<'db>],
 ) -> Result<SemanticInstanceKey<'db>, MethodArgMapError<'db>> {
+    Ok(generated_callee(db, scope, assumptions, func, trait_inst, own_args)?.key)
+}
+
+pub fn generated_callee<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    func: Func<'db>,
+    trait_inst: Option<TraitInstId<'db>>,
+    own_args: &[TyId<'db>],
+) -> Result<FinalizedGeneratedCall<'db>, MethodArgMapError<'db>> {
     let keys = ParamSchemaId::full(db, func.into()).keys(db);
     let inherited = trait_inst.map_or(&[][..], |inst| inst.args(db));
     let inherited_len = GenericParamOwner::Func(func)
@@ -481,7 +499,10 @@ pub fn generated_callee_key<'db>(
     if !callee.concrete_dispatch {
         return Err(MethodArgMapError::MissingBody);
     }
-    Ok(callee.key)
+    Ok(FinalizedGeneratedCall {
+        key: callee.key,
+        evidence: callable.evidence(),
+    })
 }
 
 /// The instance a compiler-generated call of core trait `trait_path`'s
@@ -888,6 +909,19 @@ fn semantic_callee_key_with_assumptions<'db>(
     let mut effect_pairs = Vec::new();
     let mut provider_pairs = Vec::new();
     let mut subst_args = callable.generic_args().to_vec();
+    // A call through a written derive header whose Stage-2 bodies have not
+    // been generated has no body to run; the trait default is not a stand-in.
+    if callable.trait_inst().is_some()
+        && let Some(request) = callable
+            .selected_method(
+                db,
+                TraitSolveCx::new(db, impl_env.normalization_scope(db))
+                    .with_assumptions(assumptions),
+            )
+            .and_then(|method| method.declared_only_impl())
+    {
+        return Err(MethodArgMapError::DeclaredOnly(request));
+    }
     let body_func = if let Some(inst) = callable.trait_inst()
         && let Some(method) = callable.selected_method(
             db,

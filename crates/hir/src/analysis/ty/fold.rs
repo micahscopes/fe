@@ -235,6 +235,14 @@ where
             .unwrap_or_else(|| SemConstId::new(db, SemConstValue::Description(*term)));
     }
     let value = match value.value(db) {
+        SemConstValue::ItemCode { ty, code } => SemConstValue::ItemCode {
+            ty: folder.fold_ty(db, *ty),
+            code: code.clone(),
+        },
+        SemConstValue::Meta { ty, value } => SemConstValue::Meta {
+            ty: folder.fold_ty(db, *ty),
+            value: *value,
+        },
         SemConstValue::Unit => SemConstValue::Unit,
         SemConstValue::Scalar { ty, value } => SemConstValue::Scalar {
             ty: folder.fold_ty(db, *ty),
@@ -579,6 +587,7 @@ impl<'db> TyFoldable<'db> for NormalizeAnswer<'db> {
                 source,
             },
             Self::BindsQueryVar => Self::BindsQueryVar,
+            Self::PendingProvider(origin) => Self::PendingProvider(origin),
         }
     }
 }
@@ -593,6 +602,7 @@ impl<'db> TyFoldable<'db> for ProjectionStep<'db> {
                 ty: ty.fold_with(db, folder),
                 origin,
             },
+            Self::PendingProvider(origin) => Self::PendingProvider(origin),
             Self::Unresolved => Self::Unresolved,
             Self::Limit => Self::Limit,
         }

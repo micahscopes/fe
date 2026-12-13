@@ -9,7 +9,8 @@ use either::Either;
 use num_bigint::BigUint;
 
 use super::{
-    BodyOwner, ConstRef, RecordLike, TyChecker, env::LocalBinding, path::RecordInitChecker,
+    BodyOwner, ConstRef, RecordLike, TyChecker, env::LocalBinding, expr::MemberSite,
+    path::RecordInitChecker,
 };
 use crate::analysis::{
     HirAnalysisDb,
@@ -275,6 +276,8 @@ impl<'db> TyChecker<'db> {
                     ..
                 } => LitKind::Bool(*flag),
                 SemConstValue::Unit
+                | SemConstValue::Meta { .. }
+                | SemConstValue::ItemCode { .. }
                 | SemConstValue::Description(..)
                 | SemConstValue::Tuple { .. }
                 | SemConstValue::Struct { .. }
@@ -525,8 +528,11 @@ impl<'db> TyChecker<'db> {
                         PatternAnalysisStatus::Invalid,
                     );
                 }
-                Some(Ok(res)) if !shadowed(res) => {}
+                Some(Ok(res)) if !shadowed(res) => {
+                    self.matching_bare_pats.insert(pat);
+                }
                 _ => {
+                    let bind_name = path.local_ident(self.db).unwrap_or(name);
                     let binding = LocalBinding::local(
                         pat,
                         matches!(
@@ -537,7 +543,7 @@ impl<'db> TyChecker<'db> {
                     let mut is_valid = true;
                     if let Some(LocalBinding::Local {
                         pat: conflict_with, ..
-                    }) = self.env.register_pending_binding(name, binding)
+                    }) = self.env.register_pending_binding(bind_name, binding)
                     {
                         let diag = BodyDiag::DuplicatedBinding {
                             primary: span.into(),
@@ -549,7 +555,7 @@ impl<'db> TyChecker<'db> {
                     }
                     let actual = self.fresh_ty();
                     let analysis = if is_valid {
-                        self.ready_wildcard(expected, Some(self.binding_ref(pat, name)))
+                        self.ready_wildcard(expected, Some(self.binding_ref(pat, bind_name)))
                     } else {
                         PatternAnalysisStatus::Invalid
                     };
@@ -565,6 +571,7 @@ impl<'db> TyChecker<'db> {
             span.clone().path(),
             span.clone().into(),
             &lowering_cx,
+            MemberSite::Pat(pat),
         );
 
         let (actual, analysis) = match res {
@@ -802,8 +809,11 @@ impl<'db> TyChecker<'db> {
                 )
             }
             TupleVariantResolution::TupleStruct(struct_ty) => {
-                let fields_visible =
-                    self.check_tuple_struct_fields_visible(struct_ty, pat_span.clone());
+                let fields_visible = self.check_tuple_struct_fields_visible(
+                    struct_ty,
+                    pat_span.clone(),
+                    MemberSite::Pat(pat),
+                );
                 let (semantic_ty, struct_ty) =
                     self.equate_nominal_pat_ty(struct_ty, expected, pat_span);
                 let ctor = self.type_constructor_kind(struct_ty, semantic_ty);
@@ -900,6 +910,7 @@ impl<'db> TyChecker<'db> {
             span.clone().path(),
             span.clone().into(),
             &lowering_cx,
+            MemberSite::Pat(pat),
         ) {
             Ok(res) => match res {
                 PathRes::Ty(ty) if ty.as_tuple_struct(self.db).is_some() => {
@@ -1060,6 +1071,7 @@ impl<'db> TyChecker<'db> {
             span.clone().path(),
             span.clone().into(),
             &lowering_cx,
+            MemberSite::Pat(pat),
         ) {
             Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _))
                 if RecordLike::from_ty(ty).is_record(self.db) =>
@@ -1200,7 +1212,7 @@ impl<'db> TyChecker<'db> {
         let mut field_status_by_idx = rustc_hash::FxHashMap::default();
 
         let pat_span = pat.span(self.body()).into_record_pat();
-        let mut rec_checker = RecordInitChecker::new(self, &record_like);
+        let mut rec_checker = RecordInitChecker::new(self, &record_like, MemberSite::Pat(pat));
 
         for (i, field_pat) in fields.iter().enumerate() {
             if field_pat.pat.is_rest(hir_db, rec_checker.tc.body()) {

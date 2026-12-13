@@ -664,6 +664,7 @@ impl<'a, 'db> BodyEnv<'a, 'db> {
                     self.body.owner().key(self.db),
                 ),
             },
+            NExpr::ItemQuote { .. } => return None,
             NExpr::CodeRegionRef { .. } => return None,
             NExpr::ArrayRepeat { ty, value } => {
                 let Some(ExprStaticFacts::AggregateMake(facts)) = expr_facts else {
@@ -1354,7 +1355,8 @@ impl<'db> ExprStaticFactsBuilder<'_, 'db> {
         let body = self.body;
         let type_env = self.type_env;
         Some(match expr {
-            NExpr::Forward { .. }
+            NExpr::ItemQuote { .. }
+            | NExpr::Forward { .. }
             | NExpr::ProjectValue { .. }
             | NExpr::StructuralRepack { .. }
             | NExpr::CodeRegionRef { .. } => return None,
@@ -2553,6 +2555,7 @@ fn normalized_value_runtime_class<'db>(
         NExpr::Load { place, .. } => env.normalized_load_class(carriers, place),
         NExpr::MakeView { place, .. } => env.normalized_view_class(carriers, place),
         NExpr::Borrow { place, .. } => env.normalized_place_address_class(carriers, place),
+        NExpr::ItemQuote { .. } => None,
         NExpr::CodeRegionRef { .. }
         | NExpr::Const(_)
         | NExpr::Unary { .. }

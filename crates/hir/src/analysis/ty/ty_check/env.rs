@@ -227,6 +227,8 @@ pub(crate) struct TyCheckEnv<'db> {
     place_entries: FxHashSet<ExprId>,
     /// The expressions of type `!` typed as their context's type.
     never_coercions: FxHashSet<ExprId>,
+    /// The newtype layers that each cast sees through (`TyChecker::accept_cast`).
+    cast_layers: FxHashMap<ExprId, super::CastLayers>,
     /// The tuples that are unsafe splits (`check_unsafe_split`).
     unsafe_splits: FxHashSet<ExprId>,
     /// The tuples passed to product parameters, a part each.
@@ -406,6 +408,7 @@ impl<'db> TyCheckEnv<'db> {
             inspected_places: FxHashSet::default(),
             place_entries: FxHashSet::default(),
             never_coercions: FxHashSet::default(),
+            cast_layers: FxHashMap::default(),
             unsafe_splits: FxHashSet::default(),
             product_args: FxHashSet::default(),
             value_calls: FxHashSet::default(),
@@ -1082,6 +1085,11 @@ impl<'db> TyCheckEnv<'db> {
         }
     }
 
+    /// Records the newtype layers that the cast `expr` sees through.
+    pub(super) fn register_cast_layers(&mut self, expr: ExprId, layers: super::CastLayers) {
+        self.cast_layers.insert(expr, layers);
+    }
+
     pub(super) fn register_builtin_op(&mut self, expr: ExprId, op: BuiltinOp) {
         self.builtin_ops.insert(expr, op);
     }
@@ -1528,6 +1536,11 @@ impl<'db> TyCheckEnv<'db> {
         self.expr_stack.pop();
     }
 
+    /// The expression being checked.
+    pub(super) fn current_expr(&self) -> Option<ExprId> {
+        self.expr_stack.last().copied()
+    }
+
     pub(super) fn parent_expr(&self) -> Option<ExprId> {
         self.expr_stack.iter().nth_back(1).copied()
     }
@@ -1861,7 +1874,9 @@ impl<'db> TyCheckEnv<'db> {
             expr_ty: self.expr_ty,
             yield_shapes: self.yield_shapes,
             place_entries: self.place_entries,
+            unsafe_ops: Vec::new(),
             never_coercions: self.never_coercions,
+            cast_layers: self.cast_layers,
             unsafe_splits: self.unsafe_splits,
             product_args: self.product_args,
             value_calls: self.value_calls,

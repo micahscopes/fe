@@ -23,7 +23,7 @@ use crate::analysis::{
     ty::{
         const_expr::{ConstExpr, ConstExprId, ConstInvocation},
         const_ty::{
-            ConstTyData, ConstTyId, const_ty_from_assoc_const_use,
+            ConstTyData, ConstTyId, assoc_const_use_declared_only, const_ty_from_assoc_const_use,
             const_ty_from_inherent_const_use, const_ty_from_sem_const,
         },
         corelib::ctfe_extern_intrinsic_kind,
@@ -1233,7 +1233,12 @@ fn force_immutable_description<'db>(
         }
         SemConstValue::Tuple { elems, .. } | SemConstValue::Array { elems, .. } => elems,
         SemConstValue::Struct { fields, .. } | SemConstValue::Enum { fields, .. } => fields,
-        SemConstValue::Unit | SemConstValue::Scalar { .. } => return Ok(value),
+        SemConstValue::Unit
+        | SemConstValue::Scalar { .. }
+        | SemConstValue::Meta { .. }
+        | SemConstValue::ItemCode { .. } => {
+            return Ok(value);
+        }
     };
     let fields = fields
         .iter()
@@ -1708,6 +1713,24 @@ fn force_const_computation_in_context<'db>(
         ConstEntry::Resolved(key) => cx.execute_body(db, key, args, origin),
         ConstEntry::Associated(use_) => {
             let Some(const_ty) = const_ty_from_assoc_const_use(db, use_) else {
+                if let Some(request) = assoc_const_use_declared_only(db, use_) {
+                    return EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::DeclaredOnly {
+                        origin,
+                        request,
+                    }));
+                }
+                if let crate::analysis::ty::trait_resolution::GoalSatisfiability::PendingProvider(
+                    request,
+                ) = crate::analysis::ty::trait_resolution::is_goal_satisfiable(
+                    db,
+                    use_.solve_cx(db),
+                    use_.inst(),
+                ) {
+                    return EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::PendingProvider {
+                        origin,
+                        request,
+                    }));
+                }
                 let dependent = use_
                     .inst()
                     .args(db)

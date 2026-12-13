@@ -257,6 +257,33 @@ fn copy_impl_self_may_match<'db>(
 }
 
 /// An analysis pass for type definitions.
+pub(crate) fn adt_cycle_diagnostic<'db>(
+    db: &'db dyn HirAnalysisDb,
+    adt: AdtDef<'db>,
+) -> Option<TyLowerDiag<'db>> {
+    // An `#[abi]` struct's ABI type holds its fields' wherever their
+    // values keep them.
+    let cycle = match adt.adt_ref(db) {
+        AdtRef::Struct(struct_)
+            if matches!(
+                struct_.origin(db),
+                HirOrigin::Desugared(DesugaredOrigin::AbiStruct(_))
+            ) =>
+        {
+            adt.recursive_cycle_through_arguments(db)
+        }
+        _ => adt.recursive_cycle(db),
+    };
+    if let Some(cycle) = cycle {
+        Some(TyLowerDiag::RecursiveType(cycle))
+    } else {
+        ingot_growing_cycles(db, adt.ingot(db))
+            .cycles
+            .get(&adt)
+            .map(|cycle| TyLowerDiag::GrowingRecursiveType(cycle.clone()))
+    }
+}
+
 pub struct AdtDefAnalysisPass {}
 
 impl ModuleAnalysisPass for AdtDefAnalysisPass {
@@ -274,7 +301,6 @@ impl ModuleAnalysisPass for AdtDefAnalysisPass {
 
         let mut diags = vec![];
         let mut cycle_participants = FxHashSet::<AdtDef<'db>>::default();
-        let growing = ingot_growing_cycles(db, top_mod.ingot(db));
 
         for adt_ref in adts {
             diags.extend(adt_ref.diags(db).into_iter().map(|d| d.to_voucher()));
@@ -282,24 +308,11 @@ impl ModuleAnalysisPass for AdtDefAnalysisPass {
             if cycle_participants.contains(&adt) {
                 continue;
             }
-            // An `#[abi]` struct's ABI type holds its fields' wherever their
-            // values keep them.
-            let cycle = match adt_ref {
-                AdtRef::Struct(struct_)
-                    if matches!(
-                        struct_.origin(db),
-                        HirOrigin::Desugared(DesugaredOrigin::AbiStruct(_))
-                    ) =>
-                {
-                    adt.recursive_cycle_through_arguments(db)
+            if let Some(diagnostic) = adt_cycle_diagnostic(db, adt) {
+                if let TyLowerDiag::RecursiveType(cycle) = &diagnostic {
+                    cycle_participants.extend(cycle.iter().map(|m| m.adt));
                 }
-                _ => adt.recursive_cycle(db),
-            };
-            if let Some(cycle) = cycle {
-                diags.push(Box::new(TyLowerDiag::RecursiveType(cycle.clone())) as _);
-                cycle_participants.extend(cycle.iter().map(|m| m.adt));
-            } else if let Some(cycle) = growing.cycles.get(&adt) {
-                diags.push(Box::new(TyLowerDiag::GrowingRecursiveType(cycle.clone())) as _);
+                diags.push(Box::new(diagnostic) as _);
             }
         }
         diags
@@ -1077,12 +1090,28 @@ impl ModuleAnalysisPass for ImplTraitAnalysisPass {
         top_mod: TopLevelMod<'db>,
     ) -> Vec<Box<dyn DiagnosticVoucher + 'db>> {
         let reported_at_source = generated_abi_reported_at_source(db, top_mod);
+        // A file with parse errors is not prepared; its headers are not
+        // reported as unprepared beside the parse errors.
+        let parse_errors = !crate::lower::parse_file_impl(db, top_mod).errors.is_empty();
         top_mod
             .all_impl_traits(db)
             .iter()
             .filter(|&&impl_trait| reports_impl_trait(db, top_mod, &reported_at_source, impl_trait))
             .flat_map(|impl_trait| {
-                impl_trait
+                if crate::core::meta::is_unfulfilled_derive_request(db, *impl_trait) {
+                    if parse_errors {
+                        return Vec::new();
+                    }
+                    return vec![
+                        diagnostics::TyDiagCollection::Impl(
+                            diagnostics::ImplDiag::UnfulfilledDeriveRequest {
+                                primary: impl_trait.span().into(),
+                            },
+                        )
+                        .to_voucher(),
+                    ];
+                }
+                let mut impl_diags: Vec<_> = impl_trait
                     .diags(db)
                     .into_iter()
                     .map(|diag| diag.to_voucher())
@@ -1091,6 +1120,21 @@ impl ModuleAnalysisPass for ImplTraitAnalysisPass {
                             .into_iter()
                             .map(|diag| diag.to_voucher()),
                     )
+                    .collect();
+                if let Some(requires_fn) =
+                    crate::core::meta::derive_requires_override(db, *impl_trait)
+                {
+                    impl_diags.push(
+                        diagnostics::TyDiagCollection::Impl(
+                            diagnostics::ImplDiag::DeriveRequiresNotSupported {
+                                primary: requires_fn.span().into(),
+                                header: impl_trait.span().into(),
+                            },
+                        )
+                        .to_voucher(),
+                    );
+                }
+                impl_diags
             })
             .collect()
     }

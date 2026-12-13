@@ -235,6 +235,51 @@ where
     }
 }
 
+impl HirOrigin<ast::Struct> {
+    /// The syntax range a struct item was written as (raw struct, `#[abi]`,
+    /// `#[error]`, `#[event]`, or `msg` variant).
+    pub(crate) fn authored_range(&self, root: &parser::SyntaxNode) -> Option<parser::TextRange> {
+        match self {
+            Self::Raw(ptr) => Some(ptr.syntax_node_ptr().text_range()),
+            Self::Desugared(DesugaredOrigin::AbiStruct(origin)) => {
+                Some(origin.abi_struct.syntax_node_ptr().text_range())
+            }
+            Self::Desugared(DesugaredOrigin::Error(origin)) => {
+                Some(origin.error_struct.syntax_node_ptr().text_range())
+            }
+            Self::Desugared(DesugaredOrigin::Event(origin)) => {
+                Some(origin.event_struct.syntax_node_ptr().text_range())
+            }
+            Self::Desugared(DesugaredOrigin::Msg(origin)) => origin
+                .msg
+                .to_node(root)
+                .variants()?
+                .into_iter()
+                .nth(origin.variant_idx?)
+                .map(|variant| variant.syntax().text_range()),
+            _ => None,
+        }
+    }
+
+    /// Whether the struct is an authored declaration in the sense of
+    /// [`Self::authored_range`].
+    pub(crate) fn is_authored(&self) -> bool {
+        matches!(
+            self,
+            Self::Raw(_)
+                | Self::Desugared(
+                    DesugaredOrigin::AbiStruct(_)
+                        | DesugaredOrigin::Error(_)
+                        | DesugaredOrigin::Event(_)
+                        | DesugaredOrigin::Msg(MsgDesugared {
+                            variant_idx: Some(_),
+                            ..
+                        })
+                )
+        )
+    }
+}
+
 /// This enum represents the origin of the HIR node which is desugared into
 /// other HIR node kinds.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, derive_more::From)]
@@ -251,6 +296,48 @@ pub enum DesugaredOrigin {
     Error(ErrorDesugared),
     /// The HIR node is the result of desugaring an `#[abi]` struct.
     AbiStruct(AbiStructDesugared),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GeneratedOrigin {
+    Msg,
+    Event,
+    Error,
+    AbiStruct,
+}
+
+impl GeneratedOrigin {
+    pub fn reports_body_errors(self) -> bool {
+        false
+    }
+
+    pub fn const_diag_label(self) -> Option<&'static str> {
+        match self {
+            Self::Msg => None,
+            Self::Event => Some("generated `#[event]` implementation"),
+            Self::Error => Some("generated `#[error]` implementation"),
+            Self::AbiStruct => Some("generated `#[abi]` implementation"),
+        }
+    }
+}
+
+impl<T> HirOrigin<T>
+where
+    T: AstNode,
+{
+    pub fn generated(&self) -> Option<GeneratedOrigin> {
+        match self {
+            Self::Desugared(DesugaredOrigin::Msg(_)) => Some(GeneratedOrigin::Msg),
+            Self::Desugared(DesugaredOrigin::Event(_)) => Some(GeneratedOrigin::Event),
+            Self::Desugared(DesugaredOrigin::Error(_)) => Some(GeneratedOrigin::Error),
+            Self::Desugared(DesugaredOrigin::AbiStruct(_)) => Some(GeneratedOrigin::AbiStruct),
+            Self::Raw(_)
+            | Self::Expanded(_)
+            | Self::Desugared(DesugaredOrigin::Use(_))
+            | Self::Synthetic
+            | Self::None => None,
+        }
+    }
 }
 
 /// Tracks the origin of HIR nodes desugared from a `msg` block.

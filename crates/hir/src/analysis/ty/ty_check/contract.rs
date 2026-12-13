@@ -403,7 +403,7 @@ pub fn recv_arm_resolution<'db>(
         db,
         path,
         path_span.clone(),
-        contract.scope(),
+        Viewer::written_in(db, contract.scope()),
         PredicateListId::empty_list(db),
         WrittenPath::Arguments { call: false },
     );
