@@ -579,6 +579,10 @@ impl Tag for Subject with (Provider)
         let (_temp, workspace) = write_shared_derive_workspace();
         let mut backend = test_backend();
         backend.project_ingots = driver::discover_and_init(&mut backend.db, &workspace).ingot_urls;
+        for name in ["application_a", "application_b"] {
+            let root = workspace.join(&format!("{name}/")).unwrap();
+            assert!(backend.project_ingots.contains(&root));
+        }
         let shared = workspace.join("shared/src/lib.fe").unwrap();
         let check_denial = |backend: &Backend| {
             let source = backend.db.workspace().get(&backend.db, &shared).unwrap();
@@ -619,10 +623,25 @@ impl Tag for Subject with (Provider)
         assert!(!driver::init_ingot(&mut backend.db, &a));
         assert!(!driver::init_ingot(&mut backend.db, &b));
         backend.project_ingots = vec![a.clone()];
-        backend.prepare_package_roots(&[a]);
-        let source = backend.db.workspace().get(&backend.db, &shared).unwrap();
-        assert!(plans_for(&backend.db, source, Stage::Prepared).is_some());
-        assert!(backend.generation_error_for_url(&shared).is_none());
+        backend.prepare_package_roots(std::slice::from_ref(&a));
+        let check_allowed = |backend: &Backend| {
+            let source = backend.db.workspace().get(&backend.db, &shared).unwrap();
+            assert!(plans_for(&backend.db, source, Stage::Prepared).is_some());
+            assert!(backend.generation_error_for_url(&shared).is_none());
+        };
+        check_allowed(&backend);
+        let app = a.join("src/lib.fe").unwrap();
+        let file = backend.db.workspace().get(&backend.db, &app).unwrap();
+        let edited = format!(
+            "{}\npub fn extra() -> u256 {{ 1 }}\n",
+            file.text(&backend.db)
+        );
+        backend
+            .db
+            .workspace()
+            .update(&mut backend.db, app.clone(), edited);
+        backend.prepare_after_change(&app, false);
+        check_allowed(&backend);
     }
 
     /// Regression test: `spawn_on_workers` must `catch_unwind` inside the
