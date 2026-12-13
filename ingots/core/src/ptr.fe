@@ -1915,6 +1915,16 @@ pub struct StackBuffer<const N: usize> {
     inner: FixedMemBuffer<N>,
 }
 
+/// A fixed-size byte buffer allocated on the stack natively (and in
+/// linear memory's transient static arena on EVM when non-escaping).
+///
+/// Unlike `FixedMemBuffer`, `StackBuffer` does not support `into_buffer` and
+/// does not heap-allocate on native targets.
+#[cfg(target = "gpu")]
+pub struct StackBuffer<const N: usize> {
+    bytes: [u8; N],
+}
+
 #[cfg(target = "native")]
 impl<const N: usize> StackBuffer<N> {
     /// A buffer of `N` zero bytes.
@@ -1979,6 +1989,28 @@ impl<const N: usize> StackBuffer<N> {
     #[inline(always)]
     pub fn span(mut? self) -> mut? MemSpan {
         self.inner.span()
+    }
+}
+
+#[cfg(target = "gpu")]
+impl<const N: usize> StackBuffer<N> {
+    /// A buffer of `N` zero bytes.
+    #[inline(always)]
+    pub fn zeroed() -> Self {
+        Self { bytes: [0; N] }
+    }
+
+    /// A buffer of `N` bytes; the caller must write every byte before anything
+    /// reads it.
+    #[inline(always)]
+    pub unsafe fn uninit() -> Self {
+        Self { bytes: [0; N] }
+    }
+
+    /// A view over the buffer's `N` bytes.
+    #[inline(always)]
+    pub fn span(mut? self) -> mut? MemSpan {
+        self.bytes.bytes_span()
     }
 }
 
