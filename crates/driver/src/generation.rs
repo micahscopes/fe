@@ -1335,6 +1335,7 @@ fn provider_error(
             },
         ),
         NativeDeriveProviderError::WrittenHeader {
+            message,
             request,
             diagnostics,
         } => {
@@ -1346,7 +1347,7 @@ fn provider_error(
                 db,
                 &complete,
                 GenerationError {
-                    cause: "invalid derive target".into(),
+                    cause: message.into(),
                     ..fallback
                 },
             )

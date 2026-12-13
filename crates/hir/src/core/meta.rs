@@ -2138,6 +2138,7 @@ pub enum NativeDeriveProviderError<'db> {
         diagnostics: Vec<crate::analysis::ty::diagnostics::TyDiagCollection<'db>>,
     },
     WrittenHeader {
+        message: &'static str,
         request: crate::hir_def::ImplTrait<'db>,
         diagnostics: Vec<crate::analysis::ty::diagnostics::TyDiagCollection<'db>>,
     },
@@ -2161,11 +2162,15 @@ impl From<&str> for NativeDeriveProviderError<'_> {
     }
 }
 
-/// Check the bare provider path with the ordinary written type visitor.
+/// The type of a well-formed written provider path.
+#[derive(Clone, Copy, Debug)]
+pub struct WrittenDeriveProviderType<'db>(TyId<'db>);
+
+/// Check the bare provider path independently of the requested trait and subject.
 pub fn native_derive_provider_type<'db>(
     db: &'db dyn HirAnalysisDb,
     request: crate::hir_def::ImplTrait<'db>,
-) -> Result<TyId<'db>, NativeDeriveProviderError<'db>> {
+) -> Result<WrittenDeriveProviderType<'db>, NativeDeriveProviderError<'db>> {
     use crate::analysis::ty::{
         const_ty::ConstBodyLowering, ty_error::check_written_ty, ty_lower::lower_hir_ty,
     };
@@ -2180,11 +2185,12 @@ pub fn native_derive_provider_type<'db>(
     let scope = request.scope();
     let assumptions = crate::core::semantic::param_env(db, request.into());
     let hir_ty = TypeId::new(db, TypeKind::Path(Partial::Present(path)));
+    let span = request.span().derive_provider();
     let diagnostics = check_written_ty(
         db,
         scope,
         hir_ty,
-        LazyTySpan::from_written_path(request.span().derive_provider()),
+        LazyTySpan::from_written_path(span.clone()),
         assumptions,
         ConstBodyLowering::Eager,
     );
@@ -2194,7 +2200,18 @@ pub fn native_derive_provider_type<'db>(
             diagnostics,
         });
     }
-    Ok(lower_hir_ty(db, hir_ty, scope, assumptions))
+    let ty = lower_hir_ty(db, hir_ty, scope, assumptions);
+    let message = if ty.has_invalid(db) {
+        "invalid derive provider type. Check its type and constant arguments"
+    } else if !ty.is_star_kind(db) {
+        "derive provider type needs all of its type and constant arguments"
+    } else {
+        return Ok(WrittenDeriveProviderType(ty));
+    };
+    Err(NativeDeriveProviderError::ProviderType {
+        message,
+        span: span.into(),
+    })
 }
 
 fn find_requires_override_in_evidence<'db>(
@@ -2248,7 +2265,11 @@ pub fn native_derive_target<'db>(
     let goal = request.candidate_derive_trait_inst(db).map_err(|failure| {
         let diagnostics = written_derive_header_diags(db, request, Some(failure));
         if !diagnostics.is_empty() {
-            return NativeDeriveProviderError::WrittenHeader { request, diagnostics };
+            return NativeDeriveProviderError::WrittenHeader {
+                message: "invalid derive target",
+                request,
+                diagnostics,
+            };
         }
         let message = if matches!(request.ty(db).data(db), TyData::TyParam(_)) {
             "a derive header cannot implement a trait for a bare type parameter: `impl<T> Trait for T` applies to every type that meets its bounds; write this implementation by hand"
@@ -2289,7 +2310,7 @@ pub fn native_derive_provider<'db>(
     db: &'db dyn HirAnalysisDb,
     request: crate::hir_def::ImplTrait<'db>,
     input: TypeHandle<'db>,
-    provider_ty: TyId<'db>,
+    WrittenDeriveProviderType(provider_ty): WrittenDeriveProviderType<'db>,
 ) -> Result<NativeDeriveProvider<'db>, NativeDeriveProviderError<'db>> {
     use crate::analysis::ty::{
         corelib::resolve_core_trait,
@@ -2308,16 +2329,6 @@ pub fn native_derive_provider<'db>(
         message,
         span: provider_span.clone(),
     };
-    if provider_ty.has_invalid(db) {
-        return Err(type_error(
-            "invalid derive provider type. Check its type and constant arguments",
-        ));
-    }
-    if !provider_ty.is_star_kind(db) {
-        return Err(type_error(
-            "derive provider type needs all of its type and constant arguments",
-        ));
-    }
     let symbolic = provider_ty.has_param(db);
     if symbolic {
         admit_header_type_application(db, provider_ty, origin, provider_span.clone())
@@ -2374,7 +2385,7 @@ pub fn native_derive_provider<'db>(
 
     let abstract_provider = || {
         type_error(
-            "the derive provider must select an authored implementation. A header bound alone does not supply provider code",
+            "the derive provider must select an implementation with available code. A header bound alone does not supply provider code",
         )
     };
     let map_callee_err = |cause: MethodArgMapError<'db>| match cause {
@@ -2388,8 +2399,34 @@ pub fn native_derive_provider<'db>(
                 provider = provider_ty.pretty_print(db),
             ))
         }
-        cause => NativeDeriveProviderError::Message(format!(
-            "no ordinary Derive<{}> provider implementation was admitted: {cause:?}",
+        MethodArgMapError::SignatureMismatch {
+            body,
+            nominal_signature,
+            body_signature,
+            ..
+        } => {
+            if let Some(crate::hir_def::ItemKind::ImplTrait(implementation)) =
+                body.scope().parent_item(db)
+            {
+                use crate::diagnosable::Diagnosable;
+                let diagnostics = implementation.diags(db);
+                if !diagnostics.is_empty() {
+                    return NativeDeriveProviderError::WrittenHeader {
+                        message: "invalid derive provider implementation",
+                        request: implementation,
+                        diagnostics,
+                    };
+                }
+            }
+            NativeDeriveProviderError::Message(format!(
+                "the derive provider method has an incompatible signature. Expected {nominal_signature}, found {body_signature}",
+            ))
+        }
+        MethodArgMapError::DeclaredOnly(_) => {
+            type_error("the selected derive provider's code is still being generated")
+        }
+        _ => NativeDeriveProviderError::Message(format!(
+            "the provider method could not be applied for Derive<{}>",
             inst.args(db)[1].pretty_print(db),
         )),
     };

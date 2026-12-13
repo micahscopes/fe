@@ -1154,8 +1154,15 @@ impl ModuleAnalysisPass for ImplTraitAnalysisPass {
                         .to_voucher(),
                     ];
                 }
-                let mut impl_diags: Vec<_> = impl_trait
-                    .diags(db)
+                let own_diags = if !self.checked_operations.is_empty()
+                    && AuthoredOperation::impl_header(db, *impl_trait)
+                        .is_some_and(|operation| self.checked_operations.contains(&operation))
+                {
+                    Vec::new()
+                } else {
+                    impl_trait.diags(db)
+                };
+                let mut impl_diags: Vec<_> = own_diags
                     .into_iter()
                     .map(|diag| diag.to_voucher())
                     .chain(

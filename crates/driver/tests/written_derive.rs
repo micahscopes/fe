@@ -1969,34 +1969,67 @@ impl<const N: usize> Derive<trait Family> for Provider<N> {
 impl Family for Subject with (Provider<true>)
 "#;
     let file = load_standalone(&mut db, "provider_capacity", source);
-    use parser::ast::{self, prelude::*};
-    let (green, _) = parser::parse_source_file(source, parser::RecoveryMode::Recover);
-    let request = parser::SyntaxNode::new_root(green)
-        .descendants()
-        .filter_map(ast::ImplTrait::cast)
-        .find(|request| request.derive_provider().is_some())
-        .unwrap();
-    let module = db.top_mod_in(file, common::ingot::Stage::InterfaceInput);
-    let request = hir::core::meta::authored_derive_request(&db, module, &request).unwrap();
-    let provider = hir::core::meta::native_derive_provider_type(&db, request)
-        .unwrap_or_else(|_| panic!("the shared written-type visitor emitted a diagnostic"));
-    assert!(!provider.has_param(&db));
-    assert!(provider.has_invalid(&db));
-
     let error = prepare_file(&mut db, file).expect_err("invalid provider const argument must fail");
     let reported = error.located(&db);
+    let invalid_provider = "invalid derive provider type. Check its type and constant arguments";
     assert_eq!(error.individual_errors().count(), 1, "{reported}");
-    assert_eq!(
-        reported
-            .matches("invalid derive provider type. Check its type and constant arguments")
-            .count(),
-        1,
-        "{reported}",
-    );
+    assert_eq!(reported.matches(invalid_provider).count(), 1, "{reported}");
     let range = usize::from(error.range.start())..usize::from(error.range.end());
     assert_eq!(source[range].trim_end(), "Provider<true>",);
     let repaired = source.replace("Provider<true>", "Provider<1>");
     prepare_and_check_standalone(&mut db, "provider_capacity_repaired", &repaired);
+
+    let both = source.replace("for Subject with", "for MissingSubject with");
+    for (name, source, provider_error_count) in [
+        ("invalid_provider_and_target", both.clone(), 1),
+        (
+            "invalid_target_only",
+            both.replace("Provider<true>", "Provider<1>"),
+            0,
+        ),
+    ] {
+        let file = load_standalone(&mut db, name, &source);
+        let error = prepare_file(&mut db, file).expect_err("the receiver type is undefined");
+        let reported = error.located(&db);
+        assert_eq!(
+            reported.matches(invalid_provider).count(),
+            provider_error_count,
+            "{reported}"
+        );
+        assert_eq!(
+            reported.matches("`MissingSubject` is not found").count(),
+            1,
+            "{reported}"
+        );
+    }
+
+    let signature = r#"use core::derive::Derive
+use core::meta::{Code, Expr, Item, Type, empty}
+
+trait Family {}
+struct Subject {}
+struct Provider {}
+impl Derive<trait Family> for Provider {
+    const fn derive(_ subject: Type) -> Code<Expr> { quote { true } }
+}
+impl Family for Subject with (Provider)
+fn unrelated() -> u256 { false }
+"#;
+    let file = load_standalone(&mut db, "invalid_provider_signature", signature);
+    let error = prepare_file(&mut db, file).expect_err("the provider signature is invalid");
+    let reported = error.located(&db);
+    assert_eq!(reported.matches("error[6-0008]").count(), 1, "{reported}");
+    assert_eq!(reported.matches("error[8-0000]").count(), 1, "{reported}");
+    assert!(!reported.contains("SignatureMismatch"), "{reported}");
+    let repaired = signature.replace(
+        "Code<Expr> { quote { true } }",
+        "Code<Item> { empty<Item>() }",
+    );
+    let file = load_standalone(&mut db, "repaired_provider_signature", &repaired);
+    assert!(prepare_file(&mut db, file).unwrap());
+    let reported = collect_file_diagnostics(&db, file);
+    assert_eq!(reported.matches("error[6-0008]").count(), 0, "{reported}");
+    assert_eq!(reported.matches("error[8-0000]").count(), 1, "{reported}");
 }
 
 #[test]
