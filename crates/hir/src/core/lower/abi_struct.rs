@@ -14,10 +14,10 @@ use crate::{
     hir_def::{
         AssocConstDef, AttrListId, BindingMarker, Body, BodyKind, Expr, ExprId, FieldDefListId,
         FuncModifiers, FuncParam, FuncParamMode, FuncParamName, GenericArgListId,
-        GenericParamListId, IdentId, ImplTrait, LitKind, ModeMarker, Partial, Pat, PathId,
-        PathKind, Stmt, StringId, Struct, TrackedItemVariant, TraitRefId, TupleTypeId, TypeBound,
-        TypeId, TypeKind, Visibility, WhereClauseId, WhereClausePredicate, WherePredicate,
-        expr::CallArg,
+        GenericParamListId, IdentId, ImplTrait, ImplTraitModifiers, LitKind, ModeMarker, Partial,
+        Pat, PathId, PathKind, Stmt, StringId, Struct, TrackedItemVariant, TraitRefId, TupleTypeId,
+        TypeBound, TypeId, TypeKind, Visibility, WhereClauseId, WhereClausePredicate,
+        WherePredicate, expr::CallArg,
     },
     span::{AbiStructDesugared, HirOrigin},
 };
@@ -573,6 +573,7 @@ fn lower_sol_compat_impl<'db>(
             Expr::Tuple(elems.iter().map(|(_, expr)| *expr).collect()),
             origin.clone(),
         );
+        let quote_origins = body_ctxt.take_quote_origins();
         let body = Body::new(
             db,
             body_id,
@@ -584,6 +585,7 @@ fn lower_sol_compat_impl<'db>(
             body_ctxt.pats,
             body_ctxt.f_ctxt.top_mod(),
             body_ctxt.f_ctxt.lazy_func(),
+            quote_origins,
             body_ctxt.source_map,
             origin.clone(),
         );
@@ -601,6 +603,7 @@ fn lower_sol_compat_impl<'db>(
             ty: Partial::Present(self_s),
             value: Partial::Present(body),
             vis: Visibility::Public,
+            generated: None,
         };
         let types = vec![builder.assoc_ty("S", Partial::Present(tuple_ty))];
         ImplTrait::new(
@@ -615,7 +618,7 @@ fn lower_sol_compat_impl<'db>(
             false,
             vec![sol_type],
             vec![],
-            false,
+            ImplTraitModifiers::default(),
             builder.top_mod(),
             builder.origin(),
         )
