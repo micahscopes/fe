@@ -2021,7 +2021,7 @@ impl<'db> TyChecker<'db> {
         if let Some(const_ref) = self.env.expr_const_ref(expr)
             && let Some(const_ref) =
                 resolve_semantic_const_ref(self.db, const_ref, expected, SemOrigin::Expr(expr))
-            && let EvalOutcome::Ready(value) = eval_const_ref(self.db, const_ref)
+            && let EvalOutcome::Ready(value) = eval_const_ref(self.db, const_ref).outcome
             && let SemConstValue::Scalar {
                 value: SemConstScalar::Int { value },
                 ..
@@ -5388,7 +5388,8 @@ impl<'db> TyChecker<'db> {
                     const_ty,
                     CtfeConfig::default(),
                     SemOrigin::Synthetic
-                ),
+                )
+                .outcome,
                 EvalOutcome::Failed(_)
             )
     }
