@@ -1,0 +1,2329 @@
+//! Compiler-issued compile-time reflection handles (`core::meta::Type`,
+//! `core::meta::Field`, `core::meta::Variant`) and their single authority check.
+//!
+//! No user constructor issues these values. All reflection queries share one
+//! structural authority check against the requesting scope, preserving authored
+//! provenance for private and dependency definitions without exposing
+//! implementation sets or layout internals.
+
+use num_bigint::Sign;
+use parser::ast::{self, prelude::*};
+use salsa::SalsaValue;
+
+use crate::{
+    analysis::{
+        HirAnalysisDb,
+        name_resolution::is_scope_visible_from,
+        semantic::{SemConstId, SemConstScalar, SemConstValue},
+        ty::{
+            adt_def::{AdtRef, instantiate_adt_field_shape},
+            const_ty::ConstTyData,
+            corelib::resolve_lib_type_path,
+            ty_def::{PrimTy, TyBase, TyData, TyId, TyParam},
+        },
+    },
+    hir_def::{Enum, EnumVariant, FieldParent, IdentId, Struct, VariantKind, scope_graph::ScopeId},
+    span::HirOrigin,
+};
+
+const META_CARRIER_PATHS: &[&str] = &[
+    "core::meta::Type",
+    "core::meta::Field",
+    "core::meta::Variant",
+    "core::meta::Code",
+];
+
+/// Pack a compiler-issued `TypeHandle` as the canonical `core::meta::Type`
+/// constant argument for provider CTFE evaluation.
+pub fn type_handle_argument<'db>(
+    db: &'db dyn HirAnalysisDb,
+    handle: TypeHandle<'db>,
+) -> Option<SemConstId<'db>> {
+    let carrier = resolve_lib_type_path(db, handle.requesting_scope(), "core::meta::Type")?;
+    Some(SemConstId::new(
+        db,
+        SemConstValue::Meta {
+            ty: carrier,
+            value: MetaValue::Type(handle),
+        },
+    ))
+}
+
+/// First compile-time-only carrier type (`core::meta::{Type, Field, Variant, Code<K>}`)
+/// reached inside `ty`, if any.
+pub fn ty_contains_meta_carrier<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> Option<TyId<'db>> {
+    fn visit<'db>(
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+        seen_adts: &mut rustc_hash::FxHashSet<crate::analysis::ty::adt_def::AdtDef<'db>>,
+    ) -> Option<TyId<'db>> {
+        let ty = ty.as_view(db).unwrap_or(ty);
+        if is_canonical_meta_carrier_ty(db, ty) {
+            return Some(ty);
+        }
+        let (base, args) = ty.decompose_ty_app(db);
+        if let TyData::TyBase(TyBase::Adt(adt)) = base.data(db)
+            && seen_adts.insert(*adt)
+        {
+            for (variant, fields) in adt.fields(db).iter().enumerate() {
+                for field in 0..fields.num_types() {
+                    let field_ty = instantiate_adt_field_shape(db, *adt, variant, field, args);
+                    if let Some(meta) = visit(db, field_ty, seen_adts) {
+                        return Some(meta);
+                    }
+                }
+            }
+        }
+        for &arg in args {
+            if let Some(meta) = visit(db, arg, seen_adts) {
+                return Some(meta);
+            }
+        }
+        if let TyData::AssocTy(assoc) = ty.data(db) {
+            for &arg in assoc.trait_.args(db) {
+                if let Some(meta) = visit(db, arg, seen_adts) {
+                    return Some(meta);
+                }
+            }
+        }
+        None
+    }
+
+    visit(db, ty, &mut rustc_hash::FxHashSet::default())
+}
+
+/// Whether `ty` is one of the canonical compile-time carrier types in `core::meta`.
+pub fn is_canonical_meta_carrier_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    let ty = ty.as_view(db).unwrap_or(ty);
+    let (base, _) = ty.decompose_ty_app(db);
+    let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
+        return false;
+    };
+    let scope = adt.scope(db);
+    META_CARRIER_PATHS
+        .iter()
+        .any(|path| resolve_lib_type_path(db, scope, path) == Some(base))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub enum DeclaredOwner<'db> {
+    Struct(Struct<'db>),
+    Enum(Enum<'db>),
+}
+
+impl<'db> DeclaredOwner<'db> {
+    pub fn scope(self) -> ScopeId<'db> {
+        match self {
+            Self::Struct(s) => s.scope(),
+            Self::Enum(e) => e.scope(),
+        }
+    }
+
+    pub fn adt_ref(self) -> AdtRef<'db> {
+        match self {
+            Self::Struct(s) => AdtRef::Struct(s),
+            Self::Enum(e) => AdtRef::Enum(e),
+        }
+    }
+}
+
+/// Authored field provenance carried on `TypeHandle` when obtained from
+/// `field_type(f)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub struct FieldProvenance<'db> {
+    pub owner_ty: TyId<'db>,
+    pub declared: Option<DeclaredOwner<'db>>,
+    pub variant_index: Option<usize>,
+    pub field_index: usize,
+}
+
+/// How a compiler-issued `TypeHandle` was obtained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub enum TypeOrigin<'db> {
+    /// Subject type passed into a derive provider.
+    Subject,
+    /// Type obtained via `core::meta::type_of<T>()`.
+    TypeOf { scope: ScopeId<'db> },
+    /// Field type obtained via `core::meta::field_type(f)`.
+    FieldOf(FieldProvenance<'db>),
+}
+
+/// Single compiler-issued handle backing `core::meta::Type`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub struct TypeHandle<'db> {
+    ty: TyId<'db>,
+    requesting_scope: ScopeId<'db>,
+    origin: TypeOrigin<'db>,
+}
+
+/// Distinct enum variant identity backing `core::meta::Variant`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub struct VariantHandle<'db> {
+    owner: TypeHandle<'db>,
+    enum_: Enum<'db>,
+    index: usize,
+}
+
+/// Owner of a reflected field identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub enum FieldOwner<'db> {
+    Struct {
+        owner: TypeHandle<'db>,
+        struct_: Struct<'db>,
+    },
+    Tuple {
+        owner: TypeHandle<'db>,
+        arity: usize,
+    },
+    Variant(VariantHandle<'db>),
+}
+
+/// Distinct field identity backing `core::meta::Field`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub struct FieldHandle<'db> {
+    owner: FieldOwner<'db>,
+    index: usize,
+}
+
+/// Compiler-issued reflection payload carried in `SemConstValue::Meta`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub enum MetaValue<'db> {
+    Type(TypeHandle<'db>),
+    Variant(VariantHandle<'db>),
+    Field(FieldHandle<'db>),
+}
+
+impl<'db> MetaValue<'db> {
+    pub(crate) fn scope(self) -> ScopeId<'db> {
+        match self {
+            Self::Type(ty) => ty.requesting_scope(),
+            Self::Variant(variant) => variant.owner().requesting_scope(),
+            Self::Field(field) => field.owner_type().requesting_scope(),
+        }
+    }
+
+    pub(crate) fn carrier_path(self) -> &'static str {
+        match self {
+            Self::Type(_) => "core::meta::Type",
+            Self::Variant(_) => "core::meta::Variant",
+            Self::Field(_) => "core::meta::Field",
+        }
+    }
+
+    pub fn validate(self, db: &'db dyn HirAnalysisDb) -> Result<(), &'static str> {
+        match self {
+            Self::Type(handle) => handle.validate(db),
+            Self::Variant(handle) => handle.validate(db),
+            Self::Field(handle) => handle.validate(db),
+        }
+    }
+}
+
+/// Verify that a `SemConstValue::Meta` carries its canonical compiler-issued
+/// carrier type and valid payload.
+pub fn verify_meta_value<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    value: MetaValue<'db>,
+) -> Result<(), &'static str> {
+    let expected = resolve_lib_type_path(db, value.scope(), value.carrier_path())
+        .ok_or("missing core::meta carrier type")?;
+    if ty != expected {
+        return Err("compile-time metadata carrier type mismatch");
+    }
+    value.validate(db)
+}
+
+/// Whether every compile-time metadata carrier leaf inside `value` is a valid
+/// compiler-issued `SemConstValue::Meta` value (and never a forged aggregate).
+pub fn issued_metadata_leaves<'db>(db: &'db dyn HirAnalysisDb, value: SemConstId<'db>) -> bool {
+    match value.value(db) {
+        SemConstValue::Meta { ty, value } => verify_meta_value(db, *ty, *value).is_ok(),
+        SemConstValue::ItemCode { ty, code } => {
+            code_kind_from_ty(db, *ty) == Some(code.kind()) && code.validate(db).is_ok()
+        }
+        SemConstValue::Unit | SemConstValue::Scalar { .. } => true,
+        SemConstValue::Description(..) => false,
+        SemConstValue::Tuple { elems, .. } | SemConstValue::Array { elems, .. } => elems
+            .iter()
+            .copied()
+            .all(|elem| issued_metadata_leaves(db, elem)),
+        SemConstValue::Struct { ty, fields } | SemConstValue::Enum { ty, fields, .. } => {
+            !is_canonical_meta_carrier_ty(db, *ty)
+                && fields
+                    .iter()
+                    .copied()
+                    .all(|field| issued_metadata_leaves(db, field))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReflectionError<'db> {
+    NotConcrete,
+    InvalidType,
+    TypeParameter,
+    NotProduct,
+    NotEnum,
+    NotAuthored,
+    InvalidField,
+    InvisibleType,
+    InvisibleField,
+    InvisibleVariant,
+    FieldOutOfBounds,
+    VariantOutOfBounds,
+    PendingProvider(crate::hir_def::ImplTrait<'db>),
+}
+
+impl ReflectionError<'_> {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NotConcrete => "reflection requires a concrete `*`-kinded type",
+            Self::InvalidType => "reflected type is invalid",
+            Self::TypeParameter => "cannot structurally inspect an abstract type parameter",
+            Self::NotProduct => "expected a struct or tuple type with fields",
+            Self::NotEnum => "expected an enum type with variants",
+            Self::NotAuthored => "reflection requires an authored type declaration",
+            Self::InvalidField => "reflected type contains an invalid field type",
+            Self::InvisibleType => "reflected type is not visible from the request",
+            Self::InvisibleField => "reflected type has a field not visible from the request",
+            Self::InvisibleVariant => "reflected enum has a variant not visible from the request",
+            Self::FieldOutOfBounds => "field index out of bounds",
+            Self::VariantOutOfBounds => "variant index out of bounds",
+            Self::PendingProvider(_) => {
+                "cannot structurally inspect a type whose definition depends on an unfinished derive interface; defer this read to `derive` or author the associated type explicitly"
+            }
+        }
+    }
+}
+
+/// Authorized structural classification of a `TypeHandle`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StructuralShape<'db> {
+    Struct(Struct<'db>),
+    Enum(Enum<'db>),
+    Tuple(usize),
+    Other,
+}
+
+/// Single authoritative structural check for all reflection operations.
+///
+/// Checks that `handle.ty()` is a concrete, valid, non-parameter `*`-kinded
+/// type, and for authored structs/enums verifies that the type, every variant,
+/// and every field is visible from `handle.requesting_scope()` and has a valid
+/// instantiated field type.
+pub fn authorize_structural_reflection<'db>(
+    db: &'db dyn HirAnalysisDb,
+    handle: TypeHandle<'db>,
+) -> Result<StructuralShape<'db>, ReflectionError<'db>> {
+    let ty = handle.ty();
+    let requesting_scope = handle.requesting_scope();
+    if ty.has_invalid(db) {
+        return Err(ReflectionError::InvalidType);
+    }
+    if !ty.is_star_kind(db) {
+        return Err(ReflectionError::NotConcrete);
+    }
+    match ty.data(db) {
+        TyData::TyParam(_) => return Err(ReflectionError::TypeParameter),
+        TyData::AssocTy(_) | TyData::QualifiedTy(_) => {
+            if let Some(pending) = crate::analysis::ty::normalize::pending_provider_origin(
+                db,
+                requesting_scope,
+                crate::analysis::ty::trait_resolution::PredicateListId::empty_list(db),
+                ty,
+            ) {
+                return Err(ReflectionError::PendingProvider(pending));
+            }
+            return Err(ReflectionError::NotConcrete);
+        }
+        TyData::TyVar(_) => {
+            return Err(ReflectionError::NotConcrete);
+        }
+        _ => {}
+    }
+    let (base, args) = ty.decompose_ty_app(db);
+    match base.data(db) {
+        TyData::TyBase(TyBase::Adt(adt)) => match adt.adt_ref(db) {
+            AdtRef::Struct(s) => {
+                if !s.origin(db).is_authored() {
+                    return Err(ReflectionError::NotAuthored);
+                }
+                if !is_scope_visible_from(db, s.scope(), requesting_scope) {
+                    return Err(ReflectionError::InvisibleType);
+                }
+                let count = s.hir_fields(db).data(db).len();
+                for i in 0..count {
+                    if !is_scope_visible_from(
+                        db,
+                        ScopeId::Field(FieldParent::Struct(s), i as u16),
+                        requesting_scope,
+                    ) {
+                        return Err(ReflectionError::InvisibleField);
+                    }
+                }
+                for i in 0..count {
+                    if instantiate_adt_field_shape(db, *adt, 0, i, args).has_invalid(db) {
+                        return Err(ReflectionError::InvalidField);
+                    }
+                }
+                Ok(StructuralShape::Struct(s))
+            }
+            AdtRef::Enum(e) => {
+                if !matches!(e.origin(db), HirOrigin::Raw(_)) {
+                    return Err(ReflectionError::NotAuthored);
+                }
+                if !is_scope_visible_from(db, e.scope(), requesting_scope) {
+                    return Err(ReflectionError::InvisibleType);
+                }
+                let variants = e.variants_list(db).data(db);
+                for (v_idx, variant) in variants.iter().enumerate() {
+                    if !is_scope_visible_from(
+                        db,
+                        ScopeId::Variant(EnumVariant::new(e, v_idx)),
+                        requesting_scope,
+                    ) {
+                        return Err(ReflectionError::InvisibleVariant);
+                    }
+                    if let VariantKind::Record(fields) = variant.kind {
+                        for f_idx in 0..fields.data(db).len() {
+                            if !is_scope_visible_from(
+                                db,
+                                ScopeId::Field(
+                                    FieldParent::Variant(EnumVariant::new(e, v_idx)),
+                                    f_idx as u16,
+                                ),
+                                requesting_scope,
+                            ) {
+                                return Err(ReflectionError::InvisibleField);
+                            }
+                        }
+                    }
+                }
+                for (v_idx, fields) in adt.fields(db).iter().enumerate() {
+                    for f_idx in 0..fields.num_types() {
+                        if instantiate_adt_field_shape(db, *adt, v_idx, f_idx, args).has_invalid(db)
+                        {
+                            return Err(ReflectionError::InvalidField);
+                        }
+                    }
+                }
+                Ok(StructuralShape::Enum(e))
+            }
+        },
+        TyData::TyBase(TyBase::Prim(PrimTy::Tuple(arity))) => {
+            if args.len() != *arity {
+                return Err(ReflectionError::NotConcrete);
+            }
+            if args.iter().any(|elem| elem.has_invalid(db)) {
+                return Err(ReflectionError::InvalidField);
+            }
+            Ok(StructuralShape::Tuple(*arity))
+        }
+        TyData::TyBase(_) | TyData::Never => Ok(StructuralShape::Other),
+        _ => Err(ReflectionError::NotConcrete),
+    }
+}
+
+impl<'db> TypeHandle<'db> {
+    /// Issue a subject `Type` handle for `requesting_scope`.
+    /// Carrying or splicing a `Type` identity does not open its structure;
+    /// structural authority is checked lazily when opening a view.
+    pub fn for_subject(
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+        requesting_scope: ScopeId<'db>,
+    ) -> Result<Self, ReflectionError<'db>> {
+        if ty.has_invalid(db) {
+            return Err(ReflectionError::InvalidType);
+        }
+        Ok(Self {
+            ty,
+            requesting_scope,
+            origin: TypeOrigin::Subject,
+        })
+    }
+
+    /// Issue a `Type` handle for `core::meta::type_of<T>()`.
+    /// Does not require `T` to be structurally inspectable (e.g. `T` may be a
+    /// type parameter or an unreduced projection); structural queries authorize
+    /// lazily on demand.
+    pub fn for_type_of(
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+        requesting_scope: ScopeId<'db>,
+        call_scope: ScopeId<'db>,
+    ) -> Result<Self, ReflectionError<'db>> {
+        if ty.has_invalid(db) {
+            return Err(ReflectionError::InvalidType);
+        }
+        Ok(Self {
+            ty,
+            requesting_scope,
+            origin: TypeOrigin::TypeOf { scope: call_scope },
+        })
+    }
+
+    pub fn ty(self) -> TyId<'db> {
+        self.ty
+    }
+
+    pub fn requesting_scope(self) -> ScopeId<'db> {
+        self.requesting_scope
+    }
+
+    pub fn origin(self) -> TypeOrigin<'db> {
+        self.origin
+    }
+
+    pub fn validate(self, db: &'db dyn HirAnalysisDb) -> Result<(), &'static str> {
+        if self.ty.has_invalid(db) {
+            return Err("type handle contains an invalid type");
+        }
+        Ok(())
+    }
+
+    pub fn is_struct(self, db: &'db dyn HirAnalysisDb) -> Result<bool, ReflectionError<'db>> {
+        Ok(matches!(
+            authorize_structural_reflection(db, self)?,
+            StructuralShape::Struct(_)
+        ))
+    }
+
+    pub fn is_enum(self, db: &'db dyn HirAnalysisDb) -> Result<bool, ReflectionError<'db>> {
+        Ok(matches!(
+            authorize_structural_reflection(db, self)?,
+            StructuralShape::Enum(_)
+        ))
+    }
+
+    pub fn is_tuple(self, db: &'db dyn HirAnalysisDb) -> Result<bool, ReflectionError<'db>> {
+        Ok(matches!(
+            authorize_structural_reflection(db, self)?,
+            StructuralShape::Tuple(_)
+        ))
+    }
+
+    pub fn field_count(self, db: &'db dyn HirAnalysisDb) -> Result<usize, ReflectionError<'db>> {
+        match authorize_structural_reflection(db, self)? {
+            StructuralShape::Struct(s) => Ok(s.hir_fields(db).data(db).len()),
+            StructuralShape::Tuple(arity) => Ok(arity),
+            StructuralShape::Enum(_) | StructuralShape::Other => Err(ReflectionError::NotProduct),
+        }
+    }
+
+    pub fn field(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        index: usize,
+    ) -> Result<FieldHandle<'db>, ReflectionError<'db>> {
+        match authorize_structural_reflection(db, self)? {
+            StructuralShape::Struct(s) => {
+                if index >= s.hir_fields(db).data(db).len() {
+                    return Err(ReflectionError::FieldOutOfBounds);
+                }
+                Ok(FieldHandle {
+                    owner: FieldOwner::Struct {
+                        owner: self,
+                        struct_: s,
+                    },
+                    index,
+                })
+            }
+            StructuralShape::Tuple(arity) => {
+                if index >= arity {
+                    return Err(ReflectionError::FieldOutOfBounds);
+                }
+                Ok(FieldHandle {
+                    owner: FieldOwner::Tuple { owner: self, arity },
+                    index,
+                })
+            }
+            StructuralShape::Enum(_) | StructuralShape::Other => Err(ReflectionError::NotProduct),
+        }
+    }
+
+    pub fn variant_count(self, db: &'db dyn HirAnalysisDb) -> Result<usize, ReflectionError<'db>> {
+        match authorize_structural_reflection(db, self)? {
+            StructuralShape::Enum(e) => Ok(e.variants_list(db).data(db).len()),
+            _ => Err(ReflectionError::NotEnum),
+        }
+    }
+
+    pub fn variant(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        index: usize,
+    ) -> Result<VariantHandle<'db>, ReflectionError<'db>> {
+        let StructuralShape::Enum(e) = authorize_structural_reflection(db, self)? else {
+            return Err(ReflectionError::NotEnum);
+        };
+        if index >= e.variants_list(db).data(db).len() {
+            return Err(ReflectionError::VariantOutOfBounds);
+        }
+        Ok(VariantHandle {
+            owner: self,
+            enum_: e,
+            index,
+        })
+    }
+}
+
+impl<'db> VariantHandle<'db> {
+    pub fn owner(self) -> TypeHandle<'db> {
+        self.owner
+    }
+
+    pub fn enum_def(self) -> Enum<'db> {
+        self.enum_
+    }
+
+    pub fn index(self) -> usize {
+        self.index
+    }
+
+    pub fn kind(self, db: &'db dyn HirAnalysisDb) -> VariantKind<'db> {
+        self.enum_.variants_list(db).data(db)[self.index].kind
+    }
+
+    pub fn is_unit(self, db: &'db dyn HirAnalysisDb) -> bool {
+        matches!(self.kind(db), VariantKind::Unit)
+    }
+
+    pub fn is_tuple(self, db: &'db dyn HirAnalysisDb) -> bool {
+        matches!(self.kind(db), VariantKind::Tuple(_))
+    }
+
+    pub fn is_record(self, db: &'db dyn HirAnalysisDb) -> bool {
+        matches!(self.kind(db), VariantKind::Record(_))
+    }
+
+    pub fn field_count(self, db: &'db dyn HirAnalysisDb) -> usize {
+        match self.kind(db) {
+            VariantKind::Unit => 0,
+            VariantKind::Tuple(elems) => elems.data(db).len(),
+            VariantKind::Record(fields) => fields.data(db).len(),
+        }
+    }
+
+    pub fn field(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        index: usize,
+    ) -> Result<FieldHandle<'db>, ReflectionError<'db>> {
+        if index >= self.field_count(db) {
+            return Err(ReflectionError::FieldOutOfBounds);
+        }
+        Ok(FieldHandle {
+            owner: FieldOwner::Variant(self),
+            index,
+        })
+    }
+
+    pub fn validate(self, db: &'db dyn HirAnalysisDb) -> Result<(), &'static str> {
+        self.owner
+            .variant(db, self.index)
+            .map_err(|e| e.message())?;
+        Ok(())
+    }
+}
+
+impl<'db> FieldHandle<'db> {
+    pub fn owner(self) -> FieldOwner<'db> {
+        self.owner
+    }
+
+    pub fn owner_type(self) -> TypeHandle<'db> {
+        match self.owner {
+            FieldOwner::Struct { owner, .. } | FieldOwner::Tuple { owner, .. } => owner,
+            FieldOwner::Variant(variant) => variant.owner(),
+        }
+    }
+
+    pub fn index(self) -> usize {
+        self.index
+    }
+
+    pub fn name(self, db: &'db dyn HirAnalysisDb) -> Option<IdentId<'db>> {
+        match self.owner {
+            FieldOwner::Struct { struct_, .. } => struct_
+                .hir_fields(db)
+                .data(db)
+                .get(self.index)
+                .and_then(|field| field.name.to_opt()),
+            FieldOwner::Tuple { .. } => None,
+            FieldOwner::Variant(variant) => match variant.kind(db) {
+                VariantKind::Record(fields) => fields
+                    .data(db)
+                    .get(self.index)
+                    .and_then(|field| field.name.to_opt()),
+                VariantKind::Unit | VariantKind::Tuple(_) => None,
+            },
+        }
+    }
+
+    /// Instantiated type of this field.
+    pub fn ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
+        match self.owner {
+            FieldOwner::Struct { owner, .. } => {
+                let (base, args) = owner.ty().decompose_ty_app(db);
+                let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
+                    unreachable!("validated struct field has ADT owner");
+                };
+                instantiate_adt_field_shape(db, *adt, 0, self.index, args)
+            }
+            FieldOwner::Tuple { owner, .. } => owner.ty().decompose_ty_app(db).1[self.index],
+            FieldOwner::Variant(variant) => {
+                let (base, args) = variant.owner().ty().decompose_ty_app(db);
+                let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
+                    unreachable!("validated variant field has ADT owner");
+                };
+                instantiate_adt_field_shape(db, *adt, variant.index(), self.index, args)
+            }
+        }
+    }
+
+    /// Obtain the compiler-issued `core::meta::Type` handle for this field's type,
+    /// retaining authored field provenance and requesting scope.
+    pub fn field_type(self, db: &'db dyn HirAnalysisDb) -> TypeHandle<'db> {
+        let owner_ty = self.owner_type().ty();
+        let (declared, variant_index) = match self.owner {
+            FieldOwner::Struct { struct_, .. } => (Some(DeclaredOwner::Struct(struct_)), None),
+            FieldOwner::Tuple { .. } => (None, None),
+            FieldOwner::Variant(variant) => (
+                Some(DeclaredOwner::Enum(variant.enum_def())),
+                Some(variant.index()),
+            ),
+        };
+        TypeHandle {
+            ty: self.ty(db),
+            requesting_scope: self.owner_type().requesting_scope(),
+            origin: TypeOrigin::FieldOf(FieldProvenance {
+                owner_ty,
+                declared,
+                variant_index,
+                field_index: self.index,
+            }),
+        }
+    }
+
+    pub fn validate(self, db: &'db dyn HirAnalysisDb) -> Result<(), &'static str> {
+        match self.owner {
+            FieldOwner::Struct { owner, .. } | FieldOwner::Tuple { owner, .. } => {
+                owner.field(db, self.index).map_err(|e| e.message())?;
+            }
+            FieldOwner::Variant(variant) => {
+                variant.validate(db)?;
+                variant.field(db, self.index).map_err(|e| e.message())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether `ty` is concrete except for parameters owned by `header`.
+pub(crate) fn ground_over_header<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    header: Option<ScopeId<'db>>,
+) -> bool {
+    if ty.has_invalid(db) {
+        return false;
+    }
+    match ty.data(db) {
+        TyData::TyVar(_) | TyData::AssocTy(_) | TyData::Invalid(_) => false,
+        TyData::TyParam(param) => header.is_some_and(|owner| param.owner == owner),
+        TyData::ConstTy(const_ty) => match const_ty.data(db) {
+            ConstTyData::Value(verified) => matches!(
+                verified.value().value(db),
+                SemConstValue::Scalar {
+                    value: SemConstScalar::Int { .. } | SemConstScalar::Bool(_),
+                    ..
+                }
+            ),
+            ConstTyData::TyParam(param, _) => header.is_some_and(|owner| param.owner == owner),
+            _ => false,
+        },
+        TyData::TyApp(lhs, rhs) => {
+            ground_over_header(db, *lhs, header) && ground_over_header(db, *rhs, header)
+        }
+        TyData::TyBase(_) | TyData::Never => true,
+        TyData::QualifiedTy(_) => false,
+    }
+}
+
+fn adt_is_identity_over_own_params<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    let (base, args) = ty.decompose_ty_app(db);
+    let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
+        return false;
+    };
+    args == adt.params(db)
+}
+
+fn freeze_decl_ref<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: DeclaredOwner<'db>,
+) -> Result<
+    (
+        common::generation::FrozenDeclKind,
+        common::generation::FrozenDeclRef,
+    ),
+    &'static str,
+> {
+    use common::generation::{FrozenDeclKind, FrozenDeclRef};
+    match owner {
+        DeclaredOwner::Struct(s) => {
+            let top_mod = s.top_mod(db);
+            let root = crate::lower::top_mod_ast(db, top_mod);
+            let range = s
+                .origin(db)
+                .authored_range(root.syntax())
+                .ok_or("struct declaration is not authored")?;
+            let file = top_mod
+                .file(db)
+                .url(db)
+                .ok_or("struct declaration has no source URL")?;
+            Ok((FrozenDeclKind::Struct, FrozenDeclRef { file, range }))
+        }
+        DeclaredOwner::Enum(e) => {
+            let top_mod = e.top_mod(db);
+            let root = crate::lower::top_mod_ast(db, top_mod);
+            let HirOrigin::Raw(ptr) = e.origin(db) else {
+                return Err("enum declaration is not authored");
+            };
+            let range = ptr.to_node(root.syntax()).syntax().text_range();
+            let file = top_mod
+                .file(db)
+                .url(db)
+                .ok_or("enum declaration has no source URL")?;
+            Ok((FrozenDeclKind::Enum, FrozenDeclRef { file, range }))
+        }
+    }
+}
+
+fn freeze_trait_decl_ref<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: crate::hir_def::Trait<'db>,
+) -> Result<common::generation::FrozenDeclRef, &'static str> {
+    let top_mod = trait_.top_mod(db);
+    let root = crate::lower::top_mod_ast(db, top_mod);
+    let HirOrigin::Raw(ptr) = trait_.origin(db) else {
+        return Err("trait declaration is not authored");
+    };
+    let range = ptr.to_node(root.syntax()).syntax().text_range();
+    let file = top_mod
+        .file(db)
+        .url(db)
+        .ok_or("trait declaration has no source URL")?;
+    Ok(common::generation::FrozenDeclRef { file, range })
+}
+
+fn header_param_index<'db>(
+    db: &'db dyn HirAnalysisDb,
+    param: &TyParam<'db>,
+    header: Option<ScopeId<'db>>,
+) -> Option<usize> {
+    if param.is_implicit() {
+        return None;
+    }
+    if let Some(owner) = header {
+        return (param.owner == owner).then(|| param.original_idx(db));
+    }
+    match param.scope(db) {
+        ScopeId::GenericParam(crate::hir_def::ItemKind::ImplTrait(_), index) => {
+            Some(index as usize)
+        }
+        _ => None,
+    }
+}
+
+fn freeze_scalar<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    scalar: &SemConstScalar,
+) -> Result<common::generation::FrozenScalar, &'static str> {
+    use common::generation::FrozenScalar;
+    match scalar {
+        SemConstScalar::Bool(value) => Ok(FrozenScalar::Bool(*value)),
+        SemConstScalar::Int { value } => {
+            let TyData::TyBase(TyBase::Prim(primitive)) = ty.data(db) else {
+                return Err("integer splice must have a completed primitive type");
+            };
+            if !primitive.is_integral() {
+                return Err("integer splice must have a completed primitive type");
+            }
+            let hir_primitive = crate::hir_def::prim_ty::PrimTy::all_types()
+                .iter()
+                .find(|candidate| TyBase::from(**candidate) == TyBase::Prim(*primitive))
+                .expect("integral semantic primitive has a HIR primitive");
+            let primitive = hir_primitive.name(db).data(db).to_string();
+            let (sign, bytes) = value.to_bytes_be();
+            Ok(FrozenScalar::Int {
+                negative: sign == Sign::Minus,
+                bytes,
+                primitive,
+            })
+        }
+        SemConstScalar::Bytes(_) => {
+            Err("bounded output copying supports boolean and integer splices")
+        }
+    }
+}
+
+fn freeze_generic_arg<'db>(
+    db: &'db dyn HirAnalysisDb,
+    arg: TyId<'db>,
+    header: Option<ScopeId<'db>>,
+) -> Result<common::generation::FrozenGenericArg, &'static str> {
+    use common::generation::{FrozenConst, FrozenGenericArg};
+    if let TyData::ConstTy(const_ty) = arg.data(db) {
+        let frozen = match const_ty.data(db) {
+            ConstTyData::TyParam(param, _) => {
+                let idx = header_param_index(db, param, header)
+                    .ok_or("const generic parameter does not belong to the requesting header")?;
+                FrozenConst::HeaderParam(idx)
+            }
+            _ => {
+                let evaluated = const_ty.evaluate(db, None);
+                let ConstTyData::Value(verified) = evaluated.data(db) else {
+                    return Err("const generic argument must be evaluated or a header parameter");
+                };
+                match verified.value().value(db) {
+                    SemConstValue::Scalar { ty, value } => {
+                        FrozenConst::Value(freeze_scalar(db, *ty, value)?)
+                    }
+                    _ => {
+                        return Err("const generic argument must be a boolean or integer scalar");
+                    }
+                }
+            }
+        };
+        return Ok(FrozenGenericArg::Const(frozen));
+    }
+    Ok(FrozenGenericArg::Type(freeze_raw_ty(db, arg, header)?))
+}
+
+/// Freeze a raw `TyId` into a stage-independent `FrozenTy`.
+pub(crate) fn freeze_raw_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    header: Option<ScopeId<'db>>,
+) -> Result<common::generation::FrozenTy, &'static str> {
+    use crate::analysis::ty::AddressSpace;
+    use common::generation::FrozenTy;
+    if ty.has_invalid(db) {
+        return Err("cannot freeze an invalid type");
+    }
+    match ty.data(db) {
+        TyData::TyParam(param) => {
+            let idx = header_param_index(db, param, header)
+                .ok_or("type parameter does not belong to the requesting header")?;
+            return Ok(FrozenTy::HeaderParam(idx));
+        }
+        TyData::Never => return Ok(FrozenTy::Never),
+        TyData::AssocTy(assoc) => {
+            let trait_decl = freeze_trait_decl_ref(db, assoc.trait_.def(db))?;
+            let args = assoc.trait_.args(db);
+            let Some((&self_ty, rest)) = args.split_first() else {
+                return Err("associated type projection has no self type");
+            };
+            let frozen_self = freeze_raw_ty(db, self_ty, header)?;
+            let frozen_args = rest
+                .iter()
+                .map(|&arg| freeze_generic_arg(db, arg, header))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(FrozenTy::AssocTy {
+                self_ty: Box::new(frozen_self),
+                trait_decl,
+                trait_args: frozen_args,
+                name: assoc.name.data(db).to_string(),
+            });
+        }
+        _ => {}
+    }
+    let (base, args) = ty.decompose_ty_app(db);
+    match base.data(db) {
+        TyData::TyBase(TyBase::Adt(adt)) => {
+            let owner = match adt.adt_ref(db) {
+                AdtRef::Struct(s) => DeclaredOwner::Struct(s),
+                AdtRef::Enum(e) => DeclaredOwner::Enum(e),
+            };
+            let (kind, decl) = freeze_decl_ref(db, owner)?;
+            let frozen_args = if args == adt.params(db) && header.is_none() {
+                None
+            } else {
+                Some(
+                    args.iter()
+                        .map(|&arg| freeze_generic_arg(db, arg, header))
+                        .collect::<Result<Vec<_>, _>>()?,
+                )
+            };
+            Ok(FrozenTy::Declared {
+                kind,
+                decl,
+                args: frozen_args,
+            })
+        }
+        TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_))) => Ok(FrozenTy::Tuple(
+            args.iter()
+                .map(|&elem| freeze_raw_ty(db, elem, header))
+                .collect::<Result<Vec<_>, _>>()?,
+        )),
+        TyData::TyBase(TyBase::Prim(PrimTy::Array)) => {
+            let [elem, len_ty] = args else {
+                return Err("array type must carry element and length");
+            };
+            let len = match freeze_generic_arg(db, *len_ty, header)? {
+                common::generation::FrozenGenericArg::Const(c) => c,
+                _ => return Err("array length must be a constant"),
+            };
+            Ok(FrozenTy::Array {
+                elem: Box::new(freeze_raw_ty(db, *elem, header)?),
+                len,
+            })
+        }
+        TyData::TyBase(TyBase::Prim(PrimTy::Ptr(AddressSpace::Memory))) => {
+            let [inner] = args else {
+                return Err("pointer type must carry target type");
+            };
+            Ok(FrozenTy::Ptr(Box::new(freeze_raw_ty(db, *inner, header)?)))
+        }
+        TyData::TyBase(TyBase::Prim(prim)) => {
+            let hir_primitive = crate::hir_def::prim_ty::PrimTy::all_types()
+                .iter()
+                .find(|candidate| TyBase::from(**candidate) == TyBase::Prim(*prim))
+                .ok_or("mode or unsupported primitive type cannot be frozen directly")?;
+            let frozen_args = args
+                .iter()
+                .map(|&arg| freeze_generic_arg(db, arg, header))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(FrozenTy::Primitive {
+                name: hir_primitive.name(db).data(db).to_string(),
+                args: frozen_args,
+            })
+        }
+        _ => Err("reflected type cannot be frozen into generated code"),
+    }
+}
+
+/// Freeze a compiler-issued `TypeHandle` into a `FrozenTy`, preserving authored
+/// field syntax when the field's owner is uninstantiated over its own parameters.
+pub(crate) fn freeze_type_handle<'db>(
+    db: &'db dyn HirAnalysisDb,
+    handle: TypeHandle<'db>,
+    header: Option<ScopeId<'db>>,
+) -> Result<common::generation::FrozenTy, &'static str> {
+    if let TypeOrigin::FieldOf(prov) = handle.origin()
+        && let Some(declared) = prov.declared
+        && adt_is_identity_over_own_params(db, prov.owner_ty)
+    {
+        let (owner_kind, decl) = freeze_decl_ref(db, declared)?;
+        return Ok(common::generation::FrozenTy::AuthoredField {
+            owner_kind,
+            decl,
+            variant_index: prov.variant_index,
+            field_index: prov.field_index,
+        });
+    }
+    freeze_raw_ty(db, handle.ty(), header)
+}
+
+/// Freeze a `VariantHandle` into a `FrozenVariantRef`.
+pub(crate) fn freeze_variant_handle<'db>(
+    db: &'db dyn HirAnalysisDb,
+    handle: VariantHandle<'db>,
+    header: Option<ScopeId<'db>>,
+) -> Result<common::generation::FrozenVariantRef, &'static str> {
+    let (_, decl) = freeze_decl_ref(db, DeclaredOwner::Enum(handle.enum_def()))?;
+    let (_, raw_args) = handle.owner().ty().decompose_ty_app(db);
+    let args = if adt_is_identity_over_own_params(db, handle.owner().ty()) && header.is_none() {
+        None
+    } else {
+        Some(
+            raw_args
+                .iter()
+                .map(|&arg| freeze_generic_arg(db, arg, header))
+                .collect::<Result<Vec<_>, _>>()?,
+        )
+    };
+    Ok(common::generation::FrozenVariantRef {
+        decl,
+        args,
+        variant_index: handle.index(),
+    })
+}
+
+/// Freeze a `FieldHandle` into a `FrozenFieldRef`.
+pub(crate) fn freeze_field_handle<'db>(
+    db: &'db dyn HirAnalysisDb,
+    handle: FieldHandle<'db>,
+    header: Option<ScopeId<'db>>,
+) -> Result<common::generation::FrozenFieldRef, &'static str> {
+    use common::generation::{FrozenFieldOwner, FrozenFieldRef};
+    let owner = match handle.owner() {
+        FieldOwner::Struct { owner, struct_ } => {
+            let (_, decl) = freeze_decl_ref(db, DeclaredOwner::Struct(struct_))?;
+            let (_, raw_args) = owner.ty().decompose_ty_app(db);
+            let args = if adt_is_identity_over_own_params(db, owner.ty()) && header.is_none() {
+                None
+            } else {
+                Some(
+                    raw_args
+                        .iter()
+                        .map(|&arg| freeze_generic_arg(db, arg, header))
+                        .collect::<Result<Vec<_>, _>>()?,
+                )
+            };
+            FrozenFieldOwner::Struct { decl, args }
+        }
+        FieldOwner::Tuple { owner, .. } => {
+            let (_, raw_args) = owner.ty().decompose_ty_app(db);
+            let elems = raw_args
+                .iter()
+                .map(|&elem| freeze_raw_ty(db, elem, header))
+                .collect::<Result<Vec<_>, _>>()?;
+            FrozenFieldOwner::Tuple(elems)
+        }
+        FieldOwner::Variant(variant) => {
+            FrozenFieldOwner::Variant(freeze_variant_handle(db, variant, header)?)
+        }
+    };
+    Ok(FrozenFieldRef {
+        owner,
+        index: handle.index(),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QuoteHoleNode {
+    node: parser::SyntaxNode,
+}
+
+impl QuoteHoleNode {
+    pub(crate) fn is_hole_kind(kind: parser::SyntaxKind) -> bool {
+        use parser::SyntaxKind::*;
+        matches!(
+            kind,
+            QuoteHole | QuoteHoleExpr | QuoteHolePat | QuoteHoleArm | QuoteHoleType
+        )
+    }
+
+    pub(crate) fn syntax(&self) -> &parser::SyntaxNode {
+        &self.node
+    }
+
+    pub(crate) fn value(&self) -> Option<ast::Expr> {
+        self.node.children().find_map(ast::Expr::cast)
+    }
+}
+
+fn producer_block_range(quote: &ast::QuoteExpr) -> Option<parser::TextRange> {
+    let block = quote.syntax().ancestors().find_map(ast::BlockExpr::cast)?;
+    let block_node = block
+        .syntax()
+        .parent()
+        .filter(|parent| ast::UnsafeExpr::can_cast(parent.kind()))
+        .unwrap_or_else(|| block.syntax().clone());
+    Some(block_node.text_range())
+}
+
+fn is_all_code_hole_block<'db>(
+    db: &'db dyn HirAnalysisDb,
+    quote: &ast::QuoteExpr,
+    holes: &[SemConstId<'db>],
+    expected_kind: common::generation::FrozenCodeKind,
+) -> bool {
+    let Some(block) = quote.body() else {
+        return false;
+    };
+    let stmts = block.stmts().collect::<Vec<_>>();
+    !stmts.is_empty()
+        && block.items().next().is_none()
+        && stmts.len() == holes.len()
+        && stmts.iter().all(|stmt| {
+            matches!(
+                stmt.kind(),
+                ast::StmtKind::Expr(expr)
+                    if expr
+                        .expr()
+                        .is_some_and(|e| matches!(e.kind(), ast::ExprKind::QuoteHole(_)))
+            )
+        })
+        && holes.iter().all(|hole| {
+            matches!(
+                hole.value(db),
+                SemConstValue::ItemCode { code, .. } if code.kind() == expected_kind
+            )
+        })
+}
+
+/// What a hole of a quotation stands for, shared by early type checking and
+/// compile-time construction so refused splices agree across both stages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HoleSlot {
+    Type,
+    Pat,
+    Arm,
+    Where,
+    Items,
+    Member,
+    Whole(common::generation::FrozenCodeKind),
+    PatExpr,
+    Expr { multi_entry_block: bool },
+}
+
+pub(crate) fn hole_slot(
+    quote: &ast::QuoteExpr,
+    syntax_hole: &QuoteHoleNode,
+    kind: common::generation::FrozenCodeKind,
+) -> Result<HoleSlot, &'static str> {
+    use common::generation::FrozenCodeKind;
+    Ok(match syntax_hole.syntax().kind() {
+        parser::SyntaxKind::QuoteHoleType => HoleSlot::Type,
+        parser::SyntaxKind::QuoteHolePat => HoleSlot::Pat,
+        parser::SyntaxKind::QuoteHoleArm => HoleSlot::Arm,
+        parser::SyntaxKind::QuoteHole => match syntax_hole.syntax().parent().map(|p| p.kind()) {
+            Some(parser::SyntaxKind::WhereClause) => HoleSlot::Where,
+            Some(
+                parser::SyntaxKind::QuoteItemList
+                | parser::SyntaxKind::ImplItemList
+                | parser::SyntaxKind::TraitItemList,
+            ) => HoleSlot::Items,
+            _ => HoleSlot::Member,
+        },
+        parser::SyntaxKind::QuoteHoleExpr => {
+            let is_quote_body_stmt = syntax_hole
+                .syntax()
+                .parent()
+                .and_then(|p| p.parent())
+                .is_some_and(|gp| {
+                    gp.kind() == parser::SyntaxKind::BlockExpr
+                        && gp.parent().as_ref() == Some(quote.syntax())
+                });
+            let multi_entry_block = syntax_hole
+                .syntax()
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(ast::BlockExpr::cast)
+                .is_some_and(|b| b.stmts().nth(1).is_some() || b.items().next().is_some());
+            if is_quote_body_stmt
+                && matches!(
+                    kind,
+                    FrozenCodeKind::Item | FrozenCodeKind::Arm | FrozenCodeKind::Where
+                )
+            {
+                HoleSlot::Whole(kind)
+            } else if kind == FrozenCodeKind::Pat {
+                HoleSlot::PatExpr
+            } else {
+                HoleSlot::Expr { multi_entry_block }
+            }
+        }
+        _ => return Err("unsupported quotation hole syntax"),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoleClass {
+    Scalar,
+    Code(common::generation::FrozenCodeKind),
+    Type,
+    Field,
+    Variant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Admit {
+    Yes,
+    No(&'static str),
+    Unknown,
+}
+
+impl HoleSlot {
+    fn refusal(self) -> &'static str {
+        use common::generation::FrozenCodeKind;
+        match self {
+            HoleSlot::Type => "type quotation hole requires a `core::meta::Type` splice",
+            HoleSlot::Pat | HoleSlot::PatExpr => {
+                "pattern quotation hole requires `Code<Pat>` or scalar splice"
+            }
+            HoleSlot::Arm | HoleSlot::Whole(FrozenCodeKind::Arm) => {
+                "match-arm quotation hole requires `Code<Arm>` splice"
+            }
+            HoleSlot::Where | HoleSlot::Whole(FrozenCodeKind::Where) => {
+                "where-clause quotation hole requires `Code<Where>` splice"
+            }
+            HoleSlot::Items | HoleSlot::Whole(_) => {
+                "item quotation hole requires `Code<Item>` splice"
+            }
+            HoleSlot::Member => {
+                "field or member quotation hole requires `core::meta::Field` splice"
+            }
+            HoleSlot::Expr { .. } => {
+                "expression quotation hole requires `Code<Expr>`, `core::meta::Field`, or scalar splice"
+            }
+        }
+    }
+
+    fn admits(self, class: HoleClass) -> bool {
+        use common::generation::FrozenCodeKind;
+        match self {
+            HoleSlot::Type => class == HoleClass::Type,
+            HoleSlot::Pat | HoleSlot::PatExpr => {
+                matches!(
+                    class,
+                    HoleClass::Scalar | HoleClass::Code(FrozenCodeKind::Pat)
+                )
+            }
+            HoleSlot::Arm => class == HoleClass::Code(FrozenCodeKind::Arm),
+            HoleSlot::Where => class == HoleClass::Code(FrozenCodeKind::Where),
+            HoleSlot::Items => class == HoleClass::Code(FrozenCodeKind::Item),
+            HoleSlot::Member => class == HoleClass::Field,
+            HoleSlot::Whole(kind) => class == HoleClass::Code(kind),
+            HoleSlot::Expr { multi_entry_block } => {
+                matches!(
+                    class,
+                    HoleClass::Scalar | HoleClass::Field | HoleClass::Code(FrozenCodeKind::Expr)
+                ) || multi_entry_block && class == HoleClass::Code(FrozenCodeKind::Item)
+            }
+        }
+    }
+
+    pub(crate) fn admits_value<'db>(self, value: &SemConstValue<'db>) -> Result<(), &'static str> {
+        let class = match value {
+            SemConstValue::Scalar { .. } => Some(HoleClass::Scalar),
+            SemConstValue::ItemCode { code, .. } => Some(HoleClass::Code(code.kind())),
+            SemConstValue::Meta { value, .. } => match value {
+                MetaValue::Type(_) => Some(HoleClass::Type),
+                MetaValue::Field(_) => Some(HoleClass::Field),
+                MetaValue::Variant(_) => Some(HoleClass::Variant),
+            },
+            _ => None,
+        };
+        if class.is_some_and(|class| self.admits(class)) {
+            Ok(())
+        } else {
+            Err(self.refusal())
+        }
+    }
+
+    pub(crate) fn admits_ty<'db>(self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Admit {
+        match hole_class_of_ty(db, ty) {
+            Some(class) if !self.admits(class) => Admit::No(self.refusal()),
+            Some(_) => Admit::Yes,
+            None => Admit::Unknown,
+        }
+    }
+}
+
+fn hole_class_of_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<HoleClass> {
+    if let Some(kind) = code_kind_from_ty(db, ty) {
+        return Some(HoleClass::Code(kind));
+    }
+    if ty.is_integral(db) || ty.is_bool(db) {
+        return Some(HoleClass::Scalar);
+    }
+    let ty = ty.as_view(db).unwrap_or(ty);
+    let (base, _) = ty.decompose_ty_app(db);
+    let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
+        return None;
+    };
+    let scope = adt.scope(db);
+    let is = |path| resolve_lib_type_path(db, scope, path) == Some(base);
+    if is("core::meta::Type") {
+        Some(HoleClass::Type)
+    } else if is("core::meta::Field") {
+        Some(HoleClass::Field)
+    } else if is("core::meta::Variant") {
+        Some(HoleClass::Variant)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn quote_is_all_hole_stmts(quote: &ast::QuoteExpr) -> bool {
+    let Some(block) = quote.body() else {
+        return false;
+    };
+    let mut stmts = block.stmts().peekable();
+    stmts.peek().is_some()
+        && block.items().next().is_none()
+        && stmts.all(|stmt| {
+            matches!(
+                stmt.kind(),
+                ast::StmtKind::Expr(expr)
+                    if expr
+                        .expr()
+                        .is_some_and(|e| matches!(e.kind(), ast::ExprKind::QuoteHole(_)))
+            )
+        })
+}
+
+pub(crate) fn quote_syntax_kinds(
+    quote: &ast::QuoteExpr,
+) -> Vec<common::generation::FrozenCodeKind> {
+    use common::generation::FrozenCodeKind;
+    if quote.pattern().is_some() {
+        return vec![FrozenCodeKind::Pat];
+    }
+    if quote.item_list().is_some() {
+        return vec![FrozenCodeKind::Item];
+    }
+    if quote.where_clause().is_some() {
+        return vec![FrozenCodeKind::Where];
+    }
+    if quote.arm_list().is_some() {
+        return vec![FrozenCodeKind::Arm];
+    }
+    let Some(block) = quote.body() else {
+        return vec![];
+    };
+    if quote_is_all_hole_stmts(quote) {
+        return vec![
+            FrozenCodeKind::Item,
+            FrozenCodeKind::Expr,
+            FrozenCodeKind::Pat,
+            FrozenCodeKind::Arm,
+            FrozenCodeKind::Where,
+        ];
+    }
+    let stmts = block.stmts().count();
+    let items = block.items().next().is_some();
+    match (stmts, items) {
+        (0, false) => vec![FrozenCodeKind::Expr, FrozenCodeKind::Item],
+        (0, true) => vec![FrozenCodeKind::Item, FrozenCodeKind::Expr],
+        (1, false) => vec![FrozenCodeKind::Expr, FrozenCodeKind::Pat],
+        _ => vec![FrozenCodeKind::Expr],
+    }
+}
+
+/// One source walk shared by producer lowering, construction, and output copying.
+pub(crate) fn quote_holes(quote: &ast::QuoteExpr) -> Result<Vec<QuoteHoleNode>, &'static str> {
+    let mut holes = Vec::new();
+    for node in quote.syntax().descendants() {
+        if ast::QuoteExpr::can_cast(node.kind()) && node != *quote.syntax() {
+            return Err("nested quote expressions are not supported");
+        }
+        if QuoteHoleNode::is_hole_kind(node.kind()) {
+            if node
+                .ancestors()
+                .skip(1)
+                .take_while(|ancestor| ancestor != quote.syntax())
+                .any(|ancestor| QuoteHoleNode::is_hole_kind(ancestor.kind()))
+            {
+                return Err("nested quotation holes are not supported");
+            }
+            holes.push(QuoteHoleNode { node });
+        }
+    }
+    Ok(holes)
+}
+
+pub fn code_kind_from_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> Option<common::generation::FrozenCodeKind> {
+    use common::generation::FrozenCodeKind;
+    let ty = ty.as_view(db).unwrap_or(ty);
+    let (base, args) = ty.decompose_ty_app(db);
+    let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
+        return None;
+    };
+    let scope = adt.scope(db);
+    if resolve_lib_type_path(db, scope, "core::meta::Code") != Some(base) || args.len() != 1 {
+        return None;
+    }
+    let marker = args[0].as_view(db).unwrap_or(args[0]);
+    for (path, kind) in [
+        ("core::meta::Item", FrozenCodeKind::Item),
+        ("core::meta::Expr", FrozenCodeKind::Expr),
+        ("core::meta::Pat", FrozenCodeKind::Pat),
+        ("core::meta::Arm", FrozenCodeKind::Arm),
+        ("core::meta::Where", FrozenCodeKind::Where),
+        ("core::meta::Init", FrozenCodeKind::Init),
+    ] {
+        if resolve_lib_type_path(db, scope, path) == Some(marker) {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub enum CodeData<'db> {
+    Template {
+        kind: common::generation::FrozenCodeKind,
+        key: crate::analysis::semantic::SemanticInstanceKey<'db>,
+        expression: crate::hir_def::ExprId,
+        holes: Box<[SemConstId<'db>]>,
+    },
+    Empty {
+        kind: common::generation::FrozenCodeKind,
+    },
+    InitList(Box<[ItemCode<'db>]>),
+    ConstructType {
+        ty: TypeHandle<'db>,
+        inits: Box<[ItemCode<'db>]>,
+    },
+    ConstructVariant {
+        variant: VariantHandle<'db>,
+        inits: Box<[ItemCode<'db>]>,
+    },
+    TypePat {
+        ty: TypeHandle<'db>,
+        slot: usize,
+    },
+    VariantPat {
+        variant: VariantHandle<'db>,
+        slot: usize,
+    },
+    FieldBinding {
+        field: FieldHandle<'db>,
+        slot: usize,
+    },
+}
+
+/// A checked compile-time syntax fragment carrying its category, lexical origin,
+/// evaluated splice values, and expanded node count for step-budget charging.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub struct ItemCode<'db> {
+    data: CodeData<'db>,
+    expanded_nodes: usize,
+}
+
+impl<'db> ItemCode<'db> {
+    pub fn empty(kind: common::generation::FrozenCodeKind) -> Self {
+        Self {
+            data: CodeData::Empty { kind },
+            expanded_nodes: 0,
+        }
+    }
+
+    pub fn data(&self) -> &CodeData<'db> {
+        &self.data
+    }
+
+    pub fn kind(&self) -> common::generation::FrozenCodeKind {
+        use common::generation::FrozenCodeKind;
+        match &self.data {
+            CodeData::Template { kind, .. } | CodeData::Empty { kind } => *kind,
+            CodeData::InitList(_) => FrozenCodeKind::Init,
+            CodeData::ConstructType { .. }
+            | CodeData::ConstructVariant { .. }
+            | CodeData::FieldBinding { .. } => FrozenCodeKind::Expr,
+            CodeData::TypePat { .. } | CodeData::VariantPat { .. } => FrozenCodeKind::Pat,
+        }
+    }
+
+    pub fn push_init(list: &Self, expr: Self) -> Result<Self, &'static str> {
+        use common::generation::FrozenCodeKind;
+        if expr.kind() != FrozenCodeKind::Expr {
+            return Err("push_init requires a `Code<Expr>` initializer");
+        }
+        let mut items = match &list.data {
+            CodeData::Empty {
+                kind: FrozenCodeKind::Init,
+            } => Vec::new(),
+            CodeData::InitList(existing) => existing.to_vec(),
+            _ => return Err("push_init requires a `Code<Init>` list"),
+        };
+        let expanded_nodes = list
+            .expanded_nodes
+            .saturating_add(expr.expanded_nodes)
+            .saturating_add(1);
+        items.push(expr);
+        Ok(Self {
+            data: CodeData::InitList(items.into_boxed_slice()),
+            expanded_nodes,
+        })
+    }
+
+    pub fn construct_type(
+        db: &'db dyn HirAnalysisDb,
+        ty: TypeHandle<'db>,
+        inits: &Self,
+    ) -> Result<Self, &'static str> {
+        let count = ty.field_count(db).map_err(|e| e.message())?;
+        let items = Self::extract_init_list(inits)?;
+        if items.len() != count {
+            return Err("initializer count does not match struct or tuple field count");
+        }
+        let expanded_nodes = items
+            .iter()
+            .fold(1usize, |acc, item| acc.saturating_add(item.expanded_nodes));
+        Ok(Self {
+            data: CodeData::ConstructType {
+                ty,
+                inits: items.to_vec().into_boxed_slice(),
+            },
+            expanded_nodes,
+        })
+    }
+
+    pub fn construct_variant(
+        db: &'db dyn HirAnalysisDb,
+        variant: VariantHandle<'db>,
+        inits: &Self,
+    ) -> Result<Self, &'static str> {
+        variant.validate(db)?;
+        let count = variant.field_count(db);
+        let items = Self::extract_init_list(inits)?;
+        if items.len() != count {
+            return Err("initializer count does not match enum variant field count");
+        }
+        let expanded_nodes = items
+            .iter()
+            .fold(1usize, |acc, item| acc.saturating_add(item.expanded_nodes));
+        Ok(Self {
+            data: CodeData::ConstructVariant {
+                variant,
+                inits: items.to_vec().into_boxed_slice(),
+            },
+            expanded_nodes,
+        })
+    }
+
+    pub fn type_pat(
+        db: &'db dyn HirAnalysisDb,
+        ty: TypeHandle<'db>,
+        slot: usize,
+    ) -> Result<Self, &'static str> {
+        let count = ty.field_count(db).map_err(|e| e.message())?;
+        Ok(Self {
+            data: CodeData::TypePat { ty, slot },
+            expanded_nodes: count.saturating_add(1),
+        })
+    }
+
+    pub fn variant_pat(
+        db: &'db dyn HirAnalysisDb,
+        variant: VariantHandle<'db>,
+        slot: usize,
+    ) -> Result<Self, &'static str> {
+        variant.validate(db)?;
+        let count = variant.field_count(db);
+        Ok(Self {
+            data: CodeData::VariantPat { variant, slot },
+            expanded_nodes: count.saturating_add(1),
+        })
+    }
+
+    pub fn field_binding(
+        db: &'db dyn HirAnalysisDb,
+        field: FieldHandle<'db>,
+        slot: usize,
+    ) -> Result<Self, &'static str> {
+        field.validate(db)?;
+        Ok(Self {
+            data: CodeData::FieldBinding { field, slot },
+            expanded_nodes: 1,
+        })
+    }
+
+    fn extract_init_list(&self) -> Result<&[Self], &'static str> {
+        match &self.data {
+            CodeData::Empty {
+                kind: common::generation::FrozenCodeKind::Init,
+            } => Ok(&[]),
+            CodeData::InitList(items) => Ok(items),
+            _ => Err("expected a `Code<Init>` initializer list"),
+        }
+    }
+
+    pub fn for_quote(
+        db: &'db dyn HirAnalysisDb,
+        key: crate::analysis::semantic::SemanticInstanceKey<'db>,
+        expression: crate::hir_def::ExprId,
+        holes: Box<[SemConstId<'db>]>,
+    ) -> Result<Self, &'static str> {
+        Self::for_quote_with_kind(
+            db,
+            common::generation::FrozenCodeKind::Item,
+            key,
+            expression,
+            holes,
+        )
+    }
+
+    pub(crate) fn for_quote_with_kind(
+        db: &'db dyn HirAnalysisDb,
+        kind: common::generation::FrozenCodeKind,
+        key: crate::analysis::semantic::SemanticInstanceKey<'db>,
+        expression: crate::hir_def::ExprId,
+        holes: Box<[SemConstId<'db>]>,
+    ) -> Result<Self, &'static str> {
+        let mut value = Self {
+            data: CodeData::Template {
+                kind,
+                key,
+                expression,
+                holes,
+            },
+            expanded_nodes: 0,
+        };
+        value.validate(db)?;
+        value.expanded_nodes = value.expanded_node_count(db)?;
+        Ok(value)
+    }
+
+    pub(crate) fn expanded_nodes(&self) -> usize {
+        self.expanded_nodes
+    }
+
+    fn expanded_node_count(&self, db: &'db dyn HirAnalysisDb) -> Result<usize, &'static str> {
+        match &self.data {
+            CodeData::Template { holes, .. } => {
+                let own_nodes = self.syntax(db)?.syntax().descendants().count();
+                let nodes = holes
+                    .iter()
+                    .fold(own_nodes, |nodes, hole| match hole.value(db) {
+                        SemConstValue::ItemCode { code, .. } => {
+                            nodes.saturating_add(code.expanded_nodes())
+                        }
+                        _ => nodes,
+                    });
+                Ok(nodes)
+            }
+            _ => Ok(self.expanded_nodes),
+        }
+    }
+
+    pub fn producer(&self) -> crate::analysis::semantic::SemanticInstanceKey<'db> {
+        match &self.data {
+            CodeData::Template { key, .. } => *key,
+            _ => panic!("not a template quote"),
+        }
+    }
+
+    pub fn holes(&self) -> &[SemConstId<'db>] {
+        match &self.data {
+            CodeData::Template { holes, .. } => holes,
+            _ => &[],
+        }
+    }
+
+    /// Freeze this fragment into stage-independent `FrozenCode`.
+    pub fn freeze(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        header: Option<ScopeId<'db>>,
+    ) -> Result<common::generation::FrozenCode, &'static str> {
+        self.validate(db)?;
+        self.freeze_validated(db, header)
+    }
+
+    fn freeze_validated(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        header: Option<ScopeId<'db>>,
+    ) -> Result<common::generation::FrozenCode, &'static str> {
+        use common::generation::{FrozenCode, FrozenHoleValue};
+        match &self.data {
+            CodeData::Empty { kind } => Ok(FrozenCode::Empty { kind: *kind }),
+            CodeData::InitList(items) => Ok(FrozenCode::InitList(
+                items
+                    .iter()
+                    .map(|item| item.freeze_validated(db, header))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )),
+            CodeData::ConstructType { ty, inits } => Ok(FrozenCode::ConstructType {
+                ty: freeze_raw_ty(db, ty.ty(), header)?,
+                inits: inits
+                    .iter()
+                    .map(|item| item.freeze_validated(db, header))
+                    .collect::<Result<Vec<_>, _>>()?,
+            }),
+            CodeData::ConstructVariant { variant, inits } => Ok(FrozenCode::ConstructVariant {
+                variant: freeze_variant_handle(db, *variant, header)?,
+                inits: inits
+                    .iter()
+                    .map(|item| item.freeze_validated(db, header))
+                    .collect::<Result<Vec<_>, _>>()?,
+            }),
+            CodeData::TypePat { ty, slot } => Ok(FrozenCode::TypePat {
+                ty: freeze_raw_ty(db, ty.ty(), header)?,
+                slot: *slot,
+            }),
+            CodeData::VariantPat { variant, slot } => Ok(FrozenCode::VariantPat {
+                variant: freeze_variant_handle(db, *variant, header)?,
+                slot: *slot,
+            }),
+            CodeData::FieldBinding { field, slot } => Ok(FrozenCode::FieldBinding {
+                field: freeze_field_handle(db, *field, header)?,
+                slot: *slot,
+            }),
+            CodeData::Template {
+                kind, key, holes, ..
+            } => {
+                let body = key.owner(db).body(db).ok_or("quote producer has no body")?;
+                let quote_file = body
+                    .top_mod(db)
+                    .file(db)
+                    .url(db)
+                    .ok_or("quote producer has no source URL")?;
+                let quote = self.syntax(db)?;
+                let producer_block = producer_block_range(&quote);
+                let producer_module = quote
+                    .syntax()
+                    .ancestors()
+                    .find_map(ast::Mod::cast)
+                    .map(|module| module.syntax().text_range());
+                let holes = holes
+                    .iter()
+                    .map(|value| match value.value(db) {
+                        SemConstValue::Scalar { ty, value } => {
+                            Ok(FrozenHoleValue::Scalar(freeze_scalar(db, *ty, value)?))
+                        }
+                        SemConstValue::Meta { value, .. } => match value {
+                            MetaValue::Type(handle) => Ok(FrozenHoleValue::Type(
+                                freeze_type_handle(db, *handle, header)?,
+                            )),
+                            MetaValue::Field(handle) => Ok(FrozenHoleValue::Field(
+                                freeze_field_handle(db, *handle, header)?,
+                            )),
+                            MetaValue::Variant(_) => {
+                                Err("enum variant identity cannot be spliced directly")
+                            }
+                        },
+                        SemConstValue::ItemCode { code, .. } => {
+                            Ok(FrozenHoleValue::Code(code.freeze_validated(db, header)?))
+                        }
+                        _ => Err("unsupported quotation splice value"),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(FrozenCode::Template {
+                    kind: *kind,
+                    quote_file,
+                    quote_range: quote.syntax().text_range(),
+                    producer_module,
+                    producer_block,
+                    holes,
+                })
+            }
+        }
+    }
+
+    pub fn syntax(&self, db: &'db dyn HirAnalysisDb) -> Result<ast::QuoteExpr, &'static str> {
+        let CodeData::Template {
+            key, expression, ..
+        } = &self.data
+        else {
+            return Err("code value has no authored quote syntax");
+        };
+        let body = key.owner(db).body(db).ok_or("quote producer has no body")?;
+        let HirOrigin::Raw(ptr) = body.source_map(db).expr_map.node_to_source(*expression) else {
+            return Err("item code must retain its authored quote origin");
+        };
+        let root = crate::lower::top_mod_ast(db, body.top_mod(db));
+        let ast::ExprKind::Quote(quote) = ptr.to_node(root.syntax()).kind() else {
+            return Err("item code source is not a quotation");
+        };
+        Ok(quote)
+    }
+
+    pub(crate) fn validate(&self, db: &'db dyn HirAnalysisDb) -> Result<(), &'static str> {
+        use common::generation::FrozenCodeKind;
+        match &self.data {
+            CodeData::Empty { .. } => return Ok(()),
+            CodeData::InitList(items) => {
+                for item in items {
+                    if item.kind() != FrozenCodeKind::Expr {
+                        return Err("init list entry must be `Code<Expr>`");
+                    }
+                    item.validate(db)?;
+                }
+                return Ok(());
+            }
+            CodeData::ConstructType { ty, inits } => {
+                let count = ty.field_count(db).map_err(|e| e.message())?;
+                if inits.len() != count {
+                    return Err("initializer count does not match struct or tuple field count");
+                }
+                for item in inits {
+                    if item.kind() != FrozenCodeKind::Expr {
+                        return Err("initializer entry must be `Code<Expr>`");
+                    }
+                    item.validate(db)?;
+                }
+                return Ok(());
+            }
+            CodeData::ConstructVariant { variant, inits } => {
+                variant.validate(db)?;
+                if inits.len() != variant.field_count(db) {
+                    return Err("initializer count does not match enum variant field count");
+                }
+                for item in inits {
+                    if item.kind() != FrozenCodeKind::Expr {
+                        return Err("initializer entry must be `Code<Expr>`");
+                    }
+                    item.validate(db)?;
+                }
+                return Ok(());
+            }
+            CodeData::TypePat { ty, .. } => {
+                ty.field_count(db).map_err(|e| e.message())?;
+                return Ok(());
+            }
+            CodeData::VariantPat { variant, .. } => {
+                variant.validate(db)?;
+                return Ok(());
+            }
+            CodeData::FieldBinding { field, .. } => {
+                field.validate(db)?;
+                return Ok(());
+            }
+            CodeData::Template { .. } => {}
+        }
+        let CodeData::Template {
+            kind,
+            key,
+            expression,
+            holes,
+        } = &self.data
+        else {
+            unreachable!();
+        };
+        let body = key.owner(db).body(db).ok_or("quote producer has no body")?;
+        let crate::hir_def::Partial::Present(crate::hir_def::Expr::ItemQuote(source_holes)) =
+            expression.data(db, body)
+        else {
+            return Err("item code does not identify a checked quote expression");
+        };
+        if source_holes.len() != holes.len() {
+            return Err("item code splice arity differs from its source");
+        }
+        let quote = self.syntax(db)?;
+        let syntax_holes = quote_holes(&quote)?;
+        if syntax_holes.len() != holes.len() {
+            return Err("item code splice arity differs from its source");
+        }
+        let all_code_hole_block = matches!(
+            *kind,
+            FrozenCodeKind::Item | FrozenCodeKind::Arm | FrozenCodeKind::Where
+        ) && is_all_code_hole_block(db, &quote, holes, *kind);
+
+        for (syntax_hole, value) in syntax_holes.iter().zip(holes.iter()) {
+            crate::analysis::semantic::consts::verify_sem_const_shape(db, *value)?;
+            if !all_code_hole_block {
+                hole_slot(&quote, syntax_hole, *kind)?.admits_value(value.value(db))?;
+            }
+            match value.value(db) {
+                SemConstValue::Scalar { .. }
+                | SemConstValue::Meta { .. }
+                | SemConstValue::ItemCode { .. } => {}
+                _ => {
+                    return Err("quotation splices require scalar, metadata, or code values");
+                }
+            }
+        }
+        match *kind {
+            FrozenCodeKind::Item => {
+                if let Some(items) = quote.item_list() {
+                    for item in items {
+                        if !matches!(
+                            item.kind(),
+                            Some(
+                                ast::ItemKind::Func(_)
+                                    | ast::ItemKind::Const(_)
+                                    | ast::ItemKind::TypeAlias(_)
+                                    | ast::ItemKind::Impl(_)
+                                    | ast::ItemKind::ImplTrait(_)
+                            )
+                        ) {
+                            return Err(
+                                "item quotation supports function, const, type, impl, and trait impl declarations",
+                            );
+                        }
+                    }
+                    return Ok(());
+                }
+                if all_code_hole_block {
+                    return Ok(());
+                }
+                let block = quote
+                    .body()
+                    .ok_or("item quotation requires item declarations")?;
+                if block.stmts().next().is_some() {
+                    return Err("item quotation requires item declarations");
+                }
+                for item in block.items() {
+                    if !matches!(
+                        item.kind(),
+                        Some(
+                            ast::ItemKind::Func(_)
+                                | ast::ItemKind::Const(_)
+                                | ast::ItemKind::TypeAlias(_)
+                                | ast::ItemKind::Impl(_)
+                                | ast::ItemKind::ImplTrait(_)
+                        )
+                    ) {
+                        return Err(
+                            "item quotation supports function, const, type, impl, and trait impl declarations",
+                        );
+                    }
+                }
+            }
+            FrozenCodeKind::Arm => {
+                if quote.arm_list().is_none() && !all_code_hole_block {
+                    return Err("match-arm quotation requires match arms");
+                }
+            }
+            FrozenCodeKind::Where => {
+                if quote.where_clause().is_none() && !all_code_hole_block {
+                    return Err("where-clause quotation requires where predicates");
+                }
+            }
+            FrozenCodeKind::Expr => {
+                if quote.item_list().is_some()
+                    || quote.arm_list().is_some()
+                    || quote.where_clause().is_some()
+                    || quote.body().is_none()
+                {
+                    return Err("expression quotation requires a block expression body");
+                }
+            }
+            FrozenCodeKind::Pat => {
+                let valid_pat_block = quote.body().is_some_and(|block| {
+                    block.items().next().is_none() && block.stmts().count() == 1
+                });
+                if quote.pattern().is_none() && !valid_pat_block {
+                    return Err("pattern quotation requires a pattern");
+                }
+            }
+            FrozenCodeKind::Init => {
+                return Err("`Code<Init>` fragments must be built with `empty` and `push_init`");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn derive_plan<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: crate::hir_def::ImplTrait<'db>,
+) -> Option<&'db common::generation::FrozenGenerationRequest> {
+    let HirOrigin::Raw(ptr) = impl_trait.origin(db) else {
+        return None;
+    };
+    let top_mod = impl_trait.top_mod(db);
+    common::generation::plans_for(db, top_mod.file(db), top_mod.stage(db))
+        .and_then(|file_gen| file_gen.members.get(&ptr.syntax_node_ptr().text_range()))
+}
+
+/// Whether `impl_trait` is a derive request whose Stage-1 interface equations
+/// (`type` and `shape` members) have not yet been computed in its module's
+/// current generation stage.
+pub fn is_interface_pending<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: crate::hir_def::ImplTrait<'db>,
+) -> bool {
+    impl_trait.derive_provider(db).is_some()
+        && matches!(impl_trait.origin(db), HirOrigin::Raw(_))
+        && derive_plan(db, impl_trait).is_none_or(|plan| !plan.has_interface)
+}
+
+/// Whether `impl_trait` is a derive request whose Stage-2 member bodies
+/// (`fn` and `const` members) have not yet been generated in its module's
+/// current generation stage.
+pub fn is_body_pending<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: crate::hir_def::ImplTrait<'db>,
+) -> bool {
+    impl_trait.derive_provider(db).is_some()
+        && matches!(impl_trait.origin(db), HirOrigin::Raw(_))
+        && derive_plan(db, impl_trait).is_none_or(|plan| !plan.has_body)
+}
+
+/// Whether `impl_trait` is an explicit derive request whose stage plan has not
+/// been supplied in this module's current generation stage.
+pub(crate) fn is_unfulfilled_derive_request<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: crate::hir_def::ImplTrait<'db>,
+) -> bool {
+    is_interface_pending(db, impl_trait) || is_body_pending(db, impl_trait)
+}
+
+/// If `impl_trait` implements `core::derive::Derive` and defines an explicit
+/// `requires` method, returns that method so callers can reject computed
+/// requirement overrides at their definition.
+pub fn derive_requires_override<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: crate::hir_def::ImplTrait<'db>,
+) -> Option<crate::hir_def::Func<'db>> {
+    let derive_trait = crate::analysis::ty::corelib::resolve_core_trait(
+        db,
+        impl_trait.scope(),
+        &["derive", "Derive"],
+    )?;
+    if impl_trait.trait_def(db) != Some(derive_trait) {
+        return None;
+    }
+    impl_trait.methods(db).find(|func| {
+        func.name(db)
+            .to_opt()
+            .is_some_and(|name| name.data(db) == "requires")
+    })
+}
+
+/// Scope of the authored `mod` written at `range` in `module`.
+pub fn authored_mod_scope<'db>(
+    db: &'db dyn HirAnalysisDb,
+    module: crate::hir_def::TopLevelMod<'db>,
+    range: parser::TextRange,
+) -> Option<ScopeId<'db>> {
+    module
+        .all_mods(db)
+        .iter()
+        .copied()
+        .find(|mod_| {
+            matches!(mod_.origin(db), HirOrigin::Raw(pointer)
+                if pointer.syntax_node_ptr().text_range() == range)
+        })
+        .map(|mod_| mod_.scope())
+}
+
+/// Recover the lowered `ImplTrait` for an authored derive header in `module`.
+pub fn authored_derive_request<'db>(
+    db: &'db dyn HirAnalysisDb,
+    module: crate::hir_def::TopLevelMod<'db>,
+    ast: &parser::ast::ImplTrait,
+) -> Option<crate::hir_def::ImplTrait<'db>> {
+    let root = crate::core::lower::top_mod_ast(db, module);
+    module
+        .all_impl_traits(db)
+        .iter()
+        .copied()
+        .find(|implementation| {
+            let HirOrigin::Raw(ptr) = implementation.origin(db) else {
+                return false;
+            };
+            implementation.scope().syntax_top_mod(db) == module
+                && ptr.to_node(root.syntax()).syntax().text_range() == ast.syntax().text_range()
+        })
+}
+
+/// Admitted provider resolution for one authored derive header: finalized
+/// Stage-1 (`interface`) and Stage-2 (`derive`) provider methods together with
+/// the compiler-issued `core::meta::Type` subject handle.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeDeriveProvider<'db> {
+    pub interface_provider: crate::analysis::semantic::SemanticInstanceKey<'db>,
+    pub derive_provider: crate::analysis::semantic::SemanticInstanceKey<'db>,
+    pub input: TypeHandle<'db>,
+    pub header_scope: ScopeId<'db>,
+}
+
+#[derive(Debug)]
+pub enum NativeDeriveProviderError<'db> {
+    Message(String),
+    Target(crate::analysis::ty::ty_check::GroundTypeAdmissionError<'db>),
+    Provider(crate::analysis::ty::ty_check::GroundTypeAdmissionError<'db>),
+    RequiresOverride {
+        requires_fn: crate::hir_def::Func<'db>,
+        impl_trait: crate::hir_def::ImplTrait<'db>,
+    },
+}
+
+impl From<String> for NativeDeriveProviderError<'_> {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl From<&str> for NativeDeriveProviderError<'_> {
+    fn from(message: &str) -> Self {
+        Self::Message(message.into())
+    }
+}
+
+fn find_requires_override_in_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    evidence: crate::analysis::ty::evidence::EvidenceId<'db>,
+) -> Option<(crate::hir_def::Func<'db>, crate::hir_def::ImplTrait<'db>)> {
+    use crate::analysis::ty::{evidence::Evidence, trait_def::ImplementorOrigin};
+    match evidence.data(db) {
+        Evidence::Assumption(_) => None,
+        Evidence::Impl {
+            selected, conds, ..
+        } => {
+            if let ImplementorOrigin::Hir(impl_trait) = selected.origin(db)
+                && let Some(requires_fn) = derive_requires_override(db, impl_trait)
+            {
+                return Some((requires_fn, impl_trait));
+            }
+            conds
+                .iter()
+                .find_map(|&cond| find_requires_override_in_evidence(db, cond))
+        }
+    }
+}
+
+/// Resolve an explicit derive header through the ordinary trait solver against
+/// the written trait family key (`core::derive::Derive<Family>`).
+///
+/// Issuing `TypeHandle::for_subject` carries the subject's provenance without
+/// eagerly opening its structure; any structural view opened by the provider
+/// checks visibility and shape through `authorize_structural_reflection`.
+pub fn native_derive_provider<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: crate::hir_def::ImplTrait<'db>,
+    provider_ty: TyId<'db>,
+) -> Result<NativeDeriveProvider<'db>, NativeDeriveProviderError<'db>> {
+    use crate::analysis::ty::{corelib::resolve_core_trait, trait_def::TraitInstId};
+
+    let goal = request.candidate_derive_trait_inst(db).map_err(|_| {
+        if matches!(request.ty(db).data(db), TyData::TyParam(_)) {
+            "a derive header cannot implement a trait for a bare type parameter: `impl<T> Trait for T` applies to every type that meets its bounds; write this implementation by hand"
+        } else {
+            "cannot resolve the requested trait and target: the trait must be in scope, and a header cannot implement a trait of another package for a type of another package"
+        }
+    })?;
+
+    let target = goal.args(db)[0];
+    let origin = request.into();
+    let scope = request.scope();
+    let target_span = request.span().ty().into();
+    let provider_span: crate::span::DynLazySpan<'db> = request.span().into();
+    let assumptions = crate::core::semantic::param_env(db, origin);
+
+    let header = (!crate::analysis::ty::const_ty::ty_is_fully_ground(db, target)).then_some(origin);
+    match header {
+        Some(header) => crate::analysis::ty::ty_check::admit_header_type_application(
+            db,
+            target,
+            header,
+            target_span,
+        ),
+        None => crate::analysis::ty::ty_check::admit_ground_type_application(
+            db,
+            target,
+            origin,
+            target_span,
+        ),
+    }
+    .map_err(NativeDeriveProviderError::Target)?;
+
+    let input = TypeHandle::for_subject(db, target, scope).map_err(|cause| cause.message())?;
+
+    if provider_ty.has_param(db) || provider_ty.has_invalid(db) || !provider_ty.is_star_kind(db) {
+        return Err("a derive header requires a concrete provider type".into());
+    }
+    crate::analysis::ty::ty_check::admit_ground_type_application(
+        db,
+        provider_ty,
+        origin,
+        provider_span.clone(),
+    )
+    .map_err(NativeDeriveProviderError::Provider)?;
+
+    let derive = resolve_core_trait(db, scope, &["derive", "Derive"])
+        .ok_or("missing canonical derive protocol")?;
+    let trait_ref = request
+        .modifiers(db)
+        .derive_trait_ref
+        .or_else(|| request.trait_ref(db).to_opt())
+        .ok_or("cannot resolve the requested trait family")?;
+    let path = trait_ref
+        .path(db)
+        .to_opt()
+        .ok_or("cannot resolve the requested trait family")?;
+    let family = crate::analysis::ty::ty_lower::lower_trait_family(
+        db,
+        crate::hir_def::Partial::Present(trait_ref),
+        scope,
+        assumptions,
+        &crate::analysis::ty::const_ty::LoweringContext::new(),
+    );
+    if family.has_invalid(db) {
+        return Err(format!(
+            "cannot lower the requested trait family `{}`",
+            path.pretty_print(db),
+        )
+        .into());
+    }
+
+    let inst = TraitInstId::new_simple(db, derive, vec![provider_ty, family]);
+    let interface_method = derive
+        .method_defs(db)
+        .get(&IdentId::new(db, "interface".to_string()))
+        .copied()
+        .ok_or("canonical Derive protocol has no interface method")?;
+    let derive_method = derive
+        .method_defs(db)
+        .get(&IdentId::new(db, "derive".to_string()))
+        .copied()
+        .ok_or("canonical Derive protocol has no derive method")?;
+
+    let map_callee_err = |cause: crate::analysis::ty::trait_def::MethodArgMapError<'db>| match cause
+    {
+        crate::analysis::ty::trait_def::MethodArgMapError::MissingBody => {
+            let family = inst.args(db)[1].pretty_print(db);
+            NativeDeriveProviderError::Message(format!(
+                "`{provider}` has no `impl Derive<{family}>` that applies",
+                provider = provider_ty.pretty_print(db),
+            ))
+        }
+        cause => NativeDeriveProviderError::Message(format!(
+            "no ordinary Derive<{}> provider implementation was admitted: {cause:?}",
+            inst.args(db)[1].pretty_print(db),
+        )),
+    };
+
+    let interface_finalized = crate::analysis::semantic::generated_callee(
+        db,
+        scope,
+        assumptions,
+        interface_method,
+        Some(inst),
+        &[],
+    )
+    .map_err(map_callee_err)?;
+    let derive_finalized = crate::analysis::semantic::generated_callee(
+        db,
+        scope,
+        assumptions,
+        derive_method,
+        Some(inst),
+        &[],
+    )
+    .map_err(map_callee_err)?;
+
+    let proof = derive_finalized
+        .evidence
+        .ok_or("provider application has no retained proof")?;
+    if let Some((requires_fn, impl_trait)) = find_requires_override_in_evidence(db, proof) {
+        return Err(NativeDeriveProviderError::RequiresOverride {
+            requires_fn,
+            impl_trait,
+        });
+    }
+    crate::analysis::ty::ty_check::retained_bound_requirements(
+        db,
+        proof,
+        inst,
+        scope,
+        provider_span,
+        true,
+    )
+    .map_err(|(cause, diagnostics)| {
+        NativeDeriveProviderError::Provider(
+            crate::analysis::ty::ty_check::GroundTypeAdmissionError {
+                kind: crate::analysis::ty::ty_check::GroundTypeAdmissionKind::Bound {
+                    goal: inst,
+                    cause,
+                },
+                diagnostics,
+            },
+        )
+    })?;
+
+    Ok(NativeDeriveProvider {
+        interface_provider: interface_finalized.key,
+        derive_provider: derive_finalized.key,
+        input,
+        header_scope: scope,
+    })
+}

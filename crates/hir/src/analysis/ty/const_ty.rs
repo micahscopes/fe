@@ -501,6 +501,8 @@ fn trait_inst_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, inst: TraitInstId
 
 fn sem_const_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, value: SemConstId<'db>) -> bool {
     match value.value(db) {
+        SemConstValue::ItemCode { ty, .. } => ty_is_fully_ground(db, *ty),
+        SemConstValue::Meta { ty, .. } => ty_is_fully_ground(db, *ty),
         SemConstValue::Unit => true,
         SemConstValue::Scalar { ty, .. } => ty_is_fully_ground(db, *ty),
         SemConstValue::Description(term) => const_ty_is_fully_ground(db, *term),
@@ -993,7 +995,7 @@ fn const_ty_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, const_ty: ConstTyId
             ty.is_some_and(|ty| ty_is_fully_ground(db, ty))
                 && match capture {
                     ConstCaptureEnv::Empty => true,
-                    ConstCaptureEnv::Identity(_) => false,
+                    ConstCaptureEnv::Identity(domain) => !domain.has_formals(db),
                     ConstCaptureEnv::Bound(subst) => subst
                         .values()
                         .iter()
@@ -1252,6 +1254,14 @@ fn canonicalize_sem_const_for_mode<'db>(
             .into_boxed_slice()
     };
     let value = match value.value(db) {
+        SemConstValue::ItemCode { ty, code } => SemConstValue::ItemCode {
+            ty: canonicalize(*ty),
+            code: code.clone(),
+        },
+        SemConstValue::Meta { ty, value } => SemConstValue::Meta {
+            ty: canonicalize(*ty),
+            value: *value,
+        },
         SemConstValue::Unit => SemConstValue::Unit,
         SemConstValue::Scalar { ty, value } => SemConstValue::Scalar {
             ty: canonicalize(*ty),
@@ -2371,6 +2381,16 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
             expr,
             diagnostic: *diagnostic,
         },
+        CtfeError::PendingProvider { request, .. } => InvalidCause::ConstEvalPendingProvider {
+            body,
+            expr,
+            request: *request,
+        },
+        CtfeError::DeclaredOnly { request, .. } => InvalidCause::ConstEvalDeclaredOnly {
+            body,
+            expr,
+            request: *request,
+        },
         CtfeError::NotConstEvaluable { .. } => InvalidCause::ConstEvalUnsupported { body, expr },
         CtfeError::CalleeError { .. } => {
             unreachable!("root_ctfe_error must unwrap callee failures")
@@ -2420,6 +2440,8 @@ pub(crate) fn root_ctfe_error<'a, 'db>(
         | CtfeError::NonConstCall { origin }
         | CtfeError::InvalidBody { origin }
         | CtfeError::BodyCheckFailed { origin, .. }
+        | CtfeError::PendingProvider { origin, .. }
+        | CtfeError::DeclaredOnly { origin, .. }
         | CtfeError::DivisionByZero { origin }
         | CtfeError::ArithmeticOverflow { origin }
         | CtfeError::NegativeExponent { origin }
@@ -2575,6 +2597,18 @@ fn evaluate_const_ty_cycle_initial<'db>(
         value: const_ty,
         origin: ArgumentFailureOrigin::Application,
         evidence: PackageEvidence::default(),
+    }
+}
+
+/// If the implementation supplying `assoc` is a derive header whose Stage-2
+/// members have not been generated yet, returns that derive header.
+pub(crate) fn assoc_const_use_declared_only<'db>(
+    db: &'db dyn HirAnalysisDb,
+    assoc: AssocConstUse<'db>,
+) -> Option<crate::hir_def::ImplTrait<'db>> {
+    match resolve_trait_impl_instance(db, assoc.solve_cx(db), assoc.inst()) {
+        Selection::Unique(resolved) => resolved.selected().pending_body_impl(db),
+        Selection::Ambiguous(_) | Selection::NotFound => None,
     }
 }
 

@@ -1978,6 +1978,22 @@ pub enum InvalidCause<'db> {
         diagnostic: SemanticDiagnosticId<'db>,
     },
 
+    /// Evaluation demanded an associated equation or reflection view from a
+    /// derive header whose Stage-1 interface has not been computed yet.
+    ConstEvalPendingProvider {
+        body: Body<'db>,
+        expr: ExprId,
+        request: crate::hir_def::ImplTrait<'db>,
+    },
+
+    /// Evaluation demanded a constant or method body from a derive header
+    /// whose Stage-2 members have not been generated yet.
+    ConstEvalDeclaredOnly {
+        body: Body<'db>,
+        expr: ExprId,
+        request: crate::hir_def::ImplTrait<'db>,
+    },
+
     /// Lowering this type re-entered itself (a `lower_hir_ty` salsa cycle
     /// that converged without resolving). Most cyclic shapes are caught by
     /// dedicated checks (alias cycles, recursive types, cyclic trait
@@ -1988,6 +2004,11 @@ pub enum InvalidCause<'db> {
     /// Normalizing this type needed more nested projections, or larger ones,
     /// than the normalizer allows.
     TypeNormalizationLimit,
+
+    /// The type of a record's field that depends on the record's parameters,
+    /// spliced outside an implementation for the record, so nothing says what
+    /// the parameters stand for.
+    FieldSpliceOutsideHeader,
 
     /// A projection resolved through an impl whose definition of it can't be
     /// normalized within the limits; reported at the impl.
@@ -2113,6 +2134,16 @@ impl<'db> InvalidCause<'db> {
                 *expr,
                 "evaluated body fails its analysis".to_string(),
             )),
+            InvalidCause::ConstEvalPendingProvider { body, expr, .. } => Some((
+                *body,
+                *expr,
+                "cannot read an unfinished derive interface; defer this read to `derive` or author the associated type explicitly".to_string(),
+            )),
+            InvalidCause::ConstEvalDeclaredOnly { body, expr, .. } => Some((
+                *body,
+                *expr,
+                "cannot read members of an unfinished derive header; defer this read or author the member explicitly".to_string(),
+            )),
             _ => None,
         }
     }
@@ -2164,6 +2195,7 @@ impl InvalidCause<'_> {
             | InvalidCause::ModeArgNotShape
             | InvalidCause::InferArgOutsideCall
             | InvalidCause::AssocBindingNotOnTrait
+            | InvalidCause::FieldSpliceOutsideHeader
             | InvalidCause::TooManyGenericArgs { .. }
             | InvalidCause::InvalidConstParamTy
             | InvalidCause::RecursiveConstParamTy
@@ -2203,6 +2235,8 @@ impl InvalidCause<'_> {
             }
             InvalidCause::ConstEvalRecursiveConst { .. } => "ConstEvalRecursiveConst".into(),
             InvalidCause::ConstEvalBodyCheck { .. } => "ConstEvalBodyCheck".into(),
+            InvalidCause::ConstEvalPendingProvider { .. } => "ConstEvalPendingProvider".into(),
+            InvalidCause::ConstEvalDeclaredOnly { .. } => "ConstEvalDeclaredOnly".into(),
             InvalidCause::TypeLoweringCycle => "TypeLoweringCycle".into(),
             InvalidCause::TypeNormalizationLimit => "TypeNormalizationLimit".into(),
             InvalidCause::DivergentAssocTy => "DivergentAssocTy".into(),
