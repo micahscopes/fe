@@ -417,6 +417,98 @@ mod tests {
         let _diags = run_diagnostics(&db);
     }
 
+    #[test]
+    fn shared_derive_trust_diagnostics_name_both_applications_in_the_editor() {
+        use common::stdlib::{HasBuiltinCore, HasBuiltinStd};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let shared = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+pub trait Tag { const fn tag() -> u256 }
+pub struct Subject {}
+struct Provider {}
+
+impl Derive<trait Tag> for Provider {
+    const fn derive(_ subject: Type) -> Code<Item> {
+        if leaf::VALUE == 7 {
+            quote { const fn tag() -> u256 { 7 } }
+        } else {
+            quote { const fn tag() -> u256 { 9 } }
+        }
+    }
+}
+
+impl Tag for Subject with (Provider)
+"#;
+        let leaf = r#"unsafe const fn raw() -> u256 { 7 }
+pub const VALUE: u256 = unsafe { raw() }
+"#;
+        let app = r#"use shared::{Subject, Tag}
+pub const fn answer() -> u256 { <Subject as Tag>::tag() }
+"#;
+        let [_, shared_url, first, second] = [
+            ("leaf", "", leaf),
+            ("shared", "leaf = { path = \"../leaf\", allow_unsafe = true }", shared),
+            ("first", "shared = { path = \"../shared\" }", app),
+            ("second", "shared = { path = \"../shared\" }", app),
+        ]
+        .map(|(name, dependencies, source)| {
+            let package = root.join(name);
+            std::fs::create_dir_all(package.join("src")).unwrap();
+            std::fs::write(
+                package.join("fe.toml"),
+                format!(
+                    "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\n{dependencies}\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(package.join("src/lib.fe"), source).unwrap();
+            Url::from_directory_path(package).unwrap()
+        });
+        let mut db = DriverDataBase::default();
+        db.initialize_builtin_core();
+        db.initialize_builtin_std();
+        assert!(!driver::init_ingot(&mut db, &first));
+        assert!(!driver::init_ingot(&mut db, &second));
+        let header_line = shared
+            .lines()
+            .position(|line| line.starts_with("impl Tag for Subject with"))
+            .unwrap() as u32;
+        let source = shared_url.join("src/lib.fe").unwrap();
+        for roots in [[first.clone(), second.clone()], [second, first]] {
+            let error = driver::generation::prepare_ingots(&mut db, &roots)
+                .expect_err("both active applications lack permission");
+            let ingot = db
+                .workspace()
+                .containing_ingot(&db, shared_url.clone())
+                .unwrap();
+            let diagnostics = generation_error_diagnostics(&db, ingot, &error);
+            let denials: Vec<_> = diagnostics[&source]
+                .iter()
+                .filter(|diag| diag.code == Some(NumberOrString::String("16-0015".into())))
+                .collect();
+            assert_eq!(denials.len(), 2, "{denials:?}");
+            for application in ["first", "second"] {
+                assert_eq!(
+                    denials
+                        .iter()
+                        .filter(|diag| {
+                            diag.range.start.line == header_line
+                                && diag.message.contains("leaf")
+                                && diag
+                                    .message
+                                    .contains(&format!("application `{application}`"))
+                        })
+                        .count(),
+                    1,
+                    "{denials:?}",
+                );
+            }
+        }
+    }
+
     /// Regression test: diagnostics must survive incomplete/truncated source text,
     /// simulating a user mid-edit (e.g., typing `struct S<T, const N: usize>`).
     #[test]
