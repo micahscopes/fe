@@ -443,6 +443,25 @@ impl DiagnosticVoucher for CompleteDiagnostic {
     }
 }
 
+pub(crate) struct WithDeriveRequest<'db> {
+    pub diagnostic: Box<dyn DiagnosticVoucher + 'db>,
+    pub request: DynLazySpan<'db>,
+}
+
+impl DiagnosticVoucher for WithDeriveRequest<'_> {
+    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+        let mut diagnostic = self.diagnostic.to_complete(db);
+        if let Some(span) = self.request.resolve(db) {
+            diagnostic.sub_diagnostics.push(SubDiagnostic::new(
+                LabelStyle::Secondary,
+                "derive requested here".into(),
+                Some(span),
+            ));
+        }
+        diagnostic
+    }
+}
+
 #[salsa::db]
 pub trait SpannedHirAnalysisDb:
     salsa::Database + crate::HirDb + crate::SpannedHirDb + HirAnalysisDb

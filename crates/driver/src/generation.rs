@@ -137,9 +137,7 @@ impl GenerationError {
     }
 
     fn for_request(mut self, url: url::Url, range: parser::TextRange) -> Self {
-        if self.authored_operation().is_none() {
-            self.details.request = Some(RequestKey { url, range });
-        }
+        self.details.request = Some(RequestKey { url, range });
         self
     }
 

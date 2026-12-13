@@ -401,6 +401,24 @@ impl BodyAnalysisPass {
                     .contains(&AuthoredOperation::Body(source))
             })
     }
+
+    fn member_diagnostic<'db>(
+        db: &'db dyn HirAnalysisDb,
+        implementation: Option<crate::hir_def::ImplTrait<'db>>,
+        diagnostic: &diagnostics::FuncBodyDiag<'db>,
+    ) -> Box<dyn DiagnosticVoucher + 'db> {
+        let diagnostic = diagnostic.to_voucher();
+        if let Some(implementation) = implementation
+            && implementation.derive_provider(db).is_some()
+        {
+            Box::new(crate::analysis::diagnostics::WithDeriveRequest {
+                diagnostic,
+                request: implementation.span().into(),
+            })
+        } else {
+            diagnostic
+        }
+    }
 }
 
 fn events_with_indexed_dynamic_fields<'db>(
@@ -636,7 +654,15 @@ impl ModuleAnalysisPass for BodyAnalysisPass {
                 continue;
             }
             let (body_diags, _) = ty_check::check_func_body(db, *func);
-            diags.extend(body_diags.iter().map(|diag| diag.to_voucher()));
+            let implementation = match func.scope().parent_item(db) {
+                Some(ItemKind::ImplTrait(implementation)) => Some(implementation),
+                _ => None,
+            };
+            diags.extend(
+                body_diags
+                    .iter()
+                    .map(|diag| Self::member_diagnostic(db, implementation, diag)),
+            );
         }
 
         diags.extend(
@@ -685,8 +711,11 @@ impl ModuleAnalysisPass for BodyAnalysisPass {
                     }
                     _ => true,
                 })
-                .flat_map(|impl_trait| ty_check::check_impl_trait_const_bodies(db, *impl_trait))
-                .map(|diag| diag.to_voucher()),
+                .flat_map(|&impl_trait| {
+                    ty_check::check_impl_trait_const_bodies(db, impl_trait)
+                        .into_iter()
+                        .map(move |diag| Self::member_diagnostic(db, Some(impl_trait), &diag))
+                }),
         );
 
         diags.extend(
