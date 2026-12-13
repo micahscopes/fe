@@ -679,7 +679,7 @@ pub struct Target {}
             err.cause
         );
         assert!(
-            !err.related.is_empty(),
+            !err.related().is_empty(),
             "{name}: conflict diagnostic must include both impl locations, got: {err:?}"
         );
     }
@@ -854,10 +854,10 @@ impl Derive<trait Consumer> for ProbingStage2Prov {
             "Stage-2 authored provider must not read same-package sibling derived interface",
         );
         assert!(
-            err.cause.contains("unfinished") && !err.related.is_empty(),
+            err.cause.contains("unfinished") && !err.related().is_empty(),
             "{name}: expected two-span pending sibling diagnostic, got cause={}, related={:?}",
             err.cause,
-            err.related
+            err.related()
         );
     }
 
@@ -1153,10 +1153,10 @@ impl Second for B with (SecondProv)
     let err2 = prepare_file(&mut db2, f2)
         .expect_err("Stage-1 reading unfinished sibling derive interface must reject");
     assert!(
-        err2.cause.contains("unfinished") && !err2.related.is_empty(),
+        err2.cause.contains("unfinished") && !err2.related().is_empty(),
         "expected two-span pending sibling error, got cause={}, related={:?}",
         err2.cause,
-        err2.related
+        err2.related()
     );
 
     // Bumper 3: Stage-2 demanding to read unfinished sibling derive body const reports two spans.
@@ -1196,10 +1196,10 @@ impl Tag for B with (TagB)
     let err3 = prepare_file(&mut db3, f3)
         .expect_err("Stage-2 reading unfinished sibling derive body const must reject");
     assert!(
-        err3.cause.contains("ungenerated") && !err3.related.is_empty(),
+        err3.cause.contains("ungenerated") && !err3.related().is_empty(),
         "expected two-span DeclaredOnly error, got cause={}, related={:?}",
         err3.cause,
-        err3.related
+        err3.related()
     );
 }
 
@@ -1973,7 +1973,7 @@ impl Family for Subject with (Provider<true>)
     let reported = error.located(&db);
     assert_eq!(error.individual_errors().count(), 1, "{reported}");
     assert_eq!(reported.matches(diagnostic).count(), 1, "{reported}");
-    let range = usize::from(error.range.start())..usize::from(error.range.end());
+    let range = usize::from(error.range().start())..usize::from(error.range().end());
     assert!(
         matches!(source[range].trim_end(), "Provider<true>" | "true"),
         "{reported}"
@@ -2377,7 +2377,7 @@ impl<P: Derive<trait Family>> Family for Subject<P> with (P)
         1,
         "{reported}"
     );
-    let range = usize::from(error.range.start())..usize::from(error.range.end());
+    let range = usize::from(error.range().start())..usize::from(error.range().end());
     assert_eq!(&abstract_provider[range], "P");
 
     let dependent_value = r#"use core::derive::Derive

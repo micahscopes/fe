@@ -292,12 +292,12 @@ pub(crate) fn add_generation_error(
         .workspace()
         .get(db, &error.file)
         .and_then(|file| {
-            to_lsp_range_from_span(Span::new(file, error.range, SpanKind::Original), db).ok()
+            to_lsp_range_from_span(Span::new(file, error.range(), SpanKind::Original), db).ok()
         })
         .unwrap_or_default();
 
     let related: Vec<DiagnosticRelatedInformation> = error
-        .related
+        .related()
         .iter()
         .map(|(url, rel_range, message)| {
             let lsp_range = db

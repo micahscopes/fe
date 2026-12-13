@@ -268,7 +268,7 @@ const CHECK: u256 = <Target as Out>::GENERATED
     // Stage 1: publish interface only and verify ClosedInterface sees Output = u256.
     db.generation_inputs().replace_files(
         &mut db,
-        &[url.clone()],
+        std::slice::from_ref(&url),
         &[FrozenGenerationRequest::with_interface(
             url.clone(),
             header_range,
@@ -305,9 +305,9 @@ const CHECK: u256 = <Target as Out>::GENERATED
     let frozen_body = body_code.freeze(&db, Some(closed_impl_scope)).unwrap();
     db.generation_inputs().replace_files(
         &mut db,
-        &[url.clone()],
+        std::slice::from_ref(&url),
         &[FrozenGenerationRequest::complete(
-            url,
+            url.clone(),
             header_range,
             frozen_iface,
             frozen_body,
@@ -399,7 +399,7 @@ impl Out for Pair with (Inspect)
     // 1. `impl` block rejected inside generated body.
     db.generation_inputs().replace_files(
         &mut db,
-        &[url.clone()],
+        std::slice::from_ref(&url),
         &[FrozenGenerationRequest::complete(
             url.clone(),
             header_range,
@@ -424,7 +424,7 @@ impl Out for Pair with (Inspect)
     // 2. Function rejected inside Stage-1 interface output.
     db.generation_inputs().replace_files(
         &mut db,
-        &[url.clone()],
+        std::slice::from_ref(&url),
         &[FrozenGenerationRequest::with_interface(
             url.clone(),
             header_range,
@@ -445,9 +445,9 @@ impl Out for Pair with (Inspect)
     // 3. Associated type rejected inside Stage-2 body output.
     db.generation_inputs().replace_files(
         &mut db,
-        &[url.clone()],
+        std::slice::from_ref(&url),
         &[FrozenGenerationRequest::complete(
-            url,
+            url.clone(),
             header_range,
             FrozenCode::Empty {
                 kind: FrozenCodeKind::Item,

@@ -358,7 +358,6 @@ impl Backend {
             .db
             .workspace()
             .all_files(&self.db)
-            .into_iter()
             .filter_map(|(url, _)| {
                 if is_embedded_builtin(&url) || !url.path().ends_with(".fe") {
                     return None;

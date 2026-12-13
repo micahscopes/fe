@@ -395,7 +395,7 @@ const fn read_tag() -> u256 {
     let frozen_iface = iface_code.freeze(&db, Some(impl_prop.scope())).unwrap();
     db.generation_inputs().replace_files(
         &mut db,
-        &[url.clone()],
+        std::slice::from_ref(&url),
         &[FrozenGenerationRequest::with_interface(
             url.clone(),
             header_range,
@@ -455,9 +455,9 @@ const fn read_tag() -> u256 {
     let frozen_body = body_code.freeze(&db, Some(closed_impl.scope())).unwrap();
     db.generation_inputs().replace_files(
         &mut db,
-        &[url.clone()],
+        std::slice::from_ref(&url),
         &[FrozenGenerationRequest::complete(
-            url,
+            url.clone(),
             header_range,
             frozen_iface,
             frozen_body,

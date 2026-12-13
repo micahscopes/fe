@@ -46,14 +46,14 @@ use salsa::plumbing::AsId;
 #[derive(Clone, Debug)]
 pub struct GenerationError {
     pub file: url::Url,
-    pub range: parser::TextRange,
     pub cause: String,
-    pub related: Vec<(url::Url, parser::TextRange, String)>,
     details: Box<GenerationErrorDetails>,
 }
 
 #[derive(Clone, Debug, Default)]
 struct GenerationErrorDetails {
+    range: parser::TextRange,
+    related: Vec<(url::Url, parser::TextRange, String)>,
     independent: Vec<GenerationError>,
     operation: Option<AuthoredOperation>,
     operation_diagnostics: Vec<CompleteDiagnostic>,
@@ -68,8 +68,8 @@ impl std::fmt::Display for GenerationError {
             f,
             "{}:{}..{}: {}",
             self.file,
-            u32::from(self.range.start()),
-            u32::from(self.range.end()),
+            u32::from(self.range().start()),
+            u32::from(self.range().end()),
             self.cause
         )
     }
@@ -102,11 +102,20 @@ impl GenerationError {
     pub fn simple(file: url::Url, range: parser::TextRange, cause: String) -> Self {
         Self {
             file,
-            range,
             cause,
-            related: Vec::new(),
-            details: Box::default(),
+            details: Box::new(GenerationErrorDetails {
+                range,
+                ..Default::default()
+            }),
         }
+    }
+
+    pub fn range(&self) -> parser::TextRange {
+        self.details.range
+    }
+
+    pub fn related(&self) -> &[(url::Url, parser::TextRange, String)] {
+        &self.details.related
     }
 
     fn combine(errors: impl IntoIterator<Item = Self>) -> Option<Self> {
@@ -191,7 +200,7 @@ impl GenerationError {
                 if !located.is_empty() {
                     located.push_str("\nError: ");
                 }
-                located.push_str(&format_location(db, &error.file, error.range));
+                located.push_str(&format_location(db, &error.file, error.range()));
                 located.push_str(": ");
                 located.push_str(&error.cause);
             }
@@ -305,16 +314,17 @@ fn diagnostic_error(
         .find_map(|diagnostic| diagnostic.first_span())
     {
         fallback.file = span.file.url(db).unwrap_or(fallback.file);
-        fallback.range = span.range;
+        fallback.details.range = span.range;
     }
     for diag in diagnostics {
         for sub in &diag.sub_diagnostics {
             if let Some(span) = &sub.span
                 && let Some(url) = span.file.url(db)
-                && (url != fallback.file || span.range != fallback.range)
+                && (url != fallback.file || span.range != fallback.range())
                 && !sub.message.is_empty()
             {
                 fallback
+                    .details
                     .related
                     .push((url, span.range, sub.message.clone()));
             }
@@ -1321,7 +1331,7 @@ fn provider_error(
             };
             if let Some(span) = span.resolve(db) {
                 error.file = span.file.url(db).unwrap_or(error.file);
-                error.range = span.range;
+                error.details.range = span.range;
             }
             error
         }
@@ -1638,10 +1648,10 @@ fn evaluate_provider_instance<'db>(
             range,
             "the provider runs unsafe code of a package that is not trusted".into(),
         );
-        let (header_file, header_range) = (header.file.clone(), header.range);
+        let (header_file, header_range) = (header.file.clone(), header.range());
         let mut failure = diagnostic_error(db, &[diagnostic], header);
         failure.file = header_file;
-        failure.range = header_range;
+        failure.details.range = header_range;
         return Err(failure);
     }
     if !unresolved.is_empty() {
