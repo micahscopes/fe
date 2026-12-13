@@ -419,6 +419,7 @@ mod tests {
 
     #[test]
     fn shared_derive_trust_diagnostics_name_both_applications_in_the_editor() {
+        use async_lsp::lsp_types::NumberOrString;
         use common::stdlib::{HasBuiltinCore, HasBuiltinStd};
 
         let temp = tempfile::tempdir().unwrap();
@@ -443,7 +444,8 @@ impl Derive<trait Tag> for Provider {
 impl Tag for Subject with (Provider)
 "#;
         let leaf = r#"unsafe const fn raw() -> u256 { 7 }
-pub const VALUE: u256 = unsafe { raw() }
+pub const fn through() -> u256 { unsafe { raw() } }
+pub const VALUE: u256 = through()
 "#;
         let app = r#"use shared::{Subject, Tag}
 pub const fn answer() -> u256 { <Subject as Tag>::tag() }
