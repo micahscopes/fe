@@ -95,7 +95,8 @@ fn raw_impl_self_key<'db>(
             },
             HirTyKind::Tuple(tuple) => Some(ImplSelfKey::Prim(PrimTy::Tuple(tuple.data(db).len()))),
             HirTyKind::Array(..) => Some(ImplSelfKey::Prim(PrimTy::Array)),
-            HirTyKind::Never | HirTyKind::TraitFamily(_) => None,
+            HirTyKind::AuthoredField(field) => lower(db, field.bound_type(db)?, scope),
+            HirTyKind::Primitive(..) | HirTyKind::Never | HirTyKind::TraitFamily(_) => None,
         }
     }
 
@@ -192,6 +193,46 @@ pub(crate) fn assoc_ty_mismatch_expected_kind<'db>(
     (!ty.kind(db).does_match(&expected)).then_some(expected)
 }
 
+/// Tri-state outcome when completing one associated type of an implementor:
+/// known definition, pending Stage-1 derive interface, or absent/mismatched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum AssocTyCompletion<'db> {
+    Known(ImplementorId<'db>),
+    Pending(ImplTrait<'db>),
+    Absent,
+}
+
+/// Re-lowers one associated-type binding after candidate enumeration has
+/// finished, distinguishing a pending Stage-1 derive header from absence or
+/// trait defaults.
+pub(crate) fn complete_impl_assoc_ty_status<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementor: ImplementorId<'db>,
+    name: IdentId<'db>,
+) -> AssocTyCompletion<'db> {
+    let ImplementorOrigin::Hir(impl_trait) = implementor.origin(db) else {
+        return implementor
+            .assoc_ty(db, name)
+            .map_or(AssocTyCompletion::Absent, |_| {
+                AssocTyCompletion::Known(implementor)
+            });
+    };
+    if impl_trait.is_interface_pending(db) {
+        return if implementor.trait_def(db).assoc_ty(db, name).is_some() {
+            AssocTyCompletion::Pending(impl_trait)
+        } else {
+            AssocTyCompletion::Absent
+        };
+    }
+    let Some(ty) = lower_checked_impl_assoc_ty(db, impl_trait, name) else {
+        return AssocTyCompletion::Absent;
+    };
+    if assoc_ty_mismatch_expected_kind(db, implementor.trait_def(db), name, ty).is_some() {
+        return AssocTyCompletion::Absent;
+    }
+    AssocTyCompletion::Known(with_impl_assoc_ty(db, implementor, name, ty))
+}
+
 /// Re-lowers one associated-type binding after candidate enumeration has
 /// finished. This is deliberately narrower than completing the whole impl:
 /// normalizing one projection must not validate unrelated impl headers or
@@ -201,14 +242,10 @@ pub(crate) fn complete_impl_assoc_ty<'db>(
     implementor: ImplementorId<'db>,
     name: IdentId<'db>,
 ) -> Option<ImplementorId<'db>> {
-    let ImplementorOrigin::Hir(impl_trait) = implementor.origin(db) else {
-        return implementor.assoc_ty(db, name).map(|_| implementor);
-    };
-    let ty = lower_checked_impl_assoc_ty(db, impl_trait, name)?;
-    if assoc_ty_mismatch_expected_kind(db, implementor.trait_def(db), name, ty).is_some() {
-        return None;
+    match complete_impl_assoc_ty_status(db, implementor, name) {
+        AssocTyCompletion::Known(updated) => Some(updated),
+        AssocTyCompletion::Pending(_) | AssocTyCompletion::Absent => None,
     }
-    Some(with_impl_assoc_ty(db, implementor, name, ty))
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=lower_impl_assoc_ty_cycle_initial)]
@@ -217,6 +254,9 @@ pub(crate) fn lower_checked_impl_assoc_ty<'db>(
     impl_trait: ImplTrait<'db>,
     name: IdentId<'db>,
 ) -> Option<TyId<'db>> {
+    if impl_trait.is_interface_pending(db) {
+        return None;
+    }
     if let Some(assoc) = impl_trait
         .assoc_types(db)
         .find(|assoc| assoc.name(db) == Some(name))
@@ -234,19 +274,43 @@ pub(crate) fn lower_checked_impl_assoc_ty<'db>(
     Some(without_cycle(db, ty))
 }
 
+pub(crate) fn complete_candidate_impl_assoc_ty_status<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementor: ImplementorId<'db>,
+    name: IdentId<'db>,
+) -> AssocTyCompletion<'db> {
+    let ImplementorOrigin::Hir(impl_trait) = implementor.origin(db) else {
+        return implementor
+            .assoc_ty(db, name)
+            .map_or(AssocTyCompletion::Absent, |_| {
+                AssocTyCompletion::Known(implementor)
+            });
+    };
+    if impl_trait.is_interface_pending(db) {
+        return if implementor.trait_def(db).assoc_ty(db, name).is_some() {
+            AssocTyCompletion::Pending(impl_trait)
+        } else {
+            AssocTyCompletion::Absent
+        };
+    }
+    let Some(ty) = lower_candidate_impl_assoc_ty(db, impl_trait, name) else {
+        return AssocTyCompletion::Absent;
+    };
+    if assoc_ty_mismatch_expected_kind(db, implementor.trait_def(db), name, ty).is_some() {
+        return AssocTyCompletion::Absent;
+    }
+    AssocTyCompletion::Known(with_impl_assoc_ty(db, implementor, name, ty))
+}
+
 pub(crate) fn complete_candidate_impl_assoc_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     implementor: ImplementorId<'db>,
     name: IdentId<'db>,
 ) -> Option<ImplementorId<'db>> {
-    let ImplementorOrigin::Hir(impl_trait) = implementor.origin(db) else {
-        return implementor.assoc_ty(db, name).map(|_| implementor);
-    };
-    let ty = lower_candidate_impl_assoc_ty(db, impl_trait, name)?;
-    if assoc_ty_mismatch_expected_kind(db, implementor.trait_def(db), name, ty).is_some() {
-        return None;
+    match complete_candidate_impl_assoc_ty_status(db, implementor, name) {
+        AssocTyCompletion::Known(updated) => Some(updated),
+        AssocTyCompletion::Pending(_) | AssocTyCompletion::Absent => None,
     }
-    Some(with_impl_assoc_ty(db, implementor, name, ty))
 }
 
 fn with_impl_assoc_ty<'db>(
@@ -296,6 +360,9 @@ pub(crate) fn lower_candidate_impl_assoc_ty<'db>(
     impl_trait: ImplTrait<'db>,
     name: IdentId<'db>,
 ) -> Option<TyId<'db>> {
+    if impl_trait.is_interface_pending(db) {
+        return None;
+    }
     if let Some(assoc) = impl_trait
         .assoc_types(db)
         .find(|assoc| assoc.name(db) == Some(name))

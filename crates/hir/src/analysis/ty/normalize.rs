@@ -21,7 +21,7 @@ use super::{
     trait_resolution::{PredicateListId, ProjectionStep, TraitSolveCx, normalize_projection_step},
     ty_def::{InvalidCause, ShapeCon, ShapeMode, TyBase, TyData, TyFlags, TyId, TyParam},
     ty_error::first_invalid_ty_cause,
-    visitor::{TyVisitor, collect_flags, walk_ty},
+    visitor::{TyVisitable, TyVisitor, collect_flags, walk_ty},
 };
 use crate::analysis::HirAnalysisDb;
 
@@ -57,6 +57,61 @@ pub(crate) fn normalize_ty_preserving_validity<'db>(
     } else {
         normalized
     }
+}
+
+/// If `ty` contains an associated type projection whose normalization is
+/// blocked on a pending Stage-1 derive header, returns that derive header.
+/// Ordinary normalization leaves such projections symbolic; callers that
+/// demand concrete structure or layout inspect this to report a located error.
+pub fn pending_provider_origin<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    ty: TyId<'db>,
+) -> Option<ImplTrait<'db>> {
+    struct Finder<'db> {
+        db: &'db dyn HirAnalysisDb,
+        scope: ScopeId<'db>,
+        assumptions: PredicateListId<'db>,
+        found: Option<ImplTrait<'db>>,
+    }
+    impl<'db> TyVisitor<'db> for Finder<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if self.found.is_some() {
+                return;
+            }
+            if let TyData::AssocTy(assoc) = ty.data(self.db) {
+                let target = normalize_ty(self.db, assoc.trait_, self.scope, self.assumptions);
+                let folded_assoc = super::ty_def::AssocTy {
+                    trait_: target,
+                    name: assoc.name,
+                    mode: assoc.mode,
+                };
+                let solve_cx =
+                    TraitSolveCx::new(self.db, self.scope).with_assumptions(self.assumptions);
+                if let ProjectionStep::PendingProvider(origin) =
+                    normalize_projection_step(self.db, solve_cx, &folded_assoc, self.scope, true)
+                {
+                    self.found = Some(origin);
+                    return;
+                }
+            }
+            walk_ty(self, ty);
+        }
+    }
+
+    let mut finder = Finder {
+        db,
+        scope,
+        assumptions,
+        found: None,
+    };
+    ty.visit_with(&mut finder);
+    finder.found
 }
 
 /// Apply declared associated equalities without implementation selection.
@@ -593,7 +648,9 @@ impl<'db> TypeNormalizer<'db> {
                             self.resolve_impls,
                         ) {
                             ProjectionStep::Limit => None,
-                            ProjectionStep::Unresolved => Some(folded_ty),
+                            ProjectionStep::Unresolved | ProjectionStep::PendingProvider(_) => {
+                                Some(folded_ty)
+                            }
                             ProjectionStep::Resolved {
                                 ty: replacement,
                                 origin,

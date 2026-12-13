@@ -95,6 +95,9 @@ pub enum NormalizeAnswer<'db> {
         source: NormalizeSource<'db>,
     },
     BindsQueryVar,
+    /// A viable derive header whose Stage-1 interface has not been computed yet
+    /// may supply this projection.
+    PendingProvider(ImplTrait<'db>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
@@ -103,6 +106,9 @@ pub(crate) enum ProjectionStep<'db> {
         ty: TyId<'db>,
         origin: Option<ImplTrait<'db>>,
     },
+    /// A viable derive header whose Stage-1 interface has not been computed yet
+    /// prevented deciding this projection.
+    PendingProvider(ImplTrait<'db>),
     Unresolved,
     Limit,
 }
@@ -289,6 +295,7 @@ impl<'db> TraitSolveCx<'db> {
             GoalSatisfiability::NeedsConfirmation { solutions, .. } => {
                 Selection::Ambiguous(solutions.iter().map(|s| s.value.implementor).collect())
             }
+            GoalSatisfiability::PendingProvider(_) => Selection::Ambiguous(IndexSet::new()),
             GoalSatisfiability::ContainsInvalid | GoalSatisfiability::UnSat(_) => {
                 Selection::NotFound
             }
@@ -625,7 +632,9 @@ pub fn goal_holds<'db>(
         GoalSatisfiability::NeedsConfirmation { solutions, .. } => {
             !solutions.is_empty() && !goal.args(db).iter().any(|ty| ty.has_var(db))
         }
-        GoalSatisfiability::ContainsInvalid | GoalSatisfiability::UnSat(_) => false,
+        GoalSatisfiability::ContainsInvalid
+        | GoalSatisfiability::UnSat(_)
+        | GoalSatisfiability::PendingProvider(_) => false,
     }
 }
 
@@ -940,7 +949,10 @@ fn check_sem_const_wf<'db>(
             }
             WellFormedness::WellFormed
         }
-        SemConstValue::Unit | SemConstValue::Scalar { .. } => WellFormedness::WellFormed,
+        SemConstValue::Unit
+        | SemConstValue::Scalar { .. }
+        | SemConstValue::Meta { .. }
+        | SemConstValue::ItemCode { .. } => WellFormedness::WellFormed,
     }
 }
 
@@ -1068,11 +1080,17 @@ fn unsatisfied_goal<'db>(
     let assumptions = solve_cx.assumptions();
     let mut table = UnificationTable::new(db);
     let query = CanonicalGoalQuery::new(db, goal, assumptions);
-    if let GoalSatisfiability::UnSat(subgoal) = is_goal_query_satisfiable(db, solve_cx, &query) {
-        let subgoal = subgoal.map(|subgoal| query.extract_subgoal(&mut table, subgoal));
-        Some(WellFormedness::IllFormed { goal, subgoal })
-    } else {
-        None
+    match is_goal_query_satisfiable(db, solve_cx, &query) {
+        GoalSatisfiability::UnSat(subgoal) => {
+            let subgoal = subgoal.map(|subgoal| query.extract_subgoal(&mut table, subgoal));
+            Some(WellFormedness::IllFormed { goal, subgoal })
+        }
+        GoalSatisfiability::PendingProvider(request) => {
+            Some(WellFormedness::PendingProvider { goal, request })
+        }
+        GoalSatisfiability::Satisfied(_)
+        | GoalSatisfiability::NeedsConfirmation { .. }
+        | GoalSatisfiability::ContainsInvalid => None,
     }
 }
 
@@ -1096,6 +1114,10 @@ pub(crate) enum WellFormedness<'db> {
     /// default fails for its subject. Carrying the interned error keeps the
     /// diagnostic self-contained if a cycle fixpoint settles on this outcome.
     UnformableGoal(FamilyGoalError<'db>),
+    PendingProvider {
+        goal: TraitInstId<'db>,
+        request: ImplTrait<'db>,
+    },
 }
 
 impl<'db> WellFormedness<'db> {
@@ -1104,9 +1126,9 @@ impl<'db> WellFormedness<'db> {
     }
 
     /// The diagnostic that reports an ill-formed use at `span`: an unsatisfied
-    /// bound, with the unsatisfied subgoal if `with_subgoal`, or the error of a
-    /// goal that cannot be formed, as a bound on the same trait reference
-    /// reports it.
+    /// bound, with the unsatisfied subgoal if `with_subgoal`, the error of a
+    /// goal that cannot be formed, or a demanded pending derive interface
+    /// equation.
     pub(crate) fn diag(
         self,
         db: &'db dyn HirAnalysisDb,
@@ -1128,6 +1150,14 @@ impl<'db> WellFormedness<'db> {
                 let trait_ = goal_error.applied(db).family_head(db)?.trait_(db);
                 super::ty_error::trait_arg_error_diag(db, trait_, goal_error.error(db), span)
             }
+            WellFormedness::PendingProvider { goal, request } => Some(
+                super::diagnostics::TraitConstraintDiag::PendingProviderEquation {
+                    span,
+                    request,
+                    primary_goal: goal,
+                }
+                .into(),
+            ),
         }
     }
 }
@@ -1348,10 +1378,17 @@ fn first_unsatisfied_requirement<'db>(
     for &goal in normalized_constraints.list(db) {
         let mut table = UnificationTable::new(db);
         let query = CanonicalGoalQuery::new(db, goal, assumptions);
-        if let GoalSatisfiability::UnSat(subgoal) = is_goal_query_satisfiable(db, solve_cx, &query)
-        {
-            let subgoal = subgoal.map(|subgoal| query.extract_subgoal(&mut table, subgoal));
-            return WellFormedness::IllFormed { goal, subgoal };
+        match is_goal_query_satisfiable(db, solve_cx, &query) {
+            GoalSatisfiability::UnSat(subgoal) => {
+                let subgoal = subgoal.map(|subgoal| query.extract_subgoal(&mut table, subgoal));
+                return WellFormedness::IllFormed { goal, subgoal };
+            }
+            GoalSatisfiability::PendingProvider(request) => {
+                return WellFormedness::PendingProvider { goal, request };
+            }
+            GoalSatisfiability::Satisfied(_)
+            | GoalSatisfiability::NeedsConfirmation { .. }
+            | GoalSatisfiability::ContainsInvalid => {}
         }
     }
 
@@ -1560,6 +1597,9 @@ pub enum GoalSatisfiability<'db> {
         completion: TraitSolveCompletion,
     },
 
+    /// A viable derive header whose Stage-1 interface has not been computed yet
+    /// prevented deciding this goal.
+    PendingProvider(ImplTrait<'db>),
     /// Goal contains invalid.
     ContainsInvalid,
     /// The goal is not satisfied.

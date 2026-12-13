@@ -1973,7 +1973,8 @@ impl<'db> ImplTrait<'db> {
         let is_satisfied = |goal, span: DynLazySpan<'db>, out: &mut Vec<_>| {
             match trait_resolution::is_goal_satisfiable(db, solve_cx, goal) {
                 GoalSatisfiability::Satisfied(_) | GoalSatisfiability::ContainsInvalid => {}
-                GoalSatisfiability::NeedsConfirmation { .. } => {}
+                GoalSatisfiability::NeedsConfirmation { .. }
+                | GoalSatisfiability::PendingProvider(_) => {}
                 GoalSatisfiability::UnSat(_) => {
                     out.push(
                         TraitConstraintDiag::TraitBoundNotSat {
@@ -2659,16 +2660,54 @@ impl<'db> Diagnosable<'db> for Impl<'db> {
     }
 }
 
+impl<'db> ImplTrait<'db> {
+    /// Ordinary header, coherence, and associated-type/shape diagnostics for an
+    /// impl block. Shared by [`Diagnosable::diags`] and `Stage::ClosedInterface`
+    /// verification before Stage-2 body providers run, so there is only one
+    /// coherence procedure.
+    pub fn header_and_interface_diags(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> (Option<ImplementorId<'db>>, Vec<TyDiagCollection<'db>>) {
+        let mut out = self.diags_header_trait_ref_args(db);
+
+        // Early path/domain/WF/coherence checks; bail out on impl-body follow-ups on error,
+        // while still checking where-clauses and generic parameters.
+        let (implementor_opt, validity_diags) = self.diags_implementor_validity(db);
+        out.extend(validity_diags);
+        if let Some(implementor) = implementor_opt {
+            out.extend(self.diags_blanket_copy(db, implementor));
+            out.extend(self.diags_view_copy(db, implementor));
+            out.extend(self.diags_state_only_copy(db, implementor));
+            out.extend(self.diags_copy_fields(db, implementor));
+            out.extend(self.diags_drop(db, implementor));
+            out.extend(self.diags_compiler_implemented_trait(db, implementor));
+            out.extend(self.diags_pin(db, implementor));
+            out.extend(self.diags_unsafe_impl(db, implementor));
+            out.extend(self.diags_trait_ref_and_wf(db));
+            out.extend(self.diags_assoc_types_wf(db));
+            out.extend(self.diags_assoc_types(db));
+            out.extend(self.diags_assoc_types_bounds(db));
+        } else if lower_impl_trait_header(db, self).is_some() {
+            // Even when header validation fails, a registered impl can still
+            // mark projections as divergent and suppress use-site limit errors;
+            // report any divergent associated types here so the error is never
+            // lost.
+            out.extend(self.diags_divergent_assoc_types(db));
+        }
+        for pred in WhereClauseOwner::ImplTrait(self).clause(db).predicates(db) {
+            out.extend(pred.diags(db));
+        }
+        out.extend(GenericParamOwner::ImplTrait(self).diags(db));
+        (implementor_opt, out)
+    }
+}
+
 impl<'db> Diagnosable<'db> for ImplTrait<'db> {
     type Diagnostic = TyDiagCollection<'db>;
 
     fn diags(self, db: &'db dyn HirAnalysisDb) -> Vec<Self::Diagnostic> {
-        let mut out = self.diags_header_trait_ref_args(db);
-
-        // Early path/domain/WF checks; bail out on impl-body follow-ups on error,
-        // while still checking where-clauses and generic parameters.
-        let (implementor_opt, validity_diags) = self.diags_implementor_validity(db);
-        out.extend(validity_diags);
+        let (implementor_opt, mut out) = self.header_and_interface_diags(db);
         if let Some(implementor) = implementor_opt {
             // The effects of a `drop` are diagnosed as such, not as bounds the
             // trait's method lacks.
@@ -2681,35 +2720,13 @@ impl<'db> Diagnosable<'db> for ImplTrait<'db> {
                 ),
                 None => out.extend(implementor.diags_method_conformance(db)),
             }
-            out.extend(self.diags_blanket_copy(db, implementor));
-            out.extend(self.diags_view_copy(db, implementor));
-            out.extend(self.diags_state_only_copy(db, implementor));
-            out.extend(self.diags_copy_fields(db, implementor));
-            out.extend(self.diags_drop(db, implementor));
-            out.extend(self.diags_compiler_implemented_trait(db, implementor));
-            out.extend(self.diags_pin(db, implementor));
-            out.extend(self.diags_unsafe_impl(db, implementor));
-            out.extend(self.diags_trait_ref_and_wf(db));
-            out.extend(self.diags_assoc_types_wf(db));
-            out.extend(self.diags_assoc_types(db));
             out.extend(self.diags_super_trait_shapes(db, implementor));
             out.extend(self.diags_access_items(db));
-            out.extend(self.diags_assoc_types_bounds(db));
             out.extend(self.diags_missing_assoc_consts(db));
             out.extend(self.diags_assoc_consts(db));
             out.extend(self.diags_assoc_const_evaluability(db));
-        } else if lower_impl_trait_header(db, self).is_some() {
-            // Even when header validation fails, a registered impl can still
-            // mark projections as divergent and suppress use-site limit errors;
-            // report any divergent associated types here so the error is never
-            // lost.
-            out.extend(self.diags_divergent_assoc_types(db));
-        }
-        for pred in WhereClauseOwner::ImplTrait(self).clause(db).predicates(db) {
-            out.extend(pred.diags(db));
         }
         out.extend(self.diags_duplicate_members(db));
-        out.extend(GenericParamOwner::ImplTrait(self).diags(db));
         out
     }
 }
