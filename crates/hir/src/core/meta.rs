@@ -2121,6 +2121,7 @@ pub fn authored_derive_request<'db>(
 pub struct NativeDeriveProvider<'db> {
     pub interface_provider: crate::analysis::semantic::SemanticInstanceKey<'db>,
     pub derive_provider: crate::analysis::semantic::SemanticInstanceKey<'db>,
+    pub proof: crate::analysis::ty::evidence::EvidenceId<'db>,
     pub input: TypeHandle<'db>,
     pub header_scope: ScopeId<'db>,
 }
@@ -2290,7 +2291,14 @@ pub fn native_derive_provider<'db>(
     input: TypeHandle<'db>,
     provider_ty: TyId<'db>,
 ) -> Result<NativeDeriveProvider<'db>, NativeDeriveProviderError<'db>> {
-    use crate::analysis::ty::{corelib::resolve_core_trait, trait_def::TraitInstId};
+    use crate::analysis::ty::{
+        corelib::resolve_core_trait,
+        evidence::Evidence,
+        trait_def::{MethodArgMapError, TraitInstId},
+        ty_check::{
+            GroundTypeAdmissionKind, admit_ground_type_application, admit_header_type_application,
+        },
+    };
 
     let origin = request.into();
     let scope = request.scope();
@@ -2305,28 +2313,26 @@ pub fn native_derive_provider<'db>(
             "invalid derive provider type. Check its type and constant arguments",
         ));
     }
-    if matches!(provider_ty.data(db), TyData::TyParam(_)) {
-        return Err(type_error(
-            "a generic parameter does not name a derive provider. Supply a provider type",
-        ));
-    }
-    if provider_ty.has_param(db) {
-        return Err(type_error(
-            "symbolic derive provider arguments are not supported yet. Supply concrete type and constant arguments",
-        ));
-    }
     if !provider_ty.is_star_kind(db) {
         return Err(type_error(
             "derive provider type needs all of its type and constant arguments",
         ));
     }
-    crate::analysis::ty::ty_check::admit_ground_type_application(
-        db,
-        provider_ty,
-        origin,
-        provider_span.clone(),
-    )
-    .map_err(NativeDeriveProviderError::Provider)?;
+    let symbolic = provider_ty.has_param(db);
+    if symbolic {
+        admit_header_type_application(db, provider_ty, origin, provider_span.clone())
+    } else {
+        admit_ground_type_application(db, provider_ty, origin, provider_span.clone())
+    }
+    .map_err(|error| {
+        if symbolic && matches!(error.kind, GroundTypeAdmissionKind::UnsupportedInput) {
+            type_error(
+                "derive provider arguments must be concrete or use parameters of this header",
+            )
+        } else {
+            NativeDeriveProviderError::Provider(error)
+        }
+    })?;
 
     let derive = resolve_core_trait(db, scope, &["derive", "Derive"])
         .ok_or("missing canonical derive protocol")?;
@@ -2366,9 +2372,16 @@ pub fn native_derive_provider<'db>(
         .copied()
         .ok_or("canonical Derive protocol has no derive method")?;
 
-    let map_callee_err = |cause: crate::analysis::ty::trait_def::MethodArgMapError<'db>| match cause
-    {
-        crate::analysis::ty::trait_def::MethodArgMapError::MissingBody => {
+    let abstract_provider = || {
+        type_error(
+            "the derive provider must select an authored implementation. A header bound alone does not supply provider code",
+        )
+    };
+    let map_callee_err = |cause: MethodArgMapError<'db>| match cause {
+        MethodArgMapError::MissingBody if matches!(provider_ty.data(db), TyData::TyParam(_)) => {
+            abstract_provider()
+        }
+        MethodArgMapError::MissingBody => {
             let family = inst.args(db)[1].pretty_print(db);
             NativeDeriveProviderError::Message(format!(
                 "`{provider}` has no `impl Derive<{family}>` that applies",
@@ -2403,6 +2416,12 @@ pub fn native_derive_provider<'db>(
     let proof = derive_finalized
         .evidence
         .ok_or("provider application has no retained proof")?;
+    if matches!(proof.data(db), Evidence::Assumption(_)) {
+        return Err(abstract_provider());
+    }
+    if interface_finalized.evidence != Some(proof) {
+        return Err("derive interface and body must use the same provider implementation".into());
+    }
     if let Some((requires_fn, impl_trait)) = find_requires_override_in_evidence(db, proof) {
         return Err(NativeDeriveProviderError::RequiresOverride {
             requires_fn,
@@ -2432,6 +2451,7 @@ pub fn native_derive_provider<'db>(
     Ok(NativeDeriveProvider {
         interface_provider: interface_finalized.key,
         derive_provider: derive_finalized.key,
+        proof,
         input,
         header_scope: scope,
     })

@@ -1997,118 +1997,186 @@ impl Family for Subject with (Provider<true>)
     assert_eq!(source[range].trim_end(), "Provider<true>",);
     let repaired = source.replace("Provider<true>", "Provider<1>");
     prepare_and_check_standalone(&mut db, "provider_capacity_repaired", &repaired);
-
-    let generic = r#"use core::derive::Derive
-use core::meta::{Code, Item, Type, empty}
-
-trait Family {}
-struct Subject<T> { value: T }
-struct Provider<T> { value: T }
-impl<T> Derive<trait Family> for Provider<T> {
-    const fn derive(_ ty: Type) -> Code<Item> { empty<Item>() }
-}
-impl<T> Family for Subject<T> with (Provider<T>)
-"#;
-    let file = load_standalone(&mut db, "provider_depends_on_header_parameter", generic);
-    let error = prepare_file(&mut db, file).expect_err("provider selection must be fixed");
-    let reported = error.located(&db);
-    assert_eq!(error.individual_errors().count(), 1, "{reported}");
-    assert_eq!(
-        reported
-            .matches("symbolic derive provider arguments are not supported yet. Supply concrete type and constant arguments")
-            .count(),
-        1,
-        "{reported}",
-    );
-    let range = usize::from(error.range.start())..usize::from(error.range.end());
-    assert_eq!(&generic[range], "Provider<T>");
-    let repaired = generic.replace("with (Provider<T>)", "with (Provider<u256>)");
-    prepare_and_check_standalone(&mut db, "provider_fixed_in_generic_header", &repaired);
 }
 
 #[test]
-fn symbolic_provider_has_a_ground_admission_limit() {
-    use hir::{
-        analysis::{
-            semantic::{
-                SemConstValue, SemanticInstance,
-                access::{SemanticAccessCheckResult, semantic_access_check_query},
-                eval_const_instance_with_args, generated_callee,
-            },
-            ty::{
-                trait_def::TraitInstId,
-                ty_check::{GroundTypeAdmissionKind, admit_ground_type_application},
-            },
-        },
-        core::meta::{
-            authored_derive_request, native_derive_provider_type, native_derive_target,
-            type_handle_argument,
-        },
-        hir_def::IdentId,
-    };
-    use parser::ast::{self, prelude::*};
-
+fn generic_provider_selection_and_evaluation_use_the_written_header() {
     let source = r#"use core::derive::Derive
-use core::meta::{Code, Item, Type}
+use core::meta::{Code, Item, Type, type_of}
 
-trait Family { fn value(self) -> u256 }
+trait Family {
+    type Output
+    const fn value(own self) -> Self::Output
+}
 struct Subject<T> { value: T }
+struct Other<T> { value: T }
 struct Via<T> {}
+type Alias<T> = Via<T>
 impl<T> Derive<trait Family> for Via<T> {
-    const fn derive(_ ty: Type) -> Code<Item> {
-        quote { fn value(self) -> u256 { 1 } }
+    const fn interface(_ subject: Type) -> Code<Item> {
+        let output = type_of<T>()
+        quote { type Output = ${output} }
+    }
+    const fn derive(_ subject: Type) -> Code<Item> {
+        quote { const fn value(own self) -> Self::Output { self.value } }
     }
 }
 impl<T> Family for Subject<T> with (Via<T>)
-"#;
-    let mut db = new_db();
-    let file = load_standalone(&mut db, "symbolic_provider_selection", source);
-    let module = db.top_mod_in(file, common::ingot::Stage::InterfaceInput);
-    let (green, _) = parser::parse_source_file(source, parser::RecoveryMode::Recover);
-    let syntax = parser::SyntaxNode::new_root(green)
-        .descendants()
-        .filter_map(ast::ImplTrait::cast)
-        .find(|request| request.derive_provider().is_some())
-        .unwrap();
-    let request = authored_derive_request(&db, module, &syntax).unwrap();
-    let provider_ty = native_derive_provider_type(&db, request).unwrap();
-    let input = native_derive_target(&db, request).unwrap();
-    let origin = request.into();
-    let admission = admit_ground_type_application(
-        &db,
-        provider_ty,
-        origin,
-        request.span().derive_provider().into(),
-    )
-    .unwrap_err();
-    assert!(matches!(
-        admission.kind,
-        GroundTypeAdmissionKind::UnsupportedInput
-    ));
+impl<T> Family for Other<T> with (Alias<T>)
 
-    // Exercise the existing operations directly on this unique authored impl.
-    // This does not change which derive headers the preparation pass admits.
-    let declared = module
-        .all_impl_traits(&db)
-        .into_iter()
-        .filter(|implementation| implementation.derive_provider(&db).is_none())
-        .find_map(|implementation| implementation.trait_inst(&db))
-        .unwrap();
-    let protocol = declared.def(&db);
-    let goal = TraitInstId::new_simple(&db, protocol, vec![provider_ty, declared.args(&db)[1]]);
-    let scope = request.scope();
-    let assumptions = hir::semantic::param_env(&db, origin);
-    let derive = protocol.method_defs(&db)[&IdentId::new(&db, "derive")];
-    let call = generated_callee(&db, scope, assumptions, derive, Some(goal), &[])
-        .expect("the ordinary solver must select the unique authored body");
-    let checked = semantic_access_check_query(&db, SemanticInstance::new(&db, call.key));
-    assert!(matches!(checked, SemanticAccessCheckResult::Ok { .. }));
-    let input = type_handle_argument(&db, input).unwrap();
-    let outcome = eval_const_instance_with_args(&db, call.key, vec![input]);
-    let EvalOutcome::Ready(result) = outcome else {
-        panic!("the fixed provider quote did not evaluate: {outcome:?}");
-    };
-    assert!(matches!(result.value(&db), SemConstValue::ItemCode { .. }));
+const fn infer<T>(_ subject: own Subject<T>) -> T { subject.value() }
+
+const fn both() -> bool {
+    let word: u256 = 7
+    let generic = infer(Subject { value: true })
+    let alias = Other { value: word }.value()
+    generic && alias == 7
+}
+"#;
+    let headers =
+        "impl<T> Family for Subject<T> with (Via<T>)\nimpl<T> Family for Other<T> with (Alias<T>)";
+    let reversed =
+        "impl<T> Family for Other<T> with (Alias<T>)\nimpl<T> Family for Subject<T> with (Via<T>)";
+    let mut db = new_db();
+    for (name, source) in [
+        ("generic_provider", source.to_owned()),
+        (
+            "generic_provider_reversed",
+            source.replace(headers, reversed),
+        ),
+    ] {
+        let file = prepare_and_check_standalone(&mut db, name, &source);
+        assert_eq!(eval_const(&db, file, "both"), "true");
+    }
+
+    let unavailable = source.replace(
+        "impl<T> Derive<trait Family> for Via<T>",
+        "trait Mark {}\nimpl Mark for bool {}\nimpl Mark for u256 {}\nimpl<T: Mark> Derive<trait Family> for Via<T>",
+    );
+    let repaired = unavailable
+        .replace(
+            "impl<T> Family for Subject",
+            "impl<T: Mark> Family for Subject",
+        )
+        .replace("impl<T> Family for Other", "impl<T: Mark> Family for Other")
+        .replace("const fn infer<T>", "const fn infer<T: Mark>");
+    let file = load_standalone(&mut db, "generic_provider_unavailable", &unavailable);
+    let url = file.url(&db).unwrap();
+    let error = prepare_file(&mut db, file).expect_err("the provider requires a missing bound");
+    let reported = error.located(&db);
+    assert_eq!(reported.matches("that applies").count(), 2, "{reported}");
+    db.workspace().update(&mut db, url, repaired);
+    prepare_file(&mut db, file).unwrap_or_else(|error| panic!("{}", error.located(&db)));
+    assert_eq!(eval_const(&db, file, "both"), "true");
+
+    let abstract_provider = r#"use core::derive::Derive
+trait Family {}
+struct Subject<P> {}
+impl<P: Derive<trait Family>> Family for Subject<P> with (P)
+"#;
+    let file = load_standalone(&mut db, "abstract_provider", abstract_provider);
+    let error = prepare_file(&mut db, file).expect_err("a bound does not supply provider code");
+    let reported = error.located(&db);
+    assert_eq!(
+        reported
+            .matches("A header bound alone does not supply provider code")
+            .count(),
+        1,
+        "{reported}"
+    );
+    let range = usize::from(error.range.start())..usize::from(error.range.end());
+    assert_eq!(&abstract_provider[range], "P");
+
+    let dependent_value = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+trait Family { const fn value() -> usize }
+struct Subject<const N: usize> {}
+struct Via<const N: usize> {}
+impl<const N: usize> Derive<trait Family> for Via<N> {
+    const fn derive(_ subject: Type) -> Code<Item> {
+        if N == 0 {
+            quote { const fn value() -> usize { 0 } }
+        } else {
+            quote { const fn value() -> usize { 1 } }
+        }
+    }
+}
+impl<const N: usize> Family for Subject<N> with (Via<N>)
+const fn answer() -> usize { <Subject<3> as Family>::value() }
+"#;
+    let file = load_standalone(&mut db, "provider_needs_a_value", dependent_value);
+    let error = prepare_file(&mut db, file).expect_err("the value is unknown during generation");
+    let reported = error.located(&db);
+    assert_eq!(
+        reported
+            .matches("it depends on a value that is not known where the header is written")
+            .count(),
+        1,
+        "{reported}"
+    );
+    let repaired = dependent_value.replace("with (Via<N>)", "with (Via<4>)");
+    let file = prepare_and_check_standalone(&mut db, "provider_value_is_known", &repaired);
+    assert_eq!(eval_const(&db, file, "answer"), "1");
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_package(
+        &root.join("api"),
+        "api",
+        &[],
+        &[("src/lib.fe", "pub trait Label { const fn label() -> u256 }")],
+    );
+    let provider = r#"use api::Label
+use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+pub struct Via<T> {}
+impl<T> Derive<trait Label> for Via<T> {
+    const fn derive(_ subject: Type) -> Code<Item> {
+        quote { const fn label() -> u256 { NUMBER } }
+    }
+}
+"#;
+    for (name, number) in [("first", "1"), ("later", "2")] {
+        write_package(
+            &root.join(name),
+            name,
+            &[("api", "../api")],
+            &[("src/lib.fe", &provider.replace("NUMBER", number))],
+        );
+    }
+    let client = r#"use api::Label
+
+struct Subject<T> {}
+type Choice<T> = first::Via<T>
+impl<T> Label for Subject<T> with (Choice<T>)
+
+const fn answer() -> u256 { <Subject<bool> as Label>::label() }
+"#;
+    let client_url = write_package(
+        &root.join("client"),
+        "client",
+        &[
+            ("api", "../api"),
+            ("first", "../first"),
+            ("later", "../later"),
+        ],
+        &[("src/lib.fe", client)],
+    );
+    let mut db = new_db();
+    assert!(!init_ingot(&mut db, &client_url));
+    let lib = client_url.join("src/lib.fe").unwrap();
+    let file = db.workspace().get(&db, &lib).unwrap();
+    for (text, expected) in [
+        (client.to_owned(), "1"),
+        (client.replace("first::Via", "later::Via"), "2"),
+    ] {
+        db.workspace().update(&mut db, lib.clone(), text);
+        prepare_ingots(&mut db, std::slice::from_ref(&client_url))
+            .unwrap_or_else(|error| panic!("{}", error.located(&db)));
+        assert_eq!(eval_const(&db, file, "answer"), expected);
+    }
 }
 
 #[test]

@@ -41,6 +41,7 @@ use hir::{
     span::LazySpan,
 };
 use parser::ast::{self, prelude::*};
+use salsa::plumbing::AsId;
 
 #[derive(Clone, Debug)]
 pub struct GenerationError {
@@ -859,7 +860,6 @@ struct AdmittedRequest<'db> {
 
 fn admit_authored_requests<'db>(
     db: &'db DriverDataBase,
-    stage: Stage,
     authored: &[FileRequests],
 ) -> Result<Vec<AdmittedRequest<'db>>, GenerationError> {
     let mut admitted = Vec::new();
@@ -871,7 +871,7 @@ fn admit_authored_requests<'db>(
             .workspace()
             .get(db, &found.url)
             .expect("database keeps every authored file");
-        let authored_module = db.top_mod_in(authored_file, stage);
+        let authored_module = db.top_mod_in(authored_file, Stage::InterfaceInput);
         for (request_ast, range, path_range) in &found.explicit_requests {
             let Some(request) =
                 hir::core::meta::authored_derive_request(db, authored_module, request_ast)
@@ -914,8 +914,8 @@ fn admit_authored_requests<'db>(
                         failures.push(provider_error(
                             db,
                             cause,
-                            "derive target admission failed",
-                            error(*range, String::new()),
+                            "derive provider admission failed",
+                            error(*path_range, String::new()),
                         ));
                         continue;
                     }
@@ -958,28 +958,20 @@ impl PartialOrd for RequestKey {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SelectedProviderRecord {
-    interface_owner: Option<(url::Url, parser::TextRange)>,
-    derive_owner: Option<(url::Url, parser::TextRange)>,
+    interface_instance: salsa::Id,
+    derive_instance: salsa::Id,
+    proof: salsa::Id,
 }
 
-fn provider_owner_location<'db>(
-    db: &'db DriverDataBase,
-    key: hir::analysis::semantic::SemanticInstanceKey<'db>,
-) -> Option<(url::Url, parser::TextRange)> {
-    let BodyOwner::Func(func, _) = key.owner(db) else {
-        return None;
-    };
-    let span = func.span().resolve(db)?;
-    Some((span.file.url(db)?, span.range))
-}
-
-fn selected_provider_record<'db>(
-    db: &'db DriverDataBase,
-    provider: &NativeDeriveProvider<'db>,
-) -> SelectedProviderRecord {
-    SelectedProviderRecord {
-        interface_owner: provider_owner_location(db, provider.interface_provider),
-        derive_owner: provider_owner_location(db, provider.derive_provider),
+impl SelectedProviderRecord {
+    // Both selections come from the same authored input view of this database.
+    // Keep the interned identities across publication of the closed interfaces.
+    fn new(provider: &NativeDeriveProvider<'_>) -> Self {
+        Self {
+            interface_instance: provider.interface_provider.as_id(),
+            derive_instance: provider.derive_provider.as_id(),
+            proof: provider.proof.as_id(),
+        }
     }
 }
 
@@ -1116,13 +1108,13 @@ fn prepare_unit_in_stages(
     let mut recorded_bodies = std::collections::HashSet::new();
     let mut evaluation_errors = Vec::new();
     {
-        let admitted = admit_authored_requests(db, Stage::InterfaceInput, &found_requests)?;
+        let admitted = admit_authored_requests(db, &found_requests)?;
         for request in admitted {
             let key = RequestKey {
                 url: request.url,
                 range: request.range,
             };
-            let selected = selected_provider_record(db, &request.provider);
+            let selected = SelectedProviderRecord::new(&request.provider);
             let result = evaluate_provider_instance(
                 db,
                 ProviderEvalRequest {
@@ -1185,7 +1177,7 @@ fn prepare_unit_in_stages(
     // 1-to-1 by `(Url, TextRange)` request identity). Returned definitions consume the
     // fixed interfaces when lowered and checked in `Stage::Prepared`.
     let stage2_plans: Vec<FrozenGenerationRequest> = {
-        let admitted = admit_authored_requests(db, Stage::InterfaceInput, &found_requests)?;
+        let admitted = admit_authored_requests(db, &found_requests)?;
         let mut complete_plans = Vec::with_capacity(stage1_by_key.len());
         for request in admitted {
             let key = RequestKey {
@@ -1199,7 +1191,7 @@ fn prepare_unit_in_stages(
                     "derive request identity changed between interface and body stages".into(),
                 ));
             };
-            let current_provider = selected_provider_record(db, &request.provider);
+            let current_provider = SelectedProviderRecord::new(&request.provider);
             if current_provider != expected_provider {
                 return Err(GenerationError::simple(
                     key.url,
