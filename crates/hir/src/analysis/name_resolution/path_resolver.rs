@@ -1342,9 +1342,11 @@ pub(crate) fn resolve_family_trait_head<'db>(
             trait_,
             path,
             visible,
-            nameres,
+            ..
         }) => {
-            if invisible.is_none() && !visible.unwrap_or_else(|| nameres.is_visible(db, scope)) {
+            let visible =
+                visible.unwrap_or_else(|| is_scope_visible_from(db, trait_.scope(), scope));
+            if invisible.is_none() && !visible {
                 invisible = Some((path, trait_.scope().name_span(db)));
             }
             Ok(FamilyTraitHead::Trait(trait_))
