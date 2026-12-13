@@ -316,13 +316,28 @@ impl<'db> TraitSolveCx<'db> {
         inst: TraitInstId<'db>,
     ) -> (Ingot<'db>, Option<Ingot<'db>>) {
         let trait_ingot = inst.def(db).ingot(db);
-        let self_ty = inst.self_ty(db);
+        Self::search_ingots_for_trait_inputs(
+            db,
+            origin_ingot,
+            trait_ingot,
+            inst.self_ty(db),
+            &inst.args(db)[1..],
+        )
+    }
+
+    pub(crate) fn search_ingots_for_trait_inputs(
+        db: &'db dyn HirAnalysisDb,
+        origin_ingot: Ingot<'db>,
+        trait_ingot: Ingot<'db>,
+        self_ty: TyId<'db>,
+        args: &[TyId<'db>],
+    ) -> (Ingot<'db>, Option<Ingot<'db>>) {
         let self_ingot = self_ty.ingot(db).or_else(|| {
             // For projection `Self` types that still don't yield an ingot (e.g. all-trait-param
             // args), fall back to other trait arguments as a best-effort proxy.
             match self_ty.data(db) {
                 TyData::AssocTy(_) | TyData::QualifiedTy(_) => {
-                    inst.args(db).iter().skip(1).find_map(|ty| ty.ingot(db))
+                    args.iter().find_map(|ty| ty.ingot(db))
                 }
                 _ => None,
             }

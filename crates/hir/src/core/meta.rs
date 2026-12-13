@@ -2169,11 +2169,12 @@ pub fn authored_derive_request<'db>(
 /// Admitted provider resolution for one authored derive header: finalized
 /// Stage-1 (`interface`) and Stage-2 (`derive`) provider methods together with
 /// the compiler-issued `core::meta::Type` subject handle.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct NativeDeriveProvider<'db> {
     pub interface_provider: crate::analysis::semantic::SemanticInstanceKey<'db>,
     pub derive_provider: crate::analysis::semantic::SemanticInstanceKey<'db>,
     pub proof: crate::analysis::ty::evidence::EvidenceId<'db>,
+    pub implementation: crate::analysis::ty::ty_check::AuthoredSyntax,
     pub input: TypeHandle<'db>,
     pub header_scope: ScopeId<'db>,
     pub admission_evidence: crate::analysis::semantic::PackageEvidence<'db>,
@@ -2188,8 +2189,14 @@ pub enum NativeDeriveProviderError<'db> {
     },
     InvalidProviderDeclaration,
     FamilyFormation {
-        message: String,
-        const_param_type: crate::span::DynLazySpan<'db>,
+        operation: Option<crate::analysis::ty::ty_check::AuthoredOperation>,
+        diagnostic: crate::analysis::ty::diagnostics::TyDiagCollection<'db>,
+    },
+    FamilyDeclaration {
+        operation: crate::analysis::ty::ty_check::AuthoredOperation,
+        diagnostics: Vec<crate::analysis::ty::diagnostics::TyDiagCollection<'db>>,
+        request: crate::hir_def::ImplTrait<'db>,
+        request_diagnostics: Vec<crate::analysis::ty::diagnostics::TyDiagCollection<'db>>,
     },
     WrittenPath {
         request: crate::hir_def::ImplTrait<'db>,
@@ -2226,43 +2233,6 @@ pub struct WrittenDeriveProviderType<'db>(
     TyId<'db>,
     crate::analysis::semantic::PackageEvidence<'db>,
 );
-
-impl<'db> WrittenDeriveProviderType<'db> {
-    /// Checks a provider declaration's receiver even when its family key cannot form.
-    pub fn matches_impl_receiver(
-        self,
-        db: &'db dyn HirAnalysisDb,
-        implementation: crate::hir_def::ImplTrait<'db>,
-    ) -> bool {
-        use crate::analysis::{
-            name_resolution::resolve_valid_trait_path,
-            ty::{const_ty::LoweringContext, corelib::resolve_core_trait, unify::UnificationTable},
-        };
-        let scope = implementation.scope();
-        let (Some(derive), Some(path)) = (
-            resolve_core_trait(db, scope, &["derive", "Derive"]),
-            implementation
-                .trait_ref(db)
-                .to_opt()
-                .and_then(|reference| reference.path(db).to_opt()),
-        ) else {
-            return false;
-        };
-        let assumptions = crate::core::semantic::param_env(db, implementation.into());
-        if resolve_valid_trait_path(db, path, scope, assumptions, &LoweringContext::new())
-            != Some(derive)
-        {
-            return false;
-        }
-        let receiver = implementation.ty(db);
-        if receiver.has_invalid(db) {
-            return false;
-        }
-        let mut table = UnificationTable::new(db);
-        let receiver = table.instantiate_with_fresh_vars(receiver);
-        table.unify(receiver, self.0).is_ok()
-    }
-}
 
 /// Check the bare provider path independently of the requested trait and subject.
 pub fn native_derive_provider_type<'db>(
@@ -2388,6 +2358,204 @@ pub(crate) fn written_derive_header_diags<'db>(
     diagnostics
 }
 
+fn failed_derive_family_declaration<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: crate::hir_def::ImplTrait<'db>,
+    request_diagnostics: Vec<crate::analysis::ty::diagnostics::TyDiagCollection<'db>>,
+) -> Option<NativeDeriveProviderError<'db>> {
+    use crate::analysis::{
+        name_resolution::resolve_valid_trait_path,
+        ty::{
+            const_ty::LoweringContext,
+            family_fault::{
+                const_param_declaration_reports, first_invalid_const_param,
+                first_non_plain_const_param,
+            },
+            ty_check::AuthoredOperation,
+        },
+    };
+    let path = request.modifiers(db).derive_trait_ref?.path(db).to_opt()?;
+    let scope = request.scope();
+    let assumptions = crate::core::semantic::param_env(db, request.into());
+    let trait_ = resolve_valid_trait_path(db, path, scope, assumptions, &LoweringContext::new())?;
+    let parameter = first_non_plain_const_param(db, trait_)
+        .or_else(|| first_invalid_const_param(db, trait_).map(|(parameter, _)| parameter))?;
+    if !const_param_declaration_reports(db, trait_, parameter.param_idx) {
+        return None;
+    }
+    let owner = GenericParamOwner::Trait(trait_);
+    let diagnostics =
+        owner.diags_const_param_types_in(db, [owner.param_view(db, parameter.param_idx)]);
+    Some(NativeDeriveProviderError::FamilyDeclaration {
+        operation: AuthoredOperation::const_param_declaration(db, trait_, parameter.param_idx)?,
+        diagnostics,
+        request,
+        request_diagnostics,
+    })
+}
+
+/// The checked written coordinates of a refused application. These arguments
+/// identify a rejected occurrence without forming a family or proving a goal.
+#[derive(PartialEq, Eq)]
+struct RefusedFamilyKey<'db> {
+    trait_: crate::hir_def::Trait<'db>,
+    args: Vec<TyId<'db>>,
+    bindings: Vec<(crate::analysis::ty::trait_def::AssocBinding<'db>, TyId<'db>)>,
+}
+
+fn refused_family_key<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: crate::hir_def::PathId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: crate::analysis::ty::trait_resolution::PredicateListId<'db>,
+    trait_: crate::hir_def::Trait<'db>,
+) -> Option<RefusedFamilyKey<'db>> {
+    use crate::analysis::ty::{
+        const_ty::LoweringContext,
+        family_fault::{FamilyFault, family_faults, refused_family_params},
+        trait_lower::lower_trait_ref_parts,
+    };
+    let lowering = LoweringContext::new();
+    if family_faults(db, trait_, path, scope, assumptions, &lowering)
+        .iter()
+        .any(|fault| !matches!(fault, FamilyFault::NonPlainConstParam { .. }))
+    {
+        return None;
+    }
+    let parts = lower_trait_ref_parts(db, path, scope, assumptions, trait_, &lowering);
+    if parts.has_non_arguments
+        || parts.assoc_kind_err.is_some()
+        || parts.bindings.values().any(|ty| ty.has_invalid(db))
+    {
+        return None;
+    }
+    let args = refused_family_params(db, trait_, path, scope, assumptions, &lowering)
+        .into_iter()
+        .map(|slot| slot?.argument)
+        .collect::<Option<Vec<_>>>()?;
+    let mut bindings: Vec<_> = parts.bindings.into_iter().collect();
+    bindings.sort_by(|(lhs, _), (rhs, _)| lhs.canonical_cmp(db, rhs));
+    Some(RefusedFamilyKey {
+        trait_,
+        args,
+        bindings,
+    })
+}
+
+fn rejected_provider_formation<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: crate::hir_def::ImplTrait<'db>,
+    protocol: crate::hir_def::Trait<'db>,
+    provider: TyId<'db>,
+    path: crate::hir_def::PathId<'db>,
+    trait_: crate::hir_def::Trait<'db>,
+    parameter: usize,
+) -> Option<(
+    crate::analysis::ty::ty_check::AuthoredOperation,
+    crate::analysis::ty::diagnostics::TyDiagCollection<'db>,
+)> {
+    use crate::analysis::{
+        name_resolution::resolve_valid_trait_path,
+        ty::{
+            const_ty::LoweringContext,
+            diagnostics::{TyDiagCollection, TyLowerDiag},
+            trait_def::ingot_trait_env,
+            trait_resolution::TraitSolveCx,
+            ty_check::AuthoredOperation,
+            ty_error::trait_ref_arg_diags,
+        },
+    };
+    use crate::hir_def::{GenericArg, TypeKind};
+
+    let scope = request.scope();
+    let assumptions = crate::core::semantic::param_env(db, request.into());
+    let key = refused_family_key(db, path, scope, assumptions, trait_)?;
+    let (primary, secondary) = TraitSolveCx::search_ingots_for_trait_inputs(
+        db,
+        request.top_mod(db).ingot(db),
+        protocol.ingot(db),
+        provider,
+        &[],
+    );
+    // Use the same candidate index as ordinary selection, before it drops
+    // headers whose family cannot form. An exact match is evidence only for
+    // the location of a refused operation.
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut candidates = std::iter::once(primary)
+        .chain(secondary)
+        .flat_map(|ingot| {
+            let env = ingot_trait_env(db, ingot);
+            env.impls.get(&protocol).cloned().unwrap_or_default()
+        })
+        .filter(|&implementation| seen.insert(implementation))
+        .filter_map(|implementation| {
+            if implementation.ty(db) != provider {
+                return None;
+            }
+            let reference = implementation.hir_trait_ref(db).to_opt()?;
+            let outer = reference.path(db).to_opt()?;
+            let [GenericArg::Type(arg)] = outer.generic_args(db).data(db).as_slice() else {
+                return None;
+            };
+            let TypeKind::TraitFamily(family_reference) = arg.ty.to_opt()?.data(db) else {
+                return None;
+            };
+            let written = family_reference.to_opt()?.path(db).to_opt()?;
+            let scope = implementation.scope();
+            let assumptions = crate::core::semantic::param_env(db, implementation.into());
+            let candidate_trait =
+                resolve_valid_trait_path(db, written, scope, assumptions, &LoweringContext::new())?;
+            if candidate_trait != trait_
+                || refused_family_key(db, written, scope, assumptions, trait_)? != key
+            {
+                return None;
+            }
+            Some((implementation, reference, outer, assumptions))
+        });
+    let (implementation, reference, outer, assumptions) = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    let occurrence = provider_family_argument_span(db, implementation, outer);
+    let diagnostic = trait_ref_arg_diags(
+        db,
+        reference,
+        implementation.span().trait_ref(),
+        implementation.scope(),
+        assumptions,
+    )
+    .into_iter()
+    .find(|diagnostic| {
+        matches!(
+            diagnostic,
+            TyDiagCollection::Ty(TyLowerDiag::FamilyNonPlainConstParam {
+                span, trait_: origin, param_idx, ..
+            }) if *origin == trait_ && *param_idx == parameter && *span == occurrence
+        )
+    })?;
+    Some((
+        AuthoredOperation::family_formation(db, implementation, trait_, parameter)?,
+        diagnostic,
+    ))
+}
+
+pub(crate) fn provider_family_argument_span<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementation: crate::hir_def::ImplTrait<'db>,
+    outer: crate::hir_def::PathId<'db>,
+) -> crate::span::DynLazySpan<'db> {
+    implementation
+        .span()
+        .trait_ref()
+        .path()
+        .segment(outer.segment_index(db))
+        .generic_args()
+        .arg(0)
+        .into_type_arg()
+        .ty()
+        .into()
+}
+
 /// Admit the written target independently of resolving the provider type.
 pub fn native_derive_target<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -2401,6 +2569,9 @@ pub fn native_derive_target<'db>(
 > {
     let goal = request.candidate_derive_trait_inst(db).map_err(|failure| {
         let diagnostics = written_derive_header_diags(db, request, Some(failure));
+        if let Some(cause) = failed_derive_family_declaration(db, request, diagnostics.clone()) {
+            return cause;
+        }
         if !diagnostics.is_empty() {
             return NativeDeriveProviderError::WrittenHeader {
                 message: "invalid derive target",
@@ -2518,15 +2689,30 @@ pub fn native_derive_provider<'db>(
                 ..
             } = *fault
         {
+            if let Some(cause) = failed_derive_family_declaration(db, request, Vec::new()) {
+                return Err(cause);
+            }
+            if let Some((operation, diagnostic)) = rejected_provider_formation(
+                db,
+                request,
+                derive,
+                provider_ty,
+                path,
+                trait_,
+                param_idx,
+            ) {
+                return Err(NativeDeriveProviderError::FamilyFormation {
+                    operation: Some(operation),
+                    diagnostic,
+                });
+            }
             return Err(NativeDeriveProviderError::FamilyFormation {
-                message,
-                const_param_type: GenericParamOwner::Trait(trait_)
-                    .param_view(db, param_idx)
-                    .span()
-                    .into_const_param()
-                    .ty()
-                    .into(),
+                operation: None,
+                diagnostic: fault.diag(|_| request.span().trait_ref().into()),
             });
+        }
+        if let Some(cause) = failed_derive_family_declaration(db, request, Vec::new()) {
+            return Err(cause);
         }
         return Err(message.into());
     }
@@ -2619,6 +2805,16 @@ pub fn native_derive_provider<'db>(
     if interface_finalized.evidence != Some(proof) {
         return Err("derive interface and body must use the same provider implementation".into());
     }
+    let implementation = match proof.data(db) {
+        Evidence::Impl { selected, .. } => match selected.origin(db) {
+            crate::analysis::ty::trait_def::ImplementorOrigin::Hir(implementation) => {
+                crate::analysis::ty::ty_check::AuthoredOperation::impl_syntax(db, implementation)
+            }
+            _ => None,
+        },
+        Evidence::Assumption(_) => None,
+    }
+    .ok_or("the selected derive provider has no authored implementation identity")?;
     if let Some((requires_fn, impl_trait)) = find_requires_override_in_evidence(db, proof) {
         return Err(NativeDeriveProviderError::RequiresOverride {
             requires_fn,
@@ -2654,6 +2850,7 @@ pub fn native_derive_provider<'db>(
         interface_provider: interface_finalized.key,
         derive_provider: derive_finalized.key,
         proof,
+        implementation,
         input,
         header_scope: scope,
         admission_evidence: evidence.finish(db),

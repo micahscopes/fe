@@ -16,7 +16,7 @@ use url::Url;
 use crate::BuildBackend;
 use crate::dependency_diagnostics::{
     CompilationDiagnostics, emit_lowering_error, format_lowering_error,
-    visit_failed_package_preparations,
+    format_package_preparation_errors, visit_failed_package_preparations,
 };
 use crate::report::{
     copy_input_into_report, create_dir_all_utf8, create_report_staging_dir, enable_panic_report,
@@ -49,13 +49,7 @@ fn append_report_diagnostics(report: &ReportContext, name: &str, contents: &str)
         .and_then(|mut file| file.write_all(contents.as_bytes()));
 }
 
-fn report_generation_error(
-    db: &DriverDataBase,
-    err: &driver::generation::GenerationError,
-    report: Option<&ReportContext>,
-    reported: &mut HashSet<AuthoredOperation>,
-) {
-    let message = err.located_with_operations(db, reported);
+fn report_generation_error(message: &str, report: Option<&ReportContext>) {
     if message.is_empty() {
         return;
     }
@@ -424,9 +418,8 @@ fn report_package_preparation_errors(
     prepared: &[(Url, Result<bool, driver::generation::GenerationError>)],
     seen: &mut HashSet<Url>,
 ) -> (HashSet<Url>, rustc_hash::FxHashSet<AuthoredOperation>) {
-    let mut reported = HashSet::new();
-    visit_failed_package_preparations(db, prepared, seen, |error, diagnostics| {
-        report_generation_error(db, error, report, &mut reported);
+    report_generation_error(&format_package_preparation_errors(db, prepared), report);
+    visit_failed_package_preparations(db, prepared, seen, |diagnostics| {
         if !diagnostics.is_empty() {
             let diagnostics = diagnostics.format(db);
             eprint!("{diagnostics}");
@@ -544,7 +537,7 @@ fn check_single_file(
     // Try to get the file and check it for errors
     if let Some(file) = db.workspace().get(db, &file_url) {
         if let Err(err) = driver::generation::prepare_file(db, file) {
-            report_generation_error(db, &err, report, &mut HashSet::new());
+            report_generation_error(&err.located(db), report);
             return true;
         }
         let top_mod = db.top_mod(file);

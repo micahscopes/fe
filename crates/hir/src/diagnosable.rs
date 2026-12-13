@@ -2603,9 +2603,19 @@ impl<'db> Diagnosable<'db> for GenericParamOwner<'db> {
     type Diagnostic = TyDiagCollection<'db>;
 
     fn diags(self, db: &'db dyn HirAnalysisDb) -> Vec<Self::Diagnostic> {
+        self.diags_with_const_params(db, self.params(db))
+    }
+}
+
+impl<'db> GenericParamOwner<'db> {
+    fn diags_with_const_params(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        params: impl IntoIterator<Item = GenericParamView<'db>>,
+    ) -> Vec<TyDiagCollection<'db>> {
         let mut out = Vec::new();
         out.extend(self.diags_check_duplicate_names(db));
-        out.extend(self.diags_const_param_types(db));
+        out.extend(self.diags_const_param_types_in(db, params));
         out.extend(self.diags_params_defined_in_parent(db));
         out.extend(self.diags_kind_bounds(db));
         out.extend(self.diags_trait_bounds(db));
@@ -2698,6 +2708,16 @@ impl<'db> Diagnosable<'db> for Trait<'db> {
     type Diagnostic = TyDiagCollection<'db>;
 
     fn diags(self, db: &'db dyn HirAnalysisDb) -> Vec<Self::Diagnostic> {
+        self.diags_with_checked_operations(db, &FxHashSet::default())
+    }
+}
+
+impl<'db> Trait<'db> {
+    pub(crate) fn diags_with_checked_operations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        checked: &FxHashSet<crate::analysis::ty::ty_check::AuthoredOperation>,
+    ) -> Vec<TyDiagCollection<'db>> {
         let mut out = Vec::new();
         let assumptions = constraints_for(db, self.into());
         for assoc in self.assoc_consts(db) {
@@ -2731,7 +2751,18 @@ impl<'db> Diagnosable<'db> for Trait<'db> {
             out.extend(pred.diags(db));
         }
 
-        out.extend(GenericParamOwner::Trait(self).diags(db));
+        let owner = GenericParamOwner::Trait(self);
+        out.extend(owner.diags_with_const_params(
+            db,
+            owner.params(db).filter(|view| {
+                checked.is_empty()
+                    || !matches!(view.param, GenericParam::Const(_))
+                    || crate::analysis::ty::ty_check::AuthoredOperation::const_param_declaration(
+                        db, self, view.idx,
+                    )
+                    .is_none_or(|operation| !checked.contains(&operation))
+            }),
+        ));
         out
     }
 }

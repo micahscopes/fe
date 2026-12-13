@@ -1087,7 +1087,10 @@ pub(crate) fn instantiate_trait_self<'db>(
 }
 
 /// An analysis pass for trait definitions.
-pub struct TraitAnalysisPass {}
+#[derive(Default)]
+pub struct TraitAnalysisPass {
+    pub(super) checked_operations: FxHashSet<AuthoredOperation>,
+}
 
 impl ModuleAnalysisPass for TraitAnalysisPass {
     fn run_on_module<'db>(
@@ -1106,7 +1109,12 @@ impl ModuleAnalysisPass for TraitAnalysisPass {
                 diags.push(Box::new(TraitLowerDiag::CyclicSuperTraits(cycle.clone())) as _);
                 cycle_participants.extend(cycle.iter());
             }
-            diags.extend(hir_trait.diags(db).into_iter().map(|d| d.to_voucher()))
+            diags.extend(
+                hir_trait
+                    .diags_with_checked_operations(db, &self.checked_operations)
+                    .into_iter()
+                    .map(|d| d.to_voucher()),
+            )
         }
         diags
     }
@@ -1196,14 +1204,31 @@ impl ModuleAnalysisPass for ImplTraitAnalysisPass {
                     .filter(|diag| {
                         let diagnostics::TyDiagCollection::Ty(
                             TyLowerDiag::FamilyNonPlainConstParam {
-                                trait_, param_idx, ..
+                                trait_,
+                                param_idx,
+                                span,
+                                ..
                             },
                         ) = diag
                         else {
                             return true;
                         };
-                        AuthoredOperation::family_formation(db, *impl_trait, *trait_, *param_idx)
-                            .is_none_or(|operation| !self.checked_operations.contains(&operation))
+                        !AuthoredOperation::family_formation(db, *impl_trait, *trait_, *param_idx)
+                            .is_some_and(|operation| {
+                                self.checked_operations.contains(&operation)
+                                    && impl_trait
+                                        .hir_trait_ref(db)
+                                        .to_opt()
+                                        .and_then(|reference| reference.path(db).to_opt())
+                                        .is_some_and(|outer| {
+                                            *span
+                                                == crate::core::meta::provider_family_argument_span(
+                                                    db,
+                                                    *impl_trait,
+                                                    outer,
+                                                )
+                                        })
+                            })
                     })
                     .map(|diag| diag.to_voucher())
                     .chain(

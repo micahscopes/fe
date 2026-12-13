@@ -258,12 +258,8 @@ pub(crate) fn add_generation_error(
     result: &mut FxHashMap<Url, Vec<Diagnostic>>,
     error: &driver::generation::GenerationError,
 ) {
-    if error.authored_diagnostic().is_some() || !error.operation_diagnostics().is_empty() {
-        for diagnostic in error
-            .authored_diagnostic()
-            .into_iter()
-            .chain(error.operation_diagnostics())
-        {
+    if error.has_structured_diagnostics() {
+        for diagnostic in error.complete_diagnostics(db) {
             if diagnostic.first_span().is_none() {
                 let url = error
                     .authored_operation()
@@ -282,7 +278,7 @@ pub(crate) fn add_generation_error(
                 });
                 continue;
             }
-            for (uri, diagnostics) in diag_to_lsp(db, diagnostic.clone()) {
+            for (uri, diagnostics) in diag_to_lsp(db, diagnostic) {
                 result.entry(uri).or_default().extend(diagnostics);
             }
         }

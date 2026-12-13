@@ -2415,6 +2415,28 @@ impl Derive<trait Second> for SecondProvider {
         client.diagnostics_for_uri(provider_uri)
     );
 
+    if shared_body {
+        for requester in [first_uri, second_uri] {
+            assert!(
+                client
+                    .wait_for_diagnostics(|published| {
+                        &published.uri == requester
+                            && published.diagnostics.iter().any(|diagnostic| {
+                                diagnostic.range.start.line == 2
+                                    && diagnostic.message == "derive requested here"
+                                    && diagnostic.related_information.as_ref().is_some_and(|info| {
+                                        info.iter()
+                                            .any(|related| &related.location.uri == provider_uri)
+                                    })
+                            })
+                    })
+                    .await,
+                "missing shared-provider context at {requester}: {:?}",
+                client.diagnostics_for_uri(requester)
+            );
+        }
+    }
+
     let remaining_after_first = if shared_body {
         vec![first_line, second_line]
     } else {

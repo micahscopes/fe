@@ -17,7 +17,9 @@ use semantic_indexing::tracked::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::dependency_diagnostics::visit_failed_package_preparations;
+use crate::dependency_diagnostics::{
+    format_package_preparation_errors, visit_failed_package_preparations,
+};
 
 /// Server info written by LSP for discovery
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -627,25 +629,18 @@ fn prepare_doc_ingots(
     roots: &[Url],
 ) -> (HashSet<Url>, FxHashSet<AuthoredOperation>) {
     let prepared = driver::generation::prepare_ingots_by_package(db, roots);
-    let mut reported = HashSet::new();
     let mut diagnosed = HashSet::new();
-    let (failed, operations) = visit_failed_package_preparations(
-        db,
-        &prepared,
-        &mut HashSet::new(),
-        |error, dependencies| {
-            let message = error.located_with_operations(db, &mut reported);
-            if !message.is_empty() {
-                eprintln!(
-                    "Warning: Package generation failed, documentation may be incomplete\n{message}"
-                );
-            }
+    let message = format_package_preparation_errors(db, &prepared);
+    if !message.is_empty() {
+        eprintln!("Warning: Package generation failed, documentation may be incomplete\n{message}");
+    }
+    let (failed, operations) =
+        visit_failed_package_preparations(db, &prepared, &mut HashSet::new(), |dependencies| {
             if !dependencies.is_empty() {
                 diagnosed.extend(dependencies.reported_ingots().cloned());
                 eprint!("{}", dependencies.format(db));
             }
-        },
-    );
+        });
     diagnosed.extend(failed);
     (diagnosed, operations)
 }

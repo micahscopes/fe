@@ -703,17 +703,16 @@ pub async fn handle_files_need_diagnostics(
     let mut operation_diagnostics = rustc_hash::FxHashMap::default();
     let mut participating_sources: Vec<_> = backend.generation_errors.iter().collect();
     participating_sources.sort_by_key(|(source, _)| *source);
-    for (_, error) in participating_sources {
-        for failure in error.individual_errors() {
-            if let Some(operation) = failure.authored_operation()
-                && checked_operations.insert(operation.clone())
-            {
-                crate::lsp_diagnostics::add_generation_error(
-                    &backend.db,
-                    &mut operation_diagnostics,
-                    failure,
-                );
-            }
+    for failure in driver::generation::GenerationError::merged_errors(
+        participating_sources.into_iter().map(|(_, error)| error),
+    ) {
+        if let Some(operation) = failure.authored_operation() {
+            checked_operations.insert(operation.clone());
+            crate::lsp_diagnostics::add_generation_error(
+                &backend.db,
+                &mut operation_diagnostics,
+                &failure,
+            );
         }
     }
     affected_urls.extend(

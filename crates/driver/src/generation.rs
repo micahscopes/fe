@@ -36,7 +36,6 @@ use hir::{
         },
         ty::{
             corelib::resolve_lib_type_path,
-            diagnostics::{TyDiagCollection, TyLowerDiag},
             ty_check::{
                 AuthoredOperation, BodyOwner, check_func_body, check_impl_trait_const_bodies,
             },
@@ -67,7 +66,7 @@ struct GenerationErrorDetails {
     diagnostics: Vec<CompleteDiagnostic>,
     authored: Option<CompleteDiagnostic>,
     declaration_diagnostic: bool,
-    unavailable_family_parameter: Option<Span>,
+    additional_requests: Vec<RequestKey>,
     dependency_blocked: bool,
 }
 
@@ -137,7 +136,14 @@ impl GenerationError {
     }
 
     fn for_request(mut self, url: url::Url, range: parser::TextRange) -> Self {
-        self.details.request = Some(RequestKey { url, range });
+        let request = RequestKey { url, range };
+        for independent in &mut self.details.independent {
+            independent
+                .details
+                .request
+                .get_or_insert_with(|| request.clone());
+        }
+        self.details.request = Some(request);
         self
     }
 
@@ -175,54 +181,108 @@ impl GenerationError {
         self
     }
 
-    pub fn operation_diagnostics(&self) -> &[CompleteDiagnostic] {
-        if self.details.operation.is_some() {
-            &self.details.diagnostics
-        } else {
-            &[]
-        }
-    }
-
     pub fn authored_operation(&self) -> Option<&AuthoredOperation> {
         self.details.operation.as_ref()
     }
 
-    /// Render preparation diagnostics at their source locations.
-    pub fn located(&self, db: &DriverDataBase) -> String {
-        self.located_with_operations(db, &mut std::collections::HashSet::new())
+    pub fn has_structured_diagnostics(&self) -> bool {
+        self.authored_diagnostic().is_some()
+            || (self.authored_operation().is_some() && !self.details.diagnostics.is_empty())
     }
 
-    pub fn located_with_operations(
-        &self,
-        db: &DriverDataBase,
-        reported: &mut std::collections::HashSet<AuthoredOperation>,
-    ) -> String {
-        let mut diagnostics = Vec::new();
-        for error in self.individual_errors().filter(|error| {
-            error
-                .authored_operation()
-                .is_none_or(|operation| reported.insert(operation.clone()))
-        }) {
-            let start = diagnostics.len();
-            if let Some(authored) = error.authored_diagnostic() {
-                diagnostics.push(authored.clone());
-            } else if error.details.diagnostics.is_empty() {
-                diagnostics.push(error.simple_diagnostic(db));
-            } else {
-                diagnostics.extend(error.details.diagnostics.iter().cloned());
-            }
-            if let Some((url, range)) = error.related_request() {
-                let location = format_location(db, url, range);
-                for diagnostic in &mut diagnostics[start..] {
-                    diagnostic
-                        .notes
-                        .push(format!("for the derive requested at {location}"));
+    /// Merge request context at the boundary shared by package and editor
+    /// reporting. Only facts owned by the same authored operation can merge.
+    pub fn merged_errors<'a>(errors: impl IntoIterator<Item = &'a Self>) -> Vec<Self> {
+        let mut merged = Vec::<Self>::new();
+        let mut operations = std::collections::HashMap::<&AuthoredOperation, usize>::new();
+        for error in errors.into_iter().flat_map(Self::individual_errors) {
+            if let Some(operation) = error.authored_operation()
+                && let Some(&index) = operations.get(operation)
+            {
+                let previous = &mut merged[index];
+                previous
+                    .details
+                    .additional_requests
+                    .extend(error.details.request.clone());
+                previous
+                    .details
+                    .additional_requests
+                    .extend(error.details.additional_requests.iter().cloned());
+                for diagnostic in &error.details.diagnostics {
+                    if !previous.details.diagnostics.contains(diagnostic) {
+                        previous.details.diagnostics.push(diagnostic.clone());
+                    }
                 }
+                continue;
             }
+            if let Some(operation) = error.authored_operation() {
+                operations.insert(operation, merged.len());
+            }
+            let mut error = error.clone();
+            error.details.independent.clear();
+            merged.push(error);
         }
+        merged
+    }
+
+    /// Render preparation diagnostics at their source locations.
+    pub fn located(&self, db: &DriverDataBase) -> String {
+        Self::format_errors(db, Self::merged_errors([self]))
+    }
+
+    /// Format previously merged errors, preserving their source order.
+    pub fn format_errors(db: &DriverDataBase, errors: impl IntoIterator<Item = Self>) -> String {
+        let diagnostics = errors
+            .into_iter()
+            .flat_map(|error| error.complete_diagnostics(db))
+            .collect::<Vec<_>>();
         db.format_ordered_diagnostics(&diagnostics)
             .trim_end()
             .into()
+    }
+
+    pub fn complete_diagnostics(&self, db: &DriverDataBase) -> Vec<CompleteDiagnostic> {
+        let mut diagnostics = if let Some(authored) = self.authored_diagnostic() {
+            vec![authored.clone()]
+        } else if self.details.diagnostics.is_empty() {
+            vec![self.simple_diagnostic(db)]
+        } else {
+            self.details.diagnostics.clone()
+        };
+        if self.authored_operation().is_some() {
+            let requests = self
+                .details
+                .request
+                .iter()
+                .chain(&self.details.additional_requests)
+                .collect::<std::collections::BTreeSet<_>>();
+            for request in requests {
+                if let Some(file) = db.workspace().get(db, &request.url) {
+                    let span = Span::new(file, request.range, SpanKind::Original);
+                    for diagnostic in &mut diagnostics {
+                        if !diagnostic
+                            .sub_diagnostics
+                            .iter()
+                            .any(|label| label.span.as_ref() == Some(&span))
+                        {
+                            diagnostic.sub_diagnostics.push(SubDiagnostic::new(
+                                LabelStyle::Secondary,
+                                "derive requested here".into(),
+                                Some(span.clone()),
+                            ));
+                        }
+                    }
+                }
+            }
+        } else if let Some((url, range)) = self.related_request() {
+            let location = format_location(db, url, range);
+            for diagnostic in &mut diagnostics {
+                diagnostic
+                    .notes
+                    .push(format!("for the derive requested at {location}"));
+            }
+        }
+        diagnostics
     }
 
     fn simple_diagnostic(&self, db: &DriverDataBase) -> CompleteDiagnostic {
@@ -1055,6 +1115,7 @@ struct SelectedProviderRecord {
     interface_instance: salsa::Id,
     derive_instance: salsa::Id,
     proof: salsa::Id,
+    implementation: hir::analysis::ty::ty_check::AuthoredSyntax,
 }
 
 impl SelectedProviderRecord {
@@ -1065,6 +1126,7 @@ impl SelectedProviderRecord {
             interface_instance: provider.interface_provider.as_id(),
             derive_instance: provider.derive_provider.as_id(),
             proof: provider.proof.as_id(),
+            implementation: provider.implementation.clone(),
         }
     }
 }
@@ -1283,77 +1345,11 @@ fn recover_authored_diagnostics(
             .expect("database keeps every authored file");
         let module = db.top_mod_in(file, stage);
         for diagnostic in passes.run_on_module(db, module) {
-            let mut complete = diagnostic.to_complete(db);
-            if let Some(parameter) = diagnostic.family_const_parameter(db)
-                && let Some(primary) = complete.first_span()
-                && let Some(implementation) =
-                    // Use the same staged receiver identities as provider admission.
-                    db
-                        .top_mod_in(file, Stage::InterfaceInput)
-                        .all_impl_traits(db)
-                        .iter()
-                        .copied()
-                        .find(|implementation| {
-                            implementation.span().resolve(db).is_some_and(|header| {
-                                header.file == primary.file
-                                    && header.range.contains_range(primary.range)
-                            })
-                        })
-            {
-                attach_family_requests(db, error, &parameter, implementation, &mut complete);
-            }
-            authored.push(recovered_diagnostic(db, url, complete));
+            authored.push(recovered_diagnostic(db, url, diagnostic.to_complete(db)));
         }
     }
-    authored.extend(recover_dependency_family_diagnostics(db, unit_files, error));
     error.details.independent.extend(authored);
     db.generation_inputs().clear_files(db, unit_files);
-}
-
-fn attach_family_requests(
-    db: &DriverDataBase,
-    error: &mut GenerationError,
-    parameter: &Span,
-    implementation: ImplTrait<'_>,
-    diagnostic: &mut CompleteDiagnostic,
-) -> bool {
-    let take_request = |failure: &mut GenerationError| {
-        if failure.details.unavailable_family_parameter.as_ref() != Some(parameter) {
-            return None;
-        }
-        let request = failure.details.request.as_ref()?;
-        let file = db.workspace().get(db, &request.url)?;
-        let root = scan_syntax(db, file)?;
-        let authored = root
-            .syntax()
-            .descendants()
-            .filter_map(ast::ImplTrait::cast)
-            .find(|header| header.syntax().text_range() == request.range)?;
-        let request_module = db.top_mod_in(file, Stage::InterfaceInput);
-        let authored = hir::core::meta::authored_derive_request(db, request_module, &authored)?;
-        let provider = hir::core::meta::native_derive_provider_type(db, authored).ok()?;
-        if !provider.matches_impl_receiver(db, implementation) {
-            return None;
-        }
-        let span = Span::new(file, request.range, SpanKind::Original);
-        failure.details.unavailable_family_parameter = None;
-        failure.details.declaration_diagnostic = true;
-        Some(SubDiagnostic::new(
-            LabelStyle::Secondary,
-            "derive requested here".into(),
-            Some(span),
-        ))
-    };
-    let before = diagnostic.sub_diagnostics.len();
-    diagnostic.sub_diagnostics.extend(take_request(error));
-    diagnostic.sub_diagnostics.extend(
-        error
-            .details
-            .independent
-            .iter_mut()
-            .filter_map(take_request),
-    );
-    diagnostic.sub_diagnostics.len() != before
 }
 
 fn recovered_diagnostic(
@@ -1371,78 +1367,6 @@ fn recovered_diagnostic(
     );
     record.details.authored = Some(complete);
     record
-}
-
-fn recover_dependency_family_diagnostics(
-    db: &DriverDataBase,
-    unit_files: &[url::Url],
-    error: &mut GenerationError,
-) -> Vec<GenerationError> {
-    let has_unowned_family = |error: &GenerationError| {
-        error
-            .individual_errors()
-            .any(|failure| failure.details.unavailable_family_parameter.is_some())
-    };
-    if !has_unowned_family(error) {
-        return Vec::new();
-    }
-    let Some(root) = unit_files
-        .first()
-        .and_then(|url| db.workspace().get(db, url))
-        .and_then(|file| file.containing_ingot(db))
-        .map(|ingot| ingot.base(db))
-    else {
-        return Vec::new();
-    };
-
-    // The normal dependency pass checks these same authored implementation
-    // headers. Transfer only the family diagnostic that owns a failed request.
-    let mut recovered = Vec::new();
-    'dependencies: for plan in plan_ingots(db, std::slice::from_ref(root)) {
-        if &plan.root == root {
-            continue;
-        }
-        for url in plan.files {
-            let Some(file) = db.workspace().get(db, &url) else {
-                continue;
-            };
-            for &implementation in db.top_mod(file).all_impl_traits(db) {
-                if implementation.derive_provider(db).is_some() {
-                    continue;
-                }
-                for diagnostic in implementation.header_and_interface_diags(db).1 {
-                    let TyDiagCollection::Ty(
-                        diagnostic @ TyLowerDiag::FamilyNonPlainConstParam {
-                            trait_, param_idx, ..
-                        },
-                    ) = diagnostic
-                    else {
-                        continue;
-                    };
-                    let Some(parameter) = diagnostic.family_const_parameter(db) else {
-                        continue;
-                    };
-                    let Some(operation) =
-                        AuthoredOperation::family_formation(db, implementation, trait_, param_idx)
-                    else {
-                        continue;
-                    };
-                    let mut complete = diagnostic.to_complete(db);
-                    if attach_family_requests(db, error, &parameter, implementation, &mut complete)
-                    {
-                        recovered.push(
-                            recovered_diagnostic(db, &url, complete)
-                                .with_operation(Some(operation)),
-                        );
-                        if !has_unowned_family(error) {
-                            break 'dependencies;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    recovered
 }
 
 fn prepare_unit_in_stages(
@@ -1472,7 +1396,6 @@ fn prepare_unit_in_stages(
         RequestKey,
         (SelectedProviderRecord, FrozenCode),
     > = std::collections::BTreeMap::new();
-    let mut recorded_bodies = std::collections::HashSet::new();
     let mut evaluation_errors = Vec::new();
     {
         let admitted = admit_authored_requests(db, &found_requests)?;
@@ -1508,14 +1431,7 @@ fn prepare_unit_in_stages(
             let frozen_interface = match result {
                 Ok(code) => code,
                 Err(failure) => {
-                    if failure
-                        .details
-                        .operation
-                        .as_ref()
-                        .is_none_or(|body| recorded_bodies.insert(body.clone()))
-                    {
-                        evaluation_errors.push(failure);
-                    }
+                    evaluation_errors.push(failure.for_request(key.url, key.range));
                     continue;
                 }
             };
@@ -1594,14 +1510,7 @@ fn prepare_unit_in_stages(
             let frozen_body = match result {
                 Ok(code) => code,
                 Err(failure) => {
-                    if failure
-                        .details
-                        .operation
-                        .as_ref()
-                        .is_none_or(|body| recorded_bodies.insert(body.clone()))
-                    {
-                        evaluation_errors.push(failure);
-                    }
+                    evaluation_errors.push(failure.for_request(key.url, key.range));
                     continue;
                 }
             };
@@ -1708,14 +1617,38 @@ fn provider_error(
             error
         }
         NativeDeriveProviderError::FamilyFormation {
-            message,
-            const_param_type,
+            operation,
+            diagnostic,
         } => {
-            let mut error = GenerationError {
-                cause: message,
-                ..fallback
-            };
-            error.details.unavailable_family_parameter = const_param_type.resolve(db);
+            let complete = diagnostic.to_complete(db);
+            if let Some(operation) = operation {
+                diagnostic_error(db, &[complete], fallback).with_operation(Some(operation))
+            } else {
+                recovered_diagnostic(db, &fallback.file, complete)
+            }
+        }
+        NativeDeriveProviderError::FamilyDeclaration {
+            operation,
+            diagnostics,
+            request,
+            request_diagnostics,
+        } => {
+            let complete: Vec<_> = diagnostics
+                .iter()
+                .map(|diag| diag.to_complete(db))
+                .collect();
+            let mut error =
+                diagnostic_error(db, &complete, fallback.clone()).with_operation(Some(operation));
+            if !request_diagnostics.is_empty() {
+                let complete: Vec<_> = request_diagnostics
+                    .iter()
+                    .map(|diag| diag.to_complete(db))
+                    .collect();
+                error.details.independent.push(
+                    diagnostic_error(db, &complete, fallback)
+                        .with_operation(AuthoredOperation::impl_header(db, request)),
+                );
+            }
             error
         }
         NativeDeriveProviderError::WrittenPath {

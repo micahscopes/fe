@@ -29,7 +29,7 @@ pub(crate) fn visit_failed_package_preparations(
     db: &DriverDataBase,
     prepared: &[(Url, Result<bool, GenerationError>)],
     seen: &mut HashSet<Url>,
-    mut report: impl FnMut(&GenerationError, DependencyIssues<'_>),
+    mut report: impl FnMut(DependencyIssues<'_>),
 ) -> (HashSet<Url>, FxHashSet<AuthoredOperation>) {
     let checked_operations = prepared
         .iter()
@@ -45,17 +45,27 @@ pub(crate) fn visit_failed_package_preparations(
         .collect();
     seen.extend(failed.iter().cloned());
     for (root, result) in prepared {
-        if let Err(error) = result {
+        if result.is_err() {
             let dependencies = DependencyIssues::collect_with_checked_operations(
                 db,
                 root,
                 seen,
                 &checked_operations,
             );
-            report(error, dependencies);
+            report(dependencies);
         }
     }
     (failed, checked_operations)
+}
+
+pub(crate) fn format_package_preparation_errors(
+    db: &DriverDataBase,
+    prepared: &[(Url, Result<bool, GenerationError>)],
+) -> String {
+    let failures = prepared
+        .iter()
+        .filter_map(|(_, result)| result.as_ref().err());
+    GenerationError::format_errors(db, GenerationError::merged_errors(failures))
 }
 
 pub(crate) fn prepare_package_generation(
@@ -63,22 +73,16 @@ pub(crate) fn prepare_package_generation(
     roots: &[Url],
 ) -> Result<(), String> {
     let prepared = prepare_ingots_by_package(db, roots);
-    let mut message = String::new();
-    let mut reported = HashSet::new();
-    let (failed, _) = visit_failed_package_preparations(
-        db,
-        &prepared,
-        &mut HashSet::new(),
-        |error, dependencies| {
-            let located = error.located_with_operations(db, &mut reported);
-            if !located.is_empty() {
-                let _ = writeln!(message, "{located}");
-            }
+    let mut message = format_package_preparation_errors(db, &prepared);
+    if !message.is_empty() {
+        message.push('\n');
+    }
+    let (failed, _) =
+        visit_failed_package_preparations(db, &prepared, &mut HashSet::new(), |dependencies| {
             if !dependencies.is_empty() {
                 message.push_str(&dependencies.format(db));
             }
-        },
-    );
+        });
     if failed.is_empty() {
         Ok(())
     } else {

@@ -25,6 +25,10 @@ pub enum AuthoredOperation {
     DeriveRequires(AuthoredSyntax),
     ImplHeader(AuthoredSyntax),
     DeriveProvider(AuthoredSyntax),
+    ConstParamDeclaration {
+        trait_: AuthoredSyntax,
+        parameter: usize,
+    },
     FamilyFormation {
         implementation: AuthoredSyntax,
         trait_: AuthoredSyntax,
@@ -50,20 +54,38 @@ impl AuthoredOperation {
         trait_: crate::hir_def::Trait<'db>,
         parameter: usize,
     ) -> Option<Self> {
-        let crate::span::HirOrigin::Raw(pointer) = trait_.origin(db) else {
-            return None;
-        };
         Some(Self::FamilyFormation {
             implementation: Self::impl_syntax(db, implementation)?,
-            trait_: AuthoredSyntax {
-                file: trait_.top_mod(db).file(db),
-                syntax: pointer.syntax_node_ptr(),
-            },
+            trait_: Self::trait_syntax(db, trait_)?,
             parameter,
         })
     }
 
-    fn impl_syntax<'db>(
+    pub(crate) fn const_param_declaration<'db>(
+        db: &'db dyn HirAnalysisDb,
+        trait_: crate::hir_def::Trait<'db>,
+        parameter: usize,
+    ) -> Option<Self> {
+        Some(Self::ConstParamDeclaration {
+            trait_: Self::trait_syntax(db, trait_)?,
+            parameter,
+        })
+    }
+
+    fn trait_syntax<'db>(
+        db: &'db dyn HirAnalysisDb,
+        trait_: crate::hir_def::Trait<'db>,
+    ) -> Option<AuthoredSyntax> {
+        let crate::span::HirOrigin::Raw(pointer) = trait_.origin(db) else {
+            return None;
+        };
+        Some(AuthoredSyntax {
+            file: trait_.top_mod(db).file(db),
+            syntax: pointer.syntax_node_ptr(),
+        })
+    }
+
+    pub(crate) fn impl_syntax<'db>(
         db: &'db dyn HirAnalysisDb,
         header: ImplTrait<'db>,
     ) -> Option<AuthoredSyntax> {
@@ -82,6 +104,7 @@ impl AuthoredOperation {
             | Self::DeriveRequires(source)
             | Self::ImplHeader(source)
             | Self::DeriveProvider(source)
+            | Self::ConstParamDeclaration { trait_: source, .. }
             | Self::FamilyFormation {
                 implementation: source,
                 ..
