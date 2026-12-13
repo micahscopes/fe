@@ -56,7 +56,8 @@ use crate::{
             provider::AddressSpace,
             ty_check::{
                 BodyOwner, ReturnProjectionStep, declaration_const_evaluations,
-                declaration_evaluation_evidence, declared_requirement_evidence, written_type_consts,
+                declaration_evaluation_evidence, declared_requirement_evidence,
+                written_type_consts,
             },
             ty_def::TyData,
         },
@@ -723,11 +724,9 @@ fn collect_semantic_access_with_blocked<'db>(
                         );
                     }
                     let callees = instance_callees(db, instance, call);
-                    pending.extend(
-                        callees.into_iter().map(|(key, call)| {
-                            (SemanticInstance::new(db, key), Some(call), compile_time)
-                        }),
-                    );
+                    pending.extend(callees.into_iter().map(|(key, call)| {
+                        (SemanticInstance::new(db, key), Some(call), compile_time)
+                    }));
                 }
                 SemanticAccessCheckResult::Blocked(body) => blocked.push(body.clone()),
                 SemanticAccessCheckResult::Err(diag) => {

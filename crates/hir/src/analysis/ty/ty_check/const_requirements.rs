@@ -637,8 +637,13 @@ pub(crate) fn retained_bound_requirements<'db>(
             })?;
         }
         if !argument.has_param(db)
-            && let Some(unmet) =
-                check_type_requirements(db, argument, origin, &FxHashSet::default())
+            && let Some(unmet) = check_type_requirements(
+                db,
+                argument,
+                origin,
+                &FxHashSet::default(),
+                &mut EvidenceBuilder::default(),
+            )
         {
             return Err((
                 GroundBoundAdmissionCause::ConditionsNotAdmitted,
@@ -903,7 +908,13 @@ fn admit_type_application<'db>(
         });
     }
     if ground
-        && let Some(unmet) = check_type_requirements(db, ty, origin.scope(), &FxHashSet::default())
+        && let Some(unmet) = check_type_requirements(
+            db,
+            ty,
+            origin.scope(),
+            &FxHashSet::default(),
+            &mut EvidenceBuilder::default(),
+        )
     {
         return Err(GroundTypeAdmissionError {
             kind: GroundTypeAdmissionKind::Requirement,
@@ -2930,7 +2941,11 @@ fn written_type_check<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db Vec<FuncBodyDiag<'db>> {
-    &written_type_check_query(db, WrittenTypeRegion::new(db, item, WrittenRegionKind::Item)).diags
+    &written_type_check_query(
+        db,
+        WrittenTypeRegion::new(db, item, WrittenRegionKind::Item),
+    )
+    .diags
 }
 
 /// The unsafe code used by the evaluations that discharging the requirements
