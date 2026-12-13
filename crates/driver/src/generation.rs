@@ -1287,7 +1287,9 @@ fn recover_authored_diagnostics(
             if let Some(parameter) = diagnostic.family_const_parameter(db)
                 && let Some(primary) = complete.first_span()
                 && let Some(implementation) =
-                    module
+                    // Use the same staged receiver identities as provider admission.
+                    db
+                        .top_mod_in(file, Stage::InterfaceInput)
                         .all_impl_traits(db)
                         .iter()
                         .copied()
