@@ -1907,6 +1907,9 @@ pub enum InvalidCause<'db> {
 
     NotAType(PathRes<'db>),
 
+    /// A fault of a written trait family (`trait Name<..>`).
+    Family(Box<super::family_fault::FamilyFault<'db>>),
+
     /// `Other` indicates the cause is already reported in other analysis
     /// passes, e.g., parser or name resolution.
     Other,
@@ -2107,6 +2110,7 @@ impl InvalidCause<'_> {
             InvalidCause::TypeLoweringCycle => "TypeLoweringCycle".into(),
             InvalidCause::TypeNormalizationLimit => "TypeNormalizationLimit".into(),
             InvalidCause::DivergentAssocTy => "DivergentAssocTy".into(),
+            InvalidCause::Family(fault) => fault.describe(db),
         }
     }
 }
