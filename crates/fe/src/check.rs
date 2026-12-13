@@ -15,7 +15,8 @@ use url::Url;
 
 use crate::BuildBackend;
 use crate::dependency_diagnostics::{
-    CompilationDiagnostics, DependencyIssues, emit_lowering_error, format_lowering_error,
+    CompilationDiagnostics, emit_lowering_error, format_lowering_error,
+    visit_failed_package_preparations,
 };
 use crate::report::{
     copy_input_into_report, create_dir_all_utf8, create_report_staging_dir, enable_panic_report,
@@ -425,39 +426,17 @@ fn report_package_preparation_errors(
     prepared: &[(Url, Result<bool, driver::generation::GenerationError>)],
     seen: &mut HashSet<Url>,
 ) -> (HashSet<Url>, rustc_hash::FxHashSet<AuthoredOperation>) {
-    let checked_operations = prepared
-        .iter()
-        .filter_map(|(_, result)| result.as_ref().err())
-        .flat_map(driver::generation::GenerationError::individual_errors)
-        .filter_map(driver::generation::GenerationError::authored_operation)
-        .cloned()
-        .collect();
     let mut reported = HashSet::new();
-    let failed: HashSet<_> = prepared
-        .iter()
-        .filter(|(_, outcome)| outcome.is_err())
-        .map(|(root, _)| root.clone())
-        .collect();
-    seen.extend(failed.iter().cloned());
-    for (root, result) in prepared {
-        if let Err(error) = result {
-            report_generation_error(db, error, report, &mut reported);
-            let diagnostics = DependencyIssues::collect_with_checked_operations(
-                db,
-                root,
-                seen,
-                &checked_operations,
-            );
-            if !diagnostics.is_empty() {
-                let diagnostics = diagnostics.format(db);
-                eprint!("{diagnostics}");
-                if let Some(report) = report {
-                    write_report_file(report, "errors/dependency_diagnostics.txt", &diagnostics);
-                }
+    visit_failed_package_preparations(db, prepared, seen, |error, diagnostics| {
+        report_generation_error(db, error, report, &mut reported);
+        if !diagnostics.is_empty() {
+            let diagnostics = diagnostics.format(db);
+            eprint!("{diagnostics}");
+            if let Some(report) = report {
+                write_report_file(report, "errors/dependency_diagnostics.txt", &diagnostics);
             }
         }
-    }
-    (failed, checked_operations)
+    })
 }
 
 /// Checks the ingot at `ingot_url` whole, unless `checked` holds it, and type

@@ -402,6 +402,14 @@ pub trait Visitor<'db> {
         walk_use_path(self, ctxt, use_path)
     }
 
+    fn visit_derive_provider(
+        &mut self,
+        ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>,
+        ty: TypeId<'db>,
+    ) {
+        self.visit_ty(ctxt, ty)
+    }
+
     fn visit_ty(&mut self, ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>, ty: TypeId<'db>) {
         walk_type(self, ctxt, ty)
     }
@@ -1023,10 +1031,10 @@ pub fn walk_impl_trait<'db, V>(
         ctxt.with_new_ctxt(|span| span.ty(), |ctxt| visitor.visit_ty(ctxt, ty));
     }
 
-    if let Some(provider) = impl_trait.derive_provider(ctxt.db) {
+    if let Some(provider) = impl_trait.derive_provider_ty(ctxt.db) {
         ctxt.with_new_ctxt(
-            |span| span.derive_provider(),
-            |ctxt| visitor.visit_path(ctxt, provider),
+            |span| LazyTySpan::from_written_path(span.derive_provider()),
+            |ctxt| visitor.visit_derive_provider(ctxt, provider),
         );
     }
 

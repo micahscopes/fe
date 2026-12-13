@@ -16,7 +16,7 @@ use super::{
     diagnostics::{BodyDiag, FuncBodyDiag},
     evidence::EvidenceList,
     fold::{TyFoldable, TyFolder},
-    generic_defaults::{DefaultApplication, default_param_of_body},
+    generic_defaults::{DefaultApplication, DefaultDiagnosticOwner, default_param_of_body},
     normalize::{normalize_ty, normalize_with_trait_evidence},
     subst::substitute_complete,
     trait_def::{
@@ -138,6 +138,8 @@ pub(crate) struct LoweringContext<'db> {
     /// `recording_resolutions` is enabled: an array length or a constant
     /// argument. Evaluating them runs the code they name.
     consts: Option<std::cell::RefCell<Vec<ConstTyId<'db>>>>,
+    /// A declaration-owned default failure encountered by a recorded path.
+    default_diagnostic_owner: OnceCell<DefaultDiagnosticOwner<'db>>,
     /// Set while lowering resolves a path that an anonymous constant's body
     /// writes (`without_recording`).
     recording_paused: std::cell::Cell<bool>,
@@ -162,6 +164,7 @@ impl<'db> LoweringContext<'db> {
             resolutions: None,
             projections: None,
             consts: None,
+            default_diagnostic_owner: OnceCell::new(),
             recording_paused: std::cell::Cell::new(false),
         }
     }
@@ -211,6 +214,16 @@ impl<'db> LoweringContext<'db> {
         {
             consts.borrow_mut().push(const_ty);
         }
+    }
+
+    pub(crate) fn record_default_diagnostic_owner(&self, owner: DefaultDiagnosticOwner<'db>) {
+        if self.resolutions.is_some() && !self.recording_paused.get() {
+            let _ = self.default_diagnostic_owner.set(owner);
+        }
+    }
+
+    pub(crate) fn default_diagnostic_owner(&self) -> Option<DefaultDiagnosticOwner<'db>> {
+        self.default_diagnostic_owner.get().copied()
     }
 
     /// Runs `resolve` without recording its resolutions. A path written in
@@ -1089,7 +1102,7 @@ pub fn complete_default_const_args_for_identity<'db>(
         DefaultApplication::Identity,
     ) {
         Ok(args) => args,
-        Err(error) => return TyId::invalid(db, error.into_application_cause()),
+        Err(error) => return TyId::invalid(db, error.into_application_cause(None)),
     };
     if completed_args.len() == args.len().saturating_sub(explicit_offset) {
         return ty;

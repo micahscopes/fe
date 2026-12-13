@@ -36,7 +36,9 @@ use url::Url;
 use crate::dependency_diagnostics::CompileError;
 use crate::{
     BuildBackend, BuildEmit,
-    dependency_diagnostics::{CompilationDiagnostics, DependencyIssues, emit_lowering_error},
+    dependency_diagnostics::{
+        CompilationDiagnostics, DependencyIssues, emit_lowering_error, prepare_package_generation,
+    },
     report::{
         ReportStaging, copy_input_into_report, create_dir_all_utf8, create_report_staging_root,
         enable_panic_report, normalize_report_out_path, tar_gz_dir, write_report_meta,
@@ -246,13 +248,8 @@ fn write_report_file(report: &BuildReportContext, rel: &str, contents: &str) {
     let _ = std::fs::write(path.as_std_path(), contents);
 }
 
-fn report_generation_error(
-    db: &DriverDataBase,
-    err: &driver::generation::GenerationError,
-    report: Option<&BuildReportContext>,
-) {
-    let message = err.located(db);
-    eprintln!("Error: {message}");
+fn report_generation_error(message: &str, report: Option<&BuildReportContext>) {
+    eprintln!("{message}");
     if let Some(report) = report {
         write_report_file(report, "errors/generation.txt", &format!("{message}\n"));
     }
@@ -693,7 +690,11 @@ fn build_file(
     };
 
     if let Err(err) = driver::generation::prepare_file(db, file) {
-        report_generation_error(db, &err, report);
+        let message = err.located(db);
+        eprintln!("Error: {message}");
+        if let Some(report) = report {
+            write_report_file(report, "errors/generation.txt", &format!("{message}\n"));
+        }
         return true;
     }
 
@@ -825,10 +826,8 @@ fn build_directory(
                 eprintln!("Error: {mismatch}");
                 return true;
             }
-            if let Err(err) =
-                driver::generation::prepare_ingots_in_place(db, std::slice::from_ref(&url))
-            {
-                report_generation_error(db, &err, report);
+            if let Err(message) = prepare_package_generation(db, std::slice::from_ref(&url)) {
+                report_generation_error(&message, report);
                 return true;
             }
             let default_out_dir = canonical.join("out");
@@ -921,8 +920,8 @@ fn build_workspace(
             return true;
         }
     }
-    if let Err(err) = driver::generation::prepare_ingots_in_place(db, &selected_roots) {
-        report_generation_error(db, &err, report);
+    if let Err(message) = prepare_package_generation(db, &selected_roots) {
+        report_generation_error(&message, report);
         return true;
     }
 

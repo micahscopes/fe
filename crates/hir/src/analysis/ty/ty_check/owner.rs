@@ -24,24 +24,40 @@ pub enum AuthoredOperation {
     Body(AuthoredSyntax),
     DeriveRequires(AuthoredSyntax),
     ImplHeader(AuthoredSyntax),
+    DeriveProvider(AuthoredSyntax),
 }
 
 impl AuthoredOperation {
     pub fn impl_header<'db>(db: &'db dyn HirAnalysisDb, header: ImplTrait<'db>) -> Option<Self> {
+        Self::impl_syntax(db, header).map(Self::ImplHeader)
+    }
+
+    pub fn derive_provider<'db>(
+        db: &'db dyn HirAnalysisDb,
+        header: ImplTrait<'db>,
+    ) -> Option<Self> {
+        Self::impl_syntax(db, header).map(Self::DeriveProvider)
+    }
+
+    fn impl_syntax<'db>(
+        db: &'db dyn HirAnalysisDb,
+        header: ImplTrait<'db>,
+    ) -> Option<AuthoredSyntax> {
         let crate::span::HirOrigin::Raw(pointer) = header.origin(db) else {
             return None;
         };
-        Some(Self::ImplHeader(AuthoredSyntax {
+        Some(AuthoredSyntax {
             file: header.top_mod(db).file(db),
             syntax: pointer.syntax_node_ptr(),
-        }))
+        })
     }
 
     pub fn file(&self) -> common::file::File {
         match self {
-            Self::Body(source) | Self::DeriveRequires(source) | Self::ImplHeader(source) => {
-                source.file
-            }
+            Self::Body(source)
+            | Self::DeriveRequires(source)
+            | Self::ImplHeader(source)
+            | Self::DeriveProvider(source) => source.file,
         }
     }
 }

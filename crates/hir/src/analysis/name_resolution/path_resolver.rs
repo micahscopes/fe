@@ -3572,7 +3572,7 @@ fn ty_from_adtref<'db>(
             {
                 report((!error.from_default).then_some(error.index), &error.cause);
             }
-            TyId::invalid(db, error.into_application_cause())
+            TyId::invalid(db, error.into_application_cause(Some(lowering_cx)))
         }
     };
     if let TyData::Invalid(InvalidCause::TooManyGenericArgs { expected, given }) = applied.data(db)

@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{
     HirDb,
-    hir_def::{PathId, TraitRefId},
+    hir_def::{PathId, TraitRefId, TypeKind},
     lower,
     span::{
         DynLazySpan, HirOrigin,
@@ -1502,6 +1502,11 @@ impl<'db> ImplTrait<'db> {
 
     pub fn derive_provider(self, db: &'db dyn HirDb) -> Option<PathId<'db>> {
         self.modifiers(db).derive_provider
+    }
+
+    pub(crate) fn derive_provider_ty(self, db: &'db dyn HirDb) -> Option<TypeId<'db>> {
+        self.derive_provider(db)
+            .map(|path| TypeId::new(db, TypeKind::Path(Partial::Present(path))))
     }
 
     pub fn span(self) -> LazyImplTraitSpan<'db> {

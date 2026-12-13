@@ -92,10 +92,11 @@ pub async fn handle_execute_command(
     let internal_uri = backend.map_client_uri_to_internal(uri.clone());
 
     if let Some(err) = backend.generation_error_for_url(&internal_uri) {
-        return Err(ResponseError::new(
-            ErrorCode::INVALID_REQUEST,
-            err.located(&backend.db),
-        ));
+        let mut message = err.located(&backend.db);
+        if message.is_empty() {
+            message = "See the diagnostics for this package and its dependencies.".into();
+        }
+        return Err(ResponseError::new(ErrorCode::INVALID_REQUEST, message));
     }
 
     // Derive a relative source path for the output filename

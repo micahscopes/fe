@@ -8,7 +8,9 @@ mod native;
 #[cfg(feature = "wasm")]
 mod wasm;
 
-use crate::dependency_diagnostics::{CompilationDiagnostics, CompileError, format_lowering_error};
+use crate::dependency_diagnostics::{
+    CompilationDiagnostics, CompileError, format_lowering_error, prepare_package_generation,
+};
 use crate::report::{
     PanicReportGuard, ReportStaging, copy_input_into_report, create_dir_all_utf8,
     create_report_staging_root, enable_panic_report, is_verifier_error_text,
@@ -1966,11 +1968,8 @@ fn prepare_tests_ingot(
         };
     }
 
-    if let Err(err) =
-        driver::generation::prepare_ingots_in_place(db, std::slice::from_ref(&ingot_url))
-    {
-        let message = err.located(db);
-        let _ = writeln!(output, "Error: {message}");
+    if let Err(message) = prepare_package_generation(db, std::slice::from_ref(&ingot_url)) {
+        let _ = writeln!(output, "{message}");
         if let Some(report) = report {
             write_report_error(report, "compilation_errors.txt", &message);
         }

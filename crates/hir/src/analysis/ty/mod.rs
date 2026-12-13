@@ -649,7 +649,7 @@ impl ModuleAnalysisPass for BodyAnalysisPass {
         );
 
         diags.extend(
-            ty_check::check_declared_type_requirements(db, top_mod)
+            ty_check::check_declared_type_requirements(db, top_mod, &self.checked_operations)
                 .iter()
                 .map(|diag| diag.to_voucher()),
         );

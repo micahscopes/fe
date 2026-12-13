@@ -347,8 +347,14 @@ impl<'db> GenericArgError<'db> {
     /// The cause an application of the declaration carries. A failed default
     /// is diagnosed once, at its declaration, so an application that requests
     /// it holds an invalid type with no diagnostic of its own.
-    pub(crate) fn into_application_cause(self) -> InvalidCause<'db> {
-        if self.diagnostic_owner.is_some() {
+    pub(crate) fn into_application_cause(
+        self,
+        lowering_cx: Option<&LoweringContext<'db>>,
+    ) -> InvalidCause<'db> {
+        if let Some(owner) = self.diagnostic_owner {
+            if let Some(lowering_cx) = lowering_cx {
+                lowering_cx.record_default_diagnostic_owner(owner);
+            }
             InvalidCause::Other
         } else {
             self.cause

@@ -294,3 +294,115 @@ fn test_cross_package_sum() {
     );
     assert!(scip_out.exists(), "scip index should be created");
 }
+
+#[test]
+fn cli_reports_the_broken_provider_alias_declaration_in_its_dependency() {
+    let temp = tempdir().expect("tempdir");
+    let dependency = temp.path().join("dependency");
+    let client = temp.path().join("client");
+    write_package(
+        &dependency,
+        "dependency",
+        &[],
+        &[("src/lib.fe", "pub type Broken = MissingAliasBody\n")],
+    );
+    write_package(
+        &client,
+        "client",
+        &[("dependency", "../dependency")],
+        &[(
+            "src/lib.fe",
+            "trait Family {}\nstruct Subject {}\ntype Local = dependency::Broken\nimpl Family for Subject with (Local)\n",
+        )],
+    );
+
+    let client = client.to_str().unwrap();
+    let trace = temp.path().join("trace.jsonl");
+    let index = temp.path().join("index");
+    let docs = temp.path().join("docs");
+    let trace = trace.to_str().unwrap();
+    let index = index.to_str().unwrap();
+    let docs = docs.to_str().unwrap();
+    for (args, should_succeed) in [
+        (&["check", client][..], false),
+        (&["build", client][..], false),
+        (&["test", client][..], false),
+        (&["doc", client, "--output", docs, "json"][..], true),
+        (&["lsif", client, "--output", index][..], false),
+        (&["scip", client, "--output", index][..], false),
+        (&["dev", "trace", "emit", client, "--out", trace][..], false),
+    ] {
+        let result = run_fe(args);
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            result.status.success(),
+            should_succeed,
+            "{args:?}: {report}"
+        );
+        assert_eq!(
+            report
+                .matches("error[2-0002]: `MissingAliasBody` is not found")
+                .count(),
+            1,
+            "{args:?} must report the broken declaration once: {report}"
+        );
+        assert!(!report.contains("invalid derive provider type"), "{report}");
+    }
+}
+
+#[test]
+fn cli_reports_the_broken_provider_default_in_its_dependency() {
+    let temp = tempdir().expect("tempdir");
+    let dependency = temp.path().join("dependency");
+    let client = temp.path().join("client");
+    write_package(
+        &dependency,
+        "dependency",
+        &[],
+        &[(
+            "src/lib.fe",
+            "struct Box<T> {}\npub struct Provider<T, U = Box<String<u8>>> {}\n",
+        )],
+    );
+    for (argument, independent) in [("u8", false), ("MissingArgument", true), ("u8, u8", false)] {
+        let source = format!(
+            "trait Family {{}}\nstruct Subject {{}}\nimpl Family for Subject with (dependency::Provider<{argument}>)\n"
+        );
+        write_package(
+            &client,
+            "client",
+            &[("dependency", "../dependency")],
+            &[("src/lib.fe", &source)],
+        );
+        for command in ["check", "build"] {
+            let result = run_fe_paths(&[command.as_ref(), client.as_os_str()]);
+            let report = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(result.status.code(), Some(1), "{report}");
+            assert_eq!(
+                report
+                    .lines()
+                    .filter(|line| line.starts_with("error[3-0012]"))
+                    .count(),
+                1,
+                "{report}"
+            );
+            assert_eq!(
+                report
+                    .lines()
+                    .filter(|line| line.starts_with("error[2-0002]: `MissingArgument` is not found"))
+                    .count(),
+                usize::from(independent),
+                "{report}"
+            );
+            assert!(!report.contains("invalid derive provider type"), "{report}");
+            assert!(
+                !report.contains("provider application not admitted"),
+                "{report}"
+            );
+        }
+    }
+}

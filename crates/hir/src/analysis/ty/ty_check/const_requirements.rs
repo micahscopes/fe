@@ -2188,11 +2188,35 @@ fn written_applications<'db>(
 pub(crate) fn check_declared_type_requirements<'db>(
     db: &'db dyn HirAnalysisDb,
     top_mod: crate::hir_def::TopLevelMod<'db>,
+    checked_operations: &FxHashSet<AuthoredOperation>,
 ) -> Vec<FuncBodyDiag<'db>> {
-    top_mod
-        .all_items(db)
+    let mut diags = Vec::new();
+    for &item in top_mod.all_items(db) {
+        diags.extend(written_type_check(db, item).iter().cloned());
+        if let ItemKind::ImplTrait(request) = item
+            && request.derive_provider(db).is_some()
+            && AuthoredOperation::derive_provider(db, request)
+                .is_none_or(|operation| !checked_operations.contains(&operation))
+        {
+            diags.extend(written_provider_type_check(db, request));
+        }
+    }
+    diags
+}
+
+/// Requirements and constant arguments of the provider path are checked on
+/// their own. They do not belong to admission of the implementation header.
+pub(crate) fn written_provider_type_check<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: ImplTrait<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
+    let region = WrittenTypeRegion::new(db, ItemKind::ImplTrait(request), true);
+    written_type_bounds_query(db, region)
+        .diags
         .iter()
-        .flat_map(|&item| written_type_check(db, item).iter().cloned())
+        .cloned()
+        .map(Into::into)
+        .chain(written_type_check_query(db, region).diags.iter().cloned())
         .collect()
 }
 
@@ -2408,6 +2432,8 @@ fn collect_written_type_trust_goals<'db>(
 struct WrittenTypeRegion<'db> {
     #[returns(copy)]
     item: ItemKind<'db>,
+    #[returns(copy)]
+    provider_only: bool,
 }
 
 /// The types written in `item` itself, and the anonymous constants written
@@ -2420,7 +2446,7 @@ pub(super) fn written_types<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db [WrittenEntry<'db>] {
-    written_types_query(db, WrittenTypeRegion::new(db, item))
+    written_types_query(db, WrittenTypeRegion::new(db, item, false))
 }
 
 #[salsa::tracked]
@@ -2428,7 +2454,7 @@ fn written_types_query<'db>(
     db: &'db dyn HirAnalysisDb,
     region: WrittenTypeRegion<'db>,
 ) -> Vec<WrittenEntry<'db>> {
-    collect_written(db, region.item(db), true)
+    collect_written(db, region, true)
 }
 
 /// Where `body` writes a type or names a projection, with nothing lowered
@@ -2441,7 +2467,7 @@ pub(super) fn written_type_sites<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
 ) -> &'db [WrittenEntry<'db>] {
-    written_type_sites_query(db, WrittenTypeRegion::new(db, ItemKind::Body(body)))
+    written_type_sites_query(db, WrittenTypeRegion::new(db, ItemKind::Body(body), false))
 }
 
 #[salsa::tracked]
@@ -2449,12 +2475,12 @@ fn written_type_sites_query<'db>(
     db: &'db dyn HirAnalysisDb,
     region: WrittenTypeRegion<'db>,
 ) -> Vec<WrittenEntry<'db>> {
-    collect_written(db, region.item(db), false)
+    collect_written(db, region, false)
 }
 
 fn collect_written<'db>(
     db: &'db dyn HirAnalysisDb,
-    root: ItemKind<'db>,
+    region: WrittenTypeRegion<'db>,
     lower: bool,
 ) -> Vec<WrittenEntry<'db>> {
     use crate::hir_def::{TraitRefId, TypeKind};
@@ -2533,6 +2559,14 @@ fn collect_written<'db>(
                 }
             }
             walk_trait_ref(self, ctxt, trait_ref);
+        }
+
+        fn visit_derive_provider(
+            &mut self,
+            _: &mut VisitorCtxt<'db, LazyTySpan<'db>>,
+            _: crate::hir_def::TypeId<'db>,
+        ) {
+            // This type is visited only in its provider region.
         }
 
         fn visit_ty(
@@ -2754,6 +2788,7 @@ fn collect_written<'db>(
             self.default_depth -= usize::from(in_default);
         }
     }
+    let root = region.item(db);
     let mut collector = Collector {
         db,
         root,
@@ -2765,7 +2800,16 @@ fn collect_written<'db>(
         in_untyped_const: false,
         type_depth: 0,
     };
-    collector.visit_item(&mut VisitorCtxt::with_item(db, root), root);
+    if region.provider_only(db) {
+        if let ItemKind::ImplTrait(request) = root
+            && let Some(ty) = request.derive_provider_ty(db)
+        {
+            let span = LazyTySpan::from_written_path(request.span().derive_provider());
+            collector.visit_ty(&mut VisitorCtxt::new(db, request.scope(), span), ty);
+        }
+    } else {
+        collector.visit_item(&mut VisitorCtxt::with_item(db, root), root);
+    }
     collector.entries
 }
 
@@ -2838,7 +2882,7 @@ fn written_type_check<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db Vec<FuncBodyDiag<'db>> {
-    &written_type_check_query(db, WrittenTypeRegion::new(db, item)).diags
+    &written_type_check_query(db, WrittenTypeRegion::new(db, item, false)).diags
 }
 
 /// The unsafe code used by the evaluations that discharging the requirements
@@ -2847,7 +2891,7 @@ pub(crate) fn declared_requirement_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db [(DynLazySpan<'db>, PackageEvidence<'db>)] {
-    &written_type_check_query(db, WrittenTypeRegion::new(db, item)).evidence
+    &written_type_check_query(db, WrittenTypeRegion::new(db, item, false)).evidence
 }
 
 /// The requirement check of the types written in an item.
@@ -2863,7 +2907,7 @@ fn written_type_check_query<'db>(
     db: &'db dyn HirAnalysisDb,
     region: WrittenTypeRegion<'db>,
 ) -> WrittenTypeCheck<'db> {
-    let entries = written_types(db, region.item(db));
+    let entries = written_types_query(db, region);
     let solve_cx = |scope| {
         TraitSolveCx::new(db, scope).with_assumptions(param_env(db, enclosing_item(db, scope)))
     };
@@ -2972,7 +3016,7 @@ pub(crate) fn written_type_bounds<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db WrittenTypeBounds<'db> {
-    written_type_bounds_query(db, WrittenTypeRegion::new(db, item))
+    written_type_bounds_query(db, WrittenTypeRegion::new(db, item, false))
 }
 
 #[salsa::tracked(returns(ref), cycle_initial = written_type_bounds_cycle_initial)]
@@ -2984,7 +3028,7 @@ fn written_type_bounds_query<'db>(
     if matches!(item, ItemKind::Body(_)) {
         return WrittenTypeBounds::default();
     }
-    let entries = written_types(db, item);
+    let entries = written_types_query(db, region);
     let failures = written_bound_failures(db, entries, |scope| {
         (
             assumptions_at(db, scope),

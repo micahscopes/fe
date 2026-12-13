@@ -2133,9 +2133,10 @@ pub enum NativeDeriveProviderError<'db> {
         message: &'static str,
         span: crate::span::DynLazySpan<'db>,
     },
+    InvalidProviderDeclaration,
     WrittenPath {
-        message: &'static str,
-        diagnostics: Vec<crate::analysis::ty::diagnostics::TyDiagCollection<'db>>,
+        request: crate::hir_def::ImplTrait<'db>,
+        diagnostics: Vec<crate::analysis::ty::diagnostics::FuncBodyDiag<'db>>,
     },
     WrittenHeader {
         message: &'static str,
@@ -2171,20 +2172,23 @@ pub fn native_derive_provider_type<'db>(
     db: &'db dyn HirAnalysisDb,
     request: crate::hir_def::ImplTrait<'db>,
 ) -> Result<WrittenDeriveProviderType<'db>, NativeDeriveProviderError<'db>> {
-    use crate::analysis::ty::{
-        const_ty::ConstBodyLowering, ty_error::check_written_ty, ty_lower::lower_hir_ty,
+    use crate::analysis::{
+        name_resolution::PathRes,
+        ty::{
+            const_ty::{ConstBodyLowering, LoweringContext},
+            ty_check::written_provider_type_check,
+            ty_def::InvalidCause,
+            ty_error::{check_written_ty, first_invalid_ty_cause},
+            ty_lower::lower_hir_ty_with_minter,
+        },
     };
-    use crate::{
-        hir_def::{Partial, TypeId, TypeKind},
-        span::types::LazyTySpan,
-    };
+    use crate::span::types::LazyTySpan;
 
-    let path = request
-        .derive_provider(db)
+    let hir_ty = request
+        .derive_provider_ty(db)
         .ok_or("invalid derive provider path")?;
     let scope = request.scope();
     let assumptions = crate::core::semantic::param_env(db, request.into());
-    let hir_ty = TypeId::new(db, TypeKind::Path(Partial::Present(path)));
     let span = request.span().derive_provider();
     let diagnostics = check_written_ty(
         db,
@@ -2194,14 +2198,41 @@ pub fn native_derive_provider_type<'db>(
         assumptions,
         ConstBodyLowering::Eager,
     );
-    if !diagnostics.is_empty() {
+    let requirements = written_provider_type_check(db, request);
+    if !diagnostics.is_empty() || !requirements.is_empty() {
         return Err(NativeDeriveProviderError::WrittenPath {
-            message: "cannot resolve the derive provider type",
-            diagnostics,
+            request,
+            diagnostics: diagnostics
+                .into_iter()
+                .map(Into::into)
+                .chain(requirements)
+                .collect(),
         });
     }
-    let ty = lower_hir_ty(db, hir_ty, scope, assumptions);
+    let lowering = LoweringContext::new().recording_resolutions();
+    let ty = lower_hir_ty_with_minter(db, hir_ty, scope, assumptions, &lowering);
     let message = if ty.has_invalid(db) {
+        if matches!(first_invalid_ty_cause(db, ty), Some(InvalidCause::Other))
+            && (lowering.default_diagnostic_owner().is_some()
+                || lowering
+                    .into_resolutions()
+                    .into_iter()
+                    .any(|(_, resolution)| {
+                        let PathRes::TyAlias(alias, applied, Some(_)) = resolution else {
+                            return false;
+                        };
+                        // Alias lowering uses Other for an invalid declaration target
+                        // so its ordinary declaration check owns the report.
+                        matches!(alias.alias.origin(db), crate::span::HirOrigin::Raw(_))
+                            && matches!(
+                                alias.alias_to.skip_binder().invalid_cause(db),
+                                Some(InvalidCause::Other)
+                            )
+                            && matches!(applied.invalid_cause(db), Some(InvalidCause::Other))
+                    }))
+        {
+            return Err(NativeDeriveProviderError::InvalidProviderDeclaration);
+        }
         "invalid derive provider type. Check its type and constant arguments"
     } else if !ty.is_star_kind(db) {
         "derive provider type needs all of its type and constant arguments"
@@ -2335,14 +2366,14 @@ pub fn native_derive_provider<'db>(
     } else {
         admit_ground_type_application(db, provider_ty, origin, provider_span.clone())
     }
-    .map_err(|error| {
-        if symbolic && matches!(error.kind, GroundTypeAdmissionKind::UnsupportedInput) {
-            type_error(
-                "derive provider arguments must be concrete or use parameters of this header",
-            )
-        } else {
-            NativeDeriveProviderError::Provider(error)
+    .map_err(|error| match error.kind {
+        GroundTypeAdmissionKind::Declaration => {
+            NativeDeriveProviderError::InvalidProviderDeclaration
         }
+        GroundTypeAdmissionKind::UnsupportedInput if symbolic => type_error(
+            "derive provider arguments must be concrete or use parameters of this header",
+        ),
+        _ => NativeDeriveProviderError::Provider(error),
     })?;
 
     let derive = resolve_core_trait(db, scope, &["derive", "Derive"])

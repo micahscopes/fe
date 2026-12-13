@@ -1971,11 +1971,13 @@ impl Family for Subject with (Provider<true>)
     let file = load_standalone(&mut db, "provider_capacity", source);
     let error = prepare_file(&mut db, file).expect_err("invalid provider const argument must fail");
     let reported = error.located(&db);
-    let invalid_provider = "invalid derive provider type. Check its type and constant arguments";
     assert_eq!(error.individual_errors().count(), 1, "{reported}");
-    assert_eq!(reported.matches(invalid_provider).count(), 1, "{reported}");
+    assert_eq!(reported.matches(diagnostic).count(), 1, "{reported}");
     let range = usize::from(error.range.start())..usize::from(error.range.end());
-    assert_eq!(source[range].trim_end(), "Provider<true>",);
+    assert!(
+        matches!(source[range].trim_end(), "Provider<true>" | "true"),
+        "{reported}"
+    );
     let repaired = source.replace("Provider<true>", "Provider<1>");
     prepare_and_check_standalone(&mut db, "provider_capacity_repaired", &repaired);
 
@@ -1992,12 +1994,14 @@ impl Family for Subject with (Provider<true>)
         let error = prepare_file(&mut db, file).expect_err("the receiver type is undefined");
         let reported = error.located(&db);
         assert_eq!(
-            reported.matches(invalid_provider).count(),
+            reported.matches(diagnostic).count(),
             provider_error_count,
             "{reported}"
         );
         assert_eq!(
-            reported.matches("`MissingSubject` is not found").count(),
+            reported
+                .matches("error[2-0002]: `MissingSubject` is not found")
+                .count(),
             1,
             "{reported}"
         );
@@ -2030,6 +2034,225 @@ fn unrelated() -> u256 { false }
     let reported = collect_file_diagnostics(&db, file);
     assert_eq!(reported.matches("error[6-0008]").count(), 0, "{reported}");
     assert_eq!(reported.matches("error[8-0000]").count(), 1, "{reported}");
+}
+
+#[test]
+fn derives_check_inline_provider_constants_as_written_types() {
+    let declarations = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type, empty}
+trait Family {}
+struct Subject {}
+struct Provider<const N: usize> {}
+impl<const N: usize> Derive<trait Family> for Provider<N> {
+    const fn derive(_ subject: Type) -> Code<Item> { empty<Item>() }
+}
+"#;
+    let mut db = new_db();
+    let control = load_standalone(
+        &mut db,
+        "ordinary_inline_const",
+        &format!("{declarations}fn inspect(_ value: Provider<{{ missing() }}>) {{}}\n"),
+    );
+    let ordinary = collect_file_diagnostics(&db, control);
+    let message = "error[8-0012]";
+    assert_eq!(ordinary.matches(message).count(), 1, "{ordinary}");
+    let derived =
+        format!("{declarations}impl Family for Subject with (Provider<{{ missing() }}>)\n");
+    for (label, source, receiver_error_count) in [
+        ("derive_inline_const", derived.clone(), 0),
+        (
+            "derive_inline_const_and_missing_receiver",
+            derived.replace("for Subject with", "for MissingSubject with"),
+            1,
+        ),
+    ] {
+        let file = load_standalone(&mut db, label, &source);
+        let error = prepare_file(&mut db, file).expect_err("the inline constant failed");
+        let reported = error.located(&db);
+        assert_eq!(reported.matches(message).count(), 1, "{reported}");
+        assert_eq!(
+            reported
+                .matches("error[2-0002]: `MissingSubject` is not found")
+                .count(),
+            receiver_error_count,
+            "{reported}"
+        );
+        assert!(
+            !reported.contains("invalid derive provider type"),
+            "{reported}"
+        );
+        assert!(
+            !reported.contains("derive target admission failed"),
+            "{reported}"
+        );
+        assert!(db.generation_inputs().is_empty(&db));
+    }
+
+    let repaired = derived.replace("{ missing() }", "1");
+    prepare_and_check_standalone(&mut db, "repaired_derive_inline_const", &repaired);
+}
+
+#[test]
+fn failed_provider_alias_keeps_its_declaration_diagnostic() {
+    let declarations = r#"trait Family {}
+struct Subject {}
+struct Provider {}
+type Broken = MissingAliasBody
+type Reexport = Broken
+type Alias<T> = Reexport
+"#;
+    let diagnostic = "error[2-0002]: `MissingAliasBody` is not found";
+    let mut db = new_db();
+    for (name, argument, receiver, other) in [
+        ("alias", "u8", "Subject", None),
+        (
+            "alias_and_receiver",
+            "u8",
+            "MissingReceiver",
+            Some("MissingReceiver"),
+        ),
+        (
+            "alias_and_written_argument",
+            "MissingArgument",
+            "Subject",
+            Some("MissingArgument"),
+        ),
+    ] {
+        let written = format!("{declarations}fn inspect(_ value: Alias<{argument}>) {{}}\n");
+        let file = load_standalone(&mut db, &format!("written_{name}"), &written);
+        let ordinary = collect_file_diagnostics(&db, file);
+        assert_eq!(ordinary.matches(diagnostic).count(), 1, "{ordinary}");
+
+        let derive = format!("{declarations}impl Family for {receiver} with (Alias<{argument}>)\n");
+        let file = load_standalone(&mut db, name, &derive);
+        let error = prepare_file(&mut db, file).expect_err("the alias declaration is invalid");
+        let reported = error.located(&db);
+        assert!(db.generation_inputs().is_empty(&db));
+        assert_eq!(reported.matches(diagnostic).count(), 1, "{reported}");
+        assert!(
+            !reported.contains("invalid derive provider type")
+                && !reported.contains("that applies"),
+            "{reported}"
+        );
+        if let Some(other) = other {
+            let other = format!("error[2-0002]: `{other}` is not found");
+            assert_eq!(reported.matches(&other).count(), 1, "{reported}");
+        }
+    }
+
+    let repaired_alias = declarations.replace("MissingAliasBody", "Provider");
+    let file = load_standalone(
+        &mut db,
+        "alias_without_implementation",
+        &format!("{repaired_alias}impl Family for Subject with (Alias<u8>)\n"),
+    );
+    let error = prepare_file(&mut db, file).expect_err("no provider implementation applies");
+    let reported = error.located(&db);
+    assert!(reported.contains("that applies"), "{reported}");
+    assert!(!reported.contains(diagnostic), "{reported}");
+    assert!(db.generation_inputs().is_empty(&db));
+}
+
+#[test]
+fn cyclic_provider_alias_reports_the_ordinary_cycle() {
+    let declarations = "trait Family {}\nstruct Subject {}\ntype Left = Right\ntype Right = Left\n";
+    let mut db = new_db();
+    let file = load_standalone(
+        &mut db,
+        "written_alias_cycle",
+        &format!("{declarations}fn inspect(_ value: Left) {{}}\n"),
+    );
+    let ordinary = collect_file_diagnostics(&db, file);
+    let diagnostic = ordinary
+        .lines()
+        .find(|line| line.starts_with("error[3-0004]"))
+        .unwrap_or_else(|| panic!("missing ordinary alias cycle: {ordinary}"));
+    let file = load_standalone(
+        &mut db,
+        "derive_alias_cycle",
+        &format!("{declarations}impl Family for Subject with (Left)\n"),
+    );
+    let error = prepare_file(&mut db, file).expect_err("the provider alias is cyclic");
+    let reported = error.located(&db);
+    assert!(reported.contains(diagnostic), "{reported}");
+    assert!(
+        !reported.contains("invalid derive provider type"),
+        "{reported}"
+    );
+    assert!(db.generation_inputs().is_empty(&db));
+}
+
+#[test]
+fn failed_provider_defaults_keep_their_declaration_diagnostics() {
+    let common = r#"use core::derive::Derive
+trait Family {}
+struct Box<T> {}
+struct Subject {}
+"#;
+    for (name, provider, declaration) in [
+        (
+            "adt",
+            "Provider",
+            "struct Provider<T, U = Box<String<u8>>> {}\n",
+        ),
+        (
+            "alias",
+            "Alias",
+            "struct Provider<T, U> {}\ntype Alias<T, U = Box<String<u8>>> = Provider<T, U>\n",
+        ),
+    ] {
+        let mut db = new_db();
+        let declarations = format!(
+            "{common}{declaration}impl<T, U> Derive<trait Family> for Provider<T, U> {{}}\n"
+        );
+        for (argument, independent) in [("u8", false), ("MissingArgument", true)] {
+            let provider = format!("{provider}<{argument}>");
+            let written = format!("{declarations}fn inspect(_ value: {provider}) {{}}\n");
+            let file = load_standalone(&mut db, &format!("written_{name}_{argument}"), &written);
+            let ordinary = collect_file_diagnostics(&db, file);
+            let derived = format!("{declarations}impl Family for Subject with ({provider})\n");
+            let file = load_standalone(&mut db, &format!("derive_{name}_{argument}"), &derived);
+            let error = prepare_file(&mut db, file).expect_err("the omitted default is invalid");
+            let reported = error.located(&db);
+            for report in [&ordinary, &reported] {
+                assert_eq!(report.matches("error[3-0012]").count(), 1, "{report}");
+                assert_eq!(
+                    report
+                        .matches("error[2-0002]: `MissingArgument` is not found")
+                        .count(),
+                    usize::from(independent),
+                    "{report}"
+                );
+            }
+            assert!(
+                !reported.contains("invalid derive provider type"),
+                "{reported}"
+            );
+            assert!(db.generation_inputs().is_empty(&db));
+        }
+
+        let overridden =
+            format!("{declarations}impl Family for Subject with ({provider}<u8, u8>)\n");
+        let file = load_standalone(&mut db, &format!("overridden_{name}"), &overridden);
+        let result = prepare_file(&mut db, file);
+        let diagnostics = if name == "adt" {
+            let error = result.expect_err("the provider declaration itself is invalid");
+            assert!(db.generation_inputs().is_empty(&db));
+            error.located(&db)
+        } else {
+            assert!(result.unwrap_or_else(|error| panic!("{}", error.located(&db))));
+            collect_file_diagnostics(&db, file)
+        };
+        assert_eq!(
+            diagnostics.matches("error[3-0012]").count(),
+            1,
+            "{diagnostics}"
+        );
+        assert!(
+            !diagnostics.contains("provider application not admitted"),
+            "{diagnostics}"
+        );
+    }
 }
 
 #[test]
@@ -2101,6 +2324,43 @@ const fn both() -> bool {
     db.workspace().update(&mut db, url, repaired);
     prepare_file(&mut db, file).unwrap_or_else(|error| panic!("{}", error.located(&db)));
     assert_eq!(eval_const(&db, file, "both"), "true");
+
+    let mut alias_db = new_db();
+    let constrained_alias = source.replace(
+        "type Alias<T> = Via<T>",
+        "trait Mark {}\nimpl Mark for u256 {}\ntype Alias<T: Mark> = Via<T>",
+    );
+    let ordinary_alias_use = constrained_alias
+        .replace(headers, "fn inspect<T>(_ provider: Alias<T>) {}")
+        .split("const fn infer")
+        .next()
+        .unwrap()
+        .to_owned();
+    let file = load_standalone(
+        &mut alias_db,
+        "ordinary_provider_alias_bound",
+        &ordinary_alias_use,
+    );
+    let ordinary = collect_file_diagnostics(&alias_db, file);
+    let diagnostic = ordinary
+        .lines()
+        .find(|line| line.starts_with("error["))
+        .unwrap_or_else(|| panic!("the ordinary alias application lacks a bound: {ordinary}"));
+
+    let file = load_standalone(
+        &mut alias_db,
+        "derive_provider_alias_bound",
+        &constrained_alias,
+    );
+    let error = prepare_file(&mut alias_db, file).expect_err("the provider alias requires a bound");
+    let reported = error.located(&alias_db);
+    assert_eq!(reported.matches(diagnostic).count(), 1, "{reported}");
+    assert!(alias_db.generation_inputs().is_empty(&alias_db));
+    let repaired =
+        constrained_alias.replace("impl<T> Family for Other", "impl<T: Mark> Family for Other");
+    let file =
+        prepare_and_check_standalone(&mut alias_db, "repaired_provider_alias_bound", &repaired);
+    assert_eq!(eval_const(&alias_db, file, "both"), "true");
 
     let abstract_provider = r#"use core::derive::Derive
 trait Family {}

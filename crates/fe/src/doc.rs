@@ -17,6 +17,8 @@ use semantic_indexing::tracked::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::dependency_diagnostics::visit_failed_package_preparations;
+
 /// Server info written by LSP for discovery
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct LspServerInfo {
@@ -544,7 +546,7 @@ fn extract_workspace(
     }
 
     let roots: Vec<_> = member_entries.iter().map(|(_, url)| url.clone()).collect();
-    let (failed, operations) = prepare_doc_ingots(db, &roots);
+    let (diagnosed, operations) = prepare_doc_ingots(db, &roots);
 
     // Extract docs from each member using the shared db
     let mut combined = DocIndex::new();
@@ -556,7 +558,7 @@ fn extract_workspace(
             continue;
         };
 
-        if !failed.contains(ingot_url) {
+        if !diagnosed.contains(ingot_url) {
             let diags = db.run_on_ingot_with_pass_manager(
                 ingot,
                 initialize_analysis_pass_with_checked_operations(operations.clone()),
@@ -597,10 +599,10 @@ fn extract_ingot(
         eprintln!("Warning: Ingot initialization produced diagnostics");
     }
 
-    let (failed, _) = prepare_doc_ingots(db, std::slice::from_ref(&ingot_url));
+    let (diagnosed, _) = prepare_doc_ingots(db, std::slice::from_ref(&ingot_url));
     let ingot = db.workspace().containing_ingot(db, ingot_url.clone())?;
 
-    if !failed.contains(&ingot_url) {
+    if !diagnosed.contains(&ingot_url) {
         let diags = db.run_on_ingot(ingot);
         if !diags.is_empty() {
             eprintln!("Warning: Ingot has errors, documentation may be incomplete");
@@ -625,20 +627,27 @@ fn prepare_doc_ingots(
     roots: &[Url],
 ) -> (HashSet<Url>, FxHashSet<AuthoredOperation>) {
     let prepared = driver::generation::prepare_ingots_by_package(db, roots);
-    let mut operations = HashSet::new();
-    let mut failed = HashSet::new();
-    for (root, outcome) in prepared {
-        if let Err(error) = outcome {
-            failed.insert(root);
-            let message = error.located_with_operations(db, &mut operations);
+    let mut reported = HashSet::new();
+    let mut diagnosed = HashSet::new();
+    let (failed, operations) = visit_failed_package_preparations(
+        db,
+        &prepared,
+        &mut HashSet::new(),
+        |error, dependencies| {
+            let message = error.located_with_operations(db, &mut reported);
             if !message.is_empty() {
                 eprintln!(
                     "Warning: Package generation failed, documentation may be incomplete\n{message}"
                 );
             }
-        }
-    }
-    (failed, operations.into_iter().collect())
+            if !dependencies.is_empty() {
+                diagnosed.extend(dependencies.reported_ingots().cloned());
+                eprint!("{}", dependencies.format(db));
+            }
+        },
+    );
+    diagnosed.extend(failed);
+    (diagnosed, operations)
 }
 
 /// Generate SCIP JSON for embedding in static docs (best-effort).

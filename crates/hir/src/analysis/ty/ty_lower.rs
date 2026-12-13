@@ -1112,7 +1112,7 @@ impl<'db> TyAlias<'db> {
                 if error.origin == ArgumentFailureOrigin::Application {
                     report((!error.from_default).then_some(error.index), &error.cause);
                 }
-                error.into_application_cause()
+                error.into_application_cause(Some(lowering_cx))
             })
             .and_then(|mut args| {
                 let n_given_args = args.len();

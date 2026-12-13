@@ -8,7 +8,11 @@ use common::{
     diagnostics::{CompleteDiagnostic, DiagnosticPass, GlobalErrorCode, Severity},
     stdlib::is_embedded_builtin,
 };
-use driver::{DriverDataBase, db::DiagnosticsCollection};
+use driver::{
+    DriverDataBase,
+    db::DiagnosticsCollection,
+    generation::{GenerationError, prepare_ingots_by_package},
+};
 use hir::analysis::{
     initialize_analysis_pass_with_checked_operations, ty::ty_check::AuthoredOperation,
 };
@@ -17,6 +21,79 @@ use rustc_hash::FxHashSet;
 use url::Url;
 
 use crate::workspace_ingot::ingot_has_source_files;
+
+/// Visit each failed package and check its dependencies through the ordinary
+/// diagnostic passes. Preparation has already recovered errors for failed
+/// packages, so the dependency walk visits only the remaining packages.
+pub(crate) fn visit_failed_package_preparations(
+    db: &DriverDataBase,
+    prepared: &[(Url, Result<bool, GenerationError>)],
+    seen: &mut HashSet<Url>,
+    mut report: impl FnMut(&GenerationError, DependencyIssues<'_>),
+) -> (HashSet<Url>, FxHashSet<AuthoredOperation>) {
+    let checked_operations = prepared
+        .iter()
+        .filter_map(|(_, result)| result.as_ref().err())
+        .flat_map(GenerationError::individual_errors)
+        .filter_map(GenerationError::authored_operation)
+        .cloned()
+        .collect();
+    let failed: HashSet<_> = prepared
+        .iter()
+        .filter(|(_, result)| result.is_err())
+        .map(|(root, _)| root.clone())
+        .collect();
+    seen.extend(failed.iter().cloned());
+    for (root, result) in prepared {
+        if let Err(error) = result {
+            let dependencies = DependencyIssues::collect_with_checked_operations(
+                db,
+                root,
+                seen,
+                &checked_operations,
+            );
+            report(error, dependencies);
+        }
+    }
+    (failed, checked_operations)
+}
+
+pub(crate) fn prepare_package_generation(
+    db: &mut DriverDataBase,
+    roots: &[Url],
+) -> Result<(), String> {
+    let prepared = prepare_ingots_by_package(db, roots);
+    let mut message = String::new();
+    let mut reported = HashSet::new();
+    let (failed, _) = visit_failed_package_preparations(
+        db,
+        &prepared,
+        &mut HashSet::new(),
+        |error, dependencies| {
+            let first = error.individual_errors().find(|error| {
+                error
+                    .authored_operation()
+                    .is_none_or(|operation| !reported.contains(operation))
+            });
+            let located = error.located_with_operations(db, &mut reported);
+            if !located.is_empty() {
+                if first.is_some_and(|error| error.authored_diagnostic().is_none()) {
+                    message.push_str("Error: ");
+                }
+                let _ = writeln!(message, "{}", located.trim_end());
+            }
+            if !dependencies.is_empty() {
+                message.push_str(&dependencies.format(db));
+            }
+        },
+    );
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        message.truncate(message.trim_end().len());
+        Err(message)
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct DependencyIssues<'db> {
@@ -44,13 +121,16 @@ enum DependencyIssue<'db> {
 }
 
 impl DependencyIssue<'_> {
-    fn format(&self, db: &DriverDataBase, out: &mut String) {
-        let url = match self {
+    fn url(&self) -> &Url {
+        match self {
             Self::MissingSourceFiles(url)
             | Self::Diagnostics { url, .. }
             | Self::Reached { url, .. } => url,
-        };
-        append_dependency_header(db, url, out);
+        }
+    }
+
+    fn format(&self, db: &DriverDataBase, out: &mut String) {
+        append_dependency_header(db, self.url(), out);
         match self {
             DependencyIssue::MissingSourceFiles(url) => {
                 let _ = writeln!(out, "Error: Could not find source files for ingot {url}");
@@ -67,6 +147,10 @@ impl DependencyIssue<'_> {
 }
 
 impl<'db> DependencyIssues<'db> {
+    pub(crate) fn reported_ingots(&self) -> impl Iterator<Item = &Url> {
+        self.issues.iter().map(DependencyIssue::url)
+    }
+
     pub(crate) fn collect_all(db: &'db DriverDataBase, ingot_url: &Url) -> Self {
         let mut seen = HashSet::new();
         Self::collect(db, ingot_url, &mut seen)

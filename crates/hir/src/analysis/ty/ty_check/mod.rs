@@ -7,7 +7,7 @@ pub use const_requirements::{
     admit_header_type_application,
 };
 pub(crate) use const_requirements::{
-    check_declared_type_requirements, declared_requirement_evidence, retained_bound_requirements,
+    check_declared_type_requirements, declared_requirement_evidence, retained_bound_requirements, written_provider_type_check,
     written_type_bounds, written_type_consts, written_type_trust_goals,
 };
 mod contract;

@@ -58,6 +58,7 @@ struct GenerationErrorDetails {
     operation: Option<AuthoredOperation>,
     operation_diagnostics: Vec<CompleteDiagnostic>,
     authored: Option<CompleteDiagnostic>,
+    declaration_diagnostic: bool,
     dependency_blocked: bool,
 }
 
@@ -119,10 +120,14 @@ impl GenerationError {
         Some(first)
     }
 
+    /// Reports owned by this preparation. A rejected request can also rely
+    /// on ordinary declaration diagnostics in its package or dependencies.
     pub fn individual_errors(&self) -> impl Iterator<Item = &Self> {
         std::iter::once(self)
             .chain(&self.details.independent)
-            .filter(|error| !error.details.dependency_blocked)
+            .filter(|error| {
+                !error.details.dependency_blocked && !error.details.declaration_diagnostic
+            })
     }
 
     pub fn authored_diagnostic(&self) -> Option<&CompleteDiagnostic> {
@@ -1320,20 +1325,29 @@ fn provider_error(
             }
             error
         }
+        NativeDeriveProviderError::InvalidProviderDeclaration => {
+            let mut error = fallback;
+            error.details.declaration_diagnostic = true;
+            error
+        }
         NativeDeriveProviderError::WrittenPath {
-            message,
+            request,
             diagnostics,
-        } => diagnostic_error(
-            db,
-            &diagnostics
+        } => {
+            let complete = diagnostics
                 .iter()
                 .map(|diag| diag.to_complete(db))
-                .collect::<Vec<_>>(),
-            GenerationError {
-                cause: message.into(),
-                ..fallback
-            },
-        ),
+                .collect::<Vec<_>>();
+            diagnostic_error(
+                db,
+                &complete,
+                GenerationError {
+                    cause: "cannot resolve the derive provider type".into(),
+                    ..fallback
+                },
+            )
+            .with_operation(AuthoredOperation::derive_provider(db, request), complete)
+        }
         NativeDeriveProviderError::WrittenHeader {
             message,
             request,
