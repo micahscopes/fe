@@ -2143,14 +2143,38 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         Some(PathRes::Const(..) | PathRes::Mod(_)) | None => {}
     };
 
+    let binding = select_path_binding(
+        db,
+        path,
+        parent_res,
+        parent_scope,
+        is_tail && resolve_tail_as_value,
+        decided_by_value,
+        selected_name,
+    )?;
+    Out::finish_name_res(db, binding, path, cx)
+}
+
+// Finish lexical lookup and record a quoted binding before lowering its
+// arguments, which recursively resolve their own paths.
+#[inline(never)]
+fn select_path_binding<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    parent_res: Option<PathRes<'db>>,
+    parent_scope: ScopeId<'db>,
+    prefer_value: bool,
+    decided_by_value: &mut bool,
+    selected_name: Option<&mut Option<ResolvedBinding<'db>>>,
+) -> PathResolutionResult<'db, NameRes<'db>> {
     let (bucket, authored_root) =
         path_name_bucket(db, path, parent_scope, |query| resolve_query(db, query));
-    let value = (is_tail && resolve_tail_as_value).then(|| bucket.pick(NameDomain::VALUE));
+    let value = prefer_value.then(|| bucket.pick(NameDomain::VALUE));
     let res = if let Some(Ok(res)) = value {
         *decided_by_value = true;
         res.clone()
     } else {
-        match pick_type_domain_from_bucket(parent_res.clone(), bucket, path) {
+        match pick_type_domain_from_bucket(parent_res, bucket, path) {
             // A value that can't be told apart is the error when no type has
             // the name: the name isn't missing.
             Err(PathResError {
@@ -2169,7 +2193,7 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
     if let Some(selected_name) = selected_name {
         *selected_name = Some((res.clone(), authored_root));
     }
-    Out::finish_name_res(db, res, path, cx)
+    Ok(res)
 }
 
 // Associated lookup can retain candidates and their written faults. Keep those
