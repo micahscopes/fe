@@ -534,9 +534,10 @@ fn resolve_trait_impl_instance_query<'db>(
         // selection. Re-unifying each candidate would both fabricate evidence
         // the caller must not consume and attempt to fold inference variables
         // owned by the caller through a fresh local table.
-        Selection::Ambiguous(candidates) => {
-            ImplSelection::Ambiguous(AmbiguousImpls::new(db, candidates.into_iter().collect()))
-        }
+        Selection::Ambiguous(candidates) => ImplSelection::Ambiguous(AmbiguousImpls::new(
+            db,
+            candidates.into_iter().collect::<Vec<_>>(),
+        )),
         Selection::NotFound => ImplSelection::NotFound,
     }
 }
