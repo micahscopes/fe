@@ -264,6 +264,24 @@ pub(crate) fn add_generation_error(
             .into_iter()
             .chain(error.operation_diagnostics())
         {
+            if diagnostic.first_span().is_none() {
+                let url = error
+                    .authored_operation()
+                    .and_then(|owner| owner.file().url(db))
+                    .unwrap_or_else(|| error.file.clone());
+                result.entry(url).or_default().push(Diagnostic {
+                    // LSP requires a range even when Fe has no source location.
+                    range: Range::default(),
+                    severity: Some(crate::util::severity_to_lsp(true, diagnostic.severity)),
+                    code: Some(async_lsp::lsp_types::NumberOrString::String(
+                        diagnostic.error_code.to_string(),
+                    )),
+                    source: Some("fe".to_string()),
+                    message: format!("{}\nSource location unavailable", diagnostic.message),
+                    ..Diagnostic::default()
+                });
+                continue;
+            }
             for (uri, diagnostics) in diag_to_lsp(db, diagnostic.clone()) {
                 result.entry(uri).or_default().extend(diagnostics);
             }

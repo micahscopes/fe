@@ -1957,11 +1957,158 @@ fn failed_provider_lookup_preserves_written_header_checks() {
     let ordinary = collect_file_diagnostics(&db, written);
     let diagnostic = "error[3-0011]: given type doesn't match the expected const type";
     assert_eq!(ordinary.matches(diagnostic).count(), 1, "{ordinary}");
-    let source = format!("{declarations}\nimpl Family for Subject with (Provider<true>)\n");
-    let file = load_standalone(&mut db, "provider_capacity", &source);
-    let error = prepare_file(&mut db, file).expect_err("provider const kind must be checked");
+    let source = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type, empty}
+
+trait Family {}
+struct Subject {}
+struct Provider<const N: usize> {}
+impl<const N: usize> Derive<trait Family> for Provider<N> {
+    const fn derive(_ ty: Type) -> Code<Item> { empty<Item>() }
+}
+impl Family for Subject with (Provider<true>)
+"#;
+    let file = load_standalone(&mut db, "provider_capacity", source);
+    use parser::ast::{self, prelude::*};
+    let (green, _) = parser::parse_source_file(source, parser::RecoveryMode::Recover);
+    let request = parser::SyntaxNode::new_root(green)
+        .descendants()
+        .filter_map(ast::ImplTrait::cast)
+        .find(|request| request.derive_provider().is_some())
+        .unwrap();
+    let module = db.top_mod_in(file, common::ingot::Stage::InterfaceInput);
+    let request = hir::core::meta::authored_derive_request(&db, module, &request).unwrap();
+    let provider = hir::core::meta::native_derive_provider_type(&db, request)
+        .unwrap_or_else(|_| panic!("the shared written-type visitor emitted a diagnostic"));
+    assert!(!provider.has_param(&db));
+    assert!(provider.has_invalid(&db));
+
+    let error = prepare_file(&mut db, file).expect_err("invalid provider const argument must fail");
     let reported = error.located(&db);
-    assert_eq!(reported.matches(diagnostic).count(), 1, "{reported}");
+    assert_eq!(error.individual_errors().count(), 1, "{reported}");
+    assert_eq!(
+        reported
+            .matches("invalid derive provider type. Check its type and constant arguments")
+            .count(),
+        1,
+        "{reported}",
+    );
+    let range = usize::from(error.range.start())..usize::from(error.range.end());
+    assert_eq!(source[range].trim_end(), "Provider<true>",);
+    let repaired = source.replace("Provider<true>", "Provider<1>");
+    prepare_and_check_standalone(&mut db, "provider_capacity_repaired", &repaired);
+
+    let generic = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type, empty}
+
+trait Family {}
+struct Subject<T> { value: T }
+struct Provider<T> { value: T }
+impl<T> Derive<trait Family> for Provider<T> {
+    const fn derive(_ ty: Type) -> Code<Item> { empty<Item>() }
+}
+impl<T> Family for Subject<T> with (Provider<T>)
+"#;
+    let file = load_standalone(&mut db, "provider_depends_on_header_parameter", generic);
+    let error = prepare_file(&mut db, file).expect_err("provider selection must be fixed");
+    let reported = error.located(&db);
+    assert_eq!(error.individual_errors().count(), 1, "{reported}");
+    assert_eq!(
+        reported
+            .matches("symbolic derive provider arguments are not supported yet. Supply concrete type and constant arguments")
+            .count(),
+        1,
+        "{reported}",
+    );
+    let range = usize::from(error.range.start())..usize::from(error.range.end());
+    assert_eq!(&generic[range], "Provider<T>");
+    let repaired = generic.replace("with (Provider<T>)", "with (Provider<u256>)");
+    prepare_and_check_standalone(&mut db, "provider_fixed_in_generic_header", &repaired);
+}
+
+#[test]
+fn symbolic_provider_has_a_ground_admission_limit() {
+    use hir::{
+        analysis::{
+            semantic::{
+                SemConstValue, SemanticInstance,
+                access::{SemanticAccessCheckResult, semantic_access_check_query},
+                eval_const_instance_with_args, generated_callee,
+            },
+            ty::{
+                trait_def::TraitInstId,
+                ty_check::{GroundTypeAdmissionKind, admit_ground_type_application},
+            },
+        },
+        core::meta::{
+            authored_derive_request, native_derive_provider_type, native_derive_target,
+            type_handle_argument,
+        },
+        hir_def::IdentId,
+    };
+    use parser::ast::{self, prelude::*};
+
+    let source = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+trait Family { fn value(self) -> u256 }
+struct Subject<T> { value: T }
+struct Via<T> {}
+impl<T> Derive<trait Family> for Via<T> {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        quote { fn value(self) -> u256 { 1 } }
+    }
+}
+impl<T> Family for Subject<T> with (Via<T>)
+"#;
+    let mut db = new_db();
+    let file = load_standalone(&mut db, "symbolic_provider_selection", source);
+    let module = db.top_mod_in(file, common::ingot::Stage::InterfaceInput);
+    let (green, _) = parser::parse_source_file(source, parser::RecoveryMode::Recover);
+    let syntax = parser::SyntaxNode::new_root(green)
+        .descendants()
+        .filter_map(ast::ImplTrait::cast)
+        .find(|request| request.derive_provider().is_some())
+        .unwrap();
+    let request = authored_derive_request(&db, module, &syntax).unwrap();
+    let provider_ty = native_derive_provider_type(&db, request).unwrap();
+    let input = native_derive_target(&db, request).unwrap();
+    let origin = request.into();
+    let admission = admit_ground_type_application(
+        &db,
+        provider_ty,
+        origin,
+        request.span().derive_provider().into(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        admission.kind,
+        GroundTypeAdmissionKind::UnsupportedInput
+    ));
+
+    // Exercise the existing operations directly on this unique authored impl.
+    // This does not change which derive headers the preparation pass admits.
+    let declared = module
+        .all_impl_traits(&db)
+        .into_iter()
+        .filter(|implementation| implementation.derive_provider(&db).is_none())
+        .find_map(|implementation| implementation.trait_inst(&db))
+        .unwrap();
+    let protocol = declared.def(&db);
+    let goal = TraitInstId::new_simple(&db, protocol, vec![provider_ty, declared.args(&db)[1]]);
+    let scope = request.scope();
+    let assumptions = hir::semantic::param_env(&db, origin);
+    let derive = protocol.method_defs(&db)[&IdentId::new(&db, "derive")];
+    let call = generated_callee(&db, scope, assumptions, derive, Some(goal), &[])
+        .expect("the ordinary solver must select the unique authored body");
+    let checked = semantic_access_check_query(&db, SemanticInstance::new(&db, call.key));
+    assert!(matches!(checked, SemanticAccessCheckResult::Ok { .. }));
+    let input = type_handle_argument(&db, input).unwrap();
+    let outcome = eval_const_instance_with_args(&db, call.key, vec![input]);
+    let EvalOutcome::Ready(result) = outcome else {
+        panic!("the fixed provider quote did not evaluate: {outcome:?}");
+    };
+    assert!(matches!(result.value(&db), SemConstValue::ItemCode { .. }));
 }
 
 #[test]

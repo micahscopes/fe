@@ -2128,6 +2128,10 @@ pub struct NativeDeriveProvider<'db> {
 #[derive(Debug)]
 pub enum NativeDeriveProviderError<'db> {
     Message(String),
+    ProviderType {
+        message: &'static str,
+        span: crate::span::DynLazySpan<'db>,
+    },
     WrittenPath {
         message: &'static str,
         diagnostics: Vec<crate::analysis::ty::diagnostics::TyDiagCollection<'db>>,
@@ -2156,26 +2160,25 @@ impl From<&str> for NativeDeriveProviderError<'_> {
     }
 }
 
-/// Resolve the written provider path using the ordinary segment visibility
-/// decision, before using the result as a provider type.
+/// Check the bare provider path with the ordinary written type visitor.
 pub fn native_derive_provider_type<'db>(
     db: &'db dyn HirAnalysisDb,
     request: crate::hir_def::ImplTrait<'db>,
 ) -> Result<TyId<'db>, NativeDeriveProviderError<'db>> {
-    let path = request
-        .derive_provider(db)
-        .ok_or("invalid derive provider path")?;
     use crate::analysis::ty::{
-        const_ty::ConstBodyLowering, ty_error::check_written_ty, ty_lower::lower_hir_ty_in_mode,
+        const_ty::ConstBodyLowering, ty_error::check_written_ty, ty_lower::lower_hir_ty,
     };
     use crate::{
-        hir_def::{TypeId, TypeKind},
+        hir_def::{Partial, TypeId, TypeKind},
         span::types::LazyTySpan,
     };
 
+    let path = request
+        .derive_provider(db)
+        .ok_or("invalid derive provider path")?;
     let scope = request.scope();
     let assumptions = crate::core::semantic::param_env(db, request.into());
-    let hir_ty = TypeId::new(db, TypeKind::Path(path.into()));
+    let hir_ty = TypeId::new(db, TypeKind::Path(Partial::Present(path)));
     let diagnostics = check_written_ty(
         db,
         scope,
@@ -2190,13 +2193,7 @@ pub fn native_derive_provider_type<'db>(
             diagnostics,
         });
     }
-    Ok(lower_hir_ty_in_mode(
-        db,
-        hir_ty,
-        scope,
-        assumptions,
-        ConstBodyLowering::Eager,
-    ))
+    Ok(lower_hir_ty(db, hir_ty, scope, assumptions))
 }
 
 fn find_requires_override_in_evidence<'db>(
@@ -2297,10 +2294,31 @@ pub fn native_derive_provider<'db>(
 
     let origin = request.into();
     let scope = request.scope();
-    let provider_span: crate::span::DynLazySpan<'db> = request.span().into();
+    let provider_span: crate::span::DynLazySpan<'db> = request.span().derive_provider().into();
     let assumptions = crate::core::semantic::param_env(db, origin);
-    if provider_ty.has_param(db) || provider_ty.has_invalid(db) || !provider_ty.is_star_kind(db) {
-        return Err("a derive header requires a concrete provider type".into());
+    let type_error = |message| NativeDeriveProviderError::ProviderType {
+        message,
+        span: provider_span.clone(),
+    };
+    if provider_ty.has_invalid(db) {
+        return Err(type_error(
+            "invalid derive provider type. Check its type and constant arguments",
+        ));
+    }
+    if matches!(provider_ty.data(db), TyData::TyParam(_)) {
+        return Err(type_error(
+            "a generic parameter does not name a derive provider. Supply a provider type",
+        ));
+    }
+    if provider_ty.has_param(db) {
+        return Err(type_error(
+            "symbolic derive provider arguments are not supported yet. Supply concrete type and constant arguments",
+        ));
+    }
+    if !provider_ty.is_star_kind(db) {
+        return Err(type_error(
+            "derive provider type needs all of its type and constant arguments",
+        ));
     }
     crate::analysis::ty::ty_check::admit_ground_type_application(
         db,

@@ -62,8 +62,8 @@ pub fn cmp_complete_diagnostics(
 ) -> std::cmp::Ordering {
     match lhs.error_code.cmp(&rhs.error_code) {
         std::cmp::Ordering::Equal => {
-            let lhs_span = lhs.first_span();
-            let rhs_span = rhs.first_span();
+            let lhs_span = lhs.primary_span();
+            let rhs_span = rhs.primary_span();
             match (lhs_span, rhs_span) {
                 (Some(lhs_span), Some(rhs_span)) => lhs_span.cmp(&rhs_span),
                 (Some(_), None) => std::cmp::Ordering::Less,

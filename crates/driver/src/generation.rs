@@ -333,7 +333,7 @@ fn diagnostic_error(
         "{}: {}\n{}",
         fallback.cause,
         details,
-        db.format_complete_diagnostics(diagnostics)
+        db.format_ordered_diagnostics(diagnostics)
     );
     fallback
 }
@@ -1072,13 +1072,13 @@ fn recover_authored_diagnostics(
         let module = db.top_mod_in(file, stage);
         for diagnostic in passes.run_on_module(db, module) {
             let complete = diagnostic.to_complete(db);
-            let Some(span) = complete.first_span() else {
-                continue;
-            };
+            let span = complete.first_span();
             let mut record = GenerationError::simple(
-                span.file.url(db).unwrap_or_else(|| url.clone()),
-                span.range,
-                db.format_complete_diagnostics(std::slice::from_ref(&complete)),
+                span.as_ref()
+                    .and_then(|span| span.file.url(db))
+                    .unwrap_or_else(|| url.clone()),
+                span.map_or_else(|| parser::TextRange::empty(0.into()), |span| span.range),
+                db.format_ordered_diagnostics(std::slice::from_ref(&complete)),
             );
             record.details.authored = Some(complete);
             error.details.independent.push(record);
@@ -1317,6 +1317,17 @@ fn provider_error(
             cause: message,
             ..fallback
         },
+        NativeDeriveProviderError::ProviderType { message, span } => {
+            let mut error = GenerationError {
+                cause: message.into(),
+                ..fallback
+            };
+            if let Some(span) = span.resolve(db) {
+                error.file = span.file.url(db).unwrap_or(error.file);
+                error.range = span.range;
+            }
+            error
+        }
         NativeDeriveProviderError::WrittenPath {
             message,
             diagnostics,

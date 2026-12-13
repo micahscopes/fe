@@ -108,11 +108,15 @@ impl DriverDataBase {
     }
 
     pub fn format_complete_diagnostics(&self, diagnostics: &[CompleteDiagnostic]) -> String {
+        let mut diagnostics = diagnostics.to_vec();
+        sort_and_dedup_complete_diagnostics(&mut diagnostics);
+        self.format_ordered_diagnostics(&diagnostics)
+    }
+
+    pub(crate) fn format_ordered_diagnostics(&self, diagnostics: &[CompleteDiagnostic]) -> String {
         let writer = BufferWriter::stderr(ColorChoice::Never);
         let mut buffer = writer.buffer();
         let config = term::Config::default();
-        let mut diagnostics = diagnostics.to_vec();
-        sort_and_dedup_complete_diagnostics(&mut diagnostics);
 
         for diag in diagnostics {
             term::emit(&mut buffer, &config, &CsDbWrapper(self), &diag.to_cs(self)).unwrap();
