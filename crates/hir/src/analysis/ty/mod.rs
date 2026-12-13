@@ -1164,6 +1164,18 @@ impl ModuleAnalysisPass for ImplTraitAnalysisPass {
                 };
                 let mut impl_diags: Vec<_> = own_diags
                     .into_iter()
+                    .filter(|diag| {
+                        let diagnostics::TyDiagCollection::Ty(
+                            TyLowerDiag::FamilyNonPlainConstParam {
+                                trait_, param_idx, ..
+                            },
+                        ) = diag
+                        else {
+                            return true;
+                        };
+                        AuthoredOperation::family_formation(db, *impl_trait, *trait_, *param_idx)
+                            .is_none_or(|operation| !self.checked_operations.contains(&operation))
+                    })
                     .map(|diag| diag.to_voucher())
                     .chain(
                         ty_check::check_impl_trait_row_effect_keys(db, *impl_trait)

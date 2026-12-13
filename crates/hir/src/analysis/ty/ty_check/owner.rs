@@ -25,6 +25,11 @@ pub enum AuthoredOperation {
     DeriveRequires(AuthoredSyntax),
     ImplHeader(AuthoredSyntax),
     DeriveProvider(AuthoredSyntax),
+    FamilyFormation {
+        implementation: AuthoredSyntax,
+        trait_: AuthoredSyntax,
+        parameter: usize,
+    },
 }
 
 impl AuthoredOperation {
@@ -37,6 +42,25 @@ impl AuthoredOperation {
         header: ImplTrait<'db>,
     ) -> Option<Self> {
         Self::impl_syntax(db, header).map(Self::DeriveProvider)
+    }
+
+    pub fn family_formation<'db>(
+        db: &'db dyn HirAnalysisDb,
+        implementation: ImplTrait<'db>,
+        trait_: crate::hir_def::Trait<'db>,
+        parameter: usize,
+    ) -> Option<Self> {
+        let crate::span::HirOrigin::Raw(pointer) = trait_.origin(db) else {
+            return None;
+        };
+        Some(Self::FamilyFormation {
+            implementation: Self::impl_syntax(db, implementation)?,
+            trait_: AuthoredSyntax {
+                file: trait_.top_mod(db).file(db),
+                syntax: pointer.syntax_node_ptr(),
+            },
+            parameter,
+        })
     }
 
     fn impl_syntax<'db>(
@@ -57,7 +81,11 @@ impl AuthoredOperation {
             Self::Body(source)
             | Self::DeriveRequires(source)
             | Self::ImplHeader(source)
-            | Self::DeriveProvider(source) => source.file,
+            | Self::DeriveProvider(source)
+            | Self::FamilyFormation {
+                implementation: source,
+                ..
+            } => source.file,
         }
     }
 }

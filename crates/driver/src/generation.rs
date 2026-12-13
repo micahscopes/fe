@@ -36,6 +36,7 @@ use hir::{
         },
         ty::{
             corelib::resolve_lib_type_path,
+            diagnostics::{TyDiagCollection, TyLowerDiag},
             ty_check::{
                 AuthoredOperation, BodyOwner, check_func_body, check_impl_trait_const_bodies,
             },
@@ -1286,41 +1287,135 @@ fn recover_authored_diagnostics(
         for diagnostic in passes.run_on_module(db, module) {
             let mut complete = diagnostic.to_complete(db);
             if let Some(parameter) = diagnostic.family_const_parameter(db) {
-                let related_request_note = |failure: &mut GenerationError| {
-                    if failure.details.unavailable_family_parameter.as_ref() != Some(&parameter) {
-                        return None;
-                    }
-                    failure.details.unavailable_family_parameter = None;
-                    failure.details.declaration_diagnostic = true;
-                    let (url, range) = failure.related_request()?;
-                    Some(format!(
-                        "for the derive requested at {}",
-                        format_location(db, url, range)
-                    ))
-                };
-                complete.notes.extend(related_request_note(error));
-                complete.notes.extend(
-                    error
-                        .details
-                        .independent
-                        .iter_mut()
-                        .filter_map(related_request_note),
-                );
+                attach_family_requests(db, error, &parameter, &mut complete);
             }
-            let span = complete.first_span();
-            let mut record = GenerationError::simple(
-                span.as_ref()
-                    .and_then(|span| span.file.url(db))
-                    .unwrap_or_else(|| url.clone()),
-                span.map_or_else(|| parser::TextRange::empty(0.into()), |span| span.range),
-                db.format_ordered_diagnostics(std::slice::from_ref(&complete)),
-            );
-            record.details.authored = Some(complete);
-            authored.push(record);
+            authored.push(recovered_diagnostic(db, url, complete));
         }
     }
+    authored.extend(recover_dependency_family_diagnostics(db, unit_files, error));
     error.details.independent.extend(authored);
     db.generation_inputs().clear_files(db, unit_files);
+}
+
+fn attach_family_requests(
+    db: &DriverDataBase,
+    error: &mut GenerationError,
+    parameter: &Span,
+    diagnostic: &mut CompleteDiagnostic,
+) -> bool {
+    let take_request = |failure: &mut GenerationError| {
+        if failure.details.unavailable_family_parameter.as_ref() != Some(parameter) {
+            return None;
+        }
+        let request = failure.details.request.as_ref()?;
+        let file = db.workspace().get(db, &request.url)?;
+        let span = Span::new(file, request.range, SpanKind::Original);
+        failure.details.unavailable_family_parameter = None;
+        failure.details.declaration_diagnostic = true;
+        Some(SubDiagnostic::new(
+            LabelStyle::Secondary,
+            "derive requested here".into(),
+            Some(span),
+        ))
+    };
+    let before = diagnostic.sub_diagnostics.len();
+    diagnostic.sub_diagnostics.extend(take_request(error));
+    diagnostic.sub_diagnostics.extend(
+        error
+            .details
+            .independent
+            .iter_mut()
+            .filter_map(take_request),
+    );
+    diagnostic.sub_diagnostics.len() != before
+}
+
+fn recovered_diagnostic(
+    db: &DriverDataBase,
+    url: &url::Url,
+    complete: CompleteDiagnostic,
+) -> GenerationError {
+    let span = complete.first_span();
+    let mut record = GenerationError::simple(
+        span.as_ref()
+            .and_then(|span| span.file.url(db))
+            .unwrap_or_else(|| url.clone()),
+        span.map_or_else(|| parser::TextRange::empty(0.into()), |span| span.range),
+        db.format_ordered_diagnostics(std::slice::from_ref(&complete)),
+    );
+    record.details.authored = Some(complete);
+    record
+}
+
+fn recover_dependency_family_diagnostics(
+    db: &DriverDataBase,
+    unit_files: &[url::Url],
+    error: &mut GenerationError,
+) -> Vec<GenerationError> {
+    let has_unowned_family = |error: &GenerationError| {
+        error
+            .individual_errors()
+            .any(|failure| failure.details.unavailable_family_parameter.is_some())
+    };
+    if !has_unowned_family(error) {
+        return Vec::new();
+    }
+    let Some(root) = unit_files
+        .first()
+        .and_then(|url| db.workspace().get(db, url))
+        .and_then(|file| file.containing_ingot(db))
+        .map(|ingot| ingot.base(db))
+    else {
+        return Vec::new();
+    };
+
+    // The normal dependency pass checks these same authored implementation
+    // headers. Transfer only the family diagnostic that owns a failed request.
+    let mut recovered = Vec::new();
+    'dependencies: for plan in plan_ingots(db, std::slice::from_ref(root)) {
+        if &plan.root == root {
+            continue;
+        }
+        for url in plan.files {
+            let Some(file) = db.workspace().get(db, &url) else {
+                continue;
+            };
+            for &implementation in db.top_mod(file).all_impl_traits(db) {
+                if implementation.derive_provider(db).is_some() {
+                    continue;
+                }
+                for diagnostic in implementation.header_and_interface_diags(db).1 {
+                    let TyDiagCollection::Ty(
+                        diagnostic @ TyLowerDiag::FamilyNonPlainConstParam {
+                            trait_, param_idx, ..
+                        },
+                    ) = diagnostic
+                    else {
+                        continue;
+                    };
+                    let Some(parameter) = diagnostic.family_const_parameter(db) else {
+                        continue;
+                    };
+                    let Some(operation) =
+                        AuthoredOperation::family_formation(db, implementation, trait_, param_idx)
+                    else {
+                        continue;
+                    };
+                    let mut complete = diagnostic.to_complete(db);
+                    if attach_family_requests(db, error, &parameter, &mut complete) {
+                        recovered.push(
+                            recovered_diagnostic(db, &url, complete)
+                                .with_operation(Some(operation)),
+                        );
+                        if !has_unowned_family(error) {
+                            break 'dependencies;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    recovered
 }
 
 fn prepare_unit_in_stages(
