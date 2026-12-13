@@ -42,6 +42,7 @@ use crate::analysis::{
         trait_def::{
             AssocBinding, ImplementorId, ImplementorOrigin, TraitInstId,
             impls_for_ty_with_satisfied_constraints,
+            impls_for_ty_with_satisfied_constraints_reporting,
         },
         trait_lower::{
             TraitRefLowerError, complete_candidate_impl_assoc_ty, complete_impl_assoc_ty,
@@ -52,11 +53,12 @@ use crate::analysis::{
             GoalSatisfiability, PredicateListId, TraitSolveCx, constraint::collect_constraints,
             is_goal_satisfiable,
         },
-        ty_def::{InvalidCause, Kind, ShapeMode, TyBase, TyData, TyId},
+        ty_def::{ArgumentFailureOrigin, InvalidCause, Kind, ShapeMode, TyBase, TyData, TyId},
         ty_error::emit_invalid_ty_error,
         ty_lower::{
-            TyAlias, collect_generic_params, lower_generic_arg_list, lower_hir_ty_with_minter,
-            lower_type_alias, lower_type_alias_deferred, lower_type_position_path,
+            TyAlias, collect_generic_params, lower_generic_arg_list,
+            lower_generic_arg_list_reporting, lower_hir_ty_with_minter, lower_type_alias,
+            lower_type_alias_deferred, lower_type_position_path,
         },
         unify::UnificationTable,
     },
@@ -85,6 +87,9 @@ pub enum PathResErrorKind<'db> {
     /// A generic argument written on the path is invalid, and its error is
     /// already reported where it's written.
     InvalidGenericArg,
+
+    /// The family written in a trait argument must report its own failures.
+    InvalidFamilyArg,
 
     /// The name is found, but it's ambiguous.
     Ambiguous(ThinVec<NameRes<'db>>),
@@ -143,9 +148,14 @@ pub enum PathResErrorKind<'db> {
     /// trait path, the `nth` that `find_written_path` visits there, names
     /// no type where it is written: `Ok` with what it names instead, `Err`
     /// with why it does not resolve.
+    ///
+    /// With `into_families`, the walk also visits the types written in the
+    /// trait arguments and bindings of a family; without it, a family is left
+    /// to the check of the written type, which visits it once.
     TraitGenericArgType {
         arg_idx: usize,
         nth: usize,
+        into_families: bool,
         result: Box<PathResolutionResult<'db, PathRes<'db>>>,
     },
 
@@ -202,6 +212,7 @@ impl<'db> PathResError<'db> {
             PathResErrorKind::NotFound { .. } => "Not found".to_string(),
             PathResErrorKind::ParseError => "Parse error".to_string(),
             PathResErrorKind::InvalidGenericArg => "Invalid generic argument".to_string(),
+            PathResErrorKind::InvalidFamilyArg => "Invalid trait family argument".to_string(),
             PathResErrorKind::InvalidTraitArg { .. } => {
                 "Trait argument failed compile-time evaluation".to_string()
             }
@@ -315,7 +326,9 @@ impl<'db> PathResError<'db> {
         };
 
         let diag = match kind {
-            PathResErrorKind::ParseError | PathResErrorKind::InvalidGenericArg => return None,
+            PathResErrorKind::ParseError
+            | PathResErrorKind::InvalidGenericArg
+            | PathResErrorKind::InvalidFamilyArg => return None,
             PathResErrorKind::InvalidTraitArg {
                 arg,
                 applied_default,
@@ -513,6 +526,7 @@ impl<'db> PathResError<'db> {
             PathResErrorKind::TraitGenericArgType {
                 arg_idx,
                 nth,
+                into_families,
                 result,
             } => {
                 let arg = path_span
@@ -542,6 +556,7 @@ impl<'db> PathResError<'db> {
                     ty.to_opt()?,
                     position,
                     Some(ty_span),
+                    &mut WrittenPathWalk::new(into_families),
                     &mut |arg_path, _, span| {
                         visited += 1;
                         (visited > nth).then_some((arg_path, span))
@@ -893,6 +908,7 @@ pub(crate) fn resolve_path_with_minter<'db>(
         resolve_tail_as_value,
         true,
         false,
+        None,
         &mut |path, res: &mut PathRes<'db>, _| {
             lowering_cx.record_resolution(path, res);
         },
@@ -947,6 +963,7 @@ where
         resolve_tail_as_value,
         true,
         true,
+        None,
         &mut |path, res: &mut PathRes<'db>, assoc_trait_nameable| {
             observer(path, res, assoc_trait_nameable);
             lowering_cx.record_resolution(path, res);
@@ -1022,9 +1039,10 @@ fn resolve_trait_path_head<'db, F>(
     assumptions: PredicateListId<'db>,
     observer: &mut F,
     lowering_cx: &LoweringContext<'db>,
+    reports: Option<&WrittenPathReports<'db>>,
 ) -> PathResolutionResult<'db, TraitPathHead<'db>>
 where
-    F: FnMut(PathId<'db>, &PathRes<'db>),
+    F: FnMut(PathId<'db>, &PathRes<'db>, bool),
 {
     let is_trait = |kind| matches!(kind, NameResKind::Scope(ScopeId::Item(ItemKind::Trait(_))));
     let definition = resolve_type_path_definition(db, path, scope);
@@ -1052,8 +1070,8 @@ where
         ),
         _ => path,
     };
-    let mut obs = |p: PathId<'db>, res: &mut PathRes<'db>, _| {
-        observer(p, res);
+    let mut obs = |p: PathId<'db>, res: &mut PathRes<'db>, assoc_trait_nameable| {
+        observer(p, res, assoc_trait_nameable);
         lowering_cx.record_resolution(p, res);
     };
     let parent_res = path
@@ -1067,6 +1085,7 @@ where
                 false,
                 false,
                 true,
+                reports,
                 &mut obs,
                 lowering_cx,
             )
@@ -1078,13 +1097,109 @@ where
         lowering_cx,
         resolve_tail_as_value: false,
         is_tail: true,
+        reports,
     };
-    let mut head =
-        resolve_segment_inner::<TraitPathHead<'db>>(db, path, parent_res, cx, &mut false, None)?;
+    let mut assoc_trait_nameable = false;
+    let mut head = resolve_segment_inner::<TraitPathHead<'db>>(
+        db,
+        path,
+        parent_res,
+        cx,
+        &mut false,
+        Some(&mut assoc_trait_nameable),
+    )?;
     if let TraitPathHead::NonTrait(res) = &mut head {
-        obs(path, res, false);
+        obs(path, res, assoc_trait_nameable);
     }
     Ok(head)
+}
+
+/// Outcome of resolving a trait-family path's head before checking its final
+/// segment's generic arguments.
+pub(crate) enum FamilyTraitHead<'db> {
+    Trait(Trait<'db>),
+    NonTrait(PathRes<'db>),
+}
+
+/// Resolution of a trait-family path's head along with the first invisible
+/// segment encountered on the path, if any.
+pub(crate) struct FamilyTraitHeadResolution<'db> {
+    pub head: PathResolutionResult<'db, FamilyTraitHead<'db>>,
+    pub invisible: Option<(PathId<'db>, Option<DynLazySpan<'db>>)>,
+    pub applications: Vec<SegmentApplicationFault<'db>>,
+    pub blocked_member: bool,
+}
+
+#[derive(Default)]
+struct WrittenPathReports<'db> {
+    applications: std::cell::RefCell<Vec<SegmentApplicationFault<'db>>>,
+    blocked_member: std::cell::Cell<bool>,
+}
+
+pub(crate) struct SegmentApplicationFault<'db> {
+    pub segment: PathId<'db>,
+    pub argument: Option<usize>,
+    pub cause: InvalidCause<'db>,
+}
+
+impl<'db> WrittenPathReports<'db> {
+    fn application(
+        &self,
+        segment: PathId<'db>,
+        argument: Option<usize>,
+        cause: &InvalidCause<'db>,
+    ) {
+        self.applications
+            .borrow_mut()
+            .push(SegmentApplicationFault {
+                segment,
+                argument,
+                cause: cause.clone(),
+            });
+    }
+}
+
+/// Resolves a trait-family path up to its final segment through the shared
+/// [`resolve_trait_path_head`] helper and records the first invisible segment
+/// across ancestors and the final segment.
+pub(crate) fn resolve_family_trait_head<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) -> FamilyTraitHeadResolution<'db> {
+    let mut invisible = None;
+    let reports = WrittenPathReports::default();
+    let mut check_visibility = |p: PathId<'db>, reso: &PathRes<'db>, assoc_trait_nameable| {
+        if invisible.is_none() {
+            invisible = segment_visibility_error(db, p, reso, assoc_trait_nameable, scope);
+        }
+    };
+    let head = match resolve_trait_path_head(
+        db,
+        path,
+        scope,
+        assumptions,
+        &mut check_visibility,
+        lowering_cx,
+        Some(&reports),
+    ) {
+        Ok(TraitPathHead::Trait { trait_, path, .. }) => {
+            if invisible.is_none() && !is_scope_visible_from(db, trait_.scope(), scope) {
+                invisible = Some((path, trait_.scope().name_span(db)));
+            }
+            Ok(FamilyTraitHead::Trait(trait_))
+        }
+        Ok(TraitPathHead::NonTrait(res)) => Ok(FamilyTraitHead::NonTrait(res)),
+        Err(err) => Err(err),
+    };
+    FamilyTraitHeadResolution {
+        head,
+        invisible,
+        applications: reports.applications.into_inner(),
+        blocked_member: reports.blocked_member.get(),
+    }
 }
 
 /// Whether `path`, written where a trait is expected in `scope`, denotes a
@@ -1099,7 +1214,15 @@ pub(crate) fn resolve_valid_trait_path<'db>(
     assumptions: PredicateListId<'db>,
     lowering_cx: &LoweringContext<'db>,
 ) -> Option<Trait<'db>> {
-    match resolve_trait_path_head(db, path, scope, assumptions, &mut |_, _| {}, lowering_cx) {
+    match resolve_trait_path_head(
+        db,
+        path,
+        scope,
+        assumptions,
+        &mut |_, _, _| {},
+        lowering_cx,
+        None,
+    ) {
         Ok(TraitPathHead::Trait { trait_, .. }) => Some(trait_),
         _ => None,
     }
@@ -1127,7 +1250,15 @@ pub(crate) fn resolve_trait_path_with_observer_and_minter<'db, F>(
 where
     F: FnMut(PathId<'db>, &PathRes<'db>),
 {
-    match resolve_trait_path_head(db, path, scope, assumptions, observer, lowering_cx)? {
+    match resolve_trait_path_head(
+        db,
+        path,
+        scope,
+        assumptions,
+        &mut |path, res, _| observer(path, res),
+        lowering_cx,
+        None,
+    )? {
         TraitPathHead::Trait { nameres, path, .. } => {
             let res =
                 resolve_name_res_with_minter(db, &nameres, path, scope, assumptions, lowering_cx)?;
@@ -1176,6 +1307,7 @@ pub(crate) fn resolve_type_position_path_with_minter<'db>(
                 false,
                 false,
                 false,
+                None,
                 &mut observer,
                 lowering_cx,
             )
@@ -1192,6 +1324,7 @@ pub(crate) fn resolve_type_position_path_with_minter<'db>(
             true,
             lowering_cx,
             decided_by_value,
+            None,
             None,
         )
         .inspect(|res| lowering_cx.record_resolution(path, res))
@@ -1242,11 +1375,26 @@ pub(crate) fn resolve_type_position_path_with_minter<'db>(
 /// Visits the paths written in `ty`, which is written at `position`, each
 /// before the types written in it, until `visit` returns a value. Each is
 /// visited with its position and, when `span` is `ty`'s span, its own.
+struct WrittenPathWalk {
+    into_families: bool,
+    saw_family: bool,
+}
+
+impl WrittenPathWalk {
+    fn new(into_families: bool) -> Self {
+        Self {
+            into_families,
+            saw_family: false,
+        }
+    }
+}
+
 fn find_written_path<'db, R>(
     db: &'db dyn HirAnalysisDb,
     ty: TypeId<'db>,
     position: TypePosition,
     span: Option<LazyTySpan<'db>>,
+    walk: &mut WrittenPathWalk,
     visit: &mut impl FnMut(PathId<'db>, TypePosition, Option<LazyPathSpan<'db>>) -> Option<R>,
 ) -> Option<R> {
     match ty.data(db) {
@@ -1255,6 +1403,7 @@ fn find_written_path<'db, R>(
             inner.to_opt()?,
             TypePosition::Type,
             span.map(|span| span.into_ptr_type().pointee()),
+            walk,
             visit,
         ),
         TypeKind::Mode(_, inner) => find_written_path(
@@ -1262,6 +1411,7 @@ fn find_written_path<'db, R>(
             inner.to_opt()?,
             TypePosition::Type,
             span.map(|span| span.into_mode_type().inner()),
+            walk,
             visit,
         ),
         TypeKind::Array(elem, _) => find_written_path(
@@ -1269,6 +1419,7 @@ fn find_written_path<'db, R>(
             elem.to_opt()?,
             TypePosition::Type,
             span.map(|span| span.into_array_type().elem()),
+            walk,
             visit,
         ),
         TypeKind::Tuple(elems) => elems.data(db).iter().enumerate().find_map(|(idx, elem)| {
@@ -1277,6 +1428,7 @@ fn find_written_path<'db, R>(
                 elem.to_opt()?,
                 TypePosition::Type,
                 span.clone().map(|span| span.into_tuple_type().elem_ty(idx)),
+                walk,
                 visit,
             )
         }),
@@ -1286,55 +1438,96 @@ fn find_written_path<'db, R>(
             if let Some(found) = visit(path, position, path_span.clone()) {
                 return Some(found);
             }
-            successors(Some(path), |segment| segment.parent(db)).find_map(|segment| {
-                let segment_span = path_span
-                    .clone()
-                    .map(|span| span.segment(segment.segment_index(db)));
-                match segment.kind(db) {
-                    PathKind::QualifiedType { type_, .. } => find_written_path(
-                        db,
-                        type_,
-                        TypePosition::Type,
-                        segment_span.map(|span| span.qualified_type().ty()),
-                        visit,
-                    ),
-                    PathKind::Ident { generic_args, .. } => generic_args
-                        .data(db)
-                        .iter()
-                        .enumerate()
-                        .find_map(|(idx, arg)| match arg {
-                            GenericArg::Type(ty_arg) => find_written_path(
-                                db,
-                                ty_arg.ty.to_opt()?,
-                                TypePosition::GenericArg,
-                                segment_span
-                                    .clone()
-                                    .map(|span| span.generic_args().arg(idx).into_type_arg().ty()),
-                                visit,
-                            ),
-                            GenericArg::Const(_)
-                            | GenericArg::AssocType(_)
-                            | GenericArg::Mode(_)
-                            | GenericArg::Infer => None,
-                        }),
-                }
-            })
+            find_segment_written_path(db, path, path_span, walk, false, visit)
+        }
+        // The family head is a trait. Only its written descendants are types.
+        TypeKind::TraitFamily(reference) if walk.into_families => {
+            walk.saw_family = true;
+            let path = reference.to_opt()?.path(db).to_opt()?;
+            let path_span = span.map(|span| span.into_trait_family_type().trait_ref().path());
+            find_segment_written_path(db, path, path_span, walk, true, visit)
         }
         TypeKind::Never | TypeKind::TraitFamily(_) => None,
     }
+}
+
+fn find_segment_written_path<'db, R>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    span: Option<LazyPathSpan<'db>>,
+    walk: &mut WrittenPathWalk,
+    trait_path: bool,
+    visit: &mut impl FnMut(PathId<'db>, TypePosition, Option<LazyPathSpan<'db>>) -> Option<R>,
+) -> Option<R> {
+    successors(Some(path), |segment| segment.parent(db)).find_map(|segment| {
+        let segment_span = span
+            .clone()
+            .map(|span| span.segment(segment.segment_index(db)));
+        match segment.kind(db) {
+            PathKind::QualifiedType { type_, trait_ } => {
+                let qualifier = segment_span.map(|span| span.qualified_type());
+                find_written_path(
+                    db,
+                    type_,
+                    TypePosition::Type,
+                    qualifier.clone().map(|span| span.ty()),
+                    walk,
+                    visit,
+                )
+                .or_else(|| {
+                    if !trait_path {
+                        return None;
+                    }
+                    find_segment_written_path(
+                        db,
+                        trait_.path(db).to_opt()?,
+                        qualifier.map(|span| span.trait_qualifier().path()),
+                        walk,
+                        true,
+                        visit,
+                    )
+                })
+            }
+            PathKind::Ident { generic_args, .. } => generic_args
+                .data(db)
+                .iter()
+                .enumerate()
+                .find_map(|(idx, arg)| {
+                    let span = segment_span
+                        .clone()
+                        .map(|span| span.generic_args().arg(idx));
+                    let (ty, position, span) = match arg {
+                        GenericArg::Type(arg) => (
+                            arg.ty,
+                            TypePosition::GenericArg,
+                            span.map(|span| span.into_type_arg().ty()),
+                        ),
+                        GenericArg::AssocType(binding) if trait_path => (
+                            binding.ty,
+                            TypePosition::Type,
+                            span.map(|span| span.into_assoc_type_arg().ty()),
+                        ),
+                        _ => return None,
+                    };
+                    find_written_path(db, ty.to_opt()?, position, span, walk, visit)
+                }),
+        }
+    })
 }
 
 /// The first path written in `arg`, a type argument or associated type
 /// binding of a trait path, that names no type where it is written: the
 /// `nth` that `find_written_path` visits there, with what it names instead or
 /// why it does not resolve. An argument, unlike a binding, may name a
-/// constant, as a type's generic argument may.
+/// constant, as a type's generic argument may. With `into_families`, the walk
+/// goes into the trait arguments and bindings of a family.
 fn trait_arg_path_error<'db>(
     db: &'db dyn HirAnalysisDb,
     arg: &GenericArg<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     lowering_cx: &LoweringContext<'db>,
+    walk: &mut WrittenPathWalk,
 ) -> Option<(usize, PathResolutionResult<'db, PathRes<'db>>)> {
     let (ty, position) = match arg {
         GenericArg::Type(ty_arg) => (ty_arg.ty, TypePosition::GenericArg),
@@ -1347,6 +1540,7 @@ fn trait_arg_path_error<'db>(
         ty.to_opt()?,
         position,
         None,
+        walk,
         &mut |arg_path, position, _| {
             let nth = visited;
             visited += 1;
@@ -1376,7 +1570,8 @@ fn trait_arg_path_error<'db>(
 
 /// The diagnostic for the first path written in the `arg_idx`th generic
 /// argument of trait path `path` that names no type, as resolving the trait
-/// path reports it.
+/// path reports it. A family written in the argument is not entered: the check
+/// of the written type visits it, so each name is reported once.
 pub(crate) fn trait_arg_path_diag<'db>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,
@@ -1387,11 +1582,19 @@ pub(crate) fn trait_arg_path_diag<'db>(
     lowering_cx: &LoweringContext<'db>,
 ) -> Option<TyDiagCollection<'db>> {
     let arg = path.generic_args(db).data(db).get(arg_idx)?;
-    let (nth, result) = trait_arg_path_error(db, arg, scope, assumptions, lowering_cx)?;
+    let (nth, result) = trait_arg_path_error(
+        db,
+        arg,
+        scope,
+        assumptions,
+        lowering_cx,
+        &mut WrittenPathWalk::new(false),
+    )?;
     PathResError::new(
         PathResErrorKind::TraitGenericArgType {
             arg_idx,
             nth,
+            into_families: false,
             result: Box::new(result),
         },
         path,
@@ -1408,6 +1611,7 @@ fn resolve_path_impl<'db, F>(
     resolve_tail_as_value: bool,
     is_tail: bool,
     track_assoc_trait: bool,
+    reports: Option<&WrittenPathReports<'db>>,
     observer: &mut F,
     lowering_cx: &LoweringContext<'db>,
 ) -> PathResolutionResult<'db, PathRes<'db>>
@@ -1425,6 +1629,7 @@ where
                 resolve_tail_as_value,
                 false,
                 track_assoc_trait,
+                reports,
                 observer,
                 lowering_cx,
             )
@@ -1442,6 +1647,7 @@ where
         lowering_cx,
         &mut false,
         track_assoc_trait.then_some(&mut assoc_trait_nameable),
+        reports,
     )?;
     observer(path, &mut res, assoc_trait_nameable);
     Ok(res)
@@ -1454,6 +1660,7 @@ struct SegmentResolveCx<'a, 'db> {
     lowering_cx: &'a LoweringContext<'db>,
     resolve_tail_as_value: bool,
     is_tail: bool,
+    reports: Option<&'a WrittenPathReports<'db>>,
 }
 
 trait SegmentOutput<'db>: Sized {
@@ -1477,7 +1684,15 @@ impl<'db> SegmentOutput<'db> for PathRes<'db> {
         path: PathId<'db>,
         cx: SegmentResolveCx<'_, 'db>,
     ) -> PathResolutionResult<'db, Self> {
-        resolve_name_res_with_minter(db, &res, path, cx.scope, cx.assumptions, cx.lowering_cx)
+        resolve_name_res_reporting(
+            db,
+            &res,
+            path,
+            cx.scope,
+            cx.assumptions,
+            cx.lowering_cx,
+            cx.reports,
+        )
     }
 }
 
@@ -1521,6 +1736,7 @@ fn resolve_segment<'db>(
     lowering_cx: &LoweringContext<'db>,
     decided_by_value: &mut bool,
     assoc_trait_nameable: Option<&mut bool>,
+    reports: Option<&WrittenPathReports<'db>>,
 ) -> PathResolutionResult<'db, PathRes<'db>> {
     let cx = SegmentResolveCx {
         scope,
@@ -1528,8 +1744,24 @@ fn resolve_segment<'db>(
         lowering_cx,
         resolve_tail_as_value,
         is_tail,
+        reports,
     };
-    resolve_segment_inner::<PathRes<'db>>(db, path, parent_res, cx, decided_by_value, assoc_trait_nameable)
+    resolve_segment_inner::<PathRes<'db>>(
+        db,
+        path,
+        parent_res,
+        cx,
+        decided_by_value,
+        assoc_trait_nameable,
+    )
+}
+
+struct AssociatedTypeCandidate<'db> {
+    instance: TraitInstId<'db>,
+    applied: TyId<'db>,
+    normalized: TyId<'db>,
+    nameable: bool,
+    faults: Vec<SegmentApplicationFault<'db>>,
 }
 
 #[inline(never)]
@@ -1547,7 +1779,13 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         lowering_cx,
         resolve_tail_as_value,
         is_tail,
+        reports,
     } = cx;
+    let report_application = |index, cause: &InvalidCause<'db>| {
+        if let Some(reports) = reports {
+            reports.application(path, Some(index), cause);
+        }
+    };
     if let PathKind::QualifiedType { type_, trait_ } = path.kind(db) {
         if path.parent(db).is_some() {
             return Err(PathResError::new(
@@ -1649,7 +1887,7 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
                 if let Some(assoc_ty) = trait_inst.project_assoc_ty(db, ident) {
                     lowering_cx.record_projection(*trait_inst);
                     return Ok(Out::resolved(PathRes::Ty(
-                        match assoc_at_mode_arg(db, assoc_ty, path) {
+                        match assoc_at_mode_arg(db, assoc_ty, path, report_application) {
                             Some(res) => res?,
                             None => assoc_ty,
                         },
@@ -1802,7 +2040,7 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
             };
 
             if let Some(assoc_ty) = impl_self_assoc {
-                if let Some(res) = assoc_at_mode_arg(db, assoc_ty, path) {
+                if let Some(res) = assoc_at_mode_arg(db, assoc_ty, path, report_application) {
                     return Ok(Out::resolved(PathRes::Ty(res?)));
                 }
                 let seg_args = lower_generic_arg_list(
@@ -1812,7 +2050,12 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
                     assumptions,
                     lowering_cx,
                 );
-                let assoc_ty = TyId::foldl(db, assoc_ty, &seg_args);
+                let mut faults = Vec::new();
+                let assoc_ty = TyId::foldl_reporting(db, assoc_ty, &seg_args, |index, cause| {
+                    if reports.is_some() {
+                        faults.push((index, cause.clone()));
+                    }
+                });
                 if let TyData::Invalid(InvalidCause::TooManyGenericArgs { expected, given }) =
                     assoc_ty.data(db)
                 {
@@ -1824,10 +2067,14 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
                         path,
                     ));
                 }
+                for (index, cause) in &faults {
+                    report_application(*index, cause);
+                }
                 return Ok(Out::resolved(PathRes::Ty(assoc_ty)));
             }
 
             // Find raw associated types, then dedup by normalized result here.
+            let impl_lookup_blocked = std::cell::Cell::new(false);
             let assoc_tys = match find_associated_type_in_mode(
                 db,
                 scope,
@@ -1835,6 +2082,7 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
                 ident,
                 assumptions,
                 lowering_cx.const_bodies(),
+                || impl_lookup_blocked.set(true),
             ) {
                 Ok(assoc_tys) => assoc_tys,
                 Err(FindAssociatedTypeError::InfiniteBoundRecursion) => {
@@ -1848,6 +2096,9 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
             };
 
             if assoc_tys.is_empty() {
+                if let Some(reports) = reports {
+                    reports.blocked_member.set(impl_lookup_blocked.get());
+                }
                 return Err(PathResError::new(
                     PathResErrorKind::NotFound {
                         parent: parent_res,
@@ -1863,8 +2114,7 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
             let seg_args =
                 lower_generic_arg_list(db, path.generic_args(db), scope, assumptions, lowering_cx);
             let evidence = assoc_ty_candidate_evidence(db, ty, assumptions);
-            let mut dedup: IndexMap<TyId<'db>, (TraitInstId<'db>, TyId<'db>, TyId<'db>, bool)> =
-                IndexMap::new();
+            let mut dedup: IndexMap<TyId<'db>, AssociatedTypeCandidate<'db>> = IndexMap::new();
             for (inst, ty_candidate) in assoc_tys.iter().copied() {
                 // A concrete type's associated shape is its projection, as
                 // `<T as Tr>::Step`'s is, which its mode applies to; the
@@ -1878,10 +2128,20 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
                     }
                     _ => ty_candidate,
                 };
-                let applied = match assoc_at_mode_arg(db, ty_candidate, path) {
+                let mut faults = Vec::new();
+                let mut report = |index, cause: &InvalidCause<'db>| {
+                    if reports.is_some() {
+                        faults.push(SegmentApplicationFault {
+                            segment: path,
+                            argument: Some(index),
+                            cause: cause.clone(),
+                        });
+                    }
+                };
+                let applied = match assoc_at_mode_arg(db, ty_candidate, path, &mut report) {
                     Some(res) => res?,
                     None if seg_args.is_empty() => ty_candidate,
-                    None => TyId::foldl(db, ty_candidate, &seg_args),
+                    None => TyId::foldl_reporting(db, ty_candidate, &seg_args, &mut report),
                 };
                 if let TyData::Invalid(InvalidCause::TooManyGenericArgs { expected, given }) =
                     applied.data(db)
@@ -1911,41 +2171,52 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
                     None => applied,
                 };
                 let norm = normalize_ty(db, candidate_ty, scope, evidence);
+                let mut candidate = AssociatedTypeCandidate {
+                    instance: inst,
+                    applied,
+                    normalized: norm,
+                    nameable: false,
+                    faults,
+                };
                 if assoc_trait_nameable.is_some() {
-                    let needs_check = dedup.get(&norm).is_none_or(|existing| !existing.3);
+                    let needs_check = dedup.get(&norm).is_none_or(|existing| !existing.nameable);
                     if needs_check {
                         let nameable =
                             is_scope_nameable_by_plain_path(db, inst.def(db).scope(), scope);
                         match dedup.get_mut(&norm) {
                             Some(existing) if nameable => {
-                                existing.3 = true;
+                                existing.nameable = true;
                             }
                             Some(_) => {}
                             None => {
-                                dedup.insert(norm, (inst, applied, norm, nameable));
+                                candidate.nameable = nameable;
+                                dedup.insert(norm, candidate);
                             }
                         }
                     }
                 } else {
-                    dedup.entry(norm).or_insert((inst, applied, norm, false));
+                    dedup.entry(norm).or_insert(candidate);
                 }
             }
 
             match dedup.len() {
                 0 => unreachable!(),
                 1 => {
-                    let (_, (inst, original_ty, _, nameable)) = dedup.first().unwrap();
-                    lowering_cx.record_projection(*inst);
+                    let (_, candidate) = dedup.into_iter().next().unwrap();
+                    lowering_cx.record_projection(candidate.instance);
                     if let Some(assoc_trait_nameable) = assoc_trait_nameable {
-                        *assoc_trait_nameable = *nameable;
+                        *assoc_trait_nameable = candidate.nameable;
                     }
-                    return Ok(Out::resolved(PathRes::Ty(*original_ty)));
+                    if let Some(reports) = reports {
+                        reports.applications.borrow_mut().extend(candidate.faults);
+                    }
+                    return Ok(Out::resolved(PathRes::Ty(candidate.applied)));
                 }
                 _ => {
                     // Build candidate list from deduped set for diagnostics
                     let candidates = dedup
                         .into_iter()
-                        .map(|(_norm, (inst, _, candidate_ty, _))| (inst, candidate_ty))
+                        .map(|(_, candidate)| (candidate.instance, candidate.normalized))
                         .collect();
                     return Err(PathResError::new(
                         PathResErrorKind::AmbiguousAssociatedType {
@@ -2514,11 +2785,12 @@ fn assoc_at_mode_arg<'db>(
     db: &'db dyn HirAnalysisDb,
     assoc: TyId<'db>,
     path: PathId<'db>,
+    mut report: impl FnMut(usize, &InvalidCause<'db>),
 ) -> Option<Result<TyId<'db>, PathResError<'db>>> {
     let args = path.generic_args(db).data(db);
-    if !args.iter().any(|arg| matches!(arg, GenericArg::Mode(_))) {
-        return None;
-    }
+    let index = args
+        .iter()
+        .position(|arg| matches!(arg, GenericArg::Mode(_)))?;
     let is_shape = matches!(assoc.data(db), TyData::AssocTy(projection) if projection.is_shape(db));
     Some(match args.as_slice() {
         [GenericArg::Mode(TypeMode::Ref)] if is_shape => {
@@ -2534,7 +2806,11 @@ fn assoc_at_mode_arg<'db>(
             },
             path,
         )),
-        _ => Ok(TyId::invalid(db, InvalidCause::ModeArgNotShape)),
+        _ => {
+            let cause = InvalidCause::ModeArgNotShape;
+            report(index, &cause);
+            Ok(TyId::invalid(db, cause))
+        }
     })
 }
 
@@ -2545,6 +2821,7 @@ fn find_associated_type_in_mode<'db>(
     name: IdentId<'db>,
     assumptions: PredicateListId<'db>,
     const_bodies: ConstBodyLowering,
+    report_blocked: impl Fn(),
 ) -> Result<SmallVec<(TraitInstId<'db>, TyId<'db>), 4>, FindAssociatedTypeError> {
     let canonical_ty = ty.canonical();
     let original_ty = ty.original();
@@ -2642,9 +2919,13 @@ fn find_associated_type_in_mode<'db>(
         // traits on external types and external traits on local types are both visible.
         if !matches!(original_ty.data(db), TyData::TyParam(_)) {
             for ingot in search_ingots.into_iter().flatten() {
-                for impl_ in
-                    impls_for_ty_with_satisfied_constraints(db, ingot, canonical_ty, assumptions)
-                {
+                for impl_ in impls_for_ty_with_satisfied_constraints_reporting(
+                    db,
+                    ingot,
+                    canonical_ty,
+                    assumptions,
+                    &report_blocked,
+                ) {
                     let impl_ = match const_bodies {
                         ConstBodyLowering::Eager => {
                             let Some(impl_) = complete_impl_assoc_ty(db, impl_, name) else {
@@ -2774,21 +3055,56 @@ pub(crate) fn resolve_name_res_with_minter<'db>(
     assumptions: PredicateListId<'db>,
     lowering_cx: &LoweringContext<'db>,
 ) -> PathResolutionResult<'db, PathRes<'db>> {
+    resolve_name_res_reporting(db, nameres, path, scope, assumptions, lowering_cx, None)
+}
+
+fn resolve_name_res_reporting<'db>(
+    db: &'db dyn HirAnalysisDb,
+    nameres: &NameRes<'db>,
+    path: PathId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
+    reports: Option<&WrittenPathReports<'db>>,
+) -> PathResolutionResult<'db, PathRes<'db>> {
+    let report = |index, cause: &InvalidCause<'db>| {
+        if let Some(reports) = reports {
+            reports.application(path, index, cause);
+        }
+    };
+    let apply = |ty, args: &[TyId<'db>]| {
+        TyId::foldl_reporting(db, ty, args, |index, cause| report(Some(index), cause))
+    };
     // Lowered only by the resolutions that apply them: lowering arguments that
     // are then rejected or ignored repeats the whole nested lowering whenever a
     // caller resolves the path again in another namespace.
-    let args =
-        || lower_generic_arg_list(db, path.generic_args(db), scope, assumptions, lowering_cx);
+    let args = || {
+        lower_generic_arg_list_reporting(
+            db,
+            path.generic_args(db),
+            scope,
+            assumptions,
+            lowering_cx,
+            |index, cause| report(Some(index), cause),
+        )
+    };
     let res = match nameres.kind {
         NameResKind::Prim(prim) => {
             let ty = TyId::from_hir_prim_ty(db, prim);
-            PathRes::Ty(TyId::foldl(db, ty, &args()))
+            PathRes::Ty(apply(ty, &args()))
         }
         NameResKind::Scope(scope_id) => match scope_id {
             ScopeId::Item(item) => match item {
                 ItemKind::Struct(_) | ItemKind::Enum(_) => {
                     let adt_ref = AdtRef::try_from_item(item).unwrap();
-                    PathRes::Ty(ty_from_adtref(db, path, adt_ref, &args(), lowering_cx)?)
+                    PathRes::Ty(ty_from_adtref(
+                        db,
+                        path,
+                        adt_ref,
+                        &args(),
+                        lowering_cx,
+                        report,
+                    )?)
                 }
                 ItemKind::Contract(contract) => {
                     // Contracts have no generic parameters
@@ -2832,24 +3148,25 @@ pub(crate) fn resolve_name_res_with_minter<'db>(
                             path,
                         ));
                     }
-                    let (ty, args) = alias.instantiate(db, &args(), lowering_cx, |_| None);
+                    let (ty, args) =
+                        alias.instantiate_reporting(db, &args(), lowering_cx, |_| None, report);
                     PathRes::TyAlias(alias.clone(), ty, args)
                 }
 
                 ItemKind::Impl(impl_) => {
                     let base = impl_.ty(db);
-                    PathRes::Ty(TyId::foldl(db, base, &args()))
+                    PathRes::Ty(apply(base, &args()))
                 }
                 ItemKind::ImplTrait(impl_) => {
                     let base = impl_.ty(db);
-                    PathRes::Ty(TyId::foldl(db, base, &args()))
+                    PathRes::Ty(apply(base, &args()))
                 }
 
                 ItemKind::Trait(t) => {
                     if path.is_self_ty(db) {
                         let params = collect_generic_params(db, t.into());
                         let ty = params.trait_self(db).unwrap();
-                        let ty = TyId::foldl(db, ty, &args());
+                        let ty = apply(ty, &args());
                         PathRes::Ty(ty)
                     } else {
                         // Pre-validate the paths written in the type arguments and associated
@@ -2858,20 +3175,36 @@ pub(crate) fn resolve_name_res_with_minter<'db>(
                         // precise spans in the name-resolution phase. A path that does not
                         // resolve yet, such as `Q::T` in `Option<Q::T>` before `Q: Ty` is
                         // collected, fails the trait path, so its bound waits for the others.
+                        let mut family_args = SmallVec::<usize, 2>::new();
+                        let mut explicit_index = 0;
                         for (arg_idx, arg) in path.generic_args(db).data(db).iter().enumerate() {
-                            if let Some((nth, result)) =
-                                trait_arg_path_error(db, arg, scope, assumptions, lowering_cx)
-                            {
+                            let mut walk = WrittenPathWalk::new(true);
+                            if let Some((nth, result)) = trait_arg_path_error(
+                                db,
+                                arg,
+                                scope,
+                                assumptions,
+                                lowering_cx,
+                                &mut walk,
+                            ) {
                                 return Err(PathResError::new(
                                     PathResErrorKind::TraitGenericArgType {
                                         arg_idx,
                                         nth,
+                                        into_families: true,
                                         result: Box::new(result),
                                     },
                                     path,
                                 ));
                             }
+                            if matches!(arg, GenericArg::Type(_) | GenericArg::Const(_)) {
+                                if walk.saw_family {
+                                    family_args.push(explicit_index);
+                                }
+                                explicit_index += 1;
+                            }
                         }
+                        let mut family_arg_failed = false;
                         let lowered = lower_trait_ref_impl_with_minter(
                             db,
                             path,
@@ -2879,9 +3212,16 @@ pub(crate) fn resolve_name_res_with_minter<'db>(
                             assumptions,
                             t,
                             lowering_cx,
+                            |index| family_arg_failed = family_args.contains(&index),
                         );
                         match lowered {
                             Ok(t) => PathRes::Trait(t),
+                            Err(_) if family_arg_failed => {
+                                return Err(PathResError::new(
+                                    PathResErrorKind::InvalidFamilyArg,
+                                    path,
+                                ));
+                            }
                             Err(err) => return Err(PathResError::new(err.into(), path)),
                         }
                     }
@@ -2895,7 +3235,7 @@ pub(crate) fn resolve_name_res_with_minter<'db>(
                 let ty = param_set
                     .param_by_original_idx(db, idx as usize)
                     .unwrap_or_else(|| TyId::invalid(db, InvalidCause::Other));
-                let ty = TyId::foldl(db, ty, &args());
+                let ty = apply(ty, &args());
                 PathRes::Ty(ty)
             }
 
@@ -2928,7 +3268,7 @@ pub(crate) fn resolve_name_res_with_minter<'db>(
             ScopeId::Variant(var) => {
                 reject_generic_args(db, path)?;
                 PathRes::EnumVariant(ResolvedVariant {
-                    ty: ty_from_adtref(db, path, var.enum_.into(), &[], lowering_cx)?,
+                    ty: ty_from_adtref(db, path, var.enum_.into(), &[], lowering_cx, report)?,
                     variant: var,
                     path,
                 })
@@ -2950,6 +3290,7 @@ fn ty_from_adtref<'db>(
     adt_ref: AdtRef<'db>,
     args: &[TyId<'db>],
     lowering_cx: &LoweringContext<'db>,
+    mut report: impl FnMut(Option<usize>, &InvalidCause<'db>),
 ) -> PathResolutionResult<'db, TyId<'db>> {
     let adt = adt_ref.as_adt(db);
     let ty = TyId::adt(db, adt);
@@ -2960,8 +3301,17 @@ fn ty_from_adtref<'db>(
         DefaultApplication::StructuralMetadata(lowering_cx),
     );
     let applied = match completed_args {
-        Ok(args) => TyId::foldl(db, ty, &args),
-        Err(error) => TyId::invalid(db, error.into_application_cause()),
+        Ok(completed) => TyId::foldl_reporting(db, ty, &completed, |index, cause| {
+            report((index < args.len()).then_some(index), cause);
+        }),
+        Err(error) => {
+            if error.origin == ArgumentFailureOrigin::Application
+                && !matches!(error.cause, InvalidCause::TooManyGenericArgs { .. })
+            {
+                report((!error.from_default).then_some(error.index), &error.cause);
+            }
+            TyId::invalid(db, error.into_application_cause())
+        }
     };
     if let TyData::Invalid(InvalidCause::TooManyGenericArgs { expected, given }) = applied.data(db)
     {
