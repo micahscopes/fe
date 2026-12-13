@@ -4566,16 +4566,32 @@ fn normalize_impl_self_ty<'db>(
 }
 
 impl<'db> ImplTrait<'db> {
-    /// Semantic self type of this impl-trait block.
-    pub fn ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
+    /// Whether this implementation is a derive request whose Stage-1 interface
+    /// equations have not yet been computed in its module's current stage.
+    pub(crate) fn is_interface_pending(self, db: &'db dyn HirAnalysisDb) -> bool {
+        crate::core::meta::is_interface_pending(db, self)
+    }
+
+    /// Whether this implementation is a derive request whose Stage-2 member
+    /// bodies (`fn` and `const`) have not yet been generated in its module's
+    /// current stage.
+    pub(crate) fn members_unknown(self, db: &'db dyn HirAnalysisDb) -> bool {
+        crate::core::meta::is_body_pending(db, self)
+    }
+
+    /// Semantic self type as the header writes it, before normalization.
+    pub(crate) fn declared_ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
         let assumptions = constraints_for(db, self.into());
         self.type_ref(db).to_opt().map_or_else(
             || TyId::invalid(db, InvalidCause::ParseError),
-            |hir_ty| {
-                let ty = lower_hir_ty(db, hir_ty, self.scope(), assumptions);
-                normalize_impl_self_ty(db, ty, self.scope(), assumptions)
-            },
+            |hir_ty| lower_hir_ty(db, hir_ty, self.scope(), assumptions),
         )
+    }
+
+    /// Semantic self type of this impl-trait block.
+    pub fn ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
+        let assumptions = constraints_for(db, self.into());
+        normalize_impl_self_ty(db, self.declared_ty(db), self.scope(), assumptions)
     }
 
     /// The errors in the implementor type where it is written (see
@@ -4656,7 +4672,7 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-        self.trait_inst_result_in_mode(db, false)
+        self.trait_inst_result_in_mode(db, self.trait_ref(db), false)
     }
 
     /// Candidate signatures retain anonymous const bodies without checking
@@ -4666,12 +4682,20 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-        self.trait_inst_result_in_mode(db, true)
+        self.trait_inst_result_in_mode(db, self.trait_ref(db), true)
+    }
+
+    pub(crate) fn candidate_derive_trait_inst(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
+        self.trait_inst_result_in_mode(db, self.modifiers(db).derive_trait_ref.into(), true)
     }
 
     fn trait_inst_result_in_mode(
         self,
         db: &'db dyn HirAnalysisDb,
+        trait_ref: Partial<TraitRefId<'db>>,
         defer_const_bodies: bool,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
         let assumptions = if defer_const_bodies {
@@ -4700,7 +4724,7 @@ impl<'db> ImplTrait<'db> {
         }
 
         // No trait-ref in source: nothing to report here.
-        let Some(trait_ref) = self.trait_ref(db).to_opt() else {
+        let Some(trait_ref) = trait_ref.to_opt() else {
             return Err(TraitRefLowerError::Ignored);
         };
 
@@ -4954,6 +4978,11 @@ impl<'db> ImplTrait<'db> {
         trait_inst: TraitInstId<'db>,
         defer_const_bodies: bool,
     ) -> IndexMap<IdentId<'db>, TyId<'db>> {
+        // A pending Stage-1 derive header has not produced its interface yet;
+        // never materialize trait defaults in place of pending equations.
+        if self.is_interface_pending(db) {
+            return IndexMap::new();
+        }
         let trait_def = trait_inst.def(db);
         let sanitize = |name, ty| match assoc_ty_mismatch_expected_kind(db, trait_def, name, ty) {
             Some(expected) => TyId::invalid(

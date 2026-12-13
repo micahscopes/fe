@@ -18,8 +18,8 @@ use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{
         ExpectedPathKind, FamilyTraitHead, FamilyTraitHeadResolution, NameResKind, PathRes,
-        PathResError, PathResErrorKind, diagnostics::PathResDiag, resolve_family_trait_head,
-        resolve_path_with_minter, resolve_path_with_observer_and_minter,
+        PathResError, PathResErrorKind, SegmentVisibility, Viewer, diagnostics::PathResDiag,
+        resolve_family_trait_head, resolve_path_with_minter, resolve_path_with_observer_and_minter,
         resolve_trait_path_definition, resolve_trait_path_with_observer_and_minter,
         resolve_type_path_definition, segment_visibility_error, trait_arg_path_diag,
     },
@@ -27,6 +27,7 @@ use crate::analysis::{
 };
 
 use super::{
+    adt_def::AdtDef,
     const_ty::{ConstBodyLowering, ConstTyData, LoweringContext, ty_is_fully_ground},
     diagnostics::{ImplDiag, RevealedBy, TyDiagCollection, TyLowerDiag},
     family_fault::{
@@ -40,11 +41,27 @@ use super::{
     },
     trait_lower::TraitArgError,
     trait_resolution::PredicateListId,
-    ty_def::{InvalidCause, Kind, ShapeMode, TyData, TyId},
+    ty_def::{InvalidCause, Kind, ShapeMode, TyBase, TyData, TyId},
     ty_lower::{lower_hir_ty_in_mode, lower_kind_in_bounds, lower_opt_const_body, lower_type_arg},
 };
 use crate::core::semantic::mut_grant;
 use crate::visitor::prelude::LazyTraitRefSpan;
+
+/// The first record or enum in `ty`, outermost first, that `viewer` cannot see.
+fn first_invisible_adt<'db>(
+    db: &'db dyn HirAnalysisDb,
+    viewer: Viewer<'db>,
+    ty: TyId<'db>,
+) -> Option<AdtDef<'db>> {
+    let (base, args) = ty.decompose_ty_app(db);
+    if let TyData::TyBase(TyBase::Adt(adt)) = base.data(db)
+        && !viewer.sees(db, adt.scope(db))
+    {
+        return Some(*adt);
+    }
+    args.iter()
+        .find_map(|arg| first_invisible_adt(db, viewer, *arg))
+}
 
 /// The generic arguments written on `path`'s last segment, with their spans.
 pub(crate) fn path_generic_args<'db>(
@@ -80,7 +97,7 @@ pub(crate) fn trait_ref_arg_diags<'db>(
             db,
             path,
             span.path(),
-            scope,
+            Viewer::written_in(db, scope),
             assumptions,
             &LoweringContext::new(),
         ));
@@ -162,9 +179,15 @@ fn trait_path_visibility_diag<'db>(
         path,
         scope,
         assumptions,
-        &mut |p: PathId<'db>, reso: &PathRes<'db>| {
-            if invisible.is_none() && !reso.is_visible_from(db, scope) {
-                invisible = Some((p, reso.name_span(db)));
+        &mut |p: PathId<'db>, reso: &PathRes<'db>, visibility| {
+            if invisible.is_none() {
+                invisible = segment_visibility_error(
+                    db,
+                    p,
+                    reso,
+                    visibility,
+                    Viewer::written_in(db, scope),
+                );
             }
         },
         &LoweringContext::new(),
@@ -181,10 +204,11 @@ pub(crate) fn path_arg_diags<'db>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,
     path_span: LazyPathSpan<'db>,
-    scope: ScopeId<'db>,
+    viewer: Viewer<'db>,
     assumptions: PredicateListId<'db>,
     lowering_cx: &LoweringContext<'db>,
 ) -> Vec<TyDiagCollection<'db>> {
+    let scope = viewer.scope();
     // A bound fixes each associated item, at each mode, once.
     let duplicates = duplicate_assoc_binding_diags(db, path, path_span.clone());
     path_generic_args(db, path, path_span.clone())
@@ -211,6 +235,7 @@ pub(crate) fn path_arg_diags<'db>(
                         effect_key: None,
                         needs_unresolved_effect: false,
                         walking_untyped_const: false,
+                        viewer,
                     };
                     checker.visit_generic_arg(&mut VisitorCtxt::new(db, scope, span), arg);
                     checker.diags
@@ -269,9 +294,9 @@ pub(crate) fn path_arg_diags<'db>(
                         }
                         (false, None) => {
                             let span = span.ty();
-                            let diags = check_written_ty_with_cx(
+                            let diags = check_written_ty_with_cx_by(
                                 db,
-                                scope,
+                                viewer,
                                 ty,
                                 span.clone(),
                                 assumptions,
@@ -329,11 +354,11 @@ pub(crate) fn written_path_diags<'db>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,
     path_span: LazyPathSpan<'db>,
-    scope: ScopeId<'db>,
+    viewer: Viewer<'db>,
     assumptions: PredicateListId<'db>,
     mode: WrittenPath,
 ) -> Vec<TyDiagCollection<'db>> {
-    check_written_path(db, path, path_span, scope, assumptions, mode).0
+    check_written_path(db, path, path_span, viewer, assumptions, mode).0
 }
 
 /// The written path diagnostics and whether an unresolved effect key still
@@ -342,10 +367,11 @@ pub(crate) fn check_written_path<'db>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,
     path_span: LazyPathSpan<'db>,
-    scope: ScopeId<'db>,
+    viewer: Viewer<'db>,
     assumptions: PredicateListId<'db>,
     mode: WrittenPath,
 ) -> (Vec<TyDiagCollection<'db>>, bool) {
+    let scope = viewer.scope();
     let lowering_cx = LoweringContext::new();
     let mut checker = WrittenTyChecker {
         db,
@@ -358,6 +384,7 @@ pub(crate) fn check_written_path<'db>(
         },
         needs_unresolved_effect: false,
         walking_untyped_const: false,
+        viewer,
     };
     match mode {
         WrittenPath::Arguments { call } => {
@@ -375,7 +402,7 @@ pub(crate) fn generic_arg_list_diags<'db>(
     db: &'db dyn HirAnalysisDb,
     args: GenericArgListId<'db>,
     span: LazyGenericArgListSpan<'db>,
-    scope: ScopeId<'db>,
+    viewer: Viewer<'db>,
     assumptions: PredicateListId<'db>,
 ) -> Vec<TyDiagCollection<'db>> {
     let lowering_cx = LoweringContext::new();
@@ -387,10 +414,14 @@ pub(crate) fn generic_arg_list_diags<'db>(
         effect_key: None,
         needs_unresolved_effect: false,
         walking_untyped_const: false,
+        viewer,
     };
     for (idx, arg) in args.data(db).iter().enumerate() {
         if !matches!(arg, GenericArg::Infer) {
-            checker.visit_generic_arg(&mut VisitorCtxt::new(db, scope, span.clone().arg(idx)), arg);
+            checker.visit_generic_arg(
+                &mut VisitorCtxt::new(db, viewer.scope(), span.clone().arg(idx)),
+                arg,
+            );
         }
     }
     checker.diags
@@ -479,6 +510,41 @@ pub(crate) fn check_written_ty_with_cx<'db>(
     assumptions: PredicateListId<'db>,
     lowering_cx: &LoweringContext<'db>,
 ) -> Vec<TyDiagCollection<'db>> {
+    check_written_ty_with_cx_by(
+        db,
+        Viewer::written_in(db, scope),
+        hir_ty,
+        span,
+        assumptions,
+        lowering_cx,
+    )
+}
+
+pub(crate) fn check_written_ty_by<'db>(
+    db: &'db dyn HirAnalysisDb,
+    viewer: Viewer<'db>,
+    hir_ty: TypeId<'db>,
+    span: LazyTySpan<'db>,
+    assumptions: PredicateListId<'db>,
+) -> Vec<TyDiagCollection<'db>> {
+    check_written_ty_with_cx_by(
+        db,
+        viewer,
+        hir_ty,
+        span,
+        assumptions,
+        &LoweringContext::for_const_bodies(ConstBodyLowering::Eager),
+    )
+}
+
+pub(crate) fn check_written_ty_with_cx_by<'db>(
+    db: &'db dyn HirAnalysisDb,
+    viewer: Viewer<'db>,
+    hir_ty: TypeId<'db>,
+    span: LazyTySpan<'db>,
+    assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) -> Vec<TyDiagCollection<'db>> {
     let mut checker = WrittenTyChecker {
         db,
         assumptions,
@@ -487,8 +553,9 @@ pub(crate) fn check_written_ty_with_cx<'db>(
         effect_key: None,
         needs_unresolved_effect: false,
         walking_untyped_const: false,
+        viewer,
     };
-    checker.visit_ty(&mut VisitorCtxt::new(db, scope, span), hir_ty);
+    checker.visit_ty(&mut VisitorCtxt::new(db, viewer.scope(), span), hir_ty);
     checker.diags
 }
 
@@ -500,9 +567,13 @@ struct WrittenTyChecker<'a, 'db> {
     effect_key: Option<WrittenPath>,
     needs_unresolved_effect: bool,
     walking_untyped_const: bool,
+    viewer: Viewer<'db>,
 }
 
 impl<'db> WrittenTyChecker<'_, 'db> {
+    fn viewer_at(&self, scope: ScopeId<'db>) -> Viewer<'db> {
+        self.viewer.moved_to(scope)
+    }
     fn visit_written_type(
         &mut self,
         ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>,
@@ -624,7 +695,7 @@ impl<'db> WrittenTyChecker<'_, 'db> {
                 db,
                 path,
                 path_span,
-                scope,
+                self.viewer_at(scope),
                 self.assumptions,
                 self.lowering_cx,
             ));
@@ -1093,14 +1164,15 @@ impl<'db> WrittenTyChecker<'_, 'db> {
         let key_mode = self.effect_key.take();
         let effect_key = key_mode.is_some();
         let unresolved_key = matches!(key_mode, Some(WrittenPath::UnresolvedEffectKey));
+        let (db, viewer) = (self.db, self.viewer_at(scope));
         let mut invisible = None;
-        let mut check_visibility =
-            |path: PathId<'db>, reso: &mut PathRes<'db>, assoc_trait_nameable| {
-                if invisible.is_none() {
-                    invisible =
-                        segment_visibility_error(self.db, path, reso, assoc_trait_nameable, scope);
-                }
-            };
+        let mut check_visibility = |path: PathId<'db>,
+                                    reso: &mut PathRes<'db>,
+                                    assoc_trait_nameable| {
+            if invisible.is_none() {
+                invisible = segment_visibility_error(db, path, reso, assoc_trait_nameable, viewer);
+            }
+        };
 
         let resolved = resolve_path_with_observer_and_minter(
             self.db,
@@ -1319,6 +1391,7 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
                     // "expected type" errors for const-like paths in generic-arg
                     // position.
                     let scope = ctxt.scope();
+                    let (db, viewer) = (self.db, self.viewer_at(scope));
                     let mut invisible = None;
                     let mut check_visibility =
                         |path: PathId<'db>, reso: &mut PathRes<'db>, assoc_trait_nameable| {
@@ -1326,11 +1399,11 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
                                 return;
                             }
                             invisible = segment_visibility_error(
-                                self.db,
+                                db,
                                 path,
                                 reso,
                                 assoc_trait_nameable,
-                                scope,
+                                viewer,
                             );
                         };
 
@@ -1413,14 +1486,15 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
 
         // Visibility check for trait paths mirrors visit_path but expects a Trait.
         let mut invisible = None;
+        let viewer = self.viewer_at(scope);
         let mut check_visibility =
-            |p: PathId<'db>, reso: &crate::analysis::name_resolution::PathRes<'db>| {
+            |p: PathId<'db>,
+             reso: &crate::analysis::name_resolution::PathRes<'db>,
+             visibility: SegmentVisibility| {
                 if invisible.is_some() {
                     return;
                 }
-                if !reso.is_visible_from(self.db, scope) {
-                    invisible = Some((p, reso.name_span(self.db)));
-                }
+                invisible = segment_visibility_error(self.db, p, reso, visibility, viewer);
             };
 
         // TODO(diags): In the future, refine this to walk only generic args
@@ -1458,7 +1532,7 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
                         self.db,
                         path,
                         span.clone().path(),
-                        scope,
+                        self.viewer_at(scope),
                         self.assumptions,
                         self.lowering_cx,
                     ));
@@ -1813,6 +1887,26 @@ pub(crate) fn diag_from_invalid_cause<'db>(
             TyLowerDiag::ConstEvalBodyCheck(diagnostic).into()
         }
 
+        InvalidCause::ConstEvalPendingProvider {
+            body,
+            expr,
+            request,
+        } => TyLowerDiag::ConstEvalPendingProvider {
+            span: expr.span(body).into(),
+            request,
+        }
+        .into(),
+
+        InvalidCause::ConstEvalDeclaredOnly {
+            body,
+            expr,
+            request,
+        } => TyLowerDiag::ConstEvalDeclaredOnly {
+            span: expr.span(body).into(),
+            request,
+        }
+        .into(),
+
         InvalidCause::TypeLoweringCycle => TyLowerDiag::TypeLoweringCycle(span).into(),
 
         InvalidCause::TypeNormalizationLimit => TyLowerDiag::TypeNormalizationLimit(span).into(),
@@ -1826,6 +1920,9 @@ pub(crate) fn diag_from_invalid_cause<'db>(
             fault.diag(|_| span.clone())
         }
 
+        InvalidCause::FieldSpliceOutsideHeader => {
+            TyLowerDiag::FieldSpliceOutsideHeader(span).into()
+        }
         InvalidCause::NotAType(_) => return None,
 
         // Reported where the impl defines it.

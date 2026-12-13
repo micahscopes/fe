@@ -155,7 +155,7 @@ use crate::analysis::ty::{
 use crate::analysis::{
     HirAnalysisDb, Spanned,
     name_resolution::{
-        PathRes, PathResError, PathResErrorKind, diagnostics::PathResDiag,
+        PathRes, PathResError, PathResErrorKind, SegmentVisibility, diagnostics::PathResDiag,
         method_selection::MethodSelectionError, resolve_path_with_observer_and_minter,
         segment_visibility_error,
     },
@@ -927,7 +927,7 @@ pub(crate) fn invalid_effect_key_diags<'db>(
             db,
             *path,
             span.into_path_type().path(),
-            scope,
+            Viewer::written_in(db, scope),
             assumptions,
             WrittenPath::UnresolvedEffectKey,
         ),
@@ -968,7 +968,7 @@ pub(crate) fn effect_key_wf_diag<'db>(
                 db,
                 *path,
                 span.clone().into_path_type().path(),
-                scope,
+                Viewer::written_in(db, scope),
                 assumptions,
                 WrittenPath::EffectKey,
             ),
@@ -5143,7 +5143,7 @@ impl<'db> TyChecker<'db> {
             None => local_cx,
         };
         let mut observe_segment =
-            |path: PathId<'db>, reso: &mut PathRes<'db>, quoted_visibility: Option<bool>| {
+            |path: PathId<'db>, reso: &mut PathRes<'db>, visibility: SegmentVisibility| {
                 // An alias named without all its arguments infers the rest, as a
                 // generic type named without its arguments does.
                 if let PathRes::TyAlias(alias, ty, args) = reso
@@ -5169,11 +5169,7 @@ impl<'db> TyChecker<'db> {
                 if invisible.is_some() {
                     return;
                 }
-                if !quoted_visibility
-                    .unwrap_or_else(|| reso.is_segment_visible_to(db, path, viewer))
-                {
-                    invisible = Some((path, reso.name_span(db)));
-                }
+                invisible = segment_visibility_error(db, path, reso, visibility, viewer);
             };
 
         let res = resolve_path_with_observer_and_minter(

@@ -2264,7 +2264,7 @@ impl<'db> TyChecker<'db> {
                             self.db,
                             key_path,
                             params.clone().param(idx).path(),
-                            self.env.scope(),
+                            self.viewer(MemberSite::Expr(expr)),
                             self.env.assumptions(),
                             WrittenPath::EffectKey,
                         );

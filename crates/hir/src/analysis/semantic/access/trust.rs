@@ -13,6 +13,19 @@
 //! whether or not a method of it is called (see `relied_unsafe_impls`). An
 //! untrusted ingot's safe API stays usable without trust.
 //!
+//! Unsafe code is accepted only if every ingot that contributed to it is
+//! trusted. Code belongs to the ingot that wrote its syntax. Generated code is
+//! written by the package of the quotation that holds its text, although
+//! preparation publishes it into the package that asked for it, so the package
+//! that asked is not a contributor. A fragment that a quotation splices keeps
+//! its writer, and each quotation around it placed the fragment into the code
+//! that runs, so the writer and every placer must be trusted for an `unsafe`
+//! block in it. The same holds for each operation that needs an unsafe
+//! context, such as a dereference: the packages of the operation's own text
+//! must be trusted, whoever wrote the block that allows it. An `unsafe impl`
+//! asserts all of its members, whoever wrote them, so the ingot that wrote the
+//! `unsafe impl` is the one that must be trusted for them.
+//!
 //! This is build policy, not typing: whether a caller builds depends on what
 //! the dependency's bodies contain, but nothing it means does.
 use std::collections::HashSet;
@@ -27,6 +40,8 @@ use common::{
 use rustc_hash::FxHashSet;
 use salsa::SalsaValue;
 use url::Url;
+
+use super::EntryKind;
 
 use crate::{
     analysis::{
@@ -52,10 +67,11 @@ use crate::{
             trait_resolution::{TraitSolveCx, constraint::collect_constraints},
             ty_check::{
                 BodyOwner, TypedBody, body_requirement_evidence, declared_requirement_evidence,
-                written_type_consts, written_type_trust_goals,
+                infer_body, written_type_consts, written_type_trust_goals,
             },
             ty_def::{TyData, TyFlags, TyId},
             ty_lower::CompleteSubst,
+            unsafe_check::UnsafeOpSite,
             visitor::{TyVisitable, TyVisitor, collect_flags, walk_ty},
         },
     },
@@ -112,6 +128,7 @@ impl<'db> UnsafeTrust<'db> {
             .map(|reliance| UntrustedUnsafeUse {
                 root: self.root,
                 call: requesting.clone(),
+                entry: None,
                 user: reliance.user,
                 site: reliance.site,
                 author: reliance.author,
@@ -119,15 +136,34 @@ impl<'db> UnsafeTrust<'db> {
             .collect()
     }
 
+    pub(super) fn root(&self) -> Ingot<'db> {
+        self.root
+    }
+
     fn allows(&self, db: &dyn HirAnalysisDb, ingot: Ingot<'_>) -> bool {
-        // A package is not `core` or `std` because its manifest says so: the
-        // embedded libraries and the checked root's trusted dependencies are
-        // determined by URL scheme and the dependency graph.
-        let url = ingot.base(db);
-        ingot.kind(db) == IngotKind::StandAlone
-            || is_embedded_builtin(url)
-            || self.trusted.contains(url)
-            || !db.dependency_graph().contains_url(db, url)
+        ingot_allowed_with_trusted(db, ingot, &self.trusted)
+    }
+
+    /// Whether every ingot that contributed to `owner` is trusted: the one
+    /// that wrote its body, and the ones that wrote or placed its unsafe code
+    /// (see `owner_site`). A body with an untrusted contributor is not the
+    /// trusted code's own: a call into it is judged, at the call.
+    pub(super) fn trusts_authors_of(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        owner: BodyOwner<'db>,
+    ) -> bool {
+        self.allows(db, author_ingot(db, owner)) && self.owner_site(db, owner).is_none()
+    }
+
+    /// The first obligation of `owner`'s own body whose contributor chain has
+    /// an untrusted ingot.
+    fn owner_site(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        owner: BodyOwner<'db>,
+    ) -> Option<(TrustSite<'db>, Ingot<'db>)> {
+        owner_site_with_trusted(db, owner, &self.trusted)
     }
 
     /// The `unsafe impl`s of untrusted ingots that `instance` relies on: the
@@ -149,20 +185,15 @@ impl<'db> UnsafeTrust<'db> {
     }
 
     /// The unsafe code `instance` runs, or relies on, when an untrusted ingot
-    /// wrote it, each with that ingot: the unsafe code of its owner, then each
-    /// `unsafe impl` it relies on. A method of an `unsafe impl` is reported as
-    /// that, so a call gets one error for each ingot.
+    /// contributed to it, each with that ingot: its owner's obligations, then
+    /// each `unsafe impl` it relies on.
     pub(super) fn untrusted_sites(
         &self,
         db: &'db dyn HirAnalysisDb,
         instance: SemanticInstance<'db>,
     ) -> Vec<(TrustSite<'db>, Ingot<'db>)> {
         let owner = instance.key(db).owner(db);
-        let ingot = owner.scope().ingot(db);
-        let own = (!self.allows(db, ingot))
-            .then(|| unsafe_site(db, owner))
-            .flatten()
-            .map(|site| (TrustSite::Origin(site), ingot));
+        let own = self.owner_site(db, owner);
         own.into_iter()
             .chain(
                 self.relied_unsafe_impls(db, instance)
@@ -394,6 +425,84 @@ pub(crate) fn instance_impl_reliance<'db>(
         pending.extend(selected_proofs.into_iter().rev());
     }
     relied.finish(db)
+}
+
+fn ingot_allowed_with_trusted(
+    db: &dyn HirAnalysisDb,
+    ingot: Ingot<'_>,
+    trusted: &HashSet<Url>,
+) -> bool {
+    // A package is not `core` or `std` because its manifest says so: the
+    // embedded libraries and the checked root's trusted dependencies are
+    // determined by URL scheme and the dependency graph.
+    let url = ingot.base(db);
+    ingot.kind(db) == IngotKind::StandAlone
+        || is_embedded_builtin(url)
+        || trusted.contains(url)
+        || !db.dependency_graph().contains_url(db, url)
+}
+
+/// The ingot that wrote the syntax of `owner`: the one that holds it, except
+/// for generated code, which the package of the quotation wrote.
+fn author_ingot<'db>(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> Ingot<'db> {
+    owner.scope().syntax_top_mod(db).ingot(db)
+}
+
+/// The first obligation of `owner`'s own body whose contributor chain has an
+/// ingot not allowed by `trusted`.
+pub(super) fn owner_site_with_trusted<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+    trusted: &HashSet<Url>,
+) -> Option<(TrustSite<'db>, Ingot<'db>)> {
+    owner_obligations(db, owner)
+        .into_iter()
+        .find_map(|(site, chain)| {
+            let author = chain
+                .iter()
+                .map(|top_mod| top_mod.ingot(db))
+                .find(|ingot| !ingot_allowed_with_trusted(db, *ingot, trusted))?;
+            Some((TrustSite::Origin(site), author))
+        })
+}
+
+/// The places where `owner` relies on an unsafe assertion, each with the
+/// modules of the quotations that wrote and placed the asserting text,
+/// writer first.
+fn owner_obligations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+) -> Vec<(SemOrigin<'db>, Vec<TopLevelMod<'db>>)> {
+    let Some(body) = owner.body(db) else {
+        return Vec::new();
+    };
+    let mut obligations = Vec::new();
+    if let Some(impl_trait) = unsafe_impl_of(db, owner) {
+        obligations.push((SemOrigin::Body(owner), vec![impl_trait.top_mod(db)]));
+    }
+    let is_unsafe_fn = matches!(owner, BodyOwner::Func(func, _) if func.is_unsafe(db));
+    if is_unsafe_fn {
+        obligations.push((SemOrigin::Body(owner), body.quote_chain(db)));
+    }
+    let mut has_unsafe_block = false;
+    for (expr, data) in body.exprs(db).iter() {
+        if matches!(data, Partial::Present(Expr::Block(_, BlockKind::Unsafe))) {
+            has_unsafe_block = true;
+            obligations.push((SemOrigin::Expr(expr), body.expr_quote_chain(db, expr)));
+        }
+    }
+    if is_unsafe_fn || has_unsafe_block {
+        let typed_body = &infer_body(db, owner).1;
+        for site in typed_body.discharged_unsafe_ops() {
+            obligations.push(match *site {
+                UnsafeOpSite::Expr(expr) => {
+                    (SemOrigin::Expr(expr), body.expr_quote_chain(db, expr))
+                }
+                UnsafeOpSite::Pat(pat) => (SemOrigin::Pat(pat), body.pat_quote_chain(db, pat)),
+            });
+        }
+    }
+    obligations
 }
 
 /// The proofs of the supertrait bounds of `trait_inst`'s trait, instantiated
@@ -666,53 +775,37 @@ pub(super) fn collect_concrete_adts<'db>(
     }
 }
 
-/// Where `owner`'s body runs unsafe code: all of it, for an `unsafe fn` or
-/// a member of an `unsafe impl`, a method or the value of a constant, whose
-/// body is what the impl asserts correct, or its first `unsafe` block.
-fn unsafe_site<'db>(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> Option<SemOrigin<'db>> {
-    let body = owner.body(db)?;
-    if matches!(owner, BodyOwner::Func(func, _) if func.is_unsafe(db))
-        || is_unsafe_impl_member(db, owner)
-    {
-        return Some(SemOrigin::Body(owner));
-    }
-    body.exprs(db).iter().find_map(|(expr, data)| {
-        matches!(data, Partial::Present(Expr::Block(_, BlockKind::Unsafe)))
-            .then_some(SemOrigin::Expr(expr))
-    })
-}
-
-/// The `unsafe impl` that `owner` is a method of, or whose associated
-/// constant `owner` is the value of.
-fn unsafe_impl_of_member<'db>(
+/// The `unsafe impl` that `owner` is a member of, if it is one: a method of it
+/// or the value of one of its associated constants.
+fn unsafe_impl_of<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
 ) -> Option<ImplTrait<'db>> {
-    match owner {
+    let impl_trait = match owner {
         BodyOwner::Func(func, _) => match func.scope().parent_item(db) {
-            Some(ItemKind::ImplTrait(impl_trait)) if impl_trait.is_unsafe(db) => Some(impl_trait),
-            _ => None,
+            Some(ItemKind::ImplTrait(impl_trait)) => impl_trait,
+            _ => return None,
         },
         BodyOwner::AnonConstBody { body, .. } => match body.scope().parent_item(db) {
             Some(ItemKind::ImplTrait(impl_trait))
-                if impl_trait.is_unsafe(db)
-                    && impl_trait
-                        .hir_consts(db)
-                        .iter()
-                        .any(|assoc| assoc.value == Partial::Present(body)) =>
+                if impl_trait
+                    .hir_consts(db)
+                    .iter()
+                    .any(|assoc| assoc.value == Partial::Present(body)) =>
             {
-                Some(impl_trait)
+                impl_trait
             }
-            _ => None,
+            _ => return None,
         },
-        _ => None,
-    }
+        _ => return None,
+    };
+    impl_trait.is_unsafe(db).then_some(impl_trait)
 }
 
 /// Whether `owner` is a method of an `unsafe impl`, or the value of one of
 /// its associated constants.
 fn is_unsafe_impl_member<'db>(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> bool {
-    unsafe_impl_of_member(db, owner).is_some()
+    unsafe_impl_of(db, owner).is_some()
 }
 
 /// The unsafe code that running `owner` at all uses, whatever its body does:
@@ -745,6 +838,9 @@ pub struct UntrustedUnsafeUse<'db> {
     pub root: Ingot<'db>,
     /// The call in the trust root's code.
     pub call: SemanticDiagnosticSpan<'db>,
+    /// Why `call` stands for the run of a generated body that no call in the
+    /// code names, such as a `#[test]` function that `fe test` runs.
+    pub entry: Option<EntryKind>,
     /// The function whose body holds the unsafe code, or that relies on the
     /// `unsafe impl`.
     pub user: BodyOwner<'db>,
@@ -771,27 +867,42 @@ impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
                 implementation.span().resolve(db),
             ),
         };
-        let is_body = matches!(
-            self.call,
-            SemanticDiagnosticSpan::Origin {
-                origin: SemOrigin::Body(_),
-                ..
+        let (title, primary) = if let Some(entry) = self.entry {
+            let what = match entry {
+                EntryKind::Test => "test",
+                EntryKind::Export => "export",
+                EntryKind::Main => "entry point",
+                EntryKind::Contract => "contract",
+            };
+            (
+                format!(
+                    "generated {what} runs unsafe code in `{name}`, which is not allowed to use it"
+                ),
+                format!("this generated {what} runs unsafe code in `{name}`"),
+            )
+        } else {
+            let is_body = matches!(
+                self.call,
+                SemanticDiagnosticSpan::Origin {
+                    origin: SemOrigin::Body(_),
+                    ..
+                } | SemanticDiagnosticSpan::Item(_)
+            );
+            let subject = if is_body { "body" } else { "call" };
+            match self.site {
+                TrustSite::Origin(_) => (
+                    format!(
+                        "{subject} reaches unsafe code in `{name}`, which is not allowed to use it"
+                    ),
+                    format!("this {subject} reaches unsafe code in `{name}`"),
+                ),
+                TrustSite::UnsafeImpl(_) => (
+                    format!(
+                        "{subject} relies on an `unsafe impl` that `{name}` wrote, which is not allowed to use unsafe code"
+                    ),
+                    format!("this {subject} relies on an `unsafe impl` of `{name}`"),
+                ),
             }
-        );
-        let subject = if is_body { "body" } else { "call" };
-        let (title, primary) = match self.site {
-            TrustSite::Origin(_) => (
-                format!(
-                    "{subject} reaches unsafe code in `{name}`, which is not allowed to use it"
-                ),
-                format!("this {subject} reaches unsafe code in `{name}`"),
-            ),
-            TrustSite::UnsafeImpl(_) => (
-                format!(
-                    "{subject} relies on an `unsafe impl` that `{name}` wrote, which is not allowed to use unsafe code"
-                ),
-                format!("this {subject} relies on an `unsafe impl` of `{name}`"),
-            ),
         };
         CompleteDiagnostic::new(
             Severity::Error,
