@@ -460,20 +460,6 @@ impl Derive<trait Value> for Provider {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(
-        report.matches("division by zero in const context").count(),
-        2,
-        "{report}"
-    );
-    assert_eq!(report.matches("error[8-0000]").count(), 1, "{report}");
-    for requester in ["first", "second"] {
-        let related = report.lines().find(|line| {
-            line.contains("for the derive requested at")
-                && line.contains(&format!("/{requester}/src/lib.fe:3:"))
-        });
-        assert!(related.is_some(), "missing {requester} request in {report}");
-    }
-
     let listing = Command::new("tar")
         .arg("-tzf")
         .arg(&archive)
@@ -493,18 +479,36 @@ impl Derive<trait Value> for Provider {
         .unwrap();
     assert_ok("read check diagnostics", &saved);
     let saved = String::from_utf8(saved.stdout).unwrap();
-    assert_eq!(
-        saved.matches("division by zero in const context").count(),
-        2,
-        "{saved}"
-    );
-    for requester in ["first", "second"] {
-        assert!(
-            saved.lines().any(|line| {
-                line.contains("for the derive requested at")
-                    && line.contains(&format!("/{requester}/src/lib.fe:3:"))
-            }),
-            "missing {requester} request in {saved}"
+    for diagnostics in [report.as_str(), saved.as_str()] {
+        assert_eq!(
+            diagnostics
+                .matches("error[19-0000]: division by zero in const context")
+                .count(),
+            2,
+            "{diagnostics}"
         );
+        assert_eq!(
+            diagnostics.matches("let number: u256 = 1 / 0").count(),
+            2,
+            "{diagnostics}"
+        );
+        assert_eq!(
+            diagnostics.matches("error[8-0000]: type mismatch").count(),
+            1,
+            "{diagnostics}"
+        );
+        assert!(
+            !diagnostics.lines().any(|line| line.starts_with("Error: ")),
+            "{diagnostics}"
+        );
+        for requester in ["first", "second"] {
+            assert!(
+                diagnostics.lines().any(|line| {
+                    line.contains("for the derive requested at")
+                        && line.contains(&format!("/{requester}/src/lib.fe:3:"))
+                }),
+                "missing {requester} request in {diagnostics}"
+            );
+        }
     }
 }

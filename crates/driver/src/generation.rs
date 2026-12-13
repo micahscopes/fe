@@ -19,7 +19,8 @@ use crate::DriverDataBase;
 use common::{
     InputDb,
     diagnostics::{
-        CompleteDiagnostic, DiagnosticPass, GlobalErrorCode, Severity, Span, SubDiagnostic,
+        CompleteDiagnostic, DiagnosticPass, GlobalErrorCode, LabelStyle, Severity, Span, SpanKind,
+        SubDiagnostic,
     },
     file::File,
     generation::{FrozenCode, FrozenGenerationRequest},
@@ -62,7 +63,7 @@ struct GenerationErrorDetails {
     request: Option<RequestKey>,
     independent: Vec<GenerationError>,
     operation: Option<AuthoredOperation>,
-    operation_diagnostics: Vec<CompleteDiagnostic>,
+    diagnostics: Vec<CompleteDiagnostic>,
     authored: Option<CompleteDiagnostic>,
     declaration_diagnostic: bool,
     dependency_blocked: bool,
@@ -165,39 +166,28 @@ impl GenerationError {
         self.details.authored.as_ref()
     }
 
-    fn with_checked_body<'db>(
-        self,
-        db: &'db DriverDataBase,
-        owner: BodyOwner<'db>,
-        diagnostics: Vec<CompleteDiagnostic>,
-    ) -> Self {
-        self.with_operation(
-            owner.authored_identity(db).map(AuthoredOperation::Body),
-            diagnostics,
-        )
+    fn with_checked_body<'db>(self, db: &'db DriverDataBase, owner: BodyOwner<'db>) -> Self {
+        self.with_operation(owner.authored_identity(db).map(AuthoredOperation::Body))
     }
 
-    fn with_operation(
-        mut self,
-        operation: Option<AuthoredOperation>,
-        diagnostics: Vec<CompleteDiagnostic>,
-    ) -> Self {
-        if operation.is_some() {
-            self.details.operation = operation;
-            self.details.operation_diagnostics = diagnostics;
-        }
+    fn with_operation(mut self, operation: Option<AuthoredOperation>) -> Self {
+        self.details.operation = operation;
         self
     }
 
     pub fn operation_diagnostics(&self) -> &[CompleteDiagnostic] {
-        &self.details.operation_diagnostics
+        if self.details.operation.is_some() {
+            &self.details.diagnostics
+        } else {
+            &[]
+        }
     }
 
     pub fn authored_operation(&self) -> Option<&AuthoredOperation> {
         self.details.operation.as_ref()
     }
 
-    /// Format the error with its `file:line:column` position in `db`.
+    /// Render preparation diagnostics at their source locations.
     pub fn located(&self, db: &DriverDataBase) -> String {
         self.located_with_operations(db, &mut std::collections::HashSet::new())
     }
@@ -207,31 +197,56 @@ impl GenerationError {
         db: &DriverDataBase,
         reported: &mut std::collections::HashSet<AuthoredOperation>,
     ) -> String {
-        let mut located = String::new();
+        let mut diagnostics = Vec::new();
         for error in self.individual_errors().filter(|error| {
             error
                 .authored_operation()
                 .is_none_or(|operation| reported.insert(operation.clone()))
         }) {
-            if error.authored_diagnostic().is_some() {
-                if !located.is_empty() {
-                    located.push('\n');
-                }
-                located.push_str(&error.cause);
+            let start = diagnostics.len();
+            if let Some(authored) = error.authored_diagnostic() {
+                diagnostics.push(authored.clone());
+            } else if error.details.diagnostics.is_empty() {
+                diagnostics.push(error.simple_diagnostic(db));
             } else {
-                if !located.is_empty() {
-                    located.push_str("\nError: ");
-                }
-                located.push_str(&format_location(db, &error.file, error.range()));
-                located.push_str(": ");
-                located.push_str(&error.cause);
-                if let Some((url, range)) = error.related_request() {
-                    located.push_str("\n  note: for the derive requested at ");
-                    located.push_str(&format_location(db, url, range));
+                diagnostics.extend(error.details.diagnostics.iter().cloned());
+            }
+            if let Some((url, range)) = error.related_request() {
+                let location = format_location(db, url, range);
+                for diagnostic in &mut diagnostics[start..] {
+                    diagnostic
+                        .notes
+                        .push(format!("for the derive requested at {location}"));
                 }
             }
         }
-        located
+        db.format_ordered_diagnostics(&diagnostics)
+            .trim_end()
+            .into()
+    }
+
+    fn simple_diagnostic(&self, db: &DriverDataBase) -> CompleteDiagnostic {
+        let mut lines = self.cause.lines();
+        let message = lines.next().unwrap_or_default().to_string();
+        let mut notes: Vec<_> = lines.map(str::to_string).collect();
+        let mut labels = Vec::new();
+        if let Some(file) = db.workspace().get(db, &self.file) {
+            let span = Span::new(file, self.range(), SpanKind::Original);
+            labels.push(SubDiagnostic::new(
+                LabelStyle::Primary,
+                String::new(),
+                Some(span),
+            ));
+        } else {
+            notes.push(format_location(db, &self.file, self.range()));
+        }
+        CompleteDiagnostic::new(
+            Severity::Error,
+            message,
+            labels,
+            notes,
+            GlobalErrorCode::new(DiagnosticPass::Derive, 0),
+        )
     }
 }
 
@@ -282,12 +297,10 @@ fn diagnostic_error(
         .filter(|message| !message.is_empty())
         .collect::<Vec<_>>()
         .join("; ");
-    fallback.cause = format!(
-        "{}: {}\n{}",
-        fallback.cause,
-        details,
-        db.format_ordered_diagnostics(diagnostics)
-    );
+    if !details.is_empty() && details != fallback.cause {
+        fallback.cause = format!("{}: {details}", fallback.cause);
+    }
+    fallback.details.diagnostics = diagnostics.to_vec();
     fallback
 }
 
@@ -396,7 +409,7 @@ fn evaluation_error<'db>(
                     ..fallback
                 },
             )
-            .with_checked_body(db, owner, complete);
+            .with_checked_body(db, owner);
         }
     }
 
@@ -1538,7 +1551,7 @@ fn provider_error(
                     ..fallback
                 },
             )
-            .with_operation(AuthoredOperation::derive_provider(db, request), complete)
+            .with_operation(AuthoredOperation::derive_provider(db, request))
         }
         NativeDeriveProviderError::WrittenHeader {
             message,
@@ -1557,7 +1570,7 @@ fn provider_error(
                     ..fallback
                 },
             )
-            .with_operation(AuthoredOperation::impl_header(db, request), complete)
+            .with_operation(AuthoredOperation::impl_header(db, request))
         }
         NativeDeriveProviderError::RequiresOverride {
             requires_fn,
@@ -1575,7 +1588,6 @@ fn provider_error(
                     owner
                         .authored_identity(db)
                         .map(AuthoredOperation::DeriveRequires),
-                    vec![diag],
                 );
             let body = body_diagnostics(db, requires_fn);
             if body.iter().any(|diag| diag.severity == Severity::Error) {
@@ -1588,7 +1600,7 @@ fn provider_error(
                             ..summary
                         },
                     )
-                    .with_checked_body(db, owner, body),
+                    .with_checked_body(db, owner),
                 );
             }
             error
@@ -1754,7 +1766,7 @@ fn evaluate_provider_instance<'db>(
             &complete,
             error(range, "authored provider body diagnostics".into()),
         )
-        .with_checked_body(db, BodyOwner::Func(provider, None), complete));
+        .with_checked_body(db, BodyOwner::Func(provider, None)));
     }
 
     if let Some((callee, errors)) = first_ill_typed_body(db, provider_key) {
@@ -1776,7 +1788,7 @@ fn evaluate_provider_instance<'db>(
                 ),
             ),
         )
-        .with_checked_body(db, callee, errors));
+        .with_checked_body(db, callee));
     }
 
     let owner = provider_key.owner(db);

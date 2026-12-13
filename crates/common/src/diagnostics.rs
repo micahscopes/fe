@@ -209,6 +209,7 @@ pub enum DiagnosticPass {
 
     Mir,
     SemanticAccess,
+    Derive,
 
     ExternalAnalysis(ExternalAnalysisKey),
 }
@@ -231,6 +232,7 @@ impl DiagnosticPass {
             Self::TyCheck => 8,
             Self::Mir => 11,
             Self::SemanticAccess => 16,
+            Self::Derive => 19,
 
             Self::ExternalAnalysis(_) => u16::MAX,
         }
@@ -264,6 +266,7 @@ mod tests {
             TyCheck,
             Mir,
             SemanticAccess,
+            Derive,
         ];
         // Exhaustive, so that a new pass is also added to `passes`.
         for pass in &passes {
@@ -271,7 +274,7 @@ mod tests {
                 Parse | MsgLower | EventLower | ErrorLower | AbiStructLower | AttrMisuse
                 | NameResolution | TypeDefinition | TraitDefinition | ImplTraitDefinition
                 | TraitSatisfaction | MethodDefinition | TyCheck | Mir | SemanticAccess
-                | ExternalAnalysis(_) => {}
+                | Derive | ExternalAnalysis(_) => {}
             }
         }
         for (idx, pass) in passes.iter().enumerate() {

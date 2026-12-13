@@ -70,17 +70,9 @@ pub(crate) fn prepare_package_generation(
         &prepared,
         &mut HashSet::new(),
         |error, dependencies| {
-            let first = error.individual_errors().find(|error| {
-                error
-                    .authored_operation()
-                    .is_none_or(|operation| !reported.contains(operation))
-            });
             let located = error.located_with_operations(db, &mut reported);
             if !located.is_empty() {
-                if first.is_some_and(|error| error.authored_diagnostic().is_none()) {
-                    message.push_str("Error: ");
-                }
-                let _ = writeln!(message, "{}", located.trim_end());
+                let _ = writeln!(message, "{located}");
             }
             if !dependencies.is_empty() {
                 message.push_str(&dependencies.format(db));

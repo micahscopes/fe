@@ -690,11 +690,7 @@ fn build_file(
     };
 
     if let Err(err) = driver::generation::prepare_file(db, file) {
-        let message = err.located(db);
-        eprintln!("Error: {message}");
-        if let Some(report) = report {
-            write_report_file(report, "errors/generation.txt", &format!("{message}\n"));
-        }
+        report_generation_error(&err.located(db), report);
         return true;
     }
 

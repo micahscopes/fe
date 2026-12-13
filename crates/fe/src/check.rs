@@ -55,22 +55,11 @@ fn report_generation_error(
     report: Option<&ReportContext>,
     reported: &mut HashSet<AuthoredOperation>,
 ) {
-    let start = err.individual_errors().find(|error| {
-        error
-            .authored_operation()
-            .is_none_or(|operation| !reported.contains(operation))
-    });
-    let starts_at_authored_diagnostic =
-        start.is_some_and(|error| error.authored_diagnostic().is_some());
     let message = err.located_with_operations(db, reported);
     if message.is_empty() {
         return;
     }
-    if starts_at_authored_diagnostic {
-        eprintln!("{message}");
-    } else {
-        eprintln!("Error: {message}");
-    }
+    eprintln!("{message}");
     if let Some(report) = report {
         append_report_diagnostics(report, "diagnostics.txt", &format!("{message}\n"));
     }
