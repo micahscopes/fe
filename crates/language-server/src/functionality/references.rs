@@ -200,16 +200,16 @@ mod tests {
             let mut buffer = writer.buffer();
             let config = term::Config::default();
 
-            for top_mod in self.top_mod_to_file.keys() {
-                if !self.properties.contains_key(top_mod) {
+            let mut files: Vec<_> = self.top_mod_to_file.iter().collect();
+            files.sort_by_cached_key(|(top_mod, _)| top_mod.file(db).url(db));
+            for (top_mod, &file_id) in files {
+                let Some(properties) = self.properties.get(top_mod) else {
                     continue;
-                }
-
-                let diags = self.properties[top_mod]
+                };
+                let diags = properties
                     .iter()
                     .filter_map(|(prop, span)| {
                         let resolved_span = span.resolve(db)?;
-                        let file_id = self.top_mod_to_file[top_mod];
                         let diag = Diagnostic::note().with_labels(vec![
                             Label::primary(file_id, resolved_span.range).with_message(prop),
                         ]);
