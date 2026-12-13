@@ -257,7 +257,7 @@ pub fn refused_unroll_for_loop(_ x: u32) -> u32 {
     var acc: u32 = x
     #[unroll]
     for k in 0..8 {
-        acc = acc + (k as u32)
+        acc = acc + k
     }
     acc
 }
