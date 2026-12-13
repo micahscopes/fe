@@ -1,0 +1,270 @@
+// Step 4 NTT compute stage fixture for `fe-gpu`.
+//
+// Meaning and laws
+// ----------------
+// A Stockham (auto-sort) radix-2 NTT over F_p = Z / pZ of length N = 2^m with
+// primitive N-th root of unity `w` computes, in `m` double-buffered dispatches,
+//
+//   X[k] = sum_{n = 0}^{N - 1} x[n] * w^(n * k)   (mod p)
+//
+// in natural index order (no bit-reversal pass). Each pass has `half_n = N / 2`
+// independent butterfly lanes `lane in 0..half_n` parameterized by `(half, twiddle_step)`:
+//
+//   j        = lane % half
+//   k        = lane / half
+//   src_idx  = k * half + j
+//   a        = src[src_idx]
+//   b        = src[src_idx + half_n]
+//   t        = b * w^(j * twiddle_step)           (mod p)
+//   dst_base = 2 * k * half + j
+//   dst[dst_base]        = a + t                  (mod p)
+//   dst[dst_base + half] = a - t                  (mod p)
+//
+// Because `src` (slot 0) and `dst` (slot 1) are distinct storage buffers and every
+// invocation writes two disjoint output indices `(dst_base, dst_base + half)`, a
+// single pass is data-race-free across all invocations with no workgroup barrier.
+// Running the `m` passes in sequence (ping-ponging slots 0 and 1 on the host)
+// matches the direct O(N^2) DFT oracle.
+//
+// What this fixture exercises in `fe-gpu`:
+//   1. `ntt_stage_f17`: generic `trait Field` + `struct Fp<const P: u32>` + `field_pow<K: Field>`
+//      called from a multi-buffer compute stage passing runtime stage parameters in slot 2.
+//   2. `ntt_stage_f17_mono`: pure monomorphic `u32` control computing the exact same pass,
+//      isolating trait/generic monomorphization from stage lowering.
+//   3. `refused_struct_buffer`, `refused_unroll_for_loop`, `refused_closure`: three minimal
+//      front-end-valid functions pinning exact Transform-to-GPU lowering refusals.
+
+use core::marker::Copy
+use core::ops::{Add, Mul, Sub}
+use std::gpu::{BufferElement, Invocation, ReadBuffer, WriteBuffer}
+
+// ============================================================================
+// 1. Generic small prime field over u32 (for F_17; fits u32 since (p-1)^2 < 2^32)
+// ============================================================================
+
+pub trait Field: Copy + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> {
+    fn one() -> Self
+}
+
+pub struct Fp<const P: u32> {
+    pub v: u32,
+}
+
+impl<const P: u32> Copy for Fp<P> {}
+
+impl<const P: u32> Fp<P> {
+    #[arithmetic(unchecked)]
+    pub fn from_u32(_ value: u32) -> Self {
+        Self { v: value % P }
+    }
+}
+
+impl<const P: u32> Add for Fp<P> {
+    #[arithmetic(unchecked)]
+    fn add(own self, _ other: own Self) -> Self {
+        let sum: u32 = self.v + other.v
+        if sum >= P {
+            Self { v: sum - P }
+        } else {
+            Self { v: sum }
+        }
+    }
+}
+
+impl<const P: u32> Sub for Fp<P> {
+    #[arithmetic(unchecked)]
+    fn sub(own self, _ other: own Self) -> Self {
+        if self.v >= other.v {
+            Self { v: self.v - other.v }
+        } else {
+            Self { v: self.v + P - other.v }
+        }
+    }
+}
+
+impl<const P: u32> Mul for Fp<P> {
+    #[arithmetic(unchecked)]
+    fn mul(own self, _ other: own Self) -> Self {
+        Self { v: (self.v * other.v) % P }
+    }
+}
+
+impl<const P: u32> Field for Fp<P> {
+    fn one() -> Self {
+        Self { v: 1 }
+    }
+}
+
+pub type F17 = Fp<17>
+
+// Omitting `#[arithmetic(unchecked)]` here keeps the bound as `K: Field` (`Mul`)
+// rather than requiring `K: WrappingMul`. Every primitive op on `e` (`>`, `&`, `==`,
+// `>>`) is non-faulting in checked mode too, and `Fp<17>`'s `Mul` impl is unchecked.
+fn field_pow<K: Field>(_ base: K, _ exp: usize) -> K {
+    var acc: K = K::one()
+    var b: K = base
+    var e: usize = exp
+    while e > 0 {
+        if (e & 1) == 1 {
+            acc = acc * b
+        }
+        b = b * b
+        e = e >> 1
+    }
+    acc
+}
+
+// ============================================================================
+// 2. Runnable compute stage: generic Field / Fp<17> Stockham butterfly pass
+// ============================================================================
+//
+// Buffers:
+//   slot 0 (`src`):    N field elements in [0, 17) (reduced via `from_u32`)
+//   slot 1 (`dst`):    N output elements (must be distinct from slot 0)
+//   slot 2 (`params`): [half, twiddle_step, half_n, root]
+
+#[arithmetic(unchecked)]
+pub fn ntt_stage_f17() uses (
+    at: Invocation,
+    src: ReadBuffer<0, u32>,
+    dst: mut WriteBuffer<1, u32>,
+    params: ReadBuffer<2, u32>,
+) {
+    if params.len() < 4 {
+        return
+    }
+    let half: usize = params.load(0) as usize
+    let twiddle_step: usize = params.load(1) as usize
+    let half_n: usize = params.load(2) as usize
+    let root: F17 = F17::from_u32(params.load(3))
+    let lane: usize = at.global_x() as usize
+    if half == 0 || lane >= half_n {
+        return
+    }
+    let j: usize = lane % half
+    let k: usize = lane / half
+    let src_idx: usize = k * half + j
+    let a: F17 = F17::from_u32(src.load(src_idx))
+    let b: F17 = F17::from_u32(src.load(src_idx + half_n))
+    let twiddle: F17 = field_pow<F17>(root, j * twiddle_step)
+    let t: F17 = b * twiddle
+    let lo: F17 = a + t
+    let hi: F17 = a - t
+    let dst_base: usize = 2 * k * half + j
+    dst.store(dst_base, lo.v)
+    dst.store(dst_base + half, hi.v)
+}
+
+// ============================================================================
+// 3. Monomorphic u32 control for the exact same F_17 Stockham butterfly pass
+// ============================================================================
+
+const F17_P: u32 = 17
+
+#[arithmetic(unchecked)]
+fn f17_add(_ a: u32, _ b: u32) -> u32 {
+    let s: u32 = a + b
+    if s >= F17_P { s - F17_P } else { s }
+}
+
+#[arithmetic(unchecked)]
+fn f17_sub(_ a: u32, _ b: u32) -> u32 {
+    if a >= b { a - b } else { a + F17_P - b }
+}
+
+#[arithmetic(unchecked)]
+fn f17_mul(_ a: u32, _ b: u32) -> u32 {
+    (a * b) % F17_P
+}
+
+#[arithmetic(unchecked)]
+fn f17_pow(_ base: u32, _ exp: usize) -> u32 {
+    var acc: u32 = 1
+    var b: u32 = base % F17_P
+    var e: usize = exp
+    while e > 0 {
+        if (e & 1) == 1 {
+            acc = f17_mul(acc, b)
+        }
+        b = f17_mul(b, b)
+        e = e >> 1
+    }
+    acc
+}
+
+#[arithmetic(unchecked)]
+pub fn ntt_stage_f17_mono() uses (
+    at: Invocation,
+    src: ReadBuffer<0, u32>,
+    dst: mut WriteBuffer<1, u32>,
+    params: ReadBuffer<2, u32>,
+) {
+    if params.len() < 4 {
+        return
+    }
+    let half: usize = params.load(0) as usize
+    let twiddle_step: usize = params.load(1) as usize
+    let half_n: usize = params.load(2) as usize
+    let root: u32 = params.load(3) % F17_P
+    let lane: usize = at.global_x() as usize
+    if half == 0 || lane >= half_n {
+        return
+    }
+    let j: usize = lane % half
+    let k: usize = lane / half
+    let src_idx: usize = k * half + j
+    let a: u32 = src.load(src_idx) % F17_P
+    let b: u32 = src.load(src_idx + half_n) % F17_P
+    let twiddle: u32 = f17_pow(root, j * twiddle_step)
+    let t: u32 = f17_mul(b, twiddle)
+    let dst_base: usize = 2 * k * half + j
+    dst.store(dst_base, f17_add(a, t))
+    dst.store(dst_base + half, f17_sub(a, t))
+}
+
+// ============================================================================
+// 4. Minimal refused functions pinning exact `lower.rs` Transform-to-GPU limits
+// ============================================================================
+//
+// Each function below passes Fe front-end type checking under `Target::Gpu`
+// and fails inside `fe_gpu::lower::lower_function`.
+
+// Limit A: Struct buffer element type (`crates/gpu/src/lower.rs:120-132`).
+pub struct Pair32 {
+    pub a: u32,
+    pub b: u32,
+}
+
+impl Copy for Pair32 {}
+impl BufferElement for Pair32 {}
+
+#[arithmetic(unchecked)]
+pub fn refused_struct_buffer() uses (
+    at: Invocation,
+    src: ReadBuffer<0, Pair32>,
+    dst: mut WriteBuffer<1, Pair32>,
+) {
+    let i: usize = at.global_x() as usize
+    if i < src.len() {
+        dst.store(i, src.load(i))
+    }
+}
+
+// Limit B: `#[unroll]` on `for` loop (`NBlock.unroll_hint` ignored; `Range`
+// projection `Collection::at` refused in `crates/gpu/src/lower.rs`).
+#[arithmetic(unchecked)]
+pub fn refused_unroll_for_loop(_ x: u32) -> u32 {
+    var acc: u32 = x
+    #[unroll]
+    for k in 0..8 {
+        acc = acc + (k as u32)
+    }
+    acc
+}
+
+// Limit C: Closure call (`BodyOwner::Closure` refused in `crates/gpu/src/lower.rs`).
+#[arithmetic(unchecked)]
+pub fn refused_closure(_ x: u32) -> u32 {
+    let bump = |v: u32| v + 1
+    bump(x)
+}
