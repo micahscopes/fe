@@ -4082,7 +4082,7 @@ const fn answer() -> bool {
         ),
         (
             "refutable",
-            "{ let ZERO: u256 = input; 5 }",
+            "{\n                let ZERO: u256 = input\n                5\n            }",
             "8-0101",
             "ZERO: u256 = input",
         ),
