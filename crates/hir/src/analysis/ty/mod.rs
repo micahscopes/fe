@@ -1202,6 +1202,21 @@ impl ModuleAnalysisPass for ImplTraitAnalysisPass {
                 let mut impl_diags: Vec<_> = own_diags
                     .into_iter()
                     .filter(|diag| {
+                        if self.checked_operations.is_empty() {
+                            return true;
+                        }
+                        if let diagnostics::TyDiagCollection::TraitLower(
+                            TraitLowerDiag::ConflictTraitImpl {
+                                primary,
+                                conflict_with,
+                            },
+                        ) = diag
+                        {
+                            return AuthoredOperation::impl_conflict(db, *primary, *conflict_with)
+                                .is_none_or(|operation| {
+                                    !self.checked_operations.contains(&operation)
+                                });
+                        }
                         let diagnostics::TyDiagCollection::Ty(
                             TyLowerDiag::FamilyNonPlainConstParam {
                                 trait_,

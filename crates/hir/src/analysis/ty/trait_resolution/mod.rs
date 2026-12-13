@@ -321,7 +321,7 @@ impl<'db> TraitSolveCx<'db> {
             origin_ingot,
             trait_ingot,
             inst.self_ty(db),
-            &inst.args(db)[1..],
+            || &inst.args(db)[1..],
         )
     }
 
@@ -330,14 +330,14 @@ impl<'db> TraitSolveCx<'db> {
         origin_ingot: Ingot<'db>,
         trait_ingot: Ingot<'db>,
         self_ty: TyId<'db>,
-        args: &[TyId<'db>],
+        args: impl FnOnce() -> &'db [TyId<'db>],
     ) -> (Ingot<'db>, Option<Ingot<'db>>) {
         let self_ingot = self_ty.ingot(db).or_else(|| {
             // For projection `Self` types that still don't yield an ingot (e.g. all-trait-param
             // args), fall back to other trait arguments as a best-effort proxy.
             match self_ty.data(db) {
                 TyData::AssocTy(_) | TyData::QualifiedTy(_) => {
-                    args.iter().find_map(|ty| ty.ingot(db))
+                    args().iter().find_map(|ty| ty.ingot(db))
                 }
                 _ => None,
             }

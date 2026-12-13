@@ -1651,6 +1651,41 @@ fn provider_error(
             }
             error
         }
+        NativeDeriveProviderError::Ambiguous {
+            request,
+            candidates,
+            conflicts,
+        } => {
+            if let Some(error) =
+                GenerationError::combine(conflicts.into_iter().map(|(owner, diagnostic)| {
+                    diagnostic_error(db, &[diagnostic.to_complete(db)], fallback.clone())
+                        .with_operation(Some(owner))
+                }))
+            {
+                return error;
+            }
+
+            let mut labels = vec![SubDiagnostic::new(
+                LabelStyle::Primary,
+                "more than one provider implementation applies here".into(),
+                request.span().derive_provider().resolve(db),
+            )];
+            labels.extend(candidates.iter().map(|candidate| {
+                SubDiagnostic::new(
+                    LabelStyle::Secondary,
+                    "matching provider implementation".into(),
+                    candidate.span().ty().resolve(db),
+                )
+            }));
+            let diagnostic = CompleteDiagnostic::new(
+                Severity::Error,
+                "ambiguous derive provider selection".into(),
+                labels,
+                Vec::new(),
+                GlobalErrorCode::new(DiagnosticPass::Derive, 1),
+            );
+            recovered_diagnostic(db, &fallback.file, diagnostic)
+        }
         NativeDeriveProviderError::WrittenPath {
             request,
             diagnostics,

@@ -2416,26 +2416,47 @@ impl Derive<trait Second> for SecondProvider {
     );
 
     if shared_body {
-        for requester in [first_uri, second_uri] {
-            assert!(
-                client
-                    .wait_for_diagnostics(|published| {
-                        &published.uri == requester
-                            && published.diagnostics.iter().any(|diagnostic| {
-                                diagnostic.range.start.line == 2
-                                    && diagnostic.message == "derive requested here"
-                                    && diagnostic.related_information.as_ref().is_some_and(|info| {
-                                        info.iter()
-                                            .any(|related| &related.location.uri == provider_uri)
-                                    })
-                            })
-                    })
-                    .await,
-                "missing shared-provider context at {requester}: {:?}",
-                client.diagnostics_for_uri(requester)
-            );
+        for (edited, leading_lines, positions) in [
+            (None, "", [2, 2]),
+            (Some(first_uri), "\n", [3, 2]),
+            (Some(second_uri), "\n\n", [3, 4]),
+        ] {
+            if let Some(uri) = edited {
+                client.clear_diagnostics();
+                client.did_change(uri, 2, &format!("{leading_lines}{first_source}"));
+            }
+            for (requester, line) in [first_uri, second_uri].into_iter().zip(positions) {
+                assert!(
+                    client
+                        .wait_for_diagnostics(|published| {
+                            if &published.uri != requester {
+                                return false;
+                            }
+                            let requests: Vec<_> = published
+                                .diagnostics
+                                .iter()
+                                .filter(|diagnostic| {
+                                    diagnostic.message == "derive requested here"
+                                        && diagnostic.related_information.as_ref().is_some_and(
+                                            |info| {
+                                                info.iter().any(|related| {
+                                                    &related.location.uri == provider_uri
+                                                })
+                                            },
+                                        )
+                                })
+                                .map(|diagnostic| diagnostic.range.start.line)
+                                .collect();
+                            requests == [line, line]
+                        })
+                        .await,
+                    "expected both shared errors to request {requester} on line {line}, got {:?}",
+                    client.diagnostics_for_uri(requester)
+                );
+            }
         }
     }
+    let removed_version = if shared_body { 3 } else { 2 };
 
     let remaining_after_first = if shared_body {
         vec![first_line, second_line]
@@ -2443,7 +2464,7 @@ impl Derive<trait Second> for SecondProvider {
         vec![second_line]
     };
     client.clear_diagnostics();
-    client.did_change(first_uri, 2, "pub struct Subject {}");
+    client.did_change(first_uri, removed_version, "pub struct Subject {}");
     assert!(
         client
             .wait_for_diagnostics(|published| {
@@ -2461,7 +2482,7 @@ impl Derive<trait Second> for SecondProvider {
         Vec::new()
     };
     client.clear_diagnostics();
-    client.did_change(second_uri, 2, "pub struct Subject {}");
+    client.did_change(second_uri, removed_version, "pub struct Subject {}");
     assert!(
         client
             .wait_for_diagnostics(|published| {

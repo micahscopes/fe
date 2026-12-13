@@ -4692,6 +4692,31 @@ impl<'db> ImplTrait<'db> {
         self.trait_inst_result_in_mode(db, self.modifiers(db).derive_trait_ref.into(), true)
     }
 
+    fn candidate_receiver(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        assumptions: PredicateListId<'db>,
+    ) -> Option<TyId<'db>> {
+        let hir_ty = self.type_ref(db).to_opt()?;
+        let ty = lower_hir_ty_deferred(db, hir_ty, self.scope(), assumptions);
+        Some(normalize_impl_self_ty(db, ty, self.scope(), assumptions))
+    }
+
+    pub(crate) fn admissible_candidate_receiver(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        trait_: Trait<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> Option<TyId<'db>> {
+        let receiver = self.candidate_receiver(db, assumptions)?;
+        (!receiver.has_invalid(db)
+            && matches!(
+                self.trait_impl_admissibility(db, receiver, trait_, assumptions),
+                TraitImplAdmissibility::Admissible
+            ))
+        .then_some(receiver)
+    }
+
     fn trait_inst_result_in_mode(
         self,
         db: &'db dyn HirAnalysisDb,
@@ -4704,12 +4729,8 @@ impl<'db> ImplTrait<'db> {
             constraints_for(db, self.into())
         };
         let ty = if defer_const_bodies {
-            let hir_ty = self
-                .type_ref(db)
-                .to_opt()
-                .ok_or(TraitRefLowerError::Ignored)?;
-            let ty = lower_hir_ty_deferred(db, hir_ty, self.scope(), assumptions);
-            normalize_impl_self_ty(db, ty, self.scope(), assumptions)
+            self.candidate_receiver(db, assumptions)
+                .ok_or(TraitRefLowerError::Ignored)?
         } else {
             self.ty(db)
         };
@@ -4755,7 +4776,7 @@ impl<'db> ImplTrait<'db> {
             trait_inst
         };
 
-        match self.trait_impl_admissibility(db, ty, trait_inst, assumptions) {
+        match self.trait_impl_admissibility(db, ty, trait_inst.def(db), assumptions) {
             TraitImplAdmissibility::Admissible => {}
             TraitImplAdmissibility::ExternalTraitForExternalType => {
                 return Err(TraitRefLowerError::ExternalTraitForExternalType);
@@ -4772,14 +4793,14 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
         ty: TyId<'db>,
-        trait_inst: TraitInstId<'db>,
+        trait_: Trait<'db>,
         assumptions: PredicateListId<'db>,
     ) -> TraitImplAdmissibility {
         let impl_trait_ingot = self.top_mod(db).ingot(db);
         // `ty` is normalized (`normalize_impl_self_ty`), and a projection
         // that stays one belongs to no ingot.
         if !is_assoc_ty_projection(db, ty) && Some(impl_trait_ingot) == ty.ingot(db)
-            || impl_trait_ingot == trait_inst.def(db).ingot(db)
+            || impl_trait_ingot == trait_.ingot(db)
         {
             return TraitImplAdmissibility::Admissible;
         }

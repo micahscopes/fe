@@ -29,6 +29,10 @@ pub enum AuthoredOperation {
         trait_: AuthoredSyntax,
         parameter: usize,
     },
+    ImplConflict {
+        primary: AuthoredSyntax,
+        other: AuthoredSyntax,
+    },
     FamilyFormation {
         implementation: AuthoredSyntax,
         trait_: AuthoredSyntax,
@@ -46,6 +50,17 @@ impl AuthoredOperation {
         header: ImplTrait<'db>,
     ) -> Option<Self> {
         Self::impl_syntax(db, header).map(Self::DeriveProvider)
+    }
+
+    pub(crate) fn impl_conflict<'db>(
+        db: &'db dyn HirAnalysisDb,
+        primary: ImplTrait<'db>,
+        other: ImplTrait<'db>,
+    ) -> Option<Self> {
+        Some(Self::ImplConflict {
+            primary: Self::impl_syntax(db, primary)?,
+            other: Self::impl_syntax(db, other)?,
+        })
     }
 
     pub fn family_formation<'db>(
@@ -105,6 +120,9 @@ impl AuthoredOperation {
             | Self::ImplHeader(source)
             | Self::DeriveProvider(source)
             | Self::ConstParamDeclaration { trait_: source, .. }
+            | Self::ImplConflict {
+                primary: source, ..
+            }
             | Self::FamilyFormation {
                 implementation: source,
                 ..

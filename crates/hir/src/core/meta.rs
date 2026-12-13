@@ -19,7 +19,9 @@ use crate::{
             adt_def::{AdtRef, instantiate_adt_field_shape},
             const_ty::ConstTyData,
             corelib::resolve_lib_type_path,
+            fold::TyFoldable,
             ty_def::{PrimTy, ShapeCon, TyBase, TyData, TyId, TyParam},
+            visitor::{TyVisitable, TyVisitor},
         },
     },
     hir_def::{
@@ -2190,13 +2192,21 @@ pub enum NativeDeriveProviderError<'db> {
     InvalidProviderDeclaration,
     FamilyFormation {
         operation: Option<crate::analysis::ty::ty_check::AuthoredOperation>,
-        diagnostic: crate::analysis::ty::diagnostics::TyDiagCollection<'db>,
+        diagnostic: Box<crate::analysis::ty::diagnostics::TyDiagCollection<'db>>,
     },
     FamilyDeclaration {
         operation: crate::analysis::ty::ty_check::AuthoredOperation,
         diagnostics: Vec<crate::analysis::ty::diagnostics::TyDiagCollection<'db>>,
         request: crate::hir_def::ImplTrait<'db>,
         request_diagnostics: Vec<crate::analysis::ty::diagnostics::TyDiagCollection<'db>>,
+    },
+    Ambiguous {
+        request: crate::hir_def::ImplTrait<'db>,
+        candidates: Vec<crate::hir_def::ImplTrait<'db>>,
+        conflicts: Vec<(
+            crate::analysis::ty::ty_check::AuthoredOperation,
+            crate::analysis::ty::diagnostics::TyDiagCollection<'db>,
+        )>,
     },
     WrittenPath {
         request: crate::hir_def::ImplTrait<'db>,
@@ -2396,11 +2406,46 @@ fn failed_derive_family_declaration<'db>(
 
 /// The checked written coordinates of a refused application. These arguments
 /// identify a rejected occurrence without forming a family or proving a goal.
-#[derive(PartialEq, Eq)]
 struct RefusedFamilyKey<'db> {
     trait_: crate::hir_def::Trait<'db>,
     args: Vec<TyId<'db>>,
     bindings: Vec<(crate::analysis::ty::trait_def::AssocBinding<'db>, TyId<'db>)>,
+}
+
+impl<'db> RefusedFamilyKey<'db> {
+    fn argument_types(&self, receiver: TyId<'db>) -> Vec<TyId<'db>> {
+        std::iter::once(receiver)
+            .chain(self.args.iter().copied())
+            .chain(self.bindings.iter().map(|&(_, value)| value))
+            .collect()
+    }
+}
+
+struct RefusedCandidateArguments<'db> {
+    args: Vec<TyId<'db>>,
+    constraints: crate::analysis::ty::trait_resolution::PredicateListId<'db>,
+}
+
+impl<'db> TyVisitable<'db> for RefusedCandidateArguments<'db> {
+    fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: TyVisitor<'db> + ?Sized,
+    {
+        self.args.visit_with(visitor);
+        self.constraints.visit_with(visitor);
+    }
+}
+
+impl<'db> TyFoldable<'db> for RefusedCandidateArguments<'db> {
+    fn super_fold_with<F>(self, db: &'db dyn HirAnalysisDb, folder: &mut F) -> Self
+    where
+        F: crate::analysis::ty::fold::TyFolder<'db>,
+    {
+        Self {
+            args: self.args.fold_with(db, folder),
+            constraints: self.constraints.fold_with(db, folder),
+        }
+    }
 }
 
 fn refused_family_key<'db>(
@@ -2442,7 +2487,7 @@ fn refused_family_key<'db>(
     })
 }
 
-fn rejected_provider_formation<'db>(
+fn select_refused_provider<'db>(
     db: &'db dyn HirAnalysisDb,
     request: crate::hir_def::ImplTrait<'db>,
     protocol: crate::hir_def::Trait<'db>,
@@ -2459,23 +2504,30 @@ fn rejected_provider_formation<'db>(
         ty::{
             const_ty::LoweringContext,
             diagnostics::{TyDiagCollection, TyLowerDiag},
-            trait_def::ingot_trait_env,
-            trait_resolution::TraitSolveCx,
+            evidence::prove,
+            trait_def::{ingot_trait_env, unify_candidate_arguments},
+            trait_resolution::{TraitSolveCx, constraint::collect_candidate_constraints},
             ty_check::AuthoredOperation,
             ty_error::trait_ref_arg_diags,
+            unify::UnificationTable,
         },
     };
     use crate::hir_def::{GenericArg, TypeKind};
 
     let scope = request.scope();
     let assumptions = crate::core::semantic::param_env(db, request.into());
-    let key = refused_family_key(db, path, scope, assumptions, trait_)?;
+    let key = Box::new(refused_family_key(db, path, scope, assumptions, trait_)?);
+    let goal_arguments = key.argument_types(provider);
+    if goal_arguments.iter().any(|ty| ty.has_var(db)) {
+        return None;
+    }
+    let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
     let (primary, secondary) = TraitSolveCx::search_ingots_for_trait_inputs(
         db,
         request.top_mod(db).ingot(db),
         protocol.ingot(db),
         provider,
-        &[],
+        || &[],
     );
     // Use the same candidate index as ordinary selection, before it drops
     // headers whose family cannot form. An exact match is evidence only for
@@ -2484,14 +2536,12 @@ fn rejected_provider_formation<'db>(
     let mut candidates = std::iter::once(primary)
         .chain(secondary)
         .flat_map(|ingot| {
-            let env = ingot_trait_env(db, ingot);
-            env.impls.get(&protocol).cloned().unwrap_or_default()
+            ingot_trait_env(db, ingot)
+                .authored_impls_for_trait(protocol)
+                .to_vec()
         })
         .filter(|&implementation| seen.insert(implementation))
         .filter_map(|implementation| {
-            if implementation.ty(db) != provider {
-                return None;
-            }
             let reference = implementation.hir_trait_ref(db).to_opt()?;
             let outer = reference.path(db).to_opt()?;
             let [GenericArg::Type(arg)] = outer.generic_args(db).data(db).as_slice() else {
@@ -2505,8 +2555,41 @@ fn rejected_provider_formation<'db>(
             let assumptions = crate::core::semantic::param_env(db, implementation.into());
             let candidate_trait =
                 resolve_valid_trait_path(db, written, scope, assumptions, &LoweringContext::new())?;
-            if candidate_trait != trait_
-                || refused_family_key(db, written, scope, assumptions, trait_)? != key
+            if candidate_trait != key.trait_ {
+                return None;
+            }
+            let candidate = refused_family_key(db, written, scope, assumptions, candidate_trait)?;
+            if candidate.args.len() != key.args.len()
+                || !candidate
+                    .bindings
+                    .iter()
+                    .map(|(binding, _)| binding)
+                    .eq(key.bindings.iter().map(|(binding, _)| binding))
+            {
+                return None;
+            }
+            let constraints =
+                collect_candidate_constraints(db, implementation.into()).instantiate_identity();
+            let receiver =
+                implementation.admissible_candidate_receiver(db, protocol, constraints)?;
+            let candidate_args = candidate.argument_types(receiver);
+            if candidate_args.iter().any(|ty| ty.has_var(db)) {
+                return None;
+            }
+            // Freshen every written coordinate and the impl's conditions
+            // together, as in an ordinary candidate attempt. This match
+            // produces no trait instance for the refused family.
+            let mut table = UnificationTable::new(db);
+            let instantiated = table.instantiate_with_fresh_vars(RefusedCandidateArguments {
+                args: candidate_args,
+                constraints,
+            });
+            unify_candidate_arguments(&mut table, &instantiated.args, &goal_arguments)?;
+            let constraints = instantiated.constraints.fold_with(db, &mut table);
+            if constraints
+                .list(db)
+                .iter()
+                .any(|&condition| prove(db, solve_cx, condition).is_none())
             {
                 return None;
             }
@@ -2616,6 +2699,8 @@ pub fn native_derive_target<'db>(
 
 /// Resolve a provider through the ordinary trait solver against the written
 /// trait family key after the request's subject has been admitted.
+#[cold]
+#[inline(never)]
 pub fn native_derive_provider<'db>(
     db: &'db dyn HirAnalysisDb,
     request: crate::hir_def::ImplTrait<'db>,
@@ -2627,10 +2712,13 @@ pub fn native_derive_provider<'db>(
 ) -> Result<NativeDeriveProvider<'db>, NativeDeriveProviderError<'db>> {
     use crate::analysis::ty::{
         corelib::resolve_core_trait,
-        evidence::Evidence,
+        diagnostics::{TraitLowerDiag, TyDiagCollection},
+        evidence::{Evidence, ambiguous_provider_impls},
         trait_def::{MethodArgMapError, TraitInstId},
+        trait_resolution::TraitSolveCx,
         ty_check::{
-            GroundTypeAdmissionKind, admit_ground_type_application, admit_header_type_application,
+            AuthoredOperation, GroundTypeAdmissionKind, admit_ground_type_application,
+            admit_header_type_application,
         },
     };
 
@@ -2692,23 +2780,17 @@ pub fn native_derive_provider<'db>(
             if let Some(cause) = failed_derive_family_declaration(db, request, Vec::new()) {
                 return Err(cause);
             }
-            if let Some((operation, diagnostic)) = rejected_provider_formation(
-                db,
-                request,
-                derive,
-                provider_ty,
-                path,
-                trait_,
-                param_idx,
-            ) {
+            if let Some((operation, diagnostic)) =
+                select_refused_provider(db, request, derive, provider_ty, path, trait_, param_idx)
+            {
                 return Err(NativeDeriveProviderError::FamilyFormation {
                     operation: Some(operation),
-                    diagnostic,
+                    diagnostic: Box::new(diagnostic),
                 });
             }
             return Err(NativeDeriveProviderError::FamilyFormation {
                 operation: None,
-                diagnostic: fault.diag(|_| request.span().trait_ref().into()),
+                diagnostic: Box::new(fault.diag(|_| request.span().trait_ref().into())),
             });
         }
         if let Some(cause) = failed_derive_family_declaration(db, request, Vec::new()) {
@@ -2718,6 +2800,35 @@ pub fn native_derive_provider<'db>(
     }
 
     let inst = TraitInstId::new_simple(db, derive, vec![provider_ty, family]);
+    let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+    let candidates = ambiguous_provider_impls(db, solve_cx, inst);
+    if candidates.len() > 1 {
+        let mut conflicts = Vec::new();
+        for implementation in &candidates {
+            for diagnostic in implementation.diags_implementor_validity(db).1 {
+                let TyDiagCollection::TraitLower(TraitLowerDiag::ConflictTraitImpl {
+                    primary,
+                    conflict_with,
+                }) = &diagnostic
+                else {
+                    continue;
+                };
+                if candidates.contains(primary)
+                    && candidates.contains(conflict_with)
+                    && let Some(operation) =
+                        AuthoredOperation::impl_conflict(db, *primary, *conflict_with)
+                    && !conflicts.iter().any(|(existing, _)| *existing == operation)
+                {
+                    conflicts.push((operation, diagnostic));
+                }
+            }
+        }
+        return Err(NativeDeriveProviderError::Ambiguous {
+            request,
+            candidates,
+            conflicts,
+        });
+    }
     let interface_method = derive
         .method_defs(db)
         .get(&IdentId::new(db, "interface".to_string()))

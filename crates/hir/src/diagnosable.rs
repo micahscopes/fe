@@ -2752,11 +2752,14 @@ impl<'db> Trait<'db> {
         }
 
         let owner = GenericParamOwner::Trait(self);
+        if checked.is_empty() {
+            out.extend(owner.diags(db));
+            return out;
+        }
         out.extend(owner.diags_with_const_params(
             db,
             owner.params(db).filter(|view| {
-                checked.is_empty()
-                    || !matches!(view.param, GenericParam::Const(_))
+                !matches!(view.param, GenericParam::Const(_))
                     || crate::analysis::ty::ty_check::AuthoredOperation::const_param_declaration(
                         db, self, view.idx,
                     )

@@ -4160,34 +4160,51 @@ struct S1 {}
 struct S2 {}
 "#;
     let mut db = new_db();
-    for (providers, requests, use_aliases, shared_receiver) in [
-        (&[0][..], &[0][..], false, false),
-        (&[0, 1][..], &[0, 1][..], false, false),
-        (&[1, 0][..], &[0, 1][..], false, false),
-        (&[0, 1][..], &[1, 0][..], true, false),
-        (&[1, 0][..], &[1, 0][..], true, true),
-        (&[1][..], &[0][..], false, true),
+    for (providers, requests, use_aliases, shared_receiver, generic) in [
+        (&[0][..], &[0][..], false, false, false),
+        (&[0, 1][..], &[0, 1][..], false, false, false),
+        (&[1, 0][..], &[0, 1][..], false, false, false),
+        (&[0, 1][..], &[1, 0][..], true, false, false),
+        (&[1, 0][..], &[1, 0][..], true, true, false),
+        (&[1][..], &[0][..], false, true, false),
+        (&[0][..], &[0][..], false, true, true),
+        (&[1, 0][..], &[1, 0][..], true, true, true),
     ] {
         let subjects = [
             ("P1", "S1", "Alias1", 3),
             (if shared_receiver { "P1" } else { "P2" }, "S2", "Alias2", 4),
         ];
-        let mut source = preamble.to_owned();
+        let mut source = if generic {
+            preamble.replace("struct P1 {}", "struct P1<T> {}")
+        } else {
+            preamble.to_owned()
+        };
         let mut headers = [(0, 0); 2];
         for &index in providers {
             let (provider, _, alias, value) = subjects[index];
-            let header = format!("impl Derive<trait Sized2<{value}>> for {provider}");
+            let impl_params = if generic { "<T>" } else { "" };
+            let receiver_args = if generic { "<T>" } else { "" };
+            let header = format!(
+                "impl{impl_params} Derive<trait Sized2<{value}>> for {provider}{receiver_args}"
+            );
             headers[index] = (source.len(), source.len() + header.len());
             writeln!(source, "{header} {{\n    const fn derive(_ ty: Type) -> Code<Item> {{ quote {{ const fn n() -> u256 {{ {value} }} }} }}\n}}").unwrap();
             if use_aliases {
-                writeln!(source, "type {alias} = {provider}").unwrap();
+                let args = if generic { "<u8>" } else { "" };
+                writeln!(source, "type {alias} = {provider}{args}").unwrap();
             }
         }
         let mut requested_at = [0; 2];
         let mut unmatched = 0;
         for &index in requests {
             let (provider, subject, alias, value) = subjects[index];
-            let written = if use_aliases { alias } else { provider };
+            let written = if use_aliases {
+                alias.to_owned()
+            } else if generic {
+                format!("{provider}<u8>")
+            } else {
+                provider.to_owned()
+            };
             requested_at[index] = source.len();
             unmatched += usize::from(!providers.contains(&index));
             writeln!(
@@ -4233,4 +4250,56 @@ struct S2 {}
         }
         assert!(db.generation_inputs().is_empty(&db));
     }
+}
+
+#[test]
+fn overlapping_providers_share_the_ordinary_conflict() {
+    let source = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+trait Tag { fn tag() -> u8 }
+struct Via<T> {}
+impl<T> Derive<trait Tag> for Via<T> {
+    const fn derive(_ ty: Type) -> Code<Item> { quote { fn tag() -> u8 { 1 } } }
+}
+impl Derive<trait Tag> for Via<u8> {
+    const fn derive(_ ty: Type) -> Code<Item> { quote { fn tag() -> u8 { 2 } } }
+}
+
+struct First {}
+impl Tag for First with (Via<u8>)
+struct Second {}
+impl Tag for Second with (Via<u8>)
+fn unrelated() -> u256 { false }
+"#;
+    let mut db = new_db();
+    let file = load_standalone(&mut db, "shared_provider_overlap", source);
+    let failure = prepare_file(&mut db, file).expect_err("an overlap cannot publish");
+    let report = failure.located(&db);
+    assert_eq!(report.matches("error[5-0001]").count(), 1, "{report}");
+    assert_eq!(report.matches("error[8-0000]").count(), 1, "{report}");
+    assert!(!report.contains("19-0000"), "{report}");
+    let conflict = GenerationError::merged_errors([&failure])
+        .iter()
+        .flat_map(|error| error.complete_diagnostics(&db))
+        .find(|diag| diag.error_code.to_string() == "5-0001")
+        .expect("the ordinary provider conflict");
+    let request_starts: Vec<_> = conflict
+        .sub_diagnostics
+        .iter()
+        .filter(|label| label.message == "derive requested here")
+        .map(|label| {
+            let span = label.span.as_ref().unwrap();
+            assert_eq!(span.file, file);
+            usize::from(span.range.start())
+        })
+        .collect();
+    assert_eq!(
+        request_starts,
+        [
+            source.find("impl Tag for First").unwrap(),
+            source.find("impl Tag for Second").unwrap()
+        ],
+        "{report}"
+    );
+    assert!(db.generation_inputs().is_empty(&db));
 }

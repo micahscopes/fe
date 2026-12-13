@@ -452,19 +452,27 @@ pub(crate) fn instantiate_selected_impl<'db>(
     // from the trait's.
     let mut table = UnificationTable::new(db);
     let instantiated = table.instantiate_with_fresh_vars(selected);
-    for (&impl_arg, &arg) in instantiated
-        .trait_inst(db)
-        .args(db)
-        .iter()
-        .zip(inst.args(db))
-    {
-        table.unify(impl_arg, arg).ok()?;
-    }
+    unify_candidate_arguments(
+        &mut table,
+        instantiated.trait_inst(db).args(db),
+        inst.args(db),
+    )?;
     Some(ResolvedImplInstance {
         selected,
         instantiated: instantiated.fold_with(db, &mut table),
         trait_inst: inst.fold_with(db, &mut table),
     })
+}
+
+pub(crate) fn unify_candidate_arguments<'db>(
+    table: &mut UnificationTable<'db>,
+    candidate: &[TyId<'db>],
+    goal: &[TyId<'db>],
+) -> Option<()> {
+    for (&candidate, &goal) in candidate.iter().zip(goal) {
+        table.unify(candidate, goal).ok()?;
+    }
+    Some(())
 }
 
 pub(crate) fn resolve_trait_impl_instance<'db>(
@@ -474,17 +482,38 @@ pub(crate) fn resolve_trait_impl_instance<'db>(
 ) -> Selection<ResolvedImplInstance<'db>> {
     match resolve_trait_impl_instance_query(db, solve_cx, inst) {
         ImplSelection::Unique(resolved) => Selection::Unique(resolved),
-        ImplSelection::Ambiguous => Selection::Ambiguous(IndexSet::new()),
+        ImplSelection::Ambiguous(_) => Selection::Ambiguous(IndexSet::new()),
         ImplSelection::NotFound => Selection::NotFound,
     }
 }
 
-/// An implementation selection, without candidates for an ambiguous one.
+#[salsa::interned]
+#[derive(Debug)]
+struct AmbiguousImpls<'db> {
+    #[returns(ref)]
+    candidates: Vec<ImplementorId<'db>>,
+}
+
+/// An implementation selection. Ordinary proof consumers only need the
+/// presence of ambiguity. Diagnostics can inspect the same recorded attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 enum ImplSelection<'db> {
     Unique(ResolvedImplInstance<'db>),
-    Ambiguous,
+    Ambiguous(AmbiguousImpls<'db>),
     NotFound,
+}
+
+pub(crate) fn ambiguous_impls_for_goal<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    inst: TraitInstId<'db>,
+) -> Option<&'db [ImplementorId<'db>]> {
+    match resolve_trait_impl_instance_query(db, solve_cx, inst) {
+        ImplSelection::Ambiguous(ambiguity) if ambiguity.candidates(db).len() > 1 => {
+            Some(ambiguity.candidates(db))
+        }
+        _ => None,
+    }
 }
 
 /// Call sites and method checks select the same implementations repeatedly.
@@ -505,7 +534,9 @@ fn resolve_trait_impl_instance_query<'db>(
         // selection. Re-unifying each candidate would both fabricate evidence
         // the caller must not consume and attempt to fold inference variables
         // owned by the caller through a fresh local table.
-        Selection::Ambiguous(_) => ImplSelection::Ambiguous,
+        Selection::Ambiguous(candidates) => {
+            ImplSelection::Ambiguous(AmbiguousImpls::new(db, candidates.into_iter().collect()))
+        }
         Selection::NotFound => ImplSelection::NotFound,
     }
 }
@@ -971,12 +1002,14 @@ impl<'db> TraitEnv<'db> {
         db: &'db dyn HirAnalysisDb,
         trait_def: Trait<'db>,
     ) -> Vec<ImplementorId<'db>> {
-        self.impls
-            .get(&trait_def)
-            .into_iter()
-            .flatten()
+        self.authored_impls_for_trait(trait_def)
+            .iter()
             .filter_map(|impl_trait| lower_impl_trait_header(db, *impl_trait))
             .collect()
+    }
+
+    pub(crate) fn authored_impls_for_trait(&self, trait_def: Trait<'db>) -> &[ImplTrait<'db>] {
+        self.impls.get(&trait_def).map_or(&[], Vec::as_slice)
     }
 }
 
