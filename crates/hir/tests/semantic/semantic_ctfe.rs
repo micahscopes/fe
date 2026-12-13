@@ -1227,7 +1227,9 @@ fn signed_mul_no_overflow_i8_neg_neg() {
 fn sem_const_has_type_level_leaf(db: &HirAnalysisTestDb, value: SemConstId<'_>) -> bool {
     match value.value(db) {
         SemConstValue::Unit | SemConstValue::Scalar { .. } => false,
-        SemConstValue::Description(..) | SemConstValue::Meta { .. } => true,
+        SemConstValue::Description(..)
+        | SemConstValue::Meta { .. }
+        | SemConstValue::ItemCode { .. } => true,
         SemConstValue::Tuple { elems, .. } | SemConstValue::Array { elems, .. } => elems
             .iter()
             .copied()
@@ -1242,7 +1244,7 @@ fn sem_const_has_type_level_leaf(db: &HirAnalysisTestDb, value: SemConstId<'_>) 
 fn sem_const_has_abstract_scalar_leaf(db: &HirAnalysisTestDb, value: SemConstId<'_>) -> bool {
     match value.value(db) {
         SemConstValue::Unit | SemConstValue::Description(..) => false,
-        SemConstValue::Meta { .. } => false,
+        SemConstValue::Meta { .. } | SemConstValue::ItemCode { .. } => false,
         SemConstValue::Scalar { ty, .. } => ty.pretty_print(db) == "{integer}",
         SemConstValue::Tuple { elems, .. } | SemConstValue::Array { elems, .. } => elems
             .iter()

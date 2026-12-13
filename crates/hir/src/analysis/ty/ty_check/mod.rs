@@ -2303,7 +2303,7 @@ pub fn func_is_compile_time_only<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db
             } => callable,
         };
         if let Some(callee) =
-            callable_is_compile_time_only(db, body.scope(), body_assumptions, &callable)
+            callable_is_compile_time_only(db, body.scope(), body_assumptions, callable)
             && callee != func
         {
             return true;
