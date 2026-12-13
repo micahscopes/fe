@@ -2227,6 +2227,43 @@ pub struct WrittenDeriveProviderType<'db>(
     crate::analysis::semantic::PackageEvidence<'db>,
 );
 
+impl<'db> WrittenDeriveProviderType<'db> {
+    /// Checks a provider declaration's receiver even when its family key cannot form.
+    pub fn matches_impl_receiver(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        implementation: crate::hir_def::ImplTrait<'db>,
+    ) -> bool {
+        use crate::analysis::{
+            name_resolution::resolve_valid_trait_path,
+            ty::{const_ty::LoweringContext, corelib::resolve_core_trait, unify::UnificationTable},
+        };
+        let scope = implementation.scope();
+        let (Some(derive), Some(path)) = (
+            resolve_core_trait(db, scope, &["derive", "Derive"]),
+            implementation
+                .trait_ref(db)
+                .to_opt()
+                .and_then(|reference| reference.path(db).to_opt()),
+        ) else {
+            return false;
+        };
+        let assumptions = crate::core::semantic::param_env(db, implementation.into());
+        if resolve_valid_trait_path(db, path, scope, assumptions, &LoweringContext::new())
+            != Some(derive)
+        {
+            return false;
+        }
+        let receiver = implementation.ty(db);
+        if receiver.has_invalid(db) {
+            return false;
+        }
+        let mut table = UnificationTable::new(db);
+        let receiver = table.instantiate_with_fresh_vars(receiver);
+        table.unify(receiver, self.0).is_ok()
+    }
+}
+
 /// Check the bare provider path independently of the requested trait and subject.
 pub fn native_derive_provider_type<'db>(
     db: &'db dyn HirAnalysisDb,

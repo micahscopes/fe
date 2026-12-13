@@ -1286,8 +1286,21 @@ fn recover_authored_diagnostics(
         let module = db.top_mod_in(file, stage);
         for diagnostic in passes.run_on_module(db, module) {
             let mut complete = diagnostic.to_complete(db);
-            if let Some(parameter) = diagnostic.family_const_parameter(db) {
-                attach_family_requests(db, error, &parameter, &mut complete);
+            if let Some(parameter) = diagnostic.family_const_parameter(db)
+                && let Some(primary) = complete.first_span()
+                && let Some(implementation) =
+                    module
+                        .all_impl_traits(db)
+                        .iter()
+                        .copied()
+                        .find(|implementation| {
+                            implementation.span().resolve(db).is_some_and(|header| {
+                                header.file == primary.file
+                                    && header.range.contains_range(primary.range)
+                            })
+                        })
+            {
+                attach_family_requests(db, error, &parameter, implementation, &mut complete);
             }
             authored.push(recovered_diagnostic(db, url, complete));
         }
@@ -1301,6 +1314,7 @@ fn attach_family_requests(
     db: &DriverDataBase,
     error: &mut GenerationError,
     parameter: &Span,
+    implementation: ImplTrait<'_>,
     diagnostic: &mut CompleteDiagnostic,
 ) -> bool {
     let take_request = |failure: &mut GenerationError| {
@@ -1309,6 +1323,18 @@ fn attach_family_requests(
         }
         let request = failure.details.request.as_ref()?;
         let file = db.workspace().get(db, &request.url)?;
+        let root = scan_syntax(db, file)?;
+        let authored = root
+            .syntax()
+            .descendants()
+            .filter_map(ast::ImplTrait::cast)
+            .find(|header| header.syntax().text_range() == request.range)?;
+        let request_module = db.top_mod_in(file, Stage::InterfaceInput);
+        let authored = hir::core::meta::authored_derive_request(db, request_module, &authored)?;
+        let provider = hir::core::meta::native_derive_provider_type(db, authored).ok()?;
+        if !provider.matches_impl_receiver(db, implementation) {
+            return None;
+        }
         let span = Span::new(file, request.range, SpanKind::Original);
         failure.details.unavailable_family_parameter = None;
         failure.details.declaration_diagnostic = true;
@@ -1402,7 +1428,8 @@ fn recover_dependency_family_diagnostics(
                         continue;
                     };
                     let mut complete = diagnostic.to_complete(db);
-                    if attach_family_requests(db, error, &parameter, &mut complete) {
+                    if attach_family_requests(db, error, &parameter, implementation, &mut complete)
+                    {
                         recovered.push(
                             recovered_diagnostic(db, &url, complete)
                                 .with_operation(Some(operation)),
