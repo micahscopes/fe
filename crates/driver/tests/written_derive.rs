@@ -3822,8 +3822,10 @@ pub const fn answer() -> u256 {
                             .filter(|denial| {
                                 let start = usize::from(denial.range().start());
                                 shared_text[start..].starts_with("impl Tag for Subject with")
-                                    && denial.cause.contains(application)
-                                    && denial.cause.contains("leaf")
+                                    && denial.authored_diagnostic().is_some_and(|diagnostic| {
+                                        diagnostic.message.contains(application)
+                                            && diagnostic.message.contains("leaf")
+                                    })
                             })
                             .count(),
                         1,

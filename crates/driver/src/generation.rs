@@ -1782,9 +1782,10 @@ fn evaluate_provider_instance<'db>(
                 .as_ref()
                 .and_then(|config| config.metadata.name.clone())
                 .map_or_else(|| denial.root.base(db).to_string(), |name| name.to_string());
-            diagnostic
-                .notes
-                .push(format!("application `{application}` requested this derive"));
+            diagnostic.message = format!(
+                "{} (derive requested by application `{application}`)",
+                diagnostic.message
+            );
             let mut failure = error(
                 range,
                 db.format_ordered_diagnostics(std::slice::from_ref(&diagnostic)),
