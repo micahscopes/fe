@@ -47,7 +47,7 @@ use crate::analysis::{
         trait_lower::{
             TraitRefLowerError, complete_candidate_impl_assoc_ty, complete_impl_assoc_ty,
             lower_candidate_impl_assoc_ty, lower_checked_impl_assoc_ty, lower_trait_ref,
-            lower_trait_ref_impl_with_minter, lower_trait_ref_with_minter,
+            lower_trait_ref_impl_with_minter, lower_trait_ref_with_minter, with_impl_assoc_ty,
         },
         trait_resolution::{
             GoalSatisfiability, PredicateListId, TraitSolveCx, constraint::collect_constraints,
@@ -2356,6 +2356,9 @@ fn resolve_type_member<'db>(
                 ConstBodyLowering::Deferred => impl_trait.candidate_trait_inst_result(db).ok()?,
             };
             if lowering_cx.impl_assoc_type() == Some(impl_trait) {
+                if impl_trait.has_disputed_assoc_type(db, trait_inst.def(db), ident) {
+                    return trait_inst.project_assoc_ty(db, ident);
+                }
                 match lowering_cx.const_bodies() {
                     ConstBodyLowering::Eager => lower_checked_impl_assoc_ty(db, impl_trait, ident),
                     ConstBodyLowering::Deferred => {
@@ -3207,20 +3210,26 @@ fn find_associated_type_in_mode<'db>(
                     assumptions,
                     &report_blocked,
                 ) {
-                    let impl_ = match const_bodies {
-                        ConstBodyLowering::Eager => {
-                            let Some(impl_) = complete_impl_assoc_ty(db, impl_, name) else {
-                                continue;
-                            };
-                            impl_
-                        }
+                    let completed = match const_bodies {
+                        ConstBodyLowering::Eager => complete_impl_assoc_ty(db, impl_, name),
                         ConstBodyLowering::Deferred => {
-                            let Some(impl_) = complete_candidate_impl_assoc_ty(db, impl_, name)
-                            else {
-                                continue;
-                            };
-                            impl_
+                            complete_candidate_impl_assoc_ty(db, impl_, name)
                         }
+                    };
+                    let Some(impl_) = completed.or_else(|| {
+                        let ImplementorOrigin::Hir(origin) = impl_.origin(db) else {
+                            return None;
+                        };
+                        let inst = impl_.trait_(db);
+                        if !origin.has_disputed_assoc_type(db, inst.def(db), name) {
+                            return None;
+                        }
+                        // The declaration is known even though selecting its
+                        // definition is blocked. Keep its symbolic projection.
+                        let projection = inst.project_assoc_ty(db, name)?;
+                        Some(with_impl_assoc_ty(db, impl_, name, projection))
+                    }) else {
+                        continue;
                     };
                     if let Some(Some((inst, assoc_ty))) =
                         cx.with_impl_assoc_ty(impl_, lhs_ty, name, |cx, inst, assoc_ty| {

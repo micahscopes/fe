@@ -224,6 +224,9 @@ pub(crate) fn complete_impl_assoc_ty_status<'db>(
             AssocTyCompletion::Absent
         };
     }
+    if impl_trait.has_disputed_assoc_type(db, implementor.trait_def(db), name) {
+        return AssocTyCompletion::Pending(impl_trait);
+    }
     let Some(ty) = lower_checked_impl_assoc_ty(db, impl_trait, name) else {
         return AssocTyCompletion::Absent;
     };
@@ -293,6 +296,9 @@ pub(crate) fn complete_candidate_impl_assoc_ty_status<'db>(
             AssocTyCompletion::Absent
         };
     }
+    if impl_trait.has_disputed_assoc_type(db, implementor.trait_def(db), name) {
+        return AssocTyCompletion::Pending(impl_trait);
+    }
     let Some(ty) = lower_candidate_impl_assoc_ty(db, impl_trait, name) else {
         return AssocTyCompletion::Absent;
     };
@@ -313,7 +319,7 @@ pub(crate) fn complete_candidate_impl_assoc_ty<'db>(
     }
 }
 
-fn with_impl_assoc_ty<'db>(
+pub(crate) fn with_impl_assoc_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     implementor: ImplementorId<'db>,
     name: IdentId<'db>,

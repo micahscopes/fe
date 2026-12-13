@@ -41,7 +41,7 @@ use hir::{
         },
     },
     core::meta::{NativeDeriveProvider, NativeDeriveProviderError, TypeHandle},
-    hir_def::HirIngot,
+    hir_def::{HirIngot, ImplTrait},
     span::LazySpan,
 };
 use parser::ast::{self, prelude::*};
@@ -948,37 +948,95 @@ impl SelectedProviderRecord {
     }
 }
 
+fn member_diagnostic(
+    db: &DriverDataBase,
+    url: &url::Url,
+    impl_trait: ImplTrait<'_>,
+    context: &str,
+    diagnostic: CompleteDiagnostic,
+) -> GenerationError {
+    let range = diagnostic
+        .first_span()
+        .map_or_else(|| parser::TextRange::empty(0.into()), |span| span.range);
+    let error = diagnostic_error(
+        db,
+        &[diagnostic],
+        GenerationError::simple(url.clone(), range, context.into()),
+    );
+    if impl_trait.derive_provider(db).is_some()
+        && let Some(request) = impl_trait.span().resolve(db)
+        && let Some(request_url) = request.file.url(db)
+    {
+        error.for_request(request_url, request.range)
+    } else {
+        error
+    }
+}
+
+fn check_generated_interfaces(
+    db: &DriverDataBase,
+    unit_files: &[url::Url],
+) -> Result<(), GenerationError> {
+    let mut errors = Vec::new();
+    let mut requests = Vec::new();
+    for url in unit_files {
+        let file = db
+            .workspace()
+            .get(db, url)
+            .expect("database keeps every authored file");
+        let module = db.top_mod_in(file, Stage::ClosedInterface);
+        for &impl_trait in module.all_impl_traits(db) {
+            if impl_trait.derive_provider(db).is_some() {
+                requests.push((url, impl_trait));
+                errors.extend(
+                    impl_trait
+                        .diags_generated_interface(db)
+                        .into_iter()
+                        .filter(|diagnostic| diagnostic.severity() == Severity::Error)
+                        .map(|diagnostic| {
+                            member_diagnostic(
+                                db,
+                                url,
+                                impl_trait,
+                                "derived interface cannot close",
+                                diagnostic.to_complete(db),
+                            )
+                        }),
+                );
+            }
+        }
+    }
+    if !errors.is_empty() {
+        // Before discarding the candidate, check the RHS occurrences that
+        // ordinary interface conformance would check on the success path.
+        for (url, impl_trait) in requests {
+            errors.extend(
+                impl_trait
+                    .diags_rejected_interface_contents(db)
+                    .into_iter()
+                    .map(|diagnostic| {
+                        member_diagnostic(
+                            db,
+                            url,
+                            impl_trait,
+                            "derived interface member has errors",
+                            diagnostic.to_complete(db),
+                        )
+                    }),
+            );
+        }
+    }
+    GenerationError::combine(errors).map_or(Ok(()), Err)
+}
+
 fn check_member_conformance(
     db: &DriverDataBase,
     unit_files: &[url::Url],
     stage: Stage,
 ) -> Result<(), GenerationError> {
-    use hir::hir_def::ImplTrait;
-
     let checking_body = stage == Stage::Prepared;
     let mut errors = Vec::new();
     let mut completed = Vec::new();
-    let report = |url: &url::Url,
-                  impl_trait: ImplTrait<'_>,
-                  context: &str,
-                  diagnostic: CompleteDiagnostic| {
-        let range = diagnostic
-            .first_span()
-            .map_or_else(|| parser::TextRange::empty(0.into()), |span| span.range);
-        let error = diagnostic_error(
-            db,
-            &[diagnostic],
-            GenerationError::simple(url.clone(), range, context.into()),
-        );
-        if impl_trait.derive_provider(db).is_some()
-            && let Some(request) = impl_trait.span().resolve(db)
-            && let Some(request_url) = request.file.url(db)
-        {
-            error.for_request(request_url, request.range)
-        } else {
-            error
-        }
-    };
     for url in unit_files {
         let file = db
             .workspace()
@@ -1006,7 +1064,7 @@ fn check_member_conformance(
                     .into_iter()
                     .map(|diagnostic| diagnostic.to_complete(db))
                     .filter(|diagnostic| diagnostic.severity == Severity::Error)
-                    .map(|diagnostic| report(url, impl_trait, context, diagnostic)),
+                    .map(|diagnostic| member_diagnostic(db, url, impl_trait, context, diagnostic)),
             );
         }
     }
@@ -1025,7 +1083,8 @@ fn check_member_conformance(
                     .chain(consts)
                     .filter(|diagnostic| diagnostic.severity() == Severity::Error)
                     .map(|diagnostic| {
-                        report(
+                        member_diagnostic(
+                            db,
                             url,
                             impl_trait,
                             "derived member body has errors",
@@ -1193,6 +1252,7 @@ fn prepare_unit_in_stages(
     // Check Stage-1 interface lowering and ordinary header/coherence rules in
     // `Stage::ClosedInterface` before evaluating any Stage-2 body provider.
     check_stage_lowering(db, unit_files, Stage::ClosedInterface)?;
+    check_generated_interfaces(db, unit_files)?;
     progress.headers_checked = true;
     check_member_conformance(db, unit_files, Stage::ClosedInterface)?;
     progress.closed_interfaces = stage1_plans;

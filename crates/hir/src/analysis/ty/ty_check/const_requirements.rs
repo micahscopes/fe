@@ -2210,7 +2210,30 @@ pub(crate) fn written_provider_type_check<'db>(
     db: &'db dyn HirAnalysisDb,
     request: ImplTrait<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
-    let region = WrittenTypeRegion::new(db, ItemKind::ImplTrait(request), true);
+    let region = WrittenTypeRegion::new(
+        db,
+        ItemKind::ImplTrait(request),
+        WrittenRegionKind::Provider,
+    );
+    written_type_region_diags(db, region)
+}
+
+pub(crate) fn written_generated_interface_type_check<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: ImplTrait<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
+    let region = WrittenTypeRegion::new(
+        db,
+        ItemKind::ImplTrait(request),
+        WrittenRegionKind::GeneratedInterface,
+    );
+    written_type_region_diags(db, region)
+}
+
+fn written_type_region_diags<'db>(
+    db: &'db dyn HirAnalysisDb,
+    region: WrittenTypeRegion<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
     written_type_bounds_query(db, region)
         .diags
         .iter()
@@ -2428,12 +2451,19 @@ fn collect_written_type_trust_goals<'db>(
         }
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+enum WrittenRegionKind {
+    Item,
+    Provider,
+    GeneratedInterface,
+}
+
 #[salsa::interned]
 struct WrittenTypeRegion<'db> {
     #[returns(copy)]
     item: ItemKind<'db>,
     #[returns(copy)]
-    provider_only: bool,
+    kind: WrittenRegionKind,
 }
 
 /// The types written in `item` itself, and the anonymous constants written
@@ -2446,7 +2476,10 @@ pub(super) fn written_types<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db [WrittenEntry<'db>] {
-    written_types_query(db, WrittenTypeRegion::new(db, item, false))
+    written_types_query(
+        db,
+        WrittenTypeRegion::new(db, item, WrittenRegionKind::Item),
+    )
 }
 
 #[salsa::tracked]
@@ -2467,7 +2500,10 @@ pub(super) fn written_type_sites<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
 ) -> &'db [WrittenEntry<'db>] {
-    written_type_sites_query(db, WrittenTypeRegion::new(db, ItemKind::Body(body), false))
+    written_type_sites_query(
+        db,
+        WrittenTypeRegion::new(db, ItemKind::Body(body), WrittenRegionKind::Item),
+    )
 }
 
 #[salsa::tracked]
@@ -2800,15 +2836,27 @@ fn collect_written<'db>(
         in_untyped_const: false,
         type_depth: 0,
     };
-    if region.provider_only(db) {
-        if let ItemKind::ImplTrait(request) = root
-            && let Some(ty) = request.derive_provider_ty(db)
-        {
-            let span = LazyTySpan::from_written_path(request.span().derive_provider());
-            collector.visit_ty(&mut VisitorCtxt::new(db, request.scope(), span), ty);
+    match (region.kind(db), root) {
+        (WrittenRegionKind::Provider, ItemKind::ImplTrait(request)) => {
+            if let Some(ty) = request.derive_provider_ty(db) {
+                let span = LazyTySpan::from_written_path(request.span().derive_provider());
+                collector.visit_ty(&mut VisitorCtxt::new(db, request.scope(), span), ty);
+            }
         }
-    } else {
-        collector.visit_item(&mut VisitorCtxt::with_item(db, root), root);
+        (WrittenRegionKind::GeneratedInterface, ItemKind::ImplTrait(request)) => {
+            for (idx, def) in request.types(db).iter().enumerate() {
+                if def.generated.is_some()
+                    && let Some(ty) = def.type_ref.to_opt()
+                {
+                    let span = request.span().associated_type(idx).ty();
+                    collector.visit_ty(&mut VisitorCtxt::new(db, request.scope(), span), ty);
+                }
+            }
+        }
+        (WrittenRegionKind::Item, _) => {
+            collector.visit_item(&mut VisitorCtxt::with_item(db, root), root);
+        }
+        _ => {}
     }
     collector.entries
 }
@@ -2882,7 +2930,7 @@ fn written_type_check<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db Vec<FuncBodyDiag<'db>> {
-    &written_type_check_query(db, WrittenTypeRegion::new(db, item, false)).diags
+    &written_type_check_query(db, WrittenTypeRegion::new(db, item, WrittenRegionKind::Item)).diags
 }
 
 /// The unsafe code used by the evaluations that discharging the requirements
@@ -2891,7 +2939,7 @@ pub(crate) fn declared_requirement_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db [(DynLazySpan<'db>, PackageEvidence<'db>)] {
-    &written_type_check_query(db, WrittenTypeRegion::new(db, item, false)).evidence
+    &written_type_check_query(db, WrittenTypeRegion::new(db, item, WrittenRegionKind::Item)).evidence
 }
 
 /// The requirement check of the types written in an item.
@@ -3016,7 +3064,10 @@ pub(crate) fn written_type_bounds<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db WrittenTypeBounds<'db> {
-    written_type_bounds_query(db, WrittenTypeRegion::new(db, item, false))
+    written_type_bounds_query(
+        db,
+        WrittenTypeRegion::new(db, item, WrittenRegionKind::Item),
+    )
 }
 
 #[salsa::tracked(returns(ref), cycle_initial = written_type_bounds_cycle_initial)]

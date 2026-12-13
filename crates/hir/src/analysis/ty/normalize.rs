@@ -317,6 +317,13 @@ pub(crate) fn impl_assoc_ty_diverges<'db>(
     impl_: ImplTrait<'db>,
     name: IdentId<'db>,
 ) -> bool {
+    if impl_.derive_provider(db).is_some()
+        && impl_.top_mod(db).stage(db) == common::ingot::Stage::ClosedInterface
+        && let Some(trait_) = impl_.trait_def(db)
+        && impl_.has_disputed_assoc_type(db, trait_, name)
+    {
+        return false;
+    }
     let Some(ty) = impl_
         .assoc_types(db)
         .find(|view| view.name(db) == Some(name))
@@ -649,7 +656,12 @@ impl<'db> TypeNormalizer<'db> {
                         ) {
                             ProjectionStep::Limit => None,
                             ProjectionStep::PendingProvider(request)
-                                if self.scope.top_mod(db).stage(db).is_diagnostics() =>
+                                if self.scope.top_mod(db).stage(db).is_diagnostics()
+                                    || request.has_disputed_assoc_type(
+                                        db,
+                                        folded_assoc.trait_.def(db),
+                                        folded_assoc.name,
+                                    ) =>
                             {
                                 Some(TyId::invalid(
                                     db,

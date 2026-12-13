@@ -4998,12 +4998,16 @@ impl<'db> ImplTrait<'db> {
         let mut types: IndexMap<_, _> = self
             .assoc_types(db)
             .filter_map(|view| {
+                let name = view.name(db);
+                if name.is_some_and(|name| self.has_disputed_assoc_type(db, trait_def, name)) {
+                    return None;
+                }
                 let ty = if defer_const_bodies {
                     view.candidate_ty(db)
                 } else {
                     view.ty(db)
                 };
-                let (name, ty) = view.name(db).zip(ty)?;
+                let (name, ty) = name.zip(ty)?;
                 Some((name, sanitize(name, ty)))
             })
             .collect();
@@ -5013,12 +5017,16 @@ impl<'db> ImplTrait<'db> {
         // (including Self). This ensures defaults like `type Output = Self` resolve
         // to the implementor's concrete self type rather than remaining as `Self`.
         for view in trait_def.assoc_types(db) {
+            let name = view.name(db);
+            if name.is_some_and(|name| self.has_disputed_assoc_type(db, trait_def, name)) {
+                continue;
+            }
             let default = if defer_const_bodies {
                 view.candidate_default_ty(db)
             } else {
                 view.default_ty(db)
             };
-            let (Some(name), Some(default)) = (view.name(db), default) else {
+            let (Some(name), Some(default)) = (name, default) else {
                 continue;
             };
 
@@ -5059,6 +5067,47 @@ impl<'db> ImplTrait<'db> {
     ) -> impl Iterator<Item = ImplAssocTypeView<'db>> + 'db {
         let len = self.types(db).len();
         (0..len).map(move |idx| ImplAssocTypeView { owner: self, idx })
+    }
+
+    /// Written claims of one member kind, before any equations are selected.
+    pub(crate) fn assoc_type_claims(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        is_shape: bool,
+    ) -> impl Iterator<Item = (IdentId<'db>, crate::span::DynLazySpan<'db>)> + 'db {
+        let callable_output = (!is_shape && self.callable_output_conflicts(db)).then(|| {
+            let args = self.span().trait_ref().path().segment(0).generic_args();
+            let result = args.arg(1).into_assoc_type_arg().ty();
+            (crate::analysis::ty::closure::out_ident(db), result.into())
+        });
+        callable_output
+            .into_iter()
+            .chain(
+                self.types(db)
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(idx, def)| {
+                        let name = def.name.to_opt().filter(|_| def.is_shape == is_shape)?;
+                        Some((name, self.span().associated_type(idx).name().into()))
+                    }),
+            )
+    }
+
+    /// A projection through competing tentative claims has no selected definition.
+    pub(crate) fn has_disputed_assoc_type(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        trait_: Trait<'db>,
+        name: IdentId<'db>,
+    ) -> bool {
+        self.derive_provider(db).is_some()
+            && self.top_mod(db).stage(db) == common::ingot::Stage::ClosedInterface
+            && trait_.assoc_ty(db, name).is_some_and(|decl| {
+                self.assoc_type_claims(db, decl.is_shape())
+                    .filter(|(candidate, _)| *candidate == name)
+                    .nth(1)
+                    .is_some()
+            })
     }
 
     /// Iterate associated const definitions in this impl-trait block as views.
@@ -5239,6 +5288,10 @@ pub struct ImplAssocTypeView<'db> {
 }
 
 impl<'db> ImplAssocTypeView<'db> {
+    pub(crate) fn is_generated(self, db: &'db dyn HirDb) -> bool {
+        self.owner.types(db)[self.idx].generated.is_some()
+    }
+
     pub fn name(self, db: &'db dyn HirDb) -> Option<IdentId<'db>> {
         self.owner.types(db)[self.idx].name.to_opt()
     }

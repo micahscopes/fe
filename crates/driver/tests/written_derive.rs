@@ -224,6 +224,23 @@ CHECK
             assert!(db.generation_inputs().is_empty(&db));
         }
 
+        if declaration == "type Value" {
+            let surplus = input(
+                left,
+                &format!("{right}\n            type Extra = bool\n            type Extra = u256"),
+                "",
+            );
+            let file = load_standalone(&mut db, "duplicate_generated_member", &surplus);
+            let error = prepare_file(&mut db, file).expect_err("the interface has invalid fills");
+            let report = error.located(&db);
+            assert!(report.contains(message), "{report}");
+            assert_eq!(report.matches("error[6-0023]").count(), 2, "{report}");
+            assert!(
+                !report.contains("duplicate definition of `Extra`"),
+                "{report}"
+            );
+        }
+
         for (fill, value, ty) in [(left, "3", "bool"), (right, "7", "u256")] {
             let check = match declaration {
                 "type Value" => format!("fn actual(x: {ty}) -> <Subject as Label>::Value {{ x }}"),
@@ -3365,4 +3382,215 @@ const fn answer() -> u256 {
         1,
         "{diagnostics}"
     );
+}
+
+#[test]
+fn failed_interfaces_report_independent_contents_before_recovery() {
+    let template = r#"
+use core::derive::Derive
+use core::meta::{Code, Item, Type, empty}
+
+trait Allowed {}
+impl Allowed for u256 {}
+struct Bounded<T: Allowed> {}
+struct Fixed<const N: usize> {}
+trait Label {
+    type Value = bool
+    type Other
+}
+struct Subject {}
+struct Writer {}
+impl Derive<trait Label> for Writer {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        quote {
+            MEMBERS
+        }
+    }
+
+    const fn derive(_ ty: Type) -> Code<Item> {
+        assert(false)
+        empty<Item>()
+    }
+}
+impl Label for Subject with (Writer)
+"#;
+    let known = "type Value = u256";
+    let duplicate = "type Value = bool";
+    let bad_value = "type Value = String<u8>";
+    let bad_other = "type Other = MissingQuotedType";
+    let bounded_other = "type Other = Bounded<bool>";
+    let good_other = "type Other = u256";
+    let mut db = new_db();
+    let check =
+        |db: &mut DriverDataBase, members: &[&str], codes: &[(&str, usize)], other_request| {
+            let mut source = template.replace("MEMBERS", &members.join("\n            "));
+            if other_request {
+                source.push_str("\nstruct Second {}\nimpl Label for Second with (Writer)\n");
+            }
+            let file = load_standalone(db, "rejected_interface_contents", &source);
+            let failure =
+                prepare_file(db, file).expect_err("the candidate must remain unpublished");
+            let report = failure.located(db);
+            let count: usize = codes.iter().map(|(_, count)| count).sum();
+            assert_eq!(report.matches("error[").count(), count, "{report}");
+            for &(code, expected) in codes {
+                assert_eq!(
+                    report.matches(&format!("error[{code}]")).count(),
+                    expected,
+                    "{report}"
+                );
+            }
+            assert!(!report.contains("assertion failed"), "{report}");
+            assert!(db.generation_inputs().is_empty(db), "{report}");
+            report
+        };
+
+    for (first, second) in [(known, duplicate), (duplicate, known)] {
+        let report = check(
+            &mut db,
+            &[first, second, bad_other],
+            &[("5-0007", 2), ("2-0002", 2)],
+            true,
+        );
+        assert_eq!(
+            report.matches("for the derive requested at").count(),
+            4,
+            "{report}"
+        );
+        check(
+            &mut db,
+            &[first, second, bounded_other],
+            &[("5-0007", 1), ("6-0003", 1)],
+            false,
+        );
+        check(
+            &mut db,
+            &[first, second, "type Other = Fixed<true>"],
+            &[("5-0007", 1), ("3-0011", 1)],
+            false,
+        );
+        check(
+            &mut db,
+            &[first, second],
+            &[("5-0007", 1), ("6-0012", 1)],
+            false,
+        );
+        for read in [
+            "type Other = Bounded<Self::Value>",
+            "type Other = Bounded<Subject::Value>",
+            "type Other = Bounded<<Subject as Label>::Value>",
+        ] {
+            check(&mut db, &[first, second, read], &[("5-0007", 1)], false);
+        }
+    }
+    for (first, second) in [(known, bad_value), (bad_value, known)] {
+        check(
+            &mut db,
+            &[first, second, good_other],
+            &[("5-0007", 1), ("3-0012", 1)],
+            false,
+        );
+    }
+    check(&mut db, &[known, bad_other], &[("2-0002", 1)], false);
+    check(&mut db, &[known, bounded_other], &[("6-0003", 1)], false);
+    check(
+        &mut db,
+        &[known, duplicate, good_other],
+        &[("5-0007", 1)],
+        false,
+    );
+
+    let fixed = template
+        .replace(
+            "MEMBERS",
+            "type Value = u256\n            type Other = Bounded<Self::Value>",
+        )
+        .replace("        assert(false)\n", "");
+    prepare_and_check_standalone(&mut db, "rejected_interface_contents", &fixed);
+    let defaulted = fixed.replace(
+        "type Value = u256\n            type Other = Bounded<Self::Value>",
+        "type Other = u256",
+    );
+    prepare_and_check_standalone(&mut db, "rejected_interface_contents", &defaulted);
+
+    let callable = r#"
+use core::derive::Derive
+use core::functional::Fn
+use core::meta::{Code, Item, Type}
+struct Subject {}
+struct Writer {}
+impl Derive<trait Fn(own u256) -> u256> for Writer {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        quote { type Out = MissingQuotedType }
+    }
+}
+impl Fn(own u256) -> u256 for Subject with (Writer)
+"#;
+    let file = load_standalone(&mut db, "rejected_callable_output", callable);
+    let report = prepare_file(&mut db, file)
+        .expect_err("unclean output")
+        .located(&db);
+    for code in ["5-0007", "2-0002"] {
+        assert_eq!(
+            report.matches(&format!("error[{code}]")).count(),
+            1,
+            "{report}"
+        );
+    }
+
+    let authored = r#"
+trait Label {
+    type Value = bool
+    type Other
+}
+struct Subject {}
+impl Label for Subject {
+    type Value = String<u8>
+    type Value = u256
+    type Other = MissingQuotedType
+}
+"#;
+    let file = load_standalone(&mut db, "ordinary_interface_contents", authored);
+    let report = collect_file_diagnostics(&db, file);
+    for code in ["5-0007", "3-0012", "2-0002"] {
+        assert_eq!(
+            report.matches(&format!("error[{code}]")).count(),
+            1,
+            "{report}"
+        );
+    }
+
+    let symbolic = r#"
+use core::derive::Derive
+use core::meta::{Code, Item, Type, type_of}
+
+trait Allowed {}
+impl Allowed for u256 {}
+struct Bounded<T: Allowed> { value: T }
+trait Label<T> {
+    type Output
+    const fn consume(_ value: Self::Output) -> u256
+}
+struct Subject<T> {}
+struct Writer<T> {}
+
+impl<T: Allowed> Derive<trait Label<T>> for Writer<T> {
+    const fn interface(_ subject: Type) -> Code<Item> {
+        let ty = type_of<T>()
+        quote { type Output = Bounded<${ty}> }
+    }
+    const fn derive(_ subject: Type) -> Code<Item> {
+        quote { const fn consume(_ value: Self::Output) -> u256 { 7 } }
+    }
+}
+
+impl<T: Allowed> Label<T> for Subject<T> with (Writer<T>)
+
+const fn answer() -> u256 {
+    let value: Bounded<u256> = Bounded { value: 3 }
+    <Subject<u256> as Label<u256>>::consume(value)
+}
+"#;
+    let file = prepare_and_check_standalone(&mut db, "symbolic_interface_bounds", symbolic);
+    assert_eq!(eval_const(&db, file, "answer"), "7");
 }

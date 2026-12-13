@@ -45,10 +45,10 @@ use crate::analysis::ty::binder::Binder;
 use crate::analysis::ty::trait_def::{ImplementorId, impls_for_trait_def};
 use crate::semantic::{
     EffectRequirementKey, FieldView, FuncParamView, ImplAssocTypeView, InherentImplAdmissibility,
-    VariantView, WherePredicateBoundView, WherePredicateView, assoc_ty_value_diags,
-    constraints_for, has_access_in_every_impl, header_constraints_for, lower_hir_kind_local,
-    param_env, returned_shapes, shape_contract_diag, signature_mentions_maybe_mut,
-    trait_returns_shape, trait_self_predicate,
+    TraitAssocTypeView, VariantView, WherePredicateBoundView, WherePredicateView,
+    assoc_ty_value_diags, constraints_for, has_access_in_every_impl, header_constraints_for,
+    lower_hir_kind_local, param_env, returned_shapes, shape_contract_diag,
+    signature_mentions_maybe_mut, trait_returns_shape, trait_self_predicate,
 };
 
 /// Unified "pull" diagnostics surface for HIR items and views.
@@ -1408,30 +1408,25 @@ impl<'db> ImplTrait<'db> {
         self.implementor_with_errors(db)
     }
 
-    /// Diagnostics for duplicate associated types, shapes, consts, and effect
-    /// rows within this `impl Trait` block (duplicate methods are reported by
-    /// `diags_method_conformance`, which accounts for `mut?` dual bodies).
-    pub fn diags_duplicate_members(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
+    fn diags_duplicate_interface_members(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        declared: Option<Trait<'db>>,
+    ) -> Vec<TyDiagCollection<'db>> {
         let mut diags = Vec::new();
-        // The result is the second argument in the callable syntax's span.
-        let header_output = self.callable_output_conflicts(db).then(|| {
-            let args = self.span().trait_ref().path().segment(0).generic_args();
-            let result = args.arg(1).into_assoc_type_arg().ty();
-            (ty::closure::out_ident(db), result.into())
-        });
+        let admits = |name, is_shape| {
+            declared.is_none_or(|trait_| {
+                trait_
+                    .assoc_ty(db, name)
+                    .is_some_and(|decl| decl.is_shape() == is_shape)
+            })
+        };
         for is_shape in [false, true] {
-            let body_types = self.types(db).iter().enumerate().filter_map(|(idx, t)| {
-                let name = t.name.to_opt().filter(|_| t.is_shape == is_shape)?;
-                Some((name, self.span().associated_type(idx).name().into()))
-            });
-            let header = header_output.iter().filter(|_| !is_shape).cloned();
-            diags_duplicate_names(header.chain(body_types), &mut diags);
+            let claims = self
+                .assoc_type_claims(db, is_shape)
+                .filter(|(name, _)| admits(*name, is_shape));
+            diags_duplicate_names(claims, &mut diags);
         }
-        diags_duplicate_names(
-            self.assoc_consts(db)
-                .filter_map(|c| c.name(db).map(|n| (n, c.span().name().into()))),
-            &mut diags,
-        );
         diags_duplicate_names(
             self.rows(db).iter().enumerate().filter_map(|(idx, r)| {
                 r.name
@@ -1443,18 +1438,66 @@ impl<'db> ImplTrait<'db> {
         diags
     }
 
-    /// Diagnostics for missing associated types and types not declared in the trait.
-    pub fn diags_assoc_types(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
+    /// Check slot claims and the written requirements of the quoted equations.
+    pub fn diags_generated_interface(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Vec<ty::diagnostics::FuncBodyDiag<'db>> {
+        let mut claims = Vec::new();
+        if let Some(trait_) = self.trait_def(db) {
+            claims.extend(self.diags_duplicate_interface_members(db, Some(trait_)));
+            claims.extend(self.diags_assoc_member_declarations(db, trait_));
+            claims.extend(self.diags_missing_assoc_types(db, trait_, |assoc, name| {
+                assoc.default_hir(db).is_some()
+                    || self.types(db).iter().any(|def| {
+                        def.name.to_opt() == Some(name) && def.type_ref.to_opt().is_some()
+                    })
+            }));
+        }
+        claims
+            .into_iter()
+            .map(Into::into)
+            .chain(ty::ty_check::written_generated_interface_type_check(
+                db, self,
+            ))
+            .collect()
+    }
+
+    /// Check quoted RHS occurrences that will disappear when the candidate is discarded.
+    pub fn diags_rejected_interface_contents(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Vec<TyDiagCollection<'db>> {
+        self.assoc_types(db)
+            .filter(|view| view.is_generated(db))
+            .flat_map(|view| view.ty_diags(db))
+            .collect()
+    }
+
+    fn diags_duplicate_const_members(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        implementor: Option<ImplementorId<'db>>,
+    ) -> Vec<TyDiagCollection<'db>> {
+        let mut diags = Vec::new();
+        let constants = self.assoc_consts(db).filter_map(|constant| {
+            let name = constant.name(db)?;
+            (self.derive_provider(db).is_none()
+                || implementor.is_some_and(|imp| imp.trait_def(db).const_(db, name).is_some()))
+            .then(|| (name, constant.span().name().into()))
+        });
+        diags_duplicate_names(constants, &mut diags);
+        diags
+    }
+
+    fn diags_assoc_member_declarations(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        trait_hir: Trait<'db>,
+    ) -> Vec<TyDiagCollection<'db>> {
         use ty::diagnostics::ImplDiag;
-        use ty::trait_lower::lower_impl_trait;
 
         let mut diags = Vec::new();
-        let Some(implementor) = lower_impl_trait(db, self) else {
-            return diags;
-        };
-        let trait_hir = implementor.trait_def(db);
-        let impl_types = implementor.types(db);
-
         for (idx, assoc) in self.types(db).iter().enumerate() {
             let Some(name) = assoc.name.to_opt() else {
                 continue;
@@ -1482,12 +1525,37 @@ impl<'db> ImplTrait<'db> {
                 Some(_) => {}
             }
         }
+        diags
+    }
 
+    /// Diagnostics for missing associated types and types not declared in the trait.
+    pub fn diags_assoc_types(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
+        let Some(implementor) = lower_impl_trait(db, self) else {
+            return Vec::new();
+        };
+        let trait_hir = implementor.trait_def(db);
+        let impl_types = implementor.types(db);
+        let mut diags = self.diags_assoc_member_declarations(db, trait_hir);
+        diags.extend(
+            self.diags_missing_assoc_types(db, trait_hir, |assoc, name| {
+                let has_default = assoc.default_ty(db).is_some();
+                impl_types.contains_key(&name) || has_default
+            }),
+        );
+        diags
+    }
+
+    fn diags_missing_assoc_types(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        trait_hir: Trait<'db>,
+        supplied: impl Fn(TraitAssocTypeView<'db>, IdentId<'db>) -> bool,
+    ) -> Vec<TyDiagCollection<'db>> {
+        use ty::diagnostics::ImplDiag;
+        let mut diags = Vec::new();
         for assoc in trait_hir.assoc_types(db) {
             let Some(name) = assoc.name(db) else { continue };
-            let has_impl = impl_types.get(&name).is_some();
-            let has_default = assoc.default_ty(db).is_some();
-            if !has_impl && !has_default {
+            if !supplied(assoc, name) {
                 diags.push(
                     ImplDiag::MissingAssociatedType {
                         primary: self.span().ty().into(),
@@ -2731,9 +2799,7 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> &'db [TyDiagCollection<'db>] {
-        lower_impl_trait(db, self).map_or(&[], |implementor| {
-            body_member_diags(db, self, implementor).as_slice()
-        })
+        body_member_diags(db, self, lower_impl_trait(db, self))
     }
 }
 
@@ -2741,9 +2807,12 @@ impl<'db> ImplTrait<'db> {
 fn body_member_diags<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: ImplTrait<'db>,
-    implementor: ImplementorId<'db>,
+    implementor: Option<ImplementorId<'db>>,
 ) -> Vec<TyDiagCollection<'db>> {
-    let mut out = Vec::new();
+    let mut out = impl_trait.diags_duplicate_const_members(db, implementor);
+    let Some(implementor) = implementor else {
+        return out;
+    };
     // The effects of a `drop` are diagnosed as such, not as bounds the
     // trait's method lacks.
     match impl_trait.drop_with_effects(db, implementor) {
@@ -2777,10 +2846,12 @@ impl<'db> Diagnosable<'db> for ImplTrait<'db> {
         } else {
             self.header_and_interface_diags(db)
         };
-        if let Some(implementor) = implementor_opt {
-            out.extend(body_member_diags(db, self, implementor).iter().cloned());
+        out.extend(body_member_diags(db, self, implementor_opt).iter().cloned());
+        if self.derive_provider(db).is_none() {
+            out.extend(self.diags_duplicate_interface_members(db, None));
+        } else if let Some(implementor) = implementor_opt {
+            out.extend(self.diags_duplicate_interface_members(db, Some(implementor.trait_def(db))));
         }
-        out.extend(self.diags_duplicate_members(db));
         out
     }
 }

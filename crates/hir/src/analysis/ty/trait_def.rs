@@ -1186,7 +1186,16 @@ impl<'db> ImplementorId<'db> {
             .collect();
 
         let methods = collect_implementor_methods(db, self);
+        let generated = self.hir_impl_trait(db).derive_provider(db).is_some();
         for (first, other) in &methods.conflicts {
+            if generated
+                && first
+                    .name(db)
+                    .to_opt()
+                    .is_none_or(|name| !trait_methods.contains_key(&name))
+            {
+                continue;
+            }
             diags.push(
                 ImplDiag::ConflictMethodImpl {
                     primary: other.as_callable(db).unwrap(),
