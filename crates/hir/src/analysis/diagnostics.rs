@@ -3091,7 +3091,7 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                     },
                 ],
                 notes: vec![
-                    "defer this read to `derive`, or author the associated type explicitly"
+                    "defer this read to the generated body, or author the associated type explicitly"
                         .to_string(),
                 ],
                 error_code,
@@ -6754,7 +6754,7 @@ impl DiagnosticVoucher for TraitConstraintDiag<'_> {
                     },
                 ],
                 notes: vec![
-                    "defer this read to `derive`, or author the associated type explicitly".to_string(),
+                    "defer this read to the generated body, or author the associated type explicitly".to_string(),
                 ],
                 error_code,
             },

@@ -2141,7 +2141,7 @@ impl<'db> InvalidCause<'db> {
             InvalidCause::ConstEvalPendingProvider { body, expr, .. } => Some((
                 *body,
                 *expr,
-                "cannot read an unfinished derive interface; defer this read to `derive` or author the associated type explicitly".to_string(),
+                "cannot read an unfinished derive interface; defer this read to the generated body or author the associated type explicitly".to_string(),
             )),
             InvalidCause::ConstEvalDeclaredOnly { body, expr, .. } => Some((
                 *body,

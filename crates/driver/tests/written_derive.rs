@@ -2767,3 +2767,79 @@ pub const fn check_both() -> u256 {
         "Stage::Prepared must resolve local derive projection in the same DB"
     );
 }
+
+#[test]
+fn provider_phase_advice_requires_a_pending_read() {
+    let source = r#"
+use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+trait Label { fn read() -> u256 }
+struct Subject {}
+struct Provider {}
+impl Derive<trait Label> for Provider {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let missing = value()
+        quote { fn read() -> u256 { ${missing} } }
+    }
+}
+impl Label for Subject with (Provider)
+"#;
+    let unrelated = r#"
+const fn unrelated() -> Code<Item> {
+    quote { fn value() -> u256 { 42 } }
+}
+"#;
+    let mut db = new_db();
+    let with_quote = format!("{source}\n{unrelated}");
+    for text in [source, with_quote.as_str()] {
+        let file = load_standalone(&mut db, "missing_provider_helper", text);
+        let error = prepare_file(&mut db, file).expect_err("the helper is missing");
+        let report = error.located(&db);
+        assert_eq!(report.matches("error[8-0012]").count(), 1, "{report}");
+        assert!(report.contains("value"), "{report}");
+        assert!(
+            !report.contains("ungenerated") && !report.contains("generated body"),
+            "{report}"
+        );
+        assert!(db.generation_inputs().is_empty(&db));
+    }
+    let repaired = format!("{with_quote}\nconst fn value() -> u256 {{ 29 }}\n");
+    prepare_and_check_standalone(&mut db, "missing_provider_helper", &repaired);
+
+    let pending = r#"
+use core::derive::Derive
+use core::meta::{Code, Item, Type}
+trait Shape { type Repr }
+trait Width { fn width() -> usize }
+struct Leaf {}
+struct Consumer {}
+struct ShapeProvider {}
+struct WidthProvider {}
+impl Derive<trait Shape> for ShapeProvider {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        quote { type Repr = bool }
+    }
+}
+const fn constrained<T: Shape<Repr = bool>>() -> usize { 1 }
+const fn read_equation() -> usize { constrained<Leaf>() }
+impl Derive<trait Width> for WidthProvider {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let count = read_equation()
+        quote { fn width() -> usize { ${count} } }
+    }
+}
+impl Width for Consumer with (WidthProvider)
+impl Shape for Leaf with (ShapeProvider)
+"#;
+    let file = load_standalone(&mut db, "pending_provider_helper", pending);
+    let error = prepare_file(&mut db, file).expect_err("the equation is pending");
+    let report = error.located(&db);
+    assert_eq!(report.matches("error[6-0007]").count(), 1, "{report}");
+    assert!(report.contains("Leaf: Shape<Repr = bool>"), "{report}");
+    assert!(
+        report.contains("defer this read to the generated body"),
+        "{report}"
+    );
+    assert!(!error.related().is_empty(), "{report}");
+}

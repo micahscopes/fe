@@ -294,7 +294,7 @@ impl ReflectionError<'_> {
             Self::FieldOutOfBounds => "field index out of bounds",
             Self::VariantOutOfBounds => "variant index out of bounds",
             Self::PendingProvider(_) => {
-                "cannot structurally inspect a type whose definition depends on an unfinished derive interface; defer this read to `derive` or author the associated type explicitly"
+                "cannot structurally inspect a type whose definition depends on an unfinished derive interface; defer this read to the generated body or author the associated type explicitly"
             }
         }
     }

@@ -209,100 +209,7 @@ impl GenerationError {
     }
 }
 
-const PROVIDER_VIEW_RULE: &str = "a provider runs against authored text and sealed dependencies; what generation produces in its own package is not available to it. Defer calls or body reads to the generated body or share an ordinary helper function instead";
-
-const PROVIDER_VIEW_BRIEF: &str = "a provider cannot read ungenerated members of its own package";
-
 const BLOCKED_PROVIDER: &str = "it depends on a value that is not known where the header is written, such as a const parameter of a generic header";
-
-fn with_view_note(mut error: GenerationError) -> GenerationError {
-    error.cause = format!("{}\nnote: {PROVIDER_VIEW_RULE}", error.cause);
-    error
-}
-
-fn quoted_names(
-    db: &DriverDataBase,
-    ingot: common::ingot::Ingot<'_>,
-) -> std::collections::HashSet<String> {
-    let mut names = std::collections::HashSet::new();
-    for (_, file) in ingot.files(db).iter() {
-        if !matches!(file.kind(db), Some(common::file::IngotFileKind::Source)) {
-            continue;
-        }
-        let (green, _) = parser::parse_source_file(file.text(db), parser::RecoveryMode::Recover);
-        let root = ast::Root::cast(parser::SyntaxNode::new_root(green)).unwrap();
-        for quote in root.syntax().descendants().filter_map(ast::QuoteExpr::cast) {
-            for node in quote.syntax().descendants() {
-                if let Some(function) = ast::Func::cast(node.clone()) {
-                    names.extend(function.sig().name().map(|name| name.text().to_string()));
-                } else if let Some(constant) = ast::Const::cast(node.clone()) {
-                    names.extend(constant.name().map(|name| name.text().to_string()));
-                } else if let Some(implementation) = ast::ImplTrait::cast(node) {
-                    for token in implementation
-                        .trait_ref()
-                        .iter()
-                        .flat_map(|trait_ref| trait_ref.syntax().descendants_with_tokens())
-                        .filter_map(|element| element.into_token())
-                        .filter(|token| token.kind() == parser::SyntaxKind::Ident)
-                    {
-                        names.insert(token.text().to_string());
-                    }
-                }
-            }
-        }
-    }
-    names
-}
-
-fn about_generated(
-    db: &DriverDataBase,
-    diagnostic: &hir::analysis::ty::diagnostics::FuncBodyDiag<'_>,
-    quoted: &std::collections::HashSet<String>,
-) -> bool {
-    use hir::analysis::{
-        name_resolution::diagnostics::PathResDiag,
-        ty::diagnostics::{BodyDiag, FuncBodyDiag, TraitConstraintDiag, TyDiagCollection},
-    };
-    let written = |name: &hir::hir_def::IdentId<'_>| quoted.contains(name.data(db).as_str());
-    let path_diag = |diagnostic: &PathResDiag<'_>| match diagnostic {
-        PathResDiag::NotFound(_, name) => written(name),
-        PathResDiag::MethodNotFound { method_name, .. } => written(method_name),
-        _ => false,
-    };
-    match diagnostic {
-        FuncBodyDiag::Body(BodyDiag::UndefinedVariable(_, name, _)) => written(name),
-        FuncBodyDiag::NameRes(diagnostic)
-        | FuncBodyDiag::Ty(TyDiagCollection::PathRes(diagnostic)) => path_diag(diagnostic),
-        FuncBodyDiag::Ty(TyDiagCollection::Satisfiability(
-            TraitConstraintDiag::TraitBoundNotSat { primary_goal, .. },
-        )) => primary_goal
-            .def(db)
-            .name(db)
-            .to_opt()
-            .is_some_and(|name| written(&name)),
-        FuncBodyDiag::Ty(TyDiagCollection::Satisfiability(
-            TraitConstraintDiag::PendingProviderEquation { .. },
-        )) => true,
-        _ => false,
-    }
-}
-
-fn body_about_generated(db: &DriverDataBase, function: hir::hir_def::Func<'_>) -> bool {
-    let quoted = quoted_names(db, function.scope().ingot(db));
-    check_func_body(db, function)
-        .0
-        .iter()
-        .filter(|diagnostic| diagnostic.severity() == Severity::Error)
-        .any(|diagnostic| about_generated(db, diagnostic, &quoted))
-}
-
-fn view_brief(generated: bool) -> String {
-    if generated {
-        format!(" ({PROVIDER_VIEW_BRIEF})")
-    } else {
-        String::new()
-    }
-}
 
 fn diagnostic_error(
     db: &DriverDataBase,
@@ -451,21 +358,15 @@ fn evaluation_error<'db>(
             .iter()
             .any(|diagnostic| diagnostic.severity == Severity::Error)
         {
-            let generated = body_about_generated(db, function);
-            let error = diagnostic_error(
+            return diagnostic_error(
                 db,
                 &complete,
                 GenerationError {
-                    cause: format!("authored const helper diagnostics{}", view_brief(generated)),
+                    cause: "authored const helper diagnostics".into(),
                     ..fallback
                 },
             )
             .with_checked_body(db, owner, complete);
-            return if generated {
-                with_view_note(error)
-            } else {
-                error
-            };
         }
     }
 
@@ -1518,32 +1419,16 @@ fn evaluate_provider_instance<'db>(
         .iter()
         .any(|diagnostic| diagnostic.severity() == Severity::Error)
     {
-        let quoted = quoted_names(db, provider.scope().ingot(db));
-        let generated = diagnostics
-            .iter()
-            .filter(|diagnostic| diagnostic.severity() == Severity::Error)
-            .any(|diagnostic| about_generated(db, diagnostic, &quoted));
         let complete = diagnostics
             .iter()
             .map(|diagnostic| diagnostic.to_complete(db))
             .collect::<Vec<_>>();
-        let failure = diagnostic_error(
+        return Err(diagnostic_error(
             db,
             &complete,
-            error(
-                range,
-                format!(
-                    "authored provider body diagnostics{}",
-                    view_brief(generated)
-                ),
-            ),
+            error(range, "authored provider body diagnostics".into()),
         )
-        .with_checked_body(db, BodyOwner::Func(provider, None), complete);
-        return Err(if generated {
-            with_view_note(failure)
-        } else {
-            failure
-        });
+        .with_checked_body(db, BodyOwner::Func(provider, None), complete));
     }
 
     if let Some((callee, errors)) = first_ill_typed_body(db, provider_key) {
@@ -1560,7 +1445,7 @@ fn evaluate_provider_instance<'db>(
             error(
                 range,
                 format!(
-                    "the provider evaluates {}, whose body does not check without errors in the current preparation stage; {PROVIDER_VIEW_RULE}",
+                    "the provider evaluates {}, whose authored body has errors",
                     name.unwrap_or_else(|| "a constant".to_string())
                 ),
             ),
