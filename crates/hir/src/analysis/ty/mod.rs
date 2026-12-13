@@ -713,8 +713,8 @@ impl ModuleAnalysisPass for BodyAnalysisPass {
                 })
                 .flat_map(|&impl_trait| {
                     ty_check::check_impl_trait_const_bodies(db, impl_trait)
-                        .into_iter()
-                        .map(move |diag| Self::member_diagnostic(db, Some(impl_trait), &diag))
+                        .iter()
+                        .map(move |diag| Self::member_diagnostic(db, Some(impl_trait), diag))
                 }),
         );
 
