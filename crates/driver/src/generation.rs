@@ -704,6 +704,15 @@ impl PackagePreparation {
         Self(plan_ingots(db, roots))
     }
 
+    /// The complete set of source files this preparation may replace.
+    pub fn source_urls(&self) -> impl Iterator<Item = &url::Url> {
+        self.0.iter().flat_map(|unit| &unit.files)
+    }
+
+    pub fn package_urls(&self) -> impl Iterator<Item = &url::Url> {
+        self.0.iter().map(|unit| &unit.root)
+    }
+
     /// Restrict the writes to the changed package, packages that depend on it,
     /// and their dependencies. Keep the active requesters of every retained
     /// package from the complete workspace plan.
@@ -741,15 +750,11 @@ impl PackagePreparation {
         self,
         db: &mut DriverDataBase,
     ) -> Vec<(url::Url, Result<bool, GenerationError>)> {
-        let plans = self.0;
-        let files = plans
-            .iter()
-            .flat_map(|plan| plan.files.iter().cloned())
-            .collect::<Vec<_>>();
+        let files = self.source_urls().cloned().collect::<Vec<_>>();
         db.generation_inputs().clear_files(db, &files);
 
         let mut results: Vec<(url::Url, Result<bool, GenerationError>)> = Vec::new();
-        for plan in plans {
+        for plan in self.0 {
             if plan
                 .dependencies
                 .iter()

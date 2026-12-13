@@ -4,7 +4,6 @@ use driver::{
     DriverDataBase,
     generation::{GenerationError, PackagePreparation},
 };
-use hir::hir_def::HirIngot;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 use std::panic::{self, AssertUnwindSafe};
@@ -275,16 +274,14 @@ impl Backend {
     }
 
     fn prepare_package_roots(&mut self, roots: &[Url]) {
-        self.prepare_packages(PackagePreparation::for_roots(&self.db, roots), roots);
+        self.prepare_packages(PackagePreparation::for_roots(&self.db, roots));
     }
 
-    fn prepare_packages(&mut self, plan: PackagePreparation, roots: &[Url]) {
-        let all_files: Vec<Url> = roots
-            .iter()
-            .flat_map(|root| self.package_source_urls(root))
-            .collect();
+    fn prepare_packages(&mut self, plan: PackagePreparation) {
+        let all_files: Vec<_> = plan.source_urls().cloned().collect();
+        let roots: Vec<_> = plan.package_urls().cloned().collect();
         let results = self.run_guarded_preparation(&all_files, |db| plan.prepare(db));
-        for root in roots {
+        for root in &roots {
             self.generation_errors.remove(root);
         }
         for (root, result) in results.into_iter().flatten() {
@@ -373,7 +370,7 @@ impl Backend {
         let root = ingot.base(&self.db).clone();
         let (plan, affected) =
             PackagePreparation::for_roots(&self.db, &self.all_package_roots()).affected_by(&root);
-        self.prepare_packages(plan, &affected);
+        self.prepare_packages(plan);
 
         let mut extra_diagnostic_urls = Vec::new();
         for dep_root in affected {
@@ -458,7 +455,7 @@ fn normalize_file_uri(uri: Url) -> Url {
 
 #[cfg(test)]
 mod tests {
-    use super::{Backend, WorkerError, normalize_file_uri};
+    use super::{Backend, PackagePreparation, WorkerError, normalize_file_uri};
     use async_lsp::MainLoop;
     use async_lsp::router::Router;
     use common::{InputDb, generation::plans_for, ingot::Stage};
@@ -646,8 +643,9 @@ impl Tag for Subject with (Provider)
             .try_into()
             .expect("one prepared request");
 
-        // The same write-set input passed by prepare_package_roots.
-        let clear_urls = backend.package_source_urls(&app);
+        let plan = PackagePreparation::for_roots(&backend.db, std::slice::from_ref(&app));
+        let clear_urls: Vec<_> = plan.source_urls().cloned().collect();
+        assert!(clear_urls.contains(&shared));
         let result = backend.run_guarded_preparation::<(), _>(&clear_urls, |db| {
             db.generation_inputs()
                 .replace_files(db, std::slice::from_ref(&shared), &[interface]);
