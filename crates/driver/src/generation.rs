@@ -693,48 +693,102 @@ pub fn prepare_ingots_by_package(
     db: &mut DriverDataBase,
     roots: &[url::Url],
 ) -> Vec<(url::Url, Result<bool, GenerationError>)> {
-    let plans = plan_ingots(db, roots);
-    let files = plans
-        .iter()
-        .flat_map(|plan| plan.files.iter().cloned())
-        .collect::<Vec<_>>();
-    db.generation_inputs().clear_files(db, &files);
+    PackagePreparation::for_roots(db, roots).prepare(db)
+}
 
-    let mut results: Vec<(url::Url, Result<bool, GenerationError>)> = Vec::new();
-    for plan in plans {
-        if plan
-            .dependencies
-            .iter()
-            .any(|&index| results[index].1.is_err())
-        {
-            let mut blocked = GenerationError::simple(
-                plan.root.clone(),
-                parser::TextRange::empty(0.into()),
-                "a dependency could not be prepared".into(),
-            );
-            blocked.details.dependency_blocked = true;
-            recover_authored_diagnostics(db, &plan.files, UnitProgress::default(), &mut blocked);
-            results.push((plan.root, Err(blocked)));
-            continue;
-        }
-        let mut syntaxes = Vec::new();
-        for url in &plan.files {
-            let file = db
-                .workspace()
-                .get(db, url)
-                .expect("a planned ingot file is in the database");
-            if let Some(root) = scan_syntax(file.text(db)) {
-                syntaxes.push((url.clone(), root));
+/// Dependency-ordered preparation for the packages requested together.
+pub struct PackagePreparation(Vec<IngotPlan>);
+
+impl PackagePreparation {
+    pub fn for_roots(db: &DriverDataBase, roots: &[url::Url]) -> Self {
+        Self(plan_ingots(db, roots))
+    }
+
+    /// Restrict the writes to the changed package, packages that depend on it,
+    /// and their dependencies. Keep the active requesters of every retained
+    /// package from the complete workspace plan.
+    pub fn affected_by(self, changed: &url::Url) -> (Self, Vec<url::Url>) {
+        let mut included = vec![false; self.0.len()];
+        let mut affected = Vec::new();
+        for (index, plan) in self.0.iter().enumerate() {
+            if &plan.root == changed || plan.dependencies.iter().any(|&index| included[index]) {
+                included[index] = true;
+                affected.push(plan.root.clone());
             }
         }
-        let outcome = if syntaxes.is_empty() {
-            Ok(false)
-        } else {
-            prepare_unit(db, &plan.files, &syntaxes, &plan.requesting_roots)
-        };
-        results.push((plan.root, outcome));
+        for (index, plan) in self.0.iter().enumerate().rev() {
+            if included[index] {
+                for &dependency in &plan.dependencies {
+                    included[dependency] = true;
+                }
+            }
+        }
+        let mut remapped = vec![0; self.0.len()];
+        let mut units = Vec::new();
+        for (index, mut plan) in self.0.into_iter().enumerate() {
+            if included[index] {
+                remapped[index] = units.len();
+                for dependency in &mut plan.dependencies {
+                    *dependency = remapped[*dependency];
+                }
+                units.push(plan);
+            }
+        }
+        (Self(units), affected)
     }
-    results
+
+    pub fn prepare(
+        self,
+        db: &mut DriverDataBase,
+    ) -> Vec<(url::Url, Result<bool, GenerationError>)> {
+        let plans = self.0;
+        let files = plans
+            .iter()
+            .flat_map(|plan| plan.files.iter().cloned())
+            .collect::<Vec<_>>();
+        db.generation_inputs().clear_files(db, &files);
+
+        let mut results: Vec<(url::Url, Result<bool, GenerationError>)> = Vec::new();
+        for plan in plans {
+            if plan
+                .dependencies
+                .iter()
+                .any(|&index| results[index].1.is_err())
+            {
+                let mut blocked = GenerationError::simple(
+                    plan.root.clone(),
+                    parser::TextRange::empty(0.into()),
+                    "a dependency could not be prepared".into(),
+                );
+                blocked.details.dependency_blocked = true;
+                recover_authored_diagnostics(
+                    db,
+                    &plan.files,
+                    UnitProgress::default(),
+                    &mut blocked,
+                );
+                results.push((plan.root, Err(blocked)));
+                continue;
+            }
+            let mut syntaxes = Vec::new();
+            for url in &plan.files {
+                let file = db
+                    .workspace()
+                    .get(db, url)
+                    .expect("a planned ingot file is in the database");
+                if let Some(root) = scan_syntax(file.text(db)) {
+                    syntaxes.push((url.clone(), root));
+                }
+            }
+            let outcome = if syntaxes.is_empty() {
+                Ok(false)
+            } else {
+                prepare_unit(db, &plan.files, &syntaxes, &plan.requesting_roots)
+            };
+            results.push((plan.root, outcome));
+        }
+        results
+    }
 }
 
 /// Prepare every authored derive request of `roots` and their dependencies in

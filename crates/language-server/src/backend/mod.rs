@@ -1,6 +1,9 @@
 use async_lsp::ClientSocket;
 use common::{InputDb, file::IngotFileKind, ingot::IngotKind, stdlib::is_embedded_builtin};
-use driver::{DriverDataBase, generation::GenerationError};
+use driver::{
+    DriverDataBase,
+    generation::{GenerationError, PackagePreparation},
+};
 use hir::hir_def::HirIngot;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
@@ -207,55 +210,24 @@ impl Backend {
                 }
             }
         }
-        for (url, _) in self.db.workspace().all_files(&self.db) {
-            if is_embedded_builtin(&url) {
-                continue;
-            }
-            if let Some(ingot) = self.db.workspace().containing_ingot(&self.db, url)
-                && ingot.kind(&self.db) != IngotKind::StandAlone
-                && !is_embedded_builtin(ingot.base(&self.db))
-            {
-                let base = ingot.base(&self.db).clone();
-                if seen.insert(base.clone()) {
-                    roots.push(base);
+        if roots.is_empty() {
+            for (url, _) in self.db.workspace().all_files(&self.db) {
+                if is_embedded_builtin(&url) {
+                    continue;
+                }
+                if let Some(ingot) = self.db.workspace().containing_ingot(&self.db, url)
+                    && ingot.kind(&self.db) != IngotKind::StandAlone
+                    && !is_embedded_builtin(ingot.base(&self.db))
+                {
+                    let base = ingot.base(&self.db).clone();
+                    if seen.insert(base.clone()) {
+                        roots.push(base);
+                    }
                 }
             }
         }
         roots.sort();
         roots
-    }
-
-    fn ingot_depends_on(&self, candidate_root: &Url, target_root: &Url) -> bool {
-        if candidate_root == target_root {
-            return true;
-        }
-        let mut visited = FxHashSet::default();
-        let mut stack = vec![candidate_root.clone()];
-        while let Some(root) = stack.pop() {
-            if !visited.insert(root.clone()) {
-                continue;
-            }
-            let Some(ingot) = self.db.workspace().containing_ingot(&self.db, root) else {
-                continue;
-            };
-            for (_, dep) in ingot.resolved_external_ingots(&self.db).iter() {
-                let dep_base = dep.base(&self.db).clone();
-                if dep_base == *target_root {
-                    return true;
-                }
-                if !is_embedded_builtin(&dep_base) {
-                    stack.push(dep_base);
-                }
-            }
-        }
-        false
-    }
-
-    fn dependent_package_roots(&self, changed_root: &Url) -> Vec<Url> {
-        self.all_package_roots()
-            .into_iter()
-            .filter(|root| self.ingot_depends_on(root, changed_root))
-            .collect()
     }
 
     fn run_guarded_preparation<T, F>(&mut self, clear_urls: &[Url], prepare: F) -> Option<T>
@@ -303,16 +275,15 @@ impl Backend {
     }
 
     fn prepare_package_roots(&mut self, roots: &[Url]) {
-        if roots.is_empty() {
-            return;
-        }
+        self.prepare_packages(PackagePreparation::for_roots(&self.db, roots), roots);
+    }
+
+    fn prepare_packages(&mut self, plan: PackagePreparation, roots: &[Url]) {
         let all_files: Vec<Url> = roots
             .iter()
             .flat_map(|root| self.package_source_urls(root))
             .collect();
-        let results = self.run_guarded_preparation(&all_files, |db| {
-            driver::generation::prepare_ingots_by_package(db, roots)
-        });
+        let results = self.run_guarded_preparation(&all_files, |db| plan.prepare(db));
         for root in roots {
             self.generation_errors.remove(root);
         }
@@ -400,8 +371,9 @@ impl Backend {
             return Vec::new();
         }
         let root = ingot.base(&self.db).clone();
-        let affected = self.dependent_package_roots(&root);
-        self.prepare_package_roots(&affected);
+        let (plan, affected) =
+            PackagePreparation::for_roots(&self.db, &self.all_package_roots()).affected_by(&root);
+        self.prepare_packages(plan, &affected);
 
         let mut extra_diagnostic_urls = Vec::new();
         for dep_root in affected {
@@ -584,20 +556,29 @@ impl Tag for Subject with (Provider)
             assert!(backend.project_ingots.contains(&root));
         }
         let shared = workspace.join("shared/src/lib.fe").unwrap();
-        let check_denial = |backend: &Backend| {
+        let check_denial = |backend: &Backend, operation: &str| {
             let source = backend.db.workspace().get(&backend.db, &shared).unwrap();
             let error = backend
                 .generation_error_for_url(&shared)
-                .expect("application B still denies the shared package's derive");
+                .unwrap_or_else(|| panic!("missing application B's denial after {operation}"));
             let report = error.located(&backend.db);
             assert!(
                 report.contains("16-0015") && report.contains("application_b"),
                 "{report}"
             );
             assert!(plans_for(&backend.db, source, Stage::Prepared).is_none());
+            report
         };
         backend.prepare_workspace();
-        check_denial(&backend);
+        let initial = check_denial(&backend, "workspace discovery");
+        let inactive_edit = workspace.join("application_b/src/lib.fe").unwrap();
+        let dependent_report = |backend: &Backend| {
+            backend
+                .generation_error_for_url(&inactive_edit)
+                .expect("the denied dependency blocks its dependent")
+                .located(&backend.db)
+        };
+        let initial_dependent = dependent_report(&backend);
 
         let app = workspace.join("application_a/src/lib.fe").unwrap();
         let file = backend.db.workspace().get(&backend.db, &app).unwrap();
@@ -610,7 +591,8 @@ impl Tag for Subject with (Provider)
             .workspace()
             .update(&mut backend.db, app.clone(), edited);
         backend.prepare_after_change(&app, false);
-        check_denial(&backend);
+        assert_eq!(check_denial(&backend, "editing app A"), initial);
+        assert_eq!(dependent_report(&backend), initial_dependent);
     }
 
     #[test]
@@ -629,6 +611,8 @@ impl Tag for Subject with (Provider)
             assert!(plans_for(&backend.db, source, Stage::Prepared).is_some());
             assert!(backend.generation_error_for_url(&shared).is_none());
         };
+        check_allowed(&backend);
+        backend.prepare_workspace();
         check_allowed(&backend);
         let app = a.join("src/lib.fe").unwrap();
         let file = backend.db.workspace().get(&backend.db, &app).unwrap();
