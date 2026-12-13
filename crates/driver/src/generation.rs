@@ -922,11 +922,16 @@ fn check_stage_lowering(
             hir::lower::generation_lowering_errors(db, module)
                 .iter()
                 .map(|fault| {
-                    GenerationError::simple(
+                    let error = GenerationError::simple(
                         fault.file.url(db).unwrap_or_else(|| url.clone()),
                         fault.primary_range,
                         fault.message.clone(),
-                    )
+                    );
+                    if let Some(request_range) = fault.request_range {
+                        error.for_request(url.clone(), request_range)
+                    } else {
+                        error
+                    }
                 }),
         );
         analyze_type_definitions_first(db, module);
@@ -974,6 +979,7 @@ fn admit_authored_requests<'db>(
                         "derive provider path admission failed",
                         error(*path_range, String::new()),
                     )
+                    .for_request(found.url.clone(), *range)
                 });
             let target = hir::core::meta::native_derive_target(db, request).map_err(|cause| {
                 provider_error(
@@ -982,6 +988,7 @@ fn admit_authored_requests<'db>(
                     "derive target admission failed",
                     error(*range, String::new()),
                 )
+                .for_request(found.url.clone(), *range)
             });
             let (provider_ty, target) = match (provider_ty, target) {
                 (Ok(provider_ty), Ok(target)) => (provider_ty, target),

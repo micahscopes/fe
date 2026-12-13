@@ -1778,7 +1778,7 @@ fn prepare_tests_single_file(
     };
     if let Err(err) = driver::generation::prepare_file(db, file) {
         let message = err.located(db);
-        let _ = writeln!(output, "Error: {message}");
+        let _ = writeln!(output, "{message}");
         if let Some(report) = report {
             write_report_error(report, "compilation_errors.txt", &message);
         }

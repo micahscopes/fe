@@ -10,6 +10,7 @@ pub struct GenerationLoweringError {
     pub file: common::file::File,
     pub primary_range: parser::TextRange,
     pub message: String,
+    pub request_range: Option<parser::TextRange>,
 }
 
 pub(crate) struct ActiveQuoteFrame<'db> {

@@ -1143,6 +1143,7 @@ impl<'db> FileLowerCtxt<'db> {
             file,
             primary_range: range,
             message: message.into(),
+            request_range: self.derive_header,
         });
     }
 }
