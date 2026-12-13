@@ -512,8 +512,14 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
   // The grammar marks the boundaries of the parsed quotation body. Its
   // nested blocks and splices do not change which quotation is open.
   if (valid_symbols[QUOTE_ENTER]) {
-    scanner->quote_depth++;
     lexer->mark_end(lexer);
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t' ||
+           lexer->lookahead == '\r' || lexer->lookahead == '\n') {
+      advance(lexer);
+    }
+    // Let the parser consume an optional `!` or open-name list first.
+    if (lexer->lookahead != '{') return false;
+    scanner->quote_depth++;
     lexer->result_symbol = QUOTE_ENTER;
     return true;
   }

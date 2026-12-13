@@ -1012,4 +1012,23 @@ fn tree_sitter_keeps_splices_inside_quotation_bodies() {
     let sexp = parser.parse(nested, None).unwrap().root_node().to_sexp();
     assert!(!sexp.contains("ERROR"), "{sexp}");
     assert_eq!(sexp.matches("quote_splice").count(), 2, "{sexp}");
+
+    let recovering = r#"
+const fn example() {
+    let value: u256 = 7
+    let _a = quote {
+        let _broken = @
+        ${value} + 1
+    }
+    let _escaped = ${value}
+    let _b = quote { ${value} + 2 }
+}
+fn recovered() -> u256 { 7 }
+"#;
+    let tree = parser.parse(recovering, None).unwrap();
+    let root = tree.root_node();
+    let sexp = root.to_sexp();
+    assert!(root.has_error(), "{sexp}");
+    assert_eq!(sexp.matches("quote_expression").count(), 2, "{sexp}");
+    assert_eq!(sexp.matches("quote_splice").count(), 1, "{sexp}");
 }
