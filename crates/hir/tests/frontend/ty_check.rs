@@ -2907,20 +2907,17 @@ fn a_written_family_follows_the_visibility_of_a_written_type() {
             .collect::<Vec<_>>()
     };
 
-    // Each position, written with a private struct and with a private trait in
-    // a family; `X` stands for the private name. Whether the name is reported
-    // there is the same for both, and it is a fact of the position: all
-    // written-type positions check visibility while effect keys omit it.
-    let mut reported = Vec::new();
-    for (body, is_reported) in [
-        ("impl Marker for W<X> {}\n", true),
-        ("impl W<X> {}\n", true),
-        ("fn f() { let _: W<X> = inner::W {} }\n", true),
-        ("fn f() { let _f = |_x: W<X>| {} }\n", true),
-        ("fn f(_ x: W<X>) {}\n", true),
-        ("struct Holder { field: W<X> }\n", true),
-        ("type Alias = W<X>\n", true),
-        ("fn f() uses (e: W<X>) {}\n", false),
+    // Each written-type position checks visibility, including effect keys.
+    // The ordinary type and the family report the same diagnostics.
+    for body in [
+        "impl Marker for W<X> {}\n",
+        "impl W<X> {}\n",
+        "fn f() { let _: W<X> = inner::W {} }\n",
+        "fn f() { let _f = |_x: W<X>| {} }\n",
+        "fn f(_ x: W<X>) {}\n",
+        "struct Holder { field: W<X> }\n",
+        "type Alias = W<X>\n",
+        "fn f() uses (e: W<X>) {}\n",
     ] {
         let ordinary = codes("", &body.replace("W<X>", "inner::W<inner::S>"));
         let family = codes(
@@ -2928,12 +2925,7 @@ fn a_written_family_follows_the_visibility_of_a_written_type() {
             &body.replace("W<X>", "inner::W<Family<trait inner::Secret>>"),
         );
         assert_eq!(family, ordinary, "{body}");
-        assert_eq!(
-            ordinary.iter().any(|code| code == "2-0003"),
-            is_reported,
-            "{body}"
-        );
-        reported.push(is_reported);
+        assert!(ordinary.iter().any(|code| code == "2-0003"), "{body}");
         // The same program with public names has no diagnostics.
         assert_eq!(
             codes(
@@ -2944,10 +2936,8 @@ fn a_written_family_follows_the_visibility_of_a_written_type() {
             "{body}"
         );
     }
-    assert_eq!(reported.iter().filter(|reported| **reported).count(), 7);
-    // In a `where` subject, the written-type check reports `2-0003` directly
-    // (and nothing when public) without withholding the kind or concrete
-    // subject diagnostics on `where trait ...: Marker`.
+    // A `where` subject also checks visibility. A concrete subject reports
+    // the concrete-type restriction alongside the private name.
     assert_eq!(
         codes(
             "",
@@ -2964,7 +2954,10 @@ fn a_written_family_follows_the_visibility_of_a_written_type() {
     );
     let mut direct = codes("", "fn f() where trait inner::Secret: Marker {}\n");
     direct.sort();
-    assert_eq!(direct, ["2-0003", "6-0002", "6-0005"]);
+    let mut ordinary_direct = codes("", "fn f() where inner::S: Marker {}\n");
+    ordinary_direct.sort();
+    assert_eq!(ordinary_direct, ["2-0003", "6-0005"]);
+    assert_eq!(direct, ordinary_direct);
 
     let duplicate = codes(
         "pub",

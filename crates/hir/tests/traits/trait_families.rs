@@ -2351,7 +2351,7 @@ struct Fam<P: * -> Constraint> {}
         (
             "direct_where_subject_private_trait",
             "fn f() where trait m::PrivOk: Marker {}",
-            vec!["2-0003", "6-0002", "6-0005"],
+            vec!["2-0003", "6-0005"],
         ),
         (
             "private_subject_does_not_suppress_bound_error",
