@@ -137,7 +137,7 @@ impl<'db> TyChecker<'db> {
 
         let span = stmt.span(self.env.body()).into_let_stmt();
 
-        let ascription = ascription.map(|ty| self.lower_ty(ty, span.clone().ty(), true));
+        let ascription = ascription.map(|ty| self.lower_ty(ty, span.clone().ty()));
 
         if let Some(expr) = expr {
             let prop = if let Some(ascription) = ascription {
@@ -228,14 +228,6 @@ impl<'db> TyChecker<'db> {
             }
         } else {
             let ascription = ascription.unwrap_or_else(|| self.fresh_ty());
-            if let Some(diag) = ascription.emit_wf_diag(
-                self.db,
-                TraitSolveCx::new(self.db, self.env.scope()),
-                self.env.assumptions(),
-                span.ty().into(),
-            ) {
-                self.push_diag(diag);
-            }
             self.check_pat(*pat, ascription);
         }
         self.env.flush_pending_bindings();
@@ -934,11 +926,17 @@ impl<'db> TyChecker<'db> {
             (None, None, TyId::unit(self.db), false)
         };
 
+        // Both sides may contain projections (or bound type variables pointing
+        // to projections), which `equate_ty` already normalizes for the tail
+        // expression.
+        let returned_ty_norm = self.normalize_ty(returned_ty);
+        let expected = self.expected.fold_with(self.db, &mut self.table);
+        let expected = self.normalize_ty(expected);
         let ret_ty_ok = !had_child_err
-            && !returned_ty.has_invalid(self.db)
-            && self.table.unify(returned_ty, self.expected).is_ok();
+            && !returned_ty_norm.has_invalid(self.db)
+            && self.table.unify(returned_ty_norm, expected).is_ok();
 
-        if !had_child_err && !returned_ty.has_invalid(self.db) && !ret_ty_ok {
+        if !had_child_err && !returned_ty_norm.has_invalid(self.db) && !ret_ty_ok {
             let func = self.env.func();
             let span = stmt.span(self.env.body());
             let diag = BodyDiag::ReturnedTypeMismatch {

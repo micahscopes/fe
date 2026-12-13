@@ -69,8 +69,8 @@ use crate::analysis::ty::{
     normalize::normalize_with_trait_evidence,
     provider::provider_semantics_for_specialized_call,
     shape::{
-        Shape, SumKind, is_param_product, lower_opaque_param, lower_param_product, may_name_shape,
-        param_product_diags, sum_kind,
+        Shape, SumKind, check_param_product, is_param_product, lower_opaque_param,
+        lower_param_product, may_name_shape, sum_kind,
     },
     trait_def::TraitInstId,
     trait_lower::{complete_impl_trait, lower_impl_trait},
@@ -877,7 +877,7 @@ impl<'db> TyChecker<'db> {
             param_shapes.push(shape);
         }
         let ret = match ret_ty {
-            Some(ret_ty) => self.lower_ty(ret_ty, closure_span.ret_ty(), true),
+            Some(ret_ty) => self.lower_ty(ret_ty, closure_span.ret_ty()),
             None => expectation
                 .and_then(|expectation| expectation.ret)
                 .unwrap_or_else(|| self.fresh_ty()),
@@ -1062,7 +1062,7 @@ impl<'db> TyChecker<'db> {
     ) -> Shape<'db> {
         let db = self.db;
         let annotation = param.ty.to_opt();
-        let (mode, payload) = match annotation.map(|ty| ty.data(db)) {
+        let (mode, payload, payload_span) = match annotation.map(|ty| ty.data(db)) {
             Some(TypeKind::Mode(mode, payload)) => (
                 Some(match mode {
                     TypeMode::Own => FuncParamMode::Own,
@@ -1083,8 +1083,9 @@ impl<'db> TyChecker<'db> {
                     }
                 }),
                 payload.to_opt(),
+                span.clone().into_mode_type().inner(),
             ),
-            _ => (None, annotation),
+            _ => (None, annotation, span.clone()),
         };
         let param_mode = mode
             .or_else(|| expected.and_then(Shape::param_mode))
@@ -1101,7 +1102,7 @@ impl<'db> TyChecker<'db> {
             Some(ty) if is_param_product(db, ty) => {
                 let (scope, assumptions) = (self.env.scope(), self.env.assumptions());
                 let diags =
-                    param_product_diags(db, ty, scope, span, assumptions, &LoweringContext::new());
+                    check_param_product(db, ty, scope, span, assumptions, &LoweringContext::new());
                 if !diags.is_empty() {
                     diags.into_iter().for_each(|diag| self.push_diag(diag));
                     return Shape::Owned(TyId::invalid(db, InvalidCause::Other));
@@ -1125,7 +1126,7 @@ impl<'db> TyChecker<'db> {
                 opaque.map_tys(self.db, &mut |ty| self.normalize_ty(ty))
             }
             Some(ty) => {
-                let lowered = self.lower_ty(ty, span.clone(), true);
+                let lowered = self.lower_ty(ty, payload_span);
                 match expected {
                     // A mode-free annotation constrains a product's type and
                     // keeps its parts' modes.
@@ -1365,6 +1366,7 @@ impl<'db> TyChecker<'db> {
     fn check_try(&mut self, expr: ExprId, inner: ExprId) -> ExprProp<'db> {
         let prop = self.check_expr_unknown(inner);
         let ty = prop.ty.fold_with(self.db, &mut self.table);
+        let ty = self.normalize_ty(ty);
         if ty.has_invalid(self.db) {
             return ExprProp::invalid(self.db);
         }
@@ -1376,7 +1378,8 @@ impl<'db> TyChecker<'db> {
             });
             return ExprProp::invalid(self.db);
         };
-        let ret = self.expected.fold_with(self.db, &mut self.table);
+        let ret_expected = self.expected.fold_with(self.db, &mut self.table);
+        let ret = self.normalize_ty(ret_expected);
         let carries_exit = sum_kind(self.db, scope, ret) == Some(kind)
             && (kind == SumKind::Option
                 || self
@@ -1388,7 +1391,7 @@ impl<'db> TyChecker<'db> {
                 self.push_diag(BodyDiag::TryReturnMismatch {
                     primary: expr.span(self.body()).into(),
                     operand: ty,
-                    ret,
+                    ret: ret_expected,
                 });
             }
             return ExprProp::invalid(self.db);
@@ -1418,7 +1421,7 @@ impl<'db> TyChecker<'db> {
         };
 
         let span = expr.span(self.body()).into_cast_expr().ty();
-        let target_ty = self.lower_ty(hir_target_ty, span, true);
+        let target_ty = self.lower_ty(hir_target_ty, span);
         if target_ty.has_invalid(self.db) {
             return ExprProp::invalid(self.db);
         }
