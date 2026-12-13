@@ -2843,3 +2843,45 @@ impl Shape for Leaf with (ShapeProvider)
     );
     assert!(!error.related().is_empty(), "{report}");
 }
+
+#[test]
+fn provider_assertion_reports_the_operation_and_an_edit() {
+    let source = r#"
+use core::derive::Derive
+use core::meta::{Code, Item, Type}
+trait Label { fn value() -> u256 }
+struct Subject {}
+struct Provider {}
+impl Derive<trait Label> for Provider {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        assert!(false, "unsupported subject")
+        quote { fn value() -> u256 { 29 } }
+    }
+}
+impl Label for Subject with (Provider)
+"#;
+    let mut db = new_db();
+    let file = load_standalone(&mut db, "provider_assertion", source);
+    let error = prepare_file(&mut db, file).expect_err("false assertion must stop generation");
+    let report = error.located(&db);
+    assert!(
+        report.contains("assertion failed during provider evaluation"),
+        "{report}"
+    );
+    assert!(report.contains("unsupported subject"), "{report}");
+    assert!(
+        report.contains("Make this condition true for the requesting type."),
+        "{report}"
+    );
+    let range = error.range();
+    let written = &source[usize::from(range.start())..usize::from(range.end())];
+    assert!(
+        written.contains("assert!") || written.contains("false"),
+        "{report}"
+    );
+    assert!(error.related_request().is_some(), "{report}");
+    assert!(db.generation_inputs().is_empty(&db));
+
+    let repaired = source.replace("assert!(false", "assert!(true");
+    prepare_and_check_standalone(&mut db, "provider_assertion", &repaired);
+}

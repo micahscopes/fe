@@ -1770,7 +1770,7 @@ impl<'db> ConstAbort<'db> {
     }
 
     /// What a constant evaluation that stopped here did.
-    pub(crate) fn reason(self, db: &'db dyn HirAnalysisDb) -> String {
+    pub fn reason(self, db: &'db dyn HirAnalysisDb) -> String {
         match self {
             Self::Panic => "panicked".into(),
             Self::PanicCode(code) => format!("panicked with code {code:#x}"),

@@ -29,7 +29,10 @@ use common::{
 use hir::{
     analysis::{
         diagnostics::DiagnosticVoucher,
-        semantic::{CtfeError, EvalFailure, EvalOutcome, SemConstValue, SemOrigin},
+        semantic::{
+            CtfeError, EvalFailure, EvalOutcome, SemConstValue, SemOrigin,
+            diagnostics::span_for_origin_from_body,
+        },
         ty::{
             corelib::resolve_lib_type_path,
             ty_check::{AuthoredOperation, BodyOwner, check_func_body},
@@ -54,6 +57,7 @@ pub struct GenerationError {
 struct GenerationErrorDetails {
     range: parser::TextRange,
     related: Vec<(url::Url, parser::TextRange, String)>,
+    request: Option<RequestKey>,
     independent: Vec<GenerationError>,
     operation: Option<AuthoredOperation>,
     operation_diagnostics: Vec<CompleteDiagnostic>,
@@ -116,6 +120,22 @@ impl GenerationError {
 
     pub fn related(&self) -> &[(url::Url, parser::TextRange, String)] {
         &self.details.related
+    }
+
+    /// The requesting header, when the failure is shown at a different site.
+    pub fn related_request(&self) -> Option<(&url::Url, parser::TextRange)> {
+        self.details
+            .request
+            .as_ref()
+            .filter(|request| request.url != self.file || request.range != self.range())
+            .map(|request| (&request.url, request.range))
+    }
+
+    fn with_evaluation_request(mut self, url: url::Url, range: parser::TextRange) -> Self {
+        if self.authored_operation().is_none() {
+            self.details.request = Some(RequestKey { url, range });
+        }
+        self
     }
 
     fn combine(errors: impl IntoIterator<Item = Self>) -> Option<Self> {
@@ -203,6 +223,10 @@ impl GenerationError {
                 located.push_str(&format_location(db, &error.file, error.range()));
                 located.push_str(": ");
                 located.push_str(&error.cause);
+                if let Some((url, range)) = error.related_request() {
+                    located.push_str("\n  note: while evaluating the derive requested at ");
+                    located.push_str(&format_location(db, url, range));
+                }
             }
         }
         located
@@ -375,10 +399,7 @@ fn evaluation_error<'db>(
             Some(call) if in_embedded_library(db, owner) => call,
             _ => (owner, origin),
         };
-        owner.body(db).and_then(|body| match origin {
-            SemOrigin::Expr(expr) => expr.span(body).resolve(db),
-            _ => None,
-        })
+        span_for_origin_from_body(db, owner.body(db), origin)
     };
 
     if let CtfeError::PendingProvider { origin, request } = error {
@@ -428,16 +449,44 @@ fn evaluation_error<'db>(
     }
 
     let (origin, cause) = match error {
+        CtfeError::AssertionFailed { origin, message } => {
+            let mut cause = "assertion failed during provider evaluation".to_string();
+            if let Some(message) = message {
+                cause.push('\n');
+                cause.push_str(message);
+            }
+            cause.push_str("\nMake this condition true for the requesting type.");
+            (*origin, cause)
+        }
+        CtfeError::Aborted { origin, abort } => (
+            *origin,
+            format!(
+                "provider evaluation {}. Return item code on this path.",
+                abort.reason(db)
+            ),
+        ),
         CtfeError::DivisionByZero { origin } => {
             (*origin, "division by zero in const context".to_string())
         }
         CtfeError::ArithmeticOverflow { origin } => {
             (*origin, "arithmetic overflow in const context".to_string())
         }
+        CtfeError::NegativeExponent { origin } => (
+            *origin,
+            "use a nonnegative exponent in const evaluation".into(),
+        ),
         CtfeError::InvalidOperation { origin, message } => (*origin, message.clone()),
         CtfeError::OutOfBounds { origin } => {
             (*origin, "constant index outside record or aggregate".into())
         }
+        CtfeError::VariantMismatch { origin } => (
+            *origin,
+            "match the enum value before reading fields of its variant".into(),
+        ),
+        CtfeError::UninitializedLocal { origin } => (
+            *origin,
+            "initialize this local before reading it during provider evaluation".into(),
+        ),
         CtfeError::NonConstCall { origin } => (
             *origin,
             "cannot call non-const function in const context".to_string(),
@@ -467,7 +516,10 @@ fn evaluation_error<'db>(
         CtfeError::RecursionLimitExceeded { origin } => {
             (*origin, "existing CTFE recursion limit exceeded".into())
         }
-        _ => return fallback,
+        CtfeError::PendingProvider { .. }
+        | CtfeError::DeclaredOnly { .. }
+        | CtfeError::BodyCheckFailed { .. }
+        | CtfeError::CalleeError { .. } => return fallback,
     };
 
     match resolve_origin_span(owner, origin) {
@@ -1555,11 +1607,22 @@ fn evaluate_provider_instance<'db>(
         match hir::analysis::semantic::eval_const_instance_with_args(db, provider_key, vec![arg]) {
             EvalOutcome::Ready(value) => value,
             EvalOutcome::Failed(cause) => {
-                let fallback = error(range, format!("provider evaluation failed: {cause:?}"));
-                return Err(match &cause {
+                let fallback = error(range, "provider evaluation could not complete".into());
+                let failure = match &cause {
                     EvalFailure::Ctfe(cause) => evaluation_error(db, owner, cause, fallback),
-                    _ => fallback,
-                });
+                    EvalFailure::Invariant { origin, .. } => {
+                        if let Some(span) = span_for_origin_from_body(db, owner.body(db), *origin) {
+                            GenerationError::simple(
+                                span.file.url(db).unwrap_or(fallback.file),
+                                span.range,
+                                fallback.cause,
+                            )
+                        } else {
+                            fallback
+                        }
+                    }
+                };
+                return Err(failure.with_evaluation_request(url, range));
             }
             EvalOutcome::Blocked(_) => {
                 return Err(error(

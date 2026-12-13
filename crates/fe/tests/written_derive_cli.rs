@@ -406,3 +406,64 @@ fn cli_reports_the_broken_provider_default_in_its_dependency() {
         }
     }
 }
+
+#[test]
+fn cli_distinguishes_failed_evaluations_of_one_provider() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    fs::write(
+        root.join("fe.toml"),
+        "[workspace]\nmembers = [\"provider\", \"first\", \"second\"]\n",
+    )
+    .unwrap();
+    write_package(
+        &root.join("provider"),
+        "provider",
+        &[],
+        &[(
+            "src/lib.fe",
+            r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+pub trait Value { fn get() -> u256 }
+pub struct Provider {}
+impl Derive<trait Value> for Provider {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let number: u256 = 1 / 0
+        quote { fn get() -> u256 { ${number} } }
+    }
+}
+"#,
+        )],
+    );
+    let request = "use provider::{Value, Provider}\nstruct Subject {}\nimpl Value for Subject with (Provider)\n";
+    let first = format!("{request}fn unrelated() -> u256 {{ false }}\n");
+    for (name, text) in [("first", first.as_str()), ("second", request)] {
+        write_package(
+            &root.join(name),
+            name,
+            &[("provider", "../provider")],
+            &[("src/lib.fe", text)],
+        );
+    }
+
+    let output = run_fe_paths(&["check".as_ref(), root.as_os_str()]);
+    assert_eq!(output.status.code(), Some(1));
+    let report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        report.matches("division by zero in const context").count(),
+        2,
+        "{report}"
+    );
+    assert_eq!(report.matches("error[8-0000]").count(), 1, "{report}");
+    for requester in ["first", "second"] {
+        let related = report.lines().find(|line| {
+            line.contains("while evaluating the derive requested at")
+                && line.contains(&format!("/{requester}/src/lib.fe:3:"))
+        });
+        assert!(related.is_some(), "missing {requester} request in {report}");
+    }
+}

@@ -299,12 +299,18 @@ pub(crate) fn add_generation_error(
     let related: Vec<DiagnosticRelatedInformation> = error
         .related()
         .iter()
+        .map(|(url, range, message)| (url, *range, message.as_str()))
+        .chain(
+            error
+                .related_request()
+                .map(|(url, range)| (url, range, "derive requested here")),
+        )
         .map(|(url, rel_range, message)| {
             let lsp_range = db
                 .workspace()
                 .get(db, url)
                 .and_then(|file| {
-                    to_lsp_range_from_span(Span::new(file, *rel_range, SpanKind::Original), db).ok()
+                    to_lsp_range_from_span(Span::new(file, rel_range, SpanKind::Original), db).ok()
                 })
                 .unwrap_or_default();
             DiagnosticRelatedInformation {
@@ -312,7 +318,7 @@ pub(crate) fn add_generation_error(
                     uri: url.clone(),
                     range: lsp_range,
                 },
-                message: message.clone(),
+                message: message.to_owned(),
             }
         })
         .collect();

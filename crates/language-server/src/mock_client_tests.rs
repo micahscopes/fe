@@ -11,7 +11,7 @@ use async_lsp::{LanguageServer, MainLoop};
 use common::InputDb;
 use futures::AsyncReadExt;
 use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -2321,15 +2321,30 @@ async fn clients_share_all_errors_from_one_authored_provider_body() {
     shared_provider_diagnostics(true).await;
 }
 
-async fn shared_provider_diagnostics(shared_body: bool) {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+fn write_shared_provider_workspace(root: &Path, sources: [&str; 3]) -> [Url; 3] {
     std::fs::write(
         root.join("fe.toml"),
         "[workspace]\nmembers = [\"provider\", \"first\", \"second\"]\n",
     )
     .unwrap();
+    let [provider, first, second] = sources;
+    [("provider", provider), ("first", first), ("second", second)].map(|(name, source)| {
+        let package = root.join(name);
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        let mut manifest = format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+        if name != "provider" {
+            manifest.push_str("\n[dependencies]\nprovider = { path = \"../provider\" }\n");
+        }
+        std::fs::write(package.join("fe.toml"), manifest).unwrap();
+        let file = package.join("src/lib.fe");
+        std::fs::write(&file, source).unwrap();
+        Url::from_file_path(file).unwrap()
+    })
+}
 
+async fn shared_provider_diagnostics(shared_body: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
     let provider_source = r#"use core::derive::Derive
 use core::meta::{Code, Item, Type}
 
@@ -2358,41 +2373,15 @@ impl Derive<trait Second> for SecondProvider {
     } else {
         provider_source.to_owned()
     };
-    let mut uris = Vec::new();
-    for (name, source) in [
-        ("provider", provider_source.clone()),
-        (
-            "first",
-            "use provider::{First, FirstProvider}\npub struct Subject {}\nimpl First for Subject with (FirstProvider)\n".into(),
-        ),
-        (
-            "second",
-            if shared_body {
-                "use provider::{First, FirstProvider}\npub struct Subject {}\nimpl First for Subject with (FirstProvider)\n".into()
-            } else {
-                "use provider::{Second, SecondProvider}\npub struct Subject {}\nimpl Second for Subject with (SecondProvider)\n".into()
-            },
-        ),
-    ] {
-        let package = root.join(name);
-        std::fs::create_dir_all(package.join("src")).unwrap();
-        let mut manifest = format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
-        if name != "provider" {
-            manifest.push_str("\n[dependencies]\nprovider = { path = \"../provider\" }\n");
-        }
-        std::fs::write(package.join("fe.toml"), manifest).unwrap();
-        let file = package.join("src/lib.fe");
-        std::fs::write(&file, &source).unwrap();
-        uris.push((Url::from_file_path(&file).unwrap(), source));
-    }
-    let [
-        (provider_uri, _),
-        (first_uri, first_source),
-        (second_uri, second_source),
-    ] = uris.as_slice()
-    else {
-        unreachable!()
+    let first_source = "use provider::{First, FirstProvider}\npub struct Subject {}\nimpl First for Subject with (FirstProvider)\n";
+    let second_source = if shared_body {
+        first_source
+    } else {
+        "use provider::{Second, SecondProvider}\npub struct Subject {}\nimpl Second for Subject with (SecondProvider)\n"
     };
+    let uris =
+        write_shared_provider_workspace(&root, [&provider_source, first_source, second_source]);
+    let [provider_uri, first_uri, second_uri] = &uris;
     let first_line = provider_source
         .lines()
         .position(|line| line.contains(if shared_body { "_first:" } else { "{ true }" }))
@@ -2460,6 +2449,117 @@ impl Derive<trait Second> for SecondProvider {
             .await,
         "removing the remaining derive should clear the provider URI, got {:?}",
         client.diagnostics_for_uri(provider_uri)
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn shared_evaluation_reports_each_request_and_tracks_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let provider = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+pub trait Value { fn get() -> u256 }
+pub struct Provider {}
+impl Derive<trait Value> for Provider {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let number: u256 = 1 / 0
+        quote { fn get() -> u256 { ${number} } }
+    }
+}
+"#;
+    let request = "use provider::{Value, Provider}\npub struct Subject {}\nimpl Value for Subject with (Provider)\n";
+    let independent = "fn unrelated() -> u256 { false }\n";
+    let first = format!("{request}{independent}");
+    let removed_first = format!("pub struct Subject {{}}\n{independent}");
+    let uris = write_shared_provider_workspace(&root, [provider, &first, request]);
+    let [provider_uri, first_uri, second_uri] = &uris;
+    let operation_line = provider
+        .lines()
+        .position(|line| line.contains("1 / 0"))
+        .unwrap() as u32;
+    let correct_publication = |published: &PublishedDiagnostics, expected: &[&Url]| {
+        if &published.uri != provider_uri {
+            return false;
+        }
+        let errors: Vec<_> = published
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
+            .collect();
+        let mut requesters = Vec::new();
+        for error in errors {
+            if error.range.start.line != operation_line
+                || !error.message.contains("division by zero")
+            {
+                return false;
+            }
+            let Some([related]) = error.related_information.as_deref() else {
+                return false;
+            };
+            if related.location.range.start.line != 2 {
+                return false;
+            }
+            requesters.push(&related.location.uri);
+        }
+        requesters.sort_unstable();
+        requesters.as_slice() == expected
+    };
+
+    let mut client = MockLspClient::start().await;
+    client
+        .initialize_at(Url::from_directory_path(&root).unwrap())
+        .await;
+    client.did_open(provider_uri, provider);
+    client.did_open(first_uri, &first);
+    client.did_open(second_uri, request);
+    let both = [first_uri, second_uri];
+    assert!(
+        client
+            .wait_for_diagnostics(|published| correct_publication(published, &both))
+            .await,
+        "expected distinct requests at the shared operation: {:?}",
+        client.diagnostics_for_uri(provider_uri)
+    );
+
+    let repairs: [(&Url, i32, &str, &[&Url]); 4] = [
+        (first_uri, 2, &removed_first, &[second_uri]),
+        (first_uri, 3, &first, &both),
+        (second_uri, 2, "pub struct Subject {}\n", &[first_uri]),
+        (second_uri, 3, request, &both),
+    ];
+    for (uri, version, text, expected) in repairs {
+        client.clear_diagnostics();
+        client.did_change(uri, version, text);
+        assert!(
+            client
+                .wait_for_diagnostics(|published| correct_publication(published, expected))
+                .await,
+            "editing {uri} should leave {expected:?}: {:?}",
+            client.diagnostics_for_uri(provider_uri)
+        );
+    }
+
+    client.clear_diagnostics();
+    client.did_change(provider_uri, 2, &provider.replace("1 / 0", "1 / 1"));
+    assert!(
+        client
+            .wait_for_diagnostics(|published| correct_publication(published, &[]))
+            .await,
+        "fixing the provider should clear both failures: {:?}",
+        client.diagnostics_for_uri(provider_uri)
+    );
+    assert!(
+        client
+            .wait_for_diagnostics(|published| {
+                &published.uri == first_uri
+                    && published.diagnostics.iter().any(|diagnostic| {
+                        diagnostic.code == Some(NumberOrString::String("8-0000".into()))
+                    })
+            })
+            .await,
+        "the independent authored error should remain: {:?}",
+        client.diagnostics_for_uri(first_uri)
     );
     client.shutdown().await;
 }
