@@ -22,7 +22,10 @@ use crate::{
             ty_def::{PrimTy, ShapeCon, TyBase, TyData, TyId, TyParam},
         },
     },
-    hir_def::{Enum, EnumVariant, FieldParent, IdentId, Struct, VariantKind, scope_graph::ScopeId},
+    hir_def::{
+        Enum, EnumVariant, FieldParent, GenericParamOwner, IdentId, Struct, VariantKind,
+        scope_graph::ScopeId,
+    },
     span::HirOrigin,
 };
 
@@ -2184,6 +2187,10 @@ pub enum NativeDeriveProviderError<'db> {
         span: crate::span::DynLazySpan<'db>,
     },
     InvalidProviderDeclaration,
+    FamilyFormation {
+        message: String,
+        const_param_type: crate::span::DynLazySpan<'db>,
+    },
     WrittenPath {
         request: crate::hir_def::ImplTrait<'db>,
         diagnostics: Vec<crate::analysis::ty::diagnostics::FuncBodyDiag<'db>>,
@@ -2462,11 +2469,29 @@ pub fn native_derive_provider<'db>(
         &crate::analysis::ty::const_ty::LoweringContext::new(),
     );
     if family.has_invalid(db) {
-        return Err(format!(
+        let message = format!(
             "cannot lower the requested trait family `{}`",
             path.pretty_print(db),
-        )
-        .into());
+        );
+        if let Some(crate::analysis::ty::ty_def::InvalidCause::Family(fault)) =
+            family.invalid_cause(db)
+            && let crate::analysis::ty::family_fault::FamilyFault::NonPlainConstParam {
+                trait_,
+                param_idx,
+                ..
+            } = *fault
+        {
+            return Err(NativeDeriveProviderError::FamilyFormation {
+                message,
+                const_param_type: GenericParamOwner::Trait(trait_)
+                    .param_view(db, param_idx)
+                    .span()
+                    .into_const_param()
+                    .ty()
+                    .into(),
+            });
+        }
+        return Err(message.into());
     }
 
     let inst = TraitInstId::new_simple(db, derive, vec![provider_ty, family]);

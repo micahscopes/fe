@@ -66,6 +66,7 @@ struct GenerationErrorDetails {
     diagnostics: Vec<CompleteDiagnostic>,
     authored: Option<CompleteDiagnostic>,
     declaration_diagnostic: bool,
+    unavailable_family_parameter: Option<Span>,
     dependency_blocked: bool,
 }
 
@@ -994,12 +995,15 @@ fn admit_authored_requests<'db>(
                 match hir::core::meta::native_derive_provider(db, request, target, provider_ty) {
                     Ok(provider) => provider,
                     Err(cause) => {
-                        failures.push(provider_error(
-                            db,
-                            cause,
-                            "derive provider admission failed",
-                            error(*path_range, String::new()),
-                        ));
+                        failures.push(
+                            provider_error(
+                                db,
+                                cause,
+                                "derive provider admission failed",
+                                error(*path_range, String::new()),
+                            )
+                            .for_request(found.url.clone(), *range),
+                        );
                         continue;
                     }
                 };
@@ -1265,6 +1269,7 @@ fn recover_authored_diagnostics(
         .collect();
     let mut passes =
         hir::analysis::initialize_analysis_pass_with_checked_operations(checked_operations);
+    let mut authored = Vec::new();
     for url in unit_files {
         let file = db
             .workspace()
@@ -1272,7 +1277,29 @@ fn recover_authored_diagnostics(
             .expect("database keeps every authored file");
         let module = db.top_mod_in(file, stage);
         for diagnostic in passes.run_on_module(db, module) {
-            let complete = diagnostic.to_complete(db);
+            let mut complete = diagnostic.to_complete(db);
+            if let Some(parameter) = diagnostic.family_const_parameter(db) {
+                let related_request_note = |failure: &mut GenerationError| {
+                    if failure.details.unavailable_family_parameter.as_ref() != Some(&parameter) {
+                        return None;
+                    }
+                    failure.details.unavailable_family_parameter = None;
+                    failure.details.declaration_diagnostic = true;
+                    let (url, range) = failure.related_request()?;
+                    Some(format!(
+                        "for the derive requested at {}",
+                        format_location(db, url, range)
+                    ))
+                };
+                complete.notes.extend(related_request_note(error));
+                complete.notes.extend(
+                    error
+                        .details
+                        .independent
+                        .iter_mut()
+                        .filter_map(related_request_note),
+                );
+            }
             let span = complete.first_span();
             let mut record = GenerationError::simple(
                 span.as_ref()
@@ -1282,9 +1309,10 @@ fn recover_authored_diagnostics(
                 db.format_ordered_diagnostics(std::slice::from_ref(&complete)),
             );
             record.details.authored = Some(complete);
-            error.details.independent.push(record);
+            authored.push(record);
         }
     }
+    error.details.independent.extend(authored);
     db.generation_inputs().clear_files(db, unit_files);
 }
 
@@ -1548,6 +1576,17 @@ fn provider_error(
         NativeDeriveProviderError::InvalidProviderDeclaration => {
             let mut error = fallback;
             error.details.declaration_diagnostic = true;
+            error
+        }
+        NativeDeriveProviderError::FamilyFormation {
+            message,
+            const_param_type,
+        } => {
+            let mut error = GenerationError {
+                cause: message,
+                ..fallback
+            };
+            error.details.unavailable_family_parameter = const_param_type.resolve(db);
             error
         }
         NativeDeriveProviderError::WrittenPath {

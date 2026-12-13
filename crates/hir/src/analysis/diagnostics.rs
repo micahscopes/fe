@@ -430,6 +430,11 @@ fn format_call_constraint_source<'db>(
 pub trait DiagnosticVoucher: Send + Sync {
     /// Makes a [`CompleteDiagnostic`].
     fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic;
+
+    /// Declaration of the const parameter that prevents forming a family.
+    fn family_const_parameter(&self, _db: &dyn SpannedHirAnalysisDb) -> Option<Span> {
+        None
+    }
 }
 
 impl DiagnosticVoucher for CompleteDiagnostic {
@@ -1758,6 +1763,21 @@ impl DiagnosticVoucher for ImportDiag<'_> {
 }
 
 impl DiagnosticVoucher for TyLowerDiag<'_> {
+    fn family_const_parameter(&self, db: &dyn SpannedHirAnalysisDb) -> Option<Span> {
+        let Self::FamilyNonPlainConstParam {
+            trait_, param_idx, ..
+        } = self
+        else {
+            return None;
+        };
+        GenericParamOwner::Trait(*trait_)
+            .param_view(db, *param_idx)
+            .span()
+            .into_const_param()
+            .ty()
+            .resolve(db)
+    }
+
     fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let error_code = GlobalErrorCode::new(DiagnosticPass::TypeDefinition, self.local_code());
         match self {
@@ -2178,11 +2198,7 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                     span: span.resolve(db),
                 }];
                 let param_view = GenericParamOwner::Trait(*trait_).param_view(db, *param_idx);
-                let param_span = param_view
-                    .span()
-                    .into_const_param()
-                    .ty()
-                    .resolve(db)
+                let param_span = self.family_const_parameter(db)
                     .or_else(|| param_view.span().resolve(db));
                 if param_span.is_some() {
                     sub_diagnostics.push(SubDiagnostic {
