@@ -461,7 +461,7 @@ impl Derive<trait Value> for Provider {
     assert_eq!(report.matches("error[8-0000]").count(), 1, "{report}");
     for requester in ["first", "second"] {
         let related = report.lines().find(|line| {
-            line.contains("while evaluating the derive requested at")
+            line.contains("for the derive requested at")
                 && line.contains(&format!("/{requester}/src/lib.fe:3:"))
         });
         assert!(related.is_some(), "missing {requester} request in {report}");

@@ -2725,6 +2725,42 @@ impl<'db> ImplTrait<'db> {
         out.extend(GenericParamOwner::ImplTrait(self).diags(db));
         out
     }
+
+    /// Check the member definitions of a completed impl whose interface already closed.
+    pub fn completed_member_diags(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> &'db [TyDiagCollection<'db>] {
+        lower_impl_trait(db, self).map_or(&[], |implementor| {
+            body_member_diags(db, self, implementor).as_slice()
+        })
+    }
+}
+
+#[salsa::tracked(returns(ref))]
+fn body_member_diags<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: ImplTrait<'db>,
+    implementor: ImplementorId<'db>,
+) -> Vec<TyDiagCollection<'db>> {
+    let mut out = Vec::new();
+    // The effects of a `drop` are diagnosed as such, not as bounds the
+    // trait's method lacks.
+    match impl_trait.drop_with_effects(db, implementor) {
+        Some(func) => out.push(
+            ty::diagnostics::ImplDiag::DropEffects {
+                primary: func.span().effects().into(),
+            }
+            .into(),
+        ),
+        None => out.extend(implementor.diags_method_conformance(db)),
+    }
+    out.extend(impl_trait.diags_super_trait_shapes(db, implementor));
+    out.extend(impl_trait.diags_access_items(db));
+    out.extend(impl_trait.diags_missing_assoc_consts(db));
+    out.extend(impl_trait.diags_assoc_consts(db));
+    out.extend(impl_trait.diags_assoc_const_evaluability(db));
+    out
 }
 
 impl<'db> Diagnosable<'db> for ImplTrait<'db> {
@@ -2742,22 +2778,7 @@ impl<'db> Diagnosable<'db> for ImplTrait<'db> {
             self.header_and_interface_diags(db)
         };
         if let Some(implementor) = implementor_opt {
-            // The effects of a `drop` are diagnosed as such, not as bounds the
-            // trait's method lacks.
-            match self.drop_with_effects(db, implementor) {
-                Some(func) => out.push(
-                    ty::diagnostics::ImplDiag::DropEffects {
-                        primary: func.span().effects().into(),
-                    }
-                    .into(),
-                ),
-                None => out.extend(implementor.diags_method_conformance(db)),
-            }
-            out.extend(self.diags_super_trait_shapes(db, implementor));
-            out.extend(self.diags_access_items(db));
-            out.extend(self.diags_missing_assoc_consts(db));
-            out.extend(self.diags_assoc_consts(db));
-            out.extend(self.diags_assoc_const_evaluability(db));
+            out.extend(body_member_diags(db, self, implementor).iter().cloned());
         }
         out.extend(self.diags_duplicate_members(db));
         out

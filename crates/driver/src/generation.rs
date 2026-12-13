@@ -11,10 +11,9 @@
 //! 3. Stage-2 body evaluation and `Stage::Prepared`: evaluate `Derive::derive`
 //!    in `Stage::InterfaceInput` (the same authored-plus-sealed-dependency view
 //!    and exact provider selected in Stage 1, keyed 1-to-1 by `(Url, TextRange)`
-//!    request identity), then publish complete interface and body plans into
-//!    `Stage::Prepared` so the returned definitions consume the fixed interfaces
-//!    and undergo ordinary conformance checking once. On any error, the unit's
-//!    generated plans are cleared so no partial output is published.
+//!    request identity). The returned definitions consume the fixed interfaces
+//!    and pass ordinary member conformance in `Stage::Prepared` before the
+//!    completed plans are kept. An error clears the unit's generated plans.
 
 use crate::DriverDataBase;
 use common::{
@@ -35,7 +34,9 @@ use hir::{
         },
         ty::{
             corelib::resolve_lib_type_path,
-            ty_check::{AuthoredOperation, BodyOwner, check_func_body},
+            ty_check::{
+                AuthoredOperation, BodyOwner, check_func_body, check_impl_trait_const_bodies,
+            },
             ty_def::TyId,
         },
     },
@@ -131,7 +132,7 @@ impl GenerationError {
             .map(|request| (&request.url, request.range))
     }
 
-    fn with_evaluation_request(mut self, url: url::Url, range: parser::TextRange) -> Self {
+    fn for_request(mut self, url: url::Url, range: parser::TextRange) -> Self {
         if self.authored_operation().is_none() {
             self.details.request = Some(RequestKey { url, range });
         }
@@ -224,7 +225,7 @@ impl GenerationError {
                 located.push_str(": ");
                 located.push_str(&error.cause);
                 if let Some((url, range)) = error.related_request() {
-                    located.push_str("\n  note: while evaluating the derive requested at ");
+                    located.push_str("\n  note: for the derive requested at ");
                     located.push_str(&format_location(db, url, range));
                 }
             }
@@ -252,12 +253,16 @@ fn diagnostic_error(
             if let Some(span) = &sub.span
                 && let Some(url) = span.file.url(db)
                 && (url != fallback.file || span.range != fallback.range())
-                && !sub.message.is_empty()
             {
+                let message = if sub.message.is_empty() {
+                    &diag.message
+                } else {
+                    &sub.message
+                };
                 fallback
                     .details
                     .related
-                    .push((url, span.range, sub.message.clone()));
+                    .push((url, span.range, message.clone()));
             }
         }
     }
@@ -943,36 +948,88 @@ impl SelectedProviderRecord {
     }
 }
 
-fn check_closed_interface_coherence(
+fn check_member_conformance(
     db: &DriverDataBase,
     unit_files: &[url::Url],
+    stage: Stage,
 ) -> Result<(), GenerationError> {
+    use hir::hir_def::ImplTrait;
+
+    let checking_body = stage == Stage::Prepared;
     let mut errors = Vec::new();
+    let mut completed = Vec::new();
+    let report = |url: &url::Url,
+                  impl_trait: ImplTrait<'_>,
+                  context: &str,
+                  diagnostic: CompleteDiagnostic| {
+        let range = diagnostic
+            .first_span()
+            .map_or_else(|| parser::TextRange::empty(0.into()), |span| span.range);
+        let error = diagnostic_error(
+            db,
+            &[diagnostic],
+            GenerationError::simple(url.clone(), range, context.into()),
+        );
+        if impl_trait.derive_provider(db).is_some()
+            && let Some(request) = impl_trait.span().resolve(db)
+            && let Some(request_url) = request.file.url(db)
+        {
+            error.for_request(request_url, request.range)
+        } else {
+            error
+        }
+    };
     for url in unit_files {
         let file = db
             .workspace()
             .get(db, url)
             .expect("database keeps every authored file");
-        let module = db.top_mod_in(file, Stage::ClosedInterface);
+        let module = db.top_mod_in(file, stage);
         for &impl_trait in module.all_impl_traits(db) {
-            let (_, diags) = impl_trait.header_and_interface_diags(db);
+            let (diags, context) = if checking_body {
+                if impl_trait.derive_provider(db).is_none() {
+                    continue;
+                }
+                completed.push((url, impl_trait));
+                (
+                    impl_trait.completed_member_diags(db).to_vec(),
+                    "derived member conformance failed",
+                )
+            } else {
+                (
+                    impl_trait.header_and_interface_diags(db).1,
+                    "closed interface check failed before body generation",
+                )
+            };
             errors.extend(
                 diags
                     .into_iter()
                     .map(|diagnostic| diagnostic.to_complete(db))
                     .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                    .map(|diagnostic| report(url, impl_trait, context, diagnostic)),
+            );
+        }
+    }
+
+    if !errors.is_empty() {
+        // Recovery only keeps closed interfaces. Preserve diagnostics from the
+        // ordinary body checks before the rejected member definitions are removed.
+        for (url, impl_trait) in completed {
+            let methods = impl_trait
+                .methods(db)
+                .filter(|method| method.body(db).is_some())
+                .flat_map(|method| check_func_body(db, method).0.iter());
+            let consts = check_impl_trait_const_bodies(db, impl_trait);
+            errors.extend(
+                methods
+                    .chain(consts)
+                    .filter(|diagnostic| diagnostic.severity() == Severity::Error)
                     .map(|diagnostic| {
-                        let range = diagnostic
-                            .first_span()
-                            .map_or_else(|| parser::TextRange::empty(0.into()), |span| span.range);
-                        diagnostic_error(
-                            db,
-                            &[diagnostic],
-                            GenerationError::simple(
-                                url.clone(),
-                                range,
-                                "closed interface check failed before body generation".into(),
-                            ),
+                        report(
+                            url,
+                            impl_trait,
+                            "derived member body has errors",
+                            diagnostic.to_complete(db),
                         )
                     }),
             );
@@ -1137,7 +1194,7 @@ fn prepare_unit_in_stages(
     // `Stage::ClosedInterface` before evaluating any Stage-2 body provider.
     check_stage_lowering(db, unit_files, Stage::ClosedInterface)?;
     progress.headers_checked = true;
-    check_closed_interface_coherence(db, unit_files)?;
+    check_member_conformance(db, unit_files, Stage::ClosedInterface)?;
     progress.closed_interfaces = stage1_plans;
 
     // Stage 2: evaluate `Derive::derive` in `Stage::InterfaceInput` (authored code plus
@@ -1215,8 +1272,9 @@ fn prepare_unit_in_stages(
     db.generation_inputs()
         .replace_files(db, unit_files, &stage2_plans);
 
-    // Verify Stage-2 lowering in `Stage::Prepared`.
+    // Verify Stage-2 lowering and member conformance before publishing the plan.
     check_stage_lowering(db, unit_files, Stage::Prepared)?;
+    check_member_conformance(db, unit_files, Stage::Prepared)?;
 
     Ok(true)
 }
@@ -1622,7 +1680,7 @@ fn evaluate_provider_instance<'db>(
                         }
                     }
                 };
-                return Err(failure.with_evaluation_request(url, range));
+                return Err(failure.for_request(url, range));
             }
             EvalOutcome::Blocked(_) => {
                 return Err(error(

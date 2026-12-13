@@ -149,6 +149,215 @@ fn write_package(dir: &Path, name: &str, deps: &[(&str, &str)], files: &[(&str, 
 }
 
 #[test]
+fn duplicate_generated_fills_fail_before_publication() {
+    let template = r#"
+use core::derive::Derive
+use core::meta::{Code, Item, Type}
+trait Label { DECLARATION }
+struct Subject {}
+struct Provider {}
+impl Derive<trait Label> for Provider {
+    const fn PHASE(_ ty: Type) -> Code<Item> {
+        let first: Code<Item> = quote { FIRST }
+        quote {
+            ${first}
+            SECOND
+        }
+    }
+}
+impl Label for Subject with (Provider)
+CHECK
+"#;
+    let cases = [
+        (
+            "type Value",
+            "interface",
+            "type Value = bool",
+            "type Value = u256",
+            "duplicate definition of `Value`",
+        ),
+        (
+            "shape Step",
+            "interface",
+            "shape Step = own u256",
+            "shape Step = own bool",
+            "duplicate definition of `Step`",
+        ),
+        (
+            "const VALUE: u256 = 5",
+            "derive",
+            "const VALUE: u256 = 3",
+            "const VALUE: u256 = 7",
+            "duplicate definition of `VALUE`",
+        ),
+        (
+            "const fn value() -> u256",
+            "derive",
+            "const fn value() -> u256 { 3 }",
+            "const fn value() -> u256 { 7 }",
+            "conflicting method implementations",
+        ),
+    ];
+    for (declaration, phase, left, right, message) in cases {
+        let mut db = new_db();
+        let input = |first: &str, second: &str, check: &str| {
+            template
+                .replace("DECLARATION", declaration)
+                .replace("PHASE", phase)
+                .replace("FIRST", first)
+                .replace("SECOND", second)
+                .replace("CHECK", check)
+        };
+        for (first, second) in [(left, right), (right, left), (left, left)] {
+            let text = input(first, second, "fn unrelated() -> u256 { false }");
+            let file = load_standalone(&mut db, "duplicate_generated_member", &text);
+            let error = prepare_file(&mut db, file)
+                .expect_err("two contributions must not fill one declared member");
+            let report = error.located(&db);
+            assert!(report.contains(message), "{declaration}\n{report}");
+            assert_eq!(report.matches("error[").count(), 2, "{report}");
+            assert_eq!(report.matches("error[8-0000]").count(), 1, "{report}");
+            assert!(
+                report.contains(first) && report.contains(second),
+                "{report}"
+            );
+            assert!(db.generation_inputs().is_empty(&db));
+        }
+
+        for (fill, value, ty) in [(left, "3", "bool"), (right, "7", "u256")] {
+            let check = match declaration {
+                "type Value" => format!("fn actual(x: {ty}) -> <Subject as Label>::Value {{ x }}"),
+                "const VALUE: u256 = 5" => {
+                    "const fn actual() -> u256 { <Subject as Label>::VALUE }".to_string()
+                }
+                "const fn value() -> u256" => {
+                    "const fn actual() -> u256 { <Subject as Label>::value() }".to_string()
+                }
+                _ => String::new(),
+            };
+            let repaired = format!(
+                "{}\nstruct OtherSubject {{}}\nimpl Label for OtherSubject with (Provider)\n",
+                input(fill, "", &check)
+            );
+            let file =
+                prepare_and_check_standalone(&mut db, "duplicate_generated_member", &repaired);
+            if declaration.starts_with("const") {
+                assert_eq!(eval_const(&db, file, "actual"), value);
+            }
+        }
+    }
+
+    let dual_method = r#"
+use core::derive::Derive
+use core::meta::{Code, Item, Type}
+trait Change { fn cell(mut? self) -> mut? u8 }
+struct Subject { value: u8 }
+struct Provider {}
+impl Derive<trait Change> for Provider {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        quote {
+            fn cell(self) -> ref u8 { ref self.value }
+            fn cell(mut self) -> mut u8 { mut self.value }
+        }
+    }
+}
+impl Change for Subject with (Provider)
+"#;
+    prepare_and_check_standalone(&mut new_db(), "generated_dual_method", dual_method);
+}
+
+#[test]
+fn a_member_conflict_preserves_independent_body_errors() {
+    let source = r#"
+use core::derive::Derive
+use core::meta::{Code, Item, Type}
+trait Label {
+    fn value() -> u256
+    fn check() -> u256
+    const DEFAULT: u256 = 1
+}
+struct First {}
+struct Second {}
+struct FirstProvider {}
+struct SecondProvider {}
+impl Derive<trait Label> for FirstProvider {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        quote {
+            fn value() -> u256 { 3 }
+            fn value() -> u256 { 7 }
+            fn check() -> u256 { false }
+        }
+    }
+}
+impl Derive<trait Label> for SecondProvider {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        quote {
+            fn value() -> u256 { 5 }
+            fn check() -> u256 { 9 }
+            const DEFAULT: u256 = true
+        }
+    }
+}
+impl Label for First with (FirstProvider)
+impl Label for Second with (SecondProvider)
+fn independent() -> u256 { false }
+"#;
+    let mut db = new_db();
+    let file = load_standalone(&mut db, "member_and_body_errors", source);
+    let error = prepare_file(&mut db, file).expect_err("the first request repeats a method");
+    let report = error.located(&db);
+    assert_eq!(report.matches("error[6-0000]").count(), 1, "{report}");
+    assert_eq!(report.matches("error[8-0000]").count(), 3, "{report}");
+    assert!(report.contains("fn check() -> u256 { false }"), "{report}");
+    assert!(report.contains("const DEFAULT: u256 = true"), "{report}");
+    assert!(
+        report.contains("fn independent() -> u256 { false }"),
+        "{report}"
+    );
+    assert!(db.generation_inputs().is_empty(&db));
+}
+
+#[test]
+fn a_generated_equation_cannot_replace_a_written_callable_output() {
+    let source = r#"
+use core::derive::Derive
+use core::functional::Fn
+use core::meta::{Code, Item, Type}
+struct Subject {}
+struct Writer {}
+impl Derive<trait Fn(own u256) -> u256> for Writer {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        quote { type Out = u256 }
+    }
+    const fn derive(_ ty: Type) -> Code<Item> {
+        quote { fn call(self, _ n: own u256) -> u256 { n + 1 } }
+    }
+}
+impl Fn(own u256) -> u256 for Subject with (Writer)
+fn actual() -> u256 { <Subject as Fn<(own u256,)>>::call(Subject {}, 9) }
+"#;
+    let mut db = new_db();
+    for equation in ["type Out = u256", "type Out = bool"] {
+        let text = source.replace("type Out = u256", equation);
+        let file = load_standalone(&mut db, "fixed_callable_output", &text);
+        let error = prepare_file(&mut db, file).expect_err("the arrow already defines Out");
+        let report = error.located(&db);
+        assert!(report.contains("duplicate definition of `Out`"), "{report}");
+        assert!(report.contains("impl Fn(own u256) -> u256"), "{report}");
+        assert!(report.contains(equation), "{report}");
+        assert!(db.generation_inputs().is_empty(&db));
+    }
+
+    let written_only = source.replace(
+        "    const fn interface(_ ty: Type) -> Code<Item> {\n        quote { type Out = u256 }\n    }\n",
+        "",
+    );
+    prepare_and_check_standalone(&mut db, "fixed_callable_output", &written_only);
+    let generated_only = source.replace("Fn(own u256) -> u256", "Fn<(own u256,)>");
+    prepare_and_check_standalone(&mut db, "fixed_callable_output", &generated_only);
+}
+
+#[test]
 fn eq_hash_default_written_derives_cover_structs_enums_tuples_and_generics() {
     let source = r#"use core::derive::Derive
 use core::meta::{
