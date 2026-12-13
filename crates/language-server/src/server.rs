@@ -69,7 +69,7 @@ pub(crate) fn spawn_backend(
 fn register_shared_handlers(service: &mut LspActorService<Backend>) {
     service
         .handle_request::<GotoDefinition>(goto::handle_goto_definition)
-        .handle_event::<FilesNeedDiagnostics>(handlers::handle_files_need_diagnostics)
+        .handle_event_mut::<FilesNeedDiagnostics>(handlers::handle_files_need_diagnostics)
         .handle_event::<DocReloadExecute>(handlers::handle_doc_reload)
         // non-mutating handlers
         .handle_notification::<Initialized>(handlers::initialized)

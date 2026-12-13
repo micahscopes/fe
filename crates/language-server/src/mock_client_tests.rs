@@ -146,8 +146,8 @@ impl MockLspClient {
             );
             lsp_service
                 .primary
-                .handle_request::<DocumentDiagnosticsRequest>(
-                    async |backend: &Backend, uri: Url| {
+                .handle_request_mut::<DocumentDiagnosticsRequest>(
+                    async |backend: &mut Backend, uri: Url| {
                         handlers::handle_files_need_diagnostics(
                             backend,
                             FilesNeedDiagnostics(vec![NeedsDiagnostics(uri)]),
@@ -2308,6 +2308,124 @@ pub fn check(p: Pair) -> u256 {
         client.diagnostics_for_uri(&uri)
     );
 
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn changing_one_request_replaces_only_its_provider_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("fe.toml"),
+        "[workspace]\nmembers = [\"provider\", \"first\", \"second\"]\n",
+    )
+    .unwrap();
+
+    let provider_source = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+pub trait First { fn first(self) -> u256 }
+pub trait Second { fn second(self) -> bool }
+pub struct FirstProvider {}
+pub struct SecondProvider {}
+impl Derive<trait First> for FirstProvider {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        quote { fn first(self) -> u256 { true } }
+    }
+}
+impl Derive<trait Second> for SecondProvider {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        quote { fn second(self) -> bool { 42 } }
+    }
+}
+"#;
+    let mut uris = Vec::new();
+    for (name, source) in [
+        ("provider", provider_source.to_owned()),
+        (
+            "first",
+            "use provider::{First, FirstProvider}\npub struct Subject {}\nimpl First for Subject with (FirstProvider)\n".into(),
+        ),
+        (
+            "second",
+            "use provider::{Second, SecondProvider}\npub struct Subject {}\nimpl Second for Subject with (SecondProvider)\n".into(),
+        ),
+    ] {
+        let package = root.join(name);
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        let mut manifest = format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+        if name != "provider" {
+            manifest.push_str("\n[dependencies]\nprovider = { path = \"../provider\" }\n");
+        }
+        std::fs::write(package.join("fe.toml"), manifest).unwrap();
+        let file = package.join("src/lib.fe");
+        std::fs::write(&file, &source).unwrap();
+        uris.push((Url::from_file_path(&file).unwrap(), source));
+    }
+    let [
+        (provider_uri, _),
+        (first_uri, first_source),
+        (second_uri, second_source),
+    ] = uris.as_slice()
+    else {
+        unreachable!()
+    };
+    let first_line = provider_source
+        .lines()
+        .position(|line| line.contains("{ true }"))
+        .unwrap() as u32;
+    let second_line = provider_source
+        .lines()
+        .position(|line| line.contains("{ 42 }"))
+        .unwrap() as u32;
+    let provider_error_lines = |published: &PublishedDiagnostics| {
+        published
+            .diagnostics
+            .iter()
+            .filter(|diag| diag.severity == Some(DiagnosticSeverity::ERROR))
+            .map(|diag| diag.range.start.line)
+            .collect::<Vec<_>>()
+    };
+    let mut client = MockLspClient::start().await;
+    client
+        .initialize_at(Url::from_directory_path(&root).unwrap())
+        .await;
+    client.did_open(first_uri, first_source);
+    client.did_open(second_uri, second_source);
+    assert!(
+        client
+            .wait_for_diagnostics(|published| {
+                &published.uri == provider_uri
+                    && provider_error_lines(published) == [first_line, second_line]
+            })
+            .await,
+        "expected one error from each app, got {:?}",
+        client.diagnostics_for_uri(provider_uri)
+    );
+
+    client.clear_diagnostics();
+    client.did_change(first_uri, 2, "pub struct Subject {}");
+    assert!(
+        client
+            .wait_for_diagnostics(|published| {
+                &published.uri == provider_uri && provider_error_lines(published) == [second_line]
+            })
+            .await,
+        "removing the first derive should leave the second error, got {:?}",
+        client.diagnostics_for_uri(provider_uri)
+    );
+
+    client.clear_diagnostics();
+    client.did_change(second_uri, 2, "pub struct Subject {}");
+    assert!(
+        client
+            .wait_for_diagnostics(|published| {
+                &published.uri == provider_uri && provider_error_lines(published).is_empty()
+            })
+            .await,
+        "removing the remaining derive should clear the provider URI, got {:?}",
+        client.diagnostics_for_uri(provider_uri)
+    );
     client.shutdown().await;
 }
 

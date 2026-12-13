@@ -3,6 +3,7 @@ use common::{InputDb, file::IngotFileKind, ingot::IngotKind, stdlib::is_embedded
 use driver::{DriverDataBase, generation::GenerationError};
 use hir::hir_def::HirIngot;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeMap;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -59,6 +60,9 @@ pub struct Backend {
     pub(super) target_conflict: Option<String>,
     /// Latest derive preparation errors, keyed by package base URL or standalone file URL.
     pub(super) generation_errors: FxHashMap<Url, GenerationError>,
+    /// Latest diagnostics from each package or standalone file, by publication URL.
+    pub(super) diagnostics_by_source:
+        BTreeMap<Url, FxHashMap<Url, Vec<async_lsp::lsp_types::Diagnostic>>>,
 }
 
 impl Backend {
@@ -97,6 +101,7 @@ impl Backend {
             project_ingots: Vec::new(),
             target_conflict: None,
             generation_errors: FxHashMap::default(),
+            diagnostics_by_source: BTreeMap::new(),
         }
     }
 
