@@ -3594,3 +3594,198 @@ const fn answer() -> u256 {
     let file = prepare_and_check_standalone(&mut db, "symbolic_interface_bounds", symbolic);
     assert_eq!(eval_const(&db, file, "answer"), "7");
 }
+
+#[test]
+fn shared_derive_preparation_uses_the_active_roots_on_a_warm_database() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_package(
+        &root.join("leaf"),
+        "leaf",
+        &[],
+        &[(
+            "src/lib.fe",
+            r#"
+unsafe const fn raw() -> u256 { 7 }
+pub const fn through() -> u256 { unsafe { raw() } }
+pub const VALUE: u256 = through()
+"#,
+        )],
+    );
+    let shared_source = r#"
+use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+pub trait Tag {
+    type Output
+    const fn tag() -> u256
+}
+pub struct Subject {}
+struct Provider {}
+impl Derive<trait Tag> for Provider {
+    const fn interface(_ subject: Type) -> Code<Item> {
+        if READ == 7 {
+            quote { type Output = u8 }
+        } else {
+            quote { type Output = u16 }
+        }
+    }
+
+    const fn derive(_ subject: Type) -> Code<Item> {
+        if READ == 7 {
+            quote { const fn tag() -> u256 { 7 } }
+        } else {
+            quote { const fn tag() -> u256 { 9 } }
+        }
+    }
+}
+
+impl Tag for Subject with (Provider)
+"#;
+    let application = r#"
+use shared::{Subject, Tag}
+
+const fn seven() -> u8 { 7 }
+pub const fn answer() -> u256 {
+    let _: <Subject as Tag>::Output = seven()
+    <Subject as Tag>::tag()
+}
+"#;
+    let a = write_package(
+        &root.join("application_a"),
+        "application_a",
+        &[("shared", "../shared")],
+        &[("src/lib.fe", application)],
+    );
+    let b = write_package(
+        &root.join("application_b"),
+        "application_b",
+        &[("shared", "../shared")],
+        &[("src/lib.fe", application)],
+    );
+    let other = write_package(
+        &root.join("unrelated"),
+        "unrelated",
+        &[("leaf", "../leaf")],
+        &[("src/lib.fe", "pub const fn safe() -> u256 { 3 }")],
+    );
+    std::fs::write(
+        root.join("application_a/fe.toml"),
+        "[ingot]\nname = \"application_a\"\nversion = \"0.1.0\"\n\n[dependencies]\nshared = { path = \"../shared\", allow_unsafe = true }\n",
+    )
+    .unwrap();
+
+    for read in ["leaf::through()", "leaf::VALUE"] {
+        let shared_text = shared_source.replace("READ", read);
+        let shared = write_package(
+            &root.join("shared"),
+            "shared",
+            &[("leaf", "../leaf")],
+            &[("src/lib.fe", &shared_text)],
+        );
+        std::fs::write(
+            root.join("shared/fe.toml"),
+            "[ingot]\nname = \"shared\"\nversion = \"0.1.0\"\n\n[dependencies]\nleaf = { path = \"../leaf\", allow_unsafe = true }\n",
+        )
+        .unwrap();
+        let shared_file = shared.join("src/lib.fe").unwrap();
+        let check = |db: &mut DriverDataBase, roots: &[Url], allow, scenario: &str| {
+            let result = prepare_ingots(db, roots);
+            let source = db.workspace().get(db, &shared_file).unwrap();
+            let plans = common::generation::plans_for(db, source, common::ingot::Stage::Prepared);
+            if allow {
+                assert!(
+                    result.unwrap_or_else(|error| panic!(
+                        "{read}, {scenario}: {}",
+                        error.located(db)
+                    )),
+                    "{read}, {scenario}: dependency derive was not prepared",
+                );
+                assert!(plans.is_some(), "{read}, {scenario}: no published derive");
+                let errors = collect_ingot_diagnostics(db, &a);
+                assert!(errors.is_empty(), "{read}, {scenario}: {errors}");
+                let file = db
+                    .workspace()
+                    .get(db, &a.join("src/lib.fe").unwrap())
+                    .unwrap();
+                assert_eq!(eval_const(db, file, "answer"), "7", "{read}, {scenario}");
+            } else {
+                let error = result.expect_err("the active application did not grant trust");
+                let report = error.located(db);
+                let header = error
+                    .individual_errors()
+                    .find(|diagnostic| {
+                        diagnostic.file == shared_file && diagnostic.cause.contains("leaf")
+                    })
+                    .unwrap_or_else(|| panic!("{read}, {scenario}: {report}"));
+                let range = header.range();
+                let start = usize::from(range.start());
+                assert!(
+                    shared_text[start..].starts_with("impl Tag for Subject with"),
+                    "{read}, {scenario}: trust fault must mark the derive header\n{report}",
+                );
+                if roots.len() > 1 {
+                    assert!(
+                        header.cause.contains("application_b"),
+                        "{read}, {scenario}: {report}"
+                    );
+                }
+                assert!(
+                    plans.is_none(),
+                    "{read}, {scenario}: rejected plan was published"
+                );
+            }
+        };
+
+        for (first, second) in [(&a, &b), (&b, &a)] {
+            let mut db = new_db();
+            assert!(!init_ingot(&mut db, first));
+            check(
+                &mut db,
+                std::slice::from_ref(first),
+                first == &a,
+                "only the first root loaded",
+            );
+
+            assert!(!init_ingot(&mut db, second));
+            check(
+                &mut db,
+                std::slice::from_ref(second),
+                second == &a,
+                "second root alone",
+            );
+            check(
+                &mut db,
+                std::slice::from_ref(first),
+                first == &a,
+                "first root alone again",
+            );
+            check(
+                &mut db,
+                &[first.clone(), second.clone()],
+                false,
+                "joint preparation",
+            );
+
+            assert!(!init_ingot(&mut db, &other));
+            check(
+                &mut db,
+                &[a.clone(), other.clone()],
+                true,
+                "trusted and unrelated active roots",
+            );
+            check(
+                &mut db,
+                std::slice::from_ref(&b),
+                false,
+                "untrusted after a success",
+            );
+            check(
+                &mut db,
+                std::slice::from_ref(&a),
+                true,
+                "trusted after the untrusted check",
+            );
+        }
+    }
+}
