@@ -644,6 +644,45 @@ impl Tag for Subject with (Provider)
         check_allowed(&backend);
     }
 
+    #[test]
+    fn preparation_unwind_clears_a_dependency_interface_and_recovers() {
+        let (_temp, workspace) = write_shared_derive_workspace();
+        let app = workspace.join("application_a/").unwrap();
+        let shared = workspace.join("shared/src/lib.fe").unwrap();
+        let mut backend = test_backend();
+        assert!(!driver::init_ingot(&mut backend.db, &app));
+        backend.prepare_package_roots(std::slice::from_ref(&app));
+        let file = backend.db.workspace().get(&backend.db, &shared).unwrap();
+        let [interface] = plans_for(&backend.db, file, Stage::Prepared)
+            .unwrap()
+            .members
+            .values()
+            .map(|plan| plan.interface_only().unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("one prepared request");
+
+        // The same write-set input passed by prepare_package_roots.
+        let clear_urls = backend.package_source_urls(&app);
+        let result = backend.run_guarded_preparation::<(), _>(&clear_urls, |db| {
+            db.generation_inputs()
+                .replace_files(db, std::slice::from_ref(&shared), &[interface]);
+            assert!(plans_for(db, file, Stage::ClosedInterface).is_some());
+            panic!("interrupted after installing a dependency interface");
+        });
+        assert!(result.is_none());
+        let leaked = plans_for(&backend.db, file, Stage::ClosedInterface).is_some()
+            || plans_for(&backend.db, file, Stage::Prepared).is_some();
+
+        backend.prepare_package_roots(std::slice::from_ref(&app));
+        assert!(plans_for(&backend.db, file, Stage::Prepared).is_some());
+        assert!(backend.generation_error_for_url(&shared).is_none());
+        assert!(
+            !leaked,
+            "the interrupted dependency interface remained in the database"
+        );
+    }
+
     /// Regression test: `spawn_on_workers` must `catch_unwind` inside the
     /// blocking closure so that panics in the worker surface as a
     /// `WorkerError::Panicked` carrying the panic message — not a silent
