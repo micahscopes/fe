@@ -5,7 +5,10 @@
 
 use std::borrow::Cow;
 
-use common::{file::File, ingot::Ingot};
+use common::{
+    file::File,
+    ingot::{Ingot, Stage},
+};
 use parser::ast;
 
 use super::{
@@ -421,7 +424,10 @@ pub struct TopLevelMod<'db> {
     #[returns(copy)]
     pub name: IdentId<'db>,
     #[returns(copy)]
-    pub(crate) file: File,
+    pub file: File,
+    /// Which staged identity of its ingot this module belongs to.
+    #[returns(copy)]
+    pub stage: Stage,
 }
 
 #[salsa::tracked]
@@ -433,6 +439,7 @@ impl<'db> TopLevelMod<'db> {
         self.file(db)
             .containing_ingot(db)
             .expect("top level mod should have an ingot")
+            .with_stage(db, self.stage(db))
     }
 
     pub fn lazy_span(self) -> LazyTopModSpan<'db> {
@@ -448,7 +455,7 @@ impl<'db> TopLevelMod<'db> {
     }
 
     pub fn scope_graph(self, db: &'db dyn HirDb) -> &'db ScopeGraph<'db> {
-        lower::scope_graph_impl(db, self)
+        lower::linked_scope_graph(db, self)
     }
 
     /// Returns the child top level modules of `self`.
@@ -750,6 +757,12 @@ impl<'db> Func<'db> {
 
     pub fn is_const(self, db: &dyn HirDb) -> bool {
         self.modifiers(db).is_const
+    }
+
+    /// Whether the function declares binders of its own, apart from those of
+    /// its enclosing implementation or trait.
+    pub fn declares_generic_params(self, db: &'db dyn HirDb) -> bool {
+        !self.generic_params(db).data(db).is_empty()
     }
 
     pub fn is_must_use(self, db: &'db dyn HirDb) -> bool {
@@ -1461,16 +1474,36 @@ pub struct ImplTrait<'db> {
     /// The effect rows: `uses E` in a trait, `uses E = ..` in an
     /// implementation.
     pub rows: Vec<AssocRow<'db>>,
-    /// `unsafe impl`, of an `unsafe trait`.
+    /// Modifiers on the implementation header (`unsafe`, derive provider, etc.).
     #[returns(copy)]
-    pub is_unsafe: bool,
+    pub modifiers: ImplTraitModifiers<'db>,
     #[returns(copy)]
     pub top_mod: TopLevelMod<'db>,
 
     pub(crate) origin: HirOrigin<ast::ImplTrait>,
 }
 
+/// What an implementation's header adds to its trait and type.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct ImplTraitModifiers<'db> {
+    /// `unsafe impl`, of an `unsafe trait`.
+    pub is_unsafe: bool,
+    /// `impl T for S with (P)`: the provider of an explicit derive request,
+    /// as written, with its arguments.
+    pub derive_provider: Option<PathId<'db>>,
+    /// Written callable signature before impl lowering moves output into members.
+    pub derive_trait_ref: Option<TraitRefId<'db>>,
+}
+
 impl<'db> ImplTrait<'db> {
+    pub fn is_unsafe(self, db: &'db dyn HirDb) -> bool {
+        self.modifiers(db).is_unsafe
+    }
+
+    pub fn derive_provider(self, db: &'db dyn HirDb) -> Option<PathId<'db>> {
+        self.modifiers(db).derive_provider
+    }
+
     pub fn span(self) -> LazyImplTraitSpan<'db> {
         LazyImplTraitSpan::new(self)
     }
@@ -1521,6 +1554,13 @@ impl<'db> ImplTrait<'db> {
     // Semantic `ty` lives in `crate::semantic`.
 }
 
+/// Where a member spliced into an implementation from a quotation was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct GeneratedMemberSyntax<'db> {
+    pub top_mod: TopLevelMod<'db>,
+    pub node: parser::ast::SyntaxNodePtr,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct AssocTyDef<'db> {
     pub attributes: AttrListId<'db>,
@@ -1529,6 +1569,7 @@ pub struct AssocTyDef<'db> {
     /// Whether the item is written `shape Step = ..`, giving an associated
     /// shape, rather than `type`.
     pub is_shape: bool,
+    pub generated: Option<GeneratedMemberSyntax<'db>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -1540,6 +1581,7 @@ pub struct AssocConstDef<'db> {
     /// Only meaningful for consts in inherent `impl` blocks; consts in trait
     /// impls inherit their visibility from the trait.
     pub vis: Visibility,
+    pub generated: Option<GeneratedMemberSyntax<'db>>,
 }
 
 #[salsa::tracked]

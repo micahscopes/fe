@@ -8,7 +8,7 @@ use cranelift_entity::{EntityRef, PrimaryMap, entity_impl};
 use salsa::SalsaValue;
 
 use super::{IdentId, TopLevelMod};
-use crate::{HirDb, lower::map_file_to_mod_impl};
+use crate::{HirDb, lower::map_file_to_mod_in_impl};
 
 /// Error when a module is not found in a module tree.
 /// This typically indicates either a cross-ingot query or a bug in incremental computation.
@@ -190,8 +190,9 @@ pub(crate) fn module_tree_impl<'db>(db: &'db dyn HirDb, ingot: Ingot<'db>) -> Mo
         };
     }
 
+    let stage = ingot.stage(db);
     for (path, file) in &source_files {
-        let top_mod = map_file_to_mod_impl(db, *file);
+        let top_mod = map_file_to_mod_in_impl(db, *file, stage);
         let module_id = module_tree.push(ModuleTreeNode::new(top_mod));
         path_map.insert(path.clone(), module_id);
         mod_map.insert(top_mod, module_id);
@@ -219,6 +220,7 @@ pub(crate) fn module_tree_impl<'db>(db: &'db dyn HirDb, ingot: Ingot<'db>) -> Mo
                             .next()
                             .map(|(_, f)| f)
                             .expect("ingot should have at least one file"),
+                        stage,
                     ),
                     parent: None,
                     children: Vec::new(),
@@ -232,7 +234,7 @@ pub(crate) fn module_tree_impl<'db>(db: &'db dyn HirDb, ingot: Ingot<'db>) -> Mo
             }
         }
     };
-    let root_mod = map_file_to_mod_impl(db, root_file);
+    let root_mod = map_file_to_mod_in_impl(db, root_file, stage);
     let root = mod_map[&root_mod];
 
     // Build parent-child relationships
@@ -245,7 +247,7 @@ pub(crate) fn module_tree_impl<'db>(db: &'db dyn HirDb, ingot: Ingot<'db>) -> Mo
         let Some(parent_id) = find_parent_module(db, child_file, root_file, &path_map) else {
             continue;
         };
-        let child_mod = map_file_to_mod_impl(db, child_file);
+        let child_mod = map_file_to_mod_in_impl(db, child_file, stage);
         let child_id = mod_map[&child_mod];
 
         module_tree[parent_id].children.push(child_id);

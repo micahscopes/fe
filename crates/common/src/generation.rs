@@ -1,0 +1,499 @@
+//! Staged generation plans read by `Stage::ClosedInterface` and `Stage::Prepared`.
+//!
+//! No semantic context or proof authority lives here: source identity uses file
+//! URLs and authored syntax ranges, and `Stage::InterfaceInput` reads no plans
+//! for the ingot being prepared.
+
+use parser::TextRange;
+use rustc_hash::FxHashMap;
+use salsa::{Durability, Setter};
+use url::Url;
+
+use crate::{InputDb, file::File, ingot::Stage, stdlib::is_embedded_builtin};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FrozenScalar {
+    Bool(bool),
+    Int {
+        negative: bool,
+        bytes: Vec<u8>,
+        primitive: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrozenCodeKind {
+    Item,
+    Expr,
+    Pat,
+    Arm,
+    Where,
+    Init,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrozenDeclKind {
+    Struct,
+    Enum,
+}
+
+/// An authored type declaration, identified by its file URL and syntax range.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FrozenDeclRef {
+    pub file: Url,
+    pub range: TextRange,
+}
+
+/// A frozen type handle retaining declaration, field, or header-parameter
+/// provenance so it can be rebound into staged HIR without crossing databases.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FrozenTy {
+    /// An authored struct or enum, either over its own declaration parameters
+    /// (`args: None`) or applied to arguments (`args: Some(...)`).
+    Declared {
+        kind: FrozenDeclKind,
+        decl: FrozenDeclRef,
+        args: Option<Vec<FrozenGenericArg>>,
+    },
+    /// A field's authored type syntax on a struct or enum variant over the
+    /// owner's own declaration parameters, retaining its declaration scope.
+    AuthoredField {
+        owner_kind: FrozenDeclKind,
+        decl: FrozenDeclRef,
+        variant_index: Option<usize>,
+        field_index: usize,
+    },
+    /// A builtin primitive type (such as `u8` or `String`), optionally applied.
+    Primitive {
+        name: String,
+        args: Vec<FrozenGenericArg>,
+    },
+    /// A tuple type, including empty `()` and singleton `(T,)`.
+    Tuple(Vec<FrozenTy>),
+    Array {
+        elem: Box<FrozenTy>,
+        len: FrozenConst,
+    },
+    Ptr(Box<FrozenTy>),
+    Never,
+    /// A type parameter of the requesting derive header, by parameter index.
+    HeaderParam(usize),
+    /// A symbolic associated type projection `<SelfTy as Trait<Args..>>::Name`.
+    AssocTy {
+        self_ty: Box<FrozenTy>,
+        trait_decl: FrozenDeclRef,
+        trait_args: Vec<FrozenGenericArg>,
+        name: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FrozenGenericArg {
+    Type(FrozenTy),
+    Const(FrozenConst),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FrozenConst {
+    Value(FrozenScalar),
+    /// A const parameter of the requesting derive header, by parameter index.
+    HeaderParam(usize),
+}
+
+/// A distinct enum variant identity retaining its enum declaration provenance.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FrozenVariantRef {
+    pub decl: FrozenDeclRef,
+    pub args: Option<Vec<FrozenGenericArg>>,
+    pub variant_index: usize,
+}
+
+/// The owner of a reflected field identity.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FrozenFieldOwner {
+    Struct {
+        decl: FrozenDeclRef,
+        args: Option<Vec<FrozenGenericArg>>,
+    },
+    Variant(FrozenVariantRef),
+    Tuple(Vec<FrozenTy>),
+}
+
+/// A distinct field identity belonging to a struct, tuple, or enum variant.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FrozenFieldRef {
+    pub owner: FrozenFieldOwner,
+    pub index: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FrozenHoleValue {
+    Scalar(FrozenScalar),
+    Type(FrozenTy),
+    Field(FrozenFieldRef),
+    Code(FrozenCode),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FrozenCode {
+    Template {
+        kind: FrozenCodeKind,
+        quote_file: Url,
+        quote_range: TextRange,
+        producer_module: Option<TextRange>,
+        producer_block: Option<TextRange>,
+        holes: Vec<FrozenHoleValue>,
+    },
+    Empty {
+        kind: FrozenCodeKind,
+    },
+    /// Ordered list of field initializer expressions (`Code<Init>`).
+    InitList(Vec<FrozenCode>),
+    /// Hygienic value constructor for a struct or tuple (`Code<Expr>`).
+    ConstructType {
+        ty: FrozenTy,
+        inits: Vec<FrozenCode>,
+    },
+    /// Hygienic value constructor for an enum variant (`Code<Expr>`).
+    ConstructVariant {
+        variant: FrozenVariantRef,
+        inits: Vec<FrozenCode>,
+    },
+    /// Hygienic destructuring pattern for a struct or tuple (`Code<Pat>`).
+    TypePat {
+        ty: FrozenTy,
+        slot: usize,
+    },
+    /// Hygienic destructuring pattern for an enum variant (`Code<Pat>`).
+    VariantPat {
+        variant: FrozenVariantRef,
+        slot: usize,
+    },
+    /// Hygienic reference to a binder introduced by `TypePat` or `VariantPat` (`Code<Expr>`).
+    FieldBinding {
+        field: FrozenFieldRef,
+        slot: usize,
+    },
+}
+
+impl FrozenCode {
+    pub fn kind(&self) -> FrozenCodeKind {
+        match self {
+            Self::Template { kind, .. } | Self::Empty { kind } => *kind,
+            Self::InitList(_) => FrozenCodeKind::Init,
+            Self::ConstructType { .. }
+            | Self::ConstructVariant { .. }
+            | Self::FieldBinding { .. } => FrozenCodeKind::Expr,
+            Self::TypePat { .. } | Self::VariantPat { .. } => FrozenCodeKind::Pat,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty { .. })
+            || matches!(self, Self::InitList(items) if items.is_empty())
+    }
+}
+
+/// One derive header's staged plan, keyed by its authored file and syntax range.
+///
+/// Interface equations (Stage 1) and member bodies (Stage 2) are stored
+/// separately so `Stage::ClosedInterface` observes only fixed interfaces while
+/// `Stage::Prepared` observes both.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FrozenGenerationRequest {
+    pub target_file: Url,
+    /// Authored derive header receiving these generated members.
+    pub request_impl: TextRange,
+    /// Whether Stage-1 interface calculation finished for this header.
+    pub has_interface: bool,
+    /// Stage-1 interface declarations (associated types and shapes).
+    pub interface: FrozenCode,
+    /// Whether Stage-2 body fill finished for this header.
+    pub has_body: bool,
+    /// Stage-2 member definitions (methods and constants).
+    pub body: FrozenCode,
+}
+
+impl FrozenGenerationRequest {
+    pub fn with_interface(
+        target_file: Url,
+        request_impl: TextRange,
+        interface: FrozenCode,
+    ) -> Self {
+        Self {
+            target_file,
+            request_impl,
+            has_interface: true,
+            interface,
+            has_body: false,
+            body: FrozenCode::Empty {
+                kind: FrozenCodeKind::Item,
+            },
+        }
+    }
+
+    pub fn complete(
+        target_file: Url,
+        request_impl: TextRange,
+        interface: FrozenCode,
+        body: FrozenCode,
+    ) -> Self {
+        Self {
+            target_file,
+            request_impl,
+            has_interface: true,
+            interface,
+            has_body: true,
+            body,
+        }
+    }
+
+    /// The interface-only projection of this plan, read in `Stage::ClosedInterface`.
+    pub fn interface_only(&self) -> Option<Self> {
+        self.has_interface.then(|| Self {
+            target_file: self.target_file.clone(),
+            request_impl: self.request_impl,
+            has_interface: true,
+            interface: self.interface.clone(),
+            has_body: false,
+            body: FrozenCode::Empty {
+                kind: FrozenCodeKind::Item,
+            },
+        })
+    }
+}
+
+/// The generation plans of the database, separated into high-durability builtin
+/// plans and ordinary workspace plans.
+#[salsa::input]
+#[derive(Debug)]
+pub struct GenerationInputs {
+    #[returns(ref)]
+    pub builtin_requests: Vec<FrozenGenerationRequest>,
+    #[returns(ref)]
+    pub requests: Vec<FrozenGenerationRequest>,
+}
+
+impl GenerationInputs {
+    /// Inputs without plans.
+    pub fn empty(db: &dyn InputDb) -> Self {
+        GenerationInputs::builder(vec![], vec![])
+            .builtin_requests_durability(Durability::HIGH)
+            .new(db)
+    }
+
+    /// Replaces all plans by target file kind. Builtin plans are updated only
+    /// when they change so high-durability queries stay valid.
+    pub fn set_requests_by_target(
+        self,
+        db: &mut dyn InputDb,
+        requests: &[FrozenGenerationRequest],
+    ) {
+        let (builtin, other): (Vec<_>, Vec<_>) = requests
+            .iter()
+            .cloned()
+            .partition(|plan| is_embedded_builtin(&plan.target_file));
+        if *self.builtin_requests(db) != builtin {
+            self.set_builtin_requests(db)
+                .with_durability(Durability::HIGH)
+                .to(builtin);
+        }
+        if *self.requests(db) != other {
+            self.set_requests(db).to(other);
+        }
+    }
+
+    /// Replaces only plans targeting files in `files`, keeping plans for all
+    /// other files untouched.
+    pub fn replace_files(
+        self,
+        db: &mut dyn InputDb,
+        files: &[Url],
+        new_plans: &[FrozenGenerationRequest],
+    ) {
+        let mut combined: Vec<FrozenGenerationRequest> = self
+            .builtin_requests(db)
+            .iter()
+            .chain(self.requests(db).iter())
+            .filter(|plan| !files.contains(&plan.target_file))
+            .cloned()
+            .collect();
+        combined.extend(new_plans.iter().cloned());
+        self.set_requests_by_target(db, &combined);
+    }
+
+    /// Removes all plans targeting files in `files`.
+    pub fn clear_files(self, db: &mut dyn InputDb, files: &[Url]) {
+        self.replace_files(db, files, &[]);
+    }
+
+    /// Whether there are no plans.
+    pub fn is_empty(self, db: &dyn InputDb) -> bool {
+        self.builtin_requests(db).is_empty() && self.requests(db).is_empty()
+    }
+
+    /// Total number of request plans.
+    pub fn request_count(self, db: &dyn InputDb) -> usize {
+        self.builtin_requests(db).len() + self.requests(db).len()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileGeneration {
+    pub members: FxHashMap<TextRange, FrozenGenerationRequest>,
+}
+
+fn collect_by_file(
+    requests: &[FrozenGenerationRequest],
+    interface_only: bool,
+) -> FxHashMap<Url, FileGeneration> {
+    let mut files = FxHashMap::<Url, FileGeneration>::default();
+    for plan in requests {
+        let projected = if interface_only {
+            let Some(p) = plan.interface_only() else {
+                continue;
+            };
+            p
+        } else {
+            plan.clone()
+        };
+        let output = files.entry(projected.target_file.clone()).or_default();
+        output
+            .members
+            .entry(projected.request_impl)
+            .or_insert(projected);
+    }
+    files
+}
+
+#[salsa::tracked(returns(ref))]
+fn generation_by_file(
+    db: &dyn InputDb,
+    inputs: GenerationInputs,
+) -> FxHashMap<Url, FileGeneration> {
+    collect_by_file(inputs.requests(db), false)
+}
+
+#[salsa::tracked(returns(ref))]
+fn builtin_generation_by_file(
+    db: &dyn InputDb,
+    inputs: GenerationInputs,
+) -> FxHashMap<Url, FileGeneration> {
+    collect_by_file(inputs.builtin_requests(db), false)
+}
+
+#[salsa::tracked(returns(ref))]
+fn interface_generation_by_file(
+    db: &dyn InputDb,
+    inputs: GenerationInputs,
+) -> FxHashMap<Url, FileGeneration> {
+    collect_by_file(inputs.requests(db), true)
+}
+
+#[salsa::tracked(returns(ref))]
+fn builtin_interface_generation_by_file(
+    db: &dyn InputDb,
+    inputs: GenerationInputs,
+) -> FxHashMap<Url, FileGeneration> {
+    collect_by_file(inputs.builtin_requests(db), true)
+}
+
+#[salsa::tracked(returns(ref))]
+pub(crate) fn file_generation(db: &dyn InputDb, file: File) -> Option<FileGeneration> {
+    let url = file.url(db)?;
+    let inputs = db.generation_inputs();
+    let by_file = if is_embedded_builtin(&url) {
+        builtin_generation_by_file(db, inputs)
+    } else {
+        generation_by_file(db, inputs)
+    };
+    by_file.get(&url).cloned()
+}
+
+#[salsa::tracked(returns(ref))]
+pub(crate) fn file_interface_generation(db: &dyn InputDb, file: File) -> Option<FileGeneration> {
+    let url = file.url(db)?;
+    let inputs = db.generation_inputs();
+    let by_file = if is_embedded_builtin(&url) {
+        builtin_interface_generation_by_file(db, inputs)
+    } else {
+        interface_generation_by_file(db, inputs)
+    };
+    by_file.get(&url).cloned()
+}
+
+/// The single point where generation plans enter module analysis for `stage`:
+/// - `InterfaceInput`: reads none (providers see authored code plus prepared dependencies).
+/// - `ClosedInterface`: reads Stage-1 interface plans only (backdated independently of bodies).
+/// - `Prepared`: reads complete interface + body plans.
+pub fn plans_for(db: &dyn InputDb, file: File, stage: Stage) -> Option<&FileGeneration> {
+    match stage {
+        Stage::InterfaceInput => None,
+        Stage::ClosedInterface => file_interface_generation(db, file).as_ref(),
+        Stage::Prepared => file_generation(db, file).as_ref(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::define_input_db;
+
+    define_input_db!(TestDatabase);
+
+    #[test]
+    fn plans_for_isolates_stages_and_backdates_unchanged_files() {
+        let mut db = TestDatabase::default();
+        let first_url = Url::parse("file:///a.fe").unwrap();
+        let second_url = Url::parse("file:///b.fe").unwrap();
+        let first = db
+            .workspace()
+            .touch(&mut db, first_url.clone(), Some(String::new()));
+        let second = db
+            .workspace()
+            .touch(&mut db, second_url.clone(), Some(String::new()));
+        let range = TextRange::new(0.into(), 10.into());
+
+        let iface_only = FrozenGenerationRequest::with_interface(
+            first_url.clone(),
+            range,
+            FrozenCode::Empty {
+                kind: FrozenCodeKind::Item,
+            },
+        );
+        let full = FrozenGenerationRequest::complete(
+            second_url.clone(),
+            range,
+            FrozenCode::Empty {
+                kind: FrozenCodeKind::Item,
+            },
+            FrozenCode::Empty {
+                kind: FrozenCodeKind::Item,
+            },
+        );
+
+        let inputs = db.generation_inputs();
+        inputs.set_requests_by_target(&mut db, &[iface_only.clone(), full.clone()]);
+
+        // InterfaceInput sees nothing for either file.
+        assert!(plans_for(&db, first, Stage::InterfaceInput).is_none());
+        assert!(plans_for(&db, second, Stage::InterfaceInput).is_none());
+
+        // ClosedInterface sees interface-only projections with has_body == false.
+        let closed_second = plans_for(&db, second, Stage::ClosedInterface).unwrap();
+        assert!(closed_second.members[&range].has_interface);
+        assert!(!closed_second.members[&range].has_body);
+
+        // Prepared sees the full plan.
+        let prepared_second = plans_for(&db, second, Stage::Prepared).unwrap();
+        assert!(prepared_second.members[&range].has_body);
+
+        // Clearing second leaves first intact.
+        inputs.clear_files(&mut db, &[second_url]);
+        assert!(plans_for(&db, second, Stage::Prepared).is_none());
+        assert_eq!(
+            plans_for(&db, first, Stage::Prepared).unwrap().members[&range],
+            iface_only
+        );
+    }
+}

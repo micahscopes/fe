@@ -34,6 +34,12 @@ pub struct ScopeGraph<'db> {
     pub unresolved_uses: FxHashSet<Use<'db>>,
     /// The diagnostics reported while lowering the graph's items.
     pub lower_diagnostics: Vec<LowerDiagnostic>,
+    /// Producer top-level modules referenced by cross-file quotations in this graph.
+    pub quote_mods: Vec<TopLevelMod<'db>>,
+    /// Producer top-level modules for items/bodies lowered from cross-file quotes.
+    pub quoted_top_mods: IndexMap<ItemKind<'db>, TopLevelMod<'db>>,
+    /// Generated items whose lexical parent is a producer scope in another module.
+    pub foreign_origins: Vec<(ScopeId<'db>, super::AuthoredScope<'db>)>,
 }
 
 impl<'db> ScopeGraph<'db> {
@@ -227,15 +233,61 @@ impl<'db> ScopeId<'db> {
         }
     }
 
+    pub fn is_published(self, db: &'db dyn HirDb) -> bool {
+        self.data(db).publication_parent.is_some()
+    }
+
+    pub fn is_in_published_item(self, db: &'db dyn HirDb) -> bool {
+        let mut scope = Some(self);
+        while let Some(current) = scope {
+            if current.is_published(db) {
+                return true;
+            }
+            if let ScopeId::Item(ItemKind::Body(body)) | ScopeId::Block(body, _) = current
+                && !body.quote_origins(db).frames.is_empty()
+            {
+                return true;
+            }
+            scope = current.parent(db);
+        }
+        false
+    }
+
+    pub fn syntax_top_mod(self, db: &'db dyn HirDb) -> TopLevelMod<'db> {
+        let mut scope = self;
+        loop {
+            match scope {
+                ScopeId::Item(ItemKind::Body(body)) | ScopeId::Block(body, _) => {
+                    return body.syntax_top_mod(db);
+                }
+                ScopeId::Item(ItemKind::TopMod(top_mod)) => return top_mod,
+                _ => {}
+            }
+            if scope.is_published(db) {
+                return scope
+                    .lex_parent(db)
+                    .map_or_else(|| scope.top_mod(db), |producer| producer.top_mod(db));
+            }
+            match scope.parent(db) {
+                Some(parent) => scope = parent,
+                None => return scope.top_mod(db),
+            }
+        }
+    }
+
     /// Returns `true` if `self` is a transitive reflexive child of `of`.
     pub fn is_transitive_child_of(self, db: &dyn HirDb, of: ScopeId) -> bool {
-        let mut current = Some(self);
-
-        while let Some(scope) = current {
+        let mut pending = vec![self];
+        let mut seen = FxHashSet::default();
+        while let Some(scope) = pending.pop() {
+            if !seen.insert(scope) {
+                continue;
+            }
             if scope == of {
                 return true;
             }
-            current = scope.parent(db);
+            pending.extend(scope.lex_parent(db));
+            pending.extend(scope.parent(db));
         }
 
         false
@@ -256,6 +308,9 @@ impl<'db> ScopeId<'db> {
     /// 1. the lexical parent if it exists
     /// 2. the parent module if 1. does not exist
     pub fn parent(self, db: &'db dyn HirDb) -> Option<Self> {
+        if let Some(publication) = self.data(db).publication_parent {
+            return Some(publication);
+        }
         let mut super_dest = None;
         for edge in self.edges(db) {
             if let EdgeKind::Lex(_) = edge.kind {
@@ -481,6 +536,8 @@ pub struct Scope<'db> {
     pub id: ScopeId<'db>,
     pub edges: IndexSet<ScopeEdge<'db>>,
     pub vis: Visibility,
+    /// Generated item membership, distinct from its lexical producer scope.
+    pub publication_parent: Option<ScopeId<'db>>,
 }
 
 impl<'db> Scope<'db> {
@@ -489,6 +546,7 @@ impl<'db> Scope<'db> {
             id: kind,
             edges: Default::default(),
             vis,
+            publication_parent: None,
         }
     }
 }

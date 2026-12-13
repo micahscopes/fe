@@ -33,6 +33,28 @@ pub enum IngotKind {
     Std,
 }
 
+/// Which staged identity of an ingot a module, item, scope, or analysis belongs to.
+///
+/// - `InterfaceInput`: authored declarations of this ingot plus `Prepared`
+///   sealed outputs of its dependencies. Same-package derive headers are
+///   pending and never usable as proofs or provider candidates. Used for
+///   provider lookup and compile-time provider execution.
+/// - `ClosedInterface`: authored declarations plus `Prepared` dependencies plus
+///   Stage-1 fixed interface plans (associated type and shape equations) of
+///   this ingot, while member bodies remain unavailable. Used for global
+///   coherence and closed header/written-type well-formedness.
+/// - `Prepared`: authored declarations plus `Prepared` dependencies plus both
+///   Stage-1 interfaces and Stage-2 filled member bodies. Every ordinary
+///   compiler pass, CLI command, doc generator, indexer, and editor view reads
+///   this stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum Stage {
+    InterfaceInput,
+    ClosedInterface,
+    #[default]
+    Prepared,
+}
+
 pub trait IngotBaseUrl {
     fn touch(
         &self,
@@ -87,6 +109,9 @@ pub struct Ingot<'db> {
     pub standalone_file: Option<File>,
     #[returns(copy)]
     pub kind: IngotKind,
+    /// Which staged identity of the ingot this is. See [`Stage`].
+    #[returns(copy)]
+    pub stage: Stage,
 }
 
 #[derive(Debug)]
@@ -331,6 +356,35 @@ impl<'db> Ingot<'db> {
     }
 }
 
+impl<'db> Ingot<'db> {
+    /// The identity of this ingot in `stage`: `self` when it is already that,
+    /// else the one with the same base, standalone file and kind.
+    pub fn with_stage(self, db: &'db dyn InputDb, stage: Stage) -> Ingot<'db> {
+        if self.stage(db) == stage {
+            self
+        } else {
+            Ingot::new(
+                db,
+                self.base(db).clone(),
+                self.standalone_file(db),
+                self.kind(db),
+                stage,
+            )
+        }
+    }
+
+    /// The ingot identity seen from `from`. Dependencies, `core`, and `std`
+    /// always remain `Prepared`; only the asking ingot's own identity carries
+    /// its stage so analysis of unchanged dependencies is shared across stages.
+    pub fn as_seen_from(self, db: &'db dyn InputDb, from: Ingot<'db>) -> Ingot<'db> {
+        if self.with_stage(db, Stage::Prepared) == from.with_stage(db, Stage::Prepared) {
+            from
+        } else {
+            self.with_stage(db, Stage::Prepared)
+        }
+    }
+}
+
 pub type Version = serde_semver::semver::Version;
 
 #[salsa::tracked]
@@ -404,7 +458,7 @@ impl Workspace {
                 .is_some_and(|dir| dir.as_str() == base_url.as_str());
 
             if is_under_src || is_at_root {
-                return Some(Ingot::new(db, base_url, None, kind));
+                return Some(Ingot::new(db, base_url, None, kind, Stage::Prepared));
             }
 
             tracing::debug!(
@@ -426,6 +480,7 @@ impl Workspace {
             base,
             specific_root_file,
             IngotKind::StandAlone,
+            Stage::Prepared,
         ))
     }
 

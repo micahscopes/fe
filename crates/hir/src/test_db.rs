@@ -274,6 +274,10 @@ impl HirAnalysisTestDb {
         (top_mod, prop_formatter)
     }
 
+    pub fn top_mod_in(&self, input: File, stage: common::ingot::Stage) -> TopLevelMod<'_> {
+        lower::map_file_to_mod_in(self, input, stage)
+    }
+
     pub fn assert_no_diags(&self, top_mod: TopLevelMod) {
         let mut manager = initialize_test_analysis_pass();
         let diags = manager.run_on_module(self, top_mod);
