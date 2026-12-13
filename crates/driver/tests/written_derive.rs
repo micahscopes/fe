@@ -3665,6 +3665,12 @@ pub const fn answer() -> u256 {
         &[("shared", "../shared")],
         &[("src/lib.fe", application)],
     );
+    let c = write_package(
+        &root.join("application_c"),
+        "application_c",
+        &[("shared", "../shared")],
+        &[("src/lib.fe", application)],
+    );
     let other = write_package(
         &root.join("unrelated"),
         "unrelated",
@@ -3788,6 +3794,55 @@ pub const fn answer() -> u256 {
                 true,
                 "trusted after the untrusted check",
             );
+
+            assert!(!init_ingot(&mut db, &c));
+            for denied in [[&b, &c], [&c, &b]] {
+                let roots = denied.map(|root| root.clone());
+                let error = prepare_ingots(&mut db, &roots)
+                    .expect_err("neither active application granted trust");
+                let report = error.located(&db);
+                let denials: Vec<_> = error
+                    .individual_errors()
+                    .filter(|error| {
+                        error.file == shared_file
+                            && error.authored_diagnostic().is_some_and(|diagnostic| {
+                                diagnostic.error_code
+                                    == common::diagnostics::GlobalErrorCode::new(
+                                        common::diagnostics::DiagnosticPass::SemanticAccess,
+                                        15,
+                                    )
+                            })
+                    })
+                    .collect();
+                assert_eq!(denials.len(), 2, "{read}: {report}");
+                for application in ["application_b", "application_c"] {
+                    assert_eq!(
+                        denials
+                            .iter()
+                            .filter(|denial| {
+                                let start = usize::from(denial.range().start());
+                                shared_text[start..].starts_with("impl Tag for Subject with")
+                                    && denial.cause.contains(application)
+                                    && denial.cause.contains("leaf")
+                            })
+                            .count(),
+                        1,
+                        "{read}, {application}: {report}",
+                    );
+                }
+                let source = db.workspace().get(&db, &shared_file).unwrap();
+                assert!(
+                    common::generation::plans_for(&db, source, common::ingot::Stage::Prepared)
+                        .is_none(),
+                    "{read}: rejected plan was published",
+                );
+                check(
+                    &mut db,
+                    std::slice::from_ref(&a),
+                    true,
+                    "trusted after both applications refused",
+                );
+            }
         }
     }
 }
