@@ -4,6 +4,24 @@ expression: diags
 input_file: fixtures/ty_check/trait_family_checks_in_effect_keys.fe
 ---
 error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_checks_in_effect_keys.fe:24:38
+   │
+ 8 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+24 │ fn eff1() uses (x: Fam<trait hidden::Secret>) {}
+   │                                      ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_checks_in_effect_keys.fe:28:41
+   │
+ 8 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+28 │ fn eff4() uses (x: Derive<trait hidden::Secret>) {}
+   │                                         ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
    ┌─ trait_family_checks_in_effect_keys.fe:35:39
    │
  8 │     trait Secret {}

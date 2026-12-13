@@ -63,6 +63,24 @@ error[2-0012]: invalid type argument kind for `Tr`
 14 │ fn ordinary_wrong_arity() uses (x: Tr<Two<u8>>) {}
    │                                    ^^ expected `*` kind, but `Two<u8>` has `(* -> *)` kind
 
+error[3-0025]: division by zero in const context
+   ┌─ trait_family_effect_key_arguments.fe:37:44
+   │
+37 │ fn plain_constant() uses (x: Plain<Fixed<{ 1 / 0 }>>) {}
+   │                                            ^^^^^ cannot divide by zero
+
+error[3-0083]: a mode argument names an associated shape's mode
+   ┌─ trait_family_effect_key_arguments.fe:36:32
+   │
+36 │ fn plain_mode() uses (x: Plain<ref>) {}
+   │                                ^^^ only an associated shape takes `ref` or `mut`, as in `D::Step<ref>`
+
+error[3-0094]: `_` is only allowed as a call's generic argument
+   ┌─ trait_family_effect_key_arguments.fe:35:33
+   │
+35 │ fn plain_infer() uses (x: Plain<_>) {}
+   │                                 ^ `_` stands for a whole generic argument of a call, as in `f<_, u8>(x)`
+
 error[8-0051]: unresolved effect
    ┌─ trait_family_effect_key_arguments.fe:29:29
    │
@@ -70,35 +88,4 @@ error[8-0051]: unresolved effect
    │                             ^^^^^^^^ cannot resolve `trait Eq` as a type or trait
    │
    = consider defining a type or trait named `trait Eq`
-   = or bind the effect value with `uses (name: Type)`
-
-error[8-0051]: unresolved effect
-   ┌─ trait_family_effect_key_arguments.fe:35:27
-   │
-35 │ fn plain_infer() uses (x: Plain<_>) {}
-   │                           ^^^^^^^^ cannot resolve `Plain<_>` as a type or trait
-   │
-   = consider defining a type or trait named `Plain<_>`
-   = or bind the effect value with `uses (name: Type)`
-
-error[8-0051]: unresolved effect
-   ┌─ trait_family_effect_key_arguments.fe:36:26
-   │
-36 │ fn plain_mode() uses (x: Plain<ref>) {}
-   │                          ^^^^^^^^^^ cannot resolve `Plain<ref>` as a type or trait
-   │
-   = consider defining a type or trait named `Plain<ref>`
-   = or bind the effect value with `uses (name: Type)`
-
-error[8-0051]: unresolved effect
-   ┌─ trait_family_effect_key_arguments.fe:37:30
-   │
-37 │ fn plain_constant() uses (x: Plain<Fixed<{ 1 / 0 }>>) {}
-   │                              ^^^^^^^^^^^^^^^^^^^^^^^ cannot resolve `Plain<Fixed<{
-    1 / 0
-}> >` as a type or trait
-   │
-   = consider defining a type or trait named `Plain<Fixed<{
-         1 / 0
-     }> >`
    = or bind the effect value with `uses (name: Type)`

@@ -3,6 +3,24 @@ source: crates/uitest/tests/ty_check.rs
 expression: diags
 input_file: fixtures/ty_check/trait_family_checks_in_impl_effect_rows.fe
 ---
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_checks_in_impl_effect_rows.fe:19:30
+   │
+ 4 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+19 │         a: Fam<trait hidden::Secret>,
+   │                              ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_checks_in_impl_effect_rows.fe:22:33
+   │
+ 4 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+22 │         d: Derive<trait hidden::Secret>,
+   │                                 ^^^^^^ `Secret` is not visible
+
 error[3-0086]: `Item` is bound more than once
    ┌─ trait_family_checks_in_impl_effect_rows.fe:21:41
    │

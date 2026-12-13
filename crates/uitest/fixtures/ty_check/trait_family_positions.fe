@@ -2,8 +2,8 @@
 // `where` subjects, and effect keys match an ordinary written type. An
 // applied family is checked like the bound `subject: Trait<..>` wherever a
 // written type is checked: signatures, bodies, constants, call arguments,
-// generic defaults, and effect keys. (Effect keys and `with` keys omit
-// path visibility, matching ordinary `hidden::Priv`.)
+// generic defaults, and effect keys. Both `uses` and keyed `with` check the
+// visibility of a trait named in a family.
 mod hidden {
     trait Secret {}
 }

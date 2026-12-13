@@ -1,5 +1,5 @@
-// A `with` binding keyed by a family that is written wrongly names the fault in
-// its message, in words and not as the internal cause.
+// A malformed family in a keyed `with` reports the failed written binding.
+// Inferring a provider also needs the key to be well formed.
 trait HasItem {
     type Item
 }

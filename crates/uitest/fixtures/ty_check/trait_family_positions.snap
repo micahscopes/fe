@@ -22,6 +22,15 @@ error[2-0003]: `Secret` is not visible
    │                               ^^^^^^ `Secret` is not visible
 
 error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_positions.fe:24:29
+   │
+ 8 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+24 │     with (Fam<trait hidden::Secret> = x) {}
+   │                             ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
    ┌─ trait_family_positions.fe:26:44
    │
  8 │     trait Secret {}
@@ -47,6 +56,33 @@ error[2-0003]: `Secret` is not visible
    ·
 29 │ fn where_const() where { probe<trait hidden::Secret>() } {}
    │                                              ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_positions.fe:30:46
+   │
+ 8 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+30 │ contract Provider uses (e: Fam<trait hidden::Secret>) {
+   │                                              ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_positions.fe:33:51
+   │
+ 8 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+33 │ fn function_uses_key() uses (e: Fam<trait hidden::Secret>) {}
+   │                                                   ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_positions.fe:41:30
+   │
+ 8 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+41 │         a: Fam<trait hidden::Secret>,
+   │                              ^^^^^^ `Secret` is not visible
 
 error[2-0003]: `Secret` is not visible
    ┌─ trait_family_positions.fe:45:37

@@ -1,5 +1,5 @@
-// A row of an impl is a key like any other: a family in it reports a binding
-// the trait does not declare, but not an invisible trait, as for a type there.
+// An impl's effect key checks a written family's associated bindings and
+// the visibility of the trait it names.
 mod hidden {
     trait Secret {}
 }

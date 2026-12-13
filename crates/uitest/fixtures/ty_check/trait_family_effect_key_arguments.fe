@@ -1,6 +1,6 @@
 // A failed family argument reports its own missing argument or unknown trait.
-// Ordinary arguments keep their written diagnostics and unresolved effect
-// fallback. An unapplied family has a constraint arrow kind, so writing it
+// Ordinary trait keys also report the errors in their written arguments.
+// An unapplied family has a constraint arrow kind, so writing it
 // directly as a key still reports an unresolved effect.
 trait NoDef<A> {}
 trait Eq {}
@@ -28,8 +28,8 @@ fn nested_family_unknown() uses (x: Tr<Fam<trait Rel<NoSuch>>>) {}
 fn nested_family_binding_unknown() uses (x: Tr<Fam<trait HasItem<Item = NoSuch>>>) {}
 fn family_as_key() uses (x: trait Eq) {}
 
-// Ordinary trait keys with an argument that has no error of its own are
-// unresolved effects, as on master.
+// The trait resolves in all three keys. Each reports the mistake in its
+// written argument.
 struct Fixed<const N: usize> {}
 trait Plain<P> {}
 fn plain_infer() uses (x: Plain<_>) {}
