@@ -1684,15 +1684,19 @@ impl<'db> SegmentOutput<'db> for PathRes<'db> {
         path: PathId<'db>,
         cx: SegmentResolveCx<'_, 'db>,
     ) -> PathResolutionResult<'db, Self> {
-        resolve_name_res_reporting(
-            db,
-            &res,
-            path,
-            cx.scope,
-            cx.assumptions,
-            cx.lowering_cx,
-            cx.reports,
-        )
+        if let Some(reports) = cx.reports {
+            resolve_name_res_reporting(
+                db,
+                &res,
+                path,
+                cx.scope,
+                cx.assumptions,
+                cx.lowering_cx,
+                |argument, cause| reports.application(path, argument, cause),
+            )
+        } else {
+            resolve_name_res_with_minter(db, &res, path, cx.scope, cx.assumptions, cx.lowering_cx)
+        }
     }
 }
 
@@ -1779,13 +1783,8 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         lowering_cx,
         resolve_tail_as_value,
         is_tail,
-        reports,
+        ..
     } = cx;
-    let report_application = |index, cause: &InvalidCause<'db>| {
-        if let Some(reports) = reports {
-            reports.application(path, Some(index), cause);
-        }
-    };
     if let PathKind::QualifiedType { type_, trait_ } = path.kind(db) {
         if path.parent(db).is_some() {
             return Err(PathResError::new(
@@ -1876,357 +1875,18 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
 
     match parent_res {
         Some(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) => {
-            // Fast paths for qualified types `<A as Trait>::...`.
-            //
-            // NOTE: This must run before generic associated-const probing, otherwise
-            // `<A as Trait>::CONST` can be mis-resolved with `recv_ty` set to the
-            // *qualified type* instead of `A`, which then breaks downstream trait-const
-            // evaluation/CTFE.
-            if let TyData::QualifiedTy(trait_inst) = ty.data(db) {
-                // Associated type projection
-                if let Some(assoc_ty) = trait_inst.project_assoc_ty(db, ident) {
-                    lowering_cx.record_projection(*trait_inst);
-                    return Ok(Out::resolved(PathRes::Ty(
-                        match assoc_at_mode_arg(db, assoc_ty, path, report_application) {
-                            Some(res) => res?,
-                            None => assoc_ty,
-                        },
-                    )));
-                }
-
-                // Associated function on a specific trait instance
-                if is_tail
-                    && resolve_tail_as_value
-                    && let Some(&method) = trait_inst.def(db).method_defs(db).get(&ident)
-                {
-                    *decided_by_value = true;
-                    return Ok(Out::resolved(PathRes::TraitMethod(*trait_inst, method)));
-                }
-
-                // Associated const on a specific trait instance
-                if resolve_tail_as_value && trait_inst.def(db).const_(db, ident).is_some() {
-                    *decided_by_value = true;
-                    reject_generic_args(db, path)?;
-                    return Ok(Out::resolved(PathRes::TraitConst(
-                        trait_inst.self_ty(db),
-                        *trait_inst,
-                        ident,
-                    )));
-                }
-            }
-
-            // Try to resolve as an enum variant. Variants take precedence over
-            // associated consts so that a const sharing a variant's name can
-            // never change the meaning of `E::Variant` (the collision itself is
-            // reported at the const definition).
-            if let Some(enum_) = ty.as_enum(db) {
-                // We need to use the concrete enum scope instead of
-                // parent_scope to resolve the variants in all cases,
-                // eg when parent is `Self`
-                let bucket = resolve_query(db, make_query(db, path, enum_.scope()));
-
-                if let Ok(res) = bucket.pick(NameDomain::VALUE)
-                    && let Some(var) = res.enum_variant()
-                {
-                    // Generic arguments belong on the enum (`E<T>::V`).
-                    reject_generic_args(db, path)?;
-                    return Ok(Out::resolved(PathRes::EnumVariant(ResolvedVariant {
-                        ty,
-                        variant: var,
-                        path,
-                    })));
-                }
-            }
-
-            // Try to resolve as an associated const on the receiver type
-            if is_tail && resolve_tail_as_value {
-                // Inherent impl consts take precedence over trait impl consts.
-                // Conflicting inherent impls are rejected at their definition,
-                // so resolve to the first applicable impl here.
-                if let Some(impl_) =
-                    select_inherent_const_candidate(db, ty, ident, scope, assumptions)
-                {
-                    *decided_by_value = true;
-                    reject_generic_args(db, path)?;
-                    return Ok(Out::resolved(PathRes::InherentConst(ty, impl_, ident)));
-                }
-
-                // Probe impls across both the call-site scope and the receiver type's ingot so
-                // `OtherIngotType::CONST` and `ExternalType::LOCAL_TRAIT_CONST` both resolve.
-                match select_assoc_const_candidate(db, ty, ident, scope, assumptions) {
-                    AssocConstSelection::Found(inst) => {
-                        *decided_by_value = true;
-                        reject_generic_args(db, path)?;
-                        return Ok(Out::resolved(PathRes::TraitConst(ty, inst, ident)));
-                    }
-                    AssocConstSelection::Ambiguous(traits) => {
-                        *decided_by_value = true;
-                        return Err(PathResError::new(
-                            PathResErrorKind::AmbiguousAssociatedConst {
-                                name: ident,
-                                trait_insts: traits,
-                            },
-                            path,
-                        ));
-                    }
-                    AssocConstSelection::NotFound => {}
-                }
-            }
-
-            // Deferred signature lowering resolves type/const shapes, not callable
-            // values. Method discovery checks signatures and their hidden parameters,
-            // so entering it here would make shape discovery depend on validation.
-            if is_tail
-                && resolve_tail_as_value
-                && lowering_cx.const_bodies() == ConstBodyLowering::Eager
-            {
-                let receiver_ty = Canonicalized::new(db, ty);
-                match select_method_candidate(
-                    db,
-                    &receiver_ty,
-                    ident,
-                    parent_scope,
-                    assumptions,
-                    None,
-                ) {
-                    Ok(cand) => {
-                        *decided_by_value = true;
-                        return Ok(Out::resolved(PathRes::Method(ty, cand)));
-                    }
-                    Err(MethodSelectionError::NotFound) => {}
-                    Err(err) => {
-                        *decided_by_value = true;
-                        return Err(PathResError::method_selection(err, path));
-                    }
-                }
-            }
-
-            // `Self::Assoc` inside an impl is always selected lexically from
-            // the owning trait. Signatures preserve that projection until
-            // comparison or instantiation. An associated-type definition is
-            // different: its unique anchor asks us to resolve the owning
-            // impl's sibling binding through the per-binding cycle query.
-            let impl_self_assoc = if path.parent(db).is_some_and(|path| path.is_self_ty(db)) {
-                let impl_trait = match scope {
-                    ScopeId::Item(ItemKind::ImplTrait(impl_trait)) => Some(impl_trait),
-                    _ => match scope.parent_item(db) {
-                        Some(ItemKind::ImplTrait(impl_trait)) => Some(impl_trait),
-                        _ => None,
-                    },
-                };
-                impl_trait.and_then(|impl_trait| {
-                    let trait_inst = match lowering_cx.const_bodies() {
-                        ConstBodyLowering::Eager => impl_trait.trait_inst_result(db).ok()?,
-                        ConstBodyLowering::Deferred => {
-                            impl_trait.candidate_trait_inst_result(db).ok()?
-                        }
-                    };
-                    if lowering_cx.impl_assoc_type() == Some(impl_trait) {
-                        match lowering_cx.const_bodies() {
-                            ConstBodyLowering::Eager => {
-                                lower_checked_impl_assoc_ty(db, impl_trait, ident)
-                            }
-                            ConstBodyLowering::Deferred => {
-                                lower_candidate_impl_assoc_ty(db, impl_trait, ident)
-                            }
-                        }
-                        .or_else(|| trait_inst.project_assoc_ty(db, ident))
-                    } else {
-                        trait_inst.project_assoc_ty(db, ident)
-                    }
-                })
-            } else {
-                None
-            };
-
-            if let Some(assoc_ty) = impl_self_assoc {
-                if let Some(res) = assoc_at_mode_arg(db, assoc_ty, path, report_application) {
-                    return Ok(Out::resolved(PathRes::Ty(res?)));
-                }
-                let seg_args = lower_generic_arg_list(
-                    db,
-                    path.generic_args(db),
-                    scope,
-                    assumptions,
-                    lowering_cx,
-                );
-                let mut faults = Vec::new();
-                let assoc_ty = TyId::foldl_reporting(db, assoc_ty, &seg_args, |index, cause| {
-                    if reports.is_some() {
-                        faults.push((index, cause.clone()));
-                    }
-                });
-                if let TyData::Invalid(InvalidCause::TooManyGenericArgs { expected, given }) =
-                    assoc_ty.data(db)
-                {
-                    return Err(PathResError::new(
-                        PathResErrorKind::ArgNumMismatch {
-                            expected: *expected,
-                            given: *given,
-                        },
-                        path,
-                    ));
-                }
-                for (index, cause) in &faults {
-                    report_application(*index, cause);
-                }
-                return Ok(Out::resolved(PathRes::Ty(assoc_ty)));
-            }
-
-            // Find raw associated types, then dedup by normalized result here.
-            let impl_lookup_blocked = std::cell::Cell::new(false);
-            let assoc_tys = match find_associated_type_in_mode(
+            return resolve_type_member(
                 db,
-                scope,
-                Canonicalized::new(db, ty),
+                path,
                 ident,
-                assumptions,
-                lowering_cx.const_bodies(),
-                || impl_lookup_blocked.set(true),
-            ) {
-                Ok(assoc_tys) => assoc_tys,
-                Err(FindAssociatedTypeError::InfiniteBoundRecursion) => {
-                    return Err(PathResError::new(
-                        PathResErrorKind::InfiniteBoundRecursion {
-                            context: "associated type",
-                        },
-                        path,
-                    ));
-                }
-            };
-
-            if assoc_tys.is_empty() {
-                if let Some(reports) = reports {
-                    reports.blocked_member.set(impl_lookup_blocked.get());
-                }
-                return Err(PathResError::new(
-                    PathResErrorKind::NotFound {
-                        parent: parent_res,
-                        bucket: NameResBucket::default(),
-                    },
-                    path,
-                ));
-            }
-
-            // Deduplicate by normalized type, but preserve and return the original
-            // (unnormalized) candidate to avoid prematurely collapsing projections
-            // like `T::IntoIter::Item` into `T::Item`.
-            let seg_args =
-                lower_generic_arg_list(db, path.generic_args(db), scope, assumptions, lowering_cx);
-            let evidence = assoc_ty_candidate_evidence(db, ty, assumptions);
-            let mut dedup: IndexMap<TyId<'db>, AssociatedTypeCandidate<'db>> = IndexMap::new();
-            for (inst, ty_candidate) in assoc_tys.iter().copied() {
-                // A concrete type's associated shape is its projection, as
-                // `<T as Tr>::Step`'s is, which its mode applies to; the
-                // impl's value it normalizes to has none.
-                let ty_candidate = match inst.project_assoc_ty(db, ident) {
-                    Some(projection)
-                        if *ty_candidate.kind(db) == Kind::Shape
-                            && !matches!(ty_candidate.data(db), TyData::AssocTy(_)) =>
-                    {
-                        projection
-                    }
-                    _ => ty_candidate,
-                };
-                let mut faults = Vec::new();
-                let mut report = |index, cause: &InvalidCause<'db>| {
-                    if reports.is_some() {
-                        faults.push(SegmentApplicationFault {
-                            segment: path,
-                            argument: Some(index),
-                            cause: cause.clone(),
-                        });
-                    }
-                };
-                let applied = match assoc_at_mode_arg(db, ty_candidate, path, &mut report) {
-                    Some(res) => res?,
-                    None if seg_args.is_empty() => ty_candidate,
-                    None => TyId::foldl_reporting(db, ty_candidate, &seg_args, &mut report),
-                };
-                if let TyData::Invalid(InvalidCause::TooManyGenericArgs { expected, given }) =
-                    applied.data(db)
-                {
-                    return Err(PathResError::new(
-                        PathResErrorKind::ArgNumMismatch {
-                            expected: *expected,
-                            given: *given,
-                        },
-                        path,
-                    ));
-                }
-
-                // Interpret each candidate's own equality when comparing it
-                // with other candidates. Normalizing the binding-free
-                // projection under all assumptions can leave conflicting
-                // equalities unresolved and incorrectly merge them.
-                // A shape named at a mode takes the equality at that mode.
-                let mode = match applied.data(db) {
-                    TyData::AssocTy(assoc) => assoc.mode,
-                    _ => None,
-                };
-                let candidate_ty = match inst.bound_assoc_ty(db, AssocBinding { name: ident, mode })
-                {
-                    Some(bound) if mode.is_some() => bound,
-                    Some(bound) => TyId::foldl(db, bound, &seg_args),
-                    None => applied,
-                };
-                let norm = normalize_ty(db, candidate_ty, scope, evidence);
-                let mut candidate = AssociatedTypeCandidate {
-                    instance: inst,
-                    applied,
-                    normalized: norm,
-                    nameable: false,
-                    faults,
-                };
-                if assoc_trait_nameable.is_some() {
-                    let needs_check = dedup.get(&norm).is_none_or(|existing| !existing.nameable);
-                    if needs_check {
-                        let nameable =
-                            is_scope_nameable_by_plain_path(db, inst.def(db).scope(), scope);
-                        match dedup.get_mut(&norm) {
-                            Some(existing) if nameable => {
-                                existing.nameable = true;
-                            }
-                            Some(_) => {}
-                            None => {
-                                candidate.nameable = nameable;
-                                dedup.insert(norm, candidate);
-                            }
-                        }
-                    }
-                } else {
-                    dedup.entry(norm).or_insert(candidate);
-                }
-            }
-
-            match dedup.len() {
-                0 => unreachable!(),
-                1 => {
-                    let (_, candidate) = dedup.into_iter().next().unwrap();
-                    lowering_cx.record_projection(candidate.instance);
-                    if let Some(assoc_trait_nameable) = assoc_trait_nameable {
-                        *assoc_trait_nameable = candidate.nameable;
-                    }
-                    if let Some(reports) = reports {
-                        reports.applications.borrow_mut().extend(candidate.faults);
-                    }
-                    return Ok(Out::resolved(PathRes::Ty(candidate.applied)));
-                }
-                _ => {
-                    // Build candidate list from deduped set for diagnostics
-                    let candidates = dedup
-                        .into_iter()
-                        .map(|(_, candidate)| (candidate.instance, candidate.normalized))
-                        .collect();
-                    return Err(PathResError::new(
-                        PathResErrorKind::AmbiguousAssociatedType {
-                            name: ident,
-                            candidates,
-                        },
-                        path,
-                    ));
-                }
-            }
+                ty,
+                parent_res,
+                parent_scope,
+                cx,
+                decided_by_value,
+                assoc_trait_nameable,
+            )
+            .map(Out::resolved);
         }
 
         Some(
@@ -2277,6 +1937,364 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         }
     };
     Out::finish_name_res(db, res, path, cx)
+}
+
+// Associated lookup can retain candidates and their written faults. Keep those
+// locals in this branch, away from recursive lowering of bare type names.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn resolve_type_member<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    ident: IdentId<'db>,
+    ty: TyId<'db>,
+    parent_res: Option<PathRes<'db>>,
+    parent_scope: ScopeId<'db>,
+    cx: SegmentResolveCx<'_, 'db>,
+    decided_by_value: &mut bool,
+    assoc_trait_nameable: Option<&mut bool>,
+) -> PathResolutionResult<'db, PathRes<'db>> {
+    let SegmentResolveCx {
+        scope,
+        assumptions,
+        lowering_cx,
+        resolve_tail_as_value,
+        is_tail,
+        reports,
+    } = cx;
+    let report_application = |index, cause: &InvalidCause<'db>| {
+        if let Some(reports) = reports {
+            reports.application(path, Some(index), cause);
+        }
+    };
+
+    // Fast paths for qualified types `<A as Trait>::...`.
+    //
+    // NOTE: This must run before generic associated-const probing, otherwise
+    // `<A as Trait>::CONST` can be mis-resolved with `recv_ty` set to the
+    // *qualified type* instead of `A`, which then breaks downstream trait-const
+    // evaluation/CTFE.
+    if let TyData::QualifiedTy(trait_inst) = ty.data(db) {
+        // Associated type projection
+        if let Some(assoc_ty) = trait_inst.project_assoc_ty(db, ident) {
+            lowering_cx.record_projection(*trait_inst);
+            let ty = match assoc_at_mode_arg(db, assoc_ty, path, report_application) {
+                Some(res) => res?,
+                None => assoc_ty,
+            };
+            return Ok(PathRes::Ty(ty));
+        }
+
+        // Associated function on a specific trait instance
+        if is_tail
+            && resolve_tail_as_value
+            && let Some(&method) = trait_inst.def(db).method_defs(db).get(&ident)
+        {
+            *decided_by_value = true;
+            return Ok(PathRes::TraitMethod(*trait_inst, method));
+        }
+
+        // Associated const on a specific trait instance
+        if resolve_tail_as_value && trait_inst.def(db).const_(db, ident).is_some() {
+            *decided_by_value = true;
+            reject_generic_args(db, path)?;
+            return Ok(PathRes::TraitConst(
+                trait_inst.self_ty(db),
+                *trait_inst,
+                ident,
+            ));
+        }
+    }
+
+    // Try to resolve as an enum variant. Variants take precedence over
+    // associated consts so that a const sharing a variant's name can
+    // never change the meaning of `E::Variant` (the collision itself is
+    // reported at the const definition).
+    if let Some(enum_) = ty.as_enum(db) {
+        // We need to use the concrete enum scope instead of
+        // parent_scope to resolve the variants in all cases,
+        // eg when parent is `Self`
+        let bucket = resolve_query(db, make_query(db, path, enum_.scope()));
+
+        if let Ok(res) = bucket.pick(NameDomain::VALUE)
+            && let Some(var) = res.enum_variant()
+        {
+            // Generic arguments belong on the enum (`E<T>::V`).
+            reject_generic_args(db, path)?;
+            return Ok(PathRes::EnumVariant(ResolvedVariant {
+                ty,
+                variant: var,
+                path,
+            }));
+        }
+    }
+
+    // Try to resolve as an associated const on the receiver type
+    if is_tail && resolve_tail_as_value {
+        // Inherent impl consts take precedence over trait impl consts.
+        // Conflicting inherent impls are rejected at their definition,
+        // so resolve to the first applicable impl here.
+        if let Some(impl_) = select_inherent_const_candidate(db, ty, ident, scope, assumptions) {
+            *decided_by_value = true;
+            reject_generic_args(db, path)?;
+            return Ok(PathRes::InherentConst(ty, impl_, ident));
+        }
+
+        // Probe impls across both the call-site scope and the receiver type's ingot so
+        // `OtherIngotType::CONST` and `ExternalType::LOCAL_TRAIT_CONST` both resolve.
+        match select_assoc_const_candidate(db, ty, ident, scope, assumptions) {
+            AssocConstSelection::Found(inst) => {
+                *decided_by_value = true;
+                reject_generic_args(db, path)?;
+                return Ok(PathRes::TraitConst(ty, inst, ident));
+            }
+            AssocConstSelection::Ambiguous(traits) => {
+                *decided_by_value = true;
+                return Err(PathResError::new(
+                    PathResErrorKind::AmbiguousAssociatedConst {
+                        name: ident,
+                        trait_insts: traits,
+                    },
+                    path,
+                ));
+            }
+            AssocConstSelection::NotFound => {}
+        }
+    }
+
+    // Deferred signature lowering resolves type/const shapes, not callable
+    // values. Method discovery checks signatures and their hidden parameters,
+    // so entering it here would make shape discovery depend on validation.
+    if is_tail && resolve_tail_as_value && lowering_cx.const_bodies() == ConstBodyLowering::Eager {
+        let receiver_ty = Canonicalized::new(db, ty);
+        match select_method_candidate(db, &receiver_ty, ident, parent_scope, assumptions, None) {
+            Ok(cand) => {
+                *decided_by_value = true;
+                return Ok(PathRes::Method(ty, cand));
+            }
+            Err(MethodSelectionError::NotFound) => {}
+            Err(err) => {
+                *decided_by_value = true;
+                return Err(PathResError::method_selection(err, path));
+            }
+        }
+    }
+
+    // `Self::Assoc` inside an impl is always selected lexically from
+    // the owning trait. Signatures preserve that projection until
+    // comparison or instantiation. An associated-type definition is
+    // different: its unique anchor asks us to resolve the owning
+    // impl's sibling binding through the per-binding cycle query.
+    let impl_self_assoc = if path.parent(db).is_some_and(|path| path.is_self_ty(db)) {
+        let impl_trait = match scope {
+            ScopeId::Item(ItemKind::ImplTrait(impl_trait)) => Some(impl_trait),
+            _ => match scope.parent_item(db) {
+                Some(ItemKind::ImplTrait(impl_trait)) => Some(impl_trait),
+                _ => None,
+            },
+        };
+        impl_trait.and_then(|impl_trait| {
+            let trait_inst = match lowering_cx.const_bodies() {
+                ConstBodyLowering::Eager => impl_trait.trait_inst_result(db).ok()?,
+                ConstBodyLowering::Deferred => impl_trait.candidate_trait_inst_result(db).ok()?,
+            };
+            if lowering_cx.impl_assoc_type() == Some(impl_trait) {
+                match lowering_cx.const_bodies() {
+                    ConstBodyLowering::Eager => lower_checked_impl_assoc_ty(db, impl_trait, ident),
+                    ConstBodyLowering::Deferred => {
+                        lower_candidate_impl_assoc_ty(db, impl_trait, ident)
+                    }
+                }
+                .or_else(|| trait_inst.project_assoc_ty(db, ident))
+            } else {
+                trait_inst.project_assoc_ty(db, ident)
+            }
+        })
+    } else {
+        None
+    };
+
+    if let Some(assoc_ty) = impl_self_assoc {
+        if let Some(res) = assoc_at_mode_arg(db, assoc_ty, path, report_application) {
+            return Ok(PathRes::Ty(res?));
+        }
+        let seg_args =
+            lower_generic_arg_list(db, path.generic_args(db), scope, assumptions, lowering_cx);
+        let mut faults = Vec::new();
+        let assoc_ty = TyId::foldl_reporting(db, assoc_ty, &seg_args, |index, cause| {
+            if reports.is_some() {
+                faults.push((index, cause.clone()));
+            }
+        });
+        if let TyData::Invalid(InvalidCause::TooManyGenericArgs { expected, given }) =
+            assoc_ty.data(db)
+        {
+            return Err(PathResError::new(
+                PathResErrorKind::ArgNumMismatch {
+                    expected: *expected,
+                    given: *given,
+                },
+                path,
+            ));
+        }
+        for (index, cause) in &faults {
+            report_application(*index, cause);
+        }
+        return Ok(PathRes::Ty(assoc_ty));
+    }
+
+    // Find raw associated types, then dedup by normalized result here.
+    let impl_lookup_blocked = std::cell::Cell::new(false);
+    let assoc_tys = match find_associated_type_in_mode(
+        db,
+        scope,
+        Canonicalized::new(db, ty),
+        ident,
+        assumptions,
+        lowering_cx.const_bodies(),
+        || impl_lookup_blocked.set(true),
+    ) {
+        Ok(assoc_tys) => assoc_tys,
+        Err(FindAssociatedTypeError::InfiniteBoundRecursion) => {
+            return Err(PathResError::new(
+                PathResErrorKind::InfiniteBoundRecursion {
+                    context: "associated type",
+                },
+                path,
+            ));
+        }
+    };
+
+    if assoc_tys.is_empty() {
+        if let Some(reports) = reports {
+            reports.blocked_member.set(impl_lookup_blocked.get());
+        }
+        return Err(PathResError::new(
+            PathResErrorKind::NotFound {
+                parent: parent_res,
+                bucket: NameResBucket::default(),
+            },
+            path,
+        ));
+    }
+
+    // Deduplicate by normalized type, but preserve and return the original
+    // (unnormalized) candidate to avoid prematurely collapsing projections
+    // like `T::IntoIter::Item` into `T::Item`.
+    let seg_args =
+        lower_generic_arg_list(db, path.generic_args(db), scope, assumptions, lowering_cx);
+    let evidence = assoc_ty_candidate_evidence(db, ty, assumptions);
+    let mut dedup: IndexMap<TyId<'db>, AssociatedTypeCandidate<'db>> = IndexMap::new();
+    for (inst, ty_candidate) in assoc_tys.iter().copied() {
+        // A concrete type's associated shape is its projection, as
+        // `<T as Tr>::Step`'s is, which its mode applies to; the
+        // impl's value it normalizes to has none.
+        let ty_candidate = match inst.project_assoc_ty(db, ident) {
+            Some(projection)
+                if *ty_candidate.kind(db) == Kind::Shape
+                    && !matches!(ty_candidate.data(db), TyData::AssocTy(_)) =>
+            {
+                projection
+            }
+            _ => ty_candidate,
+        };
+        let mut faults = Vec::new();
+        let mut report = |index, cause: &InvalidCause<'db>| {
+            if reports.is_some() {
+                faults.push(SegmentApplicationFault {
+                    segment: path,
+                    argument: Some(index),
+                    cause: cause.clone(),
+                });
+            }
+        };
+        let applied = match assoc_at_mode_arg(db, ty_candidate, path, &mut report) {
+            Some(res) => res?,
+            None if seg_args.is_empty() => ty_candidate,
+            None => TyId::foldl_reporting(db, ty_candidate, &seg_args, &mut report),
+        };
+        if let TyData::Invalid(InvalidCause::TooManyGenericArgs { expected, given }) =
+            applied.data(db)
+        {
+            return Err(PathResError::new(
+                PathResErrorKind::ArgNumMismatch {
+                    expected: *expected,
+                    given: *given,
+                },
+                path,
+            ));
+        }
+
+        // Interpret each candidate's own equality when comparing it
+        // with other candidates. Normalizing the binding-free
+        // projection under all assumptions can leave conflicting
+        // equalities unresolved and incorrectly merge them.
+        // A shape named at a mode takes the equality at that mode.
+        let mode = match applied.data(db) {
+            TyData::AssocTy(assoc) => assoc.mode,
+            _ => None,
+        };
+        let candidate_ty = match inst.bound_assoc_ty(db, AssocBinding { name: ident, mode }) {
+            Some(bound) if mode.is_some() => bound,
+            Some(bound) => TyId::foldl(db, bound, &seg_args),
+            None => applied,
+        };
+        let norm = normalize_ty(db, candidate_ty, scope, evidence);
+        let mut candidate = AssociatedTypeCandidate {
+            instance: inst,
+            applied,
+            normalized: norm,
+            nameable: false,
+            faults,
+        };
+        if assoc_trait_nameable.is_some() {
+            let needs_check = dedup.get(&norm).is_none_or(|existing| !existing.nameable);
+            if needs_check {
+                let nameable = is_scope_nameable_by_plain_path(db, inst.def(db).scope(), scope);
+                match dedup.get_mut(&norm) {
+                    Some(existing) if nameable => {
+                        existing.nameable = true;
+                    }
+                    Some(_) => {}
+                    None => {
+                        candidate.nameable = nameable;
+                        dedup.insert(norm, candidate);
+                    }
+                }
+            }
+        } else {
+            dedup.entry(norm).or_insert(candidate);
+        }
+    }
+
+    match dedup.len() {
+        0 => unreachable!(),
+        1 => {
+            let (_, candidate) = dedup.into_iter().next().unwrap();
+            lowering_cx.record_projection(candidate.instance);
+            if let Some(assoc_trait_nameable) = assoc_trait_nameable {
+                *assoc_trait_nameable = candidate.nameable;
+            }
+            if let Some(reports) = reports {
+                reports.applications.borrow_mut().extend(candidate.faults);
+            }
+            Ok(PathRes::Ty(candidate.applied))
+        }
+        _ => {
+            // Build candidate list from deduped set for diagnostics
+            let candidates = dedup
+                .into_iter()
+                .map(|(_, candidate)| (candidate.instance, candidate.normalized))
+                .collect();
+            Err(PathResError::new(
+                PathResErrorKind::AmbiguousAssociatedType {
+                    name: ident,
+                    candidates,
+                },
+                path,
+            ))
+        }
+    }
 }
 
 enum AssocConstSelection<'db> {
@@ -3055,7 +3073,17 @@ pub(crate) fn resolve_name_res_with_minter<'db>(
     assumptions: PredicateListId<'db>,
     lowering_cx: &LoweringContext<'db>,
 ) -> PathResolutionResult<'db, PathRes<'db>> {
-    resolve_name_res_reporting(db, nameres, path, scope, assumptions, lowering_cx, None)
+    // Argument types recurse back into resolution. A no-op callback keeps
+    // reporting state out of the ordinary resolver's recursive frames.
+    resolve_name_res_reporting(
+        db,
+        nameres,
+        path,
+        scope,
+        assumptions,
+        lowering_cx,
+        |_, _| {},
+    )
 }
 
 fn resolve_name_res_reporting<'db>(
@@ -3065,13 +3093,8 @@ fn resolve_name_res_reporting<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     lowering_cx: &LoweringContext<'db>,
-    reports: Option<&WrittenPathReports<'db>>,
+    report: impl Fn(Option<usize>, &InvalidCause<'db>),
 ) -> PathResolutionResult<'db, PathRes<'db>> {
-    let report = |index, cause: &InvalidCause<'db>| {
-        if let Some(reports) = reports {
-            reports.application(path, index, cause);
-        }
-    };
     let apply = |ty, args: &[TyId<'db>]| {
         TyId::foldl_reporting(db, ty, args, |index, cause| report(Some(index), cause))
     };
@@ -3103,7 +3126,7 @@ fn resolve_name_res_reporting<'db>(
                         adt_ref,
                         &args(),
                         lowering_cx,
-                        report,
+                        &report,
                     )?)
                 }
                 ItemKind::Contract(contract) => {
@@ -3149,7 +3172,7 @@ fn resolve_name_res_reporting<'db>(
                         ));
                     }
                     let (ty, args) =
-                        alias.instantiate_reporting(db, &args(), lowering_cx, |_| None, report);
+                        alias.instantiate_reporting(db, &args(), lowering_cx, |_| None, &report);
                     PathRes::TyAlias(alias.clone(), ty, args)
                 }
 
@@ -3268,7 +3291,7 @@ fn resolve_name_res_reporting<'db>(
             ScopeId::Variant(var) => {
                 reject_generic_args(db, path)?;
                 PathRes::EnumVariant(ResolvedVariant {
-                    ty: ty_from_adtref(db, path, var.enum_.into(), &[], lowering_cx, report)?,
+                    ty: ty_from_adtref(db, path, var.enum_.into(), &[], lowering_cx, &report)?,
                     variant: var,
                     path,
                 })
