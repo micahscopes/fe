@@ -338,6 +338,18 @@ pub(super) fn is_evaluated<'db>(db: &'db dyn HirAnalysisDb, const_ty: ConstTyId<
     )
 }
 
+pub(crate) fn evaluated_written_const_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_ty: ConstTyId<'db>,
+) -> PackageEvidence<'db> {
+    let evaluated = const_ty.evaluate_with_evidence(db, Some(const_ty.ty(db)));
+    if is_evaluated(db, evaluated.value) {
+        evaluated.evidence
+    } else {
+        PackageEvidence::default()
+    }
+}
+
 /// The `unsafe impl`s that `instance` relies on, one for each package that
 /// wrote any, in the order the walk meets them, whoever the checked root is.
 /// An instance relies on an implementation that proves one of the

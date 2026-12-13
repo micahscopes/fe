@@ -8,7 +8,8 @@ pub use const_requirements::{
 };
 pub(crate) use const_requirements::{
     check_declared_type_requirements, declared_requirement_evidence, retained_bound_requirements,
-    written_generated_interface_type_check, written_provider_type_check, written_type_bounds,
+    written_generated_interface_evidence, written_generated_interface_type_check,
+    written_provider_evidence, written_provider_type_check, written_type_bounds,
     written_type_consts, written_type_trust_goals,
 };
 mod contract;
@@ -130,9 +131,9 @@ use super::{
 use crate::analysis::semantic::SemanticCodeRegionRef;
 use crate::analysis::semantic::{
     BinaryOp, BlockedInfo, ConstDependency, ConstUsePolicy, CtfeConfig, CtfeError,
-    EffectProviderSubst, EvalFailure, EvalOutcome, Evaluated, GenericSubst, ImplEnv, Overflow,
-    PackageEvidence, RuntimeSizeError, SemConstId, SemConstScalar, SemConstValue, SemOrigin,
-    SemanticDiagnosticId, SemanticInstance, SemanticInstanceKey, UnaryOp,
+    EffectProviderSubst, EvalFailure, EvalOutcome, Evaluated, EvidenceBuilder, GenericSubst,
+    ImplEnv, Overflow, PackageEvidence, RuntimeSizeError, SemConstId, SemConstScalar,
+    SemConstValue, SemOrigin, SemanticDiagnosticId, SemanticInstance, SemanticInstanceKey, UnaryOp,
     const_computation_for_instance, describe_const_computation, eval_body_owner_const,
     eval_const_instance, reify_runtime_const_for_ty, runtime_size_bytes_with_source,
 };
@@ -671,13 +672,22 @@ pub(crate) fn check_where_const_predicates<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: WhereClauseOwner<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
+    check_where_const_predicates_with_evidence(db, owner, &mut Default::default())
+}
+
+fn check_where_const_predicates_with_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: WhereClauseOwner<'db>,
+    used: &mut EvidenceBuilder<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
     let mut diags = Vec::new();
     for step in where_predicate_plan(db, owner) {
         match step {
             WherePredicateStep::Diags(found) => diags.extend(found),
             WherePredicateStep::Evaluate(body) => {
                 let owner = BodyOwner::const_predicate(db, body);
-                let (outcome, _) = condition_outcome(db, owner, GenericSubst::none(db));
+                let (outcome, evidence) = condition_outcome(db, owner, GenericSubst::none(db));
+                used.union(db, evidence);
                 diags.extend(const_predicate_outcome_diag(db, body, outcome));
             }
         }

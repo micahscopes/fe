@@ -65,10 +65,10 @@ use crate::{
     hir_def::{Contract, ItemKind, StmtId, TopLevelMod},
 };
 
-use self::trust::is_evaluated;
 pub use self::trust::{TrustSite, UntrustedUnsafeUse};
 pub(crate) use self::trust::{
-    instance_ctfe_evidence, instance_impl_reliance, instance_lowering_evidence, unsafe_entry_site,
+    evaluated_written_const_evidence, instance_ctfe_evidence, instance_impl_reliance,
+    instance_lowering_evidence, unsafe_entry_site,
 };
 use self::{
     check::{access_components, drop_components},
@@ -651,15 +651,11 @@ fn collect_semantic_access_with_blocked<'db>(
                 let TyData::ConstTy(const_ty) = written.data(db) else {
                     continue;
                 };
-                let evaluated = const_ty.evaluate_with_evidence(db, Some(const_ty.ty(db)));
-                if !is_evaluated(db, evaluated.value) {
-                    continue;
-                }
                 diags.extend(
                     trust
                         .judge_evidence(
                             db,
-                            evaluated.evidence,
+                            evaluated_written_const_evidence(db, *const_ty),
                             SemanticDiagnosticSpan::Item(item),
                             &mut seen_untrusted,
                         )

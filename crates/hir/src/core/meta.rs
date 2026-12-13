@@ -2173,6 +2173,7 @@ pub struct NativeDeriveProvider<'db> {
     pub proof: crate::analysis::ty::evidence::EvidenceId<'db>,
     pub input: TypeHandle<'db>,
     pub header_scope: ScopeId<'db>,
+    pub admission_evidence: crate::analysis::semantic::PackageEvidence<'db>,
 }
 
 #[derive(Debug)]
@@ -2214,7 +2215,10 @@ impl From<&str> for NativeDeriveProviderError<'_> {
 
 /// The type of a well-formed written provider path.
 #[derive(Clone, Copy, Debug)]
-pub struct WrittenDeriveProviderType<'db>(TyId<'db>);
+pub struct WrittenDeriveProviderType<'db>(
+    TyId<'db>,
+    crate::analysis::semantic::PackageEvidence<'db>,
+);
 
 /// Check the bare provider path independently of the requested trait and subject.
 pub fn native_derive_provider_type<'db>(
@@ -2225,7 +2229,7 @@ pub fn native_derive_provider_type<'db>(
         name_resolution::PathRes,
         ty::{
             const_ty::{ConstBodyLowering, LoweringContext},
-            ty_check::written_provider_type_check,
+            ty_check::{written_provider_evidence, written_provider_type_check},
             ty_def::InvalidCause,
             ty_error::{check_written_ty, first_invalid_ty_cause},
             ty_lower::lower_hir_ty_with_minter,
@@ -2286,7 +2290,10 @@ pub fn native_derive_provider_type<'db>(
     } else if !ty.is_star_kind(db) {
         "derive provider type needs all of its type and constant arguments"
     } else {
-        return Ok(WrittenDeriveProviderType(ty));
+        return Ok(WrittenDeriveProviderType(
+            ty,
+            written_provider_evidence(db, request),
+        ));
     };
     Err(NativeDeriveProviderError::ProviderType {
         message,
@@ -2341,7 +2348,13 @@ pub(crate) fn written_derive_header_diags<'db>(
 pub fn native_derive_target<'db>(
     db: &'db dyn HirAnalysisDb,
     request: crate::hir_def::ImplTrait<'db>,
-) -> Result<TypeHandle<'db>, NativeDeriveProviderError<'db>> {
+) -> Result<
+    (
+        TypeHandle<'db>,
+        crate::analysis::semantic::PackageEvidence<'db>,
+    ),
+    NativeDeriveProviderError<'db>,
+> {
     let goal = request.candidate_derive_trait_inst(db).map_err(|failure| {
         let diagnostics = written_derive_header_diags(db, request, Some(failure));
         if !diagnostics.is_empty() {
@@ -2365,7 +2378,7 @@ pub fn native_derive_target<'db>(
     let target_span = request.span().ty().into();
 
     let header = (!crate::analysis::ty::const_ty::ty_is_fully_ground(db, target)).then_some(origin);
-    match header {
+    let evidence = match header {
         Some(header) => crate::analysis::ty::ty_check::admit_header_type_application(
             db,
             target,
@@ -2381,7 +2394,9 @@ pub fn native_derive_target<'db>(
     }
     .map_err(NativeDeriveProviderError::Target)?;
 
-    TypeHandle::for_subject(db, target, scope).map_err(|cause| cause.message().into())
+    TypeHandle::for_subject(db, target, scope)
+        .map(|input| (input, evidence))
+        .map_err(|cause| cause.message().into())
 }
 
 /// Resolve a provider through the ordinary trait solver against the written
@@ -2389,8 +2404,11 @@ pub fn native_derive_target<'db>(
 pub fn native_derive_provider<'db>(
     db: &'db dyn HirAnalysisDb,
     request: crate::hir_def::ImplTrait<'db>,
-    input: TypeHandle<'db>,
-    WrittenDeriveProviderType(provider_ty): WrittenDeriveProviderType<'db>,
+    (input, target_evidence): (
+        TypeHandle<'db>,
+        crate::analysis::semantic::PackageEvidence<'db>,
+    ),
+    WrittenDeriveProviderType(provider_ty, written_evidence): WrittenDeriveProviderType<'db>,
 ) -> Result<NativeDeriveProvider<'db>, NativeDeriveProviderError<'db>> {
     use crate::analysis::ty::{
         corelib::resolve_core_trait,
@@ -2410,7 +2428,7 @@ pub fn native_derive_provider<'db>(
         span: provider_span.clone(),
     };
     let symbolic = provider_ty.has_param(db);
-    if symbolic {
+    let application_evidence = if symbolic {
         admit_header_type_application(db, provider_ty, origin, provider_span.clone())
     } else {
         admit_ground_type_application(db, provider_ty, origin, provider_span.clone())
@@ -2545,6 +2563,10 @@ pub fn native_derive_provider<'db>(
             impl_trait,
         });
     }
+    let mut evidence = crate::analysis::semantic::EvidenceBuilder::default();
+    evidence.union(db, written_evidence);
+    evidence.union(db, target_evidence);
+    evidence.union(db, application_evidence);
     crate::analysis::ty::ty_check::retained_bound_requirements(
         db,
         proof,
@@ -2552,6 +2574,7 @@ pub fn native_derive_provider<'db>(
         scope,
         provider_span,
         true,
+        &mut evidence,
     )
     .map_err(|(cause, diagnostics)| {
         NativeDeriveProviderError::Provider(
@@ -2571,5 +2594,6 @@ pub fn native_derive_provider<'db>(
         proof,
         input,
         header_scope: scope,
+        admission_evidence: evidence.finish(db),
     })
 }

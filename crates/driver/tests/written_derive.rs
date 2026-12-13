@@ -3848,3 +3848,169 @@ pub const fn answer() -> u256 {
         }
     }
 }
+
+#[test]
+fn derive_type_evidence_is_checked_before_advancing_the_stage() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_package(
+        &root.join("leaf"),
+        "leaf",
+        &[],
+        &[(
+            "src/lib.fe",
+            r#"unsafe const fn raw() -> usize { 7 }
+pub const fn through() -> usize { unsafe { raw() } }
+pub const VALUE: usize = through()
+pub const SAFE: usize = 7
+"#,
+        )],
+    );
+
+    let provider = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+pub trait Tag {
+    type Output
+    const fn tag() -> u256
+}
+pub struct Guarded<const N: usize> where N == leaf::SOURCE {}
+pub struct Writer {}
+pub struct Bounded<const N: usize> where N == leaf::SOURCE {}
+pub struct Defaulted<const N: usize = leaf::SOURCE> {}
+pub struct Proof<const N: usize> {}
+trait Holds<T> {}
+struct Choice<const N: usize> {}
+impl<const N: usize> Holds<Bounded<N>> for Choice<N> {}
+
+impl<const N: usize> Derive<trait Tag> for Guarded<N> {
+    const fn interface(_ input: Type) -> Code<Item> {
+        assert(false)
+        quote { type Output = u8 }
+    }
+    const fn derive(_ input: Type) -> Code<Item> { quote { const fn tag() -> u256 { 7 } } }
+}
+
+impl Derive<trait Tag> for Writer {
+    const fn interface(_ input: Type) -> Code<Item> {
+        quote { type Output = Bounded<7> }
+    }
+    const fn derive(_ input: Type) -> Code<Item> {
+        assert(false)
+        quote { const fn tag() -> u256 { 7 } }
+    }
+}
+
+impl<const N: usize> Derive<trait Tag> for Defaulted<N> {
+    const fn interface(_ input: Type) -> Code<Item> {
+        assert(false)
+        quote { type Output = u8 }
+    }
+    const fn derive(_ input: Type) -> Code<Item> { quote { const fn tag() -> u256 { 7 } } }
+}
+
+impl<const N: usize> Derive<trait Tag> for Proof<N> where Choice<N>: Holds<Bounded<N>> {
+    const fn interface(_ input: Type) -> Code<Item> {
+        assert(false)
+        quote { type Output = u8 }
+    }
+    const fn derive(_ input: Type) -> Code<Item> { quote { const fn tag() -> u256 { 7 } } }
+}
+"#;
+
+    for (writer, source, grant, expected) in [
+        ("Guarded<7>", "VALUE", false, "16-0015"),
+        ("Guarded<7>", "VALUE", true, "assertion failed"),
+        ("Guarded<7>", "SAFE", false, "assertion failed"),
+        (
+            "Guarded<8>",
+            "VALUE",
+            false,
+            "const requirement is not satisfied",
+        ),
+        ("Proof<7>", "VALUE", false, "16-0015"),
+        ("Proof<7>", "VALUE", true, "assertion failed"),
+        ("Proof<7>", "SAFE", false, "assertion failed"),
+        (
+            "Proof<8>",
+            "VALUE",
+            false,
+            "const requirement is not satisfied",
+        ),
+        ("Writer", "VALUE", false, "16-0015"),
+        ("Writer", "VALUE", true, "assertion failed"),
+        ("Writer", "SAFE", false, "assertion failed"),
+        ("Defaulted", "VALUE", false, "16-0015"),
+        ("Defaulted", "VALUE", true, "assertion failed"),
+        ("Defaulted", "SAFE", false, "assertion failed"),
+        ("Defaulted<7>", "VALUE", false, "assertion failed"),
+    ] {
+        let provider_source = provider.replace("SOURCE", source);
+        write_package(
+            &root.join("provider"),
+            "provider",
+            &[("leaf", "../leaf")],
+            &[("src/lib.fe", &provider_source)],
+        );
+        std::fs::write(
+            root.join("provider/fe.toml"),
+            "[ingot]\nname = \"provider\"\nversion = \"0.1.0\"\n[dependencies]\nleaf = { path = \"../leaf\", allow_unsafe = true }\n",
+        )
+        .unwrap();
+        let app = format!(
+            "use provider::{{Tag, {}}}\nstruct Subject {{}}\nimpl Tag for Subject with ({writer})\n",
+            writer.split('<').next().unwrap()
+        );
+        let app_url = write_package(
+            &root.join("app"),
+            "app",
+            &[("provider", "../provider")],
+            &[("src/lib.fe", &app)],
+        );
+        if grant {
+            std::fs::write(
+                root.join("app/fe.toml"),
+                "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nprovider = { path = \"../provider\", allow_unsafe = true }\n",
+            )
+            .unwrap();
+        }
+        let mut db = new_db();
+        assert!(!init_ingot(&mut db, &app_url));
+        let error = prepare_ingots(&mut db, std::slice::from_ref(&app_url))
+            .expect_err("the gate or the following sentinel must fail");
+        let report = error.located(&db);
+        let case = || format!("{writer}, {source}, grant={grant}: {report}");
+        if expected == "16-0015" {
+            let denials: Vec<_> = error
+                .individual_errors()
+                .filter_map(GenerationError::authored_diagnostic)
+                .filter(|diag| diag.error_code.to_string() == expected)
+                .collect();
+            assert_eq!(denials.len(), 1, "{}", case());
+            assert!(denials[0].message.contains("leaf"), "{}", case());
+            assert!(!report.contains("assertion failed"), "{}", case());
+        } else if expected == "assertion failed" {
+            assert!(report.contains(expected), "{}", case());
+            assert!(!report.contains("16-0015"), "{}", case());
+        } else {
+            let failures = error
+                .individual_errors()
+                .filter(|error| {
+                    error.authored_diagnostic().map_or_else(
+                        || error.cause.contains(expected),
+                        |diagnostic| diagnostic.message == expected,
+                    )
+                })
+                .count();
+            assert_eq!(failures, 1, "{}", case());
+            assert!(!report.contains("assertion failed"), "{}", case());
+        }
+        let source = db
+            .workspace()
+            .get(&db, &app_url.join("src/lib.fe").unwrap())
+            .unwrap();
+        assert!(
+            common::generation::plans_for(&db, source, common::ingot::Stage::Prepared).is_none()
+        );
+    }
+}

@@ -609,6 +609,7 @@ pub(crate) fn retained_bound_requirements<'db>(
     origin: ScopeId<'db>,
     span: DynLazySpan<'db>,
     header_premises: bool,
+    used: &mut EvidenceBuilder<'db>,
 ) -> Result<(), (GroundBoundAdmissionCause, Vec<FuncBodyDiag<'db>>)> {
     use crate::analysis::ty::{evidence::Evidence, trait_def::ImplementorOrigin};
     if header_premises && matches!(proof.data(db), Evidence::Assumption(_)) {
@@ -626,24 +627,20 @@ pub(crate) fn retained_bound_requirements<'db>(
                     && declarations.insert(declaration)
                 {
                     let adt = application.adt_def(db).expect("nominal application");
-                    admit_adt_declaration(db, adt.adt_ref(db)).map_err(|error| {
+                    let evidence = admit_adt_declaration(db, adt.adt_ref(db)).map_err(|error| {
                         (
                             GroundBoundAdmissionCause::ConditionsNotAdmitted,
                             error.diagnostics,
                         )
                     })?;
+                    used.union(db, evidence);
                 }
                 Ok(())
             })?;
         }
         if !argument.has_param(db)
-            && let Some(unmet) = check_type_requirements(
-                db,
-                argument,
-                origin,
-                &FxHashSet::default(),
-                &mut EvidenceBuilder::default(),
-            )
+            && let Some(unmet) =
+                check_type_requirements(db, argument, origin, &FxHashSet::default(), used)
         {
             return Err((
                 GroundBoundAdmissionCause::ConditionsNotAdmitted,
@@ -660,8 +657,11 @@ pub(crate) fn retained_bound_requirements<'db>(
         return Err((GroundBoundAdmissionCause::UnsupportedInput, Vec::new()));
     };
     if let ImplementorOrigin::Hir(implementation) = resolved.selected().origin(db) {
-        let diagnostics =
-            check_where_const_predicates(db, WhereClauseOwner::ImplTrait(implementation));
+        let diagnostics = super::check_where_const_predicates_with_evidence(
+            db,
+            WhereClauseOwner::ImplTrait(implementation),
+            used,
+        );
         if !diagnostics.is_empty() {
             return Err((
                 GroundBoundAdmissionCause::ConditionsNotAdmitted,
@@ -682,6 +682,7 @@ pub(crate) fn retained_bound_requirements<'db>(
                 origin,
                 span.clone(),
                 header_premises,
+                used,
             )?;
         }
     }
@@ -754,7 +755,7 @@ impl<'db> GroundTypeAdmissionError<'db> {
 pub fn admit_adt_declaration<'db>(
     db: &'db dyn HirAnalysisDb,
     adt_ref: crate::analysis::ty::adt_def::AdtRef<'db>,
-) -> Result<(), GroundTypeAdmissionError<'db>> {
+) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
     use crate::semantic::diagnostics::Diagnosable;
     let declaration = match adt_ref {
         crate::analysis::ty::adt_def::AdtRef::Struct(record) => WhereClauseOwner::Struct(record),
@@ -769,7 +770,12 @@ pub fn admit_adt_declaration<'db>(
     if let Some(cycle) = crate::analysis::ty::adt_cycle_diagnostic(db, adt) {
         diagnostics.push(TyDiagCollection::from(cycle).into());
     }
-    diagnostics.extend(check_where_const_predicates(db, declaration));
+    let mut used = EvidenceBuilder::default();
+    diagnostics.extend(super::check_where_const_predicates_with_evidence(
+        db,
+        declaration,
+        &mut used,
+    ));
     diagnostics.extend(written_type_check(db, declaration.into()).iter().cloned());
     if !diagnostics.is_empty() {
         return Err(GroundTypeAdmissionError {
@@ -777,7 +783,10 @@ pub fn admit_adt_declaration<'db>(
             diagnostics,
         });
     }
-    Ok(())
+    for &(_, evidence) in declared_requirement_evidence(db, declaration.into()) {
+        used.union(db, evidence);
+    }
+    Ok(used.finish(db))
 }
 
 /// Admit a fully ground type at an authored application before a compiler
@@ -789,7 +798,7 @@ pub fn admit_ground_type_application<'db>(
     ty: TyId<'db>,
     origin: ItemKind<'db>,
     span: DynLazySpan<'db>,
-) -> Result<(), GroundTypeAdmissionError<'db>> {
+) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
     admit_type_application(db, ty, origin, span, None)
 }
 
@@ -801,7 +810,7 @@ pub fn admit_header_type_application<'db>(
     ty: TyId<'db>,
     header: ItemKind<'db>,
     span: DynLazySpan<'db>,
-) -> Result<(), GroundTypeAdmissionError<'db>> {
+) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
     admit_type_application(db, ty, header, span, Some(header))
 }
 
@@ -811,11 +820,12 @@ fn admit_type_application<'db>(
     origin: ItemKind<'db>,
     span: DynLazySpan<'db>,
     header: Option<ItemKind<'db>>,
-) -> Result<(), GroundTypeAdmissionError<'db>> {
+) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
     use crate::analysis::ty::trait_resolution::{
         GoalSatisfiability, TraitSolveCx, check_ty_wf, constraint::ty_constraints,
         is_goal_satisfiable,
     };
+    let mut used = EvidenceBuilder::default();
     let ground = crate::analysis::ty::const_ty::ty_is_fully_ground(db, ty);
     let admissible = ground
         || header.is_some_and(|header| {
@@ -841,7 +851,7 @@ fn admit_type_application<'db>(
             && declarations.insert(declaration)
         {
             let adt = application.adt_def(db).expect("nominal application");
-            admit_adt_declaration(db, adt.adt_ref(db))?;
+            used.union(db, admit_adt_declaration(db, adt.adt_ref(db))?);
         }
         for &bound in ty_constraints(db, application).list(db) {
             let goal = bound.normalize(db, origin.scope(), context.assumptions());
@@ -853,6 +863,7 @@ fn admit_type_application<'db>(
                     origin.scope(),
                     span.clone(),
                     header.is_some(),
+                    &mut used,
                 ),
                 None => match is_goal_satisfiable(db, context, goal) {
                     GoalSatisfiability::PendingProvider(request) => Err((
@@ -908,13 +919,8 @@ fn admit_type_application<'db>(
         });
     }
     if ground
-        && let Some(unmet) = check_type_requirements(
-            db,
-            ty,
-            origin.scope(),
-            &FxHashSet::default(),
-            &mut EvidenceBuilder::default(),
-        )
+        && let Some(unmet) =
+            check_type_requirements(db, ty, origin.scope(), &FxHashSet::default(), &mut used)
     {
         return Err(GroundTypeAdmissionError {
             kind: GroundTypeAdmissionKind::Requirement,
@@ -926,7 +932,10 @@ fn admit_type_application<'db>(
             )],
         });
     }
-    Ok(())
+    for &(_, evidence) in declared_requirement_evidence(db, origin) {
+        used.union(db, evidence);
+    }
+    Ok(used.finish(db))
 }
 
 /// Shared postorder traversal of existing type applications. This follows
@@ -2229,6 +2238,13 @@ pub(crate) fn written_provider_type_check<'db>(
     written_type_region_diags(db, region)
 }
 
+pub(crate) fn written_provider_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: ImplTrait<'db>,
+) -> PackageEvidence<'db> {
+    written_region_evidence(db, request, WrittenRegionKind::Provider)
+}
+
 pub(crate) fn written_generated_interface_type_check<'db>(
     db: &'db dyn HirAnalysisDb,
     request: ImplTrait<'db>,
@@ -2239,6 +2255,41 @@ pub(crate) fn written_generated_interface_type_check<'db>(
         WrittenRegionKind::GeneratedInterface,
     );
     written_type_region_diags(db, region)
+}
+
+pub(crate) fn written_generated_interface_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: ImplTrait<'db>,
+) -> PackageEvidence<'db> {
+    written_region_evidence(db, request, WrittenRegionKind::GeneratedInterface)
+}
+
+fn written_region_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: ImplTrait<'db>,
+    kind: WrittenRegionKind,
+) -> PackageEvidence<'db> {
+    let region = WrittenTypeRegion::new(db, ItemKind::ImplTrait(request), kind);
+    let mut used = EvidenceBuilder::default();
+    for &(_, evidence) in &written_type_check_query(db, region).evidence {
+        used.union(db, evidence);
+    }
+    let mut consts = Vec::new();
+    collect_written_region_consts(
+        db,
+        written_types_query(db, region),
+        &mut FxHashSet::default(),
+        &mut consts,
+    );
+    for written in consts {
+        if let TyData::ConstTy(const_ty) = written.data(db) {
+            used.union(
+                db,
+                crate::analysis::semantic::evaluated_written_const_evidence(db, *const_ty),
+            );
+        }
+    }
+    used.finish(db)
 }
 
 fn written_type_region_diags<'db>(
@@ -2422,7 +2473,16 @@ fn collect_written_consts<'db>(
     visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
     out: &mut Vec<TyId<'db>>,
 ) {
-    for entry in written_types(db, item) {
+    collect_written_region_consts(db, written_types(db, item), visited, out);
+}
+
+fn collect_written_region_consts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    entries: &[WrittenEntry<'db>],
+    visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
+    out: &mut Vec<TyId<'db>>,
+) {
+    for entry in entries {
         let WrittenEntry::Type(written) = entry else {
             continue;
         };
@@ -2954,7 +3014,11 @@ pub(crate) fn declared_requirement_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db [(DynLazySpan<'db>, PackageEvidence<'db>)] {
-    &written_type_check_query(db, WrittenTypeRegion::new(db, item, WrittenRegionKind::Item)).evidence
+    &written_type_check_query(
+        db,
+        WrittenTypeRegion::new(db, item, WrittenRegionKind::Item),
+    )
+    .evidence
 }
 
 /// The requirement check of the types written in an item.

@@ -29,7 +29,7 @@ use hir::{
     analysis::{
         diagnostics::DiagnosticVoucher,
         semantic::{
-            CtfeError, EvalFailure, EvalOutcome, SemConstValue, SemOrigin,
+            CtfeError, EvalFailure, EvalOutcome, PackageEvidence, SemConstValue, SemOrigin,
             access::EvaluationTrust,
             diagnostics::{SemanticDiagnosticSpan, span_for_origin_from_body},
         },
@@ -1000,6 +1000,7 @@ fn member_diagnostic(
 fn check_generated_interfaces(
     db: &DriverDataBase,
     unit_files: &[url::Url],
+    requesting_roots: &[url::Url],
 ) -> Result<(), GenerationError> {
     let mut errors = Vec::new();
     let mut requests = Vec::new();
@@ -1012,9 +1013,9 @@ fn check_generated_interfaces(
         for &impl_trait in module.all_impl_traits(db) {
             if impl_trait.derive_provider(db).is_some() {
                 requests.push((url, impl_trait));
+                let (diags, evidence) = impl_trait.check_generated_interface(db);
                 errors.extend(
-                    impl_trait
-                        .diags_generated_interface(db)
+                    diags
                         .into_iter()
                         .filter(|diagnostic| diagnostic.severity() == Severity::Error)
                         .map(|diagnostic| {
@@ -1027,6 +1028,18 @@ fn check_generated_interfaces(
                             )
                         }),
                 );
+                let range = impl_trait
+                    .span()
+                    .resolve(db)
+                    .map_or_else(|| parser::TextRange::empty(0.into()), |span| span.range);
+                errors.extend(provider_evidence_error(
+                    db,
+                    impl_trait,
+                    evidence,
+                    requesting_roots,
+                    url,
+                    range,
+                ));
             }
         }
     }
@@ -1224,6 +1237,17 @@ fn prepare_unit_in_stages(
                 url: request.url,
                 range: request.range,
             };
+            if let Some(failure) = provider_evidence_error(
+                db,
+                request.header,
+                request.provider.admission_evidence,
+                requesting_roots,
+                &key.url,
+                key.range,
+            ) {
+                evaluation_errors.push(failure);
+                continue;
+            }
             let selected = SelectedProviderRecord::new(&request.provider);
             let result = evaluate_provider_instance(
                 db,
@@ -1279,7 +1303,7 @@ fn prepare_unit_in_stages(
     // Check Stage-1 interface lowering and ordinary header/coherence rules in
     // `Stage::ClosedInterface` before evaluating any Stage-2 body provider.
     check_stage_lowering(db, unit_files, Stage::ClosedInterface)?;
-    check_generated_interfaces(db, unit_files)?;
+    check_generated_interfaces(db, unit_files, requesting_roots)?;
     progress.headers_checked = true;
     check_member_conformance(db, unit_files, Stage::ClosedInterface)?;
     progress.closed_interfaces = stage1_plans;
@@ -1555,6 +1579,50 @@ struct ProviderEvalRequest<'db> {
     range: parser::TextRange,
 }
 
+fn provider_evidence_error<'db>(
+    db: &'db DriverDataBase,
+    header: ImplTrait<'db>,
+    evidence: PackageEvidence<'db>,
+    requesting_roots: &[url::Url],
+    url: &url::Url,
+    range: parser::TextRange,
+) -> Option<GenerationError> {
+    if evidence.is_empty() {
+        return None;
+    }
+    let roots = requesting_roots
+        .iter()
+        .map(|root| {
+            db.workspace()
+                .containing_ingot(db, root.clone())
+                .expect("a requesting package is in the database")
+        })
+        .collect::<Vec<_>>();
+    let trust = EvaluationTrust::for_roots(db, header.top_mod(db), &roots);
+    let requesting = SemanticDiagnosticSpan::Item(ItemKind::ImplTrait(header));
+    let denials = trust.judge_evidence(db, evidence, requesting, &mut Default::default());
+    GenerationError::combine(denials.into_iter().map(|denial| {
+        let mut diagnostic = denial.to_complete(db);
+        let application = denial
+            .root
+            .config(db)
+            .as_ref()
+            .and_then(|config| config.metadata.name.clone())
+            .map_or_else(|| denial.root.base(db).to_string(), |name| name.to_string());
+        diagnostic.message = format!(
+            "{} (derive requested by application `{application}`)",
+            diagnostic.message
+        );
+        let mut failure = GenerationError::simple(
+            url.clone(),
+            range,
+            db.format_ordered_diagnostics(std::slice::from_ref(&diagnostic)),
+        );
+        failure.details.authored = Some(diagnostic);
+        failure
+    }))
+}
+
 fn evaluate_provider_instance<'db>(
     db: &'db DriverDataBase,
     request: ProviderEvalRequest<'db>,
@@ -1761,40 +1829,15 @@ fn evaluate_provider_instance<'db>(
         }
     };
 
-    if !evaluated.evidence.is_empty() {
-        let roots = requesting_roots
-            .iter()
-            .map(|root| {
-                db.workspace()
-                    .containing_ingot(db, root.clone())
-                    .expect("a requesting package is in the database")
-            })
-            .collect::<Vec<_>>();
-        let trust = EvaluationTrust::for_roots(db, header.top_mod(db), &roots);
-        let requesting = SemanticDiagnosticSpan::Item(ItemKind::ImplTrait(header));
-        let denials =
-            trust.judge_evidence(db, evaluated.evidence, requesting, &mut Default::default());
-        if let Some(failure) = GenerationError::combine(denials.into_iter().map(|denial| {
-            let mut diagnostic = denial.to_complete(db);
-            let application = denial
-                .root
-                .config(db)
-                .as_ref()
-                .and_then(|config| config.metadata.name.clone())
-                .map_or_else(|| denial.root.base(db).to_string(), |name| name.to_string());
-            diagnostic.message = format!(
-                "{} (derive requested by application `{application}`)",
-                diagnostic.message
-            );
-            let mut failure = error(
-                range,
-                db.format_ordered_diagnostics(std::slice::from_ref(&diagnostic)),
-            );
-            failure.details.authored = Some(diagnostic);
-            failure
-        })) {
-            return Err(failure);
-        }
+    if let Some(failure) = provider_evidence_error(
+        db,
+        header,
+        evaluated.evidence,
+        requesting_roots,
+        &url,
+        range,
+    ) {
+        return Err(failure);
     }
 
     let SemConstValue::ItemCode { code, .. } = value.value(db) else {

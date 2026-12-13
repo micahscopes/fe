@@ -1439,10 +1439,13 @@ impl<'db> ImplTrait<'db> {
     }
 
     /// Check slot claims and the written requirements of the quoted equations.
-    pub fn diags_generated_interface(
+    pub fn check_generated_interface(
         self,
         db: &'db dyn HirAnalysisDb,
-    ) -> Vec<ty::diagnostics::FuncBodyDiag<'db>> {
+    ) -> (
+        Vec<ty::diagnostics::FuncBodyDiag<'db>>,
+        crate::analysis::semantic::PackageEvidence<'db>,
+    ) {
         let mut claims = Vec::new();
         if let Some(trait_) = self.trait_def(db) {
             claims.extend(self.diags_duplicate_interface_members(db, Some(trait_)));
@@ -1454,13 +1457,17 @@ impl<'db> ImplTrait<'db> {
                     })
             }));
         }
-        claims
+        let diags = claims
             .into_iter()
             .map(Into::into)
             .chain(ty::ty_check::written_generated_interface_type_check(
                 db, self,
             ))
-            .collect()
+            .collect();
+        (
+            diags,
+            ty::ty_check::written_generated_interface_evidence(db, self),
+        )
     }
 
     /// Check quoted RHS occurrences that will disappear when the candidate is discarded.
