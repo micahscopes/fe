@@ -923,38 +923,15 @@ impl super::Parse for ImplScope {
         parse_generic_params_opt(parser)?;
 
         let is_impl_trait = parser.dry_run(|parser| {
-            if parser.parse(TraitRefScope::default()).is_err() {
-                return false;
-            }
-            if parser.current_kind() == Some(SyntaxKind::ForKw) {
-                return true;
-            }
-            if parser.recovery_mode == super::RecoveryMode::NoRecover {
-                return false;
-            }
-            parser.set_newline_as_trivia(false);
-            while let Some(kind) = parser.current_kind() {
-                if kind == SyntaxKind::Newline
-                    || kind == SyntaxKind::WhereKw
-                    || parser.is_ident("with")
-                {
-                    return false;
-                }
-                if kind == SyntaxKind::ForKw {
-                    return true;
-                }
-                if parser
-                    .parents
-                    .iter()
-                    .any(|scope| scope.is_recovery_match(kind))
-                {
-                    return false;
-                }
-                parser.bump();
-            }
-            false
+            // A provider clause starts after the implementation's receiver.
+            parser.parse(TraitRefScope::default()).is_ok()
+                && !(parser.is_ident("with")
+                    && parser.peek_n_non_trivia(2).as_slice()
+                        == [SyntaxKind::Ident, SyntaxKind::LParen])
+                && parser
+                    .find(SyntaxKind::ForKw, ExpectedKind::Unspecified)
+                    .is_ok_and(|found| found)
         });
-        parser.set_newline_as_trivia(true);
 
         if is_impl_trait {
             parser.set_scope_kind(SyntaxKind::ImplTrait);

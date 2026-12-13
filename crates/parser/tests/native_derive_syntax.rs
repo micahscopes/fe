@@ -179,6 +179,51 @@ fn an_inherent_impl_cannot_name_a_derive_provider() {
 }
 
 #[test]
+fn with_remains_an_identifier_in_ordinary_impl_headers() {
+    let source = "impl with {}\nimpl with for Pair {}\nimpl Score for with {}\n";
+    for mode in [RecoveryMode::Recover, RecoveryMode::NoRecover] {
+        let (green, errors) = fe_parser::parse_source_file(source, mode);
+        assert!(errors.is_empty(), "{errors:?}");
+        let root = ast::Root::cast(SyntaxNode::new_root(green)).unwrap();
+        let items = root.items().unwrap().into_iter().collect::<Vec<_>>();
+        assert_eq!(items.len(), 3);
+        assert!(matches!(items[0].kind(), Some(ast::ItemKind::Impl(_))));
+        for item in &items[1..] {
+            let Some(ast::ItemKind::ImplTrait(header)) = item.kind() else {
+                panic!("expected a trait implementation: {item:?}");
+            };
+            assert!(header.derive_provider().is_none());
+        }
+    }
+}
+
+#[test]
+fn impl_header_recovery_keeps_provider_and_ordinary_headers_distinct() {
+    for (invalid, trait_impl) in [
+        ("impl Score with (Provider) for Pair {}", false),
+        ("impl Score extra for Pair {}", true),
+        ("impl Score with for Pair {}", true),
+    ] {
+        let source = format!("{invalid}\nimpl Score for Pair with (Provider)\n");
+        let (green, errors) = fe_parser::parse_source_file(&source, RecoveryMode::Recover);
+        assert!(!errors.is_empty(), "{source}");
+        let root = ast::Root::cast(SyntaxNode::new_root(green)).unwrap();
+        let items = root.items().unwrap().into_iter().collect::<Vec<_>>();
+        assert_eq!(items.len(), 2, "{source}\n{:#?}", root.syntax());
+        assert_eq!(
+            matches!(items[0].kind(), Some(ast::ItemKind::ImplTrait(_))),
+            trait_impl,
+            "{source}\n{:#?}",
+            root.syntax()
+        );
+        let Some(ast::ItemKind::ImplTrait(header)) = items[1].kind() else {
+            panic!("following derive header was lost: {source}");
+        };
+        assert!(header.derive_provider().is_some(), "{source}");
+    }
+}
+
+#[test]
 fn constraint_kind_and_trait_bound_parse_distinctly() {
     let source = "
 trait Constraint {}
