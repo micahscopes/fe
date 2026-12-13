@@ -26,6 +26,16 @@ pub mod name_resolution;
 pub mod ty;
 
 pub(crate) fn initialize_pre_contract_analysis_pass() -> AnalysisPassManager {
+    pre_contract_passes(
+        BodyAnalysisPass::default(),
+        ImplTraitAnalysisPass::default(),
+    )
+}
+
+fn pre_contract_passes(
+    body_pass: BodyAnalysisPass,
+    impl_trait_pass: ImplTraitAnalysisPass,
+) -> AnalysisPassManager {
     let mut pass_manager = AnalysisPassManager::new();
     pass_manager.add_module_pass("Parsing", Box::new(ParsingPass {}));
     pass_manager.add_module_pass("AttrMisuse", Box::new(AttrMisusePass {}));
@@ -40,15 +50,29 @@ pub(crate) fn initialize_pre_contract_analysis_pass() -> AnalysisPassManager {
     pass_manager.add_module_pass("TypeAlias", Box::new(TypeAliasAnalysisPass {}));
     pass_manager.add_module_pass("Trait", Box::new(TraitAnalysisPass {}));
     pass_manager.add_module_pass("Impl", Box::new(ImplAnalysisPass {}));
-    pass_manager.add_module_pass("ImplTrait", Box::new(ImplTraitAnalysisPass {}));
+    pass_manager.add_module_pass("ImplTrait", Box::new(impl_trait_pass));
     pass_manager.add_module_pass("Func", Box::new(FuncAnalysisPass {}));
     pass_manager.add_module_pass("WrittenTypeBounds", Box::new(WrittenTypeBoundsPass {}));
-    pass_manager.add_module_pass("Body", Box::new(BodyAnalysisPass {}));
+    pass_manager.add_module_pass("Body", Box::new(body_pass));
     pass_manager
 }
 
 pub fn initialize_analysis_pass() -> AnalysisPassManager {
     let mut pass_manager = initialize_pre_contract_analysis_pass();
+    pass_manager.add_module_pass("Contract", Box::new(ContractAnalysisPass {}));
+    pass_manager
+}
+
+/// Ordinary HIR checks with earlier operation results owned by the caller.
+pub fn initialize_analysis_pass_with_checked_operations(
+    checked_operations: rustc_hash::FxHashSet<ty::ty_check::AuthoredOperation>,
+) -> AnalysisPassManager {
+    let mut pass_manager = pre_contract_passes(
+        BodyAnalysisPass {
+            checked_operations: checked_operations.clone(),
+        },
+        ImplTraitAnalysisPass { checked_operations },
+    );
     pass_manager.add_module_pass("Contract", Box::new(ContractAnalysisPass {}));
     pass_manager
 }

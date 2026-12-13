@@ -1003,6 +1003,7 @@ pub(crate) enum TraitRefLowerError<'db> {
     },
     Cycle,
     UnsafeLocalBoundBlanketImpl,
+    ExternalTraitForExternalType,
     /// Error is expected to be reported elsewhere.
     Ignored,
 }

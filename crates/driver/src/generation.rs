@@ -32,7 +32,7 @@ use hir::{
         semantic::{CtfeError, EvalFailure, EvalOutcome, SemConstValue, SemOrigin},
         ty::{
             corelib::resolve_lib_type_path,
-            ty_check::{BodyOwner, check_func_body},
+            ty_check::{AuthoredOperation, BodyOwner, check_func_body},
             ty_def::TyId,
         },
     },
@@ -48,6 +48,16 @@ pub struct GenerationError {
     pub range: parser::TextRange,
     pub cause: String,
     pub related: Vec<(url::Url, parser::TextRange, String)>,
+    details: Box<GenerationErrorDetails>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct GenerationErrorDetails {
+    independent: Vec<GenerationError>,
+    operation: Option<AuthoredOperation>,
+    operation_diagnostics: Vec<CompleteDiagnostic>,
+    authored: Option<CompleteDiagnostic>,
+    dependency_blocked: bool,
 }
 
 impl std::fmt::Display for GenerationError {
@@ -93,16 +103,94 @@ impl GenerationError {
             range,
             cause,
             related: Vec::new(),
+            details: Box::default(),
         }
+    }
+
+    fn combine(errors: impl IntoIterator<Item = Self>) -> Option<Self> {
+        let mut errors = errors.into_iter();
+        let mut first = errors.next()?;
+        for mut error in errors {
+            let other_errors = std::mem::take(&mut error.details.independent);
+            first.details.independent.push(error);
+            first.details.independent.extend(other_errors);
+        }
+        Some(first)
+    }
+
+    pub fn individual_errors(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self)
+            .chain(&self.details.independent)
+            .filter(|error| !error.details.dependency_blocked)
+    }
+
+    pub fn authored_diagnostic(&self) -> Option<&CompleteDiagnostic> {
+        self.details.authored.as_ref()
+    }
+
+    fn with_checked_body<'db>(
+        self,
+        db: &'db DriverDataBase,
+        owner: BodyOwner<'db>,
+        diagnostics: Vec<CompleteDiagnostic>,
+    ) -> Self {
+        self.with_operation(
+            owner.authored_identity(db).map(AuthoredOperation::Body),
+            diagnostics,
+        )
+    }
+
+    fn with_operation(
+        mut self,
+        operation: Option<AuthoredOperation>,
+        diagnostics: Vec<CompleteDiagnostic>,
+    ) -> Self {
+        if operation.is_some() {
+            self.details.operation = operation;
+            self.details.operation_diagnostics = diagnostics;
+        }
+        self
+    }
+
+    pub fn operation_diagnostics(&self) -> &[CompleteDiagnostic] {
+        &self.details.operation_diagnostics
+    }
+
+    pub fn authored_operation(&self) -> Option<&AuthoredOperation> {
+        self.details.operation.as_ref()
     }
 
     /// Format the error with its `file:line:column` position in `db`.
     pub fn located(&self, db: &DriverDataBase) -> String {
-        format!(
-            "{}: {}",
-            format_location(db, &self.file, self.range),
-            self.cause
-        )
+        self.located_with_operations(db, &mut std::collections::HashSet::new())
+    }
+
+    pub fn located_with_operations(
+        &self,
+        db: &DriverDataBase,
+        reported: &mut std::collections::HashSet<AuthoredOperation>,
+    ) -> String {
+        let mut located = String::new();
+        for error in self.individual_errors().filter(|error| {
+            error
+                .authored_operation()
+                .is_none_or(|operation| reported.insert(operation.clone()))
+        }) {
+            if error.authored_diagnostic().is_some() {
+                if !located.is_empty() {
+                    located.push('\n');
+                }
+                located.push_str(&error.cause);
+            } else {
+                if !located.is_empty() {
+                    located.push_str("\nError: ");
+                }
+                located.push_str(&format_location(db, &error.file, error.range));
+                located.push_str(": ");
+                located.push_str(&error.cause);
+            }
+        }
+        located
     }
 }
 
@@ -250,11 +338,20 @@ fn diagnostic_error(
     fallback
 }
 
-fn body_errors(db: &DriverDataBase, function: hir::hir_def::Func<'_>) -> Vec<CompleteDiagnostic> {
+fn body_diagnostics(
+    db: &DriverDataBase,
+    function: hir::hir_def::Func<'_>,
+) -> Vec<CompleteDiagnostic> {
     check_func_body(db, function)
         .0
         .iter()
         .map(|diagnostic| diagnostic.to_complete(db))
+        .collect()
+}
+
+fn body_errors(db: &DriverDataBase, function: hir::hir_def::Func<'_>) -> Vec<CompleteDiagnostic> {
+    body_diagnostics(db, function)
+        .into_iter()
         .filter(|diagnostic| diagnostic.severity == Severity::Error)
         .collect()
 }
@@ -333,8 +430,11 @@ fn evaluation_error<'db>(
         error = source;
     }
     if let BodyOwner::Func(function, _) = owner {
-        let complete = body_errors(db, function);
-        if !complete.is_empty() {
+        let complete = body_diagnostics(db, function);
+        if complete
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Severity::Error)
+        {
             let generated = body_about_generated(db, function);
             let error = diagnostic_error(
                 db,
@@ -343,7 +443,8 @@ fn evaluation_error<'db>(
                     cause: format!("authored const helper diagnostics{}", view_brief(generated)),
                     ..fallback
                 },
-            );
+            )
+            .with_checked_body(db, owner, complete);
             return if generated {
                 with_view_note(error)
             } else {
@@ -465,11 +566,12 @@ fn evaluation_error<'db>(
 struct FileRequests {
     url: url::Url,
     explicit_requests: Vec<(ast::ImplTrait, parser::TextRange, parser::TextRange)>,
+    errors: Vec<GenerationError>,
 }
 
 impl FileRequests {
     fn is_empty(&self) -> bool {
-        self.explicit_requests.is_empty()
+        self.explicit_requests.is_empty() && self.errors.is_empty()
     }
 }
 
@@ -507,6 +609,8 @@ pub fn prepare_file(db: &mut DriverDataBase, file: File) -> Result<bool, Generat
 }
 
 struct IngotPlan {
+    root: url::Url,
+    dependencies: Vec<usize>,
     files: Vec<url::Url>,
 }
 
@@ -530,9 +634,11 @@ fn plan_ingots(db: &DriverDataBase, roots: &[url::Url]) -> Vec<IngotPlan> {
         if !in_progress.insert(base.clone()) {
             return None;
         }
-        for (_, dependency) in ingot.resolved_external_ingots(db).iter() {
-            visit(db, *dependency, index, in_progress, plans);
-        }
+        let dependencies = ingot
+            .resolved_external_ingots(db)
+            .iter()
+            .filter_map(|(_, dependency)| visit(db, *dependency, index, in_progress, plans))
+            .collect();
         let files = ingot
             .files(db)
             .iter()
@@ -541,7 +647,11 @@ fn plan_ingots(db: &DriverDataBase, roots: &[url::Url]) -> Vec<IngotPlan> {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        plans.push(IngotPlan { files });
+        plans.push(IngotPlan {
+            root: base.clone(),
+            dependencies,
+            files,
+        });
         let done = plans.len() - 1;
         index.insert(base, done);
         Some(done)
@@ -570,13 +680,47 @@ pub fn prepare_ingots(
     db: &mut DriverDataBase,
     roots: &[url::Url],
 ) -> Result<bool, GenerationError> {
-    if roots.is_empty() {
-        return Ok(false);
-    }
-    let plans = plan_ingots(db, roots);
     let mut any_prepared = false;
-    for (idx, plan) in plans.iter().enumerate() {
-        db.generation_inputs().clear_files(db, &plan.files);
+    let mut errors = Vec::new();
+    for (_, result) in prepare_ingots_by_package(db, roots) {
+        match result {
+            Ok(prepared) => any_prepared |= prepared,
+            Err(error) => errors.push(error),
+        }
+    }
+    GenerationError::combine(errors).map_or(Ok(any_prepared), Err)
+}
+
+/// Prepare each package at most once and return the outcomes in dependency
+/// order. Independent packages can succeed after a different package fails.
+pub fn prepare_ingots_by_package(
+    db: &mut DriverDataBase,
+    roots: &[url::Url],
+) -> Vec<(url::Url, Result<bool, GenerationError>)> {
+    let plans = plan_ingots(db, roots);
+    let files = plans
+        .iter()
+        .flat_map(|plan| plan.files.iter().cloned())
+        .collect::<Vec<_>>();
+    db.generation_inputs().clear_files(db, &files);
+
+    let mut results: Vec<(url::Url, Result<bool, GenerationError>)> = Vec::new();
+    for plan in plans {
+        if plan
+            .dependencies
+            .iter()
+            .any(|&index| results[index].1.is_err())
+        {
+            let mut blocked = GenerationError::simple(
+                plan.root.clone(),
+                parser::TextRange::empty(0.into()),
+                "a dependency could not be prepared".into(),
+            );
+            blocked.details.dependency_blocked = true;
+            recover_authored_diagnostics(db, &plan.files, UnitProgress::default(), &mut blocked);
+            results.push((plan.root, Err(blocked)));
+            continue;
+        }
         let mut syntaxes = Vec::new();
         for url in &plan.files {
             let file = db
@@ -587,22 +731,14 @@ pub fn prepare_ingots(
                 syntaxes.push((url.clone(), root));
             }
         }
-        if syntaxes.is_empty() {
-            continue;
-        }
-        match prepare_unit(db, &plan.files, &syntaxes) {
-            Ok(prepared) => {
-                any_prepared |= prepared;
-            }
-            Err(error) => {
-                for failed in &plans[idx..] {
-                    db.generation_inputs().clear_files(db, &failed.files);
-                }
-                return Err(error);
-            }
-        }
+        let outcome = if syntaxes.is_empty() {
+            Ok(false)
+        } else {
+            prepare_unit(db, &plan.files, &syntaxes)
+        };
+        results.push((plan.root, outcome));
     }
-    Ok(any_prepared)
+    results
 }
 
 /// Prepare every authored derive request of `roots` and their dependencies in
@@ -643,17 +779,13 @@ fn analyze_type_definitions_first<'db>(
     let _ = hir::semantic::ingot_growing_cycles(db, module.ingot(db));
 }
 
-fn file_requests(
-    db: &DriverDataBase,
-    file: File,
-    stage: Stage,
-    root: &ast::Root,
-) -> Result<FileRequests, GenerationError> {
+fn file_requests(db: &DriverDataBase, file: File, stage: Stage, root: &ast::Root) -> FileRequests {
     let url = file.url(db).expect("indexed generation input");
     let error = |range, cause| GenerationError::simple(url.clone(), range, cause);
     let module = db.top_mod_in(file, stage);
     analyze_type_definitions_first(db, module);
     let mut explicit_requests = Vec::new();
+    let mut errors = Vec::new();
     for request_ast in root.syntax().descendants().filter_map(ast::ImplTrait::cast) {
         let Some(path) = request_ast.derive_provider() else {
             continue;
@@ -674,98 +806,48 @@ fn file_requests(
             .ancestors()
             .any(|node| ast::BlockExpr::cast(node).is_some())
         {
-            return Err(error(
+            errors.push(error(
                 range,
                 "a derive header inside a function body is not supported; declare the header in a module".into(),
             ));
+            continue;
         }
-        let request = hir::core::meta::authored_derive_request(db, module, &request_ast)
-            .ok_or_else(|| {
-                error(
-                    range,
-                    "cannot recover authored derive header identity".into(),
-                )
-            })?;
-        header_provider_ty(
-            db,
-            request.scope(),
-            request.derive_provider(db),
-            path.syntax().text_range(),
-            &error,
-        )?;
         explicit_requests.push((request_ast, range, path.syntax().text_range()));
     }
-    Ok(FileRequests {
+    FileRequests {
         url,
         explicit_requests,
-    })
-}
-
-fn header_provider_ty<'db>(
-    db: &'db DriverDataBase,
-    scope: hir::hir_def::scope_graph::ScopeId<'db>,
-    provider_path: Option<hir::hir_def::PathId<'db>>,
-    path_range: parser::TextRange,
-    error: &impl Fn(parser::TextRange, String) -> GenerationError,
-) -> Result<TyId<'db>, GenerationError> {
-    let provider_path =
-        provider_path.ok_or_else(|| error(path_range, "invalid derive provider path".into()))?;
-    let resolved = hir::analysis::name_resolution::resolve_path(
-        db,
-        provider_path,
-        scope,
-        hir::analysis::ty::trait_resolution::PredicateListId::empty_list(db),
-        true,
-    )
-    .map_err(|_| error(path_range, "cannot resolve the derive provider type".into()))?;
-    if let hir::analysis::name_resolution::PathRes::TyAlias(alias, ..) = &resolved
-        && !hir::analysis::name_resolution::is_scope_visible_from(db, alias.alias.scope(), scope)
-    {
-        return Err(error(
-            path_range,
-            "the derive provider alias is not visible".into(),
-        ));
+        errors,
     }
-    let (hir::analysis::name_resolution::PathRes::Ty(provider_ty)
-    | hir::analysis::name_resolution::PathRes::TyAlias(_, provider_ty, _)) = resolved
-    else {
-        return Err(error(
-            path_range,
-            "the derive provider must name a type implementing Derive<P>".into(),
-        ));
-    };
-    if let Some(provider_scope) = provider_ty.as_scope(db)
-        && !hir::analysis::name_resolution::is_scope_visible_from(db, provider_scope, scope)
-    {
-        return Err(error(
-            path_range,
-            "the derive provider type is not visible".into(),
-        ));
-    }
-    Ok(provider_ty)
 }
 
 fn check_stage_lowering(
     db: &DriverDataBase,
-    url: &url::Url,
+    unit_files: &[url::Url],
     stage: Stage,
 ) -> Result<(), GenerationError> {
-    let file = db
-        .workspace()
-        .get(db, url)
-        .expect("database keeps every authored file");
-    let module = db.top_mod_in(file, stage);
-    let _ = module.scope_graph(db);
-    let errors = hir::lower::generation_lowering_errors(db, module);
-    if let Some(first) = errors.first() {
-        return Err(GenerationError::simple(
-            first.file.url(db).unwrap_or_else(|| url.clone()),
-            first.primary_range,
-            first.message.clone(),
-        ));
+    let mut errors = Vec::new();
+    for url in unit_files {
+        let file = db
+            .workspace()
+            .get(db, url)
+            .expect("database keeps every authored file");
+        let module = db.top_mod_in(file, stage);
+        let _ = module.scope_graph(db);
+        errors.extend(
+            hir::lower::generation_lowering_errors(db, module)
+                .iter()
+                .map(|fault| {
+                    GenerationError::simple(
+                        fault.file.url(db).unwrap_or_else(|| url.clone()),
+                        fault.primary_range,
+                        fault.message.clone(),
+                    )
+                }),
+        );
+        analyze_type_definitions_first(db, module);
     }
-    analyze_type_definitions_first(db, module);
-    Ok(())
+    GenerationError::combine(errors).map_or(Ok(()), Err)
 }
 
 struct AdmittedRequest<'db> {
@@ -781,7 +863,9 @@ fn admit_authored_requests<'db>(
     authored: &[FileRequests],
 ) -> Result<Vec<AdmittedRequest<'db>>, GenerationError> {
     let mut admitted = Vec::new();
+    let mut failures = Vec::new();
     for found in authored {
+        failures.extend(found.errors.iter().cloned());
         let error = |range, cause| GenerationError::simple(found.url.clone(), range, cause);
         let authored_file = db
             .workspace()
@@ -789,30 +873,53 @@ fn admit_authored_requests<'db>(
             .expect("database keeps every authored file");
         let authored_module = db.top_mod_in(authored_file, stage);
         for (request_ast, range, path_range) in &found.explicit_requests {
-            let request =
+            let Some(request) =
                 hir::core::meta::authored_derive_request(db, authored_module, request_ast)
-                    .ok_or_else(|| {
-                        error(
-                            *range,
-                            "cannot recover authored derive header identity".into(),
-                        )
-                    })?;
-            let provider_ty = header_provider_ty(
-                db,
-                request.scope(),
-                request.derive_provider(db),
-                *path_range,
-                &error,
-            )?;
-            let provider = hir::core::meta::native_derive_provider(db, request, provider_ty)
-                .map_err(|cause| {
+            else {
+                failures.push(error(
+                    *range,
+                    "cannot recover authored derive header identity".into(),
+                ));
+                continue;
+            };
+            let provider_ty =
+                hir::core::meta::native_derive_provider_type(db, request).map_err(|cause| {
                     provider_error(
                         db,
                         cause,
-                        "derive target admission failed",
-                        error(*range, String::new()),
+                        "derive provider path admission failed",
+                        error(*path_range, String::new()),
                     )
-                })?;
+                });
+            let target = hir::core::meta::native_derive_target(db, request).map_err(|cause| {
+                provider_error(
+                    db,
+                    cause,
+                    "derive target admission failed",
+                    error(*range, String::new()),
+                )
+            });
+            let (provider_ty, target) = match (provider_ty, target) {
+                (Ok(provider_ty), Ok(target)) => (provider_ty, target),
+                (provider, target) => {
+                    failures.extend(provider.err());
+                    failures.extend(target.err());
+                    continue;
+                }
+            };
+            let provider =
+                match hir::core::meta::native_derive_provider(db, request, target, provider_ty) {
+                    Ok(provider) => provider,
+                    Err(cause) => {
+                        failures.push(provider_error(
+                            db,
+                            cause,
+                            "derive target admission failed",
+                            error(*range, String::new()),
+                        ));
+                        continue;
+                    }
+                };
             admitted.push(AdmittedRequest {
                 url: found.url.clone(),
                 file: authored_file,
@@ -821,7 +928,10 @@ fn admit_authored_requests<'db>(
             });
         }
     }
-    Ok(admitted)
+    match GenerationError::combine(failures) {
+        Some(error) => Err(error),
+        None => Ok(admitted),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -877,12 +987,6 @@ fn check_closed_interface_coherence(
     db: &DriverDataBase,
     unit_files: &[url::Url],
 ) -> Result<(), GenerationError> {
-    use hir::analysis::ty::diagnostics::{TraitLowerDiag, TyDiagCollection};
-
-    for url in unit_files {
-        check_stage_lowering(db, url, Stage::ClosedInterface)?;
-    }
-
     let mut errors = Vec::new();
     for url in unit_files {
         let file = db
@@ -892,51 +996,102 @@ fn check_closed_interface_coherence(
         let module = db.top_mod_in(file, Stage::ClosedInterface);
         for &impl_trait in module.all_impl_traits(db) {
             let (_, diags) = impl_trait.header_and_interface_diags(db);
-            let is_derive_header = impl_trait.derive_provider(db).is_some();
-            for diag in diags {
-                let is_coherence_error = matches!(
-                    &diag,
-                    TyDiagCollection::TraitLower(
-                        TraitLowerDiag::ConflictTraitImpl { .. }
-                            | TraitLowerDiag::ExternalTraitForExternalType(_)
-                            | TraitLowerDiag::UnsafeLocalBoundBlanketImpl(_)
-                            | TraitLowerDiag::CyclicTraitRef(_)
-                            | TraitLowerDiag::CyclicSuperTraits(_)
-                    )
-                );
-                if is_derive_header || is_coherence_error {
-                    let complete = diag.to_complete(db);
-                    if complete.severity == Severity::Error {
-                        errors.push((url.clone(), complete));
-                    }
-                }
-            }
+            errors.extend(
+                diags
+                    .into_iter()
+                    .map(|diagnostic| diagnostic.to_complete(db))
+                    .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                    .map(|diagnostic| {
+                        let range = diagnostic
+                            .first_span()
+                            .map_or_else(|| parser::TextRange::empty(0.into()), |span| span.range);
+                        diagnostic_error(
+                            db,
+                            &[diagnostic],
+                            GenerationError::simple(
+                                url.clone(),
+                                range,
+                                "closed interface check failed before body generation".into(),
+                            ),
+                        )
+                    }),
+            );
         }
     }
 
-    if let Some((fallback_url, first)) = errors.first() {
-        let fallback_url = fallback_url.clone();
-        let fallback_range = first
-            .first_span()
-            .map_or_else(|| parser::TextRange::empty(0.into()), |span| span.range);
-        let all: Vec<CompleteDiagnostic> = errors.into_iter().map(|(_, diag)| diag).collect();
-        return Err(diagnostic_error(
-            db,
-            &all,
-            GenerationError::simple(
-                fallback_url,
-                fallback_range,
-                "closed interface check failed before body generation".into(),
-            ),
-        ));
+    match GenerationError::combine(errors) {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn prepare_unit(
     db: &mut DriverDataBase,
     unit_files: &[url::Url],
     syntaxes: &[(url::Url, ast::Root)],
+) -> Result<bool, GenerationError> {
+    let mut progress = UnitProgress::default();
+    match prepare_unit_in_stages(db, unit_files, syntaxes, &mut progress) {
+        Ok(prepared) => Ok(prepared),
+        Err(mut error) => {
+            recover_authored_diagnostics(db, unit_files, progress, &mut error);
+            Err(error)
+        }
+    }
+}
+
+#[derive(Default)]
+struct UnitProgress {
+    headers_checked: bool,
+    closed_interfaces: Vec<FrozenGenerationRequest>,
+}
+
+fn recover_authored_diagnostics(
+    db: &mut DriverDataBase,
+    unit_files: &[url::Url],
+    progress: UnitProgress,
+    error: &mut GenerationError,
+) {
+    let stage = Stage::Diagnostics {
+        headers_checked: progress.headers_checked,
+    };
+    db.generation_inputs()
+        .replace_files(db, unit_files, &progress.closed_interfaces);
+    let checked_operations = error
+        .individual_errors()
+        .filter_map(GenerationError::authored_operation)
+        .cloned()
+        .collect();
+    let mut passes =
+        hir::analysis::initialize_analysis_pass_with_checked_operations(checked_operations);
+    for url in unit_files {
+        let file = db
+            .workspace()
+            .get(db, url)
+            .expect("database keeps every authored file");
+        let module = db.top_mod_in(file, stage);
+        for diagnostic in passes.run_on_module(db, module) {
+            let complete = diagnostic.to_complete(db);
+            let Some(span) = complete.first_span() else {
+                continue;
+            };
+            let mut record = GenerationError::simple(
+                span.file.url(db).unwrap_or_else(|| url.clone()),
+                span.range,
+                db.format_complete_diagnostics(std::slice::from_ref(&complete)),
+            );
+            record.details.authored = Some(complete);
+            error.details.independent.push(record);
+        }
+    }
+    db.generation_inputs().clear_files(db, unit_files);
+}
+
+fn prepare_unit_in_stages(
+    db: &mut DriverDataBase,
+    unit_files: &[url::Url],
+    syntaxes: &[(url::Url, ast::Root)],
+    progress: &mut UnitProgress,
 ) -> Result<bool, GenerationError> {
     let found_requests = syntaxes
         .iter()
@@ -947,7 +1102,7 @@ fn prepare_unit(
                 .expect("database keeps every authored file");
             file_requests(db, file, Stage::InterfaceInput, root)
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Vec<_>>();
 
     if found_requests.iter().all(FileRequests::is_empty) {
         return Ok(false);
@@ -958,6 +1113,8 @@ fn prepare_unit(
         RequestKey,
         (SelectedProviderRecord, FrozenCode),
     > = std::collections::BTreeMap::new();
+    let mut recorded_bodies = std::collections::HashSet::new();
+    let mut evaluation_errors = Vec::new();
     {
         let admitted = admit_authored_requests(db, Stage::InterfaceInput, &found_requests)?;
         for request in admitted {
@@ -966,7 +1123,7 @@ fn prepare_unit(
                 range: request.range,
             };
             let selected = selected_provider_record(db, &request.provider);
-            let frozen_interface = evaluate_provider_instance(
+            let result = evaluate_provider_instance(
                 db,
                 ProviderEvalRequest {
                     file: request.file,
@@ -976,7 +1133,21 @@ fn prepare_unit(
                     header_scope: request.provider.header_scope,
                     range: request.range,
                 },
-            )?;
+            );
+            let frozen_interface = match result {
+                Ok(code) => code,
+                Err(failure) => {
+                    if failure
+                        .details
+                        .operation
+                        .as_ref()
+                        .is_none_or(|body| recorded_bodies.insert(body.clone()))
+                    {
+                        evaluation_errors.push(failure);
+                    }
+                    continue;
+                }
+            };
             if stage1_by_key
                 .insert(key.clone(), (selected, frozen_interface))
                 .is_some()
@@ -988,6 +1159,9 @@ fn prepare_unit(
                 ));
             }
         }
+    }
+    if let Some(failure) = GenerationError::combine(std::mem::take(&mut evaluation_errors)) {
+        return Err(failure);
     }
 
     let stage1_plans: Vec<FrozenGenerationRequest> = stage1_by_key
@@ -1001,7 +1175,10 @@ fn prepare_unit(
 
     // Check Stage-1 interface lowering and ordinary header/coherence rules in
     // `Stage::ClosedInterface` before evaluating any Stage-2 body provider.
+    check_stage_lowering(db, unit_files, Stage::ClosedInterface)?;
+    progress.headers_checked = true;
     check_closed_interface_coherence(db, unit_files)?;
+    progress.closed_interfaces = stage1_plans;
 
     // Stage 2: evaluate `Derive::derive` in `Stage::InterfaceInput` (authored code plus
     // sealed dependencies only, using the exact provider selected in Stage 1 and matched
@@ -1030,7 +1207,7 @@ fn prepare_unit(
                     "derive provider selection changed between interface and body stages".into(),
                 ));
             }
-            let frozen_body = evaluate_provider_instance(
+            let result = evaluate_provider_instance(
                 db,
                 ProviderEvalRequest {
                     file: request.file,
@@ -1040,7 +1217,21 @@ fn prepare_unit(
                     header_scope: request.provider.header_scope,
                     range: request.range,
                 },
-            )?;
+            );
+            let frozen_body = match result {
+                Ok(code) => code,
+                Err(failure) => {
+                    if failure
+                        .details
+                        .operation
+                        .as_ref()
+                        .is_none_or(|body| recorded_bodies.insert(body.clone()))
+                    {
+                        evaluation_errors.push(failure);
+                    }
+                    continue;
+                }
+            };
             complete_plans.push(FrozenGenerationRequest::complete(
                 key.url,
                 key.range,
@@ -1057,14 +1248,15 @@ fn prepare_unit(
         }
         complete_plans
     };
+    if let Some(failure) = GenerationError::combine(evaluation_errors) {
+        return Err(failure);
+    }
 
     db.generation_inputs()
         .replace_files(db, unit_files, &stage2_plans);
 
     // Verify Stage-2 lowering in `Stage::Prepared`.
-    for url in unit_files {
-        check_stage_lowering(db, url, Stage::Prepared)?;
-    }
+    check_stage_lowering(db, unit_files, Stage::Prepared)?;
 
     Ok(true)
 }
@@ -1080,14 +1272,27 @@ fn first_ill_typed_body<'db>(
             continue;
         }
         let owner = key.owner(db);
-        let errors = hir::analysis::ty::ty_check::check_body(db, owner)
+        let diagnostics = hir::analysis::ty::ty_check::check_body(db, owner)
             .0
             .iter()
             .map(|diagnostic| diagnostic.to_complete(db))
-            .filter(|diagnostic| diagnostic.severity == Severity::Error)
             .collect::<Vec<_>>();
-        if !errors.is_empty() {
-            return Some((owner, errors));
+        if diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Severity::Error)
+        {
+            let diagnostics = match owner {
+                BodyOwner::Func(function, _) => body_diagnostics(db, function),
+                BodyOwner::Const(constant) => {
+                    hir::analysis::ty::ty_check::check_const_body(db, constant)
+                        .0
+                        .iter()
+                        .map(|diagnostic| diagnostic.to_complete(db))
+                        .collect()
+                }
+                _ => diagnostics,
+            };
+            return Some((owner, diagnostics));
         }
         let instance = hir::analysis::semantic::SemanticInstance::new(db, key);
         if hir::analysis::semantic::exceeds_instance_limits(db, instance) {
@@ -1112,25 +1317,71 @@ fn provider_error(
             cause: message,
             ..fallback
         },
+        NativeDeriveProviderError::WrittenPath {
+            message,
+            diagnostics,
+        } => diagnostic_error(
+            db,
+            &diagnostics
+                .iter()
+                .map(|diag| diag.to_complete(db))
+                .collect::<Vec<_>>(),
+            GenerationError {
+                cause: message.into(),
+                ..fallback
+            },
+        ),
+        NativeDeriveProviderError::WrittenHeader {
+            request,
+            diagnostics,
+        } => {
+            let complete = diagnostics
+                .iter()
+                .map(|diag| diag.to_complete(db))
+                .collect::<Vec<_>>();
+            diagnostic_error(
+                db,
+                &complete,
+                GenerationError {
+                    cause: "invalid derive target".into(),
+                    ..fallback
+                },
+            )
+            .with_operation(AuthoredOperation::impl_header(db, request), complete)
+        }
         NativeDeriveProviderError::RequiresOverride {
             requires_fn,
             impl_trait,
         } => {
-            let diag = hir::analysis::ty::diagnostics::TyDiagCollection::Impl(
-                hir::analysis::ty::diagnostics::ImplDiag::DeriveRequiresNotSupported {
-                    primary: requires_fn.span().into(),
-                    header: impl_trait.span().into(),
-                },
-            )
-            .to_complete(db);
-            diagnostic_error(
-                db,
-                &[diag],
-                GenerationError {
-                    cause: "computed derive requirements (`requires`) are not accepted yet; write required bounds in the derive header `where` clause".into(),
-                    ..fallback
-                },
-            )
+            let diag = hir::core::meta::derive_requires_diagnostic(requires_fn, impl_trait)
+                .to_complete(db);
+            let owner = BodyOwner::func(db, requires_fn);
+            let summary = GenerationError {
+                cause: "computed derive requirements (`requires`) are not accepted yet; write required bounds in the derive header `where` clause".into(),
+                ..fallback
+            };
+            let mut error = diagnostic_error(db, std::slice::from_ref(&diag), summary.clone())
+                .with_operation(
+                    owner
+                        .authored_identity(db)
+                        .map(AuthoredOperation::DeriveRequires),
+                    vec![diag],
+                );
+            let body = body_diagnostics(db, requires_fn);
+            if body.iter().any(|diag| diag.severity == Severity::Error) {
+                error.details.independent.push(
+                    diagnostic_error(
+                        db,
+                        &body,
+                        GenerationError {
+                            cause: "authored provider body diagnostics".into(),
+                            ..summary
+                        },
+                    )
+                    .with_checked_body(db, owner, body),
+                );
+            }
+            error
         }
         NativeDeriveProviderError::Provider(failure) => {
             let complete = failure
@@ -1235,25 +1486,11 @@ fn evaluate_provider_instance<'db>(
     }
 
     let diagnostics = &check_func_body(db, provider).0;
-    if !body_errors(db, provider).is_empty() {
+    if diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.severity() == Severity::Error)
+    {
         let quoted = quoted_names(db, provider.scope().ingot(db));
-        for diagnostic in diagnostics {
-            if let hir::analysis::ty::diagnostics::FuncBodyDiag::Body(
-                hir::analysis::ty::diagnostics::BodyDiag::UndefinedVariable(span, name, _),
-            ) = diagnostic
-                && quoted.contains(name.data(db).as_str())
-                && let Some(span) = span.resolve(db)
-            {
-                return Err(GenerationError::simple(
-                    span.file.url(db).unwrap_or(url.clone()),
-                    span.range,
-                    format!(
-                        "authored provider references undefined variable `{}`; generated output is not authored input",
-                        name.data(db)
-                    ),
-                ));
-            }
-        }
         let generated = diagnostics
             .iter()
             .filter(|diagnostic| diagnostic.severity() == Severity::Error)
@@ -1272,7 +1509,8 @@ fn evaluate_provider_instance<'db>(
                     view_brief(generated)
                 ),
             ),
-        );
+        )
+        .with_checked_body(db, BodyOwner::Func(provider, None), complete);
         return Err(if generated {
             with_view_note(failure)
         } else {
@@ -1298,7 +1536,8 @@ fn evaluate_provider_instance<'db>(
                     name.unwrap_or_else(|| "a constant".to_string())
                 ),
             ),
-        ));
+        )
+        .with_checked_body(db, callee, errors));
     }
 
     let owner = provider_key.owner(db);

@@ -79,8 +79,8 @@ use env::{ProvidedEffect, TyCheckEnv, func_param_bindings, func_row_components};
 use expr::MemberSite;
 pub(super) use expr::TraitOps;
 use num_traits::ToPrimitive;
-pub use owner::BodyOwner;
 pub use owner::EffectParamOwner;
+pub use owner::{AuthoredOperation, AuthoredSyntax, BodyOwner};
 use std::{collections::BTreeMap, iter, sync::Arc};
 pub use stmt::{ForLoopCall, ForLoopPlan, ForLoopStep};
 
@@ -3327,13 +3327,15 @@ impl<'db> TyChecker<'db> {
             }
             GoalSatisfiability::PendingProvider(request) => {
                 if final_pass {
-                    self.push_diag(TyDiagCollection::from(
-                        TraitConstraintDiag::PendingProviderEquation {
-                            span: obligation.span.clone(),
-                            request,
-                            primary_goal: goal,
-                        },
-                    ));
+                    if !self.env.scope().top_mod(db).stage(db).is_diagnostics() {
+                        self.push_diag(TyDiagCollection::from(
+                            TraitConstraintDiag::PendingProviderEquation {
+                                span: obligation.span.clone(),
+                                request,
+                                primary_goal: goal,
+                            },
+                        ));
+                    }
                     TraitObligationOutcome::Discharged
                 } else {
                     TraitObligationOutcome::Requeue(obligation)

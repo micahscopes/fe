@@ -85,6 +85,20 @@ impl<'db> HirIngot<'db> for Ingot<'db> {
             .filter_map(|(name, url)| {
                 db.workspace()
                     .containing_ingot(db, url.clone())
+                    .map(|ingot| {
+                        if self.stage(db).is_diagnostics()
+                            && !common::stdlib::is_embedded_builtin(ingot.base(db))
+                        {
+                            ingot.with_stage(
+                                db,
+                                common::ingot::Stage::Diagnostics {
+                                    headers_checked: false,
+                                },
+                            )
+                        } else {
+                            ingot
+                        }
+                    })
                     // Skip ingots with no files (e.g. deleted during incremental
                     // workspace change). Name resolution will naturally report
                     // "unresolved import" for the missing dependency.

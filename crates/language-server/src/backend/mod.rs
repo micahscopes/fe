@@ -63,6 +63,8 @@ pub struct Backend {
     /// Latest diagnostics from each package or standalone file, by publication URL.
     pub(super) diagnostics_by_source:
         BTreeMap<Url, FxHashMap<Url, Vec<async_lsp::lsp_types::Diagnostic>>>,
+    pub(super) diagnostic_operations: FxHashSet<hir::analysis::ty::ty_check::AuthoredOperation>,
+    pub(super) operation_diagnostic_urls: FxHashSet<Url>,
 }
 
 impl Backend {
@@ -102,6 +104,8 @@ impl Backend {
             target_conflict: None,
             generation_errors: FxHashMap::default(),
             diagnostics_by_source: BTreeMap::new(),
+            diagnostic_operations: FxHashSet::default(),
+            operation_diagnostic_urls: FxHashSet::default(),
         }
     }
 
@@ -254,13 +258,9 @@ impl Backend {
             .collect()
     }
 
-    fn run_guarded_preparation<F>(
-        &mut self,
-        clear_urls: &[Url],
-        prepare: F,
-    ) -> Result<(), GenerationError>
+    fn run_guarded_preparation<T, F>(&mut self, clear_urls: &[Url], prepare: F) -> Option<T>
     where
-        F: FnOnce(&mut DriverDataBase) -> Result<(), GenerationError>,
+        F: FnOnce(&mut DriverDataBase) -> T,
     {
         match panic::catch_unwind(AssertUnwindSafe(|| {
             #[cfg(test)]
@@ -271,7 +271,7 @@ impl Backend {
             }
             prepare(&mut self.db)
         })) {
-            Ok(result) => result,
+            Ok(result) => Some(result),
             Err(panic_info) => {
                 if panic_info.is::<salsa::Cancelled>() {
                     panic::resume_unwind(panic_info);
@@ -285,7 +285,7 @@ impl Backend {
                     .or_else(|| panic_info.downcast_ref::<String>().map(String::as_str))
                     .unwrap_or("<non-string panic>");
                 tracing::error!("generation preparation panicked (skipping): {msg}");
-                Ok(())
+                None
             }
         }
     }
@@ -310,32 +310,19 @@ impl Backend {
             .iter()
             .flat_map(|root| self.package_source_urls(root))
             .collect();
-        let batch_result = self.run_guarded_preparation(&all_files, |db| {
-            driver::generation::prepare_ingots_in_place(db, roots)
+        let results = self.run_guarded_preparation(&all_files, |db| {
+            driver::generation::prepare_ingots_by_package(db, roots)
         });
-        match batch_result {
-            Ok(()) => {
-                for root in roots {
-                    self.generation_errors.remove(root);
+        for root in roots {
+            self.generation_errors.remove(root);
+        }
+        for (root, result) in results.into_iter().flatten() {
+            match result {
+                Ok(_) => {
+                    self.generation_errors.remove(&root);
                 }
-            }
-            Err(err) if roots.len() == 1 => {
-                self.generation_errors.insert(roots[0].clone(), err);
-            }
-            Err(_) => {
-                for root in roots {
-                    let files = self.package_source_urls(root);
-                    let single_result = self.run_guarded_preparation(&files, |db| {
-                        driver::generation::prepare_ingots_in_place(db, std::slice::from_ref(root))
-                    });
-                    match single_result {
-                        Ok(()) => {
-                            self.generation_errors.remove(root);
-                        }
-                        Err(err) => {
-                            self.generation_errors.insert(root.clone(), err);
-                        }
-                    }
+                Err(error) => {
+                    self.generation_errors.insert(root, error);
                 }
             }
         }
@@ -350,13 +337,13 @@ impl Backend {
             return;
         };
         let result = self.run_guarded_preparation(std::slice::from_ref(url), |db| {
-            driver::generation::prepare_file(db, file).map(|_| ())
+            driver::generation::prepare_file(db, file)
         });
         match result {
-            Ok(()) => {
+            Some(Ok(_)) | None => {
                 self.generation_errors.remove(url);
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 self.generation_errors.insert(url.clone(), err);
             }
         }

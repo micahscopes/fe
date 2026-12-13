@@ -425,12 +425,13 @@ pub(crate) fn file_interface_generation(db: &dyn InputDb, file: File) -> Option<
 /// The single point where generation plans enter module analysis for `stage`:
 /// - `InterfaceInput`: reads none (providers see authored code plus prepared dependencies).
 /// - `ClosedInterface`: reads Stage-1 interface plans only (backdated independently of bodies).
+/// - `Diagnostics`: reads only the successfully closed plans retained by the driver.
 /// - `Prepared`: reads complete interface + body plans.
 pub fn plans_for(db: &dyn InputDb, file: File, stage: Stage) -> Option<&FileGeneration> {
     match stage {
         Stage::InterfaceInput => None,
         Stage::ClosedInterface => file_interface_generation(db, file).as_ref(),
-        Stage::Prepared => file_generation(db, file).as_ref(),
+        Stage::Diagnostics { .. } | Stage::Prepared => file_generation(db, file).as_ref(),
     }
 }
 

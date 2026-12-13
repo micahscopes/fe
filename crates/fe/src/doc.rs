@@ -1,8 +1,14 @@
+use std::collections::HashSet;
+
 use camino::Utf8PathBuf;
 use common::InputDb;
 use driver::DriverDataBase;
 use fe_web::model::DocIndex;
-use hir::hir_def::HirIngot;
+use hir::{
+    analysis::{initialize_analysis_pass_with_checked_operations, ty::ty_check::AuthoredOperation},
+    hir_def::HirIngot,
+};
+use rustc_hash::FxHashSet;
 use semantic_indexing::extract::DocExtractor;
 use semantic_indexing::scip_batch;
 use semantic_indexing::tracked::{
@@ -457,18 +463,19 @@ fn extract_single_file(
     db.workspace().touch(db, file_url.clone(), Some(content));
 
     let file = db.workspace().get(db, &file_url)?;
-    if let Err(error) = driver::generation::prepare_file(db, file) {
+    let generation = driver::generation::prepare_file(db, file);
+    let top_mod = db.top_mod(file);
+    if let Err(error) = generation {
         eprintln!(
             "Warning: File generation failed, documentation may be incomplete\n{}",
             error.located(db)
         );
-    }
-    let top_mod = db.top_mod(file);
-
-    let diags = db.run_on_top_mod(top_mod);
-    if !diags.is_empty() {
-        eprintln!("Warning: File has errors, documentation may be incomplete");
-        diags.emit(db);
+    } else {
+        let diags = db.run_on_top_mod(top_mod);
+        if !diags.is_empty() {
+            eprintln!("Warning: File has errors, documentation may be incomplete");
+            diags.emit(db);
+        }
     }
 
     let extractor = DocExtractor::new(db).with_include_tests(include_tests);
@@ -537,7 +544,7 @@ fn extract_workspace(
     }
 
     let roots: Vec<_> = member_entries.iter().map(|(_, url)| url.clone()).collect();
-    prepare_doc_ingots(db, &roots);
+    let (failed, operations) = prepare_doc_ingots(db, &roots);
 
     // Extract docs from each member using the shared db
     let mut combined = DocIndex::new();
@@ -549,10 +556,15 @@ fn extract_workspace(
             continue;
         };
 
-        let diags = db.run_on_ingot(ingot);
-        if !diags.is_empty() {
-            eprintln!("  Warning: '{member_name}' has errors, documentation may be incomplete");
-            diags.emit(db);
+        if !failed.contains(ingot_url) {
+            let diags = db.run_on_ingot_with_pass_manager(
+                ingot,
+                initialize_analysis_pass_with_checked_operations(operations.clone()),
+            );
+            if !diags.is_empty() {
+                eprintln!("  Warning: '{member_name}' has errors, documentation may be incomplete");
+                diags.emit(db);
+            }
         }
 
         combined
@@ -585,14 +597,15 @@ fn extract_ingot(
         eprintln!("Warning: Ingot initialization produced diagnostics");
     }
 
-    prepare_doc_ingots(db, std::slice::from_ref(&ingot_url));
-    let ingot = db.workspace().containing_ingot(db, ingot_url)?;
+    let (failed, _) = prepare_doc_ingots(db, std::slice::from_ref(&ingot_url));
+    let ingot = db.workspace().containing_ingot(db, ingot_url.clone())?;
 
-    // Check for errors
-    let diags = db.run_on_ingot(ingot);
-    if !diags.is_empty() {
-        eprintln!("Warning: Ingot has errors, documentation may be incomplete");
-        diags.emit(db);
+    if !failed.contains(&ingot_url) {
+        let diags = db.run_on_ingot(ingot);
+        if !diags.is_empty() {
+            eprintln!("Warning: Ingot has errors, documentation may be incomplete");
+            diags.emit(db);
+        }
     }
 
     let mut index = DocIndex::new();
@@ -607,13 +620,25 @@ fn extract_ingot(
     Some(index)
 }
 
-fn prepare_doc_ingots(db: &mut DriverDataBase, roots: &[Url]) {
-    if let Err(error) = driver::generation::prepare_ingots_in_place(db, roots) {
-        eprintln!(
-            "Warning: Package generation failed, documentation may be incomplete\n{}",
-            error.located(db)
-        );
+fn prepare_doc_ingots(
+    db: &mut DriverDataBase,
+    roots: &[Url],
+) -> (HashSet<Url>, FxHashSet<AuthoredOperation>) {
+    let prepared = driver::generation::prepare_ingots_by_package(db, roots);
+    let mut operations = HashSet::new();
+    let mut failed = HashSet::new();
+    for (root, outcome) in prepared {
+        if let Err(error) = outcome {
+            failed.insert(root);
+            let message = error.located_with_operations(db, &mut operations);
+            if !message.is_empty() {
+                eprintln!(
+                    "Warning: Package generation failed, documentation may be incomplete\n{message}"
+                );
+            }
+        }
     }
+    (failed, operations.into_iter().collect())
 }
 
 /// Generate SCIP JSON for embedding in static docs (best-effort).

@@ -2330,7 +2330,14 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
     owner: crate::analysis::ty::ty_check::BodyOwner<'db>,
     err: CtfeError<'db>,
 ) -> InvalidCause<'db> {
+    let diagnostic_recovery = owner.scope().top_mod(db).stage(db).is_diagnostics();
     let (owner, root_err, origin) = root_ctfe_error(db, owner, &err);
+    if diagnostic_recovery
+        && let CtfeError::PendingProvider { request, .. } | CtfeError::DeclaredOnly { request, .. } =
+            root_err
+    {
+        return InvalidCause::UnavailableDeriveRequest(*request);
+    }
     let Some(body) = owner.body(db) else {
         return InvalidCause::Other;
     };

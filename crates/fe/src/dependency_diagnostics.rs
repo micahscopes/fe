@@ -9,7 +9,11 @@ use common::{
     stdlib::is_embedded_builtin,
 };
 use driver::{DriverDataBase, db::DiagnosticsCollection};
+use hir::analysis::{
+    initialize_analysis_pass_with_checked_operations, ty::ty_check::AuthoredOperation,
+};
 use hir::{Ingot, analysis::semantic::collect_blocked_semantic_bodies, hir_def::TopLevelMod};
+use rustc_hash::FxHashSet;
 use url::Url;
 
 use crate::workspace_ingot::ingot_has_source_files;
@@ -73,6 +77,15 @@ impl<'db> DependencyIssues<'db> {
         ingot_url: &Url,
         seen: &mut HashSet<Url>,
     ) -> Self {
+        Self::collect_with_checked_operations(db, ingot_url, seen, &FxHashSet::default())
+    }
+
+    pub(crate) fn collect_with_checked_operations(
+        db: &'db DriverDataBase,
+        ingot_url: &Url,
+        seen: &mut HashSet<Url>,
+        checked_operations: &FxHashSet<AuthoredOperation>,
+    ) -> Self {
         let Some(root) = db.workspace().containing_ingot(db, ingot_url.clone()) else {
             return Self { issues: Vec::new() };
         };
@@ -107,7 +120,10 @@ impl<'db> DependencyIssues<'db> {
             // MIR analysis of the compilation's roots: analyzing every body of every dependency, tests
             // included, takes several times the memory and time of the rest of a build. A
             // body nothing reaches is analyzed when its own ingot is checked or built.
-            let hir = db.run_on_ingot(ingot);
+            let hir = db.run_on_ingot_with_pass_manager(
+                ingot,
+                initialize_analysis_pass_with_checked_operations(checked_operations.clone()),
+            );
             // A warning in a dependency does not stop its dependents:
             // only an error does, as for the package itself.
             if hir.has_errors(db) {
@@ -222,13 +238,38 @@ impl<'db> CompilationDiagnostics<'db> {
         db: &'db DriverDataBase,
         ingot: Ingot<'db>,
         seen: &mut HashSet<Url>,
+        checked_operations: &FxHashSet<AuthoredOperation>,
     ) -> Self {
         let ingot_url = ingot.base(db);
+        let hir = db.run_on_ingot_with_pass_manager(
+            ingot,
+            initialize_analysis_pass_with_checked_operations(checked_operations.clone()),
+        );
+        if !checked_operations.is_empty()
+            && ingot.files(db).iter().any(|(_, file)| {
+                checked_operations
+                    .iter()
+                    .any(|operation| operation.file() == file)
+            })
+        {
+            return Self {
+                hir,
+                dependencies: DependencyIssues::default(),
+                mir: Vec::new(),
+            };
+        }
         Self::finish(
             db,
             ingot,
-            db.run_on_ingot(ingot),
-            || DependencyIssues::collect(db, ingot_url, seen),
+            hir,
+            || {
+                DependencyIssues::collect_with_checked_operations(
+                    db,
+                    ingot_url,
+                    seen,
+                    checked_operations,
+                )
+            },
             || db.mir_diagnostics_for_ingot(ingot),
             || ingot_modules(db, ingot),
         )

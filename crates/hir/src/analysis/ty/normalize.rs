@@ -648,6 +648,14 @@ impl<'db> TypeNormalizer<'db> {
                             self.resolve_impls,
                         ) {
                             ProjectionStep::Limit => None,
+                            ProjectionStep::PendingProvider(request)
+                                if self.scope.top_mod(db).stage(db).is_diagnostics() =>
+                            {
+                                Some(TyId::invalid(
+                                    db,
+                                    InvalidCause::UnavailableDeriveRequest(request),
+                                ))
+                            }
                             ProjectionStep::Unresolved | ProjectionStep::PendingProvider(_) => {
                                 Some(folded_ty)
                             }

@@ -2313,6 +2313,15 @@ pub fn check(p: Pair) -> u256 {
 
 #[tokio::test]
 async fn changing_one_request_replaces_only_its_provider_diagnostics() {
+    shared_provider_diagnostics(false).await;
+}
+
+#[tokio::test]
+async fn clients_share_all_errors_from_one_authored_provider_body() {
+    shared_provider_diagnostics(true).await;
+}
+
+async fn shared_provider_diagnostics(shared_body: bool) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     std::fs::write(
@@ -2339,16 +2348,30 @@ impl Derive<trait Second> for SecondProvider {
     }
 }
 "#;
+    let provider_source = if shared_body {
+        provider_source.replace(
+            "        quote { fn first(self) -> u256 { true } }",
+            "        let _first: u256 = true
+        let _second: bool = 42
+        quote { fn first(self) -> u256 { 0 } }",
+        )
+    } else {
+        provider_source.to_owned()
+    };
     let mut uris = Vec::new();
     for (name, source) in [
-        ("provider", provider_source.to_owned()),
+        ("provider", provider_source.clone()),
         (
             "first",
             "use provider::{First, FirstProvider}\npub struct Subject {}\nimpl First for Subject with (FirstProvider)\n".into(),
         ),
         (
             "second",
-            "use provider::{Second, SecondProvider}\npub struct Subject {}\nimpl Second for Subject with (SecondProvider)\n".into(),
+            if shared_body {
+                "use provider::{First, FirstProvider}\npub struct Subject {}\nimpl First for Subject with (FirstProvider)\n".into()
+            } else {
+                "use provider::{Second, SecondProvider}\npub struct Subject {}\nimpl Second for Subject with (SecondProvider)\n".into()
+            },
         ),
     ] {
         let package = root.join(name);
@@ -2372,11 +2395,11 @@ impl Derive<trait Second> for SecondProvider {
     };
     let first_line = provider_source
         .lines()
-        .position(|line| line.contains("{ true }"))
+        .position(|line| line.contains(if shared_body { "_first:" } else { "{ true }" }))
         .unwrap() as u32;
     let second_line = provider_source
         .lines()
-        .position(|line| line.contains("{ 42 }"))
+        .position(|line| line.contains(if shared_body { "_second:" } else { "{ 42 }" }))
         .unwrap() as u32;
     let provider_error_lines = |published: &PublishedDiagnostics| {
         published
@@ -2403,24 +2426,36 @@ impl Derive<trait Second> for SecondProvider {
         client.diagnostics_for_uri(provider_uri)
     );
 
+    let remaining_after_first = if shared_body {
+        vec![first_line, second_line]
+    } else {
+        vec![second_line]
+    };
     client.clear_diagnostics();
     client.did_change(first_uri, 2, "pub struct Subject {}");
     assert!(
         client
             .wait_for_diagnostics(|published| {
-                &published.uri == provider_uri && provider_error_lines(published) == [second_line]
+                &published.uri == provider_uri
+                    && provider_error_lines(published) == remaining_after_first
             })
             .await,
         "removing the first derive should leave the second error, got {:?}",
         client.diagnostics_for_uri(provider_uri)
     );
 
+    let remaining_after_second = if shared_body {
+        vec![first_line, second_line]
+    } else {
+        Vec::new()
+    };
     client.clear_diagnostics();
     client.did_change(second_uri, 2, "pub struct Subject {}");
     assert!(
         client
             .wait_for_diagnostics(|published| {
-                &published.uri == provider_uri && provider_error_lines(published).is_empty()
+                &published.uri == provider_uri
+                    && provider_error_lines(published) == remaining_after_second
             })
             .await,
         "removing the remaining derive should clear the provider URI, got {:?}",

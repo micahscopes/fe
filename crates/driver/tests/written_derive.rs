@@ -1086,6 +1086,7 @@ pub trait Tr {
 pub struct Prov {}
 impl Derive<trait Tr> for Prov {
     const fn requires(_ ty: Type) -> Code<Where> {
+        let _bad: u256 = false
         empty<Where>()
     }
     const fn derive(_ ty: Type) -> Code<Item> {
@@ -1106,6 +1107,10 @@ impl Tr for S with (Prov)
         "expected requires override message advising written where, got: {}",
         err1.cause
     );
+
+    let reported = err1.located(&db1);
+    assert_eq!(reported.matches("error[6-0043]").count(), 1, "{reported}");
+    assert_eq!(reported.matches("error[8-0000]").count(), 1, "{reported}");
 
     // Bumper 2: Stage-1 demanding to read unfinished sibling derive interface reports two spans.
     let pending_iface_source = r#"use core::derive::Derive
@@ -1770,6 +1775,7 @@ pub trait Grow {
 impl<T> Grow for Wrap<T> {
     type Out = <Wrap<Wrap<T>> as Grow>::Out
 }
+impl<T> UnknownTrait for Wrap<T> {}
 
 pub fn use_out(_ x: <Wrap<u8> as Grow>::Out) {}
 "#;
@@ -1780,6 +1786,7 @@ pub fn use_out(_ x: <Wrap<u8> as Grow>::Out) {}
         authored_diags.contains("type normalization limit exceeded"),
         "authored divergent impl must report type normalization limit exceeded:\n{authored_diags}"
     );
+    assert_eq!(authored_diags.matches("error[2-0002]").count(), 1);
 
     let generated_source = r#"use core::derive::Derive
 use core::meta::{Code, Item, Type}
@@ -1808,6 +1815,7 @@ impl Derive<trait Grow> for DivergentProv {
 }
 
 impl<T> Grow for Wrap<T> with (DivergentProv)
+impl<T> UnknownTrait for Wrap<T> {}
 
 pub fn use_out(_ x: <Wrap<u8> as Grow>::Out) {}
 "#;
@@ -1815,16 +1823,286 @@ pub fn use_out(_ x: <Wrap<u8> as Grow>::Out) {}
     let gen_file = load_standalone(&mut gen_db, "divergent_generated", generated_source);
     let err = prepare_file(&mut gen_db, gen_file)
         .expect_err("divergent generated Stage-1 associated type must reject in ClosedInterface");
+    let errors = err.located(&gen_db);
     assert!(
-        err.cause.contains("type normalization limit exceeded"),
+        errors.contains("type normalization limit exceeded"),
         "generated divergent impl must report type normalization limit exceeded, got:\n{}",
-        err.cause
+        errors
     );
     assert!(
-        !err.cause.contains("division by zero"),
+        !errors.contains("division by zero"),
         "Stage-2 body provider must not run after divergent Stage-1 interface error:\n{}",
-        err.cause
+        errors
     );
+    assert_eq!(errors.matches("error[2-0002]").count(), 1, "{errors}");
+    assert_eq!(errors.matches("error[3-0058]").count(), 1, "{errors}");
+}
+
+#[test]
+fn derives_report_independent_target_and_provider_lookup_failures() {
+    let source = "pub struct Subject {}\nimpl MissingTrait for Subject with (MissingProvider)\n";
+    let mut db = new_db();
+    let file = load_standalone(&mut db, "invalid_derive_header", source);
+    let error = prepare_file(&mut db, file).expect_err("both names are unbound");
+    assert_eq!(error.individual_errors().count(), 2);
+    let errors = error.located(&db);
+    assert!(
+        errors.contains("cannot resolve the derive provider type")
+            && errors.contains("error[2-0002]"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn failed_provider_lookup_preserves_written_header_checks() {
+    let cases = [
+        (
+            "private_trait",
+            "mod group { trait Hidden {} }\nstruct Subject {}",
+            "impl group::Hidden for Subject",
+            "`Hidden` is not visible",
+        ),
+        (
+            "wrong_trait_domain",
+            "struct NotTrait {}\nstruct Subject {}",
+            "impl NotTrait for Subject",
+            "expected trait item here",
+        ),
+        (
+            "receiver",
+            "trait Family {}",
+            "impl Family for MissingReceiver",
+            "`MissingReceiver` is not found",
+        ),
+        (
+            "trait_argument",
+            "trait Family<T> {}\nstruct Subject {}",
+            "impl Family<MissingArgument> for Subject",
+            "`MissingArgument` is not found",
+        ),
+        (
+            "bound",
+            "trait Family {}\nstruct Subject<T> { value: T }",
+            "impl<T: MissingBound> Family for Subject<T>",
+            "`MissingBound` is not found",
+        ),
+        (
+            "where_bound",
+            "trait Family {}\nstruct Subject<T> { value: T }",
+            "impl<T> Family for Subject<T> where T: MissingWhereBound",
+            "`MissingWhereBound` is not found",
+        ),
+        (
+            "associated_binding",
+            "trait Family { type Output = u256 }\nstruct Subject {}",
+            "impl Family<Output = u256> for Subject",
+            "associated type bindings are not allowed in an impl header",
+        ),
+    ];
+    let mut db = new_db();
+    for (label, declarations, header, message) in cases {
+        let written_source = format!("{declarations}\n{header} {{}}\n");
+        let written = load_standalone(&mut db, &format!("written_{label}"), &written_source);
+        let ordinary = collect_file_diagnostics(&db, written);
+        let diagnostic = ordinary
+            .lines()
+            .find(|line| line.starts_with("error[") && line.contains(message))
+            .unwrap_or_else(|| panic!("missing written {label} control: {ordinary}"));
+
+        let derive_source = if let Some((head, bounds)) = header.split_once(" where ") {
+            format!("{declarations}\n{head} with (MissingProvider) where {bounds}\n")
+        } else {
+            format!("{declarations}\n{header} with (MissingProvider)\n")
+        };
+        let derived = load_standalone(&mut db, label, &derive_source);
+        let error = prepare_file(&mut db, derived).expect_err("provider lookup must fail");
+        let reported = error.located(&db);
+        assert_eq!(
+            reported.matches(diagnostic).count(),
+            1,
+            "{label}: {reported}"
+        );
+        assert_eq!(
+            reported
+                .matches("error[2-0002]: `MissingProvider` is not found")
+                .count(),
+            1,
+            "{label}: {reported}"
+        );
+    }
+
+    let declarations = "trait Family {}\nstruct Subject {}\nstruct Provider<T> { value: T }";
+    let written = load_standalone(
+        &mut db,
+        "written_provider_argument",
+        &format!("{declarations}\nfn inspect(_ value: Provider<MissingProviderArgument>) {{}}\n"),
+    );
+    let ordinary = collect_file_diagnostics(&db, written);
+    let diagnostic = "error[2-0002]: `MissingProviderArgument` is not found";
+    assert_eq!(ordinary.matches(diagnostic).count(), 1, "{ordinary}");
+    let source = format!(
+        "{declarations}\nimpl Family for Subject with (Provider<MissingProviderArgument>)\n"
+    );
+    let file = load_standalone(&mut db, "provider_argument", &source);
+    let error = prepare_file(&mut db, file).expect_err("provider argument must be checked");
+    let reported = error.located(&db);
+    assert_eq!(reported.matches(diagnostic).count(), 1, "{reported}");
+
+    let declarations = "trait Family {}\nstruct Subject {}\nstruct Provider<const N: usize> {}";
+    let written = load_standalone(
+        &mut db,
+        "written_provider_capacity",
+        &format!("{declarations}\nfn inspect(_ value: Provider<true>) {{}}\n"),
+    );
+    let ordinary = collect_file_diagnostics(&db, written);
+    let diagnostic = "error[3-0011]: given type doesn't match the expected const type";
+    assert_eq!(ordinary.matches(diagnostic).count(), 1, "{ordinary}");
+    let source = format!("{declarations}\nimpl Family for Subject with (Provider<true>)\n");
+    let file = load_standalone(&mut db, "provider_capacity", &source);
+    let error = prepare_file(&mut db, file).expect_err("provider const kind must be checked");
+    let reported = error.located(&db);
+    assert_eq!(reported.matches(diagnostic).count(), 1, "{reported}");
+}
+
+#[test]
+fn failed_derives_report_independent_bodies_and_clear_unavailable_plans() {
+    let source = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type, empty}
+
+trait Measure { type Out }
+struct Subject {}
+struct Provider {}
+impl Derive<trait Measure> for Provider {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        quote { type Out = u256 }
+    }
+    const fn derive(_ ty: Type) -> Code<Item> {
+        empty<Item>()
+    }
+}
+impl Measure for Subject with (Provider)
+fn unrelated() -> u256 { 1 }
+fn uses_equation(_ value: <Subject as Measure>::Out) -> u256 { value }
+"#;
+    let mut db = new_db();
+    let file = load_standalone(&mut db, "derive_failure_recovery", source);
+    let url = file.url(&db).unwrap();
+    assert!(prepare_file(&mut db, file).unwrap());
+    assert!(collect_file_diagnostics(&db, file).is_empty());
+
+    let with_authored_error =
+        source.replace("unrelated() -> u256 { 1 }", "unrelated() -> u256 { false }");
+    for (needle, replacement, generation_error) in [
+        (
+            "with (Provider)",
+            "with (MissingProvider)",
+            "cannot resolve the derive provider type",
+        ),
+        (
+            "type Out = u256",
+            "fn unexpected() {}",
+            "a derive interface quotation may only produce associated types or shapes",
+        ),
+        (
+            "empty<Item>()",
+            "quote { impl Measure for u256 { type Out = u256 } }",
+            "`impl` declarations are not allowed inside generated code",
+        ),
+    ] {
+        let broken = with_authored_error.replace(needle, replacement);
+        let file = db.workspace().update(&mut db, url.clone(), broken);
+        let failure = prepare_file(&mut db, file).expect_err("generation must fail");
+        let diagnostics = failure.located(&db);
+        assert!(diagnostics.contains(generation_error), "{diagnostics}");
+        assert_eq!(
+            diagnostics.matches("error[8-0000]").count(),
+            1,
+            "{diagnostics}"
+        );
+        assert!(diagnostics.contains("false"), "{diagnostics}");
+        assert!(
+            !diagnostics.contains("derive request was not prepared")
+                && !diagnostics.contains("unfinished derive interface")
+                && !diagnostics.contains("doesn't implement `Measure`"),
+            "{diagnostics}"
+        );
+        assert!(db.generation_inputs().is_empty(&db));
+
+        let file = db.workspace().update(&mut db, url.clone(), source.into());
+        assert!(prepare_file(&mut db, file).unwrap());
+        assert!(collect_file_diagnostics(&db, file).is_empty());
+    }
+}
+
+#[test]
+fn failed_packages_report_each_authored_check_in_both_orders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let make = |name: &str, body: &str, other_file: &str| {
+        write_package(
+            &tmp.path().join(name),
+            name,
+            &[],
+            &[("src/lib.fe", body), ("src/more.fe", other_file)],
+        )
+    };
+    let lookup = make(
+        "lookup",
+        "pub trait Mark {}\npub struct First {}\nimpl Mark for First with (MissingFirst)",
+        "use super::Mark\npub struct Second {}\nimpl Mark for Second with (MissingSecond)",
+    );
+    let body = make(
+        "body",
+        r#"use core::derive::Derive
+use core::meta::{Code, Item, Type, empty}
+pub trait Mark {}
+pub struct First {}
+pub struct Broken {}
+impl Derive<trait Mark> for Broken {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let _number: u256 = false
+        let _flag: bool = 1
+        empty<Item>()
+    }
+}
+impl Mark for First with (Broken)
+"#,
+        "use super::{Broken, Mark}\npub struct Second {}\nimpl Mark for Second with (Broken)\nfn unrelated() -> bool { 2 }",
+    );
+    let mut db = new_db();
+    assert!(!init_ingot(&mut db, &lookup));
+    assert!(!init_ingot(&mut db, &body));
+    for roots in [
+        [lookup.clone(), body.clone()],
+        [body.clone(), lookup.clone()],
+    ] {
+        let results = fe_driver::generation::prepare_ingots_by_package(&mut db, &roots);
+        assert_eq!(results.len(), 2);
+        let errors = |wanted| {
+            results
+                .iter()
+                .find(|(url, _)| url == wanted)
+                .unwrap()
+                .1
+                .as_ref()
+                .expect_err("preparation failed")
+                .located(&db)
+        };
+        let lookup_errors = errors(&lookup);
+        assert_eq!(
+            lookup_errors
+                .matches("cannot resolve the derive provider type")
+                .count(),
+            2,
+            "{lookup_errors}"
+        );
+        let body_errors = errors(&body);
+        assert_eq!(
+            body_errors.matches("error[8-0000]").count(),
+            3,
+            "{body_errors}"
+        );
+        assert!(db.generation_inputs().is_empty(&db));
+    }
 }
 
 #[test]

@@ -2079,6 +2079,7 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
                         path,
                     ),
                     TraitRefLowerError::UnsafeLocalBoundBlanketImpl
+                    | TraitRefLowerError::ExternalTraitForExternalType
                     | TraitRefLowerError::Ignored => PathResError::parse_err(trait_path),
                 };
                 return Err(err);

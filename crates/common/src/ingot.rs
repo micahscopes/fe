@@ -51,8 +51,19 @@ pub enum IngotKind {
 pub enum Stage {
     InterfaceInput,
     ClosedInterface,
+    /// Checks authored code after a generation failure. Missing generated
+    /// facts remain unavailable, and the driver never publishes this view.
+    Diagnostics {
+        headers_checked: bool,
+    },
     #[default]
     Prepared,
+}
+
+impl Stage {
+    pub fn is_diagnostics(self) -> bool {
+        matches!(self, Self::Diagnostics { .. })
+    }
 }
 
 pub trait IngotBaseUrl {

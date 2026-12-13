@@ -4758,7 +4758,7 @@ impl<'db> ImplTrait<'db> {
         match self.trait_impl_admissibility(db, ty, trait_inst, assumptions) {
             TraitImplAdmissibility::Admissible => {}
             TraitImplAdmissibility::ExternalTraitForExternalType => {
-                return Err(TraitRefLowerError::Ignored);
+                return Err(TraitRefLowerError::ExternalTraitForExternalType);
             }
             TraitImplAdmissibility::UnsafeLocalBoundBlanketImpl => {
                 return Err(TraitRefLowerError::UnsafeLocalBoundBlanketImpl);
@@ -5075,15 +5075,71 @@ impl<'db> ImplTrait<'db> {
         self.assoc_consts(db).find(|c| c.name(db) == Some(name))
     }
 
+    pub(crate) fn trait_ref_failure_diag(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        trait_ref: Partial<TraitRefId<'db>>,
+        failure: TraitRefLowerError<'db>,
+    ) -> Option<TyDiagCollection<'db>> {
+        use crate::analysis::name_resolution::{
+            ExpectedPathKind, PathResErrorKind, diagnostics::PathResDiag,
+        };
+        use crate::analysis::ty::diagnostics::TraitLowerDiag;
+
+        match failure {
+            // Written argument checks own these errors.
+            TraitRefLowerError::PathResError(error)
+                if matches!(
+                    error.kind,
+                    PathResErrorKind::TraitGenericArgType { .. }
+                        | PathResErrorKind::AssocArgKindMismatch { .. }
+                ) =>
+            {
+                None
+            }
+            TraitRefLowerError::PathResError(error) => {
+                let path = trait_ref.to_opt()?.path(db).to_opt()?;
+                error.into_diag(
+                    db,
+                    path,
+                    self.span().trait_ref().path(),
+                    ExpectedPathKind::Trait,
+                )
+            }
+            TraitRefLowerError::InvalidDomain(res) => {
+                let ident = trait_ref.to_opt()?.path(db).to_opt()?.ident(db).to_opt()?;
+                Some(
+                    PathResDiag::ExpectedTrait(
+                        self.span().trait_ref().path().into(),
+                        ident,
+                        res.kind_name(),
+                    )
+                    .into(),
+                )
+            }
+            TraitRefLowerError::SelfKindMismatch { expected, actual } => Some(
+                TraitConstraintDiag::TraitArgKindMismatch {
+                    span: self.span().trait_ref(),
+                    expected,
+                    actual,
+                }
+                .into(),
+            ),
+            TraitRefLowerError::Cycle => Some(TraitLowerDiag::CyclicTraitRef(self).into()),
+            TraitRefLowerError::UnsafeLocalBoundBlanketImpl => {
+                Some(TraitLowerDiag::UnsafeLocalBoundBlanketImpl(self).into())
+            }
+            TraitRefLowerError::ExternalTraitForExternalType | TraitRefLowerError::Ignored => {
+                Some(TraitLowerDiag::ExternalTraitForExternalType(self).into())
+            }
+        }
+    }
+
     /// Diagnostics for implementor lowering failures.
-    /// Returns `(Some(implementor), [])` on success, or `(None, diags)` on failure.
     pub(crate) fn implementor_with_errors(
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> (Option<ImplementorId<'db>>, Vec<TyDiagCollection<'db>>) {
-        use crate::analysis::name_resolution::{
-            ExpectedPathKind, PathResErrorKind, diagnostics::PathResDiag,
-        };
         use crate::analysis::ty::diagnostics::TraitLowerDiag;
 
         // First check implementor type
@@ -5125,60 +5181,9 @@ impl<'db> ImplTrait<'db> {
                 let mut diags = Vec::new();
                 match err {
                     ImplTraitLowerError::ParseError => {}
-                    ImplTraitLowerError::TraitRef(lower_err) => match lower_err {
-                        // The header's argument diagnostics report a path
-                        // written in an argument that names no type, or an
-                        // ill-kinded associated type binding.
-                        TraitRefLowerError::PathResError(err) => {
-                            if !matches!(
-                                err.kind,
-                                PathResErrorKind::TraitGenericArgType { .. }
-                                    | PathResErrorKind::AssocArgKindMismatch { .. }
-                            ) && let Some(path) = self
-                                .trait_ref(db)
-                                .to_opt()
-                                .and_then(|tr| tr.path(db).to_opt())
-                            {
-                                diags.extend(err.into_diag(
-                                    db,
-                                    path,
-                                    self.span().trait_ref().path(),
-                                    ExpectedPathKind::Trait,
-                                ));
-                            }
-                        }
-                        TraitRefLowerError::InvalidDomain(res) => {
-                            if let Some(trait_ref) = self.trait_ref(db).to_opt() {
-                                diags.push(
-                                    PathResDiag::ExpectedTrait(
-                                        self.span().trait_ref().path().into(),
-                                        trait_ref.path(db).unwrap().ident(db).unwrap(),
-                                        res.kind_name(),
-                                    )
-                                    .into(),
-                                );
-                            }
-                        }
-                        TraitRefLowerError::SelfKindMismatch { expected, actual } => {
-                            diags.push(
-                                TraitConstraintDiag::TraitArgKindMismatch {
-                                    span: self.span().trait_ref(),
-                                    expected,
-                                    actual,
-                                }
-                                .into(),
-                            );
-                        }
-                        TraitRefLowerError::Cycle => {
-                            diags.push(TraitLowerDiag::CyclicTraitRef(self).into());
-                        }
-                        TraitRefLowerError::UnsafeLocalBoundBlanketImpl => {
-                            diags.push(TraitLowerDiag::UnsafeLocalBoundBlanketImpl(self).into());
-                        }
-                        TraitRefLowerError::Ignored => {
-                            diags.push(TraitLowerDiag::ExternalTraitForExternalType(self).into());
-                        }
-                    },
+                    ImplTraitLowerError::TraitRef(error) => {
+                        diags.extend(self.trait_ref_failure_diag(db, self.trait_ref(db), error));
+                    }
                     ImplTraitLowerError::Conflict { primary, conflict } => {
                         let local_impls = self.top_mod(db).ingot(db).all_impl_traits(db);
                         let primary_idx = local_impls.iter().position(|&item| item == primary);

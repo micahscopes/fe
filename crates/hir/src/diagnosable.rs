@@ -138,7 +138,9 @@ fn trait_bound_lowering_diag<'db>(
             .into(),
         ),
         TraitRefLowerError::Cycle => Some(cyclic_trait_ref_diag(span.path().into(), context)),
-        TraitRefLowerError::UnsafeLocalBoundBlanketImpl | TraitRefLowerError::Ignored => None,
+        TraitRefLowerError::UnsafeLocalBoundBlanketImpl
+        | TraitRefLowerError::ExternalTraitForExternalType
+        | TraitRefLowerError::Ignored => None,
     }
 }
 
@@ -1116,7 +1118,11 @@ impl<'db> ImplTrait<'db> {
     /// arguments. An impl defines its associated types in its body, so a
     /// binding written in its header is also rejected.
     fn diags_header_trait_ref_args(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
-        let Some(tr) = self.hir_trait_ref(db).to_opt() else {
+        let Some(tr) = self
+            .hir_trait_ref(db)
+            .to_opt()
+            .or(self.modifiers(db).derive_trait_ref)
+        else {
             return Vec::new();
         };
         let span = self.span().trait_ref();
@@ -1142,6 +1148,15 @@ impl<'db> ImplTrait<'db> {
             );
         }
         diags
+    }
+
+    pub(crate) fn written_impl_head_diags(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Vec<TyDiagCollection<'db>> {
+        let mut diagnostics = self.diags_header_trait_ref_args(db);
+        diagnostics.extend(self.check_ty(db));
+        diagnostics
     }
 
     /// A `#[view]` type has no copies.
@@ -2695,11 +2710,20 @@ impl<'db> ImplTrait<'db> {
             // lost.
             out.extend(self.diags_divergent_assoc_types(db));
         }
+        out.extend(self.written_impl_clause_diags(db));
+        (implementor_opt, out)
+    }
+
+    pub(crate) fn written_impl_clause_diags(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Vec<TyDiagCollection<'db>> {
+        let mut out = Vec::new();
         for pred in WhereClauseOwner::ImplTrait(self).clause(db).predicates(db) {
             out.extend(pred.diags(db));
         }
         out.extend(GenericParamOwner::ImplTrait(self).diags(db));
-        (implementor_opt, out)
+        out
     }
 }
 
@@ -2707,7 +2731,16 @@ impl<'db> Diagnosable<'db> for ImplTrait<'db> {
     type Diagnostic = TyDiagCollection<'db>;
 
     fn diags(self, db: &'db dyn HirAnalysisDb) -> Vec<Self::Diagnostic> {
-        let (implementor_opt, mut out) = self.header_and_interface_diags(db);
+        let (implementor_opt, mut out) = if matches!(
+            self.top_mod(db).stage(db),
+            common::ingot::Stage::Diagnostics {
+                headers_checked: true
+            }
+        ) {
+            (self.diags_implementor_validity(db).0, Vec::new())
+        } else {
+            self.header_and_interface_diags(db)
+        };
         if let Some(implementor) = implementor_opt {
             // The effects of a `drop` are diagnosed as such, not as bounds the
             // trait's method lacks.

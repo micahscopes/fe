@@ -11,10 +11,12 @@ use common::{
 };
 use driver::DriverDataBase;
 use hir::Ingot;
-use hir::analysis::initialize_analysis_pass;
+use hir::analysis::{
+    initialize_analysis_pass_with_checked_operations, ty::ty_check::AuthoredOperation,
+};
 use hir::hir_def::HirIngot;
 use hir::lower::map_file_to_mod;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::util::{diag_to_lsp, to_lsp_range_from_span};
 
@@ -42,16 +44,29 @@ pub struct LspDb<'a>(pub &'a DriverDataBase);
 
 /// Extension trait for LSP-specific functionality on DriverDataBase
 pub trait LspDiagnostics {
-    fn diagnostics_for_ingot(&self, ingot: Ingot) -> FxHashMap<Url, Vec<Diagnostic>>;
+    #[cfg(test)]
+    fn diagnostics_for_ingot(&self, ingot: Ingot) -> FxHashMap<Url, Vec<Diagnostic>> {
+        self.diagnostics_for_ingot_with_operations(ingot, &FxHashSet::default())
+    }
+    fn diagnostics_for_ingot_with_operations(
+        &self,
+        ingot: Ingot,
+        checked_operations: &FxHashSet<AuthoredOperation>,
+    ) -> FxHashMap<Url, Vec<Diagnostic>>;
     #[allow(dead_code)]
     fn file_line_starts(&self, file: File) -> Vec<usize>;
 }
 
 impl LspDiagnostics for DriverDataBase {
-    fn diagnostics_for_ingot(&self, ingot: Ingot) -> FxHashMap<Url, Vec<Diagnostic>> {
+    fn diagnostics_for_ingot_with_operations(
+        &self,
+        ingot: Ingot,
+        checked_operations: &FxHashSet<AuthoredOperation>,
+    ) -> FxHashMap<Url, Vec<Diagnostic>> {
         let t_total = std::time::Instant::now();
         let mut result = FxHashMap::<Url, Vec<Diagnostic>>::default();
-        let mut pass_manager = initialize_analysis_pass();
+        let mut pass_manager =
+            initialize_analysis_pass_with_checked_operations(checked_operations.clone());
         let ingot_files = ingot.files(self);
         let is_standalone = ingot.kind(self) == IngotKind::StandAlone;
         let file_count = ingot_files
@@ -59,7 +74,12 @@ impl LspDiagnostics for DriverDataBase {
             .filter(|(_, f)| matches!(f.kind(self), Some(IngotFileKind::Source)))
             .count();
 
-        let mut hir_has_errors = false;
+        let mut hir_has_errors = !checked_operations.is_empty()
+            && ingot_files.iter().any(|(_, file)| {
+                checked_operations
+                    .iter()
+                    .any(|operation| operation.file() == file)
+            });
         for (url, file) in ingot_files.iter() {
             if !matches!(file.kind(self), Some(IngotFileKind::Source)) {
                 continue;
@@ -224,6 +244,32 @@ pub(crate) fn generation_error_diagnostics(
         }
     }
 
+    for failure in error
+        .individual_errors()
+        .filter(|error| error.authored_operation().is_none())
+    {
+        add_generation_error(db, &mut result, failure);
+    }
+    result
+}
+
+pub(crate) fn add_generation_error(
+    db: &DriverDataBase,
+    result: &mut FxHashMap<Url, Vec<Diagnostic>>,
+    error: &driver::generation::GenerationError,
+) {
+    if error.authored_diagnostic().is_some() || !error.operation_diagnostics().is_empty() {
+        for diagnostic in error
+            .authored_diagnostic()
+            .into_iter()
+            .chain(error.operation_diagnostics())
+        {
+            for (uri, diagnostics) in diag_to_lsp(db, diagnostic.clone()) {
+                result.entry(uri).or_default().extend(diagnostics);
+            }
+        }
+        return;
+    }
     let range = db
         .workspace()
         .get(db, &error.file)
@@ -267,8 +313,6 @@ pub(crate) fn generation_error_diagnostics(
             code_description: None,
             data: None,
         });
-
-    result
 }
 
 /// Creates a hint for standalone files (files outside of an ingot). A standalone file

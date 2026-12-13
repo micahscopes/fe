@@ -3,7 +3,7 @@ use crate::analysis::ty::effects::{ResolvedEffectKey, resolve_effect_key};
 use crate::analysis::ty::trait_resolution::{
     GoalSatisfiability, PredicateListId, TraitSolveCx, goal_holds, is_goal_satisfiable,
 };
-use crate::analysis::ty::ty_check::EffectParamOwner;
+use crate::analysis::ty::ty_check::{AuthoredOperation, BodyOwner, EffectParamOwner};
 use crate::core::adt_lower::lower_adt;
 use crate::core::hir_def::{
     GenericParamOwner, IdentId, ItemKind, PathId, TopLevelMod, Trait, TypeAlias,
@@ -388,7 +388,20 @@ fn walk<'db>(
     diags
 }
 
-pub struct BodyAnalysisPass {}
+#[derive(Default)]
+pub struct BodyAnalysisPass {
+    pub(super) checked_operations: FxHashSet<AuthoredOperation>,
+}
+
+impl BodyAnalysisPass {
+    fn already_checked<'db>(&self, db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> bool {
+        !self.checked_operations.is_empty()
+            && owner.authored_identity(db).is_some_and(|source| {
+                self.checked_operations
+                    .contains(&AuthoredOperation::Body(source))
+            })
+    }
+}
 
 fn events_with_indexed_dynamic_fields<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -619,6 +632,9 @@ impl ModuleAnalysisPass for BodyAnalysisPass {
                 _ => true,
             })
         {
+            if self.already_checked(db, BodyOwner::Func(*func, None)) {
+                continue;
+            }
             let (body_diags, _) = ty_check::check_func_body(db, *func);
             diags.extend(body_diags.iter().map(|diag| diag.to_voucher()));
         }
@@ -647,8 +663,12 @@ impl ModuleAnalysisPass for BodyAnalysisPass {
                     _ => None,
                 })
                 .flat_map(|const_| {
-                    ty_check::check_const_body(db, const_)
-                        .0
+                    let body_diagnostics = if self.already_checked(db, BodyOwner::Const(const_)) {
+                        &[][..]
+                    } else {
+                        ty_check::check_const_body(db, const_).0.as_slice()
+                    };
+                    body_diagnostics
                         .iter()
                         .chain(ty_check::check_const_value(db, const_))
                 })
@@ -1081,7 +1101,10 @@ impl ModuleAnalysisPass for ImplAnalysisPass {
 }
 
 /// An analysis pass for `ImplTrait'.
-pub struct ImplTraitAnalysisPass {}
+#[derive(Default)]
+pub struct ImplTraitAnalysisPass {
+    pub(super) checked_operations: FxHashSet<AuthoredOperation>,
+}
 
 impl ModuleAnalysisPass for ImplTraitAnalysisPass {
     fn run_on_module<'db>(
@@ -1099,6 +1122,26 @@ impl ModuleAnalysisPass for ImplTraitAnalysisPass {
             .filter(|&&impl_trait| reports_impl_trait(db, top_mod, &reported_at_source, impl_trait))
             .flat_map(|impl_trait| {
                 if crate::core::meta::is_unfulfilled_derive_request(db, *impl_trait) {
+                    if let common::ingot::Stage::Diagnostics { headers_checked } = top_mod.stage(db)
+                    {
+                        if headers_checked {
+                            return Vec::new();
+                        }
+                        let mut diagnostics = impl_trait.written_impl_clause_diags(db);
+                        if AuthoredOperation::impl_header(db, *impl_trait)
+                            .is_none_or(|operation| !self.checked_operations.contains(&operation))
+                        {
+                            diagnostics.extend(crate::core::meta::written_derive_header_diags(
+                                db,
+                                *impl_trait,
+                                impl_trait.candidate_derive_trait_inst(db).err(),
+                            ));
+                        }
+                        return diagnostics
+                            .into_iter()
+                            .map(|diag| diag.to_voucher())
+                            .collect();
+                    }
                     if parse_errors {
                         return Vec::new();
                     }
@@ -1123,13 +1166,16 @@ impl ModuleAnalysisPass for ImplTraitAnalysisPass {
                     .collect();
                 if let Some(requires_fn) =
                     crate::core::meta::derive_requires_override(db, *impl_trait)
+                    && !BodyOwner::func(db, requires_fn)
+                        .authored_identity(db)
+                        .is_some_and(|source| {
+                            self.checked_operations
+                                .contains(&AuthoredOperation::DeriveRequires(source))
+                        })
                 {
                     impl_diags.push(
                         diagnostics::TyDiagCollection::Impl(
-                            diagnostics::ImplDiag::DeriveRequiresNotSupported {
-                                primary: requires_fn.span().into(),
-                                header: impl_trait.span().into(),
-                            },
+                            crate::core::meta::derive_requires_diagnostic(requires_fn, *impl_trait),
                         )
                         .to_voucher(),
                     );

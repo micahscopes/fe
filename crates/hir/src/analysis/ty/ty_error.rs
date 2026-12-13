@@ -595,6 +595,23 @@ impl<'db> WrittenTyChecker<'_, 'db> {
             self.lowering_cx.const_bodies(),
         );
 
+        // The type of a record's field that generated code splices by name has
+        // no path to check. Over the header's parameters it stands for the
+        // field's declared type at the header's arguments, and the code that
+        // is generated may name only what it can see: a private type of
+        // another module is refused, as it is where the header is ground.
+        if matches!(hir_ty.data(self.db), TypeKind::AuthoredField(_))
+            && ty.has_param(self.db)
+            && let Some(adt) = first_invisible_adt(self.db, self.viewer_at(ctxt.scope()), ty)
+            && let Some(ident) = adt.adt_ref(self.db).name(self.db)
+            && let Some(span) = ctxt.span()
+        {
+            let definition = adt.adt_ref(self.db).name_span(self.db);
+            self.diags
+                .push(PathResDiag::Invisible(span.into(), ident, Some(definition)).into());
+            return;
+        }
+
         // This will report errors with nested types that are fundamental to the nested type,
         // but will not catch cases where the nested type is fine on its own, but incompatible
         // with the current type we're visiting. An invalid nested type makes the current type
@@ -1152,8 +1169,7 @@ impl<'db> WrittenTyChecker<'_, 'db> {
         self.diags.push(diag);
     }
 
-    /// Visits `path` as a type path, returning `true` when it resolved to a
-    /// type or type alias (including a const generic parameter or const alias).
+    /// Checks a written path and reports whether it names a type.
     fn visit_type_path(
         &mut self,
         path: PathId<'db>,
@@ -1906,6 +1922,8 @@ pub(crate) fn diag_from_invalid_cause<'db>(
             request,
         }
         .into(),
+
+        InvalidCause::UnavailableDeriveRequest(_) => return None,
 
         InvalidCause::TypeLoweringCycle => TyLowerDiag::TypeLoweringCycle(span).into(),
 

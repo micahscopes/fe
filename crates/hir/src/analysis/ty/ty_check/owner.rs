@@ -11,6 +11,41 @@ use crate::{
 };
 use salsa::SalsaValue;
 
+/// The same authored declaration across different generation views.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AuthoredSyntax {
+    file: common::file::File,
+    syntax: parser::ast::SyntaxNodePtr,
+}
+
+/// A completed authored check, independent of the generation view that demanded it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AuthoredOperation {
+    Body(AuthoredSyntax),
+    DeriveRequires(AuthoredSyntax),
+    ImplHeader(AuthoredSyntax),
+}
+
+impl AuthoredOperation {
+    pub fn impl_header<'db>(db: &'db dyn HirAnalysisDb, header: ImplTrait<'db>) -> Option<Self> {
+        let crate::span::HirOrigin::Raw(pointer) = header.origin(db) else {
+            return None;
+        };
+        Some(Self::ImplHeader(AuthoredSyntax {
+            file: header.top_mod(db).file(db),
+            syntax: pointer.syntax_node_ptr(),
+        }))
+    }
+
+    pub fn file(&self) -> common::file::File {
+        match self {
+            Self::Body(source) | Self::DeriveRequires(source) | Self::ImplHeader(source) => {
+                source.file
+            }
+        }
+    }
+}
+
 /// Identifies the HIR owner of a [`Body`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum BodyOwner<'db> {
@@ -38,6 +73,32 @@ pub enum BodyOwner<'db> {
         def: ClosureDef<'db>,
         receiver: FuncParamMode,
     },
+}
+
+impl<'db> BodyOwner<'db> {
+    pub fn authored_identity(self, db: &'db dyn HirAnalysisDb) -> Option<AuthoredSyntax> {
+        use crate::span::HirOrigin;
+
+        let (file, syntax) = match self {
+            Self::Func(function, _) => {
+                let HirOrigin::Raw(pointer) = function.origin(db) else {
+                    return None;
+                };
+                (function.top_mod(db).file(db), pointer.syntax_node_ptr())
+            }
+            Self::Const(constant) => {
+                let HirOrigin::Raw(pointer) = constant.origin(db) else {
+                    return None;
+                };
+                (constant.top_mod(db).file(db), pointer.syntax_node_ptr())
+            }
+            _ => return None,
+        };
+        if self.scope().is_in_published_item(db) {
+            return None;
+        }
+        Some(AuthoredSyntax { file, syntax })
+    }
 }
 
 /// Identifies the HIR owner of an effect parameter list (`uses (...)`).

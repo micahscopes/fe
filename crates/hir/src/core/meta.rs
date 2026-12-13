@@ -2066,6 +2066,17 @@ pub fn derive_requires_override<'db>(
     })
 }
 
+/// The declaration diagnostic shared by checking and provider admission.
+pub fn derive_requires_diagnostic<'db>(
+    requires_fn: crate::hir_def::Func<'db>,
+    impl_trait: crate::hir_def::ImplTrait<'db>,
+) -> crate::analysis::ty::diagnostics::ImplDiag<'db> {
+    crate::analysis::ty::diagnostics::ImplDiag::DeriveRequiresNotSupported {
+        primary: requires_fn.span().into(),
+        header: impl_trait.span().into(),
+    }
+}
+
 /// Scope of the authored `mod` written at `range` in `module`.
 pub fn authored_mod_scope<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -2117,6 +2128,14 @@ pub struct NativeDeriveProvider<'db> {
 #[derive(Debug)]
 pub enum NativeDeriveProviderError<'db> {
     Message(String),
+    WrittenPath {
+        message: &'static str,
+        diagnostics: Vec<crate::analysis::ty::diagnostics::TyDiagCollection<'db>>,
+    },
+    WrittenHeader {
+        request: crate::hir_def::ImplTrait<'db>,
+        diagnostics: Vec<crate::analysis::ty::diagnostics::TyDiagCollection<'db>>,
+    },
     Target(crate::analysis::ty::ty_check::GroundTypeAdmissionError<'db>),
     Provider(crate::analysis::ty::ty_check::GroundTypeAdmissionError<'db>),
     RequiresOverride {
@@ -2135,6 +2154,49 @@ impl From<&str> for NativeDeriveProviderError<'_> {
     fn from(message: &str) -> Self {
         Self::Message(message.into())
     }
+}
+
+/// Resolve the written provider path using the ordinary segment visibility
+/// decision, before using the result as a provider type.
+pub fn native_derive_provider_type<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: crate::hir_def::ImplTrait<'db>,
+) -> Result<TyId<'db>, NativeDeriveProviderError<'db>> {
+    let path = request
+        .derive_provider(db)
+        .ok_or("invalid derive provider path")?;
+    use crate::analysis::ty::{
+        const_ty::ConstBodyLowering, ty_error::check_written_ty, ty_lower::lower_hir_ty_in_mode,
+    };
+    use crate::{
+        hir_def::{TypeId, TypeKind},
+        span::types::LazyTySpan,
+    };
+
+    let scope = request.scope();
+    let assumptions = crate::core::semantic::param_env(db, request.into());
+    let hir_ty = TypeId::new(db, TypeKind::Path(path.into()));
+    let diagnostics = check_written_ty(
+        db,
+        scope,
+        hir_ty,
+        LazyTySpan::from_written_path(request.span().derive_provider()),
+        assumptions,
+        ConstBodyLowering::Eager,
+    );
+    if !diagnostics.is_empty() {
+        return Err(NativeDeriveProviderError::WrittenPath {
+            message: "cannot resolve the derive provider type",
+            diagnostics,
+        });
+    }
+    Ok(lower_hir_ty_in_mode(
+        db,
+        hir_ty,
+        scope,
+        assumptions,
+        ConstBodyLowering::Eager,
+    ))
 }
 
 fn find_requires_override_in_evidence<'db>(
@@ -2159,33 +2221,49 @@ fn find_requires_override_in_evidence<'db>(
     }
 }
 
-/// Resolve an explicit derive header through the ordinary trait solver against
-/// the written trait family key (`core::derive::Derive<Family>`).
-///
-/// Issuing `TypeHandle::for_subject` carries the subject's provenance without
-/// eagerly opening its structure; any structural view opened by the provider
-/// checks visibility and shape through `authorize_structural_reflection`.
-pub fn native_derive_provider<'db>(
+pub(crate) fn written_derive_header_diags<'db>(
     db: &'db dyn HirAnalysisDb,
     request: crate::hir_def::ImplTrait<'db>,
-    provider_ty: TyId<'db>,
-) -> Result<NativeDeriveProvider<'db>, NativeDeriveProviderError<'db>> {
-    use crate::analysis::ty::{corelib::resolve_core_trait, trait_def::TraitInstId};
+    failure: Option<crate::analysis::ty::trait_lower::TraitRefLowerError<'db>>,
+) -> Vec<crate::analysis::ty::diagnostics::TyDiagCollection<'db>> {
+    let mut diagnostics = request.written_impl_head_diags(db);
+    if let Some(error) = failure
+        && !matches!(
+            error,
+            crate::analysis::ty::trait_lower::TraitRefLowerError::Ignored
+        )
+    {
+        diagnostics.extend(request.trait_ref_failure_diag(
+            db,
+            request.modifiers(db).derive_trait_ref.into(),
+            error,
+        ));
+    }
+    diagnostics
+}
 
-    let goal = request.candidate_derive_trait_inst(db).map_err(|_| {
-        if matches!(request.ty(db).data(db), TyData::TyParam(_)) {
+/// Admit the written target independently of resolving the provider type.
+pub fn native_derive_target<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: crate::hir_def::ImplTrait<'db>,
+) -> Result<TypeHandle<'db>, NativeDeriveProviderError<'db>> {
+    let goal = request.candidate_derive_trait_inst(db).map_err(|failure| {
+        let diagnostics = written_derive_header_diags(db, request, Some(failure));
+        if !diagnostics.is_empty() {
+            return NativeDeriveProviderError::WrittenHeader { request, diagnostics };
+        }
+        let message = if matches!(request.ty(db).data(db), TyData::TyParam(_)) {
             "a derive header cannot implement a trait for a bare type parameter: `impl<T> Trait for T` applies to every type that meets its bounds; write this implementation by hand"
         } else {
             "cannot resolve the requested trait and target: the trait must be in scope, and a header cannot implement a trait of another package for a type of another package"
-        }
+        };
+        NativeDeriveProviderError::from(message)
     })?;
 
     let target = goal.args(db)[0];
     let origin = request.into();
     let scope = request.scope();
     let target_span = request.span().ty().into();
-    let provider_span: crate::span::DynLazySpan<'db> = request.span().into();
-    let assumptions = crate::core::semantic::param_env(db, origin);
 
     let header = (!crate::analysis::ty::const_ty::ty_is_fully_ground(db, target)).then_some(origin);
     match header {
@@ -2204,8 +2282,23 @@ pub fn native_derive_provider<'db>(
     }
     .map_err(NativeDeriveProviderError::Target)?;
 
-    let input = TypeHandle::for_subject(db, target, scope).map_err(|cause| cause.message())?;
+    TypeHandle::for_subject(db, target, scope).map_err(|cause| cause.message().into())
+}
 
+/// Resolve a provider through the ordinary trait solver against the written
+/// trait family key after the request's subject has been admitted.
+pub fn native_derive_provider<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: crate::hir_def::ImplTrait<'db>,
+    input: TypeHandle<'db>,
+    provider_ty: TyId<'db>,
+) -> Result<NativeDeriveProvider<'db>, NativeDeriveProviderError<'db>> {
+    use crate::analysis::ty::{corelib::resolve_core_trait, trait_def::TraitInstId};
+
+    let origin = request.into();
+    let scope = request.scope();
+    let provider_span: crate::span::DynLazySpan<'db> = request.span().into();
+    let assumptions = crate::core::semantic::param_env(db, origin);
     if provider_ty.has_param(db) || provider_ty.has_invalid(db) || !provider_ty.is_star_kind(db) {
         return Err("a derive header requires a concrete provider type".into());
     }

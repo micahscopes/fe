@@ -8,13 +8,14 @@ use common::{
 use driver::DriverDataBase;
 use driver::cli_target::{CliTarget, resolve_cli_target};
 use driver::project_target::dependency_target_mismatch;
+use hir::analysis::ty::ty_check::AuthoredOperation;
 use hir::hir_def::{HirIngot, TopLevelMod};
 use mir::build_runtime_package;
 use url::Url;
 
 use crate::BuildBackend;
 use crate::dependency_diagnostics::{
-    CompilationDiagnostics, emit_lowering_error, format_lowering_error,
+    CompilationDiagnostics, DependencyIssues, emit_lowering_error, format_lowering_error,
 };
 use crate::report::{
     copy_input_into_report, create_dir_all_utf8, create_report_staging_dir, enable_panic_report,
@@ -42,9 +43,24 @@ fn report_generation_error(
     db: &DriverDataBase,
     err: &driver::generation::GenerationError,
     report: Option<&ReportContext>,
+    reported: &mut HashSet<AuthoredOperation>,
 ) {
-    let message = err.located(db);
-    eprintln!("Error: {message}");
+    let start = err.individual_errors().find(|error| {
+        error
+            .authored_operation()
+            .is_none_or(|operation| !reported.contains(operation))
+    });
+    let starts_at_authored_diagnostic =
+        start.is_some_and(|error| error.authored_diagnostic().is_some());
+    let message = err.located_with_operations(db, reported);
+    if message.is_empty() {
+        return;
+    }
+    if starts_at_authored_diagnostic {
+        eprintln!("{message}");
+    } else {
+        eprintln!("Error: {message}");
+    }
     if let Some(report) = report {
         write_report_file(report, "errors/diagnostics.txt", &format!("{message}\n"));
     }
@@ -281,10 +297,13 @@ fn check_ingot_url(
         return true;
     }
 
-    if let Err(err) =
-        driver::generation::prepare_ingots_in_place(db, std::slice::from_ref(ingot_url))
+    let prepared =
+        driver::generation::prepare_ingots_by_package(db, std::slice::from_ref(ingot_url));
+    let mut seen = HashSet::new();
+    if !report_package_preparation_errors(db, report, &prepared, &mut seen)
+        .0
+        .is_empty()
     {
-        report_generation_error(db, &err, report);
         return true;
     }
 
@@ -294,7 +313,8 @@ fn check_ingot_url(
         dump_mir,
         report,
         &mut HashSet::new(),
-        &mut HashSet::new(),
+        &mut seen,
+        &rustc_hash::FxHashSet::default(),
     )
 }
 
@@ -375,37 +395,15 @@ fn check_workspace(
         ready_members.push(member_url);
     }
 
-    if let Err(err) = driver::generation::prepare_ingots_in_place(db, &ready_members) {
-        if ready_members.len() <= 1 {
-            report_generation_error(db, &err, report);
-            return true;
-        }
-        has_errors = true;
-        let mut reported_errors = HashSet::new();
-        for member_url in ready_members {
-            if let Err(member_err) =
-                driver::generation::prepare_ingots_in_place(db, std::slice::from_ref(&member_url))
-            {
-                let located = member_err.located(db);
-                if reported_errors.insert(located) {
-                    report_generation_error(db, &member_err, report);
-                }
-                continue;
-            }
-            let member_has_errors = check_ingot_and_dependencies(
-                db,
-                &member_url,
-                dump_mir,
-                report,
-                &mut checked,
-                &mut seen,
-            );
-            has_errors |= member_has_errors;
-        }
-        return has_errors;
-    }
+    let prepared = driver::generation::prepare_ingots_by_package(db, &ready_members);
+    let (failed, checked_operations) =
+        report_package_preparation_errors(db, report, &prepared, &mut seen);
+    has_errors |= !failed.is_empty();
 
     for member_url in ready_members {
+        if failed.contains(&member_url) {
+            continue;
+        }
         let member_has_errors = check_ingot_and_dependencies(
             db,
             &member_url,
@@ -413,11 +411,53 @@ fn check_workspace(
             report,
             &mut checked,
             &mut seen,
+            &checked_operations,
         );
         has_errors |= member_has_errors;
     }
 
     has_errors
+}
+
+fn report_package_preparation_errors(
+    db: &DriverDataBase,
+    report: Option<&ReportContext>,
+    prepared: &[(Url, Result<bool, driver::generation::GenerationError>)],
+    seen: &mut HashSet<Url>,
+) -> (HashSet<Url>, rustc_hash::FxHashSet<AuthoredOperation>) {
+    let checked_operations = prepared
+        .iter()
+        .filter_map(|(_, result)| result.as_ref().err())
+        .flat_map(driver::generation::GenerationError::individual_errors)
+        .filter_map(driver::generation::GenerationError::authored_operation)
+        .cloned()
+        .collect();
+    let mut reported = HashSet::new();
+    let failed: HashSet<_> = prepared
+        .iter()
+        .filter(|(_, outcome)| outcome.is_err())
+        .map(|(root, _)| root.clone())
+        .collect();
+    seen.extend(failed.iter().cloned());
+    for (root, result) in prepared {
+        if let Err(error) = result {
+            report_generation_error(db, error, report, &mut reported);
+            let diagnostics = DependencyIssues::collect_with_checked_operations(
+                db,
+                root,
+                seen,
+                &checked_operations,
+            );
+            if !diagnostics.is_empty() {
+                let diagnostics = diagnostics.format(db);
+                eprint!("{diagnostics}");
+                if let Some(report) = report {
+                    write_report_file(report, "errors/dependency_diagnostics.txt", &diagnostics);
+                }
+            }
+        }
+    }
+    (failed, checked_operations)
 }
 
 /// Checks the ingot at `ingot_url` whole, unless `checked` holds it, and type
@@ -434,6 +474,7 @@ fn check_ingot_and_dependencies(
     report: Option<&ReportContext>,
     checked: &mut HashSet<Url>,
     seen: &mut HashSet<Url>,
+    checked_operations: &rustc_hash::FxHashSet<AuthoredOperation>,
 ) -> bool {
     if !checked.insert(ingot_url.clone()) {
         return false;
@@ -450,7 +491,8 @@ fn check_ingot_and_dependencies(
         return true;
     }
 
-    let diagnostics = CompilationDiagnostics::for_ingot_with_seen(db, ingot, seen);
+    let diagnostics =
+        CompilationDiagnostics::for_ingot_with_seen(db, ingot, seen, checked_operations);
     let hir_has_errors = diagnostics.hir.has_errors(db);
     let mut has_errors = hir_has_errors;
 
@@ -525,7 +567,7 @@ fn check_single_file(
     // Try to get the file and check it for errors
     if let Some(file) = db.workspace().get(db, &file_url) {
         if let Err(err) = driver::generation::prepare_file(db, file) {
-            report_generation_error(db, &err, report);
+            report_generation_error(db, &err, report, &mut HashSet::new());
             return true;
         }
         let top_mod = db.top_mod(file);

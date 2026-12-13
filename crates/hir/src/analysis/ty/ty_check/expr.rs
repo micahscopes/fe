@@ -6800,4 +6800,14 @@ impl<'db> TyChecker<'db> {
             _ => None,
         }
     }
+
+    /// Whether the body runs at compile time, where compile-time-only values
+    /// are ordinary.
+    pub(super) fn is_compile_time_body(&self) -> bool {
+        match self.env.owner() {
+            BodyOwner::Func(function, _) => function.is_const(self.db),
+            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } => true,
+            _ => false,
+        }
+    }
 }

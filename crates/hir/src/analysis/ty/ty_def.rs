@@ -1994,6 +1994,10 @@ pub enum InvalidCause<'db> {
         request: crate::hir_def::ImplTrait<'db>,
     },
 
+    /// This projection requires a failed derive request while diagnosing its
+    /// package. The request owns the failure.
+    UnavailableDeriveRequest(crate::hir_def::ImplTrait<'db>),
+
     /// Lowering this type re-entered itself (a `lower_hir_ty` salsa cycle
     /// that converged without resolving). Most cyclic shapes are caught by
     /// dedicated checks (alias cycles, recursive types, cyclic trait
@@ -2237,6 +2241,7 @@ impl InvalidCause<'_> {
             InvalidCause::ConstEvalBodyCheck { .. } => "ConstEvalBodyCheck".into(),
             InvalidCause::ConstEvalPendingProvider { .. } => "ConstEvalPendingProvider".into(),
             InvalidCause::ConstEvalDeclaredOnly { .. } => "ConstEvalDeclaredOnly".into(),
+            InvalidCause::UnavailableDeriveRequest(_) => "UnavailableDeriveRequest".into(),
             InvalidCause::TypeLoweringCycle => "TypeLoweringCycle".into(),
             InvalidCause::TypeNormalizationLimit => "TypeNormalizationLimit".into(),
             InvalidCause::DivergentAssocTy => "DivergentAssocTy".into(),

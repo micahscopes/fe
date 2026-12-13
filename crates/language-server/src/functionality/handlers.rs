@@ -19,7 +19,7 @@ use resolver::{
     ResolutionHandler, Resolver,
     files::{FilesResolver, FilesResource},
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use url::Url;
 
 use super::{capabilities::server_capabilities, hover::hover_helper};
@@ -699,6 +699,33 @@ pub async fn handle_files_need_diagnostics(
         .map(|NeedsDiagnostics(uri)| backend.map_client_uri_to_internal(uri.clone()))
         .collect();
 
+    let mut checked_operations = FxHashSet::default();
+    let mut operation_diagnostics = rustc_hash::FxHashMap::default();
+    let mut participating_sources: Vec<_> = backend.generation_errors.iter().collect();
+    participating_sources.sort_by_key(|(source, _)| *source);
+    for (_, error) in participating_sources {
+        for failure in error.individual_errors() {
+            if let Some(operation) = failure.authored_operation()
+                && checked_operations.insert(operation.clone())
+            {
+                crate::lsp_diagnostics::add_generation_error(
+                    &backend.db,
+                    &mut operation_diagnostics,
+                    failure,
+                );
+            }
+        }
+    }
+    affected_urls.extend(
+        backend
+            .diagnostic_operations
+            .symmetric_difference(&checked_operations)
+            .filter_map(|operation| operation.file().url(&backend.db)),
+    );
+    backend
+        .diagnostic_operations
+        .clone_from(&checked_operations);
+
     let ingots_need_diagnostics: FxHashSet<_> = affected_urls
         .iter()
         .filter_map(|url| {
@@ -762,7 +789,9 @@ pub async fn handle_files_need_diagnostics(
             generation_error_diagnostics(&backend.db, ingot, error)
         } else {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                backend.db.diagnostics_for_ingot(ingot)
+                backend
+                    .db
+                    .diagnostics_for_ingot_with_operations(ingot, &checked_operations)
             })) {
                 Ok(map) => map,
                 Err(panic_info) => {
@@ -794,6 +823,13 @@ pub async fn handle_files_need_diagnostics(
         }
     }
 
+    let current_operation_urls = operation_diagnostics.keys().cloned().collect();
+    let previous_operation_urls = std::mem::replace(
+        &mut backend.operation_diagnostic_urls,
+        current_operation_urls,
+    );
+    affected_urls.extend(previous_operation_urls);
+    affected_urls.extend(backend.operation_diagnostic_urls.iter().cloned());
     for internal_uri in affected_urls {
         let mut diagnostics = backend
             .diagnostics_by_source
@@ -802,6 +838,9 @@ pub async fn handle_files_need_diagnostics(
             .flatten()
             .cloned()
             .collect::<Vec<_>>();
+        if let Some(mut owned) = operation_diagnostics.remove(&internal_uri) {
+            diagnostics.append(&mut owned);
+        }
         let uri = backend.map_internal_uri_to_client(internal_uri);
         map_related_info_uris(backend, &mut diagnostics);
         let diagnostics_params = async_lsp::lsp_types::PublishDiagnosticsParams {
