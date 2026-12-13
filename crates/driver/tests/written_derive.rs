@@ -4144,3 +4144,83 @@ const fn answer() -> bool {
         );
     }
 }
+
+#[test]
+fn family_refusal_labels_the_matching_local_provider() {
+    use std::fmt::Write;
+
+    let preamble = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+type Identity<T> = T
+type Word = Identity<u256>
+pub trait Sized2<const N: Word> { const fn n() -> u256 }
+struct P1 {}
+struct P2 {}
+struct S1 {}
+struct S2 {}
+"#;
+    let subjects = [("P1", "S1", "Alias1", 3), ("P2", "S2", "Alias2", 4)];
+    let mut db = new_db();
+    for (providers, requests, use_aliases) in [
+        (&[0][..], &[0][..], false),
+        (&[0, 1][..], &[0, 1][..], false),
+        (&[1, 0][..], &[0, 1][..], false),
+        (&[0, 1][..], &[1, 0][..], true),
+    ] {
+        let mut source = preamble.to_owned();
+        let mut headers = [(0, 0); 2];
+        for &index in providers {
+            let (provider, _, alias, value) = subjects[index];
+            let header = format!("impl Derive<trait Sized2<{value}>> for {provider}");
+            headers[index] = (source.len(), source.len() + header.len());
+            writeln!(source, "{header} {{\n    const fn derive(_ ty: Type) -> Code<Item> {{ quote {{ const fn n() -> u256 {{ {value} }} }} }}\n}}").unwrap();
+            if use_aliases {
+                writeln!(source, "type {alias} = {provider}").unwrap();
+            }
+        }
+        let mut requested_at = [0; 2];
+        for &index in requests {
+            let (provider, subject, alias, value) = subjects[index];
+            let written = if use_aliases { alias } else { provider };
+            requested_at[index] = source.len();
+            writeln!(
+                source,
+                "impl Sized2<{value}> for {subject} with ({written})"
+            )
+            .unwrap();
+        }
+        source.push_str("fn unrelated() -> u256 { false }\n");
+
+        let file = load_standalone(&mut db, "family_provider_ownership", &source);
+        let failure = prepare_file(&mut db, file).expect_err("the family cannot form");
+        let report = failure.located(&db);
+        assert!(!report.contains("19-0000"), "{report}");
+        assert_eq!(report.matches("error[8-0000]").count(), 1, "{report}");
+        let family: Vec<_> = failure
+            .individual_errors()
+            .filter_map(GenerationError::authored_diagnostic)
+            .filter(|diag| diag.error_code.to_string() == "3-0098")
+            .collect();
+        assert_eq!(family.len(), providers.len(), "{report}");
+        for &index in requests {
+            let (start, end) = headers[index];
+            let diagnostic = family.iter().find(|diag| {
+                diag.first_span().is_some_and(|span| {
+                    span.file == file && (start..end).contains(&usize::from(span.range.start()))
+                })
+            });
+            let diagnostic = diagnostic.unwrap_or_else(|| panic!("{report}"));
+            let labels: Vec<_> = diagnostic
+                .sub_diagnostics
+                .iter()
+                .filter(|label| label.message == "derive requested here")
+                .map(|label| {
+                    let span = label.span.as_ref().unwrap();
+                    (span.file, usize::from(span.range.start()))
+                })
+                .collect();
+            assert_eq!(labels, [(file, requested_at[index])], "{report}");
+        }
+        assert!(db.generation_inputs().is_empty(&db));
+    }
+}
