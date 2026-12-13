@@ -1,0 +1,1981 @@
+//! End-to-end acceptance tests for written derive providers over `core::derive::Derive`
+//! and `core::meta::Type` in the single-database three-stage pipeline.
+
+use std::path::Path;
+
+use common::{
+    InputDb,
+    diagnostics::Severity,
+    file::File,
+    stdlib::{HasBuiltinCore, HasBuiltinStd},
+};
+use fe_driver::{
+    DriverDataBase,
+    generation::{GenerationError, prepare_file, prepare_ingots},
+    init_ingot,
+};
+use hir::{
+    analysis::{
+        semantic::{EvalOutcome, GenericSubst, eval_body_owner_const_with_args},
+        ty::ty_check::BodyOwner,
+    },
+    hir_def::Func,
+};
+use url::Url;
+
+fn new_db() -> DriverDataBase {
+    let mut db = DriverDataBase::default();
+    db.initialize_builtin_core();
+    db.initialize_builtin_std();
+    db
+}
+
+fn assert_parses_cleanly(label: &str, source: &str) {
+    let (_, errors) = parser::parse_source_file(source, parser::RecoveryMode::Recover);
+    assert!(
+        errors.is_empty(),
+        "test source `{label}` must parse cleanly without syntax errors: {errors:?}"
+    );
+}
+
+fn load_standalone(db: &mut DriverDataBase, name: &str, source: &str) -> File {
+    assert_parses_cleanly(name, source);
+    let url = Url::parse(&format!("file:///written-derive-test/{name}.fe")).unwrap();
+    db.workspace().touch(db, url, Some(source.to_owned()))
+}
+
+fn prepare_and_check_standalone(db: &mut DriverDataBase, name: &str, source: &str) -> File {
+    let file = load_standalone(db, name, source);
+    let prepared = prepare_file(db, file).unwrap_or_else(|err| {
+        panic!(
+            "unexpected generation error in {name}:\n{}",
+            err.located(db)
+        )
+    });
+    assert!(
+        prepared,
+        "expected `{name}` to observe and prepare at least one derive request"
+    );
+    let diags = collect_file_diagnostics(db, file);
+    assert!(
+        diags.is_empty(),
+        "unexpected diagnostics in {name}:\n{diags}"
+    );
+    file
+}
+
+fn collect_file_diagnostics(db: &DriverDataBase, file: File) -> String {
+    let ingot = db.top_mod(file).ingot(db);
+    let hir = db.run_on_ingot(ingot);
+    if hir.has_errors(db) {
+        return hir.format_diags(db);
+    }
+    let semantic = db.mir_diagnostics_for_ingot(ingot);
+    if semantic
+        .iter()
+        .any(|diagnostic| diagnostic.severity == Severity::Error)
+    {
+        return db.format_complete_diagnostics(&semantic);
+    }
+    String::new()
+}
+
+fn collect_ingot_diagnostics(db: &DriverDataBase, ingot_url: &Url) -> String {
+    let ingot = db
+        .workspace()
+        .containing_ingot(db, ingot_url.clone())
+        .expect("ingot in workspace");
+    let hir = db.run_on_ingot(ingot);
+    if hir.has_errors(db) {
+        return hir.format_diags(db);
+    }
+    let semantic = db.mir_diagnostics_for_ingot(ingot);
+    if semantic
+        .iter()
+        .any(|diagnostic| diagnostic.severity == Severity::Error)
+    {
+        return db.format_complete_diagnostics(&semantic);
+    }
+    String::new()
+}
+
+fn find_func<'db>(db: &'db DriverDataBase, file: File, name: &str) -> Func<'db> {
+    db.top_mod(file)
+        .all_funcs(db)
+        .iter()
+        .copied()
+        .find(|func| {
+            func.name(db)
+                .to_opt()
+                .is_some_and(|ident| ident.data(db) == name)
+        })
+        .unwrap_or_else(|| panic!("missing function `{name}`"))
+}
+
+fn eval_const(db: &DriverDataBase, file: File, name: &str) -> String {
+    let owner = BodyOwner::Func(find_func(db, file, name), None);
+    match eval_body_owner_const_with_args(
+        db,
+        owner,
+        GenericSubst::for_body_owner(db, owner, Vec::new()),
+        Vec::new(),
+    ) {
+        EvalOutcome::Ready(value) => value.pretty_print(db),
+        outcome => panic!("failed to evaluate `{name}`: {outcome:?}"),
+    }
+}
+
+fn write_package(dir: &Path, name: &str, deps: &[(&str, &str)], files: &[(&str, &str)]) -> Url {
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let mut toml = format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+    if !deps.is_empty() {
+        toml.push_str("\n[dependencies]\n");
+        for (dep_name, dep_path) in deps {
+            toml.push_str(&format!("{dep_name} = {{ path = \"{dep_path}\" }}\n"));
+        }
+    }
+    std::fs::write(dir.join("fe.toml"), toml).unwrap();
+    for (rel, content) in files {
+        if rel.ends_with(".fe") {
+            assert_parses_cleanly(&format!("{name}/{rel}"), content);
+        }
+        let full = dir.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(full, content).unwrap();
+    }
+    Url::from_directory_path(dir.canonicalize().unwrap()).unwrap()
+}
+
+#[test]
+fn eq_hash_default_written_derives_cover_structs_enums_tuples_and_generics() {
+    let source = r#"use core::derive::Derive
+use core::meta::{
+    Arm, Code, Expr, Init, Item, Type,
+    construct, construct_variant, empty, field, field_binding, field_count, field_type,
+    is_enum, is_unit_variant, push_init, type_pat, variant, variant_count, variant_field,
+    variant_field_count, variant_index, variant_pat,
+}
+
+pub trait EqVal {
+    const fn eq_val(self, _ other: Self) -> bool
+}
+
+pub trait HashVal {
+    const fn hash_val(self) -> u256
+}
+
+pub trait DefaultVal {
+    const fn default_val() -> Self
+}
+
+impl EqVal for u256 {
+    const fn eq_val(self, _ other: Self) -> bool { self == other }
+}
+impl EqVal for bool {
+    const fn eq_val(self, _ other: Self) -> bool { self == other }
+}
+impl HashVal for u256 {
+    const fn hash_val(self) -> u256 { self * 31 + 7 }
+}
+impl HashVal for bool {
+    const fn hash_val(self) -> u256 { if self { 19 } else { 11 } }
+}
+impl DefaultVal for u256 {
+    const fn default_val() -> Self { 0 }
+}
+impl DefaultVal for bool {
+    const fn default_val() -> Self { false }
+}
+
+pub struct EqDerive {}
+pub struct HashDerive {}
+pub struct DefaultDerive {}
+
+impl Derive<trait EqVal> for EqDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        if is_enum(ty) {
+            var arms: Code<Arm> = empty<Arm>()
+            var vi: usize = 0
+            while vi < variant_count(ty) {
+                let v = variant(ty, vi)
+                let lhs = variant_pat(v, 0)
+                let rhs = variant_pat(v, 1)
+                var cmp: Code<Expr> = quote { true }
+                var fi: usize = 0
+                while fi < variant_field_count(v) {
+                    let f = variant_field(v, fi)
+                    let a = field_binding(f, 0)
+                    let b = field_binding(f, 1)
+                    cmp = quote { ${cmp} && ${a}.eq_val(${b}) }
+                    fi = fi + 1
+                }
+                arms = quote(other) {
+                    ${arms}
+                    ${lhs} => match other {
+                        ${rhs} => ${cmp}
+                        _ => false
+                    }
+                }
+                vi = vi + 1
+            }
+            quote {
+                const fn eq_val(self, _ other: Self) -> bool {
+                    match self { ${arms} }
+                }
+            }
+        } else {
+            let lhs = type_pat(ty, 0)
+            let rhs = type_pat(ty, 1)
+            var cmp: Code<Expr> = quote { true }
+            var fi: usize = 0
+            while fi < field_count(ty) {
+                let f = field(ty, fi)
+                let a = field_binding(f, 0)
+                let b = field_binding(f, 1)
+                cmp = quote { ${cmp} && ${a}.eq_val(${b}) }
+                fi = fi + 1
+            }
+            quote {
+                const fn eq_val(self, _ other: Self) -> bool {
+                    let ${lhs} = self
+                    let ${rhs} = other
+                    ${cmp}
+                }
+            }
+        }
+    }
+}
+
+impl Derive<trait HashVal> for HashDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        if is_enum(ty) {
+            var arms: Code<Arm> = empty<Arm>()
+            var vi: usize = 0
+            while vi < variant_count(ty) {
+                let v = variant(ty, vi)
+                let pat = variant_pat(v, 0)
+                let tag: u256 = variant_index(v) as u256 + 1
+                var acc: Code<Expr> = quote { ${tag} }
+                var fi: usize = 0
+                while fi < variant_field_count(v) {
+                    let f = variant_field(v, fi)
+                    let b = field_binding(f, 0)
+                    acc = quote { (${acc} * 131) + ${b}.hash_val() }
+                    fi = fi + 1
+                }
+                arms = quote {
+                    ${arms}
+                    ${pat} => ${acc}
+                }
+                vi = vi + 1
+            }
+            quote {
+                const fn hash_val(self) -> u256 {
+                    match self { ${arms} }
+                }
+            }
+        } else {
+            let pat = type_pat(ty, 0)
+            var acc: Code<Expr> = quote { 17 }
+            var fi: usize = 0
+            while fi < field_count(ty) {
+                let f = field(ty, fi)
+                let b = field_binding(f, 0)
+                acc = quote { (${acc} * 131) + ${b}.hash_val() }
+                fi = fi + 1
+            }
+            quote {
+                const fn hash_val(self) -> u256 {
+                    let ${pat} = self
+                    ${acc}
+                }
+            }
+        }
+    }
+}
+
+impl Derive<trait DefaultVal> for DefaultDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        if is_enum(ty) {
+            let v = variant(ty, 0)
+            var inits: Code<Init> = empty<Init>()
+            if !is_unit_variant(v) {
+                var fi: usize = 0
+                while fi < variant_field_count(v) {
+                    let ft = field_type(variant_field(v, fi))
+                    inits = push_init(inits, quote { <${ft} as DefaultVal>::default_val() })
+                    fi = fi + 1
+                }
+            }
+            let body = construct_variant(v, inits)
+            quote {
+                const fn default_val() -> Self { ${body} }
+            }
+        } else {
+            var inits: Code<Init> = empty<Init>()
+            var fi: usize = 0
+            while fi < field_count(ty) {
+                let ft = field_type(field(ty, fi))
+                inits = push_init(inits, quote { <${ft} as DefaultVal>::default_val() })
+                fi = fi + 1
+            }
+            let body = construct(ty, inits)
+            quote {
+                const fn default_val() -> Self { ${body} }
+            }
+        }
+    }
+}
+
+pub struct Pair<A, B> {
+    pub a: A,
+    pub b: B,
+}
+
+impl<A: EqVal, B: EqVal> EqVal for Pair<A, B> with (EqDerive)
+impl<A: HashVal, B: HashVal> HashVal for Pair<A, B> with (HashDerive)
+impl<A: DefaultVal, B: DefaultVal> DefaultVal for Pair<A, B> with (DefaultDerive)
+
+pub enum Shape<T> {
+    Empty,
+    Tuple(T, bool),
+    Record { tag: u256, item: T },
+}
+
+impl<T: EqVal> EqVal for Shape<T> with (EqDerive)
+impl<T: HashVal> HashVal for Shape<T> with (HashDerive)
+impl<T: DefaultVal> DefaultVal for Shape<T> with (DefaultDerive)
+
+impl EqVal for () with (EqDerive)
+impl<T: EqVal> EqVal for (T,) with (EqDerive)
+impl<A: EqVal, B: EqVal> EqVal for (A, B) with (EqDerive)
+impl DefaultVal for () with (DefaultDerive)
+impl<T: DefaultVal> DefaultVal for (T,) with (DefaultDerive)
+impl<A: DefaultVal, B: DefaultVal> DefaultVal for (A, B) with (DefaultDerive)
+
+pub const fn check_all() -> bool {
+    let p1 = Pair { a: 3, b: true }
+    let p2 = Pair { a: 3, b: true }
+    let p3 = Pair { a: 4, b: true }
+    let pd = <Pair<u256, bool> as DefaultVal>::default_val()
+
+    let e0 = <Shape<u256> as DefaultVal>::default_val()
+    let e1 = Shape::Tuple(9, true)
+    let e2 = Shape::Tuple(9, false)
+    let e3 = Shape::Record { tag: 5, item: 9 }
+    let e4 = Shape::Record { tag: 5, item: 9 }
+
+    let u0 = <() as DefaultVal>::default_val()
+    let s1 = <(u256,) as DefaultVal>::default_val()
+    let t2 = <(u256, bool) as DefaultVal>::default_val()
+
+    p1.eq_val(p2)
+        && !p1.eq_val(p3)
+        && p1.hash_val() == p2.hash_val()
+        && p1.hash_val() != p3.hash_val()
+        && pd.eq_val(Pair { a: 0, b: false })
+        && e0.eq_val(Shape::Empty)
+        && !e1.eq_val(e2)
+        && e3.eq_val(e4)
+        && e3.hash_val() == e4.hash_val()
+        && e0.hash_val() != e1.hash_val()
+        && u0.eq_val(())
+        && s1.eq_val((0,))
+        && t2.eq_val((0, false))
+        && (7, true).eq_val((7, true))
+        && !(7, true).eq_val((7, false))
+}
+"#;
+    let mut db = new_db();
+    let file = prepare_and_check_standalone(&mut db, "eq_hash_default", source);
+    assert_eq!(eval_const(&db, file, "check_all"), "true");
+}
+
+#[test]
+fn concrete_abi_encoding_checks_encoded_words_and_rejects_wrong_field_type() {
+    let valid_source = r#"use core::derive::Derive
+use core::meta::{
+    Arm, Code, Expr, Item, Type,
+    empty, field, field_binding, field_count, field_type, is_enum,
+    type_pat, variant, variant_count, variant_field, variant_field_count, variant_index,
+    variant_pat,
+}
+
+pub struct WordBuf {
+    pub w0: u256,
+    pub w1: u256,
+    pub w2: u256,
+    pub w3: u256,
+    pub len: usize,
+}
+impl core::Copy for WordBuf {}
+
+impl WordBuf {
+    pub const fn new() -> Self {
+        WordBuf { w0: 0, w1: 0, w2: 0, w3: 0, len: 0 }
+    }
+
+    pub const fn push(self, _ word: u256) -> Self {
+        var next = self
+        if next.len == 0 {
+            next.w0 = word
+        } else if next.len == 1 {
+            next.w1 = word
+        } else if next.len == 2 {
+            next.w2 = word
+        } else {
+            next.w3 = word
+        }
+        next.len = next.len + 1
+        next
+    }
+}
+
+pub trait AbiWords {
+    type Repr
+    const fn encode_words(self, _ buf: WordBuf) -> WordBuf
+}
+
+impl AbiWords for u256 {
+    type Repr = u256
+    const fn encode_words(self, _ buf: WordBuf) -> WordBuf {
+        buf.push(self)
+    }
+}
+
+impl AbiWords for bool {
+    type Repr = bool
+    const fn encode_words(self, _ buf: WordBuf) -> WordBuf {
+        buf.push(if self { 1 } else { 0 })
+    }
+}
+
+pub struct AbiDerive {}
+
+impl Derive<trait AbiWords> for AbiDerive {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        quote {
+            type Repr = ${ty}
+        }
+    }
+
+    const fn derive(_ ty: Type) -> Code<Item> {
+        if is_enum(ty) {
+            var arms: Code<Arm> = empty<Arm>()
+            var vi: usize = 0
+            while vi < variant_count(ty) {
+                let v = variant(ty, vi)
+                let pat = variant_pat(v, 0)
+                let disc: u256 = variant_index(v) as u256
+                var step: Code<Expr> = quote(buf) { buf.push(${disc}) }
+                var fi: usize = 0
+                while fi < variant_field_count(v) {
+                    let f = variant_field(v, fi)
+                    let b = field_binding(f, 0)
+                    step = quote(buf) { ${b}.encode_words(${step}) }
+                    fi = fi + 1
+                }
+                arms = quote(buf) {
+                    ${arms}
+                    ${pat} => ${step}
+                }
+                vi = vi + 1
+            }
+            quote {
+                const fn encode_words(self, _ buf: WordBuf) -> WordBuf {
+                    match self { ${arms} }
+                }
+            }
+        } else {
+            let pat = type_pat(ty, 0)
+            var step: Code<Expr> = quote(buf) { buf }
+            var fi: usize = 0
+            while fi < field_count(ty) {
+                let f = field(ty, fi)
+                let b = field_binding(f, 0)
+                step = quote(buf) { ${b}.encode_words(${step}) }
+                fi = fi + 1
+            }
+            quote {
+                const fn encode_words(self, _ buf: WordBuf) -> WordBuf {
+                    let ${pat} = self
+                    ${step}
+                }
+            }
+        }
+    }
+}
+
+pub struct Transfer<T> {
+    pub to: T,
+    pub amount: u256,
+    pub flag: bool,
+}
+
+impl<T: AbiWords> AbiWords for Transfer<T> with (AbiDerive)
+
+pub enum Call {
+    Ping,
+    Move(u256, bool),
+}
+
+impl AbiWords for Call with (AbiDerive)
+impl<A: AbiWords, B: AbiWords> AbiWords for (A, B) with (AbiDerive)
+
+pub const fn check_encoded_words() -> bool {
+    let t = Transfer { to: 11, amount: 22, flag: true }
+    let b1 = t.encode_words(WordBuf::new())
+    let b2 = Call::Move(77, false).encode_words(WordBuf::new())
+    let b3 = (5, true).encode_words(WordBuf::new())
+
+    b1.len == 3 && b1.w0 == 11 && b1.w1 == 22 && b1.w2 == 1
+        && b2.len == 3 && b2.w0 == 1 && b2.w1 == 77 && b2.w2 == 0
+        && b3.len == 2 && b3.w0 == 5 && b3.w1 == 1
+}
+"#;
+    let mut db = new_db();
+    let file = prepare_and_check_standalone(&mut db, "abi_words_ok", valid_source);
+    assert_eq!(eval_const(&db, file, "check_encoded_words"), "true");
+
+    // Wrong-field-type failure: a field type without AbiWords fails ordinary type checking.
+    let bad_source = format!(
+        "{valid_source}\nstruct Opaque {{ raw: u8 }}\nstruct Bad {{ x: Opaque }}\nimpl AbiWords for Bad with (AbiDerive)\n"
+    );
+    let mut bad_db = new_db();
+    let bad_file = load_standalone(&mut bad_db, "abi_words_bad_field", &bad_source);
+    prepare_file(&mut bad_db, bad_file).expect("generation should emit body for type check");
+    let diags = collect_file_diagnostics(&bad_db, bad_file);
+    assert!(
+        !diags.is_empty(),
+        "missing AbiWords bound on field type must fail ordinary conformance check"
+    );
+}
+
+#[test]
+fn nested_same_package_derives_match_across_both_declaration_orders() {
+    let preamble = r#"use core::derive::Derive
+use core::meta::{Code, Expr, Item, Type, field, field_count}
+
+pub trait Weight {
+    const fn weight(self) -> u256
+}
+
+impl Weight for u256 {
+    const fn weight(self) -> u256 { self }
+}
+
+pub struct WeightDerive {}
+
+impl Derive<trait Weight> for WeightDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        var expr: Code<Expr> = quote { 0 }
+        var i: usize = 0
+        while i < field_count(ty) {
+            let f = field(ty, i)
+            expr = quote { ${expr} + self.${f}.weight() }
+            i = i + 1
+        }
+        quote {
+            const fn weight(self) -> u256 { ${expr} }
+        }
+    }
+}
+
+pub struct Inner { pub x: u256, pub y: u256 }
+pub struct Outer { pub inner: Inner, pub z: u256 }
+"#;
+    let check_fn = r#"
+pub const fn total() -> u256 {
+    Outer { inner: Inner { x: 10, y: 20 }, z: 12 }.weight()
+}
+"#;
+    let inner_first = format!(
+        "{preamble}\nimpl Weight for Inner with (WeightDerive)\nimpl Weight for Outer with (WeightDerive)\n{check_fn}"
+    );
+    let outer_first = format!(
+        "{preamble}\nimpl Weight for Outer with (WeightDerive)\nimpl Weight for Inner with (WeightDerive)\n{check_fn}"
+    );
+
+    let mut db1 = new_db();
+    let f1 = prepare_and_check_standalone(&mut db1, "nested_inner_first", &inner_first);
+    let mut db2 = new_db();
+    let f2 = prepare_and_check_standalone(&mut db2, "nested_outer_first", &outer_first);
+
+    assert_eq!(eval_const(&db1, f1, "total"), "42");
+    assert_eq!(eval_const(&db2, f2, "total"), "42");
+}
+
+#[test]
+fn closed_interface_coherence_rejects_overlap_before_body_provider_runs_in_both_orders() {
+    let preamble = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+pub trait Tag {
+    const fn tag(self) -> u256
+}
+
+pub struct ExplodingDerive {}
+pub struct ExplodingDeriveB {}
+
+impl Derive<trait Tag> for ExplodingDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let _boom: u256 = 1 / 0
+        quote {
+            const fn tag(self) -> u256 { 1 }
+        }
+    }
+}
+
+impl Derive<trait Tag> for ExplodingDeriveB {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        var i: usize = 0
+        while i < 100000000 {
+            i = i + 1
+        }
+        quote {
+            const fn tag(self) -> u256 { 2 }
+        }
+    }
+}
+
+pub struct Target {}
+"#;
+    let cases = [
+        (
+            "authored_before_derive",
+            format!(
+                "{preamble}\nimpl Tag for Target {{ const fn tag(self) -> u256 {{ 9 }} }}\nimpl Tag for Target with (ExplodingDerive)\n"
+            ),
+        ),
+        (
+            "derive_before_authored",
+            format!(
+                "{preamble}\nimpl Tag for Target with (ExplodingDerive)\nimpl Tag for Target {{ const fn tag(self) -> u256 {{ 9 }} }}\n"
+            ),
+        ),
+        (
+            "two_overlapping_derives",
+            format!(
+                "{preamble}\nimpl Tag for Target with (ExplodingDerive)\nimpl Tag for Target with (ExplodingDeriveB)\n"
+            ),
+        ),
+    ];
+
+    for (name, source) in cases {
+        let mut db = new_db();
+        let file = load_standalone(&mut db, name, &source);
+        let err = prepare_file(&mut db, file)
+            .expect_err("overlapping impls must be rejected before body provider evaluation");
+        assert!(
+            err.cause.contains("conflicting trait implementations"),
+            "{name}: expected conflicting trait implementations diagnostic, got: {}",
+            err.cause
+        );
+        assert!(
+            !err.cause.contains("division by zero") && !err.cause.contains("step limit"),
+            "{name}: body provider must not have been evaluated before coherence check, got: {}",
+            err.cause
+        );
+        assert!(
+            !err.related.is_empty(),
+            "{name}: conflict diagnostic must include both impl locations, got: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn forwarding_provider_dispatches_through_written_trait_family_key() {
+    let source = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type, field_count}
+
+pub trait Count {
+    const fn count() -> usize
+}
+
+pub struct Base {}
+pub struct Via<D> {}
+
+impl Derive<trait Count> for Base {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let n = field_count(ty)
+        quote {
+            const fn count() -> usize { ${n} }
+        }
+    }
+}
+
+impl<P: * -> Constraint, D: Derive<P>> Derive<P> for Via<D> {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        D::interface(ty)
+    }
+
+    const fn derive(_ ty: Type) -> Code<Item> {
+        D::derive(ty)
+    }
+}
+
+pub struct Triple {
+    pub a: u256,
+    pub b: u256,
+    pub c: u256,
+}
+
+impl Count for Triple with (Via<Base>)
+
+pub const fn answer() -> usize {
+    <Triple as Count>::count()
+}
+"#;
+    let mut db = new_db();
+    let file = prepare_and_check_standalone(&mut db, "forwarding_via", source);
+    assert_eq!(eval_const(&db, file, "answer"), "3");
+}
+
+#[test]
+fn stage_one_interface_is_consumed_by_returned_bodies_and_blocked_from_provider_probing() {
+    let preamble = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type, field_type, field}
+
+pub trait Schema {
+    type Repr
+    const fn make_repr() -> Self::Repr
+}
+
+pub struct Pair { pub a: u256, pub b: u256 }
+pub struct Inner { pub p: Pair }
+pub struct Outer { pub inner: Inner }
+
+pub struct InnerDerive {}
+impl Derive<trait Schema> for InnerDerive {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let f0 = field_type(field(ty, 0))
+        quote {
+            type Repr = ${f0}
+        }
+    }
+
+    const fn derive(_ ty: Type) -> Code<Item> {
+        quote {
+            const fn make_repr() -> Self::Repr {
+                Pair { a: 10, b: 32 }
+            }
+        }
+    }
+}
+
+pub struct OuterDerive {}
+impl Derive<trait Schema> for OuterDerive {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        quote {
+            type Repr = (<Inner as Schema>::Repr, u256)
+        }
+    }
+
+    const fn derive(_ ty: Type) -> Code<Item> {
+        quote {
+            const fn make_repr() -> Self::Repr {
+                (<Inner as Schema>::make_repr(), 7)
+            }
+        }
+    }
+}
+"#;
+    let check_fn = r#"
+pub const fn answer() -> u256 {
+    let (p, extra) = <Outer as Schema>::make_repr()
+    p.a + p.b + extra
+}
+"#;
+
+    for (name, headers) in [
+        (
+            "stage1_returned_inner_first",
+            "impl Schema for Inner with (InnerDerive)\nimpl Schema for Outer with (OuterDerive)\n",
+        ),
+        (
+            "stage1_returned_outer_first",
+            "impl Schema for Outer with (OuterDerive)\nimpl Schema for Inner with (InnerDerive)\n",
+        ),
+    ] {
+        let source = format!("{preamble}\n{headers}\n{check_fn}");
+        let mut db = new_db();
+        let file = prepare_and_check_standalone(&mut db, name, &source);
+        assert_eq!(eval_const(&db, file, "answer"), "49");
+    }
+
+    // Authored Stage-2 provider code must NOT be able to demand-read or probe a
+    // same-package sibling's Stage-1 interface in either declaration order.
+    let probe_preamble = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type, field_count, type_of}
+
+pub trait Sibling {
+    type Repr
+}
+pub trait Consumer {
+    const fn value() -> usize
+}
+pub struct Pair { pub a: u256, pub b: u256 }
+pub struct A {}
+pub struct B {}
+
+pub struct SiblingProv {}
+impl Derive<trait Sibling> for SiblingProv {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        quote { type Repr = Pair }
+    }
+}
+
+pub struct ProbingStage2Prov {}
+impl Derive<trait Consumer> for ProbingStage2Prov {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let n = field_count(type_of<<A as Sibling>::Repr>())
+        quote {
+            const fn value() -> usize { ${n} }
+        }
+    }
+}
+"#;
+    for (name, headers) in [
+        (
+            "stage2_probe_sibling_first",
+            "impl Sibling for A with (SiblingProv)\nimpl Consumer for B with (ProbingStage2Prov)\n",
+        ),
+        (
+            "stage2_probe_consumer_first",
+            "impl Consumer for B with (ProbingStage2Prov)\nimpl Sibling for A with (SiblingProv)\n",
+        ),
+    ] {
+        let source = format!("{probe_preamble}\n{headers}");
+        let mut db = new_db();
+        let file = load_standalone(&mut db, name, &source);
+        let err = prepare_file(&mut db, file).expect_err(
+            "Stage-2 authored provider must not read same-package sibling derived interface",
+        );
+        assert!(
+            err.cause.contains("unfinished") && !err.related.is_empty(),
+            "{name}: expected two-span pending sibling diagnostic, got cause={}, related={:?}",
+            err.cause,
+            err.related
+        );
+    }
+
+    // Stage-1 interface emitting a fn must be rejected.
+    let bad_interface = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+pub trait Tr {
+    const fn f() -> u256
+}
+pub struct Prov {}
+impl Derive<trait Tr> for Prov {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        quote {
+            const fn f() -> u256 { 1 }
+        }
+    }
+}
+pub struct S {}
+impl Tr for S with (Prov)
+"#;
+    let mut bad_iface_db = new_db();
+    let bad_iface_file = load_standalone(&mut bad_iface_db, "bad_stage1_fn", bad_interface);
+    let err = prepare_file(&mut bad_iface_db, bad_iface_file)
+        .expect_err("Stage-1 interface emitting fn must be rejected");
+    assert!(
+        err.cause.contains("interface")
+            || err.cause.contains("associated type")
+            || err.cause.contains("stage"),
+        "unexpected Stage-1 boundary error: {}",
+        err.cause
+    );
+
+    // Stage-2 derive emitting an associated type must be rejected.
+    let bad_derive = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+pub trait Tr {
+    type Out
+}
+pub struct Prov {}
+impl Derive<trait Tr> for Prov {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        quote {
+            type Out = u256
+        }
+    }
+}
+pub struct S {}
+impl Tr for S with (Prov)
+"#;
+    let mut bad_derive_db = new_db();
+    let bad_derive_file = load_standalone(&mut bad_derive_db, "bad_stage2_type", bad_derive);
+    let err = prepare_file(&mut bad_derive_db, bad_derive_file)
+        .expect_err("Stage-2 derive emitting associated type must be rejected");
+    assert!(
+        err.cause.contains("interface")
+            || err.cause.contains("associated type")
+            || err.cause.contains("derive"),
+        "unexpected Stage-2 boundary error: {}",
+        err.cause
+    );
+}
+
+#[test]
+fn multi_file_package_request_identity_survives_reorder_and_removal() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    let pkg_url = write_package(
+        &root.join("multi"),
+        "multi",
+        &[],
+        &[
+            (
+                "src/lib.fe",
+                r#"use core::derive::Derive
+use core::meta::{Code, Item, Type, field_count}
+
+pub trait Fields {
+    type SelfTy
+    const fn fields() -> usize
+}
+
+pub struct FieldsProv {}
+
+impl Derive<trait Fields> for FieldsProv {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        quote { type SelfTy = ${ty} }
+    }
+
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let n = field_count(ty)
+        quote {
+            const fn fields() -> usize { ${n} }
+        }
+    }
+}
+
+pub const fn total_all() -> usize {
+    <alpha::One as Fields>::fields()
+        + <alpha::Two as Fields>::fields()
+        + <beta::Three as Fields>::fields()
+        + <beta::Four as Fields>::fields()
+}
+"#,
+            ),
+            (
+                "src/alpha.fe",
+                r#"use ingot::{Fields, FieldsProv}
+
+pub struct One { pub a: u256 }
+pub struct Two { pub a: u256, pub b: u256 }
+
+impl Fields for One with (FieldsProv)
+impl Fields for Two with (FieldsProv)
+"#,
+            ),
+            (
+                "src/beta.fe",
+                r#"use ingot::{Fields, FieldsProv}
+
+pub struct Three { pub a: u256, pub b: u256, pub c: u256 }
+pub struct Four { pub a: u256, pub b: u256, pub c: u256, pub d: u256 }
+
+impl Fields for Three with (FieldsProv)
+impl Fields for Four with (FieldsProv)
+"#,
+            ),
+        ],
+    );
+
+    let mut db = new_db();
+    assert!(!init_ingot(&mut db, &pkg_url));
+    prepare_ingots(&mut db, std::slice::from_ref(&pkg_url))
+        .unwrap_or_else(|err| panic!("initial multi-file prepare failed: {}", err.located(&db)));
+    assert!(collect_ingot_diagnostics(&db, &pkg_url).is_empty());
+
+    let lib_url = pkg_url.join("src/lib.fe").unwrap();
+    let alpha_url = pkg_url.join("src/alpha.fe").unwrap();
+    let beta_url = pkg_url.join("src/beta.fe").unwrap();
+    let lib_file = db.workspace().get(&db, &lib_url).unwrap();
+    assert_eq!(eval_const(&db, lib_file, "total_all"), "10");
+
+    // Reorder headers in alpha.fe and remove one header from beta.fe in place.
+    db.workspace().update(
+        &mut db,
+        alpha_url,
+        r#"use ingot::{Fields, FieldsProv}
+
+pub struct Two { pub a: u256, pub b: u256 }
+pub struct One { pub a: u256 }
+
+impl Fields for Two with (FieldsProv)
+impl Fields for One with (FieldsProv)
+"#
+        .to_string(),
+    );
+    db.workspace().update(
+        &mut db,
+        beta_url,
+        r#"use ingot::{Fields, FieldsProv}
+
+pub struct Three { pub a: u256, pub b: u256, pub c: u256 }
+pub struct Four { pub a: u256, pub b: u256, pub c: u256, pub d: u256 }
+
+impl Fields for Three with (FieldsProv)
+"#
+        .to_string(),
+    );
+    db.workspace().update(
+        &mut db,
+        lib_url.clone(),
+        r#"use core::derive::Derive
+use core::meta::{Code, Item, Type, field_count}
+
+pub trait Fields {
+    type SelfTy
+    const fn fields() -> usize
+}
+
+pub struct FieldsProv {}
+
+impl Derive<trait Fields> for FieldsProv {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        quote { type SelfTy = ${ty} }
+    }
+
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let n = field_count(ty)
+        quote {
+            const fn fields() -> usize { ${n} }
+        }
+    }
+}
+
+pub const fn total_remaining() -> usize {
+    <alpha::One as Fields>::fields()
+        + <alpha::Two as Fields>::fields()
+        + <beta::Three as Fields>::fields()
+}
+"#
+        .to_string(),
+    );
+
+    prepare_ingots(&mut db, std::slice::from_ref(&pkg_url)).unwrap_or_else(|err| {
+        panic!(
+            "incremental multi-file prepare failed: {}",
+            err.located(&db)
+        )
+    });
+    assert!(collect_ingot_diagnostics(&db, &pkg_url).is_empty());
+    let lib_file = db.workspace().get(&db, &lib_url).unwrap();
+    assert_eq!(eval_const(&db, lib_file, "total_remaining"), "6");
+}
+
+#[test]
+fn bumpers_reject_requires_override_and_demanded_pending_sibling_reads_with_two_spans() {
+    // Bumper 1: overriding `requires` is rejected at its definition, advising written `where`.
+    let requires_source = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type, Where, empty}
+
+pub trait Tr {
+    const fn tag() -> u256
+}
+pub struct Prov {}
+impl Derive<trait Tr> for Prov {
+    const fn requires(_ ty: Type) -> Code<Where> {
+        empty<Where>()
+    }
+    const fn derive(_ ty: Type) -> Code<Item> {
+        quote {
+            const fn tag() -> u256 { 1 }
+        }
+    }
+}
+pub struct S {}
+impl Tr for S with (Prov)
+"#;
+    let mut db1 = new_db();
+    let f1 = load_standalone(&mut db1, "bumper_requires", requires_source);
+    let err1: GenerationError =
+        prepare_file(&mut db1, f1).expect_err("overriding Derive::requires must be rejected");
+    assert!(
+        err1.cause.contains("requires") && err1.cause.contains("where"),
+        "expected requires override message advising written where, got: {}",
+        err1.cause
+    );
+
+    // Bumper 2: Stage-1 demanding to read unfinished sibling derive interface reports two spans.
+    let pending_iface_source = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type, field_count, type_of}
+
+pub trait First {
+    type Rep
+}
+pub trait Second {
+    type Out
+}
+pub struct Pair { pub a: u256, pub b: u256 }
+pub struct A {}
+pub struct B {}
+
+pub struct FirstProv {}
+impl Derive<trait First> for FirstProv {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        quote {
+            type Rep = Pair
+        }
+    }
+}
+
+pub struct SecondProv {}
+impl Derive<trait Second> for SecondProv {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let _n = field_count(type_of<<A as First>::Rep>())
+        quote {
+            type Out = u256
+        }
+    }
+}
+
+impl First for A with (FirstProv)
+impl Second for B with (SecondProv)
+"#;
+    let mut db2 = new_db();
+    let f2 = load_standalone(&mut db2, "bumper_pending_iface", pending_iface_source);
+    let err2 = prepare_file(&mut db2, f2)
+        .expect_err("Stage-1 reading unfinished sibling derive interface must reject");
+    assert!(
+        err2.cause.contains("unfinished") && !err2.related.is_empty(),
+        "expected two-span pending sibling error, got cause={}, related={:?}",
+        err2.cause,
+        err2.related
+    );
+
+    // Bumper 3: Stage-2 demanding to read unfinished sibling derive body const reports two spans.
+    let pending_body_source = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+pub trait Tag {
+    const TAG: u256 = 99
+}
+pub struct A {}
+pub struct B {}
+pub struct TagA {}
+pub struct TagB {}
+
+impl Derive<trait Tag> for TagA {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        quote {
+            const TAG: u256 = 7
+        }
+    }
+}
+
+impl Derive<trait Tag> for TagB {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let v = <A as Tag>::TAG
+        quote {
+            const TAG: u256 = ${v}
+        }
+    }
+}
+
+impl Tag for A with (TagA)
+impl Tag for B with (TagB)
+"#;
+    let mut db3 = new_db();
+    let f3 = load_standalone(&mut db3, "bumper_pending_body", pending_body_source);
+    let err3 = prepare_file(&mut db3, f3)
+        .expect_err("Stage-2 reading unfinished sibling derive body const must reject");
+    assert!(
+        err3.cause.contains("ungenerated") && !err3.related.is_empty(),
+        "expected two-span DeclaredOnly error, got cause={}, related={:?}",
+        err3.cause,
+        err3.related
+    );
+}
+
+#[test]
+fn separate_package_provider_authorization_private_fields_and_transitive_seal() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    let base_url = write_package(
+        &root.join("base"),
+        "base",
+        &[],
+        &[(
+            "src/lib.fe",
+            r#"use core::derive::Derive
+use core::meta::{Code, Item, Type, field_count}
+
+pub trait BaseInfo {
+    type Repr
+    const COUNT: usize
+}
+
+pub struct BasePair {
+    pub x: u256,
+    pub y: u256,
+}
+
+pub struct BaseProv {}
+
+impl Derive<trait BaseInfo> for BaseProv {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        quote {
+            type Repr = BasePair
+        }
+    }
+
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let n = field_count(ty)
+        quote {
+            const COUNT: usize = ${n}
+        }
+    }
+}
+
+pub struct SecretBox {
+    hidden: u256,
+    pub shown: u256,
+}
+
+impl BaseInfo for BasePair with (BaseProv)
+"#,
+        )],
+    );
+
+    let provider_url = write_package(
+        &root.join("provider"),
+        "provider",
+        &[("base", "../base")],
+        &[(
+            "src/lib.fe",
+            r#"use core::derive::Derive
+use core::meta::{Code, Item, Type, field_count, type_of}
+
+const fn private_offset() -> u256 { 100 }
+
+pub trait Summary {
+    type Seen
+    const fn summary() -> u256
+}
+
+pub struct SummaryProv {}
+
+impl Derive<trait Summary> for SummaryProv {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        // Sealed dependency `base::BasePair`'s derived interface and const are available in Stage 1.
+        let _sealed_n = field_count(type_of<<base::BasePair as base::BaseInfo>::Repr>())
+        quote {
+            type Seen = ${ty}
+        }
+    }
+
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let n: u256 = field_count(ty) as u256
+        let base_n: u256 = <base::BasePair as base::BaseInfo>::COUNT as u256
+        quote {
+            const fn summary() -> u256 {
+                private_offset() + ${n} + ${base_n}
+            }
+        }
+    }
+}
+
+pub struct InspectForeignProv {}
+
+impl Derive<trait Summary> for InspectForeignProv {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        quote {
+            type Seen = ${ty}
+        }
+    }
+
+    const fn derive(_ ty: Type) -> Code<Item> {
+        // Opening a foreign struct with private fields must fail authorization.
+        let n: u256 = field_count(type_of<base::SecretBox>()) as u256
+        quote {
+            const fn summary() -> u256 { ${n} }
+        }
+    }
+}
+"#,
+        )],
+    );
+
+    let app_url = write_package(
+        &root.join("app"),
+        "app",
+        &[("base", "../base"), ("provider", "../provider")],
+        &[(
+            "src/lib.fe",
+            r#"use provider::{Summary, SummaryProv}
+
+pub struct Local {
+    pub a: u256,
+    pub b: u256,
+    pub c: u256,
+}
+
+impl Summary for Local with (SummaryProv)
+
+pub const fn check_summary() -> u256 {
+    <Local as Summary>::summary()
+}
+"#,
+        )],
+    );
+
+    let mut db = new_db();
+    assert!(!init_ingot(&mut db, &app_url));
+    prepare_ingots(&mut db, std::slice::from_ref(&app_url))
+        .unwrap_or_else(|err| panic!("cross-package preparation failed: {}", err.located(&db)));
+
+    for url in [&base_url, &provider_url, &app_url] {
+        let diags = collect_ingot_diagnostics(&db, url);
+        assert!(diags.is_empty(), "diagnostics in {url}:\n{diags}");
+    }
+
+    let app_lib = db
+        .workspace()
+        .get(&db, &app_url.join("src/lib.fe").unwrap())
+        .unwrap();
+    // 100 (private provider helper) + 3 (Local fields) + 2 (sealed base::BasePair COUNT) = 105
+    assert_eq!(eval_const(&db, app_lib, "check_summary"), "105");
+
+    // Unauthorized foreign private field inspection must fail.
+    let bad_app_url = write_package(
+        &root.join("bad_app"),
+        "bad_app",
+        &[("base", "../base"), ("provider", "../provider")],
+        &[(
+            "src/lib.fe",
+            r#"use provider::{Summary, InspectForeignProv}
+
+pub struct Other { pub a: u256 }
+
+impl Summary for Other with (InspectForeignProv)
+"#,
+        )],
+    );
+    let mut bad_db = new_db();
+    assert!(!init_ingot(&mut bad_db, &bad_app_url));
+    let err = prepare_ingots(&mut bad_db, std::slice::from_ref(&bad_app_url))
+        .expect_err("reflecting private fields of a foreign package struct must fail");
+    assert!(
+        err.cause.contains("private")
+            || err.cause.contains("visible")
+            || err.cause.contains("reflect"),
+        "unexpected unauthorized reflection error: {}",
+        err.cause
+    );
+}
+
+#[test]
+fn prepare_twice_after_edits_and_quote_named_identifiers_stay_clean() {
+    let v1 = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type, field_count}
+
+pub struct quote {
+    pub quote: u256,
+}
+
+pub const fn use_quote_name(_ n: u256) -> u256 {
+    let q = quote { quote: n + 1 }
+    q.quote
+}
+
+pub trait Arity {
+    const fn arity() -> usize
+}
+
+pub struct ArityDerive {}
+
+impl Derive<trait Arity> for ArityDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let n = field_count(ty)
+        quote {
+            const fn arity() -> usize { ${n} }
+        }
+    }
+}
+
+pub struct Data {
+    pub a: u256,
+    pub b: u256,
+}
+
+impl Arity for Data with (ArityDerive)
+
+pub const fn answer() -> u256 {
+    (<Data as Arity>::arity() as u256) + use_quote_name(9)
+}
+"#;
+    let v2 = v1.replace(
+        "    pub b: u256,\n}",
+        "    pub b: u256,\n    pub c: u256,\n    pub d: u256,\n}",
+    );
+
+    let mut db = new_db();
+    let url = Url::parse("file:///written-derive-test/edit_cycle.fe").unwrap();
+    let file = db
+        .workspace()
+        .touch(&mut db, url.clone(), Some(v1.to_owned()));
+    prepare_file(&mut db, file).unwrap();
+    assert!(collect_file_diagnostics(&db, file).is_empty());
+    assert_eq!(eval_const(&db, file, "answer"), "12");
+
+    // Edit in-place in the same DriverDataBase and prepare again.
+    let file = db.workspace().update(&mut db, url, v2);
+    prepare_file(&mut db, file).unwrap();
+    assert!(collect_file_diagnostics(&db, file).is_empty());
+    assert_eq!(eval_const(&db, file, "answer"), "14");
+}
+
+#[test]
+fn runtime_escape_of_code_or_type_including_const_fn_called_at_runtime_is_rejected() {
+    let source = r#"use core::meta::{Code, Expr, Type, type_of}
+
+const fn make_expr() -> Code<Expr> {
+    quote { 1 }
+}
+
+const fn hidden_quote(_ x: u256) -> u256 {
+    let _c: Code<Expr> = quote { 1 }
+    x + 1
+}
+
+pub fn runtime_caller() -> u256 {
+    let _t: Type = type_of<u256>()
+    let _e: Code<Expr> = make_expr()
+    hidden_quote(2)
+}
+"#;
+    let mut db = new_db();
+    let file = load_standalone(&mut db, "runtime_escape", source);
+    assert!(
+        !prepare_file(&mut db, file).expect("no derive requests in runtime_escape"),
+        "runtime_escape has no derive requests"
+    );
+    let diags = collect_file_diagnostics(&db, file);
+    assert!(
+        !diags.contains("1-0001"),
+        "runtime_escape must fail semantically, not with a parse error:\n{diags}"
+    );
+    assert!(
+        diags.contains("compile-time"),
+        "runtime use of Type, Code<Expr>, and const fn with local quote must report compile-time-only errors:\n{diags}"
+    );
+}
+
+#[test]
+fn stage2_provider_cannot_probe_sibling_impl_availability_via_trait_bound() {
+    let preamble = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+pub trait Sibling {
+    type Repr
+}
+pub trait Consumer {
+    const fn value() -> u256
+}
+pub struct Pair { pub a: u256, pub b: u256 }
+pub struct A {}
+pub struct B {}
+
+pub struct SiblingProv {}
+impl Derive<trait Sibling> for SiblingProv {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        quote { type Repr = Pair }
+    }
+}
+
+const fn probe_repr<T: Sibling<Repr = Pair>>() -> u256 { 1 }
+
+pub struct ProbeBoundProv {}
+impl Derive<trait Consumer> for ProbeBoundProv {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let v = probe_repr<A>()
+        quote {
+            const fn value() -> u256 { ${v} }
+        }
+    }
+}
+"#;
+    for (name, headers) in [
+        (
+            "stage2_bound_probe_sibling_first",
+            "impl Sibling for A with (SiblingProv)\nimpl Consumer for B with (ProbeBoundProv)\n",
+        ),
+        (
+            "stage2_bound_probe_consumer_first",
+            "impl Consumer for B with (ProbeBoundProv)\nimpl Sibling for A with (SiblingProv)\n",
+        ),
+    ] {
+        let source = format!("{preamble}\n{headers}");
+        let mut db = new_db();
+        let file = load_standalone(&mut db, name, &source);
+        assert!(
+            prepare_file(&mut db, file).is_err(),
+            "{name}: Stage-2 provider must not probe sibling impl availability via trait bound"
+        );
+    }
+}
+
+#[test]
+fn eq_and_ord_coherence_accepts_both_orders_and_rejects_missing_supertrait_before_body_eval() {
+    let preamble = r#"use core::derive::Derive
+use core::meta::{Code, Expr, Item, Type, field, field_count}
+
+pub trait EqVal {
+    const fn eq_val(self, _ other: Self) -> bool
+}
+
+pub trait OrdVal: EqVal {
+    const fn cmp_val(self, _ other: Self) -> u256
+}
+
+impl EqVal for u256 {
+    const fn eq_val(self, _ other: Self) -> bool { self == other }
+}
+impl OrdVal for u256 {
+    const fn cmp_val(self, _ other: Self) -> u256 {
+        if self < other { 0 } else if self == other { 1 } else { 2 }
+    }
+}
+
+pub struct EqDerive {}
+impl Derive<trait EqVal> for EqDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        var cmp: Code<Expr> = quote { true }
+        var i: usize = 0
+        while i < field_count(ty) {
+            let f = field(ty, i)
+            cmp = quote(other) { ${cmp} && self.${f}.eq_val(other.${f}) }
+            i = i + 1
+        }
+        quote {
+            const fn eq_val(self, _ other: Self) -> bool { ${cmp} }
+        }
+    }
+}
+
+pub struct OrdDerive {}
+impl Derive<trait OrdVal> for OrdDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let f0 = field(ty, 0)
+        quote {
+            const fn cmp_val(self, _ other: Self) -> u256 {
+                if self.eq_val(other) { 1 } else { self.${f0}.cmp_val(other.${f0}) }
+            }
+        }
+    }
+}
+
+pub struct ExplodingOrdDerive {}
+impl Derive<trait OrdVal> for ExplodingOrdDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let _boom: u256 = 1 / 0
+        quote {
+            const fn cmp_val(self, _ other: Self) -> u256 { 1 }
+        }
+    }
+}
+
+pub struct Score { pub a: u256, pub b: u256 }
+"#;
+    let check_fn = r#"
+pub const fn check_ord() -> bool {
+    let s1 = Score { a: 2, b: 5 }
+    let s2 = Score { a: 2, b: 5 }
+    let s3 = Score { a: 9, b: 1 }
+    s1.cmp_val(s2) == 1 && s1.cmp_val(s3) == 0
+}
+"#;
+    for (name, headers) in [
+        (
+            "eq_before_ord",
+            "impl EqVal for Score with (EqDerive)\nimpl OrdVal for Score with (OrdDerive)\n",
+        ),
+        (
+            "ord_before_eq",
+            "impl OrdVal for Score with (OrdDerive)\nimpl EqVal for Score with (EqDerive)\n",
+        ),
+    ] {
+        let source = format!("{preamble}\n{headers}\n{check_fn}");
+        let mut db = new_db();
+        let file = prepare_and_check_standalone(&mut db, name, &source);
+        assert_eq!(eval_const(&db, file, "check_ord"), "true");
+    }
+
+    // Without EqVal, Stage::ClosedInterface supertrait check rejects OrdVal BEFORE
+    // ExplodingOrdDerive::derive is ever evaluated.
+    let missing_super = format!("{preamble}\nimpl OrdVal for Score with (ExplodingOrdDerive)\n");
+    let mut bad_db = new_db();
+    let bad_file = load_standalone(&mut bad_db, "ord_missing_eq", &missing_super);
+    let err = prepare_file(&mut bad_db, bad_file)
+        .expect_err("missing EqVal supertrait must reject before body provider runs");
+    assert!(
+        !err.cause.contains("division by zero"),
+        "Ord body provider must not run when Eq supertrait is missing: {}",
+        err.cause
+    );
+}
+
+#[test]
+fn hygienic_alpha_renaming_and_unsafe_contributor_trust_follow_package_authority() {
+    // Hygienic alpha-renaming prevents local variable capture between provider and splice.
+    let hygiene_source = r#"use core::derive::Derive
+use core::meta::{Code, Expr, Item, Type, field, field_count}
+
+pub trait Acc {
+    const fn compute(self, _ acc: u256) -> u256
+}
+
+pub struct AccDerive {}
+
+impl Derive<trait Acc> for AccDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        var expr: Code<Expr> = quote(acc) { acc }
+        var i: usize = 0
+        while i < field_count(ty) {
+            let f = field(ty, i)
+            expr = quote(acc) {
+                {
+                    let tmp: u256 = self.${f}
+                    (${expr}) + tmp
+                }
+            }
+            i = i + 1
+        }
+        quote {
+            const fn compute(self, _ acc: u256) -> u256 {
+                let tmp: u256 = 999
+                let _ = tmp
+                ${expr}
+            }
+        }
+    }
+}
+
+pub struct Pair { pub acc: u256, pub b: u256 }
+impl Acc for Pair with (AccDerive)
+
+pub const fn check_hygiene() -> u256 {
+    Pair { acc: 10, b: 20 }.compute(5)
+}
+"#;
+    let mut hygiene_db = new_db();
+    let hygiene_file =
+        prepare_and_check_standalone(&mut hygiene_db, "hygiene_alpha", hygiene_source);
+    assert_eq!(eval_const(&hygiene_db, hygiene_file, "check_hygiene"), "35");
+
+    // Unsafe code written by a dependency derive provider requires `allow_unsafe = true`
+    // in the root package's fe.toml.
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    let _vendor_url = write_package(
+        &root.join("vendor"),
+        "vendor",
+        &[],
+        &[(
+            "src/lib.fe",
+            r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+unsafe fn raw_op() -> u256 { 7 }
+
+pub trait UnsafeTag {
+    fn tag(self) -> u256
+}
+
+pub struct UnsafeProv {}
+
+impl Derive<trait UnsafeTag> for UnsafeProv {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        quote {
+            fn tag(self) -> u256 {
+                unsafe { raw_op() }
+            }
+        }
+    }
+}
+"#,
+        )],
+    );
+
+    let app_source = r#"use vendor::{UnsafeTag, UnsafeProv}
+
+pub struct Item {}
+impl UnsafeTag for Item with (UnsafeProv)
+
+pub fn run(x: Item) -> u256 {
+    x.tag()
+}
+"#;
+
+    let untrusted_dir = root.join("app_untrusted");
+    let untrusted_url = write_package(
+        &untrusted_dir,
+        "app_untrusted",
+        &[("vendor", "../vendor")],
+        &[("src/lib.fe", app_source)],
+    );
+    let mut untrusted_db = new_db();
+    assert!(!init_ingot(&mut untrusted_db, &untrusted_url));
+    prepare_ingots(&mut untrusted_db, std::slice::from_ref(&untrusted_url))
+        .expect("untrusted app should generate body for semantic trust audit");
+    let untrusted_diags = collect_ingot_diagnostics(&untrusted_db, &untrusted_url);
+    assert!(
+        untrusted_diags.contains("16-0015") || untrusted_diags.contains("allow_unsafe"),
+        "expected untrusted unsafe contributor diagnostic 16-0015, got:\n{untrusted_diags}"
+    );
+
+    let trusted_dir = root.join("app_trusted");
+    std::fs::create_dir_all(trusted_dir.join("src")).unwrap();
+    std::fs::write(
+        trusted_dir.join("fe.toml"),
+        "[ingot]\nname = \"app_trusted\"\nversion = \"0.1.0\"\n\n[dependencies]\nvendor = { path = \"../vendor\", allow_unsafe = true }\n",
+    )
+    .unwrap();
+    std::fs::write(trusted_dir.join("src/lib.fe"), app_source).unwrap();
+    let trusted_url = Url::from_directory_path(trusted_dir.canonicalize().unwrap()).unwrap();
+    let mut trusted_db = new_db();
+    assert!(!init_ingot(&mut trusted_db, &trusted_url));
+    prepare_ingots(&mut trusted_db, std::slice::from_ref(&trusted_url))
+        .expect("trusted app should prepare cleanly");
+    let trusted_diags = collect_ingot_diagnostics(&trusted_db, &trusted_url);
+    assert!(
+        trusted_diags.is_empty(),
+        "trusted dependency with allow_unsafe = true should pass cleanly:\n{trusted_diags}"
+    );
+}
+
+#[test]
+fn divergent_associated_type_in_generated_interface_matches_authored_impl() {
+    let authored_source = r#"
+pub struct Wrap<T> { pub x: T }
+pub trait Grow {
+    type Out
+}
+
+impl<T> Grow for Wrap<T> {
+    type Out = <Wrap<Wrap<T>> as Grow>::Out
+}
+
+pub fn use_out(_ x: <Wrap<u8> as Grow>::Out) {}
+"#;
+    let mut authored_db = new_db();
+    let authored_file = load_standalone(&mut authored_db, "divergent_authored", authored_source);
+    let authored_diags = collect_file_diagnostics(&authored_db, authored_file);
+    assert!(
+        authored_diags.contains("type normalization limit exceeded"),
+        "authored divergent impl must report type normalization limit exceeded:\n{authored_diags}"
+    );
+
+    let generated_source = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+pub struct Wrap<T> { pub x: T }
+pub trait Grow {
+    type Out
+    const fn tag() -> u256
+}
+
+pub struct DivergentProv {}
+
+impl Derive<trait Grow> for DivergentProv {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        quote {
+            type Out = <Wrap<Self> as Grow>::Out
+        }
+    }
+
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let _boom: u256 = 1 / 0
+        quote {
+            const fn tag() -> u256 { 1 }
+        }
+    }
+}
+
+impl<T> Grow for Wrap<T> with (DivergentProv)
+
+pub fn use_out(_ x: <Wrap<u8> as Grow>::Out) {}
+"#;
+    let mut gen_db = new_db();
+    let gen_file = load_standalone(&mut gen_db, "divergent_generated", generated_source);
+    let err = prepare_file(&mut gen_db, gen_file)
+        .expect_err("divergent generated Stage-1 associated type must reject in ClosedInterface");
+    assert!(
+        err.cause.contains("type normalization limit exceeded"),
+        "generated divergent impl must report type normalization limit exceeded, got:\n{}",
+        err.cause
+    );
+    assert!(
+        !err.cause.contains("division by zero"),
+        "Stage-2 body provider must not run after divergent Stage-1 interface error:\n{}",
+        err.cause
+    );
+}
+
+#[test]
+fn ingot_keyed_normalization_preserves_pending_across_stages_and_alias_packages() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    let dep_url = write_package(
+        &root.join("dep_iface"),
+        "dep_iface",
+        &[],
+        &[(
+            "src/lib.fe",
+            r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+pub trait Tag {
+    type Out
+    const fn value() -> u256
+}
+
+pub struct TagProv {}
+impl Derive<trait Tag> for TagProv {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        quote { type Out = u256 }
+    }
+    const fn derive(_ ty: Type) -> Code<Item> {
+        quote { const fn value() -> u256 { 21 } }
+    }
+}
+
+pub struct Seed {}
+impl Tag for Seed with (TagProv)
+"#,
+        )],
+    );
+
+    let alias_url = write_package(
+        &root.join("alias_pkg"),
+        "alias_pkg",
+        &[("dep_iface", "../dep_iface")],
+        &[(
+            "src/lib.fe",
+            r#"pub use dep_iface::{Seed, Tag, TagProv}
+pub type SeedAlias = Seed
+"#,
+        )],
+    );
+
+    let app_url = write_package(
+        &root.join("app_stage"),
+        "app_stage",
+        &[("alias_pkg", "../alias_pkg")],
+        &[(
+            "src/lib.fe",
+            r#"use alias_pkg::{SeedAlias, Tag, TagProv}
+
+pub struct Local {}
+impl Tag for Local with (TagProv)
+
+pub type DepOut = <SeedAlias as Tag>::Out
+pub type LocalOut = <Local as Tag>::Out
+
+pub const fn check_both() -> u256 {
+    let a: DepOut = <SeedAlias as Tag>::value()
+    let b: LocalOut = <Local as Tag>::value()
+    a + b
+}
+"#,
+        )],
+    );
+
+    let mut db = new_db();
+    assert!(!init_ingot(&mut db, &app_url));
+    prepare_ingots(&mut db, std::slice::from_ref(&app_url)).unwrap_or_else(|err| {
+        panic!(
+            "multi-package stage preparation failed: {}",
+            err.located(&db)
+        )
+    });
+
+    for url in [&dep_url, &alias_url, &app_url] {
+        let diags = collect_ingot_diagnostics(&db, url);
+        assert!(
+            diags.is_empty(),
+            "unexpected diagnostics in {url}:\n{diags}"
+        );
+    }
+
+    // Verify in the SAME database that Stage::InterfaceInput of `app_stage` still
+    // treats `<Local as Tag>::Out` as PendingProvider while `Stage::Prepared` resolves it.
+    let app_lib = db
+        .workspace()
+        .get(&db, &app_url.join("src/lib.fe").unwrap())
+        .unwrap();
+    assert_eq!(eval_const(&db, app_lib, "check_both"), "42");
+
+    fn find_alias_ty<'db>(
+        db: &'db DriverDataBase,
+        module: hir::hir_def::TopLevelMod<'db>,
+        name: &str,
+    ) -> hir::analysis::ty::ty_def::TyId<'db> {
+        let alias = module
+            .all_type_aliases(db)
+            .iter()
+            .copied()
+            .find(|alias| {
+                alias
+                    .name(db)
+                    .to_opt()
+                    .is_some_and(|id| id.data(db) == name)
+            })
+            .unwrap_or_else(|| panic!("missing alias `{name}`"));
+        alias.ty(db)
+    }
+
+    let stage_in_mod = db.top_mod_in(app_lib, common::ingot::Stage::InterfaceInput);
+    let empty_assumptions = hir::analysis::ty::trait_resolution::PredicateListId::empty_list(&db);
+    let stage_in_local = hir::analysis::ty::normalize::normalize_ty(
+        &db,
+        find_alias_ty(&db, stage_in_mod, "LocalOut"),
+        stage_in_mod.scope(),
+        empty_assumptions,
+    );
+    assert!(
+        matches!(
+            stage_in_local.data(&db),
+            hir::analysis::ty::ty_def::TyData::AssocTy(_)
+        ),
+        "Stage::InterfaceInput must keep local derive projection pending/symbolic even after Stage::Prepared resolved it in the same DB, got {}",
+        stage_in_local.pretty_print(&db)
+    );
+    let stage_in_dep = hir::analysis::ty::normalize::normalize_ty(
+        &db,
+        find_alias_ty(&db, stage_in_mod, "DepOut"),
+        stage_in_mod.scope(),
+        empty_assumptions,
+    );
+    assert_eq!(
+        stage_in_dep.pretty_print(&db),
+        "u256",
+        "Stage::InterfaceInput must still normalize sealed dependency projection through alias_pkg"
+    );
+    let prepared_mod = db.top_mod(app_lib);
+    let prepared_local = hir::analysis::ty::normalize::normalize_ty(
+        &db,
+        find_alias_ty(&db, prepared_mod, "LocalOut"),
+        prepared_mod.scope(),
+        empty_assumptions,
+    );
+    assert_eq!(
+        prepared_local.pretty_print(&db),
+        "u256",
+        "Stage::Prepared must resolve local derive projection in the same DB"
+    );
+}
