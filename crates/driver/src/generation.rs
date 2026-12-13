@@ -573,8 +573,7 @@ pub fn prepare_file(db: &mut DriverDataBase, file: File) -> Result<bool, Generat
     let url = file.url(db).expect("indexed generation input");
     db.generation_inputs()
         .clear_files(db, std::slice::from_ref(&url));
-    let text = file.text(db).clone();
-    let Some(root) = scan_syntax(&text) else {
+    let Some(root) = scan_syntax(db, file) else {
         return Ok(false);
     };
     if file
@@ -794,7 +793,7 @@ impl PackagePreparation {
                     .workspace()
                     .get(db, url)
                     .expect("a planned ingot file is in the database");
-                if let Some(root) = scan_syntax(file.text(db)) {
+                if let Some(root) = scan_syntax(db, file) {
                     syntaxes.push((url.clone(), root));
                 }
             }
@@ -818,12 +817,31 @@ pub fn prepare_ingots_in_place(
     prepare_ingots(db, roots).map(|_| ())
 }
 
-fn scan_syntax(text: &str) -> Option<ast::Root> {
+#[cfg(test)]
+thread_local! {
+    static PREPARATION_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn scan_syntax(db: &dyn InputDb, file: File) -> Option<ast::Root> {
+    let root = derive_syntax(db, file).as_ref()?;
+    ast::Root::cast(parser::SyntaxNode::new_root(root.clone()))
+}
+
+// The authored syntax is shared by every preparation stage. Track the file
+// text alone so updates to other files or generated plans do not reparse it.
+#[salsa::tracked(returns(ref))]
+fn derive_syntax(db: &dyn InputDb, file: File) -> Option<parser::GreenNode> {
+    let text = file.text(db);
     if !text.contains("with") {
         return None;
     }
+    #[cfg(test)]
+    PREPARATION_PARSE_COUNT.set(PREPARATION_PARSE_COUNT.get() + 1);
     let (green, parse_errors) = parser::parse_source_file(text, parser::RecoveryMode::Recover);
-    let root = ast::Root::cast(parser::SyntaxNode::new_root(green)).unwrap();
+    if !parse_errors.is_empty() {
+        return None;
+    }
+    let root = ast::Root::cast(parser::SyntaxNode::new_root(green.clone())).unwrap();
     let outside_quotation = |node: &parser::SyntaxNode| {
         !node
             .ancestors()
@@ -834,10 +852,7 @@ fn scan_syntax(text: &str) -> Option<ast::Root> {
         .descendants()
         .filter_map(ast::ImplTrait::cast)
         .any(|request| request.derive_provider().is_some() && outside_quotation(request.syntax()));
-    if !has_requests || !parse_errors.is_empty() {
-        return None;
-    }
-    Some(root)
+    has_requests.then_some(green)
 }
 
 fn analyze_type_definitions_first<'db>(
@@ -1919,4 +1934,93 @@ fn evaluate_provider_instance<'db>(
     };
     code.freeze(db, Some(header_scope))
         .map_err(|cause| error(range, cause.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PREPARATION_PARSE_COUNT, prepare_ingots};
+    use crate::DriverDataBase;
+    use common::InputDb;
+    use url::Url;
+
+    #[test]
+    fn unchanged_dependency_is_not_reparsed_to_discover_derive_requests() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for (name, dependencies, source) in [
+            (
+                "leaf",
+                "",
+                "// use this with an application\npub fn leaf() {}\n",
+            ),
+            (
+                "app",
+                "leaf = { path = \"../leaf\" }",
+                "pub fn answer() {}\n",
+            ),
+        ] {
+            let package = root.join(name);
+            std::fs::create_dir_all(package.join("src")).unwrap();
+            std::fs::write(
+                package.join("fe.toml"),
+                format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{dependencies}\n"),
+            )
+            .unwrap();
+            std::fs::write(package.join("src/lib.fe"), source).unwrap();
+        }
+        let root = Url::from_directory_path(root).unwrap();
+        let app = root.join("app/").unwrap();
+        let mut db = DriverDataBase::default();
+        assert!(!crate::init_ingot(&mut db, &app));
+
+        PREPARATION_PARSE_COUNT.set(0);
+        assert!(!prepare_ingots(&mut db, std::slice::from_ref(&app)).unwrap());
+        assert_eq!(PREPARATION_PARSE_COUNT.get(), 1);
+
+        let application_source = root.join("app/src/lib.fe").unwrap();
+        db.workspace()
+            .update(&mut db, application_source, "pub fn edited() {}\n".into());
+        assert!(!prepare_ingots(&mut db, std::slice::from_ref(&app)).unwrap());
+        assert_eq!(
+            PREPARATION_PARSE_COUNT.get(),
+            1,
+            "the unchanged dependency was parsed again",
+        );
+
+        let dependency_source = root.join("leaf/src/lib.fe").unwrap();
+        let ordinary = "// still usable with an application\npub fn updated() {}\n";
+        db.workspace()
+            .update(&mut db, dependency_source.clone(), ordinary.into());
+        assert!(!prepare_ingots(&mut db, std::slice::from_ref(&app)).unwrap());
+        assert_eq!(PREPARATION_PARSE_COUNT.get(), 2);
+
+        let derive = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+trait Value { fn get() -> u256 }
+struct Provider {}
+impl Derive<trait Value> for Provider {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        quote { fn get() -> u256 { 7 } }
+    }
+}
+struct Subject {}
+impl Value for Subject with (Provider)
+"#;
+        db.workspace()
+            .update(&mut db, dependency_source.clone(), derive.into());
+        assert!(prepare_ingots(&mut db, std::slice::from_ref(&app)).unwrap());
+        assert_eq!(PREPARATION_PARSE_COUNT.get(), 3);
+        assert!(
+            db.generation_inputs()
+                .requests(&db)
+                .iter()
+                .any(|request| { request.target_file == dependency_source && request.has_body })
+        );
+
+        db.workspace()
+            .update(&mut db, dependency_source, ordinary.into());
+        assert!(!prepare_ingots(&mut db, std::slice::from_ref(&app)).unwrap());
+        assert_eq!(PREPARATION_PARSE_COUNT.get(), 4);
+        assert!(db.generation_inputs().requests(&db).is_empty());
+    }
 }
