@@ -41,7 +41,7 @@ fn assert_parses_cleanly(label: &str, source: &str) {
 fn load_standalone(db: &mut DriverDataBase, name: &str, source: &str) -> File {
     assert_parses_cleanly(name, source);
     let url = Url::parse(&format!("file:///written-derive-test/{name}.fe")).unwrap();
-    db.workspace().touch(db, url, Some(source.to_owned()))
+    db.workspace().update(db, url, source.to_owned())
 }
 
 fn prepare_and_check_standalone(db: &mut DriverDataBase, name: &str, source: &str) -> File {
