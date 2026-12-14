@@ -2266,6 +2266,7 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
 
 // Finish lexical lookup and record a quoted binding before lowering its
 // arguments, which recursively resolve their own paths.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn select_path_binding<'db>(
     db: &'db dyn HirAnalysisDb,
