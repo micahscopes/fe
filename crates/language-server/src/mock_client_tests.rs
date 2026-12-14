@@ -3054,3 +3054,74 @@ async fn generated_module_edit() {
 
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn generated_module_type_fragment_error_points_to_its_writer() {
+    const SOURCE: &str = include_str!("../../driver/tests/fixtures/module_fragment_origin.fe");
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let uri = Url::from_file_path(root.join("module_fragment_origin.fe")).unwrap();
+    let mut client = MockLspClient::start().await;
+    client
+        .initialize_at(Url::from_directory_path(&root).unwrap())
+        .await;
+
+    client.did_open(&uri, SOURCE);
+    assert!(client.wait_for_diagnostic_code(&uri, "2-0002").await);
+    let publication = client
+        .diagnostics()
+        .into_iter()
+        .find(|publication| publication.uri == uri)
+        .unwrap();
+    let errors: Vec<_> = publication
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
+        .collect();
+    let [error] = errors.as_slice() else {
+        panic!("expected one fragment error: {publication:?}");
+    };
+    assert_eq!(error.code, Some(NumberOrString::String("2-0002".into())));
+    assert!(error.message.contains("`T` is not found"), "{error:?}");
+    let writer = Range::new(Position::new(3, 17), Position::new(3, 18));
+    assert_eq!(error.range, writer);
+
+    let requests: Vec<_> = publication
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.message == "module requested here")
+        .collect();
+    let [request] = requests.as_slice() else {
+        panic!("expected one module request label: {publication:?}");
+    };
+    assert_eq!(
+        request.range,
+        Range::new(Position::new(18, 0), Position::new(18, 28))
+    );
+    let Some([related]) = request.related_information.as_deref() else {
+        panic!("expected the request to link to the fragment writer: {request:?}");
+    };
+    assert_eq!(related.location.uri, uri);
+    assert_eq!(related.location.range, writer);
+
+    client.clear_diagnostics();
+    let fixed = SOURCE.replace("quote type { T }", "quote type { u8 }");
+    client.did_change(&uri, 2, &fixed);
+    client.wait_for_text(&uri, &fixed).await;
+    assert!(
+        client
+            .wait_for_diagnostics(|publication| {
+                publication.uri == uri
+                    && matches!(
+                        publication.diagnostics.as_slice(),
+                        [hint] if hint.severity == Some(DiagnosticSeverity::HINT)
+                            && hint.message.starts_with(STANDALONE_MESSAGE)
+                    )
+            })
+            .await,
+        "fragment diagnostics did not clear: {:?}",
+        client.diagnostics_for_uri(&uri)
+    );
+    client.shutdown().await;
+}

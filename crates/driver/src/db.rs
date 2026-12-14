@@ -92,7 +92,9 @@ impl DriverDataBase {
         diagnostics
     }
 
-    fn complete_diagnostic(
+    /// Resolve a diagnostic and relocate any generated fragment labels using
+    /// the generation plan installed at the analysis stage.
+    pub fn complete_diagnostic(
         &self,
         voucher: &dyn DiagnosticVoucher,
         stage: Stage,

@@ -7,26 +7,7 @@ use url::Url;
 
 #[test]
 fn module_type_fragment_error_points_to_its_writer() {
-    let source = r#"use core::meta::{Code, Generate, Item, Ty}
-
-const fn inner<T>() -> Code<Ty> {
-    quote type { T }
-}
-const fn outer<T>() -> Code<Ty> {
-    let fragment = inner<T>()
-    quote type { ${fragment} }
-}
-
-struct Provider {}
-impl Generate for Provider {
-    const fn generate() -> Code<Item> {
-        let t = outer<u8>()
-        quote { pub type S = ${t} }
-    }
-}
-
-pub mod made with (Provider)
-"#;
+    let source = include_str!("fixtures/module_fragment_origin.fe");
     let (_, errors) = parser::parse_source_file(source, parser::RecoveryMode::Recover);
     assert!(errors.is_empty(), "{errors:?}");
 
