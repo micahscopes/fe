@@ -1193,3 +1193,66 @@ fn tree_sitter_agrees_on_quoted_declarations_and_identifier_holes() {
         assert!(!parse_errors(&mut parser, invalid).is_empty(), "{invalid}");
     }
 }
+
+#[test]
+fn tree_sitter_agrees_on_list_splices_and_type_quotations() {
+    use fe_parser::{SyntaxKind, SyntaxNode};
+    let mut parser = new_parser();
+    for (source, quotes, spreads) in [
+        ("const fn m() { quote type { u8, ${..ts} } }", 1, 1),
+        ("const fn m() { quote type { } }", 1, 0),
+        ("const fn m() { quote type { ${t} } }", 1, 0),
+        ("const fn m() { quote { type S = (u8, ${..ts}) } }", 1, 1),
+        ("const fn m() { quote { type S = Pair<${..ts}> } }", 1, 1),
+        (
+            "const fn m() { quote { const fn f() { (${..vs}) } } }",
+            1,
+            1,
+        ),
+        (
+            "const fn m() { quote { const fn f() { g(1, ${..vs}) } } }",
+            1,
+            1,
+        ),
+        (
+            "const fn m() { quote { fn f(y: u8) -> u8 { match y { ${..arms} } } } }",
+            1,
+            1,
+        ),
+        ("const fn m() { quote { fn f() {}\n ${..items} } }", 1, 1),
+        ("const fn m() { quote { where ${..preds} } }", 1, 1),
+        ("fn ordinary() { let quote = 1\n quote }", 0, 0),
+    ] {
+        let (green, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let root = SyntaxNode::new_root(green);
+        let compiler_quotes = root
+            .descendants()
+            .filter(|node| node.kind() == SyntaxKind::QuoteExpr)
+            .count();
+        let compiler_spreads = root
+            .descendants_with_tokens()
+            .filter(|element| element.kind() == SyntaxKind::Dot2)
+            .count();
+        assert_eq!(
+            (compiler_quotes, compiler_spreads),
+            (quotes, spreads),
+            "{source}"
+        );
+
+        let errors = parse_errors(&mut parser, source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let tree = parser.parse(source, None).unwrap();
+        let mut pending = vec![tree.root_node()];
+        let (mut found_quotes, mut found_spreads) = (0, 0);
+        while let Some(node) = pending.pop() {
+            found_quotes += usize::from(node.kind() == "quote_expression");
+            found_spreads += usize::from(
+                node.kind() == "quote_splice" && node.child_by_field_name("spread").is_some(),
+            );
+            let mut cursor = node.walk();
+            pending.extend(node.children(&mut cursor));
+        }
+        assert_eq!((found_quotes, found_spreads), (quotes, spreads), "{source}");
+    }
+}

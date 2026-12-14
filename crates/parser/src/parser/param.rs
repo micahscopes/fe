@@ -576,6 +576,11 @@ impl super::Parse for GenericArgScope {
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
         parser.set_newline_as_trivia(false);
 
+        // `${..ts}` splices type arguments.
+        if super::expr_atom::at_spread_hole(parser) {
+            return parser.parse(super::expr_atom::QuoteHoleTypeScope::new(true));
+        }
+
         // `_` is an argument a call infers.
         if parser.current_kind() == Some(SyntaxKind::Underscore) {
             parser.set_scope_kind(SyntaxKind::InferGenericArg);
@@ -698,6 +703,8 @@ impl super::Parse for CallArgScope {
         } else if has_label {
             parser.bump_expected(SyntaxKind::Ident);
             parser.bump_expected(SyntaxKind::Colon);
+        } else if super::expr_atom::at_spread_hole(parser) {
+            return parser.parse(super::expr_atom::QuoteHoleExprScope::new(true));
         }
         parse_expr(parser)?;
         Ok(())
@@ -743,7 +750,7 @@ impl super::Parse for WhereClauseScope {
                         parse_type(p, None).is_ok() && p.current_kind() == Some(SyntaxKind::Colon)
                     }) && splice_ends_predicate(parser) =>
                 {
-                    parser.parse(super::expr_atom::QuoteHoleScope::default())?;
+                    parser.parse(super::expr_atom::QuoteHoleScope::new(true))?;
                 }
                 Some(SyntaxKind::LBrace) if self.brace_opens_predicate(parser, pred_count == 0) => {
                     parser.parse(WhereConstPredicateScope::default())?;

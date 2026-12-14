@@ -501,7 +501,13 @@ impl super::Parse for ParenScope {
             if parser.bump_if(SyntaxKind::RParen) {
                 return Ok(());
             }
-            parse_expr(parser)?;
+            // A list splice `${..xs}` makes the parentheses a tuple.
+            if at_spread_hole(parser) {
+                parser.set_scope_kind(SyntaxKind::TupleExpr);
+                parser.parse(QuoteHoleExprScope::new(true))?;
+            } else {
+                parse_expr(parser)?;
+            }
             parser.expect(&[SyntaxKind::RParen, SyntaxKind::Comma], None)?;
 
             if parser.bump_if(SyntaxKind::Comma) {
@@ -578,8 +584,12 @@ impl super::Parse for QuoteExprScope {
         if parser.current_kind() == Some(SyntaxKind::LParen) {
             parser.parse(QuoteOpenListScope::default())?;
         }
+        let types = parser.bump_if(SyntaxKind::TypeKw);
         if parser.current_kind() != Some(SyntaxKind::LBrace) {
             return parser.error_and_recover("`quote` requires a body `{ ... }`");
+        }
+        if types {
+            return parser.parse(QuoteTypeListScope::default());
         }
         match quote_body_kind(parser) {
             QuoteBodyKind::Items => parser.parse(QuoteItemListScope::default()),
@@ -609,6 +619,11 @@ fn quote_opens_here<S: TokenStream>(parser: &mut Parser<S>) -> bool {
             let explicit = p.bump_if(SyntaxKind::Not);
             let opens_body = match p.current_kind() {
                 Some(SyntaxKind::LBrace) => explicit || !quote_body_looks_like_record_init(p),
+                // `quote type { T }` quotes types.
+                Some(SyntaxKind::TypeKw) => {
+                    p.bump();
+                    p.current_kind() == Some(SyntaxKind::LBrace)
+                }
                 Some(SyntaxKind::LParen) => {
                     let mut depth = 0usize;
                     while let Some(kind) = p.current_kind() {
@@ -1064,7 +1079,7 @@ impl super::Parse for QuoteItemListScope {
                 break;
             }
             if parser.current_kind() == Some(SyntaxKind::Dollar) {
-                parser.parse(QuoteHoleScope::default())?;
+                parser.parse(QuoteHoleScope::new(true))?;
             } else if let Some(member) = quoted_member_after_attributes(parser) {
                 let checkpoint = super::attr::parse_attr_list(parser)?;
                 match member {
@@ -1090,6 +1105,32 @@ impl super::Parse for QuoteItemListScope {
     }
 }
 
+define_scope! { QuoteTypeListScope, QuoteTypeList, (RBrace, Comma) }
+impl super::Parse for QuoteTypeListScope {
+    type Error = Recovery<ErrProof>;
+
+    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+        parser.bump_expected(SyntaxKind::LBrace);
+        loop {
+            parser.set_newline_as_trivia(true);
+            if matches!(parser.current_kind(), Some(SyntaxKind::RBrace) | None) {
+                break;
+            }
+            if at_spread_hole(parser) {
+                parser.parse(QuoteHoleTypeScope::new(true))?;
+            } else {
+                parse_type(parser, None)?;
+            }
+            parser.set_newline_as_trivia(true);
+            parser.expect(&[SyntaxKind::Comma, SyntaxKind::RBrace], None)?;
+            if !parser.bump_if(SyntaxKind::Comma) {
+                break;
+            }
+        }
+        parser.bump_or_recover(SyntaxKind::RBrace, "expected `}` to close the quote")
+    }
+}
+
 define_scope! { QuoteWhereScope, QuoteWhere, (RBrace) }
 impl super::Parse for QuoteWhereScope {
     type Error = Recovery<ErrProof>;
@@ -1103,10 +1144,19 @@ impl super::Parse for QuoteWhereScope {
     }
 }
 
-/// Parses `${ expr }` after checking that it stands inside a quote.
+/// Whether a list splice `${..xs}` starts at the current token.
+pub(super) fn at_spread_hole<S: TokenStream>(parser: &mut Parser<S>) -> bool {
+    parser.current_kind() == Some(SyntaxKind::Dollar)
+        && parser.peek_n_non_trivia(3).as_slice()
+            == [SyntaxKind::Dollar, SyntaxKind::LBrace, SyntaxKind::Dot2]
+}
+
+/// Parses `${ expr }`, or the list splice `${..expr}` where `spread` allows it,
+/// after checking that it stands inside a quote.
 fn parse_hole_body<S: TokenStream>(
     parser: &mut Parser<S>,
     parent: SyntaxKind,
+    spread: bool,
 ) -> Result<(), Recovery<ErrProof>> {
     if parser.quote_scope_depth() == 0 {
         parser.error_msg_on_current_token("quotation holes are only allowed inside quote");
@@ -1117,6 +1167,14 @@ fn parse_hole_body<S: TokenStream>(
     }
     parser.bump_expected(SyntaxKind::LBrace);
     let newline_as_trivia = parser.set_newline_as_trivia(true);
+    if parser.current_kind() == Some(SyntaxKind::Dot2) {
+        if !spread {
+            parser.error_msg_on_current_token(
+                "a list splice `${..}` is only allowed as an element of a list",
+            );
+        }
+        parser.bump_expected(SyntaxKind::Dot2);
+    }
     let parsed = parse_expr(parser);
     parser.set_newline_as_trivia(newline_as_trivia);
     parsed?;
@@ -1134,14 +1192,14 @@ fn parse_hole_body<S: TokenStream>(
 
 define_scope! {
     /// A splice in expression position.
-    pub(super) QuoteHoleExprScope,
+    pub(super) QuoteHoleExprScope { spread: bool },
     QuoteHoleExpr
 }
 impl super::Parse for QuoteHoleExprScope {
     type Error = Recovery<ErrProof>;
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
-        parse_hole_body(parser, SyntaxKind::QuoteHoleExpr)
+        parse_hole_body(parser, SyntaxKind::QuoteHoleExpr, self.spread)
     }
 }
 
@@ -1153,34 +1211,34 @@ define_scope! {
 impl super::Parse for QuoteHolePatScope {
     type Error = Recovery<ErrProof>;
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
-        parse_hole_body(parser, SyntaxKind::QuoteHolePat)
+        parse_hole_body(parser, SyntaxKind::QuoteHolePat, false)
     }
 }
 
 define_scope! {
     /// A splice in type position.
-    pub(crate) QuoteHoleTypeScope,
+    pub(crate) QuoteHoleTypeScope { spread: bool },
     QuoteHoleType
 }
 impl super::Parse for QuoteHoleTypeScope {
     type Error = Recovery<ErrProof>;
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
-        parse_hole_body(parser, SyntaxKind::QuoteHoleType)
+        parse_hole_body(parser, SyntaxKind::QuoteHoleType, self.spread)
     }
 }
 
 define_scope! {
     /// A splice for a member, a declared name, items or where predicates.
     /// Its parent node says which.
-    pub(crate) QuoteHoleScope,
+    pub(crate) QuoteHoleScope { spread: bool },
     QuoteHole
 }
 impl super::Parse for QuoteHoleScope {
     type Error = Recovery<ErrProof>;
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
-        parse_hole_body(parser, SyntaxKind::QuoteHole)
+        parse_hole_body(parser, SyntaxKind::QuoteHole, self.spread)
     }
 }
 
@@ -1188,7 +1246,7 @@ define_scope! { QuoteHoleArmScope, QuoteHoleArm }
 impl super::Parse for QuoteHoleArmScope {
     type Error = Recovery<ErrProof>;
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
-        parse_hole_body(parser, SyntaxKind::QuoteHoleArm)
+        parse_hole_body(parser, SyntaxKind::QuoteHoleArm, true)
     }
 }
 
