@@ -2608,6 +2608,79 @@ impl Derive<trait Value> for Provider {
 }
 
 #[tokio::test]
+async fn moving_a_shared_provider_keeps_the_request_of_each_application() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let provider = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+pub trait Value { fn get() -> u256 }
+pub struct Provider {}
+impl Derive<trait Value> for Provider {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let number: u256 = 1 / 0
+        quote { fn get() -> u256 { ${number} } }
+    }
+}
+"#;
+    let request = "use provider::{Value, Provider}\npub struct Subject {}\nimpl Value for Subject with (Provider)\n";
+    let uris = write_shared_provider_workspace(&root, [provider, request, request]);
+    let [provider_uri, first_uri, second_uri] = &uris;
+    let original_line = provider
+        .lines()
+        .position(|line| line.contains("1 / 0"))
+        .unwrap() as u32;
+    let published_at = |published: &PublishedDiagnostics, operation_line: u32| {
+        if &published.uri != provider_uri {
+            return false;
+        }
+        let mut requesters = Vec::new();
+        for error in published
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
+        {
+            let Some([related]) = error.related_information.as_deref() else {
+                return false;
+            };
+            if error.range.start.line != operation_line || related.location.range.start.line != 2 {
+                return false;
+            }
+            requesters.push(&related.location.uri);
+        }
+        requesters.sort_unstable();
+        requesters == [first_uri, second_uri]
+    };
+
+    let mut client = MockLspClient::start().await;
+    client
+        .initialize_at(Url::from_directory_path(&root).unwrap())
+        .await;
+    client.did_open(provider_uri, provider);
+    client.did_open(first_uri, request);
+    client.did_open(second_uri, request);
+    assert!(
+        client
+            .wait_for_diagnostics(|published| published_at(published, original_line))
+            .await,
+        "expected both requests at the shared operation: {:?}",
+        client.diagnostics_for_uri(provider_uri)
+    );
+
+    for (version, leading_lines, shift) in [(2, "\n\n", 2), (3, "\n", 1), (4, "", 0)] {
+        client.clear_diagnostics();
+        client.did_change(provider_uri, version, &format!("{leading_lines}{provider}"));
+        assert!(
+            client
+                .wait_for_diagnostics(|published| published_at(published, original_line + shift))
+                .await,
+            "moving the provider by {shift} lines should keep both requests: {:?}",
+            client.diagnostics_for_uri(provider_uri)
+        );
+    }
+    client.shutdown().await;
+}
+
+#[tokio::test]
 async fn package_generation_shares_one_view_for_diagnostics_hover_and_goto() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

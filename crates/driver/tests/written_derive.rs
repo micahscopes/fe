@@ -4303,3 +4303,112 @@ fn unrelated() -> u256 { false }
     );
     assert!(db.generation_inputs().is_empty(&db));
 }
+
+/// A provider type with one refused-family header per bound in `bounds`, and
+/// one request through `Via<u8>`. The traits `A`, `B` and `C` hold for `u8`;
+/// `Excluded` holds only for `u16`.
+fn refused_providers_source(bounds: &[&str]) -> String {
+    let mut source = String::from(
+        r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+type Identity<T> = T
+type Word = Identity<u256>
+pub trait Value<const N: Word> { const fn n() -> u256 }
+pub trait A {}
+pub trait B {}
+pub trait C {}
+pub trait Excluded {}
+impl A for u8 {}
+impl B for u8 {}
+impl C for u8 {}
+impl Excluded for u16 {}
+pub struct Via<T> {}
+"#,
+    );
+    for (index, bound) in bounds.iter().enumerate() {
+        source.push_str(&format!(
+            "impl<T: {bound}> Derive<trait Value<3>> for Via<T> {{\n    const fn derive(_ ty: Type) -> Code<Item> {{ quote {{ const fn n() -> u256 {{ {index} }} }} }}\n}}\n"
+        ));
+    }
+    source.push_str(
+        "pub struct S {}\nimpl Value<3> for S with (Via<u8>)\nfn unrelated() -> u256 { false }\n",
+    );
+    source
+}
+
+/// The rendered report of a refused-family request that several providers
+/// match: one ambiguity at the request, carrying the refusal as its reason and
+/// naming exactly the matched providers, and each provider header keeping its
+/// own refusal.
+fn refused_ambiguity_report(name: &str, bounds: &[&str], matched: &[&str]) {
+    let source = refused_providers_source(bounds);
+    let mut db = new_db();
+    let file = load_standalone(&mut db, name, &source);
+    let failure =
+        prepare_file(&mut db, file).expect_err("an ambiguous refused request cannot publish");
+    let report = failure.located(&db);
+    let blocks: Vec<&str> = report.split("error[").skip(1).collect();
+    let ambiguity: Vec<_> = blocks
+        .iter()
+        .filter(|block| block.starts_with("19-0001"))
+        .collect();
+    assert_eq!(ambiguity.len(), 1, "{report}");
+    let ambiguity = ambiguity[0];
+    let request_line = source
+        .lines()
+        .position(|line| line.starts_with("impl Value<3> for S"))
+        .unwrap()
+        + 1;
+    assert!(
+        ambiguity.contains(&format!(":{request_line}:")),
+        "the ambiguity is reported at the request: {report}"
+    );
+    assert_eq!(
+        ambiguity
+            .matches("matching provider implementation")
+            .count(),
+        matched.len(),
+        "{report}"
+    );
+    for bound in bounds {
+        assert_eq!(
+            ambiguity.contains(&format!("impl<T: {bound}> Derive<trait")),
+            matched.contains(bound),
+            "candidate {bound}: {report}"
+        );
+    }
+    assert!(
+        ambiguity.contains("is refused") && ambiguity.contains("not supported"),
+        "the refusal is the reason: {report}"
+    );
+    assert!(!report.contains("19-0000"), "{report}");
+    // Every provider header keeps its own refusal; the request has none.
+    let refusals: Vec<_> = blocks
+        .iter()
+        .filter(|block| block.starts_with("3-0098"))
+        .collect();
+    assert_eq!(refusals.len(), bounds.len(), "{report}");
+    assert!(
+        refusals
+            .iter()
+            .all(|block| !block.contains("derive requested")),
+        "{report}"
+    );
+    assert_eq!(report.matches("error[8-0000]").count(), 1, "{report}");
+    assert!(db.generation_inputs().is_empty(&db));
+}
+
+#[test]
+fn refused_formation_with_two_matching_providers_is_one_ambiguity() {
+    refused_ambiguity_report("refused_two_matching", &["A", "B"], &["A", "B"]);
+}
+
+#[test]
+fn refused_ambiguity_names_a_third_matching_provider() {
+    refused_ambiguity_report("refused_three_matching", &["A", "B", "C"], &["A", "B", "C"]);
+}
+
+#[test]
+fn refused_ambiguity_leaves_out_a_provider_whose_condition_fails() {
+    refused_ambiguity_report("refused_one_excluded", &["A", "B", "Excluded"], &["A", "B"]);
+}
