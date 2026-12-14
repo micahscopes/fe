@@ -1,0 +1,18 @@
+// F5: a load one past the position of the invocation. The last invocation reads past the end
+// of the buffer. The second entry guards the load with the length.
+
+use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
+
+pub fn load_next() uses (at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>) {
+    let i: usize = at.global_x() as usize
+    if i < src.len() {
+        dst.store(i, src.load(i + 1))
+    }
+}
+
+pub fn load_next_guarded() uses (at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>) {
+    let i: usize = at.global_x() as usize
+    if i + 1 < src.len() {
+        dst.store(i, src.load(i + 1))
+    }
+}

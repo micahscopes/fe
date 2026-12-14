@@ -156,7 +156,8 @@ For `build` and `check`:
 
 ## Project target
 
-`target` in `fe.toml` sets the machine a project compiles for: `"evm"`, `"native"` or `"wasm"`.
+`target` in `fe.toml` sets the machine a project compiles for: `"evm"`, `"native"`, `"wasm"` or `"gpu"`.
+The `gpu` target reaches the front end only and has no build backend.
 `fe check`, `fe build` and `fe test` then use that target's backend without `--backend`.
 
 ```toml

@@ -1,0 +1,10 @@
+// F2: checked multiplication. `x * x` faults from 65536 on.
+
+use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
+
+pub fn main() uses (at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>) {
+    let i: usize = at.global_x() as usize
+    if i < src.len() {
+        dst.store(i, src.load(i) * src.load(i))
+    }
+}

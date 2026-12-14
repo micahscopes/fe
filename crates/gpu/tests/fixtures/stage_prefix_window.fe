@@ -1,0 +1,23 @@
+// A compute stage with a loop: position `i` of slot 1 receives the wrapping sum of
+// `src[j]` for `j` in `i..min(i + 8, len)`, where `src` is slot 0.
+
+use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
+
+#[arithmetic(unchecked)]
+pub fn main() uses (at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>) {
+    let i: usize = at.global_x() as usize
+    let n: usize = src.len()
+    if i < n {
+        var end: usize = i + 8
+        if end > n {
+            end = n
+        }
+        var j: usize = i
+        var sum: u32 = 0
+        while j < end {
+            sum = sum + src.load(j)
+            j = j + 1
+        }
+        dst.store(i, sum)
+    }
+}

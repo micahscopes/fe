@@ -1,0 +1,11 @@
+// F3: division under the unchecked attribute. Division by zero faults in both modes.
+
+use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
+
+#[arithmetic(unchecked)]
+pub fn main() uses (at: Invocation, a: ReadBuffer<0, u32>, b: ReadBuffer<1, u32>, dst: mut WriteBuffer<2, u32>) {
+    let i: usize = at.global_x() as usize
+    if i < a.len() {
+        dst.store(i, a.load(i) / b.load(i))
+    }
+}

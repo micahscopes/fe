@@ -1,0 +1,153 @@
+// One step z' = z*z + c on complex numbers whose parts are signed eight-digit
+// radix-8192 fixed-point numbers (91 fractional bits). The product is rounded to
+// nearest with ties up. `escape` is 1 when |z'|^2 > 4 (strict).
+
+struct Fixed8 {
+    sign: u32,
+    digits: [u32; 8],
+}
+
+struct Orbit {
+    re: Fixed8,
+    im: Fixed8,
+    escape: u32,
+}
+
+struct Center {
+    re: Fixed8,
+    im: Fixed8,
+}
+
+#[arithmetic(unchecked)]
+fn magnitude_less(_ a: Fixed8, _ b: Fixed8) -> bool {
+    var i: usize = 8
+    while i > 0 {
+        i = i - 1
+        if a.digits[i] != b.digits[i] {
+            return a.digits[i] < b.digits[i]
+        }
+    }
+    false
+}
+
+#[arithmetic(unchecked)]
+fn add_magnitudes(_ res: mut Fixed8, _ a: Fixed8, _ b: Fixed8) {
+    var carry: u32 = 0
+    var i: usize = 0
+    while i < 8 {
+        let sum: u32 = a.digits[i] + b.digits[i] + carry
+        res.digits[i] = sum & 8191
+        carry = sum >> 13
+        i = i + 1
+    }
+}
+
+#[arithmetic(unchecked)]
+fn subtract_magnitudes(_ res: mut Fixed8, _ larger: Fixed8, _ smaller: Fixed8) {
+    var borrow: u32 = 0
+    var i: usize = 0
+    while i < 8 {
+        let biased: u32 = 8192 + larger.digits[i] - smaller.digits[i] - borrow
+        res.digits[i] = biased & 8191
+        borrow = 1 - (biased >> 13)
+        i = i + 1
+    }
+}
+
+#[arithmetic(unchecked)]
+fn add_fixed(_ a: Fixed8, _ b: Fixed8) -> Fixed8 {
+    var r: Fixed8 = Fixed8 { sign: a.sign, digits: [0; 8] }
+    if a.sign == b.sign {
+        add_magnitudes(mut r, a, b)
+    } else if magnitude_less(a, b) {
+        r.sign = b.sign
+        subtract_magnitudes(mut r, b, a)
+    } else {
+        subtract_magnitudes(mut r, a, b)
+    }
+    r
+}
+
+#[arithmetic(unchecked)]
+fn negate(_ a: Fixed8) -> Fixed8 {
+    Fixed8 { sign: 1 - a.sign, digits: a.digits }
+}
+
+#[arithmetic(unchecked)]
+fn multiply_magnitudes(_ res: mut Fixed8, _ left: Fixed8, _ right: Fixed8) {
+    var guard: u32 = 0
+    var row: usize = 0
+    while row < 8 {
+        var carry: u32 = 0
+        var column: usize = 0
+        while column < 8 {
+            let sum: u32 = res.digits[column] + left.digits[column] * right.digits[row] + carry
+            res.digits[column] = sum & 8191
+            carry = sum >> 13
+            column = column + 1
+        }
+        if row < 7 {
+            guard = res.digits[0]
+            var shift: usize = 0
+            while shift < 7 {
+                res.digits[shift] = res.digits[shift + 1]
+                shift = shift + 1
+            }
+            res.digits[7] = carry
+        } else {
+            var round: u32 = guard >> 12
+            var k: usize = 0
+            while k < 8 {
+                let sum: u32 = res.digits[k] + round
+                res.digits[k] = sum & 8191
+                round = sum >> 13
+                k = k + 1
+            }
+        }
+        row = row + 1
+    }
+}
+
+#[arithmetic(unchecked)]
+fn mul_fixed(_ a: Fixed8, _ b: Fixed8) -> Fixed8 {
+    var r: Fixed8 = Fixed8 { sign: 0, digits: [0; 8] }
+    if a.sign != b.sign {
+        r.sign = 1
+    }
+    multiply_magnitudes(mut r, a, b)
+    r
+}
+
+#[arithmetic(unchecked)]
+fn exceeds_four(_ a: Fixed8) -> bool {
+    let top: u32 = a.digits[7]
+    if top > 4 {
+        return true
+    }
+    if top < 4 {
+        return false
+    }
+    var i: usize = 0
+    while i < 7 {
+        if a.digits[i] != 0 {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+#[arithmetic(unchecked)]
+pub fn orbit_step(z: Orbit, c: Center) -> Orbit {
+    let xx: Fixed8 = mul_fixed(z.re, z.re)
+    let yy: Fixed8 = mul_fixed(z.im, z.im)
+    let xy: Fixed8 = mul_fixed(z.re, z.im)
+    let re: Fixed8 = add_fixed(add_fixed(xx, negate(yy)), c.re)
+    let im: Fixed8 = add_fixed(add_fixed(xy, xy), c.im)
+    let norm: Fixed8 = add_fixed(mul_fixed(re, re), mul_fixed(im, im))
+    var escape: u32 = 0
+    if exceeds_four(norm) {
+        escape = 1
+    }
+    Orbit { re: re, im: im, escape: escape }
+}
