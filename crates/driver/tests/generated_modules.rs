@@ -258,7 +258,7 @@ fn assert_placement_error(
 
 fn assert_ordinary_error(name: &str, source: &str, handwritten: &str, request: Option<&str>) {
     let mut db = new_db();
-    let control = load(&mut db, &format!("{name}-written"), handwritten);
+    let control = load(&mut db, name, handwritten);
     assert!(!prepare_file(&mut db, control).unwrap());
     let expected = hir_errors(&db, control);
     assert_eq!(
