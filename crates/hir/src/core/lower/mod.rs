@@ -1137,9 +1137,7 @@ impl<'db> FileLowerCtxt<'db> {
         if let FrozenDeclRef::Authored { file, range } = decl {
             return Some(self.authored_record_at(file, *range));
         }
-        let Some(item) = self.dependency_decl(decl, expected) else {
-            return None;
-        };
+        let item = self.dependency_decl(decl, expected)?;
         let syntax = match item {
             ItemKind::Struct(s) => RecordSyntax::PublishedStruct(s),
             ItemKind::Enum(e) => RecordSyntax::PublishedEnum(e),

@@ -642,7 +642,7 @@ impl<'db> TyChecker<'db> {
                                 crate::core::meta::written_ty(self.db, self.env.scope(), hir_ty);
                             if !given.has_invalid(self.db)
                                 && !crate::core::meta::fragment_kind_admitted(
-                                    &crate::core::meta::freeze_kind(&given.kind(self.db)),
+                                    &crate::core::meta::freeze_kind(given.kind(self.db)),
                                 )
                             {
                                 refused = true;

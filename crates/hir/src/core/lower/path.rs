@@ -263,10 +263,10 @@ pub(super) fn quote_name_is_bound(
                 .filter_map(ast::Item::cast)
                 .any(binds);
         }
-        if let Some(block) = ast::BlockExpr::cast(node) {
-            if block.items().any(binds) {
-                return true;
-            }
+        if let Some(block) = ast::BlockExpr::cast(node)
+            && block.items().any(binds)
+        {
+            return true;
         }
     }
     false

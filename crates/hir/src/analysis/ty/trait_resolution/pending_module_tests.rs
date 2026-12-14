@@ -45,12 +45,13 @@ impl From<u8> for u256 {}
     let flag = declared_trait("Flag");
     let wrap = module
         .all_structs(&db)
-        .into_iter()
+        .iter()
         .find(|item| {
             item.name(&db)
                 .to_opt()
                 .is_some_and(|name| name.data(&db) == "Wrap")
         })
+        .copied()
         .unwrap();
     let wrap = TyId::new(&db, TyData::TyBase(TyBase::Adt(wrap.as_adt(&db))));
     let mut table = UnificationTable::new(&db);

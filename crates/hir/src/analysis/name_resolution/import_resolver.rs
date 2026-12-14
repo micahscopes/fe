@@ -446,7 +446,7 @@ impl<'db> ImportResolver<'db> {
         ) || !self.ingot.module_tree(db).all_modules().any(|top_mod| {
             top_mod
                 .all_mods(db)
-                .into_iter()
+                .iter()
                 .any(|module| module.pending_generation(db))
         }) {
             return FxHashSet::default();
