@@ -1,9 +1,12 @@
+use common::generation::{FrozenCode, FrozenHoleValue, FrozenScalar};
 use fe_hir::{
     analysis::{
         diagnostics::DiagnosticVoucher,
         semantic::{
-            CtfeError, EvalFailure, EvalOutcome, GenericSubst, SemConstScalar, SemConstValue,
-            eval_body_owner_const, eval_body_owner_const_with_args,
+            CtfeConfig, CtfeError, EvalFailure, EvalOutcome, GenericSubst, SemConstScalar,
+            SemConstValue, const_computation_for_instance, eval_body_owner_const,
+            eval_body_owner_const_with_args, force_const_computation,
+            identity_semantic_instance_key,
         },
         ty::{
             corelib::resolve_lib_type_path,
@@ -329,4 +332,165 @@ const fn explode() -> Code<Item> {
         ),
         "{outcome:?}"
     );
+}
+
+#[test]
+fn append_doubling_stops_at_the_local_ctfe_step_limit() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "append_doubling.fe".into(),
+        r#"
+use core::meta::{Code, Item, append}
+
+const fn explode() -> Code<Item> {
+    var items: Code<Item> = quote { const N: usize = 1 }
+    var i: usize = 0
+    while i < 64 {
+        items = append(items, items)
+        i += 1
+    }
+    items
+}
+"#,
+    );
+    let (module, _) = db.top_mod(file);
+    db.assert_no_diags(module);
+
+    let owner = BodyOwner::Func(find_func(&db, module, "explode"), None);
+    let computation =
+        const_computation_for_instance(&db, identity_semantic_instance_key(&db, owner), Vec::new());
+    let outcome = force_const_computation(
+        &db,
+        computation,
+        CtfeConfig {
+            step_limit: 2048,
+            ..CtfeConfig::default()
+        },
+    )
+    .outcome;
+    assert!(
+        matches!(
+            outcome,
+            EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::StepLimitExceeded { .. }))
+        ),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn append_left_and_balanced_folds_preserve_order() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "append_folds.fe".into(),
+        r#"
+use core::meta::{Code, Item, append, empty}
+
+const fn one(_ n: usize) -> Code<Item> {
+    quote { const N: usize = ${n} }
+}
+
+const fn left() -> Code<Item> {
+    var items = empty<Item>()
+    var i: usize = 0
+    while i < 128 {
+        items = append(items, one(i))
+        i += 1
+    }
+    items
+}
+
+const fn range(_ start: usize, _ end: usize) -> Code<Item> {
+    if end - start == 1 {
+        return one(start)
+    }
+    let mid = (start + end) / 2
+    append(range(start, mid), range(mid, end))
+}
+
+const fn balanced() -> Code<Item> {
+    append(range(0, 128), empty<Item>())
+}
+"#,
+    );
+    let (module, _) = db.top_mod(file);
+    db.assert_no_diags(module);
+
+    let evaluate = |name| {
+        let owner = BodyOwner::Func(find_func(&db, module, name), None);
+        let computation = const_computation_for_instance(
+            &db,
+            identity_semantic_instance_key(&db, owner),
+            Vec::new(),
+        );
+        let config = CtfeConfig::default();
+        let ready = force_const_computation(&db, computation, config).outcome;
+        let EvalOutcome::Ready(value) = ready else {
+            panic!("{name}: {ready:?}");
+        };
+        let SemConstValue::ItemCode { code, .. } = value.value().value(&db) else {
+            panic!("{name} must produce item code");
+        };
+        let frozen = code.freeze(&db, None).expect("the fold must freeze");
+
+        // The public evaluator reports budget exhaustion. Find the smallest
+        // successful step budget while rejecting any other failure.
+        let (mut low, mut high) = (0, config.step_limit);
+        while high - low > 1 {
+            let middle = low + (high - low) / 2;
+            let outcome = force_const_computation(
+                &db,
+                computation,
+                CtfeConfig {
+                    step_limit: middle,
+                    ..config
+                },
+            )
+            .outcome;
+            match outcome {
+                EvalOutcome::Ready(_) => high = middle,
+                EvalOutcome::Failed(EvalFailure::Ctfe(error))
+                    if matches!(root_error(&error), CtfeError::StepLimitExceeded { .. }) =>
+                {
+                    low = middle;
+                }
+                other => panic!("{name} with {middle} steps: {other:?}"),
+            }
+        }
+        (frozen, high)
+    };
+
+    fn root_error<'a, 'db>(mut error: &'a CtfeError<'db>) -> &'a CtfeError<'db> {
+        while let CtfeError::CalleeError { source, .. } = error {
+            error = source;
+        }
+        error
+    }
+
+    let (left, left_steps) = evaluate("left");
+    let (balanced, balanced_steps) = evaluate("balanced");
+    eprintln!("128 members: left fold {left_steps} steps, balanced fold {balanced_steps} steps");
+    assert_eq!(left, balanced);
+    let FrozenCode::Concat { parts, .. } = left else {
+        panic!("expected an ordered list of item fragments");
+    };
+    assert_eq!(parts.len(), 128);
+    for (index, part) in parts.iter().enumerate() {
+        let FrozenCode::Template { holes, .. } = part else {
+            panic!("expected a template for member {index}");
+        };
+        let [
+            FrozenHoleValue::Scalar(FrozenScalar::Int {
+                negative: false,
+                bytes,
+                ..
+            }),
+        ] = holes.as_slice()
+        else {
+            panic!("expected an unsigned splice for member {index}");
+        };
+        assert_eq!(
+            num_bigint::BigUint::from_bytes_be(bytes),
+            num_bigint::BigUint::from(index)
+        );
+    }
 }
