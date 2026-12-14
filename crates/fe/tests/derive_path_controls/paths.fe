@@ -1,0 +1,61 @@
+pub trait Arity {
+    const fn arity(self) -> u256
+}
+pub trait Value {
+    const fn value() -> u256
+}
+
+pub mod writer {
+    pub const N: u256 = 3
+    pub const fn local() -> u256 { 3 }
+    pub struct ItemType {}
+    impl ingot::Value for ItemType {
+        const fn value() -> u256 { 3 }
+    }
+
+    pub mod provider {
+        use core::derive::Derive
+        use core::meta::{Code, Item, Type}
+        use ingot::Arity
+
+        pub const N: u256 = 5
+        pub const fn local() -> u256 { 5 }
+        pub struct ItemType {}
+        impl ingot::Value for ItemType {
+            const fn value() -> u256 { 5 }
+        }
+
+        pub struct Provider {}
+        impl Derive<trait Arity> for Provider {
+            const fn derive(_ ty: Type) -> Code<Item> {
+                PREPARE
+                quote {
+                    const fn arity(self) -> u256 { READ }
+                }
+            }
+        }
+    }
+}
+
+pub mod destination {
+    pub const N: u256 = 7
+    pub const fn local() -> u256 { 7 }
+
+    pub mod subject {
+        use ingot::{Arity, writer::provider::Provider}
+
+        pub const N: u256 = 9
+        pub const fn local() -> u256 { 9 }
+        pub struct ItemType {}
+        impl ingot::Value for ItemType {
+            const fn value() -> u256 { 9 }
+        }
+
+        pub struct Data { pub n: u256 }
+        impl Arity for Data with (Provider)
+
+        pub const fn answer() -> u256 {
+            Data { n: 11 }.arity()
+        }
+    }
+}
