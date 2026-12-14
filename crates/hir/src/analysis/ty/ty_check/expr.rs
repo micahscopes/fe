@@ -660,6 +660,9 @@ impl<'db> TyChecker<'db> {
                     FrozenCodeKind::Init => "core::meta::Init",
                     FrozenCodeKind::Ty => "core::meta::Ty",
                     FrozenCodeKind::TyList => "core::meta::TyList",
+                    FrozenCodeKind::Params => "core::meta::Params",
+                    FrozenCodeKind::Fields => "core::meta::Fields",
+                    FrozenCodeKind::Variants => "core::meta::Variants",
                 };
                 let code = crate::analysis::ty::corelib::resolve_lib_type_path(
                     self.db,
@@ -6939,6 +6942,9 @@ fn code_kind_name(kind: common::generation::FrozenCodeKind) -> String {
         FrozenCodeKind::Init => "Init",
         FrozenCodeKind::Ty => "Ty",
         FrozenCodeKind::TyList => "TyList",
+        FrozenCodeKind::Params => "Params",
+        FrozenCodeKind::Fields => "Fields",
+        FrozenCodeKind::Variants => "Variants",
     }
     .to_string()
 }

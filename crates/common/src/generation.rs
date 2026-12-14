@@ -52,6 +52,12 @@ pub enum FrozenCodeKind {
     Ty,
     /// An ordered list of type fragments (`Code<TyList>`), each with its own kind.
     TyList,
+    /// Complete named parameters, excluding the receiver.
+    Params,
+    /// Complete named field declarations.
+    Fields,
+    /// Complete enum variant declarations.
+    Variants,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

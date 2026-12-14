@@ -5,7 +5,7 @@ use common::{
     indexmap::{IndexMap, IndexSet},
     ingot::Ingot,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use salsa::SalsaValue;
 
 use super::{
@@ -40,6 +40,9 @@ pub struct ScopeGraph<'db> {
     pub quoted_top_mods: IndexMap<ItemKind<'db>, TopLevelMod<'db>>,
     /// The module request and quotation that contributed each generated item.
     pub(crate) module_generated_items: IndexMap<ItemKind<'db>, ModuleItemOrigin<'db>>,
+    /// Writer syntax for declaration elements in an expanded list.
+    pub(crate) declaration_elements:
+        FxHashMap<(ScopeId<'db>, DeclarationElement), super::GeneratedMemberSyntax<'db>>,
     /// Generated items whose lexical parent is a producer scope in another module.
     pub foreign_origins: Vec<(ScopeId<'db>, super::AuthoredScope<'db>)>,
     /// Whether no scope of this graph has a published ancestor.
@@ -53,6 +56,14 @@ pub struct ScopeGraph<'db> {
     /// published and are not bodies. A graph rooted at a body is never
     /// unpublished, because its root continues into another graph.
     pub unpublished: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) enum DeclarationElement {
+    Param(usize),
+    Field(usize),
+    Variant(usize),
+    VariantField(usize, usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]

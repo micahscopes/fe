@@ -5,7 +5,10 @@ use super::{
     transition::{LazyArg, LazyTransitionFn, ResolvedOrigin},
     types::LazyTySpan,
 };
-use crate::span::{LazySpanAtom, path::LazyPathSpan};
+use crate::{
+    hir_def::scope_graph::DeclarationElement,
+    span::{LazySpanAtom, path::LazyPathSpan},
+};
 
 define_lazy_span_node!(LazyFuncParamListSpan, ast::FuncParamList, @idx {});
 
@@ -13,7 +16,7 @@ impl<'db> LazyFuncParamListSpan<'db> {
     /// Parameter `idx`, counting no `...`, which stands for no parameter.
     pub fn param(mut self, idx: usize) -> LazyFuncParamSpan<'db> {
         fn f(origin: ResolvedOrigin, arg: LazyArg) -> ResolvedOrigin {
-            let LazyArg::Idx(idx) = arg else {
+            let LazyArg::DeclarationElement(DeclarationElement::Param(idx)) = arg else {
                 unreachable!()
             };
             origin.map(|node| {
@@ -27,7 +30,7 @@ impl<'db> LazyFuncParamListSpan<'db> {
 
         self.0.push(LazyTransitionFn {
             f,
-            arg: LazyArg::Idx(idx),
+            arg: LazyArg::DeclarationElement(DeclarationElement::Param(idx)),
         });
         LazyFuncParamSpan(self.0)
     }

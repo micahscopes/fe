@@ -8,6 +8,7 @@ use super::{
     },
 };
 use crate::{
+    hir_def::scope_graph::DeclarationElement,
     hir_def::{
         AttrListId, Body, BodyKind, CompBinOp, EffectParamListId, FuncParamListId, GenericArg,
         GenericArgListId, GenericParamListId, IdentId, IntegerId, ModeMarker, Partial, PathId,
@@ -480,6 +481,13 @@ impl<'db> ItemKind<'db> {
                 Mod::lower_ast(ctxt, mod_);
             }
             ast::ItemKind::Func(fn_) => {
+                if !ctxt.quote_frames.is_empty() && fn_.body().is_none() {
+                    ctxt.record_generation_error(
+                        fn_.syntax().text_range(),
+                        "a generated module function requires a body",
+                    );
+                    return;
+                }
                 validate_func_attrs(
                     ctxt,
                     fn_.attr_list(),
@@ -1131,67 +1139,67 @@ impl<'db> Trait<'db> {
         let mut consts = vec![];
         let mut rows = vec![];
 
+        let mut lower_trait_member = |ctxt: &mut FileLowerCtxt<'db>, member| {
+            use super::generated::QuotedMember;
+
+            let member = match member {
+                QuotedMember::Associated(item) => item.kind(),
+                QuotedMember::Shape(shape) => ast::TraitItemKind::Shape(shape),
+                QuotedMember::Item(item) => match item.kind() {
+                    Some(ast::ItemKind::Func(func)) => ast::TraitItemKind::Func(func),
+                    Some(ast::ItemKind::Const(c)) => {
+                        validate_spliced_const(ctxt, &c);
+                        consts.push(AssocConstDecl::lower_quoted_const(ctxt, c));
+                        return;
+                    }
+                    _ => {
+                        ctxt.record_generation_error(
+                            item.syntax().text_range(),
+                            "trait member quotation requires an associated declaration",
+                        );
+                        return;
+                    }
+                },
+            };
+            match member {
+                ast::TraitItemKind::Func(func) => lower_spliced_func(ctxt, func),
+                ast::TraitItemKind::Type(t) => {
+                    validate_assoc_item_attrs(
+                        ctxt,
+                        t.attr_list(),
+                        "type",
+                        t.name().map(|name| name.text().to_string()),
+                    );
+                    types.push(AssocTyDecl::lower_ast(ctxt, t));
+                }
+                ast::TraitItemKind::Const(c) => {
+                    validate_assoc_item_attrs(
+                        ctxt,
+                        c.attr_list(),
+                        "const",
+                        c.name().map(|name| name.text().to_string()),
+                    );
+                    consts.push(AssocConstDecl::lower_ast(ctxt, c));
+                }
+                ast::TraitItemKind::Uses(row) => rows.push(AssocRow::lower_ast(ctxt, row)),
+                ast::TraitItemKind::Shape(shape) => {
+                    validate_assoc_item_attrs(
+                        ctxt,
+                        shape.attr_list(),
+                        "shape",
+                        shape.name().map(|name| name.text().to_string()),
+                    );
+                    types.push(AssocTyDecl::lower_shape_ast(ctxt, shape));
+                }
+            }
+        };
         if let Some(item_list) = ast.item_list() {
             for child in item_list.syntax().children() {
-                let Some(impl_item) = ast::TraitItem::cast(child.clone()) else {
-                    if let Some(hole) = ast::QuoteHole::cast(child) {
-                        super::generated::lower_member_hole(ctxt, hole, &mut |ctxt, member| {
-                            match member.item_kind() {
-                                Some(ast::ItemKind::Func(func)) => {
-                                    lower_spliced_func(ctxt, func);
-                                }
-                                Some(ast::ItemKind::Const(c)) => {
-                                    validate_spliced_const(ctxt, &c);
-                                    consts.push(AssocConstDecl::lower_quoted_const(ctxt, c));
-                                }
-                                _ => ctxt.record_generation_error(
-                                    member.syntax().text_range(),
-                                    "trait member quotation requires functions or constants",
-                                ),
-                            }
-                        });
-                    }
-                    continue;
-                };
-                match impl_item.kind() {
-                    ast::TraitItemKind::Func(func) => {
-                        validate_func_attrs(
-                            ctxt,
-                            func.attr_list(),
-                            FuncKind::Associated,
-                            func.sig().name().map(|name| name.text().to_string()),
-                        );
-                        Func::lower_ast(ctxt, func);
-                    }
-                    ast::TraitItemKind::Type(t) => {
-                        validate_assoc_item_attrs(
-                            ctxt,
-                            t.attr_list(),
-                            "type",
-                            t.name().map(|name| name.text().to_string()),
-                        );
-                        types.push(AssocTyDecl::lower_ast(ctxt, t));
-                    }
-                    ast::TraitItemKind::Const(c) => {
-                        validate_assoc_item_attrs(
-                            ctxt,
-                            c.attr_list(),
-                            "const",
-                            c.name().map(|name| name.text().to_string()),
-                        );
-                        consts.push(AssocConstDecl::lower_ast(ctxt, c));
-                    }
-                    ast::TraitItemKind::Uses(row) => rows.push(AssocRow::lower_ast(ctxt, row)),
-                    ast::TraitItemKind::Shape(shape) => {
-                        validate_assoc_item_attrs(
-                            ctxt,
-                            shape.attr_list(),
-                            "shape",
-                            shape.name().map(|name| name.text().to_string()),
-                        );
-                        types.push(AssocTyDecl::lower_shape_ast(ctxt, shape));
-                    }
-                };
+                if let Some(item) = ast::TraitItem::cast(child.clone()) {
+                    lower_trait_member(ctxt, super::generated::QuotedMember::Associated(item));
+                } else if let Some(hole) = ast::QuoteHole::cast(child) {
+                    super::generated::lower_member_hole(ctxt, hole, &mut lower_trait_member);
+                }
             }
         }
 
@@ -1318,6 +1326,26 @@ impl<'db> ImplTrait<'db> {
                                     types.push(AssocTyDef::lower_quoted_shape(ctxt, shape));
                                     return;
                                 }
+                                super::generated::QuotedMember::Associated(member) => {
+                                    match member.kind() {
+                                        ast::TraitItemKind::Type(t) => {
+                                            types.push(AssocTyDef {
+                                                generated: Some(
+                                                    ctxt.generated_member_syntax(t.syntax()),
+                                                ),
+                                                ..AssocTyDef::lower_ast(ctxt, t)
+                                            });
+                                        }
+                                        ast::TraitItemKind::Uses(row) => {
+                                            rows.push(AssocRow::lower_ast(ctxt, row));
+                                        }
+                                        _ => ctxt.record_generation_error(
+                                            member.syntax().text_range(),
+                                            "trait impl quotation requires a defined member",
+                                        ),
+                                    }
+                                    return;
+                                }
                             };
                             match item.kind() {
                                 Some(ast::ItemKind::Func(func)) => {
@@ -1406,6 +1434,12 @@ impl<'db> ImplTrait<'db> {
                             super::generated::QuotedMember::Shape(shape) => {
                                 types.push(AssocTyDef::lower_quoted_shape(ctxt, shape));
                             }
+                            super::generated::QuotedMember::Associated(member) => {
+                                ctxt.record_generation_error(
+                                    member.syntax().text_range(),
+                                    "a derive interface quotation requires defined associated types or shapes",
+                                );
+                            }
                             super::generated::QuotedMember::Item(item) => match item.kind() {
                                 Some(ast::ItemKind::TypeAlias(alias)) => {
                                     if let Some(defined) =
@@ -1434,9 +1468,9 @@ impl<'db> ImplTrait<'db> {
                     |ctxt: &mut FileLowerCtxt<'db>, member: super::generated::QuotedMember| {
                         let item = match member {
                             super::generated::QuotedMember::Item(item) => item,
-                            super::generated::QuotedMember::Shape(shape) => {
+                            other => {
                                 ctxt.record_generation_error(
-                                    shape.syntax().text_range(),
+                                    other.syntax().text_range(),
                                     "a derive body quotation may only produce functions or constants",
                                 );
                                 return;
@@ -1769,21 +1803,30 @@ impl<'db> FieldDefListId<'db> {
         ctxt: &mut FileLowerCtxt<'db>,
         ast: ast::RecordFieldDefList,
         field_kind: &'static str,
+        variant: Option<usize>,
     ) -> Self {
         let is_tuple = ast.is_tuple();
-        let fields = ast
-            .into_iter()
-            .enumerate()
-            .map(|(idx, field)| {
+        let mut fields = Vec::new();
+        super::generated::lower_declaration_elements(
+            ctxt,
+            ast.syntax(),
+            common::generation::FrozenCodeKind::Fields,
+            &mut |ctxt, field: ast::RecordFieldDef| {
+                let element = match variant {
+                    Some(variant) => DeclarationElement::VariantField(variant, fields.len()),
+                    None => DeclarationElement::Field(fields.len()),
+                };
+                ctxt.record_declaration_element(element, field.syntax());
                 let mut field = FieldDef::lower_ast_with_context(ctxt, field, field_kind);
                 if is_tuple {
                     // Tuple fields are named by their position, which is what
                     // `s.0` resolves against.
-                    field.name = Partial::Present(IdentId::new(ctxt.db(), idx.to_string()));
+                    field.name =
+                        Partial::Present(IdentId::new(ctxt.db(), fields.len().to_string()));
                 }
-                field
-            })
-            .collect::<Vec<_>>();
+                fields.push(field);
+            },
+        );
         Self::new(ctxt.db(), fields)
     }
 
@@ -1793,7 +1836,7 @@ impl<'db> FieldDefListId<'db> {
         field_kind: &'static str,
     ) -> Self {
         ast.map_or(Self::new(ctxt.db(), Vec::new()), |ast| {
-            Self::lower_ast_with_context(ctxt, ast, field_kind)
+            Self::lower_ast_with_context(ctxt, ast, field_kind, None)
         })
     }
 }
@@ -1827,10 +1870,20 @@ impl<'db> FieldDef<'db> {
 
 impl<'db> VariantDefListId<'db> {
     fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::VariantDefList) -> Self {
-        let variants = ast
-            .into_iter()
-            .map(|variant| VariantDef::lower_ast(ctxt, variant))
-            .collect::<Vec<_>>();
+        let mut variants = Vec::new();
+        super::generated::lower_declaration_elements(
+            ctxt,
+            ast.syntax(),
+            common::generation::FrozenCodeKind::Variants,
+            &mut |ctxt, variant: ast::VariantDef| {
+                let index = variants.len();
+                ctxt.record_declaration_element(
+                    DeclarationElement::Variant(index),
+                    variant.syntax(),
+                );
+                variants.push(VariantDef::lower_ast(ctxt, variant, index));
+            },
+        );
         Self::new(ctxt.db(), variants)
     }
 
@@ -1842,7 +1895,7 @@ impl<'db> VariantDefListId<'db> {
 }
 
 impl<'db> VariantDef<'db> {
-    fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::VariantDef) -> Self {
+    fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::VariantDef, index: usize) -> Self {
         report_unsupported_member_attrs(ctxt, ast.attr_list(), "variant", None);
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         let name = ctxt.lower_name(ast.name(), ast.name_hole());
@@ -1850,7 +1903,7 @@ impl<'db> VariantDef<'db> {
             ast::VariantKind::Unit => VariantKind::Unit,
             ast::VariantKind::Tuple(t) => VariantKind::Tuple(TupleTypeId::lower_ast(ctxt, t)),
             ast::VariantKind::Record(r) => VariantKind::Record(
-                FieldDefListId::lower_ast_with_context(ctxt, r, "enum variant field"),
+                FieldDefListId::lower_ast_with_context(ctxt, r, "enum variant field", Some(index)),
             ),
         };
 

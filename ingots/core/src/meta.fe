@@ -19,7 +19,8 @@ impl Copy for Variant {}
 
 /// Fe syntax held as a compile-time value, built by `quote { .. }` or
 /// structural constructors. `K` is its category: `Expr`, `Pat`, `Arm`,
-/// `Item`, `Where`, `Init`, `Ty` (a type) or `TyList`. A code value has no runtime representation.
+/// `Item`, `Where`, `Init`, `Ty`, `TyList`, `Params`, `Fields`, or `Variants`.
+/// A code value has no runtime representation.
 pub struct Code<K> { seal: bool }
 impl<K> Copy for Code<K> {}
 
@@ -47,6 +48,12 @@ pub struct Init {}
 pub struct Ty {}
 /// An ordered list of type fragments, spliced into a type list as `${..xs}`.
 pub struct TyList {}
+/// Parameters following any receiver in a function signature.
+pub struct Params {}
+/// Named fields of a record or enum variant.
+pub struct Fields {}
+/// Variants of an enum.
+pub struct Variants {}
 
 /// The kinds of code that a fold starts from: `empty<K>()` takes only these.
 pub trait Seed {}
@@ -55,6 +62,9 @@ impl Seed for Arm {}
 impl Seed for Where {}
 impl Seed for Init {}
 impl Seed for TyList {}
+impl Seed for Params {}
+impl Seed for Fields {}
+impl Seed for Variants {}
 
 extern {
     /// Check the half-open byte interval for one Fe identifier.

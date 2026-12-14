@@ -9,7 +9,7 @@ use crate::{
         FieldParent, Func, FuncParamListId, FuncParamName, GenericParamListId, GenericParamOwner,
         HirIngot, Impl, ItemKind, TopLevelMod, TrackedItemId, TrackedItemVariant, Trait, Use,
         VariantDefListId, VariantKind, Visibility,
-        scope_graph::{EdgeKind, Scope, ScopeEdge, ScopeGraph, ScopeId},
+        scope_graph::{DeclarationElement, EdgeKind, Scope, ScopeEdge, ScopeGraph, ScopeId},
     },
 };
 
@@ -109,6 +109,18 @@ impl<'db> ScopeGraphBuilder<'db> {
         origin: crate::hir_def::scope_graph::ModuleItemOrigin<'db>,
     ) {
         self.graph.module_generated_items.insert(item, origin);
+    }
+
+    pub(super) fn record_declaration_element(
+        &mut self,
+        element: DeclarationElement,
+        syntax: crate::hir_def::GeneratedMemberSyntax<'db>,
+    ) {
+        if let Some(&owner) = self.scope_stack.last() {
+            self.graph
+                .declaration_elements
+                .insert((owner, element), syntax);
+        }
     }
 
     pub(super) fn intern_quote_mod(&mut self, quote_top_mod: TopLevelMod<'db>) -> u16 {
@@ -718,6 +730,8 @@ struct IntermediateScopeGraph<'db> {
         ItemKind<'db>,
         crate::hir_def::scope_graph::ModuleItemOrigin<'db>,
     >,
+    declaration_elements:
+        FxHashMap<(NodeId, DeclarationElement), crate::hir_def::GeneratedMemberSyntax<'db>>,
     foreign_origins: Vec<(NodeId, AuthoredScope<'db>)>,
     /// Whether a body in the graph was written under a quotation.
     has_quoted_body: bool,
@@ -752,6 +766,11 @@ impl<'db> IntermediateScopeGraph<'db> {
             }
         }
 
+        let declaration_elements = self
+            .declaration_elements
+            .into_iter()
+            .map(|((node, element), syntax)| ((self.nodes[node].0, element), syntax))
+            .collect();
         let scopes = self
             .nodes
             .into_iter()
@@ -767,6 +786,7 @@ impl<'db> IntermediateScopeGraph<'db> {
             quote_mods: self.quote_mods,
             quoted_top_mods: self.quoted_top_mods,
             module_generated_items: self.module_generated_items,
+            declaration_elements,
             foreign_origins,
             unpublished,
         }

@@ -957,3 +957,204 @@ fn generation_errors(db: &DriverDataBase, failure: &GenerationError) -> Vec<Comp
             .flat_map(|failure| failure.complete_diagnostics(db)),
     )
 }
+
+#[test]
+fn declaration_lists() {
+    let source = r#"
+use core::meta::{Code, Fields, Generate, Item, Params, Variants, append, empty, ident_of}
+
+type Word = u256
+
+pub struct Writer {}
+impl Generate for Writer {
+    const fn generate() -> Code<Item> {
+        let name = ident_of([120])
+        let p: Code<Params> = quote params { _ ${name}: Word }
+        let q: Code<Params> = quote params { _ y: bool, _ z: Word }
+        let none = empty<Params>()
+        let three = append(p, q)
+        let signatures: Code<Item> = quote {
+            const fn zero(self, ${..none}) -> Word
+            const fn first(self, ${..p}) -> Word
+        }
+        let methods: Code<Item> = append(signatures, quote {
+            const fn last(self, ${..three}) -> Word
+        })
+        let field: Code<Fields> = quote fields { pub x: Word }
+        let tail: Code<Fields> = quote fields { pub y: bool, pub z: Word }
+        let fields = append(field, tail)
+        let no_fields = empty<Fields>()
+        let variant: Code<Variants> = quote variants { First }
+        let variants: Code<Variants> = quote variants {
+            ${..variant},
+            Second(Word),
+            Third { ${..field} },
+        }
+        let no_variants = empty<Variants>()
+        let no_methods = empty<Item>()
+        quote {
+            pub type Word = bool
+            pub trait Service {
+                ${..no_methods}
+                ${..methods}
+            }
+            pub struct Empty { ${..no_fields} }
+            pub struct Pair { ${..field}, pub flag: bool }
+            pub struct Record { ${..fields} }
+            pub enum One { ${..no_variants}, Only }
+            pub enum Choice { ${..variants} }
+        }
+    }
+}
+
+pub mod generated with (Writer)
+use generated::Service
+struct Device {}
+impl Service for Device {
+    const fn zero(self) -> u256 { 2 }
+    const fn first(self, _ x: u256) -> u256 { x + 3 }
+    const fn last(self, _ x: u256, _ y: bool, _ z: u256) -> u256 {
+        if y { x + z } else { x }
+    }
+}
+
+const fn result() -> u256 {
+    let record = generated::Record { x: 7, y: true, z: 11 }
+    let a = Device {}
+    let b = Device {}
+    let c = Device {}
+    a.zero() + b.first(record.x) + c.last(record.x, record.y, record.z)
+}
+"#;
+    let mut db = new_db();
+    let file = load(&mut db, "declaration_lists", source);
+    assert!(prepare_file(&mut db, file).unwrap_or_else(|error| panic!("{}", error.located(&db))));
+    assert_checked(&db, file);
+    assert_eq!(eval_const(&db, file, "result"), "30");
+
+    use hir::span::LazySpan;
+    let top = db.top_mod(file);
+    let last = top
+        .all_funcs(&db)
+        .into_iter()
+        .find(|func| {
+            func.name(&db)
+                .to_opt()
+                .is_some_and(|name| name.data(&db) == "last")
+                && func.body(&db).is_none()
+        })
+        .expect("generated required method");
+    let params: Vec<_> = last
+        .params(&db)
+        .map(|param| param.name(&db).unwrap().data(&db).to_string())
+        .collect();
+    assert_eq!(params, ["self", "x", "y", "z"]);
+    let name = last.span().params().param(1).name().resolve(&db).unwrap();
+    assert_eq!(span_source(file, source, &name), "${name}");
+
+    let record = top
+        .all_structs(&db)
+        .into_iter()
+        .find(|record| {
+            record
+                .name(&db)
+                .to_opt()
+                .is_some_and(|name| name.data(&db) == "Record")
+        })
+        .expect("generated record");
+    let fields: Vec<_> = hir::hir_def::FieldParent::Struct(*record)
+        .fields(&db)
+        .map(|field| field.name(&db).unwrap().data(&db).to_string())
+        .collect();
+    assert_eq!(fields, ["x", "y", "z"]);
+    let field_name = record.span().fields().field(2).name().resolve(&db).unwrap();
+    assert_eq!(span_source(file, source, &field_name), "z");
+
+    let choice = top
+        .all_enums(&db)
+        .into_iter()
+        .find(|choice| {
+            choice
+                .name(&db)
+                .to_opt()
+                .is_some_and(|name| name.data(&db) == "Choice")
+        })
+        .expect("generated enum");
+    let variants: Vec<_> = choice
+        .variants(&db)
+        .map(|variant| variant.name(&db).unwrap().data(&db).to_string())
+        .collect();
+    assert_eq!(variants, ["First", "Second", "Third"]);
+    let variant_name = choice.variant_span(2).name().resolve(&db).unwrap();
+    assert_eq!(span_source(file, source, &variant_name), "Third");
+    let payload = choice
+        .variant_span(2)
+        .fields()
+        .field(0)
+        .name()
+        .resolve(&db)
+        .unwrap();
+    assert_eq!(span_source(file, source, &payload), "x");
+}
+
+#[test]
+fn declaration_list_mismatches_point_at_the_operand() {
+    for (name, parameter, quote, message) in [
+        (
+            "fields_in_params",
+            "Code<Fields>",
+            "quote { fn f(${..operand}) {} }",
+            "parameter list splice requires a `Code<Params>` splice",
+        ),
+        (
+            "variants_in_fields",
+            "Code<Variants>",
+            "quote { struct R { ${..operand} } }",
+            "field list splice requires a `Code<Fields>` splice",
+        ),
+        (
+            "params_in_variants",
+            "Code<Params>",
+            "quote { enum E { ${..operand} } }",
+            "variant list splice requires a `Code<Variants>` splice",
+        ),
+        (
+            "expression_in_method_name",
+            "Code<Expr>",
+            "quote { fn ${operand}() {} }",
+            "field or member quotation hole requires a `core::meta::Field` or `core::meta::Ident` splice",
+        ),
+    ] {
+        let source = format!(
+            "use core::meta::{{Code, Expr, Fields, Item, Params, Variants}}\n\
+             const fn unused(_ operand: {parameter}) -> Code<Item> {{ {quote} }}\n"
+        );
+        let mut db = new_db();
+        let file = load(&mut db, name, &source);
+        let diagnostics = hir_errors(&db, file);
+        assert_eq!(
+            diagnostics.len(),
+            1,
+            "{}",
+            db.format_complete_diagnostics(&diagnostics)
+        );
+        assert!(diagnostics[0].message.contains(message), "{diagnostics:?}");
+        assert_eq!(primary_source(file, &source, &diagnostics[0]), "operand");
+    }
+}
+
+#[test]
+fn signature_fragment_requires_a_trait_destination() {
+    let source = module_expression(
+        "let required: Code<Item> = quote { fn missing() }\nquote { ${required} }",
+        "",
+        "",
+    );
+    assert_placement_error(
+        "signature_at_module_scope",
+        &source,
+        "fn missing()",
+        "a generated module function requires a body",
+        &[NUMBER_REQUEST],
+    );
+}

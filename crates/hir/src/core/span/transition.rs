@@ -18,7 +18,8 @@ use crate::{
     HirDb, SpannedHirDb,
     hir_def::{
         Body, Const, Contract, Enum, Func, Impl, ImplTrait, ItemKind, Mod, StaticAssert, Struct,
-        TopLevelMod, Trait, TypeAlias, TypeFnDef, Use, scope_graph::ScopeId,
+        TopLevelMod, Trait, TypeAlias, TypeFnDef, Use,
+        scope_graph::{DeclarationElement, ScopeId},
     },
     lower::top_mod_ast,
 };
@@ -40,6 +41,7 @@ pub(crate) struct LazyTransitionFn {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum LazyArg {
     Idx(usize),
+    DeclarationElement(DeclarationElement),
     None,
 }
 
@@ -417,7 +419,33 @@ impl LazySpan for SpanTransitionChain<'_> {
     fn resolve(&self, db: &dyn SpannedHirDb) -> Option<Span> {
         let mut resolved = self.root.init(db);
 
+        let mut variant = None;
         for LazyTransitionFn { f, arg } in &self.chain {
+            if let LazyArg::DeclarationElement(element) = *arg {
+                let element = match element {
+                    DeclarationElement::Variant(index) => {
+                        variant = Some(index);
+                        element
+                    }
+                    DeclarationElement::Field(index) if let Some(variant) = variant => {
+                        DeclarationElement::VariantField(variant, index)
+                    }
+                    _ => element,
+                };
+                let owner = self.scope();
+                if let Some(syntax) = owner
+                    .scope_graph(db)
+                    .declaration_elements
+                    .get(&(owner, element))
+                {
+                    let node = syntax
+                        .node
+                        .try_to_node(top_mod_ast(db, syntax.top_mod).syntax());
+                    let kind = node.map_or(ResolvedOriginKind::None, ResolvedOriginKind::Node);
+                    resolved = ResolvedOrigin::new(syntax.top_mod.file(db), kind);
+                    continue;
+                }
+            }
             resolved = f(resolved, *arg);
         }
 

@@ -1249,12 +1249,15 @@ fn is_all_code_hole_block<'db>(
 /// compile-time construction so refused splices agree across both stages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HoleSlot {
-    Type { allows_name: bool },
+    Type {
+        allows_name: bool,
+    },
     Name,
     /// A list splice `${..ts}` in a type list.
     TySpread,
     /// A list splice `${..xs}` in an expression list.
     InitSpread,
+    DeclarationSpread(common::generation::FrozenCodeKind),
     Pat,
     Arm,
     Where,
@@ -1276,12 +1279,21 @@ pub(crate) fn hole_slot(
     Ok(match syntax_hole.syntax().kind() {
         parser::SyntaxKind::QuoteHoleType if syntax_hole.is_spread() => HoleSlot::TySpread,
         parser::SyntaxKind::QuoteHoleType => HoleSlot::Type {
-            allows_name: kind == FrozenCodeKind::Item,
+            allows_name: matches!(
+                kind,
+                FrozenCodeKind::Item
+                    | FrozenCodeKind::Params
+                    | FrozenCodeKind::Fields
+                    | FrozenCodeKind::Variants
+            ),
         },
         parser::SyntaxKind::QuoteHolePat => HoleSlot::Pat,
         parser::SyntaxKind::QuoteHoleArm => HoleSlot::Arm,
         parser::SyntaxKind::QuoteHole => match syntax_hole.syntax().parent().map(|p| p.kind()) {
             Some(parser::SyntaxKind::WhereClause) => HoleSlot::Where,
+            Some(parent) if syntax_hole.is_spread() && declaration_list_kind(parent).is_some() => {
+                HoleSlot::DeclarationSpread(declaration_list_kind(parent).unwrap())
+            }
             Some(
                 parser::SyntaxKind::QuoteItemList
                 | parser::SyntaxKind::ItemList
@@ -1366,6 +1378,16 @@ impl HoleSlot {
             HoleSlot::Name => "name quotation hole requires a `core::meta::Ident` splice",
             HoleSlot::TySpread => "type list splice requires a `Code<TyList>` splice",
             HoleSlot::InitSpread => "expression list splice requires a `Code<Init>` splice",
+            HoleSlot::DeclarationSpread(FrozenCodeKind::Params) => {
+                "parameter list splice requires a `Code<Params>` splice"
+            }
+            HoleSlot::DeclarationSpread(FrozenCodeKind::Fields) => {
+                "field list splice requires a `Code<Fields>` splice"
+            }
+            HoleSlot::DeclarationSpread(FrozenCodeKind::Variants) => {
+                "variant list splice requires a `Code<Variants>` splice"
+            }
+            HoleSlot::DeclarationSpread(_) => unreachable!("expected a declaration list kind"),
             HoleSlot::Pat | HoleSlot::PatExpr => {
                 "pattern quotation hole requires `Code<Pat>` or scalar splice"
             }
@@ -1397,6 +1419,7 @@ impl HoleSlot {
             HoleSlot::Name => class == HoleClass::Ident,
             HoleSlot::TySpread => class == HoleClass::Code(FrozenCodeKind::TyList),
             HoleSlot::InitSpread => class == HoleClass::Code(FrozenCodeKind::Init),
+            HoleSlot::DeclarationSpread(kind) => class == HoleClass::Code(kind),
             HoleSlot::Pat | HoleSlot::PatExpr => {
                 matches!(
                     class,
@@ -1524,6 +1547,23 @@ pub(crate) fn quote_is_all_hole_stmts(quote: &ast::QuoteExpr) -> bool {
         })
 }
 
+fn declaration_list_kind(kind: parser::SyntaxKind) -> Option<common::generation::FrozenCodeKind> {
+    use common::generation::FrozenCodeKind;
+    Some(match kind {
+        parser::SyntaxKind::FuncParamList => FrozenCodeKind::Params,
+        parser::SyntaxKind::RecordFieldDefList => FrozenCodeKind::Fields,
+        parser::SyntaxKind::VariantDefList => FrozenCodeKind::Variants,
+        _ => return None,
+    })
+}
+
+pub(super) fn quote_declaration_list(quote: &ast::QuoteExpr) -> Option<parser::SyntaxNode> {
+    quote
+        .syntax()
+        .children()
+        .find(|node| declaration_list_kind(node.kind()).is_some())
+}
+
 pub(crate) fn quote_syntax_kinds(
     quote: &ast::QuoteExpr,
 ) -> Vec<common::generation::FrozenCodeKind> {
@@ -1539,6 +1579,11 @@ pub(crate) fn quote_syntax_kinds(
     }
     if quote.arm_list().is_some() {
         return vec![FrozenCodeKind::Arm];
+    }
+    if let Some(kind) =
+        quote_declaration_list(quote).and_then(|list| declaration_list_kind(list.kind()))
+    {
+        return vec![kind];
     }
     if quote.is_type_quote() {
         // One plain type is a type or a one-element list, settled by the
@@ -1713,6 +1758,9 @@ pub fn code_kind_from_ty<'db>(
         ("core::meta::Init", FrozenCodeKind::Init),
         ("core::meta::Ty", FrozenCodeKind::Ty),
         ("core::meta::TyList", FrozenCodeKind::TyList),
+        ("core::meta::Params", FrozenCodeKind::Params),
+        ("core::meta::Fields", FrozenCodeKind::Fields),
+        ("core::meta::Variants", FrozenCodeKind::Variants),
     ] {
         if resolve_lib_type_path(db, scope, path) == Some(marker) {
             return Some(kind);
@@ -1814,6 +1862,9 @@ impl<'db> ItemCode<'db> {
                 | FrozenCodeKind::Where
                 | FrozenCodeKind::Init
                 | FrozenCodeKind::TyList
+                | FrozenCodeKind::Params
+                | FrozenCodeKind::Fields
+                | FrozenCodeKind::Variants
         ) {
             return Err("append requires list fragments");
         }
@@ -2448,6 +2499,14 @@ impl<'db> ItemCode<'db> {
                     if !one_plain_type {
                         return Err("a type fragment holds exactly one type");
                     }
+                }
+            }
+            FrozenCodeKind::Params | FrozenCodeKind::Fields | FrozenCodeKind::Variants => {
+                if quote_declaration_list(&quote)
+                    .and_then(|list| declaration_list_kind(list.kind()))
+                    != Some(*kind)
+                {
+                    return Err("declaration list quotation has the wrong list category");
                 }
             }
             FrozenCodeKind::Init => {

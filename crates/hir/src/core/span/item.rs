@@ -921,10 +921,32 @@ define_lazy_span_node!(
 define_lazy_span_node!(
     LazyFieldDefListSpan,
     ast::RecordFieldDefList,
-    @idx {
-        (field, LazyFieldDefSpan),
-    }
+    @idx {}
 );
+
+impl<'db> LazyFieldDefListSpan<'db> {
+    pub fn field(mut self, idx: usize) -> LazyFieldDefSpan<'db> {
+        use crate::hir_def::scope_graph::DeclarationElement;
+
+        fn f(origin: ResolvedOrigin, arg: LazyArg) -> ResolvedOrigin {
+            let LazyArg::DeclarationElement(DeclarationElement::Field(idx)) = arg else {
+                unreachable!()
+            };
+            origin.map(|node| {
+                ast::RecordFieldDefList::cast(node)?
+                    .into_iter()
+                    .nth(idx)
+                    .map(|field| field.syntax().clone().into())
+            })
+        }
+
+        self.0.push(LazyTransitionFn {
+            f,
+            arg: LazyArg::DeclarationElement(DeclarationElement::Field(idx)),
+        });
+        LazyFieldDefSpan(self.0)
+    }
+}
 
 define_lazy_span_node!(
     LazyFieldDefSpan,
@@ -963,10 +985,32 @@ impl<'db> LazyFieldDefSpan<'db> {
 define_lazy_span_node!(
     LazyVariantDefListSpan,
     ast::VariantDefList,
-    @idx {
-        (variant, LazyVariantDefSpan),
-    }
+    @idx {}
 );
+
+impl<'db> LazyVariantDefListSpan<'db> {
+    pub fn variant(mut self, idx: usize) -> LazyVariantDefSpan<'db> {
+        use crate::hir_def::scope_graph::DeclarationElement;
+
+        fn f(origin: ResolvedOrigin, arg: LazyArg) -> ResolvedOrigin {
+            let LazyArg::DeclarationElement(DeclarationElement::Variant(idx)) = arg else {
+                unreachable!()
+            };
+            origin.map(|node| {
+                ast::VariantDefList::cast(node)?
+                    .into_iter()
+                    .nth(idx)
+                    .map(|variant| variant.syntax().clone().into())
+            })
+        }
+
+        self.0.push(LazyTransitionFn {
+            f,
+            arg: LazyArg::DeclarationElement(DeclarationElement::Variant(idx)),
+        });
+        LazyVariantDefSpan(self.0)
+    }
+}
 
 define_lazy_span_node!(
     LazyVariantDefSpan,

@@ -769,6 +769,17 @@ impl<'db> FileLowerCtxt<'db> {
         }
     }
 
+    pub(super) fn record_declaration_element(
+        &mut self,
+        element: crate::hir_def::scope_graph::DeclarationElement,
+        node: &parser::SyntaxNode,
+    ) {
+        if !self.quote_frames.is_empty() {
+            let syntax = self.generated_member_syntax(node);
+            self.builder.record_declaration_element(element, syntax);
+        }
+    }
+
     /// Whether the free names of the active quotation resolve in the scope
     /// where the quotation was written, as they do for a fragment spliced into
     /// a body and for the members of a spliced template.

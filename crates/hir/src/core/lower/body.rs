@@ -457,22 +457,43 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
     /// `let pat = %idx` for each of `params` that destructures, which the body
     /// binding them begins with (see `FuncParamName::Destructured`).
     pub(super) fn lower_param_lets(&mut self, params: Option<ast::FuncParamList>) -> Vec<StmtId> {
-        params
+        let Some(params) = params else {
+            return Vec::new();
+        };
+        let frame_count = self.f_ctxt.quote_frames.len();
+        let mut patterns = Vec::new();
+        let mut index = 0;
+        super::generated::lower_declaration_elements(
+            self.f_ctxt,
+            params.syntax(),
+            common::generation::FrozenCodeKind::Params,
+            &mut |ctxt, param: ast::FuncParam| {
+                if let Some(pat) = param.pat() {
+                    let ptr = SyntaxNodePtr::new(param.syntax());
+                    let frames = ctxt.quote_frames[frame_count..].to_vec();
+                    patterns.push((index, ptr, pat, frames));
+                }
+                index += 1;
+            },
+        );
+        patterns
             .into_iter()
-            .flatten()
-            .enumerate()
-            .filter_map(|(idx, param)| {
-                let pat = Pat::lower_ast(self, param.pat()?);
+            .map(|(idx, ptr, pat, frames)| {
+                self.f_ctxt.quote_frames.extend(frames);
+                let pat = Pat::lower_ast(self, pat);
                 let name = FuncParamName::destructured(self.f_ctxt.db(), idx);
-                let ptr = SyntaxNodePtr::new(param.syntax());
                 let source = self.push_expr(
                     Expr::Path(Partial::Present(PathId::from_ident(self.f_ctxt.db(), name))),
                     HirOrigin::Expanded(ptr),
                 );
-                Some(self.push_stmt(
+                let stmt = self.push_stmt(
                     Stmt::Let(pat, None, Some(source), None),
                     HirOrigin::Expanded(ptr),
-                ))
+                );
+                while self.f_ctxt.quote_frames.len() > frame_count {
+                    self.f_ctxt.pop_quote_frame();
+                }
+                stmt
             })
             .collect()
     }

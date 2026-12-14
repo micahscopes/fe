@@ -395,21 +395,38 @@ where
         where_clause: WhereClauseId<'db>,
         fields: FieldDefListId<'db>,
     ) -> Struct<'db> {
-        self.with_item_scope(TrackedItemVariant::Struct(name), |this, id| {
-            Struct::new(
-                this.db(),
-                id,
-                name,
-                attributes,
-                vis,
-                generic_params,
-                where_clause,
-                fields,
-                false,
-                this.top_mod(),
-                this.origin(),
-            )
+        self.struct_item_with_fields(name, attributes, vis, generic_params, where_clause, |_| {
+            (fields, ())
         })
+        .0
+    }
+
+    pub(super) fn struct_item_with_fields<T>(
+        &mut self,
+        name: Partial<IdentId<'db>>,
+        attributes: AttrListId<'db>,
+        vis: Visibility,
+        generic_params: GenericParamListId<'db>,
+        where_clause: WhereClauseId<'db>,
+        lower_fields: impl FnOnce(&mut FileLowerCtxt<'db>) -> (FieldDefListId<'db>, T),
+    ) -> (Struct<'db>, T) {
+        let id = self.ctxt.joined_id(TrackedItemVariant::Struct(name));
+        self.ctxt.enter_item_scope(id, false);
+        let (fields, extra) = lower_fields(self.ctxt);
+        let item = Struct::new(
+            self.db(),
+            id,
+            name,
+            attributes,
+            vis,
+            generic_params,
+            where_clause,
+            fields,
+            false,
+            self.top_mod(),
+            self.origin(),
+        );
+        (self.ctxt.leave_item_scope(item), extra)
     }
 
     pub(super) fn struct_simple(
