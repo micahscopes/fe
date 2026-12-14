@@ -4,6 +4,8 @@
 //! URLs and authored syntax ranges, and `Stage::InterfaceInput` reads no plans
 //! for the ingot being prepared.
 
+use std::sync::Arc;
+
 use parser::TextRange;
 use rustc_hash::FxHashMap;
 use salsa::{Durability, Setter};
@@ -321,8 +323,8 @@ pub struct FrozenGenerationRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum FrozenGenerationOutput {
-    Module(FrozenCode),
-    Derive(FrozenDeriveMembers),
+    Module(Arc<FrozenCode>),
+    Derive(Arc<FrozenDeriveMembers>),
 }
 
 /// A derive's interface is available before its members have bodies.
@@ -337,7 +339,7 @@ impl FrozenGenerationRequest {
         Self {
             target_file,
             site,
-            output: FrozenGenerationOutput::Module(items),
+            output: FrozenGenerationOutput::Module(Arc::new(items)),
         }
     }
 
@@ -345,10 +347,10 @@ impl FrozenGenerationRequest {
         Self {
             target_file,
             site,
-            output: FrozenGenerationOutput::Derive(FrozenDeriveMembers {
+            output: FrozenGenerationOutput::Derive(Arc::new(FrozenDeriveMembers {
                 interface,
                 body: None,
-            }),
+            })),
         }
     }
 
@@ -361,10 +363,10 @@ impl FrozenGenerationRequest {
         Self {
             target_file,
             site,
-            output: FrozenGenerationOutput::Derive(FrozenDeriveMembers {
+            output: FrozenGenerationOutput::Derive(Arc::new(FrozenDeriveMembers {
                 interface,
                 body: Some(body),
-            }),
+            })),
         }
     }
 
