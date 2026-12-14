@@ -34,8 +34,9 @@ pub enum FrozenTyKind {
     /// A constructor: `param -> result`.
     Arrow(Box<FrozenTyKind>, Box<FrozenTyKind>),
     /// The kind of the destination's own `Self` or of one of its associated
-    /// types. It is known only where the fragment is spliced, so the
-    /// destination decides it.
+    /// types, or of a written type with a list splice in an argument list
+    /// (`Pair<${..ts}>`), whose arity is that of the list it is given. It is
+    /// known only where the fragment is spliced, so the destination decides it.
     Destination,
     /// A kind this representation does not model yet (for example a
     /// constructor over a constant, or an invalid type).

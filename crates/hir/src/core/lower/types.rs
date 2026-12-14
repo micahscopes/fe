@@ -229,7 +229,7 @@ impl<'db> TraitRefId<'db> {
                 }
                 ctxt.builtin_ingot_path(IngotKind::Core, "core")
                     .push_str(db, "functional")
-                    .push_str_args(db, name.text(), GenericArgListId::new(db, args, true))
+                    .push_str_args(db, name.text(), GenericArgListId::plain(db, args, true))
             }),
             None => ast.path().map(|ast| PathId::lower_ast(ctxt, ast)),
         };
@@ -398,7 +398,7 @@ fn bind_generic_arg_list_to_scope<'db>(
             GenericArg::Infer => GenericArg::Infer,
         })
         .collect();
-    GenericArgListId::new(db, new_args, args.is_given(db))
+    GenericArgListId::new(db, new_args, args.is_given(db), args.open(db))
 }
 
 fn bind_trait_ref_to_scope<'db>(
@@ -549,7 +549,7 @@ impl<'db> TypeId<'db> {
                                     }
                                 })
                                 .collect();
-                            GenericArgListId::new(db, args, true)
+                            GenericArgListId::plain(db, args, true)
                         }
                     }
                 };
@@ -639,7 +639,7 @@ impl<'db> GenericArgListId<'db> {
                 }),
             })
             .collect::<Vec<_>>();
-        Self::new(db, args, true)
+        Self::plain(db, args, true)
     }
 }
 

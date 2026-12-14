@@ -2112,7 +2112,11 @@ impl<'db> ItemCode<'db> {
                     .copied()
                     .flatten()
                     .ok_or("a written type has no lowered form")?;
-                kinds.push(written_type_kind(db, scope, ty));
+                kinds.push(if ty.has_open_args(db) {
+                    FrozenTyKind::Destination
+                } else {
+                    written_type_kind(db, scope, ty)
+                });
             }
         }
         if kinds.iter().any(|kind| !fragment_kind_admitted(kind)) {

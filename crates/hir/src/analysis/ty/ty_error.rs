@@ -657,6 +657,12 @@ impl<'db> WrittenTyChecker<'_, 'db> {
         if self.diags.len() > errors_before {
             return;
         }
+        // A list splice in an argument list has no length where a quotation is
+        // written, so what the types around it make of its arity and kind is
+        // judged where it is expanded. Everything else in the type is checked here.
+        if hir_ty.has_open_args(self.db) {
+            return;
+        }
 
         let span: DynLazySpan<'db> = ctxt.span().unwrap().into();
         match ty.data(self.db) {

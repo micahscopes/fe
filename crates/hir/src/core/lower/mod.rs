@@ -458,9 +458,10 @@ pub(super) struct FileLowerCtxt<'db> {
     pub(super) derive_header: Option<parser::TextRange>,
     /// Set while the types of a `quote type { .. }` are lowered where the
     /// quotation is written. Their splices and `Self` have no value there: each
-    /// stands for a unit type so the rest of the written type can be judged,
-    /// and carries no kind of its own (the kind is taken from the value, or
-    /// from the destination).
+    /// is a placeholder, so the rest of the written type can be judged, and
+    /// carries no kind of its own (the kind is taken from the value, or from
+    /// the destination). A list splice has no length there and leaves its argument
+    /// list open.
     pub(super) writer_side_types: bool,
 }
 

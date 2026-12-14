@@ -394,3 +394,58 @@ const fn qualified_in_list(_ h: Type) -> Code<TyList> { quote type { <${h} as Sh
         assert!(text.is_empty(), "{name}: {text}");
     }
 }
+
+#[test]
+fn a_list_splice_in_a_written_type_leaves_arity_and_kind_to_its_expansion() {
+    // A list splice has no length where the quotation is written. The types that
+    // hold it are not judged for arity or kind there (their expansion is, where it is
+    // spliced); every other part of the written type is.
+    let source = r#"
+use core::meta::{Code, Ty, TyList}
+
+struct Pair2<A, B> { first: A, second: B }
+struct Hk<F, U> where F: * -> * { val: F<U> }
+
+const fn all(_ ts: Code<TyList>) -> Code<Ty> { quote type { Pair2<${..ts}> } }
+const fn leading(_ ts: Code<TyList>) -> Code<Ty> { quote type { Pair2<u8, ${..ts}> } }
+const fn trailing(_ ts: Code<TyList>) -> Code<Ty> { quote type { Pair2<${..ts}, bool> } }
+const fn in_list(_ ts: Code<TyList>) -> Code<TyList> { quote type { u8, Pair2<${..ts}>, bool } }
+const fn as_argument(_ ts: Code<TyList>) -> Code<Ty> { quote type { Option<Pair2<${..ts}>> } }
+const fn in_tuple(_ ts: Code<TyList>) -> Code<Ty> { quote type { (Pair2<${..ts}>, u8) } }
+const fn as_constructor(_ ts: Code<TyList>) -> Code<Ty> { quote type { Hk<Pair2<${..ts}>, u8> } }
+const fn unused(_ ts: Code<TyList>) { let _: Code<Ty> = quote type { Pair2<${..ts}> } }
+const fn unknown_argument(_ ts: Code<TyList>) -> Code<Ty> { quote type { Pair2<NoSuchType, ${..ts}> } }
+const fn unknown_head(_ ts: Code<TyList>) -> Code<Ty> { quote type { NoSuchPair<${..ts}> } }
+const fn unknown_nested(_ ts: Code<TyList>) -> Code<Ty> {
+    quote type { Option<Pair2<NoSuchType, ${..ts}>> }
+}
+const fn handwritten_constructor() -> Code<Ty> { quote type { Pair2<u8> } }
+"#;
+    let names = [
+        "all",
+        "leading",
+        "trailing",
+        "in_list",
+        "as_argument",
+        "in_tuple",
+        "as_constructor",
+        "unused",
+        "unknown_argument",
+        "unknown_head",
+        "unknown_nested",
+        "handwritten_constructor",
+    ];
+    for (name, text) in diags_of(source, &names) {
+        match name.as_str() {
+            "unknown_argument" | "unknown_head" | "unknown_nested" => {
+                assert_eq!(text.matches("error[").count(), 1, "{name}: {text}");
+                assert_eq!(text.matches("error[2-0002]").count(), 1, "{name}: {text}");
+            }
+            // With no list splice the arity is known: a constructor is refused.
+            "handwritten_constructor" => {
+                assert_eq!(text.matches("error[3-0001]").count(), 1, "{name}: {text}");
+            }
+            _ => assert!(text.is_empty(), "{name}: {text}"),
+        }
+    }
+}

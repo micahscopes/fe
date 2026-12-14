@@ -1,4 +1,6 @@
-use super::{AuthoredScope, Body, GenericArg, GenericArgListId, IdentId, Partial, PathId};
+use super::{
+    AuthoredScope, Body, GenericArg, GenericArgListId, IdentId, Partial, PathId, PathKind,
+};
 use crate::HirDb;
 
 #[salsa::interned]
@@ -55,6 +57,43 @@ impl<'db> TypeId<'db> {
                 .bound_type(db)
                 .is_some_and(|ty| ty.mentions_maybe_mut(db)),
             TypeKind::Primitive(..)
+            | TypeKind::Never
+            | TypeKind::TraitFamily(_)
+            | TypeKind::QuotePlaceholder(..) => false,
+        }
+    }
+
+    /// Whether an argument list written in the type holds a list splice whose
+    /// length is not known where the type is written (see
+    /// `GenericArgListId::open`). The arity and the kind of every application
+    /// around it are decided where the list is expanded.
+    pub fn has_open_args(self, db: &dyn HirDb) -> bool {
+        let open = |ty: &Partial<TypeId>| ty.to_opt().is_some_and(|ty| ty.has_open_args(db));
+        match self.data(db) {
+            TypeKind::Mode(_, inner) | TypeKind::Ptr(inner) | TypeKind::Array(inner, _) => {
+                open(inner)
+            }
+            TypeKind::Tuple(elems) => elems.data(db).iter().any(open),
+            TypeKind::Path(path) => path.to_opt().is_some_and(|path| {
+                (0..path.len(db)).any(|idx| {
+                    path.segment(db, idx).is_some_and(|segment| {
+                        if let PathKind::QualifiedType { type_, .. } = segment.kind(db) {
+                            return type_.has_open_args(db);
+                        }
+                        let args = segment.generic_args(db);
+                        args.open(db)
+                            || args.data(db).iter().any(|arg| match arg {
+                                GenericArg::Type(arg) => open(&arg.ty),
+                                GenericArg::AssocType(arg) => open(&arg.ty),
+                                GenericArg::Const(_) | GenericArg::Mode(_) | GenericArg::Infer => {
+                                    false
+                                }
+                            })
+                    })
+                })
+            }),
+            TypeKind::AuthoredField(_)
+            | TypeKind::Primitive(..)
             | TypeKind::Never
             | TypeKind::TraitFamily(_)
             | TypeKind::QuotePlaceholder(..) => false,

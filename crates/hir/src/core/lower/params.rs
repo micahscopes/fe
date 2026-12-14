@@ -8,12 +8,16 @@ use crate::core::hir_def::{
 impl<'db> GenericArgListId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::GenericArgList) -> Self {
         let mut args = Vec::new();
+        let mut open = false;
         for arg in ast {
             // `${..ts}` stands for each type of a `Code<TyList>`.
             if let ast::GenericArgKind::Type(type_arg) = arg.kind()
                 && let Some(ty) = type_arg.ty()
                 && matches!(ty.kind(), ast::TypeKind::QuoteHole(hole) if hole.is_spread())
             {
+                // Where a quotation is written the list has no length yet: keep that
+                // in the list instead of reading the spread as no argument.
+                open |= ctxt.writer_side_types;
                 let mut tys = Vec::new();
                 TypeId::lower_list_elem_into(ctxt, ty, &mut tys);
                 args.extend(tys.into_iter().map(|ty| {
@@ -25,7 +29,7 @@ impl<'db> GenericArgListId<'db> {
                 args.push(GenericArg::lower_ast(ctxt, arg));
             }
         }
-        Self::new(ctxt.db(), args, true)
+        Self::new(ctxt.db(), args, true, open)
     }
 
     pub(super) fn lower_ast_opt(

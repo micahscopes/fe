@@ -10,15 +10,27 @@ pub struct GenericArgListId<'db> {
     pub data: Vec<GenericArg<'db>>,
     #[returns(copy)]
     pub is_given: bool,
+    /// Set while a quotation's types are lowered where it is written and the
+    /// list holds a list splice `${..xs}`: the splice stands for a number of
+    /// arguments that is not known yet, so it has no element here. The arity and the
+    /// kind of the application that holds the list are decided where the list is
+    /// expanded.
+    #[returns(copy)]
+    pub open: bool,
 }
 
 impl<'db> GenericArgListId<'db> {
+    /// A list that holds every argument it stands for.
+    pub fn plain(db: &'db dyn HirDb, data: Vec<GenericArg<'db>>, is_given: bool) -> Self {
+        Self::new(db, data, is_given, false)
+    }
+
     pub fn none(db: &'db dyn HirDb) -> Self {
-        Self::new(db, vec![], false)
+        Self::plain(db, vec![], false)
     }
 
     pub fn given(db: &'db dyn HirDb, data: Vec<GenericArg<'db>>) -> Self {
-        Self::new(db, data, true)
+        Self::plain(db, data, true)
     }
 
     pub fn given1_type(db: &'db dyn HirDb, ty: TypeId<'db>) -> Self {

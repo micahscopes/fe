@@ -634,10 +634,12 @@ impl<'db> TyChecker<'db> {
                             for diag in errors {
                                 self.push_diag(diag);
                             }
-                        } else {
+                        } else if !hir_ty.has_open_args(self.db) {
                             // The twin of a handwritten `type S = Option`: the code and
                             // the kinds are the same, the expected kind being the one
-                            // `fragment_kind_admitted` admits.
+                            // `fragment_kind_admitted` admits. A type with a list splice
+                            // in an argument list has the kind its expansion gives it,
+                            // judged where it is spliced.
                             let given =
                                 crate::core::meta::written_ty(self.db, self.env.scope(), hir_ty);
                             if !given.has_invalid(self.db)

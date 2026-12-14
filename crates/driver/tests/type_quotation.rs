@@ -509,3 +509,152 @@ impl Shape for R with (W)
         "the request is named: {report}"
     );
 }
+
+/// The error codes of `report`, in order.
+fn error_codes(report: &str) -> Vec<&str> {
+    report
+        .split("error[")
+        .skip(1)
+        .filter_map(|part| part.split(']').next())
+        .collect()
+}
+
+const PAIR_PRELUDE: &str = r#"use core::derive::Derive
+use core::meta::{Code, Item, Ty, TyList, Type, append, empty, field, field_count, field_type}
+
+struct Pair2<A, B> { first: A, second: B }
+trait Shape { type S }
+
+const fn one(_ t: Type) -> Code<TyList> {
+    quote type { ${t} }
+}
+
+const fn tys(_ ty: Type) -> Code<TyList> {
+    var list: Code<TyList> = empty<TyList>()
+    var i: usize = 0
+    while i < field_count(ty) {
+        list = append(list, one(field_type(field(ty, i))))
+        i += 1
+    }
+    list
+}
+
+const fn all(_ ts: Code<TyList>) -> Code<Ty> {
+    quote type { Pair2<${..ts}> }
+}
+const fn leading(_ ts: Code<TyList>) -> Code<Ty> {
+    quote type { Pair2<u8, ${..ts}> }
+}
+const fn trailing(_ ts: Code<TyList>) -> Code<Ty> {
+    quote type { Pair2<${..ts}, bool> }
+}
+const fn nested(_ ts: Code<TyList>) -> Code<Ty> {
+    quote type { Option<Pair2<${..ts}>> }
+}
+struct All {}
+struct Leading {}
+struct Trailing {}
+struct Nested {}
+impl Derive<trait Shape> for All {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let t = all(tys(ty))
+        quote { type S = ${t} }
+    }
+}
+impl Derive<trait Shape> for Leading {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let t = leading(tys(ty))
+        quote { type S = ${t} }
+    }
+}
+impl Derive<trait Shape> for Trailing {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let t = trailing(tys(ty))
+        quote { type S = ${t} }
+    }
+}
+impl Derive<trait Shape> for Nested {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let t = nested(tys(ty))
+        quote { type S = ${t} }
+    }
+}
+"#;
+
+#[test]
+fn a_list_splice_in_a_written_type_expands_to_the_handwritten_twin() {
+    let source = format!(
+        r#"{PAIR_PRELUDE}
+struct Both {{ a: u8, b: bool }}
+struct Last {{ a: bool }}
+struct First {{ a: u8 }}
+struct Inner {{ a: u8, b: u16 }}
+impl Shape for Both with (All)
+impl Shape for Last with (Leading)
+impl Shape for First with (Trailing)
+impl Shape for Inner with (Nested)
+
+const fn t_all(_ x: own <Both as Shape>::S) -> Pair2<u8, bool> {{ x }}
+const fn t_leading(_ x: own <Last as Shape>::S) -> Pair2<u8, bool> {{ x }}
+const fn t_trailing(_ x: own <First as Shape>::S) -> Pair2<u8, bool> {{ x }}
+const fn t_nested(_ x: own <Inner as Shape>::S) -> Option<Pair2<u8, u16>> {{ x }}
+"#
+    );
+    let mut db = new_db();
+    accepted(&mut db, "list_splice_in_written_type", &source);
+
+    // The same fragment is accepted, and equals the item quote's, for each way the
+    // list is given: the item quotation's twin takes the same lists.
+    let item_twin = format!(
+        r#"{PAIR_PRELUDE}
+struct Direct {{}}
+impl Derive<trait Shape> for Direct {{
+    const fn interface(_ ty: Type) -> Code<Item> {{
+        let ts = tys(ty)
+        quote {{ type S = Pair2<${{..ts}}> }}
+    }}
+}}
+struct Both {{ a: u8, b: bool }}
+impl Shape for Both with (Direct)
+const fn t_direct(_ x: own <Both as Shape>::S) -> Pair2<u8, bool> {{ x }}
+"#
+    );
+    let mut db = new_db();
+    accepted(&mut db, "list_splice_item_quote_twin", &item_twin);
+}
+
+#[test]
+fn a_wrong_list_in_a_written_type_is_refused_as_the_handwritten_twin_is() {
+    // The arity is judged on the expansion, with the code of the type written by
+    // hand: an empty list leaves a constructor, one element a partial application,
+    // three elements too many arguments.
+    for (fields, twin) in [
+        ("", "Pair2"),
+        ("a: u8", "Pair2<u8>"),
+        ("a: u8, b: u8, c: u8", "Pair2<u8, u8, u8>"),
+    ] {
+        let source = format!(
+            r#"{PAIR_PRELUDE}
+struct R {{ {fields} }}
+impl Shape for R with (All)
+"#
+        );
+        let mut db = new_db();
+        let report = refused(&mut db, "wrong_list", &source);
+        let handwritten = format!(
+            r#"struct Pair2<A, B> {{ first: A, second: B }}
+trait Shape {{ type S }}
+struct R {{ {fields} }}
+impl Shape for R {{ type S = {twin} }}
+"#
+        );
+        let mut db = new_db();
+        let expected = refused(&mut db, "wrong_list_twin", &handwritten);
+        assert_eq!(
+            error_codes(&report),
+            error_codes(&expected),
+            "`{twin}`: the fragment is refused as its twin is\n{report}\n--- twin\n{expected}"
+        );
+        assert_eq!(error_codes(&report).len(), 1, "`{twin}`: {report}");
+    }
+}
