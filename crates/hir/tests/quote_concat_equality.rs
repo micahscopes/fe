@@ -51,7 +51,7 @@ fn evaluate<'db>(db: &'db HirAnalysisTestDb, owner: BodyOwner<'db>) -> (ItemCode
         panic!("{value:?}")
     };
     let frozen = code.freeze(db, None).expect("a checked list freezes");
-    (code, frozen)
+    (code.clone(), frozen)
 }
 
 fn frozen<'db>(db: &'db HirAnalysisTestDb, owner: BodyOwner<'db>) -> FrozenCode {
