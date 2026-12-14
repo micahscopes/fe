@@ -3068,7 +3068,7 @@ async fn generated_module_type_fragment_error_points_to_its_writer() {
         .await;
 
     client.did_open(&uri, SOURCE);
-    assert!(client.wait_for_diagnostic_code(&uri, "2-0002").await);
+    assert!(client.wait_for_diagnostic_code(&uri, "6-0003").await);
     let publication = client
         .diagnostics()
         .into_iter()
@@ -3082,9 +3082,12 @@ async fn generated_module_type_fragment_error_points_to_its_writer() {
     let [error] = errors.as_slice() else {
         panic!("expected one fragment error: {publication:?}");
     };
-    assert_eq!(error.code, Some(NumberOrString::String("2-0002".into())));
-    assert!(error.message.contains("`T` is not found"), "{error:?}");
-    let writer = Range::new(Position::new(3, 17), Position::new(3, 18));
+    assert_eq!(error.code, Some(NumberOrString::String("6-0003".into())));
+    assert_eq!(
+        error.message,
+        "trait bound is not satisfied\n`bool` doesn't implement `Name`"
+    );
+    let writer = Range::new(Position::new(6, 17), Position::new(6, 40));
     assert_eq!(error.range, writer);
 
     let requests: Vec<_> = publication
@@ -3097,7 +3100,7 @@ async fn generated_module_type_fragment_error_points_to_its_writer() {
     };
     assert_eq!(
         request.range,
-        Range::new(Position::new(18, 0), Position::new(18, 28))
+        Range::new(Position::new(21, 0), Position::new(21, 28))
     );
     let Some([related]) = request.related_information.as_deref() else {
         panic!("expected the request to link to the fragment writer: {request:?}");
@@ -3106,7 +3109,8 @@ async fn generated_module_type_fragment_error_points_to_its_writer() {
     assert_eq!(related.location.range, writer);
 
     client.clear_diagnostics();
-    let fixed = SOURCE.replace("quote type { T }", "quote type { u8 }");
+    let fixed = SOURCE.replace("type_of<bool>()", "type_of<u8>()");
+    assert_ne!(fixed, SOURCE);
     client.did_change(&uri, 2, &fixed);
     client.wait_for_text(&uri, &fixed).await;
     assert!(

@@ -21,14 +21,29 @@ fn module_type_fragment_error_points_to_its_writer() {
     let diagnostics = db.run_on_ingot(db.top_mod(file).ingot(&db));
     let report = diagnostics.format_diags(&db);
     assert_eq!(report.matches("error[").count(), 1, "{report}");
-    assert!(report.contains("error[2-0002]"), "{report}");
     assert!(
-        report.contains("module_fragment_origin.fe:4:18"),
+        report.contains("error[6-0003]: trait bound is not satisfied"),
         "{report}"
     );
     assert!(
-        report.contains("the fragment is spliced at file:///module_fragment_origin.fe:15:30"),
+        report.contains("`bool` doesn't implement `Name`"),
         "{report}"
     );
-    assert!(report.contains("module requested here"), "{report}");
+    assert!(
+        report.contains("module_fragment_origin.fe:7:18"),
+        "{report}"
+    );
+    assert!(
+        report.contains("the fragment is spliced at file:///module_fragment_origin.fe:18:30"),
+        "{report}"
+    );
+    assert!(
+        report.contains("22 │ pub mod made with (Provider)"),
+        "{report}"
+    );
+    assert_eq!(
+        report.matches("module requested here").count(),
+        1,
+        "{report}"
+    );
 }

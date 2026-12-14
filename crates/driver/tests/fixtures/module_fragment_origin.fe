@@ -1,17 +1,20 @@
-use core::meta::{Code, Generate, Item, Ty}
+use core::meta::{Code, Generate, Item, Ty, Type, type_of}
 
-const fn inner<T>() -> Code<Ty> {
-    quote type { T }
+trait Name { type S }
+impl Name for u8 { type S = u16 }
+
+const fn inner(_ subject: Type) -> Code<Ty> {
+    quote type { <${subject} as Name>::S }
 }
-const fn outer<T>() -> Code<Ty> {
-    let fragment = inner<T>()
+const fn outer(_ subject: Type) -> Code<Ty> {
+    let fragment = inner(subject)
     quote type { ${fragment} }
 }
 
 struct Provider {}
 impl Generate for Provider {
     const fn generate() -> Code<Item> {
-        let t = outer<u8>()
+        let t = outer(type_of<bool>())
         quote { pub type S = ${t} }
     }
 }
