@@ -1189,7 +1189,7 @@ pub mod numbers with (Provider)
         ] {
             let implementation = top
                 .all_impl_traits(&db)
-                .into_iter()
+                .iter()
                 .find(|implementation| {
                     let span = implementation.span().resolve(&db).unwrap();
                     source[usize::from(span.range.start())..usize::from(span.range.end())]
