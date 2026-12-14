@@ -311,3 +311,60 @@ fn module_frontends_agree() {
         "{stderr}"
     );
 }
+
+#[test]
+fn handwritten_declaration_lists_format_and_check() {
+    let source = r#"
+mod fixed {
+    pub trait Service {
+        const fn zero(self)->u256
+        const fn first(self,_ x:u256)->u256
+        const fn last(self,_ x:u256,_ y:bool,_ z:u256)->u256
+    }
+    pub trait NoMembers {}
+    pub trait OnlyMember { const fn only(self)->u256 }
+    pub struct Empty {}
+    pub struct Single { pub x:u256 }
+    pub struct Pair { pub x:u256,pub flag:bool }
+    pub struct Record { pub x:u256,pub y:bool,pub z:u256 }
+    pub enum One { First }
+    pub enum Choice { First,Second(u256),Third { pub x:u256 } }
+}
+
+use fixed::Service
+struct Device {}
+impl Service for Device {
+    const fn zero(self) -> u256 { 2 }
+    const fn first(self, _ x: u256) -> u256 { x + 3 }
+    const fn last(self, _ x: u256, _ y: bool, _ z: u256) -> u256 {
+        if y { x + z } else { x }
+    }
+}
+const fn result() -> u256 {
+    let record = fixed::Record { x: 7, y: true, z: 11 }
+    let a = Device {}
+    let b = Device {}
+    let c = Device {}
+    a.zero() + b.first(record.x) + c.last(record.x, record.y, record.z)
+}
+static_assert(result() == 30)
+"#;
+    let temp = tempdir().unwrap();
+    let file = temp.path().join("handwritten_declaration_lists.fe");
+    fs::write(&file, source).unwrap();
+    let path = file.to_str().unwrap();
+
+    check(path);
+    assert_ok(
+        "format handwritten declaration lists",
+        &run_fe(&["fmt", path]),
+    );
+    let formatted = fs::read_to_string(&file).unwrap();
+    assert_ne!(formatted, source);
+    assert_ok(
+        "format handwritten declaration lists again",
+        &run_fe(&["fmt", path]),
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), formatted);
+    check(path);
+}

@@ -992,16 +992,20 @@ impl Generate for Writer {
         })
         let no_variants = empty<Variants>()
         let no_methods = empty<Item>()
+        let only_method: Code<Item> = quote { const fn only(self) -> Word }
         quote {
             pub type Word = bool
             pub trait Service {
                 ${..no_methods}
                 ${..methods}
             }
+            pub trait NoMembers { ${..no_methods} }
+            pub trait OnlyMember { ${..only_method} }
             pub struct Empty { ${..no_fields} }
+            pub struct Single { ${..field} }
             pub struct Pair { ${..field}, pub flag: bool }
             pub struct Record { ${..fields} }
-            pub enum One { ${..no_variants}, Only }
+            pub enum One { ${..no_variants}, ${..variant} }
             pub enum Choice { ${..variants} }
         }
     }
@@ -1034,16 +1038,28 @@ const fn result() -> u256 {
 
     use hir::span::LazySpan;
     let top = db.top_mod(file);
-    let last = top
-        .all_funcs(&db)
-        .into_iter()
-        .find(|func| {
-            func.name(&db)
-                .to_opt()
-                .is_some_and(|name| name.data(&db) == "last")
-                && func.body(&db).is_none()
-        })
-        .expect("generated required method");
+    let find_trait = |name| {
+        top.all_traits(&db)
+            .into_iter()
+            .find(|trait_| trait_.name(&db).to_opt().unwrap().data(&db) == name)
+            .unwrap_or_else(|| panic!("missing generated trait {name}"))
+    };
+    let method_names = |trait_: hir::hir_def::Trait<'_>| {
+        trait_
+            .methods(&db)
+            .map(|method| method.name(&db).to_opt().unwrap().data(&db).as_str())
+            .collect::<Vec<_>>()
+    };
+    let service = find_trait("Service");
+    assert_eq!(method_names(service), ["zero", "first", "last"]);
+    assert!(method_names(find_trait("NoMembers")).is_empty());
+    assert_eq!(method_names(find_trait("OnlyMember")), ["only"]);
+
+    let methods: Vec<_> = service.methods(&db).collect();
+    assert!(methods.iter().all(|method| method.body(&db).is_none()));
+    assert_eq!(methods[0].params(&db).count(), 1);
+    assert_eq!(methods[1].params(&db).count(), 2);
+    let last = methods[2];
     let params: Vec<_> = last
         .params(&db)
         .map(|param| param.name(&db).unwrap().data(&db).to_string())
@@ -1052,39 +1068,45 @@ const fn result() -> u256 {
     let name = last.span().params().param(1).name().resolve(&db).unwrap();
     assert_eq!(span_source(file, source, &name), "${name}");
 
-    let record = top
-        .all_structs(&db)
-        .into_iter()
-        .find(|record| {
-            record
-                .name(&db)
-                .to_opt()
-                .is_some_and(|name| name.data(&db) == "Record")
-        })
-        .expect("generated record");
-    let fields: Vec<_> = hir::hir_def::FieldParent::Struct(*record)
-        .fields(&db)
-        .map(|field| field.name(&db).unwrap().data(&db).to_string())
-        .collect();
-    assert_eq!(fields, ["x", "y", "z"]);
+    let find_record = |name| {
+        top.all_structs(&db)
+            .into_iter()
+            .find(|record| record.name(&db).to_opt().unwrap().data(&db) == name)
+            .unwrap_or_else(|| panic!("missing generated record {name}"))
+    };
+    let record = find_record("Record");
+    for (name, expected) in [
+        ("Empty", &[][..]),
+        ("Single", &["x"][..]),
+        ("Pair", &["x", "flag"][..]),
+        ("Record", &["x", "y", "z"][..]),
+    ] {
+        let fields: Vec<_> = hir::hir_def::FieldParent::Struct(find_record(name))
+            .fields(&db)
+            .map(|field| field.name(&db).unwrap().data(&db).as_str())
+            .collect();
+        assert_eq!(fields, expected, "{name}");
+    }
     let field_name = record.span().fields().field(2).name().resolve(&db).unwrap();
     assert_eq!(span_source(file, source, &field_name), "z");
 
-    let choice = top
-        .all_enums(&db)
-        .into_iter()
-        .find(|choice| {
-            choice
-                .name(&db)
-                .to_opt()
-                .is_some_and(|name| name.data(&db) == "Choice")
-        })
-        .expect("generated enum");
-    let variants: Vec<_> = choice
-        .variants(&db)
-        .map(|variant| variant.name(&db).unwrap().data(&db).to_string())
-        .collect();
-    assert_eq!(variants, ["First", "Second", "Third"]);
+    let find_enum = |name| {
+        top.all_enums(&db)
+            .into_iter()
+            .find(|enum_| enum_.name(&db).to_opt().unwrap().data(&db) == name)
+            .unwrap_or_else(|| panic!("missing generated enum {name}"))
+    };
+    let choice = find_enum("Choice");
+    for (enum_, expected) in [
+        (find_enum("One"), &["First"][..]),
+        (choice, &["First", "Second", "Third"][..]),
+    ] {
+        let variants: Vec<_> = enum_
+            .variants(&db)
+            .map(|variant| variant.name(&db).unwrap().data(&db).as_str())
+            .collect();
+        assert_eq!(variants, expected);
+    }
     let variant_name = choice.variant_span(2).name().resolve(&db).unwrap();
     assert_eq!(span_source(file, source, &variant_name), "Third");
     let payload = choice
@@ -1119,6 +1141,30 @@ fn declaration_list_mismatches_point_at_the_operand() {
             "variant list splice requires a `Code<Variants>` splice",
         ),
         (
+            "variants_in_record_variant_fields",
+            "Code<Variants>",
+            "quote { enum E { Named { ${..operand} } } }",
+            "field list splice requires a `Code<Fields>` splice",
+        ),
+        (
+            "fields_in_trait_members",
+            "Code<Fields>",
+            "quote { trait T { ${..operand} } }",
+            "item quotation hole requires `Code<Item>` splice",
+        ),
+        (
+            "fields_in_inherent_impl_members",
+            "Code<Fields>",
+            "quote { impl Subject { ${..operand} } }",
+            "item quotation hole requires `Code<Item>` splice",
+        ),
+        (
+            "fields_in_trait_impl_members",
+            "Code<Fields>",
+            "quote { impl Marker for Subject { ${..operand} } }",
+            "item quotation hole requires `Code<Item>` splice",
+        ),
+        (
             "expression_in_method_name",
             "Code<Expr>",
             "quote { fn ${operand}() {} }",
@@ -1127,6 +1173,7 @@ fn declaration_list_mismatches_point_at_the_operand() {
     ] {
         let source = format!(
             "use core::meta::{{Code, Expr, Fields, Item, Params, Variants}}\n\
+             struct Subject {{}}\ntrait Marker {{}}\n\
              const fn unused(_ operand: {parameter}) -> Code<Item> {{ {quote} }}\n"
         );
         let mut db = new_db();
