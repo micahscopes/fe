@@ -2638,14 +2638,18 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 };
                 let first = self.expect_item_code(first, origin)?;
                 let second = self.expect_item_code(second, origin)?;
-                let code =
-                    crate::core::meta::ItemCode::append(&first, &second).map_err(|message| {
-                        CtfeError::InvalidOperation {
-                            origin,
-                            message: message.into(),
-                        }
-                    })?;
-                self.pack_item_code(result_ty, code, origin)
+                // The result is charged by the ledger inside `append`, before it
+                // exists, with the amount `pack_item_code` charged after it.
+                let code = crate::core::meta::ItemCode::append(
+                    &first,
+                    &second,
+                    &mut StepLedger {
+                        machine: self,
+                        origin,
+                    },
+                )
+                .map_err(|error| append_error(error, origin))?;
+                self.pack_charged_item_code(result_ty, code, origin)
             }
             MetaExternIntrinsic::PushInit => {
                 let [list, expr] = args else {
@@ -2653,14 +2657,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 };
                 let list = self.expect_item_code(list, origin)?;
                 let expr = self.expect_item_code(expr, origin)?;
-                let code =
-                    crate::core::meta::ItemCode::push_init(&list, expr).map_err(|message| {
-                        CtfeError::InvalidOperation {
-                            origin,
-                            message: message.into(),
-                        }
-                    })?;
-                self.pack_item_code(result_ty, code, origin)
+                let code = crate::core::meta::ItemCode::push_init(
+                    &list,
+                    expr,
+                    &mut StepLedger {
+                        machine: self,
+                        origin,
+                    },
+                )
+                .map_err(|error| append_error(error, origin))?;
+                self.pack_charged_item_code(result_ty, code, origin)
             }
             MetaExternIntrinsic::Construct => {
                 let [ty, inits] = args else {
@@ -4064,6 +4070,43 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             .filter(|steps| *steps <= self.config.step_limit)
             .ok_or(CtfeError::StepLimitExceeded { origin })?;
         Ok(())
+    }
+}
+
+/// The step budget of a computation as the ledger that pays for the occurrences
+/// of a code list. A debit is exactly `charge_steps`: the same arithmetic, the
+/// same limit and the same `StepLimitExceeded` error, so what a list costs is
+/// what the evaluator has always charged for it. `PersistentList::concat`
+/// accepts nothing else as payment for sharing storage, which keeps every list
+/// no longer than the steps charged for it.
+///
+/// The cost of comparing code lists rests on this: if the charge for the
+/// expanded size of a code list is ever made sublinear in its number of
+/// occurrences, the comparison in `common::persistent_list` must be revisited
+/// in the same change.
+struct StepLedger<'a, 'db, 'body> {
+    machine: &'a mut CtfeMachine<'db, 'body>,
+    origin: SemOrigin<'db>,
+}
+
+impl<'db> common::persistent_list::ExpansionLedger for StepLedger<'_, 'db, '_> {
+    type Error = CtfeError<'db>;
+
+    fn debit(&mut self, amount: usize) -> Result<(), CtfeError<'db>> {
+        self.machine.charge_steps(amount, self.origin)
+    }
+}
+
+fn append_error<'db>(
+    error: crate::core::meta::AppendError<CtfeError<'db>>,
+    origin: SemOrigin<'db>,
+) -> CtfeError<'db> {
+    match error {
+        crate::core::meta::AppendError::Invalid(message) => CtfeError::InvalidOperation {
+            origin,
+            message: message.into(),
+        },
+        crate::core::meta::AppendError::Charge(error) => error,
     }
 }
 
