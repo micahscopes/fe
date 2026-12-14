@@ -25,16 +25,60 @@
 //! digests never prove equality: equal lists are confirmed by comparing
 //! elements.
 //!
-//! The exact comparison never expands more than the stored representation
-//! requires. It skips pairs of identical shared nodes, remembers every pair it
-//! has accepted, and takes one of two routes. When the lists are about as long
-//! as their stored trees (little sharing) the two sequences are walked
-//! together with explicit stacks, in time proportional to the length. When the
-//! lists are much longer than their trees (heavy sharing, for example a list
-//! appended to itself many times) the comparison works on pairs of nodes at a
-//! relative offset, splitting the longer node and remembering each triple of
-//! two nodes and an offset, so that repeated data is compared once per distinct
-//! triple and never per occurrence. Neither route recurses on tree depth.
+//! # The invariant: every occurrence was charged
+//!
+//! A list can be much longer than its stored tree, because a list may be
+//! concatenated with itself. The cost bound of the exact comparison below is
+//! linear in the length `n`, not in the stored size, so it is a useful bound
+//! only while `n` is bounded by something else. In the compiler that something
+//! is the compile-time step budget: the evaluator charges the expanded size of
+//! every code list when the list is built, so no list a program can build is
+//! longer than the budget it paid.
+//!
+//! This module keeps that true by construction. The only operation that makes
+//! a list share storage with another list, [`PersistentList::concat`], takes a
+//! [`Debit`], and a `Debit` can only be made by [`Debit::charge`], which
+//! debits an [`ExpansionLedger`] (a budget that really refuses when it is
+//! used up). `concat` checks that the amount debited covers the length of the
+//! result and panics otherwise. Everything else that is public builds lists
+//! that cannot be longer than their stored size ([`PersistentList::new`],
+//! [`PersistentList::singleton`], `FromIterator`, `From<Vec<T>>`), keeps the
+//! length of an existing list (`clone`, [`PersistentList::try_map`]), or reads
+//! a list. A list longer than its stored size can therefore only exist if the
+//! amount of its length was debited from some ledger when it was built.
+//!
+//! What this does not do: it does not decide what the ledger is. The evaluator
+//! (`fe-hir`, `ItemCode::append` and `push_init`) debits the compile-time step
+//! counter, and charges the same amounts as before. Code that implements
+//! `ExpansionLedger` with a ledger that never refuses has chosen to bypass the
+//! limit, and nothing here can prevent it.
+//!
+//! **The bound depends on the charging rule.** If the charge for the expanded
+//! size of a code list is ever replaced by something sublinear in the number
+//! of occurrences, the bound on equality below no longer follows from the
+//! budget, and the comparison must be revisited in the same change.
+//!
+//! # Exact comparison and its bound
+//!
+//! Equal digests are never taken as equality. The comparison skips pairs of
+//! identical shared nodes, remembers every pair it has accepted, and takes one
+//! of two routes, both iterative.
+//!
+//! - *Walk.* The two sequences are cut into aligned pieces with explicit
+//!   stacks. At most `6n` counted steps and `O(n)` memory for two lists of `n`
+//!   occurrences. It is used directly when the lists are not much longer than
+//!   their stored trees.
+//! - *Offset.* When the lists are much longer than their trees (for example a
+//!   list appended to itself many times) the comparison works on pairs of
+//!   nodes at a relative offset and remembers each distinct triple of two nodes
+//!   and an offset, so repeated data is compared once per distinct triple. The
+//!   number of triples is **not** bounded by a function of the stored size: two
+//!   lists of `4k + 4` stored nodes can need at least `2^(k+1)` of them. So
+//!   the offset route runs with a budget of `2n` tasks, and if the budget is
+//!   used up it is abandoned and the walk route decides.
+//!
+//! Altogether a comparison of two lists of `n` occurrences counts at most
+//! `8n + 1` steps. No bound in the stored size is claimed.
 
 use std::{
     fmt,
@@ -56,6 +100,78 @@ impl fmt::Display for ListTooLong {
 }
 
 impl std::error::Error for ListTooLong {}
+
+/// A budget from which the expanded size of a list is paid. Implementing it
+/// states that `debit` really consumes the budget and refuses when it is used
+/// up; see the module documentation.
+pub trait ExpansionLedger {
+    /// The refusal of a debit: the budget is exhausted.
+    type Error;
+
+    /// Takes `amount` from the budget, or refuses and takes nothing.
+    fn debit(&mut self, amount: usize) -> Result<(), Self::Error>;
+}
+
+/// The proof that `amount` was taken from an [`ExpansionLedger`]. Only
+/// [`Debit::charge`] makes one, and [`PersistentList::concat`] consumes it, so
+/// one debit pays for one concatenation.
+#[derive(Debug)]
+pub struct Debit {
+    amount: usize,
+}
+
+impl Debit {
+    /// Debits `amount` from `ledger`, or returns the ledger's refusal.
+    pub fn charge<L: ExpansionLedger>(ledger: &mut L, amount: usize) -> Result<Self, L::Error> {
+        ledger.debit(amount)?;
+        Ok(Self { amount })
+    }
+
+    /// The amount that was debited.
+    pub fn amount(&self) -> usize {
+        self.amount
+    }
+}
+
+/// A plain counting budget: refuses a debit that would take the total past the
+/// limit. For callers that have no budget of their own, such as tests.
+#[derive(Clone, Debug)]
+pub struct StepLedger {
+    limit: usize,
+    used: usize,
+}
+
+/// A [`StepLedger`] refused a debit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LedgerExhausted;
+
+impl StepLedger {
+    pub const fn new(limit: usize) -> Self {
+        Self { limit, used: 0 }
+    }
+
+    /// A ledger that only refuses a total beyond `usize::MAX`.
+    pub const fn unlimited() -> Self {
+        Self::new(usize::MAX)
+    }
+
+    pub fn used(&self) -> usize {
+        self.used
+    }
+}
+
+impl ExpansionLedger for StepLedger {
+    type Error = LedgerExhausted;
+
+    fn debit(&mut self, amount: usize) -> Result<(), LedgerExhausted> {
+        self.used = self
+            .used
+            .checked_add(amount)
+            .filter(|used| *used <= self.limit)
+            .ok_or(LedgerExhausted)?;
+        Ok(())
+    }
+}
 
 /// An immutable sequence whose clones and concatenations share storage.
 #[derive(SalsaValue)]
@@ -251,22 +367,39 @@ impl<T: Hash> PersistentList<T> {
 
     /// The elements of `self` followed by the elements of `other`. Neither
     /// operand is copied or changed.
-    pub fn concat(&self, other: &Self) -> Result<Self, ListTooLong> {
+    ///
+    /// This is the only operation that makes lists share storage, so it is
+    /// the only place a list can become longer than its stored size. It
+    /// consumes a [`Debit`], and the amount debited must cover the length of
+    /// the result: the occurrences of the result were paid for. A debit that
+    /// does not cover them is a bug in the caller and panics. An empty operand
+    /// returns the other operand and uses the debit for nothing.
+    pub fn concat(&self, other: &Self, debit: Debit) -> Result<Self, ListTooLong> {
+        let len = self.len().checked_add(other.len()).ok_or(ListTooLong)?;
         match (&self.root, &other.root) {
             (None, _) => Ok(other.clone()),
             (_, None) => Ok(self.clone()),
-            (Some(left), Some(right)) => Ok(Self {
-                root: Some(Arc::new(Node::Join(Join::new(
-                    Arc::clone(left),
-                    Arc::clone(right),
-                )?))),
-            }),
+            (Some(left), Some(right)) => {
+                assert!(
+                    len <= debit.amount,
+                    "a list of {len} occurrences was debited only {}",
+                    debit.amount
+                );
+                Ok(Self {
+                    root: Some(Arc::new(Node::Join(Join::new(
+                        Arc::clone(left),
+                        Arc::clone(right),
+                    )?))),
+                })
+            }
         }
     }
 
     /// Maps every distinct leaf once and keeps the shape of the tree, so the
     /// result shares storage exactly as the original does. The first error
-    /// stops the mapping.
+    /// stops the mapping. The result has the length of the original, so it
+    /// needs no debit: the occurrences were paid for when the original was
+    /// built.
     pub fn try_map<U: Hash, E>(
         &self,
         mut map: impl FnMut(&T) -> Result<U, E>,
@@ -333,6 +466,8 @@ impl<T> Clone for PersistentList<T> {
 }
 
 /// Builds a balanced tree, so the tree is as shallow as its length allows.
+/// Every element is stored once, so the list is no longer than its stored
+/// size and needs no debit.
 impl<T: Hash> FromIterator<T> for PersistentList<T> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let mut level: Vec<Arc<Node<T>>> = iter
@@ -460,6 +595,13 @@ impl<T: PartialEq> PersistentList<T> {
 /// Whether the sequences of two nodes are equal. Lengths and digests are
 /// compared first, and identical nodes are equal at once; only then are
 /// elements compared.
+///
+/// For two lists of `n` occurrences the comparison counts at most `8n + 1`
+/// steps: the offset route is given `2n` tasks and stops with the `2n + 1`th,
+/// and the walk route takes at most `6n`. The count of distinct nodes that
+/// chooses the route is not counted; it visits at most `n / 4 + 1` nodes of
+/// each list. The bound is in occurrences, which the module documentation
+/// explains are always paid for in the compiler, and not in the stored size.
 fn nodes_equal<T: PartialEq>(a: &Arc<Node<T>>, b: &Arc<Node<T>>, work: &mut usize) -> bool {
     if Arc::ptr_eq(a, b) {
         return true;
@@ -474,9 +616,11 @@ fn nodes_equal<T: PartialEq>(a: &Arc<Node<T>>, b: &Arc<Node<T>>, work: &mut usiz
     let little_sharing = at_least_distinct_nodes(a, walk_limit, &mut stored)
         || at_least_distinct_nodes(b, walk_limit, &mut stored);
     if little_sharing {
-        walk_equal(a, b, work)
-    } else {
-        offset_equal(a, b, work)
+        return walk_equal(a, b, work);
+    }
+    match offset_equal(a, b, work, a.len().saturating_mul(2)) {
+        Some(equal) => equal,
+        None => walk_equal(a, b, work),
     }
 }
 
@@ -502,10 +646,12 @@ fn at_least_distinct_nodes<T>(root: &Arc<Node<T>>, limit: usize, stored: &mut us
     false
 }
 
-/// Compares two sequences of the same length by walking both. Work is
-/// proportional to the number of distinct pairs of nodes that line up, plus the
-/// nodes expanded to line the two sequences up; for lists with little sharing
-/// that is proportional to the length.
+/// Compares two sequences of the same length `n` by walking both. Every pair
+/// that is taken covers an interval of the sequence, and every node occurrence
+/// of the two expansion trees (at most `2n - 1` each) is in at most one pair
+/// or is split once, so at most `6n` steps are counted and the memory is
+/// `O(n)`. For lists with little sharing the pairs are few and the work is
+/// proportional to the length.
 ///
 /// The two sequences are cut into pieces of equal length by repeatedly
 /// splitting the longer of the two nodes at the front of each side. Pieces
@@ -587,18 +733,34 @@ fn walk_equal<T: PartialEq>(a: &Arc<Node<T>>, b: &Arc<Node<T>>, work: &mut usize
 ///
 /// Work is the number of distinct tasks. For two trees that share their parts
 /// in the same way it is proportional to the number of distinct node pairs.
-/// For a repeated element compared at a shifted grouping the number of tasks
-/// is expected to grow with the product of the two depths, not with the
-/// length (the tests bound it for lists of 2^62 elements). A position in a
-/// tree is reached by descending from its root one task per level, so a very
-/// deep tree costs tasks in proportion to its depth for each position
-/// reached; the route is chosen only for lists much longer than their trees.
-fn offset_equal<T: PartialEq>(a: &Arc<Node<T>>, b: &Arc<Node<T>>, work: &mut usize) -> bool {
+/// The number of tasks is **not** bounded by a function of the stored size:
+/// for two lists of `4k + 4` nodes that hold one repeated element in blocks of
+/// `2^k` and `2^k + 1` there are at least `2^(k+1)` tasks (one for each
+/// relative position of a block of one list inside a block of the other), and
+/// two spines of one shared block compared in opposite groupings need about
+/// `n^2 / 512` tasks for `n` elements.
+///
+/// So the route has a budget: when more than `budget` tasks have been taken
+/// from the stack it returns `None` and the caller decides by another route.
+/// A result of `Some` is exact: `Some(false)` is returned only for a
+/// disagreement between two leaves or between the digests of two equal-length
+/// nodes at offset zero, and `Some(true)` only when every task has been done.
+fn offset_equal<T: PartialEq>(
+    a: &Arc<Node<T>>,
+    b: &Arc<Node<T>>,
+    work: &mut usize,
+    budget: usize,
+) -> Option<bool> {
     type Offset = i128;
     let mut done: FxHashSet<(*const Node<T>, *const Node<T>, Offset)> = FxHashSet::default();
     let mut tasks: Vec<(&Node<T>, &Node<T>, Offset)> = vec![(&**a, &**b, 0)];
+    let mut taken = 0usize;
     while let Some((x, y, shift)) = tasks.pop() {
+        taken += 1;
         *work += 1;
+        if taken > budget {
+            return None;
+        }
         let (len_x, len_y) = (x.len() as Offset, y.len() as Offset);
         if shift >= len_x || shift + len_y <= 0 {
             continue;
@@ -608,7 +770,7 @@ fn offset_equal<T: PartialEq>(a: &Arc<Node<T>>, b: &Arc<Node<T>>, work: &mut usi
                 continue;
             }
             if x.sig().digest != y.sig().digest {
-                return false;
+                return Some(false);
             }
         }
         if !done.insert((x as *const Node<T>, y as *const Node<T>, shift)) {
@@ -618,7 +780,7 @@ fn offset_equal<T: PartialEq>(a: &Arc<Node<T>>, b: &Arc<Node<T>>, work: &mut usi
             (Node::Leaf { value: p, .. }, Node::Leaf { value: q, .. }) => {
                 // Two leaves overlap only at offset zero.
                 if p != q {
-                    return false;
+                    return Some(false);
                 }
             }
             (Node::Join(join), _) if len_x >= len_y || matches!(y, Node::Leaf { .. }) => {
@@ -634,7 +796,7 @@ fn offset_equal<T: PartialEq>(a: &Arc<Node<T>>, b: &Arc<Node<T>>, work: &mut usi
             _ => unreachable!("a leaf is paired with a leaf or split on the other side"),
         }
     }
-    true
+    Some(true)
 }
 
 /// The hash is the length and the digest of the sequence of element hashes,
