@@ -3690,4 +3690,62 @@ mod tests {
             Err(capacity)
         );
     }
+
+    /// Runtime admission refuses every body that holds a quotation, so no Fe program reaches
+    /// the lowering of `NExpr::ItemQuote`. The arm is exercised directly: it refuses with an
+    /// ordinary error and emits nothing.
+    #[test]
+    fn a_quotation_is_refused_by_the_expression_lowering() {
+        let mut db = DriverDataBase::default();
+        db.compilation_settings().set_target(&mut db).to(Target::Gpu);
+        let url = Url::parse("file:///quotation_refusal.fe").unwrap();
+        db.workspace().touch(
+            &mut db,
+            url.clone(),
+            Some("pub fn one() -> u32 {\n    1\n}\n".into()),
+        );
+        let file = db.workspace().get(&db, &url).unwrap();
+        let func = db.top_mod(file).all_funcs(&db)[0];
+        let expression = func.body(&db).unwrap().exprs(&db).keys().next().unwrap();
+
+        let key = root_semantic_instance_key(&db, BodyOwner::Func(func, None)).unwrap();
+        let body = normalize_runtime_semantic_body(&db, SemanticInstance::new(&db, key))
+            .unwrap()
+            .body;
+        let nvalues = body.values.len();
+        let nroots = body.roots.len();
+        let mut lowerer = Lowerer::new(&db, Options::default(), None);
+        let mut fl = FnLower {
+            lw: &mut lowerer,
+            func: Some(func),
+            name: "one".into(),
+            body,
+            flow: &[],
+            reachable: Vec::new(),
+            projection: None,
+            checked: true,
+            // A value with a representation, so that the lowering does not skip it as erased.
+            slots: vec![Slot::Local(0); nvalues.max(1)],
+            root_slots: vec![RootSlot::Erased; nroots],
+            locals: Vec::new(),
+            params: Vec::new(),
+            param_of_entry: HashMap::new(),
+            writes: false,
+            const_of: HashMap::new(),
+            temp_roots: HashMap::new(),
+            keep: HashSet::new(),
+            temps: 0,
+        };
+
+        let quote = NExpr::ItemQuote {
+            expression,
+            holes: Box::default(),
+        };
+        let mut out = Vec::new();
+        let err = fl
+            .lower_expr(0, &quote, &mut out)
+            .expect_err("a quotation is refused");
+        assert_eq!(err, "compile-time quotations are not supported");
+        assert!(out.is_empty());
+    }
 }
