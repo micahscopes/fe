@@ -9,6 +9,7 @@ use common::{
     diagnostics::{
         CompleteDiagnostic, Severity, cmp_complete_diagnostics, trim_trailing_line_whitespace,
     },
+    ingot::Stage,
 };
 use hir::analysis::{
     analysis_pass::AnalysisPassManager, diagnostics::DiagnosticVoucher, initialize_analysis_pass,
@@ -67,7 +68,7 @@ impl DriverDataBase {
         let mut diagnostics: Vec<_> = pass_manager
             .run_on_module(self, top_mod)
             .into_iter()
-            .map(|diag| diag.to_complete(self))
+            .map(|diag| self.complete_diagnostic(diag.as_ref(), top_mod.stage(self)))
             .collect();
         sort_and_dedup_complete_diagnostics(&mut diagnostics);
         diagnostics
@@ -85,10 +86,20 @@ impl DriverDataBase {
         let mut diagnostics: Vec<_> = pass_manager
             .run_on_module_tree(self, ingot.module_tree(self))
             .into_iter()
-            .map(|diag| diag.to_complete(self))
+            .map(|diag| self.complete_diagnostic(diag.as_ref(), ingot.stage(self)))
             .collect();
         sort_and_dedup_complete_diagnostics(&mut diagnostics);
         diagnostics
+    }
+
+    fn complete_diagnostic(
+        &self,
+        voucher: &dyn DiagnosticVoucher,
+        stage: Stage,
+    ) -> CompleteDiagnostic {
+        let mut diagnostic = voucher.to_complete(self);
+        crate::generation::relocate_module_fragments(self, stage, &mut diagnostic);
+        diagnostic
     }
 
     pub fn emit_complete_diagnostics(&self, diagnostics: &[CompleteDiagnostic]) {
@@ -185,7 +196,11 @@ impl DiagnosticsCollection<'_> {
     }
 
     pub(crate) fn finalize(&self, db: &DriverDataBase) -> Vec<CompleteDiagnostic> {
-        let mut diags: Vec<_> = self.0.iter().map(|d| d.as_ref().to_complete(db)).collect();
+        let mut diags: Vec<_> = self
+            .0
+            .iter()
+            .map(|d| db.complete_diagnostic(d.as_ref(), Stage::Prepared))
+            .collect();
         sort_and_dedup_complete_diagnostics(&mut diags);
         diags
     }
