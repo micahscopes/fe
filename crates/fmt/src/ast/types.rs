@@ -559,9 +559,11 @@ impl ToDoc for ast::GenericParam {
             GenericParamKind::Const(const_param) => const_param.to_doc(ctx),
             GenericParamKind::Shape(shape_param) => {
                 let alloc = &ctx.alloc;
-                let name = shape_param
-                    .name()
-                    .map_or_else(|| alloc.nil(), |n| alloc.text(ctx.token(&n)));
+                let name = super::items::declared_name_doc(
+                    ctx,
+                    shape_param.name(),
+                    shape_param.name_hole(),
+                );
                 alloc.text("shape ").append(name)
             }
         }
@@ -572,9 +574,7 @@ impl ToDoc for ast::TypeGenericParam {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let alloc = &ctx.alloc;
 
-        let name = self
-            .name()
-            .map_or_else(|| alloc.nil(), |n| alloc.text(ctx.token(&n)));
+        let name = super::items::declared_name_doc(ctx, self.name(), self.name_hole());
 
         let bounds = self.bounds().map_or_else(|| alloc.nil(), |b| b.to_doc(ctx));
 
@@ -591,9 +591,7 @@ impl ToDoc for ast::ConstGenericParam {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let alloc = &ctx.alloc;
 
-        let name = self
-            .name()
-            .map_or_else(|| alloc.nil(), |n| alloc.text(ctx.token(&n)));
+        let name = super::items::declared_name_doc(ctx, self.name(), self.name_hole());
 
         let ty = self
             .ty()
@@ -1113,7 +1111,9 @@ impl ToDoc for ast::PathSegment {
         let alloc = &ctx.alloc;
 
         if !has_comment_tokens(self.syntax()) {
-            let mut doc = if let Some(kind) = self.kind() {
+            let mut doc = if let Some(hole) = self.name_hole() {
+                hole.to_doc(ctx)
+            } else if let Some(kind) = self.kind() {
                 match kind {
                     ast::PathSegmentKind::QualifiedType(q) => q.to_doc(ctx),
                     _ => self
@@ -1137,6 +1137,9 @@ impl ToDoc for ast::PathSegment {
             self.syntax(),
             indent,
             |node| {
+                if let Some(hole) = ast::QuoteHole::cast(node.clone()) {
+                    return Some(TokenPiece::new(hole.to_doc(ctx)));
+                }
                 if let Some(qualified) = ast::QualifiedType::cast(node.clone()) {
                     return Some(TokenPiece::new(qualified.to_doc(ctx)));
                 }
@@ -1277,9 +1280,7 @@ impl ToDoc for ast::AssocTypeGenericArg {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let alloc = &ctx.alloc;
 
-        let Some(name) = self.name() else {
-            return alloc.nil();
-        };
+        let name = super::items::declared_name_doc(ctx, self.name(), self.name_hole());
         let Some(ty) = self.ty() else {
             return alloc.nil();
         };
@@ -1287,9 +1288,7 @@ impl ToDoc for ast::AssocTypeGenericArg {
         let args = self
             .generic_args()
             .map_or_else(|| alloc.nil(), |args| args.to_doc(ctx));
-        alloc
-            .text(ctx.token(&name))
-            .append(args)
+        name.append(args)
             .append(alloc.text(" = "))
             .append(ty.to_doc(ctx))
     }
@@ -1364,7 +1363,7 @@ impl ToDoc for ast::Expr {
         use parser::ast::ExprKind;
         match self.kind() {
             ExprKind::QuoteHole(hole) => quote_hole_doc(ctx, hole.syntax()),
-            ExprKind::Quote(_) => ctx.alloc.text(ctx.snippet(self.syntax().text_range())),
+            ExprKind::Quote(quote) => quote.to_doc(ctx),
             ExprKind::Lit(lit) => lit.to_doc(ctx),
             ExprKind::Block(block) => block.to_doc(ctx),
             ExprKind::Closure(closure) => closure.to_doc(ctx),

@@ -126,7 +126,7 @@ fn quotation_open_binders_and_splice_comments_survive_formatting() {
     let formatted = crate::format_str(source, &config).expect("format valid quotation");
     for fragment in [
         "quote(other)",
-        "$// type\n{record}",
+        "// type",
         "where ${bounds}",
         "${pattern} => other.${field} == ${value}",
     ] {
@@ -235,4 +235,80 @@ fn explicit_quote_bang_and_quote_named_records_roundtrip() {
             formatted
         );
     }
+}
+
+#[test]
+fn quotation_declaration_identifier_holes_roundtrip_with_comments() {
+    let source = r#"const fn provider() {
+let declarations = quote {
+    pub struct ${choose(1,2)} { pub ${field}: u256 }
+    pub enum ${choice} { ${variant}, Named { ${field}: u256 } }
+    pub type ${alias} = ${record}
+    pub mod ${child} {
+        pub fn make(_ ${param}: u256) -> super::${record} {
+            super::${record} { ${field}: ${param} }
+        }
+    }
+    pub trait ${interface} {
+        type ${assoc}
+        shape ${args}
+        // additional members
+        ${members}
+        const fn ${method}(self, _ ${// displayed name
+            param}: ${ty}) -> ${ret}
+    }
+    impl ${record} {
+        fn call(self, ${param}: u256) {
+            let ${choice}::${variant} = input
+            invoke(${label}: ${param})
+        }
+    }
+}
+let required = quote {
+    fn ${another}(self, _ ${param}: u256)
+    type ${required_type}: Bound
+    uses ${required_effect}
+    fn with_bounds(self) where ${record}: Bound
+    ${// next member
+        members}
+    fn on_next_line()
+        -> u256
+    { 1 }
+}
+}"#;
+    let syntax = |source: &str| {
+        use parser::{NodeOrToken, RecoveryMode, SyntaxKind, SyntaxNode, parse_source_file};
+
+        let (green, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{errors:#?}\n{source}");
+        SyntaxNode::new_root(green)
+            .descendants_with_tokens()
+            .filter_map(|element| match element {
+                NodeOrToken::Node(node) => Some((node.kind(), None)),
+                NodeOrToken::Token(token)
+                    if !matches!(
+                        token.kind(),
+                        SyntaxKind::WhiteSpace | SyntaxKind::Newline | SyntaxKind::Comma
+                    ) =>
+                {
+                    Some((token.kind(), Some(token.text().trim_end().to_owned())))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let config = crate::Config::default();
+    let formatted = crate::format_str(source, &config).expect("format item quotes");
+    assert_eq!(syntax(source), syntax(&formatted), "{formatted}");
+    assert!(
+        formatted.contains("pub struct ${choose(1, 2)}"),
+        "{formatted}"
+    );
+    assert!(formatted.contains("-> super::${record}"), "{formatted}");
+    assert!(
+        formatted.contains("invoke(${label}: ${param})"),
+        "{formatted}"
+    );
+    assert_eq!(crate::format_str(&formatted, &config).unwrap(), formatted);
 }

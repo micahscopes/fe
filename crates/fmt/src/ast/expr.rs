@@ -190,7 +190,10 @@ enum ChainSegment {
         args: Option<ast::CallArgList>,
     },
     /// `.field`
-    Field { name: String },
+    Field {
+        name: Option<parser::SyntaxToken>,
+        hole: Option<ast::QuoteHole>,
+    },
 }
 
 /// Collects chain segments from an expression, returning (root, segments).
@@ -217,11 +220,10 @@ fn collect_chain(expr: &ast::Expr) -> (ast::Expr, Vec<ChainSegment>) {
                 }
             }
             ExprKind::Field(field) => {
-                let name = field
-                    .name_or_index()
-                    .map(|n| n.text().to_string())
-                    .unwrap_or_default();
-                segments.push(ChainSegment::Field { name });
+                segments.push(ChainSegment::Field {
+                    name: field.name_or_index(),
+                    hole: field.field_hole(),
+                });
                 match field.receiver() {
                     Some(r) => current = r,
                     None => break,
@@ -258,7 +260,11 @@ fn segment_to_doc<'a>(seg: &ChainSegment, ctx: &'a RewriteContext<'a>) -> Doc<'a
                 .append(generics_doc)
                 .append(args_doc)
         }
-        ChainSegment::Field { name } => alloc.text(".").append(alloc.text(name.clone())),
+        ChainSegment::Field { name, hole } => alloc.text(".").append(if let Some(hole) = hole {
+            hole.to_doc(ctx)
+        } else {
+            super::items::declared_name_doc(ctx, name.clone(), None)
+        }),
     }
 }
 
@@ -539,6 +545,31 @@ impl ToDoc for ast::ClosureExpr {
     }
 }
 
+impl ToDoc for ast::QuoteExpr {
+    fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
+        let alloc = &ctx.alloc;
+
+        if self.item_list().is_none() {
+            return alloc.text(ctx.snippet(self.syntax().text_range()));
+        }
+
+        token_doc(
+            ctx,
+            self.syntax(),
+            0,
+            |node| {
+                if let Some(items) = ast::QuoteItemList::cast(node.clone()) {
+                    return Some(TokenPiece::new(items.to_doc(ctx)).space_before());
+                }
+                ast::QuoteOpenList::cast(node).map(|list| {
+                    TokenPiece::new(alloc.text(ctx.snippet(list.syntax().text_range())))
+                })
+            },
+            |_| None,
+        )
+    }
+}
+
 impl ToDoc for ast::CallArg {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let alloc = &ctx.alloc;
@@ -552,9 +583,10 @@ impl ToDoc for ast::CallArg {
             None => return alloc.nil(),
         };
 
-        if let Some(label) = self.label() {
-            alloc
-                .text(ctx.token(&label))
+        let label = self.label();
+        let hole = self.label_hole();
+        if label.is_some() || hole.is_some() {
+            super::items::declared_name_doc(ctx, label, hole)
                 .append(alloc.text(": "))
                 .append(expr)
         } else {
@@ -694,11 +726,22 @@ fn token_doc_expr_children<'a>(
 
 fn token_doc_labeled_expr<'a>(ctx: &'a RewriteContext<'a>, syntax: &parser::SyntaxNode) -> Doc<'a> {
     let alloc = &ctx.alloc;
-    token_doc_expr_children(ctx, syntax, |token| match token.kind() {
-        SyntaxKind::Ident => Some(TokenPiece::new(alloc.text(ctx.token(&token)))),
-        SyntaxKind::Colon => Some(TokenPiece::new(alloc.text(":")).space_after()),
-        _ => None,
-    })
+    token_doc(
+        ctx,
+        syntax,
+        ctx.config.indent_width as isize,
+        |node| {
+            if let Some(hole) = ast::QuoteHole::cast(node.clone()) {
+                return Some(TokenPiece::new(hole.to_doc(ctx)));
+            }
+            ast::Expr::cast(node).map(|expr| TokenPiece::new(expr.to_doc(ctx)).no_nest())
+        },
+        |token| match token.kind() {
+            SyntaxKind::Ident => Some(TokenPiece::new(alloc.text(ctx.token(&token)))),
+            SyntaxKind::Colon => Some(TokenPiece::new(alloc.text(":")).space_after()),
+            _ => None,
+        },
+    )
 }
 
 impl ToDoc for ast::MethodCallExpr {
@@ -739,6 +782,15 @@ impl ToDoc for ast::RecordField {
 
         if has_comment_tokens(self.syntax()) {
             return token_doc_labeled_expr(ctx, self.syntax());
+        }
+
+        if let Some(hole) = self.label_hole() {
+            let label = hole.to_doc(ctx);
+            return if let Some(expr) = self.expr() {
+                label.append(alloc.text(": ")).append(expr.to_doc(ctx))
+            } else {
+                label
+            };
         }
 
         match (self.label(), self.expr()) {
@@ -907,7 +959,12 @@ impl ToDoc for ast::FieldExpr {
             ctx,
             self.syntax(),
             indent,
-            |node| ast::Expr::cast(node).map(|expr| TokenPiece::new(expr.to_doc(ctx))),
+            |node| {
+                if let Some(hole) = ast::QuoteHole::cast(node.clone()) {
+                    return Some(TokenPiece::new(hole.to_doc(ctx)));
+                }
+                ast::Expr::cast(node).map(|expr| TokenPiece::new(expr.to_doc(ctx)))
+            },
             |token| match token.kind() {
                 SyntaxKind::Dot => Some(TokenPiece::new(alloc.text("."))),
                 SyntaxKind::Ident | SyntaxKind::Int => {
@@ -1172,7 +1229,9 @@ impl ToDoc for ast::UsesParam {
             ""
         };
 
-        if let Some(name) = self.name() {
+        if let Some(hole) = self.name_hole() {
+            doc = doc.append(hole.to_doc(ctx)).append(alloc.text(": "));
+        } else if let Some(name) = self.name() {
             doc = doc
                 .append(alloc.text(ctx.snippet(name.syntax().text_range()).trim()))
                 .append(alloc.text(": "));
@@ -1242,6 +1301,9 @@ impl ToDoc for ast::MatchExpr {
 
 impl ToDoc for ast::MatchArmList {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
+        if self.hole_arms().next().is_some() {
+            return ctx.alloc.text(ctx.snippet(self.syntax().text_range()));
+        }
         let indent = ctx.config.indent_width as isize;
         block_list_with_comments(
             ctx,

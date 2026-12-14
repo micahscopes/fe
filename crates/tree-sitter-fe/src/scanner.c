@@ -16,6 +16,7 @@ enum TokenType {
   QUOTE_LEAVE,
   QUOTE_SPLICE_START,
   MODULE_HEADER_END,
+  QUOTE_SIGNATURE_END,
 };
 
 typedef struct {
@@ -170,6 +171,13 @@ static bool scan_automatic_semicolon(TSLexer *lexer, enum TokenType terminator) 
       return false;
     }
 
+    // A quoted signature can continue with its body, return type or uses
+    // clause on the following line. The where clause is handled below.
+    if (terminator == QUOTE_SIGNATURE_END) {
+      if (c == '{') return false;
+      if (c == 'u') return !scan_word(lexer, "uses");
+    }
+
     // We're past a newline. Check for continuation tokens.
     if (is_continuation_after_newline(c)) return false;
 
@@ -182,7 +190,8 @@ static bool scan_automatic_semicolon(TSLexer *lexer, enum TokenType terminator) 
     if (c == '-') {
       // `-=` is a continuation; unary/binary `-` starts a new expression.
       advance(lexer);
-      return lexer->lookahead != '=';
+      return lexer->lookahead != '=' &&
+             !(terminator == QUOTE_SIGNATURE_END && lexer->lookahead == '>');
     }
 
     if (c == '*') {
@@ -537,6 +546,10 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
   // are also valid, fall through to check them.
   if (valid_symbols[MODULE_HEADER_END]) {
     if (scan_automatic_semicolon(lexer, MODULE_HEADER_END)) {
+      return true;
+    }
+  } else if (valid_symbols[QUOTE_SIGNATURE_END]) {
+    if (scan_automatic_semicolon(lexer, QUOTE_SIGNATURE_END)) {
       return true;
     }
   } else if (valid_symbols[AUTOMATIC_SEMICOLON]) {

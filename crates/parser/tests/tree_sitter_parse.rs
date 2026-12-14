@@ -1118,3 +1118,78 @@ fn recovered() -> u256 { 7 }
     assert_eq!(sexp.matches("quote_expression").count(), 2, "{sexp}");
     assert_eq!(sexp.matches("quote_splice").count(), 1, "{sexp}");
 }
+
+#[test]
+fn tree_sitter_agrees_on_quoted_declarations_and_identifier_holes() {
+    let source = r#"const fn provider() {
+    let declarations = quote {
+        pub struct ${record} { pub ${field}: u256 }
+        pub enum ${choice} { ${variant}, Named { ${field}: u256 } }
+        pub type ${alias} = ${record}
+        pub mod ${child} {
+            pub fn make(_ ${param}: u256) -> super::${record} {
+                super::${record} { ${field}: ${param} }
+            }
+        }
+        pub trait ${interface} {
+            type ${assoc}
+            shape ${args}
+            ${members}
+            const fn ${method}(self, _ ${param}: ${ty}) -> ${ret}
+        }
+        impl ${record} {
+            fn call(self, ${param}: u256) {
+                let ${choice}::${variant} = input
+                match input { ${choice}::${variant} => () }
+                invoke(${label}: ${param})
+            }
+        }
+        use m::n
+        extern { fn external() }
+    }
+    let required = quote {
+        fn ${another}(self, _ ${param}: u256)
+        type ${required_type}: Bound
+        uses ${required_effect}
+        fn with_bounds(self) where ${record}: Bound
+        ${members}
+        fn on_next_line()
+            -> u256
+        { 1 }
+    }
+}"#;
+
+    let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut parser = new_parser();
+    let errors = parse_errors(&mut parser, source);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let tree = parser.parse(source, None).unwrap();
+    let sexp = tree.root_node().to_sexp();
+    assert_eq!(
+        sexp.matches("quote_splice").count(),
+        source.matches("${").count(),
+        "{sexp}"
+    );
+    for shape in [
+        " (quote_members ",
+        "name: (quote_splice",
+        "(path_segment (quote_splice",
+        "label: (quote_splice",
+    ] {
+        assert!(sexp.contains(shape), "{shape}\n{sexp}");
+    }
+
+    for invalid in [
+        "fn authored()",
+        "struct ${name} {}",
+        "fn authored(_ ${name}: u256) {}",
+        "fn authored() -> super::${name} {}",
+        "fn provider() { quote { mod nested { fn no_body() } } }",
+        "fn provider() { quote { let n = 1\n fn no_body() } }",
+    ] {
+        let (_, errors) = parse_source_file(invalid, RecoveryMode::NoRecover);
+        assert!(!errors.is_empty(), "{invalid}");
+        assert!(!parse_errors(&mut parser, invalid).is_empty(), "{invalid}");
+    }
+}

@@ -110,6 +110,7 @@ fn token_doc_item_node_piece<'a>(
                 .space_after()
         }),
         piece!(ast::FuncSignature),
+        piece!(ast::QuoteHole),
         piece!(ast::FuncParamList),
         piece!(ast::GenericParamList),
         piece!(ast::TypeBoundList),
@@ -150,6 +151,18 @@ fn token_doc_item_node_piece<'a>(
         piece!(ast::UseTreeList),
         piece!(ast::UseAlias),
     )
+}
+
+pub(super) fn declared_name_doc<'a>(
+    ctx: &'a RewriteContext<'a>,
+    name: Option<parser::SyntaxToken>,
+    hole: Option<ast::QuoteHole>,
+) -> Doc<'a> {
+    if let Some(hole) = hole {
+        hole.to_doc(ctx)
+    } else {
+        name.map_or_else(|| ctx.alloc.nil(), |name| ctx.alloc.text(ctx.token(&name)))
+    }
 }
 
 /// Helper to build attributes document for a node.
@@ -310,10 +323,9 @@ fn block_items_doc<'a, T: ToDoc>(
                         alloc.hardline(),
                     ))
                 } else {
-                    let Some(item) = cast_fn(node) else {
-                        continue;
-                    };
-                    Some(item.to_doc(ctx))
+                    cast_fn(node.clone())
+                        .map(|item| item.to_doc(ctx))
+                        .or_else(|| ast::QuoteHole::cast(node).map(|hole| hole.to_doc(ctx)))
                 }
             }
             NodeOrToken::Token(token) => match token.kind() {
@@ -533,10 +545,7 @@ fn func_sig_to_doc<'a>(
 
     let alloc = &ctx.alloc;
 
-    let name = match sig.name() {
-        Some(n) => alloc.text(ctx.token(&n)),
-        None => return alloc.text("fn"),
-    };
+    let name = declared_name_doc(ctx, sig.name(), sig.name_hole());
 
     let generics = generics_doc(sig, ctx);
 
@@ -830,6 +839,9 @@ impl ToDoc for ast::FuncParam {
                 self.syntax(),
                 0,
                 |node| {
+                    if let Some(hole) = ast::QuoteHole::cast(node.clone()) {
+                        return Some(TokenPiece::new(hole.to_doc(ctx)).space_before());
+                    }
                     let doc = match ast::Type::cast(node.clone()) {
                         Some(ty) => ty.to_doc(ctx),
                         None => ast::Pat::cast(node)?.to_doc(ctx),
@@ -881,9 +893,11 @@ impl ToDoc for ast::FuncParam {
             doc = doc.append(alloc.text("_ "));
         }
 
-        if let Some(name) = name {
-            doc = doc.append(alloc.text(ctx.snippet(name.syntax().text_range()).trim()));
-        }
+        doc = doc.append(declared_name_doc(
+            ctx,
+            name.map(|name| name.syntax()),
+            self.name_hole(),
+        ));
         if let Some(pat) = self.pat() {
             doc = doc.append(pat.to_doc(ctx));
         }
@@ -908,9 +922,7 @@ impl ToDoc for ast::Struct {
         let attrs = attrs_doc(self, ctx);
         let modifier = modifier_doc(self, ctx);
 
-        let name = self
-            .name()
-            .map_or_else(|| alloc.nil(), |n| alloc.text(ctx.token(&n)));
+        let name = declared_name_doc(ctx, self.name(), self.name_hole());
         let generics = generics_doc(self, ctx);
         let where_clause = where_doc(self, ctx);
 
@@ -1031,13 +1043,15 @@ impl ToDoc for ast::RecordFieldDef {
             doc = doc.append(alloc.text("mut "));
         }
 
-        let Some(name) = self.name() else {
+        let name = self.name();
+        let hole = self.name_hole();
+        if name.is_none() && hole.is_none() {
             // A tuple struct field has no name.
             return self
                 .ty()
                 .map_or(doc.clone(), |ty| doc.append(ty.to_doc(ctx)));
-        };
-        doc = doc.append(alloc.text(ctx.token(&name)));
+        }
+        doc = doc.append(declared_name_doc(ctx, name, hole));
 
         if let Some(ty) = self.ty() {
             doc = doc.append(alloc.text(": ")).append(ty.to_doc(ctx));
@@ -1132,9 +1146,7 @@ impl ToDoc for ast::Contract {
             let attrs = attrs_doc(self, ctx);
             let modifier = modifier_doc(self, ctx);
 
-            let name = self
-                .name()
-                .map_or_else(|| alloc.nil(), |n| alloc.text(ctx.token(&n)));
+            let name = declared_name_doc(ctx, self.name(), self.name_hole());
 
             let uses_doc = uses_doc.map_or_else(|| alloc.nil(), |u| alloc.text(" ").append(u));
 
@@ -1296,9 +1308,7 @@ impl ToDoc for ast::Enum {
         let attrs = attrs_doc(self, ctx);
         let modifier = modifier_doc(self, ctx);
 
-        let name = self
-            .name()
-            .map_or_else(|| alloc.nil(), |n| alloc.text(ctx.token(&n)));
+        let name = declared_name_doc(ctx, self.name(), self.name_hole());
         let generics = generics_doc(self, ctx);
         let where_clause = where_doc(self, ctx);
 
@@ -1340,9 +1350,7 @@ impl ToDoc for ast::VariantDef {
 
         let attrs = attrs_doc(self, ctx);
 
-        let name = self
-            .name()
-            .map_or_else(|| alloc.nil(), |n| alloc.text(ctx.token(&n)));
+        let name = declared_name_doc(ctx, self.name(), self.name_hole());
 
         let kind_doc = match self.kind() {
             ast::VariantKind::Unit => alloc.nil(),
@@ -1403,9 +1411,7 @@ impl ToDoc for ast::Trait {
         let attrs = attrs_doc(self, ctx);
         let modifier = modifier_doc(self, ctx);
 
-        let name = self
-            .name()
-            .map_or_else(|| alloc.nil(), |n| alloc.text(ctx.token(&n)));
+        let name = declared_name_doc(ctx, self.name(), self.name_hole());
         let generics = generics_doc(self, ctx);
 
         let super_traits = self
@@ -1427,6 +1433,34 @@ impl ToDoc for ast::Trait {
             .append(super_traits)
             .append(where_clause)
             .append(items_doc)
+    }
+}
+
+impl ToDoc for ast::QuoteItemList {
+    fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
+        block_items_doc(
+            self.syntax(),
+            |node| {
+                ast::TraitItem::cast(node.clone())
+                    .map(QuoteItem::Member)
+                    .or_else(|| ast::Item::cast(node).map(QuoteItem::Item))
+            },
+            ctx,
+        )
+    }
+}
+
+enum QuoteItem {
+    Item(ast::Item),
+    Member(ast::TraitItem),
+}
+
+impl ToDoc for QuoteItem {
+    fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
+        match self {
+            Self::Item(item) => item.to_doc(ctx),
+            Self::Member(member) => member.to_doc(ctx),
+        }
     }
 }
 
@@ -1454,9 +1488,7 @@ impl ToDoc for ast::TraitShapeItem {
 
         token_doc_item_like_if_comments!(self, ctx);
 
-        let name = self
-            .name()
-            .map_or_else(|| alloc.nil(), |n| alloc.text(ctx.token(&n)));
+        let name = declared_name_doc(ctx, self.name(), self.name_hole());
         let ty_doc = self.ty().map_or_else(
             || alloc.nil(),
             |ty| alloc.text(" = ").append(ty.to_doc(ctx)),
@@ -1475,9 +1507,7 @@ impl ToDoc for ast::TraitUsesItem {
 
         token_doc_item_like_if_comments!(self, ctx);
 
-        let name = self
-            .name()
-            .map_or_else(|| alloc.nil(), |n| alloc.text(ctx.token(&n)));
+        let name = declared_name_doc(ctx, self.name(), self.name_hole());
         let effects = if let Some(params) = self.param_list() {
             alloc.text(" = ").append(params.to_doc(ctx))
         } else if let Some(param) = self.param() {
@@ -1501,9 +1531,7 @@ impl ToDoc for ast::TraitTypeItem {
 
         let attrs = attrs_doc(self, ctx);
 
-        let name = self
-            .name()
-            .map_or_else(|| alloc.nil(), |n| alloc.text(ctx.token(&n)));
+        let name = declared_name_doc(ctx, self.name(), self.name_hole());
 
         let bounds_doc = self.bounds().map_or_else(|| alloc.nil(), |b| b.to_doc(ctx));
 
@@ -1528,9 +1556,7 @@ impl ToDoc for ast::TraitConstItem {
 
         let attrs = attrs_doc(self, ctx);
 
-        let name = self
-            .name()
-            .map_or_else(|| alloc.nil(), |n| alloc.text(ctx.token(&n)));
+        let name = declared_name_doc(ctx, self.name(), self.name_hole());
 
         let ty_doc = self
             .ty()
@@ -1655,9 +1681,7 @@ impl ToDoc for ast::Const {
         let attrs = attrs_doc(self, ctx);
         let modifier = modifier_doc(self, ctx);
 
-        let name = self
-            .name()
-            .map_or_else(|| alloc.nil(), |n| alloc.text(ctx.token(&n)));
+        let name = declared_name_doc(ctx, self.name(), self.name_hole());
 
         let ty_doc = self
             .ty()
@@ -1773,6 +1797,10 @@ impl ToDoc for ast::UsePathSegment {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let alloc = &ctx.alloc;
 
+        if let Some(hole) = self.name_hole() {
+            return hole.to_doc(ctx);
+        }
+
         use parser::ast::UsePathSegmentKind::*;
         match self.kind() {
             Some(Ingot(token) | Super(token) | Self_(token) | Ident(token) | Glob(token)) => {
@@ -1787,8 +1815,12 @@ impl ToDoc for ast::UseAlias {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let alloc = &ctx.alloc;
 
-        if let Some(alias) = self.alias() {
-            alloc.text(" as ").append(alloc.text(ctx.token(&alias)))
+        let alias = self.alias();
+        let hole = self.name_hole();
+        if alias.is_some() || hole.is_some() {
+            alloc
+                .text(" as ")
+                .append(declared_name_doc(ctx, alias, hole))
         } else {
             alloc.nil()
         }
@@ -1804,9 +1836,7 @@ impl ToDoc for ast::TypeAlias {
         let attrs = attrs_doc(self, ctx);
         let modifier = modifier_doc(self, ctx);
 
-        let alias = self
-            .alias()
-            .map_or_else(|| alloc.nil(), |a| alloc.text(ctx.token(&a)));
+        let alias = declared_name_doc(ctx, self.alias(), self.name_hole());
         let generics = generics_doc(self, ctx);
 
         let ty_doc = self.ty().map_or_else(
@@ -1832,9 +1862,7 @@ impl ToDoc for ast::Mod {
         let attrs = attrs_doc(self, ctx);
         let modifier = modifier_doc(self, ctx);
 
-        let name = self
-            .name()
-            .map_or_else(|| alloc.nil(), |n| alloc.text(ctx.token(&n)));
+        let name = declared_name_doc(ctx, self.name(), self.name_hole());
 
         let header = attrs
             .append(modifier)
@@ -1889,9 +1917,7 @@ impl ToDoc for ast::Msg {
         let attrs = attrs_doc(self, ctx);
         let modifier = modifier_doc(self, ctx);
 
-        let name = self
-            .name()
-            .map_or_else(|| alloc.nil(), |n| alloc.text(ctx.token(&n)));
+        let name = declared_name_doc(ctx, self.name(), self.name_hole());
 
         let variants_doc = self.variants().map_or_else(
             || alloc.text(" {}"),
@@ -1929,9 +1955,7 @@ impl ToDoc for ast::MsgVariant {
 
         let attrs = attrs_doc(self, ctx);
 
-        let name = self
-            .name()
-            .map_or_else(|| alloc.nil(), |n| alloc.text(ctx.token(&n)));
+        let name = declared_name_doc(ctx, self.name(), self.name_hole());
 
         let params_doc = self
             .params()

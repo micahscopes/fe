@@ -153,6 +153,16 @@ impl ToDoc for ast::RecordPatField {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let alloc = &ctx.alloc;
 
+        let hole = self.syntax().children().find_map(ast::QuoteHole::cast);
+        if let Some(hole) = hole {
+            let label = hole.to_doc(ctx);
+            return if let Some(pat) = self.pat() {
+                label.append(alloc.text(": ")).append(pat.to_doc(ctx))
+            } else {
+                label
+            };
+        }
+
         match (self.name(), self.pat()) {
             (Some(name), Some(pat)) => alloc
                 .text(ctx.token(&name))
