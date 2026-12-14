@@ -382,18 +382,17 @@ pub(crate) fn instance_impl_reliance<'db>(
     let solve_cx = TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db));
     let typed_body = key.typed_body(db);
     let goals = typed_body.signature();
-    let mut pending: Vec<EvidenceId<'db>> = instance_evidence(
-        db,
-        goals,
-        key.evidence(db),
-        typed_body.named_assumptions(db),
-        solve_cx,
-    )
-    .entries(db)
-    .iter()
-    .flatten()
-    .copied()
-    .collect();
+    // Every closed goal is judged, not only the assumptions the body's proofs
+    // name: reliance on an `unsafe impl` that the instance's own evidence proves
+    // must reach the trust policy whether or not a callable names it.
+    let every_goal: Vec<u32> = (0..goals.list(db).len() as u32).collect();
+    let mut pending: Vec<EvidenceId<'db>> =
+        instance_evidence(db, goals, key.evidence(db), every_goal, solve_cx)
+            .entries(db)
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
     if let Some(env) = instantiated_effect_env(db, instance) {
         pending.extend(
             env.forwarded_witnesses(db)
