@@ -1,0 +1,72 @@
+//! From an escape count to a colour.
+//!
+//! Meaning. Count 0 (no escape) has one dark interior colour. A count n >= 1 lies on a
+//! cycle of five anchor colours that repeats every 40 counts; each anchor owns 8 counts and
+//! the colour moves from it to the next along a smooth-step ease (3u^2 - 2u^3) on each
+//! channel. A colour is four bytes, red first and alpha last, packed little-endian into a
+//! `u32`, which is the order a canvas expects. Everything is integer arithmetic.
+//!
+//! The anchors are the sRGB values of five colours given in OKLCH (lightness, chroma, hue):
+//! (0.58, 0.215, 275), (0.65, 0.24, 335), (0.78, 0.155, 65), (0.73, 0.142, 165),
+//! (0.65, 0.127, 235). The interior is the dark colour (9, 8, 16).
+use core::marker::Copy
+
+pub const COUNTS_PER_ANCHOR: u32 = 8
+pub const ANCHORS: u32 = 5
+
+struct Rgb {
+    r: u32,
+    g: u32,
+    b: u32,
+}
+
+impl Copy for Rgb {}
+
+fn anchor(_ i: u32) -> Rgb {
+    if i == 0 {
+        Rgb { r: 91, g: 100, b: 246 }
+    } else if i == 1 {
+        Rgb { r: 224, g: 63, b: 199 }
+    } else if i == 2 {
+        Rgb { r: 250, g: 160, b: 56 }
+    } else if i == 3 {
+        Rgb { r: 46, g: 195, b: 145 }
+    } else {
+        Rgb { r: 38, g: 154, b: 209 }
+    }
+}
+
+/// The smooth-step of t/255, scaled back to 0..=255.
+#[arithmetic(unchecked)]
+fn ease(_ t: u32) -> u32 {
+    t * t * (765 - 2 * t) / 65025
+}
+
+/// The channel value a fraction `e`/255 of the way from `from` to `to`.
+#[arithmetic(unchecked)]
+fn blend(_ from: u32, _ to: u32, _ e: u32) -> u32 {
+    if to >= from {
+        from + (to - from) * e / 255
+    } else {
+        from - (from - to) * e / 255
+    }
+}
+
+#[arithmetic(unchecked)]
+fn pack(_ r: u32, _ g: u32, _ b: u32) -> u32 {
+    r | (g << 8) | (b << 16) | (255 << 24)
+}
+
+#[arithmetic(unchecked)]
+pub fn palette(_ count: u32) -> u32 {
+    if count == 0 {
+        return pack(9, 8, 16)
+    }
+    let position: u32 = count % (COUNTS_PER_ANCHOR * ANCHORS)
+    let index: u32 = position / COUNTS_PER_ANCHOR
+    let next: u32 = (index + 1) % ANCHORS
+    let e: u32 = ease((position % COUNTS_PER_ANCHOR) * 255 / COUNTS_PER_ANCHOR)
+    let from: Rgb = anchor(index)
+    let to: Rgb = anchor(next)
+    pack(blend(from.r, to.r, e), blend(from.g, to.g, e), blend(from.b, to.b, e))
+}

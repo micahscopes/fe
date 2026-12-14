@@ -49,7 +49,7 @@ fn strip_tail_continue(body: &mut Vec<Stmt>) {
     }
 }
 
-fn strip_tails(body: &mut Vec<Stmt>) {
+fn strip_tails(body: &mut [Stmt]) {
     for s in body.iter_mut() {
         match s {
             Stmt::If { then, els, .. } => {

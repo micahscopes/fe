@@ -508,17 +508,14 @@ fn word(v: &Val) -> Option<u32> {
 
 fn binary(op: BinOp, a: Val, b: Val) -> Result<Val, EvalError> {
     use BinOp::*;
-    match (&a, &b) {
-        (Val::Bool(x), Val::Bool(y)) => {
-            return Ok(Val::Bool(match op {
-                LAnd => *x && *y,
-                LOr => *x || *y,
-                Eq => x == y,
-                Ne => x != y,
-                _ => return Err(EvalError::TypeMismatch(format!("{op:?} on bools"))),
-            }));
-        }
-        _ => {}
+    if let (Val::Bool(x), Val::Bool(y)) = (&a, &b) {
+        return Ok(Val::Bool(match op {
+            LAnd => *x && *y,
+            LOr => *x || *y,
+            Eq => x == y,
+            Ne => x != y,
+            _ => return Err(EvalError::TypeMismatch(format!("{op:?} on bools"))),
+        }));
     }
     if matches!(op, Shl | Shr) {
         let count = word(&b).ok_or_else(|| EvalError::TypeMismatch("shift count".into()))?;

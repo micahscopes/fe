@@ -1,0 +1,13 @@
+//! The pieces of the Orbit explorer, as functions of plain values.
+//!
+//! - `fixed_point`: signed fixed-point numbers of `L` base-8192 digits (the precision).
+//! - `orbit`: the map z -> z*z + c on the plane and the escape count.
+//! - `view`: the map from a pixel of a frame to the plane point under it.
+//! - `palette`: the map from an escape count to a colour.
+//!
+//! Nothing here knows about a device. A compute stage, a WebAssembly export and a
+//! native test each compose the same pieces.
+pub use fixed_point::{self, Fixed}
+pub use orbit::{self, Point, orbit_point, escape_count}
+pub use view::{self, View}
+pub use palette::{self, palette}

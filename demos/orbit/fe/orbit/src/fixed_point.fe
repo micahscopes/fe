@@ -1,0 +1,177 @@
+//! Signed fixed-point numbers with a chosen number of digits.
+//!
+//! Meaning. A `Fixed<L>` is a sign and `L` digits d_0 .. d_(L-1) in base 8192, least
+//! significant first, with 13*(L-1) fractional bits:
+//!
+//!     value = (-1)^negative * (d_0 + d_1*8192 + ... + d_(L-1)*8192^(L-1)) / 8192^(L-1)
+//!
+//! The top digit is the integer part, so the representable magnitudes are below 8192.
+//! Negative zero is a value that compares equal to zero by every operation here.
+//!
+//! - `a + b`, `a - b` and `-a` are exact while the result is below 8192 in magnitude
+//!   and otherwise wrap the magnitude modulo 8192.
+//! - `a * b` is the exact product rounded to the nearest representable value, ties away
+//!   from zero, and wraps the same way.
+//!
+//! A digit sum or product of two digits stays far below 2^32, so every operation works
+//! on 32-bit words without overflow. `L` is the precision: more digits, more fractional
+//! bits, the same code.
+use core::marker::Copy
+use core::ops::{Add, Mul, Neg, Sub}
+
+pub struct Fixed<const L: usize> {
+    pub negative: bool,
+    pub digits: [u32; L],
+}
+
+impl<const L: usize> Copy for Fixed<L> {}
+
+impl<const L: usize> Fixed<L> {
+    pub fn zero() -> Self {
+        Self { negative: false, digits: [0; L] }
+    }
+
+    /// The integer with the given sign and magnitude (below 8192).
+    pub fn integer(_ negative: bool, _ magnitude: u32) -> Self {
+        var value: Self = Self::zero()
+        value.digits[L - 1] = magnitude
+        value.negative = negative
+        value
+    }
+
+    /// `true` when the magnitude exceeds four, the bound of the escape test.
+    #[arithmetic(unchecked)]
+    pub fn exceeds_four(self) -> bool {
+        let top: u32 = self.digits[L - 1]
+        if top != 4 {
+            return top > 4
+        }
+        var i: usize = 0
+        while i < L - 1 {
+            if self.digits[i] != 0 {
+                return true
+            }
+            i = i + 1
+        }
+        false
+    }
+}
+
+/// Whether the magnitude of `a` is below the magnitude of `b`.
+#[arithmetic(unchecked)]
+fn magnitude_less<const L: usize>(_ a: Fixed<L>, _ b: Fixed<L>) -> bool {
+    var i: usize = L
+    while i > 0 {
+        i = i - 1
+        if a.digits[i] != b.digits[i] {
+            return a.digits[i] < b.digits[i]
+        }
+    }
+    false
+}
+
+/// `result := a + b` on magnitudes, wrapping modulo 8192^L.
+#[arithmetic(unchecked)]
+fn add_magnitudes<const L: usize>(_ result: mut Fixed<L>, _ a: Fixed<L>, _ b: Fixed<L>) {
+    var carry: u32 = 0
+    var i: usize = 0
+    while i < L {
+        let sum: u32 = a.digits[i] + b.digits[i] + carry
+        result.digits[i] = sum & 8191
+        carry = sum >> 13
+        i = i + 1
+    }
+}
+
+/// `result := larger - smaller` on magnitudes, where `smaller` is not above `larger`.
+#[arithmetic(unchecked)]
+fn subtract_magnitudes<const L: usize>(_ result: mut Fixed<L>, _ larger: Fixed<L>, _ smaller: Fixed<L>) {
+    var borrow: u32 = 0
+    var i: usize = 0
+    while i < L {
+        let biased: u32 = 8192 + larger.digits[i] - smaller.digits[i] - borrow
+        result.digits[i] = biased & 8191
+        borrow = 1 - (biased >> 13)
+        i = i + 1
+    }
+}
+
+impl<const L: usize> Add for Fixed<L> {
+    #[arithmetic(unchecked)]
+    fn add(own self, _ other: own Self) -> Self {
+        var sum: Self = Self { negative: self.negative, digits: [0; L] }
+        if self.negative == other.negative {
+            add_magnitudes(mut sum, self, other)
+        } else if magnitude_less(self, other) {
+            sum.negative = other.negative
+            subtract_magnitudes(mut sum, other, self)
+        } else {
+            subtract_magnitudes(mut sum, self, other)
+        }
+        sum
+    }
+}
+
+impl<const L: usize> Neg for Fixed<L> {
+    #[arithmetic(unchecked)]
+    fn neg(own self) -> Self {
+        Self { negative: !self.negative, digits: self.digits }
+    }
+}
+
+impl<const L: usize> Sub for Fixed<L> {
+    #[arithmetic(unchecked)]
+    fn sub(own self, _ other: own Self) -> Self {
+        self + (-other)
+    }
+}
+
+/// `result := round(left * right / 8192^(L-1))` on magnitudes, wrapping modulo 8192^L.
+///
+/// The product is accumulated one digit of `right` at a time, dropping the lowest digit
+/// after each row. Dropping with a floor after each row equals one floor of the whole
+/// product, so the digits that remain are exactly the product divided by 8192^(L-1),
+/// rounded down. The last digit dropped holds the half bit, which rounds to nearest.
+#[arithmetic(unchecked)]
+fn multiply_magnitudes<const L: usize>(_ result: mut Fixed<L>, _ left: Fixed<L>, _ right: Fixed<L>) {
+    var dropped: u32 = 0
+    var row: usize = 0
+    while row < L {
+        var carry: u32 = 0
+        var column: usize = 0
+        while column < L {
+            let sum: u32 = result.digits[column] + left.digits[column] * right.digits[row] + carry
+            result.digits[column] = sum & 8191
+            carry = sum >> 13
+            column = column + 1
+        }
+        if row < L - 1 {
+            dropped = result.digits[0]
+            var shift: usize = 0
+            while shift < L - 1 {
+                result.digits[shift] = result.digits[shift + 1]
+                shift = shift + 1
+            }
+            result.digits[L - 1] = carry
+        } else {
+            var round: u32 = dropped >> 12
+            var k: usize = 0
+            while k < L {
+                let sum: u32 = result.digits[k] + round
+                result.digits[k] = sum & 8191
+                round = sum >> 13
+                k = k + 1
+            }
+        }
+        row = row + 1
+    }
+}
+
+impl<const L: usize> Mul for Fixed<L> {
+    #[arithmetic(unchecked)]
+    fn mul(own self, _ other: own Self) -> Self {
+        var product: Self = Self { negative: self.negative != other.negative, digits: [0; L] }
+        multiply_magnitudes(mut product, self, other)
+        product
+    }
+}

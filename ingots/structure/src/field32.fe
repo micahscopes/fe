@@ -1,0 +1,242 @@
+//! Fields stored in one `u32`, for targets whose natural word is 32 bits.
+//!
+//! `Fp16<P, G>` is the integers modulo the prime `P` with `G` a generator of
+//! the multiplicative group, stored canonically. The type conditions `P >= 2`
+//! and `P <= 65536` state exactly that a product of two residues fits one
+//! `u32`: residues are below `P`, so their product is at most `(P - 1)^2`, and
+//! `(P - 1)^2 < 2^32` holds for `P <= 2^16`. Every operation is 32-bit
+//! arithmetic.
+//!
+//! `Mont31<P, G, M>` is the integers modulo an odd prime `P < 2^31`, stored as
+//! `x * 2^32 mod P` (Montgomery form, `R = 2^32`). A product of two stored
+//! values needs 62 bits, so multiplication takes the widening product from
+//! the provider type `M: MulWide32` and reduces it with Montgomery reduction.
+//! A provider is a type implementing `MulWide32`; providers differ only in
+//! cost, never in result. `LimbMul32` forms the product from four 16-bit
+//! partial products, every intermediate bounded below `2^32`, so it needs
+//! only 32-bit operations. `NativeMul32` uses one `u64` product, on targets
+//! that have 64-bit integers.
+//!
+//! Laws, shared with `field::Field`:
+//!
+//! - Field axioms on canonical residues: through `to_rep`, the operations are
+//!   those of the integers modulo `P`, and equality is equality of residues.
+//! - Canonical storage: every stored value is below `P`; each operation's
+//!   result is reduced into `0 .. P` before it is stored, and `from_rep(r)`
+//!   reduces `r mod P` first.
+//! - Exchange round trip: `to_rep(from_rep(r)) = r mod P`, and
+//!   `from_rep(to_rep(x)) = x`.
+//! - No overflow: no operation on canonical inputs overflows the storage type
+//!   or any intermediate word. For `Fp16` the bound is the type condition;
+//!   for `Mont31` the product is formed as two words by `M` and the reduction
+//!   uses only word-sized values with stated bounds.
+//! - Root law: `primitive_root(n)^n = 1` for each power of two `n` dividing
+//!   `P - 1`, and `primitive_root(n)^(n/2) != 1` for each such `n > 1`.
+//! - Size law: `from_size(n) = n mod P`.
+//! - Representation independence: two instances with the same `(P, G)` give
+//!   the same residue for every operation and for `primitive_root`, whatever
+//!   provider `M` they name.
+//! - Provider law: a widening-multiply provider returns `(hi, lo)` with
+//!   `hi * 2^32 + lo = a * b` exactly.
+
+use core::{Copy, Add, Sub, Mul, Eq}
+use core::ops::{WrappingMul, WrappingSub}
+use ingot::field::{Field, NttField, pow_by}
+
+// ------------------------------------------------------------ one word
+
+/// Integers modulo the prime `P` stored canonically in one `u32`, with `G` a
+/// generator of the multiplicative group. `P >= 2` and `P <= 65536` state
+/// exactly that a product of two residues fits one `u32`.
+pub struct Fp16<const P: u32, const G: u32> where P >= 2, P <= 65536 { v: u32 }
+impl<const P: u32, const G: u32> Copy for Fp16<P, G> {}
+impl<const P: u32, const G: u32> Eq for Fp16<P, G> {
+    fn eq(self, _ other: Self) -> bool { self.v == other.v }
+}
+impl<const P: u32, const G: u32> Add for Fp16<P, G> {
+    fn add(own self, _ other: own Self) -> Self {
+        let s: u32 = self.v + other.v
+        if s >= P { Fp16 { v: s - P } } else { Fp16 { v: s } }
+    }
+}
+impl<const P: u32, const G: u32> Sub for Fp16<P, G> {
+    fn sub(own self, _ other: own Self) -> Self {
+        if self.v >= other.v { Fp16 { v: self.v - other.v } } else { Fp16 { v: self.v + P - other.v } }
+    }
+}
+impl<const P: u32, const G: u32> Mul for Fp16<P, G> {
+    fn mul(own self, _ other: own Self) -> Self { Fp16 { v: (self.v * other.v) % P } }
+}
+impl<const P: u32, const G: u32> Field for Fp16<P, G> {
+    type Rep = u32
+    const MODULUS: u32 = P
+    fn zero() -> Self { Fp16 { v: 0 } }
+    fn one() -> Self { Fp16 { v: 1 } }
+    fn from_rep(_ r: u32) -> Self { Fp16 { v: r % P } }
+    fn to_rep(self) -> u32 { self.v }
+    /// Fermat's little theorem, `a^(P - 2)`; in characteristic two (`P = 2`)
+    /// the element itself, so `inv(0) = 0` holds there too.
+    fn inv(self) -> Self { if P == 2 { self } else { pow_by(self, P - 2) } }
+}
+impl<const P: u32, const G: u32> NttField for Fp16<P, G> {
+    const TWO_ADICITY: usize = two_adicity_u32(P)
+    fn primitive_root(_ n: usize) -> Self {
+        let order: usize = (P - 1) as usize
+        assert(order % n == 0)
+        pow_by(Self::from_rep(G), order / n)
+    }
+}
+
+// ------------------------------------------------------------ widening multiply
+
+/// The product of two `u32` values as two words: `a * b = hi * 2^32 + lo`,
+/// exactly. Providers differ only in cost, never in result.
+pub trait MulWide32 {
+    fn mul_wide(_ a: u32, _ b: u32) -> (u32, u32)
+}
+/// Four 16-bit partial products; every intermediate is below `2^32`, so only
+/// 32-bit operations are needed.
+pub struct LimbMul32 {}
+impl MulWide32 for LimbMul32 {
+    fn mul_wide(_ a: u32, _ b: u32) -> (u32, u32) {
+        let a0: u32 = a & 0xffff
+        let a1: u32 = a >> 16
+        let b0: u32 = b & 0xffff
+        let b1: u32 = b >> 16
+        let p00: u32 = a0 * b0
+        let p01: u32 = a0 * b1
+        let p10: u32 = a1 * b0
+        let p11: u32 = a1 * b1
+        let mid: u32 = (p00 >> 16) + (p01 & 0xffff) + (p10 & 0xffff)
+        let lo: u32 = (p00 & 0xffff) | (mid << 16)
+        let hi: u32 = p11 + (p01 >> 16) + (p10 >> 16) + (mid >> 16)
+        (hi, lo)
+    }
+}
+/// One 64-bit product, for targets that have 64-bit integers.
+pub struct NativeMul32 {}
+impl MulWide32 for NativeMul32 {
+    fn mul_wide(_ a: u32, _ b: u32) -> (u32, u32) {
+        let t: u64 = (a as u64) * (b as u64)
+        ((t >> 32).downcast().unwrap(), (t & 0xffffffff).downcast().unwrap())
+    }
+}
+
+// ------------------------------------------------------------ 31-bit Montgomery
+
+/// `-p^(-1) mod 2^32` for odd `p`, by Newton iteration: `x = p` is `p^(-1)`
+/// mod `2^3`, and each step `x * (2 - p * x)` doubles the number of correct
+/// low bits.
+const fn neg_inv_u32(_ p: u32) -> u32 {
+    assert(p % 2 == 1)
+    var x: u32 = p
+    var i: u32 = 0
+    while i < 4 {
+        x = x.wrapping_mul((2 as u32).wrapping_sub(p.wrapping_mul(x)))
+        i = i + 1
+    }
+    (0 as u32).wrapping_sub(x)
+}
+
+/// `2^k mod p` for `p < 2^31`, by doubling: each step's value is below `p`,
+/// so the doubled value is below `2^32`.
+const fn pow2_mod(_ k: u32, _ p: u32) -> u32 {
+    var r: u32 = 1 % p
+    var i: u32 = 0
+    while i < k {
+        r = r + r
+        if r >= p { r = r - p }
+        i = i + 1
+    }
+    r
+}
+
+/// The largest `k` with `2^k` dividing `p - 1`, for `p >= 2`.
+const fn two_adicity_u32(_ p: u32) -> usize {
+    var k: usize = 0
+    var q: u32 = p - 1
+    while q % 2 == 0 {
+        q = q / 2
+        k = k + 1
+    }
+    k
+}
+
+// Guard on the const fns, for the modulus `2^31 - 2^27 + 1`.
+static_assert(neg_inv_u32(2013265921) == 2013265919)
+static_assert(pow2_mod(32, 2013265921) == 268435454)
+static_assert(pow2_mod(64, 2013265921) == 1172168163)
+
+/// Integers modulo the odd prime `P`, `3 <= P < 2^31`, with `G` a generator
+/// of the multiplicative group, stored as `x * 2^32 mod P` in one `u32`. `M`
+/// supplies the widening product; providers differ only in cost, never in
+/// result.
+pub struct Mont31<const P: u32, const G: u32, M: MulWide32> where P >= 3, P < 2147483648, P % 2 == 1 { m: u32 }
+
+impl<const P: u32, const G: u32, M: MulWide32> Mont31<P, G, M> {
+    /// `-P^(-1) mod 2^32`.
+    const NEG_PINV: u32 = neg_inv_u32(P)
+    /// `2^32 mod P`, the stored form of one.
+    const R1: u32 = pow2_mod(32, P)
+    /// `2^64 mod P`.
+    const R2: u32 = pow2_mod(64, P)
+    /// `t * 2^(-32) mod P` for `t = hi * 2^32 + lo < P * 2^32`; result below `P`.
+    fn redc(_ hi: u32, _ lo: u32) -> u32 {
+        let q: u32 = lo.wrapping_mul(Self::NEG_PINV)
+        // `q = lo * (-P^(-1)) mod 2^32`, so the low word `ql` of `q * P` is
+        // congruent to `-lo` modulo `2^32`: `lo + ql` is `0` when `lo = 0`
+        // (then `q = 0` and `ql = 0`) and exactly `2^32` otherwise. That sum
+        // is the carry into `hi`, so only `qh` is read beyond it.
+        let (qh, _ql) = M::mul_wide(q, P)
+        let carry: u32 = if lo == 0 { 0 } else { 1 }
+        let u: u32 = hi + qh + carry
+        if u >= P { u - P } else { u }
+    }
+}
+impl<const P: u32, const G: u32, M: MulWide32> Copy for Mont31<P, G, M> {}
+impl<const P: u32, const G: u32, M: MulWide32> Eq for Mont31<P, G, M> {
+    fn eq(self, _ other: Self) -> bool { self.m == other.m }
+}
+impl<const P: u32, const G: u32, M: MulWide32> Add for Mont31<P, G, M> {
+    fn add(own self, _ other: own Self) -> Self {
+        let s: u32 = self.m + other.m
+        if s >= P { Mont31 { m: s - P } } else { Mont31 { m: s } }
+    }
+}
+impl<const P: u32, const G: u32, M: MulWide32> Sub for Mont31<P, G, M> {
+    fn sub(own self, _ other: own Self) -> Self {
+        if self.m >= other.m { Mont31 { m: self.m - other.m } } else { Mont31 { m: self.m + P - other.m } }
+    }
+}
+impl<const P: u32, const G: u32, M: MulWide32> Mul for Mont31<P, G, M> {
+    fn mul(own self, _ other: own Self) -> Self {
+        let (hi, lo) = M::mul_wide(self.m, other.m)
+        Mont31 { m: Self::redc(hi, lo) }
+    }
+}
+impl<const P: u32, const G: u32, M: MulWide32> Field for Mont31<P, G, M> {
+    type Rep = u32
+    const MODULUS: u32 = P
+    fn zero() -> Self { Mont31 { m: 0 } }
+    fn one() -> Self { Mont31 { m: Self::R1 } }
+    fn from_rep(_ r: u32) -> Self {
+        let (hi, lo) = M::mul_wide(r % P, Self::R2)
+        Mont31 { m: Self::redc(hi, lo) }
+    }
+    fn to_rep(self) -> u32 { Self::redc(0, self.m) }
+    /// Fermat's little theorem: `inv(0)` is 0.
+    fn inv(self) -> Self { pow_by(self, P - 2) }
+}
+impl<const P: u32, const G: u32, M: MulWide32> NttField for Mont31<P, G, M> {
+    const TWO_ADICITY: usize = two_adicity_u32(P)
+    fn primitive_root(_ n: usize) -> Self {
+        let order: usize = (P - 1) as usize
+        assert(order % n == 0)
+        pow_by(Self::from_rep(G), order / n)
+    }
+}
+
+/// Modulus 17, generator 3, stored canonically in one `u32`; 2-adicity 4.
+pub type F17U32 = Fp16<17, 3>
+/// Modulus 2^31 - 2^27 + 1, generator 31, in Montgomery form; 2-adicity 27.
+pub type BabyBear31<M: MulWide32> = Mont31<2013265921, 31, M>

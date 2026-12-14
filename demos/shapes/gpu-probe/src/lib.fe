@@ -1,0 +1,40 @@
+//! The structure library's eight-point transform as a sequential compute stage.
+use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
+use structure::{F17U32, Field, NttField, Fft, Pair, LPow, from_array, to_array}
+
+pub fn transform_stage() uses (
+    at: Invocation,
+    src: ReadBuffer<0, u32>,
+    dst: mut WriteBuffer<1, u32>,
+) {
+    if at.global_x() == 0 {
+        var xs: [F17U32; 8] = [F17U32::zero(); 8]
+        for i in 0..8 { xs[i] = F17U32::from_rep(src.load(i)) }
+        let w = F17U32::primitive_root(8)
+        let spectrum: [F17U32; 8] = to_array<<LPow<Pair, 3> as Fft>::Out, F17U32, 8>(
+            <LPow<Pair, 3> as Fft>::fft<F17U32>(from_array<LPow<Pair, 3>, F17U32, 8>(xs), w)
+        )
+        for k in 0..8 { dst.store(k, spectrum[k].to_rep()) }
+    }
+}
+
+pub fn scalar_product(_ a: u32, _ b: u32) -> u32 {
+    ((a % 17) * (b % 17)) % 17
+}
+
+pub fn field_product(_ a: u32, _ b: u32) -> u32 {
+    (F17U32::from_rep(a) * F17U32::from_rep(b)).to_rep()
+}
+
+pub fn range_loop(_ x: u32) -> u32 {
+    var acc = x
+    for i in 0..2 {
+        if i == 0 { acc = acc + 1 }
+    }
+    acc
+}
+
+pub fn closure_call(_ x: u32) -> u32 {
+    let bump = |v: u32| v + 1
+    bump(x)
+}
