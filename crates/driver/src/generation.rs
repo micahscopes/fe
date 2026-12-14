@@ -720,10 +720,13 @@ fn evaluation_error<'db>(
         read,
     } = error
     {
-        let read_span = read
-            .as_ref()
-            .and_then(|span| span.resolve(db))
-            .or_else(|| resolve_origin_span(owner, *origin));
+        let dependency_span = read.as_ref().and_then(|span| span.resolve(db));
+        let read_span = resolve_origin_span(owner, *origin).or_else(|| dependency_span.clone());
+        let dependency_span = dependency_span.filter(|dependency| {
+            read_span.as_ref().is_some_and(|primary| {
+                primary.file != dependency.file || primary.range != dependency.range
+            })
+        });
         let mut labels = vec![
             SubDiagnostic::new(
                 LabelStyle::Primary,
@@ -736,6 +739,13 @@ fn evaluation_error<'db>(
                 cause.request.span().resolve(db),
             ),
         ];
+        if let Some(dependency_span) = dependency_span {
+            labels.push(SubDiagnostic::new(
+                LabelStyle::Secondary,
+                "this field type depends on the pending module".into(),
+                Some(dependency_span),
+            ));
+        }
         labels.extend(cause.imports.iter().map(|import| {
             SubDiagnostic::new(
                 LabelStyle::Secondary,
