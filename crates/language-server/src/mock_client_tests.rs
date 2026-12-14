@@ -3301,7 +3301,7 @@ impl Generate for Provider {
                 .is_some_and(|(method, _)| name == method || matches!(name, "Packet" | "numbers"));
             let matching: Vec<_> = symbols
                 .iter()
-                .filter(|symbol| symbol.name == name)
+                .filter(|symbol| symbol.name.split_whitespace().last() == Some(name))
                 .collect();
             assert_eq!(
                 matching.len(),
