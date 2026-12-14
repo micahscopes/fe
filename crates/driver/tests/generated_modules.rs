@@ -1116,7 +1116,15 @@ const fn result() -> u256 {
     let method_names = |trait_: hir::hir_def::Trait<'_>| {
         trait_
             .methods(&db)
-            .map(|method| method.name(&db).to_opt().unwrap().data(&db).as_str())
+            .map(|method| {
+                method
+                    .name(&db)
+                    .to_opt()
+                    .unwrap()
+                    .data(&db)
+                    .as_str()
+                    .to_owned()
+            })
             .collect::<Vec<_>>()
     };
     let service = find_trait("Service");
