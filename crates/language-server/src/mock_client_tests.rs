@@ -2928,6 +2928,11 @@ async fn generated_module_edit() {
     let removed = SOURCE.replace(HEADER, "");
     assert_ne!(removed, SOURCE);
     let restored = format!("\n\n{SOURCE}");
+    let is_standalone_hint = |diagnostic: &Diagnostic| {
+        diagnostic.severity == Some(DiagnosticSeverity::HINT)
+            && diagnostic.code.is_none()
+            && diagnostic.message.starts_with(STANDALONE_MESSAGE)
+    };
     for (version, source, present) in [
         (1, SOURCE, true),
         (2, &removed, false),
@@ -2939,13 +2944,33 @@ async fn generated_module_edit() {
         } else {
             client.did_change(&uri, version, source);
         }
-        client.analyze(&uri, source).await;
+        // The change schedules diagnostics through the real LSP notification path.
+        client.wait_for_text(&uri, source).await;
+        let matches_edit = |publication: &PublishedDiagnostics| {
+            publication.uri == uri
+                && (publication.diagnostics.iter().all(is_standalone_hint) == present)
+        };
         assert!(
-            client
-                .wait_for_diagnostics(|d| d.uri == uri && (d.diagnostics.is_empty() == present))
-                .await,
+            client.wait_for_diagnostics(matches_edit).await,
             "version {version}: {:?}",
             client.diagnostics_for_uri(&uri)
+        );
+        let published = client.diagnostics();
+        assert!(
+            published.iter().all(|publication| publication.uri == uri),
+            "version {version}: unrelated diagnostic publication: {published:?}"
+        );
+        let publication = published.into_iter().find(matches_edit).unwrap();
+        let (hints, caller_diagnostics): (Vec<_>, Vec<_>) = publication
+            .diagnostics
+            .iter()
+            .partition(|diagnostic| is_standalone_hint(diagnostic));
+        assert_eq!(hints.len(), 1, "version {version}: {publication:?}");
+        assert_eq!(hints[0].range, Range::default());
+        assert_eq!(
+            caller_diagnostics.len(),
+            usize::from(!present),
+            "version {version}: {publication:?}"
         );
 
         let position = |pattern: &str, name: &str| {
@@ -2960,17 +2985,7 @@ async fn generated_module_edit() {
             )
         };
         if !present {
-            let publication = client
-                .diagnostics()
-                .into_iter()
-                .find(|d| d.uri == uri && !d.diagnostics.is_empty())
-                .unwrap();
-            let [diagnostic] = publication.diagnostics.as_slice() else {
-                panic!(
-                    "expected one caller diagnostic: {:?}",
-                    publication.diagnostics
-                );
-            };
+            let diagnostic = caller_diagnostics[0];
             assert_eq!(
                 diagnostic.code,
                 Some(NumberOrString::String("2-0002".into()))

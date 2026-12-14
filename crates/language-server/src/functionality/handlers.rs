@@ -368,9 +368,7 @@ pub async fn initialized(
     }
 
     if !emitted_any {
-        for (url, _file) in backend.db.workspace().all_files(&backend.db) {
-            let _ = backend.client.emit(NeedsDiagnostics(url.clone()));
-        }
+        emit_workspace_diagnostics(backend);
     }
 
     let _ = backend.client.clone().log_message(LogMessageParams {
