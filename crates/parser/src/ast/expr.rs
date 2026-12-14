@@ -650,6 +650,11 @@ ast_node! {
     SK::QuoteHoleArm
 }
 impl QuoteHoleArm {
+    /// Whether this is a list splice `${..xs}`.
+    pub fn is_spread(&self) -> bool {
+        support::token(self.syntax(), SK::Dot2).is_some()
+    }
+
     pub fn expr(&self) -> Option<Expr> {
         support::child(self.syntax())
     }
@@ -1412,6 +1417,15 @@ impl QuoteExpr {
     pub fn where_clause(&self) -> Option<QuoteWhere> {
         support::child(self.syntax())
     }
+
+    pub fn type_list(&self) -> Option<QuoteTypeList> {
+        support::child(self.syntax())
+    }
+
+    /// Whether this is `quote type { .. }`.
+    pub fn is_type_quote(&self) -> bool {
+        support::token(self.syntax(), SK::TypeKw).is_some()
+    }
 }
 
 ast_node! {
@@ -1443,6 +1457,13 @@ impl QuoteItemList {
 }
 
 ast_node! {
+    /// `{ T, ${t}, ${..ts} }` after `quote type`.
+    pub struct QuoteTypeList,
+    SK::QuoteTypeList,
+    IntoIterator<Item=super::Type>,
+}
+
+ast_node! {
     /// `{ where T: Trait, .. }` inside a quote.
     pub struct QuoteWhere,
     SK::QuoteWhere,
@@ -1458,6 +1479,11 @@ ast_node! {
     SK::QuoteHoleExpr,
 }
 impl QuoteHoleExpr {
+    /// Whether this is a list splice `${..xs}`.
+    pub fn is_spread(&self) -> bool {
+        support::token(self.syntax(), SK::Dot2).is_some()
+    }
+
     pub fn value(&self) -> Option<Expr> {
         support::child(self.syntax())
     }
@@ -1473,6 +1499,11 @@ ast_node! {
     SK::QuoteHole,
 }
 impl QuoteHole {
+    /// Whether this is a list splice `${..xs}`.
+    pub fn is_spread(&self) -> bool {
+        support::token(self.syntax(), SK::Dot2).is_some()
+    }
+
     pub fn value(&self) -> Option<Expr> {
         support::child(self.syntax())
     }

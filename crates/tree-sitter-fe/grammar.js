@@ -1486,14 +1486,27 @@ module.exports = grammar({
 
     match_arm_continue: $ => 'continue',
 
-    quote_expression: $ => seq(
-      alias($._quote_keyword, 'quote'),
-      optional('!'),
-      optional($.quote_open_list),
-      $._quote_enter,
-      field('body', choice($.block, $.quote_pattern, $.quote_where, $.match_arm_list, $.quote_members)),
-      $._quote_leave,
+    quote_expression: $ => choice(
+      seq(
+        alias($._quote_keyword, 'quote'),
+        optional('!'),
+        optional($.quote_open_list),
+        $._quote_enter,
+        field('body', choice($.block, $.quote_pattern, $.quote_where, $.match_arm_list, $.quote_members)),
+        $._quote_leave,
+      ),
+      // `quote type { T, ${t}, ${..ts} }`
+      seq(
+        alias($._quote_keyword, 'quote'),
+        optional('!'),
+        'type',
+        $._quote_enter,
+        field('body', $.quote_type_list),
+        $._quote_leave,
+      ),
     ),
+
+    quote_type_list: $ => seq('{', sepTrailing($._type, ','), '}'),
 
     // A quote body that reads only as a pattern, such as `(_, mut y)`, is a
     // pattern. A body that reads both ways is a block, such as `Some(v)` or a
@@ -1517,7 +1530,7 @@ module.exports = grammar({
 
     quote_open_list: $ => seq('(', sepTrailing($.identifier, ','), ')'),
 
-    quote_splice: $ => seq(alias($._quote_splice_start, '$'), '{', field('value', $._expression), '}'),
+    quote_splice: $ => seq(alias($._quote_splice_start, '$'), '{', optional(field('spread', '..')), field('value', $._expression), '}'),
 
     with_expression: $ => seq(
       'with',

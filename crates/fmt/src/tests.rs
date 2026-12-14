@@ -179,3 +179,52 @@ fn explicit_quote_bang_and_quote_named_records_roundtrip() {
         );
     }
 }
+
+#[test]
+fn list_splices_and_type_quotes_keep_their_marker_and_roundtrip() {
+    use crate::ast::ToDoc;
+    use parser::{RecoveryMode, SyntaxNode, ast, ast::prelude::AstNode, parse_source_file};
+
+    let source = r#"const fn make() {
+    quote type { u8, ${..ts} }
+    quote {
+        type S = (${..ts})
+        const fn f() -> u8 { g(${..vs}) + (${..vs}).0 }
+        fn h(y: u8) -> u8 { match y { ${..arms} } }
+    }
+}"#;
+    let (green, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let root = SyntaxNode::new_root(green);
+    let config = crate::Config::default();
+    let ctx = crate::RewriteContext {
+        source,
+        config: &config,
+        alloc: pretty::RcAllocator,
+    };
+    let ty = root
+        .descendants()
+        .filter_map(ast::Type::cast)
+        .find(|ty| matches!(ty.kind(), ast::TypeKind::QuoteHole(hole) if hole.is_spread()))
+        .expect("spread type splice");
+    let mut output = Vec::new();
+    ty.to_doc(&ctx).render(100, &mut output).unwrap();
+    assert_eq!(String::from_utf8(output).unwrap(), "${..ts}");
+
+    let formatted = crate::format_str(source, &config).expect("format list splices");
+    for fragment in [
+        "quote type { u8, ${..ts} }",
+        "(${..ts})",
+        "g(${..vs})",
+        "(${..vs}).0",
+        "match y { ${..arms} }",
+    ] {
+        assert!(formatted.contains(fragment), "{formatted}");
+    }
+    let (_, errors) = parser::parse_source_file(&formatted, parser::RecoveryMode::NoRecover);
+    assert!(errors.is_empty(), "{errors:#?}\n{formatted}");
+    assert_eq!(
+        crate::format_str(&formatted, &config).expect("format again"),
+        formatted
+    );
+}
