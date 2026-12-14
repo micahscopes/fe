@@ -16,7 +16,7 @@ use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{
         ExpectedPathKind, NameDomain, NameRes, NameResolutionError, PathRes, PathResError,
-        ResolvedVariant, resolve_ident_to_bucket,
+        PathResErrorKind, ResolvedVariant, resolve_ident_to_bucket,
     },
     semantic::{
         EvalOutcome, SemConstScalar, SemConstValue, SemOrigin, eval_const_ref,
@@ -504,21 +504,29 @@ impl<'db> TyChecker<'db> {
             } else {
                 let scope = writer_scope.unwrap_or_else(|| self.env.scope());
                 let bucket = resolve_ident_to_bucket(self.db, *path, scope);
-                [NameDomain::VALUE, NameDomain::TYPE]
-                    .into_iter()
-                    .find_map(|domain| match bucket.pick(domain) {
-                        Ok(res) => Some(Ok(res)),
-                        Err(err @ NameResolutionError::Ambiguous(cands))
-                            if !cands.iter().all(shadowed) =>
-                        {
-                            Some(Err(err))
-                        }
-                        Err(_) => None,
-                    })
+                if let Some(cause) = bucket.pending_read(true) {
+                    // A pending import can make this a constant pattern. Do
+                    // not register a provisional local in that case.
+                    Some(Err(PathResError::new(
+                        PathResErrorKind::PendingModule(cause.clone()),
+                        *path,
+                    )))
+                } else {
+                    [NameDomain::VALUE, NameDomain::TYPE].into_iter().find_map(
+                        |domain| match bucket.pick(domain) {
+                            Ok(res) => Some(Ok(res)),
+                            Err(err @ NameResolutionError::Ambiguous(cands))
+                                if !cands.iter().all(shadowed) =>
+                            {
+                                Some(Err(PathResError::from_name_res_error(err.clone(), *path)))
+                            }
+                            Err(_) => None,
+                        },
+                    )
+                }
             };
             match named {
                 Some(Err(err)) => {
-                    let err = PathResError::from_name_res_error(err.clone(), *path);
                     if let Some(diag) =
                         err.into_diag(self.db, *path, span.clone().path(), ExpectedPathKind::Pat)
                     {
