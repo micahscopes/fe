@@ -248,7 +248,8 @@ impl<'db> TyFolder<'db> for StructuralNormalizer<'db> {
                 | TyBase::Contract(_)
                 | TyBase::Func(_)
                 | TyBase::TypeFn(_)
-                | TyBase::Shape(_),
+                | TyBase::Shape(_)
+                | TyBase::TraitFamily(_),
             )
             | TyData::TyVar(_)
             | TyData::Invalid(_)

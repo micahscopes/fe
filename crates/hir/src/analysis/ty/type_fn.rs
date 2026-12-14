@@ -44,7 +44,7 @@ use super::{
     binder::Binder,
     const_ty::{
         ConstBodyLowering, ConstTyData, ConstTyId, evaluate_type_level_const_ty,
-        validate_unevaluated_const_ty,
+        validate_unevaluated_const_arg,
     },
     diagnostics::{ComputedTypeError, RevealedBy, TyDiagCollection, TyLowerDiag},
     fold::{TyFoldable, TyFolder},
@@ -612,8 +612,9 @@ impl<'db> TyVisitor<'db> for ArmTypeCheck<'db> {
 
     fn visit_const_ty(&mut self, value: &ConstTyId<'db>) {
         if matches!(value.data(self.db), ConstTyData::UnEvaluated { .. })
-            && let Err(cause) = validate_unevaluated_const_ty(self.db, *value, None)
-            && let Some(diag) = TyId::invalid(self.db, cause).emit_diag(self.db, self.span.clone())
+            && let Err(failure) = validate_unevaluated_const_arg(self.db, *value, None)
+            && let Some(diag) =
+                TyId::invalid(self.db, failure.into_cause()).emit_diag(self.db, self.span.clone())
         {
             self.diags.push(diag);
         }
