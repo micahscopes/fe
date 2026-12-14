@@ -1525,7 +1525,50 @@ pub(crate) fn quote_holes(quote: &ast::QuoteExpr) -> Result<Vec<QuoteHoleNode>, 
 /// Widening to constructors changes this function and nothing else.
 pub fn fragment_kind_admitted(kind: &common::generation::FrozenTyKind) -> bool {
     use common::generation::FrozenTyKind;
+    #[cfg(test)]
+    {
+        if relaxation::admits(kind) {
+            return true;
+        }
+    }
     matches!(kind, FrozenTyKind::Star | FrozenTyKind::Destination)
+}
+
+/// A test-only control that relaxes the one function above: while it is on,
+/// the constructor `* -> *` is admitted too. It is a thread-local switch, so
+/// a test turns it on for its own run only, and nothing outside this crate's
+/// unit tests can see it.
+#[cfg(test)]
+pub(crate) mod relaxation {
+    use common::generation::FrozenTyKind;
+    use std::cell::Cell;
+
+    thread_local! {
+        static ADMIT_CONSTRUCTORS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Admits `* -> *` for as long as the returned guard lives.
+    pub(crate) fn admit_constructors() -> Guard {
+        ADMIT_CONSTRUCTORS.with(|on| on.set(true));
+        Guard
+    }
+
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ADMIT_CONSTRUCTORS.with(|on| on.set(false));
+        }
+    }
+
+    pub(super) fn admits(kind: &FrozenTyKind) -> bool {
+        ADMIT_CONSTRUCTORS.with(Cell::get)
+            && matches!(
+                kind,
+                FrozenTyKind::Arrow(param, result)
+                    if **param == FrozenTyKind::Star && **result == FrozenTyKind::Star
+            )
+    }
 }
 
 /// The refusal for an `append` whose result would hold more occurrences than a
@@ -4025,7 +4068,10 @@ pub fn native_derive_provider<'db>(
 
 #[cfg(test)]
 mod fragment_kind_tests {
-    use super::{Expected, fragment_kind_admitted, freeze_kind, kind_after, param_kind, thaw_kind};
+    use super::{
+        Expected, fragment_kind_admitted, freeze_kind, kind_after, param_kind, relaxation,
+        thaw_kind,
+    };
     use crate::analysis::ty::ty_def::Kind;
     use common::generation::FrozenTyKind;
 
@@ -4065,6 +4111,23 @@ mod fragment_kind_tests {
         assert!(constructor().does_match(&thaw_kind(&FrozenTyKind::Destination)));
     }
 
+    /// The single function is the only limit: relaxing it admits the
+    /// constructor and nothing else changes, and the limit returns with the guard.
+    #[test]
+    fn relaxing_the_one_function_admits_a_constructor_and_only_that() {
+        let carried = freeze_kind(&constructor());
+        let higher = freeze_kind(&Kind::Abs(Box::new((constructor(), Kind::Star))));
+        assert!(!fragment_kind_admitted(&carried));
+        {
+            let _guard = relaxation::admit_constructors();
+            assert!(fragment_kind_admitted(&carried));
+            assert!(fragment_kind_admitted(&FrozenTyKind::Star));
+            assert!(!fragment_kind_admitted(&higher));
+            assert!(!fragment_kind_admitted(&FrozenTyKind::Other));
+        }
+        assert!(!fragment_kind_admitted(&carried));
+    }
+
     /// What a position expects follows the ordinary application rule, and a
     /// position after a list splice moves with the length of the list.
     #[test]
@@ -4102,6 +4165,111 @@ mod fragment_kind_tests {
         assert_eq!(
             Expected::Each(Kind::Star).kind_at(3, &|_| 9),
             Some(Kind::Star)
+        );
+    }
+}
+
+/// The control for the limit being one function: the programs below are written
+/// with a constructor fragment and a constructor position, which the production
+/// set refuses at admission. With only `fragment_kind_admitted` relaxed, they are
+/// accepted or refused by the position that holds each splice, as the handwritten
+/// twin `Hk<Option, u8>` is, and every result for a kind of `*` is unchanged.
+#[cfg(test)]
+mod relaxed_admission_tests {
+    use super::relaxation;
+    use crate::analysis::{
+        semantic::{EvalOutcome, GenericSubst, eval_body_owner_const_with_args},
+        ty::ty_check::BodyOwner,
+    };
+    use crate::test_db::{HirAnalysisTestDb, find_func};
+
+    const SOURCE: &str = r#"
+use core::meta::{Code, Ty, Type, type_of}
+
+struct Hk<F, U> where F: * -> * { val: F<U> }
+struct Pair2<A, B> { first: A, second: B }
+
+const fn constructor() -> Code<Ty> { quote type { Option } }
+const fn at_constructor() -> Code<Ty> {
+    let t = constructor()
+    quote type { Hk<${t}, u8> }
+}
+const fn at_star() -> Code<Ty> {
+    let t = constructor()
+    quote type { Pair2<${t}, u8> }
+}
+const fn in_tuple() -> Code<Ty> {
+    let t = constructor()
+    quote type { (u8, ${t}) }
+}
+const fn star_at_star() -> Code<Ty> {
+    let t = quote type { u16 }
+    quote type { Pair2<${t}, u8> }
+}
+const fn handle_at_constructor() -> Code<Ty> {
+    let h = type_of<u8>()
+    quote type { Hk<${h}, u8> }
+}
+"#;
+
+    fn outcome(name: &str) -> Result<String, String> {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("relaxed_admission.fe".into(), SOURCE);
+        let (module, _) = db.top_mod(file);
+        let func = find_func(&db, module, name);
+        let owner = BodyOwner::Func(func, None);
+        match eval_body_owner_const_with_args(
+            &db,
+            owner,
+            GenericSubst::for_body_owner(&db, owner, Vec::new()),
+            Vec::new(),
+        )
+        .outcome
+        {
+            EvalOutcome::Ready(value) => Ok(value.pretty_print(&db)),
+            other => Err(format!("{other:?}")),
+        }
+    }
+
+    #[test]
+    fn a_constructor_fragment_is_held_to_its_position_once_admitted() {
+        let _admitted = relaxation::admit_constructors();
+        // A constructor at a constructor position is the twin of `Hk<Option, u8>`.
+        assert!(outcome("constructor").is_ok());
+        assert!(
+            outcome("at_constructor").is_ok(),
+            "{:?}",
+            outcome("at_constructor")
+        );
+        // The same fragment at a position that takes `*`, or in a tuple, is refused
+        // by the position, with the kinds the handwritten twin names.
+        for name in ["at_star", "in_tuple"] {
+            let refusal = outcome(name).expect_err(name);
+            assert!(
+                refusal.contains("expected `*` kind, but `${t}` has `(* -> *)` kind"),
+                "{name}: {refusal}"
+            );
+        }
+        // Nothing for a kind of `*` changes.
+        assert!(outcome("star_at_star").is_ok());
+        // A handle of kind `*` at a constructor position is refused with the
+        // twin's kinds, not by a fixed kind of the placeholder.
+        let refusal = outcome("handle_at_constructor").expect_err("handle");
+        assert!(
+            refusal.contains("expected `(* -> *)` kind, but `${h}` has `*` kind"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn the_production_set_still_refuses_a_constructor_fragment_at_admission() {
+        // Not relaxed: only the admission function says no, and the position of a
+        // value of kind `*` is judged as in the relaxed run.
+        assert!(outcome("star_at_star").is_ok());
+        let refusal = outcome("handle_at_constructor").expect_err("handle");
+        assert!(
+            refusal.contains("expected `(* -> *)` kind, but `${h}` has `*` kind"),
+            "{refusal}"
         );
     }
 }
