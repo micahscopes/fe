@@ -1,0 +1,137 @@
+//! The number-theoretic transform, its inverse and the negative-wrap product.
+//!
+//! Meaning. For a container `S` of size `n` over a field `K` and `w` a
+//! primitive `n`-th root of unity,
+//! `fft(x, w)[k] = sum over m of x[m] * w^(m * k)`,
+//! with positions read in the flat order of the output shape `Out(S)` (the
+//! paper's `FFO`): `Out(Par1) = Par1`, `Out(Pair) = Pair` and
+//! `Out(Comp<G, F>) = Comp<Out(F), Out(G)>`. Hence `Out(RPow<Pair, N>) =
+//! LPow<Pair, N>`, `Out(LPow<Pair, N>) = RPow<Pair, N>`, `Out(Bush<N>) =
+//! Bush<N>`, and `Out(Out(S)) = S`.
+//!
+//! Why the output is in natural order. Let `N = |G| |F|`, input index
+//! `m = |F| m_g + m_f` and output index `k = k_g + |G| k_f`. Since `w^N = 1`,
+//! `X[k_g + |G| k_f] = sum_{m_f} (w^|G|)^(m_f k_f) * w^(m_f k_g)
+//!                      * sum_{m_g} (w^|F|)^(m_g k_g) * x[|F| m_g + m_f]`.
+//! The `Comp` instance transposes to `F<G<K>>`, transforms each `G` with root
+//! `w^|F|`, transposes to `Out(G)<F<K>>`, multiplies entry `[k_g][m_f]` by
+//! `w^(k_g m_f)` (the twiddle factors), transforms each `F` with root
+//! `w^|G|`, and transposes to `Out(F)<Out(G)<K>>`. The flat position of
+//! `[k_f][k_g]` in `Comp<Out(F), Out(G)>` is `k_f |G| + k_g = k`, so no bit
+//! reversal appears: the change of shape absorbs it. This is the paper's
+//! `Comp1 . traverse fft . twiddle . traverse fft . transpose . unComp1`.
+//! The `Pair` base `(a + b, a - b)` uses that the only primitive square root
+//! of unity is `-1` (odd characteristic).
+//!
+//! Twiddle factors `omegas[i][j] = w^(i * j)` are made at run time by two
+//! scans: `powers<S>(v) = lscan<Product>(repeat(v)).0 = [1, v, v^2, ...]`, and
+//! `omegas = map(powers<Out(G)>(w), powers<F>)`. Work is linear in `n`.
+//!
+//! Laws: `fft` agrees with direct evaluation (`flat::dft`); `inverse(fft(x,
+//! w), w) = x`; `negacyclic_mul(a, b)` has the coefficients of
+//! `a(x) * b(x) mod (x^n + 1)`, that is `c[k] = sum over i + j = k of a[i]
+//! b[j] - sum over i + j = k + n of a[i] b[j]`, for `psi` a primitive `2n`-th
+//! root.
+//!
+//! The root is a run-time argument, and the composition derives the factors'
+//! roots, so forward and inverse transforms are the same code with `w` or
+//! `w^-1`.
+
+use core::Functor
+use ingot::blocks::{Par1, Pair, Comp, Ap}
+use ingot::container::{Container, Index, Shape, Zip, Repeat, Transpose, LScan}
+use ingot::field::{Field, NttField, pow_size}
+use ingot::monoid::Product
+
+pub trait Fft where Self: * -> * {
+    type Out: * -> * + Container + Index
+    fn fft<K: NttField>(self: own Self<K>, _ w: K) -> Self::Out<K>
+}
+
+pub fn mul_pair<K: Field>(_ p: own (K, K)) -> K {
+    let (a, b) = p
+    a * b
+}
+
+/// `[1, w, w^2, ...]` in the flat order of `S`.
+pub fn powers<S: * -> * + Container, K: Field>(_ w: own K) -> S<K> {
+    let (ps, _) = S::lscan<Product, K>(S::repeat(w))
+    ps
+}
+/// `omegas[i][j] = w^(i * j)`.
+fn omegas<G: * -> * + Container, F: * -> * + Container, K: Field>(_ w: own K) -> G<F<K>> {
+    G::map(powers<G, K>(w), powers<F, K>)
+}
+fn twiddle_row<F: * -> * + Container, K: Field>(_ p: own (F<K>, F<K>)) -> F<K> {
+    let (ws, xs) = p
+    F::map(F::zip(ws, xs), mul_pair<K>)
+}
+
+impl Fft for Par1 {
+    type Out = Par1
+    fn fft<K: NttField>(self: own Self<K>, _ w: K) -> Par1<K> { self }
+}
+impl Fft for Pair {
+    type Out = Pair
+    fn fft<K: NttField>(self: own Self<K>, _ w: K) -> Pair<K> { Pair { a: self.a + self.b, b: self.a - self.b } }
+}
+impl<G: * -> * + Fft + Container, F: * -> * + Fft + Container> Fft for Comp<G, F> {
+    type Out = Comp<F::Out, G::Out>
+    fn fft<K: NttField>(self: own Self<K>, _ w: K) -> Comp<F::Out, G::Out, K> {
+        let wg = pow_size(w, F::SIZE)
+        let wf = pow_size(w, G::SIZE)
+        // [n_g][n_f] -> [n_f][n_g]
+        let t = G::transpose<F, K>(self.inner)
+        // [n_f][k_g]
+        let y = F::map(t, |gk: own G<K>| G::fft(gk, wg))
+        // [k_g][n_f]
+        let z = F::transpose<G::Out, K>(y)
+        // multiply entry [k_g][n_f] by w^(k_g * n_f)
+        let tw = G::Out::map(G::Out::zip(omegas<G::Out, F, K>(w), z), twiddle_row<F, K>)
+        // [k_g][k_f]
+        let u = G::Out::map(tw, |fk: own F<K>| F::fft(fk, wf))
+        // [k_f][k_g]: flat position k_f * |G| + k_g = k
+        Comp { inner: G::Out::transpose<F::Out, K>(u) }
+    }
+}
+
+fn mul_all<S: * -> * + Container, K: Field>(_ x: own S<K>, _ ws: own S<K>) -> S<K> {
+    S::map(S::zip(ws, x), mul_pair<K>)
+}
+fn scale<S: * -> * + Container, K: Field>(_ x: own S<K>, _ c: own K) -> S<K> {
+    S::map(x, |v: own K| v * c)
+}
+fn size_in<K: Field>(_ n: usize) -> K {
+    let m: u64 = n.downcast().unwrap()
+    K::from_u64(m)
+}
+
+/// The inverse transform: `x[n] = (1/N) * sum over k of X[k] * w^(-n k)`.
+/// It runs the transform of the output shape with the inverse root; for the
+/// building blocks, the output shape of the output shape is the input shape.
+///
+/// `Ap<..., K>` stands for `<..>::Out<K>` (computed containers cannot be
+/// applied directly yet), and the bound `<<S as Fft>::Out as Fft>::Out:
+/// Container` repeats what the trait already declares, because a bound
+/// declared on an associated type is not found two projections deep.
+pub fn inverse<S: * -> * + Fft + Shape, K: NttField>(_ xs: own Ap<<S as Fft>::Out, K>, _ w: own K) -> Ap<<<S as Fft>::Out as Fft>::Out, K>
+    where <S as Fft>::Out: Fft, <<S as Fft>::Out as Fft>::Out: Container
+{
+    let ys = <S as Fft>::Out::fft<K>(xs, w.inv())
+    scale<<<S as Fft>::Out as Fft>::Out, K>(ys, size_in<K>(S::SIZE).inv())
+}
+
+/// The product of two polynomials of degree below `N` modulo `x^N + 1`, with
+/// `psi` a primitive `2N`-th root of unity: twist by `psi^i`, transform,
+/// multiply pointwise, transform back, untwist by `psi^(-i)`.
+pub fn negacyclic_mul<S: * -> * + Fft + Container, K: NttField>(_ a: own S<K>, _ b: own S<K>) -> Ap<<<S as Fft>::Out as Fft>::Out, K>
+    where <S as Fft>::Out: Fft, <<S as Fft>::Out as Fft>::Out: Container
+{
+    let psi = K::primitive_root(2 * S::SIZE)
+    let w = psi * psi
+    let fa = S::fft<K>(mul_all<S, K>(a, powers<S, K>(psi)), w)
+    let fb = S::fft<K>(mul_all<S, K>(b, powers<S, K>(psi)), w)
+    let fc = mul_all<<S as Fft>::Out, K>(fa, fb)
+    let c = inverse<S, K>(fc, w)
+    mul_all<<<S as Fft>::Out as Fft>::Out, K>(c, powers<<<S as Fft>::Out as Fft>::Out, K>(psi.inv()))
+}

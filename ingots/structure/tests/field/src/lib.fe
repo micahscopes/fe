@@ -1,0 +1,39 @@
+//! `primitive_root(n)` in both fields: `w^n = 1` and `w^(n/2) != 1` for
+//! n = 2, 4, 8, 16, and the values of the fixed choice `g^((p - 1) / n)` over
+//! F17 (computed independently of Fe).
+
+use structure::{F17, BabyBear, Field, NttField, pow_size}
+
+fn is_primitive<K: NttField>(_ n: usize) -> bool {
+    let w = K::primitive_root(n)
+    pow_size(w, n) == K::one() && !(pow_size(w, n / 2) == K::one())
+}
+
+#[test]
+fn primitive_root_f17() {
+    assert(is_primitive<F17>(2))
+    assert(is_primitive<F17>(4))
+    assert(is_primitive<F17>(8))
+    assert(is_primitive<F17>(16))
+}
+#[test]
+fn primitive_root_babybear() {
+    assert(is_primitive<BabyBear>(2))
+    assert(is_primitive<BabyBear>(4))
+    assert(is_primitive<BabyBear>(8))
+    assert(is_primitive<BabyBear>(16))
+}
+#[test]
+fn primitive_root_f17_values() {
+    assert(F17::primitive_root(2).v == 16)
+    assert(F17::primitive_root(4).v == 13)
+    assert(F17::primitive_root(8).v == 9)
+    assert(F17::primitive_root(16).v == 3)
+}
+#[test]
+fn inverse_and_arithmetic_f17() {
+    let a = F17::from_u64(5)
+    assert(a * a.inv() == F17::one())
+    assert((a - a) == F17::zero())
+    assert(F17::from_u64(20).v == 3)
+}

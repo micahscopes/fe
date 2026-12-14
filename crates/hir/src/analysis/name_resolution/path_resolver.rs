@@ -1,5 +1,5 @@
 use crate::core::hir_def::{GenericArg, TypeMode};
-use crate::hir_def::{CallableDef, Func};
+use crate::hir_def::{CallableDef, Func, TypeFnDef};
 use crate::{
     core::hir_def::{
         Const, Enum, EnumVariant, GenericArgListId, GenericParamOwner, HirIngot, IdentId, Impl,
@@ -1406,6 +1406,7 @@ fn resolve_segment<'db>(
                         path,
                     ),
                     TraitRefLowerError::UnsafeLocalBoundBlanketImpl
+                    | TraitRefLowerError::ComputedTypeInHeader
                     | TraitRefLowerError::Ignored => PathResError::parse_err(trait_path),
                 };
                 return Err(err);
@@ -1780,7 +1781,7 @@ enum AssocConstSelection<'db> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FindAssociatedTypeError {
+enum FindAssociatedTypeError {
     InfiniteBoundRecursion,
 }
 
@@ -2232,16 +2233,6 @@ fn is_enclosing_impl<'db>(
         if scope.is_transitive_child_of(db, impl_trait.scope()))
 }
 
-pub(crate) fn find_associated_type<'db>(
-    db: &'db dyn HirAnalysisDb,
-    scope: ScopeId<'db>,
-    ty: Canonicalized<'db, TyId<'db>>,
-    name: IdentId<'db>,
-    assumptions: PredicateListId<'db>,
-) -> Result<SmallVec<(TraitInstId<'db>, TyId<'db>), 4>, FindAssociatedTypeError> {
-    find_associated_type_in_mode(db, scope, ty, name, assumptions, ConstBodyLowering::Eager)
-}
-
 /// The bounds implied by a trait's own `Self: Trait` predicate.
 ///
 /// Header positions such as a trait method signature deliberately withhold the
@@ -2547,6 +2538,34 @@ fn find_associated_type_in_mode<'db>(
     Ok(candidates)
 }
 
+/// A path naming a recursive type fn: only a full application is a type, since
+/// applying fewer arguments would let a higher-kinded parameter drop a const
+/// slot.
+///
+/// Kept out of line: path resolution recurses once per nesting level of the
+/// arguments it lowers, so this work stays out of its frame.
+#[inline(never)]
+fn type_fn_application<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    def: TypeFnDef<'db>,
+    args: impl FnOnce() -> Vec<TyId<'db>>,
+) -> PathResolutionResult<'db, PathRes<'db>> {
+    let expected = collect_generic_params(db, def.into()).params(db).len();
+    let given = path.generic_args(db).len(db);
+    if given != expected {
+        return Err(PathResError::new(
+            PathResErrorKind::ArgNumMismatch { expected, given },
+            path,
+        ));
+    }
+    Ok(PathRes::Ty(TyId::foldl(
+        db,
+        TyId::type_fn(db, def),
+        &args(),
+    )))
+}
+
 pub(crate) fn resolve_name_res_with_minter<'db>(
     db: &'db dyn HirAnalysisDb,
     nameres: &NameRes<'db>,
@@ -2599,6 +2618,10 @@ pub(crate) fn resolve_name_res_with_minter<'db>(
                     let ty = const_.ty(db);
                     PathRes::Const(const_, ty)
                 }
+
+                // Only a full application is a type: applying fewer arguments
+                // would let a higher-kinded parameter drop a const slot.
+                ItemKind::TypeFn(def) => type_fn_application(db, path, def, args)?,
 
                 ItemKind::TypeAlias(type_alias) => {
                     let alias = match lowering_cx.const_bodies() {

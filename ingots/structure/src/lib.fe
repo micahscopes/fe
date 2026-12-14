@@ -1,0 +1,15 @@
+//! Containers, scan and the number-theoretic transform.
+//!
+//! The library expresses "Generic Functional Parallel Algorithms: Scan and
+//! FFT" (Elliott, ICFP 2017). Containers are representable functors (a value
+//! is a function from a finite index set), built from `Par1`, `Pair` and
+//! `Comp`; the shapes `RPow`, `LPow` and `Bush` are computed from them by
+//! recursive type functions. See the module comments for the laws.
+
+pub use field::{self, Field, NttField, Fp, F17, BabyBear, pow, pow_size}
+pub use monoid::{self, Monoid, Sum, Product, Count}
+pub use blocks::{self, Par1, Pair, Comp, Ap}
+pub use shapes::{self, RPow, LPow, Bush}
+pub use container::{self, Shape, MapUnder, Zip, Repeat, Transpose, LScan, Container, Index}
+pub use fft::{self, Fft, powers, inverse, negacyclic_mul}
+pub use flat::{self, iota, from_array, to_array, dft, negacyclic_direct, same, ramp, from_u64s, check_shape, check_shape_expected}

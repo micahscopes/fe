@@ -1,0 +1,100 @@
+//! Flat arrays: conversion between containers and arrays, and the oracles.
+//!
+//! `from_array` and `to_array` convert by the flat order of the container
+//! (see `container`). `iota<S>()` is `0 .. n - 1` in flat order; it is itself
+//! a scan (the position of an element is the count of elements before it),
+//! so `from_array` exercises `repeat`, `lscan` and `map`.
+//!
+//! `dft` (direct O(n^2) evaluation, `out[k] = sum over n of xs[n] * w^(n k)`)
+//! and `negacyclic_direct` (schoolbook product modulo `x^N + 1`) work on plain
+//! arrays and share no code with the containers; they are the oracles the
+//! tests compare against. Public so consumers of the ingot can check their own
+//! shapes and fields.
+
+use core::Copy
+use ingot::blocks::Ap
+use ingot::container::{Container, Index}
+use ingot::field::{Field, NttField, pow_size}
+use ingot::fft::Fft
+use ingot::monoid::Count
+
+pub fn iota<S: * -> * + Container>() -> S<usize> {
+    let (ix, _) = S::lscan<Count, usize>(S::repeat(1))
+    ix
+}
+pub fn from_array<S: * -> * + Container, K: Copy, const N: usize>(_ xs: own [K; N]) -> S<K> {
+    assert(S::SIZE == N)
+    S::map(iota<S>(), |i: own usize| xs[i])
+}
+pub fn to_array<S: * -> * + Index, K: Field, const N: usize>(_ x: own S<K>) -> [K; N] {
+    var out: [K; N] = [K::zero(); N]
+    for i in 0..N { out[i] = S::at(x, i) }
+    out
+}
+
+/// Direct evaluation: `out[k] = sum over n of xs[n] * w^(n * k)`.
+pub fn dft<K: Field, const N: usize>(_ xs: own [K; N], _ w: own K) -> [K; N] {
+    var out: [K; N] = [K::zero(); N]
+    for k in 0..N {
+        var acc = K::zero()
+        for n in 0..N {
+            acc = acc + xs[n] * pow_size(w, n * k)
+        }
+        out[k] = acc
+    }
+    out
+}
+
+/// Schoolbook product modulo `x^N + 1` on arrays.
+pub fn negacyclic_direct<K: Field, const N: usize>(_ a: own [K; N], _ b: own [K; N]) -> [K; N] {
+    var c: [K; N] = [K::zero(); N]
+    for i in 0..N {
+        for j in 0..N {
+            if i + j < N { c[i + j] = c[i + j] + a[i] * b[j] } else { c[i + j - N] = c[i + j - N] - a[i] * b[j] }
+        }
+    }
+    c
+}
+
+/// Element-wise equality of two arrays.
+pub fn same<K: Field, const N: usize>(_ a: own [K; N], _ b: own [K; N]) -> bool {
+    var ok = true
+    for i in 0..N { if !(a[i] == b[i]) { ok = false } }
+    ok
+}
+
+/// The input `x[i] = i + 1`.
+pub fn ramp<K: Field, const N: usize>() -> [K; N] {
+    var xs: [K; N] = [K::zero(); N]
+    for i in 0..N {
+        let v: u64 = i.downcast().unwrap()
+        xs[i] = K::from_u64(v + 1)
+    }
+    xs
+}
+
+/// The array `[a, b, ...]` read as field elements.
+pub fn from_u64s<K: Field, const N: usize>(_ a: own [u64; N]) -> [K; N] {
+    var out: [K; N] = [K::zero(); N]
+    for i in 0..N { out[i] = K::from_u64(a[i]) }
+    out
+}
+
+/// Whether the transform of the ramp at shape `S` equals direct evaluation,
+/// with `w = primitive_root(N)`.
+pub fn check_shape<S: * -> * + Container + Fft, K: NttField, const N: usize>() -> bool {
+    let xs: [K; N] = ramp<K, N>()
+    let w = K::primitive_root(N)
+    let got: [K; N] = to_array<S::Out, K, N>(S::fft<K>(from_array<S, K, N>(xs), w))
+    same(got, dft(xs, w))
+}
+
+/// Whether the transform of the ramp at shape `S` equals direct evaluation
+/// and the listed values (field elements given as `u64`), with
+/// `w = primitive_root(N)`.
+pub fn check_shape_expected<S: * -> * + Container + Fft, K: NttField, const N: usize>(_ want: own [u64; N]) -> bool {
+    let xs: [K; N] = ramp<K, N>()
+    let w = K::primitive_root(N)
+    let got: [K; N] = to_array<S::Out, K, N>(S::fft<K>(from_array<S, K, N>(xs), w))
+    same(got, dft(xs, w)) && same(got, from_u64s<K, N>(want))
+}

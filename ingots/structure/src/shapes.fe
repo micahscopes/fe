@@ -1,0 +1,26 @@
+//! Shapes: containers computed from the building blocks by recursion on a size.
+//!
+//! - `RPow<H, N>`: `H` composed `N` times, outermost factor first.
+//!   `RPow<H, 0> = Par1`, `RPow<H, N> = Comp<H, RPow<H, N - 1>>`.
+//!   Index set `Ix(H)^N`.
+//! - `LPow<H, N>`: the same with the innermost factor first.
+//!   `LPow<H, N> = Comp<LPow<H, N - 1>, H>`.
+//! - `Bush<N>`: `Bush<0> = Pair`, `Bush<N> = Comp<Bush<N - 1>, Bush<N - 1>>`.
+//!   Sizes 2, 4, 16, 256 (no size 8).
+//!
+//! Over `Pair`, `RPow` and `LPow` give sizes 1, 2, 4, 8, 16, ... (Elliott,
+//! "Generic Functional Parallel Algorithms: Scan and FFT", sections 2.3.2 and
+//! 2.4). No instances are written for the shapes: each one gets every
+//! instance from its unfolding into `Par1`, `Pair` and `Comp`.
+
+use ingot::blocks::{Par1, Pair, Comp}
+
+pub recursive type fn RPow<H: * -> *, const N: usize>() -> (* -> *) {
+    match N { 0 => Par1, _ => Comp<H, RPow<H, {N - 1}>> }
+}
+pub recursive type fn LPow<H: * -> *, const N: usize>() -> (* -> *) {
+    match N { 0 => Par1, _ => Comp<LPow<H, {N - 1}>, H> }
+}
+pub recursive type fn Bush<const N: usize>() -> (* -> *) {
+    match N { 0 => Pair, _ => Comp<Bush<{N - 1}>, Bush<{N - 1}>> }
+}
