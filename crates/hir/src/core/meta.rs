@@ -2631,6 +2631,12 @@ pub fn native_module_provider<'db>(
         return Err(NativeDeriveProviderError::ModuleWrittenPath(diagnostics));
     }
     let ty = lower_hir_ty(db, hir_ty, scope, assumptions);
+    if crate::analysis::ty::type_fn::contains_computed_application(db, ty) {
+        return Err(NativeDeriveProviderError::ProviderType {
+            message: "the provider of a module request must be written as a concrete type or an alias of one; a type computed by a type function cannot select a provider",
+            span: path_span.into(),
+        });
+    }
     let mut evidence = crate::analysis::semantic::EvidenceBuilder::default();
     evidence.union(db, written_module_provider_evidence(db, request));
     evidence.union(
