@@ -910,3 +910,166 @@ const fn twin(_ x: <R as Shape>::S) -> (u8, bool, u16) { x }
     let mut db = new_db();
     accepted(&mut db, "inline_type_quotations", source);
 }
+
+const KIND_PRELUDE: &str = r#"use core::derive::Derive
+use core::meta::{Code, Item, Ty, TyList, Type, append, empty, field, field_count, field_type, type_of}
+
+struct Hk<F, U> where F: * -> * { val: F<U> }
+struct Pair2<A, B> { first: A, second: B }
+struct Q<A, F> where F: * -> * { a: A, f: F<u8> }
+trait Shape { type S }
+
+const fn one(_ t: Type) -> Code<TyList> {
+    quote type { ${t} }
+}
+
+const fn tys(_ ty: Type) -> Code<TyList> {
+    var list: Code<TyList> = empty<TyList>()
+    var i: usize = 0
+    while i < field_count(ty) {
+        list = append(list, one(field_type(field(ty, i))))
+        i += 1
+    }
+    list
+}
+
+const fn first(_ ty: Type) -> Type {
+    field_type(field(ty, 0))
+}
+
+const fn at_star(_ t: Type) -> Code<Ty> {
+    quote type { Pair2<${t}, u8> }
+}
+const fn at_constructor(_ t: Type) -> Code<Ty> {
+    quote type { Hk<${t}, u8> }
+}
+const fn behind_list(_ ts: Code<TyList>, _ t: Type) -> Code<Ty> {
+    quote type { Q<${..ts}, ${t}> }
+}
+const fn constructor_list(_ ts: Code<TyList>) -> Code<Ty> {
+    quote type { Hk<${..ts}> }
+}
+
+struct AtStar {}
+struct AtConstructor {}
+struct Behind {}
+struct Listed {}
+impl Derive<trait Shape> for AtStar {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let t = at_star(first(ty))
+        quote { type S = ${t} }
+    }
+}
+impl Derive<trait Shape> for AtConstructor {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let t = at_constructor(first(ty))
+        quote { type S = ${t} }
+    }
+}
+impl Derive<trait Shape> for Behind {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let t = behind_list(tys(ty), type_of<u8>())
+        quote { type S = ${t} }
+    }
+}
+impl Derive<trait Shape> for Listed {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let t = constructor_list(tys(ty))
+        quote { type S = ${t} }
+    }
+}
+"#;
+
+#[test]
+fn a_splice_is_held_to_the_kind_its_position_needs_and_not_to_one_fixed_kind() {
+    // The helper `at_constructor` is accepted where it is written, used or not, and
+    // `at_star` with the same kind of value is accepted and equals its twin.
+    let source = format!(
+        r#"{KIND_PRELUDE}
+struct R {{ a: u8 }}
+impl Shape for R with (AtStar)
+const fn twin(_ x: own <R as Shape>::S) -> Pair2<u8, u8> {{ x }}
+"#
+    );
+    let mut db = new_db();
+    accepted(&mut db, "position_star", &source);
+
+    // Used at a constructor position with a value of kind `*`, it is refused once,
+    // at the splice, with the kinds the handwritten twin `Hk<u8, u8>` names.
+    let source = format!(
+        r#"{KIND_PRELUDE}
+struct R {{ a: u8 }}
+impl Shape for R with (AtConstructor)
+"#
+    );
+    let mut db = new_db();
+    let report = refused(&mut db, "position_constructor", &source);
+    assert_eq!(report.matches("error[19-0000]").count(), 1, "{report}");
+    assert!(
+        report.contains("expected `(* -> *)` kind, but `${t}` has `*` kind"),
+        "{report}"
+    );
+    let handwritten = r#"struct Hk<F, U> where F: * -> * { val: F<U> }
+trait Shape { type S }
+struct R { a: u8 }
+impl Shape for R { type S = Hk<u8, u8> }
+"#;
+    let mut db = new_db();
+    let twin = refused(&mut db, "position_constructor_twin", handwritten);
+    assert_eq!(error_codes(&twin), ["3-0001"], "{twin}");
+    assert!(
+        twin.contains("expected `(* -> *)` kind, but `u8` has `*` kind"),
+        "{twin}"
+    );
+}
+
+#[test]
+fn the_position_after_a_list_splice_is_resolved_when_the_list_is_known() {
+    // `Q<${..ts}, ${t}>`: `${t}` stands at place 0 of `Q`, which takes a `*`, when
+    // the list is empty, and at place 1, which takes a constructor, when it has one
+    // type. The same splice is accepted for one list and refused for the other.
+    let one = format!(
+        r#"{KIND_PRELUDE}
+struct R {{ a: u8 }}
+impl Shape for R with (Behind)
+"#
+    );
+    let mut db = new_db();
+    let report = refused(&mut db, "after_list_one", &one);
+    assert_eq!(report.matches("error[19-0000]").count(), 1, "{report}");
+    assert!(
+        report.contains("expected `(* -> *)` kind, but `${t}` has `*` kind"),
+        "{report}"
+    );
+
+    let none = format!(
+        r#"{KIND_PRELUDE}
+struct R {{}}
+impl Shape for R with (Behind)
+"#
+    );
+    let mut db = new_db();
+    let report = refused(&mut db, "after_list_none", &none);
+    assert!(
+        !report.contains("19-0000"),
+        "the splice fits place 0, and the arity is judged where it is spliced: {report}"
+    );
+}
+
+#[test]
+fn a_list_splice_is_held_to_the_kind_of_each_place_it_covers() {
+    // `Hk<${..ts}>` with two types: the first stands where a constructor is taken.
+    let source = format!(
+        r#"{KIND_PRELUDE}
+struct R {{ a: u8, b: bool }}
+impl Shape for R with (Listed)
+"#
+    );
+    let mut db = new_db();
+    let report = refused(&mut db, "list_places", &source);
+    assert_eq!(report.matches("error[19-0000]").count(), 1, "{report}");
+    assert!(
+        report.contains("expected `(* -> *)` kind, but element 1 of `${..ts}` has `*` kind"),
+        "{report}"
+    );
+}
