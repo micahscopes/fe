@@ -1298,7 +1298,7 @@ pub fn walk_expr<'db, V>(
             );
         }
 
-        Expr::ItemQuote(holes) => {
+        Expr::ItemQuote(holes, _) => {
             for hole in holes {
                 visit_node_in_body!(visitor, ctxt, hole, expr);
             }

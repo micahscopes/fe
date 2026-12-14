@@ -1459,7 +1459,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         }
 
         match expr_data {
-            Expr::ItemQuote(holes) => {
+            Expr::ItemQuote(holes, _) => {
                 let holes = holes
                     .iter()
                     .map(|&hole| self.lower_expr_operand(hole))

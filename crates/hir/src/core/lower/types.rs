@@ -10,6 +10,14 @@ use crate::core::hir_def::{
 
 impl<'db> TypeId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Type) -> Self {
+        if ctxt.writer_side_types
+            && (matches!(ast.kind(), ast::TypeKind::QuoteHole(_)) || starts_with_self(&ast))
+        {
+            return TypeId::new(
+                ctxt.db(),
+                TypeKind::Tuple(TupleTypeId::new(ctxt.db(), Vec::new())),
+            );
+        }
         let kind = match ast.kind() {
             ast::TypeKind::QuoteHole(hole) => match ctxt.current_hole(hole.syntax().text_range()) {
                 Some(common::generation::FrozenHoleValue::Type(frozen)) => {
@@ -21,10 +29,23 @@ impl<'db> TypeId<'db> {
                         IdentId::new(ctxt.db(), ident.spelling),
                     )))
                 }
+                Some(common::generation::FrozenHoleValue::Code(
+                    code @ common::generation::FrozenCode::Template {
+                        kind: common::generation::FrozenCodeKind::Ty,
+                        ..
+                    },
+                )) if !hole.is_spread() => {
+                    let mut types = Vec::new();
+                    Self::lower_ty_list_code(ctxt, &code, hole.syntax().text_range(), &mut types);
+                    match types.pop() {
+                        Some(ty) => return ty,
+                        None => TypeKind::Path(Partial::Absent),
+                    }
+                }
                 _ => {
                     ctxt.record_generation_error(
                         hole.syntax().text_range(),
-                        "type quotation hole requires a core::meta::Type splice",
+                        "type quotation hole requires a core::meta::Type splice or a Code<Ty> splice",
                     );
                     TypeKind::Path(Partial::Absent)
                 }
@@ -83,14 +104,99 @@ impl<'db> TypeId<'db> {
     ) -> Partial<Self> {
         ast.map(|ast| Self::lower_ast(ctxt, ast)).into()
     }
+
+    /// Lowers one element of a type list into `out`: a type, or a list splice
+    /// `${..ts}`, which stands for each type of a `Code<TyList>`.
+    pub(super) fn lower_list_elem_into(
+        ctxt: &mut FileLowerCtxt<'db>,
+        elem: ast::Type,
+        out: &mut Vec<Self>,
+    ) {
+        if let ast::TypeKind::QuoteHole(hole) = elem.kind()
+            && hole.is_spread()
+        {
+            if ctxt.writer_side_types {
+                // Where the quotation is written a list has no elements yet.
+                return;
+            }
+            match ctxt.current_hole(hole.syntax().text_range()) {
+                Some(common::generation::FrozenHoleValue::Code(code)) => {
+                    Self::lower_ty_list_code(ctxt, &code, hole.syntax().text_range(), out);
+                }
+                _ => ctxt.record_generation_error(
+                    hole.syntax().text_range(),
+                    "type list splice requires a Code<TyList> splice",
+                ),
+            }
+        } else {
+            out.push(Self::lower_ast(ctxt, elem));
+        }
+    }
+
+    /// Lowers the types of a type fragment or a type list, resolving their names
+    /// where the fragment was written.
+    fn lower_ty_list_code(
+        ctxt: &mut FileLowerCtxt<'db>,
+        code: &common::generation::FrozenCode,
+        origin_range: parser::TextRange,
+        out: &mut Vec<Self>,
+    ) {
+        use common::generation::{FrozenCode, FrozenCodeKind};
+        match code {
+            FrozenCode::Empty { .. } => {}
+            FrozenCode::Concat {
+                kind: FrozenCodeKind::TyList,
+                parts,
+            } => {
+                for part in parts {
+                    Self::lower_ty_list_code(ctxt, part, origin_range, out);
+                }
+            }
+            FrozenCode::Template {
+                kind: FrozenCodeKind::Ty | FrozenCodeKind::TyList,
+                quote_file,
+                quote_range,
+                producer_module,
+                producer_block,
+                holes,
+                ..
+            } => {
+                let (quote, frame) = ctxt.resolve_quote_template(
+                    quote_file,
+                    *quote_range,
+                    *producer_module,
+                    *producer_block,
+                    true,
+                    holes.clone(),
+                );
+                ctxt.quote_frames.push(frame);
+                if let Some(list) = quote.type_list() {
+                    for elem in list {
+                        Self::lower_list_elem_into(ctxt, elem, out);
+                    }
+                } else {
+                    ctxt.record_generation_error(
+                        *quote_range,
+                        "type quotation requires `quote type { .. }`",
+                    );
+                }
+                ctxt.quote_frames.pop();
+            }
+            _ => ctxt.record_generation_error(
+                origin_range,
+                "type list splice requires a Code<TyList> splice",
+            ),
+        }
+    }
 }
 
 impl<'db> TupleTypeId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TupleType) -> Self {
-        let mut elem_tys = Vec::new();
+        let mut elems = Vec::new();
         for elem in ast {
-            elem_tys.push(Some(TypeId::lower_ast(ctxt, elem)).into());
+            TypeId::lower_list_elem_into(ctxt, elem, &mut elems);
         }
+        let elem_tys: Vec<Partial<TypeId<'db>>> = elems.into_iter().map(Partial::Present).collect();
         TupleTypeId::new(ctxt.db(), elem_tys)
     }
 }
@@ -546,4 +652,14 @@ impl<'db> Body<'db> {
             }
         }
     }
+}
+
+/// Whether `ast` is a path that starts with `Self`, which names the destination.
+pub(crate) fn starts_with_self(ast: &ast::Type) -> bool {
+    let ast::TypeKind::Path(path) = ast.kind() else {
+        return false;
+    };
+    path.path()
+        .and_then(|path| path.segments().next())
+        .is_some_and(|segment| matches!(segment.kind(), Some(ast::PathSegmentKind::SelfTy(_))))
 }

@@ -1,0 +1,295 @@
+//! Type quotation, the marked list splice and `append`: which splices a
+//! quotation admits, checked where the quotation is written.
+
+use fe_hir::{
+    analysis::{diagnostics::DiagnosticVoucher, ty::ty_check::check_func_body},
+    hir_def::Func,
+    test_db::{HirAnalysisTestDb, find_func, format_diagnostics},
+};
+
+const TYPE_HOLE: &str =
+    "type quotation hole requires a `core::meta::Type` splice or a `Code<Ty>` splice";
+const TYPE_LIST: &str = "type list splice requires a `Code<TyList>` splice";
+const EXPR_LIST: &str = "expression list splice requires a `Code<Init>` splice";
+const EXPR_HOLE: &str =
+    "expression quotation hole requires `Code<Expr>` or a Boolean or integer splice";
+const ARM_HOLE: &str = "match-arm quotation hole requires `Code<Arm>` splice";
+
+fn format_body_diags<'db>(db: &'db HirAnalysisTestDb, func: Func<'db>) -> String {
+    let vouchers: Vec<Box<dyn DiagnosticVoucher + 'db>> = check_func_body(db, func)
+        .0
+        .iter()
+        .cloned()
+        .map(|diag| Box::new(diag) as Box<dyn DiagnosticVoucher + 'db>)
+        .collect();
+    format_diagnostics(db, &vouchers)
+}
+
+fn diags_of(source: &str, names: &[&str]) -> Vec<(String, String)> {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone("type_quote.fe".into(), source);
+    let (module, _) = db.top_mod(file);
+    names
+        .iter()
+        .map(|name| {
+            (
+                name.to_string(),
+                format_body_diags(&db, find_func(&db, module, name)),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_type_fragment_and_a_list_are_checked_and_admitted() {
+    let source = r#"
+use core::meta::{Code, Expr, Init, Item, Ty, TyList, Type, append, empty}
+
+const fn fragment(_ h: Type) -> Code<Ty> { quote type { (u8, ${h}) } }
+const fn singleton(_ h: Type) -> Code<TyList> { quote type { ${h} } }
+const fn pair(_ a: Type, _ b: Type) -> Code<TyList> { quote type { ${a}, ${b} } }
+const fn nothing() -> Code<TyList> { quote type { } }
+const fn listed(_ xs: Code<TyList>) -> Code<TyList> { quote type { u8, ${..xs}, bool } }
+const fn joined(_ a: Code<TyList>, _ b: Code<TyList>) -> Code<TyList> { append(a, b) }
+const fn nested_spread(_ xs: Code<TyList>) -> Code<Ty> { quote type { (u8, ${..xs}) } }
+const fn nested(_ t: Code<Ty>) -> Code<Item> { quote { type S = (u8, ${t}) } }
+const fn tuple_of(_ xs: Code<TyList>) -> Code<Item> { quote { type S = (${..xs}) } }
+const fn args_of(_ xs: Code<TyList>) -> Code<Item> { quote { type S = Option<${..xs}> } }
+const fn values(_ xs: Code<Init>) -> Code<Item> { quote { const fn f() -> u8 { (${..xs}).0 } } }
+const fn calls(_ xs: Code<Init>) -> Code<Item> { quote { const fn f() -> u8 { g(${..xs}) } } }
+const fn arm_lists(_ a: Code<core::meta::Arm>, _ b: Code<core::meta::Arm>) -> Code<core::meta::Arm> {
+    append(a, b)
+}
+const fn item_lists(_ a: Code<Item>, _ b: Code<Item>) -> Code<Item> { append(a, b) }
+const fn init_lists(_ a: Code<Init>, _ b: Code<Init>) -> Code<Init> { append(a, b) }
+const fn empties() -> Code<Item> { append(empty<Item>(), empty<Item>()) }
+"#;
+    let names = [
+        "fragment",
+        "singleton",
+        "pair",
+        "nothing",
+        "listed",
+        "joined",
+        "nested",
+        "nested_spread",
+        "tuple_of",
+        "args_of",
+        "values",
+        "calls",
+        "arm_lists",
+        "item_lists",
+        "init_lists",
+        "empties",
+    ];
+    for (name, diags) in diags_of(source, &names) {
+        assert!(diags.is_empty(), "{name}: {diags}");
+    }
+}
+
+#[test]
+fn a_wrong_category_in_a_type_position_is_refused_once_at_the_operand() {
+    let source = r#"
+use core::meta::{Code, Expr, Field, Init, Item, Pat, Ty, TyList, Type, Variant, Arm, Where}
+
+const fn expr_in_type(_ x: Code<Expr>) -> Code<Item> { quote { type S = ${x} } }
+const fn list_in_type(_ x: Code<TyList>) -> Code<Item> { quote { type S = ${x} } }
+const fn init_in_type(_ x: Code<Init>) -> Code<Item> { quote { type S = ${x} } }
+const fn item_in_type(_ x: Code<Item>) -> Code<Item> { quote { type S = ${x} } }
+const fn arm_in_type(_ x: Code<Arm>) -> Code<Item> { quote { type S = ${x} } }
+const fn field_in_type(_ x: Field) -> Code<Item> { quote { type S = ${x} } }
+const fn variant_in_type(_ x: Variant) -> Code<Item> { quote { type S = ${x} } }
+const fn scalar_in_type(_ n: u256) -> Code<Item> { quote { type S = String<${n}> } }
+const fn handle_in_type(_ x: Type) -> Code<Item> { quote { type S = ${x} } }
+const fn ty_in_type(_ x: Code<Ty>) -> Code<Item> { quote { type S = ${x} } }
+"#;
+    let diags = diags_of(
+        source,
+        &[
+            "expr_in_type",
+            "list_in_type",
+            "init_in_type",
+            "item_in_type",
+            "arm_in_type",
+            "field_in_type",
+            "variant_in_type",
+            "scalar_in_type",
+            "handle_in_type",
+            "ty_in_type",
+        ],
+    );
+    for (name, text) in &diags {
+        if name == "handle_in_type" || name == "ty_in_type" {
+            assert!(text.is_empty(), "{name}: {text}");
+        } else {
+            assert_eq!(text.matches(TYPE_HOLE).count(), 1, "{name}: {text}");
+            assert_eq!(text.matches("error[8-0165]").count(), 1, "{name}: {text}");
+        }
+    }
+}
+
+#[test]
+fn a_type_fragment_is_refused_in_every_other_hole() {
+    let source = r#"
+use core::meta::{Code, Item, Ty, TyList}
+
+const fn in_expression(_ t: Code<Ty>) -> Code<Item> { quote { fn f() -> u8 { ${t} } } }
+const fn in_arm_list(_ t: Code<Ty>) -> Code<Item> { quote { fn f(x: u8) -> u8 { match x { ${t} } } } }
+const fn in_where(_ t: Code<Ty>) -> Code<Item> { quote { fn f() where ${t} {} } }
+const fn in_items(_ t: Code<Ty>) -> Code<Item> { quote { fn f() {}
+ ${t} } }
+const fn list_in_expression(_ t: Code<TyList>) -> Code<Item> { quote { fn f() -> u8 { ${t} } } }
+"#;
+    let diags = diags_of(
+        source,
+        &[
+            "in_expression",
+            "in_arm_list",
+            "in_where",
+            "in_items",
+            "list_in_expression",
+        ],
+    );
+    let expectations = [
+        ("in_expression", EXPR_HOLE),
+        ("in_arm_list", ARM_HOLE),
+        (
+            "in_where",
+            "where-clause quotation hole requires `Code<Where>` splice",
+        ),
+        (
+            "in_items",
+            "item quotation hole requires `Code<Item>` splice",
+        ),
+        ("list_in_expression", EXPR_HOLE),
+    ];
+    for ((name, text), (expected_name, expected)) in diags.iter().zip(expectations) {
+        assert_eq!(name, expected_name);
+        assert_eq!(text.matches(expected).count(), 1, "{name}: {text}");
+    }
+}
+
+#[test]
+fn a_list_splice_needs_the_list_of_its_position() {
+    let source = r#"
+use core::meta::{Arm, Code, Expr, Field, Init, Item, Ty, TyList, Type, Where}
+
+const fn arms_in_tuple_type(_ x: Code<Arm>) -> Code<Item> { quote { type S = (${..x}) } }
+const fn ty_in_tuple_type(_ x: Code<Ty>) -> Code<Item> { quote { type S = (${..x}) } }
+const fn init_in_tuple_type(_ x: Code<Init>) -> Code<Item> { quote { type S = (${..x}) } }
+const fn handle_in_tuple_type(_ x: Type) -> Code<Item> { quote { type S = (${..x}) } }
+const fn ok_list_in_generic_args(_ x: Code<TyList>) -> Code<Item> { quote { type S = Option<${..x}> } }
+const fn arms_in_generic_args(_ x: Code<Arm>) -> Code<Item> { quote { type S = Option<${..x}> } }
+const fn list_in_tuple_expr(_ x: Code<TyList>) -> Code<Item> { quote { const fn f() { (${..x}) } } }
+const fn expr_in_tuple_expr(_ x: Code<Expr>) -> Code<Item> { quote { const fn f() { (${..x}) } } }
+const fn scalar_in_call(_ n: u256) -> Code<Item> { quote { const fn f() { g(${..n}) } } }
+const fn items_in_arms(_ x: Code<Item>) -> Code<Item> { quote { fn f(y: u8) -> u8 { match y { ${..x} } } } }
+const fn ok_type_list(_ x: Code<TyList>) -> Code<Item> { quote { type S = (${..x}) } }
+const fn ok_init_list(_ x: Code<Init>) -> Code<Item> { quote { const fn f() { (${..x}) } } }
+const fn ok_arms(_ x: Code<Arm>) -> Code<Item> { quote { fn f(y: u8) -> u8 { match y { ${..x} } } } }
+const fn ok_items(_ x: Code<Item>) -> Code<Item> { quote { fn f() {}
+ ${..x} } }
+const fn ok_where(_ x: Code<Where>) -> Code<Item> { quote { fn f<T>() where ${..x} {} } }
+"#;
+    let names = [
+        "arms_in_tuple_type",
+        "ty_in_tuple_type",
+        "init_in_tuple_type",
+        "handle_in_tuple_type",
+        "ok_list_in_generic_args",
+        "arms_in_generic_args",
+        "list_in_tuple_expr",
+        "expr_in_tuple_expr",
+        "scalar_in_call",
+        "items_in_arms",
+        "ok_type_list",
+        "ok_init_list",
+        "ok_arms",
+        "ok_items",
+        "ok_where",
+    ];
+    for (name, text) in diags_of(source, &names) {
+        if name.starts_with("ok_") {
+            assert!(text.is_empty(), "{name}: {text}");
+        } else if name.contains("tuple_type") || name.contains("generic_args") {
+            assert_eq!(text.matches(TYPE_LIST).count(), 1, "{name}: {text}");
+        } else if name.contains("tuple_expr") || name.contains("in_call") {
+            assert_eq!(text.matches(EXPR_LIST).count(), 1, "{name}: {text}");
+        } else {
+            assert_eq!(text.matches(ARM_HOLE).count(), 1, "{name}: {text}");
+        }
+    }
+}
+
+#[test]
+fn append_needs_one_list_kind_for_both_operands() {
+    let source = r#"
+use core::meta::{Arm, Code, Expr, Item, Ty, TyList, append}
+
+const fn mixed(_ a: Code<Item>, _ b: Code<Arm>) -> Code<Item> { append(a, b) }
+const fn not_a_list(_ a: Code<Expr>, _ b: Code<Expr>) -> Code<Expr> { append(a, b) }
+const fn not_a_list_type(_ a: Code<Ty>, _ b: Code<Ty>) -> Code<Ty> { append(a, b) }
+const fn lists(_ a: Code<TyList>, _ b: Code<TyList>) -> Code<TyList> { append(a, b) }
+"#;
+    let diags = diags_of(source, &["mixed", "not_a_list", "not_a_list_type", "lists"]);
+    assert!(diags[0].1.contains("type mismatch"), "{}", diags[0].1);
+    assert!(
+        !diags[1].1.is_empty(),
+        "append is for lists: {}",
+        diags[1].1
+    );
+    assert!(
+        !diags[2].1.is_empty(),
+        "append is for lists: {}",
+        diags[2].1
+    );
+    assert!(diags[3].1.is_empty(), "{}", diags[3].1);
+}
+
+#[test]
+fn a_type_fragment_is_judged_once_where_it_is_written_even_when_unused() {
+    let source = r#"
+use core::meta::{Code, Ty, TyList}
+
+const fn unused_constructor() { let _: Code<Ty> = quote type { Option } }
+const fn constructor_fragment() -> Code<Ty> { quote type { Option } }
+const fn constructor_in_list() -> Code<TyList> { quote type { u8, Option, bool } }
+const fn unknown_name() -> Code<Ty> { quote type { NoSuchType } }
+const fn applied() -> Code<Ty> { quote type { Option<u8> } }
+const fn plain() -> Code<Ty> { quote type { (u8, bool) } }
+const fn the_destination() -> Code<Ty> { quote type { Self } }
+const fn destination_member() -> Code<Ty> { quote type { Self::Elem } }
+const fn destination_in_list() -> Code<TyList> { quote type { u8, Self::Elem } }
+const fn unused_plain() { let _: Code<Ty> = quote type { u8 } }
+"#;
+    let diags = diags_of(
+        source,
+        &[
+            "unused_constructor",
+            "constructor_fragment",
+            "constructor_in_list",
+            "unknown_name",
+            "applied",
+            "plain",
+            "the_destination",
+            "destination_member",
+            "destination_in_list",
+            "unused_plain",
+        ],
+    );
+    for (name, text) in &diags {
+        match name.as_str() {
+            "unused_constructor" | "constructor_fragment" | "constructor_in_list" => {
+                assert_eq!(
+                    text.matches("error[").count(),
+                    1,
+                    "a constructor fragment is refused once at the quotation, `{name}`: {text}"
+                );
+            }
+            "unknown_name" => {
+                assert_eq!(text.matches("error[2-0002]").count(), 1, "{name}: {text}");
+            }
+            _ => assert!(text.is_empty(), "{name}: {text}"),
+        }
+    }
+}

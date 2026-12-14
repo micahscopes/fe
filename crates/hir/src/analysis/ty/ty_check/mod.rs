@@ -2282,7 +2282,7 @@ pub fn func_is_compile_time_only<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db
     if body
         .exprs(db)
         .values()
-        .any(|expr| matches!(expr, Partial::Present(Expr::ItemQuote(_))))
+        .any(|expr| matches!(expr, Partial::Present(Expr::ItemQuote(..))))
     {
         return true;
     }
@@ -8019,7 +8019,7 @@ impl<'db> TypedBody<'db> {
             Expr::Closure { .. } => {
                 *saw_non_param = true;
             }
-            Expr::ItemQuote(_) | Expr::Lit(_) | Expr::Path(_) | Expr::UnsupportedMacroCall => {}
+            Expr::ItemQuote(..) | Expr::Lit(_) | Expr::Path(_) | Expr::UnsupportedMacroCall => {}
         }
     }
 

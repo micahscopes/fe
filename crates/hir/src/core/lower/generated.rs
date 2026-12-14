@@ -87,6 +87,7 @@ fn lower_member_code<'db>(
             producer_module,
             producer_block,
             holes,
+            ..
         } => {
             let (quote, mut frame) = ctxt.resolve_quote_template(
                 quote_file,
@@ -135,6 +136,14 @@ fn lower_member_code<'db>(
             }
             ctxt.pop_quote_frame();
         }
+        FrozenCode::Concat {
+            kind: FrozenCodeKind::Item,
+            parts,
+        } => {
+            for part in parts {
+                lower_member_code(ctxt, part, lower);
+            }
+        }
         _ => ctxt.record_generation_error(
             ctxt.quote_frames
                 .last()
@@ -182,15 +191,7 @@ pub(super) fn lower_derive_members<'db>(
     code: &FrozenCode,
     lower: &mut dyn FnMut(&mut FileLowerCtxt<'db>, QuotedMember),
 ) {
-    if !matches!(
-        code,
-        FrozenCode::Template {
-            kind: FrozenCodeKind::Item,
-            ..
-        } | FrozenCode::Empty {
-            kind: FrozenCodeKind::Item
-        }
-    ) {
+    if code.kind() != FrozenCodeKind::Item {
         ctxt.record_generation_error(
             parser::TextRange::empty(0.into()),
             "a derived implementation requires Code<Item> members",

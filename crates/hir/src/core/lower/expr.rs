@@ -20,7 +20,8 @@ impl<'db> Expr<'db> {
                     .into_iter()
                     .map(|hole| Self::push_to_body_opt(ctxt, hole.value()))
                     .collect();
-                Self::ItemQuote(holes)
+                let types = Self::lower_quote_types(ctxt, &quote);
+                Self::ItemQuote(holes, types)
             }
             ast::ExprKind::QuoteHole(hole) => {
                 use common::generation::{FrozenHoleValue, FrozenScalar};
@@ -161,14 +162,7 @@ impl<'db> Expr<'db> {
             ast::ExprKind::Try(try_) => Self::Try(Self::push_to_body_opt(ctxt, try_.expr())),
 
             ast::ExprKind::Call(call) => {
-                let args = call
-                    .args()
-                    .map(|args| {
-                        args.into_iter()
-                            .map(|arg| CallArg::lower_ast(ctxt, arg))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let args = CallArg::lower_args(ctxt, call.args());
                 let callee = Self::push_to_body_opt(ctxt, call.callee());
                 Self::Call(callee, args)
             }
@@ -198,14 +192,7 @@ impl<'db> Expr<'db> {
                     IdentId::lower_token_partial(ctxt.f_ctxt, method_call.method_name());
                 let generic_args =
                     GenericArgListId::lower_ast_opt(ctxt.f_ctxt, method_call.generic_args());
-                let args = method_call
-                    .args()
-                    .map(|args| {
-                        args.into_iter()
-                            .map(|arg| CallArg::lower_ast(ctxt, arg))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let args = CallArg::lower_args(ctxt, method_call.args());
                 Self::MethodCall(receiver, method_name, generic_args, args)
             }
 
@@ -269,11 +256,13 @@ impl<'db> Expr<'db> {
             }
 
             ast::ExprKind::Tuple(tup) => {
-                let elems = tup
-                    .elems()
-                    .map(|elem| Self::push_to_body_opt(ctxt, elem))
-                    .collect();
-
+                let mut elems = Vec::new();
+                for elem in tup.elems() {
+                    match elem {
+                        Some(elem) => Self::lower_list_elem_into(ctxt, elem, &mut elems),
+                        None => elems.push(Self::push_to_body_opt(ctxt, None)),
+                    }
+                }
                 Self::Tuple(elems)
             }
 
@@ -392,6 +381,9 @@ impl<'db> Expr<'db> {
                     code,
                     common::generation::FrozenCode::Empty {
                         kind: common::generation::FrozenCodeKind::Item
+                    } | common::generation::FrozenCode::Concat {
+                        kind: common::generation::FrozenCodeKind::Item,
+                        ..
                     } | common::generation::FrozenCode::Template {
                         kind: common::generation::FrozenCodeKind::Item,
                         ..
@@ -419,6 +411,16 @@ impl<'db> Expr<'db> {
         code: &common::generation::FrozenCode,
     ) {
         use common::generation::{FrozenCode, FrozenCodeKind, FrozenHoleValue};
+        if let FrozenCode::Concat {
+            kind: FrozenCodeKind::Item,
+            parts,
+        } = code
+        {
+            for part in parts {
+                Self::lower_block_item_code(ctxt, part);
+            }
+            return;
+        }
         let FrozenCode::Template {
             kind: FrozenCodeKind::Item,
             quote_file,
@@ -426,6 +428,7 @@ impl<'db> Expr<'db> {
             producer_module,
             producer_block,
             holes,
+            ..
         } = code
         else {
             return;
@@ -504,6 +507,56 @@ impl<'db> Expr<'db> {
         );
         ctxt.f_ctxt.leave_block_scope(block);
         block
+    }
+
+    /// Lowers the types written by `quote type { .. }` where the quotation is
+    /// written, one entry per element; a list splice has none.
+    fn lower_quote_types(
+        ctxt: &mut BodyCtxt<'_, 'db>,
+        quote: &ast::QuoteExpr,
+    ) -> Vec<Option<TypeId<'db>>> {
+        let Some(list) = quote.type_list() else {
+            return Vec::new();
+        };
+        let saved = std::mem::replace(&mut ctxt.f_ctxt.writer_side_types, true);
+        let types = list
+            .into_iter()
+            .map(|ty| match ty.kind() {
+                ast::TypeKind::QuoteHole(hole) if hole.is_spread() => None,
+                _ => Some(TypeId::lower_ast(ctxt.f_ctxt, ty)),
+            })
+            .collect();
+        ctxt.f_ctxt.writer_side_types = saved;
+        types
+    }
+
+    /// Lowers one element of an expression list: an expression, or a list
+    /// splice `${..xs}`, which stands for each initializer of a `Code<Init>`.
+    fn lower_list_elem_into(ctxt: &mut BodyCtxt<'_, 'db>, elem: ast::Expr, out: &mut Vec<ExprId>) {
+        use common::generation::{FrozenCode, FrozenHoleValue};
+        let ast::ExprKind::QuoteHole(hole) = elem.kind() else {
+            out.push(Self::lower_ast(ctxt, elem));
+            return;
+        };
+        if !hole.is_spread() {
+            out.push(Self::lower_ast(ctxt, elem));
+            return;
+        }
+        match ctxt.f_ctxt.current_hole(hole.syntax().text_range()) {
+            Some(FrozenHoleValue::Code(FrozenCode::Empty { .. })) => {}
+            Some(FrozenHoleValue::Code(FrozenCode::InitList(items))) => {
+                for item in &items {
+                    out.push(Self::lower_code(ctxt, item, &elem));
+                }
+            }
+            _ => {
+                ctxt.f_ctxt.record_generation_error(
+                    hole.syntax().text_range(),
+                    "expression list splice requires a `Code<Init>` splice",
+                );
+                out.push(ctxt.push_invalid_expr(HirOrigin::raw(&elem)));
+            }
+        }
     }
 
     fn lower_code(
@@ -699,6 +752,7 @@ impl<'db> Expr<'db> {
                 producer_module,
                 producer_block,
                 holes,
+                ..
             } => {
                 let (quote, mut frame) = ctxt.f_ctxt.resolve_quote_template(
                     quote_file,
@@ -1108,6 +1162,14 @@ impl MatchArm {
         use common::generation::{FrozenCode, FrozenCodeKind, FrozenHoleValue};
         match code {
             FrozenCode::Empty { .. } => {}
+            FrozenCode::Concat {
+                kind: FrozenCodeKind::Arm,
+                parts,
+            } => {
+                for part in parts {
+                    Self::lower_code_into(ctxt, part, origin_range, out);
+                }
+            }
             FrozenCode::Template {
                 kind: FrozenCodeKind::Arm,
                 quote_file,
@@ -1115,6 +1177,7 @@ impl MatchArm {
                 producer_module,
                 producer_block,
                 holes,
+                ..
             } => {
                 let (quote, mut frame) = ctxt.f_ctxt.resolve_quote_template(
                     quote_file,
@@ -1163,6 +1226,23 @@ impl MatchArm {
 }
 
 impl<'db> CallArg<'db> {
+    /// Lowers an argument list; a list splice `${..xs}` stands for each of its
+    /// expressions, unlabeled.
+    fn lower_args(ctxt: &mut BodyCtxt<'_, 'db>, args: Option<ast::CallArgList>) -> Vec<Self> {
+        let mut out = Vec::new();
+        for arg in args.into_iter().flatten() {
+            match arg.expr() {
+                Some(elem) if arg.label().is_none() => {
+                    let mut exprs = Vec::new();
+                    Expr::lower_list_elem_into(ctxt, elem, &mut exprs);
+                    out.extend(exprs.into_iter().map(|expr| Self { label: None, expr }));
+                }
+                _ => out.push(Self::lower_ast(ctxt, arg)),
+            }
+        }
+        out
+    }
+
     fn lower_ast(ctxt: &mut BodyCtxt<'_, 'db>, ast: ast::CallArg) -> Self {
         let label = ctxt
             .f_ctxt

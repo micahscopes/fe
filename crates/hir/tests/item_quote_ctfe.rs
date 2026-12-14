@@ -156,13 +156,17 @@ fn runtime_calls_local_quote() -> u256 {
 
     let variant_diags = format_body_diags(&db, find_func(&db, module, "bad_variant_type"));
     assert!(
-        variant_diags.contains("type quotation hole requires a `core::meta::Type` splice"),
+        variant_diags.contains(
+            "type quotation hole requires a `core::meta::Type` splice or a `Code<Ty>` splice"
+        ),
         "{variant_diags}"
     );
 
     let field_diags = format_body_diags(&db, find_func(&db, module, "bad_field_type"));
     assert!(
-        field_diags.contains("type quotation hole requires a `core::meta::Type` splice"),
+        field_diags.contains(
+            "type quotation hole requires a `core::meta::Type` splice or a `Code<Ty>` splice"
+        ),
         "{field_diags}"
     );
 

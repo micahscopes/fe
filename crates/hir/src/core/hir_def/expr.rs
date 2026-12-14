@@ -9,7 +9,11 @@ use crate::{HirDb, span::expr::LazyExprSpan};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum Expr<'db> {
     /// Authored quotation template; splice holes are evaluated in the producer body.
-    ItemQuote(Vec<ExprId>),
+    /// A quotation: its splice operands, and for `quote type { .. }` the types it
+    /// writes, one per element (`None` for a list splice), lowered where the
+    /// quotation is written so that their names, visibility and kinds are
+    /// judged there.
+    ItemQuote(Vec<ExprId>, Vec<Option<TypeId<'db>>>),
     Lit(LitKind<'db>),
     Block(Vec<StmtId>, BlockKind),
     /// `|params| -> ret_ty body`. An omitted parameter type lowers to an absent

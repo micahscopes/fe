@@ -464,6 +464,12 @@ pub(super) struct FileLowerCtxt<'db> {
     /// frozen type may name.
     pub(super) derive_header: Option<parser::TextRange>,
     pub(super) module_request: Option<parser::TextRange>,
+    /// Set while the types of a `quote type { .. }` are lowered where the
+    /// quotation is written. Their splices and `Self` have no value there: each
+    /// stands for a unit type so the rest of the written type can be judged,
+    /// and carries no kind of its own (the kind is taken from the value, or
+    /// from the destination).
+    pub(super) writer_side_types: bool,
 }
 
 /// An authored record named by a frozen reference: its reference, bound by
@@ -644,6 +650,7 @@ impl<'db> FileLowerCtxt<'db> {
             quote_frames: Vec::new(),
             derive_header: None,
             module_request: None,
+            writer_side_types: false,
         }
     }
 
@@ -658,6 +665,7 @@ impl<'db> FileLowerCtxt<'db> {
             quote_frames: Vec::new(),
             derive_header: None,
             module_request: None,
+            writer_side_types: false,
         }
     }
 
