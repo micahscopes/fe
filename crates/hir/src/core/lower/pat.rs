@@ -285,6 +285,7 @@ impl<'db> Pat<'db> {
                 producer_module,
                 producer_block,
                 holes,
+                ..
             } => {
                 let (quote, frame) = ctxt.f_ctxt.resolve_quote_template(
                     quote_file,

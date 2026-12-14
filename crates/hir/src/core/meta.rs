@@ -1130,6 +1130,13 @@ impl QuoteHoleNode {
     pub(crate) fn value(&self) -> Option<ast::Expr> {
         self.node.children().find_map(ast::Expr::cast)
     }
+
+    /// Whether this is a list splice `${..xs}`.
+    pub(crate) fn is_spread(&self) -> bool {
+        self.node
+            .children_with_tokens()
+            .any(|child| child.kind() == parser::SyntaxKind::Dot2)
+    }
 }
 
 fn producer_block_range(quote: &ast::QuoteExpr) -> Option<parser::TextRange> {
@@ -1177,6 +1184,10 @@ fn is_all_code_hole_block<'db>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HoleSlot {
     Type,
+    /// A list splice `${..ts}` in a type list.
+    TySpread,
+    /// A list splice `${..xs}` in an expression list.
+    InitSpread,
     Pat,
     Arm,
     Where,
@@ -1184,7 +1195,9 @@ pub(crate) enum HoleSlot {
     Member,
     Whole(common::generation::FrozenCodeKind),
     PatExpr,
-    Expr { multi_entry_block: bool },
+    Expr {
+        multi_entry_block: bool,
+    },
 }
 
 pub(crate) fn hole_slot(
@@ -1194,6 +1207,7 @@ pub(crate) fn hole_slot(
 ) -> Result<HoleSlot, &'static str> {
     use common::generation::FrozenCodeKind;
     Ok(match syntax_hole.syntax().kind() {
+        parser::SyntaxKind::QuoteHoleType if syntax_hole.is_spread() => HoleSlot::TySpread,
         parser::SyntaxKind::QuoteHoleType => HoleSlot::Type,
         parser::SyntaxKind::QuoteHolePat => HoleSlot::Pat,
         parser::SyntaxKind::QuoteHoleArm => HoleSlot::Arm,
@@ -1206,6 +1220,7 @@ pub(crate) fn hole_slot(
             ) => HoleSlot::Items,
             _ => HoleSlot::Member,
         },
+        parser::SyntaxKind::QuoteHoleExpr if syntax_hole.is_spread() => HoleSlot::InitSpread,
         parser::SyntaxKind::QuoteHoleExpr => {
             let is_quote_body_stmt = syntax_hole
                 .syntax()
@@ -1263,7 +1278,11 @@ impl HoleSlot {
             return "a reflected field needs a projection, a record label, or `field_binding`";
         }
         match self {
-            HoleSlot::Type => "type quotation hole requires a `core::meta::Type` splice",
+            HoleSlot::Type => {
+                "type quotation hole requires a `core::meta::Type` splice or a `Code<Ty>` splice"
+            }
+            HoleSlot::TySpread => "type list splice requires a `Code<TyList>` splice",
+            HoleSlot::InitSpread => "expression list splice requires a `Code<Init>` splice",
             HoleSlot::Pat | HoleSlot::PatExpr => {
                 "pattern quotation hole requires `Code<Pat>` or scalar splice"
             }
@@ -1288,7 +1307,11 @@ impl HoleSlot {
     fn admits(self, class: HoleClass) -> bool {
         use common::generation::FrozenCodeKind;
         match self {
-            HoleSlot::Type => class == HoleClass::Type,
+            HoleSlot::Type => {
+                matches!(class, HoleClass::Type | HoleClass::Code(FrozenCodeKind::Ty))
+            }
+            HoleSlot::TySpread => class == HoleClass::Code(FrozenCodeKind::TyList),
+            HoleSlot::InitSpread => class == HoleClass::Code(FrozenCodeKind::Init),
             HoleSlot::Pat | HoleSlot::PatExpr => {
                 matches!(
                     class,
@@ -1429,6 +1452,23 @@ pub(crate) fn quote_syntax_kinds(
     if quote.arm_list().is_some() {
         return vec![FrozenCodeKind::Arm];
     }
+    if quote.is_type_quote() {
+        // One plain type is a type or a one-element list, settled by the
+        // expected type; anything else is a list.
+        let one_plain_type = quote.type_list().is_some_and(|list| {
+            let mut types = list.into_iter();
+            matches!(
+                (types.next(), types.next()),
+                (Some(first), None)
+                    if !matches!(first.kind(), ast::TypeKind::QuoteHole(hole) if hole.is_spread())
+            )
+        });
+        return if one_plain_type {
+            vec![FrozenCodeKind::Ty, FrozenCodeKind::TyList]
+        } else {
+            vec![FrozenCodeKind::TyList]
+        };
+    }
     let Some(block) = quote.body() else {
         return vec![];
     };
@@ -1473,6 +1513,94 @@ pub(crate) fn quote_holes(quote: &ast::QuoteExpr) -> Result<Vec<QuoteHoleNode>, 
     Ok(holes)
 }
 
+/// The single statement of which kinds of type fragment are admitted today.
+///
+/// Only `*` is admitted. A kind known only where the fragment is spliced (the
+/// destination's `Self` or one of its associated types) is admitted here and
+/// judged there. Widening to constructors changes this function and nothing
+/// else: fragments, lists, handles and holes all carry their kind already.
+pub fn fragment_kind_admitted(kind: &common::generation::FrozenTyKind) -> bool {
+    use common::generation::FrozenTyKind;
+    matches!(kind, FrozenTyKind::Star | FrozenTyKind::Destination)
+}
+
+/// The refusal for a kind that `fragment_kind_admitted` does not admit.
+pub(crate) const FRAGMENT_KIND_NOT_ADMITTED: &str =
+    "a type fragment of this kind is not admitted yet: only kind `*`";
+
+/// A type splice enters a quotation with its kind: a handle with the kind of
+/// the type it was issued for, a fragment or list with the kinds it carries.
+/// Each must be admitted by `fragment_kind_admitted`.
+fn hole_kinds_admitted<'db>(
+    db: &'db dyn HirAnalysisDb,
+    value: &SemConstValue<'db>,
+) -> Result<(), &'static str> {
+    let kinds = match value {
+        SemConstValue::Meta {
+            value: MetaValue::Type(handle),
+            ..
+        } => vec![freeze_kind(&handle.ty().kind(db))],
+        SemConstValue::ItemCode { code, .. } => code.elem_kinds(),
+        _ => Vec::new(),
+    };
+    if kinds.iter().all(fragment_kind_admitted) {
+        Ok(())
+    } else {
+        Err(FRAGMENT_KIND_NOT_ADMITTED)
+    }
+}
+
+/// The carried form of a compiler kind.
+pub fn freeze_kind(
+    kind: &crate::analysis::ty::ty_def::Kind<'_>,
+) -> common::generation::FrozenTyKind {
+    use crate::analysis::ty::ty_def::Kind;
+    use common::generation::FrozenTyKind;
+    match kind {
+        Kind::Star => FrozenTyKind::Star,
+        Kind::Abs(arrow) => FrozenTyKind::Arrow(
+            Box::new(freeze_kind(&arrow.0)),
+            Box::new(freeze_kind(&arrow.1)),
+        ),
+        Kind::Constraint | Kind::ConstAbs(_) | Kind::Any | Kind::Shape | Kind::Const => {
+            FrozenTyKind::Other
+        }
+    }
+}
+
+/// Whether a type written in a quotation starts with `Self`, which names the
+/// destination and so has the destination's kind.
+pub(crate) fn names_destination(ty: &ast::Type) -> bool {
+    let ast::TypeKind::Path(path) = ty.kind() else {
+        return false;
+    };
+    path.path()
+        .and_then(|path| path.segments().next())
+        .is_some_and(|segment| matches!(segment.kind(), Some(ast::PathSegmentKind::SelfTy(_))))
+}
+
+/// The kind of a type written in a quotation, lowered where it was written, as
+/// a type argument is, so that a constructor keeps its own kind.
+pub(crate) fn written_type_kind<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    ty: crate::hir_def::TypeId<'db>,
+) -> common::generation::FrozenTyKind {
+    use crate::analysis::{
+        name_resolution::TypePosition,
+        ty::{const_ty::ConstBodyLowering, trait_resolution::PredicateListId},
+    };
+    let (lowered, ..) = crate::analysis::ty::ty_lower::lower_hir_ty_with_resolutions(
+        db,
+        ty,
+        scope,
+        PredicateListId::empty_list(db),
+        TypePosition::GenericArg,
+        ConstBodyLowering::Eager,
+    );
+    freeze_kind(&lowered.kind(db))
+}
+
 pub fn code_kind_from_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
@@ -1495,6 +1623,8 @@ pub fn code_kind_from_ty<'db>(
         ("core::meta::Arm", FrozenCodeKind::Arm),
         ("core::meta::Where", FrozenCodeKind::Where),
         ("core::meta::Init", FrozenCodeKind::Init),
+        ("core::meta::Ty", FrozenCodeKind::Ty),
+        ("core::meta::TyList", FrozenCodeKind::TyList),
     ] {
         if resolve_lib_type_path(db, scope, path) == Some(marker) {
             return Some(kind);
@@ -1510,11 +1640,19 @@ pub enum CodeData<'db> {
         key: crate::analysis::semantic::SemanticInstanceKey<'db>,
         expression: crate::hir_def::ExprId,
         holes: Box<[SemConstId<'db>]>,
+        /// The kind of each element of a type quotation, after expanding spreads.
+        elem_kinds: Box<[common::generation::FrozenTyKind]>,
     },
     Empty {
         kind: common::generation::FrozenCodeKind,
     },
     InitList(Box<[ItemCode<'db>]>),
+    /// A flat concatenation of list fragments of one kind (`Item`, `Arm`,
+    /// `Where`, `TyList`), built by `append`.
+    Concat {
+        kind: common::generation::FrozenCodeKind,
+        parts: Box<[ItemCode<'db>]>,
+    },
     ConstructType {
         ty: TypeHandle<'db>,
         inits: Box<[ItemCode<'db>]>,
@@ -1560,13 +1698,69 @@ impl<'db> ItemCode<'db> {
     pub fn kind(&self) -> common::generation::FrozenCodeKind {
         use common::generation::FrozenCodeKind;
         match &self.data {
-            CodeData::Template { kind, .. } | CodeData::Empty { kind } => *kind,
+            CodeData::Template { kind, .. }
+            | CodeData::Empty { kind }
+            | CodeData::Concat { kind, .. } => *kind,
             CodeData::InitList(_) => FrozenCodeKind::Init,
             CodeData::ConstructType { .. }
             | CodeData::ConstructVariant { .. }
             | CodeData::FieldBinding { .. } => FrozenCodeKind::Expr,
             CodeData::TypePat { .. } | CodeData::VariantPat { .. } => FrozenCodeKind::Pat,
         }
+    }
+
+    /// Concatenate two list fragments of one kind. The result is flat: empty
+    /// operands vanish and a concatenation contributes its parts, so
+    /// `append(empty, l) = l = append(l, empty)` and `append` is associative.
+    /// `Code<Init>` lists concatenate their initializers.
+    pub fn append(first: &Self, second: &Self) -> Result<Self, &'static str> {
+        use common::generation::FrozenCodeKind;
+        let kind = first.kind();
+        if kind != second.kind() {
+            return Err("append requires two fragments of the same list kind");
+        }
+        if !matches!(
+            kind,
+            FrozenCodeKind::Item
+                | FrozenCodeKind::Arm
+                | FrozenCodeKind::Where
+                | FrozenCodeKind::Init
+                | FrozenCodeKind::TyList
+        ) {
+            return Err("append requires list fragments");
+        }
+        let expanded_nodes = first
+            .expanded_nodes
+            .saturating_add(second.expanded_nodes)
+            .saturating_add(1);
+        if kind == FrozenCodeKind::Init {
+            let mut items = first.extract_init_list()?.to_vec();
+            items.extend_from_slice(second.extract_init_list()?);
+            return Ok(Self {
+                data: CodeData::InitList(items.into_boxed_slice()),
+                expanded_nodes,
+            });
+        }
+        let mut parts = Vec::new();
+        for operand in [first, second] {
+            match &operand.data {
+                CodeData::Empty { .. } => {}
+                CodeData::Concat { parts: inner, .. } => parts.extend_from_slice(inner),
+                _ => parts.push(operand.clone()),
+            }
+        }
+        let data = match parts.len() {
+            0 => CodeData::Empty { kind },
+            1 => return Ok(parts.remove(0)),
+            _ => CodeData::Concat {
+                kind,
+                parts: parts.into_boxed_slice(),
+            },
+        };
+        Ok(Self {
+            data,
+            expanded_nodes,
+        })
     }
 
     pub fn push_init(list: &Self, expr: Self) -> Result<Self, &'static str> {
@@ -1713,6 +1907,7 @@ impl<'db> ItemCode<'db> {
                 key,
                 expression,
                 holes,
+                elem_kinds: Box::new([]),
             },
             expanded_nodes: 0,
         };
@@ -1720,6 +1915,12 @@ impl<'db> ItemCode<'db> {
         value
             .validate_with_site(db, &mut rejected_operand)
             .map_err(|reason| (rejected_operand, reason))?;
+        let computed = value
+            .compute_elem_kinds(db)
+            .map_err(|reason| (None, reason))?;
+        if let CodeData::Template { elem_kinds, .. } = &mut value.data {
+            *elem_kinds = computed;
+        }
         value.expanded_nodes = value
             .expanded_node_count(db)
             .map_err(|reason| (None, reason))?;
@@ -1746,6 +1947,91 @@ impl<'db> ItemCode<'db> {
             }
             _ => Ok(self.expanded_nodes),
         }
+    }
+
+    /// The kind of each element this type list or type fragment holds, in
+    /// order, after expanding spreads. Empty for any other category.
+    pub fn elem_kinds(&self) -> Vec<common::generation::FrozenTyKind> {
+        match &self.data {
+            CodeData::Template { elem_kinds, .. } => elem_kinds.to_vec(),
+            CodeData::Concat { parts, .. } => parts.iter().flat_map(Self::elem_kinds).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Takes the kind of every element of a type quotation from where it is
+    /// known: a written type from its names where the quotation was written, `Self`
+    /// from the destination, a handle from the type it was issued for, a
+    /// type fragment from its own carried kind, and a spread from the list it
+    /// splices. A kind that `fragment_kind_admitted` does not admit is refused.
+    fn compute_elem_kinds(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Result<Box<[common::generation::FrozenTyKind]>, &'static str> {
+        use common::generation::{FrozenCodeKind, FrozenTyKind};
+        let CodeData::Template {
+            kind,
+            key,
+            expression,
+            holes,
+            ..
+        } = &self.data
+        else {
+            return Ok(Box::new([]));
+        };
+        if !matches!(kind, FrozenCodeKind::Ty | FrozenCodeKind::TyList) {
+            return Ok(Box::new([]));
+        }
+        let quote = self.syntax(db)?;
+        let list = quote
+            .type_list()
+            .ok_or("type quotation requires `quote type { .. }`")?;
+        let body = key.owner(db).body(db).ok_or("quote producer has no body")?;
+        let crate::hir_def::Partial::Present(crate::hir_def::Expr::ItemQuote(_, written)) =
+            expression.data(db, body)
+        else {
+            return Err("item code does not identify a checked quote expression");
+        };
+        let scope = key.owner(db).scope();
+        let syntax_holes = quote_holes(&quote)?;
+        let hole_value = |node: &parser::SyntaxNode| {
+            syntax_holes
+                .iter()
+                .position(|hole| hole.syntax() == node)
+                .and_then(|index| holes.get(index))
+                .map(|value| value.value(db))
+        };
+        let mut kinds = Vec::new();
+        for (index, element) in list.into_iter().enumerate() {
+            if let ast::TypeKind::QuoteHole(hole) = element.kind() {
+                match hole_value(hole.syntax()) {
+                    Some(SemConstValue::ItemCode { code, .. }) if hole.is_spread() => {
+                        kinds.extend(code.elem_kinds());
+                    }
+                    Some(SemConstValue::ItemCode { code, .. }) => {
+                        kinds.extend(code.elem_kinds().into_iter().take(1));
+                    }
+                    Some(SemConstValue::Meta {
+                        value: MetaValue::Type(handle),
+                        ..
+                    }) if !hole.is_spread() => kinds.push(freeze_kind(&handle.ty().kind(db))),
+                    _ => return Err("type quotation splice has no kind"),
+                }
+            } else if names_destination(&element) {
+                kinds.push(FrozenTyKind::Destination);
+            } else {
+                let ty = written
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .ok_or("a written type has no lowered form")?;
+                kinds.push(written_type_kind(db, scope, ty));
+            }
+        }
+        if kinds.iter().any(|kind| !fragment_kind_admitted(kind)) {
+            return Err(FRAGMENT_KIND_NOT_ADMITTED);
+        }
+        Ok(kinds.into_boxed_slice())
     }
 
     pub fn producer(&self) -> crate::analysis::semantic::SemanticInstanceKey<'db> {
@@ -1786,6 +2072,13 @@ impl<'db> ItemCode<'db> {
                     .map(|item| item.freeze_validated(db, header))
                     .collect::<Result<Vec<_>, _>>()?,
             )),
+            CodeData::Concat { kind, parts } => Ok(FrozenCode::Concat {
+                kind: *kind,
+                parts: parts
+                    .iter()
+                    .map(|part| part.freeze_validated(db, header))
+                    .collect::<Result<Vec<_>, _>>()?,
+            }),
             CodeData::ConstructType { ty, inits } => Ok(FrozenCode::ConstructType {
                 ty: freeze_raw_ty(db, ty.ty(), header)?,
                 inits: inits
@@ -1813,7 +2106,11 @@ impl<'db> ItemCode<'db> {
                 slot: *slot,
             }),
             CodeData::Template {
-                kind, key, holes, ..
+                kind,
+                key,
+                holes,
+                elem_kinds,
+                ..
             } => {
                 let body = key.owner(db).body(db).ok_or("quote producer has no body")?;
                 let quote_file = body
@@ -1858,6 +2155,7 @@ impl<'db> ItemCode<'db> {
                     producer_module,
                     producer_block,
                     holes,
+                    elem_kinds: elem_kinds.to_vec(),
                 })
             }
         }
@@ -1899,6 +2197,15 @@ impl<'db> ItemCode<'db> {
                         return Err("init list entry must be `Code<Expr>`");
                     }
                     item.validate(db)?;
+                }
+                return Ok(());
+            }
+            CodeData::Concat { kind, parts } => {
+                for part in parts {
+                    if part.kind() != *kind {
+                        return Err("concatenated fragments must have the list kind");
+                    }
+                    part.validate(db)?;
                 }
                 return Ok(());
             }
@@ -1947,12 +2254,13 @@ impl<'db> ItemCode<'db> {
             key,
             expression,
             holes,
+            ..
         } = &self.data
         else {
             unreachable!();
         };
         let body = key.owner(db).body(db).ok_or("quote producer has no body")?;
-        let crate::hir_def::Partial::Present(crate::hir_def::Expr::ItemQuote(source_holes)) =
+        let crate::hir_def::Partial::Present(crate::hir_def::Expr::ItemQuote(source_holes, _)) =
             expression.data(db, body)
         else {
             return Err("item code does not identify a checked quote expression");
@@ -1974,9 +2282,13 @@ impl<'db> ItemCode<'db> {
             syntax_holes.iter().zip(holes.iter()).zip(source_holes)
         {
             crate::analysis::semantic::consts::verify_sem_const_shape(db, *value)?;
-            hole_slot(&quote, syntax_hole, *kind)?
-                .admits_value(value.value(db))
+            let slot = hole_slot(&quote, syntax_hole, *kind)?;
+            slot.admits_value(value.value(db))
                 .inspect_err(|_| *rejected_operand = Some(operand))?;
+            if matches!(slot, HoleSlot::Type | HoleSlot::TySpread) {
+                hole_kinds_admitted(db, value.value(db))
+                    .inspect_err(|_| *rejected_operand = Some(operand))?;
+            }
         }
         match *kind {
             FrozenCodeKind::Item => {
@@ -2050,6 +2362,22 @@ impl<'db> ItemCode<'db> {
                 });
                 if quote.pattern().is_none() && !valid_pat_block {
                     return Err("pattern quotation requires a pattern");
+                }
+            }
+            FrozenCodeKind::Ty | FrozenCodeKind::TyList => {
+                let Some(list) = quote.type_list() else {
+                    return Err("type quotation requires `quote type { .. }`");
+                };
+                if matches!(*kind, FrozenCodeKind::Ty) {
+                    let mut types = list.into_iter();
+                    let one_plain_type = matches!(
+                        (types.next(), types.next()),
+                        (Some(first), None)
+                            if !matches!(first.kind(), ast::TypeKind::QuoteHole(hole) if hole.is_spread())
+                    );
+                    if !one_plain_type {
+                        return Err("a type fragment holds exactly one type");
+                    }
                 }
             }
             FrozenCodeKind::Init => {
@@ -3051,4 +3379,32 @@ pub fn native_derive_provider<'db>(
         header_scope: scope,
         admission_evidence: evidence.finish(db),
     })
+}
+
+#[cfg(test)]
+mod fragment_kind_tests {
+    use super::{fragment_kind_admitted, freeze_kind};
+    use crate::analysis::ty::ty_def::Kind;
+    use common::generation::FrozenTyKind;
+
+    #[test]
+    fn every_kind_is_carried_and_one_function_admits() {
+        let star = Kind::Star;
+        let constructor = Kind::Abs(Box::new((Kind::Star, Kind::Star)));
+        let higher = Kind::Abs(Box::new((constructor.clone(), Kind::Star)));
+        assert_eq!(freeze_kind(&star), FrozenTyKind::Star);
+        let carried = freeze_kind(&constructor);
+        assert_eq!(
+            carried,
+            FrozenTyKind::Arrow(Box::new(FrozenTyKind::Star), Box::new(FrozenTyKind::Star))
+        );
+        // A constructor keeps its own kind through the carried form, so
+        // admitting it is a change to `fragment_kind_admitted` alone.
+        assert!(matches!(freeze_kind(&higher), FrozenTyKind::Arrow(param, _) if *param == carried));
+        assert!(fragment_kind_admitted(&FrozenTyKind::Star));
+        assert!(fragment_kind_admitted(&FrozenTyKind::Destination));
+        assert!(!fragment_kind_admitted(&carried));
+        assert!(!fragment_kind_admitted(&freeze_kind(&higher)));
+        assert!(!fragment_kind_admitted(&FrozenTyKind::Other));
+    }
 }

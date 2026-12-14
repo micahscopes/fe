@@ -21,6 +21,25 @@ pub enum FrozenScalar {
     },
 }
 
+/// The kind of one type fragment, as the writer or the compiler found it. No
+/// variant is a default: a kind is carried or it is obtained where it is known.
+/// Which kinds are admitted is decided in one place (`fragment_kind_admitted`
+/// in `fe-hir`), not by this representation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FrozenTyKind {
+    /// `*`.
+    Star,
+    /// A constructor: `param -> result`.
+    Arrow(Box<FrozenTyKind>, Box<FrozenTyKind>),
+    /// The kind of the destination's own `Self` or of one of its associated
+    /// types. It is known only where the fragment is spliced, so the
+    /// destination decides it.
+    Destination,
+    /// A kind this representation does not model yet (for example a
+    /// constructor over a constant, or an invalid type).
+    Other,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FrozenCodeKind {
     Item,
@@ -29,6 +48,10 @@ pub enum FrozenCodeKind {
     Arm,
     Where,
     Init,
+    /// One type fragment (`Code<Ty>`). Its kind is carried in the fragment.
+    Ty,
+    /// An ordered list of type fragments (`Code<TyList>`), each with its own kind.
+    TyList,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -143,12 +166,23 @@ pub enum FrozenCode {
         producer_module: Option<TextRange>,
         producer_block: Option<TextRange>,
         holes: Vec<FrozenHoleValue>,
+        /// For `Ty` and `TyList` quotations: the kind of each element written
+        /// as a type or an unmarked splice, in order. A spread element contributes
+        /// the kinds carried by the list it splices.
+        elem_kinds: Vec<FrozenTyKind>,
     },
     Empty {
         kind: FrozenCodeKind,
     },
     /// Ordered list of field initializer expressions (`Code<Init>`).
     InitList(Vec<FrozenCode>),
+    /// Concatenation of list fragments of one kind (`Item`, `Arm`, `Where` or
+    /// `TyList`), built by `append`. Its parts are flat: none is itself a
+    /// concatenation or empty.
+    Concat {
+        kind: FrozenCodeKind,
+        parts: Vec<FrozenCode>,
+    },
     /// Hygienic value constructor for a struct or tuple (`Code<Expr>`).
     ConstructType {
         ty: FrozenTy,
@@ -179,7 +213,7 @@ pub enum FrozenCode {
 impl FrozenCode {
     pub fn kind(&self) -> FrozenCodeKind {
         match self {
-            Self::Template { kind, .. } | Self::Empty { kind } => *kind,
+            Self::Template { kind, .. } | Self::Empty { kind } | Self::Concat { kind, .. } => *kind,
             Self::InitList(_) => FrozenCodeKind::Init,
             Self::ConstructType { .. }
             | Self::ConstructVariant { .. }

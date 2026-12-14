@@ -87,6 +87,7 @@ fn lower_member_code<'db>(
             producer_module,
             producer_block,
             holes,
+            ..
         } => {
             let (quote, mut frame) = ctxt.resolve_quote_template(
                 quote_file,
@@ -129,6 +130,14 @@ fn lower_member_code<'db>(
                 }
             }
             ctxt.pop_quote_frame();
+        }
+        FrozenCode::Concat {
+            kind: FrozenCodeKind::Item,
+            parts,
+        } => {
+            for part in parts {
+                lower_member_code(ctxt, part, lower);
+            }
         }
         _ => ctxt.record_generation_error(
             ctxt.quote_frames

@@ -1,0 +1,443 @@
+//! End-to-end tests for type fragments (`quote type { .. }`), the marked list
+//! splice `${..xs}` and `core::meta::append`, through derive providers. Each
+//! generated type is compared with its handwritten twin by typed assignment.
+
+use common::{
+    InputDb,
+    diagnostics::Severity,
+    file::File,
+    stdlib::{HasBuiltinCore, HasBuiltinStd},
+};
+use fe_driver::{DriverDataBase, generation::prepare_file};
+use hir::{
+    analysis::{
+        semantic::{EvalOutcome, GenericSubst, eval_body_owner_const_with_args},
+        ty::ty_check::BodyOwner,
+    },
+    hir_def::Func,
+};
+use url::Url;
+
+fn new_db() -> DriverDataBase {
+    let mut db = DriverDataBase::default();
+    db.initialize_builtin_core();
+    db.initialize_builtin_std();
+    db
+}
+
+fn load(db: &mut DriverDataBase, name: &str, source: &str) -> File {
+    let (_, errors) = parser::parse_source_file(source, parser::RecoveryMode::Recover);
+    assert!(errors.is_empty(), "`{name}` must parse cleanly: {errors:?}");
+    let url = Url::parse(&format!("file:///type-quotation-test/{name}.fe")).unwrap();
+    db.workspace().update(db, url, source.to_owned())
+}
+
+fn diagnostics(db: &DriverDataBase, file: File) -> String {
+    let ingot = db.top_mod(file).ingot(db);
+    let hir = db.run_on_ingot(ingot);
+    if hir.has_errors(db) {
+        return hir.format_diags(db);
+    }
+    let semantic = db.mir_diagnostics_for_ingot(ingot);
+    if semantic
+        .iter()
+        .any(|diagnostic| diagnostic.severity == Severity::Error)
+    {
+        return db.format_complete_diagnostics(&semantic);
+    }
+    String::new()
+}
+
+/// Prepares the derive requests of `source` and checks the result is clean.
+fn accepted(db: &mut DriverDataBase, name: &str, source: &str) -> File {
+    let file = load(db, name, source);
+    let prepared = prepare_file(db, file).unwrap_or_else(|err| {
+        panic!(
+            "unexpected generation error in {name}:\n{}",
+            err.located(db)
+        )
+    });
+    assert!(prepared, "`{name}` must observe a derive request");
+    let diags = diagnostics(db, file);
+    assert!(
+        diags.is_empty(),
+        "unexpected diagnostics in {name}:\n{diags}"
+    );
+    file
+}
+
+/// The report of a source refused while preparing or checking.
+fn refused(db: &mut DriverDataBase, name: &str, source: &str) -> String {
+    let file = load(db, name, source);
+    match prepare_file(db, file) {
+        Err(err) => err.located(db),
+        Ok(_) => {
+            let diags = diagnostics(db, file);
+            assert!(!diags.is_empty(), "`{name}` must be refused");
+            diags
+        }
+    }
+}
+
+fn eval(db: &DriverDataBase, file: File, name: &str) -> String {
+    let func: Func<'_> = db
+        .top_mod(file)
+        .all_funcs(db)
+        .iter()
+        .copied()
+        .find(|func| {
+            func.name(db)
+                .to_opt()
+                .is_some_and(|ident| ident.data(db) == name)
+        })
+        .unwrap_or_else(|| panic!("missing function `{name}`"));
+    let owner = BodyOwner::Func(func, None);
+    match eval_body_owner_const_with_args(
+        db,
+        owner,
+        GenericSubst::for_body_owner(db, owner, Vec::new()),
+        Vec::new(),
+    )
+    .outcome
+    {
+        EvalOutcome::Ready(value) => value.pretty_print(db),
+        outcome => panic!("failed to evaluate `{name}`: {outcome:?}"),
+    }
+}
+
+const PRELUDE: &str = r#"use core::derive::Derive
+use core::meta::{Arm, Code, Init, Item, Ty, TyList, Type, append, empty, field, field_count, field_type, push_init}
+
+trait Shape {
+    type S
+    const fn make() -> Self::S
+}
+
+const fn one(_ t: Type) -> Code<TyList> {
+    quote type { ${t} }
+}
+
+const fn tys(_ ty: Type) -> Code<TyList> {
+    var list: Code<TyList> = empty<TyList>()
+    var i: usize = 0
+    while i < field_count(ty) {
+        list = append(list, one(field_type(field(ty, i))))
+        i += 1
+    }
+    list
+}
+
+const fn vals(_ ty: Type) -> Code<Init> {
+    var list: Code<Init> = empty<Init>()
+    var i: usize = 0
+    while i < field_count(ty) {
+        list = push_init(list, quote { 7 })
+        i += 1
+    }
+    list
+}
+"#;
+
+#[test]
+fn spread_in_tuple_type_and_tuple_expression_matches_the_twin_for_any_arity() {
+    let source = format!(
+        r#"{PRELUDE}
+struct R0 {{}}
+struct R1 {{ a: u8 }}
+struct R3 {{ a: u8, b: u8, c: u8 }}
+struct W {{}}
+impl Derive<trait Shape> for W {{
+    const fn interface(_ ty: Type) -> Code<Item> {{
+        let ts = tys(ty)
+        quote {{ type S = (${{..ts}}) }}
+    }}
+    const fn derive(_ ty: Type) -> Code<Item> {{
+        let vs = vals(ty)
+        quote {{ const fn make() -> Self::S {{ (${{..vs}}) }} }}
+    }}
+}}
+impl Shape for R0 with (W)
+impl Shape for R1 with (W)
+impl Shape for R3 with (W)
+
+const fn twin0(_ x: <R0 as Shape>::S) -> () {{ x }}
+const fn twin1(_ x: <R1 as Shape>::S) -> (u8,) {{ x }}
+const fn twin3(_ x: <R3 as Shape>::S) -> (u8, u8, u8) {{ x }}
+const fn made() -> bool {{
+    let one = <R1 as Shape>::make()
+    let three = <R3 as Shape>::make()
+    one.0 == 7 && three.0 == 7 && three.2 == 7
+}}
+"#
+    );
+    let mut db = new_db();
+    let file = accepted(&mut db, "spread_arity", &source);
+    assert_eq!(eval(&db, file, "made"), "true");
+}
+
+#[test]
+fn append_associates_and_has_empty_as_unit_and_a_fragment_equals_its_handle() {
+    let source = format!(
+        r#"{PRELUDE}
+trait Other {{
+    type S
+    const fn make() -> Self::S
+}}
+struct R {{ a: u8, b: bool, c: u16 }}
+struct Left {{}}
+struct Right {{}}
+struct Direct {{}}
+const fn left(_ ty: Type) -> Code<TyList> {{
+    let a = one(field_type(field(ty, 0)))
+    let b = one(field_type(field(ty, 1)))
+    let c = one(field_type(field(ty, 2)))
+    append(append(append(empty<TyList>(), a), b), append(c, empty<TyList>()))
+}}
+const fn right(_ ty: Type) -> Code<TyList> {{
+    let a = one(field_type(field(ty, 0)))
+    let b = one(field_type(field(ty, 1)))
+    let c = one(field_type(field(ty, 2)))
+    append(a, append(b, append(c, empty<TyList>())))
+}}
+impl Derive<trait Shape> for Left {{
+    const fn interface(_ ty: Type) -> Code<Item> {{
+        let ts = left(ty)
+        quote {{ type S = (${{..ts}}) }}
+    }}
+    const fn derive(_ ty: Type) -> Code<Item> {{
+        quote {{ const fn make() -> Self::S {{ (1, true, 3) }} }}
+    }}
+}}
+impl Derive<trait Other> for Right {{
+    const fn interface(_ ty: Type) -> Code<Item> {{
+        let ts = right(ty)
+        quote {{ type S = (${{..ts}}) }}
+    }}
+    const fn derive(_ ty: Type) -> Code<Item> {{
+        quote {{ const fn make() -> Self::S {{ (1, true, 3) }} }}
+    }}
+}}
+impl Shape for R with (Left)
+impl Other for R with (Right)
+
+const fn same(_ x: <R as Shape>::S) -> <R as Other>::S {{ x }}
+const fn twin(_ x: <R as Shape>::S) -> (u8, bool, u16) {{ x }}
+
+struct HandleS {{}}
+struct FragmentS {{}}
+struct HandleT {{ a: u8 }}
+impl Derive<trait Shape> for HandleS {{
+    const fn interface(_ ty: Type) -> Code<Item> {{
+        let h = field_type(field(ty, 0))
+        quote {{ type S = ${{h}} }}
+    }}
+    const fn derive(_ ty: Type) -> Code<Item> {{
+        quote {{ const fn make() -> Self::S {{ 5 }} }}
+    }}
+}}
+impl Derive<trait Other> for FragmentS {{
+    const fn interface(_ ty: Type) -> Code<Item> {{
+        let h = field_type(field(ty, 0))
+        let t = quote type {{ ${{h}} }}
+        quote {{ type S = ${{t}} }}
+    }}
+    const fn derive(_ ty: Type) -> Code<Item> {{
+        quote {{ const fn make() -> Self::S {{ 5 }} }}
+    }}
+}}
+impl Shape for HandleT with (HandleS)
+impl Other for HandleT with (FragmentS)
+const fn interchangeable(_ x: <HandleT as Shape>::S) -> <HandleT as Other>::S {{ x }}
+const fn is_u8(_ x: <HandleT as Other>::S) -> u8 {{ x }}
+"#
+    );
+    let mut db = new_db();
+    accepted(&mut db, "append_laws", &source);
+}
+
+#[test]
+fn spread_in_generic_arguments_and_call_arguments() {
+    let source = format!(
+        r#"{PRELUDE}
+struct Pair2<A, B> {{ first: A, second: B }}
+struct R {{ a: u8, b: bool }}
+struct W {{}}
+const fn sum3(_ a: u8, _ b: u8, _ c: u8) -> u8 {{ a + b + c }}
+const fn three() -> Code<Init> {{
+    push_init(push_init(push_init(empty<Init>(), quote {{ 1 }}), quote {{ 2 }}), quote {{ 3 }})
+}}
+impl Derive<trait Shape> for W {{
+    const fn interface(_ ty: Type) -> Code<Item> {{
+        let ts = tys(ty)
+        quote {{ type S = Pair2<${{..ts}}> }}
+    }}
+    const fn derive(_ ty: Type) -> Code<Item> {{
+        let xs = three()
+        quote {{ const fn make() -> Self::S {{ Pair2 {{ first: sum3(${{..xs}}), second: true }} }} }}
+    }}
+}}
+impl Shape for R with (W)
+const fn twin(_ x: own <R as Shape>::S) -> Pair2<u8, bool> {{ x }}
+const fn made() -> bool {{
+    let pair = <R as Shape>::make()
+    pair.first == 6 && pair.second
+}}
+"#
+    );
+    let mut db = new_db();
+    let file = accepted(&mut db, "spread_arguments", &source);
+    assert_eq!(eval(&db, file, "made"), "true");
+}
+
+#[test]
+fn arm_item_and_where_lists_keep_unmarked_splices_and_accept_the_marked_one() {
+    let source = r#"use core::derive::Derive
+use core::meta::{Arm, Code, Item, Type, append, empty}
+
+trait Pick {
+    const fn pick(_ n: u256) -> u256
+    const fn more() -> u256
+}
+struct Unmarked {}
+struct Marked {}
+struct Joined {}
+struct Subject {}
+
+const fn arms() -> Code<Arm> {
+    let one = quote { 1 => 10 }
+    let two = quote { 2 => 20 }
+    append(one, two)
+}
+const fn items() -> Code<Item> {
+    quote {
+        const fn more() -> u256 { 5 }
+    }
+}
+impl Derive<trait Pick> for Unmarked {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let a = arms()
+        let rest = items()
+        quote {
+            const fn pick(_ n: u256) -> u256 { match n { ${a}, _ => 0 } }
+            ${rest}
+        }
+    }
+}
+impl Derive<trait Pick> for Marked {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let a = arms()
+        let rest = items()
+        quote {
+            const fn pick(_ n: u256) -> u256 { match n { ${..a}, _ => 0 } }
+            ${..rest}
+        }
+    }
+}
+impl Derive<trait Pick> for Joined {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let a = append(arms(), empty<Arm>())
+        let rest = append(empty<Item>(), items())
+        quote {
+            const fn pick(_ n: u256) -> u256 { match n { ${..a}, _ => 0 } }
+            ${..rest}
+        }
+    }
+}
+struct S1 {}
+struct S2 {}
+struct S3 {}
+impl Pick for S1 with (Unmarked)
+impl Pick for S2 with (Marked)
+impl Pick for S3 with (Joined)
+
+const fn all_agree() -> bool {
+    <S1 as Pick>::pick(2) == 20 && <S2 as Pick>::pick(2) == 20 && <S3 as Pick>::pick(2) == 20
+        && <S1 as Pick>::pick(7) == 0 && <S2 as Pick>::pick(7) == 0 && <S3 as Pick>::pick(7) == 0
+        && <S1 as Pick>::more() == 5 && <S2 as Pick>::more() == 5 && <S3 as Pick>::more() == 5
+}
+"#;
+    let mut db = new_db();
+    let file = accepted(&mut db, "arm_item_lists", source);
+    assert_eq!(eval(&db, file, "all_agree"), "true");
+}
+
+#[test]
+fn names_resolve_where_the_fragment_was_written_and_self_is_the_destination() {
+    let source = r#"use core::derive::Derive
+use core::meta::{Code, Item, Ty, Type}
+
+mod wrap {
+    use core::meta::{Code, Ty}
+    type Word = u8
+    struct Hidden { v: u8 }
+    pub const fn word() -> Code<Ty> {
+        quote type { Word }
+    }
+    pub const fn hidden() -> Code<Ty> {
+        quote type { Hidden }
+    }
+    pub const fn elem() -> Code<Ty> {
+        quote type { Self::Elem }
+    }
+}
+type Word = u16
+
+trait Shape {
+    type Elem
+    type S
+    type H
+}
+struct W {}
+impl Derive<trait Shape> for W {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let w = wrap::word()
+        let h = wrap::hidden()
+        let e = wrap::elem()
+        quote {
+            type Elem = u32
+            type S = (${w}, ${e})
+            type H = ${h}
+        }
+    }
+}
+struct R {}
+impl Shape for R with (W)
+const fn word_is_the_writers(_ x: <R as Shape>::S) -> (u8, u32) { x }
+"#;
+    let mut db = new_db();
+    accepted(&mut db, "hygiene_and_self", source);
+
+    let wrong = source.replace("-> (u8, u32) { x }", "-> (u16, u32) { x }");
+    let mut db = new_db();
+    let report = refused(&mut db, "hygiene_wrong_word", &wrong);
+    assert!(report.contains("error[8-0000]"), "{report}");
+}
+
+#[test]
+fn a_helper_that_splices_the_wrong_category_is_refused_at_the_provider_with_the_new_text() {
+    let source = r#"use core::derive::Derive
+use core::meta::{Code, Expr, Item, Type}
+
+trait Shape { type S }
+struct W {}
+const fn wrap<K>(_ c: Code<K>) -> Code<Item> {
+    quote { type S = ${c} }
+}
+impl Derive<trait Shape> for W {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        wrap(quote { 1 })
+    }
+}
+struct R {}
+impl Shape for R with (W)
+"#;
+    let mut db = new_db();
+    let report = refused(&mut db, "generic_wrong_category", source);
+    assert_eq!(report.matches("error[19-0000]").count(), 1, "{report}");
+    assert!(
+        report.contains(
+            "type quotation hole requires a `core::meta::Type` splice or a `Code<Ty>` splice"
+        ),
+        "{report}"
+    );
+}

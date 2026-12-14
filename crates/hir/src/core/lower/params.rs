@@ -7,10 +7,24 @@ use crate::core::hir_def::{
 
 impl<'db> GenericArgListId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::GenericArgList) -> Self {
-        let args = ast
-            .into_iter()
-            .map(|arg| GenericArg::lower_ast(ctxt, arg))
-            .collect::<Vec<_>>();
+        let mut args = Vec::new();
+        for arg in ast {
+            // `${..ts}` stands for each type of a `Code<TyList>`.
+            if let ast::GenericArgKind::Type(type_arg) = arg.kind()
+                && let Some(ty) = type_arg.ty()
+                && matches!(ty.kind(), ast::TypeKind::QuoteHole(hole) if hole.is_spread())
+            {
+                let mut tys = Vec::new();
+                TypeId::lower_list_elem_into(ctxt, ty, &mut tys);
+                args.extend(tys.into_iter().map(|ty| {
+                    GenericArg::Type(TypeGenericArg {
+                        ty: Partial::Present(ty),
+                    })
+                }));
+            } else {
+                args.push(GenericArg::lower_ast(ctxt, arg));
+            }
+        }
         Self::new(ctxt.db(), args, true)
     }
 
@@ -185,6 +199,14 @@ impl<'db> WhereClauseId<'db> {
         use parser::ast::prelude::*;
         match code {
             FrozenCode::Empty { .. } => {}
+            FrozenCode::Concat {
+                kind: FrozenCodeKind::Where,
+                parts,
+            } => {
+                for part in parts {
+                    Self::lower_code_into(ctxt, part, origin_range, const_idx, out, binders);
+                }
+            }
             FrozenCode::Template {
                 kind: FrozenCodeKind::Where,
                 quote_file,
@@ -192,6 +214,7 @@ impl<'db> WhereClauseId<'db> {
                 producer_module,
                 producer_block,
                 holes,
+                ..
             } => {
                 let (quote, mut frame) = ctxt.resolve_quote_template(
                     quote_file,

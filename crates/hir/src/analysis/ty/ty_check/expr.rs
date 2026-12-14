@@ -523,7 +523,7 @@ impl<'db> TyChecker<'db> {
         self.env.set_never_coercion(expr, false);
         self.env.enter_expr(expr);
         let mut actual = match expr_data {
-            Expr::ItemQuote(holes) => 'quote: {
+            Expr::ItemQuote(holes, written_tys) => 'quote: {
                 use crate::core::meta::{
                     hole_slot, quote_holes, quote_is_all_hole_stmts, quote_syntax_kinds,
                 };
@@ -599,6 +599,58 @@ impl<'db> TyChecker<'db> {
                         break 'quote ExprProp::invalid(self.db);
                     }
                 }
+                if matches!(kind, FrozenCodeKind::Ty | FrozenCodeKind::TyList)
+                    && let Some(quote) = &quote
+                    && let Some(list) = quote.type_list()
+                {
+                    // Each written type is judged once, here, where the quotation is
+                    // written, used or not: its names, its visibility and its kind.
+                    // A splice and `Self` take their kind from their value or from
+                    // the destination.
+                    let mut refused = false;
+                    for (index, element) in list.into_iter().enumerate() {
+                        let Some(Some(hir_ty)) = written_tys.get(index).copied() else {
+                            continue;
+                        };
+                        if matches!(element.kind(), parser::ast::TypeKind::QuoteHole(_))
+                            || crate::core::meta::names_destination(&element)
+                        {
+                            continue;
+                        }
+                        let span = expr
+                            .span(self.body())
+                            .into_quote_expr()
+                            .type_list()
+                            .elem_ty(index);
+                        let errors = crate::analysis::ty::ty_error::check_written_ty_by(
+                            self.db,
+                            self.viewer(MemberSite::Current),
+                            hir_ty,
+                            span.clone(),
+                            self.env.assumptions(),
+                        );
+                        if !errors.is_empty() {
+                            refused = true;
+                            for diag in errors {
+                                self.push_diag(diag);
+                            }
+                        } else if !crate::core::meta::fragment_kind_admitted(
+                            &crate::core::meta::written_type_kind(
+                                self.db,
+                                self.env.scope(),
+                                hir_ty,
+                            ),
+                        ) {
+                            refused = true;
+                            self.push_diag(TyDiagCollection::from(TyLowerDiag::ExpectedStarKind(
+                                span.into(),
+                            )));
+                        }
+                    }
+                    if refused {
+                        break 'quote ExprProp::invalid(self.db);
+                    }
+                }
                 let marker_path = match kind {
                     FrozenCodeKind::Item => "core::meta::Item",
                     FrozenCodeKind::Expr => "core::meta::Expr",
@@ -606,6 +658,8 @@ impl<'db> TyChecker<'db> {
                     FrozenCodeKind::Arm => "core::meta::Arm",
                     FrozenCodeKind::Where => "core::meta::Where",
                     FrozenCodeKind::Init => "core::meta::Init",
+                    FrozenCodeKind::Ty => "core::meta::Ty",
+                    FrozenCodeKind::TyList => "core::meta::TyList",
                 };
                 let code = crate::analysis::ty::corelib::resolve_lib_type_path(
                     self.db,
@@ -6868,6 +6922,8 @@ fn code_kind_name(kind: common::generation::FrozenCodeKind) -> String {
         FrozenCodeKind::Arm => "Arm",
         FrozenCodeKind::Where => "Where",
         FrozenCodeKind::Init => "Init",
+        FrozenCodeKind::Ty => "Ty",
+        FrozenCodeKind::TyList => "TyList",
     }
     .to_string()
 }

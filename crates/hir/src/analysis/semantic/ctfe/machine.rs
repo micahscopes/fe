@@ -2394,6 +2394,21 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let code = crate::core::meta::ItemCode::empty(kind);
                 self.pack_item_code(result_ty, code, origin)
             }
+            MetaExternIntrinsic::Append => {
+                let [first, second] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let first = self.expect_item_code(first, origin)?;
+                let second = self.expect_item_code(second, origin)?;
+                let code =
+                    crate::core::meta::ItemCode::append(&first, &second).map_err(|message| {
+                        CtfeError::InvalidOperation {
+                            origin,
+                            message: message.into(),
+                        }
+                    })?;
+                self.pack_item_code(result_ty, code, origin)
+            }
             MetaExternIntrinsic::PushInit => {
                 let [list, expr] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
