@@ -23,7 +23,7 @@ pub enum ParseErrorKind {
 impl Copy for ParseErrorKind {}
 
 impl ParseErrorKind {
-    const fn tag(self) -> u8 {
+    pub(ingot) const fn tag(self) -> u8 {
         match self {
             ParseErrorKind::Lex(LexErrorKind::UnterminatedString) => 0,
             ParseErrorKind::Lex(LexErrorKind::UnterminatedBlockComment) => 1,
