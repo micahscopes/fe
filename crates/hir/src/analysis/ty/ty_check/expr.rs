@@ -642,25 +642,20 @@ impl<'db> TyChecker<'db> {
                             // judged where it is spliced.
                             let given =
                                 crate::core::meta::written_ty(self.db, self.env.scope(), hir_ty);
-                            // A type parameter of this function is judged by its
-                            // declared kind here, once, whether or not the function is
-                            // ever instantiated: the destination sees only the type
-                            // argument, and that has the declared kind.
+                            // The type as a whole is judged by the kind `fragment_kind_admitted`
+                            // admits. A type parameter of this function is judged by the position
+                            // it stands at, as in any written type, and that is done above by the
+                            // ordinary check: a constructor parameter is a valid argument of a
+                            // constructor position and is not a standalone fragment. A bare
+                            // parameter is the whole type and is judged by its declared kind here,
+                            // once, whether or not the function is ever instantiated.
                             let admitted = |ty: TyId<'db>| {
                                 crate::core::meta::fragment_kind_admitted(
                                     &crate::core::meta::freeze_kind(&ty.kind(self.db)),
                                 )
                             };
-                            let offending = if given.has_invalid(self.db) {
-                                None
-                            } else if !admitted(given) {
-                                Some(given)
-                            } else {
-                                crate::core::meta::writer_type_params(self.db, given)
-                                    .into_iter()
-                                    .map(|param| param.ty(self.db))
-                                    .find(|ty| !admitted(*ty))
-                            };
+                            let offending =
+                                (!given.has_invalid(self.db) && !admitted(given)).then_some(given);
                             if let Some(given) = offending {
                                 refused = true;
                                 self.push_diag(TyDiagCollection::from(

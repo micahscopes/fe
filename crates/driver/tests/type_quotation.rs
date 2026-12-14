@@ -1313,3 +1313,198 @@ impl Shape for T { type S = Pair2<u8, u8, u8> }
     let mut db = new_db();
     accepted(&mut db, "one_good", &source);
 }
+
+/// The source text from the primary label of the first error of `report` in the
+/// file `name` to the end of its line.
+fn label_text(report: &str, name: &str, source: &str) -> String {
+    let marker = format!("┌─ {name}.fe:");
+    let at = report
+        .find(&marker)
+        .unwrap_or_else(|| panic!("`{name}` has a label: {report}"))
+        + marker.len();
+    let mut parts = report[at..].split(|c: char| !c.is_ascii_digit());
+    let line: usize = parts.next().and_then(|n| n.parse().ok()).expect("a line");
+    let column: usize = parts.next().and_then(|n| n.parse().ok()).expect("a column");
+    source
+        .lines()
+        .nth(line - 1)
+        .expect("the line is in the source")
+        .chars()
+        .skip(column - 1)
+        .collect()
+}
+
+#[test]
+fn a_parameter_of_the_wrong_kind_before_a_list_splice_is_refused_once_at_the_quotation_as_the_twin_is()
+ {
+    // The declared kind of a helper's parameter is judged at its position in the
+    // written prefix, beside a list splice as without one, used or not. The twin is
+    // the handwritten application over a parameter of the same declared kind.
+    for (name, written, twin_written) in [
+        ("kind_beside_spread", "Pair2<F, ${..ts}>", "Pair2<F, u8>"),
+        ("kind_without_spread", "Pair2<F, u8>", "Pair2<F, u8>"),
+    ] {
+        let helper = format!(
+            "const fn bad<F: * -> *>(_ ts: Code<TyList>) -> Code<Ty> {{\n    quote type {{ {written} }}\n}}\n"
+        );
+        let used = r#"struct BadF {}
+impl Derive<trait Shape> for BadF {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let t = bad<Option>(tys(ty))
+        quote { type S = ${t} }
+    }
+}
+struct First { a: u8 }
+struct Second { a: u16, b: bool }
+impl Shape for First with (BadF)
+impl Shape for Second with (BadF)
+"#;
+        let twin = format!(
+            "struct Pair2<A, B> {{ first: A, second: B }}\nstruct T<F> where F: * -> * {{ a: {twin_written} }}\n"
+        );
+        let mut db = new_db();
+        let expected = refused(&mut db, "kind_twin", &twin);
+        assert_eq!(error_codes(&expected), ["3-0001"], "{name}: {expected}");
+        for (case, tail) in [("unused", ""), ("used_twice", used)] {
+            let source = format!("{KIND_PRELUDE}{helper}{tail}");
+            let label = format!("{name}_{case}");
+            let mut db = new_db();
+            let report = refused(&mut db, &label, &source);
+            assert_eq!(
+                error_codes(&report),
+                error_codes(&expected),
+                "{label}: {report}\n--- twin\n{expected}"
+            );
+            assert!(
+                report.contains("`F` has `(* -> *)` kind"),
+                "{label}: {report}"
+            );
+            let (line, _) = position_in(&source, &format!("quote type {{ {written} }}"), "quote");
+            assert!(
+                report.contains(&format!("{label}.fe:{line}:")),
+                "{label}: the error is on line {line}, where the quotation is written: {report}"
+            );
+            assert!(
+                !report.contains("requested at"),
+                "{label}: a writer error names no request: {report}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_constructor_parameter_is_a_valid_argument_of_a_constructor_position_as_the_twin_has_it() {
+    // `F: * -> *` is a valid first argument of `Hk`, beside a list splice and
+    // without one. It is not a standalone fragment: the whole type is `*`. The twin
+    // is `Hk<Option, u8>`, and a twin that is wrong must be refused, so the
+    // instantiation's argument is what the fragment holds.
+    for (name, written) in [
+        ("constructor_plain", "Hk<F, u8>"),
+        ("constructor_beside_spread", "Hk<F, ${..ts}>"),
+    ] {
+        let source = format!(
+            r#"{KIND_PRELUDE}
+const fn with_f<F: * -> *>(_ ts: Code<TyList>) -> Code<Ty> {{
+    quote type {{ {written} }}
+}}
+struct WithOption {{}}
+impl Derive<trait Shape> for WithOption {{
+    const fn interface(_ ty: Type) -> Code<Item> {{
+        let t = with_f<Option>(tys(ty))
+        quote {{ type S = ${{t}} }}
+    }}
+}}
+struct R {{ a: u8 }}
+impl Shape for R with (WithOption)
+const fn twin(_ x: own <R as Shape>::S) -> Hk<Option, u8> {{ x }}
+"#
+        );
+        let mut db = new_db();
+        accepted(&mut db, name, &source);
+        let wrong = source.replace("-> Hk<Option, u8>", "-> Hk<Option, u16>");
+        let mut db = new_db();
+        let report = refused(&mut db, &format!("{name}_wrong"), &wrong);
+        assert_eq!(error_codes(&report), ["8-0000"], "{name}: {report}");
+
+        // Unused: the helper alone is accepted where it is written.
+        let unused = format!(
+            r#"{KIND_PRELUDE}
+const fn with_f<F: * -> *>(_ ts: Code<TyList>) -> Code<Ty> {{
+    quote type {{ {written} }}
+}}
+struct R {{ a: u8 }}
+impl Shape for R with (AtStar)
+"#
+        );
+        let mut db = new_db();
+        accepted(&mut db, &format!("{name}_unused"), &unused);
+    }
+
+    // The same helper over a parameter that has no constructor kind agrees with its
+    // twin, whatever the twin says: both are accepted or both refused alike.
+    for (name, written) in [
+        ("plain_param_plain", "Hk<F, u8>"),
+        ("plain_param_beside_spread", "Hk<F, ${..ts}>"),
+    ] {
+        let source = format!(
+            "{KIND_PRELUDE}const fn with_f<F>(_ ts: Code<TyList>) -> Code<Ty> {{\n    quote type {{ {written} }}\n}}\n"
+        );
+        let mut db = new_db();
+        let report = refused_or_empty(&mut db, name, &source);
+        let twin = "struct Hk<F, U> where F: * -> * { val: F<U> }\nstruct T<F> { a: Hk<F, u8> }\n";
+        let mut db = new_db();
+        let expected = refused_or_empty(&mut db, "plain_param_twin", twin);
+        assert_eq!(
+            error_codes(&report),
+            error_codes(&expected),
+            "{name}: {report}\n--- twin\n{expected}"
+        );
+    }
+}
+
+/// The report of a source with no request, empty when it is accepted.
+fn refused_or_empty(db: &mut DriverDataBase, name: &str, source: &str) -> String {
+    let file = load(db, name, source);
+    match prepare_file(db, file) {
+        Err(err) => err.located(db),
+        Ok(_) => diagnostics(db, file),
+    }
+}
+
+#[test]
+fn a_whole_type_error_of_an_expansion_is_where_the_twin_has_it_and_an_element_error_is_at_the_element()
+ {
+    // The arity and the result kind of `Pair2<u8, ${..ts}>` belong to the whole
+    // written type: the label of the twin is at the start of `Pair2<u8>` or
+    // `Pair2<u8, u8, u8>`, and the generated program has its label at the start of
+    // the type the quotation wrote. An error of one element is at the text that
+    // wrote that element, and not at the whole type (see
+    // `an_element_expanded_after_a_written_prefix_is_located_at_its_own_text_as_the_twin_is`).
+    for (fields, twin_type) in [("", "Pair2<u8>"), ("a: u8, b: u8", "Pair2<u8, u8, u8>")] {
+        let source = format!(
+            r#"{PAIR_PRELUDE}
+struct R {{ {fields} }}
+impl Shape for R with (Leading)
+"#
+        );
+        let mut db = new_db();
+        let report = refused(&mut db, "whole_type", &source);
+        let twin = format!(
+            r#"struct Pair2<A, B> {{ first: A, second: B }}
+trait Shape {{ type S }}
+struct R {{ {fields} }}
+impl Shape for R {{ type S = {twin_type} }}
+"#
+        );
+        let mut db = new_db();
+        let expected = refused(&mut db, "whole_type_twin", &twin);
+        assert!(
+            label_text(&expected, "whole_type_twin", &twin).starts_with(twin_type),
+            "the twin's label is at the whole type `{twin_type}`: {expected}"
+        );
+        assert!(
+            label_text(&report, "whole_type", &source).starts_with("Pair2<u8, ${..ts}>"),
+            "the label is at the whole written type: {report}"
+        );
+    }
+}
