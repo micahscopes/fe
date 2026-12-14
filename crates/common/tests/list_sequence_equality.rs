@@ -3,7 +3,9 @@
 
 use std::hash::{Hash, Hasher};
 
-use fe_common::persistent_list::PersistentList;
+use fe_common::persistent_list::{
+    Debit, ExpansionLedger, LedgerExhausted, ListTooLong, PersistentList, StepLedger,
+};
 use rustc_hash::FxHasher;
 
 /// An element with an identity (what it says) and an origin (where it was
@@ -16,6 +18,23 @@ struct Part {
 }
 
 type List = PersistentList<Part>;
+
+/// A debit from a fresh ledger that one concatenation cannot exhaust. The laws
+/// below are about equality and hashing, not about the budget; the budget has
+/// its own tests at the end.
+fn paid() -> Debit {
+    Debit::charge(&mut StepLedger::unlimited(), usize::MAX).unwrap()
+}
+
+trait Cat: Sized {
+    fn cat(&self, other: &Self) -> Result<Self, ListTooLong>;
+}
+
+impl<T: Hash> Cat for PersistentList<T> {
+    fn cat(&self, other: &Self) -> Result<Self, ListTooLong> {
+        self.concat(other, paid())
+    }
+}
 
 fn part(text: u32, origin: u32) -> Part {
     Part { text, origin }
@@ -37,7 +56,7 @@ fn one(part: Part) -> List {
 
 fn left_fold(items: &[Part]) -> List {
     items.iter().fold(PersistentList::new(), |list, item| {
-        list.concat(&one(*item)).unwrap()
+        list.cat(&one(*item)).unwrap()
     })
 }
 
@@ -46,7 +65,7 @@ fn right_fold(items: &[Part]) -> List {
         .iter()
         .rev()
         .fold(PersistentList::new(), |list, item| {
-            one(*item).concat(&list).unwrap()
+            one(*item).cat(&list).unwrap()
         })
 }
 
@@ -56,7 +75,7 @@ fn balanced_fold(items: &[Part]) -> List {
         [only] => one(*only),
         _ => {
             let (front, back) = items.split_at(items.len() / 2);
-            balanced_fold(front).concat(&balanced_fold(back)).unwrap()
+            balanced_fold(front).cat(&balanced_fold(back)).unwrap()
         }
     }
 }
@@ -66,7 +85,7 @@ fn balanced_fold(items: &[Part]) -> List {
 fn doubled(element: Part, times: u32) -> List {
     let mut list = one(element);
     for _ in 0..times {
-        list = list.concat(&list).unwrap();
+        list = list.cat(&list).unwrap();
     }
     list
 }
@@ -102,7 +121,7 @@ fn left_right_and_balanced_folds_of_the_same_elements_are_one_value() {
 #[test]
 fn every_grouping_of_four_elements_is_one_value() {
     let [a, b, c, d] = [0, 1, 2, 3].map(|n| one(part(n, n)));
-    let cat = |x: &List, y: &List| x.concat(y).unwrap();
+    let cat = |x: &List, y: &List| x.cat(y).unwrap();
     let groupings = [
         cat(&cat(&cat(&a, &b), &c), &d),
         cat(&cat(&a, &cat(&b, &c)), &d),
@@ -120,15 +139,15 @@ fn the_empty_list_on_either_side_changes_neither_equality_nor_hash() {
     let empty = List::new();
     let items = parts(40);
     for list in [left_fold(&items), right_fold(&items), balanced_fold(&items)] {
-        let before = empty.concat(&list).unwrap();
-        let after = list.concat(&empty).unwrap();
-        let both = empty.concat(&list.concat(&empty).unwrap()).unwrap();
+        let before = empty.cat(&list).unwrap();
+        let after = list.cat(&empty).unwrap();
+        let both = empty.cat(&list.cat(&empty).unwrap()).unwrap();
         for other in [&before, &after, &both] {
             assert_same_value(&list, other);
             assert_same_value(&left_fold(&items), other);
         }
     }
-    let nothing = empty.concat(&empty).unwrap();
+    let nothing = empty.cat(&empty).unwrap();
     assert_same_value(&nothing, &empty);
     assert_same_value(&nothing, &left_fold(&[]));
     assert_different_value(&empty, &one(part(0, 0)));
@@ -175,7 +194,7 @@ fn a_different_origin_is_a_different_value_in_every_grouping() {
 #[test]
 fn a_longer_list_and_an_unequal_tail_are_different_values() {
     let items = parts(64);
-    let longer = left_fold(&items).concat(&one(part(64, 1064))).unwrap();
+    let longer = left_fold(&items).cat(&one(part(64, 1064))).unwrap();
     assert_different_value(&left_fold(&items), &longer);
     assert_different_value(&balanced_fold(&items), &longer);
     let mut other_tail = items.clone();
@@ -213,23 +232,23 @@ fn doubled_lists_built_separately_and_grouped_differently_are_one_value() {
     assert_eq!(whole.len(), 1usize << 62);
     let groupings = [
         doubled(x, 62),
-        doubled(x, 61).concat(&doubled(x, 61)).unwrap(),
+        doubled(x, 61).cat(&doubled(x, 61)).unwrap(),
         doubled(x, 61)
-            .concat(&doubled(x, 60))
+            .cat(&doubled(x, 60))
             .unwrap()
-            .concat(&doubled(x, 60))
+            .cat(&doubled(x, 60))
             .unwrap(),
         doubled(x, 60)
-            .concat(&doubled(x, 60).concat(&doubled(x, 61)).unwrap())
+            .cat(&doubled(x, 60).cat(&doubled(x, 61)).unwrap())
             .unwrap(),
         // The binary expansion of 2^62: pieces of 2^61, 2^60, .. 2^0 and one
         // more single element.
         (0..=61)
             .rev()
             .fold(PersistentList::new(), |list, times| {
-                list.concat(&doubled(x, times)).unwrap()
+                list.cat(&doubled(x, times)).unwrap()
             })
-            .concat(&one(x))
+            .cat(&one(x))
             .unwrap(),
     ];
     for (index, other) in groupings.iter().enumerate() {
@@ -246,8 +265,8 @@ fn doubled_lists_built_separately_and_grouped_differently_are_one_value() {
 fn a_repeated_element_shifted_by_one_is_compared_without_expansion() {
     let x = part(7, 70);
     for times in [10, 40, 61] {
-        let front = one(x).concat(&doubled(x, times)).unwrap();
-        let back = doubled(x, times).concat(&one(x)).unwrap();
+        let front = one(x).cat(&doubled(x, times)).unwrap();
+        let back = doubled(x, times).cat(&one(x)).unwrap();
         let (equal, work) = front.equal_counting_work(&back);
         assert!(equal, "{times} doublings");
         assert!(work <= 50_000, "{times} doublings: {work} steps");
@@ -260,9 +279,9 @@ fn compressed_lists_with_an_unequal_tail_or_origin_differ_in_bounded_work() {
     let x = part(7, 70);
     let y = part(7, 71);
     let base = doubled(x, 62);
-    let with_x = base.concat(&one(x)).unwrap();
-    let with_y = base.concat(&one(y)).unwrap();
-    let front_y = one(y).concat(&base).unwrap();
+    let with_x = base.cat(&one(x)).unwrap();
+    let with_y = base.cat(&one(y)).unwrap();
+    let front_y = one(y).cat(&base).unwrap();
     for (a, b) in [
         (&with_x, &with_y),
         (&with_y, &with_x),
@@ -277,14 +296,14 @@ fn compressed_lists_with_an_unequal_tail_or_origin_differ_in_bounded_work() {
     // The same list with one element somewhere in the middle changed. The
     // lists are built from different nodes, so the digests decide.
     let middle_a = doubled(x, 50)
-        .concat(&one(x))
+        .cat(&one(x))
         .unwrap()
-        .concat(&doubled(x, 50))
+        .cat(&doubled(x, 50))
         .unwrap();
     let middle_b = doubled(x, 50)
-        .concat(&one(y))
+        .cat(&one(y))
         .unwrap()
-        .concat(&doubled(x, 50))
+        .cat(&doubled(x, 50))
         .unwrap();
     let (equal, work) = middle_a.equal_counting_work(&middle_b);
     assert!(!equal);
@@ -320,4 +339,249 @@ fn a_deep_spine_equals_the_same_elements_grouped_the_other_way() {
     first_changed[0].text += 1;
     assert_different_value(&left, &right_fold(&first_changed));
     drop((left, right, changed, first_changed));
+}
+
+// The bound of the exact comparison: at most 8n + 1 counted steps for two
+// lists of n occurrences, however the two lists are stored.
+
+/// `list` joined to itself `times` times.
+fn double_from(list: &List, times: u32) -> List {
+    (0..times).fold(list.clone(), |list, _| list.cat(&list).unwrap())
+}
+
+/// A block of 16 distinct elements, built balanced. Every call builds its own
+/// nodes.
+fn block() -> List {
+    balanced_fold(&parts(16))
+}
+
+#[test]
+fn spines_of_one_shared_block_in_opposite_groupings_compare_within_8n_plus_1() {
+    // A left spine and a right spine of 2000 copies of one block of 16
+    // elements: the offset route alone needs about h^2 / 2 = 2 000 000 tasks
+    // for n = 32 000 elements and gives up after 2n.
+    const BLOCKS: usize = 2000;
+    let (b_left, b_right) = (block(), block());
+    let mut left = b_left.clone();
+    let mut right = b_right.clone();
+    for _ in 1..BLOCKS {
+        left = left.cat(&b_left).unwrap();
+        right = b_right.cat(&right).unwrap();
+    }
+    let n = left.len();
+    assert_eq!(n, 16 * BLOCKS);
+    let (equal, work) = left.equal_counting_work(&right);
+    eprintln!("spines of {BLOCKS} blocks, n = {n}: {work} steps");
+    assert!(equal);
+    assert!(work <= 8 * n + 1, "{work} steps for n = {n}");
+    assert_same_value(&left, &right);
+    // One element of the last block changed: unequal, and decided at once.
+    let mut changed = parts(16);
+    changed[15].origin += 1;
+    let b_changed = balanced_fold(&changed);
+    let other = (2..BLOCKS).fold(b_right.clone(), |tail, _| b_right.cat(&tail).unwrap());
+    let other = other.cat(&b_changed).unwrap();
+    let (equal, work) = left.equal_counting_work(&other);
+    assert!(!equal);
+    assert!(work <= 8 * n + 1, "{work} steps for n = {n}");
+}
+
+/// The comparison of `m + 1` blocks of `m` equal elements with `m` blocks of
+/// `m + 1` equal elements, `m = 2^k`, each stored in `2k + 2` nodes. Both hold
+/// `m (m + 1)` copies of the element. `last` is the final element of the second
+/// list.
+fn coprime_blocks(k: u32, x: Part, last: Part) -> (List, List) {
+    let block_m = doubled(x, k);
+    let first = double_from(&block_m, k).cat(&block_m).unwrap();
+    let block_m1 = doubled(x, k).cat(&one(last)).unwrap();
+    let second = double_from(&block_m1, k);
+    (first, second)
+}
+
+#[test]
+fn blocks_of_coprime_lengths_compare_within_8n_plus_1_and_show_the_offset_cost() {
+    let x = part(7, 70);
+    for k in [3u32, 8, 10] {
+        let m = 1usize << k;
+        let (first, second) = coprime_blocks(k, x, x);
+        let n = m * (m + 1);
+        assert_eq!(first.len(), n);
+        assert_eq!(second.len(), n);
+        let (equal, work) = first.equal_counting_work(&second);
+        eprintln!("coprime blocks, k = {k}, n = {n}: {work} steps");
+        assert!(equal, "k = {k}");
+        assert!(work <= 8 * n + 1, "k = {k}: {work} steps for n = {n}");
+        // Every one of the 2m relative positions of a block of one list inside
+        // a block of the other is compared: the stored size is 4k + 4 nodes and
+        // the work is not bounded by it.
+        if k >= 8 {
+            assert!(work >= 2 * m, "k = {k}: only {work} steps");
+        }
+        assert_same_value(&first, &second);
+    }
+}
+
+// Collision controls. An element whose hash is constant makes every list of one
+// length have the same digest, so the digest can no longer tell two lists
+// apart. Equality must come from the elements.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Collide(u32);
+
+impl Hash for Collide {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u8(0);
+    }
+}
+
+fn digest_of<T>(list: &PersistentList<T>) -> u64 {
+    let mut hasher = FxHasher::default();
+    list.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn collide_fold(values: &[u32], grouping: u32) -> PersistentList<Collide> {
+    let items: Vec<PersistentList<Collide>> = values
+        .iter()
+        .map(|v| PersistentList::singleton(Collide(*v)))
+        .collect();
+    match grouping {
+        0 => items
+            .iter()
+            .fold(PersistentList::new(), |list, item| list.cat(item).unwrap()),
+        1 => items
+            .iter()
+            .rev()
+            .fold(PersistentList::new(), |list, item| item.cat(&list).unwrap()),
+        _ => values.iter().map(|v| Collide(*v)).collect(),
+    }
+}
+
+#[test]
+fn equal_digests_never_prove_equality_in_folds() {
+    let values: Vec<u32> = (0..100).collect();
+    let mut other = values.clone();
+    other[61] += 1000;
+    for (a, b) in [(0, 0), (0, 1), (1, 2), (2, 0)] {
+        let (first, second) = (collide_fold(&values, a), collide_fold(&other, b));
+        assert_eq!(digest_of(&first), digest_of(&second), "the digests collide");
+        let (equal, work) = first.equal_counting_work(&second);
+        assert!(!equal, "groupings {a} and {b}");
+        assert!(work <= 8 * 100 + 1, "{work} steps");
+        assert!(first != second);
+        // The same elements in another grouping are still equal.
+        assert!(first == collide_fold(&values, b));
+    }
+}
+
+#[test]
+fn equal_digests_never_prove_equality_in_compressed_lists() {
+    let one_c = |v| PersistentList::singleton(Collide(v));
+    let base = (0..62).fold(one_c(1), |list, _| list.cat(&list).unwrap());
+    // 2^62 occurrences of one element, and the same with the last one changed,
+    // grouped as the binary expansion of 2^62.
+    let pieces = (1..=61).rev().fold(PersistentList::new(), |list, times| {
+        let piece = (0..times).fold(one_c(1), |p, _| p.cat(&p).unwrap());
+        list.cat(&piece).unwrap()
+    });
+    let same = pieces.cat(&one_c(1)).unwrap().cat(&one_c(1)).unwrap();
+    let changed = pieces.cat(&one_c(1)).unwrap().cat(&one_c(2)).unwrap();
+    assert_eq!(same.len(), 1usize << 62);
+    assert_eq!(digest_of(&base), digest_of(&changed));
+    let (equal, work) = base.equal_counting_work(&same);
+    assert!(equal);
+    assert!(work <= 50_000, "{work} steps");
+    let (equal, work) = base.equal_counting_work(&changed);
+    assert!(!equal, "the last element differs");
+    assert!(work <= 50_000, "{work} steps");
+}
+
+#[test]
+fn equal_digests_never_prove_equality_in_the_coprime_family() {
+    // With a constant hash every pair of these lists has the same digest, so
+    // only the elements can tell the changed list apart.
+    let k = 8;
+    let m = 1usize << k;
+    let n = m * (m + 1);
+    let one_c = |v| PersistentList::singleton(Collide(v));
+    let doubled_c = |v, times: u32| (0..times).fold(one_c(v), |l, _| l.cat(&l).unwrap());
+    let block_m = doubled_c(1, k);
+    let first = (0..k)
+        .fold(block_m.clone(), |l, _| l.cat(&l).unwrap())
+        .cat(&block_m)
+        .unwrap();
+    let build_second = |last| {
+        let block = doubled_c(1, k).cat(&one_c(last)).unwrap();
+        (0..k).fold(block, |l, _| l.cat(&l).unwrap())
+    };
+    let (same, changed) = (build_second(1), build_second(2));
+    assert_eq!(digest_of(&first), digest_of(&changed));
+    let (equal, work) = first.equal_counting_work(&same);
+    assert!(equal);
+    assert!(work <= 8 * n + 1, "{work} steps");
+    // The changed element is the last of every block of the second list.
+    let (equal, work) = first.equal_counting_work(&changed);
+    assert!(!equal);
+    assert!(work <= 8 * n + 1, "{work} steps");
+}
+
+// The invariant: a list is never longer than the amount debited for it.
+
+fn ledger_debit(ledger: &mut StepLedger, amount: usize) -> Result<Debit, LedgerExhausted> {
+    Debit::charge(ledger, amount)
+}
+
+#[test]
+fn a_ledger_refuses_a_debit_past_its_limit_and_keeps_its_total() {
+    let mut ledger = StepLedger::new(10);
+    assert!(ledger_debit(&mut ledger, 6).is_ok());
+    assert!(ledger_debit(&mut ledger, 5).is_err());
+    assert_eq!(ledger.used(), 6);
+    assert!(ledger_debit(&mut ledger, 4).is_ok());
+    assert_eq!(ledger.debit(1), Err(LedgerExhausted));
+    assert_eq!(ledger.used(), 10);
+    assert!(ledger_debit(&mut StepLedger::unlimited(), usize::MAX).is_ok());
+    let mut full = StepLedger::unlimited();
+    assert!(ledger_debit(&mut full, usize::MAX).is_ok());
+    assert!(
+        ledger_debit(&mut full, 1).is_err(),
+        "the total must not wrap"
+    );
+}
+
+#[test]
+#[should_panic(expected = "was debited only")]
+fn a_debit_that_does_not_cover_the_result_is_refused() {
+    let [a, b, c] = [1, 2, 3].map(|n| one(part(n, n)));
+    let two = a.cat(&b).unwrap();
+    let debit = ledger_debit(&mut StepLedger::unlimited(), 2).unwrap();
+    // Three occurrences were debited as two.
+    let _ = two.concat(&c, debit);
+}
+
+#[test]
+fn an_empty_operand_needs_no_coverage_and_uses_no_debit() {
+    let list = left_fold(&parts(5));
+    let debit = ledger_debit(&mut StepLedger::unlimited(), 0).unwrap();
+    assert!(list.concat(&List::new(), debit).unwrap().ptr_eq(&list));
+}
+
+#[test]
+fn doubling_with_a_real_ledger_stops_before_the_list_outgrows_the_charge() {
+    // Each doubling debits the length of its result. A ledger of 1000 pays for
+    // 2 + 4 + .. + 512 = 1022 > 1000 only up to the 8th doubling.
+    let mut ledger = StepLedger::new(1000);
+    let mut list = one(part(1, 1));
+    let mut doublings = 0;
+    loop {
+        let Ok(debit) = Debit::charge(&mut ledger, list.len() * 2) else {
+            break;
+        };
+        list = list.concat(&list, debit).unwrap();
+        doublings += 1;
+    }
+    assert_eq!(doublings, 8);
+    assert_eq!(list.len(), 256);
+    assert!(list.len() <= ledger.used());
+    assert!(ledger.used() <= 1000);
 }
