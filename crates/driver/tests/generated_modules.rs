@@ -46,7 +46,8 @@ fn module_publishes_once() {
         (Stage::Prepared, 1),
     ] {
         let top = db.top_mod_in(file, stage);
-        let published = top.all_funcs(&db).into_iter().filter(|func| {
+        let functions = top.all_funcs(&db);
+        let published = functions.iter().filter(|func| {
             func.name(&db)
                 .to_opt()
                 .is_some_and(|name| name.data(&db) == "twice")
@@ -412,8 +413,9 @@ fn module_publishes_once_variants() {
             assert!(plan.module_items().is_some());
             let placements: Vec<_> = top
                 .all_mods(&db)
-                .into_iter()
+                .iter()
                 .filter(|module| module.name(&db).to_opt().unwrap().data(&db) == name)
+                .copied()
                 .collect();
             assert_eq!(placements.len(), 1, "{stage:?}: {name}");
             for member in ["twice", "LIMIT"] {
@@ -1187,7 +1189,8 @@ const fn result() -> u256 {
     let top = db.top_mod(file);
     let find_trait = |name| {
         top.all_traits(&db)
-            .into_iter()
+            .iter()
+            .copied()
             .find(|trait_| trait_.name(&db).to_opt().unwrap().data(&db) == name)
             .unwrap_or_else(|| panic!("missing generated trait {name}"))
     };
@@ -1206,9 +1209,9 @@ const fn result() -> u256 {
             .collect::<Vec<_>>()
     };
     let service = find_trait("Service");
-    assert_eq!(method_names(*service), ["zero", "first", "last"]);
-    assert!(method_names(*find_trait("NoMembers")).is_empty());
-    assert_eq!(method_names(*find_trait("OnlyMember")), ["only"]);
+    assert_eq!(method_names(service), ["zero", "first", "last"]);
+    assert!(method_names(find_trait("NoMembers")).is_empty());
+    assert_eq!(method_names(find_trait("OnlyMember")), ["only"]);
 
     let methods: Vec<_> = service.methods(&db).collect();
     assert!(methods.iter().all(|method| method.body(&db).is_none()));
@@ -1225,7 +1228,8 @@ const fn result() -> u256 {
 
     let find_record = |name| {
         top.all_structs(&db)
-            .into_iter()
+            .iter()
+            .copied()
             .find(|record| record.name(&db).to_opt().unwrap().data(&db) == name)
             .unwrap_or_else(|| panic!("missing generated record {name}"))
     };
@@ -1236,7 +1240,7 @@ const fn result() -> u256 {
         ("Pair", &["x", "flag"][..]),
         ("Record", &["x", "y", "z"][..]),
     ] {
-        let fields: Vec<_> = hir::hir_def::FieldParent::Struct(*find_record(name))
+        let fields: Vec<_> = hir::hir_def::FieldParent::Struct(find_record(name))
             .fields(&db)
             .map(|field| field.name(&db).unwrap().data(&db).as_str())
             .collect();
@@ -1247,7 +1251,8 @@ const fn result() -> u256 {
 
     let find_enum = |name| {
         top.all_enums(&db)
-            .into_iter()
+            .iter()
+            .copied()
             .find(|enum_| enum_.name(&db).to_opt().unwrap().data(&db) == name)
             .unwrap_or_else(|| panic!("missing generated enum {name}"))
     };
