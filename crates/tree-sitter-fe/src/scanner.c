@@ -515,9 +515,16 @@ static bool scan_quote_keyword(TSLexer *lexer) {
     if (!skip_quote_trivia(lexer, false)) return false;
     return lexer->lookahead == '{';
   }
-  // `quote type { .. }` quotes types.
-  if (lexer->lookahead == 't') {
-    if (!scan_word(lexer, "type")) return false;
+  // Explicit list heads are contextual and require a following body.
+  const char *list_head = NULL;
+  switch (lexer->lookahead) {
+    case 't': list_head = "type"; break;
+    case 'p': list_head = "params"; break;
+    case 'f': list_head = "fields"; break;
+    case 'v': list_head = "variants"; break;
+  }
+  if (list_head) {
+    if (!scan_word(lexer, list_head)) return false;
     if (!skip_quote_trivia(lexer, false)) return false;
     return lexer->lookahead == '{';
   }

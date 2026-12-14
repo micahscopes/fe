@@ -11,6 +11,19 @@ ast_node! {
     IntoIterator<Item=FuncParam>,
 }
 
+impl FuncParamList {
+    pub fn elements(&self) -> impl Iterator<Item = super::DeclListElement<FuncParam>> {
+        self.syntax()
+            .children()
+            .filter_map(super::DeclListElement::cast)
+    }
+
+    /// Whether this list is the body of a `quote params` expression.
+    pub fn is_braced(&self) -> bool {
+        support::token(self.syntax(), SK::LBrace).is_some()
+    }
+}
+
 ast_node! {
     /// A single parameter.
     /// `self`

@@ -7,7 +7,7 @@ use crate::{ExpectedKind, ParseError, SyntaxKind};
 use super::{
     ErrProof, Parser, ProbeKind, Recovery, define_scope,
     expr::{is_expr_start, parse_const_generic_expr, parse_expr, parse_expr_no_struct},
-    expr_atom::{BlockExprScope, LitExprScope},
+    expr_atom::{BlockExprScope, LitExprScope, parse_declaration_list_element},
     parse_list,
     pat::parse_pat_operand,
     path::{PathScope, is_path_segment},
@@ -24,14 +24,39 @@ impl super::Parse for FuncParamListScope {
     type Error = Recovery<ErrProof>;
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
-        parse_list(
+        parse_declared_parameters(
             parser,
-            false,
-            SyntaxKind::FuncParamList,
+            self.allow_self,
             (SyntaxKind::LParen, SyntaxKind::RParen),
-            |parser| parser.parse(FnParamScope::new(self.allow_self, false)),
         )
     }
+}
+
+define_scope! { pub(super) QuoteParamListScope, FuncParamList, (RBrace, Comma) }
+impl super::Parse for QuoteParamListScope {
+    type Error = Recovery<ErrProof>;
+
+    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+        parse_declared_parameters(parser, false, (SyntaxKind::LBrace, SyntaxKind::RBrace))
+    }
+}
+
+fn parse_declared_parameters<S: TokenStream>(
+    parser: &mut Parser<S>,
+    allow_self: bool,
+    brackets: (SyntaxKind, SyntaxKind),
+) -> Result<(), Recovery<ErrProof>> {
+    parse_list(
+        parser,
+        false,
+        SyntaxKind::FuncParamList,
+        brackets,
+        |parser| {
+            parse_declaration_list_element(parser, |parser| {
+                parser.parse(FnParamScope::new(allow_self, false))
+            })
+        },
+    )
 }
 
 define_scope! {
@@ -891,7 +916,7 @@ fn skip_braces<S: TokenStream>(parser: &mut Parser<S>) -> bool {
 /// the rule for a list, which reports it.
 fn splice_ends_predicate<S: TokenStream>(parser: &mut Parser<S>) -> bool {
     parser.dry_run(|p| {
-        p.parse(super::expr_atom::QuoteHoleScope::default())
+        p.parse(super::expr_atom::QuoteHoleScope::new(true))
             .is_err()
             || matches!(
                 p.current_kind_same_line(),

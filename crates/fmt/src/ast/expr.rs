@@ -549,7 +549,10 @@ impl ToDoc for ast::QuoteExpr {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let alloc = &ctx.alloc;
 
-        if self.item_list().is_none() {
+        let declaration_list = self.param_list().is_some()
+            || self.field_list().is_some()
+            || self.variant_list().is_some();
+        if self.item_list().is_none() && !declaration_list {
             return alloc.text(ctx.snippet(self.syntax().text_range()));
         }
 
@@ -561,11 +564,25 @@ impl ToDoc for ast::QuoteExpr {
                 if let Some(items) = ast::QuoteItemList::cast(node.clone()) {
                     return Some(TokenPiece::new(items.to_doc(ctx)).space_before());
                 }
+                let list = ast::FuncParamList::cast(node.clone())
+                    .map(|list| list.to_doc(ctx))
+                    .or_else(|| {
+                        ast::RecordFieldDefList::cast(node.clone()).map(|list| list.to_doc(ctx))
+                    })
+                    .or_else(|| {
+                        ast::VariantDefList::cast(node.clone()).map(|list| list.to_doc(ctx))
+                    });
+                if let Some(list) = list {
+                    return Some(TokenPiece::new(list).space_before());
+                }
                 ast::QuoteOpenList::cast(node).map(|list| {
                     TokenPiece::new(alloc.text(ctx.snippet(list.syntax().text_range())))
                 })
             },
-            |_| None,
+            |token| {
+                (declaration_list && matches!(token.text(), "params" | "fields" | "variants"))
+                    .then(|| TokenPiece::new(alloc.text(ctx.token(&token))).space_before())
+            },
         )
     }
 }

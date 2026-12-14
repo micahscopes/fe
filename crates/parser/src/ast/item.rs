@@ -907,6 +907,12 @@ ast_node! {
     IntoIterator<Item=RecordFieldDef>
 }
 impl RecordFieldDefList {
+    pub fn elements(&self) -> impl Iterator<Item = super::DeclListElement<RecordFieldDef>> {
+        self.syntax()
+            .children()
+            .filter_map(super::DeclListElement::cast)
+    }
+
     /// Returns `true` if this is the field list of a tuple struct.
     pub fn is_tuple(&self) -> bool {
         self.syntax().kind() == SK::TupleFieldDefList
@@ -960,6 +966,14 @@ ast_node! {
     pub struct VariantDefList,
     SK::VariantDefList,
     IntoIterator<Item=VariantDef>
+}
+
+impl VariantDefList {
+    pub fn elements(&self) -> impl Iterator<Item = super::DeclListElement<VariantDef>> {
+        self.syntax()
+            .children()
+            .filter_map(super::DeclListElement::cast)
+    }
 }
 
 ast_node! {

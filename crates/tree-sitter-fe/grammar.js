@@ -48,7 +48,7 @@ module.exports = grammar({
   ],
 
   word: $ => $.identifier,
-  inline: $ => [$._quoted_name],
+  inline: $ => [$._quoted_name, $._quote_splice, $._spread_quote_splice],
 
   supertypes: $ => [
     $._type,
@@ -254,9 +254,11 @@ module.exports = grammar({
 
     parameter_list: $ => seq(
       '(',
-      sepTrailing($.parameter, ','),
+      sepTrailing($._parameter_list_element, ','),
       ')',
     ),
+
+    _parameter_list_element: $ => choice($.parameter, $._spread_quote_splice),
 
     parameter: $ => choice(
       // spread parameter: `..A`, the parameters a shape lists
@@ -333,7 +335,7 @@ module.exports = grammar({
 
     record_field_def_list: $ => seq(
       '{',
-      sepTrailing($._record_field_def_item, ','),
+      sepTrailing(choice($._record_field_def_item, $._spread_quote_splice), ','),
       '}',
     ),
 
@@ -364,7 +366,7 @@ module.exports = grammar({
 
     variant_def_list: $ => seq(
       '{',
-      sepTrailing($.variant_def, ','),
+      sepTrailing(choice($.variant_def, $._spread_quote_splice), ','),
       '}',
     ),
 
@@ -538,7 +540,7 @@ module.exports = grammar({
         $.trait_type_item,
         $.trait_const_item,
         $.trait_uses_item,
-        $.quote_splice,
+        $._quote_splice,
         $.trait_shape_item,
       )),
       '}',
@@ -622,7 +624,7 @@ module.exports = grammar({
 
     impl_item_list: $ => seq(
       '{',
-      repeat(choice($.function_definition, $.impl_const_item, $.quote_splice)),
+      repeat(choice($.function_definition, $.impl_const_item, $._quote_splice)),
       '}',
     ),
 
@@ -681,7 +683,7 @@ module.exports = grammar({
         seq(
           '{',
           optional($.inner_attribute_list),
-          repeat($._item),
+          repeat(choice($._item, $._terminated_quote_splice)),
           '}',
         ),
         seq(
@@ -711,7 +713,7 @@ module.exports = grammar({
       '{',
       // An extern function has no body, so a block in its `where` clause is
       // always a condition.
-      repeat(alias($._function_signature, $.function_definition)),
+      repeat(choice(alias($._function_signature, $.function_definition), $._quote_splice)),
       '}',
     ),
 
@@ -806,7 +808,7 @@ module.exports = grammar({
 
     where_clause: $ => seq(
       'where',
-      sep1(choice($.where_predicate, $.where_const_predicate, $.quote_splice), ','),
+      sep1(choice($.where_predicate, $.where_const_predicate, $._quote_splice), ','),
       optional(','),
     ),
 
@@ -823,7 +825,7 @@ module.exports = grammar({
     // ==================== TYPES ====================
 
     _type: $ => choice(
-      $.quote_splice,
+      $._quote_splice,
       $.path_type,
       $.trait_family_type,
       $.tuple_type,
@@ -885,7 +887,7 @@ module.exports = grammar({
 
     _expression: $ => choice(
       $.quote_expression,
-      $.quote_splice,
+      $._quote_splice,
       $.binary_expression,
       $.unary_expression,
       $.cast_expression,
@@ -1120,7 +1122,7 @@ module.exports = grammar({
     field_expression: $ => prec.left(PREC.POSTFIX, seq(
       field('value', $._expression),
       '.',
-      field('field', choice($.identifier, $.integer_literal, $.quote_splice)),
+      field('field', choice($.identifier, $.integer_literal, $._quote_splice)),
     )),
 
     try_expression: $ => prec(PREC.POSTFIX, seq(
@@ -1171,7 +1173,7 @@ module.exports = grammar({
         ':',
         field('value', $._expression),
       ),
-      field('value', choice($.identifier, $.quote_splice)),
+      field('value', choice($.identifier, $._quote_splice)),
     ),
 
     tuple_expression: $ => seq(
@@ -1212,7 +1214,7 @@ module.exports = grammar({
     // for the quote keyword where a condition starts. They are aliased to the
     // node names of the ordinary forms.
     _condition_operand: $ => choice(
-      $.quote_splice,
+      $._quote_splice,
       alias($._condition_unary_expression, $.unary_expression),
       alias($._condition_cast_expression, $.cast_expression),
       alias($._condition_call_expression, $.call_expression),
@@ -1289,7 +1291,7 @@ module.exports = grammar({
     _condition_field_expression: $ => prec.left(PREC.POSTFIX, seq(
       field('value', $._condition_operand),
       '.',
-      field('field', choice($.identifier, $.integer_literal, $.quote_splice)),
+      field('field', choice($.identifier, $.integer_literal, $._quote_splice)),
     )),
 
     _condition_try_expression: $ => prec(PREC.POSTFIX, seq(
@@ -1366,7 +1368,7 @@ module.exports = grammar({
     // Condition expression atoms excluding let-conditions and condition-specific
     // binary operator nodes.
     _condition_atom_no_let: $ => choice(
-      $.quote_splice,
+      $._quote_splice,
       alias($._condition_unary_expression, $.unary_expression),
       alias($._condition_cast_expression, $.cast_expression),
       alias($._condition_call_expression, $.call_expression),
@@ -1440,7 +1442,7 @@ module.exports = grammar({
     // let-condition rhs allows tighter operators but excludes top-level `&&`
     // and `||` to match compiler parsing behavior.
     _condition_let_value: $ => choice(
-      $.quote_splice,
+      $._quote_splice,
       $.condition_binary_expression_let_value,
       alias($._condition_unary_expression, $.unary_expression),
       alias($._condition_cast_expression, $.cast_expression),
@@ -1499,7 +1501,7 @@ module.exports = grammar({
 
     match_arm_list: $ => seq(
       '{',
-      repeat(choice($.match_arm, $._terminated_quote_splice, seq($.quote_splice, ','))),
+      repeat(choice($.match_arm, $._terminated_quote_splice, seq($._quote_splice, ','))),
       '}',
     ),
 
@@ -1543,12 +1545,17 @@ module.exports = grammar({
       seq(
         alias($._quote_keyword, 'quote'),
         optional('!'),
-        'type',
-        $._quote_enter,
-        field('body', $.quote_type_list),
+        choice(
+          seq('type', $._quote_enter, field('body', $.quote_type_list)),
+          seq('params', $._quote_enter, field('body', $.quote_param_list)),
+          seq('fields', $._quote_enter, field('body', $.record_field_def_list)),
+          seq('variants', $._quote_enter, field('body', $.variant_def_list)),
+        ),
         $._quote_leave,
       ),
     ),
+
+    quote_param_list: $ => seq('{', sepTrailing($._parameter_list_element, ','), '}'),
 
     quote_type_list: $ => seq('{', sepTrailing($._type, ','), '}'),
 
@@ -1571,7 +1578,7 @@ module.exports = grammar({
       '}',
     ),
 
-    _terminated_quote_splice: $ => seq($.quote_splice, $._terminator),
+    _terminated_quote_splice: $ => seq($._quote_splice, $._terminator),
 
     _quoted_member: $ => choice(
       seq(alias($._function_signature, $.function_definition), $._quote_signature_end),
@@ -1582,9 +1589,21 @@ module.exports = grammar({
 
     _quoted_name: $ => choice($.identifier, $.quote_splice),
 
+    _spread_quote_splice: $ => alias($._marked_quote_splice, $.quote_splice),
+
+    _marked_quote_splice: $ => seq(
+      alias($._quote_splice_start, '$'),
+      '{',
+      field('spread', '..'),
+      field('value', $._expression),
+      '}',
+    ),
+
     quote_open_list: $ => seq('(', sepTrailing($.identifier, ','), ')'),
 
-    quote_splice: $ => seq(alias($._quote_splice_start, '$'), '{', optional(field('spread', '..')), field('value', $._expression), '}'),
+    _quote_splice: $ => choice($.quote_splice, $._spread_quote_splice),
+
+    quote_splice: $ => seq(alias($._quote_splice_start, '$'), '{', field('value', $._expression), '}'),
 
     with_expression: $ => seq(
       'with',
@@ -1739,7 +1758,7 @@ module.exports = grammar({
     // ==================== PATTERNS ====================
 
     _pattern: $ => choice(
-      $.quote_splice,
+      $._quote_splice,
       $.wildcard_pattern,
       $.rest_pattern,
       $.literal_pattern,

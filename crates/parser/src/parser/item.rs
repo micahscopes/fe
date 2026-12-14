@@ -84,7 +84,7 @@ impl super::Parse for ItemListScope {
             let start = parser.token_pos;
             let ok = if self.inside_mod && parser.quote_scope_depth() > 0 && parser.at_quote_hole()
             {
-                parser.parse_ok(super::expr_atom::QuoteHoleScope::default())?
+                parser.parse_ok(super::expr_atom::QuoteHoleScope::new(true))?
             } else {
                 parser.parse_ok(ItemScope::default())?
             };
@@ -729,7 +729,7 @@ impl super::Parse for EnumScope {
     }
 }
 
-define_scope! { VariantDefListScope, VariantDefList, (Comma, RBrace) }
+define_scope! { pub(super) VariantDefListScope, VariantDefList, (Comma, RBrace) }
 impl super::Parse for VariantDefListScope {
     type Error = Recovery<ErrProof>;
 
@@ -739,7 +739,11 @@ impl super::Parse for VariantDefListScope {
             true,
             SyntaxKind::VariantDefList,
             (SyntaxKind::LBrace, SyntaxKind::RBrace),
-            |parser| parser.parse(VariantDefScope::default()),
+            |parser| {
+                super::expr_atom::parse_declaration_list_element(parser, |parser| {
+                    parser.parse(VariantDefScope::default())
+                })
+            },
         )
     }
 }
@@ -1120,7 +1124,7 @@ fn parse_fn_item_block<S: TokenStream>(
         }
 
         if parser.at_quote_hole() {
-            parser.parse(super::expr_atom::QuoteHoleScope::default())?;
+            parser.parse(super::expr_atom::QuoteHoleScope::new(true))?;
             continue;
         }
 
@@ -1165,7 +1169,7 @@ fn parse_trait_item_block<S: TokenStream>(
         }
 
         if parser.at_quote_hole() {
-            parser.parse(super::expr_atom::QuoteHoleScope::default())?;
+            parser.parse(super::expr_atom::QuoteHoleScope::new(true))?;
             continue;
         }
 

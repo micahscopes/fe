@@ -7,10 +7,11 @@ use super::token_stream::LexicalToken;
 use super::{
     ErrProof, Parser, Recovery, define_scope,
     expr::{parse_condition_expr, parse_expr, parse_expr_no_struct},
-    item::ItemScope,
-    param::{ClosureParamListScope, ItemBlock, parse_where_clause_opt},
+    item::{ItemScope, VariantDefListScope},
+    param::{ClosureParamListScope, ItemBlock, QuoteParamListScope, parse_where_clause_opt},
     parse_list, parse_pat,
     stmt::parse_stmt,
+    struct_::RecordFieldDefListScope,
     token_stream::TokenStream,
     type_::parse_type,
 };
@@ -587,12 +588,19 @@ impl super::Parse for QuoteExprScope {
         if parser.current_kind() == Some(SyntaxKind::LParen) {
             parser.parse(QuoteOpenListScope::default())?;
         }
-        let types = parser.bump_if(SyntaxKind::TypeKw);
+        let list_head = QuoteListHead::at(parser);
+        if list_head.is_some() {
+            parser.bump();
+        }
         if parser.current_kind() != Some(SyntaxKind::LBrace) {
             return parser.error_and_recover("`quote` requires a body `{ ... }`");
         }
-        if types {
-            return parser.parse(QuoteTypeListScope::default());
+        match list_head {
+            Some(QuoteListHead::Types) => return parser.parse(QuoteTypeListScope::default()),
+            Some(QuoteListHead::Params) => return parser.parse(QuoteParamListScope::default()),
+            Some(QuoteListHead::Fields) => return parser.parse(RecordFieldDefListScope::default()),
+            Some(QuoteListHead::Variants) => return parser.parse(VariantDefListScope::default()),
+            None => {}
         }
         match quote_body_kind(parser) {
             QuoteBodyKind::Items => parser.parse(QuoteItemListScope::default()),
@@ -600,6 +608,26 @@ impl super::Parse for QuoteExprScope {
             QuoteBodyKind::Where => parser.parse(QuoteWhereScope::default()),
             QuoteBodyKind::Expr => parser.parse(BlockExprScope::default()),
             QuoteBodyKind::Pat => parser.parse(QuotePatScope::default()),
+        }
+    }
+}
+
+enum QuoteListHead {
+    Types,
+    Params,
+    Fields,
+    Variants,
+}
+
+impl QuoteListHead {
+    fn at<S: TokenStream>(parser: &mut Parser<S>) -> Option<Self> {
+        let token = parser.current_token()?;
+        match (token.syntax_kind(), token.text()) {
+            (SyntaxKind::TypeKw, _) => Some(Self::Types),
+            (SyntaxKind::Ident, "params") => Some(Self::Params),
+            (SyntaxKind::Ident, "fields") => Some(Self::Fields),
+            (SyntaxKind::Ident, "variants") => Some(Self::Variants),
+            _ => None,
         }
     }
 }
@@ -622,8 +650,7 @@ fn quote_opens_here<S: TokenStream>(parser: &mut Parser<S>) -> bool {
             let explicit = p.bump_if(SyntaxKind::Not);
             let opens_body = match p.current_kind() {
                 Some(SyntaxKind::LBrace) => explicit || !quote_body_looks_like_record_init(p),
-                // `quote type { T }` quotes types.
-                Some(SyntaxKind::TypeKw) => {
+                _ if QuoteListHead::at(p).is_some() => {
                     p.bump();
                     p.current_kind() == Some(SyntaxKind::LBrace)
                 }
@@ -1152,6 +1179,18 @@ pub(super) fn at_spread_hole<S: TokenStream>(parser: &mut Parser<S>) -> bool {
     parser.current_kind() == Some(SyntaxKind::Dollar)
         && parser.peek_n_non_trivia(3).as_slice()
             == [SyntaxKind::Dollar, SyntaxKind::LBrace, SyntaxKind::Dot2]
+}
+
+/// Parses a complete declaration-list element or a spread at that same level.
+pub(super) fn parse_declaration_list_element<S: TokenStream>(
+    parser: &mut Parser<S>,
+    element: impl FnOnce(&mut Parser<S>) -> Result<(), Recovery<ErrProof>>,
+) -> Result<(), Recovery<ErrProof>> {
+    if parser.at_quote_hole() && at_spread_hole(parser) {
+        parser.parse(QuoteHoleScope::new(true))
+    } else {
+        element(parser)
+    }
 }
 
 /// Parses `${ expr }`, or the list splice `${..expr}` where `spread` allows it,

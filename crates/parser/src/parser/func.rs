@@ -113,6 +113,10 @@ impl super::Parse for FuncSignatureScope {
         if self.fn_def_scope == FuncDefScope::TraitDef {
             recovery_tokens.push(SyntaxKind::TypeKw);
         }
+        // A splice can follow a bodyless signature in a quoted member list.
+        if body != ItemBlock::Required && parser.quote_scope_depth() > 0 {
+            recovery_tokens.push(SyntaxKind::Dollar);
+        }
         parser.set_scope_recovery_stack(&recovery_tokens);
 
         parser.find_and_pop_name(SyntaxKind::Func)?;

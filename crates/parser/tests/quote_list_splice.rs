@@ -173,3 +173,100 @@ fn an_ordinary_range_hole_and_other_programs_are_unchanged() {
             .all(|h| !h.is_spread())
     );
 }
+
+#[test]
+fn declaration_quote_heads_share_their_destination_elements() {
+    use fe_parser::ast::DeclListElement;
+
+    fn element_order<T>(elements: impl Iterator<Item = DeclListElement<T>>) -> Vec<bool> {
+        elements
+            .map(|element| matches!(element, DeclListElement::Spread(_)))
+            .collect()
+    }
+
+    for (head, literal, mixed) in [
+        (
+            "params",
+            "_ ${name}: u8",
+            "x: u8, ${..middle}, _ ${name}: u16,",
+        ),
+        (
+            "fields",
+            "pub ${name}: u8",
+            "x: u8, ${..middle}, pub ${name}: u16,",
+        ),
+        (
+            "variants",
+            "${name}",
+            "First, ${..middle}, ${name} { x: u16 },",
+        ),
+    ] {
+        for (entries, expected) in [
+            ("", &[][..]),
+            (literal, &[false][..]),
+            ("${..middle}", &[true][..]),
+            (mixed, &[false, true, false][..]),
+        ] {
+            let source = quote_wrapping(&format!("quote {head} {{ {entries} }}"));
+            let (root, errors) = parse(&source);
+            assert!(errors.is_empty(), "{source}: {errors:?}");
+            let quote = root.descendants().find_map(QuoteExpr::cast).unwrap();
+            let actual = match head {
+                "params" => element_order(quote.param_list().unwrap().elements()),
+                "fields" => element_order(quote.field_list().unwrap().elements()),
+                "variants" => element_order(quote.variant_list().unwrap().elements()),
+                _ => unreachable!(),
+            };
+            assert_eq!(actual, expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn declaration_spreads_are_complete_list_elements() {
+    let source = quote_wrapping(
+        r#"quote {
+    struct Record { ${..fields}, ${name}: u8 }
+    enum Choice { A, ${..variants}, ${name} { ${..fields} } }
+    trait Tr {
+        fn f(self, ${..params})
+        ${members}
+        ${..members}
+    }
+    impl Record {
+        ${..members}
+        fn g(self, _ ${name}: u8, ${..params}) {}
+    }
+    impl Tr for Record {
+        ${..members}
+    }
+}"#,
+    );
+    let (root, errors) = parse(&source);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        root.descendants()
+            .filter_map(QuoteHole::cast)
+            .filter(QuoteHole::is_spread)
+            .count(),
+        8
+    );
+
+    for invalid in [
+        "quote params { _ ${..name}: u8 }",
+        "quote fields { pub ${..name}: u8 }",
+        "quote variants { ${..variants}(u8) }",
+        "quote { fn f(x: ${..ty}) {} }",
+        "quote { fn f(${..params}: u8) {} }",
+        "quote { struct S { ${..fields}: u8 } }",
+        "quote { enum E { ${..variants} { f: u8 } } }",
+    ] {
+        let (_, errors) = parse(&quote_wrapping(invalid));
+        assert!(!errors.is_empty(), "{invalid}");
+    }
+
+    let (_, errors) = parse("fn ordinary(${..params}) {}");
+    assert!(!errors.is_empty());
+    let (_, errors) = parse("fn ordinary(params: u8, fields: u8, variants: u8) { params }");
+    assert!(errors.is_empty(), "{errors:?}");
+}

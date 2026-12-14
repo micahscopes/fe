@@ -4,6 +4,7 @@ use super::{
     ErrProof, Parser, Recovery,
     attr::parse_attr_list,
     define_scope,
+    expr_atom::parse_declaration_list_element,
     func::FuncScope,
     item::parse_vis_restriction,
     param::{ItemBlock, parse_generic_params_opt, parse_where_clause_opt},
@@ -64,7 +65,11 @@ impl super::Parse for RecordFieldDefListScope {
             true,
             SyntaxKind::RecordFieldDefList,
             (SyntaxKind::LBrace, SyntaxKind::RBrace),
-            |parser| parser.parse(RecordFieldDefScope::new(true)),
+            |parser| {
+                parse_declaration_list_element(parser, |parser| {
+                    parser.parse(RecordFieldDefScope::new(true))
+                })
+            },
         )
     }
 }

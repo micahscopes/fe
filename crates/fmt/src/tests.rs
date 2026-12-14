@@ -361,3 +361,53 @@ fn list_splices_and_type_quotes_keep_their_marker_and_roundtrip() {
         formatted
     );
 }
+
+#[test]
+fn declaration_list_quotes_and_spreads_roundtrip() {
+    let source = r#"const fn provider() {
+        quote params {}
+        quote params { _ ${name}:u8, ${..params} }
+        quote fields { pub ${name}:u8, ${..fields} }
+        quote variants { ${name}, Pair { x:u8, ${..fields} }, ${..variants} }
+        quote {
+            struct Record { ${..fields}, name:u8 }
+            enum Choice { ${..variants}, Item { ${..fields} } }
+            trait Tr {
+                fn f(self,${..params})
+                ${members}
+                ${..members}
+            }
+            impl Record {
+                ${..members}
+            }
+        }
+    }"#;
+    let config = crate::Config::default();
+    let formatted = crate::format_str(source, &config).expect("format declaration list quotes");
+    for text in [
+        "quote params {}",
+        "_ ${name}: u8",
+        "pub ${name}: u8",
+        "x: u8",
+        "self, ${..params}",
+        "${members}",
+        "${..members}",
+    ] {
+        assert!(formatted.contains(text), "{formatted}");
+    }
+    for marker in [
+        "${..params}",
+        "${..fields}",
+        "${..variants}",
+        "${..members}",
+    ] {
+        assert_eq!(
+            formatted.matches(marker).count(),
+            source.matches(marker).count(),
+            "{formatted}"
+        );
+    }
+    let (_, errors) = parser::parse_source_file(&formatted, parser::RecoveryMode::NoRecover);
+    assert!(errors.is_empty(), "{errors:#?}\n{formatted}");
+    assert_eq!(crate::format_str(&formatted, &config).unwrap(), formatted);
+}

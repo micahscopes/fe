@@ -1357,3 +1357,56 @@ fn quotation_and_recursive_type_function_parse_alike_in_both_frontends() {
         "tree-sitter now refuses {source}; make the frontends agree and drop this note"
     );
 }
+
+#[test]
+fn tree_sitter_agrees_on_declaration_list_quotations() {
+    let mut parser = new_parser();
+    for (source, spreads) in [
+        ("const fn m() { quote params {} }", 0),
+        ("const fn m() { quote fields { pub ${name}: u8 } }", 0),
+        ("const fn m() { quote variants { ${name} } }", 0),
+        (
+            "const fn m() { quote params { _ ${name}: u8, ${..ps} } }",
+            1,
+        ),
+        ("const fn m() { quote fields { ${..fs}, pub x: u8 } }", 1),
+        ("const fn m() { quote variants { A, ${..vs}, B } }", 1),
+        (
+            "const fn m() { quote { trait T { fn f(self, ${..ps})\n ${..ms} } } }",
+            2,
+        ),
+        ("const fn m() { quote { impl T { ${..ms} } } }", 1),
+        (
+            "const fn m() { quote { enum E { A { ${..fs} }, ${..vs} } } }",
+            2,
+        ),
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let errors = parse_errors(&mut parser, source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let tree = parser.parse(source, None).unwrap();
+        let sexp = tree.root_node().to_sexp();
+        assert!(sexp.contains("quote_expression"), "{source}: {sexp}");
+        let mut pending = vec![tree.root_node()];
+        let mut found_spreads = 0;
+        while let Some(node) = pending.pop() {
+            found_spreads += usize::from(
+                node.kind() == "quote_splice" && node.child_by_field_name("spread").is_some(),
+            );
+            let mut cursor = node.walk();
+            pending.extend(node.children(&mut cursor));
+        }
+        assert_eq!(found_spreads, spreads, "{source}: {sexp}");
+    }
+
+    for source in [
+        "const fn m() { quote params { _ ${..name}: u8 } }",
+        "const fn m() { quote fields { pub ${..name}: u8 } }",
+        "const fn m() { quote variants { ${..vs}(u8) } }",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(!errors.is_empty(), "{source}");
+        assert!(!parse_errors(&mut parser, source).is_empty(), "{source}");
+    }
+}

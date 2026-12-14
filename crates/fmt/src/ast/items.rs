@@ -466,7 +466,12 @@ impl ToDoc for ast::ItemList {
             match child {
                 NodeOrToken::Node(node) => {
                     after_module_request = is_module_request(&node);
-                    if let Some(item) = ast::Item::cast(node.clone()) {
+                    let doc = ast::Item::cast(node.clone())
+                        .map(|item| item.to_doc(ctx))
+                        .or_else(|| {
+                            ast::QuoteHole::cast(node.clone()).map(|hole| hole.to_doc(ctx))
+                        });
+                    if let Some(doc) = doc {
                         // Add newlines that were accumulated from whitespace
                         if !is_first {
                             // Collapse multiple blank lines to one
@@ -474,7 +479,7 @@ impl ToDoc for ast::ItemList {
                         }
                         pending_newlines = 0;
                         is_first = false;
-                        result = result.append(item.to_doc(ctx));
+                        result = result.append(doc);
                     } else {
                         result = result.append(alloc.text(ctx.snippet(node.text_range())));
                     }
@@ -805,24 +810,31 @@ impl ToDoc for ast::Func {
     }
 }
 
+impl<T: ToDoc> ToDoc for ast::DeclListElement<T> {
+    fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
+        match self {
+            Self::Element(item) => item.to_doc(ctx),
+            Self::Spread(hole) => hole.to_doc(ctx),
+        }
+    }
+}
+
 impl ToDoc for ast::FuncParamList {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let indent = ctx.config.indent_width as isize;
+        let cast = ast::DeclListElement::<ast::FuncParam>::cast;
+        if self.is_braced() {
+            return block_list_spaced_auto(ctx, self.syntax(), "{", "}", cast, indent, true);
+        }
         // No comma follows the `...` that ends a variadic function's
         // parameters.
         let variadic = self
-            .into_iter()
+            .elements()
             .last()
-            .is_some_and(|param| param.variadic_token().is_some());
-        block_list_auto(
-            ctx,
-            self.syntax(),
-            "(",
-            ")",
-            ast::FuncParam::cast,
-            indent,
-            !variadic,
-        )
+            .is_some_and(|element| {
+                matches!(element, ast::DeclListElement::Element(param) if param.variadic_token().is_some())
+            });
+        block_list_auto(ctx, self.syntax(), "(", ")", cast, indent, !variadic)
     }
 }
 
@@ -971,7 +983,7 @@ impl ToDoc for ast::RecordFieldDefList {
             self.syntax(),
             "{",
             "}",
-            ast::RecordFieldDef::cast,
+            ast::DeclListElement::<ast::RecordFieldDef>::cast,
             indent,
             true,
         )
@@ -1336,7 +1348,7 @@ impl ToDoc for ast::VariantDefList {
             self.syntax(),
             "{",
             "}",
-            ast::VariantDef::cast,
+            ast::DeclListElement::<ast::VariantDef>::cast,
             indent,
             true,
         )
@@ -1376,7 +1388,7 @@ impl ToDoc for ast::VariantDef {
                 }
 
                 // Format struct variant with max_width_group
-                let field_docs: Vec<_> = fields.into_iter().map(|f| f.to_doc(ctx)).collect();
+                let field_docs: Vec<_> = fields.elements().map(|f| f.to_doc(ctx)).collect();
 
                 if field_docs.is_empty() {
                     alloc.text(" {}")
