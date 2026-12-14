@@ -1,0 +1,152 @@
+//! Compute stages for the Orbit preview. One invocation owns one row-major pixel.
+//!
+//! Slot 0 holds the dispatch and current generation words from the submission
+//! snapshot, in that order. The word comparison only rejects stale dispatch snapshots.
+//! After dispatch, the host must pass the original full `u64` epoch and band
+//! identity to Fe for validation before publication. Never truncate epochs.
+//! A snapshot mismatch returns before reading extents or pixels. Input and output
+//! buffers are distinct. Discard output from any dispatch that reports a fault.
+//!
+//! Orbit extents may have at most 4096 pixels per side. A zero output extent
+//! produces no pixels. A sampled preview needs two nonzero sides.
+//! Blur reads coarse [width, height] at slot 1 and colour at slot 2, and writes
+//! colour at slot 3. Run horizontal first, then use its output as vertical's input.
+//! Fade reads coarse and sharp extents at slots 1 and 2, blurred and original
+//! pixels at slots 3 and 4, and progress at slot 5. It writes at sharp resolution
+//! to slot 6. Progress is in 255ths and saturates at the sharp endpoint.
+//!
+//! Colour words have red in the low byte and alpha in the high byte.
+
+use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
+
+const CHANNEL_MAX: u32 = 255
+const MAX_SIDE: u32 = 4096
+
+struct Extent {
+    width: u32,
+    height: u32,
+}
+
+fn current_generation() -> bool uses (generation: ReadBuffer<0, u32>) {
+    generation.load(0) == generation.load(1)
+}
+
+fn extent<const SLOT: usize>() -> Extent uses (size: ReadBuffer<SLOT, u32>) {
+    let width = size.load(0)
+    let height = size.load(1)
+    // This bound keeps both the image area and the fade coordinate products in u32.
+    assert!(width <= MAX_SIDE && height <= MAX_SIDE)
+    Extent { width: width, height: height }
+}
+
+fn channel(_ rgba: u32, _ shift: u32) -> u32 {
+    (rgba >> shift) & CHANNEL_MAX
+}
+
+/// Apply one channel law at the four byte offsets of the existing colour word.
+fn rgba_by_channel<F: Fn(u32) -> u32>(_ f: F) -> u32 uses F::E {
+    f(0) | (f(8) << 8) | (f(16) << 16) | (f(24) << 24)
+}
+
+/// Binomial weights [1, 2, 1] / 4, rounded to nearest with ties upward on each pass.
+fn soften(_ before: u32, _ centre: u32, _ after: u32) -> u32 {
+    rgba_by_channel(|shift: u32| {
+        (channel(before, shift) + 2 * channel(centre, shift) + channel(after, shift) + 2) / 4
+    })
+}
+
+fn blur<const VERTICAL: bool>() uses (
+    at: Invocation,
+    size: ReadBuffer<1, u32>,
+    src: ReadBuffer<2, u32>,
+    dst: mut WriteBuffer<3, u32>,
+    generation: ReadBuffer<0, u32>,
+) {
+    if !current_generation() {
+        return
+    }
+    let image = extent<1>()
+    let pixel = at.global_x()
+    if pixel >= image.width * image.height {
+        return
+    }
+
+    let (coordinate, end, stride) = if VERTICAL {
+        (pixel / image.width, image.height, image.width)
+    } else {
+        (pixel % image.width, image.width, 1)
+    }
+    // Repeat the boundary pixel when a tap falls outside its row or column.
+    let before = if coordinate == 0 { pixel } else { pixel - stride }
+    let after = if coordinate + 1 == end { pixel } else { pixel + stride }
+    let colour = soften(src.load(before as usize), src.load(pixel as usize), src.load(after as usize))
+    dst.store(pixel as usize, colour)
+}
+
+pub fn horizontal() uses (
+    at: Invocation,
+    generation: ReadBuffer<0, u32>,
+    size: ReadBuffer<1, u32>,
+    src: ReadBuffer<2, u32>,
+    dst: mut WriteBuffer<3, u32>,
+) {
+    blur<false>()
+}
+
+pub fn vertical() uses (
+    at: Invocation,
+    generation: ReadBuffer<0, u32>,
+    size: ReadBuffer<1, u32>,
+    src: ReadBuffer<2, u32>,
+    dst: mut WriteBuffer<3, u32>,
+) {
+    blur<true>()
+}
+
+/// Interpolate encoded channels, including alpha, with nearest-integer rounding.
+/// The denominator is odd so there is no exact half-integer tie.
+fn mix(_ preview: u32, _ sharp: u32, _ amount: u32) -> u32 {
+    rgba_by_channel(|shift: u32| {
+        let a = channel(preview, shift)
+        let b = channel(sharp, shift)
+        (a * (CHANNEL_MAX - amount) + b * amount + CHANNEL_MAX / 2) / CHANNEL_MAX
+    })
+}
+
+pub fn fade() uses (
+    at: Invocation,
+    generation: ReadBuffer<0, u32>,
+    coarse_size: ReadBuffer<1, u32>,
+    sharp_size: ReadBuffer<2, u32>,
+    preview: ReadBuffer<3, u32>,
+    sharp: ReadBuffer<4, u32>,
+    progress: ReadBuffer<5, u32>,
+    dst: mut WriteBuffer<6, u32>,
+) {
+    if !current_generation() {
+        return
+    }
+    let full = extent<2>()
+    let pixel = at.global_x()
+    if pixel >= full.width * full.height {
+        return
+    }
+
+    let amount = progress.load(0)
+    if amount >= CHANNEL_MAX {
+        dst.store(pixel as usize, sharp.load(pixel as usize))
+        return
+    }
+
+    let coarse = extent<1>()
+    assert!(coarse.width != 0 && coarse.height != 0)
+    // Floor-map each sharp coordinate to the coarse grid, from the same origin.
+    let x = (pixel % full.width) * coarse.width / full.width
+    let y = (pixel / full.width) * coarse.height / full.height
+    let colour = preview.load((y * coarse.width + x) as usize)
+    if amount == 0 {
+        dst.store(pixel as usize, colour)
+    } else {
+        dst.store(pixel as usize, mix(colour, sharp.load(pixel as usize), amount))
+    }
+}
