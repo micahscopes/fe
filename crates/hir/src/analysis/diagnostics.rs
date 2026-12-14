@@ -31,7 +31,7 @@ use crate::{
         AssocTyDecl, CallableDef, FieldIndex, GenericParamOwner, ModeMarker, PathKind, Trait,
         TypeMode, params::FuncParamMode, scope_graph::ModuleItemOrigin,
     },
-    span::{DynLazySpan, LazySpan},
+    span::{DiagnosticSpan, DynLazySpan},
 };
 use common::diagnostics::{
     CompleteDiagnostic, DiagnosticPass, GlobalErrorCode, LabelStyle, Severity, Span, SpanKind,
@@ -304,7 +304,7 @@ fn revealed_const_fault(
     use_span: &crate::span::DynLazySpan,
     error_code: GlobalErrorCode,
 ) -> CompleteDiagnostic {
-    let mut diag = fault.to_complete(db);
+    let mut diag = fault.build_complete(db);
     for sub in &mut diag.sub_diagnostics {
         if sub.style == LabelStyle::Primary {
             sub.style = LabelStyle::Secondary;
@@ -429,7 +429,12 @@ fn format_call_constraint_source<'db>(
 /// `[LazySpan]`(crate::core::span::LazySpan) and types that implement `LazySpan`.
 pub trait DiagnosticVoucher: Send + Sync {
     /// Makes a [`CompleteDiagnostic`].
-    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic;
+    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+        self.build_complete(db).with_module_request_labels(false)
+    }
+
+    #[doc(hidden)]
+    fn build_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic;
 
     /// Declaration of the const parameter that prevents forming a family.
     fn family_const_parameter(&self, _db: &dyn SpannedHirAnalysisDb) -> Option<Span> {
@@ -438,7 +443,7 @@ pub trait DiagnosticVoucher: Send + Sync {
 }
 
 impl DiagnosticVoucher for CompleteDiagnostic {
-    fn to_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         self.clone()
     }
 }
@@ -449,8 +454,8 @@ pub(crate) struct WithDeriveRequest<'db> {
 }
 
 impl DiagnosticVoucher for WithDeriveRequest<'_> {
-    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
-        let mut diagnostic = self.diagnostic.to_complete(db);
+    fn build_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+        let mut diagnostic = self.diagnostic.build_complete(db);
         if let Some(span) = self.request.resolve(db) {
             diagnostic.sub_diagnostics.push(SubDiagnostic::new(
                 LabelStyle::Secondary,
@@ -609,7 +614,7 @@ impl<'db> codespan_reporting::files::Files<'db> for CsDbWrapper<'db> {
 // parsing procedure itself depends on the file content, and thus span
 // information.
 impl DiagnosticVoucher for ParserError {
-    fn to_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let error_code = GlobalErrorCode::new(DiagnosticPass::Parse, 1);
         let span = Span::new(self.file, self.error.range(), SpanKind::Original);
         CompleteDiagnostic::new(
@@ -627,7 +632,7 @@ impl DiagnosticVoucher for ParserError {
 }
 
 impl DiagnosticVoucher for crate::AttrMisuseError {
-    fn to_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let span = Span::new(self.file, self.primary_range, SpanKind::Original);
         let target = if let Some(name) = &self.item_name {
             format!("{} `{}`", self.target, name)
@@ -669,7 +674,7 @@ impl DiagnosticVoucher for crate::AttrMisuseError {
 }
 
 impl DiagnosticVoucher for crate::FieldModifierError {
-    fn to_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         use crate::FieldModifierErrorKind;
 
         let span = Span::new(self.file, self.primary_range, SpanKind::Original);
@@ -700,7 +705,7 @@ impl DiagnosticVoucher for crate::FieldModifierError {
 }
 
 impl DiagnosticVoucher for crate::VariadicParamError {
-    fn to_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let span = Span::new(self.file, self.primary_range, SpanKind::Original);
         let (local_code, message, label) = match self.kind {
             crate::VariadicParamErrorKind::OutsideExtern => (
@@ -729,7 +734,7 @@ impl DiagnosticVoucher for crate::VariadicParamError {
 }
 
 impl DiagnosticVoucher for crate::MsgDiagnostic {
-    fn to_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         use crate::MsgDiagnosticKind;
 
         let primary_span = Span::new(self.file, self.primary_range, SpanKind::Original);
@@ -883,7 +888,7 @@ impl DiagnosticVoucher for crate::MsgDiagnostic {
 }
 
 impl DiagnosticVoucher for crate::EventError {
-    fn to_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         use crate::EventErrorKind;
 
         let primary_span = Span::new(self.file, self.primary_range, SpanKind::Original);
@@ -938,7 +943,7 @@ impl DiagnosticVoucher for crate::EventError {
 }
 
 impl DiagnosticVoucher for crate::AbiFieldDiagnostic {
-    fn to_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         use crate::{AbiFieldContext, AbiFieldDiagnosticKind};
 
         let primary_span = Span::new(self.file, self.primary_range, SpanKind::Original);
@@ -995,7 +1000,7 @@ impl DiagnosticVoucher for crate::AbiFieldDiagnostic {
 }
 
 impl DiagnosticVoucher for crate::ErrorDiagnostic {
-    fn to_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         use crate::ErrorDiagnosticKind;
 
         let primary_span = Span::new(self.file, self.primary_range, SpanKind::Original);
@@ -1032,7 +1037,7 @@ impl DiagnosticVoucher for crate::ErrorDiagnostic {
 }
 
 impl DiagnosticVoucher for crate::AbiStructDiagnostic {
-    fn to_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         use crate::AbiStructDiagnosticKind;
 
         let (code, message, label, note) = match &self.kind {
@@ -1079,7 +1084,7 @@ pub trait LazyDiagnostic<'db> {
 }
 
 impl DiagnosticVoucher for DefConflictError<'_> {
-    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let mut items = self.0.iter();
         let first = items.next().unwrap();
         let name = first.name(db).unwrap().data(db);
@@ -1104,33 +1109,34 @@ impl DiagnosticVoucher for DefConflictError<'_> {
             notes: vec![],
             error_code: GlobalErrorCode::new(DiagnosticPass::TypeDefinition, 100),
         }
+        .with_module_request_labels(true)
     }
 }
 
 impl DiagnosticVoucher for FuncBodyDiag<'_> {
-    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         match self {
-            Self::Ty(diag) => diag.to_complete(db),
-            Self::Body(diag) => diag.to_complete(db),
-            Self::NameRes(diag) => diag.to_complete(db),
+            Self::Ty(diag) => diag.build_complete(db),
+            Self::Body(diag) => diag.build_complete(db),
+            Self::NameRes(diag) => diag.build_complete(db),
         }
     }
 }
 
 impl DiagnosticVoucher for TyDiagCollection<'_> {
-    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         match self {
-            Self::Ty(diag) => diag.to_complete(db),
-            Self::PathRes(diag) => diag.to_complete(db),
-            Self::Satisfiability(diag) => diag.to_complete(db),
-            Self::TraitLower(diag) => diag.to_complete(db),
-            Self::Impl(diag) => diag.to_complete(db),
+            Self::Ty(diag) => diag.build_complete(db),
+            Self::PathRes(diag) => diag.build_complete(db),
+            Self::Satisfiability(diag) => diag.build_complete(db),
+            Self::TraitLower(diag) => diag.build_complete(db),
+            Self::Impl(diag) => diag.build_complete(db),
         }
     }
 }
 
 impl DiagnosticVoucher for PathResDiag<'_> {
-    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let error_code = GlobalErrorCode::new(DiagnosticPass::NameResolution, self.local_code());
         let severity = Severity::Error;
         match self {
@@ -1681,7 +1687,7 @@ impl DiagnosticVoucher for PathResDiag<'_> {
 }
 
 impl DiagnosticVoucher for ImportDiag<'_> {
-    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let error_code = GlobalErrorCode::new(
             DiagnosticPass::NameResolution,
             match self {
@@ -1825,7 +1831,7 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
             .resolve(db)
     }
 
-    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let error_code = GlobalErrorCode::new(DiagnosticPass::TypeDefinition, self.local_code());
         match self {
             Self::ViewTypeMode { span, ty, mode } => primary_diag(
@@ -3135,7 +3141,7 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             ),
 
-            Self::ConstEvalBodyCheck(diagnostic) => diagnostic.to_complete(db),
+            Self::ConstEvalBodyCheck(diagnostic) => diagnostic.build_complete(db),
 
             Self::ConstEvalPendingProvider { span, request } => CompleteDiagnostic {
                 severity: Severity::Error,
@@ -3255,7 +3261,7 @@ where
 }
 
 impl DiagnosticVoucher for BodyDiag<'_> {
-    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let error_code = GlobalErrorCode::new(DiagnosticPass::TyCheck, self.local_code());
         let severity = self.severity();
 
@@ -6576,7 +6582,7 @@ fn generated_impl_labels(
 }
 
 impl DiagnosticVoucher for TraitLowerDiag<'_> {
-    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let error_code =
             GlobalErrorCode::new(DiagnosticPass::ImplTraitDefinition, self.local_code());
         match self {
@@ -6723,7 +6729,7 @@ impl DiagnosticVoucher for TraitLowerDiag<'_> {
 }
 
 impl DiagnosticVoucher for TraitConstraintDiag<'_> {
-    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let error_code = GlobalErrorCode::new(DiagnosticPass::TraitSatisfaction, self.local_code());
         let severity = Severity::Error;
         match self {
@@ -6905,7 +6911,7 @@ impl DiagnosticVoucher for TraitConstraintDiag<'_> {
 }
 
 impl DiagnosticVoucher for ImplDiag<'_> {
-    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let error_code = GlobalErrorCode::new(DiagnosticPass::TraitSatisfaction, self.local_code());
         let severity = Severity::Error;
 

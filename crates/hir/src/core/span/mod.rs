@@ -90,11 +90,13 @@ impl<'db> DynLazySpan<'db> {
 }
 impl LazySpan for DynLazySpan<'_> {
     fn resolve(&self, db: &dyn SpannedHirDb) -> Option<Span> {
-        if let Some(chain) = &self.0 {
-            chain.resolve(db)
-        } else {
-            None
-        }
+        self.0
+            .as_ref()
+            .and_then(|chain| LazySpan::resolve(chain, db))
+    }
+
+    fn resolve_for_diagnostic(&self, db: &dyn SpannedHirDb) -> Option<Span> {
+        self.0.as_ref()?.resolve_for_diagnostic(db)
     }
 }
 
@@ -109,6 +111,22 @@ pub trait SpanDowncast<'db> {
 /// a span lazily.
 pub trait LazySpan {
     fn resolve(&self, db: &dyn SpannedHirDb) -> Option<Span>;
+
+    fn resolve_for_diagnostic(&self, db: &dyn SpannedHirDb) -> Option<Span> {
+        LazySpan::resolve(self, db)
+    }
+}
+
+/// Diagnostic rendering preserves the module request of a generated HIR
+/// occurrence before the span is reduced to a source location.
+pub(crate) trait DiagnosticSpan {
+    fn resolve(&self, db: &dyn SpannedHirDb) -> Option<Span>;
+}
+
+impl<T: LazySpan> DiagnosticSpan for T {
+    fn resolve(&self, db: &dyn SpannedHirDb) -> Option<Span> {
+        self.resolve_for_diagnostic(db)
+    }
 }
 
 pub fn toplevel_ast(db: &dyn SpannedHirDb, item: TopLevelMod) -> HirOrigin<ast::Root> {

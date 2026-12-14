@@ -432,6 +432,18 @@ impl LazySpan for SpanTransitionChain<'_> {
             ResolvedOriginKind::None => return None,
         })
     }
+
+    fn resolve_for_diagnostic(&self, db: &dyn SpannedHirDb) -> Option<Span> {
+        let span = self.resolve(db)?;
+        let origin =
+            crate::hir_def::scope_graph::ModuleItemOrigin::for_item(db, self.scope().item());
+        Some(match origin {
+            Some(origin) => {
+                span.with_module_request(origin.request_module.file(db), origin.request_range)
+            }
+            None => span,
+        })
+    }
 }
 
 /// A trait for types that can be used as the root of a `SpanTransitionChain`.
@@ -494,7 +506,7 @@ macro_rules! define_lazy_span_node {
         $(,
             $sk_node: ty
             $(,
-                $(@token {$(($name_token:ident, $getter_token:ident),)*})?
+                $(@token {$(($name_token:ident, $getter_token:ident $(, $getter_hole:ident)?),)*})?
                 $(@node {$(($name_node:ident, $getter_node:ident, $result:tt),)*})?
                 $(@idx { $(($name_iter:ident, $result_iter:tt),)*})?
                 $(,)?
@@ -517,8 +529,12 @@ macro_rules! define_lazy_span_node {
                         use parser::ast::prelude::*;
                         fn f(origin: crate::span::transition::ResolvedOrigin, _: crate::span::transition::LazyArg) -> crate::span::transition::ResolvedOrigin {
                             origin.map(|node| <$sk_node as AstNode>::cast(node)
-                                .and_then(|n| n.$getter_token())
-                                .map(|n| n.into()))
+                                .and_then(|n| {
+                                    $(if let Some(hole) = n.$getter_hole() {
+                                        return Some(hole.syntax().clone().into());
+                                    })?
+                                    n.$getter_token().map(Into::into)
+                                }))
                         }
 
                         let lazy_transition = crate::span::transition::LazyTransitionFn {
@@ -583,7 +599,11 @@ macro_rules! define_lazy_span_node {
 
         impl<'db> crate::span::LazySpan for $name<'db> {
             fn resolve(&self, db: &dyn crate::SpannedHirDb) -> Option<common::diagnostics::Span> {
-                self.0.resolve(db)
+                crate::span::LazySpan::resolve(&self.0, db)
+            }
+
+            fn resolve_for_diagnostic(&self, db: &dyn crate::SpannedHirDb) -> Option<common::diagnostics::Span> {
+                self.0.resolve_for_diagnostic(db)
             }
         }
 

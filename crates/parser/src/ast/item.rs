@@ -477,6 +477,10 @@ ast_node! {
 }
 impl super::AttrListOwner for AssocConstSyntax {}
 impl AssocConstSyntax {
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
     }
@@ -494,6 +498,10 @@ ast_node! {
 }
 impl super::AttrListOwner for AssocTypeSyntax {}
 impl AssocTypeSyntax {
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     pub fn name(&self) -> Option<SyntaxToken> {
         match TraitShapeItem::cast(self.syntax().clone()) {
             Some(shape) => shape.name(),

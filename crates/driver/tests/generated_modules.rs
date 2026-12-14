@@ -16,6 +16,7 @@ use hir::{
     },
     hir_def::{ItemKind, Mod},
 };
+use parser::ast::{self, prelude::*};
 use url::Url;
 
 const OPENING_EXAMPLE: &str = include_str!("fixtures/generated_modules_opening.fe");
@@ -202,14 +203,17 @@ fn span_source<'a>(file: File, source: &'a str, span: &Span) -> &'a str {
     &source[usize::from(span.range.start())..usize::from(span.range.end())]
 }
 
-fn primary_source<'a>(file: File, source: &'a str, diagnostic: &CompleteDiagnostic) -> &'a str {
-    let primary = diagnostic
+fn primary_span(diagnostic: &CompleteDiagnostic) -> &Span {
+    diagnostic
         .sub_diagnostics
         .iter()
         .find(|label| label.is_primary())
         .and_then(|label| label.span.as_ref())
-        .unwrap_or_else(|| panic!("missing primary label: {diagnostic:?}"));
-    span_source(file, source, primary)
+        .unwrap_or_else(|| panic!("missing primary label: {diagnostic:?}"))
+}
+
+fn primary_source<'a>(file: File, source: &'a str, diagnostic: &CompleteDiagnostic) -> &'a str {
+    span_source(file, source, primary_span(diagnostic))
 }
 
 fn assert_request_labels(
@@ -256,16 +260,19 @@ fn assert_placement_error(
     assert_request_labels(file, source, diagnostic, requests);
 }
 
-fn assert_ordinary_error(name: &str, source: &str, handwritten: &str, request: Option<&str>) {
-    let mut db = new_db();
-    let control = load(&mut db, name, handwritten);
-    assert!(!prepare_file(&mut db, control).unwrap());
-    let expected = hir_errors(&db, control);
-    assert_eq!(
-        expected.len(),
-        1,
-        "{}",
-        db.format_complete_diagnostics(&expected)
+fn assert_ordinary_error(
+    name: &str,
+    source: &str,
+    handwritten: &str,
+    required_primary: Option<(&str, &str)>,
+) {
+    let mut control_db = new_db();
+    let control = load(&mut control_db, name, handwritten);
+    assert!(!prepare_file(&mut control_db, control).unwrap());
+    let expected = hir_errors(&control_db, control);
+    assert!(
+        !expected.is_empty(),
+        "{name}: the written control must report an error"
     );
 
     let mut db = new_db();
@@ -277,29 +284,74 @@ fn assert_ordinary_error(name: &str, source: &str, handwritten: &str, request: O
         }
         Err(failure) => generation_errors(&db, &failure),
     };
+    let mut actual_keys: Vec<_> = actual
+        .iter()
+        .map(|diag| ordinary_diagnostic_key(file, source, diag))
+        .collect();
+    let mut expected_keys: Vec<_> = expected
+        .iter()
+        .map(|diag| ordinary_diagnostic_key(control, handwritten, diag))
+        .collect();
+    actual_keys.sort();
+    expected_keys.sort();
     assert_eq!(
-        actual.len(),
-        1,
-        "{name}: {}",
-        db.format_complete_diagnostics(&actual)
+        actual_keys,
+        expected_keys,
+        "{name}: generated diagnostics\n{}\nwritten diagnostics\n{}",
+        db.format_complete_diagnostics(&actual),
+        control_db.format_complete_diagnostics(&expected),
     );
-    let actual_diag = &actual[0];
-    let expected_diag = &expected[0];
-    assert_eq!(actual_diag.error_code, expected_diag.error_code, "{name}");
-    assert_eq!(actual_diag.message, expected_diag.message, "{name}");
-    assert_eq!(
-        primary_source(file, source, actual_diag),
-        primary_source(control, handwritten, expected_diag),
-        "{name}"
-    );
-    assert_eq!(
-        ordinary_labels(file, source, actual_diag),
-        ordinary_labels(control, handwritten, expected_diag),
-        "{name}"
-    );
-    assert_eq!(actual_diag.notes, expected_diag.notes, "{name}");
-    if let Some(request) = request {
-        assert_request_labels(file, source, actual_diag, &[request]);
+    if let Some((code, syntax)) = required_primary {
+        assert_eq!(
+            actual
+                .iter()
+                .filter(|diag| {
+                    diag.error_code.to_string() == code
+                        && primary_source(file, source, diag) == syntax
+                })
+                .count(),
+            1,
+            "{name}: expected one {code} diagnostic at {syntax}",
+        );
+    }
+
+    let (green, _) = parser::parse_source_file(source, parser::RecoveryMode::Recover);
+    let root = parser::SyntaxNode::new_root(green);
+    let quote_ranges: Vec<_> = root
+        .descendants()
+        .filter_map(ast::QuoteExpr::cast)
+        .map(|quote| quote.syntax().text_range())
+        .collect();
+    for diagnostic in &actual {
+        let primary = primary_span(diagnostic).range;
+        let emitted = quote_ranges
+            .iter()
+            .any(|quote| quote.contains_range(primary));
+        let requests: &[&str] = if emitted { &[NUMBER_REQUEST] } else { &[] };
+        assert_request_labels(file, source, diagnostic, requests);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct OrdinaryDiagnosticKey<'a> {
+    code: String,
+    headline: &'a str,
+    offending_syntax: &'a str,
+    labels: Vec<(bool, &'a str, Option<&'a str>)>,
+    notes: &'a [String],
+}
+
+fn ordinary_diagnostic_key<'a>(
+    file: File,
+    source: &'a str,
+    diagnostic: &'a CompleteDiagnostic,
+) -> OrdinaryDiagnosticKey<'a> {
+    OrdinaryDiagnosticKey {
+        code: diagnostic.error_code.to_string(),
+        headline: &diagnostic.message,
+        offending_syntax: primary_source(file, source, diagnostic),
+        labels: ordinary_labels(file, source, diagnostic),
+        notes: &diagnostic.notes,
     }
 }
 
@@ -603,7 +655,7 @@ pub const fn enum_answer() -> u256 {
     let three_bytes = two_bytes.replace("[1, 2]", "[1, 2, 3]");
     let cycle_items = items_with_row.replace("N: usize = 2", "N: usize = N");
     let broken_items = format!("{items}\npub fn broken() -> u256 {{ false }}");
-    for (name, declarations, consumer, request) in [
+    for (name, declarations, consumer, required_primary) in [
         (
             "three_byte_row",
             items_with_row.as_str(),
@@ -614,20 +666,15 @@ pub const fn enum_answer() -> u256 {
             "constant_cycle",
             cycle_items.as_str(),
             two_bytes,
-            Some(NUMBER_REQUEST),
+            Some(("3-0037", "N")),
         ),
-        (
-            "unused_broken_function",
-            broken_items.as_str(),
-            "",
-            Some(NUMBER_REQUEST),
-        ),
+        ("unused_broken_function", broken_items.as_str(), "", None),
     ] {
         assert_ordinary_error(
             name,
             &module_case(declarations, consumer),
             &format!("pub mod numbers {{\n{declarations}\n}}\n{consumer}"),
-            request,
+            required_primary,
         );
     }
 
@@ -734,7 +781,11 @@ pub const fn enum_answer() -> u256 {
             "pub use ingot::Arithmetic as Host",
             "import",
         ),
-        ("generated_extern", "extern { fn host() -> u256 }", "extern"),
+        (
+            "generated_extern",
+            "extern { fn host() -> u256 }",
+            "foreign linkage",
+        ),
     ] {
         assert_placement_error(
             name,

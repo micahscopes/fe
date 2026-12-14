@@ -30,6 +30,40 @@ impl CompleteDiagnostic {
         }
     }
 
+    /// Turn attributed diagnostic spans into additional source labels.
+    /// Secondary references normally do not make an authored error belong
+    /// to generated code. Conflict diagnostics can opt in for all definitions.
+    pub fn with_module_request_labels(mut self, include_secondary: bool) -> Self {
+        let mut requests = Vec::new();
+        for label in &mut self.sub_diagnostics {
+            let contributes = label.is_primary() || include_secondary;
+            if let Some(span) = &mut label.span
+                && let Some((file, range)) = span.module_request.take()
+                && contributes
+            {
+                let span = Span::new(file, range, SpanKind::Original);
+                if !requests.contains(&span) {
+                    requests.push(span);
+                }
+            }
+        }
+        for request in requests {
+            if self
+                .sub_diagnostics
+                .iter()
+                .any(|label| label.span.as_ref() == Some(&request))
+            {
+                continue;
+            }
+            self.sub_diagnostics.push(SubDiagnostic::new(
+                LabelStyle::Secondary,
+                "module requested here".into(),
+                Some(request),
+            ));
+        }
+        self
+    }
+
     /// The span of the primary label, or else of any label that has one. A
     /// diagnostic without a source span gives `None`.
     pub fn first_span(&self) -> Option<Span> {
@@ -138,6 +172,7 @@ pub struct Span {
     pub file: File,
     pub range: TextRange,
     pub kind: SpanKind,
+    module_request: Option<(File, TextRange)>,
 }
 
 impl PartialOrd for Span {
@@ -149,13 +184,28 @@ impl PartialOrd for Span {
 impl Ord for Span {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         match self.file.cmp(&other.file) {
-            std::cmp::Ordering::Equal => self.range.start().cmp(&other.range.start()),
+            std::cmp::Ordering::Equal => self
+                .range
+                .start()
+                .cmp(&other.range.start())
+                .then_with(|| self.range.end().cmp(&other.range.end()))
+                .then_with(|| self.kind.cmp(&other.kind))
+                .then_with(|| {
+                    let location = |file, range: TextRange| (file, range.start(), range.end());
+                    self.module_request
+                        .map(|(file, range)| location(file, range))
+                        .cmp(
+                            &other
+                                .module_request
+                                .map(|(file, range)| location(file, range)),
+                        )
+                }),
             ord => ord,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SpanKind {
     /// A node corresponding is originally written in the source code.
     Original,
@@ -178,7 +228,19 @@ pub enum SpanKind {
 
 impl Span {
     pub fn new(file: File, range: TextRange, kind: SpanKind) -> Self {
-        Self { file, range, kind }
+        Self {
+            file,
+            range,
+            kind,
+            module_request: None,
+        }
+    }
+
+    /// Attach the authored module header to a diagnostic span resolved from
+    /// a particular generated occurrence.
+    pub fn with_module_request(mut self, file: File, range: TextRange) -> Self {
+        self.module_request = Some((file, range));
+        self
     }
 }
 

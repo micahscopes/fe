@@ -118,10 +118,28 @@ define_lazy_span_node!(
        (var_kw, var_token),
     }
     @node {
-       (name, name, LazySpanAtom),
        (ty, ty, LazyTySpan),
     }
 );
+impl<'db> LazyFuncParamSpan<'db> {
+    pub fn name(mut self) -> LazySpanAtom<'db> {
+        fn f(origin: ResolvedOrigin, _: LazyArg) -> ResolvedOrigin {
+            origin.map(|node| {
+                let param = ast::FuncParam::cast(node)?;
+                param
+                    .name_hole()
+                    .map(|hole| hole.syntax().clone().into())
+                    .or_else(|| param.name().map(|name| name.syntax().clone().into()))
+            })
+        }
+
+        self.0.push(LazyTransitionFn {
+            f,
+            arg: LazyArg::None,
+        });
+        LazySpanAtom(self.0)
+    }
+}
 
 impl<'db> LazyFuncParamSpan<'db> {
     pub fn fallback_self_ty(self) -> LazyTySpan<'db> {
@@ -198,9 +216,11 @@ impl<'db> LazyUsesParamSpan<'db> {
 
         fn f(origin: ResolvedOrigin, _arg: LazyArg) -> ResolvedOrigin {
             origin.map(|node| {
-                ast::UsesParam::cast(node)
-                    .and_then(|p| p.name())
-                    .map(|n| n.syntax().into())
+                let param = ast::UsesParam::cast(node)?;
+                param
+                    .name_hole()
+                    .map(|hole| hole.syntax().clone().into())
+                    .or_else(|| param.name().map(|name| name.syntax().into()))
             })
         }
 
@@ -221,12 +241,13 @@ impl<'db> LazyGenericParamSpan<'db> {
         fn f(origin: ResolvedOrigin, _arg: LazyArg) -> ResolvedOrigin {
             origin.map(|node| {
                 let param = ast::GenericParam::cast(node)?;
-                match param.kind() {
-                    ast::GenericParamKind::Type(p) => p.name(),
-                    ast::GenericParamKind::Const(p) => p.name(),
-                    ast::GenericParamKind::Shape(p) => p.name(),
-                }
-                .map(Into::into)
+                let (name, hole) = match param.kind() {
+                    ast::GenericParamKind::Type(p) => (p.name(), p.name_hole()),
+                    ast::GenericParamKind::Const(p) => (p.name(), p.name_hole()),
+                    ast::GenericParamKind::Shape(p) => (p.name(), p.name_hole()),
+                };
+                hole.map(|hole| hole.syntax().clone().into())
+                    .or_else(|| name.map(Into::into))
             })
         }
 
@@ -250,7 +271,7 @@ define_lazy_span_node!(
     LazyTypeGenericParamSpan,
     ast::TypeGenericParam,
     @token {
-        (name, name),
+        (name, name, name_hole),
     }
     @node {
         (bounds, bounds, LazyTypeBoundListSpan),
@@ -263,7 +284,7 @@ define_lazy_span_node!(
     ast::ConstGenericParam,
     @token {
         (const_token, const_kw),
-        (name, name),
+        (name, name, name_hole),
     }
     @node {
         (ty, ty, LazyTySpan),
