@@ -80,7 +80,12 @@ impl super::Parse for ItemListScope {
             }
 
             let start = parser.token_pos;
-            let ok = parser.parse_ok(ItemScope::default())?;
+            let ok = if self.inside_mod && parser.quote_scope_depth() > 0 && parser.at_quote_hole()
+            {
+                parser.parse_ok(super::expr_atom::QuoteHoleScope::default())?
+            } else {
+                parser.parse_ok(ItemScope::default())?
+            };
             if parser.current_kind().is_none() || (self.inside_mod && parser.bump_if(RBrace)) {
                 break;
             }
@@ -145,12 +150,12 @@ impl super::Parse for ItemScope {
         if at_quoted_item_root(parser)
             && !matches!(
                 parser.current_kind(),
-                Some(FnKw | ConstKw | ImplKw | TypeKw)
+                Some(FnKw | ConstKw | ImplKw | ModKw | TypeKw)
             )
             && !(parser.current_kind() == Some(UseKw) && at_quoted_block_root(parser))
         {
             parser.error_msg_on_current_token(
-                "only functions, constants, types and impls can be quoted",
+                "only functions, constants, types, impls and modules can be quoted",
             );
         }
 

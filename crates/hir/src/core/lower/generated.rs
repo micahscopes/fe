@@ -2,7 +2,7 @@
 //! emitted source string. Provider evaluation has completed before this query.
 use super::FileLowerCtxt;
 use crate::hir_def::{QuotedPathOrigin, TopLevelMod};
-use common::generation::{FrozenCode, FrozenCodeKind, FrozenHoleValue};
+use common::generation::{FrozenCode, FrozenCodeKind, FrozenHoleValue, GenerationDestination};
 use parser::ast::{self, prelude::*};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -10,7 +10,7 @@ pub struct GenerationLoweringError {
     pub file: common::file::File,
     pub primary_range: parser::TextRange,
     pub message: String,
-    pub request_range: Option<parser::TextRange>,
+    pub request: Option<(parser::TextRange, GenerationDestination)>,
 }
 
 pub(crate) struct ActiveQuoteFrame<'db> {
@@ -141,7 +141,14 @@ fn lower_member_code<'db>(
 
 /// Install the returned items in the authored module's already-entered scope.
 pub(super) fn lower_generated_module_items<'db>(ctxt: &mut FileLowerCtxt<'db>, code: &FrozenCode) {
-    lower_member_code(ctxt, code, &mut |ctxt, member| match member {
+    lower_member_code(ctxt, code, &mut lower_generated_module_member);
+}
+
+pub(super) fn lower_generated_module_member<'db>(
+    ctxt: &mut FileLowerCtxt<'db>,
+    member: QuotedMember,
+) {
+    match member {
         QuotedMember::Item(item) => {
             if let Some(ast::ItemKind::Func(function)) = item.kind()
                 && function.body().is_none()
@@ -158,7 +165,7 @@ pub(super) fn lower_generated_module_items<'db>(ctxt: &mut FileLowerCtxt<'db>, c
             shape.syntax().text_range(),
             "an associated shape belongs inside a trait or implementation",
         ),
-    });
+    }
 }
 
 /// Lower an explicit derive's output as members of its authored header. The

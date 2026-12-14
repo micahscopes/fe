@@ -118,7 +118,7 @@ fn quoted_item_whitelist_does_not_restrict_ordinary_local_declarations() {
     assert!(
         errors.iter().any(|error| error
             .msg()
-            .contains("only functions, constants, types and impls can be quoted")),
+            .contains("only functions, constants, types, impls and modules can be quoted")),
         "{errors:?}"
     );
     // An associated type member is quotable; its destination admits it.

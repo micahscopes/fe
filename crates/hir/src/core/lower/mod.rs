@@ -1153,7 +1153,18 @@ impl<'db> FileLowerCtxt<'db> {
             file,
             primary_range: range,
             message: message.into(),
-            request_range: self.derive_header.or(self.module_request),
+            request: self
+                .derive_header
+                .map(|range| {
+                    (
+                        range,
+                        common::generation::GenerationDestination::DerivedImpl,
+                    )
+                })
+                .or_else(|| {
+                    self.module_request
+                        .map(|range| (range, common::generation::GenerationDestination::Module))
+                }),
         });
     }
 }

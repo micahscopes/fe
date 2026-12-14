@@ -23,7 +23,7 @@ use common::{
         SubDiagnostic,
     },
     file::File,
-    generation::{FrozenCode, FrozenGenerationRequest},
+    generation::{FrozenCode, FrozenGenerationRequest, GenerationDestination},
     ingot::{IngotKind, Stage},
 };
 use hir::{
@@ -135,8 +135,21 @@ impl GenerationError {
             .map(|request| (&request.url, request.range))
     }
 
-    fn for_request(mut self, url: url::Url, range: parser::TextRange) -> Self {
-        let request = RequestKey { url, range };
+    fn for_request(self, url: url::Url, range: parser::TextRange) -> Self {
+        self.with_request(url, range, GenerationDestination::DerivedImpl)
+    }
+
+    fn with_request(
+        mut self,
+        url: url::Url,
+        range: parser::TextRange,
+        destination: GenerationDestination,
+    ) -> Self {
+        let request = RequestKey {
+            url,
+            range,
+            destination,
+        };
         for independent in &mut self.details.independent {
             independent
                 .details
@@ -249,7 +262,7 @@ impl GenerationError {
         } else {
             self.details.diagnostics.clone()
         };
-        if self.authored_operation().is_some() {
+        {
             let requests = self
                 .details
                 .request
@@ -257,6 +270,18 @@ impl GenerationError {
                 .chain(&self.details.additional_requests)
                 .collect::<std::collections::BTreeSet<_>>();
             for request in requests {
+                let label = match request.destination {
+                    GenerationDestination::Module
+                        if request.url == self.file && request.range == self.range() =>
+                    {
+                        continue;
+                    }
+                    GenerationDestination::Module => "module requested here",
+                    GenerationDestination::DerivedImpl if self.authored_operation().is_some() => {
+                        "derive requested here"
+                    }
+                    GenerationDestination::DerivedImpl => continue,
+                };
                 if let Some(file) = db.workspace().get(db, &request.url) {
                     let span = Span::new(file, request.range, SpanKind::Original);
                     for diagnostic in &mut diagnostics {
@@ -267,14 +292,22 @@ impl GenerationError {
                         {
                             diagnostic.sub_diagnostics.push(SubDiagnostic::new(
                                 LabelStyle::Secondary,
-                                "derive requested here".into(),
+                                label.into(),
                                 Some(span.clone()),
                             ));
                         }
                     }
                 }
             }
-        } else if let Some((url, range)) = self.related_request() {
+        }
+        if self.authored_operation().is_none()
+            && self
+                .details
+                .request
+                .as_ref()
+                .is_some_and(|request| request.destination == GenerationDestination::DerivedImpl)
+            && let Some((url, range)) = self.related_request()
+        {
             let location = format_location(db, url, range);
             for diagnostic in &mut diagnostics {
                 diagnostic
@@ -881,6 +914,7 @@ pub fn prepare_ingots_in_place(
 #[cfg(test)]
 thread_local! {
     static PREPARATION_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MODULE_EVALUATION_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn scan_syntax(db: &dyn InputDb, file: File) -> Option<ast::Root> {
@@ -1016,8 +1050,8 @@ fn check_stage_lowering(
                         fault.primary_range,
                         fault.message.clone(),
                     );
-                    if let Some(request_range) = fault.request_range {
-                        error.for_request(url.clone(), request_range)
+                    if let Some((request_range, destination)) = fault.request {
+                        error.with_request(url.clone(), request_range, destination)
                     } else {
                         error
                     }
@@ -1170,7 +1204,11 @@ fn evaluate_module_requests(
                     range,
                     items,
                 )),
-                Err(error) => failures.push(error.for_request(found.url.clone(), range)),
+                Err(error) => failures.push(error.with_request(
+                    found.url.clone(),
+                    range,
+                    GenerationDestination::Module,
+                )),
             }
         }
     }
@@ -1181,15 +1219,23 @@ fn evaluate_module_requests(
 struct RequestKey {
     url: url::Url,
     range: parser::TextRange,
+    destination: GenerationDestination,
 }
 
 impl Ord for RequestKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (&self.url, self.range.start(), self.range.end()).cmp(&(
-            &other.url,
-            other.range.start(),
-            other.range.end(),
-        ))
+        (
+            &self.url,
+            self.range.start(),
+            self.range.end(),
+            self.destination,
+        )
+            .cmp(&(
+                &other.url,
+                other.range.start(),
+                other.range.end(),
+                other.destination,
+            ))
     }
 }
 
@@ -1492,6 +1538,7 @@ fn prepare_unit_in_stages(
             let key = RequestKey {
                 url: request.url,
                 range: request.range,
+                destination: GenerationDestination::DerivedImpl,
             };
             if let Some(failure) = provider_evidence_error(
                 db,
@@ -1569,6 +1616,7 @@ fn prepare_unit_in_stages(
             let key = RequestKey {
                 url: request.url,
                 range: request.range,
+                destination: GenerationDestination::DerivedImpl,
             };
             let Some((expected_provider, frozen_interface)) = stage1_by_key.remove(&key) else {
                 return Err(GenerationError::simple(
@@ -2140,6 +2188,10 @@ fn evaluate_provider_instance<'db>(
     } else {
         Vec::new()
     };
+    #[cfg(test)]
+    if derive_input.is_none() {
+        MODULE_EVALUATION_COUNT.set(MODULE_EVALUATION_COUNT.get() + 1);
+    }
     let evaluated = hir::analysis::semantic::eval_const_instance_with_args(db, provider_key, args);
     let value = match evaluated.outcome {
         EvalOutcome::Ready(value) => value,
@@ -2159,7 +2211,12 @@ fn evaluate_provider_instance<'db>(
                     }
                 }
             };
-            return Err(failure.for_request(url, range));
+            let destination = if derive_input.is_some() {
+                GenerationDestination::DerivedImpl
+            } else {
+                GenerationDestination::Module
+            };
+            return Err(failure.with_request(url, range, destination));
         }
         EvalOutcome::Blocked(_) => {
             return Err(error(
@@ -2192,10 +2249,37 @@ fn evaluate_provider_instance<'db>(
 
 #[cfg(test)]
 mod tests {
-    use super::{PREPARATION_PARSE_COUNT, prepare_ingots};
+    use super::{MODULE_EVALUATION_COUNT, PREPARATION_PARSE_COUNT, prepare_file, prepare_ingots};
     use crate::DriverDataBase;
-    use common::InputDb;
+    use common::{
+        InputDb,
+        ingot::Stage,
+        stdlib::{HasBuiltinCore, HasBuiltinStd},
+    };
     use url::Url;
+
+    #[test]
+    fn module_provider_runs_once_across_staged_views() {
+        let opening = include_str!("../tests/fixtures/generated_modules_opening.fe");
+        let mut db = DriverDataBase::default();
+        db.initialize_builtin_core();
+        db.initialize_builtin_std();
+        let file = db.workspace().update(
+            &mut db,
+            Url::parse("file:///module-evaluation-count/opening.fe").unwrap(),
+            opening.into(),
+        );
+        MODULE_EVALUATION_COUNT.set(0);
+        assert!(prepare_file(&mut db, file).unwrap());
+        for stage in [
+            Stage::InterfaceInput,
+            Stage::ClosedInterface,
+            Stage::Prepared,
+        ] {
+            let _ = db.top_mod_in(file, stage).scope_graph(&db);
+        }
+        assert_eq!(MODULE_EVALUATION_COUNT.get(), 1);
+    }
 
     #[test]
     fn unchanged_dependency_is_not_reparsed_to_discover_derive_requests() {

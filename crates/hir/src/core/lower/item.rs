@@ -90,8 +90,18 @@ pub(crate) fn lower_module_items(ctxt: &mut FileLowerCtxt<'_>, items: ast::ItemL
     if !cfg_holds(ctxt, items.inner_attr_list(), target("module", None)) {
         return;
     }
-    for item in items {
-        ItemKind::lower_ast(ctxt, item);
+    for node in items.syntax().children() {
+        if let Some(item) = ast::Item::cast(node.clone()) {
+            ItemKind::lower_ast(ctxt, item);
+        } else if ctxt.module_request.is_some()
+            && let Some(hole) = ast::QuoteHole::cast(node)
+        {
+            super::generated::lower_member_hole(
+                ctxt,
+                hole,
+                &mut super::generated::lower_generated_module_member,
+            );
+        }
     }
 }
 
@@ -542,10 +552,14 @@ impl<'db> ItemKind<'db> {
             }
             ast::ItemKind::ImplTrait(impl_trait) => {
                 if !ctxt.quote_frames.is_empty() {
-                    ctxt.record_generation_error(
-                        impl_trait.syntax().text_range(),
-                        "`impl` declarations are not allowed inside generated code",
-                    );
+                    let cause = if ctxt.module_request.is_some()
+                        && impl_trait.derive_provider().is_some()
+                    {
+                        "a generation request must be authored"
+                    } else {
+                        "`impl` declarations are not allowed inside generated code"
+                    };
+                    ctxt.record_generation_error(impl_trait.syntax().text_range(), cause);
                     return;
                 }
                 validate_unsupported_item_attrs(ctxt, impl_trait.attr_list(), "impl trait", None);

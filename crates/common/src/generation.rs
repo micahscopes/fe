@@ -194,6 +194,12 @@ impl FrozenCode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GenerationDestination {
+    DerivedImpl,
+    Module,
+}
+
 /// A frozen result keyed by the authored request's file and syntax range.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FrozenGenerationRequest {

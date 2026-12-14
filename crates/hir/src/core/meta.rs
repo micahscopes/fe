@@ -1194,6 +1194,7 @@ pub(crate) fn hole_slot(
             Some(parser::SyntaxKind::WhereClause) => HoleSlot::Where,
             Some(
                 parser::SyntaxKind::QuoteItemList
+                | parser::SyntaxKind::ItemList
                 | parser::SyntaxKind::ImplItemList
                 | parser::SyntaxKind::TraitItemList,
             ) => HoleSlot::Items,
