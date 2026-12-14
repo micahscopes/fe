@@ -169,7 +169,8 @@ fn only_test<'db>(db: &'db DriverDataBase, file: File) -> Func<'db> {
     let tests: Vec<_> = db
         .top_mod(file)
         .all_funcs(db)
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|function| function.is_test(db))
         .collect();
     let [test] = tests.as_slice() else {
