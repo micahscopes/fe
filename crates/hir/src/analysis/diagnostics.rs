@@ -6623,7 +6623,7 @@ fn generated_impl_labels(
             "request declared here".into(),
             Some(Span::new(
                 origin.request_module.file(db),
-                origin.request_range,
+                origin.request_site.display_range(),
                 SpanKind::Original,
             )),
         ),

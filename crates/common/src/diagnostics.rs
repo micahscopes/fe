@@ -2,7 +2,7 @@ use std::fmt;
 
 use parser::TextRange;
 
-use crate::file::File;
+use crate::{file::File, generation::RequestSite};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CompleteDiagnostic {
@@ -38,21 +38,26 @@ impl CompleteDiagnostic {
         for label in &mut self.sub_diagnostics {
             let contributes = label.is_primary() || include_secondary;
             if let Some(span) = &mut label.span
-                && let Some((file, range)) = span.module_request.take()
+                && let Some((file, site)) = span.generation_request.take()
                 && contributes
             {
-                let span = Span::new(file, range, SpanKind::Original);
+                let span = Span::new(file, site.display_range(), SpanKind::Original)
+                    .with_generation_request(file, site);
                 if !requests.contains(&span) {
                     requests.push(span);
                 }
             }
         }
         for request in requests {
-            if self
-                .sub_diagnostics
-                .iter()
-                .any(|label| label.span.as_ref() == Some(&request))
-            {
+            if self.sub_diagnostics.iter().any(|label| {
+                label.span.as_ref().is_some_and(|span| {
+                    span == &request
+                        || (span.generation_request().is_none()
+                            && span.file == request.file
+                            && span.range == request.range
+                            && span.kind == request.kind)
+                })
+            }) {
                 continue;
             }
             self.sub_diagnostics.push(SubDiagnostic::new(
@@ -172,7 +177,7 @@ pub struct Span {
     pub file: File,
     pub range: TextRange,
     pub kind: SpanKind,
-    module_request: Option<(File, TextRange)>,
+    generation_request: Option<(File, RequestSite)>,
 }
 
 impl PartialOrd for Span {
@@ -191,13 +196,12 @@ impl Ord for Span {
                 .then_with(|| self.range.end().cmp(&other.range.end()))
                 .then_with(|| self.kind.cmp(&other.kind))
                 .then_with(|| {
-                    let location = |file, range: TextRange| (file, range.start(), range.end());
-                    self.module_request
-                        .map(|(file, range)| location(file, range))
+                    self.generation_request
+                        .map(|(file, site)| (file, site.source_order()))
                         .cmp(
                             &other
-                                .module_request
-                                .map(|(file, range)| location(file, range)),
+                                .generation_request
+                                .map(|(file, site)| (file, site.source_order())),
                         )
                 }),
             ord => ord,
@@ -232,15 +236,19 @@ impl Span {
             file,
             range,
             kind,
-            module_request: None,
+            generation_request: None,
         }
     }
 
-    /// Attach the authored module header to a diagnostic span resolved from
+    /// Attach the authored request to a diagnostic span resolved from
     /// a particular generated occurrence.
-    pub fn with_module_request(mut self, file: File, range: TextRange) -> Self {
-        self.module_request = Some((file, range));
+    pub fn with_generation_request(mut self, file: File, site: RequestSite) -> Self {
+        self.generation_request = Some((file, site));
         self
+    }
+
+    pub fn generation_request(&self) -> Option<(File, RequestSite)> {
+        self.generation_request
     }
 }
 

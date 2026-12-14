@@ -2,6 +2,7 @@ use std::io;
 
 use crate::core::lower::LowerDiagnostic;
 use common::{
+    generation::RequestSite,
     indexmap::{IndexMap, IndexSet},
     ingot::Ingot,
 };
@@ -69,7 +70,7 @@ pub(crate) enum DeclarationElement {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub struct ModuleItemOrigin<'db> {
     pub(crate) request_module: TopLevelMod<'db>,
-    pub(crate) request_range: parser::TextRange,
+    pub(crate) request_site: RequestSite,
     pub(crate) quote_module: TopLevelMod<'db>,
     pub(crate) quote_range: parser::TextRange,
 }
@@ -84,7 +85,7 @@ impl<'db> ModuleItemOrigin<'db> {
     }
 
     pub(crate) fn same_request(self, other: Self) -> bool {
-        self.request_module == other.request_module && self.request_range == other.request_range
+        self.request_module == other.request_module && self.request_site == other.request_site
     }
 }
 

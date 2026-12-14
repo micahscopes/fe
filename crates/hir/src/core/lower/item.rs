@@ -1,4 +1,4 @@
-use common::ingot::IngotKind;
+use common::{generation::RequestSite, ingot::IngotKind};
 use parser::ast::{self, WhereClauseOwner, prelude::*};
 
 use super::{
@@ -670,14 +670,15 @@ impl<'db> Mod<'db> {
             lower_module_items(ctxt, items);
         } else if generate_provider_ty.is_some() {
             let range = ast.syntax().text_range();
+            let site = RequestSite::Module(range);
             if !ctxt.quote_frames.is_empty() {
                 ctxt.record_generation_error(range, "a generation request must be authored");
             } else if let Some(items) = super::module_plans(ctxt.db(), ctxt.top_mod())
-                .and_then(|generation| generation.members.get(&range))
+                .and_then(|generation| generation.members.get(&site))
                 .and_then(|plan| plan.module_items())
             {
                 ctxt.insert_synthetic_prelude_use();
-                let enclosing = ctxt.module_request.replace(range);
+                let enclosing = ctxt.module_request.replace(site);
                 super::generated::lower_generated_module_items(ctxt, items);
                 ctxt.module_request = enclosing;
             } else {
@@ -1418,15 +1419,16 @@ impl<'db> ImplTrait<'db> {
         // body members (Stage 2: methods and constants), admitted by ordinary
         // conformance checks.
         let db = ctxt.db();
+        let site = RequestSite::Header(ast.syntax().text_range());
         let plan = ctxt
             .quote_frames
             .is_empty()
             .then(|| super::module_plans(db, ctxt.top_mod()))
             .flatten()
-            .and_then(|generation| generation.members.get(&ast.syntax().text_range()))
+            .and_then(|generation| generation.members.get(&site))
             .and_then(|plan| plan.derive_members());
         if let Some(plan) = plan {
-            let enclosing = ctxt.derive_header.replace(ast.syntax().text_range());
+            let enclosing = ctxt.derive_header.replace(site);
             {
                 let mut lower_interface =
                     |ctxt: &mut FileLowerCtxt<'db>, member: super::generated::QuotedMember| {

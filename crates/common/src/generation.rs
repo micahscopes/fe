@@ -80,7 +80,7 @@ pub enum FrozenDeclRef {
     },
     Completed {
         request_file: Url,
-        request_range: TextRange,
+        request_site: RequestSite,
         path: Vec<FrozenDeclPathSegment>,
     },
 }
@@ -275,7 +275,7 @@ impl FrozenCode {
 /// Two sites with the same written range are different requests when their
 /// variants or slots differ: a derive header, a module request and the five
 /// headers that a `#[abi]` attribute abbreviates can all start from one range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum RequestSite {
     /// An authored `impl Trait for Type with (Provider)` header.
     Header(TextRange),
@@ -299,19 +299,23 @@ impl RequestSite {
             Self::ShortForm { attr, .. } => attr,
         }
     }
+
+    /// Sort by written position, then by request kind and slot.
+    pub fn source_order(self) -> (u32, u32, u8, u8) {
+        let (range, kind, slot) = match self {
+            Self::Header(range) => (range, 0, 0),
+            Self::Module(range) => (range, 1, 0),
+            Self::ShortForm { attr, slot } => (attr, 2, slot),
+        };
+        (range.start().into(), range.end().into(), kind, slot)
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum GenerationDestination {
-    DerivedImpl,
-    Module,
-}
-
-/// A frozen result keyed by the authored request's file and syntax range.
+/// A frozen result keyed by the authored request's file and site.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FrozenGenerationRequest {
     pub target_file: Url,
-    pub range: TextRange,
+    pub site: RequestSite,
     output: FrozenGenerationOutput,
 }
 
@@ -329,18 +333,18 @@ pub struct FrozenDeriveMembers {
 }
 
 impl FrozenGenerationRequest {
-    pub fn module(target_file: Url, range: TextRange, items: FrozenCode) -> Self {
+    pub fn module(target_file: Url, site: RequestSite, items: FrozenCode) -> Self {
         Self {
             target_file,
-            range,
+            site,
             output: FrozenGenerationOutput::Module(items),
         }
     }
 
-    pub fn with_interface(target_file: Url, range: TextRange, interface: FrozenCode) -> Self {
+    pub fn with_interface(target_file: Url, site: RequestSite, interface: FrozenCode) -> Self {
         Self {
             target_file,
-            range,
+            site,
             output: FrozenGenerationOutput::Derive(FrozenDeriveMembers {
                 interface,
                 body: None,
@@ -350,13 +354,13 @@ impl FrozenGenerationRequest {
 
     pub fn complete(
         target_file: Url,
-        range: TextRange,
+        site: RequestSite,
         interface: FrozenCode,
         body: FrozenCode,
     ) -> Self {
         Self {
             target_file,
-            range,
+            site,
             output: FrozenGenerationOutput::Derive(FrozenDeriveMembers {
                 interface,
                 body: Some(body),
@@ -369,7 +373,7 @@ impl FrozenGenerationRequest {
             FrozenGenerationOutput::Module(_) => self.clone(),
             FrozenGenerationOutput::Derive(members) => Self::with_interface(
                 self.target_file.clone(),
-                self.range,
+                self.site,
                 members.interface.clone(),
             ),
         }
@@ -467,7 +471,7 @@ impl GenerationInputs {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileGeneration {
-    pub members: FxHashMap<TextRange, FrozenGenerationRequest>,
+    pub members: FxHashMap<RequestSite, FrozenGenerationRequest>,
 }
 
 fn collect_by_file(
@@ -482,7 +486,7 @@ fn collect_by_file(
             plan.clone()
         };
         let output = files.entry(projected.target_file.clone()).or_default();
-        output.members.entry(projected.range).or_insert(projected);
+        output.members.entry(projected.site).or_insert(projected);
     }
     files
 }
@@ -578,14 +582,14 @@ mod tests {
 
         let iface_only = FrozenGenerationRequest::with_interface(
             first_url.clone(),
-            range,
+            RequestSite::Header(range),
             FrozenCode::Empty {
                 kind: FrozenCodeKind::Item,
             },
         );
         let full = FrozenGenerationRequest::complete(
             second_url.clone(),
-            range,
+            RequestSite::Header(range),
             FrozenCode::Empty {
                 kind: FrozenCodeKind::Item,
             },
@@ -603,9 +607,13 @@ mod tests {
 
         // ClosedInterface sees interface-only projections with has_body == false.
         let closed_second = plans_for(&db, second, Stage::ClosedInterface).unwrap();
-        assert!(closed_second.members[&range].derive_members().is_some());
         assert!(
-            !closed_second.members[&range]
+            closed_second.members[&RequestSite::Header(range)]
+                .derive_members()
+                .is_some()
+        );
+        assert!(
+            !closed_second.members[&RequestSite::Header(range)]
                 .derive_members()
                 .unwrap()
                 .body
@@ -615,7 +623,7 @@ mod tests {
         // Prepared sees the full plan.
         let prepared_second = plans_for(&db, second, Stage::Prepared).unwrap();
         assert!(
-            prepared_second.members[&range]
+            prepared_second.members[&RequestSite::Header(range)]
                 .derive_members()
                 .unwrap()
                 .body
@@ -626,9 +634,71 @@ mod tests {
         inputs.clear_files(&mut db, &[second_url]);
         assert!(plans_for(&db, second, Stage::Prepared).is_none());
         assert_eq!(
-            plans_for(&db, first, Stage::Prepared).unwrap().members[&range],
+            plans_for(&db, first, Stage::Prepared).unwrap().members[&RequestSite::Header(range)],
             iface_only
         );
+    }
+
+    #[test]
+    fn staged_plans_preserve_overlapping_request_sites() {
+        let mut db = TestDatabase::default();
+        let url = Url::parse("file:///overlapping.fe").unwrap();
+        let file = db
+            .workspace()
+            .touch(&mut db, url.clone(), Some(String::new()));
+        let range = TextRange::new(0.into(), 10.into());
+        let header = RequestSite::Header(range);
+        let module = RequestSite::Module(range);
+        let first = RequestSite::ShortForm {
+            attr: range,
+            slot: 0,
+        };
+        let second = RequestSite::ShortForm {
+            attr: range,
+            slot: 1,
+        };
+        let code = |offset: u32| FrozenCode::Template {
+            kind: FrozenCodeKind::Item,
+            quote_file: url.clone(),
+            quote_range: TextRange::new(offset.into(), (offset + 1).into()),
+            producer_module: None,
+            producer_block: None,
+            holes: Vec::new(),
+            elem_kinds: Vec::new(),
+        };
+        let plans = [
+            FrozenGenerationRequest::complete(url.clone(), header, code(11), code(12)),
+            FrozenGenerationRequest::module(url.clone(), module, code(13)),
+            FrozenGenerationRequest::complete(url.clone(), first, code(14), code(15)),
+            FrozenGenerationRequest::complete(url.clone(), second, code(16), code(17)),
+        ];
+        let inputs = db.generation_inputs();
+        inputs.set_requests_by_target(&mut db, &plans);
+
+        assert!(plans_for(&db, file, Stage::InterfaceInput).is_none());
+        let closed = plans_for(&db, file, Stage::ClosedInterface).unwrap();
+        let prepared = plans_for(&db, file, Stage::Prepared).unwrap();
+        assert_eq!(closed.members.len(), plans.len());
+        assert_eq!(prepared.members.len(), plans.len());
+        for plan in &plans {
+            assert_eq!(closed.members[&plan.site], plan.interface_only());
+            assert_eq!(&prepared.members[&plan.site], plan);
+        }
+
+        inputs.replace_files(
+            &mut db,
+            std::slice::from_ref(&url),
+            &[plans[3].clone(), plans[1].clone(), plans[0].clone()],
+        );
+        for stage in [Stage::ClosedInterface, Stage::Prepared] {
+            let current = plans_for(&db, file, stage).unwrap();
+            assert_eq!(current.members.len(), 3);
+            assert!(!current.members.contains_key(&first));
+            assert_eq!(
+                current.members[&second].derive_members().unwrap().interface,
+                code(16),
+            );
+        }
     }
 
     #[test]
@@ -660,15 +730,31 @@ mod tests {
         assert_ne!(RequestSite::Header(first), RequestSite::Header(second));
         assert_ne!(RequestSite::Module(first), RequestSite::Module(second));
         assert_ne!(
-            RequestSite::ShortForm { attr: first, slot: 0 },
-            RequestSite::ShortForm { attr: second, slot: 0 },
+            RequestSite::ShortForm {
+                attr: first,
+                slot: 0
+            },
+            RequestSite::ShortForm {
+                attr: second,
+                slot: 0
+            },
         );
         assert_eq!(
-            RequestSite::ShortForm { attr: first, slot: 3 },
-            RequestSite::ShortForm { attr: first, slot: 3 },
+            RequestSite::ShortForm {
+                attr: first,
+                slot: 3
+            },
+            RequestSite::ShortForm {
+                attr: first,
+                slot: 3
+            },
         );
         assert_eq!(
-            RequestSite::ShortForm { attr: second, slot: 2 }.display_range(),
+            RequestSite::ShortForm {
+                attr: second,
+                slot: 2
+            }
+            .display_range(),
             second
         );
     }

@@ -472,7 +472,7 @@ impl LazySpan for SpanTransitionChain<'_> {
             crate::hir_def::scope_graph::ModuleItemOrigin::for_item(db, self.scope().item());
         Some(match origin {
             Some(origin) => {
-                span.with_module_request(origin.request_module.file(db), origin.request_range)
+                span.with_generation_request(origin.request_module.file(db), origin.request_site)
             }
             None => span,
         })

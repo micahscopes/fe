@@ -10,10 +10,12 @@
 //!    across the entire unit before any Stage-2 body provider is evaluated.
 //! 3. Stage-2 body evaluation and `Stage::Prepared`: evaluate `Derive::derive`
 //!    in `Stage::InterfaceInput` (the same authored-plus-sealed-dependency view
-//!    and exact provider selected in Stage 1, keyed 1-to-1 by `(Url, TextRange)`
+//!    and exact provider selected in Stage 1, keyed 1-to-1 by `(Url, RequestSite)`
 //!    request identity). The returned definitions consume the fixed interfaces
 //!    and pass ordinary member conformance in `Stage::Prepared` before the
 //!    completed plans are kept. An error clears the unit's generated plans.
+
+use std::collections::HashSet;
 
 use crate::DriverDataBase;
 use common::{
@@ -23,7 +25,7 @@ use common::{
         SubDiagnostic,
     },
     file::File,
-    generation::{FrozenCode, FrozenGenerationRequest, GenerationDestination},
+    generation::{FrozenCode, FrozenGenerationRequest, RequestSite},
     ingot::{IngotKind, Stage},
 };
 use hir::{
@@ -132,25 +134,14 @@ impl GenerationError {
         self.details
             .request
             .as_ref()
-            .filter(|request| request.url != self.file || request.range != self.range())
-            .map(|request| (&request.url, request.range))
+            .filter(|request| {
+                request.url != self.file || request.site.display_range() != self.range()
+            })
+            .map(|request| (&request.url, request.site.display_range()))
     }
 
-    fn for_request(self, url: url::Url, range: parser::TextRange) -> Self {
-        self.with_request(url, range, GenerationDestination::DerivedImpl)
-    }
-
-    fn with_request(
-        mut self,
-        url: url::Url,
-        range: parser::TextRange,
-        destination: GenerationDestination,
-    ) -> Self {
-        let request = RequestKey {
-            url,
-            range,
-            destination,
-        };
+    fn for_request(mut self, url: url::Url, site: RequestSite) -> Self {
+        let request = RequestKey { url, site };
         for independent in &mut self.details.independent {
             independent
                 .details
@@ -276,25 +267,34 @@ impl GenerationError {
                 diagnostic.error_code = GlobalErrorCode::new(DiagnosticPass::Derive, 0);
             }
             for request in &requests {
-                let label = match (pending, request.destination) {
+                let label = match (pending, request.site) {
                     (true, _) => "generation requested here",
-                    (false, GenerationDestination::Module)
-                        if request.url != self.file || request.range != self.range() =>
+                    (false, RequestSite::Module(_))
+                        if request.url != self.file
+                            || request.site.display_range() != self.range() =>
                     {
                         "module requested here"
                     }
-                    (false, GenerationDestination::DerivedImpl) if authored_operation => {
+                    (false, RequestSite::Header(_) | RequestSite::ShortForm { .. })
+                        if authored_operation =>
+                    {
                         "derive requested here"
                     }
                     _ => continue,
                 };
                 if let Some(file) = db.workspace().get(db, &request.url) {
-                    let span = Span::new(file, request.range, SpanKind::Original);
-                    if !diagnostic
-                        .sub_diagnostics
-                        .iter()
-                        .any(|label| label.span.as_ref() == Some(&span))
-                    {
+                    let span = Span::new(file, request.site.display_range(), SpanKind::Original)
+                        .with_generation_request(file, request.site);
+                    if !diagnostic.sub_diagnostics.iter().any(|label| {
+                        label.span.as_ref().is_some_and(|existing| {
+                            existing == &span
+                                || (existing.generation_request().is_none()
+                                    && !matches!(request.site, RequestSite::ShortForm { .. })
+                                    && existing.file == span.file
+                                    && existing.range == span.range
+                                    && existing.kind == span.kind)
+                        })
+                    }) {
                         diagnostic.sub_diagnostics.push(SubDiagnostic::new(
                             LabelStyle::Secondary,
                             label.into(),
@@ -305,9 +305,11 @@ impl GenerationError {
             }
             if !pending
                 && !authored_operation
-                && self.details.request.as_ref().is_some_and(|request| {
-                    request.destination == GenerationDestination::DerivedImpl
-                })
+                && self
+                    .details
+                    .request
+                    .as_ref()
+                    .is_some_and(|request| !matches!(request.site, RequestSite::Module(_)))
                 && let Some((url, range)) = self.related_request()
             {
                 let location = format_location(db, url, range);
@@ -356,12 +358,12 @@ impl GenerationError {
 fn relocate_into_fragments(
     db: &DriverDataBase,
     request_file: File,
-    request_range: parser::TextRange,
+    request_site: RequestSite,
     stage: Stage,
     diagnostic: &mut CompleteDiagnostic,
 ) -> bool {
     let Some(plan) = common::generation::plans_for(db, request_file, stage)
-        .and_then(|plans| plans.members.get(&request_range))
+        .and_then(|plans| plans.members.get(&request_site))
     else {
         return false;
     };
@@ -422,10 +424,11 @@ pub(crate) fn relocate_module_fragments(
     let mut requests = diagnostic
         .sub_diagnostics
         .iter()
-        .filter(|label| !label.is_primary() && label.message == "module requested here")
-        .filter_map(|label| label.span.as_ref());
-    if let (Some(request), None) = (requests.next(), requests.next()) {
-        relocate_into_fragments(db, request.file, request.range, stage, diagnostic);
+        .filter(|label| !label.is_primary())
+        .filter_map(|label| label.span.as_ref()?.generation_request())
+        .filter(|(_, site)| matches!(site, RequestSite::Module(_)));
+    if let (Some((file, site)), None) = (requests.next(), requests.next()) {
+        relocate_into_fragments(db, file, site, stage, diagnostic);
     }
 }
 
@@ -663,7 +666,7 @@ fn evaluation_error<'db>(
     mut owner: BodyOwner<'db>,
     error: &CtfeError<'db>,
     fallback: GenerationError,
-    destination: GenerationDestination,
+    site: RequestSite,
 ) -> GenerationError {
     let provider_owner = owner;
     let first_call = match error {
@@ -799,7 +802,7 @@ fn evaluation_error<'db>(
         );
     }
 
-    if destination == GenerationDestination::Module
+    if matches!(site, RequestSite::Module(_))
         && let CtfeError::Aborted {
             origin,
             abort: ConstAbort::PanicWithValue(_),
@@ -927,8 +930,8 @@ fn evaluation_error<'db>(
 
 struct FileRequests {
     url: url::Url,
-    derive_requests: Vec<(ast::ImplTrait, parser::TextRange, parser::TextRange)>,
-    module_requests: Vec<(parser::TextRange, parser::TextRange)>,
+    derive_requests: Vec<(ast::ImplTrait, RequestSite, parser::TextRange)>,
+    module_requests: Vec<(RequestSite, parser::TextRange)>,
     errors: Vec<GenerationError>,
 }
 
@@ -1274,6 +1277,7 @@ fn file_requests(db: &DriverDataBase, file: File, stage: Stage, root: &ast::Root
     let mut derive_requests = Vec::new();
     let mut module_requests = Vec::new();
     let mut errors = Vec::new();
+    let mut seen = HashSet::new();
     for (header, path) in generation_headers(root) {
         let range = header.syntax().text_range();
         if !hir::core::lower::syntax_item_cfg_holds(db, module, header.syntax()) {
@@ -1295,10 +1299,21 @@ fn file_requests(db: &DriverDataBase, file: File, stage: Stage, root: &ast::Root
             errors.push(error(range, cause.into()));
             continue;
         }
+        let site = match header {
+            RequestHeader::Derive(_) => RequestSite::Header(range),
+            RequestHeader::Module(_) => RequestSite::Module(range),
+        };
+        if !seen.insert(site) {
+            errors.push(error(
+                range,
+                "duplicate generation request identity in file".into(),
+            ));
+            continue;
+        }
         let path_range = path.syntax().text_range();
         match header {
-            RequestHeader::Derive(request) => derive_requests.push((request, range, path_range)),
-            RequestHeader::Module(_) => module_requests.push((range, path_range)),
+            RequestHeader::Derive(request) => derive_requests.push((request, site, path_range)),
+            RequestHeader::Module(_) => module_requests.push((site, path_range)),
         }
     }
     FileRequests {
@@ -1331,20 +1346,15 @@ fn check_stage_lowering(
                         fault.primary_range,
                         fault.message.clone(),
                     );
-                    if let Some((request_range, destination)) = fault.request {
+                    if let Some(site) = fault.request {
                         let mut diagnostic = error.simple_diagnostic(db);
-                        let error = if relocate_into_fragments(
-                            db,
-                            file,
-                            request_range,
-                            stage,
-                            &mut diagnostic,
-                        ) {
-                            diagnostic_error(db, &[diagnostic], error)
-                        } else {
-                            error
-                        };
-                        error.with_request(url.clone(), request_range, destination)
+                        let error =
+                            if relocate_into_fragments(db, file, site, stage, &mut diagnostic) {
+                                diagnostic_error(db, &[diagnostic], error)
+                            } else {
+                                error
+                            };
+                        error.for_request(url.clone(), site)
                     } else {
                         error
                     }
@@ -1358,7 +1368,7 @@ fn check_stage_lowering(
 struct AdmittedRequest<'db> {
     url: url::Url,
     file: File,
-    range: parser::TextRange,
+    site: RequestSite,
     header: ImplTrait<'db>,
     provider: NativeDeriveProvider<'db>,
 }
@@ -1377,12 +1387,14 @@ fn admit_authored_requests<'db>(
             .get(db, &found.url)
             .expect("database keeps every authored file");
         let authored_module = db.top_mod_in(authored_file, Stage::InterfaceInput);
-        for (request_ast, range, path_range) in &found.derive_requests {
+        for (request_ast, site, path_range) in &found.derive_requests {
+            let (site, path_range) = (*site, *path_range);
+            let range = site.display_range();
             let Some(request) =
                 hir::core::meta::authored_derive_request(db, authored_module, request_ast)
             else {
                 failures.push(error(
-                    *range,
+                    range,
                     "cannot recover authored derive header identity".into(),
                 ));
                 continue;
@@ -1393,18 +1405,18 @@ fn admit_authored_requests<'db>(
                         db,
                         cause,
                         "derive provider path admission failed",
-                        error(*path_range, String::new()),
+                        error(path_range, String::new()),
                     )
-                    .for_request(found.url.clone(), *range)
+                    .for_request(found.url.clone(), site)
                 });
             let target = hir::core::meta::native_derive_target(db, request).map_err(|cause| {
                 provider_error(
                     db,
                     cause,
                     "derive target admission failed",
-                    error(*range, String::new()),
+                    error(range, String::new()),
                 )
-                .for_request(found.url.clone(), *range)
+                .for_request(found.url.clone(), site)
             });
             let (provider_ty, target) = match (provider_ty, target) {
                 (Ok(provider_ty), Ok(target)) => (provider_ty, target),
@@ -1423,9 +1435,9 @@ fn admit_authored_requests<'db>(
                                 db,
                                 cause,
                                 "derive provider admission failed",
-                                error(*path_range, String::new()),
+                                error(path_range, String::new()),
                             )
-                            .for_request(found.url.clone(), *range),
+                            .for_request(found.url.clone(), site),
                         );
                         continue;
                     }
@@ -1433,7 +1445,7 @@ fn admit_authored_requests<'db>(
             admitted.push(AdmittedRequest {
                 url: found.url.clone(),
                 file: authored_file,
-                range: *range,
+                site,
                 header: request,
                 provider,
             });
@@ -1455,7 +1467,10 @@ fn evaluate_module_requests(
     for found in authored {
         let file = db.workspace().get(db, &found.url).expect("authored file");
         let module = db.top_mod_in(file, Stage::InterfaceInput);
-        for &(range, path_range) in &found.module_requests {
+        for &(site, path_range) in &found.module_requests {
+            let RequestSite::Module(range) = site else {
+                unreachable!("module detection produced a non-module request");
+            };
             let result = (|| {
                 let error = |range, cause| GenerationError::simple(found.url.clone(), range, cause);
                 let header = hir::core::meta::authored_mod(db, module, range)
@@ -1475,7 +1490,7 @@ fn evaluate_module_requests(
                     provider.admission_evidence,
                     requesting_roots,
                     &found.url,
-                    range,
+                    site,
                 ) {
                     return Err(failure);
                 }
@@ -1486,7 +1501,7 @@ fn evaluate_module_requests(
                         header: header.into(),
                         provider_key: provider.key,
                         derive_input: None,
-                        range,
+                        site,
                     },
                     requesting_roots,
                 )
@@ -1494,14 +1509,10 @@ fn evaluate_module_requests(
             match result {
                 Ok(items) => plans.push(FrozenGenerationRequest::module(
                     found.url.clone(),
-                    range,
+                    site,
                     items,
                 )),
-                Err(error) => failures.push(error.with_request(
-                    found.url.clone(),
-                    range,
-                    GenerationDestination::Module,
-                )),
+                Err(error) => failures.push(error.for_request(found.url.clone(), site)),
             }
         }
     }
@@ -1511,24 +1522,14 @@ fn evaluate_module_requests(
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct RequestKey {
     url: url::Url,
-    range: parser::TextRange,
-    destination: GenerationDestination,
+    site: RequestSite,
 }
 
 impl Ord for RequestKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (
-            &self.url,
-            self.range.start(),
-            self.range.end(),
-            self.destination,
-        )
-            .cmp(&(
-                &other.url,
-                other.range.start(),
-                other.range.end(),
-                other.destination,
-            ))
+        self.url
+            .cmp(&other.url)
+            .then_with(|| self.site.source_order().cmp(&other.site.source_order()))
     }
 }
 
@@ -1566,20 +1567,13 @@ fn member_diagnostic(
     context: &str,
     mut diagnostic: CompleteDiagnostic,
 ) -> GenerationError {
-    // The request's plan is installed while its generated interface is checked, so
-    // an error at a spliced fragment is located at the fragment here.
-    if impl_trait.derive_provider(db).is_some()
-        && let Some(request) = impl_trait.span().resolve(db)
-    {
-        relocate_into_fragments(
-            db,
-            request.file,
-            request.range,
-            impl_trait.top_mod(db).stage(db),
-            &mut diagnostic,
-        );
+    // The plan is installed here, before diagnostic recovery can clear it.
+    let module = impl_trait.top_mod(db);
+    let site = hir::core::meta::derive_request_site(db, impl_trait);
+    if let Some(site) = site {
+        relocate_into_fragments(db, module.file(db), site, module.stage(db), &mut diagnostic);
     } else {
-        relocate_module_fragments(db, impl_trait.top_mod(db).stage(db), &mut diagnostic);
+        relocate_module_fragments(db, module.stage(db), &mut diagnostic);
     }
     let range = diagnostic
         .first_span()
@@ -1589,11 +1583,8 @@ fn member_diagnostic(
         &[diagnostic],
         GenerationError::simple(url.clone(), range, context.into()),
     );
-    if impl_trait.derive_provider(db).is_some()
-        && let Some(request) = impl_trait.span().resolve(db)
-        && let Some(request_url) = request.file.url(db)
-    {
-        error.for_request(request_url, request.range)
+    if let Some(site) = site {
+        error.for_request(url.clone(), site)
     } else {
         error
     }
@@ -1630,18 +1621,16 @@ fn check_generated_interfaces(
                             )
                         }),
                 );
-                let range = impl_trait
-                    .span()
-                    .resolve(db)
-                    .map_or_else(|| parser::TextRange::empty(0.into()), |span| span.range);
-                errors.extend(provider_evidence_error(
-                    db,
-                    impl_trait.into(),
-                    evidence,
-                    requesting_roots,
-                    url,
-                    range,
-                ));
+                if let Some(site) = hir::core::meta::derive_request_site(db, impl_trait) {
+                    errors.extend(provider_evidence_error(
+                        db,
+                        impl_trait.into(),
+                        evidence,
+                        requesting_roots,
+                        url,
+                        site,
+                    ));
+                }
             }
         }
     }
@@ -1855,8 +1844,7 @@ fn prepare_unit_in_stages(
         for request in admitted {
             let key = RequestKey {
                 url: request.url,
-                range: request.range,
-                destination: GenerationDestination::DerivedImpl,
+                site: request.site,
             };
             if let Some(failure) = provider_evidence_error(
                 db,
@@ -1864,7 +1852,7 @@ fn prepare_unit_in_stages(
                 request.provider.admission_evidence,
                 requesting_roots,
                 &key.url,
-                key.range,
+                key.site,
             ) {
                 evaluation_errors.push(failure);
                 continue;
@@ -1877,14 +1865,14 @@ fn prepare_unit_in_stages(
                     header: request.header.into(),
                     provider_key: request.provider.interface_provider,
                     derive_input: Some((request.provider.input, request.provider.header_scope)),
-                    range: request.range,
+                    site: request.site,
                 },
                 requesting_roots,
             );
             let frozen_interface = match result {
                 Ok(code) => code,
                 Err(failure) => {
-                    evaluation_errors.push(failure.for_request(key.url, key.range));
+                    evaluation_errors.push(failure.for_request(key.url, key.site));
                     continue;
                 }
             };
@@ -1894,7 +1882,7 @@ fn prepare_unit_in_stages(
             {
                 return Err(GenerationError::simple(
                     key.url,
-                    key.range,
+                    key.site.display_range(),
                     "duplicate derive request identity in preparation unit".into(),
                 ));
             }
@@ -1913,7 +1901,7 @@ fn prepare_unit_in_stages(
     let stage1_plans: Vec<FrozenGenerationRequest> = stage1_by_key
         .iter()
         .map(|(key, (_, iface))| {
-            FrozenGenerationRequest::with_interface(key.url.clone(), key.range, iface.clone())
+            FrozenGenerationRequest::with_interface(key.url.clone(), key.site, iface.clone())
         })
         .chain(module_plans.iter().cloned())
         .collect();
@@ -1930,7 +1918,7 @@ fn prepare_unit_in_stages(
 
     // Stage 2: evaluate `Derive::derive` in `Stage::InterfaceInput` (authored code plus
     // sealed dependencies only, using the exact provider selected in Stage 1 and matched
-    // 1-to-1 by `(Url, TextRange)` request identity). Returned definitions consume the
+    // 1-to-1 by `(Url, RequestSite)` request identity). Returned definitions consume the
     // fixed interfaces when lowered and checked in `Stage::Prepared`.
     let stage2_plans: Vec<FrozenGenerationRequest> = {
         let admitted = admit_authored_requests(db, &found_requests)?;
@@ -1938,13 +1926,12 @@ fn prepare_unit_in_stages(
         for request in admitted {
             let key = RequestKey {
                 url: request.url,
-                range: request.range,
-                destination: GenerationDestination::DerivedImpl,
+                site: request.site,
             };
             let Some((expected_provider, frozen_interface)) = stage1_by_key.remove(&key) else {
                 return Err(GenerationError::simple(
                     key.url,
-                    key.range,
+                    key.site.display_range(),
                     "derive request identity changed between interface and body stages".into(),
                 ));
             };
@@ -1952,7 +1939,7 @@ fn prepare_unit_in_stages(
             if current_provider != expected_provider {
                 return Err(GenerationError::simple(
                     key.url,
-                    key.range,
+                    key.site.display_range(),
                     "derive provider selection changed between interface and body stages".into(),
                 ));
             }
@@ -1963,20 +1950,20 @@ fn prepare_unit_in_stages(
                     header: request.header.into(),
                     provider_key: request.provider.derive_provider,
                     derive_input: Some((request.provider.input, request.provider.header_scope)),
-                    range: request.range,
+                    site: request.site,
                 },
                 requesting_roots,
             );
             let frozen_body = match result {
                 Ok(code) => code,
                 Err(failure) => {
-                    evaluation_errors.push(failure.for_request(key.url, key.range));
+                    evaluation_errors.push(failure.for_request(key.url, key.site));
                     continue;
                 }
             };
             complete_plans.push(FrozenGenerationRequest::complete(
                 key.url,
-                key.range,
+                key.site,
                 frozen_interface,
                 frozen_body,
             ));
@@ -1984,7 +1971,7 @@ fn prepare_unit_in_stages(
         if let Some((missing_key, _)) = stage1_by_key.into_iter().next() {
             return Err(GenerationError::simple(
                 missing_key.url,
-                missing_key.range,
+                missing_key.site.display_range(),
                 "derive request disappeared between interface and body stages".into(),
             ));
         }
@@ -2273,7 +2260,7 @@ struct ProviderEvalRequest<'db> {
     header: ItemKind<'db>,
     provider_key: hir::analysis::semantic::SemanticInstanceKey<'db>,
     derive_input: Option<(TypeHandle<'db>, hir::hir_def::scope_graph::ScopeId<'db>)>,
-    range: parser::TextRange,
+    site: RequestSite,
 }
 
 fn provider_evidence_error<'db>(
@@ -2282,7 +2269,7 @@ fn provider_evidence_error<'db>(
     evidence: PackageEvidence<'db>,
     requesting_roots: &[url::Url],
     url: &url::Url,
-    range: parser::TextRange,
+    site: RequestSite,
 ) -> Option<GenerationError> {
     if evidence.is_empty() {
         return None;
@@ -2297,7 +2284,7 @@ fn provider_evidence_error<'db>(
         .collect::<Vec<_>>();
     let trust = EvaluationTrust::for_roots(db, header.top_mod(db), &roots);
     let requesting = SemanticDiagnosticSpan::Item(header);
-    let request_kind = if matches!(header, ItemKind::Mod(_)) {
+    let request_kind = if matches!(site, RequestSite::Module(_)) {
         "module"
     } else {
         "derive"
@@ -2317,11 +2304,11 @@ fn provider_evidence_error<'db>(
         );
         let mut failure = GenerationError::simple(
             url.clone(),
-            range,
+            site.display_range(),
             db.format_ordered_diagnostics(std::slice::from_ref(&diagnostic)),
         );
         failure.details.authored = Some(diagnostic);
-        failure
+        failure.for_request(url.clone(), site)
     }))
 }
 
@@ -2335,8 +2322,9 @@ fn evaluate_provider_instance<'db>(
         header,
         provider_key,
         derive_input,
-        range,
+        site,
     } = request;
+    let range = site.display_range();
     let url = file.url(db).expect("indexed generation input");
     let error = |range, cause| GenerationError::simple(url.clone(), range, cause);
     let BodyOwner::Func(provider, _) = provider_key.owner(db) else {
@@ -2519,16 +2507,9 @@ fn evaluate_provider_instance<'db>(
     let value = match evaluated.outcome {
         EvalOutcome::Ready(value) => value,
         EvalOutcome::Failed(cause) => {
-            let destination = if derive_input.is_some() {
-                GenerationDestination::DerivedImpl
-            } else {
-                GenerationDestination::Module
-            };
             let fallback = error(range, "provider evaluation could not complete".into());
             let failure = match &cause {
-                EvalFailure::Ctfe(cause) => {
-                    evaluation_error(db, owner, cause, fallback, destination)
-                }
+                EvalFailure::Ctfe(cause) => evaluation_error(db, owner, cause, fallback, site),
                 EvalFailure::Invariant { origin, .. } => {
                     if let Some(span) = span_for_origin_from_body(db, owner.body(db), *origin) {
                         GenerationError::simple(
@@ -2541,7 +2522,7 @@ fn evaluate_provider_instance<'db>(
                     }
                 }
             };
-            return Err(failure.with_request(url, range, destination));
+            return Err(failure.for_request(url, site));
         }
         EvalOutcome::Blocked(_) => {
             return Err(error(
@@ -2551,14 +2532,9 @@ fn evaluate_provider_instance<'db>(
         }
     };
 
-    if let Some(failure) = provider_evidence_error(
-        db,
-        header,
-        evaluated.evidence,
-        requesting_roots,
-        &url,
-        range,
-    ) {
+    if let Some(failure) =
+        provider_evidence_error(db, header, evaluated.evidence, requesting_roots, &url, site)
+    {
         return Err(failure);
     }
 

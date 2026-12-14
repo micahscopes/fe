@@ -1,4 +1,9 @@
-use common::{InputDb, generation::FrozenGenerationRequest, indexmap::IndexMap, ingot::Stage};
+use common::{
+    InputDb,
+    generation::{FrozenGenerationRequest, RequestSite},
+    indexmap::IndexMap,
+    ingot::Stage,
+};
 use fe_hir::{
     analysis::{
         semantic::{
@@ -404,7 +409,7 @@ const fn read_tag() -> u256 {
         std::slice::from_ref(&url),
         &[FrozenGenerationRequest::with_interface(
             url.clone(),
-            header_range,
+            RequestSite::Header(header_range),
             frozen_iface.clone(),
         )],
     );
@@ -469,7 +474,7 @@ const fn read_tag() -> u256 {
         std::slice::from_ref(&url),
         &[FrozenGenerationRequest::complete(
             url.clone(),
-            header_range,
+            RequestSite::Header(header_range),
             frozen_iface,
             frozen_body,
         )],

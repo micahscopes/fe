@@ -5,7 +5,7 @@
 //! provenance for private and dependency definitions without exposing
 //! implementation sets or layout internals.
 
-use common::persistent_list::PersistentList;
+use common::{generation::RequestSite, persistent_list::PersistentList};
 use num_bigint::Sign;
 use parser::ast::{self, prelude::*};
 use salsa::SalsaValue;
@@ -2690,16 +2690,26 @@ impl<'db> ItemCode<'db> {
     }
 }
 
+/// Authored site of a lowered derive request, independent of its stage.
+pub fn derive_request_site<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: crate::hir_def::ImplTrait<'db>,
+) -> Option<RequestSite> {
+    impl_trait.derive_provider(db)?;
+    let HirOrigin::Raw(ptr) = impl_trait.origin(db) else {
+        return None;
+    };
+    Some(RequestSite::Header(ptr.syntax_node_ptr().text_range()))
+}
+
 fn derive_plan<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: crate::hir_def::ImplTrait<'db>,
 ) -> Option<&'db common::generation::FrozenGenerationRequest> {
-    let HirOrigin::Raw(ptr) = impl_trait.origin(db) else {
-        return None;
-    };
+    let site = derive_request_site(db, impl_trait)?;
     let top_mod = impl_trait.top_mod(db);
     common::generation::plans_for(db, top_mod.file(db), top_mod.stage(db))
-        .and_then(|file_gen| file_gen.members.get(&ptr.syntax_node_ptr().text_range()))
+        .and_then(|file_gen| file_gen.members.get(&site))
 }
 
 /// Whether `impl_trait` is a derive request whose Stage-1 interface equations

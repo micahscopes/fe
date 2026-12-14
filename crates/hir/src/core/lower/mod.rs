@@ -1,6 +1,6 @@
 use common::{
     file::File,
-    generation::{FrozenDeclKind, FrozenDeclPathSegment, FrozenDeclRef},
+    generation::{FrozenDeclKind, FrozenDeclPathSegment, FrozenDeclRef, RequestSite},
     ingot::{Ingot, IngotKind, Stage},
 };
 use num_bigint::BigUint;
@@ -282,10 +282,10 @@ pub(crate) fn completed_decl_ref<'db>(
     }
     let graph = top_mod.scope_graph(db);
     let origin = graph.module_generated_items.get(&item)?;
-    let request_range = origin.request_range;
+    let request_site = origin.request_site;
     module_plans(db, top_mod)?
         .members
-        .get(&request_range)?
+        .get(&request_site)?
         .module_items()?;
     let mut path = Vec::new();
     loop {
@@ -307,7 +307,7 @@ pub(crate) fn completed_decl_ref<'db>(
     path.reverse();
     Some(FrozenDeclRef::Completed {
         request_file: origin.request_module.file(db).url(db)?,
-        request_range,
+        request_site,
         path,
     })
 }
@@ -320,7 +320,7 @@ fn completed_decl_item<'db>(
 ) -> Option<ItemKind<'db>> {
     let FrozenDeclRef::Completed {
         request_file,
-        request_range,
+        request_site,
         path,
     } = decl
     else {
@@ -334,7 +334,7 @@ fn completed_decl_item<'db>(
     }
     module_plans(db, module)?
         .members
-        .get(request_range)?
+        .get(request_site)?
         .module_items()?;
     let graph = module.scope_graph(db);
     let mut parent = module.scope();
@@ -353,7 +353,7 @@ fn completed_decl_item<'db>(
     let origin = graph.module_generated_items.get(&item)?;
     (published_kind(db, item) == Some(expected)
         && origin.request_module == module
-        && origin.request_range == *request_range)
+        && origin.request_site == *request_site)
         .then_some(item)
 }
 
@@ -597,8 +597,8 @@ pub(super) struct FileLowerCtxt<'db> {
     pub(super) quote_frames: Vec<generated::ActiveQuoteFrame<'db>>,
     /// The derive header whose members are being lowered: the only binders a
     /// frozen type may name.
-    pub(super) derive_header: Option<parser::TextRange>,
-    pub(super) module_request: Option<parser::TextRange>,
+    pub(super) derive_header: Option<RequestSite>,
+    pub(super) module_request: Option<RequestSite>,
     /// Set while the types of a `quote type { .. }` are lowered where the
     /// quotation is written. Their splices and `Self` have no value there: each
     /// stands for a unit type so the rest of the written type can be judged,
@@ -1241,7 +1241,7 @@ impl<'db> FileLowerCtxt<'db> {
     /// producer, so a header binder is never named by spelling.
     pub(super) fn header_param_path(&mut self, index: usize) -> Partial<PathId<'db>> {
         let db = self.db();
-        let Some(header) = self.derive_header else {
+        let Some(RequestSite::Header(header)) = self.derive_header else {
             self.record_generation_error(
                 parser::TextRange::empty(0.into()),
                 "a frozen type names a derive header parameter outside its header",
@@ -1528,18 +1528,7 @@ impl<'db> FileLowerCtxt<'db> {
             file,
             primary_range: range,
             message: message.into(),
-            request: self
-                .derive_header
-                .map(|range| {
-                    (
-                        range,
-                        common::generation::GenerationDestination::DerivedImpl,
-                    )
-                })
-                .or_else(|| {
-                    self.module_request
-                        .map(|range| (range, common::generation::GenerationDestination::Module))
-                }),
+            request: self.derive_header.or(self.module_request),
         });
     }
 }
@@ -1722,14 +1711,14 @@ impl<'db> FileLowerCtxt<'db> {
         I: Into<ItemKind<'db>> + Copy,
     {
         let kind = item.into();
-        if let Some(request_range) = self.module_request
+        if let Some(request_site) = self.module_request
             && let Some(frame) = self.quote_frames.last()
         {
             self.builder.record_module_item_origin(
                 kind,
                 crate::hir_def::scope_graph::ModuleItemOrigin {
                     request_module: self.top_mod(),
-                    request_range,
+                    request_site,
                     quote_module: frame.quote_top_mod,
                     quote_range: frame.quote_range,
                 },

@@ -2,7 +2,7 @@
 //! emitted source string. Provider evaluation has completed before this query.
 use super::FileLowerCtxt;
 use crate::hir_def::{QuotedPathOrigin, TopLevelMod};
-use common::generation::{FrozenCode, FrozenCodeKind, FrozenHoleValue, GenerationDestination};
+use common::generation::{FrozenCode, FrozenCodeKind, FrozenHoleValue, RequestSite};
 use parser::ast::{self, prelude::*};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -10,7 +10,7 @@ pub struct GenerationLoweringError {
     pub file: common::file::File,
     pub primary_range: parser::TextRange,
     pub message: String,
-    pub request: Option<(parser::TextRange, GenerationDestination)>,
+    pub request: Option<RequestSite>,
 }
 
 #[derive(Clone)]
