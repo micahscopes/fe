@@ -5,7 +5,8 @@ pub struct Slots<const N: usize> { pub values: [u8; N] }
 recursive type fn F<const N: usize>() -> (*) {
     match N {
         0 => u8
-        _ => Slots<{size(N)}>
+        1 => Slots<{size(N)}>
+        _ => F<{N - 1}>
     }
 }
 

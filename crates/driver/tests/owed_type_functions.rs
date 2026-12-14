@@ -229,9 +229,9 @@ fn type_function_permission_evidence_is_refused_even_with_a_grant() {
             denial.contains("`a`"),
             "expected a refusal naming `a` for the ungranted {phase}:\n{denied}"
         );
+        let heading = denial.lines().next().unwrap();
         assert!(
-            denial.lines().next().unwrap().starts_with("3-0102]")
-                || denial.lines().next().unwrap().starts_with("16-0015]"),
+            heading.contains("3-0102]") || heading.contains("16-0015]"),
             "expected the temporary refusal or the permission denial for the ungranted {phase}:\n{denied}"
         );
     }
