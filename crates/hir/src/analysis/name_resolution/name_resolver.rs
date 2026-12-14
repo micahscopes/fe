@@ -578,23 +578,14 @@ impl<'db, 'a> NameResolver<'db, 'a> {
                     scope,
                     ScopeId::Block(..) | ScopeId::Item(ItemKind::Mod(_) | ItemKind::TopMod(_))
                 );
-            if only_lex {
-                for edge in &scope_data.edges {
-                    if !matches!(edge.kind, EdgeKind::Lex(_)) {
-                        continue;
-                    }
-                    if hide_assoc_fns && matches!(edge.dest, ScopeId::Item(ItemKind::Func(_))) {
-                        continue;
-                    }
-                    process_edge(edge);
+            for edge in &scope_data.edges {
+                if only_lex && !matches!(edge.kind, EdgeKind::Lex(_)) {
+                    continue;
                 }
-            } else {
-                for edge in &scope_data.edges {
-                    if hide_assoc_fns && matches!(edge.dest, ScopeId::Item(ItemKind::Func(_))) {
-                        continue;
-                    }
-                    process_edge(edge);
+                if hide_assoc_fns && matches!(edge.dest, ScopeId::Item(ItemKind::Func(_))) {
+                    continue;
                 }
+                process_edge(edge);
             }
         }
 
