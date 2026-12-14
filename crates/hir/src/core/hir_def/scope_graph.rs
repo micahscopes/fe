@@ -243,7 +243,8 @@ impl<'db> ScopeId<'db> {
     pub fn is_in_published_item(self, db: &'db dyn HirDb) -> bool {
         let mut scope = Some(self);
         while let Some(current) = scope {
-            if current.is_published(db) {
+            let data = current.data(db);
+            if data.publication_parent.is_some() {
                 return true;
             }
             if let ScopeId::Item(ItemKind::Body(body)) | ScopeId::Block(body, _) = current
@@ -251,7 +252,7 @@ impl<'db> ScopeId<'db> {
             {
                 return true;
             }
-            scope = current.parent(db);
+            scope = data.parent();
         }
         false
     }
@@ -266,12 +267,13 @@ impl<'db> ScopeId<'db> {
                 ScopeId::Item(ItemKind::TopMod(top_mod)) => return top_mod,
                 _ => {}
             }
-            if scope.is_published(db) {
+            let data = scope.data(db);
+            if data.publication_parent.is_some() {
                 return scope
                     .lex_parent(db)
                     .map_or_else(|| scope.top_mod(db), |producer| producer.top_mod(db));
             }
-            match scope.parent(db) {
+            match data.parent() {
                 Some(parent) => scope = parent,
                 None => return scope.top_mod(db),
             }
@@ -280,6 +282,28 @@ impl<'db> ScopeId<'db> {
 
     /// Returns `true` if `self` is a transitive reflexive child of `of`.
     pub fn is_transitive_child_of(self, db: &dyn HirDb, of: ScopeId) -> bool {
+        // An unpublished scope has at most one parent, shared by `lex_parent`
+        // and `parent`, and its chain follows the lexical tree. Only a
+        // published scope can lead into a cycle.
+        let mut scope = self;
+        loop {
+            if scope == of {
+                return true;
+            }
+            let data = scope.data(db);
+            if data.publication_parent.is_some() {
+                return scope.published_ancestry_reaches(db, of);
+            }
+            match data.parent() {
+                Some(parent) => scope = parent,
+                None => return false,
+            }
+        }
+    }
+
+    /// Reachability from a published scope over both its lexical origin and its
+    /// publication parent, which can lead into other modules and back.
+    fn published_ancestry_reaches(self, db: &dyn HirDb, of: ScopeId) -> bool {
         let mut pending = vec![self];
         let mut seen = FxHashSet::default();
         while let Some(scope) = pending.pop() {
