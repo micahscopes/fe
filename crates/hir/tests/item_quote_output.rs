@@ -76,6 +76,7 @@ fn prepare_single_db(db: &mut HirAnalysisTestDb, file: common::file::File) {
     );
     let header_range = derive_header_range(db, input_mod);
     let frozen_body = code.freeze(db, Some(impl_scope)).unwrap();
+    drop(outcome);
     let url = file.url(db).unwrap();
     let plan = FrozenGenerationRequest::complete(
         url.clone(),
