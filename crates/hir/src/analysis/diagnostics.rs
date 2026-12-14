@@ -1134,6 +1134,34 @@ impl DiagnosticVoucher for PathResDiag<'_> {
         let error_code = GlobalErrorCode::new(DiagnosticPass::NameResolution, self.local_code());
         let severity = Severity::Error;
         match self {
+            Self::PendingModule(read, cause) => {
+                let mut labels = vec![
+                    SubDiagnostic::new(
+                        LabelStyle::Primary,
+                        "this read depends on generation".into(),
+                        read.resolve(db),
+                    ),
+                    SubDiagnostic::new(
+                        LabelStyle::Secondary,
+                        "this module request is pending".into(),
+                        cause.request.span().resolve(db),
+                    ),
+                ];
+                labels.extend(cause.imports.iter().map(|use_| {
+                    SubDiagnostic::new(
+                        LabelStyle::Secondary,
+                        "the pending name can reach this scope through this import".into(),
+                        use_.span().resolve(db),
+                    )
+                }));
+                CompleteDiagnostic::new(
+                    severity,
+                    "generation depends on pending module".into(),
+                    labels,
+                    Vec::new(),
+                    error_code,
+                )
+            }
             Self::Conflict(ident, conflicts) => {
                 let ident = ident.data(db);
                 let mut spans: Vec<_> = conflicts

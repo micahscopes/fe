@@ -7,7 +7,9 @@ use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{
         is_scope_visible_from,
-        traits_in_scope::{traits_available_for_selection, visible_candidates},
+        traits_in_scope::{
+            pending_trait_import, traits_available_for_selection, visible_candidates,
+        },
         visibility_checker::is_scope_visible_to_lexical_writers,
     },
     ty::{
@@ -518,7 +520,17 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
             .map(|cand| (cand, self.check_trait_cand(cand)))
             .collect();
         let checked = self.prune_inapplicable_trait_checks(checked);
-        let visible = match visible_candidates(checked, || self.trait_visible()) {
+        if self.filter == TraitFilter::Any
+            && !receiver_is_ty_param_like(self.db, self.receiver.original())
+            && let Some(cause) = pending_trait_import(self.db, self.scope)
+        {
+            return Err(MethodSelectionError::PendingModule(cause));
+        }
+        let callable = self.filter == TraitFilter::CallableTraits;
+        let visible = match visible_candidates(checked, || {
+            let available = self.available_traits();
+            move |(cand, _)| callable || available.contains(&cand.trait_def(self.db))
+        }) {
             Ok(visible) => visible,
             // Suggests trait imports.
             Err(invisible) => {
@@ -902,14 +914,6 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
 
     /// Which trait candidates count among several: those of a trait in
     /// scope, or every one when only callable traits are asked for.
-    fn trait_visible(
-        &self,
-    ) -> impl Fn(&(AssembledTraitMethodCand<'db>, TraitCandidateCheck<'db>)) -> bool {
-        let available = self.available_traits();
-        let callable = self.filter == TraitFilter::CallableTraits;
-        move |(cand, _)| callable || available.contains(&cand.trait_def(self.db))
-    }
-
     fn available_traits(&self) -> IndexSet<Trait<'db>> {
         // A callable value's shapes are intrinsic to its type.
         let shapes = callable_insts(self.db, self.receiver.canonical().value());
@@ -921,12 +925,15 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
                 .iter()
                 .chain(&shapes)
                 .map(|inst| inst.def(self.db)),
+            false,
         )
+        .expect("the import dependency was checked before visibility filtering")
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum MethodSelectionError<'db> {
+    PendingModule(super::PendingModule<'db>),
     AmbiguousInherentMethod(ThinVec<CallableDef<'db>>),
     AmbiguousTraitMethod(AmbiguousTraitMethods<'db>),
     NotFound,

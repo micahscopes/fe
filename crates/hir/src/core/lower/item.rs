@@ -637,8 +637,6 @@ impl<'db> Mod<'db> {
         let id = ctxt.joined_id(TrackedItemVariant::Mod(name));
         ctxt.enter_item_scope(id, true);
 
-        ctxt.insert_synthetic_prelude_use();
-
         validate_module_inner_attrs(ctxt, ast.items().and_then(|items| items.inner_attr_list()));
         let attributes = AttrListId::lower_ast_merged(
             ctxt,
@@ -646,7 +644,9 @@ impl<'db> Mod<'db> {
             ast.items().and_then(|items| items.inner_attr_list()),
         );
         let vis = super::lower_visibility(&ast);
+        let mut pending_generation = false;
         if let Some(items) = ast.items() {
+            ctxt.insert_synthetic_prelude_use();
             lower_module_items(ctxt, items);
         } else if generate_provider_ty.is_some() {
             let range = ast.syntax().text_range();
@@ -656,10 +656,18 @@ impl<'db> Mod<'db> {
                 .and_then(|generation| generation.members.get(&range))
                 .and_then(|plan| plan.module_items())
             {
+                ctxt.insert_synthetic_prelude_use();
                 let enclosing = ctxt.module_request.replace(range);
                 super::generated::lower_generated_module_items(ctxt, items);
                 ctxt.module_request = enclosing;
+            } else {
+                pending_generation = matches!(
+                    ctxt.top_mod().stage(ctxt.db()),
+                    common::ingot::Stage::InterfaceInput | common::ingot::Stage::Diagnostics { .. }
+                );
             }
+        } else {
+            ctxt.insert_synthetic_prelude_use();
         }
 
         let origin = HirOrigin::raw(&ast);
@@ -672,6 +680,7 @@ impl<'db> Mod<'db> {
             ctxt.top_mod(),
             origin,
             generate_provider_ty,
+            pending_generation,
         );
         ctxt.leave_item_scope(mod_)
     }

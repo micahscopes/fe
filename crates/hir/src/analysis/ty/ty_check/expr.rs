@@ -6528,6 +6528,9 @@ pub(super) fn body_diag_from_method_selection_err<'db>(
     method: Spanned<'db, IdentId<'db>>,
 ) -> FuncBodyDiag<'db> {
     match err {
+        MethodSelectionError::PendingModule(cause) => {
+            PathResDiag::PendingModule(method.span, cause).into()
+        }
         MethodSelectionError::ReceiverTypeMustBeKnown => {
             BodyDiag::TypeMustBeKnown(receiver.span).into()
         }
@@ -6581,6 +6584,11 @@ fn resolve_ident_expr<'db>(
     let hygiene_scope = path.hygiene_scope(db);
 
     let resolve_bucket = |bucket: &NameResBucket<'db>, scope| {
+        if let Some(cause) = bucket.pending_read(true) {
+            return ResolvedPathInBody::Diag(
+                PathResDiag::PendingModule(ident_span.clone(), cause.clone()).into(),
+            );
+        }
         // First, surface any ambiguity/conflict in the bucket as a dedicated
         // name-resolution diagnostic instead of silently degrading to
         // "undefined variable".

@@ -74,6 +74,8 @@ pub struct PathResError<'db> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum PathResErrorKind<'db> {
+    PendingModule(super::PendingModule<'db>),
+
     /// The name is not found.
     NotFound {
         parent: Option<PathRes<'db>>,
@@ -180,6 +182,7 @@ impl<'db> PathResError<'db> {
                 ..
             } => !ty.has_invalid(db),
             PathResErrorKind::NotFound { .. }
+            | PathResErrorKind::PendingModule(_)
             | PathResErrorKind::Ambiguous(_)
             | PathResErrorKind::Conflict(_)
             | PathResErrorKind::InvalidPathSegment(_)
@@ -209,6 +212,7 @@ impl<'db> PathResError<'db> {
 
     pub fn print(&self) -> String {
         match &self.kind {
+            PathResErrorKind::PendingModule(_) => "generation depends on pending module".into(),
             PathResErrorKind::NotFound { .. } => "Not found".to_string(),
             PathResErrorKind::ParseError => "Parse error".to_string(),
             PathResErrorKind::InvalidGenericArg => "Invalid generic argument".to_string(),
@@ -266,6 +270,9 @@ impl<'db> PathResError<'db> {
                 Err(err) => err.print(),
             },
             PathResErrorKind::MethodSelection(err) => match err {
+                MethodSelectionError::PendingModule(_) => {
+                    "generation depends on pending module".into()
+                }
                 MethodSelectionError::AmbiguousInherentMethod(cands) => {
                     format!("Ambiguous method; {} inherent candidates.", cands.len())
                 }
@@ -326,6 +333,7 @@ impl<'db> PathResError<'db> {
         };
 
         let diag = match kind {
+            PathResErrorKind::PendingModule(cause) => PathResDiag::PendingModule(span, cause),
             PathResErrorKind::ParseError
             | PathResErrorKind::InvalidGenericArg
             | PathResErrorKind::InvalidFamilyArg => return None,
@@ -498,6 +506,9 @@ impl<'db> PathResError<'db> {
             }
 
             PathResErrorKind::MethodSelection(err) => match err {
+                MethodSelectionError::PendingModule(cause) => {
+                    PathResDiag::PendingModule(span, cause)
+                }
                 MethodSelectionError::ReceiverTypeMustBeKnown => PathResDiag::TypeMustBeKnown(span),
                 MethodSelectionError::AmbiguousInherentMethod(candidates) => {
                     PathResDiag::AmbiguousInherentMethod {
@@ -663,6 +674,9 @@ pub(crate) fn resolve_type_path_definition<'db>(
             query_scope,
             |query| resolve_query(db, query),
         );
+        if bucket.pending_read(false).is_some() {
+            return None;
+        }
         let resolved = bucket.pick(NameDomain::TYPE).as_ref().ok()?;
         if segment_idx + 1 == len {
             return Some(resolved.kind);
@@ -742,6 +756,9 @@ fn path_name_bucket<'db>(
         QueryDirective::new().quoted_locals(),
     );
     let local = resolve(local);
+    if local.pending_read(false).is_some() {
+        return (local, None);
+    }
     match local.pick(NameDomain::TYPE) {
         Err(NameResolutionError::NotFound) => {
             let producer = EarlyNameQueryId::new(
@@ -1626,7 +1643,11 @@ pub(crate) fn resolve_type_position_path_with_minter<'db>(
     .inspect(|res| lowering_cx.record_resolution(path, res));
     match position {
         TypePosition::Type => {
-            if second.is_ok() {
+            if second.is_ok()
+                || second
+                    .as_ref()
+                    .is_err_and(|err| matches!(err.kind, PathResErrorKind::PendingModule(_)))
+            {
                 second
             } else {
                 first
@@ -2311,6 +2332,12 @@ fn select_path_binding<'db>(
         parent_scope,
         |query| resolve_query(db, query),
     );
+    if let Some(cause) = bucket.pending_read(prefer_value) {
+        return Err(PathResError::new(
+            PathResErrorKind::PendingModule(cause.clone()),
+            path,
+        ));
+    }
     let value = prefer_value.then(|| bucket.pick(NameDomain::VALUE));
     let res = if let Some(Ok(res)) = value {
         *decided_by_value = true;
@@ -2443,6 +2470,12 @@ fn resolve_type_member<'db>(
         // Probe impls across both the call-site scope and the receiver type's ingot so
         // `OtherIngotType::CONST` and `ExternalType::LOCAL_TRAIT_CONST` both resolve.
         match select_assoc_const_candidate(db, ty, ident, scope, assumptions) {
+            AssocConstSelection::PendingModule(cause) => {
+                return Err(PathResError::new(
+                    PathResErrorKind::PendingModule(cause),
+                    path,
+                ));
+            }
             AssocConstSelection::Found(inst) => {
                 *decided_by_value = true;
                 reject_generic_args(db, path)?;
@@ -2473,6 +2506,12 @@ fn resolve_type_member<'db>(
                 return Ok(PathRes::Method(ty, cand));
             }
             Err(MethodSelectionError::NotFound) => {}
+            Err(MethodSelectionError::PendingModule(cause)) => {
+                return Err(PathResError::new(
+                    PathResErrorKind::PendingModule(cause),
+                    path,
+                ));
+            }
             Err(err) => {
                 *decided_by_value = true;
                 return Err(PathResError::method_selection(err, path));
@@ -2558,6 +2597,12 @@ fn resolve_type_member<'db>(
         || impl_lookup_blocked.set(true),
     ) {
         Ok(assoc_tys) => assoc_tys,
+        Err(FindAssociatedTypeError::PendingModule(cause)) => {
+            return Err(PathResError::new(
+                PathResErrorKind::PendingModule(cause),
+                path,
+            ));
+        }
         Err(FindAssociatedTypeError::InfiniteBoundRecursion) => {
             return Err(PathResError::new(
                 PathResErrorKind::InfiniteBoundRecursion {
@@ -2701,13 +2746,15 @@ fn resolve_type_member<'db>(
 }
 
 enum AssocConstSelection<'db> {
+    PendingModule(super::PendingModule<'db>),
     Found(TraitInstId<'db>),
     Ambiguous(ThinVec<TraitInstId<'db>>),
     NotFound,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FindAssociatedTypeError {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FindAssociatedTypeError<'db> {
+    PendingModule(super::PendingModule<'db>),
     InfiniteBoundRecursion,
 }
 
@@ -3104,14 +3151,17 @@ fn select_assoc_const_candidate<'db>(
         }
     });
 
-    let candidates = visible_trait_candidates(
+    let candidates = match visible_trait_candidates(
         db,
         scope,
         assumptions,
         &enclosing,
         matches.into_iter().collect(),
         |inst| *inst,
-    );
+    ) {
+        Ok(candidates) => candidates,
+        Err(cause) => return AssocConstSelection::PendingModule(cause),
+    };
     // A candidate whose trait arguments are unknown can't be selected.
     match candidates.first() {
         None => AssocConstSelection::NotFound,
@@ -3132,19 +3182,23 @@ fn visible_trait_candidates<'db, T>(
     enclosing: &IndexSet<TraitInstId<'db>>,
     candidates: Vec<T>,
     inst: impl Fn(&T) -> TraitInstId<'db>,
-) -> Vec<T> {
-    visible_candidates(candidates, || {
-        let available = traits_available_for_selection(
-            db,
-            scope,
-            assumptions.list(db).iter().map(|pred| pred.def(db)),
-        );
+) -> Result<Vec<T>, super::PendingModule<'db>> {
+    if candidates.len() < 2 {
+        return Ok(candidates);
+    }
+    let available = traits_available_for_selection(
+        db,
+        scope,
+        assumptions.list(db).iter().map(|pred| pred.def(db)),
+        true,
+    )?;
+    Ok(visible_candidates(candidates, || {
         move |candidate: &T| {
             let inst = inst(candidate);
             enclosing.contains(&inst) || available.contains(&inst.def(db))
         }
     })
-    .unwrap_or_else(|all| all)
+    .unwrap_or_else(|all| all))
 }
 
 /// Whether `implementor` is the trait impl that `scope` is in. Its items are
@@ -3249,7 +3303,7 @@ fn find_associated_type_in_mode<'db>(
     assumptions: PredicateListId<'db>,
     const_bodies: ConstBodyLowering,
     report_blocked: impl Fn(),
-) -> Result<SmallVec<(TraitInstId<'db>, TyId<'db>), 4>, FindAssociatedTypeError> {
+) -> Result<SmallVec<(TraitInstId<'db>, TyId<'db>), 4>, FindAssociatedTypeError<'db>> {
     let canonical_ty = ty.canonical();
     let original_ty = ty.original();
 
@@ -3314,7 +3368,7 @@ fn find_associated_type_in_mode<'db>(
         original_ty.ingot(db).filter(|&ingot| ingot != scope_ingot),
     ];
 
-    ty.with_materialized(db, |cx| -> Result<(), FindAssociatedTypeError> {
+    ty.with_materialized(db, |cx| -> Result<(), FindAssociatedTypeError<'db>> {
         let lhs_ty = cx.query();
 
         // Only consult explicit bounds for type-parameter receivers; concrete
@@ -3474,6 +3528,7 @@ fn find_associated_type_in_mode<'db>(
             candidates.into_vec(),
             |(inst, _)| *inst,
         )
+        .map_err(FindAssociatedTypeError::PendingModule)?
         .into();
     }
 

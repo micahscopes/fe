@@ -29,6 +29,7 @@ use common::{
 use hir::{
     analysis::{
         diagnostics::DiagnosticVoucher,
+        name_resolution::diagnostics::PENDING_MODULE_ERROR_CODE,
         semantic::{
             CtfeError, EvalFailure, EvalOutcome, PackageEvidence, SemConstValue, SemOrigin,
             access::EvaluationTrust,
@@ -262,54 +263,54 @@ impl GenerationError {
         } else {
             self.details.diagnostics.clone()
         };
-        {
-            let requests = self
-                .details
-                .request
-                .iter()
-                .chain(&self.details.additional_requests)
-                .collect::<std::collections::BTreeSet<_>>();
-            for request in requests {
-                let label = match request.destination {
-                    GenerationDestination::Module
-                        if request.url == self.file && request.range == self.range() =>
+        let requests = self
+            .details
+            .request
+            .iter()
+            .chain(&self.details.additional_requests)
+            .collect::<std::collections::BTreeSet<_>>();
+        let authored_operation = self.authored_operation().is_some();
+        for diagnostic in &mut diagnostics {
+            let pending = diagnostic.error_code == PENDING_MODULE_ERROR_CODE;
+            if pending {
+                diagnostic.error_code = GlobalErrorCode::new(DiagnosticPass::Derive, 0);
+            }
+            for request in &requests {
+                let label = match (pending, request.destination) {
+                    (true, _) => "generation requested here",
+                    (false, GenerationDestination::Module)
+                        if request.url != self.file || request.range != self.range() =>
                     {
-                        continue;
+                        "module requested here"
                     }
-                    GenerationDestination::Module => "module requested here",
-                    GenerationDestination::DerivedImpl if self.authored_operation().is_some() => {
+                    (false, GenerationDestination::DerivedImpl) if authored_operation => {
                         "derive requested here"
                     }
-                    GenerationDestination::DerivedImpl => continue,
+                    _ => continue,
                 };
                 if let Some(file) = db.workspace().get(db, &request.url) {
                     let span = Span::new(file, request.range, SpanKind::Original);
-                    for diagnostic in &mut diagnostics {
-                        if !diagnostic
-                            .sub_diagnostics
-                            .iter()
-                            .any(|label| label.span.as_ref() == Some(&span))
-                        {
-                            diagnostic.sub_diagnostics.push(SubDiagnostic::new(
-                                LabelStyle::Secondary,
-                                label.into(),
-                                Some(span.clone()),
-                            ));
-                        }
+                    if !diagnostic
+                        .sub_diagnostics
+                        .iter()
+                        .any(|label| label.span.as_ref() == Some(&span))
+                    {
+                        diagnostic.sub_diagnostics.push(SubDiagnostic::new(
+                            LabelStyle::Secondary,
+                            label.into(),
+                            Some(span),
+                        ));
                     }
                 }
             }
-        }
-        if self.authored_operation().is_none()
-            && self
-                .details
-                .request
-                .as_ref()
-                .is_some_and(|request| request.destination == GenerationDestination::DerivedImpl)
-            && let Some((url, range)) = self.related_request()
-        {
-            let location = format_location(db, url, range);
-            for diagnostic in &mut diagnostics {
+            if !pending
+                && !authored_operation
+                && self.details.request.as_ref().is_some_and(|request| {
+                    request.destination == GenerationDestination::DerivedImpl
+                })
+                && let Some((url, range)) = self.related_request()
+            {
+                let location = format_location(db, url, range);
                 diagnostic
                     .notes
                     .push(format!("for the derive requested at {location}"));
@@ -393,7 +394,11 @@ fn diagnostic_error(
     if !details.is_empty() && details != fallback.cause {
         fallback.cause = format!("{}: {details}", fallback.cause);
     }
-    fallback.details.diagnostics = diagnostics.to_vec();
+    for diagnostic in diagnostics {
+        if !fallback.details.diagnostics.contains(diagnostic) {
+            fallback.details.diagnostics.push(diagnostic.clone());
+        }
+    }
     fallback
 }
 
@@ -1480,7 +1485,10 @@ fn recover_authored_diagnostics(
             .expect("database keeps every authored file");
         let module = db.top_mod_in(file, stage);
         for diagnostic in passes.run_on_module(db, module) {
-            authored.push(recovered_diagnostic(db, url, diagnostic.to_complete(db)));
+            let complete = diagnostic.to_complete(db);
+            if complete.error_code != PENDING_MODULE_ERROR_CODE {
+                authored.push(recovered_diagnostic(db, url, complete));
+            }
         }
     }
     error.details.independent.extend(authored);
@@ -1533,7 +1541,13 @@ fn prepare_unit_in_stages(
     > = std::collections::BTreeMap::new();
     let mut evaluation_errors = Vec::new();
     {
-        let admitted = admit_authored_requests(db, &found_requests)?;
+        let admitted = match admit_authored_requests(db, &found_requests) {
+            Ok(admitted) => admitted,
+            Err(failure) => {
+                evaluation_errors.push(failure);
+                Vec::new()
+            }
+        };
         for request in admitted {
             let key = RequestKey {
                 url: request.url,
@@ -1582,11 +1596,16 @@ fn prepare_unit_in_stages(
             }
         }
     }
+    let module_plans = match evaluate_module_requests(db, &found_requests, requesting_roots) {
+        Ok(plans) => plans,
+        Err(failure) => {
+            evaluation_errors.push(failure);
+            Vec::new()
+        }
+    };
     if let Some(failure) = GenerationError::combine(std::mem::take(&mut evaluation_errors)) {
         return Err(failure);
     }
-
-    let module_plans = evaluate_module_requests(db, &found_requests, requesting_roots)?;
     let stage1_plans: Vec<FrozenGenerationRequest> = stage1_by_key
         .iter()
         .map(|(key, (_, iface))| {

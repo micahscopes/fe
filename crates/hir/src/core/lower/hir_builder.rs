@@ -366,6 +366,7 @@ where
             self.top_mod(),
             origin,
             None,
+            false,
         );
         self.ctxt.leave_item_scope(mod_)
     }

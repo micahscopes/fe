@@ -18,7 +18,7 @@ use salsa::SalsaValue;
 use thin_vec::ThinVec;
 
 use super::{
-    import_resolver::Importer,
+    import_resolver::{Importer, PendingModule},
     visibility_checker::{is_scope_visible_at_destination, is_scope_visible_from, is_use_visible},
 };
 use crate::analysis::HirAnalysisDb;
@@ -140,9 +140,52 @@ impl Default for QueryDirective {
 pub struct NameResBucket<'db> {
     // Contains a maximum of 3 entries (one for each distinct NameDomain)
     pub(super) bucket: ThinVec<(NameDomain, NameResolutionResult<'db, NameRes<'db>>)>,
+    generation: ThinVec<(NameDomain, NameDerivation<'db>, PendingModule<'db>)>,
 }
 
 impl<'db> NameResBucket<'db> {
+    pub(super) fn pending_in(
+        &self,
+        domains: NameDomain,
+        excluding_use: Option<Use<'db>>,
+    ) -> impl Iterator<Item = (NameDomain, &PendingModule<'db>)> {
+        self.generation
+            .iter()
+            .filter_map(move |(domain, rank, cause)| {
+                if !domains.intersects(*domain)
+                    || excluding_use.is_some_and(|use_| rank.use_stmt() == Some(use_))
+                {
+                    return None;
+                }
+                let decisive = match self.pick(*domain) {
+                    Ok(res) => rank.cmp_precedence(&res.derivation).is_ge(),
+                    Err(NameResolutionError::Ambiguous(candidates)) => {
+                        candidates.first().is_some_and(|candidate| {
+                            rank.cmp_precedence(&candidate.derivation).is_gt()
+                        })
+                    }
+                    Err(NameResolutionError::NotFound | NameResolutionError::Invisible(_)) => true,
+                    Err(_) => false,
+                };
+                decisive.then_some((*domain, cause))
+            })
+    }
+
+    /// Value paths try the value namespace before falling back to types.
+    pub(crate) fn pending_read(&self, prefer_value: bool) -> Option<&PendingModule<'db>> {
+        if prefer_value {
+            if let Some((_, cause)) = self.pending_in(NameDomain::VALUE, None).next() {
+                return Some(cause);
+            }
+            if self.pick(NameDomain::VALUE).is_ok() {
+                return None;
+            }
+        }
+        self.pending_in(NameDomain::TYPE, None)
+            .next()
+            .map(|(_, cause)| cause)
+    }
+
     /// Returns the number of resolutions in the bucket.
     pub fn len(&self) -> usize {
         self.iter_ok().count()
@@ -195,6 +238,7 @@ impl<'db> NameResBucket<'db> {
     }
 
     pub(super) fn merge(&mut self, db: &dyn HirAnalysisDb, bucket: &NameResBucket<'db>) {
+        self.generation.extend(bucket.generation.iter().cloned());
         for (domain, err) in bucket.errors() {
             if let Err(NameResolutionError::NotFound) = self.pick(domain) {
                 self.bucket.push((domain, Err(err.clone())));
@@ -255,6 +299,9 @@ impl<'db> NameResBucket<'db> {
     }
 
     fn set_lexed_derivation(&mut self) {
+        for (_, derivation, _) in &mut self.generation {
+            derivation.lexed();
+        }
         for (_, res) in &mut self.bucket {
             match res {
                 Ok(res) => res.derivation.lexed(),
@@ -271,6 +318,7 @@ impl<'db> From<NameRes<'db>> for NameResBucket<'db> {
     fn from(res: NameRes<'db>) -> Self {
         Self {
             bucket: ThinVec::from([(res.domain, Ok(res))]),
+            generation: ThinVec::new(),
         }
     }
 }
@@ -627,6 +675,28 @@ impl<'db, 'a> NameResolver<'db, 'a> {
             for res in imported.name_res_for(query.name(self.db)) {
                 bucket.push(self.db, res);
             }
+        }
+
+        let name = query.name(self.db);
+        if self.importer.tracks_generation()
+            && !(name.is_self(self.db)
+                || name.is_super(self.db)
+                || name.is_ingot(self.db)
+                || name.is_self_ty(self.db))
+        {
+            if let Some(cause) = PendingModule::at_scope(self.db, scope) {
+                bucket.generation.extend(
+                    [NameDomain::TYPE, NameDomain::VALUE]
+                        .into_iter()
+                        .map(|domain| (domain, NameDerivation::Def, cause.clone())),
+                );
+            }
+            bucket.generation.extend(
+                self.importer
+                    .imports(self.db, scope)
+                    .generation_for_name(self.db, scope, name)
+                    .map(|(domain, rank, cause)| (domain, rank, cause.clone())),
+            );
         }
 
         // 4. Look for the name in the lexical scope if it exists.

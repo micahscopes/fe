@@ -12,7 +12,7 @@ pub use visibility_checker::{Viewer, is_scope_visible_from};
 
 use crate::core::hir_def::TopLevelMod;
 use common::ingot::Ingot;
-pub use import_resolver::ResolvedImports;
+pub use import_resolver::{PendingModule, ResolvedImports};
 pub use items_in_scope::items_in_scope;
 pub use name_resolver::{
     EarlyNameQueryId, NameDerivation, NameDomain, NameRes, NameResBucket, NameResKind,

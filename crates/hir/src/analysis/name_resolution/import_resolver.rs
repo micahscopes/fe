@@ -18,7 +18,10 @@
 //! made a name ambiguous, or a forced use imports something after all.
 use std::{cell::RefCell, mem};
 
-use common::{indexmap::IndexMap, ingot::Ingot};
+use common::{
+    indexmap::IndexMap,
+    ingot::{Ingot, Stage},
+};
 use petgraph::{algo::tarjan_scc, graphmap::DiGraphMap};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use salsa::SalsaValue;
@@ -36,10 +39,46 @@ use super::{
 use crate::{
     analysis::HirAnalysisDb,
     hir_def::{
-        AuthoredScope, HirIngot, IdentId, Partial, Use, UsePathSegment, prim_ty::PrimTy,
-        scope_graph::ScopeId,
+        AuthoredScope, HirIngot, IdentId, ItemKind, Mod, Partial, Use, UsePathSegment,
+        prim_ty::PrimTy, scope_graph::ScopeId,
     },
 };
+
+/// A lookup's dependency on an opaque module. The import chain starts at
+/// the reader's scope and ends at the import that first entered the module.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub struct PendingModule<'db> {
+    pub request: Mod<'db>,
+    pub imports: ThinVec<Use<'db>>,
+}
+
+impl<'db> PendingModule<'db> {
+    pub(super) fn at_scope(db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> Option<Self> {
+        let ScopeId::Item(ItemKind::Mod(request)) = scope else {
+            return None;
+        };
+        request.pending_generation(db).then_some(Self {
+            request,
+            imports: ThinVec::new(),
+        })
+    }
+
+    fn through(&self, use_: Use<'db>) -> Self {
+        let mut cause = self.clone();
+        cause.imports.insert(0, use_);
+        cause
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
+struct GenerationImport<'db> {
+    use_: Use<'db>,
+    // None stands for names outside the finite set of names observed in
+    // ordinary glob exports or mentioned in import paths.
+    name: Option<IdentId<'db>>,
+    domain: NameDomain,
+    cause: PendingModule<'db>,
+}
 
 /// The names a glob import brings into its scope.
 type GlobNames<'db> = FxHashMap<IdentId<'db>, Vec<NameRes<'db>>>;
@@ -86,6 +125,8 @@ pub(crate) struct ImportResolver<'db> {
     /// The uses that haven't settled.
     pending: FxHashSet<Use<'db>>,
 
+    checking_generation: bool,
+
     /// The scopes of the ingot whose imports lookups have read since this was
     /// last taken.
     reads: RefCell<FxHashSet<ScopeId<'db>>>,
@@ -120,6 +161,7 @@ enum Resolved<'db> {
 /// Why the resolution of the path of a use stopped.
 enum Stop<'db> {
     Failed(SegmentError<'db>),
+    Generation(Vec<(NameDomain, PendingModule<'db>)>),
     /// The lookup of a segment could still change, because of the pending
     /// uses. Each is `true` if it's a named import of the name in the scope
     /// that it's looked up in, or a lexical parent.
@@ -159,6 +201,7 @@ impl<'db> ImportResolver<'db> {
             glob_targets: FxHashMap::default(),
             named_uses: IndexMap::default(),
             pending: FxHashSet::default(),
+            checking_generation: false,
             reads: RefCell::default(),
         }
     }
@@ -302,7 +345,7 @@ impl<'db> ImportResolver<'db> {
                         outcomes[idx] = Err(err);
                         Imported::none(db, use_)
                     }
-                    Err(Stop::Blocked(_)) => unreachable!(),
+                    Err(Stop::Blocked(_) | Stop::Generation(_)) => unreachable!(),
                 };
                 self.replace(use_, imported);
                 stale.extend(readers.get(&use_scope(db, use_)).into_iter().flatten());
@@ -324,7 +367,7 @@ impl<'db> ImportResolver<'db> {
             self.reads.take();
             let resolved = resolved.map_err(|stop| match stop {
                 Stop::Failed(err) => err,
-                Stop::Blocked(_) => unreachable!(),
+                Stop::Blocked(_) | Stop::Generation(_) => unreachable!(),
             });
             let old = &traces[idx];
             if resolved == settled && trace == *old {
@@ -366,10 +409,11 @@ impl<'db> ImportResolver<'db> {
             };
         }
 
+        let generation_dependent = self.resolve_generation_imports(&uses);
         let mut diags: Vec<_> = uses
             .iter()
             .zip(outcomes)
-            .filter(|(use_, _)| !use_.is_synthetic_use(db))
+            .filter(|(use_, _)| !use_.is_synthetic_use(db) && !generation_dependent.contains(use_))
             .filter_map(|(&use_, outcome)| {
                 let (idx, err) = outcome.err()?;
                 self.diag(use_, idx, err)
@@ -389,6 +433,138 @@ impl<'db> ImportResolver<'db> {
         }
 
         (self.imports, diags)
+    }
+
+    /// Compute the generation dependencies against the settled ordinary
+    /// answers. These facts only grow and are never forced empty to settle a
+    /// cycle. A single predecessor chain per fact suffices for diagnostics.
+    fn resolve_generation_imports(&mut self, uses: &[Use<'db>]) -> FxHashSet<Use<'db>> {
+        let db = self.db;
+        if !matches!(
+            self.ingot.stage(db),
+            Stage::InterfaceInput | Stage::Diagnostics { .. }
+        ) || !self.ingot.module_tree(db).all_modules().any(|top_mod| {
+            top_mod
+                .all_mods(db)
+                .into_iter()
+                .any(|module| module.pending_generation(db))
+        }) {
+            return FxHashSet::default();
+        }
+        let mut names = common::indexmap::IndexSet::new();
+        let mut exports = FxHashMap::default();
+        for &use_ in uses {
+            names.extend(use_.imported_name(db));
+            if let Ok(path) = use_path(db, use_) {
+                names.extend(
+                    path.iter()
+                        .filter_map(|segment| segment.to_opt().and_then(UsePathSegment::ident)),
+                );
+            }
+            if let Some(&target) = self.glob_targets.get(&use_) {
+                let visible = NameResolver::new(db, self)
+                    .collect_all_resolutions_for_glob(target, use_scope(db, use_));
+                let shadowing: FxHashMap<_, _> = visible
+                    .iter()
+                    .filter_map(|(&name, bindings)| {
+                        let mut definitions = NameDomain::empty();
+                        let mut named_imports = NameDomain::empty();
+                        for res in bindings {
+                            match res.derivation {
+                                NameDerivation::Def => definitions |= res.domain,
+                                NameDerivation::NamedImported(_) => named_imports |= res.domain,
+                                _ => {}
+                            }
+                        }
+                        let shadowed = definitions | named_imports;
+                        (!shadowed.is_empty()).then_some((name, (definitions, shadowed)))
+                    })
+                    .collect();
+                names.extend(shadowing.keys().copied());
+                exports.insert(use_, shadowing);
+            }
+        }
+        self.imports.generation_names = names;
+        self.checking_generation = true;
+
+        let mut dependent = FxHashSet::default();
+        let mut seen = FxHashSet::default();
+        loop {
+            let mut next = Vec::new();
+            for &use_ in uses {
+                let scope = use_scope(db, use_);
+                let (_, result) = self.resolve(use_, &Forced::default());
+                let mut record = |name, domain: NameDomain, cause: &PendingModule<'db>| {
+                    for domain in domain.iter() {
+                        if seen.insert((use_, name, domain, cause.request)) {
+                            dependent.insert(use_);
+                            next.push((
+                                scope,
+                                GenerationImport {
+                                    use_,
+                                    name,
+                                    domain,
+                                    cause: cause.through(use_),
+                                },
+                            ));
+                        }
+                    }
+                };
+                match result {
+                    Err(Stop::Generation(facts)) => {
+                        for (domain, cause) in &facts {
+                            if use_.is_glob(db) {
+                                for name in self.imports.generation_spellings() {
+                                    record(name, *domain, cause);
+                                }
+                            } else {
+                                record(use_.imported_name(db), *domain, cause);
+                            }
+                        }
+                    }
+                    Ok(Resolved::Glob(target)) => {
+                        if let Some(cause) = PendingModule::at_scope(db, target) {
+                            for name in self.imports.generation_spellings() {
+                                record(name, NameDomain::TYPE | NameDomain::VALUE, &cause);
+                            }
+                        }
+                        for fact in self.imports.generation.get(&target).into_iter().flatten() {
+                            if !is_use_visible(db, scope, fact.use_) {
+                                continue;
+                            }
+                            if fact.name.is_none() && !fact.use_.is_glob(db) {
+                                continue;
+                            }
+                            if let Some((definitions, explicit)) = fact
+                                .name
+                                .and_then(|name| exports.get(&use_)?.get(&name).copied())
+                            {
+                                let shadowing = if fact.use_.is_glob(db) {
+                                    explicit
+                                } else {
+                                    definitions
+                                };
+                                if shadowing.intersects(fact.domain) {
+                                    continue;
+                                }
+                            }
+                            record(fact.name, fact.domain, &fact.cause);
+                        }
+                    }
+                    Ok(Resolved::Bucket(_)) | Err(Stop::Failed(_)) => {}
+                    Err(Stop::Blocked(_)) => unreachable!(),
+                }
+            }
+            self.reads.take();
+            if next.is_empty() {
+                break;
+            }
+            for (scope, fact) in next {
+                self.imports.generation.entry(scope).or_default().push(fact);
+            }
+        }
+        self.checking_generation = false;
+        dependent
     }
 
     /// Resolves the path of `use_` against the imports of the settled uses,
@@ -677,6 +853,25 @@ impl<'db> ImportResolver<'db> {
             _ => true,
         });
 
+        if self.checking_generation {
+            let qualifier = idx + 1 < use_path(db, use_).map_or(0, |segments| segments.len());
+            let facts: Vec<_> = bucket
+                .pending_in(domain, Some(use_))
+                .map(|(domain, cause)| {
+                    // A changed qualifier can change either namespace at the end.
+                    let output = if qualifier {
+                        NameDomain::TYPE | NameDomain::VALUE
+                    } else {
+                        domain
+                    };
+                    (output, cause.clone())
+                })
+                .collect();
+            if !facts.is_empty() {
+                return Err(Stop::Generation(facts));
+            }
+        }
+
         // How the name was found in each domain, if it was.
         let found: Option<Vec<_>> = domain
             .iter()
@@ -883,9 +1078,62 @@ pub struct ResolvedImports<'db> {
     pub named_resolved: IndexMap<ScopeId<'db>, NamedImportSet<'db>>,
     pub glob_resolved: IndexMap<ScopeId<'db>, GlobImportSet<'db>>,
     pub unnamed_resolved: IndexMap<ScopeId<'db>, Vec<NameResBucket<'db>>>,
+    generation_names: common::indexmap::IndexSet<IdentId<'db>>,
+    generation: IndexMap<ScopeId<'db>, Vec<GenerationImport<'db>>>,
+}
+
+impl<'db> ResolvedImports<'db> {
+    fn generation_spellings(&self) -> impl Iterator<Item = Option<IdentId<'db>>> + '_ {
+        self.generation_names
+            .iter()
+            .copied()
+            .map(Some)
+            .chain([None])
+    }
+
+    pub(super) fn generation_for_name(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        scope: ScopeId<'db>,
+        name: IdentId<'db>,
+    ) -> impl Iterator<Item = (NameDomain, NameDerivation<'db>, &PendingModule<'db>)> + '_ {
+        let seen = self.generation_names.contains(&name);
+        self.generation
+            .get(&scope)
+            .into_iter()
+            .flatten()
+            .filter_map(move |fact| {
+                let glob = fact.use_.is_glob(db);
+                let matches = fact.name == Some(name) || (fact.name.is_none() && glob && !seen);
+                matches.then(|| {
+                    let derivation = if glob {
+                        NameDerivation::GlobImported(fact.use_)
+                    } else {
+                        NameDerivation::NamedImported(fact.use_)
+                    };
+                    (fact.domain, derivation, &fact.cause)
+                })
+            })
+    }
+
+    pub(super) fn generation_for_traits(
+        &self,
+        scope: ScopeId<'db>,
+    ) -> impl Iterator<Item = &PendingModule<'db>> + '_ {
+        self.generation
+            .get(&scope)
+            .into_iter()
+            .flatten()
+            .filter(|fact| fact.domain.contains(NameDomain::TYPE))
+            .map(|fact| &fact.cause)
+    }
 }
 
 pub(super) trait Importer<'db> {
+    fn tracks_generation(&self) -> bool {
+        true
+    }
+
     /// Returns the resolved imports of the ingot containing `scope`.
     fn imports<'a>(
         &'a self,
@@ -924,6 +1172,10 @@ impl<'db> Importer<'db> for DefaultImporter {
 }
 
 impl<'db> Importer<'db> for ImportResolver<'db> {
+    fn tracks_generation(&self) -> bool {
+        self.checking_generation
+    }
+
     fn imports<'a>(
         &'a self,
         db: &'db dyn HirAnalysisDb,
