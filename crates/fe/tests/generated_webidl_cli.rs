@@ -86,17 +86,44 @@ fn run_test(dir: &Path, name: &str) {
     );
 }
 
+fn load_example(dir: &Path) -> (DriverDataBase, Url) {
+    let mut db = DriverDataBase::default();
+    db.initialize_builtin_core();
+    db.initialize_builtin_std();
+    let root = Url::from_directory_path(dir.canonicalize().unwrap()).unwrap();
+    assert!(!init_ingot(&mut db, &root));
+    (db, root)
+}
+
+fn assert_input_label(dir: &Path, headline: &str, schema: &str) {
+    let (mut db, root) = load_example(dir);
+    let error = prepare_ingots(&mut db, std::slice::from_ref(&root))
+        .expect_err("unsupported or malformed Web IDL must fail generation");
+    let diagnostics = error.complete_diagnostics(&db);
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected one generation diagnostic: {}", error.located(&db));
+    };
+    assert_eq!(diagnostic.message, headline);
+    let label = diagnostic
+        .sub_diagnostics
+        .iter()
+        .find(|label| label.message == "provider input supplied here")
+        .expect("diagnostic must label the provider input");
+    let span = label.span.as_ref().expect("input label needs a span");
+    assert_eq!(span.file.url(&db).unwrap(), root.join(CLIENT).unwrap());
+    assert_eq!(
+        &span.file.text(&db)[usize::from(span.range.start())..usize::from(span.range.end())],
+        format!("b\"{schema}\"")
+    );
+}
+
 fn assert_signatures(
     dir: &Path,
     method_name: &str,
     expected_params: &[(&str, &str)],
     copies: usize,
 ) {
-    let mut db = DriverDataBase::default();
-    db.initialize_builtin_core();
-    db.initialize_builtin_std();
-    let root = Url::from_directory_path(dir.canonicalize().unwrap()).unwrap();
-    assert!(!init_ingot(&mut db, &root));
+    let (mut db, root) = load_example(dir);
     prepare_ingots(&mut db, std::slice::from_ref(&root))
         .unwrap_or_else(|err| panic!("package preparation failed: {}", err.located(&db)));
     let ingot = db.workspace().containing_ingot(&db, root).unwrap();
@@ -268,15 +295,8 @@ impl other_gpu::GPUDevice for Device {
         ),
     ] {
         let invalid = replace_once(&original, SCHEMA, schema);
-        let payload = format!("({code}, {start}, {end})");
-        check_fails(
-            dir,
-            &invalid,
-            &[
-                "panic in const context",
-                &payload,
-                "bind_interface(b\"interface GPUDevice",
-            ],
-        );
+        let headline = format!("provider evaluation panicked with value ({code}, {start}, {end})");
+        check_fails(dir, &invalid, &[&headline, "provider input supplied here"]);
+        assert_input_label(dir, &headline, schema);
     }
 }
