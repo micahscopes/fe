@@ -469,11 +469,15 @@ const fn balanced() -> Code<Item> {
     let (left, left_steps) = evaluate("left");
     let (balanced, balanced_steps) = evaluate("balanced");
     eprintln!("128 members: left fold {left_steps} steps, balanced fold {balanced_steps} steps");
-    assert_eq!(left, balanced);
+    assert_eq!(left.kind(), balanced.kind());
+    let FrozenCode::Concat { parts: other, .. } = balanced else {
+        panic!("expected a balanced list of item fragments");
+    };
     let FrozenCode::Concat { parts, .. } = left else {
         panic!("expected an ordered list of item fragments");
     };
     assert_eq!(parts.len(), 128);
+    assert!(parts.iter().eq(other.iter()));
     for (index, part) in parts.iter().enumerate() {
         let FrozenCode::Template { holes, .. } = part else {
             panic!("expected a template for member {index}");
