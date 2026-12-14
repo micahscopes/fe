@@ -3166,8 +3166,8 @@ impl Generate for Provider {
         "pub struct ${p} { pub value: u256 }",
         "pub struct ${p} { pub value: u256 }\n            pub struct Packet { pub value: u256 }",
     );
-    // Remove the caller in the duplicate and removal revisions so only the
-    // generated declaration conflict can remain in the diagnostic publication.
+    // The emitted impl still references Packet when both declarations exist.
+    // Remove the external caller to isolate the conflict and that ambiguity.
     let revisions = [
         (
             format!("{PROVIDER}{HEADER}\n{CALLER}"),
@@ -3247,7 +3247,7 @@ impl Generate for Provider {
             .collect();
         assert_eq!(
             errors.len(),
-            usize::from(expected_code.is_some()),
+            usize::from(expected_code.is_some()) + usize::from(expected_code == Some("3-0100")),
             "version {version}: {publication:?}"
         );
 
@@ -3260,7 +3260,14 @@ impl Generate for Provider {
             assert_eq!(error.range, span("p.", "read"));
         }
         if expected_code == Some("3-0100") {
-            let error = errors[0];
+            let find_error = |code: &str| {
+                *errors.iter().find(|error| {
+                matches!(&error.code, Some(NumberOrString::String(actual)) if actual == code)
+            }).unwrap_or_else(|| panic!("missing {code}: {errors:?}"))
+            };
+            let ambiguity = find_error("2-0004");
+            assert_eq!(ambiguity.range, span("impl ", "${p}"));
+            let error = find_error("3-0100");
             assert_eq!(
                 error.message,
                 "conflicting definitions of `Packet`\n`Packet` is defined here"
@@ -3273,7 +3280,12 @@ impl Generate for Provider {
                 let matching: Vec<_> = publication
                     .diagnostics
                     .iter()
-                    .filter(|label| label.message == message)
+                    .filter(|label| {
+                        label.message == message
+                            && label.related_information.as_ref().is_some_and(|links| {
+                                links.iter().any(|link| link.location.range == error.range)
+                            })
+                    })
                     .collect();
                 let [label] = matching.as_slice() else {
                     panic!("version {version}: expected {message}: {publication:?}");
@@ -3285,7 +3297,7 @@ impl Generate for Provider {
                 assert_eq!(related.location.uri, uri);
                 assert_eq!(related.location.range, error.range);
             }
-            assert_eq!(publication.diagnostics.len(), 4, "{publication:?}");
+            assert_eq!(publication.diagnostics.len(), 8, "{publication:?}");
         }
 
         if expected_code == Some("3-0100") {
