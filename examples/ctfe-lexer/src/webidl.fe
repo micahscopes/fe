@@ -1,0 +1,683 @@
+//! Fixed-capacity AST and recursive-descent parser for Web IDL interfaces.
+//!
+//! Parses `interface Name [: Parent] { members... };` covering readonly and
+//! writable attributes, constants, operations (including static operations),
+//! multi-word integer types (`unsigned long long`, `unsigned long`, `long long`),
+//! generic types (`Promise<T>`, `sequence<T>`), nullable suffixes (`?`), and
+//! optional parameters with default values.
+
+use core::marker::Copy
+use core::ops::Eq
+use core::option::Option
+use core::result::Result
+use ingot::lexer::lex_webidl
+use ingot::parse_error::{ParseError, ParseErrorKind, TokenCursor}
+use ingot::span::Span
+use ingot::token::{LexOutput, TokenKind}
+
+pub enum IdlTypeKind {
+    Undefined,
+    Void,
+    Boolean,
+    Byte,
+    Octet,
+    Short,
+    UnsignedShort,
+    Long,
+    UnsignedLong,
+    LongLong,
+    UnsignedLongLong,
+    Float,
+    Double,
+    DomString,
+    UsvString,
+    ByteString,
+    Any,
+    Object,
+    Promise,
+    Sequence,
+    Named,
+}
+
+impl Copy for IdlTypeKind {}
+
+impl IdlTypeKind {
+    pub const fn tag(self) -> u8 {
+        match self {
+            IdlTypeKind::Undefined => 0,
+            IdlTypeKind::Void => 1,
+            IdlTypeKind::Boolean => 2,
+            IdlTypeKind::Byte => 3,
+            IdlTypeKind::Octet => 4,
+            IdlTypeKind::Short => 5,
+            IdlTypeKind::UnsignedShort => 6,
+            IdlTypeKind::Long => 7,
+            IdlTypeKind::UnsignedLong => 8,
+            IdlTypeKind::LongLong => 9,
+            IdlTypeKind::UnsignedLongLong => 10,
+            IdlTypeKind::Float => 11,
+            IdlTypeKind::Double => 12,
+            IdlTypeKind::DomString => 13,
+            IdlTypeKind::UsvString => 14,
+            IdlTypeKind::ByteString => 15,
+            IdlTypeKind::Any => 16,
+            IdlTypeKind::Object => 17,
+            IdlTypeKind::Promise => 18,
+            IdlTypeKind::Sequence => 19,
+            IdlTypeKind::Named => 20,
+        }
+    }
+}
+
+impl Eq for IdlTypeKind {
+    const fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+pub struct IdlType {
+    pub kind: IdlTypeKind,
+    pub span: Span,
+    pub inner_kind: Option<IdlTypeKind>,
+    pub inner_span: Span,
+    pub nullable: bool,
+}
+
+impl Copy for IdlType {}
+
+impl IdlType {
+    pub const fn empty() -> Self {
+        Self {
+            kind: IdlTypeKind::Undefined,
+            span: Span::empty(),
+            inner_kind: Option::None,
+            inner_span: Span::empty(),
+            nullable: false,
+        }
+    }
+}
+
+pub enum IdlDefault {
+    None,
+    Int(Span),
+    HexInt(Span),
+    NegInt(Span),
+    Str(Span),
+    Bool(bool),
+    Null,
+}
+
+impl Copy for IdlDefault {}
+
+pub struct IdlAttribute { pub is_readonly: bool, pub ty: IdlType, pub name: Span, pub span: Span }
+
+impl Copy for IdlAttribute {}
+
+impl IdlAttribute {
+    pub const fn empty() -> Self {
+        Self { is_readonly: false, ty: IdlType::empty(), name: Span::empty(), span: Span::empty() }
+    }
+}
+
+pub struct IdlParam {
+    pub is_optional: bool,
+    pub ty: IdlType,
+    pub name: Span,
+    pub default_val: IdlDefault,
+    pub span: Span,
+}
+
+impl Copy for IdlParam {}
+
+impl IdlParam {
+    pub const fn empty() -> Self {
+        Self {
+            is_optional: false,
+            ty: IdlType::empty(),
+            name: Span::empty(),
+            default_val: IdlDefault::None,
+            span: Span::empty(),
+        }
+    }
+}
+
+pub struct IdlOperation {
+    pub is_static: bool,
+    pub return_ty: IdlType,
+    pub name: Span,
+    pub param_start: usize,
+    pub param_count: usize,
+    pub span: Span,
+}
+
+impl Copy for IdlOperation {}
+
+impl IdlOperation {
+    pub const fn empty() -> Self {
+        Self {
+            is_static: false,
+            return_ty: IdlType::empty(),
+            name: Span::empty(),
+            param_start: 0,
+            param_count: 0,
+            span: Span::empty(),
+        }
+    }
+}
+
+pub struct IdlConst { pub ty: IdlType, pub name: Span, pub value: IdlDefault, pub span: Span }
+
+impl Copy for IdlConst {}
+
+impl IdlConst {
+    pub const fn empty() -> Self {
+        Self {
+            ty: IdlType::empty(),
+            name: Span::empty(),
+            value: IdlDefault::None,
+            span: Span::empty(),
+        }
+    }
+}
+
+/// Fixed-capacity AST for one parsed Web IDL interface definition.
+pub struct IdlInterface<const MAX_ATTRS: usize, const MAX_OPS: usize, const MAX_PARAMS: usize> {
+    pub name: Span,
+    pub parent: Option<Span>,
+    pub attributes: [IdlAttribute; MAX_ATTRS],
+    pub attr_count: usize,
+    pub operations: [IdlOperation; MAX_OPS],
+    pub op_count: usize,
+    pub consts: [IdlConst; MAX_ATTRS],
+    pub const_count: usize,
+    pub params: [IdlParam; MAX_PARAMS],
+    pub param_count: usize,
+}
+
+impl<const MAX_ATTRS: usize, const MAX_OPS: usize, const MAX_PARAMS: usize> Copy for IdlInterface<
+    MAX_ATTRS,
+    MAX_OPS,
+    MAX_PARAMS,
+> {}
+
+impl<const MAX_ATTRS: usize, const MAX_OPS: usize, const MAX_PARAMS: usize> IdlInterface<
+    MAX_ATTRS,
+    MAX_OPS,
+    MAX_PARAMS,
+> {
+    pub const fn empty() -> Self {
+        Self {
+            name: Span::empty(),
+            parent: Option::None,
+            attributes: [IdlAttribute::empty(); MAX_ATTRS],
+            attr_count: 0,
+            operations: [IdlOperation::empty(); MAX_OPS],
+            op_count: 0,
+            consts: [IdlConst::empty(); MAX_ATTRS],
+            const_count: 0,
+            params: [IdlParam::empty(); MAX_PARAMS],
+            param_count: 0,
+        }
+    }
+}
+
+const fn span_cover(_ a: Span, _ b: Span) -> Span {
+    if b.end() >= a.start {
+        Span::new(a.start, b.end() - a.start)
+    } else {
+        a
+    }
+}
+
+const fn parse_simple_type<const CAP: usize>(
+    _ tokens: LexOutput<CAP>,
+    _ cur: mut TokenCursor,
+) -> Result<ParseError, (IdlTypeKind, Span)> {
+    if cur.is_eof() {
+        return Result::Err(
+            ParseError::at_pos(ParseErrorKind::ExpectedType, cur.eof_pos),
+        )
+    }
+    let tok = cur.peek(tokens)
+    let k = tok.kind
+
+    if k == TokenKind::KwUnsigned {
+        cur.pos += 1
+        let next = cur.peek(tokens)
+        if next.kind == TokenKind::KwShort {
+            cur.pos += 1
+            return Result::Ok(
+                (IdlTypeKind::UnsignedShort, span_cover(tok.span, next.span)),
+            )
+        }
+        if next.kind == TokenKind::KwLong {
+            cur.pos += 1
+            if cur.peek_kind(tokens) == TokenKind::KwLong {
+                let third = cur.advance(tokens)
+                return Result::Ok(
+                    (IdlTypeKind::UnsignedLongLong, span_cover(tok.span, third.span)),
+                )
+            }
+            return Result::Ok(
+                (IdlTypeKind::UnsignedLong, span_cover(tok.span, next.span)),
+            )
+        }
+        return Result::Err(ParseError::new(ParseErrorKind::ExpectedType, next.span))
+    }
+
+    if k == TokenKind::KwLong {
+        cur.pos += 1
+        if cur.peek_kind(tokens) == TokenKind::KwLong {
+            let second = cur.advance(tokens)
+            return Result::Ok((IdlTypeKind::LongLong, span_cover(tok.span, second.span)))
+        }
+        return Result::Ok((IdlTypeKind::Long, tok.span))
+    }
+
+    let kind = match k {
+        TokenKind::KwUndefined => IdlTypeKind::Undefined,
+        TokenKind::KwVoid => IdlTypeKind::Void,
+        TokenKind::KwBoolean => IdlTypeKind::Boolean,
+        TokenKind::KwByte => IdlTypeKind::Byte,
+        TokenKind::KwOctet => IdlTypeKind::Octet,
+        TokenKind::KwShort => IdlTypeKind::Short,
+        TokenKind::KwFloat => IdlTypeKind::Float,
+        TokenKind::KwDouble => IdlTypeKind::Double,
+        TokenKind::KwDomString => IdlTypeKind::DomString,
+        TokenKind::KwUsvString => IdlTypeKind::UsvString,
+        TokenKind::KwByteString => IdlTypeKind::ByteString,
+        TokenKind::KwAny => IdlTypeKind::Any,
+        TokenKind::KwObject => IdlTypeKind::Object,
+        TokenKind::Ident => IdlTypeKind::Named,
+        _ => {
+            return Result::Err(ParseError::new(ParseErrorKind::ExpectedType, tok.span))
+        },
+    }
+    cur.pos += 1
+    Result::Ok((kind, tok.span))
+}
+
+const fn parse_idl_type<const CAP: usize>(
+    _ tokens: LexOutput<CAP>,
+    _ cur: mut TokenCursor,
+) -> Result<ParseError, IdlType> {
+    if cur.is_eof() {
+        return Result::Err(
+            ParseError::at_pos(ParseErrorKind::ExpectedType, cur.eof_pos),
+        )
+    }
+    let tok = cur.peek(tokens)
+    if tok.kind == TokenKind::KwPromise || tok.kind == TokenKind::KwSequence {
+        let outer_kind = if tok.kind == TokenKind::KwPromise {
+            IdlTypeKind::Promise
+        } else {
+            IdlTypeKind::Sequence
+        }
+        cur.pos += 1
+        match cur.expect(tokens, TokenKind::Lt) {
+            Result::Ok(_) => {},
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        let inner = match parse_simple_type(tokens, mut cur) {
+            Result::Ok(pair) => pair,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        // Optional nullable marker on inner type is consumed if present.
+        cur.eat(tokens, TokenKind::Question)
+        let gt = match cur.expect(tokens, TokenKind::Gt) {
+            Result::Ok(t) => t,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        let nullable = cur.eat(tokens, TokenKind::Question)
+        return Result::Ok(
+            IdlType {
+                kind: outer_kind,
+                span: span_cover(tok.span, gt.span),
+                inner_kind: Option::Some(inner.0),
+                inner_span: inner.1,
+                nullable,
+            },
+        )
+    }
+
+    let simple = match parse_simple_type(tokens, mut cur) {
+        Result::Ok(pair) => pair,
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    let nullable = cur.eat(tokens, TokenKind::Question)
+    Result::Ok(
+        IdlType {
+            kind: simple.0,
+            span: simple.1,
+            inner_kind: Option::None,
+            inner_span: Span::empty(),
+            nullable,
+        },
+    )
+}
+
+const fn parse_default_literal<const CAP: usize>(
+    _ tokens: LexOutput<CAP>,
+    _ cur: mut TokenCursor,
+) -> Result<ParseError, IdlDefault> {
+    if cur.is_eof() {
+        return Result::Err(
+            ParseError::at_pos(ParseErrorKind::ExpectedExpr, cur.eof_pos),
+        )
+    }
+    let tok = cur.peek(tokens)
+    if tok.kind == TokenKind::Int {
+        cur.pos += 1
+        return Result::Ok(IdlDefault::Int(tok.span))
+    }
+    if tok.kind == TokenKind::HexInt {
+        cur.pos += 1
+        return Result::Ok(IdlDefault::HexInt(tok.span))
+    }
+    if tok.kind == TokenKind::Minus {
+        cur.pos += 1
+        let num = match cur.expect(tokens, TokenKind::Int) {
+            Result::Ok(t) => t,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        return Result::Ok(IdlDefault::NegInt(span_cover(tok.span, num.span)))
+    }
+    if tok.kind == TokenKind::Str {
+        cur.pos += 1
+        return Result::Ok(IdlDefault::Str(tok.span))
+    }
+    if tok.kind == TokenKind::KwTrue {
+        cur.pos += 1
+        return Result::Ok(IdlDefault::Bool(true))
+    }
+    if tok.kind == TokenKind::KwFalse {
+        cur.pos += 1
+        return Result::Ok(IdlDefault::Bool(false))
+    }
+    if tok.kind == TokenKind::KwNull {
+        cur.pos += 1
+        return Result::Ok(IdlDefault::Null)
+    }
+    Result::Err(ParseError::new(ParseErrorKind::ExpectedExpr, tok.span))
+}
+
+/// Parses a pre-lexed Web IDL token table into a fixed-capacity interface AST.
+pub const fn parse_webidl_tokens<
+    const CAP: usize,
+    const MAX_ATTRS: usize,
+    const MAX_OPS: usize,
+    const MAX_PARAMS: usize,
+>(_ tokens: LexOutput<CAP>, _ src_len: usize) -> Result<
+    ParseError,
+    IdlInterface<MAX_ATTRS, MAX_OPS, MAX_PARAMS>,
+> {
+    if let Option::Some(lex_err) = tokens.error {
+        return Result::Err(
+            ParseError::at_pos(ParseErrorKind::Lex(lex_err.kind), lex_err.pos),
+        )
+    }
+
+    var cur = TokenCursor::new(tokens.count, src_len)
+    var iface: IdlInterface<MAX_ATTRS, MAX_OPS, MAX_PARAMS> = IdlInterface::empty()
+
+    match cur.expect(tokens, TokenKind::KwInterface) {
+        Result::Ok(_) => {},
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    iface.name = match cur.expect_ident(tokens) {
+        Result::Ok(s) => s,
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    if cur.eat(tokens, TokenKind::Colon) {
+        let parent = match cur.expect_ident(tokens) {
+            Result::Ok(s) => s,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        iface.parent = Option::Some(parent)
+    }
+    match cur.expect(tokens, TokenKind::LBrace) {
+        Result::Ok(_) => {},
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+
+    while !cur.is_eof() && cur.peek_kind(tokens) != TokenKind::RBrace {
+        let start_span = cur.current_span(tokens)
+        let k = cur.peek_kind(tokens)
+
+        // `[readonly] attribute <type> <ident>;`
+        if k == TokenKind::KwReadonly || k == TokenKind::KwAttribute {
+            let is_readonly = cur.eat(tokens, TokenKind::KwReadonly)
+            match cur.expect(tokens, TokenKind::KwAttribute) {
+                Result::Ok(_) => {},
+                Result::Err(err) => {
+                    return Result::Err(err)
+                },
+            }
+            let ty = match parse_idl_type(tokens, mut cur) {
+                Result::Ok(t) => t,
+                Result::Err(err) => {
+                    return Result::Err(err)
+                },
+            }
+            let name = match cur.expect_ident(tokens) {
+                Result::Ok(s) => s,
+                Result::Err(err) => {
+                    return Result::Err(err)
+                },
+            }
+            let semi = match cur.expect(tokens, TokenKind::Semi) {
+                Result::Ok(t) => t,
+                Result::Err(err) => {
+                    return Result::Err(err)
+                },
+            }
+            if iface.attr_count >= MAX_ATTRS {
+                return Result::Err(
+                    ParseError::new(ParseErrorKind::CapacityExceeded, start_span),
+                )
+            }
+            iface.attributes[iface.attr_count] = IdlAttribute {
+                is_readonly,
+                ty,
+                name,
+                span: span_cover(start_span, semi.span),
+            }
+            iface.attr_count += 1
+            continue
+        }
+
+        // `const <type> <ident> = <lit>;`
+        if k == TokenKind::KwConst {
+            cur.pos += 1
+            let ty = match parse_idl_type(tokens, mut cur) {
+                Result::Ok(t) => t,
+                Result::Err(err) => {
+                    return Result::Err(err)
+                },
+            }
+            let name = match cur.expect_ident(tokens) {
+                Result::Ok(s) => s,
+                Result::Err(err) => {
+                    return Result::Err(err)
+                },
+            }
+            match cur.expect(tokens, TokenKind::Eq) {
+                Result::Ok(_) => {},
+                Result::Err(err) => {
+                    return Result::Err(err)
+                },
+            }
+            let value = match parse_default_literal(tokens, mut cur) {
+                Result::Ok(v) => v,
+                Result::Err(err) => {
+                    return Result::Err(err)
+                },
+            }
+            let semi = match cur.expect(tokens, TokenKind::Semi) {
+                Result::Ok(t) => t,
+                Result::Err(err) => {
+                    return Result::Err(err)
+                },
+            }
+            if iface.const_count >= MAX_ATTRS {
+                return Result::Err(
+                    ParseError::new(ParseErrorKind::CapacityExceeded, start_span),
+                )
+            }
+            iface.consts[iface.const_count] = IdlConst {
+                ty,
+                name,
+                value,
+                span: span_cover(start_span, semi.span),
+            }
+            iface.const_count += 1
+            continue
+        }
+
+        // `[static] <type> <ident>(<params>);`
+        let is_static = cur.eat(tokens, TokenKind::KwStatic)
+        let return_ty = match parse_idl_type(tokens, mut cur) {
+            Result::Ok(t) => t,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        let name = match cur.expect_ident(tokens) {
+            Result::Ok(s) => s,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        match cur.expect(tokens, TokenKind::LParen) {
+            Result::Ok(_) => {},
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+
+        let param_start = iface.param_count
+        var param_count: usize = 0
+        if cur.peek_kind(tokens) != TokenKind::RParen {
+            while true {
+                let p_start = cur.current_span(tokens)
+                let is_optional = cur.eat(tokens, TokenKind::KwOptional)
+                let p_ty = match parse_idl_type(tokens, mut cur) {
+                    Result::Ok(t) => t,
+                    Result::Err(err) => {
+                        return Result::Err(err)
+                    },
+                }
+                let p_name = match cur.expect_ident(tokens) {
+                    Result::Ok(s) => s,
+                    Result::Err(err) => {
+                        return Result::Err(err)
+                    },
+                }
+                let default_val = if cur.eat(tokens, TokenKind::Eq) {
+                    match parse_default_literal(tokens, mut cur) {
+                        Result::Ok(v) => v,
+                        Result::Err(err) => {
+                            return Result::Err(err)
+                        },
+                    }
+                } else {
+                    IdlDefault::None
+                }
+                if iface.param_count >= MAX_PARAMS {
+                    return Result::Err(ParseError::new(ParseErrorKind::CapacityExceeded, p_start))
+                }
+                iface.params[iface.param_count] = IdlParam {
+                    is_optional,
+                    ty: p_ty,
+                    name: p_name,
+                    default_val,
+                    span: span_cover(p_start, p_name),
+                }
+                iface.param_count += 1
+                param_count += 1
+                if !cur.eat(tokens, TokenKind::Comma) {
+                    break
+                }
+            }
+        }
+        match cur.expect(tokens, TokenKind::RParen) {
+            Result::Ok(_) => {},
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        let semi = match cur.expect(tokens, TokenKind::Semi) {
+            Result::Ok(t) => t,
+            Result::Err(err) => {
+                return Result::Err(err)
+            },
+        }
+        if iface.op_count >= MAX_OPS {
+            return Result::Err(
+                ParseError::new(ParseErrorKind::CapacityExceeded, start_span),
+            )
+        }
+        iface.operations[iface.op_count] = IdlOperation {
+            is_static,
+            return_ty,
+            name,
+            param_start,
+            param_count,
+            span: span_cover(start_span, semi.span),
+        }
+        iface.op_count += 1
+    }
+
+    match cur.expect(tokens, TokenKind::RBrace) {
+        Result::Ok(_) => {},
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    match cur.expect(tokens, TokenKind::Semi) {
+        Result::Ok(_) => {},
+        Result::Err(err) => {
+            return Result::Err(err)
+        },
+    }
+    if !cur.is_eof() {
+        return Result::Err(
+            ParseError::new(ParseErrorKind::TrailingTokens, cur.current_span(tokens)),
+        )
+    }
+    Result::Ok(iface)
+}
+
+/// Lexes and parses a Web IDL interface literal `b"..."` in one step.
+pub const fn parse_webidl<
+    const N: usize,
+    const CAP: usize,
+    const MAX_ATTRS: usize,
+    const MAX_OPS: usize,
+    const MAX_PARAMS: usize,
+>(_ src: [u8; N]) -> Result<ParseError, IdlInterface<MAX_ATTRS, MAX_OPS, MAX_PARAMS>> {
+    let tokens: LexOutput<CAP> = lex_webidl(src)
+    parse_webidl_tokens(tokens, N)
+}

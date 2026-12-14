@@ -1,0 +1,264 @@
+//! Step 3 (`use`): compile-time selector and method tables computed from parsed
+//! byte string literals and consumed by ordinary Fe at compile time and run time.
+
+use core::bytes::keccak
+use core::num::IntDowncast
+use core::option::Option
+use core::result::Result
+use ingot::keccak::keccak256_selector
+use ingot::parse_error::ParseError
+use ingot::solidity::Mutability
+use ingot::tables::{
+    IdlMemberKind,
+    IdlMethodTable,
+    SolSelectorTable,
+    build_solidity_selector_table,
+    build_webidl_method_table,
+}
+use ingot::webidl::IdlTypeKind
+
+// Cross-check our slice-based `const fn` Keccak-256 against `core::keccak` on
+// standard Ethereum ERC-20 function signatures.
+const fn core_selector<const N: usize>(_ sig: [u8; N]) -> u32 {
+    (keccak(sig) >> 224).downcast_truncate()
+}
+
+const fn slice_selector<const N: usize>(_ sig: [u8; N]) -> u32 {
+    keccak256_selector(sig, N)
+}
+
+static_assert(slice_selector(b"transfer(address,uint256)") == 0xa9059cbb)
+static_assert(slice_selector(b"transfer(address,uint256)")
+    == core_selector(b"transfer(address,uint256)"))
+static_assert(slice_selector(b"balanceOf(address)") == 0x70a08231)
+static_assert(slice_selector(b"balanceOf(address)") == core_selector(b"balanceOf(address)"))
+static_assert(slice_selector(b"totalSupply()") == 0x18160ddd)
+static_assert(slice_selector(b"approve(address,uint256)") == 0x095ea7b3)
+static_assert(slice_selector(b"deposit(uint256)") == 0xb6b55f25)
+
+// Build the Solidity ABI selector table strictly at compile time from `b"..."`.
+const fn unwrap_selector_table<const N: usize>(_ src: [u8; N]) -> SolSelectorTable<8> {
+    let built: Result<ParseError, SolSelectorTable<8>> = build_solidity_selector_table<
+        N,
+        192,
+        16,
+        32,
+        64,
+        8,
+    >(src)
+    match built {
+        Result::Ok(t) => t,
+        Result::Err(_) => SolSelectorTable::empty(),
+    }
+}
+
+const TOKEN_SELECTORS: SolSelectorTable<8> = unwrap_selector_table(
+    b"// Minimal ERC-20 + deposit contract parsed at compile time
+contract Token {
+    uint256 public totalSupply = 1000000;
+    address owner;
+
+    function balanceOf(address account) external view returns (uint256) {
+        return totalSupply;
+    }
+
+    function transfer(address to, uint256 amount) external returns (bool) {
+        if (amount > totalSupply) {
+            return false;
+        }
+        return true;
+    }
+
+    function approve(address spender, uint256 amount) public returns (bool) {
+        return true;
+    }
+
+    // `uint` must canonicalize to `uint256` when hashing the ABI selector.
+    function deposit(uint amount) external payable {
+        totalSupply += amount;
+    }
+
+    // Internal helpers must not appear in the external selector table.
+    function _clamp(uint256 x) internal pure returns (uint256) {
+        return x;
+    }
+}
+",
+)
+
+// Compile-time verification of the generated selector table.
+static_assert(TOKEN_SELECTORS.contract_name.eq_bytes(b"Token"))
+static_assert(TOKEN_SELECTORS.count == 5)
+static_assert(TOKEN_SELECTORS.entries[0].selector == 0x18160ddd)
+static_assert(TOKEN_SELECTORS.entries[0].is_getter)
+static_assert(TOKEN_SELECTORS.entries[1].selector == 0x70a08231)
+static_assert(TOKEN_SELECTORS.entries[2].selector == 0xa9059cbb)
+static_assert(TOKEN_SELECTORS.entries[3].selector == 0x095ea7b3)
+static_assert(TOKEN_SELECTORS.entries[4].selector == 0xb6b55f25)
+
+const fn has_const_selector(_ table: SolSelectorTable<8>, _ selector: u32) -> bool {
+    match table.find_const(selector) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+static_assert(has_const_selector(TOKEN_SELECTORS, 0xa9059cbb))
+static_assert(!has_const_selector(TOKEN_SELECTORS, 0xdeadbeef))
+
+// Build the Web IDL method & attribute table strictly at compile time from `b"..."`.
+const fn unwrap_idl_table<const N: usize>(_ src: [u8; N]) -> IdlMethodTable<16> {
+    let built: Result<ParseError, IdlMethodTable<16>> = build_webidl_method_table<
+        N,
+        224,
+        16,
+        16,
+        32,
+        16,
+    >(src)
+    match built {
+        Result::Ok(t) => t,
+        Result::Err(_) => IdlMethodTable::empty(),
+    }
+}
+
+const GPU_DEVICE_TABLE: IdlMethodTable<16> = unwrap_idl_table(
+    b"interface GPUDevice : EventTarget {
+    const unsigned long MAX_BIND_GROUPS = 4;
+
+    readonly attribute GPUQueue queue;
+    readonly attribute Promise<GPUDeviceLostInfo> lost;
+    attribute DOMString? label;
+    readonly attribute unsigned long long maxBufferSize;
+
+    undefined destroy();
+    GPUBuffer createBuffer(GPUBufferDescriptor descriptor);
+    GPUTexture createTexture(GPUTextureDescriptor descriptor);
+    GPUCommandEncoder createCommandEncoder(optional GPUCommandEncoderDescriptor descriptor);
+    Promise<GPUError> popErrorScope();
+    undefined pushErrorScope(DOMString filter, optional unsigned long flags = 0);
+};
+",
+)
+
+// 4 attribute getters + 1 writable setter (`label`) + 6 operations = 11 entries.
+static_assert(GPU_DEVICE_TABLE.interface_name.eq_bytes(b"GPUDevice"))
+static_assert(GPU_DEVICE_TABLE.has_parent)
+static_assert(GPU_DEVICE_TABLE.parent_name.eq_bytes(b"EventTarget"))
+static_assert(GPU_DEVICE_TABLE.count == 11)
+
+const fn has_idl_entry<const M: usize>(
+    _ table: IdlMethodTable<16>,
+    _ name: [u8; M],
+    _ kind: IdlMemberKind,
+) -> bool {
+    match table.find_const(name, kind) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+static_assert(has_idl_entry(GPU_DEVICE_TABLE, b"queue", IdlMemberKind::AttrGetter))
+static_assert(!has_idl_entry(GPU_DEVICE_TABLE, b"queue", IdlMemberKind::AttrSetter))
+static_assert(has_idl_entry(GPU_DEVICE_TABLE, b"label", IdlMemberKind::AttrGetter))
+static_assert(has_idl_entry(GPU_DEVICE_TABLE, b"label", IdlMemberKind::AttrSetter))
+static_assert(has_idl_entry(
+    GPU_DEVICE_TABLE,
+    b"createBuffer",
+    IdlMemberKind::Operation,
+))
+static_assert(has_idl_entry(
+    GPU_DEVICE_TABLE,
+    b"popErrorScope",
+    IdlMemberKind::Operation,
+))
+
+#[test]
+fn test_runtime_use_solidity_selector_table() {
+    // Ordinary Fe runtime code queries the compile-time-generated table.
+    let transfer = TOKEN_SELECTORS.lookup(0xa9059cbb)
+    match transfer {
+        Option::None => assert!(false),
+        Option::Some(entry) => {
+            assert!(entry.name.eq_bytes(b"transfer"))
+            assert!(entry.param_count == 2)
+            assert!(!entry.is_getter)
+            assert!(entry.has_return)
+        },
+    }
+
+    let deposit = TOKEN_SELECTORS.lookup(0xb6b55f25)
+    match deposit {
+        Option::None => assert!(false),
+        Option::Some(entry) => {
+            assert!(entry.name.eq_bytes(b"deposit"))
+            assert!(entry.param_count == 1)
+            assert!(entry.mutability == Mutability::Payable)
+            assert!(!entry.has_return)
+        },
+    }
+
+    let supply = TOKEN_SELECTORS.lookup(0x18160ddd)
+    match supply {
+        Option::None => assert!(false),
+        Option::Some(entry) => {
+            assert!(entry.name.eq_bytes(b"totalSupply"))
+            assert!(entry.is_getter)
+            assert!(entry.mutability == Mutability::View)
+        },
+    }
+
+    // Internal helper `_clamp(uint256)` must not be routable.
+    let clamp_sel = core_selector(b"_clamp(uint256)")
+    match TOKEN_SELECTORS.lookup(clamp_sel) {
+        Option::None => {},
+        Option::Some(_) => assert!(false),
+    }
+}
+
+#[test]
+fn test_runtime_use_webidl_method_table() {
+    assert!(GPU_DEVICE_TABLE.interface_name.eq_bytes(b"GPUDevice"))
+    assert!(GPU_DEVICE_TABLE.count == 11)
+    assert!(GPU_DEVICE_TABLE.count_async() == 2)
+
+    match GPU_DEVICE_TABLE.find(b"label", IdlMemberKind::AttrGetter) {
+        Option::None => assert!(false),
+        Option::Some(e) => {
+            assert!(e.return_kind == IdlTypeKind::DomString)
+            assert!(e.return_nullable)
+            assert!(e.param_count == 0)
+        },
+    }
+
+    match GPU_DEVICE_TABLE.find(b"label", IdlMemberKind::AttrSetter) {
+        Option::None => assert!(false),
+        Option::Some(e) => {
+            assert!(e.param_count == 1)
+            assert!(e.return_kind == IdlTypeKind::Undefined)
+        },
+    }
+
+    match GPU_DEVICE_TABLE.find(b"pushErrorScope", IdlMemberKind::Operation) {
+        Option::None => assert!(false),
+        Option::Some(e) => {
+            assert!(e.param_count == 2)
+            assert!(!e.is_async)
+        },
+    }
+
+    match GPU_DEVICE_TABLE.find(b"popErrorScope", IdlMemberKind::Operation) {
+        Option::None => assert!(false),
+        Option::Some(e) => {
+            assert!(e.param_count == 0)
+            assert!(e.is_async)
+            assert!(e.return_kind == IdlTypeKind::Promise)
+        },
+    }
+
+    // Readonly attribute `queue` has no setter.
+    match GPU_DEVICE_TABLE.find(b"queue", IdlMemberKind::AttrSetter) {
+        Option::None => {},
+        Option::Some(_) => assert!(false),
+    }
+}
