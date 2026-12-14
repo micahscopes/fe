@@ -1302,6 +1302,96 @@ pub const fn total_remaining() -> usize {
     assert_eq!(eval_const(&db, lib_file, "total_remaining"), "6");
 }
 
+/// A module whose only generated member comes from a provider in another
+/// module reads the linked scope graph; without it, the lowered graph. Edits
+/// move the module between the two while its own names keep resolving.
+#[test]
+fn a_module_switches_between_linked_and_lowered_scope_graphs_across_edits() {
+    let with_header = r#"use ingot::{Fields, FieldsProv}
+
+pub struct Three { pub a: u256, pub b: u256, pub c: u256 }
+
+impl Fields for Three with (FieldsProv)
+
+const fn local() -> usize { 10 }
+
+pub const fn beta_total() -> usize {
+    <Three as Fields>::fields() + local()
+}
+"#;
+    let without_header = r#"pub struct Three { pub a: u256, pub b: u256, pub c: u256 }
+
+const fn local() -> usize { 10 }
+
+pub const fn beta_total() -> usize {
+    local()
+}
+"#;
+    let temp = tempfile::tempdir().unwrap();
+    let pkg_url = write_package(
+        &temp.path().join("switch"),
+        "switch",
+        &[],
+        &[
+            (
+                "src/lib.fe",
+                r#"use core::derive::Derive
+use core::meta::{Code, Item, Type, field_count}
+
+pub trait Fields {
+    type SelfTy
+    const fn fields() -> usize
+}
+
+pub struct FieldsProv {}
+
+impl Derive<trait Fields> for FieldsProv {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        quote { type SelfTy = ${ty} }
+    }
+
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let n = field_count(ty)
+        quote {
+            const fn fields() -> usize { ${n} }
+        }
+    }
+}
+"#,
+            ),
+            (
+                "src/alpha.fe",
+                r#"use ingot::{Fields, FieldsProv}
+
+pub struct One { pub a: u256 }
+
+impl Fields for One with (FieldsProv)
+"#,
+            ),
+            ("src/beta.fe", with_header),
+        ],
+    );
+
+    let mut db = new_db();
+    assert!(!init_ingot(&mut db, &pkg_url));
+    prepare_ingots(&mut db, std::slice::from_ref(&pkg_url))
+        .unwrap_or_else(|err| panic!("initial prepare failed: {}", err.located(&db)));
+    assert!(collect_ingot_diagnostics(&db, &pkg_url).is_empty());
+    let beta_url = pkg_url.join("src/beta.fe").unwrap();
+    let beta_file = db.workspace().get(&db, &beta_url).unwrap();
+    assert_eq!(eval_const(&db, beta_file, "beta_total"), "13");
+
+    for (source, expected) in [(without_header, "10"), (with_header, "13")] {
+        db.workspace()
+            .update(&mut db, beta_url.clone(), source.to_string());
+        prepare_ingots(&mut db, std::slice::from_ref(&pkg_url))
+            .unwrap_or_else(|err| panic!("prepare after an edit failed: {}", err.located(&db)));
+        assert!(collect_ingot_diagnostics(&db, &pkg_url).is_empty());
+        let beta_file = db.workspace().get(&db, &beta_url).unwrap();
+        assert_eq!(eval_const(&db, beta_file, "beta_total"), expected);
+    }
+}
+
 #[test]
 fn bumpers_reject_requires_override_and_demanded_pending_sibling_reads_with_two_spans() {
     // Bumper 1: overriding `requires` is rejected at its definition, advising written `where`.
