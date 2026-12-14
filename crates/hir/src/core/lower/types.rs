@@ -3,9 +3,10 @@ use parser::ast::{self, prelude::*};
 
 use super::FileLowerCtxt;
 use crate::core::hir_def::{
-    AssocTypeGenericArg, AuthoredFieldType, AuthoredScope, Body, GenericArg, GenericArgListId,
-    IdentId, ItemKind, Partial, PathId, PathKind, QuotePlaceholderRole, TraitRefId, TupleTypeId,
-    TypeGenericArg, TypeId, TypeKind, TypeMode, params::ConstGenericArg,
+    AssocTypeGenericArg, AuthoredFieldType, AuthoredScope, Body, ElemOrigin, GenericArg,
+    GenericArgListId, IdentId, ItemKind, Partial, PathId, PathKind, QuotePlaceholderRole,
+    TraitRefId, TupleTypeId, TypeGenericArg, TypeId, TypeKind, TypeMode, params::ConstGenericArg,
+    types::kept_origins,
 };
 
 impl<'db> TypeId<'db> {
@@ -41,7 +42,7 @@ impl<'db> TypeId<'db> {
                     let mut types = Vec::new();
                     Self::lower_ty_list_code(ctxt, &code, hole.syntax().text_range(), &mut types);
                     match types.pop() {
-                        Some(ty) => return ty,
+                        Some((ty, _)) => return ty,
                         None => TypeKind::Path(Partial::Absent),
                     }
                 }
@@ -108,12 +109,16 @@ impl<'db> TypeId<'db> {
         ast.map(|ast| Self::lower_ast(ctxt, ast)).into()
     }
 
-    /// Lowers one element of a type list into `out`: a type, or a list splice
-    /// `${..ts}`, which stands for each type of a `Code<TyList>`.
+    /// Lowers one element of a type list into `out`, with where it was written: a
+    /// type, or a list splice `${..ts}`, which stands for each type of a
+    /// `Code<TyList>`. `index` is the element's index in the list being lowered, or
+    /// `None` for an element of a fragment, which is written in the fragment's own
+    /// text.
     pub(super) fn lower_list_elem_into(
         ctxt: &mut FileLowerCtxt<'db>,
         elem: ast::Type,
-        out: &mut Vec<Self>,
+        index: Option<usize>,
+        out: &mut Vec<(Self, ElemOrigin<'db>)>,
     ) {
         if let ast::TypeKind::QuoteHole(hole) = elem.kind()
             && hole.is_spread()
@@ -132,7 +137,11 @@ impl<'db> TypeId<'db> {
                 ),
             }
         } else {
-            out.push(Self::lower_ast(ctxt, elem));
+            let origin = match index {
+                Some(index) => ElemOrigin::Written(index),
+                None => ElemOrigin::Spliced(ctxt.generated_member_syntax(elem.syntax())),
+            };
+            out.push((Self::lower_ast(ctxt, elem), origin));
         }
     }
 
@@ -142,7 +151,7 @@ impl<'db> TypeId<'db> {
         ctxt: &mut FileLowerCtxt<'db>,
         code: &common::generation::FrozenCode,
         origin_range: parser::TextRange,
-        out: &mut Vec<Self>,
+        out: &mut Vec<(Self, ElemOrigin<'db>)>,
     ) {
         use common::generation::{FrozenCode, FrozenCodeKind};
         match code {
@@ -175,7 +184,7 @@ impl<'db> TypeId<'db> {
                 ctxt.quote_frames.push(frame);
                 if let Some(list) = quote.type_list() {
                     for elem in list {
-                        Self::lower_list_elem_into(ctxt, elem, out);
+                        Self::lower_list_elem_into(ctxt, elem, None, out);
                     }
                 } else {
                     ctxt.record_generation_error(
@@ -196,11 +205,14 @@ impl<'db> TypeId<'db> {
 impl<'db> TupleTypeId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TupleType) -> Self {
         let mut elems = Vec::new();
-        for elem in ast {
-            TypeId::lower_list_elem_into(ctxt, elem, &mut elems);
+        for (index, elem) in ast.into_iter().enumerate() {
+            TypeId::lower_list_elem_into(ctxt, elem, Some(index), &mut elems);
         }
-        let elem_tys: Vec<Partial<TypeId<'db>>> = elems.into_iter().map(Partial::Present).collect();
-        TupleTypeId::new(ctxt.db(), elem_tys)
+        let (elem_tys, origins): (Vec<Partial<TypeId<'db>>>, Vec<_>) = elems
+            .into_iter()
+            .map(|(ty, origin)| (Partial::Present(ty), origin))
+            .unzip();
+        TupleTypeId::new(ctxt.db(), elem_tys, kept_origins(origins))
     }
 }
 
@@ -218,7 +230,7 @@ impl<'db> TraitRefId<'db> {
                 })];
                 if !shape.infers_ret() {
                     let ret = shape.ret_ty().map_or_else(
-                        || TupleTypeId::new(db, Vec::new()).to_ty(db),
+                        || TupleTypeId::plain(db, Vec::new()).to_ty(db),
                         |ty| TypeId::lower_ast(ctxt, ty),
                     );
                     args.push(GenericArg::AssocType(AssocTypeGenericArg {
@@ -398,7 +410,13 @@ fn bind_generic_arg_list_to_scope<'db>(
             GenericArg::Infer => GenericArg::Infer,
         })
         .collect();
-    GenericArgListId::new(db, new_args, args.is_given(db), args.open(db))
+    GenericArgListId::new(
+        db,
+        new_args,
+        args.is_given(db),
+        args.open(db),
+        args.origins(db).clone(),
+    )
 }
 
 fn bind_trait_ref_to_scope<'db>(
@@ -465,7 +483,7 @@ fn bind_type_to_scope_with_params<'db>(
                         .into()
                 })
                 .collect();
-            TypeKind::Tuple(TupleTypeId::new(db, elems))
+            TypeKind::Tuple(TupleTypeId::new(db, elems, tuple_id.origins(db).clone()))
         }
         TypeKind::Array(elem, len) => TypeKind::Array(
             elem.to_opt()
@@ -590,7 +608,7 @@ impl<'db> TypeId<'db> {
                     .iter()
                     .map(|elem| Partial::Present(Self::thaw(ctxt, elem)))
                     .collect::<Vec<_>>();
-                TypeKind::Tuple(TupleTypeId::new(db, elems))
+                TypeKind::Tuple(TupleTypeId::plain(db, elems))
             }
             FrozenTy::Array { elem, len } => TypeKind::Array(
                 Partial::Present(Self::thaw(ctxt, elem)),

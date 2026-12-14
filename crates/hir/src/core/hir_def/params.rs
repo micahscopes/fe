@@ -17,12 +17,33 @@ pub struct GenericArgListId<'db> {
     /// expanded.
     #[returns(copy)]
     pub open: bool,
+    /// Where each argument was written; empty when argument `i` was written at
+    /// index `i` of the syntax.
+    pub origins: Vec<super::ElemOrigin<'db>>,
 }
 
 impl<'db> GenericArgListId<'db> {
     /// A list that holds every argument it stands for.
     pub fn plain(db: &'db dyn HirDb, data: Vec<GenericArg<'db>>, is_given: bool) -> Self {
-        Self::new(db, data, is_given, false)
+        Self::new(db, data, is_given, false, Vec::new())
+    }
+
+    /// The origin of argument `idx`.
+    pub fn origin(self, db: &'db dyn HirDb, idx: usize) -> super::ElemOrigin<'db> {
+        super::types::elem_origin(self.origins(db), idx)
+    }
+
+    /// The span of argument `idx`, given the span of the list as written.
+    pub fn arg_span(
+        self,
+        db: &'db dyn HirDb,
+        span: crate::span::params::LazyGenericArgListSpan<'db>,
+        idx: usize,
+    ) -> crate::span::params::LazyGenericArgSpan<'db> {
+        match self.origin(db, idx) {
+            super::ElemOrigin::Written(index) => span.arg(index),
+            super::ElemOrigin::Spliced(syntax) => span.spliced_arg(db, syntax),
+        }
     }
 
     pub fn none(db: &'db dyn HirDb) -> Self {

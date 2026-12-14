@@ -658,3 +658,224 @@ impl Shape for R {{ type S = {twin} }}
         assert_eq!(error_codes(&report).len(), 1, "`{twin}`: {report}");
     }
 }
+
+const NAME_PRELUDE: &str = r#"use core::derive::Derive
+use core::meta::{Code, Item, Ty, TyList, Type, append, empty, field, field_count, field_type}
+
+trait Name { type S }
+impl Name for u8 { type S = u16 }
+struct Pair2<A, B> { first: A, second: B }
+trait Shape { type S }
+struct W {}
+const fn u8_list() -> Code<TyList> {
+    quote type { u8 }
+}
+const fn bool_list() -> Code<TyList> {
+    quote type { bool }
+}
+"#;
+
+/// Asserts that `report` holds one error, `6-0003`, whose primary label is at
+/// `mark` inside the first `context` of `source`, and at none of `elsewhere`.
+fn assert_one_bound_error_at(
+    report: &str,
+    name: &str,
+    source: &str,
+    (context, mark): (&str, &str),
+    elsewhere: &[(&str, &str)],
+) {
+    assert_eq!(error_codes(report), ["6-0003"], "{name}: {report}");
+    let (line, column) = position_in(source, context, mark);
+    let at = format!("{name}.fe:{line}:{column}");
+    assert!(
+        report.contains(&format!("┌─ {at}")),
+        "{name}: the primary label is at {at}: {report}"
+    );
+    assert!(
+        report.contains("for the derive requested at"),
+        "{name}: the request is named: {report}"
+    );
+    for (context, mark) in elsewhere {
+        let (line, column) = position_in(source, context, mark);
+        let other = format!("{name}.fe:{line}:{column}");
+        assert!(
+            !report.contains(&format!("┌─ {other}")),
+            "{name}: the label is not at {other}: {report}"
+        );
+    }
+}
+
+#[test]
+fn an_error_after_a_list_splice_is_located_at_its_own_element() {
+    // Whatever the splice before it expands to, nothing, one element or two, the
+    // element after it is reported at its own text, in a tuple and in generic
+    // arguments, and its neighbours stay where they were written.
+    for (name, quote, spread) in [
+        (
+            "after_empty_tuple",
+            "(${..ts}, <u8 as Name>::S, <bool as Name>::S)",
+            "empty<TyList>()",
+        ),
+        (
+            "after_empty_arguments",
+            "Pair2<${..ts}, <u8 as Name>::S, <bool as Name>::S>",
+            "empty<TyList>()",
+        ),
+        (
+            "after_one_tuple",
+            "(${..ts}, <u8 as Name>::S, <bool as Name>::S)",
+            "append(empty<TyList>(), u8_list())",
+        ),
+        (
+            "after_one_argument",
+            "Pair2<${..ts}, <bool as Name>::S>",
+            "u8_list()",
+        ),
+    ] {
+        let source = format!(
+            r#"{NAME_PRELUDE}impl Derive<trait Shape> for W {{
+    const fn interface(_ ty: Type) -> Code<Item> {{
+        let ts: Code<TyList> = {spread}
+        quote {{ type S = {quote} }}
+    }}
+}}
+struct R {{}}
+impl Shape for R with (W)
+"#
+        );
+        let mut db = new_db();
+        let report = refused(&mut db, name, &source);
+        let neighbours: Vec<(&str, &str)> = if quote.contains("<u8 as Name>::S") {
+            vec![(quote, "<u8 as Name>::S")]
+        } else {
+            Vec::new()
+        };
+        assert_one_bound_error_at(
+            &report,
+            name,
+            &source,
+            (quote, "<bool as Name>::S"),
+            &neighbours,
+        );
+    }
+}
+
+#[test]
+fn an_error_in_an_element_of_a_spliced_list_is_located_at_the_text_that_wrote_it() {
+    // Each element of the list is written by one of two helpers whose text
+    // differs; the failing one is the second, so the error is at its text and not
+    // at the first helper's. The list is built by nested `append`, spliced into a
+    // tuple and into generic arguments, and also from a fragment that holds a list
+    // splice of its own.
+    let helpers = r#"
+const fn first(_ h: Type) -> Code<TyList> {
+    quote type { <${h} as Name>::S }
+}
+const fn second(_ h: Type) -> Code<TyList> {
+    quote type { <${h} as Name>::S, <${h} as Name>::S }
+}
+const fn lead(_ rest: Code<TyList>) -> Code<TyList> {
+    quote type { <u8 as Name>::S, ${..rest} }
+}
+"#;
+    let u = "field_type(field(ty, 0))";
+    let b = "field_type(field(ty, 1))";
+    for (name, build, destination) in [
+        (
+            "spread_tuple",
+            format!("append(first({u}), first({b}))"),
+            "(${..ts})",
+        ),
+        (
+            "spread_arguments",
+            format!("append(first({u}), first({b}))"),
+            "Pair2<${..ts}>",
+        ),
+        (
+            "spread_nested_append",
+            format!("append(append(first({u}), first({u})), append(first({b}), first({u})))"),
+            "(${..ts}, u8)",
+        ),
+        (
+            "spread_second_helper",
+            format!("append(first({u}), second({b}))"),
+            "(${..ts})",
+        ),
+        (
+            "spread_inside_fragment",
+            format!("lead(append(first({u}), first({b})))"),
+            "(${..ts})",
+        ),
+    ] {
+        let source = format!(
+            r#"{NAME_PRELUDE}{helpers}impl Derive<trait Shape> for W {{
+    const fn interface(ty: Type) -> Code<Item> {{
+        let ts: Code<TyList> = {build}
+        quote {{ type S = {destination} }}
+    }}
+}}
+struct R {{ a: u8, b: bool }}
+impl Shape for R with (W)
+"#
+        );
+        let mut db = new_db();
+        let report = refused(&mut db, name, &source);
+        // `second` writes the text twice and a bool element fails at the first use
+        // of each helper's own text; the one reported is the first failing element.
+        let helper = if name == "spread_second_helper" {
+            "second"
+        } else {
+            "first"
+        };
+        let context = format!(
+            "const fn {helper}(_ h: Type) -> Code<TyList> {{\n    quote type {{ <${{h}} as Name>::S"
+        );
+        let other = if helper == "first" { "second" } else { "first" };
+        let other_context = format!(
+            "const fn {other}(_ h: Type) -> Code<TyList> {{\n    quote type {{ <${{h}} as Name>::S"
+        );
+        assert_eq!(error_codes(&report)[0], "6-0003", "{name}: {report}");
+        let (line, column) = position_in(&source, &context, "<${h}");
+        assert!(
+            report.contains(&format!("┌─ {name}.fe:{line}:{column}")),
+            "{name}: the primary label is at the authored text ({line}:{column}): {report}"
+        );
+        let (line, column) = position_in(&source, &other_context, "<${h}");
+        assert!(
+            !report.contains(&format!("┌─ {name}.fe:{line}:{column}")),
+            "{name}: not at the other helper's text ({line}:{column}): {report}"
+        );
+    }
+}
+
+#[test]
+fn ordinary_lists_keep_their_spans() {
+    // Without a list splice an error is where the handwritten twin has it, in a
+    // tuple and in generic arguments.
+    let twin = r#"trait Name { type S }
+impl Name for u8 { type S = u16 }
+struct Pair2<A, B> { first: A, second: B }
+trait Shape { type S }
+struct R { a: u8, b: bool }
+impl Shape for R {
+    type S = (<u8 as Name>::S, <bool as Name>::S)
+}
+struct Q { a: u8, b: bool }
+impl Shape for Q {
+    type S = Pair2<<u8 as Name>::S, <bool as Name>::S>
+}
+"#;
+    let mut db = new_db();
+    let report = refused(&mut db, "ordinary_twin", twin);
+    assert_eq!(error_codes(&report), ["6-0003", "6-0003"], "{report}");
+    for context in [
+        "(<u8 as Name>::S, <bool as Name>::S)",
+        "Pair2<<u8 as Name>::S, <bool as Name>::S>",
+    ] {
+        let (line, column) = position_in(twin, context, "<bool as Name>::S");
+        assert!(
+            report.contains(&format!("┌─ ordinary_twin.fe:{line}:{column}")),
+            "{report}"
+        );
+    }
+}

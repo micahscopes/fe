@@ -542,7 +542,7 @@ fn lower_sol_compat_impl<'db>(
                     } else {
                         let ty = TypeId::new(
                             db,
-                            TypeKind::Tuple(TupleTypeId::new(
+                            TypeKind::Tuple(TupleTypeId::plain(
                                 db,
                                 chunk
                                     .iter()
@@ -561,7 +561,7 @@ fn lower_sol_compat_impl<'db>(
         }
         let tuple_ty = TypeId::new(
             db,
-            TypeKind::Tuple(TupleTypeId::new(
+            TypeKind::Tuple(TupleTypeId::plain(
                 db,
                 elems
                     .iter()

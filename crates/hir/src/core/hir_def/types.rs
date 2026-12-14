@@ -238,13 +238,78 @@ impl<'db> AuthoredFieldType<'db> {
     }
 }
 
+/// Where an element of a lowered tuple type or generic argument list was
+/// written.
+///
+/// A list splice `${..xs}` expands to as many elements as the list it splices
+/// holds, so the position of an element in the lowered list is not its position
+/// in the syntax. Each element keeps its own origin, and an error in it is
+/// located there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum ElemOrigin<'db> {
+    /// At this index of the list written in the syntax being lowered.
+    Written(usize),
+    /// In the text of the fragment that a list splice expanded: the node that wrote
+    /// this element, in the quotation it belongs to.
+    Spliced(super::GeneratedMemberSyntax<'db>),
+}
+
+/// The origin of element `idx` of a list with these `origins`. An empty list of
+/// origins stands for elements written in order.
+pub(crate) fn elem_origin<'db>(origins: &[ElemOrigin<'db>], idx: usize) -> ElemOrigin<'db> {
+    origins
+        .get(idx)
+        .copied()
+        .unwrap_or(ElemOrigin::Written(idx))
+}
+
+/// The origins to keep for lowered elements: none when every element was written at
+/// its own index, which is every list without a list splice.
+pub(crate) fn kept_origins<'db>(origins: Vec<ElemOrigin<'db>>) -> Vec<ElemOrigin<'db>> {
+    if origins
+        .iter()
+        .enumerate()
+        .all(|(idx, origin)| *origin == ElemOrigin::Written(idx))
+    {
+        Vec::new()
+    } else {
+        origins
+    }
+}
+
 #[salsa::interned]
 #[derive(Debug)]
 pub struct TupleTypeId<'db> {
     pub data: Vec<Partial<TypeId<'db>>>,
+    /// Where each element was written; empty when element `i` was written at
+    /// index `i` of the syntax.
+    pub origins: Vec<ElemOrigin<'db>>,
 }
 
 impl<'db> TupleTypeId<'db> {
+    /// A tuple whose elements were written in order.
+    pub fn plain(db: &'db dyn HirDb, data: Vec<Partial<TypeId<'db>>>) -> Self {
+        Self::new(db, data, Vec::new())
+    }
+
+    /// The origin of element `idx`.
+    pub fn origin(self, db: &'db dyn HirDb, idx: usize) -> ElemOrigin<'db> {
+        elem_origin(self.origins(db), idx)
+    }
+
+    /// The span of element `idx`, given the span of the tuple type as written.
+    pub fn elem_span(
+        self,
+        db: &'db dyn HirDb,
+        span: crate::span::types::LazyTupleTypeSpan<'db>,
+        idx: usize,
+    ) -> crate::span::types::LazyTySpan<'db> {
+        match self.origin(db, idx) {
+            ElemOrigin::Written(index) => span.elem_ty(index),
+            ElemOrigin::Spliced(syntax) => span.spliced_elem(db, syntax),
+        }
+    }
+
     pub fn to_ty(self, db: &'db dyn HirDb) -> TypeId<'db> {
         TypeId::new(db, TypeKind::Tuple(self))
     }

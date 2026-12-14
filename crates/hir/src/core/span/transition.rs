@@ -91,6 +91,7 @@ impl<'db> SpanTransitionChain<'db> {
             ChainRoot::Expr(e) => e.body.top_mod(db),
             ChainRoot::Pat(p) => p.body.top_mod(db),
             ChainRoot::AssocMember(m) => m.item().top_mod(db),
+            ChainRoot::Generated(g) => g.home,
         }
     }
 
@@ -119,11 +120,36 @@ impl<'db> SpanTransitionChain<'db> {
             ChainRoot::Expr(e) => e.body.scope(),
             ChainRoot::Pat(p) => p.body.scope(),
             ChainRoot::AssocMember(m) => ScopeId::from_item(m.item()),
+            ChainRoot::Generated(g) => g.scope,
         }
     }
 
     pub(super) fn push(&mut self, transition: LazyTransitionFn) {
         self.chain.push(transition);
+    }
+
+    /// The span of `syntax`, a node written in the text of a quotation, as the
+    /// element of a list this span belongs to: reported in the module and scope of
+    /// this span, located at that node.
+    pub(crate) fn generated_at(
+        &self,
+        db: &'db dyn HirDb,
+        syntax: crate::hir_def::GeneratedMemberSyntax<'db>,
+    ) -> Self {
+        let body = match self.root {
+            ChainRoot::Body(body) => Some(body),
+            ChainRoot::Stmt(stmt) => Some(stmt.body),
+            ChainRoot::Expr(expr) => Some(expr.body),
+            ChainRoot::Pat(pat) => Some(pat.body),
+            ChainRoot::Generated(generated) => generated.body,
+            _ => None,
+        };
+        Self::new(GeneratedRoot {
+            syntax,
+            home: self.top_mod(db),
+            scope: self.scope(),
+            body,
+        })
     }
 }
 
@@ -149,6 +175,40 @@ pub(crate) enum ChainRoot<'db> {
     Expr(ExprRoot<'db>),
     Pat(PatRoot<'db>),
     AssocMember(AssocMemberRoot<'db>),
+    Generated(GeneratedRoot<'db>),
+}
+
+/// A node written in the text of a quotation, reached from the item the quotation
+/// was spliced into: where a list splice got an element of a tuple type or a generic
+/// argument list. It keeps the home of the span it was made from, which is where the
+/// error is reported.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, SalsaValue)]
+pub(crate) struct GeneratedRoot<'db> {
+    syntax: crate::hir_def::GeneratedMemberSyntax<'db>,
+    home: TopLevelMod<'db>,
+    scope: ScopeId<'db>,
+    body: Option<Body<'db>>,
+}
+
+impl<'db> GeneratedRoot<'db> {
+    pub(crate) fn home_top_mod(self) -> TopLevelMod<'db> {
+        self.home
+    }
+
+    pub(crate) fn body(self) -> Option<Body<'db>> {
+        self.body
+    }
+}
+
+impl ChainInitiator for GeneratedRoot<'_> {
+    fn init(&self, db: &dyn crate::SpannedHirDb) -> ResolvedOrigin {
+        let root = top_mod_ast(db, self.syntax.top_mod);
+        let kind = match self.syntax.node.try_to_node(root.syntax()) {
+            Some(node) => ResolvedOriginKind::Node(node),
+            None => ResolvedOriginKind::None,
+        };
+        ResolvedOrigin::new(self.syntax.top_mod.file(db), kind)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, SalsaValue)]
@@ -409,6 +469,7 @@ impl ChainInitiator for ChainRoot<'_> {
             Self::Expr(expr) => expr.init(db),
             Self::Pat(pat) => pat.init(db),
             Self::AssocMember(member) => member.init(db),
+            Self::Generated(generated) => generated.init(db),
         }
     }
 }

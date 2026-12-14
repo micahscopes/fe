@@ -2,14 +2,16 @@ use parser::{SyntaxKind, ast};
 
 use super::FileLowerCtxt;
 use crate::core::hir_def::{
-    Body, BodyKind, IdentId, Partial, TrackedItemVariant, TypeId, TypeKind, TypeMode, params::*,
+    Body, BodyKind, ElemOrigin, IdentId, Partial, TrackedItemVariant, TypeId, TypeKind, TypeMode,
+    params::*, types::kept_origins,
 };
 
 impl<'db> GenericArgListId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::GenericArgList) -> Self {
         let mut args = Vec::new();
+        let mut origins = Vec::new();
         let mut open = false;
-        for arg in ast {
+        for (index, arg) in ast.into_iter().enumerate() {
             // `${..ts}` stands for each type of a `Code<TyList>`.
             if let ast::GenericArgKind::Type(type_arg) = arg.kind()
                 && let Some(ty) = type_arg.ty()
@@ -19,19 +21,20 @@ impl<'db> GenericArgListId<'db> {
                 // in the list instead of reading the spread as no argument.
                 open |= ctxt.writer_side_types;
                 let mut tys = Vec::new();
-                TypeId::lower_list_elem_into(ctxt, ty, &mut tys);
-                args.extend(tys.into_iter().map(|ty| {
-                    GenericArg::Type(TypeGenericArg {
+                TypeId::lower_list_elem_into(ctxt, ty, Some(index), &mut tys);
+                for (ty, origin) in tys {
+                    args.push(GenericArg::Type(TypeGenericArg {
                         ty: Partial::Present(ty),
-                    })
-                }));
+                    }));
+                    origins.push(origin);
+                }
             } else {
                 args.push(GenericArg::lower_ast(ctxt, arg));
+                origins.push(ElemOrigin::Written(index));
             }
         }
-        Self::new(ctxt.db(), args, true, open)
+        Self::new(ctxt.db(), args, true, open, kept_origins(origins))
     }
-
     pub(super) fn lower_ast_opt(
         ctxt: &mut FileLowerCtxt<'db>,
         ast: Option<ast::GenericArgList>,
