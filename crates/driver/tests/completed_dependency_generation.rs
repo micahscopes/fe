@@ -447,7 +447,7 @@ pub struct Pool { pub buf: right::GPUBuffer }
 "#;
     let dep = package(temp.path(), "dep", "", dependency);
     let consumer = format!(
-        "{INSPECT}{}",
+        "use core::meta::{{Code, Item}}\n{INSPECT}{}",
         "pub fn opaque(_ pool: dep::Pool) -> dep::Pool { pool }\n"
     )
     .replace("dep::right::Row", "dep::Pool")
