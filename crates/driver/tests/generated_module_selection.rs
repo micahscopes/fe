@@ -284,15 +284,17 @@ impl Generate for Source {
 }
 pub mod made with (Source)
 
-const fn invoke(_ host: Host) -> u256 {
+const fn make_host() -> Host { Host {} }
+
+const fn invoke() -> u256 {
     use ingot::baseline::*
     use ingot::made::*
-    host.value()
+    ingot::make_host().value()
 }
 struct Reader {}
 impl Generate for Reader {
     const fn generate() -> Code<Item> {
-        let n = invoke(Host {})
+        let n = invoke()
         quote { pub const N: u256 = ${n} }
     }
 }
@@ -303,7 +305,7 @@ const fn answer() -> u256 { output::N }
     pending(
         &mut db,
         source,
-        "host.value()",
+        "value()",
         "value",
         OUTPUT,
         Some("use ingot::made::*"),

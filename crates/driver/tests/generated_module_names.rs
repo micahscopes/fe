@@ -12,7 +12,10 @@ use fe_driver::{
     init_ingot,
 };
 use hir::analysis::{
-    semantic::{EvalOutcome, GenericSubst, eval_body_owner_const_with_args},
+    diagnostics::DiagnosticVoucher,
+    semantic::{
+        CtfeError, EvalFailure, EvalOutcome, GenericSubst, eval_body_owner_const_with_args,
+    },
     ty::ty_check::BodyOwner,
 };
 use url::Url;
@@ -54,6 +57,12 @@ fn assert_result(
     match expected {
         Ok(value) => {
             assert!(diagnostics.is_empty(), "{diagnostics}\n{source}");
+            let semantic = db.mir_diagnostics_for_ingot(db.top_mod(file).ingot(db));
+            assert!(
+                semantic.is_empty(),
+                "{}\n{source}",
+                db.format_complete_diagnostics(&semantic)
+            );
             let answer = db
                 .top_mod(file)
                 .all_funcs(db)
@@ -75,6 +84,20 @@ fn assert_result(
             match result.outcome {
                 EvalOutcome::Ready(actual) => {
                     assert_eq!(actual.pretty_print(db), value, "{source}");
+                }
+                EvalOutcome::Failed(EvalFailure::Ctfe(error)) => {
+                    let mut terminal = &error;
+                    while let CtfeError::CalleeError { source, .. } = terminal {
+                        terminal = source;
+                    }
+                    if let CtfeError::BodyCheckFailed { diagnostic, .. } = terminal {
+                        let diagnostic = diagnostic.diag(db).to_complete(db);
+                        panic!(
+                            "{}\n{source}",
+                            db.format_complete_diagnostics(&[diagnostic])
+                        );
+                    }
+                    panic!("unexpected evaluation failure {error:?}\n{source}");
                 }
                 other => panic!("unexpected evaluation outcome {other:?}\n{source}"),
             }
@@ -451,7 +474,7 @@ type Word = u8
 const fn identity_method() -> Code<Item> {
     let p = ident_of([80, 97, 99, 107, 101, 116])
     quote {
-        impl ${p} { pub const fn identity(self) -> Self { self } }
+        impl ${p} { pub const fn identity(own self) -> Self { self } }
     }
 }
 const fn writer_word() -> Code<Item> {
@@ -474,6 +497,17 @@ const fn answer() -> u256 {
     p.value + narrow as u256 + wide as u256
 }
 "#;
+    let written = r#"
+pub mod numbers {
+    pub struct Packet { pub value: u256 }
+    impl Packet {
+        pub const fn identity(own self) -> Self { self }
+    }
+    pub type Word = u16
+    pub const fn word() -> u8 { 1 }
+}
+"#;
+    check(&format!("{written}\n{consumer}"), Ok("276"));
     check(&module_source(support, &body, consumer), Ok("276"));
 }
 

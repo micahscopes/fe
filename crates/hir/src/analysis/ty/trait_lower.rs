@@ -1196,11 +1196,11 @@ pub mod numbers with (Provider)
                         .starts_with(header)
                 })
                 .unwrap_or_else(|| panic!("missing implementation {header}"));
-            let origin = ModuleItemOrigin::for_item(&db, implementation.into()).unwrap();
+            let origin = ModuleItemOrigin::for_item(&db, (*implementation).into()).unwrap();
             let assumptions =
                 crate::analysis::ty::trait_resolution::constraint::collect_candidate_constraints(
                     &db,
-                    implementation.into(),
+                    (*implementation).into(),
                 )
                 .instantiate_identity();
             let receiver = lower_hir_ty_with_minter(
