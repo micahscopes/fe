@@ -138,7 +138,7 @@ fn private_constants_retain_their_writer() {
     check(&constant_case(&computed, neighbor, answer), Ok("9"));
     check(
         &constant_case(&computed, "", answer),
-        Err("`N` is not found"),
+        Err("undefined variable `N`"),
     );
     check(
         &constant_case(&literal, neighbor, "const fn answer() -> u256 { w::N }"),
@@ -146,7 +146,7 @@ fn private_constants_retain_their_writer() {
     );
     check(
         "const N: u256 = 40\nmod ordinary { const fn get() -> u256 { N } }",
-        Err("`N` is not found"),
+        Err("undefined variable `N`"),
     );
 }
 
@@ -294,7 +294,7 @@ fn explicit_paths_use_ordinary_destination_scopes() {
              quote {{ {PACKET_IMPL} }}
          }}"
     );
-    let direct = "const fn answer() -> u256 { let p = numbers::Packet { value: 19 }; p.read() }";
+    let direct = "const fn answer() -> u256 { let p = numbers::Packet { value: 19 }\n p.read() }";
     check(
         &module_source(
             "",
