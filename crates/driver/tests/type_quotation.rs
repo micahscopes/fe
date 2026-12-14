@@ -457,39 +457,47 @@ fn position_in(source: &str, context: &str, mark: &str) -> (usize, usize) {
 }
 
 #[test]
-fn an_error_in_a_spliced_fragment_is_located_at_the_text_that_wrote_it() {
-    // `T` is not in scope where the helper's fragment is spliced. The error is
-    // reported at the `T` the helper wrote, once, with the splice and the request
-    // named in notes, as an error in an item quotation is located at its text.
+fn a_bound_error_in_a_spliced_fragment_is_located_at_the_text_that_wrote_it() {
+    // The helper's fragment names `<${h} as Name>::S`; for the `bool` field the bound
+    // `bool: Name` fails where the fragment is lowered into the destination. The error is
+    // reported once, at the text the helper wrote (through a second nested fragment too),
+    // with the splice and the request named in notes, as an error in an item quotation is
+    // located at its text.
     let source = r#"use core::derive::Derive
-use core::meta::{Code, Item, Ty, Type}
+use core::meta::{Code, Item, Ty, Type, field, field_type}
 
+trait Name { type S }
+impl Name for u8 { type S = u16 }
 trait Shape { type S }
 struct W {}
-const fn inner<T>() -> Code<Ty> {
-    quote type { T }
+const fn inner(_ h: Type) -> Code<Ty> {
+    quote type { <${h} as Name>::S }
 }
-const fn outer<T>() -> Code<Ty> {
-    let i = inner<T>()
+const fn outer(_ h: Type) -> Code<Ty> {
+    let i = inner(h)
     quote type { ${i} }
 }
 impl Derive<trait Shape> for W {
     const fn interface(_ ty: Type) -> Code<Item> {
-        let t = outer<u8>()
+        let t = outer(field_type(field(ty, 1)))
         quote { type S = ${t} }
     }
 }
-struct R {}
+struct R { a: u8, b: bool }
 impl Shape for R with (W)
 "#;
     let mut db = new_db();
     let report = refused(&mut db, "fragment_origin", source);
     assert_eq!(report.matches("error[").count(), 1, "{report}");
-    assert_eq!(report.matches("error[2-0002]").count(), 1, "{report}");
-    let (line, column) = position_in(source, "quote type { T }", "T }");
+    assert_eq!(report.matches("error[6-0003]").count(), 1, "{report}");
+    assert!(
+        report.contains("`bool` doesn't implement `Name`"),
+        "{report}"
+    );
+    let (line, column) = position_in(source, "quote type { <${h} as Name>::S }", "<${h}");
     assert!(
         report.contains(&format!("fragment_origin.fe:{line}:{column}")),
-        "the error is at the authored `T` ({line}:{column}): {report}"
+        "the error is at the authored `<${{h}} as Name>::S` ({line}:{column}): {report}"
     );
     let (splice_line, splice_column) = position_in(source, "type S = ${t} }", "${t}");
     assert!(
