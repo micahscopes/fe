@@ -668,6 +668,8 @@ pub struct Mod<'db> {
     pub top_mod: TopLevelMod<'db>,
 
     pub(crate) origin: HirOrigin<ast::Mod>,
+    #[returns(copy)]
+    pub generate_provider_ty: Option<TypeId<'db>>,
 }
 impl<'db> Mod<'db> {
     pub fn span(self) -> LazyModSpan<'db> {

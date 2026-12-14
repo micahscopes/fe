@@ -613,13 +613,14 @@ fn evaluation_error<'db>(
 
 struct FileRequests {
     url: url::Url,
-    explicit_requests: Vec<(ast::ImplTrait, parser::TextRange, parser::TextRange)>,
+    derive_requests: Vec<(ast::ImplTrait, parser::TextRange, parser::TextRange)>,
+    module_requests: Vec<(parser::TextRange, parser::TextRange)>,
     errors: Vec<GenerationError>,
 }
 
 impl FileRequests {
     fn is_empty(&self) -> bool {
-        self.explicit_requests.is_empty() && self.errors.is_empty()
+        self.derive_requests.is_empty() && self.module_requests.is_empty() && self.errors.is_empty()
     }
 }
 
@@ -883,14 +884,14 @@ thread_local! {
 }
 
 fn scan_syntax(db: &dyn InputDb, file: File) -> Option<ast::Root> {
-    let root = derive_syntax(db, file).as_ref()?;
+    let root = generation_syntax(db, file).as_ref()?;
     ast::Root::cast(parser::SyntaxNode::new_root(root.clone()))
 }
 
 // The authored syntax is shared by every preparation stage. Track the file
 // text alone so updates to other files or generated plans do not reparse it.
 #[salsa::tracked(returns(ref))]
-fn derive_syntax(db: &dyn InputDb, file: File) -> Option<parser::GreenNode> {
+fn generation_syntax(db: &dyn InputDb, file: File) -> Option<parser::GreenNode> {
     let text = file.text(db);
     if !text.contains("with") {
         return None;
@@ -902,17 +903,45 @@ fn derive_syntax(db: &dyn InputDb, file: File) -> Option<parser::GreenNode> {
         return None;
     }
     let root = ast::Root::cast(parser::SyntaxNode::new_root(green.clone())).unwrap();
-    let outside_quotation = |node: &parser::SyntaxNode| {
-        !node
-            .ancestors()
-            .any(|node| ast::QuoteExpr::cast(node).is_some())
-    };
-    let has_requests = root
-        .syntax()
-        .descendants()
-        .filter_map(ast::ImplTrait::cast)
-        .any(|request| request.derive_provider().is_some() && outside_quotation(request.syntax()));
+    let has_requests = generation_headers(&root).next().is_some();
     has_requests.then_some(green)
+}
+
+enum RequestHeader {
+    Derive(ast::ImplTrait),
+    Module(ast::Mod),
+}
+
+impl RequestHeader {
+    fn syntax(&self) -> &parser::SyntaxNode {
+        match self {
+            Self::Derive(item) => item.syntax(),
+            Self::Module(item) => item.syntax(),
+        }
+    }
+
+    fn provider(&self) -> Option<ast::Path> {
+        match self {
+            Self::Derive(item) => item.derive_provider(),
+            Self::Module(item) => item.generate_provider(),
+        }
+    }
+}
+
+fn generation_headers(root: &ast::Root) -> impl Iterator<Item = (RequestHeader, ast::Path)> {
+    root.syntax().descendants().filter_map(|node| {
+        let header = if let Some(module) = ast::Mod::cast(node.clone()) {
+            RequestHeader::Module(module)
+        } else {
+            RequestHeader::Derive(ast::ImplTrait::cast(node)?)
+        };
+        let path = header.provider()?;
+        (!header
+            .syntax()
+            .ancestors()
+            .any(|node| ast::QuoteExpr::cast(node).is_some()))
+        .then_some((header, path))
+    })
 }
 
 fn analyze_type_definitions_first<'db>(
@@ -927,39 +956,40 @@ fn file_requests(db: &DriverDataBase, file: File, stage: Stage, root: &ast::Root
     let error = |range, cause| GenerationError::simple(url.clone(), range, cause);
     let module = db.top_mod_in(file, stage);
     analyze_type_definitions_first(db, module);
-    let mut explicit_requests = Vec::new();
+    let mut derive_requests = Vec::new();
+    let mut module_requests = Vec::new();
     let mut errors = Vec::new();
-    for request_ast in root.syntax().descendants().filter_map(ast::ImplTrait::cast) {
-        let Some(path) = request_ast.derive_provider() else {
-            continue;
-        };
-        let range = request_ast.syntax().text_range();
-        if request_ast
-            .syntax()
-            .ancestors()
-            .any(|node| ast::QuoteExpr::cast(node).is_some())
-        {
+    for (header, path) in generation_headers(root) {
+        let range = header.syntax().text_range();
+        if !hir::core::lower::syntax_item_cfg_holds(db, module, header.syntax()) {
             continue;
         }
-        if !hir::core::lower::syntax_item_cfg_holds(db, module, request_ast.syntax()) {
-            continue;
-        }
-        if request_ast
+        if header
             .syntax()
             .ancestors()
             .any(|node| ast::BlockExpr::cast(node).is_some())
         {
-            errors.push(error(
-                range,
-                "a derive header inside a function body is not supported; declare the header in a module".into(),
-            ));
+            let cause = match header {
+                RequestHeader::Derive(_) => {
+                    "a derive header inside a function body is not supported; declare the header in a module"
+                }
+                RequestHeader::Module(_) => {
+                    "a module request must be declared in a module item list"
+                }
+            };
+            errors.push(error(range, cause.into()));
             continue;
         }
-        explicit_requests.push((request_ast, range, path.syntax().text_range()));
+        let path_range = path.syntax().text_range();
+        match header {
+            RequestHeader::Derive(request) => derive_requests.push((request, range, path_range)),
+            RequestHeader::Module(_) => module_requests.push((range, path_range)),
+        }
     }
     FileRequests {
         url,
-        explicit_requests,
+        derive_requests,
+        module_requests,
         errors,
     }
 }
@@ -1020,7 +1050,7 @@ fn admit_authored_requests<'db>(
             .get(db, &found.url)
             .expect("database keeps every authored file");
         let authored_module = db.top_mod_in(authored_file, Stage::InterfaceInput);
-        for (request_ast, range, path_range) in &found.explicit_requests {
+        for (request_ast, range, path_range) in &found.derive_requests {
             let Some(request) =
                 hir::core::meta::authored_derive_request(db, authored_module, request_ast)
             else {
@@ -1086,6 +1116,65 @@ fn admit_authored_requests<'db>(
         Some(error) => Err(error),
         None => Ok(admitted),
     }
+}
+
+fn evaluate_module_requests(
+    db: &DriverDataBase,
+    authored: &[FileRequests],
+    requesting_roots: &[url::Url],
+) -> Result<Vec<FrozenGenerationRequest>, GenerationError> {
+    let mut plans = Vec::new();
+    let mut failures = Vec::new();
+    for found in authored {
+        let file = db.workspace().get(db, &found.url).expect("authored file");
+        let module = db.top_mod_in(file, Stage::InterfaceInput);
+        for &(range, path_range) in &found.module_requests {
+            let result = (|| {
+                let error = |range, cause| GenerationError::simple(found.url.clone(), range, cause);
+                let header = hir::core::meta::authored_mod(db, module, range)
+                    .ok_or_else(|| error(range, "cannot recover authored module request".into()))?;
+                let provider =
+                    hir::core::meta::native_module_provider(db, header).map_err(|cause| {
+                        provider_error(
+                            db,
+                            cause,
+                            "module provider path admission failed",
+                            error(path_range, "module provider admission failed".into()),
+                        )
+                    })?;
+                if let Some(failure) = provider_evidence_error(
+                    db,
+                    header.into(),
+                    provider.admission_evidence,
+                    requesting_roots,
+                    &found.url,
+                    range,
+                ) {
+                    return Err(failure);
+                }
+                evaluate_provider_instance(
+                    db,
+                    ProviderEvalRequest {
+                        file,
+                        header: header.into(),
+                        provider_key: provider.key,
+                        derive_input: None,
+                        range,
+                    },
+                    requesting_roots,
+                )
+            })();
+            match result {
+                Ok(items) => plans.push(FrozenGenerationRequest::module(
+                    found.url.clone(),
+                    range,
+                    items,
+                )),
+                Err(error) => failures.push(error.for_request(found.url.clone(), range)),
+            }
+        }
+    }
+    GenerationError::combine(failures).map_or(Ok(plans), Err)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1193,7 +1282,7 @@ fn check_generated_interfaces(
                     .map_or_else(|| parser::TextRange::empty(0.into()), |span| span.range);
                 errors.extend(provider_evidence_error(
                     db,
-                    impl_trait,
+                    impl_trait.into(),
                     evidence,
                     requesting_roots,
                     url,
@@ -1406,7 +1495,7 @@ fn prepare_unit_in_stages(
             };
             if let Some(failure) = provider_evidence_error(
                 db,
-                request.header,
+                request.header.into(),
                 request.provider.admission_evidence,
                 requesting_roots,
                 &key.url,
@@ -1420,10 +1509,9 @@ fn prepare_unit_in_stages(
                 db,
                 ProviderEvalRequest {
                     file: request.file,
-                    header: request.header,
+                    header: request.header.into(),
                     provider_key: request.provider.interface_provider,
-                    input: request.provider.input,
-                    header_scope: request.provider.header_scope,
+                    derive_input: Some((request.provider.input, request.provider.header_scope)),
                     range: request.range,
                 },
                 requesting_roots,
@@ -1451,11 +1539,13 @@ fn prepare_unit_in_stages(
         return Err(failure);
     }
 
+    let module_plans = evaluate_module_requests(db, &found_requests, requesting_roots)?;
     let stage1_plans: Vec<FrozenGenerationRequest> = stage1_by_key
         .iter()
         .map(|(key, (_, iface))| {
             FrozenGenerationRequest::with_interface(key.url.clone(), key.range, iface.clone())
         })
+        .chain(module_plans.iter().cloned())
         .collect();
     db.generation_inputs()
         .replace_files(db, unit_files, &stage1_plans);
@@ -1474,7 +1564,7 @@ fn prepare_unit_in_stages(
     // fixed interfaces when lowered and checked in `Stage::Prepared`.
     let stage2_plans: Vec<FrozenGenerationRequest> = {
         let admitted = admit_authored_requests(db, &found_requests)?;
-        let mut complete_plans = Vec::with_capacity(stage1_by_key.len());
+        let mut complete_plans = module_plans;
         for request in admitted {
             let key = RequestKey {
                 url: request.url,
@@ -1499,10 +1589,9 @@ fn prepare_unit_in_stages(
                 db,
                 ProviderEvalRequest {
                     file: request.file,
-                    header: request.header,
+                    header: request.header.into(),
                     provider_key: request.provider.derive_provider,
-                    input: request.provider.input,
-                    header_scope: request.provider.header_scope,
+                    derive_input: Some((request.provider.input, request.provider.header_scope)),
                     range: request.range,
                 },
                 requesting_roots,
@@ -1600,6 +1689,13 @@ fn provider_error(
             cause: message,
             ..fallback
         },
+        NativeDeriveProviderError::ModuleWrittenPath(diagnostics) => {
+            let complete = diagnostics
+                .iter()
+                .map(|diag| diag.to_complete(db))
+                .collect::<Vec<_>>();
+            diagnostic_error(db, &complete, fallback)
+        }
         NativeDeriveProviderError::ProviderType { message, span } => {
             let mut error = GenerationError {
                 cause: message.into(),
@@ -1803,16 +1899,15 @@ fn provider_error(
 
 struct ProviderEvalRequest<'db> {
     file: File,
-    header: ImplTrait<'db>,
+    header: ItemKind<'db>,
     provider_key: hir::analysis::semantic::SemanticInstanceKey<'db>,
-    input: TypeHandle<'db>,
-    header_scope: hir::hir_def::scope_graph::ScopeId<'db>,
+    derive_input: Option<(TypeHandle<'db>, hir::hir_def::scope_graph::ScopeId<'db>)>,
     range: parser::TextRange,
 }
 
 fn provider_evidence_error<'db>(
     db: &'db DriverDataBase,
-    header: ImplTrait<'db>,
+    header: ItemKind<'db>,
     evidence: PackageEvidence<'db>,
     requesting_roots: &[url::Url],
     url: &url::Url,
@@ -1830,7 +1925,12 @@ fn provider_evidence_error<'db>(
         })
         .collect::<Vec<_>>();
     let trust = EvaluationTrust::for_roots(db, header.top_mod(db), &roots);
-    let requesting = SemanticDiagnosticSpan::Item(ItemKind::ImplTrait(header));
+    let requesting = SemanticDiagnosticSpan::Item(header);
+    let request_kind = if matches!(header, ItemKind::Mod(_)) {
+        "module"
+    } else {
+        "derive"
+    };
     let denials = trust.judge_evidence(db, evidence, requesting, &mut Default::default());
     GenerationError::combine(denials.into_iter().map(|denial| {
         let mut diagnostic = denial.to_complete(db);
@@ -1841,7 +1941,7 @@ fn provider_evidence_error<'db>(
             .and_then(|config| config.metadata.name.clone())
             .map_or_else(|| denial.root.base(db).to_string(), |name| name.to_string());
         diagnostic.message = format!(
-            "{} (derive requested by application `{application}`)",
+            "{} ({request_kind} requested by application `{application}`)",
             diagnostic.message
         );
         let mut failure = GenerationError::simple(
@@ -1863,8 +1963,7 @@ fn evaluate_provider_instance<'db>(
         file,
         header,
         provider_key,
-        input,
-        header_scope,
+        derive_input,
         range,
     } = request;
     let url = file.url(db).expect("indexed generation input");
@@ -1879,19 +1978,24 @@ fn evaluate_provider_instance<'db>(
             "provider must be an authored nongeneric const function".into(),
         ));
     }
-    let carrier = resolve_lib_type_path(db, provider.scope(), "core::meta::Type")
-        .ok_or_else(|| error(range, "missing core::meta::Type carrier".into()))?;
     let code = resolve_lib_type_path(db, provider.scope(), "core::meta::Code")
         .ok_or_else(|| error(range, "missing core::meta::Code carrier".into()))?;
     let item = resolve_lib_type_path(db, provider.scope(), "core::meta::Item")
         .ok_or_else(|| error(range, "missing core::meta::Item kind".into()))?;
     let arguments = provider.arg_tys(db);
-    if arguments.len() != 1
-        || arguments[0]
-            .instantiate_identity()
-            .as_view(db)
-            .unwrap_or(arguments[0].instantiate_identity())
-            != carrier
+    let (arguments_match, signature) = if derive_input.is_some() {
+        let carrier = resolve_lib_type_path(db, provider.scope(), "core::meta::Type")
+            .ok_or_else(|| error(range, "missing core::meta::Type carrier".into()))?;
+        let argument = arguments.first().map(|arg| arg.instantiate_identity());
+        (
+            arguments.len() == 1
+                && argument.is_some_and(|arg| arg.as_view(db).unwrap_or(arg) == carrier),
+            "const fn(Type) -> Code<Item>",
+        )
+    } else {
+        (arguments.is_empty(), "const fn() -> Code<Item>")
+    };
+    if !arguments_match
         || provider
             .return_ty(db)
             .as_view(db)
@@ -1901,7 +2005,7 @@ fn evaluate_provider_instance<'db>(
         return Err(error(
             range,
             format!(
-                "provider signature must be const fn(Type) -> Code<Item>: args={:?}, result={}, expected={}",
+                "provider signature must be {signature}: args={:?}, result={}, expected={}",
                 arguments
                     .iter()
                     .map(|a| a.instantiate_identity().pretty_print(db))
@@ -2028,10 +2132,15 @@ fn evaluate_provider_instance<'db>(
         ));
     }
 
-    let arg = hir::core::meta::type_handle_argument(db, input)
-        .ok_or_else(|| error(range, "missing core::meta::Type carrier".into()))?;
-    let evaluated =
-        hir::analysis::semantic::eval_const_instance_with_args(db, provider_key, vec![arg]);
+    let args = if let Some((input, _)) = derive_input {
+        vec![
+            hir::core::meta::type_handle_argument(db, input)
+                .ok_or_else(|| error(range, "missing core::meta::Type carrier".into()))?,
+        ]
+    } else {
+        Vec::new()
+    };
+    let evaluated = hir::analysis::semantic::eval_const_instance_with_args(db, provider_key, args);
     let value = match evaluated.outcome {
         EvalOutcome::Ready(value) => value,
         EvalOutcome::Failed(cause) => {
@@ -2077,7 +2186,7 @@ fn evaluate_provider_instance<'db>(
             "provider returned an ordinary value rather than checked item code".into(),
         ));
     };
-    code.freeze(db, Some(header_scope))
+    code.freeze(db, derive_input.map(|(_, scope)| scope))
         .map_err(|cause| error(range, cause.into()))
 }
 
@@ -2155,12 +2264,12 @@ impl Value for Subject with (Provider)
             .update(&mut db, dependency_source.clone(), derive.into());
         assert!(prepare_ingots(&mut db, std::slice::from_ref(&app)).unwrap());
         assert_eq!(PREPARATION_PARSE_COUNT.get(), 3);
-        assert!(
-            db.generation_inputs()
-                .requests(&db)
-                .iter()
-                .any(|request| { request.target_file == dependency_source && request.has_body })
-        );
+        assert!(db.generation_inputs().requests(&db).iter().any(|request| {
+            request.target_file == dependency_source
+                && request
+                    .derive_members()
+                    .is_some_and(|members| members.body.is_some())
+        }));
 
         db.workspace()
             .update(&mut db, dependency_source, ordinary.into());

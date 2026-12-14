@@ -222,7 +222,9 @@ pub(super) fn quote_name_is_bound(
                     }
                 }
             }
-            if spliced_into_body && let Some(items) = ast::QuoteItemList::cast(node.clone()) {
+            if (spliced_into_body || ctxt.module_request.is_some())
+                && let Some(items) = ast::QuoteItemList::cast(node.clone())
+            {
                 return items
                     .syntax()
                     .children()

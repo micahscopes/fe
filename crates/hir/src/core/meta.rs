@@ -2074,7 +2074,9 @@ pub fn is_interface_pending<'db>(
 ) -> bool {
     impl_trait.derive_provider(db).is_some()
         && matches!(impl_trait.origin(db), HirOrigin::Raw(_))
-        && derive_plan(db, impl_trait).is_none_or(|plan| !plan.has_interface)
+        && derive_plan(db, impl_trait)
+            .and_then(|plan| plan.derive_members())
+            .is_none()
 }
 
 /// Whether `impl_trait` is a derive request whose Stage-2 member bodies
@@ -2086,7 +2088,9 @@ pub fn is_body_pending<'db>(
 ) -> bool {
     impl_trait.derive_provider(db).is_some()
         && matches!(impl_trait.origin(db), HirOrigin::Raw(_))
-        && derive_plan(db, impl_trait).is_none_or(|plan| !plan.has_body)
+        && derive_plan(db, impl_trait)
+            .and_then(|plan| plan.derive_members())
+            .is_none_or(|members| members.body.is_none())
 }
 
 /// Whether `impl_trait` is an explicit derive request whose stage plan has not
@@ -2137,15 +2141,18 @@ pub fn authored_mod_scope<'db>(
     module: crate::hir_def::TopLevelMod<'db>,
     range: parser::TextRange,
 ) -> Option<ScopeId<'db>> {
-    module
-        .all_mods(db)
-        .iter()
-        .copied()
-        .find(|mod_| {
-            matches!(mod_.origin(db), HirOrigin::Raw(pointer)
+    authored_mod(db, module, range).map(|mod_| mod_.scope())
+}
+
+pub fn authored_mod<'db>(
+    db: &'db dyn HirAnalysisDb,
+    module: crate::hir_def::TopLevelMod<'db>,
+    range: parser::TextRange,
+) -> Option<crate::hir_def::Mod<'db>> {
+    module.all_mods(db).iter().copied().find(|mod_| {
+        matches!(mod_.origin(db), HirOrigin::Raw(pointer)
                 if pointer.syntax_node_ptr().text_range() == range)
-        })
-        .map(|mod_| mod_.scope())
+    })
 }
 
 /// Recover the lowered `ImplTrait` for an authored derive header in `module`.
@@ -2168,6 +2175,118 @@ pub fn authored_derive_request<'db>(
         })
 }
 
+/// The selected executable method and proof-derived evidence for a module request.
+pub struct NativeModuleProvider<'db> {
+    pub key: crate::analysis::semantic::SemanticInstanceKey<'db>,
+    pub admission_evidence: crate::analysis::semantic::PackageEvidence<'db>,
+}
+
+pub fn native_module_provider<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: crate::hir_def::Mod<'db>,
+) -> Result<NativeModuleProvider<'db>, NativeDeriveProviderError<'db>> {
+    use crate::analysis::ty::{
+        const_ty::ConstBodyLowering,
+        corelib::resolve_core_trait,
+        evidence::{Evidence, ambiguous_provider_impls},
+        trait_def::{ImplementorOrigin, TraitInstId},
+        trait_resolution::{PredicateListId, TraitSolveCx},
+        ty_check::{
+            admit_ground_type_application, retained_bound_requirements,
+            written_module_provider_check, written_module_provider_evidence,
+        },
+        ty_error::check_written_ty,
+        ty_lower::lower_hir_ty,
+    };
+    use crate::span::types::LazyTySpan;
+
+    let hir_ty = request
+        .generate_provider_ty(db)
+        .ok_or("missing module provider path")?;
+    let parent = request
+        .scope()
+        .parent_item(db)
+        .ok_or("module request has no parent")?;
+    let scope = parent.scope();
+    let assumptions = PredicateListId::empty_list(db);
+    let path_span = request.span().generate_provider();
+    let mut diagnostics: Vec<_> = check_written_ty(
+        db,
+        scope,
+        hir_ty,
+        LazyTySpan::from_written_path(path_span.clone()),
+        assumptions,
+        ConstBodyLowering::Eager,
+    )
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    diagnostics.extend(written_module_provider_check(db, request));
+    if !diagnostics.is_empty() {
+        return Err(NativeDeriveProviderError::ModuleWrittenPath(diagnostics));
+    }
+    let ty = lower_hir_ty(db, hir_ty, scope, assumptions);
+    let mut evidence = crate::analysis::semantic::EvidenceBuilder::default();
+    evidence.union(db, written_module_provider_evidence(db, request));
+    evidence.union(
+        db,
+        admit_ground_type_application(db, ty, parent, path_span.clone().into())
+            .map_err(NativeDeriveProviderError::Provider)?,
+    );
+
+    let protocol = resolve_core_trait(db, scope, &["meta", "Generate"])
+        .ok_or("missing canonical core::meta::Generate protocol")?;
+    let goal = TraitInstId::new_simple(db, protocol, vec![ty]);
+    let context = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+    if ambiguous_provider_impls(db, context, goal).len() > 1 {
+        return Err("more than one implementation of core::meta::Generate applies".into());
+    }
+    let method = protocol
+        .method_defs(db)
+        .get(&IdentId::new(db, "generate".to_string()))
+        .copied()
+        .ok_or("canonical Generate protocol has no generate method")?;
+    let missing_provider = || {
+        NativeDeriveProviderError::Message(format!(
+            "`{}` has no applicable executable implementation of core::meta::Generate",
+            ty.pretty_print(db),
+        ))
+    };
+    let callee = crate::analysis::semantic::generated_callee(
+        db,
+        scope,
+        assumptions,
+        method,
+        Some(goal),
+        &[],
+    )
+    .map_err(|_| missing_provider())?;
+    let proof = callee.evidence.ok_or_else(&missing_provider)?;
+    let Evidence::Impl { selected, .. } = proof.data(db) else {
+        return Err(missing_provider());
+    };
+    let ImplementorOrigin::Hir(implementation) = selected.origin(db) else {
+        return Err(missing_provider());
+    };
+    if crate::analysis::ty::ty_check::AuthoredOperation::impl_syntax(db, implementation).is_none() {
+        return Err(missing_provider());
+    }
+    retained_bound_requirements(
+        db,
+        proof,
+        goal,
+        scope,
+        path_span.into(),
+        false,
+        &mut evidence,
+    )
+    .map_err(|(_, diags)| NativeDeriveProviderError::ModuleWrittenPath(diags))?;
+    Ok(NativeModuleProvider {
+        key: callee.key,
+        admission_evidence: evidence.finish(db),
+    })
+}
+
 /// Admitted provider resolution for one authored derive header: finalized
 /// Stage-1 (`interface`) and Stage-2 (`derive`) provider methods together with
 /// the compiler-issued `core::meta::Type` subject handle.
@@ -2185,6 +2304,7 @@ pub struct NativeDeriveProvider<'db> {
 #[derive(Debug)]
 pub enum NativeDeriveProviderError<'db> {
     Message(String),
+    ModuleWrittenPath(Vec<crate::analysis::ty::diagnostics::FuncBodyDiag<'db>>),
     ProviderType {
         message: &'static str,
         span: crate::span::DynLazySpan<'db>,

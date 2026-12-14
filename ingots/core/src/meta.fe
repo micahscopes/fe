@@ -28,6 +28,11 @@ pub struct Arm {}
 pub struct Expr {}
 /// A list of items: member declarations or associated equations.
 pub struct Item {}
+
+/// A provider of the declarations of an authored module request.
+pub trait Generate {
+    const fn generate() -> Code<Item>
+}
 /// A list of where predicates.
 pub struct Where {}
 /// An ordered list of field initializer expressions for `construct` and

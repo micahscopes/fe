@@ -570,10 +570,29 @@ impl<'db> ItemKind<'db> {
                 StaticAssert::lower_ast(ctxt, assert_);
             }
             ast::ItemKind::Use(use_) => {
+                if ctxt.module_request.is_some()
+                    && ast.syntax().parent().is_some_and(|parent| {
+                        ast::QuoteItemList::can_cast(parent.kind())
+                            || ast::ItemList::can_cast(parent.kind())
+                    })
+                {
+                    ctxt.record_generation_error(
+                        use_.syntax().text_range(),
+                        "a generated module cannot declare imports",
+                    );
+                    return;
+                }
                 validate_unsupported_item_attrs(ctxt, use_.attr_list(), "use", None);
                 Use::lower_ast(ctxt, use_);
             }
             ast::ItemKind::Extern(extern_) => {
+                if ctxt.module_request.is_some() {
+                    ctxt.record_generation_error(
+                        extern_.syntax().text_range(),
+                        "a generated module cannot declare foreign linkage",
+                    );
+                    return;
+                }
                 validate_unsupported_item_attrs(ctxt, extern_.attr_list(), "extern", None);
                 if let Some(extern_block) = extern_.extern_block() {
                     for fn_ in extern_block {
@@ -593,6 +612,13 @@ impl<'db> ItemKind<'db> {
 
 impl<'db> Mod<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Mod) -> Self {
+        let generate_provider_ty = ast.generate_provider().map(|path| {
+            let path = PathId::lower_ast(ctxt, path);
+            TypeId::new(
+                ctxt.db(),
+                crate::hir_def::TypeKind::Path(Partial::Present(path)),
+            )
+        });
         let name = IdentId::lower_token_partial(ctxt, ast.name());
         let id = ctxt.joined_id(TrackedItemVariant::Mod(name));
         ctxt.enter_item_scope(id, true);
@@ -608,10 +634,31 @@ impl<'db> Mod<'db> {
         let vis = super::lower_visibility(&ast);
         if let Some(items) = ast.items() {
             lower_module_items(ctxt, items);
+        } else if generate_provider_ty.is_some() {
+            let range = ast.syntax().text_range();
+            if !ctxt.quote_frames.is_empty() {
+                ctxt.record_generation_error(range, "a generation request must be authored");
+            } else if let Some(items) = super::module_plans(ctxt.db(), ctxt.top_mod())
+                .and_then(|generation| generation.members.get(&range))
+                .and_then(|plan| plan.module_items())
+            {
+                let enclosing = ctxt.module_request.replace(range);
+                super::generated::lower_generated_module_items(ctxt, items);
+                ctxt.module_request = enclosing;
+            }
         }
 
         let origin = HirOrigin::raw(&ast);
-        let mod_ = Self::new(ctxt.db(), id, name, attributes, vis, ctxt.top_mod(), origin);
+        let mod_ = Self::new(
+            ctxt.db(),
+            id,
+            name,
+            attributes,
+            vis,
+            ctxt.top_mod(),
+            origin,
+            generate_provider_ty,
+        );
         ctxt.leave_item_scope(mod_)
     }
 }
@@ -1243,10 +1290,10 @@ impl<'db> ImplTrait<'db> {
         let db = ctxt.db();
         let plan = super::module_plans(db, ctxt.top_mod())
             .and_then(|generation| generation.members.get(&ast.syntax().text_range()))
-            .cloned();
+            .and_then(|plan| plan.derive_members());
         if let Some(plan) = plan {
             let enclosing = ctxt.derive_header.replace(ast.syntax().text_range());
-            if plan.has_interface {
+            {
                 let mut lower_interface =
                     |ctxt: &mut FileLowerCtxt<'db>, member: super::generated::QuotedMember| {
                         match member {
@@ -1276,7 +1323,7 @@ impl<'db> ImplTrait<'db> {
                     };
                 super::generated::lower_derive_members(ctxt, &plan.interface, &mut lower_interface);
             }
-            if plan.has_body {
+            if let Some(body) = &plan.body {
                 let mut lower_body =
                     |ctxt: &mut FileLowerCtxt<'db>, member: super::generated::QuotedMember| {
                         let item = match member {
@@ -1316,7 +1363,7 @@ impl<'db> ImplTrait<'db> {
                             ),
                         }
                     };
-                super::generated::lower_derive_members(ctxt, &plan.body, &mut lower_body);
+                super::generated::lower_derive_members(ctxt, body, &mut lower_body);
             }
             ctxt.derive_header = enclosing;
         }

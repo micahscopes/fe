@@ -66,6 +66,7 @@ define_lazy_span_node!(
     }
     @node {
         (attributes, attr_list, LazyAttrListSpan),
+        (generate_provider, generate_provider, LazyPathSpan),
     }
 );
 impl<'db> LazyModSpan<'db> {

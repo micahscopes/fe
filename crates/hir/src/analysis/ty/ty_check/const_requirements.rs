@@ -2242,7 +2242,7 @@ pub(crate) fn written_provider_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     request: ImplTrait<'db>,
 ) -> PackageEvidence<'db> {
-    written_region_evidence(db, request, WrittenRegionKind::Provider)
+    written_region_evidence(db, request.into(), WrittenRegionKind::Provider)
 }
 
 pub(crate) fn written_generated_interface_type_check<'db>(
@@ -2261,15 +2261,30 @@ pub(crate) fn written_generated_interface_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     request: ImplTrait<'db>,
 ) -> PackageEvidence<'db> {
-    written_region_evidence(db, request, WrittenRegionKind::GeneratedInterface)
+    written_region_evidence(db, request.into(), WrittenRegionKind::GeneratedInterface)
+}
+
+pub(crate) fn written_module_provider_check<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: crate::hir_def::Mod<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
+    let region = WrittenTypeRegion::new(db, ItemKind::Mod(request), WrittenRegionKind::Provider);
+    written_type_region_diags(db, region)
+}
+
+pub(crate) fn written_module_provider_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: crate::hir_def::Mod<'db>,
+) -> PackageEvidence<'db> {
+    written_region_evidence(db, request.into(), WrittenRegionKind::Provider)
 }
 
 fn written_region_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
-    request: ImplTrait<'db>,
+    request: ItemKind<'db>,
     kind: WrittenRegionKind,
 ) -> PackageEvidence<'db> {
-    let region = WrittenTypeRegion::new(db, ItemKind::ImplTrait(request), kind);
+    let region = WrittenTypeRegion::new(db, request, kind);
     let mut used = EvidenceBuilder::default();
     for &(_, evidence) in &written_type_check_query(db, region).evidence {
         used.union(db, evidence);
@@ -2912,6 +2927,14 @@ fn collect_written<'db>(
             if let Some(ty) = request.derive_provider_ty(db) {
                 let span = LazyTySpan::from_written_path(request.span().derive_provider());
                 collector.visit_ty(&mut VisitorCtxt::new(db, request.scope(), span), ty);
+            }
+        }
+        (WrittenRegionKind::Provider, ItemKind::Mod(request)) => {
+            if let Some(ty) = request.generate_provider_ty(db)
+                && let Some(scope) = request.scope().parent_item(db).map(ItemKind::scope)
+            {
+                let span = LazyTySpan::from_written_path(request.span().generate_provider());
+                collector.visit_ty(&mut VisitorCtxt::new(db, scope, span), ty);
             }
         }
         (WrittenRegionKind::GeneratedInterface, ItemKind::ImplTrait(request)) => {

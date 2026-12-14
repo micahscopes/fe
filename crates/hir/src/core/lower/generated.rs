@@ -139,6 +139,28 @@ fn lower_member_code<'db>(
     }
 }
 
+/// Install the returned items in the authored module's already-entered scope.
+pub(super) fn lower_generated_module_items<'db>(ctxt: &mut FileLowerCtxt<'db>, code: &FrozenCode) {
+    lower_member_code(ctxt, code, &mut |ctxt, member| match member {
+        QuotedMember::Item(item) => {
+            if let Some(ast::ItemKind::Func(function)) = item.kind()
+                && function.body().is_none()
+            {
+                ctxt.record_generation_error(
+                    function.syntax().text_range(),
+                    "a generated module function requires a body",
+                );
+            } else {
+                crate::hir_def::ItemKind::lower_ast(ctxt, item);
+            }
+        }
+        QuotedMember::Shape(shape) => ctxt.record_generation_error(
+            shape.syntax().text_range(),
+            "an associated shape belongs inside a trait or implementation",
+        ),
+    });
+}
+
 /// Lower an explicit derive's output as members of its authored header. The
 /// header owns the implementation's identity, binders, and requirements; the
 /// provider supplies every member, which ordinary impl conformance then admits

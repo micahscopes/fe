@@ -194,72 +194,86 @@ impl FrozenCode {
     }
 }
 
-/// One derive header's staged plan, keyed by its authored file and syntax range.
-///
-/// Interface equations (Stage 1) and member bodies (Stage 2) are stored
-/// separately so `Stage::ClosedInterface` observes only fixed interfaces while
-/// `Stage::Prepared` observes both.
+/// A frozen result keyed by the authored request's file and syntax range.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FrozenGenerationRequest {
     pub target_file: Url,
-    /// Authored derive header receiving these generated members.
-    pub request_impl: TextRange,
-    /// Whether Stage-1 interface calculation finished for this header.
-    pub has_interface: bool,
-    /// Stage-1 interface declarations (associated types and shapes).
+    pub range: TextRange,
+    output: FrozenGenerationOutput,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum FrozenGenerationOutput {
+    Module(FrozenCode),
+    Derive(FrozenDeriveMembers),
+}
+
+/// A derive's interface is available before its members have bodies.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FrozenDeriveMembers {
     pub interface: FrozenCode,
-    /// Whether Stage-2 body fill finished for this header.
-    pub has_body: bool,
-    /// Stage-2 member definitions (methods and constants).
-    pub body: FrozenCode,
+    pub body: Option<FrozenCode>,
 }
 
 impl FrozenGenerationRequest {
-    pub fn with_interface(
-        target_file: Url,
-        request_impl: TextRange,
-        interface: FrozenCode,
-    ) -> Self {
+    pub fn module(target_file: Url, range: TextRange, items: FrozenCode) -> Self {
         Self {
             target_file,
-            request_impl,
-            has_interface: true,
-            interface,
-            has_body: false,
-            body: FrozenCode::Empty {
-                kind: FrozenCodeKind::Item,
-            },
+            range,
+            output: FrozenGenerationOutput::Module(items),
+        }
+    }
+
+    pub fn with_interface(target_file: Url, range: TextRange, interface: FrozenCode) -> Self {
+        Self {
+            target_file,
+            range,
+            output: FrozenGenerationOutput::Derive(FrozenDeriveMembers {
+                interface,
+                body: None,
+            }),
         }
     }
 
     pub fn complete(
         target_file: Url,
-        request_impl: TextRange,
+        range: TextRange,
         interface: FrozenCode,
         body: FrozenCode,
     ) -> Self {
         Self {
             target_file,
-            request_impl,
-            has_interface: true,
-            interface,
-            has_body: true,
-            body,
+            range,
+            output: FrozenGenerationOutput::Derive(FrozenDeriveMembers {
+                interface,
+                body: Some(body),
+            }),
         }
     }
 
-    /// The interface-only projection of this plan, read in `Stage::ClosedInterface`.
-    pub fn interface_only(&self) -> Option<Self> {
-        self.has_interface.then(|| Self {
-            target_file: self.target_file.clone(),
-            request_impl: self.request_impl,
-            has_interface: true,
-            interface: self.interface.clone(),
-            has_body: false,
-            body: FrozenCode::Empty {
-                kind: FrozenCodeKind::Item,
-            },
-        })
+    fn interface_only(&self) -> Self {
+        match &self.output {
+            FrozenGenerationOutput::Module(_) => self.clone(),
+            FrozenGenerationOutput::Derive(members) => Self::with_interface(
+                self.target_file.clone(),
+                self.range,
+                members.interface.clone(),
+            ),
+        }
+    }
+
+    pub fn derive_members(&self) -> Option<&FrozenDeriveMembers> {
+        match &self.output {
+            FrozenGenerationOutput::Derive(members) => Some(members),
+            FrozenGenerationOutput::Module(_) => None,
+        }
+    }
+
+    pub fn module_items(&self) -> Option<&FrozenCode> {
+        match &self.output {
+            FrozenGenerationOutput::Module(items) => Some(items),
+            FrozenGenerationOutput::Derive(_) => None,
+        }
     }
 }
 
@@ -350,18 +364,12 @@ fn collect_by_file(
     let mut files = FxHashMap::<Url, FileGeneration>::default();
     for plan in requests {
         let projected = if interface_only {
-            let Some(p) = plan.interface_only() else {
-                continue;
-            };
-            p
+            plan.interface_only()
         } else {
             plan.clone()
         };
         let output = files.entry(projected.target_file.clone()).or_default();
-        output
-            .members
-            .entry(projected.request_impl)
-            .or_insert(projected);
+        output.members.entry(projected.range).or_insert(projected);
     }
     files
 }
@@ -482,12 +490,24 @@ mod tests {
 
         // ClosedInterface sees interface-only projections with has_body == false.
         let closed_second = plans_for(&db, second, Stage::ClosedInterface).unwrap();
-        assert!(closed_second.members[&range].has_interface);
-        assert!(!closed_second.members[&range].has_body);
+        assert!(closed_second.members[&range].derive_members().is_some());
+        assert!(
+            !closed_second.members[&range]
+                .derive_members()
+                .unwrap()
+                .body
+                .is_some()
+        );
 
         // Prepared sees the full plan.
         let prepared_second = plans_for(&db, second, Stage::Prepared).unwrap();
-        assert!(prepared_second.members[&range].has_body);
+        assert!(
+            prepared_second.members[&range]
+                .derive_members()
+                .unwrap()
+                .body
+                .is_some()
+        );
 
         // Clearing second leaves first intact.
         inputs.clear_files(&mut db, &[second_url]);

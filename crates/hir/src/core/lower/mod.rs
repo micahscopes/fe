@@ -463,6 +463,7 @@ pub(super) struct FileLowerCtxt<'db> {
     /// The derive header whose members are being lowered: the only binders a
     /// frozen type may name.
     pub(super) derive_header: Option<parser::TextRange>,
+    pub(super) module_request: Option<parser::TextRange>,
 }
 
 /// An authored record named by a frozen reference: its reference, bound by
@@ -642,6 +643,7 @@ impl<'db> FileLowerCtxt<'db> {
             next_quote_frame_id: 0,
             quote_frames: Vec::new(),
             derive_header: None,
+            module_request: None,
         }
     }
 
@@ -655,6 +657,7 @@ impl<'db> FileLowerCtxt<'db> {
             next_quote_frame_id: 0,
             quote_frames: Vec::new(),
             derive_header: None,
+            module_request: None,
         }
     }
 
@@ -1150,7 +1153,7 @@ impl<'db> FileLowerCtxt<'db> {
             file,
             primary_range: range,
             message: message.into(),
-            request_range: self.derive_header,
+            request_range: self.derive_header.or(self.module_request),
         });
     }
 }
