@@ -13,6 +13,7 @@ pub mod layout;
 pub mod options;
 pub mod origin;
 pub mod paths;
+pub mod persistent_list;
 pub mod source;
 pub mod stdlib;
 pub mod urlext;
