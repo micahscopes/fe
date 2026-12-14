@@ -1,0 +1,34 @@
+//! Monoids as marker types.
+//!
+//! `Monoid<A>` is an associative operation `op` on `A` with a two-sided
+//! identity `empty`. The monoid is chosen by a type (`lscan<Product, K>`)
+//! rather than by a function value, so a scan takes no function argument and
+//! needs no closure. The laws `lscan` relies on: `op(op(a, b), c) =
+//! op(a, op(b, c))` and `op(empty, a) = a = op(a, empty)`.
+//!
+//! `Sum` and `Product` are the additive and multiplicative monoids of a
+//! `Field`; `Count` is addition on `usize`.
+
+use ingot::field::Field
+
+pub trait Monoid<A> {
+    fn empty() -> A
+    fn op(_ a: own A, _ b: own A) -> A
+}
+
+pub struct Sum {}
+pub struct Product {}
+pub struct Count {}
+
+impl<K: Field> Monoid<K> for Sum {
+    fn empty() -> K { K::zero() }
+    fn op(_ a: own K, _ b: own K) -> K { a + b }
+}
+impl<K: Field> Monoid<K> for Product {
+    fn empty() -> K { K::one() }
+    fn op(_ a: own K, _ b: own K) -> K { a * b }
+}
+impl Monoid<usize> for Count {
+    fn empty() -> usize { 0 }
+    fn op(_ a: own usize, _ b: own usize) -> usize { a + b }
+}

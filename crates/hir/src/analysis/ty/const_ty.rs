@@ -2188,6 +2188,11 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
     err: CtfeError<'db>,
 ) -> InvalidCause<'db> {
     let (owner, root_err, origin) = root_ctfe_error(db, owner, &err);
+    // A cycle through typing carries no body or expression: it is reported
+    // where the type is written.
+    if matches!(root_err, CtfeError::TypingCycle { .. }) {
+        return InvalidCause::TypeLoweringCycle;
+    }
     let Some(body) = owner.body(db) else {
         return InvalidCause::Other;
     };
@@ -2239,6 +2244,9 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
             diagnostic: *diagnostic,
         },
         CtfeError::NotConstEvaluable { .. } => InvalidCause::ConstEvalUnsupported { body, expr },
+        CtfeError::TypingCycle { .. } => {
+            unreachable!("a typing cycle is named before the body is read")
+        }
         CtfeError::CalleeError { .. } => {
             unreachable!("root_ctfe_error must unwrap callee failures")
         }
@@ -2295,7 +2303,8 @@ pub(crate) fn root_ctfe_error<'a, 'db>(
         | CtfeError::UninitializedLocal { origin }
         | CtfeError::StepLimitExceeded { origin }
         | CtfeError::RecursionLimitExceeded { origin }
-        | CtfeError::RecursiveConst { origin } => (owner, err, *origin),
+        | CtfeError::RecursiveConst { origin }
+        | CtfeError::TypingCycle { origin } => (owner, err, *origin),
     }
 }
 

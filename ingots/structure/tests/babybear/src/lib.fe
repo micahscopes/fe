@@ -1,0 +1,11 @@
+//! `fft` over the field of modulus 2^31 - 2^27 + 1 at size 16: equal to direct
+//! evaluation.
+
+use structure::{BabyBear, Pair, RPow, LPow, Bush, check_shape}
+
+#[test]
+fn fft_babybear_rpow4() { assert(check_shape<RPow<Pair, 4>, BabyBear, 16>()) }
+#[test]
+fn fft_babybear_lpow4() { assert(check_shape<LPow<Pair, 4>, BabyBear, 16>()) }
+#[test]
+fn fft_babybear_bush2() { assert(check_shape<Bush<2>, BabyBear, 16>()) }

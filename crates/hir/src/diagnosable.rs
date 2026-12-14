@@ -6,7 +6,7 @@
 //! traversal surface free of diagnostic concerns.
 
 use common::{compilation::Target, ingot::IngotKind};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec1::SmallVec;
 use thin_vec::ThinVec;
 
@@ -21,9 +21,9 @@ use crate::analysis::ty::effects::EffectKeyKind;
 use crate::analysis::ty::generic_defaults::{default_dependencies, type_default_diags};
 use crate::analysis::ty::method_cmp::{ConstraintEntailment, classify_constraint_entailment};
 use crate::analysis::ty::method_table::{MethodProbe, probe_method};
-use crate::analysis::ty::normalize::normalize_ty;
+use crate::analysis::ty::normalize::{impl_assoc_ty_diverges, normalize_ty};
 use crate::analysis::ty::shape::Shape;
-use crate::analysis::ty::trait_lower::lower_impl_trait;
+use crate::analysis::ty::trait_lower::{lower_impl_trait, lower_impl_trait_header};
 use crate::analysis::ty::trait_resolution::{
     TraitSolveCx, constraint::collect_constraints, is_goal_satisfiable,
 };
@@ -138,7 +138,9 @@ fn trait_bound_lowering_diag<'db>(
             .into(),
         ),
         TraitRefLowerError::Cycle => Some(cyclic_trait_ref_diag(span.path().into(), context)),
-        TraitRefLowerError::UnsafeLocalBoundBlanketImpl | TraitRefLowerError::Ignored => None,
+        TraitRefLowerError::UnsafeLocalBoundBlanketImpl
+        | TraitRefLowerError::ComputedTypeInHeader
+        | TraitRefLowerError::Ignored => None,
     }
 }
 
@@ -935,12 +937,22 @@ impl<'db> Impl<'db> {
     pub fn diags_preconditions(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         use ty::diagnostics::ImplDiag;
 
-        let errors = self.check_ty(db);
+        let mut errors = self.check_ty(db);
+        let admissibility = self.inherent_impl_admissibility(db);
+        // A computed application is the type it unfolds to, so methods belong
+        // on that type; see `type_fn::header_names_computed_type`. Errors
+        // written in the type are reported with it.
+        if matches!(
+            admissibility,
+            InherentImplAdmissibility::ComputedTypeInHeader
+        ) {
+            errors.push(TyLowerDiag::ComputedTypeImplHeader(self.span().target_ty().into()).into());
+        }
         if !errors.is_empty() {
             return errors;
         }
         let mut out = Vec::new();
-        match self.inherent_impl_admissibility(db) {
+        match admissibility {
             InherentImplAdmissibility::NotAllowed { ty, is_nominal }
                 if !self.ty_is_ill_formed(db) =>
             {
@@ -970,7 +982,8 @@ impl<'db> Impl<'db> {
             }
             InherentImplAdmissibility::Admissible { .. }
             | InherentImplAdmissibility::NotAllowed { .. }
-            | InherentImplAdmissibility::IllFormed { .. } => {}
+            | InherentImplAdmissibility::IllFormed { .. }
+            | InherentImplAdmissibility::ComputedTypeInHeader => {}
         }
 
         out
@@ -1957,6 +1970,23 @@ impl<'db> ImplTrait<'db> {
             .flat_map(|view| view.diags(db))
             .collect()
     }
+
+    pub fn diags_divergent_assoc_types(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Vec<TyDiagCollection<'db>> {
+        let mut seen = FxHashSet::default();
+        let mut out = Vec::new();
+        for view in self.assoc_types(db) {
+            let Some(name) = view.name(db) else {
+                continue;
+            };
+            if seen.insert(name) && impl_assoc_ty_diverges(db, self, name) {
+                out.push(TyLowerDiag::TypeNormalizationLimit(view.span().ty().into()).into());
+            }
+        }
+        out
+    }
 }
 
 impl<'db> Diagnosable<'db> for ImplAssocTypeView<'db> {
@@ -2454,6 +2484,21 @@ impl<'db> Diagnosable<'db> for GenericParamOwner<'db> {
     }
 }
 
+impl<'db> GenericParamOwner<'db> {
+    /// The checks of `diags` that solve no trait goal: everything but the
+    /// trait bounds and the well-formedness of type defaults.
+    pub(crate) fn structural_diags(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
+        let mut out = Vec::new();
+        out.extend(self.diags_check_duplicate_names(db));
+        out.extend(self.diags_const_param_types(db));
+        out.extend(self.diags_params_defined_in_parent(db));
+        out.extend(self.diags_kind_bounds(db));
+        out.extend(self.diags_non_trailing_defaults(db));
+        out.extend(self.diags_default_forward_refs(db));
+        out
+    }
+}
+
 /// Whether C can pass a `ty`. An invalid type reports elsewhere, and a generic
 /// one is checked when codegen lowers its instance.
 fn has_c_form<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
@@ -2591,7 +2636,12 @@ impl<'db> Diagnosable<'db> for ImplTrait<'db> {
     type Diagnostic = TyDiagCollection<'db>;
 
     fn diags(self, db: &'db dyn HirAnalysisDb) -> Vec<Self::Diagnostic> {
-        let mut out = self.diags_header_trait_ref_args(db);
+        // A refused header is no candidate, so only the header's own errors
+        // join it below; checks of the body need a lowered implementor.
+        let mut out: Vec<_> = ty::type_fn::impl_header_diagnostic(db, self)
+            .into_iter()
+            .collect();
+        out.extend(self.diags_header_trait_ref_args(db));
 
         // Early path/domain/WF checks; bail out on impl-body follow-ups on error,
         // while still checking where-clauses and generic parameters.
@@ -2626,6 +2676,12 @@ impl<'db> Diagnosable<'db> for ImplTrait<'db> {
             out.extend(self.diags_missing_assoc_consts(db));
             out.extend(self.diags_assoc_consts(db));
             out.extend(self.diags_assoc_const_evaluability(db));
+        } else if lower_impl_trait_header(db, self).is_some() {
+            // Even when header validation fails, a registered impl can still
+            // mark projections as divergent and suppress use-site limit errors;
+            // report any divergent associated types here so the error is never
+            // lost.
+            out.extend(self.diags_divergent_assoc_types(db));
         }
         for pred in WhereClauseOwner::ImplTrait(self).clause(db).predicates(db) {
             out.extend(pred.diags(db));
