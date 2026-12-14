@@ -197,27 +197,108 @@ fn pending_imports_respect_ordinary_precedence() {
     }
 }
 
-// The current ordinary resolver treats a same-block glob name as a pattern
-// candidate. Acceptance requires the declaration and its read to use the local.
 #[test]
-fn pending_local_binding_shadows_globs() {
+fn pending_globs_preserve_ordinary_local_precedence() {
     let mut db = new_db();
     let source = SOURCE.replace("const N:", "const n:");
-    let file = add_file(
-        &mut db,
-        &format!(
-            "{PROTOCOL}\n{source}\n{READER}
+    let prefix = format!(
+        "{PROTOCOL}\n{source}\n{READER}
 pub mod made with (Source)
 pub mod result with (Reader)
-mod authored {{ pub const n: u256 = 4 }}
-const fn read_input() -> u256 {{
-    use ingot::authored::*
-    use ingot::made::*
-    let n = 5
-    n
-}}
-const fn consumer() -> u256 {{ result::X }}"
+mod authored {{ pub const n: u256 = 4 }}"
+    );
+    let authored_prefix =
+        "pub mod made { pub const n: u256 = 6 }\nmod authored { pub const n: u256 = 4 }";
+
+    for (imports, ordinary_code, ordinary_count) in [
+        (
+            "use ingot::authored::*\n    use ingot::made::*",
+            "2-0004",
+            2,
         ),
+        ("use ingot::made::*", "8-0101", 1),
+    ] {
+        let reader = format!(
+            "const fn read_input() -> u256 {{\n    {imports}\n    let n: u256 = 5\n    n\n}}"
+        );
+        let handwritten = format!("{authored_prefix}\n{reader}");
+        let control = add_file(&mut db, &handwritten);
+        assert!(!prepare_file(&mut db, control).unwrap());
+        let hir = db.run_on_ingot(db.top_mod(control).ingot(&db));
+        let report = hir.format_diags(&db);
+        assert_eq!(report.matches("error[").count(), ordinary_count, "{report}");
+        assert_eq!(
+            report.matches(&format!("error[{ordinary_code}]")).count(),
+            ordinary_count,
+            "{report}"
+        );
+        let pattern_line = handwritten
+            .lines()
+            .position(|line| line.trim() == "let n: u256 = 5")
+            .unwrap()
+            + 1;
+        assert!(
+            report.contains(&format!("pending-module-reads.fe:{pattern_line}:9")),
+            "{report}"
+        );
+        if ordinary_count == 2 {
+            assert!(
+                report.contains(&format!("pending-module-reads.fe:{}:5", pattern_line + 1)),
+                "{report}"
+            );
+        }
+
+        let generated = format!("{prefix}\n{reader}\nconst fn consumer() -> u256 {{ result::X }}");
+        let file = add_file(&mut db, &generated);
+        let failure = prepare_file(&mut db, file).unwrap_err();
+        assert_pending(&db, &failure, &["n", "n"]);
+        let reports = diagnostics(&db, &failure);
+        let mut reads: Vec<_> = reports
+            .iter()
+            .map(|report| {
+                assert!(report.sub_diagnostics.iter().any(|label| {
+                    label.style == LabelStyle::Secondary
+                        && label.span.as_ref().is_some_and(|span| {
+                            let text = span.file.text(&db);
+                            &text[usize::from(span.range.start())..usize::from(span.range.end())]
+                                == "use ingot::made::*"
+                        })
+                }));
+                usize::from(report.first_span().unwrap().range.start())
+            })
+            .collect();
+        reads.sort_unstable();
+        assert_eq!(
+            reads,
+            [
+                generated.find("let n: u256 = 5").unwrap() + "let ".len(),
+                generated.find("\n    n\n}").unwrap() + "\n    ".len(),
+            ]
+        );
+    }
+
+    let reader = r#"
+const fn read_input() -> u256 {
+    let _ = {
+        use ingot::authored::*
+        use ingot::made::*
+    }
+    let n: u256 = 5
+    n
+}
+"#;
+    let control = add_file(
+        &mut db,
+        &format!("{authored_prefix}\n{reader}\nconst fn consumer() -> u256 {{ read_input() }}"),
+    );
+    assert!(!prepare_file(&mut db, control).unwrap());
+    let hir = db.run_on_ingot(db.top_mod(control).ingot(&db));
+    assert!(!hir.has_errors(&db), "{}", hir.format_diags(&db));
+    assert_const(&db, control, "5");
+
+    let file = add_file(
+        &mut db,
+        &format!("{prefix}\n{reader}\nconst fn consumer() -> u256 {{ result::X }}"),
     );
     assert!(
         prepare_file(&mut db, file).unwrap_or_else(|failure| panic!("{}", failure.located(&db)))
