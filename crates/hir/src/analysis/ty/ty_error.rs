@@ -1959,11 +1959,9 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         // The requirement checks report an unmet condition.
         InvalidCause::ComputedTypeRequirement { .. } => return None,
 
-        InvalidCause::ComputedTypeEvidence { author } => TyLowerDiag::ComputedTypeEvidence {
-            span,
-            author: *author,
+        InvalidCause::ComputedTypeEvidence { author } => {
+            TyLowerDiag::ComputedTypeEvidence { span, author }.into()
         }
-        .into(),
 
         InvalidCause::Family(fault) => {
             // The written family check owns this refusal and checks whether

@@ -382,13 +382,18 @@ pub(crate) fn instance_impl_reliance<'db>(
     let solve_cx = TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db));
     let typed_body = key.typed_body(db);
     let goals = typed_body.signature();
-    let mut pending: Vec<EvidenceId<'db>> =
-        instance_evidence(db, goals, key.evidence(db), solve_cx)
-            .entries(db)
-            .iter()
-            .flatten()
-            .copied()
-            .collect();
+    let mut pending: Vec<EvidenceId<'db>> = instance_evidence(
+        db,
+        goals,
+        key.evidence(db),
+        typed_body.named_assumptions(db),
+        solve_cx,
+    )
+    .entries(db)
+    .iter()
+    .flatten()
+    .copied()
+    .collect();
     if let Some(env) = instantiated_effect_env(db, instance) {
         pending.extend(
             env.forwarded_witnesses(db)

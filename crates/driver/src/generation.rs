@@ -589,6 +589,10 @@ fn evaluation_error<'db>(
         CtfeError::RecursiveConst { origin } => {
             (*origin, "recursive const evaluation detected".to_string())
         }
+        CtfeError::TypingCycle { origin } => (
+            *origin,
+            "provider evaluation needs a body whose typing depends on this evaluation".to_string(),
+        ),
         CtfeError::StepLimitExceeded { origin } => {
             (*origin, "existing CTFE step limit exceeded".into())
         }

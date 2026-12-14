@@ -18,10 +18,7 @@ use crate::analysis::ty::{
     const_ty::ConstBodyLowering,
     subst::substitute_complete,
     ty_error::check_written_ty,
-    ty_lower::{
-        CompleteSubst, SubstError, lower_hir_ty_in_mode, lower_hir_ty_with_resolutions,
-        lower_type_alias,
-    },
+    ty_lower::{CompleteSubst, SubstError, lower_hir_ty_with_resolutions, lower_type_alias},
 };
 use crate::hir_def::{GenericArg, GenericArgListId, ItemKind, UnOp, scope_graph::ScopeId};
 use crate::semantic::{constraints_for, param_env};
@@ -740,6 +737,7 @@ pub(crate) fn retained_bound_requirements<'db>(
                     unmet.predicate,
                     unmet.failure,
                     Some(unmet.ty),
+                    None,
                 )],
             ));
         }
@@ -1027,6 +1025,7 @@ fn admit_type_application<'db>(
                 span,
                 unmet.predicate,
                 unmet.failure,
+                None,
                 None,
             )],
         });
