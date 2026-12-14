@@ -1128,9 +1128,9 @@ const fn result() -> u256 {
             .collect::<Vec<_>>()
     };
     let service = find_trait("Service");
-    assert_eq!(method_names(service), ["zero", "first", "last"]);
-    assert!(method_names(find_trait("NoMembers")).is_empty());
-    assert_eq!(method_names(find_trait("OnlyMember")), ["only"]);
+    assert_eq!(method_names(*service), ["zero", "first", "last"]);
+    assert!(method_names(*find_trait("NoMembers")).is_empty());
+    assert_eq!(method_names(*find_trait("OnlyMember")), ["only"]);
 
     let methods: Vec<_> = service.methods(&db).collect();
     assert!(methods.iter().all(|method| method.body(&db).is_none()));
@@ -1158,7 +1158,7 @@ const fn result() -> u256 {
         ("Pair", &["x", "flag"][..]),
         ("Record", &["x", "y", "z"][..]),
     ] {
-        let fields: Vec<_> = hir::hir_def::FieldParent::Struct(find_record(name))
+        let fields: Vec<_> = hir::hir_def::FieldParent::Struct(*find_record(name))
             .fields(&db)
             .map(|field| field.name(&db).unwrap().data(&db).as_str())
             .collect();
