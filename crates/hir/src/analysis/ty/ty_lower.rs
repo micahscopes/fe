@@ -120,6 +120,10 @@ fn lower_hir_ty_impl<'db>(
         }
         HirTyKind::Never => TyId::never(db),
         HirTyKind::AuthoredField(field) => lower_authored_field(db, *field, scope, lowering_cx),
+        HirTyKind::QuotePlaceholder(name, role) => {
+            TyParam::quote_placeholder(*name, crate::core::meta::placeholder_kind(*role), scope)
+                .ty(db)
+        }
     };
     // A `#[view]` type exists only behind accesses, never inside a value.
     match lowered.view_part(db) {

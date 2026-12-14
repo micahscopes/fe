@@ -2800,6 +2800,20 @@ impl<'db> TyParam<'db> {
         }
     }
 
+    /// A stand-in for what a quotation does not know where it is written. It
+    /// has the kind its constraint gives it and the name its source text gives
+    /// it, so a kind error names the splice and not a type nobody wrote.
+    pub fn quote_placeholder(name: IdentId<'db>, kind: Kind<'db>, scope: ScopeId<'db>) -> Self {
+        Self {
+            name,
+            idx: 0,
+            declared_index: None,
+            kind,
+            variant: Variant::QuotePlaceholder,
+            owner: scope,
+        }
+    }
+
     pub fn implicit_param(
         name: IdentId<'db>,
         idx: usize,
@@ -2829,7 +2843,10 @@ impl<'db> TyParam<'db> {
                 // TyParam.idx includes implicit params, subtract offset to get original idx
                 self.idx - offset
             }
-            Variant::EffectProvider | Variant::RowEffectProvider(_) | Variant::Implicit => self.idx,
+            Variant::EffectProvider
+            | Variant::RowEffectProvider(_)
+            | Variant::Implicit
+            | Variant::QuotePlaceholder => self.idx,
         }
     }
 
@@ -2839,9 +2856,10 @@ impl<'db> TyParam<'db> {
             Variant::Normal => {
                 ScopeId::GenericParam(self.owner.item(), self.original_idx(db) as u16)
             }
-            Variant::EffectProvider | Variant::RowEffectProvider(_) | Variant::Implicit => {
-                self.owner
-            }
+            Variant::EffectProvider
+            | Variant::RowEffectProvider(_)
+            | Variant::Implicit
+            | Variant::QuotePlaceholder => self.owner,
         }
     }
 }
@@ -2860,6 +2878,9 @@ enum Variant {
     RowEffectProvider(Option<ExprId>),
     /// Synthetic generic parameter that does not map to a source-level generic parameter.
     Implicit,
+    /// A stand-in, printed by its own name, for a splice or the destination's
+    /// `Self` in a type that a quotation writes (`TyParam::quote_placeholder`).
+    QuotePlaceholder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, derive_more::From, SalsaValue)]

@@ -1613,6 +1613,7 @@ fn find_written_path<'db, R>(
         TypeKind::Never | TypeKind::Primitive(_, _) | TypeKind::TraitFamily(_) => None,
         // A spliced field type is written in its record, not here.
         TypeKind::AuthoredField(_) => None,
+        TypeKind::QuotePlaceholder(..) => None,
     }
 }
 
