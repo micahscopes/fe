@@ -1655,6 +1655,7 @@ fn provider_error(
             request,
             candidates,
             conflicts,
+            reason,
         } => {
             if let Some(error) =
                 GenerationError::combine(conflicts.into_iter().map(|(owner, diagnostic)| {
@@ -1681,7 +1682,15 @@ fn provider_error(
                 Severity::Error,
                 "ambiguous derive provider selection".into(),
                 labels,
-                Vec::new(),
+                reason
+                    .map(|reason| {
+                        format!(
+                            "the requested trait family is refused: {}",
+                            reason.to_complete(db).message
+                        )
+                    })
+                    .into_iter()
+                    .collect(),
                 GlobalErrorCode::new(DiagnosticPass::Derive, 1),
             );
             recovered_diagnostic(db, &fallback.file, diagnostic)

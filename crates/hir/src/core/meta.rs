@@ -2207,6 +2207,9 @@ pub enum NativeDeriveProviderError<'db> {
             crate::analysis::ty::ty_check::AuthoredOperation,
             crate::analysis::ty::diagnostics::TyDiagCollection<'db>,
         )>,
+        /// The refusal of a family that cannot form, when that is why more
+        /// than one provider matches.
+        reason: Option<Box<crate::analysis::ty::diagnostics::TyDiagCollection<'db>>>,
     },
     WrittenPath {
         request: crate::hir_def::ImplTrait<'db>,
@@ -2495,10 +2498,7 @@ fn select_refused_provider<'db>(
     path: crate::hir_def::PathId<'db>,
     trait_: crate::hir_def::Trait<'db>,
     parameter: usize,
-) -> Option<(
-    crate::analysis::ty::ty_check::AuthoredOperation,
-    crate::analysis::ty::diagnostics::TyDiagCollection<'db>,
-)> {
+) -> RefusedProviderSelection<'db> {
     use crate::analysis::{
         name_resolution::resolve_valid_trait_path,
         ty::{
@@ -2516,10 +2516,12 @@ fn select_refused_provider<'db>(
 
     let scope = request.scope();
     let assumptions = crate::core::semantic::param_env(db, request.into());
-    let key = Box::new(refused_family_key(db, path, scope, assumptions, trait_)?);
+    let Some(key) = refused_family_key(db, path, scope, assumptions, trait_).map(Box::new) else {
+        return RefusedProviderSelection::NoCandidate;
+    };
     let goal_arguments = key.argument_types(provider);
     if goal_arguments.iter().any(|ty| ty.has_var(db)) {
-        return None;
+        return RefusedProviderSelection::NoCandidate;
     }
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
     let (primary, secondary) = TraitSolveCx::search_ingots_for_trait_inputs(
@@ -2533,7 +2535,7 @@ fn select_refused_provider<'db>(
     // headers whose family cannot form. An exact match is evidence only for
     // the location of a refused operation.
     let mut seen = rustc_hash::FxHashSet::default();
-    let mut candidates = std::iter::once(primary)
+    let candidates = std::iter::once(primary)
         .chain(secondary)
         .flat_map(|ingot| {
             ingot_trait_env(db, ingot)
@@ -2595,12 +2597,20 @@ fn select_refused_provider<'db>(
             }
             Some((implementation, reference, outer, assumptions))
         });
-    let (implementation, reference, outer, assumptions) = candidates.next()?;
-    if candidates.next().is_some() {
-        return None;
+    let mut matched: Vec<_> = candidates.collect();
+    if matched.len() > 1 {
+        return RefusedProviderSelection::Ambiguous(
+            matched
+                .into_iter()
+                .map(|(implementation, ..)| implementation)
+                .collect(),
+        );
     }
+    let Some((implementation, reference, outer, assumptions)) = matched.pop() else {
+        return RefusedProviderSelection::NoCandidate;
+    };
     let occurrence = provider_family_argument_span(db, implementation, outer);
-    let diagnostic = trait_ref_arg_diags(
+    let formation = trait_ref_arg_diags(
         db,
         reference,
         implementation.span().trait_ref(),
@@ -2615,11 +2625,29 @@ fn select_refused_provider<'db>(
                 span, trait_: origin, param_idx, ..
             }) if *origin == trait_ && *param_idx == parameter && *span == occurrence
         )
-    })?;
-    Some((
-        AuthoredOperation::family_formation(db, implementation, trait_, parameter)?,
-        diagnostic,
-    ))
+    })
+    .zip(AuthoredOperation::family_formation(
+        db,
+        implementation,
+        trait_,
+        parameter,
+    ));
+    match formation {
+        Some((diagnostic, operation)) => RefusedProviderSelection::Unique(operation, diagnostic),
+        None => RefusedProviderSelection::NoCandidate,
+    }
+}
+
+/// The outcome of matching a refused family request against the provider
+/// headers whose family cannot form. A match produces no proof.
+enum RefusedProviderSelection<'db> {
+    NoCandidate,
+    Unique(
+        crate::analysis::ty::ty_check::AuthoredOperation,
+        crate::analysis::ty::diagnostics::TyDiagCollection<'db>,
+    ),
+    /// Every candidate that matched, in index order.
+    Ambiguous(Vec<crate::hir_def::ImplTrait<'db>>),
 }
 
 pub(crate) fn provider_family_argument_span<'db>(
@@ -2697,6 +2725,50 @@ pub fn native_derive_target<'db>(
         .map_err(|cause| cause.message().into())
 }
 
+/// The one ambiguity result of provider selection, for valid and refused
+/// applications alike. An ordinary coherence conflict between exactly two of
+/// the matched candidates owns that pair; otherwise the request reports one
+/// ambiguity naming every matched candidate. `reason` is the refusal of a
+/// family that cannot form, recorded as the cause of the ambiguity.
+fn ambiguous_provider_error<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: crate::hir_def::ImplTrait<'db>,
+    candidates: Vec<crate::hir_def::ImplTrait<'db>>,
+    reason: Option<Box<crate::analysis::ty::diagnostics::TyDiagCollection<'db>>>,
+) -> NativeDeriveProviderError<'db> {
+    use crate::analysis::ty::{
+        diagnostics::{TraitLowerDiag, TyDiagCollection},
+        ty_check::AuthoredOperation,
+    };
+
+    let mut conflicts = Vec::new();
+    for implementation in &candidates {
+        for diagnostic in implementation.diags_implementor_validity(db).1 {
+            let TyDiagCollection::TraitLower(TraitLowerDiag::ConflictTraitImpl {
+                primary,
+                conflict_with,
+            }) = &diagnostic
+            else {
+                continue;
+            };
+            if candidates.contains(primary)
+                && candidates.contains(conflict_with)
+                && let Some(operation) =
+                    AuthoredOperation::impl_conflict(db, *primary, *conflict_with)
+                && !conflicts.iter().any(|(existing, _)| *existing == operation)
+            {
+                conflicts.push((operation, diagnostic));
+            }
+        }
+    }
+    NativeDeriveProviderError::Ambiguous {
+        request,
+        candidates,
+        conflicts,
+        reason,
+    }
+}
+
 /// Resolve a provider through the ordinary trait solver against the written
 /// trait family key after the request's subject has been admitted.
 #[cold]
@@ -2712,13 +2784,11 @@ pub fn native_derive_provider<'db>(
 ) -> Result<NativeDeriveProvider<'db>, NativeDeriveProviderError<'db>> {
     use crate::analysis::ty::{
         corelib::resolve_core_trait,
-        diagnostics::{TraitLowerDiag, TyDiagCollection},
         evidence::{Evidence, ambiguous_provider_impls},
         trait_def::{MethodArgMapError, TraitInstId},
         trait_resolution::TraitSolveCx,
         ty_check::{
-            AuthoredOperation, GroundTypeAdmissionKind, admit_ground_type_application,
-            admit_header_type_application,
+            GroundTypeAdmissionKind, admit_ground_type_application, admit_header_type_application,
         },
     };
 
@@ -2780,18 +2850,34 @@ pub fn native_derive_provider<'db>(
             if let Some(cause) = failed_derive_family_declaration(db, request, Vec::new()) {
                 return Err(cause);
             }
-            if let Some((operation, diagnostic)) =
-                select_refused_provider(db, request, derive, provider_ty, path, trait_, param_idx)
-            {
-                return Err(NativeDeriveProviderError::FamilyFormation {
-                    operation: Some(operation),
-                    diagnostic: Box::new(diagnostic),
-                });
-            }
-            return Err(NativeDeriveProviderError::FamilyFormation {
-                operation: None,
-                diagnostic: Box::new(fault.diag(|_| request.span().trait_ref().into())),
-            });
+            let refusal = Box::new(fault.diag(|_| request.span().trait_ref().into()));
+            return Err(
+                match select_refused_provider(
+                    db,
+                    request,
+                    derive,
+                    provider_ty,
+                    path,
+                    trait_,
+                    param_idx,
+                ) {
+                    RefusedProviderSelection::Unique(operation, diagnostic) => {
+                        NativeDeriveProviderError::FamilyFormation {
+                            operation: Some(operation),
+                            diagnostic: Box::new(diagnostic),
+                        }
+                    }
+                    RefusedProviderSelection::Ambiguous(candidates) => {
+                        ambiguous_provider_error(db, request, candidates, Some(refusal))
+                    }
+                    RefusedProviderSelection::NoCandidate => {
+                        NativeDeriveProviderError::FamilyFormation {
+                            operation: None,
+                            diagnostic: refusal,
+                        }
+                    }
+                },
+            );
         }
         if let Some(cause) = failed_derive_family_declaration(db, request, Vec::new()) {
             return Err(cause);
@@ -2803,31 +2889,7 @@ pub fn native_derive_provider<'db>(
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
     let candidates = ambiguous_provider_impls(db, solve_cx, inst);
     if candidates.len() > 1 {
-        let mut conflicts = Vec::new();
-        for implementation in &candidates {
-            for diagnostic in implementation.diags_implementor_validity(db).1 {
-                let TyDiagCollection::TraitLower(TraitLowerDiag::ConflictTraitImpl {
-                    primary,
-                    conflict_with,
-                }) = &diagnostic
-                else {
-                    continue;
-                };
-                if candidates.contains(primary)
-                    && candidates.contains(conflict_with)
-                    && let Some(operation) =
-                        AuthoredOperation::impl_conflict(db, *primary, *conflict_with)
-                    && !conflicts.iter().any(|(existing, _)| *existing == operation)
-                {
-                    conflicts.push((operation, diagnostic));
-                }
-            }
-        }
-        return Err(NativeDeriveProviderError::Ambiguous {
-            request,
-            candidates,
-            conflicts,
-        });
+        return Err(ambiguous_provider_error(db, request, candidates, None));
     }
     let interface_method = derive
         .method_defs(db)
