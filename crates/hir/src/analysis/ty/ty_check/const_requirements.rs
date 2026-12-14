@@ -22,6 +22,7 @@ use crate::analysis::ty::{
 };
 use crate::hir_def::{GenericArg, GenericArgListId, ItemKind, UnOp, scope_graph::ScopeId};
 use crate::semantic::{constraints_for, param_env};
+use crate::span::LazySpan;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PredicateKey<'db> {
@@ -756,6 +757,14 @@ pub fn admit_adt_declaration<'db>(
     db: &'db dyn HirAnalysisDb,
     adt_ref: crate::analysis::ty::adt_def::AdtRef<'db>,
 ) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
+    check_adt_declaration(db, adt_ref, false)
+}
+
+fn check_adt_declaration<'db>(
+    db: &'db dyn HirAnalysisDb,
+    adt_ref: crate::analysis::ty::adt_def::AdtRef<'db>,
+    defer_pending_fields: bool,
+) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
     use crate::semantic::diagnostics::Diagnosable;
     let declaration = match adt_ref {
         crate::analysis::ty::adt_def::AdtRef::Struct(record) => WhereClauseOwner::Struct(record),
@@ -777,6 +786,33 @@ pub fn admit_adt_declaration<'db>(
         &mut used,
     ));
     diagnostics.extend(written_type_check(db, declaration.into()).iter().cloned());
+    if defer_pending_fields {
+        diagnostics.retain(|diagnostic| {
+            let read = match diagnostic {
+                FuncBodyDiag::NameRes(PathResDiag::PendingModule(read, _))
+                | FuncBodyDiag::Ty(TyDiagCollection::PathRes(PathResDiag::PendingModule(
+                    read,
+                    _,
+                ))) => read,
+                _ => return true,
+            };
+            let Some(read) = read.resolve(db) else {
+                return true;
+            };
+            // The nominal subject can be admitted before these fields are
+            // available. Structural reflection demands them explicitly, and
+            // closed-interface validation still checks the whole declaration.
+            !adt.fields(db).iter().enumerate().any(|(variant, fields)| {
+                (0..fields.num_types()).any(|field| {
+                    adt.variant_ty_span(db, variant, field)
+                        .resolve(db)
+                        .is_some_and(|span| {
+                            span.file == read.file && span.range.contains_range(read.range)
+                        })
+                })
+            })
+        });
+    }
     if !diagnostics.is_empty() {
         return Err(GroundTypeAdmissionError {
             kind: GroundTypeAdmissionKind::Declaration,
@@ -799,7 +835,7 @@ pub fn admit_ground_type_application<'db>(
     origin: ItemKind<'db>,
     span: DynLazySpan<'db>,
 ) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
-    admit_type_application(db, ty, origin, span, None)
+    admit_type_application(db, ty, origin, span, None, false)
 }
 
 /// Admit the target of an explicit derive header that declares binders, before
@@ -811,7 +847,17 @@ pub fn admit_header_type_application<'db>(
     header: ItemKind<'db>,
     span: DynLazySpan<'db>,
 ) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
-    admit_type_application(db, ty, header, span, Some(header))
+    admit_type_application(db, ty, header, span, Some(header), false)
+}
+
+pub(crate) fn admit_derive_subject<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    origin: ItemKind<'db>,
+    span: DynLazySpan<'db>,
+    header: Option<ItemKind<'db>>,
+) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
+    admit_type_application(db, ty, origin, span, header, true)
 }
 
 fn admit_type_application<'db>(
@@ -820,6 +866,7 @@ fn admit_type_application<'db>(
     origin: ItemKind<'db>,
     span: DynLazySpan<'db>,
     header: Option<ItemKind<'db>>,
+    defer_pending_fields: bool,
 ) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
     use crate::analysis::ty::trait_resolution::{
         GoalSatisfiability, TraitSolveCx, check_ty_wf, constraint::ty_constraints,
@@ -851,7 +898,10 @@ fn admit_type_application<'db>(
             && declarations.insert(declaration)
         {
             let adt = application.adt_def(db).expect("nominal application");
-            used.union(db, admit_adt_declaration(db, adt.adt_ref(db))?);
+            used.union(
+                db,
+                check_adt_declaration(db, adt.adt_ref(db), defer_pending_fields)?,
+            );
         }
         for &bound in ty_constraints(db, application).list(db) {
             let goal = bound.normalize(db, origin.scope(), context.assumptions());

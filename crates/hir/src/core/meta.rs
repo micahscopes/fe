@@ -12,7 +12,7 @@ use salsa::SalsaValue;
 use crate::{
     analysis::{
         HirAnalysisDb,
-        name_resolution::is_scope_visible_from,
+        name_resolution::{PendingModule, is_scope_visible_from},
         semantic::{SemConstId, SemConstScalar, SemConstValue},
         ty::{
             adt_def::{AdtRef, instantiate_adt_field_shape},
@@ -24,10 +24,10 @@ use crate::{
         },
     },
     hir_def::{
-        Enum, EnumVariant, FieldParent, GenericParamOwner, IdentId, Struct, VariantKind,
-        scope_graph::ScopeId,
+        Enum, EnumVariant, FieldParent, GenericParamOwner, IdentId, ItemKind, Struct, VariantKind,
+        scope_graph::{ModuleItemOrigin, ScopeId},
     },
-    span::HirOrigin,
+    span::{DynLazySpan, HirOrigin},
 };
 
 const META_CARRIER_PATHS: &[&str] = &[
@@ -245,7 +245,7 @@ impl<'db> IdentHandle<'db> {
         common::generation::FrozenIdent {
             spelling: self.text(db).to_owned(),
             operation: self.operation(db).and_then(|(file, range)| {
-                Some(common::generation::FrozenDeclRef {
+                Some(common::generation::FrozenDeclRef::Authored {
                     file: file.url(db)?,
                     range,
                 })
@@ -332,7 +332,7 @@ pub fn issued_metadata_leaves<'db>(db: &'db dyn HirAnalysisDb, value: SemConstId
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReflectionError<'db> {
     NotConcrete,
     InvalidType,
@@ -347,6 +347,10 @@ pub enum ReflectionError<'db> {
     FieldOutOfBounds,
     VariantOutOfBounds,
     PendingProvider(crate::hir_def::ImplTrait<'db>),
+    PendingModule {
+        cause: PendingModule<'db>,
+        read: Option<DynLazySpan<'db>>,
+    },
 }
 
 impl ReflectionError<'_> {
@@ -364,6 +368,7 @@ impl ReflectionError<'_> {
             Self::InvisibleVariant => "reflected enum has a variant not visible from the request",
             Self::FieldOutOfBounds => "field index out of bounds",
             Self::VariantOutOfBounds => "variant index out of bounds",
+            Self::PendingModule { .. } => "generation depends on pending module",
             Self::PendingProvider(_) => {
                 "cannot structurally inspect a type whose definition depends on an unfinished derive interface; defer this read to the generated body or author the associated type explicitly"
             }
@@ -380,10 +385,45 @@ pub enum StructuralShape<'db> {
     Other,
 }
 
+fn structural_declaration_is_available<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    requester: ScopeId<'db>,
+    is_authored: bool,
+) -> bool {
+    if ModuleItemOrigin::for_item(db, item).is_some() {
+        crate::lower::completed_decl_ref(db, item, requester).is_some()
+    } else {
+        is_authored
+    }
+}
+
+fn check_reflected_field_type<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    read: impl FnOnce() -> DynLazySpan<'db>,
+) -> Result<(), ReflectionError<'db>> {
+    use crate::analysis::ty::{ty_def::InvalidCause, ty_error::first_invalid_ty_cause};
+    if !ty.has_invalid(db) {
+        return Ok(());
+    }
+    let error = match first_invalid_ty_cause(db, ty) {
+        Some(InvalidCause::PendingModule { cause, .. }) => ReflectionError::PendingModule {
+            cause,
+            read: Some(read()),
+        },
+        Some(InvalidCause::ConstEvalPendingProvider { request, .. }) => {
+            ReflectionError::PendingProvider(request)
+        }
+        _ => ReflectionError::InvalidField,
+    };
+    Err(error)
+}
+
 /// Single authoritative structural check for all reflection operations.
 ///
 /// Checks that `handle.ty()` is a concrete, valid, non-parameter `*`-kinded
-/// type, and for authored structs/enums verifies that the type, every variant,
+/// type, and for available structs/enums verifies that the type, every variant,
 /// and every field is visible from `handle.requesting_scope()` and has a valid
 /// instantiated field type.
 pub fn authorize_structural_reflection<'db>(
@@ -401,13 +441,20 @@ pub fn authorize_structural_reflection<'db>(
     match ty.data(db) {
         TyData::TyParam(_) => return Err(ReflectionError::TypeParameter),
         TyData::AssocTy(_) | TyData::QualifiedTy(_) => {
-            if let Some(pending) = crate::analysis::ty::normalize::pending_provider_origin(
+            if let Some(pending) = crate::analysis::ty::normalize::pending_trait_read(
                 db,
                 requesting_scope,
                 crate::analysis::ty::trait_resolution::PredicateListId::empty_list(db),
                 ty,
             ) {
-                return Err(ReflectionError::PendingProvider(pending));
+                use crate::analysis::ty::trait_resolution::PendingTraitRead;
+                return Err(match pending {
+                    PendingTraitRead::Derive(request) => ReflectionError::PendingProvider(request),
+                    PendingTraitRead::Module(read) => ReflectionError::PendingModule {
+                        cause: read.cause(db).clone(),
+                        read: None,
+                    },
+                });
             }
             return Err(ReflectionError::NotConcrete);
         }
@@ -420,7 +467,12 @@ pub fn authorize_structural_reflection<'db>(
     match base.data(db) {
         TyData::TyBase(TyBase::Adt(adt)) => match adt.adt_ref(db) {
             AdtRef::Struct(s) => {
-                if !s.origin(db).is_authored() {
+                if !structural_declaration_is_available(
+                    db,
+                    s.into(),
+                    requesting_scope,
+                    s.origin(db).is_authored(),
+                ) {
                     return Err(ReflectionError::NotAuthored);
                 }
                 if !is_scope_visible_from(db, s.scope(), requesting_scope) {
@@ -437,14 +489,21 @@ pub fn authorize_structural_reflection<'db>(
                     }
                 }
                 for i in 0..count {
-                    if instantiate_adt_field_shape(db, *adt, 0, i, args).has_invalid(db) {
-                        return Err(ReflectionError::InvalidField);
-                    }
+                    check_reflected_field_type(
+                        db,
+                        instantiate_adt_field_shape(db, *adt, 0, i, args),
+                        || adt.variant_ty_span(db, 0, i),
+                    )?;
                 }
                 Ok(StructuralShape::Struct(s))
             }
             AdtRef::Enum(e) => {
-                if !matches!(e.origin(db), HirOrigin::Raw(_)) {
+                if !structural_declaration_is_available(
+                    db,
+                    e.into(),
+                    requesting_scope,
+                    matches!(e.origin(db), HirOrigin::Raw(_)),
+                ) {
                     return Err(ReflectionError::NotAuthored);
                 }
                 if !is_scope_visible_from(db, e.scope(), requesting_scope) {
@@ -476,10 +535,11 @@ pub fn authorize_structural_reflection<'db>(
                 }
                 for (v_idx, fields) in adt.fields(db).iter().enumerate() {
                     for f_idx in 0..fields.num_types() {
-                        if instantiate_adt_field_shape(db, *adt, v_idx, f_idx, args).has_invalid(db)
-                        {
-                            return Err(ReflectionError::InvalidField);
-                        }
+                        check_reflected_field_type(
+                            db,
+                            instantiate_adt_field_shape(db, *adt, v_idx, f_idx, args),
+                            || adt.variant_ty_span(db, v_idx, f_idx),
+                        )?;
                     }
                 }
                 Ok(StructuralShape::Enum(e))
@@ -837,6 +897,7 @@ fn adt_is_identity_over_own_params<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db
 fn freeze_decl_ref<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: DeclaredOwner<'db>,
+    requester: ScopeId<'db>,
 ) -> Result<
     (
         common::generation::FrozenDeclKind,
@@ -845,6 +906,15 @@ fn freeze_decl_ref<'db>(
     &'static str,
 > {
     use common::generation::{FrozenDeclKind, FrozenDeclRef};
+    let (kind, item) = match owner {
+        DeclaredOwner::Struct(s) => (FrozenDeclKind::Struct, s.into()),
+        DeclaredOwner::Enum(e) => (FrozenDeclKind::Enum, e.into()),
+    };
+    if ModuleItemOrigin::for_item(db, item).is_some() {
+        return crate::lower::completed_decl_ref(db, item, requester)
+            .map(|decl| (kind, decl))
+            .ok_or("reflected declaration is not in a completed dependency");
+    }
     match owner {
         DeclaredOwner::Struct(s) => {
             let top_mod = s.top_mod(db);
@@ -857,7 +927,10 @@ fn freeze_decl_ref<'db>(
                 .file(db)
                 .url(db)
                 .ok_or("struct declaration has no source URL")?;
-            Ok((FrozenDeclKind::Struct, FrozenDeclRef { file, range }))
+            Ok((
+                FrozenDeclKind::Struct,
+                FrozenDeclRef::Authored { file, range },
+            ))
         }
         DeclaredOwner::Enum(e) => {
             let top_mod = e.top_mod(db);
@@ -870,7 +943,10 @@ fn freeze_decl_ref<'db>(
                 .file(db)
                 .url(db)
                 .ok_or("enum declaration has no source URL")?;
-            Ok((FrozenDeclKind::Enum, FrozenDeclRef { file, range }))
+            Ok((
+                FrozenDeclKind::Enum,
+                FrozenDeclRef::Authored { file, range },
+            ))
         }
     }
 }
@@ -878,7 +954,12 @@ fn freeze_decl_ref<'db>(
 fn freeze_trait_decl_ref<'db>(
     db: &'db dyn HirAnalysisDb,
     trait_: crate::hir_def::Trait<'db>,
+    requester: ScopeId<'db>,
 ) -> Result<common::generation::FrozenDeclRef, &'static str> {
+    if ModuleItemOrigin::for_item(db, trait_.into()).is_some() {
+        return crate::lower::completed_decl_ref(db, trait_.into(), requester)
+            .ok_or("reflected trait is not in a completed dependency");
+    }
     let top_mod = trait_.top_mod(db);
     let root = crate::lower::top_mod_ast(db, top_mod);
     let HirOrigin::Raw(ptr) = trait_.origin(db) else {
@@ -889,7 +970,7 @@ fn freeze_trait_decl_ref<'db>(
         .file(db)
         .url(db)
         .ok_or("trait declaration has no source URL")?;
-    Ok(common::generation::FrozenDeclRef { file, range })
+    Ok(common::generation::FrozenDeclRef::Authored { file, range })
 }
 
 fn header_param_index<'db>(
@@ -948,6 +1029,7 @@ fn freeze_generic_arg<'db>(
     db: &'db dyn HirAnalysisDb,
     arg: TyId<'db>,
     header: Option<ScopeId<'db>>,
+    requester: ScopeId<'db>,
 ) -> Result<common::generation::FrozenGenericArg, &'static str> {
     use common::generation::{FrozenConst, FrozenGenericArg};
     if let TyData::ConstTy(const_ty) = arg.data(db) {
@@ -974,7 +1056,9 @@ fn freeze_generic_arg<'db>(
         };
         return Ok(FrozenGenericArg::Const(frozen));
     }
-    Ok(FrozenGenericArg::Type(freeze_raw_ty(db, arg, header)?))
+    Ok(FrozenGenericArg::Type(freeze_raw_ty(
+        db, arg, header, requester,
+    )?))
 }
 
 /// Freeze a raw `TyId` into a stage-independent `FrozenTy`.
@@ -982,6 +1066,7 @@ pub(crate) fn freeze_raw_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
     header: Option<ScopeId<'db>>,
+    requester: ScopeId<'db>,
 ) -> Result<common::generation::FrozenTy, &'static str> {
     use crate::analysis::ty::AddressSpace;
     use common::generation::FrozenTy;
@@ -996,15 +1081,15 @@ pub(crate) fn freeze_raw_ty<'db>(
         }
         TyData::Never => return Ok(FrozenTy::Never),
         TyData::AssocTy(assoc) => {
-            let trait_decl = freeze_trait_decl_ref(db, assoc.trait_.def(db))?;
+            let trait_decl = freeze_trait_decl_ref(db, assoc.trait_.def(db), requester)?;
             let args = assoc.trait_.args(db);
             let Some((&self_ty, rest)) = args.split_first() else {
                 return Err("associated type projection has no self type");
             };
-            let frozen_self = freeze_raw_ty(db, self_ty, header)?;
+            let frozen_self = freeze_raw_ty(db, self_ty, header, requester)?;
             let frozen_args = rest
                 .iter()
-                .map(|&arg| freeze_generic_arg(db, arg, header))
+                .map(|&arg| freeze_generic_arg(db, arg, header, requester))
                 .collect::<Result<Vec<_>, _>>()?;
             return Ok(FrozenTy::AssocTy {
                 self_ty: Box::new(frozen_self),
@@ -1022,13 +1107,13 @@ pub(crate) fn freeze_raw_ty<'db>(
                 AdtRef::Struct(s) => DeclaredOwner::Struct(s),
                 AdtRef::Enum(e) => DeclaredOwner::Enum(e),
             };
-            let (kind, decl) = freeze_decl_ref(db, owner)?;
+            let (kind, decl) = freeze_decl_ref(db, owner, requester)?;
             let frozen_args = if args == adt.params(db) && header.is_none() {
                 None
             } else {
                 Some(
                     args.iter()
-                        .map(|&arg| freeze_generic_arg(db, arg, header))
+                        .map(|&arg| freeze_generic_arg(db, arg, header, requester))
                         .collect::<Result<Vec<_>, _>>()?,
                 )
             };
@@ -1040,19 +1125,19 @@ pub(crate) fn freeze_raw_ty<'db>(
         }
         TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_))) => Ok(FrozenTy::Tuple(
             args.iter()
-                .map(|&elem| freeze_raw_ty(db, elem, header))
+                .map(|&elem| freeze_raw_ty(db, elem, header, requester))
                 .collect::<Result<Vec<_>, _>>()?,
         )),
         TyData::TyBase(TyBase::Prim(PrimTy::Array)) => {
             let [elem, len_ty] = args else {
                 return Err("array type must carry element and length");
             };
-            let len = match freeze_generic_arg(db, *len_ty, header)? {
+            let len = match freeze_generic_arg(db, *len_ty, header, requester)? {
                 common::generation::FrozenGenericArg::Const(c) => c,
                 _ => return Err("array length must be a constant"),
             };
             Ok(FrozenTy::Array {
-                elem: Box::new(freeze_raw_ty(db, *elem, header)?),
+                elem: Box::new(freeze_raw_ty(db, *elem, header, requester)?),
                 len,
             })
         }
@@ -1060,7 +1145,9 @@ pub(crate) fn freeze_raw_ty<'db>(
             let [inner] = args else {
                 return Err("pointer type must carry target type");
             };
-            Ok(FrozenTy::Ptr(Box::new(freeze_raw_ty(db, *inner, header)?)))
+            Ok(FrozenTy::Ptr(Box::new(freeze_raw_ty(
+                db, *inner, header, requester,
+            )?)))
         }
         TyData::TyBase(TyBase::Prim(prim)) => {
             let hir_primitive = crate::hir_def::prim_ty::PrimTy::all_types()
@@ -1069,7 +1156,7 @@ pub(crate) fn freeze_raw_ty<'db>(
                 .ok_or("mode or unsupported primitive type cannot be frozen directly")?;
             let frozen_args = args
                 .iter()
-                .map(|&arg| freeze_generic_arg(db, arg, header))
+                .map(|&arg| freeze_generic_arg(db, arg, header, requester))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(FrozenTy::Primitive {
                 name: hir_primitive.name(db).data(db).to_string(),
@@ -1080,7 +1167,7 @@ pub(crate) fn freeze_raw_ty<'db>(
     }
 }
 
-/// Freeze a compiler-issued `TypeHandle` into a `FrozenTy`, preserving authored
+/// Freeze a compiler-issued `TypeHandle` into a `FrozenTy`, preserving declared
 /// field syntax when the field's owner is uninstantiated over its own parameters.
 pub(crate) fn freeze_type_handle<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -1091,7 +1178,7 @@ pub(crate) fn freeze_type_handle<'db>(
         && let Some(declared) = prov.declared
         && adt_is_identity_over_own_params(db, prov.owner_ty)
     {
-        let (owner_kind, decl) = freeze_decl_ref(db, declared)?;
+        let (owner_kind, decl) = freeze_decl_ref(db, declared, handle.requesting_scope())?;
         return Ok(common::generation::FrozenTy::AuthoredField {
             owner_kind,
             decl,
@@ -1099,7 +1186,7 @@ pub(crate) fn freeze_type_handle<'db>(
             field_index: prov.field_index,
         });
     }
-    freeze_raw_ty(db, handle.ty(), header)
+    freeze_raw_ty(db, handle.ty(), header, handle.requesting_scope())
 }
 
 /// Freeze a `VariantHandle` into a `FrozenVariantRef`.
@@ -1108,7 +1195,8 @@ pub(crate) fn freeze_variant_handle<'db>(
     handle: VariantHandle<'db>,
     header: Option<ScopeId<'db>>,
 ) -> Result<common::generation::FrozenVariantRef, &'static str> {
-    let (_, decl) = freeze_decl_ref(db, DeclaredOwner::Enum(handle.enum_def()))?;
+    let requester = handle.owner().requesting_scope();
+    let (_, decl) = freeze_decl_ref(db, DeclaredOwner::Enum(handle.enum_def()), requester)?;
     let (_, raw_args) = handle.owner().ty().decompose_ty_app(db);
     let args = if adt_is_identity_over_own_params(db, handle.owner().ty()) && header.is_none() {
         None
@@ -1116,7 +1204,7 @@ pub(crate) fn freeze_variant_handle<'db>(
         Some(
             raw_args
                 .iter()
-                .map(|&arg| freeze_generic_arg(db, arg, header))
+                .map(|&arg| freeze_generic_arg(db, arg, header, requester))
                 .collect::<Result<Vec<_>, _>>()?,
         )
     };
@@ -1134,9 +1222,10 @@ pub(crate) fn freeze_field_handle<'db>(
     header: Option<ScopeId<'db>>,
 ) -> Result<common::generation::FrozenFieldRef, &'static str> {
     use common::generation::{FrozenFieldOwner, FrozenFieldRef};
+    let requester = handle.owner_type().requesting_scope();
     let owner = match handle.owner() {
         FieldOwner::Struct { owner, struct_ } => {
-            let (_, decl) = freeze_decl_ref(db, DeclaredOwner::Struct(struct_))?;
+            let (_, decl) = freeze_decl_ref(db, DeclaredOwner::Struct(struct_), requester)?;
             let (_, raw_args) = owner.ty().decompose_ty_app(db);
             let args = if adt_is_identity_over_own_params(db, owner.ty()) && header.is_none() {
                 None
@@ -1144,7 +1233,7 @@ pub(crate) fn freeze_field_handle<'db>(
                 Some(
                     raw_args
                         .iter()
-                        .map(|&arg| freeze_generic_arg(db, arg, header))
+                        .map(|&arg| freeze_generic_arg(db, arg, header, requester))
                         .collect::<Result<Vec<_>, _>>()?,
                 )
             };
@@ -1154,7 +1243,7 @@ pub(crate) fn freeze_field_handle<'db>(
             let (_, raw_args) = owner.ty().decompose_ty_app(db);
             let elems = raw_args
                 .iter()
-                .map(|&elem| freeze_raw_ty(db, elem, header))
+                .map(|&elem| freeze_raw_ty(db, elem, header, requester))
                 .collect::<Result<Vec<_>, _>>()?;
             FrozenFieldOwner::Tuple(elems)
         }
@@ -1871,7 +1960,7 @@ impl<'db> ItemCode<'db> {
                     .collect::<Result<Vec<_>, _>>()?,
             )),
             CodeData::ConstructType { ty, inits } => Ok(FrozenCode::ConstructType {
-                ty: freeze_raw_ty(db, ty.ty(), header)?,
+                ty: freeze_raw_ty(db, ty.ty(), header, ty.requesting_scope())?,
                 inits: inits
                     .iter()
                     .map(|item| item.freeze_validated(db, header))
@@ -1885,7 +1974,7 @@ impl<'db> ItemCode<'db> {
                     .collect::<Result<Vec<_>, _>>()?,
             }),
             CodeData::TypePat { ty, slot } => Ok(FrozenCode::TypePat {
-                ty: freeze_raw_ty(db, ty.ty(), header)?,
+                ty: freeze_raw_ty(db, ty.ty(), header, ty.requesting_scope())?,
                 slot: *slot,
             }),
             CodeData::VariantPat { variant, slot } => Ok(FrozenCode::VariantPat {
@@ -2897,20 +2986,13 @@ pub fn native_derive_target<'db>(
     let target_span = request.span().ty().into();
 
     let header = (!crate::analysis::ty::const_ty::ty_is_fully_ground(db, target)).then_some(origin);
-    let evidence = match header {
-        Some(header) => crate::analysis::ty::ty_check::admit_header_type_application(
-            db,
-            target,
-            header,
-            target_span,
-        ),
-        None => crate::analysis::ty::ty_check::admit_ground_type_application(
-            db,
-            target,
-            origin,
-            target_span,
-        ),
-    }
+    let evidence = crate::analysis::ty::ty_check::admit_derive_subject(
+        db,
+        target,
+        origin,
+        target_span,
+        header,
+    )
     .map_err(NativeDeriveProviderError::Target)?;
 
     TypeHandle::for_subject(db, target, scope)

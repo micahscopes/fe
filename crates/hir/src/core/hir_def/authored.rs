@@ -1,16 +1,15 @@
-//! References from generated code to authored declarations.
+//! References from generated code to declarations and producer scopes.
 //!
 //! Generated code is lowered into the module that receives it, while naming
 //! declarations written elsewhere (such as reflected subjects and producer
-//! scopes). Lowering a module never reads another module's lowered HIR: an
-//! [`AuthoredScope`] identifies a declaration by its stage-aware module and
-//! authored syntax range, and ordinary resolution binds it in that module's
-//! scope graph.
+//! scopes). Authored references use a stage-aware module and syntax range so
+//! their scope can resolve lazily. Completed dependency references are checked
+//! against the dependency's prepared scope graph before binding.
 
 use common::ingot::Ingot;
 use parser::TextRange;
 
-use super::{TopLevelMod, scope_graph::ScopeId};
+use super::{ItemKind, TopLevelMod, scope_graph::ScopeId};
 use crate::HirDb;
 
 #[salsa::interned]
@@ -19,7 +18,7 @@ pub struct AuthoredScope<'db> {
     #[returns(copy)]
     pub top_mod: TopLevelMod<'db>,
     #[returns(copy)]
-    pub locator: AuthoredLocator,
+    pub locator: AuthoredLocator<'db>,
 }
 
 /// One copy of a quotation in the destination HIR.
@@ -30,11 +29,13 @@ pub struct QuotedPathOrigin<'db> {
     pub(crate) frame_id: usize,
 }
 
-/// Where an authored scope was written in its module.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AuthoredLocator {
+/// The scope named by a generated reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum AuthoredLocator<'db> {
     /// The struct, enum, or trait declared by the item node at this range.
     Item(TextRange),
+    /// A declaration checked against a prepared dependency publication.
+    Completed(ItemKind<'db>),
     /// The generic parameter at `index` of the implementation header written
     /// at `item`.
     GenericParam { item: TextRange, index: u16 },

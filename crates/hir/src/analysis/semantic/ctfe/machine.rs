@@ -2045,6 +2045,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             ReflectionError::PendingProvider(request) => {
                 CtfeError::PendingProvider { origin, request }
             }
+            ReflectionError::PendingModule { cause, read } => CtfeError::PendingModule { origin, cause, read },
             other => CtfeError::InvalidOperation {
                 origin,
                 message: other.message().into(),

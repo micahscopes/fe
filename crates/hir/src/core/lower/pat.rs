@@ -164,14 +164,17 @@ impl<'db> Pat<'db> {
                     decl,
                     args,
                 } => {
-                    let record = ctxt.f_ctxt.authored_record_at(&decl.file, decl.range);
+                    let Some(record) = ctxt.f_ctxt.frozen_record(decl, FrozenDeclKind::Struct)
+                    else {
+                        return ctxt.push_missing_pat();
+                    };
                     let generic_args = args.as_deref().map_or_else(
                         || GenericArgListId::none(db),
                         |args| GenericArgListId::thaw(ctxt.f_ctxt, args),
                     );
                     let path = record.path(db, generic_args);
-                    if record.is_tuple_struct() {
-                        let count = record.field_count(None).unwrap_or(0);
+                    if record.is_tuple_struct(db) {
+                        let count = record.field_count(db, None).unwrap_or(0);
                         let pats = (0..count)
                             .map(|index| {
                                 Self::push_field_binding_pat(ctxt, *slot, index, origin_ast)
@@ -211,9 +214,12 @@ impl<'db> Pat<'db> {
                 }
             },
             FrozenCode::VariantPat { variant, slot } => {
-                let record = ctxt
+                let Some(record) = ctxt
                     .f_ctxt
-                    .authored_record_at(&variant.decl.file, variant.decl.range);
+                    .frozen_record(&variant.decl, FrozenDeclKind::Enum)
+                else {
+                    return ctxt.push_missing_pat();
+                };
                 let generic_args = variant.args.as_deref().map_or_else(
                     || GenericArgListId::none(db),
                     |args| GenericArgListId::thaw(ctxt.f_ctxt, args),
@@ -228,15 +234,14 @@ impl<'db> Pat<'db> {
                     },
                     Some(enum_path),
                 );
-                match record.variant(variant.variant_index).map(|v| v.kind()) {
-                    Some(ast::VariantKind::Unit) => Self::push_reflected_pattern(
+                match record.variant_shape(db, variant.variant_index) {
+                    Some(super::RecordVariantShape::Unit) => Self::push_reflected_pattern(
                         ctxt,
                         Pat::Path(Partial::Present(variant_path), BindingMarker::Plain),
                         *slot,
                         origin_ast,
                     ),
-                    Some(ast::VariantKind::Tuple(tuple)) => {
-                        let count = tuple.into_iter().count();
+                    Some(super::RecordVariantShape::Tuple(count)) => {
                         let pats = (0..count)
                             .map(|index| {
                                 Self::push_field_binding_pat(ctxt, *slot, index, origin_ast)
@@ -249,7 +254,7 @@ impl<'db> Pat<'db> {
                             origin_ast,
                         )
                     }
-                    Some(ast::VariantKind::Record(_)) => {
+                    Some(super::RecordVariantShape::Record) => {
                         let labels = record
                             .field_labels(db, Some(variant.variant_index))
                             .unwrap_or_default();
