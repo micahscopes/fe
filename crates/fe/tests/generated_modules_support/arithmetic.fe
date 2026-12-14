@@ -1,0 +1,21 @@
+use core::meta::{Code, Generate, Item}
+
+pub struct Arithmetic {}
+
+impl Generate for Arithmetic {
+    const fn generate() -> Code<Item> {
+        quote {
+            pub const LIMIT: u256 = 7
+            pub const fn twice(_ x: u256) -> u256 { x * 2 }
+        }
+    }
+}
+
+pub mod numbers with (Arithmetic)
+
+pub const fn answer() -> u256 {
+    numbers::twice(numbers::LIMIT)
+}
+
+#[test]
+fn visible() { assert!(answer() == 14) }

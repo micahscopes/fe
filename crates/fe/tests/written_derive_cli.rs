@@ -1,56 +1,22 @@
 //! CLI parity tests for written derive across fmt, check, build, test, doc, lsif, and scip.
 
-use std::{fs, path::Path, process::Command};
+use std::{fs, process::Command};
 
 use tempfile::tempdir;
+
+mod generated_modules_support;
+use generated_modules_support::{assert_ok, run_fe_command, write_package};
 
 fn fe_bin() -> &'static str {
     env!("CARGO_BIN_EXE_fe")
 }
 
 fn run_fe(args: &[&str]) -> std::process::Output {
-    Command::new(fe_bin())
-        .args(args)
-        .env("NO_COLOR", "1")
-        .output()
-        .unwrap_or_else(|err| panic!("failed to spawn fe {args:?}: {err}"))
+    run_fe_command(&mut Command::new(fe_bin()), args)
 }
 
 fn run_fe_paths(args: &[&std::ffi::OsStr]) -> std::process::Output {
-    Command::new(fe_bin())
-        .args(args)
-        .env("NO_COLOR", "1")
-        .output()
-        .unwrap_or_else(|err| panic!("failed to spawn fe {args:?}: {err}"))
-}
-
-fn assert_ok(label: &str, out: &std::process::Output) {
-    assert!(
-        out.status.success(),
-        "{label} failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-}
-
-fn write_package(dir: &Path, name: &str, deps: &[(&str, &str)], files: &[(&str, &str)]) {
-    fs::create_dir_all(dir.join("src")).expect("create src dir");
-    let mut toml = format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
-    if !deps.is_empty() {
-        toml.push_str("\n[dependencies]\n");
-        for (dep_name, dep_path) in deps {
-            toml.push_str(&format!("{dep_name} = {{ path = \"{dep_path}\" }}\n"));
-        }
-    }
-    fs::write(dir.join("fe.toml"), toml).expect("write fe.toml");
-    for (rel, content) in files {
-        let full = dir.join(rel);
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).expect("create parent");
-        }
-        fs::write(full, content).expect("write source");
-    }
+    run_fe_command(&mut Command::new(fe_bin()), args)
 }
 
 #[test]

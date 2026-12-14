@@ -2911,3 +2911,130 @@ pub fn check(p: Pair) -> u256 {
 
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn generated_module_edit() {
+    const SOURCE: &str = include_str!("../../fe/tests/generated_modules_support/arithmetic.fe");
+    const HEADER: &str = "pub mod numbers with (Arithmetic)\n";
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let uri = Url::from_file_path(root.join("arithmetic.fe")).unwrap();
+    let mut client = MockLspClient::start().await;
+    client
+        .initialize_at(Url::from_directory_path(&root).unwrap())
+        .await;
+
+    let removed = SOURCE.replace(HEADER, "");
+    assert_ne!(removed, SOURCE);
+    let restored = format!("\n\n{SOURCE}");
+    for (version, source, present) in [
+        (1, SOURCE, true),
+        (2, &removed, false),
+        (3, &restored, true),
+    ] {
+        client.clear_diagnostics();
+        if version == 1 {
+            client.did_open(&uri, source);
+        } else {
+            client.did_change(&uri, version, source);
+        }
+        client.analyze(&uri, source).await;
+        assert!(
+            client
+                .wait_for_diagnostics(|d| d.uri == uri && (d.diagnostics.is_empty() == present))
+                .await,
+            "version {version}: {:?}",
+            client.diagnostics_for_uri(&uri)
+        );
+
+        let position = |pattern: &str, name: &str| {
+            let (line, text) = source
+                .lines()
+                .enumerate()
+                .find(|(_, text)| text.contains(pattern))
+                .unwrap();
+            Position::new(
+                line as u32,
+                (text.find(pattern).unwrap() + pattern.find(name).unwrap()) as u32,
+            )
+        };
+        if !present {
+            let publication = client
+                .diagnostics()
+                .into_iter()
+                .find(|d| d.uri == uri && !d.diagnostics.is_empty())
+                .unwrap();
+            let [diagnostic] = publication.diagnostics.as_slice() else {
+                panic!(
+                    "expected one caller diagnostic: {:?}",
+                    publication.diagnostics
+                );
+            };
+            assert_eq!(
+                diagnostic.code,
+                Some(NumberOrString::String("2-0002".into()))
+            );
+            assert_eq!(diagnostic.message, "`numbers` is not found");
+            let start = position("numbers::twice", "numbers");
+            assert_eq!(
+                diagnostic.range,
+                Range::new(start, Position::new(start.line, start.character + 7)),
+            );
+        }
+
+        for (name, declaration, reference) in [
+            ("twice", "pub const fn twice", "numbers::twice"),
+            ("LIMIT", "pub const LIMIT", "numbers::LIMIT"),
+        ] {
+            let at = position(reference, name);
+            let definition = client
+                .goto_definition(&uri, at.line, at.character + 1)
+                .await
+                .unwrap();
+            if present {
+                let start = position(declaration, name);
+                let span = Range::new(
+                    start,
+                    Position::new(start.line, start.character + name.len() as u32),
+                );
+                match definition {
+                    Some(GotoDefinitionResponse::Scalar(location)) => {
+                        assert_eq!(location.uri, uri);
+                        assert_eq!(location.range, span);
+                    }
+                    Some(GotoDefinitionResponse::Link(links)) if links.len() == 1 => {
+                        assert_eq!(links[0].target_uri, uri);
+                        assert_eq!(links[0].target_selection_range, span);
+                    }
+                    response => panic!("expected one definition for {name}, got {response:?}"),
+                }
+            } else {
+                assert!(
+                    definition.is_none(),
+                    "stale definition for {name}: {definition:?}"
+                );
+            }
+        }
+
+        let at = position("numbers::twice", "twice");
+        let completion = client
+            .completion(&uri, at.line, at.character)
+            .await
+            .unwrap();
+        let items = match completion {
+            Some(CompletionResponse::Array(items)) => items,
+            Some(CompletionResponse::List(list)) => list.items,
+            None => Vec::new(),
+        };
+        for name in ["twice", "LIMIT"] {
+            assert_eq!(
+                items.iter().filter(|item| item.label == name).count(),
+                usize::from(present),
+                "version {version}: completions for {name}: {items:?}"
+            );
+        }
+    }
+
+    client.shutdown().await;
+}
