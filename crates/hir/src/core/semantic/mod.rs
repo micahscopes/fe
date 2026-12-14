@@ -4487,7 +4487,7 @@ impl<'db> Impl<'db> {
                     None,
                 ))
         {
-            return InherentImplAdmissibility::ComputedTypeInHeader;
+            return Err(InherentImplAdmissibility::ComputedTypeInHeader);
         }
         if ty.has_invalid(db) {
             return Err(InherentImplAdmissibility::InvalidTy { ty });
