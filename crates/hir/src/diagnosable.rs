@@ -36,7 +36,7 @@ use crate::analysis::ty::ty_lower::generic_param_owner_assumptions;
 use crate::hir_def::{
     Contract, Enum, EnumVariant, FieldParent, Func, FuncParamMode, GenericArg, GenericParam,
     GenericParamOwner, GenericParamView, IdentId, Impl, ImplTrait, ItemKind, ModeMarker, Partial,
-    PathId, Struct, Trait, TypeAlias, TypeBound, VariantKind, WhereClauseOwner,
+    PathId, Struct, TopLevelMod, Trait, TypeAlias, TypeBound, VariantKind, WhereClauseOwner,
 };
 use crate::span::DynLazySpan;
 
@@ -939,7 +939,45 @@ impl<'db> Trait<'db> {
     }
 }
 
+/// Check the locality of generated inherent implementations before the
+/// package publishes them. Ordinary impl preconditions still use the same
+/// receiver admission and locality check.
+pub fn generated_inherent_impl_locality_diags<'db>(
+    db: &'db dyn HirAnalysisDb,
+    module: TopLevelMod<'db>,
+) -> impl Iterator<Item = TyDiagCollection<'db>> + 'db {
+    module
+        .scope_graph(db)
+        .module_generated_items
+        .keys()
+        .filter_map(move |item| {
+            let ItemKind::Impl(impl_) = *item else {
+                return None;
+            };
+            let Err(InherentImplAdmissibility::OutsideRequest(origin)) =
+                impl_.inherent_impl_header(db)
+            else {
+                return None;
+            };
+            impl_
+                .check_ty(db)
+                .is_empty()
+                .then(|| impl_.request_locality_diag(origin))
+        })
+}
+
 impl<'db> Impl<'db> {
+    fn request_locality_diag(
+        self,
+        origin: crate::hir_def::scope_graph::ModuleItemOrigin<'db>,
+    ) -> TyDiagCollection<'db> {
+        ty::diagnostics::ImplDiag::GeneratedImplOutsideRequest {
+            primary: self.span().target_ty().into(),
+            origin,
+        }
+        .into()
+    }
+
     /// Impl-specific preconditions and implementor-type diagnostics.
     /// Generic parameter diagnostics are handled by `Diagnosable::diags`.
     pub fn diags_preconditions(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
@@ -962,13 +1000,7 @@ impl<'db> Impl<'db> {
         let mut out = Vec::new();
         match admissibility {
             InherentImplAdmissibility::OutsideRequest(origin) => {
-                out.push(
-                    ImplDiag::GeneratedImplOutsideRequest {
-                        primary: self.span().target_ty().into(),
-                        origin,
-                    }
-                    .into(),
-                );
+                out.push(self.request_locality_diag(origin));
             }
             InherentImplAdmissibility::NotAllowed { ty, is_nominal }
                 if !self.ty_is_ill_formed(db) =>

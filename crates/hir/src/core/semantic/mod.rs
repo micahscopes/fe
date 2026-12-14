@@ -4469,10 +4469,10 @@ impl<'db> Impl<'db> {
         InherentAssocConstView { owner: self, idx }
     }
 
-    pub(crate) fn inherent_impl_admissibility(
+    pub(crate) fn inherent_impl_header(
         self,
         db: &'db dyn HirAnalysisDb,
-    ) -> InherentImplAdmissibility<'db> {
+    ) -> Result<TyId<'db>, InherentImplAdmissibility<'db>> {
         let ty = self.ty(db);
         let written = self.written_ty(db);
         if header_names_computed_type(db, written, ty)
@@ -4490,15 +4490,15 @@ impl<'db> Impl<'db> {
             return InherentImplAdmissibility::ComputedTypeInHeader;
         }
         if ty.has_invalid(db) {
-            return InherentImplAdmissibility::InvalidTy { ty };
+            return Err(InherentImplAdmissibility::InvalidTy { ty });
         }
         let ingot = self.top_mod(db).ingot(db);
         if !ty.is_inherent_impl_allowed(db, ingot) {
             let base = ty.base_ty(db);
-            return InherentImplAdmissibility::NotAllowed {
+            return Err(InherentImplAdmissibility::NotAllowed {
                 ty,
                 is_nominal: !base.is_param(db),
-            };
+            });
         }
         if let Some(request) = ModuleItemOrigin::for_item(db, self.into())
             && let Some(hir_ty) = self.type_ref(db).to_opt()
@@ -4511,9 +4511,20 @@ impl<'db> Impl<'db> {
                 &LoweringContext::for_rigid_inputs(),
             );
             if !request_owns_rigid_input(db, request, inputs) {
-                return InherentImplAdmissibility::OutsideRequest(request);
+                return Err(InherentImplAdmissibility::OutsideRequest(request));
             }
         }
+        Ok(ty)
+    }
+
+    pub(crate) fn inherent_impl_admissibility(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> InherentImplAdmissibility<'db> {
+        let ty = match self.inherent_impl_header(db) {
+            Ok(ty) => ty,
+            Err(error) => return error,
+        };
         match check_ty_wf(
             db,
             TraitSolveCx::new(db, self.scope()).with_assumptions(param_env(db, self.into())),

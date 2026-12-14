@@ -1681,6 +1681,23 @@ fn check_member_conformance(
             .get(db, url)
             .expect("database keeps every authored file");
         let module = db.top_mod_in(file, stage);
+        if !checking_body {
+            errors.extend(
+                hir::diagnosable::generated_inherent_impl_locality_diags(db, module).map(|diag| {
+                    let mut diagnostic = diag.to_complete(db);
+                    relocate_module_fragments(db, stage, &mut diagnostic);
+                    diagnostic_error(
+                        db,
+                        &[diagnostic],
+                        GenerationError::simple(
+                            url.clone(),
+                            parser::TextRange::empty(0.into()),
+                            "closed interface check failed before body generation".into(),
+                        ),
+                    )
+                }),
+            );
+        }
         for &impl_trait in module.all_impl_traits(db) {
             let (diags, context) = if checking_body {
                 if impl_trait.derive_provider(db).is_none() {
