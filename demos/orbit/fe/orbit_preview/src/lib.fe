@@ -113,6 +113,13 @@ fn mix(_ preview: u32, _ sharp: u32, _ amount: u32) -> u32 {
     })
 }
 
+fn preview_coordinate(_ coordinate: u32, _ coarse_side: u32, _ sharp_side: u32) -> u32 {
+    // coordinate < sharp_side, so the numerator is less than the denominator
+    // times coarse_side. The quotient is in bounds and a boundary tie selects
+    // the cell with the greater coordinate. At most 8191 * 4096 fits in u32.
+    ((2 * coordinate + 1) * coarse_side) / (2 * sharp_side)
+}
+
 pub fn fade() uses (
     at: Invocation,
     generation: ReadBuffer<0, u32>,
@@ -140,13 +147,28 @@ pub fn fade() uses (
 
     let coarse = extent<1>()
     assert!(coarse.width != 0 && coarse.height != 0)
-    // Floor-map each sharp coordinate to the coarse grid, from the same origin.
-    let x = (pixel % full.width) * coarse.width / full.width
-    let y = (pixel / full.width) * coarse.height / full.height
+    // Sample at the centre of the sharp pixel on both axes.
+    let x = preview_coordinate(pixel % full.width, coarse.width, full.width)
+    let y = preview_coordinate(pixel / full.width, coarse.height, full.height)
+    // The coarse row-major index is below 4096 * 4096.
     let colour = preview.load((y * coarse.width + x) as usize)
     if amount == 0 {
         dst.store(pixel as usize, colour)
     } else {
         dst.store(pixel as usize, mix(colour, sharp.load(pixel as usize), amount))
     }
+}
+
+/// Entry exercised by the sharp pixel centre regression test.
+pub fn fade_pixel_centre_witness() uses (
+    at: Invocation,
+    generation: ReadBuffer<0, u32>,
+    coarse_size: ReadBuffer<1, u32>,
+    sharp_size: ReadBuffer<2, u32>,
+    preview: ReadBuffer<3, u32>,
+    sharp: ReadBuffer<4, u32>,
+    progress: ReadBuffer<5, u32>,
+    dst: mut WriteBuffer<6, u32>,
+) {
+    fade()
 }

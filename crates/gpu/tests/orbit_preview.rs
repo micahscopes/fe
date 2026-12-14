@@ -80,6 +80,11 @@ impl Stage {
             assert_eq!(state.buffers[&self.output], want, "{case} GIR pixels");
             assert_eq!(gpu.output, want, "{case} Vulkan pixels");
             output.extend_from_slice(&gpu.output[..pixels.len()]);
+            println!(
+                "{case} dispatched {threads} invocations in {workgroups} workgroups, with {} expected writes and {} untouched slots",
+                pixels.len(),
+                threads - pixels.len(),
+            );
         }
         println!(
             "{case} matched on GIR and {} with status {status}",
@@ -146,24 +151,29 @@ fn orbit_preview() {
     let diags = db.run_on_ingot(ingot);
     assert!(diags.is_empty(), "{}", diags.format_diags(&db));
     let top = db.top_mod(ingot.root_file(&db).expect("Orbit preview root file"));
-    let [horizontal, vertical, fade] =
-        [("horizontal", 3), ("vertical", 3), ("fade", 6)].map(|(name, output)| {
-            let entry = find_func(&db, top, name).expect("preview entry");
-            let lowered = lower_function(&db, entry).unwrap_or_else(|err| panic!("{name}: {err}"));
-            let manifest = lowered.manifest.as_ref().expect("preview stage manifest");
-            assert!(manifest.status, "{name} status binding");
-            assert_eq!(
-                manifest.buffers.iter().map(|b| b.slot).collect::<Vec<_>>(),
-                (0..=output).collect::<Vec<_>>(),
-                "{name} buffer bindings"
-            );
-            let (wgsl, _) = wgsl_roundtrip(&lowered.module);
-            Stage {
-                lowered,
-                wgsl,
-                output,
-            }
-        });
+    let [horizontal, vertical, fade, fade_pixel_centre_witness] = [
+        ("horizontal", 3),
+        ("vertical", 3),
+        ("fade", 6),
+        ("fade_pixel_centre_witness", 6),
+    ]
+    .map(|(name, output)| {
+        let entry = find_func(&db, top, name).expect("preview entry");
+        let lowered = lower_function(&db, entry).unwrap_or_else(|err| panic!("{name}: {err}"));
+        let manifest = lowered.manifest.as_ref().expect("preview stage manifest");
+        assert!(manifest.status, "{name} status binding");
+        assert_eq!(
+            manifest.buffers.iter().map(|b| b.slot).collect::<Vec<_>>(),
+            (0..=output).collect::<Vec<_>>(),
+            "{name} buffer bindings"
+        );
+        let (wgsl, _) = wgsl_roundtrip(&lowered.module);
+        Stage {
+            lowered,
+            wgsl,
+            output,
+        }
+    });
 
     let mut impulse = vec![0; 15];
     impulse[7] = pack([255, 122, 5, 83]);
@@ -203,9 +213,9 @@ fn orbit_preview() {
         .map(|i| pack([251 - 3 * i, 3 * i, 179 - i, (193u16 + u16::from(i)) as u8]))
         .collect();
     // Independently enumerate which source pixel owns each sharp column and row.
-    let expanded: Vec<_> = [0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4]
+    let expanded: Vec<_> = [0, 0, 1, 1, 2, 2, 2, 3, 3, 4, 4]
         .into_iter()
-        .flat_map(|row| [0, 0, 0, 1, 1, 2, 2].map(|col| blurred[3 * row + col]))
+        .flat_map(|row| [0, 0, 1, 1, 1, 2, 2].map(|col| blurred[3 * row + col]))
         .collect();
     for (progress, expected) in [
         (0, expanded.clone()),
@@ -241,6 +251,38 @@ fn orbit_preview() {
     }
 
     let (a, b) = (pack([0, 255, 14, 193]), pack([255, 0, 221, 0]));
+    // Each coarse column owns two sharp centres except the middle column,
+    // which owns only column 32. Column 33 is the first centre in column 17.
+    let coarse: Vec<_> = (0..33 * 3).collect();
+    let columns: Vec<_> = (0..16)
+        .flat_map(|col| [col, col])
+        .chain([16])
+        .chain((17..33).flat_map(|col| [col, col]))
+        .collect();
+    let expected: Vec<_> = [0, 0, 1, 2, 2]
+        .into_iter()
+        .flat_map(|row| columns.iter().map(move |&col| 33 * row + col))
+        .collect();
+    fade_pixel_centre_witness.check(
+        "fade pixel centres 33x3 to 65x5",
+        &[CURRENT, &[33, 3], &[65, 5], &coarse, &[b], &[0]],
+        Ok(&expected),
+    );
+
+    // On each 4-to-6 axis, sharp centres 1 and 4 lie on coarse boundaries.
+    // The cells on the higher side of those boundaries own those centres.
+    let coarse: Vec<_> = (0..16).collect();
+    let cells = [0, 1, 1, 2, 3, 3];
+    let expected: Vec<_> = cells
+        .into_iter()
+        .flat_map(|row| cells.map(|col| 4 * row + col))
+        .collect();
+    fade_pixel_centre_witness.check(
+        "fade pixel centre ties 4x4 to 6x6",
+        &[CURRENT, &[4, 4], &[6, 6], &coarse, &[b], &[0]],
+        Ok(&expected),
+    );
+
     for (progress, expected) in [(0, a), (128, reference_mix(a, b, 128)), (255, b)] {
         fade.check(
             &format!("single pixel fade at {progress}"),
