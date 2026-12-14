@@ -441,3 +441,63 @@ impl Shape for R with (W)
         "{report}"
     );
 }
+
+/// The 1-based line and column of `mark` inside the first occurrence of `context`.
+fn position_in(source: &str, context: &str, mark: &str) -> (usize, usize) {
+    let start = source.find(context).expect("context is in the source");
+    let offset = start + context.find(mark).expect("mark is in the context");
+    let before = &source[..offset];
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |last| last.chars().count())
+        + 1;
+    (line, column)
+}
+
+#[test]
+fn an_error_in_a_spliced_fragment_is_located_at_the_text_that_wrote_it() {
+    // `T` is not in scope where the helper's fragment is spliced. The error is
+    // reported at the `T` the helper wrote, once, with the splice and the request
+    // named in notes, as an error in an item quotation is located at its text.
+    let source = r#"use core::derive::Derive
+use core::meta::{Code, Item, Ty, Type}
+
+trait Shape { type S }
+struct W {}
+const fn inner<T>() -> Code<Ty> {
+    quote type { T }
+}
+const fn outer<T>() -> Code<Ty> {
+    let i = inner<T>()
+    quote type { ${i} }
+}
+impl Derive<trait Shape> for W {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let t = outer<u8>()
+        quote { type S = ${t} }
+    }
+}
+struct R {}
+impl Shape for R with (W)
+"#;
+    let mut db = new_db();
+    let report = refused(&mut db, "fragment_origin", source);
+    assert_eq!(report.matches("error[").count(), 1, "{report}");
+    assert_eq!(report.matches("error[2-0002]").count(), 1, "{report}");
+    let (line, column) = position_in(source, "quote type { T }", "T }");
+    assert!(
+        report.contains(&format!("fragment_origin.fe:{line}:{column}")),
+        "the error is at the authored `T` ({line}:{column}): {report}"
+    );
+    let (splice_line, splice_column) = position_in(source, "type S = ${t} }", "${t}");
+    assert!(
+        report.contains(&format!("fragment_origin.fe:{splice_line}:{splice_column}")),
+        "the splice is named in a note: {report}"
+    );
+    assert!(
+        report.contains("for the derive requested at"),
+        "the request is named: {report}"
+    );
+}
