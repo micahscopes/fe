@@ -1892,7 +1892,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     origin: operand.map_or(origin, SemOrigin::Expr),
                     message: message.into(),
                 })?;
-                self.pack_item_code(result_ty, code, origin)
+                // The charge covers every occurrence a spliced list stands for, so
+                // it comes before the kind of each occurrence is taken.
+                self.charge_steps(code.expanded_nodes(), origin)?;
+                let code = code.with_elem_kinds(self.db).map_err(|message| {
+                    CtfeError::InvalidOperation {
+                        origin,
+                        message: message.into(),
+                    }
+                })?;
+                self.pack_charged_item_code(result_ty, code, origin)
                     .map(CtfeValue::Value)
             }
             SExpr::CodeRegionRef { .. } => Err(CtfeError::NotConstEvaluable { origin }.into()),
@@ -2328,6 +2337,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeConstValue<'db>> {
         self.charge_steps(code.expanded_nodes(), origin)?;
+        self.pack_charged_item_code(result_ty, code, origin)
+    }
+
+    /// Packs a fragment whose expanded nodes have already been charged.
+    fn pack_charged_item_code(
+        &mut self,
+        result_ty: TyId<'db>,
+        code: crate::core::meta::ItemCode<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, CtfeConstValue<'db>> {
         let sem = SemConstId::new(
             self.db,
             SemConstValue::ItemCode {

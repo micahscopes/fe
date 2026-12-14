@@ -5,6 +5,7 @@
 //! provenance for private and dependency definitions without exposing
 //! implementation sets or layout internals.
 
+use common::persistent_list::PersistentList;
 use num_bigint::Sign;
 use parser::ast::{self, prelude::*};
 use salsa::SalsaValue;
@@ -1746,6 +1747,11 @@ pub fn fragment_kind_admitted(kind: &common::generation::FrozenTyKind) -> bool {
     matches!(kind, FrozenTyKind::Star | FrozenTyKind::Destination)
 }
 
+/// The refusal for an `append` whose result would hold more occurrences than a
+/// `usize` can count. The evaluator's step charge normally ends such a
+/// computation first.
+const LIST_TOO_LONG: &str = "append would produce a list with more elements than can be counted";
+
 /// The refusal for a kind that `fragment_kind_admitted` does not admit.
 pub(crate) const FRAGMENT_KIND_NOT_ADMITTED: &str =
     "a type fragment of this kind is not admitted yet: only kind `*`";
@@ -1762,7 +1768,7 @@ fn hole_kinds_admitted<'db>(
             value: MetaValue::Type(handle),
             ..
         } => vec![freeze_kind(&handle.ty().kind(db))],
-        SemConstValue::ItemCode { code, .. } => code.elem_kinds(),
+        SemConstValue::ItemCode { code, .. } => code.distinct_elem_kinds(),
         _ => Vec::new(),
     };
     if kinds.iter().all(fragment_kind_admitted) {
@@ -1906,12 +1912,15 @@ pub enum CodeData<'db> {
     Empty {
         kind: common::generation::FrozenCodeKind,
     },
-    InitList(Box<[ItemCode<'db>]>),
-    /// A flat concatenation of list fragments of one kind (`Item`, `Arm`,
-    /// `Where`, `TyList`), built by `append`.
+    /// The initializers of a `Code<Init>` list, one `Code<Expr>` per occurrence.
+    InitList(PersistentList<ItemCode<'db>>),
+    /// A concatenation of list fragments of one kind (`Item`, `Arm`, `Where`,
+    /// `TyList`), built by `append`. `parts` holds one non-empty template per
+    /// occurrence, in order. Appending shares the operands' storage, so a
+    /// fragment that is appended to itself repeatedly is counted, not copied.
     Concat {
         kind: common::generation::FrozenCodeKind,
-        parts: Box<[ItemCode<'db>]>,
+        parts: PersistentList<ItemCode<'db>>,
     },
     ConstructType {
         ty: TypeHandle<'db>,
@@ -1969,10 +1978,39 @@ impl<'db> ItemCode<'db> {
         }
     }
 
-    /// Concatenate two list fragments of one kind. The result is flat: empty
-    /// operands vanish and a concatenation contributes its parts, so
-    /// `append(empty, l) = l = append(l, empty)` and `append` is associative.
-    /// `Code<Init>` lists concatenate their initializers.
+    /// The templates of a list fragment, one per occurrence: nothing for an
+    /// empty fragment, the parts of a concatenation, otherwise the fragment
+    /// itself.
+    fn list_parts(&self) -> PersistentList<Self> {
+        match &self.data {
+            CodeData::Empty { .. } => PersistentList::new(),
+            CodeData::Concat { parts, .. } => parts.clone(),
+            _ => PersistentList::singleton(self.clone()),
+        }
+    }
+
+    /// The initializers of a `Code<Init>` fragment.
+    fn init_elements(&self) -> Result<PersistentList<Self>, &'static str> {
+        match &self.data {
+            CodeData::Empty {
+                kind: common::generation::FrozenCodeKind::Init,
+            } => Ok(PersistentList::new()),
+            CodeData::InitList(items) => Ok(items.clone()),
+            _ => Err("expected a `Code<Init>` initializer list"),
+        }
+    }
+
+    /// Concatenate two list fragments of one kind. Neither operand is copied:
+    /// the result shares their storage, so one operation costs the same
+    /// however long the operands are and however often a fragment is
+    /// repeated. Empty operands vanish, so `append(empty, l) = l =
+    /// append(l, empty)`, and the order of the parts is the order of the
+    /// operands, which makes `append` associative. `Code<Init>` lists
+    /// concatenate their initializers.
+    ///
+    /// The count of occurrences is checked. The charge for expanded nodes is
+    /// unchanged: it is the sum of both operands plus one, saturating, and the
+    /// evaluator charges it before anything is expanded.
     pub fn append(first: &Self, second: &Self) -> Result<Self, &'static str> {
         use common::generation::FrozenCodeKind;
         let kind = first.kind();
@@ -1997,28 +2035,28 @@ impl<'db> ItemCode<'db> {
             .saturating_add(second.expanded_nodes)
             .saturating_add(1);
         if kind == FrozenCodeKind::Init {
-            let mut items = first.extract_init_list()?.to_vec();
-            items.extend_from_slice(second.extract_init_list()?);
+            let items = first
+                .init_elements()?
+                .concat(&second.init_elements()?)
+                .map_err(|_| LIST_TOO_LONG)?;
             return Ok(Self {
-                data: CodeData::InitList(items.into_boxed_slice()),
+                data: CodeData::InitList(items),
                 expanded_nodes,
             });
         }
-        let mut parts = Vec::new();
-        for operand in [first, second] {
-            match &operand.data {
-                CodeData::Empty { .. } => {}
-                CodeData::Concat { parts: inner, .. } => parts.extend_from_slice(inner),
-                _ => parts.push(operand.clone()),
-            }
-        }
+        let parts = first
+            .list_parts()
+            .concat(&second.list_parts())
+            .map_err(|_| LIST_TOO_LONG)?;
         let data = match parts.len() {
             0 => CodeData::Empty { kind },
-            1 => return Ok(parts.remove(0)),
-            _ => CodeData::Concat {
-                kind,
-                parts: parts.into_boxed_slice(),
-            },
+            1 => {
+                return Ok(parts
+                    .first()
+                    .expect("a list of one part has a first part")
+                    .clone());
+            }
+            _ => CodeData::Concat { kind, parts },
         };
         Ok(Self {
             data,
@@ -2031,20 +2069,18 @@ impl<'db> ItemCode<'db> {
         if expr.kind() != FrozenCodeKind::Expr {
             return Err("push_init requires a `Code<Expr>` initializer");
         }
-        let mut items = match &list.data {
-            CodeData::Empty {
-                kind: FrozenCodeKind::Init,
-            } => Vec::new(),
-            CodeData::InitList(existing) => existing.to_vec(),
-            _ => return Err("push_init requires a `Code<Init>` list"),
-        };
+        let existing = list
+            .init_elements()
+            .map_err(|_| "push_init requires a `Code<Init>` list")?;
         let expanded_nodes = list
             .expanded_nodes
             .saturating_add(expr.expanded_nodes)
             .saturating_add(1);
-        items.push(expr);
+        let items = existing
+            .concat(&PersistentList::singleton(expr))
+            .map_err(|_| LIST_TOO_LONG)?;
         Ok(Self {
-            data: CodeData::InitList(items.into_boxed_slice()),
+            data: CodeData::InitList(items),
             expanded_nodes,
         })
     }
@@ -2055,7 +2091,7 @@ impl<'db> ItemCode<'db> {
         inits: &Self,
     ) -> Result<Self, &'static str> {
         let count = ty.field_count(db).map_err(|e| e.message())?;
-        let items = Self::extract_init_list(inits)?;
+        let items = inits.init_elements()?;
         if items.len() != count {
             return Err("initializer count does not match struct or tuple field count");
         }
@@ -2065,7 +2101,7 @@ impl<'db> ItemCode<'db> {
         Ok(Self {
             data: CodeData::ConstructType {
                 ty,
-                inits: items.to_vec().into_boxed_slice(),
+                inits: items.iter().cloned().collect(),
             },
             expanded_nodes,
         })
@@ -2078,7 +2114,7 @@ impl<'db> ItemCode<'db> {
     ) -> Result<Self, &'static str> {
         variant.validate(db)?;
         let count = variant.field_count(db);
-        let items = Self::extract_init_list(inits)?;
+        let items = inits.init_elements()?;
         if items.len() != count {
             return Err("initializer count does not match enum variant field count");
         }
@@ -2088,7 +2124,7 @@ impl<'db> ItemCode<'db> {
         Ok(Self {
             data: CodeData::ConstructVariant {
                 variant,
-                inits: items.to_vec().into_boxed_slice(),
+                inits: items.iter().cloned().collect(),
             },
             expanded_nodes,
         })
@@ -2131,16 +2167,6 @@ impl<'db> ItemCode<'db> {
         })
     }
 
-    fn extract_init_list(&self) -> Result<&[Self], &'static str> {
-        match &self.data {
-            CodeData::Empty {
-                kind: common::generation::FrozenCodeKind::Init,
-            } => Ok(&[]),
-            CodeData::InitList(items) => Ok(items),
-            _ => Err("expected a `Code<Init>` initializer list"),
-        }
-    }
-
     pub fn for_quote(
         db: &'db dyn HirAnalysisDb,
         key: crate::analysis::semantic::SemanticInstanceKey<'db>,
@@ -2154,9 +2180,14 @@ impl<'db> ItemCode<'db> {
             expression,
             holes,
         )
+        .and_then(|value| value.with_elem_kinds(db).map_err(|reason| (None, reason)))
         .map_err(|(_, reason)| reason)
     }
 
+    /// Checks a quotation and counts its expanded nodes. The kind of each type
+    /// element is not taken yet: that expands every occurrence of a spliced
+    /// list, so the caller charges `expanded_nodes` first and then calls
+    /// `with_elem_kinds`.
     pub(crate) fn for_quote_with_kind(
         db: &'db dyn HirAnalysisDb,
         kind: common::generation::FrozenCodeKind,
@@ -2178,16 +2209,24 @@ impl<'db> ItemCode<'db> {
         value
             .validate_with_site(db, &mut rejected_operand)
             .map_err(|reason| (rejected_operand, reason))?;
-        let computed = value
-            .compute_elem_kinds(db)
-            .map_err(|reason| (None, reason))?;
-        if let CodeData::Template { elem_kinds, .. } = &mut value.data {
-            *elem_kinds = computed;
-        }
         value.expanded_nodes = value
             .expanded_node_count(db)
             .map_err(|reason| (None, reason))?;
         Ok(value)
+    }
+
+    /// Takes the kind of every type element of a freshly checked quotation.
+    /// The work is proportional to the number of occurrences, so it follows
+    /// the charge for `expanded_nodes`.
+    pub(crate) fn with_elem_kinds(
+        mut self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Result<Self, &'static str> {
+        let computed = self.compute_elem_kinds(db)?;
+        if let CodeData::Template { elem_kinds, .. } = &mut self.data {
+            *elem_kinds = computed;
+        }
+        Ok(self)
     }
 
     pub(crate) fn expanded_nodes(&self) -> usize {
@@ -2219,6 +2258,19 @@ impl<'db> ItemCode<'db> {
             CodeData::Template { elem_kinds, .. } => elem_kinds.to_vec(),
             CodeData::Concat { parts, .. } => parts.iter().flat_map(Self::elem_kinds).collect(),
             _ => Vec::new(),
+        }
+    }
+
+    /// The kinds of the distinct fragments this list is built from. Admission
+    /// depends on which kinds occur, not on how often, so it reads each shared
+    /// fragment once and never expands repeated occurrences.
+    fn distinct_elem_kinds(&self) -> Vec<common::generation::FrozenTyKind> {
+        match &self.data {
+            CodeData::Concat { parts, .. } => parts
+                .iter_distinct()
+                .flat_map(Self::distinct_elem_kinds)
+                .collect(),
+            _ => self.elem_kinds(),
         }
     }
 
@@ -2329,18 +2381,14 @@ impl<'db> ItemCode<'db> {
         use common::generation::{FrozenCode, FrozenHoleValue};
         match &self.data {
             CodeData::Empty { kind } => Ok(FrozenCode::Empty { kind: *kind }),
+            // The frozen list keeps the shape of the evaluated one, and each
+            // shared fragment is frozen once however often it occurs.
             CodeData::InitList(items) => Ok(FrozenCode::InitList(
-                items
-                    .iter()
-                    .map(|item| item.freeze_validated(db, header))
-                    .collect::<Result<Vec<_>, _>>()?,
+                items.try_map(|item| item.freeze_validated(db, header))?,
             )),
             CodeData::Concat { kind, parts } => Ok(FrozenCode::Concat {
                 kind: *kind,
-                parts: parts
-                    .iter()
-                    .map(|part| part.freeze_validated(db, header))
-                    .collect::<Result<Vec<_>, _>>()?,
+                parts: parts.try_map(|part| part.freeze_validated(db, header))?,
             }),
             CodeData::ConstructType { ty, inits } => Ok(FrozenCode::ConstructType {
                 ty: freeze_raw_ty(db, ty.ty(), header, ty.requesting_scope())?,
@@ -2457,8 +2505,9 @@ impl<'db> ItemCode<'db> {
         use common::generation::FrozenCodeKind;
         match &self.data {
             CodeData::Empty { .. } => return Ok(()),
+            // A fragment shared by several occurrences is checked once.
             CodeData::InitList(items) => {
-                for item in items {
+                for item in items.iter_distinct() {
                     if item.kind() != FrozenCodeKind::Expr {
                         return Err("init list entry must be `Code<Expr>`");
                     }
@@ -2467,7 +2516,7 @@ impl<'db> ItemCode<'db> {
                 return Ok(());
             }
             CodeData::Concat { kind, parts } => {
-                for part in parts {
+                for part in parts.iter_distinct() {
                     if part.kind() != *kind {
                         return Err("concatenated fragments must have the list kind");
                     }

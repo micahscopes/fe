@@ -9,7 +9,9 @@ use rustc_hash::FxHashMap;
 use salsa::{Durability, Setter};
 use url::Url;
 
-use crate::{InputDb, file::File, ingot::Stage, stdlib::is_embedded_builtin};
+use crate::{
+    InputDb, file::File, ingot::Stage, persistent_list::PersistentList, stdlib::is_embedded_builtin,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FrozenScalar {
@@ -207,14 +209,17 @@ pub enum FrozenCode {
     Empty {
         kind: FrozenCodeKind,
     },
-    /// Ordered list of field initializer expressions (`Code<Init>`).
-    InitList(Vec<FrozenCode>),
+    /// Ordered list of field initializer expressions (`Code<Init>`), one
+    /// `Code<Expr>` per occurrence.
+    InitList(PersistentList<FrozenCode>),
     /// Concatenation of list fragments of one kind (`Item`, `Arm`, `Where` or
-    /// `TyList`), built by `append`. Its parts are flat: none is itself a
-    /// concatenation or empty.
+    /// `TyList`), built by `append`. `parts` holds one template per occurrence,
+    /// in order; none is itself a concatenation or empty. Repeated occurrences
+    /// of one fragment share their storage: iterate with `parts.iter()` to
+    /// visit each occurrence, and use `parts.len()` for the count.
     Concat {
         kind: FrozenCodeKind,
-        parts: Vec<FrozenCode>,
+        parts: PersistentList<FrozenCode>,
     },
     /// Hygienic value constructor for a struct or tuple (`Code<Expr>`).
     ConstructType {
