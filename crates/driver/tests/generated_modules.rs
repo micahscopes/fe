@@ -224,7 +224,7 @@ fn assert_request_labels(
     diagnostic: &CompleteDiagnostic,
     expected: &[&str],
 ) {
-    let actual: Vec<_> = diagnostic
+    let mut actual: Vec<_> = diagnostic
         .sub_diagnostics
         .iter()
         .filter(|label| !label.is_primary())
@@ -797,11 +797,11 @@ pub const fn enum_answer() -> u256 {
             "{diagnostic:?}"
         );
         assert_request_labels(file, &source, diagnostic, &[NUMBER_REQUEST]);
-        let mut actual: Vec<_> = diagnostic
+        let actual: Vec<_> = diagnostic
             .sub_diagnostics
             .iter()
-            .filter_map(|label| label.span.as_ref())
-            .map(|span| {
+            .filter_map(|label| label.span.as_ref().map(|span| (label, span)))
+            .map(|(label, span)| {
                 (
                     usize::from(span.range.start()),
                     span_source(file, &source, span),
