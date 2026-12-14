@@ -380,11 +380,37 @@ impl super::Parse for ModScope {
         if parser.find_and_pop(SyntaxKind::Ident, ExpectedKind::Name(SyntaxKind::Mod))? {
             parser.bump();
         }
+        if parser.is_ident("with") {
+            return parse_provider_clause(parser, SyntaxKind::Mod);
+        }
         if parser.find_and_pop(SyntaxKind::LBrace, ExpectedKind::Body(SyntaxKind::Mod))? {
             parser.parse(ItemListScope::new(true))?;
         }
         Ok(())
     }
+}
+
+fn parse_provider_clause<S: TokenStream>(
+    parser: &mut Parser<S>,
+    parent: SyntaxKind,
+) -> Result<(), Recovery<ErrProof>> {
+    parser.bump();
+    parser.set_scope_recovery_stack(&[SyntaxKind::LParen, SyntaxKind::RParen]);
+    parser.set_newline_as_trivia(true);
+    if parser.find_and_pop(SyntaxKind::LParen, ExpectedKind::Unspecified)? {
+        parser.bump();
+        parser.parse_or_recover(PathScope::default())?;
+    }
+    if parser.find_and_pop(
+        SyntaxKind::RParen,
+        ExpectedKind::ClosingBracket {
+            bracket: SyntaxKind::RParen,
+            parent,
+        },
+    )? {
+        parser.bump();
+    }
+    Ok(())
 }
 
 define_scope! { ContractScope, Contract }
@@ -955,22 +981,7 @@ impl super::Parse for ImplScope {
         parse_type(parser, None)?;
 
         if is_impl_trait && parser.is_ident("with") {
-            parser.bump();
-            parser.set_scope_recovery_stack(&[SyntaxKind::LParen, SyntaxKind::RParen]);
-            parser.set_newline_as_trivia(true);
-            if parser.find_and_pop(SyntaxKind::LParen, ExpectedKind::Unspecified)? {
-                parser.bump();
-                parser.parse_or_recover(PathScope::default())?;
-            }
-            if parser.find_and_pop(
-                SyntaxKind::RParen,
-                ExpectedKind::ClosingBracket {
-                    bracket: SyntaxKind::RParen,
-                    parent: SyntaxKind::ImplTrait,
-                },
-            )? {
-                parser.bump();
-            }
+            parse_provider_clause(parser, SyntaxKind::ImplTrait)?;
             // A provider header has no body; its requirements follow the provider.
             parse_where_clause_opt(parser, ItemBlock::Absent)?;
             return Ok(());

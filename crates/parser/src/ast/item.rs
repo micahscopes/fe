@@ -69,6 +69,10 @@ impl Mod {
         support::token(self.syntax(), SK::Ident)
     }
 
+    pub fn generate_provider(&self) -> Option<super::Path> {
+        support::child(self.syntax())
+    }
+
     /// Returns the function's parameter list.
     pub fn items(&self) -> Option<ItemList> {
         support::child(self.syntax())
