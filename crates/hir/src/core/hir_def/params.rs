@@ -10,13 +10,15 @@ pub struct GenericArgListId<'db> {
     pub data: Vec<GenericArg<'db>>,
     #[returns(copy)]
     pub is_given: bool,
-    /// Set while a quotation's types are lowered where it is written and the
-    /// list holds a list splice `${..xs}`: the splice stands for a number of
-    /// arguments that is not known yet, so it has no element here. The arity and the
-    /// kind of the application that holds the list are decided where the list is
-    /// expanded.
-    #[returns(copy)]
-    pub open: bool,
+    /// Filled while a quotation's types are lowered where it is written, for
+    /// each list splice `${..xs}` in the list: the number of arguments of `data`
+    /// that stand before the splice, and the splice's index among the holes of
+    /// the quotation. A list splice stands for a number of arguments that is not
+    /// known yet, so it has no element in `data`. The arity and the kind of the
+    /// application that holds the list are decided where the list is expanded,
+    /// and the kind each argument after the splice must have is recorded by the
+    /// hole mapping as depending on the length of the list.
+    pub lists: Vec<(u16, u16)>,
     /// Where each argument was written; empty when argument `i` was written at
     /// index `i` of the syntax.
     pub origins: Vec<super::ElemOrigin<'db>>,
@@ -25,7 +27,13 @@ pub struct GenericArgListId<'db> {
 impl<'db> GenericArgListId<'db> {
     /// A list that holds every argument it stands for.
     pub fn plain(db: &'db dyn HirDb, data: Vec<GenericArg<'db>>, is_given: bool) -> Self {
-        Self::new(db, data, is_given, false, Vec::new())
+        Self::new(db, data, is_given, Vec::new(), Vec::new())
+    }
+
+    /// Whether the list holds a list splice whose length is not known where the
+    /// quotation is written.
+    pub fn open(self, db: &dyn HirDb) -> bool {
+        !self.lists(db).is_empty()
     }
 
     /// The origin of argument `idx`.

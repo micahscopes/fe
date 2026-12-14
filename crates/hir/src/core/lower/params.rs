@@ -10,16 +10,23 @@ impl<'db> GenericArgListId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::GenericArgList) -> Self {
         let mut args = Vec::new();
         let mut origins = Vec::new();
-        let mut open = false;
+        let mut lists = Vec::new();
         for (index, arg) in ast.into_iter().enumerate() {
             // `${..ts}` stands for each type of a `Code<TyList>`.
             if let ast::GenericArgKind::Type(type_arg) = arg.kind()
                 && let Some(ty) = type_arg.ty()
-                && matches!(ty.kind(), ast::TypeKind::QuoteHole(hole) if hole.is_spread())
+                && let ast::TypeKind::QuoteHole(hole) = ty.kind()
+                && hole.is_spread()
             {
-                // Where a quotation is written the list has no length yet: keep that
-                // in the list instead of reading the spread as no argument.
-                open |= ctxt.writer_side_types;
+                if ctxt.writer_side() {
+                    // Where a quotation is written the list has no length yet: the
+                    // list records the splice and what stands before it, instead of
+                    // reading the splice as no argument.
+                    use parser::ast::prelude::AstNode;
+                    let hole = ctxt.writer_hole(hole.syntax().text_range());
+                    lists.push((u16::try_from(args.len()).unwrap_or(u16::MAX), hole));
+                    continue;
+                }
                 let mut tys = Vec::new();
                 TypeId::lower_list_elem_into(ctxt, ty, Some(index), &mut tys);
                 for (ty, origin) in tys {
@@ -33,7 +40,7 @@ impl<'db> GenericArgListId<'db> {
                 origins.push(ElemOrigin::Written(index));
             }
         }
-        Self::new(ctxt.db(), args, true, open, kept_origins(origins))
+        Self::new(ctxt.db(), args, true, lists, kept_origins(origins))
     }
     pub(super) fn lower_ast_opt(
         ctxt: &mut FileLowerCtxt<'db>,

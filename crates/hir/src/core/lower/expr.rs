@@ -541,7 +541,12 @@ impl<'db> Expr<'db> {
         let Some(list) = quote.type_list() else {
             return Vec::new();
         };
-        let saved = std::mem::replace(&mut ctxt.f_ctxt.writer_side_types, true);
+        let holes = crate::core::meta::quote_holes(quote)
+            .unwrap_or_default()
+            .iter()
+            .map(|hole| hole.syntax().text_range())
+            .collect();
+        let saved = std::mem::replace(&mut ctxt.f_ctxt.writer_holes, Some(holes));
         let types = list
             .into_iter()
             .map(|ty| match ty.kind() {
@@ -549,7 +554,7 @@ impl<'db> Expr<'db> {
                 _ => Some(TypeId::lower_ast(ctxt.f_ctxt, ty)),
             })
             .collect();
-        ctxt.f_ctxt.writer_side_types = saved;
+        ctxt.f_ctxt.writer_holes = saved;
         types
     }
 

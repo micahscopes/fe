@@ -1803,10 +1803,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 // The charge covers every occurrence a spliced list stands for, so
                 // it comes before the kind of each occurrence is taken.
                 self.charge_steps(code.expanded_nodes(), origin)?;
-                let code = code.with_elem_kinds(self.db).map_err(|message| {
+                let code = code.with_elem_kinds(self.db).map_err(|refusal| {
                     CtfeError::InvalidOperation {
-                        origin,
-                        message: message.into(),
+                        origin: refusal.operand.map_or(origin, SemOrigin::Expr),
+                        message: refusal.message,
                     }
                 })?;
                 self.pack_charged_item_code(result_ty, code, origin)

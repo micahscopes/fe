@@ -206,18 +206,26 @@ pub enum TypeKind<'db> {
     Never,
     AuthoredField(AuthoredFieldType<'db>),
     /// A stand-in for what a quotation does not know where it is written: a
-    /// splice, or the destination's `Self`. It is printed by its source text
-    /// and carries the kind the quotation's current constraint gives it, never
-    /// a type the author did not write.
+    /// splice, a list splice in a tuple, or the destination's `Self`. It is
+    /// printed by its source text and has an open kind: only the position that
+    /// applies it constrains it where it is written, and the kind it is given
+    /// is taken from the value where that is known. It is never a type the
+    /// author did not write.
     QuotePlaceholder(IdentId<'db>, QuotePlaceholderRole),
 }
 
 /// What a `TypeKind::QuotePlaceholder` stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QuotePlaceholderRole {
-    /// A splice `${..}`: its kind is constrained by the operand.
-    Splice,
-    /// The destination's `Self` or one of its members: constrained by the subject.
+    /// A splice `${..}`. `hole` is its index among the holes of the quotation,
+    /// in source order, so that two holes with the same text stay distinct.
+    Splice { hole: u16 },
+    /// A list splice `${..xs}` that stands among the elements of a tuple type.
+    /// In an argument list a list splice is recorded by the list instead
+    /// (`GenericArgListId::lists`).
+    Spread { hole: u16 },
+    /// The destination's `Self` or one of its members: its kind and the kind
+    /// its position needs are judged where the fragment is spliced.
     Destination,
 }
 

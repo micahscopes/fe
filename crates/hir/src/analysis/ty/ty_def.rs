@@ -2801,8 +2801,8 @@ impl<'db> TyParam<'db> {
     }
 
     /// A stand-in for what a quotation does not know where it is written. It
-    /// has the kind its constraint gives it and the name its source text gives
-    /// it, so a kind error names the splice and not a type nobody wrote.
+    /// has an open kind (`Kind::Any`) and the name its source text gives it, so
+    /// a kind error names the splice and not a type nobody wrote.
     pub fn quote_placeholder(name: IdentId<'db>, kind: Kind<'db>, scope: ScopeId<'db>) -> Self {
         Self {
             name,

@@ -11,12 +11,19 @@ use crate::core::hir_def::{
 
 impl<'db> TypeId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Type) -> Self {
-        if ctxt.writer_side_types {
+        if ctxt.writer_side() {
             // Where the quotation is written a splice and the destination are
-            // not known: each is a placeholder named by its own text and held to
-            // the constraint that governs it, never a type the author did not write.
-            let role = if matches!(ast.kind(), ast::TypeKind::QuoteHole(_)) {
-                Some(QuotePlaceholderRole::Splice)
+            // not known: each is a placeholder named by its own text and of an
+            // open kind, never a type the author did not write. A splice records
+            // which hole it is, so that what its position expects of it can be
+            // kept with that hole.
+            let role = if let ast::TypeKind::QuoteHole(hole) = ast.kind() {
+                let hole_index = ctxt.writer_hole(hole.syntax().text_range());
+                Some(if hole.is_spread() {
+                    QuotePlaceholderRole::Spread { hole: hole_index }
+                } else {
+                    QuotePlaceholderRole::Splice { hole: hole_index }
+                })
             } else if starts_with_self(&ast) {
                 Some(QuotePlaceholderRole::Destination)
             } else {
@@ -133,8 +140,15 @@ impl<'db> TypeId<'db> {
         if let ast::TypeKind::QuoteHole(hole) = elem.kind()
             && hole.is_spread()
         {
-            if ctxt.writer_side_types {
-                // Where the quotation is written a list has no elements yet.
+            if ctxt.writer_side() {
+                // Where the quotation is written a list has no length yet. Among
+                // the elements of a tuple it stands as one placeholder; an
+                // argument list records it instead and does not call this.
+                let origin = match index {
+                    Some(index) => ElemOrigin::Written(index),
+                    None => ElemOrigin::Spliced(ctxt.generated_member_syntax(elem.syntax())),
+                };
+                out.push((Self::lower_ast(ctxt, elem), origin));
                 return;
             }
             match ctxt.current_hole(hole.syntax().text_range()) {
@@ -458,7 +472,7 @@ fn bind_generic_arg_list_to_scope<'db>(
         db,
         new_args,
         args.is_given(db),
-        args.open(db),
+        args.lists(db).clone(),
         args.origins(db).clone(),
     )
 }

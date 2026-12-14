@@ -350,9 +350,11 @@ const fn nested() -> Code<Ty> { quote type { Pair2<Option, u8> } }
 }
 
 #[test]
-fn a_placeholder_is_named_by_its_source_text_and_never_by_an_invented_unit() {
-    // A splice or `Self` is not known where the quotation is written. It is held
-    // to the constraint that governs it, and an error names it as written.
+fn a_placeholder_is_open_where_written_and_never_an_invented_unit() {
+    // A splice or `Self` is not known where the quotation is written, so it has no
+    // kind of its own there: it fits any position, a constructor's or a `*`'s, and the
+    // position is held to the value where the value is known (the hole mapping).
+    // Nothing is refused for the kind of a placeholder, and nothing names a unit.
     let source = r#"
 use core::meta::{Code, Ty, TyList, Type}
 
@@ -367,7 +369,7 @@ const fn splice_in_star() -> Code<Ty> { quote type { Option<Self> } }
 const fn qualified_destination() -> Code<Ty> { quote type { <Self as Shape>::Elem } }
 const fn qualified_in_list(_ h: Type) -> Code<TyList> { quote type { <${h} as Shape>::Elem, Self } }
 "#;
-    let diags = diags_of(
+    for (name, text) in diags_of(
         source,
         &[
             "splice_as_constructor",
@@ -378,20 +380,58 @@ const fn qualified_in_list(_ h: Type) -> Code<TyList> { quote type { <${h} as Sh
             "qualified_destination",
             "qualified_in_list",
         ],
-    );
-    let names = ["${h}", "${t}", "Self", "Self::Elem"];
-    for ((name, text), written) in diags.iter().take(4).zip(names) {
-        assert_eq!(text.matches("error[3-0001]").count(), 1, "{name}: {text}");
-        assert!(
-            text.contains(&format!(
-                "expected `(* -> *)` kind, but `{written}` has `*` kind"
-            )),
-            "{name}: {text}"
-        );
-        assert!(!text.contains("`()`"), "{name}: {text}");
-    }
-    for (name, text) in diags.iter().skip(4) {
+    ) {
         assert!(text.is_empty(), "{name}: {text}");
+    }
+}
+
+#[test]
+fn a_hole_fits_any_position_where_written_but_what_is_written_around_it_is_judged() {
+    // The same splice is accepted at a position of kind `*`, of kind `* -> *`, in a
+    // tuple, after a list splice and twice in one quotation: its kind is not known
+    // where the quotation is written. The types written next to it are still checked
+    // there, once: a name that does not exist, and an application the handwritten
+    // twin refuses.
+    let source = r#"
+use core::meta::{Code, Ty, TyList, Type}
+
+struct Pair2<A, B> { first: A, second: B }
+struct Hk<F, U> where F: * -> * { val: F<U> }
+struct Q<A, F> where F: * -> * { a: A, f: F<u8> }
+
+const fn at_star(_ h: Type) -> Code<Ty> { quote type { Pair2<${h}, u8> } }
+const fn at_constructor(_ h: Type) -> Code<Ty> { quote type { Hk<${h}, u8> } }
+const fn in_tuple(_ t: Code<Ty>) -> Code<Ty> { quote type { (u8, ${t}) } }
+const fn list_in_tuple(_ ts: Code<TyList>) -> Code<Ty> { quote type { (u8, ${..ts}) } }
+const fn after_list(_ ts: Code<TyList>, _ h: Type) -> Code<Ty> { quote type { Q<${..ts}, ${h}> } }
+const fn at_both(_ h: Type) -> Code<Ty> { quote type { Pair2<${h}, Hk<${h}, u8>> } }
+const fn unknown_beside(_ h: Type) -> Code<Ty> { quote type { Pair2<${h}, NoSuchType> } }
+const fn wrong_beside(_ h: Type) -> Code<Ty> { quote type { Pair2<${h}, Hk<u8, u8>> } }
+"#;
+    for (name, text) in diags_of(
+        source,
+        &[
+            "at_star",
+            "at_constructor",
+            "in_tuple",
+            "list_in_tuple",
+            "after_list",
+            "at_both",
+            "unknown_beside",
+            "wrong_beside",
+        ],
+    ) {
+        match name.as_str() {
+            "unknown_beside" => {
+                assert_eq!(text.matches("error[").count(), 1, "{name}: {text}");
+                assert_eq!(text.matches("error[2-0002]").count(), 1, "{name}: {text}");
+            }
+            "wrong_beside" => {
+                assert_eq!(text.matches("error[").count(), 1, "{name}: {text}");
+                assert_eq!(text.matches("error[3-0001]").count(), 1, "{name}: {text}");
+            }
+            _ => assert!(text.is_empty(), "{name}: {text}"),
+        }
     }
 }
 
