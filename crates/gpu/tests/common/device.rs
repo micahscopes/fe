@@ -66,8 +66,11 @@ fn read_back(g: &Gpu, staging: &wgpu::Buffer) -> Vec<u32> {
     slot.lock().unwrap().take().expect("map callback ran").expect("map ok");
     let view = staging.slice(..).get_mapped_range();
     let out: Vec<u32> = view
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
         .collect();
     drop(view);
     staging.unmap();

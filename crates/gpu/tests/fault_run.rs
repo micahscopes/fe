@@ -201,7 +201,7 @@ fn f1_checked_add_one() {
     near[10] = u32::MAX - 1;
     let mut bad = ok.clone();
     bad[700] = u32::MAX;
-    let add = |x: u32| overflow(x.checked_add(1)).map(|v| v);
+    let add = |x: u32| overflow(x.checked_add(1));
     run_cases(
         "fault_add_one.fe",
         "main",
@@ -297,9 +297,7 @@ fn f5_load_past_the_end() {
     };
     run_cases("fault_load_past_end.fe", "load_next", vec![past]);
     let mut want = out_buf();
-    for i in 0..N - 1 {
-        want[i] = src[i + 1];
-    }
+    want[..N - 1].copy_from_slice(&src[1..N]);
     let guarded = Case {
         name: "F5_load_next_guarded",
         buffers: BTreeMap::from([(0, src), (1, out_buf())]),

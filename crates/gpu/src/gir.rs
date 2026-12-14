@@ -266,8 +266,8 @@ pub enum Stmt {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComputeEntry {
-    /// The kernel function, taking a single by-value struct or value parameter.
-    pub kernel: FuncId,
+    /// The kernel function, with its buffer interface checked by lowering.
+    pub(crate) kernel: FuncId,
 }
 
 /// How a stage uses a buffer. WGSL has no write-only storage, so a buffer that is written is
@@ -298,7 +298,7 @@ pub struct Manifest {
     pub status: bool,
 }
 
-/// The kinds of fault, with the numbers the front end gives them.
+/// The kinds of fault reported by GPU code.
 ///
 /// The normalized body names no number: an operation with `Overflow::Checked`, a division,
 /// a `CheckIndex` statement and an `assert` failure (`FailReason::Assert`) each imply one. The
@@ -308,18 +308,20 @@ pub struct Manifest {
 /// (`crates/codegen/src/sonatina/lower_runtime.rs`, `PANIC_INDEX_OUT_OF_BOUNDS`). That file
 /// keeps its constants private, and this crate does not depend on it, so they are repeated here.
 /// A message of an `assert` has no number: a failing `assert` with a message gets the code of
-/// one without.
+/// one without. Executed `Unreachable` terminators use a separate GPU status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FaultKind {
     AssertFailed,
+    Unreachable,
     Overflow,
     DivisionByZero,
     IndexOutOfBounds,
 }
 
 impl FaultKind {
-    pub const ALL: [FaultKind; 4] = [
+    pub const ALL: [FaultKind; 5] = [
         FaultKind::AssertFailed,
+        FaultKind::Unreachable,
         FaultKind::Overflow,
         FaultKind::DivisionByZero,
         FaultKind::IndexOutOfBounds,
@@ -329,6 +331,7 @@ impl FaultKind {
     pub const fn code(self) -> u32 {
         match self {
             FaultKind::AssertFailed => 0x01,
+            FaultKind::Unreachable => 0x02,
             FaultKind::Overflow => 0x11,
             FaultKind::DivisionByZero => 0x12,
             FaultKind::IndexOutOfBounds => 0x32,
@@ -352,12 +355,23 @@ pub struct Stage {
 pub struct Module {
     pub structs: Vec<StructDef>,
     pub functions: Vec<Function>,
+    /// Struct layouts reserved for function-local enum storage.
+    pub enum_structs: std::collections::HashSet<StructId>,
     pub entry: Option<ComputeEntry>,
     /// Set for a compute stage written as an entry with buffer abilities.
     pub stage: Option<Stage>,
 }
 
 impl Module {
+    pub(crate) fn contains_enum(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Array { elem, .. } => self.contains_enum(elem),
+            Ty::Struct(id) => self.enum_structs.contains(id)
+                || self.structs[*id].fields.iter().any(|(_, field)| self.contains_enum(field)),
+            _ => false,
+        }
+    }
+
     pub fn add_struct(&mut self, name: &str, fields: Vec<(String, Ty)>) -> StructId {
         self.structs.push(StructDef {
             name: name.to_string(),

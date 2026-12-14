@@ -9,8 +9,7 @@
 mod common;
 
 use common::cases::{Case, butterfly, fixed_add, orbit_step};
-use fe_gpu::gir::ComputeEntry;
-use fe_gpu::lower::{Options, lower_function_with};
+use fe_gpu::lower::{Options, lower_scalar_kernel_with};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -53,10 +52,9 @@ fn layout_of(text: &str) -> Layout {
 fn entry_text(k: &Kernel) -> String {
     common::with_fixture(k.fixture, |db, top_mod| {
         let f = common::find_func(db, top_mod, k.name).expect("kernel");
-        let lowered = lower_function_with(db, f, Options::default()).unwrap_or_else(|e| panic!("{e}"));
-        let mut module = lowered.module.clone();
-        module.entry = Some(ComputeEntry { kernel: lowered.root });
-        fe_gpu::wgsl::print_module(&module).expect("print entry")
+        let lowered = lower_scalar_kernel_with(db, f, Options::default())
+            .unwrap_or_else(|e| panic!("{e}"));
+        fe_gpu::wgsl::print_module(&lowered.module).expect("print entry")
     })
 }
 
@@ -215,7 +213,13 @@ fn dispatch(
     g.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
     slot.lock().unwrap().take().expect("map callback ran").expect("map ok");
     let view = staging.slice(..).get_mapped_range();
-    let out: Vec<u32> = view.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let out: Vec<u32> = view
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect();
     drop(view);
     staging.unmap();
     if status {
@@ -376,8 +380,9 @@ fn gpu_run() {
         assert!(cases.len() >= 1000);
         for (variant, text) in [("own", own), ("naga", naga_text)] {
             let row = run_variant(k, variant, &text, &cases, &mut adapter);
-            if adapter.is_some() && rows.is_empty() {
-                let a = adapter.as_ref().unwrap();
+            if let Some(a) = adapter.as_ref()
+                && rows.is_empty()
+            {
                 println!(
                     "ADAPTER name={} backend={} device_type={} driver={}",
                     a.name, a.backend, a.device_type, a.driver
@@ -418,9 +423,9 @@ fn gpu_run() {
     )
     .unwrap();
     for (i, r) in rows.iter().enumerate() {
-        write!(
+        writeln!(
             json,
-            "    {{\"kernel\": \"{}\", \"variant\": \"{}\", \"bytes\": {}, \"cases\": {}, \"mismatches\": {}, \"module_ms\": {}, \"pipeline_ms\": {}, \"first_dispatch_ms\": {}, \"module_ms_min\": {:.3}, \"pipeline_ms_min\": {:.3}, \"first_dispatch_ms_min\": {:.3}}}{}\n",
+            "    {{\"kernel\": \"{}\", \"variant\": \"{}\", \"bytes\": {}, \"cases\": {}, \"mismatches\": {}, \"module_ms\": {}, \"pipeline_ms\": {}, \"first_dispatch_ms\": {}, \"module_ms_min\": {:.3}, \"pipeline_ms_min\": {:.3}, \"first_dispatch_ms_min\": {:.3}}}{}",
             r.kernel,
             r.variant,
             r.bytes,

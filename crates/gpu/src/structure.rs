@@ -128,6 +128,9 @@ struct Ctx<'a> {
     emitted: Vec<u32>,
 }
 
+type ChainBase<'ctx, 'closure> =
+    dyn FnMut(&mut Ctx<'ctx>, &mut Vec<Frame>) -> Result<Vec<Stmt>, StructureError> + 'closure;
+
 fn succs(t: &Term) -> Vec<usize> {
     match t {
         Term::Goto(a) => vec![*a],
@@ -431,7 +434,7 @@ impl<'a> Ctx<'a> {
         &mut self,
         ys: &[usize],
         frames: &mut Vec<Frame>,
-        base: &mut dyn FnMut(&mut Self, &mut Vec<Frame>) -> Result<Vec<Stmt>, StructureError>,
+        base: &mut ChainBase<'a, '_>,
     ) -> Result<Vec<Stmt>, StructureError> {
         let Some((&y, rest)) = ys.split_first() else {
             return base(self, frames);
@@ -558,7 +561,7 @@ impl<'a> Ctx<'a> {
     /// Statements that transfer control from the current position to the frame at `target_idx`.
     fn transfer(
         &mut self,
-        frames: &mut Vec<Frame>,
+        frames: &mut [Frame],
         target_idx: usize,
         kind: Kind,
     ) -> Result<Vec<Stmt>, StructureError> {

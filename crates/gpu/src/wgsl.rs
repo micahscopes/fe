@@ -212,7 +212,7 @@ pub fn print_module_with_stats(m: &Module) -> Result<(String, PrintStats), Print
     }
     for (i, s) in m.structs.iter().enumerate() {
         let mut fnames = std::collections::HashSet::new();
-        write!(out, "struct {} {{\n", p.struct_names[i]).unwrap();
+        writeln!(out, "struct {} {{", p.struct_names[i]).unwrap();
         for (fname, ty) in &s.fields {
             let n = unique(&mut fnames, fname);
             writeln!(out, "  {}: {},", n, p.ty(ty)).unwrap();
@@ -344,14 +344,21 @@ impl<'m> Printer<'m> {
         writeln!(out, "  if id.x >= arrayLength(&input) {{").unwrap();
         writeln!(out, "    return;").unwrap();
         writeln!(out, "  }}").unwrap();
-        writeln!(
-            out,
-            "  output[id.x] = {}({});",
-            self.func_names[kernel],
-            args.join(", ")
-        )
-        .unwrap();
-        self.store_status(kernel, out);
+        let call = format!("{}({})", self.func_names[kernel], args.join(", "));
+        if let (Some(fault), Some((_, status))) = (&self.fault, &self.status)
+            && self.may_fault[kernel]
+        {
+            // A forwarded return expression can operate on a callee's zero fallback.
+            let result = unique(names, "result");
+            writeln!(out, "  let {result} = {call};").unwrap();
+            writeln!(out, "  if {fault} != 0u {{").unwrap();
+            writeln!(out, "    atomicStore(&{status}.code, {fault});").unwrap();
+            writeln!(out, "    return;").unwrap();
+            writeln!(out, "  }}").unwrap();
+            writeln!(out, "  output[id.x] = {result};").unwrap();
+        } else {
+            writeln!(out, "  output[id.x] = {call};").unwrap();
+        }
         writeln!(out, "}}").unwrap();
         Ok(())
     }

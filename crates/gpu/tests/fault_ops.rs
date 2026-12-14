@@ -187,7 +187,7 @@ fn signed_32() {
         I32_EDGES
             .iter()
             .copied()
-            .chain((0..3000).map(|k| (k as i32).wrapping_mul(0x9E37_79B1u32 as i32)))
+            .chain((0i32..3000).map(|k| k.wrapping_mul(0x9E37_79B1u32 as i32)))
             .map(|a| (vec![i(a)], overflow(a.checked_neg(), i)))
             .collect(),
     );

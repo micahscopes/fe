@@ -1,7 +1,6 @@
 mod common;
 
-use fe_gpu::gir::ComputeEntry;
-use fe_gpu::lower::{Options, lower_function_with};
+use fe_gpu::lower::{Options, lower_function_with, lower_scalar_kernel_with};
 use fe_gpu::wgsl::print_module_with_stats;
 use std::fmt::Write;
 
@@ -25,14 +24,19 @@ fn measure(
 ) -> Row {
     common::with_fixture(fixture, |db, top_mod| {
         let f = common::find_func(db, top_mod, kernel).expect("kernel");
-        let lowered = lower_function_with(db, f, options).unwrap_or_else(|e| panic!("{e}"));
-        let module = lowered.module.clone();
+        let lowered = if write_files {
+            lower_scalar_kernel_with(db, f, options)
+        } else {
+            lower_function_with(db, f, options)
+        }
+        .unwrap_or_else(|e| panic!("{e}"));
+        let mut module = lowered.module;
+        let entry = module.entry.take();
         let (own, print_stats) = print_module_with_stats(&module).expect("print");
         let naga_text = common::naga_roundtrip(&own).unwrap_or_else(|e| panic!("naga: {e}"));
         if write_files {
-            let mut with_entry = module.clone();
-            with_entry.entry = Some(ComputeEntry { kernel: lowered.root });
-            let (entry_text, _) = print_module_with_stats(&with_entry).expect("print entry");
+            module.entry = entry;
+            let (entry_text, _) = print_module_with_stats(&module).expect("print entry");
             common::naga_roundtrip(&entry_text).unwrap_or_else(|e| panic!("naga (entry): {e}"));
             if let Some(out_dir) = common::out_dir() {
                 let dir = out_dir.join("wgsl");
@@ -80,9 +84,9 @@ fn metrics() {
             "{prefix} {} own_bytes={} naga_bytes={} functions={} statements={} flag_exits={} max_params={}",
             r.kernel, r.own_bytes, r.naga_bytes, r.functions, r.statements, r.flag_exits, r.max_params
         );
-        write!(
+        writeln!(
             json,
-            "  {{\"kernel\": \"{}\", \"variant\": \"{}\", \"own_bytes\": {}, \"naga_bytes\": {}, \"functions\": {}, \"statements\": {}, \"flag_exits\": {}, \"max_params\": {}}}{}\n",
+            "  {{\"kernel\": \"{}\", \"variant\": \"{}\", \"own_bytes\": {}, \"naga_bytes\": {}, \"functions\": {}, \"statements\": {}, \"flag_exits\": {}, \"max_params\": {}}}{}",
             r.kernel, r.variant, r.own_bytes, r.naga_bytes, r.functions, r.statements, r.flag_exits, r.max_params,
             if i + 1 == rows.len() { "" } else { "," }
         )

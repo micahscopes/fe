@@ -5,9 +5,8 @@
 //!    for both `N = 8` (3 stages, primitive root 9) and `N = 16` (4 stages, primitive root 3)
 //!    over `F_17` with 0 mismatches against an independent O(N^2) Rust DFT oracle in both the
 //!    GIR interpreter and the Vulkan GPU adapter (`llvmpipe`).
-//! 3. Three Transform-to-GPU lowering refusals (`refused_struct_buffer`,
-//!    `refused_unroll_for_loop`, `refused_closure`) pass front-end diagnostics under `Target::Gpu`
-//!    and fail in `fe_gpu::lower::lower_function` with the expected diagnostics.
+//! 3. GPU lowering rejects the `Pair32` buffer element and the GIR interpreter executes
+//!    an annotated range loop and a closure call.
 
 mod common;
 
@@ -17,8 +16,8 @@ use ::common::stdlib::HasBuiltinCore;
 use common::rng::Rng;
 use common::{device, find_func, naga_roundtrip, with_fixture, with_source};
 use driver::DriverDataBase;
-use fe_gpu::gir::{Access, Binding, Manifest, Module, Ty};
-use fe_gpu::interp::{Dispatch, StageState, run_dispatch};
+use fe_gpu::gir::{Access, Binding, Manifest, Module, Ty, Val};
+use fe_gpu::interp::{Dispatch, StageState, run, run_dispatch};
 use fe_gpu::lower::{Options, lower_function, lower_function_with};
 use salsa::Setter;
 use std::collections::BTreeMap;
@@ -178,8 +177,9 @@ fn verify_ntt_entry(entry_name: &str) {
         );
 
         // N = 8 test vectors over F_17 (w = 9, 3 Stockham stages).
+        type NttCase<'a> = (&'a str, Vec<u32>, Option<Vec<u32>>);
         let mut rng8 = Rng(0x1708_2026);
-        let cases_n8: Vec<(&str, Vec<u32>, Option<Vec<u32>>)> = vec![
+        let cases_n8: Vec<NttCase<'_>> = vec![
             (
                 "impulse",
                 vec![0, 1, 0, 0, 0, 0, 0, 0],
@@ -306,7 +306,7 @@ fn ntt_stage_monomorphic_control_matches_dft_oracle() {
 }
 
 #[test]
-fn transform_to_gpu_lowering_refusals_are_pinned() {
+fn transform_to_gpu_lowering_probes() {
     with_fixture("ntt_stage.fe", |db, top_mod| {
         let f_struct = find_func(db, top_mod, "refused_struct_buffer")
             .expect("refused_struct_buffer");
@@ -321,23 +321,13 @@ fn transform_to_gpu_lowering_refusals_are_pinned() {
             "{err_struct}"
         );
 
-        let f_unroll = find_func(db, top_mod, "refused_unroll_for_loop")
-            .expect("refused_unroll_for_loop");
-        let err_unroll = lower_function(db, f_unroll)
-            .err()
-            .expect("refused_unroll_for_loop must fail lowering")
-            .to_string();
-        println!("NTT_REFUSED_UNROLL_FOR_LOOP {err_unroll}");
-        assert!(err_unroll.contains("projection"), "{err_unroll}");
-
-        let f_closure = find_func(db, top_mod, "refused_closure")
-            .expect("refused_closure");
-        let err_closure = lower_function(db, f_closure)
-            .err()
-            .expect("refused_closure must fail lowering")
-            .to_string();
-        println!("NTT_REFUSED_CLOSURE {err_closure}");
-        assert!(err_closure.contains("not a function"), "{err_closure}");
+        for (name, expected) in [("annotated_range_sum", 33), ("closure_call", 6)] {
+            let func = find_func(db, top_mod, name).unwrap_or_else(|| panic!("missing {name}"));
+            let lowered = lower_function(db, func).unwrap_or_else(|err| panic!("{err}"));
+            let output = run(&lowered.module, lowered.root, vec![Val::U32(5)])
+                .unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert_eq!(output.ret, Some(Val::U32(expected)), "{name}");
+        }
     });
 }
 

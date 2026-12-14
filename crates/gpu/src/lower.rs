@@ -20,6 +20,9 @@
 //!   (`NormalizedBody::carrier_target`) wherever it is used. A `mut`
 //!   parameter is an access parameter, passed by reference. A view of a place
 //!   is read as the place.
+//! * A read-only projection of private function storage or of an admitted
+//!   grant, with an inert slide, returns a snapshot at the yield. The caller
+//!   holds that data in a local place for the grant.
 //! * Operators on primitives are built-in operations that carry their
 //!   overflow behaviour. The only callees the lowering takes for operations are the numeric
 //!   externs of the core library (`__add_u32`, ...), as the front end resolves them; every
@@ -27,38 +30,53 @@
 //! * What can fault becomes a test and `Stmt::Fault(code)` (`FaultKind` has the codes): an
 //!   operation with `Overflow::Checked`, a division or remainder by zero (in both overflow
 //!   modes), a signed `MIN / -1` in checked mode, a `CheckIndex` statement, an access of a
-//!   stage buffer at or past its length, and a `Fail` terminator. The only test left out is that
-//!   of an index into a fixed array that is a compile-time constant below its length. How a
-//!   fault propagates is the printer's business: GIR has the abort of the invocation.
+//!   stage buffer at or past its length, and a `Fail` terminator. Tests decided from literals
+//!   are folded during lowering. How a fault propagates is the printer's business: GIR has
+//!   the abort of the invocation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use common::diagnostics::Span;
 use hir::analysis::{
     diagnostics::SpannedHirAnalysisDb,
     semantic::{
-        BinaryOp as SBinaryOp, EvalOutcome, NDataPath, NDataProjection, NExpr, NIndex, NOperand,
-        NPlace, NPlaceBase, NRootId, NRootKind, NStatementKind, NSuccessor, NTerminatorKind,
-        FailReason, NValueDefinition, NValueId, NormalizedBody, Overflow, SConst, SemConstId, SemConstScalar,
-        SemConstValue, SemanticInstance, SemanticInstanceKey, UnaryOp as SUnaryOp, CarrierBase,
-        check_semantic_accesses, eval_const_ref, normalize_runtime_semantic_body,
-        root_semantic_instance_key,
+        BinaryOp as SBinaryOp, CarrierBase, DropStep, EvalOutcome, ExecutableBlock, FailReason,
+        NBlock, NDataPath, NDataProjection, NDropTarget, NExpr, NIndex, NOperand, NPlace,
+        NPlaceBase, NRootId, NRootKind, NStatementKind, NSuccessor, NTerminatorKind,
+        NValueDefinition, NValueId, NormalizedBody, Overflow, RuntimeNormalizedArtifacts,
+        SConst, SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticInstance,
+        SemanticInstanceKey, UnaryOp as SUnaryOp, VariantIndex,
+        capability::semantics::contains_capability, check_semantic_accesses,
+        diagnostics::span_for_origin_from_body, eval_const_ref, normalize_runtime_semantic_body,
+        root_semantic_instance_key, runtime_drop_elaboration,
+        typed_body_template,
     },
     ty::{
+        adt_def::AdtRef,
         corelib::{
-            NumericExternIntrinsic, RuntimeBuiltinFuncKind, concrete_usize, core_numeric_const_intrinsic,
-            resolve_std_trait, runtime_builtin_func_kind,
+            NumericExternIntrinsic, RuntimeBuiltinFuncKind, concrete_usize,
+            core_numeric_const_intrinsic, resolve_std_trait, runtime_builtin_func_kind,
         },
+        drop_glue::{adt_drop_impl, implements_drop},
+        provider::AddressSpace,
+        shape::Shape,
         ty_check::{BodyOwner, EffectParamSite, LocalBinding},
-        ty_def::{CapabilityKind, PrimTy, TyBase, TyData, TyId},
+        ty_def::{
+            BorrowKind, CapabilityKind, ClosureDef, ClosureTy, PrimTy, TyBase, TyData, TyId,
+        },
     },
 };
 use hir::hir_def::attr::ArithmeticMode;
 use hir::hir_def::{ArithBinOp, CompBinOp, Func};
 use hir::semantic::EffectEnvView;
+use hir::span::LazySpan;
 use num_traits::ToPrimitive;
 
 use crate::gir::*;
 use crate::structure::{Cfg, CfgBlock, Term, structure};
+
+const UNSUPPORTED_PROJECTION_SHAPE: &str =
+    "only a single read-only projection of represented data is supported";
 
 /// A reason a function could not be lowered, naming the function.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,6 +227,7 @@ pub fn stage_manifest<'db>(
     }))
 }
 
+/// Lower an ordinary function or an effect-based compute stage.
 pub fn lower_function_with<'db>(
     db: &'db dyn SpannedHirAnalysisDb,
     func: Func<'db>,
@@ -228,16 +247,13 @@ pub fn lower_function_with<'db>(
         message: format!("no root semantic instance: {e:?}"),
     })?;
     let inst = SemanticInstance::new(db, key);
-    let mut lw = Lowerer {
-        db,
-        options,
-        module: Module::default(),
-        structs: HashMap::new(),
-        funcs: HashMap::new(),
-        stats: LowerStats::default(),
-        manifest: manifest.clone(),
-        buf_writers: HashSet::new(),
-    };
+    if inst.return_shape(db).is_some() {
+        return Err(LowerDiag {
+            function: fname,
+            message: "a projection can only be lowered as a callee".into(),
+        });
+    }
+    let mut lw = Lowerer::new(db, options, manifest.clone());
     let root = lw.lower_instance(inst)?;
     // Whether a fault is reachable from the root decides whether the shader has a status binding.
     let mut manifest = manifest;
@@ -262,6 +278,46 @@ pub fn lower_function_with<'db>(
     })
 }
 
+/// Lower a function as a scalar test kernel with host input and output buffers.
+pub fn lower_scalar_kernel_with<'db>(
+    db: &'db dyn SpannedHirAnalysisDb,
+    func: Func<'db>,
+    options: Options,
+) -> Result<Lowered, LowerDiag> {
+    let mut lowered = lower_function_with(db, func, options)?;
+    let kernel = &lowered.module.functions[lowered.root];
+    let fail = |message: &str| LowerDiag {
+        function: func_name(db, func),
+        message: func.span().name().resolve(db).map_or_else(
+            || message.to_string(),
+            |span| format!("{}: {message}", source_location(db, &span)),
+        ),
+    };
+    if kernel
+        .ret
+        .as_ref()
+        .is_some_and(|ty| lowered.module.contains_enum(ty))
+        || kernel
+            .params
+            .iter()
+            .any(|p| lowered.module.contains_enum(&p.ty))
+    {
+        return Err(fail("enum values cannot be used in compute entry buffers"));
+    }
+    if lowered.manifest.is_some() {
+        return Err(fail("a scalar test kernel uses the input and output buffers of its wrapper"));
+    }
+    if kernel.ret.is_none() {
+        return Err(fail("a scalar test kernel must return a represented value"));
+    }
+    if kernel.params.iter().any(|p| p.by_ref) {
+        return Err(fail("a scalar test kernel takes its parameters by value"));
+    }
+    lowered.module.entry = Some(ComputeEntry {
+        kernel: lowered.root,
+    });
+    Ok(lowered)
+}
 
 fn func_name<'db>(db: &'db dyn SpannedHirAnalysisDb, func: Func<'db>) -> String {
     func.name(db)
@@ -273,8 +329,70 @@ fn func_name<'db>(db: &'db dyn SpannedHirAnalysisDb, func: Func<'db>) -> String 
 fn owner_name<'db>(db: &'db dyn SpannedHirAnalysisDb, owner: BodyOwner<'db>) -> String {
     match owner {
         BodyOwner::Func(f, _) => func_name(db, f),
+        BodyOwner::Closure { .. } => "closure".into(),
         other => format!("{other:?}"),
     }
+}
+
+fn closure_name<'db>(db: &'db dyn SpannedHirAnalysisDb, def: ClosureDef<'db>) -> String {
+    let parent = def
+        .body
+        .containing_func(db)
+        .map_or_else(|| "<unknown>".into(), |func| func_name(db, func));
+    let name = format!("{parent}::closure");
+    let Some(span) = def.expr.span(def.body).resolve(db) else {
+        return name;
+    };
+    format!("{name} at {}", source_location(db, &span))
+}
+
+fn source_location(db: &dyn SpannedHirAnalysisDb, span: &Span) -> String {
+    let text = span.file.text(db);
+    let start = usize::from(span.range.start());
+    let before = &text[..start];
+    let line = before.bytes().filter(|&byte| byte == b'\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap().chars().count() + 1;
+    let path = span.file.path(db);
+    let url = span.file.url(db);
+    let path = path
+        .as_ref()
+        .map(|path| path.as_str())
+        .or_else(|| {
+            url.as_ref()
+                .and_then(|url| url.path_segments()?.next_back())
+        })
+        .unwrap_or("<source>");
+    format!("{path}:{line}:{column}")
+}
+
+fn closure_capture_error<'db>(
+    db: &'db dyn SpannedHirAnalysisDb,
+    closure: ClosureTy<'db>,
+    index: usize,
+    reason: String,
+) -> String {
+    let def = closure.def(db);
+    let name = BodyOwner::closure_parent(db, def).and_then(|parent| {
+        let template = typed_body_template(db, parent);
+        let body = &template.body;
+        let capture = body.closure_info(def.expr)?.captures.get(index)?;
+        body.references_by_binding(capture.binding)
+            .into_iter()
+            .find_map(|expr| {
+                let span = body
+                    .expr_binding_def_span_in_body(db, def.body, expr)?
+                    .resolve(db)?;
+                let start = usize::from(span.range.start());
+                let end = usize::from(span.range.end());
+                let name = span.file.text(db).get(start..end)?;
+                (!name.is_empty()).then_some(name)
+            })
+    });
+    let capture = name.map_or_else(
+        || format!("capture {index}"),
+        |name| format!("capture `{name}` (index {index})"),
+    );
+    format!("{} {capture}: {reason}", closure_name(db, def))
 }
 
 type LResult<T> = Result<T, String>;
@@ -284,12 +402,39 @@ struct Lowerer<'db> {
     options: Options,
     module: Module,
     structs: HashMap<TyId<'db>, StructId>,
+    enums: HashMap<StructId, EnumLayout<'db>>,
+    laying_out: HashSet<TyId<'db>>,
     funcs: HashMap<SemanticInstanceKey<'db>, (FuncId, bool)>,
     stats: LowerStats,
     /// The buffers of the stage being lowered; none when the root is not a stage.
     manifest: Option<Manifest>,
     /// The functions that write a buffer, directly or through a callee.
     buf_writers: HashSet<FuncId>,
+    /// The functions that contain a loop, directly or through a callee.
+    looping: HashSet<FuncId>,
+}
+
+struct EnumLayout<'db> {
+    variants: Vec<Option<VariantLayout<'db>>>,
+}
+
+struct VariantLayout<'db> {
+    first: usize,
+    fields: Vec<TyId<'db>>,
+}
+
+fn variant_is_possible<'db>(
+    db: &'db dyn SpannedHirAnalysisDb,
+    inst: SemanticInstance<'db>,
+    ty: TyId<'db>,
+    index: usize,
+) -> bool {
+    !ty.is_enum_variant_uninhabited_in(
+        db,
+        index,
+        Some(inst.key(db).owner(db).scope()),
+        inst.assumptions(db),
+    )
 }
 
 /// How a value of the normalized body is represented.
@@ -308,6 +453,8 @@ enum Slot<'db> {
     /// A `mut` or `ref` access; the place it reaches is resolved where the
     /// access is used.
     Carrier,
+    /// Caller-local storage holding the data of a read-only grant.
+    Grant(usize),
 }
 
 /// How a root (addressable storage) of the normalized body is represented.
@@ -380,15 +527,37 @@ impl PrimOp {
 }
 
 impl<'db> Lowerer<'db> {
+    fn new(db: &'db dyn SpannedHirAnalysisDb, options: Options, manifest: Option<Manifest>) -> Self {
+        Self {
+            db,
+            options,
+            module: Module::default(),
+            structs: HashMap::new(),
+            enums: HashMap::new(),
+            laying_out: HashSet::new(),
+            funcs: HashMap::new(),
+            stats: LowerStats::default(),
+            manifest,
+            buf_writers: HashSet::new(),
+            looping: HashSet::new(),
+        }
+    }
+
     fn lower_instance(&mut self, inst: SemanticInstance<'db>) -> Result<FuncId, LowerDiag> {
-        let key = inst.key(self.db);
-        let name = owner_name(self.db, key.owner(self.db));
+        let db = self.db;
+        let key = inst.key(db);
+        let owner = key.owner(db);
+        let name = owner_name(db, owner);
+        let diagnostic_name = || match owner {
+            BodyOwner::Closure { def, .. } => closure_name(db, def),
+            _ => name.clone(),
+        };
         if let Some(&(id, done)) = self.funcs.get(&key) {
             if done {
                 return Ok(id);
             }
             return Err(LowerDiag {
-                function: name,
+                function: diagnostic_name(),
                 message: "the call graph has a cycle (recursion), which is not supported".into(),
             });
         }
@@ -401,9 +570,13 @@ impl<'db> Lowerer<'db> {
         });
         self.funcs.insert(key, (id, false));
         let (f, writes) = self.lower_body(inst, &name).map_err(|message| LowerDiag {
-            function: name.clone(),
+            function: diagnostic_name(),
             message,
         })?;
+        // Callees are finalized first because lowering rejects recursion.
+        if self.options.forward_temps && stmts_may_loop(&f.body, &self.looping) {
+            self.looping.insert(id);
+        }
         self.module.functions[id] = f;
         if writes {
             self.buf_writers.insert(id);
@@ -417,9 +590,90 @@ impl<'db> Lowerer<'db> {
         let db = self.db;
         let key = inst.key(db);
         let owner = key.owner(db);
-        let BodyOwner::Func(func, _) = owner else {
-            return Err("only functions can be lowered".into());
+        let func = match owner {
+            BodyOwner::Func(func, _) => Some(func),
+            BodyOwner::Closure { ty, .. } => {
+                if let Some(index) = ty
+                    .params(db)
+                    .iter()
+                    .position(|shape| matches!(shape, Shape::Tuple(_)) && shape.has_access())
+                {
+                    return Err(format!(
+                        "closure parameter {} is a product of accesses, which is not supported",
+                        index + 1
+                    ));
+                }
+                None
+            }
+            _ => {
+                return Err("only functions and statically resolved closures can be lowered".into());
+            }
         };
+        if let Err(diag) = check_semantic_accesses(db, inst) {
+            return Err(format!("semantic access checking failed: {diag}"));
+        }
+        let artifacts = normalize_runtime_semantic_body(db, inst).map_err(|failure| {
+            format!(
+                "semantic normalization failed: {:?}",
+                failure.diagnostic().map(|d| &d.kind)
+            )
+        })?;
+        self.lower_normalized_body(func, name, artifacts)
+    }
+
+    fn lower_normalized_body(
+        &mut self,
+        func: Option<Func<'db>>,
+        name: &str,
+        artifacts: RuntimeNormalizedArtifacts<'db>,
+    ) -> LResult<(Function, bool)> {
+        let db = self.db;
+        let body = artifacts.body;
+        let inst = body.owner;
+        let key = inst.key(db);
+        let owner = key.owner(db);
+        if body.blocks.is_empty() {
+            return Err("function has no body".into());
+        }
+        let flow = artifacts.executable;
+        if matches!(flow.0[bidx(body.entry)], ExecutableBlock::Unreachable) {
+            return Err("function has no inhabited GPU entry representation".into());
+        }
+        // The semantic query supplies raw successor positions. Also refine a
+        // Boolean branch directly testing an enum variant (including `?`).
+        let mut reachable = vec![None; body.blocks.len()];
+        let mut work = vec![body.entry];
+        while let Some(block) = work.pop() {
+            let bi = bidx(block);
+            if reachable[bi].is_some() {
+                continue;
+            }
+            let data = &body.blocks[bi];
+            let mut edges = match flow.0.get(bi) {
+                // Runtime normalization may append an unreachable sink.
+                None | Some(ExecutableBlock::Unreachable) => continue,
+                Some(ExecutableBlock::Continues(edges)) => edges.to_vec(),
+                _ => Vec::new(),
+            };
+            if let NTerminatorKind::Branch { cond, .. } = &data.terminator.kind
+                && let [yes, no] = edges.as_mut_slice()
+                && let Some((_, NExpr::IsEnumVariant { value, variant })) =
+                    body.defining_expr(cond.value)
+            {
+                let operand_ty = body.values[vidx(value.value)].ty;
+                let ty = operand_ty.as_capability(db).map_or(operand_ty, |(_, ty)| ty);
+                if let Some(en) = ty.as_enum(db) {
+                    let index = usize::from(variant.0);
+                    *yes &= variant_is_possible(db, inst, ty, index);
+                    *no &= (0..en.len_variants(db))
+                        .any(|i| i != index && variant_is_possible(db, inst, ty, i));
+                }
+            }
+            work.extend(data.terminator.kind.successors().into_iter().zip(&edges)
+                .filter_map(|(target, &feasible)| feasible.then_some(target.block)));
+            reachable[bi] = Some(edges);
+        }
+        self.check_drops(&body, &flow.0, &reachable)?;
         // An effect provider is passed to a function as a root of its body. One without run-time
         // data (the root provider of the gpu target has none) needs no representation: its
         // operations are ordinary functions that take it as an erased argument. One with data
@@ -432,19 +686,19 @@ impl<'db> Lowerer<'db> {
                 ));
             }
         }
-        if let Err(diag) = check_semantic_accesses(db, inst) {
-            return Err(format!("semantic access checking failed: {diag}"));
-        }
-        let artifacts = normalize_runtime_semantic_body(db, inst).map_err(|failure| {
-            format!(
-                "semantic normalization failed: {:?}",
-                failure.diagnostic().map(|d| &d.kind)
-            )
-        })?;
-        let body = artifacts.body;
-        if body.blocks.is_empty() {
-            return Err("function has no body".into());
-        }
+        let projection = match inst.return_shape(db) {
+            None => None,
+            Some(Shape::Access(BorrowKind::Ref, ty))
+                if !self.is_erased_ty(*ty)
+                    && ty.has_value_reading(db)
+                    && !contains_capability(db, owner.scope(), inst.assumptions(db), *ty) =>
+            {
+                Some(self.lower_ty(inst, *ty)?)
+            }
+            Some(_) => {
+                return Err(UNSUPPORTED_PROJECTION_SHAPE.into());
+            }
+        };
         let checked = owner.scope().arithmetic_mode(db) == ArithmeticMode::Checked;
         let nvalues = body.values.len();
         let nroots = body.roots.len();
@@ -453,21 +707,238 @@ impl<'db> Lowerer<'db> {
             func,
             name: name.to_string(),
             body,
+            flow: &flow.0,
+            reachable,
+            projection,
             checked,
             slots: vec![Slot::Erased; nvalues],
             root_slots: vec![RootSlot::Erased; nroots],
             locals: Vec::new(),
             params: Vec::new(),
             param_of_entry: HashMap::new(),
-            gir_param: Vec::new(),
             writes: false,
             const_of: HashMap::new(),
             temp_roots: HashMap::new(),
             keep: HashSet::new(),
             temps: 0,
         };
-        let f = fl.run()?;
+        let mut closure_roots = HashMap::new();
+        if func.is_none() {
+            // ParamPlace names a source parameter index. In a closure, the
+            // receiver and the first explicit parameter both have index zero.
+            // Use the source local's position in the actual entry instead.
+            let raw = inst.body(db);
+            for (i, root) in fl.body.roots.iter().enumerate() {
+                if matches!(root.kind, NRootKind::ParamPlace { .. })
+                    && let Some(local) = artifacts
+                        .layout_plan
+                        .root_source(NRootId::from_u32(i as u32))
+                    && let Some(param) = raw.entry_locals.iter().position(|input| *input == local)
+                {
+                    closure_roots.insert(i, param);
+                }
+            }
+        }
+        let f = fl.run(&closure_roots)?;
         Ok((f, fl.writes))
+    }
+
+    /// Use runtime drop elaboration before erasing values or skipping projection continuations.
+    fn check_drops(
+        &self,
+        body: &NormalizedBody<'db>,
+        flow: &[ExecutableBlock],
+        reachable: &[Option<Vec<bool>>],
+    ) -> LResult<()> {
+        let db = self.db;
+        let inst = body.owner;
+        let owner = inst.key(db).owner(db);
+        let mut drops = body
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(bi, _)| reachable[*bi].is_some())
+            .flat_map(|(bi, block)| &block.statements[..statement_count(block, &flow[bi])])
+            .filter_map(|stmt| match &stmt.kind {
+                NStatementKind::Drop { target } => Some((stmt, target)),
+                _ => None,
+            })
+            .peekable();
+        if drops.peek().is_none() {
+            return Ok(());
+        }
+        let elaboration = runtime_drop_elaboration(db, inst)
+            .as_ref()
+            .ok_or("runtime drop elaboration is unavailable")?;
+        let in_destructor = matches!(owner, BodyOwner::Func(func, _) if implements_drop(db, func));
+        for (stmt, target) in drops {
+            let (ty, origin, receiver) = match target {
+                NDropTarget::Value(id) => {
+                    let value = &body.values[vidx(*id)];
+                    (
+                        value.ty,
+                        value.origin,
+                        matches!(value.definition, NValueDefinition::EntryParam { param: 0 }),
+                    )
+                }
+                NDropTarget::Place(place) => match place.base {
+                    NPlaceBase::Root(id) => {
+                        let root = &body.roots[id.as_u32() as usize];
+                        (
+                            place.ty,
+                            root.origin,
+                            place.path.is_empty()
+                                && matches!(root.kind, NRootKind::ParamPlace { param: 0 }),
+                        )
+                    }
+                    _ => (place.ty, place.origin, false),
+                },
+            };
+            for part in elaboration.parts(stmt.id) {
+                let mut part_ty = inst.normalized_ty(db, ty);
+                let mut possible = true;
+                for step in &part.path {
+                    part_ty = match *step {
+                        DropStep::Field(field) => {
+                            inst.normalized_field_types(db, part_ty)[usize::from(field)]
+                        }
+                        DropStep::Variant { variant, field } => {
+                            if !variant_is_possible(db, inst, part_ty, usize::from(variant)) {
+                                possible = false;
+                                break;
+                            }
+                            inst.normalized_enum_variant_field_tys(db, part_ty, VariantIndex(variant))
+                                [usize::from(field)]
+                        }
+                        DropStep::Index(_) => inst.normalized_ty(db, part_ty.generic_args(db)[0]),
+                    };
+                }
+                if !possible {
+                    continue;
+                }
+                // The destructor's final drop of its own receiver only destroys its fields.
+                let field_wise =
+                    in_destructor && receiver && part.path.is_empty() && part.flags.is_empty();
+                let drop_impl = Self::drop_reaches_impl(db, inst, part_ty, field_wise);
+                let mut message = match drop_impl {
+                    Ok(false) => continue,
+                    Ok(true) => format!(
+                        "destroying `{}` requires unsupported drop glue",
+                        part_ty.pretty_print(db)
+                    ),
+                    Err(component) => format!(
+                        "cannot determine drop glue for `{}`: unsupported or unresolved type `{}` after normalization",
+                        part_ty.pretty_print(db),
+                        component.pretty_print(db)
+                    ),
+                };
+                let hir_body = owner.body(db);
+                let span = span_for_origin_from_body(db, hir_body, stmt.origin)
+                    .or_else(|| span_for_origin_from_body(db, hir_body, origin))
+                    .or_else(|| match owner {
+                        BodyOwner::Closure { def, .. } => def.expr.span(def.body).resolve(db),
+                        _ => span_for_origin_from_body(db, hir_body, SemOrigin::Body(owner)),
+                    });
+                if let Some(span) = span {
+                    message.push_str(&format!(" at {}", source_location(db, &span)));
+                }
+                if drop_impl == Ok(true)
+                    && !self.is_erased_ty(part_ty)
+                    && let Some(index) =
+                        inst.normalized_field_types(db, part_ty)
+                            .iter()
+                            .position(|&field| {
+                                self.is_erased_ty(field)
+                                    && Self::drop_reaches_impl(db, inst, field, false) == Ok(true)
+                            })
+                {
+                    let reason = format!("erased product field {index} has unsupported drop glue");
+                    let detail = match part_ty.as_closure(db) {
+                        Some(closure) => closure_capture_error(db, closure, index, reason),
+                        None => reason,
+                    };
+                    message.push_str(&format!(" ({detail})"));
+                }
+                return Err(message);
+            }
+        }
+        Ok(())
+    }
+
+    /// Follow the owned components of an elaborated drop to a concrete implementation.
+    /// Erasure requires knowing how to examine each normalized component.
+    fn drop_reaches_impl(
+        db: &'db dyn SpannedHirAnalysisDb,
+        inst: SemanticInstance<'db>,
+        ty: TyId<'db>,
+        field_wise: bool,
+    ) -> Result<bool, TyId<'db>> {
+        let scope = Some(inst.key(db).owner(db).scope());
+        let assumptions = inst.assumptions(db);
+        let mut pending = vec![(ty, field_wise)];
+        let mut visited = HashSet::new();
+        while let Some((ty, field_wise)) = pending.pop() {
+            let ty = inst.normalized_ty(db, ty);
+            if !visited.insert((ty, field_wise))
+                || ty.is_view(db)
+                || ty.pinned_part(db).is_some()
+                || ty.is_uninhabited_in(db, scope, assumptions)
+            {
+                continue;
+            }
+            match ty.base_ty(db).data(db) {
+                TyData::TyBase(TyBase::Adt(adt)) => {
+                    let adt_ref = adt.adt_ref(db);
+                    if !field_wise && adt_drop_impl(db, adt_ref).is_some() {
+                        return Ok(true);
+                    }
+                    if matches!(adt_ref, AdtRef::Enum(_)) {
+                        for variant in 0..adt.fields(db).len() as u16 {
+                            if variant_is_possible(db, inst, ty, usize::from(variant)) {
+                                pending.extend(
+                                    inst.normalized_enum_variant_field_tys(
+                                        db,
+                                        ty,
+                                        VariantIndex(variant),
+                                    )
+                                    .iter()
+                                    .map(|&field| (field, false)),
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                }
+                TyData::TyBase(TyBase::Prim(PrimTy::Array)) => {
+                    let len = ty.array_len(db).ok_or(ty)?;
+                    if len != 0 {
+                        pending.push((ty.generic_args(db)[0], false));
+                    }
+                    continue;
+                }
+                TyData::TyBase(TyBase::Closure(_) | TyBase::Prim(PrimTy::Tuple(_))) => {}
+                TyData::TyBase(TyBase::Prim(prim)) if prim.is_integral() => continue,
+                TyData::TyBase(
+                    TyBase::Contract(_)
+                    | TyBase::Func(_)
+                    | TyBase::Prim(
+                        PrimTy::Bool
+                        | PrimTy::String
+                        | PrimTy::Ptr(_)
+                        | PrimTy::View
+                        | PrimTy::BorrowMut
+                        | PrimTy::BorrowRef,
+                    ),
+                ) => continue,
+                _ => return Err(ty),
+            }
+            pending.extend(
+                inst.normalized_field_types(db, ty)
+                    .iter()
+                    .map(|&field| (field, false)),
+            );
+        }
+        Ok(false)
     }
 
     /// The value of `ty` with every word zero: what a function returns after a fault.
@@ -506,10 +977,14 @@ impl<'db> Lowerer<'db> {
         }
     }
 
-    fn lower_ty(&mut self, ty: TyId<'db>) -> LResult<Ty> {
+    fn lower_ty(&mut self, inst: SemanticInstance<'db>, ty: TyId<'db>) -> LResult<Ty> {
         let db = self.db;
+        let ty = inst.normalized_ty(db, ty);
         if let Some((_, inner)) = ty.as_capability(db) {
-            return self.lower_ty(inner);
+            return self.lower_ty(inst, inner);
+        }
+        if self.laying_out.contains(&ty) {
+            return Err(format!("recursive GPU layout for `{}`", ty.pretty_print(db)));
         }
         match ty.base_ty(db).data(db) {
             TyData::TyBase(TyBase::Prim(prim)) => match prim {
@@ -522,39 +997,153 @@ impl<'db> Lowerer<'db> {
                     let len = ty
                         .array_len(db)
                         .ok_or_else(|| format!("array type `{}` has no constant length", ty.pretty_print(db)))?;
-                    let elem = self.lower_ty(*args.first().ok_or("array without element type")?)?;
+                    let elem = self.lower_ty(inst, *args.first().ok_or("array without element type")?)?;
                     Ok(Ty::array(elem, len as u32))
                 }
-                PrimTy::Tuple(_) => self.lower_struct_ty(ty),
+                PrimTy::Tuple(_) => self.lower_struct_ty(inst, ty),
                 other => Err(format!(
                     "type `{}` ({other:?}) is not supported",
                     ty.pretty_print(db)
                 )),
             },
-            TyData::TyBase(TyBase::Adt(_)) if ty.is_struct(db) => self.lower_struct_ty(ty),
+            TyData::TyBase(TyBase::Adt(_)) if ty.as_enum(db).is_some() => {
+                Ok(Ty::Struct(self.lower_enum_ty(inst, ty)?))
+            }
+            TyData::TyBase(TyBase::Adt(_)) if ty.is_struct(db) => self.lower_struct_ty(inst, ty),
+            TyData::TyBase(TyBase::Closure(_)) => self.lower_struct_ty(inst, ty),
             _ => Err(format!("type `{}` is not supported", ty.pretty_print(db))),
         }
     }
 
-    fn lower_struct_ty(&mut self, ty: TyId<'db>) -> LResult<Ty> {
+    fn lower_struct_ty(&mut self, inst: SemanticInstance<'db>, ty: TyId<'db>) -> LResult<Ty> {
         if let Some(&id) = self.structs.get(&ty) {
             return Ok(Ty::Struct(id));
         }
         let db = self.db;
-        let field_tys = ty.field_types(db);
-        let name = if ty.is_tuple(db) {
+        let field_tys = inst.normalized_field_types(db, ty);
+        let closure = ty.as_closure(db);
+        let name = if closure.is_some() {
+            format!("ClosureEnv{}", self.structs.len())
+        } else if ty.is_tuple(db) {
             format!("Tuple{}", self.structs.len())
         } else {
             ty.pretty_print(db).to_string()
         };
+        self.laying_out.insert(ty);
         let id = self.module.add_struct(&name, vec![]);
         self.structs.insert(ty, id);
         let mut fields = Vec::new();
-        for (i, f) in field_tys.into_iter().enumerate() {
-            fields.push((format!("f{i}"), self.lower_ty(f)?));
+        for (i, &f) in field_tys.iter().enumerate() {
+            let field = if self.is_erased_ty(f) {
+                // Preserve the normalized field indices of a represented product.
+                Ty::U32
+            } else if let Some(closure) = closure {
+                let field = if f.as_capability(db).is_some() {
+                    Err("an access in a closure environment is not supported".into())
+                } else {
+                    self.lower_ty(inst, f)
+                };
+                field.map_err(|why| closure_capture_error(db, closure, i, why))?
+            } else {
+                self.lower_ty(inst, f)?
+            };
+            fields.push((format!("f{i}"), field));
         }
+        self.laying_out.remove(&ty);
         self.module.structs[id].fields = fields;
         Ok(Ty::Struct(id))
+    }
+
+    fn lower_enum_ty(&mut self, inst: SemanticInstance<'db>, ty: TyId<'db>) -> LResult<StructId> {
+        let db = self.db;
+        let ty = inst.normalized_ty(db, ty);
+        let en = ty.as_enum(db).ok_or("expected an enum type")?;
+        if self.laying_out.contains(&ty) {
+            return Err(format!("recursive GPU layout for `{}`", ty.pretty_print(db)));
+        }
+        let mut first = 1;
+        let variants: Vec<_> = (0..en.len_variants(db))
+            .map(|i| {
+                variant_is_possible(db, inst, ty, i).then(|| {
+                    let fields: Vec<_> = inst
+                        .normalized_enum_variant_field_tys(db, ty, VariantIndex(i as u16))
+                        .iter()
+                        .copied()
+                        .collect();
+                    let layout = VariantLayout { first, fields };
+                    first += layout.fields.len();
+                    layout
+                })
+            })
+            .collect();
+        if variants.iter().all(Option::is_none) {
+            return Err(format!("enum `{}` has no inhabited GPU representation", ty.pretty_print(db)));
+        }
+        if let Some(&id) = self.structs.get(&ty) {
+            if self.enums[&id].variants.iter().map(|v| v.as_ref().map(|v| &v.fields))
+                .ne(variants.iter().map(|v| v.as_ref().map(|v| &v.fields)))
+            {
+                return Err(format!("inconsistent normalized layout for enum `{}`", ty.pretty_print(db)));
+            }
+            return Ok(id);
+        }
+
+        self.laying_out.insert(ty);
+        let mut fields = vec![("tag".to_string(), Ty::U32)];
+        for (variant, layout) in variants.iter().enumerate() {
+            if let Some(layout) = layout {
+                for (field, &ty) in layout.fields.iter().enumerate() {
+                    self.check_enum_payload(inst, ty)?;
+                    let gir = if self.is_erased_ty(ty) { Ty::U32 } else { self.lower_ty(inst, ty)? };
+                    fields.push((format!("v{variant}_f{field}"), gir));
+                }
+            }
+        }
+        self.laying_out.remove(&ty);
+        let id = self.module.add_struct(ty.pretty_print(db), fields);
+        self.module.enum_structs.insert(id);
+        self.structs.insert(ty, id);
+        self.enums.insert(id, EnumLayout { variants });
+        Ok(id)
+    }
+
+    fn check_enum_payload(&self, inst: SemanticInstance<'db>, ty: TyId<'db>) -> LResult<()> {
+        let db = self.db;
+        let mut work = vec![ty];
+        let mut visited = HashSet::new();
+        while let Some(ty) = work.pop() {
+            if !visited.insert(ty) {
+                continue;
+            }
+            if ty.as_capability(db).is_some() {
+                return Err(format!("enum payload contains unsupported access `{}`", ty.pretty_print(db)));
+            }
+            if ty.is_array(db) {
+                if ty.array_len(db) != Some(0) {
+                    work.push(inst.normalized_ty(db, ty.generic_args(db)[0]));
+                }
+            } else {
+                // Nested enums check their own inhabited payloads when interned.
+                work.extend(inst.normalized_field_types(db, ty));
+            }
+        }
+        Ok(())
+    }
+
+    fn enum_fields(&self, id: StructId, variant: VariantIndex) -> LResult<(usize, Vec<TyId<'db>>)> {
+        self.enums[&id].variants.get(usize::from(variant.0))
+            .and_then(Option::as_ref)
+            .map(|layout| (layout.first, layout.fields.clone()))
+            .ok_or_else(|| format!("invalid or uninhabited enum variant {}", variant.0))
+    }
+
+    fn make_enum(&self, id: StructId, variant: VariantIndex, first: usize, active: Vec<Expr>) -> Expr {
+        let mut fields: Vec<_> = self.module.structs[id].fields.iter()
+            .map(|(_, ty)| self.zero_expr(ty))
+            .collect();
+        fields[0] = Expr::ConstU32(u32::from(variant.0));
+        fields.splice(first..first + active.len(), active);
+        Expr::MakeStruct { id, fields }
     }
 
     fn num_of(&self, ty: TyId<'db>) -> LResult<Num> {
@@ -593,7 +1182,7 @@ impl<'db> Lowerer<'db> {
                 .is_some_and(|(_, inner)| self.is_erased_ty(inner))
     }
 
-    fn const_expr(&mut self, id: SemConstId<'db>) -> LResult<Expr> {
+    fn const_expr(&mut self, inst: SemanticInstance<'db>, id: SemConstId<'db>) -> LResult<Expr> {
         let db = self.db;
         match id.value(db) {
             SemConstValue::Scalar { ty, value } => match value {
@@ -611,24 +1200,51 @@ impl<'db> Lowerer<'db> {
                 SemConstScalar::Bytes(_) => Err("byte-string constants are not supported".into()),
             },
             SemConstValue::Struct { ty, fields } | SemConstValue::Tuple { ty, elems: fields } => {
-                let Ty::Struct(sid) = self.lower_ty(*ty)? else {
+                let Ty::Struct(sid) = self.lower_ty(inst, *ty)? else {
                     return Err("struct constant of a non-struct type".into());
                 };
+                let field_tys = inst.normalized_field_types(db, *ty);
+                if fields.len() != field_tys.len() {
+                    return Err("constant field count does not match its product type".into());
+                }
                 let fields = fields
                     .iter()
-                    .map(|f| self.const_expr(*f))
+                    .zip(field_tys.iter().copied())
+                    .enumerate()
+                    .map(|(i, (field, ty))| {
+                        if self.is_erased_ty(ty) {
+                            Ok(self.zero_expr(&self.module.structs[sid].fields[i].1))
+                        } else {
+                            self.const_expr(inst, *field)
+                        }
+                    })
                     .collect::<LResult<Vec<_>>>()?;
                 Ok(Expr::MakeStruct { id: sid, fields })
             }
             SemConstValue::Array { ty, elems } => {
-                let Ty::Array { elem, .. } = self.lower_ty(*ty)? else {
+                let Ty::Array { elem, .. } = self.lower_ty(inst, *ty)? else {
                     return Err("array constant of a non-array type".into());
                 };
                 let items = elems
                     .iter()
-                    .map(|f| self.const_expr(*f))
+                    .map(|f| self.const_expr(inst, *f))
                     .collect::<LResult<Vec<_>>>()?;
                 Ok(Expr::MakeArray { elem: *elem, items })
+            }
+            SemConstValue::Enum { ty, variant, fields } => {
+                let sid = self.lower_enum_ty(inst, *ty)?;
+                let (first, field_tys) = self.enum_fields(sid, *variant)?;
+                if fields.len() != field_tys.len() {
+                    return Err("constant field count does not match its variant".into());
+                }
+                let active = fields.iter().zip(field_tys).map(|(field, ty)| {
+                    if self.is_erased_ty(ty) {
+                        Ok(Expr::ConstU32(0))
+                    } else {
+                        self.const_expr(inst, *field)
+                    }
+                }).collect::<LResult<Vec<_>>>()?;
+                Ok(self.make_enum(sid, *variant, first, active))
             }
             SemConstValue::Unit => Err("unit constant used as a value".into()),
             other => Err(format!("constant {other:?} is not supported")),
@@ -644,11 +1260,27 @@ fn bidx(b: hir::analysis::semantic::NBlockId) -> usize {
     b.as_u32() as usize
 }
 
+fn statement_count(block: &NBlock<'_>, flow: &ExecutableBlock) -> usize {
+    match flow {
+        ExecutableBlock::Continues(_) => block.statements.len(),
+        ExecutableBlock::Unreachable | ExecutableBlock::TrapsAfter(None) => 0,
+        ExecutableBlock::Diverges(anchor) | ExecutableBlock::TrapsAfter(Some(anchor)) => block
+            .statements
+            .iter()
+            .position(|stmt| stmt.source == Some(*anchor))
+            .map_or(0, |i| i + 1),
+    }
+}
+
 struct FnLower<'a, 'db> {
     lw: &'a mut Lowerer<'db>,
-    func: Func<'db>,
+    func: Option<Func<'db>>,
     name: String,
     body: NormalizedBody<'db>,
+    flow: &'db [ExecutableBlock],
+    reachable: Vec<Option<Vec<bool>>>,
+    /// A projection helper returns a copy of the data it grants at a yield.
+    projection: Option<Ty>,
     checked: bool,
     /// One per value of the body.
     slots: Vec<Slot<'db>>,
@@ -658,9 +1290,6 @@ struct FnLower<'a, 'db> {
     params: Vec<Param>,
     /// The function parameter an entry input of the body stands for.
     param_of_entry: HashMap<u32, usize>,
-    /// The GIR parameter of each parameter of the function; none for one without a run-time
-    /// representation, which is dropped from the signature.
-    gir_param: Vec<Option<usize>>,
     /// Whether this function writes a buffer, directly or through a callee.
     writes: bool,
     /// Values defined by a scalar constant and nothing else: the constant
@@ -679,14 +1308,28 @@ impl<'a, 'db> FnLower<'a, 'db> {
         self.lw.db
     }
 
-    fn run(&mut self) -> LResult<Function> {
-        self.classify_values()?;
+    fn run(&mut self, closure_roots: &HashMap<usize, usize>) -> LResult<Function> {
+        self.classify_values(closure_roots)?;
         self.find_const_values()?;
-        let ret = self.return_type()?;
+        let ret = match &self.projection {
+            Some(ty) => Some(ty.clone()),
+            None => self.return_type()?,
+        };
         let n = self.body.blocks.len();
         let mut reachable = vec![false; n];
-        for b in self.body.reverse_postorder() {
-            reachable[bidx(b)] = true;
+        let mut work = vec![self.body.entry];
+        while let Some(block) = work.pop() {
+            let bi = bidx(block);
+            if std::mem::replace(&mut reachable[bi], true) {
+                continue;
+            }
+            let term = &self.body.blocks[bi].terminator.kind;
+            if !matches!(term, NTerminatorKind::Yield { .. })
+                && let Some(edges) = &self.reachable[bi]
+            {
+                work.extend(term.successors().into_iter().zip(edges)
+                    .filter_map(|(succ, &feasible)| feasible.then_some(succ.block)));
+            }
         }
         // A block the entry does not reach stays empty; the structuring drops it.
         let mut blocks: Vec<CfgBlock> = (0..n)
@@ -702,7 +1345,10 @@ impl<'a, 'db> FnLower<'a, 'db> {
             }
         }
         blocks.extend(extra);
-        let mut cfg = Cfg { blocks, entry: 0 };
+        let mut cfg = Cfg {
+            blocks,
+            entry: bidx(self.body.entry),
+        };
         if self.lw.options.forward_temps {
             self.forward_temps(&mut cfg);
         }
@@ -731,13 +1377,16 @@ impl<'a, 'db> FnLower<'a, 'db> {
 
     fn return_type(&mut self) -> LResult<Option<Ty>> {
         let mut ret: Option<Ty> = None;
-        for b in &self.body.blocks {
+        for (bi, b) in self.body.blocks.iter().enumerate() {
+            if self.reachable[bi].is_none() || !matches!(self.flow[bi], ExecutableBlock::Continues(_)) {
+                continue;
+            }
             if let NTerminatorKind::Return(Some(op)) = &b.terminator.kind {
                 let lty = self.body.values[vidx(op.value)].ty;
                 if self.lw.is_erased_ty(lty) {
                     continue;
                 }
-                let t = self.lw.lower_ty(lty)?;
+                let t = self.lw.lower_ty(self.body.owner, lty)?;
                 match &ret {
                     None => ret = Some(t),
                     Some(r) if *r == t => {}
@@ -760,26 +1409,48 @@ impl<'a, 'db> FnLower<'a, 'db> {
         self.locals.len() - 1
     }
 
-    fn classify_values(&mut self) -> LResult<()> {
+    fn classify_values(&mut self, closure_roots: &HashMap<usize, usize>) -> LResult<()> {
         let db = self.db();
-        let nparams = self.func.params(db).count();
+        let nparams = self.func.map_or_else(
+            || {
+                self.body
+                    .owner
+                    .key(db)
+                    .typed_body(db)
+                    .input_bindings()
+                    .len()
+            },
+            |func| func.params(db).count(),
+        );
         // The entry input and the parameter place of each parameter, by position.
         let mut entry_value: Vec<Option<usize>> = vec![None; nparams];
         let mut place_root: Vec<Option<usize>> = vec![None; nparams];
         for (i, v) in self.body.values.iter().enumerate() {
             if let NValueDefinition::EntryParam { param } = v.definition
                 && let Some(LocalBinding::Param { idx, .. }) = v.source
+                && let idx = if self.func.is_some() {
+                    idx
+                } else {
+                    param as usize
+                }
                 && idx < nparams
             {
                 entry_value[idx] = Some(i);
                 self.param_of_entry.insert(param, idx);
             }
         }
+        let mut root_params = HashMap::new();
         for (i, r) in self.body.roots.iter().enumerate() {
-            if let NRootKind::ParamPlace { param } = &r.kind
-                && (*param as usize) < nparams
-            {
-                place_root[*param as usize] = Some(i);
+            if let NRootKind::ParamPlace { param } = r.kind {
+                let param = if self.func.is_some() {
+                    Some(param as usize)
+                } else {
+                    closure_roots.get(&i).copied()
+                };
+                if let Some(param) = param.filter(|&param| param < nparams) {
+                    root_params.insert(i, param);
+                    place_root[param] = Some(i);
+                }
             }
         }
         let mut gir_param: Vec<Option<usize>> = vec![None; nparams];
@@ -787,6 +1458,13 @@ impl<'a, 'db> FnLower<'a, 'db> {
             let lty = match (entry_value[idx], place_root[idx]) {
                 (Some(i), _) => self.body.values[i].ty,
                 (None, Some(i)) => self.body.roots[i].ty,
+                (None, None) if self.func.is_none() && idx == 0 => {
+                    return Err("closure environment has no local".into());
+                }
+                (None, None) if self.func.is_none() => {
+                    // The synthetic environment occupies entry index zero.
+                    return Err(format!("closure parameter {idx} is not a plain parameter"));
+                }
                 (None, None) => return Err(format!("parameter {idx} has no local")),
             };
             // A parameter without a representation (an effect provider such as the gpu root)
@@ -795,11 +1473,10 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 continue;
             }
             let by_ref = entry_value[idx].is_some() && self.is_access_ty(lty);
-            let ty = self.lw.lower_ty(lty)?;
+            let ty = self.lw.lower_ty(self.body.owner, lty)?;
             let pname = self
                 .func
-                .params(db)
-                .nth(idx)
+                .and_then(|f| f.params(db).nth(idx))
                 .and_then(|p| p.name(db))
                 .map(|n| n.data(db).to_string())
                 .unwrap_or_else(|| format!("p{idx}"));
@@ -815,16 +1492,38 @@ impl<'a, 'db> FnLower<'a, 'db> {
             .into_iter()
             .filter_map(|(entry, idx)| gir_param[idx].map(|g| (entry, g)))
             .collect();
-        self.gir_param = gir_param;
         // Values stored whole in a root, which the root then holds.
         let mut stored_to_root: HashSet<usize> = HashSet::new();
-        for b in &self.body.blocks {
-            for s in &b.statements {
-                if let NStatementKind::Store { destination, value } = &s.kind
-                    && matches!(destination.base, NPlaceBase::Root(_))
-                    && destination.path.is_empty()
-                {
-                    stored_to_root.insert(vidx(value.value));
+        let mut used_roots = HashSet::new();
+        for (bi, b) in self.body.blocks.iter().enumerate() {
+            if self.reachable[bi].is_none() {
+                continue;
+            }
+            let mut use_place = |place: &NPlace<'db>| {
+                let root = match place.base {
+                    NPlaceBase::Root(root) => Some(root),
+                    NPlaceBase::CapabilityTarget { carrier } => self.body
+                        .carrier_target(db, carrier)
+                        .and_then(|target| match target.base {
+                            CarrierBase::Root(root) => Some(root),
+                            _ => None,
+                        }),
+                    NPlaceBase::Deref { .. } => None,
+                };
+                if let Some(root) = root {
+                    used_roots.insert(root.as_u32() as usize);
+                }
+            };
+            for s in &b.statements[..statement_count(b, &self.flow[bi])] {
+                match &s.kind {
+                    NStatementKind::Store { destination, value } => {
+                        use_place(destination);
+                        if matches!(destination.base, NPlaceBase::Root(_)) && destination.path.is_empty() {
+                            stored_to_root.insert(vidx(value.value));
+                        }
+                    }
+                    NStatementKind::Define { expr, .. } => expr.for_each_place_operand(&mut use_place),
+                    _ => {}
                 }
             }
         }
@@ -832,6 +1531,18 @@ impl<'a, 'db> FnLower<'a, 'db> {
         for i in 0..self.body.values.len() {
             let ty = self.body.values[i].ty;
             let definition = self.body.values[i].definition;
+            let live = match definition {
+                NValueDefinition::EntryParam { .. } => true,
+                NValueDefinition::BlockParam { block, .. } => self.reachable[bidx(block)].is_some(),
+                NValueDefinition::Statement { block, statement } => {
+                    let bi = bidx(block);
+                    self.reachable[bi].is_some()
+                        && (statement as usize) < statement_count(&self.body.blocks[bi], &self.flow[bi])
+                }
+            };
+            if !live {
+                continue;
+            }
             // The value an immutable binding is assigned is a named variable,
             // unless the binding is stored in a root of its own, which is then
             // the variable. A value that only carries the identity of a binding
@@ -864,11 +1575,37 @@ impl<'a, 'db> FnLower<'a, 'db> {
                         return Err(format!("entry input {param} is not a plain parameter"));
                     }
                 },
-                _ if self.is_access_ty(ty) => Slot::Carrier,
+                _ if self.is_access_ty(ty) => {
+                    let id = NValueId::from_u32(i as u32);
+                    if let Some(target) = self.body.carrier_target(db, id)
+                        && let CarrierBase::Root(root) = target.base
+                    {
+                        used_roots.insert(root.as_u32() as usize);
+                    }
+                    if let Some((_, NExpr::Call { .. })) = self.body.defining_expr(id)
+                        && matches!(ty.as_capability(db), Some((CapabilityKind::Ref, _)))
+                    {
+                        let lty = self.lw.lower_ty(self.body.owner, ty)?;
+                        let g = self.new_local(format!("v{i}"), lty);
+                        // The ramp runs at the call, even if a read of the grant is later.
+                        self.keep.insert(g);
+                        Slot::Grant(g)
+                    } else {
+                        Slot::Carrier
+                    }
+                }
                 _ => {
                     let id = NValueId::from_u32(i as u32);
                     let view = match self.body.defining_expr(id) {
                         Some((_, NExpr::MakeView { place, .. })) => Some(place.clone()),
+                        // Product and sum grants have no single access slot.
+                        // Name the callee before trying to lower the carrier type.
+                        Some((_, NExpr::Call { callee, .. }))
+                            if SemanticInstance::new(db, callee.key).is_projection(db) =>
+                        {
+                            let who = owner_name(db, callee.key.owner(db));
+                            return Err(format!("in callee `{who}`: {UNSUPPORTED_PROJECTION_SHAPE}"));
+                        }
                         _ => None,
                     };
                     // A copy of an owned parameter value stands for the parameter,
@@ -886,7 +1623,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
                         (Some(place), _) => Slot::Alias(place),
                         (None, Some(p)) => Slot::Param(p),
                         (None, None) => {
-                            let lty = self.lw.lower_ty(ty)?;
+                            let lty = self.lw.lower_ty(self.body.owner, ty)?;
                             let is_param = matches!(definition, NValueDefinition::BlockParam { .. });
                             let g = self.new_local(
                                 format!("{}{i}", if is_param { "p" } else { "v" }),
@@ -904,13 +1641,18 @@ impl<'a, 'db> FnLower<'a, 'db> {
         }
         // Roots.
         for i in 0..self.body.roots.len() {
+            if !used_roots.contains(&i) && !root_params.contains_key(&i) {
+                continue;
+            }
             let kind = self.body.roots[i].kind.clone();
             let ty = self.body.roots[i].ty;
             let slot = match kind {
-                NRootKind::ParamPlace { param } => match self.gir_param.get(param as usize) {
-                    Some(Some(g)) => RootSlot::Param(*g),
+                NRootKind::ParamPlace { .. } => match root_params.get(&i).map(|&p| gir_param[p]) {
+                    Some(Some(g)) => RootSlot::Param(g),
                     Some(None) => RootSlot::Erased,
-                    None => RootSlot::Unsupported("a parameter place of an input that is not a parameter"),
+                    None => RootSlot::Unsupported(
+                        "a parameter place of an input that is not a parameter",
+                    ),
                 },
                 NRootKind::Provider { .. } => {
                     RootSlot::Unsupported("places in effect providers are not supported")
@@ -920,7 +1662,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 }
                 _ if self.lw.is_erased_ty(ty) => RootSlot::Erased,
                 NRootKind::LocalSlot { binding } => {
-                    let lty = self.lw.lower_ty(ty)?;
+                    let lty = self.lw.lower_ty(self.body.owner, ty)?;
                     let g = self.new_local(format!("r{i}"), lty);
                     if binding.is_some() {
                         self.keep.insert(g);
@@ -928,7 +1670,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
                     RootSlot::Local(g)
                 }
                 NRootKind::Temporary { value } => {
-                    let lty = self.lw.lower_ty(ty)?;
+                    let lty = self.lw.lower_ty(self.body.owner, ty)?;
                     let g = self.new_local(format!("m{i}"), lty);
                     self.temp_roots.entry(vidx(value)).or_default().push(i);
                     RootSlot::Local(g)
@@ -944,9 +1686,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
         ty.as_capability(self.db()).map(|(_, t)| t).unwrap_or(ty)
     }
 
-    /// The bounds check of an index into an array of constant length: a fault unless the index
-    /// is below the length. The only check left out is that of an index that is a compile-time
-    /// constant below the length.
+    /// Fault if an index into a fixed-length array is at or beyond its length.
     fn check_index(
         &mut self,
         index: NIndex,
@@ -964,7 +1704,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
         let index = match index {
             NIndex::Const(c) => Expr::ConstU32(u32::try_from(c).unwrap_or(u32::MAX)),
             NIndex::Value(v) => {
-                let e = self.value_of(vidx(v))?;
+                let e = self.value_of(vidx(v), out)?;
                 // An index is read as an unsigned word.
                 match self.lw.num_of(self.value_ty(vidx(v))) {
                     Ok(Num { kind: NumKind::I32, .. }) => {
@@ -974,15 +1714,11 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 }
             }
         };
-        match index {
-            Expr::ConstU32(c) if c < len => {}
-            Expr::ConstU32(_) => out.push(Stmt::Fault(FaultKind::IndexOutOfBounds.code())),
-            index => self.fault_if(
-                Expr::bin(BinOp::Ge, index, Expr::ConstU32(len)),
-                FaultKind::IndexOutOfBounds,
-                out,
-            ),
-        }
+        self.fault_if(
+            Expr::bin(BinOp::Ge, index, Expr::ConstU32(len)),
+            FaultKind::IndexOutOfBounds,
+            out,
+        );
         Ok(())
     }
 
@@ -993,37 +1729,128 @@ impl<'a, 'db> FnLower<'a, 'db> {
     }
 
     /// The value of a body value as an expression.
-    fn value_of(&self, v: usize) -> LResult<Expr> {
+    fn value_of(&mut self, v: usize, out: &mut Vec<Stmt>) -> LResult<Expr> {
         if let Some(c) = self.const_of.get(&v) {
             return Ok(c.clone());
         }
-        match &self.slots[v] {
-            Slot::Local(g) => Ok(Expr::Read(Place::local(*g))),
-            Slot::Param(p) => Ok(Expr::Read(Place::param(*p))),
-            Slot::Alias(p) => Ok(Expr::Read(self.place(p)?)),
-            Slot::Erased => Err(format!("value {v} has no runtime value but is used as a value")),
-            Slot::Carrier | Slot::RefParam => Err(format!(
+        match self.slots[v].clone() {
+            Slot::Local(g) => Ok(Expr::Read(Place::local(g))),
+            Slot::Param(p) => Ok(Expr::Read(Place::param(p))),
+            Slot::Alias(p) => Ok(Expr::Read(self.place(&p, out)?)),
+            Slot::Erased => Err(format!(
+                "value {v} has no runtime value but is used as a value"
+            )),
+            Slot::Carrier | Slot::RefParam | Slot::Grant(_) => Err(format!(
                 "an access (value {v}) is used as a value, not as a direct call argument"
             )),
         }
     }
 
-    fn data_steps(&self, path: &NDataPath, out: &mut Place) -> LResult<()> {
-        for step in path.iter() {
+    fn value_place(&mut self, v: usize, out: &mut Vec<Stmt>) -> LResult<Place> {
+        match self.slots[v].clone() {
+            Slot::Local(g) => Ok(Place::local(g)),
+            Slot::Param(p) => Ok(Place::param(p)),
+            Slot::Alias(p) => self.place(&p, out),
+            Slot::Carrier | Slot::RefParam | Slot::Grant(_) => self.carrier_place(v, out),
+            Slot::Erased => Err(format!("projection of erased value {v}")),
+        }
+    }
+
+    fn place_type(&self, place: &Place) -> LResult<&Ty> {
+        let mut ty = match place.var {
+            Var::Local(i) => &self.locals[i].ty,
+            Var::Param(i) => &self.params[i].ty,
+        };
+        for step in &place.path {
+            ty = match (step, ty) {
+                (Step::Field(i), Ty::Struct(id)) => &self.lw.module.structs[*id].fields
+                    .get(*i)
+                    .ok_or("field index outside its GPU layout")?
+                    .1,
+                (Step::Index(_), Ty::Array { elem, .. }) => elem,
+                _ => return Err("invalid projection prefix for enum payload".into()),
+            };
+        }
+        Ok(ty)
+    }
+
+    fn materialize(&mut self, ty: Ty, value: Expr, out: &mut Vec<Stmt>) -> Expr {
+        let local = self.new_temp(ty);
+        self.keep.insert(local);
+        let place = Place::local(local);
+        out.push(Stmt::Assign { place: place.clone(), value });
+        Expr::Read(place)
+    }
+
+    fn enum_tag(&mut self, value: NOperand, id: StructId, out: &mut Vec<Stmt>) -> LResult<Expr> {
+        let place = self.value_place(vidx(value.value), out)?;
+        if *self.place_type(&place)? != Ty::Struct(id) {
+            return Err("enum selector has a different type from its case table".into());
+        }
+        let tag = self.materialize(Ty::U32, Expr::Read(place.field(0)), out);
+        let invalid = self.lw.enums[&id].variants.iter().enumerate()
+            .filter(|(_, variant)| variant.is_some())
+            .map(|(i, _)| Expr::bin(BinOp::Ne, tag.clone(), Expr::ConstU32(i as u32)))
+            .reduce(|a, b| Expr::bin(BinOp::LAnd, a, b))
+            .ok_or("enum selector has no inhabited tag")?;
+        self.fault_if(invalid, FaultKind::AssertFailed, out);
+        Ok(tag)
+    }
+
+    fn data_steps(&mut self, path: &NDataPath, place: &mut Place, out: &mut Vec<Stmt>) -> LResult<()> {
+        for (i, step) in path.iter().enumerate() {
             match step {
-                NDataProjection::Field(i) => out.path.push(Step::Field(usize::from(i.0))),
+                NDataProjection::Field(i) => {
+                    if matches!(self.place_type(place)?, Ty::Struct(id) if self.lw.enums.contains_key(id))
+                    {
+                        return Err("plain field projection cannot access enum storage".into());
+                    }
+                    place.path.push(Step::Field(usize::from(i.0)));
+                }
                 NDataProjection::Index(NIndex::Value(v)) => {
-                    out.path.push(Step::Index(Box::new(self.value_of(vidx(*v))?)));
+                    let index = self.value_of(vidx(*v), out)?;
+                    let index = if has_variant_step(&path.as_slice()[i + 1..]) {
+                        self.materialize(Ty::U32, index, out)
+                    } else {
+                        index
+                    };
+                    place.path.push(Step::Index(Box::new(index)));
                 }
                 NDataProjection::Index(NIndex::Const(c)) => {
-                    out.path.push(Step::Index(Box::new(Expr::ConstU32(*c as u32))));
+                    place.path.push(Step::Index(Box::new(Expr::ConstU32(*c as u32))));
                 }
-                other => {
-                    return Err(format!("place projection {other:?} is not supported"));
+                NDataProjection::VariantField { variant, field } => {
+                    let Ty::Struct(id) = *self.place_type(place)? else {
+                        return Err("enum payload projection from a non-enum place".into());
+                    };
+                    let layout = self.lw.enums.get(&id)
+                        .and_then(|layout| layout.variants.get(usize::from(variant.0)))
+                        .and_then(Option::as_ref)
+                        .filter(|layout| usize::from(field.0) < layout.fields.len())
+                        .ok_or("invalid or uninhabited enum payload projection")?;
+                    let slot = layout.first + usize::from(field.0);
+                    self.fault_if(
+                        Expr::bin(
+                            BinOp::Ne,
+                            Expr::Read(place.clone().field(0)),
+                            Expr::ConstU32(u32::from(variant.0)),
+                        ),
+                        FaultKind::AssertFailed,
+                        out,
+                    );
+                    place.path.push(Step::Field(slot));
                 }
+                other => return Err(format!("place projection {other:?} is not supported")),
             }
         }
         Ok(())
+    }
+
+    fn place_has_variant_step(&self, place: &NPlace<'db>) -> bool {
+        has_variant_step(place.path.as_slice())
+            || matches!(place.base, NPlaceBase::CapabilityTarget { carrier }
+                if self.body.carrier_target(self.db(), carrier)
+                    .is_some_and(|target| has_variant_step(target.path.as_slice())))
     }
 
     fn root_place(&self, root: NRootId) -> LResult<Place> {
@@ -1035,20 +1862,20 @@ impl<'a, 'db> FnLower<'a, 'db> {
         }
     }
 
-    fn place(&self, p: &NPlace<'db>) -> LResult<Place> {
+    fn place(&mut self, p: &NPlace<'db>, stmts: &mut Vec<Stmt>) -> LResult<Place> {
         let mut out = match p.base {
             NPlaceBase::Root(r) => self.root_place(r)?,
-            NPlaceBase::CapabilityTarget { carrier } => self.carrier_place(vidx(carrier))?,
+            NPlaceBase::CapabilityTarget { carrier } => self.carrier_place(vidx(carrier), stmts)?,
             NPlaceBase::Deref { .. } => {
                 return Err("places behind raw pointers are not supported".into());
             }
         };
-        self.data_steps(&p.path, &mut out)?;
+        self.data_steps(&p.path, &mut out, stmts)?;
         Ok(out)
     }
 
     /// The place an access (a borrow, a view or an access parameter) reaches.
-    fn carrier_place(&self, v: usize) -> LResult<Place> {
+    fn carrier_place(&mut self, v: usize, stmts: &mut Vec<Stmt>) -> LResult<Place> {
         let id = NValueId::from_u32(v as u32);
         let target = self
             .body
@@ -1062,21 +1889,90 @@ impl<'a, 'db> FnLower<'a, 'db> {
                     .get(&param)
                     .ok_or_else(|| format!("access input {param} is not a plain parameter"))?,
             ),
-            CarrierBase::Grant { .. } => {
-                return Err("places granted by a projection call are not supported".into());
-            }
+            CarrierBase::Grant { session, component } => match &self.slots[vidx(session)] {
+                Slot::Grant(g) if component.is_empty() => Place::local(*g),
+                _ => return Err("places granted by this projection call are not supported".into()),
+            },
             CarrierBase::Raw { .. } => {
                 return Err("places behind raw pointers are not supported".into());
             }
         };
-        self.data_steps(&target.path, &mut out)?;
+        self.data_steps(&target.path, &mut out, stmts)?;
         Ok(out)
+    }
+
+    fn projection_yield(&mut self, value: NValueId, resume: &NSuccessor, out: &mut Vec<Stmt>) -> LResult<Expr> {
+        if self.projection.is_none() {
+            return Err("yield outside a supported projection".into());
+        }
+        let target = self
+            .body
+            .carrier_target(self.db(), value)
+            .ok_or("the projected access has no statically known place")?;
+        // Semantic access checking reserves caller places for the session. In
+        // private function storage no other invocation can write the grant.
+        let private = match target.base {
+            CarrierBase::Root(root) => {
+                let i = root.as_u32() as usize;
+                self.body.roots[i].address_space == AddressSpace::Memory
+                    && match self.root_slots[i] {
+                        RootSlot::Local(_) => true,
+                        RootSlot::Param(p) => !self.params[p].by_ref,
+                        _ => false,
+                    }
+            }
+            CarrierBase::Param { param } => {
+                // An implicit view uses an existing by-value GIR parameter;
+                // an explicit borrow uses a function-storage reference.
+                self.body.owner.param_space(self.db(), param) == AddressSpace::Memory
+                    && self.param_of_entry.contains_key(&param)
+            }
+            CarrierBase::Grant { session, component } => {
+                component.is_empty() && matches!(self.slots[vidx(session)], Slot::Grant(_))
+            }
+            CarrierBase::Raw { .. } => false,
+        };
+        if !private {
+            return Err(
+                "a read-only projection must grant private function storage or an admitted read-only grant"
+                    .into(),
+            );
+        }
+
+        // A GIR return can replace the suspension only when resuming has no effects.
+        let mut seen = HashSet::new();
+        let mut block = resume.block;
+        loop {
+            let data = &self.body.blocks[bidx(block)];
+            if !seen.insert(block)
+                || data.statements.iter().any(|stmt| match &stmt.kind {
+                    // A grant slot comes from a ramp call. Lowering that call
+                    // also validates its slide before this function is accepted.
+                    NStatementKind::End { access } => {
+                        matches!(
+                            self.body.defining_expr(*access),
+                            Some((_, NExpr::Call { .. }))
+                        ) && !matches!(self.slots[vidx(*access)], Slot::Grant(_))
+                    }
+                    NStatementKind::Drop { .. } => false,
+                    _ => true,
+                })
+            {
+                return Err("a projection with an executable slide is not supported".into());
+            }
+            match &data.terminator.kind {
+                NTerminatorKind::Goto(next) => block = next.block,
+                NTerminatorKind::Return(None) => break,
+                _ => return Err("a projection with an executable slide is not supported".into()),
+            }
+        }
+        Ok(Expr::Read(self.carrier_place(vidx(value), out)?))
     }
 
     fn const_id(&self, c: &SConst<'db>) -> LResult<SemConstId<'db>> {
         match c {
             SConst::Value(v) => Ok(v.value()),
-            SConst::Ref(cref) => match eval_const_ref(self.db(), *cref) {
+            SConst::Ref(cref) => match eval_const_ref(self.db(), *cref).outcome {
                 EvalOutcome::Ready(id) => Ok(id),
                 other => Err(format!("constant evaluation failed: {other:?}")),
             },
@@ -1089,8 +1985,11 @@ impl<'a, 'db> FnLower<'a, 'db> {
     /// later.
     fn find_const_values(&mut self) -> LResult<()> {
         let mut found: Vec<(usize, SConst<'db>)> = Vec::new();
-        for b in &self.body.blocks {
-            for s in &b.statements {
+        for (bi, b) in self.body.blocks.iter().enumerate() {
+            if self.reachable[bi].is_none() {
+                continue;
+            }
+            for s in &b.statements[..statement_count(b, &self.flow[bi])] {
                 if let NStatementKind::Define {
                     result,
                     expr: NExpr::Const(c),
@@ -1108,7 +2007,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 continue;
             };
             if let Ok(e @ (Expr::ConstBool(_) | Expr::ConstU32(_) | Expr::ConstI32(_))) =
-                self.lw.const_expr(id)
+                self.lw.const_expr(self.body.owner, id)
             {
                 self.const_of.insert(i, e);
             }
@@ -1125,9 +2024,27 @@ impl<'a, 'db> FnLower<'a, 'db> {
         extra: &mut Vec<CfgBlock>,
         ret: &Option<Ty>,
     ) -> LResult<CfgBlock> {
-        let returns_value = ret.is_some();
+        match self.flow[bi] {
+            ExecutableBlock::Unreachable => {
+                return Err("function has no inhabited GPU entry representation".into());
+            }
+            ExecutableBlock::TrapsAfter(_) => {
+                return Err("reachable uninhabited operation has no GPU representation".into());
+            }
+            _ => {}
+        }
         let mut out: Vec<Stmt> = Vec::new();
-        let nstmts = self.body.blocks[bi].statements.len();
+        if bi == bidx(self.body.entry) {
+            for i in 0..self.body.values.len() {
+                if matches!(self.body.values[i].definition, NValueDefinition::EntryParam { .. }) {
+                    self.init_temp_roots(i, &mut out)?;
+                }
+            }
+        }
+        for param in self.body.blocks[bi].params.clone() {
+            self.init_temp_roots(vidx(param), &mut out)?;
+        }
+        let nstmts = statement_count(&self.body.blocks[bi], &self.flow[bi]);
         for si in 0..nstmts {
             let kind = self.body.blocks[bi].statements[si].kind.clone();
             match kind {
@@ -1135,39 +2052,47 @@ impl<'a, 'db> FnLower<'a, 'db> {
                     self.lower_define(vidx(result), &expr, &mut out)?
                 }
                 NStatementKind::Store { destination, value } => {
-                    if matches!(self.slots[vidx(value.value)], Slot::Erased) {
-                        continue;
+                    let erased = matches!(self.slots[vidx(value.value)], Slot::Erased);
+                    if !erased || self.place_has_variant_step(&destination) {
+                        let place = self.place(&destination, &mut out)?;
+                        if !erased {
+                            let value = self.value_of(vidx(value.value), &mut out)?;
+                            out.push(Stmt::Assign { place, value });
+                        }
                     }
-                    let place = self.place(&destination)?;
-                    let value = self.value_of(vidx(value.value))?;
-                    out.push(Stmt::Assign { place, value });
                 }
                 // The bounds check of an index: the shader language would clamp the access.
                 NStatementKind::CheckIndex { index, array } => {
                     self.check_index(index, array, &mut out)?
                 }
-                // Closing an access and destroying a value that owns nothing on a GPU emit
-                // nothing.
+                // Drop glue was checked before lowering any blocks.
                 NStatementKind::End { .. } | NStatementKind::Drop { .. } => {}
             }
         }
+        let edges = self.reachable[bi].clone().unwrap_or_default();
         let term = match self.body.blocks[bi].terminator.kind.clone() {
             NTerminatorKind::Goto(target) => {
-                out.extend(self.edge_assigns(&target)?);
-                Term::Goto(bidx(target.block))
+                if edges == [true] {
+                    out.extend(self.edge_assigns(&target)?);
+                    Term::Goto(bidx(target.block))
+                } else {
+                    return Err("goto has no inhabited GPU successor".into());
+                }
             }
             NTerminatorKind::Branch {
                 cond,
                 then_target,
                 else_target,
             } => {
-                let cond = self.value_of(vidx(cond.value))?;
-                let then_bb = self.branch_target(&then_target, nblocks, extra)?;
-                let else_bb = self.branch_target(&else_target, nblocks, extra)?;
-                Term::Branch {
-                    cond,
-                    then_bb,
-                    else_bb,
+                match edges.as_slice() {
+                    [true, true] => Term::Branch {
+                        cond: self.value_of(vidx(cond.value), &mut out)?,
+                        then_bb: self.branch_target(&then_target, nblocks, extra)?,
+                        else_bb: self.branch_target(&else_target, nblocks, extra)?,
+                    },
+                    [true, false] => Term::Goto(self.branch_target(&then_target, nblocks, extra)?),
+                    [false, true] => Term::Goto(self.branch_target(&else_target, nblocks, extra)?),
+                    _ => return Err("branch has no inhabited GPU successor".into()),
                 }
             }
             NTerminatorKind::Return(None) => Term::Return(None),
@@ -1175,11 +2100,45 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 if matches!(self.slots[vidx(op.value)], Slot::Erased) {
                     Term::Return(None)
                 } else {
-                    Term::Return(Some(self.value_of(vidx(op.value))?))
+                    Term::Return(Some(self.value_of(vidx(op.value), &mut out)?))
                 }
             }
-            NTerminatorKind::MatchEnum { .. } => {
-                return Err("enum matches are not supported".into());
+            NTerminatorKind::MatchEnum { value, enum_ty, cases, default } => {
+                let id = self.lw.lower_enum_ty(self.body.owner, enum_ty)?;
+                let count = self.lw.enums[&id].variants.len();
+                let mut keys = HashSet::new();
+                for (variant, _) in &cases {
+                    if usize::from(variant.0) >= count || !keys.insert(*variant) {
+                        return Err("invalid or duplicate key in enum dispatch".into());
+                    }
+                }
+                let tag = self.enum_tag(value, id, &mut out)?;
+                let fallback = match default {
+                    Some(succ) if edges.get(cases.len()) == Some(&true) => {
+                        self.branch_target(&succ, nblocks, extra)?
+                    }
+                    _ => {
+                        let bb = nblocks + extra.len();
+                        extra.push(CfgBlock {
+                            stmts: vec![Stmt::Fault(FaultKind::AssertFailed.code())],
+                            term: Term::Return(ret.as_ref().map(|ty| self.lw.zero_expr(ty))),
+                        });
+                        bb
+                    }
+                };
+                let mut cases_bb = Vec::new();
+                for ((variant, succ), feasible) in cases.into_iter().zip(edges) {
+                    // A present but infeasible case is forbidden even with a wildcard.
+                    let bb = if feasible {
+                        self.branch_target(&succ, nblocks, extra)?
+                    } else if self.lw.enums[&id].variants[usize::from(variant.0)].is_some() {
+                        return Err("inhabited match key has an uninhabited successor".into());
+                    } else {
+                        continue;
+                    };
+                    cases_bb.push((Expr::ConstU32(u32::from(variant.0)), bb));
+                }
+                keyed_dispatch(tag, cases_bb, fallback, nblocks, extra)
             }
             NTerminatorKind::Fail(reason) => {
                 let kind = match reason {
@@ -1191,15 +2150,11 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 Term::Return(ret.as_ref().map(|t| self.lw.zero_expr(t)))
             }
             NTerminatorKind::Unreachable => {
-                if returns_value {
-                    return Err(
-                        "unreachable code in a function that returns a value is not supported".into(),
-                    );
-                }
-                Term::Return(None)
+                out.push(Stmt::Fault(FaultKind::Unreachable.code()));
+                Term::Return(ret.as_ref().map(|ty| self.lw.zero_expr(ty)))
             }
-            NTerminatorKind::Yield { .. } => {
-                return Err("projections are not supported".into());
+            NTerminatorKind::Yield { value, resume } => {
+                Term::Return(Some(self.projection_yield(value.value, &resume, &mut out)?))
             }
         };
         Ok(CfgBlock { stmts: out, term })
@@ -1210,14 +2165,15 @@ impl<'a, 'db> FnLower<'a, 'db> {
     /// through temporaries, so the assignments act as one parallel copy.
     fn edge_assigns(&mut self, succ: &NSuccessor) -> LResult<Vec<Stmt>> {
         let params = self.body.blocks[bidx(succ.block)].params.clone();
+        let mut out = Vec::new();
         let mut pairs: Vec<(usize, Expr)> = Vec::new();
         for (p, a) in params.iter().zip(succ.args.iter()) {
-            match &self.slots[vidx(*p)] {
+            match self.slots[vidx(*p)] {
                 Slot::Erased => {}
                 Slot::Local(g) => {
-                    let e = self.value_of(vidx(a.value))?;
-                    if e != Expr::Read(Place::local(*g)) {
-                        pairs.push((*g, e));
+                    let e = self.value_of(vidx(a.value), &mut out)?;
+                    if e != Expr::Read(Place::local(g)) {
+                        pairs.push((g, e));
                     }
                 }
                 _ => {
@@ -1229,7 +2185,6 @@ impl<'a, 'db> FnLower<'a, 'db> {
             && pairs
                 .iter()
                 .any(|(_, e)| pairs.iter().any(|(g, _)| expr_reads_var(e, Var::Local(*g))));
-        let mut out = Vec::new();
         if overlaps {
             let mut staged = Vec::new();
             for (g, e) in pairs {
@@ -1279,7 +2234,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
 
     fn assign_local(&mut self, dst: usize, value: Expr, out: &mut Vec<Stmt>) -> LResult<()> {
         match &self.slots[dst] {
-            Slot::Local(g) => {
+            Slot::Local(g) | Slot::Grant(g) => {
                 out.push(Stmt::Assign {
                     place: Place::local(*g),
                     value,
@@ -1292,11 +2247,15 @@ impl<'a, 'db> FnLower<'a, 'db> {
 
     fn lower_define(&mut self, dst: usize, expr: &NExpr<'db>, out: &mut Vec<Stmt>) -> LResult<()> {
         self.lower_expr(dst, expr, out)?;
+        self.init_temp_roots(dst, out)
+    }
+
+    fn init_temp_roots(&mut self, value: usize, out: &mut Vec<Stmt>) -> LResult<()> {
         // Temporary storage initialized from this value.
-        if let Some(roots) = self.temp_roots.get(&dst).cloned() {
+        if let Some(roots) = self.temp_roots.get(&value).cloned() {
             for r in roots {
                 if let RootSlot::Local(g) = self.root_slots[r] {
-                    let value = self.value_of(dst)?;
+                    let value = self.value_of(value, out)?;
                     out.push(Stmt::Assign {
                         place: Place::local(g),
                         value,
@@ -1315,7 +2274,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
         };
         let v = vidx(value.value);
         let num = self.lw.num_of(self.value_ty(v))?;
-        let a = self.value_of(v)?;
+        let a = self.value_of(v, out)?;
         self.with_overflow(overflow, |this| this.prim(prim, num, vec![a], out))
     }
 
@@ -1352,8 +2311,8 @@ impl<'a, 'db> FnLower<'a, 'db> {
         };
         let l = vidx(lhs.value);
         let num = self.lw.num_of(self.value_ty(l))?;
-        let a = self.value_of(l)?;
-        let b = self.value_of(vidx(rhs.value))?;
+        let a = self.value_of(l, out)?;
+        let b = self.value_of(vidx(rhs.value), out)?;
         self.with_overflow(overflow, |this| this.prim(prim, num, vec![a, b], out))
     }
 
@@ -1378,54 +2337,59 @@ impl<'a, 'db> FnLower<'a, 'db> {
             // Effect arguments are providers; the callee's own instance key says which, and
             // `lower_body` refuses an instance whose providers have run-time data.
             NExpr::Call { callee, args, .. } => self.lower_call(dst, callee.key, args, out),
-            _ if erased => Ok(()),
-            NExpr::Borrow { .. } => {
-                if matches!(self.slots[dst], Slot::Carrier) {
+            NExpr::Borrow { place, .. } => {
+                if self.place_has_variant_step(place) {
+                    self.place(place, out)?;
+                }
+                if erased || matches!(self.slots[dst], Slot::Carrier) {
                     Ok(())
                 } else {
                     Err("a borrow that is not held by an access value is not supported".into())
                 }
             }
-            NExpr::MakeView { .. } => {
-                if matches!(self.slots[dst], Slot::Alias(_)) {
+            NExpr::MakeView { place, .. } => {
+                if self.place_has_variant_step(place) {
+                    self.place(place, out)?;
+                }
+                if erased || matches!(self.slots[dst], Slot::Alias(_)) {
                     Ok(())
                 } else {
                     Err("a view that is not an alias of its place is not supported".into())
                 }
             }
-            NExpr::Forward { .. } | NExpr::ProjectValue { .. }
-                if matches!(self.slots[dst], Slot::Carrier) =>
-            {
-                Ok(())
-            }
-            NExpr::Forward { .. } if matches!(self.slots[dst], Slot::Param(_)) => Ok(()),
+            NExpr::Forward { .. }
+                if erased || matches!(self.slots[dst], Slot::Param(_) | Slot::Carrier) => Ok(()),
             NExpr::Forward { src } => {
-                let v = self.value_of(vidx(src.value))?;
+                let v = self.value_of(vidx(src.value), out)?;
                 self.assign_local(dst, v, out)
             }
             NExpr::ProjectValue { value, path } => {
-                let base = vidx(value.value);
-                let mut place = match &self.slots[base] {
-                    Slot::Local(g) => Place::local(*g),
-                    Slot::Param(p) => Place::param(*p),
-                    Slot::Alias(p) => self.place(p)?,
-                    other => {
-                        return Err(format!("projection of value {base} ({other:?})"));
+                let represented = !erased && !matches!(self.slots[dst], Slot::Carrier);
+                if represented || has_variant_step(path.0.as_slice()) {
+                    let mut place = self.value_place(vidx(value.value), out)?;
+                    self.data_steps(&path.0, &mut place, out)?;
+                    if represented {
+                        self.assign_local(dst, Expr::Read(place), out)?;
                     }
-                };
-                self.data_steps(&path.0, &mut place)?;
-                self.assign_local(dst, Expr::Read(place), out)
+                }
+                Ok(())
             }
             NExpr::Load { place, .. } => {
                 if matches!(self.slots[dst], Slot::Carrier) {
                     return Err("an access loaded from a place is not supported".into());
                 }
-                let p = self.place(place)?;
-                self.assign_local(dst, Expr::Read(p), out)
+                if !erased || self.place_has_variant_step(place) {
+                    let p = self.place(place, out)?;
+                    if !erased {
+                        self.assign_local(dst, Expr::Read(p), out)?;
+                    }
+                }
+                Ok(())
             }
+            _ if erased => Ok(()),
             NExpr::Const(c) => {
                 let id = self.const_id(c)?;
-                let v = self.lw.const_expr(id)?;
+                let v = self.lw.const_expr(self.body.owner, id)?;
                 self.assign_local(dst, v, out)
             }
             NExpr::Unary { op, value } => {
@@ -1440,15 +2404,15 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 let v = vidx(value.value);
                 let from = self.lw.num_of(self.value_ty(v))?;
                 let to = self.lw.num_of(*to)?;
-                let a = self.value_of(v)?;
+                let a = self.value_of(v, out)?;
                 let e = self.cast(from, to, a)?;
                 self.assign_local(dst, e, out)
             }
             NExpr::ArrayRepeat { ty, value } => {
-                let Ty::Array { elem, len } = self.lw.lower_ty(*ty)? else {
+                let Ty::Array { elem, len } = self.lw.lower_ty(self.body.owner, *ty)? else {
                     return Err("array repeat of a non-array type".into());
                 };
-                let v = self.value_of(vidx(value.value))?;
+                let v = self.value_of(vidx(value.value), out)?;
                 self.assign_local(
                     dst,
                     Expr::ArrayRepeat { elem: *elem, len, value: Box::new(v) },
@@ -1456,20 +2420,69 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 )
             }
             NExpr::AggregateMake { ty, fields } => {
-                let t = self.lw.lower_ty(*ty)?;
-                let mut vals = Vec::new();
-                for f in fields.iter() {
-                    vals.push(self.value_of(vidx(f.value))?);
-                }
-                let e = match t {
-                    Ty::Struct(id) => Expr::MakeStruct { id, fields: vals },
-                    Ty::Array { elem, .. } => Expr::MakeArray { elem: *elem, items: vals },
+                let e = match self.lw.lower_ty(self.body.owner, *ty)? {
+                    Ty::Struct(id) => {
+                        let field_tys = self.body.owner.normalized_field_types(self.db(), *ty);
+                        if fields.len() != field_tys.len() {
+                            return Err("operand count does not match its product type".into());
+                        }
+                        let mut values = Vec::with_capacity(fields.len());
+                        for (i, (field, ty)) in fields.iter().zip(field_tys.iter().copied()).enumerate() {
+                            let v = vidx(field.value);
+                            let erased = self.lw.is_erased_ty(ty);
+                            if erased != matches!(self.slots[v], Slot::Erased) {
+                                return Err(format!(
+                                    "operand for product field {i} disagrees with its field representation"
+                                ));
+                            }
+                            values.push(if erased {
+                                self.lw.zero_expr(&self.lw.module.structs[id].fields[i].1)
+                            } else {
+                                self.value_of(v, out)?
+                            });
+                        }
+                        Expr::MakeStruct { id, fields: values }
+                    }
+                    Ty::Array { elem, .. } => Expr::MakeArray {
+                        elem: *elem,
+                        items: fields
+                            .iter()
+                            .map(|field| self.value_of(vidx(field.value), out))
+                            .collect::<LResult<Vec<_>>>()?,
+                    },
                     other => return Err(format!("aggregate of type {other}")),
                 };
                 self.assign_local(dst, e, out)
             }
-            NExpr::EnumMake { .. } | NExpr::GetEnumTag { .. } | NExpr::IsEnumVariant { .. } => {
-                Err("enums are not supported".into())
+            NExpr::EnumMake { enum_ty, variant, fields } => {
+                let id = self.lw.lower_enum_ty(self.body.owner, *enum_ty)?;
+                let (first, field_tys) = self.lw.enum_fields(id, *variant)?;
+                if fields.len() != field_tys.len() {
+                    return Err("operand count does not match its enum variant".into());
+                }
+                let mut active = Vec::with_capacity(fields.len());
+                for (operand, ty) in fields.iter().zip(field_tys) {
+                    let v = vidx(operand.value);
+                    let erased = self.lw.is_erased_ty(ty);
+                    if erased != matches!(self.slots[v], Slot::Erased) {
+                        return Err("operand disagrees with its enum field representation".into());
+                    }
+                    active.push(if erased { Expr::ConstU32(0) } else { self.value_of(v, out)? });
+                }
+                self.assign_local(dst, self.lw.make_enum(id, *variant, first, active), out)
+            }
+            NExpr::GetEnumTag { value } | NExpr::IsEnumVariant { value, .. } => {
+                let id = self.lw.lower_enum_ty(self.body.owner, self.value_ty(vidx(value.value)))?;
+                let tag = self.enum_tag(*value, id, out)?;
+                let observed = if let NExpr::IsEnumVariant { variant, .. } = expr {
+                    if usize::from(variant.0) >= self.lw.enums[&id].variants.len() {
+                        return Err("invalid key in enum variant test".into());
+                    }
+                    Expr::bin(BinOp::Eq, tag, Expr::ConstU32(u32::from(variant.0)))
+                } else {
+                    tag
+                };
+                self.assign_local(dst, observed, out)
             }
             NExpr::CodeRegionRef { .. }
             | NExpr::CodeRegionOffset { .. }
@@ -1478,6 +2491,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 Err("structural repacking of parameters is not supported".into())
             }
             NExpr::PointerCast { .. } => Err("raw pointers are not supported".into()),
+            NExpr::ItemQuote { .. } => Err("compile-time quotations are not supported".into()),
         }
     }
 
@@ -1491,28 +2505,31 @@ impl<'a, 'db> FnLower<'a, 'db> {
         out: &mut Vec<Stmt>,
     ) -> LResult<()> {
         let db = self.db();
-        let BodyOwner::Func(func, _) = callee.owner(db) else {
-            return Err("call to something that is not a function".into());
-        };
-        if let Some(kind) = runtime_builtin_func_kind(db, func)
-            && matches!(
-                kind,
-                RuntimeBuiltinFuncKind::GpuGlobalX
-                    | RuntimeBuiltinFuncKind::GpuLen
-                    | RuntimeBuiltinFuncKind::GpuLoad
-                    | RuntimeBuiltinFuncKind::GpuStore
-            )
-        {
-            return self.lower_gpu_adapter(dst, kind, callee, args, out);
-        }
-        if let Some((prim, overflow)) = numeric_extern_prim(db, func) {
-            return self.lower_prim_call(dst, prim, overflow, args, out);
-        }
-        if func.body(db).is_none() {
-            let who = owner_name(db, callee.owner(db));
-            return Err(format!(
-                "call to `{who}`, which has no body here (an unresolved trait method or an unsupported extern)"
-            ));
+        match callee.owner(db) {
+            BodyOwner::Func(func, _) => {
+                if let Some(kind) = runtime_builtin_func_kind(db, func)
+                    && matches!(
+                        kind,
+                        RuntimeBuiltinFuncKind::GpuGlobalX
+                            | RuntimeBuiltinFuncKind::GpuLen
+                            | RuntimeBuiltinFuncKind::GpuLoad
+                            | RuntimeBuiltinFuncKind::GpuStore
+                    )
+                {
+                    return self.lower_gpu_adapter(dst, kind, callee, args, out);
+                }
+                if let Some((prim, overflow)) = numeric_extern_prim(db, func) {
+                    return self.lower_prim_call(dst, prim, overflow, args, out);
+                }
+                if func.body(db).is_none() {
+                    let who = owner_name(db, callee.owner(db));
+                    return Err(format!(
+                        "call to `{who}`, which has no body here (an unresolved trait method or an unsupported extern)"
+                    ));
+                }
+            }
+            BodyOwner::Closure { .. } => {}
+            _ => return Err("call has no statically lowerable function or closure body".into()),
         }
         let inst = SemanticInstance::new(db, callee);
         let id = self
@@ -1538,9 +2555,9 @@ impl<'a, 'db> FnLower<'a, 'db> {
         let mut gargs = Vec::new();
         for (a, p) in live.iter().zip(params.iter()) {
             gargs.push(if p.by_ref {
-                Arg::Ref(self.carrier_place(vidx(a.value))?)
+                Arg::Ref(self.carrier_place(vidx(a.value), out)?)
             } else {
-                Arg::Value(self.value_of(vidx(a.value))?)
+                Arg::Value(self.value_of(vidx(a.value), out)?)
             });
         }
         let ret_unit = self.lw.module.functions[id].ret.is_none();
@@ -1548,6 +2565,11 @@ impl<'a, 'db> FnLower<'a, 'db> {
             out.push(Stmt::Call { func: id, args: gargs });
             Ok(())
         } else {
+            if let Slot::Local(local) = self.slots[dst]
+                && self.lw.module.contains_enum(&self.locals[local].ty)
+            {
+                self.keep.insert(local);
+            }
             self.assign_local(dst, Expr::Call { func: id, args: gargs }, out)
         }
     }
@@ -1584,7 +2606,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 let slot = self.slot_arg(&args[0])?;
                 let elem = self.adapter_elem(callee)?;
                 self.declared_binding(slot, Some(&elem), false)?;
-                let index = self.value_of(vidx(args[1].value))?;
+                let index = self.value_of(vidx(args[1].value), out)?;
                 self.buffer_bounds(slot, &index, out);
                 self.assign_local(dst, Expr::BufLoad { slot, elem, index: Box::new(index) }, out)
             }
@@ -1592,8 +2614,8 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 let slot = self.slot_arg(&args[0])?;
                 let elem = self.adapter_elem(callee)?;
                 self.declared_binding(slot, Some(&elem), true)?;
-                let index = self.value_of(vidx(args[1].value))?;
-                let value = self.value_of(vidx(args[2].value))?;
+                let index = self.value_of(vidx(args[1].value), out)?;
+                let value = self.value_of(vidx(args[2].value), out)?;
                 self.buffer_bounds(slot, &index, out);
                 self.writes = true;
                 out.push(Stmt::BufStore { slot, elem, index, value });
@@ -1613,11 +2635,9 @@ impl<'a, 'db> FnLower<'a, 'db> {
     }
 
     fn slot_arg(&self, a: &NOperand) -> LResult<u32> {
-        match self.value_of(vidx(a.value))? {
-            Expr::ConstU32(n) => Ok(n),
-            other => Err(format!(
-                "the slot of a buffer operation is not a constant after instance resolution ({other:?})"
-            )),
+        match self.const_of.get(&vidx(a.value)) {
+            Some(Expr::ConstU32(n)) => Ok(*n),
+            _ => Err("the slot of a buffer operation is not a constant after instance resolution".into()),
         }
     }
 
@@ -1667,7 +2687,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
         let num = self.lw.num_of(self.value_ty(first))?;
         let mut vals = Vec::new();
         for a in args {
-            vals.push(self.value_of(vidx(a.value))?);
+            vals.push(self.value_of(vidx(a.value), out)?);
         }
         // A shift count may have another type; it is only used as a count.
         let e = self.with_overflow(overflow, |this| this.prim(prim, num, vals, out))?;
@@ -1679,10 +2699,10 @@ impl<'a, 'db> FnLower<'a, 'db> {
 
     /// Fault with `kind` when `cond` holds. A condition that is a constant is decided here.
     fn fault_if(&mut self, cond: Expr, kind: FaultKind, out: &mut Vec<Stmt>) {
-        match cond {
-            Expr::ConstBool(false) => {}
-            Expr::ConstBool(true) => out.push(Stmt::Fault(kind.code())),
-            cond => out.push(Stmt::If {
+        match literal_predicate(&cond) {
+            Some(false) => {}
+            Some(true) => out.push(Stmt::Fault(kind.code())),
+            None => out.push(Stmt::If {
                 cond,
                 then: vec![Stmt::Fault(kind.code())],
                 els: vec![],
@@ -1979,7 +2999,12 @@ impl<'a, 'db> FnLower<'a, 'db> {
     /// block, into the expression that reads it. Reads of other locals are
     /// not moved past a write to them.
     fn forward_temps(&mut self, cfg: &mut Cfg) {
-        let writers = self.lw.buf_writers.clone();
+        let writers = &self.lw.buf_writers;
+        // A loop can delay reporting an earlier fault forever. It must also stay
+        // ahead of later faults that would be observable only if it returns.
+        let mut call_barriers = writers.clone();
+        call_barriers.extend(&self.lw.looping);
+        let faulting = self.lw.module.may_fault();
         let nloc = self.locals.len();
         let mut defs = vec![0usize; nloc];
         let mut uses = vec![0usize; nloc];
@@ -2010,13 +3035,37 @@ impl<'a, 'db> FnLower<'a, 'db> {
             let mut out: Vec<Stmt> = Vec::new();
             let old = std::mem::take(&mut b.stmts);
             for mut s in old {
+                // Inspect the consumer before substitution, including a definition that
+                // might itself be forwarded. At most one faulting expression stays pending.
+                flush_faulting_temp(&mut pending, &mut out, &faulting, |temp| {
+                    let mut blocked = match &s {
+                        Stmt::Assign { place, .. } => {
+                            matches!(place.var, Var::Param(p) if self.params[p].by_ref)
+                        }
+                        Stmt::Call { func, args } => {
+                            faulting[*func]
+                                || call_barriers.contains(func)
+                                || args.iter().any(|a| matches!(a, Arg::Ref(_)))
+                        }
+                        Stmt::BufStore { .. } => true,
+                        _ => false,
+                    };
+                    s.each_expr(&mut |e| {
+                        blocked = blocked
+                            || contains_faulting_call(e, &faulting)
+                            || expr_calls_any(e, &call_barriers)
+                            || has_ref_call(e)
+                            || expr_repeats_var(e, Var::Local(temp));
+                    });
+                    blocked
+                });
                 subst_stmt(&mut s, &mut pending);
                 if let Stmt::Assign { place, value } = &s
                     && place.path.is_empty()
                     && let Var::Local(t) = place.var
                     && candidate[t]
                     && !has_ref_call(value)
-                    && !expr_calls_any(value, &writers)
+                    && !expr_calls_any(value, &call_barriers)
                 {
                     pending.push((t, value.clone()));
                     continue;
@@ -2025,7 +3074,11 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 let writes = stmt_writes(&s);
                 let mut keep = Vec::new();
                 for (t, e) in pending.drain(..) {
-                    if writes.iter().any(|w| expr_reads_var(&e, *w)) || stmt_has_effects(&s, &writers) {
+                    if writes.iter().any(|w| expr_reads_var(&e, *w))
+                        || stmt_has_effects(&s, writers)
+                        // Even a primitive fault check must run after an earlier faulting call.
+                        || (matches!(s, Stmt::If { .. }) && contains_faulting_call(&e, &faulting))
+                    {
                         out.push(Stmt::Assign { place: Place::local(t), value: e });
                     } else {
                         keep.push((t, e));
@@ -2035,8 +3088,14 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 out.push(s);
             }
             match &mut b.term {
-                Term::Branch { cond, .. } => subst_expr(cond, &mut pending),
-                Term::Return(Some(e)) => subst_expr(e, &mut pending),
+                // WGSL checks a condition's fault before branching. In a return, the
+                // caller checks the flag before continuing.
+                Term::Branch { cond: e, .. } | Term::Return(Some(e)) => {
+                    flush_faulting_temp(&mut pending, &mut out, &faulting, |temp| {
+                        expr_repeats_var(e, Var::Local(temp))
+                    });
+                    subst_expr(e, &mut pending);
+                }
                 _ => {}
             }
             for (t, e) in pending.drain(..) {
@@ -2044,6 +3103,74 @@ impl<'a, 'db> FnLower<'a, 'db> {
             }
             b.stmts = out;
         }
+    }
+}
+
+fn has_variant_step(path: &[NDataProjection]) -> bool {
+    path.iter().any(|step| matches!(step, NDataProjection::VariantField { .. }))
+}
+
+/// An already materialized selector, distinct typed keys, and an explicit default.
+fn keyed_dispatch(
+    selector: Expr,
+    mut cases: Vec<(Expr, usize)>,
+    default: usize,
+    nblocks: usize,
+    extra: &mut Vec<CfgBlock>,
+) -> Term {
+    let Some((first, first_bb)) = cases.first().cloned() else {
+        return Term::Goto(default);
+    };
+    let mut next = default;
+    for (key, then_bb) in cases.drain(1..).rev() {
+        let else_bb = next;
+        next = nblocks + extra.len();
+        extra.push(CfgBlock {
+            stmts: Vec::new(),
+            term: Term::Branch {
+                cond: Expr::bin(BinOp::Eq, selector.clone(), key),
+                then_bb,
+                else_bb,
+            },
+        });
+    }
+    Term::Branch {
+        cond: Expr::bin(BinOp::Eq, selector, first),
+        then_bb: first_bb,
+        else_bb: next,
+    }
+}
+
+/// Evaluate a Boolean literal or a predicate over typed literals.
+fn literal_predicate(e: &Expr) -> Option<bool> {
+    use BinOp::*;
+    match e {
+        Expr::ConstBool(value) => Some(*value),
+        Expr::Unary(UnOp::Not, value) => Some(!literal_predicate(value)?),
+        Expr::Binary(op @ (LAnd | LOr), a, b) => {
+            // Both operands are evaluated by GIR.
+            let a = literal_predicate(a)?;
+            let b = literal_predicate(b)?;
+            Some(if *op == LAnd { a && b } else { a || b })
+        }
+        Expr::Binary(op, a, b) => {
+            let ord = match (&**a, &**b) {
+                (Expr::ConstU32(a), Expr::ConstU32(b)) => a.cmp(b),
+                (Expr::ConstI32(a), Expr::ConstI32(b)) => a.cmp(b),
+                (Expr::ConstBool(a), Expr::ConstBool(b)) if matches!(op, Eq | Ne) => a.cmp(b),
+                _ => return None,
+            };
+            Some(match op {
+                Eq => ord.is_eq(),
+                Ne => ord.is_ne(),
+                Lt => ord.is_lt(),
+                Le => ord.is_le(),
+                Gt => ord.is_gt(),
+                Ge => ord.is_ge(),
+                _ => return None,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -2282,7 +3409,8 @@ fn stmt_writes(s: &Stmt) -> Vec<Var> {
 
 /// Whether moving an expression past `s` could change its value or reorder an effect. A
 /// buffer write, or a call that can write one, flushes every pending expression, because a
-/// pending expression may read the buffer.
+/// pending expression may read the buffer. An unconditional fault also flushes every pending
+/// expression because execution stops there.
 fn stmt_has_effects(s: &Stmt, writers: &HashSet<FuncId>) -> bool {
     match s {
         // A test that only faults changes nothing but the condition it reads.
@@ -2293,6 +3421,23 @@ fn stmt_has_effects(s: &Stmt, writers: &HashSet<FuncId>) -> bool {
         Stmt::Assign { value, .. } => expr_calls_any(value, writers),
         _ => false,
     }
+}
+
+/// A loop may never return. Calls to already lowered functions inherit that possibility.
+fn stmts_may_loop(body: &[Stmt], looping: &HashSet<FuncId>) -> bool {
+    body.iter().any(|s| {
+        let mut may_loop = match s {
+            Stmt::Loop { .. } => true,
+            Stmt::Call { func, .. } => looping.contains(func),
+            Stmt::If { then, els, .. } => {
+                stmts_may_loop(then, looping) || stmts_may_loop(els, looping)
+            }
+            Stmt::Block { body } => stmts_may_loop(body, looping),
+            _ => false,
+        };
+        s.each_expr(&mut |e| may_loop = may_loop || expr_calls_any(e, looping));
+        may_loop
+    })
 }
 
 /// Whether `e` calls a function in `fns`.
@@ -2306,6 +3451,48 @@ fn expr_calls_any(e: &Expr, fns: &HashSet<FuncId>) -> bool {
         }
     });
     found
+}
+
+/// Whether evaluating the expression can set the invocation's fault flag.
+fn contains_faulting_call(e: &Expr, faulting: &[bool]) -> bool {
+    let mut found = false;
+    walk_expr(e, &mut |x| {
+        if let Expr::Call { func, .. } = x
+            && faulting[*func]
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+/// The printer expands array repeats, so a single GIR use here need not be a single WGSL use.
+fn expr_repeats_var(e: &Expr, var: Var) -> bool {
+    let mut found = false;
+    walk_expr(e, &mut |x| {
+        if let Expr::ArrayRepeat { len, value, .. } = x
+            && *len != 1
+            && expr_reads_var(value, var)
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+fn flush_faulting_temp(
+    pending: &mut Vec<(usize, Expr)>,
+    out: &mut Vec<Stmt>,
+    faulting: &[bool],
+    blocks: impl Fn(usize) -> bool,
+) {
+    if let Some(i) = pending
+        .iter()
+        .position(|(t, e)| contains_faulting_call(e, faulting) && blocks(*t))
+    {
+        let (t, e) = pending.remove(i);
+        out.push(Stmt::Assign { place: Place::local(t), value: e });
+    }
 }
 
 fn subst_expr(e: &mut Expr, pending: &mut Vec<(usize, Expr)>) {
@@ -2393,5 +3580,114 @@ fn subst_stmt(s: &mut Stmt, pending: &mut Vec<(usize, Expr)>) {
             subst_expr(value, pending);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::InputDb;
+    use common::compilation::Target;
+    use driver::DriverDataBase;
+    use hir::analysis::semantic::{FieldIndex, NStructuralPath, ReadMode, verify_normalized_body};
+    use salsa::Setter;
+    use url::Url;
+
+    #[test]
+    fn normalized_get_enum_tag() {
+        use crate::interp::{EvalError, run};
+
+        let mut db = DriverDataBase::default();
+        db.compilation_settings().set_target(&mut db).to(Target::Gpu);
+        let url = Url::parse("file:///normalized_get_enum_tag.fe").unwrap();
+        db.workspace().touch(
+            &mut db,
+            url.clone(),
+            Some("enum Gap { A(!), B(u32), C }\nfn tag(_ input: own Gap) -> u8 { 0 }".into()),
+        );
+        let file = db.workspace().get(&db, &url).unwrap();
+        let func = db.top_mod(file).all_funcs(&db)[0];
+        let key = root_semantic_instance_key(&db, BodyOwner::Func(func, None)).unwrap();
+        let inst = SemanticInstance::new(&db, key);
+        let mut artifacts = normalize_runtime_semantic_body(&db, inst).unwrap();
+        let body = &mut artifacts.body;
+        let input = body.values.iter().position(|value| {
+            matches!(value.definition, NValueDefinition::EntryParam { param: 0 })
+        }).unwrap();
+        let input = NOperand {
+            value: NValueId::from_u32(input as u32),
+            origin: None,
+            mode: ReadMode::Read,
+        };
+        let result = body.blocks.iter().find_map(|block| {
+            block.terminator.kind.returned()
+        }).unwrap().value;
+        let result_data = &body.values[vidx(result)];
+        assert_eq!(result_data.ty, TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::U8))));
+        let NValueDefinition::Statement { block, statement } = result_data.definition else {
+            panic!("expected a statement-defined tag result");
+        };
+        let definition = &mut body.blocks[bidx(block)].statements[statement as usize];
+        definition.kind = NStatementKind::Define { result, expr: NExpr::GetEnumTag { value: input } };
+        verify_normalized_body(&db, body).unwrap();
+
+        for options in [Options::default(), Options { forward_temps: false, simplify: false }] {
+            let mut lowerer = Lowerer::new(&db, options, None);
+            let (function, _) = lowerer.lower_normalized_body(Some(func), "tag", artifacts.clone()).unwrap();
+            assert_eq!(function.ret, Some(Ty::U32));
+            let root = lowerer.module.add_function(function);
+            let read_tag = |tag| {
+                let input = Val::Struct(vec![Val::U32(tag), Val::U32(0)]);
+                run(&lowerer.module, root, vec![input])
+            };
+            assert_eq!(read_tag(2).unwrap().ret, Some(Val::U32(2)));
+            assert_eq!(read_tag(1).unwrap().ret, Some(Val::U32(1)));
+            for tag in [0, u32::MAX] {
+                assert_eq!(
+                    read_tag(tag).unwrap_err(),
+                    EvalError::Fault(FaultKind::AssertFailed.code()),
+                );
+            }
+        }
+
+        // A malformed projection must not read the physical tag as field zero.
+        artifacts.body.blocks[bidx(block)].statements[statement as usize].kind =
+            NStatementKind::Define {
+                result,
+                expr: NExpr::ProjectValue {
+                    value: input,
+                    path: NStructuralPath(NDataPath::new(vec![NDataProjection::Field(FieldIndex(0))])),
+                },
+            };
+        let mut lowerer = Lowerer::new(&db, Options::default(), None);
+        let Err(diag) = lowerer.lower_normalized_body(Some(func), "tag", artifacts) else {
+            panic!("plain field accessed enum storage");
+        };
+        assert_eq!(diag, "plain field projection cannot access enum storage");
+    }
+
+    #[test]
+    fn drop_glue_refuses_const_argument_as_owned_component() {
+        let mut db = DriverDataBase::default();
+        db.compilation_settings().set_target(&mut db).to(Target::Gpu);
+        let url = Url::parse("file:///drop_glue_const_argument.fe").unwrap();
+        db.workspace()
+            .touch(&mut db, url.clone(), Some("pub fn root() {}".into()));
+        let file = db.workspace().get(&db, &url).unwrap();
+        let top = db.top_mod(file);
+        let func = top.all_funcs(&db)[0];
+        let key = root_semantic_instance_key(&db, BodyOwner::Func(func, None)).unwrap();
+        let inst = SemanticInstance::new(&db, key);
+
+        let string = TyId::string_with_len(&db, 4);
+        let capacity = string.generic_args(&db)[0];
+        assert_eq!(
+            Lowerer::drop_reaches_impl(&db, inst, string, false),
+            Ok(false)
+        );
+        assert_eq!(
+            Lowerer::drop_reaches_impl(&db, inst, capacity, false),
+            Err(capacity)
+        );
     }
 }

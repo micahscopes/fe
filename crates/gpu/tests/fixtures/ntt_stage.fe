@@ -223,13 +223,10 @@ pub fn ntt_stage_f17_mono() uses (
 }
 
 // ============================================================================
-// 4. Minimal refused functions pinning exact `lower.rs` Transform-to-GPU limits
+// 4. Transform-to-GPU lowering probes
 // ============================================================================
-//
-// Each function below passes Fe front-end type checking under `Target::Gpu`
-// and fails inside `fe_gpu::lower::lower_function`.
 
-// Limit A: Struct buffer element type (`crates/gpu/src/lower.rs:120-132`).
+// Structs are still unsupported as GPU buffer elements.
 pub struct Pair32 {
     pub a: u32,
     pub b: u32,
@@ -250,11 +247,10 @@ pub fn refused_struct_buffer() uses (
     }
 }
 
-// Limit B: `#[unroll]` on `for` loop (`NBlock.unroll_hint` ignored; `Range`
-// projection `Collection::at` refused in `crates/gpu/src/lower.rs`).
+// Keep the accumulator in the range's item type.
 #[arithmetic(unchecked)]
-pub fn refused_unroll_for_loop(_ x: u32) -> u32 {
-    var acc: u32 = x
+pub fn annotated_range_sum(_ x: usize) -> usize {
+    var acc: usize = x
     #[unroll]
     for k in 0..8 {
         acc = acc + k
@@ -262,9 +258,8 @@ pub fn refused_unroll_for_loop(_ x: u32) -> u32 {
     acc
 }
 
-// Limit C: Closure call (`BodyOwner::Closure` refused in `crates/gpu/src/lower.rs`).
 #[arithmetic(unchecked)]
-pub fn refused_closure(_ x: u32) -> u32 {
+pub fn closure_call(_ x: u32) -> u32 {
     let bump = |v: u32| v + 1
     bump(x)
 }
