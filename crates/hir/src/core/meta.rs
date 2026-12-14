@@ -6,7 +6,7 @@
 //! implementation sets or layout internals.
 
 use common::generation::RequestSite;
-use common::persistent_list::{Debit, ExpansionLedger, PersistentList};
+use common::persistent_list::{PersistentList, StepMeter};
 use num_bigint::Sign;
 use parser::ast::{self, prelude::*};
 use salsa::SalsaValue;
@@ -1754,12 +1754,12 @@ pub fn fragment_kind_admitted(kind: &common::generation::FrozenTyKind) -> bool {
 const LIST_TOO_LONG: &str = "append would produce a list with more elements than can be counted";
 
 /// Why `ItemCode::append` or `ItemCode::push_init` produced no value: the
-/// operands were refused, or the ledger that pays for the result refused the
-/// charge.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AppendError<E> {
+/// operands were refused, or the step meter that pays for the result refused
+/// the charge (the step limit would be passed; the counter is unchanged).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppendError {
     Invalid(&'static str),
-    Charge(E),
+    BudgetExceeded,
 }
 
 /// The refusal for a kind that `fragment_kind_admitted` does not admit.
@@ -2021,7 +2021,7 @@ impl<'db> ItemCode<'db> {
     /// The count of occurrences is checked. The charge for expanded nodes is
     /// unchanged: it is the expanded node count of the result (the sum of both
     /// operands plus one, saturating, or the lone part when only one part
-    /// remains), and it is debited from `ledger` before the result exists and
+    /// remains), and it is charged to `meter` before the result exists and
     /// before anything is expanded. The debit is what `PersistentList::concat`
     /// requires to share storage, so a list cannot be longer than the nodes
     /// that were charged for it: every part counts for at least one expanded
@@ -2031,11 +2031,11 @@ impl<'db> ItemCode<'db> {
     /// charge is ever made sublinear in the number of occurrences, the
     /// comparison of `PersistentList` (see its module documentation) must be
     /// revisited in the same change.
-    pub fn append<L: ExpansionLedger>(
+    pub fn append(
         first: &Self,
         second: &Self,
-        ledger: &mut L,
-    ) -> Result<Self, AppendError<L::Error>> {
+        meter: &mut StepMeter<'_>,
+    ) -> Result<Self, AppendError> {
         use common::generation::FrozenCodeKind;
         let kind = first.kind();
         if kind != second.kind() {
@@ -2069,7 +2069,9 @@ impl<'db> ItemCode<'db> {
                 .len()
                 .checked_add(second_items.len())
                 .ok_or(AppendError::Invalid(LIST_TOO_LONG))?;
-            let debit = Debit::charge(ledger, expanded_nodes).map_err(AppendError::Charge)?;
+            let debit = meter
+                .charge(expanded_nodes)
+                .map_err(|_| AppendError::BudgetExceeded)?;
             let items = first_items
                 .concat(&second_items, debit)
                 .map_err(|_| AppendError::Invalid(LIST_TOO_LONG))?;
@@ -2085,7 +2087,9 @@ impl<'db> ItemCode<'db> {
             .ok_or(AppendError::Invalid(LIST_TOO_LONG))?;
         match total {
             0 => {
-                Debit::charge(ledger, expanded_nodes).map_err(AppendError::Charge)?;
+                meter
+                    .charge(expanded_nodes)
+                    .map_err(|_| AppendError::BudgetExceeded)?;
                 Ok(Self {
                     data: CodeData::Empty { kind },
                     expanded_nodes,
@@ -2097,11 +2101,15 @@ impl<'db> ItemCode<'db> {
                     .or_else(|| second_parts.first())
                     .expect("a list of one part has a first part")
                     .clone();
-                Debit::charge(ledger, part.expanded_nodes).map_err(AppendError::Charge)?;
+                meter
+                    .charge(part.expanded_nodes)
+                    .map_err(|_| AppendError::BudgetExceeded)?;
                 Ok(part)
             }
             _ => {
-                let debit = Debit::charge(ledger, expanded_nodes).map_err(AppendError::Charge)?;
+                let debit = meter
+                    .charge(expanded_nodes)
+                    .map_err(|_| AppendError::BudgetExceeded)?;
                 let parts = first_parts
                     .concat(&second_parts, debit)
                     .map_err(|_| AppendError::Invalid(LIST_TOO_LONG))?;
@@ -2115,12 +2123,12 @@ impl<'db> ItemCode<'db> {
 
     /// Appends one initializer to a `Code<Init>` list. Charged as `append` is:
     /// the expanded node count of the result, the sum of the list, the
-    /// initializer and one, is debited from `ledger` before the result exists.
-    pub fn push_init<L: ExpansionLedger>(
+    /// initializer and one, is charged to `meter` before the result exists.
+    pub fn push_init(
         list: &Self,
         expr: Self,
-        ledger: &mut L,
-    ) -> Result<Self, AppendError<L::Error>> {
+        meter: &mut StepMeter<'_>,
+    ) -> Result<Self, AppendError> {
         use common::generation::FrozenCodeKind;
         if expr.kind() != FrozenCodeKind::Expr {
             return Err(AppendError::Invalid(
@@ -2138,7 +2146,9 @@ impl<'db> ItemCode<'db> {
             .len()
             .checked_add(1)
             .ok_or(AppendError::Invalid(LIST_TOO_LONG))?;
-        let debit = Debit::charge(ledger, expanded_nodes).map_err(AppendError::Charge)?;
+        let debit = meter
+            .charge(expanded_nodes)
+            .map_err(|_| AppendError::BudgetExceeded)?;
         let items = existing
             .concat(&PersistentList::singleton(expr), debit)
             .map_err(|_| AppendError::Invalid(LIST_TOO_LONG))?;

@@ -2,7 +2,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use fe_common::persistent_list::{Debit, ListTooLong, PersistentList, StepLedger};
+use fe_common::persistent_list::{Debit, ListTooLong, PersistentList, StepMeter};
 use rustc_hash::FxHasher;
 
 fn list(values: impl IntoIterator<Item = u32>) -> PersistentList<u32> {
@@ -13,10 +13,12 @@ fn items(list: &PersistentList<u32>) -> Vec<u32> {
     list.iter().copied().collect()
 }
 
-/// A debit from a fresh ledger that cannot be exhausted by one concatenation:
-/// these tests exercise the list, not the budget.
+/// A debit from a meter that one concatenation cannot exhaust: these tests
+/// exercise the list, not the budget.
 fn paid() -> Debit {
-    Debit::charge(&mut StepLedger::unlimited(), usize::MAX).unwrap()
+    StepMeter::new(&mut 0, usize::MAX)
+        .charge(usize::MAX)
+        .unwrap()
 }
 
 #[test]

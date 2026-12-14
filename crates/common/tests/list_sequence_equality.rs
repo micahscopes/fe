@@ -3,9 +3,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use fe_common::persistent_list::{
-    Debit, ExpansionLedger, LedgerExhausted, ListTooLong, PersistentList, StepLedger,
-};
+use fe_common::persistent_list::{BudgetExceeded, Debit, ListTooLong, PersistentList, StepMeter};
 use rustc_hash::FxHasher;
 
 /// An element with an identity (what it says) and an origin (where it was
@@ -19,11 +17,13 @@ struct Part {
 
 type List = PersistentList<Part>;
 
-/// A debit from a fresh ledger that one concatenation cannot exhaust. The laws
-/// below are about equality and hashing, not about the budget; the budget has
-/// its own tests at the end.
+/// A debit from a meter that one concatenation cannot exhaust. The laws below
+/// are about equality and hashing, not about the budget; the budget has its own
+/// tests at the end.
 fn paid() -> Debit {
-    Debit::charge(&mut StepLedger::unlimited(), usize::MAX).unwrap()
+    StepMeter::new(&mut 0, usize::MAX)
+        .charge(usize::MAX)
+        .unwrap()
 }
 
 trait Cat: Sized {
@@ -525,28 +525,41 @@ fn equal_digests_never_prove_equality_in_the_coprime_family() {
     assert!(work <= 8 * n + 1, "{work} steps");
 }
 
-// The invariant: a list is never longer than the amount debited for it.
+// The invariant: a list is never longer than the amount charged for it.
 
-fn ledger_debit(ledger: &mut StepLedger, amount: usize) -> Result<Debit, LedgerExhausted> {
-    Debit::charge(ledger, amount)
+fn charge(used: &mut usize, limit: usize, amount: usize) -> Result<Debit, BudgetExceeded> {
+    StepMeter::new(used, limit).charge(amount)
 }
 
 #[test]
-fn a_ledger_refuses_a_debit_past_its_limit_and_keeps_its_total() {
-    let mut ledger = StepLedger::new(10);
-    assert!(ledger_debit(&mut ledger, 6).is_ok());
-    assert!(ledger_debit(&mut ledger, 5).is_err());
-    assert_eq!(ledger.used(), 6);
-    assert!(ledger_debit(&mut ledger, 4).is_ok());
-    assert_eq!(ledger.debit(1), Err(LedgerExhausted));
-    assert_eq!(ledger.used(), 10);
-    assert!(ledger_debit(&mut StepLedger::unlimited(), usize::MAX).is_ok());
-    let mut full = StepLedger::unlimited();
-    assert!(ledger_debit(&mut full, usize::MAX).is_ok());
-    assert!(
-        ledger_debit(&mut full, 1).is_err(),
-        "the total must not wrap"
+fn a_meter_refuses_a_charge_past_its_limit_and_leaves_the_counter_unchanged() {
+    let mut used = 0;
+    assert!(charge(&mut used, 10, 6).is_ok());
+    assert_eq!(used, 6);
+    // A refused charge adds nothing and gives no debit.
+    assert_eq!(charge(&mut used, 10, 5).err(), Some(BudgetExceeded));
+    assert_eq!(used, 6);
+    assert!(charge(&mut used, 10, 4).is_ok());
+    assert_eq!(used, 10);
+    assert_eq!(charge(&mut used, 10, 1).err(), Some(BudgetExceeded));
+    assert_eq!(used, 10);
+    // The total must not wrap around the limit.
+    let mut near_max = usize::MAX - 1;
+    assert_eq!(
+        charge(&mut near_max, usize::MAX, 2).err(),
+        Some(BudgetExceeded)
     );
+    assert_eq!(near_max, usize::MAX - 1);
+    assert!(charge(&mut near_max, usize::MAX, 1).is_ok());
+    assert_eq!(near_max, usize::MAX);
+}
+
+#[test]
+fn a_charge_pays_for_the_amount_it_added_and_no_more() {
+    let mut used = 3;
+    let debit = charge(&mut used, 100, 5).unwrap();
+    assert_eq!(debit.amount(), 5);
+    assert_eq!(used, 8);
 }
 
 #[test]
@@ -554,34 +567,96 @@ fn a_ledger_refuses_a_debit_past_its_limit_and_keeps_its_total() {
 fn a_debit_that_does_not_cover_the_result_is_refused() {
     let [a, b, c] = [1, 2, 3].map(|n| one(part(n, n)));
     let two = a.cat(&b).unwrap();
-    let debit = ledger_debit(&mut StepLedger::unlimited(), 2).unwrap();
-    // Three occurrences were debited as two.
+    let debit = charge(&mut 0, usize::MAX, 2).unwrap();
+    // Three occurrences were charged as two.
     let _ = two.concat(&c, debit);
 }
 
 #[test]
 fn an_empty_operand_needs_no_coverage_and_uses_no_debit() {
     let list = left_fold(&parts(5));
-    let debit = ledger_debit(&mut StepLedger::unlimited(), 0).unwrap();
+    let debit = charge(&mut 0, usize::MAX, 0).unwrap();
     assert!(list.concat(&List::new(), debit).unwrap().ptr_eq(&list));
 }
 
 #[test]
-fn doubling_with_a_real_ledger_stops_before_the_list_outgrows_the_charge() {
-    // Each doubling debits the length of its result. A ledger of 1000 pays for
-    // 2 + 4 + .. + 512 = 1022 > 1000 only up to the 8th doubling.
-    let mut ledger = StepLedger::new(1000);
+fn doubling_under_a_real_limit_stops_before_the_list_outgrows_the_charge() {
+    // Each doubling charges the length of its result. A limit of 1000 pays for
+    // 2 + 4 + .. + 256 = 510 and refuses the 9th doubling (1022 in all).
+    let (mut used, limit) = (0, 1000);
     let mut list = one(part(1, 1));
     let mut doublings = 0;
-    loop {
-        let Ok(debit) = Debit::charge(&mut ledger, list.len() * 2) else {
-            break;
-        };
+    // A refused charge gives no debit, so the list cannot be extended.
+    while let Ok(debit) = charge(&mut used, limit, list.len() * 2) {
         list = list.concat(&list, debit).unwrap();
         doublings += 1;
     }
     assert_eq!(doublings, 8);
     assert_eq!(list.len(), 256);
-    assert!(list.len() <= ledger.used());
-    assert!(ledger.used() <= 1000);
+    assert!(list.len() <= used);
+    assert!(used <= limit);
+    assert_eq!(charge(&mut used, limit, 512).err(), Some(BudgetExceeded));
+    assert_eq!(used, 510, "the refused charge left the count unchanged");
+}
+
+/// The text of the module that defines the list, to check what it makes public.
+fn list_source() -> String {
+    std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/persistent_list.rs"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn a_debit_can_only_be_made_by_the_meter_and_no_trait_can_stand_in_for_it() {
+    let source = list_source();
+    // No public trait: nothing outside the module can provide a debit.
+    assert!(!source.contains("pub trait "), "no public trait");
+    // `Debit` is not cloneable and its field is private.
+    let at = source.find("pub struct Debit").expect("Debit is defined");
+    let before = &source[..at];
+    let derive = before.lines().rev().find(|l| l.contains("derive")).unwrap();
+    assert!(
+        !derive.contains("Clone") && !derive.contains("Copy"),
+        "{derive}"
+    );
+    let body = &source[at..];
+    let body = &body[..body.find('}').unwrap()];
+    assert!(!body.contains("pub amount"), "the amount is private");
+    // The only struct literal of a `Debit` is the one in the meter's `charge`.
+    let literals: Vec<&str> = source
+        .lines()
+        .filter(|l| l.contains("Debit {"))
+        .filter(|l| !l.contains("struct Debit {") && !l.contains("impl Debit {"))
+        .collect();
+    assert_eq!(literals, ["        Ok(Debit { amount })"]);
+    // Every public function that returns a `Debit` is `charge` of the meter.
+    let mut returning = Vec::new();
+    for (at, _) in source.match_indices("pub fn ") {
+        let signature = &source[at..];
+        let signature = &signature[..signature.find(" {").unwrap_or(signature.len())];
+        if let Some((name, returns)) = signature["pub fn ".len()..].split_once("->") {
+            if returns.contains("Debit") {
+                returning.push(name.split('(').next().unwrap().trim().to_string());
+            }
+        }
+    }
+    assert_eq!(returning, ["charge"], "public functions returning a Debit");
+    // `concat` is the only public function that takes one.
+    let taking: Vec<_> = source
+        .match_indices("pub fn ")
+        .filter_map(|(at, _)| {
+            let text = &source[at..];
+            let head = &text[..text.find(')').unwrap()];
+            head.contains("debit: Debit").then(|| {
+                head["pub fn ".len()..]
+                    .split('(')
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
+        })
+        .collect();
+    assert_eq!(taking, ["concat"]);
 }
