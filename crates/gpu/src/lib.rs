@@ -1,0 +1,10 @@
+pub mod dump;
+pub mod gir;
+pub mod interp;
+pub mod lower;
+pub mod simplify;
+pub mod structure;
+pub mod wgsl;
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,879 @@
+//! A text printer for GIR modules, producing WGSL.
+//!
+//! One statement per line, two-space indent, no comments. A `Block` is
+//! printed as `switch 0u { default { ... } }`. WGSL has no labelled exits, so
+//! a `break` that would leave only the innermost `switch` or `loop` is the
+//! only direct form. Any other exit (a `Leave` over several blocks, a `Leave`
+//! or `Break` from inside a block that sits inside the target loop, a `Leave`
+//! through a loop) sets a flag, breaks the innermost construct and tests the
+//! flag after it. `PrintStats::flag_exits` counts those sites.
+//!
+//! Faults. WGSL has no exception, so a fault is a flag and early returns. A function that can
+//! fault (`Module::may_fault`) is called from a statement that is followed by a test of the
+//! module-private variable `fault`, which returns a zero value of the function's result type;
+//! `Stmt::Fault(code)` stores the code in that variable and returns the same way. A condition
+//! that calls such a function is first stored in a `let`, so the test comes before the branch.
+//! Nothing of this is printed for a module from which no fault is reachable. The entry point
+//! of a compute stage or kernel that can fault stores the code in a status buffer, at
+//! `@group(1) @binding(0)`: a struct of one `atomic<u32>`. `return` is valid in any nesting of
+//! loops and blocks, so no flag exit is needed for it.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use crate::gir::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrintError {
+    Malformed(String),
+}
+
+impl std::fmt::Display for PrintError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PrintError::Malformed(m) => write!(f, "malformed GIR: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for PrintError {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrintStats {
+    pub flag_exits: usize,
+}
+
+const RESERVED: &[&str] = &[
+    "alias", "array", "atomic", "bool", "break", "case", "const", "const_assert", "continue",
+    "continuing", "default", "diagnostic", "discard", "else", "enable", "false", "fn", "for", "f16",
+    "f32", "i32", "if", "let", "loop", "override", "private", "ptr", "requires", "return", "sampler",
+    "storage", "struct", "switch", "texture_2d", "true", "u32", "uniform", "var", "vec2", "vec3",
+    "vec4", "while", "workgroup", "function", "mat2x2", "mat3x3", "mat4x4", "main", "input",
+    "output", "id", "select", "bitcast", "arrayLength",
+    // Words that WGSL reserves for future use (`self` is a parameter name in Fe).
+    "NULL", "Self", "abstract", "active", "alignas", "alignof", "as", "asm", "asm_fragment", "async",
+    "attribute", "auto", "await", "become", "binding_array", "cast", "catch", "class", "co_await",
+    "co_return", "co_yield", "coherent", "column_major", "common", "compile", "compile_fragment",
+    "concept", "const_cast", "consteval", "constexpr", "constinit", "crate", "debugger", "decltype",
+    "delete", "demote", "demote_to_helper", "do", "dynamic_cast", "enum", "explicit", "export",
+    "extends", "extern", "external", "fallthrough", "filter", "final", "finally", "friend", "from",
+    "fxgroup", "get", "goto", "groupshared", "highp", "impl", "implements", "import", "inline",
+    "instanceof", "interface", "layout", "lowp", "macro", "macro_rules", "match", "mediump", "meta",
+    "mod", "module", "move", "mut", "mutable", "namespace", "new", "nil", "noexcept", "noinline",
+    "nointerpolation", "noperspective", "null", "nullptr", "of", "operator", "package",
+    "packoffset", "partition", "pass", "patch", "pixelfragment", "precise", "precision", "premerge",
+    "priv", "protected", "pub", "public", "readonly", "ref", "regardless", "register",
+    "reinterpret_cast", "require", "resource", "restrict", "self", "set", "shared", "sizeof",
+    "smooth", "snorm", "static", "static_assert", "static_cast", "std", "subroutine", "super",
+    "target", "template", "this", "thread_local", "throw", "trait", "try", "type", "typedef",
+    "typeid", "typename", "typeof", "union", "unless", "unorm", "unsafe", "unsized", "use", "using",
+    "varying", "virtual", "volatile", "wgsl", "where", "with", "writeonly", "yield",
+];
+
+fn sanitize(name: &str) -> String {
+    let mut s: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    if s.is_empty() || s.starts_with(|c: char| c.is_ascii_digit()) {
+        s.insert(0, 'v');
+    }
+    while s.starts_with("__") {
+        s.remove(0);
+    }
+    if s == "_" {
+        s = "v_".to_string();
+    }
+    s
+}
+
+fn unique(names: &mut std::collections::HashSet<String>, base: &str) -> String {
+    let mut s = sanitize(base);
+    while RESERVED.contains(&s.as_str()) || names.contains(&s) {
+        s.push('_');
+    }
+    names.insert(s.clone());
+    s
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitKind {
+    Leave,
+    Break,
+}
+
+#[derive(Clone, Debug)]
+struct PPending {
+    flag: usize,
+    target: usize,
+    kind: ExitKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PKind {
+    Switch,
+    Loop,
+}
+
+#[derive(Debug)]
+struct PFrame {
+    id: usize,
+    kind: PKind,
+    pending: Vec<PPending>,
+}
+
+struct Printer<'m> {
+    m: &'m Module,
+    struct_names: Vec<String>,
+    func_names: Vec<String>,
+    /// The module-scope name of each stage buffer, by slot.
+    buf_names: HashMap<u32, String>,
+    /// The module-scope variable that holds the x position of the invocation.
+    invocation: String,
+    /// For each function, whether a fault is reachable from it.
+    may_fault: Vec<bool>,
+    /// The module-scope variable that holds the code of a fault; present when any function can
+    /// fault.
+    fault: Option<String>,
+    /// The struct type and the variable of the status binding; present when the entry can fault.
+    status: Option<(String, String)>,
+    /// The module-scope names of variables, which no local of a function may take.
+    module_vars: std::collections::HashSet<String>,
+    stats: PrintStats,
+}
+
+struct FnCtx<'f> {
+    f: &'f Function,
+    local_names: Vec<String>,
+    param_names: Vec<String>,
+    frames: Vec<PFrame>,
+    next_frame: usize,
+    flags: Vec<String>,
+    flag_of: HashMap<(usize, u8), usize>,
+    names: std::collections::HashSet<String>,
+}
+
+pub fn print_module(m: &Module) -> Result<String, PrintError> {
+    print_module_with_stats(m).map(|(s, _)| s)
+}
+
+pub fn print_module_with_stats(m: &Module) -> Result<(String, PrintStats), PrintError> {
+    let mut names = std::collections::HashSet::new();
+    // Names of the stage's module-scope variables come first, so no item takes them.
+    let mut buf_names = HashMap::new();
+    let invocation = unique(&mut names, "invocation_x");
+    if let Some(stage) = &m.stage {
+        for b in &stage.manifest.buffers {
+            buf_names.insert(b.slot, unique(&mut names, &format!("buf{}", b.slot)));
+        }
+    }
+    let may_fault = m.may_fault();
+    let can_fault = |id: usize| may_fault.get(id).copied().unwrap_or(false);
+    let fault = may_fault
+        .iter()
+        .any(|&b| b)
+        .then(|| unique(&mut names, "fault"));
+    let entry_faults = m.stage.as_ref().is_some_and(|s| can_fault(s.root))
+        || m.entry.as_ref().is_some_and(|e| can_fault(e.kernel));
+    let status = entry_faults.then(|| (unique(&mut names, "Status"), unique(&mut names, "status")));
+    let module_vars = names.clone();
+    let struct_names = m
+        .structs
+        .iter()
+        .map(|s| unique(&mut names, &s.name))
+        .collect();
+    let func_names = m
+        .functions
+        .iter()
+        .map(|f| unique(&mut names, &f.name))
+        .collect();
+    let mut p = Printer {
+        m,
+        struct_names,
+        func_names,
+        buf_names,
+        invocation,
+        may_fault,
+        fault,
+        status,
+        module_vars,
+        stats: PrintStats::default(),
+    };
+    let mut out = String::new();
+    if let Some(stage) = &m.stage {
+        p.stage_declarations(stage, &mut out)?;
+    }
+    if let Some(fault) = &p.fault {
+        writeln!(out, "var<private> {fault}: u32;").unwrap();
+    }
+    if let Some((ty, var)) = &p.status {
+        writeln!(out, "struct {ty} {{\n  code: atomic<u32>,\n}}").unwrap();
+        writeln!(out, "@group(1) @binding(0) var<storage, read_write> {var}: {ty};").unwrap();
+    }
+    for (i, s) in m.structs.iter().enumerate() {
+        let mut fnames = std::collections::HashSet::new();
+        write!(out, "struct {} {{\n", p.struct_names[i]).unwrap();
+        for (fname, ty) in &s.fields {
+            let n = unique(&mut fnames, fname);
+            writeln!(out, "  {}: {},", n, p.ty(ty)).unwrap();
+        }
+        out.push_str("}\n");
+    }
+    for i in 0..m.functions.len() {
+        p.function(i, &mut out)?;
+    }
+    if let Some(entry) = &m.entry {
+        p.entry(entry.kernel, &mut names, &mut out)?;
+    }
+    if let Some(stage) = &m.stage {
+        p.stage_entry(stage, &mut out)?;
+    }
+    Ok((out, p.stats))
+}
+
+impl<'m> Printer<'m> {
+    fn ty(&self, t: &Ty) -> String {
+        match t {
+            Ty::Bool => "bool".into(),
+            Ty::U32 => "u32".into(),
+            Ty::I32 => "i32".into(),
+            Ty::Array { elem, len } => format!("array<{}, {}>", self.ty(elem), len),
+            Ty::Struct(id) => self.struct_names[*id].clone(),
+        }
+    }
+
+    /// The storage bindings of a stage and the variable that carries the invocation position
+    /// into the stage's functions (a built-in input reaches only the entry point).
+    fn stage_declarations(&self, stage: &Stage, out: &mut String) -> Result<(), PrintError> {
+        for b in &stage.manifest.buffers {
+            let access = match b.access {
+                Access::Read => "read",
+                Access::ReadWrite => "read_write",
+            };
+            if !matches!(b.elem, Ty::U32 | Ty::I32) {
+                return Err(PrintError::Malformed(format!(
+                    "buffer element type {} at slot {}",
+                    b.elem, b.slot
+                )));
+            }
+            writeln!(
+                out,
+                "@group(0) @binding({}) var<storage, {access}> {}: array<{}>;",
+                b.slot,
+                self.buf_names[&b.slot],
+                self.ty(&b.elem)
+            )
+            .unwrap();
+        }
+        writeln!(out, "var<private> {}: u32;", self.invocation).unwrap();
+        Ok(())
+    }
+
+    /// The compute entry point of a stage: it records the invocation position and runs the
+    /// stage's root function. Bounds are the stage's own business.
+    fn stage_entry(&self, stage: &Stage, out: &mut String) -> Result<(), PrintError> {
+        let root = self
+            .m
+            .functions
+            .get(stage.root)
+            .ok_or_else(|| PrintError::Malformed("stage root out of range".into()))?;
+        if !root.params.is_empty() || root.ret.is_some() {
+            return Err(PrintError::Malformed(
+                "a stage root takes no arguments and returns nothing".into(),
+            ));
+        }
+        writeln!(out, "@compute @workgroup_size(64)").unwrap();
+        writeln!(out, "fn main(@builtin(global_invocation_id) id: vec3<u32>) {{").unwrap();
+        writeln!(out, "  {} = id.x;", self.invocation).unwrap();
+        writeln!(out, "  {}();", self.func_names[stage.root]).unwrap();
+        self.store_status(stage.root, out);
+        writeln!(out, "}}").unwrap();
+        Ok(())
+    }
+
+    /// At the end of an entry point: report the code of a fault, if `root` can fault.
+    fn store_status(&self, root: FuncId, out: &mut String) {
+        if let (Some(fault), Some((_, status))) = (&self.fault, &self.status)
+            && self.may_fault[root]
+        {
+            writeln!(out, "  if {fault} != 0u {{").unwrap();
+            writeln!(out, "    atomicStore(&{status}.code, {fault});").unwrap();
+            writeln!(out, "  }}").unwrap();
+        }
+    }
+
+    fn entry(
+        &mut self,
+        kernel: FuncId,
+
+        names: &mut std::collections::HashSet<String>,
+        out: &mut String,
+    ) -> Result<(), PrintError> {
+        let k = &self.m.functions[kernel];
+        let ret = k
+            .ret
+            .as_ref()
+            .ok_or_else(|| PrintError::Malformed("kernel without result".into()))?;
+        let (in_ty, args): (String, Vec<String>) = if k.params.len() == 1 && !k.params[0].by_ref {
+            (self.ty(&k.params[0].ty), vec!["input[id.x]".to_string()])
+        } else {
+            let sname = unique(names, "KernelInput");
+            let mut fnames = std::collections::HashSet::new();
+            let mut fields = String::new();
+            let mut args = Vec::new();
+            for p in &k.params {
+                if p.by_ref {
+                    return Err(PrintError::Malformed("kernel with by-reference parameter".into()));
+                }
+                let n = unique(&mut fnames, &p.name);
+                writeln!(fields, "  {}: {},", n, self.ty(&p.ty)).unwrap();
+                args.push(format!("input[id.x].{n}"));
+            }
+            writeln!(out, "struct {sname} {{\n{fields}}}").unwrap();
+            (sname, args)
+        };
+        writeln!(out, "@group(0) @binding(0) var<storage, read> input: array<{in_ty}>;").unwrap();
+        writeln!(
+            out,
+            "@group(0) @binding(1) var<storage, read_write> output: array<{}>;",
+            self.ty(ret)
+        )
+        .unwrap();
+        writeln!(out, "@compute @workgroup_size(64)").unwrap();
+        writeln!(out, "fn main(@builtin(global_invocation_id) id: vec3<u32>) {{").unwrap();
+        writeln!(out, "  if id.x >= arrayLength(&input) {{").unwrap();
+        writeln!(out, "    return;").unwrap();
+        writeln!(out, "  }}").unwrap();
+        writeln!(
+            out,
+            "  output[id.x] = {}({});",
+            self.func_names[kernel],
+            args.join(", ")
+        )
+        .unwrap();
+        self.store_status(kernel, out);
+        writeln!(out, "}}").unwrap();
+        Ok(())
+    }
+
+    fn function(&mut self, idx: usize, out: &mut String) -> Result<(), PrintError> {
+        let f = &self.m.functions[idx];
+        let mut names = self.module_vars.clone();
+        let param_names: Vec<String> = f.params.iter().map(|p| unique(&mut names, &p.name)).collect();
+        let local_names: Vec<String> = f.locals.iter().map(|l| unique(&mut names, &l.name)).collect();
+        let mut cx = FnCtx {
+            f,
+            local_names,
+            param_names,
+            frames: Vec::new(),
+            next_frame: 0,
+            flags: Vec::new(),
+            flag_of: HashMap::new(),
+            names,
+        };
+        let mut body = String::new();
+        self.stmts(&mut cx, &f.body, 1, &mut body)?;
+        let params: Vec<String> = f
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if p.by_ref {
+                    format!("{}: ptr<function, {}>", cx.param_names[i], self.ty(&p.ty))
+                } else {
+                    format!("{}: {}", cx.param_names[i], self.ty(&p.ty))
+                }
+            })
+            .collect();
+        write!(out, "fn {}({})", self.func_names[idx], params.join(", ")).unwrap();
+        if let Some(r) = &f.ret {
+            write!(out, " -> {}", self.ty(r)).unwrap();
+        }
+        out.push_str(" {\n");
+        for (i, l) in f.locals.iter().enumerate() {
+            writeln!(out, "  var {}: {};", cx.local_names[i], self.ty(&l.ty)).unwrap();
+        }
+        for fl in &cx.flags {
+            writeln!(out, "  var {fl}: bool;").unwrap();
+        }
+        out.push_str(&body);
+        out.push_str("}\n");
+        Ok(())
+    }
+
+    fn place(&self, cx: &FnCtx, p: &Place) -> Result<String, PrintError> {
+        let (mut s, mut ty, by_ref) = match p.var {
+            Var::Local(i) => (cx.local_names[i].clone(), cx.f.locals[i].ty.clone(), false),
+            Var::Param(i) => (
+                cx.param_names[i].clone(),
+                cx.f.params[i].ty.clone(),
+                cx.f.params[i].by_ref,
+            ),
+        };
+        if by_ref {
+            s = if p.path.is_empty() {
+                format!("*{s}")
+            } else {
+                format!("(*{s})")
+            };
+        }
+        for step in &p.path {
+            match (step, ty) {
+                (Step::Field(i), Ty::Struct(id)) => {
+                    let (fname, fty) = &self.m.structs[id].fields[*i];
+                    // field names are sanitized per struct in order of declaration
+                    let mut names = std::collections::HashSet::new();
+                    let mut printed = String::new();
+                    for (j, (n, _)) in self.m.structs[id].fields.iter().enumerate() {
+                        let u = unique(&mut names, n);
+                        if j == *i {
+                            printed = u;
+                        }
+                    }
+                    let _ = fname;
+                    write!(s, ".{printed}").unwrap();
+                    ty = fty.clone();
+                }
+                (Step::Index(e), Ty::Array { elem, .. }) => {
+                    write!(s, "[{}]", self.expr(cx, e)?).unwrap();
+                    ty = *elem;
+                }
+                (step, ty) => {
+                    return Err(PrintError::Malformed(format!(
+                        "place step {step:?} on type {ty}"
+                    )));
+                }
+            }
+        }
+        Ok(s)
+    }
+
+    /// A pointer to a place, for a `by_ref` argument.
+    fn place_ptr(&self, cx: &FnCtx, p: &Place) -> Result<String, PrintError> {
+        if let Var::Param(i) = p.var
+            && cx.f.params[i].by_ref
+            && p.path.is_empty()
+        {
+            return Ok(cx.param_names[i].clone());
+        }
+        Ok(format!("&{}", self.place(cx, p)?))
+    }
+
+    fn atom(&self, cx: &FnCtx, e: &Expr) -> Result<String, PrintError> {
+        let s = self.expr(cx, e)?;
+        Ok(match e {
+            Expr::ConstBool(_)
+            | Expr::ConstU32(_)
+            | Expr::Read(_)
+            | Expr::Call { .. }
+            | Expr::Cast { .. }
+            | Expr::MakeStruct { .. }
+            | Expr::MakeArray { .. }
+            | Expr::ArrayRepeat { .. }
+            | Expr::Select { .. }
+            | Expr::GlobalX
+            | Expr::BufLen { .. }
+            | Expr::BufLoad { .. } => s,
+            Expr::ConstI32(v) if *v >= 0 => s,
+            _ => format!("({s})"),
+        })
+    }
+
+    fn expr(&self, cx: &FnCtx, e: &Expr) -> Result<String, PrintError> {
+        Ok(match e {
+            Expr::ConstBool(b) => b.to_string(),
+            Expr::ConstU32(w) => format!("{w}u"),
+            Expr::ConstI32(w) => {
+                if *w == i32::MIN {
+                    "bitcast<i32>(2147483648u)".to_string()
+                } else {
+                    format!("{w}i")
+                }
+            }
+            Expr::Read(p) => self.place(cx, p)?,
+            Expr::Unary(op, a) => {
+                let a = self.atom(cx, a)?;
+                match op {
+                    UnOp::Neg => format!("-{a}"),
+                    UnOp::Not => format!("!{a}"),
+                    UnOp::BitNot => format!("~{a}"),
+                }
+            }
+            Expr::Binary(op, a, b) => {
+                let sym = match op {
+                    BinOp::Add => "+",
+                    BinOp::Sub => "-",
+                    BinOp::Mul => "*",
+                    BinOp::DivNonZero => "/",
+                    BinOp::RemNonZero => "%",
+                    BinOp::And | BinOp::LAnd => "&",
+                    BinOp::Or | BinOp::LOr => "|",
+                    BinOp::Xor => "^",
+                    BinOp::Shl => "<<",
+                    BinOp::Shr => ">>",
+                    BinOp::Eq => "==",
+                    BinOp::Ne => "!=",
+                    BinOp::Lt => "<",
+                    BinOp::Le => "<=",
+                    BinOp::Gt => ">",
+                    BinOp::Ge => ">=",
+                };
+                let lhs = self.atom(cx, a)?;
+                let rhs = if matches!(op, BinOp::Shl | BinOp::Shr)
+                    && self.m.expr_ty(cx.f, b) == Ty::I32
+                {
+                    format!("bitcast<u32>({})", self.expr(cx, b)?)
+                } else {
+                    self.atom(cx, b)?
+                };
+                format!("{lhs} {sym} {rhs}")
+            }
+            Expr::Cast { to, value } => {
+                let from = self.m.expr_ty(cx.f, value);
+                let v = self.expr(cx, value)?;
+                match (&from, to) {
+                    (Ty::U32, Ty::I32) => format!("bitcast<i32>({v})"),
+                    (Ty::I32, Ty::U32) => format!("bitcast<u32>({v})"),
+                    (a, b) if a == b => v,
+                    (Ty::Bool, Ty::U32) => format!("u32({v})"),
+                    (Ty::Bool, Ty::I32) => format!("i32({v})"),
+                    (a, b) => {
+                        return Err(PrintError::Malformed(format!("cast from {a} to {b}")));
+                    }
+                }
+            }
+            Expr::MakeStruct { id, fields } => {
+                let parts: Result<Vec<_>, _> = fields.iter().map(|f| self.expr(cx, f)).collect();
+                format!("{}({})", self.struct_names[*id], parts?.join(", "))
+            }
+            Expr::MakeArray { elem, items } => {
+                let parts: Result<Vec<_>, _> = items.iter().map(|f| self.expr(cx, f)).collect();
+                format!(
+                    "array<{}, {}>({})",
+                    self.ty(elem),
+                    items.len(),
+                    parts?.join(", ")
+                )
+            }
+            Expr::ArrayRepeat { elem, len, value } => {
+                let zero = matches!(
+                    **value,
+                    Expr::ConstBool(false) | Expr::ConstU32(0) | Expr::ConstI32(0)
+                );
+                if zero {
+                    format!("array<{}, {}>()", self.ty(elem), len)
+                } else {
+                    let v = self.expr(cx, value)?;
+                    format!(
+                        "array<{}, {}>({})",
+                        self.ty(elem),
+                        len,
+                        vec![v; *len as usize].join(", ")
+                    )
+                }
+            }
+            Expr::Call { func, args } => self.call(cx, *func, args)?,
+            Expr::GlobalX => self.invocation.clone(),
+            Expr::BufLen { slot } => format!("arrayLength(&{})", self.buf_name(*slot)?),
+            Expr::BufLoad { slot, index, .. } => {
+                format!("{}[{}]", self.buf_name(*slot)?, self.expr(cx, index)?)
+            }
+            Expr::Select { cond, a, b } => format!(
+                "select({}, {}, {})",
+                self.expr(cx, b)?,
+                self.expr(cx, a)?,
+                self.expr(cx, cond)?
+            ),
+        })
+    }
+
+    fn buf_name(&self, slot: u32) -> Result<&str, PrintError> {
+        self.buf_names
+            .get(&slot)
+            .map(String::as_str)
+            .ok_or_else(|| PrintError::Malformed(format!("no buffer is bound at slot {slot}")))
+    }
+
+    fn call(&self, cx: &FnCtx, func: FuncId, args: &[Arg]) -> Result<String, PrintError> {
+        let parts: Result<Vec<_>, _> = args
+            .iter()
+            .map(|a| match a {
+                Arg::Value(e) => self.expr(cx, e),
+                Arg::Ref(p) => self.place_ptr(cx, p),
+            })
+            .collect();
+        Ok(format!("{}({})", self.func_names[func], parts?.join(", ")))
+    }
+
+    fn stmts(
+        &mut self,
+        cx: &mut FnCtx,
+        body: &[Stmt],
+        depth: usize,
+        out: &mut String,
+    ) -> Result<(), PrintError> {
+        for s in body {
+            self.stmt(cx, s, depth, out)?;
+            // A fault returns: what follows it in the same list never runs.
+            if matches!(s, Stmt::Fault(_)) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `s` itself, not a statement nested in it, evaluates a call of a function that
+    /// can fault.
+    fn calls_faulting(&self, s: &Stmt) -> bool {
+        let mut found = matches!(s, Stmt::Call { func, .. } if self.may_fault[*func]);
+        s.each_expr(&mut |e| {
+            visit_expr(e, &mut |x| {
+                if let Expr::Call { func, .. } = x
+                    && self.may_fault[*func]
+                {
+                    found = true;
+                }
+            })
+        });
+        found
+    }
+
+    /// A zero value of `t`, for a function that returns after a fault.
+    fn zero(&self, t: &Ty) -> String {
+        match t {
+            Ty::Bool => "false".into(),
+            Ty::U32 => "0u".into(),
+            Ty::I32 => "0i".into(),
+            _ => format!("{}()", self.ty(t)),
+        }
+    }
+
+    /// The return that leaves a function after a fault.
+    fn fault_return(&self, cx: &FnCtx) -> String {
+        match &cx.f.ret {
+            None => "return;".into(),
+            Some(t) => format!("return {};", self.zero(t)),
+        }
+    }
+
+    /// The test after a statement that called a function that can fault.
+    fn fault_test(&self, cx: &FnCtx, pad: &str, out: &mut String) -> Result<(), PrintError> {
+        let fault = self
+            .fault
+            .as_ref()
+            .ok_or_else(|| PrintError::Malformed("a call that can fault but no fault variable".into()))?;
+        writeln!(out, "{pad}if {fault} != 0u {{").unwrap();
+        writeln!(out, "{pad}  {}", self.fault_return(cx)).unwrap();
+        writeln!(out, "{pad}}}").unwrap();
+        Ok(())
+    }
+
+    fn stmt(
+        &mut self,
+        cx: &mut FnCtx,
+        s: &Stmt,
+        depth: usize,
+        out: &mut String,
+    ) -> Result<(), PrintError> {
+        let pad = "  ".repeat(depth);
+        match s {
+            Stmt::Assign { place, value } => {
+                writeln!(
+                    out,
+                    "{pad}{} = {};",
+                    self.place(cx, place)?,
+                    self.expr(cx, value)?
+                )
+                .unwrap();
+                if self.calls_faulting(s) {
+                    self.fault_test(cx, &pad, out)?;
+                }
+            }
+            Stmt::If { cond, then, els } => {
+                let cond_text = self.expr(cx, cond)?;
+                if self.calls_faulting(s) {
+                    // The branch must not run on the value of a call that faulted.
+                    let name = unique(&mut cx.names, "cond");
+                    writeln!(out, "{pad}let {name} = {cond_text};").unwrap();
+                    self.fault_test(cx, &pad, out)?;
+                    writeln!(out, "{pad}if {name} {{").unwrap();
+                } else {
+                    writeln!(out, "{pad}if {cond_text} {{").unwrap();
+                }
+                self.stmts(cx, then, depth + 1, out)?;
+                if els.is_empty() {
+                    writeln!(out, "{pad}}}").unwrap();
+                } else {
+                    writeln!(out, "{pad}}} else {{").unwrap();
+                    self.stmts(cx, els, depth + 1, out)?;
+                    writeln!(out, "{pad}}}").unwrap();
+                }
+            }
+            Stmt::Loop { body } => {
+                writeln!(out, "{pad}loop {{").unwrap();
+                self.nested(cx, PKind::Loop, body, depth, out, |_| {})?;
+                writeln!(out, "{pad}}}").unwrap();
+                self.after_frame(cx, depth, out)?;
+            }
+            Stmt::Block { body } => {
+                writeln!(out, "{pad}switch 0u {{").unwrap();
+                writeln!(out, "{pad}  default {{").unwrap();
+                self.nested(cx, PKind::Switch, body, depth + 1, out, |_| {})?;
+                writeln!(out, "{pad}  }}").unwrap();
+                writeln!(out, "{pad}}}").unwrap();
+                self.after_frame(cx, depth, out)?;
+            }
+            Stmt::Leave(d) => {
+                let idx = cx
+                    .frames
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(_, f)| f.kind == PKind::Switch)
+                    .nth(*d as usize)
+                    .map(|(i, _)| i)
+                    .ok_or_else(|| PrintError::Malformed(format!("leave({d}) without a block")))?;
+                self.exit(cx, idx, ExitKind::Leave, None, depth, out);
+            }
+            Stmt::Break => {
+                let idx = cx
+                    .frames
+                    .iter()
+                    .rposition(|f| f.kind == PKind::Loop)
+                    .ok_or_else(|| PrintError::Malformed("break outside a loop".into()))?;
+                self.exit(cx, idx, ExitKind::Break, None, depth, out);
+            }
+            Stmt::Continue => {
+                if !cx.frames.iter().any(|f| f.kind == PKind::Loop) {
+                    return Err(PrintError::Malformed("continue outside a loop".into()));
+                }
+                writeln!(out, "{pad}continue;").unwrap();
+            }
+            Stmt::Return(None) => writeln!(out, "{pad}return;").unwrap(),
+            Stmt::Return(Some(e)) => writeln!(out, "{pad}return {};", self.expr(cx, e)?).unwrap(),
+            Stmt::Call { func, args } => {
+                writeln!(out, "{pad}{};", self.call(cx, *func, args)?).unwrap();
+                if self.calls_faulting(s) {
+                    self.fault_test(cx, &pad, out)?;
+                }
+            }
+            Stmt::BufStore { slot, index, value, .. } => {
+                writeln!(
+                    out,
+                    "{pad}{}[{}] = {};",
+                    self.buf_name(*slot)?,
+                    self.expr(cx, index)?,
+                    self.expr(cx, value)?
+                )
+                .unwrap();
+                if self.calls_faulting(s) {
+                    self.fault_test(cx, &pad, out)?;
+                }
+            }
+            Stmt::Fault(code) => {
+                let fault = self
+                    .fault
+                    .as_ref()
+                    .ok_or_else(|| PrintError::Malformed("a fault but no fault variable".into()))?;
+                writeln!(out, "{pad}{fault} = {code}u;").unwrap();
+                writeln!(out, "{pad}{}", self.fault_return(cx)).unwrap();
+            }
+        }
+        Ok(())
+    }
+
+    fn nested(
+        &mut self,
+        cx: &mut FnCtx,
+        kind: PKind,
+        body: &[Stmt],
+        depth: usize,
+        out: &mut String,
+        _f: impl FnOnce(&mut FnCtx),
+    ) -> Result<(), PrintError> {
+        cx.next_frame += 1;
+        let id = cx.next_frame;
+        cx.frames.push(PFrame {
+            id,
+            kind,
+            pending: Vec::new(),
+        });
+        self.stmts(cx, body, depth + 1, out)
+    }
+
+    /// Pops the innermost frame and prints the flag tests that it left behind.
+    fn after_frame(
+        &mut self,
+        cx: &mut FnCtx,
+        depth: usize,
+        out: &mut String,
+    ) -> Result<(), PrintError> {
+        let frame = cx.frames.pop().expect("frame");
+        let pad = "  ".repeat(depth);
+        for p in frame.pending {
+            let idx = cx
+                .frames
+                .iter()
+                .position(|f| f.id == p.target)
+                .ok_or_else(|| PrintError::Malformed("exit target vanished".into()))?;
+            writeln!(out, "{pad}if {} {{", cx.flags[p.flag]).unwrap();
+            self.exit(cx, idx, p.kind, Some(p.flag), depth + 1, out);
+            writeln!(out, "{pad}}}").unwrap();
+        }
+        Ok(())
+    }
+
+    /// Print an exit to the frame at `target`. `carried` is the flag when this
+    /// continues an exit that was already started.
+    fn exit(
+        &mut self,
+        cx: &mut FnCtx,
+        target: usize,
+        kind: ExitKind,
+        carried: Option<usize>,
+        depth: usize,
+        out: &mut String,
+    ) {
+        let pad = "  ".repeat(depth);
+        let top = cx.frames.len() - 1;
+        if target == top {
+            if let Some(fl) = carried {
+                writeln!(out, "{pad}{} = false;", cx.flags[fl]).unwrap();
+            }
+            writeln!(out, "{pad}break;").unwrap();
+            return;
+        }
+        let target_id = cx.frames[target].id;
+        let flag = match carried {
+            Some(f) => f,
+            None => {
+                let key = (target_id, kind as u8);
+                let f = match cx.flag_of.get(&key) {
+                    Some(&f) => f,
+                    None => {
+                        let n = unique(&mut cx.names, "exit");
+                        cx.flags.push(n);
+                        cx.flag_of.insert(key, cx.flags.len() - 1);
+                        cx.flags.len() - 1
+                    }
+                };
+                self.stats.flag_exits += 1;
+                writeln!(out, "{pad}{} = true;", cx.flags[f]).unwrap();
+                f
+            }
+        };
+        writeln!(out, "{pad}break;").unwrap();
+        let top_frame = &mut cx.frames[top];
+        if !top_frame
+            .pending
+            .iter()
+            .any(|p| p.flag == flag && p.target == target_id && p.kind == kind)
+        {
+            top_frame.pending.push(PPending {
+                flag,
+                target: target_id,
+                kind,
+            });
+        }
+    }
+}

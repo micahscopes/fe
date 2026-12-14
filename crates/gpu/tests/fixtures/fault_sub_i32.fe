@@ -1,0 +1,10 @@
+// F7: checked subtraction on signed buffers.
+
+use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
+
+pub fn main() uses (at: Invocation, a: ReadBuffer<0, i32>, b: ReadBuffer<1, i32>, dst: mut WriteBuffer<2, i32>) {
+    let i: usize = at.global_x() as usize
+    if i < a.len() {
+        dst.store(i, a.load(i) - b.load(i))
+    }
+}

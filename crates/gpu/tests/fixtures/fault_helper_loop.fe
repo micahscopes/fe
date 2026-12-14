@@ -1,0 +1,25 @@
+// F6: the checked multiplication is inside a loop of a helper two calls below the entry:
+// `main` calls `middle`, which calls `cube`. `x * x * x + 1` overflows for x >= 1626.
+
+use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
+
+fn cube(_ x: u32) -> u32 {
+    var acc: u32 = 1
+    var k: u32 = 0
+    while k < 3 {
+        acc = acc * x
+        k = k + 1
+    }
+    acc
+}
+
+fn middle(_ x: u32) -> u32 {
+    cube(x) + 1
+}
+
+pub fn main() uses (at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>) {
+    let i: usize = at.global_x() as usize
+    if i < src.len() {
+        dst.store(i, middle(src.load(i)))
+    }
+}

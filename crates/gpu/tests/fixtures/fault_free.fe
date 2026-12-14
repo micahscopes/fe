@@ -1,0 +1,10 @@
+// A stage from which no fault is reachable: wrapping arithmetic, no buffer, no array. The
+// result is unused, so nothing is left of the body.
+
+use std::gpu::Invocation
+
+#[arithmetic(unchecked)]
+pub fn main() uses (at: Invocation) {
+    let i: u32 = at.global_x()
+    let j: u32 = i * 3 + 1
+}

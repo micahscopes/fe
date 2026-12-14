@@ -9,6 +9,9 @@ fn native() { native_kept }
 #[cfg(target = "wasm")]
 fn wasm() { wasm_kept }
 
+#[cfg(target = "gpu")]
+fn gpu() { gpu_kept }
+
 #[cfg(target_os = "linux")]
 fn linux() { linux_kept }
 
