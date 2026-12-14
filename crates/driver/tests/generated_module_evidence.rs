@@ -221,6 +221,67 @@ pub const VALUE: u256 = through()
     }
 }
 
+#[test]
+fn same_provider_keeps_evidence_for_each_placement() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    package(
+        root,
+        "leaf",
+        "",
+        "unsafe const fn raw() -> u256 { 7 }\n         pub const fn through() -> u256 { unsafe { raw() } }\n",
+    );
+    let source = format!(
+        "{}{REQUEST}\n{SECOND}\n",
+        provider("let n = leaf::through()\nquote { pub const N: u256 = ${n} }")
+    );
+    let shared = package(
+        root,
+        "shared",
+        "leaf = { path = \"../leaf\", allow_unsafe = true }\n",
+        &source,
+    );
+    let caller = "pub const fn answer() -> u256 { shared::numbers::N + shared::more::N }";
+    let allowed = package(
+        root,
+        "application_a",
+        "shared = { path = \"../shared\", allow_unsafe = true }\n",
+        caller,
+    );
+    let denied = package(
+        root,
+        "application_b",
+        "shared = { path = \"../shared\" }\n",
+        caller,
+    );
+    let mut db = new_db();
+    assert!(!init_ingot(&mut db, &allowed));
+    assert!(prepare_ingots(&mut db, std::slice::from_ref(&allowed)).unwrap());
+    assert_eq!(answer(&db, package_file(&db, &allowed)), "14");
+
+    assert!(!init_ingot(&mut db, &denied));
+    let failure = prepare_ingots(&mut db, &[allowed, denied]).unwrap_err();
+    let report = failure.located(&db);
+    let mut requests: Vec<_> = failure
+        .individual_errors()
+        .map(|error| {
+            let diagnostic = error
+                .authored_diagnostic()
+                .expect("structured evidence denial");
+            assert_eq!(diagnostic.error_code, access_code(), "{report}");
+            assert!(diagnostic.message.contains("`application_b`"), "{report}");
+            assert!(diagnostic.message.contains("`leaf`"), "{report}");
+            assert!(!diagnostic.message.contains("`application_a`"), "{report}");
+            assert_eq!(error.file, shared.join("src/lib.fe").unwrap());
+            syntax(&source, error.range())
+        })
+        .collect();
+    requests.sort_unstable();
+    assert_eq!(requests, [SECOND, REQUEST], "{report}");
+    let file = package_file(&db, &shared);
+    assert!(common::generation::plans_for(&db, file, Stage::Prepared).is_none());
+}
+
 fn diagnostics(db: &DriverDataBase, file: File) -> String {
     let ingot = db.top_mod(file).ingot(db);
     let hir = db.run_on_ingot(ingot);

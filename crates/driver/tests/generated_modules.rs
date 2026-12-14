@@ -2,6 +2,7 @@ use common::{
     InputDb,
     diagnostics::{CompleteDiagnostic, Severity, Span},
     file::File,
+    generation::{RequestSite, plans_for},
     ingot::Stage,
     stdlib::{HasBuiltinCore, HasBuiltinStd},
 };
@@ -15,6 +16,7 @@ use hir::{
         ty::ty_check::BodyOwner,
     },
     hir_def::{ItemKind, Mod},
+    span::LazySpan,
 };
 use parser::ast::{self, prelude::*};
 use url::Url;
@@ -222,7 +224,7 @@ fn assert_request_labels(
     diagnostic: &CompleteDiagnostic,
     expected: &[&str],
 ) {
-    let mut actual: Vec<_> = diagnostic
+    let actual: Vec<_> = diagnostic
         .sub_diagnostics
         .iter()
         .filter(|label| !label.is_primary())
@@ -398,7 +400,16 @@ fn module_publishes_once_variants() {
     assert_eq!(eval_const(&db, file, "answer"), "28");
     for stage in [Stage::ClosedInterface, Stage::Prepared] {
         let top = db.top_mod_in(file, stage);
-        for name in ["numbers", "more"] {
+        let plans = plans_for(&db, file, stage).unwrap();
+        assert_eq!(plans.members.len(), 2, "{stage:?}");
+        for (name, header) in [("numbers", NUMBER_REQUEST), ("more", SECOND_REQUEST)] {
+            let start = u32::try_from(two.find(header).unwrap()).unwrap();
+            let end = start + u32::try_from(header.len()).unwrap();
+            let site = RequestSite::Module(parser::TextRange::new(start.into(), end.into()));
+            let plan = &plans.members[&site];
+            assert_eq!(plan.site, site);
+            assert_eq!(Some(plan.target_file.clone()), file.url(&db));
+            assert!(plan.module_items().is_some());
             let placements: Vec<_> = top
                 .all_mods(&db)
                 .into_iter()
@@ -406,16 +417,25 @@ fn module_publishes_once_variants() {
                 .collect();
             assert_eq!(placements.len(), 1, "{stage:?}: {name}");
             for member in ["twice", "LIMIT"] {
-                assert_eq!(
-                    placements[0]
-                        .children_non_nested(&db)
-                        .filter(|item| item
-                            .name(&db)
-                            .is_some_and(|ident| ident.data(&db) == member))
-                        .count(),
-                    1,
-                    "{stage:?}: {name}::{member}"
-                );
+                let members: Vec<_> = placements[0]
+                    .children_non_nested(&db)
+                    .filter(|item| {
+                        item.name(&db)
+                            .is_some_and(|ident| ident.data(&db) == member)
+                    })
+                    .collect();
+                let [item] = members.as_slice() else {
+                    panic!("expected one {stage:?}: {name}::{member}");
+                };
+                let span = item
+                    .name_span()
+                    .unwrap()
+                    .resolve_for_diagnostic(&db)
+                    .unwrap();
+                assert_eq!(span.generation_request(), Some((file, site)));
+                let writer = u32::try_from(two.find(member).unwrap()).unwrap();
+                assert_eq!(u32::from(span.range.start()), writer);
+                assert_eq!(span_source(file, &two, &span), member);
             }
         }
     }
@@ -488,6 +508,30 @@ fn module_publishes_once_variants() {
         );
     }
 
+    let public_member = "pub const LIMIT: u256 = 7";
+    let private_module = module_case(public_member, "").replace(
+        NUMBER_REQUEST,
+        "pub mod enclosing {
+mod numbers with (ingot::Arithmetic)
+         pub const fn allowed() -> u256 { numbers::LIMIT }
+}",
+    );
+    assert_success(
+        "inside_private_module_boundary",
+        &format!(
+            "{private_module}\npub const fn enclosing_answer() -> u256 {{ enclosing::allowed() }}"
+        ),
+        &[("enclosing_answer", "7")],
+    );
+
+    let outside = "pub const fn outside() -> u256 { enclosing::numbers::LIMIT }";
+    assert_ordinary_error(
+        "private_module_boundary",
+        &format!("{private_module}\n{outside}"),
+        &format!("pub mod enclosing {{ mod numbers {{ {public_member} }} }}\n{outside}"),
+        None,
+    );
+
     let generic = r#"use core::meta::{Code, Generate, Item}
 pub struct Via<T> { value: T }
 impl<T> Generate for Via<T> {
@@ -544,15 +588,29 @@ pub const fn answer() -> u256 { numbers::N }
     let block_local = block_local.split("pub const fn answer").next().unwrap();
     assert_placement_error("block_local", block_local, header, "module item list", &[]);
 
-    let mut db = new_db();
-    let disabled = load(
-        &mut db,
-        "disabled_request",
-        "#[cfg(target = \"wasm\")]\npub mod numbers with (Unknown)\n",
-    );
-    assert!(!prepare_file(&mut db, disabled).unwrap());
-    assert_checked(&db, disabled);
-    assert!(db.top_mod(disabled).all_mods(&db).is_empty());
+    for (name, source) in [
+        (
+            "disabled_request",
+            "#[cfg(target = \"wasm\")]\npub mod numbers with (Unknown)\n",
+        ),
+        (
+            "disabled_ancestor",
+            "#[cfg(target = \"wasm\")]\npub mod inactive {\n    pub mod numbers with (Unknown)\n}\n",
+        ),
+    ] {
+        let mut db = new_db();
+        let disabled = load(&mut db, name, source);
+        assert!(!prepare_file(&mut db, disabled).unwrap());
+        assert_checked(&db, disabled);
+        for stage in [
+            Stage::InterfaceInput,
+            Stage::ClosedInterface,
+            Stage::Prepared,
+        ] {
+            assert!(db.top_mod_in(disabled, stage).all_mods(&db).is_empty());
+            assert!(plans_for(&db, disabled, stage).is_none());
+        }
+    }
 
     let nested = "pub mod forbidden with (Never)";
     let support = r#"struct Never {}
@@ -693,11 +751,18 @@ pub const fn enum_answer() -> u256 {
 
     let helper = format!("const fn fragment() -> Code<Item> {{ quote {{ {item} }} }}");
     let repeated = format!("quote {{\n{item}\n{item}\n}}");
+    let reused = format!("let items = quote {{ {item} }}\nappend(items, items)");
     let nested = format!("let members = fragment()\nquote {{\n{item}\n${{members}}\n}}");
     let computed =
         format!("let n = ident([78], 0, 1)\nquote {{\n{item}\npub const ${{n}}: u256 = 1\n}}");
     for (name, expression, support, second_name) in [
         ("duplicate_direct", repeated.as_str(), "", "N"),
+        (
+            "duplicate_reused",
+            reused.as_str(),
+            "use core::meta::append",
+            "N",
+        ),
         ("duplicate_spliced", nested.as_str(), helper.as_str(), "N"),
         (
             "duplicate_computed",
@@ -740,9 +805,15 @@ pub const fn enum_answer() -> u256 {
                 (
                     usize::from(span.range.start()),
                     span_source(file, &source, span),
+                    label.is_primary(),
                 )
             })
-            .filter(|(_, syntax)| *syntax == "N" || *syntax == second_name)
+            .filter(|(_, syntax, _)| *syntax == "N" || *syntax == second_name)
+            .collect();
+        assert_eq!(actual.iter().filter(|(_, _, primary)| *primary).count(), 1);
+        let mut actual: Vec<_> = actual
+            .into_iter()
+            .map(|(start, syntax, _)| (start, syntax))
             .collect();
         actual.sort_unstable();
         let mut occurrences: Vec<_> = source
@@ -751,6 +822,9 @@ pub const fn enum_answer() -> u256 {
             .collect();
         if second_name != "N" {
             occurrences.push((source.find(second_name).unwrap(), second_name));
+        } else if name == "duplicate_reused" {
+            assert_eq!(occurrences.len(), 1);
+            occurrences.push(occurrences[0]);
         }
         occurrences.sort_unstable();
         assert_eq!(actual, occurrences, "{name}: {diagnostic:?}");
