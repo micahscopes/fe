@@ -3588,6 +3588,9 @@ pub(crate) fn resolve_name_res_with_minter<'db>(
     )
 }
 
+// Generic arguments recursively resolve paths. Keep both reporting variants
+// out of the caller's frame, including when that caller has no report sink.
+#[inline(never)]
 fn resolve_name_res_reporting<'db>(
     db: &'db dyn HirAnalysisDb,
     nameres: &NameRes<'db>,
@@ -3706,61 +3709,7 @@ fn resolve_name_res_reporting<'db>(
                         let ty = apply(ty, &args());
                         PathRes::Ty(ty)
                     } else {
-                        // Pre-validate the paths written in the type arguments and associated
-                        // type bindings of the trait path, at any depth, to surface domain
-                        // errors (e.g., trait or value used where a type is expected) with
-                        // precise spans in the name-resolution phase. A path that does not
-                        // resolve yet, such as `Q::T` in `Option<Q::T>` before `Q: Ty` is
-                        // collected, fails the trait path, so its bound waits for the others.
-                        let mut family_args = SmallVec::<usize, 2>::new();
-                        let mut explicit_index = 0;
-                        for (arg_idx, arg) in path.generic_args(db).data(db).iter().enumerate() {
-                            let mut walk = WrittenPathWalk::new(true);
-                            if let Some((nth, result)) = trait_arg_path_error(
-                                db,
-                                arg,
-                                scope,
-                                assumptions,
-                                lowering_cx,
-                                &mut walk,
-                            ) {
-                                return Err(PathResError::new(
-                                    PathResErrorKind::TraitGenericArgType {
-                                        arg_idx,
-                                        nth,
-                                        into_families: true,
-                                        result: Box::new(result),
-                                    },
-                                    path,
-                                ));
-                            }
-                            if matches!(arg, GenericArg::Type(_) | GenericArg::Const(_)) {
-                                if walk.saw_family {
-                                    family_args.push(explicit_index);
-                                }
-                                explicit_index += 1;
-                            }
-                        }
-                        let mut family_arg_failed = false;
-                        let lowered = lower_trait_ref_impl_with_minter(
-                            db,
-                            path,
-                            scope,
-                            assumptions,
-                            t,
-                            lowering_cx,
-                            |index| family_arg_failed = family_args.contains(&index),
-                        );
-                        match lowered {
-                            Ok(t) => PathRes::Trait(t),
-                            Err(_) if family_arg_failed => {
-                                return Err(PathResError::new(
-                                    PathResErrorKind::InvalidFamilyArg,
-                                    path,
-                                ));
-                            }
-                            Err(err) => return Err(PathResError::new(err.into(), path)),
-                        }
+                        return resolve_trait_name(db, path, scope, assumptions, t, lowering_cx);
                     }
                 }
 
@@ -3819,6 +3768,61 @@ fn resolve_name_res_reporting<'db>(
         },
     };
     Ok(res)
+}
+
+// A trait path validates its written arguments before lowering the trait
+// reference. Keep its traversal state off the recursive nominal type path.
+#[inline(never)]
+fn resolve_trait_name<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    trait_: Trait<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) -> PathResolutionResult<'db, PathRes<'db>> {
+    // Pre-validate nested paths to surface domain errors at their own spans.
+    // A bound whose path is unresolved waits for the other bounds.
+    let mut family_args = SmallVec::<usize, 2>::new();
+    let mut explicit_index = 0;
+    for (arg_idx, arg) in path.generic_args(db).data(db).iter().enumerate() {
+        let mut walk = WrittenPathWalk::new(true);
+        if let Some((nth, result)) =
+            trait_arg_path_error(db, arg, scope, assumptions, lowering_cx, &mut walk)
+        {
+            return Err(PathResError::new(
+                PathResErrorKind::TraitGenericArgType {
+                    arg_idx,
+                    nth,
+                    into_families: true,
+                    result: Box::new(result),
+                },
+                path,
+            ));
+        }
+        if matches!(arg, GenericArg::Type(_) | GenericArg::Const(_)) {
+            if walk.saw_family {
+                family_args.push(explicit_index);
+            }
+            explicit_index += 1;
+        }
+    }
+    let mut family_arg_failed = false;
+    match lower_trait_ref_impl_with_minter(
+        db,
+        path,
+        scope,
+        assumptions,
+        trait_,
+        lowering_cx,
+        |index| family_arg_failed = family_args.contains(&index),
+    ) {
+        Ok(inst) => Ok(PathRes::Trait(inst)),
+        Err(_) if family_arg_failed => {
+            Err(PathResError::new(PathResErrorKind::InvalidFamilyArg, path))
+        }
+        Err(err) => Err(PathResError::new(err.into(), path)),
+    }
 }
 
 fn ty_from_adtref<'db>(
