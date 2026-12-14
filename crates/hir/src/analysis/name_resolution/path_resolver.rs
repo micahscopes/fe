@@ -1545,62 +1545,81 @@ pub(crate) fn resolve_type_position_path_with_minter<'db>(
         })
         .transpose()?;
     let quote_facts = QuoteFacts::of(db, path);
-    let resolve_tail = |as_value, decided_by_value: &mut bool, quote_facts: QuoteFacts| {
-        resolve_segment(
-            db,
-            path,
-            parent_res.clone(),
-            scope,
-            assumptions,
-            as_value,
-            true,
-            lowering_cx,
-            decided_by_value,
-            None,
-            None,
-            None,
-            quote_facts,
-        )
-        .inspect(|res| lowering_cx.record_resolution(path, res))
+    let as_value = position == TypePosition::GenericArg;
+    let cx = SegmentResolveCx {
+        scope,
+        assumptions,
+        lowering_cx,
+        resolve_tail_as_value: as_value,
+        is_tail: true,
+        reports: None,
+        quote_facts,
     };
     let not_found = |res: &PathResolutionResult<'db, PathRes<'db>>| {
         res.as_ref()
             .is_err_and(|err| matches!(err.kind, PathResErrorKind::NotFound { .. }))
     };
-    match position {
-        TypePosition::Type => {
-            let ty = resolve_tail(false, &mut false, quote_facts);
-            // When neither is found, the type's error is the one to report.
-            if not_found(&ty)
-                && let Ok(value) = resolve_tail(true, &mut false, quote_facts)
-            {
-                Ok(value)
-            } else {
-                ty
-            }
-        }
+    // A generic argument is first tried as a value, a type first as a type.
+    let mut decided_by_value = false;
+    let first = resolve_segment_inner::<PathRes<'db>>(
+        db,
+        path,
+        parent_res.clone(),
+        cx,
+        &mut decided_by_value,
+        None,
+        None,
+    )
+    .inspect(|res| lowering_cx.record_resolution(path, res));
+    let retry = match position {
+        // When neither is found, the type's error is the one to report.
+        TypePosition::Type => not_found(&first),
+        // An outcome no value-only branch decided is the type's as well. A
+        // value that is not a constant, such as a function, gives way to a
+        // type of the same name; every value-only branch precedes the type
+        // namespace's lowering, so resolving the segment as a type then
+        // repeats none of it.
         TypePosition::GenericArg => {
-            let mut decided_by_value = false;
-            let value = resolve_tail(true, &mut decided_by_value, quote_facts);
-            // An outcome no value-only branch decided is the type's as well. A
-            // value that is not a constant, such as a function, gives way to a
-            // type of the same name; every value-only branch precedes the type
-            // namespace's lowering, so resolving the segment as a type then
-            // repeats none of it.
-            let settled = !decided_by_value
-                || value.as_ref().is_ok_and(|res| match res {
+            decided_by_value
+                && !first.as_ref().is_ok_and(|res| match res {
                     PathRes::Ty(_)
                     | PathRes::Const(..)
                     | PathRes::TraitConst(..)
                     | PathRes::InherentConst(..) => true,
                     PathRes::EnumVariant(variant) => variant.ty.is_unit_variant_only_enum(db),
                     _ => false,
-                });
-            if settled {
-                value
+                })
+        }
+    };
+    if !retry {
+        return first;
+    }
+    let second = resolve_segment_inner::<PathRes<'db>>(
+        db,
+        path,
+        parent_res.clone(),
+        SegmentResolveCx {
+            resolve_tail_as_value: !as_value,
+            ..cx
+        },
+        &mut false,
+        None,
+        None,
+    )
+    .inspect(|res| lowering_cx.record_resolution(path, res));
+    match position {
+        TypePosition::Type => {
+            if second.is_ok() {
+                second
             } else {
-                let ty = resolve_tail(false, &mut false, quote_facts);
-                if not_found(&ty) { value } else { ty }
+                first
+            }
+        }
+        TypePosition::GenericArg => {
+            if not_found(&second) {
+                first
+            } else {
+                second
             }
         }
     }
