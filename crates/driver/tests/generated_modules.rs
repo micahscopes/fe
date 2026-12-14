@@ -985,11 +985,11 @@ impl Generate for Writer {
         let fields = append(field, tail)
         let no_fields = empty<Fields>()
         let variant: Code<Variants> = quote variants { First }
-        let variants: Code<Variants> = quote variants {
-            ${..variant},
-            Second(Word),
+        let second: Code<Variants> = quote variants { Second(Word) }
+        let variants: Code<Variants> = append(variant, quote variants {
+            ${..second},
             Third { ${..field} },
-        }
+        })
         let no_variants = empty<Variants>()
         let no_methods = empty<Item>()
         quote {
