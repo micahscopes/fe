@@ -959,6 +959,75 @@ fn generation_errors(db: &DriverDataBase, failure: &GenerationError) -> Vec<Comp
 }
 
 #[test]
+fn exhausted_module_provider_publishes_no_partial_plan() {
+    use common::generation::plans_for;
+
+    let support = r#"
+use core::meta::append
+
+pub struct Sibling {}
+impl Generate for Sibling {
+    const fn generate() -> Code<Item> { quote { pub const N: u256 = 3 } }
+}
+pub mod sibling with (Sibling)
+"#;
+    let consumer = "const fn answer() -> u256 { sibling::N + numbers::N }";
+    let initial = module_expression("quote { pub const N: u256 = 4 }", support, consumer);
+    let exhausted = module_expression(
+        r#"
+        var items: Code<Item> = quote { pub const N: u256 = 4 }
+        var i: usize = 0
+        while i < 20 {
+            items = append(items, items)
+            i += 1
+        }
+        items
+        "#,
+        support,
+        consumer,
+    );
+    let restored = module_expression("quote { pub const N: u256 = 5 }", support, consumer);
+
+    let mut db = new_db();
+    let file = load(&mut db, "budget_plan", &initial);
+    assert!(prepare_file(&mut db, file).unwrap());
+    assert_checked(&db, file);
+    assert_eq!(eval_const(&db, file, "answer"), "7");
+    assert_eq!(
+        plans_for(&db, file, Stage::Prepared).unwrap().members.len(),
+        2
+    );
+
+    let file = load(&mut db, "budget_plan", &exhausted);
+    let failure = prepare_file(&mut db, file).unwrap_err();
+    let errors = generation_errors(&db, &failure);
+    let [error] = errors.as_slice() else {
+        panic!("{}", failure.located(&db));
+    };
+    assert_eq!(error.error_code.to_string(), "19-0000");
+    assert_eq!(error.message, "existing CTFE step limit exceeded");
+    assert!(error.sub_diagnostics.iter().any(|label| {
+        !label.is_primary()
+            && label
+                .span
+                .as_ref()
+                .is_some_and(|span| span_source(file, &exhausted, span) == NUMBER_REQUEST)
+    }));
+    for stage in [Stage::ClosedInterface, Stage::Prepared] {
+        assert!(plans_for(&db, file, stage).is_none(), "{stage:?}");
+    }
+
+    let file = load(&mut db, "budget_plan", &restored);
+    assert!(prepare_file(&mut db, file).unwrap());
+    assert_checked(&db, file);
+    assert_eq!(eval_const(&db, file, "answer"), "8");
+    assert_eq!(
+        plans_for(&db, file, Stage::Prepared).unwrap().members.len(),
+        2
+    );
+}
+
+#[test]
 fn declaration_lists() {
     let source = r#"
 use core::meta::{Code, Fields, Generate, Item, Params, Variants, append, empty, ident_of}
