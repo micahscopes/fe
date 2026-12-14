@@ -310,7 +310,11 @@ impl<'db> ScopeId<'db> {
                 ScopeId::Item(ItemKind::TopMod(top_mod)) => return top_mod,
                 _ => {}
             }
-            let data = scope.data(db);
+            let graph = scope.scope_graph(db);
+            if let Some(origin) = graph.module_generated_items.get(&scope.item()) {
+                return origin.quote_module;
+            }
+            let data = graph.scope(scope);
             if data.publication_parent.is_some() {
                 return scope
                     .lex_parent(db)

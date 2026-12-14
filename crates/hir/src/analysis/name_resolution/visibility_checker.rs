@@ -1,7 +1,10 @@
 use common::ingot::Ingot;
 use rustc_hash::FxHashSet;
 
-use crate::core::hir_def::{FieldParent, ItemKind, Use, scope_graph::ScopeId};
+use crate::core::hir_def::{
+    FieldParent, ItemKind, Use,
+    scope_graph::{ModuleItemOrigin, ScopeId},
+};
 
 use crate::analysis::{
     HirAnalysisDb,
@@ -19,6 +22,7 @@ use crate::analysis::{
 pub(super) fn is_authored_module(db: &dyn HirAnalysisDb, scope: ScopeId) -> bool {
     matches!(scope, ScopeId::Item(ItemKind::Mod(_) | ItemKind::TopMod(_)))
         && !scope.is_in_published_item(db)
+        && ModuleItemOrigin::for_item(db, scope.item()).is_none()
 }
 
 /// Compute the "defining scope" for visibility purposes.
