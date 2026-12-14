@@ -38,6 +38,8 @@ pub struct ScopeGraph<'db> {
     pub quote_mods: Vec<TopLevelMod<'db>>,
     /// Producer top-level modules for items/bodies lowered from cross-file quotes.
     pub quoted_top_mods: IndexMap<ItemKind<'db>, TopLevelMod<'db>>,
+    /// The module request and quotation that contributed each generated item.
+    pub(crate) module_generated_items: IndexMap<ItemKind<'db>, ModuleItemOrigin<'db>>,
     /// Generated items whose lexical parent is a producer scope in another module.
     pub foreign_origins: Vec<(ScopeId<'db>, super::AuthoredScope<'db>)>,
     /// Whether no scope of this graph has a published ancestor.
@@ -51,6 +53,28 @@ pub struct ScopeGraph<'db> {
     /// published and are not bodies. A graph rooted at a body is never
     /// unpublished, because its root continues into another graph.
     pub unpublished: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub struct ModuleItemOrigin<'db> {
+    pub(crate) request_module: TopLevelMod<'db>,
+    pub(crate) request_range: parser::TextRange,
+    pub(crate) quote_module: TopLevelMod<'db>,
+    pub(crate) quote_range: parser::TextRange,
+}
+
+impl<'db> ModuleItemOrigin<'db> {
+    pub(crate) fn for_item(db: &'db dyn HirDb, item: ItemKind<'db>) -> Option<Self> {
+        item.top_mod(db)
+            .scope_graph(db)
+            .module_generated_items
+            .get(&item)
+            .copied()
+    }
+
+    pub(crate) fn same_request(self, other: Self) -> bool {
+        self.request_module == other.request_module && self.request_range == other.request_range
+    }
 }
 
 impl<'db> ScopeGraph<'db> {

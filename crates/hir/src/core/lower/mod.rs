@@ -1388,7 +1388,21 @@ impl<'db> FileLowerCtxt<'db> {
     where
         I: Into<ItemKind<'db>> + Copy,
     {
-        self.builder.leave_item_scope(item.into());
+        let kind = item.into();
+        if let Some(request_range) = self.module_request
+            && let Some(frame) = self.quote_frames.last()
+        {
+            self.builder.record_module_item_origin(
+                kind,
+                crate::hir_def::scope_graph::ModuleItemOrigin {
+                    request_module: self.top_mod(),
+                    request_range,
+                    quote_module: frame.quote_top_mod,
+                    quote_range: frame.quote_range,
+                },
+            );
+        }
+        self.builder.leave_item_scope(kind);
         item
     }
 }

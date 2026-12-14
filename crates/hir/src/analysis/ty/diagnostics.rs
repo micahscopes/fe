@@ -1920,6 +1920,11 @@ impl TraitConstraintDiag<'_> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub enum ImplDiag<'db> {
+    GeneratedImplOutsideRequest {
+        primary: DynLazySpan<'db>,
+        origin: crate::hir_def::scope_graph::ModuleItemOrigin<'db>,
+    },
+
     UnfulfilledDeriveRequest {
         primary: DynLazySpan<'db>,
     },
@@ -2221,7 +2226,7 @@ pub enum ImplDiag<'db> {
 impl ImplDiag<'_> {
     pub fn local_code(&self) -> u16 {
         match self {
-            Self::ConflictMethodImpl { .. } => 0,
+            Self::GeneratedImplOutsideRequest { .. } | Self::ConflictMethodImpl { .. } => 0,
             Self::MethodNotDefinedInTrait { .. } => 1,
             Self::NotAllTraitItemsImplemented { .. } => 2,
             Self::MethodTypeParamNumMismatch { .. } => 3,

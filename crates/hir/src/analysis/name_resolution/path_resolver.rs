@@ -2229,6 +2229,7 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
                         path,
                     ),
                     TraitRefLowerError::UnsafeLocalBoundBlanketImpl
+                    | TraitRefLowerError::GeneratedImplOutsideRequest
                     | TraitRefLowerError::ExternalTraitForExternalType
                     | TraitRefLowerError::Ignored => PathResError::parse_err(trait_path),
                 };
@@ -2638,6 +2639,7 @@ fn resolve_type_member<'db>(
         // `<T as Tr>::Step`'s is, which its mode applies to; the
         // impl's value it normalizes to has none.
         let ty_candidate = match inst.project_assoc_ty(db, ident) {
+            Some(projection) if lowering_cx.preserves_projections() => projection,
             Some(projection)
                 if *ty_candidate.kind(db) == Kind::Shape
                     && !matches!(ty_candidate.data(db), TyData::AssocTy(_)) =>
@@ -3629,9 +3631,17 @@ fn resolve_name_res_reporting<'db>(
                 }
 
                 ItemKind::TypeAlias(type_alias) => {
-                    let alias = match lowering_cx.const_bodies() {
-                        ConstBodyLowering::Eager => lower_type_alias(db, type_alias),
-                        ConstBodyLowering::Deferred => lower_type_alias_deferred(db, type_alias),
+                    let alias = if lowering_cx.preserves_projections() {
+                        crate::analysis::ty::ty_lower::lower_type_alias_for_rigid_inputs(
+                            db, type_alias,
+                        )
+                    } else {
+                        match lowering_cx.const_bodies() {
+                            ConstBodyLowering::Eager => lower_type_alias(db, type_alias),
+                            ConstBodyLowering::Deferred => {
+                                lower_type_alias_deferred(db, type_alias)
+                            }
+                        }
                     };
                     let expected = alias.params(db).len();
                     let given = path.generic_args(db).len(db);

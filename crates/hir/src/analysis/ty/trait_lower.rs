@@ -49,6 +49,51 @@ pub(crate) struct TraitImplTable<'db> {
     pub(crate) unindexed_self: Vec<ImplTrait<'db>>,
 }
 
+/// Visit the input positions that ordinary structural matching can observe.
+/// A reducible head does not make its arguments rigid.
+pub(crate) fn rigid_input_matches<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    mut predicate: impl FnMut(TyId<'db>) -> bool,
+) -> bool {
+    fn visit<'db>(
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+        predicate: &mut impl FnMut(TyId<'db>) -> bool,
+    ) -> bool {
+        let (head, args) = ty.decompose_ty_app(db);
+        let type_args = match head.data(db) {
+            TyData::TyVar(_) => return predicate(head),
+            TyData::TyBase(TyBase::Adt(_) | TyBase::Contract(_)) => args,
+            TyData::TyBase(TyBase::Prim(PrimTy::Array)) => &args[..args.len().min(1)],
+            TyData::TyBase(TyBase::Prim(
+                PrimTy::Tuple(_)
+                | PrimTy::Ptr(_)
+                | PrimTy::View
+                | PrimTy::BorrowMut
+                | PrimTy::BorrowRef,
+            )) => args,
+            _ => return false,
+        };
+        predicate(head) || type_args.iter().any(|&arg| visit(db, arg, predicate))
+    }
+    visit(db, ty, &mut predicate)
+}
+
+pub(crate) fn request_owns_rigid_input<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: crate::hir_def::scope_graph::ModuleItemOrigin<'db>,
+    ty: TyId<'db>,
+) -> bool {
+    use crate::hir_def::scope_graph::ModuleItemOrigin;
+    rigid_input_matches(db, ty, |head| {
+        head.as_scope(db)
+            .and_then(ScopeId::to_item)
+            .and_then(|item| ModuleItemOrigin::for_item(db, item))
+            .is_some_and(|origin| origin.same_request(request))
+    })
+}
+
 fn raw_impl_trait_def<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: ImplTrait<'db>,
@@ -1010,6 +1055,7 @@ pub(crate) enum TraitRefLowerError<'db> {
     Cycle,
     UnsafeLocalBoundBlanketImpl,
     ExternalTraitForExternalType,
+    GeneratedImplOutsideRequest,
     /// Error is expected to be reported elsewhere.
     Ignored,
 }

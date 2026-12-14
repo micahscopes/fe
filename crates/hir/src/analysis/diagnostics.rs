@@ -29,7 +29,7 @@ use crate::{
     core::semantic::ZeroInvalidReason,
     hir_def::{
         AssocTyDecl, CallableDef, FieldIndex, GenericParamOwner, ModeMarker, PathKind, Trait,
-        TypeMode, params::FuncParamMode,
+        TypeMode, params::FuncParamMode, scope_graph::ModuleItemOrigin,
     },
     span::{DynLazySpan, LazySpan},
 };
@@ -6549,18 +6549,52 @@ impl DiagnosticVoucher for BodyDiag<'_> {
     }
 }
 
+fn generated_impl_labels(
+    db: &dyn SpannedHirAnalysisDb,
+    origin: ModuleItemOrigin<'_>,
+) -> [SubDiagnostic; 2] {
+    [
+        SubDiagnostic::new(
+            LabelStyle::Secondary,
+            "request declared here".into(),
+            Some(Span::new(
+                origin.request_module.file(db),
+                origin.request_range,
+                SpanKind::Original,
+            )),
+        ),
+        SubDiagnostic::new(
+            LabelStyle::Secondary,
+            "quotation contributed this implementation".into(),
+            Some(Span::new(
+                origin.quote_module.file(db),
+                origin.quote_range,
+                SpanKind::Original,
+            )),
+        ),
+    ]
+}
+
 impl DiagnosticVoucher for TraitLowerDiag<'_> {
     fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let error_code =
             GlobalErrorCode::new(DiagnosticPass::ImplTraitDefinition, self.local_code());
         match self {
-            Self::ExternalTraitForExternalType(impl_trait) => primary_diag(
-                Severity::Error,
-                "external trait cannot be implemented for external type",
-                "external trait cannot be implemented for external type",
-                impl_trait.span().resolve(db),
-                error_code,
-            ),
+            Self::ExternalTraitForExternalType(impl_trait) => {
+                let mut diagnostic = primary_diag(
+                    Severity::Error,
+                    "external trait cannot be implemented for external type",
+                    "external trait cannot be implemented for external type",
+                    impl_trait.span().resolve(db),
+                    error_code,
+                );
+                if let Some(origin) = ModuleItemOrigin::for_item(db, (*impl_trait).into()) {
+                    diagnostic
+                        .sub_diagnostics
+                        .extend(generated_impl_labels(db, origin));
+                }
+                diagnostic
+            }
 
             Self::AccessItemDefault { primary, name } => primary_diag(
                 Severity::Error,
@@ -6587,18 +6621,32 @@ impl DiagnosticVoucher for TraitLowerDiag<'_> {
             } => CompleteDiagnostic {
                 severity: Severity::Error,
                 message: "conflicting trait implementations".to_string(),
-                sub_diagnostics: vec![
-                    SubDiagnostic {
-                        style: LabelStyle::Primary,
-                        message: "this trait implementation".to_string(),
-                        span: primary.span().ty().resolve(db),
-                    },
-                    SubDiagnostic {
-                        style: LabelStyle::Secondary,
-                        message: "conflicts with this trait implementation".to_string(),
-                        span: conflict_with.span().ty().resolve(db),
-                    },
-                ],
+                sub_diagnostics: {
+                    let mut labels = vec![
+                        SubDiagnostic {
+                            style: LabelStyle::Primary,
+                            message: "this trait implementation".to_string(),
+                            span: primary.span().ty().resolve(db),
+                        },
+                        SubDiagnostic {
+                            style: LabelStyle::Secondary,
+                            message: "conflicts with this trait implementation".to_string(),
+                            span: conflict_with.span().ty().resolve(db),
+                        },
+                    ];
+                    for implementation in [primary, conflict_with] {
+                        if let Some(origin) =
+                            ModuleItemOrigin::for_item(db, (*implementation).into())
+                        {
+                            for label in generated_impl_labels(db, origin) {
+                                if !labels.contains(&label) {
+                                    labels.push(label);
+                                }
+                            }
+                        }
+                    }
+                    labels
+                },
                 notes: vec![],
                 error_code,
             },
@@ -6862,6 +6910,18 @@ impl DiagnosticVoucher for ImplDiag<'_> {
         let severity = Severity::Error;
 
         match self {
+            Self::GeneratedImplOutsideRequest { primary, origin } => CompleteDiagnostic::new(
+                severity,
+                "implementation must belong to this request".into(),
+                std::iter::once(SubDiagnostic::new(
+                    LabelStyle::Primary,
+                    "this implementation has no input declaration owned by the request".into(),
+                    primary.resolve(db),
+                )).chain(generated_impl_labels(db, *origin)).collect(),
+                vec![],
+                GlobalErrorCode::new(DiagnosticPass::Derive, 0),
+            ),
+
             Self::UnfulfilledDeriveRequest { primary } => primary_diag(
                 severity,
                 "derive header was not prepared",

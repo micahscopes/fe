@@ -531,7 +531,7 @@ impl<'db> ItemKind<'db> {
                 TypeAlias::lower_ast(ctxt, alias);
             }
             ast::ItemKind::Impl(impl_) => {
-                if !ctxt.quote_frames.is_empty() {
+                if ctxt.module_request.is_none() && !ctxt.quote_frames.is_empty() {
                     ctxt.record_generation_error(
                         impl_.syntax().text_range(),
                         "`impl` declarations are not allowed inside generated code",
@@ -551,15 +551,18 @@ impl<'db> ItemKind<'db> {
                 Trait::lower_ast(ctxt, trait_);
             }
             ast::ItemKind::ImplTrait(impl_trait) => {
-                if !ctxt.quote_frames.is_empty() {
-                    let cause = if ctxt.module_request.is_some()
-                        && impl_trait.derive_provider().is_some()
-                    {
-                        "a generation request must be authored"
-                    } else {
-                        "`impl` declarations are not allowed inside generated code"
-                    };
-                    ctxt.record_generation_error(impl_trait.syntax().text_range(), cause);
+                if ctxt.module_request.is_some() && impl_trait.derive_provider().is_some() {
+                    ctxt.record_generation_error(
+                        impl_trait.syntax().text_range(),
+                        "a generation request must be authored",
+                    );
+                    return;
+                }
+                if ctxt.module_request.is_none() && !ctxt.quote_frames.is_empty() {
+                    ctxt.record_generation_error(
+                        impl_trait.syntax().text_range(),
+                        "`impl` declarations are not allowed inside generated code",
+                    );
                     return;
                 }
                 validate_unsupported_item_attrs(ctxt, impl_trait.attr_list(), "impl trait", None);
@@ -1313,7 +1316,11 @@ impl<'db> ImplTrait<'db> {
         // body members (Stage 2: methods and constants), admitted by ordinary
         // conformance checks.
         let db = ctxt.db();
-        let plan = super::module_plans(db, ctxt.top_mod())
+        let plan = ctxt
+            .quote_frames
+            .is_empty()
+            .then(|| super::module_plans(db, ctxt.top_mod()))
+            .flatten()
             .and_then(|generation| generation.members.get(&ast.syntax().text_range()))
             .and_then(|plan| plan.derive_members());
         if let Some(plan) = plan {

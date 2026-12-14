@@ -138,7 +138,8 @@ fn trait_bound_lowering_diag<'db>(
             .into(),
         ),
         TraitRefLowerError::Cycle => Some(cyclic_trait_ref_diag(span.path().into(), context)),
-        TraitRefLowerError::UnsafeLocalBoundBlanketImpl
+        TraitRefLowerError::GeneratedImplOutsideRequest
+        | TraitRefLowerError::UnsafeLocalBoundBlanketImpl
         | TraitRefLowerError::ExternalTraitForExternalType
         | TraitRefLowerError::Ignored => None,
     }
@@ -949,6 +950,15 @@ impl<'db> Impl<'db> {
         }
         let mut out = Vec::new();
         match self.inherent_impl_admissibility(db) {
+            InherentImplAdmissibility::OutsideRequest(origin) => {
+                out.push(
+                    ImplDiag::GeneratedImplOutsideRequest {
+                        primary: self.span().target_ty().into(),
+                        origin,
+                    }
+                    .into(),
+                );
+            }
             InherentImplAdmissibility::NotAllowed { ty, is_nominal }
                 if !self.ty_is_ill_formed(db) =>
             {

@@ -938,12 +938,25 @@ pub(crate) fn lower_type_alias_deferred<'db>(
     crate::core::semantic::lower_type_alias_body_deferred(db, alias)
 }
 
+#[salsa::tracked(cycle_initial=lower_type_alias_cycle_initial)]
+pub(crate) fn lower_type_alias_for_rigid_inputs<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: HirTypeAlias<'db>,
+) -> TyAlias<'db> {
+    lower_type_alias_from_hir_in_mode(
+        db,
+        alias,
+        alias.type_ref(db).to_opt(),
+        &LoweringContext::for_rigid_inputs(),
+    )
+}
+
 pub(crate) fn lower_type_alias_from_hir<'db>(
     db: &'db dyn HirAnalysisDb,
     alias: HirTypeAlias<'db>,
     alias_type_ref: Option<HirTyId<'db>>,
 ) -> TyAlias<'db> {
-    lower_type_alias_from_hir_in_mode(db, alias, alias_type_ref, ConstBodyLowering::Eager)
+    lower_type_alias_from_hir_in_mode(db, alias, alias_type_ref, &LoweringContext::new())
 }
 
 pub(crate) fn lower_type_alias_from_hir_deferred<'db>(
@@ -951,14 +964,14 @@ pub(crate) fn lower_type_alias_from_hir_deferred<'db>(
     alias: HirTypeAlias<'db>,
     alias_type_ref: Option<HirTyId<'db>>,
 ) -> TyAlias<'db> {
-    lower_type_alias_from_hir_in_mode(db, alias, alias_type_ref, ConstBodyLowering::Deferred)
+    lower_type_alias_from_hir_in_mode(db, alias, alias_type_ref, &LoweringContext::deferred())
 }
 
 fn lower_type_alias_from_hir_in_mode<'db>(
     db: &'db dyn HirAnalysisDb,
     alias: HirTypeAlias<'db>,
     alias_type_ref: Option<HirTyId<'db>>,
-    const_bodies: ConstBodyLowering,
+    lowering_cx: &LoweringContext<'db>,
 ) -> TyAlias<'db> {
     let param_set = collect_generic_params(db, alias.into());
 
@@ -970,16 +983,16 @@ fn lower_type_alias_from_hir_in_mode<'db>(
         };
     };
 
+    let const_bodies = lowering_cx.const_bodies();
     let assumptions = match const_bodies {
         ConstBodyLowering::Eager => collect_constraints(db, alias.into()),
         ConstBodyLowering::Deferred => collect_candidate_constraints(db, alias.into()),
     }
     .instantiate_identity();
-    let lowering_cx = LoweringContext::for_const_bodies(const_bodies);
     let alias_to = match const_bodies {
         ConstBodyLowering::Eager => lower_hir_ty(db, hir_ty, alias.scope(), assumptions),
         ConstBodyLowering::Deferred => {
-            lower_hir_ty_impl(db, hir_ty, alias.scope(), assumptions, &lowering_cx)
+            lower_hir_ty_impl(db, hir_ty, alias.scope(), assumptions, lowering_cx)
         }
     };
     let alias_to = if let TyData::Invalid(InvalidCause::AliasCycle(cycle)) = alias_to.data(db) {

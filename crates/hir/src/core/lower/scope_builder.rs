@@ -103,6 +103,14 @@ impl<'db> ScopeGraphBuilder<'db> {
         self.enter_item_scope(id, false, quote_top_mod);
     }
 
+    pub(super) fn record_module_item_origin(
+        &mut self,
+        item: ItemKind<'db>,
+        origin: crate::hir_def::scope_graph::ModuleItemOrigin<'db>,
+    ) {
+        self.graph.module_generated_items.insert(item, origin);
+    }
+
     pub(super) fn intern_quote_mod(&mut self, quote_top_mod: TopLevelMod<'db>) -> u16 {
         if let Some(idx) = self
             .graph
@@ -693,6 +701,10 @@ struct IntermediateScopeGraph<'db> {
     unresolved_uses: FxHashSet<Use<'db>>,
     quote_mods: Vec<TopLevelMod<'db>>,
     quoted_top_mods: common::indexmap::IndexMap<ItemKind<'db>, TopLevelMod<'db>>,
+    module_generated_items: common::indexmap::IndexMap<
+        ItemKind<'db>,
+        crate::hir_def::scope_graph::ModuleItemOrigin<'db>,
+    >,
     foreign_origins: Vec<(NodeId, AuthoredScope<'db>)>,
     /// Whether a body in the graph was written under a quotation.
     has_quoted_body: bool,
@@ -741,6 +753,7 @@ impl<'db> IntermediateScopeGraph<'db> {
             lower_diagnostics,
             quote_mods: self.quote_mods,
             quoted_top_mods: self.quoted_top_mods,
+            module_generated_items: self.module_generated_items,
             foreign_origins,
             unpublished,
         }

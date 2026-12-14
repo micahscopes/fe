@@ -128,6 +128,24 @@ pub(crate) fn generic_default<'db>(
     owner: GenericParamOwner<'db>,
     param_idx: usize,
 ) -> Result<Option<GenericDefault<'db>>, DefaultLowerError<'db>> {
+    generic_default_with_context(db, owner, param_idx, &LoweringContext::deferred())
+}
+
+#[salsa::tracked(cycle_initial=default_cycle_initial)]
+fn generic_default_for_rigid_inputs<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    param_idx: usize,
+) -> Result<Option<GenericDefault<'db>>, DefaultLowerError<'db>> {
+    generic_default_with_context(db, owner, param_idx, &LoweringContext::for_rigid_inputs())
+}
+
+fn generic_default_with_context<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    param_idx: usize,
+    lowering_cx: &LoweringContext<'db>,
+) -> Result<Option<GenericDefault<'db>>, DefaultLowerError<'db>> {
     if has_forward_source_dependency(db, owner, param_idx) {
         // Diagnosed from HIR without entering type/constraint lowering.
         return Err(DefaultLowerError::new(db, InvalidCause::Other, None));
@@ -138,13 +156,12 @@ pub(crate) fn generic_default<'db>(
             let Some(hir_ty) = param.default_ty else {
                 return Ok(None);
             };
-            let lowering_cx = LoweringContext::deferred();
             let ty = lower_hir_ty_with_minter(
                 db,
                 hir_ty,
                 owner.scope(),
                 default_assumptions(db, owner),
-                &lowering_cx,
+                lowering_cx,
             );
             let set = collect_generic_params(db, owner);
             let formal = set
@@ -521,6 +538,13 @@ fn default_arg<'db>(
             Some(DefaultValidation::Invalid(error)) => Err(error),
             None => Ok(None),
         }
+    } else if application
+        .lowering_cx()
+        .is_some_and(LoweringContext::preserves_projections)
+    {
+        generic_default_for_rigid_inputs(db, owner, index.0)
+            .as_ref()
+            .map(Option::as_ref)
     } else {
         generic_default(db, owner, index.0)
             .as_ref()

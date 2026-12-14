@@ -125,6 +125,7 @@ pub(crate) enum ConstBodyLowering {
 #[derive(Debug)]
 pub(crate) struct LoweringContext<'db> {
     const_bodies: ConstBodyLowering,
+    preserve_projections: bool,
     /// The impl whose associated type this lowering lowers: there `Self::A`
     /// is the impl's own binding of `A`.
     impl_assoc_type: Option<ImplTrait<'db>>,
@@ -160,6 +161,7 @@ impl<'db> LoweringContext<'db> {
     pub(crate) fn for_const_bodies(const_bodies: ConstBodyLowering) -> Self {
         Self {
             const_bodies,
+            preserve_projections: false,
             impl_assoc_type: None,
             resolutions: None,
             projections: None,
@@ -167,6 +169,18 @@ impl<'db> LoweringContext<'db> {
             default_diagnostic_owner: OnceCell::new(),
             recording_paused: std::cell::Cell::new(false),
         }
+    }
+
+    /// Resolve input types without turning associated outputs into concrete inputs.
+    pub(crate) fn for_rigid_inputs() -> Self {
+        Self {
+            preserve_projections: true,
+            ..Self::deferred()
+        }
+    }
+
+    pub(crate) fn preserves_projections(&self) -> bool {
+        self.preserve_projections
     }
 
     /// Makes this lowering lower an associated type of `impl_trait`.
