@@ -350,6 +350,13 @@ pub fn authorize_structural_reflection<'db>(
         }
         _ => {}
     }
+    // OWED D2: not yet supported. A computed type application is refused like a
+    // projection instead of being read as an opaque scalar. The destination is
+    // to normalize the handle first, for projections and computed applications
+    // alike, so that the application opens as the type it computes.
+    if crate::analysis::ty::type_fn::as_computed_application(db, ty).is_some() {
+        return Err(ReflectionError::NotConcrete);
+    }
     let (base, args) = ty.decompose_ty_app(db);
     match base.data(db) {
         TyData::TyBase(TyBase::Adt(adt)) => match adt.adt_ref(db) {
