@@ -501,7 +501,7 @@ fn quote_at(
 ) -> Option<ast::QuoteExpr> {
     let file = db.workspace().get(db, url)?;
     let parsed = hir::lower::parse_file_impl(db, db.top_mod(file));
-    parser::SyntaxNode::new_root(parsed.root)
+    parser::SyntaxNode::new_root(parsed.root.clone())
         .descendants()
         .filter_map(ast::QuoteExpr::cast)
         .find(|quote| quote.syntax().text_range() == range)
