@@ -297,3 +297,99 @@ const fn right() -> Code<Item> {{ append(t0(), append(t1(), t2())) }}
     eprintln!("charges: plain {plain_steps}, padded {padded_steps}");
     assert!(plain_steps < padded_steps, "an extra append is charged");
 }
+
+/// The smallest step limit under which the computation of `owner` succeeds.
+fn measured_steps<'db>(db: &'db HirAnalysisTestDb, owner: BodyOwner<'db>) -> usize {
+    let request =
+        const_computation_for_instance(db, identity_semantic_instance_key(db, owner), Vec::new());
+    let ready = |limit: usize| {
+        matches!(
+            force_const_computation(
+                db,
+                request,
+                CtfeConfig {
+                    step_limit: limit,
+                    ..CtfeConfig::default()
+                },
+            )
+            .outcome,
+            EvalOutcome::Ready(_)
+        )
+    };
+    let (mut low, mut high) = (0, 1_000_000);
+    assert!(ready(high), "the computation needs more than {high} steps");
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        if ready(middle) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    high
+}
+
+#[test]
+fn a_list_never_has_more_occurrences_than_the_steps_charged_for_it() {
+    // The comparison of two code lists costs at most a constant times their
+    // length, which is only a bound because the evaluator has charged the
+    // length. Here the charge is read from the step limit that the computation
+    // needs: it must cover every occurrence of the list it returns, and a limit
+    // below the occurrences must refuse the computation.
+    let source = format!(
+        "{PRELUDE}{}{}\
+const fn doubled(_ times: usize) -> Code<Item> {{
+    var xs: Code<Item> = t0()
+    var i: usize = 0
+    while i < times {{
+        xs = append(xs, xs)
+        i = i + 1
+    }}
+    xs
+}}
+const fn whole() -> Code<Item> {{ doubled(10) }}
+const fn halves() -> Code<Item> {{ append(doubled(9), doubled(9)) }}
+",
+        templates(24),
+        left_fold(24),
+    );
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone("equality_charge_cover.fe".into(), &source);
+    let (module, _) = db.top_mod(file);
+    db.assert_no_diags(module);
+
+    for (name, expected) in [("left", 24), ("whole", 1024), ("halves", 1024)] {
+        let owner = owner(&db, module, name);
+        let FrozenCode::Concat { parts, .. } = frozen(&db, owner) else {
+            panic!("{name} must be a list");
+        };
+        assert_eq!(parts.len(), expected, "{name}");
+        let steps = measured_steps(&db, owner);
+        eprintln!("{name}: {} occurrences, {steps} steps", parts.len());
+        assert!(
+            parts.len() <= steps,
+            "{name}: {} occurrences were produced for {steps} steps",
+            parts.len()
+        );
+        // A budget smaller than the number of occurrences refuses the list.
+        let request = const_computation_for_instance(
+            &db,
+            identity_semantic_instance_key(&db, owner),
+            Vec::new(),
+        );
+        let outcome = force_const_computation(
+            &db,
+            request,
+            CtfeConfig {
+                step_limit: parts.len() - 1,
+                ..CtfeConfig::default()
+            },
+        )
+        .outcome;
+        assert!(
+            matches!(outcome, EvalOutcome::Failed(_))
+                && format!("{outcome:?}").contains("StepLimitExceeded"),
+            "{name}: {outcome:?}"
+        );
+    }
+}
