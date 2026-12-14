@@ -21,7 +21,7 @@ use super::{
     subst::substitute_complete,
     trait_def::{
         ImplementorId, ImplementorOrigin, ResolvedImplInstance, TraitInstId,
-        resolve_trait_impl_instance,
+        ambiguous_impls_for_goal, resolve_trait_impl_instance,
     },
     trait_lower::lower_impl_trait,
     trait_resolution::{
@@ -35,7 +35,7 @@ use super::{
 };
 use crate::{
     analysis::{HirAnalysisDb, semantic::GenericSubst},
-    hir_def::{Body, CallableDef, Func, ItemKind, scope_graph::ScopeId},
+    hir_def::{Body, CallableDef, Func, ImplTrait, ItemKind, scope_graph::ScopeId},
 };
 
 #[salsa::interned]
@@ -296,13 +296,44 @@ pub fn prove<'db>(
     solve_cx: TraitSolveCx<'db>,
     goal: TraitInstId<'db>,
 ) -> Option<EvidenceId<'db>> {
+    prove_in(db, proof_context(db, solve_cx, goal), goal)
+}
+
+fn proof_context<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    goal: TraitInstId<'db>,
+) -> TraitSolveCx<'db> {
     // Every body shares a closed goal's proof.
-    let solve_cx = if is_closed_goal(db, goal) {
+    if is_closed_goal(db, goal) {
         solve_cx.with_assumptions(PredicateListId::empty_list(db))
     } else {
         solve_cx
-    };
-    prove_in(db, solve_cx, goal)
+    }
+}
+
+/// The authored implementations found by the same selection that supplies
+/// the generated call's proof. An incomplete attempt with fewer than two
+/// authored candidates does not establish an overlap.
+pub(crate) fn ambiguous_provider_impls<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    goal: TraitInstId<'db>,
+) -> Vec<ImplTrait<'db>> {
+    if collect_flags(db, goal).intersects(TyFlags::HAS_VAR | TyFlags::HAS_INVALID) {
+        return Vec::new();
+    }
+    let candidates =
+        ambiguous_impls_for_goal(db, proof_context(db, solve_cx, goal), goal).unwrap_or_default();
+    let mut authored = Vec::new();
+    for candidate in candidates {
+        if let ImplementorOrigin::Hir(implementation) = candidate.origin(db)
+            && !authored.contains(&implementation)
+        {
+            authored.push(implementation);
+        }
+    }
+    authored
 }
 
 /// A use's proofs, in its body's context `solve_cx`, of the bounds a body it

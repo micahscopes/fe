@@ -71,7 +71,7 @@ impl<'db> ArgumentFailure<'db> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, SalsaValue)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub(crate) enum ArgumentFailureOrigin {
     Application,
     Input,
@@ -1350,11 +1350,12 @@ impl<'db> TyId<'db> {
                 if expected_const_ty.has_invalid(db) {
                     Err(ArgumentFailure::Unavailable(InvalidCause::Other))
                 } else {
-                    let (evaluated_const_ty, origin) =
+                    let evaluated =
                         super::const_ty::evaluate_const_ty(db, *const_ty, Some(expected_const_ty));
+                    let evaluated_const_ty = evaluated.value;
                     let evaluated_const_ty_ty = evaluated_const_ty.ty(db);
                     if let Some(cause) = evaluated_const_ty_ty.invalid_cause(db) {
-                        Err(origin.failure(cause))
+                        Err(evaluated.origin.failure(cause))
                     } else {
                         Ok(TyId::const_ty(db, evaluated_const_ty))
                     }
@@ -1787,7 +1788,7 @@ impl<'db> ConstAbort<'db> {
     }
 
     /// What a constant evaluation that stopped here did.
-    pub(crate) fn reason(self, db: &'db dyn HirAnalysisDb) -> String {
+    pub fn reason(self, db: &'db dyn HirAnalysisDb) -> String {
         match self {
             Self::Panic => "panicked".into(),
             Self::PanicCode(code) => format!("panicked with code {code:#x}"),
@@ -1995,6 +1996,26 @@ pub enum InvalidCause<'db> {
         diagnostic: SemanticDiagnosticId<'db>,
     },
 
+    /// Evaluation demanded an associated equation or reflection view from a
+    /// derive header whose Stage-1 interface has not been computed yet.
+    ConstEvalPendingProvider {
+        body: Body<'db>,
+        expr: ExprId,
+        request: crate::hir_def::ImplTrait<'db>,
+    },
+
+    /// Evaluation demanded a constant or method body from a derive header
+    /// whose Stage-2 members have not been generated yet.
+    ConstEvalDeclaredOnly {
+        body: Body<'db>,
+        expr: ExprId,
+        request: crate::hir_def::ImplTrait<'db>,
+    },
+
+    /// This projection requires a failed derive request while diagnosing its
+    /// package. The request owns the failure.
+    UnavailableDeriveRequest(crate::hir_def::ImplTrait<'db>),
+
     /// Lowering this type re-entered itself (a `lower_hir_ty` salsa cycle
     /// that converged without resolving). Most cyclic shapes are caught by
     /// dedicated checks (alias cycles, recursive types, cyclic trait
@@ -2005,6 +2026,11 @@ pub enum InvalidCause<'db> {
     /// Normalizing this type needed more nested projections, or larger ones,
     /// than the normalizer allows.
     TypeNormalizationLimit,
+
+    /// The type of a record's field that depends on the record's parameters,
+    /// spliced outside an implementation for the record, so nothing says what
+    /// the parameters stand for.
+    FieldSpliceOutsideHeader,
 
     /// A projection resolved through an impl whose definition of it can't be
     /// normalized within the limits; reported at the impl.
@@ -2162,6 +2188,16 @@ impl<'db> InvalidCause<'db> {
                 *expr,
                 "evaluated body fails its analysis".to_string(),
             )),
+            InvalidCause::ConstEvalPendingProvider { body, expr, .. } => Some((
+                *body,
+                *expr,
+                "cannot read an unfinished derive interface; defer this read to the generated body or author the associated type explicitly".to_string(),
+            )),
+            InvalidCause::ConstEvalDeclaredOnly { body, expr, .. } => Some((
+                *body,
+                *expr,
+                "cannot read members of an unfinished derive header; defer this read or author the member explicitly".to_string(),
+            )),
             _ => None,
         }
     }
@@ -2213,6 +2249,7 @@ impl InvalidCause<'_> {
             | InvalidCause::ModeArgNotShape
             | InvalidCause::InferArgOutsideCall
             | InvalidCause::AssocBindingNotOnTrait
+            | InvalidCause::FieldSpliceOutsideHeader
             | InvalidCause::TooManyGenericArgs { .. }
             | InvalidCause::InvalidConstParamTy
             | InvalidCause::RecursiveConstParamTy
@@ -2252,6 +2289,9 @@ impl InvalidCause<'_> {
             }
             InvalidCause::ConstEvalRecursiveConst { .. } => "ConstEvalRecursiveConst".into(),
             InvalidCause::ConstEvalBodyCheck { .. } => "ConstEvalBodyCheck".into(),
+            InvalidCause::ConstEvalPendingProvider { .. } => "ConstEvalPendingProvider".into(),
+            InvalidCause::ConstEvalDeclaredOnly { .. } => "ConstEvalDeclaredOnly".into(),
+            InvalidCause::UnavailableDeriveRequest(_) => "UnavailableDeriveRequest".into(),
             InvalidCause::TypeLoweringCycle => "TypeLoweringCycle".into(),
             InvalidCause::TypeNormalizationLimit => "TypeNormalizationLimit".into(),
             InvalidCause::DivergentAssocTy => "DivergentAssocTy".into(),

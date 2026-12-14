@@ -298,6 +298,7 @@ impl<'db> RegionWalk<'db> {
         };
         match data {
             Expr::Closure { body, .. } => self.expr(*body, Some(expr)),
+            Expr::ItemQuote(holes) => holes.iter().for_each(|&hole| self.expr(hole, region)),
             Expr::Lit(_) | Expr::Path(_) | Expr::UnsupportedMacroCall => {}
             Expr::Block(stmts, _) => stmts.iter().for_each(|&stmt| self.stmt(stmt, region)),
             Expr::Bin(lhs, rhs, _) | Expr::Assign(lhs, rhs) | Expr::AugAssign(lhs, rhs, _) => {

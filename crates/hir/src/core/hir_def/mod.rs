@@ -1,4 +1,5 @@
 pub mod attr;
+pub mod authored;
 pub mod body;
 pub mod effects;
 pub mod expr;
@@ -18,6 +19,7 @@ mod scope_graph_viz;
 pub(crate) mod module_tree;
 
 pub use attr::*;
+pub use authored::*;
 pub use body::*;
 use common::ingot::{Ingot, IngotKind};
 pub use effects::*;
@@ -41,6 +43,7 @@ pub trait HirIngot<'db> {
     fn all_modules(self, db: &'db dyn HirDb) -> &'db Vec<TopLevelMod<'db>>;
     fn root_mod(self, db: &'db dyn HirDb) -> TopLevelMod<'db>;
     fn resolved_external_ingots(self, db: &'db dyn HirDb) -> &'db Vec<(IdentId<'db>, Ingot<'db>)>;
+    fn transitive_dependencies(self, db: &'db dyn HirDb) -> &'db Vec<Ingot<'db>>;
     fn all_enums(self, db: &'db dyn HirDb) -> &'db Vec<Enum<'db>>;
     fn all_impl_traits(self, db: &'db dyn HirDb) -> &'db Vec<ImplTrait<'db>>;
     fn all_funcs(self, db: &'db dyn HirDb) -> &'db Vec<Func<'db>>;
@@ -82,6 +85,20 @@ impl<'db> HirIngot<'db> for Ingot<'db> {
             .filter_map(|(name, url)| {
                 db.workspace()
                     .containing_ingot(db, url.clone())
+                    .map(|ingot| {
+                        if self.stage(db).is_diagnostics()
+                            && !common::stdlib::is_embedded_builtin(ingot.base(db))
+                        {
+                            ingot.with_stage(
+                                db,
+                                common::ingot::Stage::Diagnostics {
+                                    headers_checked: false,
+                                },
+                            )
+                        } else {
+                            ingot
+                        }
+                    })
                     // Skip ingots with no files (e.g. deleted during incremental
                     // workspace change). Name resolution will naturally report
                     // "unresolved import" for the missing dependency.
@@ -89,6 +106,27 @@ impl<'db> HirIngot<'db> for Ingot<'db> {
                     .map(|ingot_description| (IdentId::new(db, name.as_str()), ingot_description))
             })
             .collect()
+    }
+
+    #[salsa::tracked]
+    fn transitive_dependencies(self, db: &'db dyn HirDb) -> Vec<Ingot<'db>> {
+        let mut seen = common::indexmap::IndexSet::default();
+        let mut stack: Vec<Ingot<'db>> = self
+            .resolved_external_ingots(db)
+            .iter()
+            .map(|&(_, dep)| dep)
+            .collect();
+        while let Some(dep) = stack.pop() {
+            if dep == self || !seen.insert(dep) {
+                continue;
+            }
+            for &(_, next) in dep.resolved_external_ingots(db) {
+                if next != self && !seen.contains(&next) {
+                    stack.push(next);
+                }
+            }
+        }
+        seen.into_iter().collect()
     }
 
     #[salsa::tracked]

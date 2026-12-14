@@ -14,8 +14,8 @@ use crate::{
     analysis::{
         HirAnalysisDb,
         name_resolution::{
-            ExpectedPathKind, PathRes, PathResError, diagnostics::PathResDiag, resolve_path,
-            resolve_path_with_observer_and_minter, segment_visibility_error,
+            ExpectedPathKind, PathRes, PathResError, Viewer, diagnostics::PathResDiag,
+            resolve_path, resolve_path_with_observer_and_minter, segment_visibility_error,
         },
         semantic::{
             ConstUsePolicy, EvalOutcome, GenericSubst, SemConstScalar, SemConstValue,
@@ -403,7 +403,7 @@ pub fn recv_arm_resolution<'db>(
         db,
         path,
         path_span.clone(),
-        contract.scope(),
+        Viewer::written_in(db, contract.scope()),
         PredicateListId::empty_list(db),
         WrittenPath::Arguments { call: false },
     );
@@ -473,14 +473,20 @@ fn resolve_recv_path<'db>(
     let scope = contract.scope();
     let mut invisible = None;
     let mut requirements = PathRequirements::default();
-    let mut observe_segment = |segment: PathId<'db>,
-                               reso: &mut PathRes<'db>,
-                               assoc_trait_nameable| {
-        requirements.add(db, reso);
-        if invisible.is_none() && segment.segment_index(db) >= offset {
-            invisible = segment_visibility_error(db, segment, reso, assoc_trait_nameable, scope);
-        }
-    };
+    let mut observe_segment =
+        |segment: PathId<'db>, reso: &mut PathRes<'db>, assoc_trait_nameable| {
+            requirements.add(db, reso);
+            if invisible.is_none() && segment.segment_index(db) >= offset {
+                invisible = segment_visibility_error(
+                    db,
+                    segment,
+                    reso,
+                    assoc_trait_nameable,
+                    Viewer::written_in(db, scope),
+                );
+            }
+        };
+    let lowering_cx = LoweringContext::new().recording_resolutions();
     let res = resolve_path_with_observer_and_minter(
         db,
         path,
@@ -488,8 +494,11 @@ fn resolve_recv_path<'db>(
         PredicateListId::empty_list(db),
         false,
         &mut observe_segment,
-        &LoweringContext::new(),
+        &lowering_cx,
     );
+    let (_, projections, consts) = lowering_cx.into_recorded();
+    requirements.projections.extend(projections);
+    requirements.consts.extend(consts);
     let invisible = invisible.and_then(|(segment, defined_at)| {
         let ident = segment.ident(db).to_opt()?;
         let span = path_span
@@ -830,7 +839,7 @@ pub(crate) fn eval_msg_variant_selector<'db>(
         body,
         expected: expected_ty,
     };
-    match eval_body_owner_const(db, owner, GenericSubst::none(db)) {
+    match eval_body_owner_const(db, owner, GenericSubst::none(db)).outcome {
         EvalOutcome::Ready(value) => {
             if let SemConstValue::Scalar {
                 value: SemConstScalar::Int { value },
@@ -894,7 +903,8 @@ pub(crate) fn contract_field_slot<'db>(
         body,
         expected: u256,
     };
-    if let EvalOutcome::Ready(value) = eval_body_owner_const(db, owner, GenericSubst::none(db))
+    if let EvalOutcome::Ready(value) =
+        eval_body_owner_const(db, owner, GenericSubst::none(db)).outcome
         && let SemConstValue::Scalar {
             value: SemConstScalar::Int { value },
             ..
@@ -913,6 +923,16 @@ pub(crate) fn contract_field_slot<'db>(
     }
 }
 
+/// The `#[slot(e)]` arguments of `contract`'s fields.
+pub(crate) fn contract_slot_bodies<'db>(
+    db: &'db dyn HirAnalysisDb,
+    contract: Contract<'db>,
+) -> impl Iterator<Item = Body<'db>> + 'db {
+    FieldParent::Contract(contract)
+        .fields(db)
+        .filter_map(|field| field.slot(db))
+}
+
 /// Reports the `#[slot(e)]` arguments of `contract`'s fields that are not
 /// constant `u256`s.
 #[salsa::tracked]
@@ -920,9 +940,7 @@ pub fn check_contract_field_slots<'db>(
     db: &'db dyn HirAnalysisDb,
     contract: Contract<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
-    FieldParent::Contract(contract)
-        .fields(db)
-        .filter_map(|field| field.slot(db))
+    contract_slot_bodies(db, contract)
         .flat_map(|body| contract_field_slot(db, body).err().unwrap_or_default())
         .collect()
 }

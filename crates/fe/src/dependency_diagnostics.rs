@@ -5,14 +5,91 @@ use std::{
 
 use common::{
     InputDb,
-    diagnostics::{CompleteDiagnostic, Severity},
+    diagnostics::{CompleteDiagnostic, DiagnosticPass, GlobalErrorCode, Severity},
     stdlib::is_embedded_builtin,
 };
-use driver::{DriverDataBase, db::DiagnosticsCollection};
+use driver::{
+    DriverDataBase,
+    db::DiagnosticsCollection,
+    generation::{GenerationError, prepare_ingots_by_package},
+};
+use hir::analysis::{
+    initialize_analysis_pass_with_checked_operations, ty::ty_check::AuthoredOperation,
+};
 use hir::{Ingot, analysis::semantic::collect_blocked_semantic_bodies, hir_def::TopLevelMod};
+use rustc_hash::FxHashSet;
 use url::Url;
 
 use crate::workspace_ingot::ingot_has_source_files;
+
+/// Visit each failed package and check its dependencies through the ordinary
+/// diagnostic passes. Preparation has already recovered errors for failed
+/// packages, so the dependency walk visits only the remaining packages.
+pub(crate) fn visit_failed_package_preparations(
+    db: &DriverDataBase,
+    prepared: &[(Url, Result<bool, GenerationError>)],
+    seen: &mut HashSet<Url>,
+    mut report: impl FnMut(DependencyIssues<'_>),
+) -> (HashSet<Url>, FxHashSet<AuthoredOperation>) {
+    let checked_operations = prepared
+        .iter()
+        .filter_map(|(_, result)| result.as_ref().err())
+        .flat_map(GenerationError::individual_errors)
+        .filter_map(GenerationError::authored_operation)
+        .cloned()
+        .collect();
+    let failed: HashSet<_> = prepared
+        .iter()
+        .filter(|(_, result)| result.is_err())
+        .map(|(root, _)| root.clone())
+        .collect();
+    seen.extend(failed.iter().cloned());
+    for (root, result) in prepared {
+        if result.is_err() {
+            let dependencies = DependencyIssues::collect_with_checked_operations(
+                db,
+                root,
+                seen,
+                &checked_operations,
+            );
+            report(dependencies);
+        }
+    }
+    (failed, checked_operations)
+}
+
+pub(crate) fn format_package_preparation_errors(
+    db: &DriverDataBase,
+    prepared: &[(Url, Result<bool, GenerationError>)],
+) -> String {
+    let failures = prepared
+        .iter()
+        .filter_map(|(_, result)| result.as_ref().err());
+    GenerationError::format_errors(db, GenerationError::merged_errors(failures))
+}
+
+pub(crate) fn prepare_package_generation(
+    db: &mut DriverDataBase,
+    roots: &[Url],
+) -> Result<(), String> {
+    let prepared = prepare_ingots_by_package(db, roots);
+    let mut message = format_package_preparation_errors(db, &prepared);
+    if !message.is_empty() {
+        message.push('\n');
+    }
+    let (failed, _) =
+        visit_failed_package_preparations(db, &prepared, &mut HashSet::new(), |dependencies| {
+            if !dependencies.is_empty() {
+                message.push_str(&dependencies.format(db));
+            }
+        });
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        message.truncate(message.trim_end().len());
+        Err(message)
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct DependencyIssues<'db> {
@@ -40,13 +117,16 @@ enum DependencyIssue<'db> {
 }
 
 impl DependencyIssue<'_> {
-    fn format(&self, db: &DriverDataBase, out: &mut String) {
-        let url = match self {
+    fn url(&self) -> &Url {
+        match self {
             Self::MissingSourceFiles(url)
             | Self::Diagnostics { url, .. }
             | Self::Reached { url, .. } => url,
-        };
-        append_dependency_header(db, url, out);
+        }
+    }
+
+    fn format(&self, db: &DriverDataBase, out: &mut String) {
+        append_dependency_header(db, self.url(), out);
         match self {
             DependencyIssue::MissingSourceFiles(url) => {
                 let _ = writeln!(out, "Error: Could not find source files for ingot {url}");
@@ -63,6 +143,10 @@ impl DependencyIssue<'_> {
 }
 
 impl<'db> DependencyIssues<'db> {
+    pub(crate) fn reported_ingots(&self) -> impl Iterator<Item = &Url> {
+        self.issues.iter().map(DependencyIssue::url)
+    }
+
     pub(crate) fn collect_all(db: &'db DriverDataBase, ingot_url: &Url) -> Self {
         let mut seen = HashSet::new();
         Self::collect(db, ingot_url, &mut seen)
@@ -72,6 +156,15 @@ impl<'db> DependencyIssues<'db> {
         db: &'db DriverDataBase,
         ingot_url: &Url,
         seen: &mut HashSet<Url>,
+    ) -> Self {
+        Self::collect_with_checked_operations(db, ingot_url, seen, &FxHashSet::default())
+    }
+
+    pub(crate) fn collect_with_checked_operations(
+        db: &'db DriverDataBase,
+        ingot_url: &Url,
+        seen: &mut HashSet<Url>,
+        checked_operations: &FxHashSet<AuthoredOperation>,
     ) -> Self {
         let Some(root) = db.workspace().containing_ingot(db, ingot_url.clone()) else {
             return Self { issues: Vec::new() };
@@ -107,7 +200,10 @@ impl<'db> DependencyIssues<'db> {
             // MIR analysis of the compilation's roots: analyzing every body of every dependency, tests
             // included, takes several times the memory and time of the rest of a build. A
             // body nothing reaches is analyzed when its own ingot is checked or built.
-            let hir = db.run_on_ingot(ingot);
+            let hir = db.run_on_ingot_with_pass_manager(
+                ingot,
+                initialize_analysis_pass_with_checked_operations(checked_operations.clone()),
+            );
             // A warning in a dependency does not stop its dependents:
             // only an error does, as for the package itself.
             if hir.has_errors(db) {
@@ -222,13 +318,38 @@ impl<'db> CompilationDiagnostics<'db> {
         db: &'db DriverDataBase,
         ingot: Ingot<'db>,
         seen: &mut HashSet<Url>,
+        checked_operations: &FxHashSet<AuthoredOperation>,
     ) -> Self {
         let ingot_url = ingot.base(db);
+        let hir = db.run_on_ingot_with_pass_manager(
+            ingot,
+            initialize_analysis_pass_with_checked_operations(checked_operations.clone()),
+        );
+        if !checked_operations.is_empty()
+            && ingot.files(db).iter().any(|(_, file)| {
+                checked_operations
+                    .iter()
+                    .any(|operation| operation.file() == file)
+            })
+        {
+            return Self {
+                hir,
+                dependencies: DependencyIssues::default(),
+                mir: Vec::new(),
+            };
+        }
         Self::finish(
             db,
             ingot,
-            db.run_on_ingot(ingot),
-            || DependencyIssues::collect(db, ingot_url, seen),
+            hir,
+            || {
+                DependencyIssues::collect_with_checked_operations(
+                    db,
+                    ingot_url,
+                    seen,
+                    checked_operations,
+                )
+            },
             || db.mir_diagnostics_for_ingot(ingot),
             || ingot_modules(db, ingot),
         )
@@ -284,15 +405,22 @@ impl<'db> CompilationDiagnostics<'db> {
 
 /// Splits the analysis diagnostics of a compilation of `root`'s code: an
 /// error in a dependency body the compilation reaches is the dependency's,
-/// and the rest are the root's own.
+/// and the rest are the root's own. Unsafe trust diagnostics (`16-0015`) are
+/// always `root`'s own policy errors even when the call site is inside a
+/// generated body written by a dependency provider.
 fn split_reached<'db>(
     db: &'db DriverDataBase,
     root: Ingot<'db>,
     mir: Vec<CompleteDiagnostic>,
 ) -> (Vec<CompleteDiagnostic>, DependencyIssues<'db>) {
+    let trust_code = GlobalErrorCode::new(DiagnosticPass::SemanticAccess, 15);
     let mut own = Vec::new();
     let mut reached = BTreeMap::<Url, Vec<CompleteDiagnostic>>::new();
     for diag in mir {
+        if diag.error_code == trust_code {
+            own.push(diag);
+            continue;
+        }
         match diag
             .primary_span()
             .map(|span| db.top_mod(span.file).ingot(db))

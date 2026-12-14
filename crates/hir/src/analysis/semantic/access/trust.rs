@@ -1,14 +1,30 @@
 //! Use-based trust for the unsafe code of dependencies.
 //!
 //! An ingot's unsafe code is trusted when the ingot is the user's own code
-//! (a trust root), `core` or `std`, or a dependency that a trusted ingot
-//! declares with `allow_unsafe = true`. Only use counts: the semantic access
+//! (a trust root), the embedded `core` or `std`, or a dependency that a
+//! trusted ingot declares with `allow_unsafe = true`. A package is not `core`
+//! or `std` because its manifest says so. Only use counts: the semantic access
 //! walk starts from the bodies of a trust root's modules, follows calls into
 //! every ingot, including indexing's generated `locate` calls and the bodies
 //! of the contracts a body creates, and reports an untrusted ingot's unsafe
 //! code, an `unsafe` block, an `unsafe fn` or a method of an `unsafe impl`,
-//! at the call in the user's code that first reaches it. An untrusted ingot's safe API stays
-//! usable without trust.
+//! at the call in the user's code that first reaches it. An `unsafe impl` of
+//! an untrusted ingot is also unsafe code where code that runs relies on it,
+//! whether or not a method of it is called (see `relied_unsafe_impls`). An
+//! untrusted ingot's safe API stays usable without trust.
+//!
+//! Unsafe code is accepted only if every ingot that contributed to it is
+//! trusted. Code belongs to the ingot that wrote its syntax. Generated code is
+//! written by the package of the quotation that holds its text, although
+//! preparation publishes it into the package that asked for it, so the package
+//! that asked is not a contributor. A fragment that a quotation splices keeps
+//! its writer, and each quotation around it placed the fragment into the code
+//! that runs, so the writer and every placer must be trusted for an `unsafe`
+//! block in it. The same holds for each operation that needs an unsafe
+//! context, such as a dereference: the packages of the operation's own text
+//! must be trusted, whoever wrote the block that allows it. An `unsafe impl`
+//! asserts all of its members, whoever wrote them, so the ingot that wrote the
+//! `unsafe impl` is the one that must be trusted for them.
 //!
 //! This is build policy, not typing: whether a caller builds depends on what
 //! the dependency's bodies contain, but nothing it means does.
@@ -21,115 +37,887 @@ use common::{
     ingot::{Ingot, IngotKind},
     stdlib::is_embedded_builtin,
 };
+use rustc_hash::FxHashSet;
+use salsa::SalsaValue;
 use url::Url;
+
+use super::EntryKind;
 
 use crate::{
     analysis::{
         HirAnalysisDb,
         diagnostics::{DiagnosticVoucher, SpannedHirAnalysisDb},
-        semantic::{SemOrigin, diagnostics::SemanticDiagnosticSpan},
-        ty::ty_check::BodyOwner,
+        semantic::{
+            EvalOutcome, SConst, SExpr, SStmtKind, SemOrigin, SemanticInstance,
+            SemanticInstanceKey,
+            ctfe::{
+                EvidenceBuilder, PackageEvidence, Reliance, eval_const_ref,
+                graph_unsafe_impl_ingots, graph_unsafe_ingots,
+            },
+            diagnostics::SemanticDiagnosticSpan,
+            instantiated_effect_env,
+        },
+        ty::{
+            adt_def::{AdtDef, AdtRef, instantiate_adt_field_shape},
+            binder::Binder,
+            const_ty::{ConstTyData, ConstTyId},
+            evidence::{Evidence, EvidenceId, instance_evidence, prove},
+            subst::substitute_complete,
+            trait_def::{ImplementorOrigin, TraitInstId},
+            trait_resolution::{TraitSolveCx, constraint::collect_constraints},
+            ty_check::{
+                BodyOwner, TypedBody, body_requirement_evidence, declared_requirement_evidence,
+                infer_body, written_type_consts, written_type_trust_goals,
+            },
+            ty_def::{TyData, TyFlags, TyId},
+            ty_lower::CompleteSubst,
+            unsafe_check::UnsafeOpSite,
+            visitor::{TyVisitable, TyVisitor, collect_flags, walk_ty},
+        },
     },
-    hir_def::{BlockKind, Expr, ItemKind, Partial, TopLevelMod},
+    hir_def::{BlockKind, Expr, GenericParamOwner, ImplTrait, ItemKind, Partial, TopLevelMod},
+    span::LazySpan,
 };
 
 /// The ingots whose unsafe code may run, for a walk from a trust root.
-pub(super) struct UnsafeTrust {
+pub(super) struct UnsafeTrust<'db> {
     trusted: HashSet<Url>,
+    root: Ingot<'db>,
 }
 
-impl UnsafeTrust {
+impl<'db> UnsafeTrust<'db> {
     /// The trust for a walk from `top_mod`, if its ingot is a trust root. A
     /// walk from an embedded library reaches only `core` and `std`, which need
     /// no trust, so it does not read the dependency graph.
-    pub(super) fn for_root(db: &dyn HirAnalysisDb, top_mod: TopLevelMod<'_>) -> Option<Self> {
-        let base = top_mod.ingot(db).base(db);
-        if is_embedded_builtin(base) {
+    pub(super) fn for_root(db: &'db dyn HirAnalysisDb, top_mod: TopLevelMod<'db>) -> Option<Self> {
+        let root = top_mod.ingot(db);
+        if is_embedded_builtin(root.base(db)) {
             return None;
         }
         let graph = db.dependency_graph();
-        graph.is_trust_root(db, base).then(|| Self {
-            trusted: graph.trusted_ingots(db),
-        })
+        graph
+            .is_trust_root(db, root.base(db))
+            .then(|| Self::for_explicit_root(db, root))
+    }
+
+    /// The trust for a walk from `root`, whether or not `root` is a trust
+    /// root of the build.
+    pub(super) fn for_explicit_root(db: &'db dyn HirAnalysisDb, root: Ingot<'db>) -> Self {
+        Self {
+            trusted: db.dependency_graph().trusted_ingots_for(db, root.base(db)),
+            root,
+        }
+    }
+
+    /// The unsafe code that `evidence` names, which this trust does not
+    /// allow, for the code at `requesting`. One entry for each package and
+    /// requesting place: `seen` holds those already reported, here and by the
+    /// runtime walk, so a place reports a package once.
+    pub(super) fn judge_evidence(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        evidence: PackageEvidence<'db>,
+        requesting: SemanticDiagnosticSpan<'db>,
+        seen: &mut FxHashSet<(Ingot<'db>, SemanticDiagnosticSpan<'db>)>,
+    ) -> Vec<UntrustedUnsafeUse<'db>> {
+        evidence
+            .entries(db)
+            .iter()
+            .filter(|reliance| !self.allows(db, reliance.author))
+            .filter(|reliance| seen.insert((reliance.author, requesting.clone())))
+            .map(|reliance| UntrustedUnsafeUse {
+                root: self.root,
+                call: requesting.clone(),
+                entry: None,
+                user: reliance.user,
+                site: reliance.site,
+                author: reliance.author,
+            })
+            .collect()
     }
 
     fn allows(&self, db: &dyn HirAnalysisDb, ingot: Ingot<'_>) -> bool {
-        let url = ingot.base(db);
-        matches!(
-            ingot.kind(db),
-            IngotKind::Core | IngotKind::Std | IngotKind::StandAlone
-        ) || self.trusted.contains(url)
-            || !db.dependency_graph().contains_url(db, url)
+        ingot_allowed_with_trusted(db, ingot, &self.trusted)
     }
 
-    /// The unsafe code `owner` runs, when its ingot is not trusted.
-    pub(super) fn untrusted_site<'db>(
+    /// Whether every ingot that contributed to `owner` is trusted: the one
+    /// that wrote its body, and the ones that wrote or placed its unsafe code
+    /// (see `owner_site`). A body with an untrusted contributor is not the
+    /// trusted code's own: a call into it is judged, at the call.
+    pub(super) fn trusts_authors_of(
         &self,
         db: &'db dyn HirAnalysisDb,
         owner: BodyOwner<'db>,
-    ) -> Option<SemOrigin<'db>> {
-        if self.allows(db, owner.scope().ingot(db)) {
-            return None;
-        }
-        unsafe_site(db, owner)
+    ) -> bool {
+        self.allows(db, author_ingot(db, owner)) && self.owner_site(db, owner).is_none()
+    }
+
+    /// The first obligation of `owner`'s own body whose contributor chain has
+    /// an untrusted ingot.
+    fn owner_site(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        owner: BodyOwner<'db>,
+    ) -> Option<(TrustSite<'db>, Ingot<'db>)> {
+        owner_site_with_trusted(db, owner, &self.trusted)
+    }
+
+    /// The `unsafe impl`s of untrusted ingots that `instance` relies on: the
+    /// root-independent `instance_impl_reliance`, less what the root trusts.
+    fn relied_unsafe_impls(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        instance: SemanticInstance<'db>,
+    ) -> Vec<ImplTrait<'db>> {
+        instance_impl_reliance(db, instance)
+            .entries(db)
+            .iter()
+            .filter(|reliance| !self.allows(db, reliance.author))
+            .filter_map(|reliance| match reliance.site {
+                TrustSite::UnsafeImpl(implementation) => Some(implementation),
+                TrustSite::Origin(_) => None,
+            })
+            .collect()
+    }
+
+    /// The unsafe code `instance` runs, or relies on, when an untrusted ingot
+    /// contributed to it, each with that ingot: its owner's obligations, then
+    /// each `unsafe impl` it relies on.
+    pub(super) fn untrusted_sites(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        instance: SemanticInstance<'db>,
+    ) -> Vec<(TrustSite<'db>, Ingot<'db>)> {
+        let owner = instance.key(db).owner(db);
+        let own = self.owner_site(db, owner);
+        own.into_iter()
+            .chain(
+                self.relied_unsafe_impls(db, instance)
+                    .into_iter()
+                    .map(|implementation| {
+                        (
+                            TrustSite::UnsafeImpl(implementation),
+                            implementation.top_mod(db).ingot(db),
+                        )
+                    }),
+            )
+            .collect()
     }
 }
 
-/// Where `owner`'s body runs unsafe code: all of it, for an `unsafe fn` or
-/// a method of an `unsafe impl`, whose body is what the impl asserts correct,
-/// or its first `unsafe` block.
-fn unsafe_site<'db>(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> Option<SemOrigin<'db>> {
-    let body = owner.body(db)?;
-    if let BodyOwner::Func(func, _) = owner
-        && (func.is_unsafe(db)
-            || matches!(
-                func.scope().parent_item(db),
-                Some(ItemKind::ImplTrait(impl_trait)) if impl_trait.is_unsafe(db)
-            ))
-    {
-        return Some(SemOrigin::Body(owner));
+/// The unsafe code that the compile-time evaluations `instance` makes use,
+/// each with the place that asks for the value, whoever the checked root is:
+/// - the constants its body names (`SConst::Ref`), which the machine runs
+///   when the value is needed;
+/// - the evaluations of its typing (array lengths, constants in patterns and
+///   in const predicates), recorded on its typed body.
+///
+/// Only an evaluation that finished with a value counts: a failure is already
+/// an error, and a blocked value is judged where it is forced later. An
+/// unexecuted branch of a constant's body contributes nothing.
+#[salsa::tracked(returns(ref))]
+pub(crate) fn instance_ctfe_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> Vec<(SemOrigin<'db>, PackageEvidence<'db>, Option<Ingot<'db>>)> {
+    if graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
+        return Vec::new();
     }
-    body.exprs(db).iter().find_map(|(expr, data)| {
-        matches!(data, Partial::Present(Expr::Block(_, BlockKind::Unsafe)))
-            .then_some(SemOrigin::Expr(expr))
-    })
+    let mut found = Vec::new();
+    // Admission folds constants, so they are found before it.
+    for stmt in instance
+        .body(db)
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+    {
+        if let SStmtKind::Assign {
+            expr: SExpr::Const(SConst::Ref(constant)),
+            ..
+        } = &stmt.kind
+        {
+            let evaluated = eval_const_ref(db, *constant);
+            if matches!(evaluated.outcome, EvalOutcome::Ready(_)) && !evaluated.evidence.is_empty()
+            {
+                // The package that declares the constant, whose own check
+                // judges what its declaration evaluates.
+                let declared_in = constant.instance(db).owner(db).scope().ingot(db);
+                found.push((stmt.origin, evaluated.evidence, Some(declared_in)));
+            }
+        }
+    }
+    found.extend(lowering_entries(db, instance));
+    found
+}
+
+/// The evaluations made while typing `instance`'s body and lowering the types
+/// it uses, each with the place that asked for the value: what its typing
+/// evaluated, and the constants written in the types it uses, which
+/// evaluation runs where the types are used.
+fn lowering_entries<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> Vec<(SemOrigin<'db>, PackageEvidence<'db>, Option<Ingot<'db>>)> {
+    let mut found = Vec::new();
+    let key = instance.key(db);
+    let typed_body = key.typed_body(db);
+    found.extend(
+        typed_body
+            .ctfe_evidence()
+            .iter()
+            .map(|&(origin, evidence)| (origin, evidence, None)),
+    );
+    let origin = SemOrigin::Body(key.owner(db));
+    // The evaluations that discharging the requirements of the body and of
+    // the types it uses made.
+    found.extend(
+        body_requirement_evidence(db, key.owner(db))
+            .iter()
+            .map(|&(origin, evidence)| (origin, evidence, None)),
+    );
+    for item in written_sources(db, key.owner(db)).1 {
+        let mut used = EvidenceBuilder::default();
+        for &(_, evidence) in declared_requirement_evidence(db, item) {
+            used.union(db, evidence);
+        }
+        let evidence = used.finish(db);
+        if !evidence.is_empty() {
+            // The types written in a declaration, or inside a body, are judged
+            // where they are written. The walk leaves these entries out for the
+            // checked package, which judges them from its own items.
+            let declared_in = Some(item.top_mod(db).ingot(db));
+            found.push((origin, evidence, declared_in));
+        }
+    }
+    for written in written_consts_of(db, key, typed_body) {
+        let TyData::ConstTy(const_ty) = written.data(db) else {
+            continue;
+        };
+        let evaluated = const_ty.evaluate_with_evidence(db, Some(const_ty.ty(db)));
+        if is_evaluated(db, evaluated.value) && !evaluated.evidence.is_empty() {
+            found.push((origin, evaluated.evidence, None));
+        }
+    }
+    found
+}
+
+/// The unsafe code used by the evaluations made while typing `instance`'s
+/// body and lowering the types it uses (`lowering_entries`). Running the
+/// instance runs these evaluations' results, so entering it during evaluation
+/// adds their evidence. Evaluating such a value can reach the instance again;
+/// the cycle starts from nothing.
+#[salsa::tracked(returns(copy), cycle_initial = instance_lowering_evidence_cycle_initial)]
+pub(crate) fn instance_lowering_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> PackageEvidence<'db> {
+    if graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
+        return PackageEvidence::default();
+    }
+    let mut used = EvidenceBuilder::default();
+    for (_, evidence, _) in lowering_entries(db, instance) {
+        used.union(db, evidence);
+    }
+    used.finish(db)
+}
+
+fn instance_lowering_evidence_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _instance: SemanticInstance<'db>,
+) -> PackageEvidence<'db> {
+    PackageEvidence::default()
+}
+
+/// Whether evaluating a constant finished with a value, rather than leaving
+/// it waiting on a parameter or failing.
+pub(super) fn is_evaluated<'db>(db: &'db dyn HirAnalysisDb, const_ty: ConstTyId<'db>) -> bool {
+    matches!(
+        const_ty.data(db),
+        ConstTyData::Value(..) | ConstTyData::Description(..)
+    )
+}
+
+pub(crate) fn evaluated_written_const_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_ty: ConstTyId<'db>,
+) -> PackageEvidence<'db> {
+    let evaluated = const_ty.evaluate_with_evidence(db, Some(const_ty.ty(db)));
+    if is_evaluated(db, evaluated.value) {
+        evaluated.evidence
+    } else {
+        PackageEvidence::default()
+    }
+}
+
+/// The `unsafe impl`s that `instance` relies on, one for each package that
+/// wrote any, in the order the walk meets them, whoever the checked root is.
+/// An instance relies on an implementation that proves one of the
+/// assumptions its body runs with:
+/// - a bound of the function, of its implementation or of its trait, or
+///   `Self: Trait` for a member of a trait (`instance_evidence`);
+/// - a bound that an effect puts on its provider, including the effects a
+///   row stands for (`forwarded_witnesses` of the instantiated effect
+///   environment);
+/// - a bound declared on a concrete struct or enum type used by the body;
+/// - and, for each implementation these select, the proofs of its
+///   conditions, of its trait's supertraits, and of the bounds its trait
+///   puts on its associated types, as instantiated by the implementation.
+///
+/// The proofs form a graph that shares its parts, so each is read once. An
+/// assumption of a generic caller proves nothing here: it is judged at the
+/// call that supplies the implementation. The embedded libraries are trusted
+/// for every root and are not recorded; which of the packages named is
+/// trusted is the root's policy (`UnsafeTrust::judge_evidence`).
+#[salsa::tracked(returns(copy))]
+pub(crate) fn instance_impl_reliance<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> PackageEvidence<'db> {
+    let impl_ingots = graph_unsafe_impl_ingots(db, db.dependency_graph());
+    if impl_ingots.is_empty() {
+        return PackageEvidence::default();
+    }
+    let key = instance.key(db);
+    let solve_cx = TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db));
+    let typed_body = key.typed_body(db);
+    let goals = typed_body.signature();
+    let mut pending: Vec<EvidenceId<'db>> =
+        instance_evidence(db, goals, key.evidence(db), solve_cx)
+            .entries(db)
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+    if let Some(env) = instantiated_effect_env(db, instance) {
+        pending.extend(
+            env.forwarded_witnesses(db)
+                .iter()
+                .filter_map(|&witness| prove(db, solve_cx, witness)),
+        );
+    }
+    pending.extend(concrete_adt_bound_proofs(db, solve_cx, typed_body));
+    pending.extend(path_and_written_trust_proofs(db, solve_cx, key, typed_body));
+    // Depth first, in the order the proofs are listed.
+    pending.reverse();
+    let mut visited = FxHashSet::default();
+    let mut relied = EvidenceBuilder::default();
+    while let Some(proof) = pending.pop() {
+        if !visited.insert(proof) {
+            continue;
+        }
+        let Evidence::Impl {
+            selected,
+            instantiated,
+            conds,
+        } = proof.data(db)
+        else {
+            continue;
+        };
+        if let ImplementorOrigin::Hir(implementation) = selected.origin(db)
+            && implementation.is_unsafe(db)
+        {
+            let author = implementation.top_mod(db).ingot(db);
+            if impl_ingots.contains(&author) {
+                relied.push(Reliance {
+                    author,
+                    user: key.owner(db),
+                    site: TrustSite::UnsafeImpl(implementation),
+                });
+            }
+        }
+        let trait_inst = instantiated.trait_(db);
+        let mut selected_proofs = conds.clone();
+        selected_proofs.extend(supertrait_bound_proofs(db, solve_cx, trait_inst));
+        selected_proofs.extend(assoc_type_bound_proofs(db, solve_cx, trait_inst));
+        pending.extend(selected_proofs.into_iter().rev());
+    }
+    relied.finish(db)
+}
+
+fn ingot_allowed_with_trusted(
+    db: &dyn HirAnalysisDb,
+    ingot: Ingot<'_>,
+    trusted: &HashSet<Url>,
+) -> bool {
+    // A package is not `core` or `std` because its manifest says so: the
+    // embedded libraries and the checked root's trusted dependencies are
+    // determined by URL scheme and the dependency graph.
+    let url = ingot.base(db);
+    ingot.kind(db) == IngotKind::StandAlone
+        || is_embedded_builtin(url)
+        || trusted.contains(url)
+        || !db.dependency_graph().contains_url(db, url)
+}
+
+/// The ingot that wrote the syntax of `owner`: the one that holds it, except
+/// for generated code, which the package of the quotation wrote.
+fn author_ingot<'db>(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> Ingot<'db> {
+    owner.scope().syntax_top_mod(db).ingot(db)
+}
+
+/// The first obligation of `owner`'s own body whose contributor chain has an
+/// ingot not allowed by `trusted`.
+pub(super) fn owner_site_with_trusted<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+    trusted: &HashSet<Url>,
+) -> Option<(TrustSite<'db>, Ingot<'db>)> {
+    owner_obligations(db, owner)
+        .into_iter()
+        .find_map(|(site, chain)| {
+            let author = chain
+                .iter()
+                .map(|top_mod| top_mod.ingot(db))
+                .find(|ingot| !ingot_allowed_with_trusted(db, *ingot, trusted))?;
+            Some((TrustSite::Origin(site), author))
+        })
+}
+
+/// The places where `owner` relies on an unsafe assertion, each with the
+/// modules of the quotations that wrote and placed the asserting text,
+/// writer first.
+fn owner_obligations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+) -> Vec<(SemOrigin<'db>, Vec<TopLevelMod<'db>>)> {
+    let Some(body) = owner.body(db) else {
+        return Vec::new();
+    };
+    let mut obligations = Vec::new();
+    if let Some(impl_trait) = unsafe_impl_of(db, owner) {
+        obligations.push((SemOrigin::Body(owner), vec![impl_trait.top_mod(db)]));
+    }
+    let is_unsafe_fn = matches!(owner, BodyOwner::Func(func, _) if func.is_unsafe(db));
+    if is_unsafe_fn {
+        obligations.push((SemOrigin::Body(owner), body.quote_chain(db)));
+    }
+    let mut has_unsafe_block = false;
+    for (expr, data) in body.exprs(db).iter() {
+        if matches!(data, Partial::Present(Expr::Block(_, BlockKind::Unsafe))) {
+            has_unsafe_block = true;
+            obligations.push((SemOrigin::Expr(expr), body.expr_quote_chain(db, expr)));
+        }
+    }
+    if is_unsafe_fn || has_unsafe_block {
+        let typed_body = &infer_body(db, owner).1;
+        for site in typed_body.discharged_unsafe_ops() {
+            obligations.push(match *site {
+                UnsafeOpSite::Expr(expr) => {
+                    (SemOrigin::Expr(expr), body.expr_quote_chain(db, expr))
+                }
+                UnsafeOpSite::Pat(pat) => (SemOrigin::Pat(pat), body.pat_quote_chain(db, pat)),
+            });
+        }
+    }
+    obligations
+}
+
+/// The proofs of the supertrait bounds of `trait_inst`'s trait, instantiated
+/// with `trait_inst`'s arguments.
+fn supertrait_bound_proofs<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    trait_inst: TraitInstId<'db>,
+) -> Vec<EvidenceId<'db>> {
+    trait_inst
+        .def(db)
+        .super_traits(db)
+        .into_iter()
+        .filter_map(|super_trait| {
+            let goal = super_trait.instantiate(db, trait_inst.args(db));
+            prove(db, solve_cx, goal)
+        })
+        .collect()
+}
+
+/// The proofs of the bounds that `trait_inst`'s trait puts on its associated
+/// types, as the implementation `trait_inst` stands for defines them:
+/// `Assoc: PodE` for `trait Tr { type Assoc: PodE }` and an implementation
+/// with `type Assoc = Evil`. Whatever uses the implementation relies on them.
+fn assoc_type_bound_proofs<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    trait_inst: TraitInstId<'db>,
+) -> Vec<EvidenceId<'db>> {
+    let hir_trait = trait_inst.def(db);
+    let formal = TraitInstId::new_simple(db, hir_trait, hir_trait.params(db).to_vec());
+    let mut proofs = Vec::new();
+    for assoc in hir_trait.assoc_types(db) {
+        let Some(name) = assoc.name(db) else {
+            continue;
+        };
+        let projection = TyId::assoc_ty(db, formal.trait_ref(db), name);
+        for bound in projection.assoc_type_bounds(db, assoc) {
+            let goal = Binder::bind(hir_trait.into(), bound).instantiate(db, trait_inst.args(db));
+            proofs.extend(prove(db, solve_cx, goal));
+        }
+    }
+    proofs
+}
+
+/// The proofs of trait bounds declared on concrete struct and enum types that
+/// `typed_body` uses (directly or through fields of those types), plus any
+/// type-alias bounds and written associated-type projections written in those
+/// concrete struct and enum declarations.
+fn concrete_adt_bound_proofs<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    typed_body: &TypedBody<'db>,
+) -> Vec<EvidenceId<'db>> {
+    let mut seen = FxHashSet::default();
+    let mut adts = Vec::new();
+    collect_concrete_adts(db, typed_body, &mut seen, &mut adts);
+    let mut proofs = Vec::new();
+    for (adt, ty) in adts {
+        let args = ty.generic_args(db);
+        let owner = adt.as_generic_param_owner(db);
+        if !args.is_empty() {
+            let bounds = collect_constraints(db, owner).instantiate(db, args);
+            for &goal in bounds.list(db) {
+                proofs.extend(prove(db, solve_cx, goal));
+            }
+        }
+        let item = match adt.adt_ref(db) {
+            AdtRef::Struct(s) => ItemKind::Struct(s),
+            AdtRef::Enum(e) => ItemKind::Enum(e),
+        };
+        prove_written_goals(db, solve_cx, item, Some(owner), args, &mut proofs);
+    }
+    proofs
+}
+
+/// The proofs of type-alias bounds and written associated-type projections
+/// appearing in `typed_body`'s resolved paths and in the written types of
+/// `key`'s body and declaring item.
+fn path_and_written_trust_proofs<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    key: SemanticInstanceKey<'db>,
+    typed_body: &TypedBody<'db>,
+) -> Vec<EvidenceId<'db>> {
+    let mut proofs = Vec::new();
+    for &goal in typed_body.path_trust_goals() {
+        if !collect_flags(db, goal).contains(TyFlags::HAS_INVALID) {
+            proofs.extend(prove(db, solve_cx, goal));
+        }
+    }
+    let args = key.subst(db).generic_args(db);
+    let (param_owner, items) = written_sources(db, key.owner(db));
+    for item in items {
+        prove_written_goals(db, solve_cx, item, param_owner, args, &mut proofs);
+    }
+    proofs
+}
+
+/// The items whose written types `owner`'s code uses, with the generic
+/// parameters that the instance's arguments supply: its body, then the item
+/// that declares it.
+fn written_sources<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+) -> (Option<GenericParamOwner<'db>>, Vec<ItemKind<'db>>) {
+    let param_owner = match owner {
+        BodyOwner::Func(func, _) => Some(GenericParamOwner::Func(func)),
+        BodyOwner::AnonConstBody { body, .. } => body
+            .scope()
+            .parent_item(db)
+            .and_then(GenericParamOwner::from_item_opt),
+        BodyOwner::Closure { def, .. } => def
+            .body
+            .scope()
+            .parent_item(db)
+            .and_then(GenericParamOwner::from_item_opt),
+        BodyOwner::Const(_)
+        | BodyOwner::ContractInit { .. }
+        | BodyOwner::ContractRecvArm { .. } => None,
+    };
+    let mut items = Vec::new();
+    if let Some(body) = owner.body(db) {
+        items.push(ItemKind::Body(body));
+    }
+    match owner {
+        BodyOwner::Func(func, _) => items.push(ItemKind::Func(func)),
+        BodyOwner::Const(c) => items.push(ItemKind::Const(c)),
+        BodyOwner::ContractInit { contract } | BodyOwner::ContractRecvArm { contract, .. } => {
+            items.push(ItemKind::Contract(contract))
+        }
+        BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
+    }
+    (param_owner, items)
+}
+
+/// The constants written in the types that `instance`'s code uses, as
+/// instantiated for it: in its body's paths, its body and declaration, and
+/// the concrete structs and enums it uses.
+fn written_consts_of<'db>(
+    db: &'db dyn HirAnalysisDb,
+    key: SemanticInstanceKey<'db>,
+    typed_body: &TypedBody<'db>,
+) -> Vec<TyId<'db>> {
+    let mut found = typed_body.path_consts().to_vec();
+    let args = key.subst(db).generic_args(db);
+    let (param_owner, items) = written_sources(db, key.owner(db));
+    for item in items {
+        found.extend(instantiate_written(
+            db,
+            written_type_consts(db, item),
+            param_owner,
+            args,
+        ));
+    }
+    let mut seen = FxHashSet::default();
+    let mut adts = Vec::new();
+    collect_concrete_adts(db, typed_body, &mut seen, &mut adts);
+    for (adt, ty) in adts {
+        let item = match adt.adt_ref(db) {
+            AdtRef::Struct(s) => ItemKind::Struct(s),
+            AdtRef::Enum(e) => ItemKind::Enum(e),
+        };
+        found.extend(instantiate_written(
+            db,
+            written_type_consts(db, item),
+            Some(adt.as_generic_param_owner(db)),
+            ty.generic_args(db),
+        ));
+    }
+    found
+}
+
+/// `written` with the generic parameters of `param_owner` replaced by `args`.
+fn instantiate_written<'db>(
+    db: &'db dyn HirAnalysisDb,
+    written: Vec<TyId<'db>>,
+    param_owner: Option<GenericParamOwner<'db>>,
+    args: &[TyId<'db>],
+) -> Vec<TyId<'db>> {
+    let subst = param_owner
+        .filter(|_| !args.is_empty())
+        .and_then(|owner| CompleteSubst::for_owner(db, owner, args.to_vec()).ok());
+    written
+        .into_iter()
+        .filter_map(|ty| match &subst {
+            Some(subst) => substitute_complete(db, ty, subst).ok(),
+            None => Some(ty),
+        })
+        .collect()
+}
+
+fn prove_written_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    item: ItemKind<'db>,
+    param_owner: Option<GenericParamOwner<'db>>,
+    args: &[TyId<'db>],
+    proofs: &mut Vec<EvidenceId<'db>>,
+) {
+    let goals = written_type_trust_goals(db, item);
+    if goals.is_empty() {
+        return;
+    }
+    let subst = param_owner
+        .filter(|_| !args.is_empty())
+        .and_then(|owner| CompleteSubst::for_owner(db, owner, args.to_vec()).ok());
+    for goal in goals {
+        let goal = match &subst {
+            Some(subst) => match substitute_complete(db, goal, subst) {
+                Ok(instantiated) => instantiated,
+                Err(_) => continue,
+            },
+            None => goal,
+        };
+        if !collect_flags(db, goal).contains(TyFlags::HAS_INVALID) {
+            proofs.extend(prove(db, solve_cx, goal));
+        }
+    }
+}
+
+/// Collects every concrete struct or enum type referenced in `typed_body` and
+/// recursively in their instantiated fields.
+pub(super) fn collect_concrete_adts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    typed_body: &TypedBody<'db>,
+    seen: &mut FxHashSet<TyId<'db>>,
+    found: &mut Vec<(AdtDef<'db>, TyId<'db>)>,
+) {
+    struct Collector<'a, 'db> {
+        db: &'db dyn HirAnalysisDb,
+        seen: &'a mut FxHashSet<TyId<'db>>,
+        work: Vec<(AdtDef<'db>, TyId<'db>)>,
+    }
+    impl<'db> TyVisitor<'db> for Collector<'_, 'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            // `walk_ty` visits curried partial `TyApp` nodes of multi-parameter
+            // ADTs (e.g. `Result<E>` inside `Result<E, T>`); only record fully
+            // applied concrete ADTs whose arguments match `adt.params`.
+            if !ty.has_param(self.db)
+                && !ty.has_invalid(self.db)
+                && let Some(adt) = ty.adt_def(self.db)
+                && ty.generic_args(self.db).len() == adt.params(self.db).len()
+                && self.seen.insert(ty)
+            {
+                self.work.push((adt, ty));
+            }
+            walk_ty(self, ty);
+        }
+    }
+    let mut collector = Collector {
+        db,
+        seen,
+        work: Vec::new(),
+    };
+    typed_body.visit_body_types(&mut collector);
+    while let Some((adt, ty)) = collector.work.pop() {
+        found.push((adt, ty));
+        let args = ty.generic_args(db);
+        for (variant_idx, variant) in adt.fields(db).iter().enumerate() {
+            for field_idx in 0..variant.num_types() {
+                let field_ty = instantiate_adt_field_shape(db, adt, variant_idx, field_idx, args);
+                field_ty.visit_with(&mut collector);
+            }
+        }
+    }
+}
+
+/// The `unsafe impl` that `owner` is a member of, if it is one: a method of it
+/// or the value of one of its associated constants.
+fn unsafe_impl_of<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+) -> Option<ImplTrait<'db>> {
+    let impl_trait = match owner {
+        BodyOwner::Func(func, _) => match func.scope().parent_item(db) {
+            Some(ItemKind::ImplTrait(impl_trait)) => impl_trait,
+            _ => return None,
+        },
+        BodyOwner::AnonConstBody { body, .. } => match body.scope().parent_item(db) {
+            Some(ItemKind::ImplTrait(impl_trait))
+                if impl_trait
+                    .hir_consts(db)
+                    .iter()
+                    .any(|assoc| assoc.value == Partial::Present(body)) =>
+            {
+                impl_trait
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    impl_trait.is_unsafe(db).then_some(impl_trait)
+}
+
+/// Whether `owner` is a method of an `unsafe impl`, or the value of one of
+/// its associated constants.
+fn is_unsafe_impl_member<'db>(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> bool {
+    unsafe_impl_of(db, owner).is_some()
+}
+
+/// The unsafe code that running `owner` at all uses, whatever its body does:
+/// the body of an `unsafe fn` or of a member of an `unsafe impl`, which is what
+/// the impl asserts correct. It is reported as its body, as the runtime walk
+/// reports it (`unsafe_site`), so a read of an overridden constant of an
+/// `unsafe impl` reads the same on both routes.
+pub(crate) fn unsafe_entry_site<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+) -> Option<TrustSite<'db>> {
+    (matches!(owner, BodyOwner::Func(func, _) if func.is_unsafe(db))
+        || is_unsafe_impl_member(db, owner))
+    .then_some(TrustSite::Origin(SemOrigin::Body(owner)))
+}
+
+/// The unsafe code that a call reaches: a place in the body of the called
+/// function, or an `unsafe impl` that the call relies on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum TrustSite<'db> {
+    Origin(SemOrigin<'db>),
+    UnsafeImpl(ImplTrait<'db>),
 }
 
 /// A call in the user's code reaches unsafe code in a dependency that no
 /// trusted ingot allows to use it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct UntrustedUnsafeUse<'db> {
+pub struct UntrustedUnsafeUse<'db> {
     /// The trust root whose code makes the call.
     pub root: Ingot<'db>,
     /// The call in the trust root's code.
     pub call: SemanticDiagnosticSpan<'db>,
-    /// The function whose body holds the unsafe code.
+    /// Why `call` stands for the run of a generated body that no call in the
+    /// code names, such as a `#[test]` function that `fe test` runs.
+    pub(super) entry: Option<EntryKind>,
+    /// The function whose body holds the unsafe code, or that relies on the
+    /// `unsafe impl`.
     pub user: BodyOwner<'db>,
-    pub site: SemOrigin<'db>,
+    pub site: TrustSite<'db>,
+    /// The untrusted ingot that wrote the unsafe code.
+    pub author: Ingot<'db>,
 }
 
 impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
     fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
-        let ingot = self.user.scope().ingot(db);
-        let name = ingot_name(db, ingot.base(db));
-        let site = SemanticDiagnosticSpan::Origin {
-            owner: self.user,
-            origin: self.site,
+        let ingot = self.author;
+        let name = self.dependency_name(db, ingot.base(db));
+        let (secondary_text, secondary) = match self.site {
+            TrustSite::Origin(origin) => (
+                format!("unsafe code in `{name}`"),
+                SemanticDiagnosticSpan::Origin {
+                    owner: self.user,
+                    origin,
+                }
+                .resolve(db),
+            ),
+            TrustSite::UnsafeImpl(implementation) => (
+                format!("`unsafe impl` that `{name}` wrote"),
+                implementation.span().resolve(db),
+            ),
+        };
+        let (title, primary) = if let Some(entry) = self.entry {
+            let what = match entry {
+                EntryKind::Test => "test",
+                EntryKind::Export => "export",
+                EntryKind::Main => "entry point",
+                EntryKind::Contract => "contract",
+            };
+            (
+                format!(
+                    "generated {what} runs unsafe code in `{name}`, which is not allowed to use it"
+                ),
+                format!("this generated {what} runs unsafe code in `{name}`"),
+            )
+        } else {
+            let is_body = matches!(
+                self.call,
+                SemanticDiagnosticSpan::Origin {
+                    origin: SemOrigin::Body(_),
+                    ..
+                } | SemanticDiagnosticSpan::Item(_)
+            );
+            let subject = if is_body { "body" } else { "call" };
+            match self.site {
+                TrustSite::Origin(_) => (
+                    format!(
+                        "{subject} reaches unsafe code in `{name}`, which is not allowed to use it"
+                    ),
+                    format!("this {subject} reaches unsafe code in `{name}`"),
+                ),
+                TrustSite::UnsafeImpl(_) => (
+                    format!(
+                        "{subject} relies on an `unsafe impl` that `{name}` wrote, which is not allowed to use unsafe code"
+                    ),
+                    format!("this {subject} relies on an `unsafe impl` of `{name}`"),
+                ),
+            }
         };
         CompleteDiagnostic::new(
             Severity::Error,
-            format!("call reaches unsafe code in `{name}`, which is not allowed to use it"),
+            title,
             vec![
-                SubDiagnostic::new(
-                    LabelStyle::Primary,
-                    format!("this call reaches unsafe code in `{name}`"),
-                    self.call.resolve(db),
-                ),
-                SubDiagnostic::new(
-                    LabelStyle::Secondary,
-                    format!("unsafe code in `{name}`"),
-                    site.resolve(db),
-                ),
+                SubDiagnostic::new(LabelStyle::Primary, primary, self.call.resolve(db)),
+                SubDiagnostic::new(LabelStyle::Secondary, secondary_text, secondary),
             ],
             vec![self.fix(db, ingot, &name)],
             GlobalErrorCode::new(DiagnosticPass::SemanticAccess, 15),
@@ -138,6 +926,35 @@ impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
 }
 
 impl UntrustedUnsafeUse<'_> {
+    /// How the depending package names `target`: the root's `[dependencies]`
+    /// entry when the root depends on it directly, otherwise the alias used by
+    /// a dependent reachable from the root, and only then the name in
+    /// `target`'s own manifest.
+    fn dependency_name(&self, db: &dyn SpannedHirAnalysisDb, target: &Url) -> String {
+        let graph = db.dependency_graph();
+        let root = self.root.base(db);
+        if let Some((alias, _)) = graph
+            .direct_dependencies(db, root)
+            .into_iter()
+            .find(|(_, dependency)| dependency == target)
+        {
+            return alias.to_string();
+        }
+        let reachable: HashSet<Url> = graph.dependency_urls(db, root).into_iter().collect();
+        let mut aliases: Vec<String> = graph
+            .dependent_aliases(db, target)
+            .into_iter()
+            .filter(|(dependent, _)| reachable.contains(dependent))
+            .map(|(_, alias)| alias.to_string())
+            .collect();
+        aliases.sort();
+        aliases.dedup();
+        if let Some(alias) = aliases.into_iter().next() {
+            return alias;
+        }
+        ingot_name(db, target)
+    }
+
     /// How to trust `ingot`: allow it where the root depends on it, or trust
     /// a dependent that already allows it.
     fn fix(&self, db: &dyn SpannedHirAnalysisDb, ingot: Ingot<'_>, name: &str) -> String {
@@ -149,12 +966,17 @@ impl UntrustedUnsafeUse<'_> {
                 "to trust `{name}`, add `allow_unsafe = true` to its entry under `[dependencies]` in fe.toml"
             );
         }
-        let trusted = graph.trusted_ingots(db);
-        let vouchers: Vec<_> = dependents
+        let reachable: HashSet<Url> = graph.dependency_urls(db, root).into_iter().collect();
+        let trusted = graph.trusted_ingots_for(db, root);
+        let mut vouchers: Vec<_> = dependents
             .iter()
-            .filter(|(dependent, allows)| *allows && !trusted.contains(dependent))
-            .map(|(dependent, _)| format!("`{}`", ingot_name(db, dependent)))
+            .filter(|(dependent, allows)| {
+                *allows && reachable.contains(dependent) && !trusted.contains(dependent)
+            })
+            .map(|(dependent, _)| format!("`{}`", self.dependency_name(db, dependent)))
             .collect();
+        vouchers.sort();
+        vouchers.dedup();
         if vouchers.is_empty() {
             format!(
                 "`{name}` is trusted once an ingot you trust depends on it with `allow_unsafe = true`, \

@@ -36,7 +36,9 @@ use url::Url;
 use crate::dependency_diagnostics::CompileError;
 use crate::{
     BuildBackend, BuildEmit,
-    dependency_diagnostics::{CompilationDiagnostics, DependencyIssues, emit_lowering_error},
+    dependency_diagnostics::{
+        CompilationDiagnostics, DependencyIssues, emit_lowering_error, prepare_package_generation,
+    },
     report::{
         ReportStaging, copy_input_into_report, create_dir_all_utf8, create_report_staging_root,
         enable_panic_report, normalize_report_out_path, tar_gz_dir, write_report_meta,
@@ -244,6 +246,13 @@ fn write_report_file(report: &BuildReportContext, rel: &str, contents: &str) {
         let _ = std::fs::create_dir_all(parent.as_std_path());
     }
     let _ = std::fs::write(path.as_std_path(), contents);
+}
+
+fn report_generation_error(message: &str, report: Option<&BuildReportContext>) {
+    eprintln!("{message}");
+    if let Some(report) = report {
+        write_report_file(report, "errors/generation.txt", &format!("{message}\n"));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -680,6 +689,11 @@ fn build_file(
         return true;
     };
 
+    if let Err(err) = driver::generation::prepare_file(db, file) {
+        report_generation_error(&err.located(db), report);
+        return true;
+    }
+
     let top_mod = db.top_mod(file);
     let diagnostics = CompilationDiagnostics::for_top_mod(db, top_mod, &url);
     let mut has_errors = false;
@@ -808,6 +822,10 @@ fn build_directory(
                 eprintln!("Error: {mismatch}");
                 return true;
             }
+            if let Err(message) = prepare_package_generation(db, std::slice::from_ref(&url)) {
+                report_generation_error(&message, report);
+                return true;
+            }
             let default_out_dir = canonical.join("out");
             let out_dir = out_dir.cloned().unwrap_or(default_out_dir);
             let report_dir = report_scope_dir(
@@ -886,6 +904,22 @@ fn build_workspace(
     let out_dir = out_dir
         .cloned()
         .unwrap_or_else(|| workspace_root.join("out"));
+
+    let selected_roots: Vec<Url> = members
+        .iter()
+        .filter(|member| selected_member_paths.contains(&workspace_root.join(member.path.as_str())))
+        .map(|member| member.url.clone())
+        .collect();
+    for root in &selected_roots {
+        if let Some(mismatch) = dependency_target_mismatch(db, root) {
+            eprintln!("Error: {mismatch}");
+            return true;
+        }
+    }
+    if let Err(message) = prepare_package_generation(db, &selected_roots) {
+        report_generation_error(&message, report);
+        return true;
+    }
 
     // Native and WebAssembly output is one artifact for each member, named
     // after it.

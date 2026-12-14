@@ -11,6 +11,126 @@ use crate::{
 };
 use salsa::SalsaValue;
 
+/// The same authored declaration across different generation views.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AuthoredSyntax {
+    file: common::file::File,
+    syntax: parser::ast::SyntaxNodePtr,
+}
+
+/// A completed authored check, independent of the generation view that demanded it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AuthoredOperation {
+    Body(AuthoredSyntax),
+    DeriveRequires(AuthoredSyntax),
+    ImplHeader(AuthoredSyntax),
+    DeriveProvider(AuthoredSyntax),
+    ConstParamDeclaration {
+        trait_: AuthoredSyntax,
+        parameter: usize,
+    },
+    ImplConflict {
+        primary: AuthoredSyntax,
+        other: AuthoredSyntax,
+    },
+    FamilyFormation {
+        implementation: AuthoredSyntax,
+        trait_: AuthoredSyntax,
+        parameter: usize,
+    },
+}
+
+impl AuthoredOperation {
+    pub fn impl_header<'db>(db: &'db dyn HirAnalysisDb, header: ImplTrait<'db>) -> Option<Self> {
+        Self::impl_syntax(db, header).map(Self::ImplHeader)
+    }
+
+    pub fn derive_provider<'db>(
+        db: &'db dyn HirAnalysisDb,
+        header: ImplTrait<'db>,
+    ) -> Option<Self> {
+        Self::impl_syntax(db, header).map(Self::DeriveProvider)
+    }
+
+    pub(crate) fn impl_conflict<'db>(
+        db: &'db dyn HirAnalysisDb,
+        primary: ImplTrait<'db>,
+        other: ImplTrait<'db>,
+    ) -> Option<Self> {
+        Some(Self::ImplConflict {
+            primary: Self::impl_syntax(db, primary)?,
+            other: Self::impl_syntax(db, other)?,
+        })
+    }
+
+    pub fn family_formation<'db>(
+        db: &'db dyn HirAnalysisDb,
+        implementation: ImplTrait<'db>,
+        trait_: crate::hir_def::Trait<'db>,
+        parameter: usize,
+    ) -> Option<Self> {
+        Some(Self::FamilyFormation {
+            implementation: Self::impl_syntax(db, implementation)?,
+            trait_: Self::trait_syntax(db, trait_)?,
+            parameter,
+        })
+    }
+
+    pub(crate) fn const_param_declaration<'db>(
+        db: &'db dyn HirAnalysisDb,
+        trait_: crate::hir_def::Trait<'db>,
+        parameter: usize,
+    ) -> Option<Self> {
+        Some(Self::ConstParamDeclaration {
+            trait_: Self::trait_syntax(db, trait_)?,
+            parameter,
+        })
+    }
+
+    fn trait_syntax<'db>(
+        db: &'db dyn HirAnalysisDb,
+        trait_: crate::hir_def::Trait<'db>,
+    ) -> Option<AuthoredSyntax> {
+        let crate::span::HirOrigin::Raw(pointer) = trait_.origin(db) else {
+            return None;
+        };
+        Some(AuthoredSyntax {
+            file: trait_.top_mod(db).file(db),
+            syntax: pointer.syntax_node_ptr(),
+        })
+    }
+
+    pub(crate) fn impl_syntax<'db>(
+        db: &'db dyn HirAnalysisDb,
+        header: ImplTrait<'db>,
+    ) -> Option<AuthoredSyntax> {
+        let crate::span::HirOrigin::Raw(pointer) = header.origin(db) else {
+            return None;
+        };
+        Some(AuthoredSyntax {
+            file: header.top_mod(db).file(db),
+            syntax: pointer.syntax_node_ptr(),
+        })
+    }
+
+    pub fn file(&self) -> common::file::File {
+        match self {
+            Self::Body(source)
+            | Self::DeriveRequires(source)
+            | Self::ImplHeader(source)
+            | Self::DeriveProvider(source)
+            | Self::ConstParamDeclaration { trait_: source, .. }
+            | Self::ImplConflict {
+                primary: source, ..
+            }
+            | Self::FamilyFormation {
+                implementation: source,
+                ..
+            } => source.file,
+        }
+    }
+}
+
 /// Identifies the HIR owner of a [`Body`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum BodyOwner<'db> {
@@ -38,6 +158,32 @@ pub enum BodyOwner<'db> {
         def: ClosureDef<'db>,
         receiver: FuncParamMode,
     },
+}
+
+impl<'db> BodyOwner<'db> {
+    pub fn authored_identity(self, db: &'db dyn HirAnalysisDb) -> Option<AuthoredSyntax> {
+        use crate::span::HirOrigin;
+
+        let (file, syntax) = match self {
+            Self::Func(function, _) => {
+                let HirOrigin::Raw(pointer) = function.origin(db) else {
+                    return None;
+                };
+                (function.top_mod(db).file(db), pointer.syntax_node_ptr())
+            }
+            Self::Const(constant) => {
+                let HirOrigin::Raw(pointer) = constant.origin(db) else {
+                    return None;
+                };
+                (constant.top_mod(db).file(db), pointer.syntax_node_ptr())
+            }
+            _ => return None,
+        };
+        if self.scope().is_in_published_item(db) {
+            return None;
+        }
+        Some(AuthoredSyntax { file, syntax })
+    }
 }
 
 /// Identifies the HIR owner of an effect parameter list (`uses (...)`).

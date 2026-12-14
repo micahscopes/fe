@@ -434,11 +434,35 @@ fn format_call_constraint_source<'db>(
 pub trait DiagnosticVoucher: Send + Sync {
     /// Makes a [`CompleteDiagnostic`].
     fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic;
+
+    /// Declaration of the const parameter that prevents forming a family.
+    fn family_const_parameter(&self, _db: &dyn SpannedHirAnalysisDb) -> Option<Span> {
+        None
+    }
 }
 
 impl DiagnosticVoucher for CompleteDiagnostic {
     fn to_complete(&self, _db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         self.clone()
+    }
+}
+
+pub(crate) struct WithDeriveRequest<'db> {
+    pub diagnostic: Box<dyn DiagnosticVoucher + 'db>,
+    pub request: DynLazySpan<'db>,
+}
+
+impl DiagnosticVoucher for WithDeriveRequest<'_> {
+    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+        let mut diagnostic = self.diagnostic.to_complete(db);
+        if let Some(span) = self.request.resolve(db) {
+            diagnostic.sub_diagnostics.push(SubDiagnostic::new(
+                LabelStyle::Secondary,
+                "derive requested here".into(),
+                Some(span),
+            ));
+        }
+        diagnostic
     }
 }
 
@@ -1345,6 +1369,10 @@ impl DiagnosticVoucher for PathResDiag<'_> {
                     PathKind::Ident { ident, .. } => ident
                         .to_opt()
                         .map_or_else(|| segment.pretty_print(db), |id| id.data(db).to_owned()),
+                    PathKind::BoundIngot { display, .. } => display.data(db).to_owned(),
+                    PathKind::BoundItem { display, .. } | PathKind::InScope { display, .. } => {
+                        display.pretty_print(db)
+                    }
                     PathKind::QualifiedType { type_, trait_ } => {
                         let ty = type_.pretty_print(db);
                         let trait_name = trait_.pretty_print(db);
@@ -1758,6 +1786,21 @@ impl DiagnosticVoucher for ImportDiag<'_> {
 }
 
 impl DiagnosticVoucher for TyLowerDiag<'_> {
+    fn family_const_parameter(&self, db: &dyn SpannedHirAnalysisDb) -> Option<Span> {
+        let Self::FamilyNonPlainConstParam {
+            trait_, param_idx, ..
+        } = self
+        else {
+            return None;
+        };
+        GenericParamOwner::Trait(*trait_)
+            .param_view(db, *param_idx)
+            .span()
+            .into_const_param()
+            .ty()
+            .resolve(db)
+    }
+
     fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let error_code = GlobalErrorCode::new(DiagnosticPass::TypeDefinition, self.local_code());
         match self {
@@ -2178,11 +2221,7 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                     span: span.resolve(db),
                 }];
                 let param_view = GenericParamOwner::Trait(*trait_).param_view(db, *param_idx);
-                let param_span = param_view
-                    .span()
-                    .into_const_param()
-                    .ty()
-                    .resolve(db)
+                let param_span = self.family_const_parameter(db)
                     .or_else(|| param_view.span().resolve(db));
                 if param_span.is_some() {
                     sub_diagnostics.push(SubDiagnostic {
@@ -3075,6 +3114,50 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
 
             Self::ConstEvalBodyCheck(diagnostic) => diagnostic.to_complete(db),
 
+            Self::ConstEvalPendingProvider { span, request } => CompleteDiagnostic {
+                severity: Severity::Error,
+                message: "cannot read an unfinished derive interface during compile-time evaluation"
+                    .to_string(),
+                sub_diagnostics: vec![
+                    SubDiagnostic {
+                        style: LabelStyle::Primary,
+                        message: "this read demands an associated equation from an unfinished derive request".to_string(),
+                        span: span.resolve(db),
+                    },
+                    SubDiagnostic {
+                        style: LabelStyle::Secondary,
+                        message: "derive interface is produced by this header".to_string(),
+                        span: request.span().resolve(db),
+                    },
+                ],
+                notes: vec![
+                    "defer this read to the generated body, or author the associated type explicitly"
+                        .to_string(),
+                ],
+                error_code,
+            },
+
+            Self::ConstEvalDeclaredOnly { span, request } => CompleteDiagnostic {
+                severity: Severity::Error,
+                message: "cannot read members of an unfinished derive header during compile-time evaluation".to_string(),
+                sub_diagnostics: vec![
+                    SubDiagnostic {
+                        style: LabelStyle::Primary,
+                        message: "this read goes through a derive header whose members have not been generated yet".to_string(),
+                        span: span.resolve(db),
+                    },
+                    SubDiagnostic {
+                        style: LabelStyle::Secondary,
+                        message: "derive members are produced by this header".to_string(),
+                        span: request.span().resolve(db),
+                    },
+                ],
+                notes: vec![
+                    "share a plain helper function instead of reading generated members of the same package, or author the member explicitly".to_string(),
+                ],
+                error_code,
+            },
+
             Self::TypeLoweringCycle(span) => primary_diag(
                 Severity::Error,
                 "cycle detected while resolving this type",
@@ -3111,6 +3194,14 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 Severity::Error,
                 "computed types are not allowed in implementation headers",
                 "implement the trait for the type it computes instead",
+                span.resolve(db),
+                error_code,
+            ),
+
+            Self::FieldSpliceOutsideHeader(span) => primary_diag(
+                Severity::Error,
+                "a field type that depends on its owner's parameters is spliced outside an implementation for that owner",
+                "splice this field type inside a derive header or implementation for its declaring type",
                 span.resolve(db),
                 error_code,
             ),
@@ -3179,6 +3270,45 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 "type mismatch",
                 format_type_mismatch_message(db, *expected, *given),
                 span.resolve(db),
+                error_code,
+            ),
+            Self::CompileTimePhase {
+                primary,
+                message,
+                label,
+            } => primary_diag(severity, message, *label, primary.resolve(db), error_code),
+            Self::QuotedOpenNameUnbound { primary, name } => primary_diag(
+                Severity::Error,
+                format!("quoted open name `{name}` has no enclosing binder"),
+                format!("`{name}` names a constant or unit variant here, so it binds nothing"),
+                primary.resolve(db),
+                error_code,
+            ),
+            Self::QuoteKindMismatch {
+                primary,
+                found,
+                expected,
+            } => primary_diag(
+                Severity::Error,
+                format!(
+                    "this quotation is `Code<{found}>` code, but `Code<{expected}>` is expected"
+                ),
+                format!("the syntax of this quotation is `Code<{found}>`"),
+                primary.resolve(db),
+                error_code,
+            ),
+            Self::ReflectedFieldSplice { site, reason } => primary_diag(
+                Severity::Error,
+                "reflected field does not match its use",
+                reason.clone(),
+                Some(Span::new(site.file, site.range, SpanKind::Original)),
+                error_code,
+            ),
+            Self::QuoteSpliceMismatch { primary, reason } => primary_diag(
+                Severity::Error,
+                *reason,
+                "this splice cannot fill its position in the quotation",
+                primary.resolve(db),
                 error_code,
             ),
             Self::InfiniteOccurrence(span) => primary_diag(
@@ -6522,6 +6652,32 @@ impl DiagnosticVoucher for TraitLowerDiag<'_> {
                     error_code,
                 )
             }
+
+            Self::DuplicateMember {
+                primary,
+                conflict_with,
+                name,
+            } => {
+                let name = name.data(db);
+                CompleteDiagnostic {
+                    severity: Severity::Error,
+                    message: format!("duplicate definition of `{name}`"),
+                    sub_diagnostics: vec![
+                        SubDiagnostic {
+                            style: LabelStyle::Primary,
+                            message: format!("`{name}` is defined more than once"),
+                            span: primary.resolve(db),
+                        },
+                        SubDiagnostic {
+                            style: LabelStyle::Secondary,
+                            message: "conflicts with this definition".to_string(),
+                            span: conflict_with.resolve(db),
+                        },
+                    ],
+                    notes: vec![],
+                    error_code,
+                }
+            }
         }
     }
 }
@@ -6653,6 +6809,34 @@ impl DiagnosticVoucher for TraitConstraintDiag<'_> {
                 }
             }
 
+            Self::PendingProviderEquation {
+                span,
+                request,
+                primary_goal,
+            } => CompleteDiagnostic {
+                severity,
+                message: format!(
+                    "cannot evaluate `{}` while derive interface is pending",
+                    primary_goal.pretty_print(db, true),
+                ),
+                sub_diagnostics: vec![
+                    SubDiagnostic {
+                        style: LabelStyle::Primary,
+                        message: "this read requires an associated equation from an unfinished derive request".to_string(),
+                        span: span.resolve(db),
+                    },
+                    SubDiagnostic {
+                        style: LabelStyle::Secondary,
+                        message: "derive interface is produced by this header".to_string(),
+                        span: request.span().resolve(db),
+                    },
+                ],
+                notes: vec![
+                    "defer this read to the generated body, or author the associated type explicitly".to_string(),
+                ],
+                error_code,
+            },
+
             Self::InfiniteBoundRecursion(span, msg) => primary_diag(
                 severity,
                 "infinite trait bound recursion",
@@ -6686,6 +6870,36 @@ impl DiagnosticVoucher for ImplDiag<'_> {
         let severity = Severity::Error;
 
         match self {
+            Self::UnfulfilledDeriveRequest { primary } => primary_diag(
+                severity,
+                "derive header was not prepared",
+                "a derive header is prepared only together with its file or package",
+                primary.resolve(db),
+                error_code,
+            ),
+
+            Self::DeriveRequiresNotSupported { primary, header } => CompleteDiagnostic {
+                severity,
+                message: "computed derive requirements via `requires` are not supported yet"
+                    .to_string(),
+                sub_diagnostics: vec![
+                    SubDiagnostic {
+                        style: LabelStyle::Primary,
+                        message: "remove this `requires` override and write the bounds directly on the derive header `where` clause".to_string(),
+                        span: primary.resolve(db),
+                    },
+                    SubDiagnostic {
+                        style: LabelStyle::Secondary,
+                        message: "in this `Derive` implementation".to_string(),
+                        span: header.resolve(db),
+                    },
+                ],
+                notes: vec![
+                    "author explicit `where` bounds on each `impl Trait for Subject with (Provider)` header".to_string(),
+                ],
+                error_code,
+            },
+
             Self::ConflictMethodImpl {
                 primary,
                 conflict_with,

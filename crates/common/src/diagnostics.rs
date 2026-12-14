@@ -30,12 +30,20 @@ impl CompleteDiagnostic {
         }
     }
 
-    pub fn primary_span(&self) -> Option<Span> {
-        let span = self
-            .sub_diagnostics
+    /// The span of the primary label, or else of any label that has one. A
+    /// diagnostic without a source span gives `None`.
+    pub fn first_span(&self) -> Option<Span> {
+        self.sub_diagnostics
             .iter()
             .find_map(|sub| sub.is_primary().then(|| sub.span.clone()).flatten())
-            .or_else(|| self.sub_diagnostics.iter().find_map(|sub| sub.span.clone()));
+            .or_else(|| self.sub_diagnostics.iter().find_map(|sub| sub.span.clone()))
+    }
+
+    /// The span that locates the diagnostic. A diagnostic that is meant to be
+    /// shown carries one, so a build with debug assertions stops at one that
+    /// does not; a caller that can do without a span uses [`Self::first_span`].
+    pub fn primary_span(&self) -> Option<Span> {
+        let span = self.first_span();
 
         debug_assert!(
             span.is_some(),
@@ -201,6 +209,7 @@ pub enum DiagnosticPass {
 
     Mir,
     SemanticAccess,
+    Derive,
 
     ExternalAnalysis(ExternalAnalysisKey),
 }
@@ -223,6 +232,7 @@ impl DiagnosticPass {
             Self::TyCheck => 8,
             Self::Mir => 11,
             Self::SemanticAccess => 16,
+            Self::Derive => 19,
 
             Self::ExternalAnalysis(_) => u16::MAX,
         }
@@ -256,6 +266,7 @@ mod tests {
             TyCheck,
             Mir,
             SemanticAccess,
+            Derive,
         ];
         // Exhaustive, so that a new pass is also added to `passes`.
         for pass in &passes {
@@ -263,7 +274,7 @@ mod tests {
                 Parse | MsgLower | EventLower | ErrorLower | AbiStructLower | AttrMisuse
                 | NameResolution | TypeDefinition | TraitDefinition | ImplTraitDefinition
                 | TraitSatisfaction | MethodDefinition | TyCheck | Mir | SemanticAccess
-                | ExternalAnalysis(_) => {}
+                | Derive | ExternalAnalysis(_) => {}
             }
         }
         for (idx, pass) in passes.iter().enumerate() {

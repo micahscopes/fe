@@ -8,6 +8,7 @@ use crate::analysis::{
     name_resolution::{
         is_scope_visible_from,
         traits_in_scope::{traits_available_for_selection, visible_candidates},
+        visibility_checker::is_scope_visible_to_lexical_writers,
     },
     ty::{
         canonical::{Canonical, Canonicalized, Solution},
@@ -749,7 +750,9 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
                     || (reached_answer_cutoff
                         && goal_query_has_solution(self.db, solve_cx, &query, confirmed))
             }
-            GoalSatisfiability::ContainsInvalid | GoalSatisfiability::UnSat(_) => false,
+            GoalSatisfiability::ContainsInvalid
+            | GoalSatisfiability::UnSat(_)
+            | GoalSatisfiability::PendingProvider(_) => false,
         }
     }
 
@@ -803,6 +806,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
                     let _ = table.unify(constraint, solved);
                 }
                 GoalSatisfiability::NeedsConfirmation { .. }
+                | GoalSatisfiability::PendingProvider(_)
                 | GoalSatisfiability::ContainsInvalid => {
                     needs_confirmation = true;
                 }
@@ -874,6 +878,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
             }
 
             GoalSatisfiability::NeedsConfirmation { .. }
+            | GoalSatisfiability::PendingProvider(_)
             | GoalSatisfiability::ContainsInvalid
             | GoalSatisfiability::UnSat(_) => {
                 let inst_self_ty = table.instantiate_to_term(inst.self_ty(self.db));
@@ -892,6 +897,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
 
     fn is_inherent_method_visible(&self, def: CallableDef) -> bool {
         is_scope_visible_from(self.db, def.scope(), self.scope)
+            || is_scope_visible_to_lexical_writers(self.db, def.scope(), self.scope)
     }
 
     /// Which trait candidates count among several: those of a trait in

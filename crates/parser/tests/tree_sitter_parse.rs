@@ -729,3 +729,382 @@ fn recursive_type_functions_parse_alike_in_both_frontends() {
         );
     }
 }
+
+#[test]
+fn tree_sitter_agrees_on_bounded_native_derive_surface() {
+    let mut parser = new_parser();
+    for source in [
+        include_str!("../../../ingots/core/src/derive.fe"),
+        "impl Score for Pair with (Fields)\nimpl Score for Pair with (mod_::Provider)\n",
+        "impl Score for Pair with (Provider<u256>)\n",
+        "trait Constraint {}\ntrait Holder<T: Constraint> {}\n",
+        "impl Score for Pair where true { fn score() -> usize { 7 } }\n",
+    ] {
+        let (_, compiler_errors) = parse_source_file(source, RecoveryMode::Recover);
+        assert!(compiler_errors.is_empty(), "{compiler_errors:?}\n{source}");
+        assert!(parse_errors(&mut parser, source).is_empty(), "{source}");
+    }
+    for source in [
+        "impl Score for Pair with ()\n",
+        "impl Score for Pair with (Provider) where true {}\n",
+    ] {
+        let (_, compiler_errors) = parse_source_file(source, RecoveryMode::Recover);
+        assert!(!compiler_errors.is_empty(), "{source}");
+        assert!(!parse_errors(&mut parser, source).is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn tree_sitter_agrees_on_basic_quotation_and_contextual_quote_names() {
+    use fe_parser::{SyntaxKind, SyntaxNode};
+    let mut parser = new_parser();
+    for (source, expected_quotes) in [
+        (
+            "const fn make() { let n = 2\n quote { const fn count() -> usize { ${n} } } }",
+            1,
+        ),
+        ("const fn make() { quote   { fn f() {} } }", 1),
+        ("fn ordinary() { let quote = 41\n quote + 1 }", 0),
+        ("fn ordinary() { quote(1, 2) }", 0),
+        ("fn ordinary() { let quote = 8\n quote / { 2 } }", 0),
+        ("fn ordinary() { quote(1) / { 2 } }", 0),
+        ("fn ordinary() { quote\n {} }", 0),
+    ] {
+        let (green, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let count = SyntaxNode::new_root(green)
+            .descendants()
+            .filter(|node| node.kind() == SyntaxKind::QuoteExpr)
+            .count();
+        assert_eq!(count, expected_quotes, "{source}");
+        let errors = parse_errors(&mut parser, source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let tree = parser.parse(source, None).unwrap();
+        let mut pending = vec![tree.root_node()];
+        let mut count = 0;
+        while let Some(node) = pending.pop() {
+            count += usize::from(node.kind() == "quote_expression");
+            if node.kind() == "quote" {
+                assert_eq!(
+                    node.utf8_text(source.as_bytes()).unwrap(),
+                    "quote",
+                    "{source}"
+                );
+            }
+            let mut cursor = node.walk();
+            pending.extend(node.children(&mut cursor));
+        }
+        assert_eq!(count, expected_quotes, "{source}");
+    }
+}
+
+#[test]
+fn tree_sitter_agrees_on_composed_quotation_and_enum_reflection_examples() {
+    let mut parser = new_parser();
+    for source in [
+        include_str!("../test_files/quotation/generic_struct_within_with_field_type_splice.fe"),
+        "const fn make() { quote(other) { impl ${record} { fn test(self) { ${body} } } } }",
+        "const fn make() { quote { fn f() -> Wrapper<$ {ty}> { make() } } }",
+        "const fn make() { quote { fn f() -> Wrapper<$\n{ty}> { make() } } }",
+        "const fn make() { quote { fn f() -> Wrapper<$// comment\n{ty}> { make() } } }",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{errors:?}\n{source}");
+        let errors = parse_errors(&mut parser, source);
+        assert!(errors.is_empty(), "{errors:?}\n{source}");
+        let tree = parser.parse(source, None).unwrap();
+        let mut pending = vec![tree.root_node()];
+        while let Some(node) = pending.pop() {
+            if matches!(node.kind(), "quote" | "<") {
+                assert_eq!(
+                    node.utf8_text(source.as_bytes()).unwrap(),
+                    node.kind(),
+                    "{source}"
+                );
+            }
+            let mut cursor = node.walk();
+            pending.extend(node.children(&mut cursor));
+        }
+    }
+}
+
+#[test]
+fn tree_sitter_highlight_query_accepts_pattern_paths() {
+    tree_sitter::Query::new(
+        &tree_sitter_fe::LANGUAGE.into(),
+        include_str!("../../tree-sitter-fe/queries/highlights.scm"),
+    )
+    .expect("highlight query must match the generated editor node structure");
+}
+
+#[test]
+fn tree_sitter_agrees_on_pattern_only_quotation_bodies() {
+    let mut parser = new_parser();
+    for pattern in ["_", "mut x", "mut? x", "ref x", "var x", ".."] {
+        let source = format!("const fn make() {{ let p = quote {{ {pattern} }} }}");
+        let (_, errors) = parse_source_file(&source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let errors = parse_errors(&mut parser, &source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let tree = parser.parse(&source, None).unwrap();
+        if matches!(pattern, "_" | "..") {
+            assert!(
+                tree.root_node().to_sexp().contains("quote_pattern"),
+                "{source}: {}",
+                tree.root_node().to_sexp()
+            );
+        }
+    }
+    let source = "const fn make() { let p = quote { _ => 7 } }";
+    let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(parse_errors(&mut parser, source).is_empty());
+    let tree = parser.parse(source, None).unwrap();
+    assert!(tree.root_node().to_sexp().contains("match_arm_list"));
+}
+
+#[test]
+fn tree_sitter_agrees_on_compound_pattern_quotation_bodies() {
+    use fe_parser::{SyntaxKind, SyntaxNode};
+    let mut parser = new_parser();
+    // A body is a pattern in both parsers when it holds a wildcard, a rest
+    // pattern or a nested `var` binding, and a block when it also reads as an
+    // expression.
+    for (body, is_pattern) in [
+        ("(_, mut y)", true),
+        ("Pair { value: mut a, .. }", true),
+        ("core::option::Option::Some((_, v))", true),
+        ("(.., x)", true),
+        ("(var a, b)", true),
+        ("Some(_) | None", true),
+        ("Pair { ${f}: w, .. }", true),
+        ("Some(v)", false),
+        ("(a, b)", false),
+        ("true | false", false),
+        ("|_| 1", false),
+        ("0..n", false),
+        ("match x { _ => 1 }", false),
+        ("var x = 1\n x", false),
+        ("decode_field<Sol, ${ty}, _, _>(mut d, input)", false),
+        ("pick<u256, _>(7, false)", false),
+    ] {
+        let source = format!("const fn make() {{ let p = quote {{ {body} }} }}");
+        let (green, errors) = parse_source_file(&source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let parser_pattern = SyntaxNode::new_root(green)
+            .descendants()
+            .any(|node| node.kind() == SyntaxKind::QuotePat);
+        let errors = parse_errors(&mut parser, &source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let tree = parser.parse(&source, None).unwrap();
+        let sexp = tree.root_node().to_sexp();
+        let tree_pattern = sexp.contains("quote_pattern");
+        assert_eq!(
+            (parser_pattern, tree_pattern),
+            (is_pattern, is_pattern),
+            "{source}: {sexp}"
+        );
+    }
+}
+
+#[test]
+fn tree_sitter_agrees_on_reflected_declaration_names_and_trait_member_splices() {
+    let mut parser = new_parser();
+    for source in [
+        "const fn make() { quote { fn ${name}() -> u256 { 7 } } }",
+        "const fn make() { quote { const ${name}: u256 = 3\n impl Pair { const ${name}: u256 = 9 } } }",
+        "const fn make() { quote { fn generated() { trait Local { ${declaration} }\n impl Local for Pair { ${definition} } } } }",
+        "const fn make() { quote { fn generated() { trait Local { const ${name}: u256 }\n impl Local for Pair { const ${name}: u256 = 5 } } } }",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let errors = parse_errors(&mut parser, source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+    }
+}
+
+#[test]
+fn tree_sitter_agrees_on_trait_provider_headers() {
+    let mut parser = new_parser();
+    for valid in [
+        "impl Score for Packet with (InspectAbi)",
+        "impl<T> Score for Box2<T> with (pkg::Within<T>) where T: Ord",
+        "impl Score for Packet with (InspectAbi)\nimpl Other for Packet {}\nfn run() { for x in xs {} }",
+    ] {
+        let (_, errors) = parse_source_file(valid, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{valid}: {errors:?}");
+        let ts_errors = parse_errors(&mut parser, valid);
+        assert!(ts_errors.is_empty(), "{valid}: {ts_errors:?}");
+        let tree = parser.parse(valid, None).unwrap();
+        assert_eq!(
+            tree_sitter_item_shapes(&mut parser, valid),
+            parser_item_shapes(valid),
+            "{valid}: {}",
+            tree.root_node().to_sexp()
+        );
+    }
+
+    for invalid in [
+        "impl Packet with (InspectAbi)",
+        "impl Packet with",
+        "impl Packet with InspectAbi",
+        "impl Packet with (InspectAbi",
+        "impl Packet with (InspectAbi, Other)",
+        "impl Packet with (InspectAbi) {}",
+        "impl Packet with (InspectAbi) where T: Ord {}",
+        "impl Score for Packet with (InspectAbi) {}",
+        "impl Score for Packet with (InspectAbi) where T: Ord {}",
+        "pub impl Packet with (InspectAbi)",
+        "unsafe impl Packet with (InspectAbi)",
+    ] {
+        let (_, errors) = parse_source_file(invalid, RecoveryMode::NoRecover);
+        assert!(
+            !errors.is_empty(),
+            "expected Rust parser error on {invalid:?}"
+        );
+        let ts_errors = parse_errors(&mut parser, invalid);
+        assert!(
+            !ts_errors.is_empty(),
+            "expected tree-sitter error on {invalid:?}"
+        );
+    }
+}
+
+/// A provider header ends where its line ends. The compiler's parser refuses
+/// a `;` after it, as after any item, and the editor grammar refuses it too.
+#[test]
+fn tree_sitter_and_the_parser_refuse_a_semicolon_after_a_provider_header() {
+    let mut parser = new_parser();
+    for invalid in [
+        "impl Score for Packet with (InspectAbi);",
+        "impl Score for Packet with (InspectAbi);\nfn run() {}",
+    ] {
+        let (_, errors) = parse_source_file(invalid, RecoveryMode::NoRecover);
+        assert!(
+            !errors.is_empty(),
+            "expected Rust parser error on {invalid:?}"
+        );
+        let ts_errors = parse_errors(&mut parser, invalid);
+        assert!(
+            !ts_errors.is_empty(),
+            "expected tree-sitter error on {invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn tree_sitter_agrees_on_a_quoted_const_predicate_that_starts_with_a_splice() {
+    let mut parser = new_parser();
+    for body in [
+        "where ${n} > 0",
+        "where ${n} > 0, ${t}: Copy",
+        "where ${w}",
+        "where ${t}: Copy",
+    ] {
+        let source = format!("const fn pred() {{ quote {{ {body} }} }}");
+        let (_, errors) = parse_source_file(&source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let errors = parse_errors(&mut parser, &source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+    }
+}
+
+#[test]
+fn tree_sitter_parses_an_associated_shape_in_a_quotation() {
+    let mut parser = new_parser();
+    let source = "const fn members() -> u256 {\n    let code = quote {\n        shape Step = (own usize, D::Step)\n        fn at(self) -> u256 { 0 }\n    }\n    0\n}\n";
+    assert_eq!(parse_errors(&mut parser, source), Vec::<String>::new());
+}
+
+#[test]
+fn tree_sitter_agrees_on_quote_named_records_and_explicit_quote_bang() {
+    let mut parser = new_parser();
+    for source in [
+        "struct quote { x: u256 }\nfn mk() -> quote { quote { x: 42 } }\n",
+        "struct quote {}\nfn mk() -> quote { quote {} }\n",
+        "struct quote { x: u256 }\nfn mk(_ x: u256) -> quote { quote { x } }\n",
+        "struct quote { x: u256, y: u256 }\nfn mk(_ x: u256) -> quote { quote { x, y: 1 } }\n",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        assert_eq!(
+            parse_errors(&mut parser, source),
+            Vec::<String>::new(),
+            "{source}"
+        );
+        let sexp = parser.parse(source, None).unwrap().root_node().to_sexp();
+        assert!(sexp.contains("record_expression"), "{source}: {sexp}");
+        assert!(!sexp.contains("quote_expression"), "{source}: {sexp}");
+    }
+    for source in [
+        "const fn p() { quote! {} }\n",
+        "const fn p(_ x: u256) { quote! { x } }\n",
+        "const fn p() { quote!(x) { x } }\n",
+        "const fn p(_ x: u256) { quote() { x } }\n",
+        "const fn p() { quote { Foo::bar } }\n",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        assert_eq!(
+            parse_errors(&mut parser, source),
+            Vec::<String>::new(),
+            "{source}"
+        );
+        let sexp = parser.parse(source, None).unwrap().root_node().to_sexp();
+        assert!(sexp.contains("quote_expression"), "{source}: {sexp}");
+    }
+}
+
+#[test]
+fn tree_sitter_keeps_splices_inside_quotation_bodies() {
+    let mut parser = new_parser();
+    for invalid in [
+        "fn f() { let x = ${value} }",
+        "fn f(_ value: ${ty}) {}",
+        "fn f(_ x: u256) { let ${bound} = x }",
+        "struct S {}\nimpl S { ${member} }",
+        "const fn f() {\n let _q = quote { ${value} + 1 }\n let _x = ${value}\n}",
+    ] {
+        let (_, errors) = parse_source_file(invalid, RecoveryMode::NoRecover);
+        assert!(!errors.is_empty(), "{invalid}");
+        assert!(!parse_errors(&mut parser, invalid).is_empty(), "{invalid}");
+    }
+
+    for valid in [
+        "const fn f() { quote { ${value} + 1 } }",
+        "const fn f() { quote { type Value = ${ty} } }",
+        "const fn f() { quote { (mut x, ${value}) } }",
+        "const fn f() { quote { ${members} } }",
+        "const fn f() { quote(quote { ${value} + 1 }) }",
+        "struct quote { x: u256 }\nfn f(_ n: u256) -> quote { quote { x: n } }",
+    ] {
+        let (_, errors) = parse_source_file(valid, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{valid}: {errors:?}");
+        let errors = parse_errors(&mut parser, valid);
+        assert!(errors.is_empty(), "{valid}: {errors:?}");
+    }
+
+    let nested = "const fn f() { quote { quote { ${inner} + 1 } + ${outer} } }";
+    let sexp = parser.parse(nested, None).unwrap().root_node().to_sexp();
+    assert!(!sexp.contains("ERROR"), "{sexp}");
+    assert_eq!(sexp.matches("quote_splice").count(), 2, "{sexp}");
+
+    let recovering = r#"
+const fn example() {
+    let value: u256 = 7
+    let _a = quote {
+        let _broken = @
+        ${value} + 1
+    }
+    let _escaped = ${value}
+    let _b = quote { ${value} + 2 }
+}
+fn recovered() -> u256 { 7 }
+"#;
+    let tree = parser.parse(recovering, None).unwrap();
+    let root = tree.root_node();
+    let sexp = root.to_sexp();
+    assert!(root.has_error(), "{sexp}");
+    assert_eq!(sexp.matches("quote_expression").count(), 2, "{sexp}");
+    assert_eq!(sexp.matches("quote_splice").count(), 1, "{sexp}");
+}

@@ -11,7 +11,7 @@ use async_lsp::{LanguageServer, MainLoop};
 use common::InputDb;
 use futures::AsyncReadExt;
 use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -146,8 +146,8 @@ impl MockLspClient {
             );
             lsp_service
                 .primary
-                .handle_request::<DocumentDiagnosticsRequest>(
-                    async |backend: &Backend, uri: Url| {
+                .handle_request_mut::<DocumentDiagnosticsRequest>(
+                    async |backend: &mut Backend, uri: Url| {
                         handlers::handle_files_need_diagnostics(
                             backend,
                             FilesNeedDiagnostics(vec![NeedsDiagnostics(uri)]),
@@ -2128,4 +2128,786 @@ async fn mock_lsp_answers_requests_about_a_document_without_a_file_name() {
         ),
         "{answer:?}"
     );
+}
+
+#[tokio::test]
+async fn standalone_generation_updates_diagnostics_and_hover_after_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let uri = Url::from_file_path(root.join("derived.fe")).unwrap();
+    let other_uri = Url::from_file_path(root.join("other.fe")).unwrap();
+
+    let valid_source = r#"use core::derive::Derive
+use core::meta::{Code, Expr, Item, Type, field, field_count}
+
+pub trait Sum {
+    fn sum(self) -> u256
+}
+
+pub struct SumDerive {}
+
+impl Derive<trait Sum> for SumDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        var expr: Code<Expr> = quote { 0 }
+        var i: usize = 0
+        while i < field_count(ty) {
+            let f = field(ty, i)
+            expr = quote { ${expr} + self.${f} }
+            i = i + 1
+        }
+        quote {
+            fn sum(self) -> u256 {
+                ${expr}
+            }
+        }
+    }
+}
+
+pub struct Pair {
+    pub a: u256,
+    pub b: u256,
+}
+
+impl Sum for Pair with (SumDerive)
+
+pub fn check(p: Pair) -> u256 {
+    p.sum()
+}
+"#;
+    let other_source = "pub fn helper(_ x: u256) -> u256 {\n    x + 1\n}\n\npub fn call_helper() -> u256 {\n    helper(1)\n}\n";
+    let broken_source = valid_source.replace(
+        "impl Sum for Pair with (SumDerive)",
+        "impl Sum for Pair with (MissingProvider)",
+    );
+    let updated_source = valid_source.replace(
+        "    pub b: u256,\n}",
+        "    pub b: u256,\n    pub c: u256,\n}",
+    );
+
+    std::fs::write(uri.to_file_path().unwrap(), valid_source).unwrap();
+    std::fs::write(other_uri.to_file_path().unwrap(), other_source).unwrap();
+
+    let mut client = MockLspClient::start().await;
+    client
+        .initialize_at(Url::from_directory_path(&root).unwrap())
+        .await;
+
+    client.clear_diagnostics();
+    client.did_open(&other_uri, other_source);
+    client.did_open(&uri, valid_source);
+
+    assert!(
+        client
+            .wait_for_diagnostics(|d| {
+                d.uri == uri
+                    && !d
+                        .diagnostics
+                        .iter()
+                        .any(|diag| diag.severity == Some(DiagnosticSeverity::ERROR))
+            })
+            .await,
+        "expected no error diagnostics on valid standalone derive, got: {:?}",
+        client.diagnostics_for_uri(&uri)
+    );
+
+    let sum_line = valid_source
+        .lines()
+        .position(|line| line.contains("p.sum()"))
+        .unwrap() as u32;
+    let sum_col = valid_source
+        .lines()
+        .nth(sum_line as usize)
+        .unwrap()
+        .find("sum")
+        .unwrap() as u32;
+    let hover = hover_at(&mut client, &uri, sum_line, sum_col).await;
+    let text = hover_text(&hover);
+    assert!(
+        text.contains("Sum::sum"),
+        "expected hover on generated method sum, got: {text}"
+    );
+
+    let other_hover = hover_at(&mut client, &other_uri, 5, 4).await;
+    assert!(
+        hover_text(&other_hover).contains("helper"),
+        "expected unrelated standalone file hover to stay valid, got: {}",
+        hover_text(&other_hover)
+    );
+
+    // Edit to a broken derive header and confirm an error diagnostic is published.
+    client.clear_diagnostics();
+    client.did_change(&uri, 2, &broken_source);
+    assert!(
+        client
+            .wait_for_diagnostics(|d| {
+                d.uri == uri
+                    && d.diagnostics
+                        .iter()
+                        .any(|diag| diag.severity == Some(DiagnosticSeverity::ERROR))
+            })
+            .await,
+        "expected error diagnostic after breaking provider, got: {:?}",
+        client.diagnostics_for_uri(&uri)
+    );
+
+    // Fix the file with an updated struct layout and verify error clears and hover works.
+    client.clear_diagnostics();
+    client.did_change(&uri, 3, &updated_source);
+    assert!(
+        client
+            .wait_for_diagnostics(|d| {
+                d.uri == uri
+                    && !d
+                        .diagnostics
+                        .iter()
+                        .any(|diag| diag.severity == Some(DiagnosticSeverity::ERROR))
+            })
+            .await,
+        "expected error diagnostics to clear after fixing derive, got: {:?}",
+        client.diagnostics_for_uri(&uri)
+    );
+
+    let updated_sum_line = updated_source
+        .lines()
+        .position(|line| line.contains("p.sum()"))
+        .unwrap() as u32;
+    let updated_hover = hover_at(&mut client, &uri, updated_sum_line, sum_col).await;
+    assert!(
+        hover_text(&updated_hover).contains("sum"),
+        "expected hover after edit recovery, got: {}",
+        hover_text(&updated_hover)
+    );
+
+    // Verify a panic during generation preparation does not kill the server actor.
+    crate::lsp_diagnostics::FORCE_PREPARATION_PANIC
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    client.clear_diagnostics();
+    client.did_change(&uri, 4, valid_source);
+    assert!(
+        client.wait_for_diagnostics(|d| d.uri == uri).await,
+        "server should stay alive after preparation panic"
+    );
+    assert!(
+        !crate::lsp_diagnostics::FORCE_PREPARATION_PANIC.load(std::sync::atomic::Ordering::SeqCst),
+        "FORCE_PREPARATION_PANIC latch was not consumed"
+    );
+
+    client.clear_diagnostics();
+    client.did_change(&uri, 5, &updated_source);
+    assert!(
+        client
+            .wait_for_diagnostics(|d| {
+                d.uri == uri
+                    && !d
+                        .diagnostics
+                        .iter()
+                        .any(|diag| diag.severity == Some(DiagnosticSeverity::ERROR))
+            })
+            .await,
+        "expected clean diagnostics after preparation panic recovery, got: {:?}",
+        client.diagnostics_for_uri(&uri)
+    );
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn changing_one_request_replaces_only_its_provider_diagnostics() {
+    shared_provider_diagnostics(false).await;
+}
+
+#[tokio::test]
+async fn clients_share_all_errors_from_one_authored_provider_body() {
+    shared_provider_diagnostics(true).await;
+}
+
+fn write_shared_provider_workspace(root: &Path, sources: [&str; 3]) -> [Url; 3] {
+    std::fs::write(
+        root.join("fe.toml"),
+        "[workspace]\nmembers = [\"provider\", \"first\", \"second\"]\n",
+    )
+    .unwrap();
+    let [provider, first, second] = sources;
+    [("provider", provider), ("first", first), ("second", second)].map(|(name, source)| {
+        let package = root.join(name);
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        let mut manifest = format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+        if name != "provider" {
+            manifest.push_str("\n[dependencies]\nprovider = { path = \"../provider\" }\n");
+        }
+        std::fs::write(package.join("fe.toml"), manifest).unwrap();
+        let file = package.join("src/lib.fe");
+        std::fs::write(&file, source).unwrap();
+        Url::from_file_path(file).unwrap()
+    })
+}
+
+async fn shared_provider_diagnostics(shared_body: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let provider_source = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+pub trait First { fn first(self) -> u256 }
+pub trait Second { fn second(self) -> bool }
+pub struct FirstProvider {}
+pub struct SecondProvider {}
+impl Derive<trait First> for FirstProvider {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        quote { fn first(self) -> u256 { true } }
+    }
+}
+impl Derive<trait Second> for SecondProvider {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        quote { fn second(self) -> bool { 42 } }
+    }
+}
+"#;
+    let provider_source = if shared_body {
+        provider_source.replace(
+            "        quote { fn first(self) -> u256 { true } }",
+            "        let _first: u256 = true
+        let _second: bool = 42
+        quote { fn first(self) -> u256 { 0 } }",
+        )
+    } else {
+        provider_source.to_owned()
+    };
+    let first_source = "use provider::{First, FirstProvider}\npub struct Subject {}\nimpl First for Subject with (FirstProvider)\n";
+    let second_source = if shared_body {
+        first_source
+    } else {
+        "use provider::{Second, SecondProvider}\npub struct Subject {}\nimpl Second for Subject with (SecondProvider)\n"
+    };
+    let uris =
+        write_shared_provider_workspace(&root, [&provider_source, first_source, second_source]);
+    let [provider_uri, first_uri, second_uri] = &uris;
+    let first_line = provider_source
+        .lines()
+        .position(|line| line.contains(if shared_body { "_first:" } else { "{ true }" }))
+        .unwrap() as u32;
+    let second_line = provider_source
+        .lines()
+        .position(|line| line.contains(if shared_body { "_second:" } else { "{ 42 }" }))
+        .unwrap() as u32;
+    let provider_error_lines = |published: &PublishedDiagnostics| {
+        published
+            .diagnostics
+            .iter()
+            .filter(|diag| diag.severity == Some(DiagnosticSeverity::ERROR))
+            .map(|diag| diag.range.start.line)
+            .collect::<Vec<_>>()
+    };
+    let mut client = MockLspClient::start().await;
+    client
+        .initialize_at(Url::from_directory_path(&root).unwrap())
+        .await;
+    client.did_open(first_uri, first_source);
+    client.did_open(second_uri, second_source);
+    assert!(
+        client
+            .wait_for_diagnostics(|published| {
+                &published.uri == provider_uri
+                    && provider_error_lines(published) == [first_line, second_line]
+            })
+            .await,
+        "expected one error from each app, got {:?}",
+        client.diagnostics_for_uri(provider_uri)
+    );
+
+    if shared_body {
+        for (edited, leading_lines, positions) in [
+            (None, "", [2, 2]),
+            (Some(first_uri), "\n", [3, 2]),
+            (Some(second_uri), "\n\n", [3, 4]),
+        ] {
+            if let Some(uri) = edited {
+                client.clear_diagnostics();
+                client.did_change(uri, 2, &format!("{leading_lines}{first_source}"));
+            }
+            for (requester, line) in [first_uri, second_uri].into_iter().zip(positions) {
+                assert!(
+                    client
+                        .wait_for_diagnostics(|published| {
+                            if &published.uri != requester {
+                                return false;
+                            }
+                            let requests: Vec<_> = published
+                                .diagnostics
+                                .iter()
+                                .filter(|diagnostic| {
+                                    diagnostic.message == "derive requested here"
+                                        && diagnostic.related_information.as_ref().is_some_and(
+                                            |info| {
+                                                info.iter().any(|related| {
+                                                    &related.location.uri == provider_uri
+                                                })
+                                            },
+                                        )
+                                })
+                                .map(|diagnostic| diagnostic.range.start.line)
+                                .collect();
+                            requests == [line, line]
+                        })
+                        .await,
+                    "expected both shared errors to request {requester} on line {line}, got {:?}",
+                    client.diagnostics_for_uri(requester)
+                );
+            }
+        }
+    }
+    let removed_version = if shared_body { 3 } else { 2 };
+
+    let remaining_after_first = if shared_body {
+        vec![first_line, second_line]
+    } else {
+        vec![second_line]
+    };
+    client.clear_diagnostics();
+    client.did_change(first_uri, removed_version, "pub struct Subject {}");
+    assert!(
+        client
+            .wait_for_diagnostics(|published| {
+                &published.uri == provider_uri
+                    && provider_error_lines(published) == remaining_after_first
+            })
+            .await,
+        "removing the first derive should leave the second error, got {:?}",
+        client.diagnostics_for_uri(provider_uri)
+    );
+
+    let remaining_after_second = if shared_body {
+        vec![first_line, second_line]
+    } else {
+        Vec::new()
+    };
+    client.clear_diagnostics();
+    client.did_change(second_uri, removed_version, "pub struct Subject {}");
+    assert!(
+        client
+            .wait_for_diagnostics(|published| {
+                &published.uri == provider_uri
+                    && provider_error_lines(published) == remaining_after_second
+            })
+            .await,
+        "removing the remaining derive should clear the provider URI, got {:?}",
+        client.diagnostics_for_uri(provider_uri)
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn shared_evaluation_reports_each_request_and_tracks_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let provider = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+pub trait Value { fn get() -> u256 }
+pub struct Provider {}
+impl Derive<trait Value> for Provider {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let number: u256 = 1 / 0
+        quote { fn get() -> u256 { ${number} } }
+    }
+}
+"#;
+    let request = "use provider::{Value, Provider}\npub struct Subject {}\nimpl Value for Subject with (Provider)\n";
+    let independent = "fn unrelated() -> u256 { false }\n";
+    let first = format!("{request}{independent}");
+    let removed_first = format!("pub struct Subject {{}}\n{independent}");
+    let uris = write_shared_provider_workspace(&root, [provider, &first, request]);
+    let [provider_uri, first_uri, second_uri] = &uris;
+    let operation_line = provider
+        .lines()
+        .position(|line| line.contains("1 / 0"))
+        .unwrap() as u32;
+    let correct_publication = |published: &PublishedDiagnostics, expected: &[&Url]| {
+        if &published.uri != provider_uri {
+            return false;
+        }
+        let errors: Vec<_> = published
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
+            .collect();
+        let mut requesters = Vec::new();
+        for error in errors {
+            if error.range.start.line != operation_line
+                || !error.message.contains("division by zero")
+            {
+                return false;
+            }
+            let Some([related]) = error.related_information.as_deref() else {
+                return false;
+            };
+            if related.location.range.start.line != 2 {
+                return false;
+            }
+            requesters.push(&related.location.uri);
+        }
+        requesters.sort_unstable();
+        requesters.as_slice() == expected
+    };
+
+    let mut client = MockLspClient::start().await;
+    client
+        .initialize_at(Url::from_directory_path(&root).unwrap())
+        .await;
+    client.did_open(provider_uri, provider);
+    client.did_open(first_uri, &first);
+    client.did_open(second_uri, request);
+    let both = [first_uri, second_uri];
+    assert!(
+        client
+            .wait_for_diagnostics(|published| correct_publication(published, &both))
+            .await,
+        "expected distinct requests at the shared operation: {:?}",
+        client.diagnostics_for_uri(provider_uri)
+    );
+
+    let repairs: [(&Url, i32, &str, &[&Url]); 4] = [
+        (first_uri, 2, &removed_first, &[second_uri]),
+        (first_uri, 3, &first, &both),
+        (second_uri, 2, "pub struct Subject {}\n", &[first_uri]),
+        (second_uri, 3, request, &both),
+    ];
+    for (uri, version, text, expected) in repairs {
+        client.clear_diagnostics();
+        client.did_change(uri, version, text);
+        assert!(
+            client
+                .wait_for_diagnostics(|published| correct_publication(published, expected))
+                .await,
+            "editing {uri} should leave {expected:?}: {:?}",
+            client.diagnostics_for_uri(provider_uri)
+        );
+    }
+
+    client.clear_diagnostics();
+    client.did_change(provider_uri, 2, &provider.replace("1 / 0", "1 / 1"));
+    assert!(
+        client
+            .wait_for_diagnostics(|published| correct_publication(published, &[]))
+            .await,
+        "fixing the provider should clear both failures: {:?}",
+        client.diagnostics_for_uri(provider_uri)
+    );
+    assert!(
+        client
+            .wait_for_diagnostics(|published| {
+                &published.uri == first_uri
+                    && published.diagnostics.iter().any(|diagnostic| {
+                        diagnostic.code == Some(NumberOrString::String("8-0000".into()))
+                    })
+            })
+            .await,
+        "the independent authored error should remain: {:?}",
+        client.diagnostics_for_uri(first_uri)
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn moving_a_shared_provider_keeps_the_request_of_each_application() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let provider = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+pub trait Value { fn get() -> u256 }
+pub struct Provider {}
+impl Derive<trait Value> for Provider {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let number: u256 = 1 / 0
+        quote { fn get() -> u256 { ${number} } }
+    }
+}
+"#;
+    let request = "use provider::{Value, Provider}\npub struct Subject {}\nimpl Value for Subject with (Provider)\n";
+    let uris = write_shared_provider_workspace(&root, [provider, request, request]);
+    let [provider_uri, first_uri, second_uri] = &uris;
+    let original_line = provider
+        .lines()
+        .position(|line| line.contains("1 / 0"))
+        .unwrap() as u32;
+    let published_at = |published: &PublishedDiagnostics, operation_line: u32| {
+        if &published.uri != provider_uri {
+            return false;
+        }
+        let mut requesters = Vec::new();
+        for error in published
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
+        {
+            let Some([related]) = error.related_information.as_deref() else {
+                return false;
+            };
+            if error.range.start.line != operation_line || related.location.range.start.line != 2 {
+                return false;
+            }
+            requesters.push(&related.location.uri);
+        }
+        requesters.sort_unstable();
+        requesters == [first_uri, second_uri]
+    };
+
+    let mut client = MockLspClient::start().await;
+    client
+        .initialize_at(Url::from_directory_path(&root).unwrap())
+        .await;
+    client.did_open(provider_uri, provider);
+    client.did_open(first_uri, request);
+    client.did_open(second_uri, request);
+    assert!(
+        client
+            .wait_for_diagnostics(|published| published_at(published, original_line))
+            .await,
+        "expected both requests at the shared operation: {:?}",
+        client.diagnostics_for_uri(provider_uri)
+    );
+
+    for (version, leading_lines, shift) in [(2, "\n\n", 2), (3, "\n", 1), (4, "", 0)] {
+        client.clear_diagnostics();
+        client.did_change(provider_uri, version, &format!("{leading_lines}{provider}"));
+        assert!(
+            client
+                .wait_for_diagnostics(|published| published_at(published, original_line + shift))
+                .await,
+            "moving the provider by {shift} lines should keep both requests: {:?}",
+            client.diagnostics_for_uri(provider_uri)
+        );
+    }
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn package_generation_shares_one_view_for_diagnostics_hover_and_goto() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("provider/src")).unwrap();
+    std::fs::create_dir_all(root.join("app/src")).unwrap();
+    std::fs::write(
+        root.join("fe.toml"),
+        "[workspace]\nmembers = [\"provider\", \"app\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("provider/fe.toml"),
+        "[ingot]\nname = \"provider\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/fe.toml"),
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nprovider = { path = \"../provider\" }\n",
+    )
+    .unwrap();
+
+    let provider_source = r#"use core::derive::Derive
+use core::meta::{Code, Expr, Item, Type, field, field_count}
+
+pub trait Sum {
+    fn sum(self) -> u256
+}
+
+pub struct SumDerive {}
+
+impl Derive<trait Sum> for SumDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        var expr: Code<Expr> = quote { 0 }
+        var i: usize = 0
+        while i < field_count(ty) {
+            let f = field(ty, i)
+            expr = quote { ${expr} + self.${f} }
+            i = i + 1
+        }
+        quote {
+            fn sum(self) -> u256 {
+                ${expr}
+            }
+        }
+    }
+}
+"#;
+    let app_source = r#"use provider::{Sum, SumDerive}
+
+pub struct Pair {
+    pub a: u256,
+    pub b: u256,
+}
+
+impl Sum for Pair with (SumDerive)
+
+pub fn check(p: Pair) -> u256 {
+    p.sum()
+}
+"#;
+
+    let provider_uri = Url::from_file_path(root.join("provider/src/lib.fe")).unwrap();
+    let app_uri = Url::from_file_path(root.join("app/src/lib.fe")).unwrap();
+    std::fs::write(provider_uri.to_file_path().unwrap(), provider_source).unwrap();
+    std::fs::write(app_uri.to_file_path().unwrap(), app_source).unwrap();
+
+    let mut client = MockLspClient::start().await;
+    client
+        .initialize_at(Url::from_directory_path(&root).unwrap())
+        .await;
+
+    assert!(
+        client
+            .wait_for_diagnostics(|d| d.uri == app_uri && d.diagnostics.is_empty())
+            .await,
+        "expected clean diagnostics for derived package app, got: {:?}",
+        client.diagnostics_for_uri(&app_uri)
+    );
+
+    let sum_line = app_source
+        .lines()
+        .position(|line| line.contains("p.sum()"))
+        .unwrap() as u32;
+    let sum_col = app_source
+        .lines()
+        .nth(sum_line as usize)
+        .unwrap()
+        .find("sum")
+        .unwrap() as u32;
+    let hover = hover_at(&mut client, &app_uri, sum_line, sum_col).await;
+    assert!(
+        hover_text(&hover).contains("sum"),
+        "expected hover on package-derived method sum, got: {}",
+        hover_text(&hover)
+    );
+
+    let provider_ref_line = app_source
+        .lines()
+        .position(|line| line.contains("impl Sum for Pair with (SumDerive)"))
+        .unwrap() as u32;
+    let provider_ref_col = app_source
+        .lines()
+        .nth(provider_ref_line as usize)
+        .unwrap()
+        .find("SumDerive")
+        .unwrap() as u32;
+    let goto = client
+        .goto_definition(&app_uri, provider_ref_line, provider_ref_col)
+        .await
+        .expect("goto_definition failed")
+        .expect("expected definition location for SumDerive");
+    let target_uri = match goto {
+        GotoDefinitionResponse::Scalar(loc) => loc.uri,
+        GotoDefinitionResponse::Array(locs) => locs[0].uri.clone(),
+        GotoDefinitionResponse::Link(links) => links[0].target_uri.clone(),
+    };
+    assert_eq!(target_uri, provider_uri);
+
+    // Open provider before editing it so did_change updates the in-memory document.
+    client.clear_diagnostics();
+    client.did_open(&provider_uri, provider_source);
+    assert!(
+        client
+            .wait_for_diagnostics(|d| d.uri == provider_uri && d.diagnostics.is_empty())
+            .await,
+        "expected clean diagnostics after opening provider, got: {:?}",
+        client.diagnostics_for_uri(&provider_uri)
+    );
+
+    // 1. Wrong-signature edit (bool instead of u256) in the opened provider must
+    //    surface a diagnostic on either provider or app, and changing back must clear both.
+    client.clear_diagnostics();
+    let wrong_signature_provider = provider_source.replace(
+        "fn sum(self) -> u256 {\n                ${expr}\n            }",
+        "fn sum(self) -> bool {\n                true\n            }",
+    );
+    client.did_change(&provider_uri, 2, &wrong_signature_provider);
+    assert!(
+        client
+            .wait_for_diagnostics(|d| {
+                (d.uri == provider_uri || d.uri == app_uri)
+                    && d.diagnostics
+                        .iter()
+                        .any(|diag| diag.severity == Some(DiagnosticSeverity::ERROR))
+            })
+            .await,
+        "expected wrong-signature diagnostic on provider or app after editing provider, got provider={:?}, app={:?}",
+        client.diagnostics_for_uri(&provider_uri),
+        client.diagnostics_for_uri(&app_uri)
+    );
+
+    client.clear_diagnostics();
+    client.did_change(&provider_uri, 3, provider_source);
+    assert!(
+        client
+            .wait_for_diagnostics(|d| {
+                d.uri == provider_uri
+                    && !d
+                        .diagnostics
+                        .iter()
+                        .any(|diag| diag.severity == Some(DiagnosticSeverity::ERROR))
+            })
+            .await,
+        "expected provider diagnostics to clear after restoring signature, got: {:?}",
+        client.diagnostics_for_uri(&provider_uri)
+    );
+    assert!(
+        client
+            .wait_for_diagnostics(|d| {
+                d.uri == app_uri
+                    && !d
+                        .diagnostics
+                        .iter()
+                        .any(|diag| diag.severity == Some(DiagnosticSeverity::ERROR))
+            })
+            .await,
+        "expected app diagnostics to clear after restoring signature, got: {:?}",
+        client.diagnostics_for_uri(&app_uri)
+    );
+    let repaired_hover = hover_at(&mut client, &app_uri, sum_line, sum_col).await;
+    assert!(
+        hover_text(&repaired_hover).contains("sum"),
+        "expected hover after signature repair, got: {}",
+        hover_text(&repaired_hover)
+    );
+
+    // 2. Omission edit (empty<Item>()) must surface a missing-method error on app,
+    //    and restoring provider must clear app diagnostics again.
+    client.clear_diagnostics();
+    let omitted_method_provider = provider_source
+        .replace(
+            "use core::meta::{Code, Expr, Item, Type, field, field_count}",
+            "use core::meta::{Code, Item, Type, empty}",
+        )
+        .replace(
+            "        var expr: Code<Expr> = quote { 0 }\n        var i: usize = 0\n        while i < field_count(ty) {\n            let f = field(ty, i)\n            expr = quote { ${expr} + self.${f} }\n            i = i + 1\n        }\n        quote {\n            fn sum(self) -> u256 {\n                ${expr}\n            }\n        }",
+            "        empty<Item>()",
+        );
+    client.did_change(&provider_uri, 4, &omitted_method_provider);
+    assert!(
+        client
+            .wait_for_diagnostics(|d| {
+                d.uri == app_uri
+                    && d.diagnostics
+                        .iter()
+                        .any(|diag| diag.severity == Some(DiagnosticSeverity::ERROR))
+            })
+            .await,
+        "expected dependent package diagnostics after omitting derived method, got: {:?}",
+        client.diagnostics_for_uri(&app_uri)
+    );
+
+    client.clear_diagnostics();
+    client.did_change(&provider_uri, 5, provider_source);
+    assert!(
+        client
+            .wait_for_diagnostics(|d| {
+                d.uri == app_uri
+                    && !d
+                        .diagnostics
+                        .iter()
+                        .any(|diag| diag.severity == Some(DiagnosticSeverity::ERROR))
+            })
+            .await,
+        "expected app diagnostics to clear after restoring omitted method, got: {:?}",
+        client.diagnostics_for_uri(&app_uri)
+    );
+
+    client.shutdown().await;
 }

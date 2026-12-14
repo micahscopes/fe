@@ -1,0 +1,20 @@
+use ingot::meta::{Code, Item, Type, Where, empty}
+
+/// Compiler-checked derive provider protocol keyed by a written trait family.
+///
+/// Stage 1 (`interface`) produces associated types and shapes before global
+/// coherence and body checking. Stage 2 (`derive`) produces functions and
+/// constants against the closed interface.
+pub trait Derive<P: * -> Constraint> {
+    const fn requires(_ subject: Type) -> Code<Where> {
+        empty<Where>()
+    }
+
+    const fn interface(_ subject: Type) -> Code<Item> {
+        empty<Item>()
+    }
+
+    const fn derive(_ subject: Type) -> Code<Item> {
+        empty<Item>()
+    }
+}

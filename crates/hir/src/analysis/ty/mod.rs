@@ -3,7 +3,7 @@ use crate::analysis::ty::effects::{ResolvedEffectKey, resolve_effect_key};
 use crate::analysis::ty::trait_resolution::{
     GoalSatisfiability, PredicateListId, TraitSolveCx, goal_holds, is_goal_satisfiable,
 };
-use crate::analysis::ty::ty_check::EffectParamOwner;
+use crate::analysis::ty::ty_check::{AuthoredOperation, BodyOwner, EffectParamOwner};
 use crate::core::adt_lower::lower_adt;
 use crate::core::hir_def::{
     GenericParamOwner, IdentId, ItemKind, PathId, TopLevelMod, Trait, TypeAlias,
@@ -18,10 +18,9 @@ use smallvec1::SmallVec;
 use trait_def::impls_for_trait_def;
 use trait_resolution::constraint::super_trait_cycle;
 use ty_def::{BorrowKind, InvalidCause, TyData, TyId};
-use ty_lower::{collect_generic_params, lower_hir_ty, lower_type_alias};
+use ty_lower::{lower_hir_ty, lower_type_alias};
 
 use crate::analysis::name_resolution::{PathRes, resolve_path};
-use crate::analysis::semantic::ConstUsePolicy;
 use crate::analysis::{
     HirAnalysisDb, analysis_pass::ModuleAnalysisPass, diagnostics::DiagnosticVoucher,
 };
@@ -260,6 +259,33 @@ fn copy_impl_self_may_match<'db>(
 }
 
 /// An analysis pass for type definitions.
+pub(crate) fn adt_cycle_diagnostic<'db>(
+    db: &'db dyn HirAnalysisDb,
+    adt: AdtDef<'db>,
+) -> Option<TyLowerDiag<'db>> {
+    // An `#[abi]` struct's ABI type holds its fields' wherever their
+    // values keep them.
+    let cycle = match adt.adt_ref(db) {
+        AdtRef::Struct(struct_)
+            if matches!(
+                struct_.origin(db),
+                HirOrigin::Desugared(DesugaredOrigin::AbiStruct(_))
+            ) =>
+        {
+            adt.recursive_cycle_through_arguments(db)
+        }
+        _ => adt.recursive_cycle(db),
+    };
+    if let Some(cycle) = cycle {
+        Some(TyLowerDiag::RecursiveType(cycle))
+    } else {
+        ingot_growing_cycles(db, adt.ingot(db))
+            .cycles
+            .get(&adt)
+            .map(|cycle| TyLowerDiag::GrowingRecursiveType(cycle.clone()))
+    }
+}
+
 pub struct AdtDefAnalysisPass {}
 
 impl ModuleAnalysisPass for AdtDefAnalysisPass {
@@ -277,7 +303,6 @@ impl ModuleAnalysisPass for AdtDefAnalysisPass {
 
         let mut diags = vec![];
         let mut cycle_participants = FxHashSet::<AdtDef<'db>>::default();
-        let growing = ingot_growing_cycles(db, top_mod.ingot(db));
 
         for adt_ref in adts {
             diags.extend(adt_ref.diags(db).into_iter().map(|d| d.to_voucher()));
@@ -285,24 +310,11 @@ impl ModuleAnalysisPass for AdtDefAnalysisPass {
             if cycle_participants.contains(&adt) {
                 continue;
             }
-            // An `#[abi]` struct's ABI type holds its fields' wherever their
-            // values keep them.
-            let cycle = match adt_ref {
-                AdtRef::Struct(struct_)
-                    if matches!(
-                        struct_.origin(db),
-                        HirOrigin::Desugared(DesugaredOrigin::AbiStruct(_))
-                    ) =>
-                {
-                    adt.recursive_cycle_through_arguments(db)
+            if let Some(diagnostic) = adt_cycle_diagnostic(db, adt) {
+                if let TyLowerDiag::RecursiveType(cycle) = &diagnostic {
+                    cycle_participants.extend(cycle.iter().map(|m| m.adt));
                 }
-                _ => adt.recursive_cycle(db),
-            };
-            if let Some(cycle) = cycle {
-                diags.push(Box::new(TyLowerDiag::RecursiveType(cycle.clone())) as _);
-                cycle_participants.extend(cycle.iter().map(|m| m.adt));
-            } else if let Some(cycle) = growing.cycles.get(&adt) {
-                diags.push(Box::new(TyLowerDiag::GrowingRecursiveType(cycle.clone())) as _);
+                diags.push(Box::new(diagnostic) as _);
             }
         }
         diags
@@ -379,7 +391,38 @@ fn walk<'db>(
     diags
 }
 
-pub struct BodyAnalysisPass {}
+#[derive(Default)]
+pub struct BodyAnalysisPass {
+    pub(super) checked_operations: FxHashSet<AuthoredOperation>,
+}
+
+impl BodyAnalysisPass {
+    fn already_checked<'db>(&self, db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> bool {
+        !self.checked_operations.is_empty()
+            && owner.authored_identity(db).is_some_and(|source| {
+                self.checked_operations
+                    .contains(&AuthoredOperation::Body(source))
+            })
+    }
+
+    fn member_diagnostic<'db>(
+        db: &'db dyn HirAnalysisDb,
+        implementation: Option<crate::hir_def::ImplTrait<'db>>,
+        diagnostic: &diagnostics::FuncBodyDiag<'db>,
+    ) -> Box<dyn DiagnosticVoucher + 'db> {
+        let diagnostic = diagnostic.to_voucher();
+        if let Some(implementation) = implementation
+            && implementation.derive_provider(db).is_some()
+        {
+            Box::new(crate::analysis::diagnostics::WithDeriveRequest {
+                diagnostic,
+                request: implementation.span().into(),
+            })
+        } else {
+            diagnostic
+        }
+    }
+}
 
 fn events_with_indexed_dynamic_fields<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -610,8 +653,19 @@ impl ModuleAnalysisPass for BodyAnalysisPass {
                 _ => true,
             })
         {
+            if self.already_checked(db, BodyOwner::Func(*func, None)) {
+                continue;
+            }
             let (body_diags, _) = ty_check::check_func_body(db, *func);
-            diags.extend(body_diags.iter().map(|diag| diag.to_voucher()));
+            let implementation = match func.scope().parent_item(db) {
+                Some(ItemKind::ImplTrait(implementation)) => Some(implementation),
+                _ => None,
+            };
+            diags.extend(
+                body_diags
+                    .iter()
+                    .map(|diag| Self::member_diagnostic(db, implementation, diag)),
+            );
         }
 
         diags.extend(
@@ -624,7 +678,7 @@ impl ModuleAnalysisPass for BodyAnalysisPass {
         );
 
         diags.extend(
-            ty_check::check_declared_type_requirements(db, top_mod)
+            ty_check::check_declared_type_requirements(db, top_mod, &self.checked_operations)
                 .iter()
                 .map(|diag| diag.to_voucher()),
         );
@@ -638,8 +692,12 @@ impl ModuleAnalysisPass for BodyAnalysisPass {
                     _ => None,
                 })
                 .flat_map(|const_| {
-                    ty_check::check_const_body(db, const_)
-                        .0
+                    let body_diagnostics = if self.already_checked(db, BodyOwner::Const(const_)) {
+                        &[][..]
+                    } else {
+                        ty_check::check_const_body(db, const_).0.as_slice()
+                    };
+                    body_diagnostics
                         .iter()
                         .chain(ty_check::check_const_value(db, const_))
                 })
@@ -656,8 +714,11 @@ impl ModuleAnalysisPass for BodyAnalysisPass {
                     }
                     _ => true,
                 })
-                .flat_map(|impl_trait| ty_check::check_impl_trait_const_bodies(db, *impl_trait))
-                .map(|diag| diag.to_voucher()),
+                .flat_map(|&impl_trait| {
+                    ty_check::check_impl_trait_const_bodies(db, impl_trait)
+                        .iter()
+                        .map(move |diag| Self::member_diagnostic(db, Some(impl_trait), diag))
+                }),
         );
 
         diags.extend(
@@ -694,25 +755,12 @@ impl ModuleAnalysisPass for BodyAnalysisPass {
             // Consts on generic impls have legitimately parametric values
             // (e.g. `256 / BITS`), validated per instantiation; only flag a
             // non-evaluable body, not a type-level result.
-            let policy = if collect_generic_params(db, impl_.into())
-                .params(db)
-                .is_empty()
+            for ty_check::DeclarationEvaluation {
+                body,
+                expected: expected_ty,
+                policy,
+            } in ty_check::inherent_impl_const_bodies(db, impl_)
             {
-                ConstUsePolicy::RequireValue
-            } else {
-                ConstUsePolicy::AllowDependent
-            };
-            for c in impl_.assoc_consts(db) {
-                let (Some(body), Some(expected_ty)) = (c.value_body(db), c.ty(db)) else {
-                    continue;
-                };
-                let expected_ty = if c.hir_ty(db).is_some_and(|hir_ty| {
-                    ty_check::written_type_bounds(db, impl_.into()).is_ill_formed(hir_ty)
-                }) {
-                    TyId::invalid(db, InvalidCause::Other)
-                } else {
-                    expected_ty
-                };
                 let (body_diags, _) = ty_check::check_anon_const_body(db, body, expected_ty);
                 diags.extend(body_diags.iter().map(|diag| diag.to_voucher()));
                 // CTFE-validate the value, but only when it type-checks cleanly
@@ -1043,7 +1091,10 @@ pub(crate) fn instantiate_trait_self<'db>(
 }
 
 /// An analysis pass for trait definitions.
-pub struct TraitAnalysisPass {}
+#[derive(Default)]
+pub struct TraitAnalysisPass {
+    pub(super) checked_operations: FxHashSet<AuthoredOperation>,
+}
 
 impl ModuleAnalysisPass for TraitAnalysisPass {
     fn run_on_module<'db>(
@@ -1062,7 +1113,12 @@ impl ModuleAnalysisPass for TraitAnalysisPass {
                 diags.push(Box::new(TraitLowerDiag::CyclicSuperTraits(cycle.clone())) as _);
                 cycle_participants.extend(cycle.iter());
             }
-            diags.extend(hir_trait.diags(db).into_iter().map(|d| d.to_voucher()))
+            diags.extend(
+                hir_trait
+                    .diags_with_checked_operations(db, &self.checked_operations)
+                    .into_iter()
+                    .map(|d| d.to_voucher()),
+            )
         }
         diags
     }
@@ -1086,7 +1142,10 @@ impl ModuleAnalysisPass for ImplAnalysisPass {
 }
 
 /// An analysis pass for `ImplTrait'.
-pub struct ImplTraitAnalysisPass {}
+#[derive(Default)]
+pub struct ImplTraitAnalysisPass {
+    pub(super) checked_operations: FxHashSet<AuthoredOperation>,
+}
 
 impl ModuleAnalysisPass for ImplTraitAnalysisPass {
     fn run_on_module<'db>(
@@ -1095,20 +1154,125 @@ impl ModuleAnalysisPass for ImplTraitAnalysisPass {
         top_mod: TopLevelMod<'db>,
     ) -> Vec<Box<dyn DiagnosticVoucher + 'db>> {
         let reported_at_source = generated_abi_reported_at_source(db, top_mod);
+        // A file with parse errors is not prepared; its headers are not
+        // reported as unprepared beside the parse errors.
+        let parse_errors = !crate::lower::parse_file_impl(db, top_mod).errors.is_empty();
         top_mod
             .all_impl_traits(db)
             .iter()
             .filter(|&&impl_trait| reports_impl_trait(db, top_mod, &reported_at_source, impl_trait))
             .flat_map(|impl_trait| {
-                impl_trait
-                    .diags(db)
+                if crate::core::meta::is_unfulfilled_derive_request(db, *impl_trait) {
+                    if let common::ingot::Stage::Diagnostics { headers_checked } = top_mod.stage(db)
+                    {
+                        if headers_checked {
+                            return Vec::new();
+                        }
+                        let mut diagnostics = impl_trait.written_impl_clause_diags(db);
+                        if AuthoredOperation::impl_header(db, *impl_trait)
+                            .is_none_or(|operation| !self.checked_operations.contains(&operation))
+                        {
+                            diagnostics.extend(crate::core::meta::written_derive_header_diags(
+                                db,
+                                *impl_trait,
+                                impl_trait.candidate_derive_trait_inst(db).err(),
+                            ));
+                        }
+                        return diagnostics
+                            .into_iter()
+                            .map(|diag| diag.to_voucher())
+                            .collect();
+                    }
+                    if parse_errors {
+                        return Vec::new();
+                    }
+                    return vec![
+                        diagnostics::TyDiagCollection::Impl(
+                            diagnostics::ImplDiag::UnfulfilledDeriveRequest {
+                                primary: impl_trait.span().into(),
+                            },
+                        )
+                        .to_voucher(),
+                    ];
+                }
+                let own_diags = if !self.checked_operations.is_empty()
+                    && AuthoredOperation::impl_header(db, *impl_trait)
+                        .is_some_and(|operation| self.checked_operations.contains(&operation))
+                {
+                    Vec::new()
+                } else {
+                    impl_trait.diags(db)
+                };
+                let mut impl_diags: Vec<_> = own_diags
                     .into_iter()
+                    .filter(|diag| {
+                        if self.checked_operations.is_empty() {
+                            return true;
+                        }
+                        if let diagnostics::TyDiagCollection::TraitLower(
+                            TraitLowerDiag::ConflictTraitImpl {
+                                primary,
+                                conflict_with,
+                            },
+                        ) = diag
+                        {
+                            return AuthoredOperation::impl_conflict(db, *primary, *conflict_with)
+                                .is_none_or(|operation| {
+                                    !self.checked_operations.contains(&operation)
+                                });
+                        }
+                        let diagnostics::TyDiagCollection::Ty(
+                            TyLowerDiag::FamilyNonPlainConstParam {
+                                trait_,
+                                param_idx,
+                                span,
+                                ..
+                            },
+                        ) = diag
+                        else {
+                            return true;
+                        };
+                        !AuthoredOperation::family_formation(db, *impl_trait, *trait_, *param_idx)
+                            .is_some_and(|operation| {
+                                self.checked_operations.contains(&operation)
+                                    && impl_trait
+                                        .hir_trait_ref(db)
+                                        .to_opt()
+                                        .and_then(|reference| reference.path(db).to_opt())
+                                        .is_some_and(|outer| {
+                                            *span
+                                                == crate::core::meta::provider_family_argument_span(
+                                                    db,
+                                                    *impl_trait,
+                                                    outer,
+                                                )
+                                        })
+                            })
+                    })
                     .map(|diag| diag.to_voucher())
                     .chain(
                         ty_check::check_impl_trait_row_effect_keys(db, *impl_trait)
                             .into_iter()
                             .map(|diag| diag.to_voucher()),
                     )
+                    .collect();
+                if let Some(requires_fn) =
+                    crate::core::meta::derive_requires_override(db, *impl_trait)
+                    && !BodyOwner::func(db, requires_fn)
+                        .authored_identity(db)
+                        .is_some_and(|source| {
+                            self.checked_operations
+                                .contains(&AuthoredOperation::DeriveRequires(source))
+                        })
+                {
+                    impl_diags.push(
+                        diagnostics::TyDiagCollection::Impl(
+                            crate::core::meta::derive_requires_diagnostic(requires_fn, *impl_trait),
+                        )
+                        .to_voucher(),
+                    );
+                }
+                impl_diags
             })
             .collect()
     }

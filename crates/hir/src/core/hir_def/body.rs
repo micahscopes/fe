@@ -3,7 +3,7 @@
 // that may take many arguments depending on the number of fields in the struct.
 #![allow(clippy::too_many_arguments)]
 
-use std::hash::Hash;
+use std::{collections::BTreeMap, hash::Hash};
 
 use cranelift_entity::{EntityRef, PrimaryMap, SecondaryMap};
 use parser::ast::{self, prelude::*};
@@ -12,7 +12,7 @@ use salsa::SalsaValue;
 
 use super::{
     Cond, CondId, Expr, ExprId, Func, ItemKind, Partial, Pat, PatId, Stmt, StmtId, TopLevelMod,
-    TrackedItemId,
+    TrackedItemId, TypeId,
     scope_graph::{ScopeGraph, ScopeId},
 };
 use crate::{
@@ -48,14 +48,94 @@ pub struct Body<'db> {
     /// with its module.
     #[returns(copy)]
     pub(crate) lazy_func: Option<Func<'db>>,
+    /// The module whose syntax `source_map` and `origin` point into, and the
+    /// quotations that wrote and placed the code of this body.
+    pub quote_origins: QuoteOrigins<'db>,
 
     pub(crate) source_map: BodySourceMap,
     pub(crate) origin: HirOrigin<ast::Expr>,
 }
 
+/// Where the syntax of a body came from, and which quotations wrote and placed
+/// it. Generated code is written by the package of the quotation that holds its
+/// text. A fragment that another quotation splices keeps its own writer, and
+/// each quotation around it placed the fragment into the code that runs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub struct QuoteOrigins<'db> {
+    pub syntax_top_mod: TopLevelMod<'db>,
+    pub frames: Vec<TopLevelMod<'db>>,
+    pub spliced: Vec<(ExprId, Vec<TopLevelMod<'db>>)>,
+    pub spliced_pats: Vec<(PatId, Vec<TopLevelMod<'db>>)>,
+    pub(crate) fields: ReflectedFields<'db>,
+}
+
+/// Typed uses that came from field splices, rather than written field names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct ReflectedFields<'db> {
+    pub projections: BTreeMap<ExprId, FieldSplice<'db>>,
+    pub initializers: BTreeMap<ExprId, FieldSplice<'db>>,
+    pub patterns: BTreeMap<PatId, FieldSplice<'db>>,
+    pub references: BTreeMap<ExprId, (FieldSplice<'db>, Option<PatId>)>,
+    /// A generated binding's destructuring pattern and component ordinal.
+    pub bindings: BTreeMap<PatId, (PatId, usize)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct FieldSplice<'db> {
+    pub owner: TypeId<'db>,
+    pub variant: Option<usize>,
+    pub index: usize,
+    pub site: FieldSpliceSite,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub struct FieldSpliceSite {
+    pub file: common::file::File,
+    pub range: parser::TextRange,
+}
+
+impl<'db> QuoteOrigins<'db> {
+    pub fn chain(&self, expr: ExprId) -> &[TopLevelMod<'db>] {
+        self.spliced
+            .binary_search_by_key(&expr.index(), |(spliced, _)| spliced.index())
+            .map_or(&self.frames, |index| &self.spliced[index].1)
+    }
+
+    pub fn pat_chain(&self, pat: PatId) -> &[TopLevelMod<'db>] {
+        self.spliced_pats
+            .binary_search_by_key(&pat.index(), |(spliced, _)| spliced.index())
+            .map_or(&self.frames, |index| &self.spliced_pats[index].1)
+    }
+}
+
 impl<'db> Body<'db> {
     pub fn span(self) -> LazyBodySpan<'db> {
         LazyBodySpan::new(self)
+    }
+
+    pub fn syntax_top_mod(self, db: &'db dyn HirDb) -> TopLevelMod<'db> {
+        self.quote_origins(db).syntax_top_mod
+    }
+
+    pub fn expr_quote_chain(self, db: &'db dyn HirDb, expr: ExprId) -> Vec<TopLevelMod<'db>> {
+        match self.quote_origins(db).chain(expr) {
+            [] => vec![self.syntax_top_mod(db)],
+            chain => chain.to_vec(),
+        }
+    }
+
+    pub fn pat_quote_chain(self, db: &'db dyn HirDb, pat: PatId) -> Vec<TopLevelMod<'db>> {
+        match self.quote_origins(db).pat_chain(pat) {
+            [] => vec![self.syntax_top_mod(db)],
+            chain => chain.to_vec(),
+        }
+    }
+
+    pub fn quote_chain(self, db: &'db dyn HirDb) -> Vec<TopLevelMod<'db>> {
+        match &self.quote_origins(db).frames[..] {
+            [] => vec![self.syntax_top_mod(db)],
+            chain => chain.to_vec(),
+        }
     }
 
     pub fn scope(self) -> ScopeId<'db> {
@@ -201,6 +281,15 @@ pub struct BodySourceMap {
     pub stmt_map: SourceNodeMap<ast::Stmt, StmtId>,
     pub expr_map: SourceNodeMap<ast::Expr, ExprId>,
     pub pat_map: SourceNodeMap<ast::Pat, PatId>,
+    pub quote_mods: Vec<u16>,
+    /// Open names of spliced quotes bound only by bare pattern names.
+    pub open_name_binders: Vec<OpenNameBinders>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct OpenNameBinders {
+    pub name: String,
+    pub pats: Vec<PatId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -210,6 +299,7 @@ where
     Node: EntityRef,
 {
     pub node_to_source: SecondaryMap<Node, HirOrigin<Ast>>,
+    pub node_to_quote_mod: SecondaryMap<Node, Option<u16>>,
 }
 
 impl<Ast, Node> SourceNodeMap<Ast, Node>
@@ -218,11 +308,25 @@ where
     Node: EntityRef,
 {
     pub(crate) fn insert(&mut self, node: Node, ast: HirOrigin<Ast>) {
+        self.insert_with_quote_mod(node, ast, None);
+    }
+
+    pub(crate) fn insert_with_quote_mod(
+        &mut self,
+        node: Node,
+        ast: HirOrigin<Ast>,
+        quote_mod: Option<u16>,
+    ) {
         self.node_to_source[node] = ast;
+        self.node_to_quote_mod[node] = quote_mod;
     }
 
     pub(crate) fn node_to_source(&self, node: Node) -> &HirOrigin<Ast> {
         &self.node_to_source[node]
+    }
+
+    pub(crate) fn node_to_quote_mod(&self, node: Node) -> Option<u16> {
+        self.node_to_quote_mod[node]
     }
 }
 
@@ -234,6 +338,7 @@ where
     fn default() -> Self {
         Self {
             node_to_source: SecondaryMap::new(),
+            node_to_quote_mod: SecondaryMap::new(),
         }
     }
 }

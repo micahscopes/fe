@@ -19,11 +19,13 @@ use thin_vec::ThinVec;
 
 use super::effect_env as keyed_effect_env;
 use super::owner::BodyOwner;
+use super::reflected_field::FieldOwnerComparison;
 use super::{
     BuiltinOp, Callable, ConstIntrinsicKind, ConstRef, SemanticExprLowering, SumShapeOp, TyChecker,
     TypedBody, TypedBodyTables, ValuePathRef, callable::EffectProviderSpecialization,
     const_requirements::PathRequirements, stmt::ForLoopPlan, written_type_bounds,
 };
+use crate::analysis::semantic::{PackageEvidence, SemOrigin};
 use crate::analysis::ty::pattern_ir::{
     PatternAnalysisStatus, PatternStore, ValidatedPat, ValidatedPatId,
 };
@@ -226,6 +228,8 @@ pub(crate) struct TyCheckEnv<'db> {
     place_entries: FxHashSet<ExprId>,
     /// The expressions of type `!` typed as their context's type.
     never_coercions: FxHashSet<ExprId>,
+    /// The newtype layers that each cast sees through (`TyChecker::accept_cast`).
+    cast_layers: FxHashMap<ExprId, super::CastLayers>,
     /// The tuples that are unsafe splits (`check_unsafe_split`).
     unsafe_splits: FxHashSet<ExprId>,
     /// The tuples passed to product parameters, a part each.
@@ -254,6 +258,21 @@ pub(crate) struct TyCheckEnv<'db> {
     /// expression or pattern whose path it is. They are checked once
     /// inference has found the arguments it supplies.
     path_bounds: Vec<(DynLazySpan<'db>, TraitInstId<'db>)>,
+
+    /// Alias bounds and written associated-type projections recorded while
+    /// resolving the body's paths, retained on `TypedBody` for unsafe-impl
+    /// reliance checking.
+    path_trust_goals: Vec<TraitInstId<'db>>,
+
+    /// The constants written in types in the body's paths (array lengths and
+    /// constant arguments, as constant types), whose evaluation runs the code
+    /// they name.
+    path_consts: Vec<TyId<'db>>,
+
+    /// The unsafe code that compile-time evaluations made while typing the
+    /// body used, each with the place that asked for the value, retained on
+    /// `TypedBody` for the unsafe trust check.
+    ctfe_evidence: std::cell::RefCell<Vec<(SemOrigin<'db>, PackageEvidence<'db>)>>,
 }
 
 /// A closure expression's parameters and captured bindings, in the order of
@@ -294,6 +313,26 @@ pub(super) struct ClosureExpectation<'db> {
 }
 
 impl<'db> TyCheckEnv<'db> {
+    /// Records a constant written in a type in the body, unevaluated.
+    pub(super) fn record_path_const(
+        &mut self,
+        const_ty: crate::analysis::ty::const_ty::ConstTyId<'db>,
+    ) {
+        self.path_consts.push(TyId::const_ty(self.db, const_ty));
+    }
+
+    /// Records that evaluating a constant for the code at `origin` used the
+    /// unsafe code in `evidence`.
+    pub(super) fn record_ctfe_evidence(
+        &self,
+        origin: SemOrigin<'db>,
+        evidence: PackageEvidence<'db>,
+    ) {
+        if !evidence.is_empty() {
+            self.ctfe_evidence.borrow_mut().push((origin, evidence));
+        }
+    }
+
     pub(super) fn new(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> Result<Self, ()> {
         let Some(body) = owner.body(db) else {
             return Err(());
@@ -370,6 +409,7 @@ impl<'db> TyCheckEnv<'db> {
             inspected_places: FxHashSet::default(),
             place_entries: FxHashSet::default(),
             never_coercions: FxHashSet::default(),
+            cast_layers: FxHashMap::default(),
             unsafe_splits: FxHashSet::default(),
             product_args: FxHashSet::default(),
             value_calls: FxHashSet::default(),
@@ -380,6 +420,9 @@ impl<'db> TyCheckEnv<'db> {
             for_loop_plans: SecondaryMap::new(),
             path_applications: Vec::new(),
             path_bounds: Vec::new(),
+            path_trust_goals: Vec::new(),
+            path_consts: Vec::new(),
+            ctfe_evidence: Default::default(),
         };
 
         env.enter_scope(body.expr(db));
@@ -749,12 +792,32 @@ impl<'db> TyCheckEnv<'db> {
         let PathRequirements {
             applications,
             bounds,
+            projections,
+            alias_uses,
+            consts,
         } = requirements;
         self.path_applications.extend(
             applications
                 .into_iter()
                 .map(|application| (site.clone(), application)),
         );
+        self.path_trust_goals.extend(bounds.iter().copied());
+        self.path_trust_goals.extend(projections);
+        self.path_consts.extend(
+            consts
+                .into_iter()
+                .map(|const_ty| TyId::const_ty(self.db, const_ty)),
+        );
+        for (alias, args) in alias_uses {
+            self.path_consts
+                .extend(super::const_requirements::alias_consts(
+                    self.db, alias, &args,
+                ));
+            self.path_trust_goals
+                .extend(super::const_requirements::alias_trust_goals(
+                    self.db, alias, &args,
+                ));
+        }
         self.path_bounds
             .extend(bounds.into_iter().map(|bound| (site.clone(), bound)));
     }
@@ -1021,6 +1084,11 @@ impl<'db> TyCheckEnv<'db> {
         } else {
             self.never_coercions.remove(&expr);
         }
+    }
+
+    /// Records the newtype layers that the cast `expr` sees through.
+    pub(super) fn register_cast_layers(&mut self, expr: ExprId, layers: super::CastLayers) {
+        self.cast_layers.insert(expr, layers);
     }
 
     pub(super) fn register_builtin_op(&mut self, expr: ExprId, op: BuiltinOp) {
@@ -1469,6 +1537,11 @@ impl<'db> TyCheckEnv<'db> {
         self.expr_stack.pop();
     }
 
+    /// The expression being checked.
+    pub(super) fn current_expr(&self) -> Option<ExprId> {
+        self.expr_stack.last().copied()
+    }
+
     pub(super) fn parent_expr(&self) -> Option<ExprId> {
         self.expr_stack.iter().nth_back(1).copied()
     }
@@ -1658,6 +1731,14 @@ impl<'db> TyCheckEnv<'db> {
         );
     }
 
+    pub(super) fn register_quote_splice(&mut self, splice: QuoteSpliceCheck<'db>) {
+        self.deferred.push(DeferredTask::QuoteSplice(splice))
+    }
+
+    pub(super) fn register_field_owner(&mut self, comparison: FieldOwnerComparison<'db>) {
+        self.deferred.push(DeferredTask::FieldOwner(comparison))
+    }
+
     pub(super) fn register_type_equality(&mut self, equality: TypeEquality<'db>) {
         self.deferred.push(DeferredTask::TypeEquality(equality))
     }
@@ -1762,6 +1843,12 @@ impl<'db> TyCheckEnv<'db> {
         self.path_applications
             .iter_mut()
             .for_each(|(_, ty)| *ty = ty.fold_with(self.db, &mut prober));
+        self.path_trust_goals
+            .iter_mut()
+            .for_each(|goal| *goal = goal.fold_with(self.db, &mut prober));
+        self.path_consts
+            .iter_mut()
+            .for_each(|written| *written = written.fold_with(self.db, &mut prober));
         let mut expr_place = SecondaryMap::new();
         let mut expr_places: PrimaryMap<super::ExprPlaceId, Place<'db>> = PrimaryMap::new();
         for expr in self.body.exprs(self.db).keys() {
@@ -1796,7 +1883,9 @@ impl<'db> TyCheckEnv<'db> {
             expr_ty: self.expr_ty,
             yield_shapes: self.yield_shapes,
             place_entries: self.place_entries,
+            unsafe_ops: Vec::new(),
             never_coercions: self.never_coercions,
+            cast_layers: self.cast_layers,
             unsafe_splits: self.unsafe_splits,
             product_args: self.product_args,
             value_calls: self.value_calls,
@@ -1825,6 +1914,9 @@ impl<'db> TyCheckEnv<'db> {
             expr_place,
             expr_places,
             path_applications: self.path_applications,
+            path_trust_goals: self.path_trust_goals,
+            path_consts: self.path_consts,
+            ctfe_evidence: self.ctfe_evidence.into_inner(),
         }
         .into()
     }
@@ -2767,6 +2859,16 @@ pub(super) enum DeferredTask<'db> {
     Effects(PendingEffects<'db>),
     Negation(PendingNegation),
     TypeEquality(TypeEquality<'db>),
+    FieldOwner(FieldOwnerComparison<'db>),
+    QuoteSplice(QuoteSpliceCheck<'db>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct QuoteSpliceCheck<'db> {
+    pub slot: crate::core::meta::HoleSlot,
+    pub operand: ExprId,
+    pub scope: ScopeId<'db>,
+    pub assumptions: PredicateListId<'db>,
 }
 
 #[derive(Debug, Clone)]

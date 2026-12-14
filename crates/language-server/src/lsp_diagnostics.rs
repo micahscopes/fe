@@ -1,19 +1,24 @@
-use async_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range, Url};
+use async_lsp::lsp_types::{
+    Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, Location, Position, Range, Url,
+};
 use camino::Utf8Path;
 use codespan_reporting::files as cs_files;
 use common::{
-    diagnostics::{CompleteDiagnostic, cmp_complete_diagnostics},
+    InputDb,
+    diagnostics::{CompleteDiagnostic, Span, SpanKind, cmp_complete_diagnostics},
     file::{File, IngotFileKind},
     ingot::IngotKind,
 };
 use driver::DriverDataBase;
 use hir::Ingot;
-use hir::analysis::initialize_analysis_pass;
+use hir::analysis::{
+    initialize_analysis_pass_with_checked_operations, ty::ty_check::AuthoredOperation,
+};
 use hir::hir_def::HirIngot;
 use hir::lower::map_file_to_mod;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::util::diag_to_lsp;
+use crate::util::{diag_to_lsp, to_lsp_range_from_span};
 
 /// Test-only latch: set to `true` to force the next
 /// `handle_files_need_diagnostics` call to panic (simulating an analysis-pass
@@ -27,22 +32,41 @@ use crate::util::diag_to_lsp;
 pub(crate) static FORCE_DIAGNOSTIC_PANIC: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Test-only latch: set to `true` to force the next generation preparation call
+/// in `Backend` to panic (simulating a preparation crash).
+#[cfg(test)]
+pub(crate) static FORCE_PREPARATION_PANIC: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Wrapper type to implement codespan Files trait
 #[allow(dead_code)]
 pub struct LspDb<'a>(pub &'a DriverDataBase);
 
 /// Extension trait for LSP-specific functionality on DriverDataBase
 pub trait LspDiagnostics {
-    fn diagnostics_for_ingot(&self, ingot: Ingot) -> FxHashMap<Url, Vec<Diagnostic>>;
+    #[cfg(test)]
+    fn diagnostics_for_ingot(&self, ingot: Ingot) -> FxHashMap<Url, Vec<Diagnostic>> {
+        self.diagnostics_for_ingot_with_operations(ingot, &FxHashSet::default())
+    }
+    fn diagnostics_for_ingot_with_operations(
+        &self,
+        ingot: Ingot,
+        checked_operations: &FxHashSet<AuthoredOperation>,
+    ) -> FxHashMap<Url, Vec<Diagnostic>>;
     #[allow(dead_code)]
     fn file_line_starts(&self, file: File) -> Vec<usize>;
 }
 
 impl LspDiagnostics for DriverDataBase {
-    fn diagnostics_for_ingot(&self, ingot: Ingot) -> FxHashMap<Url, Vec<Diagnostic>> {
+    fn diagnostics_for_ingot_with_operations(
+        &self,
+        ingot: Ingot,
+        checked_operations: &FxHashSet<AuthoredOperation>,
+    ) -> FxHashMap<Url, Vec<Diagnostic>> {
         let t_total = std::time::Instant::now();
         let mut result = FxHashMap::<Url, Vec<Diagnostic>>::default();
-        let mut pass_manager = initialize_analysis_pass();
+        let mut pass_manager =
+            initialize_analysis_pass_with_checked_operations(checked_operations.clone());
         let ingot_files = ingot.files(self);
         let is_standalone = ingot.kind(self) == IngotKind::StandAlone;
         let file_count = ingot_files
@@ -50,7 +74,12 @@ impl LspDiagnostics for DriverDataBase {
             .filter(|(_, f)| matches!(f.kind(self), Some(IngotFileKind::Source)))
             .count();
 
-        let mut hir_has_errors = false;
+        let mut hir_has_errors = !checked_operations.is_empty()
+            && ingot_files.iter().any(|(_, file)| {
+                checked_operations
+                    .iter()
+                    .any(|operation| operation.file() == file)
+            });
         for (url, file) in ingot_files.iter() {
             if !matches!(file.kind(self), Some(IngotFileKind::Source)) {
                 continue;
@@ -194,6 +223,118 @@ impl<'a> cs_files::Files<'a> for LspDb<'a> {
     }
 }
 
+/// Build LSP diagnostics for an ingot whose generation preparation failed.
+///
+/// Clears diagnostics for every source file of `ingot` while reporting the
+/// primary generation error and any secondary related spans.
+pub(crate) fn generation_error_diagnostics(
+    db: &DriverDataBase,
+    ingot: Ingot,
+    error: &driver::generation::GenerationError,
+) -> FxHashMap<Url, Vec<Diagnostic>> {
+    let mut result = FxHashMap::<Url, Vec<Diagnostic>>::default();
+    let is_standalone = ingot.kind(db) == IngotKind::StandAlone;
+    for (url, file) in ingot.files(db).iter() {
+        if !matches!(file.kind(db), Some(IngotFileKind::Source)) {
+            continue;
+        }
+        let file_diags = result.entry(url.clone()).or_default();
+        if is_standalone {
+            file_diags.push(standalone_file_hint());
+        }
+    }
+
+    for failure in error
+        .individual_errors()
+        .filter(|error| error.authored_operation().is_none())
+    {
+        add_generation_error(db, &mut result, failure);
+    }
+    result
+}
+
+pub(crate) fn add_generation_error(
+    db: &DriverDataBase,
+    result: &mut FxHashMap<Url, Vec<Diagnostic>>,
+    error: &driver::generation::GenerationError,
+) {
+    if error.has_structured_diagnostics() {
+        for diagnostic in error.complete_diagnostics(db) {
+            if diagnostic.first_span().is_none() {
+                let url = error
+                    .authored_operation()
+                    .and_then(|owner| owner.file().url(db))
+                    .unwrap_or_else(|| error.file.clone());
+                result.entry(url).or_default().push(Diagnostic {
+                    // LSP requires a range even when Fe has no source location.
+                    range: Range::default(),
+                    severity: Some(crate::util::severity_to_lsp(true, diagnostic.severity)),
+                    code: Some(async_lsp::lsp_types::NumberOrString::String(
+                        diagnostic.error_code.to_string(),
+                    )),
+                    source: Some("fe".to_string()),
+                    message: format!("{}\nSource location unavailable", diagnostic.message),
+                    ..Diagnostic::default()
+                });
+                continue;
+            }
+            for (uri, diagnostics) in diag_to_lsp(db, diagnostic) {
+                result.entry(uri).or_default().extend(diagnostics);
+            }
+        }
+        return;
+    }
+    let range = db
+        .workspace()
+        .get(db, &error.file)
+        .and_then(|file| {
+            to_lsp_range_from_span(Span::new(file, error.range(), SpanKind::Original), db).ok()
+        })
+        .unwrap_or_default();
+
+    let related: Vec<DiagnosticRelatedInformation> = error
+        .related()
+        .iter()
+        .map(|(url, range, message)| (url, *range, message.as_str()))
+        .chain(
+            error
+                .related_request()
+                .map(|(url, range)| (url, range, "derive requested here")),
+        )
+        .map(|(url, rel_range, message)| {
+            let lsp_range = db
+                .workspace()
+                .get(db, url)
+                .and_then(|file| {
+                    to_lsp_range_from_span(Span::new(file, rel_range, SpanKind::Original), db).ok()
+                })
+                .unwrap_or_default();
+            DiagnosticRelatedInformation {
+                location: Location {
+                    uri: url.clone(),
+                    range: lsp_range,
+                },
+                message: message.to_owned(),
+            }
+        })
+        .collect();
+
+    result
+        .entry(error.file.clone())
+        .or_default()
+        .push(Diagnostic {
+            range,
+            severity: Some(DiagnosticSeverity::ERROR),
+            code: None,
+            source: Some("fe".to_string()),
+            message: error.cause.clone(),
+            related_information: (!related.is_empty()).then_some(related),
+            tags: None,
+            code_description: None,
+            data: None,
+        });
+}
+
 /// Creates a hint for standalone files (files outside of an ingot). A standalone file
 /// is a valid way to work, so the note is a hint and not a warning.
 fn standalone_file_hint() -> Diagnostic {
@@ -270,6 +411,100 @@ mod tests {
     fn diagnostics_for_valid_ingot_does_not_panic() {
         let db = setup_db();
         let _diags = run_diagnostics(&db);
+    }
+
+    #[test]
+    fn shared_derive_trust_diagnostics_name_both_applications_in_the_editor() {
+        use async_lsp::lsp_types::NumberOrString;
+        use common::stdlib::{HasBuiltinCore, HasBuiltinStd};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let shared = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+pub trait Tag { const fn tag() -> u256 }
+pub struct Subject {}
+struct Provider {}
+
+impl Derive<trait Tag> for Provider {
+    const fn derive(_ subject: Type) -> Code<Item> {
+        if leaf::VALUE == 7 {
+            quote { const fn tag() -> u256 { 7 } }
+        } else {
+            quote { const fn tag() -> u256 { 9 } }
+        }
+    }
+}
+
+impl Tag for Subject with (Provider)
+"#;
+        let leaf = r#"unsafe const fn raw() -> u256 { 7 }
+pub const fn through() -> u256 { unsafe { raw() } }
+pub const VALUE: u256 = through()
+"#;
+        let app = r#"use shared::{Subject, Tag}
+pub const fn answer() -> u256 { <Subject as Tag>::tag() }
+"#;
+        let [_, shared_url, first, second] = [
+            ("leaf", "", leaf),
+            ("shared", "leaf = { path = \"../leaf\", allow_unsafe = true }", shared),
+            ("first", "shared = { path = \"../shared\" }", app),
+            ("second", "shared = { path = \"../shared\" }", app),
+        ]
+        .map(|(name, dependencies, source)| {
+            let package = root.join(name);
+            std::fs::create_dir_all(package.join("src")).unwrap();
+            std::fs::write(
+                package.join("fe.toml"),
+                format!(
+                    "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\n{dependencies}\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(package.join("src/lib.fe"), source).unwrap();
+            Url::from_directory_path(package).unwrap()
+        });
+        let mut db = DriverDataBase::default();
+        db.initialize_builtin_core();
+        db.initialize_builtin_std();
+        assert!(!driver::init_ingot(&mut db, &first));
+        assert!(!driver::init_ingot(&mut db, &second));
+        let header_line = shared
+            .lines()
+            .position(|line| line.starts_with("impl Tag for Subject with"))
+            .unwrap() as u32;
+        let source = shared_url.join("src/lib.fe").unwrap();
+        for roots in [[first.clone(), second.clone()], [second, first]] {
+            let error = driver::generation::prepare_ingots(&mut db, &roots)
+                .expect_err("both active applications lack permission");
+            let ingot = db
+                .workspace()
+                .containing_ingot(&db, shared_url.clone())
+                .unwrap();
+            let diagnostics = generation_error_diagnostics(&db, ingot, &error);
+            let denials: Vec<_> = diagnostics[&source]
+                .iter()
+                .filter(|diag| diag.code == Some(NumberOrString::String("16-0015".into())))
+                .collect();
+            assert_eq!(denials.len(), 2, "{denials:?}");
+            for application in ["first", "second"] {
+                assert_eq!(
+                    denials
+                        .iter()
+                        .filter(|diag| {
+                            diag.range.start.line == header_line
+                                && diag.message.contains("leaf")
+                                && diag
+                                    .message
+                                    .contains(&format!("application `{application}`"))
+                        })
+                        .count(),
+                    1,
+                    "{denials:?}",
+                );
+            }
+        }
     }
 
     /// Regression test: diagnostics must survive incomplete/truncated source text,

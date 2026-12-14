@@ -16,22 +16,26 @@ use crate::core::{
 use crate::span::{DynLazySpan, types::LazyTySpan};
 
 use super::{
-    BodyOwner, BuiltinOp, CodeRegionIntrinsicKind, ConstIntrinsicKind, ConstRef, EffectArg,
-    EffectArgTarget, RecordLike, SemanticExprLowering, SumShapeOp, Typeable, ValuePathRef,
+    BodyOwner, BuiltinOp, CastLayers, CodeRegionIntrinsicKind, ConstIntrinsicKind, ConstRef,
+    EffectArg, EffectArgTarget, RecordLike, SemanticExprLowering, SumShapeOp, Typeable,
+    ValuePathRef,
     effect_env::{FrameLookupResult, MatchedKeyedEntry},
     env::{
         BindingAccess, ClosureExpectation, EffectOrigin, EffectParamSite, ExprProp, LocalBinding,
         ParamSite, PendingEffects, PendingEffectsTarget, PendingMethodCandidate, PendingNegation,
-        Prober, ProvidedEffect, TraitObligation, TraitObligationOrigin, TyCheckEnv, hir_param,
-        string_literal_default_ty,
+        Prober, ProvidedEffect, QuoteSpliceCheck, TraitObligation, TraitObligationOrigin,
+        TyCheckEnv, hir_param, string_literal_default_ty,
     },
-    has_invisible_newtype_field, merged_borrow_provider,
+    merged_borrow_provider,
     path::ResolvedPathInBody,
+    reflected_field::FieldOwner,
+    single_field_newtype_ty,
     stmt::ForLoopCall,
-    transparent_newtype_field_ty, ty_may_be_code_region_token,
+    ty_may_be_code_region_token,
 };
 use crate::analysis::place::{Place, PlaceBase};
 use crate::analysis::semantic::{RuntimeSizeError, runtime_size_bytes};
+use crate::analysis::ty::adt_def::AdtRef;
 use crate::analysis::ty::{
     AddressSpace,
     assoc_const::{AssocConstUse, InherentConstUse},
@@ -94,9 +98,8 @@ use crate::analysis::{
     HirAnalysisDb, Spanned,
     name_resolution::{
         EarlyNameQueryId, ExpectedPathKind, NameDomain, NameResBucket, NameResolutionError,
-        PathRes, QueryDirective,
+        PathRes, QueryDirective, Viewer,
         diagnostics::PathResDiag,
-        is_scope_visible_from,
         method_selection::{
             AmbiguousTraitMethods, MethodCandidate, MethodSelectionError, TraitMethodCand,
             select_callable_value_method, select_method_candidate, select_trait_method_candidates,
@@ -520,6 +523,107 @@ impl<'db> TyChecker<'db> {
         self.env.set_never_coercion(expr, false);
         self.env.enter_expr(expr);
         let mut actual = match expr_data {
+            Expr::ItemQuote(holes) => 'quote: {
+                use crate::core::meta::{
+                    hole_slot, quote_holes, quote_is_all_hole_stmts, quote_syntax_kinds,
+                };
+                use common::generation::FrozenCodeKind;
+                let hole_tys = holes
+                    .iter()
+                    .map(|&hole| self.check_expr_unknown(hole).ty)
+                    .collect::<Vec<_>>();
+                let expected_resolved = expected.fold_with(self.db, &mut self.table);
+                let expected_kind =
+                    crate::core::meta::code_kind_from_ty(self.db, expected_resolved);
+                let quote = self.quote_syntax_node(expr);
+                if let (Some(expected_kind), Some(quote)) = (expected_kind, &quote) {
+                    let kinds = quote_syntax_kinds(quote);
+                    if let Some(&found) = kinds.first()
+                        && !kinds.contains(&expected_kind)
+                    {
+                        self.push_diag(BodyDiag::QuoteKindMismatch {
+                            primary: expr.span(self.body()).into(),
+                            found: code_kind_name(found),
+                            expected: code_kind_name(expected_kind),
+                        });
+                        break 'quote ExprProp::invalid(self.db);
+                    }
+                }
+                let kind = expected_kind.unwrap_or_else(|| {
+                    let Some(quote) = &quote else {
+                        return FrozenCodeKind::Expr;
+                    };
+                    if quote_is_all_hole_stmts(quote) {
+                        let stmts = quote.body().map_or(0, |block| block.stmts().count());
+                        if let Some(&first) = hole_tys.first()
+                            && let Some(hole_kind) = crate::core::meta::code_kind_from_ty(
+                                self.db,
+                                first.fold_with(self.db, &mut self.table),
+                            )
+                            && (stmts == 1 || hole_kind != FrozenCodeKind::Pat)
+                            && hole_tys[1..].iter().all(|ty| {
+                                crate::core::meta::code_kind_from_ty(
+                                    self.db,
+                                    ty.fold_with(self.db, &mut self.table),
+                                ) == Some(hole_kind)
+                            })
+                        {
+                            return hole_kind;
+                        }
+                        return FrozenCodeKind::Expr;
+                    }
+                    quote_syntax_kinds(quote)
+                        .first()
+                        .copied()
+                        .unwrap_or(FrozenCodeKind::Expr)
+                });
+                if let Some(quote) = &quote
+                    && let Ok(syntax_holes) = quote_holes(quote)
+                    && syntax_holes.len() == hole_tys.len()
+                {
+                    let mut incompatible_splice = false;
+                    for ((syntax_hole, &hole), ty) in syntax_holes.iter().zip(holes).zip(&hole_tys)
+                    {
+                        let Ok(slot) = hole_slot(quote, syntax_hole, kind) else {
+                            continue;
+                        };
+                        let splice = QuoteSpliceCheck {
+                            slot,
+                            operand: hole,
+                            scope: self.env.scope(),
+                            assumptions: self.env.assumptions(),
+                        };
+                        incompatible_splice |= !self.check_quote_splice(splice, *ty);
+                    }
+                    if incompatible_splice {
+                        break 'quote ExprProp::invalid(self.db);
+                    }
+                }
+                let marker_path = match kind {
+                    FrozenCodeKind::Item => "core::meta::Item",
+                    FrozenCodeKind::Expr => "core::meta::Expr",
+                    FrozenCodeKind::Pat => "core::meta::Pat",
+                    FrozenCodeKind::Arm => "core::meta::Arm",
+                    FrozenCodeKind::Where => "core::meta::Where",
+                    FrozenCodeKind::Init => "core::meta::Init",
+                };
+                let code = crate::analysis::ty::corelib::resolve_lib_type_path(
+                    self.db,
+                    self.env.scope(),
+                    "core::meta::Code",
+                );
+                let marker = crate::analysis::ty::corelib::resolve_lib_type_path(
+                    self.db,
+                    self.env.scope(),
+                    marker_path,
+                );
+                match (code, marker) {
+                    (Some(code), Some(marker)) => {
+                        ExprProp::new(TyId::app(self.db, code, marker), true)
+                    }
+                    _ => ExprProp::invalid(self.db),
+                }
+            }
             Expr::Lit(LitKind::String(string_id)) => {
                 let ty = self.string_literal_ty(*string_id, expected);
                 if ty.is_ty_var(self.db) {
@@ -595,6 +699,38 @@ impl<'db> TyChecker<'db> {
         let typeable = Typeable::Expr(expr, actual.clone());
         actual.ty = self.unify_ty(typeable, actual.ty, expected);
         actual
+    }
+
+    pub(super) fn check_quote_splice(
+        &mut self,
+        splice: QuoteSpliceCheck<'db>,
+        ty: TyId<'db>,
+    ) -> bool {
+        use crate::core::meta::Admit;
+
+        let ty = if self.final_pass {
+            ty.fold_with(self.db, &mut Prober::new(&mut self.table, splice.scope))
+        } else {
+            ty.fold_with(self.db, &mut self.table)
+        };
+        let ty = normalize_ty(self.db, ty, splice.scope, splice.assumptions);
+        match splice.slot.admits_ty(self.db, ty) {
+            Admit::Yes => true,
+            Admit::No(reason) => {
+                self.push_diag(BodyDiag::QuoteSpliceMismatch {
+                    primary: splice.operand.span(self.body()).into(),
+                    reason,
+                });
+                false
+            }
+            Admit::Blocked => false,
+            Admit::Pending => {
+                if !self.final_pass {
+                    self.env.register_quote_splice(splice);
+                }
+                true
+            }
+        }
     }
 
     fn expr_propagates_discarded_result(&self, expr: ExprId) -> bool {
@@ -1458,7 +1594,7 @@ impl<'db> TyChecker<'db> {
         }
 
         if from == to {
-            return ExprProp::new(to, true);
+            return self.accept_cast(expr, from, to);
         }
 
         let from_leaf = self.peel_transparent_newtypes(from);
@@ -1489,7 +1625,7 @@ impl<'db> TyChecker<'db> {
                 && self.int_literal_fits_in_ty(value, TyId::u256(self.db))
             {
                 let _ = self.table.unify(from, TyId::u256(self.db));
-                return ExprProp::new(to, true);
+                return self.accept_cast(expr, from, to);
             }
 
             // Unify the literal's type variable with the target leaf type, or
@@ -1510,7 +1646,7 @@ impl<'db> TyChecker<'db> {
                 self.int_literal_fits_in_ty(value, to)
             };
             if fits {
-                return ExprProp::new(to, true);
+                return self.accept_cast(expr, from, to);
             }
             Some((value, negative))
         } else {
@@ -1527,7 +1663,7 @@ impl<'db> TyChecker<'db> {
             if self.is_lossless_cast(from, to)
                 || self.is_provably_lossless_cast_expr(inner_expr, from, to)
             {
-                return ExprProp::new(to, true);
+                return self.accept_cast(expr, from, to);
             }
         }
 
@@ -1543,9 +1679,7 @@ impl<'db> TyChecker<'db> {
                 if negative { "-" } else { "" },
                 to_leaf.pretty_print(db),
             )
-        } else if has_invisible_newtype_field(db, self.env.scope(), from)
-            || has_invisible_newtype_field(db, self.env.scope(), to)
-        {
+        } else if self.newtype_field_hidden(from) || self.newtype_field_hidden(to) {
             "cast is not allowed because the struct field is not `pub`".to_string()
         } else if lossy {
             "try using `.downcast()` for checked narrowing/sign changes, or \
@@ -1685,6 +1819,7 @@ impl<'db> TyChecker<'db> {
         &mut self,
         ty: TyId<'db>,
         span: DynLazySpan<'db>,
+        site: MemberSite,
     ) -> bool {
         let Some(struct_) = ty.as_tuple_struct(self.db) else {
             return true;
@@ -1692,7 +1827,7 @@ impl<'db> TyChecker<'db> {
         let parent = FieldParent::Struct(struct_);
         for (idx, field) in parent.fields(self.db).enumerate() {
             let scope = ScopeId::Field(parent, idx as u16);
-            if !is_scope_visible_from(self.db, scope, self.env.scope()) {
+            if !self.member_visible(scope, site) {
                 let Some(name) = field.name(self.db) else {
                     continue;
                 };
@@ -1703,11 +1838,57 @@ impl<'db> TyChecker<'db> {
         true
     }
 
-    fn peel_transparent_newtypes(&self, mut ty: TyId<'db>) -> TyId<'db> {
-        while let Some(inner) = transparent_newtype_field_ty(self.db, self.env.scope(), ty) {
+    fn peel_transparent_newtypes(&self, ty: TyId<'db>) -> TyId<'db> {
+        self.peel_newtypes(ty).0
+    }
+
+    /// `ty` peeled of the newtype layers that the cast being checked sees
+    /// through, and how many there are. A layer is seen through only if its
+    /// field is visible to the writer of the cast (`newtype_field_visible`).
+    /// This is the one place that decides it: the layers of an accepted cast
+    /// are recorded (`accept_cast`), and lowering and the unsafe check read
+    /// them.
+    fn peel_newtypes(&self, mut ty: TyId<'db>) -> (TyId<'db>, usize) {
+        let mut layers = 0;
+        while let Some(inner) = single_field_newtype_ty(self.db, ty)
+            && self.newtype_field_visible(ty)
+        {
             ty = inner;
+            layers += 1;
         }
-        ty
+        (ty, layers)
+    }
+
+    /// Records the layers of the cast `expr` of a value of type `from` to
+    /// `to`, which the type checker accepts, and types it as `to`.
+    fn accept_cast(&mut self, expr: ExprId, from: TyId<'db>, to: TyId<'db>) -> ExprProp<'db> {
+        let from = from.fold_with(self.db, &mut self.table);
+        let layers = CastLayers {
+            from: self.peel_newtypes(from).1,
+            to: self.peel_newtypes(to).1,
+        };
+        self.env.register_cast_layers(expr, layers);
+        ExprProp::new(to, true)
+    }
+
+    /// Whether `ty` is a one-field struct whose field the writer of the code
+    /// being checked cannot see.
+    fn newtype_field_hidden(&self, ty: TyId<'db>) -> bool {
+        single_field_newtype_ty(self.db, ty).is_some() && !self.newtype_field_visible(ty)
+    }
+
+    /// Whether the field of the newtype `ty` is visible to the code being
+    /// checked, by the rule of `member_visible`. A cast sees through a
+    /// newtype only then.
+    fn newtype_field_visible(&self, ty: TyId<'db>) -> bool {
+        match ty.adt_ref(self.db) {
+            Some(AdtRef::Struct(struct_)) if ty.field_types(self.db).len() == 1 => self
+                .member_visible(
+                    ScopeId::Field(FieldParent::Struct(struct_), 0),
+                    MemberSite::Current,
+                ),
+            _ => true,
+        }
     }
 
     fn prim_int_signed_bits(&self, ty: TyId<'db>, target: Target) -> Option<(bool, usize)> {
@@ -2021,12 +2202,15 @@ impl<'db> TyChecker<'db> {
         if let Some(const_ref) = self.env.expr_const_ref(expr)
             && let Some(const_ref) =
                 resolve_semantic_const_ref(self.db, const_ref, expected, SemOrigin::Expr(expr))
-            && let EvalOutcome::Ready(value) = eval_const_ref(self.db, const_ref)
+            && let evaluated = eval_const_ref(self.db, const_ref)
+            && let EvalOutcome::Ready(value) = evaluated.outcome
             && let SemConstValue::Scalar {
                 value: SemConstScalar::Int { value },
                 ..
             } = value.value(self.db)
         {
+            self.env
+                .record_ctfe_evidence(SemOrigin::Expr(expr), evaluated.evidence);
             let (sign, bytes) = value.to_bytes_be();
             if sign != Sign::Minus {
                 return Some(IntegerId::new(self.db, BigUint::from_bytes_be(&bytes)));
@@ -2102,7 +2286,7 @@ impl<'db> TyChecker<'db> {
                             self.db,
                             key_path,
                             params.clone().param(idx).path(),
-                            self.env.scope(),
+                            self.viewer(MemberSite::Expr(expr)),
                             self.env.assumptions(),
                             WrittenPath::EffectKey,
                         );
@@ -4197,7 +4381,7 @@ impl<'db> TyChecker<'db> {
             self.db,
             *generic_args,
             call_span.clone().generic_args(),
-            self.env.scope(),
+            self.viewer(MemberSite::Expr(expr)),
             self.env.assumptions(),
         );
         let args_invalid = !arg_diags.is_empty();
@@ -4373,6 +4557,20 @@ impl<'db> TyChecker<'db> {
                 }
             };
 
+            // The selection sees the members of the package the code runs in. Code
+            // that another package wrote may use only what `member_visible` allows.
+            if let MethodCandidate::InherentMethod(method) = &candidate {
+                let scope = method.def.scope();
+                if !self.member_visible(scope, MemberSite::Expr(expr)) {
+                    self.push_diag(PathResDiag::Invisible(
+                        call_span.method_name().into(),
+                        method_name,
+                        scope.name_span(self.db),
+                    ));
+                    return ExprProp::invalid(self.db);
+                }
+            }
+
             let (func_ty, trait_inst) = self.selected_method_ty(
                 candidate,
                 &canonical_r_ty,
@@ -4424,6 +4622,7 @@ impl<'db> TyChecker<'db> {
             .code_region_intrinsic_kind(callable.callable_def())
             .or_else(|| self.code_region_method_kind(selected_receiver_ty, method_name))
             && args.len() == 1
+            && !args_typed
             && let Some(result) = self.check_code_region_intrinsic(
                 expr,
                 &mut callable,
@@ -4572,6 +4771,7 @@ impl<'db> TyChecker<'db> {
                 path_span.clone(),
                 path_expr_span.clone().into(),
                 &lowering_cx,
+                MemberSite::Expr(expr),
             ) {
                 Ok(r) => ResolvedPathInBody::Reso(r),
                 Err(err) => {
@@ -4590,6 +4790,41 @@ impl<'db> TyChecker<'db> {
                 }
             }
         };
+        let reflected = &self.body().quote_origins(self.db).fields;
+        if let Some((splice, pattern)) = reflected.references.get(&expr).copied() {
+            // A slot denotes the nearest destructuring, even when that
+            // pattern has no component of the requested ordinal.
+            if let Some(pattern) = pattern
+                && self.env.pattern_store().root(pattern).is_none()
+            {
+                return ExprProp::invalid(self.db);
+            }
+            let resolved = match &res {
+                ResolvedPathInBody::Binding(LocalBinding::Local { pat, .. }) => {
+                    reflected.bindings.get(pat).copied()
+                }
+                _ => None,
+            };
+            let Some((parent, index)) = resolved.filter(|(parent, _)| Some(*parent) == pattern)
+            else {
+                self.push_diag(BodyDiag::ReflectedFieldSplice {
+                    site: splice.site,
+                    reason: "the selected destructuring slot does not bind this component".into(),
+                });
+                return ExprProp::invalid(self.db);
+            };
+            let Some(ty) = self.env.pat_ty(parent) else {
+                return ExprProp::invalid(self.db);
+            };
+            let owner = FieldOwner {
+                ty,
+                variant: self.pattern_variant(parent).map(usize::from),
+            };
+            if !self.check_field_splice(splice, owner, Some(index)) {
+                return ExprProp::invalid(self.db);
+            }
+        }
+
         match res {
             ResolvedPathInBody::Binding(binding) => {
                 let ty = self
@@ -4700,9 +4935,11 @@ impl<'db> TyChecker<'db> {
                     } else if matches!(reso, PathRes::Ty(_))
                         && let Some(ctor_ty) = ty.tuple_struct_ctor_ty(self.db)
                     {
-                        if !self
-                            .check_tuple_struct_fields_visible(ty, path_expr_span.clone().into())
-                        {
+                        if !self.check_tuple_struct_fields_visible(
+                            ty,
+                            path_expr_span.clone().into(),
+                            MemberSite::Expr(expr),
+                        ) {
                             return ExprProp::invalid(self.db);
                         }
                         self.env
@@ -5029,6 +5266,7 @@ impl<'db> TyChecker<'db> {
             path_span.clone(),
             span.clone().into(),
             &lowering_cx,
+            MemberSite::Expr(expr),
         ) {
             Ok(reso) => reso,
             Err(err) => {
@@ -5058,8 +5296,7 @@ impl<'db> TyChecker<'db> {
                 if record_like.is_record(self.db) {
                     self.env
                         .register_record_init_lowering(expr, RecordInitLowering::Struct);
-                    self.check_record_init_fields(&record_like, expr);
-                    ExprProp::new(ty, true)
+                    self.check_record_init_fields(&record_like, expr, ty)
                 } else {
                     let diag =
                         BodyDiag::record_expected(self.db, span.path().into(), Some(record_like));
@@ -5104,8 +5341,7 @@ impl<'db> TyChecker<'db> {
                         expr,
                         RecordInitLowering::EnumVariant(variant),
                     );
-                    self.check_record_init_fields(&record_like, expr);
-                    ExprProp::new(ty, true)
+                    self.check_record_init_fields(&record_like, expr, ty)
                 } else {
                     let diag = BodyDiag::record_expected(self.db, span.path().into(), None);
                     self.push_diag(diag);
@@ -5132,18 +5368,33 @@ impl<'db> TyChecker<'db> {
         }
     }
 
-    fn check_record_init_fields(&mut self, record_like: &RecordLike<'db>, expr: ExprId) {
+    fn check_record_init_fields(
+        &mut self,
+        record_like: &RecordLike<'db>,
+        expr: ExprId,
+        ty: TyId<'db>,
+    ) -> ExprProp<'db> {
         let hir_db = self.db;
 
         let Partial::Present(Expr::RecordInit(_, fields)) = expr.data(hir_db, self.body()) else {
             unreachable!()
         };
         let span = expr.span(self.body()).into_record_init_expr().fields();
+        let reflected = &self.body().quote_origins(hir_db).fields.initializers;
 
-        let mut rec_checker = RecordInitChecker::new(self, record_like);
+        let mut rec_checker = RecordInitChecker::new(self, record_like, MemberSite::Expr(expr));
 
         for (i, field) in fields.iter().enumerate() {
-            let label = field.label_eagerly(rec_checker.tc.db, rec_checker.tc.body());
+            let label = if let Some(splice) = reflected.get(&field.expr).copied() {
+                if !rec_checker.check_splice(splice, field.label) {
+                    let invalid = TyId::invalid(hir_db, InvalidCause::Other);
+                    rec_checker.tc.check_expr(field.expr, invalid);
+                    continue;
+                }
+                field.label
+            } else {
+                field.label_eagerly(hir_db, rec_checker.tc.body())
+            };
             let field_span: DynLazySpan<'db> = span.clone().field(i).into();
 
             let expected = match rec_checker.feed_label(label, field_span.clone()) {
@@ -5161,8 +5412,14 @@ impl<'db> TyChecker<'db> {
             rec_checker.tc.check_expr(field.expr, expected);
         }
 
+        let invalid_splice = rec_checker.invalid_splice_given;
         if let Err(diag) = rec_checker.finalize(span.into(), false) {
             self.push_diag(diag);
+        }
+        if invalid_splice {
+            ExprProp::invalid(self.db)
+        } else {
+            ExprProp::new(ty, true)
         }
     }
 
@@ -5180,7 +5437,15 @@ impl<'db> TyChecker<'db> {
         self.consume_access(*lhs);
         let lhs_place_ty = typed_lhs.ty;
 
-        if lhs_place_ty.has_invalid(self.db) {
+        let reflected = self
+            .body()
+            .quote_origins(self.db)
+            .fields
+            .projections
+            .get(&expr)
+            .copied();
+        let invalid_receiver = lhs_place_ty.has_invalid(self.db);
+        if invalid_receiver && reflected.is_none() {
             return ExprProp::invalid(self.db);
         }
 
@@ -5194,6 +5459,23 @@ impl<'db> TyChecker<'db> {
         }
 
         if let Some(resolved_field) = resolve_place_field(self.db, lhs_place_ty, *field) {
+            if let Some(splice) = reflected
+                && !self.check_field_splice(
+                    splice,
+                    FieldOwner {
+                        ty: resolved_field.base_ty,
+                        variant: None,
+                    },
+                    Some(usize::from(resolved_field.index)),
+                )
+            {
+                return ExprProp::invalid(self.db);
+            }
+            // A failed argument can leave the projection's declaration known.
+            // The splice can check that declaration, but the value is invalid.
+            if invalid_receiver {
+                return ExprProp::invalid(self.db);
+            }
             let (ty_base, ty_args) = resolved_field.base_ty.decompose_ty_app(self.db);
             // An access part of a product parameter is as writable as its
             // access.
@@ -5221,7 +5503,7 @@ impl<'db> TyChecker<'db> {
                     let record_like = RecordLike::from_ty(resolved_field.base_ty);
                     if let Some(field_ty) = record_like.record_field_ty(self.db, label) {
                         if let Some(scope) = record_like.record_field_scope(self.db, label)
-                            && !is_scope_visible_from(self.db, scope, self.env.scope())
+                            && !self.member_visible(scope, MemberSite::Expr(expr))
                         {
                             // Check the visibility of the field.
                             let diag = PathResDiag::Invisible(
@@ -5248,6 +5530,17 @@ impl<'db> TyChecker<'db> {
                     }
                 }
             }
+        }
+
+        if invalid_receiver {
+            return ExprProp::invalid(self.db);
+        }
+        if let Some(splice) = reflected {
+            self.push_diag(BodyDiag::ReflectedFieldSplice {
+                site: splice.site,
+                reason: "the receiver has no component selected by this field".into(),
+            });
+            return ExprProp::invalid(self.db);
         }
 
         let diag = BodyDiag::AccessedFieldNotFound {
@@ -5308,7 +5601,7 @@ impl<'db> TyChecker<'db> {
 
     fn check_array_rep(
         &mut self,
-        _expr: ExprId,
+        expr: ExprId,
         expr_data: &Expr<'db>,
         expected: TyId<'db>,
     ) -> ExprProp<'db> {
@@ -5349,7 +5642,7 @@ impl<'db> TyChecker<'db> {
                 && let (_, args) = array_ty.decompose_ty_app(self.db)
                 && let Some(len_ty) = args.get(1)
                 && let TyData::ConstTy(const_ty) = len_ty.data(self.db)
-                && !self.array_len_const_is_acceptable(*const_ty)
+                && !self.array_len_const_is_acceptable(expr, *const_ty)
             {
                 requires_known_const = true;
                 self.push_diag(BodyDiag::ConstValueMustBeKnown(len_body.span().into()));
@@ -5379,18 +5672,22 @@ impl<'db> TyChecker<'db> {
     /// unresolved parameter, selection or type when a concrete use forces it.
     /// Holes and inference variables are never supplied, so a length that
     /// mentions one cannot wait.
-    fn array_len_const_is_acceptable(&self, const_ty: ConstTyId<'db>) -> bool {
+    fn array_len_const_is_acceptable(&self, expr: ExprId, const_ty: ConstTyId<'db>) -> bool {
         let len = TyId::const_ty(self.db, const_ty);
-        !len.has_var(self.db)
-            && !matches!(
-                force_const_term_value(
-                    self.db,
-                    const_ty,
-                    CtfeConfig::default(),
-                    SemOrigin::Synthetic
-                ),
-                EvalOutcome::Failed(_)
-            )
+        if len.has_var(self.db) {
+            return false;
+        }
+        let forced = force_const_term_value(
+            self.db,
+            const_ty,
+            CtfeConfig::default(),
+            SemOrigin::Synthetic,
+        );
+        if matches!(forced.outcome, EvalOutcome::Ready(_)) {
+            self.env
+                .record_ctfe_evidence(SemOrigin::Expr(expr), forced.evidence);
+        }
+        !matches!(forced.outcome, EvalOutcome::Failed(_))
     }
 
     fn check_if(
@@ -6280,6 +6577,8 @@ fn resolve_ident_expr<'db>(
     lowering_cx: &LoweringContext<'db>,
 ) -> ResolvedPathInBody<'db> {
     let ident = path.ident(db).unwrap();
+    let local_ident = path.local_ident(db).unwrap_or(ident);
+    let hygiene_scope = path.hygiene_scope(db);
 
     let resolve_bucket = |bucket: &NameResBucket<'db>, scope| {
         // First, surface any ambiguity/conflict in the bucket as a dedicated
@@ -6321,35 +6620,41 @@ fn resolve_ident_expr<'db>(
         ResolvedPathInBody::Reso(reso)
     };
 
+    let body_scope = hygiene_scope.unwrap_or_else(|| env.body().scope());
     let mut current_idx = env.current_block_idx();
-
     loop {
         let block = env.get_block(current_idx);
-        if let Some(binding) = block.lookup_var(ident) {
+        if let Some(binding) = block.lookup_var(local_ident) {
             return ResolvedPathInBody::Binding(binding);
         }
 
-        let scope = block.scope;
-        let directive = QueryDirective::for_scope(db, scope).disallow_lex();
-        let query = EarlyNameQueryId::new(db, ident, scope, directive);
-        let bucket = resolve_query(db, query);
-
-        let resolved = resolve_bucket(bucket, scope);
-        if matches!(resolved, ResolvedPathInBody::Invalid) {
-            if current_idx == 0 {
-                break;
+        // A spliced quote keeps its producer's free names. Only its hygienic
+        // local binders may resolve in the enclosing generated body.
+        if hygiene_scope.is_none() {
+            let scope = block.scope;
+            let directive = QueryDirective::for_scope(db, scope).disallow_lex();
+            let query = EarlyNameQueryId::new(db, ident, scope, directive);
+            let bucket = resolve_query(db, query);
+            let resolved = resolve_bucket(bucket, scope);
+            if !matches!(resolved, ResolvedPathInBody::Invalid) {
+                return resolved;
             }
-            current_idx -= 1;
-        } else {
-            return resolved;
         }
+        if current_idx == 0 {
+            break;
+        }
+        current_idx -= 1;
     }
 
-    let body_scope = env.body().scope();
     let directive = QueryDirective::for_scope(db, body_scope);
+    let directive = if hygiene_scope.is_some() {
+        directive.disallow_enclosing_item_bindings()
+    } else {
+        directive
+    };
     let query = EarlyNameQueryId::new(db, ident, body_scope, directive);
     let bucket = resolve_query(db, query);
-    match resolve_bucket(bucket, env.scope()) {
+    match resolve_bucket(bucket, hygiene_scope.unwrap_or_else(|| env.scope())) {
         ResolvedPathInBody::Invalid => ResolvedPathInBody::NewBinding(ident),
         r => r,
     }
@@ -6550,6 +6855,81 @@ impl TraitOps for AugAssignOp {
             BitXor => ["BitXorAssign", "bitxor_assign", "^="],
             // Range doesn't have an augmented assignment form
             Range => unreachable!("Range operator cannot be used in augmented assignment"),
+        }
+    }
+}
+
+fn code_kind_name(kind: common::generation::FrozenCodeKind) -> String {
+    use common::generation::FrozenCodeKind;
+    match kind {
+        FrozenCodeKind::Item => "Item",
+        FrozenCodeKind::Expr => "Expr",
+        FrozenCodeKind::Pat => "Pat",
+        FrozenCodeKind::Arm => "Arm",
+        FrozenCodeKind::Where => "Where",
+        FrozenCodeKind::Init => "Init",
+    }
+    .to_string()
+}
+
+/// Where a member of a type is used, for `TyChecker::member_visible`: an
+/// expression, a pattern, or the expression being checked.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum MemberSite {
+    Expr(ExprId),
+    Pat(PatId),
+    Current,
+}
+
+impl<'db> TyChecker<'db> {
+    /// Whether the code at `site` may use `target`, a field, a variant or an
+    /// inherent method, as `viewer` decides.
+    pub(super) fn member_visible(&self, target: ScopeId<'db>, site: MemberSite) -> bool {
+        self.viewer(site).sees(self.db, target)
+    }
+
+    /// Who looks at a name at `site`: the place the code runs, the package that
+    /// wrote it and the record that the header around it requests. The writer
+    /// is the package of the innermost quotation around the expression or
+    /// pattern (the package that holds hand-written code). Name resolution and
+    /// the member checks both decide visibility through this value.
+    pub(super) fn viewer(&self, site: MemberSite) -> Viewer<'db> {
+        let body = self.body();
+        let chain = match site {
+            MemberSite::Expr(expr) => body.expr_quote_chain(self.db, expr),
+            MemberSite::Pat(pat) => body.pat_quote_chain(self.db, pat),
+            MemberSite::Current => match self.env.current_expr() {
+                Some(expr) => body.expr_quote_chain(self.db, expr),
+                None => body.quote_chain(self.db),
+            },
+        };
+        Viewer::written_by(self.db, self.env.scope(), chain[0].ingot(self.db))
+    }
+
+    /// The syntax of the quotation `expr`, in the module that holds the text
+    /// of the body: a generated body's text is its producer's.
+    fn quote_syntax_node(&self, expr: ExprId) -> Option<parser::ast::QuoteExpr> {
+        use parser::ast::{self, prelude::*};
+        let body = self.env.body();
+        let crate::span::HirOrigin::Raw(ptr) =
+            body.source_map(self.db).expr_map.node_to_source(expr)
+        else {
+            return None;
+        };
+        let root = crate::lower::top_mod_ast(self.db, body.syntax_top_mod(self.db));
+        match ptr.to_node(root.syntax()).kind() {
+            ast::ExprKind::Quote(quote) => Some(quote),
+            _ => None,
+        }
+    }
+
+    /// Whether the body runs at compile time, where compile-time-only values
+    /// are ordinary.
+    pub(super) fn is_compile_time_body(&self) -> bool {
+        match self.env.owner() {
+            BodyOwner::Func(function, _) => function.is_const(self.db),
+            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } => true,
+            _ => false,
         }
     }
 }

@@ -1,0 +1,91 @@
+use ingot::Copy
+
+/// A compiler-issued handle to a type (subject, field type, or `type_of<T>`),
+/// retaining authored declaration, field, and parameter provenance.
+/// Issued by elaboration, never constructed by user code.
+pub struct Type { seal: bool }
+/// A distinct field identity belonging to a record, tuple, or enum variant
+/// payload, retaining its owner provenance and field ordinal.
+pub struct Field { seal: bool }
+/// A distinct variant identity belonging to an enum type, retaining its enum
+/// provenance and variant ordinal.
+pub struct Variant { seal: bool }
+impl Copy for Type {}
+impl Copy for Field {}
+impl Copy for Variant {}
+
+/// Fe syntax held as a compile-time value, built by `quote { .. }` or
+/// structural constructors. `K` is its category: `Expr`, `Pat`, `Arm`,
+/// `Item`, `Where`, or `Init`. A code value has no runtime representation.
+pub struct Code<K> { seal: bool }
+impl<K> Copy for Code<K> {}
+
+/// A pattern fragment.
+pub struct Pat {}
+/// A list of match arms, spliced into a quoted match.
+pub struct Arm {}
+/// An expression fragment.
+pub struct Expr {}
+/// A list of items: member declarations or associated equations.
+pub struct Item {}
+/// A list of where predicates.
+pub struct Where {}
+/// An ordered list of field initializer expressions for `construct` and
+/// `construct_variant`.
+pub struct Init {}
+
+/// The kinds of code that a fold starts from: `empty<K>()` takes only these.
+pub trait Seed {}
+impl Seed for Item {}
+impl Seed for Arm {}
+impl Seed for Where {}
+impl Seed for Init {}
+
+extern {
+    /// Obtain the compiler-issued `Type` handle for `T`, retaining its identity.
+    pub const fn type_of<T>() -> Type
+
+    /// Structural classification of a reflected `Type`.
+    pub const fn is_struct(_ ty: Type) -> bool
+    pub const fn is_enum(_ ty: Type) -> bool
+    pub const fn is_tuple(_ ty: Type) -> bool
+
+    /// Ordered fields of a struct or tuple (including empty `()` and singleton `(T,)`).
+    /// Whole enums and non-product types reject.
+    pub const fn field_count(_ ty: Type) -> usize
+    pub const fn field(_ ty: Type, _ index: usize) -> Field
+
+    /// Ordered variants of an enum. Structs, tuples, and non-enums reject.
+    pub const fn variant_count(_ ty: Type) -> usize
+    pub const fn variant(_ ty: Type, _ index: usize) -> Variant
+    /// Declaration ordinal of `v` in its owning enum (`0..variant_count`).
+    pub const fn variant_index(_ v: Variant) -> usize
+    /// Payload style of `v`: unit, tuple, or record.
+    pub const fn is_unit_variant(_ v: Variant) -> bool
+    pub const fn is_tuple_variant(_ v: Variant) -> bool
+    pub const fn is_record_variant(_ v: Variant) -> bool
+    /// Ordered payload fields of an enum variant.
+    pub const fn variant_field_count(_ v: Variant) -> usize
+    pub const fn variant_field(_ v: Variant, _ index: usize) -> Field
+
+    /// Declaration ordinal of `f` in its owning struct, tuple, or variant.
+    pub const fn field_index(_ f: Field) -> usize
+    /// Compiler-issued `Type` handle for a field's type, retaining provenance.
+    pub const fn field_type(_ f: Field) -> Type
+
+    /// The empty fragment of kind `K`.
+    pub const fn empty<K: Seed>() -> Code<K>
+
+    /// Append one initializer expression to an ordered `Code<Init>` list.
+    pub const fn push_init(_ list: Code<Init>, _ expr: Code<Expr>) -> Code<Init>
+    /// Construct a struct or tuple value in declaration order from `inits`.
+    pub const fn construct(_ ty: Type, _ inits: Code<Init>) -> Code<Expr>
+    /// Construct an enum variant (unit, tuple, or record) from `inits`.
+    pub const fn construct_variant(_ v: Variant, _ inits: Code<Init>) -> Code<Expr>
+    /// Hygienic destructuring pattern for a struct or tuple, binding fields by `ref` in `slot`.
+    pub const fn type_pat(_ ty: Type, _ slot: usize) -> Code<Pat>
+    /// Hygienic destructuring pattern for an enum variant, binding payload fields by `ref` in `slot`.
+    pub const fn variant_pat(_ v: Variant, _ slot: usize) -> Code<Pat>
+    /// Hygienic expression referencing the binder introduced for `f` in `slot`.
+    pub const fn field_binding(_ f: Field, _ slot: usize) -> Code<Expr>
+}

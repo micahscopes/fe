@@ -327,7 +327,35 @@ pub enum NumericExternIntrinsic {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum MetaExternIntrinsic {
+    TypeOf,
+    IsStruct,
+    IsEnum,
+    IsTuple,
+    FieldCount,
+    Field,
+    VariantCount,
+    Variant,
+    VariantIndex,
+    IsUnitVariant,
+    IsTupleVariant,
+    IsRecordVariant,
+    VariantFieldCount,
+    VariantField,
+    FieldIndex,
+    FieldType,
+    Empty,
+    PushInit,
+    Construct,
+    ConstructVariant,
+    TypePat,
+    VariantPat,
+    FieldBinding,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum CtfeExternIntrinsic {
+    Meta(MetaExternIntrinsic),
     SizeOf,
     StorageSlots,
     Keccak256,
@@ -384,7 +412,63 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         }
         _ => {}
     }
-    if lib_func_matches(db, func, "core::intrinsic::size_of") {
+    if lib_func_matches(db, func, "core::meta::type_of") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::TypeOf))
+    } else if lib_func_matches(db, func, "core::meta::is_struct") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::IsStruct))
+    } else if lib_func_matches(db, func, "core::meta::is_enum") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::IsEnum))
+    } else if lib_func_matches(db, func, "core::meta::is_tuple") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::IsTuple))
+    } else if lib_func_matches(db, func, "core::meta::field_count") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::FieldCount))
+    } else if lib_func_matches(db, func, "core::meta::field") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Field))
+    } else if lib_func_matches(db, func, "core::meta::variant_count") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::VariantCount))
+    } else if lib_func_matches(db, func, "core::meta::variant") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Variant))
+    } else if lib_func_matches(db, func, "core::meta::variant_index") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::VariantIndex))
+    } else if lib_func_matches(db, func, "core::meta::is_unit_variant") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::IsUnitVariant,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::is_tuple_variant") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::IsTupleVariant,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::is_record_variant") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::IsRecordVariant,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::variant_field_count") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::VariantFieldCount,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::variant_field") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::VariantField))
+    } else if lib_func_matches(db, func, "core::meta::field_index") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::FieldIndex))
+    } else if lib_func_matches(db, func, "core::meta::field_type") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::FieldType))
+    } else if lib_func_matches(db, func, "core::meta::empty") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Empty))
+    } else if lib_func_matches(db, func, "core::meta::push_init") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::PushInit))
+    } else if lib_func_matches(db, func, "core::meta::construct") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Construct))
+    } else if lib_func_matches(db, func, "core::meta::construct_variant") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::ConstructVariant,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::type_pat") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::TypePat))
+    } else if lib_func_matches(db, func, "core::meta::variant_pat") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::VariantPat))
+    } else if lib_func_matches(db, func, "core::meta::field_binding") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::FieldBinding))
+    } else if lib_func_matches(db, func, "core::intrinsic::size_of") {
         Some(CtfeExternIntrinsic::SizeOf)
     } else if lib_func_matches(db, func, "core::intrinsic::storage_slots") {
         Some(CtfeExternIntrinsic::StorageSlots)

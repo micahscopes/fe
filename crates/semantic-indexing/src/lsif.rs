@@ -256,6 +256,9 @@ fn emit_scope_lsif<W: Write>(
                 Some(url) => url.to_string(),
                 None => continue,
             };
+            if !documents.contains_key(&ref_doc_url) {
+                continue;
+            }
             let ref_range_id = emitter.emit_range(r)?;
             refs_by_doc
                 .entry(ref_doc_url)
@@ -264,13 +267,11 @@ fn emit_scope_lsif<W: Write>(
         }
     }
     for (ref_doc_url, ref_range_ids) in &refs_by_doc {
-        if !ref_range_ids.is_empty() {
-            let ref_doc_id = documents[ref_doc_url].0;
-            documents
-                .get_mut(ref_doc_url)
-                .unwrap()
-                .1
-                .extend_from_slice(ref_range_ids);
+        if !ref_range_ids.is_empty()
+            && let Some((ref_doc_id, ref_ranges)) = documents.get_mut(ref_doc_url)
+        {
+            let ref_doc_id = *ref_doc_id;
+            ref_ranges.extend_from_slice(ref_range_ids);
             emitter.emit_edge_many("item", ref_result_id, ref_range_ids, Some(ref_doc_id))?;
         }
     }
@@ -331,7 +332,7 @@ pub fn generate_lsif(
 
         let doc_id = documents[&doc_url].0;
 
-        for &item in top_mod.all_items(db) {
+        for item in top_mod.items_in_file(db) {
             let scope = ScopeId::from_item(item);
 
             let Some(name_span) = item.name_span() else {
@@ -401,6 +402,9 @@ pub fn generate_lsif(
                         Some(url) => url.to_string(),
                         None => continue,
                     };
+                    if !documents.contains_key(&ref_doc_url) {
+                        continue;
+                    }
                     let ref_range_id = emitter.emit_range(r)?;
                     refs_by_doc
                         .entry(ref_doc_url)
@@ -410,13 +414,11 @@ pub fn generate_lsif(
             }
 
             for (ref_doc_url, ref_range_ids) in &refs_by_doc {
-                if !ref_range_ids.is_empty() {
-                    let ref_doc_id = documents[ref_doc_url].0;
-                    documents
-                        .get_mut(ref_doc_url)
-                        .unwrap()
-                        .1
-                        .extend_from_slice(ref_range_ids);
+                if !ref_range_ids.is_empty()
+                    && let Some((ref_doc_id, ref_ranges)) = documents.get_mut(ref_doc_url)
+                {
+                    let ref_doc_id = *ref_doc_id;
+                    ref_ranges.extend_from_slice(ref_range_ids);
                     emitter.emit_edge_many(
                         "item",
                         ref_result_id,

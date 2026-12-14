@@ -2,7 +2,7 @@ use crate::core::hir_def::{GenericArg, TypeMode};
 use crate::hir_def::{CallableDef, Func, TypeFnDef};
 use crate::{
     core::hir_def::{
-        Const, Enum, EnumVariant, GenericArgListId, GenericParamOwner, HirIngot, IdentId, Impl,
+        AuthoredScope, Const, Enum, EnumVariant, GenericParamOwner, HirIngot, IdentId, Impl,
         ImplTrait, ItemKind, Partial, PathId, PathKind, Trait, TypeBound, TypeId, TypeKind,
         VariantKind, scope_graph::ScopeId,
     },
@@ -24,7 +24,7 @@ use super::{
     name_resolver::{NameRes, NameResBucket, NameResKind, NameResolutionError},
     resolve_query,
     traits_in_scope::{traits_available_for_selection, visible_candidates},
-    visibility_checker::is_ty_visible_from,
+    visibility_checker::{Viewer, is_authored_module, is_ty_visible_from},
 };
 use crate::analysis::{
     HirAnalysisDb,
@@ -47,7 +47,7 @@ use crate::analysis::{
         trait_lower::{
             TraitRefLowerError, complete_candidate_impl_assoc_ty, complete_impl_assoc_ty,
             lower_candidate_impl_assoc_ty, lower_checked_impl_assoc_ty, lower_trait_ref,
-            lower_trait_ref_impl_with_minter, lower_trait_ref_with_minter,
+            lower_trait_ref_impl_with_minter, lower_trait_ref_with_minter, with_impl_assoc_ty,
         },
         trait_resolution::{
             GoalSatisfiability, PredicateListId, TraitSolveCx, constraint::collect_constraints,
@@ -481,7 +481,10 @@ impl<'db> PathResError<'db> {
                             PathKind::QualifiedType { trait_, .. } => {
                                 trait_.path(db).unwrap().ident(db).unwrap()
                             }
-                            PathKind::Ident { .. } => ident,
+                            PathKind::Ident { .. }
+                            | PathKind::BoundIngot { .. }
+                            | PathKind::BoundItem { .. }
+                            | PathKind::InScope { .. } => ident,
                         };
                         let span = trait_span.name().into();
                         PathResDiag::ExpectedTrait(span, trait_ident, res.kind_name())
@@ -627,14 +630,31 @@ pub(crate) fn resolve_type_path_definition<'db>(
     let mut parent_scope = None;
     for segment_idx in 0..path.len(db) {
         let segment = path.segment(db, segment_idx)?;
-        if !matches!(segment.kind(db), PathKind::Ident { .. }) {
+        if let PathKind::BoundItem { item, .. } = segment.kind(db) {
+            let item = item.resolve(db);
+            if segment_idx + 1 == path.len(db) {
+                return Some(NameResKind::Scope(item));
+            }
+            parent_scope = Some(item);
+            continue;
+        }
+        if segment_idx == 0
+            && let PathKind::BoundIngot { scope, .. } = segment.kind(db)
+        {
+            parent_scope = Some(scope.ingot(db).root_mod(db).scope());
+            continue;
+        }
+        if !matches!(
+            segment.kind(db),
+            PathKind::Ident { .. } | PathKind::InScope { .. }
+        ) {
             return None;
         }
-        let query = make_query(db, segment, parent_scope.unwrap_or(scope));
-        let resolved = resolve_query(db, query)
-            .pick(NameDomain::TYPE)
-            .as_ref()
-            .ok()?;
+        let query_scope =
+            parent_scope.unwrap_or_else(|| segment.hygiene_scope(db).unwrap_or(scope));
+        let (bucket, _) =
+            path_name_bucket(db, segment, query_scope, |query| resolve_query(db, query));
+        let resolved = bucket.pick(NameDomain::TYPE).as_ref().ok()?;
         if segment_idx + 1 == path.len(db) {
             return Some(resolved.kind);
         }
@@ -650,10 +670,12 @@ fn make_query<'db>(
     path: PathId<'db>,
     scope: ScopeId<'db>,
 ) -> EarlyNameQueryId<'db> {
-    let directive = if path.segment_index(db) == 0 {
-        QueryDirective::new()
-    } else {
+    let directive = if path.segment_index(db) != 0 {
         QueryDirective::new().disallow_external().disallow_lex()
+    } else if path.hygiene_scope(db).is_some() {
+        QueryDirective::new().disallow_enclosing_item_bindings()
+    } else {
+        QueryDirective::new()
     };
 
     let name = path
@@ -661,6 +683,40 @@ fn make_query<'db>(
         .to_opt()
         .unwrap_or_else(|| IdentId::new(db, "_".to_string()));
     EarlyNameQueryId::new(db, name, scope, directive)
+}
+
+/// A syntactically local name can be a value or an import whose domain becomes
+/// known only at resolution. A qualifier needs the type domain. Its quote
+/// supplies external names when no lexical type binding answers.
+fn path_name_bucket<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    scope: ScopeId<'db>,
+    resolve: impl Fn(EarlyNameQueryId<'db>) -> &'db NameResBucket<'db>,
+) -> (&'db NameResBucket<'db>, Option<AuthoredScope<'db>>) {
+    let query = make_query(db, path, scope);
+    let Some(origin) = path.local_quote_origin(db) else {
+        return (resolve(query), None);
+    };
+    let local = EarlyNameQueryId::new(
+        db,
+        path.ident(db).unwrap(),
+        scope,
+        QueryDirective::new().quoted_locals(),
+    );
+    let local = resolve(local);
+    match local.pick(NameDomain::TYPE) {
+        Err(NameResolutionError::NotFound) => {
+            let producer = EarlyNameQueryId::new(
+                db,
+                path.ident(db).unwrap(),
+                origin.producer.resolve(db),
+                QueryDirective::new().disallow_enclosing_item_bindings(),
+            );
+            (resolve(producer), Some(origin.producer))
+        }
+        _ => (local, None),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -745,6 +801,25 @@ impl<'db> PathRes<'db> {
     }
 
     pub fn is_visible_from(&self, db: &'db dyn HirAnalysisDb, from_scope: ScopeId<'db>) -> bool {
+        self.is_visible_to(db, Viewer::at(db, from_scope))
+    }
+
+    /// The member that this path reaches through a type: an inherent method,
+    /// an inherent constant, or an enum variant. What generated code may use of
+    /// them is decided by the package that wrote the code (see `Viewer`).
+    fn member_scope(&self, db: &'db dyn HirAnalysisDb) -> Option<ScopeId<'db>> {
+        match self {
+            PathRes::Method(_, MethodCandidate::InherentMethod(cand)) => Some(cand.def.scope()),
+            PathRes::InherentConst(..) | PathRes::EnumVariant(_) => self.as_scope(db),
+            _ => None,
+        }
+    }
+
+    pub fn is_visible_to(&self, db: &'db dyn HirAnalysisDb, viewer: Viewer<'db>) -> bool {
+        if let Some(member) = self.member_scope(db) {
+            return viewer.sees(db, member);
+        }
+        let from_scope = viewer.scope();
         match self {
             PathRes::Ty(ty) | PathRes::Func(ty) => is_ty_visible_from(db, *ty, from_scope),
             PathRes::Const(const_, _) => is_scope_visible_from(db, const_.scope(), from_scope),
@@ -759,6 +834,44 @@ impl<'db> PathRes<'db> {
             r => r
                 .as_scope(db)
                 .is_some_and(|scope| is_scope_visible_from(db, scope, from_scope)),
+        }
+    }
+
+    /// Checks a segment whose subject type and explicit trait reference are
+    /// visited separately. The trait path owns the visibility check of the
+    /// qualification and its associated constant, including quotation origin.
+    /// A name that the quotation's producer resolves is judged where the
+    /// producer wrote it; a member reached through a type, such as
+    /// `Self::hidden`, is judged by `viewer`.
+    pub(crate) fn is_segment_visible_to(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        segment: PathId<'db>,
+        viewer: Viewer<'db>,
+    ) -> bool {
+        let is_qualifier =
+            |path: PathId<'db>| matches!(path.kind(db), PathKind::QualifiedType { .. });
+        if is_qualifier(segment)
+            || (matches!(self, Self::TraitConst(..))
+                && segment.parent(db).is_some_and(is_qualifier))
+        {
+            return true;
+        }
+        self.is_visible_as_written(db, segment, viewer)
+    }
+
+    /// Whether the code may use what `path` resolves to, as `path` was
+    /// written: a path that a quotation produced is judged where its producer
+    /// wrote it, any other by `viewer`.
+    pub(crate) fn is_visible_as_written(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        path: PathId<'db>,
+        viewer: Viewer<'db>,
+    ) -> bool {
+        match path.hygiene_scope(db) {
+            Some(producer) => self.is_visible_from(db, producer),
+            None => self.is_visible_to(db, viewer),
         }
     }
 
@@ -909,11 +1022,16 @@ pub(crate) fn resolve_path_with_minter<'db>(
         true,
         false,
         None,
-        &mut |path, res: &mut PathRes<'db>, _| {
-            lowering_cx.record_resolution(path, res);
-        },
+        &mut |_, _, _| {},
         lowering_cx,
     )
+    .map(|(res, _)| res)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SegmentVisibility {
+    assoc_trait_nameable: bool,
+    binding_visibility: Option<bool>,
 }
 
 /// Returns `(path, defined_at)` if the resolved path segment `reso` is not
@@ -928,13 +1046,20 @@ pub(crate) fn segment_visibility_error<'db>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,
     reso: &PathRes<'db>,
-    assoc_trait_nameable: bool,
-    from_scope: ScopeId<'db>,
+    visibility: SegmentVisibility,
+    viewer: Viewer<'db>,
 ) -> Option<(PathId<'db>, Option<DynLazySpan<'db>>)> {
-    if path.is_self_ty(db) || assoc_trait_nameable {
+    if path.is_self_ty(db) || visibility.assoc_trait_nameable {
         return None;
     }
-    (!reso.is_visible_from(db, from_scope)).then(|| (path, reso.name_span(db)))
+    let visible = visibility.binding_visibility.unwrap_or_else(|| {
+        if path.hygiene_scope(db).is_some() || path.local_quote_origin(db).is_some() {
+            reso.is_segment_visible_to(db, path, viewer)
+        } else {
+            reso.is_visible_to(db, viewer)
+        }
+    });
+    (!visible).then(|| (path, reso.name_span(db)))
 }
 
 /// Like [`resolve_path_with_minter`], and `observer` sees each segment's
@@ -953,7 +1078,7 @@ pub(crate) fn resolve_path_with_observer_and_minter<'db, F>(
     lowering_cx: &LoweringContext<'db>,
 ) -> PathResolutionResult<'db, PathRes<'db>>
 where
-    F: FnMut(PathId<'db>, &mut PathRes<'db>, bool),
+    F: FnMut(PathId<'db>, &mut PathRes<'db>, SegmentVisibility),
 {
     resolve_path_impl(
         db,
@@ -964,12 +1089,10 @@ where
         true,
         true,
         None,
-        &mut |path, res: &mut PathRes<'db>, assoc_trait_nameable| {
-            observer(path, res, assoc_trait_nameable);
-            lowering_cx.record_resolution(path, res);
-        },
+        observer,
         lowering_cx,
     )
+    .map(|(res, _)| res)
 }
 
 /// The trait that the bare ident `path`, written where a trait is expected in
@@ -1022,6 +1145,7 @@ enum TraitPathHead<'db> {
         trait_: Trait<'db>,
         nameres: NameRes<'db>,
         path: PathId<'db>,
+        visible: Option<bool>,
     },
     /// The path resolved to something other than a trait (including bare
     /// `Self`), already observed.
@@ -1042,12 +1166,13 @@ fn resolve_trait_path_head<'db, F>(
     reports: Option<&WrittenPathReports<'db>>,
 ) -> PathResolutionResult<'db, TraitPathHead<'db>>
 where
-    F: FnMut(PathId<'db>, &PathRes<'db>, bool),
+    F: FnMut(PathId<'db>, &PathRes<'db>, SegmentVisibility),
 {
     let is_trait = |kind| matches!(kind, NameResKind::Scope(ScopeId::Item(ItemKind::Trait(_))));
-    let definition = resolve_type_path_definition(db, path, scope);
+    let query_scope = path.hygiene_scope(db).unwrap_or(scope);
+    let definition = resolve_type_path_definition(db, path, query_scope);
     if let Some(outer) =
-        definition.and_then(|definition| shadowed_trait(db, path, scope, definition))
+        definition.and_then(|definition| shadowed_trait(db, path, query_scope, definition))
     {
         let NameResKind::Scope(ScopeId::Item(ItemKind::Trait(trait_))) = outer.kind else {
             unreachable!();
@@ -1056,41 +1181,40 @@ where
             trait_,
             nameres: outer.clone(),
             path,
+            visible: path
+                .hygiene_scope(db)
+                .map(|_| outer.is_visible(db, query_scope)),
         });
     }
 
     let path = match definition {
-        Some(kind) if !is_trait(kind) => PathId::new(
-            db,
-            PathKind::Ident {
-                ident: path.ident(db),
-                generic_args: GenericArgListId::none(db),
-            },
-            path.parent(db),
-        ),
+        Some(kind) if !is_trait(kind) => path
+            .with_generic_args(db, crate::hir_def::GenericArgListId::none(db))
+            .unwrap_or(path),
         _ => path,
     };
-    let mut obs = |p: PathId<'db>, res: &mut PathRes<'db>, assoc_trait_nameable| {
-        observer(p, res, assoc_trait_nameable);
-        lowering_cx.record_resolution(p, res);
+    let mut obs = |p: PathId<'db>, res: &mut PathRes<'db>, visible: SegmentVisibility| {
+        observer(p, res, visible);
     };
-    let parent_res = path
-        .parent(db)
-        .map(|parent| {
-            resolve_path_impl(
-                db,
-                parent,
-                scope,
-                assumptions,
-                false,
-                false,
-                true,
-                reports,
-                &mut obs,
-                lowering_cx,
-            )
-        })
-        .transpose()?;
+    let (parent_res, suffix_producer) = if let Some(parent) = path.parent(db) {
+        let (res, producer) = resolve_path_impl(
+            db,
+            parent,
+            scope,
+            assumptions,
+            false,
+            false,
+            true,
+            reports,
+            &mut obs,
+            lowering_cx,
+        )?;
+        let producer = producer
+            .filter(|_| matches!(res, PathRes::Mod(module) if is_authored_module(db, module)));
+        (Some(res), producer)
+    } else {
+        (None, None)
+    };
     let cx = SegmentResolveCx {
         scope,
         assumptions,
@@ -1100,6 +1224,7 @@ where
         reports,
     };
     let mut assoc_trait_nameable = false;
+    let mut name_res = None;
     let mut head = resolve_segment_inner::<TraitPathHead<'db>>(
         db,
         path,
@@ -1107,9 +1232,36 @@ where
         cx,
         &mut false,
         Some(&mut assoc_trait_nameable),
+        Some(&mut name_res),
     )?;
-    if let TraitPathHead::NonTrait(res) = &mut head {
-        obs(path, res, assoc_trait_nameable);
+    let (name_res, authored_root) =
+        name_res.map_or((None, None), |(name, origin)| (Some(name), origin));
+    let visibility_scope = suffix_producer
+        .or(authored_root)
+        .map(|producer| producer.resolve(db))
+        .unwrap_or(query_scope);
+    let quoted = suffix_producer.is_some()
+        || authored_root.is_some()
+        || path.hygiene_scope(db).is_some()
+        || path.local_quote_origin(db).is_some();
+    let binding_visibility = name_res
+        .filter(|_| quoted)
+        .map(|name| name.is_visible(db, visibility_scope));
+    match &mut head {
+        TraitPathHead::Trait { visible, .. } => {
+            *visible = binding_visibility;
+        }
+        TraitPathHead::NonTrait(res) => {
+            obs(
+                path,
+                res,
+                SegmentVisibility {
+                    assoc_trait_nameable,
+                    binding_visibility,
+                },
+            );
+            lowering_cx.record_resolution(path, res);
+        }
     }
     Ok(head)
 }
@@ -1171,9 +1323,10 @@ pub(crate) fn resolve_family_trait_head<'db>(
 ) -> FamilyTraitHeadResolution<'db> {
     let mut invisible = None;
     let reports = WrittenPathReports::default();
-    let mut check_visibility = |p: PathId<'db>, reso: &PathRes<'db>, assoc_trait_nameable| {
+    let mut check_visibility = |p: PathId<'db>, reso: &PathRes<'db>, visibility| {
         if invisible.is_none() {
-            invisible = segment_visibility_error(db, p, reso, assoc_trait_nameable, scope);
+            invisible =
+                segment_visibility_error(db, p, reso, visibility, Viewer::written_in(db, scope));
         }
     };
     let head = match resolve_trait_path_head(
@@ -1185,8 +1338,15 @@ pub(crate) fn resolve_family_trait_head<'db>(
         lowering_cx,
         Some(&reports),
     ) {
-        Ok(TraitPathHead::Trait { trait_, path, .. }) => {
-            if invisible.is_none() && !is_scope_visible_from(db, trait_.scope(), scope) {
+        Ok(TraitPathHead::Trait {
+            trait_,
+            path,
+            visible,
+            ..
+        }) => {
+            let visible =
+                visible.unwrap_or_else(|| is_scope_visible_from(db, trait_.scope(), scope));
+            if invisible.is_none() && !visible {
                 invisible = Some((path, trait_.scope().name_span(db)));
             }
             Ok(FamilyTraitHead::Trait(trait_))
@@ -1248,21 +1408,25 @@ pub(crate) fn resolve_trait_path_with_observer_and_minter<'db, F>(
     lowering_cx: &LoweringContext<'db>,
 ) -> PathResolutionResult<'db, PathRes<'db>>
 where
-    F: FnMut(PathId<'db>, &PathRes<'db>),
+    F: FnMut(PathId<'db>, &PathRes<'db>, SegmentVisibility),
 {
-    match resolve_trait_path_head(
-        db,
-        path,
-        scope,
-        assumptions,
-        &mut |path, res, _| observer(path, res),
-        lowering_cx,
-        None,
-    )? {
-        TraitPathHead::Trait { nameres, path, .. } => {
+    match resolve_trait_path_head(db, path, scope, assumptions, observer, lowering_cx, None)? {
+        TraitPathHead::Trait {
+            nameres,
+            path,
+            visible,
+            ..
+        } => {
             let res =
                 resolve_name_res_with_minter(db, &nameres, path, scope, assumptions, lowering_cx)?;
-            observer(path, &res);
+            observer(
+                path,
+                &res,
+                SegmentVisibility {
+                    binding_visibility: visible,
+                    ..Default::default()
+                },
+            );
             lowering_cx.record_resolution(path, &res);
             Ok(res)
         }
@@ -1293,9 +1457,6 @@ pub(crate) fn resolve_type_position_path_with_minter<'db>(
     position: TypePosition,
     lowering_cx: &LoweringContext<'db>,
 ) -> PathResolutionResult<'db, PathRes<'db>> {
-    let mut observer = |path: PathId<'db>, res: &mut PathRes<'db>, _| {
-        lowering_cx.record_resolution(path, res);
-    };
     let parent_res = path
         .parent(db)
         .map(|parent| {
@@ -1308,9 +1469,10 @@ pub(crate) fn resolve_type_position_path_with_minter<'db>(
                 false,
                 false,
                 None,
-                &mut observer,
+                &mut |_, _, _| {},
                 lowering_cx,
             )
+            .map(|(res, _)| res)
         })
         .transpose()?;
     let resolve_tail = |as_value, decided_by_value: &mut bool| {
@@ -1324,6 +1486,7 @@ pub(crate) fn resolve_type_position_path_with_minter<'db>(
             true,
             lowering_cx,
             decided_by_value,
+            None,
             None,
             None,
         )
@@ -1447,7 +1610,9 @@ fn find_written_path<'db, R>(
             let path_span = span.map(|span| span.into_trait_family_type().trait_ref().path());
             find_segment_written_path(db, path, path_span, walk, true, visit)
         }
-        TypeKind::Never | TypeKind::TraitFamily(_) => None,
+        TypeKind::Never | TypeKind::Primitive(_, _) | TypeKind::TraitFamily(_) => None,
+        // A spliced field type is written in its record, not here.
+        TypeKind::AuthoredField(_) => None,
     }
 }
 
@@ -1488,7 +1653,11 @@ fn find_segment_written_path<'db, R>(
                     )
                 })
             }
-            PathKind::Ident { generic_args, .. } => generic_args
+            PathKind::Ident { .. }
+            | PathKind::BoundIngot { .. }
+            | PathKind::BoundItem { .. }
+            | PathKind::InScope { .. } => segment
+                .generic_args(db)
                 .data(db)
                 .iter()
                 .enumerate()
@@ -1614,28 +1783,34 @@ fn resolve_path_impl<'db, F>(
     reports: Option<&WrittenPathReports<'db>>,
     observer: &mut F,
     lowering_cx: &LoweringContext<'db>,
-) -> PathResolutionResult<'db, PathRes<'db>>
+) -> PathResolutionResult<'db, (PathRes<'db>, Option<AuthoredScope<'db>>)>
 where
-    F: FnMut(PathId<'db>, &mut PathRes<'db>, bool),
+    F: FnMut(PathId<'db>, &mut PathRes<'db>, SegmentVisibility),
 {
-    let parent_res = path
-        .parent(db)
-        .map(|path| {
-            resolve_path_impl(
-                db,
-                path,
-                scope,
-                assumptions,
-                resolve_tail_as_value,
-                false,
-                track_assoc_trait,
-                reports,
-                observer,
-                lowering_cx,
-            )
-        })
-        .transpose()?;
     let mut assoc_trait_nameable = false;
+    let (parent_res, suffix_producer) = if let Some(parent) = path.parent(db) {
+        let (res, producer) = resolve_path_impl(
+            db,
+            parent,
+            scope,
+            assumptions,
+            resolve_tail_as_value,
+            false,
+            track_assoc_trait,
+            reports,
+            observer,
+            lowering_cx,
+        )?;
+        let producer = producer
+            .filter(|_| matches!(res, PathRes::Mod(module) if is_authored_module(db, module)));
+        (Some(res), producer)
+    } else {
+        (None, None)
+    };
+    let root_origin = path.local_quote_origin(db);
+    // Trait paths check the selected binding's visibility. Quoted module
+    // paths also use the binding to find the producer for their suffix.
+    let mut name_res = None;
     let mut res = resolve_segment(
         db,
         path,
@@ -1648,9 +1823,37 @@ where
         &mut false,
         track_assoc_trait.then_some(&mut assoc_trait_nameable),
         reports,
+        (root_origin.is_some() || suffix_producer.is_some() || path.hygiene_scope(db).is_some())
+            .then_some(&mut name_res),
     )?;
-    observer(path, &mut res, assoc_trait_nameable);
-    Ok(res)
+    let (name_res, authored_root) =
+        name_res.map_or((None, None), |(name, origin)| (Some(name), origin));
+    let alias_producer = root_origin
+        .filter(|&origin| {
+            name_res
+                .as_ref()
+                .is_some_and(|name| name.quoted_module_alias(db, origin))
+        })
+        .map(|origin| origin.producer);
+    let visibility_scope = if let Some(producer) = suffix_producer.or(authored_root) {
+        Some(producer.resolve(db))
+    } else {
+        path.hygiene_scope(db)
+            .or_else(|| alias_producer.map(|_| scope))
+    };
+    let binding_visibility = name_res
+        .zip(visibility_scope)
+        .map(|(name, scope)| name.is_visible(db, scope));
+    observer(
+        path,
+        &mut res,
+        SegmentVisibility {
+            assoc_trait_nameable,
+            binding_visibility,
+        },
+    );
+    lowering_cx.record_resolution(path, &res);
+    Ok((res, suffix_producer.or(authored_root).or(alias_producer)))
 }
 
 #[derive(Clone, Copy)]
@@ -1718,6 +1921,7 @@ impl<'db> SegmentOutput<'db> for TraitPathHead<'db> {
                 trait_,
                 nameres: res,
                 path,
+                visible: None,
             });
         }
         resolve_name_res_with_minter(db, &res, path, cx.scope, cx.assumptions, cx.lowering_cx)
@@ -1725,6 +1929,7 @@ impl<'db> SegmentOutput<'db> for TraitPathHead<'db> {
     }
 }
 
+type ResolvedBinding<'db> = (NameRes<'db>, Option<AuthoredScope<'db>>);
 /// Resolves the last segment of `path`, given its parent's resolution. Sets
 /// `decided_by_value` when a branch that only the value namespace takes
 /// decides the outcome; otherwise the outcome is the type namespace's too.
@@ -1741,6 +1946,7 @@ fn resolve_segment<'db>(
     decided_by_value: &mut bool,
     assoc_trait_nameable: Option<&mut bool>,
     reports: Option<&WrittenPathReports<'db>>,
+    selected_name: Option<&mut Option<ResolvedBinding<'db>>>,
 ) -> PathResolutionResult<'db, PathRes<'db>> {
     let cx = SegmentResolveCx {
         scope,
@@ -1757,6 +1963,7 @@ fn resolve_segment<'db>(
         cx,
         decided_by_value,
         assoc_trait_nameable,
+        selected_name,
     )
 }
 
@@ -1776,6 +1983,7 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
     cx: SegmentResolveCx<'_, 'db>,
     decided_by_value: &mut bool,
     assoc_trait_nameable: Option<&mut bool>,
+    selected_name: Option<&mut Option<ResolvedBinding<'db>>>,
 ) -> PathResolutionResult<'db, Out> {
     let SegmentResolveCx {
         scope,
@@ -1785,6 +1993,25 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         is_tail,
         ..
     } = cx;
+    // A bound path names its item or ingot directly. Like every other
+    // resolution it is reported to the observer by the caller.
+    if let PathKind::BoundItem { item, .. } = path.kind(db) {
+        let declaration = NameRes {
+            kind: NameResKind::Scope(item.resolve(db)),
+            domain: NameDomain::TYPE | NameDomain::VALUE,
+            derivation: super::NameDerivation::Def,
+        };
+        return Out::finish_name_res(db, declaration, path, cx);
+    }
+
+    if let PathKind::BoundIngot { scope, .. } = path.kind(db) {
+        if path.parent(db).is_some() {
+            return Err(PathResError::parse_err(path));
+        }
+        return Ok(Out::resolved(PathRes::Mod(
+            scope.ingot(db).root_mod(db).scope(),
+        )));
+    }
     if let PathKind::QualifiedType { type_, trait_ } = path.kind(db) {
         if path.parent(db).is_some() {
             return Err(PathResError::new(
@@ -1855,6 +2082,7 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
                     ),
                     TraitRefLowerError::UnsafeLocalBoundBlanketImpl
                     | TraitRefLowerError::ComputedTypeInHeader
+                    | TraitRefLowerError::ExternalTraitForExternalType
                     | TraitRefLowerError::Ignored => PathResError::parse_err(trait_path),
                 };
                 return Err(err);
@@ -1869,10 +2097,11 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         return Err(PathResError::parse_err(path));
     };
 
-    let parent_scope = parent_res
-        .as_ref()
-        .and_then(|r| r.as_scope(db))
-        .unwrap_or(scope);
+    let parent_scope = if let Some(r) = parent_res.as_ref() {
+        r.as_scope(db).unwrap_or(scope)
+    } else {
+        path.hygiene_scope(db).unwrap_or(scope)
+    };
 
     match parent_res {
         Some(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) => {
@@ -1915,8 +2144,33 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         Some(PathRes::Const(..) | PathRes::Mod(_)) | None => {}
     };
 
-    let bucket = resolve_query(db, make_query(db, path, parent_scope));
-    let value = (is_tail && resolve_tail_as_value).then(|| bucket.pick(NameDomain::VALUE));
+    let binding = select_path_binding(
+        db,
+        path,
+        parent_res,
+        parent_scope,
+        is_tail && resolve_tail_as_value,
+        decided_by_value,
+        selected_name,
+    )?;
+    Out::finish_name_res(db, binding, path, cx)
+}
+
+// Finish lexical lookup and record a quoted binding before lowering its
+// arguments, which recursively resolve their own paths.
+#[inline(never)]
+fn select_path_binding<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    parent_res: Option<PathRes<'db>>,
+    parent_scope: ScopeId<'db>,
+    prefer_value: bool,
+    decided_by_value: &mut bool,
+    selected_name: Option<&mut Option<ResolvedBinding<'db>>>,
+) -> PathResolutionResult<'db, NameRes<'db>> {
+    let (bucket, authored_root) =
+        path_name_bucket(db, path, parent_scope, |query| resolve_query(db, query));
+    let value = prefer_value.then(|| bucket.pick(NameDomain::VALUE));
     let res = if let Some(Ok(res)) = value {
         *decided_by_value = true;
         res.clone()
@@ -1937,7 +2191,10 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
             res => res?,
         }
     };
-    Out::finish_name_res(db, res, path, cx)
+    if let Some(selected_name) = selected_name {
+        *selected_name = Some((res.clone(), authored_root));
+    }
+    Ok(res)
 }
 
 // Associated lookup can retain candidates and their written faults. Keep those
@@ -1978,6 +2235,7 @@ fn resolve_type_member<'db>(
     if let TyData::QualifiedTy(trait_inst) = ty.data(db) {
         // Associated type projection
         if let Some(assoc_ty) = trait_inst.project_assoc_ty(db, ident) {
+            lowering_cx.record_projection(*trait_inst);
             let ty = match assoc_at_mode_arg(db, assoc_ty, path, report_application) {
                 Some(res) => res?,
                 None => assoc_ty,
@@ -2099,6 +2357,9 @@ fn resolve_type_member<'db>(
                 ConstBodyLowering::Deferred => impl_trait.candidate_trait_inst_result(db).ok()?,
             };
             if lowering_cx.impl_assoc_type() == Some(impl_trait) {
+                if impl_trait.has_disputed_assoc_type(db, trait_inst.def(db), ident) {
+                    return trait_inst.project_assoc_ty(db, ident);
+                }
                 match lowering_cx.const_bodies() {
                     ConstBodyLowering::Eager => lower_checked_impl_assoc_ty(db, impl_trait, ident),
                     ConstBodyLowering::Deferred => {
@@ -2271,6 +2532,7 @@ fn resolve_type_member<'db>(
         0 => unreachable!(),
         1 => {
             let (_, candidate) = dedup.into_iter().next().unwrap();
+            lowering_cx.record_projection(candidate.instance);
             if let Some(assoc_trait_nameable) = assoc_trait_nameable {
                 *assoc_trait_nameable = candidate.nameable;
             }
@@ -2949,20 +3211,26 @@ fn find_associated_type_in_mode<'db>(
                     assumptions,
                     &report_blocked,
                 ) {
-                    let impl_ = match const_bodies {
-                        ConstBodyLowering::Eager => {
-                            let Some(impl_) = complete_impl_assoc_ty(db, impl_, name) else {
-                                continue;
-                            };
-                            impl_
-                        }
+                    let completed = match const_bodies {
+                        ConstBodyLowering::Eager => complete_impl_assoc_ty(db, impl_, name),
                         ConstBodyLowering::Deferred => {
-                            let Some(impl_) = complete_candidate_impl_assoc_ty(db, impl_, name)
-                            else {
-                                continue;
-                            };
-                            impl_
+                            complete_candidate_impl_assoc_ty(db, impl_, name)
                         }
+                    };
+                    let Some(impl_) = completed.or_else(|| {
+                        let ImplementorOrigin::Hir(origin) = impl_.origin(db) else {
+                            return None;
+                        };
+                        let inst = impl_.trait_(db);
+                        if !origin.has_disputed_assoc_type(db, inst.def(db), name) {
+                            return None;
+                        }
+                        // The declaration is known even though selecting its
+                        // definition is blocked. Keep its symbolic projection.
+                        let projection = inst.project_assoc_ty(db, name)?;
+                        Some(with_impl_assoc_ty(db, impl_, name, projection))
+                    }) else {
+                        continue;
                     };
                     if let Some(Some((inst, assoc_ty))) =
                         cx.with_impl_assoc_ty(impl_, lhs_ty, name, |cx, inst, assoc_ty| {
@@ -3370,7 +3638,7 @@ fn ty_from_adtref<'db>(
             {
                 report((!error.from_default).then_some(error.index), &error.cause);
             }
-            TyId::invalid(db, error.into_application_cause())
+            TyId::invalid(db, error.into_application_cause(Some(lowering_cx)))
         }
     };
     if let TyData::Invalid(InvalidCause::TooManyGenericArgs { expected, given }) = applied.data(db)

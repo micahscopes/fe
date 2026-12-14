@@ -9,7 +9,8 @@ use either::Either;
 use num_bigint::BigUint;
 
 use super::{
-    BodyOwner, ConstRef, RecordLike, TyChecker, env::LocalBinding, path::RecordInitChecker,
+    BodyOwner, ConstRef, RecordLike, TyChecker, env::LocalBinding, expr::MemberSite,
+    path::RecordInitChecker,
 };
 use crate::analysis::{
     HirAnalysisDb,
@@ -251,7 +252,12 @@ impl<'db> TyChecker<'db> {
         let lit = match resolve_semantic_const_ref(self.db, cref, value_ty, SemOrigin::Synthetic)
             .map(|cref| {
                 let owner = cref.instance(self.db).owner(self.db);
-                (owner, eval_const_ref(self.db, cref))
+                let evaluated = eval_const_ref(self.db, cref);
+                if matches!(evaluated.outcome, EvalOutcome::Ready(_)) {
+                    self.env
+                        .record_ctfe_evidence(SemOrigin::Pat(pat), evaluated.evidence);
+                }
+                (owner, evaluated.outcome)
             }) {
             Some((_, EvalOutcome::Ready(value))) => match value.value(self.db) {
                 SemConstValue::Scalar {
@@ -270,6 +276,8 @@ impl<'db> TyChecker<'db> {
                     ..
                 } => LitKind::Bool(*flag),
                 SemConstValue::Unit
+                | SemConstValue::Meta { .. }
+                | SemConstValue::ItemCode { .. }
                 | SemConstValue::Description(..)
                 | SemConstValue::Tuple { .. }
                 | SemConstValue::Struct { .. }
@@ -467,14 +475,17 @@ impl<'db> TyChecker<'db> {
         // A bare identifier is a local binding unless it names something a
         // pattern matches, like a constant or a unit variant; a function,
         // module, or trait of its name is shadowed. One that is ambiguous
-        // among things a pattern matches is an error. A generated function's
-        // bindings are fresh names, which bind whatever else is in scope: its
-        // declaration avoids only the names it mentions.
+        // among things a pattern matches is an error. A free name written in
+        // a quotation keeps the writer's scope for this decision, just as it
+        // does when resolving a qualified pattern path below. Desugared
+        // functions can also introduce fresh names with no written scope.
         if let Some(name) = path.as_ident(self.db) {
-            let generated = matches!(
-                self.env.owner(),
-                BodyOwner::Func(func, _) if is_generated_func(self.db, func)
-            );
+            let writer_scope = path.hygiene_scope(self.db);
+            let fresh = writer_scope.is_none()
+                && matches!(
+                    self.env.owner(),
+                    BodyOwner::Func(func, _) if is_generated_func(self.db, func)
+                );
             let shadowed = |res: &NameRes<'db>| {
                 matches!(
                     res.scope(),
@@ -488,10 +499,11 @@ impl<'db> TyChecker<'db> {
                     )
                 )
             };
-            let named = if generated {
+            let named = if fresh {
                 None
             } else {
-                let bucket = resolve_ident_to_bucket(self.db, *path, self.env.scope());
+                let scope = writer_scope.unwrap_or_else(|| self.env.scope());
+                let bucket = resolve_ident_to_bucket(self.db, *path, scope);
                 [NameDomain::VALUE, NameDomain::TYPE]
                     .into_iter()
                     .find_map(|domain| match bucket.pick(domain) {
@@ -520,8 +532,11 @@ impl<'db> TyChecker<'db> {
                         PatternAnalysisStatus::Invalid,
                     );
                 }
-                Some(Ok(res)) if !shadowed(res) => {}
+                Some(Ok(res)) if !shadowed(res) => {
+                    self.matching_bare_pats.insert(pat);
+                }
                 _ => {
+                    let bind_name = path.local_ident(self.db).unwrap_or(name);
                     let binding = LocalBinding::local(
                         pat,
                         matches!(
@@ -532,7 +547,7 @@ impl<'db> TyChecker<'db> {
                     let mut is_valid = true;
                     if let Some(LocalBinding::Local {
                         pat: conflict_with, ..
-                    }) = self.env.register_pending_binding(name, binding)
+                    }) = self.env.register_pending_binding(bind_name, binding)
                     {
                         let diag = BodyDiag::DuplicatedBinding {
                             primary: span.into(),
@@ -544,7 +559,7 @@ impl<'db> TyChecker<'db> {
                     }
                     let actual = self.fresh_ty();
                     let analysis = if is_valid {
-                        self.ready_wildcard(expected, Some(self.binding_ref(pat, name)))
+                        self.ready_wildcard(expected, Some(self.binding_ref(pat, bind_name)))
                     } else {
                         PatternAnalysisStatus::Invalid
                     };
@@ -560,6 +575,7 @@ impl<'db> TyChecker<'db> {
             span.clone().path(),
             span.clone().into(),
             &lowering_cx,
+            MemberSite::Pat(pat),
         );
 
         let (actual, analysis) = match res {
@@ -797,8 +813,11 @@ impl<'db> TyChecker<'db> {
                 )
             }
             TupleVariantResolution::TupleStruct(struct_ty) => {
-                let fields_visible =
-                    self.check_tuple_struct_fields_visible(struct_ty, pat_span.clone());
+                let fields_visible = self.check_tuple_struct_fields_visible(
+                    struct_ty,
+                    pat_span.clone(),
+                    MemberSite::Pat(pat),
+                );
                 let (semantic_ty, struct_ty) =
                     self.equate_nominal_pat_ty(struct_ty, expected, pat_span);
                 let ctor = self.type_constructor_kind(struct_ty, semantic_ty);
@@ -895,6 +914,7 @@ impl<'db> TyChecker<'db> {
             span.clone().path(),
             span.clone().into(),
             &lowering_cx,
+            MemberSite::Pat(pat),
         ) {
             Ok(res) => match res {
                 PathRes::Ty(ty) if ty.as_tuple_struct(self.db).is_some() => {
@@ -1055,6 +1075,7 @@ impl<'db> TyChecker<'db> {
             span.clone().path(),
             span.clone().into(),
             &lowering_cx,
+            MemberSite::Pat(pat),
         ) {
             Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _))
                 if RecordLike::from_ty(ty).is_record(self.db) =>
@@ -1195,10 +1216,25 @@ impl<'db> TyChecker<'db> {
         let mut field_status_by_idx = rustc_hash::FxHashMap::default();
 
         let pat_span = pat.span(self.body()).into_record_pat();
-        let mut rec_checker = RecordInitChecker::new(self, &record_like);
+        let reflected = &self.body().quote_origins(hir_db).fields.patterns;
+        let mut rec_checker = RecordInitChecker::new(self, &record_like, MemberSite::Pat(pat));
 
         for (i, field_pat) in fields.iter().enumerate() {
-            if field_pat.pat.is_rest(hir_db, rec_checker.tc.body()) {
+            let rest = field_pat.pat.is_rest(hir_db, rec_checker.tc.body());
+            let splice = reflected.get(&field_pat.pat).copied();
+            if let Some(splice) = splice
+                && !rec_checker.check_splice(splice, field_pat.label.to_opt())
+            {
+                let failed = TyId::invalid(hir_db, InvalidCause::Other);
+                if rest {
+                    rec_checker.tc.consume_rest_pat(field_pat.pat, failed);
+                } else {
+                    rec_checker.tc.check_pat(field_pat.pat, failed);
+                }
+                invalid = true;
+                continue;
+            }
+            if rest {
                 rec_checker.tc.consume_rest_pat(
                     field_pat.pat,
                     TyId::invalid(rec_checker.tc.db, InvalidCause::Other),
@@ -1216,7 +1252,11 @@ impl<'db> TyChecker<'db> {
                 continue;
             }
 
-            let label = field_pat.label(hir_db, rec_checker.tc.body());
+            let label = if splice.is_some() {
+                field_pat.label.to_opt()
+            } else {
+                field_pat.label(hir_db, rec_checker.tc.body())
+            };
             let expected =
                 match rec_checker.feed_label(label, pat_span.clone().fields().field(i).into()) {
                     Ok(ty) => ty,

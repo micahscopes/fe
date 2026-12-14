@@ -34,7 +34,7 @@ use crate::{
         analysis_pass::ModuleAnalysisPass,
         diagnostics::{DiagnosticVoucher, SpannedHirAnalysisDb},
         semantic::{
-            SConst, SExpr, SStmtKind, SemOrigin, SemanticCodeRegionRef, SemanticCodeRegionTarget,
+            PackageEvidence, SemOrigin, SemanticCodeRegionRef, SemanticCodeRegionTarget,
             SemanticInstance, SemanticInstanceKey, contract_init_decode_key,
             core_method_callee_key,
             diagnostics::{
@@ -43,7 +43,7 @@ use crate::{
             },
             identity_semantic_instance_key,
             normalized::{
-                NBlockId, NDataProjection, NDropTarget, NExpr, NPlace, NStatementId,
+                NBlockId, NDataProjection, NDropTarget, NExpr, NPlace, NPlaceBase, NStatementId,
                 NStatementKind, NormalizedBody, SemanticBodyAdmission, normalize_semantic_body,
                 runtime_semantic_body_admission, semantic_body_admission,
             },
@@ -54,16 +54,26 @@ use crate::{
             corelib::{RuntimeBuiltinFuncKind, runtime_builtin_func_kind},
             drop_glue::{adt_drop_impl, ty_has_drop_glue},
             provider::AddressSpace,
-            ty_check::{BodyOwner, ReturnProjectionStep},
+            ty_check::{
+                BodyOwner, ReturnProjectionStep, declaration_const_evaluations,
+                declaration_evaluation_evidence, declared_requirement_evidence,
+                written_type_consts,
+            },
+            ty_def::TyData,
         },
     },
     hir_def::{Contract, ItemKind, StmtId, TopLevelMod},
 };
 
+pub use self::trust::{TrustSite, UntrustedUnsafeUse};
+pub(crate) use self::trust::{
+    evaluated_written_const_evidence, instance_ctfe_evidence, instance_impl_reliance,
+    instance_lowering_evidence, unsafe_entry_site,
+};
 use self::{
     check::{access_components, drop_components},
     place::Step,
-    trust::{UnsafeTrust, UntrustedUnsafeUse},
+    trust::UnsafeTrust,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
@@ -360,6 +370,13 @@ fn body_check_cycle_initial<'db>(
     }
 }
 
+pub fn semantic_access_check_query<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> &'db SemanticAccessCheckResult<'db> {
+    body_check(db, instance)
+}
+
 pub fn check_semantic_accesses<'db>(
     db: &'db dyn SpannedHirAnalysisDb,
     instance: SemanticInstance<'db>,
@@ -408,11 +425,7 @@ pub fn collect_blocked_semantic_bodies<'db>(
     blocked
 }
 
-fn collect_semantic_access_with_blocked<'db>(
-    db: &'db dyn HirAnalysisDb,
-    top_mod: TopLevelMod<'db>,
-    blocked: &mut Vec<BlockedSemanticBody<'db>>,
-) -> Vec<Box<dyn DiagnosticVoucher + 'db>> {
+fn root_owners<'db>(db: &'db dyn HirAnalysisDb, top_mod: TopLevelMod<'db>) -> Vec<BodyOwner<'db>> {
     let mut owners = Vec::new();
     for item in top_mod
         .all_items(db)
@@ -438,122 +451,320 @@ fn collect_semantic_access_with_blocked<'db>(
             | ItemKind::Body(_) => {}
         }
     }
-    // Each instance carries the call in the module's own code that reached
-    // it, `None` for the module's own bodies. A build enters an entry with
-    // the target's root effect providing its effects, which may select other
-    // implementations than its identity instance does.
-    let mut pending: VecDeque<_> = owners
-        .into_iter()
-        .flat_map(|owner| {
-            let entry = match owner {
-                BodyOwner::Func(func, None) => {
-                    func.is_main_entry(db)
-                        || func.is_test(db)
-                        || func.is_exported(db)
-                        || func.manual_contract_root_attr(db).is_some()
-                }
-                BodyOwner::ContractInit { .. } | BodyOwner::ContractRecvArm { .. } => true,
-                BodyOwner::Func(..)
-                | BodyOwner::Const(_)
-                | BodyOwner::AnonConstBody { .. }
-                | BodyOwner::Closure { .. } => false,
-            };
-            let root = entry
-                .then(|| root_semantic_instance_key(db, owner).ok())
-                .flatten();
-            iter::once(identity_semantic_instance_key(db, owner)).chain(root)
-        })
-        .map(|key| {
-            (
-                SemanticInstance::new(db, key),
-                None::<SemanticDiagnosticSpan>,
+    owners
+}
+
+fn owner_instance_keys<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+) -> impl Iterator<Item = SemanticInstanceKey<'db>> + 'db {
+    let entry = match owner {
+        BodyOwner::Func(func, None) => {
+            func.is_main_entry(db)
+                || func.is_test(db)
+                || func.is_exported(db)
+                || func.manual_contract_root_attr(db).is_some()
+        }
+        BodyOwner::ContractInit { .. } | BodyOwner::ContractRecvArm { .. } => true,
+        BodyOwner::Func(..)
+        | BodyOwner::Const(_)
+        | BodyOwner::AnonConstBody { .. }
+        | BodyOwner::Closure { .. } => false,
+    };
+    let root = entry
+        .then(|| root_semantic_instance_key(db, owner).ok())
+        .flatten();
+    iter::once(identity_semantic_instance_key(db, owner)).chain(root)
+}
+
+fn instance_callees<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    call: Option<SemanticDiagnosticSpan<'db>>,
+) -> Vec<(SemanticInstanceKey<'db>, SemanticDiagnosticSpan<'db>)> {
+    let owner = instance.key(db).owner(db);
+    match call {
+        Some(call) => instance
+            .callees(db)
+            .iter()
+            .map(|callee| callee.key)
+            .chain(
+                generated_callees(db, instance)
+                    .into_iter()
+                    .map(|(key, _)| key),
             )
+            .map(|key| (key, call.clone()))
+            .collect(),
+        None => {
+            // The compiler's own statements, such as the drops that
+            // drop elaboration inserts, have no place in the text:
+            // they stand for the body that runs them.
+            let at = |origin| match origin {
+                SemOrigin::Synthetic => body_span(owner),
+                origin => SemanticDiagnosticSpan::Origin { owner, origin },
+            };
+            let calls = instance
+                .call_sites(db)
+                .iter()
+                .filter_map(|(&expr, site)| Some((site.callee?.key, at(SemOrigin::Expr(expr)))));
+            let loops = instance
+                .for_loop_call_sites(db)
+                .iter()
+                .enumerate()
+                .flat_map(|(idx, sites)| {
+                    sites.iter().flat_map(move |sites| {
+                        sites.sites.iter().filter_map(move |site| {
+                            Some((site.callee?.key, at(SemOrigin::Stmt(StmtId::new(idx)))))
+                        })
+                    })
+                });
+            let generated = generated_callees(db, instance)
+                .into_iter()
+                .map(|(key, origin)| (key, at(origin)));
+            calls.chain(loops).chain(generated).collect()
+        }
+    }
+}
+
+fn collect_semantic_access_with_blocked<'db>(
+    db: &'db dyn HirAnalysisDb,
+    top_mod: TopLevelMod<'db>,
+    blocked: &mut Vec<BlockedSemanticBody<'db>>,
+) -> Vec<Box<dyn DiagnosticVoucher + 'db>> {
+    let owners = root_owners(db, top_mod);
+    let trust = UnsafeTrust::for_root(db, top_mod);
+    // Each instance carries the call in the module's own code that reached
+    // it, `None` for the module's own bodies, and whether it was reached only
+    // by a compile-time evaluation. The declaration check supplies evidence
+    // for those evaluations. A build enters an entry with
+    // the target's root effect providing its effects, which may select other
+    // implementations than its identity instance does. Code that a provider of
+    // an untrusted package wrote is that package's, although preparation
+    // published it into this module. It is checked like the module's own
+    // bodies, but a call is judged only when it comes from code that a trusted
+    // package wrote, and is judged at that call: the walk from the trusted
+    // bodies comes first, and the untrusted ones are checked after it, for
+    // what it did not reach.
+    let (trusted, untrusted): (Vec<_>, Vec<_>) = owners.into_iter().partition(|owner| {
+        trust
+            .as_ref()
+            .is_none_or(|trust| trust.trusts_authors_of(db, *owner))
+    });
+    let roots = |owners: Vec<BodyOwner<'db>>| -> VecDeque<_> {
+        owners
+            .into_iter()
+            .flat_map(|owner| owner_instance_keys(db, owner))
+            .map(|key| {
+                let compile_time = matches!(
+                    key.owner(db),
+                    BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. }
+                );
+                (
+                    SemanticInstance::new(db, key),
+                    None::<SemanticDiagnosticSpan>,
+                    compile_time,
+                )
+            })
+            .collect()
+    };
+    // A body that runs without a call (see `entry_kind`) runs when `fe test`
+    // or a build runs it, though no call names it. One with an untrusted
+    // contributor, a generated one, is a use of that contributor's code,
+    // judged at the body.
+    let entry_uses: Vec<_> = trust
+        .iter()
+        .flat_map(|_| {
+            untrusted
+                .iter()
+                .copied()
+                .filter_map(|owner| Some((owner, entry_kind(db, owner)?)))
         })
         .collect();
+    let (mut trusted, untrusted) = (roots(trusted), roots(untrusted));
     // Warnings are reported once, for the module's own bodies.
-    let own: FxHashSet<_> = pending.iter().map(|(instance, _)| *instance).collect();
-    let trust = UnsafeTrust::for_root(db, top_mod);
+    let own: FxHashSet<_> = trusted
+        .iter()
+        .chain(&untrusted)
+        .map(|(instance, _, _)| *instance)
+        .collect();
+    let mut entry_calls = FxHashMap::default();
+    for (owner, kind) in entry_uses {
+        let call = body_span(owner);
+        entry_calls.insert(call.clone(), kind);
+        for key in owner_instance_keys(db, owner) {
+            trusted.push_back((SemanticInstance::new(db, key), Some(call.clone()), false));
+        }
+    }
     let mut seen = FxHashSet::default();
     let mut seen_diags = FxHashSet::default();
     let mut seen_untrusted = FxHashSet::default();
     let mut diags: Vec<Box<dyn DiagnosticVoucher + 'db>> = Vec::new();
-    while let Some((instance, call)) = pending.pop_front() {
-        if !seen.insert(instance) {
-            continue;
-        }
-        let owner = instance.key(db).owner(db);
-        if let (Some(trust), Some(call)) = (&trust, &call)
-            && let Some(site) = trust.untrusted_site(db, owner)
-            && seen_untrusted.insert((owner.scope().ingot(db), call.clone()))
+    // What the checks of the module's own declarations evaluate is judged where
+    // the declaration is: the values of constants, assertions, defaults and
+    // slots (`declaration_const_evaluations`), and the constants written in the
+    // types that its types and impls declare. (A function's body and signature
+    // are judged with the function.)
+    if let Some(trust) = &trust {
+        for &item in top_mod
+            .all_items(db)
+            .iter()
+            .filter(|item| item.top_mod(db) == top_mod)
         {
-            diags.push(Box::new(UntrustedUnsafeUse {
-                root: top_mod.ingot(db),
-                call: call.clone(),
-                user: owner,
-                site,
-            }));
-        }
-        match body_check(db, instance) {
-            SemanticAccessCheckResult::Ok { warnings, .. } => {
-                if own.contains(&instance) {
-                    diags.extend(
-                        warnings
-                            .iter()
-                            .map(|diag| Box::new(*diag) as Box<dyn DiagnosticVoucher + 'db>),
-                    );
-                }
-                let callees: Vec<_> = match call {
-                    Some(call) => instance
-                        .callees(db)
-                        .iter()
-                        .map(|callee| callee.key)
-                        .chain(
-                            generated_callees(db, instance)
-                                .into_iter()
-                                .map(|(key, _)| key),
+            for evaluation in declaration_const_evaluations(db, item) {
+                diags.extend(
+                    trust
+                        .judge_evidence(
+                            db,
+                            declaration_evaluation_evidence(db, evaluation),
+                            SemanticDiagnosticSpan::Item(item),
+                            &mut seen_untrusted,
                         )
-                        .map(|key| (key, call.clone()))
-                        .collect(),
-                    None => {
-                        let at = |origin| SemanticDiagnosticSpan::Origin { owner, origin };
-                        let calls = instance.call_sites(db).iter().filter_map(|(&expr, site)| {
-                            Some((site.callee?.key, at(SemOrigin::Expr(expr))))
-                        });
-                        let loops = instance
-                            .for_loop_call_sites(db)
-                            .iter()
-                            .enumerate()
-                            .flat_map(|(idx, sites)| {
-                                sites.iter().flat_map(move |sites| {
-                                    sites.sites.iter().filter_map(move |site| {
-                                        Some((
-                                            site.callee?.key,
-                                            at(SemOrigin::Stmt(StmtId::new(idx))),
-                                        ))
-                                    })
-                                })
-                            });
-                        let generated = generated_callees(db, instance)
-                            .into_iter()
-                            .map(|(key, origin)| (key, at(origin)));
-                        calls.chain(loops).chain(generated).collect()
-                    }
-                };
-                pending.extend(
-                    callees
                         .into_iter()
-                        .map(|(key, call)| (SemanticInstance::new(db, key), Some(call))),
+                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
                 );
             }
-            SemanticAccessCheckResult::Blocked(body) => blocked.push(body.clone()),
-            SemanticAccessCheckResult::Err(diag) => {
-                if seen_diags.insert(*diag) {
-                    diags.push(Box::new(*diag));
+            // Each written type is judged where it is written.
+            for (span, evidence) in declared_requirement_evidence(db, item) {
+                diags.extend(
+                    trust
+                        .judge_evidence(
+                            db,
+                            *evidence,
+                            SemanticDiagnosticSpan::Written(span.clone()),
+                            &mut seen_untrusted,
+                        )
+                        .into_iter()
+                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
+                );
+            }
+            if !matches!(
+                item,
+                ItemKind::Struct(_)
+                    | ItemKind::Enum(_)
+                    | ItemKind::TypeAlias(_)
+                    | ItemKind::Trait(_)
+                    | ItemKind::Impl(_)
+                    | ItemKind::ImplTrait(_)
+            ) {
+                continue;
+            }
+            for written in written_type_consts(db, item) {
+                let TyData::ConstTy(const_ty) = written.data(db) else {
+                    continue;
+                };
+                diags.extend(
+                    trust
+                        .judge_evidence(
+                            db,
+                            evaluated_written_const_evidence(db, *const_ty),
+                            SemanticDiagnosticSpan::Item(item),
+                            &mut seen_untrusted,
+                        )
+                        .into_iter()
+                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
+                );
+            }
+        }
+    }
+    for (mut pending, judge) in [(trusted, trust.as_ref()), (untrusted, None)] {
+        while let Some((instance, call, compile_time)) = pending.pop_front() {
+            if !seen.insert((instance, compile_time)) {
+                continue;
+            }
+            let owner = instance.key(db).owner(db);
+            // A body of the module itself is judged where it runs: its own unsafe
+            // code is trusted, but what its entry relies on is not.
+            if let Some(trust) = judge.filter(|_| !compile_time) {
+                let sites = trust.untrusted_sites(db, instance);
+                if !sites.is_empty() {
+                    let entry = call.as_ref().and_then(|c| entry_calls.get(c).copied());
+                    let call = call.clone().unwrap_or_else(|| body_span(owner));
+                    for (site, author) in sites {
+                        if seen_untrusted.insert((author, call.clone())) {
+                            diags.push(Box::new(UntrustedUnsafeUse {
+                                root: top_mod.ingot(db),
+                                call: call.clone(),
+                                entry,
+                                user: owner,
+                                site,
+                                author,
+                            }));
+                        }
+                    }
+                }
+            }
+            // The constants it names run at compile time, wherever its code
+            // runs: what they used is judged here, at the place that names them.
+            if let Some(trust) = judge.filter(|_| !compile_time) {
+                for &(origin, evidence, constant_ingot) in instance_ctfe_evidence(db, instance) {
+                    if constant_ingot == Some(top_mod.ingot(db)) {
+                        continue;
+                    }
+                    let requesting = call
+                        .clone()
+                        .unwrap_or(SemanticDiagnosticSpan::Origin { owner, origin });
+                    diags.extend(
+                        trust
+                            .judge_evidence(db, evidence, requesting, &mut seen_untrusted)
+                            .into_iter()
+                            .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
+                    );
+                }
+            }
+            match body_check(db, instance) {
+                SemanticAccessCheckResult::Ok { warnings, .. } => {
+                    if own.contains(&instance) {
+                        diags.extend(
+                            warnings
+                                .iter()
+                                .map(|diag| Box::new(*diag) as Box<dyn DiagnosticVoucher + 'db>),
+                        );
+                    }
+                    let callees = instance_callees(db, instance, call);
+                    pending.extend(callees.into_iter().map(|(key, call)| {
+                        (SemanticInstance::new(db, key), Some(call), compile_time)
+                    }));
+                }
+                SemanticAccessCheckResult::Blocked(body) => blocked.push(body.clone()),
+                SemanticAccessCheckResult::Err(diag) => {
+                    if seen_diags.insert(*diag) {
+                        diags.push(Box::new(*diag));
+                    }
                 }
             }
         }
     }
     diags
+}
+
+/// What a drop of `target` is attributed to: the statement, or for a drop at
+/// the end of a scope, which has no syntax of its own, where the dropped value
+/// was defined, or else the body.
+fn drop_origin<'db>(
+    owner: BodyOwner<'db>,
+    body: &NormalizedBody<'db>,
+    statement: SemOrigin<'db>,
+    target: &NDropTarget<'db>,
+) -> SemOrigin<'db> {
+    let defined = match target {
+        NDropTarget::Value(value) => body.values[value.index()].origin,
+        NDropTarget::Place(place) => match place.base {
+            NPlaceBase::Root(root) => body.roots[root.index()].origin,
+            NPlaceBase::CapabilityTarget { .. } | NPlaceBase::Deref { .. } => place.origin,
+        },
+    };
+    [statement, defined]
+        .into_iter()
+        .find(|origin| !matches!(origin, SemOrigin::Synthetic))
+        .unwrap_or(SemOrigin::Body(owner))
+}
+
+/// The body of `owner` as the place of something it runs.
+fn body_span(owner: BodyOwner<'_>) -> SemanticDiagnosticSpan<'_> {
+    SemanticDiagnosticSpan::Origin {
+        owner,
+        origin: SemOrigin::Body(owner),
+    }
 }
 
 /// A contract's bodies: its `init` and each recv arm.
@@ -583,8 +794,6 @@ fn contract_bodies<'db>(
 ///   into lanes, its codec's `get` and `set`;
 /// - for each value it drops, the `Drop::drop` of each part of it whose
 ///   type implements `Drop`;
-/// - for each constant it names, the constant's body, which compile-time
-///   evaluation runs;
 /// - for each `panic_with_value` or `panic_unwrap_err` of a concrete
 ///   payload, the function that reverts with it (a generic payload's is
 ///   found in each concrete instance);
@@ -610,22 +819,10 @@ fn generated_callees<'db>(
         return Vec::new();
     };
     let body = admitted.body(db);
-    let scope = instance.key(db).owner(db).scope();
+    let owner = instance.key(db).owner(db);
+    let scope = owner.scope();
     let assumptions = instance.assumptions(db);
-    // Admission folds constants, so they are found before it.
-    let mut callees: Vec<_> = instance
-        .body(db)
-        .blocks
-        .iter()
-        .flat_map(|block| &block.stmts)
-        .filter_map(|stmt| match &stmt.kind {
-            SStmtKind::Assign {
-                expr: SExpr::Const(SConst::Ref(constant)),
-                ..
-            } => Some((constant.instance(db), stmt.origin)),
-            _ => None,
-        })
-        .collect();
+    let mut callees: Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)> = Vec::new();
     let env = instance.key(db).impl_env(db);
     callees.extend(instance.call_sites(db).iter().filter_map(|(&expr, site)| {
         let callee = site.callee?.key;
@@ -648,7 +845,6 @@ fn generated_callees<'db>(
     }));
     // Only the EVM builds contracts.
     if db.compilation_settings().target(db) == Target::Evm {
-        let owner = instance.key(db).owner(db);
         let boundary = match owner {
             BodyOwner::ContractInit { contract } => vec![contract_init_decode_key(db, contract)],
             BodyOwner::ContractRecvArm {
@@ -739,6 +935,7 @@ fn generated_callees<'db>(
             }
             NStatementKind::Store { destination, .. } => visit(destination),
             NStatementKind::Drop { target } => {
+                let origin = drop_origin(owner, body, statement.origin, target);
                 let ty = match target {
                     NDropTarget::Place(place) => {
                         visit(place);
@@ -768,7 +965,7 @@ fn generated_callees<'db>(
                                 vec![ty],
                             )
                             .ok()
-                            .map(|key| (key, statement.origin)),
+                            .map(|key| (key, origin)),
                         );
                     }
                     // An array's elements share their type.
@@ -791,4 +988,124 @@ fn generated_callees<'db>(
         }
     }
     callees
+}
+
+/// The unsafe trust of a build for the compile-time evaluations that
+/// prepare a package: one trust for each root that reaches it. The policy
+/// is the walk's (`UnsafeTrust::judge_evidence`); this type only names the
+/// roots.
+pub struct EvaluationTrust<'db>(Vec<UnsafeTrust<'db>>);
+
+impl<'db> EvaluationTrust<'db> {
+    /// The trusts of every trust root of the dependency graph that reaches
+    /// `top_mod`'s ingot, including the ingot itself when it is one.
+    pub fn new(db: &'db dyn HirAnalysisDb, top_mod: TopLevelMod<'db>) -> Self {
+        Self::for_roots(db, top_mod, &[])
+    }
+
+    /// The trusts of the explicit build `roots`, in the order given, or those
+    /// `new` finds when `roots` is empty, in the order of their package URLs
+    /// (so the order does not depend on how the dependency graph was loaded).
+    pub fn for_roots(
+        db: &'db dyn HirAnalysisDb,
+        top_mod: TopLevelMod<'db>,
+        roots: &[common::ingot::Ingot<'db>],
+    ) -> Self {
+        let mut trusts = Vec::new();
+        let mut seen = FxHashSet::default();
+        if !roots.is_empty() {
+            for &root in roots {
+                let base = root.base(db);
+                if common::stdlib::is_embedded_builtin(base) || !seen.insert(base.clone()) {
+                    continue;
+                }
+                trusts.push(UnsafeTrust::for_explicit_root(db, root));
+            }
+            return Self(trusts);
+        }
+        let ingot = top_mod.ingot(db);
+        let base = ingot.base(db);
+        if common::stdlib::is_embedded_builtin(base) {
+            return Self(trusts);
+        }
+        let graph = db.dependency_graph();
+        let mut found = Vec::new();
+        if graph.is_trust_root(db, base) && seen.insert(base.clone()) {
+            found.push((base.clone(), UnsafeTrust::for_explicit_root(db, ingot)));
+        }
+        let mut pending = VecDeque::from([base.clone()]);
+        let mut visited = FxHashSet::default();
+        visited.insert(base.clone());
+        while let Some(url) = pending.pop_front() {
+            for (dependent, _) in graph.dependents(db, &url) {
+                if !visited.insert(dependent.clone()) {
+                    continue;
+                }
+                if graph.is_trust_root(db, &dependent)
+                    && seen.insert(dependent.clone())
+                    && let Some(root) = db.workspace().containing_ingot(db, dependent.clone())
+                {
+                    found.push((dependent.clone(), UnsafeTrust::for_explicit_root(db, root)));
+                }
+                pending.push_back(dependent);
+            }
+        }
+        found.sort_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
+        Self(found.into_iter().map(|(_, trust)| trust).collect())
+    }
+
+    /// The unsafe code that `evidence` names which some root does not allow,
+    /// reported for the code at `requesting`: one entry for each root and
+    /// package, in the order of the roots. A package already in `seen` when
+    /// the call starts is not reported again, and the packages reported by
+    /// this call are added to `seen` when it ends, so that one root's denial
+    /// does not hide another root's.
+    pub fn judge_evidence(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        evidence: PackageEvidence<'db>,
+        requesting: SemanticDiagnosticSpan<'db>,
+        seen: &mut FxHashSet<(common::ingot::Ingot<'db>, SemanticDiagnosticSpan<'db>)>,
+    ) -> Vec<UntrustedUnsafeUse<'db>> {
+        let mut denied = Vec::new();
+        let mut reported = FxHashSet::default();
+        for trust in &self.0 {
+            // Each root judges against what was reported before this call.
+            let mut local = seen.clone();
+            denied.extend(trust.judge_evidence(db, evidence, requesting.clone(), &mut local));
+            reported.extend(local.into_iter().filter(|key| !seen.contains(key)));
+        }
+        seen.extend(reported);
+        denied
+    }
+}
+
+/// Why a body runs without a call written in the package being checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum EntryKind {
+    /// A `#[test]` function, which `fe test` runs.
+    Test,
+    /// An `#[unsafe(export)]` function, which a native object or a
+    /// WebAssembly module defines for its caller.
+    Export,
+    /// The package's `main` entry.
+    Main,
+    /// A contract's `init` or one of its `recv` arms.
+    Contract,
+}
+
+/// The reason `owner` runs without a call written in its package, if it does:
+/// a test, an export, the `main` entry, or a contract body. Provider output
+/// may only fill these in where the answer is the same predicate that code
+/// generation uses, so a generated one is judged at the body like a call.
+fn entry_kind<'db>(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> Option<EntryKind> {
+    match owner {
+        BodyOwner::Func(func, _) if func.is_test(db) => Some(EntryKind::Test),
+        BodyOwner::Func(func, _) if func.is_exported(db) => Some(EntryKind::Export),
+        BodyOwner::Func(func, _) if func.is_main_entry(db) => Some(EntryKind::Main),
+        BodyOwner::ContractInit { .. } | BodyOwner::ContractRecvArm { .. } => {
+            Some(EntryKind::Contract)
+        }
+        _ => None,
+    }
 }

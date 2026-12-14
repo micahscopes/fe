@@ -132,6 +132,7 @@ fn non_plain_const_params<'db>(
 pub(crate) struct WrittenFamilyParam<'db> {
     pub(crate) formal: TyId<'db>,
     pub(crate) expected: Option<TyId<'db>>,
+    pub(crate) argument: Option<TyId<'db>>,
 }
 
 /// The expectations available in each written slot before forming the family.
@@ -169,9 +170,10 @@ pub(crate) fn refused_family_params<'db>(
             let evaluate = lowering_cx.const_bodies() == ConstBodyLowering::Eager
                 || !arg.preserves_const_arg_metadata(db);
             let expected = const_parameter_expectation(db, formal, subst);
-            if let Ok(expected) = expected
-                && let Ok(arg) = check_argument(db, arg, formal.kind(db), expected, evaluate)
-            {
+            let argument = expected.as_ref().ok().and_then(|&expected| {
+                check_argument(db, arg, formal.kind(db), expected, evaluate).ok()
+            });
+            if let Some(arg) = argument {
                 let key = schema.source_key(db, index).expect("written source slot");
                 prefix
                     .bind(db, key, arg)
@@ -180,6 +182,7 @@ pub(crate) fn refused_family_params<'db>(
             Some(WrittenFamilyParam {
                 formal,
                 expected: expected.ok().flatten(),
+                argument,
             })
         })
         .collect()
@@ -256,7 +259,7 @@ fn const_param_refusal<'db>(
 }
 
 #[salsa::tracked(cycle_initial = const_param_declaration_reports_cycle_initial)]
-fn const_param_declaration_reports<'db>(
+pub(crate) fn const_param_declaration_reports<'db>(
     db: &'db dyn HirAnalysisDb,
     trait_: Trait<'db>,
     index: usize,

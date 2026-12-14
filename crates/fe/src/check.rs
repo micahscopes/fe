@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, fs::OpenOptions, io::Write};
 
 use camino::Utf8PathBuf;
 use common::{
@@ -8,6 +8,7 @@ use common::{
 use driver::DriverDataBase;
 use driver::cli_target::{CliTarget, resolve_cli_target};
 use driver::project_target::dependency_target_mismatch;
+use hir::analysis::ty::ty_check::AuthoredOperation;
 use hir::hir_def::{HirIngot, TopLevelMod};
 use mir::build_runtime_package;
 use url::Url;
@@ -15,6 +16,7 @@ use url::Url;
 use crate::BuildBackend;
 use crate::dependency_diagnostics::{
     CompilationDiagnostics, emit_lowering_error, format_lowering_error,
+    format_package_preparation_errors, visit_failed_package_preparations,
 };
 use crate::report::{
     copy_input_into_report, create_dir_all_utf8, create_report_staging_dir, enable_panic_report,
@@ -36,6 +38,25 @@ fn write_report_file(report: &ReportContext, rel: &str, contents: &str) {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(path, contents);
+}
+
+fn append_report_diagnostics(report: &ReportContext, name: &str, contents: &str) {
+    let path = report.root_dir.join("errors").join(name);
+    let _ = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(contents.as_bytes()));
+}
+
+fn report_generation_error(message: &str, report: Option<&ReportContext>) {
+    if message.is_empty() {
+        return;
+    }
+    eprintln!("{message}");
+    if let Some(report) = report {
+        append_report_diagnostics(report, "diagnostics.txt", &format!("{message}\n"));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -269,13 +290,24 @@ fn check_ingot_url(
         return true;
     }
 
+    let prepared =
+        driver::generation::prepare_ingots_by_package(db, std::slice::from_ref(ingot_url));
+    let mut seen = HashSet::new();
+    if !report_package_preparation_errors(db, report, &prepared, &mut seen)
+        .0
+        .is_empty()
+    {
+        return true;
+    }
+
     check_ingot_and_dependencies(
         db,
         ingot_url,
         dump_mir,
         report,
         &mut HashSet::new(),
-        &mut HashSet::new(),
+        &mut seen,
+        &rustc_hash::FxHashSet::default(),
     )
 }
 
@@ -341,6 +373,7 @@ fn check_workspace(
     let mut checked = HashSet::new();
     let mut seen = HashSet::new();
     let mut has_errors = false;
+    let mut ready_members = Vec::new();
     for member in members {
         let member_path = dir_path.join(member.path.as_str());
         if !selected_member_paths.contains(&member_path) {
@@ -352,6 +385,18 @@ fn check_workspace(
             has_errors = true;
             continue;
         }
+        ready_members.push(member_url);
+    }
+
+    let prepared = driver::generation::prepare_ingots_by_package(db, &ready_members);
+    let (failed, checked_operations) =
+        report_package_preparation_errors(db, report, &prepared, &mut seen);
+    has_errors |= !failed.is_empty();
+
+    for member_url in ready_members {
+        if failed.contains(&member_url) {
+            continue;
+        }
         let member_has_errors = check_ingot_and_dependencies(
             db,
             &member_url,
@@ -359,11 +404,30 @@ fn check_workspace(
             report,
             &mut checked,
             &mut seen,
+            &checked_operations,
         );
         has_errors |= member_has_errors;
     }
 
     has_errors
+}
+
+fn report_package_preparation_errors(
+    db: &DriverDataBase,
+    report: Option<&ReportContext>,
+    prepared: &[(Url, Result<bool, driver::generation::GenerationError>)],
+    seen: &mut HashSet<Url>,
+) -> (HashSet<Url>, rustc_hash::FxHashSet<AuthoredOperation>) {
+    report_generation_error(&format_package_preparation_errors(db, prepared), report);
+    visit_failed_package_preparations(db, prepared, seen, |diagnostics| {
+        if !diagnostics.is_empty() {
+            let diagnostics = diagnostics.format(db);
+            eprint!("{diagnostics}");
+            if let Some(report) = report {
+                append_report_diagnostics(report, "dependency_diagnostics.txt", &diagnostics);
+            }
+        }
+    })
 }
 
 /// Checks the ingot at `ingot_url` whole, unless `checked` holds it, and type
@@ -380,6 +444,7 @@ fn check_ingot_and_dependencies(
     report: Option<&ReportContext>,
     checked: &mut HashSet<Url>,
     seen: &mut HashSet<Url>,
+    checked_operations: &rustc_hash::FxHashSet<AuthoredOperation>,
 ) -> bool {
     if !checked.insert(ingot_url.clone()) {
         return false;
@@ -396,7 +461,8 @@ fn check_ingot_and_dependencies(
         return true;
     }
 
-    let diagnostics = CompilationDiagnostics::for_ingot_with_seen(db, ingot, seen);
+    let diagnostics =
+        CompilationDiagnostics::for_ingot_with_seen(db, ingot, seen, checked_operations);
     let hir_has_errors = diagnostics.hir.has_errors(db);
     let mut has_errors = hir_has_errors;
 
@@ -404,7 +470,7 @@ fn check_ingot_and_dependencies(
         diagnostics.hir.emit(db);
         if let Some(report) = report {
             let formatted = diagnostics.hir.format_diags(db);
-            write_report_file(report, "errors/diagnostics.txt", &formatted);
+            append_report_diagnostics(report, "diagnostics.txt", &formatted);
         }
     }
 
@@ -419,7 +485,7 @@ fn check_ingot_and_dependencies(
         eprint!("{formatted}");
 
         if let Some(report) = report {
-            write_report_file(report, "errors/dependency_diagnostics.txt", &formatted);
+            append_report_diagnostics(report, "dependency_diagnostics.txt", &formatted);
         }
     }
 
@@ -470,6 +536,10 @@ fn check_single_file(
 
     // Try to get the file and check it for errors
     if let Some(file) = db.workspace().get(db, &file_url) {
+        if let Err(err) = driver::generation::prepare_file(db, file) {
+            report_generation_error(&err.located(db), report);
+            return true;
+        }
         let top_mod = db.top_mod(file);
         let diagnostics = CompilationDiagnostics::for_top_mod(db, top_mod, &file_url);
         let mut has_errors = false;

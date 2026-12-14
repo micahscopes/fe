@@ -45,6 +45,15 @@ fn token_piece_basic<'a>(
         }
         ImplKw => TokenPiece::new(text),
         ForKw => TokenPiece::new(text).space_before(),
+        // `with` opens a derive header's provider list.
+        Ident
+            if token.text() == "with"
+                && token
+                    .parent()
+                    .is_some_and(|parent| matches!(parent.kind(), Impl | ImplTrait)) =>
+        {
+            TokenPiece::new(text).spaces()
+        }
         Eq | Arrow => TokenPiece::new(text).spaces(),
         _ => return None,
     })
@@ -1551,19 +1560,29 @@ impl ToDoc for ast::ImplTrait {
 
         let where_clause = where_doc(self, ctx);
 
+        let header = attrs
+            .append(modifier_doc(self, ctx))
+            .append(alloc.text("impl"))
+            .append(generics)
+            .append(trait_doc)
+            .append(ty_doc);
+
+        // An explicit derive request has no body: its provider supplies the
+        // members, and its requirements follow the provider.
+        if let Some(provider) = self.derive_provider() {
+            return header
+                .append(alloc.text(" with ("))
+                .append(provider.to_doc(ctx))
+                .append(alloc.text(")"))
+                .append(where_clause);
+        }
+
         let items_doc = self.item_list().map_or_else(
             || alloc.text(" {}"),
             |items| alloc.text(" ").append(items.to_doc(ctx)),
         );
 
-        attrs
-            .append(modifier_doc(self, ctx))
-            .append(alloc.text("impl"))
-            .append(generics)
-            .append(trait_doc)
-            .append(ty_doc)
-            .append(where_clause)
-            .append(items_doc)
+        header.append(where_clause).append(items_doc)
     }
 }
 

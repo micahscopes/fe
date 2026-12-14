@@ -20,7 +20,7 @@ use url::Url;
 
 use crate::{
     DevTraceEmitArgs, DevTraceInputArgs, TraceReportFormat,
-    dependency_diagnostics::{DependencyIssues, emit_lowering_error},
+    dependency_diagnostics::{DependencyIssues, emit_lowering_error, prepare_package_generation},
 };
 
 pub(super) fn run_trace_emit(args: &DevTraceEmitArgs) -> Result<String, String> {
@@ -149,6 +149,9 @@ fn emit_standalone_trace_bundle(
     let file = db
         .workspace()
         .update(&mut db, file_url.clone(), content.clone());
+    if let Err(err) = driver::generation::prepare_file(&mut db, file) {
+        return Err(err.located(&db));
+    }
     let top_mod = db.top_mod(file);
     ensure_target_compiles(
         &db,
@@ -225,6 +228,7 @@ fn emit_ingot_trace_bundle(
             "{dir_path} is a workspace root; pass a member directory or member name instead"
         ));
     }
+    prepare_package_generation(&mut db, std::slice::from_ref(&ingot_url))?;
     let Some(ingot) = db.workspace().containing_ingot(&db, ingot_url.clone()) else {
         return Err(format!("no ingot found at {dir_path}"));
     };

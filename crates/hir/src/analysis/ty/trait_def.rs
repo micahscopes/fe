@@ -331,7 +331,13 @@ impl<'db> ResolvedImplInstance<'db> {
             .method_defs(db)
             .get(&name)
             .copied()?;
-        let (body, body_args) = if let Some(func) = implementor.method_at(db, name, mode) {
+        // A written derive header says the implementation exists, not what its
+        // generated bodies are. Neither a missing member nor a trait default
+        // stands in for them before Stage-2 generation finishes.
+        let declared_only = implementor.pending_body_impl(db);
+        let (body, body_args) = if declared_only.is_some() {
+            (None, self.trait_inst().args(db).to_vec())
+        } else if let Some(func) = implementor.method_at(db, name, mode) {
             (Some(func), self.impl_args(db).to_vec())
         } else {
             (
@@ -376,6 +382,7 @@ impl<'db> ResolvedImplInstance<'db> {
             body_args,
             body_to_nominal,
             effect_pairs,
+            declared_only,
         })
     }
 
@@ -445,19 +452,27 @@ pub(crate) fn instantiate_selected_impl<'db>(
     // from the trait's.
     let mut table = UnificationTable::new(db);
     let instantiated = table.instantiate_with_fresh_vars(selected);
-    for (&impl_arg, &arg) in instantiated
-        .trait_inst(db)
-        .args(db)
-        .iter()
-        .zip(inst.args(db))
-    {
-        table.unify(impl_arg, arg).ok()?;
-    }
+    unify_candidate_arguments(
+        &mut table,
+        instantiated.trait_inst(db).args(db),
+        inst.args(db),
+    )?;
     Some(ResolvedImplInstance {
         selected,
         instantiated: instantiated.fold_with(db, &mut table),
         trait_inst: inst.fold_with(db, &mut table),
     })
+}
+
+pub(crate) fn unify_candidate_arguments<'db>(
+    table: &mut UnificationTable<'db>,
+    candidate: &[TyId<'db>],
+    goal: &[TyId<'db>],
+) -> Option<()> {
+    for (&candidate, &goal) in candidate.iter().zip(goal) {
+        table.unify(candidate, goal).ok()?;
+    }
+    Some(())
 }
 
 pub(crate) fn resolve_trait_impl_instance<'db>(
@@ -467,17 +482,38 @@ pub(crate) fn resolve_trait_impl_instance<'db>(
 ) -> Selection<ResolvedImplInstance<'db>> {
     match resolve_trait_impl_instance_query(db, solve_cx, inst) {
         ImplSelection::Unique(resolved) => Selection::Unique(resolved),
-        ImplSelection::Ambiguous => Selection::Ambiguous(IndexSet::new()),
+        ImplSelection::Ambiguous(_) => Selection::Ambiguous(IndexSet::new()),
         ImplSelection::NotFound => Selection::NotFound,
     }
 }
 
-/// An implementation selection, without candidates for an ambiguous one.
+#[salsa::interned]
+#[derive(Debug)]
+struct AmbiguousImpls<'db> {
+    #[returns(ref)]
+    candidates: Vec<ImplementorId<'db>>,
+}
+
+/// An implementation selection. Ordinary proof consumers only need the
+/// presence of ambiguity. Diagnostics can inspect the same recorded attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 enum ImplSelection<'db> {
     Unique(ResolvedImplInstance<'db>),
-    Ambiguous,
+    Ambiguous(AmbiguousImpls<'db>),
     NotFound,
+}
+
+pub(crate) fn ambiguous_impls_for_goal<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    inst: TraitInstId<'db>,
+) -> Option<&'db [ImplementorId<'db>]> {
+    match resolve_trait_impl_instance_query(db, solve_cx, inst) {
+        ImplSelection::Ambiguous(ambiguity) if ambiguity.candidates(db).len() > 1 => {
+            Some(ambiguity.candidates(db))
+        }
+        _ => None,
+    }
 }
 
 /// Call sites and method checks select the same implementations repeatedly.
@@ -498,7 +534,10 @@ fn resolve_trait_impl_instance_query<'db>(
         // selection. Re-unifying each candidate would both fabricate evidence
         // the caller must not consume and attempt to fold inference variables
         // owned by the caller through a fresh local table.
-        Selection::Ambiguous(_) => ImplSelection::Ambiguous,
+        Selection::Ambiguous(candidates) => ImplSelection::Ambiguous(AmbiguousImpls::new(
+            db,
+            candidates.into_iter().collect::<Vec<_>>(),
+        )),
         Selection::NotFound => ImplSelection::NotFound,
     }
 }
@@ -529,11 +568,16 @@ pub struct ResolvedMethodInstance<'db> {
     /// The declaration's effects paired with the body's, absent when the body
     /// is the declaration.
     effect_pairs: Option<Vec<(usize, usize)>>,
+    /// The derive header whose Stage-2 bodies have not yet been generated.
+    declared_only: Option<ImplTrait<'db>>,
 }
 
 #[derive(Debug, Clone)]
 pub enum MethodArgMapError<'db> {
     MissingBody,
+    /// The call resolves through a derive header whose Stage-2 bodies have not
+    /// been generated yet.
+    DeclaredOnly(ImplTrait<'db>),
     NominalArity {
         expected: usize,
         given: usize,
@@ -582,6 +626,10 @@ impl<'db> ResolvedMethodInstance<'db> {
         self.body
     }
 
+    pub fn declared_only_impl(&self) -> Option<ImplTrait<'db>> {
+        self.declared_only
+    }
+
     pub fn body_args(&self) -> &[TyId<'db>] {
         &self.body_args
     }
@@ -602,6 +650,9 @@ impl<'db> ResolvedMethodInstance<'db> {
         db: &'db dyn HirAnalysisDb,
         nominal_args: &[TyId<'db>],
     ) -> Result<CompleteSubst<'db>, MethodArgMapError<'db>> {
+        if let Some(request) = self.declared_only {
+            return Err(MethodArgMapError::DeclaredOnly(request));
+        }
         let body = self.body.ok_or(MethodArgMapError::MissingBody)?;
         let nominal_schema = param_schema(db, self.declaration.into(), ParamBasis::Full);
         if nominal_args.len() != nominal_schema.keys(db).len() {
@@ -809,6 +860,11 @@ pub(crate) fn selected_assoc_const_body_template<'db>(
     resolved: ResolvedImplInstance<'db>,
     const_name: IdentId<'db>,
 ) -> Option<(Body<'db>, TyId<'db>, CompleteSubst<'db>)> {
+    // A derive header whose Stage-2 bodies have not been generated yet cannot
+    // supply associated constants, and the trait default is not a stand-in.
+    if resolved.selected().members_unknown(db) {
+        return None;
+    }
     let explicit = match resolved.selected().origin(db) {
         ImplementorOrigin::Hir(impl_trait) => impl_trait
             .assoc_consts(db)
@@ -947,12 +1003,14 @@ impl<'db> TraitEnv<'db> {
         db: &'db dyn HirAnalysisDb,
         trait_def: Trait<'db>,
     ) -> Vec<ImplementorId<'db>> {
-        self.impls
-            .get(&trait_def)
-            .into_iter()
-            .flatten()
+        self.authored_impls_for_trait(trait_def)
+            .iter()
             .filter_map(|impl_trait| lower_impl_trait_header(db, *impl_trait))
             .collect()
+    }
+
+    pub(crate) fn authored_impls_for_trait(&self, trait_def: Trait<'db>) -> &[ImplTrait<'db>] {
+        self.impls.get(&trait_def).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -1005,6 +1063,35 @@ impl<'db> ImplementorId<'db> {
                 panic!("requested HIR impl-trait for a structural builtin implementor")
             }
         }
+    }
+
+    /// The derive header whose Stage-2 bodies (`fn` and `const`) have not yet
+    /// been generated, if any.
+    pub(crate) fn pending_body_impl(self, db: &'db dyn HirAnalysisDb) -> Option<ImplTrait<'db>> {
+        match self.origin(db) {
+            ImplementorOrigin::Hir(impl_trait) if impl_trait.members_unknown(db) => {
+                Some(impl_trait)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the Stage-2 bodies (`fn` and `const`) of this implementation
+    /// have not yet been generated.
+    pub(crate) fn members_unknown(self, db: &'db dyn HirAnalysisDb) -> bool {
+        self.pending_body_impl(db).is_some()
+    }
+
+    /// If this implementation has pending Stage-2 bodies and its trait declares
+    /// `mut?` methods, returns the pending derive header because whether `mut`
+    /// mode is provided cannot be decided before Stage-2 generation.
+    pub(crate) fn gives_mut_pending(self, db: &'db dyn HirAnalysisDb) -> Option<ImplTrait<'db>> {
+        let impl_trait = self.pending_body_impl(db)?;
+        self.trait_def(db)
+            .method_defs(db)
+            .values()
+            .any(|method| method.is_maybe_mut(db))
+            .then_some(impl_trait)
     }
 
     /// Associated type defined in this impl, if any.
@@ -1133,7 +1220,16 @@ impl<'db> ImplementorId<'db> {
             .collect();
 
         let methods = collect_implementor_methods(db, self);
+        let generated = self.hir_impl_trait(db).derive_provider(db).is_some();
         for (first, other) in &methods.conflicts {
+            if generated
+                && first
+                    .name(db)
+                    .to_opt()
+                    .is_none_or(|name| !trait_methods.contains_key(&name))
+            {
+                continue;
+            }
             diags.push(
                 ImplDiag::ConflictMethodImpl {
                     primary: other.as_callable(db).unwrap(),

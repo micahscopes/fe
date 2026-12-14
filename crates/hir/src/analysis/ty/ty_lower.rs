@@ -1,13 +1,14 @@
 use crate::core::hir_def::{
-    Body, CallableDef, Expr, GenericArg, GenericArgListId, GenericParam, GenericParamOwner,
-    GenericParamView, IdentId, ItemKind, KindBound as HirKindBound, Partial, PathId, Stmt,
-    TypeAlias as HirTypeAlias, TypeBound, TypeId as HirTyId, TypeKind as HirTyKind, TypeMode,
-    scope_graph::ScopeId,
+    AuthoredFieldType, Body, CallableDef, Expr, GenericArg, GenericArgListId, GenericParam,
+    GenericParamOwner, GenericParamView, IdentId, ItemKind, KindBound as HirKindBound, Partial,
+    PathId, Stmt, TypeAlias as HirTypeAlias, TypeBound, TypeId as HirTyId, TypeKind as HirTyKind,
+    TypeMode, scope_graph::ScopeId,
 };
 use salsa::SalsaValue;
 use smallvec::smallvec;
 
 use super::{
+    adt_def::{AdtDef, AdtRef, instantiate_adt_field_shape_in_mode},
     assoc_const::{AssocConstUse, InherentConstUse},
     const_ty::{
         ConstBodyLowering, ConstCaptureEnv, ConstTyData, ConstTyId, LoweringContext,
@@ -111,7 +112,14 @@ fn lower_hir_ty_impl<'db>(
             TyId::app(db, array, len_ty)
         }
 
+        HirTyKind::Primitive(primitive, args) => {
+            let base = TyId::new(db, TyData::TyBase(super::ty_def::TyBase::from(*primitive)));
+            // Arguments of a frozen ground type, valid by construction.
+            let args = lower_generic_arg_list(db, *args, scope, assumptions, lowering_cx);
+            TyId::foldl(db, base, &args)
+        }
         HirTyKind::Never => TyId::never(db),
+        HirTyKind::AuthoredField(field) => lower_authored_field(db, *field, scope, lowering_cx),
     };
     // A `#[view]` type exists only behind accesses, never inside a value.
     match lowered.view_part(db) {
@@ -121,6 +129,15 @@ fn lower_hir_ty_impl<'db>(
         _ => lowered,
     }
 }
+
+/// A lowered type with what lowering recorded: the path resolutions, the trait
+/// instances that projected associated types, and the constants written in it.
+pub(crate) type LoweredWithRecords<'db> = (
+    TyId<'db>,
+    Vec<(PathId<'db>, PathRes<'db>)>,
+    Vec<TraitInstId<'db>>,
+    Vec<ConstTyId<'db>>,
+);
 
 /// Lowers `ty`, written at `position`, as [`lower_hir_ty`] or
 /// [`lower_hir_ty_deferred`] does, as `const_bodies` says, or as a type
@@ -136,7 +153,7 @@ pub(crate) fn lower_hir_ty_with_resolutions<'db>(
     assumptions: PredicateListId<'db>,
     position: TypePosition,
     const_bodies: ConstBodyLowering,
-) -> (TyId<'db>, Vec<(PathId<'db>, PathRes<'db>)>) {
+) -> LoweredWithRecords<'db> {
     let lowering_cx = LoweringContext::for_const_bodies(const_bodies).recording_resolutions();
     let lowered = match position {
         TypePosition::Type => lower_hir_ty_impl(db, ty, scope, assumptions, &lowering_cx),
@@ -144,7 +161,8 @@ pub(crate) fn lower_hir_ty_with_resolutions<'db>(
             lower_type_arg(db, Partial::Present(ty), scope, assumptions, &lowering_cx)
         }
     };
-    (lowered, lowering_cx.into_resolutions())
+    let (resolutions, projections, consts) = lowering_cx.into_recorded();
+    (lowered, resolutions, projections, consts)
 }
 
 /// Lowers `ty` with the caller's lowering context, which sets how const
@@ -306,8 +324,107 @@ pub(crate) fn lower_opt_const_body<'db>(
             UnevaluatedConstPolicy::DeferValidation,
         );
     }
-    lower_const_body_path(db, body, scope, assumptions, lowering_cx)
-        .unwrap_or_else(|| ConstTyId::from_body(db, body, None, None))
+    let const_ty = lower_const_body_path(db, body, scope, assumptions, lowering_cx)
+        .unwrap_or_else(|| ConstTyId::from_body(db, body, None, None));
+    lowering_cx.record_const(const_ty);
+    const_ty
+}
+
+/// The self type of the derive header that holds `scope`: the type that an
+/// explicit derive request (`impl T for S with (P)`) asks the provider to write
+/// members for. The nearest enclosing header decides. The type is lowered as
+/// the header writes it, before any normalization.
+pub(crate) fn derive_header_self_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+) -> Option<TyId<'db>> {
+    let mut current = Some(scope);
+    while let Some(scope) = current {
+        if let ScopeId::Item(ItemKind::ImplTrait(impl_)) = scope
+            && impl_.derive_provider(db).is_some()
+        {
+            return Some(impl_.declared_ty(db));
+        }
+        current = scope.parent(db);
+    }
+    None
+}
+
+/// The self type, as written, of the implementation that holds `scope` and is
+/// for `adt`: the nearest enclosing implementation or derive header whose self
+/// type is that record. Generated code reads the record's parameters through
+/// it: `impl<X> Trait for S<X> with (P)` gives `T := X` for `struct S<T>`.
+fn record_self_ty_at<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    adt: AdtDef<'db>,
+) -> Option<TyId<'db>> {
+    let mut current = Some(scope);
+    while let Some(scope) = current {
+        let self_ty = match scope {
+            ScopeId::Item(ItemKind::Impl(impl_)) => Some(impl_.ty(db)),
+            ScopeId::Item(ItemKind::ImplTrait(impl_)) => Some(impl_.declared_ty(db)),
+            _ => None,
+        };
+        if let Some(self_ty) = self_ty
+            && self_ty.adt_ref(db) == Some(adt.adt_ref(db))
+        {
+            return Some(self_ty);
+        }
+        current = scope.parent(db);
+    }
+    None
+}
+
+/// The type of a field of a record, as generated code splices it
+/// (`${field_type(field(record, i))}`): the record's own lowered field type,
+/// with the record's parameters replaced by position with the arguments of the
+/// self type of the implementation around the splice (`record_self_ty_at`).
+/// The field type means what the record's declaration says, whatever the names
+/// around the splice are.
+///
+/// Where no such implementation exists, nothing says what the record's
+/// parameters stand for. A field type that mentions none of them (`u256`,
+/// `Id<T>` for `type Id<T> = u256`, `[u8; 3 + 1]`) means the same everywhere
+/// and is accepted; one that mentions a parameter is refused.
+fn lower_authored_field<'db>(
+    db: &'db dyn HirAnalysisDb,
+    field: AuthoredFieldType<'db>,
+    scope: ScopeId<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) -> TyId<'db> {
+    let Some(adt) = field
+        .record(db)
+        .resolve(db)
+        .to_item()
+        .and_then(AdtRef::try_from_item)
+        .map(|adt_ref| adt_ref.as_adt(db))
+    else {
+        return TyId::invalid(db, InvalidCause::Other);
+    };
+    let variant = field.variant(db).unwrap_or(0);
+    let splice = |args: &[TyId<'db>]| {
+        instantiate_adt_field_shape_in_mode(
+            db,
+            adt,
+            variant,
+            field.index(db),
+            args,
+            lowering_cx.const_bodies(),
+        )
+    };
+    match record_self_ty_at(db, scope, adt) {
+        Some(self_ty) => splice(self_ty.generic_args(db)),
+        None => {
+            // Omitted arguments keep the record's own formals.
+            let declared = splice(&[]);
+            if declared.has_param(db) {
+                TyId::invalid(db, InvalidCause::FieldSpliceOutsideHeader)
+            } else {
+                declared
+            }
+        }
+    }
 }
 
 /// Whether lowering reads an anonymous constant as the constant, trait
@@ -417,7 +534,7 @@ fn lower_path_impl<'db>(
 /// Not inlined: `lower_hir_ty_impl` recurses once for every level of a nested
 /// type, and the locals of this path would otherwise add to its stack frame.
 #[inline(never)]
-fn lower_trait_family<'db>(
+pub(crate) fn lower_trait_family<'db>(
     db: &'db dyn HirAnalysisDb,
     reference: Partial<crate::hir_def::TraitRefId<'db>>,
     scope: ScopeId<'db>,
@@ -539,7 +656,7 @@ pub(crate) fn lower_type_position_path<'db>(
     )?;
     Ok(match res {
         PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) | PathRes::Func(ty) => ty,
-        res => lower_non_type_path_resolution(db, res, scope, assumptions, position),
+        res => lower_non_type_path_resolution(db, res, scope, assumptions, position, lowering_cx),
     })
 }
 
@@ -552,11 +669,13 @@ fn lower_non_type_path_resolution<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     position: TypePosition,
+    lowering_cx: &LoweringContext<'db>,
 ) -> TyId<'db> {
     match res {
         PathRes::Const(const_def, ty) => {
             if let Some(body) = const_def.body(db).to_opt() {
                 let const_ty = ConstTyId::from_body(db, body, Some(ty), Some(const_def));
+                lowering_cx.record_const(const_ty);
                 TyId::const_ty(db, const_ty)
             } else {
                 TyId::invalid(db, InvalidCause::ParseError)
@@ -993,7 +1112,7 @@ impl<'db> TyAlias<'db> {
                 if error.origin == ArgumentFailureOrigin::Application {
                     report((!error.from_default).then_some(error.index), &error.cause);
                 }
-                error.into_application_cause()
+                error.into_application_cause(Some(lowering_cx))
             })
             .and_then(|mut args| {
                 let n_given_args = args.len();
@@ -2053,7 +2172,7 @@ trait Gen<A> {}
             path,
             scope,
             assumptions,
-            &mut |_, _| {},
+            &mut |_, _, _| {},
             &cx,
         ) {
             Ok(PathRes::Trait(inst)) => Some(inst.def(&db)),

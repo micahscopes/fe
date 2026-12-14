@@ -394,7 +394,7 @@ fn process_module<'db>(
             .or_insert_with(|| ScipDocumentBuilder::new(relative.clone()));
     }
 
-    for &item in top_mod.all_items(db) {
+    for item in top_mod.items_in_file(db) {
         // Skip items that are children of container items (traits, structs, enums, impls).
         // These are handled correctly by the child-indexing path below, which
         // produces proper SCIP symbols (e.g. Trait#method. not Trait/method.).

@@ -55,6 +55,10 @@ impl DriverDataBase {
         map_file_to_mod(self, input)
     }
 
+    pub fn top_mod_in(&self, input: File, stage: common::ingot::Stage) -> TopLevelMod<'_> {
+        hir::lower::map_file_to_mod_in(self, input, stage)
+    }
+
     pub fn mir_diagnostics_for_top_mod<'db>(
         &'db self,
         top_mod: TopLevelMod<'db>,
@@ -104,11 +108,15 @@ impl DriverDataBase {
     }
 
     pub fn format_complete_diagnostics(&self, diagnostics: &[CompleteDiagnostic]) -> String {
+        let mut diagnostics = diagnostics.to_vec();
+        sort_and_dedup_complete_diagnostics(&mut diagnostics);
+        self.format_ordered_diagnostics(&diagnostics)
+    }
+
+    pub(crate) fn format_ordered_diagnostics(&self, diagnostics: &[CompleteDiagnostic]) -> String {
         let writer = BufferWriter::stderr(ColorChoice::Never);
         let mut buffer = writer.buffer();
         let config = term::Config::default();
-        let mut diagnostics = diagnostics.to_vec();
-        sort_and_dedup_complete_diagnostics(&mut diagnostics);
 
         for diag in diagnostics {
             term::emit(&mut buffer, &config, &CsDbWrapper(self), &diag.to_cs(self)).unwrap();
@@ -176,7 +184,7 @@ impl DiagnosticsCollection<'_> {
         trim_trailing_line_whitespace(std::str::from_utf8(buffer.as_slice()).unwrap())
     }
 
-    fn finalize(&self, db: &DriverDataBase) -> Vec<CompleteDiagnostic> {
+    pub(crate) fn finalize(&self, db: &DriverDataBase) -> Vec<CompleteDiagnostic> {
         let mut diags: Vec<_> = self.0.iter().map(|d| d.as_ref().to_complete(db)).collect();
         sort_and_dedup_complete_diagnostics(&mut diags);
         diags

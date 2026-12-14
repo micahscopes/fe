@@ -8,7 +8,7 @@
 
 use std::convert::Infallible;
 
-use common::indexmap::IndexSet;
+use common::indexmap::{IndexMap, IndexSet};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tablesolve::{
     AnswerlessMode, CallbackOutcome, Canonical as TabledCanonical, CanonicalizeOutcome, Completion,
@@ -42,7 +42,10 @@ use crate::analysis::{
             AssocBinding, ImplementorId, ImplementorOrigin, TraitInstId, TraitRefId,
             impls_for_trait_in_ingots,
         },
-        trait_lower::{complete_candidate_impl_assoc_ty, complete_impl_assoc_ty},
+        trait_lower::{
+            AssocTyCompletion, complete_candidate_impl_assoc_ty_status,
+            complete_impl_assoc_ty_status,
+        },
         ty_def::{
             AssocTy, BorrowKind, ClosureTy, ShapeCon, ShapeMode, TyBase, TyData, TyFlags, TyId,
             TyParam, collect_variables,
@@ -83,6 +86,10 @@ type UnsatSubgoal<'db> = Solution<TraitInstId<'db>>;
 pub(crate) enum TraitAnswer<'db> {
     Solved(GoalSolution<'db>),
     UndecidedProjection(UnsatSubgoal<'db>),
+    PendingProvider {
+        inst: UnsatSubgoal<'db>,
+        origin: ImplTrait<'db>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -1068,11 +1075,13 @@ enum CandidateStateKind<'db> {
         selected_impl: ImplementorId<'db>,
         constraints: PredicateListId<'db>,
         goal_mode: Option<BorrowKind>,
+        pending_origin: Option<ImplTrait<'db>>,
     },
     TraitImplRecheck {
         root_goal: TraitInstId<'db>,
         selected_impl: ImplementorId<'db>,
         saw_undecided: bool,
+        pending_origin: Option<ImplTrait<'db>>,
     },
     TraitAssumption {
         root_goal: TraitInstId<'db>,
@@ -1087,7 +1096,8 @@ enum CandidateStateKind<'db> {
         orig_trait_ref: TraitRefId<'db>,
         mode: Option<ShapeMode>,
         selected_impl: ImplementorId<'db>,
-        assoc_ty: TyId<'db>,
+        assoc_ty: Option<TyId<'db>>,
+        pending_origin: Option<ImplTrait<'db>>,
         constraints: PredicateListId<'db>,
         sole_impl_candidate: bool,
         bound_query_var: bool,
@@ -1096,7 +1106,8 @@ enum CandidateStateKind<'db> {
         orig_trait_ref: TraitRefId<'db>,
         mode: Option<ShapeMode>,
         origin: Option<ImplTrait<'db>>,
-        assoc_ty: TyId<'db>,
+        assoc_ty: Option<TyId<'db>>,
+        pending_origin: Option<ImplTrait<'db>>,
         force_binds_query_var: bool,
         bound_query_var: bool,
     },
@@ -1136,7 +1147,9 @@ impl<'db> TyVisitable<'db> for CandidateStateKind<'db> {
                 ..
             } => {
                 orig_trait_ref.visit_with(visitor);
-                assoc_ty.visit_with(visitor);
+                if let Some(assoc_ty) = assoc_ty {
+                    assoc_ty.visit_with(visitor);
+                }
                 constraints.visit_with(visitor);
             }
             Self::NormalizeImplRecheck {
@@ -1145,7 +1158,9 @@ impl<'db> TyVisitable<'db> for CandidateStateKind<'db> {
                 ..
             } => {
                 orig_trait_ref.visit_with(visitor);
-                assoc_ty.visit_with(visitor);
+                if let Some(assoc_ty) = assoc_ty {
+                    assoc_ty.visit_with(visitor);
+                }
             }
         }
     }
@@ -1162,20 +1177,24 @@ impl<'db> TyFoldable<'db> for CandidateStateKind<'db> {
                 selected_impl,
                 constraints,
                 goal_mode,
+                pending_origin,
             } => Self::TraitImpl {
                 root_goal: root_goal.fold_with(db, folder),
                 selected_impl,
                 constraints: constraints.fold_with(db, folder),
                 goal_mode,
+                pending_origin,
             },
             Self::TraitImplRecheck {
                 root_goal,
                 selected_impl,
                 saw_undecided,
+                pending_origin,
             } => Self::TraitImplRecheck {
                 root_goal: root_goal.fold_with(db, folder),
                 selected_impl,
                 saw_undecided,
+                pending_origin,
             },
             Self::TraitAssumption { root_goal } => Self::TraitAssumption {
                 root_goal: root_goal.fold_with(db, folder),
@@ -1196,6 +1215,7 @@ impl<'db> TyFoldable<'db> for CandidateStateKind<'db> {
                 mode,
                 selected_impl,
                 assoc_ty,
+                pending_origin,
                 constraints,
                 sole_impl_candidate,
                 bound_query_var,
@@ -1203,7 +1223,8 @@ impl<'db> TyFoldable<'db> for CandidateStateKind<'db> {
                 orig_trait_ref: orig_trait_ref.fold_with(db, folder),
                 mode,
                 selected_impl,
-                assoc_ty: assoc_ty.fold_with(db, folder),
+                assoc_ty: assoc_ty.map(|ty| ty.fold_with(db, folder)),
+                pending_origin,
                 constraints: constraints.fold_with(db, folder),
                 sole_impl_candidate,
                 bound_query_var,
@@ -1213,13 +1234,15 @@ impl<'db> TyFoldable<'db> for CandidateStateKind<'db> {
                 mode,
                 origin,
                 assoc_ty,
+                pending_origin,
                 force_binds_query_var,
                 bound_query_var,
             } => Self::NormalizeImplRecheck {
                 orig_trait_ref: orig_trait_ref.fold_with(db, folder),
                 mode,
                 origin,
-                assoc_ty: assoc_ty.fold_with(db, folder),
+                assoc_ty: assoc_ty.map(|ty| ty.fold_with(db, folder)),
+                pending_origin,
                 force_binds_query_var,
                 bound_query_var,
             },
@@ -1260,11 +1283,13 @@ enum CandidateKind<'db> {
         selected_impl: ImplementorId<'db>,
         constraints: PredicateListId<'db>,
         goal_mode: Option<BorrowKind>,
+        pending_origin: Option<ImplTrait<'db>>,
     },
     TraitImplRecheck {
         root_goal: TraitInstId<'db>,
         selected_impl: ImplementorId<'db>,
         saw_undecided: bool,
+        pending_origin: Option<ImplTrait<'db>>,
     },
     TraitAssumption {
         root_goal: TraitInstId<'db>,
@@ -1277,13 +1302,15 @@ enum CandidateKind<'db> {
     NormalizeImpl {
         query: NormalizeQuery<'db>,
         selected_impl: ImplementorId<'db>,
-        assoc_ty: TyId<'db>,
+        assoc_ty: Option<TyId<'db>>,
+        pending_origin: Option<ImplTrait<'db>>,
         constraints: PredicateListId<'db>,
         sole_impl_candidate: bool,
     },
     NormalizeImplRecheck {
         orig_trait_ref: TraitRefId<'db>,
-        assoc_ty: TyId<'db>,
+        assoc_ty: Option<TyId<'db>>,
+        pending_origin: Option<ImplTrait<'db>>,
         mode: Option<ShapeMode>,
         origin: Option<ImplTrait<'db>>,
         force_binds_query_var: bool,
@@ -1299,6 +1326,7 @@ enum Branch<'db> {
         selected_impl: ImplementorId<'db>,
         saw_undecided: bool,
         deferred_header: Option<DeferredHeader<'db>>,
+        pending_origin: Option<ImplTrait<'db>>,
     },
     NormalizingGoalProjection {
         table: PersistentUnificationTable<'db>,
@@ -1334,7 +1362,8 @@ enum Branch<'db> {
     NormalizeImplSubgoals {
         table: PersistentUnificationTable<'db>,
         orig_trait_ref: TraitRefId<'db>,
-        assoc_ty: TyId<'db>,
+        assoc_ty: Option<TyId<'db>>,
+        pending_origin: Option<ImplTrait<'db>>,
         mode: Option<ShapeMode>,
         origin: Option<ImplTrait<'db>>,
         header_answer: Option<Solution<NormalizeAnswer<'db>>>,
@@ -1571,6 +1600,7 @@ struct RootNormalizeStop<'db> {
     callable_answers: IndexSet<TyId<'db>>,
     impl_answers: IndexSet<TyId<'db>>,
     saw_binds_query_var: bool,
+    saw_pending: Option<ImplTrait<'db>>,
     decided: bool,
 }
 
@@ -1590,6 +1620,7 @@ impl<'db> RootNormalizeStop<'db> {
             callable_answers: IndexSet::default(),
             impl_answers: IndexSet::default(),
             saw_binds_query_var: false,
+            saw_pending: None,
             decided: false,
         }
     }
@@ -1598,6 +1629,9 @@ impl<'db> RootNormalizeStop<'db> {
         match ans {
             NormalizeAnswer::BindsQueryVar => {
                 self.saw_binds_query_var = true;
+            }
+            NormalizeAnswer::PendingProvider(origin) => {
+                self.saw_pending.get_or_insert(origin);
             }
             NormalizeAnswer::Resolved { ty, source } => match source {
                 NormalizeSource::Assumption => {
@@ -1700,7 +1734,7 @@ impl<'db> RootNormalizeStop<'db> {
             return;
         }
         if non_impl_done {
-            if self.saw_binds_query_var {
+            if self.saw_binds_query_var || self.saw_pending.is_some() {
                 self.decided = true;
                 return;
             }
@@ -1906,6 +1940,21 @@ impl<'db> TraitResolutionContext<'db> {
         Transition::Answer(SolverAnswer::Trait(TraitAnswer::UndecidedProjection(sol)))
     }
 
+    fn answer_trait_pending(
+        &self,
+        parent: &Key<'db>,
+        table: &mut PersistentUnificationTable<'db>,
+        root_goal: TraitInstId<'db>,
+        origin: ImplTrait<'db>,
+    ) -> ContextTransition<Self> {
+        let inst = root_goal.fold_with(self.db, table);
+        let sol = parent.canonicalize_solution(self.db, table, inst);
+        Transition::Answer(SolverAnswer::Trait(TraitAnswer::PendingProvider {
+            inst: sol,
+            origin,
+        }))
+    }
+
     fn prepare_deferred_header_recheck(
         &self,
         table: &mut PersistentUnificationTable<'db>,
@@ -1957,6 +2006,7 @@ impl<'db> TraitResolutionContext<'db> {
             selected_impl: _,
             saw_undecided: _,
             deferred_header: _,
+            pending_origin: _,
         } = branch
         else {
             unreachable!("continue_trait_branch requires TraitSubgoals");
@@ -1969,6 +2019,7 @@ impl<'db> TraitResolutionContext<'db> {
                 selected_impl,
                 saw_undecided,
                 deferred_header,
+                pending_origin,
                 ..
             } = branch
             else {
@@ -1982,6 +2033,10 @@ impl<'db> TraitResolutionContext<'db> {
                 ) {
                     Ok(Some(pair)) => pair,
                     Ok(None) => {
+                        if let Some(origin) = pending_origin {
+                            return self
+                                .answer_trait_pending(parent, &mut table, root_goal, origin);
+                        }
                         return self.answer_trait_undecided(parent, &mut table, root_goal);
                     }
                     Err(reason) => return Transition::Stop(reason),
@@ -1997,6 +2052,7 @@ impl<'db> TraitResolutionContext<'db> {
                         root_goal,
                         selected_impl,
                         saw_undecided,
+                        pending_origin,
                     },
                     folded_candidate,
                     folded_target,
@@ -2005,6 +2061,9 @@ impl<'db> TraitResolutionContext<'db> {
                     deferred.resolve_impls,
                     visited,
                 );
+            }
+            if let Some(origin) = pending_origin {
+                return self.answer_trait_pending(parent, &mut table, root_goal, origin);
             }
             if saw_undecided {
                 return self.answer_trait_undecided(parent, &mut table, root_goal);
@@ -2110,7 +2169,8 @@ impl<'db> TraitResolutionContext<'db> {
                     GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid => {
                         return Transition::Reject;
                     }
-                    GoalSatisfiability::NeedsConfirmation { .. } => {}
+                    GoalSatisfiability::NeedsConfirmation { .. }
+                    | GoalSatisfiability::PendingProvider(_) => {}
                 }
             }
         }
@@ -2132,6 +2192,7 @@ impl<'db> TraitResolutionContext<'db> {
             mut table,
             orig_trait_ref,
             assoc_ty,
+            pending_origin,
             mode,
             origin,
             header_answer,
@@ -2149,6 +2210,11 @@ impl<'db> TraitResolutionContext<'db> {
                 match self.prepare_deferred_header_recheck(&mut table, &deferred, assumptions) {
                     Ok(Some(pair)) => pair,
                     Ok(None) => {
+                        if let Some(pending) = pending_origin {
+                            return Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                                value: NormalizeAnswer::PendingProvider(pending),
+                            }));
+                        }
                         return Transition::Answer(SolverAnswer::NormalizesTo(Solution {
                             value: NormalizeAnswer::BindsQueryVar,
                         }));
@@ -2163,6 +2229,7 @@ impl<'db> TraitResolutionContext<'db> {
                 CandidateKind::NormalizeImplRecheck {
                     orig_trait_ref,
                     assoc_ty,
+                    pending_origin,
                     mode,
                     origin,
                     force_binds_query_var,
@@ -2176,6 +2243,12 @@ impl<'db> TraitResolutionContext<'db> {
             );
         }
 
+        if let Some(pending) = pending_origin {
+            return Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                value: NormalizeAnswer::PendingProvider(pending),
+            }));
+        }
+
         if force_binds_query_var || binds_query_var(self.db, &mut table, orig_trait_ref) {
             if let Some(sol) = header_answer {
                 return Transition::Answer(SolverAnswer::NormalizesTo(sol));
@@ -2185,6 +2258,7 @@ impl<'db> TraitResolutionContext<'db> {
             }));
         }
 
+        let assoc_ty = assoc_ty.expect("non-pending NormalizeImpl must carry assoc_ty");
         let resolved = assoc_ty.fold_with(self.db, &mut table);
         let resolved = mode.map_or(resolved, |mode| resolved.at_shape_mode(self.db, mode));
         self.answer_normalize_resolved(parent, &mut table, resolved, NormalizeSource::Impl(origin))
@@ -2207,20 +2281,24 @@ impl<'db> TraitResolutionContext<'db> {
                 selected_impl,
                 constraints,
                 goal_mode,
+                pending_origin,
             } => CandidateStateKind::TraitImpl {
                 root_goal,
                 selected_impl,
                 constraints,
                 goal_mode,
+                pending_origin,
             },
             CandidateKind::TraitImplRecheck {
                 root_goal,
                 selected_impl,
                 saw_undecided,
+                pending_origin,
             } => CandidateStateKind::TraitImplRecheck {
                 root_goal,
                 selected_impl,
                 saw_undecided,
+                pending_origin,
             },
             CandidateKind::TraitAssumption { root_goal } => {
                 CandidateStateKind::TraitAssumption { root_goal }
@@ -2239,6 +2317,7 @@ impl<'db> TraitResolutionContext<'db> {
                 query,
                 selected_impl,
                 assoc_ty,
+                pending_origin,
                 constraints,
                 sole_impl_candidate,
             } => CandidateStateKind::NormalizeImpl {
@@ -2246,6 +2325,7 @@ impl<'db> TraitResolutionContext<'db> {
                 mode: query.mode,
                 selected_impl,
                 assoc_ty,
+                pending_origin,
                 constraints,
                 sole_impl_candidate,
                 bound_query_var: binds_query_var(self.db, table, query.trait_ref),
@@ -2253,6 +2333,7 @@ impl<'db> TraitResolutionContext<'db> {
             CandidateKind::NormalizeImplRecheck {
                 orig_trait_ref,
                 assoc_ty,
+                pending_origin,
                 mode,
                 origin,
                 force_binds_query_var,
@@ -2261,6 +2342,7 @@ impl<'db> TraitResolutionContext<'db> {
                 mode,
                 origin,
                 assoc_ty,
+                pending_origin,
                 force_binds_query_var,
                 bound_query_var: binds_query_var(self.db, table, orig_trait_ref),
             },
@@ -2592,6 +2674,7 @@ impl<'db> TraitResolutionContext<'db> {
                 selected_impl,
                 constraints,
                 goal_mode,
+                pending_origin,
             } => {
                 let mut remaining_goals: Vec<_> = constraints
                     .list(self.db)
@@ -2617,6 +2700,7 @@ impl<'db> TraitResolutionContext<'db> {
                     selected_impl,
                     saw_undecided,
                     deferred_header,
+                    pending_origin,
                 };
                 self.continue_trait_branch(parent, branch, assumptions)
             }
@@ -2624,6 +2708,7 @@ impl<'db> TraitResolutionContext<'db> {
                 root_goal,
                 selected_impl,
                 saw_undecided: prev_undecided,
+                pending_origin,
             } => {
                 let saw_undecided = saw_undecided || prev_undecided;
                 let assumptions_list = assumptions.list(self.db);
@@ -2635,6 +2720,9 @@ impl<'db> TraitResolutionContext<'db> {
                     })
                     .collect();
                 if remaining_goals.is_empty() {
+                    if let Some(origin) = pending_origin {
+                        return self.answer_trait_pending(parent, &mut table, root_goal, origin);
+                    }
                     if saw_undecided {
                         return self.answer_trait_undecided(parent, &mut table, root_goal);
                     }
@@ -2647,6 +2735,7 @@ impl<'db> TraitResolutionContext<'db> {
                     selected_impl,
                     saw_undecided,
                     deferred_header: None,
+                    pending_origin,
                 };
                 self.continue_trait_branch(parent, branch, assumptions)
             }
@@ -2683,6 +2772,7 @@ impl<'db> TraitResolutionContext<'db> {
                 query,
                 selected_impl,
                 assoc_ty,
+                pending_origin,
                 constraints,
                 sole_impl_candidate,
             } => {
@@ -2696,7 +2786,9 @@ impl<'db> TraitResolutionContext<'db> {
                 let header_answer = if sole_impl_candidate
                     && !saw_undecided
                     && deferred_header.is_none()
+                    && pending_origin.is_none()
                     && !header_bound_query_var
+                    && let Some(assoc_ty) = assoc_ty
                 {
                     let resolved = assoc_ty.fold_with(self.db, &mut header_table);
                     let resolved = query
@@ -2739,6 +2831,7 @@ impl<'db> TraitResolutionContext<'db> {
                     table,
                     orig_trait_ref: query.trait_ref,
                     assoc_ty,
+                    pending_origin,
                     mode: query.mode,
                     origin,
                     header_answer,
@@ -2752,10 +2845,16 @@ impl<'db> TraitResolutionContext<'db> {
             CandidateKind::NormalizeImplRecheck {
                 orig_trait_ref,
                 assoc_ty,
+                pending_origin,
                 mode,
                 origin,
                 force_binds_query_var,
             } => {
+                if let Some(pending) = pending_origin {
+                    return Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                        value: NormalizeAnswer::PendingProvider(pending),
+                    }));
+                }
                 if saw_undecided
                     || force_binds_query_var
                     || binds_query_var(self.db, &mut table, orig_trait_ref)
@@ -2764,6 +2863,8 @@ impl<'db> TraitResolutionContext<'db> {
                         value: NormalizeAnswer::BindsQueryVar,
                     }));
                 }
+                let assoc_ty =
+                    assoc_ty.expect("non-pending NormalizeImplRecheck must carry assoc_ty");
                 let resolved = assoc_ty.fold_with(self.db, &mut table);
                 let resolved = mode.map_or(resolved, |mode| resolved.at_shape_mode(self.db, mode));
                 self.answer_normalize_resolved(
@@ -2904,7 +3005,9 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         .copied()
                         .filter(|&impl_| {
                             impl_header_may_match(self.db, impl_, structural_goal)
-                                && (!goal_is_mut || impl_.gives_mut(self.db))
+                                && (!goal_is_mut
+                                    || impl_.gives_mut(self.db)
+                                    || impl_.gives_mut_pending(self.db).is_some())
                         })
                         .map(Clause::Implementor),
                 );
@@ -3140,20 +3243,50 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         })
                     }
                     Clause::Implementor(selected_impl) => {
-                        let Some(candidate) = structural_goal
-                            .assoc_type_bindings(self.db)
-                            .keys()
-                            .try_fold(selected_impl, |implementor, binding| {
-                                complete_candidate_impl_assoc_ty(self.db, implementor, binding.name)
-                            })
-                        else {
-                            return Ok(Transition::Reject);
+                        let mut pending_origin = None;
+                        if structural_goal.is_mut(self.db) {
+                            if let Some(origin) = selected_impl.gives_mut_pending(self.db) {
+                                pending_origin.get_or_insert(origin);
+                            } else if !selected_impl.gives_mut(self.db) {
+                                return Ok(Transition::Reject);
+                            }
+                        }
+                        let mut candidate = selected_impl;
+                        let mut known_bindings = IndexMap::new();
+                        let mut had_pending_binding = false;
+                        for (&binding, &ty) in structural_goal.assoc_type_bindings(self.db) {
+                            match complete_candidate_impl_assoc_ty_status(
+                                self.db,
+                                candidate,
+                                binding.name,
+                            ) {
+                                AssocTyCompletion::Known(updated) => {
+                                    candidate = updated;
+                                    known_bindings.insert(binding, ty);
+                                }
+                                AssocTyCompletion::Pending(origin) => {
+                                    had_pending_binding = true;
+                                    pending_origin.get_or_insert(origin);
+                                }
+                                AssocTyCompletion::Absent => return Ok(Transition::Reject),
+                            }
+                        }
+                        let compare_goal = if had_pending_binding {
+                            TraitInstId::new(
+                                self.db,
+                                structural_goal.def(self.db),
+                                structural_goal.args(self.db).clone(),
+                                known_bindings,
+                                structural_goal.mode(self.db),
+                            )
+                        } else {
+                            structural_goal
                         };
                         let candidate = table.instantiate_with_fresh_vars(candidate);
                         let candidate_inst = materialize_goal_assoc_bindings(
                             self.db,
                             candidate.trait_inst(self.db),
-                            structural_goal,
+                            compare_goal,
                         );
                         let candidate_inst = structural_normalize_trait_inst_preserving_validity(
                             self.db,
@@ -3171,13 +3304,14 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                                 selected_impl,
                                 constraints,
                                 goal_mode,
+                                pending_origin,
                             },
                             candidate_inst,
-                            structural_goal,
+                            compare_goal,
                             scope,
                             query.assumptions,
                             true,
-                            vec![(candidate_inst, structural_goal)],
+                            vec![(candidate_inst, compare_goal)],
                         ))
                     }
                     Clause::Assumption(index) => {
@@ -3220,6 +3354,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                             selected_impl,
                             saw_undecided: false,
                             deferred_header: None,
+                            pending_origin: None,
                         };
                         Ok(self.continue_trait_branch(key, branch, query.assumptions))
                     }
@@ -3248,6 +3383,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                                 selected_impl: implementor,
                                 constraints: PredicateListId::empty_list(self.db),
                                 goal_mode,
+                                pending_origin: None,
                             },
                             candidate_inst,
                             structural_goal,
@@ -3368,11 +3504,44 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         }
                     }
                     Clause::NormalizeImpl(selected_impl, sole_impl_candidate) => {
-                        if let Some(candidate) =
-                            complete_impl_assoc_ty(self.db, selected_impl, query.name)
-                        {
-                            let candidate = table.instantiate_with_fresh_vars(candidate);
-                            if let Some(assoc_ty) = candidate.assoc_ty(self.db, query.name) {
+                        match complete_impl_assoc_ty_status(self.db, selected_impl, query.name) {
+                            AssocTyCompletion::Known(candidate) => {
+                                let candidate = table.instantiate_with_fresh_vars(candidate);
+                                if let Some(assoc_ty) = candidate.assoc_ty(self.db, query.name) {
+                                    let candidate_inst =
+                                        structural_normalize_trait_inst_preserving_validity(
+                                            self.db,
+                                            candidate.trait_(self.db),
+                                            query.scope,
+                                            query.assumptions,
+                                            query.resolve_impls,
+                                        );
+                                    let constraints = candidate.constraints(self.db);
+                                    let target_inst = structural_trait_ref.as_predicate(self.db);
+                                    self.unify_or_normalize_candidate(
+                                        key,
+                                        table,
+                                        CandidateKind::NormalizeImpl {
+                                            query,
+                                            selected_impl,
+                                            assoc_ty: Some(assoc_ty),
+                                            pending_origin: None,
+                                            constraints,
+                                            sole_impl_candidate,
+                                        },
+                                        candidate_inst,
+                                        target_inst,
+                                        query.scope,
+                                        query.assumptions,
+                                        query.resolve_impls,
+                                        vec![(candidate_inst, target_inst)],
+                                    )
+                                } else {
+                                    Transition::Reject
+                                }
+                            }
+                            AssocTyCompletion::Pending(origin) => {
+                                let candidate = table.instantiate_with_fresh_vars(selected_impl);
                                 let candidate_inst =
                                     structural_normalize_trait_inst_preserving_validity(
                                         self.db,
@@ -3389,9 +3558,10 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                                     CandidateKind::NormalizeImpl {
                                         query,
                                         selected_impl,
-                                        assoc_ty,
+                                        assoc_ty: None,
+                                        pending_origin: Some(origin),
                                         constraints,
-                                        sole_impl_candidate,
+                                        sole_impl_candidate: false,
                                     },
                                     candidate_inst,
                                     target_inst,
@@ -3400,11 +3570,8 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                                     query.resolve_impls,
                                     vec![(candidate_inst, target_inst)],
                                 )
-                            } else {
-                                Transition::Reject
                             }
-                        } else {
-                            Transition::Reject
+                            AssocTyCompletion::Absent => Transition::Reject,
                         }
                     }
                     Clause::UndecidedComputedType => {
@@ -3464,6 +3631,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 selected_impl,
                 saw_undecided,
                 deferred_header,
+                pending_origin,
             } => {
                 let SolverGoal::Trait(pending_query) = rebase.goal() else {
                     unreachable!("TraitSubgoals only suspends on Trait");
@@ -3471,13 +3639,18 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 let SolverAnswer::Trait(sub_answer) = answer else {
                     unreachable!("Trait goal only produces Trait answer");
                 };
-                let (solution, is_undecided) = match sub_answer {
+                let (solution, is_undecided, sub_pending) = match sub_answer {
                     TraitAnswer::Solved(sol) => {
-                        (rebase.extract_solution(&mut table, sol).inst, false)
+                        (rebase.extract_solution(&mut table, sol).inst, false, None)
                     }
                     TraitAnswer::UndecidedProjection(sol) => {
-                        (rebase.extract_solution(&mut table, sol), true)
+                        (rebase.extract_solution(&mut table, sol), true, None)
                     }
+                    TraitAnswer::PendingProvider { inst, origin } => (
+                        rebase.extract_solution(&mut table, inst),
+                        false,
+                        Some(origin),
+                    ),
                 };
                 let scope = TraitSolveCx::normalization_scope_for_trait_inst_with_origin(
                     self.db,
@@ -3524,6 +3697,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     selected_impl,
                     saw_undecided: saw_undecided || is_undecided,
                     deferred_header,
+                    pending_origin: pending_origin.or(sub_pending),
                 };
                 self.continue_trait_branch(parent, branch, pending_query.assumptions)
             }
@@ -3543,6 +3717,9 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     NormalizeAnswer::Resolved { ty, .. } => ty,
                     NormalizeAnswer::BindsQueryVar => {
                         return Ok(self.answer_trait_undecided(parent, &mut table, root_goal));
+                    }
+                    NormalizeAnswer::PendingProvider(origin) => {
+                        return Ok(self.answer_trait_pending(parent, &mut table, root_goal, origin));
                     }
                 };
                 let scope = TraitSolveCx::normalization_scope_for_trait_inst_with_origin(
@@ -3598,14 +3775,21 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 let SolverAnswer::Trait(sub_answer) = answer else {
                     unreachable!("NormalizingGoalProjection phase 2 only produces Trait");
                 };
-                let (sub_inst, sub_implementor) = match sub_answer {
+                let (sub_inst, sub_implementor, sub_pending) = match sub_answer {
                     TraitAnswer::Solved(sub_solution) => {
                         let sub = rebase.extract_solution(&mut table, sub_solution);
-                        (sub.inst, Some(sub.implementor))
+                        (sub.inst, Some(sub.implementor), None)
                     }
-                    TraitAnswer::UndecidedProjection(sub_solution) => {
-                        (rebase.extract_solution(&mut table, sub_solution), None)
-                    }
+                    TraitAnswer::UndecidedProjection(sub_solution) => (
+                        rebase.extract_solution(&mut table, sub_solution),
+                        None,
+                        None,
+                    ),
+                    TraitAnswer::PendingProvider { inst, origin } => (
+                        rebase.extract_solution(&mut table, inst),
+                        None,
+                        Some(origin),
+                    ),
                 };
                 let scope = TraitSolveCx::normalization_scope_for_trait_inst_with_origin(
                     self.db,
@@ -3630,7 +3814,9 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     return Ok(Transition::Reject);
                 }
                 let root_goal = root_goal.fold_with(self.db, &mut table);
-                if let Some(implementor) = sub_implementor {
+                if let Some(origin) = sub_pending {
+                    self.answer_trait_pending(parent, &mut table, root_goal, origin)
+                } else if let Some(implementor) = sub_implementor {
                     self.finish_trait_branch(parent, table, root_goal, implementor)
                 } else {
                     self.answer_trait_undecided(parent, &mut table, root_goal)
@@ -3687,6 +3873,109 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                             saw_undecided,
                             deferred,
                         )
+                    }
+                    NormalizeAnswer::PendingProvider(origin) => {
+                        let deferred = match &kind {
+                            CandidateKind::TraitImpl { .. }
+                            | CandidateKind::NormalizeImpl { .. } => {
+                                let unbound_query_vars = match &kind {
+                                    CandidateKind::TraitImpl { .. } => {
+                                        unbound_query_var_tys(self.db, &mut table, parent)
+                                    }
+                                    CandidateKind::NormalizeImpl { .. } => Vec::new(),
+                                    _ => unreachable!(),
+                                };
+                                Some(DeferredHeader {
+                                    candidate_inst,
+                                    target_inst,
+                                    scope,
+                                    resolve_impls,
+                                    visited,
+                                    unbound_query_vars,
+                                })
+                            }
+                            CandidateKind::TraitImplRecheck { .. }
+                            | CandidateKind::TraitAssumption { .. }
+                            | CandidateKind::NormalizeAssumption { .. }
+                            | CandidateKind::NormalizeImplRecheck { .. } => None,
+                        };
+                        match kind {
+                            CandidateKind::TraitImpl {
+                                root_goal,
+                                selected_impl,
+                                constraints,
+                                goal_mode,
+                                pending_origin,
+                            } => self.finish_candidate_unification(
+                                parent,
+                                table,
+                                CandidateKind::TraitImpl {
+                                    root_goal,
+                                    selected_impl,
+                                    constraints,
+                                    goal_mode,
+                                    pending_origin: pending_origin.or(Some(origin)),
+                                },
+                                assumptions,
+                                false,
+                                deferred,
+                            ),
+                            CandidateKind::TraitImplRecheck {
+                                root_goal,
+                                selected_impl,
+                                saw_undecided,
+                                pending_origin,
+                            } => self.finish_candidate_unification(
+                                parent,
+                                table,
+                                CandidateKind::TraitImplRecheck {
+                                    root_goal,
+                                    selected_impl,
+                                    saw_undecided,
+                                    pending_origin: pending_origin.or(Some(origin)),
+                                },
+                                assumptions,
+                                false,
+                                None,
+                            ),
+                            CandidateKind::NormalizeImpl {
+                                query,
+                                selected_impl,
+                                assoc_ty,
+                                pending_origin,
+                                constraints,
+                                ..
+                            } => self.finish_candidate_unification(
+                                parent,
+                                table,
+                                CandidateKind::NormalizeImpl {
+                                    query,
+                                    selected_impl,
+                                    assoc_ty,
+                                    pending_origin: pending_origin.or(Some(origin)),
+                                    constraints,
+                                    sole_impl_candidate: false,
+                                },
+                                assumptions,
+                                false,
+                                deferred,
+                            ),
+                            CandidateKind::NormalizeImplRecheck { pending_origin, .. } => {
+                                Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                                    value: NormalizeAnswer::PendingProvider(
+                                        pending_origin.unwrap_or(origin),
+                                    ),
+                                }))
+                            }
+                            CandidateKind::TraitAssumption { root_goal } => {
+                                self.answer_trait_pending(parent, &mut table, root_goal, origin)
+                            }
+                            CandidateKind::NormalizeAssumption { .. } => {
+                                Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                                    value: NormalizeAnswer::PendingProvider(origin),
+                                }))
+                            }
+                        }
                     }
                     NormalizeAnswer::Resolved { ty, .. } => {
                         let updated_candidate =
@@ -3767,6 +4056,11 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                             value: NormalizeAnswer::BindsQueryVar,
                         }))
                     }
+                    NormalizeAnswer::PendingProvider(origin) => {
+                        Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                            value: NormalizeAnswer::PendingProvider(origin),
+                        }))
+                    }
                     NormalizeAnswer::Resolved { ty, .. } => {
                         let updated_ref =
                             replace_assoc_ty(self.db, structural_trait_ref, inner, ty);
@@ -3821,6 +4115,11 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                             value: NormalizeAnswer::BindsQueryVar,
                         }))
                     }
+                    NormalizeAnswer::PendingProvider(origin) => {
+                        Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                            value: NormalizeAnswer::PendingProvider(origin),
+                        }))
+                    }
                     NormalizeAnswer::Resolved { ty, source } => {
                         self.answer_normalize_resolved(parent, &mut table, ty, source)
                     }
@@ -3830,6 +4129,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 mut table,
                 orig_trait_ref,
                 assoc_ty,
+                pending_origin,
                 mode,
                 origin,
                 header_answer,
@@ -3844,13 +4144,18 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 let SolverAnswer::Trait(sub_answer) = answer else {
                     unreachable!("Trait goal only produces Trait answer");
                 };
-                let (solution, is_undecided) = match sub_answer {
+                let (solution, is_undecided, sub_pending) = match sub_answer {
                     TraitAnswer::Solved(sol) => {
-                        (rebase.extract_solution(&mut table, sol).inst, false)
+                        (rebase.extract_solution(&mut table, sol).inst, false, None)
                     }
                     TraitAnswer::UndecidedProjection(sol) => {
-                        (rebase.extract_solution(&mut table, sol), true)
+                        (rebase.extract_solution(&mut table, sol), true, None)
                     }
+                    TraitAnswer::PendingProvider { inst, origin } => (
+                        rebase.extract_solution(&mut table, inst),
+                        false,
+                        Some(origin),
+                    ),
                 };
                 let scope = TraitSolveCx::normalization_scope_for_trait_inst_with_origin(
                     self.db,
@@ -3875,7 +4180,8 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     return Ok(Transition::Reject);
                 }
                 let force_binds_query_var = force_binds_query_var || is_undecided;
-                let header_answer = if force_binds_query_var {
+                let pending_origin = pending_origin.or(sub_pending);
+                let header_answer = if force_binds_query_var || pending_origin.is_some() {
                     None
                 } else {
                     header_answer
@@ -3884,6 +4190,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     table,
                     orig_trait_ref,
                     assoc_ty,
+                    pending_origin,
                     mode,
                     origin,
                     header_answer,
@@ -4096,6 +4403,7 @@ fn solve_with_budget<'db>(
     let root = report.root;
     let mut solutions = IndexSet::new();
     let mut saw_undecided = false;
+    let mut saw_pending = None;
     for ans in report.answers {
         match ans {
             SolverAnswer::Trait(TraitAnswer::Solved(sol)) => {
@@ -4104,10 +4412,38 @@ fn solve_with_budget<'db>(
             SolverAnswer::Trait(TraitAnswer::UndecidedProjection(_)) => {
                 saw_undecided = true;
             }
+            SolverAnswer::Trait(TraitAnswer::PendingProvider { origin, .. }) => {
+                saw_pending.get_or_insert(origin);
+            }
             SolverAnswer::NormalizesTo(_) | SolverAnswer::NormalizeEither(..) => {
                 unreachable!("Trait query only produces Trait answers")
             }
         }
+    }
+    if let Some(origin) = saw_pending {
+        // Explicit assumptions and callable values strictly take precedence
+        // over pending derive headers; competing blanket impls do not.
+        let fixed_solutions: IndexSet<_> = solutions
+            .iter()
+            .copied()
+            .filter(|sol| {
+                matches!(
+                    sol.value.implementor.origin(db),
+                    ImplementorOrigin::Assumption | ImplementorOrigin::Callable
+                )
+            })
+            .collect();
+        if fixed_solutions.is_empty() {
+            return GoalSatisfiability::PendingProvider(origin);
+        }
+        let completion = map_completion(report.completion);
+        if fixed_solutions.len() == 1 && matches!(completion, TraitSolveCompletion::Saturated) {
+            return GoalSatisfiability::Satisfied(fixed_solutions.into_iter().next().unwrap());
+        }
+        return GoalSatisfiability::NeedsConfirmation {
+            solutions: fixed_solutions,
+            completion,
+        };
     }
     let completion = match map_completion(report.completion) {
         TraitSolveCompletion::Saturated if saw_undecided => {
@@ -4164,6 +4500,7 @@ pub(super) fn solve_normalize<'db>(
     let mut impl_dedup: FxHashMap<TyId<'db>, usize> = FxHashMap::default();
     let mut impl_raw: Vec<(TyId<'db>, Option<ImplTrait<'db>>)> = Vec::new();
     let mut saw_binds_query_var = false;
+    let mut saw_pending = None;
 
     for ans in report.answers {
         let SolverAnswer::NormalizesTo(sol) = ans else {
@@ -4172,6 +4509,9 @@ pub(super) fn solve_normalize<'db>(
         match sol.value {
             NormalizeAnswer::BindsQueryVar => {
                 saw_binds_query_var = true;
+            }
+            NormalizeAnswer::PendingProvider(origin) => {
+                saw_pending.get_or_insert(origin);
             }
             NormalizeAnswer::Resolved { ty, source } => match source {
                 NormalizeSource::Assumption => {
@@ -4240,6 +4580,12 @@ pub(super) fn solve_normalize<'db>(
         };
     }
 
+    if let Some(origin) = saw_pending {
+        return Solution {
+            value: ProjectionStep::PendingProvider(origin),
+        };
+    }
+
     if hit_limit {
         return Solution {
             value: if impl_raw.is_empty() && !has_var {
@@ -4295,7 +4641,9 @@ pub(super) fn has_solution<'db>(
     let saw_undecided = report.answers.iter().any(|ans| {
         matches!(
             ans,
-            SolverAnswer::Trait(TraitAnswer::UndecidedProjection(_))
+            SolverAnswer::Trait(
+                TraitAnswer::UndecidedProjection(_) | TraitAnswer::PendingProvider { .. }
+            )
         )
     });
     match report.completion {

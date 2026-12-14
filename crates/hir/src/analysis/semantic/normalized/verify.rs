@@ -551,6 +551,17 @@ fn verify_expr<'db>(
             }
             Ok(())
         }
+        NExpr::ItemQuote { holes, .. } => {
+            if crate::core::meta::code_kind_from_ty(db, result_ty).is_none() {
+                return Err(NormalizedBodyVerifyError::ExpressionType);
+            }
+            // Some operand categories become known only for a specialized
+            // quotation. Construction checks its values against the slots.
+            for &hole in holes {
+                operand_ty(body, hole)?;
+            }
+            Ok(())
+        }
         NExpr::Forward { .. } | NExpr::CodeRegionRef { .. } => Ok(()),
     }
 }
@@ -985,7 +996,8 @@ fn value_has_mutable_view_origin<'db>(
                 NPlaceBase::Root(_) | NPlaceBase::Deref { .. } => None,
             }
         }
-        NExpr::CodeRegionRef { .. }
+        NExpr::ItemQuote { .. }
+        | NExpr::CodeRegionRef { .. }
         | NExpr::Const(_)
         | NExpr::Unary { .. }
         | NExpr::Binary { .. }

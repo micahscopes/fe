@@ -2902,7 +2902,9 @@ pub(crate) fn get_variant_selector_info<'db>(
             expected: expected_ty,
         },
         GenericSubst::none(db),
-    ) {
+    )
+    .outcome
+    {
         EvalOutcome::Ready(value) => match value.value(db) {
             SemConstValue::Scalar {
                 value: SemConstScalar::Int { value },
@@ -4605,14 +4607,21 @@ fn normalize_impl_self_ty<'db>(
 }
 
 impl<'db> ImplTrait<'db> {
-    /// Semantic self type of this impl-trait block.
-    pub fn ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
-        let assumptions = constraints_for(db, self.into());
-        normalize_impl_self_ty(db, self.written_ty(db), self.scope(), assumptions)
+    /// Whether this implementation is a derive request whose Stage-1 interface
+    /// equations have not yet been computed in its module's current stage.
+    pub(crate) fn is_interface_pending(self, db: &'db dyn HirAnalysisDb) -> bool {
+        crate::core::meta::is_interface_pending(db, self)
     }
 
-    /// The implementor type as written, before normalization.
-    pub(crate) fn written_ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
+    /// Whether this implementation is a derive request whose Stage-2 member
+    /// bodies (`fn` and `const`) have not yet been generated in its module's
+    /// current stage.
+    pub(crate) fn members_unknown(self, db: &'db dyn HirAnalysisDb) -> bool {
+        crate::core::meta::is_body_pending(db, self)
+    }
+
+    /// Semantic self type as the header writes it, before normalization.
+    pub(crate) fn declared_ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
         let assumptions = constraints_for(db, self.into());
         self.type_ref(db).to_opt().map_or_else(
             || TyId::invalid(db, InvalidCause::ParseError),
@@ -4632,6 +4641,12 @@ impl<'db> ImplTrait<'db> {
                 .to_opt()
                 .map(|trait_ref| (trait_ref, self.span().trait_ref())),
         )
+    }
+
+    /// Semantic self type of this impl-trait block.
+    pub fn ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
+        let assumptions = constraints_for(db, self.into());
+        normalize_impl_self_ty(db, self.declared_ty(db), self.scope(), assumptions)
     }
 
     /// The errors in the implementor type where it is written (see
@@ -4712,7 +4727,7 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-        self.trait_inst_result_in_mode(db, false)
+        self.trait_inst_result_in_mode(db, self.trait_ref(db), false)
     }
 
     /// Candidate signatures retain anonymous const bodies without checking
@@ -4722,12 +4737,49 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-        self.trait_inst_result_in_mode(db, true)
+        self.trait_inst_result_in_mode(db, self.trait_ref(db), true)
+    }
+
+    pub(crate) fn candidate_derive_trait_inst(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
+        self.trait_inst_result_in_mode(db, self.modifiers(db).derive_trait_ref.into(), true)
+    }
+
+    fn candidate_receiver(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        assumptions: PredicateListId<'db>,
+    ) -> Option<(TyId<'db>, TyId<'db>)> {
+        let hir_ty = self.type_ref(db).to_opt()?;
+        let written = lower_hir_ty_deferred(db, hir_ty, self.scope(), assumptions);
+        Some((
+            written,
+            normalize_impl_self_ty(db, written, self.scope(), assumptions),
+        ))
+    }
+
+    pub(crate) fn admissible_candidate_receiver(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        trait_: Trait<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> Option<TyId<'db>> {
+        let (written, receiver) = self.candidate_receiver(db, assumptions)?;
+        (!receiver.has_invalid(db)
+            && !header_names_computed_type(db, written, receiver)
+            && matches!(
+                self.trait_impl_admissibility(db, receiver, trait_, assumptions),
+                TraitImplAdmissibility::Admissible
+            ))
+        .then_some(receiver)
     }
 
     fn trait_inst_result_in_mode(
         self,
         db: &'db dyn HirAnalysisDb,
+        trait_ref: Partial<TraitRefId<'db>>,
         defer_const_bodies: bool,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
         let assumptions = if defer_const_bodies {
@@ -4735,16 +4787,16 @@ impl<'db> ImplTrait<'db> {
         } else {
             constraints_for(db, self.into())
         };
-        let hir_ty = self
-            .type_ref(db)
-            .to_opt()
-            .ok_or(TraitRefLowerError::Ignored)?;
-        let written_ty = if defer_const_bodies {
-            lower_hir_ty_deferred(db, hir_ty, self.scope(), assumptions)
+        let (written_ty, ty) = if defer_const_bodies {
+            self.candidate_receiver(db, assumptions)
+                .ok_or(TraitRefLowerError::Ignored)?
         } else {
-            lower_hir_ty(db, hir_ty, self.scope(), assumptions)
+            let written = self.declared_ty(db);
+            (
+                written,
+                normalize_impl_self_ty(db, written, self.scope(), assumptions),
+            )
         };
-        let ty = normalize_impl_self_ty(db, written_ty, self.scope(), assumptions);
         // See `type_fn::header_names_computed_type`. It is decided after the
         // trait reference is lowered, so an error there is still reported.
         let self_names_computed = header_names_computed_type(db, written_ty, ty);
@@ -4763,7 +4815,7 @@ impl<'db> ImplTrait<'db> {
         }
 
         // No trait-ref in source: nothing to report here.
-        let Some(trait_ref) = self.trait_ref(db).to_opt() else {
+        let Some(trait_ref) = trait_ref.to_opt() else {
             return Err(TraitRefLowerError::Ignored);
         };
 
@@ -4798,10 +4850,10 @@ impl<'db> ImplTrait<'db> {
             return Err(TraitRefLowerError::ComputedTypeInHeader);
         }
 
-        match self.trait_impl_admissibility(db, ty, trait_inst, assumptions) {
+        match self.trait_impl_admissibility(db, ty, trait_inst.def(db), assumptions) {
             TraitImplAdmissibility::Admissible => {}
             TraitImplAdmissibility::ExternalTraitForExternalType => {
-                return Err(TraitRefLowerError::Ignored);
+                return Err(TraitRefLowerError::ExternalTraitForExternalType);
             }
             TraitImplAdmissibility::UnsafeLocalBoundBlanketImpl => {
                 return Err(TraitRefLowerError::UnsafeLocalBoundBlanketImpl);
@@ -4815,14 +4867,14 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
         ty: TyId<'db>,
-        trait_inst: TraitInstId<'db>,
+        trait_: Trait<'db>,
         assumptions: PredicateListId<'db>,
     ) -> TraitImplAdmissibility {
         let impl_trait_ingot = self.top_mod(db).ingot(db);
         // `ty` is normalized (`normalize_impl_self_ty`), and a projection
         // that stays one belongs to no ingot.
         if !is_assoc_ty_projection(db, ty) && Some(impl_trait_ingot) == ty.ingot(db)
-            || impl_trait_ingot == trait_inst.def(db).ingot(db)
+            || impl_trait_ingot == trait_.ingot(db)
         {
             return TraitImplAdmissibility::Admissible;
         }
@@ -5022,6 +5074,11 @@ impl<'db> ImplTrait<'db> {
         trait_inst: TraitInstId<'db>,
         defer_const_bodies: bool,
     ) -> IndexMap<IdentId<'db>, TyId<'db>> {
+        // A pending Stage-1 derive header has not produced its interface yet;
+        // never materialize trait defaults in place of pending equations.
+        if self.is_interface_pending(db) {
+            return IndexMap::new();
+        }
         let trait_def = trait_inst.def(db);
         let sanitize = |name, ty| match assoc_ty_mismatch_expected_kind(db, trait_def, name, ty) {
             Some(expected) => TyId::invalid(
@@ -5037,12 +5094,16 @@ impl<'db> ImplTrait<'db> {
         let mut types: IndexMap<_, _> = self
             .assoc_types(db)
             .filter_map(|view| {
+                let name = view.name(db);
+                if name.is_some_and(|name| self.has_disputed_assoc_type(db, trait_def, name)) {
+                    return None;
+                }
                 let ty = if defer_const_bodies {
                     view.candidate_ty(db)
                 } else {
                     view.ty(db)
                 };
-                let (name, ty) = view.name(db).zip(ty)?;
+                let (name, ty) = name.zip(ty)?;
                 Some((name, sanitize(name, ty)))
             })
             .collect();
@@ -5052,12 +5113,16 @@ impl<'db> ImplTrait<'db> {
         // (including Self). This ensures defaults like `type Output = Self` resolve
         // to the implementor's concrete self type rather than remaining as `Self`.
         for view in trait_def.assoc_types(db) {
+            let name = view.name(db);
+            if name.is_some_and(|name| self.has_disputed_assoc_type(db, trait_def, name)) {
+                continue;
+            }
             let default = if defer_const_bodies {
                 view.candidate_default_ty(db)
             } else {
                 view.default_ty(db)
             };
-            let (Some(name), Some(default)) = (view.name(db), default) else {
+            let (Some(name), Some(default)) = (name, default) else {
                 continue;
             };
 
@@ -5100,6 +5165,47 @@ impl<'db> ImplTrait<'db> {
         (0..len).map(move |idx| ImplAssocTypeView { owner: self, idx })
     }
 
+    /// Written claims of one member kind, before any equations are selected.
+    pub(crate) fn assoc_type_claims(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        is_shape: bool,
+    ) -> impl Iterator<Item = (IdentId<'db>, crate::span::DynLazySpan<'db>)> + 'db {
+        let callable_output = (!is_shape && self.callable_output_conflicts(db)).then(|| {
+            let args = self.span().trait_ref().path().segment(0).generic_args();
+            let result = args.arg(1).into_assoc_type_arg().ty();
+            (crate::analysis::ty::closure::out_ident(db), result.into())
+        });
+        callable_output
+            .into_iter()
+            .chain(
+                self.types(db)
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(idx, def)| {
+                        let name = def.name.to_opt().filter(|_| def.is_shape == is_shape)?;
+                        Some((name, self.span().associated_type(idx).name().into()))
+                    }),
+            )
+    }
+
+    /// A projection through competing tentative claims has no selected definition.
+    pub(crate) fn has_disputed_assoc_type(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        trait_: Trait<'db>,
+        name: IdentId<'db>,
+    ) -> bool {
+        self.derive_provider(db).is_some()
+            && self.top_mod(db).stage(db) == common::ingot::Stage::ClosedInterface
+            && trait_.assoc_ty(db, name).is_some_and(|decl| {
+                self.assoc_type_claims(db, decl.is_shape())
+                    .filter(|(candidate, _)| *candidate == name)
+                    .nth(1)
+                    .is_some()
+            })
+    }
+
     /// Iterate associated const definitions in this impl-trait block as views.
     pub fn assoc_consts(
         self,
@@ -5114,15 +5220,73 @@ impl<'db> ImplTrait<'db> {
         self.assoc_consts(db).find(|c| c.name(db) == Some(name))
     }
 
+    pub(crate) fn trait_ref_failure_diag(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        trait_ref: Partial<TraitRefId<'db>>,
+        failure: TraitRefLowerError<'db>,
+    ) -> Option<TyDiagCollection<'db>> {
+        use crate::analysis::name_resolution::{
+            ExpectedPathKind, PathResErrorKind, diagnostics::PathResDiag,
+        };
+        use crate::analysis::ty::diagnostics::TraitLowerDiag;
+
+        match failure {
+            // Written argument checks own these errors.
+            TraitRefLowerError::PathResError(error)
+                if matches!(
+                    error.kind,
+                    PathResErrorKind::TraitGenericArgType { .. }
+                        | PathResErrorKind::AssocArgKindMismatch { .. }
+                ) =>
+            {
+                None
+            }
+            TraitRefLowerError::PathResError(error) => {
+                let path = trait_ref.to_opt()?.path(db).to_opt()?;
+                error.into_diag(
+                    db,
+                    path,
+                    self.span().trait_ref().path(),
+                    ExpectedPathKind::Trait,
+                )
+            }
+            TraitRefLowerError::InvalidDomain(res) => {
+                let ident = trait_ref.to_opt()?.path(db).to_opt()?.ident(db).to_opt()?;
+                Some(
+                    PathResDiag::ExpectedTrait(
+                        self.span().trait_ref().path().into(),
+                        ident,
+                        res.kind_name(),
+                    )
+                    .into(),
+                )
+            }
+            TraitRefLowerError::SelfKindMismatch { expected, actual } => Some(
+                TraitConstraintDiag::TraitArgKindMismatch {
+                    span: self.span().trait_ref(),
+                    expected,
+                    actual,
+                }
+                .into(),
+            ),
+            TraitRefLowerError::Cycle => Some(TraitLowerDiag::CyclicTraitRef(self).into()),
+            TraitRefLowerError::UnsafeLocalBoundBlanketImpl => {
+                Some(TraitLowerDiag::UnsafeLocalBoundBlanketImpl(self).into())
+            }
+            // Reported by `type_fn::impl_header_diagnostic`.
+            TraitRefLowerError::ComputedTypeInHeader => None,
+            TraitRefLowerError::ExternalTraitForExternalType | TraitRefLowerError::Ignored => {
+                Some(TraitLowerDiag::ExternalTraitForExternalType(self).into())
+            }
+        }
+    }
+
     /// Diagnostics for implementor lowering failures.
-    /// Returns `(Some(implementor), [])` on success, or `(None, diags)` on failure.
     pub(crate) fn implementor_with_errors(
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> (Option<ImplementorId<'db>>, Vec<TyDiagCollection<'db>>) {
-        use crate::analysis::name_resolution::{
-            ExpectedPathKind, PathResErrorKind, diagnostics::PathResDiag,
-        };
         use crate::analysis::ty::diagnostics::TraitLowerDiag;
 
         // First check implementor type
@@ -5164,62 +5328,9 @@ impl<'db> ImplTrait<'db> {
                 let mut diags = Vec::new();
                 match err {
                     ImplTraitLowerError::ParseError => {}
-                    ImplTraitLowerError::TraitRef(lower_err) => match lower_err {
-                        // The header's argument diagnostics report a path
-                        // written in an argument that names no type, or an
-                        // ill-kinded associated type binding.
-                        TraitRefLowerError::PathResError(err) => {
-                            if !matches!(
-                                err.kind,
-                                PathResErrorKind::TraitGenericArgType { .. }
-                                    | PathResErrorKind::AssocArgKindMismatch { .. }
-                            ) && let Some(path) = self
-                                .trait_ref(db)
-                                .to_opt()
-                                .and_then(|tr| tr.path(db).to_opt())
-                            {
-                                diags.extend(err.into_diag(
-                                    db,
-                                    path,
-                                    self.span().trait_ref().path(),
-                                    ExpectedPathKind::Trait,
-                                ));
-                            }
-                        }
-                        TraitRefLowerError::InvalidDomain(res) => {
-                            if let Some(trait_ref) = self.trait_ref(db).to_opt() {
-                                diags.push(
-                                    PathResDiag::ExpectedTrait(
-                                        self.span().trait_ref().path().into(),
-                                        trait_ref.path(db).unwrap().ident(db).unwrap(),
-                                        res.kind_name(),
-                                    )
-                                    .into(),
-                                );
-                            }
-                        }
-                        TraitRefLowerError::SelfKindMismatch { expected, actual } => {
-                            diags.push(
-                                TraitConstraintDiag::TraitArgKindMismatch {
-                                    span: self.span().trait_ref(),
-                                    expected,
-                                    actual,
-                                }
-                                .into(),
-                            );
-                        }
-                        TraitRefLowerError::Cycle => {
-                            diags.push(TraitLowerDiag::CyclicTraitRef(self).into());
-                        }
-                        TraitRefLowerError::UnsafeLocalBoundBlanketImpl => {
-                            diags.push(TraitLowerDiag::UnsafeLocalBoundBlanketImpl(self).into());
-                        }
-                        // Reported by `type_fn::impl_header_diagnostic`.
-                        TraitRefLowerError::ComputedTypeInHeader => {}
-                        TraitRefLowerError::Ignored => {
-                            diags.push(TraitLowerDiag::ExternalTraitForExternalType(self).into());
-                        }
-                    },
+                    ImplTraitLowerError::TraitRef(error) => {
+                        diags.extend(self.trait_ref_failure_diag(db, self.trait_ref(db), error));
+                    }
                     ImplTraitLowerError::Conflict { primary, conflict } => {
                         let local_impls = self.top_mod(db).ingot(db).all_impl_traits(db);
                         let primary_idx = local_impls.iter().position(|&item| item == primary);
@@ -5275,6 +5386,10 @@ pub struct ImplAssocTypeView<'db> {
 }
 
 impl<'db> ImplAssocTypeView<'db> {
+    pub(crate) fn is_generated(self, db: &'db dyn HirDb) -> bool {
+        self.owner.types(db)[self.idx].generated.is_some()
+    }
+
     pub fn name(self, db: &'db dyn HirDb) -> Option<IdentId<'db>> {
         self.owner.types(db)[self.idx].name.to_opt()
     }

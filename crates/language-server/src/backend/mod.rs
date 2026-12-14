@@ -1,6 +1,11 @@
 use async_lsp::ClientSocket;
-use driver::DriverDataBase;
-use rustc_hash::FxHashSet;
+use common::{InputDb, file::IngotFileKind, ingot::IngotKind, stdlib::is_embedded_builtin};
+use driver::{
+    DriverDataBase,
+    generation::{GenerationError, PackagePreparation},
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeMap;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -55,6 +60,13 @@ pub struct Backend {
     pub(super) project_ingots: Vec<Url>,
     /// The target conflict the client was last warned about.
     pub(super) target_conflict: Option<String>,
+    /// Latest derive preparation errors, keyed by package base URL or standalone file URL.
+    pub(super) generation_errors: FxHashMap<Url, GenerationError>,
+    /// Latest diagnostics from each package or standalone file, by publication URL.
+    pub(super) diagnostics_by_source:
+        BTreeMap<Url, FxHashMap<Url, Vec<async_lsp::lsp_types::Diagnostic>>>,
+    pub(super) diagnostic_operations: FxHashSet<hir::analysis::ty::ty_check::AuthoredOperation>,
+    pub(super) operation_diagnostic_urls: FxHashSet<Url>,
 }
 
 impl Backend {
@@ -92,6 +104,10 @@ impl Backend {
             lsp_workspace_root: None,
             project_ingots: Vec::new(),
             target_conflict: None,
+            generation_errors: FxHashMap::default(),
+            diagnostics_by_source: BTreeMap::new(),
+            diagnostic_operations: FxHashSet::default(),
+            operation_diagnostic_urls: FxHashSet::default(),
         }
     }
 
@@ -144,6 +160,228 @@ impl Backend {
 
     pub fn supports_definition_link(&self) -> bool {
         self.definition_link_support
+    }
+
+    pub(crate) fn preparation_root_for_ingot(&self, ingot: hir::Ingot<'_>) -> Option<Url> {
+        if ingot.kind(&self.db) == IngotKind::StandAlone {
+            ingot
+                .standalone_file(&self.db)
+                .and_then(|file| file.url(&self.db))
+        } else if !is_embedded_builtin(ingot.base(&self.db)) {
+            Some(ingot.base(&self.db).clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn preparation_root_for_url(&self, url: &Url) -> Option<Url> {
+        let ingot = self
+            .db
+            .workspace()
+            .containing_ingot(&self.db, url.clone())?;
+        self.preparation_root_for_ingot(ingot)
+    }
+
+    pub(crate) fn generation_error_for_ingot(
+        &self,
+        ingot: hir::Ingot<'_>,
+    ) -> Option<&GenerationError> {
+        self.preparation_root_for_ingot(ingot)
+            .and_then(|root| self.generation_errors.get(&root))
+    }
+
+    pub(crate) fn generation_error_for_url(&self, url: &Url) -> Option<&GenerationError> {
+        self.preparation_root_for_url(url)
+            .and_then(|root| self.generation_errors.get(&root))
+    }
+
+    fn all_package_roots(&self) -> Vec<Url> {
+        let mut seen = FxHashSet::default();
+        let mut roots = Vec::new();
+        for url in &self.project_ingots {
+            if let Some(ingot) = self.db.workspace().containing_ingot(&self.db, url.clone())
+                && ingot.kind(&self.db) != IngotKind::StandAlone
+                && !is_embedded_builtin(ingot.base(&self.db))
+            {
+                let base = ingot.base(&self.db).clone();
+                if seen.insert(base.clone()) {
+                    roots.push(base);
+                }
+            }
+        }
+        if roots.is_empty() {
+            for (url, _) in self.db.workspace().all_files(&self.db) {
+                if is_embedded_builtin(&url) {
+                    continue;
+                }
+                if let Some(ingot) = self.db.workspace().containing_ingot(&self.db, url)
+                    && ingot.kind(&self.db) != IngotKind::StandAlone
+                    && !is_embedded_builtin(ingot.base(&self.db))
+                {
+                    let base = ingot.base(&self.db).clone();
+                    if seen.insert(base.clone()) {
+                        roots.push(base);
+                    }
+                }
+            }
+        }
+        roots.sort();
+        roots
+    }
+
+    fn run_guarded_preparation<T, F>(&mut self, clear_urls: &[Url], prepare: F) -> Option<T>
+    where
+        F: FnOnce(&mut DriverDataBase) -> T,
+    {
+        match panic::catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if crate::lsp_diagnostics::FORCE_PREPARATION_PANIC
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                panic!("__test_induced_preparation_panic__");
+            }
+            prepare(&mut self.db)
+        })) {
+            Ok(result) => Some(result),
+            Err(panic_info) => {
+                if panic_info.is::<salsa::Cancelled>() {
+                    panic::resume_unwind(panic_info);
+                }
+                self.db
+                    .generation_inputs()
+                    .clear_files(&mut self.db, clear_urls);
+                let msg = panic_info
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| panic_info.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("<non-string panic>");
+                tracing::error!("generation preparation panicked (skipping): {msg}");
+                None
+            }
+        }
+    }
+
+    fn package_source_urls(&self, root: &Url) -> Vec<Url> {
+        let Some(ingot) = self.db.workspace().containing_ingot(&self.db, root.clone()) else {
+            return Vec::new();
+        };
+        ingot
+            .files(&self.db)
+            .iter()
+            .filter(|(_, file)| matches!(file.kind(&self.db), Some(IngotFileKind::Source)))
+            .map(|(url, _)| url.clone())
+            .collect()
+    }
+
+    fn prepare_package_roots(&mut self, roots: &[Url]) {
+        self.prepare_packages(PackagePreparation::for_roots(&self.db, roots));
+    }
+
+    fn prepare_packages(&mut self, plan: PackagePreparation) {
+        let all_files: Vec<_> = plan.source_urls().cloned().collect();
+        let roots: Vec<_> = plan.package_urls().cloned().collect();
+        let results = self.run_guarded_preparation(&all_files, |db| plan.prepare(db));
+        for root in &roots {
+            self.generation_errors.remove(root);
+        }
+        for (root, result) in results.into_iter().flatten() {
+            match result {
+                Ok(_) => {
+                    self.generation_errors.remove(&root);
+                }
+                Err(error) => {
+                    self.generation_errors.insert(root, error);
+                }
+            }
+        }
+    }
+
+    fn prepare_standalone_file(&mut self, url: &Url) {
+        let Some(file) = self.db.workspace().get(&self.db, url) else {
+            self.db
+                .generation_inputs()
+                .clear_files(&mut self.db, std::slice::from_ref(url));
+            self.generation_errors.remove(url);
+            return;
+        };
+        let result = self.run_guarded_preparation(std::slice::from_ref(url), |db| {
+            driver::generation::prepare_file(db, file)
+        });
+        match result {
+            Some(Ok(_)) | None => {
+                self.generation_errors.remove(url);
+            }
+            Some(Err(err)) => {
+                self.generation_errors.insert(url.clone(), err);
+            }
+        }
+    }
+
+    pub(crate) fn prepare_workspace(&mut self) {
+        self.generation_errors.clear();
+        let package_roots = self.all_package_roots();
+        self.prepare_package_roots(&package_roots);
+
+        let standalone_urls: Vec<Url> = self
+            .db
+            .workspace()
+            .all_files(&self.db)
+            .filter_map(|(url, _)| {
+                if is_embedded_builtin(&url) || !url.path().ends_with(".fe") {
+                    return None;
+                }
+                let ingot = self
+                    .db
+                    .workspace()
+                    .containing_ingot(&self.db, url.clone())?;
+                (ingot.kind(&self.db) == IngotKind::StandAlone).then_some(url)
+            })
+            .collect();
+        for url in standalone_urls {
+            self.prepare_standalone_file(&url);
+        }
+    }
+
+    /// Re-prepare generation in place after a file change.
+    ///
+    /// Returns extra URIs in dependent packages that should also have
+    /// diagnostics recomputed.
+    pub(crate) fn prepare_after_change(&mut self, url: &Url, is_fe_toml: bool) -> Vec<Url> {
+        if is_fe_toml {
+            self.prepare_workspace();
+            return Vec::new();
+        }
+        if is_embedded_builtin(url) {
+            return Vec::new();
+        }
+        if self.db.workspace().get(&self.db, url).is_none() {
+            self.db
+                .generation_inputs()
+                .clear_files(&mut self.db, std::slice::from_ref(url));
+            self.generation_errors.remove(url);
+        }
+        let Some(ingot) = self.db.workspace().containing_ingot(&self.db, url.clone()) else {
+            return Vec::new();
+        };
+        if ingot.kind(&self.db) == IngotKind::StandAlone {
+            self.prepare_standalone_file(url);
+            return Vec::new();
+        }
+        let root = ingot.base(&self.db).clone();
+        let (plan, affected) =
+            PackagePreparation::for_roots(&self.db, &self.all_package_roots()).affected_by(&root);
+        self.prepare_packages(plan);
+
+        let mut extra_diagnostic_urls = Vec::new();
+        for dep_root in affected {
+            if dep_root == root {
+                continue;
+            }
+            if let Some(first_source) = self.package_source_urls(&dep_root).into_iter().next() {
+                extra_diagnostic_urls.push(first_source);
+            }
+        }
+        extra_diagnostic_urls
     }
 
     /// Spawn CPU-bound work on the worker pool with a cloned database (salsa snapshot).
@@ -217,9 +455,10 @@ fn normalize_file_uri(uri: Url) -> Url {
 
 #[cfg(test)]
 mod tests {
-    use super::{Backend, WorkerError, normalize_file_uri};
+    use super::{Backend, PackagePreparation, WorkerError, normalize_file_uri};
     use async_lsp::MainLoop;
     use async_lsp::router::Router;
+    use common::{InputDb, generation::plans_for, ingot::Stage};
     use url::Url;
 
     #[test]
@@ -244,6 +483,186 @@ mod tests {
     fn test_backend() -> Backend {
         let (_main_loop, client_socket) = MainLoop::new_server(|_client| Router::<()>::new(()));
         Backend::new(client_socket, None, None, None)
+    }
+
+    fn write_shared_derive_workspace() -> (tempfile::TempDir, Url) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("fe.toml"),
+            "[workspace]\nmembers = [\"application_a\", \"application_b\"]\n",
+        )
+        .unwrap();
+        let leaf = r#"unsafe const fn raw() -> u256 { 7 }
+pub const fn through() -> u256 { unsafe { raw() } }
+pub const VALUE: u256 = through()
+"#;
+        let shared = r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+pub trait Tag { const fn tag() -> u256 }
+pub struct Subject {}
+struct Provider {}
+
+impl Derive<trait Tag> for Provider {
+    const fn derive(_ subject: Type) -> Code<Item> {
+        if leaf::VALUE == 7 {
+            quote { const fn tag() -> u256 { 7 } }
+        } else {
+            quote { const fn tag() -> u256 { 9 } }
+        }
+    }
+}
+
+impl Tag for Subject with (Provider)
+"#;
+        let app = "use shared::{Subject, Tag}\npub const fn answer() -> u256 { <Subject as Tag>::tag() }\n";
+        for (name, dependency, source) in [
+            ("leaf", "", leaf),
+            (
+                "shared",
+                "leaf = { path = \"../leaf\", allow_unsafe = true }",
+                shared,
+            ),
+            (
+                "application_a",
+                "shared = { path = \"../shared\", allow_unsafe = true }",
+                app,
+            ),
+            ("application_b", "shared = { path = \"../shared\" }", app),
+        ] {
+            let package = root.join(name);
+            std::fs::create_dir_all(package.join("src")).unwrap();
+            std::fs::write(
+                package.join("fe.toml"),
+                format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\n{dependency}\n"),
+            )
+            .unwrap();
+            std::fs::write(package.join("src/lib.fe"), source).unwrap();
+        }
+        (temp, Url::from_directory_path(root).unwrap())
+    }
+
+    #[test]
+    fn editing_one_workspace_application_keeps_other_active_derive_denials() {
+        let (_temp, workspace) = write_shared_derive_workspace();
+        let mut backend = test_backend();
+        backend.project_ingots = driver::discover_and_init(&mut backend.db, &workspace).ingot_urls;
+        for name in ["application_a", "application_b"] {
+            let root = workspace.join(&format!("{name}/")).unwrap();
+            assert!(backend.project_ingots.contains(&root));
+        }
+        let shared = workspace.join("shared/src/lib.fe").unwrap();
+        let check_denial = |backend: &Backend, operation: &str| {
+            let source = backend.db.workspace().get(&backend.db, &shared).unwrap();
+            let error = backend
+                .generation_error_for_url(&shared)
+                .unwrap_or_else(|| panic!("missing application B's denial after {operation}"));
+            let report = error.located(&backend.db);
+            assert!(
+                report.contains("16-0015") && report.contains("application_b"),
+                "{report}"
+            );
+            assert!(plans_for(&backend.db, source, Stage::Prepared).is_none());
+            report
+        };
+        backend.prepare_workspace();
+        let initial = check_denial(&backend, "workspace discovery");
+        let inactive_edit = workspace.join("application_b/src/lib.fe").unwrap();
+        let dependent_report = |backend: &Backend| {
+            backend
+                .generation_error_for_url(&inactive_edit)
+                .expect("the denied dependency blocks its dependent")
+                .located(&backend.db)
+        };
+        let initial_dependent = dependent_report(&backend);
+
+        let app = workspace.join("application_a/src/lib.fe").unwrap();
+        let file = backend.db.workspace().get(&backend.db, &app).unwrap();
+        let edited = format!(
+            "{}\npub fn extra() -> u256 {{ 1 }}\n",
+            file.text(&backend.db)
+        );
+        backend
+            .db
+            .workspace()
+            .update(&mut backend.db, app.clone(), edited);
+        backend.prepare_after_change(&app, false);
+        assert_eq!(check_denial(&backend, "editing app A"), initial);
+        assert_eq!(dependent_report(&backend), initial_dependent);
+    }
+
+    #[test]
+    fn explicitly_requested_application_ignores_a_loaded_inactive_sibling() {
+        let (_temp, workspace) = write_shared_derive_workspace();
+        let a = workspace.join("application_a/").unwrap();
+        let b = workspace.join("application_b/").unwrap();
+        let shared = workspace.join("shared/src/lib.fe").unwrap();
+        let mut backend = test_backend();
+        assert!(!driver::init_ingot(&mut backend.db, &a));
+        assert!(!driver::init_ingot(&mut backend.db, &b));
+        backend.project_ingots = vec![a.clone()];
+        backend.prepare_package_roots(std::slice::from_ref(&a));
+        let check_allowed = |backend: &Backend| {
+            let source = backend.db.workspace().get(&backend.db, &shared).unwrap();
+            assert!(plans_for(&backend.db, source, Stage::Prepared).is_some());
+            assert!(backend.generation_error_for_url(&shared).is_none());
+        };
+        check_allowed(&backend);
+        backend.prepare_workspace();
+        check_allowed(&backend);
+        let app = a.join("src/lib.fe").unwrap();
+        let file = backend.db.workspace().get(&backend.db, &app).unwrap();
+        let edited = format!(
+            "{}\npub fn extra() -> u256 {{ 1 }}\n",
+            file.text(&backend.db)
+        );
+        backend
+            .db
+            .workspace()
+            .update(&mut backend.db, app.clone(), edited);
+        backend.prepare_after_change(&app, false);
+        check_allowed(&backend);
+    }
+
+    #[test]
+    fn preparation_unwind_clears_a_dependency_interface_and_recovers() {
+        let (_temp, workspace) = write_shared_derive_workspace();
+        let app = workspace.join("application_a/").unwrap();
+        let shared = workspace.join("shared/src/lib.fe").unwrap();
+        let mut backend = test_backend();
+        assert!(!driver::init_ingot(&mut backend.db, &app));
+        backend.prepare_package_roots(std::slice::from_ref(&app));
+        let file = backend.db.workspace().get(&backend.db, &shared).unwrap();
+        let [interface] = plans_for(&backend.db, file, Stage::Prepared)
+            .unwrap()
+            .members
+            .values()
+            .map(|plan| plan.interface_only().unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("one prepared request");
+
+        let plan = PackagePreparation::for_roots(&backend.db, std::slice::from_ref(&app));
+        let clear_urls: Vec<_> = plan.source_urls().cloned().collect();
+        assert!(clear_urls.contains(&shared));
+        let result = backend.run_guarded_preparation::<(), _>(&clear_urls, |db| {
+            db.generation_inputs()
+                .replace_files(db, std::slice::from_ref(&shared), &[interface]);
+            assert!(plans_for(db, file, Stage::ClosedInterface).is_some());
+            panic!("interrupted after installing a dependency interface");
+        });
+        assert!(result.is_none());
+        let leaked = plans_for(&backend.db, file, Stage::ClosedInterface).is_some()
+            || plans_for(&backend.db, file, Stage::Prepared).is_some();
+
+        backend.prepare_package_roots(std::slice::from_ref(&app));
+        assert!(plans_for(&backend.db, file, Stage::Prepared).is_some());
+        assert!(backend.generation_error_for_url(&shared).is_none());
+        assert!(
+            !leaked,
+            "the interrupted dependency interface remained in the database"
+        );
     }
 
     /// Regression test: `spawn_on_workers` must `catch_unwind` inside the

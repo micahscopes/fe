@@ -667,4 +667,27 @@ fn create<C: Contract>() -> i32 {
             "target_at should resolve C::init_code_offset to a target"
         );
     }
+
+    #[test]
+    fn find_enclosing_items_ignores_a_published_item_written_in_another_file() {
+        let package = crate::test_utils::prepared_package(
+            "fn generated() -> u256",
+            "fn generated() -> u256 { 42 }",
+        );
+        let file = package
+            .db
+            .workspace()
+            .get(&package.db, &package.alpha_url)
+            .expect("alpha is in the prepared view");
+        let top_mod = map_file_to_mod(&package.db, file);
+        let items = top_mod.find_enclosing_items(&package.db, package.cursor);
+        assert!(!items.is_empty(), "the module encloses its own comment");
+        assert!(
+            items
+                .iter()
+                .all(|item| !hir::hir_def::scope_graph::ScopeId::from_item(*item)
+                    .is_in_published_item(&package.db)),
+            "a published item won the cursor lookup: {items:?}"
+        );
+    }
 }

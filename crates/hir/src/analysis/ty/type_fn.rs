@@ -300,7 +300,7 @@ pub(crate) fn impl_header_diagnostic<'db>(
     let refused = match implementation.candidate_trait_inst_result(db) {
         Err(TraitRefLowerError::ComputedTypeInHeader) => true,
         Err(_) => {
-            header_names_computed_type(db, implementation.written_ty(db), implementation.ty(db))
+            header_names_computed_type(db, implementation.declared_ty(db), implementation.ty(db))
                 || implementation.written_parts_name_computed_type(db)
         }
         Ok(_) => false,

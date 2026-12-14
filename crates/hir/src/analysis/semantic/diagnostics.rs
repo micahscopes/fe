@@ -19,8 +19,8 @@ use crate::{
         },
         ty::ty_check::{BodyOwner, SmirLoweringIssue},
     },
-    hir_def::{Body, ExprId, Partial},
-    span::LazySpan,
+    hir_def::{Body, ExprId, ItemKind, Partial},
+    span::{DynLazySpan, LazySpan},
 };
 
 pub(crate) fn operand_origin<'db>(operand: NOperand, fallback: SemOrigin<'db>) -> SemOrigin<'db> {
@@ -193,6 +193,9 @@ impl DiagnosticVoucher for SemanticDiagnostic<'_> {
             SemanticDiagnosticKind::InstanceLimit => 16,
             SemanticDiagnosticKind::ConstDestructor => 17,
             SemanticDiagnosticKind::UnencodablePanic => 18,
+            SemanticDiagnosticKind::CompileTimePhase => 22,
+            SemanticDiagnosticKind::DeclaredOnlyImplementation => 23,
+            SemanticDiagnosticKind::PendingProviderRead => 24,
         };
         let severity = match self.kind {
             SemanticDiagnosticKind::DiscardedWrites => Severity::Warning,
@@ -233,9 +236,19 @@ impl SemanticDiagnosticKind {
             _ => format!("fn {name}"),
         };
         match self {
+            Self::CompileTimePhase => format!(
+                "compile-time-only body cannot be emitted at runtime: `{}`",
+                checker_name(db, instance)
+            ),
             Self::AccessConflict => format!("access conflict in `{item}`"),
             Self::MoveConflict => format!("move conflict in `{item}`"),
             Self::Internal => format!("internal access checking error in `{item}`"),
+            Self::DeclaredOnlyImplementation => format!(
+                "`{item}` goes through an implementation that a written header only declares"
+            ),
+            Self::PendingProviderRead => {
+                format!("`{item}` reads a derive request whose interface has not been computed yet")
+            }
             Self::TransportViolation => format!("transport violation in `{item}`"),
             Self::StorageViolation => format!("storage violation in `{item}`"),
             Self::ProviderProvenanceConflict => {
@@ -270,6 +283,13 @@ impl<'db> SemanticDiagnosticSpan<'db> {
                 resolve_local_source_span(db, instance, local)
             }
             Self::HirExpr { body, expr } => expr.span(body).resolve(db),
+            Self::Item(item) => item.span().resolve(db),
+            Self::Written(ref span) => span.resolve(db),
+            Self::ItemName { owner } => match owner {
+                BodyOwner::Func(func, _) => func.span().name().resolve(db),
+                BodyOwner::Const(const_) => const_.span().name().resolve(db),
+                _ => owner.body(db).and_then(|body| body.span().resolve(db)),
+            },
         }
     }
 }
@@ -293,7 +313,8 @@ pub(crate) fn resolve_local_source_span<'db>(
         .or_else(|| hir_body.and_then(|body| body.span().resolve(db)))
 }
 
-pub(crate) fn span_for_origin_from_body<'db>(
+/// Locate an operation in the checked body that supplied its semantic origin.
+pub fn span_for_origin_from_body<'db>(
     db: &'db dyn SpannedHirAnalysisDb,
     body: Option<Body<'db>>,
     origin: SemOrigin<'db>,
@@ -377,6 +398,14 @@ pub enum SemanticDiagnosticSpan<'db> {
         body: Body<'db>,
         expr: ExprId,
     },
+    /// An item, for what its declaration asks the compiler to evaluate.
+    Item(ItemKind<'db>),
+    /// A type written in a declaration: where a requirement of the type is
+    /// checked.
+    Written(DynLazySpan<'db>),
+    ItemName {
+        owner: BodyOwner<'db>,
+    },
 }
 
 #[salsa::interned]
@@ -415,6 +444,12 @@ impl<'db> From<SemanticDiagnostic<'db>> for SemanticNormalizationFailure<'db> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum SemanticDiagnosticKind {
+    CompileTimePhase,
+    /// A call goes through an implementation that a written header declares and
+    /// preparation has not given members yet.
+    DeclaredOnlyImplementation,
+    /// A compile-time read depends on a derive request whose interface is pending.
+    PendingProviderRead,
     AccessConflict,
     MoveConflict,
     Internal,

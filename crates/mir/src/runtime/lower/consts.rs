@@ -29,7 +29,7 @@ pub(super) fn evaluated_const_ref_value<'db>(
     db: &'db dyn MirDb,
     cref: SemanticConstRef<'db>,
 ) -> SemConstId<'db> {
-    match eval_const_ref(db, cref) {
+    match eval_const_ref(db, cref).outcome {
         EvalOutcome::Ready(value) => value,
         outcome => {
             panic!("runtime constant was not validated before lowering: {cref:?}: {outcome:?}")
@@ -77,7 +77,10 @@ fn sem_const_is_zero_and_count<'db>(
             }
             Some(total)
         }
-        SemConstValue::Description(_) | SemConstValue::Enum { .. } => None,
+        SemConstValue::Description(_)
+        | SemConstValue::Enum { .. }
+        | SemConstValue::ItemCode { .. }
+        | SemConstValue::Meta { .. } => None,
     }
 }
 
@@ -112,7 +115,9 @@ pub(crate) fn const_scalar_from_value<'db>(
 ) -> Option<ConstScalar> {
     let ty = sem_const_ty(db, value);
     match value.value(db) {
-        SemConstValue::Unit
+        SemConstValue::Meta { .. }
+        | SemConstValue::ItemCode { .. }
+        | SemConstValue::Unit
         | SemConstValue::Tuple { .. }
         | SemConstValue::Struct { .. }
         | SemConstValue::Array { .. }
@@ -273,7 +278,11 @@ fn lower_const_node<'db>(
         });
     }
     match value.value(db) {
-        SemConstValue::Unit | SemConstValue::Scalar { .. } | SemConstValue::Description(..) => None,
+        SemConstValue::Meta { .. }
+        | SemConstValue::ItemCode { .. }
+        | SemConstValue::Unit
+        | SemConstValue::Scalar { .. }
+        | SemConstValue::Description(..) => None,
         SemConstValue::Tuple { elems, .. }
         | SemConstValue::Struct { fields: elems, .. }
         | SemConstValue::Array { elems, .. } => Some(ConstNode::Aggregate {

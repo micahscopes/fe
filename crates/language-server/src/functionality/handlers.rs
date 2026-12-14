@@ -19,7 +19,7 @@ use resolver::{
     ResolutionHandler, Resolver,
     files::{FilesResolver, FilesResource},
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use url::Url;
 
 use super::{capabilities::server_capabilities, hover::hover_helper};
@@ -123,6 +123,7 @@ async fn discover_and_load_ingots(
 
     backend.project_ingots = discovered.ingot_urls;
     sync_project_target(backend);
+    backend.prepare_workspace();
 
     Ok(())
 }
@@ -506,6 +507,8 @@ fn apply_file_change(
         .and_then(|name| name.to_str())
         .is_some_and(|name| name == "fe.toml");
 
+    let mut prepared_workspace = false;
+
     match kind {
         ChangeKind::Open(contents) => {
             debug!("file opened: {:?}", &path_str);
@@ -531,6 +534,7 @@ fn apply_file_change(
                 // If a fe.toml was created, discover and load all files in the new ingot
                 if is_fe_toml && let Some(ingot_dir) = path.parent() {
                     load_ingot_files(backend, ingot_dir)?;
+                    prepared_workspace = true;
                 }
             }
         }
@@ -554,6 +558,7 @@ fn apply_file_change(
                 // If fe.toml was modified, re-scan the ingot for any new files
                 if is_fe_toml && let Some(ingot_dir) = path.parent() {
                     load_ingot_files(backend, ingot_dir)?;
+                    prepared_workspace = true;
                 }
             }
         }
@@ -588,6 +593,7 @@ fn apply_file_change(
                 }
 
                 sync_project_target(backend);
+                backend.prepare_workspace();
 
                 emit_workspace_diagnostics(backend);
                 return Ok(());
@@ -595,7 +601,17 @@ fn apply_file_change(
         }
     }
 
+    let extra_diagnostic_urls =
+        if !prepared_workspace && let Ok(url) = url::Url::from_file_path(&path) {
+            backend.prepare_after_change(&url, is_fe_toml)
+        } else {
+            Vec::new()
+        };
+
     let _ = backend.client.emit(NeedsDiagnostics(uri));
+    for extra_uri in extra_diagnostic_urls {
+        let _ = backend.client.emit(NeedsDiagnostics(extra_uri));
+    }
 
     if backend.doc_reload_tx.is_some() {
         let _ = backend.client.emit(DocReloadRequest);
@@ -654,6 +670,7 @@ fn load_ingot_files(
         backend.project_ingots.push(ingot_url);
     }
     sync_project_target(backend);
+    backend.prepare_workspace();
 
     emit_workspace_diagnostics(backend);
 
@@ -670,27 +687,46 @@ fn emit_workspace_diagnostics(backend: &Backend) {
 }
 
 pub async fn handle_files_need_diagnostics(
-    backend: &Backend,
+    backend: &mut Backend,
     message: FilesNeedDiagnostics,
 ) -> Result<(), ResponseError> {
     let t_handler = std::time::Instant::now();
     let FilesNeedDiagnostics(need_diagnostics) = message;
     let mut client = backend.client.clone();
 
-    // Track all requested URIs so we can clear stale diagnostics for any that
-    // don't appear in the computed diagnostics (e.g. deleted files, fixed errors)
-    let mut pending_clear: FxHashMap<Url, Url> = need_diagnostics
+    let mut affected_urls: FxHashSet<Url> = need_diagnostics
         .iter()
-        .map(|NeedsDiagnostics(uri)| {
-            (
-                backend.map_client_uri_to_internal(uri.clone()),
-                backend.map_internal_uri_to_client(uri.clone()),
-            )
-        })
+        .map(|NeedsDiagnostics(uri)| backend.map_client_uri_to_internal(uri.clone()))
         .collect();
 
-    let ingots_need_diagnostics: FxHashSet<_> = pending_clear
-        .keys()
+    let mut checked_operations = FxHashSet::default();
+    let mut operation_diagnostics = rustc_hash::FxHashMap::default();
+    let mut participating_sources: Vec<_> = backend.generation_errors.iter().collect();
+    participating_sources.sort_by_key(|(source, _)| *source);
+    for failure in driver::generation::GenerationError::merged_errors(
+        participating_sources.into_iter().map(|(_, error)| error),
+    ) {
+        if let Some(operation) = failure.authored_operation() {
+            checked_operations.insert(operation.clone());
+            crate::lsp_diagnostics::add_generation_error(
+                &backend.db,
+                &mut operation_diagnostics,
+                &failure,
+            );
+        }
+    }
+    affected_urls.extend(
+        backend
+            .diagnostic_operations
+            .symmetric_difference(&checked_operations)
+            .filter_map(|operation| operation.file().url(&backend.db)),
+    );
+    backend
+        .diagnostic_operations
+        .clone_from(&checked_operations);
+
+    let ingots_need_diagnostics: FxHashSet<_> = affected_urls
+        .iter()
         .filter_map(|url| {
             backend
                 .db
@@ -705,7 +741,33 @@ pub async fn handle_files_need_diagnostics(
         ingots_need_diagnostics.len()
     );
 
+    // Terminal URIs can belong to a provider, while the diagnostics are owned
+    // by the package that made the derive request.
+    let workspace = backend.db.workspace();
+    let source_url = |ingot: common::ingot::Ingot<'_>| {
+        if ingot.kind(&backend.db) == common::ingot::IngotKind::StandAlone {
+            ingot.standalone_file(&backend.db)?.url(&backend.db)
+        } else {
+            ingot.base(&backend.db).join("fe.toml").ok()
+        }
+    };
+    backend.diagnostics_by_source.retain(|source, diagnostics| {
+        let remains = workspace.get(&backend.db, source).is_some()
+            && workspace
+                .containing_ingot(&backend.db, source.clone())
+                .and_then(source_url)
+                .as_ref()
+                == Some(source);
+        if !remains {
+            affected_urls.extend(diagnostics.keys().cloned());
+        }
+        remains
+    });
+
     for ingot in ingots_need_diagnostics {
+        let Some(source) = source_url(ingot) else {
+            continue;
+        };
         // Test-only: trigger an induced panic to verify the catch_unwind
         // recovery path. This lives here (not in diagnostics_for_ingot) so
         // that unit tests calling diagnostics_for_ingot directly never
@@ -721,52 +783,72 @@ pub async fn handle_files_need_diagnostics(
         // (parsing, type checking, etc.) can panic on malformed intermediate
         // text during editing. Without this, a panic kills the Backend actor
         // and all subsequent LSP requests fail with SendError.
-        use crate::lsp_diagnostics::LspDiagnostics;
-        let diagnostics_map = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            backend.db.diagnostics_for_ingot(ingot)
-        })) {
-            Ok(map) => map,
-            Err(panic_info) => {
-                // Salsa uses panics for query cancellation — never swallow them.
-                if panic_info.is::<salsa::Cancelled>() {
-                    std::panic::resume_unwind(panic_info);
+        use crate::lsp_diagnostics::{LspDiagnostics, generation_error_diagnostics};
+        let diagnostics_map = if let Some(error) = backend.generation_error_for_ingot(ingot) {
+            generation_error_diagnostics(&backend.db, ingot, error)
+        } else {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                backend
+                    .db
+                    .diagnostics_for_ingot_with_operations(ingot, &checked_operations)
+            })) {
+                Ok(map) => map,
+                Err(panic_info) => {
+                    // Salsa uses panics for query cancellation: never swallow them.
+                    if panic_info.is::<salsa::Cancelled>() {
+                        std::panic::resume_unwind(panic_info);
+                    }
+                    let msg = panic_info
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| panic_info.downcast_ref::<String>().map(|s| s.as_str()))
+                        .unwrap_or("<non-string panic>");
+                    error!("diagnostics_for_ingot panicked (skipping): {msg}");
+                    continue;
                 }
-                let msg = panic_info
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| panic_info.downcast_ref::<String>().map(|s| s.as_str()))
-                    .unwrap_or("<non-string panic>");
-                error!("diagnostics_for_ingot panicked (skipping): {msg}");
-                continue;
             }
         };
 
-        for (internal_uri, diags) in diagnostics_map.iter() {
-            pending_clear.remove(internal_uri);
-            let uri = backend.map_internal_uri_to_client(internal_uri.clone());
-            let mut diagnostic = diags.clone();
-            map_related_info_uris(backend, &mut diagnostic);
-            let diagnostics_params = async_lsp::lsp_types::PublishDiagnosticsParams {
-                uri: uri.clone(),
-                diagnostics: diagnostic,
-                version: None,
-            };
-            if let Err(e) = client.publish_diagnostics(diagnostics_params) {
-                error!("Failed to publish diagnostics for {}: {:?}", uri, e);
-            }
+        affected_urls.extend(diagnostics_map.keys().cloned());
+        let diagnostic_entries = diagnostics_map
+            .into_iter()
+            .filter(|(_, diags)| !diags.is_empty())
+            .collect();
+        if let Some(previous) = backend
+            .diagnostics_by_source
+            .insert(source, diagnostic_entries)
+        {
+            affected_urls.extend(previous.into_keys());
         }
     }
 
-    // Clear diagnostics for any requested URIs that weren't covered above
-    for uri in pending_clear.into_values() {
+    let current_operation_urls = operation_diagnostics.keys().cloned().collect();
+    let previous_operation_urls = std::mem::replace(
+        &mut backend.operation_diagnostic_urls,
+        current_operation_urls,
+    );
+    affected_urls.extend(previous_operation_urls);
+    affected_urls.extend(backend.operation_diagnostic_urls.iter().cloned());
+    for internal_uri in affected_urls {
+        let mut diagnostics = backend
+            .diagnostics_by_source
+            .values()
+            .filter_map(|by_url| by_url.get(&internal_uri))
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>();
+        if let Some(mut owned) = operation_diagnostics.remove(&internal_uri) {
+            diagnostics.append(&mut owned);
+        }
+        let uri = backend.map_internal_uri_to_client(internal_uri);
+        map_related_info_uris(backend, &mut diagnostics);
         let diagnostics_params = async_lsp::lsp_types::PublishDiagnosticsParams {
             uri: uri.clone(),
-            diagnostics: Vec::new(),
+            diagnostics,
             version: None,
         };
-        debug!("Clearing stale diagnostics for {:?}", uri);
         if let Err(e) = client.publish_diagnostics(diagnostics_params) {
-            error!("Failed to clear diagnostics for {}: {:?}", uri, e);
+            error!("Failed to publish diagnostics for {}: {:?}", uri, e);
         }
     }
 

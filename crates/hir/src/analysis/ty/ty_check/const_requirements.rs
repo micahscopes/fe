@@ -10,6 +10,7 @@ use crate::analysis::name_resolution::{
     method_selection::{MethodCandidate, select_method_candidate},
     resolve_path_with_minter, resolve_valid_trait_path,
 };
+use crate::analysis::semantic::EvidenceBuilder;
 use crate::analysis::ty::canonical::Canonicalized;
 use crate::analysis::ty::family_fault::{first_non_plain_const_param, refused_family_params};
 use crate::analysis::ty::trait_resolution::constraint::collect_constraints;
@@ -289,6 +290,23 @@ pub(super) enum Discharge<'db> {
     Fails(RequirementFailure<'db>),
 }
 
+/// A discharge with the unsafe code that evaluating its condition used, when
+/// the evaluation finished with a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(super) struct Discharged<'db> {
+    pub(super) discharge: Discharge<'db>,
+    pub(super) evidence: PackageEvidence<'db>,
+}
+
+impl<'db> Discharged<'db> {
+    fn without_evidence(discharge: Discharge<'db>) -> Self {
+        Self {
+            discharge,
+            evidence: PackageEvidence::default(),
+        }
+    }
+}
+
 /// Whether a predicate can be discharged.
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
 pub(super) enum FormationStatus<'db> {
@@ -322,6 +340,9 @@ impl<'db> PredicateFormation<'db> {
 pub(super) struct RequirementCheck<'db> {
     pub(super) diags: Vec<FuncBodyDiag<'db>>,
     pub(super) recursive: bool,
+    /// The unsafe code used by the evaluations that discharging requirements
+    /// made, each with the place that has the requirement.
+    pub(super) evidence: Vec<(SemOrigin<'db>, PackageEvidence<'db>)>,
 }
 
 impl<'db> RequirementCheck<'db> {
@@ -383,6 +404,20 @@ impl<'db> RequirementCheck<'db> {
     fn extend(&mut self, other: Self) {
         self.recursive |= other.recursive;
         self.diags.extend(other.diags);
+        self.evidence.extend(other.evidence);
+    }
+
+    /// Keeps what `used` gathered for the requirements at `origin`.
+    fn record_evidence(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        origin: SemOrigin<'db>,
+        used: &mut EvidenceBuilder<'db>,
+    ) {
+        let evidence = std::mem::take(used).finish(db);
+        if !evidence.is_empty() {
+            self.evidence.push((origin, evidence));
+        }
     }
 }
 
@@ -614,6 +649,401 @@ fn requirement_declaration<'db>(
     }
 }
 
+/// Admits the declaration of one application inside an admitted type. A
+/// record or enum is admitted by `admit_adt_declaration`. A recursive type fn
+/// application is a type not computed yet, as a projection is, so admission
+/// refuses it instead of reading its declaration.
+fn admit_application_declaration<'db>(
+    db: &'db dyn HirAnalysisDb,
+    application: TyId<'db>,
+    declaration: WhereClauseOwner<'db>,
+) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
+    match declaration {
+        WhereClauseOwner::Struct(_) | WhereClauseOwner::Enum(_) => {
+            let adt = application
+                .adt_def(db)
+                .expect("a record or enum application");
+            admit_adt_declaration(db, adt.adt_ref(db))
+        }
+        _ => Err(GroundTypeAdmissionError {
+            kind: GroundTypeAdmissionKind::UnsupportedInput,
+            diagnostics: Vec::new(),
+        }),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroundBoundAdmissionCause {
+    UnsupportedInput,
+    UnsupportedConditions,
+    ConditionsNotAdmitted,
+    NotProven,
+    PendingProvider,
+    Incomplete,
+}
+
+/// Validate declaration requirements of the proof already selected by the
+/// evidence engine. This never selects an implementation or replaces a proof.
+///
+/// With `header_premises`, the proof is stated under a derive header's own
+/// premises. A requirement proved by one of those premises is admitted as that
+/// premise, at the root of the proof and inside the conditions of an
+/// implementation that proves it, because ordinary implementation selection
+/// proves it again for each instance where the generated implementation is used.
+pub(crate) fn retained_bound_requirements<'db>(
+    db: &'db dyn HirAnalysisDb,
+    proof: crate::analysis::ty::evidence::EvidenceId<'db>,
+    goal: TraitInstId<'db>,
+    origin: ScopeId<'db>,
+    span: DynLazySpan<'db>,
+    header_premises: bool,
+    used: &mut EvidenceBuilder<'db>,
+) -> Result<(), (GroundBoundAdmissionCause, Vec<FuncBodyDiag<'db>>)> {
+    use crate::analysis::ty::{evidence::Evidence, trait_def::ImplementorOrigin};
+    if header_premises && matches!(proof.data(db), Evidence::Assumption(_)) {
+        return Ok(());
+    }
+    let mut declarations = FxHashSet::default();
+    for &argument in goal
+        .args(db)
+        .iter()
+        .chain(goal.assoc_type_bindings(db).values())
+    {
+        if !argument.has_param(db) {
+            visit_type_applications(db, argument, &mut |application| {
+                if let Some((declaration, _, _)) = requirement_declaration(db, application)
+                    && declarations.insert(declaration)
+                {
+                    let evidence = admit_application_declaration(db, application, declaration)
+                        .map_err(|error| {
+                            let cause = match error.kind {
+                                GroundTypeAdmissionKind::UnsupportedInput => {
+                                    GroundBoundAdmissionCause::UnsupportedInput
+                                }
+                                _ => GroundBoundAdmissionCause::ConditionsNotAdmitted,
+                            };
+                            (cause, error.diagnostics)
+                        })?;
+                    used.union(db, evidence);
+                }
+                Ok(())
+            })?;
+        }
+        if !argument.has_param(db)
+            && let Some(unmet) =
+                check_type_requirements(db, argument, origin, &FxHashSet::default(), None, used)
+        {
+            return Err((
+                GroundBoundAdmissionCause::ConditionsNotAdmitted,
+                vec![unmet_requirement_diag(
+                    span.clone(),
+                    unmet.predicate,
+                    unmet.failure,
+                    Some(unmet.ty),
+                )],
+            ));
+        }
+    }
+    let Some(resolved) = proof.answering(db, goal) else {
+        return Err((GroundBoundAdmissionCause::UnsupportedInput, Vec::new()));
+    };
+    if let ImplementorOrigin::Hir(implementation) = resolved.selected().origin(db) {
+        let diagnostics = super::check_where_const_predicates_with_evidence(
+            db,
+            WhereClauseOwner::ImplTrait(implementation),
+            used,
+        );
+        if !diagnostics.is_empty() {
+            return Err((
+                GroundBoundAdmissionCause::ConditionsNotAdmitted,
+                diagnostics,
+            ));
+        }
+    }
+    if let Evidence::Impl { conds, .. } = proof.data(db) {
+        let conditions = resolved.instantiated_constraints(db);
+        if conditions.list(db).len() != conds.len() {
+            return Err((GroundBoundAdmissionCause::Incomplete, Vec::new()));
+        }
+        for (&condition, &proof) in conditions.list(db).iter().zip(conds) {
+            retained_bound_requirements(
+                db,
+                proof,
+                condition,
+                origin,
+                span.clone(),
+                header_premises,
+                used,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Why a ground application could not enter a compiler client. The original
+/// ordinary diagnostics remain available; a category is not a proof receipt.
+#[derive(Debug)]
+pub enum GroundTypeAdmissionKind<'db> {
+    UnsupportedInput,
+    Declaration,
+    Requirement,
+    Bound {
+        goal: TraitInstId<'db>,
+        cause: GroundBoundAdmissionCause,
+    },
+}
+
+#[derive(Debug)]
+pub struct GroundTypeAdmissionError<'db> {
+    pub kind: GroundTypeAdmissionKind<'db>,
+    pub diagnostics: Vec<FuncBodyDiag<'db>>,
+}
+
+impl<'db> GroundTypeAdmissionError<'db> {
+    pub fn vouchers(&self) -> Vec<Box<dyn crate::analysis::diagnostics::DiagnosticVoucher + 'db>> {
+        self.diagnostics
+            .iter()
+            .map(FuncBodyDiag::to_voucher)
+            .collect()
+    }
+
+    pub fn description(&self) -> &'static str {
+        use GroundBoundAdmissionCause as E;
+        match &self.kind {
+            GroundTypeAdmissionKind::UnsupportedInput => "type is not a fully ground valid type",
+            GroundTypeAdmissionKind::Declaration => "declaration is not admitted",
+            GroundTypeAdmissionKind::Requirement => "type requirement is not admitted",
+            GroundTypeAdmissionKind::Bound {
+                cause: E::UnsupportedConditions,
+                ..
+            } => "bound has unsupported conditional nominal requirements",
+            GroundTypeAdmissionKind::Bound {
+                cause: E::Incomplete,
+                ..
+            } => "bound proof is incomplete or ambiguous",
+            GroundTypeAdmissionKind::Bound {
+                cause: E::ConditionsNotAdmitted,
+                ..
+            } => "bound declaration conditions are not admitted",
+            GroundTypeAdmissionKind::Bound {
+                cause: E::NotProven,
+                ..
+            } => "bound is not proven",
+            GroundTypeAdmissionKind::Bound {
+                cause: E::PendingProvider,
+                ..
+            } => "bound depends on a pending derive interface",
+            GroundTypeAdmissionKind::Bound { .. } => {
+                "bound application is unsupported or unresolved"
+            }
+        }
+    }
+}
+
+/// Admit a nominal struct or enum declaration before a compiler client
+/// executes. Checks ordinary declaration diagnostics, layout cycles, ground
+/// const where-predicates, and written-type requirements of the declaration.
+pub fn admit_adt_declaration<'db>(
+    db: &'db dyn HirAnalysisDb,
+    adt_ref: crate::analysis::ty::adt_def::AdtRef<'db>,
+) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
+    use crate::semantic::diagnostics::Diagnosable;
+    let declaration = match adt_ref {
+        crate::analysis::ty::adt_def::AdtRef::Struct(record) => WhereClauseOwner::Struct(record),
+        crate::analysis::ty::adt_def::AdtRef::Enum(enum_) => WhereClauseOwner::Enum(enum_),
+    };
+    let adt = adt_ref.as_adt(db);
+    let mut diagnostics: Vec<FuncBodyDiag<'db>> = adt_ref
+        .diags(db)
+        .into_iter()
+        .map(FuncBodyDiag::from)
+        .collect();
+    if let Some(cycle) = crate::analysis::ty::adt_cycle_diagnostic(db, adt) {
+        diagnostics.push(TyDiagCollection::from(cycle).into());
+    }
+    let mut used = EvidenceBuilder::default();
+    diagnostics.extend(super::check_where_const_predicates_with_evidence(
+        db,
+        declaration,
+        &mut used,
+    ));
+    diagnostics.extend(written_type_check(db, declaration.into()).iter().cloned());
+    if !diagnostics.is_empty() {
+        return Err(GroundTypeAdmissionError {
+            kind: GroundTypeAdmissionKind::Declaration,
+            diagnostics,
+        });
+    }
+    for &(_, evidence) in declared_requirement_evidence(db, declaration.into()) {
+        used.union(db, evidence);
+    }
+    Ok(used.finish(db))
+}
+
+/// Admit a fully ground type at an authored application before a compiler
+/// client executes. Initial bound proof has no target/self premises. Reuses
+/// ordinary declaration and use diagnostics; it neither proves the generated
+/// trait impl nor introduces a new proof or field-graph policy.
+pub fn admit_ground_type_application<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    origin: ItemKind<'db>,
+    span: DynLazySpan<'db>,
+) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
+    admit_type_application(db, ty, origin, span, None)
+}
+
+/// Admit the target of an explicit derive header that declares binders, before
+/// its provider executes: the checks of a ground application, under the
+/// header's own premises.
+pub fn admit_header_type_application<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    header: ItemKind<'db>,
+    span: DynLazySpan<'db>,
+) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
+    admit_type_application(db, ty, header, span, Some(header))
+}
+
+fn admit_type_application<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    origin: ItemKind<'db>,
+    span: DynLazySpan<'db>,
+    header: Option<ItemKind<'db>>,
+) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
+    use crate::analysis::ty::trait_resolution::{
+        GoalSatisfiability, TraitSolveCx, check_ty_wf, constraint::ty_constraints,
+        is_goal_satisfiable,
+    };
+    let mut used = EvidenceBuilder::default();
+    let ground = crate::analysis::ty::const_ty::ty_is_fully_ground(db, ty);
+    let admissible = ground
+        || header.is_some_and(|header| {
+            crate::core::meta::ground_over_header(db, ty, Some(header.scope()))
+        });
+    if !ty.is_star_kind(db) || ty.has_invalid(db) || !admissible {
+        return Err(GroundTypeAdmissionError {
+            kind: GroundTypeAdmissionKind::UnsupportedInput,
+            diagnostics: Vec::new(),
+        });
+    }
+    let context = TraitSolveCx::new(db, origin.scope());
+    let context = match header.and_then(crate::hir_def::GenericParamOwner::from_item_opt) {
+        Some(owner) => context.with_assumptions(
+            crate::analysis::ty::trait_resolution::constraint::collect_constraints(db, owner)
+                .instantiate_identity(),
+        ),
+        None => context,
+    };
+    let mut declarations = FxHashSet::default();
+    visit_type_applications(db, ty, &mut |application| {
+        if let Some((declaration, _, _)) = requirement_declaration(db, application)
+            && declarations.insert(declaration)
+        {
+            used.union(
+                db,
+                admit_application_declaration(db, application, declaration)?,
+            );
+        }
+        for &bound in ty_constraints(db, application).list(db) {
+            let goal = bound.normalize(db, origin.scope(), context.assumptions());
+            let admitted = match crate::analysis::ty::evidence::prove(db, context, goal) {
+                Some(proof) => retained_bound_requirements(
+                    db,
+                    proof,
+                    goal,
+                    origin.scope(),
+                    span.clone(),
+                    header.is_some(),
+                    &mut used,
+                ),
+                None => match is_goal_satisfiable(db, context, goal) {
+                    GoalSatisfiability::PendingProvider(request) => Err((
+                        GroundBoundAdmissionCause::PendingProvider,
+                        vec![
+                            TyDiagCollection::from(TraitConstraintDiag::PendingProviderEquation {
+                                span: span.clone(),
+                                request,
+                                primary_goal: goal,
+                            })
+                            .into(),
+                        ],
+                    )),
+                    _ => Err((GroundBoundAdmissionCause::NotProven, Vec::new())),
+                },
+            };
+            if let Err((cause, mut diagnostics)) = admitted {
+                if diagnostics.is_empty() {
+                    diagnostics.push(
+                        TyDiagCollection::from(TraitConstraintDiag::TraitBoundNotSat {
+                            span: span.clone(),
+                            primary_goal: goal,
+                            unsat_subgoal: None,
+                            required_by: None,
+                        })
+                        .into(),
+                    );
+                }
+                return Err(GroundTypeAdmissionError {
+                    kind: GroundTypeAdmissionKind::Bound { goal, cause },
+                    diagnostics,
+                });
+            }
+        }
+        Ok(())
+    })?;
+    let wf = check_ty_wf(db, context, ty);
+    if !wf.is_wf() {
+        return Err(GroundTypeAdmissionError {
+            kind: GroundTypeAdmissionKind::Requirement,
+            diagnostics: wf
+                .diag(db, span.clone(), true)
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        });
+    }
+    let diagnostics = written_type_check(db, origin).clone();
+    if !diagnostics.is_empty() {
+        return Err(GroundTypeAdmissionError {
+            kind: GroundTypeAdmissionKind::Requirement,
+            diagnostics,
+        });
+    }
+    if ground
+        && let Some(unmet) =
+            check_type_requirements(db, ty, origin.scope(), &FxHashSet::default(), None, &mut used)
+    {
+        return Err(GroundTypeAdmissionError {
+            kind: GroundTypeAdmissionKind::Requirement,
+            diagnostics: vec![unmet_requirement_diag(
+                span,
+                unmet.predicate,
+                unmet.failure,
+                None,
+            )],
+        });
+    }
+    for &(_, evidence) in declared_requirement_evidence(db, origin) {
+        used.union(db, evidence);
+    }
+    Ok(used.finish(db))
+}
+
+/// Shared postorder traversal of existing type applications. This follows
+/// type arguments only; ADT field-graph policy belongs to declaration checks.
+fn visit_type_applications<'db, E>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    visit: &mut impl FnMut(TyId<'db>) -> Result<(), E>,
+) -> Result<(), E> {
+    for &arg in ty.decompose_ty_app(db).1 {
+        visit_type_applications(db, arg, visit)?;
+    }
+    visit(ty)
+}
+
 /// The conditions of each fully applied record, enum or recursive type fn in
 /// `ty`, instantiated with its arguments.
 fn type_conditions<'db>(
@@ -721,6 +1151,9 @@ struct BodyRequirements<'a, 'db> {
     /// The failing applications reported so far.
     entered: FxHashSet<TyId<'db>>,
     check: RequirementCheck<'db>,
+    /// The evidence gathered for the expression being checked.
+    used: EvidenceBuilder<'db>,
+    owner: BodyOwner<'db>,
 }
 
 impl<'a, 'db> BodyRequirements<'a, 'db> {
@@ -748,6 +1181,8 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
             written: written_applications(db, owner),
             entered: FxHashSet::default(),
             check: RequirementCheck::default(),
+            used: EvidenceBuilder::default(),
+            owner,
         }
     }
 
@@ -783,13 +1218,20 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
             if !reported_paths.insert((site, *application)) {
                 continue;
             }
-            if let Some(unmet) =
-                check_path_application(self.db, *application, self.scope, &self.written, None)
-            {
+            if let Some(unmet) = check_path_application(
+                self.db,
+                *application,
+                self.scope,
+                &self.written,
+                None,
+                &mut self.used,
+            ) {
                 self.check
                     .unmet_type(site.clone(), unmet, &mut self.entered);
             }
         }
+        self.check
+            .record_evidence(self.db, SemOrigin::Body(self.owner), &mut self.used);
         self.written
             .extend(self.typed.path_applications().iter().map(|&(_, ty)| ty));
     }
@@ -801,8 +1243,14 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
         let ty = self.typed.expr_ty(self.db, expr);
         let mut failed = false;
         if !is_function_ty(self.db, ty)
-            && let Some(unmet) =
-                check_type_requirements(self.db, ty, self.scope, &self.written, None)
+            && let Some(unmet) = check_type_requirements(
+                self.db,
+                ty,
+                self.scope,
+                &self.written,
+                None,
+                &mut self.used,
+            )
         {
             failed = true;
             self.unmet_type_at(expr, unmet);
@@ -815,11 +1263,14 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                 headers,
                 self.scope,
                 &self.written,
+                &mut self.used,
             )
         {
             self.unmet_type_at(expr, unmet);
         }
         self.check_callee(expr, data, ty);
+        self.check
+            .record_evidence(self.db, SemOrigin::Expr(expr), &mut self.used);
         CheckedExpr { expr, ty, failed }
     }
 
@@ -883,6 +1334,7 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                 self.scope,
                 &self.written,
                 None,
+                &mut self.used,
             )
         {
             self.unmet_type_at(expr, unmet);
@@ -900,6 +1352,7 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                     headers,
                     self.scope,
                     &self.written,
+                    &mut self.used,
                 ) {
                     self.unmet_type_at(expr, unmet);
                 }
@@ -948,13 +1401,15 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
             .iter()
             .filter(|&&predicate| checked_at_uses(db, predicate))
         {
-            if let Discharge::Fails(failure) = discharge_requirement(
+            let discharged = discharge_requirement(
                 db,
                 WhereClauseOwner::Func(func),
                 predicate,
                 args.to_vec(),
                 premise_owner,
-            ) {
+            );
+            self.used.union(db, discharged.evidence);
+            if let Discharge::Fails(failure) = discharged.discharge {
                 self.check
                     .unmet(expr.span(self.body).into(), predicate, failure);
             }
@@ -996,6 +1451,7 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
         } = self;
         let mut reported = written;
         reported.extend(entered);
+        let mut used = EvidenceBuilder::default();
         for &CheckedExpr { expr, ty, failed } in exprs {
             let own = if is_function_ty(db, ty) {
                 Some((ty, true))
@@ -1010,7 +1466,9 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                 .into_iter()
                 .chain(callable_args.iter().map(|&ty| (ty, true)));
             for (ty, inferred) in types {
-                while let Some(unmet) = check_type_requirements(db, ty, scope, &reported, None) {
+                while let Some(unmet) =
+                    check_type_requirements(db, ty, scope, &reported, None, &mut used)
+                {
                     reported.insert(unmet.ty);
                     if inferred {
                         check.unmet_inferred(expr.span(body).into(), &unmet);
@@ -1019,6 +1477,7 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                     }
                 }
             }
+            check.record_evidence(db, SemOrigin::Expr(expr), &mut used);
         }
         check
     }
@@ -1196,6 +1655,18 @@ pub(crate) struct PathRequirements<'db> {
     /// with `type Tagged<T: Preset> = Small`. The alias's expansion does not
     /// hold them, even when it uses the parameter.
     pub(crate) bounds: Vec<TraitInstId<'db>>,
+    /// The trait instances selected to project written associated types
+    /// (`<T as Tr>::Out` and `T::Out`), which normalization removes from the
+    /// lowered type.
+    pub(crate) projections: Vec<TraitInstId<'db>>,
+    /// Type aliases expanded during path resolution, with their instantiated
+    /// arguments, so chained alias bounds and alias-wrapped projections stay
+    /// visible to reliance checking.
+    pub(crate) alias_uses: Vec<(crate::hir_def::TypeAlias<'db>, Vec<TyId<'db>>)>,
+    /// The constants written in the lowered type (array lengths and constant
+    /// arguments), unevaluated. Evaluating them runs the code they name, so
+    /// the unsafe trust check evaluates them where the type is used.
+    pub(crate) consts: Vec<ConstTyId<'db>>,
 }
 
 impl<'db> PathRequirements<'db> {
@@ -1219,6 +1690,7 @@ impl<'db> PathRequirements<'db> {
         if let PathRes::TyAlias(alias, _, Some(args)) = res {
             let bounds = collect_constraints(db, alias.alias.into()).instantiate(db, args);
             self.bounds.extend(bounds.list(db));
+            self.alias_uses.push((alias.alias, args.clone()));
         }
     }
 }
@@ -1234,12 +1706,13 @@ fn check_path_application<'db>(
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
     unfolding_checked: Option<crate::hir_def::TypeFnDef<'db>>,
+    evidence: &mut EvidenceBuilder<'db>,
 ) -> Option<TypeRequirementFailure<'db>> {
     let (_, _, arity) = requirement_declaration(db, ty)?;
     if arity == AppliedArity::Partial {
         return None;
     }
-    check_type_requirements(db, ty, scope, reported, unfolding_checked)
+    check_type_requirements(db, ty, scope, reported, unfolding_checked, evidence)
 }
 
 /// The anonymous constants a body writes in expression and pattern
@@ -1503,6 +1976,7 @@ fn check_entered_header<'db>(
     headers: Vec<TyId<'db>>,
     scope: ScopeId<'db>,
     written: &FxHashSet<TyId<'db>>,
+    evidence: &mut EvidenceBuilder<'db>,
 ) -> Option<TypeRequirementFailure<'db>> {
     let body = typed.body()?;
     let mut carried = vec![expr];
@@ -1530,7 +2004,7 @@ fn check_entered_header<'db>(
     headers
         .into_iter()
         .filter(|&header| !carried.iter().any(|&ty| ty_mentions(db, ty, header)))
-        .find_map(|header| check_type_requirements(db, header, scope, written, None))
+        .find_map(|header| check_type_requirements(db, header, scope, written, None, evidence))
 }
 
 /// Whether `needle` occurs in `ty`.
@@ -1563,6 +2037,7 @@ fn check_type_requirements<'db>(
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
     unfolding_checked: Option<crate::hir_def::TypeFnDef<'db>>,
+    evidence: &mut EvidenceBuilder<'db>,
 ) -> Option<TypeRequirementFailure<'db>> {
     // A failure that unfolding recorded in a normalized type.
     if let TyData::Invalid(InvalidCause::ComputedTypeRequirement {
@@ -1580,8 +2055,14 @@ fn check_type_requirements<'db>(
     }
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
-        if let Some(failure) = check_type_requirements(db, arg, scope, reported, unfolding_checked)
-        {
+        if let Some(failure) = check_type_requirements(
+            db,
+            arg,
+            scope,
+            reported,
+            unfolding_checked,
+            evidence,
+        ) {
             return Some(failure);
         }
     }
@@ -1616,7 +2097,10 @@ fn check_type_requirements<'db>(
             .iter()
             .filter(|&&predicate| checked_at_uses(db, predicate))
             .find_map(|&predicate| {
-                match discharge_requirement(db, declaration, predicate, applied.to_vec(), caller) {
+                let discharged =
+                    discharge_requirement(db, declaration, predicate, applied.to_vec(), caller);
+                evidence.union(db, discharged.evidence);
+                match discharged.discharge {
                     Discharge::Holds => None,
                     // A condition that needs the application it is stated on
                     // is the cycle that unfolding reports.
@@ -1659,7 +2143,10 @@ fn check_type_requirements<'db>(
         .iter()
         .filter(|&&predicate| checked_at_uses(db, predicate))
         .find_map(|&predicate| {
-            match discharge_requirement(db, declaration, predicate, args.to_vec(), caller) {
+            let discharged =
+                discharge_requirement(db, declaration, predicate, args.to_vec(), caller);
+            evidence.union(db, discharged.evidence);
+            match discharged.discharge {
                 Discharge::Holds => None,
                 Discharge::Fails(failure) => Some(TypeRequirementFailure {
                     ty,
@@ -1718,7 +2205,7 @@ pub(crate) fn type_fn_step<'db>(
     }
     for &predicate in &predicates {
         if let Discharge::Fails(failure) =
-            discharge_requirement(db, declaration, predicate, args.to_vec(), None)
+            discharge_requirement(db, declaration, predicate, args.to_vec(), None).discharge
         {
             return StepCheck::Fails(predicate, failure);
         }
@@ -1812,15 +2299,20 @@ fn discharge_requirement<'db>(
     predicate: Body<'db>,
     args: Vec<TyId<'db>>,
     caller: Option<GenericParamOwner<'db>>,
-) -> Discharge<'db> {
+) -> Discharged<'db> {
     let typed = match &check_predicate_formation(db, predicate).status {
         FormationStatus::WellFormed(typed) => typed,
         FormationStatus::IllFormed => {
-            return Discharge::Fails(RequirementFailure::NotEstablished);
+            return Discharged::without_evidence(Discharge::Fails(
+                RequirementFailure::NotEstablished,
+            ));
         }
-        FormationStatus::Recursive => return Discharge::Fails(RequirementFailure::Recursive),
+        FormationStatus::Recursive => {
+            return Discharged::without_evidence(Discharge::Fails(RequirementFailure::Recursive));
+        }
     };
-    let not_instantiable = Discharge::Fails(RequirementFailure::NotInstantiable);
+    let not_instantiable =
+        Discharged::without_evidence(Discharge::Fails(RequirementFailure::NotInstantiable));
     // The use's arguments name the caller's parameters as its body and
     // assumptions do; premises are stated over the caller's full parameter
     // list instead.
@@ -1858,12 +2350,21 @@ fn discharge_requirement<'db>(
                 Vec::new(),
             );
             let subst = GenericSubst::for_body_owner(db, owner, use_args);
-            match condition_outcome_in(db, owner, subst, impl_env) {
-                ConditionOutcome::True => return Discharge::Holds,
-                ConditionOutcome::False => return Discharge::Fails(RequirementFailure::False),
+            let (outcome, evidence) = condition_outcome_in(db, owner, subst, impl_env);
+            let decided = |discharge| Discharged {
+                discharge,
+                evidence,
+            };
+            match outcome {
+                ConditionOutcome::True => return decided(Discharge::Holds),
+                ConditionOutcome::False => {
+                    return decided(Discharge::Fails(RequirementFailure::False));
+                }
                 // A body that fails its analysis fails whatever the arguments.
                 ConditionOutcome::Failed(cause @ InvalidCause::ConstEvalBodyCheck { .. }) => {
-                    return Discharge::Fails(RequirementFailure::from_evaluation(&cause));
+                    return decided(Discharge::Fails(RequirementFailure::from_evaluation(
+                        &cause,
+                    )));
                 }
                 ConditionOutcome::NotBool
                 | ConditionOutcome::Blocked(_)
@@ -1887,18 +2388,20 @@ fn discharge_requirement<'db>(
                     return not_instantiable;
                 };
                 if premise_key.as_ref() == Some(key) {
-                    return Discharge::Holds;
+                    return Discharged::without_evidence(Discharge::Holds);
                 }
             }
         }
-        return Discharge::Fails(if key.is_some() {
+        return Discharged::without_evidence(Discharge::Fails(if key.is_some() {
             RequirementFailure::NoMatchingPremise
         } else {
             RequirementFailure::NotForwardable
-        });
+        }));
     }
     let owner = BodyOwner::const_predicate(db, predicate);
-    match condition_outcome(db, owner, GenericSubst::for_body_owner(db, owner, args)) {
+    let (outcome, evidence) =
+        condition_outcome(db, owner, GenericSubst::for_body_owner(db, owner, args));
+    let discharge = match outcome {
         ConditionOutcome::True => Discharge::Holds,
         ConditionOutcome::False => Discharge::Fails(RequirementFailure::False),
         ConditionOutcome::NotBool | ConditionOutcome::Blocked(_) => {
@@ -1907,6 +2410,10 @@ fn discharge_requirement<'db>(
         ConditionOutcome::Failed(cause) => {
             Discharge::Fails(RequirementFailure::from_evaluation(&cause))
         }
+    };
+    Discharged {
+        discharge,
+        evidence,
     }
 }
 
@@ -1918,8 +2425,8 @@ fn requirement_cycle_initial<'db>(
     _predicate: Body<'db>,
     _args: Vec<TyId<'db>>,
     _caller: Option<GenericParamOwner<'db>>,
-) -> Discharge<'db> {
-    Discharge::Fails(RequirementFailure::Recursive)
+) -> Discharged<'db> {
+    Discharged::without_evidence(Discharge::Fails(RequirementFailure::Recursive))
 }
 
 // A predicate reached again while its formation is checked depends on
@@ -2021,11 +2528,100 @@ fn written_applications<'db>(
 pub(crate) fn check_declared_type_requirements<'db>(
     db: &'db dyn HirAnalysisDb,
     top_mod: crate::hir_def::TopLevelMod<'db>,
+    checked_operations: &FxHashSet<AuthoredOperation>,
 ) -> Vec<FuncBodyDiag<'db>> {
-    top_mod
-        .all_items(db)
+    let mut diags = Vec::new();
+    for &item in top_mod.all_items(db) {
+        diags.extend(written_type_check(db, item).iter().cloned());
+        if let ItemKind::ImplTrait(request) = item
+            && request.derive_provider(db).is_some()
+            && AuthoredOperation::derive_provider(db, request)
+                .is_none_or(|operation| !checked_operations.contains(&operation))
+        {
+            diags.extend(written_provider_type_check(db, request));
+        }
+    }
+    diags
+}
+
+/// Requirements and constant arguments of the provider path are checked on
+/// their own. They do not belong to admission of the implementation header.
+pub(crate) fn written_provider_type_check<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: ImplTrait<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
+    let region = WrittenTypeRegion::new(
+        db,
+        ItemKind::ImplTrait(request),
+        WrittenRegionKind::Provider,
+    );
+    written_type_region_diags(db, region)
+}
+
+pub(crate) fn written_provider_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: ImplTrait<'db>,
+) -> PackageEvidence<'db> {
+    written_region_evidence(db, request, WrittenRegionKind::Provider)
+}
+
+pub(crate) fn written_generated_interface_type_check<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: ImplTrait<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
+    let region = WrittenTypeRegion::new(
+        db,
+        ItemKind::ImplTrait(request),
+        WrittenRegionKind::GeneratedInterface,
+    );
+    written_type_region_diags(db, region)
+}
+
+pub(crate) fn written_generated_interface_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: ImplTrait<'db>,
+) -> PackageEvidence<'db> {
+    written_region_evidence(db, request, WrittenRegionKind::GeneratedInterface)
+}
+
+fn written_region_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: ImplTrait<'db>,
+    kind: WrittenRegionKind,
+) -> PackageEvidence<'db> {
+    let region = WrittenTypeRegion::new(db, ItemKind::ImplTrait(request), kind);
+    let mut used = EvidenceBuilder::default();
+    for &(_, evidence) in &written_type_check_query(db, region).evidence {
+        used.union(db, evidence);
+    }
+    let mut consts = Vec::new();
+    collect_written_region_consts(
+        db,
+        written_types_query(db, region),
+        &mut FxHashSet::default(),
+        &mut consts,
+    );
+    for written in consts {
+        if let TyData::ConstTy(const_ty) = written.data(db) {
+            used.union(
+                db,
+                crate::analysis::semantic::evaluated_written_const_evidence(db, *const_ty),
+            );
+        }
+    }
+    used.finish(db)
+}
+
+fn written_type_region_diags<'db>(
+    db: &'db dyn HirAnalysisDb,
+    region: WrittenTypeRegion<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
+    written_type_bounds_query(db, region)
+        .diags
         .iter()
-        .flat_map(|&item| written_type_check(db, item).iter().cloned())
+        .cloned()
+        .map(Into::into)
+        .chain(written_type_check_query(db, region).diags.iter().cloned())
         .collect()
 }
 
@@ -2066,6 +2662,9 @@ pub(super) struct WrittenType<'db> {
     /// Whether it is written in an arm of the type function whose declaration
     /// is the region, where each unfolding step checks the conditions.
     in_arm: bool,
+    /// Whether it sits inside a generic parameter default, which is not
+    /// relied on when callers override that parameter.
+    in_default: bool,
     /// The index of the first entry nested in this type.
     nested_from: usize,
 }
@@ -2085,10 +2684,180 @@ pub(super) struct WrittenProjection<'db> {
     pub(super) stmt: Option<StmtId>,
 }
 
+/// Trait bounds of type aliases and trait instances selected for written
+/// associated-type projections inside `item` (excluding generic parameter
+/// defaults, which are only relied on when not overridden).
+pub(crate) fn written_type_trust_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> Vec<TraitInstId<'db>> {
+    let mut visited = FxHashSet::default();
+    let mut goals = Vec::new();
+    collect_written_type_trust_goals(db, item, &mut visited, &mut goals);
+    goals
+}
+
+/// Expands the trait bounds and written associated-type projections carried
+/// inside `alias` when instantiated with `args`.
+pub(super) fn alias_trust_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: crate::hir_def::TypeAlias<'db>,
+    args: &[TyId<'db>],
+) -> Vec<TraitInstId<'db>> {
+    let mut visited = FxHashSet::default();
+    let mut goals = Vec::new();
+    collect_alias_trust_goals(db, alias, args, &mut visited, &mut goals);
+    goals
+}
+
+fn collect_alias_trust_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: crate::hir_def::TypeAlias<'db>,
+    args: &[TyId<'db>],
+    visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
+    out: &mut Vec<TraitInstId<'db>>,
+) {
+    if !visited.insert(alias) {
+        return;
+    }
+    let mut raw = Vec::new();
+    collect_written_type_trust_goals(db, ItemKind::TypeAlias(alias), visited, &mut raw);
+    visited.remove(&alias);
+    if raw.is_empty() {
+        return;
+    }
+    if let Ok(subst) = CompleteSubst::for_owner(db, alias.into(), args.to_vec()) {
+        for goal in raw {
+            if let Ok(instantiated) = substitute_complete(db, goal, &subst) {
+                out.push(instantiated);
+            }
+        }
+    } else if args.is_empty() {
+        out.extend(raw);
+    }
+}
+
+/// The constants written in the types of `item` (array lengths and constant
+/// arguments, unevaluated, each as a constant type), excluding generic
+/// parameter defaults, which are only evaluated when not overridden.
+pub(crate) fn written_type_consts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> Vec<TyId<'db>> {
+    let mut visited = FxHashSet::default();
+    let mut consts = Vec::new();
+    collect_written_consts(db, item, &mut visited, &mut consts);
+    consts
+}
+
+/// The constants written in `alias`'s declaration, with `args` for its
+/// parameters.
+pub(super) fn alias_consts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: crate::hir_def::TypeAlias<'db>,
+    args: &[TyId<'db>],
+) -> Vec<TyId<'db>> {
+    let mut visited = FxHashSet::default();
+    let mut consts = Vec::new();
+    collect_alias_consts(db, alias, args, &mut visited, &mut consts);
+    consts
+}
+
+fn collect_alias_consts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: crate::hir_def::TypeAlias<'db>,
+    args: &[TyId<'db>],
+    visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
+    out: &mut Vec<TyId<'db>>,
+) {
+    if !visited.insert(alias) {
+        return;
+    }
+    let mut raw = Vec::new();
+    collect_written_consts(db, ItemKind::TypeAlias(alias), visited, &mut raw);
+    visited.remove(&alias);
+    if raw.is_empty() {
+        return;
+    }
+    if let Ok(subst) = CompleteSubst::for_owner(db, alias.into(), args.to_vec()) {
+        for written in raw {
+            if let Ok(instantiated) = substitute_complete(db, written, &subst) {
+                out.push(instantiated);
+            }
+        }
+    } else if args.is_empty() {
+        out.extend(raw);
+    }
+}
+
+fn collect_written_consts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
+    out: &mut Vec<TyId<'db>>,
+) {
+    collect_written_region_consts(db, written_types(db, item), visited, out);
+}
+
+fn collect_written_region_consts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    entries: &[WrittenEntry<'db>],
+    visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
+    out: &mut Vec<TyId<'db>>,
+) {
+    for entry in entries {
+        let WrittenEntry::Type(written) = entry else {
+            continue;
+        };
+        if written.in_default {
+            continue;
+        }
+        out.extend(
+            written
+                .requirements
+                .consts
+                .iter()
+                .map(|&const_ty| TyId::const_ty(db, const_ty)),
+        );
+        for (alias, args) in &written.requirements.alias_uses {
+            collect_alias_consts(db, *alias, args, visited, out);
+        }
+    }
+}
+
+fn collect_written_type_trust_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
+    out: &mut Vec<TraitInstId<'db>>,
+) {
+    for entry in written_types(db, item) {
+        let WrittenEntry::Type(written) = entry else {
+            continue;
+        };
+        if written.in_default {
+            continue;
+        }
+        out.extend(written.requirements.bounds.iter().copied());
+        out.extend(written.requirements.projections.iter().copied());
+        for (alias, args) in &written.requirements.alias_uses {
+            collect_alias_trust_goals(db, *alias, args, visited, out);
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+enum WrittenRegionKind {
+    Item,
+    Provider,
+    GeneratedInterface,
+}
+
 #[salsa::interned]
 struct WrittenTypeRegion<'db> {
     #[returns(copy)]
     item: ItemKind<'db>,
+    #[returns(copy)]
+    kind: WrittenRegionKind,
 }
 
 /// The types written in `item` itself, and the anonymous constants written
@@ -2101,7 +2870,10 @@ pub(super) fn written_types<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db [WrittenEntry<'db>] {
-    written_types_query(db, WrittenTypeRegion::new(db, item))
+    written_types_query(
+        db,
+        WrittenTypeRegion::new(db, item, WrittenRegionKind::Item),
+    )
 }
 
 #[salsa::tracked]
@@ -2109,7 +2881,7 @@ fn written_types_query<'db>(
     db: &'db dyn HirAnalysisDb,
     region: WrittenTypeRegion<'db>,
 ) -> Vec<WrittenEntry<'db>> {
-    collect_written(db, region.item(db), true)
+    collect_written(db, region, true)
 }
 
 /// Where `body` writes a type or names a projection, with nothing lowered
@@ -2122,7 +2894,10 @@ pub(super) fn written_type_sites<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
 ) -> &'db [WrittenEntry<'db>] {
-    written_type_sites_query(db, WrittenTypeRegion::new(db, ItemKind::Body(body)))
+    written_type_sites_query(
+        db,
+        WrittenTypeRegion::new(db, ItemKind::Body(body), WrittenRegionKind::Item),
+    )
 }
 
 #[salsa::tracked]
@@ -2130,12 +2905,12 @@ fn written_type_sites_query<'db>(
     db: &'db dyn HirAnalysisDb,
     region: WrittenTypeRegion<'db>,
 ) -> Vec<WrittenEntry<'db>> {
-    collect_written(db, region.item(db), false)
+    collect_written(db, region, false)
 }
 
 fn collect_written<'db>(
     db: &'db dyn HirAnalysisDb,
-    root: ItemKind<'db>,
+    region: WrittenTypeRegion<'db>,
     lower: bool,
 ) -> Vec<WrittenEntry<'db>> {
     use crate::hir_def::{TraitRefId, TypeKind};
@@ -2227,6 +3002,14 @@ fn collect_written<'db>(
                 }
             }
             walk_trait_ref(self, ctxt, trait_ref);
+        }
+
+        fn visit_derive_provider(
+            &mut self,
+            _: &mut VisitorCtxt<'db, LazyTySpan<'db>>,
+            _: crate::hir_def::TypeId<'db>,
+        ) {
+            // This type is visited only in its provider region.
         }
 
         fn visit_ty(
@@ -2453,12 +3236,14 @@ fn collect_written<'db>(
                     position,
                     requirements,
                     in_arm: self.in_type_fn_arm,
+                    in_default: self.default_depth > 0,
                     nested_from,
                 }));
             }
             self.default_depth -= usize::from(in_default);
         }
     }
+    let root = region.item(db);
     let mut collector = Collector {
         db,
         root,
@@ -2471,7 +3256,28 @@ fn collect_written<'db>(
         type_depth: 0,
         in_type_fn_arm: false,
     };
-    collector.visit_item(&mut VisitorCtxt::with_item(db, root), root);
+    match (region.kind(db), root) {
+        (WrittenRegionKind::Provider, ItemKind::ImplTrait(request)) => {
+            if let Some(ty) = request.derive_provider_ty(db) {
+                let span = LazyTySpan::from_written_path(request.span().derive_provider());
+                collector.visit_ty(&mut VisitorCtxt::new(db, request.scope(), span), ty);
+            }
+        }
+        (WrittenRegionKind::GeneratedInterface, ItemKind::ImplTrait(request)) => {
+            for (idx, def) in request.types(db).iter().enumerate() {
+                if def.generated.is_some()
+                    && let Some(ty) = def.type_ref.to_opt()
+                {
+                    let span = request.span().associated_type(idx).ty();
+                    collector.visit_ty(&mut VisitorCtxt::new(db, request.scope(), span), ty);
+                }
+            }
+        }
+        (WrittenRegionKind::Item, _) => {
+            collector.visit_item(&mut VisitorCtxt::with_item(db, root), root);
+        }
+        _ => {}
+    }
     collector.entries
 }
 
@@ -2494,9 +3300,9 @@ fn lower_hir_ty_with_requirements<'db>(
     const_bodies: ConstBodyLowering,
 ) -> (TyId<'db>, PathRequirements<'db>) {
     use crate::hir_def::TypeKind;
-    let (ty, resolutions) = match hir_ty.data(db) {
+    let (ty, resolutions, projections, consts) = match hir_ty.data(db) {
         TypeKind::Path(Partial::Present(path)) => {
-            let (ty, resolutions) = lower_hir_ty_with_resolutions(
+            let (ty, resolutions, projections, consts) = lower_hir_ty_with_resolutions(
                 db,
                 hir_ty,
                 scope,
@@ -2512,32 +3318,26 @@ fn lower_hir_ty_with_requirements<'db>(
                     .rfind(|(resolved, _)| resolved == path);
                 own.into_iter().collect()
             };
-            (ty, resolutions)
+            (ty, resolutions, projections, consts)
         }
-        _ => (
-            match position {
-                TypePosition::Type => {
-                    lower_hir_ty_in_mode(db, hir_ty, scope, assumptions, const_bodies)
-                }
-                TypePosition::GenericArg => {
-                    lower_hir_ty_with_resolutions(
-                        db,
-                        hir_ty,
-                        scope,
-                        assumptions,
-                        TypePosition::GenericArg,
-                        const_bodies,
-                    )
-                    .0
-                }
-            },
-            Vec::new(),
-        ),
+        _ => {
+            let (ty, _, _, consts) = lower_hir_ty_with_resolutions(
+                db,
+                hir_ty,
+                scope,
+                assumptions,
+                position,
+                const_bodies,
+            );
+            (ty, Vec::new(), Vec::new(), consts)
+        }
     };
     let mut requirements = PathRequirements::default();
     for (_, res) in &resolutions {
         requirements.add(db, res);
     }
+    requirements.projections = projections;
+    requirements.consts = consts;
     (ty, requirements)
 }
 
@@ -2551,15 +3351,40 @@ pub(super) fn written_type_check<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db Vec<FuncBodyDiag<'db>> {
-    written_type_check_query(db, WrittenTypeRegion::new(db, item))
+    &written_type_check_query(
+        db,
+        WrittenTypeRegion::new(db, item, WrittenRegionKind::Item),
+    )
+    .diags
 }
 
-#[salsa::tracked]
+/// The unsafe code used by the evaluations that discharging the requirements
+/// of the types written in `item` made.
+pub(crate) fn declared_requirement_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> &'db [(DynLazySpan<'db>, PackageEvidence<'db>)] {
+    &written_type_check_query(
+        db,
+        WrittenTypeRegion::new(db, item, WrittenRegionKind::Item),
+    )
+    .evidence
+}
+
+/// The requirement check of the types written in an item.
+#[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
+struct WrittenTypeCheck<'db> {
+    diags: Vec<FuncBodyDiag<'db>>,
+    /// The evidence of each written type, with the span of the type.
+    evidence: Vec<(DynLazySpan<'db>, PackageEvidence<'db>)>,
+}
+
+#[salsa::tracked(returns(ref))]
 fn written_type_check_query<'db>(
     db: &'db dyn HirAnalysisDb,
     region: WrittenTypeRegion<'db>,
-) -> Vec<FuncBodyDiag<'db>> {
-    let entries = written_types(db, region.item(db));
+) -> WrittenTypeCheck<'db> {
+    let entries = written_types_query(db, region);
     let solve_cx = |scope| {
         TraitSolveCx::new(db, scope).with_assumptions(param_env(db, enclosing_item(db, scope)))
     };
@@ -2569,9 +3394,12 @@ fn written_type_check_query<'db>(
         _ => None,
     };
     let mut diags = Vec::new();
+    let mut evidence = Vec::new();
     // The failing application each entry reported, if any.
     let mut reported: Vec<Option<TyId<'db>>> = Vec::with_capacity(entries.len());
     for entry in entries {
+        let mut used = EvidenceBuilder::default();
+        let mut span = None;
         // A use of an alias meets the bounds of its parameters, as a use of a
         // struct does (`written_bound_failures`). Its requirements are checked
         // once they hold.
@@ -2579,11 +3407,17 @@ fn written_type_check_query<'db>(
             WrittenEntry::Projection(_) => None,
             WrittenEntry::ConstBodies(bodies) => {
                 for &(body, expected) in bodies {
-                    diags.extend(anon_const_position_check(db, body, expected).diags);
+                    let check = anon_const_position_check(db, body, expected);
+                    diags.extend(check.diags);
+                    for (_, found) in check.evidence {
+                        used.union(db, found);
+                    }
+                    span = Some(body.span().into());
                 }
                 None
             }
             WrittenEntry::Type(written) => {
+                span = Some(written.span.clone());
                 let has_unmet_bound = !written.requirements.bounds.is_empty()
                     && !check_goals_wf(db, solve_cx(written.scope), &written.requirements.bounds)
                         .is_wf();
@@ -2604,6 +3438,7 @@ fn written_type_check_query<'db>(
                                 written.scope,
                                 &nested,
                                 unfolding_checked(written),
+                                &mut used,
                             )
                         })
                         .or_else(|| {
@@ -2618,6 +3453,7 @@ fn written_type_check_query<'db>(
                                         written.scope,
                                         &nested,
                                         unfolding_checked(written),
+                                        &mut used,
                                     )
                                 })
                         });
@@ -2635,8 +3471,14 @@ fn written_type_check_query<'db>(
             }
         };
         reported.push(report);
+        let found = used.finish(db);
+        if let Some(span) = span
+            && !found.is_empty()
+        {
+            evidence.push((span, found));
+        }
     }
-    diags
+    WrittenTypeCheck { diags, evidence }
 }
 
 /// The bounds of the types written in an item outside its bodies.
@@ -2665,7 +3507,10 @@ pub(crate) fn written_type_bounds<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db WrittenTypeBounds<'db> {
-    written_type_bounds_query(db, WrittenTypeRegion::new(db, item))
+    written_type_bounds_query(
+        db,
+        WrittenTypeRegion::new(db, item, WrittenRegionKind::Item),
+    )
 }
 
 #[salsa::tracked(returns(ref), cycle_initial = written_type_bounds_cycle_initial)]
@@ -2677,7 +3522,7 @@ fn written_type_bounds_query<'db>(
     if matches!(item, ItemKind::Body(_)) {
         return WrittenTypeBounds::default();
     }
-    let entries = written_types(db, item);
+    let entries = written_types_query(db, region);
     let failures = written_bound_failures(db, entries, |scope| {
         (
             assumptions_at(db, scope),
@@ -3014,7 +3859,7 @@ fn written_const_args<'db>(
             .into_iter()
             .collect(),
         TypeKind::Path(Partial::Present(path)) if !path_const_bodies(db, *path).is_empty() => {
-            let (_, resolutions) = lower_hir_ty_with_resolutions(
+            let (_, resolutions, _, _) = lower_hir_ty_with_resolutions(
                 db,
                 hir_ty,
                 scope,

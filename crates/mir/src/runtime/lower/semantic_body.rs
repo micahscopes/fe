@@ -266,6 +266,9 @@ impl<'db> RuntimeSemanticBody<'db> {
                     demand.read_by_place = true;
                 }
             }
+            NExpr::ItemQuote { .. } => {
+                unreachable!("compile-time quotation passed runtime phase admission")
+            }
             NExpr::Forward { .. }
             | NExpr::StructuralRepack { .. }
             | NExpr::CodeRegionRef { .. }

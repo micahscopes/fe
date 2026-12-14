@@ -62,7 +62,8 @@ use crate::{
         },
     },
     hir_def::{
-        CallableDef, Contract, ExprId, FuncParamMode, IdentId, StmtId, scope_graph::ScopeId,
+        CallableDef, Contract, ExprId, FuncParamMode, IdentId, ItemKind, StmtId,
+        scope_graph::ScopeId,
     },
     semantic::{
         EffectEnvView, EffectRequirement, EffectRequirementKey, ProviderBinding, ProviderSource,
@@ -985,6 +986,26 @@ fn method_arg_map_diagnostic<'db>(
     error: MethodArgMapError<'db>,
     origin: SemOrigin<'db>,
 ) -> SemanticDiagnosticId<'db> {
+    if let MethodArgMapError::DeclaredOnly(request) = error {
+        return SemanticDiagnosticId::new(
+            db,
+            SemanticDiagnostic {
+                kind: SemanticDiagnosticKind::DeclaredOnlyImplementation,
+                instance,
+                primary: SemanticDiagnosticLabel {
+                    message: "this call resolves through a derive header whose members have not been generated yet; share a plain helper function instead of calling generated members of the same package, or author the member explicitly".to_string(),
+                    span: SemanticDiagnosticSpan::Origin {
+                        owner: instance.key(db).owner(db),
+                        origin,
+                    },
+                },
+                secondaries: vec![SemanticDiagnosticLabel {
+                    message: "derive members are produced by this header".to_string(),
+                    span: SemanticDiagnosticSpan::Item(ItemKind::ImplTrait(request)),
+                }],
+            },
+        );
+    }
     let message = match error {
         MethodArgMapError::SignatureMismatch {
             nominal,
@@ -1728,6 +1749,49 @@ impl<'db> SemanticInstance<'db> {
         collect_semantic_callees(db, self)
     }
 
+    /// The instances that running the body evaluates besides its explicit
+    /// calls: the constants it reads in expressions and patterns.
+    pub fn implicit_dependencies(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Vec<SemanticInstanceKey<'db>> {
+        self.implicit_dependencies_with_origins(db)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    /// The same dependencies as `implicit_dependencies`, each with the
+    /// expression or pattern that makes it run.
+    pub fn implicit_dependencies_with_origins(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)> {
+        let typed_body = self.key(db).typed_body(db);
+        let Some(body) = typed_body.body() else {
+            return Vec::new();
+        };
+        let mut keys: Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)> = Vec::new();
+        let mut push = |key, origin| {
+            if !keys.iter().any(|(known, _)| *known == key) {
+                keys.push((key, origin));
+            }
+        };
+        for expr in body.exprs(db).keys() {
+            if let Some(const_ref) = typed_body.expr_const_ref(expr)
+                && let Some(resolved) = super::const_ref::resolve_semantic_const_ref(
+                    db,
+                    const_ref,
+                    typed_body.expr_ty(db, expr),
+                    SemOrigin::Expr(expr),
+                )
+            {
+                push(resolved.instance(db), SemOrigin::Expr(expr));
+            }
+        }
+        keys
+    }
+
     /// Borrow checking and runtime lowering consume concrete layouts, so a
     /// concrete instance demands the layout of every type its body consumes:
     /// each expression's and, given the semantic `body`, each local's
@@ -2394,6 +2458,15 @@ fn instance_limit_violation_cycle_initial<'db>(
     _: SemanticInstance<'db>,
 ) -> Option<SemanticDiagnosticId<'db>> {
     None
+}
+
+/// Whether `instance` is past the instance limits, so that it is rejected as
+/// itself where it is checked and its calls need not be followed.
+pub fn exceeds_instance_limits<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> bool {
+    instance_limit_violation(db, instance).is_some()
 }
 
 fn normalize_adt_field_types<'db>(

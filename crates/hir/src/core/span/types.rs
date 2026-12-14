@@ -1,11 +1,18 @@
-use parser::ast;
+use parser::ast::{self, prelude::*};
 
-use super::define_lazy_span_node;
+use super::{
+    define_lazy_span_node,
+    transition::{LazyArg, LazyTransitionFn, ResolvedOrigin},
+};
 use crate::span::params::LazyTraitRefSpan;
 use crate::span::{item::LazyBodySpan, path::LazyPathSpan};
 
 define_lazy_span_node!(LazyTySpan);
 impl<'db> LazyTySpan<'db> {
+    pub(crate) fn from_written_path(path: LazyPathSpan<'db>) -> Self {
+        Self(path.0)
+    }
+
     /// Convert this [`LazyTySpan`] into a [`LazyPathTypeSpan`].
     ///
     /// If the type that is pointed to by this is not a path type, the result
@@ -78,14 +85,26 @@ define_lazy_span_node!(
     }
 );
 
-define_lazy_span_node!
-(
-    LazyPathTypeSpan,
-    ast::PathType,
-    @node {
-        (path, path, LazyPathSpan),
+define_lazy_span_node!(LazyPathTypeSpan, ast::PathType, @node {});
+
+impl<'db> LazyPathTypeSpan<'db> {
+    pub fn path(mut self) -> LazyPathSpan<'db> {
+        fn path(origin: ResolvedOrigin, _: LazyArg) -> ResolvedOrigin {
+            origin.map(|node| {
+                // A provider is written as a bare path and lowered as a type.
+                let path = ast::PathType::cast(node.clone())
+                    .and_then(|ty| ty.path())
+                    .or_else(|| ast::Path::cast(node))?;
+                Some(path.syntax().clone().into())
+            })
+        }
+        self.0.push(LazyTransitionFn {
+            f: path,
+            arg: LazyArg::None,
+        });
+        LazyPathSpan(self.0)
     }
-);
+}
 
 define_lazy_span_node!(
     LazyTupleTypeSpan,

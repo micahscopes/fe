@@ -12,7 +12,9 @@ use crate::analysis::{
     semantic::{
         BinaryOp, EffectProviderSubst, ImplEnv, SConst, SExpr, SLocalId, SStmt, SStmtKind,
         STerminatorKind, SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticBody,
-        SemanticInstance, SemanticInstanceKey, SemanticLocalRole, UnaryOp, array_const, bool_const,
+        SemanticInstance, SemanticInstanceKey, SemanticLocalRole, UnaryOp,
+        access::{instance_impl_reliance, unsafe_entry_site},
+        array_const, bool_const,
         consts::{instantiate_const_template, retype_verified_sem_const},
         enum_const, execute_scalar_cast, execute_source_int_binary, execute_source_int_unary,
         int_const, int_ty_shape, normalize_int_to_shape, sem_const_from_ty, sem_const_ty,
@@ -21,7 +23,7 @@ use crate::analysis::{
     ty::{
         const_expr::{ConstExpr, ConstExprId, ConstInvocation},
         const_ty::{
-            ConstTyData, ConstTyId, const_ty_from_assoc_const_use,
+            ConstTyData, ConstTyId, assoc_const_use_declared_only, const_ty_from_assoc_const_use,
             const_ty_from_inherent_const_use, const_ty_from_sem_const,
         },
         corelib::ctfe_extern_intrinsic_kind,
@@ -35,6 +37,7 @@ use crate::hir_def::CompBinOp;
 use crate::hir_def::scope_graph::ScopeId;
 
 use super::{
+    evidence::{Evaluated, EvidenceBuilder, graph_unsafe_ingots, unsafe_regions},
     machine::{
         CtfeConfig, CtfeError, execute_resolved_const_computation_with_steps, primitive_error,
         sem_const_dependency,
@@ -236,8 +239,18 @@ pub fn describe_const_computation<'db>(
     db: &'db dyn HirAnalysisDb,
     computation: ConstComputationId<'db>,
     config: CtfeConfig,
-) -> EvalOutcome<'db, ConstDesc<'db>> {
+) -> Evaluated<'db, ConstDesc<'db>> {
     let mut cx = ForceContext::new(config);
+    let outcome = describe_const_computation_in_context(db, computation, config, &mut cx);
+    Evaluated::new(outcome, cx.evidence.finish(db))
+}
+
+fn describe_const_computation_in_context<'db>(
+    db: &'db dyn HirAnalysisDb,
+    computation: ConstComputationId<'db>,
+    config: CtfeConfig,
+    cx: &mut ForceContext<'db>,
+) -> EvalOutcome<'db, ConstDesc<'db>> {
     let extracted = extract_whole_const_term(db, computation, &config);
     if let Some(provenance) = extracted.as_ref()
         && let ConstTyData::Abstract(expr, _) = provenance.term.data(db)
@@ -258,7 +271,7 @@ pub fn describe_const_computation<'db>(
                 Ok(child) => child,
                 Err(stop) => return EvalOutcome::from(Err(stop)),
             };
-            match force_const_term_operand(db, arg, &mut cx, computation.origin(db), child) {
+            match force_const_term_operand(db, arg, cx, computation.origin(db), child) {
                 Ok(_) => {}
                 Err(EvalStop::Blocked(_)) => break,
                 Err(EvalStop::Failed(failure)) => return EvalOutcome::Failed(failure),
@@ -275,7 +288,7 @@ pub fn describe_const_computation<'db>(
             force_const_term_operand(
                 db,
                 TyId::const_ty(db, provenance.term),
-                &mut cx,
+                cx,
                 computation.origin(db),
                 Some(&provenance),
             ),
@@ -288,7 +301,9 @@ pub fn describe_const_computation<'db>(
             provenance,
         ));
     }
-    match force_const_computation(db, computation, config) {
+    let forced = force_const_computation(db, computation, config);
+    cx.evidence.union(db, forced.evidence);
+    match forced.outcome {
         EvalOutcome::Ready(value) => {
             EvalOutcome::Ready(ConstDesc::value(db, value, computation.parameter_owner(db)))
         }
@@ -364,6 +379,7 @@ fn extract_pure_body_term<'db>(
     if stack.len() >= extraction.depth_limit
         || stack.contains(&key.owner(db))
         || matches!(key.owner(db), BodyOwner::Func(func, _) if !func.is_const(db))
+        || records_unsafe_use(db, key)
     {
         return None;
     }
@@ -451,6 +467,24 @@ fn extract_pure_body_term<'db>(
     }
     let term = state.terms.get(result.index()).cloned().flatten()?;
     (term.term.ty(db) == key.typed_body(db).result_ty()).then_some(term)
+}
+
+/// Whether running `key`'s body records a use of unsafe code (see
+/// `CtfeMachine::record_entered`). A term would erase it, so the machine runs
+/// the body when the term is forced: a refused call becomes an `Invocation`
+/// term, and a refused constant makes extraction give up.
+fn records_unsafe_use<'db>(db: &'db dyn HirAnalysisDb, key: SemanticInstanceKey<'db>) -> bool {
+    let watched = graph_unsafe_ingots(db, db.dependency_graph());
+    if watched.is_empty() {
+        return false;
+    }
+    let owner = key.owner(db);
+    (watched.contains(&owner.scope().ingot(db))
+        && (unsafe_entry_site(db, owner).is_some()
+            || owner
+                .body(db)
+                .is_some_and(|body| unsafe_regions(db, body).is_some())))
+        || !instance_impl_reliance(db, SemanticInstance::new(db, key)).is_empty()
 }
 
 /// The terms a path through a body has defined so far.
@@ -953,22 +987,25 @@ impl<'db> BodyTermWalk<'_, 'db> {
 
 /// A forcing attempt shares one budget across term operands and body calls.
 /// Const-item queries inside the machine retain the established query policy.
-struct ForceContext {
+struct ForceContext<'db> {
     config: CtfeConfig,
     steps: usize,
     depth: usize,
+    /// The unsafe code that the evaluations forced through this context used.
+    evidence: EvidenceBuilder<'db>,
 }
 
-impl ForceContext {
+impl<'db> ForceContext<'db> {
     fn new(config: CtfeConfig) -> Self {
         Self {
             config,
             steps: 0,
             depth: 0,
+            evidence: EvidenceBuilder::default(),
         }
     }
 
-    fn charge<'db>(&mut self, count: usize, origin: SemOrigin<'db>) -> EvalResult<'db, ()> {
+    fn charge(&mut self, count: usize, origin: SemOrigin<'db>) -> EvalResult<'db, ()> {
         if count > self.config.step_limit.saturating_sub(self.steps) {
             return Err(CtfeError::StepLimitExceeded { origin }.into());
         }
@@ -976,7 +1013,7 @@ impl ForceContext {
         Ok(())
     }
 
-    fn force_computation<'db>(
+    fn force_computation(
         &mut self,
         db: &'db dyn HirAnalysisDb,
         computation: ConstComputationId<'db>,
@@ -985,12 +1022,13 @@ impl ForceContext {
             step_limit: self.config.step_limit.saturating_sub(self.steps),
             recursion_limit: self.config.recursion_limit.saturating_sub(self.depth),
         };
-        let (outcome, steps) = force_const_computation_with_cost(db, computation, config);
+        let (forced, steps) = force_const_computation_with_cost(db, computation, config);
         self.steps = self.steps.saturating_add(steps);
-        outcome
+        self.evidence.union(db, forced.evidence);
+        forced.outcome
     }
 
-    fn execute_body<'db>(
+    fn execute_body(
         &mut self,
         db: &'db dyn HirAnalysisDb,
         key: SemanticInstanceKey<'db>,
@@ -1001,21 +1039,23 @@ impl ForceContext {
             recursion_limit: self.config.recursion_limit.saturating_sub(self.depth),
             ..self.config
         };
-        execute_resolved_const_computation_with_steps(
+        let executed = execute_resolved_const_computation_with_steps(
             db,
             key,
             args,
             config,
             origin,
             &mut self.steps,
-        )
+        );
+        self.evidence.union(db, executed.evidence);
+        executed.outcome
     }
 }
 
 fn force_const_term_operand<'db>(
     db: &'db dyn HirAnalysisDb,
     operand: TyId<'db>,
-    cx: &mut ForceContext,
+    cx: &mut ForceContext<'db>,
     origin: SemOrigin<'db>,
     provenance: Option<&TermProvenance<'db>>,
 ) -> EvalResult<'db, SemConstId<'db>> {
@@ -1049,7 +1089,7 @@ fn force_const_term_operand<'db>(
 fn force_const_term_operand_impl<'db>(
     db: &'db dyn HirAnalysisDb,
     operand: TyId<'db>,
-    cx: &mut ForceContext,
+    cx: &mut ForceContext<'db>,
     origin: SemOrigin<'db>,
     provenance: Option<&TermProvenance<'db>>,
 ) -> EvalResult<'db, SemConstId<'db>> {
@@ -1184,7 +1224,7 @@ fn force_const_term_operand_impl<'db>(
 fn force_immutable_description<'db>(
     db: &'db dyn HirAnalysisDb,
     value: SemConstId<'db>,
-    cx: &mut ForceContext,
+    cx: &mut ForceContext<'db>,
     origin: SemOrigin<'db>,
 ) -> EvalResult<'db, SemConstId<'db>> {
     let fields = match value.value(db) {
@@ -1193,7 +1233,12 @@ fn force_immutable_description<'db>(
         }
         SemConstValue::Tuple { elems, .. } | SemConstValue::Array { elems, .. } => elems,
         SemConstValue::Struct { fields, .. } | SemConstValue::Enum { fields, .. } => fields,
-        SemConstValue::Unit | SemConstValue::Scalar { .. } => return Ok(value),
+        SemConstValue::Unit
+        | SemConstValue::Scalar { .. }
+        | SemConstValue::Meta { .. }
+        | SemConstValue::ItemCode { .. } => {
+            return Ok(value);
+        }
     };
     let fields = fields
         .iter()
@@ -1254,14 +1299,16 @@ pub fn force_const_description<'db>(
     description: &ConstDesc<'db>,
     config: CtfeConfig,
     origin: SemOrigin<'db>,
-) -> EvalOutcome<'db, VerifiedConstValueId<'db>> {
-    force_const_description_in_context(db, description, &mut ForceContext::new(config), origin)
+) -> Evaluated<'db, VerifiedConstValueId<'db>> {
+    let mut cx = ForceContext::new(config);
+    let outcome = force_const_description_in_context(db, description, &mut cx, origin);
+    Evaluated::new(outcome, cx.evidence.finish(db))
 }
 
 fn force_const_description_in_context<'db>(
     db: &'db dyn HirAnalysisDb,
     description: &ConstDesc<'db>,
-    cx: &mut ForceContext,
+    cx: &mut ForceContext<'db>,
     origin: SemOrigin<'db>,
 ) -> EvalOutcome<'db, VerifiedConstValueId<'db>> {
     let value = match description.repr() {
@@ -1310,7 +1357,7 @@ pub(crate) fn force_const_term_value<'db>(
     term: ConstTyId<'db>,
     config: CtfeConfig,
     origin: SemOrigin<'db>,
-) -> EvalOutcome<'db, VerifiedConstValueId<'db>> {
+) -> Evaluated<'db, VerifiedConstValueId<'db>> {
     force_const_term_value_with_steps(db, term, config, origin, &mut 0)
 }
 
@@ -1320,12 +1367,12 @@ pub(super) fn force_const_term_value_with_steps<'db>(
     config: CtfeConfig,
     origin: SemOrigin<'db>,
     steps: &mut usize,
-) -> EvalOutcome<'db, VerifiedConstValueId<'db>> {
+) -> Evaluated<'db, VerifiedConstValueId<'db>> {
     let mut cx = ForceContext::new(config);
     cx.steps = *steps;
     let result = force_const_term_operand(db, TyId::const_ty(db, term), &mut cx, origin, None);
     *steps = cx.steps;
-    match result {
+    let outcome = match result {
         Ok(value) => match VerifiedConstValueId::from_complete_execution(db, value) {
             Ok(value) => EvalOutcome::Ready(value),
             Err(message) => EvalOutcome::Failed(EvalFailure::Invariant {
@@ -1334,7 +1381,8 @@ pub(super) fn force_const_term_value_with_steps<'db>(
             }),
         },
         Err(stop) => EvalOutcome::from(Err(stop)),
-    }
+    };
+    Evaluated::new(outcome, cx.evidence.finish(db))
 }
 
 fn term_integer<'db>(
@@ -1384,7 +1432,7 @@ fn force_const_term<'db>(
     db: &'db dyn HirAnalysisDb,
     term: ConstExprId<'db>,
     result_ty: TyId<'db>,
-    cx: &mut ForceContext,
+    cx: &mut ForceContext<'db>,
     origin: SemOrigin<'db>,
     provenance: Option<&TermProvenance<'db>>,
 ) -> EvalResult<'db, SemConstId<'db>> {
@@ -1628,7 +1676,7 @@ pub fn force_const_computation<'db>(
     db: &'db dyn HirAnalysisDb,
     computation: ConstComputationId<'db>,
     config: CtfeConfig,
-) -> EvalOutcome<'db, VerifiedConstValueId<'db>> {
+) -> Evaluated<'db, VerifiedConstValueId<'db>> {
     force_const_computation_with_cost(db, computation, config).0
 }
 
@@ -1637,16 +1685,16 @@ fn force_const_computation_with_cost<'db>(
     db: &'db dyn HirAnalysisDb,
     computation: ConstComputationId<'db>,
     config: CtfeConfig,
-) -> (EvalOutcome<'db, VerifiedConstValueId<'db>>, usize) {
+) -> (Evaluated<'db, VerifiedConstValueId<'db>>, usize) {
     let mut cx = ForceContext::new(config);
     let outcome = force_const_computation_in_context(db, computation, &mut cx);
-    (outcome, cx.steps)
+    (Evaluated::new(outcome, cx.evidence.finish(db)), cx.steps)
 }
 
 fn force_const_computation_in_context<'db>(
     db: &'db dyn HirAnalysisDb,
     computation: ConstComputationId<'db>,
-    cx: &mut ForceContext,
+    cx: &mut ForceContext<'db>,
 ) -> EvalOutcome<'db, VerifiedConstValueId<'db>> {
     let origin = computation.origin(db);
     if computation.result_ty(db).has_invalid(db) {
@@ -1665,6 +1713,24 @@ fn force_const_computation_in_context<'db>(
         ConstEntry::Resolved(key) => cx.execute_body(db, key, args, origin),
         ConstEntry::Associated(use_) => {
             let Some(const_ty) = const_ty_from_assoc_const_use(db, use_) else {
+                if let Some(request) = assoc_const_use_declared_only(db, use_) {
+                    return EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::DeclaredOnly {
+                        origin,
+                        request,
+                    }));
+                }
+                if let crate::analysis::ty::trait_resolution::GoalSatisfiability::PendingProvider(
+                    request,
+                ) = crate::analysis::ty::trait_resolution::is_goal_satisfiable(
+                    db,
+                    use_.solve_cx(db),
+                    use_.inst(),
+                ) {
+                    return EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::PendingProvider {
+                        origin,
+                        request,
+                    }));
+                }
                 let dependent = use_
                     .inst()
                     .args(db)
@@ -1760,11 +1826,13 @@ fn force_const_computation_cycle_initial<'db>(
     _: salsa::Id,
     computation: ConstComputationId<'db>,
     _config: CtfeConfig,
-) -> (EvalOutcome<'db, VerifiedConstValueId<'db>>, usize) {
+) -> (Evaluated<'db, VerifiedConstValueId<'db>>, usize) {
     (
-        EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::RecursiveConst {
-            origin: computation.origin(db),
-        })),
+        Evaluated::without_evidence(EvalOutcome::Failed(EvalFailure::Ctfe(
+            CtfeError::RecursiveConst {
+                origin: computation.origin(db),
+            },
+        ))),
         0,
     )
 }
@@ -1774,7 +1842,7 @@ fn force_selected_const_ty<'db>(
     const_ty: ConstTyId<'db>,
     expected: TyId<'db>,
     impl_env: ImplEnv<'db>,
-    cx: &mut ForceContext,
+    cx: &mut ForceContext<'db>,
     origin: SemOrigin<'db>,
 ) -> EvalOutcome<'db, SemConstId<'db>> {
     if const_ty.ty(db).has_invalid(db) {

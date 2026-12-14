@@ -347,8 +347,14 @@ impl<'db> GenericArgError<'db> {
     /// The cause an application of the declaration carries. A failed default
     /// is diagnosed once, at its declaration, so an application that requests
     /// it holds an invalid type with no diagnostic of its own.
-    pub(crate) fn into_application_cause(self) -> InvalidCause<'db> {
-        if self.diagnostic_owner.is_some() {
+    pub(crate) fn into_application_cause(
+        self,
+        lowering_cx: Option<&LoweringContext<'db>>,
+    ) -> InvalidCause<'db> {
+        if let Some(owner) = self.diagnostic_owner {
+            if let Some(lowering_cx) = lowering_cx {
+                lowering_cx.record_default_diagnostic_owner(owner);
+            }
             InvalidCause::Other
         } else {
             self.cause
@@ -471,6 +477,14 @@ impl<'db> GenericParamTypeSet<'db> {
                 None => default_arg(db, owner, index, &subst, application)?,
             };
             let Some(arg) = arg else { break };
+            // Record a default at the use that instantiates it. An overridden
+            // default is never instantiated.
+            if from_default
+                && let Some(lowering_cx) = application.lowering_cx()
+                && let TyData::ConstTy(const_ty) = arg.data(db)
+            {
+                lowering_cx.record_const(*const_ty);
+            }
             // Explicit eager const arguments must have the same identity
             // here as after TyId::app; later defaults capture this prefix.
             // Deferred metadata and omitted defaults stay unevaluated.

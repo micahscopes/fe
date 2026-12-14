@@ -1,0 +1,110 @@
+---
+source: crates/parser/tests/error_recovery.rs
+expression: node
+input_file: test_files/error_recovery/items/impl_with_provider.fe
+---
+Root@0..142
+  ItemList@0..141
+    Item@0..26
+      ImplTrait@0..26
+        ImplKw@0..4 "impl"
+        WhiteSpace@4..5 " "
+        TraitRef@5..10
+          Path@5..10
+            PathSegment@5..10
+              Ident@5..10 "Score"
+        WhiteSpace@10..11 " "
+        ForKw@11..14 "for"
+        WhiteSpace@14..15 " "
+        PathType@15..21
+          Path@15..21
+            PathSegment@15..21
+              Ident@15..21 "Packet"
+        WhiteSpace@21..22 " "
+        Ident@22..26 "with"
+    Newline@26..28 "\n\n"
+    Item@28..66
+      ImplTrait@28..66
+        ImplKw@28..32 "impl"
+        WhiteSpace@32..33 " "
+        TraitRef@33..38
+          Path@33..38
+            PathSegment@33..38
+              Ident@33..38 "Score"
+        WhiteSpace@38..39 " "
+        ForKw@39..42 "for"
+        WhiteSpace@42..43 " "
+        PathType@43..49
+          Path@43..49
+            PathSegment@43..49
+              Ident@43..49 "Packet"
+        WhiteSpace@49..50 " "
+        Ident@50..54 "with"
+        WhiteSpace@54..55 " "
+        LParen@55..56 "("
+        Path@56..66
+          PathSegment@56..66
+            Ident@56..66 "InspectAbi"
+    Newline@66..68 "\n\n"
+    Item@68..115
+      ImplTrait@68..115
+        ImplKw@68..72 "impl"
+        WhiteSpace@72..73 " "
+        TraitRef@73..78
+          Path@73..78
+            PathSegment@73..78
+              Ident@73..78 "Score"
+        WhiteSpace@78..79 " "
+        ForKw@79..82 "for"
+        WhiteSpace@82..83 " "
+        PathType@83..97
+          Path@83..89
+            PathSegment@83..89
+              Ident@83..89 "Packet"
+          GenericArgList@89..97
+            Lt@89..90 "<"
+            TypeGenericArg@90..91
+              PathType@90..91
+                Path@90..91
+                  PathSegment@90..91
+                    Ident@90..91 "T"
+            Comma@91..92 ","
+            WhiteSpace@92..93 " "
+            TypeGenericArg@93..94
+              PathType@93..94
+                Path@93..94
+                  PathSegment@93..94
+                    Ident@93..94 "u"
+            Error@94..96
+              RParen@94..95 ")"
+              RParen@95..96 ")"
+            Gt@96..97 ">"
+        WhiteSpace@97..98 " "
+        Ident@98..102 "with"
+        WhiteSpace@102..103 " "
+        LParen@103..104 "("
+        Path@104..114
+          PathSegment@104..114
+            Ident@104..114 "InspectAbi"
+        RParen@114..115 ")"
+    Newline@115..117 "\n\n"
+    Item@117..141
+      ImplTrait@117..141
+        ImplKw@117..121 "impl"
+        WhiteSpace@121..122 " "
+        TraitRef@122..127
+          Path@122..127
+            PathSegment@122..127
+              Ident@122..127 "Score"
+        WhiteSpace@127..128 " "
+        ForKw@128..131 "for"
+        WhiteSpace@131..132 " "
+        PathType@132..138
+          Path@132..138
+            PathSegment@132..138
+              Ident@132..138 "Packet"
+        WhiteSpace@138..139 " "
+        TraitItemList@139..141
+          LBrace@139..140 "{"
+          RBrace@140..141 "}"
+  Newline@141..142 "\n"
