@@ -1108,3 +1108,26 @@ fn recovered() -> u256 { 7 }
     assert_eq!(sexp.matches("quote_expression").count(), 2, "{sexp}");
     assert_eq!(sexp.matches("quote_splice").count(), 1, "{sexp}");
 }
+
+#[test]
+fn quotation_and_recursive_type_function_parse_alike_in_both_frontends() {
+    let mut parser = new_parser();
+    for source in [
+        "fn quote(recursive: u8) -> u8 {\n    recursive\n}",
+        "pub recursive type fn Fixed<const N: usize>() -> (*) { match N { 0 => u256, _ => Fixed<{N - 1}> } }",
+        "const fn splice_named_recursive() {\n    let recursive: u256 = 1\n    let _q = quote { ${recursive} + 1 }\n}",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let errors = parse_errors(&mut parser, source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+    }
+    // A type function is not a quotable item.
+    let source = "const fn quoted_type_fn() {\n    let _q = quote { recursive type fn Bad<const N: usize>() -> (*) { match N { _ => u8 } } }\n}";
+    let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+    assert!(!errors.is_empty(), "native parser accepted {source}");
+    assert!(
+        !parse_errors(&mut parser, source).is_empty(),
+        "tree-sitter accepted {source}"
+    );
+}

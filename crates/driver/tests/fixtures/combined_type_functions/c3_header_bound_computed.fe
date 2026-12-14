@@ -1,0 +1,33 @@
+// Combination: a computed type in a derive header's where clause.
+// Control (derive binary, ordinary type in the bound, otherwise identical):
+// accepted, exit 0. Const conditions cannot be restated on a generic trait
+// impl (error[8-0092] on the derive binary), so the type fn here has none.
+// Expected after the merge: accepted, as for an ordinary impl;
+// `<Wrap<3> as Tag>::tag()` == 0 (Wrap has no fields). The bound is an
+// assumption of the header (opaque `Nest<N>`), proved at `Wrap<3>` by
+// unfolding `Nest<3>` to `Pair<Pair<Pair<u8>>>`.
+use core::derive::Derive
+use core::meta::{Code, Item, Type, field_count}
+
+pub struct Pair<A> { pub a: A, pub b: A }
+recursive type fn Nest<const N: usize>() -> (*) {
+    match N {
+        0 => u8
+        _ => Pair<Nest<{N - 1}>>
+    }
+}
+pub trait Marker {}
+impl Marker for u8 {}
+impl<A: Marker> Marker for Pair<A> {}
+pub trait Tag { const fn tag() -> usize }
+pub struct TagDerive {}
+impl Derive<trait Tag> for TagDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let n = field_count(ty)
+        quote { const fn tag() -> usize { ${n} } }
+    }
+}
+pub struct Wrap<const N: usize> {}
+impl<const N: usize> Tag for Wrap<N> with (TagDerive) where Nest<N>: Marker
+
+pub const fn three() -> usize { <Wrap<3> as Tag>::tag() }

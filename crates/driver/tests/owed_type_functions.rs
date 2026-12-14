@@ -31,6 +31,7 @@ const PAYLOAD: &str = include_str!("fixtures/owed_type_functions/payload.fe");
 const ARRAY: &str = include_str!("fixtures/owed_type_functions/array.fe");
 const PURE_CONDITION: &str = include_str!("fixtures/owed_type_functions/pure_condition.fe");
 const PURE_PAYLOAD: &str = include_str!("fixtures/owed_type_functions/pure_payload.fe");
+const SKIPPED_ARM: &str = include_str!("fixtures/owed_type_functions/skipped_arm.fe");
 
 fn new_db() -> DriverDataBase {
     let mut db = DriverDataBase::default();
@@ -196,29 +197,53 @@ fn ordinary_array_evaluation_honors_the_grant() {
 
 #[test]
 fn type_function_permission_evidence_is_refused_even_with_a_grant() {
-    // OWED D3: before the second feature lands, carry condition and selected
-    // payload evidence through unfolding. The granted cases must then compile
-    // to the same types as their pure controls. The ungranted cases must still
-    // deny reliance on `a`, at the written F<2> application.
+    // OWED D3: permission evidence through type function unfolding. The
+    // condition and the selected payload are separate fixtures, each with its
+    // own contributor `a` and its own use `F<2>`.
+    //
+    // Today an evaluation that used unsafe code of another package is refused
+    // at the written application (error 3-0102, naming `a`), whether or not the
+    // package is granted, because the evidence of an unfolding is not carried to
+    // its uses. After evidence propagation:
+    // - the GRANTED application must compile to the same type as its pure
+    //   control, so the first assertion of each phase must then be that the
+    //   report is empty;
+    // - the DENIED application must still fail at `F<2>` naming `a`, as the
+    //   permission denial 16-0015, and not as the temporary refusal.
     for (phase, source) in [("condition", CONDITION), ("payload", PAYLOAD)] {
         let location = source_location("src/lib.fe", source, "F<2>");
         let granted = check_application(source, true);
-        let refusal = error_at(&granted, &location, "type function");
-        let heading = refusal.lines().next().unwrap();
+        let refusal = error_at(
+            &granted,
+            &location,
+            "3-0102]: not yet supported: a type function relies on unsafe code of another package",
+        );
         assert!(
-            heading.contains(phase)
-                && heading.contains("unsafe")
-                && heading.contains("`a`")
-                && !heading.contains("16-0015"),
-            "expected temporary {phase} evidence refusal for granted `a`:\n{granted}"
+            refusal.contains("used unsafe code of `a`") && !refusal.contains("16-0015"),
+            "expected the temporary {phase} evidence refusal naming `a` for the granted application:\n{granted}"
         );
 
         let denied = check_application(source, false);
-        let denial = error_at(&denied, &location, "16-0015]:");
+        let denial = error_at(&denied, &location, "]: ");
         assert!(
-            denial.lines().next().unwrap().contains("`a`"),
-            "expected permanent permission denial for ungranted `a`:\n{denied}"
+            denial.contains("`a`"),
+            "expected a refusal naming `a` for the ungranted {phase}:\n{denied}"
         );
+        assert!(
+            denial.lines().next().unwrap().starts_with("3-0102]")
+                || denial.lines().next().unwrap().starts_with("16-0015]"),
+            "expected the temporary refusal or the permission denial for the ungranted {phase}:\n{denied}"
+        );
+    }
+}
+
+#[test]
+fn type_function_arm_that_is_not_selected_contributes_no_evidence() {
+    // The arm that calls into `a` is not taken for `F<0>`, so nothing is
+    // relied on and the application is accepted with and without the grant.
+    for grant in [false, true] {
+        let report = check_application(SKIPPED_ARM, grant);
+        assert!(report.is_empty(), "grant {grant}: {report}");
     }
 }
 

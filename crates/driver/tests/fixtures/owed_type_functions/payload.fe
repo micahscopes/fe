@@ -9,4 +9,4 @@ recursive type fn F<const N: usize>() -> (*) {
     }
 }
 
-pub fn witness(_ value: F<2>) -> Slots<1> { value }
+pub fn witness(_ value: own F<2>) -> Slots<1> { value }
