@@ -238,10 +238,20 @@ fn generation_diagnostics(db: &DriverDataBase, error: &GenerationError) -> Vec<C
         .collect()
 }
 
-fn check_file(db: &mut DriverDataBase, file: File) -> String {
+fn check_file(db: &mut DriverDataBase, file: File) -> Vec<CompleteDiagnostic> {
     match prepare_file(db, file) {
-        Ok(_) => diagnostics(db, file),
-        Err(error) => db.format_complete_diagnostics(&generation_diagnostics(db, &error)),
+        Ok(_) => {
+            let mut diagnostics = hir_diagnostics(db, file);
+            if !diagnostics
+                .iter()
+                .any(|diag| diag.severity == Severity::Error)
+            {
+                let ingot = db.top_mod(file).ingot(db);
+                diagnostics.extend(db.mir_diagnostics_for_ingot(ingot));
+            }
+            diagnostics
+        }
+        Err(error) => generation_diagnostics(db, &error),
     }
 }
 
@@ -327,6 +337,14 @@ fn snapshot(
     }
 }
 
+fn range_after_prefix(source: &str, prefix: &str, name: &str) -> parser::TextRange {
+    let start = source.find(&format!("{prefix}{name}")).unwrap() + prefix.len();
+    parser::TextRange::new(
+        u32::try_from(start).unwrap().into(),
+        u32::try_from(start + name.len()).unwrap().into(),
+    )
+}
+
 #[test]
 fn generated_module_edits_match_a_fresh_database() {
     let packet = provider(
@@ -385,11 +403,23 @@ fn generated_module_edits_match_a_fresh_database() {
     ] {
         let file = load(&mut warm, "packet", &source);
         let actual_diagnostics = check_file(&mut warm, file);
-        let actual = snapshot(&warm, file, &source, reference, actual_diagnostics);
+        let actual = snapshot(
+            &warm,
+            file,
+            &source,
+            reference,
+            warm.format_complete_diagnostics(&actual_diagnostics),
+        );
         let mut fresh = new_db();
         let fresh_file = load(&mut fresh, "packet", &source);
         let expected_diagnostics = check_file(&mut fresh, fresh_file);
-        let cold = snapshot(&fresh, fresh_file, &source, reference, expected_diagnostics);
+        let cold = snapshot(
+            &fresh,
+            fresh_file,
+            &source,
+            reference,
+            fresh.format_complete_diagnostics(&expected_diagnostics),
+        );
         assert_eq!(actual, cold, "{source}");
         assert_eq!(
             unaffected,
@@ -414,9 +444,14 @@ fn generated_module_edits_match_a_fresh_database() {
             assert!(actual.diagnostics.is_empty(), "{}", actual.diagnostics);
             assert_eq!(answer(&warm, file), value, "{source}");
             assert_eq!(actual.definitions.len(), 1, "{actual:?}");
-            let definition = &actual.definitions[0];
-            assert_eq!(definition.name, method.unwrap());
-            let definition = definition.definition.as_ref().unwrap();
+            let target = &actual.definitions[0];
+            let published = actual
+                .symbols
+                .iter()
+                .find(|symbol| symbol.name == method.unwrap())
+                .unwrap();
+            assert_eq!(target, published, "{source}");
+            let definition = target.definition.as_ref().unwrap();
             assert_eq!(file.url(&warm), Some(definition.file.clone()));
             assert!(
                 syntax(&source, definition.range()).contains("fn ${method}")
@@ -440,15 +475,30 @@ fn generated_module_edits_match_a_fresh_database() {
             );
             assert!(actual.definitions.is_empty(), "{actual:?}");
         } else if source.contains(REQUEST) {
-            assert_eq!(
-                actual
-                    .diagnostics
-                    .matches("conflicts with other definitions")
-                    .count(),
-                1,
-                "{}",
-                actual.diagnostics
-            );
+            let conflicts: Vec<_> = actual_diagnostics
+                .iter()
+                .filter(|diag| {
+                    diag.error_code == GlobalErrorCode::new(DiagnosticPass::TypeDefinition, 100)
+                })
+                .collect();
+            assert_eq!(conflicts.len(), 1, "{}", actual.diagnostics);
+            let conflict = conflicts[0];
+            assert_eq!(conflict.severity, Severity::Error);
+            let expected = [
+                (true, range_after_prefix(&source, "pub struct ", "${p}")),
+                (false, range_after_prefix(&source, "pub struct ", "Packet")),
+                (false, range_after_prefix(&source, "", REQUEST)),
+            ];
+            let labels: Vec<_> = conflict
+                .sub_diagnostics
+                .iter()
+                .map(|label| {
+                    let span = label.span.as_ref().expect("located conflict label");
+                    assert_eq!(span.file, file, "{}", actual.diagnostics);
+                    (label.is_primary(), span.range)
+                })
+                .collect();
+            assert_eq!(labels, expected, "{}", actual.diagnostics);
         }
     }
 }
