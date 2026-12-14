@@ -3129,3 +3129,235 @@ async fn generated_module_type_fragment_error_points_to_its_writer() {
     );
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn generated_packet_edit() {
+    const PROVIDER: &str = r#"use core::meta::{Code, Generate, Item, ident_of}
+
+pub struct Provider {}
+impl Generate for Provider {
+    const fn generate() -> Code<Item> {
+        let p = ident_of([80, 97, 99, 107, 101, 116])
+        let method = ident_of([114, 101, 97, 100])
+        quote {
+            pub struct ${p} { pub value: u256 }
+            impl ${p} { pub const fn ${method}(self) -> u256 { self.value } }
+        }
+    }
+}
+"#;
+    const HEADER: &str = "pub mod numbers with (Provider)";
+    const CALLER: &str =
+        "const fn answer() -> u256 { let p = numbers::Packet { value: 19 }\n p.read() }\n";
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let uri = Url::from_file_path(root.join("packet.fe")).unwrap();
+    let mut client = MockLspClient::start().await;
+    client
+        .initialize_at(Url::from_directory_path(&root).unwrap())
+        .await;
+
+    let added = PROVIDER.replace("{ self.value }", "{ self.value + 1 }");
+    let renamed = added.replace("[114, 101, 97, 100]", "[112, 101, 101, 107]");
+    let updated = CALLER.replace("p.read()", "p.peek()");
+    let moved = format!("{renamed}\n\n{HEADER}\n{updated}");
+    let duplicated = renamed.replace(
+        "pub struct ${p} { pub value: u256 }",
+        "pub struct ${p} { pub value: u256 }\n            pub struct Packet { pub value: u256 }",
+    );
+    // Remove the caller in the duplicate and removal revisions so only the
+    // generated declaration conflict can remain in the diagnostic publication.
+    let revisions = [
+        (
+            format!("{PROVIDER}{HEADER}\n{CALLER}"),
+            Some(("read", "read")),
+            None,
+        ),
+        (
+            format!("{added}{HEADER}\n{CALLER}"),
+            Some(("read", "read")),
+            None,
+        ),
+        (
+            format!("{renamed}{HEADER}\n{CALLER}"),
+            Some(("peek", "read")),
+            Some("2-0010"),
+        ),
+        (
+            format!("{renamed}{HEADER}\n{updated}"),
+            Some(("peek", "peek")),
+            None,
+        ),
+        (moved.clone(), Some(("peek", "peek")), None),
+        (format!("{duplicated}\n\n{HEADER}\n"), None, Some("3-0100")),
+        (format!("{duplicated}\n\n"), None, None),
+        (moved, Some(("peek", "peek")), None),
+    ];
+
+    for (index, (source, expected_method, expected_code)) in revisions.into_iter().enumerate() {
+        let version = i32::try_from(index + 1).unwrap();
+        let span = |prefix: &str, token: &str| {
+            let pattern = format!("{prefix}{token}");
+            let (line, text) = source
+                .lines()
+                .enumerate()
+                .find(|(_, text)| text.contains(&pattern))
+                .unwrap_or_else(|| panic!("version {version}: missing {pattern:?}"));
+            let start = (text.find(&pattern).unwrap() + prefix.len()) as u32;
+            Range::new(
+                Position::new(line as u32, start),
+                Position::new(line as u32, start + token.len() as u32),
+            )
+        };
+        client.clear_diagnostics();
+        if index == 0 {
+            client.did_open(&uri, &source);
+        } else {
+            client.did_change(&uri, version, &source);
+        }
+        client.wait_for_text(&uri, &source).await;
+        let current = |publication: &PublishedDiagnostics| {
+            publication.uri == uri
+                && match expected_code {
+                    Some(code) => publication.diagnostics.iter().any(|diagnostic| {
+                        matches!(&diagnostic.code, Some(NumberOrString::String(actual)) if actual == code)
+                    }),
+                    None => matches!(
+                        publication.diagnostics.as_slice(),
+                        [hint] if hint.severity == Some(DiagnosticSeverity::HINT)
+                            && hint.message.starts_with(STANDALONE_MESSAGE)
+                    ),
+                }
+        };
+        assert!(
+            client.wait_for_diagnostics(current).await,
+            "version {version}: {:?}",
+            client.diagnostics_for_uri(&uri)
+        );
+        let publications = client.diagnostics();
+        let publication = publications
+            .iter()
+            .find(|publication| current(publication))
+            .unwrap();
+        let errors: Vec<_> = publication
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
+            .collect();
+        assert_eq!(
+            errors.len(),
+            usize::from(expected_code.is_some()),
+            "version {version}: {publication:?}"
+        );
+
+        if expected_code == Some("2-0010") {
+            let error = errors[0];
+            assert!(
+                error.message.starts_with("no method named `read`"),
+                "{error:?}"
+            );
+            assert_eq!(error.range, span("p.", "read"));
+        }
+        if expected_code == Some("3-0100") {
+            let error = errors[0];
+            assert_eq!(
+                error.message,
+                "conflicting definitions of `Packet`\n`Packet` is defined here"
+            );
+            assert_eq!(error.range, span("pub struct ", "${p}"));
+            for (message, expected) in [
+                ("`Packet` is redefined here", span("pub struct ", "Packet")),
+                ("module requested here", span("", HEADER)),
+            ] {
+                let matching: Vec<_> = publication
+                    .diagnostics
+                    .iter()
+                    .filter(|label| label.message == message)
+                    .collect();
+                let [label] = matching.as_slice() else {
+                    panic!("version {version}: expected {message}: {publication:?}");
+                };
+                assert_eq!(label.range, expected);
+                let Some([related]) = label.related_information.as_deref() else {
+                    panic!("version {version}: missing conflict link: {label:?}");
+                };
+                assert_eq!(related.location.uri, uri);
+                assert_eq!(related.location.range, error.range);
+            }
+            assert_eq!(publication.diagnostics.len(), 4, "{publication:?}");
+        }
+
+        if expected_code == Some("3-0100") {
+            continue;
+        }
+        let Some(DocumentSymbolResponse::Nested(symbols)) =
+            client.document_symbols(&uri).await.unwrap()
+        else {
+            panic!("version {version}: expected document symbols");
+        };
+        for name in ["read", "peek", "Packet", "numbers"] {
+            let expected = expected_method
+                .is_some_and(|(method, _)| name == method || matches!(name, "Packet" | "numbers"));
+            let matching: Vec<_> = symbols
+                .iter()
+                .filter(|symbol| symbol.name == name)
+                .collect();
+            assert_eq!(
+                matching.len(),
+                usize::from(expected),
+                "version {version}: {symbols:?}"
+            );
+            if expected && name == "numbers" {
+                assert_eq!(matching[0].selection_range, span("pub mod ", "numbers"));
+            }
+        }
+
+        let Some((method, call)) = expected_method else {
+            continue;
+        };
+        let call = span("p.", call);
+        let definition = client
+            .goto_definition(&uri, call.start.line, call.start.character + 1)
+            .await
+            .unwrap();
+        if expected_code.is_some() {
+            assert!(
+                definition.is_none(),
+                "version {version}: stale definition {definition:?}"
+            );
+        } else {
+            let expected = span("pub const fn ", "${method}");
+            match definition {
+                Some(GotoDefinitionResponse::Scalar(location)) => {
+                    assert_eq!(location.uri, uri);
+                    assert_eq!(location.range, expected);
+                }
+                Some(GotoDefinitionResponse::Link(links)) if links.len() == 1 => {
+                    assert_eq!(links[0].target_uri, uri);
+                    assert_eq!(links[0].target_selection_range, expected);
+                }
+                response => {
+                    panic!("version {version}: expected one method definition: {response:?}")
+                }
+            }
+        }
+        let items = match client
+            .completion(&uri, call.start.line, call.start.character)
+            .await
+            .unwrap()
+        {
+            Some(CompletionResponse::Array(items)) => items,
+            Some(CompletionResponse::List(list)) => list.items,
+            None => Vec::new(),
+        };
+        for name in ["read", "peek"] {
+            assert_eq!(
+                items.iter().filter(|item| item.label == name).count(),
+                usize::from(name == method),
+                "version {version}: completions for {name}: {items:?}"
+            );
+        }
+    }
+    client.shutdown().await;
+}
