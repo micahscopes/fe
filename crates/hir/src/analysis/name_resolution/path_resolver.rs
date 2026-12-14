@@ -1545,7 +1545,7 @@ pub(crate) fn resolve_type_position_path_with_minter<'db>(
         })
         .transpose()?;
     let quote_facts = QuoteFacts::of(db, path);
-    let resolve_tail = |as_value, decided_by_value: &mut bool| {
+    let resolve_tail = |as_value, decided_by_value: &mut bool, quote_facts: QuoteFacts| {
         resolve_segment(
             db,
             path,
@@ -1569,10 +1569,10 @@ pub(crate) fn resolve_type_position_path_with_minter<'db>(
     };
     match position {
         TypePosition::Type => {
-            let ty = resolve_tail(false, &mut false);
+            let ty = resolve_tail(false, &mut false, quote_facts);
             // When neither is found, the type's error is the one to report.
             if not_found(&ty)
-                && let Ok(value) = resolve_tail(true, &mut false)
+                && let Ok(value) = resolve_tail(true, &mut false, quote_facts)
             {
                 Ok(value)
             } else {
@@ -1581,7 +1581,7 @@ pub(crate) fn resolve_type_position_path_with_minter<'db>(
         }
         TypePosition::GenericArg => {
             let mut decided_by_value = false;
-            let value = resolve_tail(true, &mut decided_by_value);
+            let value = resolve_tail(true, &mut decided_by_value, quote_facts);
             // An outcome no value-only branch decided is the type's as well. A
             // value that is not a constant, such as a function, gives way to a
             // type of the same name; every value-only branch precedes the type
@@ -1599,7 +1599,7 @@ pub(crate) fn resolve_type_position_path_with_minter<'db>(
             if settled {
                 value
             } else {
-                let ty = resolve_tail(false, &mut false);
+                let ty = resolve_tail(false, &mut false, quote_facts);
                 if not_found(&ty) { value } else { ty }
             }
         }

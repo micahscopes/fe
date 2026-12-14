@@ -1,19 +1,16 @@
 use std::{cmp, fmt, mem};
 
-use crate::{
-    core::{
-        hir_def::{
-            Enum, EnumVariant, GenericParam, GenericParamOwner, HirIngot, IdentId, ItemKind, Mod,
-            TopLevelMod, Trait, Use, Visibility,
-            prim_ty::PrimTy,
-            scope_graph::{
-                EdgeKind, FieldEdge, GenericParamEdge, ModEdge, ScopeId, TraitEdge, TraitTypeEdge,
-                TypeEdge, ValueEdge, VariantEdge,
-            },
+use crate::core::{
+    hir_def::{
+        Enum, EnumVariant, GenericParam, GenericParamOwner, HirIngot, IdentId, ItemKind, Mod,
+        TopLevelMod, Trait, Use, Visibility,
+        prim_ty::PrimTy,
+        scope_graph::{
+            EdgeKind, FieldEdge, GenericParamEdge, ModEdge, ScopeId, TraitEdge, TraitTypeEdge,
+            TypeEdge, ValueEdge, VariantEdge,
         },
-        span::DynLazySpan,
     },
-    hir_def::scope_graph::ScopeEdge,
+    span::DynLazySpan,
 };
 use bitflags::bitflags;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -547,27 +544,6 @@ impl<'db, 'a> NameResolver<'db, 'a> {
             // Edges only need the query's name and whether lexical scopes apply.
             let name = query.name(self.db);
             let allow_lex = directive.allows_lex_at(self.db, scope);
-            let mut process_edge =
-                |edge: &ScopeEdge<'db>| match edge.kind.propagate(self.db, name, allow_lex) {
-                    PropagationResult::Terminated => {
-                        if found_scopes.insert(edge.dest) {
-                            let res = NameRes::new_from_scope(
-                                edge.dest,
-                                NameDomain::from_scope(self.db, edge.dest),
-                                NameDerivation::Def,
-                            );
-                            bucket.push(self.db, &res);
-                        }
-                    }
-
-                    PropagationResult::Continuation => {
-                        debug_assert!(parent.is_none());
-                        parent = Some(edge.dest);
-                    }
-
-                    PropagationResult::UnPropagated => {}
-                };
-
             let hide_assoc_fns = !directive.allow_assoc_fn
                 && matches!(
                     scope,
@@ -585,7 +561,25 @@ impl<'db, 'a> NameResolver<'db, 'a> {
                 if hide_assoc_fns && matches!(edge.dest, ScopeId::Item(ItemKind::Func(_))) {
                     continue;
                 }
-                process_edge(edge);
+                match edge.kind.propagate(self.db, name, allow_lex) {
+                    PropagationResult::UnPropagated => continue,
+
+                    PropagationResult::Terminated => {
+                        if found_scopes.insert(edge.dest) {
+                            let res = NameRes::new_from_scope(
+                                edge.dest,
+                                NameDomain::from_scope(self.db, edge.dest),
+                                NameDerivation::Def,
+                            );
+                            bucket.push(self.db, &res);
+                        }
+                    }
+
+                    PropagationResult::Continuation => {
+                        debug_assert!(parent.is_none());
+                        parent = Some(edge.dest);
+                    }
+                }
             }
         }
 
