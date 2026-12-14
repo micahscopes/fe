@@ -210,38 +210,26 @@ fn assert_span(span: &Span, file: File, source: &str, anchor: &str, token: &str)
 }
 
 fn assert_ordinary_error(
-    db: &DriverDataBase,
     file: File,
     source: &str,
-    recursive: bool,
+    error: &CompleteDiagnostic,
+    cause: &str,
+    cycle: bool,
     generated_c: bool,
 ) {
-    let errors = ordinary_errors(db, file);
-    let [error] = errors.as_slice() else {
-        panic!(
-            "expected exactly one ordinary error:\n{}",
-            db.format_complete_diagnostics(&errors)
-        );
-    };
-    let (code, message, cause, anchor, token) = if recursive {
+    let (code, message, anchor, token) = if cycle {
         (
             "3-0037",
             "recursive constant definition",
-            "this constant requires its own value",
             "pub const N: usize = N",
             "N",
         )
     } else {
-        (
-            "8-0000",
-            "type mismatch",
-            "expected `[u8; 3]`, but `[u8; 2]` is given",
-            "bytes: [1, 2]",
-            "[1, 2]",
-        )
+        ("8-0000", "type mismatch", "bytes: [1, 2]", "[1, 2]")
     };
     assert_eq!(error.error_code.to_string(), code);
     assert_eq!(error.message, message);
+    assert!(error.notes.is_empty(), "{error:?}");
     let primary = error
         .sub_diagnostics
         .iter()
@@ -254,7 +242,7 @@ fn assert_ordinary_error(
         .iter()
         .filter(|label| !label.is_primary())
         .collect();
-    if recursive && generated_c {
+    if cycle && generated_c {
         let [request] = secondary.as_slice() else {
             panic!("expected one module request label: {error:?}");
         };
@@ -297,7 +285,21 @@ fn ordinary_and_generated_interface_demand_agree() {
 
                 let changed = fixture(Length::Derived, true, false);
                 let file = prepare(&mut db, "row", &changed);
-                assert_ordinary_error(&db, file, &changed, false, generated_c);
+                let errors = ordinary_errors(&db, file);
+                let [mismatch] = errors.as_slice() else {
+                    panic!(
+                        "expected one length mismatch:\n{}",
+                        db.format_complete_diagnostics(&errors)
+                    );
+                };
+                assert_ordinary_error(
+                    file,
+                    &changed,
+                    mismatch,
+                    "expected `[u8; 3]`, but `[u8; 2]` is given",
+                    false,
+                    generated_c,
+                );
 
                 let fixed = fixture(Length::Derived, true, true);
                 let file = prepare(&mut db, "row", &fixed);
@@ -305,7 +307,48 @@ fn ordinary_and_generated_interface_demand_agree() {
 
                 let cycle = fixture(Length::Recursive, false, false);
                 let file = prepare(&mut db, "cycle", &cycle);
-                assert_ordinary_error(&db, file, &cycle, true, generated_c);
+                let mut errors = ordinary_errors(&db, file);
+                errors.sort_by_key(|error| error.error_code);
+                let [recursive, mismatch] = errors.as_slice() else {
+                    panic!(
+                        "expected a cycle and its use-site mismatch:\n{}",
+                        db.format_complete_diagnostics(&errors)
+                    );
+                };
+                assert_ordinary_error(
+                    file,
+                    &cycle,
+                    recursive,
+                    "this constant requires its own value",
+                    true,
+                    generated_c,
+                );
+                assert_ordinary_error(
+                    file,
+                    &cycle,
+                    mismatch,
+                    "expected `[u8; const N]`, but `[u8; 2]` is given",
+                    false,
+                    generated_c,
+                );
+
+                let (cycle, _) = cycle.split_once("#[test]").unwrap();
+                let file = prepare(&mut db, "unused_cycle", cycle);
+                let errors = ordinary_errors(&db, file);
+                let [recursive] = errors.as_slice() else {
+                    panic!(
+                        "expected one declaration cycle:\n{}",
+                        db.format_complete_diagnostics(&errors)
+                    );
+                };
+                assert_ordinary_error(
+                    file,
+                    cycle,
+                    recursive,
+                    "this constant requires its own value",
+                    true,
+                    generated_c,
+                );
             }
         }
     }
