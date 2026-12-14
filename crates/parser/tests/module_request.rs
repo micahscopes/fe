@@ -1,5 +1,5 @@
 use fe_parser::{
-    RecoveryMode, SyntaxNode,
+    RecoveryMode, SyntaxKind, SyntaxNode,
     ast::{self, prelude::*},
 };
 
@@ -33,14 +33,7 @@ fn module_request() {
                 .is_some()
         );
     }
-    for clause in [
-        "with",
-        "with ()",
-        "with (P",
-        "with P",
-        "with (P, Q)",
-        "with (P) {}",
-    ] {
+    for clause in ["with", "with ()", "with (P", "with P", "with (P, Q)"] {
         let input = format!("mod bad {clause}\nfn after() {{}}\n");
         for mode in [RecoveryMode::Recover, RecoveryMode::NoRecover] {
             let (_, errors) = fe_parser::parse_source_file(&input, mode);
@@ -56,5 +49,53 @@ fn module_request() {
                 .any(|f| f.sig().name().is_some_and(|n| n.text() == "after")),
             "{input}"
         );
+    }
+
+    let header = "mod missing with (Arithmetic)";
+    for (gap, body, following) in [
+        (" ", "{}", ""),
+        (" ", "{}", "\nfn after() {}\n"),
+        ("\n", "{\n    fn rejected() {}\n}", "\nfn after() {}\n"),
+        (" ", "{\n    fn rejected() {}", ""),
+    ] {
+        let input = format!("{header}{gap}{body}{following}");
+        let start = header.len() + gap.len();
+        for mode in [RecoveryMode::Recover, RecoveryMode::NoRecover] {
+            let (green, errors) = fe_parser::parse_source_file(&input, mode);
+            assert_eq!(errors.len(), 1, "{input}: {errors:?}");
+            let error = &errors[0];
+            let range = error.range();
+            assert_eq!(usize::from(range.start()), start);
+            assert_eq!(usize::from(range.end()), start + body.len());
+            assert_eq!(
+                error.msg(),
+                "a module generation request cannot have a body"
+            );
+
+            let root = ast::Root::cast(SyntaxNode::new_root(green)).unwrap();
+            assert_eq!(root.syntax().text().to_string(), input);
+            let module = root
+                .syntax()
+                .descendants()
+                .find_map(ast::Mod::cast)
+                .unwrap();
+            assert!(module.generate_provider().is_some());
+            assert!(module.items().is_none());
+            let rejected = module
+                .syntax()
+                .children()
+                .find(|node| node.kind() == SyntaxKind::Error)
+                .unwrap();
+            assert_eq!(rejected.text().to_string(), body);
+            let functions: Vec<_> = root
+                .syntax()
+                .descendants()
+                .filter_map(ast::Func::cast)
+                .collect();
+            assert_eq!(functions.len(), usize::from(!following.is_empty()));
+            if let Some(function) = functions.first() {
+                assert_eq!(function.sig().name().unwrap().text(), "after");
+            }
+        }
     }
 }

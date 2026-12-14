@@ -333,13 +333,45 @@ impl super::Parse for ModScope {
 
         parser.find_and_pop_name(SyntaxKind::Mod)?;
         if parser.is_ident("with") {
-            return parse_provider_clause(parser, SyntaxKind::Mod);
+            parse_provider_clause(parser, SyntaxKind::Mod)?;
+            if parser.current_kind() == Some(SyntaxKind::LBrace) {
+                consume_unexpected_module_body(parser);
+            }
+            return Ok(());
         }
         if parser.find_and_pop(SyntaxKind::LBrace, ExpectedKind::Body(SyntaxKind::Mod))? {
             parser.parse(ItemListScope::new(true))?;
         }
         Ok(())
     }
+}
+
+fn consume_unexpected_module_body<S: TokenStream>(parser: &mut Parser<S>) {
+    use SyntaxKind::{LBrace, RBrace};
+
+    let checkpoint = parser.enter::<super::ErrorScope>(None);
+    let start = parser.current_pos;
+    parser.bump_expected(LBrace);
+    let mut depth = 1;
+    // Keep the rejected body in the tree without parsing its contents as items.
+    while let Some(kind) = parser.current_kind() {
+        parser.bump();
+        match kind {
+            LBrace => depth += 1,
+            RBrace => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    parser.add_error(ParseError::Unexpected(
+        "a module generation request cannot have a body".into(),
+        TextRange::new(start, parser.current_pos),
+    ));
+    parser.leave(checkpoint);
 }
 
 fn parse_provider_clause<S: TokenStream>(
