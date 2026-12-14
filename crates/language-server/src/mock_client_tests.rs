@@ -2990,7 +2990,8 @@ async fn generated_module_edit() {
                 diagnostic.code,
                 Some(NumberOrString::String("2-0002".into()))
             );
-            assert_eq!(diagnostic.message, "`numbers` is not found");
+            let missing = "`numbers` is not found";
+            assert_eq!(diagnostic.message, format!("{missing}\n{missing}"));
             let start = position("numbers::twice", "numbers");
             assert_eq!(
                 diagnostic.range,
