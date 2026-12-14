@@ -540,11 +540,13 @@ impl<'db, 'a> NameResolver<'db, 'a> {
         let mut found_scopes = FxHashSet::default();
         let scope = query.scope(self.db);
         let s_graph = scope.scope_graph(self.db);
+        let scope_data = s_graph.scope(scope);
+        let directive = query.directive(self.db);
 
         {
             // Edges only need the query's name and whether lexical scopes apply.
             let name = query.name(self.db);
-            let allow_lex = query.directive(self.db).allows_lex_at(self.db, scope);
+            let allow_lex = directive.allows_lex_at(self.db, scope);
             let mut process_edge =
                 |edge: &ScopeEdge<'db>| match edge.kind.propagate(self.db, name, allow_lex) {
                     PropagationResult::Terminated => {
@@ -566,24 +568,33 @@ impl<'db, 'a> NameResolver<'db, 'a> {
                     PropagationResult::UnPropagated => {}
                 };
 
-            let hide_assoc_fns = !query.directive(self.db).allow_assoc_fn
+            let hide_assoc_fns = !directive.allow_assoc_fn
                 && matches!(
                     scope,
                     ScopeId::Item(ItemKind::Impl(_) | ItemKind::ImplTrait(_) | ItemKind::Trait(_))
                 );
-            let only_lex = !query.directive(self.db).allow_enclosing_item_bindings
+            let only_lex = !directive.allow_enclosing_item_bindings
                 && !matches!(
                     scope,
                     ScopeId::Block(..) | ScopeId::Item(ItemKind::Mod(_) | ItemKind::TopMod(_))
                 );
-            for edge in s_graph.edges(scope) {
-                if only_lex && !matches!(edge.kind, EdgeKind::Lex(_)) {
-                    continue;
+            if only_lex {
+                for edge in &scope_data.edges {
+                    if !matches!(edge.kind, EdgeKind::Lex(_)) {
+                        continue;
+                    }
+                    if hide_assoc_fns && matches!(edge.dest, ScopeId::Item(ItemKind::Func(_))) {
+                        continue;
+                    }
+                    process_edge(edge);
                 }
-                if hide_assoc_fns && matches!(edge.dest, ScopeId::Item(ItemKind::Func(_))) {
-                    continue;
+            } else {
+                for edge in &scope_data.edges {
+                    if hide_assoc_fns && matches!(edge.dest, ScopeId::Item(ItemKind::Func(_))) {
+                        continue;
+                    }
+                    process_edge(edge);
                 }
-                process_edge(edge);
             }
         }
 
@@ -605,22 +616,19 @@ impl<'db, 'a> NameResolver<'db, 'a> {
 
         // 4. Look for the name in the lexical scope if it exists.
         if let Some(parent) = parent {
-            let mut directive = query
-                .directive(self.db)
-                .disallow_external()
-                .disallow_assoc_fn();
-            if scope.data(self.db).publication_parent.is_some() {
-                directive = directive.disallow_enclosing_item_bindings();
+            let mut parent_directive = directive.disallow_external().disallow_assoc_fn();
+            if scope_data.publication_parent.is_some() {
+                parent_directive = parent_directive.disallow_enclosing_item_bindings();
             }
             let query_for_parent =
-                EarlyNameQueryId::new(self.db, query.name(self.db), parent, directive);
+                EarlyNameQueryId::new(self.db, query.name(self.db), parent, parent_directive);
 
             let mut resolved = self.resolve_query(query_for_parent);
             resolved.set_lexed_derivation();
             bucket.merge(self.db, &resolved);
         }
 
-        if !query.directive(self.db).allow_external {
+        if !directive.allow_external {
             return bucket;
         }
 
