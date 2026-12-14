@@ -138,7 +138,7 @@ fn assert_indexes(package_file: &Path, doc_dir: &Path, lsif: &Path, scip: &Path,
             .source
             .as_ref()
             .expect("documented member must have a source location");
-        assert_eq!(origin.display_file, "src/lib.fe");
+        assert_eq!(origin.display_file, "lib.fe");
         let [line, ..] = source_range(source, declaration, name);
         assert_eq!(origin.line, line as u32 + 1);
         assert!(
