@@ -571,6 +571,34 @@ struct WrittenTyChecker<'a, 'db> {
 }
 
 impl<'db> WrittenTyChecker<'_, 'db> {
+    /// Reports where a type with a projection or a computed application in
+    /// it is written if normalizing it fails.
+    ///
+    /// Kept out of line: `visit_written_type` recurses once per nesting level of a
+    /// written type, so this work stays out of its frame.
+    #[inline(never)]
+    fn check_normalized(&mut self, ty: TyId<'db>, scope: ScopeId<'db>, span: DynLazySpan<'db>) {
+        let Some(cause) =
+            first_invalid_ty_cause(self.db, normalize_ty(self.db, ty, scope, self.assumptions))
+        else {
+            return;
+        };
+        let diag = if super::type_fn::contains_computed_application(self.db, ty) {
+            super::type_fn::computed_type_failure_diag(span, &cause)
+        } else {
+            match cause {
+                InvalidCause::TypeNormalizationLimit => {
+                    Some(TyLowerDiag::TypeNormalizationLimit(span).into())
+                }
+                InvalidCause::ComputedTypeCycle => {
+                    Some(TyLowerDiag::ComputedTypeCycle(span).into())
+                }
+                _ => None,
+            }
+        };
+        self.push_opt_diag(diag);
+    }
+
     fn viewer_at(&self, scope: ScopeId<'db>) -> Viewer<'db> {
         self.viewer.moved_to(scope)
     }
@@ -660,14 +688,8 @@ impl<'db> WrittenTyChecker<'_, 'db> {
         if ty.has_invalid(self.db) || self.diags.len() > errors_before {
             return;
         }
-        if ty.has_projection(self.db)
-            && first_invalid_ty_cause(
-                self.db,
-                normalize_ty(self.db, ty, ctxt.scope(), self.assumptions),
-            ) == Some(InvalidCause::TypeNormalizationLimit)
-        {
-            self.diags
-                .push(TyLowerDiag::TypeNormalizationLimit(span).into());
+        if ty.has_projection(self.db) {
+            self.check_normalized(ty, ctxt.scope(), span);
         }
     }
 
@@ -1928,6 +1950,18 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         InvalidCause::TypeLoweringCycle => TyLowerDiag::TypeLoweringCycle(span).into(),
 
         InvalidCause::TypeNormalizationLimit => TyLowerDiag::TypeNormalizationLimit(span).into(),
+
+        InvalidCause::ComputedTypeCycle => TyLowerDiag::ComputedTypeCycle(span).into(),
+
+        // The definition reports its own error.
+        InvalidCause::ComputedTypeDefinitionInvalid => return None,
+
+        // The requirement checks report an unmet condition.
+        InvalidCause::ComputedTypeRequirement { .. } => return None,
+
+        InvalidCause::ComputedTypeEvidence { author } => {
+            TyLowerDiag::ComputedTypeEvidence { span, author }.into()
+        }
 
         InvalidCause::Family(fault) => {
             // The written family check owns this refusal and checks whether

@@ -7,7 +7,7 @@ use super::{
 use crate::{
     ParseError, SyntaxKind,
     parser::{
-        lit::{LitScope, is_lit},
+        lit::{LitScope, is_scalar_lit, report_disallowed_byte_string},
         parse_list,
         token_stream::LexicalToken,
     },
@@ -47,7 +47,16 @@ pub(crate) fn parse_pat_operand<S: TokenStream>(
             )?
         }
         Some(LParen) => parser.parse_cp(TuplePatScope::default(), Some(checkpoint))?,
-        Some(kind) if is_lit(kind) => parser
+        Some(ByteString) => {
+            report_disallowed_byte_string(
+                parser,
+                "byte string literals are not allowed in patterns",
+            );
+            parser
+                .parse_cp(LitPatScope::default(), Some(checkpoint))
+                .unwrap()
+        }
+        Some(kind) if is_scalar_lit(kind) => parser
             .parse_cp(LitPatScope::default(), Some(checkpoint))
             .unwrap(),
         _ => parser.parse_cp(PathPatScope::default(), Some(checkpoint))?,
@@ -71,7 +80,7 @@ fn bump_binding_marker<S: TokenStream>(parser: &mut Parser<S>) {
     match token.syntax_kind() {
         Underscore | Dot2 | LParen => {}
         Dollar if !parser.at_quote_hole() => {}
-        kind if is_lit(kind) => {}
+        kind if is_scalar_lit(kind) => {}
         MutKw | MaybeMutKw | RefKw | VarKw => {
             parser.error_msg_on_current_token(&format!(
                 "a binding takes one marker, not {} and {}",

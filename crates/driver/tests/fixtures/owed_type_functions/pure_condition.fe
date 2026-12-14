@@ -1,0 +1,10 @@
+const fn ok(_ n: usize) -> bool { n < 3 }
+
+recursive type fn F<const N: usize>() -> (*) where ok(N) {
+    match N {
+        0 => u8
+        _ => F<{N - 1}>
+    }
+}
+
+pub fn witness(_ value: F<2>) -> u8 { value }

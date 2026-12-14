@@ -1,0 +1,292 @@
+//! Compile-time and run-time law tests for the shared scanner core.
+
+use core::option::Option
+use ingot::lexer::{check_lex_law, is_trivia_segment, lex_solidity, lex_webidl}
+use ingot::span::span_eq_bytes
+use ingot::token::{LexError, LexErrorKind, LexOutput, TokenKind}
+
+// Helper: verifies that a single keyword byte string lexes to exactly one token
+// of `expected`, covering `[0, N)` with no error.
+const fn check_sol_kw<const N: usize>(_ src: [u8; N], _ expected: TokenKind) -> bool {
+    let out: LexOutput<4> = lex_solidity(src)
+    out.is_ok()
+        && out.count == 1
+        && out.tokens[0].kind == expected
+        && out.tokens[0].span.start == 0
+        && out.tokens[0].span.len == N
+        && check_lex_law(src, out)
+}
+
+const fn check_idl_kw<const N: usize>(_ src: [u8; N], _ expected: TokenKind) -> bool {
+    let out: LexOutput<4> = lex_webidl(src)
+    out.is_ok()
+        && out.count == 1
+        && out.tokens[0].kind == expected
+        && out.tokens[0].span.start == 0
+        && out.tokens[0].span.len == N
+        && check_lex_law(src, out)
+}
+
+const fn all_solidity_keywords_ok() -> bool {
+    check_sol_kw(b"true", TokenKind::KwTrue)
+        && check_sol_kw(b"false", TokenKind::KwFalse)
+        && check_sol_kw(b"contract", TokenKind::KwContract)
+        && check_sol_kw(b"function", TokenKind::KwFunction)
+        && check_sol_kw(b"returns", TokenKind::KwReturns)
+        && check_sol_kw(b"return", TokenKind::KwReturn)
+        && check_sol_kw(b"if", TokenKind::KwIf)
+        && check_sol_kw(b"else", TokenKind::KwElse)
+        && check_sol_kw(b"uint256", TokenKind::KwUint256)
+        && check_sol_kw(b"uint", TokenKind::KwUint)
+        && check_sol_kw(b"uint32", TokenKind::KwUint32)
+        && check_sol_kw(b"uint8", TokenKind::KwUint8)
+        && check_sol_kw(b"int256", TokenKind::KwInt256)
+        && check_sol_kw(b"address", TokenKind::KwAddress)
+        && check_sol_kw(b"bool", TokenKind::KwBool)
+        && check_sol_kw(b"string", TokenKind::KwString)
+        && check_sol_kw(b"bytes32", TokenKind::KwBytes32)
+        && check_sol_kw(b"public", TokenKind::KwPublic)
+        && check_sol_kw(b"external", TokenKind::KwExternal)
+        && check_sol_kw(b"internal", TokenKind::KwInternal)
+        && check_sol_kw(b"private", TokenKind::KwPrivate)
+        && check_sol_kw(b"view", TokenKind::KwView)
+        && check_sol_kw(b"pure", TokenKind::KwPure)
+        && check_sol_kw(b"payable", TokenKind::KwPayable)
+        && check_sol_kw(b"memory", TokenKind::KwMemory)
+        && check_sol_kw(b"storage", TokenKind::KwStorage)
+        && check_sol_kw(b"calldata", TokenKind::KwCalldata)
+}
+
+const fn all_webidl_keywords_ok() -> bool {
+    check_idl_kw(b"true", TokenKind::KwTrue)
+        && check_idl_kw(b"false", TokenKind::KwFalse)
+        && check_idl_kw(b"interface", TokenKind::KwInterface)
+        && check_idl_kw(b"readonly", TokenKind::KwReadonly)
+        && check_idl_kw(b"attribute", TokenKind::KwAttribute)
+        && check_idl_kw(b"const", TokenKind::KwConst)
+        && check_idl_kw(b"optional", TokenKind::KwOptional)
+        && check_idl_kw(b"static", TokenKind::KwStatic)
+        && check_idl_kw(b"null", TokenKind::KwNull)
+        && check_idl_kw(b"undefined", TokenKind::KwUndefined)
+        && check_idl_kw(b"void", TokenKind::KwVoid)
+        && check_idl_kw(b"boolean", TokenKind::KwBoolean)
+        && check_idl_kw(b"byte", TokenKind::KwByte)
+        && check_idl_kw(b"octet", TokenKind::KwOctet)
+        && check_idl_kw(b"short", TokenKind::KwShort)
+        && check_idl_kw(b"long", TokenKind::KwLong)
+        && check_idl_kw(b"unsigned", TokenKind::KwUnsigned)
+        && check_idl_kw(b"float", TokenKind::KwFloat)
+        && check_idl_kw(b"double", TokenKind::KwDouble)
+        && check_idl_kw(b"DOMString", TokenKind::KwDomString)
+        && check_idl_kw(b"USVString", TokenKind::KwUsvString)
+        && check_idl_kw(b"ByteString", TokenKind::KwByteString)
+        && check_idl_kw(b"any", TokenKind::KwAny)
+        && check_idl_kw(b"object", TokenKind::KwObject)
+        && check_idl_kw(b"Promise", TokenKind::KwPromise)
+        && check_idl_kw(b"sequence", TokenKind::KwSequence)
+}
+
+const SOL_KEYWORDS_OK: bool = all_solidity_keywords_ok()
+const IDL_KEYWORDS_OK: bool = all_webidl_keywords_ok()
+
+static_assert(SOL_KEYWORDS_OK)
+static_assert(IDL_KEYWORDS_OK)
+
+const fn sol_sample_law_and_count<const N: usize>(_ src: [u8; N]) -> (bool, usize) {
+    let out: LexOutput<64> = lex_solidity(src)
+    (check_lex_law(src, out), out.count)
+}
+
+const fn idl_sample_law_and_count<const N: usize>(_ src: [u8; N]) -> (bool, usize) {
+    let out: LexOutput<64> = lex_webidl(src)
+    (check_lex_law(src, out), out.count)
+}
+
+const fn sol_lex_err<const N: usize>(_ src: [u8; N]) -> Option<LexError> {
+    let out: LexOutput<16> = lex_solidity(src)
+    out.error
+}
+
+const fn idl_lex_err<const N: usize>(_ src: [u8; N]) -> Option<LexError> {
+    let out: LexOutput<16> = lex_webidl(src)
+    out.error
+}
+
+const SOL_SAMPLE_SUMMARY: (bool, usize) = sol_sample_law_and_count(
+    b"// Leading comment
+contract Counter {
+    /* block comment */
+    uint256 public total = 0x1a;
+    string label = \"hello\\nworld\";
+    function add(uint256 x) external returns (uint256) {
+        if (x >= 1 && total != 0) { total += x; }
+        return total;
+    }
+}
+",
+)
+
+const IDL_SAMPLE_SUMMARY: (bool, usize) = idl_sample_law_and_count(
+    b"// WebGPU-style buffer slice
+interface GPUBuffer {
+    /* byte length */
+    readonly attribute unsigned long long size;
+    attribute DOMString label;
+    undefined unmap();
+    Promise<undefined> mapAsync(unsigned long mode, optional unsigned long offset = 0);
+};
+",
+)
+
+static_assert(SOL_SAMPLE_SUMMARY.0)
+static_assert(SOL_SAMPLE_SUMMARY.1 == 47)
+static_assert(IDL_SAMPLE_SUMMARY.0)
+static_assert(IDL_SAMPLE_SUMMARY.1 == 39)
+
+const UNTERMINATED_STR_ERR: Option<LexError> = sol_lex_err(b"string s = \"unended")
+const INVALID_CHAR_ERR: Option<LexError> = sol_lex_err(b"uint x = @ 1;")
+const UNTERMINATED_COMMENT_ERR: Option<LexError> = idl_lex_err(b"interface /* never ")
+const INVALID_HEX_ERR: Option<LexError> = sol_lex_err(b"uint x = 0x;")
+
+const fn is_lex_err(_ err: Option<LexError>, _ kind: LexErrorKind, _ pos: usize) -> bool {
+    match err {
+        Option::Some(e) => e.kind == kind && e.pos == pos,
+        Option::None => false,
+    }
+}
+
+static_assert(is_lex_err(
+    UNTERMINATED_STR_ERR,
+    LexErrorKind::UnterminatedString,
+    11,
+))
+static_assert(is_lex_err(INVALID_CHAR_ERR, LexErrorKind::InvalidChar, 9))
+static_assert(is_lex_err(
+    UNTERMINATED_COMMENT_ERR,
+    LexErrorKind::UnterminatedBlockComment,
+    10,
+))
+static_assert(is_lex_err(INVALID_HEX_ERR, LexErrorKind::InvalidHexLiteral, 9))
+
+const fn byte_len<const N: usize>(_ src: [u8; N]) -> usize {
+    N
+}
+
+const EMPTY_SOL_OK: bool = check_lex_law(b"", lex_solidity<0, 4>(b""))
+const TRIVIA_ONLY_SOL: (bool, usize) = sol_sample_law_and_count(b"  // line\n /* block */ \t")
+const OVERFLOW_ERR: Option<LexError> = lex_solidity<11, 2>(b"uint x = 1;").error
+
+static_assert(EMPTY_SOL_OK)
+static_assert(TRIVIA_ONLY_SOL.0 && TRIVIA_ONLY_SOL.1 == 0)
+static_assert(is_lex_err(OVERFLOW_ERR, LexErrorKind::TokenOverflow, 7))
+
+#[test]
+fn test_lex_keyword_tables() {
+    assert!(SOL_KEYWORDS_OK)
+    assert!(IDL_KEYWORDS_OK)
+}
+
+#[test]
+fn test_lex_spans_and_trivia_coverage_solidity() {
+    let src = b"/* a */ uint256 x = 0x2a; // b\nreturn x;"
+    let out: LexOutput<16> = lex_solidity(src)
+    assert!(out.is_ok())
+    assert!(out.count == 8)
+    assert!(check_lex_law(src, out))
+
+    // Verify ordering, non-overlap, and trivia coverage using a range for-loop.
+    var cursor: usize = 0
+    for idx in 0 .. out.count {
+        let tok = out.tokens[idx]
+        assert!(tok.span.len > 0)
+        assert!(tok.span.start >= cursor)
+        assert!(is_trivia_segment(src, cursor, tok.span.start))
+        cursor = tok.span.end()
+    }
+    assert!(is_trivia_segment(src, cursor, byte_len(src)))
+
+    assert!(out.tokens[0].kind == TokenKind::KwUint256)
+    assert!(span_eq_bytes(src, out.tokens[1].span, b"x"))
+    assert!(out.tokens[3].kind == TokenKind::HexInt)
+    assert!(span_eq_bytes(src, out.tokens[3].span, b"0x2a"))
+    assert!(out.tokens[5].kind == TokenKind::KwReturn)
+}
+
+#[test]
+fn test_lex_spans_and_trivia_coverage_webidl() {
+    let src = b"interface Foo { readonly attribute DOMString? name; };"
+    let out: LexOutput<16> = lex_webidl(src)
+    assert!(out.is_ok())
+    assert!(out.count == 11)
+    assert!(check_lex_law(src, out))
+
+    var cursor: usize = 0
+    for idx in 0 .. out.count {
+        let tok = out.tokens[idx]
+        assert!(tok.span.len > 0)
+        assert!(tok.span.start >= cursor)
+        assert!(is_trivia_segment(src, cursor, tok.span.start))
+        cursor = tok.span.end()
+    }
+    assert!(is_trivia_segment(src, cursor, byte_len(src)))
+
+    assert!(out.tokens[0].kind == TokenKind::KwInterface)
+    assert!(out.tokens[3].kind == TokenKind::KwReadonly)
+    assert!(out.tokens[4].kind == TokenKind::KwAttribute)
+    assert!(out.tokens[5].kind == TokenKind::KwDomString)
+    assert!(out.tokens[6].kind == TokenKind::Question)
+    assert!(span_eq_bytes(src, out.tokens[7].span, b"name"))
+}
+
+#[test]
+fn test_lex_solidity_operators() {
+    let src = b"== != <= >= += -= && || + - * / % ! < > ="
+    let out: LexOutput<20> = lex_solidity(src)
+    assert!(out.is_ok())
+    assert!(out.count == 17)
+    assert!(check_lex_law(src, out))
+    assert!(out.tokens[0].kind == TokenKind::EqEq)
+    assert!(out.tokens[1].kind == TokenKind::BangEq)
+    assert!(out.tokens[2].kind == TokenKind::LtEq)
+    assert!(out.tokens[3].kind == TokenKind::GtEq)
+    assert!(out.tokens[4].kind == TokenKind::PlusEq)
+    assert!(out.tokens[5].kind == TokenKind::MinusEq)
+    assert!(out.tokens[6].kind == TokenKind::AmpAmp)
+    assert!(out.tokens[7].kind == TokenKind::PipePipe)
+    assert!(out.tokens[8].kind == TokenKind::Plus)
+    assert!(out.tokens[9].kind == TokenKind::Minus)
+    assert!(out.tokens[10].kind == TokenKind::Star)
+    assert!(out.tokens[11].kind == TokenKind::Slash)
+    assert!(out.tokens[12].kind == TokenKind::Percent)
+    assert!(out.tokens[13].kind == TokenKind::Bang)
+    assert!(out.tokens[14].kind == TokenKind::Lt)
+    assert!(out.tokens[15].kind == TokenKind::Gt)
+    assert!(out.tokens[16].kind == TokenKind::Eq)
+}
+
+#[test]
+fn test_lex_located_errors() {
+    assert!(
+        is_lex_err(
+            UNTERMINATED_STR_ERR,
+            LexErrorKind::UnterminatedString,
+            11,
+        ),
+    )
+    assert!(is_lex_err(INVALID_CHAR_ERR, LexErrorKind::InvalidChar, 9))
+    assert!(
+        is_lex_err(
+            UNTERMINATED_COMMENT_ERR,
+            LexErrorKind::UnterminatedBlockComment,
+            10,
+        ),
+    )
+    assert!(
+        is_lex_err(INVALID_HEX_ERR, LexErrorKind::InvalidHexLiteral, 9),
+    )
+
+    // Also check error location directly at run time on Web IDL.
+    let bad = b"interface X { attribute $bad; };"
+    let out: LexOutput<16> = lex_webidl(bad)
+    assert!(is_lex_err(out.error, LexErrorKind::InvalidChar, 24))
+}

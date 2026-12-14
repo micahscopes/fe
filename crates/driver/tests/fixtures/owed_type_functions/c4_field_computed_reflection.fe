@@ -1,0 +1,35 @@
+// Combination: reflection over a record field whose type is a computed
+// application. Control: d_field_projection.fe (the same program with a
+// projection field type) is refused on the derive binary with
+// error[19-0000] "reflection requires a concrete `*`-kinded type".
+// Expected after the merge, meanwhile: the same error[19-0000] here
+// (a computed application is treated like an unnormalized projection).
+// Wrong results to watch for: inner() == 0 or "not a struct" (the handle
+// read as an opaque base type), or a panic.
+// If reflection is later made to normalize handles (OWNER DECISION D2),
+// both programs give inner() == 2.
+use core::derive::Derive
+use core::meta::{Code, Item, Type, field, field_count, field_type}
+
+pub struct Pair<A> { pub a: A, pub b: A }
+recursive type fn Pow2<const N: usize>() -> (*) where N > 0, N < 32 {
+    match N {
+        1 => Pair<u8>
+        _ => Pair<Pow2<{N - 1}>>
+    }
+}
+pub trait Inner { const fn inner() -> usize }
+pub struct InnerDerive {}
+impl Derive<trait Inner> for InnerDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let n = field_count(field_type(field(ty, 0)))
+        quote { const fn inner() -> usize { ${n} } }
+    }
+}
+pub struct Holder { pub x: Pow2<2> }
+impl Inner for Holder with (InnerDerive)
+
+#[test]
+fn inner_is_two() {
+    assert(<Holder as Inner>::inner() == 2)
+}

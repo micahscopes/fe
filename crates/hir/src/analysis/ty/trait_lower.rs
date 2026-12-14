@@ -129,6 +129,7 @@ fn raw_impl_self_key<'db>(
                     | TyBase::Func(_)
                     | TyBase::Closure(_)
                     | TyBase::Shape(_)
+                    | TyBase::TypeFn(_)
                     | TyBase::TraitFamily(_) => unreachable!(),
                 },
                 NameResKind::Scope(
@@ -1054,6 +1055,9 @@ pub(crate) enum TraitRefLowerError<'db> {
     },
     Cycle,
     UnsafeLocalBoundBlanketImpl,
+    /// A trait implementation header names a computed type as written; see
+    /// `type_fn::impl_header_diagnostic`, which reports it.
+    ComputedTypeInHeader,
     ExternalTraitForExternalType,
     GeneratedImplOutsideRequest,
     /// Error is expected to be reported elsewhere.

@@ -11,6 +11,7 @@ enum TokenType {
   BLOCK_COMMENT_END,
   GENERIC_OPEN,
   COMPARISON_LT,
+  RECURSIVE_KEYWORD,
   QUOTE_KEYWORD,
   QUOTE_ENTER,
   QUOTE_LEAVE,
@@ -395,6 +396,17 @@ static bool can_follow_generic_path_expr(TSLexer *lexer) {
   return true;
 }
 
+// `recursive` is a keyword only before `type`, as in the compiler.
+static bool scan_recursive_keyword(TSLexer *lexer) {
+  if (!scan_word(lexer, "recursive")) return false;
+  lexer->mark_end(lexer);
+  while (lexer->lookahead == ' ' || lexer->lookahead == '\t' ||
+         lexer->lookahead == '\r' || lexer->lookahead == '\n') {
+    advance(lexer);
+  }
+  return scan_word(lexer, "type");
+}
+
 // Lookahead after mark_end must never skip: skipping would move the start of
 // the already marked quote/generic token. The opening /* is consumed here.
 static bool advance_quote_block_comment(TSLexer *lexer) {
@@ -514,6 +526,7 @@ static bool scan_quote_keyword(TSLexer *lexer) {
 }
 
 
+
 bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
                                           const bool *valid_symbols) {
   Scanner *scanner = payload;
@@ -565,6 +578,17 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
     // Automatic semicolon not needed -- fall through to check other tokens
   }
 
+  if (valid_symbols[RECURSIVE_KEYWORD]) {
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t' ||
+           lexer->lookahead == '\r' || lexer->lookahead == '\n') {
+      skip(lexer);
+    }
+    if (lexer->lookahead == 'r') {
+      lexer->result_symbol = RECURSIVE_KEYWORD;
+      return scan_recursive_keyword(lexer);
+    }
+  }
+
   if (valid_symbols[QUOTE_SPLICE_START] && scanner->quote_depth > 0) {
     while (lexer->lookahead == ' ' || lexer->lookahead == '\t' ||
            lexer->lookahead == '\r' || lexer->lookahead == '\n') {
@@ -588,7 +612,6 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
       return scan_quote_keyword(lexer);
     }
   }
-
 
   // Disambiguate '<': generic open vs comparison less-than.
   // When both are valid, try generic first (lookahead for matching '>').

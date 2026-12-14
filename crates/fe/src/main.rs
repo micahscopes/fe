@@ -124,6 +124,10 @@ impl BuildBackend {
             Target::Wasm => {
                 Err("`target = \"wasm\"` in `fe.toml` requires the `wasm` feature".to_string())
             }
+            Target::Gpu => Err(
+                "`target = \"gpu\"` in `fe.toml` has no build backend: the gpu target reaches the front end only"
+                    .to_string(),
+            ),
         }
     }
 

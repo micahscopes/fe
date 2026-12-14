@@ -1,0 +1,184 @@
+//! Shared located parser errors and token-stream cursor.
+
+use core::marker::Copy
+use core::ops::Eq
+use core::result::Result
+use ingot::span::Span
+use ingot::token::{LexErrorKind, LexOutput, Token, TokenKind}
+
+/// Category of syntax or capacity error produced by either parser.
+pub enum ParseErrorKind {
+    Lex(LexErrorKind),
+    UnexpectedToken,
+    UnexpectedEof,
+    ExpectedIdent,
+    ExpectedType,
+    ExpectedExpr,
+    ExpectedStmt,
+    ExpectedMember,
+    TrailingTokens,
+    CapacityExceeded,
+}
+
+impl Copy for ParseErrorKind {}
+
+impl ParseErrorKind {
+    const fn tag(self) -> u8 {
+        match self {
+            ParseErrorKind::Lex(LexErrorKind::UnterminatedString) => 0,
+            ParseErrorKind::Lex(LexErrorKind::UnterminatedBlockComment) => 1,
+            ParseErrorKind::Lex(LexErrorKind::InvalidHexLiteral) => 2,
+            ParseErrorKind::Lex(LexErrorKind::InvalidChar) => 3,
+            ParseErrorKind::Lex(LexErrorKind::TokenOverflow) => 4,
+            ParseErrorKind::UnexpectedToken => 10,
+            ParseErrorKind::UnexpectedEof => 11,
+            ParseErrorKind::ExpectedIdent => 12,
+            ParseErrorKind::ExpectedType => 13,
+            ParseErrorKind::ExpectedExpr => 14,
+            ParseErrorKind::ExpectedStmt => 15,
+            ParseErrorKind::ExpectedMember => 16,
+            ParseErrorKind::TrailingTokens => 17,
+            ParseErrorKind::CapacityExceeded => 18,
+        }
+    }
+}
+
+impl Eq for ParseErrorKind {
+    const fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+/// Located parse error naming both the failure category and its source byte span.
+pub struct ParseError { pub kind: ParseErrorKind, pub span: Span }
+
+impl Copy for ParseError {}
+
+impl Eq for ParseError {
+    const fn eq(self, _ other: Self) -> bool {
+        self.kind == other.kind && self.span == other.span
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+impl ParseError {
+    pub const fn new(_ kind: ParseErrorKind, _ span: Span) -> Self {
+        Self { kind, span }
+    }
+
+    pub const fn at_pos(_ kind: ParseErrorKind, _ pos: usize) -> Self {
+        Self { kind, span: Span::new(pos, 0) }
+    }
+}
+
+/// Lightweight cursor over an immutable `LexOutput<CAP>`.
+pub struct TokenCursor { pub pos: usize, pub count: usize, pub eof_pos: usize }
+
+impl Copy for TokenCursor {}
+
+impl TokenCursor {
+    pub const fn new(_ count: usize, _ eof_pos: usize) -> Self {
+        Self { pos: 0, count, eof_pos }
+    }
+
+    pub const fn is_eof(self) -> bool {
+        self.pos >= self.count
+    }
+
+    pub const fn peek<const CAP: usize>(self, _ tokens: LexOutput<CAP>) -> Token {
+        if self.pos < self.count {
+            tokens.tokens[self.pos]
+        } else {
+            Token { kind: TokenKind::Eof, span: Span::new(self.eof_pos, 0) }
+        }
+    }
+
+    pub const fn peek_kind<const CAP: usize>(self, _ tokens: LexOutput<CAP>) -> TokenKind {
+        if self.pos < self.count {
+            tokens.tokens[self.pos].kind
+        } else {
+            TokenKind::Eof
+        }
+    }
+
+    pub const fn peek_next_kind<const CAP: usize>(self, _ tokens: LexOutput<CAP>) -> TokenKind {
+        if self.pos + 1 < self.count {
+            tokens.tokens[self.pos + 1].kind
+        } else {
+            TokenKind::Eof
+        }
+    }
+
+    pub const fn current_span<const CAP: usize>(self, _ tokens: LexOutput<CAP>) -> Span {
+        if self.pos < self.count {
+            tokens.tokens[self.pos].span
+        } else {
+            Span::new(self.eof_pos, 0)
+        }
+    }
+
+    pub const fn advance<const CAP: usize>(mut self, _ tokens: LexOutput<CAP>) -> Token {
+        let tok = self.peek(tokens)
+        if self.pos < self.count {
+            self.pos += 1
+        }
+        tok
+    }
+
+    pub const fn eat<const CAP: usize>(
+        mut self,
+        _ tokens: LexOutput<CAP>,
+        _ kind: TokenKind,
+    ) -> bool {
+        if self.peek_kind(tokens) == kind {
+            self.pos += 1
+            true
+        } else {
+            false
+        }
+    }
+
+    pub const fn expect<const CAP: usize>(
+        mut self,
+        _ tokens: LexOutput<CAP>,
+        _ kind: TokenKind,
+    ) -> Result<ParseError, Token> {
+        if self.is_eof() {
+            return Result::Err(
+                ParseError::at_pos(ParseErrorKind::UnexpectedEof, self.eof_pos),
+            )
+        }
+        let tok = tokens.tokens[self.pos]
+        if tok.kind == kind {
+            self.pos += 1
+            Result::Ok(tok)
+        } else {
+            Result::Err(ParseError::new(ParseErrorKind::UnexpectedToken, tok.span))
+        }
+    }
+
+    pub const fn expect_ident<const CAP: usize>(mut self, _ tokens: LexOutput<CAP>) -> Result<
+        ParseError,
+        Span,
+    > {
+        if self.is_eof() {
+            return Result::Err(
+                ParseError::at_pos(ParseErrorKind::ExpectedIdent, self.eof_pos),
+            )
+        }
+        let tok = tokens.tokens[self.pos]
+        if tok.kind == TokenKind::Ident {
+            self.pos += 1
+            Result::Ok(tok.span)
+        } else {
+            Result::Err(ParseError::new(ParseErrorKind::ExpectedIdent, tok.span))
+        }
+    }
+}

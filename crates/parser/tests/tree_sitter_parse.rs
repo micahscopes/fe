@@ -295,6 +295,10 @@ fn tree_sitter_parse_qualified_first_generic_arg_in_expressions() {
             "fn f(x: u256, y: u256) -> u256 {\n    let a = x << y\n    let s = \"a>::b\"\n    a\n}\n",
         ),
         (
+            "byte_string_holding_gt_colon2",
+            "fn f(x: u256, y: u256) -> u256 {\n    let a = x << y\n    let s = b\"a>::b\"\n    a\n}\n",
+        ),
+        (
             "line_comment_holding_gt_colon2",
             "fn f(x: u256, y: u256) -> u256 {\n    let a = x << y\n    // note a>::b\n    a\n}\n",
         ),
@@ -491,6 +495,44 @@ fn tree_sitter_matches_string_escape_policy() {
     }
 }
 
+#[test]
+fn tree_sitter_matches_byte_string_policy() {
+    let mut parser = new_parser();
+    for (literal, valid) in [
+        (r#"b"""#, true),
+        (r#"b"\"\\\n\r\t\0\'\x00\x7f\xff\xaB""#, true),
+        (r#"b"\\n""#, true),
+        (r#"b"tail\\""#, true),
+        ("b\"first\nsecond\"", true),
+        ("b\"é\"", false),
+        ("b\"a🦀b\"", false),
+        (r#"b"\u{41}""#, false),
+        (r#"b"\q""#, false),
+        (r#"b"\x4""#, false),
+        (r#"b"\xg0""#, false),
+        (r#"b"\é""#, false),
+        ("b\"a\\\nb\"", false),
+    ] {
+        let source = format!("fn literal() {{ let bytes = {literal} }}");
+        let (_, errors) = parse_source_file(&source, RecoveryMode::Recover);
+        assert_eq!(errors.is_empty(), valid, "{source}: {errors:?}");
+        let errors = parse_errors(&mut parser, &source);
+        assert_eq!(errors.is_empty(), valid, "{source}: {errors:?}");
+    }
+
+    let pattern_source = "fn f(_ x: [u8; 3]) -> u8 {\n    match x {\n        b\"abc\" => 1\n        _ => 2\n    }\n}\n";
+    let (_, parser_errs) = parse_source_file(pattern_source, RecoveryMode::Recover);
+    assert!(
+        !parser_errs.is_empty(),
+        "parser should reject byte string pattern"
+    );
+    let ts_errs = parse_errors(&mut parser, pattern_source);
+    assert!(
+        !ts_errs.is_empty(),
+        "tree-sitter should reject byte string pattern"
+    );
+}
+
 /// An item with a `where` clause as a parser reads it: its kind, whether a
 /// function has a body, and the kind of each of its `where` predicates, in
 /// order.
@@ -654,6 +696,40 @@ fn tree_sitter_agrees_on_where_clauses_and_function_bodies() {
         ["enum", "function", "impl", "impl trait", "struct", "trait"],
     );
 }
+
+#[test]
+fn recursive_type_functions_parse_alike_in_both_frontends() {
+    let mut parser = new_parser();
+    for source in [
+        "recursive type fn Choose<const N: usize>() -> (*) { match N { 0 => u256\n _ => bool } }",
+        "pub recursive type fn Fixed<const N: usize>() -> * { match N { 0 => u256, _ => Fixed<{N - 1}> } }",
+        "recursive type fn Nest<T, const N: usize>() -> (*) where T: Marker {\n    match N {\n        0 => T\n        _ => (Nest<T, {N - 1}>, bool)\n    }\n}",
+        "recursive type fn Lift<F: * -> *, const N: usize>() -> * -> * { match N { 0 => F, _ => Lift<F, {N / 2}> } }",
+        "fn recursive(recursive: u8) -> u8 {\n    recursive\n}",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let errors = parse_errors(&mut parser, source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+    }
+    for source in [
+        "type fn Identity<T>() -> (*) { T }",
+        "recursive type fn Bad<const N: usize>() -> (*) { match N { true => u256 } }",
+        "recursive type fn Identity<T>() -> (*) { T }",
+        "recursive type fn NoKind<const N: usize>() { match N { _ => u256 } }",
+        "recursive type fn Params<const N: usize>(x: u8) -> (*) { match N { _ => u256 } }",
+        "recursive fn Missing<const N: usize>() -> (*) { match N { _ => u256 } }",
+        "recursive type fn Missing<const N: usize>() -> (*) { match N { 0 => u256",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+        assert!(!errors.is_empty(), "native parser accepted {source}");
+        assert!(
+            !parse_errors(&mut parser, source).is_empty(),
+            "tree-sitter accepted {source}"
+        );
+    }
+}
+
 #[test]
 fn tree_sitter_agrees_on_bounded_native_derive_surface() {
     let mut parser = new_parser();
@@ -1255,4 +1331,29 @@ fn tree_sitter_agrees_on_list_splices_and_type_quotations() {
         }
         assert_eq!((found_quotes, found_spreads), (quotes, spreads), "{source}");
     }
+}
+
+#[test]
+fn quotation_and_recursive_type_function_parse_alike_in_both_frontends() {
+    let mut parser = new_parser();
+    for source in [
+        "fn quote(recursive: u8) -> u8 {\n    recursive\n}",
+        "pub recursive type fn Fixed<const N: usize>() -> (*) { match N { 0 => u256, _ => Fixed<{N - 1}> } }",
+        "const fn splice_named_recursive() {\n    let recursive: u256 = 1\n    let _q = quote { ${recursive} + 1 }\n}",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let errors = parse_errors(&mut parser, source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+    }
+    // A type function is not a quotable item. The native parser refuses it.
+    // KNOWN DIFFERENCE: the tree-sitter grammar accepts it today; the two
+    // frontends should agree once the grammar refuses a quoted type function.
+    let source = "const fn quoted_type_fn() {\n    let _q = quote { recursive type fn Bad<const N: usize>() -> (*) { match N { _ => u8 } } }\n}";
+    let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+    assert!(!errors.is_empty(), "native parser accepted {source}");
+    assert!(
+        parse_errors(&mut parser, source).is_empty(),
+        "tree-sitter now refuses {source}; make the frontends agree and drop this note"
+    );
 }

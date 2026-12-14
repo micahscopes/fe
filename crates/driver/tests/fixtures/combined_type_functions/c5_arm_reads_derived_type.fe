@@ -1,0 +1,24 @@
+// Combination: an arm of a recursive type fn names an associated type that a
+// provider generates. Expected after the merge: accepted; `Nest<Data, 2>` is
+// `((u8, bool), bool)`. While the interface stage is open the read is pending,
+// never error[3-0079], error[8-0093] or a revealed const fault.
+use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+pub trait HasOut { type Out }
+pub struct OutDerive {}
+impl Derive<trait HasOut> for OutDerive {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        quote { type Out = u8 }
+    }
+}
+pub struct Data { pub a: u256 }
+impl HasOut for Data with (OutDerive)
+
+recursive type fn Nest<T: HasOut, const N: usize>() -> (*) {
+    match N {
+        0 => <T as HasOut>::Out
+        _ => (Nest<T, {N - 1}>, bool)
+    }
+}
+fn f(_ x: own Nest<Data, 2>) -> ((u8, bool), bool) { x }

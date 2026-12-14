@@ -35,6 +35,10 @@ module.exports = grammar({
     $._block_comment_end,
     $._generic_open,
     $._comparison_lt,
+    // `recursive` is contextual: the scanner reports it only before `type`,
+    // where the compiler reads it as a keyword, so elsewhere it is an
+    // ordinary identifier.
+    $._recursive_keyword,
     $._quote_keyword,
     $._quote_enter,
     $._quote_leave,
@@ -163,6 +167,7 @@ module.exports = grammar({
       $.impl_block,
       $.impl_trait,
       $.type_alias,
+      $.type_function_definition,
       $.mod_definition,
       $.extern_block,
     ),
@@ -630,6 +635,40 @@ module.exports = grammar({
       optional($.generic_param_list),
       '=',
       field('type', $._type),
+    ),
+
+    // Recursive type function:
+    //   recursive type fn Tree<T, const N: usize>() -> * { match N { 0 => T, _ => .. } }
+    type_function_definition: $ => seq(
+      optional($.attribute_list),
+      optional($.visibility),
+      alias($._recursive_keyword, 'recursive'),
+      'type',
+      'fn',
+      field('name', $.identifier),
+      optional($.generic_param_list),
+      // Reserved for value inputs; it must be empty.
+      '(',
+      ')',
+      '->',
+      field('return_kind', $.kind_bound),
+      optional($.where_clause),
+      field('body', seq('{', $.type_function_match, '}')),
+    ),
+
+    type_function_match: $ => seq(
+      'match',
+      field('subject', $.identifier),
+      '{',
+      repeat($.type_function_arm),
+      '}',
+    ),
+
+    type_function_arm: $ => seq(
+      field('pattern', choice($.integer_literal, '_')),
+      '=>',
+      field('type', $._type),
+      optional(','),
     ),
 
     // Module definition or bodyless provider request.
@@ -1912,6 +1951,7 @@ module.exports = grammar({
       $.integer_literal,
       $.string_literal,
       $.byte_literal,
+      $.byte_string_literal,
       $.boolean_literal,
     ),
 
@@ -1947,6 +1987,23 @@ module.exports = grammar({
         /\\x[0-9a-fA-F]{2}/,
       ),
       "'",
+    )),
+
+    // `b"..."`: zero or more ASCII characters or byte escapes, `[u8; N]`.
+    byte_string_literal: $ => seq(
+      'b"',
+      repeat(choice(
+        $._byte_string_content,
+        $.byte_escape_sequence,
+      )),
+      '"',
+    ),
+
+    _byte_string_content: $ => token.immediate(prec(1, /[\x01-\x21\x23-\x5b\x5d-\x7f]+/)),
+
+    byte_escape_sequence: $ => token.immediate(choice(
+      /\\[\\"nrt0']/,
+      /\\x[0-9a-fA-F]{2}/,
     )),
 
     boolean_literal: $ => choice('true', 'false'),

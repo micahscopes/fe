@@ -416,6 +416,13 @@ pub fn authorize_structural_reflection<'db>(
         }
         _ => {}
     }
+    // OWED D2: not yet supported. A computed type application is refused like a
+    // projection instead of being read as an opaque scalar. The destination is
+    // to normalize the handle first, for projections and computed applications
+    // alike, so that the application opens as the type it computes.
+    if crate::analysis::ty::type_fn::as_computed_application(db, ty).is_some() {
+        return Err(ReflectionError::NotConcrete);
+    }
     let (base, args) = ty.decompose_ty_app(db);
     match base.data(db) {
         TyData::TyBase(TyBase::Adt(adt)) => match adt.adt_ref(db) {
@@ -2832,6 +2839,12 @@ pub fn native_derive_provider_type<'db>(
             return Err(NativeDeriveProviderError::InvalidProviderDeclaration);
         }
         "invalid derive provider type. Check its type and constant arguments"
+    } else if crate::analysis::ty::type_fn::contains_computed_application(db, ty) {
+        // Provider selection: the provider must be identifiable before either
+        // generation stage, so it is written as a concrete type or an alias of
+        // one. `ty` is lowered, not normalized, so a computed application
+        // written directly or reached through an alias is still visible here.
+        "the provider of a derive request must be written as a concrete type or an alias of one; a type computed by a type function cannot select a provider"
     } else if !ty.is_star_kind(db) {
         "derive provider type needs all of its type and constant arguments"
     } else {
@@ -2880,6 +2893,16 @@ pub(crate) fn written_derive_header_diags<'db>(
             crate::analysis::ty::trait_lower::TraitRefLowerError::Ignored
         )
     {
+        if matches!(
+            error,
+            crate::analysis::ty::trait_lower::TraitRefLowerError::ComputedTypeInHeader
+        ) {
+            // `trait_ref_failure_diag` leaves this cause to the header rule's
+            // own diagnostic, which names it instead of a failed lookup.
+            diagnostics.extend(crate::analysis::ty::type_fn::impl_header_diagnostic(
+                db, request,
+            ));
+        }
         diagnostics.extend(request.trait_ref_failure_diag(
             db,
             request.modifiers(db).derive_trait_ref.into(),

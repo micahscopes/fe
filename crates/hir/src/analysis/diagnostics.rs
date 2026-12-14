@@ -106,6 +106,10 @@ fn pretty_print_ty_for_mismatch<'db>(db: &'db dyn SpannedHirAnalysisDb, ty: TyId
                 .scope()
                 .pretty_path(db)
                 .unwrap_or_else(|| ty.pretty_print(db).to_string()),
+            TyBase::TypeFn(def) => def
+                .scope()
+                .pretty_path(db)
+                .unwrap_or_else(|| ty.pretty_print(db).to_string()),
             TyBase::Prim(_) | TyBase::Func(_) | TyBase::Closure(_) | TyBase::Shape(_) => {
                 ty.pretty_print(db).to_string()
             }
@@ -2681,6 +2685,7 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 match revealed_by {
                     RevealedBy::AppliedDefault => "in a default this reference applies",
                     RevealedBy::Evaluation => "while evaluating this",
+                    RevealedBy::ComputedType => "while computing this type",
                 },
                 site,
                 error_code,
@@ -3198,10 +3203,56 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
             Self::TypeNormalizationLimit(span) => primary_diag(
                 Severity::Error,
                 "type normalization limit exceeded",
-                "the associated types here cannot be resolved within the limit",
+                "the types here cannot be resolved within the limit",
                 span.resolve(db),
                 error_code,
             ),
+
+            Self::ComputedTypeCycle(span) => primary_diag(
+                Severity::Error,
+                "computed type depends on itself",
+                "computing this type requires its own result",
+                span.resolve(db),
+                error_code,
+            ),
+
+            Self::ComputedTypeDeclaration { span, error } => primary_diag(
+                Severity::Error,
+                "invalid recursive type function declaration",
+                error.message(),
+                span.resolve(db),
+                error_code,
+            ),
+
+            Self::ComputedTypeImplHeader(span) => primary_diag(
+                Severity::Error,
+                "computed types are not allowed in implementation headers",
+                "implement the trait for the type it computes instead",
+                span.resolve(db),
+                error_code,
+            ),
+
+            Self::ComputedTypeEvidence { span, author } => {
+                let name = author
+                    .config(db)
+                    .as_ref()
+                    .and_then(|config| config.metadata.name.clone())
+                    .map_or_else(|| "a dependency".to_string(), |name| format!("`{name}`"));
+                let mut diag = primary_diag(
+                    Severity::Error,
+                    "not yet supported: a type function relies on unsafe code of another package",
+                    format!(
+                        "computing this type evaluated a condition or payload that used unsafe code of {name}"
+                    ),
+                    span.resolve(db),
+                    error_code,
+                );
+                diag.notes.push(
+                    "the evidence of a type function's evaluation is not yet carried to its uses, so the use cannot be checked against the package grants; compute the value in a constant used as an array length instead"
+                        .to_string(),
+                );
+                diag
+            }
 
             Self::FieldSpliceOutsideHeader(span) => primary_diag(
                 Severity::Error,
@@ -4274,6 +4325,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 predicate,
                 reason,
                 inferred,
+                unfolded,
             } => {
                 let mut diag = match reason {
                     // The body evaluation ran reports its own error, which
@@ -4308,6 +4360,12 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         ty.pretty_print(db)
                     ));
                 }
+                if let Some(ty) = unfolded {
+                    diag.notes.push(format!(
+                        "computing this type reaches `{}`, which does not meet the condition",
+                        ty.pretty_print(db)
+                    ));
+                }
                 diag
             }
             Self::RecursiveConstRequirement(span) => primary_diag(
@@ -4327,10 +4385,10 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     error_code,
                 );
                 diag.notes.push(
-                    "const where predicates are supported on functions, structs, enums, and \
-                     inherent methods, including methods of generic `impl` blocks; inside an \
-                     `impl`, the conditions of the types in its header hold without restating \
-                     them"
+                    "const where predicates are supported on functions, structs, enums, \
+                     recursive type functions, and inherent methods, including methods of \
+                     generic `impl` blocks; inside an `impl`, the conditions of the types in \
+                     its header hold without restating them"
                         .to_string(),
                 );
                 diag

@@ -147,6 +147,15 @@ impl super::Parse for ItemScope {
             parser.error(&error_msg);
         }
 
+        // `recursive` is a keyword only at the head of an item.
+        if parser.is_ident("recursive") {
+            if parser.quote_scope_depth() > 0 {
+                parser.error_msg_on_current_token("type functions cannot be quoted");
+            }
+            parser.parse_cp(super::type_fn::RecursiveTypeFnScope::default(), checkpoint)?;
+            return Ok(());
+        }
+
         parser.expect(AstItem::HEADS, Some(ExpectedKind::Syntax(SyntaxKind::Item)))?;
 
         match parser.current_kind() {

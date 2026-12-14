@@ -122,6 +122,10 @@ use crate::analysis::ty::{
         lower_kind_in_bounds, lower_opt_hir_ty, lower_type_alias, lower_type_alias_from_hir,
         lower_type_alias_from_hir_deferred,
     },
+    type_fn::{
+        contains_computed_application, header_names_computed_type,
+        written_header_parts_name_computed_type,
+    },
 };
 use crate::core::adt_lower::{lower_adt, lower_contract_fields};
 use common::indexmap::IndexMap;
@@ -217,6 +221,7 @@ pub fn constraints_for<'db>(
         ),
         ItemKind::ImplTrait(i) => collect_constraints(db, i.into()).instantiate_identity(),
         ItemKind::TypeAlias(a) => collect_constraints(db, a.into()).instantiate_identity(),
+        ItemKind::TypeFn(def) => collect_constraints(db, def.into()).instantiate_identity(),
         _ => PredicateListId::empty_list(db),
     }
 }
@@ -1619,6 +1624,9 @@ impl<'db> FuncParamView<'db> {
             && !expected.has_invalid(db)
         {
             let ty_norm = normalize_ty(db, ty, func.scope(), assumptions);
+            // Compare like with like: a computed target reads as what it
+            // computes, as `self: Self` does.
+            let expected = normalize_ty(db, expected, func.scope(), assumptions);
 
             let matches_expected = |candidate: TyId<'db>| {
                 let (exp_base, exp_args) = expected.decompose_ty_app(db);
@@ -3459,6 +3467,7 @@ impl<'db> WhereClauseView<'db> {
             WhereClauseOwner::Func(f) => f.span().where_clause(),
             WhereClauseOwner::Struct(s) => s.span().where_clause(),
             WhereClauseOwner::Enum(e) => e.span().where_clause(),
+            WhereClauseOwner::TypeFn(def) => def.span().where_clause(),
             WhereClauseOwner::Impl(i) => i.span().where_clause(),
             WhereClauseOwner::Trait(t) => t.span().where_clause(),
             WhereClauseOwner::ImplTrait(i) => i.span().where_clause(),
@@ -3873,7 +3882,16 @@ impl<'db> AdtDef<'db> {
             for (field_idx, field) in adt.fields(db).iter().enumerate() {
                 for (ty_idx, ty) in field.iter_types(db).enumerate() {
                     let mut adts = FxHashSet::default();
-                    visit_in_place(db, ty.instantiate_identity(), every_argument, &mut |ty| {
+                    let ty = ty.instantiate_identity();
+                    // A recursive type fn application with a known subject is
+                    // the type its arm gives, so a record that names itself
+                    // only inside an arm still contains itself.
+                    let ty = if ty.has_projection(db) && contains_computed_application(db, ty) {
+                        normalize_ty(db, ty, adt.scope(db), PredicateListId::empty_list(db))
+                    } else {
+                        ty
+                    };
+                    visit_in_place(db, ty, every_argument, &mut |ty| {
                         if let Some(adt) = ty.adt_def(db) {
                             adts.insert(adt.adt_ref(db));
                         }
@@ -4369,6 +4387,9 @@ pub(crate) enum InherentImplAdmissibility<'db> {
         ty: TyId<'db>,
         wf: WellFormedness<'db>,
     },
+    /// The implementing type names a computed type; see
+    /// `type_fn::header_names_computed_type`.
+    ComputedTypeInHeader,
 }
 
 impl<'db> Impl<'db> {
@@ -4376,12 +4397,16 @@ impl<'db> Impl<'db> {
     /// [`normalize_impl_self_ty`]).
     pub fn ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
         let assumptions = constraints_for(db, self.into());
+        normalize_impl_self_ty(db, self.written_ty(db), self.scope(), assumptions)
+    }
+
+    /// The implementor type as written, before normalization unfolds a
+    /// projection or a computed application in it.
+    pub(crate) fn written_ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
+        let assumptions = constraints_for(db, self.into());
         self.type_ref(db).to_opt().map_or_else(
             || TyId::invalid(db, InvalidCause::ParseError),
-            |hir_ty| {
-                let ty = lower_hir_ty(db, hir_ty, self.scope(), assumptions);
-                normalize_impl_self_ty(db, ty, self.scope(), assumptions)
-            },
+            |hir_ty| lower_hir_ty(db, hir_ty, self.scope(), assumptions),
         )
     }
 
@@ -4449,6 +4474,21 @@ impl<'db> Impl<'db> {
         db: &'db dyn HirAnalysisDb,
     ) -> InherentImplAdmissibility<'db> {
         let ty = self.ty(db);
+        let written = self.written_ty(db);
+        if header_names_computed_type(db, written, ty)
+            || (written.has_invalid(db)
+                && written_header_parts_name_computed_type(
+                    db,
+                    self.scope(),
+                    constraints_for(db, self.into()),
+                    self.type_ref(db)
+                        .to_opt()
+                        .map(|hir_ty| (hir_ty, self.span().target_ty())),
+                    None,
+                ))
+        {
+            return InherentImplAdmissibility::ComputedTypeInHeader;
+        }
         if ty.has_invalid(db) {
             return InherentImplAdmissibility::InvalidTy { ty };
         }
@@ -4493,7 +4533,8 @@ impl<'db> Impl<'db> {
             InherentImplAdmissibility::OutsideRequest(_)
             | InherentImplAdmissibility::NotAllowed { .. }
             | InherentImplAdmissibility::InvalidTy { .. }
-            | InherentImplAdmissibility::IllFormed { .. } => None,
+            | InherentImplAdmissibility::IllFormed { .. }
+            | InherentImplAdmissibility::ComputedTypeInHeader => None,
         }
     }
 
@@ -4605,6 +4646,20 @@ impl<'db> ImplTrait<'db> {
         )
     }
 
+    /// The header rule on the written parts of this header; see
+    /// [`written_header_parts_name_computed_type`].
+    pub(crate) fn written_parts_name_computed_type(self, db: &'db dyn HirAnalysisDb) -> bool {
+        written_header_parts_name_computed_type(
+            db,
+            self.scope(),
+            constraints_for(db, self.into()),
+            self.type_ref(db).to_opt().map(|ty| (ty, self.span().ty())),
+            self.trait_ref(db)
+                .to_opt()
+                .map(|trait_ref| (trait_ref, self.span().trait_ref())),
+        )
+    }
+
     /// Semantic self type of this impl-trait block.
     pub fn ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
         let assumptions = constraints_for(db, self.into());
@@ -4713,10 +4768,13 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
         assumptions: PredicateListId<'db>,
-    ) -> Option<TyId<'db>> {
+    ) -> Option<(TyId<'db>, TyId<'db>)> {
         let hir_ty = self.type_ref(db).to_opt()?;
-        let ty = lower_hir_ty_deferred(db, hir_ty, self.scope(), assumptions);
-        Some(normalize_impl_self_ty(db, ty, self.scope(), assumptions))
+        let written = lower_hir_ty_deferred(db, hir_ty, self.scope(), assumptions);
+        Some((
+            written,
+            normalize_impl_self_ty(db, written, self.scope(), assumptions),
+        ))
     }
 
     pub(crate) fn admissible_candidate_receiver(
@@ -4725,8 +4783,9 @@ impl<'db> ImplTrait<'db> {
         trait_: Trait<'db>,
         assumptions: PredicateListId<'db>,
     ) -> Option<TyId<'db>> {
-        let receiver = self.candidate_receiver(db, assumptions)?;
+        let (written, receiver) = self.candidate_receiver(db, assumptions)?;
         (!receiver.has_invalid(db)
+            && !header_names_computed_type(db, written, receiver)
             && matches!(
                 self.trait_impl_admissibility(db, receiver, trait_, assumptions),
                 TraitImplAdmissibility::Admissible
@@ -4745,12 +4804,19 @@ impl<'db> ImplTrait<'db> {
         } else {
             constraints_for(db, self.into())
         };
-        let ty = if defer_const_bodies {
+        let (written_ty, ty) = if defer_const_bodies {
             self.candidate_receiver(db, assumptions)
                 .ok_or(TraitRefLowerError::Ignored)?
         } else {
-            self.ty(db)
+            let written = self.declared_ty(db);
+            (
+                written,
+                normalize_impl_self_ty(db, written, self.scope(), assumptions),
+            )
         };
+        // See `type_fn::header_names_computed_type`. It is decided after the
+        // trait reference is lowered, so an error there is still reported.
+        let self_names_computed = header_names_computed_type(db, written_ty, ty);
 
         // Preserve the existing "parse error / invalid type -> early return
         // with no diags from this helper" behavior.
@@ -4758,7 +4824,11 @@ impl<'db> ImplTrait<'db> {
             return Err(TraitRefLowerError::Ignored);
         }
         if ty.has_invalid(db) {
-            return Err(TraitRefLowerError::Ignored);
+            return Err(if self_names_computed {
+                TraitRefLowerError::ComputedTypeInHeader
+            } else {
+                TraitRefLowerError::Ignored
+            });
         }
 
         // No trait-ref in source: nothing to report here.
@@ -4771,6 +4841,7 @@ impl<'db> ImplTrait<'db> {
         } else {
             lower_trait_ref(db, ty, trait_ref, self.scope(), assumptions, None)?
         };
+        let written_inst = trait_inst;
         let trait_inst = if trait_inst
             .args(db)
             .get(1..)
@@ -4792,6 +4863,9 @@ impl<'db> ImplTrait<'db> {
         } else {
             trait_inst
         };
+        if self_names_computed || header_names_computed_type(db, written_inst, trait_inst) {
+            return Err(TraitRefLowerError::ComputedTypeInHeader);
+        }
 
         match self.trait_impl_admissibility(db, ty, trait_inst.def(db), assumptions) {
             TraitImplAdmissibility::Admissible => {}
@@ -4992,6 +5066,7 @@ impl<'db> ImplTrait<'db> {
             | TyBase::Func(_)
             | TyBase::Closure(_)
             | TyBase::Shape(_)
+            | TyBase::TypeFn(_)
             | TyBase::TraitFamily(_) => false,
         })
     }
@@ -5256,6 +5331,8 @@ impl<'db> ImplTrait<'db> {
             TraitRefLowerError::UnsafeLocalBoundBlanketImpl => {
                 Some(TraitLowerDiag::UnsafeLocalBoundBlanketImpl(self).into())
             }
+            // Reported by `type_fn::impl_header_diagnostic`.
+            TraitRefLowerError::ComputedTypeInHeader => None,
             TraitRefLowerError::ExternalTraitForExternalType | TraitRefLowerError::Ignored => {
                 Some(TraitLowerDiag::ExternalTraitForExternalType(self).into())
             }

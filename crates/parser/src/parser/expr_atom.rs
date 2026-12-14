@@ -473,9 +473,12 @@ impl super::Parse for RecordFieldScope {
         if quote_field_label_ahead(parser) {
             parser.parse(QuoteHoleScope::default())?;
             parser.bump_expected(SyntaxKind::Colon);
-        } else if matches!(
-            parser.peek_two(),
-            (Some(SyntaxKind::Ident), Some(SyntaxKind::Colon))
+        } else if
+        // Skip trivia between the label and the colon too, so that
+        // `Point { x : n }` is parsed like `Point { x: n }`.
+        matches!(
+            parser.peek_n_non_trivia(2).as_slice(),
+            [SyntaxKind::Ident, SyntaxKind::Colon]
         ) {
             parser.bump_if(SyntaxKind::Ident);
             parser.bump_expected(SyntaxKind::Colon);

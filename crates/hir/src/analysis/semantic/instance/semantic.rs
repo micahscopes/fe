@@ -52,7 +52,8 @@ use crate::{
                 BodyOwner, Callable, ConstIntrinsicKind, EffectArg, EffectArgTarget,
                 EffectParamSite, EffectProviderProvenance, EffectProviderSpecialization,
                 ForLoopStep, LocalBinding, ParamSite, ResolvedEffectArg, SemanticExprLowering,
-                SmirLoweringIssue, TypedBody,
+                SmirLoweringIssue, TypedBody, infer_body, inference_met_typing_cycle,
+                names_typing_cycle,
             },
             ty_def::{BorrowKind, InvalidCause, TyData, TyId},
             ty_is_snapshot,
@@ -363,13 +364,19 @@ pub fn instantiated_typed_body<'db>(
         let (scope, assumptions) = (env.normalization_scope(db), env.assumptions(db));
         body = body.with_known_params(db, |shape| normalize_ty(db, shape, scope, assumptions));
     }
-    let evidence = instance_evidence(
-        db,
-        body.signature(),
-        key.evidence(db),
-        TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db)),
-    );
-    body.bind_evidence(db, evidence);
+    // Only the assumptions the body's proofs name are proved: an assumption
+    // no proof names is never read.
+    let named = body.named_assumptions(db);
+    if !named.is_empty() {
+        let evidence = instance_evidence(
+            db,
+            body.signature(),
+            key.evidence(db),
+            named,
+            TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db)),
+        );
+        body.bind_evidence(db, evidence);
+    }
     // A body's row provider parameters are the providers its call binds.
     let owner = match key.owner(db) {
         BodyOwner::Closure { def, .. } => (def.body.scope(), Some(def.expr)),
@@ -1200,6 +1207,27 @@ fn invalid_size_diagnostic<'db>(
                 .extend(fault.secondaries.iter().cloned());
             message
         }
+        // An application whose unfolding reached a step that does not meet its
+        // condition.
+        RuntimeSizeError::InvalidType(InvalidCause::ComputedTypeRequirement {
+            application,
+            predicate,
+            failure,
+        }) => {
+            diagnostic.push_secondary(
+                "required by this predicate".to_string(),
+                SemanticDiagnosticSpan::HirExpr {
+                    body: predicate,
+                    expr: predicate.expr(db),
+                },
+            );
+            diagnostic.primary.message = format!(
+                "`{}` does not meet its condition: {}",
+                application.pretty_print(db),
+                failure.message()
+            );
+            return SemanticDiagnosticId::new(db, diagnostic);
+        }
         RuntimeSizeError::InvalidType(cause) => match cause.const_eval_fault() {
             Some((body, expr, message)) => {
                 diagnostic.push_secondary(
@@ -1839,7 +1867,12 @@ impl<'db> SemanticInstance<'db> {
                 .insert(ty)
                 .then(|| concrete_layout_fault(db, ty, &|ty| self.normalized_ty(db, ty)))??;
             // A blocked body's other invalid types were reported upstream.
-            if body.is_none() && cause.const_eval_fault().is_none() {
+            // A condition a field forwarded is not checked where the field is
+            // written, so it is reported here, as a const payload fault is.
+            if body.is_none()
+                && cause.const_eval_fault().is_none()
+                && !matches!(cause, InvalidCause::ComputedTypeRequirement { .. })
+            {
                 return None;
             }
 
@@ -1855,6 +1888,165 @@ impl<'db> SemanticInstance<'db> {
 }
 
 impl<'db> SemanticInstance<'db> {
+    /// The layout intrinsics of this body in expression order, each with its
+    /// first generic argument normalized in the body's context.
+    fn intrinsic_layout_args(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Vec<(ExprId, ConstIntrinsicKind, TyId<'db>)> {
+        let typed_body = self.key(db).typed_body(db);
+        let Some(body) = typed_body.body() else {
+            return Vec::new();
+        };
+        body.exprs(db)
+            .iter()
+            .filter_map(|(expr, _)| {
+                let SemanticExprLowering::ConstIntrinsic { callable, kind } =
+                    typed_body.semantic_expr_lowering(expr)?
+                else {
+                    return None;
+                };
+                let arg = callable.generic_args().first().copied()?;
+                Some((
+                    expr,
+                    *kind,
+                    normalize_ty(db, arg, body.scope(), self.assumptions(db)),
+                ))
+            })
+            .collect()
+    }
+
+    /// Whether the typing of this body is part of a cycle. Its typed body is
+    /// then a provisional fixpoint value, and evaluating it is part of the
+    /// cycle: its inference met one, it is still being typed, a layout
+    /// argument it takes names one, or it calls a function still being typed.
+    /// Evaluation refuses such a body as the cycle, the same way in every
+    /// fixpoint iteration.
+    ///
+    /// This is not a cached query. As one, it read the typed body of the
+    /// instance that heads the fixpoint, and the fixpoint of
+    /// `instantiated_typed_body` did not converge ("too many cycle
+    /// iterations") on a const pattern that names itself.
+    pub(crate) fn in_typing_cycle(self, db: &'db dyn HirAnalysisDb) -> bool {
+        let key = self.key(db);
+        inference_met_typing_cycle(db, infer_body(db, key.owner(db)))
+            || key.typed_body(db).is_cycle_placeholder(db)
+            || self.intrinsic_layout_typing_cycle(db)
+            || self.calls_typing_cycle(db)
+    }
+
+    /// Whether this body calls a function that is still being typed. Its own
+    /// analysis reads the callee's provisional typed body, which has none of
+    /// the callee's inputs, and fails for the call with a diagnostic that
+    /// hides the cycle; evaluating the call would refuse as the cycle.
+    ///
+    /// Only a callee still being typed counts. A callee whose finished typing
+    /// met a cycle is not read here: evaluation reaches that callee, and
+    /// refuses it as the cycle, only when it runs the call, so a call on a
+    /// branch that is not taken does not make this body part of the cycle.
+    fn calls_typing_cycle(self, db: &'db dyn HirAnalysisDb) -> bool {
+        instance_calls(db, self).into_iter().any(|(_, callee)| {
+            matches!(callee.key.owner(db), BodyOwner::Func(..))
+                && callee.key.typed_body(db).is_cycle_placeholder(db)
+        })
+    }
+
+    /// Whether the size some `size_of` of this body takes is that of a type
+    /// whose resolution is a cycle through typing. Admission finds that fault
+    /// before evaluation would, and says only that the body is invalid; the
+    /// evaluator names it as the cycle. The error of a storage layout carries
+    /// no cause, so the argument of `storage_slots` is read directly: a cycle
+    /// that it names is found, one only a field type of it holds is not.
+    fn intrinsic_layout_typing_cycle(self, db: &'db dyn HirAnalysisDb) -> bool {
+        self.intrinsic_layout_args(db)
+            .into_iter()
+            .any(|(_, kind, arg)| match kind {
+                ConstIntrinsicKind::SizeOf => matches!(
+                    runtime_size_bytes(db, arg),
+                    Err(RuntimeSizeError::InvalidType(cause)) if cause.is_typing_cycle()
+                ),
+                ConstIntrinsicKind::StorageSlots => names_typing_cycle(db, arg),
+            })
+    }
+
+    /// Whether this body's layout intrinsics or typed expressions contain an
+    /// invalid computed type matching `predicate`.
+    fn has_computed_type_invalid(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        predicate: impl Fn(&InvalidCause<'db>) -> bool + Copy,
+    ) -> bool {
+        fn ty_has_cause<'db>(
+            db: &'db dyn HirAnalysisDb,
+            ty: TyId<'db>,
+            predicate: impl Fn(&InvalidCause<'db>) -> bool,
+        ) -> bool {
+            struct CauseVisitor<'db, F> {
+                db: &'db dyn HirAnalysisDb,
+                predicate: F,
+                found: bool,
+            }
+            impl<'db, F: Fn(&InvalidCause<'db>) -> bool> TyVisitor<'db> for CauseVisitor<'db, F> {
+                fn db(&self) -> &'db dyn HirAnalysisDb {
+                    self.db
+                }
+                fn visit_invalid(&mut self, cause: &InvalidCause<'db>) {
+                    self.found |= (self.predicate)(cause);
+                }
+            }
+            if !ty.has_invalid(db) {
+                return false;
+            }
+            let mut visitor = CauseVisitor {
+                db,
+                predicate,
+                found: false,
+            };
+            visitor.visit_ty(ty);
+            visitor.found
+        }
+
+        if self
+            .intrinsic_layout_args(db)
+            .into_iter()
+            .any(|(_, kind, arg)| match kind {
+                ConstIntrinsicKind::SizeOf => matches!(
+                    runtime_size_bytes(db, arg),
+                    Err(RuntimeSizeError::InvalidType(ref cause)) if predicate(cause)
+                ),
+                ConstIntrinsicKind::StorageSlots => ty_has_cause(db, arg, predicate),
+            })
+        {
+            return true;
+        }
+        let typed_body = self.key(db).typed_body(db);
+        typed_body.body().is_some_and(|body| {
+            body.exprs(db)
+                .iter()
+                .any(|(expr, _)| ty_has_cause(db, typed_body.expr_ty(db, expr), predicate))
+                || body
+                    .pats(db)
+                    .iter()
+                    .any(|(pat, _)| ty_has_cause(db, typed_body.pat_ty(db, pat), predicate))
+        })
+    }
+
+    /// Whether this body hits a `ComputedTypeDefinitionInvalid` (already
+    /// reported at the recursive type function's declaration).
+    pub(crate) fn has_computed_type_def_invalid(self, db: &'db dyn HirAnalysisDb) -> bool {
+        self.has_computed_type_invalid(db, |cause| {
+            matches!(cause, InvalidCause::ComputedTypeDefinitionInvalid)
+        })
+    }
+
+    /// Whether this body hits a `ComputedTypeRequirement` (reported at the
+    /// written type when written in the body).
+    pub(crate) fn has_computed_type_requirement(self, db: &'db dyn HirAnalysisDb) -> bool {
+        self.has_computed_type_invalid(db, |cause| {
+            matches!(cause, InvalidCause::ComputedTypeRequirement { .. })
+        })
+    }
+
     fn ensure_body_admitted(
         self,
         db: &'db dyn HirAnalysisDb,
@@ -1870,56 +2062,45 @@ impl<'db> SemanticInstance<'db> {
             ));
         }
 
-        if let Some(body) = typed_body.body() {
-            for (expr, _) in body.exprs(db).iter() {
-                let Some(SemanticExprLowering::ConstIntrinsic { callable, kind }) =
-                    typed_body.semantic_expr_lowering(expr)
-                else {
-                    continue;
-                };
-                let Some(arg) = callable.generic_args().first().copied() else {
-                    continue;
-                };
-                let arg = normalize_ty(db, arg, body.scope(), self.assumptions(db));
-                let origin = SemOrigin::Expr(expr);
-                match kind {
-                    ConstIntrinsicKind::SizeOf => {
-                        if let Err(error) = runtime_size_bytes(db, arg) {
-                            return Err(SemanticBodyAdmissionError::InvalidConcreteType(
-                                invalid_size_diagnostic(
-                                    db,
+        for (expr, kind, arg) in self.intrinsic_layout_args(db) {
+            let origin = SemOrigin::Expr(expr);
+            match kind {
+                ConstIntrinsicKind::SizeOf => {
+                    if let Err(error) = runtime_size_bytes(db, arg) {
+                        return Err(SemanticBodyAdmissionError::InvalidConcreteType(
+                            invalid_size_diagnostic(
+                                db,
+                                self,
+                                SemanticDiagnosticSpan::Origin {
+                                    owner: self.key(db).owner(db),
+                                    origin,
+                                },
+                                arg,
+                                error,
+                            ),
+                        ));
+                    }
+                }
+                ConstIntrinsicKind::StorageSlots => {
+                    if let Err(error) = storage_slot_span(db, arg) {
+                        return Err(SemanticBodyAdmissionError::InvalidConcreteType(
+                            SemanticDiagnosticId::new(
+                                db,
+                                SemanticDiagnostic::new(
                                     self,
+                                    SemanticDiagnosticKind::InvalidConcreteType,
+                                    format!(
+                                        "`{}` cannot be laid out in storage: {}",
+                                        arg.pretty_print(db),
+                                        error.summary()
+                                    ),
                                     SemanticDiagnosticSpan::Origin {
                                         owner: self.key(db).owner(db),
                                         origin,
                                     },
-                                    arg,
-                                    error,
                                 ),
-                            ));
-                        }
-                    }
-                    ConstIntrinsicKind::StorageSlots => {
-                        if let Err(error) = storage_slot_span(db, arg) {
-                            return Err(SemanticBodyAdmissionError::InvalidConcreteType(
-                                SemanticDiagnosticId::new(
-                                    db,
-                                    SemanticDiagnostic::new(
-                                        self,
-                                        SemanticDiagnosticKind::InvalidConcreteType,
-                                        format!(
-                                            "`{}` cannot be laid out in storage: {}",
-                                            arg.pretty_print(db),
-                                            error.summary()
-                                        ),
-                                        SemanticDiagnosticSpan::Origin {
-                                            owner: self.key(db).owner(db),
-                                            origin,
-                                        },
-                                    ),
-                                ),
-                            ));
-                        }
+                            ),
+                        ));
                     }
                 }
             }
@@ -2162,11 +2343,10 @@ fn unencodable_panic<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
 ) -> Option<TyId<'db>> {
-    if !instance
-        .key(db)
-        .typed_body(db)
-        .smir_lowering_issues(db)
-        .is_empty()
+    // A body whose typing is in progress has no calls to follow yet.
+    let typed_body = instance.key(db).typed_body(db);
+    if typed_body.is_cycle_placeholder(db)
+        || !typed_body.smir_lowering_issues(db).is_empty()
         || instance_limit_violation(db, instance).is_some()
     {
         return None;
@@ -2211,12 +2391,9 @@ pub(crate) fn instance_limit_violation<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
 ) -> Option<SemanticDiagnosticId<'db>> {
-    if !instance
-        .key(db)
-        .typed_body(db)
-        .smir_lowering_issues(db)
-        .is_empty()
-    {
+    // A body whose typing is in progress has no calls to follow yet.
+    let typed_body = instance.key(db).typed_body(db);
+    if typed_body.is_cycle_placeholder(db) || !typed_body.smir_lowering_issues(db).is_empty() {
         return None;
     }
     // Growth a function's own calls make is visible in its identity instance,

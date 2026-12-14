@@ -183,6 +183,7 @@ fn cfg_selects_items() {
         (Target::Evm, None, &["evm"][..]),
         (Target::Native, None, &["native", "native_mod"]),
         (Target::Wasm, None, &["wasm"]),
+        (Target::Gpu, None, &["gpu"]),
         (
             Target::Native,
             platform(Os::Linux, Arch::X86_64),

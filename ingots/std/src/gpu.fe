@@ -1,0 +1,64 @@
+//! The root effect of the GPU target, and the abilities of a compute stage.
+//!
+//! A stage is an entry function. It receives the position of its invocation
+//! and the buffers bound to its slots by declaring them in `uses`, for example
+//! `pub fn main() uses (at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>)`.
+
+extern {
+    // Adapters that the device supplies. Slots index the buffers that a
+    // dispatch binds.
+    fn sys_gpu_global_x() -> u32
+    fn sys_gpu_len(_ slot: usize) -> usize
+    fn sys_gpu_load<T>(_ slot: usize, _ index: usize) -> T
+    fn sys_gpu_store<T>(_ slot: usize, _ index: usize, _ value: T)
+}
+
+/// The position of this invocation in the dispatch space.
+pub trait Invocation {
+    fn global_x(self) -> u32
+}
+
+/// Element access and length of the buffer bound at `SLOT`.
+pub trait ReadBuffer<const SLOT: usize, T> {
+    fn load(self, _ index: usize) -> T
+    fn len(self) -> usize
+}
+
+/// Element update of the buffer bound at `SLOT`.
+pub trait WriteBuffer<const SLOT: usize, T> {
+    fn store(mut self, _ index: usize, _ value: T)
+}
+
+/// Element types with a layout in buffer memory. `Host` supplies the buffer abilities only
+/// for these.
+pub trait BufferElement {}
+impl BufferElement for u32 {}
+impl BufferElement for i32 {}
+impl BufferElement for bool {}
+
+/// The GPU root effect. A GPU entry receives its capabilities from it by
+/// declaring them in `uses`; nothing else can create one.
+pub struct Host { unsafe seal: Private }
+
+struct Private {}
+
+impl Invocation for Host {
+    fn global_x(self) -> u32 {
+        sys_gpu_global_x()
+    }
+}
+
+impl<const SLOT: usize, T: BufferElement> ReadBuffer<SLOT, T> for Host {
+    fn load(self, _ index: usize) -> T {
+        sys_gpu_load<T>(SLOT, index)
+    }
+    fn len(self) -> usize {
+        sys_gpu_len(SLOT)
+    }
+}
+
+impl<const SLOT: usize, T: BufferElement> WriteBuffer<SLOT, T> for Host {
+    fn store(mut self, _ index: usize, _ value: T) {
+        sys_gpu_store<T>(SLOT, index, value)
+    }
+}

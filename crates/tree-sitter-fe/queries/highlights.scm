@@ -98,6 +98,7 @@
   "mut"
   "mut?"
   "own"
+  "recursive"
   "recv"
   "self"
   "struct"
@@ -127,7 +128,9 @@
 
 (string_literal) @string
 (byte_literal) @string
+(byte_string_literal) @string
 (escape_sequence) @string.escape
+(byte_escape_sequence) @string.escape
 (integer_literal) @number
 (boolean_literal) @constant
 

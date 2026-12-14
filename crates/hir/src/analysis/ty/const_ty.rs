@@ -412,6 +412,17 @@ pub fn evaluate_type_level_int_const_expr<'db>(
     expr: ConstExprId<'db>,
     expected_ty: TyId<'db>,
 ) -> Option<ConstTyId<'db>> {
+    evaluate_type_level_int_const_expr_into(db, expr, expected_ty, &mut EvidenceBuilder::default())
+}
+
+/// `evaluate_type_level_int_const_expr`, adding the evidence of a forced value
+/// to `evidence`.
+fn evaluate_type_level_int_const_expr_into<'db>(
+    db: &'db dyn HirAnalysisDb,
+    expr: ConstExprId<'db>,
+    expected_ty: TyId<'db>,
+    evidence: &mut EvidenceBuilder<'db>,
+) -> Option<ConstTyId<'db>> {
     if !matches!(
         expr.data(db),
         ConstExpr::ArithBinOp { .. }
@@ -423,7 +434,11 @@ pub fn evaluate_type_level_int_const_expr<'db>(
         return None;
     }
     let term = ConstTyId::new(db, ConstTyData::Abstract(expr, expected_ty));
-    match force_const_term_value(db, term, CtfeConfig::default(), SemOrigin::Synthetic).outcome {
+    let forced = force_const_term_value(db, term, CtfeConfig::default(), SemOrigin::Synthetic);
+    if matches!(forced.outcome, EvalOutcome::Ready(_)) {
+        evidence.union(db, forced.evidence);
+    }
+    match forced.outcome {
         EvalOutcome::Ready(value) => Some(const_ty_from_sem_const(db, value.value())),
         EvalOutcome::Blocked(_) | EvalOutcome::Failed(_) => None,
     }
@@ -957,6 +972,18 @@ pub fn evaluate_type_level_const_expr<'db>(
     expected_ty: TyId<'db>,
     env: ConstCanonEnv<'db>,
 ) -> Option<ConstTyId<'db>> {
+    evaluate_type_level_const_expr_into(db, expr, expected_ty, env, &mut EvidenceBuilder::default())
+}
+
+/// `evaluate_type_level_const_expr`, adding the evidence of a forced value to
+/// `evidence`.
+fn evaluate_type_level_const_expr_into<'db>(
+    db: &'db dyn HirAnalysisDb,
+    expr: ConstExprId<'db>,
+    expected_ty: TyId<'db>,
+    env: ConstCanonEnv<'db>,
+    evidence: &mut EvidenceBuilder<'db>,
+) -> Option<ConstTyId<'db>> {
     let expr = canonicalize_const_expr_for_mode(db, expr, env, ConstCanonMode::Identity);
     if expr.is_opaque_extern(db) {
         return None;
@@ -969,7 +996,11 @@ pub fn evaluate_type_level_const_expr<'db>(
         }
         _ => (SemOrigin::Synthetic, None),
     };
-    match force_const_term_value(db, term, CtfeConfig::default(), origin).outcome {
+    let forced = force_const_term_value(db, term, CtfeConfig::default(), origin);
+    if matches!(forced.outcome, EvalOutcome::Ready(_)) {
+        evidence.union(db, forced.evidence);
+    }
+    match forced.outcome {
         EvalOutcome::Ready(value) => Some(const_ty_from_sem_const(db, value.value())),
         EvalOutcome::Blocked(_) => None,
         EvalOutcome::Failed(failure) => Some(ConstTyId::invalid(
@@ -988,18 +1019,32 @@ pub(crate) fn evaluate_type_level_const_ty<'db>(
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
 ) -> ConstTyId<'db> {
+    evaluate_type_level_const_ty_into(db, const_ty, expected_ty, &mut EvidenceBuilder::default())
+}
+
+/// `evaluate_type_level_const_ty`, adding the evidence of the unsafe code the
+/// evaluation used to `evidence`. Only an evaluation that finished with a value
+/// counts, as for a condition.
+pub(crate) fn evaluate_type_level_const_ty_into<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_ty: ConstTyId<'db>,
+    expected_ty: Option<TyId<'db>>,
+    evidence: &mut EvidenceBuilder<'db>,
+) -> ConstTyId<'db> {
     // An implicit view describes access at the use site, not the const's value.
     let ty = const_ty.ty(db);
     let const_ty = const_ty.with_ty(db, ty.as_view(db).unwrap_or(ty));
     let expected_ty = expected_ty.map(|ty| ty.as_view(db).unwrap_or(ty));
-    let evaluated = const_ty.evaluate(db, expected_ty);
+    let evaluated = const_ty.evaluate_with_evidence(db, expected_ty);
+    evidence.union(db, evaluated.evidence);
+    let evaluated = evaluated.value;
     let ConstTyData::Abstract(expr, ty) = evaluated.data(db) else {
         return evaluated;
     };
     let concrete = if let Some(env) = const_canon_env(db, evaluated) {
-        evaluate_type_level_const_expr(db, *expr, *ty, env)
+        evaluate_type_level_const_expr_into(db, *expr, *ty, env, evidence)
     } else {
-        evaluate_type_level_int_const_expr(db, *expr, *ty)
+        evaluate_type_level_int_const_expr_into(db, *expr, *ty, evidence)
     };
     concrete.unwrap_or(evaluated)
 }
@@ -2359,6 +2404,11 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
 ) -> InvalidCause<'db> {
     let diagnostic_recovery = owner.scope().top_mod(db).stage(db).is_diagnostics();
     let (owner, root_err, origin) = root_ctfe_error(db, owner, &err);
+    // A cycle through typing carries no body or expression: it is reported
+    // where the type is written.
+    if matches!(root_err, CtfeError::TypingCycle { .. }) {
+        return InvalidCause::TypeLoweringCycle;
+    }
     if diagnostic_recovery
         && let CtfeError::PendingProvider { request, .. } | CtfeError::DeclaredOnly { request, .. } =
             root_err
@@ -2426,6 +2476,9 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
             request: *request,
         },
         CtfeError::NotConstEvaluable { .. } => InvalidCause::ConstEvalUnsupported { body, expr },
+        CtfeError::TypingCycle { .. } => {
+            unreachable!("a typing cycle is named before the body is read")
+        }
         CtfeError::CalleeError { .. } => {
             unreachable!("root_ctfe_error must unwrap callee failures")
         }
@@ -2484,7 +2537,8 @@ pub(crate) fn root_ctfe_error<'a, 'db>(
         | CtfeError::UninitializedLocal { origin }
         | CtfeError::StepLimitExceeded { origin }
         | CtfeError::RecursionLimitExceeded { origin }
-        | CtfeError::RecursiveConst { origin } => (owner, err, *origin),
+        | CtfeError::RecursiveConst { origin }
+        | CtfeError::TypingCycle { origin } => (owner, err, *origin),
     }
 }
 

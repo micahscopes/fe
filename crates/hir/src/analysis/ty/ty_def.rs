@@ -3,7 +3,7 @@
 use crate::{
     hir_def::{
         Body, Enum, ExprId, GenericParamOwner, IdentId, ItemKind, ModeMarker, PathId, Struct,
-        Trait, TypeAlias as HirTypeAlias, VariantKind,
+        Trait, TypeAlias as HirTypeAlias, TypeFnDef, VariantKind,
         prim_ty::{IntTy as HirIntTy, PrimTy as HirPrimTy, UintTy as HirUintTy},
         scope_graph::ScopeId,
     },
@@ -238,6 +238,9 @@ impl<'db> TyId<'db> {
                         return contract.top_mod(db).ingot(db).into();
                     }
                     TyData::TyBase(TyBase::Func(def)) => return def.ingot(db).into(),
+                    TyData::TyBase(TyBase::TypeFn(def)) => {
+                        return def.top_mod(db).ingot(db).into();
+                    }
                     TyData::TyBase(TyBase::Closure(_)) => return None,
                     TyData::TyBase(TyBase::TraitFamily(family)) => {
                         return Some(family.trait_(db).ingot(db));
@@ -254,6 +257,7 @@ impl<'db> TyId<'db> {
             TyData::TyBase(TyBase::Adt(adt)) => adt.ingot(db).into(),
             TyData::TyBase(TyBase::Contract(contract)) => contract.top_mod(db).ingot(db).into(),
             TyData::TyBase(TyBase::Func(def)) => def.ingot(db).into(),
+            TyData::TyBase(TyBase::TypeFn(def)) => def.top_mod(db).ingot(db).into(),
             TyData::TyBase(TyBase::Closure(_)) => None,
             TyData::TyApp(lhs, _) => lhs.ingot(db),
             // Projection types don't have a single defining ingot, but we still want an ingot
@@ -310,7 +314,9 @@ impl<'db> TyId<'db> {
         self.flags(db).contains(TyFlags::HAS_VAR)
     }
 
-    /// Returns whether this type contains an unresolved trait projection.
+    /// Returns whether this type contains an unresolved trait projection or a
+    /// full application of a recursive type fn, which normalization may
+    /// rewrite.
     pub fn has_projection(self, db: &dyn HirAnalysisDb) -> bool {
         self.flags(db).contains(TyFlags::HAS_PROJECTION)
     }
@@ -676,6 +682,12 @@ impl<'db> TyId<'db> {
         Self::new(db, TyData::TyBase(TyBase::Contract(contract)))
     }
 
+    /// The unapplied recursive type fn `def`; only its full applications are
+    /// types.
+    pub(crate) fn type_fn(db: &'db dyn HirAnalysisDb, def: TypeFnDef<'db>) -> Self {
+        Self::new(db, TyData::TyBase(TyBase::TypeFn(def)))
+    }
+
     // TODO: Add semantic view and restrict visibility
     pub fn func(db: &'db dyn HirAnalysisDb, func: CallableDef<'db>) -> Self {
         Self::new(db, TyData::TyBase(TyBase::Func(func)))
@@ -1001,6 +1013,7 @@ impl<'db> TyId<'db> {
             TyData::TyBase(TyBase::Adt(adt)) => Some(adt.scope(db)),
             TyData::TyBase(TyBase::Contract(c)) => Some(c.scope()),
             TyData::TyBase(TyBase::Func(func)) => Some(func.scope()),
+            TyData::TyBase(TyBase::TypeFn(def)) => Some(def.scope()),
             TyData::TyBase(TyBase::Closure(_) | TyBase::Prim(..) | TyBase::Shape(_)) => None,
             TyData::ConstTy(const_ty) => match const_ty.data(db) {
                 ConstTyData::TyVar(..) => None,
@@ -1029,6 +1042,7 @@ impl<'db> TyId<'db> {
             TyData::TyBase(TyBase::Adt(adt)) => Some(adt.name_span(db)),
             TyData::TyBase(TyBase::Contract(c)) => c.scope().name_span(db),
             TyData::TyBase(TyBase::Func(func)) => Some(func.name_span()),
+            TyData::TyBase(TyBase::TypeFn(def)) => Some(def.span().name().into()),
             TyData::TyBase(TyBase::Closure(_) | TyBase::Prim(_) | TyBase::Shape(_)) => None,
 
             TyData::ConstTy(ty) => match ty.data(db) {
@@ -1305,6 +1319,10 @@ impl<'db> TyId<'db> {
         base
     }
 
+    /// Kept out of line: an invalid type is the error path of lowering, path
+    /// resolution and folding, which recurse once per nesting level of a type,
+    /// and interning it inline puts its temporaries in each of their frames.
+    #[inline(never)]
     pub fn invalid(db: &'db dyn HirAnalysisDb, cause: InvalidCause<'db>) -> Self {
         Self::new(db, TyData::Invalid(cause))
     }
@@ -2018,6 +2036,30 @@ pub enum InvalidCause<'db> {
     /// normalized within the limits; reported at the impl.
     DivergentAssocTy,
 
+    /// An application of a recursive type fn whose definition is invalid. The
+    /// definition reports its own error, so uses report nothing more.
+    ComputedTypeDefinitionInvalid,
+
+    /// Computing this application of a recursive type fn needed its own result,
+    /// through a const payload or an associated type.
+    ComputedTypeCycle,
+
+    /// Unfolding a recursive type fn reached an application that does not meet
+    /// one of its `where` conditions.
+    ComputedTypeRequirement {
+        application: TyId<'db>,
+        predicate: Body<'db>,
+        failure: crate::analysis::ty::ty_check::RequirementFailure<'db>,
+    },
+
+    /// OWED D3: not yet supported. Unfolding a recursive type fn evaluated a
+    /// condition or a const payload that used the unsafe code of `author`. The
+    /// evidence of an unfolding is not carried to the uses of the application, so
+    /// the use cannot be checked against its package grants.
+    ComputedTypeEvidence {
+        author: Ingot<'db>,
+    },
+
     // TraitConstraintNotSat(PredicateId),
     ParseError,
 
@@ -2037,6 +2079,22 @@ pub enum InvalidCause<'db> {
 }
 
 impl<'db> InvalidCause<'db> {
+    /// Whether this cause names a cycle through typing: a type, or a constant
+    /// in a type, whose resolution needs itself. Evaluation refuses a body
+    /// whose types carry one as `CtfeError::TypingCycle`, so the refusal is
+    /// the same in every fixpoint iteration whichever query heads the cycle.
+    ///
+    /// Evaluation does not say which of the two it met, so a use that is not
+    /// an application of a type function reports either as the lowering
+    /// cycle (3-0038); applications of type functions report the computed
+    /// type cycle (3-0079).
+    pub(crate) fn is_typing_cycle(&self) -> bool {
+        matches!(
+            self,
+            InvalidCause::TypeLoweringCycle | InvalidCause::ComputedTypeCycle
+        )
+    }
+
     /// An evaluation fault with the expression it occurred at and its label.
     /// Type checking reports faults in instantiated call return types and
     /// leaves other specialized layouts to concrete demand; any other invalid
@@ -2245,6 +2303,10 @@ impl InvalidCause<'_> {
             InvalidCause::TypeLoweringCycle => "TypeLoweringCycle".into(),
             InvalidCause::TypeNormalizationLimit => "TypeNormalizationLimit".into(),
             InvalidCause::DivergentAssocTy => "DivergentAssocTy".into(),
+            InvalidCause::ComputedTypeDefinitionInvalid => "ComputedTypeDefinitionInvalid".into(),
+            InvalidCause::ComputedTypeCycle => "ComputedTypeCycle".into(),
+            InvalidCause::ComputedTypeRequirement { .. } => "ComputedTypeRequirement".into(),
+            InvalidCause::ComputedTypeEvidence { .. } => "ComputedTypeEvidence".into(),
             InvalidCause::Family(fault) => fault.describe(db),
         }
     }
@@ -2807,6 +2869,9 @@ pub enum TyBase<'db> {
     Contract(crate::hir_def::Contract<'db>),
     Func(CallableDef<'db>),
     Closure(ClosureTy<'db>),
+    /// A recursive type fn. Its full applications unfold during
+    /// normalization; a partial application is not a type.
+    TypeFn(TypeFnDef<'db>),
     Shape(ShapeCon),
     /// The head of a trait family, `trait Name<..>`. It is applied by
     /// `TyApp` to the arguments written after the subject, to the values of
@@ -3117,7 +3182,10 @@ impl<'db> TyBase<'db> {
             Self::Shape(ShapeCon::Value) => "value".to_string(),
             Self::Shape(ShapeCon::Carrier) => "carrier".to_string(),
             Self::Shape(ShapeCon::Params(_)) => "()".to_string(),
-
+            Self::TypeFn(def) => def
+                .name(db)
+                .to_opt()
+                .map_or_else(|| "<unknown>".to_string(), |name| name.data(db).to_string()),
             Self::TraitFamily(family) => family.render(db, &family.display_name(db), &[]),
         }
     }
@@ -3340,6 +3408,7 @@ impl<'db> HasKind<'db> for TyBase<'db> {
             TyBase::Func(func) => func.kind(db),
             TyBase::Closure(_) => Kind::Star,
             TyBase::Shape(con) => con.kind(),
+            TyBase::TypeFn(def) => def.kind(db),
             TyBase::TraitFamily(family) => family.kind(db),
         }
     }
@@ -3364,8 +3433,11 @@ impl<'db> HasKind<'db> for PrimTy {
     }
 }
 
-fn kind_from_params<'db>(db: &'db dyn HirAnalysisDb, params: &[TyId<'db>]) -> Kind<'db> {
-    let mut kind = Kind::Star;
+fn kind_from_params_with_ret<'db>(
+    db: &'db dyn HirAnalysisDb,
+    params: &[TyId<'db>],
+    mut kind: Kind<'db>,
+) -> Kind<'db> {
     for param in params.iter().rev() {
         kind = if let Some(const_ty) = param.const_ty_ty(db) {
             let const_ty = (!const_ty.has_invalid(db)).then_some(const_ty);
@@ -3378,9 +3450,27 @@ fn kind_from_params<'db>(db: &'db dyn HirAnalysisDb, params: &[TyId<'db>]) -> Ki
     kind
 }
 
+fn kind_from_params<'db>(db: &'db dyn HirAnalysisDb, params: &[TyId<'db>]) -> Kind<'db> {
+    kind_from_params_with_ret(db, params, Kind::Star)
+}
+
 impl<'db> HasKind<'db> for AdtDef<'db> {
     fn kind(&self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
         kind_from_params(db, self.params(db))
+    }
+}
+
+impl<'db> HasKind<'db> for TypeFnDef<'db> {
+    fn kind(&self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
+        let ret_kind = self
+            .ret_kind(db)
+            .to_opt()
+            .map_or(Kind::Star, |kind| super::ty_lower::lower_kind(&kind));
+        kind_from_params_with_ret(
+            db,
+            collect_generic_params(db, (*self).into()).params(db),
+            ret_kind,
+        )
     }
 }
 
@@ -3681,9 +3771,20 @@ pub(crate) fn ty_flags<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyFlag
         }
     }
 
+    // A full application of a recursive type fn reduces during normalization,
+    // as a projection does.
+    let is_computed_application = || {
+        matches!(ty.data(db), TyData::TyApp(..)) && {
+            let (base, args) = ty.decompose_ty_app(db);
+            matches!(base.data(db), TyData::TyBase(TyBase::TypeFn(def))
+                if args.len() >= collect_generic_params(db, (*def).into()).params(db).len())
+        }
+    };
     let mut collector = Collector {
         db,
-        flags: if matches!(ty.data(db), TyData::AssocTy(_) | TyData::QualifiedTy(_)) {
+        flags: if matches!(ty.data(db), TyData::AssocTy(_) | TyData::QualifiedTy(_))
+            || is_computed_application()
+        {
             TyFlags::HAS_PROJECTION
         } else {
             TyFlags::empty()

@@ -29,6 +29,9 @@ pub enum SyntaxKind {
     /// b'x'
     #[regex(r"b'([^'\\\n\r]|\\[^\n\r])*'")]
     Byte,
+    /// b"MyBytes"
+    #[token("b\"", lex_byte_string)]
+    ByteString,
     /// `(`
     #[token("(")]
     LParen,
@@ -452,6 +455,20 @@ pub enum SyntaxKind {
     Enum,
     /// `type Foo = i32`
     TypeAlias,
+    /// `recursive type fn Tree<T, const N: usize>() -> * { match N { .. } }`
+    RecursiveTypeFn,
+    /// `-> *` return kind of a recursive type fn
+    TypeFnRetKind,
+    /// `{ match N { .. } }` body of a recursive type fn
+    TypeFnBody,
+    /// `match N { .. }` in a recursive type fn body
+    TypeFnMatch,
+    /// arms of a recursive type fn match
+    TypeFnArmList,
+    /// `0 => Leaf` arm of a recursive type fn match
+    TypeFnArm,
+    /// `0` or `_` pattern of a recursive type fn arm
+    TypeFnArmPat,
     /// `impl Foo { .. }`
     Impl,
     /// `{ fn ... }`
@@ -621,6 +638,7 @@ impl SyntaxKind {
             SyntaxKind::Int
                 | SyntaxKind::String
                 | SyntaxKind::Byte
+                | SyntaxKind::ByteString
                 | SyntaxKind::TrueKw
                 | SyntaxKind::FalseKw
         )
@@ -656,6 +674,7 @@ impl SyntaxKind {
             SyntaxKind::Int => "integer",
             SyntaxKind::String => "string literal",
             SyntaxKind::Byte => "byte literal",
+            SyntaxKind::ByteString => "byte string literal",
             SyntaxKind::LParen => "`(`",
             SyntaxKind::RParen => "`)`",
             SyntaxKind::Dollar => "`$`",
@@ -839,6 +858,13 @@ impl SyntaxKind {
             SyntaxKind::MsgVariantList => "message variants",
             SyntaxKind::Enum => "enum definition",
             SyntaxKind::TypeAlias => "type alias",
+            SyntaxKind::RecursiveTypeFn => "recursive type fn",
+            SyntaxKind::TypeFnRetKind => "recursive type fn return kind",
+            SyntaxKind::TypeFnBody => "recursive type fn body",
+            SyntaxKind::TypeFnMatch => "recursive type fn match",
+            SyntaxKind::TypeFnArmList => "recursive type fn arms",
+            SyntaxKind::TypeFnArm => "recursive type fn arm",
+            SyntaxKind::TypeFnArmPat => "recursive type fn pattern",
             SyntaxKind::Impl => "`impl` block",
             SyntaxKind::ImplItemList => "`impl` item list",
             SyntaxKind::Trait => "trait definition",
@@ -911,6 +937,7 @@ impl SyntaxKind {
                 | SyntaxKind::Int
                 | SyntaxKind::String
                 | SyntaxKind::Byte
+                | SyntaxKind::ByteString
                 | SyntaxKind::LParen
                 | SyntaxKind::RParen
                 | SyntaxKind::LBrace
@@ -999,4 +1026,23 @@ impl From<SyntaxKind> for rowan::SyntaxKind {
     fn from(kind: SyntaxKind) -> Self {
         Self(kind as u16)
     }
+}
+
+/// Lexes the body and closing quote of a byte string literal starting after `b"`.
+/// Unterminated literals consume to EOF so the parser diagnoses the literal directly
+/// rather than splitting `b` as an identifier and `"` as an invalid token.
+fn lex_byte_string(lexer: &mut logos::Lexer<'_, SyntaxKind>) {
+    let rem = lexer.remainder();
+    let mut chars = rem.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '"' {
+            lexer.bump(idx + 1);
+            return;
+        }
+        if ch == '\\' && chars.next().is_none() {
+            lexer.bump(rem.len());
+            return;
+        }
+    }
+    lexer.bump(rem.len());
 }

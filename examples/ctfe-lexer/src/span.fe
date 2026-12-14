@@ -1,0 +1,113 @@
+//! Byte spans and compile-time slice comparisons over `[u8; N]`.
+
+use core::marker::Copy
+use core::ops::Eq
+
+/// Half-open byte span `[start, start + len)` into a source byte array.
+pub struct Span { pub start: usize, pub len: usize }
+
+impl Copy for Span {}
+
+impl Eq for Span {
+    const fn eq(self, _ other: Self) -> bool {
+        self.start == other.start && self.len == other.len
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+impl Span {
+    pub const fn empty() -> Self {
+        Self { start: 0, len: 0 }
+    }
+
+    pub const fn new(_ start: usize, _ len: usize) -> Self {
+        Self { start, len }
+    }
+
+    pub const fn end(self) -> usize {
+        self.start + self.len
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Returns true when the bytes at `span` inside `src` equal `expected`.
+pub const fn span_eq_bytes<const N: usize, const M: usize>(
+    _ src: [u8; N],
+    _ span: Span,
+    _ expected: [u8; M],
+) -> bool {
+    if span.len != M || span.start + span.len > N {
+        return false
+    }
+    var i: usize = 0
+    while i < M {
+        if src[span.start + i] != expected[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Returns true when two spans in `src` hold identical byte sequences.
+pub const fn spans_eq<const N: usize>(_ src: [u8; N], _ a: Span, _ b: Span) -> bool {
+    if a.len != b.len || a.end() > N || b.end() > N {
+        return false
+    }
+    var i: usize = 0
+    while i < a.len {
+        if src[a.start + i] != src[b.start + i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Word-packed ASCII identifier (up to 32 bytes) for compact compile-time tables
+/// queried at run time without retaining the full source byte buffer.
+pub struct ShortName { pub word: u256, pub len: usize }
+
+impl Copy for ShortName {}
+
+impl Eq for ShortName {
+    const fn eq(self, _ other: Self) -> bool {
+        self.len == other.len && self.word == other.word
+    }
+
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+impl ShortName {
+    pub const fn empty() -> Self {
+        Self { word: 0, len: 0 }
+    }
+
+    pub const fn from_span<const N: usize>(_ src: [u8; N], _ span: Span) -> Self {
+        var word: u256 = 0
+        let copy_len = if span.len <= 32 { span.len } else { 32 }
+        var i: usize = 0
+        while i < copy_len {
+            let shift: u256 = ((31 - i) * 8) as u256
+            word |= (src[span.start + i] as u256) << shift
+            i += 1
+        }
+        Self { word, len: copy_len }
+    }
+
+    pub const fn from_bytes<const M: usize>(_ bytes: [u8; M]) -> Self {
+        Self::from_span(bytes, Span::new(0, M))
+    }
+
+    pub const fn eq_bytes<const M: usize>(self, _ expected: [u8; M]) -> bool {
+        self == Self::from_bytes(expected)
+    }
+}

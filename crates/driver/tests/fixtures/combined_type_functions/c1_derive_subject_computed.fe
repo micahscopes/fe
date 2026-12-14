@@ -1,0 +1,29 @@
+// Combination: a derive request whose subject names a computed type.
+// Expected after the merge: exactly one error[3-0098] at `Pow2<2>` on the
+// request line; the provider does not run; no second message such as
+// "cannot resolve the requested trait and target"; no panic.
+use core::derive::Derive
+use core::meta::{Code, Item, Type, field_count}
+
+pub struct Pair<A> { pub a: A, pub b: A }
+recursive type fn Pow2<const N: usize>() -> (*) where N > 0, N < 32 {
+    match N {
+        1 => Pair<u8>
+        _ => Pair<Pow2<{N - 1}>>
+    }
+}
+pub trait Arity { const fn arity() -> usize }
+pub struct ArityDerive {}
+impl Derive<trait Arity> for ArityDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let n = field_count(ty)
+        quote { const fn arity() -> usize { ${n} } }
+    }
+}
+impl Arity for Pow2<2> with (ArityDerive)
+// Through an alias: also exactly one error[3-0098].
+type P3 = Pow2<3>
+impl Arity for P3 with (ArityDerive)
+// The unfolded spelling is an ordinary request: accepted, arity 2.
+pub struct Plain { pub a: u8, pub b: u8 }
+impl Arity for Pair<Plain> with (ArityDerive)

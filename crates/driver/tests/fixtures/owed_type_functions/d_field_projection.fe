@@ -1,0 +1,23 @@
+use core::derive::Derive
+use core::meta::{Code, Item, Type, field, field_count, field_type}
+
+pub trait Inner { const fn inner() -> usize }
+pub struct InnerDerive {}
+impl Derive<trait Inner> for InnerDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let n = field_count(field_type(field(ty, 0)))
+        quote { const fn inner() -> usize { ${n} } }
+    }
+}
+pub struct Data { pub a: u256, pub b: u256 }
+pub struct Other { pub a: u256 }
+pub trait Mk { type Out }
+impl Mk for Other { type Out = Data }
+// the field type is a projection whose value is a two-field record
+pub struct Holder { pub x: <Other as Mk>::Out }
+impl Inner for Holder with (InnerDerive)
+
+#[test]
+fn inner_is_two() {
+    assert(<Holder as Inner>::inner() == 2)
+}

@@ -4,8 +4,9 @@ use super::FileLowerCtxt;
 use crate::{
     hir_def::{
         BindingMarker, Body, BodyKind, BodySourceMap, Cond, CondId, Expr, ExprId, FuncParamName,
-        IdentId, NodeStore, Partial, Pat, PatId, PathId, QuoteOrigins, RecordPatField,
-        ReflectedFields, Stmt, StmtId, TopLevelMod, TrackedItemId, TrackedItemVariant,
+        IdentId, IntegerId, LitKind, NodeStore, Partial, Pat, PatId, PathId, QuoteOrigins,
+        RecordPatField, ReflectedFields, Stmt, StmtId, TopLevelMod, TrackedItemId,
+        TrackedItemVariant,
     },
     span::HirOrigin,
 };
@@ -126,6 +127,23 @@ impl<'db> Body<'db> {
             HirOrigin::Expanded(SyntaxNodePtr::new(arg.syntax())),
         );
         ctxt.build(None, expr, BodyKind::Anonymous)
+    }
+
+    /// An anonymous body holding a synthetic `usize` literal, used for lowered
+    /// array repeat lengths such as empty byte string literals (`b""`).
+    pub(super) fn lower_synthetic_usize(
+        f_ctxt: &mut FileLowerCtxt<'db>,
+        value: usize,
+        ptr: SyntaxNodePtr,
+    ) -> Self {
+        let id = f_ctxt.joined_id(TrackedItemVariant::NamelessBody);
+        let mut ctxt = BodyCtxt::new(f_ctxt, id);
+        let db = ctxt.f_ctxt.db();
+        let expr = ctxt.push_expr(
+            Expr::Lit(LitKind::Int(IntegerId::from_usize(db, value))),
+            HirOrigin::Expanded(ptr),
+        );
+        ctxt.build_with_origin(HirOrigin::Expanded(ptr), expr, BodyKind::Anonymous)
     }
 
     /// A body that binds `params`, if it has any.
@@ -569,12 +587,21 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
     }
 
     pub(super) fn build(
-        mut self,
+        self,
         ast: Option<&ast::Expr>,
         body_expr: ExprId,
         body_kind: BodyKind,
     ) -> Body<'db> {
         let origin = ast.map_or(HirOrigin::None, HirOrigin::raw);
+        self.build_with_origin(origin, body_expr, body_kind)
+    }
+
+    pub(super) fn build_with_origin(
+        mut self,
+        origin: HirOrigin<ast::Expr>,
+        body_expr: ExprId,
+        body_kind: BodyKind,
+    ) -> Body<'db> {
         let quote_origins = self.take_quote_origins();
         let body = Body::new(
             self.f_ctxt.db(),

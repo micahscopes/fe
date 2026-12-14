@@ -50,6 +50,7 @@ fn pre_contract_passes(
     pass_manager.add_module_pass("Import", Box::new(ImportAnalysisPass {}));
     pass_manager.add_module_pass("AdtDef", Box::new(AdtDefAnalysisPass {}));
     pass_manager.add_module_pass("TypeAlias", Box::new(TypeAliasAnalysisPass {}));
+    pass_manager.add_module_pass("TypeFn", Box::new(ty::type_fn::TypeFnAnalysisPass {}));
     pass_manager.add_module_pass("Trait", Box::new(trait_pass));
     pass_manager.add_module_pass("Impl", Box::new(ImplAnalysisPass {}));
     pass_manager.add_module_pass("ImplTrait", Box::new(impl_trait_pass));

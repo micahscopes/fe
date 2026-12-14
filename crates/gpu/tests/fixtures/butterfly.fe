@@ -1,0 +1,77 @@
+// One radix-2 butterfly over p = 2013265921 in Montgomery form with R = 2^32:
+// (a, b, w) -> (a + b*w, a - b*w) modulo p. The 64-bit product is built from
+// four 16-bit partial products with wrapping 32-bit operations.
+
+use core::ops::{WrappingAdd, WrappingMul, WrappingSub}
+
+const P: u32 = 2013265921
+const NEG_P_INV: u32 = 2013265919
+const HALF_BITS: u32 = 16
+const HALF_BASE: u32 = 65536
+const HALF_MASK: u32 = 65535
+
+struct Pair {
+    a: u32,
+    b: u32,
+}
+
+struct Wide {
+    lo: u32,
+    hi: u32,
+}
+
+fn wide_product(_ left: u32, _ right: u32) -> Wide {
+    let left_low = left & HALF_MASK
+    let left_high = left >> HALF_BITS
+    let right_low = right & HALF_MASK
+    let right_high = right >> HALF_BITS
+    let low_low = left_low.wrapping_mul(right_low)
+    let low_high = left_low.wrapping_mul(right_high)
+    let high_low = left_high.wrapping_mul(right_low)
+    let high_high = left_high.wrapping_mul(right_high)
+    let middle = (low_low >> HALF_BITS)
+        .wrapping_add(low_high & HALF_MASK)
+        .wrapping_add(high_low & HALF_MASK)
+    Wide {
+        lo: (low_low & HALF_MASK) | ((middle & HALF_MASK) << HALF_BITS),
+        hi: high_high
+            .wrapping_add(low_high >> HALF_BITS)
+            .wrapping_add(high_low >> HALF_BITS)
+            .wrapping_add(middle >> HALF_BITS),
+    }
+}
+
+fn canonicalize(_ value: u32) -> u32 {
+    let low = (value & HALF_MASK).wrapping_add(HALF_BASE).wrapping_sub(P & HALF_MASK)
+    let low_no_borrow = low >> HALF_BITS
+    let high = (value >> HALF_BITS)
+        .wrapping_add(HALF_BASE)
+        .wrapping_sub(P >> HALF_BITS)
+        .wrapping_sub((1 as u32).wrapping_sub(low_no_borrow))
+    let high_no_borrow = high >> HALF_BITS
+    value.wrapping_sub(high_no_borrow.wrapping_mul(P))
+}
+
+fn add_word_carry(_ left: u32, _ right: u32) -> u32 {
+    let low = (left & HALF_MASK).wrapping_add(right & HALF_MASK)
+    let high = (left >> HALF_BITS)
+        .wrapping_add(right >> HALF_BITS)
+        .wrapping_add(low >> HALF_BITS)
+    high >> HALF_BITS
+}
+
+fn montgomery_mul(_ left: u32, _ right: u32) -> u32 {
+    let product = wide_product(left, right)
+    let m = product.lo.wrapping_mul(NEG_P_INV)
+    let reduction = wide_product(m, P)
+    let carry = add_word_carry(product.lo, reduction.lo)
+    let candidate = product.hi.wrapping_add(reduction.hi).wrapping_add(carry)
+    canonicalize(candidate)
+}
+
+pub fn butterfly(x: Pair, w: u32) -> Pair {
+    let t = montgomery_mul(x.b, w)
+    let sum = canonicalize(x.a.wrapping_add(t))
+    let diff = canonicalize(x.a.wrapping_add(P).wrapping_sub(t))
+    Pair { a: sum, b: diff }
+}

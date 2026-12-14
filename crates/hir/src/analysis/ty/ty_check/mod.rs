@@ -7,7 +7,8 @@ pub use const_requirements::{
     admit_header_type_application,
 };
 pub(crate) use const_requirements::{
-    check_declared_type_requirements, declared_requirement_evidence, retained_bound_requirements,
+    StepCheck, check_declared_type_requirements, declared_requirement_evidence,
+    retained_bound_requirements, type_fn_step, type_fn_step_var_blocked,
     written_generated_interface_evidence, written_generated_interface_type_check,
     written_module_provider_check, written_module_provider_evidence, written_provider_evidence,
     written_provider_type_check, written_type_bounds, written_type_consts,
@@ -735,6 +736,7 @@ fn where_predicate_plan<'db>(
         }
         WhereClauseOwner::Struct(record) => Some(GenericParamOwner::Struct(record)),
         WhereClauseOwner::Enum(enum_) => Some(GenericParamOwner::Enum(enum_)),
+        WhereClauseOwner::TypeFn(def) => Some(GenericParamOwner::TypeFn(def)),
         _ => None,
     };
     // Inherent method parameter lists include their impl's generic parameters.
@@ -898,10 +900,45 @@ fn const_predicate_outcome_diag<'db>(
         }
         ConditionOutcome::NotBool => unknown(),
         ConditionOutcome::Blocked(info) => blocked_condition_diag(db, predicate, &info),
+        ConditionOutcome::Failed(
+            InvalidCause::ComputedTypeRequirement { .. }
+            | InvalidCause::ComputedTypeDefinitionInvalid,
+        ) => return None,
         ConditionOutcome::Failed(cause) => {
-            failed_condition_diag(db, predicate, cause).unwrap_or_else(unknown)
+            if let Some(diag) = failed_condition_diag(db, predicate, cause.clone()) {
+                diag
+            } else if cause == InvalidCause::Other
+                && predicate_has_reported_computed_type_failure(db, predicate)
+            {
+                return None;
+            } else {
+                unknown()
+            }
         }
     })
+}
+
+/// Whether `predicate` failed evaluation because of a computed-type error
+/// already reported elsewhere (an invalid recursive type function declaration,
+/// or a written computed type whose unmet condition `written_type_check`
+/// already reported on `predicate`).
+fn predicate_has_reported_computed_type_failure<'db>(
+    db: &'db dyn HirAnalysisDb,
+    predicate: Body<'db>,
+) -> bool {
+    let owner = BodyOwner::const_predicate(db, predicate);
+    let key = SemanticInstanceKey::of(
+        db,
+        owner,
+        GenericSubst::none(db),
+        EffectProviderSubst::empty(db),
+        ImplEnv::empty(db, owner.scope()),
+        EvidenceList::none(db),
+    );
+    let instance = SemanticInstance::new(db, key);
+    instance.has_computed_type_def_invalid(db)
+        || (instance.has_computed_type_requirement(db)
+            && !const_requirements::written_type_check(db, ItemKind::Body(predicate)).is_empty())
 }
 
 /// Whether a const predicate is a lone path that names a type, as in `where T`.
@@ -1417,8 +1454,7 @@ fn infer_body_cycle_initial<'db>(
     _: salsa::Id,
     key: BodyInferenceKey<'db>,
 ) -> (Vec<FuncBodyDiag<'db>>, TypedBody<'db>) {
-    let mut typed = TypedBody::empty(db);
-    typed.tables_mut().result_ty = TyId::invalid(db, InvalidCause::TypeLoweringCycle);
+    let typed = TypedBody::empty_lowering_cycle(db);
     let span = key
         .owner(db)
         .body(db)
@@ -1432,23 +1468,61 @@ fn infer_body_cycle_initial<'db>(
     )
 }
 
-/// Whether inference met a type lowering cycle, in the body or in the
-/// result type it checks the body against. Its typed body is then a
-/// provisional fixpoint value, which compile-time evaluation must not run:
-/// a value computed from it could make the cycle converge on a success.
-pub(crate) fn inference_met_lowering_cycle<'db>(
+/// Whether inference met a cycle through typing: a lowering cycle in its
+/// diagnostics, the placeholder of a body still being typed, or a type it
+/// recorded that names such a cycle anywhere in it. Its typed body is then a
+/// provisional fixpoint value, and evaluating that body is part of the cycle,
+/// which compile-time evaluation must not run: a value computed from it could
+/// make the cycle converge on a success.
+pub(crate) fn inference_met_typing_cycle<'db>(
     db: &'db dyn HirAnalysisDb,
     (diags, typed_body): &(Vec<FuncBodyDiag<'db>>, TypedBody<'db>),
 ) -> bool {
+    // Both cycles that `InvalidCause::is_typing_cycle` names: a type written in
+    // the body, such as a `size_of` argument, can be a computed application
+    // whose unfolding needs this body's evaluation.
     diags.iter().any(|diag| {
         matches!(
             diag,
-            FuncBodyDiag::Ty(TyDiagCollection::Ty(TyLowerDiag::TypeLoweringCycle(_)))
+            FuncBodyDiag::Ty(TyDiagCollection::Ty(
+                TyLowerDiag::TypeLoweringCycle(_) | TyLowerDiag::ComputedTypeCycle(_)
+            ))
         )
-    }) || matches!(
-        typed_body.result_ty().invalid_cause(db),
-        Some(InvalidCause::TypeLoweringCycle)
-    )
+    }) || typed_body.is_cycle_placeholder(db)
+        || names_typing_cycle(db, typed_body.result_ty())
+        || typed_body.body().is_some_and(|body| {
+            body.exprs(db)
+                .iter()
+                .any(|(expr, _)| names_typing_cycle(db, typed_body.expr_ty(db, expr)))
+                || body
+                    .pats(db)
+                    .iter()
+                    .any(|(pat, _)| names_typing_cycle(db, typed_body.pat_ty(db, pat)))
+        })
+}
+
+/// Whether any invalid cause inside `ty`, not only the first reportable one,
+/// is a cycle through typing.
+pub(crate) fn names_typing_cycle<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    struct TypingCycleVisitor<'db> {
+        db: &'db dyn HirAnalysisDb,
+        found: bool,
+    }
+    impl<'db> TyVisitor<'db> for TypingCycleVisitor<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+        fn visit_invalid(&mut self, cause: &InvalidCause<'db>) {
+            self.found |= cause.is_typing_cycle();
+        }
+    }
+
+    if !ty.has_invalid(db) {
+        return false;
+    }
+    let mut visitor = TypingCycleVisitor { db, found: false };
+    visitor.visit_ty(ty);
+    visitor.found
 }
 
 /// Forces evaluation of a const item's value and reports failures
@@ -2123,7 +2197,9 @@ struct CandidateFit<'db> {
     ret_ty: Option<TyId<'db>>,
 }
 
-/// Whether a projection or const computation in `ty` still waits on inference.
+/// Whether a projection, a computed application or a const computation in `ty`
+/// still waits on inference. A computed application that an inference
+/// variable blocks is not known yet, as a projection on one is not.
 fn depends_on_type_inference<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
     struct Computation<'db> {
         db: &'db dyn HirAnalysisDb,
@@ -2146,7 +2222,7 @@ fn depends_on_type_inference<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> 
                         | ConstTyData::UnEvaluated { .. }
                 ),
                 TyData::AssocTy(_) | TyData::QualifiedTy(_) => true,
-                _ => false,
+                _ => super::type_fn::head_var_blocked_computed_application(self.db, ty),
             };
             if !self.found {
                 walk_ty(self, ty);
@@ -3085,6 +3161,15 @@ impl<'db> TyChecker<'db> {
                     .bound(bound_idx)
                     .trait_bound()
                     .into(),
+                GenericParamOwner::TypeFn(type_fn) => type_fn
+                    .span()
+                    .generic_params()
+                    .param(param_idx)
+                    .into_type_param()
+                    .bounds()
+                    .bound(bound_idx)
+                    .trait_bound()
+                    .into(),
                 GenericParamOwner::Impl(impl_) => impl_
                     .span()
                     .generic_params()
@@ -3135,6 +3220,14 @@ impl<'db> TyChecker<'db> {
                     .trait_bound()
                     .into(),
                 WhereClauseOwner::Enum(enum_) => enum_
+                    .span()
+                    .where_clause()
+                    .predicate(pred_idx)
+                    .bounds()
+                    .bound(bound_idx)
+                    .trait_bound()
+                    .into(),
+                WhereClauseOwner::TypeFn(type_fn) => type_fn
                     .span()
                     .where_clause()
                     .predicate(pred_idx)
@@ -3376,8 +3469,8 @@ impl<'db> TyChecker<'db> {
         }
     }
 
-    /// Retains a mismatched equality while a projection or const computation
-    /// in it still waits on inference, to decide it once other constraints
+    /// Retains a mismatched equality while a projection, computed application
+    /// or const computation in it still waits on inference, to decide it once other constraints
     /// and literal fallback settle, and otherwise reports the mismatch.
     /// Returns whether the equality was retained.
     fn retain_or_report_mismatch(&mut self, equality: env::TypeEquality<'db>) -> bool {
@@ -5934,6 +6027,18 @@ pub enum SemanticExprLowering<'db> {
 
 impl<'db> SemanticExprLowering<'db> {
     /// The callable the expression names: for a sum shape, the core method.
+    pub(super) fn callable(&self) -> &Callable<'db> {
+        match self {
+            Self::Call { callable }
+            | Self::CodeRegionIntrinsic { callable, .. }
+            | Self::ConstIntrinsic { callable, .. }
+            | Self::SumShape {
+                method: callable, ..
+            } => callable,
+        }
+    }
+
+    /// The callable the expression names: for a sum shape, the core method.
     pub(super) fn callable_mut(&mut self) -> &mut Callable<'db> {
         match self {
             Self::Call { callable }
@@ -5943,6 +6048,16 @@ impl<'db> SemanticExprLowering<'db> {
                 method: callable, ..
             } => callable,
         }
+    }
+
+    /// Every callable the expression records.
+    pub(super) fn callables(&self) -> impl Iterator<Item = &Callable<'db>> {
+        match self {
+            Self::SumShape { method, panic, .. } => [Some(method), panic.as_ref()],
+            lowering => [Some(lowering.callable()), None],
+        }
+        .into_iter()
+        .flatten()
     }
 
     /// Every callable the expression records.
@@ -6258,8 +6373,47 @@ impl<'db> TypedBody<'db> {
         Arc::ptr_eq(&self.tables, &other.tables)
     }
 
+    /// The assumptions the body's evidence names, in increasing order, each
+    /// once: those `bind_evidence` replaces. Keep in step with
+    /// `bind_evidence`: an assumption not listed here is never read.
+    pub(crate) fn named_assumptions(&self, db: &'db dyn HirAnalysisDb) -> Vec<u32> {
+        let tables = &self.tables;
+        let mut named = Vec::new();
+        for callable in tables
+            .semantic_expr_lowering
+            .values()
+            .flat_map(SemanticExprLowering::callables)
+        {
+            callable.collect_assumptions(db, &mut named);
+        }
+        for plan in tables.for_loop_plans.values().flatten() {
+            for call in &plan.calls {
+                call.callable.collect_assumptions(db, &mut named);
+            }
+        }
+        for const_ref in tables.const_refs.values().flatten() {
+            if let ConstRef::TraitConst {
+                evidence,
+                bound_evidence,
+                ..
+            } = const_ref
+            {
+                if let Some(evidence) = evidence {
+                    evidence.collect_assumptions(db, &mut named);
+                }
+                if let Some(bound_evidence) = bound_evidence {
+                    bound_evidence.collect_assumptions(db, &mut named);
+                }
+            }
+        }
+        named.sort_unstable();
+        named.dedup();
+        named
+    }
+
     /// Replaces the assumptions the body's evidence names with `bound`'s
-    /// proofs of them: an instance's own.
+    /// proofs of them: an instance's own. Keep in step with
+    /// `named_assumptions`: an assumption not listed there is never read.
     pub(crate) fn bind_evidence(&mut self, db: &'db dyn HirAnalysisDb, bound: EvidenceList<'db>) {
         if bound.entries(db).is_empty() {
             return;
@@ -8260,6 +8414,15 @@ impl<'db> TypedBody<'db> {
         let mut typed = Self::empty(db);
         typed.tables_mut().result_ty = TyId::invalid(db, InvalidCause::TypeLoweringCycle);
         typed
+    }
+
+    /// Whether this is the placeholder of a body whose typing is in progress.
+    pub(crate) fn is_cycle_placeholder(&self, db: &'db dyn HirAnalysisDb) -> bool {
+        self.body().is_none()
+            && matches!(
+                self.result_ty().invalid_cause(db),
+                Some(InvalidCause::TypeLoweringCycle)
+            )
     }
 
     fn empty(db: &'db dyn HirAnalysisDb) -> Self {

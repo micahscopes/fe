@@ -1,0 +1,24 @@
+// Combination: a computed type in the provider clause (OWNER DECISION D1).
+// Expected meanwhile (conservative): one located refusal at `Pick<1>` in the
+// `with (..)` clause (error[3-0098] wording "computed types are not allowed in
+// implementation headers"); the provider does not run; no panic.
+// If the owner chooses option (b) instead: accepted, arity() == 2.
+use core::derive::Derive
+use core::meta::{Code, Item, Type, field_count}
+
+pub trait Arity { const fn arity() -> usize }
+pub struct ArityDerive {}
+impl Derive<trait Arity> for ArityDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let n = field_count(ty)
+        quote { const fn arity() -> usize { ${n} } }
+    }
+}
+recursive type fn Pick<const N: usize>() -> (*) {
+    match N {
+        0 => ArityDerive
+        _ => Pick<{N - 1}>
+    }
+}
+pub struct Data { pub a: u256, pub b: u256 }
+impl Arity for Data with (Pick<1>)

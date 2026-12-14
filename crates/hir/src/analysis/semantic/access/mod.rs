@@ -444,6 +444,7 @@ fn root_owners<'db>(db: &'db dyn HirAnalysisDb, top_mod: TopLevelMod<'db>) -> Ve
             | ItemKind::Impl(_)
             | ItemKind::ImplTrait(_)
             | ItemKind::TypeAlias(_)
+            | ItemKind::TypeFn(_)
             | ItemKind::StaticAssert(_)
             | ItemKind::Use(_)
             | ItemKind::TopMod(_)

@@ -1,0 +1,3 @@
+pub unsafe const fn raw(_ n: usize) -> usize { n + 1 }
+pub const fn size(_ n: usize) -> usize { unsafe { raw(n) } }
+pub const fn ok(_ n: usize) -> bool { size(n) > 0 }

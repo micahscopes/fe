@@ -4358,6 +4358,12 @@ impl<'db> RmirEmitter<'db> {
             RuntimeBuiltinFuncKind::IntrinsicKeccak256
             | RuntimeBuiltinFuncKind::IntrinsicKeccakWords
             | RuntimeBuiltinFuncKind::Sha256Compress => return None,
+            // The adapters of `std::gpu` exist only under the gpu target, which
+            // has no runtime lowering here: none is lowered for this backend.
+            RuntimeBuiltinFuncKind::GpuGlobalX
+            | RuntimeBuiltinFuncKind::GpuLen
+            | RuntimeBuiltinFuncKind::GpuLoad
+            | RuntimeBuiltinFuncKind::GpuStore => return None,
         })
     }
 
