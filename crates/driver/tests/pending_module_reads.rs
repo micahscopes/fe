@@ -218,9 +218,8 @@ mod authored {{ pub const n: u256 = 4 }}"
         ),
         ("use ingot::made::*", "8-0101", 1),
     ] {
-        let reader = format!(
-            "const fn read_input() -> u256 {{\n    {imports}\n    let n: u256 = 5\n    n\n}}"
-        );
+        let reader =
+            format!("const fn read_input() -> u256 {{\n    {imports}\n    let n = 5\n    n\n}}");
         let handwritten = format!("{authored_prefix}\n{reader}");
         let control = add_file(&mut db, &handwritten);
         assert!(!prepare_file(&mut db, control).unwrap());
@@ -235,7 +234,7 @@ mod authored {{ pub const n: u256 = 4 }}"
         );
         let pattern_line = handwritten
             .lines()
-            .position(|line| line.trim() == "let n: u256 = 5")
+            .position(|line| line.trim() == "let n = 5")
             .unwrap()
             + 1;
         assert!(
@@ -272,7 +271,7 @@ mod authored {{ pub const n: u256 = 4 }}"
         assert_eq!(
             reads,
             [
-                generated.find("let n: u256 = 5").unwrap() + "let ".len(),
+                generated.find("let n = 5").unwrap() + "let ".len(),
                 generated.find("\n    n\n}").unwrap() + "\n    ".len(),
             ]
         );
