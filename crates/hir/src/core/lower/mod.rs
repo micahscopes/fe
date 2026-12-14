@@ -16,7 +16,7 @@ use crate::{
     hir_def::{
         AttrListId, AuthoredLocator, AuthoredScope, Body, ExprId, Func, IdentId, IntegerId,
         ItemKind, LitKind, ModuleTree, Partial, PathId, StringId, TopLevelMod, TrackedItemId,
-        TrackedItemVariant, Use, Visibility, module_tree_impl,
+        TrackedItemVariant, Use, VariantKind, Visibility, module_tree_impl,
         scope_graph::{ScopeGraph, ScopeId},
         use_tree::{UsePathId, UsePathSegment},
     },
@@ -425,7 +425,6 @@ pub(crate) fn authored_field_type<'db>(
     db: &'db dyn HirDb,
     field: crate::hir_def::AuthoredFieldType<'db>,
 ) -> Option<crate::hir_def::TypeId<'db>> {
-    use crate::hir_def::VariantKind;
     let record = field.record(db);
     let item = record.resolve(db).to_item()?;
     let ty = declared_field_type(db, item, field.variant(db), field.index(db))?;

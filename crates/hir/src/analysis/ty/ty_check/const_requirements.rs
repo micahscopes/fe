@@ -22,7 +22,6 @@ use crate::analysis::ty::{
 };
 use crate::hir_def::{GenericArg, GenericArgListId, ItemKind, UnOp, scope_graph::ScopeId};
 use crate::semantic::{constraints_for, param_env};
-use crate::span::LazySpan;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PredicateKey<'db> {
@@ -771,8 +770,12 @@ fn check_adt_declaration<'db>(
         crate::analysis::ty::adt_def::AdtRef::Enum(enum_) => WhereClauseOwner::Enum(enum_),
     };
     let adt = adt_ref.as_adt(db);
-    let mut diagnostics: Vec<FuncBodyDiag<'db>> = adt_ref
-        .diags(db)
+    let declaration_diags = if defer_pending_fields {
+        adt_ref.nominal_subject_diags(db)
+    } else {
+        adt_ref.diags(db)
+    };
+    let mut diagnostics: Vec<FuncBodyDiag<'db>> = declaration_diags
         .into_iter()
         .map(FuncBodyDiag::from)
         .collect();
@@ -786,33 +789,6 @@ fn check_adt_declaration<'db>(
         &mut used,
     ));
     diagnostics.extend(written_type_check(db, declaration.into()).iter().cloned());
-    if defer_pending_fields {
-        diagnostics.retain(|diagnostic| {
-            let read = match diagnostic {
-                FuncBodyDiag::NameRes(PathResDiag::PendingModule(read, _))
-                | FuncBodyDiag::Ty(TyDiagCollection::PathRes(PathResDiag::PendingModule(
-                    read,
-                    _,
-                ))) => read,
-                _ => return true,
-            };
-            let Some(read) = read.resolve(db) else {
-                return true;
-            };
-            // The nominal subject can be admitted before these fields are
-            // available. Structural reflection demands them explicitly, and
-            // closed-interface validation still checks the whole declaration.
-            !adt.fields(db).iter().enumerate().any(|(variant, fields)| {
-                (0..fields.num_types()).any(|field| {
-                    adt.variant_ty_span(db, variant, field)
-                        .resolve(db)
-                        .is_some_and(|span| {
-                            span.file == read.file && span.range.contains_range(read.range)
-                        })
-                })
-            })
-        });
-    }
     if !diagnostics.is_empty() {
         return Err(GroundTypeAdmissionError {
             kind: GroundTypeAdmissionKind::Declaration,
