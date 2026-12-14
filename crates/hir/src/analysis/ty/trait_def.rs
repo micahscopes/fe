@@ -6,7 +6,7 @@ use crate::{
         normalize::normalize_ty,
         trait_lower::{
             ImplSelfKey, collect_trait_impls, complete_impl_trait, complete_selected_impl,
-            lower_impl_trait_header,
+            lower_impl_trait_header, raw_impl_self_key,
         },
         trait_resolution::{GoalSatisfiability, PredicateListId, Selection},
         ty_check::{BodyOwner, diag_depends_on_param_instantiation, infer_body},
@@ -266,6 +266,7 @@ fn ingot_trait_env_cycle_initial<'db>(
     TraitEnv {
         impls: FxHashMap::default(),
         impls_by_self: FxHashMap::default(),
+        unindexed_trait_impls: Vec::new(),
         unindexed_self_impls: Vec::new(),
         ingot,
     }
@@ -931,6 +932,8 @@ pub(crate) struct TraitEnv<'db> {
     /// Syntax-only impl candidates grouped by trait definition.
     pub(crate) impls: FxHashMap<Trait<'db>, Vec<ImplTrait<'db>>>,
 
+    unindexed_trait_impls: Vec<ImplTrait<'db>>,
+
     /// Syntax-only impl candidates grouped by their nominal self-type root.
     impls_by_self: FxHashMap<ImplSelfKey<'db>, Vec<ImplTrait<'db>>>,
 
@@ -947,6 +950,7 @@ impl<'db> TraitEnv<'db> {
         let mut impls_by_self: FxHashMap<ImplSelfKey<'db>, Vec<ImplTrait<'db>>> =
             FxHashMap::default();
         let mut unindexed_self_impls = Vec::new();
+        let mut unindexed_trait_impls = Vec::new();
 
         for impl_map in ingot
             .resolved_external_ingots(db)
@@ -968,12 +972,14 @@ impl<'db> TraitEnv<'db> {
                     .or_default()
                     .extend(implementors.iter().copied());
             }
+            unindexed_trait_impls.extend(impl_map.unindexed_trait.iter().copied());
             unindexed_self_impls.extend(impl_map.unindexed_self.iter().copied());
         }
 
         Self {
             impls,
             impls_by_self,
+            unindexed_trait_impls,
             unindexed_self_impls,
             ingot,
         }
@@ -984,18 +990,40 @@ impl<'db> TraitEnv<'db> {
         db: &'db dyn HirAnalysisDb,
         ty: TyId<'db>,
     ) -> Vec<ImplementorId<'db>> {
-        let key = match ty.data(db) {
-            TyData::TyBase(TyBase::Prim(prim)) => Some(ImplSelfKey::Prim(*prim)),
-            TyData::TyBase(TyBase::Adt(adt)) => Some(ImplSelfKey::Item(adt.scope(db))),
-            TyData::TyBase(TyBase::Contract(contract)) => Some(ImplSelfKey::Item(contract.scope())),
-            _ => None,
-        };
+        let key = Self::self_key(db, ty);
         key.and_then(|key| self.impls_by_self.get(&key))
             .into_iter()
             .flatten()
             .chain(&self.unindexed_self_impls)
             .filter_map(|impl_trait| lower_impl_trait_header(db, *impl_trait))
             .collect()
+    }
+
+    fn self_key(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<ImplSelfKey<'db>> {
+        match ty.base_ty(db).data(db) {
+            TyData::TyBase(TyBase::Prim(prim)) => Some(ImplSelfKey::Prim(*prim)),
+            TyData::TyBase(TyBase::Adt(adt)) => Some(ImplSelfKey::Item(adt.scope(db))),
+            TyData::TyBase(TyBase::Contract(contract)) => Some(ImplSelfKey::Item(contract.scope())),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn partially_formed_impls(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        goal: TraitInstId<'db>,
+    ) -> impl Iterator<Item = ImplTrait<'db>> + '_ {
+        let self_key = Self::self_key(db, goal.self_ty(db));
+        self.authored_impls_for_trait(goal.def(db))
+            .iter()
+            .chain(&self.unindexed_trait_impls)
+            .copied()
+            .filter(move |&candidate| {
+                !matches!(
+                    (raw_impl_self_key(db, candidate), self_key),
+                    (Some(candidate), Some(goal)) if candidate != goal
+                ) && lower_impl_trait_header(db, candidate).is_none()
+            })
     }
 
     fn impls_for_trait(

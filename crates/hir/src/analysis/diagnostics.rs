@@ -6859,7 +6859,25 @@ impl DiagnosticVoucher for TraitConstraintDiag<'_> {
                 span,
                 request,
                 primary_goal,
-            } => CompleteDiagnostic {
+            } => {
+                use crate::analysis::ty::trait_resolution::PendingTraitRead;
+                let request = match request {
+                    PendingTraitRead::Derive(request) => request,
+                    PendingTraitRead::Module(read) => {
+                        let mut diag =
+                            PathResDiag::PendingModule(span.clone(), read.cause(db).clone())
+                                .build_complete(db);
+                        if let Some(candidate) = read.candidate(db) {
+                            diag.sub_diagnostics.push(SubDiagnostic::new(
+                                LabelStyle::Secondary,
+                                "this implementation depends on the pending module".into(),
+                                candidate.span().resolve(db),
+                            ));
+                        }
+                        return diag;
+                    }
+                };
+                CompleteDiagnostic {
                 severity,
                 message: format!(
                     "cannot evaluate `{}` while derive interface is pending",
@@ -6881,7 +6899,8 @@ impl DiagnosticVoucher for TraitConstraintDiag<'_> {
                     "defer this read to the generated body, or author the associated type explicitly".to_string(),
                 ],
                 error_code,
-            },
+                }
+            }
 
             Self::InfiniteBoundRecursion(span, msg) => primary_diag(
                 severity,

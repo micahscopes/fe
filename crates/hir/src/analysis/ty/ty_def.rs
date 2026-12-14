@@ -2022,6 +2022,11 @@ pub enum InvalidCause<'db> {
     ParseError,
 
     /// Path resolution failed during type lowering
+    PendingModule {
+        cause: crate::analysis::name_resolution::PendingModule<'db>,
+        path: Option<crate::hir_def::PathId<'db>>,
+    },
+
     PathResolutionFailed {
         path: PathId<'db>,
     },
@@ -2185,6 +2190,7 @@ impl InvalidCause<'_> {
                 )
             }
             InvalidCause::AliasCycle(v) => format!("AliasCycle(len={})", v.len()),
+            InvalidCause::PendingModule { .. } => "generation depends on pending module".into(),
             InvalidCause::PathResolutionFailed { path } => {
                 format!("PathResolutionFailed({})", path.pretty_print(db))
             }

@@ -522,8 +522,20 @@ fn lower_path_impl<'db>(
     let Some(path) = path.to_opt() else {
         return TyId::invalid(db, InvalidCause::ParseError);
     };
-    lower_type_position_path(db, path, scope, assumptions, position, lowering_cx)
-        .unwrap_or_else(|_| TyId::invalid(db, InvalidCause::PathResolutionFailed { path }))
+    lower_type_position_path(db, path, scope, assumptions, position, lowering_cx).unwrap_or_else(
+        |err| {
+            let cause = match err.kind {
+                crate::analysis::name_resolution::PathResErrorKind::PendingModule(cause) => {
+                    InvalidCause::PendingModule {
+                        cause,
+                        path: Some(err.failed_at),
+                    }
+                }
+                _ => InvalidCause::PathResolutionFailed { path },
+            };
+            TyId::invalid(db, cause)
+        },
+    )
 }
 
 /// Lowers the family `trait Name<..>`: the head of the trait applied to the

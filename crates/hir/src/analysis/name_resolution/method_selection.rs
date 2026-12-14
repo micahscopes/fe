@@ -17,10 +17,13 @@ use crate::analysis::{
         closure::{CallableTrait, callable_insts},
         fold::TyFoldable as _,
         method_table::{MethodProbe, ProbedMethod, probe_method},
-        trait_def::{ImplementorId, TraitInstId, impls_for_trait_and_ty, impls_for_ty},
+        trait_def::{
+            ImplementorId, ImplementorOrigin, TraitInstId, impls_for_trait_and_ty, impls_for_ty,
+        },
         trait_resolution::{
             CanonicalGoalQuery, GoalSatisfiability, PredicateListId, TraitSolveCx,
-            goal_query_has_solution, is_goal_query_satisfiable,
+            constraint::pending_candidate_constraint, goal_query_has_solution,
+            is_goal_query_satisfiable,
         },
         ty_def::{TyData, TyId},
         unify::UnificationTable,
@@ -801,7 +804,11 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         }
 
         let solve_cx = TraitSolveCx::new(self.db, self.scope).with_assumptions(self.assumptions);
-        let mut needs_confirmation = false;
+        let mut needs_confirmation = matches!(
+            implementor.origin(self.db),
+            ImplementorOrigin::Hir(candidate)
+                if pending_candidate_constraint(self.db, candidate).is_some()
+        );
         let mut unsatisfied = false;
         for &constraint in implementor.constraints(self.db).list(self.db) {
             let constraint = constraint.fold_with(self.db, &mut table);

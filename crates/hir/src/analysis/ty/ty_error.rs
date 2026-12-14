@@ -1947,6 +1947,9 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         InvalidCause::DivergentAssocTy => return None,
 
         // These errors should be caught and reported elsewhere
+        InvalidCause::PendingModule { cause, .. } => {
+            return Some(PathResDiag::PendingModule(span, cause.clone()).into());
+        }
         InvalidCause::PathResolutionFailed { .. }
         | InvalidCause::ParseError
         | InvalidCause::CycleRecovery

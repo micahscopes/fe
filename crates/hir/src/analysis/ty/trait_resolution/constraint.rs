@@ -216,6 +216,7 @@ pub(crate) fn collect_func_decl_constraint_pairs<'db>(
     };
 
     collect_decl_constraint_pairs_impl(db, hir_func.into(), parent_pairs, ConstBodyLowering::Eager)
+        .0
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=collect_func_def_constraints_cycle_initial)]
@@ -296,22 +297,53 @@ pub(crate) fn decl_constraint_pairs<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
 ) -> Vec<(TraitInstId<'db>, PredicateSource<'db>)> {
-    collect_decl_constraint_pairs_impl(db, owner, &[], ConstBodyLowering::Eager)
+    collect_decl_constraint_pairs_impl(db, owner, &[], ConstBodyLowering::Eager).0
 }
 
-#[salsa::tracked(cycle_initial=decl_constraint_pairs_cycle_initial)]
+type CandidateConstraints<'db> = (
+    Vec<(TraitInstId<'db>, PredicateSource<'db>)>,
+    Option<(
+        crate::analysis::name_resolution::PendingModule<'db>,
+        Option<PathId<'db>>,
+    )>,
+);
+
+#[salsa::tracked(cycle_initial=candidate_constraint_pairs_cycle_initial)]
 fn candidate_decl_constraint_pairs<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
-) -> Vec<(TraitInstId<'db>, PredicateSource<'db>)> {
+) -> CandidateConstraints<'db> {
     let parent = match owner {
         GenericParamOwner::Func(func) if func.is_associated_func(db) => owner.parent(db),
         _ => None,
     };
     let initial = parent
-        .map(|parent| candidate_decl_constraint_pairs(db, parent).as_slice())
+        .map(|parent| candidate_decl_constraint_pairs(db, parent).0.as_slice())
         .unwrap_or_default();
     collect_decl_constraint_pairs_impl(db, owner, initial, ConstBodyLowering::Deferred)
+}
+
+fn candidate_constraint_pairs_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _owner: GenericParamOwner<'db>,
+) -> CandidateConstraints<'db> {
+    (Vec::new(), None)
+}
+
+pub(crate) fn pending_candidate_constraint<'db>(
+    db: &'db dyn HirAnalysisDb,
+    candidate: crate::hir_def::ImplTrait<'db>,
+) -> Option<super::ModuleTraitRead<'db>> {
+    let (cause, path) = candidate_decl_constraint_pairs(db, candidate.into())
+        .1
+        .clone()?;
+    Some(super::ModuleTraitRead::new(
+        db,
+        cause,
+        Some(candidate),
+        path,
+    ))
 }
 
 fn decl_constraint_pairs_cycle_initial<'db>(
@@ -327,7 +359,7 @@ fn collect_decl_constraint_pairs_impl<'db>(
     owner: GenericParamOwner<'db>,
     initial: &[(TraitInstId<'db>, PredicateSource<'db>)],
     const_bodies: ConstBodyLowering,
-) -> Vec<(TraitInstId<'db>, PredicateSource<'db>)> {
+) -> CandidateConstraints<'db> {
     let mut deferred: Vec<Deferred<'db>> = Vec::new();
     let owner_scope = owner.scope();
 
@@ -400,18 +432,25 @@ fn collect_decl_constraint_pairs_impl<'db>(
         initial.iter().copied().collect();
 
     // fixed-point iteration over deferred predicates
+    let mut pending = None;
     while !deferred.is_empty() {
+        pending = None;
         let assumptions =
             PredicateListId::new(db, all_predicates.keys().copied().collect::<Vec<_>>());
 
         let before = deferred.len();
         deferred.retain(
             |p| match try_resolve_type_bound(db, p, assumptions, const_bodies) {
-                Some(inst) => {
+                Ok(inst) => {
                     all_predicates.entry(inst).or_insert(p.source);
                     false
                 }
-                None => true,
+                Err(error) => {
+                    if let Some(error) = error {
+                        pending.get_or_insert(error);
+                    }
+                    true
+                }
             },
         );
         if deferred.len() == before {
@@ -434,7 +473,7 @@ fn collect_decl_constraint_pairs_impl<'db>(
             .entry(inst.fold_with(db, &mut rebase))
             .or_insert(source);
     }
-    rebased.into_iter().collect()
+    (rebased.into_iter().collect(), pending)
 }
 
 fn collect_constraints_cycle_initial<'db>(
@@ -466,6 +505,7 @@ pub(crate) fn collect_candidate_constraints<'db>(
         PredicateListId::new(
             db,
             candidate_decl_constraint_pairs(db, owner)
+                .0
                 .iter()
                 .map(|(inst, _)| *inst)
                 .collect::<Vec<_>>(),
@@ -561,7 +601,14 @@ fn try_resolve_type_bound<'db>(
     deferred: &Deferred<'db>,
     assumptions: PredicateListId<'db>,
     const_bodies: ConstBodyLowering,
-) -> Option<TraitInstId<'db>> {
+) -> Result<
+    TraitInstId<'db>,
+    Option<(
+        crate::analysis::name_resolution::PendingModule<'db>,
+        Option<PathId<'db>>,
+    )>,
+> {
+    use crate::analysis::ty::trait_lower::{pending_module_in_trait_error, pending_module_in_ty};
     let ty = match deferred.bound_ty {
         Either::Left(hir_ty) => {
             let ty = match const_bodies {
@@ -572,7 +619,7 @@ fn try_resolve_type_bound<'db>(
                 }
             };
             if ty.has_invalid(db) {
-                return None;
+                return Err(pending_module_in_ty(db, ty));
             }
             ty
         }
@@ -601,7 +648,7 @@ fn try_resolve_type_bound<'db>(
             )
         }
     }
-    .ok()
+    .map_err(|error| pending_module_in_trait_error(db, &error))
     .map(|inst| inst.with_mode(db, deferred.mode))
 }
 

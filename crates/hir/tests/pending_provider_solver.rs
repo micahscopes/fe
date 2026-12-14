@@ -10,7 +10,8 @@ use fe_hir::{
             normalize::{normalize_ty, pending_provider_origin},
             trait_def::TraitInstId,
             trait_resolution::{
-                GoalSatisfiability, PredicateListId, TraitSolveCx, goal_holds, is_goal_satisfiable,
+                GoalSatisfiability, PendingTraitRead, PredicateListId, TraitSolveCx, goal_holds,
+                is_goal_satisfiable,
             },
             ty_check::BodyOwner,
             ty_def::TyId,
@@ -117,7 +118,7 @@ impl BlanketTrait for Target with (Prov)
     );
     assert_eq!(
         is_goal_satisfiable(&db, solve_cx, defaulted_eq_goal),
-        GoalSatisfiability::PendingProvider(impl_defaulted)
+        GoalSatisfiability::PendingProvider(PendingTraitRead::Derive(impl_defaulted))
     );
     assert!(!goal_holds(&db, solve_cx, defaulted_eq_goal));
 
@@ -136,7 +137,7 @@ impl BlanketTrait for Target with (Prov)
     );
     assert_eq!(
         is_goal_satisfiable(&db, solve_cx, target_blanket_goal),
-        GoalSatisfiability::PendingProvider(impl_blanket_derive)
+        GoalSatisfiability::PendingProvider(PendingTraitRead::Derive(impl_blanket_derive))
     );
     assert!(!goal_holds(&db, solve_cx, target_blanket_goal));
 
@@ -568,7 +569,7 @@ impl<T> Tr for T {
             let goal = TraitInstId::new(&db, tr, vec![target], assoc, ModeMarker::None);
             assert_eq!(
                 is_goal_satisfiable(&db, solve_cx, goal),
-                GoalSatisfiability::PendingProvider(impl_derive),
+                GoalSatisfiability::PendingProvider(PendingTraitRead::Derive(impl_derive)),
                 "order {idx}: goal with Out = {} must stay PendingProvider",
                 expected_ty.pretty_print(&db)
             );
@@ -704,7 +705,7 @@ impl<T: Key> Pair<T::K> for T with (Prov)
         let goal_a = TraitInstId::new(&db, pair, vec![s_ty, tag_a], assoc, ModeMarker::None);
         assert_eq!(
             is_goal_satisfiable(&db, solve_cx, goal_a),
-            GoalSatisfiability::PendingProvider(impl_derive),
+            GoalSatisfiability::PendingProvider(PendingTraitRead::Derive(impl_derive)),
             "order {idx}: Pair<TagA, Out = u256> must remain PendingProvider"
         );
     }
@@ -790,7 +791,7 @@ impl<T: Gate> Core for T {
             let goal = TraitInstId::new(&db, core_trait, vec![target], assoc, ModeMarker::None);
             assert_eq!(
                 is_goal_satisfiable(&db, solve_cx, goal),
-                GoalSatisfiability::PendingProvider(impl_derive),
+                GoalSatisfiability::PendingProvider(PendingTraitRead::Derive(impl_derive)),
                 "order {idx}: converging state for Out = {} must stay PendingProvider",
                 expected_ty.pretty_print(&db)
             );

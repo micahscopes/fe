@@ -69,11 +69,23 @@ pub fn pending_provider_origin<'db>(
     assumptions: PredicateListId<'db>,
     ty: TyId<'db>,
 ) -> Option<ImplTrait<'db>> {
+    match pending_trait_read(db, scope, assumptions, ty)? {
+        super::trait_resolution::PendingTraitRead::Derive(request) => Some(request),
+        super::trait_resolution::PendingTraitRead::Module(_) => None,
+    }
+}
+
+pub(crate) fn pending_trait_read<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    ty: TyId<'db>,
+) -> Option<super::trait_resolution::PendingTraitRead<'db>> {
     struct Finder<'db> {
         db: &'db dyn HirAnalysisDb,
         scope: ScopeId<'db>,
         assumptions: PredicateListId<'db>,
-        found: Option<ImplTrait<'db>>,
+        found: Option<super::trait_resolution::PendingTraitRead<'db>>,
     }
     impl<'db> TyVisitor<'db> for Finder<'db> {
         fn db(&self) -> &'db dyn HirAnalysisDb {
@@ -655,13 +667,14 @@ impl<'db> TypeNormalizer<'db> {
                             self.resolve_impls,
                         ) {
                             ProjectionStep::Limit => None,
-                            ProjectionStep::PendingProvider(request)
-                                if self.scope.top_mod(db).stage(db).is_diagnostics()
-                                    || request.has_disputed_assoc_type(
-                                        db,
-                                        folded_assoc.trait_.def(db),
-                                        folded_assoc.name,
-                                    ) =>
+                            ProjectionStep::PendingProvider(
+                                super::trait_resolution::PendingTraitRead::Derive(request),
+                            ) if self.scope.top_mod(db).stage(db).is_diagnostics()
+                                || request.has_disputed_assoc_type(
+                                    db,
+                                    folded_assoc.trait_.def(db),
+                                    folded_assoc.name,
+                                ) =>
                             {
                                 Some(TyId::invalid(
                                     db,
