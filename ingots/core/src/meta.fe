@@ -10,6 +10,9 @@ pub struct Field { seal: bool }
 /// A distinct variant identity belonging to an enum type, retaining its enum
 /// provenance and variant ordinal.
 pub struct Variant { seal: bool }
+/// A checked Fe identifier spelling for compile-time code generation.
+pub struct Ident { seal: bool }
+impl Copy for Ident {}
 impl Copy for Type {}
 impl Copy for Field {}
 impl Copy for Variant {}
@@ -47,6 +50,11 @@ impl Seed for Where {}
 impl Seed for Init {}
 
 extern {
+    /// Check the half-open byte interval for one Fe identifier.
+    pub const fn ident<const N: usize>(_ bytes: [u8; N], _ start: usize, _ end: usize) -> Ident
+    /// Check the entire byte array for one Fe identifier.
+    pub const fn ident_of<const N: usize>(_ bytes: [u8; N]) -> Ident
+
     /// Obtain the compiler-issued `Type` handle for `T`, retaining its identity.
     pub const fn type_of<T>() -> Type
 
@@ -65,6 +73,8 @@ extern {
     pub const fn variant(_ ty: Type, _ index: usize) -> Variant
     /// Declaration ordinal of `v` in its owning enum (`0..variant_count`).
     pub const fn variant_index(_ v: Variant) -> usize
+    /// Spelling of a reflected enum variant.
+    pub const fn variant_name(_ v: Variant) -> Ident
     /// Payload style of `v`: unit, tuple, or record.
     pub const fn is_unit_variant(_ v: Variant) -> bool
     pub const fn is_tuple_variant(_ v: Variant) -> bool
@@ -75,6 +85,8 @@ extern {
 
     /// Declaration ordinal of `f` in its owning struct, tuple, or variant.
     pub const fn field_index(_ f: Field) -> usize
+    /// Spelling of a reflected named field. Tuple fields have no name.
+    pub const fn field_name(_ f: Field) -> Ident
     /// Compiler-issued `Type` handle for a field's type, retaining provenance.
     pub const fn field_type(_ f: Field) -> Type
 

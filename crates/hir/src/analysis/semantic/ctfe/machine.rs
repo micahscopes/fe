@@ -55,12 +55,14 @@ use crate::{
     },
     core::{
         meta::{
-            FieldHandle, MetaValue, ReflectionError, TypeHandle, VariantHandle, verify_meta_value,
+            FieldHandle, IdentHandle, MetaValue, ReflectionError, TypeHandle, VariantHandle,
+            verify_meta_value,
         },
         semantic::storage_slot_span,
     },
-    hir_def::{ArithBinOp, CompBinOp, scope_graph::ScopeId},
+    hir_def::{ArithBinOp, CompBinOp, EnumVariant, scope_graph::ScopeId},
     projection::{IndexSource, Projection},
+    span::HirOrigin,
 };
 
 use super::{
@@ -337,7 +339,9 @@ pub(super) fn execute_resolved_const_computation_with_steps<'db>(
     let mut machine = CtfeMachine::new(db, config);
     machine.steps = *steps;
     machine.requesting_scope = args.iter().find_map(|arg| match arg.value(db) {
-        SemConstValue::Meta { value, .. } => Some(value.scope()),
+        SemConstValue::Meta { value, .. } if !matches!(value, MetaValue::Ident(_)) => {
+            Some(value.scope(db))
+        }
         _ => None,
     });
     let args = args
@@ -2137,6 +2141,80 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             .ok_or(CtfeError::OutOfBounds { origin })
     }
 
+    fn identifier_bytes(
+        &mut self,
+        bytes: &CtfeConstValue<'db>,
+        bounds: Option<(&CtfeConstValue<'db>, &CtfeConstValue<'db>)>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, (Vec<u8>, (usize, usize))> {
+        let invalid = || CtfeError::NotConstEvaluable { origin };
+        let len = match &bytes.kind {
+            CtfeConstKind::Array { elems, .. } => elems.len(),
+            CtfeConstKind::Bytes { bytes, .. } => bytes.len(),
+            CtfeConstKind::Interned(value) => match value.value().value(self.db) {
+                SemConstValue::Array { elems, .. } => elems.len(),
+                _ => return Err(invalid().into()),
+            },
+            _ => return Err(invalid().into()),
+        };
+        let bad_span = || CtfeError::InvalidOperation {
+            origin,
+            message: "identifier span out of bounds".into(),
+        };
+        let (start, end) = if let Some((start, end)) = bounds {
+            (
+                self.expect_int(start.clone(), origin)?
+                    .to_usize()
+                    .ok_or_else(bad_span)?,
+                self.expect_int(end.clone(), origin)?
+                    .to_usize()
+                    .ok_or_else(bad_span)?,
+            )
+        } else {
+            (0, len)
+        };
+        if start > end || end > len {
+            return Err(bad_span().into());
+        }
+        self.charge_steps(end - start, origin)?;
+        let mut spelling = Vec::with_capacity(end - start);
+        for index in start..end {
+            let byte = self.project_value(bytes, CtfePathElem::Index(index), origin)?;
+            spelling.push(self.expect_int(byte, origin)?.to_u8().ok_or_else(invalid)?);
+        }
+        Ok((spelling, (start, end)))
+    }
+
+    fn pack_ident(
+        &self,
+        instance: SemanticInstance<'db>,
+        result_ty: TyId<'db>,
+        spelling: &str,
+        interval: Option<(usize, usize)>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, CtfeConstValue<'db>> {
+        let caller = self.frames.last().map_or_else(
+            || instance.key(self.db).owner(self.db),
+            |frame| frame.body.owner.key(self.db).owner(self.db),
+        );
+        let operation = caller.body(self.db).and_then(|body| {
+            let SemOrigin::Expr(expr) = origin else {
+                return None;
+            };
+            let HirOrigin::Raw(ptr) = body.source_map(self.db).expr_map.node_to_source(expr) else {
+                return None;
+            };
+            let top_mod = body.expr_quote_chain(self.db, expr).first().copied()?;
+            Some((top_mod.file(self.db), ptr.syntax_node_ptr().text_range()))
+        });
+        let ident = IdentHandle::issue(self.db, spelling, caller.scope(), operation, interval)
+            .map_err(|message| CtfeError::InvalidOperation {
+                origin,
+                message: message.into(),
+            })?;
+        self.pack_meta_value(result_ty, MetaValue::Ident(ident), origin)
+    }
+
     fn pack_item_code(
         &mut self,
         result_ty: TyId<'db>,
@@ -2196,6 +2274,48 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeConstValue<'db>> {
         match kind {
+            MetaExternIntrinsic::Ident | MetaExternIntrinsic::IdentOf => {
+                let (bytes, bounds) = match (kind, args) {
+                    (MetaExternIntrinsic::Ident, [bytes, start, end]) => {
+                        (bytes, Some((start, end)))
+                    }
+                    (MetaExternIntrinsic::IdentOf, [bytes]) => (bytes, None),
+                    _ => return Err(CtfeError::NotConstEvaluable { origin }.into()),
+                };
+                let (bytes, interval) = self.identifier_bytes(bytes, bounds, origin)?;
+                let spelling =
+                    std::str::from_utf8(&bytes).map_err(|_| CtfeError::InvalidOperation {
+                        origin,
+                        message: "expected one Fe identifier".into(),
+                    })?;
+                self.pack_ident(instance, result_ty, spelling, Some(interval), origin)
+            }
+            MetaExternIntrinsic::FieldName => {
+                let [field] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let name = self
+                    .expect_meta_field(field, origin)?
+                    .name(self.db)
+                    .ok_or_else(|| CtfeError::InvalidOperation {
+                        origin,
+                        message: "reflected field has no named identifier".into(),
+                    })?;
+                self.pack_ident(instance, result_ty, name.data(self.db), None, origin)
+            }
+            MetaExternIntrinsic::VariantName => {
+                let [variant] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let variant = self.expect_meta_variant(variant, origin)?;
+                let name = EnumVariant::new(variant.enum_def(), variant.index())
+                    .name(self.db)
+                    .ok_or_else(|| CtfeError::InvalidOperation {
+                        origin,
+                        message: "reflected variant has no named identifier".into(),
+                    })?;
+                self.pack_ident(instance, result_ty, name, None, origin)
+            }
             MetaExternIntrinsic::TypeOf => {
                 if !args.is_empty() {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());

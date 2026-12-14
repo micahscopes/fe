@@ -126,11 +126,21 @@ pub struct FrozenFieldRef {
     pub index: usize,
 }
 
+/// A checked name and the source of the operation that produced it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FrozenIdent {
+    pub spelling: String,
+    pub operation: Option<FrozenDeclRef>,
+    /// The half-open input byte interval, when constructed from bytes.
+    pub interval: Option<(usize, usize)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FrozenHoleValue {
     Scalar(FrozenScalar),
     Type(FrozenTy),
     Field(FrozenFieldRef),
+    Ident(FrozenIdent),
     Code(FrozenCode),
 }
 

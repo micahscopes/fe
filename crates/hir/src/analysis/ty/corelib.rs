@@ -302,6 +302,10 @@ pub(crate) enum NumericExternIntrinsic {
 
 #[derive(Clone, Copy)]
 pub(crate) enum MetaExternIntrinsic {
+    Ident,
+    IdentOf,
+    FieldName,
+    VariantName,
     TypeOf,
     IsStruct,
     IsEnum,
@@ -426,6 +430,14 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::FieldIndex))
     } else if lib_func_matches(db, func, "core::meta::field_type") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::FieldType))
+    } else if lib_func_matches(db, func, "core::meta::ident") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Ident))
+    } else if lib_func_matches(db, func, "core::meta::ident_of") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::IdentOf))
+    } else if lib_func_matches(db, func, "core::meta::field_name") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::FieldName))
+    } else if lib_func_matches(db, func, "core::meta::variant_name") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::VariantName))
     } else if lib_func_matches(db, func, "core::meta::empty") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Empty))
     } else if lib_func_matches(db, func, "core::meta::push_init") {

@@ -127,6 +127,140 @@ fn eval_const(db: &DriverDataBase, file: File, name: &str) -> String {
     }
 }
 
+#[test]
+fn identifier_metadata_is_checked_in_ctfe() {
+    use hir::{
+        analysis::semantic::{CtfeError, EvalFailure, SemConstId, SemConstValue, sem_const_eq},
+        core::meta::MetaValue,
+    };
+
+    let mut db = new_db();
+    let source = r#"
+use core::meta::Ident
+use names::NAMES
+
+mod names {
+    use core::meta::{Ident, field, field_name, ident, ident_of, type_of, variant, variant_name}
+
+    struct Row { value: u8 }
+    enum Choice { Default, Other }
+    type Name = Ident
+
+    pub const NAMES: (Name, Name, Name, Name, Name) = (
+        ident([255, 65, 66, 0], 1, 3),
+        ident_of([65, 66]),
+        ident([65, 66], 1, 2),
+        field_name(field(type_of<Row>(), 0)),
+        variant_name(variant(type_of<Choice>(), 1)),
+    )
+}
+
+const fn answer() -> (Ident, Ident, Ident, Ident, Ident) { NAMES }
+"#;
+    let file = load_standalone(&mut db, "checked_identifiers", source);
+    fn eval(db: &DriverDataBase, file: File) -> EvalOutcome<'_, SemConstId<'_>> {
+        let owner = BodyOwner::Func(find_func(db, file, "answer"), None);
+        eval_body_owner_const_with_args(
+            db,
+            owner,
+            GenericSubst::for_body_owner(db, owner, Vec::new()),
+            Vec::new(),
+        )
+        .outcome
+    }
+    let diags = collect_file_diagnostics(&db, file);
+    assert!(diags.is_empty(), "{diags}");
+    let EvalOutcome::Ready(value) = eval(&db, file) else {
+        panic!("expected CTFE to return the checked names");
+    };
+    let SemConstValue::Tuple { elems, .. } = value.value(&db) else {
+        panic!("expected a constant tuple of identifier metadata");
+    };
+    assert_eq!(elems.len(), 5);
+    assert!(sem_const_eq(&db, elems[0], elems[1]));
+    let expected = [
+        ("AB", Some((1, 3)), "ident("),
+        ("AB", Some((0, 2)), "ident_of("),
+        ("B", Some((1, 2)), "ident("),
+        ("value", None, "field_name("),
+        ("Other", None, "variant_name("),
+    ];
+    for (elem, (spelling, interval, constructor)) in elems.iter().zip(expected) {
+        let SemConstValue::Meta {
+            value: MetaValue::Ident(handle),
+            ..
+        } = elem.value(&db)
+        else {
+            panic!("expected an issued identifier");
+        };
+        let frozen = handle.freeze(&db);
+        assert_eq!(frozen.spelling, spelling);
+        assert_eq!(frozen.interval, interval);
+        let operation = frozen.operation.expect("authored constructor call");
+        assert_eq!(Some(operation.file), file.url(&db));
+        let start = usize::from(operation.range.start());
+        let end = usize::from(operation.range.end());
+        assert!(source[start..end].starts_with(constructor));
+    }
+
+    let invalid_inputs = [
+        "ident_of([])",
+        "ident_of([95])",
+        "ident_of([102, 110])",
+        "ident_of([97, 98, 32, 99, 100])",
+        "ident_of([97, 58, 58, 98])",
+        "ident_of([49, 120])",
+        "ident_of([255])",
+        "ident_of([97, 0])",
+        "ident([97, 0], 0, 2)",
+        "ident_of([97, 32])",
+        "ident_of([32, 97])",
+        "ident_of([97, 47, 47])",
+    ];
+    for (index, (expr, expected)) in invalid_inputs
+        .into_iter()
+        .map(|expr| (expr, "expected one Fe identifier"))
+        .chain([
+            ("ident([65, 66], 1, 0)", "identifier span out of bounds"),
+            ("ident([65, 66], 0, 3)", "identifier span out of bounds"),
+            (
+                "field_name(field(type_of<(u8, bool)>(), 0))",
+                "reflected field has no named identifier",
+            ),
+        ])
+        .enumerate()
+    {
+        let source = format!(
+            "use core::meta::{{Ident, ident, ident_of, field_name, field, type_of}}\n\
+             const fn answer() -> Ident {{ {expr} }}\n"
+        );
+        let file = load_standalone(&mut db, &format!("bad_identifier_{index}"), &source);
+        let outcome = eval(&db, file);
+        assert!(
+            matches!(&outcome, EvalOutcome::Failed(EvalFailure::Ctfe(
+                CtfeError::InvalidOperation { message, .. }
+            )) if message == expected),
+            "{expr}: {outcome:?}",
+        );
+    }
+
+    let runtime = load_standalone(
+        &mut db,
+        "identifier_runtime_escape",
+        "use core::meta::{Ident, ident_of}\nfn escape() -> (Ident, u8) { (ident_of([65]), 0) }\n",
+    );
+    let diags = collect_file_diagnostics(&db, runtime);
+    assert!(diags.contains("8-0137"), "{diags}");
+
+    let forged = load_standalone(
+        &mut db,
+        "identifier_forgery",
+        "use core::meta::Ident\nconst NAME: Ident = Ident { seal: true }\n",
+    );
+    let diags = collect_file_diagnostics(&db, forged);
+    assert!(diags.contains("`seal` is not visible"), "{diags}");
+}
+
 fn write_package(dir: &Path, name: &str, deps: &[(&str, &str)], files: &[(&str, &str)]) -> Url {
     std::fs::create_dir_all(dir.join("src")).unwrap();
     let mut toml = format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n");

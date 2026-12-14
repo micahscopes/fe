@@ -1,5 +1,4 @@
-//! Compiler-issued compile-time reflection handles (`core::meta::Type`,
-//! `core::meta::Field`, `core::meta::Variant`) and their single authority check.
+//! Compiler-issued compile-time reflection handles and identifier spellings.
 //!
 //! No user constructor issues these values. All reflection queries share one
 //! structural authority check against the requesting scope, preserving authored
@@ -35,6 +34,7 @@ const META_CARRIER_PATHS: &[&str] = &[
     "core::meta::Type",
     "core::meta::Field",
     "core::meta::Variant",
+    "core::meta::Ident",
     "core::meta::Code",
 ];
 
@@ -54,7 +54,7 @@ pub fn type_handle_argument<'db>(
     ))
 }
 
-/// First compile-time-only carrier type (`core::meta::{Type, Field, Variant, Code<K>}`)
+/// First compile-time-only carrier type (`core::meta::{Type, Field, Variant, Ident, Code<K>}`)
 /// reached inside `ty`, if any.
 pub fn ty_contains_meta_carrier<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -193,20 +193,84 @@ pub struct FieldHandle<'db> {
     index: usize,
 }
 
-/// Compiler-issued reflection payload carried in `SemConstValue::Meta`.
+/// A compiler-issued identifier spelling. Interning retains provenance per
+/// occurrence, while semantic equality compares the spelling.
+#[salsa::interned]
+#[derive(Debug)]
+pub struct IdentHandle<'db> {
+    spelling: IdentId<'db>,
+    scope: ScopeId<'db>,
+    operation: Option<(common::file::File, parser::TextRange)>,
+    interval: Option<(usize, usize)>,
+}
+
+impl<'db> IdentHandle<'db> {
+    pub(crate) fn issue(
+        db: &'db dyn HirAnalysisDb,
+        spelling: &str,
+        scope: ScopeId<'db>,
+        operation: Option<(common::file::File, parser::TextRange)>,
+        interval: Option<(usize, usize)>,
+    ) -> Result<Self, &'static str> {
+        if !parser::lexer::is_identifier(spelling) {
+            return Err("expected one Fe identifier");
+        }
+        Ok(Self::new(
+            db,
+            IdentId::new(db, spelling.to_owned()),
+            scope,
+            operation,
+            interval,
+        ))
+    }
+
+    pub fn text(self, db: &'db dyn HirAnalysisDb) -> &'db str {
+        self.spelling(db).data(db)
+    }
+
+    fn validate(self, db: &'db dyn HirAnalysisDb) -> Result<(), &'static str> {
+        if !parser::lexer::is_identifier(self.text(db)) {
+            return Err("expected one Fe identifier");
+        }
+        if self
+            .interval(db)
+            .is_some_and(|(start, end)| end.checked_sub(start) != Some(self.text(db).len()))
+        {
+            return Err("identifier span does not match its spelling");
+        }
+        Ok(())
+    }
+
+    pub fn freeze(self, db: &'db dyn HirAnalysisDb) -> common::generation::FrozenIdent {
+        common::generation::FrozenIdent {
+            spelling: self.text(db).to_owned(),
+            operation: self.operation(db).and_then(|(file, range)| {
+                Some(common::generation::FrozenDeclRef {
+                    file: file.url(db)?,
+                    range,
+                })
+            }),
+            interval: *self.interval(db),
+        }
+    }
+}
+
+/// Compiler-issued metadata payload carried in `SemConstValue::Meta`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum MetaValue<'db> {
     Type(TypeHandle<'db>),
     Variant(VariantHandle<'db>),
     Field(FieldHandle<'db>),
+    Ident(IdentHandle<'db>),
 }
 
 impl<'db> MetaValue<'db> {
-    pub(crate) fn scope(self) -> ScopeId<'db> {
+    pub(crate) fn scope(self, db: &'db dyn HirAnalysisDb) -> ScopeId<'db> {
         match self {
             Self::Type(ty) => ty.requesting_scope(),
             Self::Variant(variant) => variant.owner().requesting_scope(),
             Self::Field(field) => field.owner_type().requesting_scope(),
+            Self::Ident(ident) => *ident.scope(db),
         }
     }
 
@@ -215,6 +279,7 @@ impl<'db> MetaValue<'db> {
             Self::Type(_) => "core::meta::Type",
             Self::Variant(_) => "core::meta::Variant",
             Self::Field(_) => "core::meta::Field",
+            Self::Ident(_) => "core::meta::Ident",
         }
     }
 
@@ -223,6 +288,7 @@ impl<'db> MetaValue<'db> {
             Self::Type(handle) => handle.validate(db),
             Self::Variant(handle) => handle.validate(db),
             Self::Field(handle) => handle.validate(db),
+            Self::Ident(handle) => handle.validate(db),
         }
     }
 }
@@ -234,7 +300,7 @@ pub fn verify_meta_value<'db>(
     ty: TyId<'db>,
     value: MetaValue<'db>,
 ) -> Result<(), &'static str> {
-    let expected = resolve_lib_type_path(db, value.scope(), value.carrier_path())
+    let expected = resolve_lib_type_path(db, value.scope(db), value.carrier_path())
         .ok_or("missing core::meta carrier type")?;
     if ty != expected {
         return Err("compile-time metadata carrier type mismatch");
@@ -1239,6 +1305,7 @@ enum HoleClass {
     Type,
     Field,
     Variant,
+    Ident,
     Unsupported,
 }
 
@@ -1314,6 +1381,7 @@ impl HoleSlot {
                 MetaValue::Type(_) => HoleClass::Type,
                 MetaValue::Field(_) => HoleClass::Field,
                 MetaValue::Variant(_) => HoleClass::Variant,
+                MetaValue::Ident(_) => HoleClass::Ident,
             },
             _ => HoleClass::Unsupported,
         };
@@ -1378,6 +1446,8 @@ fn hole_class_of_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<Ho
         Some(HoleClass::Field)
     } else if is("core::meta::Variant") {
         Some(HoleClass::Variant)
+    } else if is("core::meta::Ident") {
+        Some(HoleClass::Ident)
     } else if is("core::meta::Code")
         && args
             .first()
@@ -1835,6 +1905,9 @@ impl<'db> ItemCode<'db> {
                             MetaValue::Field(handle) => Ok(FrozenHoleValue::Field(
                                 freeze_field_handle(db, *handle, header)?,
                             )),
+                            MetaValue::Ident(handle) => {
+                                Ok(FrozenHoleValue::Ident(handle.freeze(db)))
+                            }
                             MetaValue::Variant(_) => {
                                 Err("enum variant identity cannot be spliced directly")
                             }
