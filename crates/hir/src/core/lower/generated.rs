@@ -162,6 +162,9 @@ pub(super) fn lower_derive_members<'db>(
         FrozenCode::Template {
             kind: FrozenCodeKind::Item,
             ..
+        } | FrozenCode::Concat {
+            kind: FrozenCodeKind::Item,
+            ..
         } | FrozenCode::Empty {
             kind: FrozenCodeKind::Item
         }
