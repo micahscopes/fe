@@ -848,7 +848,11 @@ pub const fn enum_answer() -> u256 {
         &[NUMBER_REQUEST],
     );
     for (name, declaration, cause) in [
-        ("free_shape", "shape Step = own u256", "shape"),
+        (
+            "free_shape",
+            "shape Step = own u256",
+            "an associated member belongs inside a trait or implementation",
+        ),
         ("generated_use", "use ingot::Arithmetic", "import"),
         (
             "generated_reexport",
