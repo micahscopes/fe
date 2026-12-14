@@ -2147,6 +2147,16 @@ impl<'db> Diagnosable<'db> for Struct<'db> {
     type Diagnostic = TyDiagCollection<'db>;
 
     fn diags(self, db: &'db dyn HirAnalysisDb) -> Vec<Self::Diagnostic> {
+        self.declaration_diags(db, false)
+    }
+}
+
+impl<'db> Struct<'db> {
+    fn declaration_diags(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        defer_pending_fields: bool,
+    ) -> Vec<TyDiagCollection<'db>> {
         let mut out = Vec::new();
 
         out.extend(check_duplicate_names(
@@ -2155,7 +2165,7 @@ impl<'db> Diagnosable<'db> for Struct<'db> {
         ));
 
         for v in FieldParent::Struct(self).fields(db) {
-            out.extend(v.diags(db));
+            out.extend(adt_field_diags(v.diags(db), defer_pending_fields));
         }
 
         for pred in WhereClauseOwner::Struct(self).clause(db).predicates(db) {
@@ -2269,6 +2279,16 @@ impl<'db> Diagnosable<'db> for Enum<'db> {
     type Diagnostic = TyDiagCollection<'db>;
 
     fn diags(self, db: &'db dyn HirAnalysisDb) -> Vec<Self::Diagnostic> {
+        self.declaration_diags(db, false)
+    }
+}
+
+impl<'db> Enum<'db> {
+    fn declaration_diags(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        defer_pending_fields: bool,
+    ) -> Vec<TyDiagCollection<'db>> {
         let mut out = Vec::new();
 
         out.extend(check_duplicate_names(
@@ -2289,10 +2309,13 @@ impl<'db> Diagnosable<'db> for Enum<'db> {
                     },
                 ));
                 for f in v.fields(db) {
-                    out.extend(f.diags(db));
+                    out.extend(adt_field_diags(f.diags(db), defer_pending_fields));
                 }
             } else if matches!(v.kind(db), VariantKind::Tuple(_)) {
-                out.extend(v.diags_tuple_elems_wf(db));
+                out.extend(adt_field_diags(
+                    v.diags_tuple_elems_wf(db),
+                    defer_pending_fields,
+                ));
             }
         }
 
@@ -2318,6 +2341,34 @@ impl<'db> Diagnosable<'db> for Contract<'db> {
             out.extend(v.diags(db));
         }
         out
+    }
+}
+
+fn adt_field_diags(
+    diagnostics: Vec<TyDiagCollection<'_>>,
+    defer_pending_fields: bool,
+) -> impl Iterator<Item = TyDiagCollection<'_>> {
+    use name_resolution::diagnostics::PathResDiag;
+    diagnostics.into_iter().filter(move |diagnostic| {
+        !defer_pending_fields
+            || !matches!(
+                diagnostic,
+                TyDiagCollection::PathRes(PathResDiag::PendingModule(..))
+            )
+    })
+}
+
+impl<'db> AdtRef<'db> {
+    /// A nominal derive subject can be admitted before its fields are
+    /// structurally available. Keep all other declaration diagnostics.
+    pub(crate) fn nominal_subject_diags(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Vec<TyDiagCollection<'db>> {
+        match self {
+            AdtRef::Struct(s) => s.declaration_diags(db, true),
+            AdtRef::Enum(e) => e.declaration_diags(db, true),
+        }
     }
 }
 

@@ -38,9 +38,46 @@ use rustc_hash::FxHashSet;
 use salsa::SalsaValue;
 
 pub(crate) mod constraint;
+#[cfg(test)]
+mod pending_module_tests;
 mod table_solver;
 
 pub(crate) use table_solver::answering_assumption;
+
+#[salsa::interned]
+#[derive(Debug)]
+pub struct ModuleTraitRead<'db> {
+    #[returns(ref)]
+    pub cause: crate::analysis::name_resolution::PendingModule<'db>,
+    #[returns(copy)]
+    pub candidate: Option<ImplTrait<'db>>,
+    #[returns(copy)]
+    pub path: Option<PathId<'db>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum PendingTraitRead<'db> {
+    Derive(ImplTrait<'db>),
+    Module(ModuleTraitRead<'db>),
+}
+
+impl<'db> PendingTraitRead<'db> {
+    pub(crate) fn ctfe_error(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        origin: crate::analysis::semantic::SemOrigin<'db>,
+    ) -> crate::analysis::semantic::ctfe::CtfeError<'db> {
+        use crate::analysis::semantic::ctfe::CtfeError;
+        match self {
+            Self::Derive(request) => CtfeError::PendingProvider { origin, request },
+            Self::Module(read) => CtfeError::PendingModule {
+                origin,
+                cause: read.cause(db).clone(),
+                read: None,
+            },
+        }
+    }
+}
 
 pub(crate) const TRAIT_SOLVER_ROOT_ANSWER_LIMIT: usize = 2;
 
@@ -97,7 +134,7 @@ pub enum NormalizeAnswer<'db> {
     BindsQueryVar,
     /// A viable derive header whose Stage-1 interface has not been computed yet
     /// may supply this projection.
-    PendingProvider(ImplTrait<'db>),
+    PendingProvider(PendingTraitRead<'db>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
@@ -108,7 +145,7 @@ pub(crate) enum ProjectionStep<'db> {
     },
     /// A viable derive header whose Stage-1 interface has not been computed yet
     /// prevented deciding this projection.
-    PendingProvider(ImplTrait<'db>),
+    PendingProvider(PendingTraitRead<'db>),
     Unresolved,
     Limit,
 }
@@ -1136,7 +1173,7 @@ pub(crate) enum WellFormedness<'db> {
     UnformableGoal(FamilyGoalError<'db>),
     PendingProvider {
         goal: TraitInstId<'db>,
-        request: ImplTrait<'db>,
+        request: PendingTraitRead<'db>,
     },
 }
 
@@ -1619,7 +1656,7 @@ pub enum GoalSatisfiability<'db> {
 
     /// A viable derive header whose Stage-1 interface has not been computed yet
     /// prevented deciding this goal.
-    PendingProvider(ImplTrait<'db>),
+    PendingProvider(PendingTraitRead<'db>),
     /// Goal contains invalid.
     ContainsInvalid,
     /// The goal is not satisfied.

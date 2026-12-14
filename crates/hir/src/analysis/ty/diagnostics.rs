@@ -2006,7 +2006,7 @@ pub enum TraitConstraintDiag<'db> {
     /// interface equations have not been computed yet.
     PendingProviderEquation {
         span: DynLazySpan<'db>,
-        request: ImplTrait<'db>,
+        request: super::trait_resolution::PendingTraitRead<'db>,
         primary_goal: TraitInstId<'db>,
     },
 

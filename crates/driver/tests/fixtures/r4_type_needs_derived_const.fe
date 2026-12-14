@@ -1,0 +1,33 @@
+// An authored declaration whose interface (an array length) depends on a
+// derived function body. SPEC section 3 says a missing derive body needed for
+// an interface fact is pending; this shows what authored code gets today, which
+// is the handwritten twin a generated `Row` must match under the Placement law.
+use core::derive::Derive
+use core::meta::{Code, Item, Type, field_count}
+
+pub trait Arity {
+    const fn arity() -> usize
+}
+
+pub struct ArityDerive {}
+
+impl Derive<trait Arity> for ArityDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let n = field_count(ty)
+        quote { const fn arity() -> usize { ${n} } }
+    }
+}
+
+pub struct Data { pub a: u256, pub b: u256 }
+
+impl Arity for Data with (ArityDerive)
+
+pub const N: usize = <Data as Arity>::arity()
+
+pub struct Row { pub bytes: [u8; N] }
+
+#[test]
+fn row_has_two() {
+    let r = Row { bytes: [1, 2] }
+    assert!(r.bytes[1] == 2)
+}

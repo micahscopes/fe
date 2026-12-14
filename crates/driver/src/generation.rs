@@ -548,6 +548,48 @@ fn evaluation_error<'db>(
         span_for_origin_from_body(db, owner.body(db), origin)
     };
 
+    if let CtfeError::PendingModule {
+        origin,
+        cause,
+        read,
+    } = error
+    {
+        let read_span = read
+            .as_ref()
+            .and_then(|span| span.resolve(db))
+            .or_else(|| resolve_origin_span(owner, *origin));
+        let mut labels = vec![
+            SubDiagnostic::new(
+                LabelStyle::Primary,
+                "this read depends on generation".into(),
+                read_span,
+            ),
+            SubDiagnostic::new(
+                LabelStyle::Secondary,
+                "this module request is pending".into(),
+                cause.request.span().resolve(db),
+            ),
+        ];
+        labels.extend(cause.imports.iter().map(|import| {
+            SubDiagnostic::new(
+                LabelStyle::Secondary,
+                "the pending name can reach this scope through this import".into(),
+                import.span().resolve(db),
+            )
+        }));
+        return diagnostic_error(
+            db,
+            &[CompleteDiagnostic::new(
+                Severity::Error,
+                "generation depends on pending module".into(),
+                labels,
+                Vec::new(),
+                PENDING_MODULE_ERROR_CODE,
+            )],
+            fallback,
+        );
+    }
+
     if let CtfeError::PendingProvider { origin, request } = error {
         let read_span = resolve_origin_span(owner, *origin);
         return two_span_pending_error(
@@ -704,6 +746,7 @@ fn evaluation_error<'db>(
             (*origin, "existing CTFE recursion limit exceeded".into())
         }
         CtfeError::PendingProvider { .. }
+        | CtfeError::PendingModule { .. }
         | CtfeError::DeclaredOnly { .. }
         | CtfeError::BodyCheckFailed { .. }
         | CtfeError::CalleeError { .. } => return fallback,

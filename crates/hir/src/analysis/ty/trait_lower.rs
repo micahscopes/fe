@@ -45,6 +45,7 @@ pub(crate) enum ImplSelfKey<'db> {
 #[derive(Debug, Clone, PartialEq, Eq, Default, SalsaValue)]
 pub(crate) struct TraitImplTable<'db> {
     pub(crate) by_trait: FxHashMap<Trait<'db>, Vec<ImplTrait<'db>>>,
+    pub(crate) unindexed_trait: Vec<ImplTrait<'db>>,
     pub(crate) by_self: FxHashMap<ImplSelfKey<'db>, Vec<ImplTrait<'db>>>,
     pub(crate) unindexed_self: Vec<ImplTrait<'db>>,
 }
@@ -80,6 +81,16 @@ pub(crate) fn rigid_input_matches<'db>(
     visit(db, ty, &mut predicate)
 }
 
+pub(crate) fn has_open_rigid_input<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    rigid_input_matches(db, ty, |head| {
+        matches!(
+            head.data(db),
+            TyData::TyVar(var)
+                if matches!(var.sort, super::ty_def::TyVarSort::General | super::ty_def::TyVarSort::Diverging)
+        )
+    })
+}
+
 pub(crate) fn request_owns_rigid_input<'db>(
     db: &'db dyn HirAnalysisDb,
     request: crate::hir_def::scope_graph::ModuleItemOrigin<'db>,
@@ -94,6 +105,41 @@ pub(crate) fn request_owns_rigid_input<'db>(
     })
 }
 
+pub(crate) fn pending_module_in_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> Option<(
+    crate::analysis::name_resolution::PendingModule<'db>,
+    Option<PathId<'db>>,
+)> {
+    match first_invalid_ty_cause(db, ty)? {
+        InvalidCause::PendingModule { cause, path } => Some((cause, path)),
+        _ => None,
+    }
+}
+
+pub(crate) fn pending_module_in_trait_error<'db>(
+    db: &'db dyn HirAnalysisDb,
+    error: &TraitRefLowerError<'db>,
+) -> Option<(
+    crate::analysis::name_resolution::PendingModule<'db>,
+    Option<PathId<'db>>,
+)> {
+    let TraitRefLowerError::PathResError(mut err) = error.clone() else {
+        return None;
+    };
+    loop {
+        match err.kind {
+            PathResErrorKind::PendingModule(cause) => return Some((cause, Some(err.failed_at))),
+            PathResErrorKind::TraitGenericArgType { result, .. }
+            | PathResErrorKind::QualifiedTypeType(result)
+            | PathResErrorKind::QualifiedTypeTrait(result) => err = (*result).err()?,
+            PathResErrorKind::InvalidTraitArg { arg, .. } => return pending_module_in_ty(db, arg),
+            _ => return None,
+        }
+    }
+}
+
 fn raw_impl_trait_def<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: ImplTrait<'db>,
@@ -105,7 +151,7 @@ fn raw_impl_trait_def<'db>(
     }
 }
 
-fn raw_impl_self_key<'db>(
+pub(crate) fn raw_impl_self_key<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: ImplTrait<'db>,
 ) -> Option<ImplSelfKey<'db>> {
@@ -175,6 +221,8 @@ pub(crate) fn collect_trait_impls<'db>(
                 .entry(trait_def)
                 .or_default()
                 .push(impl_);
+        } else {
+            impl_table.unindexed_trait.push(impl_);
         }
         if let Some(self_key) = raw_impl_self_key(db, impl_) {
             impl_table.by_self.entry(self_key).or_default().push(impl_);

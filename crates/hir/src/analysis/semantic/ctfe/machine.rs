@@ -130,6 +130,11 @@ pub enum CtfeError<'db> {
         origin: SemOrigin<'db>,
         request: crate::hir_def::ImplTrait<'db>,
     },
+    PendingModule {
+        origin: SemOrigin<'db>,
+        cause: crate::analysis::name_resolution::PendingModule<'db>,
+        read: Option<crate::span::DynLazySpan<'db>>,
+    },
     /// Evaluation demanded a member from a derive header whose Stage-2 bodies
     /// have not been generated yet.
     DeclaredOnly {
@@ -2136,6 +2141,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             ReflectionError::PendingProvider(request) => {
                 CtfeError::PendingProvider { origin, request }
             }
+            ReflectionError::PendingModule { cause, read } => CtfeError::PendingModule {
+                origin,
+                cause,
+                read,
+            },
             other => CtfeError::InvalidOperation {
                 origin,
                 message: other.message().into(),
@@ -3085,13 +3095,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             .map_err(|error| match error {
                 RuntimeSizeError::Overflow => CtfeError::ArithmeticOverflow { origin },
                 RuntimeSizeError::UnavailableConcrete => {
-                    if let Some(request) = crate::analysis::ty::normalize::pending_provider_origin(
+                    if let Some(request) = crate::analysis::ty::normalize::pending_trait_read(
                         self.db,
                         scope,
                         caller_assumptions,
                         ty,
                     ) {
-                        CtfeError::PendingProvider { origin, request }
+                        request.ctfe_error(self.db, origin)
                     } else {
                         CtfeError::InvalidOperation {
                             origin,
@@ -3120,13 +3130,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             })?
             // Only a type that still names a parameter has no size yet.
             .ok_or_else(|| {
-                if let Some(request) = crate::analysis::ty::normalize::pending_provider_origin(
+                if let Some(request) = crate::analysis::ty::normalize::pending_trait_read(
                     self.db,
                     scope,
                     caller_assumptions,
                     ty,
                 ) {
-                    EvalStop::from(CtfeError::PendingProvider { origin, request })
+                    EvalStop::from(request.ctfe_error(self.db, origin))
                 } else {
                     EvalStop::Blocked(BlockedInfo::new(
                         ConstDemandKind::Layout,
@@ -3179,13 +3189,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
         let slots = storage_slot_span(self.db, ty)
             .map_err(|_| {
-                if let Some(request) = crate::analysis::ty::normalize::pending_provider_origin(
+                if let Some(request) = crate::analysis::ty::normalize::pending_trait_read(
                     self.db,
                     scope,
                     caller_assumptions,
                     ty,
                 ) {
-                    CtfeError::PendingProvider { origin, request }
+                    request.ctfe_error(self.db, origin)
                 } else {
                     CtfeError::InvalidOperation {
                         origin,
@@ -3195,13 +3205,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             })?
             // Only a type that still names a parameter has no slots yet.
             .ok_or_else(|| {
-                if let Some(request) = crate::analysis::ty::normalize::pending_provider_origin(
+                if let Some(request) = crate::analysis::ty::normalize::pending_trait_read(
                     self.db,
                     scope,
                     caller_assumptions,
                     ty,
                 ) {
-                    EvalStop::from(CtfeError::PendingProvider { origin, request })
+                    EvalStop::from(request.ctfe_error(self.db, origin))
                 } else {
                     EvalStop::Blocked(BlockedInfo::new(
                         ConstDemandKind::Layout,

@@ -1,5 +1,6 @@
 use common::{
     file::File,
+    generation::{FrozenDeclKind, FrozenDeclPathSegment, FrozenDeclRef},
     ingot::{Ingot, IngotKind, Stage},
 };
 use num_bigint::BigUint;
@@ -15,7 +16,7 @@ use crate::{
     hir_def::{
         AttrListId, AuthoredLocator, AuthoredScope, Body, ExprId, Func, IdentId, IntegerId,
         ItemKind, LitKind, ModuleTree, Partial, PathId, StringId, TopLevelMod, TrackedItemId,
-        TrackedItemVariant, Use, Visibility, module_tree_impl,
+        TrackedItemVariant, Use, VariantKind, Visibility, module_tree_impl,
         scope_graph::{ScopeGraph, ScopeId},
         use_tree::{UsePathId, UsePathSegment},
     },
@@ -236,14 +237,138 @@ fn raw_origin<T: parser::ast::prelude::AstNode<Language = parser::FeLang>>(
     }
 }
 
+fn published_kind<'db>(db: &'db dyn HirDb, item: ItemKind<'db>) -> Option<FrozenDeclKind> {
+    match item {
+        ItemKind::Struct(s) if matches!(s.origin(db), HirOrigin::Raw(_)) => {
+            Some(FrozenDeclKind::Struct)
+        }
+        ItemKind::Enum(e) if matches!(e.origin(db), HirOrigin::Raw(_)) => {
+            Some(FrozenDeclKind::Enum)
+        }
+        ItemKind::Trait(t) if matches!(t.origin(db), HirOrigin::Raw(_)) => {
+            Some(FrozenDeclKind::Trait)
+        }
+        ItemKind::Mod(m) if matches!(m.origin(db), HirOrigin::Raw(_)) => {
+            Some(FrozenDeclKind::Module)
+        }
+        _ => None,
+    }
+}
+
+fn matching_declarations<'db>(
+    db: &'db dyn HirDb,
+    graph: &'db ScopeGraph<'db>,
+    parent: ScopeId<'db>,
+    kind: FrozenDeclKind,
+    name: IdentId<'db>,
+) -> impl Iterator<Item = ItemKind<'db>> + 'db {
+    graph
+        .child_items(parent)
+        .filter(move |&item| published_kind(db, item) == Some(kind) && item.name(db) == Some(name))
+}
+
+/// The request publication and declaration path are independent of the
+/// quotation's source and of the order of sibling requests.
+pub(crate) fn completed_decl_ref<'db>(
+    db: &'db dyn HirDb,
+    mut item: ItemKind<'db>,
+    requester: ScopeId<'db>,
+) -> Option<FrozenDeclRef> {
+    let top_mod = item.top_mod(db);
+    if top_mod.stage(db) != Stage::Prepared
+        || top_mod.ingot(db) == requester.ingot(db).with_stage(db, Stage::Prepared)
+    {
+        return None;
+    }
+    let graph = top_mod.scope_graph(db);
+    let origin = graph.module_generated_items.get(&item)?;
+    let request_range = origin.request_range;
+    module_plans(db, top_mod)?
+        .members
+        .get(&request_range)?
+        .module_items()?;
+    let mut path = Vec::new();
+    loop {
+        let kind = published_kind(db, item)?;
+        let name = item.name(db)?;
+        let parent = graph.scope_data(&item.scope()).parent()?;
+        let disambiguator = matching_declarations(db, graph, parent, kind, name)
+            .position(|sibling| sibling == item)?;
+        path.push(FrozenDeclPathSegment {
+            kind,
+            name: name.data(db).clone(),
+            disambiguator,
+        });
+        if parent == top_mod.scope() {
+            break;
+        }
+        item = parent.to_item()?;
+    }
+    path.reverse();
+    Some(FrozenDeclRef::Completed {
+        request_file: origin.request_module.file(db).url(db)?,
+        request_range,
+        path,
+    })
+}
+
+fn completed_decl_item<'db>(
+    db: &'db dyn HirDb,
+    from: Ingot<'db>,
+    decl: &FrozenDeclRef,
+    expected: FrozenDeclKind,
+) -> Option<ItemKind<'db>> {
+    let FrozenDeclRef::Completed {
+        request_file,
+        request_range,
+        path,
+    } = decl
+    else {
+        return None;
+    };
+    let module = module_at(db, from, request_file)?;
+    if module.stage(db) != Stage::Prepared
+        || module.ingot(db) == from.with_stage(db, Stage::Prepared)
+    {
+        return None;
+    }
+    module_plans(db, module)?
+        .members
+        .get(request_range)?
+        .module_items()?;
+    let graph = module.scope_graph(db);
+    let mut parent = module.scope();
+    for segment in path {
+        parent = matching_declarations(
+            db,
+            graph,
+            parent,
+            segment.kind,
+            IdentId::new(db, segment.name.clone()),
+        )
+        .nth(segment.disambiguator)?
+        .scope();
+    }
+    let item = parent.to_item()?;
+    let origin = graph.module_generated_items.get(&item)?;
+    (published_kind(db, item) == Some(expected)
+        && origin.request_module == module
+        && origin.request_range == *request_range)
+        .then_some(item)
+}
+
 #[salsa::tracked(returns(copy))]
 pub(crate) fn resolve_authored_scope<'db>(
     db: &'db dyn HirDb,
     reference: AuthoredScope<'db>,
 ) -> ScopeId<'db> {
     let top_mod = reference.top_mod(db);
+    if let AuthoredLocator::Completed(item) = reference.locator(db) {
+        return item.scope();
+    }
     let graph = scope_graph_impl(db, top_mod);
     match reference.locator(db) {
+        AuthoredLocator::Completed(_) => unreachable!(),
         AuthoredLocator::Producer { module, block } => scope_builder::find_producer_scope(
             db,
             top_mod,
@@ -261,6 +386,9 @@ pub(crate) fn resolve_authored_scope<'db>(
                 .keys()
                 .copied()
                 .find(|scope| match *scope {
+                    ScopeId::Item(item) if graph.module_generated_items.contains_key(&item) => {
+                        false
+                    }
                     ScopeId::Item(ItemKind::Struct(s)) => {
                         s.origin(db).authored_range(root.syntax()) == Some(range)
                     }
@@ -297,11 +425,19 @@ pub(crate) fn authored_field_type<'db>(
     db: &'db dyn HirDb,
     field: crate::hir_def::AuthoredFieldType<'db>,
 ) -> Option<crate::hir_def::TypeId<'db>> {
-    use crate::hir_def::VariantKind;
     let record = field.record(db);
     let item = record.resolve(db).to_item()?;
-    let index = field.index(db);
-    let ty = match (item, field.variant(db)) {
+    let ty = declared_field_type(db, item, field.variant(db), field.index(db))?;
+    Some(types::bind_type_to_scope(db, ty, record, item))
+}
+
+fn declared_field_type<'db>(
+    db: &'db dyn HirDb,
+    item: ItemKind<'db>,
+    variant: Option<usize>,
+    index: usize,
+) -> Option<crate::hir_def::TypeId<'db>> {
+    match (item, variant) {
         (ItemKind::Struct(s), None) => s.fields(db).data(db).get(index)?.type_ref.to_opt(),
         (ItemKind::Enum(e), Some(variant)) => {
             match &e.variants_list(db).data(db).get(variant)?.kind {
@@ -311,8 +447,7 @@ pub(crate) fn authored_field_type<'db>(
             }
         }
         _ => None,
-    }?;
-    Some(types::bind_type_to_scope(db, ty, record, item))
+    }
 }
 
 pub fn generation_lowering_errors<'db>(
@@ -472,40 +607,84 @@ pub(super) struct FileLowerCtxt<'db> {
     pub(super) writer_side_types: bool,
 }
 
-/// An authored record named by a frozen reference: its reference, bound by
-/// ordinary resolution, and the syntax lowering reads names and shapes from.
-pub(super) struct AuthoredRecord<'db> {
+/// A record named by a frozen reference, with its bound scope and shape.
+pub(super) struct ReflectedRecord<'db> {
     pub(super) scope: AuthoredScope<'db>,
-    pub(super) syntax: RecordSyntax,
+    pub(super) syntax: RecordSyntax<'db>,
 }
 
-pub(super) enum RecordSyntax {
+pub(super) enum RecordSyntax<'db> {
     Struct(ast::Struct),
     Enum(ast::Enum),
     /// A `msg` variant, whose struct has the variant's parameters as fields.
     MsgVariant(ast::MsgVariant),
+    PublishedStruct(crate::hir_def::Struct<'db>),
+    PublishedEnum(crate::hir_def::Enum<'db>),
 }
 
-impl<'db> AuthoredRecord<'db> {
+#[derive(Clone, Copy)]
+pub(super) enum RecordVariantShape {
+    Unit,
+    Tuple(usize),
+    Record,
+}
+
+impl<'db> ReflectedRecord<'db> {
     pub(super) fn name(&self, db: &'db dyn HirDb) -> Partial<IdentId<'db>> {
         let name = match &self.syntax {
             RecordSyntax::Struct(s) => s.name(),
             RecordSyntax::Enum(e) => e.name(),
             RecordSyntax::MsgVariant(v) => v.name(),
+            RecordSyntax::PublishedStruct(s) => return s.name(db),
+            RecordSyntax::PublishedEnum(e) => return e.name(db),
         };
         name.map(|name| IdentId::new(db, name.text().to_string()))
             .into()
     }
 
-    pub(super) fn generic_params(&self) -> Option<ast::GenericParamList> {
-        match &self.syntax {
+    pub(super) fn generic_params(&self, db: &'db dyn HirDb) -> Vec<(Option<IdentId<'db>>, bool)> {
+        use crate::hir_def::GenericParam;
+        let lowered = |params: crate::hir_def::GenericParamListId<'db>| {
+            params
+                .data(db)
+                .iter()
+                .map(|param| {
+                    (
+                        param.name().to_opt(),
+                        matches!(param, GenericParam::Const(_)),
+                    )
+                })
+                .collect()
+        };
+        let params = match &self.syntax {
             RecordSyntax::Struct(s) => s.generic_params(),
             RecordSyntax::Enum(e) => e.generic_params(),
             RecordSyntax::MsgVariant(_) => None,
-        }
+            RecordSyntax::PublishedStruct(s) => return lowered(s.generic_params(db)),
+            RecordSyntax::PublishedEnum(e) => return lowered(e.generic_params(db)),
+        };
+        params
+            .into_iter()
+            .flatten()
+            .map(|param| {
+                let name = match param.kind() {
+                    ast::GenericParamKind::Type(p) => p.name(),
+                    ast::GenericParamKind::Const(p) => p.name(),
+                    ast::GenericParamKind::Shape(p) => p.name(),
+                }
+                .map(|name| IdentId::new(db, name.text().to_string()));
+                (
+                    name,
+                    matches!(param.kind(), ast::GenericParamKind::Const(_)),
+                )
+            })
+            .collect()
     }
 
-    pub(super) fn is_tuple_struct(&self) -> bool {
+    pub(super) fn is_tuple_struct(&self, db: &dyn HirDb) -> bool {
+        if let RecordSyntax::PublishedStruct(s) = self.syntax {
+            return s.is_tuple(db);
+        }
         matches!(
             &self.syntax,
             RecordSyntax::Struct(s) if s.fields().is_some_and(|fields| fields.is_tuple())
@@ -519,15 +698,50 @@ impl<'db> AuthoredRecord<'db> {
         e.variants()?.into_iter().nth(index)
     }
 
+    pub(super) fn variant_shape(&self, db: &dyn HirDb, index: usize) -> Option<RecordVariantShape> {
+        use crate::hir_def::VariantKind;
+        Some(if let RecordSyntax::PublishedEnum(e) = self.syntax {
+            match &e.variants_list(db).data(db).get(index)?.kind {
+                VariantKind::Unit => RecordVariantShape::Unit,
+                VariantKind::Tuple(fields) => RecordVariantShape::Tuple(fields.data(db).len()),
+                VariantKind::Record(_) => RecordVariantShape::Record,
+            }
+        } else {
+            match self.variant(index)?.kind() {
+                ast::VariantKind::Unit => RecordVariantShape::Unit,
+                ast::VariantKind::Tuple(fields) => {
+                    RecordVariantShape::Tuple(fields.into_iter().count())
+                }
+                ast::VariantKind::Record(_) => RecordVariantShape::Record,
+            }
+        })
+    }
+
     pub(super) fn variant_name(&self, db: &'db dyn HirDb, index: usize) -> Partial<IdentId<'db>> {
+        if let RecordSyntax::PublishedEnum(e) = self.syntax {
+            return e
+                .variants_list(db)
+                .data(db)
+                .get(index)
+                .map_or(Partial::Absent, |v| v.name);
+        }
         self.variant(index)
             .and_then(|v| v.name())
             .map(|name| IdentId::new(db, name.text().to_string()))
             .into()
     }
 
-    pub(super) fn field_count(&self, variant: Option<usize>) -> Option<usize> {
+    pub(super) fn field_count(&self, db: &dyn HirDb, variant: Option<usize>) -> Option<usize> {
         match (&self.syntax, variant) {
+            (RecordSyntax::PublishedStruct(s), None) => Some(s.fields(db).data(db).len()),
+            (RecordSyntax::PublishedEnum(e), Some(index)) => {
+                use crate::hir_def::VariantKind;
+                Some(match &e.variants_list(db).data(db).get(index)?.kind {
+                    VariantKind::Unit => 0,
+                    VariantKind::Tuple(fields) => fields.data(db).len(),
+                    VariantKind::Record(fields) => fields.data(db).len(),
+                })
+            }
             (RecordSyntax::Struct(s), None) => {
                 Some(s.fields().map_or(0, |fields| fields.into_iter().count()))
             }
@@ -576,6 +790,23 @@ impl<'db> AuthoredRecord<'db> {
             labels(list.into_iter().collect(), is_tuple)
         };
         match (&self.syntax, variant) {
+            (RecordSyntax::PublishedStruct(s), None) => Some(
+                s.fields(db)
+                    .data(db)
+                    .iter()
+                    .map(|field| field.name)
+                    .collect(),
+            ),
+            (RecordSyntax::PublishedEnum(e), Some(index)) => {
+                use crate::hir_def::VariantKind;
+                match &e.variants_list(db).data(db).get(index)?.kind {
+                    VariantKind::Unit => Some(Vec::new()),
+                    VariantKind::Tuple(_) => None,
+                    VariantKind::Record(fields) => {
+                        Some(fields.data(db).iter().map(|field| field.name).collect())
+                    }
+                }
+            }
             (RecordSyntax::Struct(s), None) => Some(named(s.fields())),
             (RecordSyntax::MsgVariant(v), None) => {
                 Some(labels(v.params().into_iter().flatten().collect(), false))
@@ -591,8 +822,16 @@ impl<'db> AuthoredRecord<'db> {
 
     /// Whether field `index` of the struct, or of variant `variant`, declares
     /// a type.
-    pub(super) fn field_has_type(&self, variant: Option<usize>, index: usize) -> bool {
+    pub(super) fn field_has_type(
+        &self,
+        db: &'db dyn HirDb,
+        variant: Option<usize>,
+        index: usize,
+    ) -> bool {
         match (&self.syntax, variant) {
+            (RecordSyntax::PublishedStruct(_) | RecordSyntax::PublishedEnum(_), _) => {
+                declared_field_type(db, self.scope.resolve(db).item(), variant, index).is_some()
+            }
             (RecordSyntax::Struct(s), None) => s
                 .fields()
                 .and_then(|fields| fields.into_iter().nth(index))
@@ -864,11 +1103,11 @@ impl<'db> FileLowerCtxt<'db> {
     /// The authored record a frozen declaration reference names, read from its
     /// file's syntax. Lowering takes the record's names and shapes from here,
     /// not from its lowered HIR, which may depend on this module's own output.
-    pub(super) fn authored_record_at(
+    fn authored_record_at(
         &self,
         file: &url::Url,
         range: parser::TextRange,
-    ) -> AuthoredRecord<'db> {
+    ) -> ReflectedRecord<'db> {
         let db = self.db();
         let top_mod = module_at(db, self.top_mod().ingot(db), file)
             .expect("validated frozen record file exists in workspace");
@@ -883,26 +1122,66 @@ impl<'db> FileLowerCtxt<'db> {
                     .or_else(|| ast::MsgVariant::cast(node).map(RecordSyntax::MsgVariant))
             })
             .expect("validated authored record item exists in target module");
-        AuthoredRecord {
+        ReflectedRecord {
             scope: AuthoredScope::item(db, top_mod, range),
             syntax,
         }
+    }
+
+    pub(super) fn frozen_record(
+        &mut self,
+        decl: &FrozenDeclRef,
+        expected: FrozenDeclKind,
+    ) -> Option<ReflectedRecord<'db>> {
+        let db = self.db();
+        if let FrozenDeclRef::Authored { file, range } = decl {
+            return Some(self.authored_record_at(file, *range));
+        }
+        let Some(item) = self.dependency_decl(decl, expected) else {
+            return None;
+        };
+        let syntax = match item {
+            ItemKind::Struct(s) => RecordSyntax::PublishedStruct(s),
+            ItemKind::Enum(e) => RecordSyntax::PublishedEnum(e),
+            _ => return None,
+        };
+        let scope = AuthoredScope::new(db, item.top_mod(db), AuthoredLocator::Completed(item));
+        Some(ReflectedRecord { scope, syntax })
+    }
+
+    fn dependency_decl(
+        &mut self,
+        decl: &FrozenDeclRef,
+        kind: FrozenDeclKind,
+    ) -> Option<ItemKind<'db>> {
+        let item = completed_decl_item(self.db(), self.top_mod().ingot(self.db()), decl, kind);
+        if item.is_none() {
+            self.record_generation_error(
+                self.quote_frames.last().map_or_else(
+                    || parser::TextRange::empty(0.into()),
+                    |frame| frame.quote_range,
+                ),
+                "reflected declaration is missing from the completed dependency",
+            );
+        }
+        item
     }
 
     /// A path naming an authored trait declaration `decl`, bound when it is
     /// resolved.
     pub(super) fn authored_trait_path(
         &self,
-        decl: &common::generation::FrozenDeclRef,
+        file: &url::Url,
+        range: parser::TextRange,
         generic_args: crate::hir_def::GenericArgListId<'db>,
     ) -> PathId<'db> {
         let db = self.db();
-        let top_mod = module_at(db, self.top_mod().ingot(db), &decl.file)
+        let top_mod = module_at(db, self.top_mod().ingot(db), file)
             .expect("validated frozen trait file exists in workspace");
         let trait_ast = top_mod_ast(db, top_mod)
             .syntax()
             .descendants()
-            .filter(|node| node.text_range() == decl.range)
+            .filter(|node| node.text_range() == range)
             .find_map(ast::Trait::cast)
             .expect("validated authored trait item exists in target module");
         let name = trait_ast
@@ -920,11 +1199,41 @@ impl<'db> FileLowerCtxt<'db> {
         PathId::new(
             db,
             crate::hir_def::PathKind::BoundItem {
-                item: AuthoredScope::item(db, top_mod, decl.range),
+                item: AuthoredScope::item(db, top_mod, range),
                 display,
             },
             None,
         )
+    }
+
+    pub(super) fn frozen_trait_path(
+        &mut self,
+        decl: &FrozenDeclRef,
+        generic_args: crate::hir_def::GenericArgListId<'db>,
+    ) -> Partial<PathId<'db>> {
+        let db = self.db();
+        if let FrozenDeclRef::Authored { file, range } = decl {
+            return Partial::Present(self.authored_trait_path(file, *range, generic_args));
+        }
+        let Some(item) = self.dependency_decl(decl, FrozenDeclKind::Trait) else {
+            return Partial::Absent;
+        };
+        let display = PathId::new(
+            db,
+            crate::hir_def::PathKind::Ident {
+                ident: item.name(db).into(),
+                generic_args,
+            },
+            None,
+        );
+        Partial::Present(PathId::new(
+            db,
+            crate::hir_def::PathKind::BoundItem {
+                item: AuthoredScope::new(db, item.top_mod(db), AuthoredLocator::Completed(item)),
+                display,
+            },
+            None,
+        ))
     }
 
     /// A path naming parameter `index` of the derive header being lowered,
@@ -1113,13 +1422,13 @@ impl<'db> FileLowerCtxt<'db> {
         let db = self.db();
         match &field_ref.owner {
             FrozenFieldOwner::Struct { decl, .. } => {
-                let record = self.authored_record_at(&decl.file, decl.range);
+                let record = self.frozen_record(decl, FrozenDeclKind::Struct)?;
                 record
                     .field_labels(db, None)
                     .and_then(|labels| labels.get(field_ref.index).copied())
             }
             FrozenFieldOwner::Variant(variant) => {
-                let record = self.authored_record_at(&variant.decl.file, variant.decl.range);
+                let record = self.frozen_record(&variant.decl, FrozenDeclKind::Enum)?;
                 record
                     .field_labels(db, Some(variant.variant_index))
                     .and_then(|labels| labels.get(field_ref.index).copied())
@@ -1150,10 +1459,12 @@ impl<'db> FileLowerCtxt<'db> {
                 .then(|| FieldIndex::Index(IntegerId::new(db, BigUint::from(field_ref.index))))
                 .into(),
             FrozenFieldOwner::Struct { decl, .. } => {
-                let record = self.authored_record_at(&decl.file, decl.range);
-                if record.is_tuple_struct() {
+                let Some(record) = self.frozen_record(decl, FrozenDeclKind::Struct) else {
+                    return Partial::Absent;
+                };
+                if record.is_tuple_struct(db) {
                     record
-                        .field_count(None)
+                        .field_count(db, None)
                         .filter(|&count| field_ref.index < count)
                         .map(|_| {
                             FieldIndex::Index(IntegerId::new(db, BigUint::from(field_ref.index)))
@@ -1169,13 +1480,16 @@ impl<'db> FileLowerCtxt<'db> {
                 }
             }
             FrozenFieldOwner::Variant(variant) => {
-                let record = self.authored_record_at(&variant.decl.file, variant.decl.range);
-                match record.variant(variant.variant_index).map(|v| v.kind()) {
-                    Some(ast::VariantKind::Tuple(tuple)) => (field_ref.index
-                        < tuple.into_iter().count())
-                    .then(|| FieldIndex::Index(IntegerId::new(db, BigUint::from(field_ref.index))))
-                    .into(),
-                    Some(ast::VariantKind::Record(_)) => record
+                let Some(record) = self.frozen_record(&variant.decl, FrozenDeclKind::Enum) else {
+                    return Partial::Absent;
+                };
+                match record.variant_shape(db, variant.variant_index) {
+                    Some(RecordVariantShape::Tuple(count)) => (field_ref.index < count)
+                        .then(|| {
+                            FieldIndex::Index(IntegerId::new(db, BigUint::from(field_ref.index)))
+                        })
+                        .into(),
+                    Some(RecordVariantShape::Record) => record
                         .field_labels(db, Some(variant.variant_index))
                         .and_then(|labels| labels.get(field_ref.index).copied())
                         .and_then(|label| label.to_opt())

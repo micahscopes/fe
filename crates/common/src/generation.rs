@@ -64,27 +64,44 @@ pub enum FrozenCodeKind {
 pub enum FrozenDeclKind {
     Struct,
     Enum,
+    Trait,
+    Module,
 }
 
-/// An authored type declaration, identified by its file URL and syntax range.
+/// A declaration rebound by its authored syntax or its publication in a
+/// completed module request.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct FrozenDeclRef {
-    pub file: Url,
-    pub range: TextRange,
+pub enum FrozenDeclRef {
+    Authored {
+        file: Url,
+        range: TextRange,
+    },
+    Completed {
+        request_file: Url,
+        request_range: TextRange,
+        path: Vec<FrozenDeclPathSegment>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FrozenDeclPathSegment {
+    pub kind: FrozenDeclKind,
+    pub name: String,
+    pub disambiguator: usize,
 }
 
 /// A frozen type handle retaining declaration, field, or header-parameter
 /// provenance so it can be rebound into staged HIR without crossing databases.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FrozenTy {
-    /// An authored struct or enum, either over its own declaration parameters
+    /// A struct or enum, either over its own declaration parameters
     /// (`args: None`) or applied to arguments (`args: Some(...)`).
     Declared {
         kind: FrozenDeclKind,
         decl: FrozenDeclRef,
         args: Option<Vec<FrozenGenericArg>>,
     },
-    /// A field's authored type syntax on a struct or enum variant over the
+    /// A field's declared type on a struct or enum variant over the
     /// owner's own declaration parameters, retaining its declaration scope.
     AuthoredField {
         owner_kind: FrozenDeclKind,

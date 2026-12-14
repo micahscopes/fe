@@ -18,10 +18,11 @@ use tablesolve::{
 };
 
 use super::{
-    CanonicalSolverGoal, EitherNormalizeAnswer, EitherSide, GoalSatisfiability, NormalizeAnswer,
-    NormalizeQuery, NormalizeSource, PredicateListId, ProjectionStep, SolverGoal,
-    TRAIT_SOLVER_ROOT_ANSWER_LIMIT, TraitGoalSolution, TraitSolveCompletion, TraitSolveCx,
-    TraitSolverQuery, normalize_trait_inst_preserving_validity,
+    CanonicalSolverGoal, EitherNormalizeAnswer, EitherSide, GoalSatisfiability, ModuleTraitRead,
+    NormalizeAnswer, NormalizeQuery, NormalizeSource, PendingTraitRead, PredicateListId,
+    ProjectionStep, SolverGoal, TRAIT_SOLVER_ROOT_ANSWER_LIMIT, TraitGoalSolution,
+    TraitSolveCompletion, TraitSolveCx, TraitSolverQuery, constraint::pending_candidate_constraint,
+    normalize_trait_inst_preserving_validity,
 };
 use crate::analysis::{
     HirAnalysisDb,
@@ -40,11 +41,12 @@ use crate::analysis::{
         sol_codec::{sol_codec_elem, sol_codec_implementor},
         trait_def::{
             AssocBinding, ImplementorId, ImplementorOrigin, TraitInstId, TraitRefId,
-            impls_for_trait_in_ingots,
+            impls_for_trait_in_ingots, ingot_trait_env,
         },
         trait_lower::{
             AssocTyCompletion, complete_candidate_impl_assoc_ty_status,
-            complete_impl_assoc_ty_status,
+            complete_impl_assoc_ty_status, has_open_rigid_input, lower_trait_ref_parts,
+            pending_module_in_trait_error, pending_module_in_ty,
         },
         ty_def::{
             AssocTy, BorrowKind, ClosureTy, ShapeCon, ShapeMode, TyBase, TyData, TyFlags, TyId,
@@ -58,7 +60,32 @@ use crate::analysis::{
         },
     },
 };
-use crate::hir_def::{ImplTrait, scope_graph::ScopeId};
+use crate::hir_def::{HirIngot, ImplTrait, scope_graph::ScopeId};
+
+#[salsa::tracked]
+fn pending_module_in_ingot<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ingot: common::ingot::Ingot<'db>,
+) -> Option<crate::analysis::name_resolution::PendingModule<'db>> {
+    if !matches!(
+        ingot.stage(db),
+        common::ingot::Stage::InterfaceInput | common::ingot::Stage::Diagnostics { .. }
+    ) {
+        return None;
+    }
+    ingot
+        .all_modules(db)
+        .iter()
+        .flat_map(|top| top.all_mods(db).iter().copied())
+        .find_map(|request| {
+            request.pending_generation(db).then(|| {
+                crate::analysis::name_resolution::PendingModule {
+                    request,
+                    imports: Default::default(),
+                }
+            })
+        })
+}
 
 /// Temporary bounded-term-size guard for non-regular recursive goals.
 ///
@@ -88,7 +115,7 @@ pub(crate) enum TraitAnswer<'db> {
     UndecidedProjection(UnsatSubgoal<'db>),
     PendingProvider {
         inst: UnsatSubgoal<'db>,
-        origin: ImplTrait<'db>,
+        origin: PendingTraitRead<'db>,
     },
 }
 
@@ -124,6 +151,34 @@ fn is_shape_eval_head<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
     )
 }
 
+fn input_may_unify<'db>(db: &'db dyn HirAnalysisDb, header: TyId<'db>, goal: TyId<'db>) -> bool {
+    if (header.has_projection(db) && type_fn::as_computed_application(db, header).is_some())
+        || (goal.has_projection(db) && type_fn::head_var_blocked_computed_application(db, goal))
+    {
+        return true;
+    }
+    match (header.data(db), goal.data(db)) {
+        (TyData::TyApp(header_abs, header_arg), TyData::TyApp(goal_abs, goal_arg)) => {
+            input_may_unify(db, *header_abs, *goal_abs)
+                && input_may_unify(db, *header_arg, *goal_arg)
+        }
+        (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyBase(_) | TyData::TyApp(..)) => {
+            header == goal
+        }
+        // Concrete impl headers cannot unify with a rigid type parameter
+        // in the goal, except shape evaluations whose reduction can yield
+        // a parameter or variable.
+        (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyParam(param))
+            if !is_shape_eval_head(db, header)
+                && (!param.is_trait_self()
+                    || param.owner.resolve_to::<ImplTrait>(db).is_none()) =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
 /// Whether the impl `header` can match the `goal`, checked before the header
 /// is instantiated and normalized.
 fn impl_header_may_match<'db>(
@@ -131,33 +186,6 @@ fn impl_header_may_match<'db>(
     header: ImplementorId<'db>,
     goal: TraitInstId<'db>,
 ) -> bool {
-    fn may_unify<'db>(db: &'db dyn HirAnalysisDb, header: TyId<'db>, goal: TyId<'db>) -> bool {
-        if (header.has_projection(db) && type_fn::as_computed_application(db, header).is_some())
-            || (goal.has_projection(db) && type_fn::head_var_blocked_computed_application(db, goal))
-        {
-            return true;
-        }
-        match (header.data(db), goal.data(db)) {
-            (TyData::TyApp(header_abs, header_arg), TyData::TyApp(goal_abs, goal_arg)) => {
-                may_unify(db, *header_abs, *goal_abs) && may_unify(db, *header_arg, *goal_arg)
-            }
-            (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyBase(_) | TyData::TyApp(..)) => {
-                header == goal
-            }
-            // Concrete impl headers cannot unify with a rigid type parameter
-            // in the goal, except shape evaluations whose reduction can yield
-            // a parameter or variable.
-            (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyParam(param))
-                if !is_shape_eval_head(db, header)
-                    && (!param.is_trait_self()
-                        || param.owner.resolve_to::<ImplTrait>(db).is_none()) =>
-            {
-                false
-            }
-            _ => true,
-        }
-    }
-
     let inst = header.trait_(db);
     inst.args(db)
         .iter()
@@ -168,7 +196,7 @@ fn impl_header_may_match<'db>(
             .args(db)
             .iter()
             .zip(goal.args(db))
-            .all(|(&header, &goal)| may_unify(db, header, goal))
+            .all(|(&header, &goal)| input_may_unify(db, header, goal))
 }
 
 /// Lightweight structural pre-normalization for use inside `tablesolve`.
@@ -1020,6 +1048,7 @@ pub(crate) enum TargetSolutionMatch {
 enum Clause<'db> {
     NormalizeGoalProjection(AssocTy<'db>),
     Implementor(ImplementorId<'db>),
+    PendingModule(ModuleTraitRead<'db>),
     Assumption(usize),
     /// The builtin implementation of the callable value, a closure or a
     /// function item, that is the goal's self type (`ty::closure`), built
@@ -1075,13 +1104,13 @@ enum CandidateStateKind<'db> {
         selected_impl: ImplementorId<'db>,
         constraints: PredicateListId<'db>,
         goal_mode: Option<BorrowKind>,
-        pending_origin: Option<ImplTrait<'db>>,
+        pending_origin: Option<PendingTraitRead<'db>>,
     },
     TraitImplRecheck {
         root_goal: TraitInstId<'db>,
         selected_impl: ImplementorId<'db>,
         saw_undecided: bool,
-        pending_origin: Option<ImplTrait<'db>>,
+        pending_origin: Option<PendingTraitRead<'db>>,
     },
     TraitAssumption {
         root_goal: TraitInstId<'db>,
@@ -1097,7 +1126,7 @@ enum CandidateStateKind<'db> {
         mode: Option<ShapeMode>,
         selected_impl: ImplementorId<'db>,
         assoc_ty: Option<TyId<'db>>,
-        pending_origin: Option<ImplTrait<'db>>,
+        pending_origin: Option<PendingTraitRead<'db>>,
         constraints: PredicateListId<'db>,
         sole_impl_candidate: bool,
         bound_query_var: bool,
@@ -1107,7 +1136,7 @@ enum CandidateStateKind<'db> {
         mode: Option<ShapeMode>,
         origin: Option<ImplTrait<'db>>,
         assoc_ty: Option<TyId<'db>>,
-        pending_origin: Option<ImplTrait<'db>>,
+        pending_origin: Option<PendingTraitRead<'db>>,
         force_binds_query_var: bool,
         bound_query_var: bool,
     },
@@ -1283,13 +1312,13 @@ enum CandidateKind<'db> {
         selected_impl: ImplementorId<'db>,
         constraints: PredicateListId<'db>,
         goal_mode: Option<BorrowKind>,
-        pending_origin: Option<ImplTrait<'db>>,
+        pending_origin: Option<PendingTraitRead<'db>>,
     },
     TraitImplRecheck {
         root_goal: TraitInstId<'db>,
         selected_impl: ImplementorId<'db>,
         saw_undecided: bool,
-        pending_origin: Option<ImplTrait<'db>>,
+        pending_origin: Option<PendingTraitRead<'db>>,
     },
     TraitAssumption {
         root_goal: TraitInstId<'db>,
@@ -1303,14 +1332,14 @@ enum CandidateKind<'db> {
         query: NormalizeQuery<'db>,
         selected_impl: ImplementorId<'db>,
         assoc_ty: Option<TyId<'db>>,
-        pending_origin: Option<ImplTrait<'db>>,
+        pending_origin: Option<PendingTraitRead<'db>>,
         constraints: PredicateListId<'db>,
         sole_impl_candidate: bool,
     },
     NormalizeImplRecheck {
         orig_trait_ref: TraitRefId<'db>,
         assoc_ty: Option<TyId<'db>>,
-        pending_origin: Option<ImplTrait<'db>>,
+        pending_origin: Option<PendingTraitRead<'db>>,
         mode: Option<ShapeMode>,
         origin: Option<ImplTrait<'db>>,
         force_binds_query_var: bool,
@@ -1326,7 +1355,7 @@ enum Branch<'db> {
         selected_impl: ImplementorId<'db>,
         saw_undecided: bool,
         deferred_header: Option<DeferredHeader<'db>>,
-        pending_origin: Option<ImplTrait<'db>>,
+        pending_origin: Option<PendingTraitRead<'db>>,
     },
     NormalizingGoalProjection {
         table: PersistentUnificationTable<'db>,
@@ -1363,7 +1392,7 @@ enum Branch<'db> {
         table: PersistentUnificationTable<'db>,
         orig_trait_ref: TraitRefId<'db>,
         assoc_ty: Option<TyId<'db>>,
-        pending_origin: Option<ImplTrait<'db>>,
+        pending_origin: Option<PendingTraitRead<'db>>,
         mode: Option<ShapeMode>,
         origin: Option<ImplTrait<'db>>,
         header_answer: Option<Solution<NormalizeAnswer<'db>>>,
@@ -1600,7 +1629,7 @@ struct RootNormalizeStop<'db> {
     callable_answers: IndexSet<TyId<'db>>,
     impl_answers: IndexSet<TyId<'db>>,
     saw_binds_query_var: bool,
-    saw_pending: Option<ImplTrait<'db>>,
+    saw_pending: Option<PendingTraitRead<'db>>,
     decided: bool,
 }
 
@@ -1664,6 +1693,7 @@ impl<'db> RootNormalizeStop<'db> {
                 | Clause::NormalizeAssumption(_)
                 | Clause::NormalizeCallable
                 | Clause::UndecidedComputedType
+                | Clause::PendingModule(_)
         ) {
             self.unstarted_non_impl_clauses = self.unstarted_non_impl_clauses.saturating_sub(1);
             if matches!(transition, Transition::Suspend { .. }) {
@@ -1783,6 +1813,103 @@ struct TraitResolutionContext<'db> {
 }
 
 impl<'db> TraitResolutionContext<'db> {
+    fn pending_bounds(&self, candidate: ImplementorId<'db>) -> Option<PendingTraitRead<'db>> {
+        let ImplementorOrigin::Hir(candidate) = candidate.origin(self.db) else {
+            return None;
+        };
+        pending_candidate_constraint(self.db, candidate).map(PendingTraitRead::Module)
+    }
+
+    fn pending_in_ty(
+        &self,
+        candidate: ImplementorId<'db>,
+        ty: TyId<'db>,
+    ) -> Option<PendingTraitRead<'db>> {
+        let ImplementorOrigin::Hir(candidate) = candidate.origin(self.db) else {
+            return None;
+        };
+        let (cause, path) = pending_module_in_ty(self.db, ty)?;
+        Some(PendingTraitRead::Module(ModuleTraitRead::new(
+            self.db,
+            cause,
+            Some(candidate),
+            path,
+        )))
+    }
+
+    fn pending_module_clauses(
+        &self,
+        goal: TraitInstId<'db>,
+        primary: common::ingot::Ingot<'db>,
+        secondary: Option<common::ingot::Ingot<'db>>,
+    ) -> Vec<Clause<'db>> {
+        let db = self.db;
+        let Some(request) = pending_module_in_ingot(db, self.origin_ingot) else {
+            return Vec::new();
+        };
+        let mut pending = IndexSet::new();
+        for ingot in std::iter::once(primary).chain(secondary) {
+            for candidate in ingot_trait_env(db, ingot).partially_formed_impls(db, goal) {
+                let assumptions =
+                    super::constraint::collect_candidate_constraints(db, candidate.into())
+                        .instantiate_identity();
+                let Some(written_receiver) = candidate.type_ref(db).to_opt() else {
+                    continue;
+                };
+                use crate::analysis::ty::const_ty::LoweringContext;
+                let lowering_cx = LoweringContext::deferred();
+                let receiver = crate::analysis::ty::ty_lower::lower_hir_ty_with_minter(
+                    db,
+                    written_receiver,
+                    candidate.scope(),
+                    assumptions,
+                    &lowering_cx,
+                );
+                if !input_may_unify(db, receiver, goal.self_ty(db)) {
+                    continue;
+                }
+                let cause = pending_module_in_ty(db, receiver).or_else(|| {
+                    let error = candidate.candidate_trait_inst_result(db).err()?;
+                    pending_module_in_trait_error(db, &error)
+                });
+                let Some((cause, path)) = cause else { continue };
+                if let Some(path) = candidate
+                    .hir_trait_ref(db)
+                    .to_opt()
+                    .and_then(|r| r.path(db).to_opt())
+                    && crate::analysis::name_resolution::resolve_trait_path_definition(
+                        db,
+                        path,
+                        candidate.scope(),
+                    )
+                    .is_some_and(|trait_| trait_ == goal.def(db))
+                {
+                    let parts = lower_trait_ref_parts(
+                        db,
+                        path,
+                        candidate.scope(),
+                        assumptions,
+                        goal.def(db),
+                        &lowering_cx,
+                    );
+                    if parts
+                        .explicit
+                        .iter()
+                        .zip(goal.args(db).iter().skip(1))
+                        .any(|(&header, &input)| !input_may_unify(db, header, input))
+                    {
+                        continue;
+                    }
+                }
+                pending.insert(ModuleTraitRead::new(db, cause, Some(candidate), path));
+            }
+        }
+        if goal.args(db).iter().any(|&ty| has_open_rigid_input(db, ty)) {
+            pending.insert(ModuleTraitRead::new(db, request, None, None));
+        }
+        pending.into_iter().map(Clause::PendingModule).collect()
+    }
+
     fn new(
         db: &'db dyn HirAnalysisDb,
         origin_ingot: crate::Ingot<'db>,
@@ -1945,7 +2072,7 @@ impl<'db> TraitResolutionContext<'db> {
         parent: &Key<'db>,
         table: &mut PersistentUnificationTable<'db>,
         root_goal: TraitInstId<'db>,
-        origin: ImplTrait<'db>,
+        origin: PendingTraitRead<'db>,
     ) -> ContextTransition<Self> {
         let inst = root_goal.fold_with(self.db, table);
         let sol = parent.canonicalize_solution(self.db, table, inst);
@@ -2999,6 +3126,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     Canonical::new(self.db, structural_goal),
                 );
                 let goal_is_mut = structural_goal.is_mut(self.db);
+                clauses.extend(self.pending_module_clauses(structural_goal, primary, secondary));
                 clauses.extend(
                     implementors
                         .iter()
@@ -3132,7 +3260,6 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         clauses.push(Clause::UndecidedComputedType);
                     }
 
-                    let has_non_impl_clauses = !clauses.is_empty();
                     let trait_inst = structural_trait_ref.as_predicate(self.db);
                     let (primary, secondary) =
                         TraitSolveCx::search_ingots_for_trait_inst_with_origin(
@@ -3151,7 +3278,8 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         .copied()
                         .filter(|&impl_| impl_header_may_match(self.db, impl_, trait_inst))
                         .collect();
-                    let sole_impl_candidate = matching_impls.len() == 1 && !has_non_impl_clauses;
+                    clauses.extend(self.pending_module_clauses(trait_inst, primary, secondary));
+                    let sole_impl_candidate = matching_impls.len() == 1 && clauses.is_empty();
                     clauses.extend(
                         matching_impls
                             .into_iter()
@@ -3171,6 +3299,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                                     | Clause::NormalizeAssumption(_)
                                     | Clause::NormalizeCallable
                                     | Clause::UndecidedComputedType
+                                    | Clause::PendingModule(_)
                             )
                         })
                         .count();
@@ -3214,6 +3343,12 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     BorrowKind::Ref
                 });
                 match clause {
+                    Clause::PendingModule(read) => Ok(self.answer_trait_pending(
+                        key,
+                        &mut table,
+                        query.goal,
+                        PendingTraitRead::Module(read),
+                    )),
                     Clause::NormalizeGoalProjection(assoc) => {
                         let norm_query = NormalizeQuery {
                             trait_ref: assoc.trait_,
@@ -3243,10 +3378,10 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         })
                     }
                     Clause::Implementor(selected_impl) => {
-                        let mut pending_origin = None;
+                        let mut pending_origin = self.pending_bounds(selected_impl);
                         if structural_goal.is_mut(self.db) {
                             if let Some(origin) = selected_impl.gives_mut_pending(self.db) {
-                                pending_origin.get_or_insert(origin);
+                                pending_origin.get_or_insert(PendingTraitRead::Derive(origin));
                             } else if !selected_impl.gives_mut(self.db) {
                                 return Ok(Transition::Reject);
                             }
@@ -3262,11 +3397,19 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                             ) {
                                 AssocTyCompletion::Known(updated) => {
                                     candidate = updated;
-                                    known_bindings.insert(binding, ty);
+                                    let associated = updated.types(self.db).get(&binding.name);
+                                    if let Some(origin) =
+                                        associated.and_then(|&ty| self.pending_in_ty(updated, ty))
+                                    {
+                                        had_pending_binding = true;
+                                        pending_origin.get_or_insert(origin);
+                                    } else {
+                                        known_bindings.insert(binding, ty);
+                                    }
                                 }
                                 AssocTyCompletion::Pending(origin) => {
                                     had_pending_binding = true;
-                                    pending_origin.get_or_insert(origin);
+                                    pending_origin.get_or_insert(PendingTraitRead::Derive(origin));
                                 }
                                 AssocTyCompletion::Absent => return Ok(Transition::Reject),
                             }
@@ -3417,6 +3560,11 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     },
                 );
                 let transition = match clause {
+                    Clause::PendingModule(read) => {
+                        Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                            value: NormalizeAnswer::PendingProvider(PendingTraitRead::Module(read)),
+                        }))
+                    }
                     Clause::NormalizeInner(inner) => {
                         let norm_query = NormalizeQuery {
                             trait_ref: inner.trait_,
@@ -3506,6 +3654,13 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     Clause::NormalizeImpl(selected_impl, sole_impl_candidate) => {
                         match complete_impl_assoc_ty_status(self.db, selected_impl, query.name) {
                             AssocTyCompletion::Known(candidate) => {
+                                let pending_origin =
+                                    self.pending_bounds(selected_impl).or_else(|| {
+                                        candidate
+                                            .types(self.db)
+                                            .get(&query.name)
+                                            .and_then(|&ty| self.pending_in_ty(selected_impl, ty))
+                                    });
                                 let candidate = table.instantiate_with_fresh_vars(candidate);
                                 if let Some(assoc_ty) = candidate.assoc_ty(self.db, query.name) {
                                     let candidate_inst =
@@ -3525,7 +3680,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                                             query,
                                             selected_impl,
                                             assoc_ty: Some(assoc_ty),
-                                            pending_origin: None,
+                                            pending_origin,
                                             constraints,
                                             sole_impl_candidate,
                                         },
@@ -3559,7 +3714,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                                         query,
                                         selected_impl,
                                         assoc_ty: None,
-                                        pending_origin: Some(origin),
+                                        pending_origin: Some(PendingTraitRead::Derive(origin)),
                                         constraints,
                                         sole_impl_candidate: false,
                                     },

@@ -2415,6 +2415,12 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
     {
         return InvalidCause::UnavailableDeriveRequest(*request);
     }
+    if let CtfeError::PendingModule { cause, .. } = root_err {
+        return InvalidCause::PendingModule {
+            cause: cause.clone(),
+            path: None,
+        };
+    }
     let Some(body) = owner.body(db) else {
         return InvalidCause::Other;
     };
@@ -2479,6 +2485,7 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
         CtfeError::TypingCycle { .. } => {
             unreachable!("a typing cycle is named before the body is read")
         }
+        CtfeError::PendingModule { .. } => unreachable!("handled before requesting a body"),
         CtfeError::CalleeError { .. } => {
             unreachable!("root_ctfe_error must unwrap callee failures")
         }
@@ -2528,6 +2535,7 @@ pub(crate) fn root_ctfe_error<'a, 'db>(
         | CtfeError::InvalidBody { origin }
         | CtfeError::BodyCheckFailed { origin, .. }
         | CtfeError::PendingProvider { origin, .. }
+        | CtfeError::PendingModule { origin, .. }
         | CtfeError::DeclaredOnly { origin, .. }
         | CtfeError::DivisionByZero { origin }
         | CtfeError::ArithmeticOverflow { origin }
