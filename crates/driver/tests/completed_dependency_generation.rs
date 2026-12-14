@@ -239,6 +239,7 @@ fn completed_dependency_types_keep_their_placement() {
         "{report}"
     );
 
+    drop(diagnostics);
     update(&mut db, &app, with_inspect("u16"));
     assert_left_types_fail(&mut db, &app, &with_inspect("u16"));
     assert_checked(&mut db, &app);
@@ -479,6 +480,7 @@ pub struct Pool { pub buf: right::GPUBuffer }
         "{report}"
     );
 
+    drop(diagnostics);
     update(&mut db, &app, consumer);
     assert_checked(&mut db, &app);
     update(&mut db, &dep, dependency.replace("pub buf:", "buf:"));
