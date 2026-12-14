@@ -1167,3 +1167,149 @@ impl Shape for R {{ type S = {twin} }}
         );
     }
 }
+
+#[test]
+fn the_writer_error_before_a_list_splice_is_one_error_at_the_quotation_unused_or_requested() {
+    // The same quotation with no request, one request and two requests. The error
+    // belongs to the quotation and not to a request: one `3-0001` on the line that
+    // wrote `Option`, and no request named, whatever the number of requests.
+    let requests = [
+        ("no_request", ""),
+        (
+            "one_request",
+            "struct First { a: u8 }\nimpl Shape for First with (BadPrefix)\n",
+        ),
+        (
+            "two_requests",
+            "struct First { a: u8 }\nstruct Second { a: u16, b: bool }\nimpl Shape for First with (BadPrefix)\nimpl Shape for Second with (BadPrefix)\n",
+        ),
+    ];
+    for (name, tail) in requests {
+        let source = format!("{PAIR_PRELUDE}{PREFIX_PRELUDE}{tail}");
+        let mut db = new_db();
+        let report = refused(&mut db, name, &source);
+        assert_eq!(error_codes(&report), ["3-0001"], "{name}: {report}");
+        let (line, _) = position_in(&source, "quote type { Pair2<Option, ${..ts}> }", "Pair2");
+        assert!(
+            report.contains(&format!("{name}.fe:{line}:")),
+            "{name}: the error is on line {line}, where the quotation is written: {report}"
+        );
+        assert!(
+            report.contains("`Option` has `(* -> *)` kind"),
+            "{name}: {report}"
+        );
+        assert!(
+            !report.contains("requested at"),
+            "{name}: a writer error names no request: {report}"
+        );
+    }
+}
+
+#[test]
+fn an_element_expanded_after_a_written_prefix_is_located_at_its_own_text_as_the_twin_is() {
+    // The quotation writes `Pair2<u8, ${..ts}>`, a prefix that is fine and a list
+    // splice. The list holds one element, written by another helper, that fails at
+    // the destination. The error is at that element's own text, once, with the
+    // request named, and not at the quotation that holds the splice. The twin is
+    // the same application written by hand.
+    let source = format!(
+        r#"{NAME_PRELUDE}const fn bad_element(_ h: Type) -> Code<TyList> {{
+    quote type {{ <${{h}} as Name>::S }}
+}}
+const fn prefixed(_ ts: Code<TyList>) -> Code<Ty> {{
+    quote type {{ Pair2<u8, ${{..ts}}> }}
+}}
+impl Derive<trait Shape> for W {{
+    const fn interface(ty: Type) -> Code<Item> {{
+        let t = prefixed(bad_element(field_type(field(ty, 1))))
+        quote {{ type S = ${{t}} }}
+    }}
+}}
+struct R {{ a: u8, b: bool }}
+impl Shape for R with (W)
+"#
+    );
+    let name = "expanded_after_prefix";
+    let mut db = new_db();
+    let report = refused(&mut db, name, &source);
+    assert_one_bound_error_at(
+        &report,
+        name,
+        &source,
+        (
+            "const fn bad_element(_ h: Type) -> Code<TyList> {\n    quote type { <${h} as Name>::S",
+            "<${h}",
+        ),
+        &[("quote type { Pair2<u8, ${..ts}> }", "Pair2<u8, ${..ts}>")],
+    );
+    let twin = r#"trait Name { type S }
+impl Name for u8 { type S = u16 }
+struct Pair2<A, B> { first: A, second: B }
+trait Shape { type S }
+struct R { a: u8, b: bool }
+impl Shape for R { type S = Pair2<u8, <bool as Name>::S> }
+"#;
+    let mut db = new_db();
+    let expected = refused(&mut db, "expanded_after_prefix_twin", twin);
+    assert_eq!(
+        error_codes(&report),
+        error_codes(&expected),
+        "{report}\n--- twin\n{expected}"
+    );
+}
+
+#[test]
+fn an_expanded_arity_error_is_one_error_for_each_request_that_expands_it() {
+    // What the list makes of `Pair2<u8, ${..ts}>` is judged at each destination, so
+    // each request that gives too many elements is one error with its own request
+    // named, and a request that gives one element is no error. The writer judged
+    // the prefix once; the destination judges the expansion once per request.
+    let twin = r#"struct Pair2<A, B> { first: A, second: B }
+trait Shape { type S }
+struct T { a: u8, b: u8 }
+impl Shape for T { type S = Pair2<u8, u8, u8> }
+"#;
+    let mut db = new_db();
+    let twin_report = refused(&mut db, "expanded_arity_twin", twin);
+    let twin_codes = error_codes(&twin_report);
+    assert_eq!(twin_codes.len(), 1, "{twin_report}");
+
+    let record = |name: &str, count: usize| {
+        let fields = (0..count)
+            .map(|index| format!("f{index}: u8"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("struct {name} {{ {fields} }}\nimpl Shape for {name} with (Leading)\n")
+    };
+    // Each record has `count` fields, so the list holds `count` elements and the
+    // application has `count + 1` arguments: one is fine, two or more are too many.
+    for (name, records, errors) in [
+        ("one_good_one_bad", [("Good", 1), ("Bad", 2)].as_slice(), 1),
+        ("two_bad", [("BadA", 2), ("BadB", 3)].as_slice(), 2),
+    ] {
+        let mut source = format!("{PAIR_PRELUDE}\n");
+        for (record_name, count) in records {
+            source.push_str(&record(record_name, *count));
+        }
+        let mut db = new_db();
+        let report = refused(&mut db, name, &source);
+        assert_eq!(error_codes(&report).len(), errors, "{name}: {report}");
+        assert!(
+            error_codes(&report)
+                .iter()
+                .all(|code| twin_codes == [*code]),
+            "{name}: every error is the twin's: {report}\n--- twin\n{twin_report}"
+        );
+        assert_eq!(
+            report.matches("for the derive requested at").count(),
+            errors,
+            "{name}: one request note for each error: {report}"
+        );
+        assert!(!report.contains("19-0000"), "{name}: {report}");
+    }
+
+    // The control: the one request that is fine is accepted.
+    let source = format!("{PAIR_PRELUDE}\n{}", record("Good", 1));
+    let mut db = new_db();
+    accepted(&mut db, "one_good", &source);
+}

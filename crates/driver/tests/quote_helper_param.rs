@@ -31,6 +31,8 @@ const K01: &str = include_str!("fixtures/quote_helper_param/k01_wrong_declared_k
 const K02: &str =
     include_str!("fixtures/quote_helper_param/k02_wrong_declared_kind_two_requests.fe");
 const S01: &str = include_str!("fixtures/quote_helper_param/s01_param_inside_a_spread.fe");
+const S02: &str =
+    include_str!("fixtures/quote_helper_param/s02_param_beside_a_spread_in_arguments.fe");
 
 fn new_db() -> DriverDataBase {
     let mut db = DriverDataBase::default();
@@ -157,6 +159,30 @@ fn a_helpers_parameter_is_substituted_inside_a_list_and_a_spread() {
     let wrong = S01.replace("-> (u16, u8, bool) { x }", "-> (u8, u16, bool) { x }");
     let report = outcome("s01_wrong", &wrong).expect_err("must be refused");
     assert!(report.contains("error[8-0000]"), "{report}");
+}
+
+#[test]
+fn a_helpers_parameter_written_beside_a_list_splice_in_generic_arguments_is_substituted() {
+    // `lead<T>` writes `Pair2<T, ${..ts}>`: a written argument before the splice is
+    // the helper's own parameter. Each instantiation gives its own argument and the
+    // list gives the rest, as the handwritten `Pair2<u8, bool>` and `Pair2<u16, bool>`
+    // are. The twins are wrong if either instantiation is given the other's argument.
+    accepted("s02", S02);
+    for (from, to) in [
+        (
+            "twin8(_ x: own <R8 as Shape>::S) -> Pair2<u8, bool>",
+            "twin8(_ x: own <R8 as Shape>::S) -> Pair2<u16, bool>",
+        ),
+        (
+            "twin16(_ x: own <R16 as Shape>::S) -> Pair2<u16, bool>",
+            "twin16(_ x: own <R16 as Shape>::S) -> Pair2<u8, bool>",
+        ),
+    ] {
+        assert!(S02.contains(from), "{from}");
+        let report = outcome("s02_wrong", &S02.replace(from, to)).expect_err("must be refused");
+        assert_eq!(errors(&report), 1, "{report}");
+        assert!(report.contains("error[8-0000]"), "{report}");
+    }
 }
 
 #[test]
