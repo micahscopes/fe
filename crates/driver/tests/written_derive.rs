@@ -196,10 +196,16 @@ const fn answer() -> (Ident, Ident, Ident, Ident, Ident) { NAMES }
         let frozen = handle.freeze(&db);
         assert_eq!(frozen.spelling, spelling);
         assert_eq!(frozen.interval, interval);
-        let operation = frozen.operation.expect("authored constructor call");
-        assert_eq!(Some(operation.file), file.url(&db));
-        let start = usize::from(operation.range.start());
-        let end = usize::from(operation.range.end());
+        let Some(common::generation::FrozenDeclRef::Authored {
+            file: origin,
+            range,
+        }) = frozen.operation
+        else {
+            panic!("expected an authored constructor call");
+        };
+        assert_eq!(Some(origin), file.url(&db));
+        let start = usize::from(range.start());
+        let end = usize::from(range.end());
         assert!(source[start..end].starts_with(constructor));
     }
 
@@ -4696,6 +4702,7 @@ const fn make() -> Code<Item> {
         })
         .collect();
     assert_eq!(spellings, ["Packet", "x", "Packet", "Packet", "x", "x"]);
+    drop(result);
 
     for (name, declaration) in [
         ("declaration", "struct ${bad} {}"),

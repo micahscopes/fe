@@ -398,6 +398,7 @@ const fn read_tag() -> u256 {
         panic!("not item code");
     };
     let frozen_iface = iface_code.freeze(&db, Some(impl_prop.scope())).unwrap();
+    drop((outcome, tag_outcome));
     db.generation_inputs().replace_files(
         &mut db,
         std::slice::from_ref(&url),
@@ -462,6 +463,7 @@ const fn read_tag() -> u256 {
         panic!("not item code");
     };
     let frozen_body = body_code.freeze(&db, Some(closed_impl.scope())).unwrap();
+    drop((closed_fields, closed_tag));
     db.generation_inputs().replace_files(
         &mut db,
         std::slice::from_ref(&url),
