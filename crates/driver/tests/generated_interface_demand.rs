@@ -308,7 +308,7 @@ fn ordinary_and_generated_interface_demand_agree() {
                 let cycle = fixture(Length::Recursive, false, false);
                 let file = prepare(&mut db, "cycle", &cycle);
                 let mut errors = ordinary_errors(&db, file);
-                errors.sort_by_key(|error| error.error_code);
+                errors.sort_by(|left, right| left.error_code.cmp(&right.error_code));
                 let [recursive, mismatch] = errors.as_slice() else {
                     panic!(
                         "expected a cycle and its use-site mismatch:\n{}",
