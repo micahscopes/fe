@@ -1,0 +1,52 @@
+//! The compute stage of the Orbit explorer: one invocation per pixel of a frame.
+//!
+//! Binding contract (the host binds buffers of 32-bit words):
+//!
+//!     slot 0, read:   frame parameters
+//!                       [0] width   [1] height   [2] escape limit
+//!                       [3..12]  centre.re   (sign word, then 8 digits)
+//!                       [12..21] centre.im
+//!                       [21..30] half_pixel
+//!     slot 1, write:  the escape count of each pixel, row by row
+//!     slot 2, write:  the palette colour of each pixel, row by row
+//!
+//! The stage only reads its parameters and composes the pieces of the `orbit` ingot:
+//! view -> escape count -> palette.
+use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
+use orbit::{Fixed, Point, View, escape_count, palette}
+
+/// The fixed-point number whose sign word is at `base` and whose digits follow it.
+fn fixed_at(_ base: usize) -> Fixed<8> uses (params: ReadBuffer<0, u32>) {
+    var digits: [u32; 8] = [0; 8]
+    var i: usize = 0
+    while i < 8 {
+        digits[i] = params.load(base + 1 + i)
+        i = i + 1
+    }
+    Fixed { negative: params.load(base) != 0, digits: digits }
+}
+
+fn view_of_frame() -> View<8> uses (params: ReadBuffer<0, u32>) {
+    View {
+        centre: Point { re: fixed_at(3), im: fixed_at(12) },
+        half_pixel: fixed_at(21),
+        width: params.load(0),
+        height: params.load(1),
+    }
+}
+
+#[arithmetic(unchecked)]
+pub fn main() uses (
+    at: Invocation,
+    params: ReadBuffer<0, u32>,
+    counts: mut WriteBuffer<1, u32>,
+    colours: mut WriteBuffer<2, u32>,
+) {
+    let view: View<8> = view_of_frame()
+    let pixel: u32 = at.global_x()
+    if pixel < view.width * view.height {
+        let count: u32 = escape_count(view.plane_point(pixel % view.width, pixel / view.width), params.load(2))
+        counts.store(pixel as usize, count)
+        colours.store(pixel as usize, palette(count))
+    }
+}

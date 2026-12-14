@@ -1,0 +1,8 @@
+# The specified still frame. One line per field.
+# A coordinate is: sign (+ or -), a numerator, and k, meaning sign * numerator / 2^k.
+width 224
+height 160
+limit 128
+centre_re - 3 2
+centre_im + 0 0
+half_pixel + 1 7

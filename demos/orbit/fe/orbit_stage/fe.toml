@@ -1,0 +1,6 @@
+[ingot]
+name = "orbit_stage"
+version = "0.1.0"
+
+[dependencies]
+orbit = { path = "../orbit" }

@@ -67,16 +67,24 @@ pub fn same<K: Field, const N: usize>(_ a: own [K; N], _ b: own [K; N]) -> bool 
 pub fn ramp<K: Field, const N: usize>() -> [K; N] {
     var xs: [K; N] = [K::zero(); N]
     for i in 0..N {
-        let v: u64 = i.downcast().unwrap()
-        xs[i] = K::from_u64(v + 1)
+        xs[i] = K::from_size(i + 1)
     }
     xs
 }
 
-/// The array `[a, b, ...]` read as field elements.
-pub fn from_u64s<K: Field, const N: usize>(_ a: own [u64; N]) -> [K; N] {
+/// The array `[a, b, ...]` read as canonical residues of a field whose
+/// exchange type is `u64`.
+pub fn from_u64s<K: Field<Rep = u64>, const N: usize>(_ a: own [u64; N]) -> [K; N] {
     var out: [K; N] = [K::zero(); N]
-    for i in 0..N { out[i] = K::from_u64(a[i]) }
+    for i in 0..N { out[i] = K::from_rep(a[i]) }
+    out
+}
+
+/// The array `[a, b, ...]` read as canonical residues in the field's exchange
+/// type.
+pub fn from_reps<K: Field, const N: usize>(_ a: own [K::Rep; N]) -> [K; N] {
+    var out: [K; N] = [K::zero(); N]
+    for i in 0..N { out[i] = K::from_rep(a[i]) }
     out
 }
 
@@ -90,11 +98,11 @@ pub fn check_shape<S: * -> * + Container + Fft, K: NttField, const N: usize>() -
 }
 
 /// Whether the transform of the ramp at shape `S` equals direct evaluation
-/// and the listed values (field elements given as `u64`), with
+/// and the listed values (canonical residues in `K::Rep`), with
 /// `w = primitive_root(N)`.
-pub fn check_shape_expected<S: * -> * + Container + Fft, K: NttField, const N: usize>(_ want: own [u64; N]) -> bool {
+pub fn check_shape_expected<S: * -> * + Container + Fft, K: NttField, const N: usize>(_ want: own [K::Rep; N]) -> bool {
     let xs: [K; N] = ramp<K, N>()
     let w = K::primitive_root(N)
     let got: [K; N] = to_array<S::Out, K, N>(S::fft<K>(from_array<S, K, N>(xs), w))
-    same(got, dft(xs, w)) && same(got, from_u64s<K, N>(want))
+    same(got, dft(xs, w)) && same(got, from_reps<K, N>(want))
 }

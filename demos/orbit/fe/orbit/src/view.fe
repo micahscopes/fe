@@ -1,0 +1,48 @@
+//! From pixels to the plane.
+//!
+//! Meaning. A view is a window on the plane: a centre, the distance `half_pixel` that half
+//! a pixel covers, and a frame of `width` by `height` pixels. Pixel (x, y), counted from the
+//! top left corner, shows the plane point under its middle:
+//!
+//!     re = centre.re + (2x + 1 - width)  * half_pixel
+//!     im = centre.im - (2y + 1 - height) * half_pixel
+//!
+//! Rows grow downwards while the imaginary axis grows upwards, which is the minus sign. Work
+//! in half pixels keeps the middle of a pixel an integer multiple of `half_pixel`, so the
+//! map is exact in the fixed-point numbers; `width` and `height` stay below 8192.
+use core::marker::Copy
+use ingot::fixed_point::Fixed
+use ingot::orbit::Point
+
+pub struct View<const L: usize> {
+    pub centre: Point<L>,
+    pub half_pixel: Fixed<L>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl<const L: usize> Copy for View<L> {}
+
+/// The signed integer `doubled - extent`: how many half pixels the middle of a pixel
+/// (whose doubled coordinate is 2x + 1) lies from the middle of a frame `extent` pixels wide.
+#[arithmetic(unchecked)]
+fn half_pixels_from_middle<const L: usize>(_ doubled: u32, _ extent: u32) -> Fixed<L> {
+    if doubled >= extent {
+        Fixed::integer(false, doubled - extent)
+    } else {
+        Fixed::integer(true, extent - doubled)
+    }
+}
+
+impl<const L: usize> View<L> {
+    /// The plane point under pixel (x, y).
+    #[arithmetic(unchecked)]
+    pub fn plane_point(self, _ x: u32, _ y: u32) -> Point<L> {
+        let dx: Fixed<L> = half_pixels_from_middle<L>(2 * x + 1, self.width)
+        let dy: Fixed<L> = half_pixels_from_middle<L>(2 * y + 1, self.height)
+        Point {
+            re: self.centre.re + dx * self.half_pixel,
+            im: self.centre.im - dy * self.half_pixel,
+        }
+    }
+}

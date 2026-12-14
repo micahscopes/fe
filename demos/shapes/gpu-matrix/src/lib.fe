@@ -1,0 +1,161 @@
+use structure::{BabyBear31, Bush, Container, F17U32, Fft, Field, Index, LimbMul32, LPow}
+use structure::{MulWide32, NttField, Pair, RPow, from_array, inverse, to_array}
+use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
+
+trait RootArithmetic {
+    type Provider: MulWide32
+}
+
+impl RootArithmetic for std::gpu::Host {
+    type Provider = LimbMul32
+}
+
+impl RootArithmetic for std::wasm::Host {
+    type Provider = LimbMul32
+}
+
+struct Result<const N: usize> {
+    spectrum: [u32; N],
+    recovered: [u32; N],
+}
+
+fn transform<S: * -> * + Container + Fft, K: NttField + Field<Rep = u32>, const N: usize>(
+    _ input: [u32; N],
+) -> Result<N>
+    where <S as Fft>::Out: Fft, <<S as Fft>::Out as Fft>::Out: Container + Index
+{
+    var samples: [K; N] = [K::zero(); N]
+    for i in 0..N {
+        samples[i] = K::from_rep(input[i])
+    }
+    let root = K::primitive_root(N)
+    let transformed = S::fft<K>(from_array<S, K, N>(samples), root)
+    var result = Result<N> { spectrum: [0; N], recovered: [0; N] }
+    for i in 0..N {
+        let value: K = S::Out::at(transformed, i)
+        result.spectrum[i] = value.to_rep()
+    }
+    let back = inverse<S, K>(transformed, root)
+    let recovered = to_array<<<S as Fft>::Out as Fft>::Out, K, N>(back)
+    for i in 0..N {
+        result.recovered[i] = recovered[i].to_rep()
+    }
+    result
+}
+
+fn transform_fields<S: * -> * + Container + Fft, A: RootArithmetic, const N: usize>(
+    _ arithmetic: A, _ input: [u32; N],
+) -> (Result<N>, Result<N>)
+    where <S as Fft>::Out: Fft, <<S as Fft>::Out as Fft>::Out: Container + Index
+{
+    (transform<S, F17U32, N>(input), transform<S, BabyBear31<A::Provider>, N>(input))
+}
+
+#[cfg(target = "gpu")]
+fn run_stage<S: * -> * + Container + Fft, A: RootArithmetic, const N: usize>(
+    _ arithmetic: A,
+) uses (at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>)
+    where <S as Fft>::Out: Fft, <<S as Fft>::Out as Fft>::Out: Container + Index
+{
+    let row: usize = at.global_x() as usize
+    if row < 4 {
+        var input: [u32; N] = [0; N]
+        for i in 0..N {
+            input[i] = src.load(row * N + i)
+        }
+        let (small, wide) = transform_fields<S, A, N>(arithmetic, input)
+        let base = row * 4 * N
+        for i in 0..N {
+            dst.store(base + i, small.spectrum[i])
+            dst.store(base + N + i, small.recovered[i])
+            dst.store(base + 2 * N + i, wide.spectrum[i])
+            dst.store(base + 3 * N + i, wide.recovered[i])
+        }
+    }
+}
+
+#[cfg(target = "gpu")]
+pub fn lpow8() uses (arithmetic: RootArithmetic, at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>) {
+    run_stage<LPow<Pair, 3>, _, 8>(arithmetic)
+}
+
+#[cfg(target = "gpu")]
+pub fn rpow8() uses (arithmetic: RootArithmetic, at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>) {
+    run_stage<RPow<Pair, 3>, _, 8>(arithmetic)
+}
+
+#[cfg(target = "gpu")]
+pub fn lpow16() uses (arithmetic: RootArithmetic, at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>) {
+    run_stage<LPow<Pair, 4>, _, 16>(arithmetic)
+}
+
+#[cfg(target = "gpu")]
+pub fn rpow16() uses (arithmetic: RootArithmetic, at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>) {
+    run_stage<RPow<Pair, 4>, _, 16>(arithmetic)
+}
+
+#[cfg(target = "gpu")]
+pub fn bush16() uses (arithmetic: RootArithmetic, at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>) {
+    run_stage<Bush<2>, _, 16>(arithmetic)
+}
+
+#[cfg(target = "wasm")]
+fn pow_mod(_ base: u64, _ exponent: u64, _ modulus: u64) -> u64 {
+    var power = base
+    var remaining = exponent
+    var result: u64 = 1
+    while remaining > 0 {
+        if remaining % 2 == 1 {
+            result = (result * power) % modulus
+        }
+        power = (power * power) % modulus
+        remaining = remaining / 2
+    }
+    result
+}
+
+#[cfg(target = "wasm")]
+fn check_direct<const N: usize>(
+    _ input: [u32; N], _ result: Result<N>, _ modulus: u64, _ generator: u64,
+) {
+    let size: u64 = N.downcast().unwrap()
+    let root = pow_mod(generator, (modulus - 1) / size, modulus)
+    for k in 0..N {
+        var sum: u64 = 0
+        for m in 0..N {
+            let x = (input[m] as u64) % modulus
+            let exponent: u64 = (m * k).downcast().unwrap()
+            let weight = pow_mod(root, exponent, modulus)
+            sum = (sum + x * weight) % modulus
+        }
+        assert(result.spectrum[k] as u64 == sum)
+        assert(result.recovered[k] as u64 == (input[k] as u64) % modulus)
+    }
+}
+
+#[cfg(target = "wasm")]
+fn check_shape<S: * -> * + Container + Fft, A: RootArithmetic, const N: usize>(
+    _ arithmetic: A,
+) where <S as Fft>::Out: Fft, <<S as Fft>::Out as Fft>::Out: Container + Index
+{
+    let vectors = ingot::vectors::INPUTS
+    for row in 0..4 {
+        var input: [u32; N] = [0; N]
+        for i in 0..N {
+            input[i] = vectors[row][i]
+        }
+        let (small, wide) = transform_fields<S, A, N>(arithmetic, input)
+        check_direct(input, small, 17, 3)
+        check_direct(input, wide, 2013265921, 31)
+    }
+}
+
+#[cfg(target = "wasm")]
+#[test]
+fn sequential_matrix() uses (arithmetic: RootArithmetic) {
+    check_shape<LPow<Pair, 3>, _, 8>(arithmetic)
+    check_shape<RPow<Pair, 3>, _, 8>(arithmetic)
+    check_shape<LPow<Pair, 4>, _, 16>(arithmetic)
+    check_shape<RPow<Pair, 4>, _, 16>(arithmetic)
+    check_shape<Bush<2>, _, 16>(arithmetic)
+}

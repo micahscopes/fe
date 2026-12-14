@@ -1,0 +1,6 @@
+[ingot]
+name = "shapes_gpu_matrix"
+version = "0.1.0"
+
+[dependencies]
+structure = { path = "../../../ingots/structure" }

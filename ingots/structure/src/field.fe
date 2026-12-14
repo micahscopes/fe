@@ -1,36 +1,120 @@
 //! Fields for the transform.
 //!
-//! `Field` is a commutative ring with `-1 != 1` whose non-zero elements have
-//! inverses. `NttField` adds `primitive_root(n)`: an element `r` with `r^n = 1`
+//! `Field` is a commutative ring whose non-zero elements have inverses.
+//! `-1 != 1` except in characteristic two (`P = 2`), where every element is
+//! its own inverse; the transform's `Pair` step uses a primitive square root
+//! of unity, which exists only in an odd prime field, so a transform over
+//! `Pair` needs `P >= 3`. `NttField` adds `primitive_root(n)`: an element `r`
+//! with `r^n = 1`
 //! and `r^(n/q) != 1` for every prime `q` dividing `n`, defined when `n`
 //! divides the order of the multiplicative group. `primitive_root` returns a
 //! fixed root per size, so the roots a transform derives (`w^|F|`, `w^|G|`)
 //! agree with the field's own choice for the smaller sizes.
 //!
-//! `Fp<P, G>` is the integers modulo the prime `P` with `G` a generator of the
-//! multiplicative group. Products of two residues are formed in `u64`, so `P`
-//! must be below 2^32; a larger prime overflows. A target that needs another
-//! arithmetic (a Montgomery form, for example) supplies another type that
-//! implements `Field`; no algorithm in this ingot names a particular field.
+//! A field names its exchange type `Rep`: the public integer type in which
+//! canonical residues enter and leave (`from_rep`, `to_rep`). It is not the
+//! storage encoding; an instance may store residues in another form. `Fp<P, G>`
+//! is the integers modulo the prime `P` with `G` a generator of the
+//! multiplicative group, stored canonically in one `u64`. The type conditions
+//! `P >= 2` and `P <= 4294967296` state exactly that a product of two residues
+//! fits one word: residues are below `P`, so their product is at most
+//! `(P - 1)^2`, and `(P - 1)^2 < 2^64` holds for `P <= 2^32`. `field32` adds
+//! the fields stored in one `u32` (`Fp16`, `Mont31`) for narrower targets,
+//! with the same laws. A target that needs another arithmetic supplies another
+//! type that implements `Field`; no algorithm in this ingot names a particular
+//! field.
 
 use core::{Copy, Add, Sub, Mul, Eq}
 
 pub trait Field: Copy + Eq + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> {
+    /// The exchange type: canonical residues enter and leave as values of it.
+    type Rep: Copy + Eq
+    /// The modulus `P`, in the exchange type.
+    const MODULUS: Self::Rep
     fn zero() -> Self
     fn one() -> Self
-    fn from_u64(_ v: u64) -> Self
-    /// The multiplicative inverse of a non-zero element.
+    /// The multiplicative inverse of a non-zero element; `inv(0) = 0`.
     fn inv(self) -> Self
+    /// `r mod P`: the image of the exchange value under the ring map from the
+    /// integers.
+    fn from_rep(_ r: Self::Rep) -> Self
+    /// The canonical residue, in `0 .. P`.
+    fn to_rep(self) -> Self::Rep
+    /// `n mod P`: `n` copies of `one` added by doubling, the image of the
+    /// natural number `n` under the ring map. An instance may override it
+    /// with a faster form.
+    fn from_size(_ n: usize) -> Self {
+        var acc = Self::zero()
+        var unit = Self::one()
+        var k = n
+        while k > 0 {
+            if k % 2 == 1 { acc = acc + unit }
+            unit = unit + unit
+            k = k / 2
+        }
+        acc
+    }
 }
 
 pub trait NttField: Field {
-    /// A primitive n-th root of unity; n must divide the multiplicative group's order.
+    /// The largest `k` with `2^k` dividing `P - 1`; transform sizes up to
+    /// `2^TWO_ADICITY` are supported.
+    const TWO_ADICITY: usize
+    /// `g^((P - 1) / n)` for the instance's generator `g`; `n` must be a power
+    /// of two dividing `P - 1`. Fixed per size, so the roots a transform
+    /// derives (`w^|F|`, `w^|G|`) agree with the field's own choice for the
+    /// smaller sizes.
     fn primitive_root(_ n: usize) -> Self
 }
 
+/// Unsigned integer types usable as exponents of `pow_by`.
+pub trait Exponent: Copy {
+    fn is_zero(self) -> bool
+    fn is_odd(self) -> bool
+    fn halve(self) -> Self
+}
+impl Exponent for usize {
+    fn is_zero(self) -> bool { self == 0 }
+    fn is_odd(self) -> bool { self % 2 == 1 }
+    fn halve(self) -> usize { self / 2 }
+}
+impl Exponent for u32 {
+    fn is_zero(self) -> bool { self == 0 }
+    fn is_odd(self) -> bool { self % 2 == 1 }
+    fn halve(self) -> u32 { self / 2 }
+}
+impl Exponent for u64 {
+    fn is_zero(self) -> bool { self == 0 }
+    fn is_odd(self) -> bool { self % 2 == 1 }
+    fn halve(self) -> u64 { self / 2 }
+}
+
+/// `b^e` by repeated squaring, for any exponent type. The only
+/// square-and-multiply loop; `pow` and `pow_size` are thin names over it,
+/// because a literal exponent cannot infer a generic exponent type.
+pub fn pow_by<K: Field, E: Exponent>(_ b: own K, _ e: E) -> K {
+    var acc = K::one()
+    var base = b
+    var k = e
+    while !k.is_zero() {
+        if k.is_odd() { acc = acc * base }
+        base = base * base
+        k = k.halve()
+    }
+    acc
+}
+
+/// `b^e` for a `u64` exponent (the original signature, kept).
+pub fn pow<K: Field>(_ b: own K, _ e: u64) -> K { pow_by(b, e) }
+
+/// `b^e` for a `usize` exponent, with no conversion.
+pub fn pow_size<K: Field>(_ b: own K, _ e: usize) -> K { pow_by(b, e) }
+
 /// Integers modulo the prime `P`, with `G` a generator of the multiplicative
-/// group. Requires `P < 2^32`.
-pub struct Fp<const P: u64, const G: u64> { pub v: u64 }
+/// group, stored canonically in one `u64`. `P >= 2` and `P <= 4294967296`
+/// state exactly that a product of two residues fits one word without
+/// overflow.
+pub struct Fp<const P: u64, const G: u64> where P >= 2, P <= 4294967296 { pub v: u64 }
 
 impl<const P: u64, const G: u64> Copy for Fp<P, G> {}
 impl<const P: u64, const G: u64> Eq for Fp<P, G> {
@@ -46,39 +130,42 @@ impl<const P: u64, const G: u64> Mul for Fp<P, G> {
     fn mul(own self, _ other: own Self) -> Self { Fp { v: (self.v * other.v) % P } }
 }
 
-/// `b^e` by repeated squaring.
-pub fn pow<K: Field>(_ b: own K, _ e: u64) -> K {
-    var acc = K::one()
-    var base = b
-    var k = e
-    while k > 0 {
-        if k % 2 == 1 { acc = acc * base }
-        base = base * base
-        k = k / 2
-    }
-    acc
-}
-
-/// `b^e` for a `usize` exponent; the exponent must fit in `u64`.
-pub fn pow_size<K: Field>(_ b: own K, _ e: usize) -> K {
-    let m: u64 = e.downcast().unwrap()
-    pow(b, m)
+impl<const P: u64, const G: u64> Fp<P, G> {
+    /// `v mod P`. Kept off the trait, so a concrete call `F17::from_u64(..)`
+    /// resolves without importing `Field`.
+    pub fn from_u64(_ v: u64) -> Self { Fp { v: v % P } }
 }
 
 impl<const P: u64, const G: u64> Field for Fp<P, G> {
+    type Rep = u64
+    const MODULUS: u64 = P
     fn zero() -> Self { Fp { v: 0 } }
     fn one() -> Self { Fp { v: 1 } }
-    fn from_u64(_ v: u64) -> Self { Fp { v: v % P } }
-    /// Fermat's little theorem: `inv(0)` is 0.
-    fn inv(self) -> Self { pow(self, P - 2) }
+    fn from_rep(_ r: u64) -> Self { Fp { v: r % P } }
+    fn to_rep(self) -> u64 { self.v }
+    /// Fermat's little theorem, `a^(P - 2)`; in characteristic two (`P = 2`)
+    /// the element itself, so `inv(0) = 0` holds there too.
+    fn inv(self) -> Self { if P == 2 { self } else { pow(self, P - 2) } }
 }
 
 impl<const P: u64, const G: u64> NttField for Fp<P, G> {
+    const TWO_ADICITY: usize = two_adicity_u64(P)
     fn primitive_root(_ n: usize) -> Self {
         let m: u64 = n.downcast().unwrap()
         assert((P - 1) % m == 0)
         pow(Fp<P, G> { v: G }, (P - 1) / m)
     }
+}
+
+/// The largest `k` with `2^k` dividing `p - 1`, for `p >= 2`.
+const fn two_adicity_u64(_ p: u64) -> usize {
+    var k: usize = 0
+    var q: u64 = p - 1
+    while q % 2 == 0 {
+        q = q / 2
+        k = k + 1
+    }
+    k
 }
 
 /// Modulus 17, generator 3; 2-adicity 4, so transform sizes up to 16.

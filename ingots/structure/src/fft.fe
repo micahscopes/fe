@@ -101,10 +101,6 @@ fn mul_all<S: * -> * + Container, K: Field>(_ x: own S<K>, _ ws: own S<K>) -> S<
 fn scale<S: * -> * + Container, K: Field>(_ x: own S<K>, _ c: own K) -> S<K> {
     S::map(x, |v: own K| v * c)
 }
-fn size_in<K: Field>(_ n: usize) -> K {
-    let m: u64 = n.downcast().unwrap()
-    K::from_u64(m)
-}
 
 /// The inverse transform: `x[n] = (1/N) * sum over k of X[k] * w^(-n k)`.
 /// It runs the transform of the output shape with the inverse root; for the
@@ -118,7 +114,7 @@ pub fn inverse<S: * -> * + Fft + Shape, K: NttField>(_ xs: own Ap<<S as Fft>::Ou
     where <S as Fft>::Out: Fft, <<S as Fft>::Out as Fft>::Out: Container
 {
     let ys = <S as Fft>::Out::fft<K>(xs, w.inv())
-    scale<<<S as Fft>::Out as Fft>::Out, K>(ys, size_in<K>(S::SIZE).inv())
+    scale<<<S as Fft>::Out as Fft>::Out, K>(ys, K::from_size(S::SIZE).inv())
 }
 
 /// The product of two polynomials of degree below `N` modulo `x^N + 1`, with

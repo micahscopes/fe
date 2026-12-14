@@ -1,0 +1,68 @@
+//! The orbit of a point of the plane under z -> z*z + c.
+//!
+//! Meaning. For a plane point c, the orbit is the sequence z_0 = 0, z_(n+1) = z_n^2 + c.
+//! The escape count of c is the least n in 1..=limit with |z_n|^2 > 4, and 0 when there is
+//! none. A point with count 0 has not left the disc of radius 2 within `limit` steps; it is
+//! drawn as part of the set. Since |z_n| > 2 forces every later point to leave as well, the
+//! count is the time at which the orbit first leaves, and it does not depend on `limit`
+//! except through the cut-off.
+use core::marker::Copy
+use ingot::fixed_point::Fixed
+
+/// A point of the plane with coordinates held at the precision `L`.
+pub struct Point<const L: usize> {
+    pub re: Fixed<L>,
+    pub im: Fixed<L>,
+}
+
+impl<const L: usize> Copy for Point<L> {}
+
+impl<const L: usize> Point<L> {
+    pub fn origin() -> Self {
+        Self { re: Fixed::zero(), im: Fixed::zero() }
+    }
+
+    /// z -> z*z + c, written on the parts: (x + iy)^2 + c = (x*x - y*y + c.re) + i(2xy + c.im).
+    #[arithmetic(unchecked)]
+    pub fn step(self, _ c: Self) -> Self {
+        let xx: Fixed<L> = self.re * self.re
+        let yy: Fixed<L> = self.im * self.im
+        let xy: Fixed<L> = self.re * self.im
+        Self { re: xx - yy + c.re, im: xy + xy + c.im }
+    }
+
+    /// Whether |z|^2 > 4.
+    #[arithmetic(unchecked)]
+    pub fn escaped(self) -> bool {
+        let xx: Fixed<L> = self.re * self.re
+        let yy: Fixed<L> = self.im * self.im
+        (xx + yy).exceeds_four()
+    }
+}
+
+/// The point z_n of the orbit of `c`.
+pub fn orbit_point<const L: usize>(_ c: Point<L>, _ steps: u32) -> Point<L> {
+    var z: Point<L> = Point::origin()
+    var n: u32 = 0
+    while n < steps {
+        z = z.step(c)
+        n = n + 1
+    }
+    z
+}
+
+/// The escape count of `c`: the first n <= limit at which the orbit has left the disc of
+/// radius 2, or 0.
+#[arithmetic(unchecked)]
+pub fn escape_count<const L: usize>(_ c: Point<L>, _ limit: u32) -> u32 {
+    var z: Point<L> = Point::origin()
+    var n: u32 = 0
+    while n < limit {
+        z = z.step(c)
+        n = n + 1
+        if z.escaped() {
+            return n
+        }
+    }
+    0
+}
