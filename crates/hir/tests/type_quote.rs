@@ -449,3 +449,60 @@ const fn handwritten_constructor() -> Code<Ty> { quote type { Pair2<u8> } }
         }
     }
 }
+
+#[test]
+fn an_inline_type_quotation_takes_the_list_category_its_operands_settled() {
+    // `append(list, quote type { .. })`: the first operand settles `K`, so the
+    // quotation is a list of one element. Where nothing has settled it, the
+    // quotation keeps its meaning as one fragment, and a list of another category
+    // is refused as before.
+    let source = r#"
+use core::meta::{Code, Item, Ty, TyList, Type, append}
+
+const fn grow(_ list: Code<TyList>, _ h: Type) -> Code<TyList> {
+    append(list, quote type { ${h} })
+}
+const fn grow_written(_ list: Code<TyList>) -> Code<TyList> {
+    append(list, quote type { (u8, bool) })
+}
+const fn grow_twice(_ list: Code<TyList>, _ h: Type) -> Code<TyList> {
+    append(append(list, quote type { ${h} }), quote type { u8 })
+}
+const fn grow_given(_ list: Code<TyList>, _ h: Type) -> Code<TyList> {
+    append<TyList>(list, quote type { ${h} })
+}
+const fn annotated(_ list: Code<TyList>, _ h: Type) -> Code<TyList> {
+    let one: Code<TyList> = quote type { ${h} }
+    append(list, one)
+}
+const fn scalar(_ h: Type) -> Code<Ty> { quote type { ${h} } }
+const fn scalar_inferred(_ h: Type) -> Code<Ty> {
+    let one = quote type { ${h} }
+    one
+}
+const fn wrong_list(_ items: Code<Item>, _ h: Type) -> Code<Item> {
+    append(items, quote type { ${h} })
+}
+"#;
+    let names = [
+        "grow",
+        "grow_written",
+        "grow_twice",
+        "grow_given",
+        "annotated",
+        "scalar",
+        "scalar_inferred",
+        "wrong_list",
+    ];
+    for (name, text) in diags_of(source, &names) {
+        if name == "wrong_list" {
+            assert_eq!(text.matches("error[").count(), 1, "{name}: {text}");
+            assert!(
+                text.contains("expected `Code<Item>`, but `Code<Ty>` is given"),
+                "{name}: {text}"
+            );
+        } else {
+            assert!(text.is_empty(), "{name}: {text}");
+        }
+    }
+}

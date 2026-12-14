@@ -6975,7 +6975,7 @@ impl<'db> TyChecker<'db> {
 
     /// The syntax of the quotation `expr`, in the module that holds the text
     /// of the body: a generated body's text is its producer's.
-    fn quote_syntax_node(&self, expr: ExprId) -> Option<parser::ast::QuoteExpr> {
+    pub(super) fn quote_syntax_node(&self, expr: ExprId) -> Option<parser::ast::QuoteExpr> {
         use parser::ast::{self, prelude::*};
         let body = self.env.body();
         let crate::span::HirOrigin::Raw(ptr) =

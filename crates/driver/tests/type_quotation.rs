@@ -879,3 +879,34 @@ impl Shape for Q {
         );
     }
 }
+
+#[test]
+fn a_list_grown_with_inline_type_quotations_equals_the_handwritten_twin() {
+    let source = r#"use core::derive::Derive
+use core::meta::{Code, Item, TyList, Type, append, empty, field, field_count, field_type}
+
+trait Shape { type S }
+struct W {}
+const fn tys(_ ty: Type) -> Code<TyList> {
+    var list: Code<TyList> = empty<TyList>()
+    var i: usize = 0
+    while i < field_count(ty) {
+        let h = field_type(field(ty, i))
+        list = append(list, quote type { ${h} })
+        i += 1
+    }
+    list
+}
+impl Derive<trait Shape> for W {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let ts = append(tys(ty), quote type { u16 })
+        quote { type S = (${..ts}) }
+    }
+}
+struct R { a: u8, b: bool }
+impl Shape for R with (W)
+const fn twin(_ x: <R as Shape>::S) -> (u8, bool, u16) { x }
+"#;
+    let mut db = new_db();
+    accepted(&mut db, "inline_type_quotations", source);
+}
