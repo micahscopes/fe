@@ -168,7 +168,10 @@ fn existing_derive_paths_keep_their_meaning() {
     let transcript = format!("{stdout}\n{stderr}");
     assert!(
         output.status.success()
-            && transcript.contains("PASS six_from_two_sites")
+            && transcript.lines().any(|line| {
+                line.starts_with("PASS ")
+                    && line.split_whitespace().last() == Some("six_from_two_sites")
+            })
             && transcript.contains("test result: ok. 1 passed; 0 failed"),
         "r3 status {:?}\n{stdout}\n{stderr}",
         output.status
