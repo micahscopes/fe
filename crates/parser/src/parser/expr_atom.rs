@@ -41,7 +41,13 @@ pub(super) fn parse_expr_atom<S: TokenStream>(
         Some(MatchKw) => parser.parse_cp(MatchExprScope::default(), None),
         Some(UnsafeKw) => parser.parse_cp(UnsafeExprScope::default(), None),
         Some(Pipe | Pipe2) => parser.parse_cp(ClosureExprScope::default(), None),
-        Some(SyntaxKind::Dollar) => parser.parse_cp(QuoteHoleExprScope::default(), None),
+        Some(Dollar)
+            if quote_hole_followed_by(parser, &[Colon2])
+                || (allow_record_init && quote_hole_followed_by(parser, &[LBrace])) =>
+        {
+            parser.parse_cp(PathExprScope::new(allow_record_init), None)
+        }
+        Some(Dollar) => parser.parse_cp(QuoteHoleExprScope::default(), None),
         Some(SyntaxKind::Ident) => {
             let is_quote = allow_record_init && quote_opens_here(parser);
             if is_quote {
@@ -142,7 +148,9 @@ impl super::Parse for BlockExprScope {
                 .nth(1)
                 .is_some_and(|entry| entry.kind == SyntaxKind::QuoteExpr);
             // `unsafe {` starts an `unsafe` block, not an `unsafe fn` item.
-            if (parser.current_kind().is_some_and(SyntaxKind::is_item_head)
+            if (parser
+                .current_kind()
+                .is_some_and(crate::ast::Item::starts_with)
                 || (in_quote_body
                     && match parser.current_kind() {
                         Some(SyntaxKind::DocComment) => true,
@@ -443,6 +451,19 @@ pub(super) fn quote_field_label_ahead<S: TokenStream>(parser: &mut Parser<S>) ->
         && parser.dry_run(|p| skip_splice(p) && p.current_kind() == Some(SyntaxKind::Colon))
 }
 
+/// A delimiter can distinguish a name slot from a complete fragment slot.
+pub(super) fn quote_hole_followed_by<S: TokenStream>(
+    parser: &mut Parser<S>,
+    followers: &[SyntaxKind],
+) -> bool {
+    parser.at_quote_hole()
+        && parser.dry_run(|p| {
+            skip_splice(p)
+                && p.current_kind_same_line()
+                    .is_some_and(|kind| followers.contains(&kind))
+        })
+}
+
 impl super::Parse for RecordFieldScope {
     type Error = Recovery<ErrProof>;
 
@@ -684,10 +705,10 @@ impl PatternShape {
         }
     }
 
-    fn splice(&mut self) {
+    fn splice(&mut self, starts_record: bool) {
         self.next_token();
         self.after_operand = true;
-        self.after_path = false;
+        self.after_path = starts_record;
     }
 
     fn next_token(&mut self) {
@@ -801,9 +822,10 @@ fn quote_body_kind<S: TokenStream>(parser: &mut Parser<S>) -> QuoteBodyKind {
                     if !skip_splice(p) {
                         return QuoteBodyKind::Expr;
                     }
-                    shape.splice();
+                    shape.splice(p.current_kind() == Some(SyntaxKind::LBrace));
                 }
                 Some(SyntaxKind::WhereKw) => return QuoteBodyKind::Where,
+                Some(SyntaxKind::UsesKw) => return QuoteBodyKind::Items,
                 // Attributes belong to the statement or item that follows them,
                 // which decides the kind of the body. A `#` that does not open a
                 // bracketed group is left to the item parser to report.
@@ -814,7 +836,7 @@ fn quote_body_kind<S: TokenStream>(parser: &mut Parser<S>) -> QuoteBodyKind {
                 }
                 Some(SyntaxKind::UseKw) if use_opens_a_block(p) => return QuoteBodyKind::Expr,
                 Some(kind)
-                    if kind.is_item_head()
+                    if crate::ast::Item::starts_with(kind)
                         && !(kind == SyntaxKind::UnsafeKw
                             && p.dry_run(|p| {
                                 p.bump();
@@ -864,7 +886,7 @@ fn quote_body_kind<S: TokenStream>(parser: &mut Parser<S>) -> QuoteBodyKind {
                                 if !skip_splice(p) {
                                     return QuoteBodyKind::Expr;
                                 }
-                                shape.splice();
+                                shape.splice(p.current_kind() == Some(SyntaxKind::LBrace));
                                 continue;
                             }
                             SyntaxKind::Newline => shape.newline(depth),
@@ -933,7 +955,7 @@ fn attributes_precede_item<S: TokenStream>(parser: &mut Parser<S>) -> bool {
         if !skip_attribute_groups(p) {
             return true;
         }
-        p.current_kind().is_some_and(SyntaxKind::is_item_head)
+        p.current_kind().is_some_and(crate::ast::Item::starts_with)
             && !matches!(
                 p.peek_n_non_trivia(2).as_slice(),
                 [SyntaxKind::UnsafeKw, SyntaxKind::LBrace]
@@ -941,10 +963,28 @@ fn attributes_precede_item<S: TokenStream>(parser: &mut Parser<S>) -> bool {
     })
 }
 
-/// Whether the next tokens start an associated shape member, `shape Step ..`.
-/// `shape` is an ordinary identifier outside this position.
-fn shape_follows_attributes<S: TokenStream>(parser: &mut Parser<S>) -> bool {
-    parser.dry_run(|p| super::attr::parse_attr_list(p).is_ok() && at_quoted_shape(p))
+/// Members with a spelling that is distinct from a module item.
+fn quoted_member_after_attributes<S: TokenStream>(parser: &mut Parser<S>) -> Option<SyntaxKind> {
+    use SyntaxKind::*;
+
+    parser.dry_run(|p| {
+        super::attr::parse_attr_list(p).ok()?;
+        match p.current_kind()? {
+            UsesKw => Some(TraitUsesItem),
+            Ident if at_quoted_shape(p) => Some(TraitShapeItem),
+            TypeKw => {
+                p.bump();
+                let newline_as_trivia = p.set_newline_as_trivia(false);
+                let has_name = p.bump_if(Ident) || (p.at_quote_hole() && skip_splice(p));
+                let member = has_name && matches!(p.current_kind(), Some(Colon | Newline | RBrace));
+                p.set_newline_as_trivia(true);
+                let alias = matches!(p.current_kind(), Some(Lt | Eq));
+                p.set_newline_as_trivia(newline_as_trivia);
+                (member && !alias).then_some(TraitTypeItem)
+            }
+            _ => None,
+        }
+    })
 }
 
 /// Whether the body starts with imports and a statement or expression follows
@@ -961,16 +1001,21 @@ fn use_opens_a_block<S: TokenStream>(parser: &mut Parser<S>) -> bool {
             }
         }
         match p.current_kind() {
-            None | Some(SyntaxKind::RBrace | SyntaxKind::Dollar | SyntaxKind::Pound) => false,
-            Some(kind) if kind.is_item_head() => false,
+            None
+            | Some(
+                SyntaxKind::RBrace | SyntaxKind::Dollar | SyntaxKind::Pound | SyntaxKind::UsesKw,
+            ) => false,
+            Some(kind) if crate::ast::Item::starts_with(kind) => false,
             _ => !at_quoted_shape(p),
         }
     })
 }
 
-fn at_quoted_shape<S: TokenStream>(parser: &mut Parser<S>) -> bool {
+pub(super) fn at_quoted_shape<S: TokenStream>(parser: &mut Parser<S>) -> bool {
     parser.is_ident("shape")
-        && parser.peek_n_non_trivia(2).as_slice() == [SyntaxKind::Ident, SyntaxKind::Ident]
+        && matches!(parser.peek_n_non_trivia(2).as_slice(), [SyntaxKind::Ident, next]
+            if *next == SyntaxKind::Ident
+                || (*next == SyntaxKind::Dollar && parser.quote_scope_depth() > 0))
 }
 
 define_scope! { QuotePatScope, QuotePat, (RBrace) }
@@ -1020,12 +1065,20 @@ impl super::Parse for QuoteItemListScope {
             }
             if parser.current_kind() == Some(SyntaxKind::Dollar) {
                 parser.parse(QuoteHoleScope::default())?;
-            } else if shape_follows_attributes(parser) {
-                // An associated shape member, `shape Step = (own u256, ref T)`: it
-                // has no module item form, so only a member splice can lower it.
-                // Attributes and doc comments belong to it as to any member.
+            } else if let Some(member) = quoted_member_after_attributes(parser) {
                 let checkpoint = super::attr::parse_attr_list(parser)?;
-                parser.parse_cp(super::item::TraitShapeItemScope::default(), checkpoint)?;
+                match member {
+                    SyntaxKind::TraitShapeItem => {
+                        parser.parse_cp(super::item::TraitShapeItemScope::default(), checkpoint)?
+                    }
+                    SyntaxKind::TraitTypeItem => {
+                        parser.parse_cp(super::item::TraitTypeItemScope::default(), checkpoint)?
+                    }
+                    SyntaxKind::TraitUsesItem => {
+                        parser.parse_cp(super::item::TraitUsesItemScope::default(), checkpoint)?
+                    }
+                    _ => unreachable!(),
+                };
             } else {
                 parser.parse(ItemScope::default())?;
             }
@@ -1149,13 +1202,17 @@ fn starts_arm_hole<S: TokenStream>(parser: &mut Parser<S>) -> bool {
                 p.current_kind(),
                 Some(SyntaxKind::FatArrow | SyntaxKind::Pipe)
             )
+            && !matches!(
+                p.current_kind_same_line(),
+                Some(SyntaxKind::Colon2 | SyntaxKind::LParen | SyntaxKind::LBrace | SyntaxKind::Lt)
+            )
     })
 }
 
 /// Bumps a splice `${..}` at the current `$`, with its balanced braces.
 /// Returns false when the `$` does not open one. Callers look past a splice
 /// inside a dry run.
-fn skip_splice<S: TokenStream>(p: &mut Parser<S>) -> bool {
+pub(super) fn skip_splice<S: TokenStream>(p: &mut Parser<S>) -> bool {
     p.bump_expected(SyntaxKind::Dollar);
     if p.current_kind() != Some(SyntaxKind::LBrace) {
         return false;

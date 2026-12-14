@@ -27,7 +27,12 @@ pub fn parse_type<S: TokenStream>(
         Some(SyntaxKind::Not) => parser
             .parse_cp(NeverTypeScope::default(), checkpoint)
             .map_err(|e| e.into()),
-        Some(SyntaxKind::Dollar) => {
+        Some(SyntaxKind::Dollar)
+            if !super::expr_atom::quote_hole_followed_by(
+                parser,
+                &[SyntaxKind::Colon2, SyntaxKind::Lt],
+            ) =>
+        {
             parser.parse_cp(super::expr_atom::QuoteHoleTypeScope::default(), checkpoint)
         }
         _ => parser.parse_cp(PathTypeScope::default(), checkpoint),

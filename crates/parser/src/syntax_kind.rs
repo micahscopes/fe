@@ -647,26 +647,6 @@ impl SyntaxKind {
         matches!(self, SyntaxKind::PubKw | SyntaxKind::UnsafeKw)
     }
 
-    pub(crate) fn is_item_head(self) -> bool {
-        self.is_modifier_head()
-            || matches!(
-                self,
-                SyntaxKind::ModKw
-                    | SyntaxKind::FnKw
-                    | SyntaxKind::StructKw
-                    | SyntaxKind::ContractKw
-                    | SyntaxKind::MsgKw
-                    | SyntaxKind::EnumKw
-                    | SyntaxKind::TypeKw
-                    | SyntaxKind::ImplKw
-                    | SyntaxKind::TraitKw
-                    | SyntaxKind::ConstKw
-                    | SyntaxKind::StaticAssertKw
-                    | SyntaxKind::UseKw
-                    | SyntaxKind::ExternKw
-            )
-    }
-
     pub fn describe(self) -> &'static str {
         match self {
             SyntaxKind::Newline => "newline",

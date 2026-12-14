@@ -101,6 +101,9 @@ fn maybe_mut_param_name_error<S: TokenStream>(parser: &mut Parser<S>) {
 /// `self` alone, may be the parameter's name instead.
 fn is_param_pat_start<S: TokenStream>(parser: &mut Parser<S>) -> bool {
     use SyntaxKind::*;
+    if super::expr_atom::quote_hole_followed_by(parser, &[LParen, LBrace, Colon2, Lt]) {
+        return true;
+    }
     let tokens = parser.peek_n_non_trivia(3);
     let tokens = match tokens.as_slice() {
         [MutKw | MaybeMutKw | RefKw | VarKw, rest @ ..] => rest,
@@ -160,6 +163,15 @@ impl super::Parse for FnParamScope {
                 );
             }
             parse_pat_operand(parser)?;
+            return self.parse_param_ty(parser);
+        }
+        if parser.at_quote_hole() {
+            if has_mut {
+                mut_param_name_error(parser);
+            } else if has_maybe_mut {
+                maybe_mut_param_name_error(parser);
+            }
+            parser.parse_name_hole()?;
             return self.parse_param_ty(parser);
         }
         parser.expect(
@@ -229,11 +241,12 @@ impl super::Parse for FnParamScope {
                 // A closure parameter may be a bare `_` with an inferred type.
                 if is_param_pat_start(parser) {
                     parse_pat_operand(parser)?;
-                } else if !self.allow_inferred_type
-                    || !matches!(
-                        parser.current_kind(),
-                        Some(SyntaxKind::Comma | SyntaxKind::Pipe)
-                    )
+                } else if !parser.parse_name_hole()?
+                    && (!self.allow_inferred_type
+                        || !matches!(
+                            parser.current_kind(),
+                            Some(SyntaxKind::Comma | SyntaxKind::Pipe)
+                        ))
                 {
                     parser.expect(
                         &[SyntaxKind::Ident, SyntaxKind::Underscore, SyntaxKind::Colon],
@@ -266,6 +279,9 @@ impl super::Parse for GenericParamListScope {
             SyntaxKind::GenericParamList,
             (SyntaxKind::Lt, SyntaxKind::Gt),
             |parser| {
+                if parser.at_quote_hole() {
+                    return parser.parse(TypeGenericParamScope::default());
+                }
                 parser.expect(
                     &[SyntaxKind::Ident, SyntaxKind::ConstKw, SyntaxKind::Gt],
                     None,
@@ -273,11 +289,7 @@ impl super::Parse for GenericParamListScope {
                 match parser.current_kind() {
                     Some(SyntaxKind::ConstKw) => parser.parse(ConstGenericParamScope::default()),
                     // `shape` is a keyword only before a parameter's name.
-                    Some(SyntaxKind::Ident)
-                        if parser.is_ident("shape")
-                            && parser.peek_n_non_trivia(2).as_slice()
-                                == [SyntaxKind::Ident, SyntaxKind::Ident] =>
-                    {
+                    Some(SyntaxKind::Ident) if super::expr_atom::at_quoted_shape(parser) => {
                         parser.parse(ShapeGenericParamScope::default())
                     }
                     Some(SyntaxKind::Ident) => parser.parse(TypeGenericParamScope::default()),
@@ -300,12 +312,7 @@ impl super::Parse for ConstGenericParamScope {
         parser.bump_expected(SyntaxKind::ConstKw);
 
         parser.set_scope_recovery_stack(&[SyntaxKind::Ident, SyntaxKind::Colon]);
-        if parser.find_and_pop(
-            SyntaxKind::Ident,
-            ExpectedKind::Name(SyntaxKind::ConstGenericParam),
-        )? {
-            parser.bump();
-        }
+        parser.find_and_pop_name(SyntaxKind::ConstGenericParam)?;
         if parser.find_and_pop(
             SyntaxKind::Colon,
             ExpectedKind::TypeSpecifier(SyntaxKind::ConstGenericParam),
@@ -333,7 +340,9 @@ impl super::Parse for ShapeGenericParamScope {
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
         parser.set_newline_as_trivia(false);
         parser.bump_expected(SyntaxKind::Ident);
-        parser.bump_expected(SyntaxKind::Ident);
+        if !parser.parse_name_hole()? {
+            parser.bump_expected(SyntaxKind::Ident);
+        }
         Ok(())
     }
 }
@@ -344,7 +353,9 @@ impl super::Parse for TypeGenericParamScope {
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
         parser.set_newline_as_trivia(false);
-        parser.bump_expected(SyntaxKind::Ident);
+        if !parser.parse_name_hole()? {
+            parser.bump_expected(SyntaxKind::Ident);
+        }
 
         if parser.current_kind() == Some(SyntaxKind::Colon) {
             parser.parse(TypeBoundListScope::new(false))?;
@@ -587,24 +598,27 @@ impl super::Parse for GenericArgScope {
 
         // Check if this is an associated type argument (`Ident = Type`), or
         // an associated shape's at a mode (`Ident<ref> = Shape`).
-        let is_assoc_type = matches!(
-            parser.peek_n_non_trivia(2).as_slice(),
-            [SyntaxKind::Ident, SyntaxKind::Eq]
-        ) || matches!(
-            parser.peek_n_non_trivia(5).as_slice(),
-            [
-                SyntaxKind::Ident,
-                SyntaxKind::Lt,
-                SyntaxKind::RefKw | SyntaxKind::MutKw,
-                SyntaxKind::Gt,
-                SyntaxKind::Eq
-            ]
-        );
+        let is_assoc_type = super::expr_atom::quote_hole_followed_by(parser, &[SyntaxKind::Eq])
+            || matches!(
+                parser.peek_n_non_trivia(2).as_slice(),
+                [SyntaxKind::Ident, SyntaxKind::Eq]
+            )
+            || matches!(
+                parser.peek_n_non_trivia(5).as_slice(),
+                [
+                    SyntaxKind::Ident,
+                    SyntaxKind::Lt,
+                    SyntaxKind::RefKw | SyntaxKind::MutKw,
+                    SyntaxKind::Gt,
+                    SyntaxKind::Eq
+                ]
+            );
 
         if is_assoc_type {
             parser.set_scope_kind(SyntaxKind::AssocTypeGenericArg);
-            // Parse the identifier name
-            parser.bump_expected(SyntaxKind::Ident);
+            if !parser.parse_name_hole()? {
+                parser.bump_expected(SyntaxKind::Ident);
+            }
 
             // The mode an associated shape is bound at
             if parser.current_kind() == Some(SyntaxKind::Lt) {
@@ -678,7 +692,10 @@ impl super::Parse for CallArgScope {
             [SyntaxKind::Ident, SyntaxKind::Colon]
         );
 
-        if has_label {
+        if super::expr_atom::quote_field_label_ahead(parser) {
+            parser.parse_name_hole()?;
+            parser.bump_expected(SyntaxKind::Colon);
+        } else if has_label {
             parser.bump_expected(SyntaxKind::Ident);
             parser.bump_expected(SyntaxKind::Colon);
         }
@@ -780,9 +797,9 @@ impl super::Parse for WhereClauseScope {
                 }
                 // Inside a quotation with no trailing block, a newline ends the
                 // where clause before a following spliced item or member.
-                if self.item_block == ItemBlock::Absent
-                    && (parser.quote_scope_depth() > 0
-                        || parser.current_kind() == Some(SyntaxKind::Dollar))
+                if (self.item_block != ItemBlock::Required && parser.quote_scope_depth() > 0)
+                    || (self.item_block == ItemBlock::Absent
+                        && parser.current_kind() == Some(SyntaxKind::Dollar))
                 {
                     break;
                 }

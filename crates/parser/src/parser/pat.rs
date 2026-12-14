@@ -38,10 +38,14 @@ pub(crate) fn parse_pat_operand<S: TokenStream>(
         Some(Dot2) => parser
             .parse_cp(RestPatScope::default(), Some(checkpoint))
             .unwrap(),
-        Some(Dollar) => parser.parse_cp(
-            super::expr_atom::QuoteHolePatScope::default(),
-            Some(checkpoint),
-        )?,
+        Some(Dollar)
+            if !super::expr_atom::quote_hole_followed_by(parser, &[Colon2, Lt, LParen, LBrace]) =>
+        {
+            parser.parse_cp(
+                super::expr_atom::QuoteHolePatScope::default(),
+                Some(checkpoint),
+            )?
+        }
         Some(LParen) => parser.parse_cp(TuplePatScope::default(), Some(checkpoint))?,
         Some(kind) if is_lit(kind) => parser
             .parse_cp(LitPatScope::default(), Some(checkpoint))
@@ -65,7 +69,8 @@ fn bump_binding_marker<S: TokenStream>(parser: &mut Parser<S>) {
         return;
     };
     match token.syntax_kind() {
-        Underscore | Dot2 | LParen | Dollar => {}
+        Underscore | Dot2 | LParen => {}
+        Dollar if !parser.at_quote_hole() => {}
         kind if is_lit(kind) => {}
         MutKw | MaybeMutKw | RefKw | VarKw => {
             parser.error_msg_on_current_token(&format!(

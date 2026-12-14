@@ -33,6 +33,26 @@ ast_node! {
     SK::Item
 }
 impl Item {
+    pub(crate) const HEADS: &[SK] = &[
+        SK::ModKw,
+        SK::FnKw,
+        SK::StructKw,
+        SK::ContractKw,
+        SK::MsgKw,
+        SK::EnumKw,
+        SK::TraitKw,
+        SK::ImplKw,
+        SK::UseKw,
+        SK::ConstKw,
+        SK::StaticAssertKw,
+        SK::ExternKw,
+        SK::TypeKw,
+    ];
+
+    pub(crate) fn starts_with(kind: SK) -> bool {
+        kind.is_modifier_head() || Self::HEADS.contains(&kind)
+    }
+
     pub fn kind(&self) -> Option<ItemKind> {
         support::child(self.syntax())
             .map(ItemKind::Mod)
@@ -64,6 +84,11 @@ ast_node! {
 impl super::AttrListOwner for Mod {}
 impl super::ItemModifierOwner for Mod {}
 impl Mod {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the function.
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
@@ -157,6 +182,11 @@ impl super::WhereClauseOwner for Struct {}
 impl super::AttrListOwner for Struct {}
 impl super::ItemModifierOwner for Struct {}
 impl Struct {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the struct.
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
@@ -176,6 +206,11 @@ ast_node! {
 impl super::AttrListOwner for Contract {}
 impl super::ItemModifierOwner for Contract {}
 impl Contract {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the contract.
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
@@ -291,6 +326,11 @@ impl super::WhereClauseOwner for Enum {}
 impl super::AttrListOwner for Enum {}
 impl super::ItemModifierOwner for Enum {}
 impl Enum {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the enum.
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
@@ -311,6 +351,11 @@ impl super::GenericParamsOwner for TypeAlias {}
 impl super::AttrListOwner for TypeAlias {}
 impl super::ItemModifierOwner for TypeAlias {}
 impl TypeAlias {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the type alias.
     /// `Foo` in `type Foo<T> = Bar<T>`
     pub fn alias(&self) -> Option<SyntaxToken> {
@@ -334,6 +379,11 @@ impl super::WhereClauseOwner for Trait {}
 impl super::AttrListOwner for Trait {}
 impl super::ItemModifierOwner for Trait {}
 impl Trait {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the trait.
     /// `Foo` in `trait Foo<..> where .. { .. }`
     pub fn name(&self) -> Option<SyntaxToken> {
@@ -370,6 +420,11 @@ ast_node! {
 }
 impl super::AttrListOwner for TraitTypeItem {}
 impl TraitTypeItem {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the associated type
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
@@ -463,6 +518,11 @@ ast_node! {
 }
 impl super::AttrListOwner for TraitUsesItem {}
 impl TraitUsesItem {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the row
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
@@ -492,6 +552,11 @@ ast_node! {
 }
 impl super::AttrListOwner for TraitShapeItem {}
 impl TraitShapeItem {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// The shape's name, after the `shape` keyword.
     pub fn name(&self) -> Option<SyntaxToken> {
         self.syntax()
@@ -723,6 +788,11 @@ ast_node! {
 
 impl super::AttrListOwner for RecordFieldDef {}
 impl RecordFieldDef {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the pub keyword if exists.
     pub fn pub_kw(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::PubKw)
@@ -767,6 +837,11 @@ ast_node! {
 }
 impl super::AttrListOwner for VariantDef {}
 impl VariantDef {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the variant.
     /// `Foo` in `Foo(i32, u32)`
     pub fn name(&self) -> Option<SyntaxToken> {
@@ -869,6 +944,11 @@ ast_node! {
 impl super::AttrListOwner for Msg {}
 impl super::ItemModifierOwner for Msg {}
 impl Msg {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the message interface.
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
@@ -895,6 +975,11 @@ ast_node! {
 }
 impl super::AttrListOwner for MsgVariant {}
 impl MsgVariant {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
     }
