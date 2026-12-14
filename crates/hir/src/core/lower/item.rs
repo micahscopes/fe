@@ -633,7 +633,7 @@ impl<'db> Mod<'db> {
                 crate::hir_def::TypeKind::Path(Partial::Present(path)),
             )
         });
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = ctxt.lower_name(ast.name(), ast.name_hole());
         let id = ctxt.joined_id(TrackedItemVariant::Mod(name));
         ctxt.enter_item_scope(id, true);
 
@@ -689,7 +689,7 @@ impl<'db> Func<'db> {
     fn lower_ast_impl(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Func, is_extern: bool) -> Self {
         let sig = ast.sig();
         let name = if let Some(hole) = sig.name_hole() {
-            ctxt.lower_field_hole_ident(hole.syntax().text_range())
+            ctxt.lower_member_hole_ident(hole.syntax().text_range())
         } else {
             IdentId::lower_token_partial(ctxt, sig.name())
         };
@@ -809,7 +809,7 @@ impl<'db> Struct<'db> {
     }
 
     fn lower_plain(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Struct, is_tuple: bool) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = ctxt.lower_name(ast.name(), ast.name_hole());
         let id = ctxt.joined_id(TrackedItemVariant::Struct(name));
         ctxt.enter_item_scope(id, false);
 
@@ -858,7 +858,9 @@ fn lower_uses_params<'db>(
         .flatten()
         .chain(param)
         .map(|p| EffectParam {
-            name: p.name().map(|n| IdentId::lower_token(ctxt, n.syntax())),
+            name: ctxt
+                .lower_name(p.name().map(|n| n.syntax()), p.name_hole())
+                .to_opt(),
             key_ty: TypeId::lower_ast_partial(ctxt, p.ty()),
             mode: if p.mut_token().is_some() {
                 ModeMarker::Mut
@@ -881,7 +883,7 @@ impl<'db> AssocRow<'db> {
             ast.name().map(|name| name.text().to_string()),
         );
         AssocRow {
-            name: IdentId::lower_token_partial(ctxt, ast.name()),
+            name: ctxt.lower_name(ast.name(), ast.name_hole()),
             effects: ast
                 .eq()
                 .map(|_| lower_uses_params(ctxt, ast.param_list(), ast.param())),
@@ -891,7 +893,7 @@ impl<'db> AssocRow<'db> {
 
 impl<'db> Enum<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Enum) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = ctxt.lower_name(ast.name(), ast.name_hole());
         let id = ctxt.joined_id(TrackedItemVariant::Enum(name));
         ctxt.enter_item_scope(id, false);
 
@@ -920,7 +922,7 @@ impl<'db> Enum<'db> {
 
 impl<'db> TypeAlias<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TypeAlias) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.alias());
+        let name = ctxt.lower_name(ast.alias(), ast.name_hole());
         let id = ctxt.joined_id(TrackedItemVariant::TypeAlias(name));
         ctxt.enter_item_scope(id, false);
 
@@ -1021,7 +1023,7 @@ impl<'db> Impl<'db> {
 
 impl<'db> Trait<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Trait) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = ctxt.lower_name(ast.name(), ast.name_hole());
         let id = ctxt.joined_id(TrackedItemVariant::Trait(name));
         ctxt.enter_item_scope(id, false);
 
@@ -1133,7 +1135,7 @@ impl<'db> Trait<'db> {
 impl<'db> AssocTyDecl<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitTypeItem) -> Self {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = ctxt.lower_name(ast.name(), ast.name_hole());
         let bounds = ast
             .bounds()
             .map(|bounds| {
@@ -1159,7 +1161,7 @@ impl<'db> AssocTyDecl<'db> {
     fn lower_shape_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitShapeItem) -> Self {
         AssocTyDecl {
             attributes: AttrListId::lower_ast_opt(ctxt, ast.attr_list()),
-            name: IdentId::lower_token_partial(ctxt, ast.name()),
+            name: ctxt.lower_name(ast.name(), ast.name_hole()),
             bounds: vec![TypeBound::Kind(Partial::Present(KindBound::Shape))],
             default: TypeId::lower_ast_partial(ctxt, ast.ty()).to_opt(),
         }
@@ -1443,7 +1445,7 @@ impl<'db> AssocTyDef<'db> {
         );
         Some(AssocTyDef {
             attributes: AttrListId::lower_ast_opt(ctxt, ast.attr_list()),
-            name: IdentId::lower_token_partial(ctxt, ast.alias()),
+            name: ctxt.lower_name(ast.alias(), ast.name_hole()),
             type_ref: TypeId::lower_ast_partial(ctxt, ast.ty()),
             is_shape: false,
             generated: Some(ctxt.generated_member_syntax(ast.syntax())),
@@ -1454,7 +1456,7 @@ impl<'db> AssocTyDef<'db> {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         AssocTyDef {
             attributes,
-            name: IdentId::lower_token_partial(ctxt, ast.name()),
+            name: ctxt.lower_name(ast.name(), ast.name_hole()),
             type_ref: TypeId::lower_ast_partial(ctxt, ast.ty()),
             is_shape: false,
             generated: None,
@@ -1480,7 +1482,7 @@ impl<'db> AssocTyDef<'db> {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         AssocTyDef {
             attributes,
-            name: IdentId::lower_token_partial(ctxt, ast.name()),
+            name: ctxt.lower_name(ast.name(), ast.name_hole()),
             type_ref: TypeId::lower_ast_partial(ctxt, ast.ty()),
             is_shape: true,
             generated: None,
@@ -1492,7 +1494,7 @@ impl<'db> AssocConstDecl<'db> {
     fn lower_quoted_const(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Const) -> Self {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         let name = if let Some(hole) = ast.name_hole() {
-            ctxt.lower_field_hole_ident(hole.syntax().text_range())
+            ctxt.lower_member_hole_ident(hole.syntax().text_range())
         } else {
             IdentId::lower_token_partial(ctxt, ast.name())
         };
@@ -1511,7 +1513,7 @@ impl<'db> AssocConstDecl<'db> {
     fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitConstItem) -> Self {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         let name = if let Some(hole) = ast.name_hole() {
-            ctxt.lower_field_hole_ident(hole.syntax().text_range())
+            ctxt.lower_member_hole_ident(hole.syntax().text_range())
         } else {
             IdentId::lower_token_partial(ctxt, ast.name())
         };
@@ -1532,7 +1534,7 @@ impl<'db> AssocConstDef<'db> {
     fn lower_quoted_const(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Const) -> Self {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         let name = if let Some(hole) = ast.name_hole() {
-            ctxt.lower_field_hole_ident(hole.syntax().text_range())
+            ctxt.lower_member_hole_ident(hole.syntax().text_range())
         } else {
             IdentId::lower_token_partial(ctxt, ast.name())
         };
@@ -1555,7 +1557,7 @@ impl<'db> AssocConstDef<'db> {
         AssocConstDef {
             attributes,
             name: if let Some(hole) = ast.name_hole() {
-                ctxt.lower_field_hole_ident(hole.syntax().text_range())
+                ctxt.lower_member_hole_ident(hole.syntax().text_range())
             } else {
                 IdentId::lower_token_partial(ctxt, ast.name())
             },
@@ -1570,7 +1572,7 @@ impl<'db> AssocConstDef<'db> {
 impl<'db> Const<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Const) -> Self {
         let name = if let Some(hole) = ast.name_hole() {
-            ctxt.lower_field_hole_ident(hole.syntax().text_range())
+            ctxt.lower_member_hole_ident(hole.syntax().text_range())
         } else {
             IdentId::lower_token_partial(ctxt, ast.name())
         };
@@ -1722,7 +1724,7 @@ impl<'db> FieldDef<'db> {
         );
         report_unsupported_field_mut(ctxt, &ast, field_kind);
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = ctxt.lower_name(ast.name(), ast.name_hole());
         let type_ref = TypeId::lower_ast_partial(ctxt, ast.ty());
         let vis = super::lower_field_visibility(&ast);
 
@@ -1753,7 +1755,7 @@ impl<'db> VariantDef<'db> {
     fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::VariantDef) -> Self {
         report_unsupported_member_attrs(ctxt, ast.attr_list(), "variant", None);
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = ctxt.lower_name(ast.name(), ast.name_hole());
         let kind = match ast.kind() {
             ast::VariantKind::Unit => VariantKind::Unit,
             ast::VariantKind::Tuple(t) => VariantKind::Tuple(TupleTypeId::lower_ast(ctxt, t)),

@@ -90,7 +90,7 @@ pub(super) fn lower_abi_struct<'db>(
     let where_clause = WhereClauseId::lower_ast_opt(builder.ctxt(), ast.where_clause());
     let fields =
         FieldDefListId::lower_ast_opt_with_context(builder.ctxt(), ast.fields(), "struct field");
-    let name = IdentId::lower_token_partial(builder.ctxt(), ast.name());
+    let name = builder.ctxt().lower_name(ast.name(), ast.name_hole());
 
     let struct_ = builder.struct_item(name, attributes, vis, generic_params, where_clause, fields);
 

@@ -10,9 +10,33 @@ impl<'db> PathId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Path) -> Self {
         let db = ctxt.db();
 
+        // Skipping the writer anchor on the first `super` preserves the
+        // entire relative path, including the destination's parent steps.
+        let destination_head = !ctxt.quote_frames.is_empty()
+            && ast
+                .segments()
+                .find(|segment| !matches!(segment.kind(), Some(ast::PathSegmentKind::Super(_))))
+                .and_then(|segment| segment.name_hole())
+                .is_some_and(|hole| ctxt.ident_hole(hole.syntax().text_range()).is_some());
+
         let mut path: Option<Self> = None;
         let mut segments = ast.into_iter().peekable();
         while let Some(seg) = segments.next() {
+            if let Some(hole) = seg.name_hole() {
+                let ident = ctxt.lower_name(None, Some(hole));
+                let generic_args = GenericArgListId::lower_ast_opt(ctxt, seg.generic_args());
+                path = Some(Self::intern(
+                    db,
+                    PathKind::Ident {
+                        ident,
+                        generic_args,
+                    },
+                    path,
+                    None,
+                    destination_head,
+                ));
+                continue;
+            }
             match seg.kind() {
                 Some(ast::PathSegmentKind::QualifiedType(qualified)) => {
                     let type_ = TypeId::lower_ast_partial(ctxt, qualified.ty());
@@ -20,7 +44,7 @@ impl<'db> PathId<'db> {
 
                     if let (Partial::Present(type_), Partial::Present(trait_)) = (type_, trait_) {
                         let kind = PathKind::QualifiedType { type_, trait_ };
-                        path = Some(Self::new(db, kind, path));
+                        path = Some(Self::intern(db, kind, path, None, destination_head));
                     } else {
                         // If either type or trait names are missing, just make an empty path segment
                         path = Some(Self::new(
@@ -67,7 +91,7 @@ impl<'db> PathId<'db> {
                     };
                     if is_bound {
                         let local_quote_origin = segments.peek().is_some().then_some(origin);
-                        path = Some(Self::intern(db, kind, None, local_quote_origin));
+                        path = Some(Self::intern(db, kind, None, local_quote_origin, false));
                         continue;
                     }
 
@@ -88,7 +112,9 @@ impl<'db> PathId<'db> {
                     ));
                 }
                 Some(ast::PathSegmentKind::Super(_))
-                    if path.is_none() && ctxt.quote_names_resolve_at_producer() =>
+                    if path.is_none()
+                        && !destination_head
+                        && ctxt.quote_names_resolve_at_producer() =>
                 {
                     let display_ident = IdentId::make_super(db);
                     let generic_args = GenericArgListId::lower_ast_opt(ctxt, seg.generic_args());
@@ -130,7 +156,7 @@ impl<'db> PathId<'db> {
                         generic_args,
                     };
 
-                    path = Some(Self::new(db, kind, path));
+                    path = Some(Self::intern(db, kind, path, None, destination_head));
                 }
                 None => {
                     // Missing segment kind, create an Ident with absent ident
@@ -139,7 +165,7 @@ impl<'db> PathId<'db> {
                         ident: Partial::Absent,
                         generic_args,
                     };
-                    path = Some(Self::new(db, kind, path));
+                    path = Some(Self::intern(db, kind, path, None, destination_head));
                 }
             }
         }

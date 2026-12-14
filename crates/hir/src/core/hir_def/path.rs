@@ -10,6 +10,9 @@ pub struct PathId<'db> {
     pub parent: Option<PathId<'db>>,
     #[returns(copy)]
     pub(crate) local_quote_origin: Option<QuotedPathOrigin<'db>>,
+    /// This segment belongs to a computed path rooted at the destination.
+    #[returns(copy)]
+    pub(crate) destination: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -51,8 +54,21 @@ impl<'db> PathKind<'db> {
 
 impl<'db> PathId<'db> {
     pub fn new(db: &'db dyn HirDb, kind: PathKind<'db>, parent: Option<Self>) -> Self {
-        Self::intern(db, kind, parent, None)
+        Self::intern(db, kind, parent, None, false)
     }
+    pub(crate) fn at_destination(db: &'db dyn HirDb, ident: IdentId<'db>) -> Self {
+        Self::intern(
+            db,
+            PathKind::Ident {
+                ident: Partial::Present(ident),
+                generic_args: GenericArgListId::none(db),
+            },
+            None,
+            None,
+            true,
+        )
+    }
+
     pub fn from_str(db: &'db dyn HirDb, s: &str) -> Self {
         Self::from_ident(db, IdentId::new(db, s.to_string()))
     }
@@ -222,7 +238,13 @@ impl<'db> PathId<'db> {
                 },
                 kind => kind,
             };
-            PathId::intern(db, kind, None, self.local_quote_origin(db))
+            PathId::intern(
+                db,
+                kind,
+                None,
+                self.local_quote_origin(db),
+                self.destination(db),
+            )
         }
     }
 
@@ -322,6 +344,7 @@ impl<'db> PathId<'db> {
             kind,
             self.parent(db),
             self.local_quote_origin(db),
+            self.destination(db),
         ))
     }
 
@@ -348,7 +371,13 @@ impl<'db> PathId<'db> {
             },
             kind @ PathKind::QualifiedType { .. } => kind,
         };
-        PathId::intern(db, kind, parent, self.local_quote_origin(db))
+        PathId::intern(
+            db,
+            kind,
+            parent,
+            self.local_quote_origin(db),
+            self.destination(db),
+        )
     }
 
     pub fn pretty_print(self, db: &dyn HirDb) -> String {

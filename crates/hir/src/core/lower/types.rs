@@ -15,6 +15,12 @@ impl<'db> TypeId<'db> {
                 Some(common::generation::FrozenHoleValue::Type(frozen)) => {
                     return TypeId::thaw(ctxt, &frozen);
                 }
+                Some(common::generation::FrozenHoleValue::Ident(ident)) => {
+                    TypeKind::Path(Partial::Present(PathId::at_destination(
+                        ctxt.db(),
+                        IdentId::new(ctxt.db(), ident.spelling),
+                    )))
+                }
                 _ => {
                     ctxt.record_generation_error(
                         hole.syntax().text_range(),
@@ -158,6 +164,7 @@ fn bind_path_to_scope<'db>(
         } => {
             let generic_args = bind_generic_arg_list_to_scope(db, generic_args, scope, param_names);
             if parent.is_none()
+                && !path.destination(db)
                 && let Partial::Present(ident_id) = ident
             {
                 if ident_id.is_ingot(db) {
@@ -198,6 +205,7 @@ fn bind_path_to_scope<'db>(
                 },
                 parent,
                 path.local_quote_origin(db),
+                path.destination(db),
             )
         }
         PathKind::QualifiedType { type_, trait_ } => {

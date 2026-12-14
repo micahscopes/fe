@@ -1235,7 +1235,8 @@ fn is_all_code_hole_block<'db>(
 /// compile-time construction so refused splices agree across both stages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HoleSlot {
-    Type,
+    Type { allows_name: bool },
+    Name,
     Pat,
     Arm,
     Where,
@@ -1253,7 +1254,9 @@ pub(crate) fn hole_slot(
 ) -> Result<HoleSlot, &'static str> {
     use common::generation::FrozenCodeKind;
     Ok(match syntax_hole.syntax().kind() {
-        parser::SyntaxKind::QuoteHoleType => HoleSlot::Type,
+        parser::SyntaxKind::QuoteHoleType => HoleSlot::Type {
+            allows_name: kind == FrozenCodeKind::Item,
+        },
         parser::SyntaxKind::QuoteHolePat => HoleSlot::Pat,
         parser::SyntaxKind::QuoteHoleArm => HoleSlot::Arm,
         parser::SyntaxKind::QuoteHole => match syntax_hole.syntax().parent().map(|p| p.kind()) {
@@ -1264,7 +1267,15 @@ pub(crate) fn hole_slot(
                 | parser::SyntaxKind::ImplItemList
                 | parser::SyntaxKind::TraitItemList,
             ) => HoleSlot::Items,
-            _ => HoleSlot::Member,
+            Some(
+                parser::SyntaxKind::FieldExpr
+                | parser::SyntaxKind::RecordField
+                | parser::SyntaxKind::RecordPatField
+                | parser::SyntaxKind::FuncSignature
+                | parser::SyntaxKind::TraitConstItem
+                | parser::SyntaxKind::Const,
+            ) => HoleSlot::Member,
+            _ => HoleSlot::Name,
         },
         parser::SyntaxKind::QuoteHoleExpr => {
             let is_quote_body_stmt = syntax_hole
@@ -1324,7 +1335,13 @@ impl HoleSlot {
             return "a reflected field needs a projection, a record label, or `field_binding`";
         }
         match self {
-            HoleSlot::Type => "type quotation hole requires a `core::meta::Type` splice",
+            HoleSlot::Type { allows_name: false } => {
+                "type quotation hole requires a `core::meta::Type` splice"
+            }
+            HoleSlot::Type { allows_name: true } => {
+                "type quotation hole requires a `core::meta::Type` splice or a `core::meta::Ident` name"
+            }
+            HoleSlot::Name => "name quotation hole requires a `core::meta::Ident` splice",
             HoleSlot::Pat | HoleSlot::PatExpr => {
                 "pattern quotation hole requires `Code<Pat>` or scalar splice"
             }
@@ -1338,7 +1355,7 @@ impl HoleSlot {
                 "item quotation hole requires `Code<Item>` splice"
             }
             HoleSlot::Member => {
-                "field or member quotation hole requires `core::meta::Field` splice"
+                "field or member quotation hole requires a `core::meta::Field` or `core::meta::Ident` splice"
             }
             HoleSlot::Expr { .. } => {
                 "expression quotation hole requires `Code<Expr>` or a Boolean or integer splice"
@@ -1349,7 +1366,10 @@ impl HoleSlot {
     fn admits(self, class: HoleClass) -> bool {
         use common::generation::FrozenCodeKind;
         match self {
-            HoleSlot::Type => class == HoleClass::Type,
+            HoleSlot::Type { allows_name } => {
+                class == HoleClass::Type || (allows_name && class == HoleClass::Ident)
+            }
+            HoleSlot::Name => class == HoleClass::Ident,
             HoleSlot::Pat | HoleSlot::PatExpr => {
                 matches!(
                     class,
@@ -1359,12 +1379,12 @@ impl HoleSlot {
             HoleSlot::Arm => class == HoleClass::Code(FrozenCodeKind::Arm),
             HoleSlot::Where => class == HoleClass::Code(FrozenCodeKind::Where),
             HoleSlot::Items => class == HoleClass::Code(FrozenCodeKind::Item),
-            HoleSlot::Member => class == HoleClass::Field,
+            HoleSlot::Member => matches!(class, HoleClass::Field | HoleClass::Ident),
             HoleSlot::Whole(kind) => class == HoleClass::Code(kind),
             HoleSlot::Expr { multi_entry_block } => {
                 matches!(
                     class,
-                    HoleClass::Scalar | HoleClass::Code(FrozenCodeKind::Expr)
+                    HoleClass::Scalar | HoleClass::Ident | HoleClass::Code(FrozenCodeKind::Expr)
                 ) || multi_entry_block && class == HoleClass::Code(FrozenCodeKind::Item)
             }
         }
@@ -2047,49 +2067,28 @@ impl<'db> ItemCode<'db> {
         }
         match *kind {
             FrozenCodeKind::Item => {
-                if let Some(items) = quote.item_list() {
-                    for item in items {
-                        if !matches!(
-                            item.kind(),
-                            Some(
-                                ast::ItemKind::Func(_)
-                                    | ast::ItemKind::Const(_)
-                                    | ast::ItemKind::TypeAlias(_)
-                                    | ast::ItemKind::Impl(_)
-                                    | ast::ItemKind::ImplTrait(_)
-                            )
-                        ) {
-                            return Err(
-                                "item quotation supports function, const, type, impl, and trait impl declarations",
-                            );
-                        }
-                    }
-                    return Ok(());
-                }
                 if all_code_hole_block {
                     return Ok(());
                 }
-                let block = quote
-                    .body()
-                    .ok_or("item quotation requires item declarations")?;
-                if block.stmts().next().is_some() {
-                    return Err("item quotation requires item declarations");
-                }
-                for item in block.items() {
-                    if !matches!(
-                        item.kind(),
-                        Some(
-                            ast::ItemKind::Func(_)
-                                | ast::ItemKind::Const(_)
-                                | ast::ItemKind::TypeAlias(_)
-                                | ast::ItemKind::Impl(_)
-                                | ast::ItemKind::ImplTrait(_)
-                        )
-                    ) {
-                        return Err(
-                            "item quotation supports function, const, type, impl, and trait impl declarations",
-                        );
+                let (children, allow_members) = if let Some(items) = quote.item_list() {
+                    (items.syntax().children(), true)
+                } else {
+                    let block = quote
+                        .body()
+                        .ok_or("item quotation requires item declarations")?;
+                    (block.syntax().children(), false)
+                };
+                for child in children {
+                    if ast::Item::cast(child.clone()).is_some_and(|item| item.kind().is_some()) {
+                        continue;
                     }
+                    if allow_members
+                        && (ast::TraitItem::can_cast(child.kind())
+                            || ast::QuoteHole::can_cast(child.kind()))
+                    {
+                        continue;
+                    }
+                    return Err("item quotation requires declarations, members, or item splices");
                 }
             }
             FrozenCodeKind::Arm => {

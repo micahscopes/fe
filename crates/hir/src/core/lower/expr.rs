@@ -57,6 +57,12 @@ impl<'db> Expr<'db> {
                         );
                         Self::Cast(value, crate::hir_def::Partial::Present(ty))
                     }
+                    Some(FrozenHoleValue::Ident(ident)) => {
+                        Self::Path(Partial::Present(PathId::at_destination(
+                            ctxt.f_ctxt.db(),
+                            IdentId::new(ctxt.f_ctxt.db(), ident.spelling),
+                        )))
+                    }
                     Some(FrozenHoleValue::Code(code)) => {
                         return Self::lower_code(ctxt, &code, &ast);
                     }
@@ -1158,9 +1164,10 @@ impl MatchArm {
 
 impl<'db> CallArg<'db> {
     fn lower_ast(ctxt: &mut BodyCtxt<'_, 'db>, ast: ast::CallArg) -> Self {
-        let label = ast
-            .label()
-            .map(|label| IdentId::lower_token(ctxt.f_ctxt, label));
+        let label = ctxt
+            .f_ctxt
+            .lower_name(ast.label(), ast.label_hole())
+            .to_opt();
         let expr = Expr::push_to_body_opt(ctxt, ast.expr());
         Self { label, expr }
     }

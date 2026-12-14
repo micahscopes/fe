@@ -52,7 +52,16 @@ fn def_scope_for_vis<'db>(db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> Op
 
 /// Return `true` if the given `scope` is visible from `from_scope`.
 pub fn is_scope_visible_from(db: &dyn HirAnalysisDb, scope: ScopeId, from_scope: ScopeId) -> bool {
-    is_scope_visible_to(db, scope, from_scope, from_scope.ingot(db))
+    is_scope_visible_to(db, scope, from_scope, from_scope.ingot(db), false)
+}
+
+/// Check privacy from the destination's ordinary parent chain.
+pub(super) fn is_scope_visible_at_destination(
+    db: &dyn HirAnalysisDb,
+    scope: ScopeId,
+    from_scope: ScopeId,
+) -> bool {
+    is_scope_visible_to(db, scope, from_scope, from_scope.ingot(db), true)
 }
 
 /// Return `true` if `scope` is visible to code in the ingot `from_ingot` that
@@ -65,6 +74,7 @@ fn is_scope_visible_to(
     scope: ScopeId,
     from_scope: ScopeId,
     from_ingot: Ingot,
+    destination: bool,
 ) -> bool {
     use crate::core::hir_def::item::Visibility;
 
@@ -82,6 +92,19 @@ fn is_scope_visible_to(
         return true;
     }
 
+    let reaches = |def_scope| {
+        if !destination {
+            return from_scope.is_transitive_child_of(db, def_scope);
+        }
+        let mut scope = Some(from_scope);
+        while let Some(current) = scope {
+            if current == def_scope {
+                return true;
+            }
+            scope = current.parent(db);
+        }
+        false
+    };
     match vis {
         Visibility::Public => unreachable!(),
 
@@ -96,7 +119,7 @@ fn is_scope_visible_to(
                 return false;
             };
             match def_scope.parent(db) {
-                Some(parent_of_def) => from_scope.is_transitive_child_of(db, parent_of_def),
+                Some(parent_of_def) => reaches(parent_of_def),
                 // At the ingot root, pub(super) behaves like pub(ingot)
                 // (matches Rust where pub(super) at crate root = pub(crate)).
                 None => scope.ingot(db) == from_ingot,
@@ -108,7 +131,7 @@ fn is_scope_visible_to(
             let Some(def_scope) = def_scope_for_vis(db, scope) else {
                 return false;
             };
-            from_scope.is_transitive_child_of(db, def_scope)
+            reaches(def_scope)
         }
     }
 }
@@ -133,7 +156,7 @@ pub(super) fn is_scope_visible_to_lexical_writers(
     let mut current = scope.lex_parent(db);
     while let Some(ancestor) = current {
         if ancestor.ingot(db) == target_ingot {
-            return is_scope_visible_to(db, target, scope, target_ingot);
+            return is_scope_visible_to(db, target, scope, target_ingot, false);
         }
         current = ancestor.lex_parent(db);
     }
@@ -201,7 +224,7 @@ impl<'db> Viewer<'db> {
     pub fn sees(self, db: &'db dyn HirAnalysisDb, target: ScopeId<'db>) -> bool {
         if self.writer == target.ingot(db) {
             // An item of the writer's package, judged against that package.
-            return is_scope_visible_to(db, target, self.scope, self.writer);
+            return is_scope_visible_to(db, target, self.scope, self.writer, false);
         }
         if target.syntax_top_mod(db).ingot(db) == self.writer {
             // An item that the writer generated into the package it runs in.

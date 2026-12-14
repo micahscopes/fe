@@ -6612,6 +6612,11 @@ fn resolve_ident_expr<'db>(
         let Ok(res) = bucket.pick_any(&[NameDomain::VALUE, NameDomain::TYPE]) else {
             return ResolvedPathInBody::Invalid;
         };
+        if path.destination(db) && !res.is_visible_at_destination(db, env.scope()) {
+            return ResolvedPathInBody::Diag(
+                PathResDiag::Invisible(ident_span.clone(), ident, res.kind.name_span(db)).into(),
+            );
+        }
         let Ok(reso) =
             resolve_name_res_with_minter(db, res, path, scope, env.assumptions(), lowering_cx)
         else {
@@ -6647,7 +6652,9 @@ fn resolve_ident_expr<'db>(
     }
 
     let directive = QueryDirective::for_scope(db, body_scope);
-    let directive = if hygiene_scope.is_some() {
+    let directive = if path.destination(db) {
+        directive.at_destination()
+    } else if hygiene_scope.is_some() {
         directive.disallow_enclosing_item_bindings()
     } else {
         directive

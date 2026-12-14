@@ -104,8 +104,13 @@ fn lower_member_code<'db>(
                         lower(ctxt, QuotedMember::Item(item));
                     } else if let Some(shape) = ast::TraitShapeItem::cast(child.clone()) {
                         lower(ctxt, QuotedMember::Shape(shape));
-                    } else if let Some(hole) = ast::QuoteHole::cast(child) {
+                    } else if let Some(hole) = ast::QuoteHole::cast(child.clone()) {
                         lower_member_hole(ctxt, hole, lower);
+                    } else {
+                        ctxt.record_generation_error(
+                            child.text_range(),
+                            "this quotation child is not supported in this member list",
+                        );
                     }
                 }
             } else if let Some(block) = quote.body() {

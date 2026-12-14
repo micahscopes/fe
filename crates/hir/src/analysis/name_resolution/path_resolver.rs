@@ -685,6 +685,8 @@ fn segment_query<'db>(
 ) -> EarlyNameQueryId<'db> {
     let directive = if !is_root {
         QueryDirective::new().disallow_external().disallow_lex()
+    } else if path.destination(db) {
+        QueryDirective::new().at_destination()
     } else if facts == QuoteFacts::Unknown && path.hygiene_scope(db).is_some() {
         QueryDirective::new().disallow_enclosing_item_bindings()
     } else {
@@ -1111,6 +1113,15 @@ pub(crate) fn segment_visibility_error<'db>(
         return None;
     }
     let visible = visibility.binding_visibility.unwrap_or_else(|| {
+        if path.destination(db) {
+            return reso.as_scope(db).is_none_or(|scope| {
+                super::visibility_checker::is_scope_visible_at_destination(
+                    db,
+                    scope,
+                    viewer.scope(),
+                )
+            });
+        }
         let quoted = visibility.quote_facts == QuoteFacts::Unknown
             && (path.hygiene_scope(db).is_some() || path.local_quote_origin(db).is_some());
         if quoted {
@@ -1313,8 +1324,14 @@ where
         || (facts == QuoteFacts::Unknown
             && (path.hygiene_scope(db).is_some() || path.local_quote_origin(db).is_some()));
     let binding_visibility = name_res
-        .filter(|_| quoted)
-        .map(|name| name.is_visible(db, visibility_scope));
+        .filter(|_| quoted || path.destination(db))
+        .map(|name| {
+            if path.destination(db) {
+                name.is_visible_at_destination(db, query_scope)
+            } else {
+                name.is_visible(db, visibility_scope)
+            }
+        });
     match &mut head {
         TraitPathHead::Trait { visible, .. } => {
             *visible = binding_visibility;
@@ -1917,7 +1934,8 @@ where
         &mut false,
         track_assoc_trait.then_some(&mut assoc_trait_nameable),
         reports,
-        (suffix_producer.is_some()
+        (path.destination(db)
+            || suffix_producer.is_some()
             || (quote_facts == QuoteFacts::Unknown
                 && (root_origin.is_some() || path.hygiene_scope(db).is_some())))
         .then_some(&mut name_res),
@@ -1940,9 +1958,13 @@ where
         path.hygiene_scope(db)
             .or_else(|| alias_producer.map(|_| scope))
     };
-    let binding_visibility = name_res
-        .zip(visibility_scope)
-        .map(|(name, scope)| name.is_visible(db, scope));
+    let binding_visibility = if path.destination(db) {
+        name_res.map(|name| name.is_visible_at_destination(db, scope))
+    } else {
+        name_res
+            .zip(visibility_scope)
+            .map(|(name, scope)| name.is_visible(db, scope))
+    };
     observer(
         path,
         &mut res,

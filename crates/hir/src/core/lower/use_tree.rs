@@ -95,8 +95,20 @@ impl<'db> UsePathId<'db> {
         let Some(first) = ast_segs.first() else {
             return Partial::Absent;
         };
-        let authored_scope = quoted_import_scope(ctxt, first, import);
-        let quote_origin = ctxt.quote_frames.last().map(|frame| frame.path_origin());
+        let destination_head = !ctxt.quote_frames.is_empty()
+            && ast_segs
+                .iter()
+                .find(|segment| !matches!(segment.kind(), Some(ast::UsePathSegmentKind::Super(_))))
+                .and_then(ast::UsePathSegment::name_hole)
+                .is_some_and(|hole| ctxt.ident_hole(hole.syntax().text_range()).is_some());
+        let (authored_scope, quote_origin) = if destination_head {
+            (None, None)
+        } else {
+            (
+                quoted_import_scope(ctxt, first, import),
+                ctxt.quote_frames.last().map(|frame| frame.path_origin()),
+            )
+        };
         let segments: Vec<_> = ast_segs
             .into_iter()
             .map(|segment| UsePathSegment::lower_ast_partial(ctxt, segment))
@@ -137,6 +149,13 @@ impl<'db> UsePathSegment<'db> {
     fn lower_ast_partial(ctxt: &mut FileLowerCtxt<'db>, ast: ast::UsePathSegment) -> Partial<Self> {
         let db = ctxt.db();
 
+        if let Some(hole) = ast.name_hole() {
+            return ctxt
+                .lower_name(None, Some(hole))
+                .to_opt()
+                .map(Self::Ident)
+                .into();
+        }
         ast.kind()
             .map(|kind| match kind {
                 ast::UsePathSegmentKind::Ingot(_) => Self::Ident(IdentId::make_ingot(db)),
@@ -156,8 +175,8 @@ impl<'db> UseAlias<'db> {
         ctxt: &mut FileLowerCtxt<'db>,
         ast: ast::UseAlias,
     ) -> Partial<Self> {
-        if let Some(ident) = ast.ident() {
-            Some(Self::Ident(IdentId::lower_token(ctxt, ident)))
+        if let Some(ident) = ctxt.lower_name(ast.ident(), ast.name_hole()).to_opt() {
+            Some(Self::Ident(ident))
         } else if ast.underscore().is_some() {
             Some(Self::Underscore)
         } else {

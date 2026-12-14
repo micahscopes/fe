@@ -4636,3 +4636,85 @@ fn refused_ambiguity_names_a_third_matching_provider() {
 fn refused_ambiguity_leaves_out_a_provider_whose_condition_fails() {
     refused_ambiguity_report("refused_one_excluded", &["A", "B", "Excluded"], &["A", "B"]);
 }
+
+#[test]
+fn computed_names_have_static_quote_slots() {
+    use common::generation::{FrozenCode, FrozenHoleValue};
+    use hir::analysis::semantic::SemConstValue;
+
+    let mut db = new_db();
+    let valid = r#"
+use core::meta::{Code, Ident, Item, ident_of}
+type Name = Ident
+const fn template(_ name: Name, _ arg: Ident) -> Code<Item> {
+    quote {
+        pub struct ${name} { pub value: u256 }
+        pub trait Reader {
+            fn read(self, _ ${arg}: ${name}) -> u256
+        }
+        impl ${name} {
+            pub const fn read(_ ${arg}: u256) -> u256 { ${arg} }
+        }
+    }
+}
+const fn make() -> Code<Item> {
+    template(ident_of([80, 97, 99, 107, 101, 116]), ident_of([120]))
+}
+"#;
+    let file = load_standalone(&mut db, "valid_computed_quote_names", valid);
+    let diagnostics = collect_file_diagnostics(&db, file);
+    assert!(diagnostics.is_empty(), "{diagnostics}");
+
+    let owner = BodyOwner::Func(find_func(&db, file, "make"), None);
+    let result = eval_body_owner_const_with_args(
+        &db,
+        owner,
+        GenericSubst::for_body_owner(&db, owner, Vec::new()),
+        Vec::new(),
+    );
+    let EvalOutcome::Ready(value) = result.outcome else {
+        panic!(
+            "could not evaluate the item quotation: {:?}",
+            result.outcome
+        );
+    };
+    let SemConstValue::ItemCode { code, .. } = value.value(&db) else {
+        panic!("expected evaluated item code");
+    };
+    let FrozenCode::Template { holes, .. } = code.freeze(&db, None).unwrap() else {
+        panic!("expected a frozen item template");
+    };
+    let spellings: Vec<_> = holes
+        .iter()
+        .map(|hole| match hole {
+            FrozenHoleValue::Ident(name) => {
+                assert!(name.operation.is_some());
+                assert_eq!(name.interval, Some((0, name.spelling.len())));
+                name.spelling.as_str()
+            }
+            unexpected => panic!("expected a frozen identifier, got {unexpected:?}"),
+        })
+        .collect();
+    assert_eq!(spellings, ["Packet", "x", "Packet", "Packet", "x", "x"]);
+
+    for (name, declaration) in [
+        ("declaration", "struct ${bad} {}"),
+        ("parameter", "fn f(_ ${bad}: u256) {}"),
+        ("path", "fn f() { super::${bad} }"),
+        ("argument_label", "fn f() { g(${bad}: 0) }"),
+    ] {
+        let source = format!(
+            "use core::meta::{{Code, Item}}\nconst fn unused(_ bad: u256) -> Code<Item> {{ quote {{ {declaration} }} }}\n"
+        );
+        let file = load_standalone(&mut db, name, &source);
+        let diagnostics = collect_file_diagnostics(&db, file);
+        assert_eq!(
+            diagnostics
+                .matches("name quotation hole requires a `core::meta::Ident` splice")
+                .count(),
+            1,
+            "{diagnostics}"
+        );
+        assert_eq!(diagnostics.matches("error[").count(), 1, "{diagnostics}");
+    }
+}

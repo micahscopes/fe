@@ -19,7 +19,7 @@ use thin_vec::ThinVec;
 
 use super::{
     import_resolver::Importer,
-    visibility_checker::{is_scope_visible_from, is_use_visible},
+    visibility_checker::{is_scope_visible_at_destination, is_scope_visible_from, is_use_visible},
 };
 use crate::analysis::HirAnalysisDb;
 
@@ -51,6 +51,9 @@ pub struct QueryDirective {
     /// A quote-local probe follows lexical parents only within generated code.
     stay_inside_quote: bool,
 
+    /// Follow the ordinary parent at a generated declaration.
+    destination: bool,
+
     /// If `allow_assoc_fn` is `false`, functions defined in an `impl`,
     /// `impl trait` or `trait` scope are not visible. This is the case for
     /// queries propagated to a lexical parent: like in Rust, associated
@@ -80,6 +83,7 @@ impl QueryDirective {
             allow_lex: true,
             allow_external: true,
             stay_inside_quote: false,
+            destination: false,
             allow_assoc_fn: true,
             allow_enclosing_item_bindings: true,
         }
@@ -93,6 +97,11 @@ impl QueryDirective {
 
     pub(super) fn disallow_external(mut self) -> Self {
         self.allow_external = false;
+        self
+    }
+
+    pub(crate) fn at_destination(mut self) -> Self {
+        self.destination = true;
         self
     }
 
@@ -310,6 +319,23 @@ impl<'db> NameRes<'db> {
                 NameResKind::Prim(_) => true,
             },
         }
+    }
+
+    pub(crate) fn is_visible_at_destination(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        from: ScopeId<'db>,
+    ) -> bool {
+        let scope = match self.derivation.origin() {
+            NameDerivation::NamedImported(use_) | NameDerivation::GlobImported(use_) => {
+                ScopeId::from_item((*use_).into())
+            }
+            _ => match self.kind {
+                NameResKind::Scope(scope) => scope,
+                NameResKind::Prim(_) => return true,
+            },
+        };
+        is_scope_visible_at_destination(db, scope, from)
     }
 
     /// Returns `true` if the resolution is a type.
@@ -544,6 +570,10 @@ impl<'db, 'a> NameResolver<'db, 'a> {
             // Edges only need the query's name and whether lexical scopes apply.
             let name = query.name(self.db);
             let allow_lex = directive.allows_lex_at(self.db, scope);
+            if allow_lex && directive.destination {
+                parent = scope_data.publication_parent;
+            }
+            let allow_lex = allow_lex && parent.is_none();
             let hide_assoc_fns = !directive.allow_assoc_fn
                 && matches!(
                     scope,
@@ -602,7 +632,7 @@ impl<'db, 'a> NameResolver<'db, 'a> {
         // 4. Look for the name in the lexical scope if it exists.
         if let Some(parent) = parent {
             let mut parent_directive = directive.disallow_external().disallow_assoc_fn();
-            if scope_data.publication_parent.is_some() {
+            if !directive.destination && scope_data.publication_parent.is_some() {
                 parent_directive = parent_directive.disallow_enclosing_item_bindings();
             }
             let query_for_parent =

@@ -1004,10 +1004,46 @@ impl<'db> FileLowerCtxt<'db> {
         }
     }
 
-    pub(super) fn lower_field_hole_ident(
+    pub(super) fn ident_hole(&self, range: parser::TextRange) -> Option<IdentId<'db>> {
+        let (_, value) = self
+            .quote_frames
+            .last()?
+            .holes
+            .iter()
+            .find(|(hole_range, _)| *hole_range == range)?;
+        let common::generation::FrozenHoleValue::Ident(ident) = value else {
+            return None;
+        };
+        Some(IdentId::new(self.db(), ident.spelling.clone()))
+    }
+
+    pub(super) fn lower_name(
+        &mut self,
+        token: Option<parser::SyntaxToken>,
+        hole: Option<ast::QuoteHole>,
+    ) -> Partial<IdentId<'db>> {
+        let Some(hole) = hole else {
+            return IdentId::lower_token_partial(self, token);
+        };
+        let range = hole.syntax().text_range();
+        if let Some(ident) = self.ident_hole(range) {
+            Partial::Present(ident)
+        } else {
+            self.record_generation_error(
+                range,
+                "name quotation hole requires a core::meta::Ident splice",
+            );
+            Partial::Absent
+        }
+    }
+
+    pub(super) fn lower_member_hole_ident(
         &mut self,
         range: parser::TextRange,
     ) -> Partial<IdentId<'db>> {
+        if let Some(ident) = self.ident_hole(range) {
+            return Partial::Present(ident);
+        }
         use common::generation::FrozenHoleValue;
         let Some(FrozenHoleValue::Field(field_ref)) = self.current_hole(range) else {
             self.record_generation_error(
@@ -1033,6 +1069,9 @@ impl<'db> FileLowerCtxt<'db> {
         Partial<IdentId<'db>>,
         Option<crate::hir_def::FieldSplice<'db>>,
     ) {
+        if let Some(ident) = self.ident_hole(range) {
+            return (Partial::Present(ident), None);
+        }
         let Some(common::generation::FrozenHoleValue::Field(field)) = self.current_hole(range)
         else {
             self.record_generation_error(
@@ -1076,6 +1115,9 @@ impl<'db> FileLowerCtxt<'db> {
     ) -> Partial<crate::hir_def::expr::FieldIndex<'db>> {
         use crate::hir_def::expr::FieldIndex;
         use common::generation::{FrozenFieldOwner, FrozenHoleValue};
+        if let Some(ident) = self.ident_hole(range) {
+            return Partial::Present(FieldIndex::Ident(ident));
+        }
         let Some(FrozenHoleValue::Field(field_ref)) = self.current_hole(range) else {
             self.record_generation_error(
                 range,

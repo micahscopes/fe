@@ -270,7 +270,7 @@ impl<'db> WhereClauseId<'db> {
 
 impl<'db> TypeGenericParam<'db> {
     fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TypeGenericParam) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = ctxt.lower_name(ast.name(), ast.name_hole());
         let bounds = ast
             .bounds()
             .map(|bounds| {
@@ -292,7 +292,7 @@ impl<'db> TypeGenericParam<'db> {
 
 impl<'db> ConstGenericParam<'db> {
     fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::ConstGenericParam) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = ctxt.lower_name(ast.name(), ast.name_hole());
         let ty = TypeId::lower_ast_partial(ctxt, ast.ty());
         let default = ast
             .default_expr()
@@ -343,7 +343,7 @@ impl<'db> ConstGenericArg<'db> {
 
 impl<'db> AssocTypeGenericArg<'db> {
     fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::AssocTypeGenericArg) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = ctxt.lower_name(ast.name(), ast.name_hole());
         let mode = ast.mode().map(|mode| {
             if mode.is_mut() {
                 TypeMode::Mut
@@ -367,7 +367,7 @@ impl<'db> GenericParam<'db> {
             }
             // A type parameter of the `shape` kind.
             ast::GenericParamKind::Shape(shape_param) => TypeGenericParam {
-                name: IdentId::lower_token_partial(ctxt, shape_param.name()),
+                name: ctxt.lower_name(shape_param.name(), shape_param.name_hole()),
                 bounds: vec![TypeBound::Kind(Partial::Present(KindBound::Shape))],
                 default_ty: None,
             }
@@ -391,6 +391,10 @@ impl<'db> FuncParam<'db> {
                 ctxt.db(),
                 idx,
             )))
+        } else if let Some(hole) = ast.name_hole() {
+            ctxt.lower_name(None, Some(hole))
+                .to_opt()
+                .map(FuncParamName::Ident)
         } else {
             ast.name().map(|ast| FuncParamName::lower_ast(ctxt, ast))
         };
