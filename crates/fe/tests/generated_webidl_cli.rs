@@ -36,7 +36,20 @@ fn replace_once(source: &str, from: &str, to: &str) -> String {
 }
 
 fn fe(dir: &Path, args: &[&str], status: i32) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_fe"))
+    let mut command = if cfg!(target_os = "linux") {
+        let mut command = Command::new("timeout");
+        command.args([
+            "120",
+            "prlimit",
+            "--as=12000000000",
+            "--",
+            env!("CARGO_BIN_EXE_fe"),
+        ]);
+        command
+    } else {
+        Command::new(env!("CARGO_BIN_EXE_fe"))
+    };
+    let output = command
         .args(args)
         .arg(dir)
         .env("NO_COLOR", "1")
