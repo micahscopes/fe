@@ -1,0 +1,20 @@
+use core::derive::Derive
+use core::meta::{Code, Item, Ty, Type}
+trait Shape { type S }
+const fn first<T>() -> Code<Ty> {
+    quote type { T }
+}
+const fn second<T>() -> Code<Ty> {
+    quote type { Option<T> }
+}
+struct W {}
+impl Derive<trait Shape> for W {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let a = first<u32>()
+        let b = second<bool>()
+        quote { type S = (${a}, ${b}) }
+    }
+}
+struct R {}
+impl Shape for R with (W)
+const fn twin(_ x: <R as Shape>::S) -> (u32, Option<bool>) { x }

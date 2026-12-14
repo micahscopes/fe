@@ -1,0 +1,21 @@
+use core::derive::Derive
+use core::meta::{Code, Item, Ty, TyList, Type, append}
+trait Shape { type S }
+const fn one<T>() -> Code<TyList> {
+    quote type { T }
+}
+const fn two<T, U>() -> Code<TyList> {
+    let a = one<T>()
+    quote type { U, ${..a} }
+}
+struct W {}
+impl Derive<trait Shape> for W {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let xs = two<u8, u16>()
+        let ys = append(xs, one<bool>())
+        quote { type S = (${..ys}) }
+    }
+}
+struct R {}
+impl Shape for R with (W)
+const fn twin(_ x: <R as Shape>::S) -> (u16, u8, bool) { x }

@@ -1,0 +1,16 @@
+use core::derive::Derive
+use core::meta::{Code, Item, Ty, Type}
+trait Shape { type S }
+const fn mk<T>() -> Code<Ty> {
+    quote type { T }
+}
+struct W<P> {}
+impl<P> Derive<trait Shape> for W<P> {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let t = mk<P>()
+        quote { type S = ${t} }
+    }
+}
+struct R {}
+impl Shape for R with (W<u8>)
+const fn twin(_ x: <R as Shape>::S) -> u8 { x }

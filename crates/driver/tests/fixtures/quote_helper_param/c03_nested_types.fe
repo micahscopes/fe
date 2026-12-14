@@ -1,0 +1,24 @@
+use core::derive::Derive
+use core::meta::{Code, Item, Ty, Type}
+const fn pair<T>() -> Code<Ty> {
+    quote type { (T, Option<T>) }
+}
+const fn inner<U>() -> Code<Ty> {
+    quote type { Option<U> }
+}
+const fn outer<U>() -> Code<Ty> {
+    let i = inner<U>()
+    quote type { (${i}, U) }
+}
+trait Shape { type S }
+struct W {}
+impl Derive<trait Shape> for W {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let a = pair<u8>()
+        let b = outer<u16>()
+        quote { type S = (${a}, ${b}) }
+    }
+}
+struct R {}
+impl Shape for R with (W)
+const fn twin(_ x: <R as Shape>::S) -> ((u8, Option<u8>), (Option<u16>, u16)) { x }

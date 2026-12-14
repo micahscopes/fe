@@ -1620,6 +1620,37 @@ pub(crate) fn written_type_kind<'db>(
     freeze_kind(&written_ty(db, scope, ty).kind(db))
 }
 
+/// The type parameters of the writer's own scope (the function or
+/// implementation a quotation is written in) that a written type names, in
+/// order of first occurrence. A splice and a `Self`-rooted path are
+/// placeholders and name none.
+pub(crate) fn writer_type_params<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> Vec<TyParam<'db>> {
+    struct Collector<'db> {
+        db: &'db dyn HirAnalysisDb,
+        params: Vec<TyParam<'db>>,
+    }
+    impl<'db> TyVisitor<'db> for Collector<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+
+        fn visit_param(&mut self, param: &TyParam<'db>) {
+            if param.is_normal() && !self.params.contains(param) {
+                self.params.push(param.clone());
+            }
+        }
+    }
+    let mut collector = Collector {
+        db,
+        params: Vec::new(),
+    };
+    ty.visit_with(&mut collector);
+    collector.params
+}
+
 /// A type written in a quotation, lowered where it was written as a type
 /// argument is (so a constructor keeps its own kind).
 pub(crate) fn written_ty<'db>(
@@ -2080,6 +2111,7 @@ impl<'db> ItemCode<'db> {
             return Err("item code does not identify a checked quote expression");
         };
         let scope = key.owner(db).scope();
+        let args = key.subst(db).generic_args(db);
         let syntax_holes = quote_holes(&quote)?;
         let hole_value = |node: &parser::SyntaxNode| {
             syntax_holes
@@ -2112,11 +2144,20 @@ impl<'db> ItemCode<'db> {
                     .copied()
                     .flatten()
                     .ok_or("a written type has no lowered form")?;
-                kinds.push(if ty.has_open_args(db) {
-                    FrozenTyKind::Destination
+                if ty.has_open_args(db) {
+                    kinds.push(FrozenTyKind::Destination);
                 } else {
-                    written_type_kind(db, scope, ty)
-                });
+                    // A bare parameter of the writer is the type the writer was
+                    // instantiated with, so its kind is that type's.
+                    let instantiated = match written_ty(db, scope, ty).data(db) {
+                        TyData::TyParam(param) if param.is_normal() => args.get(param.idx).copied(),
+                        _ => None,
+                    };
+                    kinds.push(match instantiated {
+                        Some(arg) => freeze_kind(&arg.kind(db)),
+                        None => written_type_kind(db, scope, ty),
+                    });
+                }
             }
         }
         if kinds.iter().any(|kind| !fragment_kind_admitted(kind)) {
@@ -2199,6 +2240,7 @@ impl<'db> ItemCode<'db> {
                 elem_kinds,
                 ..
             } => {
+                let captures = self.freeze_captures(db, header)?;
                 let body = key.owner(db).body(db).ok_or("quote producer has no body")?;
                 let quote_file = body
                     .top_mod(db)
@@ -2243,9 +2285,70 @@ impl<'db> ItemCode<'db> {
                     producer_block,
                     holes,
                     elem_kinds: elem_kinds.to_vec(),
+                    captures,
                 })
             }
         }
+    }
+
+    /// The type arguments the producing function was instantiated with, for each
+    /// of its type parameters that the written types of this type quotation name.
+    /// The arguments are frozen as any type is: one that names a parameter that
+    /// is not the requesting header's is refused there.
+    fn freeze_captures(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        header: Option<ScopeId<'db>>,
+    ) -> Result<Vec<(String, common::generation::FrozenTy)>, &'static str> {
+        use common::generation::FrozenCodeKind;
+        let CodeData::Template {
+            kind,
+            key,
+            expression,
+            ..
+        } = &self.data
+        else {
+            return Ok(Vec::new());
+        };
+        if !matches!(kind, FrozenCodeKind::Ty | FrozenCodeKind::TyList) {
+            return Ok(Vec::new());
+        }
+        let quote = self.syntax(db)?;
+        let Some(list) = quote.type_list() else {
+            return Ok(Vec::new());
+        };
+        let body = key.owner(db).body(db).ok_or("quote producer has no body")?;
+        let crate::hir_def::Partial::Present(crate::hir_def::Expr::ItemQuote(_, written)) =
+            expression.data(db, body)
+        else {
+            return Err("item code does not identify a checked quote expression");
+        };
+        let scope = key.owner(db).scope();
+        let args = key.subst(db).generic_args(db);
+        let mut captures: Vec<(String, common::generation::FrozenTy)> = Vec::new();
+        for (index, element) in list.into_iter().enumerate() {
+            if matches!(element.kind(), ast::TypeKind::QuoteHole(_)) || names_destination(&element)
+            {
+                continue;
+            }
+            let ty = written
+                .get(index)
+                .copied()
+                .flatten()
+                .ok_or("a written type has no lowered form")?;
+            for param in writer_type_params(db, written_ty(db, scope, ty)) {
+                let name = param.name.data(db).to_string();
+                if captures.iter().any(|(captured, _)| *captured == name) {
+                    continue;
+                }
+                let arg = args
+                    .get(param.idx)
+                    .copied()
+                    .ok_or("a type parameter of the quotation's function has no type argument")?;
+                captures.push((name, freeze_raw_ty(db, arg, header)?));
+            }
+        }
+        Ok(captures)
     }
 
     pub fn syntax(&self, db: &'db dyn HirAnalysisDb) -> Result<ast::QuoteExpr, &'static str> {

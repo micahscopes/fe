@@ -173,6 +173,12 @@ pub enum FrozenCode {
         /// as a type or an unmarked splice, in order. A spread element contributes
         /// the kinds carried by the list it splices.
         elem_kinds: Vec<FrozenTyKind>,
+        /// For `Ty` and `TyList` quotations written in a generic function: each
+        /// type parameter of that function that the written types name, with the
+        /// type argument the function was instantiated with. A path that is
+        /// exactly such a name stands for the argument where the fragment is
+        /// lowered; every other name resolves where the quotation was written.
+        captures: Vec<(String, FrozenTy)>,
     },
     Empty {
         kind: FrozenCodeKind,

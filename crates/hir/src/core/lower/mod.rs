@@ -837,6 +837,7 @@ impl<'db> FileLowerCtxt<'db> {
                 reported_open_names: rustc_hash::FxHashSet::default(),
                 destination_names: rustc_hash::FxHashSet::default(),
                 holes,
+                captures: Vec::new(),
             },
         )
     }

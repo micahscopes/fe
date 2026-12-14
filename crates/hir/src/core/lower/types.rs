@@ -1,5 +1,5 @@
 use common::ingot::IngotKind;
-use parser::ast::{self, prelude::*};
+use parser::ast::{self, GenericArgsOwner, prelude::*};
 
 use super::FileLowerCtxt;
 use crate::core::hir_def::{
@@ -77,10 +77,20 @@ impl<'db> TypeId<'db> {
                 TypeKind::Mode(mode, inner)
             }
 
-            ast::TypeKind::Path(ty) => {
-                let path = PathId::lower_ast_partial(ctxt, ty.path());
-                TypeKind::Path(path)
-            }
+            ast::TypeKind::Path(ty) => match ty.path().map(|path| captured_param(ctxt, &path)) {
+                Some(CapturedParam::Argument(frozen)) => return Self::thaw(ctxt, &frozen),
+                Some(CapturedParam::Extended) => {
+                    ctxt.record_generation_error(
+                        ty.syntax().text_range(),
+                        "a type parameter of the quotation's function cannot be extended with a path or generic arguments",
+                    );
+                    TypeKind::Path(Partial::Absent)
+                }
+                Some(CapturedParam::NotCaptured) | None => {
+                    let path = PathId::lower_ast_partial(ctxt, ty.path());
+                    TypeKind::Path(path)
+                }
+            },
 
             ast::TypeKind::Tuple(ty) => TypeKind::Tuple(TupleTypeId::lower_ast(ctxt, ty)),
 
@@ -171,9 +181,10 @@ impl<'db> TypeId<'db> {
                 producer_module,
                 producer_block,
                 holes,
+                captures,
                 ..
             } => {
-                let (quote, frame) = ctxt.resolve_quote_template(
+                let (quote, mut frame) = ctxt.resolve_quote_template(
                     quote_file,
                     *quote_range,
                     *producer_module,
@@ -181,6 +192,7 @@ impl<'db> TypeId<'db> {
                     true,
                     holes.clone(),
                 );
+                frame.captures = captures.clone();
                 ctxt.quote_frames.push(frame);
                 if let Some(list) = quote.type_list() {
                     for elem in list {
@@ -199,6 +211,38 @@ impl<'db> TypeId<'db> {
                 "type list splice requires a Code<TyList> splice",
             ),
         }
+    }
+}
+
+/// How a path written in a type fragment relates to the type parameters of the
+/// function that wrote the fragment.
+enum CapturedParam {
+    /// The path is exactly the name of a parameter: it stands for the argument
+    /// the function was instantiated with.
+    Argument(common::generation::FrozenTy),
+    /// The path starts with such a name and continues or has arguments.
+    Extended,
+    NotCaptured,
+}
+
+fn captured_param(ctxt: &FileLowerCtxt<'_>, path: &ast::Path) -> CapturedParam {
+    let mut segments = path.clone().into_iter();
+    let Some(first) = segments.next() else {
+        return CapturedParam::NotCaptured;
+    };
+    let Some(ast::PathSegmentKind::Ident(ident)) = first.kind() else {
+        return CapturedParam::NotCaptured;
+    };
+    let Some(frame) = ctxt.quote_frames.last() else {
+        return CapturedParam::NotCaptured;
+    };
+    let Some((_, frozen)) = frame.captures.iter().find(|(name, _)| name == ident.text()) else {
+        return CapturedParam::NotCaptured;
+    };
+    if segments.next().is_none() && first.generic_args().is_none() {
+        CapturedParam::Argument(frozen.clone())
+    } else {
+        CapturedParam::Extended
     }
 }
 
