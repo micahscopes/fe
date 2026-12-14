@@ -1,0 +1,8 @@
+recursive type fn F<const N: usize>() -> (*) where a::ok(N) {
+    match N {
+        0 => u8
+        _ => F<{N - 1}>
+    }
+}
+
+pub fn witness(_ value: F<2>) -> u8 { value }

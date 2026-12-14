@@ -1,0 +1,3 @@
+const X: usize = { if a::ok(2) { 1 } else { 0 } }
+
+pub fn witness(_ value: [u8; X]) -> [u8; 1] { value }
