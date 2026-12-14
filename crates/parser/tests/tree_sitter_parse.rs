@@ -848,6 +848,92 @@ fn tree_sitter_agrees_on_reflected_declaration_names_and_trait_member_splices() 
 }
 
 #[test]
+fn tree_sitter_agrees_on_module_provider_headers() {
+    use fe_parser::{SyntaxNode, ast, ast::prelude::AstNode};
+
+    let mut parser = new_parser();
+    for (source, expected) in [
+        ("mod numbers with (Arithmetic)", Some("Arithmetic")),
+        (
+            "pub mod numbers with (\n // provider\n ingot::providers::Scaled<10>\n)\nfn after() {}",
+            Some("ingot::providers::Scaled<10>"),
+        ),
+        (
+            "mod numbers with (Family<u8>::Provider)",
+            Some("Family<u8>::Provider"),
+        ),
+        (
+            "mod numbers with (<Record as Family>::Provider)",
+            Some("<Record as Family>::Provider"),
+        ),
+        ("mod with with (with)", Some("with")),
+        ("mod with { fn ordinary() {} }", None),
+        (
+            "mod outer { mod numbers with (Arithmetic) }",
+            Some("Arithmetic"),
+        ),
+    ] {
+        let (green, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let module = SyntaxNode::new_root(green)
+            .descendants()
+            .filter_map(ast::Mod::cast)
+            .last()
+            .unwrap();
+        let provider = module
+            .generate_provider()
+            .map(|path| path.syntax().text().to_string());
+        assert_eq!(provider.as_deref().map(str::trim), expected, "{source}");
+        assert_eq!(module.items().is_none(), expected.is_some(), "{source}");
+
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        assert!(!root.has_error(), "{source}: {}", root.to_sexp());
+        let mut cursor = root.walk();
+        let mut module_node = root
+            .named_children(&mut cursor)
+            .find(|node| node.kind() == "mod_definition")
+            .unwrap();
+        if source.starts_with("mod outer") {
+            let mut cursor = module_node.walk();
+            module_node = module_node
+                .named_children(&mut cursor)
+                .find(|node| node.kind() == "mod_definition")
+                .unwrap();
+        }
+        let provider = module_node
+            .child_by_field_name("generate_provider")
+            .map(|node| &source[node.byte_range()]);
+        assert_eq!(provider, expected, "{source}");
+        assert_eq!(
+            module_node
+                .children(&mut module_node.walk())
+                .any(|node| node.kind() == "{"),
+            expected.is_none(),
+            "{source}"
+        );
+    }
+
+    for source in [
+        "mod numbers with Arithmetic",
+        "mod numbers with ()",
+        "mod numbers with (Arithmetic",
+        "mod numbers with (Arithmetic, Other)",
+        "mod numbers with (Arithmetic);",
+        "mod numbers with (Arithmetic) {}",
+        "mod numbers with (Arithmetic)\n{}",
+        "mod numbers with (Arithmetic) where T: Ord",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(!errors.is_empty(), "compiler accepted {source:?}");
+        assert!(
+            !parse_errors(&mut parser, source).is_empty(),
+            "editor accepted {source:?}"
+        );
+    }
+}
+
+#[test]
 fn tree_sitter_agrees_on_trait_provider_headers() {
     let mut parser = new_parser();
     for valid in [

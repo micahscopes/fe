@@ -45,12 +45,14 @@ fn token_piece_basic<'a>(
         }
         ImplKw => TokenPiece::new(text),
         ForKw => TokenPiece::new(text).space_before(),
-        // `with` opens a derive header's provider list.
+        // A module may itself be named `with`.
         Ident
             if token.text() == "with"
-                && token
-                    .parent()
-                    .is_some_and(|parent| matches!(parent.kind(), Impl | ImplTrait)) =>
+                && token.parent().is_some_and(|parent| {
+                    matches!(parent.kind(), Impl | ImplTrait)
+                        || ast::Mod::cast(parent)
+                            .is_some_and(|module| module.name().as_ref() != Some(&token))
+                }) =>
         {
             TokenPiece::new(text).spaces()
         }
@@ -60,12 +62,24 @@ fn token_piece_basic<'a>(
 }
 
 fn token_doc_item_like<'a>(ctx: &'a RewriteContext<'a>, syntax: &parser::SyntaxNode) -> Doc<'a> {
+    let module_provider =
+        ast::Mod::cast(syntax.clone()).is_some_and(|module| module.generate_provider().is_some());
+    let indent = if module_provider {
+        ctx.config.indent_width as isize
+    } else {
+        0
+    };
     token_doc(
         ctx,
         syntax,
-        0,
+        indent,
         |node| token_doc_item_node_piece(ctx, node),
-        |token| token_piece_basic(ctx, token),
+        |token| {
+            if module_provider && token.kind() == SyntaxKind::RParen {
+                return Some(TokenPiece::new(ctx.alloc.text(")")).no_nest());
+            }
+            token_piece_basic(ctx, token)
+        },
     )
 }
 
@@ -102,7 +116,16 @@ fn token_doc_item_node_piece<'a>(
         piece!(ast::SuperTraitList),
         piece!(ast::WhereClause, space_before),
         piece!(ast::UsesClause, space_before),
-        piece!(ast::Path, space_before),
+        ast::Path::cast(node.clone()).map(|path| {
+            let piece = TokenPiece::new(path.to_doc(ctx));
+            if node.parent().is_some_and(|parent| {
+                matches!(parent.kind(), SyntaxKind::Mod | SyntaxKind::ImplTrait)
+            }) {
+                piece
+            } else {
+                piece.space_before()
+            }
+        }),
         piece!(ast::Pat),
         piece!(ast::TraitRef, space_before),
         piece!(ast::Type, space_before),
@@ -235,6 +258,12 @@ fn where_doc<'a, N: ast::WhereClauseOwner + AstNode>(
     }
 }
 
+fn is_module_request(item: &parser::SyntaxNode) -> bool {
+    item.children()
+        .find_map(ast::Mod::cast)
+        .is_some_and(|module| module.generate_provider().is_some())
+}
+
 /// Format a block of items `{ ... }`, preserving whether there was a blank line
 /// between entries in the source (2+ newlines => one blank line; otherwise none).
 /// Takes a syntax node and a function to cast child nodes to the item type.
@@ -250,6 +279,7 @@ fn block_items_doc<'a, T: ToDoc>(
     let mut inner = alloc.nil();
     let mut pending_newlines = 0usize;
     let mut is_first = true;
+    let mut after_module_request = false;
 
     for child in syntax.children_with_tokens() {
         let entry_doc = match child {
@@ -264,6 +294,7 @@ fn block_items_doc<'a, T: ToDoc>(
                     .filter_map(NodeOrToken::into_token)
                     .map(|token| newline_count(token.text()))
                     .sum::<usize>();
+                after_module_request = is_module_request(&node);
                 if node.kind() == SyntaxKind::AttrList {
                     // A module's inner attributes (`#![...]`), one per line,
                     // each kept exactly as written so string arguments keep
@@ -292,7 +323,15 @@ fn block_items_doc<'a, T: ToDoc>(
                 }
                 SyntaxKind::WhiteSpace => None,
                 SyntaxKind::Comment | SyntaxKind::DocComment => {
-                    Some(alloc.text(ctx.snippet(token.text_range()).trim_end()))
+                    let comment = alloc.text(ctx.snippet(token.text_range()).trim_end());
+                    let inline = after_module_request && pending_newlines == 0;
+                    after_module_request = false;
+                    if inline {
+                        inner = inner.append(alloc.text(" ")).append(comment);
+                        None
+                    } else {
+                        Some(comment)
+                    }
                 }
                 _ => None,
             },
@@ -334,6 +373,7 @@ impl ToDoc for ast::Root {
         let mut result = alloc.nil();
         let mut pending_newlines = 0usize;
         let mut is_first = true;
+        let mut after_module_request = false;
 
         for child in self.syntax().children_with_tokens() {
             match child {
@@ -346,8 +386,14 @@ impl ToDoc for ast::Root {
                     is_first = false;
 
                     if let Some(item_list) = ast::ItemList::cast(node.clone()) {
+                        after_module_request = item_list
+                            .syntax()
+                            .last_child_or_token()
+                            .and_then(NodeOrToken::into_node)
+                            .is_some_and(|item| is_module_request(&item));
                         result = result.append(item_list.to_doc(ctx));
                     } else {
+                        after_module_request = false;
                         result = result.append(alloc.text(ctx.snippet(node.text_range())));
                     }
                 }
@@ -361,10 +407,16 @@ impl ToDoc for ast::Root {
                             continue;
                         }
                         _ => {
-                            if !is_first {
+                            if after_module_request
+                                && pending_newlines == 0
+                                && token.kind() == SyntaxKind::Comment
+                            {
+                                result = result.append(alloc.text(" "));
+                            } else if !is_first {
                                 // Collapse multiple blank lines to one
                                 result = result.append(hardlines(alloc, pending_newlines));
                             }
+                            after_module_request = false;
                             pending_newlines = 0;
                             is_first = false;
 
@@ -396,10 +448,12 @@ impl ToDoc for ast::ItemList {
         let mut result = alloc.nil();
         let mut pending_newlines = 0usize;
         let mut is_first = true;
+        let mut after_module_request = false;
 
         for child in self.syntax().children_with_tokens() {
             match child {
                 NodeOrToken::Node(node) => {
+                    after_module_request = is_module_request(&node);
                     if let Some(item) = ast::Item::cast(node.clone()) {
                         // Add newlines that were accumulated from whitespace
                         if !is_first {
@@ -417,11 +471,13 @@ impl ToDoc for ast::ItemList {
                     if token.kind() == SyntaxKind::Newline {
                         pending_newlines = newline_count(ctx.snippet(token.text_range()));
                     } else if token.kind() == SyntaxKind::Comment {
-                        // Add newlines that were accumulated from whitespace
-                        if !is_first {
+                        if after_module_request && pending_newlines == 0 {
+                            result = result.append(alloc.text(" "));
+                        } else if !is_first {
                             // Collapse multiple blank lines to one
                             result = result.append(hardlines(alloc, pending_newlines));
                         }
+                        after_module_request = false;
                         pending_newlines = 0;
                         is_first = false;
                         result = result.append(alloc.text(ctx.token(&token)));
@@ -1539,6 +1595,13 @@ impl ToDoc for ast::ImplItem {
     }
 }
 
+fn provider_clause_doc<'a>(provider: &ast::Path, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
+    ctx.alloc
+        .text(" with (")
+        .append(provider.to_doc(ctx))
+        .append(ctx.alloc.text(")"))
+}
+
 impl ToDoc for ast::ImplTrait {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let alloc = &ctx.alloc;
@@ -1570,9 +1633,7 @@ impl ToDoc for ast::ImplTrait {
         // members, and its requirements follow the provider.
         if let Some(provider) = self.derive_provider() {
             return header
-                .append(alloc.text(" with ("))
-                .append(provider.to_doc(ctx))
-                .append(alloc.text(")"))
+                .append(provider_clause_doc(&provider, ctx))
                 .append(where_clause);
         }
 
@@ -1775,6 +1836,14 @@ impl ToDoc for ast::Mod {
             .name()
             .map_or_else(|| alloc.nil(), |n| alloc.text(ctx.token(&n)));
 
+        let header = attrs
+            .append(modifier)
+            .append(alloc.text("mod "))
+            .append(name);
+        if let Some(provider) = self.generate_provider() {
+            return header.append(provider_clause_doc(&provider, ctx));
+        }
+
         let items_doc = self.items().map_or_else(
             || alloc.nil(),
             |items| {
@@ -1784,11 +1853,7 @@ impl ToDoc for ast::Mod {
             },
         );
 
-        attrs
-            .append(modifier)
-            .append(alloc.text("mod "))
-            .append(name)
-            .append(items_doc)
+        header.append(items_doc)
     }
 }
 

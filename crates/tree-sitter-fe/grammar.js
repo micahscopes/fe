@@ -39,6 +39,7 @@ module.exports = grammar({
     $._quote_enter,
     $._quote_leave,
     $._quote_splice_start,
+    $._module_header_end,
   ],
 
   word: $ => $.identifier,
@@ -609,16 +610,37 @@ module.exports = grammar({
       field('type', $._type),
     ),
 
-    // Module definition
+    // Module definition or bodyless provider request.
     mod_definition: $ => seq(
       optional($.attribute_list),
       optional($.visibility),
       'mod',
       field('name', $.identifier),
-      '{',
-      optional($.inner_attribute_list),
-      repeat($._item),
-      '}',
+      choice(
+        seq(
+          '{',
+          optional($.inner_attribute_list),
+          repeat($._item),
+          '}',
+        ),
+        seq(
+          'with',
+          '(',
+          field('generate_provider', $.module_provider_path),
+          ')',
+          alias($._module_header_end, ';'),
+        ),
+      ),
+    ),
+
+    module_provider_path: $ => seq(
+      $._module_provider_segment,
+      repeat(seq('::', $._module_provider_segment)),
+    ),
+
+    _module_provider_segment: $ => choice(
+      seq($.path_segment, optional($.generic_arg_list)),
+      seq($._generic_open, $._type, 'as', $.trait_ref, '>'),
     ),
 
     // Extern block

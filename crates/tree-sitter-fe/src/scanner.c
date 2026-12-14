@@ -15,6 +15,7 @@ enum TokenType {
   QUOTE_ENTER,
   QUOTE_LEAVE,
   QUOTE_SPLICE_START,
+  MODULE_HEADER_END,
 };
 
 typedef struct {
@@ -115,8 +116,8 @@ static bool skip_block_comment(TSLexer *lexer) {
 //   .y()     <- no semicolon after x
 //   .z()     <- no semicolon after .y()
 //
-static bool scan_automatic_semicolon(TSLexer *lexer) {
-  lexer->result_symbol = AUTOMATIC_SEMICOLON;
+static bool scan_automatic_semicolon(TSLexer *lexer, enum TokenType terminator) {
+  lexer->result_symbol = terminator;
   lexer->mark_end(lexer);
 
   bool saw_newline = false;
@@ -162,6 +163,8 @@ static bool scan_automatic_semicolon(TSLexer *lexer) {
     }
 
     // We've found a non-whitespace, non-comment character.
+    // A brace after a module provider is an invalid body, even on the next line.
+    if (terminator == MODULE_HEADER_END && c == '{') return false;
     if (!saw_newline) {
       // Still on the same line -- no semicolon (more expression follows)
       return false;
@@ -532,8 +535,12 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
 
   // Try automatic semicolon first, but if it returns false and other tokens
   // are also valid, fall through to check them.
-  if (valid_symbols[AUTOMATIC_SEMICOLON]) {
-    if (scan_automatic_semicolon(lexer)) {
+  if (valid_symbols[MODULE_HEADER_END]) {
+    if (scan_automatic_semicolon(lexer, MODULE_HEADER_END)) {
+      return true;
+    }
+  } else if (valid_symbols[AUTOMATIC_SEMICOLON]) {
+    if (scan_automatic_semicolon(lexer, AUTOMATIC_SEMICOLON)) {
       return true;
     }
     // Automatic semicolon not needed -- fall through to check other tokens

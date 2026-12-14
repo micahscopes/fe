@@ -162,6 +162,63 @@ fn explicit_derive_headers_keep_their_provider_and_requirements() {
 }
 
 #[test]
+fn module_provider_headers_roundtrip_with_paths_and_comments() {
+    use parser::{NodeOrToken, RecoveryMode, SyntaxKind, SyntaxNode, parse_source_file};
+
+    let source = r#"pub mod numbers with(ingot::providers::Scaled<10>)
+mod with // ordinary body
+{ fn ordinary() {} }
+mod with with( // provider follows
+    Family<u8>::Provider
+) // request ends here
+// separate from the request
+fn after() {}
+mod outer {
+mod nested with (Provider) // nested request
+fn inside() {}
+}
+mod last with (Provider) // final request
+"#;
+    let syntax_shape = |source: &str| {
+        let (green, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        SyntaxNode::new_root(green)
+            .descendants_with_tokens()
+            .filter_map(|element| match element {
+                NodeOrToken::Node(node) => Some((node.kind(), node.ancestors().count(), None)),
+                NodeOrToken::Token(token)
+                    if !token.kind().is_trivia() && token.kind() != SyntaxKind::Newline =>
+                {
+                    Some((
+                        token.kind(),
+                        token.parent_ancestors().count() + 1,
+                        Some(token.text().to_owned()),
+                    ))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let config = crate::Config::default();
+    let formatted = crate::format_str(source, &config).expect("format module requests");
+    for fragment in [
+        "pub mod numbers with (ingot::providers::Scaled<10>)",
+        "mod with // ordinary body",
+        "mod with with ( // provider follows",
+        "\n    Family<u8>::Provider\n) // request ends here\n// separate from the request",
+        "fn ordinary() {}",
+        "fn after() {}",
+        "\n    mod nested with (Provider) // nested request\n    fn inside() {}",
+        "\nmod last with (Provider) // final request\n",
+    ] {
+        assert!(formatted.contains(fragment), "{fragment:?}\n{formatted}");
+    }
+    assert_eq!(syntax_shape(source), syntax_shape(&formatted));
+    assert_eq!(crate::format_str(&formatted, &config).unwrap(), formatted);
+}
+
+#[test]
 fn explicit_quote_bang_and_quote_named_records_roundtrip() {
     let config = crate::Config::default();
     for source in [
