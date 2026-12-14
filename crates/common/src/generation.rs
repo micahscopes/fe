@@ -266,6 +266,41 @@ impl FrozenCode {
     }
 }
 
+/// The authored occurrence that a generation request comes from, within one
+/// file. It is the identity of the request; the file is held beside it by the
+/// caller (`Url` plus site), so the two together name one request.
+///
+/// A site contains only authored syntax ranges and a slot number, never an item
+/// identifier of any lowered view, so it means the same thing in every stage.
+/// Two sites with the same written range are different requests when their
+/// variants or slots differ: a derive header, a module request and the five
+/// headers that a `#[abi]` attribute abbreviates can all start from one range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RequestSite {
+    /// An authored `impl Trait for Type with (Provider)` header.
+    Header(TextRange),
+    /// An authored `mod name with (Provider)` module request.
+    Module(TextRange),
+    /// One header of the fixed expansion of an authored short form such as
+    /// `#[abi]`. `attr` is the range of the attribute the user wrote and `slot`
+    /// indexes the expansion's ordered table of headers (zero for the first).
+    ShortForm { attr: TextRange, slot: u8 },
+}
+
+impl RequestSite {
+    /// The range written in the source for this request, for display only.
+    ///
+    /// This is a projection that forgets the variant and the slot. Never use it
+    /// to find, compare or deduplicate requests: `Header(r)`, `Module(r)` and
+    /// every `ShortForm { attr: r, .. }` share one range and are distinct sites.
+    pub fn display_range(self) -> TextRange {
+        match self {
+            Self::Header(range) | Self::Module(range) => range,
+            Self::ShortForm { attr, .. } => attr,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GenerationDestination {
     DerivedImpl,
@@ -594,5 +629,68 @@ mod tests {
             plans_for(&db, first, Stage::Prepared).unwrap().members[&range],
             iface_only
         );
+    }
+
+    #[test]
+    fn sites_over_one_range_are_distinct_but_display_the_same_range() {
+        let range = TextRange::new(4.into(), 19.into());
+        let header = RequestSite::Header(range);
+        let module = RequestSite::Module(range);
+        let slots: Vec<_> = (0..5)
+            .map(|slot| RequestSite::ShortForm { attr: range, slot })
+            .collect();
+
+        let mut all = vec![header, module];
+        all.extend(slots);
+        for (i, a) in all.iter().enumerate() {
+            for (j, b) in all.iter().enumerate() {
+                assert_eq!(a == b, i == j, "{a:?} against {b:?}");
+            }
+            assert_eq!(a.display_range(), range);
+        }
+
+        let distinct: std::collections::HashSet<_> = all.iter().copied().collect();
+        assert_eq!(distinct.len(), 7);
+    }
+
+    #[test]
+    fn sites_with_different_ranges_or_slots_are_unequal() {
+        let first = TextRange::new(0.into(), 5.into());
+        let second = TextRange::new(0.into(), 6.into());
+        assert_ne!(RequestSite::Header(first), RequestSite::Header(second));
+        assert_ne!(RequestSite::Module(first), RequestSite::Module(second));
+        assert_ne!(
+            RequestSite::ShortForm { attr: first, slot: 0 },
+            RequestSite::ShortForm { attr: second, slot: 0 },
+        );
+        assert_eq!(
+            RequestSite::ShortForm { attr: first, slot: 3 },
+            RequestSite::ShortForm { attr: first, slot: 3 },
+        );
+        assert_eq!(
+            RequestSite::ShortForm { attr: second, slot: 2 }.display_range(),
+            second
+        );
+    }
+
+    #[test]
+    fn a_map_keyed_by_site_keeps_one_entry_per_site() {
+        let range = TextRange::new(7.into(), 30.into());
+        let mut by_site = FxHashMap::<RequestSite, u32>::default();
+        by_site.insert(RequestSite::Header(range), 100);
+        by_site.insert(RequestSite::Module(range), 200);
+        for slot in 0..5u8 {
+            by_site.insert(RequestSite::ShortForm { attr: range, slot }, slot.into());
+        }
+
+        assert_eq!(by_site.len(), 7);
+        assert_eq!(by_site[&RequestSite::Header(range)], 100);
+        assert_eq!(by_site[&RequestSite::Module(range)], 200);
+        for slot in 0..5u8 {
+            assert_eq!(
+                by_site[&RequestSite::ShortForm { attr: range, slot }],
+                u32::from(slot)
+            );
+        }
     }
 }
