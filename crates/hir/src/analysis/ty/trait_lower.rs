@@ -1126,6 +1126,131 @@ mod tests {
     };
 
     #[test]
+    fn generated_ownership_uses_only_rigid_header_inputs() {
+        use crate::{hir_def::scope_graph::ModuleItemOrigin, span::LazySpan};
+        use common::{
+            InputDb,
+            generation::{FrozenCode, FrozenCodeKind, FrozenGenerationRequest, RequestSite},
+            ingot::Stage,
+        };
+        use parser::ast::{self, prelude::*};
+
+        let source = r#"
+struct Host {}
+trait Flag {}
+const ITEMS: Code<Item> = quote {
+    pub struct S {}
+    pub trait Local {}
+    trait Pick { type Out }
+    impl Pick for S { type Out = S }
+    type Ignore<T> = Host
+    impl<T> Flag for T where T: Local {}
+    impl Flag for Ignore<S> {}
+    impl Flag for <S as Pick>::Out {}
+    impl Flag for S {}
+}
+pub mod numbers with (Provider)
+"#;
+        let (green, errors) = parser::parse_source_file(source, parser::RecoveryMode::Recover);
+        assert!(errors.is_empty(), "{errors:?}");
+        let tree = parser::SyntaxNode::new_root(green);
+        let quote = tree.descendants().find_map(ast::QuoteExpr::cast).unwrap();
+        let header = tree.descendants().find_map(ast::Mod::cast).unwrap();
+
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(Utf8PathBuf::from("rigid_inputs.fe"), source);
+        let url = file.url(&db).unwrap();
+        let plans = db.generation_inputs();
+        plans.set_requests_by_target(
+            &mut db,
+            &[FrozenGenerationRequest::module(
+                url.clone(),
+                RequestSite::Module(header.syntax().text_range()),
+                FrozenCode::Template {
+                    kind: FrozenCodeKind::Item,
+                    quote_file: url,
+                    quote_range: quote.syntax().text_range(),
+                    producer_module: None,
+                    producer_block: None,
+                    holes: Vec::new(),
+                    elem_kinds: Vec::new(),
+                },
+            )],
+        );
+
+        // Install HIR directly so a candidate's other diagnostics cannot
+        // prevent checking the ownership predicate on its written receiver.
+        let top = db.top_mod_in(file, Stage::ClosedInterface);
+        for (header, expected) in [
+            ("impl<T> Flag for T", false),
+            ("impl Flag for Ignore<S>", false),
+            ("impl Flag for <S as Pick>::Out", false),
+            ("impl Flag for S", true),
+        ] {
+            let implementation = top
+                .all_impl_traits(&db)
+                .into_iter()
+                .find(|implementation| {
+                    let span = implementation.span().resolve(&db).unwrap();
+                    source[usize::from(span.range.start())..usize::from(span.range.end())]
+                        .starts_with(header)
+                })
+                .unwrap_or_else(|| panic!("missing implementation {header}"));
+            let origin = ModuleItemOrigin::for_item(&db, implementation.into()).unwrap();
+            let assumptions =
+                crate::analysis::ty::trait_resolution::constraint::collect_candidate_constraints(
+                    &db,
+                    implementation.into(),
+                )
+                .instantiate_identity();
+            let receiver = lower_hir_ty_with_minter(
+                &db,
+                implementation.type_ref(&db).to_opt().unwrap(),
+                implementation.scope(),
+                assumptions,
+                &LoweringContext::for_rigid_inputs(),
+            );
+            assert!(!receiver.has_invalid(&db), "{header}: {receiver:?}");
+            assert_eq!(
+                request_owns_rigid_input(&db, origin, receiver),
+                expected,
+                "{header}"
+            );
+            match header {
+                "impl<T> Flag for T" => {
+                    assert!(receiver.has_param(&db));
+                    let bound = assumptions
+                        .list(&db)
+                        .iter()
+                        .find(|bound| {
+                            let def = bound.def(&db);
+                            def.name(&db)
+                                .to_opt()
+                                .is_some_and(|name| name.data(&db) == "Local")
+                        })
+                        .expect("where-clause bound names Local");
+                    assert!(
+                        ModuleItemOrigin::for_item(&db, bound.def(&db).into())
+                            .is_some_and(|local| local.same_request(origin))
+                    );
+                }
+                "impl Flag for Ignore<S>" => assert_eq!(receiver.pretty_print(&db), "Host"),
+                "impl Flag for <S as Pick>::Out" => {
+                    let TyData::AssocTy(projection) = receiver.data(&db) else {
+                        panic!("rigid lowering erased the projection: {receiver:?}");
+                    };
+                    assert!(request_owns_rigid_input(
+                        &db,
+                        origin,
+                        projection.trait_.self_ty(&db)
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
     fn lower_trait_ref_cycle_initial_returns_cycle() {
         let mut db = HirAnalysisTestDb::default();
         let file = db.new_stand_alone(Utf8PathBuf::from("cycle_initial.fe"), "");

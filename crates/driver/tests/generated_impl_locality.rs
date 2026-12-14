@@ -1,6 +1,9 @@
 use common::{
     InputDb,
+    diagnostics::{CompleteDiagnostic, Severity, Span, cmp_complete_diagnostics},
     file::File,
+    generation::plans_for,
+    ingot::Stage,
     stdlib::{HasBuiltinCore, HasBuiltinStd},
 };
 use fe_driver::{
@@ -39,7 +42,7 @@ pub mod numbers with (Provider)
     )
 }
 
-fn check(source: &str) -> (DriverDataBase, File, String) {
+fn check(source: &str) -> (DriverDataBase, File, Vec<CompleteDiagnostic>) {
     let mut db = DriverDataBase::default();
     db.initialize_builtin_core();
     db.initialize_builtin_std();
@@ -51,18 +54,37 @@ fn check(source: &str) -> (DriverDataBase, File, String) {
         Url::parse("file:///generated-impl-locality/input.fe").unwrap(),
         source.to_owned(),
     );
-    let diagnostics = match prepare_file(&mut db, file) {
-        Ok(_) => db
-            .run_on_ingot(db.top_mod(file).ingot(&db))
-            .format_diags(&db),
-        Err(error) => db.format_complete_diagnostics(
-            &GenerationError::merged_errors([&error])
+    let mut diagnostics: Vec<_> = match prepare_file(&mut db, file) {
+        Ok(_) => {
+            let top = db.top_mod(file);
+            hir::analysis::initialize_analysis_pass()
+                .run_on_module(&db, top)
                 .into_iter()
-                .flat_map(|error| error.complete_diagnostics(&db))
-                .collect::<Vec<_>>(),
-        ),
+                .map(|diagnostic| db.complete_diagnostic(diagnostic.as_ref(), top.stage(&db)))
+                .collect()
+        }
+        Err(error) => GenerationError::merged_errors([&error])
+            .into_iter()
+            .flat_map(|error| error.complete_diagnostics(&db))
+            .collect(),
     };
+    diagnostics.sort_by(cmp_complete_diagnostics);
+    diagnostics.dedup();
     (db, file, diagnostics)
+}
+
+fn span_source<'a>(file: File, source: &'a str, span: &Span) -> &'a str {
+    assert_eq!(span.file, file);
+    &source[usize::from(span.range.start())..usize::from(span.range.end())]
+}
+
+fn primary(diagnostic: &CompleteDiagnostic) -> &Span {
+    diagnostic
+        .sub_diagnostics
+        .iter()
+        .find(|label| label.is_primary())
+        .and_then(|label| label.span.as_ref())
+        .expect("located primary diagnostic")
 }
 
 fn assert_answer(items: &str, expression: &str) {
@@ -71,7 +93,11 @@ fn assert_answer(items: &str, expression: &str) {
         &format!("pub const fn answer() -> u256 {{ {expression} }}"),
     );
     let (db, file, diagnostics) = check(&source);
-    assert!(diagnostics.is_empty(), "{diagnostics}");
+    assert!(
+        diagnostics.is_empty(),
+        "{}",
+        db.format_complete_diagnostics(&diagnostics)
+    );
     assert_evaluates_to_one(&db, file);
 }
 
@@ -100,13 +126,29 @@ fn assert_evaluates_to_one(db: &DriverDataBase, file: File) {
     }
 }
 
-fn assert_locality_error(source: &str) {
-    let (_, _, diagnostics) = check(source);
+fn assert_locality_error(source: &str, header: &str) {
+    let (db, file, diagnostics) = check(source);
+    let report = db.format_complete_diagnostics(&diagnostics);
+    let locality: Vec<_> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.message == "implementation must belong to this request")
+        .collect();
+    let [error] = locality.as_slice() else {
+        panic!("expected one locality error: {report}");
+    };
+    assert_eq!(error.error_code.to_string(), "19-0000", "{report}");
     assert!(
-        diagnostics.contains("19-0000")
-            && diagnostics.contains("implementation must belong to this request"),
-        "{diagnostics}\n{source}",
+        error
+            .sub_diagnostics
+            .iter()
+            .any(|label| label.message == "request declared here"
+                && label
+                    .span
+                    .as_ref()
+                    .is_some_and(|span| span_source(file, source, span) == header)),
+        "{report}"
     );
+    assert!(plans_for(&db, file, Stage::Prepared).is_none(), "{report}");
 }
 
 #[test]
@@ -152,7 +194,7 @@ fn implementation_ownership_and_selection_rejects_unowned_inputs() {
         "pub struct S {}\ntype Ignore<T> = Host\nimpl Flag for Ignore<S> { const fn value() -> u256 { 1 } }",
         "pub struct S {}\ntrait Pick { type Out }\nimpl Pick for S { type Out = S }\nimpl Flag for <S as Pick>::Out { const fn value() -> u256 { 1 } }",
     ] {
-        assert_locality_error(&program(items, ""));
+        assert_locality_error(&program(items, ""), "pub mod numbers with (Provider)");
     }
 }
 
@@ -170,7 +212,7 @@ impl Generate for Other {
 pub mod other with (Other)
 ",
     );
-    assert_locality_error(&source);
+    assert_locality_error(&source, "pub mod other with (Other)");
 }
 
 #[test]
@@ -179,19 +221,66 @@ fn implementation_ownership_and_selection_checks_authored_overlap() {
         "pub struct S {}\nimpl Flag for S { const fn value() -> u256 { 1 } }",
         "impl Flag for numbers::S { const fn value() -> u256 { 2 } }",
     );
-    let (_, _, diagnostics) = check(&source);
+    let (db, file, diagnostics) = check(&source);
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!(
+            "expected one overlap: {}",
+            db.format_complete_diagnostics(&diagnostics)
+        );
+    };
+    assert_eq!(diagnostic.message, "conflicting trait implementations");
+    assert_eq!(diagnostic.error_code.to_string(), "5-0001");
+    let mut implementations: Vec<_> = diagnostic
+        .sub_diagnostics
+        .iter()
+        .filter(|label| {
+            matches!(
+                label.message.as_str(),
+                "this trait implementation" | "conflicts with this trait implementation"
+            )
+        })
+        .map(|label| {
+            (
+                label.is_primary(),
+                span_source(file, &source, label.span.as_ref().unwrap()),
+            )
+        })
+        .collect();
+    implementations.sort_unstable();
+    assert_eq!(implementations.len(), 2);
     assert_eq!(
-        diagnostics
-            .matches("conflicting trait implementations")
+        implementations
+            .iter()
+            .filter(|(primary, _)| *primary)
             .count(),
-        1,
-        "{diagnostics}"
+        1
     );
-    assert!(diagnostics.contains("impl Flag for S"), "{diagnostics}");
-    assert!(
-        diagnostics.contains("impl Flag for numbers::S"),
-        "{diagnostics}"
+    let mut receivers: Vec<_> = implementations
+        .into_iter()
+        .map(|(_, receiver)| receiver)
+        .collect();
+    receivers.sort_unstable();
+    assert_eq!(receivers, ["S", "numbers::S"]);
+    let requests: Vec<_> = diagnostic
+        .sub_diagnostics
+        .iter()
+        .filter(|label| label.message == "request declared here")
+        .collect();
+    let [request] = requests.as_slice() else {
+        panic!("expected one generated request label: {diagnostic:?}");
+    };
+    assert_eq!(
+        span_source(file, &source, request.span.as_ref().unwrap()),
+        "pub mod numbers with (Provider)"
     );
+    let quotations: Vec<_> = diagnostic
+        .sub_diagnostics
+        .iter()
+        .filter(|label| label.message == "quotation contributed this implementation")
+        .collect();
+    assert_eq!(quotations.len(), 1);
+    let quote = span_source(file, &source, quotations[0].span.as_ref().unwrap());
+    assert!(quote.starts_with("quote {") && quote.contains("impl Flag for S"));
 }
 
 #[test]
@@ -202,14 +291,12 @@ impl core::ops::Add<S> for u256 {
     fn add(own self, _ other: own S) -> u256 { self }
 }
 ";
-    let (_, _, generated) = check(&program(declarations, ""));
-    let (_, _, handwritten) = check(declarations);
-    for diagnostics in [generated, handwritten] {
-        assert!(
-            diagnostics.contains("external trait cannot be implemented for external type"),
-            "{diagnostics}",
-        );
-    }
+    compare_ordinary_errors(
+        &program(declarations, ""),
+        declarations,
+        "external trait cannot be implemented for external type",
+        Some(("5-0000", declarations.trim().split_once('\n').unwrap().1)),
+    );
 }
 
 #[test]
@@ -232,17 +319,97 @@ pub trait DefaultValue {
         ),
     ] {
         let (db, file, diagnostics) = check(&source);
-        assert!(diagnostics.is_empty(), "{diagnostics}");
+        assert!(
+            diagnostics.is_empty(),
+            "{}",
+            db.format_complete_diagnostics(&diagnostics)
+        );
         assert_evaluates_to_one(&db, file);
     }
 
     let incomplete = "pub struct S {}\nimpl Flag for S {}";
-    let (_, _, generated) = check(&program(incomplete, ""));
-    let (_, _, handwritten) = check(&format!("{AUTHORED}\n{incomplete}"));
-    for diagnostics in [generated, handwritten] {
-        assert!(
-            diagnostics.contains("not all trait methods are implemented"),
-            "{diagnostics}"
-        );
-    }
+    compare_ordinary_errors(
+        &program(incomplete, ""),
+        &format!("{AUTHORED}\n{incomplete}"),
+        "not all trait methods are implemented",
+        None,
+    );
+}
+
+#[test]
+fn implementation_ownership_and_selection_preserves_unsatisfied_bounds() {
+    let bound = "pub trait Required {}\npub trait Bounded { const fn value() -> u256 }";
+    // Force a well-formedness failure in the header while its nested receiver
+    // already supplies an independent locality witness.
+    let anchor =
+        "pub struct S {}\nimpl Bounded for Wrap<Constrained<S>> { const fn value() -> u256 { 1 } }";
+    let bounded =
+        format!("{bound}\npub struct Constrained<T> where T: Required {{ pub value: T }}");
+    let generated = program(anchor, &bounded);
+    let handwritten = format!("{AUTHORED}\n{bounded}\n{anchor}");
+    compare_ordinary_errors(
+        &generated,
+        &handwritten,
+        "doesn't implement `Required`",
+        None,
+    );
+}
+
+fn compare_ordinary_errors(
+    generated: &str,
+    written: &str,
+    expected: &str,
+    exact: Option<(&str, &str)>,
+) {
+    let keys = |source: &str| {
+        let (db, file, diagnostics) = check(source);
+        let report = db.format_complete_diagnostics(&diagnostics);
+        let mut keys: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .map(|diagnostic| {
+                let syntax = span_source(file, source, primary(diagnostic));
+                let mut labels: Vec<_> = diagnostic
+                    .sub_diagnostics
+                    .iter()
+                    .filter(|label| {
+                        !matches!(
+                            label.message.as_str(),
+                            "request declared here"
+                                | "quotation contributed this implementation"
+                                | "module requested here"
+                        )
+                    })
+                    .map(|label| {
+                        (
+                            label.is_primary(),
+                            label.message.clone(),
+                            label
+                                .span
+                                .as_ref()
+                                .map(|span| span_source(file, source, span).to_owned()),
+                        )
+                    })
+                    .collect();
+                labels.sort_unstable();
+                (
+                    diagnostic.error_code.to_string(),
+                    diagnostic.message.clone(),
+                    syntax.to_owned(),
+                    labels,
+                )
+            })
+            .collect();
+        assert!(!keys.is_empty() && report.contains(expected), "{report}");
+        if let Some((code, expected_primary)) = exact {
+            let [error] = keys.as_slice() else {
+                panic!("expected one error: {report}")
+            };
+            assert_eq!(error.0, code, "{report}");
+            assert_eq!(error.2, expected_primary, "{report}");
+        }
+        keys.sort_unstable();
+        keys
+    };
+    assert_eq!(keys(generated), keys(written));
 }
