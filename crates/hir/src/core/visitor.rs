@@ -2139,7 +2139,10 @@ pub fn walk_type<'db, V>(
                 );
             }
         }
-        TypeKind::Primitive(..) | TypeKind::Never | TypeKind::AuthoredField(_) => {}
+        TypeKind::Primitive(..)
+        | TypeKind::Never
+        | TypeKind::AuthoredField(_)
+        | TypeKind::QuotePlaceholder(..) => {}
     }
 }
 

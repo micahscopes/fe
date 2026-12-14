@@ -293,3 +293,104 @@ const fn unused_plain() { let _: Code<Ty> = quote type { u8 } }
         }
     }
 }
+
+#[test]
+fn a_bare_constructor_gets_the_handwritten_twins_code_and_names_its_kind() {
+    // The handwritten twin `type S = Option` is `3-0001`, "expected `*` kind, but
+    // `Option` has `(* -> *)` kind". A fragment is refused with the same code and
+    // text, once, whether it is returned, unused, one element of a list, or nested.
+    let source = r#"
+use core::meta::{Code, Ty, TyList}
+
+struct Pair2<A, B> { first: A, second: B }
+
+const fn unused() { let _: Code<Ty> = quote type { Option } }
+const fn returned() -> Code<Ty> { quote type { Option } }
+const fn in_list() -> Code<TyList> { quote type { u8, Option, bool } }
+const fn nested() -> Code<Ty> { quote type { Pair2<Option, u8> } }
+"#;
+    let at = |context: &str, mark: &str| {
+        let start = source.find(context).expect("context");
+        let offset = start + context.find(mark).expect("mark");
+        let before = &source[..offset];
+        let line = before.matches('\n').count() + 1;
+        let column = before
+            .rsplit('\n')
+            .next()
+            .map_or(0, |last| last.chars().count())
+            + 1;
+        format!("type_quote.fe:{line}:{column}")
+    };
+    let places = [
+        at("quote type { Option } }\nconst fn returned", "Option"),
+        at(
+            "-> Code<Ty> { quote type { Option } }\nconst fn in_list",
+            "Option",
+        ),
+        at("{ u8, Option, bool }", "Option"),
+        // As the twin `type S = Pair2<Option, u8>`, the error is at the whole written type.
+        at("{ Pair2<Option, u8> }", "Pair2<"),
+    ];
+    for ((name, text), place) in diags_of(source, &["unused", "returned", "in_list", "nested"])
+        .into_iter()
+        .zip(places)
+    {
+        assert!(
+            text.contains(&place),
+            "the error is at the written `Option` ({place}), {name}: {text}"
+        );
+        assert_eq!(text.matches("error[").count(), 1, "{name}: {text}");
+        assert_eq!(text.matches("error[3-0001]").count(), 1, "{name}: {text}");
+        assert!(
+            text.contains("`Option` has `(* -> *)` kind"),
+            "the actual kind is named, {name}: {text}"
+        );
+        assert!(!text.contains("3-0000"), "{name}: {text}");
+    }
+}
+
+#[test]
+fn a_placeholder_is_named_by_its_source_text_and_never_by_an_invented_unit() {
+    // A splice or `Self` is not known where the quotation is written. It is held
+    // to the constraint that governs it, and an error names it as written.
+    let source = r#"
+use core::meta::{Code, Ty, TyList, Type}
+
+struct Hk<F, U> where F: * -> * { val: F<U> }
+trait Shape { type Elem }
+
+const fn splice_as_constructor(_ h: Type) -> Code<Ty> { quote type { Hk<${h}, u8> } }
+const fn fragment_as_constructor(_ t: Code<Ty>) -> Code<Ty> { quote type { Hk<${t}, u8> } }
+const fn destination_as_constructor() -> Code<Ty> { quote type { Hk<Self, u8> } }
+const fn destination_member_as_constructor() -> Code<Ty> { quote type { Hk<Self::Elem, u8> } }
+const fn splice_in_star() -> Code<Ty> { quote type { Option<Self> } }
+const fn qualified_destination() -> Code<Ty> { quote type { <Self as Shape>::Elem } }
+const fn qualified_in_list(_ h: Type) -> Code<TyList> { quote type { <${h} as Shape>::Elem, Self } }
+"#;
+    let diags = diags_of(
+        source,
+        &[
+            "splice_as_constructor",
+            "fragment_as_constructor",
+            "destination_as_constructor",
+            "destination_member_as_constructor",
+            "splice_in_star",
+            "qualified_destination",
+            "qualified_in_list",
+        ],
+    );
+    let names = ["${h}", "${t}", "Self", "Self::Elem"];
+    for ((name, text), written) in diags.iter().take(4).zip(names) {
+        assert_eq!(text.matches("error[3-0001]").count(), 1, "{name}: {text}");
+        assert!(
+            text.contains(&format!(
+                "expected `(* -> *)` kind, but `{written}` has `*` kind"
+            )),
+            "{name}: {text}"
+        );
+        assert!(!text.contains("`()`"), "{name}: {text}");
+    }
+    for (name, text) in diags.iter().skip(4) {
+        assert!(text.is_empty(), "{name}: {text}");
+    }
+}

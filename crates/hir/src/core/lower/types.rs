@@ -4,19 +4,28 @@ use parser::ast::{self, prelude::*};
 use super::FileLowerCtxt;
 use crate::core::hir_def::{
     AssocTypeGenericArg, AuthoredFieldType, AuthoredScope, Body, GenericArg, GenericArgListId,
-    IdentId, ItemKind, Partial, PathId, PathKind, TraitRefId, TupleTypeId, TypeGenericArg, TypeId,
-    TypeKind, TypeMode, params::ConstGenericArg,
+    IdentId, ItemKind, Partial, PathId, PathKind, QuotePlaceholderRole, TraitRefId, TupleTypeId,
+    TypeGenericArg, TypeId, TypeKind, TypeMode, params::ConstGenericArg,
 };
 
 impl<'db> TypeId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Type) -> Self {
-        if ctxt.writer_side_types
-            && (matches!(ast.kind(), ast::TypeKind::QuoteHole(_)) || starts_with_self(&ast))
-        {
-            return TypeId::new(
-                ctxt.db(),
-                TypeKind::Tuple(TupleTypeId::new(ctxt.db(), Vec::new())),
-            );
+        if ctxt.writer_side_types {
+            // Where the quotation is written a splice and the destination are
+            // not known: each is a placeholder named by its own text and held to
+            // the constraint that governs it, never a type the author did not write.
+            let role = if matches!(ast.kind(), ast::TypeKind::QuoteHole(_)) {
+                Some(QuotePlaceholderRole::Splice)
+            } else if starts_with_self(&ast) {
+                Some(QuotePlaceholderRole::Destination)
+            } else {
+                None
+            };
+            if let Some(role) = role {
+                let text = ast.syntax().text().to_string();
+                let name = IdentId::new(ctxt.db(), text.trim().to_string());
+                return TypeId::new(ctxt.db(), TypeKind::QuotePlaceholder(name, role));
+            }
         }
         let kind = match ast.kind() {
             ast::TypeKind::QuoteHole(hole) => match ctxt.current_hole(hole.syntax().text_range()) {
@@ -484,6 +493,7 @@ fn bind_type_to_scope_with_params<'db>(
         ),
         // Already bound in its record's declaration.
         TypeKind::AuthoredField(field) => TypeKind::AuthoredField(field),
+        TypeKind::QuotePlaceholder(name, role) => TypeKind::QuotePlaceholder(name, role),
     };
     TypeId::new(db, kind)
 }

@@ -54,7 +54,10 @@ impl<'db> TypeId<'db> {
             TypeKind::AuthoredField(field) => field
                 .bound_type(db)
                 .is_some_and(|ty| ty.mentions_maybe_mut(db)),
-            TypeKind::Primitive(..) | TypeKind::Never | TypeKind::TraitFamily(_) => false,
+            TypeKind::Primitive(..)
+            | TypeKind::Never
+            | TypeKind::TraitFamily(_)
+            | TypeKind::QuotePlaceholder(..) => false,
         }
     }
 
@@ -126,6 +129,7 @@ impl<'db> TypeId<'db> {
             TypeKind::AuthoredField(field) => field
                 .bound_type(db)
                 .map_or_else(|| "<missing>".into(), |ty| ty.pretty_print(db)),
+            TypeKind::QuotePlaceholder(name, _) => name.data(db).to_string(),
         }
     }
 }
@@ -162,6 +166,20 @@ pub enum TypeKind<'db> {
     Array(Partial<TypeId<'db>>, Partial<Body<'db>>),
     Never,
     AuthoredField(AuthoredFieldType<'db>),
+    /// A stand-in for what a quotation does not know where it is written: a
+    /// splice, or the destination's `Self`. It is printed by its source text
+    /// and carries the kind the quotation's current constraint gives it, never
+    /// a type the author did not write.
+    QuotePlaceholder(IdentId<'db>, QuotePlaceholderRole),
+}
+
+/// What a `TypeKind::QuotePlaceholder` stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuotePlaceholderRole {
+    /// A splice `${..}`: its kind is constrained by the operand.
+    Splice,
+    /// The destination's `Self` or one of its members: constrained by the subject.
+    Destination,
 }
 
 #[salsa::interned]

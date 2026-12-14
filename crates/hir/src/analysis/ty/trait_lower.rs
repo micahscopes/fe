@@ -188,7 +188,10 @@ pub(crate) fn raw_impl_self_key<'db>(
             HirTyKind::Tuple(tuple) => Some(ImplSelfKey::Prim(PrimTy::Tuple(tuple.data(db).len()))),
             HirTyKind::Array(..) => Some(ImplSelfKey::Prim(PrimTy::Array)),
             HirTyKind::AuthoredField(field) => lower(db, field.bound_type(db)?, scope),
-            HirTyKind::Primitive(..) | HirTyKind::Never | HirTyKind::TraitFamily(_) => None,
+            HirTyKind::Primitive(..)
+            | HirTyKind::Never
+            | HirTyKind::TraitFamily(_)
+            | HirTyKind::QuotePlaceholder(..) => None,
         }
     }
 

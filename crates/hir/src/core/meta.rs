@@ -1801,6 +1801,31 @@ pub(crate) fn names_destination(ty: &ast::Type) -> bool {
         .is_some_and(|segment| matches!(segment.kind(), Some(ast::PathSegmentKind::SelfTy(_))))
 }
 
+/// The kind a placeholder takes while a quotation is judged where it is written.
+///
+/// A splice's operand and the destination's subject are not known there, so each
+/// is held to the constraint that governs it today: the one kind
+/// `fragment_kind_admitted` admits for splices, which is also the kind the derive
+/// subject admission (`admit_type_application`) allows. A placeholder never
+/// takes a kind from anywhere else, and a kind error names the splice it came from.
+/// When the admitted kinds widen, this is the only function that changes.
+pub fn placeholder_kind<'db>(
+    role: crate::hir_def::QuotePlaceholderRole,
+) -> crate::analysis::ty::ty_def::Kind<'db> {
+    use crate::hir_def::QuotePlaceholderRole;
+    match role {
+        QuotePlaceholderRole::Splice | QuotePlaceholderRole::Destination => {
+            admitted_fragment_kind()
+        }
+    }
+}
+
+/// The kind `fragment_kind_admitted` admits, as a compiler kind: what a type
+/// fragment is held to where it is written (the expected kind in a refusal).
+pub fn admitted_fragment_kind<'db>() -> crate::analysis::ty::ty_def::Kind<'db> {
+    crate::analysis::ty::ty_def::Kind::Star
+}
+
 /// The kind of a type written in a quotation, lowered where it was written, as
 /// a type argument is, so that a constructor keeps its own kind.
 pub(crate) fn written_type_kind<'db>(
@@ -1808,6 +1833,16 @@ pub(crate) fn written_type_kind<'db>(
     scope: ScopeId<'db>,
     ty: crate::hir_def::TypeId<'db>,
 ) -> common::generation::FrozenTyKind {
+    freeze_kind(&written_ty(db, scope, ty).kind(db))
+}
+
+/// A type written in a quotation, lowered where it was written as a type
+/// argument is (so a constructor keeps its own kind).
+pub(crate) fn written_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    ty: crate::hir_def::TypeId<'db>,
+) -> TyId<'db> {
     use crate::analysis::{
         name_resolution::TypePosition,
         ty::{const_ty::ConstBodyLowering, trait_resolution::PredicateListId},
@@ -1820,7 +1855,7 @@ pub(crate) fn written_type_kind<'db>(
         TypePosition::GenericArg,
         ConstBodyLowering::Eager,
     );
-    freeze_kind(&lowered.kind(db))
+    lowered
 }
 
 pub fn code_kind_from_ty<'db>(
@@ -3743,5 +3778,14 @@ mod fragment_kind_tests {
         assert!(!fragment_kind_admitted(&carried));
         assert!(!fragment_kind_admitted(&freeze_kind(&higher)));
         assert!(!fragment_kind_admitted(&FrozenTyKind::Other));
+        // A placeholder takes the admitted kind and no other.
+        for role in [
+            crate::hir_def::QuotePlaceholderRole::Splice,
+            crate::hir_def::QuotePlaceholderRole::Destination,
+        ] {
+            assert!(fragment_kind_admitted(&freeze_kind(
+                &super::placeholder_kind(role)
+            )));
+        }
     }
 }

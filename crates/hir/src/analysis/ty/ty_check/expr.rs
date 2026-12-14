@@ -634,17 +634,26 @@ impl<'db> TyChecker<'db> {
                             for diag in errors {
                                 self.push_diag(diag);
                             }
-                        } else if !crate::core::meta::fragment_kind_admitted(
-                            &crate::core::meta::written_type_kind(
-                                self.db,
-                                self.env.scope(),
-                                hir_ty,
-                            ),
-                        ) {
-                            refused = true;
-                            self.push_diag(TyDiagCollection::from(TyLowerDiag::ExpectedStarKind(
-                                span.into(),
-                            )));
+                        } else {
+                            // The twin of a handwritten `type S = Option`: the code and
+                            // the kinds are the same, the expected kind being the one
+                            // `fragment_kind_admitted` admits.
+                            let given =
+                                crate::core::meta::written_ty(self.db, self.env.scope(), hir_ty);
+                            if !given.has_invalid(self.db)
+                                && !crate::core::meta::fragment_kind_admitted(
+                                    &crate::core::meta::freeze_kind(&given.kind(self.db)),
+                                )
+                            {
+                                refused = true;
+                                self.push_diag(TyDiagCollection::from(
+                                    TyLowerDiag::InvalidTypeArgKind {
+                                        span: span.into(),
+                                        expected: Some(crate::core::meta::admitted_fragment_kind()),
+                                        given,
+                                    },
+                                ));
+                            }
                         }
                     }
                     if refused {
