@@ -37,21 +37,25 @@
 //!
 //! This module keeps that true by construction. The only operation that makes
 //! a list share storage with another list, [`PersistentList::concat`], takes a
-//! [`Debit`], and a `Debit` can only be made by [`Debit::charge`], which
-//! debits an [`ExpansionLedger`] (a budget that really refuses when it is
-//! used up). `concat` checks that the amount debited covers the length of the
-//! result and panics otherwise. Everything else that is public builds lists
-//! that cannot be longer than their stored size ([`PersistentList::new`],
-//! [`PersistentList::singleton`], `FromIterator`, `From<Vec<T>>`), keeps the
-//! length of an existing list (`clone`, [`PersistentList::try_map`]), or reads
-//! a list. A list longer than its stored size can therefore only exist if the
-//! amount of its length was debited from some ledger when it was built.
+//! [`Debit`]. A `Debit` has no public constructor and no trait to implement:
+//! the only way to get one is [`StepMeter::charge`], which adds the amount to a
+//! counter with a checked addition and refuses, leaving the counter unchanged,
+//! when the total would pass the limit. `concat` checks that the amount
+//! debited covers the length of the result and panics otherwise. Everything
+//! else that is public builds lists that cannot be longer than their stored
+//! size ([`PersistentList::new`], [`PersistentList::singleton`],
+//! `FromIterator`, `From<Vec<T>>`), keeps the length of an existing list
+//! (`clone`, [`PersistentList::try_map`]), or reads a list. A list longer than
+//! its stored size can therefore only exist if its length was added to a
+//! counter, under a limit, when it was built.
 //!
-//! What this does not do: it does not decide what the ledger is. The evaluator
-//! (`fe-hir`, `ItemCode::append` and `push_init`) debits the compile-time step
-//! counter, and charges the same amounts as before. Code that implements
-//! `ExpansionLedger` with a ledger that never refuses has chosen to bypass the
-//! limit, and nothing here can prevent it.
+//! In the compiler the counter is the evaluator's own step count and the limit
+//! its step limit (`ItemCode::append` and `push_init`, which charge the same
+//! amounts as before). A caller outside the evaluator can make its own meter
+//! over its own counter, which then bounds the lists it builds by the limit it
+//! chose; a limit of `usize::MAX` is the same decision as raising the step
+//! limit of the evaluator to `usize::MAX`, and the bound below then holds in
+//! terms of that limit and is not a practical one.
 //!
 //! **The bound depends on the charging rule.** If the charge for the expanded
 //! size of a code list is ever replaced by something sublinear in the number
@@ -101,75 +105,50 @@ impl fmt::Display for ListTooLong {
 
 impl std::error::Error for ListTooLong {}
 
-/// A budget from which the expanded size of a list is paid. Implementing it
-/// states that `debit` really consumes the budget and refuses when it is used
-/// up; see the module documentation.
-pub trait ExpansionLedger {
-    /// The refusal of a debit: the budget is exhausted.
-    type Error;
+/// A [`StepMeter`] refused a charge: the total would pass its limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BudgetExceeded;
 
-    /// Takes `amount` from the budget, or refuses and takes nothing.
-    fn debit(&mut self, amount: usize) -> Result<(), Self::Error>;
+/// A counting budget over a counter owned by the caller: a number of steps
+/// used so far and the limit the total may not pass. The evaluator builds one
+/// over its own step count each time it charges for a code list.
+#[derive(Debug)]
+pub struct StepMeter<'a> {
+    used: &'a mut usize,
+    limit: usize,
 }
 
-/// The proof that `amount` was taken from an [`ExpansionLedger`]. Only
-/// [`Debit::charge`] makes one, and [`PersistentList::concat`] consumes it, so
-/// one debit pays for one concatenation.
+impl<'a> StepMeter<'a> {
+    pub fn new(used: &'a mut usize, limit: usize) -> Self {
+        Self { used, limit }
+    }
+
+    /// Adds `amount` to the counter if the total stays within the limit and
+    /// returns the [`Debit`] that proves it. Otherwise nothing is added and
+    /// the counter is unchanged. This is the only way to make a [`Debit`].
+    pub fn charge(&mut self, amount: usize) -> Result<Debit, BudgetExceeded> {
+        let total = self
+            .used
+            .checked_add(amount)
+            .filter(|total| *total <= self.limit)
+            .ok_or(BudgetExceeded)?;
+        *self.used = total;
+        Ok(Debit { amount })
+    }
+}
+
+/// The proof that `amount` was added to a [`StepMeter`]'s counter. It cannot
+/// be made any other way, and [`PersistentList::concat`] consumes it, so one
+/// charge pays for one concatenation.
 #[derive(Debug)]
 pub struct Debit {
     amount: usize,
 }
 
 impl Debit {
-    /// Debits `amount` from `ledger`, or returns the ledger's refusal.
-    pub fn charge<L: ExpansionLedger>(ledger: &mut L, amount: usize) -> Result<Self, L::Error> {
-        ledger.debit(amount)?;
-        Ok(Self { amount })
-    }
-
-    /// The amount that was debited.
+    /// The amount that was charged.
     pub fn amount(&self) -> usize {
         self.amount
-    }
-}
-
-/// A plain counting budget: refuses a debit that would take the total past the
-/// limit. For callers that have no budget of their own, such as tests.
-#[derive(Clone, Debug)]
-pub struct StepLedger {
-    limit: usize,
-    used: usize,
-}
-
-/// A [`StepLedger`] refused a debit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LedgerExhausted;
-
-impl StepLedger {
-    pub const fn new(limit: usize) -> Self {
-        Self { limit, used: 0 }
-    }
-
-    /// A ledger that only refuses a total beyond `usize::MAX`.
-    pub const fn unlimited() -> Self {
-        Self::new(usize::MAX)
-    }
-
-    pub fn used(&self) -> usize {
-        self.used
-    }
-}
-
-impl ExpansionLedger for StepLedger {
-    type Error = LedgerExhausted;
-
-    fn debit(&mut self, amount: usize) -> Result<(), LedgerExhausted> {
-        self.used = self
-            .used
-            .checked_add(amount)
-            .filter(|used| *used <= self.limit)
-            .ok_or(LedgerExhausted)?;
-        Ok(())
     }
 }
 
