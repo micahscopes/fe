@@ -40,11 +40,11 @@ use hir::{
             ty_check::{
                 AuthoredOperation, BodyOwner, check_func_body, check_impl_trait_const_bodies,
             },
-            ty_def::TyId,
+            ty_def::{ConstAbort, TyId},
         },
     },
     core::meta::{NativeDeriveProvider, NativeDeriveProviderError, TypeHandle},
-    hir_def::{HirIngot, ImplTrait, ItemKind},
+    hir_def::{Expr, HirIngot, ImplTrait, ItemKind, Partial},
     span::LazySpan,
 };
 use parser::ast::{self, prelude::*};
@@ -472,12 +472,41 @@ fn two_span_pending_error<'db>(
     )
 }
 
+/// A provider's first call supplies the inputs to the failing evaluation.
+fn provider_input_span<'db>(
+    db: &'db DriverDataBase,
+    owner: BodyOwner<'db>,
+    origin: SemOrigin<'db>,
+) -> Option<(Span, &'static str)> {
+    let body = owner.body(db)?;
+    let SemOrigin::Expr(expr) = origin else {
+        return None;
+    };
+    let args = match expr.data(db, body) {
+        Partial::Present(Expr::Call(_, args) | Expr::MethodCall(_, _, _, args)) => args,
+        _ => return None,
+    };
+    if let [arg] = args.as_slice() {
+        return Some((
+            arg.expr.span(body).resolve(db)?,
+            "provider input supplied here",
+        ));
+    }
+    Some((expr.span(body).resolve(db)?, "provider called helper here"))
+}
+
 fn evaluation_error<'db>(
     db: &'db DriverDataBase,
     mut owner: BodyOwner<'db>,
     error: &CtfeError<'db>,
     fallback: GenerationError,
+    destination: GenerationDestination,
 ) -> GenerationError {
+    let provider_owner = owner;
+    let first_call = match error {
+        CtfeError::CalleeError { origin, .. } => Some(*origin),
+        _ => None,
+    };
     let mut error = error;
     let mut library_call = None;
     while let CtfeError::CalleeError {
@@ -565,6 +594,43 @@ fn evaluation_error<'db>(
         );
     }
 
+    if destination == GenerationDestination::Module
+        && let CtfeError::Aborted {
+            origin,
+            abort: ConstAbort::PanicWithValue(_),
+            payload,
+        } = error
+    {
+        let cause = match payload {
+            Some(payload) => format!("provider evaluation panicked with value {payload}"),
+            None => "provider evaluation panicked with a value (payload omitted)".into(),
+        };
+        let primary = resolve_origin_span(owner, *origin);
+        let mut labels = vec![SubDiagnostic::new(
+            LabelStyle::Primary,
+            String::new(),
+            primary.clone(),
+        )];
+        if let Some((span, label)) =
+            provider_input_span(db, provider_owner, first_call.unwrap_or(*origin))
+            && primary.as_ref() != Some(&span)
+        {
+            labels.push(SubDiagnostic::new(
+                LabelStyle::Secondary,
+                label.into(),
+                Some(span),
+            ));
+        }
+        let diagnostic = CompleteDiagnostic::new(
+            Severity::Error,
+            cause,
+            labels,
+            vec![],
+            GlobalErrorCode::new(DiagnosticPass::Derive, 0),
+        );
+        return diagnostic_error(db, &[diagnostic], fallback);
+    }
+
     let (origin, cause) = match error {
         CtfeError::AssertionFailed { origin, message } => {
             let mut cause = "assertion failed during provider evaluation".to_string();
@@ -575,7 +641,7 @@ fn evaluation_error<'db>(
             cause.push_str("\nMake this condition true for the requesting type.");
             (*origin, cause)
         }
-        CtfeError::Aborted { origin, abort } => (
+        CtfeError::Aborted { origin, abort, .. } => (
             *origin,
             format!(
                 "provider evaluation {}. Return item code on this path.",
@@ -2219,9 +2285,16 @@ fn evaluate_provider_instance<'db>(
     let value = match evaluated.outcome {
         EvalOutcome::Ready(value) => value,
         EvalOutcome::Failed(cause) => {
+            let destination = if derive_input.is_some() {
+                GenerationDestination::DerivedImpl
+            } else {
+                GenerationDestination::Module
+            };
             let fallback = error(range, "provider evaluation could not complete".into());
             let failure = match &cause {
-                EvalFailure::Ctfe(cause) => evaluation_error(db, owner, cause, fallback),
+                EvalFailure::Ctfe(cause) => {
+                    evaluation_error(db, owner, cause, fallback, destination)
+                }
                 EvalFailure::Invariant { origin, .. } => {
                     if let Some(span) = span_for_origin_from_body(db, owner.body(db), *origin) {
                         GenerationError::simple(
@@ -2233,11 +2306,6 @@ fn evaluate_provider_instance<'db>(
                         fallback
                     }
                 }
-            };
-            let destination = if derive_input.is_some() {
-                GenerationDestination::DerivedImpl
-            } else {
-                GenerationDestination::Module
             };
             return Err(failure.with_request(url, range, destination));
         }

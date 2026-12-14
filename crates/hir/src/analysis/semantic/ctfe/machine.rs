@@ -99,6 +99,8 @@ pub enum CtfeError<'db> {
     Aborted {
         origin: SemOrigin<'db>,
         abort: ConstAbort<'db>,
+        /// Bounded value text for diagnostics that can report a panic payload.
+        payload: Option<String>,
     },
     InvalidOperation {
         origin: SemOrigin<'db>,
@@ -735,6 +737,87 @@ impl<'db> CtfeConstValue<'db> {
                     .collect::<Vec<_>>()
                     .into_boxed_slice(),
             ),
+        }
+    }
+
+    fn panic_payload(&self, db: &'db dyn HirAnalysisDb) -> Option<String> {
+        self.render_panic_payload(db, 8, &mut 32)
+    }
+
+    fn render_panic_payload(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        depth: usize,
+        remaining: &mut usize,
+    ) -> Option<String> {
+        if depth == 0 || *remaining == 0 {
+            return None;
+        }
+        // Check the shallow expansion budget before copying interned children.
+        // Never render a description, name handle, reflected type or quote.
+        if let CtfeConstKind::Interned(value) = self.kind {
+            let children = match value.value().value(db) {
+                SemConstValue::Tuple { elems, .. } | SemConstValue::Array { elems, .. } => elems,
+                SemConstValue::Struct { fields, .. } | SemConstValue::Enum { fields, .. } => fields,
+                _ => return None,
+            };
+            if children.len() >= *remaining
+                || children.iter().any(|child| match child.value(db) {
+                    SemConstValue::Scalar {
+                        value: SemConstScalar::Bytes(bytes),
+                        ..
+                    } => bytes.len() > 64,
+                    SemConstValue::Scalar {
+                        value: SemConstScalar::Int { value },
+                        ..
+                    } => value.bits() > 256,
+                    _ => false,
+                })
+            {
+                return None;
+            }
+            return Self::expand_sem_const_shallow(db, value)
+                .render_panic_payload(db, depth, remaining);
+        }
+        *remaining -= 1;
+        let mut render_children = |children: &[CtfeConstValue<'db>]| -> Option<String> {
+            if children.len() > *remaining {
+                return None;
+            }
+            let children = children
+                .iter()
+                .map(|child| child.render_panic_payload(db, depth - 1, remaining))
+                .collect::<Option<Vec<_>>>()?;
+            Some(children.join(", "))
+        };
+        match &self.kind {
+            CtfeConstKind::Unit => Some("()".into()),
+            CtfeConstKind::Bool(value) => Some(value.to_string()),
+            CtfeConstKind::Int { value, .. } => match value {
+                CtfeInt::Big(value) if value.bits() > 256 => None,
+                _ => Some(value.to_bigint().to_string()),
+            },
+            CtfeConstKind::Bytes { bytes, .. } if bytes.len() <= 64 => {
+                let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                Some(format!("0x{hex}"))
+            }
+            CtfeConstKind::Tuple { elems, .. } => {
+                let fields = render_children(elems)?;
+                let comma = if elems.len() == 1 { "," } else { "" };
+                Some(format!("({fields}{comma})"))
+            }
+            CtfeConstKind::Array { elems, .. } => Some(format!("[{}]", render_children(elems)?)),
+            CtfeConstKind::Struct { fields, .. } => {
+                Some(format!("struct({})", render_children(fields)?))
+            }
+            CtfeConstKind::Enum {
+                variant, fields, ..
+            } => Some(format!(
+                "variant #{}({})",
+                variant.0,
+                render_children(fields)?
+            )),
+            _ => None,
         }
     }
 
@@ -2002,19 +2085,25 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 self.eval_bit_count(false, result_ty, args, origin)
             }
             Some(CtfeExternIntrinsic::Abort(kind)) => {
+                let mut payload = None;
                 let abort = match (kind, args) {
                     (AbortIntrinsic::Panic, []) => ConstAbort::Panic,
                     (AbortIntrinsic::PanicCode, [code]) => {
                         ConstAbort::PanicCode(self.expect_u256_const(code, origin)?)
                     }
                     (AbortIntrinsic::PanicWithValue, [value]) => {
+                        payload = value.panic_payload(self.db);
                         ConstAbort::PanicWithValue(value.ty(self.db))
                     }
                     (AbortIntrinsic::Todo, []) => ConstAbort::Todo,
                     (AbortIntrinsic::RevertEmpty, []) => ConstAbort::RevertEmpty,
                     _ => return Err(CtfeError::NotConstEvaluable { origin }.into()),
                 };
-                Err(CtfeError::Aborted { origin, abort })
+                Err(CtfeError::Aborted {
+                    origin,
+                    abort,
+                    payload,
+                })
             }
             Some(CtfeExternIntrinsic::SizeOf) => {
                 return self.eval_intrinsic_size_of(instance, result_ty, args, origin);
