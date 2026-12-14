@@ -636,10 +636,10 @@ fn a_debit_can_only_be_made_by_the_meter_and_no_trait_can_stand_in_for_it() {
     for (at, _) in source.match_indices("pub fn ") {
         let signature = &source[at..];
         let signature = &signature[..signature.find(" {").unwrap_or(signature.len())];
-        if let Some((name, returns)) = signature["pub fn ".len()..].split_once("->") {
-            if returns.contains("Debit") {
-                returning.push(name.split('(').next().unwrap().trim().to_string());
-            }
+        if let Some((name, returns)) = signature["pub fn ".len()..].split_once("->")
+            && returns.contains("Debit")
+        {
+            returning.push(name.split('(').next().unwrap().trim().to_string());
         }
     }
     assert_eq!(returning, ["charge"], "public functions returning a Debit");
