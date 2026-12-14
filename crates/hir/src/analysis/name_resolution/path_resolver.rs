@@ -628,34 +628,43 @@ pub(crate) fn resolve_type_path_definition<'db>(
     scope: ScopeId<'db>,
 ) -> Option<NameResKind<'db>> {
     let mut parent_scope = None;
-    for segment_idx in 0..path.len(db) {
+    let len = path.len(db);
+    for segment_idx in 0..len {
         let segment = path.segment(db, segment_idx)?;
-        if let PathKind::BoundItem { item, .. } = segment.kind(db) {
+        let kind = segment.kind(db);
+        if let PathKind::BoundItem { item, .. } = kind {
             let item = item.resolve(db);
-            if segment_idx + 1 == path.len(db) {
+            if segment_idx + 1 == len {
                 return Some(NameResKind::Scope(item));
             }
             parent_scope = Some(item);
             continue;
         }
         if segment_idx == 0
-            && let PathKind::BoundIngot { scope, .. } = segment.kind(db)
+            && let PathKind::BoundIngot { scope, .. } = kind
         {
             parent_scope = Some(scope.ingot(db).root_mod(db).scope());
             continue;
         }
-        if !matches!(
-            segment.kind(db),
-            PathKind::Ident { .. } | PathKind::InScope { .. }
-        ) {
+        if !matches!(kind, PathKind::Ident { .. } | PathKind::InScope { .. }) {
             return None;
         }
-        let query_scope =
-            parent_scope.unwrap_or_else(|| segment.hygiene_scope(db).unwrap_or(scope));
-        let (bucket, _) =
-            path_name_bucket(db, segment, query_scope, |query| resolve_query(db, query));
+        let facts = QuoteFacts::of(db, segment);
+        let query_scope = parent_scope.unwrap_or_else(|| match facts {
+            QuoteFacts::Absent => scope,
+            QuoteFacts::Unknown => segment.hygiene_scope(db).unwrap_or(scope),
+        });
+        let (bucket, _) = path_name_bucket(
+            db,
+            segment,
+            kind.ident(db),
+            segment_idx == 0,
+            facts,
+            query_scope,
+            |query| resolve_query(db, query),
+        );
         let resolved = bucket.pick(NameDomain::TYPE).as_ref().ok()?;
-        if segment_idx + 1 == path.len(db) {
+        if segment_idx + 1 == len {
             return Some(resolved.kind);
         }
         parent_scope = resolved.scope();
@@ -663,26 +672,45 @@ pub(crate) fn resolve_type_path_definition<'db>(
     None
 }
 
-/// Makes the query for the last segment of `path` in `scope`. Only a path's
-/// first segment is looked up in lexical parents and external ingots.
-fn make_query<'db>(
+/// Makes the query for the last segment of `path`, written `ident`, in
+/// `scope`. Only a path's first segment (`is_root`) is looked up in lexical
+/// parents and external ingots.
+fn segment_query<'db>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,
+    ident: Partial<IdentId<'db>>,
+    is_root: bool,
+    facts: QuoteFacts,
     scope: ScopeId<'db>,
 ) -> EarlyNameQueryId<'db> {
-    let directive = if path.segment_index(db) != 0 {
+    let directive = if !is_root {
         QueryDirective::new().disallow_external().disallow_lex()
-    } else if path.hygiene_scope(db).is_some() {
+    } else if facts == QuoteFacts::Unknown && path.hygiene_scope(db).is_some() {
         QueryDirective::new().disallow_enclosing_item_bindings()
     } else {
         QueryDirective::new()
     };
 
-    let name = path
-        .ident(db)
+    let name = ident
         .to_opt()
         .unwrap_or_else(|| IdentId::new(db, "_".to_string()));
     EarlyNameQueryId::new(db, name, scope, directive)
+}
+
+/// Makes the query for the last segment of `path` in `scope`.
+fn make_query<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    scope: ScopeId<'db>,
+) -> EarlyNameQueryId<'db> {
+    segment_query(
+        db,
+        path,
+        path.ident(db),
+        path.parent(db).is_none(),
+        QuoteFacts::Unknown,
+        scope,
+    )
 }
 
 /// A syntactically local name can be a value or an import whose domain becomes
@@ -691,11 +719,18 @@ fn make_query<'db>(
 fn path_name_bucket<'db>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,
+    ident: Partial<IdentId<'db>>,
+    is_root: bool,
+    facts: QuoteFacts,
     scope: ScopeId<'db>,
     resolve: impl Fn(EarlyNameQueryId<'db>) -> &'db NameResBucket<'db>,
 ) -> (&'db NameResBucket<'db>, Option<AuthoredScope<'db>>) {
-    let query = make_query(db, path, scope);
-    let Some(origin) = path.local_quote_origin(db) else {
+    let query = segment_query(db, path, ident, is_root, facts, scope);
+    let origin = match facts {
+        QuoteFacts::Absent => None,
+        QuoteFacts::Unknown => path.local_quote_origin(db),
+    };
+    let Some(origin) = origin else {
         return (resolve(query), None);
     };
     let local = EarlyNameQueryId::new(
@@ -1028,10 +1063,33 @@ pub(crate) fn resolve_path_with_minter<'db>(
     .map(|(res, _)| res)
 }
 
+/// Whether a segment carries quotation facts. `Absent` holds only when the
+/// segment has no local quote origin and its root names no authored scope, so
+/// its `hygiene_scope` is `None`. Both are interned reads that record no query
+/// dependency, so an `Absent` segment skips the checks that consult them.
+/// `Unknown` reads them from the path as before.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum QuoteFacts {
+    Absent,
+    #[default]
+    Unknown,
+}
+
+impl QuoteFacts {
+    fn of<'db>(db: &'db dyn HirAnalysisDb, path: PathId<'db>) -> Self {
+        if path.local_quote_origin(db).is_none() && path.hygiene_root(db).is_none() {
+            Self::Absent
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SegmentVisibility {
     assoc_trait_nameable: bool,
     binding_visibility: Option<bool>,
+    quote_facts: QuoteFacts,
 }
 
 /// Returns `(path, defined_at)` if the resolved path segment `reso` is not
@@ -1053,7 +1111,9 @@ pub(crate) fn segment_visibility_error<'db>(
         return None;
     }
     let visible = visibility.binding_visibility.unwrap_or_else(|| {
-        if path.hygiene_scope(db).is_some() || path.local_quote_origin(db).is_some() {
+        let quoted = visibility.quote_facts == QuoteFacts::Unknown
+            && (path.hygiene_scope(db).is_some() || path.local_quote_origin(db).is_some());
+        if quoted {
             reso.is_segment_visible_to(db, path, viewer)
         } else {
             reso.is_visible_to(db, viewer)
@@ -1169,7 +1229,11 @@ where
     F: FnMut(PathId<'db>, &PathRes<'db>, SegmentVisibility),
 {
     let is_trait = |kind| matches!(kind, NameResKind::Scope(ScopeId::Item(ItemKind::Trait(_))));
-    let query_scope = path.hygiene_scope(db).unwrap_or(scope);
+    let facts = QuoteFacts::of(db, path);
+    let query_scope = match facts {
+        QuoteFacts::Absent => scope,
+        QuoteFacts::Unknown => path.hygiene_scope(db).unwrap_or(scope),
+    };
     let definition = resolve_type_path_definition(db, path, query_scope);
     if let Some(outer) =
         definition.and_then(|definition| shadowed_trait(db, path, query_scope, definition))
@@ -1187,11 +1251,14 @@ where
         });
     }
 
-    let path = match definition {
-        Some(kind) if !is_trait(kind) => path
-            .with_generic_args(db, crate::hir_def::GenericArgListId::none(db))
-            .unwrap_or(path),
-        _ => path,
+    let (path, facts) = match definition {
+        Some(kind) if !is_trait(kind) => {
+            let path = path
+                .with_generic_args(db, crate::hir_def::GenericArgListId::none(db))
+                .unwrap_or(path);
+            (path, QuoteFacts::of(db, path))
+        }
+        _ => (path, facts),
     };
     let mut obs = |p: PathId<'db>, res: &mut PathRes<'db>, visible: SegmentVisibility| {
         observer(p, res, visible);
@@ -1222,6 +1289,7 @@ where
         resolve_tail_as_value: false,
         is_tail: true,
         reports,
+        quote_facts: facts,
     };
     let mut assoc_trait_nameable = false;
     let mut name_res = None;
@@ -1242,8 +1310,8 @@ where
         .unwrap_or(query_scope);
     let quoted = suffix_producer.is_some()
         || authored_root.is_some()
-        || path.hygiene_scope(db).is_some()
-        || path.local_quote_origin(db).is_some();
+        || (facts == QuoteFacts::Unknown
+            && (path.hygiene_scope(db).is_some() || path.local_quote_origin(db).is_some()));
     let binding_visibility = name_res
         .filter(|_| quoted)
         .map(|name| name.is_visible(db, visibility_scope));
@@ -1258,6 +1326,7 @@ where
                 SegmentVisibility {
                     assoc_trait_nameable,
                     binding_visibility,
+                    quote_facts: facts,
                 },
             );
             lowering_cx.record_resolution(path, res);
@@ -1475,6 +1544,7 @@ pub(crate) fn resolve_type_position_path_with_minter<'db>(
             .map(|(res, _)| res)
         })
         .transpose()?;
+    let quote_facts = QuoteFacts::of(db, path);
     let resolve_tail = |as_value, decided_by_value: &mut bool| {
         resolve_segment(
             db,
@@ -1489,6 +1559,7 @@ pub(crate) fn resolve_type_position_path_with_minter<'db>(
             None,
             None,
             None,
+            quote_facts,
         )
         .inspect(|res| lowering_cx.record_resolution(path, res))
     };
@@ -1807,7 +1878,11 @@ where
     } else {
         (None, None)
     };
-    let root_origin = path.local_quote_origin(db);
+    let quote_facts = QuoteFacts::of(db, path);
+    let root_origin = match quote_facts {
+        QuoteFacts::Absent => None,
+        QuoteFacts::Unknown => path.local_quote_origin(db),
+    };
     // Trait paths check the selected binding's visibility. Quoted module
     // paths also use the binding to find the producer for their suffix.
     let mut name_res = None;
@@ -1823,8 +1898,11 @@ where
         &mut false,
         track_assoc_trait.then_some(&mut assoc_trait_nameable),
         reports,
-        (root_origin.is_some() || suffix_producer.is_some() || path.hygiene_scope(db).is_some())
-            .then_some(&mut name_res),
+        (suffix_producer.is_some()
+            || (quote_facts == QuoteFacts::Unknown
+                && (root_origin.is_some() || path.hygiene_scope(db).is_some())))
+        .then_some(&mut name_res),
+        quote_facts,
     )?;
     let (name_res, authored_root) =
         name_res.map_or((None, None), |(name, origin)| (Some(name), origin));
@@ -1837,6 +1915,8 @@ where
         .map(|origin| origin.producer);
     let visibility_scope = if let Some(producer) = suffix_producer.or(authored_root) {
         Some(producer.resolve(db))
+    } else if quote_facts == QuoteFacts::Absent {
+        alias_producer.map(|_| scope)
     } else {
         path.hygiene_scope(db)
             .or_else(|| alias_producer.map(|_| scope))
@@ -1850,6 +1930,7 @@ where
         SegmentVisibility {
             assoc_trait_nameable,
             binding_visibility,
+            quote_facts,
         },
     );
     lowering_cx.record_resolution(path, &res);
@@ -1864,6 +1945,7 @@ struct SegmentResolveCx<'a, 'db> {
     resolve_tail_as_value: bool,
     is_tail: bool,
     reports: Option<&'a WrittenPathReports<'db>>,
+    quote_facts: QuoteFacts,
 }
 
 trait SegmentOutput<'db>: Sized {
@@ -1947,6 +2029,7 @@ fn resolve_segment<'db>(
     assoc_trait_nameable: Option<&mut bool>,
     reports: Option<&WrittenPathReports<'db>>,
     selected_name: Option<&mut Option<ResolvedBinding<'db>>>,
+    quote_facts: QuoteFacts,
 ) -> PathResolutionResult<'db, PathRes<'db>> {
     let cx = SegmentResolveCx {
         scope,
@@ -1955,6 +2038,7 @@ fn resolve_segment<'db>(
         resolve_tail_as_value,
         is_tail,
         reports,
+        quote_facts,
     };
     resolve_segment_inner::<PathRes<'db>>(
         db,
@@ -1991,11 +2075,13 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         lowering_cx,
         resolve_tail_as_value,
         is_tail,
+        quote_facts,
         ..
     } = cx;
+    let kind = path.kind(db);
     // A bound path names its item or ingot directly. Like every other
     // resolution it is reported to the observer by the caller.
-    if let PathKind::BoundItem { item, .. } = path.kind(db) {
+    if let PathKind::BoundItem { item, .. } = kind {
         let declaration = NameRes {
             kind: NameResKind::Scope(item.resolve(db)),
             domain: NameDomain::TYPE | NameDomain::VALUE,
@@ -2004,7 +2090,7 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         return Out::finish_name_res(db, declaration, path, cx);
     }
 
-    if let PathKind::BoundIngot { scope, .. } = path.kind(db) {
+    if let PathKind::BoundIngot { scope, .. } = kind {
         if path.parent(db).is_some() {
             return Err(PathResError::parse_err(path));
         }
@@ -2012,7 +2098,7 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
             scope.ingot(db).root_mod(db).scope(),
         )));
     }
-    if let PathKind::QualifiedType { type_, trait_ } = path.kind(db) {
+    if let PathKind::QualifiedType { type_, trait_ } = kind {
         if path.parent(db).is_some() {
             return Err(PathResError::new(
                 PathResErrorKind::InvalidPathSegment(PathRes::Ty(TyId::invalid(
@@ -2092,12 +2178,14 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         return Ok(Out::resolved(PathRes::Ty(qualified_ty)));
     }
 
-    let Some(ident) = path.ident(db).to_opt() else {
+    let Some(ident) = kind.ident(db).to_opt() else {
         return Err(PathResError::parse_err(path));
     };
 
     let parent_scope = if let Some(r) = parent_res.as_ref() {
         r.as_scope(db).unwrap_or(scope)
+    } else if quote_facts == QuoteFacts::Absent {
+        scope
     } else {
         path.hygiene_scope(db).unwrap_or(scope)
     };
@@ -2151,6 +2239,8 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         is_tail && resolve_tail_as_value,
         decided_by_value,
         selected_name,
+        ident,
+        quote_facts,
     )?;
     Out::finish_name_res(db, binding, path, cx)
 }
@@ -2166,9 +2256,19 @@ fn select_path_binding<'db>(
     prefer_value: bool,
     decided_by_value: &mut bool,
     selected_name: Option<&mut Option<ResolvedBinding<'db>>>,
+    ident: IdentId<'db>,
+    quote_facts: QuoteFacts,
 ) -> PathResolutionResult<'db, NameRes<'db>> {
-    let (bucket, authored_root) =
-        path_name_bucket(db, path, parent_scope, |query| resolve_query(db, query));
+    // `parent_res` is `None` exactly when `path` has no parent.
+    let (bucket, authored_root) = path_name_bucket(
+        db,
+        path,
+        Partial::Present(ident),
+        parent_res.is_none(),
+        quote_facts,
+        parent_scope,
+        |query| resolve_query(db, query),
+    );
     let value = prefer_value.then(|| bucket.pick(NameDomain::VALUE));
     let res = if let Some(Ok(res)) = value {
         *decided_by_value = true;
@@ -2218,6 +2318,7 @@ fn resolve_type_member<'db>(
         resolve_tail_as_value,
         is_tail,
         reports,
+        quote_facts: _,
     } = cx;
     let report_application = |index, cause: &InvalidCause<'db>| {
         if let Some(reports) = reports {

@@ -37,6 +37,18 @@ pub enum PathKind<'db> {
     },
 }
 
+impl<'db> PathKind<'db> {
+    pub fn ident(self, db: &'db dyn HirDb) -> Partial<IdentId<'db>> {
+        match self {
+            PathKind::Ident { ident, .. } => ident,
+            PathKind::BoundIngot { display, .. } => Partial::Present(display),
+            PathKind::BoundItem { display, .. } => display.ident(db),
+            PathKind::InScope { display, .. } => display.ident(db),
+            PathKind::QualifiedType { .. } => Partial::Absent,
+        }
+    }
+}
+
 impl<'db> PathId<'db> {
     pub fn new(db: &'db dyn HirDb, kind: PathKind<'db>, parent: Option<Self>) -> Self {
         Self::intern(db, kind, parent, None)
@@ -111,17 +123,21 @@ impl<'db> PathId<'db> {
         }
     }
 
-    pub fn hygiene_scope(self, db: &'db dyn HirDb) -> Option<super::scope_graph::ScopeId<'db>> {
-        if let Some(parent) = self.parent(db) {
-            parent.hygiene_scope(db)
-        } else {
-            match self.kind(db) {
-                PathKind::InScope { scope, .. } | PathKind::BoundIngot { scope, .. } => {
-                    Some(scope.resolve(db))
-                }
-                _ => None,
-            }
+    /// The authored scope written at the root of this path, unresolved. Only
+    /// interned reads are performed.
+    pub fn hygiene_root(self, db: &'db dyn HirDb) -> Option<super::AuthoredScope<'db>> {
+        let mut root = self;
+        while let Some(parent) = root.parent(db) {
+            root = parent;
         }
+        match root.kind(db) {
+            PathKind::InScope { scope, .. } | PathKind::BoundIngot { scope, .. } => Some(scope),
+            _ => None,
+        }
+    }
+
+    pub fn hygiene_scope(self, db: &'db dyn HirDb) -> Option<super::scope_graph::ScopeId<'db>> {
+        self.hygiene_root(db).map(|scope| scope.resolve(db))
     }
 
     pub fn local_ident(self, db: &'db dyn HirDb) -> Option<IdentId<'db>> {
@@ -263,13 +279,7 @@ impl<'db> PathId<'db> {
     }
 
     pub fn ident(self, db: &'db dyn HirDb) -> Partial<IdentId<'db>> {
-        match self.kind(db) {
-            PathKind::Ident { ident, .. } => ident,
-            PathKind::BoundIngot { display, .. } => Partial::Present(display),
-            PathKind::BoundItem { display, .. } => display.ident(db),
-            PathKind::InScope { display, .. } => display.ident(db),
-            PathKind::QualifiedType { .. } => Partial::Absent,
-        }
+        self.kind(db).ident(db)
     }
 
     pub fn generic_args(self, db: &'db dyn HirDb) -> GenericArgListId<'db> {
