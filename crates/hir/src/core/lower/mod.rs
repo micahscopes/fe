@@ -136,13 +136,20 @@ pub fn scope_graph<'db>(
 /// producer in another module. Lowering leaves those edges out, so that no
 /// module's lowering reads another module's lowered graph; linking reads the
 /// producer modules' lowered graphs only, which never wait for this module.
+///
+/// The linked graph is fetched only for a module whose lowering recorded
+/// foreign origins. Every other module reads its lowered graph with one query.
 pub(crate) fn linked_scope_graph<'db>(
     db: &'db dyn HirDb,
     top_mod: TopLevelMod<'db>,
 ) -> &'db ScopeGraph<'db> {
+    let lowered = scope_graph_impl(db, top_mod);
+    if lowered.foreign_origins.is_empty() {
+        return lowered;
+    }
     linked_scope_graph_impl(db, top_mod)
         .as_ref()
-        .unwrap_or_else(|| scope_graph_impl(db, top_mod))
+        .expect("a module with foreign origins has a linked graph")
 }
 
 #[salsa::tracked]
