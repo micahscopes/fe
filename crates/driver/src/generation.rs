@@ -277,6 +277,7 @@ impl GenerationError {
         } else if let Some((url, range)) = self.related_request() {
             let location = format_location(db, url, range);
             for diagnostic in &mut diagnostics {
+                relocate_into_fragments(db, url, range, diagnostic);
                 diagnostic
                     .notes
                     .push(format!("for the derive requested at {location}"));
@@ -308,6 +309,149 @@ impl GenerationError {
             GlobalErrorCode::new(DiagnosticPass::Derive, 0),
         )
     }
+}
+
+/// An error that generated code reports at a spliced type fragment is located
+/// at the text that wrote the fragment, as an error in an item quotation is
+/// located at its authored text. The splice stays named in a note, and the
+/// derive request in the note that follows it.
+///
+/// Only a label whose span is exactly a type splice that a request fills with a
+/// type fragment moves; it moves to the fragment's type, and again when that
+/// type is itself a splice of another fragment. The request's frozen plan is the
+/// whole of the evidence, so a splice that a different request fills differently
+/// is never confused with this one.
+fn relocate_into_fragments(
+    db: &DriverDataBase,
+    request_url: &url::Url,
+    request_range: parser::TextRange,
+    diagnostic: &mut CompleteDiagnostic,
+) {
+    let Some(request_file) = db.workspace().get(db, request_url) else {
+        return;
+    };
+    let Some(plan) = [Stage::ClosedInterface, Stage::Prepared]
+        .into_iter()
+        .find_map(|stage| {
+            common::generation::plans_for(db, request_file, stage)
+                .and_then(|plans| plans.members.get(&request_range))
+        })
+    else {
+        return;
+    };
+    for label in &mut diagnostic.sub_diagnostics {
+        let Some(span) = label.span.as_ref() else {
+            continue;
+        };
+        let Some(url) = span.file.url(db) else {
+            continue;
+        };
+        let mut at = (url, span.range);
+        let mut moved = false;
+        // A fragment may be a splice of another fragment; the nesting is finite.
+        for _ in 0..64 {
+            let Some(next) = [&plan.interface, &plan.body]
+                .into_iter()
+                .find_map(|code| fragment_of_splice(db, code, &at.0, at.1))
+            else {
+                break;
+            };
+            at = next;
+            moved = true;
+        }
+        if !moved {
+            continue;
+        }
+        let Some(file) = db.workspace().get(db, &at.0) else {
+            continue;
+        };
+        let original = span.clone();
+        label.span = Some(Span::new(file, at.1, SpanKind::Original));
+        if let Some(original_file) = original.file.url(db) {
+            diagnostic.notes.push(format!(
+                "the fragment is spliced at {}",
+                format_location(db, &original_file, original.range)
+            ));
+        }
+    }
+}
+
+/// The type that wrote the fragment which `code` splices at the hole at `range`
+/// of `url`, if there is one.
+fn fragment_of_splice(
+    db: &DriverDataBase,
+    code: &FrozenCode,
+    url: &url::Url,
+    range: parser::TextRange,
+) -> Option<(url::Url, parser::TextRange)> {
+    use common::generation::{FrozenCodeKind, FrozenHoleValue};
+    match code {
+        FrozenCode::Concat { parts, .. } => parts
+            .iter()
+            .find_map(|part| fragment_of_splice(db, part, url, range)),
+        FrozenCode::InitList(items) => items
+            .iter()
+            .find_map(|item| fragment_of_splice(db, item, url, range)),
+        FrozenCode::Template {
+            quote_file,
+            quote_range,
+            holes,
+            ..
+        } => {
+            if quote_file == url && quote_range.contains_range(range) {
+                let quote = quote_at(db, quote_file, *quote_range)?;
+                let hole_nodes = quote
+                    .syntax()
+                    .descendants()
+                    .filter(|node| {
+                        matches!(
+                            node.kind(),
+                            parser::SyntaxKind::QuoteHole
+                                | parser::SyntaxKind::QuoteHoleExpr
+                                | parser::SyntaxKind::QuoteHolePat
+                                | parser::SyntaxKind::QuoteHoleArm
+                                | parser::SyntaxKind::QuoteHoleType
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                for (node, value) in hole_nodes.iter().zip(holes) {
+                    if node.text_range() != range {
+                        continue;
+                    }
+                    if let FrozenHoleValue::Code(FrozenCode::Template {
+                        kind: FrozenCodeKind::Ty,
+                        quote_file: fragment_file,
+                        quote_range: fragment_range,
+                        ..
+                    }) = value
+                    {
+                        let fragment = quote_at(db, fragment_file, *fragment_range)?;
+                        let ty = fragment.type_list()?.into_iter().next()?;
+                        return Some((fragment_file.clone(), ty.syntax().text_range()));
+                    }
+                }
+            }
+            holes.iter().find_map(|value| match value {
+                FrozenHoleValue::Code(nested) => fragment_of_splice(db, nested, url, range),
+                _ => None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The quotation written at `range` of `url`.
+fn quote_at(
+    db: &DriverDataBase,
+    url: &url::Url,
+    range: parser::TextRange,
+) -> Option<ast::QuoteExpr> {
+    let file = db.workspace().get(db, url)?;
+    let (green, _) = parser::parse_source_file(file.text(db), parser::RecoveryMode::Recover);
+    parser::SyntaxNode::new_root(green)
+        .descendants()
+        .filter_map(ast::QuoteExpr::cast)
+        .find(|quote| quote.syntax().text_range() == range)
 }
 
 const BLOCKED_PROVIDER: &str = "it depends on a value that is not known where the header is written, such as a const parameter of a generic header";
@@ -1140,8 +1284,16 @@ fn member_diagnostic(
     url: &url::Url,
     impl_trait: ImplTrait<'_>,
     context: &str,
-    diagnostic: CompleteDiagnostic,
+    mut diagnostic: CompleteDiagnostic,
 ) -> GenerationError {
+    // The request's plan is installed while its generated interface is checked, so
+    // an error at a spliced fragment is located at the fragment here.
+    if impl_trait.derive_provider(db).is_some()
+        && let Some(request) = impl_trait.span().resolve(db)
+        && let Some(request_url) = request.file.url(db)
+    {
+        relocate_into_fragments(db, &request_url, request.range, &mut diagnostic);
+    }
     let range = diagnostic
         .first_span()
         .map_or_else(|| parser::TextRange::empty(0.into()), |span| span.range);
