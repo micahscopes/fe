@@ -226,6 +226,7 @@ mod authored {{ pub const n: u256 = 4 }}"
         assert!(!prepare_file(&mut db, control).unwrap());
         let hir = db.run_on_ingot(db.top_mod(control).ingot(&db));
         let report = hir.format_diags(&db);
+        drop(hir);
         assert_eq!(report.matches("error[").count(), ordinary_count, "{report}");
         assert_eq!(
             report.matches(&format!("error[{ordinary_code}]")).count(),
@@ -295,6 +296,7 @@ const fn read_input() -> u256 {
     let hir = db.run_on_ingot(db.top_mod(control).ingot(&db));
     assert!(!hir.has_errors(&db), "{}", hir.format_diags(&db));
     assert_const(&db, control, "5");
+    drop(hir);
 
     let file = add_file(
         &mut db,
