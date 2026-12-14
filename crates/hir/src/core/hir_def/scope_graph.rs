@@ -72,11 +72,14 @@ impl<'db> ScopeGraph<'db> {
 
     /// Returns the all edges outgoing from the given `scope`.
     pub fn edges(&self, scope: ScopeId<'db>) -> &IndexSet<ScopeEdge<'db>> {
-        let scope_data = self
-            .scopes
+        &self.scope(scope).edges
+    }
+
+    /// Returns the record of the given `scope`.
+    pub fn scope(&self, scope: ScopeId<'db>) -> &Scope<'db> {
+        self.scopes
             .get(&scope)
-            .unwrap_or_else(|| panic!("no scope entry for key: {scope:?}"));
-        &scope_data.edges
+            .unwrap_or_else(|| panic!("no scope entry for key: {scope:?}"))
     }
 
     /// Write a scope graph as a dot file format to given `w`.
@@ -305,22 +308,11 @@ impl<'db> ScopeId<'db> {
 
     /// Returns the parent scope of this scope.
     /// The parent scope is
-    /// 1. the lexical parent if it exists
-    /// 2. the parent module if 1. does not exist
+    /// 1. the publication parent of a generated item
+    /// 2. the lexical parent if 1. does not exist
+    /// 3. the parent module if 1. and 2. do not exist
     pub fn parent(self, db: &'db dyn HirDb) -> Option<Self> {
-        if let Some(publication) = self.data(db).publication_parent {
-            return Some(publication);
-        }
-        let mut super_dest = None;
-        for edge in self.edges(db) {
-            if let EdgeKind::Lex(_) = edge.kind {
-                return Some(edge.dest);
-            }
-            if let EdgeKind::Super(_) = edge.kind {
-                super_dest = Some(edge.dest);
-            }
-        }
-        super_dest
+        self.data(db).parent()
     }
 
     /// Returns the lexical parent scope of this scope.
@@ -548,6 +540,24 @@ impl<'db> Scope<'db> {
             vis,
             publication_parent: None,
         }
+    }
+
+    /// The parent scope: the publication parent of a generated item, else the
+    /// lexical parent, else the parent module.
+    pub fn parent(&self) -> Option<ScopeId<'db>> {
+        if let Some(publication) = self.publication_parent {
+            return Some(publication);
+        }
+        let mut super_dest = None;
+        for edge in &self.edges {
+            if let EdgeKind::Lex(_) = edge.kind {
+                return Some(edge.dest);
+            }
+            if let EdgeKind::Super(_) = edge.kind {
+                super_dest = Some(edge.dest);
+            }
+        }
+        super_dest
     }
 }
 
