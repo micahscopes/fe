@@ -40,6 +40,17 @@ pub struct ScopeGraph<'db> {
     pub quoted_top_mods: IndexMap<ItemKind<'db>, TopLevelMod<'db>>,
     /// Generated items whose lexical parent is a producer scope in another module.
     pub foreign_origins: Vec<(ScopeId<'db>, super::AuthoredScope<'db>)>,
+    /// Whether no scope of this graph has a published ancestor.
+    ///
+    /// Following parent scopes from any scope of the graph never visits a
+    /// scope with a publication parent or a body written under a quotation.
+    /// This holds exactly when the graph is rooted at a top-level module, no
+    /// scope in it has a publication parent and no body in it has quotation
+    /// frames. Parent scopes of such a graph stay within it or climb through
+    /// `super` edges to enclosing top-level modules, which are never
+    /// published and are not bodies. A graph rooted at a body is never
+    /// unpublished, because its root continues into another graph.
+    pub unpublished: bool,
 }
 
 impl<'db> ScopeGraph<'db> {
@@ -241,9 +252,14 @@ impl<'db> ScopeId<'db> {
     }
 
     pub fn is_in_published_item(self, db: &'db dyn HirDb) -> bool {
-        let mut scope = Some(self);
-        while let Some(current) = scope {
-            let data = current.data(db);
+        let graph = self.scope_graph(db);
+        if graph.unpublished {
+            return false;
+        }
+        // The graph of `self` is already read; later scopes may lie in others.
+        let mut current = self;
+        let mut data = graph.scope(self);
+        loop {
             if data.publication_parent.is_some() {
                 return true;
             }
@@ -252,9 +268,12 @@ impl<'db> ScopeId<'db> {
             {
                 return true;
             }
-            scope = data.parent();
+            let Some(parent) = data.parent() else {
+                return false;
+            };
+            current = parent;
+            data = current.data(db);
         }
-        false
     }
 
     pub fn syntax_top_mod(self, db: &'db dyn HirDb) -> TopLevelMod<'db> {

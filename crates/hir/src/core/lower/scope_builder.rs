@@ -122,6 +122,11 @@ impl<'db> ScopeGraphBuilder<'db> {
         use ItemKind::*;
 
         self.id_stack.pop();
+        if let Body(body) = item
+            && !body.quote_origins(self.db).frames.is_empty()
+        {
+            self.graph.has_quoted_body = true;
+        }
         if let Some(Some(quote_top_mod)) = self.quote_mod_stack.pop() {
             self.graph.quoted_top_mods.insert(item, quote_top_mod);
         }
@@ -689,6 +694,8 @@ struct IntermediateScopeGraph<'db> {
     quote_mods: Vec<TopLevelMod<'db>>,
     quoted_top_mods: common::indexmap::IndexMap<ItemKind<'db>, TopLevelMod<'db>>,
     foreign_origins: Vec<(NodeId, AuthoredScope<'db>)>,
+    /// Whether a body in the graph was written under a quotation.
+    has_quoted_body: bool,
 }
 
 impl<'db> IntermediateScopeGraph<'db> {
@@ -704,6 +711,14 @@ impl<'db> IntermediateScopeGraph<'db> {
             .collect();
         // The first scope entered is the root.
         let root = self.nodes[NodeId::new(0)].0;
+        // Every publication parent is set before the graph is built. A graph
+        // rooted at a body continues into the graph of its function.
+        let unpublished = matches!(root, ScopeId::Item(ItemKind::TopMod(_)))
+            && !self.has_quoted_body
+            && self
+                .nodes
+                .values()
+                .all(|(_, scope)| scope.publication_parent.is_none());
         for (from_node, edges) in self.edges {
             for (dest_node, kind) in edges {
                 let dest = self.nodes[dest_node].0;
@@ -727,6 +742,7 @@ impl<'db> IntermediateScopeGraph<'db> {
             quote_mods: self.quote_mods,
             quoted_top_mods: self.quoted_top_mods,
             foreign_origins,
+            unpublished,
         }
     }
 
