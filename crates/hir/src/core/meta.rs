@@ -2314,6 +2314,12 @@ pub fn native_derive_provider_type<'db>(
             return Err(NativeDeriveProviderError::InvalidProviderDeclaration);
         }
         "invalid derive provider type. Check its type and constant arguments"
+    } else if crate::analysis::ty::type_fn::contains_computed_application(db, ty) {
+        // Provider selection: the provider must be identifiable before either
+        // generation stage, so it is written as a concrete type or an alias of
+        // one. `ty` is lowered, not normalized, so a computed application
+        // written directly or reached through an alias is still visible here.
+        "the provider of a derive request must be written as a concrete type or an alias of one; a type computed by a type function cannot select a provider"
     } else if !ty.is_star_kind(db) {
         "derive provider type needs all of its type and constant arguments"
     } else {
