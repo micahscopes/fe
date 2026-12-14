@@ -10,14 +10,17 @@ use super::{
     },
     diagnostics::{TyDiagCollection, TyLowerDiag},
     shape::Shape,
-    subst::substitute_complete,
+    subst::ParameterSubst,
     trait_resolution::{PredicateListId, constraint::collect_candidate_constraints},
     ty_check::check_generic_default_body_types,
-    ty_def::{BorrowKind, InvalidCause, Kind, PrimTy, TyBase, TyData, TyId, TyParam},
+    ty_def::{
+        ArgumentFailure, ArgumentFailureOrigin, BorrowKind, InvalidCause, Kind, PrimTy, TyBase,
+        TyData, TyId, TyParam,
+    },
     ty_error::{check_written_ty, emit_invalid_ty_error, first_invalid_ty_cause},
     ty_lower::{
-        CompleteSubst, GenericParamTypeSet, ParamBasis, SourceParamIndex, collect_generic_params,
-        lower_hir_ty_with_minter, param_schema,
+        CompleteSubst, GenericParamTypeSet, ParamBasis, SourceParamIndex, SubstError,
+        collect_generic_params, lower_hir_ty_with_minter, param_schema,
     },
     visitor::{TyVisitable, TyVisitor},
 };
@@ -149,7 +152,7 @@ pub(crate) fn generic_default<'db>(
                 .ok_or_else(|| DefaultLowerError::new(db, InvalidCause::TypeLoweringCycle, None))?;
             reject_forward_dependency(db, set, param_idx, ty)?;
             let ty = check_argument(db, ty, formal.kind(db), None, false)
-                .map_err(|cause| DefaultLowerError::new(db, cause, None))?;
+                .map_err(|failure| DefaultLowerError::new(db, failure.into_cause(), None))?;
             Ok(Some(GenericDefault::Type(Binder::bind(owner, ty))))
         }
         GenericParam::Const(param) => {
@@ -335,33 +338,73 @@ impl<'a, 'db> DefaultApplication<'a, 'db> {
 pub(crate) struct GenericArgError<'db> {
     pub index: usize,
     pub from_default: bool,
+    pub origin: ArgumentFailureOrigin,
     pub cause: InvalidCause<'db>,
     pub diagnostic_owner: Option<DefaultDiagnosticOwner<'db>>,
 }
 
-fn check_argument<'db>(
+impl<'db> GenericArgError<'db> {
+    /// The cause an application of the declaration carries. A failed default
+    /// is diagnosed once, at its declaration, so an application that requests
+    /// it holds an invalid type with no diagnostic of its own.
+    pub(crate) fn into_application_cause(self) -> InvalidCause<'db> {
+        if self.diagnostic_owner.is_some() {
+            InvalidCause::Other
+        } else {
+            self.cause
+        }
+    }
+}
+
+pub(crate) fn check_argument<'db>(
     db: &'db dyn HirAnalysisDb,
     arg: TyId<'db>,
     kind: &Kind<'db>,
     expected: Option<TyId<'db>>,
     evaluate: bool,
-) -> Result<TyId<'db>, InvalidCause<'db>> {
+) -> Result<TyId<'db>, ArgumentFailure<'db>> {
     if let Some(cause) = arg.invalid_cause(db) {
-        return Err(cause);
+        return Err(ArgumentFailure::Forwarded(cause));
     }
-    let arg = if evaluate {
-        arg.evaluate_const_ty(db, expected)?
-    } else {
-        arg.check_const_ty_without_eval(db, expected)?
-    };
-    // A tuple type given for a shape lists views: `Fn<(A, B)>` takes `ref A`
-    // and `ref B`.
+    let arg = arg.check_argument_const(db, expected, evaluate)?;
+    let arg = tuple_as_shape(db, kind, arg);
+    if !kind.does_match(arg.kind(db)) {
+        return Err(ArgumentFailure::Local(InvalidCause::KindMismatch {
+            expected: Some(kind.clone()),
+            given: arg,
+        }));
+    }
+    if let Some(cause) = first_invalid_ty_cause(db, arg) {
+        return Err(ArgumentFailure::Forwarded(cause));
+    }
+    Ok(arg)
+}
+
+pub(crate) fn const_parameter_expectation<'db>(
+    db: &'db dyn HirAnalysisDb,
+    formal: TyId<'db>,
+    subst: ParameterSubst<'_, 'db>,
+) -> Result<Option<TyId<'db>>, SubstError<'db>> {
+    formal
+        .const_ty_ty(db)
+        .map(|expected| subst.apply(db, expected))
+        .transpose()
+}
+
+/// A tuple type given for a shape lists views: `Fn<(A, B)>` takes `ref A` and
+/// `ref B`. Any other argument, and any other kind, is left as it is.
+pub(crate) fn tuple_as_shape<'db>(
+    db: &'db dyn HirAnalysisDb,
+    kind: &Kind<'db>,
+    arg: TyId<'db>,
+) -> TyId<'db> {
     let (base, elems) = arg.decompose_ty_app(db);
-    let arg = if *kind == Kind::Shape
+    if *kind == Kind::Shape
         && matches!(
             base.data(db),
             TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_)))
-        ) {
+        )
+    {
         let params: Vec<_> = elems
             .iter()
             .map(|&elem| Shape::Access(BorrowKind::Ref, elem))
@@ -369,17 +412,7 @@ fn check_argument<'db>(
         TyId::params_shape(db, &params)
     } else {
         arg
-    };
-    if !kind.does_match(arg.kind(db)) {
-        return Err(InvalidCause::KindMismatch {
-            expected: Some(kind.clone()),
-            given: arg,
-        });
     }
-    if let Some(cause) = first_invalid_ty_cause(db, arg) {
-        return Err(cause);
-    }
-    Ok(arg)
 }
 
 impl<'db> GenericParamTypeSet<'db> {
@@ -402,6 +435,7 @@ impl<'db> GenericParamTypeSet<'db> {
             return Err(GenericArgError {
                 index: 0,
                 from_default: false,
+                origin: ArgumentFailureOrigin::Application,
                 cause: InvalidCause::TypeLoweringCycle,
                 diagnostic_owner: None,
             });
@@ -410,6 +444,7 @@ impl<'db> GenericParamTypeSet<'db> {
             return Err(GenericArgError {
                 index: self.explicit_param_count(db),
                 from_default: false,
+                origin: ArgumentFailureOrigin::Application,
                 cause: InvalidCause::TooManyGenericArgs {
                     expected: self.explicit_param_count(db),
                     given: provided.len(),
@@ -425,45 +460,31 @@ impl<'db> GenericParamTypeSet<'db> {
                 .expect("default prefix must name a source parameter");
             let subst = CompleteSubst::new(domain, db, args.clone())
                 .unwrap_or_else(|error| panic!("invalid default prefix for {owner:?}: {error:?}"));
-            let expected = match formal.data(db) {
-                TyData::ConstTy(ty) => Some(
-                    substitute_complete(db, ty.ty(db), &subst).unwrap_or_else(|error| {
+            let expected =
+                const_parameter_expectation(db, formal, ParameterSubst::Complete(&subst))
+                    .unwrap_or_else(|error| {
                         panic!("invalid const parameter type for {owner:?}: {error:?}")
-                    }),
-                ),
-                _ => None,
-            };
+                    });
             let from_default = source_param_idx >= provided.len();
-            let checked = (from_default && application.checks_default())
-                .then(|| checked_generic_default(db, owner, index).clone())
-                .flatten();
             let arg = match provided.get(source_param_idx) {
-                Some(&arg) => Ok(Some(arg)),
-                None => default_arg(db, owner, index, checked.as_ref(), &subst, application),
-            }
-            .and_then(|arg| {
-                let Some(arg) = arg else {
-                    return Ok(None);
-                };
-                // Explicit eager const arguments must have the same identity
-                // here as after TyId::app; later defaults capture this prefix.
-                // Deferred metadata and omitted defaults stay unevaluated.
-                let evaluate = application.evaluates()
-                    || (!from_default && !arg.preserves_const_arg_metadata(db));
-                check_argument(db, arg, formal.kind(db), expected, evaluate).map(Some)
-            })
-            .map_err(|cause| GenericArgError {
-                index: source_param_idx,
-                from_default,
-                cause,
-                diagnostic_owner: matches!(checked, Some(DefaultValidation::Invalid(_))).then_some(
-                    DefaultDiagnosticOwner {
-                        owner,
-                        param: index,
-                    },
-                ),
-            })?;
+                Some(&arg) => Some(arg),
+                None => default_arg(db, owner, index, &subst, application)?,
+            };
             let Some(arg) = arg else { break };
+            // Explicit eager const arguments must have the same identity
+            // here as after TyId::app; later defaults capture this prefix.
+            // Deferred metadata and omitted defaults stay unevaluated.
+            let evaluate =
+                application.evaluates() || (!from_default && !arg.preserves_const_arg_metadata(db));
+            let arg = check_argument(db, arg, formal.kind(db), expected, evaluate).map_err(
+                |failure| GenericArgError {
+                    index: source_param_idx,
+                    from_default,
+                    origin: failure.origin(),
+                    cause: failure.into_cause(),
+                    diagnostic_owner: None,
+                },
+            )?;
             args.push(arg);
         }
         Ok(args.split_off(offset))
@@ -471,24 +492,43 @@ impl<'db> GenericParamTypeSet<'db> {
 }
 
 /// Instantiates `owner`'s default for `index` under `subst`, the substitution
-/// of the arguments preceding it. `checked` is the declaration's validation
-/// when the application requires one.
+/// of the arguments preceding it. A failure retrieving the declaration
+/// carries its diagnostic owner into the application.
 fn default_arg<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
     index: SourceParamIndex,
-    checked: Option<&DefaultValidation<'db>>,
     subst: &CompleteSubst<'db>,
     application: DefaultApplication<'_, 'db>,
-) -> Result<Option<TyId<'db>>, InvalidCause<'db>> {
-    let default = match checked {
-        Some(DefaultValidation::Checked(template)) => Some(template),
-        Some(DefaultValidation::Invalid(error)) => return Err(error.cause(db).clone()),
-        None => generic_default(db, owner, index.0)
+) -> Result<Option<TyId<'db>>, GenericArgError<'db>> {
+    let default = if application.checks_default() {
+        match checked_generic_default(db, owner, index) {
+            Some(DefaultValidation::Checked(template)) => Ok(Some(template)),
+            Some(DefaultValidation::Invalid(error)) => Err(error),
+            None => Ok(None),
+        }
+    } else {
+        generic_default(db, owner, index.0)
             .as_ref()
-            .map_err(|error| error.cause(db).clone())?
-            .as_ref(),
+            .map(Option::as_ref)
     };
+    let default = default.map_err(|error| {
+        let cause = error.cause(db).clone();
+        // Structural discovery can still be in a cycle involving this
+        // application. That recovery result has no settled declaration owner.
+        let owned =
+            application.checks_default() || !matches!(cause, InvalidCause::TypeLoweringCycle);
+        GenericArgError {
+            index: index.0,
+            from_default: true,
+            origin: ArgumentFailureOrigin::Input,
+            cause,
+            diagnostic_owner: owned.then_some(DefaultDiagnosticOwner {
+                owner,
+                param: index,
+            }),
+        }
+    })?;
     Ok(default.map(|default| match default {
         GenericDefault::Type(template) => {
             instantiate_type_default(db, owner, *template, subst, application)

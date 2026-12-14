@@ -103,8 +103,8 @@ use super::{
     instantiate_trait_self,
     trait_def::{TraitInstId, selected_assoc_const_body_template},
     trait_resolution::{
-        CanonicalGoalQuery, GoalSatisfiability, PredicateListId, TraitSolveCx, WellFormedness,
-        check_goals_wf, check_trait_requirements_without_self, check_ty_wf,
+        CanonicalGoalQuery, FamilyGoalError, GoalSatisfiability, PredicateListId, TraitSolveCx,
+        WellFormedness, check_goals_wf, check_trait_requirements_without_self, check_ty_wf,
         explicit_trait_ty_arg_count, goal_query_has_no_distinct_solution,
         is_goal_query_satisfiable, is_goal_satisfiable,
     },
@@ -142,16 +142,16 @@ use crate::analysis::ty::{
     },
     registered_root_providers,
     ty_error::{
-        check_written_ty, diag_from_invalid_cause, emit_invalid_ty_error, path_arg_diags,
-        path_generic_arg_diags,
+        WrittenPath, check_written_path, check_written_ty, diag_from_invalid_cause,
+        emit_invalid_ty_error, written_path_diags,
     },
 };
 use crate::analysis::{
     HirAnalysisDb, Spanned,
     name_resolution::{
-        ExpectedPathKind, PathRes, PathResError, PathResErrorKind, diagnostics::PathResDiag,
-        method_selection::MethodSelectionError, resolve_path,
-        resolve_path_with_observer_and_minter,
+        PathRes, PathResError, PathResErrorKind, diagnostics::PathResDiag,
+        method_selection::MethodSelectionError, resolve_path_with_observer_and_minter,
+        segment_visibility_error,
     },
     ty::{
         ty_def::{TyFlags, inference_keys},
@@ -833,9 +833,8 @@ fn predicate_names_a_type<'db>(db: &'db dyn HirAnalysisDb, body: Body<'db>) -> b
     )
 }
 
-/// What an effect key that is neither a valid type nor trait key reports. A
-/// key whose path names a type or trait reports the error written in it, at
-/// that error; only a key naming neither is an unresolved effect.
+/// Reports a written error on an invalid effect key, or reports an
+/// unresolved key when its written diagnostics do not explain the failure.
 pub(crate) fn invalid_effect_key_diags<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: EffectParamOwner<'db>,
@@ -845,61 +844,25 @@ pub(crate) fn invalid_effect_key_diags<'db>(
     assumptions: PredicateListId<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
     let span = owner.effect_param_ty_span(db, idx);
-    let written = match key.data(db) {
-        TypeKind::Path(Partial::Present(path)) => {
-            let path_span = span.clone().into_path_type().path();
-            let arg_diags = || {
-                path_arg_diags(
-                    db,
-                    *path,
-                    path_span.clone(),
-                    scope,
-                    assumptions,
-                    &LoweringContext::new(),
-                )
-            };
-            match resolve_path(db, *path, scope, assumptions, false) {
-                Ok(PathRes::Ty(_) | PathRes::TyAlias(..)) => {
-                    check_written_ty(db, scope, key, span, assumptions, ConstBodyLowering::Eager)
-                }
-                Ok(PathRes::Trait(_)) => arg_diags(),
-                // A fault in the reference's own arguments, such as a const
-                // argument failing evaluation or an ill-kinded associated-type
-                // binding, is reported where it is written.
-                Err(err)
-                    if !matches!(
-                        err.kind,
-                        PathResErrorKind::NotFound { .. }
-                            | PathResErrorKind::TraitGenericArgType { .. }
-                            | PathResErrorKind::AssocArgKindMismatch { .. }
-                    ) =>
-                {
-                    let check_args = matches!(
-                        err.kind,
-                        PathResErrorKind::ArgKindMisMatch { .. }
-                            | PathResErrorKind::ArgNumMismatch { .. }
-                            | PathResErrorKind::ArgTypeMismatch { .. }
-                    );
-                    let mut diags: Vec<_> = err
-                        .into_diag(db, *path, path_span.clone(), ExpectedPathKind::Trait)
-                        .into_iter()
-                        .collect();
-                    if check_args {
-                        diags.extend(arg_diags());
-                    }
-                    diags
-                }
-                Err(_) => arg_diags(),
-                Ok(_) => Vec::new(),
-            }
-        }
-        _ => check_written_ty(db, scope, key, span, assumptions, ConstBodyLowering::Eager),
+    let (written, unresolved) = match key.data(db) {
+        TypeKind::Path(Partial::Present(path)) => check_written_path(
+            db,
+            *path,
+            span.into_path_type().path(),
+            scope,
+            assumptions,
+            WrittenPath::UnresolvedEffectKey,
+        ),
+        _ => (
+            check_written_ty(db, scope, key, span, assumptions, ConstBodyLowering::Eager),
+            false,
+        ),
     };
-    if written.is_empty() {
-        vec![BodyDiag::InvalidEffectKey { owner, key, idx }.into()]
-    } else {
-        written.into_iter().map(FuncBodyDiag::Ty).collect()
+    let mut diags: Vec<_> = written.into_iter().map(FuncBodyDiag::Ty).collect();
+    if unresolved || diags.is_empty() {
+        diags.push(BodyDiag::InvalidEffectKey { owner, key, idx }.into());
     }
+    diags
 }
 
 /// The diagnostic for an effect key that names a trait whose requirements its
@@ -913,8 +876,35 @@ pub(crate) fn effect_key_wf_diag<'db>(
     idx: usize,
     key_ty: HirTyId<'db>,
     key: &ResolvedEffectKey<'db>,
-    solve_cx: TraitSolveCx<'db>,
+    (scope, solve_cx): (ScopeId<'db>, TraitSolveCx<'db>),
+    report: impl FnMut(FuncBodyDiag<'db>),
 ) -> Option<FuncBodyDiag<'db>> {
+    let span = owner.effect_param_ty_span(db, idx);
+    if matches!(
+        key,
+        ResolvedEffectKey::Type(_) | ResolvedEffectKey::Trait(_)
+    ) {
+        let assumptions = solve_cx.assumptions();
+        let diags = match key_ty.data(db) {
+            TypeKind::Path(Partial::Present(path)) => written_path_diags(
+                db,
+                *path,
+                span.clone().into_path_type().path(),
+                scope,
+                assumptions,
+                WrittenPath::EffectKey,
+            ),
+            _ => check_written_ty(
+                db,
+                scope,
+                key_ty,
+                span.clone(),
+                assumptions,
+                ConstBodyLowering::Eager,
+            ),
+        };
+        diags.into_iter().map(FuncBodyDiag::Ty).for_each(report);
+    }
     let ResolvedEffectKey::Trait(schema) = key else {
         return None;
     };
@@ -928,8 +918,7 @@ pub(crate) fn effect_key_wf_diag<'db>(
         ),
         explicit_trait_ty_arg_count(db, key_ty),
     );
-    wf.diag(owner.effect_param_ty_span(db, idx).into(), true)
-        .map(FuncBodyDiag::Ty)
+    wf.diag(db, span.into(), true).map(FuncBodyDiag::Ty)
 }
 
 fn check_effect_key_at<'db>(
@@ -946,10 +935,13 @@ fn check_effect_key_at<'db>(
         invalid_effect_key_diags(db, owner, idx, key_ty, scope, assumptions)
     } else if owner.key_is_ill_formed(db, key_ty) {
         Vec::new()
-    } else if let Some(diag) = effect_key_wf_diag(db, owner, idx, key_ty, &key, solve_cx) {
-        vec![diag]
     } else {
-        Vec::new()
+        let mut diags = Vec::new();
+        let wf = effect_key_wf_diag(db, owner, idx, key_ty, &key, (scope, solve_cx), |diag| {
+            diags.push(diag);
+        });
+        diags.extend(wf);
+        diags
     }
 }
 
@@ -2070,8 +2062,12 @@ impl<'db> TyChecker<'db> {
                     idx,
                     key_ty,
                     &key,
-                    TraitSolveCx::new(self.db, func.scope())
-                        .with_assumptions(self.env.assumptions()),
+                    (
+                        func.scope(),
+                        TraitSolveCx::new(self.db, func.scope())
+                            .with_assumptions(self.env.assumptions()),
+                    ),
+                    |diag| self.diags.push(diag),
                 )
             {
                 self.push_diag(diag);
@@ -2185,7 +2181,11 @@ impl<'db> TyChecker<'db> {
                     idx,
                     key_ty,
                     &key,
-                    TraitSolveCx::new(self.db, contract.scope()).with_assumptions(assumptions),
+                    (
+                        contract.scope(),
+                        TraitSolveCx::new(self.db, contract.scope()).with_assumptions(assumptions),
+                    ),
+                    |diag| self.diags.push(diag),
                 ) {
                     self.push_diag(diag);
                     continue;
@@ -4643,7 +4643,9 @@ impl<'db> TyChecker<'db> {
         let table = &mut self.table;
         let mut invisible = None;
         let mut requirements = PathRequirements::default();
-        let mut observe_segment = |path: PathId<'db>, reso: &mut PathRes<'db>| {
+        let mut observe_segment = |path: PathId<'db>,
+                                   reso: &mut PathRes<'db>,
+                                   assoc_trait_nameable| {
             // An alias named without all its arguments infers the rest, as a
             // generic type named without its arguments does.
             if let PathRes::TyAlias(alias, ty, args) = reso
@@ -4669,9 +4671,7 @@ impl<'db> TyChecker<'db> {
             if invisible.is_some() {
                 return;
             }
-            if !reso.is_visible_from(self.db, scope) {
-                invisible = Some((path, reso.name_span(self.db)));
-            }
+            invisible = segment_visibility_error(self.db, path, reso, assoc_trait_nameable, scope);
         };
 
         let res = resolve_path_with_observer_and_minter(
@@ -4706,13 +4706,13 @@ impl<'db> TyChecker<'db> {
             res,
             Ok(PathRes::Func(_) | PathRes::Method(..) | PathRes::TraitMethod(..))
         );
-        let mut arg_diags = path_generic_arg_diags(
+        let mut arg_diags = written_path_diags(
             self.db,
             path,
             span.clone(),
             scope,
             self.env.assumptions(),
-            call,
+            WrittenPath::Arguments { call },
         );
         if arg_diags.is_empty()
             && path.generic_args(self.db).is_given(self.db)
@@ -8042,6 +8042,10 @@ struct TyCheckerFinalizer<'db> {
     /// statement they are written in, which the types of that statement's
     /// expressions, nested ones included, are not reported for again.
     written_goals: FxHashSet<(Option<StmtId>, TraitInstId<'db>)>,
+    /// Unformable applied-family goal errors reported where a type is written
+    /// in the body, by statement, so expressions carrying that type do not
+    /// report them again.
+    written_unformable: FxHashSet<(Option<StmtId>, FamilyGoalError<'db>)>,
     /// The statements enclosing the one being visited, innermost last.
     stmts: Vec<StmtId>,
     /// The alias bounds that the body's paths require, with inference's
@@ -8338,6 +8342,7 @@ impl<'db> TyCheckerFinalizer<'db> {
             direct_call_callees,
             range_checked_literals,
             written_goals: FxHashSet::default(),
+            written_unformable: FxHashSet::default(),
             stmts: Vec::new(),
             path_bounds,
             diags: checker.diags,
@@ -8367,14 +8372,19 @@ impl<'db> TyCheckerFinalizer<'db> {
             )
         });
         for (entry, failure) in entries.iter().zip(failures) {
-            if let (const_requirements::WrittenEntry::Type(written), Some(diag)) = (entry, failure)
+            if let (const_requirements::WrittenEntry::Type(written), Some((wf, diag))) =
+                (entry, failure)
             {
-                if let TyDiagCollection::Satisfiability(TraitConstraintDiag::TraitBoundNotSat {
-                    primary_goal,
-                    ..
-                }) = &diag
-                {
-                    self.written_goals.insert((written.stmt, *primary_goal));
+                if !written.in_untyped_const {
+                    match wf {
+                        WellFormedness::IllFormed { goal, .. } => {
+                            self.written_goals.insert((written.stmt, goal));
+                        }
+                        WellFormedness::UnformableGoal(err) => {
+                            self.written_unformable.insert((written.stmt, err));
+                        }
+                        WellFormedness::WellFormed => {}
+                    }
                 }
                 self.diags.push(diag.into());
             }
@@ -8401,11 +8411,20 @@ impl<'db> TyCheckerFinalizer<'db> {
                     TraitSolveCx::new(self.db, projection.scope).with_assumptions(self.assumptions),
                     ty,
                 )
-                && let WellFormedness::IllFormed { goal, .. } = wf
-                && self.written_goals.insert((projection.stmt, goal))
+                && match wf {
+                    WellFormedness::IllFormed { goal, .. } => {
+                        self.written_goals.insert((projection.stmt, goal))
+                    }
+                    WellFormedness::UnformableGoal(err) => {
+                        self.written_unformable.insert((projection.stmt, err))
+                    }
+                    WellFormedness::WellFormed => false,
+                }
             {
-                self.diags
-                    .extend(wf.diag(projection.span.clone(), true).map(Into::into));
+                self.diags.extend(
+                    wf.diag(self.db, projection.span.clone(), true)
+                        .map(Into::into),
+                );
             }
         }
     }
@@ -8434,7 +8453,7 @@ impl<'db> TyCheckerFinalizer<'db> {
                 .find(|ty| ty.has_var(db))
             {
                 self.check_unknown(unknown, site, false);
-            } else if let Some(diag) = check_goals_wf(db, solve_cx, &[goal]).diag(site, true) {
+            } else if let Some(diag) = check_goals_wf(db, solve_cx, &[goal]).diag(db, site, true) {
                 self.diags.push(diag.into());
             }
         }
@@ -8685,12 +8704,29 @@ impl<'db> TyCheckerFinalizer<'db> {
                     .any(|&stmt| self.written_goals.contains(&(Some(stmt), goal)))
             }
         };
+        let reported_unformable_where_written = |err| {
+            if self.stmts.is_empty() {
+                self.written_unformable.contains(&(None, err))
+            } else {
+                self.stmts
+                    .iter()
+                    .any(|&stmt| self.written_unformable.contains(&(Some(stmt), err)))
+            }
+        };
         let wf = check_ty_wf(self.db, solve_cx, ty);
-        if let WellFormedness::IllFormed { goal, .. } = wf
-            && !reported_where_written(goal)
-            && !projection_trait_insts(self.db, ty).contains(&goal)
-        {
-            self.diags.extend(wf.diag(span, true).map(Into::into));
+        match wf {
+            WellFormedness::IllFormed { goal, .. }
+                if !reported_where_written(goal)
+                    && !projection_trait_insts(self.db, ty).contains(&goal) =>
+            {
+                self.diags
+                    .extend(wf.diag(self.db, span, true).map(Into::into));
+            }
+            WellFormedness::UnformableGoal(err) if !reported_unformable_where_written(err) => {
+                self.diags
+                    .extend(wf.diag(self.db, span, true).map(Into::into));
+            }
+            _ => {}
         }
     }
 }

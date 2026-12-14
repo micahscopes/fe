@@ -73,6 +73,8 @@ pub fn ty_has_drop_glue<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool 
         // which only normalization finds, and a field type is not normalized
         // here. Until then it may hold anything, as a projection may.
         TyData::TyBase(TyBase::TypeFn(_)) => true,
+        // A goal is no value.
+        TyData::TyBase(TyBase::TraitFamily(_)) => false,
         // A value of a shape not yet known may hold anything, as a type
         // parameter may; the other shape constructors are not value types.
         TyData::TyBase(TyBase::Shape(ShapeCon::Value | ShapeCon::Carrier)) => true,

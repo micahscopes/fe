@@ -465,17 +465,17 @@ module.exports = grammar({
     ),
 
     trait_ref: $ => choice(
-      seq(
+      prec.right(seq(
         $.path,
         optional($.generic_arg_list),
-      ),
+      )),
       $.fn_shape,
     ),
 
     // `Fn(own A, B) -> R`: the callable trait of a parameter list; `-> _`
     // leaves the result open
     fn_shape: $ => prec.right(seq(
-      field('name', $.identifier),
+      field('name', alias(choice('Fn', 'FnMut'), $.identifier)),
       field('params', $.tuple_type),
       optional(seq('->', field('return_type', choice($._type, '_')))),
     )),
@@ -676,9 +676,15 @@ module.exports = grammar({
     ),
 
     kind_bound: $ => prec.right(choice(
-      seq('*', optional(seq('->', $.kind_bound))),
-      seq('(', $.kind_bound, ')', optional(seq('->', $.kind_bound))),
+      seq('*', optional(seq('->', $._kind_expression))),
+      seq('(', $._kind_expression, ')', optional(seq('->', $._kind_expression))),
+      seq('Constraint', '->', $._kind_expression),
     )),
+
+    _kind_expression: $ => choice(
+      $.kind_bound,
+      'Constraint',
+    ),
 
     // Uses external scanner token _generic_open instead of '<' to avoid
     // precedence conflict with binary_expression's '<' operator.
@@ -736,6 +742,7 @@ module.exports = grammar({
 
     _type: $ => choice(
       $.path_type,
+      $.trait_family_type,
       $.tuple_type,
       $.array_type,
       $.pointer_type,
@@ -744,6 +751,8 @@ module.exports = grammar({
       $.never_type,
       $.qualified_path_type,
     ),
+
+    trait_family_type: $ => seq('trait', $.trait_ref),
 
     // Mode-prefixed type: ref Foo, mut Foo, mut? Foo, own Foo
     mode_type: $ => seq(
@@ -1544,6 +1553,11 @@ module.exports = grammar({
 
     path_segment: $ => choice(
       $.identifier,
+      // A trait may be named `Constraint`, `Fn`, or `FnMut`, which also appear
+      // in kind bounds and callable trait shapes.
+      alias('Constraint', $.identifier),
+      alias('Fn', $.identifier),
+      alias('FnMut', $.identifier),
       'self',
       'Self',
       'super',

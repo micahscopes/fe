@@ -67,6 +67,7 @@ pub fn lower_hir_kind_local<'db>(k: &HirKindBound) -> Kind<'db> {
     use crate::hir_def::Partial;
     match k {
         HirKindBound::Mono => Kind::Star,
+        HirKindBound::Constraint => Kind::Constraint,
         HirKindBound::Shape => Kind::Shape,
         HirKindBound::Abs(lhs, rhs) => {
             let lhs_k = match lhs {
@@ -3472,7 +3473,7 @@ impl<'db> WhereClauseView<'db> {
 }
 
 impl<'db> WherePredicateView<'db> {
-    pub(in crate::core) fn hir_pred(self, _db: &'db dyn HirDb) -> &'db WherePredicate<'db> {
+    pub(crate) fn hir_pred(self, _db: &'db dyn HirDb) -> &'db WherePredicate<'db> {
         self.predicate
     }
 
@@ -4065,7 +4066,8 @@ pub fn ingot_growing_cycles<'db>(
             TyData::TyBase(TyBase::Adt(applied)) => {
                 Some(params.get_index_of(&applied.params(db)[arity - 1]).unwrap())
             }
-            TyData::TyBase(TyBase::Prim(_)) => None,
+            // A family head exposes all its arguments, as a builtin one does.
+            TyData::TyBase(TyBase::Prim(_) | TyBase::TraitFamily(_)) => None,
             _ => continue,
         };
         let array = head.is_array(db) && arity == 2;
@@ -4964,7 +4966,8 @@ impl<'db> ImplTrait<'db> {
             | TyBase::Func(_)
             | TyBase::Closure(_)
             | TyBase::Shape(_)
-            | TyBase::TypeFn(_) => false,
+            | TyBase::TypeFn(_)
+            | TyBase::TraitFamily(_) => false,
         })
     }
 
@@ -5150,7 +5153,7 @@ impl<'db> ImplTrait<'db> {
             TraitSolveCx::new(db, self.scope()).with_assumptions(param_env(db, self.into())),
             ty,
         )
-        .diag(self.span().ty().into(), true)
+        .diag(db, self.span().ty().into(), true)
         {
             return (None, vec![diag]);
         }
