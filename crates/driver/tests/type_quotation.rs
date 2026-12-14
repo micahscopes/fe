@@ -1073,3 +1073,97 @@ impl Shape for R with (Listed)
         "{report}"
     );
 }
+
+const PREFIX_PRELUDE: &str = r#"
+const fn bad_prefix(_ ts: Code<TyList>) -> Code<Ty> {
+    quote type { Pair2<Option, ${..ts}> }
+}
+struct BadPrefix {}
+impl Derive<trait Shape> for BadPrefix {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let t = bad_prefix(tys(ty))
+        quote { type S = ${t} }
+    }
+}
+"#;
+
+#[test]
+fn a_wrong_argument_before_a_list_splice_is_refused_once_at_the_quotation_as_the_twin_is() {
+    // Unused: the helper has no caller. The twin is the handwritten application.
+    let source = format!("{PAIR_PRELUDE}{PREFIX_PRELUDE}");
+    let mut db = new_db();
+    let report = refused(&mut db, "wrong_prefix_unused", &source);
+    let handwritten = r#"struct Pair2<A, B> { first: A, second: B }
+struct T { a: Pair2<Option, u8> }
+"#;
+    let mut db = new_db();
+    let twin = refused(&mut db, "wrong_prefix_unused_twin", handwritten);
+    assert_eq!(
+        error_codes(&report),
+        error_codes(&twin),
+        "{report}\n--- twin\n{twin}"
+    );
+    assert_eq!(error_codes(&report), ["3-0001"], "{report}");
+    assert!(
+        report.contains("`Option` has `(* -> *)` kind")
+            && twin.contains("`Option` has `(* -> *)` kind"),
+        "{report}\n--- twin\n{twin}"
+    );
+    assert!(
+        !report.contains("requested at"),
+        "a writer error names no request: {report}"
+    );
+}
+
+#[test]
+fn a_wrong_argument_before_a_list_splice_is_refused_once_however_many_requests_use_it() {
+    let source = format!(
+        r#"{PAIR_PRELUDE}{PREFIX_PRELUDE}
+struct First {{ a: u8 }}
+struct Second {{ a: u16, b: bool }}
+impl Shape for First with (BadPrefix)
+impl Shape for Second with (BadPrefix)
+"#
+    );
+    let mut db = new_db();
+    let report = refused(&mut db, "wrong_prefix_repeated", &source);
+    assert_eq!(report.matches("error[3-0001]").count(), 1, "{report}");
+    assert!(!report.contains("19-0000"), "{report}");
+}
+
+#[test]
+fn the_final_arity_and_the_result_kind_are_judged_at_the_destination_as_the_twin_is() {
+    // `Pair2<u8, ${..ts}>` is judged for what the list makes of it where it is spliced:
+    // no type leaves the partial application `Pair2<u8>` (result kind), two types give
+    // `Pair2<u8, u8, u8>` (arity). Each is the twin's code, once, with the request named.
+    for (fields, twin) in [("", "Pair2<u8>"), ("a: u8, b: u8", "Pair2<u8, u8, u8>")] {
+        let source = format!(
+            r#"{PAIR_PRELUDE}
+struct R {{ {fields} }}
+impl Shape for R with (Leading)
+"#
+        );
+        let mut db = new_db();
+        let report = refused(&mut db, "expanded_at_destination", &source);
+        let handwritten = format!(
+            r#"struct Pair2<A, B> {{ first: A, second: B }}
+trait Shape {{ type S }}
+struct R {{ {fields} }}
+impl Shape for R {{ type S = {twin} }}
+"#
+        );
+        let mut db = new_db();
+        let expected = refused(&mut db, "expanded_at_destination_twin", &handwritten);
+        assert_eq!(
+            error_codes(&report),
+            error_codes(&expected),
+            "`{twin}`\n{report}\n--- twin\n{expected}"
+        );
+        assert_eq!(error_codes(&report).len(), 1, "`{twin}`: {report}");
+        assert!(!report.contains("19-0000"), "`{twin}`: {report}");
+        assert!(
+            report.contains("for the derive requested at"),
+            "the request is named, `{twin}`: {report}"
+        );
+    }
+}

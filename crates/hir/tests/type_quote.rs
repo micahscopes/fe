@@ -546,3 +546,64 @@ const fn wrong_list(_ items: Code<Item>, _ h: Type) -> Code<Item> {
         }
     }
 }
+
+#[test]
+fn the_arguments_before_a_list_splice_are_judged_at_the_quotation_even_when_unused() {
+    // What is statically known is judged where the quotation is written, once, used or
+    // not: a constructor where an ordinary type is needed, and more arguments than the
+    // constructor takes, before the list splice. What depends on the expansion (the final
+    // arity, the result kind, and any argument after the splice) is judged where the
+    // fragment is spliced, as for the handwritten twin.
+    let source = r#"
+use core::meta::{Code, Ty, TyList}
+
+struct Pair2<A, B> { first: A, second: B }
+struct Hk<F, U> where F: * -> * { val: F<U> }
+struct Q<A, F> where F: * -> * { a: A, f: F<u8> }
+
+const fn unused_wrong_prefix(_ xs: Code<TyList>) { let _: Code<Ty> = quote type { Pair2<Option, ${..xs}> } }
+const fn returned_wrong_prefix(_ xs: Code<TyList>) -> Code<Ty> { quote type { Pair2<Option, ${..xs}> } }
+const fn second_wrong_prefix(_ xs: Code<TyList>) -> Code<Ty> { quote type { Pair2<u8, Option, ${..xs}> } }
+const fn nested_wrong_prefix(_ xs: Code<TyList>) -> Code<Ty> { quote type { Option<Pair2<Option, ${..xs}>> } }
+const fn tuple_wrong_prefix(_ xs: Code<TyList>) -> Code<Ty> { quote type { (Pair2<Option, ${..xs}>, u8) } }
+const fn too_many_in_prefix(_ xs: Code<TyList>) -> Code<Ty> { quote type { Pair2<u8, u8, u8, ${..xs}> } }
+const fn constructor_where_one_is_taken(_ xs: Code<TyList>) -> Code<Ty> { quote type { Hk<Option, ${..xs}> } }
+const fn star_prefix(_ xs: Code<TyList>) -> Code<Ty> { quote type { Q<u8, ${..xs}> } }
+const fn after_the_splice(_ xs: Code<TyList>) -> Code<Ty> { quote type { Pair2<${..xs}, Option> } }
+const fn only_the_splice(_ xs: Code<TyList>) -> Code<Ty> { quote type { Pair2<${..xs}> } }
+"#;
+    for (name, text) in diags_of(
+        source,
+        &[
+            "unused_wrong_prefix",
+            "returned_wrong_prefix",
+            "second_wrong_prefix",
+            "nested_wrong_prefix",
+            "tuple_wrong_prefix",
+            "too_many_in_prefix",
+            "constructor_where_one_is_taken",
+            "star_prefix",
+            "after_the_splice",
+            "only_the_splice",
+        ],
+    ) {
+        match name.as_str() {
+            "unused_wrong_prefix"
+            | "returned_wrong_prefix"
+            | "second_wrong_prefix"
+            | "nested_wrong_prefix"
+            | "tuple_wrong_prefix" => {
+                assert_eq!(text.matches("error[").count(), 1, "{name}: {text}");
+                assert_eq!(text.matches("error[3-0001]").count(), 1, "{name}: {text}");
+                assert!(
+                    text.contains("`Option` has `(* -> *)` kind"),
+                    "the constructor is named, {name}: {text}"
+                );
+            }
+            "too_many_in_prefix" => {
+                assert_eq!(text.matches("error[").count(), 1, "{name}: {text}");
+            }
+            _ => assert!(text.is_empty(), "{name}: {text}"),
+        }
+    }
+}
