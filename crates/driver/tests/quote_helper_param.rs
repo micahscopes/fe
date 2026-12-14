@@ -173,7 +173,9 @@ fn the_destination_and_the_provider_do_not_supply_the_helpers_parameter() {
 
 #[test]
 fn a_parameter_of_the_wrong_kind_is_refused_once_at_the_quotation() {
-    for (name, source) in [("k01", K01), ("k02", K02)] {
+    // `anchor` is the line and column of `F` in `quote type { F }`: the error is
+    // located at the quotation, not at a request that uses it.
+    for (name, source, anchor) in [("k01", K01, ":3:18"), ("k02", K02, ":5:18")] {
         let report = outcome(name, source).expect_err("must be refused");
         assert_eq!(errors(&report), 1, "{name}: {report}");
         assert!(report.contains("error[3-0001]"), "{name}: {report}");
@@ -181,6 +183,8 @@ fn a_parameter_of_the_wrong_kind_is_refused_once_at_the_quotation() {
             report.contains("expected `*` kind, but `F` has `(* -> *)` kind"),
             "{name}: {report}"
         );
+        assert!(report.contains(anchor), "{name}: {report}");
+        assert!(report.contains("quote type { F }"), "{name}: {report}");
     }
 }
 
