@@ -44,7 +44,7 @@ use super::{
     binder::Binder,
     const_ty::{
         ConstBodyLowering, ConstTyData, ConstTyId, evaluate_type_level_const_ty,
-        validate_unevaluated_const_arg,
+        evaluate_type_level_const_ty_into, validate_unevaluated_const_arg,
     },
     diagnostics::{ComputedTypeError, RevealedBy, TyDiagCollection, TyLowerDiag},
     fold::{TyFoldable, TyFolder},
@@ -66,6 +66,7 @@ use crate::{
         analysis_pass::ModuleAnalysisPass,
         diagnostics::DiagnosticVoucher,
         name_resolution::{NameDomain, resolve_ident_to_bucket},
+        semantic::EvidenceBuilder,
     },
     core::{
         semantic::constraints_for,
@@ -269,6 +270,13 @@ pub(crate) fn computed_type_failure_diag<'db>(
         InvalidCause::ComputedTypeDefinitionInvalid => None,
         // The requirement checks report an unmet condition.
         InvalidCause::ComputedTypeRequirement { .. } => None,
+        InvalidCause::ComputedTypeEvidence { author } => Some(
+            TyLowerDiag::ComputedTypeEvidence {
+                span,
+                author: *author,
+            }
+            .into(),
+        ),
         InvalidCause::ComputedTypeCycle => Some(TyLowerDiag::ComputedTypeCycle(span).into()),
         InvalidCause::TypeNormalizationLimit => {
             Some(TyLowerDiag::TypeNormalizationLimit(span).into())
@@ -1122,6 +1130,14 @@ pub(crate) fn unfold_application<'db>(
         // The memoised step must not depend on the use site, so a step that
         // reads a parameter is not taken.
         StepCheck::Undecided => return None,
+        // OWED D3: refused until the evidence of an unfolding is carried to the
+        // uses of the application.
+        StepCheck::UnsafeEvidence(author) => {
+            return Some(TyId::invalid(
+                db,
+                InvalidCause::ComputedTypeEvidence { author },
+            ));
+        }
         // A condition that needs the application being unfolded is the same
         // cycle as a payload that needs its own value.
         StepCheck::Fails(
@@ -1152,8 +1168,23 @@ pub(crate) fn unfold_application<'db>(
         .expect("a checked match ends in a wildcard");
 
     let result = Binder::bind(def.into(), arms[selected]).instantiate(db, &args);
-    let mut payloads = PayloadEvaluator { fault: None };
+    let mut payloads = PayloadEvaluator {
+        fault: None,
+        evidence: EvidenceBuilder::default(),
+    };
     let result = result.fold_with(db, &mut payloads);
+    // OWED D3: a payload that used unsafe code is refused until the evidence of
+    // an unfolding is carried to the uses of the application.
+    if payloads.fault.is_none()
+        && let Some(reliance) = payloads.evidence.finish(db).entries(db).first()
+    {
+        return Some(TyId::invalid(
+            db,
+            InvalidCause::ComputedTypeEvidence {
+                author: reliance.author,
+            },
+        ));
+    }
     Some(match payloads.fault {
         // A payload that needed its own value, directly or through another
         // computed type, is the same cycle as reaching this application again.
@@ -1181,6 +1212,7 @@ fn unfold_application_cycle_initial<'db>(
 /// first that faults.
 struct PayloadEvaluator<'db> {
     fault: Option<InvalidCause<'db>>,
+    evidence: EvidenceBuilder<'db>,
 }
 
 impl<'db> TyFolder<'db> for PayloadEvaluator<'db> {
@@ -1198,7 +1230,7 @@ impl<'db> TyFolder<'db> for PayloadEvaluator<'db> {
                     | ConstTyData::Computation { .. }
             )
         {
-            let evaluated = evaluate_type_level_const_ty(db, *value, None);
+            let evaluated = evaluate_type_level_const_ty_into(db, *value, None, &mut self.evidence);
             if let ConstTyData::Invalid(fault) = evaluated.data(db) {
                 self.fault = Some(fault.invalid_cause(db).unwrap_or(InvalidCause::Other));
                 return ty;

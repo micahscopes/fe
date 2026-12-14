@@ -24,6 +24,7 @@ use crate::{
     hir_def::TypeAlias,
 };
 use common::diagnostics::Severity;
+use common::ingot::Ingot;
 use either::Either;
 use salsa::SalsaValue;
 use smallvec1::SmallVec;
@@ -360,6 +361,13 @@ pub enum TyLowerDiag<'db> {
     },
     /// A recursive type fn application in an implementation header.
     ComputedTypeImplHeader(DynLazySpan<'db>),
+    /// OWED D3: not yet supported. Unfolding the recursive type fn application
+    /// written here evaluated a condition or payload that used unsafe code of
+    /// the package `author`.
+    ComputedTypeEvidence {
+        span: DynLazySpan<'db>,
+        author: Ingot<'db>,
+    },
     /// A field type depending on its owner's parameters spliced outside an
     /// implementation header for that owner.
     FieldSpliceOutsideHeader(DynLazySpan<'db>),
@@ -628,6 +636,7 @@ impl TyLowerDiag<'_> {
             Self::TypeNormalizationLimit(_) => 58,
             Self::ComputedTypeDeclaration { .. } => 97,
             Self::ComputedTypeImplHeader(_) => 98,
+            Self::ComputedTypeEvidence { .. } => 102,
             Self::ComputedTypeCycle(_) => 79,
             Self::MixedRefSelfPrefixWithExplicitType { .. } => 28,
             Self::MixedOwnSelfPrefixWithExplicitType { .. } => 29,

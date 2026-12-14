@@ -3198,6 +3198,28 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             ),
 
+            Self::ComputedTypeEvidence { span, author } => {
+                let name = author
+                    .config(db)
+                    .as_ref()
+                    .and_then(|config| config.metadata.name.clone())
+                    .map_or_else(|| "a dependency".to_string(), |name| format!("`{name}`"));
+                let mut diag = primary_diag(
+                    Severity::Error,
+                    "not yet supported: a type function relies on unsafe code of another package",
+                    format!(
+                        "computing this type evaluated a condition or payload that used unsafe code of {name}"
+                    ),
+                    span.resolve(db),
+                    error_code,
+                );
+                diag.notes.push(
+                    "the evidence of a type function's evaluation is not yet carried to its uses, so the use cannot be checked against the package grants; compute the value in a constant used as an array length instead"
+                        .to_string(),
+                );
+                diag
+            }
+
             Self::FieldSpliceOutsideHeader(span) => primary_diag(
                 Severity::Error,
                 "a field type that depends on its owner's parameters is spliced outside an implementation for that owner",

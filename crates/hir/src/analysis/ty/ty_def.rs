@@ -2,8 +2,8 @@
 
 use crate::{
     hir_def::{
-        Body, Enum, ExprId, GenericParamOwner, IdentId, ItemKind, ModeMarker, PathId, Struct, Trait,
-        TypeAlias as HirTypeAlias, TypeFnDef, VariantKind,
+        Body, Enum, ExprId, GenericParamOwner, IdentId, ItemKind, ModeMarker, PathId, Struct,
+        Trait, TypeAlias as HirTypeAlias, TypeFnDef, VariantKind,
         prim_ty::{IntTy as HirIntTy, PrimTy as HirPrimTy, UintTy as HirUintTy},
         scope_graph::ScopeId,
     },
@@ -2052,6 +2052,14 @@ pub enum InvalidCause<'db> {
         failure: crate::analysis::ty::ty_check::RequirementFailure<'db>,
     },
 
+    /// OWED D3: not yet supported. Unfolding a recursive type fn evaluated a
+    /// condition or a const payload that used the unsafe code of `author`. The
+    /// evidence of an unfolding is not carried to the uses of the application, so
+    /// the use cannot be checked against its package grants.
+    ComputedTypeEvidence {
+        author: Ingot<'db>,
+    },
+
     // TraitConstraintNotSat(PredicateId),
     ParseError,
 
@@ -2298,6 +2306,7 @@ impl InvalidCause<'_> {
             InvalidCause::ComputedTypeDefinitionInvalid => "ComputedTypeDefinitionInvalid".into(),
             InvalidCause::ComputedTypeCycle => "ComputedTypeCycle".into(),
             InvalidCause::ComputedTypeRequirement { .. } => "ComputedTypeRequirement".into(),
+            InvalidCause::ComputedTypeEvidence { .. } => "ComputedTypeEvidence".into(),
             InvalidCause::Family(fault) => fault.describe(db),
         }
     }

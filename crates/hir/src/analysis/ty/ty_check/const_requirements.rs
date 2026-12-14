@@ -1012,8 +1012,14 @@ fn admit_type_application<'db>(
         });
     }
     if ground
-        && let Some(unmet) =
-            check_type_requirements(db, ty, origin.scope(), &FxHashSet::default(), None, &mut used)
+        && let Some(unmet) = check_type_requirements(
+            db,
+            ty,
+            origin.scope(),
+            &FxHashSet::default(),
+            None,
+            &mut used,
+        )
     {
         return Err(GroundTypeAdmissionError {
             kind: GroundTypeAdmissionKind::Requirement,
@@ -2055,14 +2061,9 @@ fn check_type_requirements<'db>(
     }
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
-        if let Some(failure) = check_type_requirements(
-            db,
-            arg,
-            scope,
-            reported,
-            unfolding_checked,
-            evidence,
-        ) {
+        if let Some(failure) =
+            check_type_requirements(db, arg, scope, reported, unfolding_checked, evidence)
+        {
             return Some(failure);
         }
     }
@@ -2165,6 +2166,9 @@ pub(crate) enum StepCheck<'db> {
     /// A condition reads an argument that still names a parameter or an
     /// inference variable, so the step cannot be decided yet.
     Undecided,
+    /// OWED D3: not yet supported. A condition used the unsafe code of this
+    /// package, and the evidence of an unfolding is not carried to its uses.
+    UnsafeEvidence(common::ingot::Ingot<'db>),
     Fails(Body<'db>, RequirementFailure<'db>),
 }
 
@@ -2204,9 +2208,11 @@ pub(crate) fn type_fn_step<'db>(
         }
     }
     for &predicate in &predicates {
-        if let Discharge::Fails(failure) =
-            discharge_requirement(db, declaration, predicate, args.to_vec(), None).discharge
-        {
+        let discharged = discharge_requirement(db, declaration, predicate, args.to_vec(), None);
+        if let Some(reliance) = discharged.evidence.entries(db).first() {
+            return StepCheck::UnsafeEvidence(reliance.author);
+        }
+        if let Discharge::Fails(failure) = discharged.discharge {
             return StepCheck::Fails(predicate, failure);
         }
     }
