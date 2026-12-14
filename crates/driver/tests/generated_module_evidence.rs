@@ -468,11 +468,33 @@ fn generated_module_edits_match_a_fresh_database() {
                 REQUEST
             );
         } else if reference.is_some() {
+            let errors: Vec<_> = actual_diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                .collect();
+            let [missing] = errors.as_slice() else {
+                panic!(
+                    "expected one missing-method diagnostic:\n{}",
+                    actual.diagnostics
+                );
+            };
+            assert_eq!(
+                missing.error_code,
+                GlobalErrorCode::new(DiagnosticPass::NameResolution, 10)
+            );
             assert!(
-                actual.diagnostics.contains("no method named `read`"),
+                missing.message.contains("no method named `read`"),
                 "{}",
                 actual.diagnostics
             );
+            let primary = missing
+                .sub_diagnostics
+                .iter()
+                .find(|label| label.is_primary())
+                .and_then(|label| label.span.as_ref())
+                .expect("located missing-method primary label");
+            assert_eq!(primary.file, file);
+            assert_eq!(primary.range, range_after_prefix(&source, "p.", "read"));
             assert!(actual.definitions.is_empty(), "{actual:?}");
         } else if source.contains(REQUEST) {
             let conflicts: Vec<_> = actual_diagnostics
