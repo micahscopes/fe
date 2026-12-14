@@ -1220,7 +1220,7 @@ const fn prefixed(_ ts: Code<TyList>) -> Code<Ty> {{
     quote type {{ Pair2<u8, ${{..ts}}> }}
 }}
 impl Derive<trait Shape> for W {{
-    const fn interface(ty: Type) -> Code<Item> {{
+    const fn interface(_ ty: Type) -> Code<Item> {{
         let t = prefixed(bad_element(field_type(field(ty, 1))))
         quote {{ type S = ${{t}} }}
     }}
