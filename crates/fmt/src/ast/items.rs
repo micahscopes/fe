@@ -1246,7 +1246,11 @@ impl ToDoc for ast::ContractRecv {
 
 impl ToDoc for ast::RecvArmList {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
-        block_items_doc(self.syntax(), ast::RecvArm::cast, ctx)
+        block_items_doc(
+            self.syntax(),
+            ast::DeclListElement::<ast::RecvArm>::cast,
+            ctx,
+        )
     }
 }
 
@@ -2048,7 +2052,7 @@ impl ToDoc for ast::MsgVariantList {
             self.syntax(),
             "{",
             "}",
-            ast::MsgVariant::cast,
+            ast::DeclListElement::<ast::MsgVariant>::cast,
             indent,
             true,
         )

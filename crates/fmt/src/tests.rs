@@ -411,3 +411,66 @@ fn declaration_list_quotes_and_spreads_roundtrip() {
     assert!(errors.is_empty(), "{errors:#?}\n{formatted}");
     assert_eq!(crate::format_str(&formatted, &config).unwrap(), formatted);
 }
+
+#[test]
+fn message_variant_and_receiver_arm_quotations_roundtrip() {
+    let source = r#"const fn make() {
+    quote msg_variants {}
+    quote recv_arms {}
+    quote msg_variants {
+        #[selector=1]
+        ${variant}{${field}:u256,${..fields}}->u256,
+        // Additional variants
+        ${..variants},
+        #[selector = 2]
+        Last,
+    }
+    quote recv_arms {
+        #[payable]
+        CounterMsg::Inc{x}->u256 { x }
+        // Additional arms
+        ${..arms}
+        _ { () }
+    }
+    quote {
+        pub msg ${message} {
+            #[selector=1]
+            ${variant}{${field}:u256,${..fields}}->u256,
+            ${..variants}
+        }
+        pub contract Counter {
+            ${..storage}
+            recv {
+                CounterMsg::Inc { x } -> u256 { x }
+                ${..arms}
+            }
+        }
+    }
+}"#;
+    let config = crate::Config::default();
+    let formatted = crate::format_str(source, &config).expect("format entry quotations");
+    for fragment in [
+        "quote msg_variants {}",
+        "quote recv_arms {}",
+        "#[selector = 1]",
+        "#[selector = 2]",
+        "${variant} { ${field}: u256, ${..fields} } -> u256",
+        "${..variants},",
+        "CounterMsg::Inc { x } -> u256",
+        "pub msg ${message}",
+        "${..storage}",
+        "recv {",
+        "#[payable]",
+        "// Additional variants",
+        "// Additional arms",
+    ] {
+        assert!(formatted.contains(fragment), "{fragment:?}\n{formatted}");
+    }
+    assert_eq!(formatted.matches("${..arms}").count(), 2, "{formatted}");
+    let (_, errors) = parser::parse_source_file(&formatted, parser::RecoveryMode::NoRecover);
+    assert!(errors.is_empty(), "{errors:?}\n{formatted}");
+    assert_eq!(
+        crate::format_str(&formatted, &config).expect("format entry quotations again"),
+        formatted
+    );
+}
