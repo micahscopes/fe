@@ -23,6 +23,7 @@ llvmpipe selected for Vulkan.
 
 ```sh
 fe test --backend native -O 0 ingots/parallel_plan
+fe test --backend native -O 0 demos/sphincs/fe/permutation
 fe test --backend native -O 0 demos/sphincs/fe/permutation_tests
 fe test --backend native -O 0 demos/sphincs/fe/chains
 cargo test --locked --profile test-release -p fe-gpu --test sphincs_permutation -- --nocapture
@@ -59,3 +60,28 @@ construction and digest verification are outside both measurements.
 Each tile has its own buffers within one submission, so the frame budget
 limits individual bindings, not total memory. The lower case varied
 substantially between runs. These measurements establish a baseline only.
+
+## Generated inner schedule
+
+The preceding table used the loop-based Fe implementation at 4dc90628ea.
+The current version specializes the fixed grid inside each chain. Fe CTFE
+computes all source, destination and neighbour coordinates. The generated
+function fuses the column correction, rotation and permutation into a
+single write per lane. The next phase reads a complete snapshot. The
+24-round loop, 15-step chain and outer tile plan are unchanged. The native
+round test compares both halves of every lane after each round against the
+original operations. The GPU harness prepares generated items for both the
+permutation and its dependent chain ingot.
+
+Same hardware and procedure as above, milliseconds per full rectangle.
+
+| Case | Generated, top first | Generated, lower first | Loop control rerun, top first |
+|---|---:|---:|---:|
+| Top | 7.751 / 11.4 | 7.748 / 11.8 | 264.710 / 268.7 |
+| Lower | 0.686 / 2.7 | 0.686 / 3.1 | 31.074 / 33.2 |
+
+The top shader grew from 17,866 to 47,277 bytes. Adding unroll attributes
+alone to the fixed grid loops produced byte-identical WGSL to the original.
+The measurements establish the combined effect of specialization and
+fusion. They do not isolate register allocation or establish a speedup
+for a complete signer. Compilation time is excluded.

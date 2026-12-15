@@ -1,6 +1,7 @@
 //! Keccak-f[1600] on a 5 by 5 grid of 64-bit lanes.
 
 use core::marker::Copy
+use core::meta::{Code, Generate, Item, Expr, ident_of}
 #[cfg(target = "gpu")]
 use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
 
@@ -128,10 +129,9 @@ fn iota(_ state: mut State, _ round: usize) {
 /// Apply all 24 rounds in place.
 pub fn permute(_ state: mut State) {
     for round in 0..24 {
-        theta(mut state)
-        rho(mut state)
-        let shuffled = pi(ref state)
-        chi(ref shuffled, mut state)
+        var delta: [Lane; 5] = [ZERO; 5]
+        var tmp: State = [ZERO; 25]
+        scheduled::step(mut state, mut delta, mut tmp)
         iota(mut state, round)
     }
 }
@@ -161,5 +161,99 @@ pub fn permute_batch() uses (
         let lane = state[i]
         dst.store(first, lane.lo)
         dst.store(first + 1, lane.hi)
+    }
+}
+
+/// Generate one fixed 5 by 5 round body. Keep the round and chain loops dynamic.
+/// All deltas read the original state. The bijective pi map writes each scratch
+/// lane once, then chi reads that complete snapshot before the next round.
+pub struct Round {}
+
+/// Reify a grid position using only the five possible coordinate literals.
+const fn index_expr(_ i: usize) -> Code<Expr> {
+    let digits: [Code<Expr>; 5] = [quote { 0 }, quote { 1 }, quote { 2 }, quote { 3 }, quote { 4 }]
+    let x = digits[i % 5]
+    let y = digits[i / 5]
+    quote { ${x} + 5 * ${y} }
+}
+
+impl Generate for Round {
+    const fn generate() -> Code<Item> {
+        let state = ident_of(b"state")
+        let delta = ident_of(b"delta")
+        let tmp = ident_of(b"tmp")
+        var mix: Code<Expr> = quote { () }
+        var x: usize = 0
+        while x < 5 {
+            let i = index_expr(x)
+            let l = index_expr((x+4)%5)
+            let r = index_expr((x+1)%5)
+            mix = quote { {
+                ${mix}
+                ${delta}[${i}] = xor_lane(column(ref ${state}, ${l}), rotate_left(column(ref ${state}, ${r}), 1))
+            } }
+            x = x + 1
+        }
+        var move_lanes: Code<Expr> = quote { () }
+        var nonlinear: Code<Expr> = quote { () }
+        var i: usize = 0
+        while i < 25 {
+            let x = i % 5
+            let y = i / 5
+            let col = index_expr(x)
+            let src = index_expr(i)
+            let dst = index_expr(y + 5*((2*x + 3*y)%5))
+            let b = index_expr((x+1)%5 + 5*y)
+            let c = index_expr((x+2)%5 + 5*y)
+            move_lanes = quote { {
+                ${move_lanes}
+                ${tmp}[${dst}] = rotate_left(xor_lane(${state}[${src}], ${delta}[${col}]), RHO_OFFSETS[${src}])
+            } }
+            nonlinear = quote { {
+                ${nonlinear}
+                ${state}[${src}] = combine(${tmp}[${src}], ${tmp}[${b}], ${tmp}[${c}])
+            } }
+            i = i + 1
+        }
+        quote {
+            pub fn step(_ ${state}: mut State, _ ${delta}: mut [Lane; 5], _ ${tmp}: mut State) {
+                ${mix}
+                ${move_lanes}
+                ${nonlinear}
+            }
+        }
+    }
+}
+
+fn column(_ state: ref State, _ i: usize) -> Lane {
+    xor_lane(state[i], xor_lane(state[i+5], xor_lane(state[i+10], xor_lane(state[i+15], state[i+20]))))
+}
+
+fn combine(_ a: Lane, _ b: Lane, _ c: Lane) -> Lane {
+    Lane { lo: a.lo ^ (!b.lo & c.lo), hi: a.hi ^ (!b.hi & c.hi) }
+}
+
+pub mod scheduled with (Round)
+
+#[test]
+fn generated_round_law() {
+    var reference: State = [ZERO; 25]
+    reference[1] = Lane { lo: 0xffffffff, hi: 0x80000000 }
+    reference[17] = Lane { lo: 0x12345678, hi: 0xabcdef12 }
+    var actual = reference
+    for round in 0..24 {
+        theta(mut reference)
+        rho(mut reference)
+        let shuffled = pi(ref reference)
+        chi(ref shuffled, mut reference)
+        iota(mut reference, round)
+        var delta: [Lane; 5] = [ZERO; 5]
+        var tmp: State = [ZERO; 25]
+        scheduled::step(mut actual, mut delta, mut tmp)
+        iota(mut actual, round)
+        for i in 0..25 {
+            assert(reference[i].lo == actual[i].lo)
+            assert(reference[i].hi == actual[i].hi)
+        }
     }
 }

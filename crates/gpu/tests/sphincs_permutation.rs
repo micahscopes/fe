@@ -134,6 +134,7 @@ fn sphincs_permutation() {
         !driver::init_ingot(&mut db, &url),
         "ingot resolution failed"
     );
+    driver::generation::prepare_ingots(&mut db, std::slice::from_ref(&url)).unwrap();
     let ingot = db
         .workspace()
         .containing_ingot(&db, url)
@@ -268,6 +269,7 @@ fn check_chains(signing: bool) {
         .unwrap();
     let url = Url::from_directory_path(path).unwrap();
     assert!(!driver::init_ingot(&mut db, &url));
+    driver::generation::prepare_ingots(&mut db, std::slice::from_ref(&url)).unwrap();
     let ingot = db.workspace().containing_ingot(&db, url).unwrap();
     let diags = db.run_on_ingot(ingot);
     assert!(diags.is_empty(), "{}", diags.format_diags(&db));
