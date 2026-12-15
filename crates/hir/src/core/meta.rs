@@ -2412,6 +2412,7 @@ impl<'db> ItemCode<'db> {
         Self {
             data: CodeData::StringLiteral(StringId::new(db, text)),
             expanded_nodes,
+            contains_scoped_bindings: false,
         }
     }
 
