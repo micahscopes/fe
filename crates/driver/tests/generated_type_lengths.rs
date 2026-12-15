@@ -109,7 +109,7 @@ fn generated_lengths_require_scalar_holes_and_the_declared_const_type() {
     let [error] = errors.as_slice() else {
         panic!("expected one expression-hole error, got {errors:?}");
     };
-    assert_eq!(error.error_code.to_string(), "19-0000");
+    assert_eq!(error.error_code.to_string(), "8-0165");
     assert!(
         error.message.contains("expression quotation hole requires"),
         "{error:?}"
