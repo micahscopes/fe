@@ -1,0 +1,161 @@
+// The host can offer only separate launches. Observe a successful reply
+// before asking for the successor. A failed pass has no successor.
+use ingot::browser_schedule
+use std::wasm::{Log, log_u64}
+
+pub const GUARD: u32 = 0xdeadbeef
+pub const REJECT: u32 = 0xffffffff
+pub const N: u32 = 65536
+
+pub struct Launch {
+    pub start: u32,
+    pub width: u32,
+    pub pipeline: u32,
+    pub groups: u32,
+    pub source: u32,
+    pub destination: u32,
+    pub radix: u32,
+    pub publish: u32,
+}
+impl Copy for Launch {}
+
+pub struct Plan {
+    pub command: u32,
+    pub word: u32,
+    pub count: u32,
+    pub entries: [Launch; 16],
+}
+
+pub const fn plan(_ command: u32) -> Plan {
+    let expected = browser_schedule(command)
+    assert(expected != 0)
+    let cooperative = command == 0xfffffff7 || command == 0xfffffff8
+    let snapshot = command == 0xfffffff7 || command == 0xfffffff9
+    let empty = Launch { start: 0, width: 0, pipeline: 0, groups: 0, source: 0, destination: 0, radix: 0, publish: 0 }
+    var entries = [empty; 16]
+    var word = expected
+    var start: u32 = 0
+    var count: u32 = 0
+    while word != 0 {
+        let tag = word & 3
+        assert(tag != 0)
+        let width = if tag == 3 { if cooperative { 7 } else { 4 } } else { tag }
+        assert(start+width <= 16)
+        if snapshot && count == 0 { assert(width == 1) }
+        let tile = width == 7
+        let divisor: u32 = if tile { 128 } else { 64 << width }
+        assert(N%divisor == 0)
+        entries[count as usize] = Launch {
+            start, width,
+            pipeline: if tile { 1 } else { 0 },
+            groups: N/divisor,
+            source: count%2,
+            destination: 1-count%2,
+            radix: if tile { 0 } else { 1 << width },
+            publish: if start+width == 16 { 2 } else if snapshot && start == 0 { 1 } else { 0 },
+        }
+        start += width
+        count += 1
+        word = word >> 2
+    }
+    assert(start == 16)
+    Plan { command, word: expected, count, entries }
+}
+
+pub fn accepted(_ p: Plan, _ word: u32, _ next: u32, _ status: u32, _ guard: u32) -> bool {
+    word == p.word && next < p.count && status == 0 && guard == GUARD
+}
+
+// Wire order is fixed for this diagnostic. A blank reply means refusal.
+pub fn send(_ p: Plan, _ word: u32, _ next: u32, _ status: u32, _ guard: u32) -> u32
+    uses (log: mut Log) {
+    if next == REJECT {
+        if word != 0 || status != 0 || guard != GUARD { return REJECT }
+        log_u64(p.command as u64)
+        log_u64(N as u64)
+        log_u64((N/128) as u64)
+        return p.count
+    }
+    if !accepted(p, word, next, status, guard) { return REJECT }
+    let step = p.entries[next as usize]
+    log_u64(step.start as u64)
+    log_u64(step.width as u64)
+    log_u64(step.pipeline as u64)
+    log_u64(step.groups as u64)
+    log_u64(step.source as u64)
+    log_u64(step.destination as u64)
+    log_u64(step.radix as u64)
+    log_u64(step.publish as u64)
+    p.count
+}
+
+// Independent exact oracle. These vectors exercise every frequency and,
+// for the geometric series, every input address. No FFT or Montgomery
+// multiplication is shared with the shader.
+const P: u64 = 2013265921
+const fn power(_ base: u64, _ exponent: u32) -> u64 {
+    var x = base
+    var e = exponent
+    var y: u64 = 1
+    while e > 0 {
+        if e%2 == 1 { y = (y*x)%P }
+        x = (x*x)%P
+        e /= 2
+    }
+    y
+}
+const ROOT: u64 = power(31, 30720)
+const LAST: u64 = power(2, N)
+const HALF: u64 = power(2, N/2)
+static_assert(LAST != 1 && power(ROOT, N/2) == P-1)
+
+fn sample(_ vector: u32, _ index: u32, _ geometric: u64) -> u64 {
+    if vector == 0 { if index == 1 { 1 } else { 0 } }
+    else if vector == 1 { if index == N-1 { 2 } else { 1 } }
+    else { geometric }
+}
+
+pub fn input(_ vector: u32) -> u32 uses (log: mut Log) {
+    if vector >= 3 { return REJECT }
+    var geometric: u64 = 1
+    var i: u32 = 0
+    while i < N {
+        log_u64(sample(vector, i, geometric))
+        geometric = geometric*2%P
+        i += 1
+    }
+    N
+}
+
+pub fn verify(_ vector: u32, _ publication: u32, _ result: std::wasm::HostText) -> u32 {
+    if vector >= 3 || result.len() != 4*N || (publication != 1 && publication != 2) { return REJECT }
+    let bytes = result.copy()
+    let factor = if vector == 1 { power(ROOT, N-1) } else { ROOT }
+    var w: u64 = 1
+    var geometric: u64 = 1
+    var i: u32 = 0
+    while i < N {
+        let j = (i as usize)*4
+        let value = (bytes.byte_at(j) as u64) | ((bytes.byte_at(j+1) as u64) << 8)
+            | ((bytes.byte_at(j+2) as u64) << 16) | ((bytes.byte_at(j+3) as u64) << 24)
+        if value >= P { return i }
+        if publication == 1 {
+            let a = sample(vector, i/2, geometric)
+            let b = sample(vector, i/2+N/2, (geometric*HALF)%P)
+            let expected = if i%2 == 0 { (a+b)%P } else { (a+P-b)%P }
+            if value != expected { return i }
+            if i%2 == 1 { geometric = (2*geometric)%P }
+        } else {
+            if vector == 2 {
+                // (1 - 2*w) * F[k] = 1 - 2^N
+                if value * (P+1-(2*w)%P) % P != (P+1-LAST)%P { return i }
+            } else {
+                let dc: u64 = if vector == 1 && i == 0 { N as u64 } else { 0 }
+                if value != dc+w { return i }
+            }
+            w = (w*factor)%P
+        }
+        i += 1
+    }
+    N
+}

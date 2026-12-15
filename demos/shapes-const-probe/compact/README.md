@@ -272,7 +272,7 @@ separate integration work.
 
 Build the Wasm ingot and export the shapes_matrix shaders to the same
 directory. Run `node preview.mjs DIR preview.html` from this directory.
-Open the single file in Chromium with WebGPU and timestamp queries enabled.
+Open the single file in Chromium with WebGPU enabled.
 Use localhost if the browser restricts WebGPU on files. The page needs no
 network assets. It runs four profiles on three inputs and validates each
 output before allowing navigation. Select a schedule, type a butterfly
@@ -281,8 +281,27 @@ require an additional visible result after the first layer.
 
 The Fe draw_graph export emits a bounded ASCII fragment through the Wasm
 log effect. It owns the pass grouping, labels, SVG and destination links.
-The preview shell supplies styling, DOM events and the existing external
-WebGPU correctness harness. Its results are verified runs, not a live
-per-click trace. This is a development preview for bridge integration.
-Keep the diagnostic host out of Orbit. On a secure test page call
-checkPreview(html) from check-preview.js to exercise both viewport sizes.
+The preview shell supplies styling and DOM events. The Fe generator emits
+four Wasm entries, one per combination of placement profile and observation.
+Each closes over its CTFE plan. The startup call returns a setup command,
+element count, workgroup count and number of passes. For each pass Fe checks
+the returned schedule, previous status, guard and pass range before emitting
+eight words in order: first layer, width, pipeline, workgroup count, source,
+destination, radix and publication. A publication of 1 means the first-layer
+snapshot and 2 means the final transform. Zero keeps the value private.
+
+The temporary launch.js adapter owns buffer lifetimes, issues WebGPU calls
+and waits for each individual reply before continuing. Fe supplies three
+inputs and checks readbacks using independent field identities. Only after
+all checks pass can the user navigate the completed runs. This diagnostic
+does not provide a generated Web IDL adapter or the full shared protocol.
+In particular the host owns sequencing and the binding to this exact bundle.
+A matching schedule alone cannot prove either. Keep this host out of Orbit.
+
+On a secure test page call checkPreview(html) and checkRefusal(html) from
+check-preview.js for the two viewport sizes and injected failures.
+Run `node check-launch.mjs MODULE.wasm RECEIPT.json` with a recent
+six-profile check.js receipt to compare the generated launch records
+against independently decoded hardware schedules. It also checks every
+output against the BigInt reference, then corrupts and shortens each
+readback. Neither check.js nor check-launch.mjs ships in the preview.

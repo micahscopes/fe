@@ -1,0 +1,110 @@
+// Temporary WebGPU adapter. Fe owns the profiles, command stream, launch
+// geometry, input data and output validation. Await each individual reply.
+async function runProfiles(assets,options) {
+    const wasm=Uint8Array.from(atob(assets.wasm),c=>c.charCodeAt(0))
+    let words=[]
+    const {instance:{exports:fe}}=await WebAssembly.instantiate(wasm,{env:{
+        __fe_revert(){throw Error('Fe rejected the request.')},
+        sys_wasm_log_u64(x){
+            if(x<0n || x>0xffffffffn || words.length>=65536) throw Error('Invalid Fe message.')
+            words.push(Number(x))
+        }
+    }})
+    const draw=(command,schedule,depth,index)=>{
+        words=[]
+        if(fe.draw_graph(command,schedule,depth,index)!==0 || words.length>16384 ||
+            words.some(x=>x>127)) throw Error('Invalid graph frame.')
+        return String.fromCharCode(...words)
+    }
+    const adapter=await navigator.gpu.requestAdapter()
+    if(!adapter) throw Error('No WebGPU adapter available.')
+    const device=await adapter.requestDevice()
+    const U=GPUBufferUsage, guard=0xdeadbeef
+    const data=size=>device.createBuffer({size,usage:U.STORAGE|U.COPY_SRC|U.COPY_DST})
+    const put=(buffer,offset,value)=>device.queue.writeBuffer(buffer,offset,Uint32Array.of(value))
+    const compile=code=>device.createComputePipelineAsync({layout:'auto',
+        compute:{module:device.createShaderModule({code}),entryPoint:'main'}})
+    const bind=(pipeline,group,buffers)=>device.createBindGroup({
+        layout:pipeline.getBindGroupLayout(group),
+        entries:buffers.map((buffer,binding)=>({binding,resource:{buffer}}))
+    })
+    const setup={}
+    try {
+        device.pushErrorScope('validation')
+        const pipelines=await Promise.all([compile(assets.base),compile(assets.cached)])
+        for(const option of options){
+            const entry=fe[option.dataset.entry]
+            words=[]
+            const count=entry(0,-1,0,guard)>>>0
+            if(count<1||count>16||words.length!==3) throw Error('Invalid profile.')
+            const [command,n,setupGroups]=words
+            const size=n*4, status=data(4), config=data(4), params=data(size+8)
+            const buffers=[data(size+4),data(size+4)]
+            const read=device.createBuffer({size:size+8,usage:U.MAP_READ|U.COPY_DST})
+            const flags=pipelines.map(pipe=>bind(pipe,1,[status]))
+            const groups=pipelines.map(pipe=>buffers.map((src,i)=>bind(pipe,0,[src,buffers[1-i],params])))
+            // One in-flight request per buffer set. Copy guards and status
+            // before releasing any readback, even on a private transition.
+            async function launch(id,group,extent,result,offset,bytes,vector,publication,guardOffset=size) {
+                const encoder=device.createCommandEncoder()
+                encoder.clearBuffer(status)
+                const pass=encoder.beginComputePass()
+                pass.setPipeline(pipelines[id])
+                pass.setBindGroup(0,group)
+                pass.setBindGroup(1,flags[id])
+                pass.dispatchWorkgroups(extent)
+                pass.end()
+                encoder.copyBufferToBuffer(status,0,read,0,4)
+                encoder.copyBufferToBuffer(result,guardOffset,read,4,4)
+                if(bytes)encoder.copyBufferToBuffer(result,offset,read,8,bytes)
+                device.queue.submit([encoder.finish()])
+                await read.mapAsync(GPUMapMode.READ)
+                try{
+                    const mapped=read.getMappedRange()
+                    const [fault,sentinel,value]=new Uint32Array(mapped,0,3)
+                    if(fault||sentinel!==guard)throw Error('GPU pass failed or wrote past its output.')
+                    if(publication){
+                        const mark=fe.arena_mark()
+                        try{
+                            const ptr=fe.alloc(bytes)>>>0
+                            new Uint8Array(fe.memory.buffer,ptr,bytes).set(new Uint8Array(mapped,8,bytes))
+                            const checked=fe.browser_verify(vector,publication,ptr,bytes)>>>0
+                            if(checked!==n)throw Error('Output mismatch at slot '+checked)
+                        }finally{fe.arena_release(mark)}
+                    }
+                    return {fault,sentinel,value}
+                }finally{read.unmap()}
+            }
+            put(config,0,command)
+            put(params,0,guard) // Setup reserves word zero for the first pass.
+            const init=bind(pipelines[0],0,[buffers[0],params,config])
+            const ready=await launch(0,init,setupGroups,params,size+4,4,0,0,0)
+            const schedule=ready.value
+            const steps=[]
+            for(let vector=0;vector<3;vector++){
+                words=[]
+                if(fe.browser_input(vector)!==n||words.length!==n)throw Error('Invalid input.')
+                device.queue.writeBuffer(buffers[0],0,Uint32Array.from(words))
+                for(const b of buffers)put(b,size,guard)
+                let previous=ready
+                for(let i=0;i<count;i++){
+                    words=[]
+                    if((entry(schedule,i,previous.fault,previous.sentinel)>>>0)!==count||words.length!==8)
+                        throw Error('Fe rejected the GPU schedule.')
+                    const [start,width,id,extent,src,dst,radix,publish]=words
+                    if(src>1||dst!==1-src||id>1||!extent||(publish===2)!==(i===count-1))
+                        throw Error('Malformed launch descriptor.')
+                    if(!vector)steps.push(width)
+                    put(params,0,start)
+                    if(radix)put(params,size+4,radix)
+                    previous=await launch(id,groups[id][src],extent,buffers[dst],0,publish?size:0,vector,publish)
+                }
+            }
+            setup[option.value]={command,schedule,steps}
+            for(const b of [...buffers,params,status,config,read])b.destroy()
+        }
+        const error=await device.popErrorScope()
+        if(error)throw error
+        return {draw,setup}
+    }finally{device.destroy()}
+}

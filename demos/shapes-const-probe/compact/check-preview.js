@@ -32,3 +32,33 @@ const checkPreview = async html=>{
  return results
  }finally{frame.remove()}
 }
+
+// Instrument only the disposable test frame. An injected lane fault, a
+// stale schedule or a guard overwrite must stop before the next submit.
+async function checkRefusal(html){
+    const cases=[
+        ['status','tile_out[tile_dest] = a;', 'atomicStore(&status.code, 50u); tile_out[tile_dest] = a;',2],
+        ['guard','tile_out[tile_dest] = a;', 'if tile_dest == 0u { tile_out[65536u] = 0u; } tile_out[tile_dest] = a;',2],
+        ['stale','const schedule=ready.value','const schedule=ready.value^1',1]
+    ]
+    const results=[]
+    for(const [name,original,mutant,expected] of cases){
+        const frame=document.createElement('iframe')
+        try{
+            if(!html.includes(original))throw Error('missing injection point')
+            frame.srcdoc=html.replace(original,()=>mutant).replace('device.queue.submit(',
+                'window.submits=(window.submits||0)+1; device.queue.submit(')
+            document.body.append(frame)
+            for(let t=0;t<100;t++){
+                await new Promise(resolve=>setTimeout(resolve,50))
+                if(frame.contentDocument.querySelector('#status')?.textContent.startsWith('Unable'))break
+            }
+            const doc=frame.contentDocument, reason=doc.querySelector('#status')?.textContent
+            if(frame.contentWindow.submits!==expected || doc.querySelector('article').children.length ||
+                !doc.querySelector('form').hidden || !reason.includes(name==='stale'?'Fe rejected':'GPU pass failed'))
+                throw Error(name+' '+reason+' submits '+frame.contentWindow.submits)
+            results.push([name,expected,reason])
+        }finally{frame.remove()}
+    }
+    return results
+}

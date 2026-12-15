@@ -1344,3 +1344,46 @@ pub fn draw_graph(_ command: u32, _ schedule: u32, _ depth: u32, _ index: u32) -
     uses (log: mut std::wasm::Log) {
     graph_view::render(command, schedule, depth, index)
 }
+
+pub struct BrowserEntries {}
+
+const fn browser_entry(_ name: Ident, _ command: Code<Expr>) -> Code<Item> {
+    quote {
+        #[unsafe(export)]
+        pub fn ${name}(_ word: u32, _ next: u32, _ status: u32, _ guard: u32) -> u32
+            uses (log: mut std::wasm::Log) {
+            let p = ${command}
+            browser_plan::send(p, word, next, status, guard)
+        }
+    }
+}
+
+const CACHED: browser_plan::Plan = browser_plan::plan(0xfffffff8)
+const CACHED_VISIBLE: browser_plan::Plan = browser_plan::plan(0xfffffff7)
+const LOCAL: browser_plan::Plan = browser_plan::plan(0xfffffffb)
+const LOCAL_VISIBLE: browser_plan::Plan = browser_plan::plan(0xfffffff9)
+
+impl Generate for BrowserEntries {
+    const fn generate() -> Code<Item> {
+        let a = browser_entry(ident_of(b"cached_private"), quote { (CACHED) })
+        let b = browser_entry(ident_of(b"cached_visible"), quote { (CACHED_VISIBLE) })
+        let c = browser_entry(ident_of(b"local_private"), quote { (LOCAL) })
+        let d = browser_entry(ident_of(b"local_visible"), quote { (LOCAL_VISIBLE) })
+        append(append(a,b),append(c,d))
+    }
+}
+
+#[cfg(target = "wasm")]
+pub mod browser_entries with (BrowserEntries)
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn browser_input(_ vector: u32) -> u32 uses (log: mut std::wasm::Log) {
+    browser_plan::input(vector)
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn browser_verify(_ vector: u32, _ publication: u32, _ result: std::wasm::HostText) -> u32 {
+    browser_plan::verify(vector, publication, result)
+}

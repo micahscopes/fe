@@ -1,0 +1,56 @@
+// Independent differential test. No GPU or browser required.
+import {readFileSync} from 'node:fs'
+import assert from 'node:assert/strict'
+import vm from 'node:vm'
+const reference=vm.runInNewContext(readFileSync(new URL('check.js',import.meta.url),'utf8')+'\nreference')
+const [file,receipt]=process.argv.slice(2)
+const profiles=JSON.parse(readFileSync(receipt)).setup
+let log=[]
+const {instance:{exports:fe}}=await WebAssembly.instantiate(readFileSync(file),{env:{
+    sys_wasm_log_u64:x=>log.push(Number(x)), __fe_revert(){throw Error('Fe trap')}
+}})
+for(const [entry,key] of Object.entries({cached_private:'cached@measured',cached_visible:'cached@exposed',
+        local_private:'b65536@measured',local_visible:'b65536@exposed'})) {
+    const {command,schedule,steps}=profiles[key]
+    const call=(word,next,status=0,guard=0xdeadbeef)=>{
+        log=[]
+        return fe[entry](word,next,status,guard)>>>0
+    }
+    assert.equal(call(0,-1),steps.length)
+    assert.deepEqual(log,[command,65536,512])
+    let start=0
+    for(const [i,width] of steps.entries()){
+        assert.equal(call(schedule,i),steps.length)
+        assert.deepEqual(log,[start,width,+(width===7),width===7?512:1024/(2**width),i%2,1-i%2,
+            width===7?0:2**width,i===steps.length-1?2:i===0&&key.endsWith('@exposed')?1:0])
+        for(const bad of [[schedule^1,i],[schedule,i,50],[schedule,i,0,0],[schedule,steps.length]]){
+            assert.equal(call(...bad),0xffffffff)
+            assert.deepEqual(log,[])
+        }
+        start+=width
+    }
+    assert.equal(start,16)
+    console.log(entry,steps)
+}
+for(let vector=0;vector<3;vector++){
+    log=[]
+    const n=fe.browser_input(vector)
+    assert.equal(log.length,n)
+    const input=Uint32Array.from(log)
+    const snapshot=new Uint32Array(n)
+    for(let i=0;i<n/2;i++){
+        const a=input[i],b=input[i+n/2],p=2013265921
+        snapshot[2*i]=(a+b)%p
+        snapshot[2*i+1]=(a+p-b)%p
+    }
+    for(const [kind,expected] of [[1,snapshot],[2,reference(input)]]){
+        const mark=fe.arena_mark(),ptr=fe.alloc(4*n)>>>0
+        new Uint8Array(fe.memory.buffer,ptr,4*n).set(new Uint8Array(expected.buffer))
+        assert.equal(fe.browser_verify(vector,kind,ptr,4*n),n)
+        new Uint8Array(fe.memory.buffer,ptr,4*n)[4*n-4]^=1
+        assert.equal(fe.browser_verify(vector,kind,ptr,4*n),n-1)
+        assert.equal(fe.browser_verify(vector,kind,ptr,4*n-4)>>>0,0xffffffff)
+        fe.arena_release(mark)
+    }
+    console.log('vector',vector,'verified')
+}
