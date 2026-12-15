@@ -2383,10 +2383,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             .ok_or(CtfeError::OutOfBounds { origin })
     }
 
-    fn identifier_bytes(
+    fn byte_interval(
         &mut self,
         bytes: &CtfeConstValue<'db>,
         bounds: Option<(&CtfeConstValue<'db>, &CtfeConstValue<'db>)>,
+        out_of_bounds: &'static str,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, (Vec<u8>, (usize, usize))> {
         let invalid = || CtfeError::NotConstEvaluable { origin };
@@ -2401,7 +2402,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         };
         let bad_span = || CtfeError::InvalidOperation {
             origin,
-            message: "identifier span out of bounds".into(),
+            message: out_of_bounds.into(),
         };
         let (start, end) = if let Some((start, end)) = bounds {
             (
@@ -2599,13 +2600,31 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     (MetaExternIntrinsic::IdentOf, [bytes]) => (bytes, None),
                     _ => return Err(CtfeError::NotConstEvaluable { origin }.into()),
                 };
-                let (bytes, interval) = self.identifier_bytes(bytes, bounds, origin)?;
+                let (bytes, interval) =
+                    self.byte_interval(bytes, bounds, "identifier span out of bounds", origin)?;
                 let spelling =
                     std::str::from_utf8(&bytes).map_err(|_| CtfeError::InvalidOperation {
                         origin,
                         message: "expected one Fe identifier".into(),
                     })?;
                 self.pack_ident(instance, result_ty, spelling, Some(interval), origin)
+            }
+            MetaExternIntrinsic::StringLiteral => {
+                let [bytes, start, end] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let (bytes, _) = self.byte_interval(
+                    bytes,
+                    Some((start, end)),
+                    "string literal span out of bounds",
+                    origin,
+                )?;
+                let text = String::from_utf8(bytes).map_err(|_| CtfeError::InvalidOperation {
+                    origin,
+                    message: "string literal span is not valid UTF-8".into(),
+                })?;
+                let code = ItemCode::string_literal(self.db, text);
+                self.pack_item_code(result_ty, code, origin)
             }
             MetaExternIntrinsic::FieldName => {
                 let [field] = args else {

@@ -210,6 +210,8 @@ pub enum ScopedBindingKind {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FrozenCode {
+    /// Decoded UTF-8 data for an ordinary string literal (`Code<Expr>`).
+    StringLiteral(String),
     /// A locally closed binder. Its installation gets its own identity.
     BindScoped {
         binder: ScopedBindingKind,
@@ -294,7 +296,8 @@ impl FrozenCode {
                 declaration: false, ..
             } => FrozenCodeKind::Expr,
             Self::InitList(_) => FrozenCodeKind::Init,
-            Self::ConstructType { .. }
+            Self::StringLiteral(_)
+            | Self::ConstructType { .. }
             | Self::ConstructVariant { .. }
             | Self::FieldBinding { .. } => FrozenCodeKind::Expr,
             Self::TypePat { .. } | Self::VariantPat { .. } => FrozenCodeKind::Pat,

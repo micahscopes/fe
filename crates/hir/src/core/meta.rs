@@ -26,7 +26,8 @@ use crate::{
         },
     },
     hir_def::{
-        Enum, EnumVariant, FieldParent, GenericParamOwner, IdentId, ItemKind, Struct, VariantKind,
+        Enum, EnumVariant, FieldParent, GenericParamOwner, IdentId, ItemKind, StringId, Struct,
+        VariantKind,
         scope_graph::{ModuleItemOrigin, ScopeId},
     },
     span::{DynLazySpan, HirOrigin},
@@ -2340,6 +2341,7 @@ pub fn code_kind_from_ty<'db>(
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum CodeData<'db> {
+    StringLiteral(StringId<'db>),
     BindScoped {
         binder: ScopedBindingKind,
         token: usize,
@@ -2403,6 +2405,15 @@ pub struct ItemCode<'db> {
 }
 
 impl<'db> ItemCode<'db> {
+    pub(crate) fn string_literal(db: &'db dyn HirAnalysisDb, text: String) -> Self {
+        // Each expanded occurrence carries the text as well as the literal node.
+        let expanded_nodes = text.len().saturating_add(1);
+        Self {
+            data: CodeData::StringLiteral(StringId::new(db, text)),
+            expanded_nodes,
+        }
+    }
+
     pub fn empty(kind: common::generation::FrozenCodeKind) -> Self {
         Self {
             data: CodeData::Empty { kind },
@@ -2428,7 +2439,8 @@ impl<'db> ItemCode<'db> {
                 declaration: false, ..
             } => FrozenCodeKind::Expr,
             CodeData::InitList(_) => FrozenCodeKind::Init,
-            CodeData::ConstructType { .. }
+            CodeData::StringLiteral(_)
+            | CodeData::ConstructType { .. }
             | CodeData::ConstructVariant { .. }
             | CodeData::FieldBinding { .. } => FrozenCodeKind::Expr,
             CodeData::TypePat { .. } | CodeData::VariantPat { .. } => FrozenCodeKind::Pat,
@@ -3142,6 +3154,7 @@ impl<'db> ItemCode<'db> {
                     declaration: *declaration,
                 })
             }
+            CodeData::StringLiteral(text) => Ok(FrozenCode::StringLiteral(text.data(db).clone())),
             CodeData::Empty { kind } => Ok(FrozenCode::Empty { kind: *kind }),
             // The frozen list keeps the shape of the evaluated one, and each
             // shared fragment is frozen once however often it occurs.
@@ -3337,7 +3350,7 @@ impl<'db> ItemCode<'db> {
         match &self.data {
             CodeData::BindScoped { body, .. } => return body.validate(db),
             CodeData::ScopedBinding { label, .. } => return label.validate(db),
-            CodeData::Empty { .. } => return Ok(()),
+            CodeData::Empty { .. } | CodeData::StringLiteral(_) => return Ok(()),
             // A fragment shared by several occurrences is checked once.
             CodeData::InitList(items) => {
                 for item in items.iter_distinct() {

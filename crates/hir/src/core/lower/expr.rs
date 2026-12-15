@@ -653,6 +653,10 @@ impl<'db> Expr<'db> {
         use common::generation::{FrozenCode, FrozenCodeKind, FrozenDeclKind, FrozenTy};
         let db = ctxt.f_ctxt.db();
         match code {
+            FrozenCode::StringLiteral(value) => ctxt.push_expr(
+                Self::Lit(LitKind::String(StringId::from_str(db, value))),
+                HirOrigin::raw(origin_ast),
+            ),
             FrozenCode::ScopedBinding {
                 binder: common::generation::ScopedBindingKind::Local,
                 depth,

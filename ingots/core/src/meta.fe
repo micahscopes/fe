@@ -135,6 +135,9 @@ extern {
     /// Check the entire byte array for one Fe identifier.
     pub const fn ident_of<const N: usize>(_ bytes: [u8; N]) -> Ident
 
+    /// Build a string literal from a half-open byte interval containing valid UTF-8.
+    pub const fn string_literal<const N: usize>(_ bytes: [u8; N], _ start: usize, _ end: usize) -> Code<Expr>
+
     /// Obtain the compiler-issued `Type` handle for `T`, retaining its identity.
     pub const fn type_of<T>() -> Type
 
