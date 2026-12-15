@@ -2418,7 +2418,7 @@ impl<'db> ItemCode<'db> {
             CodeData::Template { kind, .. }
             | CodeData::Empty { kind }
             | CodeData::Concat { kind, .. } => *kind,
-            CodeData::BindReceiver { .. } => FrozenCodeKind::Item,
+            CodeData::BindReceiver { body, .. } => body.kind(),
             CodeData::ReceiverBinding {
                 declaration: true, ..
             } => FrozenCodeKind::Pat,
@@ -2454,6 +2454,10 @@ impl<'db> ItemCode<'db> {
         token: usize,
         active: &[usize],
     ) -> Result<Self, &'static str> {
+        use common::generation::FrozenCodeKind;
+        if !matches!(self.kind(), FrozenCodeKind::Item | FrozenCodeKind::RecvArms) {
+            return Err("receiver binding callback must return Code<Item> or Code<RecvArms>");
+        }
         let mut declarations = 0;
         self.visit_free_receiver_bindings(db, &mut |found, declaration| {
             if !active.contains(&found) {
