@@ -1,4 +1,6 @@
-use ingot::token::{Bodies, BodiesMsg, Packed, PackedMsg, PackedPair, PackedPairMsg}
+use ingot::token::{Packed, PackedMsg}
+use ingot::pair::{PackedPair, PackedPairMsg}
+use ingot::bodies::{Bodies, BodiesMsg}
 use std::evm::{Address, Evm}
 
 #[test]

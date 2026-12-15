@@ -654,8 +654,10 @@ fn classic_generated_layout_and_bodies() {
         .0;
     assert_eq!(packed.len(), 291);
     assert!(
-        source.contains("pub mod token with ("),
-        "layout contracts must be generated under token"
+        ["token", "pair", "bodies"]
+            .iter()
+            .all(|name| source.contains(&format!("pub mod {name} with ("))),
+        "each layout input must have its own generation request"
     );
     for input in [PACKED_PAIR, BODIES] {
         assert!(

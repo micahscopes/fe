@@ -27,6 +27,10 @@ pub mod token {
             Bar { x } -> u256 { x }
         }
     }
+}
+
+pub mod pair {
+    use std::abi::sol
 
     pub msg PackedPairMsg {
         #[selector = sol("setLeft(uint8)")]
@@ -60,6 +64,10 @@ pub mod token {
             }
         }
     }
+}
+
+pub mod bodies {
+    use std::abi::sol
 
     pub msg BodiesMsg {
         #[selector = sol("unnamed(uint256)")]

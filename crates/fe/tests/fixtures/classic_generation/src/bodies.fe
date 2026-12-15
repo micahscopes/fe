@@ -257,6 +257,24 @@ const fn bind_parameters<const N: usize, const P: usize, const V: usize, const E
     let body = invariant(emit_list(cx, root, mut unused))
     let variant = entry.variant
     let reply = entry.reply
+    if entry.param_count == 0 {
+        if let Option::Some(requirements) = effects {
+            if payable {
+                return quote recv_arms {
+                    #[payable]
+                    ${variant} -> ${reply} uses (${..requirements}) { ${..body} }
+                }
+            }
+            return quote recv_arms { ${variant} -> ${reply} uses (${..requirements}) { ${..body} } }
+        }
+        if payable {
+            return quote recv_arms {
+                #[payable]
+                ${variant} -> ${reply} { ${..body} }
+            }
+        }
+        return quote recv_arms { ${variant} -> ${reply} { ${..body} } }
+    }
     if let Option::Some(requirements) = effects {
         if payable {
             return quote recv_arms {
@@ -776,6 +794,22 @@ const fn emit_list<const N: usize, const P: usize, const V: usize, const E: usiz
     Result::Ok(out)
 }
 
+// A statement spread never supplies a trailing value. Recognize a single
+// value-returning branch so two such branches can return one conditional.
+const fn returned_expr<const E: usize, const S: usize>(
+    _ ast: AstArena<E, S>, _ branch: u16,
+) -> u16 {
+    var id = branch
+    while id != 0 && (id as usize) < ast.stmt_count {
+        let node = ast.stmts[id as usize]
+        if node.next != 0 { return 0 }
+        if node.kind == StmtKind::Return { return node.expr }
+        if node.kind != StmtKind::Block { return 0 }
+        id = node.body
+    }
+    0
+}
+
 const fn emit_statement<const N: usize, const P: usize, const V: usize, const E: usize, const S: usize>(
     _ cx: Context<N, P, V, E, S>, _ id: u16, _ effects: mut Effects<V>,
 ) -> Result<BodyError, Code<Stmts>> {
@@ -827,6 +861,23 @@ const fn emit_statement<const N: usize, const P: usize, const V: usize, const E:
             let cond = match emit_expr(cx, node.expr, boolean(), node.span, mut effects) {
                 Result::Ok(value) => value,
                 Result::Err(error) => return Result::Err(error),
+            }
+            if let Option::Some(word) = cx.reply {
+                let left = returned_expr(cx.ast, node.body)
+                let right = returned_expr(cx.ast, node.alt)
+                if left != 0 && right != 0 {
+                    let yes = match emit_expr(cx, left, word, node.span, mut effects) {
+                        Result::Ok(value) => value,
+                        Result::Err(error) => return Result::Err(error),
+                    }
+                    let no = match emit_expr(cx, right, word, node.span, mut effects) {
+                        Result::Ok(value) => value,
+                        Result::Err(error) => return Result::Err(error),
+                    }
+                    return Result::Ok(quote stmts {
+                        return if ${cond} { ${yes} } else { ${no} }
+                    })
+                }
             }
             let yes = match emit_statement(cx, node.body, mut effects) {
                 Result::Ok(code) => code,
