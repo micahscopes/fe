@@ -194,5 +194,41 @@ fault reporting differ. Timings exclude setup and reference checks.
 
 At depth 16 the measured AMD profile is reused unchanged on NVIDIA.
 At depth 22 the planner assigns unit cost to every legal pass as a
-minimum-pass experiment. The native host currently supports one ordinary
-radix per schedule plus cooperative regions. It rejects other mixtures.
+minimum-pass experiment.
+
+### Native placement calibration
+
+Run resident with the shader directory and `calibrate`. Save stdout as
+cost-rtx.log. For each width 1, 2, 4 and 7 the probe runs every offset
+modulo that width, filling the ends with singles. Each full transform has
+a dense geometric check, a perturbed warmup and ten timed trials. Two
+timestamps per pass yield execution and the preceding gap. The probe
+checks every output. Discard a log if the executable fails.
+
+Run `python3 native_costs.py cost-rtx.log` to reconstruct the price rows
+and the median inter-pass gap. The Fe RTX16 and RTX22 fixtures feed these
+costs to the same reader-aware CTFE planner used for the browser.
+The native profile encodes up to ten literal three-bit widths in a u32.
+Fe checks the bound. The host copies the radix when ordinary widths
+change within a transform. This supports mixed widths.
+Calibration timestamps perturb execution and the model
+assumes a constant boundary penalty. Check the choice in a separate run.
+
+Repeat the comparison above with native and native-reverse instead of
+cooperative and cooperative-reverse. Name the logs rtx-native and
+rtx-native-reverse with corresponding -cuda files. Run
+`python3 resident_report.py DIRECTORY native` to compare prices with the
+fixture, enumerate every cover, verify the emitted paths and summarize
+the trials. Use the original calibration log for fixture verification.
+
+An optional third argument `poll` yields the CPU between nonblocking
+device polls while waiting for readback. The default waits in wgpu.
+Native modes emit host rows on stderr with milliseconds for upload and
+encoding, submission, and mapping through readback. Active polling is
+a diagnostic with CPU cost and a ten-second timeout.
+
+For the host comparison use both native modes with each of wait and poll
+as the third argument. Save the streams as host-MODE-WAIT.log and
+host-MODE-WAIT.err. Run `python3 resident_report.py DIRECTORY host`.
+The host interval ends when the mapped range is available. CPU checking
+and a copy into application-owned memory are excluded.

@@ -303,6 +303,72 @@ const fn packed_steps(_ boundary: u32, _ observers: [Demand; 16], _ cooperative:
     pack_cover<16>(plan.next, wide)
 }
 
+// Native RTX 5090 pass medians in ns, columns 1, 2, 4, 7.
+// The native probe transports up to ten literal three-bit widths.
+const fn native_schedule<const D: usize>(_ costs: [[u32; 4]; D], _ boundary: u32) -> u32 {
+    let readers = requirements<D>(at_layer<D>(D, SNAPSHOT), [false; D], [0; D])
+    let plan = observed_segments<D, 4>([1,2,4,7], costs, boundary, readers)
+    assert(plan.feasible)
+    var pos: usize = 0
+    var result: u32 = 0
+    var shift: u32 = 0
+    while pos < D {
+        assert(shift <= 27)
+        let width = plan.next[pos]
+        assert(width == 1 || width == 2 || width == 4 || width == 7)
+        let tag: u32 = width.downcast_truncate()
+        result = result | (tag << shift)
+        shift += 3
+        pos += width
+    }
+    assert(pos == D)
+    result
+}
+
+const RTX16: u32 = native_schedule<16>([
+    [1248, 1216, 1152, 1120],
+    [1248, 1216, 1120, 1088],
+    [1216, 1216, 1088, 1088],
+    [1216, 1184, 1088, 1056],
+    [1216, 1184, 1088, 1120],
+    [1216, 1216, 1088, 1152],
+    [1216, 1216, 1088, 1152],
+    [1216, 1184, 1088, 1152],
+    [1216, 1200, 1088, 1184],
+    [1216, 1184, 1088, 1184],
+    [1216, 1184, 1088, 0],
+    [1216, 1184, 1088, 0],
+    [1216, 1216, 1088, 0],
+    [1216, 1184, 0, 0],
+    [1216, 1184, 0, 0],
+    [1216, 0, 0, 0],
+], 9696)
+
+const RTX22: u32 = native_schedule<22>([
+    [24160, 39728, 51536, 132176],
+    [23232, 38496, 46832, 128624],
+    [22656, 36336, 45808, 140048],
+    [22432, 36368, 45504, 154320],
+    [22400, 35968, 45280, 155264],
+    [22256, 35904, 47072, 151280],
+    [22048, 35584, 52096, 149728],
+    [21792, 43648, 55792, 145216],
+    [38960, 45520, 59632, 141296],
+    [22016, 35680, 45040, 126064],
+    [21952, 35360, 44896, 150480],
+    [22016, 35872, 44784, 167872],
+    [21888, 35552, 44880, 172848],
+    [22016, 35760, 47520, 182304],
+    [21936, 35440, 48272, 201616],
+    [22048, 42624, 52080, 212224],
+    [38688, 42576, 56832, 0],
+    [21824, 35680, 44816, 0],
+    [21856, 35328, 44640, 0],
+    [22016, 35712, 0, 0],
+    [22208, 35440, 0, 0],
+    [22112, 0, 0, 0],
+], 13424)
+
 // Large-device trial with equal pass prices, independent of AMD timings.
 const fn minimum_passes<const D: usize>(_ prices: [[u32; 3]; D]) -> u32 {
     let readers = requirements<D>(at_layer<D>(D, SNAPSHOT), [false; D], [0; D])
@@ -405,14 +471,21 @@ fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32, _ policy: Ch
     let op = params.load(0)
     let n: usize = 1 << D
     let root = K::from_rep(canonical)
-    if op == 0xfffffff7 || op == 0xfffffff8 || op == 0xfffffff9 || op == 0xfffffffb || op == 0xfffffffa {
-        assert(D == 16 || (D == 22 && op == 0xfffffff8))
+    if op >= 0xfffffff6 && op < 0xfffffffc {
+        assert(D == 16 || (D == 22 && (op == 0xfffffff8 || op == 0xfffffff6)))
         if i == 0 {
-            let steps = if D == 22 { LARGE_COVER } else if op == 0xfffffff7 { COOPERATIVE_EXPOSED } else if op == 0xfffffff8 { COOPERATIVE } else if op == 0xfffffff9 { EXPOSED } else if op == 0xfffffffb { MEASURED } else { SENSITIVITY }
+            let steps = if op == 0xfffffff6 {
+                if D == 22 { RTX22 } else { RTX16 }
+            } else if D == 22 { LARGE_COVER }
+            else if op == 0xfffffff7 { COOPERATIVE_EXPOSED }
+            else if op == 0xfffffff8 { COOPERATIVE }
+            else if op == 0xfffffff9 { EXPOSED }
+            else if op == 0xfffffffb { MEASURED }
+            else { SENSITIVITY }
             dst.store(n+1, steps)
         }
     }
-    if op == 0xfffffff7 || op == 0xfffffff8 || op == 0xfffffff9 || op == 0xfffffffb || op == 0xfffffffa || op == 0xffffffff || op == 0xfffffffe || op == 0xfffffffd || op == 0xfffffffc {
+    if op >= 0xfffffff6 {
         if op >= 0xfffffffc && op != 0xffffffff && i == 0 {
             let radix = if op == 0xfffffffe { policy.gpu }
                 else if op == 0xfffffffd { policy.host } else { policy.vulkan }

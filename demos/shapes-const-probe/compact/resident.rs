@@ -5,8 +5,14 @@ fn main() {
     let dir = std::env::args().nth(1).unwrap();
     let wide = std::env::args().nth(2).as_deref() == Some("wide");
     let bounded = std::env::args().nth(2).as_deref() == Some("bounded");
-    let reverse = std::env::args().nth(2).as_deref() == Some("cooperative-reverse");
-    let cooperative = reverse || std::env::args().nth(2).as_deref() == Some("cooperative");
+    let mode = std::env::args().nth(2).unwrap_or_default();
+    // Diagnostic only. Active polling trades CPU for readback latency.
+    let poll = std::env::args().nth(3).as_deref() == Some("poll");
+    let native = matches!(mode.as_str(), "native" | "native-reverse");
+    let reverse = matches!(mode.as_str(), "cooperative-reverse" | "native-reverse");
+    let calibrate = std::env::args().nth(2).as_deref() == Some("calibrate");
+    let cooperative =
+        native || calibrate || reverse || std::env::args().nth(2).as_deref() == Some("cooperative");
     let planned = std::env::args().nth(2).as_deref() == Some("planned");
     let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
     let a = pollster::block_on(instance.enumerate_adapters(Backends::VULKAN))
@@ -128,11 +134,13 @@ fn main() {
         let queries = d.create_query_set(&QuerySetDescriptor {
             label: None,
             ty: QueryType::Timestamp,
-            count: 2,
+            count: 2 * n.ilog2(),
         });
-        let resolve = buf(256, BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC);
-        let read = buf(size + 256, BufferUsages::COPY_DST | BufferUsages::MAP_READ);
-        let command = if cooperative {
+        let resolve = buf(512, BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC);
+        let read = buf(size + 768, BufferUsages::COPY_DST | BufferUsages::MAP_READ);
+        let command = if native {
+            0xfffffff6u32
+        } else if cooperative {
             0xfffffff8u32
         } else if planned {
             0xfffffffcu32
@@ -165,6 +173,13 @@ fn main() {
                 let mut word = radix;
                 let mut steps = Vec::new();
                 while word != 0 {
+                    if native {
+                        let width = word & 7;
+                        assert!(matches!(width, 1 | 2 | 4 | 7));
+                        steps.push(width);
+                        word >>= 3;
+                        continue;
+                    }
                     steps.push(match word & 3 {
                         1 => 1,
                         2 => 2,
@@ -174,7 +189,7 @@ fn main() {
                     word >>= 2;
                 }
                 assert_eq!(steps.iter().sum::<u32>(), n.ilog2());
-                assert!(steps.contains(&7));
+                assert!(native || steps.contains(&7));
                 eprintln!("{name} CTFE {steps:?}");
                 vec![vec![2; n.ilog2() as usize / 2], steps]
             } else {
@@ -188,9 +203,30 @@ fn main() {
                 .map(|cut| vec![cut; (n.ilog2() / cut) as usize])
                 .collect()
         };
+        if calibrate {
+            // Each legal (start, width) occurs in one full transform at
+            // its offset modulo width. Fill uncovered ends with singles.
+            cuts.clear();
+            for width in [1, 2, 4, 7] {
+                for offset in 0..width {
+                    let mut path = vec![1; offset as usize];
+                    let mut left = n.ilog2() - offset;
+                    while left >= width {
+                        path.push(width);
+                        left -= width;
+                    }
+                    path.extend(vec![1; left as usize]);
+                    cuts.push(path);
+                }
+            }
+        }
         let layers = storage(4 * n.ilog2() as u64);
         for i in 0..n.ilog2() {
             q.write_buffer(&layers, 4 * i as u64, &i.to_le_bytes());
+        }
+        let radices = storage(20);
+        for width in [1u32, 2, 4] {
+            q.write_buffer(&radices, 4 * width as u64, &(1u32 << width).to_le_bytes());
         }
         if reverse {
             cuts.reverse();
@@ -198,14 +234,13 @@ fn main() {
         for steps in cuts {
             let passes = steps.len() as u32;
             let label = steps.iter().copied().max().unwrap();
-            // The current compact protocol has one radix word for all
-            // noncollective passes. Refuse a path requiring a mid-run change.
+            // Only change the radix word when a path mixes local widths.
             let cut = steps.iter().copied().find(|&w| w != 7).unwrap_or(1);
-            assert!(steps.iter().all(|&w| w == 7 || w == cut));
+            let mixed = steps.iter().any(|&w| w != 7 && w != cut);
             // A table without a final radix word selects the unfused path.
             let params = if planned {
                 params.clone()
-            } else if cut == 1 {
+            } else if cut == 1 && !mixed {
                 let short = storage(size + 4);
                 let mut enc = d.create_command_encoder(&Default::default());
                 enc.copy_buffer_to_buffer(&params, 0, &short, 0, size + 4);
@@ -254,6 +289,7 @@ fn main() {
                 }
                 let mut enc = d.create_command_encoder(&Default::default());
                 let mut begin = 0;
+                let mut current = 0;
                 for i in 0..passes {
                     let width = steps[i as usize];
                     let (pipeline, groups, status, count) = if width == 7 {
@@ -263,15 +299,25 @@ fn main() {
                         (&pipe, &groups, &status, n / (64 << width))
                     };
                     enc.copy_buffer_to_buffer(&layers, (begin * 4) as u64, &params, 0, 4);
+                    if mixed && width != 7 && width != current {
+                        enc.copy_buffer_to_buffer(&radices, 4 * width as u64, &params, size + 4, 4);
+                        current = width;
+                    }
                     begin += width;
                     let mut p = enc.begin_compute_pass(&ComputePassDescriptor {
-                        timestamp_writes: (i == 0 || i + 1 == passes).then_some(
-                            ComputePassTimestampWrites {
+                        timestamp_writes: if calibrate {
+                            Some(ComputePassTimestampWrites {
+                                query_set: &queries,
+                                beginning_of_pass_write_index: Some(2 * i),
+                                end_of_pass_write_index: Some(2 * i + 1),
+                            })
+                        } else {
+                            (i == 0 || i + 1 == passes).then_some(ComputePassTimestampWrites {
                                 query_set: &queries,
                                 beginning_of_pass_write_index: (i == 0).then_some(0),
                                 end_of_pass_write_index: (i + 1 == passes).then_some(1),
-                            },
-                        ),
+                            })
+                        },
                         ..Default::default()
                     });
                     p.set_pipeline(pipeline);
@@ -279,22 +325,74 @@ fn main() {
                     p.set_bind_group(1, &status[i as usize + 1], &[]);
                     p.dispatch_workgroups(count, 1, 1);
                 }
-                enc.resolve_query_set(&queries, 0..2, &resolve, 0);
-                enc.copy_buffer_to_buffer(&resolve, 0, &read, 0, 16);
+                let count = if calibrate { 2 * passes } else { 2 };
+                enc.resolve_query_set(&queries, 0..count, &resolve, 0);
+                enc.copy_buffer_to_buffer(&resolve, 0, &read, 256, 8 * count as u64);
                 for i in 0..=passes {
                     enc.copy_buffer_to_buffer(&flags[i as usize], 0, &read, 16 + i as u64 * 4, 4);
                 }
                 for i in 0..2 {
                     enc.copy_buffer_to_buffer(&x[i], size, &read, 128 + 4 * i as u64, 4);
                 }
-                enc.copy_buffer_to_buffer(&x[(passes % 2) as usize], 0, &read, 256, size);
+                enc.copy_buffer_to_buffer(&x[(passes % 2) as usize], 0, &read, 768, size);
+                let encoded = start.elapsed();
                 q.submit([enc.finish()]);
-                read.slice(..).map_async(MapMode::Read, |r| r.unwrap());
-                d.poll(PollType::wait_indefinitely()).unwrap();
+                let submitted = start.elapsed();
+                if poll {
+                    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                    read.slice(..)
+                        .map_async(MapMode::Read, move |r| tx.send(r).unwrap());
+                    loop {
+                        d.poll(PollType::Poll).unwrap();
+                        match rx.try_recv() {
+                            Ok(result) => {
+                                result.unwrap();
+                                break;
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                assert!(start.elapsed().as_secs() < 10, "readback timeout");
+                                std::thread::yield_now();
+                            }
+                            Err(_) => panic!("readback callback lost"),
+                        }
+                    }
+                } else {
+                    read.slice(..).map_async(MapMode::Read, |r| r.unwrap());
+                    d.poll(PollType::wait_indefinitely()).unwrap();
+                }
                 let view = read.slice(..).get_mapped_range();
                 let host = start.elapsed().as_secs_f64() * 1e3;
-                let ticks = u64::from_le_bytes(view[8..16].try_into().unwrap())
-                    - u64::from_le_bytes(view[..8].try_into().unwrap());
+                let stamp = |index: usize| {
+                    let start = 256 + 8 * index;
+                    u64::from_le_bytes(view[start..start + 8].try_into().unwrap())
+                };
+                if native && round > 0 {
+                    eprintln!(
+                        "host {name} {label} {round} {} {} {}",
+                        encoded.as_secs_f64() * 1e3,
+                        (submitted - encoded).as_secs_f64() * 1e3,
+                        host - submitted.as_secs_f64() * 1e3
+                    );
+                }
+                let ticks = stamp(count as usize - 1) - stamp(0);
+                if calibrate && round > 0 {
+                    let mut start = 0;
+                    for (i, width) in steps.iter().enumerate() {
+                        let gap = if i == 0 {
+                            0
+                        } else {
+                            stamp(2 * i) - stamp(2 * i - 1)
+                        };
+                        let ns =
+                            |t: u64| (t as f64 * q.get_timestamp_period() as f64).round() as u64;
+                        println!(
+                            "sample {name} {round} {start} {width} {} {}",
+                            ns(stamp(2 * i + 1) - stamp(2 * i)),
+                            ns(gap)
+                        );
+                        start += width;
+                    }
+                }
                 assert!(view[16..20 + 4 * passes as usize].iter().all(|x| *x == 0));
                 for g in view[128..136].chunks_exact(4) {
                     assert_eq!(g, 0xdeadbeefu32.to_le_bytes());
@@ -305,7 +403,7 @@ fn main() {
                 }
                 root = (0..15).fold(1, |a, _| a * root % p);
                 let mut w = if round <= 0 { 1 } else { 0 };
-                for (i, y) in view[256..].chunks_exact(4).enumerate() {
+                for (i, y) in view[768..].chunks_exact(4).enumerate() {
                     let value = u32::from_le_bytes(y.try_into().unwrap());
                     if round == -1 {
                         // (1 - 2*w^k) * F[k] = 1 - 2^n
