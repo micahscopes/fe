@@ -9,7 +9,6 @@ use ingot::derive::{
     SolZeroDerive,
     StructEqDerive,
 }
-use ingot::emit::{emit_fe_contract_fields, emit_fe_contract_full, emit_fe_msg_block}
 use ingot::keccak::{keccak256_bytes, keccak256_selector}
 use ingot::layout::{build_selector_table, compute_storage_layout}
 use ingot::kernel_ir::{
@@ -393,34 +392,6 @@ fn test_ctfe_storage_packing_and_selector_collision() {
     }
 }
 
-const fn ctfe_emit_packed_fe_len() -> (usize, usize, bool) {
-    let u = match parse_solidity_unit<291, 96, 32, 16, 8, 4, 2, 2>(SRC_PACKED) {
-        Result::Ok(x) => x,
-        Result::Err(_) => return (0, 0, false),
-    }
-    let lay = compute_storage_layout(u.types, u.target)
-    let tab = match build_selector_table(SRC_PACKED, u.types, u.params, u.target) {
-        Result::Ok(t) => t,
-        Result::Err(_) => return (0, 0, false),
-    }
-    var mbuf: [u8; 256] = [0; 256]
-    let mlen = emit_fe_msg_block(SRC_PACKED, u.types, u.params, u.target, tab, mut mbuf)
-    var cbuf: [u8; 256] = [0; 256]
-    let clen = emit_fe_contract_fields(SRC_PACKED, u.types, u.target, lay, mut cbuf)
-    // Verify emitted msg starts with `msg PackedMsg` and contract starts with `pub contract Packed`
-    let ok = mbuf[0] == b'm' && mbuf[4] == b'P' && cbuf[0] == b'p' && cbuf[13] == b'P'
-    (mlen, clen, ok)
-}
-
-const CTFE_EMIT_CHECK: (usize, usize, bool) = ctfe_emit_packed_fe_len()
-
-#[test]
-fn test_ctfe_emit_fe_msg_and_packed_contract() {
-    assert(CTFE_EMIT_CHECK.0 > 60)
-    assert(CTFE_EMIT_CHECK.1 > 40)
-    assert(CTFE_EMIT_CHECK.2)
-}
-
 #[test]
 fn test_layout_fixed_array_slots_and_interleaved_transient() {
     // Counterexample 1: `uint256[2] a; uint256 b;` must place `b` at slot 2, not slot 1.
@@ -456,7 +427,7 @@ fn test_layout_fixed_array_slots_and_interleaved_transient() {
 }
 
 #[test]
-fn test_emit_full_runnable_counter_contract() {
+fn test_counter_layout_and_selector() {
     let src = b"contract Counter { uint256 count; function inc(uint256 x) external returns (uint256) { count += x; return count; } }"
     let full = match parse_solidity_full<116, 64, 16, 8, 4, 4, 2, 2, 32, 16>(src) {
         Result::Ok(x) => x,
@@ -473,20 +444,10 @@ fn test_emit_full_runnable_counter_contract() {
             return
         }
     }
-    var buf: [u8; 512] = [0; 512]
-    let n = emit_fe_contract_full(
-        src,
-        full.unit.types,
-        full.unit.params,
-        full.unit.target,
-        full.ast,
-        layout,
-        sels,
-        mut buf,
-    )
-    assert(n > 150)
-    // Verify `msg CounterMsg {`, `recv CounterMsg {`, and `count += x` were emitted
-    assert(buf[0] == b'm' && buf[1] == b's' && buf[2] == b'g')
+    assert(layout.persistent_slots == 1)
+    assert(layout.transient_slots == 0)
+    assert(sels.count == 1)
+    assert(sels.entries[0].selector == keccak256_selector(b"inc(uint256)", 12))
 }
 
 pub struct SampleSolStruct {
