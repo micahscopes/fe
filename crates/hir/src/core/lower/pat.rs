@@ -88,13 +88,7 @@ impl<'db> Pat<'db> {
 
             ast::PatKind::Record(record) => {
                 let path = PathId::lower_ast_partial(ctxt.f_ctxt, record.path());
-                let fields = match record.fields() {
-                    Some(fields) => fields
-                        .iter()
-                        .map(|f| RecordPatField::lower_ast(ctxt, &f))
-                        .collect(),
-                    None => vec![],
-                };
+                let fields = ctxt.lower_record_pat_fields(record.fields());
                 Pat::Record(path, fields)
             }
 
@@ -576,7 +570,10 @@ impl<'db> Pat<'db> {
 }
 
 impl<'db> RecordPatField<'db> {
-    fn lower_ast(ctxt: &mut BodyCtxt<'_, 'db>, ast: &ast::RecordPatField) -> RecordPatField<'db> {
+    pub(super) fn lower_ast(
+        ctxt: &mut BodyCtxt<'_, 'db>,
+        ast: &ast::RecordPatField,
+    ) -> RecordPatField<'db> {
         let range = ast
             .syntax()
             .children()
