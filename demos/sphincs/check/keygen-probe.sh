@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# From repo root, pass the public fixture's emitted permutation.wgsl.
+# stdout is an async browser function. Read globalThis.slabPerf after calling it.
+# Experimental JSPI probe for test_python_key0_0 only. The WGSL loop is hand added.
+set -euo pipefail
+tmp=$(mktemp -d)
+trap 'rm -f "$tmp/key.wasm" "$tmp/opt.wasm"; rmdir "$tmp"' EXIT
+python - <<'PY' | rustc -C link-arg=--allow-undefined --crate-type cdylib --target wasm32-unknown-unknown -C linker=wasm-ld --edition 2024 -O -Awarnings - -o "$tmp/key.wasm"
+from pathlib import Path
+p=Path('crates/gpu/tests/sphincs_permutation')
+r=p.with_suffix('.rs').read_text()
+print(r[r.index('type State ='):r.index('fn words(')])
+v=(p/'vector.rs').read_text().split('    let (r, index, digest)')[0]
+v=v.replace('    let mut key =','    for _ in 0..28 { unsafe{super::tick(0);} let mut key =')
+i=v.index('    let leaves = (0..1 << KEPT_HEIGHT)')
+j=v.index('    let kept =',i)
+v=v[:i]+'''let leaves = if unsafe{super::mode()}==0 {
+(0..1024).map(|leaf| fixture.wots_pk(Position{leaf,..top})).collect()
+} else {
+let mut leaves=Vec::new();
+for base in (0..1024).step_by(128) {
+let mut states=Vec::new();
+for leaf in base..base+128 {
+let pos=Position{leaf,..top};
+for (i,start) in fixture.wots_starts(pos).iter().enumerate(){states.push(fixture.short_hash(pos.address(CHAIN,i,0),start));}
+}
+batch(&mut states);
+for (i,group) in states.chunks_exact(CHAINS).enumerate(){
+let mut ends=[[0u8;N];CHAINS];
+for (s,e) in group.iter().zip(ends.iter_mut()){squeeze(s,e);}
+leaves.push(fixture.th(Position{leaf:base+i,..top}.address(WOTS_PK,0,0),ends.as_flattened()));
+}
+} leaves};
+'''+v[j:]
+print('mod vector {',v,'unsafe{super::tick(1);} assert_eq!(public_seed,&',list(bytes.fromhex('81bb540acd7d0f1cbe22541a629baac7dfab')),');assert_eq!(root,',list(bytes.fromhex('8050723f30790d0a7f2f3896bea66adaf442')),');}}}',sep=chr(10))
+print('unsafe extern "C" {fn mode()->u32;fn tick(i:u32);fn dispatch(p:*mut u64,n:usize);} #[unsafe(no_mangle)] pub fn run(gpu:u32){vector::check(|s| *s=keccak_f1600(*s),|xs| if unsafe{mode()}==1 {unsafe{dispatch(xs.as_mut_ptr().cast(),xs.len())}}else{unsafe{tick(2);} for s in xs {*s=keccak_f1600(*s)} unsafe{tick(3);}});}')
+PY
+wasm-opt -all --disable-compact-imports --strip-debug -O3 "$tmp/key.wasm" -o "$tmp/opt.wasm"
+python - "$1" "$tmp/opt.wasm" <<'PY'
+import base64,json,sys
+from pathlib import Path
+source=Path(sys.argv[1]).read_text()
+assert source.count('    permute(&r3);')==1
+source=source.replace('    permute(&r3);\n',"""    let a=r3[0];let b=r3[1];let c=r3[2];let d=r3[3];let e=r3[4];
+    for(var step=0u;step<15u;step++){
+      permute(&r3);
+      if fault!=0u{return;}
+      if step==14u{break;}
+      let x=r3[0];let y=r3[1];let z=r3[2].f0;
+      r3=array<Lane,25>();
+      r3[0]=a;r3[1]=b;r3[2]=c;r3[3]=d;r3[4]=Lane(e.f0,(step+1u)<<24u);
+      r3[5]=x;r3[6]=y;r3[7]=Lane((z&65535u)|65536u,0u);
+      r3[16]=Lane(0u,2147483648u);
+    }
+""")
+template=r'''async()=>{let frames={},dispatchFrame,row,rows=[],rec,now=()=>performance.now();async function init(code) {
+  const adapter = await navigator.gpu?.requestAdapter({ powerPreference:"high-performance" });
+  if (!adapter) throw new Error('No WebGPU fallback adapter');
+  const { vendor, architecture, device: deviceName, description, isFallbackAdapter } = adapter.info;
+  if (isFallbackAdapter) {
+    throw new Error(`Expected hardware adapter, got ${vendor} ${architecture}`);
+  }
+
+  const device = await adapter.requestDevice({requiredFeatures:['timestamp-query']});
+const querySet=device.createQuerySet({type:'timestamp',count:2}),resolve=device.createBuffer({size:16,usage:GPUBufferUsage.QUERY_RESOLVE|GPUBufferUsage.COPY_SRC});
+  let deviceFailure;
+  device.lost.then(info => { deviceFailure = `WebGPU device lost (${info.reason}) ${info.message}`; });
+  device.addEventListener('uncapturederror', event => {
+    deviceFailure = event.error.message;
+  });
+
+  async function checked(operation) {
+    if (deviceFailure) throw new Error(deviceFailure);
+    const filters = ['internal', 'out-of-memory', 'validation'];
+    for (const filter of filters) device.pushErrorScope(filter);
+    let result;
+    let errors;
+    try {
+      result = await operation();
+    } finally {
+      errors = await Promise.all(filters.map(() => device.popErrorScope()));
+    }
+    const messages = errors.filter(Boolean).map(error => error.message);
+    if (deviceFailure) messages.push(deviceFailure);
+    if (messages.length) throw new Error(messages.join('\n'));
+    return result;
+  }
+
+  const pipeline = await checked(async () => {
+    const module = device.createShaderModule({ code });
+    const { messages } = await module.getCompilationInfo();
+    const errors = messages.filter(message => message.type === 'error');
+    if (errors.length) {
+      throw new Error(errors.map(error => `${error.lineNum}:${error.linePos} ${error.message}`).join('\n'));
+    }
+    return device.createComputePipelineAsync({
+      layout: 'auto',
+      compute: { module, entryPoint: 'main' },
+    });
+  });
+
+  const cache=new Map();dispatchFrame = (encodedFrame, count,dest) => checked(async () => {
+    const frame=encodedFrame;
+    const outputSize = count * 200;
+    const buffers = [];
+    function buffer(size, usage) {
+      let key=size+'-'+usage; if(!cache.has(key))cache.set(key,device.createBuffer({size,usage}));const result=cache.get(key);
+      buffers.push(result);
+      return result;
+    }
+
+    try {
+      const input = buffer(frame.byteLength, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+      const output = buffer(outputSize, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+      const status = buffer(4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
+      const readback = buffer(outputSize + 24, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
+      row.push(now());device.queue.writeBuffer(input, 0, frame);
+      device.queue.writeBuffer(status, 0, new Uint32Array(1));
+
+      row.push(now());const encoder = device.createCommandEncoder();
+      const pass = encoder.beginComputePass({timestampWrites:{querySet,beginningOfPassWriteIndex:0,endOfPassWriteIndex:1}});
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: input } },
+          { binding: 1, resource: { buffer: output } },
+        ],
+      }));
+      pass.setBindGroup(1, device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(1),
+        entries: [{ binding: 0, resource: { buffer: status } }],
+      }));
+      pass.dispatchWorkgroups(Math.ceil(count / 64));
+      pass.end();
+      encoder.copyBufferToBuffer(output, 0, readback, 0, outputSize);
+      encoder.copyBufferToBuffer(status, 0, readback, outputSize, 4);
+      encoder.resolveQuerySet(querySet,0,2,resolve,0);encoder.copyBufferToBuffer(resolve,0,readback,outputSize+8,16);device.queue.submit([encoder.finish()]);
+      row.push(now());await readback.mapAsync(GPUMapMode.READ);
+
+      row.push(now());const data = readback.getMappedRange();let q=new BigUint64Array(data,outputSize+8,2);row.push(Number(q[1]-q[0])/1e6);
+      const code = new DataView(data).getUint32(outputSize, true);
+      if (code !== 0) throw new Error(`Nonzero shader status ${code}`);
+      dest.set(new Uint8Array(data,0,outputSize));
+    } finally {
+      buffers[3]?.unmap();
+    }
+  });
+
+  return { vendor, architecture, device: deviceName, description, isFallbackAdapter };
+}
+
+
+let adapter=await init(SHADER_CODE);
+let start,times=[],counts=[],n=0;
+let {instance}=await WebAssembly.instantiate(Uint8Array.fromBase64("WASM_DATA"),{env:{mode:()=>rec.gpu,tick(i){if(!i){rec={gpu:[0,1,1,0][rows.length%4],b:[]};start=now()}else if(i==1){rec.ms=now()-start;rows.push(rec)}else if(i==2){row=now()}else rec.b.push(now()-row)},dispatch:new WebAssembly.Suspending(async(p,k)=>{row=[k,now()];let f=frames[k]??=new Uint8Array(4+k*200);new DataView(f.buffer).setUint32(0,k,true);let mem=new Uint8Array(instance.exports.memory.buffer,p,k*200);f.set(mem,4);await dispatchFrame(f,k,mem);row.push(now());rec.b.push(row)})}})
+let run=WebAssembly.promising(instance.exports.run);await run(1);globalThis.slabPerf=rows;return {adapter,n:rows.length,example:rows[1].b[0],times:rows.map(r=>r.ms)}}'''
+print(template.replace('SHADER_CODE',json.dumps(source)).replace('WASM_DATA',base64.b64encode(Path(sys.argv[2]).read_bytes()).decode()))
+PY
