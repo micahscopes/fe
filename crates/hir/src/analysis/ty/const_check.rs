@@ -79,7 +79,7 @@ pub(crate) fn const_instance_effects<'db>(
         .iter()
         .any(|requirement| requirement.key.key_row().is_some())
     {
-        return classify_expanded_effects(db, &row_expansion_for_key(db, key), has_providers);
+        return classify_expanded_effects(db, row_expansion_for_key(db, key), has_providers);
     }
     provider_effects(has_providers)
 }

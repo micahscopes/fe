@@ -3044,7 +3044,7 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                     diagnostic.sub_diagnostics.push(SubDiagnostic::new(
                         LabelStyle::Secondary,
                         "this implementation runs here, and it is not a `const fn`".into(),
-                        implementation.resolve(db),
+                        CallableDef::Func(*implementation).name_span().resolve(db),
                     ));
                 }
                 diagnostic

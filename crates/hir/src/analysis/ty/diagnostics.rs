@@ -311,7 +311,7 @@ pub enum TyLowerDiag<'db> {
     },
     ConstEvalNonConstCall {
         span: DynLazySpan<'db>,
-        implementation: Option<DynLazySpan<'db>>,
+        implementation: Option<Func<'db>>,
     },
     ConstEvalDivisionByZero(DynLazySpan<'db>),
     ConstEvalOutOfBounds(DynLazySpan<'db>),
