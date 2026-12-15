@@ -2,6 +2,7 @@ use super::{TyChecker, env::Prober};
 use crate::{
     analysis::{
         HirAnalysisDb,
+        semantic::{EvidenceSink, SemOrigin},
         ty::{
             adt_def::AdtRef,
             const_ty::{ConstCanonEnv, ConstCanonMode, canonicalize_ty_for_mode},
@@ -26,6 +27,9 @@ pub(super) struct FieldOwnerComparison<'db> {
     applied: FieldOwner<'db>,
     site: FieldSpliceSite,
     context: ConstCanonEnv<'db>,
+    /// The code that the comparison belongs to, where the evidence of
+    /// computing the owners is recorded.
+    origin: SemOrigin<'db>,
 }
 
 impl<'db> TyChecker<'db> {
@@ -36,6 +40,7 @@ impl<'db> TyChecker<'db> {
         splice: FieldSplice<'db>,
         applied: FieldOwner<'db>,
         index: Option<usize>,
+        origin: SemOrigin<'db>,
     ) -> bool {
         let reflected = FieldOwner {
             ty: lower_hir_ty(
@@ -51,6 +56,7 @@ impl<'db> TyChecker<'db> {
             applied,
             site: splice.site,
             context: ConstCanonEnv::new(self.env.scope(), self.env.assumptions(), None),
+            origin,
         };
         self.compare_field_owners(comparison, index == Some(splice.index))
             .unwrap_or(true)
@@ -74,13 +80,15 @@ impl<'db> TyChecker<'db> {
                     .ty
                     .fold_with(db, &mut Prober::new(&mut self.table, self.env.scope()));
             }
-            owner.ty = self.canonical_field_owner_ty(owner.ty, comparison.context);
+            owner.ty =
+                self.canonical_field_owner_ty(owner.ty, comparison.context, comparison.origin);
         }
         let FieldOwnerComparison {
             reflected,
             applied,
             site,
             context,
+            origin,
         } = comparison;
         let reflected_base = reflected.ty.base_ty(db);
         let applied_base = applied.ty.base_ty(db);
@@ -105,8 +113,8 @@ impl<'db> TyChecker<'db> {
 
                 let snapshot = self.table.snapshot();
                 if self.table.unify(reflected.ty, applied.ty).is_ok()
-                    && self.canonical_field_owner_ty(reflected.ty, context)
-                        == self.canonical_field_owner_ty(applied.ty, context)
+                    && self.canonical_field_owner_ty(reflected.ty, context, origin)
+                        == self.canonical_field_owner_ty(applied.ty, context, origin)
                 {
                     self.table.commit(snapshot);
                     return Some(true);
@@ -130,9 +138,22 @@ impl<'db> TyChecker<'db> {
         &mut self,
         ty: TyId<'db>,
         context: ConstCanonEnv<'db>,
+        origin: SemOrigin<'db>,
     ) -> TyId<'db> {
         let folded = ty.fold_with(self.db, &mut self.table);
-        canonicalize_ty_for_mode(self.db, folded, context, ConstCanonMode::Identity)
+        // Canonicalizing can evaluate constants, and whether the splice is
+        // accepted depends on the result, so the typed body of the code that
+        // holds the splice carries the evidence and its access walk judges it.
+        let mut sink = EvidenceSink::for_query();
+        let canonical = canonicalize_ty_for_mode(
+            self.db,
+            folded,
+            context,
+            ConstCanonMode::Identity,
+            &mut sink,
+        );
+        self.env.record_ctfe_evidence(origin, sink.finish(self.db));
+        canonical
     }
 }
 

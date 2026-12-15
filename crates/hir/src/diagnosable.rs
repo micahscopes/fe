@@ -5,6 +5,7 @@
 //! logic from `core::semantic` is being migrated here to keep the main
 //! traversal surface free of diagnostic concerns.
 
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use common::{compilation::Target, ingot::IngotKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec1::SmallVec;
@@ -30,7 +31,8 @@ use crate::analysis::ty::trait_resolution::{
 use crate::analysis::ty::ty_check::written_type_bounds;
 use crate::analysis::ty::ty_def::{BorrowKind, PrimTy, ShapeMode, TyData, TyId};
 use crate::analysis::ty::ty_error::{
-    check_written_ty, emit_invalid_ty_error, path_generic_args, trait_ref_arg_diags,
+    check_written_ty, emit_invalid_ty_error, has_non_visibility_written_ty_error,
+    path_generic_args, trait_ref_arg_diags,
 };
 use crate::analysis::ty::ty_lower::generic_param_owner_assumptions;
 use crate::hir_def::{
@@ -41,7 +43,6 @@ use crate::hir_def::{
 use crate::span::DynLazySpan;
 
 use crate::analysis::ty::adt_def::AdtRef;
-use crate::analysis::ty::binder::Binder;
 use crate::analysis::ty::trait_def::{ImplementorId, impls_for_trait_def};
 use crate::semantic::{
     EffectRequirementKey, FieldView, FuncParamView, ImplAssocTypeView, InherentImplAdmissibility,
@@ -944,21 +945,25 @@ impl<'db> Impl<'db> {
     pub fn diags_preconditions(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         use ty::diagnostics::ImplDiag;
 
-        let mut errors = self.check_ty(db);
+        // A visibility error leaves the target type usable for inherent-impl
+        // admissibility and well-formedness checks; any other written-type
+        // error (or a function target) stops here.
+        let mut out = self.check_ty(db);
         let admissibility = self.inherent_impl_admissibility(db);
         // A computed application is the type it unfolds to, so methods belong
         // on that type; see `type_fn::header_names_computed_type`. Errors
-        // written in the type are reported with it.
-        if matches!(
+        // written in the type are reported with it. Unlike a visibility
+        // error, a computed type in the header stops the checks that follow.
+        let computed_header = matches!(
             admissibility,
             InherentImplAdmissibility::ComputedTypeInHeader
-        ) {
-            errors.push(TyLowerDiag::ComputedTypeImplHeader(self.span().target_ty().into()).into());
+        );
+        if computed_header {
+            out.push(TyLowerDiag::ComputedTypeImplHeader(self.span().target_ty().into()).into());
         }
-        if !errors.is_empty() {
-            return errors;
+        if has_non_visibility_written_ty_error(&out) || self.ty(db).is_func(db) || computed_header {
+            return out;
         }
-        let mut out = Vec::new();
         match admissibility {
             InherentImplAdmissibility::NotAllowed { ty, is_nominal }
                 if !self.ty_is_ill_formed(db) =>
@@ -978,11 +983,13 @@ impl<'db> Impl<'db> {
                 return out;
             }
             InherentImplAdmissibility::InvalidTy { ty } => {
-                out.extend(ty::ty_error::emit_invalid_ty_error(
-                    db,
-                    ty,
-                    self.span().target_ty().into(),
-                ));
+                if out.is_empty() {
+                    out.extend(ty::ty_error::emit_invalid_ty_error(
+                        db,
+                        ty,
+                        self.span().target_ty().into(),
+                    ));
+                }
                 return out;
             }
             // A part written ill-formed is reported with the impl's written
@@ -1909,6 +1916,29 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Vec<TyDiagCollection<'db>> {
+        // What this evaluates is judged with the impl's declaration
+        // (`assoc_const_evaluation_evidence`).
+        let mut sink = EvidenceSink::escape(Escape::SameKeyRecordedElsewhere);
+        self.assoc_const_evaluability(db, &mut sink)
+    }
+
+    /// The evidence of the unsafe code that checking the associated constants
+    /// of this impl's trait evaluates (the defaults it takes): judged with the
+    /// declaration of the impl.
+    pub fn assoc_const_evaluation_evidence(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> crate::analysis::semantic::PackageEvidence<'db> {
+        let mut sink = EvidenceSink::for_query();
+        let _ = self.assoc_const_evaluability(db, &mut sink);
+        sink.finish(db)
+    }
+
+    fn assoc_const_evaluability(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        sink: &mut EvidenceSink<'db>,
+    ) -> Vec<TyDiagCollection<'db>> {
         use ty::assoc_const::AssocConstUse;
         use ty::const_ty::{
             ConstTyData, const_body_resolution_reenters, const_ty_from_assoc_const_use,
@@ -1939,7 +1969,7 @@ impl<'db> ImplTrait<'db> {
             let declared_ty = trait_const
                 .ty_binder(db)
                 .map(|binder| binder.instantiate(db, inst.args(db)));
-            let evaluated = const_ty.evaluate(db, declared_ty);
+            let evaluated = const_ty.evaluate_into(db, sink, declared_ty);
             if matches!(
                 evaluated.data(db),
                 ConstTyData::Value(..) | ConstTyData::Description(..)
@@ -2000,8 +2030,8 @@ impl<'db> ImplTrait<'db> {
         let Some(implementor) = lower_impl_trait(db, self) else {
             return diags;
         };
-        let trait_args = implementor.trait_(db).args(db);
         let assumptions = param_env(db, self.into());
+        let obligations = ty::trait_lower::impl_declaration_obligations(db, self);
 
         for assoc in implementor.assoc_type_views(db) {
             let Some(name) = assoc.name(db) else { continue };
@@ -2014,9 +2044,10 @@ impl<'db> ImplTrait<'db> {
                 continue;
             }
 
-            for bound_inst in assoc.bounds(db) {
-                let bound_inst = Binder::bind(implementor.trait_def(db).into(), bound_inst)
-                    .instantiate(db, trait_args);
+            for &(bound_inst, _) in obligations
+                .iter()
+                .filter(|(_, bound_name)| *bound_name == Some(name))
+            {
                 use ty::trait_resolution::{GoalSatisfiability, TraitSolveCx, is_goal_satisfiable};
                 if let GoalSatisfiability::UnSat(_) = is_goal_satisfiable(
                     db,
@@ -2054,7 +2085,6 @@ impl<'db> ImplTrait<'db> {
             return diags;
         };
         let trait_inst = implementor.trait_(db);
-        let trait_def = implementor.trait_def(db);
 
         let solve_cx = trait_resolution::TraitSolveCx::new(db, self.scope())
             .with_assumptions(param_env(db, self.into()));
@@ -2092,8 +2122,10 @@ impl<'db> ImplTrait<'db> {
         };
 
         let target_ty_span: DynLazySpan<'db> = self.span().ty().into();
-        for super_trait in trait_def.super_traits(db) {
-            let super_trait = super_trait.instantiate(db, trait_inst.args(db));
+        for (super_trait, _) in ty::trait_lower::impl_declaration_obligations(db, self)
+            .into_iter()
+            .filter(|(_, name)| name.is_none())
+        {
             is_satisfied(super_trait, target_ty_span.clone(), &mut diags)
         }
 

@@ -42,32 +42,40 @@ use salsa::SalsaValue;
 use url::Url;
 
 use super::EntryKind;
-
+use crate::hir_def::HirIngot;
+use crate::semantic::{adt_grows, param_env};
 use crate::{
     analysis::{
         HirAnalysisDb,
         diagnostics::{DiagnosticVoucher, SpannedHirAnalysisDb},
         semantic::{
-            EvalOutcome, SConst, SExpr, SStmtKind, SemOrigin, SemanticInstance,
-            SemanticInstanceKey,
+            SConst, SExpr, SStmtKind, SemOrigin, SemanticInstance, SemanticInstanceKey,
             ctfe::{
-                EvidenceBuilder, PackageEvidence, Reliance, eval_const_ref,
-                graph_unsafe_impl_ingots, graph_unsafe_ingots,
+                CtfeConfig, EvidenceBuilder, PackageEvidence, Reliance, eval_const_ref,
+                force_const_term_value, graph_unsafe_impl_ingots, graph_unsafe_ingots,
+                instance_in_embedded_libraries, within_embedded_libraries,
             },
             diagnostics::SemanticDiagnosticSpan,
             instantiated_effect_env,
         },
         ty::{
             adt_def::{AdtDef, AdtRef, instantiate_adt_field_shape},
-            binder::Binder,
-            const_ty::{ConstTyData, ConstTyId},
+            const_ty::{
+                ConstTyData, ConstTyId, closed_parts_evidence, written_body_closed_parts_evidence,
+            },
             evidence::{Evidence, EvidenceId, instance_evidence, prove},
+            msg_variant_item_abi_evidence,
             subst::substitute_complete,
-            trait_def::{ImplementorOrigin, TraitInstId},
-            trait_resolution::{TraitSolveCx, constraint::collect_constraints},
+            trait_def::{ImplementorOrigin, TraitInstId, resolve_trait_impl_instance},
+            trait_lower::{impl_declaration_obligations, lower_impl_trait},
+            trait_resolution::{Selection, TraitSolveCx, constraint::collect_constraints},
             ty_check::{
-                BodyOwner, TypedBody, body_requirement_evidence, declared_requirement_evidence,
-                infer_body, written_type_consts, written_type_trust_goals,
+                BodyOwner, ConstRef, Members, TypedBody, WrittenConst, body_requirement_evidence,
+                contract_slot_bodies, declaration_const_evaluations,
+                declaration_evaluation_evidence, declared_requirement_evidence, infer_body,
+                msg_variant_hir_impl, recv_arm_resolution, where_predicate_bodies,
+                written_const_span, written_consts_in, written_type_consts, written_type_projected,
+                written_type_trust_goals,
             },
             ty_def::{TyData, TyFlags, TyId},
             ty_lower::CompleteSubst,
@@ -75,8 +83,11 @@ use crate::{
             visitor::{TyVisitable, TyVisitor, collect_flags, walk_ty},
         },
     },
-    hir_def::{BlockKind, Expr, GenericParamOwner, ImplTrait, ItemKind, Partial, TopLevelMod},
-    span::LazySpan,
+    hir_def::{
+        BlockKind, Expr, GenericParamOwner, IdentId, ImplTrait, ItemKind, Partial, TopLevelMod,
+    },
+    span::{DynLazySpan, LazySpan},
+    visitor::ItemMember,
 };
 
 /// The ingots whose unsafe code may run, for a walk from a trust root.
@@ -134,6 +145,48 @@ impl<'db> UnsafeTrust<'db> {
                 author: reliance.author,
             })
             .collect()
+    }
+
+    /// The completeness check (`FE_TRUST_ORACLE`): prints, to the error
+    /// stream, each package whose unsafe code evidence named while this root was
+    /// checked, that is neither trusted nor in `denied`. It over-reports
+    /// (dependencies are checked eagerly), so each line is triaged by hand.
+    pub(super) fn report_unjudged(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        denied: &FxHashSet<(Ingot<'db>, SemanticDiagnosticSpan<'db>)>,
+    ) {
+        use crate::analysis::semantic::ctfe::oracle;
+        for (author, _) in denied {
+            oracle::record_denied(author.base(db).to_string());
+        }
+        for url in oracle::produced() {
+            let Ok(parsed) = Url::parse(&url) else {
+                continue;
+            };
+            let allowed = is_embedded_builtin(&parsed)
+                || self.trusted.contains(&parsed)
+                || !db.dependency_graph().contains_url(db, &parsed);
+            if !allowed && !oracle::denied(&url) {
+                eprintln!("trust-oracle: evidence names {url}, neither trusted nor denied");
+            }
+        }
+        // An escape that received evidence is reported when the evidence names
+        // a package that is neither trusted nor denied, as for the lines above:
+        // evidence of a trusted or denied package owes nothing.
+        for (report, authors) in oracle::escapes() {
+            let owed = authors.iter().any(|url| {
+                Url::parse(url).is_ok_and(|parsed| {
+                    !(is_embedded_builtin(&parsed)
+                        || self.trusted.contains(&parsed)
+                        || !db.dependency_graph().contains_url(db, &parsed))
+                        && !oracle::denied(url)
+                })
+            });
+            if owed {
+                eprintln!("{report}");
+            }
+        }
     }
 
     fn allows(&self, db: &dyn HirAnalysisDb, ingot: Ingot<'_>) -> bool {
@@ -219,7 +272,11 @@ impl<'db> UnsafeTrust<'db> {
 pub(crate) fn instance_ctfe_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-) -> Vec<(SemOrigin<'db>, PackageEvidence<'db>, Option<Ingot<'db>>)> {
+) -> Vec<(
+    SemOrigin<'db>,
+    PackageEvidence<'db>,
+    Option<DeclaredIn<'db>>,
+)> {
     if graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
         return Vec::new();
     }
@@ -237,16 +294,29 @@ pub(crate) fn instance_ctfe_evidence<'db>(
         } = &stmt.kind
         {
             let evaluated = eval_const_ref(db, *constant);
-            if matches!(evaluated.outcome, EvalOutcome::Ready(_)) && !evaluated.evidence.is_empty()
-            {
-                // The package that declares the constant, whose own check
-                // judges what its declaration evaluates.
-                let declared_in = constant.instance(db).owner(db).scope().ingot(db);
+            // Whatever the evaluation ends in, it ran what it ran.
+            if !evaluated.evidence.is_empty() {
+                // The package that declares the constant judges what its
+                // declaration's own check judges (`DeclaredIn`); the rest
+                // belongs to this use.
+                let owner = constant.instance(db).owner(db);
+                let declared_in = DeclaredIn {
+                    ingot: owner.scope().ingot(db),
+                    judged_with: owner
+                        .body(db)
+                        .and_then(|body| body.scope().parent_item(db))
+                        .map_or(JudgedWith::Never, JudgedWith::Item),
+                };
                 found.push((stmt.origin, evaluated.evidence, Some(declared_in)));
             }
         }
     }
     found.extend(lowering_entries(db, instance));
+    found.extend(
+        selected_impl_declaration_entries(db, instance)
+            .into_iter()
+            .map(|(origin, evidence)| (origin, evidence, None)),
+    );
     found
 }
 
@@ -257,7 +327,11 @@ pub(crate) fn instance_ctfe_evidence<'db>(
 fn lowering_entries<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-) -> Vec<(SemOrigin<'db>, PackageEvidence<'db>, Option<Ingot<'db>>)> {
+) -> Vec<(
+    SemOrigin<'db>,
+    PackageEvidence<'db>,
+    Option<DeclaredIn<'db>>,
+)> {
     let mut found = Vec::new();
     let key = instance.key(db);
     let typed_body = key.typed_body(db);
@@ -277,7 +351,8 @@ fn lowering_entries<'db>(
     );
     for item in written_sources(db, key.owner(db)).1 {
         let mut used = EvidenceBuilder::default();
-        for &(_, evidence) in declared_requirement_evidence(db, item) {
+        let members = declared_members(db, key.owner(db), item);
+        for (_, evidence) in declared_requirement_evidence(db, item, members) {
             used.union(db, evidence);
         }
         let evidence = used.finish(db);
@@ -285,17 +360,81 @@ fn lowering_entries<'db>(
             // The types written in a declaration, or inside a body, are judged
             // where they are written. The walk leaves these entries out for the
             // checked package, which judges them from its own items.
-            let declared_in = Some(item.top_mod(db).ingot(db));
+            let declared_in = Some(DeclaredIn {
+                ingot: item.top_mod(db).ingot(db),
+                judged_with: JudgedWith::Item(item),
+            });
             found.push((origin, evidence, declared_in));
         }
     }
-    for written in written_consts_of(db, key, typed_body) {
-        let TyData::ConstTy(const_ty) = written.data(db) else {
+    let reads = projected_assoc_ty_reads(db, key, typed_body);
+    for written in written_consts_of(db, key, typed_body)
+        .into_iter()
+        .chain(reads.consts)
+    {
+        let TyData::ConstTy(const_ty) = written.const_ty.data(db) else {
             continue;
         };
-        let evaluated = const_ty.evaluate_with_evidence(db, Some(const_ty.ty(db)));
-        if is_evaluated(db, evaluated.value) && !evaluated.evidence.is_empty() {
-            found.push((origin, evaluated.evidence, None));
+        let evidence = written_const_evidence(db, *const_ty, written.expected);
+        if !evidence.is_empty() {
+            // The package that wrote it judges a closed constant of its own
+            // declaration where it is declared.
+            let declared_in = written.source.map(|source| DeclaredIn {
+                ingot: source.item.top_mod(db).ingot(db),
+                judged_with: JudgedWith::WrittenConst {
+                    item: source.item,
+                    const_ty: source.const_ty,
+                    expected: source.expected,
+                },
+            });
+            found.push((origin, evidence, declared_in));
+        }
+    }
+    // A constant that the body names by path writes its value in its own
+    // declaration. Its closed parts are the same for every argument, so a use
+    // with abstract arguments, which evaluates nothing, reads them too.
+    for const_ref in typed_body.const_refs() {
+        let (item, body, expected) = match const_ref {
+            ConstRef::Const(_) => continue,
+            ConstRef::InherentConst(use_) => {
+                let impl_ = use_.impl_();
+                let Some(constant) = impl_
+                    .assoc_consts(db)
+                    .find(|constant| constant.name(db) == Some(use_.name()))
+                else {
+                    continue;
+                };
+                let (Some(body), Some(expected)) = (constant.value_body(db), constant.ty(db))
+                else {
+                    continue;
+                };
+                (ItemKind::Impl(impl_), body, expected)
+            }
+            ConstRef::TraitConst { .. } => {
+                let Some((body, expected, ..)) = const_ref.trait_const_body(db) else {
+                    continue;
+                };
+                let Some(item @ ItemKind::Trait(_)) = body.scope().parent_item(db) else {
+                    continue;
+                };
+                (item, body, expected)
+            }
+        };
+        let evidence = written_body_closed_parts_evidence(db, body, expected);
+        if !evidence.is_empty() {
+            found.push((
+                origin,
+                evidence,
+                Some(DeclaredIn {
+                    ingot: item.top_mod(db).ingot(db),
+                    judged_with: JudgedWith::Item(item),
+                }),
+            ));
+        }
+    }
+    for evidence in reads.evidence {
+        if !evidence.is_empty() {
+            found.push((origin, evidence, None));
         }
     }
     found
@@ -321,6 +460,14 @@ pub(crate) fn instance_lowering_evidence<'db>(
     used.finish(db)
 }
 
+fn instance_impl_reliance_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _instance: SemanticInstance<'db>,
+) -> PackageEvidence<'db> {
+    PackageEvidence::default()
+}
+
 fn instance_lowering_evidence_cycle_initial<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
@@ -329,15 +476,267 @@ fn instance_lowering_evidence_cycle_initial<'db>(
     PackageEvidence::default()
 }
 
+/// The unsafe code used to evaluate a constant written in a type, whatever the
+/// evaluation ends in. A call in the constant stays a term of the type until
+/// something needs its value, so a term is forced here: forcing is what runs
+/// the code. A constant that waits on a parameter has run the closed calls
+/// inside it (`N + u::peek()` runs `u::peek()` and stops at `N`), and a
+/// failed one has run what it ran: all of it counts.
+pub(super) fn written_const_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_ty: ConstTyId<'db>,
+    position_ty: Option<TyId<'db>>,
+) -> PackageEvidence<'db> {
+    // A constant written as an array length or a generic argument has no type
+    // of its own; its position gives it one.
+    let ty = const_ty.ty(db);
+    let expected = if ty.has_invalid(db) {
+        position_ty
+    } else {
+        Some(ty)
+    };
+    let evaluated = const_ty.evaluate_with_evidence(db, expected);
+    let mut used = EvidenceBuilder::default();
+    used.union(db, evaluated.evidence);
+    // The largest parameter-free parts of what is written run too, whether or
+    // not the compiler computed them while it simplified types.
+    used.union(db, closed_parts_evidence(db, const_ty));
+    used.union(db, closed_parts_evidence(db, evaluated.value));
+    if matches!(
+        evaluated.value.data(db),
+        ConstTyData::Computation { .. } | ConstTyData::Abstract(..)
+    ) {
+        let forced = force_const_term_value(
+            db,
+            evaluated.value,
+            CtfeConfig::default(),
+            SemOrigin::Synthetic,
+        );
+        used.union(db, forced.evidence);
+    }
+    used.finish(db)
+}
+
+/// Where a package judges what it declares. The place that evaluates a
+/// constant with all its inputs known owns its evidence: a declaration of the
+/// checked package owns what its own check evaluates, and what a use
+/// evaluates beyond that belongs to the use, in any package. An author is
+/// reported for a package once (the report law), so a use leaves out the
+/// authors that the declaration judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct DeclaredIn<'db> {
+    pub(crate) ingot: Ingot<'db>,
+    pub(crate) judged_with: JudgedWith<'db>,
+}
+
+/// Which declaration's check judges the evidence of a use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) enum JudgedWith<'db> {
+    /// No declaration of the checked package judges it.
+    Never,
+    /// The check of this item (`declaration_judged`).
+    Item(ItemKind<'db>),
+    /// The declaration's written constant, uninstantiated, judged with the
+    /// item when `declaration_judges_written_types` says its check does.
+    WrittenConst {
+        item: ItemKind<'db>,
+        const_ty: TyId<'db>,
+        expected: Option<TyId<'db>>,
+    },
+}
+
+impl<'db> DeclaredIn<'db> {
+    /// Where the checked package that declares it wrote the constant, if it
+    /// is a written constant.
+    pub(super) fn written_span(self, db: &'db dyn HirAnalysisDb) -> Option<DynLazySpan<'db>> {
+        match self.judged_with {
+            JudgedWith::WrittenConst { item, const_ty, .. } => {
+                written_const_span(db, item, const_ty)
+            }
+            _ => None,
+        }
+    }
+
+    /// The evidence that the check of the package `root`, which declares this,
+    /// has judged: `None` when the declaration is in another package or its
+    /// own check does not judge it. What the check judged is what the own
+    /// items of `root` judge (`declaration_judged`), by the one function.
+    pub(super) fn judged_evidence(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        root: Ingot<'db>,
+    ) -> Option<PackageEvidence<'db>> {
+        if self.ingot != root {
+            return None;
+        }
+        let item = match self.judged_with {
+            JudgedWith::Never => return None,
+            JudgedWith::Item(item) => item,
+            JudgedWith::WrittenConst { item, .. } => {
+                if !declaration_judges_written_types(item) {
+                    return None;
+                }
+                item
+            }
+        };
+        let mut judged = EvidenceBuilder::default();
+        // A trait's default constant is evaluated by the check of each impl of
+        // the trait in this package that takes it (`assoc_const_evaluation_evidence`):
+        // what a read of the default evaluates beyond that is left out too.
+        if let ItemKind::Trait(trait_) = item {
+            for implementation in root.all_impl_traits(db).iter() {
+                if lower_impl_trait(db, *implementation)
+                    .is_some_and(|lowered| lowered.trait_def(db) == trait_)
+                {
+                    judged.union(db, implementation.assoc_const_evaluation_evidence(db));
+                }
+            }
+        }
+        for (_, evidence) in declaration_judged(db, item) {
+            judged.union(db, evidence);
+        }
+        Some(judged.finish(db))
+    }
+}
+
+/// Everything that the check of the package's own `item` judges, each with the
+/// place it is reported at: what the declaration's check evaluates
+/// (constants, assertions, defaults, slots), what the types it writes
+/// evaluate, the requirements of those types, the proofs the type of a `const`
+/// uses and the `SolCompat` types of a `msg` variant. Each is the evidence of
+/// the evaluations as far as they went, whatever they ended in. The one list:
+/// the loop over the own items judges it and `DeclaredIn::judged_evidence`
+/// unions it, so what a use leaves out is part of what was judged.
+pub(super) fn declaration_judged<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> Vec<(SemanticDiagnosticSpan<'db>, PackageEvidence<'db>)> {
+    let mut found = Vec::new();
+    let slots: Vec<_> = match item {
+        ItemKind::Contract(contract) => contract_slot_bodies(db, contract).collect(),
+        _ => Vec::new(),
+    };
+    for evaluation in declaration_const_evaluations(db, item) {
+        // A contract's slot is reported where it is written.
+        let place = if slots.contains(&evaluation.body) {
+            SemanticDiagnosticSpan::Written(evaluation.body.span().into())
+        } else {
+            SemanticDiagnosticSpan::Item(item)
+        };
+        found.push((place, declaration_evaluation_evidence(db, evaluation)));
+    }
+    // A condition of the `where` clause that depends on a parameter is checked
+    // where the declaration is used, and what it writes is judged here.
+    for body in where_predicate_bodies(db, item) {
+        found.push((
+            SemanticDiagnosticSpan::Written(body.span().into()),
+            written_body_closed_parts_evidence(db, body, TyId::bool(db)),
+        ));
+    }
+    // Each written type is judged where it is written.
+    for (span, evidence) in declared_requirement_evidence(db, item, Members::All) {
+        found.push((SemanticDiagnosticSpan::Written(span), evidence));
+    }
+    // The check of the associated constants that an impl takes by default
+    // evaluates them (the diagnostic pass of the impl).
+    if let ItemKind::ImplTrait(implementation) = item {
+        found.push((
+            SemanticDiagnosticSpan::Item(item),
+            implementation.assoc_const_evaluation_evidence(db),
+        ));
+    }
+    // The check of a `msg` variant evaluates the `SolCompat` types of its
+    // fields.
+    if let Some(evidence) = msg_variant_item_abi_evidence(db, item) {
+        found.push((SemanticDiagnosticSpan::Item(item), evidence));
+    }
+    if declaration_judges_written_types(item) {
+        // The implementations that the type of a `const` selects, whether or
+        // not its value is read.
+        found.push((
+            SemanticDiagnosticSpan::Item(item),
+            written_proofs_evidence(db, item),
+        ));
+        for written in written_type_consts(db, item) {
+            let TyData::ConstTy(const_ty) = written.const_ty.data(db) else {
+                continue;
+            };
+            found.push((
+                SemanticDiagnosticSpan::Item(item),
+                written_const_evidence(db, *const_ty, written.expected),
+            ));
+        }
+    }
+    found
+}
+
+/// Whether the own items of the checked package judge what this item writes in
+/// its types with the item: the constants (`written_type_consts`) and, for a
+/// `const`, the proofs its type uses. The one list; the loop over the own
+/// items and `DeclaredIn::judged_evidence` both ask it. The match names every
+/// kind, so a new kind of item must be decided here.
+pub(super) fn declaration_judges_written_types(item: ItemKind<'_>) -> bool {
+    match item {
+        ItemKind::Struct(_)
+        | ItemKind::Enum(_)
+        | ItemKind::TypeAlias(_)
+        | ItemKind::Trait(_)
+        | ItemKind::Impl(_)
+        | ItemKind::ImplTrait(_)
+        | ItemKind::Const(_) => true,
+        // A function's types are judged with the function; a contract's
+        // declarations through `declaration_const_evaluations`; the arms of a
+        // type function are checked at each unfolding step.
+        ItemKind::TopMod(_)
+        | ItemKind::Mod(_)
+        | ItemKind::Func(_)
+        | ItemKind::TypeFn(_)
+        | ItemKind::Contract(_)
+        | ItemKind::StaticAssert(_)
+        | ItemKind::Use(_)
+        | ItemKind::Body(_) => false,
+    }
+}
+
+/// The evidence of the proofs that the types a `const` item writes use: the
+/// implementations they select. Judged with the item, whether or not its value
+/// is read, as the item's check proves them.
+pub(super) fn written_proofs_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> PackageEvidence<'db> {
+    let ItemKind::Const(constant) = item else {
+        return PackageEvidence::default();
+    };
+    let impl_ingots = graph_unsafe_impl_ingots(db, db.dependency_graph());
+    if impl_ingots.is_empty() && graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
+        return PackageEvidence::default();
+    }
+    let solve_cx = TraitSolveCx::new(db, item.scope());
+    let mut proofs = Vec::new();
+    prove_written_goals(db, solve_cx, item, Members::All, None, &[], &mut proofs);
+    let user = BodyOwner::Const(constant);
+    let mut relied = EvidenceBuilder::default();
+    walk_proofs(db, proofs, &mut |implementation, _, args| {
+        push_unsafe_impls(db, impl_ingots, user, implementation, &mut relied);
+        relied.union(db, selection_evidence(db, implementation, args));
+    });
+    relied.finish(db)
+}
+
 /// Whether evaluating a constant finished with a value, rather than leaving
 /// it waiting on a parameter or failing.
-pub(super) fn is_evaluated<'db>(db: &'db dyn HirAnalysisDb, const_ty: ConstTyId<'db>) -> bool {
+fn is_evaluated<'db>(db: &'db dyn HirAnalysisDb, const_ty: ConstTyId<'db>) -> bool {
     matches!(
         const_ty.data(db),
         ConstTyData::Value(..) | ConstTyData::Description(..)
     )
 }
 
+/// The evidence of a constant written in the provider path or the generated
+/// interface of a derive request, which the request judges at its header, once
+/// its evaluation finished with a value. An evaluation that waits on a
+/// parameter or fails contributes none.
 pub(crate) fn evaluated_written_const_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     const_ty: ConstTyId<'db>,
@@ -369,15 +768,319 @@ pub(crate) fn evaluated_written_const_evidence<'db>(
 /// call that supplies the implementation. The embedded libraries are trusted
 /// for every root and are not recorded; which of the packages named is
 /// trusted is the root's policy (`UnsafeTrust::judge_evidence`).
-#[salsa::tracked(returns(copy))]
+#[salsa::tracked(returns(copy), cycle_initial = instance_impl_reliance_cycle_initial)]
 pub(crate) fn instance_impl_reliance<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
 ) -> PackageEvidence<'db> {
+    // With no `unsafe impl` outside the embedded libraries there is nothing to
+    // find, and the proofs are not read: evaluation asks for this, and reading
+    // them reads the written types of items, which evaluation may be lowering.
     let impl_ingots = graph_unsafe_impl_ingots(db, db.dependency_graph());
     if impl_ingots.is_empty() {
         return PackageEvidence::default();
     }
+    let user = instance.key(db).owner(db);
+    let mut relied = EvidenceBuilder::default();
+    walk_selected_impls(db, instance, false, |implementation, _, _| {
+        push_unsafe_impls(db, impl_ingots, user, implementation, &mut relied);
+    });
+    relied.finish(db)
+}
+
+/// Records `implementation`, and the implementations that its obligations
+/// select, when they are `unsafe impl`s of a package that wrote some.
+fn push_unsafe_impls<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_ingots: &FxHashSet<Ingot<'db>>,
+    user: BodyOwner<'db>,
+    implementation: ImplTrait<'db>,
+    relied: &mut EvidenceBuilder<'db>,
+) {
+    let selected = std::iter::once(implementation).chain(
+        impl_obligation_closure(db, implementation)
+            .iter()
+            .map(|&(implementation, _)| implementation),
+    );
+    for implementation in selected {
+        let author = implementation.top_mod(db).ingot(db);
+        if implementation.is_unsafe(db) && impl_ingots.contains(&author) {
+            relied.push(Reliance {
+                author,
+                user,
+                site: TrustSite::UnsafeImpl(implementation),
+            });
+        }
+    }
+}
+
+/// The implementations that proving what `implementation` obliges its trait to
+/// prove selects (`impl_declaration_obligations`), each with the arguments it
+/// is selected with, and those that its own obligations select in turn. The
+/// obligations are proved as the declaration's check proves them, once, with the
+/// parameters of `implementation` abstract: an assumption proves nothing here,
+/// and a use that supplies the parameters is judged by the conditions of its own
+/// proof. The keys are implementations, so the closure is finite, and an
+/// implementation that obliges itself is a cycle on one key.
+#[salsa::tracked(returns(ref), cycle_initial = impl_obligation_closure_cycle_initial)]
+fn impl_obligation_closure<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementation: ImplTrait<'db>,
+) -> Vec<(ImplTrait<'db>, Vec<TyId<'db>>)> {
+    let solve_cx = TraitSolveCx::new(db, implementation.scope())
+        .with_assumptions(param_env(db, implementation.into()));
+    let pending = impl_declaration_obligations(db, implementation)
+        .into_iter()
+        .filter(|(goal, _)| !collect_flags(db, *goal).contains(TyFlags::HAS_INVALID))
+        .filter_map(|(goal, _)| prove(db, solve_cx, goal))
+        .collect();
+    let mut found: Vec<(ImplTrait<'db>, Vec<TyId<'db>>)> = Vec::new();
+    walk_proofs(db, pending, &mut |selected, _, args| {
+        if !found
+            .iter()
+            .any(|(known, known_args)| *known == selected && known_args == args)
+        {
+            found.push((selected, args.to_vec()));
+        }
+    });
+    let direct: Vec<ImplTrait<'db>> = found.iter().map(|&(selected, _)| selected).collect();
+    for selected in direct {
+        for entry in impl_obligation_closure(db, selected) {
+            if !found.contains(entry) {
+                found.push(entry.clone());
+            }
+        }
+    }
+    // Which implementation a cycle is entered from decides the order they were
+    // found in; the order that is kept is structural, so the one relied on
+    // first for a package does not depend on the request order.
+    found.sort_by_cached_key(|(selected, _)| implementation_position(db, *selected));
+    found
+}
+
+/// Where `implementation` is written: its package, its module in the package
+/// and its place among the module's items.
+fn implementation_position<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementation: ImplTrait<'db>,
+) -> (String, usize, usize) {
+    let top_mod = implementation.top_mod(db);
+    let ingot = top_mod.ingot(db);
+    let module = ingot
+        .all_modules(db)
+        .iter()
+        .position(|candidate| *candidate == top_mod)
+        .unwrap_or(usize::MAX);
+    let item = top_mod
+        .all_items(db)
+        .iter()
+        .position(|candidate| *candidate == ItemKind::ImplTrait(implementation))
+        .unwrap_or(usize::MAX);
+    (ingot.base(db).to_string(), module, item)
+}
+
+fn impl_obligation_closure_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _implementation: ImplTrait<'db>,
+) -> Vec<(ImplTrait<'db>, Vec<TyId<'db>>)> {
+    Vec::new()
+}
+
+/// The `unsafe impl`s that selecting the constant `selected` relies on: those
+/// that prove `goals` (the trait instance a trait constant is selected for, or
+/// the bounds of the inherent impl a constant is selected from). The selection
+/// is read where the type-level evaluator resolves the constant, whether or
+/// not the machine goes on to run the selected body: a literal is folded, but
+/// still needs its selection. The evidence names the selected constant's body
+/// as its user.
+pub(crate) fn const_selection_reliance<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    goals: &[TraitInstId<'db>],
+    selected: ConstTyId<'db>,
+) -> PackageEvidence<'db> {
+    let ConstTyData::UnEvaluated { body, ty, .. } = selected.data(db) else {
+        // A selected constant that is already a value is one of the compiler's
+        // own codec constants (`sol_codec_bits`), written in an embedded library.
+        debug_assert!(
+            matches!(
+                selected.data(db),
+                ConstTyData::Value(_) | ConstTyData::Description(_) | ConstTyData::Invalid(_)
+            ),
+            "a selected constant is unevaluated, a value or invalid"
+        );
+        return PackageEvidence::default();
+    };
+    // A selection made wholly inside the embedded libraries sees only their
+    // implementations, and does not read the dependency graph.
+    if common::stdlib::is_embedded_builtin(body.top_mod(db).ingot(db).base(db))
+        && within_embedded_libraries(db, solve_cx.origin_ingot(), &goals)
+        && within_embedded_libraries(db, solve_cx.origin_ingot(), &solve_cx.assumptions())
+    {
+        return PackageEvidence::default();
+    }
+    let impl_ingots = graph_unsafe_impl_ingots(db, db.dependency_graph());
+    if impl_ingots.is_empty() && graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
+        return PackageEvidence::default();
+    }
+    let user = BodyOwner::AnonConstBody {
+        body: *body,
+        expected: ty.unwrap_or_else(|| TyId::unit(db)),
+    };
+    let proofs = goals
+        .iter()
+        .filter_map(|&goal| prove(db, solve_cx, goal))
+        .collect();
+    let mut relied = EvidenceBuilder::default();
+    walk_proofs(db, proofs, &mut |implementation, _, args| {
+        push_unsafe_impls(db, impl_ingots, user, implementation, &mut relied);
+        // Selecting it reads the constants its declarations write.
+        relied.union(db, selection_evidence(db, implementation, args));
+    });
+    relied.finish(db)
+}
+
+/// The evaluations made by the constants written in the declarations of the
+/// implementations that `instance`'s proofs select (`selection_evidence`):
+/// selecting an implementation reads them. The walk reads this for the
+/// instances it visits, and evaluation for the instances it enters
+/// (`instance_selected_impl_evidence`), so a read through an implementation
+/// has the same evidence on every route.
+fn selected_impl_declaration_entries<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> Vec<(SemOrigin<'db>, PackageEvidence<'db>)> {
+    let watched = graph_unsafe_ingots(db, db.dependency_graph());
+    if watched.is_empty() {
+        return Vec::new();
+    }
+    let origin = SemOrigin::Body(instance.key(db).owner(db));
+    let mut found = Vec::new();
+    walk_selected_impls(db, instance, true, |implementation, _, args| {
+        let evidence = selection_evidence(db, implementation, args);
+        if !evidence.is_empty() {
+            found.push((origin, evidence));
+        }
+    });
+    found
+}
+
+/// The unsafe code used by the declarations of the implementations that the
+/// proofs of `instance` select, for an evaluation that enters it. Evaluating
+/// them can reach the instance again; the cycle starts from nothing.
+#[salsa::tracked(returns(copy), cycle_initial = instance_lowering_evidence_cycle_initial)]
+pub(crate) fn instance_selected_impl_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> PackageEvidence<'db> {
+    let mut used = EvidenceBuilder::default();
+    for (_, evidence) in selected_impl_declaration_entries(db, instance) {
+        used.union(db, evidence);
+    }
+    used.finish(db)
+}
+
+/// What selecting `implementation` with `args` reads in declarations: its
+/// header, and what the implementations that it obliges its trait to prove
+/// select read in the same way. The implementations are finite, so the set is
+/// (`impl_obligation_closure`).
+fn selection_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementation: ImplTrait<'db>,
+    args: &[TyId<'db>],
+) -> PackageEvidence<'db> {
+    let mut used = EvidenceBuilder::default();
+    used.union(db, selection_declaration_evidence(db, implementation, args));
+    for (selected, selected_args) in impl_obligation_closure(db, implementation) {
+        used.union(
+            db,
+            selection_declaration_evidence(db, *selected, selected_args),
+        );
+    }
+    used.finish(db)
+}
+
+/// What selecting `implementation` for the arguments `args` reads: the
+/// constants of its header, with the arguments it was selected with (the
+/// solver evaluated exactly these when it selected it, so they are cached),
+/// and `impl_bound_evidence`.
+fn selection_declaration_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementation: ImplTrait<'db>,
+    args: &[TyId<'db>],
+) -> PackageEvidence<'db> {
+    let mut used = EvidenceBuilder::default();
+    for written in instantiate_written(
+        db,
+        written_consts_in(db, ItemKind::ImplTrait(implementation), Members::Header),
+        Some(GenericParamOwner::ImplTrait(implementation)),
+        args,
+    ) {
+        if let TyData::ConstTy(const_ty) = written.const_ty.data(db) {
+            used.union(db, written_const_evidence(db, *const_ty, written.expected));
+        }
+    }
+    used.union(db, impl_bound_evidence(db, implementation));
+    used.finish(db)
+}
+
+/// What the declaration of `implementation` makes selecting it read, as the
+/// declaration's own check evaluated it: the constants of its trait's header
+/// and of the bounds on its associated types, instantiated with the
+/// implementation's declared trait reference (its parameters abstract), and
+/// what the requirements of its header and of its trait's header and bounds
+/// evaluate. Keyed by the implementation, so it creates no keys of its own; an
+/// evaluation that reaches it again is a cycle that starts from nothing.
+#[salsa::tracked(returns(copy), cycle_initial = impl_bound_evidence_cycle_initial)]
+fn impl_bound_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementation: ImplTrait<'db>,
+) -> PackageEvidence<'db> {
+    let Some(implementor) = lower_impl_trait(db, implementation) else {
+        return PackageEvidence::default();
+    };
+    let declared = implementor.trait_(db);
+    let hir_trait = declared.def(db);
+    let mut used = EvidenceBuilder::default();
+    for written in instantiate_written(
+        db,
+        written_consts_in(db, ItemKind::Trait(hir_trait), Members::HeaderAndBounds),
+        Some(GenericParamOwner::Trait(hir_trait)),
+        declared.args(db),
+    ) {
+        if let TyData::ConstTy(const_ty) = written.const_ty.data(db) {
+            used.union(db, written_const_evidence(db, *const_ty, written.expected));
+        }
+    }
+    for (item, members) in [
+        (ItemKind::ImplTrait(implementation), Members::Header),
+        (ItemKind::Trait(hir_trait), Members::HeaderAndBounds),
+    ] {
+        for (_, evidence) in declared_requirement_evidence(db, item, members) {
+            used.union(db, evidence);
+        }
+    }
+    used.finish(db)
+}
+
+fn impl_bound_evidence_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _implementation: ImplTrait<'db>,
+) -> PackageEvidence<'db> {
+    PackageEvidence::default()
+}
+
+/// Visits each implementation that the proofs behind `instance` select, with
+/// its trait, in the order the walk meets them (see `instance_impl_reliance`
+/// for which proofs these are).
+fn walk_selected_impls<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    with_const_reads: bool,
+    mut visit: impl FnMut(ImplTrait<'db>, TraitInstId<'db>, &[TyId<'db>]),
+) {
     let key = instance.key(db);
     let solve_cx = TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db));
     let typed_body = key.typed_body(db);
@@ -402,10 +1105,37 @@ pub(crate) fn instance_impl_reliance<'db>(
     }
     pending.extend(concrete_adt_bound_proofs(db, solve_cx, typed_body));
     pending.extend(path_and_written_trust_proofs(db, solve_cx, key, typed_body));
+    // Reading a trait's constant selects an implementation: the checker's proof
+    // of the use's trait goal. The declarations of the implementations read
+    // that way are read here; the `unsafe impl`s behind such a read are found
+    // where the constant is evaluated (`eval_const_ref`), so they are not
+    // listed again for the instance.
+    if with_const_reads {
+        pending.extend(
+            typed_body
+                .const_refs()
+                .filter_map(|const_ref| match const_ref {
+                    ConstRef::TraitConst { evidence, .. } => evidence,
+                    ConstRef::Const(_) | ConstRef::InherentConst(_) => None,
+                }),
+        );
+    }
+    walk_proofs(db, pending, &mut visit);
+}
+
+/// Visits each implementation that the closure of `pending` selects: the
+/// proofs and those of the conditions of each selected implementation, each
+/// read once. What an implementation obliges its trait to prove (its
+/// supertraits and the bounds on its associated types) is read once for each
+/// implementation (`impl_obligation_closure`), not at each instantiation.
+fn walk_proofs<'db>(
+    db: &'db dyn HirAnalysisDb,
+    mut pending: Vec<EvidenceId<'db>>,
+    visit: &mut impl FnMut(ImplTrait<'db>, TraitInstId<'db>, &[TyId<'db>]),
+) {
     // Depth first, in the order the proofs are listed.
     pending.reverse();
     let mut visited = FxHashSet::default();
-    let mut relied = EvidenceBuilder::default();
     while let Some(proof) = pending.pop() {
         if !visited.insert(proof) {
             continue;
@@ -418,25 +1148,12 @@ pub(crate) fn instance_impl_reliance<'db>(
         else {
             continue;
         };
-        if let ImplementorOrigin::Hir(implementation) = selected.origin(db)
-            && implementation.is_unsafe(db)
-        {
-            let author = implementation.top_mod(db).ingot(db);
-            if impl_ingots.contains(&author) {
-                relied.push(Reliance {
-                    author,
-                    user: key.owner(db),
-                    site: TrustSite::UnsafeImpl(implementation),
-                });
-            }
-        }
         let trait_inst = instantiated.trait_(db);
-        let mut selected_proofs = conds.clone();
-        selected_proofs.extend(supertrait_bound_proofs(db, solve_cx, trait_inst));
-        selected_proofs.extend(assoc_type_bound_proofs(db, solve_cx, trait_inst));
-        pending.extend(selected_proofs.into_iter().rev());
+        if let ImplementorOrigin::Hir(implementation) = selected.origin(db) {
+            visit(implementation, trait_inst, instantiated.params(db));
+        }
+        pending.extend(conds.iter().rev());
     }
-    relied.finish(db)
 }
 
 fn ingot_allowed_with_trusted(
@@ -517,49 +1234,6 @@ fn owner_obligations<'db>(
     obligations
 }
 
-/// The proofs of the supertrait bounds of `trait_inst`'s trait, instantiated
-/// with `trait_inst`'s arguments.
-fn supertrait_bound_proofs<'db>(
-    db: &'db dyn HirAnalysisDb,
-    solve_cx: TraitSolveCx<'db>,
-    trait_inst: TraitInstId<'db>,
-) -> Vec<EvidenceId<'db>> {
-    trait_inst
-        .def(db)
-        .super_traits(db)
-        .into_iter()
-        .filter_map(|super_trait| {
-            let goal = super_trait.instantiate(db, trait_inst.args(db));
-            prove(db, solve_cx, goal)
-        })
-        .collect()
-}
-
-/// The proofs of the bounds that `trait_inst`'s trait puts on its associated
-/// types, as the implementation `trait_inst` stands for defines them:
-/// `Assoc: PodE` for `trait Tr { type Assoc: PodE }` and an implementation
-/// with `type Assoc = Evil`. Whatever uses the implementation relies on them.
-fn assoc_type_bound_proofs<'db>(
-    db: &'db dyn HirAnalysisDb,
-    solve_cx: TraitSolveCx<'db>,
-    trait_inst: TraitInstId<'db>,
-) -> Vec<EvidenceId<'db>> {
-    let hir_trait = trait_inst.def(db);
-    let formal = TraitInstId::new_simple(db, hir_trait, hir_trait.params(db).to_vec());
-    let mut proofs = Vec::new();
-    for assoc in hir_trait.assoc_types(db) {
-        let Some(name) = assoc.name(db) else {
-            continue;
-        };
-        let projection = TyId::assoc_ty(db, formal.trait_ref(db), name);
-        for bound in projection.assoc_type_bounds(db, assoc) {
-            let goal = Binder::bind(hir_trait.into(), bound).instantiate(db, trait_inst.args(db));
-            proofs.extend(prove(db, solve_cx, goal));
-        }
-    }
-    proofs
-}
-
 /// The proofs of trait bounds declared on concrete struct and enum types that
 /// `typed_body` uses (directly or through fields of those types), plus any
 /// type-alias bounds and written associated-type projections written in those
@@ -571,7 +1245,7 @@ fn concrete_adt_bound_proofs<'db>(
 ) -> Vec<EvidenceId<'db>> {
     let mut seen = FxHashSet::default();
     let mut adts = Vec::new();
-    collect_concrete_adts(db, typed_body, &mut seen, &mut adts);
+    collect_concrete_adts(db, typed_body, false, &mut seen, &mut adts);
     let mut proofs = Vec::new();
     for (adt, ty) in adts {
         let args = ty.generic_args(db);
@@ -586,7 +1260,15 @@ fn concrete_adt_bound_proofs<'db>(
             AdtRef::Struct(s) => ItemKind::Struct(s),
             AdtRef::Enum(e) => ItemKind::Enum(e),
         };
-        prove_written_goals(db, solve_cx, item, Some(owner), args, &mut proofs);
+        prove_written_goals(
+            db,
+            solve_cx,
+            item,
+            Members::All,
+            Some(owner),
+            args,
+            &mut proofs,
+        );
     }
     proofs
 }
@@ -601,7 +1283,7 @@ fn path_and_written_trust_proofs<'db>(
     typed_body: &TypedBody<'db>,
 ) -> Vec<EvidenceId<'db>> {
     let mut proofs = Vec::new();
-    for &goal in typed_body.path_trust_goals() {
+    for &(goal, _) in typed_body.path_trust_goals() {
         if !collect_flags(db, goal).contains(TyFlags::HAS_INVALID) {
             proofs.extend(prove(db, solve_cx, goal));
         }
@@ -609,7 +1291,8 @@ fn path_and_written_trust_proofs<'db>(
     let args = key.subst(db).generic_args(db);
     let (param_owner, items) = written_sources(db, key.owner(db));
     for item in items {
-        prove_written_goals(db, solve_cx, item, param_owner, args, &mut proofs);
+        let members = declared_members(db, key.owner(db), item);
+        prove_written_goals(db, solve_cx, item, members, param_owner, args, &mut proofs);
     }
     proofs
 }
@@ -648,6 +1331,19 @@ fn written_sources<'db>(
         }
         BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
     }
+    // The impl or trait that declares a method or an associated constant
+    // value writes types of its own (its header, its associated types).
+    let declaring = match owner {
+        BodyOwner::Func(func, _) => func.scope().parent_item(db),
+        BodyOwner::AnonConstBody { body, .. } => body.scope().parent_item(db),
+        _ => None,
+    };
+    items.extend(declaring.filter(|item| {
+        matches!(
+            item,
+            ItemKind::Impl(_) | ItemKind::ImplTrait(_) | ItemKind::Trait(_)
+        )
+    }));
     (param_owner, items)
 }
 
@@ -658,21 +1354,17 @@ fn written_consts_of<'db>(
     db: &'db dyn HirAnalysisDb,
     key: SemanticInstanceKey<'db>,
     typed_body: &TypedBody<'db>,
-) -> Vec<TyId<'db>> {
+) -> Vec<WrittenConst<'db>> {
     let mut found = typed_body.path_consts().to_vec();
     let args = key.subst(db).generic_args(db);
     let (param_owner, items) = written_sources(db, key.owner(db));
     for item in items {
-        found.extend(instantiate_written(
-            db,
-            written_type_consts(db, item),
-            param_owner,
-            args,
-        ));
+        let written = written_consts_in(db, item, declared_members(db, key.owner(db), item));
+        found.extend(instantiate_written(db, written, param_owner, args));
     }
     let mut seen = FxHashSet::default();
     let mut adts = Vec::new();
-    collect_concrete_adts(db, typed_body, &mut seen, &mut adts);
+    collect_concrete_adts(db, typed_body, true, &mut seen, &mut adts);
     for (adt, ty) in adts {
         let item = match adt.adt_ref(db) {
             AdtRef::Struct(s) => ItemKind::Struct(s),
@@ -688,21 +1380,229 @@ fn written_consts_of<'db>(
     found
 }
 
+/// Which of the written types of `item`, the impl or trait that declares
+/// `owner`'s code, the code reads: the header, and the declared type of the
+/// associated constant it computes. What the other members write is read where
+/// they are used. Any other item is read whole.
+fn declared_members<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+    item: ItemKind<'db>,
+) -> Members {
+    let body = match owner {
+        BodyOwner::AnonConstBody { body, .. } => Some(body),
+        _ => None,
+    };
+    let idx = match item {
+        ItemKind::ImplTrait(impl_trait) => impl_trait
+            .hir_consts(db)
+            .iter()
+            .position(|c| body.is_some() && c.value.to_opt() == body),
+        ItemKind::Impl(impl_) => impl_
+            .hir_consts(db)
+            .iter()
+            .position(|c| body.is_some() && c.value.to_opt() == body),
+        ItemKind::Trait(trait_) => trait_
+            .assoc_consts(db)
+            .position(|c| body.is_some() && c.default_body(db) == body),
+        _ => return Members::All,
+    };
+    match idx {
+        Some(idx) => Members::HeaderAnd(ItemMember::AssocConst(idx as u16)),
+        None => Members::Header,
+    }
+}
+
+/// What reading associated types found: the constants they write, and the
+/// unsafe code that discharging the requirements of the types they write used.
+#[derive(Default)]
+struct Reads<'db> {
+    consts: Vec<WrittenConst<'db>>,
+    evidence: Vec<PackageEvidence<'db>>,
+    /// The projections read, each once.
+    visited: FxHashSet<(TraitInstId<'db>, IdentId<'db>)>,
+}
+
+/// The constants written in the associated types that `instance`'s code
+/// projects: for each written projection `<T as Tr>::A` of its body and of the
+/// items it is written in, what the implementation that answers it writes as
+/// `A` (or the trait's default for `A`), with that implementation's arguments,
+/// and what the projections in those types read in turn. The projection is
+/// what reads the type; the implementation's other members are not read. For
+/// the arm of a contract's `recv`, the projection is
+/// `<variant as MsgVariant>::Return`, which the check of the arm reads.
+fn projected_assoc_ty_reads<'db>(
+    db: &'db dyn HirAnalysisDb,
+    key: SemanticInstanceKey<'db>,
+    typed_body: &TypedBody<'db>,
+) -> Reads<'db> {
+    let solve_cx = TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db));
+    let mut found = Reads::default();
+    for &(goal, name) in typed_body.path_trust_goals() {
+        if let Some(name) = name {
+            read_projection(db, solve_cx, goal, name, &mut found);
+        }
+    }
+    let args = key.subst(db).generic_args(db);
+    let (param_owner, items) = written_sources(db, key.owner(db));
+    for item in items {
+        let projected = written_type_projected(db, item, declared_members(db, key.owner(db), item));
+        for (goal, name) in substitute_projected(db, projected, param_owner, args) {
+            read_projection(db, solve_cx, goal, name, &mut found);
+        }
+    }
+    // The arm of a `recv` receives a variant, and its check reads the variant's
+    // `Return`. The implementation is looked for in the variant's own package
+    // as well as the contract's (`msg_variant_hir_impl`).
+    if let BodyOwner::ContractRecvArm {
+        contract,
+        recv_idx,
+        arm_idx,
+    } = key.owner(db)
+        && let Some(variant) = recv_arm_resolution(db, contract, recv_idx, arm_idx).variant
+        && let Some(implementation) = msg_variant_hir_impl(db, variant.ty, contract.scope())
+    {
+        read_assoc_ty(
+            db,
+            solve_cx,
+            implementation,
+            None,
+            IdentId::new(db, "Return".to_string()),
+            &[],
+            &mut found,
+        );
+    }
+    found
+}
+
+/// `projected` with the generic parameters of `param_owner` replaced by `args`.
+fn substitute_projected<'db>(
+    db: &'db dyn HirAnalysisDb,
+    projected: Vec<(TraitInstId<'db>, IdentId<'db>)>,
+    param_owner: Option<GenericParamOwner<'db>>,
+    args: &[TyId<'db>],
+) -> Vec<(TraitInstId<'db>, IdentId<'db>)> {
+    let subst = param_owner
+        .filter(|_| !args.is_empty())
+        .and_then(|owner| CompleteSubst::for_owner(db, owner, args.to_vec()).ok());
+    projected
+        .into_iter()
+        .filter_map(|(goal, name)| match &subst {
+            Some(subst) => Some((substitute_complete(db, goal, subst).ok()?, name)),
+            None => Some((goal, name)),
+        })
+        .collect()
+}
+
+/// Reads what the implementation that answers `goal` writes as the
+/// associated type `name`, once for each projection.
+fn read_projection<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    goal: TraitInstId<'db>,
+    name: IdentId<'db>,
+    found: &mut Reads<'db>,
+) {
+    if collect_flags(db, goal).contains(TyFlags::HAS_INVALID) || !found.visited.insert((goal, name))
+    {
+        return;
+    }
+    let Selection::Unique(resolved) = resolve_trait_impl_instance(db, solve_cx, goal) else {
+        return;
+    };
+    if let ImplementorOrigin::Hir(implementation) = resolved.selected().origin(db) {
+        read_assoc_ty(
+            db,
+            solve_cx,
+            implementation,
+            Some(resolved.trait_inst()),
+            name,
+            resolved.impl_args(db),
+            found,
+        );
+    }
+}
+
+/// Reads the associated type `name` of `implementation`, instantiated with
+/// `impl_args`: its definition, or the default of the trait `trait_inst` when
+/// the implementation omits it, and the projections written in it.
+fn read_assoc_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    implementation: ImplTrait<'db>,
+    trait_inst: Option<TraitInstId<'db>>,
+    name: IdentId<'db>,
+    impl_args: &[TyId<'db>],
+    found: &mut Reads<'db>,
+) {
+    let (item, owner, args, member) = match implementation
+        .types(db)
+        .iter()
+        .position(|assoc| assoc.name.to_opt() == Some(name))
+    {
+        Some(idx) => (
+            ItemKind::ImplTrait(implementation),
+            GenericParamOwner::ImplTrait(implementation),
+            impl_args,
+            ItemMember::AssocTypeDef(idx as u16),
+        ),
+        None => {
+            let Some(trait_inst) = trait_inst else {
+                return;
+            };
+            let hir_trait = trait_inst.def(db);
+            let Some(idx) = hir_trait
+                .assoc_types(db)
+                .position(|assoc| assoc.name(db) == Some(name))
+            else {
+                return;
+            };
+            (
+                ItemKind::Trait(hir_trait),
+                GenericParamOwner::Trait(hir_trait),
+                trait_inst.args(db).as_slice(),
+                ItemMember::AssocTypeDefault(idx as u16),
+            )
+        }
+    };
+    let members = Members::Only(member);
+    found.evidence.extend(
+        declared_requirement_evidence(db, item, members)
+            .into_iter()
+            .map(|(_, evidence)| evidence),
+    );
+    found.consts.extend(instantiate_written(
+        db,
+        written_consts_in(db, item, members),
+        Some(owner),
+        args,
+    ));
+    let nested = substitute_projected(
+        db,
+        written_type_projected(db, item, members),
+        Some(owner),
+        args,
+    );
+    for (goal, nested_name) in nested {
+        read_projection(db, solve_cx, goal, nested_name, found);
+    }
+}
+
 /// `written` with the generic parameters of `param_owner` replaced by `args`.
 fn instantiate_written<'db>(
     db: &'db dyn HirAnalysisDb,
-    written: Vec<TyId<'db>>,
+    written: Vec<WrittenConst<'db>>,
     param_owner: Option<GenericParamOwner<'db>>,
     args: &[TyId<'db>],
-) -> Vec<TyId<'db>> {
+) -> Vec<WrittenConst<'db>> {
     let subst = param_owner
         .filter(|_| !args.is_empty())
         .and_then(|owner| CompleteSubst::for_owner(db, owner, args.to_vec()).ok());
     written
         .into_iter()
-        .filter_map(|ty| match &subst {
-            Some(subst) => substitute_complete(db, ty, subst).ok(),
-            None => Some(ty),
+        .filter_map(|written| match &subst {
+            Some(subst) => written.substituted(db, subst),
+            None => Some(written),
         })
         .collect()
 }
@@ -711,11 +1611,12 @@ fn prove_written_goals<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     item: ItemKind<'db>,
+    members: Members,
     param_owner: Option<GenericParamOwner<'db>>,
     args: &[TyId<'db>],
     proofs: &mut Vec<EvidenceId<'db>>,
 ) {
-    let goals = written_type_trust_goals(db, item);
+    let goals = written_type_trust_goals(db, item, members);
     if goals.is_empty() {
         return;
     }
@@ -736,16 +1637,21 @@ fn prove_written_goals<'db>(
     }
 }
 
-/// Collects every concrete struct or enum type referenced in `typed_body` and
-/// recursively in their instantiated fields.
+/// Collects every struct or enum type referenced in `typed_body` with all its
+/// arguments applied, and recursively the types of their instantiated fields.
+/// A type with a generic parameter among its arguments is collected only when
+/// `include_abstract`: the constants a declaration writes are the same for every
+/// argument, so a use with abstract arguments reads them too.
 pub(super) fn collect_concrete_adts<'db>(
     db: &'db dyn HirAnalysisDb,
     typed_body: &TypedBody<'db>,
+    include_abstract: bool,
     seen: &mut FxHashSet<TyId<'db>>,
     found: &mut Vec<(AdtDef<'db>, TyId<'db>)>,
 ) {
     struct Collector<'a, 'db> {
         db: &'db dyn HirAnalysisDb,
+        include_abstract: bool,
         seen: &'a mut FxHashSet<TyId<'db>>,
         work: Vec<(AdtDef<'db>, TyId<'db>)>,
     }
@@ -758,7 +1664,7 @@ pub(super) fn collect_concrete_adts<'db>(
             // `walk_ty` visits curried partial `TyApp` nodes of multi-parameter
             // ADTs (e.g. `Result<E>` inside `Result<E, T>`); only record fully
             // applied concrete ADTs whose arguments match `adt.params`.
-            if !ty.has_param(self.db)
+            if (self.include_abstract || !ty.has_param(self.db))
                 && !ty.has_invalid(self.db)
                 && let Some(adt) = ty.adt_def(self.db)
                 && ty.generic_args(self.db).len() == adt.params(self.db).len()
@@ -771,12 +1677,18 @@ pub(super) fn collect_concrete_adts<'db>(
     }
     let mut collector = Collector {
         db,
+        include_abstract,
         seen,
         work: Vec::new(),
     };
     typed_body.visit_body_types(&mut collector);
     while let Some((adt, ty)) = collector.work.pop() {
         found.push((adt, ty));
+        // A growing type, rejected where it is defined, reaches a new type
+        // through each field, so its fields are never searched.
+        if adt_grows(db, adt) {
+            continue;
+        }
         let args = ty.generic_args(db);
         for (variant_idx, variant) in adt.fields(db).iter().enumerate() {
             for field_idx in 0..variant.num_types() {
@@ -832,6 +1744,44 @@ pub(crate) fn unsafe_entry_site<'db>(
     (matches!(owner, BodyOwner::Func(func, _) if func.is_unsafe(db))
         || is_unsafe_impl_member(db, owner))
     .then_some(TrustSite::Origin(SemOrigin::Body(owner)))
+}
+
+/// Everything that entering `instance` records, whichever route enters it (the
+/// machine, or extraction that inlines the body into a term): the unsafe code
+/// its owner is, the `unsafe impl`s its proofs rely on, the constants its
+/// typing and written types evaluated, and the constants written in the
+/// declarations of the implementations it selects. The one list, so a route
+/// cannot record less than another.
+pub(crate) fn entry_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> PackageEvidence<'db> {
+    // Nothing inside the embedded libraries needs trust, and the graph is not
+    // read for them (`within_embedded_libraries`).
+    if instance_in_embedded_libraries(db, instance) {
+        return PackageEvidence::default();
+    }
+    let watched = graph_unsafe_ingots(db, db.dependency_graph());
+    if watched.is_empty() {
+        return PackageEvidence::default();
+    }
+    let mut used = EvidenceBuilder::default();
+    let owner = instance.key(db).owner(db);
+    let author = owner.scope().ingot(db);
+    if watched.contains(&author)
+        && !common::stdlib::is_embedded_builtin(author.base(db))
+        && let Some(site) = unsafe_entry_site(db, owner)
+    {
+        used.push(Reliance {
+            author,
+            user: owner,
+            site,
+        });
+    }
+    used.union(db, instance_impl_reliance(db, instance));
+    used.union(db, instance_lowering_evidence(db, instance));
+    used.union(db, instance_selected_impl_evidence(db, instance));
+    used.finish(db)
 }
 
 /// The unsafe code that a call reaches: a place in the body of the called
@@ -977,7 +1927,18 @@ impl UntrustedUnsafeUse<'_> {
             .filter(|(dependent, allows)| {
                 *allows && reachable.contains(dependent) && !trusted.contains(dependent)
             })
-            .map(|(dependent, _)| format!("`{}`", self.dependency_name(db, dependent)))
+            .map(|(dependent, _)| {
+                // The name that this dependent gives the package: two reachable
+                // packages can depend on it under different aliases.
+                let alias = graph
+                    .dependent_aliases(db, ingot.base(db))
+                    .into_iter()
+                    .filter(|(candidate, _)| candidate == dependent)
+                    .map(|(_, alias)| alias.to_string())
+                    .min()
+                    .unwrap_or_else(|| name.to_string());
+                format!("`{}` allows `{alias}`", self.dependency_name(db, dependent))
+            })
             .collect();
         vouchers.sort();
         vouchers.dedup();
@@ -988,7 +1949,7 @@ impl UntrustedUnsafeUse<'_> {
             )
         } else {
             format!(
-                "{} allows `{name}` to use unsafe code but is not trusted itself; \
+                "{} to use unsafe code but is not trusted itself; \
                  trust it with `allow_unsafe = true` where you depend on it",
                 vouchers.join(", ")
             )

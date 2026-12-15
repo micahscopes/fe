@@ -4412,3 +4412,78 @@ fn refused_ambiguity_names_a_third_matching_provider() {
 fn refused_ambiguity_leaves_out_a_provider_whose_condition_fails() {
     refused_ambiguity_report("refused_one_excluded", &["A", "B", "Excluded"], &["A", "B"]);
 }
+
+/// A constant that a provider generates is judged where the request is
+/// written, with the request's grants. The generated member is the request's
+/// own, so no second denial lands on it, and a denial of another declaration
+/// does not stand in for it.
+#[test]
+fn a_provider_generated_constant_that_runs_unsafe_code_is_denied_once_at_the_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_package(
+        &root.join("u"),
+        "u",
+        &[],
+        &[(
+            "src/lib.fe",
+            "unsafe const fn raw() -> usize { 4 }\npub const fn peek() -> usize { unsafe { raw() } }\n",
+        )],
+    );
+    write_package(
+        &root.join("provider"),
+        "provider",
+        &[("u", "../u")],
+        &[(
+            "src/lib.fe",
+            r#"use core::derive::Derive
+use core::meta::{Code, Item, Type}
+
+pub trait Measure {
+    const SIZE: usize
+}
+
+pub struct Measured {}
+
+impl Derive<trait Measure> for Measured {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        quote { const SIZE: usize = u::peek() }
+    }
+}
+"#,
+        )],
+    );
+    let app = "use provider::{Measure, Measured}\npub struct Subject {}\nimpl Measure for Subject with (Measured)\n";
+    for grant in [false, true] {
+        let allow = if grant { ", allow_unsafe = true" } else { "" };
+        let app_dir = root.join("app");
+        std::fs::create_dir_all(app_dir.join("src")).unwrap();
+        std::fs::write(
+            app_dir.join("fe.toml"),
+            format!(
+                "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nprovider = {{ path = \"../provider\", allow_unsafe = true }}\nu = {{ path = \"../u\"{allow} }}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(app_dir.join("src/lib.fe"), app).unwrap();
+        let app_url = Url::from_directory_path(app_dir.canonicalize().unwrap()).unwrap();
+        let mut db = new_db();
+        assert!(!init_ingot(&mut db, &app_url));
+        let report = match prepare_ingots(&mut db, std::slice::from_ref(&app_url)) {
+            Ok(_) => collect_ingot_diagnostics(&db, &app_url),
+            Err(error) => error.located(&db),
+        };
+        if grant {
+            assert_eq!(report, "", "grant: {report}");
+        } else {
+            let denials: Vec<_> = report
+                .lines()
+                .filter(|line| line.starts_with("error[16-0015]"))
+                .collect();
+            assert_eq!(denials.len(), 1, "no grant: {report}");
+            assert!(denials[0].contains("`u`"), "no grant: {report}");
+            // The request header is the last line of the program.
+            assert!(report.contains("src/lib.fe:3:1"), "no grant: {report}");
+        }
+    }
+}

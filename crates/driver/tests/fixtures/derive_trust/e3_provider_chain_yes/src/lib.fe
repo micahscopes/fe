@@ -1,0 +1,3 @@
+pub struct Subject {}
+impl ch::Tag for Subject with (ch::Prov<ch::Wrapper<bool>>)
+pub fn run(x: Subject) -> u256 { x.tag() }

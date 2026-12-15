@@ -15,7 +15,7 @@ use salsa::SalsaValue;
 use crate::{
     analysis::{
         HirAnalysisDb,
-        semantic::{SemOrigin, access::TrustSite},
+        semantic::{SemOrigin, SemanticInstance, access::TrustSite},
         ty::ty_check::BodyOwner,
     },
     hir_def::{BlockKind, Body, Expr, ExprId, HirIngot, ItemKind, Partial, StmtId},
@@ -58,6 +58,23 @@ impl<'db> PackageEvidence<'db> {
             Some(set) => set.entries(db),
             None => &[],
         }
+    }
+
+    /// The evidence of the authors that `other` does not name: what remains of
+    /// a use's evidence once the authors that a declaration already answered
+    /// for are taken out.
+    pub(crate) fn without_authors(self, db: &'db dyn HirAnalysisDb, other: Self) -> Self {
+        if self.is_empty() || other.is_empty() {
+            return self;
+        }
+        let owned = other.entries(db);
+        let mut remaining = EvidenceBuilder::default();
+        for &reliance in self.entries(db) {
+            if !owned.iter().any(|entry| entry.author == reliance.author) {
+                remaining.push(reliance);
+            }
+        }
+        remaining.finish(db)
     }
 }
 
@@ -124,10 +141,106 @@ impl<'db> EvidenceBuilder<'db> {
         if self.entries.is_empty() {
             PackageEvidence::default()
         } else {
+            if oracle::enabled() {
+                for reliance in &self.entries {
+                    oracle::record(db, reliance.author);
+                }
+            }
             PackageEvidence(Some(EvidenceSet::new(
                 db,
                 self.entries.clone().into_boxed_slice(),
             )))
+        }
+    }
+}
+
+/// Why the evidence of an evaluation may be given to no judgment. A closed
+/// list: a call of the evaluator that cannot hand its evidence to a result
+/// names one of these, and each has an invariant and a fixture. An escaped
+/// sink that receives evidence is watched by the oracle: the evaluator that
+/// produced the evidence reported it when it finished, so a program whose
+/// escaped evidence names a package that no check denied shows up as unjudged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Escape {
+    /// The caller is checking a key that another recorded site evaluates in
+    /// full, such as a declaration's constant or a written constant that the
+    /// declaration check judges (`declaration_judged`).
+    SameKeyRecordedElsewhere,
+    /// The value is only printed, in a diagnostic or a name.
+    PrintOnly,
+    /// Not yet carried to a result: every use is a to-do of the change in
+    /// progress, and none may remain.
+    Unthreaded,
+    /// Inside the proof search of the trait solver (and the other users of
+    /// unification) that return no result that could carry evidence.
+    InsideSolver,
+}
+
+/// Where the evidence of an evaluation is handed: a parameter that every call
+/// of the evaluator must be given, with no default. A query that evaluates
+/// makes one with `for_query`, takes its evidence into its own result and
+/// finishes it; a caller that cannot hand the evidence on names why with
+/// `escape`. Dropping a `for_query` sink that holds evidence without finishing
+/// it is reported by the oracle.
+pub struct EvidenceSink<'db> {
+    builder: EvidenceBuilder<'db>,
+    escape: Option<(Escape, &'static std::panic::Location<'static>)>,
+}
+
+impl<'db> EvidenceSink<'db> {
+    /// A sink whose evidence the creating query takes into its result.
+    pub(crate) fn for_query() -> Self {
+        Self {
+            builder: EvidenceBuilder::default(),
+            escape: None,
+        }
+    }
+
+    /// A sink whose evidence goes to no judgment, for the stated reason. The
+    /// oracle reports each place whose escaped sink receives evidence.
+    #[track_caller]
+    pub fn escape(reason: Escape) -> Self {
+        Self {
+            builder: EvidenceBuilder::default(),
+            escape: Some((reason, std::panic::Location::caller())),
+        }
+    }
+
+    pub(crate) fn union(&mut self, db: &'db dyn HirAnalysisDb, evidence: PackageEvidence<'db>) {
+        if let Some((reason, location)) = self.escape
+            && !evidence.is_empty()
+            && oracle::enabled()
+        {
+            oracle::report_escaped(
+                reason,
+                location,
+                evidence
+                    .entries(db)
+                    .iter()
+                    .map(|reliance| reliance.author.base(db).to_string())
+                    .collect(),
+            );
+        }
+        self.builder.union(db, evidence);
+    }
+
+    /// Whether this sink goes to no judgment, for a named reason.
+    pub(crate) fn is_escape(&self) -> bool {
+        self.escape.is_some()
+    }
+
+    /// The evidence gathered, which ends the sink.
+    pub(crate) fn finish(mut self, db: &'db dyn HirAnalysisDb) -> PackageEvidence<'db> {
+        let evidence = self.builder.finish(db);
+        self.builder.entries.clear();
+        evidence
+    }
+}
+
+impl Drop for EvidenceSink<'_> {
+    fn drop(&mut self) {
+        if self.escape.is_none() && !self.builder.entries.is_empty() && oracle::enabled() {
+            eprintln!("trust-oracle: a sink dropped its evidence without finishing it");
         }
     }
 }
@@ -296,6 +409,273 @@ impl<'db> Visitor<'db> for UnsafeRegionCollector<'db> {
         walk_expr(self, ctxt, expr);
         if unsafe_block {
             self.depth -= 1;
+        }
+    }
+}
+
+/// A completeness check of the walk for test builds, run by setting
+/// `FE_TRUST_ORACLE`: the packages whose unsafe code any evidence produced while
+/// a package is checked names, so that the walk can report those that are
+/// neither trusted nor denied (`UnsafeTrust::report_unjudged`). It reads
+/// nothing a verdict uses and changes no result.
+pub(crate) mod oracle {
+    use std::{cell::RefCell, sync::OnceLock};
+
+    use common::ingot::Ingot;
+    use rustc_hash::FxHashSet;
+
+    use crate::analysis::HirAnalysisDb;
+
+    thread_local! {
+        /// The escapes that received evidence, with the packages it names: printed
+        /// at the end of the root's check for the packages that the root neither
+        /// trusts nor denies (`UnsafeTrust::report_unjudged`).
+        static ESCAPES: RefCell<Vec<(String, Vec<String>)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    thread_local! {
+        static RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    }
+
+    /// Whether evidence is being recorded: on while the checked package is
+    /// checked, off while the diagnostics of its dependencies run afterwards,
+    /// so that a recorded evaluation is one the package's own check caused.
+    pub(crate) fn set_recording(on: bool) {
+        RECORDING.with(|recording| recording.set(on));
+    }
+
+    fn recording() -> bool {
+        RECORDING.with(std::cell::Cell::get)
+    }
+
+    thread_local! {
+        static PRODUCED: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
+        static DENIED: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
+    }
+
+    /// Notes that a check denied the package at `url`. The record lasts for the
+    /// thread, like `PRODUCED`, so a package denied for one checked package is
+    /// not reported as unjudged for another: the check is exact for one checked
+    /// package, and in a workspace it reports only what no member denied.
+    pub(crate) fn record_denied(url: String) {
+        DENIED.with(|denied| {
+            denied.borrow_mut().insert(url);
+        });
+    }
+
+    pub(crate) fn denied(url: &str) -> bool {
+        DENIED.with(|denied| denied.borrow().contains(url))
+    }
+
+    pub(crate) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FE_TRUST_ORACLE").is_some())
+    }
+
+    /// Whether the self-test is on (`FE_TRUST_ORACLE_SELFTEST=hide-use-denials`,
+    /// with the check enabled): the denials of a use whose declaration judged
+    /// something are left out of the record that the check compares evidence
+    /// with. No verdict changes.
+    pub(crate) fn selftest_hide_use_denials() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            enabled()
+                && std::env::var("FE_TRUST_ORACLE_SELFTEST").is_ok_and(|v| v == "hide-use-denials")
+        })
+    }
+
+    /// Reports once per place that an escaped sink received evidence: the
+    /// evaluation ran unsafe code of a package, and nothing judges it here.
+    pub(crate) fn report_escaped(
+        reason: super::Escape,
+        location: &'static std::panic::Location<'static>,
+        authors: Vec<String>,
+    ) {
+        if !recording() {
+            return;
+        }
+        thread_local! {
+            static SEEN: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
+        }
+        thread_local! {
+            static TAKEN: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
+        }
+        // A site with the same packages is looked at once: the chain above it is
+        // the point, and a different package at the same site is looked at again.
+        let mut named = authors.clone();
+        named.sort();
+        named.dedup();
+        let key = format!(
+            "{}:{} {}",
+            location.file(),
+            location.line(),
+            named.join(" ")
+        );
+        if !TAKEN.with(|taken| taken.borrow_mut().insert(key)) {
+            return;
+        }
+        // The tracked queries above the escaped sink name where its evidence
+        // would have to be carried to.
+        let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+        let mut queries: Vec<&str> = Vec::new();
+        for line in backtrace.lines() {
+            if let Some(end) = line.find("_Configuration_") {
+                let name = line[..end]
+                    .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("");
+                if !name.is_empty() && queries.last() != Some(&name) {
+                    queries.push(name);
+                }
+            }
+        }
+        let report = format!(
+            "trust-oracle: evidence escaped ({reason:?}) at {}:{} via {}",
+            location.file(),
+            location.line(),
+            queries.join(" > ")
+        );
+        if SEEN.with(|seen| seen.borrow_mut().insert(report.clone())) {
+            ESCAPES.with(|escapes| escapes.borrow_mut().push((report, authors)));
+        }
+    }
+
+    pub(crate) fn record<'db>(db: &'db dyn HirAnalysisDb, author: Ingot<'db>) {
+        if !recording() {
+            return;
+        }
+        PRODUCED.with(|produced| {
+            produced.borrow_mut().insert(author.base(db).to_string());
+        });
+    }
+
+    /// The escapes that received evidence, with the packages it names.
+    pub(crate) fn escapes() -> Vec<(String, Vec<String>)> {
+        ESCAPES.with(|escapes| escapes.borrow().clone())
+    }
+
+    /// The packages (by location) that evidence has named so far.
+    pub(crate) fn produced() -> Vec<String> {
+        PRODUCED.with(|produced| {
+            let mut found: Vec<String> = produced.borrow().iter().cloned().collect();
+            found.sort();
+            found
+        })
+    }
+}
+
+/// Whether code in `origin`, naming only what `what` holds, sees nothing but
+/// the embedded libraries: `origin` is one of them, and every type, trait and
+/// function that `what` names lies in one. Such code sees only the
+/// implementations of the embedded libraries (the implementations visible to a
+/// trait goal are those of the ingot it is solved in and of the ingots of the
+/// types it names), so no package that needs trust can be relied on by it. The
+/// answer does not read the dependency graph: a build of the embedded libraries
+/// stays valid when a user's package changes. Anything not plainly inside them
+/// (a closure, a constant not yet evaluated) makes the answer `false`.
+pub fn within_embedded_libraries<'db, T>(
+    db: &'db dyn HirAnalysisDb,
+    origin: Ingot<'db>,
+    what: &T,
+) -> bool
+where
+    T: crate::analysis::ty::visitor::TyVisitable<'db> + ?Sized,
+{
+    use crate::analysis::ty::{
+        const_ty::{ConstTyData, ConstTyId},
+        ty_def::{AssocTy, ClosureTy},
+        visitor::{TyVisitor, walk_assoc_ty, walk_const_ty},
+    };
+
+    struct Embedded<'db> {
+        db: &'db dyn HirAnalysisDb,
+        only: bool,
+    }
+    impl<'db> Embedded<'db> {
+        fn ingot(&mut self, ingot: Ingot<'db>) {
+            self.only &= common::stdlib::is_embedded_builtin(ingot.base(self.db));
+        }
+    }
+    impl<'db> TyVisitor<'db> for Embedded<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+        fn visit_adt(&mut self, adt: crate::analysis::ty::adt_def::AdtDef<'db>) {
+            self.ingot(adt.ingot(self.db));
+        }
+        fn visit_contract(&mut self, contract: crate::hir_def::Contract<'db>) {
+            self.ingot(contract.top_mod(self.db).ingot(self.db));
+        }
+        fn visit_func(&mut self, func: crate::hir_def::CallableDef<'db>) {
+            self.ingot(func.ingot(self.db));
+        }
+        fn visit_closure(&mut self, _: ClosureTy<'db>) {
+            self.only = false;
+        }
+        fn visit_assoc_ty(&mut self, assoc_ty: &AssocTy<'db>) {
+            self.ingot(assoc_ty.trait_.def(self.db).top_mod(self.db).ingot(self.db));
+            walk_assoc_ty(self, assoc_ty);
+        }
+        fn visit_const_ty(&mut self, const_ty: &ConstTyId<'db>) {
+            if matches!(const_ty.data(self.db), ConstTyData::UnEvaluated { .. }) {
+                self.only = false;
+            }
+            walk_const_ty(self, const_ty);
+        }
+    }
+
+    if !common::stdlib::is_embedded_builtin(origin.base(db)) {
+        return false;
+    }
+    let mut embedded = Embedded { db, only: true };
+    what.visit_with(&mut embedded);
+    embedded.only
+}
+
+/// Whether `instance` sees nothing but the embedded libraries
+/// (`within_embedded_libraries`): its owner, and its arguments, effect
+/// providers and impl environment, and the proofs the call supplies, which
+/// select only implementations written there.
+#[salsa::tracked(returns(copy))]
+pub fn instance_in_embedded_libraries<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> bool {
+    let key = instance.key(db);
+    key.evidence(db)
+        .entries(db)
+        .iter()
+        .flatten()
+        .all(|&evidence| evidence_in_embedded_libraries(db, evidence))
+        && within_embedded_libraries(db, key.owner(db).scope().ingot(db), &key)
+}
+
+/// Whether the proof `evidence` selects only implementations written in the
+/// embedded libraries (the types it names are visited with the instance).
+fn evidence_in_embedded_libraries<'db>(
+    db: &'db dyn HirAnalysisDb,
+    evidence: crate::analysis::ty::evidence::EvidenceId<'db>,
+) -> bool {
+    use crate::analysis::ty::{evidence::Evidence, trait_def::ImplementorOrigin};
+    match evidence.data(db) {
+        Evidence::Assumption(_) => true,
+        Evidence::Impl {
+            selected, conds, ..
+        } => {
+            (match selected.origin(db) {
+                ImplementorOrigin::Hir(implementation) => common::stdlib::is_embedded_builtin(
+                    implementation.top_mod(db).ingot(db).base(db),
+                ),
+                // A contract's own implementation is a user's.
+                ImplementorOrigin::VirtualContract(_) => false,
+                // A callable's implementation and the structural ones are the
+                // compiler's; the types they name are visited with the key.
+                ImplementorOrigin::Assumption
+                | ImplementorOrigin::Callable
+                | ImplementorOrigin::Structural => true,
+            }) && conds
+                .iter()
+                .all(|&cond| evidence_in_embedded_libraries(db, cond))
         }
     }
 }

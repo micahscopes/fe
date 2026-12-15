@@ -7,7 +7,7 @@ use cranelift_entity::EntityRef;
 use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{One, ToPrimitive, Zero};
 use ruint::aliases::U256;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use salsa::SalsaValue;
 use std::rc::Rc;
 use tiny_keccak::{Hasher, Keccak};
@@ -25,10 +25,7 @@ use crate::{
             SLocalId, SOperand, SPlace, SStmt, SStmtId, SStmtKind, STerminatorKind, SemConstId,
             SemConstScalar, SemConstValue, SemOrigin, SemanticAccessCheckResult, SemanticBody,
             SemanticConstRef, SemanticDiagnosticId, UnaryOp, VariantIndex,
-            access::{
-                TrustSite, body_check, instance_impl_reliance, instance_lowering_evidence,
-                unsafe_entry_site,
-            },
+            access::{TrustSite, body_check, entry_evidence},
             array_const, bool_const, bytes_const,
             consts::instantiate_const_template,
             enum_const, execute_scalar_cast, execute_source_int_binary, execute_source_int_unary,
@@ -422,9 +419,6 @@ struct CtfeMachine<'db, 'body> {
     opened_session: Option<usize>,
     /// The unsafe code this evaluation has used so far.
     evidence: EvidenceBuilder<'db>,
-    /// The packages whose unsafe code is recorded (`graph_unsafe_ingots`).
-    /// Empty in the common case, which skips every recording step.
-    watched: &'db FxHashSet<Ingot<'db>>,
     /// Authority scope carried by compiler-issued reflection arguments when
     /// running a derive provider. Falls back to the caller frame's scope.
     requesting_scope: Option<ScopeId<'db>>,
@@ -1056,7 +1050,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             const_results: FxHashMap::default(),
             const_stack: Vec::new(),
             evidence: EvidenceBuilder::default(),
-            watched: graph_unsafe_ingots(db, db.dependency_graph()),
         }
     }
 
@@ -1065,28 +1058,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         Evaluated::new(result.into(), self.evidence.finish(self.db))
     }
 
-    /// Records that `instance` is entered: the unsafe code its owner is, if
-    /// any, and the `unsafe impl`s its evidence relies on.
+    /// Whether the unsafe code of `author` is recorded: a package of the
+    /// dependency graph, other than the embedded libraries, that contains some
+    /// (`graph_unsafe_ingots`). The graph is not read for the embedded
+    /// libraries, so evaluating them stays valid when a user's package changes.
+    fn watches(&self, author: Ingot<'db>) -> bool {
+        !common::stdlib::is_embedded_builtin(author.base(self.db))
+            && graph_unsafe_ingots(self.db, self.db.dependency_graph()).contains(&author)
+    }
+
+    /// Records that `instance` is entered (`entry_evidence`).
     fn record_entered(&mut self, instance: SemanticInstance<'db>) {
-        if self.watched.is_empty() {
-            return;
-        }
-        let owner = instance.key(self.db).owner(self.db);
-        let author = owner.scope().ingot(self.db);
-        if self.watched.contains(&author)
-            && let Some(site) = unsafe_entry_site(self.db, owner)
-        {
-            self.evidence.push(Reliance {
-                author,
-                user: owner,
-                site,
-            });
-        }
-        let relied = instance_impl_reliance(self.db, instance);
-        self.evidence.union(self.db, relied);
-        // Its typing and its written types evaluated constants too.
-        let lowered = instance_lowering_evidence(self.db, instance);
-        self.evidence.union(self.db, lowered);
+        let entered = entry_evidence(self.db, instance);
+        self.evidence.union(self.db, entered);
     }
 
     fn instance_for_key(&mut self, key: SemanticInstanceKey<'db>) -> SemanticInstance<'db> {
@@ -1526,7 +1510,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             .key(self.db)
             .owner(self.db);
         let author = owner.scope().ingot(self.db);
-        let regions = if self.watched.contains(&author) {
+        let regions = if self.watches(author) {
             owner
                 .body(self.db)
                 .and_then(|body| unsafe_regions(self.db, body).as_ref())
@@ -1548,6 +1532,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             let term_origin = block.terminator.origin;
             self.bump(term_origin)?;
+            // A terminator inside an unsafe block (`break`, `continue`, a bare
+            // `return`) runs the block as a statement does.
+            if regions.is_some_and(|regions| regions.contains(term_origin)) {
+                self.evidence.push(Reliance {
+                    author,
+                    user: owner,
+                    site: TrustSite::Origin(term_origin),
+                });
+            }
             match block.terminator.kind {
                 STerminatorKind::Goto(bb) => self.frames[frame_idx].current = bb.index(),
                 STerminatorKind::Branch {

@@ -41,7 +41,10 @@ use crate::analysis::ty::shape::{
     names_assoc_ty, names_shape_without_mode,
 };
 use crate::analysis::ty::ty_def::{AssocTy, BorrowKind, Kind, ShapeMode};
-use crate::analysis::ty::{ty_check::written_type_bounds, ty_error::check_written_ty};
+use crate::analysis::ty::{
+    ty_check::written_type_bounds,
+    ty_error::{check_written_ty, has_non_visibility_written_ty_error},
+};
 use crate::hir_def::params::{FuncParamMode, KindBound as HirKindBound};
 use crate::hir_def::scope_graph::ScopeId;
 use crate::span::types::LazyTySpan;
@@ -87,6 +90,7 @@ use crate::hir_def::*;
 // When adding real methods, prefer calling internal lowering/normalization here
 // rather than exposing raw syntax.
 use crate::analysis::semantic::capability::array::ArrayLength;
+use crate::analysis::semantic::{EvidenceSink, PackageEvidence};
 use crate::analysis::ty::adt_def::{AdtCycleMember, AdtDef, AdtField, AdtRef};
 use crate::analysis::ty::const_ty::{ConstBodyLowering, ConstTyData, LoweringContext};
 use crate::analysis::ty::effects::{
@@ -2832,33 +2836,11 @@ pub(crate) fn get_variant_selector_info<'db>(
     use crate::analysis::semantic::{
         EvalOutcome, GenericSubst, SemConstScalar, SemConstValue, eval_body_owner_const,
     };
-    use crate::analysis::ty::{
-        canonical::Canonical,
-        corelib::resolve_core_trait,
-        trait_def::impls_for_ty,
-        ty_def::{PrimTy, TyBase, TyData},
-    };
+    use crate::analysis::ty::ty_def::{PrimTy, TyBase, TyData};
     use num_traits::ToPrimitive;
 
-    let Some(msg_variant_trait) = resolve_core_trait(db, scope, &["message", "MsgVariant"]) else {
-        return VariantSelectorInfo {
-            value: None,
-            signature: None,
-        };
-    };
-    let canonical_ty = Canonical::new(db, variant_ty);
-    let scope_ingot = scope.ingot(db);
-    let search_ingots = [
-        Some(scope_ingot),
-        variant_ty.ingot(db).filter(|&ingot| ingot != scope_ingot),
-    ];
-
-    let Some(impl_) = search_ingots.into_iter().flatten().find_map(|ingot| {
-        impls_for_ty(db, ingot, canonical_ty)
-            .iter()
-            .find(|impl_| impl_.trait_def(db).eq(&msg_variant_trait))
-            .copied()
-    }) else {
+    let Some(hir_impl) = crate::analysis::ty::ty_check::msg_variant_hir_impl(db, variant_ty, scope)
+    else {
         return VariantSelectorInfo {
             value: None,
             signature: None,
@@ -2866,7 +2848,6 @@ pub(crate) fn get_variant_selector_info<'db>(
     };
 
     let selector_name = IdentId::new(db, "SELECTOR".to_string());
-    let hir_impl = impl_.hir_impl_trait(db);
     let Some(selector_const) = hir_impl
         .hir_consts(db)
         .iter()
@@ -3943,13 +3924,6 @@ pub fn ingot_growing_cycles<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
 ) -> GrowingCycles<'db> {
-    struct Edge<'db> {
-        from: usize,
-        to: usize,
-        grows: bool,
-        member: Option<AdtCycleMember<'db>>,
-    }
-
     let adts: Vec<_> = ingot
         .all_modules(db)
         .iter()
@@ -3957,6 +3931,25 @@ pub fn ingot_growing_cycles<'db>(
         .filter_map(AdtRef::try_from_item)
         .map(|adt| lower_adt(db, adt))
         .collect();
+    growing_cycles_from(db, adts)
+}
+
+/// The growing recursive cycles among the ADTs that `roots` reach through
+/// their field types, and the ADTs among `roots` that have a parameter in one.
+/// Only the ADTs reachable from `roots` are lowered, so a root's answer reads
+/// nothing of the rest of its package.
+fn growing_cycles_from<'db>(
+    db: &'db dyn HirAnalysisDb,
+    adts: Vec<AdtDef<'db>>,
+) -> GrowingCycles<'db> {
+    let mut sink = EvidenceSink::for_query();
+    struct Edge<'db> {
+        from: usize,
+        to: usize,
+        grows: bool,
+        member: Option<AdtCycleMember<'db>>,
+    }
+
     let mut fields = IndexMap::default();
     let mut params: IndexSet<TyId<'db>> = IndexSet::default();
     // Postorder over the binary type DAG; cache the head and application
@@ -4075,7 +4068,7 @@ pub fn ingot_growing_cycles<'db>(
         let array = head.is_array(db) && arity == 2;
         if matches!(lhs.data(db), TyData::TyApp(..))
             && (!array
-                || matches!(ArrayLength::from_ty(db, *rhs), Some(ArrayLength::Known(n)) if n > 0))
+                || matches!(ArrayLength::from_ty(db, *rhs, &mut sink), Some(ArrayLength::Known(n)) if n > 0))
         {
             clause(parent, term_node(*lhs), None);
         }
@@ -4233,6 +4226,7 @@ pub fn ingot_growing_cycles<'db>(
     GrowingCycles {
         cycles,
         adts: growing_adts,
+        evidence: sink.finish(db),
     }
 }
 
@@ -4246,6 +4240,7 @@ fn ingot_growing_cycles_cycle_initial<'db>(
     GrowingCycles {
         cycles: IndexMap::default(),
         adts: IndexSet::default(),
+        evidence: PackageEvidence::default(),
     }
 }
 
@@ -4256,13 +4251,37 @@ pub struct GrowingCycles<'db> {
     pub cycles: IndexMap<AdtDef<'db>, Vec<AdtCycleMember<'db>>>,
     /// The ADTs with a parameter in a growing component.
     pub adts: IndexSet<AdtDef<'db>>,
+    /// The unsafe code that finding them evaluated (the closed parts of the
+    /// array lengths in field types).
+    pub evidence: PackageEvidence<'db>,
 }
 
 /// Whether `adt` is part of a growing recursive cycle, so its applications
 /// reach infinitely many distinct types through their fields.
 #[salsa::tracked(returns(copy))]
 pub(crate) fn adt_grows<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> bool {
-    ingot_growing_cycles(db, adt.ingot(db)).adts.contains(&adt)
+    adt_growing_cycles(db, adt).adts.contains(&adt)
+}
+
+/// The growth analysis of the ADTs that `adt` reaches through its fields. Whether
+/// `adt` grows depends on those ADTs only: a parameter lies in a component of the
+/// flow graph that its own field types, and the fields of the ADTs they name,
+/// build. The rest of the package is not lowered.
+#[salsa::tracked(cycle_initial = adt_growing_cycles_cycle_initial)]
+fn adt_growing_cycles<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> GrowingCycles<'db> {
+    growing_cycles_from(db, vec![adt])
+}
+
+fn adt_growing_cycles_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: AdtDef<'db>,
+) -> GrowingCycles<'db> {
+    GrowingCycles {
+        cycles: IndexMap::default(),
+        adts: IndexSet::default(),
+        evidence: PackageEvidence::default(),
+    }
 }
 
 /// Calls `f` on `ty` and on each type a value of `ty` holds in place: not
@@ -4404,7 +4423,10 @@ impl<'db> Impl<'db> {
         let assumptions = constraints_for(db, self.into());
         self.type_ref(db).to_opt().map_or_else(
             || TyId::invalid(db, InvalidCause::ParseError),
-            |hir_ty| lower_hir_ty(db, hir_ty, self.scope(), assumptions),
+            |hir_ty| {
+                let ty = lower_hir_ty(db, hir_ty, self.scope(), assumptions);
+                normalize_impl_self_ty(db, ty, self.scope(), assumptions)
+            },
         )
     }
 
@@ -5283,32 +5305,32 @@ impl<'db> ImplTrait<'db> {
     }
 
     /// Diagnostics for implementor lowering failures.
+    /// Returns `(Some(implementor), diags)` when the implementor lowers
+    /// (carrying any non-fatal written-type errors such as visibility errors on
+    /// an otherwise valid target), or `(None, diags)` on failure.
     pub(crate) fn implementor_with_errors(
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> (Option<ImplementorId<'db>>, Vec<TyDiagCollection<'db>>) {
         use crate::analysis::ty::diagnostics::TraitLowerDiag;
 
-        // First check implementor type
-        let errors = self.check_ty(db);
-        if !errors.is_empty() {
-            return (None, errors);
-        }
+        // First check the written implementor type. A visibility error leaves
+        // the target type usable for lowering and later impl checks; any other
+        // written-type error (or an invalid/function target) stops here.
+        let mut errors = self.check_ty(db);
         let ty = self.ty(db);
-        if ty.has_invalid(db) {
-            return (
-                None,
-                ty.emit_diag(db, self.span().ty().into())
-                    .into_iter()
-                    .collect(),
-            );
+        if has_non_visibility_written_ty_error(&errors) || ty.has_invalid(db) || ty.is_func(db) {
+            if errors.is_empty() {
+                errors.extend(ty.emit_diag(db, self.span().ty().into()));
+            }
+            return (None, errors);
         }
         // An implementor type whose bounds don't hold is reported with the
         // impl's written types, and nothing about the impl follows from it.
         if let Some(hir_ty) = self.type_ref(db).to_opt()
             && written_type_bounds(db, self.into()).is_ill_formed(hir_ty)
         {
-            return (None, Vec::new());
+            return (None, errors);
         }
         // A normalized self type can expose bounds not visible on the written
         // projection (e.g. `T::F<bool>` where `T: Family<F = Box>`).
@@ -5319,13 +5341,14 @@ impl<'db> ImplTrait<'db> {
         )
         .diag(db, self.span().ty().into(), true)
         {
-            return (None, vec![diag]);
+            errors.push(diag);
+            return (None, errors);
         }
 
         match self.lowered_implementor(db) {
-            Ok(implementor) => (Some(implementor), Vec::new()),
+            Ok(implementor) => (Some(implementor), errors),
             Err(err) => {
-                let mut diags = Vec::new();
+                let mut diags = errors;
                 match err {
                     ImplTraitLowerError::ParseError => {}
                     ImplTraitLowerError::TraitRef(error) => {

@@ -1,0 +1,34 @@
+// A visibility error in the target of an implementation leaves the target
+// usable, so the checks of the implementation go on. A computed type in the
+// header is its own error, and a visibility error in the same target does not
+// hide it, nor it the visibility error.
+struct Pair<A, B> {}
+struct Visible<T> {}
+
+mod m {
+    struct Hidden<T> {}
+}
+
+recursive type fn Tree<const N: usize>() -> (*) {
+    match N {
+        0 => bool
+        _ => Pair<bool, Tree<{N - 1}>>
+    }
+}
+
+// The target names a private type through a path: the visibility error, and
+// the checks of the implementation go on and find the repeated constant.
+impl m::Hidden<bool> {
+    const A: u256 = 1
+    const A: u256 = 2
+}
+
+// The header names a computed type, and the target is visible.
+impl<const N: usize> Visible<Tree<N>> {}
+
+// The target is private and the header names a computed type: both errors,
+// and the body, which repeats no name, adds nothing of its own.
+impl<const N: usize> m::Hidden<Tree<N>> {
+    const B: u256 = 1
+    fn f() -> u256 { 2 }
+}

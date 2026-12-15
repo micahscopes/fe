@@ -1,0 +1,2 @@
+pub struct Subject<const N: usize> {}
+impl fm::Make for Subject<{ u::peek() }> with (fm::Prov)

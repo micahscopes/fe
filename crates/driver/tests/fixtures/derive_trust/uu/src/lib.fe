@@ -1,0 +1,2 @@
+pub struct P {}
+unsafe impl tt::Pod for P {}

@@ -1,0 +1,10 @@
+use core::derive::Derive
+use core::meta::{Code, Init, Item, Type, construct, empty}
+pub trait Make { const fn make() -> Self }
+pub struct Prov {}
+impl Derive<trait Make> for Prov {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let body = construct(ty, empty<Init>())
+        quote { const fn make() -> Self { ${body} } }
+    }
+}

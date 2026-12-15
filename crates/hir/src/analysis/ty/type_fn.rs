@@ -44,7 +44,7 @@ use super::{
     binder::Binder,
     const_ty::{
         ConstBodyLowering, ConstTyData, ConstTyId, evaluate_type_level_const_ty,
-        evaluate_type_level_const_ty_into, validate_unevaluated_const_arg,
+        validate_unevaluated_const_arg,
     },
     diagnostics::{ComputedTypeError, RevealedBy, TyDiagCollection, TyLowerDiag},
     fold::{TyFoldable, TyFolder},
@@ -66,7 +66,7 @@ use crate::{
         analysis_pass::ModuleAnalysisPass,
         diagnostics::DiagnosticVoucher,
         name_resolution::{NameDomain, resolve_ident_to_bucket},
-        semantic::EvidenceBuilder,
+        semantic::{Escape, EvidenceSink},
     },
     core::{
         semantic::constraints_for,
@@ -1103,7 +1103,14 @@ pub(crate) fn unfold_application<'db>(
         return None;
     };
     let usize_ty = TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
-    let subject = evaluate_type_level_const_ty(db, *subject, Some(usize_ty));
+    // The subject is an argument that the using package writes, so the
+    // written-site judgment of the type that writes this application owns the
+    // evidence of evaluating it: a closed subject where it is written, a
+    // subject that instantiating an alias or a signature produces at the use
+    // that supplies its arguments. The escape names that owner, and the
+    // oracle reports this call if the claim is ever false.
+    let mut subject_evidence = EvidenceSink::escape(Escape::SameKeyRecordedElsewhere);
+    let subject = evaluate_type_level_const_ty(db, *subject, Some(usize_ty), &mut subject_evidence);
     if let ConstTyData::Invalid(fault) = subject.data(db) {
         return Some(TyId::invalid(
             db,
@@ -1170,13 +1177,18 @@ pub(crate) fn unfold_application<'db>(
     let result = Binder::bind(def.into(), arms[selected]).instantiate(db, &args);
     let mut payloads = PayloadEvaluator {
         fault: None,
-        evidence: EvidenceBuilder::default(),
+        evidence: EvidenceSink::for_query(),
     };
     let result = result.fold_with(db, &mut payloads);
+    let PayloadEvaluator { fault, evidence } = payloads;
+    // The refusal below takes the evidence of the evaluations into its result,
+    // so none escapes.
+    let evidence = evidence.finish(db);
     // OWED D3: a payload that used unsafe code is refused until the evidence of
-    // an unfolding is carried to the uses of the application.
-    if payloads.fault.is_none()
-        && let Some(reliance) = payloads.evidence.finish(db).entries(db).first()
+    // an unfolding is carried to the uses of the application. A payload that
+    // failed reports its failure instead.
+    if fault.is_none()
+        && let Some(reliance) = evidence.entries(db).first()
     {
         return Some(TyId::invalid(
             db,
@@ -1185,7 +1197,7 @@ pub(crate) fn unfold_application<'db>(
             },
         ));
     }
-    Some(match payloads.fault {
+    Some(match fault {
         // A payload that needed its own value, directly or through another
         // computed type, is the same cycle as reaching this application again.
         // A typing cycle that a payload meets is read as this application's
@@ -1212,7 +1224,7 @@ fn unfold_application_cycle_initial<'db>(
 /// first that faults.
 struct PayloadEvaluator<'db> {
     fault: Option<InvalidCause<'db>>,
-    evidence: EvidenceBuilder<'db>,
+    evidence: EvidenceSink<'db>,
 }
 
 impl<'db> TyFolder<'db> for PayloadEvaluator<'db> {
@@ -1230,7 +1242,7 @@ impl<'db> TyFolder<'db> for PayloadEvaluator<'db> {
                     | ConstTyData::Computation { .. }
             )
         {
-            let evaluated = evaluate_type_level_const_ty_into(db, *value, None, &mut self.evidence);
+            let evaluated = evaluate_type_level_const_ty(db, *value, None, &mut self.evidence);
             if let ConstTyData::Invalid(fault) = evaluated.data(db) {
                 self.fault = Some(fault.invalid_cause(db).unwrap_or(InvalidCause::Other));
                 return ty;

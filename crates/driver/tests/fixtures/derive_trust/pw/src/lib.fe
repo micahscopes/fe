@@ -1,0 +1,10 @@
+use core::derive::Derive
+use core::meta::{Code, Item, Type}
+pub trait Tag { fn tag(self) -> u256 }
+pub struct Prov<T> { pub t: T }
+impl<T: ab::Tr> Derive<trait Tag> for Prov<T> {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let n: usize = T::V
+        if n == 7 { quote { fn tag(self) -> u256 { 7 } } } else { quote { fn tag(self) -> u256 { 0 } } }
+    }
+}

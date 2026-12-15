@@ -1,0 +1,7 @@
+[ingot]
+name = "e4_provider_bound_const_yes"
+version = "0.1.0"
+[dependencies]
+pw = { path = "../pw", allow_unsafe = true }
+ab = { path = "../ab", allow_unsafe = true }
+u = { path = "../u", allow_unsafe = true }

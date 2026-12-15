@@ -1,0 +1,6 @@
+[ingot]
+name = "pv"
+version = "0.1.0"
+[dependencies]
+tt = { path = "../tt" }
+uu = { path = "../uu" }

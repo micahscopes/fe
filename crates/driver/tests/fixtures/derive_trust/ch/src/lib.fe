@@ -1,0 +1,10 @@
+use core::derive::Derive
+use core::meta::{Code, Item, Type}
+pub trait Tag { fn tag(self) -> u256 }
+pub trait Chain { type Next: Chain }
+pub struct Wrapper<T> { pub t: T }
+impl<T> Chain for Wrapper<T> { type Next = Wrapper<Wrapper<T>> }
+pub struct Prov<T> { pub t: T }
+impl<T: Chain> Derive<trait Tag> for Prov<T> {
+    const fn derive(_ ty: Type) -> Code<Item> { quote { fn tag(self) -> u256 { 4 } } }
+}

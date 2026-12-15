@@ -1,0 +1,5 @@
+pub struct W<T> { pub t: T }
+impl<T: tt::Pod> tt::Get for W<T> { const V: usize = 4 }
+pub struct Subject {}
+impl pv::Tag for Subject with (pv::Prov<W<uu::P>>)
+pub fn run(x: Subject) -> u256 { x.tag() }

@@ -1,0 +1,6 @@
+[ingot]
+name = "e5_target_const_yes"
+version = "0.1.0"
+[dependencies]
+fm = { path = "../fm", allow_unsafe = true }
+u = { path = "../u", allow_unsafe = true }

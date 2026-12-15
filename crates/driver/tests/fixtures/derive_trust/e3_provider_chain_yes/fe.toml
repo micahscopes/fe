@@ -1,0 +1,6 @@
+[ingot]
+name = "e3_provider_chain_yes"
+version = "0.1.0"
+[dependencies]
+ch = { path = "../ch" }
+uu = { path = "../uu", allow_unsafe = true }

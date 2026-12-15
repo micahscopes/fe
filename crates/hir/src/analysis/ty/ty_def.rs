@@ -1,5 +1,6 @@
 //! This module contains the type definitions for the Fe type system.
 
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use crate::{
     hir_def::{
         Body, Enum, ExprId, GenericParamOwner, IdentId, ItemKind, ModeMarker, PathId, Struct,
@@ -1350,8 +1351,11 @@ impl<'db> TyId<'db> {
                 if expected_const_ty.has_invalid(db) {
                     Err(ArgumentFailure::Unavailable(InvalidCause::Other))
                 } else {
+                    // TODO(S7): thread to the result of this query
+                    let mut sink = EvidenceSink::escape(Escape::Unthreaded);
                     let evaluated =
                         super::const_ty::evaluate_const_ty(db, *const_ty, Some(expected_const_ty));
+                    sink.union(db, evaluated.evidence);
                     let evaluated_const_ty = evaluated.value;
                     let evaluated_const_ty_ty = evaluated_const_ty.ty(db);
                     if let Some(cause) = evaluated_const_ty_ty.invalid_cause(db) {

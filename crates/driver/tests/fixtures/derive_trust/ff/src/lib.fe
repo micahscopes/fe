@@ -1,0 +1,10 @@
+use core::derive::Derive
+use core::meta::{Code, Item, Type, field}
+pub trait Read { fn read(self) -> u256 }
+pub struct Prov {}
+impl Derive<trait Read> for Prov {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let f = field(ty, 0)
+        quote { fn read(self) -> u256 { self.${f} } }
+    }
+}

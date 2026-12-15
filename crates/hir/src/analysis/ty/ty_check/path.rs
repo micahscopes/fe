@@ -12,6 +12,7 @@ use super::{TyChecker, env::LocalBinding, expr::MemberSite, reflected_field::Fie
 use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{PathRes, ResolvedVariant, diagnostics::PathResDiag},
+    semantic::SemOrigin,
     ty::{
         adt_def::{AdtDef, AdtRef, instantiate_adt_field_shape},
         diagnostics::{BodyDiag, FuncBodyDiag},
@@ -80,9 +81,14 @@ impl<'tc, 'db, 'a> RecordInitChecker<'tc, 'db, 'a> {
         label: Option<IdentId<'db>>,
     ) -> bool {
         let index = label.and_then(|name| self.data.record_field_idx(self.tc.db, name));
+        let origin = match self.site {
+            MemberSite::Expr(expr) => SemOrigin::Expr(expr),
+            MemberSite::Pat(pat) => SemOrigin::Pat(pat),
+            MemberSite::Current => SemOrigin::Body(self.tc.env.owner()),
+        };
         let valid = self
             .tc
-            .check_field_splice(splice, self.data.field_owner(), index);
+            .check_field_splice(splice, self.data.field_owner(), index, origin);
         self.invalid_splice_given |= !valid;
         self.invalid_field_given |= !valid;
         valid

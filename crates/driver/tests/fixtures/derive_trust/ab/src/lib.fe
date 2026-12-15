@@ -1,0 +1,9 @@
+pub trait Bound<const N: usize> {}
+pub trait Tr { type A: Bound<{ u::peek() }>
+ const V: usize }
+pub struct S {}
+pub struct T {}
+impl Bound<4> for T {}
+impl Tr for S { type A = T
+ const V: usize = 7 }
+pub const fn g() -> usize { <S as Tr>::V }

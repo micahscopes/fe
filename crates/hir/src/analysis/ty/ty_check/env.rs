@@ -262,12 +262,12 @@ pub(crate) struct TyCheckEnv<'db> {
     /// Alias bounds and written associated-type projections recorded while
     /// resolving the body's paths, retained on `TypedBody` for unsafe-impl
     /// reliance checking.
-    path_trust_goals: Vec<TraitInstId<'db>>,
+    path_trust_goals: Vec<crate::analysis::ty::const_ty::ProjectionGoal<'db>>,
 
     /// The constants written in types in the body's paths (array lengths and
     /// constant arguments, as constant types), whose evaluation runs the code
     /// they name.
-    path_consts: Vec<TyId<'db>>,
+    path_consts: Vec<super::const_requirements::WrittenConst<'db>>,
 
     /// The unsafe code that compile-time evaluations made while typing the
     /// body used, each with the place that asked for the value, retained on
@@ -313,12 +313,25 @@ pub(super) struct ClosureExpectation<'db> {
 }
 
 impl<'db> TyCheckEnv<'db> {
+    /// Records a trait goal that reliance proves, from a type the body writes
+    /// or a default it applies.
+    pub(super) fn record_path_goal(&mut self, goal: TraitInstId<'db>, name: Option<IdentId<'db>>) {
+        self.path_trust_goals.push((goal, name));
+    }
+
     /// Records a constant written in a type in the body, unevaluated.
     pub(super) fn record_path_const(
         &mut self,
         const_ty: crate::analysis::ty::const_ty::ConstTyId<'db>,
+        expected: Option<TyId<'db>>,
+        source: Option<super::const_requirements::WrittenSource<'db>>,
     ) {
-        self.path_consts.push(TyId::const_ty(self.db, const_ty));
+        self.path_consts
+            .push(super::const_requirements::WrittenConst {
+                const_ty: TyId::const_ty(self.db, const_ty),
+                expected,
+                source,
+            });
     }
 
     /// Records that evaluating a constant for the code at `origin` used the
@@ -801,13 +814,17 @@ impl<'db> TyCheckEnv<'db> {
                 .into_iter()
                 .map(|application| (site.clone(), application)),
         );
-        self.path_trust_goals.extend(bounds.iter().copied());
+        self.path_trust_goals
+            .extend(bounds.iter().map(|&bound| (bound, None)));
         self.path_trust_goals.extend(projections);
-        self.path_consts.extend(
-            consts
-                .into_iter()
-                .map(|const_ty| TyId::const_ty(self.db, const_ty)),
-        );
+        self.path_consts
+            .extend(consts.into_iter().map(|(const_ty, expected, source)| {
+                super::const_requirements::WrittenConst {
+                    const_ty: TyId::const_ty(self.db, const_ty),
+                    expected,
+                    source,
+                }
+            }));
         for (alias, args) in alias_uses {
             self.path_consts
                 .extend(super::const_requirements::alias_consts(
@@ -1760,6 +1777,10 @@ impl<'db> TyCheckEnv<'db> {
     /// the unification table.
     ///
     pub(super) fn finish(mut self, table: &mut UnificationTable<'db>) -> TypedBody<'db> {
+        // What unification evaluated while the body was checked: a closed part
+        // of a constant that the types hold, folded where two types are compared.
+        let unified = table.take_evidence();
+        self.record_ctfe_evidence(SemOrigin::Body(self.owner()), unified);
         let mut prober = Prober {
             table,
             scope: self.scope(),
@@ -1845,10 +1866,13 @@ impl<'db> TyCheckEnv<'db> {
             .for_each(|(_, ty)| *ty = ty.fold_with(self.db, &mut prober));
         self.path_trust_goals
             .iter_mut()
-            .for_each(|goal| *goal = goal.fold_with(self.db, &mut prober));
-        self.path_consts
-            .iter_mut()
-            .for_each(|written| *written = written.fold_with(self.db, &mut prober));
+            .for_each(|goal| goal.0 = goal.0.fold_with(self.db, &mut prober));
+        self.path_consts.iter_mut().for_each(|written| {
+            written.const_ty = written.const_ty.fold_with(self.db, &mut prober);
+            written.expected = written
+                .expected
+                .map(|expected| expected.fold_with(self.db, &mut prober));
+        });
         let mut expr_place = SecondaryMap::new();
         let mut expr_places: PrimaryMap<super::ExprPlaceId, Place<'db>> = PrimaryMap::new();
         for expr in self.body.exprs(self.db).keys() {
