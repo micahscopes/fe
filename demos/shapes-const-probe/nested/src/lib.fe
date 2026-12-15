@@ -1,0 +1,337 @@
+use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
+use structure::{CircuitFft, Schedule, fft_schedule}
+use structure::{Container, Index, Fft, Field, NttField, Pair, LPow, RPow, from_array, to_array, inverse, same}
+use structure::{BabyBear31, Bush, LimbMul32, MulWide32, check_shape_expected}
+// Both schedules denote addition modulo 2^64 in the same low/high layout.
+struct Word { lo: u32, hi: u32 }
+
+const fn add(_ a: Word, _ b: Word, _ variant: usize) -> Word {
+    let lo = a.lo.wrapping_add(b.lo)
+    let hi = a.hi.wrapping_add(b.hi)
+    if variant == 0 {
+        let carry: u32 = if lo < a.lo { 1 } else { 0 }
+        Word { lo, hi: hi.wrapping_add(carry) }
+    } else {
+        let next = hi.wrapping_add(1)
+        Word { lo, hi: if lo < a.lo { next } else { hi } }
+    }
+}
+
+// Synthetic costs test the decision law, not device performance.
+struct Offer { words: usize, cost: usize }
+trait Options {
+    const fn count(ref self) -> usize
+    const fn offer(ref self, _ i: usize) -> Offer
+}
+struct Add64 {}
+impl Options for Add64 {
+    const fn count(ref self) -> usize { 2 }
+    const fn offer(ref self, _ i: usize) -> Offer {
+        if i == 0 { Offer { words: 3, cost: 3 } }
+        else { Offer { words: 4, cost: 2 } }
+    }
+}
+
+struct Plan { variant: usize, depth: usize, cost: usize }
+
+// The inner planner sees only a per-value allowance. A zero word
+// count signals no fit. Ties retain the first candidate.
+struct Choice { variant: usize, words: usize, cost: usize }
+const fn inner(_ allowance: usize) -> Choice uses (ops: Options) {
+    var best = Choice { variant: 0, words: 0, cost: 0 }
+    var i: usize = 0
+    while i < ops.count() {
+        let op = ops.offer(i)
+        if op.words <= allowance && (best.words == 0 || op.cost < best.cost) {
+            best = Choice { variant: i, words: op.words, cost: op.cost }
+        }
+        i = i + 1
+    }
+    best
+}
+
+// Uniform cuts for four binary layers. Depth zero means infeasible.
+// This factorization requires additive cost and no cross-cut conversions.
+const fn plan(_ budget: usize) -> Plan uses (ops: Options) {
+    var best = Plan { variant: 0, depth: 0, cost: 0 }
+    var depth: usize = 1
+    while depth <= 4 {
+        let choice = inner(budget / (1 << depth))
+        let cost = 4 * choice.cost + (4 / depth) * 8
+        if choice.words != 0 && (best.depth == 0 || cost < best.cost) {
+            best = Plan { variant: choice.variant, depth, cost }
+        }
+        depth = depth * 2
+    }
+    best
+}
+
+const fn choose(_ budget: usize) -> Plan {
+    with (Options = Add64 {}) { plan(budget) }
+}
+
+const TIGHT: Plan = choose(48)
+const ROOMY: Plan = choose(64)
+static_assert(TIGHT.variant == 0 && TIGHT.depth == 4 && TIGHT.cost == 20)
+static_assert(ROOMY.variant == 1 && ROOMY.depth == 4 && ROOMY.cost == 16)
+static_assert(choose(16).depth == 2 && choose(5).depth == 0)
+
+const fn carries(_ variant: usize) -> bool {
+    let a = Word { lo: 0xffffffff, hi: 0xffffffff }
+    let b = Word { lo: 1, hi: 0 }
+    let c = add(a, b, variant)
+    c.lo == 0 && c.hi == 0
+}
+static_assert(carries(TIGHT.variant) && carries(ROOMY.variant))
+
+const fn agrees(_ x: u64, _ y: u64, _ variant: usize) -> bool {
+    let a = Word { lo: (x & 0xffffffff).downcast_truncate(), hi: (x >> 32).downcast_truncate() }
+    let b = Word { lo: (y & 0xffffffff).downcast_truncate(), hi: (y >> 32).downcast_truncate() }
+    let c = add(a, b, variant)
+    let actual = ((c.hi as u64) << 32) | (c.lo as u64)
+    actual == x.wrapping_add(y)
+}
+
+const fn boundaries(_ variant: usize) -> bool {
+    let xs: [u64; 7] = [0, 1, 0xffffffff, 0x100000000, 0x8000000000000000, 0xabcdef0112345678, 0xffffffffffffffff]
+    var i: usize = 0
+    while i < 7 {
+        var j: usize = 0
+        while j < 7 {
+            if !agrees(xs[i], xs[j], variant) { return false }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    true
+}
+static_assert(boundaries(TIGHT.variant) && boundaries(ROOMY.variant))
+
+// Independent enumeration of all six joint choices. The minimum feasible
+// costs by increasing budget are 44, 40, 28, 24, 20, 16.
+const fn optimal() -> bool {
+    var b: usize = 0
+    while b <= 65 {
+        let p = choose(b)
+        let expected: usize = if b < 6 { 0 }
+            else if b < 8 { 44 }
+            else if b < 12 { 40 }
+            else if b < 16 { 28 }
+            else if b < 48 { 24 }
+            else if b < 64 { 20 }
+            else { 16 }
+        if p.cost != expected { return false }
+        if b >= 6 {
+            if p.depth != 1 && p.depth != 2 && p.depth != 4 { return false }
+            if p.variant > 1 || (3 + p.variant) * (1 << p.depth) > b { return false }
+            if p.cost != 4 * (3 - p.variant) + 32 / p.depth { return false }
+        } else if p.depth != 0 { return false }
+        b = b + 1
+    }
+    true
+}
+static_assert(optimal())
+
+// Two legal 32-bit implementations of the same widening product.
+// Accumulate the two cross terms sequentially, carrying after each one.
+struct Serial {}
+impl MulWide32 for Serial {
+    fn mul_wide(_ a: u32, _ b: u32) -> (u32, u32) {
+        let al = a & 0xffff
+        let bl = b & 0xffff
+        let ah = a >> 16
+        let bh = b >> 16
+        let low = al * bl
+        let left = ah * bl + (low >> 16)
+        let right = al * bh + (left & 0xffff)
+        let high = ah * bh + (left >> 16) + (right >> 16)
+        (high, (right << 16) | (low & 0xffff))
+    }
+}
+
+struct Products {}
+impl Options for Products {
+    const fn count(ref self) -> usize { 2 }
+    const fn offer(ref self, _ i: usize) -> Offer {
+        if i == 0 { Offer { words: 5, cost: 4 } }
+        else { Offer { words: 6, cost: 3 } }
+    }
+}
+
+const fn product_plan(_ budget: usize) -> Plan {
+    with (Options = Products {}) { plan(budget) }
+}
+
+struct Product<const I: usize> {}
+trait Select { type Provider: MulWide32 }
+impl Select for Product<0> { type Provider = Serial }
+impl Select for Product<1> { type Provider = LimbMul32 }
+const SMALL: Plan = product_plan(80)
+const LARGE: Plan = product_plan(96)
+static_assert(SMALL.depth == 4 && SMALL.variant == 0)
+static_assert(LARGE.depth == 4 && LARGE.variant == 1)
+
+type SmallField = BabyBear31<<Product<{SMALL.variant}> as Select>::Provider>
+type LargeField = BabyBear31<<Product<{LARGE.variant}> as Select>::Provider>
+// Direct integer reference, sum (j+1) * 31^((p-1)/16 * j*k) modulo p.
+const WANT: [u32; 16] = [136, 1124803747, 1939037439, 700342088, 265625335, 1911300408, 1407786753, 1273260695, 2013265913, 740005210, 605479152, 101965497, 1747640570, 1312923817, 74228466, 888462158]
+
+#[test]
+fn scheduled_field() {
+    assert(check_shape_expected<Bush<2>, SmallField, 16>(WANT))
+    assert(check_shape_expected<Bush<2>, LargeField, 16>(WANT))
+}
+
+// One pass interprets consecutive layers. Only the pass result crosses
+// the cut. This checks partition semantics on CPU, not GPU placement.
+fn pass<K: Field>(_ graph: Schedule<K, 16, 4, 32>, _ start: usize, _ depth: usize, _ input: [K; 16]) -> [K; 16] {
+    var src = input
+    for layer in start..start + depth {
+        var dst = [K::zero(); 16]
+        for i in 0..8 {
+            let pair = graph.pair(layer, i)
+            let a = src[pair.lhs] * pair.lhs_factor
+            let b = src[pair.rhs] * pair.rhs_factor
+            dst[pair.sum] = a + b
+            dst[pair.difference] = a - b
+        }
+        src = dst
+    }
+    src
+}
+
+fn replay<K: Field>(_ graph: Schedule<K, 16, 4, 32>, _ depth: usize, _ input: [K; 16]) -> [K; 16] {
+    assert(depth > 0 && 4 % depth == 0)
+    var state = input
+    var start: usize = 0
+    while start < 4 {
+        state = pass(graph, start, depth, state)
+        start = start + depth
+    }
+    state
+}
+
+// The transform of an impulse at j has ratio root^j in native integer residues.
+fn basis<S: * -> * + Container + CircuitFft, M: MulWide32>(_ cuts: [usize; 3])
+    where S::Out: Fft + Container, <S::Out as Fft>::Out: Container + Index
+{
+    let w = BabyBear31<M>::primitive_root(16)
+    let graph = fft_schedule<S, BabyBear31<M>, 16, 4, 64, 32>(w).unwrap()
+    let modulus: u64 = 2013265921
+    var root: u64 = 31
+    var exponent: usize = 125829120
+    var omega: u64 = 1
+    while exponent > 0 {
+        if exponent % 2 == 1 { omega = (omega * root) % modulus }
+        root = (root * root) % modulus
+        exponent = exponent / 2
+    }
+    assert((w.to_rep() as u64) == omega)
+    var ratio: u64 = 1
+    for j in 0..16 {
+        var xs = [BabyBear31<M>::zero(); 16]
+        xs[j] = BabyBear31<M>::one()
+        let ys = S::fft<BabyBear31<M>>(from_array<S, BabyBear31<M>, 16>(xs), w)
+        let flat = to_array<S::Out, BabyBear31<M>, 16>(ys)
+        assert(same(flat, replay(graph, cuts[0], xs)))
+        assert(same(flat, replay(graph, cuts[1], xs)))
+        assert(same(flat, replay(graph, cuts[2], xs)))
+        var expected: u64 = 1
+        for k in 0..16 {
+            assert((flat[k].to_rep() as u64) == expected)
+            expected = expected * ratio % modulus
+        }
+        let back = inverse<S, BabyBear31<M>>(from_array<S::Out, BabyBear31<M>, 16>(flat), w)
+        assert(same(xs, to_array<<S::Out as Fft>::Out, BabyBear31<M>, 16>(back)))
+        ratio = ratio * omega % modulus
+    }
+}
+
+// Keep the arithmetic choice fixed while varying the resource allowance.
+// The selected depths, like the provider types, come from CTFE.
+const fn cuts(_ words: usize, _ variant: usize) -> [usize; 3] {
+    var depths: [usize; 3] = [0; 3]
+    var i: usize = 0
+    while i < 3 {
+        let width: usize = if i == 0 { 2 } else if i == 1 { 4 } else { 16 }
+        let p = product_plan(words * width)
+        if p.variant != variant { return [0; 3] }
+        depths[i] = p.depth
+        i = i + 1
+    }
+    depths
+}
+const SMALL_CUTS: [usize; 3] = cuts(5, SMALL.variant)
+const LARGE_CUTS: [usize; 3] = cuts(6, LARGE.variant)
+static_assert(SMALL_CUTS[0] == 1 && SMALL_CUTS[1] == 2 && SMALL_CUTS[2] == 4)
+static_assert(LARGE_CUTS[0] == 1 && LARGE_CUTS[1] == 2 && LARGE_CUTS[2] == 4)
+
+fn associations<M: MulWide32>(_ cuts: [usize; 3]) {
+    basis<RPow<Pair, 4>, M>(cuts)
+    basis<LPow<Pair, 4>, M>(cuts)
+    basis<Bush<2>, M>(cuts)
+}
+
+#[test]
+fn tight_basis() {
+    associations<<Product<{SMALL.variant}> as Select>::Provider>(SMALL_CUTS)
+}
+
+#[test]
+fn roomy_basis() {
+    associations<<Product<{LARGE.variant}> as Select>::Provider>(LARGE_CUTS)
+}
+
+#[cfg(target = "gpu")]
+fn batch<S: * -> * + Fft + Container, K: NttField + Field<Rep = u32>>() uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>,
+) {
+    let row = at.global_x() as usize
+    if row < src.len() / 16 {
+        var xs = [K::zero(); 16]
+        for i in 0..16 { xs[i] = K::from_rep(src.load(16 * row + i)) }
+        let ys = S::fft<K>(from_array<S, K, 16>(xs), K::primitive_root(16))
+        let flat = to_array<S::Out, K, 16>(ys)
+        for i in 0..16 { dst.store(16 * row + i, flat[i].to_rep()) }
+    }
+}
+
+#[cfg(target = "gpu")]
+pub fn tight() uses (at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>) {
+    batch<Bush<2>, SmallField>()
+}
+
+#[cfg(target = "gpu")]
+pub fn roomy() uses (at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>) {
+    batch<Bush<2>, LargeField>()
+}
+
+// Handwritten Fe timing control only. Same layout, field, batch and root.
+// Reverse four bits on load, then do in-place radix-two stages.
+#[cfg(target = "gpu")]
+pub fn iterative() uses (at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>) {
+    let row = at.global_x() as usize
+    if row < src.len() / 16 {
+        var xs = [LargeField::zero(); 16]
+        for i in 0..16 {
+            let j = ((i & 1) << 3) | ((i & 2) << 1) | ((i & 4) >> 1) | ((i & 8) >> 3)
+            xs[j] = LargeField::from_rep(src.load(16 * row + i))
+        }
+        let root = LargeField::primitive_root(16)
+        var powers = [LargeField::one(); 8]
+        for i in 1..8 { powers[i] = powers[i - 1] * root }
+        var half: usize = 1
+        while half < 16 {
+            for i in 0..8 {
+                let k = i % half
+                let lo = (i / half) * 2 * half + k
+                let a = xs[lo]
+                let b = xs[lo + half] * powers[k * (8 / half)]
+                xs[lo] = a + b
+                xs[lo + half] = a - b
+            }
+            half = half * 2
+        }
+        for i in 0..16 { dst.store(16 * row + i, xs[i].to_rep()) }
+    }
+}

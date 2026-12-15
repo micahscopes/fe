@@ -203,3 +203,48 @@ fn run(
     );
     (state, dispatch, gpu)
 }
+
+#[test]
+fn nested_products() {
+    let dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demos/shapes-const-probe/nested");
+    let url = Url::from_directory_path(dir.canonicalize().unwrap()).unwrap();
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Gpu);
+    assert!(!init_ingot(&mut db, &url));
+    let ingot = db.workspace().containing_ingot(&db, url).unwrap();
+    let diags = db.run_on_ingot(ingot);
+    assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
+    let mut rows = inputs().to_vec();
+    for j in 0..16 {
+        let mut basis = [0; 16];
+        basis[j] = 1;
+        rows.push(basis);
+    }
+    let mut expected: Vec<_> = rows
+        .iter()
+        .flat_map(|row| direct_sum(row, 2_013_265_921, 31))
+        .collect();
+    expected.push(POISON);
+    let mut shaders = Vec::new();
+    for name in ["tight", "roomy", "iterative"] {
+        let entry = find_func(&db, ingot.root_mod(&db), name).unwrap();
+        let stage = lower_function(&db, entry).unwrap_or_else(|d| panic!("{name}: {d}"));
+        let (wgsl, _) = wgsl_roundtrip(&stage.module);
+        let buffers = BTreeMap::from([(0, rows.concat()), (1, vec![POISON; expected.len()])]);
+        let (state, dispatch, gpu) = run(&stage, &wgsl, buffers);
+        assert_eq!(dispatch, Dispatch::Completed);
+        assert_eq!(gpu.status, Some(0));
+        assert_eq!(state.buffers[&1], expected);
+        assert_eq!(gpu.output, expected);
+        if let Some(dir) = common::out_dir() {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.wgsl")), &wgsl).unwrap();
+        }
+        println!("{name} {} bytes on {}", wgsl.len(), gpu.adapter);
+        shaders.push(wgsl);
+    }
+    assert_ne!(shaders[0], shaders[1]);
+}

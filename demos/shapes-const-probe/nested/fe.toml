@@ -1,0 +1,6 @@
+[ingot]
+name = "shapes_const_nested"
+version = "0.1.0"
+
+[dependencies]
+structure = { path = "../../../ingots/structure" }
