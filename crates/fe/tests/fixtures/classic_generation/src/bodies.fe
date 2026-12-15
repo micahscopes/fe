@@ -582,7 +582,8 @@ const fn emit_expr<const N: usize, const P: usize, const V: usize, const E: usiz
                 {
                     let index = ${subscript} as u256
                     if index >= ${length} { core::panic_code(0x32) }
-                    ${array}[index as usize]
+                    let position: usize = index.downcast_truncate()
+                    ${array}[position]
                 }
             })
         }
@@ -828,6 +829,13 @@ const fn emit_statement<const N: usize, const P: usize, const V: usize, const E:
                 }
                 cx.ast.stmts[node.body as usize].body
             } else { node.body }
+            // A sole return needs no extra block or trailing unit expression.
+            if first != 0 && (first as usize) < S && (first as usize) < cx.ast.stmt_count {
+                let child = cx.ast.stmts[first as usize]
+                if child.kind == StmtKind::Return && child.next == 0 {
+                    return emit_statement(nested, first, mut effects)
+                }
+            }
             let inner = match emit_list(nested, first, mut effects) {
                 Result::Ok(code) => code,
                 Result::Err(error) => return Result::Err(error),
