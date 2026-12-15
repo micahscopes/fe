@@ -1683,3 +1683,52 @@ fn tree_sitter_and_the_parser_refuse_a_quotation_of_only_marked_splices() {
         "tree-sitter accepted {marked}"
     );
 }
+
+#[test]
+fn tree_sitter_distinguishes_quoted_aliases_from_associated_types() {
+    use fe_parser::{SyntaxKind, SyntaxNode};
+
+    let mut parser = new_parser();
+    for (source, native_kind, tree_sitter_kind) in [
+        (
+            "const fn make() { quote { type S = u8 } }",
+            SyntaxKind::TypeAlias,
+            "type_alias",
+        ),
+        (
+            "const fn make() { quote { type A\n fn member(self) } }",
+            SyntaxKind::TraitTypeItem,
+            "trait_type_item",
+        ),
+        (
+            "impl T for Receiver { type A = u8 }",
+            SyntaxKind::TraitTypeItem,
+            "trait_type_item",
+        ),
+        ("pub type S = u8", SyntaxKind::TypeAlias, "type_alias"),
+    ] {
+        let (green, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let native_types: Vec<_> = SyntaxNode::new_root(green)
+            .descendants()
+            .map(|node| node.kind())
+            .filter(|kind| matches!(kind, SyntaxKind::TypeAlias | SyntaxKind::TraitTypeItem))
+            .collect();
+        assert_eq!(native_types, [native_kind], "{source}");
+
+        let tree = parser.parse(source, None).unwrap();
+        let mut errors = Vec::new();
+        collect_errors(tree.root_node(), source, &mut errors);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let mut types = Vec::new();
+        let mut pending = vec![tree.root_node()];
+        while let Some(node) = pending.pop() {
+            if matches!(node.kind(), "type_alias" | "trait_type_item") {
+                types.push(node.kind());
+            }
+            let mut cursor = node.walk();
+            pending.extend(node.children(&mut cursor));
+        }
+        assert_eq!(types, [tree_sitter_kind], "{source}");
+    }
+}
