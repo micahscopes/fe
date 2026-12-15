@@ -441,6 +441,10 @@ fn witnessed_cuts() {
             assert_eq!(trace, [0, 2, 4]);
         }
         assert_eq!(values, expected);
+        if let Some(dir) = common::out_dir() {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.wgsl")), &wgsl).unwrap();
+        }
         println!("{name} completed layers {trace:?}");
     }
 }
