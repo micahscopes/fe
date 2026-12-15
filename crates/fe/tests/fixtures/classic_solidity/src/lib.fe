@@ -62,13 +62,3 @@ pub use layout::{
     compute_storage_layout,
     scalar_storage_bytes,
 }
-pub use emit::{
-    buf_push_hex_u32,
-    buf_push_span,
-    emit_fe_contract_fields,
-    emit_fe_contract_full,
-    emit_fe_expr,
-    emit_fe_msg_block,
-    emit_fe_stmt,
-    write_fe_type,
-}
