@@ -1,0 +1,18 @@
+# Compact transform on pair compositions
+
+A transform of a product first transforms its outer coordinate, then applies a phase, then transforms the inner coordinate. Read the Pair leaves from left to right. Every gap between consecutive leaves has exactly one responsible composition, their lowest common ancestor. The phase for that composition acts at that gap. The first layer has no preceding gap and uses the identity factor.
+
+At a cut let g be the product of the completed sizes and f the product of the remaining ones. Store the state in position j·g+u, with 0 ≤ j < f and 0 ≤ u < g. If the two children at the gap have sizes a and b, the exterior sizes are h=g/a and r=f/b. The local coordinates are floor(u/h) and floor(j/r), and the local root is ω^(h·r). Thus the phase exponent is
+
+    floor(u/h) · floor(j/r) · h · r
+
+This is the same phase as in the compositional transform. A butterfly combines slots i and i+N/2. Its two outputs acquire a new frequency bit, so the destinations are floor(i/g)·2g + i mod g and that address plus g. The last layer leaves f=1 and natural frequency order.
+
+Fe computes the layer descriptions from the actual shape at compile time. One descriptor per binary layer represents the whole graph. The complete array for Bush<4> has 16 descriptors and represents 524,288 butterflies. Execution still needs data buffers. This version computes phases on demand. It is a structural derivation for binary shapes, while full const interpretation of the generic map and scan closures remains open.
+
+## Checks
+
+- Run `fe test --backend native -O 0` on this ingot. The 16-point check tracks intermediate slot renamings and compares every ordered edge and weight against the original labelled computation. Both input and output must be in natural order. Larger checks compare with direct sums.
+- Run `lean Layer.lean` for the address recovery and local phase identities. They concern the mathematical model.
+- The GPU test `compact_ntt` in `crates/gpu/tests/shapes_matrix.rs` emits validated shaders into FE_GPU_OUT_DIR. It exercises three associations at 256 on the interpreter and software Vulkan. The 65,536-point shader is intended for hardware testing.
+- The DevTools fixture `check.js` accepts a dictionary of those shader sources, a size and a repeat count. It computes independent expectations, checks producer status and the output guard before every dependent pass, and compares every final word. It is measurement infrastructure outside the application. The first round is warmup.

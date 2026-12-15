@@ -1,0 +1,142 @@
+use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
+use structure::{BabyBear31, LimbMul32, Field, NttField, Container, CircuitFft, fft_schedule, pow_size, destinations, same, dft, ramp}
+use structure::{RPow, LPow, Pair, Bush, stages, phase, Layer}
+const R: [Layer; 4] = stages<RPow<Pair, 4>, 4>()
+const L: [Layer; 4] = stages<LPow<Pair, 4>, 4>()
+const B: [Layer; 4] = stages<Bush<2>, 4>()
+static_assert(R[1].after == 1 && L[1].after == 4 && B[1].after == 4)
+static_assert(R[3].before == 4 && L[3].before == 1 && B[3].before == 4)
+static_assert(phase(B[2], 15) == 9)
+
+type K = BabyBear31<LimbMul32>
+
+// Match each record exactly up to renaming scratch addresses. The first
+// and last permutations must be identities and operand order matters.
+fn matches<S: * -> * + CircuitFft + Container>(_ layers: [Layer; 4]) {
+    let w = K::primitive_root(16)
+    let plan = fft_schedule<S, K, 16, 4, 64, 32>(w).unwrap()
+    var ids: [usize; 16] = [0; 16]
+    for i in 0..16 { ids[i] = i }
+    for d in 0..4 {
+        let layer = layers[d]
+        var next: [usize; 16] = [16; 16]
+        var seen: [bool; 8] = [false; 8]
+        for i in 0..8 {
+            let (s, t) = destinations(layer, i)
+            assert(next[s] == 16 && next[t] == 16 && s != t)
+            for k in 0..8 {
+                let r = plan.pair(d, k)
+                if r.lhs == ids[i] && r.rhs == ids[i+8] {
+                    assert(!seen[k])
+                    seen[k] = true
+                    assert(r.lhs_factor == pow_size(w, phase(layer, i)))
+                    assert(r.rhs_factor == pow_size(w, phase(layer, i+8)))
+                    next[s] = r.sum
+                    next[t] = r.difference
+                }
+            }
+            assert(next[s] < 16 && next[t] < 16)
+        }
+        for i in 0..8 { assert(seen[i]) }
+        ids = next
+    }
+    for i in 0..16 { assert(ids[i] == i) }
+}
+
+#[test]
+fn matches_wires() {
+    matches<RPow<Pair, 4>>(R)
+    matches<LPow<Pair, 4>>(L)
+    matches<Bush<2>>(B)
+}
+
+fn execute<const N: usize, const D: usize>(_ layers: [Layer; D], _ xs: [K; N], _ root: K) -> [K; N] {
+    var powers = [K::one(); N]
+    for i in 1..N { powers[i] = powers[i-1] * root }
+    var src = xs
+    for d in 0..D {
+        var dst = [K::zero(); N]
+        let layer = layers[d]
+        for i in 0..N/2 {
+            let (s,t) = destinations(layer, i)
+            let a = src[i] * powers[phase(layer, i)]
+            let b = src[i+N/2] * powers[phase(layer, i+N/2)]
+            dst[s] = a + b
+            dst[t] = a - b
+        }
+        src = dst
+    }
+    src
+}
+
+const R32: [Layer; 5] = stages<RPow<Pair, 5>, 5>()
+const R256: [Layer; 8] = stages<RPow<Pair, 8>, 8>()
+const L256: [Layer; 8] = stages<LPow<Pair, 8>, 8>()
+const B256: [Layer; 8] = stages<Bush<3>, 8>()
+
+#[test]
+fn beyond_trace() {
+    let x = ramp<K, 32>()
+    let w = K::primitive_root(32)
+    assert(same(execute<32, 5>(R32, x, w), dft(x, w)))
+}
+
+#[test]
+fn compare_shapes() {
+    let x = ramp<K, 256>()
+    let w = K::primitive_root(256)
+    let want = dft(x, w)
+    assert(same(execute<256, 8>(R256, x, w), want))
+    assert(same(execute<256, 8>(L256, x, w), want))
+    assert(same(execute<256, 8>(B256, x, w), want))
+}
+
+const B65536: [Layer; 16] = stages<Bush<4>, 16>()
+static_assert(B65536[8].prefix == 256 && B65536[8].suffix == 256)
+static_assert(phase(B65536[8], 65535) == 65025)
+
+// Use the canonical exchange representation at the pass boundary.
+#[cfg(target = "gpu")]
+fn dispatch<const D: usize>(_ layers: [Layer; D]) uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
+) {
+    let i = at.global_x() as usize
+    let layer = layers[params.load(0) as usize]
+    let n = layer.prefix * layer.suffix
+    if i < n / 2 {
+        let root = K::primitive_root(n)
+        let a = K::from_rep(src.load(i)) * pow_size(root, phase(layer, i))
+        let b = K::from_rep(src.load(i+n/2)) * pow_size(root, phase(layer, i+n/2))
+        let (s,t) = destinations(layer, i)
+        dst.store(s, (a + b).to_rep())
+        dst.store(t, (a - b).to_rep())
+    }
+}
+
+#[cfg(target = "gpu")]
+pub fn b256() uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
+) {
+    dispatch(B256)
+}
+
+#[cfg(target = "gpu")]
+pub fn r256() uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
+) {
+    dispatch(R256)
+}
+
+#[cfg(target = "gpu")]
+pub fn l256() uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
+) {
+    dispatch(L256)
+}
+
+#[cfg(target = "gpu")]
+pub fn b65536() uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
+) {
+    dispatch(B65536)
+}

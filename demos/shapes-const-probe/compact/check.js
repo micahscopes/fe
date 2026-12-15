@@ -1,0 +1,127 @@
+// External DevTools fixture. Independent radix-two BigInt reference and
+// direct coefficients. The deployed application must not depend on this file.
+function reference(xs) {
+    const n = xs.length, p = 2013265921n
+    function power(base, exp) {
+        let result = 1n
+        for (;exp;exp >>= 1n, base = base*base%p) {
+            if (exp & 1n) result = result*base%p
+        }
+        return result
+    }
+    const root = power(31n,(p-1n)/BigInt(n))
+    if (power(root,BigInt(n/2)) !== p-1n) throw Error('order')
+    const ys = Array(n)
+    for (let i=0,j=0;i<n;i++) {
+        ys[j] = BigInt(xs[i])%p
+        let bit = n>>1
+        while (j & bit) { j ^= bit; bit >>= 1 }
+        j ^= bit
+    }
+    for (let span=2;span<=n;span*=2) {
+        const step = power(root,BigInt(n/span))
+        for (let base=0;base<n;base+=span) {
+            let w = 1n
+            for (let i=base;i<base+span/2;i++) {
+                const a = ys[i], b = ys[i+span/2]*w%p
+                ys[i] = (a+b)%p
+                ys[i+span/2] = (a+p-b)%p
+                w = w*step%p
+            }
+        }
+    }
+    const selected = n===256 ? Array.from(xs.keys()) : [0,1,2,17,255,256,8191,n/2,n-1]
+    for (const k of selected) {
+        const step = power(root,BigInt(k))
+        let sum=0n,w=1n
+        for (const x of xs) { sum += w*BigInt(x); w = w*step%p }
+        if (sum%p !== ys[k]) throw Error('reference disagrees at '+k)
+    }
+    return Uint32Array.from(ys, Number)
+}
+
+async function check(shaders, n, repeats) {
+    const adapter = await navigator.gpu.requestAdapter()
+    const {vendor,architecture} = adapter.info
+    const device = await adapter.requestDevice({requiredFeatures:['timestamp-query']})
+    const log = {vendor,architecture,n,compileMs:{},samples:[]}
+    const U=GPUBufferUsage, bytes=4*(n+1)
+    const buffer=(size,usage)=>device.createBuffer({size,usage})
+    const depth=Math.log2(n)
+    try {
+        const data = [0,1].map(()=>buffer(bytes,U.COPY_SRC|U.COPY_DST|U.STORAGE))
+        const status = buffer(4,U.COPY_SRC|U.COPY_DST|U.STORAGE)
+        const layer = buffer(4,U.STORAGE|U.COPY_DST)
+        const queries = device.createQuerySet({type:'timestamp',count:2})
+        const times = buffer(16,U.QUERY_RESOLVE|U.COPY_SRC)
+        const read = buffer(bytes+24,U.COPY_DST|U.MAP_READ)
+        const names = Object.keys(shaders)
+        const programs = []
+        for (const name of names) {
+            const start=performance.now()
+            const module=device.createShaderModule({code:shaders[name]})
+            const pipeline=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'main'}})
+            log.compileMs[name]=performance.now()-start
+            const group=(index,bs)=>device.createBindGroup({
+                layout:pipeline.getBindGroupLayout(index),
+                entries:bs.map((buffer,binding)=>({binding,resource:{buffer}})),
+            })
+            programs.push({pipeline,statusGroup:group(1,[status]),
+                groups:[group(0,[data[0],data[1],layer]),group(0,[data[1],data[0],layer])]})
+        }
+        const guard = 0xdeadbeef
+        const seed = new Uint32Array(n+1).fill(guard)
+        const inputs = [
+            Uint32Array.from({length:n},(_,i)=>Math.imul(i+1,2654435761)>>>0),
+            Uint32Array.from({length:n},(_,i)=>i===n-3?1:0),
+            Uint32Array.from({length:n},(_,i)=>[0,1,2013265920,2013265921,4294967295][i%5]),
+        ]
+        const wants=inputs.map(reference)
+        for(let round=0;round<=repeats;round++) {
+            const index=round%inputs.length
+            for(let j=0;j<names.length;j++) {
+                const i=(round+j)%names.length,name=names[i]
+                const {pipeline,statusGroup,groups}=programs[i]
+                const start=performance.now()
+                device.queue.writeBuffer(data[0],0,seed)
+                device.queue.writeBuffer(data[0],0,inputs[index])
+                device.queue.writeBuffer(data[1],0,seed)
+                let ns=0
+                for(let d=0;d<depth;d++) {
+                    device.queue.writeBuffer(layer,0,new Uint32Array([d]))
+                    const enc=device.createCommandEncoder()
+                    enc.clearBuffer(status)
+                    const pass=enc.beginComputePass({timestampWrites:{
+                        querySet:queries,beginningOfPassWriteIndex:0,endOfPassWriteIndex:1}})
+                    pass.setPipeline(pipeline)
+                    pass.setBindGroup(0,groups[d%2])
+                    pass.setBindGroup(1,statusGroup)
+                    pass.dispatchWorkgroups(Math.ceil(n/128))
+                    pass.end()
+                    enc.resolveQuerySet(queries,0,2,times,0)
+                    enc.copyBufferToBuffer(times,0,read,0,16)
+                    enc.copyBufferToBuffer(status,0,read,16,4)
+                    const dest=data[1-d%2]
+                    enc.copyBufferToBuffer(dest,n*4,read,20,4)
+                    if(d===depth-1) enc.copyBufferToBuffer(dest,0,read,24,n*4)
+                    device.queue.submit([enc.finish()])
+                    await read.mapAsync(GPUMapMode.READ)
+                    const mapped=read.getMappedRange()
+                    const ms=performance.now()-start
+                    const [begin,end]=new BigUint64Array(mapped,0,2)
+                    const [fault,sentinel]=new Uint32Array(mapped,16,2)
+                    if(fault || sentinel!==guard) throw Error(name+' layer '+d+' fault '+fault+' guard '+sentinel)
+                    ns+=Number(end-begin)
+                    if(d===depth-1) {
+                        const got=new Uint32Array(mapped,24,n)
+                        for(let k=0;k<n;k++) if(got[k]!==wants[index][k])
+                            throw Error(name+' coefficient '+k+': '+got[k]+' expected '+wants[index][k])
+                        log.samples.push({name,round,index,ns,ms})
+                    }
+                    read.unmap()
+                }
+            }
+        }
+        return log
+    } finally { device.destroy() }
+}

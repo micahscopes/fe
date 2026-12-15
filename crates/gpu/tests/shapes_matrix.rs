@@ -248,3 +248,53 @@ fn nested_products() {
     }
     assert_ne!(shaders[0], shaders[1]);
 }
+
+#[test]
+fn compact_ntt() {
+    let dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demos/shapes-const-probe/compact");
+    let url = Url::from_directory_path(dir.canonicalize().unwrap()).unwrap();
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Gpu);
+    assert!(!init_ingot(&mut db, &url));
+    let ingot = db.workspace().containing_ingot(&db, url).unwrap();
+    let diags = db.run_on_ingot(ingot);
+    assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
+    let input: Vec<u32> = (0..256u32)
+        .map(|i| (i + 1).wrapping_mul(2654435761))
+        .collect();
+    let want = direct_sum(&input, 2_013_265_921, 31);
+    for name in ["b256", "l256", "r256", "b65536"] {
+        let entry = find_func(&db, ingot.root_mod(&db), name).unwrap();
+        let stage = lower_function(&db, entry).unwrap_or_else(|d| panic!("{name}: {d}"));
+        let (wgsl, _) = wgsl_roundtrip(&stage.module);
+        if name != "b65536" {
+            let mut values = input.clone();
+            for layer in 0..8 {
+                let buffers =
+                    BTreeMap::from([(0, values), (1, vec![POISON; 257]), (2, vec![layer])]);
+                let mut state = StageState {
+                    buffers: buffers.clone(),
+                    global_x: 0,
+                };
+                assert_eq!(
+                    run_dispatch(&stage.module, stage.root, &mut state, 128).unwrap(),
+                    Dispatch::Completed
+                );
+                let gpu = device::run_stage(&wgsl, &buffers, 1, 2, true);
+                assert_eq!(gpu.status, Some(0));
+                assert_eq!(gpu.output, state.buffers[&1]);
+                assert_eq!(gpu.output[256], POISON);
+                values = gpu.output[..256].to_vec();
+            }
+            assert_eq!(values, want);
+        }
+        if let Some(dir) = common::out_dir() {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.wgsl")), &wgsl).unwrap();
+        }
+        println!("{name} {} bytes", wgsl.len());
+    }
+}
