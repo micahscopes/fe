@@ -8,7 +8,8 @@ fn main() {
     let mode = std::env::args().nth(2).unwrap_or_default();
     // Diagnostic only. Active polling trades CPU for readback latency.
     let poll = std::env::args().nth(3).as_deref() == Some("poll");
-    let native = matches!(mode.as_str(), "native" | "native-reverse");
+    let shapes = mode == "shapes";
+    let native = shapes || matches!(mode.as_str(), "native" | "native-reverse");
     let reverse = matches!(mode.as_str(), "cooperative-reverse" | "native-reverse");
     let calibrate = std::env::args().nth(2).as_deref() == Some("calibrate");
     let cooperative =
@@ -32,10 +33,15 @@ fn main() {
     .unwrap();
     for (name, n) in [
         ("b65536", 65536u32),
+        ("l65536", 65536),
+        ("r65536", 65536),
         ("mixed18", 1 << 18),
         ("mixed20", 1 << 20),
         ("mixed22", 1 << 22),
     ] {
+        if (shapes && n != 65536) || (!shapes && matches!(name, "l65536" | "r65536")) {
+            continue;
+        }
         if cooperative && !matches!(n.ilog2(), 16 | 22) {
             continue;
         }
@@ -89,7 +95,11 @@ fn main() {
         };
         let pipe = compile(code);
         let tile = cooperative.then(|| {
-            let file = if n.ilog2() == 16 {
+            let file = if name == "l65536" {
+                "cachedL"
+            } else if name == "r65536" {
+                "cachedR"
+            } else if n.ilog2() == 16 {
                 "cached"
             } else {
                 "cached22"

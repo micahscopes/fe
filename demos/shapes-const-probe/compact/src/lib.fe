@@ -122,6 +122,8 @@ fn compare_shapes() {
     assert(same(execute<256, 8>(B256, x, w), want))
 }
 
+const L65536: [Layer; 16] = stages<LPow<Pair, 16>, 16>()
+const R65536: [Layer; 16] = stages<RPow<Pair, 16>, 16>()
 const B65536: [Layer; 16] = stages<Bush<4>, 16>()
 static_assert(B65536[8].prefix == 256 && B65536[8].suffix == 256)
 static_assert(phase(B65536[8], 65535) == 65025)
@@ -206,6 +208,8 @@ fn digit_phases_match_division() {
     check_digits(R256)
     check_digits(L256)
     check_digits(B256)
+    check_digits(L65536)
+    check_digits(R65536)
     check_digits(B65536)
 }
 
@@ -678,10 +682,12 @@ impl Generate for Family {
         let left = stage_entry(ident_of(b"l256"), quote { dispatch(L256, ROOT256, POLICY8) })
         let right = stage_entry(ident_of(b"r256"), quote { dispatch(R256, ROOT256, POLICY8) })
         let big = stage_entry(ident_of(b"b65536"), quote { dispatch(B65536, ROOT65536, POLICY16) })
+        let big_l = stage_entry(ident_of(b"l65536"), quote { dispatch(L65536, ROOT65536, POLICY16) })
+        let big_r = stage_entry(ident_of(b"r65536"), quote { dispatch(R65536, ROOT65536, POLICY16) })
         let m18 = stage_entry(ident_of(b"mixed18"), quote { dispatch(MIXED18, ROOT18, POLICY18) })
         let m20 = stage_entry(ident_of(b"mixed20"), quote { dispatch(MIXED20, ROOT20, POLICY20) })
         let m22 = stage_entry(ident_of(b"mixed22"), quote { dispatch(MIXED22, ROOT22, POLICY22) })
-        let transforms = append(append(append(bush, left), append(right, big)), append(append(m18, m20), m22))
+        let transforms = append(append(append(bush, left), append(right, append(big, append(big_l, big_r)))), append(append(m18, m20), m22))
         let mm = stage_entry(ident_of(b"poly_mm"), quote { product_batch<{ MM[0] }, { MM[1] }, { MM[2] }>() })
         let mc = stage_entry(ident_of(b"poly_mc"), quote { product_batch<{ MC[0] }, { MC[1] }, { MC[2] }>() })
         let cc = stage_entry(ident_of(b"poly_cc"), quote { product_batch<{ CC[0] }, { CC[1] }, { CC[2] }>() })
@@ -1195,6 +1201,18 @@ fn cached_region<const D: usize>(_ layers: [Layer; D], _ start: u32, _ group: u3
     let powers = region_phases(layers, start, group, step, lane)
     exchange_pair(step, lane, K::from_residue(left) * K::from_residue(params.load(1+powers[0])),
         K::from_residue(right) * K::from_residue(params.load(1+powers[1])))
+}
+
+#[cfg(target = "gpu")]
+pub fn l_round(_ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: u32, _ right: u32) -> [u32; 4]
+    uses (params: ReadBuffer<2, u32>) {
+    cached_region(L65536, start, group, step, lane, left, right)
+}
+
+#[cfg(target = "gpu")]
+pub fn r_round(_ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: u32, _ right: u32) -> [u32; 4]
+    uses (params: ReadBuffer<2, u32>) {
+    cached_region(R65536, start, group, step, lane, left, right)
 }
 
 #[cfg(target = "gpu")]

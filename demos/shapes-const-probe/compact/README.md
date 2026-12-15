@@ -353,3 +353,26 @@ the model. Receipt collection and extraction from Fe source are outside
 the proof. The fixture records SHA-256 hashes for the Wasm, receipt and
 compact src/lib.fe. Run the differential checker separately for output
 arithmetic and malformed responses.
+
+### Holding the pass boundaries fixed across shapes
+
+Run the matrix with FE_GPU_OUT_DIR set, then run the native fixture as
+`resident "$FE_GPU_OUT_DIR" shapes poll`. This uses the 16-layer bush,
+left power and right power with the same BabyBear table provider. Each
+shape gets eight pairs and the same native CTFE plan (7 + 7 + 2).
+The latter reuses bush prices as a control. It makes no claim about the
+optimal partition for either power. Only the final vector is observable.
+Changing shape may change an intermediate vector.
+
+On a shared RTX 5090, ten timed repetitions after the dense and edited
+input checks gave these medians in microseconds. Host time includes
+encoding, submission and polled readback with pipelines and tables ready.
+
+| Shape | Pairs GPU | Cooperative GPU | Pairs host | Cooperative host |
+| --- | ---: | ---: | ---: | ---: |
+| Bush | 79.20 | 27.57 | 318.05 | 202.33 |
+| Left | 78.64 | 27.73 | 303.14 | 271.10 |
+| Right | 79.78 | 31.74 | 323.80 | 204.38 |
+
+The runs used fixed order. Repeat in alternating order before ranking
+shapes. All six cases checked every output against independent formulas.
