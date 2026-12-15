@@ -89,30 +89,7 @@ impl<const P: u32, const G: u32> NttField for Fp16<P, G> {
 
 // ------------------------------------------------------------ widening multiply
 
-/// The product of two `u32` values as two words: `a * b = hi * 2^32 + lo`,
-/// exactly. Providers differ only in cost, never in result.
-pub trait MulWide32 {
-    fn mul_wide(_ a: u32, _ b: u32) -> (u32, u32)
-}
-/// Four 16-bit partial products; every intermediate is below `2^32`, so only
-/// 32-bit operations are needed.
-pub struct LimbMul32 {}
-impl MulWide32 for LimbMul32 {
-    fn mul_wide(_ a: u32, _ b: u32) -> (u32, u32) {
-        let a0: u32 = a & 0xffff
-        let a1: u32 = a >> 16
-        let b0: u32 = b & 0xffff
-        let b1: u32 = b >> 16
-        let p00: u32 = a0 * b0
-        let p01: u32 = a0 * b1
-        let p10: u32 = a1 * b0
-        let p11: u32 = a1 * b1
-        let mid: u32 = (p00 >> 16) + (p01 & 0xffff) + (p10 & 0xffff)
-        let lo: u32 = (p00 & 0xffff) | (mid << 16)
-        let hi: u32 = p11 + (p01 >> 16) + (p10 >> 16) + (mid >> 16)
-        (hi, lo)
-    }
-}
+pub use wide32::{MulWide32, LimbMul32, Serial}
 /// One 64-bit product, for targets that have 64-bit integers.
 pub struct NativeMul32 {}
 impl MulWide32 for NativeMul32 {

@@ -1,0 +1,40 @@
+/// The product of two `u32` values as two words: `a * b = hi * 2^32 + lo`,
+/// exactly. Providers differ only in cost, never in result.
+pub trait MulWide32 {
+    fn mul_wide(_ a: u32, _ b: u32) -> (u32, u32)
+}
+/// Four 16-bit partial products; every intermediate is below `2^32`, so only
+/// 32-bit operations are needed.
+pub struct LimbMul32 {}
+impl MulWide32 for LimbMul32 {
+    fn mul_wide(_ a: u32, _ b: u32) -> (u32, u32) {
+        let a0: u32 = a & 0xffff
+        let a1: u32 = a >> 16
+        let b0: u32 = b & 0xffff
+        let b1: u32 = b >> 16
+        let p00: u32 = a0 * b0
+        let p01: u32 = a0 * b1
+        let p10: u32 = a1 * b0
+        let p11: u32 = a1 * b1
+        let mid: u32 = (p00 >> 16) + (p01 & 0xffff) + (p10 & 0xffff)
+        let lo: u32 = (p00 & 0xffff) | (mid << 16)
+        let hi: u32 = p11 + (p01 >> 16) + (p10 >> 16) + (mid >> 16)
+        (hi, lo)
+    }
+}
+
+// Accumulate the two cross terms sequentially, carrying after each one.
+pub struct Serial {}
+impl MulWide32 for Serial {
+    fn mul_wide(_ a: u32, _ b: u32) -> (u32, u32) {
+        let al = a & 0xffff
+        let bl = b & 0xffff
+        let ah = a >> 16
+        let bh = b >> 16
+        let low = al * bl
+        let left = ah * bl + (low >> 16)
+        let right = al * bh + (left & 0xffff)
+        let high = ah * bh + (left >> 16) + (right >> 16)
+        (high, (right << 16) | (low & 0xffff))
+    }
+}

@@ -1,3 +1,6 @@
 [ingot]
 name = "structure"
 version = "0.1.0"
+
+[dependencies]
+wide32 = { path = "../wide32" }

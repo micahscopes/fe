@@ -1,0 +1,6 @@
+[ingot]
+name = "wide_proof"
+version = "0.1.0"
+
+[dependencies]
+wide32 = { path = "../../../../ingots/wide32" }

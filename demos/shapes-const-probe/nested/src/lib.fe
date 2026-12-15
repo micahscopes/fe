@@ -1,3 +1,4 @@
+use structure::field32::Serial
 use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
 use structure::{CircuitFft, Schedule, fft_schedule}
 use structure::{Container, Index, Fft, Field, NttField, Pair, LPow, RPow, from_array, to_array, inverse, same}
@@ -131,23 +132,6 @@ const fn optimal() -> bool {
     true
 }
 static_assert(optimal())
-
-// Two legal 32-bit implementations of the same widening product.
-// Accumulate the two cross terms sequentially, carrying after each one.
-struct Serial {}
-impl MulWide32 for Serial {
-    fn mul_wide(_ a: u32, _ b: u32) -> (u32, u32) {
-        let al = a & 0xffff
-        let bl = b & 0xffff
-        let ah = a >> 16
-        let bh = b >> 16
-        let low = al * bl
-        let left = ah * bl + (low >> 16)
-        let right = al * bh + (left & 0xffff)
-        let high = ah * bh + (left >> 16) + (right >> 16)
-        (high, (right << 16) | (low & 0xffff))
-    }
-}
 
 struct Products {}
 impl Options for Products {

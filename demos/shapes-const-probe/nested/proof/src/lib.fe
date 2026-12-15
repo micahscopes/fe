@@ -1,0 +1,21 @@
+// Contract roots for the v2 exporter. Both methods are the GPU providers.
+use std::abi::sol
+use wide32::{MulWide32, Serial, LimbMul32}
+
+msg ProductMsg {
+    #[selector = sol("serial(uint32,uint32)")]
+    Sequential { a: u32, b: u32 } -> u64,
+    #[selector = sol("parallel(uint32,uint32)")]
+    Parallel { a: u32, b: u32 } -> u64,
+}
+
+fn join(_ words: (u32, u32)) -> u64 {
+    ((words.0 as u64) << 32) | (words.1 as u64)
+}
+
+pub contract ProductProof {
+    recv ProductMsg {
+        Sequential { a, b } -> u64 { join(Serial::mul_wide(a, b)) }
+        Parallel { a, b } -> u64 { join(LimbMul32::mul_wide(a, b)) }
+    }
+}
