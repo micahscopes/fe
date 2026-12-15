@@ -28,6 +28,25 @@ function checkEncoder(id,x){
     assert.deepEqual(log,[1,id,2,0,0,2,1,1,3,x,4])
 }
 checkEncoder(0,512)
+function layout(entry,args,expected){
+    log=[]
+    assert.equal(fe[entry](...args),expected.length?0:1)
+    assert.deepEqual(log,expected)
+}
+const bytesPerVector=65536*4
+layout('allocate_buffers',[65536],[0,4,140,1,4,136,2,bytesPerVector+8,140,
+    3,bytesPerVector+4,140,4,bytesPerVector+4,140,5,bytesPerVector+8,9])
+for(const n of [0,65535,65537,0xffffffff])layout('allocate_buffers',[n],[])
+const statusCopy=[0,0,5,0,4]
+layout('readback_copies',[2,0],[...statusCopy,2,0,5,4,4,2,bytesPerVector+4,5,8,4])
+for(const dst of [0,1])for(const publication of [0,1,2]){
+    const slot=3+dst
+    const message=[...statusCopy,slot,bytesPerVector,5,4,4]
+    if(publication)message.push(slot,0,5,8,bytesPerVector)
+    layout('readback_copies',[dst,publication],message)
+}
+for(const pair of [[2,1],[2,2],[3,0],[0,3],[0xffffffff,0],[0,0xffffffff]])
+    layout('readback_copies',pair,[])
 const call=(entry,word,pass)=>{
     log=[]
     const count=fe[entry](word,pass,0,0xdeadbeef)>>>0

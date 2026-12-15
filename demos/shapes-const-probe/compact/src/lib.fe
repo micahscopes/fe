@@ -1523,3 +1523,15 @@ pub fn browser_verify(_ vector: u32, _ publication: u32, _ result: std::wasm::Ho
 pub fn encode_pass(_ pipeline: u32, _ extent: u32) -> u32 uses (log: mut std::wasm::Log) {
     pass_encoder::encode(pipeline, extent)
 }
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn allocate_buffers(_ n: u32) -> u32 uses (log: mut std::wasm::Log) {
+    buffer_bridge::allocate(n)
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn readback_copies(_ destination: u32, _ publication: u32) -> u32 uses (log: mut std::wasm::Log) {
+    buffer_bridge::readback(destination, publication)
+}

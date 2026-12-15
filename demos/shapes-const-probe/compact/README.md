@@ -467,7 +467,7 @@ dispatches once and ends the pass. Pipeline and group slots refer only to
 objects provided for that launch. Invalid pipeline or extent requests
 produce no commands. The interpreter checks the slots and extent, and
 requires exactly one dispatch with both bindings before submission.
-The host still owns device setup, allocation, queue and readback, event
+The host still owns device setup, queue submission, asynchronous mapping, event
 handling and DOM updates. This is the pass encoder portion of the bridge.
 The actor lifetime protocol remains separate.
 
@@ -479,3 +479,28 @@ generator also compares the encoder stream with the requested launch,
 including setup, and checks rejection of invalid requests. Lean proves
 the plan properties described above. The JS interpreter is outside the
 proof.
+
+### Generated allocation and readback
+
+The Fe parser and BindBuffers generator in src/buffer_bridge.fe use the
+descriptor form of GPUDevice.createBuffer and the explicit five-argument
+form of GPUCommandEncoder.copyBufferToBuffer. GPUSize64 values here fit
+within u32 because the arena is fixed at 65,536 elements. Descriptor
+slots stand for resources in one profile only. Fe assigns six slots for
+status, configuration, parameters, two alternating data buffers and
+staging. Configuration has no copy-source permission.
+
+Every pass copies status and guard into the first eight staging bytes.
+Setup adds the four-byte schedule. A snapshot or final result adds the
+complete vector. A private pass adds nothing. The interpreter checks
+slot identity, permissions, alignment, bounds, guard location and
+contiguous staging before queue submission. It awaits mapping and
+unmaps after processing, then destroys the arena after the profile.
+Device destruction covers exceptional exits.
+
+The certificate generator exercises every valid copy layout and rejects
+invalid destinations, publications and vector sizes. Browser tests check
+actual allocation sizes and usage flags, inspect copy offsets and inject
+malformed records. These are runtime checks outside the Lean schedule
+proof. The generated bindings are a reduced WebIDL subset with explicit
+codecs, not a general resource lifetime implementation.

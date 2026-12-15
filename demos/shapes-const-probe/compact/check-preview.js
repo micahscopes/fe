@@ -40,6 +40,11 @@ const checkPreview = async html=>{
 // stale schedule or a guard overwrite must stop before the next submit.
 async function checkRefusal(html){
     const cases=[
+        ['wrong-word','let cursor=0','words[6]=4;let cursor=0',0,'Invalid copy range'],
+        ['copy','let cursor=0','words[6]=3;let cursor=0',0,'Invalid copy range'],
+        ['alias','let cursor=0','words[5]=0;let cursor=0',0,'Invalid copy range'],
+        ['omitted','const result=destination','words.pop();const result=destination',0,'Missing readback'],
+        ['size','const [slot,bytes,usage]','words[1]=0;const [slot,bytes,usage]',0,'Invalid allocation'],
         ['duplicate','const slots=[group,flags[id]]','words.splice(-1,0,3,extent);const slots=[group,flags[id]]',0,'Invalid dispatch'],
         ['missing','const slots=[group,flags[id]]','words.splice(-3,2);const slots=[group,flags[id]]',0,'Unfinished pass'],
         ['slot','const slots=[group,flags[id]]','words[4]=1;const slots=[group,flags[id]]',0,'Invalid group'],
@@ -109,6 +114,14 @@ async function tracePreview(html) {
                         bindings.some(([index,obj],i)=>index!==i||obj!==slots[i])) throw Error('bad bindings')
                         groupsX=x
                         pass.dispatchWorkgroups(groupsX)`)
+    inject('const [status,config,params,first,second,read]=arena',`
+            if(arena.some((buf,i)=>buf.size!==[4,4,size+8,size+4,size+4,size+8][i]||
+                buf.usage!==[140,136,140,140,140,9][i]))throw Error('unexpected GPU allocation')
+            const [status,config,params,first,second,read]=arena`)
+    inject('encoder.copyBufferToBuffer(source,from,read,to,length)',`
+                    const expected=to===0?0:to===4?(result===params?0:size):(result===params?size+4:0)
+                    if(from!==expected)throw Error('wrong source offset')
+                    encoder.copyBufferToBuffer(source,from,read,to,length)`)
     inject('return {fault,sentinel,value}',`
                     const [src,dst,table]=bound.get(group)
                     if (result!==dst || sentinel!==guard || fault!==0) throw Error('bad reply')

@@ -20,7 +20,6 @@ async function runProfiles(assets,options) {
     if(!adapter) throw Error('No WebGPU adapter available.')
     const device=await adapter.requestDevice()
     const U=GPUBufferUsage, guard=0xdeadbeef
-    const data=size=>device.createBuffer({size,usage:U.STORAGE|U.COPY_SRC|U.COPY_DST})
     const put=(buffer,offset,value)=>device.queue.writeBuffer(buffer,offset,Uint32Array.of(value))
     const compile=code=>device.createComputePipelineAsync({layout:'auto',
         compute:{module:device.createShaderModule({code}),entryPoint:'main'}})
@@ -40,14 +39,23 @@ async function runProfiles(assets,options) {
             if(count<1||count>16||words.length!==3) throw Error('Invalid profile.')
             const [command,n,setupGroups]=words
             const pipelines=command===0xfffffff6?replay:ordinary
-            const size=n*4, status=data(4), config=data(4), params=data(size+8)
-            const buffers=[data(size+4),data(size+4)]
-            const read=device.createBuffer({size:size+8,usage:U.MAP_READ|U.COPY_DST})
+            const size=n*4, arena=[]
+            words=[]
+            if(fe.allocate_buffers(n)!==0||words.length!==18)throw Error('Invalid arena.')
+            for(let i=0;i<words.length;i+=3){
+                const [slot,bytes,usage]=words.slice(i,i+3)
+                const allowed=slot===5?U.MAP_READ|U.COPY_DST:U.STORAGE|U.COPY_DST|(slot===1?0:U.COPY_SRC)
+                if(slot!==arena.length||!bytes||bytes%4||bytes>size+8||usage!==allowed)
+                    throw Error('Invalid allocation.')
+                arena.push(device.createBuffer({size:bytes,usage}))
+            }
+            const [status,config,params,first,second,read]=arena
+            const buffers=[first,second]
             const flags=pipelines.map(pipe=>bind(pipe,1,[status]))
             const groups=pipelines.map(pipe=>buffers.map((src,i)=>bind(pipe,0,[src,buffers[1-i],params])))
             // One in-flight request per buffer set. Copy guards and status
             // before releasing any readback, even on a private transition.
-            async function launch(id,group,extent,result,offset,bytes,vector,publication,guardOffset=size) {
+            async function launch(id,group,extent,destination,vector,publication) {
                 words=[]
                 if(fe.encode_pass(id,extent)!==0)throw Error('Invalid pass request.')
                 // The operation stream cannot address objects outside this launch.
@@ -85,9 +93,22 @@ async function runProfiles(assets,options) {
                     }
                 }
                 if(!ended||!dispatched)throw Error('Unfinished pass.')
-                encoder.copyBufferToBuffer(status,0,read,0,4)
-                encoder.copyBufferToBuffer(result,guardOffset,read,4,4)
-                if(bytes)encoder.copyBufferToBuffer(result,offset,read,8,bytes)
+                words=[]
+                if(fe.readback_copies(destination,publication)!==0)throw Error('Invalid readback.')
+                const result=destination===2?params:buffers[destination]
+                const bytes=destination===2?4:publication?size:0
+                if(words.length!==(bytes?15:10))throw Error('Missing readback.')
+                let cursor=0
+                for(let pc=0;pc<words.length;pc+=5){
+                    const [src,from,dst,to,length]=words.slice(pc,pc+5)
+                    const source=arena[src]
+                    if(source!==(pc===0?status:result)||arena[dst]!==read||to!==cursor||
+                        length!==(pc<10?4:bytes)||from%4||from+length>source.size||
+                        (pc===5&&from!==(destination===2?0:size))||
+                        to+length>read.size)throw Error('Invalid copy range.')
+                    encoder.copyBufferToBuffer(source,from,read,to,length)
+                    cursor+=length
+                }
                 device.queue.submit([encoder.finish()])
                 await read.mapAsync(GPUMapMode.READ)
                 try{
@@ -109,7 +130,7 @@ async function runProfiles(assets,options) {
             put(config,0,command)
             put(params,0,guard) // Setup reserves word zero for the first pass.
             const init=bind(pipelines[0],0,[buffers[0],params,config])
-            const ready=await launch(0,init,setupGroups,params,size+4,4,0,0,0)
+            const ready=await launch(0,init,setupGroups,2,0,0)
             const schedule=ready.value
             const steps=[]
             for(let vector=0;vector<3;vector++){
@@ -128,11 +149,11 @@ async function runProfiles(assets,options) {
                     if(!vector)steps.push(width)
                     put(params,0,start)
                     if(radix)put(params,size+4,radix)
-                    previous=await launch(id,groups[id][src],extent,buffers[dst],0,publish?size:0,vector,publish)
+                    previous=await launch(id,groups[id][src],extent,dst,vector,publish)
                 }
             }
             setup[option.value]={command,schedule,steps}
-            for(const b of [...buffers,params,status,config,read])b.destroy()
+            for(const b of arena)b.destroy()
         }
         const error=await device.popErrorScope()
         if(error)throw error
