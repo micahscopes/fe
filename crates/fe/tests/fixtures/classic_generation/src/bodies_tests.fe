@@ -24,7 +24,7 @@ const PAIR: [u8; 302] = b"contract Pair {
     function getLeft() external returns (uint8) { return left; }
     function getRight() external returns (uint8) { return right; }
 }"
-const UNCHECKED: [u8; 73] = b"contract Bad { function run() external { unchecked { uint256 n = 1; } } }"
+const FOR_LOOP: [u8; 64] = b"contract Bad { function run() external { for (;;) { break; } } }"
 const UNKNOWN: [u8; 78] = b"contract Bad { function run() external returns (uint256) { return missing; } }"
 
 const fn arms<
@@ -170,11 +170,132 @@ const fn rejects<const N: usize, const M: usize>(_ src: [u8; N], _ token: [u8; M
     }
 }
 
-const UNCHECKED_REFUSED: bool = rejects(UNCHECKED, b"unchecked", false)
+const FOR_REFUSED: bool = rejects(FOR_LOOP, b"for", false)
 const UNKNOWN_REFUSED: bool = rejects(UNKNOWN, b"missing", true)
 
 #[test]
 fn classic_bodies_report_original_unsupported_nodes() {
-    assert(UNCHECKED_REFUSED)
+    assert(FOR_REFUSED)
     assert(UNKNOWN_REFUSED)
+}
+
+const MATH: [u8; 389] = b"contract Math {
+    function wrap(uint8 x) external returns (uint8) {
+        uint8 n = x;
+        unchecked { n += 1; }
+        return n;
+    }
+    function checked(uint8 x) external returns (uint8) {
+        uint8 n = x;
+        unchecked { n += 1; }
+        return n + 1;
+    }
+    function divide(uint8 x, uint8 y) external returns (uint8) {
+        unchecked { return x / y; }
+    }
+}"
+const ARRAYS: [u8; 119] = b"contract Arrays { function select(uint8[2] memory values, uint256 at) external returns (uint8) { return values[at]; } }"
+
+struct MathBodies {}
+impl Generate for MathBodies {
+    const fn generate() -> Code<Item> {
+        let full = match parse_solidity_full<389, 128, 32, 16, 4, 4, 2, 2, 32, 24>(MATH) {
+            Result::Ok(full) => full,
+            Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
+        }
+        let bodies = require_arms(arms(MATH, full))
+        quote {
+            pub msg MathMsg {
+                #[selector = 1]
+                Wrap { x: u8 } -> u8,
+                #[selector = 2]
+                Checked { x: u8 } -> u8,
+                #[selector = 3]
+                Divide { x: u8, y: u8 } -> u8,
+            }
+            pub contract Math {
+                recv MathMsg { ${..bodies} }
+            }
+        }
+    }
+}
+
+pub mod math with (MathBodies)
+
+struct ArrayBodies {}
+impl Generate for ArrayBodies {
+    const fn generate() -> Code<Item> {
+        let full = match parse_solidity_full<119, 64, 16, 8, 4, 4, 2, 2, 16, 12>(ARRAYS) {
+            Result::Ok(full) => full,
+            Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
+        }
+        let bodies = require_arms(arms(ARRAYS, full))
+        quote {
+            pub msg ArrayMsg {
+                #[selector = 1]
+                Select { values: [u8; 2], at: u256 } -> u8,
+            }
+            pub contract Arrays {
+                recv ArrayMsg { ${..bodies} }
+            }
+        }
+    }
+}
+
+pub mod arrays with (ArrayBodies)
+
+#[test]
+fn classic_bodies_unchecked_add_wraps() uses (evm: mut Evm) {
+    let addr = evm.create2<math::Math>(value: Wei::zero(), args: (), salt: 0)
+    let wrapped: u8 = evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: math::MathMsg::Wrap { x: 255 })
+    assert(wrapped == 0)
+}
+
+#[test(should_revert, panic = 0x11)]
+fn classic_bodies_checked_add_traps_after_unchecked_block() uses (evm: mut Evm) {
+    let addr = evm.create2<math::Math>(value: Wei::zero(), args: (), salt: 0)
+    let _: u8 = evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: math::MathMsg::Checked { x: 254 })
+}
+
+#[test(should_revert, panic = 0x12)]
+fn classic_bodies_unchecked_division_still_traps_on_zero() uses (evm: mut Evm) {
+    let addr = evm.create2<math::Math>(value: Wei::zero(), args: (), salt: 0)
+    let _: u8 = evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: math::MathMsg::Divide { x: 1, y: 0 })
+}
+
+#[test]
+fn classic_bodies_index_fixed_array_abi_parameter() uses (evm: mut Evm) {
+    let addr = evm.create2<arrays::Arrays>(value: Wei::zero(), args: (), salt: 0)
+    let first: u8 = evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: arrays::ArrayMsg::Select { values: [7, 19], at: 0 })
+    let second: u8 = evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: arrays::ArrayMsg::Select { values: [7, 19], at: 1 })
+    assert(first == 7 && second == 19)
+}
+
+#[test(should_revert, panic = 0x32)]
+fn classic_bodies_index_traps_before_narrowing() uses (evm: mut Evm) {
+    let addr = evm.create2<arrays::Arrays>(value: Wei::zero(), args: (), salt: 0)
+    let _: u8 = evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: arrays::ArrayMsg::Select { values: [7, 19], at: u256::max() })
+}
+
+const COMPUTED_DIMENSION: [u8; 104] = b"contract Bad { function run(uint8[2 + 1] memory values) external returns (uint8) { return values[0]; } }"
+
+const fn refuses_computed_dimension() -> bool {
+    let full = match parse_solidity_full<104, 64, 16, 8, 4, 4, 2, 2, 16, 12>(COMPUTED_DIMENSION) {
+        Result::Ok(full) => full,
+        Result::Err(_) => return false,
+    }
+    match arms(COMPUTED_DIMENSION, full) {
+        Result::Err(error) => match error.kind {
+            BodyErrorKind::UnsupportedType => span_eq_bytes(COMPUTED_DIMENSION, error.span, b"[2 + 1]"),
+            _ => false,
+        },
+        Result::Ok(_) => false,
+    }
+}
+
+const DIMENSION_REFUSED: bool = refuses_computed_dimension()
+
+#[test]
+fn classic_bodies_refuse_approximated_array_dimension() {
+    assert(DIMENSION_REFUSED)
 }

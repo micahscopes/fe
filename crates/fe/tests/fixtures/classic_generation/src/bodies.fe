@@ -28,10 +28,10 @@ pub struct BodyError {
 struct Word { width: u16, ty: Code<Ty> }
 impl Copy for Word {}
 
-struct Binding { span: Span, word: Word, value: Code<Expr>, writable: bool }
+struct Binding { span: Span, word: Word, value: Code<Expr>, writable: bool, array_len: u64 }
 impl Copy for Binding {}
 
-struct Parameter { declaration: EntryParameter, word: Word }
+struct Parameter { declaration: EntryParameter, word: Word, array_len: u64 }
 impl Copy for Parameter {}
 
 struct Effects<const V: usize> {
@@ -57,6 +57,7 @@ struct Context<const N: usize, const P: usize, const V: usize, const E: usize, c
     reply: Option<Word>,
     loop_depth: usize,
     planning: bool,
+    wrapping: bool,
 }
 
 impl<const N: usize, const P: usize, const V: usize, const E: usize, const S: usize>
@@ -154,7 +155,7 @@ pub const fn translate_arms<
             src, ast: full.ast, words, reply,
             logical: storage.logical, physical: storage.physical, logical_count: storage.logical_count,
             parameters: [Option::None; P], args: [Option::None; P],
-            locals: [Option::None; S], local_count: 0, loop_depth: 0, planning: true,
+            locals: [Option::None; S], local_count: 0, loop_depth: 0, planning: true, wrapping: false,
         }
         var ordinal: usize = 0
         while ordinal < entry.param_count {
@@ -162,13 +163,32 @@ pub const fn translate_arms<
             let declaration = present(entries.params[param_index])
             let param = full.unit.params[param_index]
             let ty = full.unit.types.nodes[param.ty as usize]
-            let word = match word_type(ty, declaration.ty) {
-                Option::Some(word) => word,
-                Option::None => return failure(BodyErrorKind::UnsupportedType, ty.span),
+            let array_len = if ty.tag == TypeTag::FixedArray { ty.array_len } else { 0 }
+            let word = if ty.tag == TypeTag::FixedArray {
+                let element = full.unit.types.nodes[ty.child0 as usize]
+                if element.span.len == 0 {
+                    return failure(BodyErrorKind::UnsupportedType, declaration.source_name)
+                }
+                let dimension = match literal_dimension(src, element.span, array_len) {
+                    Result::Ok(span) => span,
+                    Result::Err(error) => return Result::Err(error),
+                }
+                match local_word(element, dimension) {
+                    Result::Ok(word) => word,
+                    Result::Err(error) => return Result::Err(error),
+                }
+            } else {
+                match word_type(ty, declaration.ty) {
+                    Option::Some(word) => word,
+                    Option::None => {
+                        let span = if ty.span.len > 0 { ty.span } else { declaration.source_name }
+                        return failure(BodyErrorKind::UnsupportedType, span)
+                    }
+                }
             }
-            cx.parameters[ordinal] = Option::Some(Parameter { declaration, word })
+            cx.parameters[ordinal] = Option::Some(Parameter { declaration, word, array_len })
             cx.args[ordinal] = Option::Some(Binding {
-                span: declaration.source_name, word, value: quote { 0 }, writable: false,
+                span: declaration.source_name, word, value: quote { 0 }, writable: false, array_len,
             })
             ordinal += 1
         }
@@ -228,7 +248,7 @@ const fn bind_parameters<const N: usize, const P: usize, const V: usize, const E
             let field: Code<PatFields> = quote pat_fields { ${label}: ${pattern} }
             var nested = cx
             nested.args[ordinal] = Option::Some(Binding {
-                span: param.declaration.source_name, word: param.word, value: binding.value(), writable: false,
+                span: param.declaration.source_name, word: param.word, value: binding.value(), writable: false, array_len: param.array_len,
             })
             bind_parameters(nested, entry, root, ordinal + 1, append(patterns, field), effects, payable)
         })
@@ -290,7 +310,10 @@ const fn place_word<const N: usize, const P: usize, const V: usize, const E: usi
     _ cx: Context<N, P, V, E, S>, _ place: Place, _ span: Span,
 ) -> Result<BodyError, Word> {
     match place {
-        Place::Local(binding) => Result::Ok(binding.word),
+        Place::Local(binding) => {
+            if binding.array_len != 0 { return failure(BodyErrorKind::UnsupportedType, span) }
+            Result::Ok(binding.word)
+        }
         Place::State(index) => match cx.words[index] {
             Option::Some(word) => Result::Ok(word),
             Option::None => failure(BodyErrorKind::UnsupportedType, span),
@@ -346,6 +369,59 @@ const fn place_value<const N: usize, const P: usize, const V: usize, const E: us
     }
 }
 
+// The pinned type parser keeps the first numeric token of a dimension but
+// can skip an unsupported expression after it. Admit only a decimal length.
+const fn literal_dimension<const N: usize>(_ src: [u8; N], _ scalar: Span, _ length: u64) -> Result<BodyError, Span> {
+    var pos = skip_space(src, scalar.end())
+    if scalar.len == 0 || pos >= N || src[pos] != b'[' {
+        return failure(BodyErrorKind::UnsupportedType, scalar)
+    }
+    let open = pos
+    pos = skip_space(src, pos + 1)
+    let first = pos
+    var length_read: u256 = 0
+    while pos < N && src[pos] >= b'0' && src[pos] <= b'9' {
+        length_read = length_read * 10 + ((src[pos] - b'0') as u256)
+        pos += 1
+        if length_read > (u64::max() as u256) { break }
+    }
+    let end_digits = pos
+    pos = skip_space(src, pos)
+    if first != end_digits && pos < N && src[pos] == b']' && length > 0
+        && length_read == (length as u256) {
+        return Result::Ok(Span::new(open, pos + 1 - open))
+    }
+    while pos < N && src[pos] != b']' && src[pos] != b';' { pos += 1 }
+    let end = if pos < N && src[pos] == b']' { pos + 1 } else { pos }
+    failure(BodyErrorKind::UnsupportedType, Span::new(open, end - open))
+}
+
+const fn skip_space<const N: usize>(_ src: [u8; N], _ start: usize) -> usize {
+    var pos = start
+    while pos < N && (src[pos] == b' ' || src[pos] == 9 || src[pos] == 10 || src[pos] == 13) {
+        pos += 1
+    }
+    pos
+}
+
+const fn indexed_binding<const N: usize, const P: usize, const V: usize, const E: usize, const S: usize>(
+    _ cx: Context<N, P, V, E, S>, _ id: u16, _ at: Span,
+) -> Result<BodyError, Binding> {
+    if id == 0 || (id as usize) >= cx.ast.expr_count {
+        return failure(BodyErrorKind::UnsupportedExpression, at)
+    }
+    let base = cx.ast.exprs[id as usize]
+    if base.kind != ExprKind::Ident { return failure(BodyErrorKind::UnsupportedExpression, base.span) }
+    match lookup(cx, base.span) {
+        Result::Ok(Place::Local(binding)) => {
+            if binding.array_len != 0 { return Result::Ok(binding) }
+            failure(BodyErrorKind::UnsupportedType, base.span)
+        }
+        Result::Ok(Place::State(_)) => failure(BodyErrorKind::UnsupportedType, base.span),
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
 const fn literal<const N: usize>(_ src: [u8; N], _ span: Span, _ word: Word) -> Result<BodyError, Code<Expr>> {
     if word.width == 0 { return failure(BodyErrorKind::TypeMismatch, span) }
     let limit = u256::max() >> (256 - (word.width as u256))
@@ -364,11 +440,22 @@ const fn literal<const N: usize>(_ src: [u8; N], _ span: Span, _ word: Word) -> 
         literal_value })
 }
 
-const fn binary(_ op: TokKind, _ lhs: Code<Expr>, _ rhs: Code<Expr>, _ span: Span) -> Result<BodyError, Code<Expr>> {
+const fn binary(_ op: TokKind, _ lhs: Code<Expr>, _ rhs: Code<Expr>, _ span: Span, _ wrapping: bool) -> Result<BodyError, Code<Expr>> {
+    if wrapping {
+        match op {
+            TokKind::Plus | TokKind::PlusEq => return Result::Ok(quote { (${lhs}).wrapping_add(${rhs}) }),
+            TokKind::Minus | TokKind::MinusEq => return Result::Ok(quote { (${lhs}).wrapping_sub(${rhs}) }),
+            TokKind::Star | TokKind::StarEq => return Result::Ok(quote { (${lhs}).wrapping_mul(${rhs}) }),
+            TokKind::StarStar => return Result::Ok(quote { (${lhs}).wrapping_pow(${rhs}) }),
+            _ => (),
+        }
+    }
+    // Unsigned division and remainder still trap on zero inside unchecked blocks.
     match op {
         TokKind::Plus | TokKind::PlusEq => Result::Ok(quote { ${lhs} + ${rhs} }),
         TokKind::Minus | TokKind::MinusEq => Result::Ok(quote { ${lhs} - ${rhs} }),
         TokKind::Star | TokKind::StarEq => Result::Ok(quote { ${lhs} * ${rhs} }),
+        TokKind::StarStar => Result::Ok(quote { ${lhs} ** ${rhs} }),
         TokKind::Slash | TokKind::SlashEq => Result::Ok(quote { ${lhs} / ${rhs} }),
         TokKind::Percent | TokKind::PercentEq => Result::Ok(quote { ${lhs} % ${rhs} }),
         TokKind::Amp | TokKind::AmpEq => Result::Ok(quote { ${lhs} & ${rhs} }),
@@ -405,6 +492,10 @@ const fn hint<const N: usize, const P: usize, const V: usize, const E: usize, co
                 Result::Ok(word) => Option::Some(word),
                 Result::Err(_) => Option::None,
             },
+            Result::Err(_) => Option::None,
+        },
+        ExprKind::Index => match indexed_binding(cx, node.lhs, node.span) {
+            Result::Ok(binding) => Option::Some(binding.word),
             Result::Err(_) => Option::None,
         },
         ExprKind::Unary => hint(cx, node.lhs),
@@ -450,6 +541,33 @@ const fn emit_expr<const N: usize, const P: usize, const V: usize, const E: usiz
             if word.width != expected.width { return failure(BodyErrorKind::TypeMismatch, node.span) }
             Result::Ok(place_value(cx, place, word, mut effects))
         }
+        ExprKind::Index => {
+            let binding = match indexed_binding(cx, node.lhs, node.span) {
+                Result::Ok(binding) => binding,
+                Result::Err(error) => return Result::Err(error),
+            }
+            if binding.word.width != expected.width {
+                return failure(BodyErrorKind::TypeMismatch, node.span)
+            }
+            let index_word = match hint(cx, node.rhs) {
+                Option::Some(word) => word,
+                Option::None => wide_word(),
+            }
+            if index_word.width == 0 { return failure(BodyErrorKind::TypeMismatch, node.span) }
+            let subscript = match emit_expr(cx, node.rhs, index_word, node.span, mut effects) {
+                Result::Ok(value) => value,
+                Result::Err(error) => return Result::Err(error),
+            }
+            let array = binding.value
+            let length = binding.array_len as u256
+            Result::Ok(quote {
+                {
+                    let index = ${subscript} as u256
+                    if index >= ${length} { core::panic_code(0x32) }
+                    ${array}[index as usize]
+                }
+            })
+        }
         ExprKind::Unary => {
             let value = match emit_expr(cx, node.lhs, expected, node.span, mut effects) {
                 Result::Ok(value) => value,
@@ -489,7 +607,7 @@ const fn emit_expr<const N: usize, const P: usize, const V: usize, const E: usiz
                 Result::Ok(value) => value,
                 Result::Err(error) => return Result::Err(error),
             }
-            binary(node.op, left, right, node.span)
+            binary(node.op, left, right, node.span, cx.wrapping)
         }
         ExprKind::Ternary => {
             let cond = match emit_expr(cx, node.lhs, boolean(), node.span, mut effects) {
@@ -541,7 +659,7 @@ const fn assignment<const N: usize, const P: usize, const V: usize, const E: usi
     } else {
         if word.width == 0 { return failure(BodyErrorKind::TypeMismatch, node.span) }
         let left = place_value(cx, place, word, mut effects)
-        match binary(node.op, left, right, node.span) {
+        match binary(node.op, left, right, node.span, cx.wrapping) {
             Result::Ok(value) => value,
             Result::Err(error) => return Result::Err(error),
         }
@@ -625,7 +743,7 @@ const fn emit_list<const N: usize, const P: usize, const V: usize, const E: usiz
             if cx.planning {
                 var nested = cx
                 nested.locals[cx.local_count] = Option::Some(Binding {
-                    span: node.span, word, value: quote { 0 }, writable: true,
+                    span: node.span, word, value: quote { 0 }, writable: true, array_len: 0,
                 })
                 nested.local_count += 1
                 return emit_list(nested, node.next, mut effects)
@@ -635,7 +753,7 @@ const fn emit_list<const N: usize, const P: usize, const V: usize, const E: usiz
             let scoped = bind_local(name, |binding| {
                 var nested = cx
                 nested.locals[cx.local_count] = Option::Some(Binding {
-                    span: node.span, word, value: binding.value(), writable: true,
+                    span: node.span, word, value: binding.value(), writable: true, array_len: 0,
                 })
                 nested.local_count += 1
                 let pattern = binding.pattern()
@@ -667,8 +785,16 @@ const fn emit_statement<const N: usize, const P: usize, const V: usize, const E:
     }
     let node = cx.ast.stmts[id as usize]
     match node.kind {
-        StmtKind::Block => {
-            let inner = match emit_list(cx, node.body, mut effects) {
+        StmtKind::Block | StmtKind::UncheckedBlock => {
+            var nested = cx
+            if node.kind == StmtKind::UncheckedBlock { nested.wrapping = true }
+            let first = if node.kind == StmtKind::UncheckedBlock {
+                if node.body == 0 || (node.body as usize) >= cx.ast.stmt_count {
+                    return failure(BodyErrorKind::UnsupportedStatement, node.span)
+                }
+                cx.ast.stmts[node.body as usize].body
+            } else { node.body }
+            let inner = match emit_list(nested, first, mut effects) {
                 Result::Ok(code) => code,
                 Result::Err(error) => return Result::Err(error),
             }
