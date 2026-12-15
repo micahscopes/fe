@@ -334,6 +334,7 @@ pub(crate) enum MetaExternIntrinsic {
     CloseScopedBinding,
     Ident,
     IdentOf,
+    StringLiteral,
     FieldName,
     VariantName,
     TypeOf,
@@ -465,6 +466,10 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Ident))
     } else if lib_func_matches(db, func, "core::meta::ident_of") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::IdentOf))
+    } else if lib_func_matches(db, func, "core::meta::string_literal") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::StringLiteral,
+        ))
     } else if lib_func_matches(db, func, "core::meta::field_name") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::FieldName))
     } else if lib_func_matches(db, func, "core::meta::variant_name") {

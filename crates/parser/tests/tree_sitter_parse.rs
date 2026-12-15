@@ -1844,6 +1844,76 @@ fn tree_sitter_agrees_on_message_variant_and_receiver_arm_quotations() {
     #[selector = 1]
     Inc { x: u256 } -> u256,
 }
+contract Counter {
+    recv {
+        CounterMsg::Inc { x } -> u256 { x }
+    }
+}
+fn msg_variants() {}
+fn recv_arms() {}"#,
+            &[][..],
+            0,
+        ),
+    ];
+
+    for (source, bodies, spread_count) in cases {
+        let (green, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let root = SyntaxNode::new_root(green);
+        let native_bodies: Vec<_> = root
+            .descendants()
+            .filter(|node| node.kind() == SyntaxKind::QuoteExpr)
+            .flat_map(|node| node.children())
+            .filter_map(|node| match node.kind() {
+                SyntaxKind::MsgVariantList => Some("msg_variant_list"),
+                SyntaxKind::RecvArmList => Some("recv_arm_list"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(native_bodies, bodies, "{source}");
+        let native_spreads = root
+            .descendants_with_tokens()
+            .filter(|element| element.kind() == SyntaxKind::Dot2)
+            .count();
+        assert_eq!(native_spreads, spread_count, "{source}");
+
+        let tree = parser.parse(source, None).unwrap();
+        let mut errors = Vec::new();
+        collect_errors(tree.root_node(), source, &mut errors);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let mut found_bodies = Vec::new();
+        let mut found_spreads = 0;
+        let mut pending = vec![tree.root_node()];
+        while let Some(node) = pending.pop() {
+            if node.kind() == "quote_expression"
+                && let Some(body) = node.child_by_field_name("body")
+                && matches!(body.kind(), "msg_variant_list" | "recv_arm_list")
+            {
+                found_bodies.push(body.kind());
+            }
+            if node.kind() == "quote_splice" && node.child_by_field_name("spread").is_some() {
+                found_spreads += 1;
+            }
+            let mut cursor = node.walk();
+            pending.extend(node.children(&mut cursor));
+        }
+        found_bodies.sort_unstable();
+        assert_eq!(found_bodies, bodies, "{source}");
+        assert_eq!(found_spreads, spread_count, "{source}");
+    }
+
+    for source in [
+        "msg CounterMsg { ${..variants} }",
+        "contract Counter { recv { ${..arms} } }",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(!errors.is_empty(), "native parser accepted {source}");
+        assert!(
+            !parse_errors(&mut parser, source).is_empty(),
+            "tree-sitter accepted {source}"
+        );
+    }
+}
 
 #[test]
 fn tree_sitter_agrees_on_uses_statement_and_pattern_field_lists() {
@@ -1923,81 +1993,16 @@ fn tree_sitter_agrees_on_scoped_var_pattern_quotes() {
         let root = SyntaxNode::new_root(green);
         assert!(root.descendants().any(|node| {
             node.kind() == SyntaxKind::LetStmt
-                && node.children().any(|child| child.kind() == SyntaxKind::QuoteHolePat)
+                && node
+                    .children()
+                    .any(|child| child.kind() == SyntaxKind::QuoteHolePat)
         }));
         let tree = parser.parse(source, None).unwrap();
         let root = tree.root_node();
         assert!(!root.has_error(), "{source}: {}", root.to_sexp());
-        assert!(root.to_sexp().contains("(let_statement name: (quote_splice"));
-    }
-}
-contract Counter {
-    recv {
-        CounterMsg::Inc { x } -> u256 { x }
-    }
-}
-fn msg_variants() {}
-fn recv_arms() {}"#,
-            &[][..],
-            0,
-        ),
-    ];
-
-    for (source, bodies, spread_count) in cases {
-        let (green, errors) = parse_source_file(source, RecoveryMode::NoRecover);
-        assert!(errors.is_empty(), "{source}: {errors:?}");
-        let root = SyntaxNode::new_root(green);
-        let native_bodies: Vec<_> = root
-            .descendants()
-            .filter(|node| node.kind() == SyntaxKind::QuoteExpr)
-            .flat_map(|node| node.children())
-            .filter_map(|node| match node.kind() {
-                SyntaxKind::MsgVariantList => Some("msg_variant_list"),
-                SyntaxKind::RecvArmList => Some("recv_arm_list"),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(native_bodies, bodies, "{source}");
-        let native_spreads = root
-            .descendants_with_tokens()
-            .filter(|element| element.kind() == SyntaxKind::Dot2)
-            .count();
-        assert_eq!(native_spreads, spread_count, "{source}");
-
-        let tree = parser.parse(source, None).unwrap();
-        let mut errors = Vec::new();
-        collect_errors(tree.root_node(), source, &mut errors);
-        assert!(errors.is_empty(), "{source}: {errors:?}");
-        let mut found_bodies = Vec::new();
-        let mut found_spreads = 0;
-        let mut pending = vec![tree.root_node()];
-        while let Some(node) = pending.pop() {
-            if node.kind() == "quote_expression"
-                && let Some(body) = node.child_by_field_name("body")
-                && matches!(body.kind(), "msg_variant_list" | "recv_arm_list")
-            {
-                found_bodies.push(body.kind());
-            }
-            if node.kind() == "quote_splice" && node.child_by_field_name("spread").is_some() {
-                found_spreads += 1;
-            }
-            let mut cursor = node.walk();
-            pending.extend(node.children(&mut cursor));
-        }
-        found_bodies.sort_unstable();
-        assert_eq!(found_bodies, bodies, "{source}");
-        assert_eq!(found_spreads, spread_count, "{source}");
-    }
-
-    for source in [
-        "msg CounterMsg { ${..variants} }",
-        "contract Counter { recv { ${..arms} } }",
-    ] {
-        let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
-        assert!(!errors.is_empty(), "native parser accepted {source}");
         assert!(
-            !parse_errors(&mut parser, source).is_empty(),
-            "tree-sitter accepted {source}"
+            root.to_sexp()
+                .contains("(let_statement name: (quote_splice")
         );
     }
 }

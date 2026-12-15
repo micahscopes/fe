@@ -1,10 +1,11 @@
 //! Compose checked Classic Solidity declarations from one parsed contract.
 
 use classic_sol_dsl::ParsedFullUnit
-use core::meta::{Code, Fields, Item, MsgVariants, append, empty}
+use core::meta::{Code, Fields, Item, MsgVariants, append, empty, string_literal}
 use ingot::bodies::translate_arms
 use ingot::entries::{EntryErrorKind, describe_entries}
 use ingot::storage::fold_storage
+use std::abi::sol
 
 pub const fn generate_contract<
     const N: usize,
@@ -62,25 +63,25 @@ pub const fn generate_contract<
         }
 
         let variant = entry.variant
-        let selector = entry.selector
+        let signature = string_literal(entry.signature.bytes, 0, entry.signature.len)
         let reply = entry.reply
         let has_params = entry.param_count != 0
         let has_reply = full.unit.target.functions[entry.function_index as usize].ret_count != 0
         let item = match (has_params, has_reply) {
             (false, false) => quote msg_variants {
-                #[selector = ${selector}]
+                #[selector = sol(${signature})]
                 ${variant},
             },
             (false, true) => quote msg_variants {
-                #[selector = ${selector}]
+                #[selector = sol(${signature})]
                 ${variant} -> ${reply},
             },
             (true, false) => quote msg_variants {
-                #[selector = ${selector}]
+                #[selector = sol(${signature})]
                 ${variant} { ${..params} },
             },
             (true, true) => quote msg_variants {
-                #[selector = ${selector}]
+                #[selector = sol(${signature})]
                 ${variant} { ${..params} } -> ${reply},
             },
         }

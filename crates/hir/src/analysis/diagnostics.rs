@@ -247,7 +247,7 @@ impl RequirementFailure<'_> {
                 "constant evaluation exceeded its recursion limit"
             }
             Self::Evaluation(EvaluationStop::RecursiveConst) => "recursive constant evaluation",
-            Self::Evaluation(EvaluationStop::NonConstCall) => {
+            Self::Evaluation(EvaluationStop::NonConstCall(_)) => {
                 "constant evaluation reached a function that is not a `const fn`"
             }
             Self::Evaluation(EvaluationStop::BodyCheck(_)) => {
@@ -4370,6 +4370,13 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         db,
                     ),
                 };
+                if let RequirementFailure::Evaluation(EvaluationStop::NonConstCall(Some(func))) = reason {
+                    diag.sub_diagnostics.push(SubDiagnostic::new(
+                        LabelStyle::Secondary,
+                        "selected implementation is not a `const fn`".into(),
+                        crate::hir_def::CallableDef::Func(*func).name_span().resolve(db),
+                    ));
+                }
                 if let Some(ty) = inferred {
                     diag.notes.push(format!(
                         "the type `{}` is inferred here",

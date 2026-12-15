@@ -256,7 +256,7 @@ pub const fn write_canonical_type<const N: usize, const TCAP: usize, const BCAP:
     _ len: mut usize,
 ) -> bool {
     let idx = tid as usize
-    if idx >= arena.count {
+    if idx >= arena.count || idx >= TCAP {
         return false
     }
     let node = arena.nodes[idx]
@@ -284,13 +284,13 @@ pub const fn write_canonical_type<const N: usize, const TCAP: usize, const BCAP:
         TypeTag::DynBytes => buf_push_bytes(mut buf, mut len, b"bytes"),
         TypeTag::DynString => buf_push_bytes(mut buf, mut len, b"string"),
         TypeTag::DynArray => {
-            if !write_canonical_type(src, arena, node.child0, mut buf, mut len) {
+            if (node.child0 as usize) >= idx || !write_canonical_type(src, arena, node.child0, mut buf, mut len) {
                 return false
             }
             buf_push_bytes(mut buf, mut len, b"[]")
         }
         TypeTag::FixedArray => {
-            if !write_canonical_type(src, arena, node.child0, mut buf, mut len) {
+            if (node.child0 as usize) >= idx || !write_canonical_type(src, arena, node.child0, mut buf, mut len) {
                 return false
             }
             if !buf_push(mut buf, mut len, b'[') {
@@ -303,6 +303,9 @@ pub const fn write_canonical_type<const N: usize, const TCAP: usize, const BCAP:
         }
         TypeTag::FnPtr => buf_push_bytes(mut buf, mut len, b"function"),
         TypeTag::User => {
+            if node.span.start > N || node.span.len > N - node.span.start {
+                return false
+            }
             var i: usize = 0
             while i < node.span.len {
                 if !buf_push(mut buf, mut len, src[node.span.start + i]) {

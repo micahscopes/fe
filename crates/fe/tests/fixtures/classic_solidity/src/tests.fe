@@ -13,6 +13,8 @@ use ingot::keccak::{keccak256_bytes, keccak256_selector}
 use ingot::layout::{build_selector_table, compute_storage_layout}
 use ingot::kernel_ir::{
     ContractKind,
+    KParam,
+    canonical_signature,
     Mutability,
     Visibility,
     compute_event_topic0,
@@ -20,7 +22,7 @@ use ingot::kernel_ir::{
 }
 use ingot::lexer::{LexErrorKind, TokKind, lex_solidity}
 use ingot::parser::{ParseErrorKind, parse_solidity_full, parse_solidity_unit}
-use ingot::span::span_eq_bytes
+use ingot::span::{Span, span_eq_bytes}
 use ingot::types::{TypeArena, TypeTag, parse_scalar_type, write_canonical_type}
 
 const SRC_ERC20: [u8; 594] = b"pragma solidity ^0.8.33;
@@ -180,6 +182,44 @@ fn test_over_128_byte_canonical_signature() {
     // Exact Keccak-256 selector for the 140-byte canonical signature (>128 B):
     // settleBatchWithExtendedCanonicalSignature(address,address,uint256,uint256,bytes32,bytes32,uint256[2][3],bytes4[],bytes,string,bool,int24)
     assert(sel == 0x4747121c)
+    match canonical_signature(src, unit.types, unit.params, f.name, f.param_start, f.param_count) {
+        Option::Some(signature) => {
+            assert(signature.len > 128)
+            assert(span_eq_bytes(
+                signature.bytes,
+                Span::new(0, signature.len),
+                b"settleBatchWithExtendedCanonicalSignature(address,address,uint256,uint256,bytes32,bytes32,uint256[2][3],bytes4[],bytes,string,bool,int24)",
+            ))
+            assert(keccak256_selector(signature.bytes, signature.len) == sel)
+        }
+        Option::None => assert(false),
+    }
+}
+
+#[test]
+fn test_canonical_signature_refuses_out_of_range_input() {
+    let src: [u8; 512] = [b'a'; 512]
+    let types: TypeArena<1> = TypeArena::empty()
+    let params: [KParam; 1] = [KParam::empty(); 1]
+    match canonical_signature(src, types, params, Span::new(0, 510), 0, 0) {
+        Option::Some(signature) => {
+            assert(signature.len == 512)
+            assert(signature.bytes[510] == b'(' && signature.bytes[511] == b')')
+        }
+        Option::None => assert(false),
+    }
+    match canonical_signature(src, types, params, Span::new(0, 511), 0, 0) {
+        Option::None => (),
+        Option::Some(_) => assert(false),
+    }
+    match canonical_signature(src, types, params, Span::new(512, 1), 0, 0) {
+        Option::None => (),
+        Option::Some(_) => assert(false),
+    }
+    match canonical_signature(src, types, params, Span::new(0, 1), 1, 1) {
+        Option::None => (),
+        Option::Some(_) => assert(false),
+    }
 }
 
 #[test]

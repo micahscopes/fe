@@ -187,3 +187,150 @@ quote {}
         "{report}"
     );
 }
+
+#[test]
+fn scoped_receiver_rejects_unused_wrong_result_category() {
+    let (mut db, file) = setup("quote {}");
+    let url = file.url(&db).unwrap();
+    let file = db.workspace().update(
+        &mut db,
+        url,
+        format!(
+            r#"{PRELUDE}
+const fn wrong() -> Code<Expr> {{
+    bind_param(ident_of([120]), |x| x.value())
+}}
+"#
+        ),
+    );
+    let diagnostics = errors(&db, file);
+    let report = db.format_complete_diagnostics(&diagnostics);
+    assert!(report.contains("ParamResult"), "{report}");
+}
+
+#[test]
+fn scoped_receiver_requires_an_active_declaration_in_item_code() {
+    let (mut db, file) = setup(
+        r#"
+bind_param(ident_of([120]), |x| quote {
+    #[cfg(target = "wasm")]
+    pub contract Disabled {
+        recv messages::Api {
+            Read { amount: ${x.pattern()}, enabled: _ } -> u256 { 0 }
+            Other {} -> u256 { 0 }
+        }
+    }
+})
+"#,
+    );
+    fe_driver::project_target::set_target(&mut db, common::compilation::Target::Evm);
+    let report = prepare_file(&mut db, file)
+        .expect_err("an inactive declaration cannot close a receiver binding")
+        .located(&db);
+    assert!(
+        report.contains("closed receiver binding did not declare a receiver arm parameter"),
+        "{report}"
+    );
+}
+
+#[test]
+fn scoped_receiver_warm_edit_matches_fresh_placement() {
+    use hir::span::LazySpan;
+
+    fn source(label: u8, first: &str, second: &str, request_first: bool) -> String {
+        let (before, after) = if request_first {
+            ("pub mod result with (Generator)", "")
+        } else {
+            ("", "pub mod result with (Generator)")
+        };
+        format!(
+            r#"{before}
+{PRELUDE}
+impl Generate for Generator {{
+    const fn generate() -> Code<Item> {{
+        let arms: Code<core::meta::RecvArms> = bind_param(ident_of([{label}]), |x| quote recv_arms {{
+            Read {{ amount: ${{x.pattern()}}, enabled: _ }} -> u256 {{ ${{x.value()}} }}
+            Other {{}} -> u256 {{ 0 }}
+        }})
+        quote {{
+            pub contract {first} {{ recv messages::Api {{ ${{..arms}} }} }}
+            pub contract {second} {{ recv messages::Api {{ ${{..arms}} }} }}
+        }}
+    }}
+}}
+{after}"#
+        )
+    }
+
+    fn snapshot(db: &DriverDataBase, file: File) -> Vec<(String, String, parser::TextRange)> {
+        let diagnostics = errors(db, file);
+        assert!(
+            diagnostics.is_empty(),
+            "{}",
+            db.format_complete_diagnostics(&diagnostics)
+        );
+        db.top_mod(file).all_contracts(db).iter().copied().map(|contract| {
+            let recv = &contract.recvs(db).data(db)[0];
+            let arm = &recv.arms.data(db)[0];
+            let Partial::Present(Pat::Record(_, fields)) = arm.pat.data(db, arm.body) else {
+                panic!("expected record receiver pattern");
+            };
+            let pat = fields[0].pat;
+            let Partial::Present(Pat::Path(Partial::Present(path), _)) = pat.data(db, arm.body) else {
+                panic!("expected generated parameter");
+            };
+            let name = path.as_ident(db).unwrap();
+            let (diagnostics, typed) = check_contract_recv_arm_body(db, contract, 0, 0);
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            let binding = typed.pat_binding(pat).unwrap();
+            let paths: Vec<_> = arm.body.exprs(db).iter().filter_map(|(id, expr)| {
+                matches!(expr, Partial::Present(Expr::Path(Partial::Present(path))) if path.as_ident(db) == Some(name))
+                    .then_some(typed.expr_prop(db, id).binding)
+            }).collect();
+            assert_eq!(paths, [Some(binding)]);
+            let definition = pat.span(arm.body).resolve(db).unwrap();
+            assert_eq!(definition.file, file);
+            (contract.name(db).unwrap().data(db).to_owned(), name.data(db).to_owned(), definition.range)
+        }).collect()
+    }
+
+    fn prepare(db: &mut DriverDataBase, source: String) -> File {
+        let file = db.workspace().update(
+            db,
+            Url::parse("file:///scoped-receiver-warm.fe").unwrap(),
+            source,
+        );
+        assert!(prepare_file(db, file).unwrap_or_else(|err| panic!("{}", err.located(db))));
+        file
+    }
+
+    let (mut warm, _) = setup("quote {}");
+    let initial = prepare(&mut warm, source(120, "Left", "Right", false));
+    let initial = snapshot(&warm, initial);
+    assert_eq!(
+        initial
+            .iter()
+            .map(|item| (item.0.as_str(), item.1.as_str()))
+            .collect::<Vec<_>>(),
+        [("Left", "x"), ("Right", "x"),]
+    );
+    let edited = source(121, "Right", "Left", true);
+    let updated = prepare(&mut warm, edited.clone());
+    let (mut fresh, _) = setup("quote {}");
+    let fresh_file = prepare(&mut fresh, edited.clone());
+    let updated = snapshot(&warm, updated);
+    assert_eq!(updated, snapshot(&fresh, fresh_file));
+    assert_eq!(
+        updated
+            .iter()
+            .map(|item| (item.0.as_str(), item.1.as_str()))
+            .collect::<Vec<_>>(),
+        [("Right", "y"), ("Left", "y"),]
+    );
+    for (_, _, range) in updated {
+        assert_eq!(
+            &edited[usize::from(range.start())..usize::from(range.end())],
+            "${x.pattern()}"
+        );
+    }
+}

@@ -929,14 +929,30 @@ fn evaluation_error<'db>(
         | CtfeError::CalleeError { .. } => return fallback,
     };
 
-    match resolve_origin_span(owner, origin) {
+    let mut failure = match resolve_origin_span(owner, origin) {
         Some(span) => GenerationError::simple(
             span.file.url(db).unwrap_or(fallback.file),
             span.range,
             cause,
         ),
         None => GenerationError { cause, ..fallback },
+    };
+    if let CtfeError::NonConstCall {
+        implementation: Some(func),
+        ..
+    } = error
+        && let Some(span) = hir::hir_def::CallableDef::Func(*func)
+            .name_span()
+            .resolve(db)
+        && let Some(file) = span.file.url(db)
+    {
+        failure.details.related.push((
+            file,
+            span.range,
+            "selected implementation is not a `const fn`".into(),
+        ));
     }
+    failure
 }
 
 struct FileRequests {
