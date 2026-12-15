@@ -152,6 +152,28 @@ impl<'db> Pat<'db> {
         use common::generation::{FrozenCode, FrozenCodeKind, FrozenDeclKind, FrozenTy};
         let db = ctxt.f_ctxt.db();
         match code {
+            FrozenCode::ReceiverBinding {
+                depth,
+                label,
+                declaration: true,
+            } => {
+                match ctxt.f_ctxt.lower_receiver_binding(
+                    *depth,
+                    &label.spelling,
+                    true,
+                    ctxt.receiver_site.map(|pattern| (ctxt.id, pattern)),
+                    origin_ast.syntax().text_range(),
+                ) {
+                    Some(name) => ctxt.push_pat(
+                        Pat::Path(
+                            Partial::Present(PathId::from_ident(db, name)),
+                            BindingMarker::Plain,
+                        ),
+                        HirOrigin::raw(origin_ast),
+                    ),
+                    None => ctxt.push_missing_pat(),
+                }
+            }
             FrozenCode::TypePat { ty, slot } => match ty {
                 FrozenTy::Tuple(elems) => {
                     let pats = (0..elems.len())

@@ -42,8 +42,10 @@ impl<'db> ContractRecvArm<'db> {
         };
         let id = ctxt.joined_id(variant);
         let mut body_ctxt = BodyCtxt::new(ctxt, id);
+        body_ctxt.receiver_site = Some(true);
 
         let pat = Pat::lower_ast_opt(&mut body_ctxt, ast.pat());
+        body_ctxt.receiver_site = Some(false);
         let lets = body_ctxt.lower_field_lets(pat, ast.pat());
         let body_ast = ast
             .body()

@@ -601,6 +601,26 @@ impl<'db> Expr<'db> {
         use common::generation::{FrozenCode, FrozenCodeKind, FrozenDeclKind, FrozenTy};
         let db = ctxt.f_ctxt.db();
         match code {
+            FrozenCode::ReceiverBinding {
+                depth,
+                label,
+                declaration: false,
+            } => {
+                let origin = HirOrigin::raw(origin_ast);
+                match ctxt.f_ctxt.lower_receiver_binding(
+                    *depth,
+                    &label.spelling,
+                    false,
+                    ctxt.receiver_site.map(|pattern| (ctxt.id, pattern)),
+                    origin_ast.syntax().text_range(),
+                ) {
+                    Some(name) => ctxt.push_expr(
+                        Self::Path(Partial::Present(PathId::from_ident(db, name))),
+                        origin,
+                    ),
+                    None => ctxt.push_invalid_expr(origin),
+                }
+            }
             FrozenCode::FieldBinding { field, slot } => {
                 let ident = super::field_binding_ident(db, *slot, field.index);
                 let expr = ctxt.push_expr(

@@ -67,7 +67,21 @@ impl Seed for Params {}
 impl Seed for Fields {}
 impl Seed for Variants {}
 
+/// Prototype: bind one local in a generated receiver pattern.
+pub const fn bind_param<F: Fn(Code<Pat>, Code<Expr>) -> Code<Item>>(
+    _ label: Ident,
+    _ body: F,
+) -> Code<Item> uses F::E {
+    let pat = open_recv_binding(label)
+    let use_ = recv_binding_expr(pat)
+    close_recv_binding(pat, body(pat, use_))
+}
+
 extern {
+    const fn open_recv_binding(_ label: Ident) -> Code<Pat>
+    const fn recv_binding_expr(_ pat: Code<Pat>) -> Code<Expr>
+    const fn close_recv_binding(_ pat: Code<Pat>, _ result: Code<Item>) -> Code<Item>
+
     /// Check the half-open byte interval for one Fe identifier.
     pub const fn ident<const N: usize>(_ bytes: [u8; N], _ start: usize, _ end: usize) -> Ident
     /// Check the entire byte array for one Fe identifier.

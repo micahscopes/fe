@@ -594,6 +594,7 @@ pub(super) struct FileLowerCtxt<'db> {
     next_static_assert_idx: u32,
     diagnostics: Vec<LowerDiagnostic>,
     next_quote_frame_id: usize,
+    receiver_bindings: Vec<generated::ReceiverBinding<'db>>,
     pub(super) quote_frames: Vec<generated::ActiveQuoteFrame<'db>>,
     /// The derive header whose members are being lowered: the only binders a
     /// frozen type may name.
@@ -888,6 +889,7 @@ impl<'db> FileLowerCtxt<'db> {
             next_static_assert_idx: 0,
             diagnostics: Vec::new(),
             next_quote_frame_id: 0,
+            receiver_bindings: Vec::new(),
             quote_frames: Vec::new(),
             derive_header: None,
             module_request: None,
@@ -903,6 +905,7 @@ impl<'db> FileLowerCtxt<'db> {
             next_static_assert_idx: 0,
             diagnostics: Vec::new(),
             next_quote_frame_id: 0,
+            receiver_bindings: Vec::new(),
             quote_frames: Vec::new(),
             derive_header: None,
             module_request: None,

@@ -197,6 +197,16 @@ pub enum FrozenHoleValue {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FrozenCode {
+    /// A locally closed receiver binder. Its installation gets its own identity.
+    BindReceiver {
+        body: Box<FrozenCode>,
+    },
+    /// A reference counted outward from the nearest enclosing `BindReceiver`.
+    ReceiverBinding {
+        depth: usize,
+        label: FrozenIdent,
+        declaration: bool,
+    },
     Template {
         kind: FrozenCodeKind,
         quote_file: Url,
@@ -261,6 +271,13 @@ impl FrozenCode {
     pub fn kind(&self) -> FrozenCodeKind {
         match self {
             Self::Template { kind, .. } | Self::Empty { kind } | Self::Concat { kind, .. } => *kind,
+            Self::BindReceiver { .. } => FrozenCodeKind::Item,
+            Self::ReceiverBinding {
+                declaration: true, ..
+            } => FrozenCodeKind::Pat,
+            Self::ReceiverBinding {
+                declaration: false, ..
+            } => FrozenCodeKind::Expr,
             Self::InitList(_) => FrozenCodeKind::Init,
             Self::ConstructType { .. }
             | Self::ConstructVariant { .. }
