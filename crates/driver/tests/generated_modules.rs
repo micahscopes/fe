@@ -1365,3 +1365,94 @@ fn signature_fragment_requires_a_trait_destination() {
         &[NUMBER_REQUEST],
     );
 }
+
+#[test]
+fn generated_recv_shorthand_uses_its_message_path() {
+    let decoy = r#"pub msg CounterMsg {
+    #[selector = 1]
+    Inc { other: u256 } -> u256,
+    #[selector = 3]
+    Missing { x: u256 } -> u256,
+}"#;
+    let declarations = r#"pub msg CounterMsg {
+    #[selector = 2]
+    Inc { x: u256 } -> u256,
+}
+pub contract Counter {
+    mut count: u256,
+    recv CounterMsg {
+        Inc { x } -> u256 uses (mut count) {
+            count += x
+            count
+        }
+    }
+}"#;
+    let generated = |items| module_expression(&format!("quote {{\n{items}\n}}"), decoy, "");
+    let authored = |items| format!("{decoy}\npub mod numbers {{\n{items}\n}}");
+    let qualified = declarations.replace("Inc { x }", "CounterMsg::Inc { x }");
+    for (case, source, generated) in [
+        ("recv_shorthand_written", authored(declarations), false),
+        ("recv_shorthand_quoted", generated(declarations), true),
+        ("recv_qualified_quoted", generated(qualified.as_str()), true),
+    ] {
+        let mut db = new_db();
+        let file = load(&mut db, case, &source);
+        assert_eq!(prepare_file(&mut db, file).unwrap(), generated);
+        assert_checked(&db, file);
+
+        let top = db.top_mod(file);
+        let contracts = top.all_contracts(&db);
+        let [contract] = contracts.as_slice() else {
+            panic!("{case}: expected one contract");
+        };
+        let message = top
+            .all_mods(&db)
+            .into_iter()
+            .find(|module| module.name(&db).to_opt().unwrap().data(&db) == "numbers")
+            .unwrap()
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                ItemKind::Mod(module)
+                    if module.name(&db).to_opt().unwrap().data(&db) == "CounterMsg" =>
+                {
+                    Some(module)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let recv = contract.recv(&db, 0).unwrap();
+        let mut arms = recv.arms(&db);
+        let arm = arms.next().unwrap();
+        assert!(arms.next().is_none(), "{case}");
+        let variant = arm.resolution(&db).variant.unwrap().variant_struct;
+        assert_eq!(variant.name(&db).to_opt().unwrap().data(&db), "Inc");
+        assert_eq!(variant.scope().parent(&db), Some(message.scope()));
+    }
+
+    let missing = declarations.replace("Inc { x }", "Missing { x }");
+    assert_ordinary_error(
+        "recv_missing_shorthand_variant",
+        &generated(missing.as_str()),
+        &authored(missing.as_str()),
+        Some(("8-0042", "Missing { x }")),
+    );
+
+    let hidden = r#"pub mod vault {
+    msg Hidden {
+        #[selector = 2]
+        Inc { x: u256 } -> u256,
+    }
+}"#;
+    let hidden_contract = declarations
+        .split_once("pub contract")
+        .unwrap()
+        .1
+        .replace("recv CounterMsg", "recv ingot::vault::Hidden");
+    let hidden_contract = format!("pub contract{hidden_contract}");
+    assert_ordinary_error(
+        "recv_shorthand_private_message",
+        &module_expression(&format!("quote {{ {hidden_contract} }}"), hidden, ""),
+        &format!("{hidden}\npub mod numbers {{ {hidden_contract} }}"),
+        Some(("2-0003", "Hidden")),
+    );
+}

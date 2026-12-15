@@ -90,7 +90,14 @@ impl<'db> PathId<'db> {
                         generic_args,
                     };
                     if is_bound {
-                        let local_quote_origin = segments.peek().is_some().then_some(origin);
+                        // A named recv path also qualifies its shorthand arm paths.
+                        let qualifies_arm = seg
+                            .syntax()
+                            .parent()
+                            .and_then(|path| path.parent())
+                            .is_some_and(|owner| ast::ContractRecv::cast(owner).is_some());
+                        let local_quote_origin =
+                            (segments.peek().is_some() || qualifies_arm).then_some(origin);
                         path = Some(Self::intern(db, kind, None, local_quote_origin, false));
                         continue;
                     }

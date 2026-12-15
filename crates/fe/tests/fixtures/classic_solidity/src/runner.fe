@@ -1,0 +1,62 @@
+//! On-EVM (`fevm`) compiler runner contract for full-swath benchmarking of `classic-sol-fe`.
+//!
+//! Compiled once with `fe-meta-synth` and invoked in `fevm` across the full
+//! `solc` `semanticTests` and `solar` corpora to emit `.fe` source directly
+//! from the Fe-native compiler without per-file recompilation.
+
+use core::ptr::MemBuffer
+use std::abi::Bytes
+use ingot::emit::emit_fe_contract_full
+use ingot::layout::{build_selector_table, compute_storage_layout}
+use ingot::parser::parse_solidity_full
+
+msg ClassicSolFeRunnerMsg {
+    #[selector = sol("compile(bytes)")]
+    Compile { src: Bytes } -> Bytes,
+}
+
+pub contract ClassicSolFeRunner {
+    recv ClassicSolFeRunnerMsg {
+        Compile { src } -> Bytes {
+            let slen: usize = src.len()
+            if slen == 0 || slen > 512 {
+                return Bytes::empty()
+            }
+            var in_buf: [u8; 512] = [0; 512]
+            let sp = src.span()
+            var i: usize = 0
+            while i < slen {
+                in_buf[i] = sp.read_be<u8>(i)
+                i += 1
+            }
+            let full = match parse_solidity_full<512, 96, 16, 12, 6, 6, 2, 2, 48, 24>(in_buf) {
+                Result::Ok(v) => v,
+                Result::Err(_) => return Bytes::empty(),
+            }
+            let layout = compute_storage_layout(full.unit.types, full.unit.target)
+            let sels = match build_selector_table(in_buf, full.unit.types, full.unit.params, full.unit.target) {
+                Result::Ok(s) => s,
+                Result::Err(_) => return Bytes::empty(),
+            }
+            var out_buf: [u8; 1024] = [0; 1024]
+            let out_len = emit_fe_contract_full(
+                in_buf,
+                full.unit.types,
+                full.unit.params,
+                full.unit.target,
+                full.ast,
+                layout,
+                sels,
+                mut out_buf,
+            )
+            var mb = MemBuffer::with_capacity(out_len)
+            mb.resize(out_len)
+            var j: usize = 0
+            while j < out_len {
+                mb.write_be<u8>(offset: j, value: out_buf[j])
+                j += 1
+            }
+            Bytes::from_payload(source: mb.span())
+        }
+    }
+}
