@@ -2903,45 +2903,62 @@ impl<'db> ItemCode<'db> {
         }
     }
 
-    /// Freeze this fragment into stage-independent `FrozenCode`.
+    /// Freeze this fragment into stage-independent `FrozenCode` for a probe.
+    /// With no derive header, captured declarations are checked from each
+    /// quotation's writer scope.
     pub fn freeze(
         &self,
         db: &'db dyn HirAnalysisDb,
         header: Option<ScopeId<'db>>,
     ) -> Result<common::generation::FrozenCode, &'static str> {
         self.validate(db)?;
-        self.freeze_validated(db, header)
+        self.freeze_validated(db, header, header)
+    }
+
+    /// Freeze provider output for the actual request. The derive header, if
+    /// present, separately identifies the only binders a frozen type may name.
+    pub fn freeze_for_request(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        requester: ScopeId<'db>,
+        header: Option<ScopeId<'db>>,
+    ) -> Result<common::generation::FrozenCode, &'static str> {
+        self.validate(db)?;
+        self.freeze_validated(db, header, Some(requester))
     }
 
     fn freeze_validated(
         &self,
         db: &'db dyn HirAnalysisDb,
         header: Option<ScopeId<'db>>,
+        requester: Option<ScopeId<'db>>,
     ) -> Result<common::generation::FrozenCode, &'static str> {
         use common::generation::{FrozenCode, FrozenHoleValue};
         match &self.data {
             CodeData::Empty { kind } => Ok(FrozenCode::Empty { kind: *kind }),
             // The frozen list keeps the shape of the evaluated one, and each
             // shared fragment is frozen once however often it occurs.
-            CodeData::InitList(items) => Ok(FrozenCode::InitList(
-                items.try_map(|item| item.freeze_validated(db, header))?,
-            )),
+            CodeData::InitList(items) => {
+                Ok(FrozenCode::InitList(items.try_map(|item| {
+                    item.freeze_validated(db, header, requester)
+                })?))
+            }
             CodeData::Concat { kind, parts } => Ok(FrozenCode::Concat {
                 kind: *kind,
-                parts: parts.try_map(|part| part.freeze_validated(db, header))?,
+                parts: parts.try_map(|part| part.freeze_validated(db, header, requester))?,
             }),
             CodeData::ConstructType { ty, inits } => Ok(FrozenCode::ConstructType {
                 ty: freeze_raw_ty(db, ty.ty(), header, ty.requesting_scope())?,
                 inits: inits
                     .iter()
-                    .map(|item| item.freeze_validated(db, header))
+                    .map(|item| item.freeze_validated(db, header, requester))
                     .collect::<Result<Vec<_>, _>>()?,
             }),
             CodeData::ConstructVariant { variant, inits } => Ok(FrozenCode::ConstructVariant {
                 variant: freeze_variant_handle(db, *variant, header)?,
                 inits: inits
                     .iter()
-                    .map(|item| item.freeze_validated(db, header))
+                    .map(|item| item.freeze_validated(db, header, requester))
                     .collect::<Result<Vec<_>, _>>()?,
             }),
             CodeData::TypePat { ty, slot } => Ok(FrozenCode::TypePat {
@@ -2963,7 +2980,7 @@ impl<'db> ItemCode<'db> {
                 elem_kinds,
                 ..
             } => {
-                let captures = self.freeze_captures(db, header)?;
+                let captures = self.freeze_captures(db, header, requester)?;
                 let body = key.owner(db).body(db).ok_or("quote producer has no body")?;
                 let quote_file = body
                     .top_mod(db)
@@ -2997,9 +3014,9 @@ impl<'db> ItemCode<'db> {
                                 Err("enum variant identity cannot be spliced directly")
                             }
                         },
-                        SemConstValue::ItemCode { code, .. } => {
-                            Ok(FrozenHoleValue::Code(code.freeze_validated(db, header)?))
-                        }
+                        SemConstValue::ItemCode { code, .. } => Ok(FrozenHoleValue::Code(
+                            code.freeze_validated(db, header, requester)?,
+                        )),
                         _ => Err("unsupported quotation splice value"),
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -3025,6 +3042,7 @@ impl<'db> ItemCode<'db> {
         &self,
         db: &'db dyn HirAnalysisDb,
         header: Option<ScopeId<'db>>,
+        requester: Option<ScopeId<'db>>,
     ) -> Result<Vec<(String, common::generation::FrozenTy)>, &'static str> {
         use common::generation::FrozenCodeKind;
         let CodeData::Template {
@@ -3073,7 +3091,7 @@ impl<'db> ItemCode<'db> {
                     .ok_or("a type parameter of the quotation's function has no type argument")?;
                 captures.push((
                     name,
-                    freeze_raw_ty(db, arg, header, header.unwrap_or(scope))?,
+                    freeze_raw_ty(db, arg, header, requester.unwrap_or(scope))?,
                 ));
             }
         }

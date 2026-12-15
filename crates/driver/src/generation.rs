@@ -2571,7 +2571,7 @@ fn evaluate_provider_instance<'db>(
             "provider returned an ordinary value rather than checked item code".into(),
         ));
     };
-    code.freeze(db, derive_input.map(|(_, scope)| scope))
+    code.freeze_for_request(db, header.scope(), derive_input.map(|(_, scope)| scope))
         .map_err(|cause| error(range, cause.into()))
 }
 
