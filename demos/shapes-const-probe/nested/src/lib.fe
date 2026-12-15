@@ -1,3 +1,6 @@
+use core::Copy
+use structure::{Monoid, LScan}
+use parallel_plan::{Options, Offer, Plan, Region, select_region}
 use structure::field32::babybear_root
 use structure::field32::Serial
 use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
@@ -20,11 +23,6 @@ const fn add(_ a: Word, _ b: Word, _ variant: usize) -> Word {
 }
 
 // Synthetic costs test the decision law, not device performance.
-struct Offer { words: usize, cost: usize }
-trait Options {
-    const fn count(ref self) -> usize
-    const fn offer(ref self, _ i: usize) -> Offer
-}
 struct Add64 {}
 impl Options for Add64 {
     const fn count(ref self) -> usize { 2 }
@@ -34,38 +32,13 @@ impl Options for Add64 {
     }
 }
 
-struct Plan { variant: usize, depth: usize, cost: usize }
-
-// The inner planner sees only a per-value allowance. A zero word
-// count signals no fit. Ties retain the first candidate.
-struct Choice { variant: usize, words: usize, cost: usize }
-const fn inner(_ allowance: usize) -> Choice uses (ops: Options) {
-    var best = Choice { variant: 0, words: 0, cost: 0 }
-    var i: usize = 0
-    while i < ops.count() {
-        let op = ops.offer(i)
-        if op.words <= allowance && (best.words == 0 || op.cost < best.cost) {
-            best = Choice { variant: i, words: op.words, cost: op.cost }
-        }
-        i = i + 1
-    }
-    best
-}
-
-// Uniform cuts for four binary layers. Depth zero means infeasible.
-// This factorization requires additive cost and no cross-cut conversions.
+// Each cut groups d adjacent layers. Live width is 2^d.
 const fn plan(_ budget: usize) -> Plan uses (ops: Options) {
-    var best = Plan { variant: 0, depth: 0, cost: 0 }
-    var depth: usize = 1
-    while depth <= 4 {
-        let choice = inner(budget / (1 << depth))
-        let cost = 4 * choice.cost + (4 / depth) * 8
-        if choice.words != 0 && (best.depth == 0 || cost < best.cost) {
-            best = Plan { variant: choice.variant, depth, cost }
-        }
-        depth = depth * 2
-    }
-    best
+    select_region<3>(budget, [
+        Region { depth: 1, live: 2, uses_per_run: 4, overhead: 32 },
+        Region { depth: 2, live: 4, uses_per_run: 4, overhead: 16 },
+        Region { depth: 4, live: 16, uses_per_run: 4, overhead: 8 },
+    ])
 }
 
 const fn choose(_ budget: usize) -> Plan {
@@ -315,5 +288,119 @@ pub fn iterative() uses (at: Invocation, src: ReadBuffer<0, u32>, dst: mut Write
             half = half * 2
         }
         for i in 0..16 { dst.store(16 * row + i, xs[i].to_rep()) }
+    }
+}
+
+// Ordered scan. Append f then g by composing g after f.
+// The product provider is shared with the NTT. Each live affine map
+// carries two field values and uses the same representation throughout.
+struct Affine<K: Field> { m: K, b: K }
+impl<K: Field> Copy for Affine<K> {}
+struct Compose {}
+impl<K: Field> Monoid<Affine<K>> for Compose {
+    fn empty() -> Affine<K> { Affine { m: K::one(), b: K::zero() } }
+    fn op(_ f: own Affine<K>, _ g: own Affine<K>) -> Affine<K> {
+        Affine { m: g.m * f.m, b: g.m * f.b + g.b }
+    }
+}
+
+const fn scan_plan(_ words: usize) -> Plan {
+    // Count two products per composition. A local exclusive scan,
+    // block-total carry and prefix adjustment use 32 + 16/width ops.
+    with (Options = Products {}) {
+        select_region<3>(words, [
+            Region { depth: 1, live: 4, uses_per_run: 80, overhead: 64 },
+            Region { depth: 2, live: 8, uses_per_run: 72, overhead: 32 },
+            Region { depth: 4, live: 32, uses_per_run: 66, overhead: 8 },
+        ])
+    }
+}
+const SCAN_S: Plan = scan_plan(20)
+const SCAN_M: Plan = scan_plan(48)
+static_assert(SCAN_M.depth == 2 && SCAN_M.variant == 1)
+const SCAN_L: Plan = scan_plan(192)
+static_assert(scan_plan(19).depth == 0)
+static_assert(SCAN_S.depth == 1 && SCAN_S.variant == 0)
+static_assert(SCAN_L.depth == 4 && SCAN_L.variant == 1)
+
+// Retain the first result of each block before carrying its total.
+// This interpretation needs only the monoid laws and the chosen cut.
+fn blocked_scan<A: Copy, M: Monoid<A>>(_ xs: [A; 16], _ depth: usize) -> ([A; 16], A) {
+    let width: usize = 1 << depth
+    assert(width <= 16 && width != 0)
+    var out = [M::empty(); 16]
+    var carry: A = M::empty()
+    for block in 0..(16 / width) {
+        var local: A = M::empty()
+        let start = block * width
+        for i in start..start+width {
+            out[i] = local
+            local = M::op(local, xs[i])
+        }
+        for i in start..start+width { out[i] = M::op(carry, out[i]) }
+        carry = M::op(carry, local)
+    }
+    (out, carry)
+}
+
+fn scan_law<S: * -> * + Container + Index, K: Field>(_ depth: usize) {
+    let id: Affine<K> = Compose::empty()
+    var xs = [id; 16]
+    for i in 0..16 {
+        xs[i] = Affine { m: K::from_size(i+2), b: K::one() }
+    }
+    let (ys, total) = S::lscan<Compose, Affine<K>>(from_array<S, Affine<K>, 16>(xs))
+    let (zs, end) = blocked_scan<Affine<K>, Compose>(xs, depth)
+    var m = K::one()
+    var b = K::zero()
+    for i in 0..16 {
+        let y = S::at(ys, i)
+        assert(y.m == m && y.b == b && zs[i].m == m && zs[i].b == b)
+        m = xs[i].m * m
+        b = xs[i].m * b + xs[i].b
+    }
+    assert(total.m == m && end.m == m && total.b == b && end.b == b)
+    // f(x)=2x+1 then g(x)=3x+1 yields 6x+4. Reversing gives 6x+3.
+    assert(zs[2].b == K::from_size(4))
+}
+
+fn scan_shapes<K: Field>(_ depth: usize) {
+    scan_law<RPow<Pair, 4>, K>(depth)
+    scan_law<LPow<Pair, 4>, K>(depth)
+    scan_law<Bush<2>, K>(depth)
+}
+
+#[test]
+fn ordered_scan_plans() {
+    scan_shapes<BabyBear31<<Product<{SCAN_S.variant}> as Select>::Provider>>(SCAN_S.depth)
+    scan_shapes<BabyBear31<<Product<{SCAN_M.variant}> as Select>::Provider>>(SCAN_M.depth)
+    scan_shapes<BabyBear31<<Product<{SCAN_L.variant}> as Select>::Provider>>(SCAN_L.depth)
+}
+
+// Independently price every (cut, provider) pair, including infeasible budgets.
+#[test]
+fn joint_choices() {
+    for budget in 0..194 {
+        for client in 0..2 {
+            let p = if client == 0 { product_plan(budget) } else { scan_plan(budget) }
+            var best: usize = 0
+            var depth: usize = 0
+            var variant: usize = 0
+            for i in 0..6 {
+                let d: usize = 1 << (i / 2)
+                let width: usize = 1 << d
+                let v = i % 2
+                let words = width * (5 + v) * (1 + client)
+                let unit = 4 - v
+                let cost = if client == 0 { 4 * unit + 32 / d }
+                    else { 2 * (32 + 16 / width) * unit + 128 / width }
+                if words <= budget && (depth == 0 || cost < best) {
+                    best = cost
+                    depth = d
+                    variant = v
+                }
+            }
+            assert(p.depth == depth && p.variant == variant && p.cost == best)
+        }
     }
 }

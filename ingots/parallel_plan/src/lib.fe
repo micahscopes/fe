@@ -3,6 +3,7 @@
 //! Byte offsets are zero based in little-endian words and 64-bit lanes.
 
 use core::num::IntDowncast
+use core::Copy
 
 pub const fn bit_in_word(_ byte: u32) -> u32 {
     (byte % 4) * 8
@@ -254,4 +255,62 @@ pub const fn join_work<const L: usize, const R: usize, const O: usize>(
         o += 1
     }
     out
+}
+
+/// A child offers equivalent implementations under a per-value allowance.
+/// A zero footprint means unavailable. Costs may be zero.
+pub struct Offer { pub words: usize, pub cost: usize }
+pub trait Options {
+    const fn count(ref self) -> usize
+    const fn offer(ref self, _ i: usize) -> Offer
+}
+pub struct Plan { pub variant: usize, pub depth: usize, pub cost: usize }
+
+// The inner planner sees only a per-value allowance. A zero word
+// count signals no fit. Ties retain the first candidate.
+struct Choice { variant: usize, words: usize, cost: usize }
+const fn inner(_ allowance: usize) -> Choice uses (ops: Options) {
+    var best = Choice { variant: 0, words: 0, cost: 0 }
+    var i: usize = 0
+    while i < ops.count() {
+        let op = ops.offer(i)
+        if op.words != 0 && op.words <= allowance && (best.words == 0 || op.cost < best.cost) {
+            best = Choice { variant: i, words: op.words, cost: op.cost }
+        }
+        i = i + 1
+    }
+    best
+}
+
+/// A region describes a legal uniform grouping of a fixed computation.
+/// The client supplies the live multiplicity and the work decomposition.
+/// All candidates must have the same external layout and effects.
+pub struct Region {
+    pub depth: usize,
+    pub live: usize,
+    pub uses_per_run: usize,
+    pub overhead: usize,
+}
+
+impl Copy for Region {}
+
+/// Fit a child to each possible parent before minimizing additive cost.
+/// Ties keep the first witness. Depth zero signals no feasible plan.
+pub const fn select_region<const N: usize>(_ budget: usize, _ regions: [Region; N]) -> Plan uses (ops: Options) {
+    var best = Plan { variant: 0, depth: 0, cost: 0 }
+    var i: usize = 0
+    while i < N {
+        let r = regions[i]
+        if r.live != 0 && r.depth != 0 {
+            let child = inner(budget / r.live)
+            if child.words != 0 {
+                let cost = r.uses_per_run * child.cost + r.overhead
+                if best.depth == 0 || cost < best.cost {
+                    best = Plan { variant: child.variant, depth: r.depth, cost }
+                }
+            }
+        }
+        i += 1
+    }
+    best
 }
