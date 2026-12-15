@@ -405,7 +405,20 @@ impl<'db> Expr<'db> {
         ctxt.f_ctxt.enter_block_scope();
         let saved_local_len = ctxt.local_binders.len();
         let mut stmts = leading;
-        for stmt in block.stmts() {
+        let mut spread_tail = false;
+        for element in block
+            .syntax()
+            .children()
+            .filter_map(ast::DeclListElement::cast)
+        {
+            let stmt: ast::Stmt = match element {
+                ast::DeclListElement::Element(stmt) => stmt,
+                ast::DeclListElement::Spread(hole) => {
+                    Self::lower_stmt_spread(ctxt, hole, &mut stmts);
+                    spread_tail = true;
+                    continue;
+                }
+            };
             if let ast::StmtKind::Expr(expr_stmt) = stmt.kind()
                 && let Some(expr) = expr_stmt.expr()
                 && let ast::ExprKind::QuoteHole(hole) = expr.kind()
@@ -428,6 +441,17 @@ impl<'db> Expr<'db> {
                 continue;
             }
             stmts.push(Stmt::push_to_body(ctxt, stmt));
+            spread_tail = false;
+        }
+        // A final spread supplies statements, even if its last statement is
+        // an expression or the spread is empty. Neither gives the block a value.
+        if spread_tail
+            && stmts
+                .last()
+                .is_some_and(|&id| matches!(ctxt.stmts[id], Partial::Present(Stmt::Expr(_))))
+        {
+            let unit = ctxt.push_expr(Self::Tuple(Vec::new()), HirOrigin::Synthetic);
+            stmts.push(ctxt.push_stmt(Stmt::Expr(unit), HirOrigin::Synthetic));
         }
         ctxt.local_binders.truncate(saved_local_len);
         let expr_id = ctxt.push_expr(Self::Block(stmts, kind), HirOrigin::raw(ast));
@@ -438,6 +462,30 @@ impl<'db> Expr<'db> {
 
         ctxt.f_ctxt.leave_block_scope(expr_id);
         expr_id
+    }
+
+    fn lower_stmt_spread(
+        ctxt: &mut BodyCtxt<'_, 'db>,
+        hole: ast::QuoteHole,
+        stmts: &mut Vec<StmtId>,
+    ) {
+        let frame_count = ctxt.f_ctxt.quote_frames.len();
+        let mut elements = Vec::new();
+        super::generated::lower_declaration_spread(
+            ctxt.f_ctxt,
+            hole,
+            common::generation::FrozenCodeKind::Stmts,
+            &mut |ctxt, stmt: ast::Stmt| {
+                elements.push((stmt, ctxt.quote_frames[frame_count..].to_vec()));
+            },
+        );
+        for (stmt, frames) in elements {
+            ctxt.f_ctxt.quote_frames.extend(frames);
+            stmts.push(Stmt::push_to_body(ctxt, stmt));
+            while ctxt.f_ctxt.quote_frames.len() > frame_count {
+                ctxt.f_ctxt.pop_quote_frame();
+            }
+        }
     }
 
     fn lower_block_item_code(

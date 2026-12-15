@@ -687,6 +687,7 @@ impl<'db> TyChecker<'db> {
                     FrozenCodeKind::MsgVariants => "core::meta::MsgVariants",
                     FrozenCodeKind::RecvArms => "core::meta::RecvArms",
                     FrozenCodeKind::Uses => "core::meta::Uses",
+                    FrozenCodeKind::Stmts => "core::meta::Stmts",
                 };
                 let code = crate::analysis::ty::corelib::resolve_lib_type_path(
                     self.db,
@@ -6972,6 +6973,7 @@ fn code_kind_name(kind: common::generation::FrozenCodeKind) -> String {
         FrozenCodeKind::MsgVariants => "MsgVariants",
         FrozenCodeKind::RecvArms => "RecvArms",
         FrozenCodeKind::Uses => "Uses",
+        FrozenCodeKind::Stmts => "Stmts",
     }
     .to_string()
 }

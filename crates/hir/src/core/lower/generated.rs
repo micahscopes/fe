@@ -273,16 +273,23 @@ pub(super) fn lower_declaration_elements<'db, T: AstNode<Language = parser::FeLa
     for element in list.children().filter_map(ast::DeclListElement::cast) {
         match element {
             ast::DeclListElement::Element(element) => lower(ctxt, element),
-            ast::DeclListElement::Spread(hole) => {
-                let range = hole.syntax().text_range();
-                match ctxt.current_hole(range) {
-                    Some(FrozenHoleValue::Code(code)) => {
-                        lower_declaration_code(ctxt, &code, kind, range, lower);
-                    }
-                    _ => ctxt.record_generation_error(range, "expected a declaration list splice"),
-                }
-            }
+            ast::DeclListElement::Spread(hole) => lower_declaration_spread(ctxt, hole, kind, lower),
         }
+    }
+}
+
+pub(super) fn lower_declaration_spread<'db, T: AstNode<Language = parser::FeLang>>(
+    ctxt: &mut FileLowerCtxt<'db>,
+    hole: ast::QuoteHole,
+    kind: FrozenCodeKind,
+    lower: &mut dyn FnMut(&mut FileLowerCtxt<'db>, T),
+) {
+    let range = hole.syntax().text_range();
+    match ctxt.current_hole(range) {
+        Some(FrozenHoleValue::Code(code)) => {
+            lower_declaration_code(ctxt, &code, kind, range, lower)
+        }
+        _ => ctxt.record_generation_error(range, "expected a declaration list splice"),
     }
 }
 
