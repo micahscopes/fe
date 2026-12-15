@@ -510,3 +510,113 @@ fn test_derive_sol_struct_meta_and_enum_eq() {
     assert(TokKind::Plus == TokKind::Plus)
     assert(TokKind::Plus != TokKind::Minus)
 }
+
+#[test]
+fn classic_state_initializer_provenance_preserves_value_and_absence() {
+    let unit = match parse_solidity_unit<291, 96, 32, 16, 8, 4, 2, 2>(SRC_PACKED) {
+        Result::Ok(unit) => unit,
+        Result::Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    let full = match parse_solidity_full<291, 96, 32, 16, 8, 4, 2, 2, 32, 16>(SRC_PACKED) {
+        Result::Ok(full) => full,
+        Result::Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    let constant = unit.target.state_vars[4]
+    assert(constant.is_constant)
+    assert(unit.types.nodes[constant.ty as usize].tag == TypeTag::Uint)
+    assert(unit.types.nodes[constant.ty as usize].width == 8)
+    match constant.initializer_span {
+        Option::Some(span) => assert(span_eq_bytes(SRC_PACKED, span, b"7")),
+        Option::None => assert(false),
+    }
+    assert(constant.initializer_expr.is_none())
+    let constant = full.unit.target.state_vars[4]
+    match constant.initializer_expr {
+        Option::Some(id) => {
+            let expr = full.ast.exprs[id as usize]
+            assert(expr.kind == ExprKind::NumberLit)
+            assert(span_eq_bytes(SRC_PACKED, expr.span, b"7"))
+        }
+        Option::None => assert(false),
+    }
+    let immutable = full.unit.target.state_vars[5]
+    assert(immutable.is_immutable)
+    assert(immutable.initializer_span.is_none() && immutable.initializer_expr.is_none())
+}
+
+#[test]
+fn classic_state_initializer_provenance_refuses_partial_expressions() {
+    let src = b"contract State { uint8 constant K = 7 + 2; uint256 scaled = 1 ether; address immutable IMM; }"
+    let full = match parse_solidity_full<93, 48, 12, 4, 4, 2, 2, 2, 16, 8>(src) {
+        Result::Ok(full) => full,
+        Result::Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    let k = full.unit.target.state_vars[0]
+    match k.initializer_expr {
+        Option::Some(id) => {
+            let expr = full.ast.exprs[id as usize]
+            assert(expr.kind == ExprKind::Binary && expr.op == TokKind::Plus)
+            assert(span_eq_bytes(src, full.ast.exprs[expr.lhs as usize].span, b"7"))
+            assert(span_eq_bytes(src, full.ast.exprs[expr.rhs as usize].span, b"2"))
+        }
+        Option::None => assert(false),
+    }
+    let scaled = full.unit.target.state_vars[1]
+    assert(scaled.initializer_expr.is_none())
+    match scaled.initializer_span {
+        Option::Some(span) => assert(span_eq_bytes(src, span, b"1 ether")),
+        Option::None => assert(false),
+    }
+    assert(full.unit.target.state_vars[2].initializer_span.is_none())
+}
+
+#[test]
+fn classic_local_declarations_preserve_types_and_unsupported_spans() {
+    let src = b"{ uint256 n = 1; uint8[2] memory pair; Lib.Value storage obj; address payable recipient; while (n < 8) { n *= 2; } }"
+    let lex = match lex_solidity<116, 56>(src) {
+        Result::Ok(lex) => lex,
+        Result::Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    var arena: AstArena<24, 16> = AstArena::empty()
+    var pos: usize = 0
+    let root = parse_block(src, lex, mut pos, mut arena)
+    let block = arena.stmts[root as usize]
+    assert(block.count == 5)
+    let n = arena.stmts[block.body as usize]
+    assert(n.kind == StmtKind::VarDecl)
+    assert(span_eq_bytes(src, n.span, b"n"))
+    assert(span_eq_bytes(src, n.declared_type_span, b"uint256"))
+    match n.declared_type {
+        Option::Some(ty) => assert(ty.tag == TypeTag::Uint && ty.width == 256),
+        Option::None => assert(false),
+    }
+    assert(span_eq_bytes(src, arena.exprs[n.expr as usize].span, b"1"))
+
+    let pair = arena.stmts[n.next as usize]
+    assert(pair.kind == StmtKind::VarDecl && pair.declared_type.is_none())
+    assert(span_eq_bytes(src, pair.declared_type_span, b"uint8[2] memory"))
+
+    let other = arena.stmts[pair.next as usize]
+    assert(other.kind == StmtKind::VarDecl && other.declared_type.is_none())
+    assert(span_eq_bytes(src, other.declared_type_span, b"Lib.Value storage"))
+
+    let address = arena.stmts[other.next as usize]
+    assert(span_eq_bytes(src, address.declared_type_span, b"address payable"))
+    match address.declared_type {
+        Option::Some(ty) => assert(ty.tag == TypeTag::AddressPayable),
+        Option::None => assert(false),
+    }
+    assert(arena.stmts[address.next as usize].kind == StmtKind::While)
+}

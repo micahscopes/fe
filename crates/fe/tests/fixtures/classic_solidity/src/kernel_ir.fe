@@ -62,6 +62,10 @@ pub struct KStateVar {
     pub is_constant: bool,
     pub is_immutable: bool,
     pub is_transient: bool,
+    /// Exact source interval after `=`, excluding the semicolon.
+    pub initializer_span: Option<Span>,
+    /// An expression index in ParsedFullUnit.ast, when parsed in full mode.
+    pub initializer_expr: Option<u16>,
 }
 
 impl Copy for KStateVar {}
@@ -75,6 +79,8 @@ impl KStateVar {
             is_constant: false,
             is_immutable: false,
             is_transient: false,
+            initializer_span: Option::None,
+            initializer_expr: Option::None,
         }
     }
 }
