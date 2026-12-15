@@ -623,8 +623,8 @@ fn classic_local_declarations_preserve_types_and_unsupported_spans() {
 }
 
 
-const fn capacity_error_at<T, const N: usize, const M: usize>(
-    _ result: own Result<ParseError, T>, _ source: [u8; N], _ token: [u8; M],
+const fn capacity_error_at<T: Copy, const N: usize, const M: usize>(
+    _ result: Result<ParseError, T>, _ source: [u8; N], _ token: [u8; M],
 ) -> bool {
     match result {
         Result::Err(error) => match error.kind {
