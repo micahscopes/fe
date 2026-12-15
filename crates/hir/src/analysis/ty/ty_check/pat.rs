@@ -4,7 +4,7 @@ use crate::core::hir_def::{
     BindingMarker, Func, IdentId, IntegerId, ItemKind, LitKind, Partial, Pat, PatId, PathId,
     TupleTypeId, VariantKind, scope_graph::ScopeId,
 };
-use crate::span::{DynLazySpan, HirOrigin};
+use crate::span::{DynLazySpan, HirOrigin, pat::LazyRecordPatFieldSpan};
 use either::Either;
 use num_bigint::BigUint;
 
@@ -1266,15 +1266,16 @@ impl<'db> TyChecker<'db> {
             } else {
                 field_pat.label(hir_db, rec_checker.tc.body())
             };
-            let expected =
-                match rec_checker.feed_label(label, pat_span.clone().fields().field(i).into()) {
-                    Ok(ty) => ty,
-                    Err(diag) => {
-                        rec_checker.tc.push_diag(diag);
-                        invalid = true;
-                        TyId::invalid(rec_checker.tc.db, InvalidCause::Other)
-                    }
-                };
+            let field_span =
+                LazyRecordPatFieldSpan::for_lowered(rec_checker.tc.body(), field_pat.pat, pat, i);
+            let expected = match rec_checker.feed_label(label, field_span.into()) {
+                Ok(ty) => ty,
+                Err(diag) => {
+                    rec_checker.tc.push_diag(diag);
+                    invalid = true;
+                    TyId::invalid(rec_checker.tc.db, InvalidCause::Other)
+                }
+            };
             let field_idx = label.and_then(|label| record_like.record_field_idx(hir_db, label));
 
             let result = rec_checker.tc.check_pat(field_pat.pat, expected);

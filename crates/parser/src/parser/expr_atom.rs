@@ -115,7 +115,7 @@ impl super::Parse for ClosureExprScope {
 }
 
 define_scope! {
-    pub(crate) BlockExprScope,
+    pub(crate) BlockExprScope{ statements_only: bool },
     BlockExpr,
     (
         RBrace,
@@ -134,6 +134,9 @@ impl super::Parse for BlockExprScope {
     type Error = Recovery<ErrProof>;
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+        if self.statements_only {
+            parser.set_scope_kind(SyntaxKind::QuoteStmtList);
+        }
         parser.bump_expected(SyntaxKind::LBrace);
 
         loop {
@@ -150,17 +153,18 @@ impl super::Parse for BlockExprScope {
                 .nth(1)
                 .is_some_and(|entry| entry.kind == SyntaxKind::QuoteExpr);
             // `unsafe {` starts an `unsafe` block, not an `unsafe fn` item.
-            if (parser
-                .current_kind()
-                .is_some_and(crate::ast::Item::starts_with)
-                || (in_quote_body
-                    && match parser.current_kind() {
-                        Some(SyntaxKind::DocComment) => true,
-                        // An attribute opens a statement, such as a `for` loop,
-                        // unless an item follows it.
-                        Some(SyntaxKind::Pound) => attributes_precede_item(parser),
-                        _ => false,
-                    }))
+            if !self.statements_only
+                && (parser
+                    .current_kind()
+                    .is_some_and(crate::ast::Item::starts_with)
+                    || (in_quote_body
+                        && match parser.current_kind() {
+                            Some(SyntaxKind::DocComment) => true,
+                            // An attribute opens a statement, such as a `for` loop,
+                            // unless an item follows it.
+                            Some(SyntaxKind::Pound) => attributes_precede_item(parser),
+                            _ => false,
+                        }))
                 && !matches!(
                     parser.peek_n_non_trivia(2).as_slice(),
                     [SyntaxKind::UnsafeKw, SyntaxKind::LBrace]
@@ -170,7 +174,7 @@ impl super::Parse for BlockExprScope {
                 continue;
             }
 
-            parse_stmt(parser)?;
+            parse_declaration_list_element(parser, parse_stmt)?;
 
             parser.set_newline_as_trivia(false);
             parser.expect(&[SyntaxKind::Newline, SyntaxKind::RBrace], None)?;
@@ -600,12 +604,16 @@ impl super::Parse for QuoteExprScope {
             Some(QuoteListHead::Types) => return parser.parse(QuoteTypeListScope::default()),
             Some(QuoteListHead::Params) => return parser.parse(QuoteParamListScope::default()),
             Some(QuoteListHead::Fields) => return parser.parse(RecordFieldDefListScope::default()),
+            Some(QuoteListHead::PatFields) => {
+                return parser.parse(super::pat::RecordPatFieldListScope::default());
+            }
             Some(QuoteListHead::Variants) => return parser.parse(VariantDefListScope::default()),
             Some(QuoteListHead::MsgVariants) => {
                 return parser.parse(MsgVariantListScope::default());
             }
             Some(QuoteListHead::RecvArms) => return parser.parse(RecvArmListScope::default()),
             Some(QuoteListHead::Uses) => return parser.parse(QuotedUsesListScope::default()),
+            Some(QuoteListHead::Stmts) => return parser.parse(BlockExprScope::new(true)),
             None => {}
         }
         match quote_body_kind(parser) {
@@ -622,10 +630,12 @@ enum QuoteListHead {
     Types,
     Params,
     Fields,
+    PatFields,
     Variants,
     MsgVariants,
     RecvArms,
     Uses,
+    Stmts,
 }
 
 impl QuoteListHead {
@@ -635,10 +645,12 @@ impl QuoteListHead {
             (SyntaxKind::TypeKw, _) => Some(Self::Types),
             (SyntaxKind::Ident, "params") => Some(Self::Params),
             (SyntaxKind::Ident, "fields") => Some(Self::Fields),
+            (SyntaxKind::Ident, "pat_fields") => Some(Self::PatFields),
             (SyntaxKind::Ident, "variants") => Some(Self::Variants),
             (SyntaxKind::Ident, "msg_variants") => Some(Self::MsgVariants),
             (SyntaxKind::Ident, "recv_arms") => Some(Self::RecvArms),
             (SyntaxKind::UsesKw, _) => Some(Self::Uses),
+            (SyntaxKind::Ident, "stmts") => Some(Self::Stmts),
             _ => None,
         }
     }

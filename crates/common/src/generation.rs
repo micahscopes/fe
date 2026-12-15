@@ -61,11 +61,15 @@ pub enum FrozenCodeKind {
     Params,
     /// Complete named field declarations.
     Fields,
+    /// Complete record pattern fields.
+    PatFields,
     /// Complete enum variant declarations.
     Variants,
     MsgVariants,
     RecvArms,
     Uses,
+    /// Ordered block statements, without a trailing block value.
+    Stmts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

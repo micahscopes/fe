@@ -5,7 +5,7 @@
 
 use core::marker::Copy
 use core::result::Result
-use ingot::ast::{AstArena, parse_block}
+use ingot::ast::{AstArena, parse_block, parse_expr}
 use ingot::kernel_ir::{
     ContractKind,
     KContract,
@@ -724,8 +724,49 @@ const fn parse_solidity_core<
             sv.name = tok_at(lex, pos).span
             pos += 1
         }
-        while tok_at(lex, pos).kind != TokKind::Semi && tok_at(lex, pos).kind != TokKind::Eof {
+        if tok_at(lex, pos).kind == TokKind::Eq {
             pos += 1
+            let first = tok_at(lex, pos)
+            let start = pos
+            var depth: usize = 0
+            loop {
+                let tok = tok_at(lex, pos)
+                if tok.kind == TokKind::Semi || tok.kind == TokKind::Eof
+                    || (depth == 0 && tok.kind == TokKind::RBrace) {
+                    break
+                }
+                match tok.kind {
+                    TokKind::LParen | TokKind::LBracket | TokKind::LBrace => {
+                        depth += 1
+                    }
+                    TokKind::RParen | TokKind::RBracket | TokKind::RBrace => {
+                        if depth > 0 {
+                            depth -= 1
+                        }
+                    }
+                    _ => (),
+                }
+                pos += 1
+            }
+            if pos == start || tok_at(lex, pos).kind != TokKind::Semi {
+                return Result::Err(ParseError { kind: ParseErrorKind::ExpectedToken, span: tok_at(lex, pos).span })
+            }
+            sv.initializer_span = Option::Some(first.span.merge(tok_at(lex, pos - 1).span))
+            if parse_bodies && depth == 0 {
+                let old_count = ast.expr_count
+                var expr_pos = start
+                let expr = parse_expr(src, lex, mut expr_pos, mut ast, 0)
+                if expr_pos == pos && expr != 0 && (expr as usize) < ast.expr_count {
+                    sv.initializer_expr = Option::Some(expr)
+                } else {
+                    // A prefix or a full arena supplies no usable initializer.
+                    ast.expr_count = old_count
+                }
+            }
+        } else {
+            while tok_at(lex, pos).kind != TokKind::Semi && tok_at(lex, pos).kind != TokKind::Eof {
+                pos += 1
+            }
         }
         if tok_at(lex, pos).kind == TokKind::Semi {
             pos += 1

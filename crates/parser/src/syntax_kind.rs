@@ -307,6 +307,7 @@ pub enum SyntaxKind {
     QuoteWhere,
     /// `{ T, ${t}, ${..ts} }` type list of `quote type { .. }`.
     QuoteTypeList,
+    QuoteStmtList,
     /// A pattern-only quotation body.
     QuotePat,
     /// `x + 1`
@@ -688,6 +689,7 @@ impl SyntaxKind {
             SyntaxKind::QuoteItemList => "quoted items",
             SyntaxKind::QuoteWhere => "quoted where predicates",
             SyntaxKind::QuoteTypeList => "quoted types",
+            SyntaxKind::QuoteStmtList => "quoted statements",
             SyntaxKind::QuotePat => "quoted pattern",
             SyntaxKind::LBrace => "`{`",
             SyntaxKind::RBrace => "`}`",

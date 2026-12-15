@@ -19,7 +19,7 @@ impl Copy for Variant {}
 
 /// Fe syntax held as a compile-time value, built by `quote { .. }` or
 /// structural constructors. `K` is its category: `Expr`, `Pat`, `Arm`,
-/// `Item`, `Where`, `Init`, `Ty`, `TyList`, `Params`, `Fields`, `Variants`, `MsgVariants`, `RecvArms`, or `Uses`.
+/// `Item`, `Where`, `Init`, `Ty`, `TyList`, `Params`, `Fields`, `PatFields`, `Variants`, `MsgVariants`, `RecvArms`, `Uses`, or `Stmts`.
 /// A code value has no runtime representation.
 pub struct Code<K> { seal: bool }
 impl<K> Copy for Code<K> {}
@@ -53,6 +53,8 @@ pub struct TyList {}
 pub struct Params {}
 /// Named fields of a record or enum variant.
 pub struct Fields {}
+/// Complete fields of a record pattern.
+pub struct PatFields {}
 /// Variants of an enum.
 pub struct Variants {}
 /// Variants of a message declaration.
@@ -61,6 +63,8 @@ pub struct MsgVariants {}
 pub struct RecvArms {}
 /// Effect requirements in a uses row.
 pub struct Uses {}
+/// Complete statements to insert before a block's trailing value.
+pub struct Stmts {}
 
 /// The kinds of code that a fold starts from: `empty<K>()` takes only these.
 pub trait Seed {}
@@ -71,10 +75,12 @@ impl Seed for Init {}
 impl Seed for TyList {}
 impl Seed for Params {}
 impl Seed for Fields {}
+impl Seed for PatFields {}
 impl Seed for Variants {}
 impl Seed for MsgVariants {}
 impl Seed for RecvArms {}
 impl Seed for Uses {}
+impl Seed for Stmts {}
 
 /// A scoped binding for a generated receiver pattern and its arm body.
 pub struct ParamBinding {
