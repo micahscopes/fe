@@ -59,7 +59,7 @@ function scalingInputs(n) {
     return {inputs:[edit,ones],wants:[dense,dc]}
 }
 
-async function check(shaders, n, repeats, scaling=false, resident=false, request=null) {
+async function check(shaders, n, repeats, scaling=false, resident=false, request=null, digitShader=null) {
     if (request && (scaling || repeats!==0 || request.input.length!==n || Object.keys(shaders).length!==1))
         throw Error('one transform required per worker request')
     const adapter = await navigator.gpu.requestAdapter()
@@ -93,7 +93,10 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
             const statusGroup=group(1,[status])
             let layer=command
             const mode=name.split('@')[1]
-            const interval=mode==='exposed'||mode==='measured'||mode==='sensitivity'
+            const cooperative=name.startsWith('digit@')
+            if(cooperative && (!resident || !digitShader || n!==65536 || !['measured','exposed'].includes(mode)))
+                throw Error('invalid exchange profile')
+            const interval=cooperative||mode==='exposed'||mode==='measured'||mode==='sensitivity'
             let sequence=!interval&&mode?.startsWith('s') ? [...mode.slice(1)].map(Number) : null
             if(sequence && (!resident || sequence.some(x=>![1,2,4].includes(x)) ||
                 sequence.reduce((x,y)=>x+y,0)!==depth)) throw Error('invalid segmentation')
@@ -103,7 +106,7 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
             if(name.includes('@')) {
                 layer=buffer(bytes+(auto||sequence||cut>1?4:0),U.STORAGE|U.COPY_SRC|U.COPY_DST)
                 const t=performance.now()
-                device.queue.writeBuffer(command,0,new Uint32Array([mode==='exposed'?0xfffffff9:mode==='measured'?0xfffffffb:mode==='sensitivity'?0xfffffffa:mode==='gpu'?0xfffffffe:mode==='host'?0xfffffffd:0xffffffff]))
+                device.queue.writeBuffer(command,0,new Uint32Array([cooperative?(mode==='exposed'?0xfffffff7:0xfffffff8):mode==='exposed'?0xfffffff9:mode==='measured'?0xfffffffb:mode==='sensitivity'?0xfffffffa:mode==='gpu'?0xfffffffe:mode==='host'?0xfffffffd:0xffffffff]))
                 const enc=device.createCommandEncoder()
                 enc.clearBuffer(status)
                 const pass=enc.beginComputePass({timestampWrites:{
@@ -131,7 +134,7 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                     while(word) {
                         const tag=word&3
                         if(!tag) throw Error('missing interval')
-                        const width=1<<(tag-1)
+                        const width=cooperative&&tag===3 ? 7 : 1<<(tag-1)
                         sequence.push(width)
                         total+=width
                         word>>>=2
@@ -160,7 +163,21 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                 position+=width
                 return {begin,width}
             })
-            programs.push({pipeline,statusGroup,layer,steps,sequence,
+            let digit
+            if(cooperative) {
+                if(!sequence.includes(7)) throw Error('exchange never selected')
+                const before=performance.now()
+                const module=device.createShaderModule({code:digitShader})
+                const tile=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'main'}})
+                log.compileMs[name]+=performance.now()-before
+                const bind=(index,bs)=>device.createBindGroup({
+                    layout:tile.getBindGroupLayout(index),
+                    entries:bs.map((buffer,binding)=>({binding,resource:{buffer}})),
+                })
+                digit={pipeline:tile,statusGroup:bind(1,[status]),
+                    groups:[bind(0,[data[0],data[1],layer]),bind(0,[data[1],data[0],layer])]}
+            }
+            programs.push({pipeline,statusGroup,layer,steps,sequence,digit,
                 groups:[group(0,[data[0],data[1],layer]),group(0,[data[1],data[0],layer])]})
         }
         const guard = 0xdeadbeef
@@ -181,7 +198,7 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
             const index=scaling?Math.min(1,round):round%inputs.length
             for(let j=0;j<names.length;j++) {
                 const i=(round+j)%names.length,name=names[i]
-                const {pipeline,statusGroup,groups,layer,steps,sequence}=programs[i]
+                const {layer,steps,sequence,digit}=programs[i]
                 const start=performance.now()
                 device.queue.writeBuffer(data[0],0,seed)
                 device.queue.writeBuffer(data[0],0,inputs[index])
@@ -194,14 +211,15 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                         const step=first+k
                         const {begin,width}=steps[step]
                         enc.copyBufferToBuffer(layers,4*begin,layer,0,4)
-                        if(sequence) enc.copyBufferToBuffer(layers,4*(depth+width),layer,bytes,4)
+                        if(sequence && width!==7) enc.copyBufferToBuffer(layers,4*(depth+width),layer,bytes,4)
                         enc.clearBuffer(status)
                         const pass=enc.beginComputePass({timestampWrites:{
                             querySet:queries,beginningOfPassWriteIndex:2*k,endOfPassWriteIndex:2*k+1}})
+                        const {pipeline,statusGroup,groups}=width===7?digit:programs[i]
                         pass.setPipeline(pipeline)
                         pass.setBindGroup(0,groups[step%2])
                         pass.setBindGroup(1,statusGroup)
-                        pass.dispatchWorkgroups(Math.ceil(n/(64*(1<<width))))
+                        pass.dispatchWorkgroups(width===7?n/128:Math.ceil(n/(64*(1<<width))))
                         pass.end()
                         if(step===0 && name.endsWith('@exposed'))
                             enc.copyBufferToBuffer(data[1],0,read,snapshot,n*4)

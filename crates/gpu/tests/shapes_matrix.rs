@@ -498,6 +498,24 @@ fn cooperative_tile() {
     assert!(!init_ingot(&mut db, &url));
     driver::generation::prepare_ingots(&mut db, std::slice::from_ref(&url)).unwrap();
     let ingot = db.workspace().containing_ingot(&db, url).unwrap();
+    let bush = find_func(&db, ingot.root_mod(&db), "bush_round").unwrap();
+    let lowered = lower_function(&db, bush).unwrap();
+    let digit = |depth| fe_gpu::wgsl::print_digit_exchange(&lowered.module, lowered.root, depth);
+    assert!(digit(6).is_err() && digit(23).is_err());
+    let shader = digit(16).unwrap();
+    common::naga_roundtrip(&shader).unwrap();
+    let invalid = BTreeMap::from([(0, vec![1; 65536]), (1, vec![POISON; 65536]), (2, vec![10])]);
+    let rejected = device::run_stage(&shader, &invalid, 1, 512, true);
+    assert_eq!(rejected.status, Some(FaultKind::IndexOutOfBounds.code()));
+    assert_eq!(rejected.output, invalid[&1]);
+    // The first seven layers on ones leave only the DC term per tile.
+    let mut valid = invalid;
+    valid.insert(2, vec![0]);
+    let first = device::run_stage(&shader, &valid, 1, 512, true);
+    assert_eq!(first.status, Some(0));
+    for (i, word) in first.output.iter().enumerate() {
+        assert_eq!(*word, if i % 128 == 0 { 128 } else { 0 }, "word {i}");
+    }
     let f = find_func(&db, ingot.root_mod(&db), "tile_round").unwrap();
     let entry = lower_function(&db, f).unwrap();
     assert!(print_exchange(&entry.module, entry.root, 0).is_err());
@@ -527,6 +545,7 @@ fn cooperative_tile() {
     assert_eq!(failed.output, short[&1]);
     if let Some(dir) = common::out_dir() {
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("digit.wgsl"), &shader).unwrap();
         std::fs::write(dir.join("tile128.wgsl"), &text).unwrap();
     }
 }

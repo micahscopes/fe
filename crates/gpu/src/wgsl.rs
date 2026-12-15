@@ -192,6 +192,27 @@ fn touches_device(body: &[Stmt]) -> bool {
 /// storage and barriers. The caller supplies disjoint input/output bindings
 /// and a zeroed status word, and checks status before consuming any tile.
 pub fn print_exchange(m: &Module, root: FuncId, rounds: u32) -> Result<String, PrintError> {
+    checked_exchange(m, root, rounds, None)
+}
+
+/// Gather a seven-bit digit from the high end and insert it at the
+/// position in binding 2. Pass the insertion position and group index
+/// to the pure lane function before the usual four arguments.
+pub fn print_digit_exchange(m: &Module, root: FuncId, depth: u32) -> Result<String, PrintError> {
+    if !(7..=22).contains(&depth) {
+        return Err(PrintError::Malformed(
+            "digit exchange exceeds dispatch limits".into(),
+        ));
+    }
+    checked_exchange(m, root, 7, Some(depth))
+}
+
+fn checked_exchange(
+    m: &Module,
+    root: FuncId,
+    rounds: u32,
+    depth: Option<u32>,
+) -> Result<String, PrintError> {
     let Some(f) = m.functions.get(root) else {
         return Err(PrintError::Malformed("missing exchange function".into()));
     };
@@ -201,26 +222,30 @@ pub fn print_exchange(m: &Module, root: FuncId, rounds: u32) -> Result<String, P
         || m.functions
             .iter()
             .any(|function| touches_device(&function.body))
-        || f.params.len() != 4
+        || f.params.len() != (if depth.is_some() { 6 } else { 4 })
         || f.params.iter().any(|p| p.by_ref || p.ty != Ty::U32)
         || f.ret != Some(Ty::array(Ty::U32, 4))
     {
         return Err(PrintError::Malformed(
-            "expected a pure four-word exchange function and 1..32 rounds".into(),
+            "expected a pure exchange function with matching layout and 1..32 rounds".into(),
         ));
     }
-    print_with_entry(m, Some((root, rounds))).map(|(text, _)| text)
+    print_with_entry(m, Some((root, rounds, depth))).map(|(text, _)| text)
 }
 
 fn print_with_entry(
     m: &Module,
-    exchange: Option<(FuncId, u32)>,
+    exchange: Option<(FuncId, u32, Option<u32>)>,
 ) -> Result<(String, PrintStats), PrintError> {
     let mut names = std::collections::HashSet::new();
     if exchange.is_some() {
         names.extend(
             [
                 "tile_in",
+                "digit_pos",
+                "low_mask",
+                "tile_params",
+                "tile_dest",
                 "tile_out",
                 "scratch",
                 "failed",
@@ -314,20 +339,55 @@ fn print_with_entry(
     if let Some(stage) = &m.stage {
         p.stage_entry(stage, &mut out)?;
     }
-    if let Some((root, rounds)) = exchange {
-        p.exchange_entry(root, rounds, &mut out);
+    if let Some((root, rounds, depth)) = exchange {
+        p.exchange_entry(root, rounds, depth, &mut out);
     }
     Ok((out, p.stats))
 }
 
 impl<'m> Printer<'m> {
-    fn exchange_entry(&self, root: FuncId, rounds: u32, out: &mut String) {
+    fn exchange_entry(&self, root: FuncId, rounds: u32, depth: Option<u32>, out: &mut String) {
         let status = &self.status.as_ref().unwrap().1;
         let kernel = &self.func_names[root];
         let code = FaultKind::IndexOutOfBounds.code();
         let check = self.fault.as_ref().map_or_else(String::new, |fault| {
             format!("if {fault} != 0u {{ atomicStore(&failed, {fault}); }}")
         });
+        // Insert the seven lane/port bits between two disjoint fields
+        // of the group index. Every destination has exactly one writer.
+        let (binding, layout, args) = if let Some(depth) = depth {
+            let stride = 1u32 << (depth - 7);
+            let limit = depth - 7;
+            (
+                "@group(0) @binding(2) var<storage, read> tile_params: array<u32>;",
+                format!(
+                    r#"
+  let digit_pos = tile_params[0];
+  if group_count.x != {stride}u || digit_pos > {limit}u {{
+    atomicStore(&{status}.code, {code}u);
+    return;
+  }}
+  let low_mask = (1u << digit_pos) - 1u;
+  let tile_dest = ((group_id.x & ~low_mask) << 7u) | (group_id.x & low_mask) | (lane << digit_pos);
+  let base = group_id.x + lane * {stride}u;
+  var a = tile_in[base];
+  var b = tile_in[base + 64u * {stride}u];"#
+                ),
+                "digit_pos, group_id.x, ",
+            )
+        } else {
+            (
+                "",
+                String::from(
+                    r#"
+  let digit_pos = 0u;
+  let tile_dest = group_id.x * 128u + lane;
+  var a = tile_in[tile_dest];
+  var b = tile_in[tile_dest + 64u];"#,
+                ),
+                "",
+            )
+        };
         // A lane fault ends the pure call only. All lanes still reach both
         // barriers, so no lane reuses scratch while another is reading it.
         // The second barrier also separates the last read of failed from
@@ -337,6 +397,7 @@ impl<'m> Printer<'m> {
             r#"
 @group(0) @binding(0) var<storage, read> tile_in: array<u32>;
 @group(0) @binding(1) var<storage, read_write> tile_out: array<u32>;
+{binding}
 var<workgroup> scratch: array<u32, 128>;
 var<workgroup> failed: atomic<u32>;
 @compute @workgroup_size(64)
@@ -349,14 +410,12 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
     atomicStore(&{status}.code, {code}u);
     return;
   }}
-  let base = group_id.x * 128u;
-  var a = tile_in[base + lane];
-  var b = tile_in[base + lane + 64u];
+{layout}
   var live = true;
   for (var phase = 0u; phase < {rounds}u; phase++) {{
     var ports: array<u32, 4>;
     if live {{
-      ports = {kernel}(phase, lane, a, b);
+      ports = {kernel}({args}phase, lane, a, b);
       {check}
       if ports[2] >= 128u || ports[3] >= 128u {{
         atomicStore(&failed, {code}u);
@@ -373,8 +432,8 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
     workgroupBarrier();
   }}
   if live {{
-    tile_out[base + lane] = a;
-    tile_out[base + lane + 64u] = b;
+    tile_out[tile_dest] = a;
+    tile_out[tile_dest + (64u << digit_pos)] = b;
   }} else if lane == 0u {{
     atomicStore(&{status}.code, atomicLoad(&failed));
   }}

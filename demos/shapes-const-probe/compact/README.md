@@ -130,3 +130,31 @@ WGSL emitter owns scratch, uniform barriers and publication. Dispatch one
 and a cleared status word. Discard the whole result on any error. The emitter
 does not specify priority between simultaneous faults. This test does not
 change the planner for larger transforms.
+
+### Seven-layer regions of the 65,536-point bush
+
+The cooperative profile gives the compiler a deliberately optimistic 100 µs
+trial price for seven layers. Its candidates have widths 1, 2 and 7. The
+default retains 1, 2 and 4. The last two bits of each successive schedule
+word encode a one-based candidate index. The browser consumes that choice.
+It never chooses the cut positions.
+
+Run the full GPU shapes_matrix test with FE_GPU_OUT_DIR set. On a secure
+WebGPU page with timestamp queries, load check.js and provide the emitted
+b65536.wgsl and digit.wgsl strings as base and tile. For correctness run
+
+```js
+await check({"b65536@measured":base, "digit@measured":base,
+             "digit@exposed":base, "b65536@exposed":base},
+            65536, 2, false, true, null, tile)
+```
+
+For alternating paired timing, omit both exposed entries and use 40 repeats.
+Save the returned object as JSON and run `python3 digit_report.py receipt.json`.
+This independently enumerates legal covers and excludes round zero from timing.
+GPU span includes gaps between passes. Host time includes upload, guards,
+submission and readback but excludes pipeline creation, setup and CPU validation.
+
+The seven-layer kernel computes twiddles on demand. The existing kernel reads
+a precomputed table. This comparison measures the two complete implementations.
+To isolate the effect of cooperation, give both the same twiddle provider.

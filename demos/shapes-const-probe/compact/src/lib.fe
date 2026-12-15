@@ -225,7 +225,7 @@ const fn digit_slot(_ i: usize, _ stride: usize, _ start: usize, _ bits: usize, 
 
 #[test]
 fn digit_slots_match_composition() {
-    for bits in 1..5 {
+    for bits in 1..8 {
         let radix: usize = 1 << bits
         let stride: usize = 65536 / radix
         for start in 0..(17-bits) {
@@ -274,10 +274,21 @@ const fn at_layer<const D: usize>(_ completed: usize, _ demand: Demand) -> [Dema
 
 // Little-endian two-bit tags 1, 2 and 3 denote one, two and four layers.
 // Every path covers exactly 16 layers. No tag may straddle the last layer.
-const fn packed_steps(_ boundary: u32, _ observers: [Demand; 16]) -> u32 {
+const fn packed_steps(_ boundary: u32, _ observers: [Demand; 16], _ cooperative: bool) -> u32 {
     let ports = together<16>(at_layer<16>(16, SNAPSHOT), observers)
     let readers = requirements<16>(ports, [false; 16], [0; 16])
-    let plan = observed_segments<16, 3>([1,2,4], INTERVALS, boundary, readers)
+    // Experimental profile prices a seven-layer exchange optimistically
+    // to force measurement. Tag 3 selects the profile's third implementation.
+    var costs = INTERVALS
+    let wide: usize = if cooperative { 7 } else { 4 }
+    if cooperative {
+        var j: usize = 0
+        while j < 16 {
+            costs[j][2] = if j <= 9 { 100000 } else { 0 }
+            j += 1
+        }
+    }
+    let plan = observed_segments<16, 3>([1,2,wide], costs, boundary, readers)
     assert(plan.feasible)
     let path = plan.next
     var pos: usize = 0
@@ -285,8 +296,8 @@ const fn packed_steps(_ boundary: u32, _ observers: [Demand; 16]) -> u32 {
     var shift: u32 = 0
     while pos < 16 {
         let width = path[pos]
-        assert(width == 1 || width == 2 || width == 4)
-        let tag: u32 = if width == 4 { 3 } else { width.downcast_truncate() }
+        assert(width == 1 || width == 2 || width == wide)
+        let tag: u32 = if width == wide { 3 } else { width.downcast_truncate() }
         result = result | (tag << shift)
         shift += 2
         pos += width
@@ -295,11 +306,14 @@ const fn packed_steps(_ boundary: u32, _ observers: [Demand; 16]) -> u32 {
     result
 }
 
-const MEASURED: u32 = packed_steps(23642, [UNUSED; 16])
-const EXPOSED: u32 = packed_steps(23642, at_layer<16>(1, SNAPSHOT))
+const COOPERATIVE: u32 = packed_steps(23642, [UNUSED; 16], true)
+const COOPERATIVE_EXPOSED: u32 = packed_steps(23642, at_layer<16>(1, SNAPSHOT), true)
+static_assert((COOPERATIVE_EXPOSED & 3) == 1 && COOPERATIVE_EXPOSED != COOPERATIVE)
+const MEASURED: u32 = packed_steps(23642, [UNUSED; 16], false)
+const EXPOSED: u32 = packed_steps(23642, at_layer<16>(1, SNAPSHOT), false)
 static_assert((EXPOSED & 3) == 1 && EXPOSED != MEASURED)
 // A hypothetical lower boundary cost for a sensitivity test only.
-const SENSITIVITY: u32 = packed_steps(7500, [UNUSED; 16])
+const SENSITIVITY: u32 = packed_steps(7500, [UNUSED; 16], false)
 
 // The optional table is produced once by the same Fe entry. Its first word
 // is the current layer and its remaining words are powers in Montgomery form.
@@ -362,14 +376,14 @@ fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32, _ policy: Ch
     let op = params.load(0)
     let n: usize = 1 << D
     let root = K::from_rep(canonical)
-    if op == 0xfffffff9 || op == 0xfffffffb || op == 0xfffffffa {
+    if op == 0xfffffff7 || op == 0xfffffff8 || op == 0xfffffff9 || op == 0xfffffffb || op == 0xfffffffa {
         assert(D == 16)
         if i == 0 {
-            let steps = if op == 0xfffffff9 { EXPOSED } else if op == 0xfffffffb { MEASURED } else { SENSITIVITY }
+            let steps = if op == 0xfffffff7 { COOPERATIVE_EXPOSED } else if op == 0xfffffff8 { COOPERATIVE } else if op == 0xfffffff9 { EXPOSED } else if op == 0xfffffffb { MEASURED } else { SENSITIVITY }
             dst.store(n+1, steps)
         }
     }
-    if op == 0xfffffff9 || op == 0xfffffffb || op == 0xfffffffa || op == 0xffffffff || op == 0xfffffffe || op == 0xfffffffd || op == 0xfffffffc {
+    if op == 0xfffffff7 || op == 0xfffffff8 || op == 0xfffffff9 || op == 0xfffffffb || op == 0xfffffffa || op == 0xffffffff || op == 0xfffffffe || op == 0xfffffffd || op == 0xfffffffc {
         if op >= 0xfffffffc && op != 0xffffffff && i == 0 {
             let radix = if op == 0xfffffffe { policy.gpu }
                 else if op == 0xfffffffd { policy.host } else { policy.vulkan }
@@ -1053,4 +1067,57 @@ fn tile_round_contract() {
         }
     }
     for i in 0..128 { assert(values[i] == want[i].to_rep()) }
+}
+
+// The same digit embedding as fused, with the register vector distributed
+// over a workgroup. The outer shape fixes every phase, including cross terms.
+pub fn bush_round(_ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: u32, _ right: u32) -> [u32; 4] {
+    let d = (start + step) as usize
+    let slot = digit_slot(group as usize, 512, start as usize, step as usize, lane as usize)
+    let layer = B65536[d]
+    let w = K::from_rep(ROOT65536)
+    let a = K::from_residue(left) * pow_size(w, digit_phase(layer, d, slot))
+    let b = K::from_residue(right) * pow_size(w, digit_phase(layer, d, slot+32768))
+    let x = structure::exchange::source_word(step, lane)
+    let y = structure::exchange::source_word(step, lane+64)
+    [(a+b).residue(), (a-b).residue(), x, y]
+}
+
+// Check one nontrivial group at every legal position against the ordinary
+// unfused layer semantics. Slot arithmetic here uses division and remainder.
+#[test]
+fn bush_region_contract() {
+    let w = K::from_rep(ROOT65536)
+    for start in 0..10 {
+        let i: usize = 341
+        var values: [u32; 128] = [0; 128]
+        for k in 0..128 { values[k] = (k+1).downcast_truncate() }
+        for step in 0..7 {
+            let layer = B65536[start+step]
+            var ports: [u32; 128] = [0; 128]
+            var reads: [u32; 128] = [0; 128]
+            var expected: [u32; 128] = [0; 128]
+            for k in 0..64 {
+                let r = bush_round(start.downcast_truncate(), 341, step.downcast_truncate(), k.downcast_truncate(), values[k], values[k+64])
+                ports[2*k] = r[0]
+                ports[2*k+1] = r[1]
+                reads[k] = r[2]
+                reads[k+64] = r[3]
+                let slot = slot_at(i, 512, 1 << start, 1 << step, k)
+                let a = K::from_residue(values[k]) * pow_size(w, phase(layer, slot))
+                let b = K::from_residue(values[k+64]) * pow_size(w, phase(layer, slot+32768))
+                let (s,t) = destinations(layer, slot)
+                let width: usize = 1 << step
+                let j = k / width * (width*2) + k % width
+                assert(s == slot_at(i, 512, 1 << start, width*2, j))
+                assert(t == slot_at(i, 512, 1 << start, width*2, j+width))
+                expected[j] = (a+b).residue()
+                expected[j+width] = (a-b).residue()
+            }
+            for k in 0..128 {
+                values[k] = ports[reads[k] as usize]
+                assert(values[k] == expected[k])
+            }
+        }
+    }
 }
