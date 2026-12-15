@@ -549,14 +549,17 @@ impl ToDoc for ast::QuoteExpr {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let alloc = &ctx.alloc;
 
-        let declaration_list = self.param_list().is_some()
+        let explicit_list = self.param_list().is_some()
             || self.field_list().is_some()
             || self.variant_list().is_some()
             || self.syntax().children().any(|node| {
                 ast::MsgVariantList::can_cast(node.kind())
                     || ast::RecvArmList::can_cast(node.kind())
+                    || ast::UsesParamList::can_cast(node.kind())
+                    || ast::RecordPatFieldList::can_cast(node.kind())
+                    || node.kind() == SyntaxKind::QuoteStmtList
             });
-        if self.item_list().is_none() && !declaration_list {
+        if self.item_list().is_none() && !explicit_list {
             return alloc.text(ctx.snippet(self.syntax().text_range()));
         }
 
@@ -567,6 +570,9 @@ impl ToDoc for ast::QuoteExpr {
             |node| {
                 if let Some(items) = ast::QuoteItemList::cast(node.clone()) {
                     return Some(TokenPiece::new(items.to_doc(ctx)).space_before());
+                }
+                if node.kind() == SyntaxKind::QuoteStmtList {
+                    return Some(TokenPiece::new(block_doc(&node, ctx).group()).space_before());
                 }
                 let list = ast::FuncParamList::cast(node.clone())
                     .map(|list| list.to_doc(ctx))
@@ -579,7 +585,11 @@ impl ToDoc for ast::QuoteExpr {
                     .or_else(|| {
                         ast::MsgVariantList::cast(node.clone()).map(|list| list.to_doc(ctx))
                     })
-                    .or_else(|| ast::RecvArmList::cast(node.clone()).map(|list| list.to_doc(ctx)));
+                    .or_else(|| ast::RecvArmList::cast(node.clone()).map(|list| list.to_doc(ctx)))
+                    .or_else(|| ast::UsesParamList::cast(node.clone()).map(|list| list.to_doc(ctx)))
+                    .or_else(|| {
+                        ast::RecordPatFieldList::cast(node.clone()).map(|list| list.to_doc(ctx))
+                    });
                 if let Some(list) = list {
                     return Some(TokenPiece::new(list).space_before());
                 }
@@ -588,10 +598,17 @@ impl ToDoc for ast::QuoteExpr {
                 })
             },
             |token| {
-                (declaration_list
+                (explicit_list
                     && matches!(
                         token.text(),
-                        "params" | "fields" | "variants" | "msg_variants" | "recv_arms"
+                        "params"
+                            | "fields"
+                            | "variants"
+                            | "msg_variants"
+                            | "recv_arms"
+                            | "uses"
+                            | "stmts"
+                            | "pat_fields"
                     ))
                 .then(|| TokenPiece::new(alloc.text(ctx.token(&token))).space_before())
             },
@@ -1234,21 +1251,32 @@ impl ToDoc for ast::UsesClause {
 impl ToDoc for ast::UsesParamList {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let clause_indent = ctx.config.clause_indent as isize;
-        block_list_auto(
-            ctx,
-            self.syntax(),
-            "(",
-            ")",
-            ast::UsesParam::cast,
-            clause_indent,
-            true,
-        )
+        let cast = ast::DeclListElement::<ast::UsesParam>::cast;
+        if self
+            .syntax()
+            .first_token()
+            .is_some_and(|token| token.kind() == SyntaxKind::LBrace)
+        {
+            return block_list_spaced_auto(
+                ctx,
+                self.syntax(),
+                "{",
+                "}",
+                cast,
+                ctx.config.indent_width as isize,
+                true,
+            );
+        }
+        block_list_auto(ctx, self.syntax(), "(", ")", cast, clause_indent, true)
     }
 }
 
 impl ToDoc for ast::UsesParam {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let alloc = &ctx.alloc;
+        if has_comment_tokens(self.syntax()) {
+            return alloc.text(ctx.snippet(self.syntax().text_range()));
+        }
         let mut doc = alloc.nil();
         let mode = if self.mut_token().is_some() {
             "mut "
@@ -1574,131 +1602,126 @@ impl ToDoc for ast::ParenExpr {
 
 impl ToDoc for ast::BlockExpr {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
-        use parser::TextRange;
-
-        let alloc = &ctx.alloc;
-
-        let has_stmt = self.stmts().next().is_some();
-        let has_item = self.items().next().is_some();
-        let has_comment = self
-            .syntax()
-            .children_with_tokens()
-            .any(|child| matches!(child, NodeOrToken::Token(t) if t.kind() == SyntaxKind::Comment));
-
-        if !has_stmt && !has_item && !has_comment {
-            return alloc.text("{}");
-        }
-
-        // Collect all block elements with their source ranges for blank line detection
-        struct BlockElement<'a> {
-            doc: Doc<'a>,
-            range: TextRange,
-        }
-
-        let mut elements: Vec<BlockElement<'a>> = Vec::new();
-
-        // Process children in source order to preserve blank lines
-        let mut children = self.syntax().children_with_tokens().peekable();
-
-        // Skip leading `{` and whitespace (but not comments).
-        while let Some(child) = children.peek() {
-            match child {
-                NodeOrToken::Token(t)
-                    if matches!(t.kind(), SyntaxKind::LBrace | SyntaxKind::WhiteSpace) =>
-                {
-                    children.next();
-                }
-                _ => break,
-            }
-        }
-
-        for child in children {
-            match child {
-                NodeOrToken::Node(node) => {
-                    let range = node.text_range();
-                    if let Some(stmt) = ast::Stmt::cast(node.clone()) {
-                        elements.push(BlockElement {
-                            doc: stmt.to_doc(ctx),
-                            range,
-                        });
-                    } else if let Some(item) = ast::Item::cast(node.clone()) {
-                        elements.push(BlockElement {
-                            doc: item.to_doc(ctx),
-                            range,
-                        });
-                    }
-                }
-                NodeOrToken::Token(tok) => {
-                    if tok.kind() == SyntaxKind::Comment {
-                        let comment_doc = alloc.text(ctx.token(&tok));
-
-                        // If the comment is on the same line as the previous element, treat it
-                        // as a trailing comment on that line instead of forcing a new line.
-                        if let Some(last) = elements.last_mut() {
-                            let gap = TextRange::new(last.range.end(), tok.text_range().start());
-                            let gap_text = ctx.snippet(gap);
-                            let has_newline = gap_text.chars().any(|c| c == '\n');
-
-                            if !has_newline {
-                                last.doc =
-                                    last.doc.clone().append(alloc.text(" ")).append(comment_doc);
-                                last.range =
-                                    TextRange::new(last.range.start(), tok.text_range().end());
-                                continue;
-                            }
-                        }
-
-                        elements.push(BlockElement {
-                            doc: comment_doc,
-                            range: tok.text_range(),
-                        });
-                    }
-                    // Skip other tokens (whitespace, braces, etc.)
-                }
-            }
-        }
-
-        if elements.is_empty() {
-            return alloc.text("{}");
-        }
-
-        let indent = ctx.config.indent_width as isize;
-
-        // Check if this is a simple single-element block that can render on one line
-        // (no blank lines between elements, no comments as standalone elements)
-        if elements.len() == 1 && !has_comment {
-            // Simple block: can render as `{ expr }` on one line or break to multiple lines
-            // Don't use .group() here - let the parent (e.g., if-else) control breaking
-            let elem_doc = elements.into_iter().next().unwrap().doc;
-            return alloc
-                .text("{")
-                .append(alloc.line().append(elem_doc).nest(indent))
-                .append(alloc.line())
-                .append(alloc.text("}"));
-        }
-
-        // Complex block: always use hard line breaks
-        let mut inner = alloc.nil();
-        let mut prev_end: Option<parser::TextSize> = None;
-
-        for elem in elements {
-            // Check if there was a blank line before this element
-            let needs_blank_line = if let Some(prev) = prev_end {
-                newline_count(ctx.snippet(TextRange::new(prev, elem.range.start()))) >= 2
-            } else {
-                false
-            };
-
-            inner = inner
-                .append(hardlines(alloc, if needs_blank_line { 2 } else { 1 }))
-                .append(elem.doc);
-            prev_end = Some(elem.range.end());
-        }
-
-        alloc
-            .text("{")
-            .append(inner.nest(indent))
-            .append(alloc.hardline())
-            .append(alloc.text("}"))
+        block_doc(self.syntax(), ctx)
     }
+}
+
+fn block_doc<'a>(syntax: &parser::SyntaxNode, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
+    use parser::TextRange;
+
+    let alloc = &ctx.alloc;
+
+    let has_comment = syntax
+        .children_with_tokens()
+        .any(|child| matches!(child, NodeOrToken::Token(t) if t.kind() == SyntaxKind::Comment));
+
+    // Collect all block elements with their source ranges for blank line detection
+    struct BlockElement<'a> {
+        doc: Doc<'a>,
+        range: TextRange,
+    }
+
+    let mut elements: Vec<BlockElement<'a>> = Vec::new();
+
+    // Process children in source order to preserve blank lines
+    let mut children = syntax.children_with_tokens().peekable();
+
+    // Skip leading `{` and whitespace (but not comments).
+    while let Some(child) = children.peek() {
+        match child {
+            NodeOrToken::Token(t)
+                if matches!(t.kind(), SyntaxKind::LBrace | SyntaxKind::WhiteSpace) =>
+            {
+                children.next();
+            }
+            _ => break,
+        }
+    }
+
+    for child in children {
+        match child {
+            NodeOrToken::Node(node) => {
+                let range = node.text_range();
+                if let Some(stmt) = ast::DeclListElement::<ast::Stmt>::cast(node.clone()) {
+                    elements.push(BlockElement {
+                        doc: stmt.to_doc(ctx),
+                        range,
+                    });
+                } else if let Some(item) = ast::Item::cast(node.clone()) {
+                    elements.push(BlockElement {
+                        doc: item.to_doc(ctx),
+                        range,
+                    });
+                }
+            }
+            NodeOrToken::Token(tok) => {
+                if tok.kind() == SyntaxKind::Comment {
+                    let comment_doc = alloc.text(ctx.token(&tok));
+
+                    // If the comment is on the same line as the previous element, treat it
+                    // as a trailing comment on that line instead of forcing a new line.
+                    if let Some(last) = elements.last_mut() {
+                        let gap = TextRange::new(last.range.end(), tok.text_range().start());
+                        let gap_text = ctx.snippet(gap);
+                        let has_newline = gap_text.chars().any(|c| c == '\n');
+
+                        if !has_newline {
+                            last.doc = last.doc.clone().append(alloc.text(" ")).append(comment_doc);
+                            last.range = TextRange::new(last.range.start(), tok.text_range().end());
+                            continue;
+                        }
+                    }
+
+                    elements.push(BlockElement {
+                        doc: comment_doc,
+                        range: tok.text_range(),
+                    });
+                }
+                // Skip other tokens (whitespace, braces, etc.)
+            }
+        }
+    }
+
+    if elements.is_empty() {
+        return alloc.text("{}");
+    }
+
+    let indent = ctx.config.indent_width as isize;
+
+    // Check if this is a simple single-element block that can render on one line
+    // (no blank lines between elements, no comments as standalone elements)
+    if elements.len() == 1 && !has_comment {
+        // Simple block: can render as `{ expr }` on one line or break to multiple lines
+        // Don't use .group() here - let the parent (e.g., if-else) control breaking
+        let elem_doc = elements.into_iter().next().unwrap().doc;
+        return alloc
+            .text("{")
+            .append(alloc.line().append(elem_doc).nest(indent))
+            .append(alloc.line())
+            .append(alloc.text("}"));
+    }
+
+    // Complex block: always use hard line breaks
+    let mut inner = alloc.nil();
+    let mut prev_end: Option<parser::TextSize> = None;
+
+    for elem in elements {
+        // Check if there was a blank line before this element
+        let needs_blank_line = if let Some(prev) = prev_end {
+            newline_count(ctx.snippet(TextRange::new(prev, elem.range.start()))) >= 2
+        } else {
+            false
+        };
+
+        inner = inner
+            .append(hardlines(alloc, if needs_blank_line { 2 } else { 1 }))
+            .append(elem.doc);
+        prev_end = Some(elem.range.end());
+    }
+
+    alloc
+        .text("{")
+        .append(inner.nest(indent))
+        .append(alloc.hardline())
+        .append(alloc.text("}"))
 }

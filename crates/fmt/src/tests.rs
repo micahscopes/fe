@@ -474,3 +474,75 @@ fn message_variant_and_receiver_arm_quotations_roundtrip() {
         formatted
     );
 }
+
+#[test]
+fn generated_uses_statements_and_pattern_fields_roundtrip() {
+    let source = r#"const fn make() {
+    quote uses {}
+    quote stmts {}
+    quote pat_fields {}
+    quote uses{mut ${key},${..uses_list}}
+    quote pat_fields{${label}:${pat},${..fields}}
+    quote stmts{
+        var tmp=1
+        ${..steps} // statements from another quote
+        tmp+=2
+    }
+    quote {
+        fn generated() uses (${..uses_list}) {
+            ${..steps}
+            match x { Row { ${..fields}, .. } => 1, _ => 0 }
+        }
+        contract Receiver {
+            recv Api {
+                Read { ${..fields}, amount: ${bound.pattern()} } -> u256
+                    uses (mut ${key}, ${..uses_list}) {
+                    ${..steps}
+                    1
+                }
+            }
+        }
+    }
+}
+fn ordinary() uses (mut Key) {}
+"#;
+    let config = crate::Config::default();
+    let formatted = crate::format_str(source, &config).expect("format quotation lists");
+    for text in [
+        "quote uses {}",
+        "quote stmts {}",
+        "quote pat_fields {}",
+        "quote uses { mut ${key}, ${..uses_list} }",
+        "quote pat_fields { ${label}: ${pat}, ${..fields} }",
+        "var tmp = 1",
+        "${..steps} // statements from another quote",
+        "tmp += 2",
+        "Row { ${..fields}, .. }",
+        "Read { ${..fields}, amount: ${bound.pattern()} }",
+        "uses (mut ${key}, ${..uses_list})",
+        "fn ordinary() uses (mut Key) {}",
+    ] {
+        assert!(formatted.contains(text), "{text:?}\n{formatted}");
+    }
+    for marker in ["${..uses_list}", "${..steps}", "${..fields}"] {
+        assert_eq!(formatted.matches(marker).count(), 3, "{formatted}");
+    }
+    let (_, errors) = parser::parse_source_file(&formatted, parser::RecoveryMode::NoRecover);
+    assert!(errors.is_empty(), "{errors:?}\n{formatted}");
+    assert_eq!(crate::format_str(&formatted, &config).unwrap(), formatted);
+}
+
+#[test]
+fn scoped_var_pattern_quote_roundtrips() {
+    let source = r#"const fn fragment() {
+    quote { var ${bound.pattern()} = 1 }
+    quote stmts { var ${bound.pattern()}=1 }
+}"#;
+    let config = crate::Config::default();
+    let formatted = crate::format_str(source, &config).expect("format a scoped variable");
+    assert!(formatted.contains("quote { var ${bound.pattern()} = 1 }"));
+    assert!(formatted.contains("quote stmts { var ${bound.pattern()} = 1 }"));
+    let (_, errors) = parser::parse_source_file(&formatted, parser::RecoveryMode::NoRecover);
+    assert!(errors.is_empty(), "{errors:?}\n{formatted}");
+    assert_eq!(crate::format_str(&formatted, &config).unwrap(), formatted);
+}
