@@ -73,7 +73,41 @@ impl Seed for Variants {}
 impl Seed for MsgVariants {}
 impl Seed for RecvArms {}
 
+/// A scoped binding for a generated receiver pattern and its arm body.
+pub struct ParamBinding {
+    pat: Code<Pat>,
+    expr: Code<Expr>,
+}
+
+impl Copy for ParamBinding {}
+
+impl ParamBinding {
+    /// Declare the binding in the receiver pattern.
+    pub const fn pattern(self) -> Code<Pat> {
+        self.pat
+    }
+
+    /// Refer to the binding in the receiver body.
+    pub const fn value(self) -> Code<Expr> {
+        self.expr
+    }
+}
+
+/// Bind one local in a generated receiver pattern and close it around the returned item code.
+pub const fn bind_param<F: Fn(ParamBinding) -> Code<Item>>(
+    _ label: Ident,
+    _ body: F,
+) -> Code<Item> uses F::E {
+    let pat = open_recv_binding(label)
+    let expr = recv_binding_expr(pat)
+    close_recv_binding(pat, body(ParamBinding { pat, expr }))
+}
+
 extern {
+    const fn open_recv_binding(_ label: Ident) -> Code<Pat>
+    const fn recv_binding_expr(_ pat: Code<Pat>) -> Code<Expr>
+    const fn close_recv_binding(_ pat: Code<Pat>, _ result: Code<Item>) -> Code<Item>
+
     /// Check the half-open byte interval for one Fe identifier.
     pub const fn ident<const N: usize>(_ bytes: [u8; N], _ start: usize, _ end: usize) -> Ident
     /// Check the entire byte array for one Fe identifier.

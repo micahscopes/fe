@@ -2,8 +2,8 @@
 
 use crate::{
     hir_def::{
-        Body, BodyKind, Enum, ExprId, GenericParamOwner, IdentId, ItemKind, ModeMarker, PathId,
-        Struct, Trait, TypeAlias as HirTypeAlias, TypeFnDef, VariantKind,
+        Body, BodyKind, Enum, ExprId, Func, GenericParamOwner, IdentId, ItemKind, ModeMarker,
+        PathId, Struct, Trait, TypeAlias as HirTypeAlias, TypeFnDef, VariantKind,
         prim_ty::{IntTy as HirIntTy, PrimTy as HirPrimTy, UintTy as HirUintTy},
         scope_graph::ScopeId,
     },
@@ -1916,6 +1916,7 @@ pub enum InvalidCause<'db> {
     ConstEvalNonConstCall {
         body: Body<'db>,
         expr: ExprId,
+        implementation: Option<Func<'db>>,
     },
 
     ConstEvalDivisionByZero {
@@ -2126,7 +2127,7 @@ impl<'db> InvalidCause<'db> {
             InvalidCause::ConstEvalAborted { body, expr, abort } => {
                 Some((*body, *expr, abort.headline().to_string()))
             }
-            InvalidCause::ConstEvalNonConstCall { body, expr } => Some((
+            InvalidCause::ConstEvalNonConstCall { body, expr, .. } => Some((
                 *body,
                 *expr,
                 "non-const function call in const context".to_string(),

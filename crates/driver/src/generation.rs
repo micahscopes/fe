@@ -442,6 +442,7 @@ fn fragment_of_splice(
 ) -> Option<(url::Url, parser::TextRange)> {
     use common::generation::{FrozenCodeKind, FrozenHoleValue};
     match code {
+        FrozenCode::BindReceiver { body } => fragment_of_splice(db, body, url, range),
         FrozenCode::Concat { parts, .. } => parts
             .iter()
             .find_map(|part| fragment_of_splice(db, part, url, range)),
@@ -888,7 +889,7 @@ fn evaluation_error<'db>(
             *origin,
             "initialize this local before reading it during provider evaluation".into(),
         ),
-        CtfeError::NonConstCall { origin } => (
+        CtfeError::NonConstCall { origin, .. } => (
             *origin,
             "cannot call non-const function in const context".to_string(),
         ),

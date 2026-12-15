@@ -182,6 +182,7 @@ pub(super) struct BodyCtxt<'ctxt, 'db> {
     pub(super) source_map: BodySourceMap,
     pub(super) reflected_fields: ReflectedFields<'db>,
     pub(super) local_binders: Vec<LocalBinder<'db>>,
+    pub(super) receiver_site: Option<bool>,
     /// How many quotations were active where this body began.
     base_frames: usize,
     /// The quotations around each expression lowered inside a fragment that
@@ -610,6 +611,7 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
             source_map: BodySourceMap::default(),
             reflected_fields: ReflectedFields::default(),
             local_binders: Vec::new(),
+            receiver_site: None,
             base_frames,
             spliced: Vec::new(),
             spliced_pats: Vec::new(),

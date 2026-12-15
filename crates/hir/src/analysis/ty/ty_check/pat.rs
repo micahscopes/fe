@@ -481,11 +481,12 @@ impl<'db> TyChecker<'db> {
         // functions can also introduce fresh names with no written scope.
         if let Some(name) = path.as_ident(self.db) {
             let writer_scope = path.hygiene_scope(self.db);
-            let fresh = writer_scope.is_none()
-                && matches!(
-                    self.env.owner(),
-                    BodyOwner::Func(func, _) if is_generated_func(self.db, func)
-                );
+            let fresh = name.is_receiver_binding(self.db)
+                || (writer_scope.is_none()
+                    && matches!(
+                        self.env.owner(),
+                        BodyOwner::Func(func, _) if is_generated_func(self.db, func)
+                    ));
             let shadowed = |res: &NameRes<'db>| {
                 matches!(
                     res.scope(),

@@ -2313,6 +2313,15 @@ pub fn code_kind_from_ty<'db>(
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum CodeData<'db> {
+    BindReceiver {
+        token: usize,
+        body: Box<ItemCode<'db>>,
+    },
+    ReceiverBinding {
+        token: usize,
+        label: IdentHandle<'db>,
+        declaration: bool,
+    },
     Template {
         kind: common::generation::FrozenCodeKind,
         key: crate::analysis::semantic::SemanticInstanceKey<'db>,
@@ -2382,12 +2391,111 @@ impl<'db> ItemCode<'db> {
             CodeData::Template { kind, .. }
             | CodeData::Empty { kind }
             | CodeData::Concat { kind, .. } => *kind,
+            CodeData::BindReceiver { .. } => FrozenCodeKind::Item,
+            CodeData::ReceiverBinding {
+                declaration: true, ..
+            } => FrozenCodeKind::Pat,
+            CodeData::ReceiverBinding {
+                declaration: false, ..
+            } => FrozenCodeKind::Expr,
             CodeData::InitList(_) => FrozenCodeKind::Init,
             CodeData::ConstructType { .. }
             | CodeData::ConstructVariant { .. }
             | CodeData::FieldBinding { .. } => FrozenCodeKind::Expr,
             CodeData::TypePat { .. } | CodeData::VariantPat { .. } => FrozenCodeKind::Pat,
         }
+    }
+
+    pub(crate) fn receiver_binding(
+        token: usize,
+        label: IdentHandle<'db>,
+        declaration: bool,
+    ) -> Self {
+        Self {
+            data: CodeData::ReceiverBinding {
+                token,
+                label,
+                declaration,
+            },
+            expanded_nodes: 1,
+        }
+    }
+
+    pub(crate) fn close_receiver(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        token: usize,
+        active: &[usize],
+    ) -> Result<Self, &'static str> {
+        let mut declarations = 0;
+        self.visit_free_receiver_bindings(db, &mut |found, declaration| {
+            if !active.contains(&found) {
+                return Err("receiver binding escaped its callback");
+            }
+            declarations += usize::from(found == token && declaration);
+            Ok(())
+        })?;
+        if declarations != 1 {
+            return Err(
+                "callback must return exactly one declaring receiver pattern for its binding",
+            );
+        }
+        let expanded_nodes = self.expanded_nodes.saturating_add(1);
+        Ok(Self {
+            data: CodeData::BindReceiver {
+                token,
+                body: Box::new(self),
+            },
+            expanded_nodes,
+        })
+    }
+
+    pub(crate) fn visit_free_receiver_bindings(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        visit: &mut impl FnMut(usize, bool) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        self.visit_receiver_bindings(db, &mut Vec::new(), visit)
+    }
+
+    fn visit_receiver_bindings(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        enclosing: &mut Vec<usize>,
+        visit: &mut impl FnMut(usize, bool) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        match &self.data {
+            CodeData::BindReceiver { token, body } => {
+                enclosing.push(*token);
+                let result = body.visit_receiver_bindings(db, enclosing, visit);
+                enclosing.pop();
+                result?;
+            }
+            CodeData::ReceiverBinding {
+                token, declaration, ..
+            } if !enclosing.contains(token) => {
+                visit(*token, *declaration)?;
+            }
+            CodeData::Template { holes, .. } => {
+                for hole in holes.iter() {
+                    if let SemConstValue::ItemCode { code, .. } = hole.value(db) {
+                        code.visit_receiver_bindings(db, enclosing, visit)?;
+                    }
+                }
+            }
+            CodeData::InitList(items) | CodeData::Concat { parts: items, .. } => {
+                for item in items.iter() {
+                    item.visit_receiver_bindings(db, enclosing, visit)?;
+                }
+            }
+            CodeData::ConstructType { inits, .. } | CodeData::ConstructVariant { inits, .. } => {
+                for item in inits.iter() {
+                    item.visit_receiver_bindings(db, enclosing, visit)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// The templates of a list fragment, one per occurrence: nothing for an
@@ -2928,7 +3036,7 @@ impl<'db> ItemCode<'db> {
         header: Option<ScopeId<'db>>,
     ) -> Result<common::generation::FrozenCode, &'static str> {
         self.validate(db)?;
-        self.freeze_validated(db, header, header)
+        self.freeze_validated(db, header, header, &[])
     }
 
     /// Freeze provider output for the actual request. The derive header, if
@@ -2940,7 +3048,7 @@ impl<'db> ItemCode<'db> {
         header: Option<ScopeId<'db>>,
     ) -> Result<common::generation::FrozenCode, &'static str> {
         self.validate(db)?;
-        self.freeze_validated(db, header, Some(requester))
+        self.freeze_validated(db, header, Some(requester), &[])
     }
 
     fn freeze_validated(
@@ -2948,33 +3056,58 @@ impl<'db> ItemCode<'db> {
         db: &'db dyn HirAnalysisDb,
         header: Option<ScopeId<'db>>,
         requester: Option<ScopeId<'db>>,
+        enclosing: &[usize],
     ) -> Result<common::generation::FrozenCode, &'static str> {
         use common::generation::{FrozenCode, FrozenHoleValue};
         match &self.data {
+            CodeData::BindReceiver { token, body } => {
+                let mut local = enclosing.to_vec();
+                local.push(*token);
+                Ok(FrozenCode::BindReceiver {
+                    body: Box::new(body.freeze_validated(db, header, requester, &local)?),
+                })
+            }
+            CodeData::ReceiverBinding {
+                token,
+                label,
+                declaration,
+            } => {
+                let depth = enclosing
+                    .iter()
+                    .rev()
+                    .position(|current| current == token)
+                    .ok_or("receiver binding escaped its callback")?;
+                Ok(FrozenCode::ReceiverBinding {
+                    depth,
+                    label: label.freeze(db),
+                    declaration: *declaration,
+                })
+            }
             CodeData::Empty { kind } => Ok(FrozenCode::Empty { kind: *kind }),
             // The frozen list keeps the shape of the evaluated one, and each
             // shared fragment is frozen once however often it occurs.
             CodeData::InitList(items) => {
                 Ok(FrozenCode::InitList(items.try_map(|item| {
-                    item.freeze_validated(db, header, requester)
+                    item.freeze_validated(db, header, requester, enclosing)
                 })?))
             }
             CodeData::Concat { kind, parts } => Ok(FrozenCode::Concat {
                 kind: *kind,
-                parts: parts.try_map(|part| part.freeze_validated(db, header, requester))?,
+                parts: parts
+                    .try_map(|part| part.freeze_validated(db, header, requester, enclosing))?,
             }),
             CodeData::ConstructType { ty, inits } => Ok(FrozenCode::ConstructType {
                 ty: freeze_raw_ty(db, ty.ty(), header, ty.requesting_scope())?,
                 inits: inits
                     .iter()
-                    .map(|item| item.freeze_validated(db, header, requester))
+                    .map(|item| item.freeze_validated(db, header, requester, enclosing))
                     .collect::<Result<Vec<_>, _>>()?,
             }),
             CodeData::ConstructVariant { variant, inits } => Ok(FrozenCode::ConstructVariant {
                 variant: freeze_variant_handle(db, *variant, header)?,
                 inits: inits
                     .iter()
-                    .map(|item| item.freeze_validated(db, header, requester))
+                    .map(|item| item.freeze_validated(db, header, requester, enclosing))
                     .collect::<Result<Vec<_>, _>>()?,
             }),
             CodeData::TypePat { ty, slot } => Ok(FrozenCode::TypePat {
@@ -3031,7 +3164,7 @@ impl<'db> ItemCode<'db> {
                             }
                         },
                         SemConstValue::ItemCode { code, .. } => Ok(FrozenHoleValue::Code(
-                            code.freeze_validated(db, header, requester)?,
+                            code.freeze_validated(db, header, requester, enclosing)?,
                         )),
                         _ => Err("unsupported quotation splice value"),
                     })
@@ -3143,6 +3276,8 @@ impl<'db> ItemCode<'db> {
     ) -> Result<(), &'static str> {
         use common::generation::FrozenCodeKind;
         match &self.data {
+            CodeData::BindReceiver { body, .. } => return body.validate(db),
+            CodeData::ReceiverBinding { label, .. } => return label.validate(db),
             CodeData::Empty { .. } => return Ok(()),
             // A fragment shared by several occurrences is checked once.
             CodeData::InitList(items) => {

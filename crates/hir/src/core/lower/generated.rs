@@ -1,7 +1,7 @@
 //! Output HIR is built from the original checked quote syntax, never from an
 //! emitted source string. Provider evaluation has completed before this query.
 use super::FileLowerCtxt;
-use crate::hir_def::{QuotedPathOrigin, TopLevelMod};
+use crate::hir_def::{IdentId, QuotedPathOrigin, TopLevelMod, TrackedItemId};
 use common::generation::{FrozenCode, FrozenCodeKind, FrozenHoleValue, RequestSite};
 use parser::ast::{self, prelude::*};
 
@@ -73,6 +73,44 @@ impl QuotedMember {
     }
 }
 
+pub(super) struct ReceiverBinding<'db> {
+    identity: usize,
+    declared_in: Option<TrackedItemId<'db>>,
+}
+
+impl<'db> FileLowerCtxt<'db> {
+    pub(super) fn lower_receiver_binding(
+        &mut self,
+        depth: usize,
+        label: &str,
+        declaration: bool,
+        receiver_site: Option<(TrackedItemId<'db>, bool)>,
+        range: parser::TextRange,
+    ) -> Option<IdentId<'db>> {
+        let binding = self.receiver_bindings.iter_mut().rev().nth(depth);
+        let Some((binding, (receiver, in_pattern))) = binding.zip(receiver_site) else {
+            self.record_generation_error(range, "receiver binding is outside its receiver");
+            return None;
+        };
+        if declaration && in_pattern && binding.declared_in.is_none() {
+            binding.declared_in = Some(receiver);
+        } else if declaration || in_pattern || binding.declared_in != Some(receiver) {
+            self.record_generation_error(
+                range,
+                "receiver binding must be declared once and may only be used in that receiver arm",
+            );
+            return None;
+        }
+        let identity = binding.identity;
+        Some(IdentId::for_receiver_binding(
+            self.db(),
+            label.to_owned(),
+            receiver,
+            identity,
+        ))
+    }
+}
+
 /// Lower member code into the already-entered destination declaration, in
 /// order. Each template resolves its free names in its own producer; nested
 /// `Code<Item>` holes splice their members in place; any other block statement
@@ -83,6 +121,15 @@ fn lower_member_code<'db>(
     lower: &mut dyn FnMut(&mut FileLowerCtxt<'db>, QuotedMember),
 ) {
     match value {
+        FrozenCode::BindReceiver { body } => {
+            let identity = ctxt.next_quote_frame_id();
+            ctxt.receiver_bindings.push(ReceiverBinding {
+                identity,
+                declared_in: None,
+            });
+            lower_member_code(ctxt, body, lower);
+            ctxt.receiver_bindings.pop();
+        }
         FrozenCode::Empty {
             kind: FrozenCodeKind::Item,
         } => {}

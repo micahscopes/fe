@@ -1894,9 +1894,16 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         }
         .into(),
 
-        InvalidCause::ConstEvalNonConstCall { body, expr } => {
-            TyLowerDiag::ConstEvalNonConstCall(expr.span(body).into()).into()
+        InvalidCause::ConstEvalNonConstCall {
+            body,
+            expr,
+            implementation,
+        } => TyLowerDiag::ConstEvalNonConstCall {
+            span: expr.span(body).into(),
+            implementation: implementation
+                .map(|func| crate::hir_def::CallableDef::Func(func).name_span()),
         }
+        .into(),
 
         InvalidCause::ConstEvalDivisionByZero { body, expr } => {
             TyLowerDiag::ConstEvalDivisionByZero(expr.span(body).into()).into()
