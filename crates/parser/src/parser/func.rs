@@ -234,14 +234,34 @@ impl super::Parse for UsesParamListScope {
     type Error = Recovery<ErrProof>;
 
     fn parse<TS: TokenStream>(&mut self, parser: &mut Parser<TS>) -> Result<(), Self::Error> {
-        parse_list(
-            parser,
-            false,
-            SyntaxKind::UsesParamList,
-            (SyntaxKind::LParen, SyntaxKind::RParen),
-            |parser| parser.parse(UsesParamScope::default()),
-        )
+        parse_uses_list(parser, (SyntaxKind::LParen, SyntaxKind::RParen))
     }
+}
+
+define_scope! { pub(super) QuotedUsesListScope, SyntaxKind::UsesParamList, (RBrace, Comma) }
+impl super::Parse for QuotedUsesListScope {
+    type Error = Recovery<ErrProof>;
+
+    fn parse<TS: TokenStream>(&mut self, parser: &mut Parser<TS>) -> Result<(), Self::Error> {
+        parse_uses_list(parser, (SyntaxKind::LBrace, SyntaxKind::RBrace))
+    }
+}
+
+fn parse_uses_list<TS: TokenStream>(
+    parser: &mut Parser<TS>,
+    brackets: (SyntaxKind, SyntaxKind),
+) -> Result<(), Recovery<ErrProof>> {
+    parse_list(
+        parser,
+        false,
+        SyntaxKind::UsesParamList,
+        brackets,
+        |parser| {
+            super::expr_atom::parse_declaration_list_element(parser, |parser| {
+                parser.parse(UsesParamScope::default())
+            })
+        },
+    )
 }
 
 define_scope! { UsesParamScope, SyntaxKind::UsesParam }
@@ -316,7 +336,12 @@ impl super::Parse for UsesParamScope {
 }
 
 fn parse_typed_uses_key<S: TokenStream>(parser: &mut Parser<S>) -> Result<(), Recovery<ErrProof>> {
-    if parser.bump_if(SyntaxKind::MutKw) || parser.bump_if(SyntaxKind::MaybeMutKw) {
+    let has_mode = parser.bump_if(SyntaxKind::MutKw) || parser.bump_if(SyntaxKind::MaybeMutKw);
+    if parser.at_quote_hole() && super::expr_atom::at_spread_hole(parser) {
+        return parser
+            .error_and_recover("a requirement list splice must occupy a whole list element");
+    }
+    if has_mode {
         parse_type(parser, None)?;
         return Ok(());
     }

@@ -65,6 +65,7 @@ pub enum FrozenCodeKind {
     Variants,
     MsgVariants,
     RecvArms,
+    Uses,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

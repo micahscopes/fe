@@ -6,7 +6,7 @@ use super::{
     types::LazyTySpan,
 };
 use crate::{
-    hir_def::scope_graph::DeclarationElement,
+    hir_def::scope_graph::{DeclarationElement, RequirementList},
     span::{LazySpanAtom, path::LazyPathSpan},
 };
 
@@ -162,10 +162,33 @@ define_lazy_span_node!(
 define_lazy_span_node!(
     LazyUsesParamListSpan,
     ast::UsesParamList,
-    @idx {
-        (param, LazyUsesParamSpan),
-    }
+    @idx {}
 );
+
+impl<'db> LazyUsesParamListSpan<'db> {
+    pub fn param(mut self, idx: usize) -> LazyUsesParamSpan<'db> {
+        fn f(origin: ResolvedOrigin, arg: LazyArg) -> ResolvedOrigin {
+            let LazyArg::DeclarationElement(DeclarationElement::Requirement(_, idx)) = arg else {
+                unreachable!()
+            };
+            origin.map(|node| {
+                ast::UsesParamList::cast(node)?
+                    .into_iter()
+                    .nth(idx)
+                    .map(|param| param.syntax().clone().into())
+            })
+        }
+
+        self.0.push(LazyTransitionFn {
+            f,
+            arg: LazyArg::DeclarationElement(DeclarationElement::Requirement(
+                RequirementList::Item,
+                idx,
+            )),
+        });
+        LazyUsesParamSpan(self.0)
+    }
+}
 
 define_lazy_span_node!(
     LazyUsesParamSpan,
@@ -186,9 +209,8 @@ impl<'db> LazyUsesClauseSpan<'db> {
         use parser::ast::prelude::*;
 
         fn f(origin: ResolvedOrigin, arg: LazyArg) -> ResolvedOrigin {
-            let idx = match arg {
-                LazyArg::Idx(i) => i,
-                _ => 0,
+            let LazyArg::DeclarationElement(DeclarationElement::Requirement(_, idx)) = arg else {
+                unreachable!()
             };
             origin.map(|node| {
                 ast::UsesClause::cast(node).and_then(|u| {
@@ -205,7 +227,10 @@ impl<'db> LazyUsesClauseSpan<'db> {
 
         self.0.push(LazyTransitionFn {
             f,
-            arg: LazyArg::Idx(idx),
+            arg: LazyArg::DeclarationElement(DeclarationElement::Requirement(
+                RequirementList::Item,
+                idx,
+            )),
         });
         LazyUsesParamSpan(self.0)
     }
