@@ -1,0 +1,85 @@
+//! Admission model for typed GPU composites. Bounds include gate and
+//! visibility work. A whole-submission clock charges all stages together.
+//! Refusal happens before posting. A caller may post a different sequence.
+pub enum Admission {
+    Ready,
+    Busy,
+    MalformedResource,
+}
+
+/// Subtract from remaining budget to avoid a wrapped sum. Unknown bounds
+/// cannot justify admission. Reserved bytes cover the entire live set.
+pub fn admit<const N: usize>(
+    _ bounds: ref [u32; N], _ known: bool, _ whole: bool, _ budget: u32,
+    _ checked_gates: bool, _ reserved: u32, _ capacity: u32, _ free: u32,
+) -> Admission {
+    if N == 0 || !known || !checked_gates || reserved > capacity {
+        return Admission::MalformedResource
+    }
+    var remaining = budget
+    for i in 0..N {
+        if bounds[i] > remaining {
+            return Admission::MalformedResource
+        }
+        if whole {
+            remaining -= bounds[i]
+        }
+    }
+    if reserved > free { Admission::Busy } else { Admission::Ready }
+}
+
+fn decision(_ result: own Admission) -> u32 {
+    match result {
+        Admission::Ready => 0,
+        Admission::Busy => 1,
+        Admission::MalformedResource => 2,
+    }
+}
+
+#[test]
+fn composite_watchdog() {
+    let blur: [u32; 2] = [600000, 500000]
+    assert(decision(admit(ref blur, true, false, 1000000, true, 1560, 2048, 2048)) == 0)
+    assert(decision(admit(ref blur, true, true, 1000000, true, 1560, 2048, 2048)) == 2)
+    assert(decision(admit(ref blur, true, true, 1100000, true, 1560, 2048, 2048)) == 0)
+    let overflow: [u32; 2] = [0xffffffff, 1]
+    assert(decision(admit(ref overflow, true, true, 0xffffffff, true, 1, 1, 1)) == 2)
+    let ntt: [u32; 4] = [250000, 250000, 250000, 250000]
+    assert(decision(admit(ref ntt, true, true, 1000000, true, 8192, 3072, 3072)) == 2)
+    assert(decision(admit(ref ntt, true, true, 1000000, true, 8192, 8192, 3072)) == 1)
+    assert(decision(admit(ref ntt, true, true, 1000000, true, 8192, 8192, 8192)) == 0)
+    assert(decision(admit(ref ntt, true, true, 1000000, false, 8192, 8192, 8192)) == 2)
+    assert(decision(admit(ref ntt, false, true, 1000000, true, 8192, 8192, 8192)) == 2)
+}
+
+/// Input rows are half-open. Reject invalid or empty bands before
+/// computing either halo endpoint. The last row needs no upper addition.
+pub fn halo(_ a: u32, _ b: u32, _ height: u32) -> (u32, u32) {
+    assert(a < b && b <= height)
+    let lo = if a == 0 { 0 } else { a - 1 }
+    let hi = if b == height { height } else { b + 1 }
+    (lo, hi)
+}
+
+/// Centre sampling is monotone, so the images of the first and last rows
+/// determine the contiguous coarse read interval. Sharp rows stay [a,b).
+pub fn fade_rows(_ a: u32, _ b: u32, _ sharp: u32, _ coarse: u32) -> (u32, u32, u32, u32) {
+    assert(a < b && b <= sharp && sharp <= 4096 && coarse > 0 && coarse <= 4096)
+    let first = ((2 * a + 1) * coarse) / (2 * sharp)
+    let last = ((2 * b - 1) * coarse) / (2 * sharp)
+    (first, last + 1, a, b)
+}
+
+#[test]
+fn orbit_footprints() {
+    let (a, b) = halo(0, 2, 5)
+    let (c, d) = halo(2, 4, 5)
+    let (e, f) = halo(4, 5, 5)
+    assert(a == 0 && b == 3 && c == 1 && d == 5 && e == 3 && f == 5)
+    let (lo, hi) = halo(0, 1, 1)
+    assert(lo == 0 && hi == 1)
+    let (x, y, u, v) = fade_rows(2, 7, 9, 5)
+    assert(x == 1 && y == 4 && u == 2 && v == 7)
+    // A lease for just the coarse interval cannot authorize the sharp reads.
+    assert(y < v)
+}

@@ -168,6 +168,11 @@ fn orbit_preview() {
             "{name} buffer bindings"
         );
         let (wgsl, _) = wgsl_roundtrip(&lowered.module);
+        if let Some(out_dir) = common::out_dir() {
+            let dir = out_dir.join("wgsl");
+            std::fs::create_dir_all(&dir).expect("preview export directory");
+            std::fs::write(dir.join(format!("orbit_{name}.wgsl")), &wgsl).expect("preview WGSL");
+        }
         Stage {
             lowered,
             wgsl,
