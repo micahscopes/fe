@@ -1900,8 +1900,7 @@ pub(crate) fn diag_from_invalid_cause<'db>(
             implementation,
         } => TyLowerDiag::ConstEvalNonConstCall {
             span: expr.span(body).into(),
-            implementation: implementation
-                .map(|func| crate::hir_def::CallableDef::Func(func).name_span()),
+            implementation,
         }
         .into(),
 

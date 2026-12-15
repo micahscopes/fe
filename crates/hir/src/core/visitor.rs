@@ -2380,9 +2380,10 @@ where
             ChainRoot::Body(body) => body.top_mod(self.db),
             ChainRoot::AssocMember(member) => member.item().top_mod(self.db),
             ChainRoot::Generated(generated) => generated.home(self.db),
-            ChainRoot::Stmt(_) | ChainRoot::Expr(_) | ChainRoot::Pat(_) => {
-                self.body().top_mod(self.db)
-            }
+            ChainRoot::Stmt(_)
+            | ChainRoot::Expr(_)
+            | ChainRoot::Pat(_)
+            | ChainRoot::RecordField(_) => self.body().top_mod(self.db),
         }
     }
 
@@ -2443,6 +2444,7 @@ where
             ChainRoot::Expr(expr) => expr.body,
             ChainRoot::Stmt(stmt) => stmt.body,
             ChainRoot::Pat(pat) => pat.body,
+            ChainRoot::RecordField(field) => field.body(self.db),
             ChainRoot::Generated(generated) => generated.body(self.db).unwrap_or_else(|| panic!()),
             _ => panic!(),
         }

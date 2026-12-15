@@ -93,6 +93,7 @@ impl<'db> SpanTransitionChain<'db> {
             ChainRoot::Stmt(s) => s.body.top_mod(db),
             ChainRoot::Expr(e) => e.body.top_mod(db),
             ChainRoot::Pat(p) => p.body.top_mod(db),
+            ChainRoot::RecordField(p) => p.body(db).top_mod(db),
             ChainRoot::AssocMember(m) => m.item().top_mod(db),
             ChainRoot::Generated(g) => g.home(db),
         }
@@ -122,6 +123,7 @@ impl<'db> SpanTransitionChain<'db> {
             ChainRoot::Stmt(s) => s.body.scope(),
             ChainRoot::Expr(e) => e.body.scope(),
             ChainRoot::Pat(p) => p.body.scope(),
+            ChainRoot::RecordField(p) => p.body(db).scope(),
             ChainRoot::AssocMember(m) => ScopeId::from_item(m.item()),
             ChainRoot::Generated(g) => g.scope(db),
         }
@@ -144,6 +146,7 @@ impl<'db> SpanTransitionChain<'db> {
             ChainRoot::Stmt(stmt) => Some(stmt.body),
             ChainRoot::Expr(expr) => Some(expr.body),
             ChainRoot::Pat(pat) => Some(pat.body),
+            ChainRoot::RecordField(p) => Some(p.body(db)),
             ChainRoot::Generated(generated) => generated.body(db),
             _ => None,
         };
@@ -178,6 +181,7 @@ pub(crate) enum ChainRoot<'db> {
     Stmt(StmtRoot<'db>),
     Expr(ExprRoot<'db>),
     Pat(PatRoot<'db>),
+    RecordField(super::pat::RecordFieldRoot<'db>),
     AssocMember(AssocMemberRoot<'db>),
     Generated(GeneratedRoot<'db>),
 }
@@ -479,6 +483,7 @@ impl ChainInitiator for ChainRoot<'_> {
             Self::Stmt(stmt) => stmt.init(db),
             Self::Expr(expr) => expr.init(db),
             Self::Pat(pat) => pat.init(db),
+            Self::RecordField(p) => p.init(db),
             Self::AssocMember(member) => member.init(db),
             Self::Generated(generated) => generated.init(db),
         }

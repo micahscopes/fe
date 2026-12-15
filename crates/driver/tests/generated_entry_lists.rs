@@ -105,7 +105,7 @@ pub mod entries with (Provider)
 
     let message = top
         .all_mods(&db)
-        .into_iter()
+        .iter()
         .find(|module| module.name(&db).to_opt().unwrap().data(&db) == "EntryMsg")
         .unwrap();
     let variant_names: Vec<_> = message
