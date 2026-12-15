@@ -28,8 +28,12 @@ const fn read_value(_ amount: Code<Expr>, _ enabled: Code<Expr>) -> Code<Expr> {
 "#;
 
 fn setup(body: &str) -> (DriverDataBase, File) {
+    setup_with_support("", body)
+}
+
+fn setup_with_support(support: &str, body: &str) -> (DriverDataBase, File) {
     let source = format!(
-        "{PRELUDE}\nimpl Generate for Generator {{\nconst fn generate() -> Code<Item> {{\n{body}\n}}\n}}\npub mod result with (Generator)"
+        "{PRELUDE}\n{support}\nimpl Generate for Generator {{\nconst fn generate() -> Code<Item> {{\n{body}\n}}\n}}\npub mod result with (Generator)"
     );
     let (_, errors) = parser::parse_source_file(&source, parser::RecoveryMode::Recover);
     assert!(errors.is_empty(), "{errors:?}\n{source}");
@@ -371,7 +375,11 @@ contract Disabled {
                 Some("closed receiver binding did not declare a receiver arm parameter"),
             ),
         ] {
-            let extra_call = if uses_extra { "tail()" } else { "" };
+            let (open_names, extra_call) = if uses_extra {
+                ("keep, tail", "tail()")
+            } else {
+                ("keep", "")
+            };
             let source = format!(
                 r#"
 let bound: Code<Item> = bind_param(ident_of([120]), |x| quote {{
@@ -381,16 +389,18 @@ let bound: Code<Item> = bind_param(ident_of([120]), |x| quote {{
 let nested: Code<Item> = quote {{ ${{bound}} }}
 let extra: Code<Item> = quote {{ fn tail() {{}} }}
 let code = {placement}
-quote {{
+let writer_call: Code<Expr> = quote {{ keep(true) }}
+quote({open_names}) {{
     pub fn check() {{
         ${{code}}
         keep()
+        ${{writer_call}}
         {extra_call}
     }}
 }}
 "#
             );
-            let (mut db, file) = setup(&source);
+            let (mut db, file) = setup_with_support("fn keep(_ writer: bool) {}", &source);
             fe_driver::project_target::set_target(&mut db, common::compilation::Target::Evm);
             let prepared = prepare_file(&mut db, file);
             if let Some(expected) = expected_error {
@@ -411,10 +421,13 @@ quote {{
                 assert_eq!(contracts.len(), 1, "{placement}");
                 assert_eq!(contracts[0].name(&db).unwrap().data(&db), "Reader");
                 let functions = top.all_funcs(&db);
-                assert!(
+                assert_eq!(
                     functions
                         .iter()
-                        .any(|func| func.name(&db).unwrap().data(&db) == "keep")
+                        .filter(|func| func.name(&db).unwrap().data(&db) == "keep")
+                        .count(),
+                    2,
+                    "{placement}"
                 );
                 if uses_extra {
                     assert!(
