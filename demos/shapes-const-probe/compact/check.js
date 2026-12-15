@@ -44,14 +44,14 @@ async function check(shaders, n, repeats) {
     const adapter = await navigator.gpu.requestAdapter()
     const {vendor,architecture} = adapter.info
     const device = await adapter.requestDevice({requiredFeatures:['timestamp-query']})
-    const log = {vendor,architecture,n,compileMs:{},samples:[]}
+    const log = {vendor,architecture,n,compileMs:{},setup:{},samples:[]}
     const U=GPUBufferUsage, bytes=4*(n+1)
     const buffer=(size,usage)=>device.createBuffer({size,usage})
     const depth=Math.log2(n)
     try {
         const data = [0,1].map(()=>buffer(bytes,U.COPY_SRC|U.COPY_DST|U.STORAGE))
         const status = buffer(4,U.COPY_SRC|U.COPY_DST|U.STORAGE)
-        const layer = buffer(4,U.STORAGE|U.COPY_DST)
+        const command = buffer(4,U.STORAGE|U.COPY_DST)
         const queries = device.createQuerySet({type:'timestamp',count:2})
         const times = buffer(16,U.QUERY_RESOLVE|U.COPY_SRC)
         const read = buffer(bytes+24,U.COPY_DST|U.MAP_READ)
@@ -66,7 +66,40 @@ async function check(shaders, n, repeats) {
                 layout:pipeline.getBindGroupLayout(index),
                 entries:bs.map((buffer,binding)=>({binding,resource:{buffer}})),
             })
-            programs.push({pipeline,statusGroup:group(1,[status]),
+            const statusGroup=group(1,[status])
+            let layer=command
+            if(name.endsWith('@table')) {
+                layer=buffer(bytes,U.STORAGE|U.COPY_SRC|U.COPY_DST)
+                const t=performance.now()
+                device.queue.writeBuffer(command,0,new Uint32Array([0xffffffff]))
+                const enc=device.createCommandEncoder()
+                enc.clearBuffer(status)
+                const pass=enc.beginComputePass({timestampWrites:{
+                    querySet:queries,beginningOfPassWriteIndex:0,endOfPassWriteIndex:1}})
+                pass.setPipeline(pipeline)
+                pass.setBindGroup(0,group(0,[data[0],layer,command]))
+                pass.setBindGroup(1,statusGroup)
+                pass.dispatchWorkgroups(Math.ceil(n/64))
+                pass.end()
+                enc.resolveQuerySet(queries,0,2,times,0)
+                enc.copyBufferToBuffer(times,0,read,0,16)
+                enc.copyBufferToBuffer(status,0,read,16,4)
+                enc.copyBufferToBuffer(layer,4,read,24,n*4)
+                device.queue.submit([enc.finish()])
+                await read.mapAsync(GPUMapMode.READ)
+                const mapped=read.getMappedRange()
+                const [begin,end]=new BigUint64Array(mapped,0,2)
+                log.setup[name]={ns:Number(end-begin),ms:performance.now()-t}
+                if(new Uint32Array(mapped,16,1)[0]) throw Error(name+' table fault')
+                const got=new Uint32Array(mapped,24,n)
+                const p=2013265921n
+                let root=1n
+                for(let a=31n,k=(p-1n)/BigInt(n);k;k>>=1n,a=a*a%p) if(k&1n) root=root*a%p
+                for(let i=0,w=1n;i<n;i++,w=w*root%p)
+                    if(got[i]!==Number(w)) throw Error(name+' table entry '+i)
+                read.unmap()
+            }
+            programs.push({pipeline,statusGroup,layer,
                 groups:[group(0,[data[0],data[1],layer]),group(0,[data[1],data[0],layer])]})
         }
         const guard = 0xdeadbeef
@@ -81,7 +114,7 @@ async function check(shaders, n, repeats) {
             const index=round%inputs.length
             for(let j=0;j<names.length;j++) {
                 const i=(round+j)%names.length,name=names[i]
-                const {pipeline,statusGroup,groups}=programs[i]
+                const {pipeline,statusGroup,groups,layer}=programs[i]
                 const start=performance.now()
                 device.queue.writeBuffer(data[0],0,seed)
                 device.queue.writeBuffer(data[0],0,inputs[index])

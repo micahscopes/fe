@@ -99,18 +99,30 @@ static_assert(phase(B65536[8], 65535) == 65025)
 const ROOT256: u32 = babybear_root<256>()
 const ROOT65536: u32 = babybear_root<65536>()
 
+// The optional table is produced once by the same Fe entry. Its first word
+// is the current layer and its remaining words are powers in canonical order.
+// A single parameter word selects on-demand evaluation for comparison.
+#[cfg(target = "gpu")]
+fn factor(_ root: K, _ exponent: usize) -> K uses (params: ReadBuffer<2, u32>) {
+    if params.len() == 1 { pow_size(root, exponent) }
+    else { K::from_rep(params.load(1 + exponent)) }
+}
+
 // Use the canonical exchange representation at the pass boundary.
 #[cfg(target = "gpu")]
 fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32) uses (
     at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) {
     let i = at.global_x() as usize
-    let layer = layers[params.load(0) as usize]
-    let n = layer.prefix * layer.suffix
-    if i < n / 2 {
-        let root = K::from_rep(canonical)
-        let a = K::from_rep(src.load(i)) * pow_size(root, phase(layer, i))
-        let b = K::from_rep(src.load(i+n/2)) * pow_size(root, phase(layer, i+n/2))
+    let op = params.load(0)
+    let n: usize = 1 << D
+    let root = K::from_rep(canonical)
+    if op == 0xffffffff {
+        if i < n { dst.store(i + 1, pow_size(root, i).to_rep()) }
+    } else if i < n / 2 {
+        let layer = layers[op as usize]
+        let a = K::from_rep(src.load(i)) * factor(root, phase(layer, i))
+        let b = K::from_rep(src.load(i+n/2)) * factor(root, phase(layer, i+n/2))
         let (s,t) = destinations(layer, i)
         dst.store(s, (a + b).to_rep())
         dst.store(t, (a - b).to_rep())
