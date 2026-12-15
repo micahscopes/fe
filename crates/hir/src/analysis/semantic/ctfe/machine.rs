@@ -435,8 +435,8 @@ struct CtfeMachine<'db, 'body> {
     steps: usize,
     // Tokens name active invocations in this machine only. Freeze replaces
     // them with lexical references, and no open value can leave a root.
-    next_receiver_binding: usize,
-    receiver_bindings: Vec<usize>,
+    next_scoped_binding: usize,
+    scoped_bindings: Vec<usize>,
     instance_cache: FxHashMap<SemanticInstanceKey<'db>, SemanticInstance<'db>>,
     frames: Vec<CtfeFrame<'db, 'body>>,
     /// Memoized results of const-item references evaluated by this machine.
@@ -1161,8 +1161,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             db,
             config,
             steps: 0,
-            next_receiver_binding: 0,
-            receiver_bindings: Vec::new(),
+            next_scoped_binding: 0,
+            scoped_bindings: Vec::new(),
             instance_cache: FxHashMap::default(),
             frames: Vec::new(),
             opened_session: None,
@@ -1276,13 +1276,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 message: "CTFE completed with a symbolic machine value".into(),
             }));
         }
-        if self.next_receiver_binding != 0 {
-            self.check_closed_receiver_value(value, origin)?;
+        if self.next_scoped_binding != 0 {
+            self.check_closed_scoped_value(value, origin)?;
         }
         Ok(value)
     }
 
-    fn check_closed_receiver_value(
+    fn check_closed_scoped_value(
         &mut self,
         value: SemConstId<'db>,
         origin: SemOrigin<'db>,
@@ -1290,8 +1290,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         match value.value(self.db) {
             SemConstValue::ItemCode { code, .. } => {
                 self.charge_steps(code.expanded_nodes(), origin)?;
-                code.visit_free_receiver_bindings(self.db, &mut |_, _| {
-                    Err("receiver binding escaped its callback")
+                code.visit_free_scoped_bindings(self.db, &mut |_, _| {
+                    Err("scoped binding escaped its callback")
                 })
                 .map_err(|message| CtfeError::InvalidOperation {
                     origin,
@@ -1303,7 +1303,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             | SemConstValue::Tuple { elems: fields, .. }
             | SemConstValue::Array { elems: fields, .. } => {
                 for &field in fields.iter() {
-                    self.check_closed_receiver_value(field, origin)?;
+                    self.check_closed_scoped_value(field, origin)?;
                 }
             }
             _ => {}
@@ -2531,7 +2531,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             message: message.into(),
         };
         match kind {
-            MetaExternIntrinsic::OpenRecvBinding => {
+            MetaExternIntrinsic::OpenRecvBinding | MetaExternIntrinsic::OpenLocalBinding => {
                 let [label] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
@@ -2541,46 +2541,50 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     ..
                 } = label.value(self.db)
                 else {
-                    return Err(invalid("receiver binding needs a checked name").into());
+                    return Err(invalid("scoped binding needs a checked name").into());
                 };
-                let token = self.next_receiver_binding;
-                self.next_receiver_binding += 1;
-                self.receiver_bindings.push(token);
+                let binder = if matches!(kind, MetaExternIntrinsic::OpenLocalBinding) {
+                    common::generation::ScopedBindingKind::Local
+                } else {
+                    common::generation::ScopedBindingKind::Receiver
+                };
+                let token = self.next_scoped_binding;
+                self.next_scoped_binding += 1;
+                self.scoped_bindings.push(token);
                 self.pack_item_code(
                     result_ty,
-                    ItemCode::receiver_binding(token, *label, true),
+                    ItemCode::scoped_binding(binder, token, *label, true),
                     origin,
                 )
             }
-            MetaExternIntrinsic::RecvBindingExpr | MetaExternIntrinsic::CloseRecvBinding => {
+            MetaExternIntrinsic::ScopedBindingExpr | MetaExternIntrinsic::CloseScopedBinding => {
                 let Some(pat) = args.first() else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
                 };
                 let pat = self.expect_item_code(pat, origin)?;
-                let CodeData::ReceiverBinding {
+                let CodeData::ScopedBinding {
+                    binder,
                     token,
                     label,
                     declaration: true,
                 } = pat.data()
                 else {
-                    return Err(
-                        invalid("expected a receiver binding issued by this callback").into(),
-                    );
+                    return Err(invalid("expected a scoped binding issued by this callback").into());
                 };
-                if self.receiver_bindings.last() != Some(token) {
-                    return Err(invalid("receiver binding escaped its callback").into());
+                if self.scoped_bindings.last() != Some(token) {
+                    return Err(invalid("scoped binding escaped its callback").into());
                 }
                 let code = match (kind, args) {
-                    (MetaExternIntrinsic::RecvBindingExpr, [_]) => {
-                        ItemCode::receiver_binding(*token, *label, false)
+                    (MetaExternIntrinsic::ScopedBindingExpr, [_]) => {
+                        ItemCode::scoped_binding(*binder, *token, *label, false)
                     }
-                    (MetaExternIntrinsic::CloseRecvBinding, [_, result]) => {
+                    (MetaExternIntrinsic::CloseScopedBinding, [_, result]) => {
                         let result = self.expect_item_code(result, origin)?;
                         self.charge_steps(result.expanded_nodes(), origin)?;
                         let result = result
-                            .close_receiver(self.db, *token, &self.receiver_bindings)
+                            .close_scoped_binding(self.db, *binder, *token, &self.scoped_bindings)
                             .map_err(invalid)?;
-                        self.receiver_bindings.pop();
+                        self.scoped_bindings.pop();
                         result
                     }
                     _ => return Err(CtfeError::NotConstEvaluable { origin }.into()),

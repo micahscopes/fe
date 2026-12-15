@@ -470,22 +470,21 @@ impl<'db> Expr<'db> {
         stmts: &mut Vec<StmtId>,
     ) {
         let frame_count = ctxt.f_ctxt.quote_frames.len();
-        let mut elements = Vec::new();
         super::generated::lower_declaration_spread(
-            ctxt.f_ctxt,
+            ctxt,
             hole,
             common::generation::FrozenCodeKind::Stmts,
             &mut |ctxt, stmt: ast::Stmt| {
-                elements.push((stmt, ctxt.quote_frames[frame_count..].to_vec()));
+                // Keep each statement's existing writer-frame isolation while
+                // scoped bindings stay live across the statements they enclose.
+                let frames = ctxt.f_ctxt.quote_frames[frame_count..].to_vec();
+                stmts.push(Stmt::push_to_body(ctxt, stmt));
+                while ctxt.f_ctxt.quote_frames.len() > frame_count {
+                    ctxt.f_ctxt.pop_quote_frame();
+                }
+                ctxt.f_ctxt.quote_frames.extend(frames);
             },
         );
-        for (stmt, frames) in elements {
-            ctxt.f_ctxt.quote_frames.extend(frames);
-            stmts.push(Stmt::push_to_body(ctxt, stmt));
-            while ctxt.f_ctxt.quote_frames.len() > frame_count {
-                ctxt.f_ctxt.pop_quote_frame();
-            }
-        }
     }
 
     fn lower_block_item_code(
@@ -654,7 +653,34 @@ impl<'db> Expr<'db> {
         use common::generation::{FrozenCode, FrozenCodeKind, FrozenDeclKind, FrozenTy};
         let db = ctxt.f_ctxt.db();
         match code {
-            FrozenCode::ReceiverBinding {
+            FrozenCode::ScopedBinding {
+                binder: common::generation::ScopedBindingKind::Local,
+                depth,
+                label,
+                declaration: false,
+            } => {
+                let origin = HirOrigin::raw(origin_ast);
+                let range = origin_ast.syntax().text_range();
+                let Some(name) =
+                    ctxt.f_ctxt
+                        .lower_local_binding(*depth, &label.spelling, ctxt.id, false, range)
+                else {
+                    return ctxt.push_invalid_expr(origin);
+                };
+                if !ctxt.local_binders.iter().any(|binder| binder.ident == name) {
+                    ctxt.f_ctxt.record_generation_error(
+                        range,
+                        "local binding is not in scope in this initializer or sibling block",
+                    );
+                    return ctxt.push_invalid_expr(origin);
+                }
+                ctxt.push_expr(
+                    Self::Path(Partial::Present(PathId::from_ident(db, name))),
+                    origin,
+                )
+            }
+            FrozenCode::ScopedBinding {
+                binder: common::generation::ScopedBindingKind::Receiver,
                 depth,
                 label,
                 declaration: false,
