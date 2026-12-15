@@ -1,0 +1,749 @@
+//! Translate parsed receiver bodies using the entry and storage descriptors.
+
+use classic_sol_dsl::{AstArena, ExprKind, ParsedFullUnit, Span, StmtKind, TokKind, TypeNode, TypeTag, spans_eq}
+use core::meta::{Code, Expr, PatFields, RecvArms, Stmts, Ty, Uses, append, bind_local, bind_param, empty, ident}
+use ingot::entries::{Entry, EntryDescriptors, EntryParameter}
+use ingot::storage::{LogicalAccess, LogicalStorage, PhysicalStorage, StorageDescriptors, StorageSpace}
+
+// This writer binding must never capture a reference to the destination field.
+const count: u256 = 701
+
+pub enum BodyErrorKind {
+    MissingBody,
+    UnsupportedStatement,
+    UnsupportedExpression,
+    UnsupportedType,
+    UnknownName,
+    TypeMismatch,
+    ImmutableWrite,
+    InvalidLiteral,
+    InvalidControlFlow,
+}
+
+pub struct BodyError {
+    pub kind: BodyErrorKind,
+    pub span: Span,
+}
+
+struct Word { width: u16, ty: Code<Ty> }
+impl Copy for Word {}
+
+struct Binding { span: Span, word: Word, value: Code<Expr>, writable: bool }
+impl Copy for Binding {}
+
+struct Parameter { declaration: EntryParameter, word: Word }
+impl Copy for Parameter {}
+
+struct Effects<const V: usize> {
+    physical: [u8; V],
+    immutables: [bool; V],
+}
+
+impl<const V: usize> Effects<V> {
+    const fn empty() -> Self { Self { physical: [0; V], immutables: [false; V] } }
+}
+
+struct Context<const N: usize, const P: usize, const V: usize, const E: usize, const S: usize> {
+    src: [u8; N],
+    ast: AstArena<E, S>,
+    logical: [Option<LogicalStorage>; V],
+    physical: [Option<PhysicalStorage>; V],
+    logical_count: usize,
+    words: [Option<Word>; V],
+    parameters: [Option<Parameter>; P],
+    args: [Option<Binding>; P],
+    locals: [Option<Binding>; S],
+    local_count: usize,
+    reply: Option<Word>,
+    loop_depth: usize,
+    planning: bool,
+}
+
+impl<const N: usize, const P: usize, const V: usize, const E: usize, const S: usize>
+    Copy for Context<N, P, V, E, S> {}
+
+enum Place { Local(Binding), State(usize) }
+impl Copy for Place {}
+
+
+const fn failure<T>(_ kind: own BodyErrorKind, _ span: Span) -> Result<BodyError, T> {
+    Result::Err(BodyError { kind, span })
+}
+
+const fn invariant<T>(_ value: own Result<BodyError, T>) -> T {
+    match value {
+        Result::Ok(value) => value,
+        Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
+    }
+}
+
+const fn present<T>(_ value: own Option<T>) -> T {
+    match value {
+        Option::Some(value) => value,
+        Option::None => core::panic_with_value(1u8),
+    }
+}
+
+const fn word_type(_ node: TypeNode, _ ty: Code<Ty>) -> Option<Word> {
+    if node.tag == TypeTag::Bool {
+        return Option::Some(Word { width: 0, ty })
+    }
+    if node.tag == TypeTag::Uint &&
+        (node.width == 8 || node.width == 16 || node.width == 32 ||
+         node.width == 64 || node.width == 128 || node.width == 256) {
+        return Option::Some(Word { width: node.width, ty })
+    }
+    Option::None
+}
+
+const fn local_word(_ node: TypeNode, _ span: Span) -> Result<BodyError, Word> {
+    if node.tag == TypeTag::Bool { return Result::Ok(boolean()) }
+    if node.tag != TypeTag::Uint { return failure(BodyErrorKind::UnsupportedType, span) }
+    let ty: Code<Ty> = match node.width {
+        8 => quote type { u8 },
+        16 => quote type { u16 },
+        32 => quote type { u32 },
+        64 => quote type { u64 },
+        128 => quote type { u128 },
+        256 => quote type { u256 },
+        _ => return failure(BodyErrorKind::UnsupportedType, span),
+    }
+    Result::Ok(Word { width: node.width, ty })
+}
+
+const fn boolean() -> Word { Word { width: 0, ty: quote type { bool } } }
+const fn wide_word() -> Word { Word { width: 256, ty: quote type { u256 } } }
+
+/// Validate each tree and collect its effects before opening scoped binders.
+pub const fn translate_arms<
+    const N: usize, const T: usize, const P: usize, const V: usize,
+    const F: usize, const EV: usize, const ER: usize, const E: usize, const S: usize,
+>(
+    _ src: [u8; N],
+    _ full: ParsedFullUnit<T, P, V, F, EV, ER, E, S>,
+    _ entries: EntryDescriptors<F, P>,
+    _ storage: StorageDescriptors<V>,
+) -> Result<BodyError, Code<RecvArms>> {
+    var words: [Option<Word>; V] = [Option::None; V]
+    var index: usize = 0
+    while index < storage.logical_count {
+        let logical = present(storage.logical[index])
+        let field = full.unit.target.state_vars[index]
+        words[index] = word_type(full.unit.types.nodes[field.ty as usize], logical.ty)
+        index += 1
+    }
+    var arms = empty<RecvArms>()
+    index = 0
+    while index < entries.count {
+        let entry = present(entries.entries[index])
+        let function = full.unit.target.functions[entry.function_index as usize]
+        if !function.has_body || function.body_stmt == 0 || (function.body_stmt as usize) >= full.ast.stmt_count {
+            return failure(BodyErrorKind::MissingBody, entry.source_name)
+        }
+        var reply: Option<Word> = Option::None
+        if function.ret_count > 0 {
+            let ret = full.unit.params[function.ret_start as usize]
+            let node = full.unit.types.nodes[ret.ty as usize]
+            reply = word_type(node, entry.reply)
+            if function.ret_count != 1 || reply.is_none() {
+                return failure(BodyErrorKind::UnsupportedType, node.span)
+            }
+        }
+
+        var cx: Context<N, P, V, E, S> = Context {
+            src, ast: full.ast, words, reply,
+            logical: storage.logical, physical: storage.physical, logical_count: storage.logical_count,
+            parameters: [Option::None; P], args: [Option::None; P],
+            locals: [Option::None; S], local_count: 0, loop_depth: 0, planning: true,
+        }
+        var ordinal: usize = 0
+        while ordinal < entry.param_count {
+            let param_index = entry.param_start + ordinal
+            let declaration = present(entries.params[param_index])
+            let param = full.unit.params[param_index]
+            let ty = full.unit.types.nodes[param.ty as usize]
+            let word = match word_type(ty, declaration.ty) {
+                Option::Some(word) => word,
+                Option::None => return failure(BodyErrorKind::UnsupportedType, ty.span),
+            }
+            cx.parameters[ordinal] = Option::Some(Parameter { declaration, word })
+            cx.args[ordinal] = Option::Some(Binding {
+                span: declaration.source_name, word, value: quote { 0 }, writable: false,
+            })
+            ordinal += 1
+        }
+        var effects: Effects<V> = Effects::empty()
+        let root = full.ast.stmts[function.body_stmt as usize].body
+        match emit_list(cx, root, mut effects) {
+            Result::Ok(_) => (),
+            Result::Err(error) => return Result::Err(error),
+        }
+        let requirements = effect_row(storage, effects)
+        cx.planning = false
+        arms = append(arms, bind_parameters(cx, entry, root, 0, empty<PatFields>(), requirements,
+            function.mutability == classic_sol_dsl::Mutability::Payable))
+        index += 1
+    }
+    Result::Ok(arms)
+}
+
+const fn effect_row<const V: usize>(_ storage: StorageDescriptors<V>, _ effects: Effects<V>) -> Option<Code<Uses>> {
+    var row = empty<Uses>()
+    var nonempty = false
+    var index: usize = 0
+    while index < storage.physical_count {
+        if effects.physical[index] != 0 {
+            let name = present(storage.physical[index]).name
+            let requirement: Code<Uses> = if effects.physical[index] == 2 {
+                quote uses { mut ${name} }
+            } else {
+                quote uses { ${name} }
+            }
+            row = append(row, requirement)
+            nonempty = true
+        }
+        index += 1
+    }
+    index = 0
+    while index < storage.logical_count {
+        if effects.immutables[index] {
+            let name = present(storage.logical[index]).name
+            row = append(row, quote uses { ${name} })
+            nonempty = true
+        }
+        index += 1
+    }
+    if nonempty { Option::Some(row) } else { Option::None }
+}
+
+const fn bind_parameters<const N: usize, const P: usize, const V: usize, const E: usize, const S: usize>(
+    _ cx: Context<N, P, V, E, S>, _ entry: Entry, _ root: u16, _ ordinal: usize,
+    _ patterns: Code<PatFields>, _ effects: Option<Code<Uses>>, _ payable: bool,
+) -> Code<RecvArms> {
+    if ordinal < entry.param_count {
+        let param = present(cx.parameters[ordinal])
+        let label = param.declaration.label
+        return bind_param(label, |binding| {
+            let pattern = binding.pattern()
+            let field: Code<PatFields> = quote pat_fields { ${label}: ${pattern} }
+            var nested = cx
+            nested.args[ordinal] = Option::Some(Binding {
+                span: param.declaration.source_name, word: param.word, value: binding.value(), writable: false,
+            })
+            bind_parameters(nested, entry, root, ordinal + 1, append(patterns, field), effects, payable)
+        })
+    }
+    var unused: Effects<V> = Effects::empty()
+    let body = invariant(emit_list(cx, root, mut unused))
+    let variant = entry.variant
+    let reply = entry.reply
+    if let Option::Some(requirements) = effects {
+        if payable {
+            return quote recv_arms {
+                #[payable]
+                ${variant} { ${..patterns} } -> ${reply} uses (${..requirements}) { ${..body} }
+            }
+        }
+        return quote recv_arms { ${variant} { ${..patterns} } -> ${reply} uses (${..requirements}) { ${..body} } }
+    }
+    if payable {
+        return quote recv_arms {
+            #[payable]
+            ${variant} { ${..patterns} } -> ${reply} { ${..body} }
+        }
+    }
+    quote recv_arms { ${variant} { ${..patterns} } -> ${reply} { ${..body} } }
+}
+
+const fn lookup<const N: usize, const P: usize, const V: usize, const E: usize, const S: usize>(
+    _ cx: Context<N, P, V, E, S>, _ span: Span,
+) -> Result<BodyError, Place> {
+    var index = cx.local_count
+    while index > 0 {
+        index -= 1
+        let binding = present(cx.locals[index])
+        if spans_eq(cx.src, binding.span, span) {
+            return Result::Ok(Place::Local(binding))
+        }
+    }
+    index = 0
+    while index < P {
+        if let Option::Some(binding) = cx.args[index] {
+            if binding.span.len > 0 && spans_eq(cx.src, binding.span, span) {
+                return Result::Ok(Place::Local(binding))
+            }
+        }
+        index += 1
+    }
+    index = 0
+    while index < cx.logical_count {
+        let field = present(cx.logical[index])
+        if spans_eq(cx.src, field.source_name, span) {
+            return Result::Ok(Place::State(index))
+        }
+        index += 1
+    }
+    failure(BodyErrorKind::UnknownName, span)
+}
+
+const fn place_word<const N: usize, const P: usize, const V: usize, const E: usize, const S: usize>(
+    _ cx: Context<N, P, V, E, S>, _ place: Place, _ span: Span,
+) -> Result<BodyError, Word> {
+    match place {
+        Place::Local(binding) => Result::Ok(binding.word),
+        Place::State(index) => match cx.words[index] {
+            Option::Some(word) => Result::Ok(word),
+            Option::None => failure(BodyErrorKind::UnsupportedType, span),
+        },
+    }
+}
+
+const fn state_value<const N: usize, const P: usize, const V: usize, const E: usize, const S: usize>(
+    _ cx: Context<N, P, V, E, S>, _ index: usize, _ word: Word, _ effects: mut Effects<V>,
+) -> Code<Expr> {
+    let field = present(cx.logical[index])
+    let ty = word.ty
+    match field.access {
+        LogicalAccess::Constant => {
+            let name = field.name
+            quote { ${name} }
+        }
+        LogicalAccess::Immutable => {
+            effects.immutables[index] = true
+            let name = field.name
+            quote { ${name} }
+        }
+        LogicalAccess::Direct(access) => {
+            let physical = present(cx.physical[access.physical_index])
+            if effects.physical[access.physical_index] == 0 { effects.physical[access.physical_index] = 1 }
+            let name = physical.name
+            match physical.space {
+                StorageSpace::Persistent => quote { ${name} },
+                StorageSpace::Transient => quote { ${name}.value },
+            }
+        }
+        LogicalAccess::Packed(access) => {
+            if effects.physical[access.physical_index] == 0 { effects.physical[access.physical_index] = 1 }
+            let name = present(cx.physical[access.physical_index]).name
+            let shift = access.bit_shift
+            let mask = access.value_mask
+            if word.width == 0 {
+                quote { ((${name} >> ${shift}) & ${mask}) != 0 }
+            } else {
+                quote { ((${name} >> ${shift}) & ${mask}) as ${ty} }
+            }
+        }
+    }
+}
+
+const fn place_value<const N: usize, const P: usize, const V: usize, const E: usize, const S: usize>(
+    _ cx: Context<N, P, V, E, S>, _ place: Place, _ word: Word, _ effects: mut Effects<V>,
+) -> Code<Expr> {
+    match place {
+        Place::Local(binding) => binding.value,
+        Place::State(index) => state_value(cx, index, word, mut effects),
+    }
+}
+
+const fn literal<const N: usize>(_ src: [u8; N], _ span: Span, _ word: Word) -> Result<BodyError, Code<Expr>> {
+    if word.width == 0 { return failure(BodyErrorKind::TypeMismatch, span) }
+    let limit = u256::max() >> (256 - (word.width as u256))
+    var value: u256 = 0
+    var index = span.start
+    while index < span.end() {
+        let byte = src[index]
+        if byte < b'0' || byte > b'9' { return failure(BodyErrorKind::InvalidLiteral, span) }
+        let digit = (byte - b'0') as u256
+        if value > (limit - digit) / 10 { return failure(BodyErrorKind::InvalidLiteral, span) }
+        value = value * 10 + digit
+        index += 1
+    }
+    let ty = word.ty
+    Result::Ok(quote { ${value} as ${ty} })
+}
+
+const fn binary(_ op: TokKind, _ lhs: Code<Expr>, _ rhs: Code<Expr>, _ span: Span) -> Result<BodyError, Code<Expr>> {
+    match op {
+        TokKind::Plus | TokKind::PlusEq => Result::Ok(quote { ${lhs} + ${rhs} }),
+        TokKind::Minus | TokKind::MinusEq => Result::Ok(quote { ${lhs} - ${rhs} }),
+        TokKind::Star | TokKind::StarEq => Result::Ok(quote { ${lhs} * ${rhs} }),
+        TokKind::Slash | TokKind::SlashEq => Result::Ok(quote { ${lhs} / ${rhs} }),
+        TokKind::Percent | TokKind::PercentEq => Result::Ok(quote { ${lhs} % ${rhs} }),
+        TokKind::Amp | TokKind::AmpEq => Result::Ok(quote { ${lhs} & ${rhs} }),
+        TokKind::Pipe | TokKind::PipeEq => Result::Ok(quote { ${lhs} | ${rhs} }),
+        TokKind::Caret | TokKind::CaretEq => Result::Ok(quote { ${lhs} ^ ${rhs} }),
+        TokKind::Shl | TokKind::ShlEq => Result::Ok(quote { ${lhs} << ${rhs} }),
+        TokKind::Shr | TokKind::ShrEq => Result::Ok(quote { ${lhs} >> ${rhs} }),
+        TokKind::EqEq => Result::Ok(quote { ${lhs} == ${rhs} }),
+        TokKind::BangEq => Result::Ok(quote { ${lhs} != ${rhs} }),
+        TokKind::Lt => Result::Ok(quote { ${lhs} < ${rhs} }),
+        TokKind::Le => Result::Ok(quote { ${lhs} <= ${rhs} }),
+        TokKind::Gt => Result::Ok(quote { ${lhs} > ${rhs} }),
+        TokKind::Ge => Result::Ok(quote { ${lhs} >= ${rhs} }),
+        TokKind::AmpAmp => Result::Ok(quote { ${lhs} && ${rhs} }),
+        TokKind::PipePipe => Result::Ok(quote { ${lhs} || ${rhs} }),
+        _ => failure(BodyErrorKind::UnsupportedExpression, span),
+    }
+}
+
+const fn comparison(_ op: TokKind) -> bool {
+    op == TokKind::EqEq || op == TokKind::BangEq || op == TokKind::Lt ||
+    op == TokKind::Le || op == TokKind::Gt || op == TokKind::Ge
+}
+
+const fn hint<const N: usize, const P: usize, const V: usize, const E: usize, const S: usize>(
+    _ cx: Context<N, P, V, E, S>, _ id: u16,
+) -> Option<Word> {
+    if id == 0 || (id as usize) >= cx.ast.expr_count { return Option::None }
+    let node = cx.ast.exprs[id as usize]
+    match node.kind {
+        ExprKind::BoolLit => Option::Some(boolean()),
+        ExprKind::Ident => match lookup(cx, node.span) {
+            Result::Ok(place) => match place_word(cx, place, node.span) {
+                Result::Ok(word) => Option::Some(word),
+                Result::Err(_) => Option::None,
+            },
+            Result::Err(_) => Option::None,
+        },
+        ExprKind::Unary => hint(cx, node.lhs),
+        ExprKind::Binary => {
+            if comparison(node.op) || node.op == TokKind::AmpAmp || node.op == TokKind::PipePipe {
+                return Option::Some(boolean())
+            }
+            match hint(cx, node.lhs) {
+                Option::Some(word) => Option::Some(word),
+                Option::None => hint(cx, node.rhs),
+            }
+        }
+        _ => Option::None,
+    }
+}
+
+const fn emit_expr<const N: usize, const P: usize, const V: usize, const E: usize, const S: usize>(
+    _ cx: Context<N, P, V, E, S>, _ id: u16, _ expected: Word, _ at: Span, _ effects: mut Effects<V>,
+) -> Result<BodyError, Code<Expr>> {
+    if id == 0 || (id as usize) >= cx.ast.expr_count {
+        return failure(BodyErrorKind::UnsupportedExpression, at)
+    }
+    let node = cx.ast.exprs[id as usize]
+    match node.kind {
+        ExprKind::NumberLit => literal(cx.src, node.span, expected),
+        ExprKind::BoolLit => {
+            if expected.width != 0 { return failure(BodyErrorKind::TypeMismatch, node.span) }
+            if classic_sol_dsl::span_eq_bytes(cx.src, node.span, b"true") {
+                Result::Ok(quote { true })
+            } else {
+                Result::Ok(quote { false })
+            }
+        }
+        ExprKind::Ident => {
+            let place = match lookup(cx, node.span) {
+                Result::Ok(place) => place,
+                Result::Err(error) => return Result::Err(error),
+            }
+            let word = match place_word(cx, place, node.span) {
+                Result::Ok(word) => word,
+                Result::Err(error) => return Result::Err(error),
+            }
+            if word.width != expected.width { return failure(BodyErrorKind::TypeMismatch, node.span) }
+            Result::Ok(place_value(cx, place, word, mut effects))
+        }
+        ExprKind::Unary => {
+            let value = match emit_expr(cx, node.lhs, expected, node.span, mut effects) {
+                Result::Ok(value) => value,
+                Result::Err(error) => return Result::Err(error),
+            }
+            if node.op == TokKind::Bang && expected.width == 0 {
+                return Result::Ok(quote { !${value} })
+            }
+            if node.op == TokKind::Tilde && expected.width != 0 {
+                return Result::Ok(quote { ~${value} })
+            }
+            failure(BodyErrorKind::UnsupportedExpression, node.span)
+        }
+        ExprKind::Binary => {
+            let logical = node.op == TokKind::AmpAmp || node.op == TokKind::PipePipe
+            let compares = comparison(node.op)
+            if (compares || logical) != (expected.width == 0) {
+                return failure(BodyErrorKind::TypeMismatch, node.span)
+            }
+            let operand = if compares {
+                match hint(cx, node.lhs) {
+                    Option::Some(word) => word,
+                    Option::None => match hint(cx, node.rhs) {
+                        Option::Some(word) => word,
+                        Option::None => wide_word(),
+                    },
+                }
+            } else { expected }
+            if compares && operand.width == 0 && node.op != TokKind::EqEq && node.op != TokKind::BangEq {
+                return failure(BodyErrorKind::UnsupportedExpression, node.span)
+            }
+            let left = match emit_expr(cx, node.lhs, operand, node.span, mut effects) {
+                Result::Ok(value) => value,
+                Result::Err(error) => return Result::Err(error),
+            }
+            let right = match emit_expr(cx, node.rhs, operand, node.span, mut effects) {
+                Result::Ok(value) => value,
+                Result::Err(error) => return Result::Err(error),
+            }
+            binary(node.op, left, right, node.span)
+        }
+        ExprKind::Ternary => {
+            let cond = match emit_expr(cx, node.lhs, boolean(), node.span, mut effects) {
+                Result::Ok(value) => value,
+                Result::Err(error) => return Result::Err(error),
+            }
+            let yes = match emit_expr(cx, node.rhs, expected, node.span, mut effects) {
+                Result::Ok(value) => value,
+                Result::Err(error) => return Result::Err(error),
+            }
+            let no = match emit_expr(cx, node.extra, expected, node.span, mut effects) {
+                Result::Ok(value) => value,
+                Result::Err(error) => return Result::Err(error),
+            }
+            Result::Ok(quote { if ${cond} { ${yes} } else { ${no} } })
+        }
+        _ => failure(BodyErrorKind::UnsupportedExpression, node.span),
+    }
+}
+
+const fn assignment<const N: usize, const P: usize, const V: usize, const E: usize, const S: usize>(
+    _ cx: Context<N, P, V, E, S>, _ id: u16, _ at: Span, _ effects: mut Effects<V>,
+) -> Result<BodyError, Code<Stmts>> {
+    if id == 0 || (id as usize) >= cx.ast.expr_count {
+        return failure(BodyErrorKind::UnsupportedExpression, at)
+    }
+    let node = cx.ast.exprs[id as usize]
+    if node.kind != ExprKind::Assign || node.lhs == 0 || (node.lhs as usize) >= cx.ast.expr_count {
+        return failure(BodyErrorKind::UnsupportedExpression, node.span)
+    }
+    let target = cx.ast.exprs[node.lhs as usize]
+    if target.kind != ExprKind::Ident {
+        return failure(BodyErrorKind::UnsupportedExpression, target.span)
+    }
+    let place = match lookup(cx, target.span) {
+        Result::Ok(place) => place,
+        Result::Err(error) => return Result::Err(error),
+    }
+    let word = match place_word(cx, place, target.span) {
+        Result::Ok(word) => word,
+        Result::Err(error) => return Result::Err(error),
+    }
+    let right = match emit_expr(cx, node.rhs, word, node.span, mut effects) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(error),
+    }
+    let value = if node.op == TokKind::Eq {
+        right
+    } else {
+        if word.width == 0 { return failure(BodyErrorKind::TypeMismatch, node.span) }
+        let left = place_value(cx, place, word, mut effects)
+        match binary(node.op, left, right, node.span) {
+            Result::Ok(value) => value,
+            Result::Err(error) => return Result::Err(error),
+        }
+    }
+    match place {
+        Place::Local(binding) => {
+            if !binding.writable { return failure(BodyErrorKind::ImmutableWrite, target.span) }
+            let local = binding.value
+            Result::Ok(quote stmts {
+                ${local} = ${value}
+            })
+        }
+        Place::State(index) => {
+            let field = present(cx.logical[index])
+            match field.access {
+                LogicalAccess::Direct(access) => {
+                    effects.physical[access.physical_index] = 2
+                    let physical = present(cx.physical[access.physical_index])
+                    let name = physical.name
+                    match physical.space {
+                        StorageSpace::Persistent => Result::Ok(quote stmts {
+                            ${name} = ${value}
+                        }),
+                        StorageSpace::Transient => Result::Ok(quote stmts {
+                            ${name}.value = ${value}
+                        }),
+                    }
+                }
+                LogicalAccess::Packed(access) => {
+                    effects.physical[access.physical_index] = 2
+                    let name = present(cx.physical[access.physical_index]).name
+                    let keep = u256::max() ^ access.slot_mask
+                    let limit = access.value_mask
+                    let shift = access.bit_shift
+                    let bits: Code<Expr> = if word.width == 0 {
+                        quote { if ${value} { 1 as u256 } else { 0 as u256 } }
+                    } else {
+                        quote { ${value} as u256 }
+                    }
+                    Result::Ok(quote stmts {
+                        ${name} = (${name} & ${keep}) | ((${bits} & ${limit}) << ${shift})
+                    })
+                }
+                _ => failure(BodyErrorKind::ImmutableWrite, target.span),
+            }
+        }
+    }
+}
+
+const fn emit_list<const N: usize, const P: usize, const V: usize, const E: usize, const S: usize>(
+    _ cx: Context<N, P, V, E, S>, _ first: u16, _ effects: mut Effects<V>,
+) -> Result<BodyError, Code<Stmts>> {
+    var id = first
+    var out = empty<Stmts>()
+    while id != 0 {
+        if (id as usize) >= cx.ast.stmt_count {
+            return failure(BodyErrorKind::UnsupportedStatement, Span::empty())
+        }
+        let node = cx.ast.stmts[id as usize]
+        if node.kind == StmtKind::VarDecl {
+            let parsed = match node.declared_type {
+                Option::Some(parsed) => parsed,
+                Option::None => return failure(BodyErrorKind::UnsupportedType, node.declared_type_span),
+            }
+            let word = match local_word(parsed, node.declared_type_span) {
+                Result::Ok(word) => word,
+                Result::Err(error) => return Result::Err(error),
+            }
+            let initializer = if node.expr == 0 {
+                if word.width == 0 { quote { false } } else {
+                    let ty = word.ty
+                    quote { 0 as ${ty} }
+                }
+            } else {
+                match emit_expr(cx, node.expr, word, node.span, mut effects) {
+                    Result::Ok(value) => value,
+                    Result::Err(error) => return Result::Err(error),
+                }
+            }
+            if cx.local_count >= S { return failure(BodyErrorKind::UnsupportedStatement, node.span) }
+            if cx.planning {
+                var nested = cx
+                nested.locals[cx.local_count] = Option::Some(Binding {
+                    span: node.span, word, value: quote { 0 }, writable: true,
+                })
+                nested.local_count += 1
+                return emit_list(nested, node.next, mut effects)
+            }
+            let name = ident(cx.src, node.span.start, node.span.end())
+            let ty = word.ty
+            let scoped = bind_local(name, |binding| {
+                var nested = cx
+                nested.locals[cx.local_count] = Option::Some(Binding {
+                    span: node.span, word, value: binding.value(), writable: true,
+                })
+                nested.local_count += 1
+                let pattern = binding.pattern()
+                var unused: Effects<V> = Effects::empty()
+                let rest = invariant(emit_list(nested, node.next, mut unused))
+                quote stmts {
+                    var ${pattern}: ${ty} = ${initializer}
+                    ${..rest}
+                }
+            })
+            return Result::Ok(append(out, scoped))
+        }
+        let statement = match emit_statement(cx, id, mut effects) {
+            Result::Ok(statement) => statement,
+            Result::Err(error) => return Result::Err(error),
+        }
+        if !cx.planning { out = append(out, statement) }
+        id = node.next
+    }
+    Result::Ok(out)
+}
+
+const fn emit_statement<const N: usize, const P: usize, const V: usize, const E: usize, const S: usize>(
+    _ cx: Context<N, P, V, E, S>, _ id: u16, _ effects: mut Effects<V>,
+) -> Result<BodyError, Code<Stmts>> {
+    if id == 0 { return Result::Ok(empty<Stmts>()) }
+    if (id as usize) >= cx.ast.stmt_count {
+        return failure(BodyErrorKind::UnsupportedStatement, Span::empty())
+    }
+    let node = cx.ast.stmts[id as usize]
+    match node.kind {
+        StmtKind::Block => {
+            let inner = match emit_list(cx, node.body, mut effects) {
+                Result::Ok(code) => code,
+                Result::Err(error) => return Result::Err(error),
+            }
+            Result::Ok(quote stmts {
+                { ${..inner} }
+            })
+        }
+        StmtKind::VarDecl => emit_list(cx, id, mut effects),
+        StmtKind::ExprStmt => assignment(cx, node.expr, node.span, mut effects),
+        StmtKind::Return => {
+            match cx.reply {
+                Option::Some(word) => {
+                    let value = match emit_expr(cx, node.expr, word, node.span, mut effects) {
+                        Result::Ok(value) => value,
+                        Result::Err(error) => return Result::Err(error),
+                    }
+                    Result::Ok(quote stmts {
+                        return ${value}
+                    })
+                }
+                Option::None => {
+                    if node.expr != 0 { return failure(BodyErrorKind::TypeMismatch, node.span) }
+                    Result::Ok(quote stmts {
+                        return
+                    })
+                }
+            }
+        }
+        StmtKind::If => {
+            let cond = match emit_expr(cx, node.expr, boolean(), node.span, mut effects) {
+                Result::Ok(value) => value,
+                Result::Err(error) => return Result::Err(error),
+            }
+            let yes = match emit_statement(cx, node.body, mut effects) {
+                Result::Ok(code) => code,
+                Result::Err(error) => return Result::Err(error),
+            }
+            if node.alt == 0 {
+                return Result::Ok(quote stmts {
+                    if ${cond} { ${..yes} }
+                })
+            }
+            let no = match emit_statement(cx, node.alt, mut effects) {
+                Result::Ok(code) => code,
+                Result::Err(error) => return Result::Err(error),
+            }
+            Result::Ok(quote stmts {
+                if ${cond} { ${..yes} } else { ${..no} }
+            })
+        }
+        StmtKind::While => {
+            let cond = match emit_expr(cx, node.expr, boolean(), node.span, mut effects) {
+                Result::Ok(value) => value,
+                Result::Err(error) => return Result::Err(error),
+            }
+            var nested = cx
+            nested.loop_depth += 1
+            let body = match emit_statement(nested, node.body, mut effects) {
+                Result::Ok(code) => code,
+                Result::Err(error) => return Result::Err(error),
+            }
+            Result::Ok(quote stmts {
+                while ${cond} { ${..body} }
+            })
+        }
+        StmtKind::Break => {
+            if cx.loop_depth == 0 { return failure(BodyErrorKind::InvalidControlFlow, node.span) }
+            Result::Ok(quote stmts {
+                break
+            })
+        }
+        StmtKind::Continue => {
+            if cx.loop_depth == 0 { return failure(BodyErrorKind::InvalidControlFlow, node.span) }
+            Result::Ok(quote stmts {
+                continue
+            })
+        }
+        _ => failure(BodyErrorKind::UnsupportedStatement, node.span),
+    }
+}

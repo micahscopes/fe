@@ -1,0 +1,180 @@
+use classic_sol_dsl::{ParsedFullUnit, parse_solidity_full, span_eq_bytes}
+use core::meta::{Code, Generate, Item, RecvArms}
+use ingot::bodies::{BodyError, BodyErrorKind, translate_arms}
+use ingot::entries::describe_entries
+use ingot::storage::describe_storage
+use std::evm::Evm
+
+const count: u256 = 700
+
+const COUNTER: [u8; 116] = b"contract Counter { uint256 count; function inc(uint256 x) external returns (uint256) { count += x; return count; } }"
+const FLOW: [u8; 254] = b"contract Probe {
+    function unnamed(uint256) external returns (uint256) { return 17; }
+    function run() external returns (uint256) {
+        uint256 n = 1;
+        while (n < 8) { n *= 2; }
+        if (n == 8) { return 12; }
+        return 0;
+    }
+}"
+const PAIR: [u8; 302] = b"contract Pair {
+    uint8 left; uint8 right;
+    function setLeft(uint8 value) external { left = value; }
+    function setRight(uint8 value) external { right = value; }
+    function getLeft() external returns (uint8) { return left; }
+    function getRight() external returns (uint8) { return right; }
+}"
+const UNCHECKED: [u8; 73] = b"contract Bad { function run() external { unchecked { uint256 n = 1; } } }"
+const UNKNOWN: [u8; 78] = b"contract Bad { function run() external returns (uint256) { return missing; } }"
+
+const fn arms<
+    const N: usize, const T: usize, const P: usize, const V: usize,
+    const F: usize, const EV: usize, const ER: usize, const E: usize, const S: usize,
+>(
+    _ src: [u8; N],
+    _ full: ParsedFullUnit<T, P, V, F, EV, ER, E, S>,
+) -> Result<BodyError, Code<RecvArms>> {
+    let entries = match describe_entries(src, full.unit) {
+        Result::Ok(entries) => entries,
+        Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
+    }
+    let storage = match describe_storage(src, full.unit) {
+        Result::Ok(storage) => storage,
+        Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
+    }
+    translate_arms(src, full, entries, storage)
+}
+
+const fn require_arms(_ result: own Result<BodyError, Code<RecvArms>>) -> Code<RecvArms> {
+    match result {
+        Result::Ok(code) => code,
+        Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
+    }
+}
+
+struct CounterBodies {}
+impl Generate for CounterBodies {
+    const fn generate() -> Code<Item> {
+        let full = match parse_solidity_full<116, 64, 16, 8, 4, 4, 2, 2, 32, 16>(COUNTER) {
+            Result::Ok(full) => full,
+            Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
+        }
+        let bodies = require_arms(arms(COUNTER, full))
+        quote {
+            pub msg CounterMsg {
+                #[selector = 1]
+                Inc { x: u256 } -> u256,
+            }
+            pub contract Counter {
+                mut count: u256,
+                recv CounterMsg { ${..bodies} }
+            }
+        }
+    }
+}
+
+pub mod counter with (CounterBodies)
+
+struct LoopBodies {}
+impl Generate for LoopBodies {
+    const fn generate() -> Code<Item> {
+        let full = match parse_solidity_full<254, 96, 32, 16, 4, 4, 2, 2, 48, 24>(FLOW) {
+            Result::Ok(full) => full,
+            Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
+        }
+        let bodies = require_arms(arms(FLOW, full))
+        quote {
+            pub msg FlowMsg {
+                #[selector = 1]
+                Unnamed { p0: u256 } -> u256,
+                #[selector = 2]
+                Run {} -> u256,
+            }
+            pub contract Flow {
+                recv FlowMsg { ${..bodies} }
+            }
+        }
+    }
+}
+
+pub mod flow with (LoopBodies)
+
+struct PairBodies {}
+impl Generate for PairBodies {
+    const fn generate() -> Code<Item> {
+        let full = match parse_solidity_full<302, 110, 32, 16, 4, 4, 2, 2, 48, 24>(PAIR) {
+            Result::Ok(full) => full,
+            Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
+        }
+        let bodies = require_arms(arms(PAIR, full))
+        quote {
+            pub msg PairMsg {
+                #[selector = 1]
+                SetLeft { value: u8 },
+                #[selector = 2]
+                SetRight { value: u8 },
+                #[selector = 3]
+                GetLeft {} -> u8,
+                #[selector = 4]
+                GetRight {} -> u8,
+            }
+            pub contract Pair {
+                mut packed_slot_0: u256,
+                recv PairMsg { ${..bodies} }
+            }
+        }
+    }
+}
+
+pub mod pair with (PairBodies)
+
+#[test]
+fn classic_bodies_bind_parameters_effects_and_locals() uses (evm: mut Evm) {
+    let addr = evm.create2<counter::Counter>(value: Wei::zero(), args: (), salt: 0)
+    let first: u256 = evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: counter::CounterMsg::Inc { x: 5 })
+    let second: u256 = evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: counter::CounterMsg::Inc { x: 7 })
+    assert(first == 5 && second == 12)
+    assert(count == 700)
+
+    let addr = evm.create2<flow::Flow>(value: Wei::zero(), args: (), salt: 0)
+    let unused: u256 = evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: flow::FlowMsg::Unnamed { p0: 9 })
+    let loop_result: u256 = evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: flow::FlowMsg::Run {})
+    assert(unused == 17 && loop_result == 12)
+}
+
+#[test]
+fn classic_bodies_preserve_packed_neighbours() uses (evm: mut Evm) {
+    let addr = evm.create2<pair::Pair>(value: Wei::zero(), args: (), salt: 0)
+    evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: pair::PairMsg::SetLeft { value: 23 })
+    evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: pair::PairMsg::SetRight { value: 41 })
+    let left: u8 = evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: pair::PairMsg::GetLeft {})
+    let right: u8 = evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: pair::PairMsg::GetRight {})
+    assert(left == 23 && right == 41)
+}
+
+const fn rejects<const N: usize, const M: usize>(_ src: [u8; N], _ token: [u8; M], _ unknown: bool) -> bool {
+    let full = match parse_solidity_full<N, 48, 16, 8, 4, 4, 2, 2, 16, 12>(src) {
+        Result::Ok(full) => full,
+        Result::Err(_) => return false,
+    }
+    match arms(src, full) {
+        Result::Err(error) => {
+            let expected = match error.kind {
+                BodyErrorKind::UnknownName => unknown,
+                BodyErrorKind::UnsupportedStatement => !unknown,
+                _ => false,
+            }
+            expected && span_eq_bytes(src, error.span, token)
+        }
+        Result::Ok(_) => false,
+    }
+}
+
+const UNCHECKED_REFUSED: bool = rejects(UNCHECKED, b"unchecked", false)
+const UNKNOWN_REFUSED: bool = rejects(UNKNOWN, b"missing", true)
+
+#[test]
+fn classic_bodies_report_original_unsupported_nodes() {
+    assert(UNCHECKED_REFUSED)
+    assert(UNKNOWN_REFUSED)
+}
