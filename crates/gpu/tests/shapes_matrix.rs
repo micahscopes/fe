@@ -405,7 +405,13 @@ fn witnessed_cuts() {
         first.extend([((a + b) % p) as u32, ((a + p - b) % p) as u32]);
     }
     let mut shared = None;
-    for name in ["split16", "private16", "publish16", "observed16"] {
+    for name in [
+        "split16",
+        "private16",
+        "publish16",
+        "observed16",
+        "middle16",
+    ] {
         let entry = find_func(&db, ingot.root_mod(&db), name).unwrap();
         let stage = lower_function(&db, entry).unwrap_or_else(|d| panic!("{name}: {d}"));
         let (wgsl, _) = wgsl_roundtrip(&stage.module);
@@ -431,11 +437,15 @@ fn witnessed_cuts() {
             }
             if name == "publish16" && start == 0 {
                 assert_eq!(gpu.output[16..32], first);
+            } else if name == "middle16" && start == 1 {
+                assert_eq!(&gpu.output[16..32], shared.as_ref().unwrap().as_slice());
             } else {
                 assert_eq!(gpu.output[16..32], [POISON; 16]);
             }
         }
-        if matches!(name, "split16" | "observed16") {
+        if name == "middle16" {
+            assert_eq!(trace, [0, 1, 3, 4]);
+        } else if matches!(name, "split16" | "observed16") {
             assert_eq!(trace, [0, 1, 2, 4]);
         } else {
             assert_eq!(trace, [0, 2, 4]);
@@ -445,6 +455,27 @@ fn witnessed_cuts() {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join(format!("{name}.wgsl")), &wgsl).unwrap();
         }
+        // Every recipe skips at least one interior start. An attempt
+        // to launch it must fault before publishing data or a receipt.
+        let skipped = (1..4).find(|x| !trace.contains(x)).unwrap();
+        let untouched = vec![POISON; 34];
+        let buffers = BTreeMap::from([
+            (0, input.clone()),
+            (1, untouched.clone()),
+            (2, vec![skipped]),
+        ]);
+        let (state, dispatch, gpu) = run(&stage, &wgsl, buffers);
+        let code = FaultKind::AssertFailed.code();
+        assert_eq!(
+            dispatch,
+            Dispatch::Faulted {
+                code,
+                invocation: 0
+            }
+        );
+        assert_eq!(gpu.status, Some(code));
+        assert_eq!(state.buffers[&1], untouched);
+        assert_eq!(gpu.output, untouched);
         println!("{name} completed layers {trace:?}");
     }
 }

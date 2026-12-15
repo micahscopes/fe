@@ -75,7 +75,8 @@ async function check(shaders, n, repeats, scaling=false, resident=false) {
         const times = buffer(16*depth,U.QUERY_RESOLVE|U.COPY_SRC)
         const layers=buffer(4*(depth+5),U.COPY_SRC|U.COPY_DST)
         device.queue.writeBuffer(layers,0,Uint32Array.from({length:depth+5},(_,i)=>i<depth?i:1<<(i-depth)))
-        const read = buffer(bytes+24*depth,U.COPY_DST|U.MAP_READ)
+        const snapshot = bytes+24*depth
+        const read = buffer(snapshot+(Object.keys(shaders).some(s=>s.endsWith("@exposed"))?4*n:0),U.COPY_DST|U.MAP_READ)
         const names = Object.keys(shaders)
         const programs = []
         for (const name of names) {
@@ -90,7 +91,7 @@ async function check(shaders, n, repeats, scaling=false, resident=false) {
             const statusGroup=group(1,[status])
             let layer=command
             const mode=name.split('@')[1]
-            const interval=mode==='measured'||mode==='sensitivity'
+            const interval=mode==='exposed'||mode==='measured'||mode==='sensitivity'
             let sequence=!interval&&mode?.startsWith('s') ? [...mode.slice(1)].map(Number) : null
             if(sequence && (!resident || sequence.some(x=>![1,2,4].includes(x)) ||
                 sequence.reduce((x,y)=>x+y,0)!==depth)) throw Error('invalid segmentation')
@@ -100,7 +101,7 @@ async function check(shaders, n, repeats, scaling=false, resident=false) {
             if(name.includes('@')) {
                 layer=buffer(bytes+(auto||sequence||cut>1?4:0),U.STORAGE|U.COPY_SRC|U.COPY_DST)
                 const t=performance.now()
-                device.queue.writeBuffer(command,0,new Uint32Array([mode==='measured'?0xfffffffb:mode==='sensitivity'?0xfffffffa:mode==='gpu'?0xfffffffe:mode==='host'?0xfffffffd:0xffffffff]))
+                device.queue.writeBuffer(command,0,new Uint32Array([mode==='exposed'?0xfffffff9:mode==='measured'?0xfffffffb:mode==='sensitivity'?0xfffffffa:mode==='gpu'?0xfffffffe:mode==='host'?0xfffffffd:0xffffffff]))
                 const enc=device.createCommandEncoder()
                 enc.clearBuffer(status)
                 const pass=enc.beginComputePass({timestampWrites:{
@@ -134,6 +135,7 @@ async function check(shaders, n, repeats, scaling=false, resident=false) {
                         word>>>=2
                     }
                     if(total!==depth) throw Error('incomplete schedule')
+                    if(mode==='exposed' && (!resident || sequence[0]!==1)) throw Error('missing first publication')
                     log.setup[name].steps=sequence
                 } else if(auto) {
                     const radix=new Uint32Array(mapped,20,1)[0]
@@ -199,6 +201,8 @@ async function check(shaders, n, repeats, scaling=false, resident=false) {
                         pass.setBindGroup(1,statusGroup)
                         pass.dispatchWorkgroups(Math.ceil(n/(64*(1<<width))))
                         pass.end()
+                        if(step===0 && name.endsWith('@exposed'))
+                            enc.copyBufferToBuffer(data[1],0,read,snapshot,n*4)
                         // Snapshot each pass before reusing its buffers. A fault
                         // invalidates the entire private result before publication.
                         const offset=16*batch+8*k
@@ -221,6 +225,15 @@ async function check(shaders, n, repeats, scaling=false, resident=false) {
                         ns+=Number(ticks[2*k+1]-ticks[2*k])
                     }
                     if(last) {
+                        if(name.endsWith('@exposed')) {
+                            const first=new Uint32Array(mapped,snapshot,n), p=2013265921
+                            for(let j=0;j<n/2;j++) {
+                                const a=inputs[index][j]%p,b=inputs[index][j+n/2]%p
+                                if(first[2*j] !== (a+b)%p || first[2*j+1] !== (a+p-b)%p)
+                                    throw Error(name+' publication '+j)
+                            }
+                            log.setup[name].checkedPublishedWords=n
+                        }
                         const got=new Uint32Array(mapped,24*batch,n)
                         for(let k=0;k<n;k++) if(got[k]!==wants[index][k])
                             throw Error(name+' coefficient '+k+': '+got[k]+' expected '+wants[index][k])
