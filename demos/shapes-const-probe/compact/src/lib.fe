@@ -1337,3 +1337,10 @@ fn graph_contract() {
         }
     }
 }
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn draw_graph(_ command: u32, _ schedule: u32, _ depth: u32, _ index: u32) -> u32
+    uses (log: mut std::wasm::Log) {
+    graph_view::render(command, schedule, depth, index)
+}

@@ -265,5 +265,24 @@ Load check-graph.js alongside check.js and run
 `await checkGraph(wasmBytes, correctness)` with the six-profile receipt
 above. A true third argument checks every node. The JavaScript verifier
 reconstructs the tree independently by halving intervals. It is test
-infrastructure. The generated browser bridge and interactive UI remain
+infrastructure. The generated browser bridge and Orbit deployment remain
 separate integration work.
+
+### Interactive local diagnostic
+
+Build the Wasm ingot and export the shapes_matrix shaders to the same
+directory. Run `node preview.mjs DIR preview.html` from this directory.
+Open the single file in Chromium with WebGPU and timestamp queries enabled.
+Use localhost if the browser restricts WebGPU on files. The page needs no
+network assets. It runs four profiles on three inputs and validates each
+output before allowing navigation. Select a schedule, type a butterfly
+index or follow a port to a neighboring layer. The snapshot options
+require an additional visible result after the first layer.
+
+The Fe draw_graph export emits a bounded ASCII fragment through the Wasm
+log effect. It owns the pass grouping, labels, SVG and destination links.
+The preview shell supplies styling, DOM events and the existing external
+WebGPU correctness harness. Its results are verified runs, not a live
+per-click trace. This is a development preview for bridge integration.
+Keep the diagnostic host out of Orbit. On a secure test page call
+checkPreview(html) from check-preview.js to exercise both viewport sizes.

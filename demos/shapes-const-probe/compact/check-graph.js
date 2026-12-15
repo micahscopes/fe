@@ -2,7 +2,7 @@
 // Reconstruct the balanced binary tree independently by halving intervals.
 async function checkGraph(bytes, receipt, exhaustive=false) {
     if (receipt.n!==65536 || !receipt.resident) throw Error('unsupported graph')
-    const {instance}=await WebAssembly.instantiate(bytes,{env:{__fe_revert(){throw Error('Fe graph trap')}}})
+    const {instance}=await WebAssembly.instantiate(bytes,{env:{sys_wasm_log_u64(){throw Error("unexpected graph output")},__fe_revert(){throw Error('Fe graph trap')}}})
     const query=(...args)=>instance.exports.graph_word(...args)>>>0
     let nodes=0, paths=0
     for (const [name,{command,schedule,steps}] of Object.entries(receipt.setup)) {

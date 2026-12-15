@@ -1,0 +1,103 @@
+// A bounded window of the graph. All dynamic markup values are unsigned
+// decimal integers. Only the host adapter handles DOM events and byte IO.
+use std::wasm::{Log, log_u64}
+use ingot::graph_value
+
+fn emit<const N: usize>(_ bytes: [u8; N]) uses (log: mut Log) {
+    for i in 0..N { log_u64(bytes[i] as u64) }
+}
+
+fn decimal(_ n: u32) uses (log: mut Log) {
+    var divisor: u32 = 1
+    while divisor <= n / 10 { divisor *= 10 }
+    while divisor > 0 {
+        log_u64((48 + n / divisor % 10) as u64)
+        divisor /= 10
+    }
+}
+
+fn node(_ depth: u32, _ index: u32) uses (log: mut Log) {
+    emit(b"<button type='button' data-depth='")
+    decimal(depth)
+    emit(b"' data-index='")
+    decimal(index)
+    emit(b"'")
+}
+
+// An input slot was created by removing the preceding frequency bit.
+// A result slot is consumed by folding the two halves together.
+fn port(_ d: u32, _ slot: u32, _ edge: u32, _ exponent: u32) uses (log: mut Log) {
+    let input = edge < 2
+    if input && d > 0 {
+        let bit: u32 = 1 << (d-1)
+        node(d-1, slot / (2*bit) * bit + slot%bit)
+    } else if !input && d < 15 {
+        node(d+1, slot%32768)
+    } else { emit(b"<button type='button' disabled") }
+    emit(b" class='port'><small>")
+    if input { emit(b"Input") }
+    else if edge == 2 { emit(b"Sum") }
+    else { emit(b"Difference") }
+    emit(b"</small><strong>")
+    decimal(slot)
+    emit(b"</strong><span>")
+    if input {
+        emit(b"&times; &omega;<sup>")
+        decimal(exponent)
+        emit(b"</sup>")
+    } else if d == 15 { emit(b"Final slot") }
+    else { emit(b"Follow &rarr;") }
+    emit(b"</span></button>")
+}
+
+pub fn render(_ command: u32, _ schedule: u32, _ d: u32, _ i: u32) -> u32 uses (log: mut Log) {
+    let pass = graph_value(command, schedule, d, i, 6)
+    if pass == 0xffffffff { return 1 }
+    let width = graph_value(command, schedule, d, i, 8)
+    let observed = command == 0xfffffff7 || command == 0xfffffff9
+    emit(b"<nav aria-label='Execution schedule'>")
+    var start: u32 = 0
+    while start < 16 {
+        let count = graph_value(command, schedule, start, i, 8)
+        emit(b"<div class='pass' style='flex:")
+        decimal(count)
+        emit(b";--layers:")
+        decimal(count)
+        emit(b"'>")
+        var j: u32 = 0
+        while j < count {
+            node(start+j, i)
+            if d == start+j { emit(b" aria-current='step'") }
+            emit(b">")
+            decimal(start+j+1)
+            emit(b"</button>")
+            j += 1
+        }
+        emit(b"</div>")
+        start += count
+    }
+    emit(b"</nav><p class='note'>Each group runs in one dispatch. ")
+    if observed { emit(b"Layer 1 also publishes a snapshot.") }
+    else { emit(b"Only the final result is requested.") }
+    emit(b"</p><section><div class='ports'>")
+    port(d, i, 0, graph_value(command, schedule, d, i, 4))
+    port(d, i+32768, 1, graph_value(command, schedule, d, i, 5))
+    emit(b"</div><svg preserveAspectRatio='none' viewBox='0 0 240 200' role='img' aria-label='Weighted inputs combine by addition and subtraction'>")
+    emit(b"<path d='M0 50H240 M0 150H240 M0 50C116 50 124 150 240 150 M0 150C116 150 124 50 240 50'/>")
+    emit(b"<circle cx='195' cy='50' r='19'/><circle cx='195' cy='150' r='19'/>")
+    emit(b"<path class='sign' d='M186 50h18 M195 41v18 M186 150h18'/></svg><div class='ports'>")
+    port(d, graph_value(command, schedule, d, i, 2), 2, 0)
+    port(d, graph_value(command, schedule, d, i, 3), 3, 0)
+    emit(b"</div></section><footer>Pass ")
+    decimal(pass+1)
+    emit(b" &middot; Layer ")
+    decimal(d+1)
+    if width == 7 { emit(b" &middot; Workgroup ") }
+    else { emit(b" &middot; Invocation ") }
+    decimal(graph_value(command, schedule, d, i, 9))
+    if width == 7 { emit(b" &middot; Lane ") }
+    else { emit(b" &middot; Local butterfly ") }
+    decimal(graph_value(command, schedule, d, i, 10))
+    emit(b"</footer>")
+    0
+}
