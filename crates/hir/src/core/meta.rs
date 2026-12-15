@@ -1378,12 +1378,16 @@ pub(crate) fn hole_slot(
                     | FrozenCodeKind::Variants
                     | FrozenCodeKind::MsgVariants
                     | FrozenCodeKind::RecvArms
+                    | FrozenCodeKind::Stmts
             ),
         },
         parser::SyntaxKind::QuoteHolePat => HoleSlot::Pat,
         parser::SyntaxKind::QuoteHoleArm => HoleSlot::Arm,
         parser::SyntaxKind::QuoteHole => match syntax_hole.syntax().parent().map(|p| p.kind()) {
             Some(parser::SyntaxKind::WhereClause) => HoleSlot::Where,
+            Some(parser::SyntaxKind::BlockExpr) if syntax_hole.is_spread() => {
+                HoleSlot::DeclarationSpread(FrozenCodeKind::Stmts)
+            }
             Some(parent) if syntax_hole.is_spread() && declaration_list_kind(parent).is_some() => {
                 HoleSlot::DeclarationSpread(declaration_list_kind(parent).unwrap())
             }
@@ -1482,6 +1486,9 @@ impl HoleSlot {
             }
             HoleSlot::DeclarationSpread(FrozenCodeKind::MsgVariants) => {
                 "message variant list splice requires a `Code<MsgVariants>` splice"
+            }
+            HoleSlot::DeclarationSpread(FrozenCodeKind::Stmts) => {
+                "statement list splice requires a `Code<Stmts>` splice"
             }
             HoleSlot::DeclarationSpread(FrozenCodeKind::RecvArms) => {
                 "receiver arm list splice requires a `Code<RecvArms>` splice"
@@ -1656,6 +1663,7 @@ fn declaration_list_kind(kind: parser::SyntaxKind) -> Option<common::generation:
         parser::SyntaxKind::VariantDefList => FrozenCodeKind::Variants,
         parser::SyntaxKind::MsgVariantList => FrozenCodeKind::MsgVariants,
         parser::SyntaxKind::RecvArmList => FrozenCodeKind::RecvArms,
+        parser::SyntaxKind::QuoteStmtList => FrozenCodeKind::Stmts,
         _ => return None,
     })
 }
@@ -2303,6 +2311,7 @@ pub fn code_kind_from_ty<'db>(
         ("core::meta::Variants", FrozenCodeKind::Variants),
         ("core::meta::MsgVariants", FrozenCodeKind::MsgVariants),
         ("core::meta::RecvArms", FrozenCodeKind::RecvArms),
+        ("core::meta::Stmts", FrozenCodeKind::Stmts),
     ] {
         if resolve_lib_type_path(db, scope, path) == Some(marker) {
             return Some(kind);
@@ -2457,6 +2466,7 @@ impl<'db> ItemCode<'db> {
                 | FrozenCodeKind::Variants
                 | FrozenCodeKind::MsgVariants
                 | FrozenCodeKind::RecvArms
+                | FrozenCodeKind::Stmts
         ) {
             return Err(AppendError::Invalid("append requires list fragments"));
         }
@@ -3317,7 +3327,8 @@ impl<'db> ItemCode<'db> {
             | FrozenCodeKind::Fields
             | FrozenCodeKind::Variants
             | FrozenCodeKind::MsgVariants
-            | FrozenCodeKind::RecvArms => {
+            | FrozenCodeKind::RecvArms
+            | FrozenCodeKind::Stmts => {
                 if quote_declaration_list(&quote)
                     .and_then(|list| declaration_list_kind(list.kind()))
                     != Some(*kind)

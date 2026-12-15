@@ -65,6 +65,8 @@ pub enum FrozenCodeKind {
     Variants,
     MsgVariants,
     RecvArms,
+    /// Ordered block statements, without a trailing block value.
+    Stmts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
