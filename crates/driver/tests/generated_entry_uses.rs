@@ -206,3 +206,73 @@ fn requirement_spreads_need_a_whole_parenthesized_list_element() {
     let (_, errors) = parser::parse_source_file(ordinary, parser::RecoveryMode::NoRecover);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn generated_function_forwards_spliced_buffer_requirements_to_generic_call() {
+    const ROW: &str = "at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>";
+    const PRELUDE: &str = r#"
+use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
+
+fn dispatch<const D: usize>() uses (ROW) {
+    let i = at.global_x() as usize
+    dst.store(i, src.load(i) + params.load(D))
+}
+"#;
+    const GENERATED: &str = r#"
+use core::meta::{Code, Generate, Item, Uses}
+pub struct Provider {}
+impl Generate for Provider {
+    const fn generate() -> Code<Item> {
+        let requirements: Code<Uses> = quote uses { ROW }
+        quote {
+            pub fn stage() uses (${..requirements}) { dispatch<2>() }
+        }
+    }
+}
+pub mod made with (Provider)
+"#;
+    const WRITTEN: &str = r#"
+pub fn stage() uses (ROW) { dispatch<2>() }
+"#;
+
+    let check = |entry: &str, row: &str| {
+        let source = PRELUDE.replace("ROW", ROW) + &entry.replace("ROW", row);
+        let (mut db, file) = load(&source);
+        assert_eq!(
+            prepare_file(&mut db, file).unwrap_or_else(|e| panic!("{}", e.located(&db))),
+            entry == GENERATED
+        );
+        let ingot = db.top_mod(file).ingot(&db);
+        let mut errors: Vec<_> = hir::analysis::initialize_analysis_pass()
+            .run_on_module_tree(&db, hir::lower::module_tree(&db, ingot))
+            .into_iter()
+            .map(|d| d.to_complete(&db))
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        errors.sort_by(common::diagnostics::cmp_complete_diagnostics);
+        errors.dedup();
+        if row == ROW {
+            assert!(
+                errors.is_empty(),
+                "{}",
+                db.format_complete_diagnostics(&errors)
+            );
+            let semantic = db.mir_diagnostics_for_ingot(ingot);
+            assert!(
+                semantic.iter().all(|d| d.severity != Severity::Error),
+                "{}",
+                db.format_complete_diagnostics(&semantic)
+            );
+        } else {
+            assert!(!errors.is_empty(), "accepted invalid row {row}");
+        }
+        errors.into_iter().map(|e| e.message).collect::<Vec<_>>()
+    };
+    for row in [
+        ROW.to_owned(),
+        ROW.replace("WriteBuffer<1", "WriteBuffer<3"),
+        ROW.replace("mut WriteBuffer", "WriteBuffer"),
+    ] {
+        assert_eq!(check(WRITTEN, &row), check(GENERATED, &row), "{row}");
+    }
+}
