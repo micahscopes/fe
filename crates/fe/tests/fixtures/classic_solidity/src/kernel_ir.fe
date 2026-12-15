@@ -195,8 +195,57 @@ impl<const MAX_VARS: usize, const MAX_FNS: usize, const MAX_EVS: usize, const MA
     }
 }
 
-/// Computes the 4-byte Ethereum ABI selector for a parsed function or custom error
-/// using a 512-byte canonical signature buffer (no 128-byte cap).
+/// Canonical Solidity ABI bytes and their used length.
+pub struct CanonicalSignature {
+    pub bytes: [u8; 512],
+    pub len: usize,
+}
+
+impl Copy for CanonicalSignature {}
+
+/// Write one canonical ABI signature. A failed write never exposes a prefix.
+pub const fn canonical_signature<const N: usize, const TCAP: usize, const PCAP: usize>(
+    _ src: [u8; N],
+    _ types: TypeArena<TCAP>,
+    _ params: [KParam; PCAP],
+    _ name: Span,
+    _ pstart: u16,
+    _ pcount: u16,
+) -> Option<CanonicalSignature> {
+    let ps = pstart as usize
+    let pc = pcount as usize
+    if name.start > N || name.len > N - name.start || ps > PCAP || pc > PCAP - ps {
+        return Option::None
+    }
+    var bytes: [u8; 512] = [0; 512]
+    var len: usize = 0
+    var index: usize = 0
+    while index < name.len {
+        if !buf_push(mut bytes, mut len, src[name.start + index]) {
+            return Option::None
+        }
+        index += 1
+    }
+    if !buf_push(mut bytes, mut len, b'(') {
+        return Option::None
+    }
+    index = 0
+    while index < pc {
+        if index > 0 && !buf_push(mut bytes, mut len, b',') {
+            return Option::None
+        }
+        if !write_canonical_type(src, types, params[ps + index].ty, mut bytes, mut len) {
+            return Option::None
+        }
+        index += 1
+    }
+    if !buf_push(mut bytes, mut len, b')') {
+        return Option::None
+    }
+    Option::Some(CanonicalSignature { bytes, len })
+}
+
+/// Computes the four-byte Ethereum selector for a parsed Solidity function.
 pub const fn compute_selector<const N: usize, const TCAP: usize, const PCAP: usize>(
     _ src: [u8; N],
     _ types: TypeArena<TCAP>,
@@ -205,26 +254,10 @@ pub const fn compute_selector<const N: usize, const TCAP: usize, const PCAP: usi
     _ pstart: u16,
     _ pcount: u16,
 ) -> u32 {
-    var buf: [u8; 512] = [0; 512]
-    var len: usize = 0
-    var i: usize = 0
-    while i < name.len {
-        let _ = buf_push(mut buf, mut len, src[name.start + i])
-        i += 1
+    match canonical_signature(src, types, params, name, pstart, pcount) {
+        Option::Some(signature) => keccak256_selector(signature.bytes, signature.len),
+        Option::None => core::panic_with_value((name.start, name.len)),
     }
-    let _ = buf_push(mut buf, mut len, b'(')
-    var p: usize = 0
-    let pc = pcount as usize
-    let ps = pstart as usize
-    while p < pc {
-        if p > 0 {
-            let _ = buf_push(mut buf, mut len, b',')
-        }
-        let _ = write_canonical_type(src, types, params[ps + p].ty, mut buf, mut len)
-        p += 1
-    }
-    let _ = buf_push(mut buf, mut len, b')')
-    keccak256_selector(buf, len)
 }
 
 /// Computes the 32-byte Ethereum event topic0 hash for a parsed Solidity event.
@@ -234,24 +267,8 @@ pub const fn compute_event_topic0<const N: usize, const TCAP: usize, const PCAP:
     _ params: [KParam; PCAP],
     _ ev: KEvent,
 ) -> [u8; 32] {
-    var buf: [u8; 512] = [0; 512]
-    var len: usize = 0
-    var i: usize = 0
-    while i < ev.name.len {
-        let _ = buf_push(mut buf, mut len, src[ev.name.start + i])
-        i += 1
+    match canonical_signature(src, types, params, ev.name, ev.param_start, ev.param_count) {
+        Option::Some(signature) => keccak256_bytes(signature.bytes, signature.len),
+        Option::None => core::panic_with_value((ev.name.start, ev.name.len)),
     }
-    let _ = buf_push(mut buf, mut len, b'(')
-    var p: usize = 0
-    let pc = ev.param_count as usize
-    let ps = ev.param_start as usize
-    while p < pc {
-        if p > 0 {
-            let _ = buf_push(mut buf, mut len, b',')
-        }
-        let _ = write_canonical_type(src, types, params[ps + p].ty, mut buf, mut len)
-        p += 1
-    }
-    let _ = buf_push(mut buf, mut len, b')')
-    keccak256_bytes(buf, len)
 }

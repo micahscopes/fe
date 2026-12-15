@@ -1,4 +1,4 @@
-use classic_sol_dsl::{keccak256_selector, parse_solidity_full, parse_solidity_unit, span_eq_bytes}
+use classic_sol_dsl::{Span, keccak256_selector, parse_solidity_full, parse_solidity_unit, span_eq_bytes}
 use core::meta::{Code, Generate, Item, append}
 use ingot::entries::{EntryError, EntryErrorKind, describe_entries}
 use ingot::quote_types::QuoteTypeErrorKind
@@ -50,6 +50,11 @@ const fn counter_entries() -> Code<Item> {
     let label = param.label
     let param_ty = param.ty
     let reply = entry.reply
+    let signature = entry.signature
+    if !span_eq_bytes(signature.bytes, Span::new(0, signature.len), b"inc(uint256)")
+        || keccak256_selector(signature.bytes, signature.len) != entry.selector {
+        core::panic_with_value(7 as u8)
+    }
     let selector = entry.selector
 
     quote {

@@ -1,11 +1,14 @@
 //! Build the checked names and types shared by a message variant and its receiver.
 
-use classic_sol_dsl::{ParsedUnit, KParam, Span, build_selector_table, buf_push_u64, spans_eq}
+use classic_sol_dsl::{
+    CanonicalSignature, KParam, ParsedUnit, Span, build_selector_table, buf_push_u64, canonical_signature, spans_eq,
+}
 use core::meta::{Code, Ident, Ty, TyList, append, empty, ident}
 use ingot::quote_types::{QuoteTypeErrorKind, quote_type}
 
 pub enum EntryErrorKind {
     SelectorCollision(u32),
+    InvalidCanonicalSignature,
     DuplicateVariant,
     DuplicateParameter,
     Type(QuoteTypeErrorKind),
@@ -29,6 +32,7 @@ impl Copy for EntryParameter {}
 pub struct Entry {
     pub variant: Ident,
     pub selector: u32,
+    pub signature: CanonicalSignature,
     /// Index into the parsed contract's function table, also used to find the body.
     pub function_index: u16,
     pub source_name: Span,
@@ -127,9 +131,18 @@ pub const fn describe_entries<
             Result::Ok(ty) => ty,
             Result::Err(error) => return Result::Err(error),
         }
+        let signature = match canonical_signature(src, unit.types, unit.params, function.name, function.param_start, function.param_count) {
+            Option::Some(signature) => signature,
+            Option::None => return Result::Err(EntryError {
+                kind: EntryErrorKind::InvalidCanonicalSignature,
+                span: function.name,
+                related: Option::None,
+            }),
+        }
         entries[index] = Option::Some(Entry {
             variant,
             selector: selected.selector,
+            signature,
             function_index: selected.fn_index,
             source_name: function.name,
             param_start,
