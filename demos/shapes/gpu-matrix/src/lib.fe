@@ -1,3 +1,5 @@
+use structure::pow_size
+use parallel_plan::fusion_depth
 use structure::{BabyBear31, Bush, Container, F17U32, Fft, Field, Index, LimbMul32, LPow}
 use structure::{MulWide32, NttField, Pair, RPow, from_array, inverse, to_array}
 use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
@@ -158,4 +160,68 @@ fn sequential_matrix() uses (arithmetic: RootArithmetic) {
     check_shape<LPow<Pair, 4>, _, 16>(arithmetic)
     check_shape<RPow<Pair, 4>, _, 16>(arithmetic)
     check_shape<Bush<2>, _, 16>(arithmetic)
+}
+
+// A pass is a local transform on a power of Pair. A width h means that
+// log2(h) stages have already been performed. Each invocation owns one
+// digit of the interleaving and all R values of its next local transform.
+#[cfg(target = "gpu")]
+fn planned_pass<S: * -> * + Container + Fft, const R: usize>() uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
+) {
+    let lane = at.global_x() as usize
+    let stride = 16 / R
+    if lane >= stride { return }
+    let h = params.load(0) as usize
+    assert(h > 0 && h <= stride && stride % h == 0)
+    let j = lane % h
+    let w = F17U32::primitive_root(16)
+    let step = pow_size(w, j * (stride / h))
+    var factor = F17U32::one()
+    var row: [F17U32; R] = [F17U32::zero(); R]
+    for t in 0..R {
+        row[t] = F17U32::from_rep(src.load(lane + stride * t)) * factor
+        factor = factor * step
+    }
+    let y = S::fft<F17U32>(from_array<S, F17U32, R>(row), F17U32::primitive_root(R))
+    for t in 0..R {
+        let value: F17U32 = S::Out::at(y, t)
+        dst.store((lane / h) * (R * h) + j + t * h, value.to_rep())
+    }
+    if lane == 0 {
+        let radix: u32 = factor_width<R>()
+        dst.store(16, params.load(0) * radix)
+        dst.store(17, radix)
+    }
+}
+
+const fn factor_width<const N: usize>() -> u32 {
+    var width: u32 = 1
+    while (width as usize) < N { width = width * 2 }
+    width
+}
+
+const SMALL: usize = fusion_depth(4, 2)
+const MEDIUM: usize = fusion_depth(4, 4)
+const LARGE: usize = fusion_depth(4, 16)
+
+#[cfg(target = "gpu")]
+pub fn plan_small() uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
+) {
+    planned_pass<RPow<Pair, SMALL>, {1 << SMALL}>()
+}
+
+#[cfg(target = "gpu")]
+pub fn plan_medium() uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
+) {
+    planned_pass<RPow<Pair, MEDIUM>, {1 << MEDIUM}>()
+}
+
+#[cfg(target = "gpu")]
+pub fn plan_large() uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
+) {
+    planned_pass<RPow<Pair, LARGE>, {1 << LARGE}>()
 }

@@ -203,3 +203,58 @@ fn run(
     );
     (state, dispatch, gpu)
 }
+
+#[test]
+fn planned_ntt() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demos/shapes/gpu-matrix");
+    let url = Url::from_directory_path(dir.canonicalize().unwrap()).unwrap();
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Gpu);
+    assert!(!init_ingot(&mut db, &url));
+    let ingot = db.workspace().containing_ingot(&db, url).unwrap();
+    let diags = db.run_on_ingot(ingot);
+    assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
+    for (name, expected_passes) in [("plan_small", 4), ("plan_medium", 2), ("plan_large", 1)] {
+        let entry = find_func(&db, ingot.root_mod(&db), name).unwrap();
+        let stage = lower_function(&db, entry).unwrap();
+        let (wgsl, _) = wgsl_roundtrip(&stage.module);
+        if let Some(dir) = common::out_dir() {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.wgsl")), &wgsl).unwrap();
+        }
+        for x in inputs() {
+            let mut values = x.to_vec();
+            let mut width = 1;
+            for _ in 0..expected_passes {
+                let buffers =
+                    BTreeMap::from([(0, values), (1, vec![POISON; 19]), (2, vec![width])]);
+                let mut interp = StageState {
+                    buffers: buffers.clone(),
+                    global_x: 0,
+                };
+                assert_eq!(
+                    run_dispatch(&stage.module, stage.root, &mut interp, 64).unwrap(),
+                    Dispatch::Completed
+                );
+                let v = &interp.buffers[&1];
+                assert_eq!(v[18], POISON);
+                assert!(v[16] > width && v[16] <= 16);
+                assert_eq!(v[17], v[16] / width);
+                width = v[16];
+
+                let gpu = device::run_stage(&wgsl, &buffers, 1, 1, true);
+                assert_eq!(gpu.status, Some(0));
+                assert_eq!(gpu.output, *v);
+                values = v[..16].to_vec();
+            }
+            assert_eq!(width, 16);
+            assert_eq!(values, direct_sum(&x, 17, 3));
+        }
+        println!(
+            "{name} passes={expected_passes} shader_bytes={}",
+            wgsl.len()
+        );
+    }
+}

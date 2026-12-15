@@ -1,0 +1,149 @@
+//! Static layout and cuts of a rectangular array of ordered computations.
+//! A row is indivisible. Clients supply a bound on legally composable work.
+//! Byte offsets are zero based in little-endian words and 64-bit lanes.
+
+use core::num::IntDowncast
+
+pub const fn bit_in_word(_ byte: u32) -> u32 {
+    (byte % 4) * 8
+}
+
+pub const fn lane_at(_ byte: u32) -> usize {
+    (byte / 8) as usize
+}
+
+pub const fn preceding_mask(_ byte: u32) -> u32 {
+    (1 << bit_in_word(byte)) - 1
+}
+
+/// Number of successive steps allowed by a uniform work budget.
+pub const fn fuse(_ steps: u32, _ lanes: u32, _ work: u32) -> u32 {
+    if lanes == 0 { return 0 }
+    let capacity = work / lanes
+    if steps < capacity { steps } else { capacity }
+}
+
+/// For power-of-two rows enumerate aligned subtree cuts. Minimize total
+/// dispatches, then intermediate writes. Return zero if no cut is feasible.
+/// Products in the objective are widened before multiplication.
+pub const fn plan_rows(
+    _ rows: u32, _ columns: u32, _ steps: u32, _ header: u32,
+    _ stride: u32, _ bytes: u32, _ work: u32,
+) -> u32 {
+    if rows == 0 || columns == 0 || steps == 0 || stride == 0 || header > bytes {
+        return 0
+    }
+    if (rows & (rows - 1)) != 0 { return 0 }
+    let max_rows = (bytes - header) / stride / columns
+    var width = rows
+    var best: u32 = 0
+    var cost: u64 = 0
+    var passes: u32 = 0
+    while width > 0 {
+        if width <= max_rows {
+            let group = fuse(steps, width * columns, work)
+            if group > 0 {
+                let rounds = 1 + (steps - 1) / group
+                let dispatches = ((rows / width) as u64) * (rounds as u64)
+                if best == 0 || dispatches < cost || (dispatches == cost && rounds < passes) {
+                    best = width
+                    cost = dispatches
+                    passes = rounds
+                }
+            }
+        }
+        width = width / 2
+    }
+    best
+}
+
+#[test]
+fn layout_boundaries() {
+    for byte in 0..136 {
+        let b: u32 = byte.downcast_truncate()
+        assert(lane_at(b) == byte / 8)
+        assert(bit_in_word(b) == 8 * (b % 4))
+        assert(preceding_mask(b) + 1 == 1 << bit_in_word(b))
+    }
+}
+
+#[test]
+fn invalid_and_large_plans() {
+    assert(plan_rows(3, 1, 1, 0, 1, 4, 4) == 0)
+    assert(plan_rows(4, 0, 1, 0, 1, 4, 4) == 0)
+    assert(plan_rows(4, 1, 1, 5, 1, 4, 4) == 0)
+    assert(plan_rows(4, 1, 1, 0, 0, 4, 4) == 0)
+    assert(plan_rows(0x80000000, 1, 0xffffffff, 0, 1, 1, 1) == 1)
+    assert(fuse(4, 0, 1) == 0)
+}
+
+/// A local binary transform of depth d needs 2^d elements. Among
+/// uniform cuts of a complete tree, minimize the number of passes.
+/// Zero means that no nonempty group fits. No shift by the word size.
+pub const fn fusion_depth(_ layers: usize, _ capacity: usize) -> usize {
+    var best: usize = 0
+    var d: usize = 1
+    var available = capacity
+    while d <= layers && available >= 2 {
+        available = available / 2
+        if layers % d == 0 { best = d }
+        d += 1
+    }
+    best
+}
+
+#[test]
+fn uniform_cuts() {
+    assert(fusion_depth(4, 1) == 0)
+    assert(fusion_depth(4, 2) == 1)
+    assert(fusion_depth(4, 4) == 2)
+    assert(fusion_depth(4, 8) == 2)
+    assert(fusion_depth(4, 16) == 4)
+    assert(fusion_depth(6, 8) == 3)
+    assert(fusion_depth(8, 16) == 4)
+    assert(fusion_depth(0, 8) == 0)
+}
+
+/// A device profile records the measured total device time of each full
+/// candidate, indexed by fusion depth minus one. Zero means unmeasured.
+/// Add one host cost per dispatch. Iteration order breaks ties toward
+/// smaller kernels. The result is zero if no candidate is admissible.
+pub const fn profiled_depth<const N: usize>(
+    _ capacity: usize, _ device_ns: [u32; N], _ host_ns: u32,
+) -> usize {
+    var best: usize = 0
+    var best_ns: u64 = 0
+    if N > 0xffffffff { return 0 }
+    var available = capacity
+    var depth: usize = 1
+    while depth <= N && available >= 2 {
+        available = available / 2
+        let ns = device_ns[depth - 1]
+        if N % depth == 0 && ns != 0 {
+            let passes: u32 = (N / depth).downcast_truncate()
+            let total = (ns as u64) + (passes as u64) * (host_ns as u64)
+            if best == 0 || total < best_ns {
+                best_ns = total
+                best = depth
+            }
+        }
+        depth += 1
+    }
+    best
+}
+
+// Measured sums of compute pass timestamps for a 16-point F17 transform
+// on Slab RDNA 3. This is a test fixture, never a default profile.
+const SAMPLE_NS: [u32; 4] = [63439, 48130, 0, 82875]
+const DEVICE_ONLY: usize = profiled_depth<4>(16, SAMPLE_NS, 0)
+const READBACK: usize = profiled_depth<4>(16, SAMPLE_NS, 3000000)
+
+#[test]
+fn device_profile() {
+    assert(DEVICE_ONLY == 2)
+    assert(READBACK == 4)
+    assert(profiled_depth<4>(16, SAMPLE_NS, 34745) == 2)
+    assert(profiled_depth<4>(16, SAMPLE_NS, 34746) == 4)
+    assert(profiled_depth<4>(4, SAMPLE_NS, 3000000) == 2)
+    assert(profiled_depth<4>(16, [0, 0, 1, 0], 1) == 0)
+}

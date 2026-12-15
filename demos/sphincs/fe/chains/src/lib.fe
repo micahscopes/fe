@@ -1,5 +1,6 @@
 //! Labelled WOTS+C chain steps and binary Merkle nodes for leanSPHINCS.
 
+use parallel_plan::{bit_in_word, lane_at, preceding_mask, plan_rows, fuse}
 use core::marker::Copy
 use core::num::IntDowncast
 use permutation::{Lane, State, permute}
@@ -152,18 +153,6 @@ const CHAIN_AT: u32 = KEYPAIR_AT + 4
 const STEP_AT: u32 = CHAIN_AT + 4
 const DIGEST_AT: u32 = STEP_AT + 4
 const SUFFIX_AT: u32 = DIGEST_AT + DIGEST_BYTES
-
-const fn bit_in_word(_ byte: u32) -> u32 {
-    (byte % 4) * 8
-}
-
-const fn lane_at(_ byte: u32) -> usize {
-    (byte / 8) as usize
-}
-
-const fn preceding_mask(_ byte: u32) -> u32 {
-    (1 << bit_in_word(byte)) - 1
-}
 
 const LAYER_SHIFT: u32 = bit_in_word(LAYER_AT)
 const TREE_LEFT: u32 = bit_in_word(TREE_LOW_AT)
@@ -407,44 +396,9 @@ fn map_chain(_ index: u32, _ label: ref ChainLabel, _ group: u32, _ extra: usize
     dst.store(base + 4, state[2].lo & TAIL_MASK)
 }
 
-/// A map of ordered steps has no cross-lane dependencies. Compose adjacent
-/// steps until the work budget is exhausted. Choose complete binary subtrees
-/// so every cut is also a cut of the Merkle shape.
-const fn subtree(_ leaves: u32, _ columns: u32, _ bytes: u32) -> u32 {
-    var width: u32 = 1
-    while width < leaves && 32 + 2 * width * columns * 20 <= bytes {
-        width = width * 2
-    }
-    width
-}
-
-const fn fuse(_ steps: u32, _ lanes: u32, _ work: u32) -> u32 {
-    let capacity = work / lanes
-    if steps < capacity { steps } else { capacity }
-}
-
-/// Minimize round trips over the complete subtree cuts. Break ties by
-/// moving fewer intermediate digests (larger groups). A zero width denotes
-/// no feasible GPU plan and is rejected by the exporter.
-const fn choose_tile(_ leaves: u32, _ columns: u32, _ steps: u32, _ bytes: u32, _ work: u32) -> u32 {
-    var width = subtree(leaves, columns, bytes)
-    var best: u32 = 0
-    var cost: u32 = 0
-    var passes: u32 = 0
-    while width > 0 {
-        let group = fuse(steps, width * columns, work)
-        if group > 0 && 32 + width * columns * 20 <= bytes {
-            let rounds = 1 + (steps - 1) / group
-            let dispatches = (leaves / width) * rounds
-            if best == 0 || dispatches < cost || (dispatches == cost && rounds < passes) {
-                best = width
-                cost = dispatches
-                passes = rounds
-            }
-        }
-        width = width / 2
-    }
-    best
+// Frame header and per-chain stride are transport policy, not math.
+const fn choose_tile(_ rows: u32, _ columns: u32, _ steps: u32, _ bytes: u32, _ work: u32) -> u32 {
+    plan_rows(rows, columns, steps, 32, 20, bytes, work)
 }
 
 const LEAVES: u32 = 1 << 10
@@ -457,7 +411,7 @@ const GROUP: u32 = fuse(STEPS, TILE * COLUMNS, PERMUTATIONS)
 
 const LOWER_WIDTH: u32 = 1 << 5
 const SIGN_ROWS: u32 = 2 * LOWER_WIDTH
-const SIGN_TILE: u32 = choose_tile(SIGN_ROWS, COLUMNS, STEPS, FRAME_BYTES - 4, PERMUTATIONS)
+const SIGN_TILE: u32 = plan_rows(SIGN_ROWS, COLUMNS, STEPS, 36, 20, FRAME_BYTES, PERMUTATIONS)
 const SIGN_GROUP: u32 = fuse(STEPS, SIGN_TILE * COLUMNS, PERMUTATIONS)
 
 #[cfg(target = "gpu")]
@@ -489,6 +443,6 @@ fn schedule_laws() {
     assert(choose_tile(1024, 36, 15, 98304, 35) == 0)
     assert(TILE * COLUMNS * GROUP <= PERMUTATIONS)
     assert(32 + TILE * COLUMNS * 20 <= FRAME_BYTES)
-    assert(subtree(LEAVES, COLUMNS, 49152) == 64)
+    assert(choose_tile(LEAVES, COLUMNS, STEPS, 49152, PERMUTATIONS) == 64)
     assert(fuse(STEPS, TILE * COLUMNS, 32768) == 7)
 }
