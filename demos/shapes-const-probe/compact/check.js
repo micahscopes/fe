@@ -128,7 +128,7 @@ async function check(shaders, n, repeats, scaling=false, resident=false) {
                 let root=1n
                 for(let a=31n,k=(p-1n)/BigInt(n);k;k>>=1n,a=a*a%p) if(k&1n) root=root*a%p
                 for(let i=0,w=1n;i<n;i++,w=w*root%p)
-                    if(got[i]!==Number(w)) throw Error(name+' table entry '+i)
+                    if(got[i]!==Number((w<<32n)%p)) throw Error(name+' table entry '+i)
                 read.unmap()
                 if(!auto&&cut>1) device.queue.writeBuffer(layer,bytes,new Uint32Array([1<<cut]))
             }

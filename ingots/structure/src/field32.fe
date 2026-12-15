@@ -151,6 +151,10 @@ static_assert(pow2_mod(64, 2013265921) == 1172168163)
 pub struct Mont31<const P: u32, const G: u32, M: MulWide32> where P >= 3, P < 2147483648, P % 2 == 1 { m: u32 }
 
 impl<const P: u32, const G: u32, M: MulWide32> Mont31<P, G, M> {
+    /// Reduced residue for transport between operations in a fixed scale.
+    pub fn residue(self) -> u32 { self.m }
+    pub fn from_residue(_ word: u32) -> Self { Mont31 { m: word % P } }
+
     /// `-P^(-1) mod 2^32`.
     const NEG_PINV: u32 = neg_inv_u32(P)
     /// `2^32 mod P`, the stored form of one.
