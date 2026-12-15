@@ -88,7 +88,7 @@ const fn quote_type_at<const CAP: usize>(
 
 /// The current parser omits spans on array nodes. Use the element type's span
 /// for a fault on that array when it is available.
-const fn type_span<const CAP: usize>(_ arena: TypeArena<CAP>, _ index: usize, _ enclosing: Span) -> Span {
+pub const fn type_span<const CAP: usize>(_ arena: TypeArena<CAP>, _ index: usize, _ enclosing: Span) -> Span {
     var current = index
     loop {
         let node = arena.nodes[current]

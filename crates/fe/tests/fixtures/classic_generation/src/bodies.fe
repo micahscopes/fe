@@ -159,7 +159,8 @@ pub const fn translate_arms<
             let node = full.unit.types.nodes[ret.ty as usize]
             reply = word_type(node, entry.reply)
             if function.ret_count != 1 || match reply { Option::None => true, Option::Some(_) => false } {
-                return failure(BodyErrorKind::UnsupportedType, node.span)
+                let span = ingot::quote_types::type_span(full.unit.types, ret.ty as usize, function.name)
+                return failure(BodyErrorKind::UnsupportedType, span)
             }
         }
 

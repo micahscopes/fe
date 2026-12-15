@@ -359,3 +359,28 @@ fn classic_bodies_keep_runtime_integer_division() uses (evm: mut Evm) {
     let quotient: u8 = evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: math::MathMsg::Divide { x: 7, y: 2 })
     assert(quotient == 3)
 }
+
+const fn array_result_error_is_located<const N: usize>(_ src: [u8; N]) -> bool {
+    let full = match parse_solidity_full<N, 64, 16, 8, 4, 4, 2, 2, 24, 16>(src) {
+        Result::Ok(full) => full,
+        Result::Err(_) => return false,
+    }
+    match arms(src, full) {
+        Result::Err(error) => match error.kind {
+            BodyErrorKind::UnsupportedType => {
+                error.span.start == 63 && span_eq_bytes(src, error.span, b"uint256")
+            }
+            _ => false,
+        },
+        Result::Ok(_) => false,
+    }
+}
+
+const ARRAY_RESULT_LOCATED: bool = array_result_error_is_located(
+    b"contract C { function f(uint256[2] memory x) external returns (uint256[2] memory) { return x; } }",
+)
+
+#[test]
+fn classic_bodies_locate_unsupported_array_result() {
+    assert(ARRAY_RESULT_LOCATED)
+}
