@@ -201,7 +201,7 @@ const fn parameter_label<const N: usize, const PCAP: usize>(
     var bytes: [u8; 6] = [0; 6]
     bytes[0] = b'p'
     var length: usize = 1
-    let _ = buf_push_u64(mut bytes, mut length, ordinal as u64)
+    let _ = buf_push_u64(mut bytes, mut length, ordinal.downcast_truncate())
     var other: usize = 0
     while other < count {
         let named = params[start + other].name

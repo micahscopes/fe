@@ -17,7 +17,7 @@ impl Generate for ParsedEntries {
 const fn require_some<T>(_ value: own Option<T>) -> T {
     match value {
         Option::Some(value) => value,
-        Option::None => core::panic_with_value(1u8),
+        Option::None => core::panic_with_value(1 as u8),
     }
 }
 
@@ -38,11 +38,11 @@ const fn counter_entries() -> Code<Item> {
     if result.count != 1 || entry.function_index != 0 || entry.param_count != 1
         || !span_eq_bytes(COUNTER, entry.source_name, b"inc")
         || !full.unit.target.functions[entry.function_index as usize].has_body {
-        core::panic_with_value(2u8)
+        core::panic_with_value(2 as u8)
     }
     let param = require_some(result.params[entry.param_start])
     if !span_eq_bytes(COUNTER, param.source_name, b"x") {
-        core::panic_with_value(3u8)
+        core::panic_with_value(3 as u8)
     }
     let contract_name = result.contract_name
     let message_name = result.message_name
@@ -71,12 +71,12 @@ const fn probe_entries() -> Code<Item> {
     let reset = require_some(result.entries[1])
     if result.count != 2 || entry.function_index != 0 || entry.param_count != 2
         || reset.function_index != 2 || reset.param_count != 0 {
-        core::panic_with_value(4u8)
+        core::panic_with_value(4 as u8)
     }
     let first = require_some(result.params[entry.param_start])
     let second = require_some(result.params[entry.param_start + 1])
     if first.source_name.len != 0 || !span_eq_bytes(PROBE, second.source_name, b"flag") {
-        core::panic_with_value(5u8)
+        core::panic_with_value(5 as u8)
     }
     let contract_name = result.contract_name
     let message_name = result.message_name
@@ -136,7 +136,7 @@ const fn entry_error<const N: usize>(_ src: [u8; N]) -> EntryError {
         Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
     }
     match describe_entries(src, unit) {
-        Result::Ok(_) => core::panic_with_value(6u8),
+        Result::Ok(_) => core::panic_with_value(6 as u8),
         Result::Err(error) => error,
     }
 }
