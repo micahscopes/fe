@@ -9,6 +9,8 @@ use ingot::quote_types::{QuoteTypeErrorKind, quote_type}
 pub enum EntryErrorKind {
     SelectorCollision(u32),
     InvalidCanonicalSignature,
+    UnsupportedSpecialEntry,
+    UnsupportedAppliedModifier,
     DuplicateVariant,
     DuplicateParameter,
     Type(QuoteTypeErrorKind),
@@ -68,6 +70,26 @@ pub const fn describe_entries<
     _ src: [u8; N],
     _ unit: ParsedUnit<TCAP, PCAP, MAX_VARS, MAX_FNS, MAX_EVS, MAX_ERRS>,
 ) -> Result<EntryError, EntryDescriptors<MAX_FNS, PCAP>> {
+    var function_index: usize = 0
+    while function_index < unit.target.function_count {
+        let function = unit.target.functions[function_index]
+        if function.is_constructor || function.is_fallback || function.is_receive {
+            return Result::Err(EntryError {
+                kind: EntryErrorKind::UnsupportedSpecialEntry,
+                span: function.name,
+                related: Option::None,
+            })
+        }
+        if let Option::Some(span) = function.modifier_span {
+            return Result::Err(EntryError {
+                kind: EntryErrorKind::UnsupportedAppliedModifier,
+                span,
+                related: Option::None,
+            })
+        }
+        function_index += 1
+    }
+
     let selectors = match build_selector_table(src, unit.types, unit.params, unit.target) {
         Result::Ok(selectors) => selectors,
         Result::Err(collision) => {

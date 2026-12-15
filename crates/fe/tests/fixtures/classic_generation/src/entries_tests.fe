@@ -214,3 +214,46 @@ fn classic_entry_descriptors_reject_duplicates_and_keep_solidity_spans() {
     assert(P1_COLLISION)
     assert(UNSUPPORTED_TYPE)
 }
+
+// Parsing these headers remains legal. Generation must inspect their provenance
+// before selecting the public entries.
+const fn unsupported_entry_is_located<const N: usize, const M: usize>(
+    _ source: [u8; N], _ expected: [u8; M], _ special: bool,
+) -> bool {
+    let parsed = match parse_solidity_unit<N, 64, 8, 8, 4, 4, 4, 4>(source) {
+        Result::Ok(parsed) => parsed,
+        Result::Err(_) => return false,
+    }
+    match describe_entries(source, parsed) {
+        Result::Err(error) => {
+            let expected_kind = match error.kind {
+                EntryErrorKind::UnsupportedSpecialEntry => special,
+                EntryErrorKind::UnsupportedAppliedModifier => !special,
+                _ => false,
+            }
+            expected_kind && span_eq_bytes(source, error.span, expected)
+        }
+        Result::Ok(_) => false,
+    }
+}
+
+const UNSUPPORTED_ENTRIES_ARE_LOCATED: bool =
+    unsupported_entry_is_located(
+        b"contract C { uint256 x; constructor() { x = 7; } function f() external {} }",
+        b"constructor", true,
+    ) &&
+    unsupported_entry_is_located(b"contract C { fallback() external {} }", b"fallback", true) &&
+    unsupported_entry_is_located(b"contract C { receive() external payable {} }", b"receive", true) &&
+    unsupported_entry_is_located(
+        b"contract C { modifier twice() { _; _; } function f() external twice() {} }",
+        b"twice", false,
+    ) &&
+    unsupported_entry_is_located(
+        b"contract C { modifier twice() { _; _; } function f() external twice {} }",
+        b"twice", false,
+    )
+
+#[test]
+fn classic_generation_refuses_unsupported_entry_execution() {
+    assert(UNSUPPORTED_ENTRIES_ARE_LOCATED)
+}

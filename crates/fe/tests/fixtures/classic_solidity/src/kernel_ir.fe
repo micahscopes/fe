@@ -96,6 +96,8 @@ pub struct KFnEntry {
     pub is_constructor: bool,
     pub is_fallback: bool,
     pub is_receive: bool,
+    /// First applied modifier or base-constructor invocation in the header.
+    pub modifier_span: Option<Span>,
     pub has_body: bool,
     pub body_stmt: u16,
 }
@@ -115,6 +117,7 @@ impl KFnEntry {
             is_constructor: false,
             is_fallback: false,
             is_receive: false,
+            modifier_span: Option::None,
             has_body: false,
             body_stmt: 0,
         }

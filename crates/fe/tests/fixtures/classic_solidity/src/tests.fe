@@ -21,7 +21,7 @@ use ingot::kernel_ir::{
     compute_selector,
 }
 use ingot::lexer::{LexErrorKind, TokKind, lex_solidity}
-use ingot::parser::{ParseErrorKind, parse_solidity_full, parse_solidity_unit}
+use ingot::parser::{ParseError, ParseErrorKind, parse_solidity_full, parse_solidity_unit}
 use ingot::span::{Span, span_eq_bytes}
 use ingot::types::{TypeArena, TypeTag, parse_scalar_type, write_canonical_type}
 
@@ -620,4 +620,64 @@ fn classic_local_declarations_preserve_types_and_unsupported_spans() {
         Option::None => assert(false),
     }
     assert(arena.stmts[address.next as usize].kind == StmtKind::While)
+}
+
+
+const fn capacity_error_at<T, const N: usize, const M: usize>(
+    _ result: own Result<ParseError, T>, _ source: [u8; N], _ token: [u8; M],
+) -> bool {
+    match result {
+        Result::Err(error) => match error.kind {
+            ParseErrorKind::CapacityExceeded => span_eq_bytes(source, error.span, token),
+            _ => false,
+        },
+        Result::Ok(_) => false,
+    }
+}
+
+const fn capacity_limits_are_located() -> bool {
+    let functions_source = b"contract C { function a() external {} function b() external {} }"
+    if !capacity_error_at(parse_solidity_unit<64, 32, 2, 2, 2, 1, 2, 2>(functions_source), functions_source, b"b") {
+        return false
+    }
+    let fields_source = b"contract C { uint256 a; uint256 b; }"
+    if !capacity_error_at(parse_solidity_unit<36, 24, 2, 2, 1, 2, 2, 2>(fields_source), fields_source, b"b") {
+        return false
+    }
+    let events_source = b"contract C { event A(); event B(); }"
+    if !capacity_error_at(parse_solidity_unit<36, 24, 2, 2, 2, 2, 1, 2>(events_source), events_source, b"B") {
+        return false
+    }
+    let errors_source = b"contract C { error A(); error B(); }"
+    if !capacity_error_at(parse_solidity_unit<36, 24, 2, 2, 2, 2, 2, 1>(errors_source), errors_source, b"B") {
+        return false
+    }
+    let types_source = b"contract C { uint256[] values; }"
+    if !capacity_error_at(parse_solidity_unit<32, 24, 1, 2, 2, 2, 2, 2>(types_source), types_source, b"[") {
+        return false
+    }
+    let parameters_source = b"contract C { function a(uint256) external {} }"
+    if !capacity_error_at(parse_solidity_unit<46, 24, 2, 0, 2, 2, 2, 2>(parameters_source), parameters_source, b"uint256") {
+        return false
+    }
+    let tokens_source = b"contract C {}"
+    if !capacity_error_at(parse_solidity_unit<13, 1, 2, 2, 2, 2, 2, 2>(tokens_source), tokens_source, b"c") {
+        return false
+    }
+    let expressions_source = b"contract C { function a() external returns (uint256) { return 7; } }"
+    if !capacity_error_at(parse_solidity_full<68, 32, 2, 2, 2, 2, 2, 2, 1, 8>(expressions_source), expressions_source, b"7") {
+        return false
+    }
+    let statements_source = b"contract C { function a() external { return; } }"
+    if !capacity_error_at(parse_solidity_full<48, 32, 2, 2, 2, 2, 2, 2, 8, 1>(statements_source), statements_source, b"return") {
+        return false
+    }
+    true
+}
+
+const CAPACITY_LIMITS_ARE_LOCATED: bool = capacity_limits_are_located()
+
+#[test]
+fn classic_parser_refuses_capacity_loss() {
+    assert(CAPACITY_LIMITS_ARE_LOCATED)
 }

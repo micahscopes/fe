@@ -445,6 +445,9 @@ pub const fn lex_solidity<const N: usize, const TOK_CAP: usize>(
         out.count += 1
     }
 
+    if out.count >= TOK_CAP {
+        return Result::Err(LexError { kind: LexErrorKind::TokenOverflow, span: Span::new(N, 0) })
+    }
     out.tokens[out.count] = Token::eof(N)
     out.count += 1
     Result::Ok(out)

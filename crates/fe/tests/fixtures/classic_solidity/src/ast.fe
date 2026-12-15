@@ -119,6 +119,7 @@ pub struct AstArena<const ECAP: usize, const SCAP: usize> {
     pub expr_count: usize,
     pub stmts: [StmtNode; SCAP],
     pub stmt_count: usize,
+    pub capacity_error: Option<Span>,
 }
 
 impl<const ECAP: usize, const SCAP: usize> Copy for AstArena<ECAP, SCAP> {}
@@ -130,24 +131,33 @@ impl<const ECAP: usize, const SCAP: usize> AstArena<ECAP, SCAP> {
             expr_count: 1, // index 0 reserved for Empty/None
             stmts: [StmtNode::empty(); SCAP],
             stmt_count: 1, // index 0 reserved for Empty/None
+            capacity_error: Option::None,
         }
     }
 
     pub const fn push_expr(mut self, _ node: ExprNode) -> u16 {
         let idx = self.expr_count
-        if idx < ECAP {
-            self.exprs[idx] = node
-            self.expr_count += 1
+        if idx >= ECAP || idx > 65535 {
+            if let Option::None = self.capacity_error {
+                self.capacity_error = Option::Some(node.span)
+            }
+            return 0
         }
+        self.exprs[idx] = node
+        self.expr_count += 1
         idx.downcast_truncate()
     }
 
     pub const fn push_stmt(mut self, _ node: StmtNode) -> u16 {
         let idx = self.stmt_count
-        if idx < SCAP {
-            self.stmts[idx] = node
-            self.stmt_count += 1
+        if idx >= SCAP || idx > 65535 {
+            if let Option::None = self.capacity_error {
+                self.capacity_error = Option::Some(node.span)
+            }
+            return 0
         }
+        self.stmts[idx] = node
+        self.stmt_count += 1
         idx.downcast_truncate()
     }
 }

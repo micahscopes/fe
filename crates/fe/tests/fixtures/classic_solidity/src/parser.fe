@@ -17,7 +17,7 @@ use ingot::kernel_ir::{
     Mutability,
     Visibility,
 }
-use ingot::lexer::{LexOutput, TokKind, Token, lex_solidity}
+use ingot::lexer::{LexErrorKind, LexOutput, TokKind, Token, lex_solidity}
 use ingot::span::{Span, span_eq_bytes}
 use ingot::types::{DataLoc, TypeArena, TypeNode, TypeTag, parse_scalar_type}
 
@@ -146,6 +146,17 @@ const fn parse_u64_span<const N: usize>(_ src: [u8; N], _ sp: Span) -> u64 {
     acc
 }
 
+const fn push_type<const CAP: usize>(
+    _ types: mut TypeArena<CAP>,
+    _ node: TypeNode,
+    _ span: Span,
+) -> Result<ParseError, u16> {
+    if types.count >= CAP || types.count > 65535 {
+        return Result::Err(ParseError { kind: ParseErrorKind::CapacityExceeded, span })
+    }
+    Result::Ok(types.push(node))
+}
+
 const fn parse_type<const N: usize, const TOK_CAP: usize, const TCAP: usize>(
     _ src: [u8; N],
     _ lex: LexOutput<TOK_CAP>,
@@ -191,7 +202,10 @@ const fn parse_type<const N: usize, const TOK_CAP: usize, const TCAP: usize>(
         mnode.child0 = key_ty
         mnode.child1 = val_ty
         mnode.span = t.span
-        tid = types.push(mnode)
+        tid = match push_type(mut types, mnode, mnode.span) {
+            Result::Ok(id) => id,
+            Result::Err(error) => return Result::Err(error),
+        }
     } else if span_eq_bytes(src, t.span, b"function") {
         pos += 1
         let _ = skip_balanced(lex, mut pos, TokKind::LParen, TokKind::RParen)
@@ -217,7 +231,10 @@ const fn parse_type<const N: usize, const TOK_CAP: usize, const TCAP: usize>(
         fnode.tag = TypeTag::FnPtr
         fnode.width = if is_ext { 1 } else { 0 }
         fnode.span = t.span
-        tid = types.push(fnode)
+        tid = match push_type(mut types, fnode, fnode.span) {
+            Result::Ok(id) => id,
+            Result::Err(error) => return Result::Err(error),
+        }
     } else {
         var node = parse_scalar_type(src, t.span)
         pos += 1
@@ -232,18 +249,25 @@ const fn parse_type<const N: usize, const TOK_CAP: usize, const TCAP: usize>(
             node.tag = TypeTag::AddressPayable
             pos += 1
         }
-        tid = types.push(node)
+        tid = match push_type(mut types, node, node.span) {
+            Result::Ok(id) => id,
+            Result::Err(error) => return Result::Err(error),
+        }
     }
 
     // Postfix array brackets `[]` and `[N]`
     while tok_at(lex, pos).kind == TokKind::LBracket {
+        let bracket = tok_at(lex, pos)
         pos += 1
         if tok_at(lex, pos).kind == TokKind::RBracket {
             pos += 1
             var anode = TypeNode::empty()
             anode.tag = TypeTag::DynArray
             anode.child0 = tid
-            tid = types.push(anode)
+            tid = match push_type(mut types, anode, bracket.span) {
+                Result::Ok(id) => id,
+                Result::Err(error) => return Result::Err(error),
+            }
         } else {
             let len_tok = tok_at(lex, pos)
             let alen = parse_u64_span(src, len_tok.span)
@@ -258,7 +282,10 @@ const fn parse_type<const N: usize, const TOK_CAP: usize, const TCAP: usize>(
             anode.tag = TypeTag::FixedArray
             anode.child0 = tid
             anode.array_len = alen
-            tid = types.push(anode)
+            tid = match push_type(mut types, anode, bracket.span) {
+                Result::Ok(id) => id,
+                Result::Err(error) => return Result::Err(error),
+            }
         }
     }
 
@@ -280,6 +307,7 @@ const fn parse_param_list<const N: usize, const TOK_CAP: usize, const TCAP: usiz
     let start: u16 = param_count.downcast_truncate()
     var count: u16 = 0
     while tok_at(lex, pos).kind != TokKind::RParen && tok_at(lex, pos).kind != TokKind::Eof {
+        let type_span = tok_at(lex, pos).span
         let pty = match parse_type(src, lex, mut pos, mut types) {
             Result::Ok(t) => t,
             Result::Err(e) => return Result::Err(e),
@@ -311,8 +339,9 @@ const fn parse_param_list<const N: usize, const TOK_CAP: usize, const TCAP: usiz
             pname = tok_at(lex, pos).span
             pos += 1
         }
-        if param_count >= PCAP {
-            return Result::Err(ParseError { kind: ParseErrorKind::CapacityExceeded, span: pname })
+        if param_count >= PCAP || param_count >= 65535 {
+            let span = if pname.len == 0 { type_span } else { pname }
+            return Result::Err(ParseError { kind: ParseErrorKind::CapacityExceeded, span })
         }
         params[param_count] = KParam { name: pname, ty: pty, indexed }
         param_count += 1
@@ -398,7 +427,13 @@ const fn parse_solidity_core<
 ) -> Result<ParseError, ParsedUnit<TCAP, PCAP, MAX_VARS, MAX_FNS, MAX_EVS, MAX_ERRS>> {
     let lex = match lex_solidity<N, TOK_CAP>(src) {
         Result::Ok(l) => l,
-        Result::Err(e) => return Result::Err(ParseError { kind: ParseErrorKind::LexFailed, span: e.span }),
+        Result::Err(e) => {
+            let kind = match e.kind {
+                LexErrorKind::TokenOverflow => ParseErrorKind::CapacityExceeded,
+                _ => ParseErrorKind::LexFailed,
+            }
+            return Result::Err(ParseError { kind, span: e.span })
+        }
     }
     var types: TypeArena<TCAP> = TypeArena::empty()
     var params: [KParam; PCAP] = [KParam::empty(); PCAP]
@@ -498,15 +533,16 @@ const fn parse_solidity_core<
             if tok_at(lex, pos).kind == TokKind::Semi {
                 pos += 1
             }
-            if unit_contract.event_count < MAX_EVS {
-                unit_contract.events[unit_contract.event_count] = KEvent {
-                    name: ename,
-                    param_start: ps,
-                    param_count: pc,
-                    anonymous: anon,
-                }
-                unit_contract.event_count += 1
+            if unit_contract.event_count >= MAX_EVS {
+                return Result::Err(ParseError { kind: ParseErrorKind::CapacityExceeded, span: ename })
             }
+            unit_contract.events[unit_contract.event_count] = KEvent {
+                name: ename,
+                param_start: ps,
+                param_count: pc,
+                anonymous: anon,
+            }
+            unit_contract.event_count += 1
             continue
         }
 
@@ -524,14 +560,15 @@ const fn parse_solidity_core<
             if tok_at(lex, pos).kind == TokKind::Semi {
                 pos += 1
             }
-            if unit_contract.error_count < MAX_ERRS {
-                unit_contract.errors[unit_contract.error_count] = KError {
-                    name: ename,
-                    param_start: ps,
-                    param_count: pc,
-                }
-                unit_contract.error_count += 1
+            if unit_contract.error_count >= MAX_ERRS {
+                return Result::Err(ParseError { kind: ParseErrorKind::CapacityExceeded, span: ename })
             }
+            unit_contract.errors[unit_contract.error_count] = KError {
+                name: ename,
+                param_start: ps,
+                param_count: pc,
+            }
+            unit_contract.error_count += 1
             continue
         }
 
@@ -601,6 +638,7 @@ const fn parse_solidity_core<
             || is_kw(src, lex, pos, b"fallback")
             || is_kw(src, lex, pos, b"receive")
         {
+            let entry_span = tok_at(lex, pos).span
             var entry = KFnEntry::empty()
             if is_kw(src, lex, pos, b"constructor") {
                 entry.is_constructor = true
@@ -620,6 +658,10 @@ const fn parse_solidity_core<
                     entry.name = tok_at(lex, pos).span
                     pos += 1
                 }
+            }
+            if unit_contract.function_count >= MAX_FNS || unit_contract.function_count > 65535 {
+                let span = if entry.name.len == 0 { entry_span } else { entry.name }
+                return Result::Err(ParseError { kind: ParseErrorKind::CapacityExceeded, span })
             }
             let (ps, pc) = match parse_param_list(src, lex, mut pos, mut types, mut params, mut param_count) {
                 Result::Ok(p) => p,
@@ -661,6 +703,22 @@ const fn parse_solidity_core<
                     }
                     entry.ret_start = rs
                     entry.ret_count = rc
+                } else if is_kw(src, lex, pos, b"virtual") || is_kw(src, lex, pos, b"override") {
+                    pos += 1
+                    if tok_at(lex, pos).kind == TokKind::LParen {
+                        let _ = skip_balanced(lex, mut pos, TokKind::LParen, TokKind::RParen)
+                    }
+                } else if tok_at(lex, pos).kind == TokKind::Ident {
+                    if let Option::None = entry.modifier_span {
+                        entry.modifier_span = Option::Some(tok_at(lex, pos).span)
+                    }
+                    pos += 1
+                    while tok_at(lex, pos).kind == TokKind::Dot && tok_at(lex, pos + 1).kind == TokKind::Ident {
+                        pos += 2
+                    }
+                    if tok_at(lex, pos).kind == TokKind::LParen {
+                        let _ = skip_balanced(lex, mut pos, TokKind::LParen, TokKind::RParen)
+                    }
                 } else if tok_at(lex, pos).kind == TokKind::LParen {
                     let _ = skip_balanced(lex, mut pos, TokKind::LParen, TokKind::RParen)
                 } else {
@@ -672,20 +730,22 @@ const fn parse_solidity_core<
                 entry.has_body = true
                 if parse_bodies {
                     entry.body_stmt = parse_block(src, lex, mut pos, mut ast)
+                    if let Option::Some(span) = ast.capacity_error {
+                        return Result::Err(ParseError { kind: ParseErrorKind::CapacityExceeded, span })
+                    }
                 } else {
                     let _ = skip_balanced(lex, mut pos, TokKind::LBrace, TokKind::RBrace)
                 }
             } else if tok_at(lex, pos).kind == TokKind::Semi {
                 pos += 1
             }
-            if unit_contract.function_count < MAX_FNS {
-                unit_contract.functions[unit_contract.function_count] = entry
-                unit_contract.function_count += 1
-            }
+            unit_contract.functions[unit_contract.function_count] = entry
+            unit_contract.function_count += 1
             continue
         }
 
         // State variable declaration
+        let declaration_span = tok_at(lex, pos).span
         let sv_ty = match parse_type(src, lex, mut pos, mut types) {
             Result::Ok(t) => t,
             Result::Err(e) => return Result::Err(e),
@@ -724,6 +784,10 @@ const fn parse_solidity_core<
             sv.name = tok_at(lex, pos).span
             pos += 1
         }
+        if unit_contract.state_var_count >= MAX_VARS {
+            let span = if sv.name.len == 0 { declaration_span } else { sv.name }
+            return Result::Err(ParseError { kind: ParseErrorKind::CapacityExceeded, span })
+        }
         if tok_at(lex, pos).kind == TokKind::Eq {
             pos += 1
             let first = tok_at(lex, pos)
@@ -756,10 +820,13 @@ const fn parse_solidity_core<
                 let old_count = ast.expr_count
                 var expr_pos = start
                 let expr = parse_expr(src, lex, mut expr_pos, mut ast, 0)
+                if let Option::Some(span) = ast.capacity_error {
+                    return Result::Err(ParseError { kind: ParseErrorKind::CapacityExceeded, span })
+                }
                 if expr_pos == pos && expr != 0 && (expr as usize) < ast.expr_count {
                     sv.initializer_expr = Option::Some(expr)
                 } else {
-                    // A prefix or a full arena supplies no usable initializer.
+                    // A prefix supplies no usable initializer.
                     ast.expr_count = old_count
                 }
             }
@@ -771,10 +838,8 @@ const fn parse_solidity_core<
         if tok_at(lex, pos).kind == TokKind::Semi {
             pos += 1
         }
-        if unit_contract.state_var_count < MAX_VARS {
-            unit_contract.state_vars[unit_contract.state_var_count] = sv
-            unit_contract.state_var_count += 1
-        }
+        unit_contract.state_vars[unit_contract.state_var_count] = sv
+        unit_contract.state_var_count += 1
     }
 
     Result::Ok(ParsedUnit {
