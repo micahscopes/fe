@@ -163,6 +163,33 @@ pub fn stage_manifest<'db>(
     db: &'db dyn SpannedHirAnalysisDb,
     func: Func<'db>,
 ) -> Result<Option<Manifest>, LowerDiag> {
+    stage_access(db, func).map(|(manifest, _)| manifest)
+}
+
+// Wire access is deliberately coarser than source authority. A WGSL
+// read_write binding can represent a write-only Fe effect.
+#[derive(Default)]
+struct StageRights {
+    invocation: bool,
+    readable: HashSet<u32>,
+}
+
+impl StageRights {
+    fn invocation(&self) -> LResult<()> {
+        self.invocation.then_some(()).ok_or_else(|| "stage does not declare Invocation".into())
+    }
+
+    fn read(&self, slot: u32) -> LResult<()> {
+        self.readable.contains(&slot).then_some(())
+            .ok_or_else(|| format!("slot {slot} is not declared readable"))
+    }
+}
+
+fn stage_access<'db>(
+    db: &'db dyn SpannedHirAnalysisDb,
+    func: Func<'db>,
+) -> Result<(Option<Manifest>, StageRights), LowerDiag> {
+    let mut rights = StageRights::default();
     let fname = func_name(db, func);
     let scope = func.scope();
     let read = resolve_std_trait(db, scope, &["gpu", "ReadBuffer"]);
@@ -180,7 +207,8 @@ pub fn stage_manifest<'db>(
         } else if Some(def) == read {
             false
         } else {
-            is_stage |= Some(def) == invocation;
+            rights.invocation |= Some(def) == invocation;
+            is_stage |= rights.invocation;
             continue;
         };
         is_stage = true;
@@ -197,6 +225,9 @@ pub fn stage_manifest<'db>(
             .and_then(|s| u32::try_from(s).ok())
             .ok_or_else(|| fail("the buffer slot is not a constant that fits 32 bits".into()))?;
         let elem = buffer_elem_ty(db, *elem).map_err(&fail)?;
+        if !is_write {
+            rights.readable.insert(slot);
+        }
         match by_slot.get_mut(&slot) {
             None => {
                 by_slot.insert(
@@ -221,10 +252,11 @@ pub fn stage_manifest<'db>(
             }
         }
     }
-    Ok(is_stage.then(|| Manifest {
+    let manifest = is_stage.then(|| Manifest {
         buffers: by_slot.into_values().collect(),
         status: false,
-    }))
+    });
+    Ok((manifest, rights))
 }
 
 /// Lower an ordinary function or an effect-based compute stage.
@@ -234,7 +266,7 @@ pub fn lower_function_with<'db>(
     options: Options,
 ) -> Result<Lowered, LowerDiag> {
     let fname = func_name(db, func);
-    let manifest = stage_manifest(db, func)?;
+    let (manifest, rights) = stage_access(db, func)?;
     if manifest.is_some() && func.params(db).count() != 0 {
         return Err(LowerDiag {
             function: fname,
@@ -254,6 +286,7 @@ pub fn lower_function_with<'db>(
         });
     }
     let mut lw = Lowerer::new(db, options, manifest.clone());
+    lw.rights = rights;
     let root = lw.lower_instance(inst)?;
     // Whether a fault is reachable from the root decides whether the shader has a status binding.
     let mut manifest = manifest;
@@ -406,6 +439,7 @@ struct Lowerer<'db> {
     laying_out: HashSet<TyId<'db>>,
     funcs: HashMap<SemanticInstanceKey<'db>, (FuncId, bool)>,
     stats: LowerStats,
+    rights: StageRights,
     /// The buffers of the stage being lowered; none when the root is not a stage.
     manifest: Option<Manifest>,
     /// The functions that write a buffer, directly or through a callee.
@@ -538,6 +572,7 @@ impl<'db> Lowerer<'db> {
             funcs: HashMap::new(),
             stats: LowerStats::default(),
             manifest,
+            rights: StageRights::default(),
             buf_writers: HashSet::new(),
             looping: HashSet::new(),
         }
@@ -2634,13 +2669,17 @@ impl<'a, 'db> FnLower<'a, 'db> {
             RuntimeBuiltinFuncKind::GpuGlobalX => 0,
             RuntimeBuiltinFuncKind::GpuLen => 1,
             RuntimeBuiltinFuncKind::GpuLoad => 2,
-            _ => 3,
+            RuntimeBuiltinFuncKind::GpuStore => 3,
+            _ => return Err("unsupported GPU adapter".into()),
         };
         if args.len() != arity {
             return Err(format!("{kind:?} called with {} arguments", args.len()));
         }
         match kind {
-            RuntimeBuiltinFuncKind::GpuGlobalX => self.assign_local(dst, Expr::GlobalX, out),
+            RuntimeBuiltinFuncKind::GpuGlobalX => {
+                self.lw.rights.invocation()?;
+                self.assign_local(dst, Expr::GlobalX, out)
+            }
             RuntimeBuiltinFuncKind::GpuLen => {
                 let slot = self.slot_arg(&args[0])?;
                 self.declared_binding(slot, None, false)?;
@@ -2654,7 +2693,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 self.buffer_bounds(slot, &index, out);
                 self.assign_local(dst, Expr::BufLoad { slot, elem, index: Box::new(index) }, out)
             }
-            _ => {
+            RuntimeBuiltinFuncKind::GpuStore => {
                 let slot = self.slot_arg(&args[0])?;
                 let elem = self.adapter_elem(callee)?;
                 self.declared_binding(slot, Some(&elem), true)?;
@@ -2665,6 +2704,7 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 out.push(Stmt::BufStore { slot, elem, index, value });
                 Ok(())
             }
+            _ => Err("unsupported GPU adapter".into()),
         }
     }
 
@@ -2709,6 +2749,9 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 "slot {slot} holds `{}` but the operation uses `{e}`",
                 b.elem
             ));
+        }
+        if !write {
+            self.lw.rights.read(slot)?;
         }
         if write && b.access != Access::ReadWrite {
             return Err(format!("slot {slot} is not declared writable"));
@@ -3647,6 +3690,46 @@ mod tests {
     use hir::analysis::semantic::{FieldIndex, NStructuralPath, ReadMode, verify_normalized_body};
     use salsa::Setter;
     use url::Url;
+
+    #[test]
+    fn stage_rights_do_not_follow_wire_access() {
+        // Start with valid programs, then remove just one logical right at
+        // the lowering boundary while retaining the original wire manifest.
+        for (expr, missing) in [
+            ("at.global_x()", "Invocation"),
+            ("src.load(0)", "readable"),
+            ("if src.len() == 0 { 0 } else { 1 }", "readable"),
+        ] {
+            let mut db = DriverDataBase::default();
+            db.compilation_settings().set_target(&mut db).to(Target::Gpu);
+            let url = Url::parse("file:///stage_rights.fe").unwrap();
+            let source = format!(r#"
+use std::gpu::{{Invocation, ReadBuffer, WriteBuffer}}
+pub fn check_right() uses (at: Invocation, src: ReadBuffer<7, u32>, dst: mut WriteBuffer<7, u32>) {{
+    dst.store(0, {expr})
+}}
+"#);
+            db.workspace().touch(&mut db, url.clone(), Some(source));
+            let file = db.workspace().get(&db, &url).unwrap();
+            let top = db.top_mod(file);
+            let diags = db.run_on_top_mod(top);
+            assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
+            let func = top.all_funcs(&db)[0];
+            let ok = lower_function(&db, func).unwrap();
+            assert_eq!(ok.manifest.unwrap().buffers[0].access, Access::ReadWrite);
+            let (manifest, mut rights) = stage_access(&db, func).unwrap();
+            if missing == "Invocation" {
+                rights.invocation = false;
+            } else {
+                assert!(rights.readable.remove(&7));
+            }
+            let key = root_semantic_instance_key(&db, BodyOwner::Func(func, None)).unwrap();
+            let mut lw = Lowerer::new(&db, Options::default(), manifest);
+            lw.rights = rights;
+            let err = lw.lower_instance(SemanticInstance::new(&db, key)).unwrap_err();
+            assert!(err.to_string().contains(missing), "{expr}: {err}");
+        }
+    }
 
     #[test]
     fn normalized_get_enum_tag() {

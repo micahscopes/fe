@@ -37,6 +37,8 @@ pub fn with_fixture_for<R>(
     let content = std::fs::read_to_string(&path).expect("fixture should load");
     db.workspace().touch(&mut db, url.clone(), Some(content));
     let file = db.workspace().get(&db, &url).expect("file should be loaded");
+    driver::generation::prepare_file(&mut db, file)
+        .unwrap_or_else(|error| panic!("{}", error.located(&db)));
     let top_mod = db.top_mod(file);
     let diags = db.run_on_top_mod(top_mod);
     assert!(
@@ -76,6 +78,8 @@ pub fn diagnostics_for(name: &str, source: &str, target: Target) -> String {
     let url = Url::from_file_path(&path).expect("absolute fixture path");
     db.workspace().touch(&mut db, url.clone(), Some(source.to_string()));
     let file = db.workspace().get(&db, &url).expect("file should be loaded");
+    driver::generation::prepare_file(&mut db, file)
+        .unwrap_or_else(|error| panic!("{}", error.located(&db)));
     let top_mod = db.top_mod(file);
     db.run_on_top_mod(top_mod).format_diags(&db)
 }
@@ -95,6 +99,8 @@ pub fn with_source<R>(
     let url = Url::from_file_path(&path).expect("absolute fixture path");
     db.workspace().touch(&mut db, url.clone(), Some(source.to_string()));
     let file = db.workspace().get(&db, &url).expect("file should be loaded");
+    driver::generation::prepare_file(&mut db, file)
+        .unwrap_or_else(|error| panic!("{}", error.located(&db)));
     let top_mod = db.top_mod(file);
     let diags = db.run_on_top_mod(top_mod);
     assert!(

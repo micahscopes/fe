@@ -1,0 +1,23 @@
+use core::meta::{Code, Generate, Item}
+use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
+
+pub struct IdentityStage {}
+impl Generate for IdentityStage {
+    const fn generate() -> Code<Item> {
+        quote {
+            pub fn copy_word() uses (
+                at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>,
+            ) {
+                let i = at.global_x() as usize
+                if i < src.len() { dst.store(i, src.load(i)) }
+            }
+        }
+    }
+}
+pub mod stages with (IdentityStage)
+
+pub fn entry() uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>,
+) {
+    stages::copy_word()
+}

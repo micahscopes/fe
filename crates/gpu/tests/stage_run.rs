@@ -423,3 +423,46 @@ pub fn main() -> u32 {
         assert_eq!(out.ret, Some(Val::U32(7)));
     });
 }
+
+/// Generated signatures and bodies must carry ordinary stage effects all
+/// the way to lowering, including fault behavior for a short destination.
+#[test]
+fn generated_stage_preserves_effects() {
+    with_fixture("generated_stage.fe", |db, top| {
+        let entry = find_func(db, top, "entry").unwrap();
+        let lowered = lower_function(db, entry).unwrap();
+        assert_eq!(lowered.manifest, Some(Manifest {
+            buffers: vec![
+                Binding { slot: 0, elem: Ty::U32, access: Access::Read },
+                Binding { slot: 1, elem: Ty::U32, access: Access::ReadWrite },
+            ],
+            status: true,
+        }));
+        let (wgsl, _) = common::wgsl_roundtrip(&lowered.module);
+        let input = words(881, N);
+        let mut buffers = BTreeMap::from([(0, input.clone()), (1, vec![SENTINEL; N + 1])]);
+        let mut expected = input;
+        expected.push(SENTINEL);
+        assert_eq!(interpret(&lowered.module, lowered.root, &buffers)[&1], expected);
+        assert_eq!(run_on_gpu(&wgsl, &buffers, 1, true).0, expected);
+        buffers.insert(1, vec![SENTINEL; N - 1]);
+        let result = device::run_stage(&wgsl, &buffers, 1, WORKGROUPS as u32, true);
+        assert_eq!(result.status, Some(0x32));
+    });
+}
+
+#[test]
+fn generated_stage_rejects_missing_rights() {
+    let source = read_fixture("generated_stage.fe");
+    for (before, after, code) in [
+        ("dst: mut WriteBuffer", "dst: WriteBuffer", "8-0066"),
+        ("src: ReadBuffer<0", "src: ReadBuffer<2", "8-0036"),
+        ("at: Invocation, ", "", "8-0012"),
+    ] {
+        let changed = source.replacen(before, after, 1);
+        assert_ne!(changed, source);
+        let report = diagnostics_for("generated_stage.fe", &changed, Target::Gpu);
+        assert!(report.contains(code), "{report}");
+        assert_eq!(report.matches("error[").count(), 1, "{report}");
+    }
+}
