@@ -199,6 +199,39 @@ fn digit_phases_match_division() {
     check_digits(B65536)
 }
 
+// Insert the low bits of a local index between the completed
+// frequency digit and the remaining input digit. The three summands
+// have disjoint bit ranges, all within the transform extent.
+const fn insert_digit(_ base: usize, _ start: usize, _ bits: usize, _ k: usize) -> usize {
+    let high = (base >> start) << (start + bits)
+    let middle = (k & ((1 << bits) - 1)) << start
+    let low = base & ((1 << start) - 1)
+    high + middle + low
+}
+
+const fn digit_slot(_ i: usize, _ stride: usize, _ start: usize, _ bits: usize, _ k: usize) -> usize {
+    insert_digit(i + (k >> bits) * stride, start, bits, k)
+}
+
+#[test]
+fn digit_slots_match_composition() {
+    for bits in 1..5 {
+        let radix: usize = 1 << bits
+        let stride: usize = 65536 / radix
+        for start in 0..(17-bits) {
+            for i in 0..stride {
+                for k in 0..radix {
+                    for step in 0..(bits+1) {
+                        let addr = digit_slot(i, stride, start, step, k)
+                        assert(addr < 65536)
+                        assert(addr == slot_at(i, stride, 1 << start, 1 << step, k))
+                    }
+                }
+            }
+        }
+    }
+}
+
 // The optional table is produced once by the same Fe entry. Its first word
 // is the current layer and its remaining words are powers in Montgomery form.
 // Multiplying a canonical residue x by a Montgomery twiddle wR
@@ -219,7 +252,7 @@ fn fused<const D: usize, const R: usize>(_ layers: [Layer; D], _ start: usize, _
 ) {
     let stride: usize = (1 << D) / R
     if i < stride {
-        let g = layers[start].prefix
+        var step: usize = 0
         var xs = [K::zero(); R]
         for k in 0..R { xs[k] = K::from_residue(src.load(i + k * stride)) }
         var width: usize = 1
@@ -228,18 +261,19 @@ fn fused<const D: usize, const R: usize>(_ layers: [Layer; D], _ start: usize, _
             let layer = layers[d]
             var ys = [K::zero(); R]
             for k in 0..R/2 {
-                let slot = slot_at(i, stride, g, width, k)
+                let slot = digit_slot(i, stride, start, step, k)
                 let a = xs[k] * factor(root, digit_phase(layer, d, slot))
                 let b = xs[k+R/2] * factor(root, digit_phase(layer, d, slot + (1 << D) / 2))
-                let target = (k / width) * (2 * width) + (k % width)
+                let target = insert_digit(k, step, 1, 0)
                 ys[target] = a + b
                 ys[target+width] = a - b
             }
             xs = ys
+            step += 1
             width = width * 2
             d = d + 1
         }
-        for k in 0..R { dst.store(slot_at(i, stride, g, R, k), xs[k].residue()) }
+        for k in 0..R { dst.store(insert_digit(i, start, step, k), xs[k].residue()) }
     }
 }
 
@@ -273,7 +307,8 @@ fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32, _ policy: Ch
                 let layer = layers[op as usize]
                 let a = K::from_residue(src.load(i)) * factor(root, digit_phase(layer, op as usize, i))
                 let b = K::from_residue(src.load(i+n/2)) * factor(root, digit_phase(layer, op as usize, i+n/2))
-                let (s,t) = destinations(layer, i)
+                let s = insert_digit(i, op as usize, 1, 0)
+                let t = s + layer.prefix
                 dst.store(s, (a + b).residue())
                 dst.store(t, (a - b).residue())
             }

@@ -109,3 +109,25 @@ theorem Layer.maskBound (slot g f h r d : Nat)
   have right : ((slot >>> d) &&& (f-r)) ≤ f := Nat.le_trans Nat.and_le_right (Nat.sub_le _ _)
   exact Nat.lt_of_le_of_lt (Nat.mul_le_mul left right) small
 #print axioms Layer.maskBound
+
+namespace Layer
+
+/-- The fused address formula is insertion of a digit into the base. -/
+theorem insertDigit (base start bits k : Nat) :
+    ((base >>> start) <<< (start + bits)) +
+      ((k &&& (2^bits-1)) <<< start) + (base &&& (2^start-1)) =
+    (base / 2^start) * 2^start * 2^bits + k % 2^bits * 2^start + base % 2^start := by
+  rw [Nat.shiftRight_eq_div_pow, Nat.shiftLeft_eq, Nat.shiftLeft_eq,
+      Nat.and_two_pow_sub_one_eq_mod, Nat.and_two_pow_sub_one_eq_mod,
+      Nat.pow_add, Nat.mul_assoc]
+
+theorem digitSlot (i stride start bits k : Nat) :
+    let base := i + (k >>> bits) * stride
+    ((base >>> start) <<< (start + bits)) +
+      ((k &&& (2^bits-1)) <<< start) + (base &&& (2^start-1)) =
+    let original := i + k / 2^bits * stride
+    (original / 2^start) * 2^start * 2^bits + k % 2^bits * 2^start + original % 2^start := by
+  dsimp only
+  rw [insertDigit, Nat.shiftRight_eq_div_pow]
+end Layer
+#print axioms Layer.digitSlot
