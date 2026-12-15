@@ -3671,9 +3671,9 @@ impl core::abi::Decode<std::abi::Sol> for Weird {
     }
 }
 
+impl core::actor::Request for Weird { type Reply = () }
 impl core::message::MsgVariant<std::abi::Sol> for Weird {
     const SELECTOR: u32 = sol("foo(bool,uint64)")
-    type Return = ()
 }
 
 pub contract Foo {
@@ -6724,6 +6724,34 @@ fn actor_core_minimum() {
     assert!(output.status.success(), "{receipt}\n{errors}");
     assert!(
         receipt.contains("PASS  [<time>] actor_core_minimum"),
+        "{receipt}\n{errors}"
+    );
+    print!("{receipt}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn actor_request_without_wire() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/fe_test/actor_request_without_wire.fe");
+    let output = Command::new("timeout")
+        .args([
+            "120",
+            "prlimit",
+            "--as=12000000000",
+            "--",
+            fe_binary(),
+            "test",
+        ])
+        .arg(fixture)
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run wire-free actor request fixture");
+    let receipt = normalize_output(&String::from_utf8_lossy(&output.stdout));
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{receipt}\n{errors}");
+    assert!(
+        receipt.contains("PASS  [<time>] actor_request_without_wire"),
         "{receipt}\n{errors}"
     );
     print!("{receipt}");

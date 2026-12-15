@@ -1,0 +1,62 @@
+use core::abi::Decode
+use std::abi::{Sol, sol}
+use std::evm::Address
+
+struct Blur { pub radius: u32 }
+struct Threshold { pub level: u32 }
+struct Frame { pub px: u32 }
+struct Stage {}
+
+impl Request for Blur { type Reply = u32 }
+impl Request for Threshold { type Reply = bool }
+
+impl Handles<Blur> for Stage {
+    uses E = (frame: mut Frame)
+
+    fn handle(mut self, _ request: own Blur) -> u32 uses E {
+        frame.px += request.radius
+        frame.px
+    }
+}
+
+impl Handles<Threshold> for Stage {
+    uses E = (frame: Frame)
+
+    fn handle(mut self, _ request: own Threshold) -> bool uses E {
+        frame.px >= request.level
+    }
+}
+
+fn deliver<M: Request, A: Handles<M>>(_ stage: mut A, _ request: own M) -> M::Reply
+uses A::E {
+    stage.handle(request)
+}
+
+msg Erc20 {
+    #[selector = sol("transfer(address,uint256)")]
+    Transfer { to: Address, amount: u256 } -> bool,
+}
+
+const fn same<M: MsgVariant<Sol>>() -> bool where M::Reply: Decode<Sol> { true }
+
+const T: bool = same<Erc20::Transfer>()
+
+fn reply<M: Request>(_ request: own M, _ value: own M::Reply) -> M::Reply {
+    value
+}
+
+#[test]
+fn actor_request_without_wire() {
+    var stage = Stage {}
+    var frame = Frame { px: 1 }
+    let blurred = with (Frame = mut frame) {
+        deliver(mut stage, Blur { radius: 3 })
+    }
+    let thresholded = with (Frame = frame) {
+        deliver(mut stage, Threshold { level: 9 })
+    }
+    assert(blurred == 4)
+    assert(!thresholded)
+    assert(T)
+    assert(reply(Erc20::Transfer { to: Address::zero(), amount: 1 }, true))
+}
