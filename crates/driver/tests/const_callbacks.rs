@@ -3,7 +3,11 @@ use common::{
     file::File,
     stdlib::{HasBuiltinCore, HasBuiltinStd},
 };
-use fe_driver::{DriverDataBase, generation::prepare_file};
+use fe_driver::{
+    DriverDataBase,
+    generation::{prepare_file, prepare_ingots},
+    init_ingot,
+};
 use hir::analysis::{
     semantic::{
         CtfeError, EvalFailure, EvalOutcome, GenericSubst, SemConstId, SemanticDiagnosticKind,
@@ -158,22 +162,25 @@ pub const fn answer() -> u256 {
     );
 }
 
+const RUNTIME_METHOD: &str = r#"
+pub struct Runtime {}
+impl Fn(u256) -> _ for Runtime {
+    uses E = ()
+    type Out = u256
+    fn call(self, _ x: u256) -> u256 { x + 1 }
+}
+"#;
+const APPLY: &str =
+    "const fn apply<F: Fn(u256) -> u256>(_ f: F, _ x: u256) -> u256 uses F::E { f(x) }";
+
 #[test]
 fn const_callback_dispatch_refuses_the_selected_runtime_method() {
     let mut db = database();
     let file = load(
         &mut db,
-        r#"
-trait Step {
-    fn step(self, _ x: u256) -> u256
-}
-struct Runtime {}
-impl Step for Runtime {
-    fn step(self, _ x: u256) -> u256 { x + 1 }
-}
-const fn apply<F: Step>(_ f: F, _ x: u256) -> u256 { f.step(x) }
-pub const fn answer() -> u256 { apply(Runtime {}, 41) }
-"#,
+        &format!(
+            "{RUNTIME_METHOD}\n{APPLY}\npub const fn answer() -> u256 {{ apply(Runtime {{}}, 41) }}"
+        ),
     );
     let diagnostics = hir_diagnostics(&db, file);
     assert!(
@@ -190,7 +197,167 @@ pub const fn answer() -> u256 { apply(Runtime {}, 41) }
         panic!("expected the selected runtime implementation, got {error:?}");
     };
     assert!(implementation.containing_impl_trait(&db).is_some());
-    assert_eq!(implementation.name(&db).to_opt().unwrap().data(&db), "step");
+    assert_eq!(implementation.name(&db).to_opt().unwrap().data(&db), "call");
+}
+
+#[test]
+fn const_callback_generation_labels_the_selected_runtime_method() {
+    let source = format!(
+        "{APPLY}\n{}",
+        r#"
+use ingot::runtime::Runtime
+use core::meta::{Code, Generate, Item}
+pub struct Generator {}
+impl Generate for Generator {
+    const fn generate() -> Code<Item> {
+        let result = apply(Runtime {}, 41)
+        quote { pub const N: u256 = ${result} }
+    }
+}
+pub mod made with (Generator)
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("fe.toml"),
+        "[ingot]\nname = \"callbacks\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("src/lib.fe"), &source).unwrap();
+    std::fs::write(dir.path().join("src/runtime.fe"), RUNTIME_METHOD).unwrap();
+    let root = Url::from_directory_path(dir.path().canonicalize().unwrap()).unwrap();
+    let mut db = database();
+    assert!(!init_ingot(&mut db, &root));
+    let error = prepare_ingots(&mut db, std::slice::from_ref(&root))
+        .expect_err("runtime callback must prevent publication");
+    let extract =
+        |range: parser::TextRange| &source[usize::from(range.start())..usize::from(range.end())];
+    assert_eq!(error.file, root.join("src/lib.fe").unwrap());
+    assert!(
+        extract(error.range()).contains("f(x)"),
+        "{}",
+        error.located(&db)
+    );
+    let (file, request) = error.related_request().expect("request label");
+    assert_eq!(file, &error.file);
+    assert!(extract(request).contains("with (Generator)"));
+    let (file, method, _) = error
+        .related()
+        .iter()
+        .find(|(_, _, message)| message.contains("selected implementation"))
+        .expect("implementation label");
+    assert_eq!(file, &root.join("src/runtime.fe").unwrap());
+    assert_eq!(
+        &RUNTIME_METHOD[usize::from(method.start())..usize::from(method.end())],
+        "call"
+    );
+}
+
+#[test]
+fn const_callback_predicate_labels_the_selected_runtime_method() {
+    let source = format!(
+        "{RUNTIME_METHOD}\n{APPLY}\n{}",
+        r#"
+fn requires<const N: u256>() where { apply(Runtime {}, N) > 0 } {}
+pub fn demand() { requires<41>() }
+"#
+    );
+    let mut db = database();
+    let file = load(&mut db, &source);
+    let diagnostics = hir_diagnostics(&db, file);
+    let requirement = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.message == "const requirement is not satisfied")
+        .unwrap_or_else(|| panic!("{}", db.format_complete_diagnostics(&diagnostics)));
+    assert!(
+        requirement
+            .sub_diagnostics
+            .iter()
+            .any(|label| label.message == "required by this predicate")
+    );
+    let implementation = requirement
+        .sub_diagnostics
+        .iter()
+        .find(|label| label.message.contains("selected implementation"))
+        .unwrap_or_else(|| panic!("{}", db.format_complete_diagnostics(&diagnostics)));
+    let span = implementation.span.as_ref().unwrap();
+    assert_eq!(span.file, file);
+    assert_eq!(
+        &source[usize::from(span.range.start())..usize::from(span.range.end())],
+        "call"
+    );
+}
+
+#[test]
+fn const_callback_preserves_provider_and_operator_diagnostics() {
+    for (source, count) in [
+        (
+            include_str!(
+                "../../uitest/fixtures/ty_check/const_fn/trait_provider_nonconst_method.fe"
+            ),
+            1,
+        ),
+        (
+            include_str!("../../uitest/fixtures/ty_check/const_fn/non_const_operator_impl.fe"),
+            2,
+        ),
+    ] {
+        let mut db = database();
+        let file = load(&mut db, source);
+        let diagnostics = hir_diagnostics(&db, file);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|error| error.message == "non-const call in `const fn`")
+                .count(),
+            count,
+            "{}",
+            db.format_complete_diagnostics(&diagnostics)
+        );
+    }
+}
+
+#[test]
+fn const_callback_transports_direct_and_forwarded_immutable_rows() {
+    let mut db = database();
+    let file = load(
+        &mut db,
+        r#"
+trait Cfg { const fn k(ref self) -> u256 }
+struct Conf { v: u256 }
+impl Cfg for Conf { const fn k(ref self) -> u256 { self.v } }
+struct AddCfg {}
+impl Copy for AddCfg {}
+impl Fn(u256) -> _ for AddCfg {
+    uses E = (c: Cfg)
+    type Out = u256
+    const fn call(self, _ x: u256) -> u256 uses E { x + c.k() }
+}
+struct Forward<F> { callback: F }
+impl<F: Fn(u256) -> u256> Fn(u256) -> _ for Forward<F> where F: Copy {
+    uses E = F::E
+    type Out = u256
+    const fn call(self, _ x: u256) -> u256 uses E {
+        let f = self.callback
+        f(x)
+    }
+}
+const fn apply<F: Fn(u256) -> u256>(_ f: F, _ x: u256) -> u256 uses F::E { f(x) }
+pub const fn answer() -> u256 {
+    with (Cfg = Conf { v: 20 }) {
+        apply(AddCfg {}, 1) + apply(Forward { callback: AddCfg {} }, 1)
+    }
+}
+"#,
+    );
+    let diagnostics = hir_diagnostics(&db, file);
+    assert!(
+        diagnostics.is_empty(),
+        "{}",
+        db.format_complete_diagnostics(&diagnostics)
+    );
+    assert_value(&db, file, "42");
 }
 
 fn root_ctfe_error<'db>(outcome: EvalOutcome<'db, SemConstId<'db>>) -> CtfeError<'db> {
@@ -209,19 +376,16 @@ fn const_callback_rejects_a_mutable_effect_row_component() {
     let file = load(
         &mut db,
         r#"
-trait Step {
-    uses E
-    fn step(self, _ x: u256) -> u256 uses E
-}
 struct Counter {}
-impl Step for Counter {
+impl Fn(u256) -> _ for Counter {
     uses E = (n: mut u256)
-    fn step(self, _ x: u256) -> u256 uses E {
+    type Out = u256
+    fn call(self, _ x: u256) -> u256 uses E {
         n += 1
         x + n
     }
 }
-const fn apply<F: Step>(_ f: F, _ x: u256) -> u256 uses F::E { f.step(x) }
+const fn apply<F: Fn(u256) -> u256>(_ f: F, _ x: u256) -> u256 uses F::E { f(x) }
 pub const fn answer() -> u256 {
     var n: u256 = 0
     with (n) {

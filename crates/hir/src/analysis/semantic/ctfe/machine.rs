@@ -1656,26 +1656,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         match const_instance_effects(self.db, key) {
             InstanceEffects::Pure | InstanceEffects::ImmutableProviders => Ok(()),
             InstanceEffects::Unsupported => Err(CtfeError::NotConstEvaluable { origin }.into()),
-            InstanceEffects::Abstract(row) => {
-                let dependency = row
-                    .inst
-                    .args(self.db)
-                    .iter()
-                    .copied()
-                    .chain(row.inst.assoc_type_bindings(self.db).values().copied())
-                    .find(|ty| {
-                        ty.has_param(self.db) || ty.has_var(self.db) || ty.has_projection(self.db)
-                    });
-                if let Some(ty) = dependency {
-                    Err(EvalStop::Blocked(BlockedInfo::new(
-                        ConstDemandKind::CallableSelection,
-                        ConstDependency::Type(ty),
-                        origin,
-                    )))
-                } else {
-                    Err(CtfeError::NotConstEvaluable { origin }.into())
-                }
-            }
+            InstanceEffects::Blocked(ty) => Err(EvalStop::Blocked(BlockedInfo::new(
+                ConstDemandKind::CallableSelection,
+                ConstDependency::Type(ty),
+                origin,
+            ))),
         }
     }
 
@@ -1909,15 +1894,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     .into_iter()
                     .collect::<Vec<_>>();
                 let instance = self.instance_for_key(callee.key);
-                if !effect_args.is_empty() {
-                    self.admit_instance_effects(instance.key(self.db), origin)?;
-                }
                 if let BodyOwner::Func(func, _) = instance.key(self.db).owner(self.db)
                     && func.is_extern(self.db)
                 {
                     if !func.is_const(self.db) {
                         return Err(CtfeError::non_const_call(self.db, origin, func).into());
                     }
+                    self.admit_instance_effects(instance.key(self.db), origin)?;
                     let value_args = self.value_args(args, origin)?;
                     self.record_entered(instance);
                     return self
