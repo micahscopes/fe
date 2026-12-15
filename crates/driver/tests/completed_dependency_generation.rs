@@ -492,3 +492,62 @@ pub struct Pool { pub buf: right::GPUBuffer }
         refusal.located(&db)
     );
 }
+
+#[test]
+fn dependency_helper_captures_its_completed_generated_type() {
+    let temp = tempfile::tempdir().unwrap();
+    let dependency_source = format!(
+        "{}\n{}",
+        dependency(REQUESTS, &row_quote("pub", "u8"), false),
+        r#"
+use core::meta::Ty
+pub const fn capture<T>() -> Code<Ty> { quote type { T } }
+"#,
+    );
+    package(temp.path(), "dep", "", &dependency_source);
+    let application = r#"
+use core::meta::{Code, Generate, Item}
+struct Choose {}
+impl Generate for Choose {
+    const fn generate() -> Code<Item> {
+        let captured = dep::capture<dep::right::Row>()
+        quote { pub type Chosen = ${captured} }
+    }
+}
+pub mod selection with (Choose)
+
+pub fn row(_ value: dep::right::Row) -> selection::Chosen { value }
+"#;
+    let app = package(
+        temp.path(),
+        "app",
+        "dep = { path = \"../dep\" }\n",
+        application,
+    );
+    let mut db = DriverDataBase::default();
+    db.initialize_builtin_core();
+    db.initialize_builtin_std();
+    assert!(!init_ingot(&mut db, &app));
+    assert_checked(&mut db, &app);
+
+    update(
+        &mut db,
+        &app,
+        application.replace("_ value: dep::right::Row", "_ value: dep::left::Row"),
+    );
+    assert_prepared(&mut db, &app);
+    let ingot = db.workspace().containing_ingot(&db, app.clone()).unwrap();
+    let diagnostics = db.run_on_ingot(ingot);
+    let report = diagnostics.format_diags(&db);
+    let errors: Vec<_> = report
+        .lines()
+        .filter(|line| line.starts_with("error["))
+        .collect();
+    let [error] = errors.as_slice() else {
+        panic!("expected one assignment error: {report}");
+    };
+    assert!(
+        error.contains("type mismatch") && report.contains("dep::left::Row"),
+        "{report}"
+    );
+}
