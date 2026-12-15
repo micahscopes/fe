@@ -626,3 +626,37 @@ launch trace. The certificate generator also checks its price against
 an independent lower bound before Lean verifies that bound. The costs
 are estimates under separate profiles. Comparing them across devices
 does not measure a hardware speedup.
+
+### Specializing the leading private pair
+
+For a first cut with after = N/4 the first two layers are independent
+four-point transforms at stride N/4. At depth zero the exponent is zero.
+At depth one the low frequency bit multiplies the high bit of the
+remaining input, scaled by N/4. The other input bits select replicas.
+Fe evaluates the four-point shape's phase function at each local operand
+and emits a multiplication only for the single nonzero exponent.
+The normal setup table still supplies the fourth root. Other cuts,
+including the right-associated first cut at 65,536, use the general loop.
+
+Run the native compact tests including leading_pair_phase_law. Export
+compact_ntt and cooperative_tile into one directory and run resident
+with that directory followed by `winner poll`. Compare with 620b01d24b.
+The [2,7,7] bush plan and cachedWin shader remain fixed for this test.
+This compares execution of an existing plan without refitting its prices.
+
+RTX 5090, 65,536 forward BabyBear values, medians of ten timed runs
+after warmup. Each execution checked dense output and fault words.
+Times in microseconds, in measurement order.
+
+| Code | GPU | Host including readback |
+|---|---:|---:|
+| Original | 25.408 | 241.889 |
+| Static register addresses alone (experimental) | 25.760 | 196.900 |
+| Leading fourth root, direct specialization | 23.360 | 200.542 |
+| Same specialization derived by Fe | 23.376 | 229.366 |
+| Original repeated | 25.472 | 214.619 |
+
+The direct and derived variants emitted identical winner WGSL. The
+specialization saved about 8% of GPU time. Host variation exceeded the
+device improvement. The extra path increased winner WGSL from 26,685
+to 31,138 bytes. These figures exclude shader compilation.

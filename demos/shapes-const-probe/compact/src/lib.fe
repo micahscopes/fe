@@ -572,6 +572,103 @@ fn fused<M: MulWide32, const D: usize, const R: usize, const PUBLISH: usize>(_ l
     }
 }
 
+// A leading composition of two pairs is a replicated four-point NTT.
+// Compute local phase exponents at CTFE and scale them by N/4 in the caller.
+const FOUR: [Layer; 2] = stages<Comp<Pair, Pair>, 2>()
+
+// Compare the replicated phase with the division-based global definition.
+// A right-associated tree whose first cut spans more than four points
+// must keep the general implementation.
+#[test]
+fn leading_pair_phase_law() {
+    let stride: usize = 65536 / 4
+    assert(B65536[1].after == stride && L65536[1].after == stride)
+    assert(R65536[1].after != stride)
+    for step in 0..2 {
+        for k in 0..4 {
+            let local = digit_slot(0, 1, 0, step, k)
+            let exponent = phase(FOUR[step], local)
+            assert(exponent <= 1)
+            for i in 0..stride {
+                let global = digit_slot(i, stride, 0, step, k)
+                assert(phase(B65536[step], global) == exponent * stride)
+                assert(phase(L65536[step], global) == exponent * stride)
+            }
+        }
+    }
+}
+
+const fn weighted(_ input: Ident, _ address: Code<Expr>, _ exponent: usize) -> Code<Expr> {
+    let root = ident_of(b"root")
+    let stride = ident_of(b"stride")
+    if exponent == 0 { return quote { ${input}[${address}] } }
+    assert(exponent == 1)
+    quote { ${input}[${address}] * factor<LimbMul32>(${root}, ${stride}) }
+}
+
+pub struct Registers {}
+
+impl Generate for Registers {
+    const fn generate() -> Code<Item> {
+        let ix: [Code<Expr>; 4] = [quote { 0 }, quote { 1 }, quote { 2 }, quote { 3 }]
+        let xs = ident_of(b"xs")
+        let ys = ident_of(b"ys")
+        let root = ident_of(b"root")
+        let stride = ident_of(b"stride")
+        var body: Code<Expr> = quote { () }
+        var step: usize = 0
+        while step < 2 {
+            let input = if step == 0 { xs } else { ys }
+            let output = if step == 0 { ys } else { xs }
+
+            var k: usize = 0
+            while k < 2 {
+                let low = ix[k]
+                let high = ix[k + 2]
+                let target = insert_digit(k, step, 1, 0)
+                let sum = ix[target]
+                let difference = ix[target + (1 << step)]
+                let slot = digit_slot(0, 1, 0, step, k)
+                let lhs = weighted(input, low, phase(FOUR[step], slot))
+                let rhs = weighted(input, high, phase(FOUR[step], slot + 2))
+                body = quote { {
+                    ${body}
+                    let a = ${lhs}
+                    let b = ${rhs}
+                    ${output}[${sum}] = a + b
+                    ${output}[${difference}] = a - b
+                } }
+                k += 1
+            }
+            step += 1
+        }
+        quote {
+            pub fn pair(
+                _ ${root}: K, _ ${stride}: usize, _ ${xs}: mut [K; 4], _ ${ys}: mut [K; 4])
+                uses (params: ReadBuffer<2, u32>) {
+                ${body}
+            }
+        }
+    }
+}
+
+#[cfg(target = "gpu")]
+pub mod registers with (Registers)
+
+#[cfg(target = "gpu")]
+fn private_pair<const D: usize>(_ i: usize, _ root: K) uses (
+    src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
+) {
+    let stride: usize = (1 << D) / 4
+    if i < stride {
+        var xs = [K::from_residue(src.load(i)), K::from_residue(src.load(i+stride)),
+            K::from_residue(src.load(i+2*stride)), K::from_residue(src.load(i+3*stride))]
+        var ys = [K::zero(); 4]
+        registers::pair(root, stride, mut xs, mut ys)
+        for k in 0..4 { dst.store(i*4+k, xs[k].residue()) }
+    }
+}
+
 // Use the canonical exchange representation at the pass boundary.
 #[cfg(target = "gpu")]
 fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32, _ policy: Choices, _ native_word: u32) uses (
@@ -617,8 +714,11 @@ fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32, _ policy: Ch
                 dst.store(s, (a + b).residue())
                 dst.store(t, (a - b).residue())
             }
-        } else if radix == 4 { fused<LimbMul32, D, 4, 0>(layers, op as usize, i, root) }
-        else {
+        } else if radix == 4 && op == 0 && layers[1].after == n / 4 {
+            private_pair<D>(i, root)
+        } else if radix == 4 {
+            fused<LimbMul32, D, 4, 0>(layers, op as usize, i, root)
+        } else {
             assert(radix == 16)
             fused<LimbMul32, D, 16, 0>(layers, op as usize, i, root)
         }
