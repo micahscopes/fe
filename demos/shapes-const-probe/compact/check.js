@@ -59,7 +59,9 @@ function scalingInputs(n) {
     return {inputs:[edit,ones],wants:[dense,dc]}
 }
 
-async function check(shaders, n, repeats, scaling=false, resident=false) {
+async function check(shaders, n, repeats, scaling=false, resident=false, request=null) {
+    if (request && (scaling || repeats!==0 || request.input.length!==n || Object.keys(shaders).length!==1))
+        throw Error('one transform required per worker request')
     const adapter = await navigator.gpu.requestAdapter()
     const {vendor,architecture} = adapter.info
     const device = await adapter.requestDevice({requiredFeatures:['timestamp-query']})
@@ -163,12 +165,12 @@ async function check(shaders, n, repeats, scaling=false, resident=false) {
         }
         const guard = 0xdeadbeef
         const seed = new Uint32Array(n+1).fill(guard)
-        const inputs = scaling ? [] : [
+        const inputs = request ? [request.input] : scaling ? [] : [
             Uint32Array.from({length:n},(_,i)=>Math.imul(i+1,2654435761)>>>0),
             Uint32Array.from({length:n},(_,i)=>i===n-3?1:0),
             Uint32Array.from({length:n},(_,i)=>[0,1,2013265920,2013265921,4294967295][i%5]),
         ]
-        const wants=inputs.map(reference)
+        const wants=request ? [] : inputs.map(reference)
         if(scaling) {
             const vectors=scalingInputs(n)
             inputs.push(...vectors.inputs)
@@ -232,10 +234,12 @@ async function check(shaders, n, repeats, scaling=false, resident=false) {
                                 if(first[2*j] !== (a+b)%p || first[2*j+1] !== (a+p-b)%p)
                                     throw Error(name+' publication '+j)
                             }
+                            if(request) log.snapshot=first.slice()
                             log.setup[name].checkedPublishedWords=n
                         }
                         const got=new Uint32Array(mapped,24*batch,n)
-                        for(let k=0;k<n;k++) if(got[k]!==wants[index][k])
+                        if(request) log.result=got.slice()
+                        else for(let k=0;k<n;k++) if(got[k]!==wants[index][k])
                             throw Error(name+' coefficient '+k+': '+got[k]+' expected '+wants[index][k])
                         const spanNs=resident?Number(ticks[ticks.length-1]-ticks[0]):null
                         const passNs=sequence&&resident?steps.map((_,j)=>Number(ticks[2*j+1]-ticks[2*j])):undefined
