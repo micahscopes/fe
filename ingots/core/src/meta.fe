@@ -67,14 +67,34 @@ impl Seed for Params {}
 impl Seed for Fields {}
 impl Seed for Variants {}
 
-/// Prototype: bind one local in a generated receiver pattern.
-pub const fn bind_param<F: Fn(Code<Pat>, Code<Expr>) -> Code<Item>>(
+/// A scoped binding for a generated receiver pattern and its arm body.
+pub struct ParamBinding {
+    pat: Code<Pat>,
+    expr: Code<Expr>,
+}
+
+impl Copy for ParamBinding {}
+
+impl ParamBinding {
+    /// Declare the binding in the receiver pattern.
+    pub const fn pattern(self) -> Code<Pat> {
+        self.pat
+    }
+
+    /// Refer to the binding in the receiver body.
+    pub const fn value(self) -> Code<Expr> {
+        self.expr
+    }
+}
+
+/// Bind one local in a generated receiver pattern and close it around the returned item code.
+pub const fn bind_param<F: Fn(ParamBinding) -> Code<Item>>(
     _ label: Ident,
     _ body: F,
 ) -> Code<Item> uses F::E {
     let pat = open_recv_binding(label)
-    let use_ = recv_binding_expr(pat)
-    close_recv_binding(pat, body(pat, use_))
+    let expr = recv_binding_expr(pat)
+    close_recv_binding(pat, body(ParamBinding { pat, expr }))
 }
 
 extern {

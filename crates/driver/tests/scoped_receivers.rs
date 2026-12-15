@@ -59,13 +59,13 @@ fn scoped_receiver_nested_same_label_and_repeated_installation() {
     let (mut db, file) = setup(
         r#"
 let label = ident_of([120])
-let code = bind_param(label, |outer_pat, outer| {
-    bind_param(label, |inner_pat, inner| {
-        let answer = read_value(outer, inner)
+let code = bind_param(label, |outer| {
+    bind_param(label, |inner| {
+        let answer = read_value(outer.value(), inner.value())
         quote {
             pub contract Reader {
                 recv messages::Api {
-                    Read { amount: ${outer_pat}, enabled: ${inner_pat} } -> u256 {
+                    Read { amount: ${outer.pattern()}, enabled: ${inner.pattern()} } -> u256 {
                         let x: u256 = 10
                         ${answer} + x
                     }
@@ -140,8 +140,8 @@ fn refused(body: &str) -> String {
 fn scoped_receiver_rejects_escape_without_a_declaration() {
     let report = refused(
         r#"
-bind_param(ident_of([120]), |_pat, value| {
-    quote { pub const ESCAPED: u256 = ${value} }
+bind_param(ident_of([120]), |binding| {
+    quote { pub const ESCAPED: u256 = ${binding.value()} }
 })
 "#,
     );
@@ -155,12 +155,12 @@ bind_param(ident_of([120]), |_pat, value| {
 fn scoped_receiver_rejects_sibling_arm_capture() {
     let report = refused(
         r#"
-bind_param(ident_of([120]), |pat, value| {
+bind_param(ident_of([120]), |binding| {
     quote {
         pub contract Reader {
             recv messages::Api {
-                Read { amount: ${pat}, enabled: _ } -> u256 { 0 }
-                Other {} -> u256 { ${value} }
+                Read { amount: ${binding.pattern()}, enabled: _ } -> u256 { 0 }
+                Other {} -> u256 { ${binding.value()} }
             }
         }
     }
