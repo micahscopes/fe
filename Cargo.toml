@@ -57,13 +57,13 @@ tracing-tree = "0.4.0"
 wasm-bindgen-test = "0.3"
 semver = "1.0.26"
 petgraph = "0.8"
-sonatina-ir = { git = "https://github.com/fe-lang/sonatina", rev = "8b8ffd875a9d3aaac0e0fea55c3e5389d65b642f" }
-sonatina-triple = { git = "https://github.com/fe-lang/sonatina", rev = "8b8ffd875a9d3aaac0e0fea55c3e5389d65b642f" }
-sonatina-codegen = { git = "https://github.com/fe-lang/sonatina", rev = "8b8ffd875a9d3aaac0e0fea55c3e5389d65b642f" }
-sonatina-cranelift = { git = "https://github.com/fe-lang/sonatina", rev = "8b8ffd875a9d3aaac0e0fea55c3e5389d65b642f" }
-sonatina-wasm = { git = "https://github.com/fe-lang/sonatina", rev = "8b8ffd875a9d3aaac0e0fea55c3e5389d65b642f" }
-sonatina-verifier = { git = "https://github.com/fe-lang/sonatina", rev = "8b8ffd875a9d3aaac0e0fea55c3e5389d65b642f" }
-sonatina-sp1 = { git = "https://github.com/fe-lang/sonatina", rev = "8b8ffd875a9d3aaac0e0fea55c3e5389d65b642f" }
+sonatina-ir = { git = "https://github.com/fe-lang/sonatina", rev = "05bf2ecd2c5c01f4654a46b31bae7c136b3cfa8c" }
+sonatina-triple = { git = "https://github.com/fe-lang/sonatina", rev = "05bf2ecd2c5c01f4654a46b31bae7c136b3cfa8c" }
+sonatina-codegen = { git = "https://github.com/fe-lang/sonatina", rev = "05bf2ecd2c5c01f4654a46b31bae7c136b3cfa8c" }
+sonatina-cranelift = { git = "https://github.com/fe-lang/sonatina", rev = "05bf2ecd2c5c01f4654a46b31bae7c136b3cfa8c" }
+sonatina-wasm = { git = "https://github.com/fe-lang/sonatina", rev = "05bf2ecd2c5c01f4654a46b31bae7c136b3cfa8c" }
+sonatina-verifier = { git = "https://github.com/fe-lang/sonatina", rev = "05bf2ecd2c5c01f4654a46b31bae7c136b3cfa8c" }
+sonatina-sp1 = { git = "https://github.com/fe-lang/sonatina", rev = "05bf2ecd2c5c01f4654a46b31bae7c136b3cfa8c" }
 
 [profile.dev]
 # Set to 0 to make the build faster and debugging more difficult.
