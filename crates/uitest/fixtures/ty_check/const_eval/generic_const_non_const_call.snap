@@ -40,7 +40,12 @@ error[3-0024]: non-const function call in const context
    │                        ^^^^^^^^^^^ calls in const context must be `const fn`
 
 error[3-0024]: non-const function call in const context
-   ┌─ generic_const_non_const_call.fe:37:22
-   │
-37 │         for value in [N, 1] { result += value }
-   │                      ^^^^^^ calls in const context must be `const fn`
+    ┌─ generic_const_non_const_call.fe:37:22
+    │
+ 37 │         for value in [N, 1] { result += value }
+    │                      ^^^^^^ calls in const context must be `const fn`
+    │
+    ┌─ src/iter.fe:155:8
+    │
+155 │     fn start(self) -> usize {
+    │        ----- this implementation runs here, and it is not a `const fn`
