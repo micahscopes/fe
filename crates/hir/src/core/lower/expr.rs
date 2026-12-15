@@ -424,20 +424,9 @@ impl<'db> Expr<'db> {
                 && let ast::ExprKind::QuoteHole(hole) = expr.kind()
                 && let Some(common::generation::FrozenHoleValue::Code(code)) =
                     ctxt.f_ctxt.current_hole(hole.syntax().text_range())
-                && matches!(
-                    code,
-                    common::generation::FrozenCode::Empty {
-                        kind: common::generation::FrozenCodeKind::Item
-                    } | common::generation::FrozenCode::Concat {
-                        kind: common::generation::FrozenCodeKind::Item,
-                        ..
-                    } | common::generation::FrozenCode::Template {
-                        kind: common::generation::FrozenCodeKind::Item,
-                        ..
-                    }
-                )
+                && code.kind() == common::generation::FrozenCodeKind::Item
             {
-                Self::lower_block_item_code(ctxt.f_ctxt, &code);
+                Self::lower_block_item_code(ctxt.f_ctxt, &code, hole.syntax().text_range());
                 continue;
             }
             stmts.push(Stmt::push_to_body(ctxt, stmt));
@@ -490,29 +479,50 @@ impl<'db> Expr<'db> {
     fn lower_block_item_code(
         ctxt: &mut super::FileLowerCtxt<'db>,
         code: &common::generation::FrozenCode,
+        range: parser::TextRange,
     ) {
-        use common::generation::{FrozenCode, FrozenCodeKind, FrozenHoleValue};
-        if let FrozenCode::Concat {
-            kind: FrozenCodeKind::Item,
-            parts,
-        } = code
-        {
-            for part in parts {
-                Self::lower_block_item_code(ctxt, part);
+        use common::generation::{FrozenCode, FrozenCodeKind, FrozenHoleValue, ScopedBindingKind};
+        let (quote_file, quote_range, producer_module, producer_block, holes) = match code {
+            FrozenCode::BindScoped {
+                binder: ScopedBindingKind::Receiver,
+                body,
+            } if body.kind() == FrozenCodeKind::Item => {
+                ctxt.lower_receiver_items(Some(range), |ctxt| {
+                    Self::lower_block_item_code(ctxt, body, range);
+                });
+                return;
             }
-            return;
-        }
-        let FrozenCode::Template {
-            kind: FrozenCodeKind::Item,
-            quote_file,
-            quote_range,
-            producer_module,
-            producer_block,
-            holes,
-            ..
-        } = code
-        else {
-            return;
+            FrozenCode::Empty {
+                kind: FrozenCodeKind::Item,
+            } => return,
+            FrozenCode::Concat {
+                kind: FrozenCodeKind::Item,
+                parts,
+            } => {
+                for part in parts {
+                    Self::lower_block_item_code(ctxt, part, range);
+                }
+                return;
+            }
+            FrozenCode::Template {
+                kind: FrozenCodeKind::Item,
+                quote_file,
+                quote_range,
+                producer_module,
+                producer_block,
+                holes,
+                ..
+            } => (
+                quote_file,
+                quote_range,
+                producer_module,
+                producer_block,
+                holes,
+            ),
+            _ => {
+                ctxt.record_generation_error(range, "block item splice requires Code<Item>");
+                return;
+            }
         };
         let (quote, frame) = ctxt.resolve_quote_template(
             quote_file,
@@ -531,7 +541,7 @@ impl<'db> Expr<'db> {
                     && let Some(FrozenHoleValue::Code(nested)) =
                         ctxt.current_hole(hole.syntax().text_range())
                 {
-                    Self::lower_block_item_code(ctxt, &nested);
+                    Self::lower_block_item_code(ctxt, &nested, hole.syntax().text_range());
                 }
             }
         } else if let Some(block) = quote.body() {
@@ -545,7 +555,7 @@ impl<'db> Expr<'db> {
                     && let Some(FrozenHoleValue::Code(nested)) =
                         ctxt.current_hole(hole.syntax().text_range())
                 {
-                    Self::lower_block_item_code(ctxt, &nested);
+                    Self::lower_block_item_code(ctxt, &nested, hole.syntax().text_range());
                 }
             }
         }
