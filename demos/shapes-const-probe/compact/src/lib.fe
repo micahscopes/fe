@@ -606,6 +606,36 @@ const fn weighted(_ input: Ident, _ address: Code<Expr>, _ exponent: usize) -> C
     quote { ${input}[${address}] * factor<LimbMul32>(${root}, ${stride}) }
 }
 
+// The same closed operations feed quotation and the independent Lean replay.
+struct LeadingOp {
+    low: usize, high: usize, sum: usize, difference: usize, left: usize, right: usize,
+}
+
+impl core::Copy for LeadingOp {}
+
+const fn leading_op(_ step: usize, _ k: usize) -> LeadingOp {
+    let target = insert_digit(k, step, 1, 0)
+    let slot = digit_slot(0, 1, 0, step, k)
+    LeadingOp {
+        low: k, high: k + 2, sum: target, difference: target + (1 << step),
+        left: phase(FOUR[step], slot), right: phase(FOUR[step], slot + 2),
+    }
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn leading_trace() uses (log: mut std::wasm::Log) {
+    let ops = [leading_op(0, 0), leading_op(0, 1), leading_op(1, 0), leading_op(1, 1)]
+    for i in 0..4 {
+        std::wasm::log_u64(ops[i].low.downcast().unwrap())
+        std::wasm::log_u64(ops[i].high.downcast().unwrap())
+        std::wasm::log_u64(ops[i].sum.downcast().unwrap())
+        std::wasm::log_u64(ops[i].difference.downcast().unwrap())
+        std::wasm::log_u64(ops[i].left.downcast().unwrap())
+        std::wasm::log_u64(ops[i].right.downcast().unwrap())
+    }
+}
+
 pub struct Registers {}
 
 impl Generate for Registers {
@@ -623,14 +653,11 @@ impl Generate for Registers {
 
             var k: usize = 0
             while k < 2 {
-                let low = ix[k]
-                let high = ix[k + 2]
-                let target = insert_digit(k, step, 1, 0)
-                let sum = ix[target]
-                let difference = ix[target + (1 << step)]
-                let slot = digit_slot(0, 1, 0, step, k)
-                let lhs = weighted(input, low, phase(FOUR[step], slot))
-                let rhs = weighted(input, high, phase(FOUR[step], slot + 2))
+                let op = leading_op(step, k)
+                let sum = ix[op.sum]
+                let difference = ix[op.difference]
+                let lhs = weighted(input, ix[op.low], op.left)
+                let rhs = weighted(input, ix[op.high], op.right)
                 body = quote { {
                     ${body}
                     let a = ${lhs}
