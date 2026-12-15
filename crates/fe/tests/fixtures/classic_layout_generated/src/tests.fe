@@ -1,0 +1,92 @@
+use classic_generation::describe_entries
+use classic_generation::storage::{LogicalAccess, LogicalStorage, PhysicalStorage, StorageSpace, fold_storage}
+use classic_sol_dsl::parse_solidity_full
+use ingot::PACKED
+use std::abi::sol
+
+const fn logical(_ field: Option<LogicalStorage>) -> LogicalAccess {
+    match field {
+        Option::Some(field) => field.access,
+        Option::None => core::panic(),
+    }
+}
+
+const fn packed_at(_ field: Option<LogicalStorage>, _ slot_index: usize, _ shift: u256) -> bool {
+    match logical(field) {
+        LogicalAccess::Packed(access) => access.physical_index == slot_index && access.bit_shift == shift,
+        _ => false,
+    }
+}
+
+const fn direct_at(_ field: Option<LogicalStorage>, _ slot_index: usize) -> bool {
+    match logical(field) {
+        LogicalAccess::Direct(access) => access.physical_index == slot_index && access.bit_shift == 0,
+        _ => false,
+    }
+}
+
+const fn word_at(_ field: Option<PhysicalStorage>, _ transient: bool, _ slot: u16) -> bool {
+    match field {
+        Option::Some(field) => {
+            let actual_transient = match field.space {
+                StorageSpace::Transient => true,
+                StorageSpace::Persistent => false,
+            }
+            actual_transient == transient && field.slot == slot
+        }
+        Option::None => false,
+    }
+}
+
+const fn check_packed_layout() -> bool {
+    let full = match parse_solidity_full<291, 96, 32, 16, 8, 4, 2, 2, 48, 24>(PACKED) {
+        Result::Ok(full) => full,
+        Result::Err(_) => return false,
+    }
+    let storage = match fold_storage(PACKED, full) {
+        Result::Ok(storage) => storage.descriptors,
+        Result::Err(_) => return false,
+    }
+    let entries = match describe_entries(PACKED, full.unit) {
+        Result::Ok(entries) => entries,
+        Result::Err(_) => return false,
+    }
+    let k = match logical(storage.logical[4]) {
+        LogicalAccess::Constant => true,
+        _ => false,
+    }
+    let imm = match logical(storage.logical[5]) {
+        LogicalAccess::Immutable => true,
+        _ => false,
+    }
+    let first = match entries.entries[0] {
+        Option::Some(entry) => entry.selector,
+        Option::None => return false,
+    }
+    let second = match entries.entries[1] {
+        Option::Some(entry) => entry.selector,
+        Option::None => return false,
+    }
+    let foo = sol("foo(uint256)")
+    let bar = sol("bar(uint256)")
+    storage.persistent_slots == 2 && storage.transient_slots == 1 &&
+    storage.physical_count == 3 && storage.logical_count == 7 &&
+    packed_at(storage.logical[0], 0, 0) &&
+    packed_at(storage.logical[1], 0, 160) &&
+    packed_at(storage.logical[2], 0, 224) &&
+    direct_at(storage.logical[3], 1) &&
+    k && imm &&
+    direct_at(storage.logical[6], 2) &&
+    word_at(storage.physical[0], false, 0) &&
+    word_at(storage.physical[1], false, 1) &&
+    word_at(storage.physical[2], true, 0) &&
+    entries.count == 2 &&
+    ((first == foo && second == bar) || (first == bar && second == foo))
+}
+
+const PACKED_LAYOUT_MATCHES: bool = check_packed_layout()
+
+#[test]
+fn classic_packed_layout_matches_parser() {
+    assert(PACKED_LAYOUT_MATCHES)
+}
