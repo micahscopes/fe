@@ -66,3 +66,42 @@ load measure.js and call measure with an object mapping inverse_tight,
 inverse_roomy and inverse_direct to their WGSL text, counts [1,64,1024,4096]
 and 12 repeats. Counts are rows. Reverse the key order and counts for
 the second run. Drop round zero before calculating medians.
+
+## A size-dependent choice in Fe
+
+The generic crossover function in parallel_plan fits a single switch
+from two measured cost curves. It uses exact integer arithmetic on
+linearly interpolated nanoseconds and preserves the first candidate at
+ties. It rejects missing prices, unordered knots, no switch and a second
+crossing. Fe CTFE computes the switch once. The Wasm choose_inverse
+export accepts the row count, returning a shader index in the low bit
+and the dispatch count above it. Zero refuses an unsupported size. It
+does not extrapolate outside 1 through 4,096 complete rows.
+
+Here both candidates use limb arithmetic. The second uses the CTFE
+scan plan at 96 words. The four calibration sizes above predict switching
+at 1,251 rows (20,016 elements). The native test checks all 4,096 sizes
+against direct interpolation, including the minimal dispatch extent.
+
+In two fresh browser runs, the selected kernel had the lower median
+device time at 10 of 11 held-out sizes in each run. The miss at 1,250
+rows persisted in both orders. The model predicts the resident GPU
+choice, not end-to-end latency. The measured gap at 1,250 rows was
+smaller than the resolution of the host measurements.
+
+| Rows | Direct µs | Batch µs | Fe choice | Selected dispatch µs |
+| ---: | ---: | ---: | --- | ---: |
+| 512 | 46.77 | 85.06 | Direct | 46.77 |
+| 1,216 | 85.72 | 86.36 | Direct | 85.70 |
+| 1,250 | 89.25 | 86.48 | Direct | 89.13 |
+| 1,251 | 90.81 | 86.50 | Batch | 86.40 |
+| 3,072 | 191.24 | 98.75 | Batch | 98.65 |
+
+For the two held-out runs, supply only inverse_direct and inverse_roomy,
+use counts [128,512,1152,1216,1250,1251,1280,1344,1536,2048,3072], 12
+repetitions and the base64-encoded nested Wasm as the fourth argument
+to measure. The selected dispatch uses the same pipelines as the two
+controls. Reverse the key and size order on the second run. Save all
+four JSON results and run check-crossover.py with the two calibration
+files followed by the two held-out files. It checks the calibration
+constants against the Fe source and independently recomputes the choice.

@@ -1,7 +1,17 @@
 // DevTools measurement fixture only. Supply emitted WGSL by entry name.
 // Every sample uploads inputs and reads all outputs, status, guard and timestamps.
-async function measure(shaders, counts = [1, 64, 1024, 4096], repeats = 11) {
+async function measure(shaders, counts = [1, 64, 1024, 4096], repeats = 11, planner = null) {
     const inverse = Object.keys(shaders).every(name => name.startsWith('inverse_'))
+    let choose
+    if (planner) {
+        if (!inverse || !shaders.inverse_direct || !shaders.inverse_roomy)
+            throw Error('Missing inversion candidates')
+        const {instance:{exports:fe}}=await WebAssembly.instantiate(
+            Uint8Array.from(atob(planner), c=>c.charCodeAt(0)),
+            {env:{__fe_revert(){throw Error('Fe trap')},sys_wasm_log_u64(){throw Error('unexpected log')}}})
+        choose=fe.choose_inverse
+        if (choose(0) || choose(4097) || choose(-1)) throw Error('unpriced launch')
+    }
     const adapter = await navigator.gpu.requestAdapter()
     const device = await adapter.requestDevice({requiredFeatures: ['timestamp-query']})
     const {vendor, architecture} = adapter.info
@@ -52,14 +62,27 @@ async function measure(shaders, counts = [1, 64, 1024, 4096], repeats = 11) {
             const read = buffer(bytes+24, U.MAP_READ | U.COPY_DST)
             const sentinel = new Uint32Array(words+1).fill(0xdeadbeef)
             const names = Object.keys(pipelines)
+            const selected = choose ? choose(count)>>>0 : 0
+            if (choose && !selected) throw Error('No calibrated plan')
+            const selectedName = selected&1 ? 'inverse_roomy' : 'inverse_direct'
+            if (choose) {
+                const lanes = selected&1 ? count : words
+                if ((selected>>>1)!==Math.ceil(lanes/64)) throw Error('wrong dispatch extent')
+                names.push('inverse_selected')
+            }
             const bind = (pipeline, index, buffers) => device.createBindGroup({
                 layout: pipeline.getBindGroupLayout(index),
                 entries: buffers.map((buffer,binding) => ({binding, resource: {buffer}})),
             })
-            const groups = names.map(n => [bind(pipelines[n],0,[input,output]),bind(pipelines[n],1,[status])])
+            const groups = names.map(n => {
+                const pipe = pipelines[n === 'inverse_selected' ? selectedName : n]
+                return [bind(pipe,0,[input,output]),bind(pipe,1,[status])]
+            })
             for (let round = 0; round <= repeats; round++) {
                 for (let j=0; j<names.length; j++) {
                     const i = (round+j)%names.length, name = names[i]
+                    const planned = name === 'inverse_selected'
+                    const kernel = planned ? selectedName : name
                     const t = performance.now()
                     device.queue.writeBuffer(input, 0, xs)
                     device.queue.writeBuffer(output, 0, sentinel)
@@ -68,10 +91,10 @@ async function measure(shaders, counts = [1, 64, 1024, 4096], repeats = 11) {
                     const pass = enc.beginComputePass({timestampWrites: {
                         querySet: queries, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1,
                     }})
-                    pass.setPipeline(pipelines[name])
+                    pass.setPipeline(pipelines[kernel])
                     pass.setBindGroup(0,groups[i][0])
                     pass.setBindGroup(1,groups[i][1])
-                    pass.dispatchWorkgroups(Math.ceil((name === 'inverse_direct' ? words : count)/64))
+                    pass.dispatchWorkgroups(planned ? selected>>>1 : Math.ceil((name === 'inverse_direct' ? words : count)/64))
                     pass.end()
                     enc.resolveQuerySet(queries,0,2,times,0)
                     enc.copyBufferToBuffer(times,0,read,0,16)
@@ -85,7 +108,7 @@ async function measure(shaders, counts = [1, 64, 1024, 4096], repeats = 11) {
                     const got = new Uint32Array(data,16)
                     if (got[words+1] || got[words] !== sentinel[words]) throw Error(name+' fault or guard')
                     for (let k=0;k<words;k++) if (got[k] !== want[k]) throw Error(name+' mismatch '+k)
-                    log.samples.push({name,count,round,ns:Number(end-begin),ms})
+                    log.samples.push({name,kernel,count,round,ns:Number(end-begin),ms})
                     read.unmap()
                 }
             }

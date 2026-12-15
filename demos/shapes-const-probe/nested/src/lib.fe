@@ -581,3 +581,44 @@ pub fn direct_cpu(_ input: std::wasm::HostText) -> u32 uses (log: mut std::wasm:
 pub fn batch_cpu(_ input: std::wasm::HostText) -> u32 uses (log: mut std::wasm::Log) {
     compare_inverses<BabyBear31<<Product<{INV_L.variant}> as Select>::Provider>, {INV_L.depth}>(input)
 }
+
+// One RDNA 3 calibration, rounded up to whole nanoseconds. Optimize the
+// resident kernel only. A row is 16 elements for all three providers.
+const INV_ROWS: [u32; 4] = [1,64,1024,4096]
+const INV_DIRECT_NS: [u32; 4] = [22483,23304,74720,251612]
+const INV_ROOMY_NS: [u32; 4] = [80111,85040,86101,108304]
+const INV_CROSS: u32 = parallel_plan::crossover<4>(INV_ROWS, INV_DIRECT_NS, INV_ROOMY_NS)
+static_assert(INV_CROSS != 0 && INV_L.variant == LARGE.variant)
+
+// Low bit identifies the shader. The other bits give its dispatch size.
+// Zero refuses an unmeasured size. Both kernels consume complete rows.
+pub fn inverse_launch(_ rows: u32) -> u32 {
+    if rows < INV_ROWS[0] || rows > INV_ROWS[3] { return 0 }
+    if rows < INV_CROSS { ((rows*16+63)/64)*2 }
+    else { ((rows+63)/64)*2+1 }
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn choose_inverse(_ rows: u32) -> u32 {
+    inverse_launch(rows)
+}
+
+#[test]
+fn inverse_crossover() {
+    assert(inverse_launch(0) == 0 && inverse_launch(4097) == 0)
+    for i in 1..4097 {
+        let rows: u32 = i.downcast_truncate()
+        let word = inverse_launch(rows)
+        let use_batch = word%2 == 1
+        let lanes = if use_batch { rows } else { rows*16 }
+        assert((word/2)*64 >= lanes && (word/2-1)*64 < lanes)
+        var j: usize = 1
+        while rows > INV_ROWS[j] { j += 1 }
+        let a = (INV_ROWS[j]-rows) as u64
+        let b = (rows-INV_ROWS[j-1]) as u64
+        let x = a*(INV_DIRECT_NS[j-1] as u64) + b*(INV_DIRECT_NS[j] as u64)
+        let y = a*(INV_ROOMY_NS[j-1] as u64) + b*(INV_ROOMY_NS[j] as u64)
+        assert(use_batch == (y < x))
+    }
+}
