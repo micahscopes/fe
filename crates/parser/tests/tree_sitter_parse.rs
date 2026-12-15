@@ -1786,6 +1786,16 @@ fn tree_sitter_agrees_on_message_variant_and_receiver_arm_quotations() {
     let mut parser = new_parser();
     let cases = [
         (
+            "const fn make() { quote recv_arms { Ping { x: y } } }",
+            &["recv_arm_list"][..],
+            0,
+        ),
+        (
+            "const fn make() { quote msg_variants { Ping { #[example] x: u256 } } }",
+            &["msg_variant_list"][..],
+            0,
+        ),
+        (
             "const fn make() { quote msg_variants {} }",
             &["msg_variant_list"][..],
             0,
@@ -1885,6 +1895,9 @@ fn recv_arms() {}"#,
         let mut found_spreads = 0;
         let mut pending = vec![tree.root_node()];
         while let Some(node) = pending.pop() {
+            if source.contains("Ping { x: y }") && node.kind() == "recv_arm" {
+                assert!(node.child_by_field_name("body").is_none(), "{source}");
+            }
             if node.kind() == "quote_expression"
                 && let Some(body) = node.child_by_field_name("body")
                 && matches!(body.kind(), "msg_variant_list" | "recv_arm_list")
