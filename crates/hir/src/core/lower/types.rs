@@ -1,21 +1,29 @@
 use common::ingot::IngotKind;
-use parser::ast::{self, prelude::*};
+use parser::ast::{self, GenericArgsOwner, prelude::*};
 
 use super::FileLowerCtxt;
 use crate::core::hir_def::{
-    AssocTypeGenericArg, AuthoredFieldType, AuthoredScope, Body, GenericArg, GenericArgListId,
-    IdentId, ItemKind, Partial, PathId, PathKind, QuotePlaceholderRole, TraitRefId, TupleTypeId,
-    TypeGenericArg, TypeId, TypeKind, TypeMode, params::ConstGenericArg,
+    AssocTypeGenericArg, AuthoredFieldType, AuthoredScope, Body, ElemOrigin, GenericArg,
+    GenericArgListId, IdentId, ItemKind, Partial, PathId, PathKind, QuotePlaceholderRole,
+    TraitRefId, TupleTypeId, TypeGenericArg, TypeId, TypeKind, TypeMode, params::ConstGenericArg,
+    types::kept_origins,
 };
 
 impl<'db> TypeId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Type) -> Self {
-        if ctxt.writer_side_types {
+        if ctxt.writer_side() {
             // Where the quotation is written a splice and the destination are
-            // not known: each is a placeholder named by its own text and held to
-            // the constraint that governs it, never a type the author did not write.
-            let role = if matches!(ast.kind(), ast::TypeKind::QuoteHole(_)) {
-                Some(QuotePlaceholderRole::Splice)
+            // not known: each is a placeholder named by its own text and of an
+            // open kind, never a type the author did not write. A splice records
+            // which hole it is, so that what its position expects of it can be
+            // kept with that hole.
+            let role = if let ast::TypeKind::QuoteHole(hole) = ast.kind() {
+                let hole_index = ctxt.writer_hole(hole.syntax().text_range());
+                Some(if hole.is_spread() {
+                    QuotePlaceholderRole::Spread { hole: hole_index }
+                } else {
+                    QuotePlaceholderRole::Splice { hole: hole_index }
+                })
             } else if starts_with_self(&ast) {
                 Some(QuotePlaceholderRole::Destination)
             } else {
@@ -47,7 +55,7 @@ impl<'db> TypeId<'db> {
                     let mut types = Vec::new();
                     Self::lower_ty_list_code(ctxt, &code, hole.syntax().text_range(), &mut types);
                     match types.pop() {
-                        Some(ty) => return ty,
+                        Some((ty, _)) => return ty,
                         None => TypeKind::Path(Partial::Absent),
                     }
                 }
@@ -82,10 +90,20 @@ impl<'db> TypeId<'db> {
                 TypeKind::Mode(mode, inner)
             }
 
-            ast::TypeKind::Path(ty) => {
-                let path = PathId::lower_ast_partial(ctxt, ty.path());
-                TypeKind::Path(path)
-            }
+            ast::TypeKind::Path(ty) => match ty.path().map(|path| captured_param(ctxt, &path)) {
+                Some(CapturedParam::Argument(frozen)) => return Self::thaw(ctxt, &frozen),
+                Some(CapturedParam::Extended) => {
+                    ctxt.record_generation_error(
+                        ty.syntax().text_range(),
+                        "a type parameter of the quotation's function cannot be extended with a path or generic arguments",
+                    );
+                    TypeKind::Path(Partial::Absent)
+                }
+                Some(CapturedParam::NotCaptured) | None => {
+                    let path = PathId::lower_ast_partial(ctxt, ty.path());
+                    TypeKind::Path(path)
+                }
+            },
 
             ast::TypeKind::Tuple(ty) => TypeKind::Tuple(TupleTypeId::lower_ast(ctxt, ty)),
 
@@ -114,18 +132,29 @@ impl<'db> TypeId<'db> {
         ast.map(|ast| Self::lower_ast(ctxt, ast)).into()
     }
 
-    /// Lowers one element of a type list into `out`: a type, or a list splice
-    /// `${..ts}`, which stands for each type of a `Code<TyList>`.
+    /// Lowers one element of a type list into `out`, with where it was written: a
+    /// type, or a list splice `${..ts}`, which stands for each type of a
+    /// `Code<TyList>`. `index` is the element's index in the list being lowered, or
+    /// `None` for an element of a fragment, which is written in the fragment's own
+    /// text.
     pub(super) fn lower_list_elem_into(
         ctxt: &mut FileLowerCtxt<'db>,
         elem: ast::Type,
-        out: &mut Vec<Self>,
+        index: Option<usize>,
+        out: &mut Vec<(Self, ElemOrigin<'db>)>,
     ) {
         if let ast::TypeKind::QuoteHole(hole) = elem.kind()
             && hole.is_spread()
         {
-            if ctxt.writer_side_types {
-                // Where the quotation is written a list has no elements yet.
+            if ctxt.writer_side() {
+                // Where the quotation is written a list has no length yet. Among
+                // the elements of a tuple it stands as one placeholder; an
+                // argument list records it instead and does not call this.
+                let origin = match index {
+                    Some(index) => ElemOrigin::Written(index),
+                    None => ElemOrigin::Spliced(ctxt.generated_member_syntax(elem.syntax())),
+                };
+                out.push((Self::lower_ast(ctxt, elem), origin));
                 return;
             }
             match ctxt.current_hole(hole.syntax().text_range()) {
@@ -138,7 +167,11 @@ impl<'db> TypeId<'db> {
                 ),
             }
         } else {
-            out.push(Self::lower_ast(ctxt, elem));
+            let origin = match index {
+                Some(index) => ElemOrigin::Written(index),
+                None => ElemOrigin::Spliced(ctxt.generated_member_syntax(elem.syntax())),
+            };
+            out.push((Self::lower_ast(ctxt, elem), origin));
         }
     }
 
@@ -148,7 +181,7 @@ impl<'db> TypeId<'db> {
         ctxt: &mut FileLowerCtxt<'db>,
         code: &common::generation::FrozenCode,
         origin_range: parser::TextRange,
-        out: &mut Vec<Self>,
+        out: &mut Vec<(Self, ElemOrigin<'db>)>,
     ) {
         use common::generation::{FrozenCode, FrozenCodeKind};
         match code {
@@ -168,9 +201,10 @@ impl<'db> TypeId<'db> {
                 producer_module,
                 producer_block,
                 holes,
+                captures,
                 ..
             } => {
-                let (quote, frame) = ctxt.resolve_quote_template(
+                let (quote, mut frame) = ctxt.resolve_quote_template(
                     quote_file,
                     *quote_range,
                     *producer_module,
@@ -178,10 +212,11 @@ impl<'db> TypeId<'db> {
                     true,
                     holes.clone(),
                 );
+                frame.captures = captures.clone();
                 ctxt.quote_frames.push(frame);
                 if let Some(list) = quote.type_list() {
                     for elem in list {
-                        Self::lower_list_elem_into(ctxt, elem, out);
+                        Self::lower_list_elem_into(ctxt, elem, None, out);
                     }
                 } else {
                     ctxt.record_generation_error(
@@ -199,14 +234,49 @@ impl<'db> TypeId<'db> {
     }
 }
 
+/// How a path written in a type fragment relates to the type parameters of the
+/// function that wrote the fragment.
+enum CapturedParam {
+    /// The path is exactly the name of a parameter: it stands for the argument
+    /// the function was instantiated with.
+    Argument(common::generation::FrozenTy),
+    /// The path starts with such a name and continues or has arguments.
+    Extended,
+    NotCaptured,
+}
+
+fn captured_param(ctxt: &FileLowerCtxt<'_>, path: &ast::Path) -> CapturedParam {
+    let mut segments = path.clone().into_iter();
+    let Some(first) = segments.next() else {
+        return CapturedParam::NotCaptured;
+    };
+    let Some(ast::PathSegmentKind::Ident(ident)) = first.kind() else {
+        return CapturedParam::NotCaptured;
+    };
+    let Some(frame) = ctxt.quote_frames.last() else {
+        return CapturedParam::NotCaptured;
+    };
+    let Some((_, frozen)) = frame.captures.iter().find(|(name, _)| name == ident.text()) else {
+        return CapturedParam::NotCaptured;
+    };
+    if segments.next().is_none() && first.generic_args().is_none() {
+        CapturedParam::Argument(frozen.clone())
+    } else {
+        CapturedParam::Extended
+    }
+}
+
 impl<'db> TupleTypeId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TupleType) -> Self {
         let mut elems = Vec::new();
-        for elem in ast {
-            TypeId::lower_list_elem_into(ctxt, elem, &mut elems);
+        for (index, elem) in ast.into_iter().enumerate() {
+            TypeId::lower_list_elem_into(ctxt, elem, Some(index), &mut elems);
         }
-        let elem_tys: Vec<Partial<TypeId<'db>>> = elems.into_iter().map(Partial::Present).collect();
-        TupleTypeId::new(ctxt.db(), elem_tys)
+        let (elem_tys, origins): (Vec<Partial<TypeId<'db>>>, Vec<_>) = elems
+            .into_iter()
+            .map(|(ty, origin)| (Partial::Present(ty), origin))
+            .unzip();
+        TupleTypeId::new(ctxt.db(), elem_tys, kept_origins(origins))
     }
 }
 
@@ -224,7 +294,7 @@ impl<'db> TraitRefId<'db> {
                 })];
                 if !shape.infers_ret() {
                     let ret = shape.ret_ty().map_or_else(
-                        || TupleTypeId::new(db, Vec::new()).to_ty(db),
+                        || TupleTypeId::plain(db, Vec::new()).to_ty(db),
                         |ty| TypeId::lower_ast(ctxt, ty),
                     );
                     args.push(GenericArg::AssocType(AssocTypeGenericArg {
@@ -235,7 +305,7 @@ impl<'db> TraitRefId<'db> {
                 }
                 ctxt.builtin_ingot_path(IngotKind::Core, "core")
                     .push_str(db, "functional")
-                    .push_str_args(db, name.text(), GenericArgListId::new(db, args, true))
+                    .push_str_args(db, name.text(), GenericArgListId::plain(db, args, true))
             }),
             None => ast.path().map(|ast| PathId::lower_ast(ctxt, ast)),
         };
@@ -406,7 +476,13 @@ fn bind_generic_arg_list_to_scope<'db>(
             GenericArg::Infer => GenericArg::Infer,
         })
         .collect();
-    GenericArgListId::new(db, new_args, args.is_given(db))
+    GenericArgListId::new(
+        db,
+        new_args,
+        args.is_given(db),
+        args.lists(db).clone(),
+        args.origins(db).clone(),
+    )
 }
 
 fn bind_trait_ref_to_scope<'db>(
@@ -473,7 +549,7 @@ fn bind_type_to_scope_with_params<'db>(
                         .into()
                 })
                 .collect();
-            TypeKind::Tuple(TupleTypeId::new(db, elems))
+            TypeKind::Tuple(TupleTypeId::new(db, elems, tuple_id.origins(db).clone()))
         }
         TypeKind::Array(elem, len) => TypeKind::Array(
             elem.to_opt()
@@ -543,7 +619,7 @@ impl<'db> TypeId<'db> {
                                     }
                                 })
                                 .collect();
-                            GenericArgListId::new(db, args, true)
+                            GenericArgListId::plain(db, args, true)
                         }
                     }
                 };
@@ -586,7 +662,7 @@ impl<'db> TypeId<'db> {
                     .iter()
                     .map(|elem| Partial::Present(Self::thaw(ctxt, elem)))
                     .collect::<Vec<_>>();
-                TypeKind::Tuple(TupleTypeId::new(db, elems))
+                TypeKind::Tuple(TupleTypeId::plain(db, elems))
             }
             FrozenTy::Array { elem, len } => TypeKind::Array(
                 Partial::Present(Self::thaw(ctxt, elem)),
@@ -635,7 +711,7 @@ impl<'db> GenericArgListId<'db> {
                 }),
             })
             .collect::<Vec<_>>();
-        Self::new(db, args, true)
+        Self::plain(db, args, true)
     }
 }
 

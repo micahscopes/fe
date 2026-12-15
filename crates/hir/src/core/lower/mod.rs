@@ -600,11 +600,13 @@ pub(super) struct FileLowerCtxt<'db> {
     pub(super) derive_header: Option<RequestSite>,
     pub(super) module_request: Option<RequestSite>,
     /// Set while the types of a `quote type { .. }` are lowered where the
-    /// quotation is written. Their splices and `Self` have no value there: each
-    /// stands for a unit type so the rest of the written type can be judged,
-    /// and carries no kind of its own (the kind is taken from the value, or
-    /// from the destination).
-    pub(super) writer_side_types: bool,
+    /// quotation is written, to the source range of every hole of the quotation
+    /// in source order. Their splices and `Self` have no value there: each
+    /// is a placeholder, so the rest of the written type can be judged, and
+    /// has an open kind (the kind is taken from the value, or from the
+    /// destination). A list splice has no length there: it leaves its argument
+    /// list open and is recorded by the list.
+    pub(super) writer_holes: Option<Vec<parser::TextRange>>,
 }
 
 /// A record named by a frozen reference, with its bound scope and shape.
@@ -889,7 +891,7 @@ impl<'db> FileLowerCtxt<'db> {
             quote_frames: Vec::new(),
             derive_header: None,
             module_request: None,
-            writer_side_types: false,
+            writer_holes: None,
         }
     }
 
@@ -904,8 +906,24 @@ impl<'db> FileLowerCtxt<'db> {
             quote_frames: Vec::new(),
             derive_header: None,
             module_request: None,
-            writer_side_types: false,
+            writer_holes: None,
         }
+    }
+
+    /// Whether the types of a quotation are being lowered where it is written.
+    pub(super) fn writer_side(&self) -> bool {
+        self.writer_holes.is_some()
+    }
+
+    /// The index among the holes of the quotation being written of the hole
+    /// at `range`. A hole the quotation does not list (it is refused elsewhere)
+    /// gets an index no hole has.
+    pub(super) fn writer_hole(&self, range: parser::TextRange) -> u16 {
+        self.writer_holes
+            .as_ref()
+            .and_then(|holes| holes.iter().position(|hole| *hole == range))
+            .and_then(|index| u16::try_from(index).ok())
+            .unwrap_or(u16::MAX)
     }
 
     pub(super) fn next_quote_frame_id(&mut self) -> usize {
@@ -1096,6 +1114,7 @@ impl<'db> FileLowerCtxt<'db> {
                 reported_open_names: rustc_hash::FxHashSet::default(),
                 destination_names: rustc_hash::FxHashSet::default(),
                 holes,
+                captures: Vec::new(),
             },
         )
     }

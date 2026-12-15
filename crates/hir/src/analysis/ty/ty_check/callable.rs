@@ -859,7 +859,7 @@ impl<'db> Callable<'db> {
             // selective: applying it to every call argument changes ordinary
             // inference and compile-time evaluation.
             let param_ty = param.shape.erased_ty(db);
-            let expected_hint = self
+            let mut expected_hint = self
                 .compile_time_string_literal_arg_expected(tc, hir_arg.expr, param_ty)
                 .or_else(|| {
                     matches!(
@@ -886,6 +886,39 @@ impl<'db> Callable<'db> {
                 }
                 if let Some(expectation) = self.closure_arg_expectation(tc, param_ty) {
                     tc.env.expect_closure(hir_arg.expr, expectation);
+                }
+            }
+            if !already_typed
+                && matches!(
+                    hir_arg.expr.data(db, tc.body()),
+                    Partial::Present(Expr::ItemQuote(..))
+                )
+                && tc
+                    .quote_syntax_node(hir_arg.expr)
+                    .is_some_and(|quote| quote.is_type_quote())
+            {
+                // `quote type { .. }` is one fragment or a list of them, as the
+                // operand it is given to asks. An operand of the call before it
+                // may already have settled which (`append(list, quote type { h })`
+                // with a `Code<TyList>` list): bind the earlier operands as for a
+                // closure, and hand the quotation the list it is to be, unless the
+                // parameter still leaves it open or asks for another category.
+                for (arg, param) in args.iter().zip(&params).skip(usize::from(has_receiver)) {
+                    let (given, expected) = (
+                        tc.normalize_ty(arg.expr_prop.ty),
+                        tc.normalize_ty(param.shape.erased_ty(db)),
+                    );
+                    let _ = tc.table.unify(given, expected);
+                }
+                let settled = tc.normalize_ty(param_ty).fold_with(db, &mut tc.table);
+                if matches!(
+                    crate::core::meta::code_kind_from_ty(db, settled),
+                    Some(
+                        common::generation::FrozenCodeKind::Ty
+                            | common::generation::FrozenCodeKind::TyList
+                    )
+                ) {
+                    expected_hint = Some(settled);
                 }
             }
             args.push(CallArg::from_hir_arg(

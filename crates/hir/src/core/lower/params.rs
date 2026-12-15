@@ -2,32 +2,46 @@ use parser::{SyntaxKind, ast, ast::prelude::*};
 
 use super::FileLowerCtxt;
 use crate::core::hir_def::{
-    Body, BodyKind, IdentId, Partial, TrackedItemVariant, TypeId, TypeKind, TypeMode, params::*,
+    Body, BodyKind, ElemOrigin, IdentId, Partial, TrackedItemVariant, TypeId, TypeKind, TypeMode,
+    params::*, types::kept_origins,
 };
 
 impl<'db> GenericArgListId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::GenericArgList) -> Self {
         let mut args = Vec::new();
-        for arg in ast {
+        let mut origins = Vec::new();
+        let mut lists = Vec::new();
+        for (index, arg) in ast.into_iter().enumerate() {
             // `${..ts}` stands for each type of a `Code<TyList>`.
             if let ast::GenericArgKind::Type(type_arg) = arg.kind()
                 && let Some(ty) = type_arg.ty()
-                && matches!(ty.kind(), ast::TypeKind::QuoteHole(hole) if hole.is_spread())
+                && let ast::TypeKind::QuoteHole(hole) = ty.kind()
+                && hole.is_spread()
             {
+                if ctxt.writer_side() {
+                    // Where a quotation is written the list has no length yet: the
+                    // list records the splice and what stands before it, instead of
+                    // reading the splice as no argument.
+                    use parser::ast::prelude::AstNode;
+                    let hole = ctxt.writer_hole(hole.syntax().text_range());
+                    lists.push((u16::try_from(args.len()).unwrap_or(u16::MAX), hole));
+                    continue;
+                }
                 let mut tys = Vec::new();
-                TypeId::lower_list_elem_into(ctxt, ty, &mut tys);
-                args.extend(tys.into_iter().map(|ty| {
-                    GenericArg::Type(TypeGenericArg {
+                TypeId::lower_list_elem_into(ctxt, ty, Some(index), &mut tys);
+                for (ty, origin) in tys {
+                    args.push(GenericArg::Type(TypeGenericArg {
                         ty: Partial::Present(ty),
-                    })
-                }));
+                    }));
+                    origins.push(origin);
+                }
             } else {
                 args.push(GenericArg::lower_ast(ctxt, arg));
+                origins.push(ElemOrigin::Written(index));
             }
         }
-        Self::new(ctxt.db(), args, true)
+        Self::new(ctxt.db(), args, true, lists, kept_origins(origins))
     }
-
     pub(super) fn lower_ast_opt(
         ctxt: &mut FileLowerCtxt<'db>,
         ast: Option<ast::GenericArgList>,

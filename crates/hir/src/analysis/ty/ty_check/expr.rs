@@ -634,17 +634,29 @@ impl<'db> TyChecker<'db> {
                             for diag in errors {
                                 self.push_diag(diag);
                             }
-                        } else {
+                        } else if !hir_ty.has_open_args(self.db) {
                             // The twin of a handwritten `type S = Option`: the code and
                             // the kinds are the same, the expected kind being the one
-                            // `fragment_kind_admitted` admits.
+                            // `fragment_kind_admitted` admits. A type with a list splice
+                            // in an argument list has the kind its expansion gives it,
+                            // judged where it is spliced.
                             let given =
                                 crate::core::meta::written_ty(self.db, self.env.scope(), hir_ty);
-                            if !given.has_invalid(self.db)
-                                && !crate::core::meta::fragment_kind_admitted(
-                                    &crate::core::meta::freeze_kind(given.kind(self.db)),
+                            // The type as a whole is judged by the kind `fragment_kind_admitted`
+                            // admits. A type parameter of this function is judged by the position
+                            // it stands at, as in any written type, and that is done above by the
+                            // ordinary check: a constructor parameter is a valid argument of a
+                            // constructor position and is not a standalone fragment. A bare
+                            // parameter is the whole type and is judged by its declared kind here,
+                            // once, whether or not the function is ever instantiated.
+                            let admitted = |ty: TyId<'db>| {
+                                crate::core::meta::fragment_kind_admitted(
+                                    &crate::core::meta::freeze_kind(ty.kind(self.db)),
                                 )
-                            {
+                            };
+                            let offending =
+                                (!given.has_invalid(self.db) && !admitted(given)).then_some(given);
+                            if let Some(given) = offending {
                                 refused = true;
                                 self.push_diag(TyDiagCollection::from(
                                     TyLowerDiag::InvalidTypeArgKind {
@@ -6994,7 +7006,7 @@ impl<'db> TyChecker<'db> {
 
     /// The syntax of the quotation `expr`, in the module that holds the text
     /// of the body: a generated body's text is its producer's.
-    fn quote_syntax_node(&self, expr: ExprId) -> Option<parser::ast::QuoteExpr> {
+    pub(super) fn quote_syntax_node(&self, expr: ExprId) -> Option<parser::ast::QuoteExpr> {
         use parser::ast::{self, prelude::*};
         let body = self.env.body();
         let crate::span::HirOrigin::Raw(ptr) =

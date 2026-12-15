@@ -120,9 +120,11 @@ fn lower_hir_ty_impl<'db>(
         }
         HirTyKind::Never => TyId::never(db),
         HirTyKind::AuthoredField(field) => lower_authored_field(db, *field, scope, lowering_cx),
-        HirTyKind::QuotePlaceholder(name, role) => {
-            TyParam::quote_placeholder(*name, crate::core::meta::placeholder_kind(*role), scope)
-                .ty(db)
+        // Open where the quotation is written: only the position that applies
+        // the placeholder constrains it, and the kind the value gives it is
+        // judged against the position the hole mapping recorded.
+        HirTyKind::QuotePlaceholder(name, _) => {
+            TyParam::quote_placeholder(*name, Kind::Any, scope).ty(db)
         }
     };
     // A `#[view]` type exists only behind accesses, never inside a value.

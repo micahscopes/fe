@@ -42,8 +42,9 @@ pub struct Where {}
 /// An ordered list of field initializer expressions for `construct` and
 /// `construct_variant`.
 pub struct Init {}
-/// A type fragment: type syntax of kind `*` whose names resolve where it was
-/// written. Built by `quote type { .. }`; a `core::meta::Type` handle may stand
+/// A type fragment: type syntax whose names resolve where it was written. Only
+/// kind `*` is admitted today; the position a fragment is spliced at must take
+/// its kind. Built by `quote type { .. }`; a `core::meta::Type` handle may stand
 /// in its place, never the reverse.
 pub struct Ty {}
 /// An ordered list of type fragments, spliced into a type list as `${..xs}`.

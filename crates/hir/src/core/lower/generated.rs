@@ -32,6 +32,9 @@ pub(crate) struct ActiveQuoteFrame<'db> {
     /// the fragment is spliced, so they are not resolved at the producer.
     pub(super) destination_names: rustc_hash::FxHashSet<String>,
     pub(super) holes: Vec<(parser::TextRange, FrozenHoleValue)>,
+    /// The type arguments a generic function was instantiated with, by the
+    /// names of its type parameters, for a type quotation written in it.
+    pub(super) captures: Vec<(String, common::generation::FrozenTy)>,
 }
 
 impl<'db> ActiveQuoteFrame<'db> {

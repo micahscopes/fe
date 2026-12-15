@@ -350,9 +350,11 @@ const fn nested() -> Code<Ty> { quote type { Pair2<Option, u8> } }
 }
 
 #[test]
-fn a_placeholder_is_named_by_its_source_text_and_never_by_an_invented_unit() {
-    // A splice or `Self` is not known where the quotation is written. It is held
-    // to the constraint that governs it, and an error names it as written.
+fn a_placeholder_is_open_where_written_and_never_an_invented_unit() {
+    // A splice or `Self` is not known where the quotation is written, so it has no
+    // kind of its own there: it fits any position, a constructor's or a `*`'s, and the
+    // position is held to the value where the value is known (the hole mapping).
+    // Nothing is refused for the kind of a placeholder, and nothing names a unit.
     let source = r#"
 use core::meta::{Code, Ty, TyList, Type}
 
@@ -367,7 +369,7 @@ const fn splice_in_star() -> Code<Ty> { quote type { Option<Self> } }
 const fn qualified_destination() -> Code<Ty> { quote type { <Self as Shape>::Elem } }
 const fn qualified_in_list(_ h: Type) -> Code<TyList> { quote type { <${h} as Shape>::Elem, Self } }
 "#;
-    let diags = diags_of(
+    for (name, text) in diags_of(
         source,
         &[
             "splice_as_constructor",
@@ -378,19 +380,230 @@ const fn qualified_in_list(_ h: Type) -> Code<TyList> { quote type { <${h} as Sh
             "qualified_destination",
             "qualified_in_list",
         ],
-    );
-    let names = ["${h}", "${t}", "Self", "Self::Elem"];
-    for ((name, text), written) in diags.iter().take(4).zip(names) {
-        assert_eq!(text.matches("error[3-0001]").count(), 1, "{name}: {text}");
-        assert!(
-            text.contains(&format!(
-                "expected `(* -> *)` kind, but `{written}` has `*` kind"
-            )),
-            "{name}: {text}"
-        );
-        assert!(!text.contains("`()`"), "{name}: {text}");
-    }
-    for (name, text) in diags.iter().skip(4) {
+    ) {
         assert!(text.is_empty(), "{name}: {text}");
+    }
+}
+
+#[test]
+fn a_hole_fits_any_position_where_written_but_what_is_written_around_it_is_judged() {
+    // The same splice is accepted at a position of kind `*`, of kind `* -> *`, in a
+    // tuple, after a list splice and twice in one quotation: its kind is not known
+    // where the quotation is written. The types written next to it are still checked
+    // there, once: a name that does not exist, and an application the handwritten
+    // twin refuses.
+    let source = r#"
+use core::meta::{Code, Ty, TyList, Type}
+
+struct Pair2<A, B> { first: A, second: B }
+struct Hk<F, U> where F: * -> * { val: F<U> }
+struct Q<A, F> where F: * -> * { a: A, f: F<u8> }
+
+const fn at_star(_ h: Type) -> Code<Ty> { quote type { Pair2<${h}, u8> } }
+const fn at_constructor(_ h: Type) -> Code<Ty> { quote type { Hk<${h}, u8> } }
+const fn in_tuple(_ t: Code<Ty>) -> Code<Ty> { quote type { (u8, ${t}) } }
+const fn list_in_tuple(_ ts: Code<TyList>) -> Code<Ty> { quote type { (u8, ${..ts}) } }
+const fn after_list(_ ts: Code<TyList>, _ h: Type) -> Code<Ty> { quote type { Q<${..ts}, ${h}> } }
+const fn at_both(_ h: Type) -> Code<Ty> { quote type { Pair2<${h}, Hk<${h}, u8>> } }
+const fn unknown_beside(_ h: Type) -> Code<Ty> { quote type { Pair2<${h}, NoSuchType> } }
+const fn wrong_beside(_ h: Type) -> Code<Ty> { quote type { Pair2<${h}, Hk<u8, u8>> } }
+"#;
+    for (name, text) in diags_of(
+        source,
+        &[
+            "at_star",
+            "at_constructor",
+            "in_tuple",
+            "list_in_tuple",
+            "after_list",
+            "at_both",
+            "unknown_beside",
+            "wrong_beside",
+        ],
+    ) {
+        match name.as_str() {
+            "unknown_beside" => {
+                assert_eq!(text.matches("error[").count(), 1, "{name}: {text}");
+                assert_eq!(text.matches("error[2-0002]").count(), 1, "{name}: {text}");
+            }
+            "wrong_beside" => {
+                assert_eq!(text.matches("error[").count(), 1, "{name}: {text}");
+                assert_eq!(text.matches("error[3-0001]").count(), 1, "{name}: {text}");
+            }
+            _ => assert!(text.is_empty(), "{name}: {text}"),
+        }
+    }
+}
+
+#[test]
+fn a_list_splice_in_a_written_type_leaves_arity_and_kind_to_its_expansion() {
+    // A list splice has no length where the quotation is written. The types that
+    // hold it are not judged for arity or kind there (their expansion is, where it is
+    // spliced); every other part of the written type is.
+    let source = r#"
+use core::meta::{Code, Ty, TyList}
+
+struct Pair2<A, B> { first: A, second: B }
+struct Hk<F, U> where F: * -> * { val: F<U> }
+
+const fn all(_ ts: Code<TyList>) -> Code<Ty> { quote type { Pair2<${..ts}> } }
+const fn leading(_ ts: Code<TyList>) -> Code<Ty> { quote type { Pair2<u8, ${..ts}> } }
+const fn trailing(_ ts: Code<TyList>) -> Code<Ty> { quote type { Pair2<${..ts}, bool> } }
+const fn in_list(_ ts: Code<TyList>) -> Code<TyList> { quote type { u8, Pair2<${..ts}>, bool } }
+const fn as_argument(_ ts: Code<TyList>) -> Code<Ty> { quote type { Option<Pair2<${..ts}>> } }
+const fn in_tuple(_ ts: Code<TyList>) -> Code<Ty> { quote type { (Pair2<${..ts}>, u8) } }
+const fn as_constructor(_ ts: Code<TyList>) -> Code<Ty> { quote type { Hk<Pair2<${..ts}>, u8> } }
+const fn unused(_ ts: Code<TyList>) { let _: Code<Ty> = quote type { Pair2<${..ts}> } }
+const fn unknown_argument(_ ts: Code<TyList>) -> Code<Ty> { quote type { Pair2<NoSuchType, ${..ts}> } }
+const fn unknown_head(_ ts: Code<TyList>) -> Code<Ty> { quote type { NoSuchPair<${..ts}> } }
+const fn unknown_nested(_ ts: Code<TyList>) -> Code<Ty> {
+    quote type { Option<Pair2<NoSuchType, ${..ts}>> }
+}
+const fn handwritten_constructor() -> Code<Ty> { quote type { Pair2<u8> } }
+"#;
+    let names = [
+        "all",
+        "leading",
+        "trailing",
+        "in_list",
+        "as_argument",
+        "in_tuple",
+        "as_constructor",
+        "unused",
+        "unknown_argument",
+        "unknown_head",
+        "unknown_nested",
+        "handwritten_constructor",
+    ];
+    for (name, text) in diags_of(source, &names) {
+        match name.as_str() {
+            "unknown_argument" | "unknown_head" | "unknown_nested" => {
+                assert_eq!(text.matches("error[").count(), 1, "{name}: {text}");
+                assert_eq!(text.matches("error[2-0002]").count(), 1, "{name}: {text}");
+            }
+            // With no list splice the arity is known: a constructor is refused.
+            "handwritten_constructor" => {
+                assert_eq!(text.matches("error[3-0001]").count(), 1, "{name}: {text}");
+            }
+            _ => assert!(text.is_empty(), "{name}: {text}"),
+        }
+    }
+}
+
+#[test]
+fn an_inline_type_quotation_takes_the_list_category_its_operands_settled() {
+    // `append(list, quote type { .. })`: the first operand settles `K`, so the
+    // quotation is a list of one element. Where nothing has settled it, the
+    // quotation keeps its meaning as one fragment, and a list of another category
+    // is refused as before.
+    let source = r#"
+use core::meta::{Code, Item, Ty, TyList, Type, append}
+
+const fn grow(_ list: Code<TyList>, _ h: Type) -> Code<TyList> {
+    append(list, quote type { ${h} })
+}
+const fn grow_written(_ list: Code<TyList>) -> Code<TyList> {
+    append(list, quote type { (u8, bool) })
+}
+const fn grow_twice(_ list: Code<TyList>, _ h: Type) -> Code<TyList> {
+    append(append(list, quote type { ${h} }), quote type { u8 })
+}
+const fn grow_given(_ list: Code<TyList>, _ h: Type) -> Code<TyList> {
+    append<TyList>(list, quote type { ${h} })
+}
+const fn annotated(_ list: Code<TyList>, _ h: Type) -> Code<TyList> {
+    let one: Code<TyList> = quote type { ${h} }
+    append(list, one)
+}
+const fn scalar(_ h: Type) -> Code<Ty> { quote type { ${h} } }
+const fn scalar_inferred(_ h: Type) -> Code<Ty> {
+    let one = quote type { ${h} }
+    one
+}
+const fn wrong_list(_ items: Code<Item>, _ h: Type) -> Code<Item> {
+    append(items, quote type { ${h} })
+}
+"#;
+    let names = [
+        "grow",
+        "grow_written",
+        "grow_twice",
+        "grow_given",
+        "annotated",
+        "scalar",
+        "scalar_inferred",
+        "wrong_list",
+    ];
+    for (name, text) in diags_of(source, &names) {
+        if name == "wrong_list" {
+            assert_eq!(text.matches("error[").count(), 1, "{name}: {text}");
+            assert!(
+                text.contains("expected `Code<Item>`, but `Code<Ty>` is given"),
+                "{name}: {text}"
+            );
+        } else {
+            assert!(text.is_empty(), "{name}: {text}");
+        }
+    }
+}
+
+#[test]
+fn the_arguments_before_a_list_splice_are_judged_at_the_quotation_even_when_unused() {
+    // What is statically known is judged where the quotation is written, once, used or
+    // not: a constructor where an ordinary type is needed, and more arguments than the
+    // constructor takes, before the list splice. What depends on the expansion (the final
+    // arity, the result kind, and any argument after the splice) is judged where the
+    // fragment is spliced, as for the handwritten twin.
+    let source = r#"
+use core::meta::{Code, Ty, TyList}
+
+struct Pair2<A, B> { first: A, second: B }
+struct Hk<F, U> where F: * -> * { val: F<U> }
+struct Q<A, F> where F: * -> * { a: A, f: F<u8> }
+
+const fn unused_wrong_prefix(_ xs: Code<TyList>) { let _: Code<Ty> = quote type { Pair2<Option, ${..xs}> } }
+const fn returned_wrong_prefix(_ xs: Code<TyList>) -> Code<Ty> { quote type { Pair2<Option, ${..xs}> } }
+const fn second_wrong_prefix(_ xs: Code<TyList>) -> Code<Ty> { quote type { Pair2<u8, Option, ${..xs}> } }
+const fn nested_wrong_prefix(_ xs: Code<TyList>) -> Code<Ty> { quote type { Option<Pair2<Option, ${..xs}>> } }
+const fn tuple_wrong_prefix(_ xs: Code<TyList>) -> Code<Ty> { quote type { (Pair2<Option, ${..xs}>, u8) } }
+const fn too_many_in_prefix(_ xs: Code<TyList>) -> Code<Ty> { quote type { Pair2<u8, u8, u8, ${..xs}> } }
+const fn constructor_where_one_is_taken(_ xs: Code<TyList>) -> Code<Ty> { quote type { Hk<Option, ${..xs}> } }
+const fn star_prefix(_ xs: Code<TyList>) -> Code<Ty> { quote type { Q<u8, ${..xs}> } }
+const fn after_the_splice(_ xs: Code<TyList>) -> Code<Ty> { quote type { Pair2<${..xs}, Option> } }
+const fn only_the_splice(_ xs: Code<TyList>) -> Code<Ty> { quote type { Pair2<${..xs}> } }
+"#;
+    for (name, text) in diags_of(
+        source,
+        &[
+            "unused_wrong_prefix",
+            "returned_wrong_prefix",
+            "second_wrong_prefix",
+            "nested_wrong_prefix",
+            "tuple_wrong_prefix",
+            "too_many_in_prefix",
+            "constructor_where_one_is_taken",
+            "star_prefix",
+            "after_the_splice",
+            "only_the_splice",
+        ],
+    ) {
+        match name.as_str() {
+            "unused_wrong_prefix"
+            | "returned_wrong_prefix"
+            | "second_wrong_prefix"
+            | "nested_wrong_prefix"
+            | "tuple_wrong_prefix" => {
+                assert_eq!(text.matches("error[").count(), 1, "{name}: {text}");
+                assert_eq!(text.matches("error[3-0001]").count(), 1, "{name}: {text}");
+                assert!(
+                    text.contains("`Option` has `(* -> *)` kind"),
+                    "the constructor is named, {name}: {text}"
+                );
+            }
+            "too_many_in_prefix" => {
+                assert_eq!(text.matches("error[").count(), 1, "{name}: {text}");
+            }
+            _ => assert!(text.is_empty(), "{name}: {text}"),
+        }
     }
 }

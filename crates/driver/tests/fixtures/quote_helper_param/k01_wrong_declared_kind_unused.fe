@@ -1,0 +1,4 @@
+use core::meta::{Code, Ty}
+const fn never_used<F: * -> *>() -> Code<Ty> {
+    quote type { F }
+}

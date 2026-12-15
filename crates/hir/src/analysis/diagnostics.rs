@@ -6857,7 +6857,7 @@ impl DiagnosticVoucher for TraitConstraintDiag<'_> {
                 // another module) is unactionable noise, so we keep just the
                 // primary goal in that case.
                 let visible_unsat = unsat_subgoal.filter(|unsat| {
-                    let Some(from_scope) = span.scope() else {
+                    let Some(from_scope) = span.scope(db) else {
                         return true;
                     };
                     is_scope_visible_from(db, unsat.def(db).scope(), from_scope)

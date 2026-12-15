@@ -36,8 +36,9 @@ pub enum FrozenTyKind {
     /// A constructor: `param -> result`.
     Arrow(Box<FrozenTyKind>, Box<FrozenTyKind>),
     /// The kind of the destination's own `Self` or of one of its associated
-    /// types. It is known only where the fragment is spliced, so the
-    /// destination decides it.
+    /// types, or of a written type with a list splice in an argument list
+    /// (`Pair<${..ts}>`), whose arity is that of the list it is given. It is
+    /// known only where the fragment is spliced, so the destination decides it.
     Destination,
     /// A kind this representation does not model yet (for example a
     /// constructor over a constant, or an invalid type).
@@ -207,6 +208,12 @@ pub enum FrozenCode {
         /// as a type or an unmarked splice, in order. A spread element contributes
         /// the kinds carried by the list it splices.
         elem_kinds: Vec<FrozenTyKind>,
+        /// For `Ty` and `TyList` quotations written in a generic function: each
+        /// type parameter of that function that the written types name, with the
+        /// type argument the function was instantiated with. A path that is
+        /// exactly such a name stands for the argument where the fragment is
+        /// lowered; every other name resolves where the quotation was written.
+        captures: Vec<(String, FrozenTy)>,
     },
     Empty {
         kind: FrozenCodeKind,
@@ -667,6 +674,7 @@ mod tests {
             producer_block: None,
             holes: Vec::new(),
             elem_kinds: Vec::new(),
+            captures: Vec::new(),
         };
         let plans = [
             FrozenGenerationRequest::complete(url.clone(), header, code(11), code(12)),

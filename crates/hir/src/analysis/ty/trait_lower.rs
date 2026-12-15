@@ -1174,6 +1174,7 @@ pub mod numbers with (Provider)
                     producer_block: None,
                     holes: Vec::new(),
                     elem_kinds: Vec::new(),
+                    captures: Vec::new(),
                 },
             )],
         );

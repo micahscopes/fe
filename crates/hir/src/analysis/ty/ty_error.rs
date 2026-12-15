@@ -657,18 +657,38 @@ impl<'db> WrittenTyChecker<'_, 'db> {
         if self.diags.len() > errors_before {
             return;
         }
+        // A list splice in an argument list has no length where a quotation is
+        // written, so what the types around it make of its final arity and its
+        // result kind is judged where it is expanded. What is statically known is
+        // judged here, once, used or not: the arguments written before the splice.
+        // Everything else in the type is checked here as for any type.
+        if hir_ty.has_open_args(self.db) {
+            self.check_static_prefix(ctxt, hir_ty);
+            return;
+        }
 
         let span: DynLazySpan<'db> = ctxt.span().unwrap().into();
+        self.report_invalid_ty(ty, span.clone());
+
+        // A type is checked further only when nothing inside it was reported.
+        if ty.has_invalid(self.db) || self.diags.len() > errors_before {
+            return;
+        }
+        if ty.has_projection(self.db) {
+            self.check_normalized(ty, ctxt.scope(), span);
+        }
+    }
+
+    /// Reports why `ty` is invalid, at `span`, once.
+    fn report_invalid_ty(&mut self, ty: TyId<'db>, span: DynLazySpan<'db>) {
         match ty.data(self.db) {
             TyData::TyApp(base, _) if matches!(base.data(self.db), TyData::Invalid(..)) => {
                 let TyData::Invalid(cause) = base.data(self.db) else {
                     unreachable!()
                 };
-                self.push_opt_diag(diag_from_invalid_cause(span.clone(), cause));
+                self.push_opt_diag(diag_from_invalid_cause(span, cause));
             }
-            TyData::Invalid(cause) => {
-                self.push_opt_diag(diag_from_invalid_cause(span.clone(), cause))
-            }
+            TyData::Invalid(cause) => self.push_opt_diag(diag_from_invalid_cause(span, cause)),
             _ => {
                 // The span of a diag found here will cover the current type, not the nested
                 // type. For example:
@@ -679,18 +699,51 @@ impl<'db> WrittenTyChecker<'_, 'db> {
                 // We could match other TyId structures manually to refine the spans
                 // for common error cases.
                 if ty.has_invalid(self.db) {
-                    self.push_opt_diag(emit_invalid_ty_error(self.db, ty, span.clone()))
+                    self.push_opt_diag(emit_invalid_ty_error(self.db, ty, span))
                 }
             }
         }
+    }
 
-        // A type is checked further only when nothing inside it was reported.
-        if ty.has_invalid(self.db) || self.diags.len() > errors_before {
+    /// Judges the arguments of a written application that stand before its first
+    /// list splice, as the handwritten application with only those arguments is
+    /// judged: a constructor where an ordinary type is needed, and more arguments
+    /// than the constructor takes, are refused here with the ordinary diagnostic,
+    /// even when the fragment is never used. A prefix that leaves the application
+    /// partial is not an error: the list splice supplies the rest where it is
+    /// expanded, and the final arity and the result kind are judged there.
+    fn check_static_prefix(
+        &mut self,
+        ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>,
+        hir_ty: TypeId<'db>,
+    ) {
+        let db = self.db;
+        let TypeKind::Path(path) = hir_ty.data(db) else {
+            return;
+        };
+        let Some(path) = path.to_opt() else {
+            return;
+        };
+        let args = path.generic_args(db);
+        let Some(&(before_list, _)) = args.lists(db).first() else {
+            return;
+        };
+        let before_list = usize::from(before_list);
+        if before_list == 0 {
             return;
         }
-        if ty.has_projection(self.db) {
-            self.check_normalized(ty, ctxt.scope(), span);
-        }
+        let prefix = GenericArgListId::given(db, args.data(db)[..before_list].to_vec());
+        let Some(prefix_path) = path.with_generic_args(db, prefix) else {
+            return;
+        };
+        let prefix_ty = TypeId::new(db, TypeKind::Path(Partial::Present(prefix_path)));
+        // As a type argument is lowered, so that a constructor keeps its own kind
+        // and a partial application is not an error.
+        let lowered = crate::core::meta::written_ty(db, ctxt.scope(), prefix_ty);
+        let Some(span) = ctxt.span() else {
+            return;
+        };
+        self.report_invalid_ty(lowered, span.into());
     }
 
     fn push_opt_diag(&mut self, diag: Option<TyDiagCollection<'db>>) {

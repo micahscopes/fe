@@ -1718,7 +1718,8 @@ fn find_written_path<'db, R>(
                 db,
                 elem.to_opt()?,
                 TypePosition::Type,
-                span.clone().map(|span| span.into_tuple_type().elem_ty(idx)),
+                span.clone()
+                    .map(|span| elems.elem_span(db, span.into_tuple_type(), idx)),
                 walk,
                 visit,
             )
@@ -1785,15 +1786,12 @@ fn find_segment_written_path<'db, R>(
             PathKind::Ident { .. }
             | PathKind::BoundIngot { .. }
             | PathKind::BoundItem { .. }
-            | PathKind::InScope { .. } => segment
-                .generic_args(db)
-                .data(db)
-                .iter()
-                .enumerate()
-                .find_map(|(idx, arg)| {
+            | PathKind::InScope { .. } => {
+                let args = segment.generic_args(db);
+                args.data(db).iter().enumerate().find_map(|(idx, arg)| {
                     let span = segment_span
                         .clone()
-                        .map(|span| span.generic_args().arg(idx));
+                        .map(|span| args.arg_span(db, span.generic_args(), idx));
                     let (ty, position, span) = match arg {
                         GenericArg::Type(arg) => (
                             arg.ty,
@@ -1808,7 +1806,8 @@ fn find_segment_written_path<'db, R>(
                         _ => return None,
                     };
                     find_written_path(db, ty.to_opt()?, position, span, walk, visit)
-                }),
+                })
+            }
         }
     })
 }

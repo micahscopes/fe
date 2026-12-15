@@ -1410,3 +1410,276 @@ fn tree_sitter_agrees_on_declaration_list_quotations() {
         assert!(!parse_errors(&mut parser, source).is_empty(), "{source}");
     }
 }
+
+/// The positions that the compiler's parser accepts a list splice in, each
+/// named by the tree-sitter node that holds the splice.
+fn parser_splice_positions(source: &str) -> Vec<&'static str> {
+    use fe_parser::{SyntaxKind, SyntaxNode};
+    let (green, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+    assert!(errors.is_empty(), "{source}: {errors:?}");
+    SyntaxNode::new_root(green)
+        .descendants()
+        .filter(|node| {
+            matches!(
+                node.kind(),
+                SyntaxKind::QuoteHoleExpr
+                    | SyntaxKind::QuoteHoleType
+                    | SyntaxKind::QuoteHole
+                    | SyntaxKind::QuoteHoleArm
+            ) && node
+                .children_with_tokens()
+                .any(|element| element.kind() == SyntaxKind::Dot2)
+        })
+        .map(|node| match node.parent().map(|parent| parent.kind()) {
+            Some(SyntaxKind::TupleType) => "tuple_type",
+            Some(SyntaxKind::TypeGenericArg) => "generic_arg_list",
+            Some(SyntaxKind::TupleExpr) => "tuple_expression",
+            Some(SyntaxKind::CallArg) => "call_arg",
+            Some(SyntaxKind::MatchArmList) => "match_arm_list",
+            Some(SyntaxKind::WhereClause) => "where_clause",
+            Some(SyntaxKind::QuoteItemList) => "quote_items",
+            Some(SyntaxKind::QuoteTypeList) => "quote_type_list",
+            other => panic!("{source}: a list splice in {other:?}"),
+        })
+        .collect()
+}
+
+/// The same positions as tree-sitter reads them, in source order. A list
+/// splice among quoted items is an expression statement of the item list.
+fn tree_sitter_splice_positions(parser: &mut Parser, source: &str) -> Vec<String> {
+    fn visit(node: tree_sitter::Node, positions: &mut Vec<String>) {
+        if node.kind() == "quote_splice" && node.child_by_field_name("spread").is_some() {
+            let parent = node.parent().expect("a splice has a parent");
+            let holder = if parent.kind() == "expression_statement" {
+                parent.parent().expect("a statement has a parent")
+            } else {
+                parent
+            };
+            positions.push(holder.kind().to_string());
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            visit(child, positions);
+        }
+    }
+    let errors = parse_errors(parser, source);
+    assert!(errors.is_empty(), "{source}: {errors:?}");
+    let tree = parser.parse(source, None).unwrap();
+    let mut positions = Vec::new();
+    visit(tree.root_node(), &mut positions);
+    positions
+}
+
+#[test]
+fn tree_sitter_holds_a_list_splice_in_the_positions_the_parser_accepts() {
+    let mut parser = new_parser();
+    for (source, expected) in [
+        (
+            "const fn m() { quote { type S = (u8, ${..ts}) } }",
+            vec!["tuple_type"],
+        ),
+        (
+            "const fn m() { quote { type S = Pair<${..ts}> } }",
+            vec!["generic_arg_list"],
+        ),
+        (
+            "const fn m() { quote { fn f() { h<${..ts}>(1) } } }",
+            vec!["generic_arg_list"],
+        ),
+        (
+            "const fn m() { quote { fn f<T: Tr<${..ts}>>() {} } }",
+            vec!["generic_arg_list"],
+        ),
+        (
+            "const fn m() { quote { fn f<F: Fn(${..ts}) -> u8>() {} } }",
+            vec!["tuple_type"],
+        ),
+        (
+            "const fn m() { quote { const fn f() { (${..vs}) } } }",
+            vec!["tuple_expression"],
+        ),
+        (
+            "const fn m() { quote { const fn f() { (${..a}, 1, ${..b},) } } }",
+            vec!["tuple_expression", "tuple_expression"],
+        ),
+        (
+            "const fn m() { quote { const fn f() { g(1, ${..vs}) } } }",
+            vec!["call_arg"],
+        ),
+        (
+            "const fn m() { quote { const fn f() { x.g(${..vs}) } } }",
+            vec!["call_arg"],
+        ),
+        (
+            "const fn m() { quote { fn f() { match x { ${..arms} } } } }",
+            vec!["match_arm_list"],
+        ),
+        (
+            "const fn m() { quote { ${..arms}\n _ => 1 } }",
+            vec!["match_arm_list"],
+        ),
+        (
+            "const fn m() { quote { fn f() where ${..preds} {} } }",
+            vec!["where_clause"],
+        ),
+        (
+            "const fn m() { quote { where ${..preds} } }",
+            vec!["where_clause"],
+        ),
+        (
+            "const fn m() { quote { fn f() {}\n ${..items} } }",
+            vec!["quote_items"],
+        ),
+        (
+            "const fn m() { quote { ${a}\n fn f() {}\n ${..items}\n ${b} } }",
+            vec!["quote_items"],
+        ),
+        (
+            "const fn m() { quote type { u8, ${..ts} } }",
+            vec!["quote_type_list"],
+        ),
+        (
+            "const fn m() { quote type { ${..ts} } }",
+            vec!["quote_type_list"],
+        ),
+    ] {
+        assert_eq!(parser_splice_positions(source), expected, "{source}");
+        assert_eq!(
+            tree_sitter_splice_positions(&mut parser, source),
+            expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn tree_sitter_reads_parentheses_around_a_list_splice_as_a_tuple() {
+    use fe_parser::{SyntaxKind, SyntaxNode};
+    fn tree_sitter_counts(parser: &mut Parser, source: &str) -> (usize, usize) {
+        let tree = parser.parse(source, None).unwrap();
+        let mut pending = vec![tree.root_node()];
+        let (mut tuples, mut parens) = (0, 0);
+        while let Some(node) = pending.pop() {
+            tuples += usize::from(node.kind() == "tuple_expression");
+            parens += usize::from(node.kind() == "paren_expression");
+            let mut cursor = node.walk();
+            pending.extend(node.children(&mut cursor));
+        }
+        (tuples, parens)
+    }
+
+    let mut parser = new_parser();
+    for (expression, tuples, parens) in [
+        // a list splice alone makes a tuple, as with one element and a comma
+        ("(${..xs})", 1, 0),
+        ("(${..xs},)", 1, 0),
+        ("(${..a}, ${..b})", 1, 0),
+        ("(1, ${..xs})", 1, 0),
+        ("((${..xs}))", 1, 1),
+        // an ordinary splice and an ordinary operand stay parenthesized
+        ("(${x})", 0, 1),
+        ("(${x}, 1)", 1, 0),
+        ("(1)", 0, 1),
+        ("((${x}))", 0, 2),
+    ] {
+        let source = format!("const fn f() {{ quote {{ const fn g() {{ {expression} }} }} }}");
+        let (green, errors) = parse_source_file(&source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let root = SyntaxNode::new_root(green);
+        let count = |kind| {
+            root.descendants()
+                .filter(|node| node.kind() == kind)
+                .count()
+        };
+        assert_eq!(
+            (count(SyntaxKind::TupleExpr), count(SyntaxKind::ParenExpr)),
+            (tuples, parens),
+            "{source}"
+        );
+        assert!(
+            parse_errors(&mut parser, &source).is_empty(),
+            "{source}: tree-sitter refuses it"
+        );
+        assert_eq!(
+            tree_sitter_counts(&mut parser, &source),
+            (tuples, parens),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn tree_sitter_and_the_parser_refuse_a_list_splice_outside_a_list() {
+    let mut parser = new_parser();
+    for invalid in [
+        // an array is not a tuple, a call or a list the parser admits
+        "const fn m() { quote { const fn f() -> [u8; 2] { [${..xs}] } } }",
+        "const fn m() { quote { const fn f() { [${..x}; 2] } } }",
+        // a type alone, a pointer, an array type, a parameter type, an
+        // associated type argument
+        "const fn m() { quote { type S = ${..ts} } }",
+        "const fn m() { quote { type S = *${..t} } }",
+        "const fn m() { quote { type S = [${..t}; 2] } }",
+        "const fn m() { quote { fn f(_ x: ${..t}) {} } }",
+        "const fn m() { quote { type S = Pair<A = ${..ts}> } }",
+        // a labeled call argument, an operand, an index, a field receiver,
+        // an initializer, a record field value, a statement of a block
+        "const fn m() { quote { const fn f() -> u8 { g(a: ${..xs}) } } }",
+        "const fn m() { quote { const fn f() { ${..a} + 1 } } }",
+        "const fn m() { quote { const fn f() { x[${..i}] } } }",
+        "const fn m() { quote { const fn f() { ${..a}.x } } }",
+        "const fn m() { quote { const fn f() { let y = ${..xs} } } }",
+        "const fn m() { quote { const fn f() { S { x: ${..v} } } } }",
+        "const fn m() { quote { const fn f() { ${..a} } } }",
+        "const fn m() { quote { const fn f() { let y = 1\n ${..xs} } } }",
+        // a pattern
+        "const fn m() { quote { (_, ${..p}) } }",
+        // outside any quotation
+        "fn f() { g(${..xs}) }",
+    ] {
+        let (_, errors) = parse_source_file(invalid, RecoveryMode::NoRecover);
+        assert!(!errors.is_empty(), "the parser accepted {invalid}");
+        assert!(
+            !parse_errors(&mut parser, invalid).is_empty(),
+            "tree-sitter accepted {invalid}"
+        );
+    }
+
+    // The same sources with an ordinary splice are accepted by both, so that
+    // the refusal comes from the marker. The last one is outside a quotation,
+    // where no splice is accepted.
+    for valid in [
+        "const fn m() { quote { const fn f() -> [u8; 2] { [${xs}] } } }",
+        "const fn m() { quote { type S = ${ts} } }",
+        "const fn m() { quote { type S = *${t} } }",
+        "const fn m() { quote { type S = Pair<A = ${ts}> } }",
+        "const fn m() { quote { const fn f() -> u8 { g(a: ${xs}) } } }",
+        "const fn m() { quote { const fn f() { ${a} + 1 } } }",
+        "const fn m() { quote { const fn f() { S { x: ${v} } } } }",
+        "const fn m() { quote { const fn f() { let y = 1\n ${xs} } } }",
+        "const fn m() { quote { (_, ${p}) } }",
+        "const fn m() { quote { impl S { ${ms} } } }",
+    ] {
+        let (_, errors) = parse_source_file(valid, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{valid}: {errors:?}");
+        let errors = parse_errors(&mut parser, valid);
+        assert!(errors.is_empty(), "{valid}: {errors:?}");
+    }
+}
+
+#[test]
+fn tree_sitter_and_the_parser_refuse_a_quotation_of_only_marked_splices() {
+    let mut parser = new_parser();
+    let ordinary = "const fn m() { quote { ${x} } }";
+    let (_, errors) = parse_source_file(ordinary, RecoveryMode::NoRecover);
+    assert!(errors.is_empty(), "{ordinary}: {errors:?}");
+    assert!(parse_errors(&mut parser, ordinary).is_empty(), "{ordinary}");
+
+    let marked = "const fn m() { quote { ${..xs} } }";
+    let (_, errors) = parse_source_file(marked, RecoveryMode::NoRecover);
+    assert!(!errors.is_empty(), "the parser accepted {marked}");
+    assert!(
+        !parse_errors(&mut parser, marked).is_empty(),
+        "tree-sitter accepted {marked}"
+    );
+}

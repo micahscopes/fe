@@ -93,13 +93,14 @@ impl<'db> SpanTransitionChain<'db> {
             ChainRoot::Expr(e) => e.body.top_mod(db),
             ChainRoot::Pat(p) => p.body.top_mod(db),
             ChainRoot::AssocMember(m) => m.item().top_mod(db),
+            ChainRoot::Generated(g) => g.home(db),
         }
     }
 
     /// The HIR scope this span originates from, used e.g. for visibility
     /// checks at the error location. For body-relative roots this is the
     /// body's scope; for item roots it is the item's own scope.
-    pub(super) fn scope(&self) -> ScopeId<'db> {
+    pub(super) fn scope(&self, db: &'db dyn HirDb) -> ScopeId<'db> {
         match self.root {
             ChainRoot::ItemKind(item) => ScopeId::from_item(item),
             ChainRoot::TopMod(top_mod) => ScopeId::from_item(top_mod.into()),
@@ -121,11 +122,37 @@ impl<'db> SpanTransitionChain<'db> {
             ChainRoot::Expr(e) => e.body.scope(),
             ChainRoot::Pat(p) => p.body.scope(),
             ChainRoot::AssocMember(m) => ScopeId::from_item(m.item()),
+            ChainRoot::Generated(g) => g.scope(db),
         }
     }
 
     pub(super) fn push(&mut self, transition: LazyTransitionFn) {
         self.chain.push(transition);
+    }
+
+    /// The span of `syntax`, a node written in the text of a quotation, as the
+    /// element of a list this span belongs to: reported in the module and scope of
+    /// this span, located at that node.
+    pub(crate) fn generated_at(
+        &self,
+        db: &'db dyn HirDb,
+        syntax: crate::hir_def::GeneratedMemberSyntax<'db>,
+    ) -> Self {
+        let body = match self.root {
+            ChainRoot::Body(body) => Some(body),
+            ChainRoot::Stmt(stmt) => Some(stmt.body),
+            ChainRoot::Expr(expr) => Some(expr.body),
+            ChainRoot::Pat(pat) => Some(pat.body),
+            ChainRoot::Generated(generated) => generated.body(db),
+            _ => None,
+        };
+        Self::new(GeneratedRoot::new(
+            db,
+            syntax,
+            self.top_mod(db),
+            self.scope(db),
+            body,
+        ))
     }
 }
 
@@ -151,6 +178,41 @@ pub(crate) enum ChainRoot<'db> {
     Expr(ExprRoot<'db>),
     Pat(PatRoot<'db>),
     AssocMember(AssocMemberRoot<'db>),
+    Generated(GeneratedRoot<'db>),
+}
+
+/// A node written in the text of a quotation, reached from the item the quotation
+/// was spliced into: where a list splice got an element of a tuple type or a generic
+/// argument list. It keeps the home of the span it was made from, which is where the
+/// error is reported.
+///
+/// The four fields are interned, so that the root is one id like the other roots.
+/// A span is held by every frame of every pass that walks a type, and a root that
+/// holds these fields inline makes each of those frames, and so the deepest type
+/// a pass can check, larger.
+#[salsa::interned]
+#[derive(Debug)]
+pub(crate) struct GeneratedRoot<'db> {
+    #[returns(copy)]
+    pub(crate) syntax: crate::hir_def::GeneratedMemberSyntax<'db>,
+    #[returns(copy)]
+    pub(crate) home: TopLevelMod<'db>,
+    #[returns(copy)]
+    pub(crate) scope: ScopeId<'db>,
+    #[returns(copy)]
+    pub(crate) body: Option<Body<'db>>,
+}
+
+impl ChainInitiator for GeneratedRoot<'_> {
+    fn init(&self, db: &dyn crate::SpannedHirDb) -> ResolvedOrigin {
+        let syntax = self.syntax(db);
+        let root = top_mod_ast(db, syntax.top_mod);
+        let kind = match syntax.node.try_to_node(root.syntax()) {
+            Some(node) => ResolvedOriginKind::Node(node),
+            None => ResolvedOriginKind::None,
+        };
+        ResolvedOrigin::new(syntax.top_mod.file(db), kind)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, SalsaValue)]
@@ -411,6 +473,7 @@ impl ChainInitiator for ChainRoot<'_> {
             Self::Expr(expr) => expr.init(db),
             Self::Pat(pat) => pat.init(db),
             Self::AssocMember(member) => member.init(db),
+            Self::Generated(generated) => generated.init(db),
         }
     }
 }
@@ -432,7 +495,7 @@ impl LazySpan for SpanTransitionChain<'_> {
                     }
                     _ => element,
                 };
-                let owner = self.scope();
+                let owner = self.scope(db);
                 if let Some(syntax) = owner
                     .scope_graph(db)
                     .declaration_elements
@@ -469,7 +532,7 @@ impl LazySpan for SpanTransitionChain<'_> {
     fn resolve_for_diagnostic(&self, db: &dyn SpannedHirDb) -> Option<Span> {
         let span = self.resolve(db)?;
         let origin =
-            crate::hir_def::scope_graph::ModuleItemOrigin::for_item(db, self.scope().item());
+            crate::hir_def::scope_graph::ModuleItemOrigin::for_item(db, self.scope(db).item());
         Some(match origin {
             Some(origin) => {
                 span.with_generation_request(origin.request_module.file(db), origin.request_site)

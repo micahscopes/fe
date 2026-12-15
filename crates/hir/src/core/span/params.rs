@@ -449,3 +449,16 @@ define_lazy_span_node!(
 );
 
 define_lazy_span_node! {LazyKindBoundMonoSpan, ast::LazyKindBoundMono}
+
+impl<'db> LazyGenericArgListSpan<'db> {
+    /// The span of an argument that a list splice got from a fragment, written at
+    /// `syntax`. The node is the argument's type: a type argument takes its type
+    /// from it, as it does from a callable shape's parameter list.
+    pub(crate) fn spliced_arg(
+        &self,
+        db: &'db dyn crate::HirDb,
+        syntax: crate::hir_def::GeneratedMemberSyntax<'db>,
+    ) -> LazyGenericArgSpan<'db> {
+        LazyGenericArgSpan(self.0.generated_at(db, syntax))
+    }
+}

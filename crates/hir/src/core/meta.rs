@@ -1741,11 +1741,57 @@ pub(crate) fn quote_holes(quote: &ast::QuoteExpr) -> Result<Vec<QuoteHoleNode>, 
 ///
 /// Only `*` is admitted. A kind known only where the fragment is spliced (the
 /// destination's `Self` or one of its associated types) is admitted here and
-/// judged there. Widening to constructors changes this function and nothing
-/// else: fragments, lists, handles and holes all carry their kind already.
+/// judged there. This function is the only limit on the kind of a fragment:
+/// a placeholder is open where a quotation is written, the kind each position
+/// expects is recorded by the hole mapping (`type_hole_map`), and a value is
+/// held to that position by the ordinary application rule, never to `*`.
+/// Widening to constructors changes this function and nothing else.
 pub fn fragment_kind_admitted(kind: &common::generation::FrozenTyKind) -> bool {
     use common::generation::FrozenTyKind;
+    #[cfg(test)]
+    {
+        if relaxation::admits(kind) {
+            return true;
+        }
+    }
     matches!(kind, FrozenTyKind::Star | FrozenTyKind::Destination)
+}
+
+/// A test-only control that relaxes the one function above: while it is on,
+/// the constructor `* -> *` is admitted too. It is a thread-local switch, so
+/// a test turns it on for its own run only, and nothing outside this crate's
+/// unit tests can see it.
+#[cfg(test)]
+pub(crate) mod relaxation {
+    use common::generation::FrozenTyKind;
+    use std::cell::Cell;
+
+    thread_local! {
+        static ADMIT_CONSTRUCTORS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Admits `* -> *` for as long as the returned guard lives.
+    pub(crate) fn admit_constructors() -> Guard {
+        ADMIT_CONSTRUCTORS.with(|on| on.set(true));
+        Guard
+    }
+
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ADMIT_CONSTRUCTORS.with(|on| on.set(false));
+        }
+    }
+
+    pub(super) fn admits(kind: &FrozenTyKind) -> bool {
+        ADMIT_CONSTRUCTORS.with(Cell::get)
+            && matches!(
+                kind,
+                FrozenTyKind::Arrow(param, result)
+                    if **param == FrozenTyKind::Star && **result == FrozenTyKind::Star
+            )
+    }
 }
 
 /// The refusal for an `append` whose result would hold more occurrences than a
@@ -1817,29 +1863,340 @@ pub(crate) fn names_destination(ty: &ast::Type) -> bool {
         .is_some_and(|segment| matches!(segment.kind(), Some(ast::PathSegmentKind::SelfTy(_))))
 }
 
-/// The kind a placeholder takes while a quotation is judged where it is written.
-///
-/// A splice's operand and the destination's subject are not known there, so each
-/// is held to the constraint that governs it today: the one kind
-/// `fragment_kind_admitted` admits for splices, which is also the kind the derive
-/// subject admission (`admit_type_application`) allows. A placeholder never
-/// takes a kind from anywhere else, and a kind error names the splice it came from.
-/// When the admitted kinds widen, this is the only function that changes.
-pub fn placeholder_kind<'db>(
-    role: crate::hir_def::QuotePlaceholderRole,
-) -> crate::analysis::ty::ty_def::Kind<'db> {
-    use crate::hir_def::QuotePlaceholderRole;
-    match role {
-        QuotePlaceholderRole::Splice | QuotePlaceholderRole::Destination => {
-            admitted_fragment_kind()
-        }
-    }
-}
-
 /// The kind `fragment_kind_admitted` admits, as a compiler kind: what a type
 /// fragment is held to where it is written (the expected kind in a refusal).
 pub fn admitted_fragment_kind<'db>() -> crate::analysis::ty::ty_def::Kind<'db> {
     crate::analysis::ty::ty_def::Kind::Star
+}
+
+/// The compiler kind of a carried kind: what a placeholder takes where the value
+/// that fills it is known. `Destination` is decided where the fragment is
+/// spliced and so constrains nothing before that.
+pub fn thaw_kind<'db>(
+    kind: &common::generation::FrozenTyKind,
+) -> crate::analysis::ty::ty_def::Kind<'db> {
+    use crate::analysis::ty::ty_def::Kind;
+    use common::generation::FrozenTyKind;
+    match kind {
+        FrozenTyKind::Star => Kind::Star,
+        FrozenTyKind::Arrow(param, result) => {
+            Kind::Abs(Box::new((thaw_kind(param), thaw_kind(result))))
+        }
+        FrozenTyKind::Destination | FrozenTyKind::Other => Kind::Any,
+    }
+}
+
+/// The kind of what is left of a constructor of kind `head` after it is applied
+/// to `args` arguments, or `None` when it takes fewer.
+fn kind_after<'db>(
+    head: &crate::analysis::ty::ty_def::Kind<'db>,
+    args: usize,
+) -> Option<crate::analysis::ty::ty_def::Kind<'db>> {
+    use crate::analysis::ty::ty_def::Kind;
+    let mut kind = head.clone();
+    for _ in 0..args {
+        kind = match kind {
+            Kind::Abs(arrow) => {
+                let (_, rest) = *arrow;
+                rest
+            }
+            Kind::ConstAbs(arrow) => {
+                let (_, rest) = *arrow;
+                rest
+            }
+            Kind::Any => Kind::Any,
+            _ => return None,
+        };
+    }
+    Some(kind)
+}
+
+/// The kind a constructor of kind `head` takes for its argument at `position`
+/// (counting from 0), by the ordinary application rule, or `None` when it takes
+/// fewer arguments.
+fn param_kind<'db>(
+    head: &crate::analysis::ty::ty_def::Kind<'db>,
+    position: usize,
+) -> Option<crate::analysis::ty::ty_def::Kind<'db>> {
+    use crate::analysis::ty::ty_def::Kind;
+    match kind_after(head, position)? {
+        Kind::Abs(arrow) => {
+            let (param, _) = *arrow;
+            Some(param)
+        }
+        Kind::ConstAbs(_) => Some(Kind::Const),
+        Kind::Any => Some(Kind::Any),
+        _ => None,
+    }
+}
+
+/// What the position of a type hole expects of the kinds the hole is given.
+/// It is recorded where the quotation is written, from the types written
+/// around the hole, and held to the hole's operand where the operand is known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HolePosition<'db> {
+    /// The hole's index among the holes of the quotation, in source order.
+    pub(crate) hole: u16,
+    /// Whether the hole is a list splice `${..xs}`, which stands for many types.
+    pub(crate) list: bool,
+    pub(crate) expected: Expected<'db>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Expected<'db> {
+    /// An element of a tuple type: every type the hole stands for has this kind.
+    Each(crate::analysis::ty::ty_def::Kind<'db>),
+    /// An argument of an application of a constructor of kind `head` (the kind
+    /// of the constructor before any argument). `index` arguments written in
+    /// the list stand before the hole. Each list splice in `lists` (hole indices,
+    /// in order) stands before it too and moves it by as many places as the list
+    /// has types, which is known only where the list is: until then the kind the
+    /// position expects is deferred.
+    Argument {
+        head: crate::analysis::ty::ty_def::Kind<'db>,
+        index: usize,
+        lists: Vec<u16>,
+    },
+}
+
+impl<'db> Expected<'db> {
+    /// The hole indices of the list splices that move this position.
+    fn lists(&self) -> &[u16] {
+        match self {
+            Expected::Each(_) => &[],
+            Expected::Argument { lists, .. } => lists,
+        }
+    }
+
+    /// The kind the position expects of the type `offset` places into what the
+    /// hole stands for, given the length of every list before it. `None` when
+    /// the constructor takes fewer arguments than that place.
+    fn kind_at(
+        &self,
+        offset: usize,
+        len_of: &dyn Fn(u16) -> usize,
+    ) -> Option<crate::analysis::ty::ty_def::Kind<'db>> {
+        match self {
+            Expected::Each(kind) => Some(kind.clone()),
+            Expected::Argument { head, index, lists } => {
+                let before: usize = lists.iter().map(|hole| len_of(*hole)).sum();
+                param_kind(head, index + before + offset)
+            }
+        }
+    }
+}
+
+/// The hole mapping of a type quotation: for every hole inside a written type,
+/// the kind its position expects, as the ordinary application rule gives it. A
+/// position after a list splice is recorded as depending on that list. A hole
+/// that is a whole element of the quotation has no position, and a hole whose
+/// position is not in the argument list of a written constructor (a trait's
+/// arguments, a `Self`-rooted type) is judged where the fragment is spliced.
+pub(crate) fn type_hole_map<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    written: &[Option<crate::hir_def::TypeId<'db>>],
+) -> Vec<HolePosition<'db>> {
+    let mut map = Vec::new();
+    for ty in written.iter().flatten() {
+        collect_hole_positions(db, scope, *ty, &mut map);
+    }
+    map
+}
+
+/// The splice a generic argument is, if it is one.
+fn argument_splice<'db>(
+    db: &'db dyn HirAnalysisDb,
+    arg: &crate::hir_def::GenericArg<'db>,
+) -> Option<u16> {
+    use crate::hir_def::{GenericArg, QuotePlaceholderRole, TypeKind};
+    let GenericArg::Type(arg) = arg else {
+        return None;
+    };
+    match arg.ty.to_opt()?.data(db) {
+        TypeKind::QuotePlaceholder(_, QuotePlaceholderRole::Splice { hole }) => Some(*hole),
+        _ => None,
+    }
+}
+
+/// The kind of the constructor a path names, before any argument is applied:
+/// the path with the arguments of its last segment taken off, as a type
+/// argument is lowered, so that a constructor keeps its own kind. `None` when
+/// the path does not name a type constructor that can be told apart this way.
+fn path_head_kind<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    path: crate::hir_def::PathId<'db>,
+) -> Option<crate::analysis::ty::ty_def::Kind<'db>> {
+    use crate::hir_def::{GenericArgListId, Partial, TypeId, TypeKind};
+    let bare = path.with_generic_args(db, GenericArgListId::none(db))?;
+    let head = written_ty(
+        db,
+        scope,
+        TypeId::new(db, TypeKind::Path(Partial::Present(bare))),
+    );
+    (!head.has_invalid(db)).then(|| head.kind(db).clone())
+}
+
+fn collect_hole_positions<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    ty: crate::hir_def::TypeId<'db>,
+    map: &mut Vec<HolePosition<'db>>,
+) {
+    use crate::analysis::ty::ty_def::Kind;
+    use crate::hir_def::{GenericArg, PathKind, QuotePlaceholderRole as Role, TypeKind};
+    match ty.data(db) {
+        TypeKind::Mode(_, inner) | TypeKind::Ptr(inner) | TypeKind::Array(inner, _) => {
+            if let Some(inner) = inner.to_opt() {
+                collect_hole_positions(db, scope, inner, map);
+            }
+        }
+        TypeKind::Tuple(elems) => {
+            for elem in elems.data(db) {
+                let Some(elem) = elem.to_opt() else {
+                    continue;
+                };
+                match elem.data(db) {
+                    TypeKind::QuotePlaceholder(_, Role::Splice { hole }) => {
+                        map.push(HolePosition {
+                            hole: *hole,
+                            list: false,
+                            expected: Expected::Each(Kind::Star),
+                        })
+                    }
+                    TypeKind::QuotePlaceholder(_, Role::Spread { hole }) => {
+                        map.push(HolePosition {
+                            hole: *hole,
+                            list: true,
+                            expected: Expected::Each(Kind::Star),
+                        })
+                    }
+                    _ => collect_hole_positions(db, scope, elem, map),
+                }
+            }
+        }
+        TypeKind::Path(path) => {
+            let Some(path) = path.to_opt() else {
+                return;
+            };
+            let segments = path.len(db);
+            for idx in 0..segments {
+                let Some(segment) = path.segment(db, idx) else {
+                    continue;
+                };
+                if let PathKind::QualifiedType { type_, .. } = segment.kind(db) {
+                    collect_hole_positions(db, scope, type_, map);
+                }
+                let args = segment.generic_args(db);
+                let lists = args.lists(db);
+                let holes_here = !lists.is_empty()
+                    || args
+                        .data(db)
+                        .iter()
+                        .any(|arg| argument_splice(db, arg).is_some());
+                // Only the arguments of the last segment are applied to the
+                // constructor the path names.
+                let head = if idx + 1 == segments && holes_here {
+                    path_head_kind(db, scope, path)
+                } else {
+                    None
+                };
+                for (i, arg) in args.data(db).iter().enumerate() {
+                    if let Some(hole) = argument_splice(db, arg) {
+                        if let Some(head) = &head {
+                            map.push(HolePosition {
+                                hole,
+                                list: false,
+                                expected: Expected::Argument {
+                                    head: head.clone(),
+                                    index: i,
+                                    lists: lists
+                                        .iter()
+                                        .filter(|(after, _)| usize::from(*after) <= i)
+                                        .map(|(_, list)| *list)
+                                        .collect(),
+                                },
+                            });
+                        }
+                        continue;
+                    }
+                    let nested = match arg {
+                        GenericArg::Type(arg) => arg.ty.to_opt(),
+                        GenericArg::AssocType(arg) => arg.ty.to_opt(),
+                        GenericArg::Const(_) | GenericArg::Mode(_) | GenericArg::Infer => None,
+                    };
+                    if let Some(nested) = nested {
+                        collect_hole_positions(db, scope, nested, map);
+                    }
+                }
+                if let Some(head) = &head {
+                    for (k, (after, hole)) in lists.iter().enumerate() {
+                        map.push(HolePosition {
+                            hole: *hole,
+                            list: true,
+                            expected: Expected::Argument {
+                                head: head.clone(),
+                                index: usize::from(*after),
+                                lists: lists[..k].iter().map(|(_, list)| *list).collect(),
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        TypeKind::AuthoredField(_)
+        | TypeKind::Primitive(..)
+        | TypeKind::Never
+        | TypeKind::TraitFamily(_)
+        | TypeKind::QuotePlaceholder(..) => {}
+    }
+}
+
+/// A refusal of the types of a quotation, with the operand it belongs to when
+/// there is one.
+#[derive(Debug)]
+pub(crate) struct ElemKindRefusal {
+    pub(crate) operand: Option<crate::hir_def::ExprId>,
+    pub(crate) message: String,
+}
+
+impl From<&'static str> for ElemKindRefusal {
+    fn from(message: &'static str) -> Self {
+        Self {
+            operand: None,
+            message: message.to_string(),
+        }
+    }
+}
+
+impl From<String> for ElemKindRefusal {
+    fn from(message: String) -> Self {
+        Self {
+            operand: None,
+            message,
+        }
+    }
+}
+
+/// The kinds a type hole is given by its operand, in order: a handle gives its
+/// type's kind, a fragment its one carried kind, and a list the kinds it carries.
+fn supplied_kinds<'db>(
+    db: &'db dyn HirAnalysisDb,
+    value: &SemConstValue<'db>,
+    list: bool,
+) -> Option<Vec<common::generation::FrozenTyKind>> {
+    match value {
+        SemConstValue::ItemCode { code, .. } if list => Some(code.elem_kinds()),
+        SemConstValue::ItemCode { code, .. } => {
+            Some(code.elem_kinds().into_iter().take(1).collect())
+        }
+        SemConstValue::Meta {
+            value: MetaValue::Type(handle),
+            ..
+        } if !list => Some(vec![freeze_kind(handle.ty().kind(db))]),
+        _ => None,
+    }
 }
 
 /// The kind of a type written in a quotation, lowered where it was written, as
@@ -1850,6 +2207,37 @@ pub(crate) fn written_type_kind<'db>(
     ty: crate::hir_def::TypeId<'db>,
 ) -> common::generation::FrozenTyKind {
     freeze_kind(written_ty(db, scope, ty).kind(db))
+}
+
+/// The type parameters of the writer's own scope (the function or
+/// implementation a quotation is written in) that a written type names, in
+/// order of first occurrence. A splice and a `Self`-rooted path are
+/// placeholders and name none.
+pub(crate) fn writer_type_params<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> Vec<TyParam<'db>> {
+    struct Collector<'db> {
+        db: &'db dyn HirAnalysisDb,
+        params: Vec<TyParam<'db>>,
+    }
+    impl<'db> TyVisitor<'db> for Collector<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+
+        fn visit_param(&mut self, param: &TyParam<'db>) {
+            if param.is_normal() && !self.params.contains(param) {
+                self.params.push(param.clone());
+            }
+        }
+    }
+    let mut collector = Collector {
+        db,
+        params: Vec::new(),
+    };
+    ty.visit_with(&mut collector);
+    collector.params
 }
 
 /// A type written in a quotation, lowered where it was written as a type
@@ -2245,7 +2633,7 @@ impl<'db> ItemCode<'db> {
         key: crate::analysis::semantic::SemanticInstanceKey<'db>,
         expression: crate::hir_def::ExprId,
         holes: Box<[SemConstId<'db>]>,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, String> {
         Self::for_quote_with_kind(
             db,
             common::generation::FrozenCodeKind::Item,
@@ -2253,8 +2641,8 @@ impl<'db> ItemCode<'db> {
             expression,
             holes,
         )
-        .and_then(|value| value.with_elem_kinds(db).map_err(|reason| (None, reason)))
-        .map_err(|(_, reason)| reason)
+        .map_err(|(_, reason)| reason.to_string())
+        .and_then(|value| value.with_elem_kinds(db).map_err(|refusal| refusal.message))
     }
 
     /// Checks a quotation and counts its expanded nodes. The kind of each type
@@ -2294,7 +2682,7 @@ impl<'db> ItemCode<'db> {
     pub(crate) fn with_elem_kinds(
         mut self,
         db: &'db dyn HirAnalysisDb,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, ElemKindRefusal> {
         let computed = self.compute_elem_kinds(db)?;
         if let CodeData::Template { elem_kinds, .. } = &mut self.data {
             *elem_kinds = computed;
@@ -2351,11 +2739,15 @@ impl<'db> ItemCode<'db> {
     /// known: a written type from its names where the quotation was written, `Self`
     /// from the destination, a handle from the type it was issued for, a
     /// type fragment from its own carried kind, and a spread from the list it
-    /// splices. A kind that `fragment_kind_admitted` does not admit is refused.
+    /// splices. Before that, each hole is held to the kind its position expects
+    /// (the hole mapping), which a hole after a list splice can be only now
+    /// that the length of the list is known; the kind a hole is given is the kind
+    /// its placeholder takes. A kind that `fragment_kind_admitted` does not admit
+    /// is refused.
     fn compute_elem_kinds(
         &self,
         db: &'db dyn HirAnalysisDb,
-    ) -> Result<Box<[common::generation::FrozenTyKind]>, &'static str> {
+    ) -> Result<Box<[common::generation::FrozenTyKind]>, ElemKindRefusal> {
         use common::generation::{FrozenCodeKind, FrozenTyKind};
         let CodeData::Template {
             kind,
@@ -2375,12 +2767,15 @@ impl<'db> ItemCode<'db> {
             .type_list()
             .ok_or("type quotation requires `quote type { .. }`")?;
         let body = key.owner(db).body(db).ok_or("quote producer has no body")?;
-        let crate::hir_def::Partial::Present(crate::hir_def::Expr::ItemQuote(_, written)) =
-            expression.data(db, body)
+        let crate::hir_def::Partial::Present(crate::hir_def::Expr::ItemQuote(
+            source_holes,
+            written,
+        )) = expression.data(db, body)
         else {
-            return Err("item code does not identify a checked quote expression");
+            return Err("item code does not identify a checked quote expression".into());
         };
         let scope = key.owner(db).scope();
+        let args = key.subst(db).generic_args(db);
         let syntax_holes = quote_holes(&quote)?;
         let hole_value = |node: &parser::SyntaxNode| {
             syntax_holes
@@ -2389,6 +2784,65 @@ impl<'db> ItemCode<'db> {
                 .and_then(|index| holes.get(index))
                 .map(|value| value.value(db))
         };
+
+        // The kinds each hole of the hole mapping is given, and the length of
+        // every list that moves a position.
+        let map = type_hole_map(db, scope, written);
+        let mut supplied: std::collections::HashMap<u16, Vec<FrozenTyKind>> =
+            std::collections::HashMap::new();
+        for position in &map {
+            let lists = position.expected.lists().iter().map(|hole| (*hole, true));
+            for (hole, is_list) in std::iter::once((position.hole, position.list)).chain(lists) {
+                if supplied.contains_key(&hole) {
+                    continue;
+                }
+                if let Some(kinds) = holes
+                    .get(usize::from(hole))
+                    .and_then(|value| supplied_kinds(db, value.value(db), is_list))
+                {
+                    supplied.insert(hole, kinds);
+                }
+            }
+        }
+        let len_of = |hole: u16| supplied.get(&hole).map_or(0, Vec::len);
+
+        // Each type a hole stands for must fit the position it stands at: the
+        // twin is the handwritten type with the placeholder of that kind.
+        for position in &map {
+            let Some(given) = supplied.get(&position.hole) else {
+                continue;
+            };
+            let operand = source_holes.get(usize::from(position.hole)).copied();
+            let text = syntax_holes
+                .get(usize::from(position.hole))
+                .map(|hole| hole.syntax().text().to_string())
+                .unwrap_or_default();
+            for (offset, kind) in given.iter().enumerate() {
+                let given_kind = thaw_kind(kind);
+                // A place the constructor has no parameter for is an error of the
+                // application, which is judged where the fragment is spliced.
+                let Some(expected) = position.expected.kind_at(offset, &len_of) else {
+                    continue;
+                };
+                if expected.does_match(&given_kind) {
+                    continue;
+                }
+                let element = if position.list {
+                    format!("element {} of ", offset + 1)
+                } else {
+                    String::new()
+                };
+                return Err(ElemKindRefusal {
+                    operand,
+                    message: format!(
+                        "expected `{}` kind, but {element}`{text}` has `{}` kind",
+                        expected.pretty_print(db),
+                        given_kind.pretty_print(db),
+                    ),
+                });
+            }
+        }
+
         let mut kinds = Vec::new();
         for (index, element) in list.into_iter().enumerate() {
             if let ast::TypeKind::QuoteHole(hole) = element.kind() {
@@ -2403,7 +2857,7 @@ impl<'db> ItemCode<'db> {
                         value: MetaValue::Type(handle),
                         ..
                     }) if !hole.is_spread() => kinds.push(freeze_kind(handle.ty().kind(db))),
-                    _ => return Err("type quotation splice has no kind"),
+                    _ => return Err("type quotation splice has no kind".into()),
                 }
             } else if names_destination(&element) {
                 kinds.push(FrozenTyKind::Destination);
@@ -2413,11 +2867,24 @@ impl<'db> ItemCode<'db> {
                     .copied()
                     .flatten()
                     .ok_or("a written type has no lowered form")?;
-                kinds.push(written_type_kind(db, scope, ty));
+                if ty.has_open_args(db) {
+                    kinds.push(FrozenTyKind::Destination);
+                } else {
+                    // A bare parameter of the writer is the type the writer was
+                    // instantiated with, so its kind is that type's.
+                    let instantiated = match written_ty(db, scope, ty).data(db) {
+                        TyData::TyParam(param) if param.is_normal() => args.get(param.idx).copied(),
+                        _ => None,
+                    };
+                    kinds.push(match instantiated {
+                        Some(arg) => freeze_kind(arg.kind(db)),
+                        None => written_type_kind(db, scope, ty),
+                    });
+                }
             }
         }
         if kinds.iter().any(|kind| !fragment_kind_admitted(kind)) {
-            return Err(FRAGMENT_KIND_NOT_ADMITTED);
+            return Err(FRAGMENT_KIND_NOT_ADMITTED.into());
         }
         Ok(kinds.into_boxed_slice())
     }
@@ -2496,6 +2963,7 @@ impl<'db> ItemCode<'db> {
                 elem_kinds,
                 ..
             } => {
+                let captures = self.freeze_captures(db, header)?;
                 let body = key.owner(db).body(db).ok_or("quote producer has no body")?;
                 let quote_file = body
                     .top_mod(db)
@@ -2543,9 +3011,73 @@ impl<'db> ItemCode<'db> {
                     producer_block,
                     holes,
                     elem_kinds: elem_kinds.to_vec(),
+                    captures,
                 })
             }
         }
+    }
+
+    /// The type arguments the producing function was instantiated with, for each
+    /// of its type parameters that the written types of this type quotation name.
+    /// The arguments are frozen as any type is: one that names a parameter that
+    /// is not the requesting header's is refused there.
+    fn freeze_captures(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        header: Option<ScopeId<'db>>,
+    ) -> Result<Vec<(String, common::generation::FrozenTy)>, &'static str> {
+        use common::generation::FrozenCodeKind;
+        let CodeData::Template {
+            kind,
+            key,
+            expression,
+            ..
+        } = &self.data
+        else {
+            return Ok(Vec::new());
+        };
+        if !matches!(kind, FrozenCodeKind::Ty | FrozenCodeKind::TyList) {
+            return Ok(Vec::new());
+        }
+        let quote = self.syntax(db)?;
+        let Some(list) = quote.type_list() else {
+            return Ok(Vec::new());
+        };
+        let body = key.owner(db).body(db).ok_or("quote producer has no body")?;
+        let crate::hir_def::Partial::Present(crate::hir_def::Expr::ItemQuote(_, written)) =
+            expression.data(db, body)
+        else {
+            return Err("item code does not identify a checked quote expression");
+        };
+        let scope = key.owner(db).scope();
+        let args = key.subst(db).generic_args(db);
+        let mut captures: Vec<(String, common::generation::FrozenTy)> = Vec::new();
+        for (index, element) in list.into_iter().enumerate() {
+            if matches!(element.kind(), ast::TypeKind::QuoteHole(_)) || names_destination(&element)
+            {
+                continue;
+            }
+            let ty = written
+                .get(index)
+                .copied()
+                .flatten()
+                .ok_or("a written type has no lowered form")?;
+            for param in writer_type_params(db, written_ty(db, scope, ty)) {
+                let name = param.name.data(db).to_string();
+                if captures.iter().any(|(captured, _)| *captured == name) {
+                    continue;
+                }
+                let arg = args
+                    .get(param.idx)
+                    .copied()
+                    .ok_or("a type parameter of the quotation's function has no type argument")?;
+                captures.push((
+                    name,
+                    freeze_raw_ty(db, arg, header, header.unwrap_or(scope))?,
+                ));
+            }
+        }
+        Ok(captures)
     }
 
     pub fn syntax(&self, db: &'db dyn HirAnalysisDb) -> Result<ast::QuoteExpr, &'static str> {
@@ -3887,14 +4419,21 @@ pub fn native_derive_provider<'db>(
 
 #[cfg(test)]
 mod fragment_kind_tests {
-    use super::{fragment_kind_admitted, freeze_kind};
+    use super::{
+        Expected, fragment_kind_admitted, freeze_kind, kind_after, param_kind, relaxation,
+        thaw_kind,
+    };
     use crate::analysis::ty::ty_def::Kind;
     use common::generation::FrozenTyKind;
+
+    fn constructor<'db>() -> Kind<'db> {
+        Kind::Abs(Box::new((Kind::Star, Kind::Star)))
+    }
 
     #[test]
     fn every_kind_is_carried_and_one_function_admits() {
         let star = Kind::Star;
-        let constructor = Kind::Abs(Box::new((Kind::Star, Kind::Star)));
+        let constructor = constructor();
         let higher = Kind::Abs(Box::new((constructor.clone(), Kind::Star)));
         assert_eq!(freeze_kind(&star), FrozenTyKind::Star);
         let carried = freeze_kind(&constructor);
@@ -3910,14 +4449,178 @@ mod fragment_kind_tests {
         assert!(!fragment_kind_admitted(&carried));
         assert!(!fragment_kind_admitted(&freeze_kind(&higher)));
         assert!(!fragment_kind_admitted(&FrozenTyKind::Other));
-        // A placeholder takes the admitted kind and no other.
-        for role in [
-            crate::hir_def::QuotePlaceholderRole::Splice,
-            crate::hir_def::QuotePlaceholderRole::Destination,
-        ] {
-            assert!(fragment_kind_admitted(&freeze_kind(
-                &super::placeholder_kind(role)
-            )));
+    }
+
+    #[test]
+    fn a_kind_survives_being_carried_and_taken_back() {
+        let higher = Kind::Abs(Box::new((constructor(), Kind::Star)));
+        for kind in [Kind::Star, constructor(), higher] {
+            assert_eq!(thaw_kind(&freeze_kind(&kind)), kind);
         }
+        // A kind decided where the fragment is spliced constrains nothing yet.
+        assert!(Kind::Star.does_match(&thaw_kind(&FrozenTyKind::Destination)));
+        assert!(constructor().does_match(&thaw_kind(&FrozenTyKind::Destination)));
+    }
+
+    /// The single function is the only limit: relaxing it admits the
+    /// constructor and nothing else changes, and the limit returns with the guard.
+    #[test]
+    fn relaxing_the_one_function_admits_a_constructor_and_only_that() {
+        let carried = freeze_kind(&constructor());
+        let higher = freeze_kind(&Kind::Abs(Box::new((constructor(), Kind::Star))));
+        assert!(!fragment_kind_admitted(&carried));
+        {
+            let _guard = relaxation::admit_constructors();
+            assert!(fragment_kind_admitted(&carried));
+            assert!(fragment_kind_admitted(&FrozenTyKind::Star));
+            assert!(!fragment_kind_admitted(&higher));
+            assert!(!fragment_kind_admitted(&FrozenTyKind::Other));
+        }
+        assert!(!fragment_kind_admitted(&carried));
+    }
+
+    /// What a position expects follows the ordinary application rule, and a
+    /// position after a list splice moves with the length of the list.
+    #[test]
+    fn a_position_expects_the_parameter_kind_of_its_constructor() {
+        // `Hk<F, U> where F: * -> *`: `(* -> *) -> * -> *`.
+        let hk = Kind::Abs(Box::new((
+            constructor(),
+            Kind::Abs(Box::new((Kind::Star, Kind::Star))),
+        )));
+        assert_eq!(param_kind(&hk, 0), Some(constructor()));
+        assert_eq!(param_kind(&hk, 1), Some(Kind::Star));
+        assert_eq!(param_kind(&hk, 2), None);
+        assert_eq!(kind_after(&hk, 1), Some(constructor()));
+        assert_eq!(kind_after(&hk, 2), Some(Kind::Star));
+        assert_eq!(kind_after(&hk, 3), None);
+        // An unknown constructor expects nothing of its arguments.
+        assert_eq!(param_kind(&Kind::Any, 4), Some(Kind::Any));
+
+        // `Q<A, B, F> where F: * -> *` with a list splice before the third place.
+        let q = Kind::Abs(Box::new((
+            Kind::Star,
+            Kind::Abs(Box::new((
+                Kind::Star,
+                Kind::Abs(Box::new((constructor(), Kind::Star))),
+            ))),
+        )));
+        let after_list = Expected::Argument {
+            head: q,
+            index: 1,
+            lists: vec![7],
+        };
+        assert_eq!(after_list.kind_at(0, &|_| 0), Some(Kind::Star));
+        assert_eq!(after_list.kind_at(0, &|_| 1), Some(constructor()));
+        assert_eq!(after_list.kind_at(0, &|_| 2), None);
+        assert_eq!(
+            Expected::Each(Kind::Star).kind_at(3, &|_| 9),
+            Some(Kind::Star)
+        );
+    }
+}
+
+/// The control for the limit being one function: the programs below are written
+/// with a constructor fragment and a constructor position, which the production
+/// set refuses at admission. With only `fragment_kind_admitted` relaxed, they are
+/// accepted or refused by the position that holds each splice, as the handwritten
+/// twin `Hk<Option, u8>` is, and every result for a kind of `*` is unchanged.
+#[cfg(test)]
+mod relaxed_admission_tests {
+    use super::relaxation;
+    use crate::analysis::{
+        semantic::{EvalOutcome, GenericSubst, eval_body_owner_const_with_args},
+        ty::ty_check::BodyOwner,
+    };
+    use crate::test_db::{HirAnalysisTestDb, find_func};
+
+    const SOURCE: &str = r#"
+use core::meta::{Code, Ty, Type, type_of}
+
+struct Hk<F, U> where F: * -> * { val: F<U> }
+struct Pair2<A, B> { first: A, second: B }
+
+const fn constructor() -> Code<Ty> { quote type { Option } }
+const fn at_constructor() -> Code<Ty> {
+    let t = constructor()
+    quote type { Hk<${t}, u8> }
+}
+const fn at_star() -> Code<Ty> {
+    let t = constructor()
+    quote type { Pair2<${t}, u8> }
+}
+const fn in_tuple() -> Code<Ty> {
+    let t = constructor()
+    quote type { (u8, ${t}) }
+}
+const fn star_at_star() -> Code<Ty> {
+    let t = quote type { u16 }
+    quote type { Pair2<${t}, u8> }
+}
+const fn handle_at_constructor() -> Code<Ty> {
+    let h = type_of<u8>()
+    quote type { Hk<${h}, u8> }
+}
+"#;
+
+    fn outcome(name: &str) -> Result<String, String> {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("relaxed_admission.fe".into(), SOURCE);
+        let (module, _) = db.top_mod(file);
+        let func = find_func(&db, module, name);
+        let owner = BodyOwner::Func(func, None);
+        match eval_body_owner_const_with_args(
+            &db,
+            owner,
+            GenericSubst::for_body_owner(&db, owner, Vec::new()),
+            Vec::new(),
+        )
+        .outcome
+        {
+            EvalOutcome::Ready(value) => Ok(value.pretty_print(&db)),
+            other => Err(format!("{other:?}")),
+        }
+    }
+
+    #[test]
+    fn a_constructor_fragment_is_held_to_its_position_once_admitted() {
+        let _admitted = relaxation::admit_constructors();
+        // A constructor at a constructor position is the twin of `Hk<Option, u8>`.
+        assert!(outcome("constructor").is_ok());
+        assert!(
+            outcome("at_constructor").is_ok(),
+            "{:?}",
+            outcome("at_constructor")
+        );
+        // The same fragment at a position that takes `*`, or in a tuple, is refused
+        // by the position, with the kinds the handwritten twin names.
+        for name in ["at_star", "in_tuple"] {
+            let refusal = outcome(name).expect_err(name);
+            assert!(
+                refusal.contains("expected `*` kind, but `${t}` has `(* -> *)` kind"),
+                "{name}: {refusal}"
+            );
+        }
+        // Nothing for a kind of `*` changes.
+        assert!(outcome("star_at_star").is_ok());
+        // A handle of kind `*` at a constructor position is refused with the
+        // twin's kinds, not by a fixed kind of the placeholder.
+        let refusal = outcome("handle_at_constructor").expect_err("handle");
+        assert!(
+            refusal.contains("expected `(* -> *)` kind, but `${h}` has `*` kind"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn the_production_set_still_refuses_a_constructor_fragment_at_admission() {
+        // Not relaxed: only the admission function says no, and the position of a
+        // value of kind `*` is judged as in the relaxed run.
+        assert!(outcome("star_at_star").is_ok());
+        let refusal = outcome("handle_at_constructor").expect_err("handle");
+        assert!(
+            refusal.contains("expected `(* -> *)` kind, but `${h}` has `*` kind"),
+            "{refusal}"
+        );
     }
 }

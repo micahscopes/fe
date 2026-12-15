@@ -1,0 +1,30 @@
+use core::derive::Derive
+use core::meta::{Code, Item, Ty, TyList, Type}
+trait Shape { type S }
+struct Pair2<A, B> { first: A, second: B }
+const fn rest() -> Code<TyList> {
+    quote type { bool }
+}
+const fn lead<T>(_ ts: Code<TyList>) -> Code<Ty> {
+    quote type { Pair2<T, ${..ts}> }
+}
+struct W8 {}
+struct W16 {}
+impl Derive<trait Shape> for W8 {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let t = lead<u8>(rest())
+        quote { type S = ${t} }
+    }
+}
+impl Derive<trait Shape> for W16 {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        let t = lead<u16>(rest())
+        quote { type S = ${t} }
+    }
+}
+struct R8 {}
+struct R16 {}
+impl Shape for R8 with (W8)
+impl Shape for R16 with (W16)
+const fn twin8(_ x: own <R8 as Shape>::S) -> Pair2<u8, bool> { x }
+const fn twin16(_ x: own <R16 as Shape>::S) -> Pair2<u16, bool> { x }
