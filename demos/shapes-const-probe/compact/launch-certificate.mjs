@@ -188,6 +188,13 @@ for(const [entry,name] of Object.entries({cached_private:'cached@measured',cache
     const costs=replay?outgoing("B"):regular.map((row,i)=>[...row,cached?(tiles[i]??0):0])
     const gap=replay?0:23642
     const v=lowerBounds(costs,gap,visible)
+    log=[]
+    assert.equal(fe.draw_graph(command,schedule,8,137),0)
+    const frame=String.fromCharCode(...log)
+    const highlighted=[...frame.matchAll(/<tr aria-current='true'><th scope='row'>[^<]+<\/th><td>([^<]+)<\/td><td>([0-9]+)<\/td>/g)]
+    assert.equal(highlighted.length,1)
+    assert.equal(highlighted[0][1],steps.join(' + '))
+    assert.equal(Number(highlighted[0][2]),v[0])
     if(replay){
         assert(source.includes('static_assert(WINNER.tree == 0)'))
         for(const tag of ['L','R']){

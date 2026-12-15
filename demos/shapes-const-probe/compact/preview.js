@@ -14,7 +14,9 @@ async function startPreview() {
         try {
             const {command,schedule}=receipt.setup[select.value]
             const frame=receipt.draw(command,schedule,cursor,event,value)
+            const expanded=article.querySelector('details')?.open
             article.innerHTML=frame.html
+            if(expanded)article.querySelector('details').open=true
             input.value=frame.index
             statusLine.textContent=frame.status
             cursor=frame.next

@@ -285,7 +285,7 @@ const SEVEN: [u32; 10] = [
 
 // Little-endian tags 1, 2 and 3 select the profile's three candidates.
 // Every path covers exactly 16 layers. No tag may straddle the last layer.
-const fn packed_steps(_ boundary: u32, _ observers: [Demand; 16], _ cooperative: bool) -> u32 {
+const fn packed_steps(_ boundary: u32, _ observers: [Demand; 16], _ cooperative: bool) -> NativePlan {
     let ports = together<16>(at_layer<16>(16, SNAPSHOT), observers)
     let readers = requirements<16>(ports, [false; 16], [0; 16])
     // For this profile two two-layer passes dominate each four-layer
@@ -304,7 +304,7 @@ const fn packed_steps(_ boundary: u32, _ observers: [Demand; 16], _ cooperative:
     }
     let plan = observed_segments<16, 3>([1,2,wide], costs, boundary, readers)
     assert(plan.feasible)
-    pack_cover<16>(plan.next, wide)
+    NativePlan { word: pack_cover<16>(plan.next, wide), work: plan.work }
 }
 
 // Native RTX 5090 pass medians in ns, columns 1, 2, 4, 7.
@@ -506,14 +506,19 @@ const fn pack_cover<const D: usize>(_ path: [usize; D], _ wide: usize) -> u32 {
     result
 }
 
-const COOPERATIVE: u32 = packed_steps(23642, [UNUSED; 16], true)
-const COOPERATIVE_EXPOSED: u32 = packed_steps(23642, at_layer<16>(1, SNAPSHOT), true)
+const COOPERATIVE_PLAN: NativePlan = packed_steps(23642, [UNUSED; 16], true)
+const COOPERATIVE: u32 = COOPERATIVE_PLAN.word
+const COOPERATIVE_EXPOSED_PLAN: NativePlan = packed_steps(23642, at_layer<16>(1, SNAPSHOT), true)
+const COOPERATIVE_EXPOSED: u32 = COOPERATIVE_EXPOSED_PLAN.word
 static_assert((COOPERATIVE_EXPOSED & 3) == 1 && COOPERATIVE_EXPOSED != COOPERATIVE)
-const MEASURED: u32 = packed_steps(23642, [UNUSED; 16], false)
-const EXPOSED: u32 = packed_steps(23642, at_layer<16>(1, SNAPSHOT), false)
+const MEASURED_PLAN: NativePlan = packed_steps(23642, [UNUSED; 16], false)
+const MEASURED: u32 = MEASURED_PLAN.word
+const EXPOSED_PLAN: NativePlan = packed_steps(23642, at_layer<16>(1, SNAPSHOT), false)
+const EXPOSED: u32 = EXPOSED_PLAN.word
 static_assert((EXPOSED & 3) == 1 && EXPOSED != MEASURED)
 // A hypothetical lower boundary cost for a sensitivity test only.
-const SENSITIVITY: u32 = packed_steps(7500, [UNUSED; 16], false)
+const SENSITIVITY_PLAN: NativePlan = packed_steps(7500, [UNUSED; 16], false)
+const SENSITIVITY: u32 = SENSITIVITY_PLAN.word
 
 // The optional table is produced once by the same Fe entry. Its first word
 // is the current layer and its remaining words are powers in Montgomery form.

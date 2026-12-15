@@ -1,7 +1,9 @@
 // A bounded window of the graph. All dynamic markup values are unsigned
 // decimal integers. Only the host adapter handles DOM events and byte IO.
 use std::wasm::{Log, log_u64}
-use ingot::{graph_value, WINNER}
+use ingot::{graph_value, WINNER, NativePlan, PRICE_B, PRICE_L, PRICE_R}
+use ingot::{COOPERATIVE_PLAN, COOPERATIVE_EXPOSED_PLAN, MEASURED_PLAN, EXPOSED_PLAN}
+use core::num::IntDowncast
 use ingot::{CACHED_PRIVATE_NAME, CACHED_VISIBLE_NAME, LOCAL_PRIVATE_NAME, LOCAL_VISIBLE_NAME, RTX_REPLAY_NAME}
 
 fn emit<const N: usize>(_ bytes: [u8; N]) uses (log: mut Log) {
@@ -131,6 +133,7 @@ pub fn render(_ command: u32, _ schedule: u32, _ d: u32, _ i: u32) -> u32 uses (
     else { emit(b" &middot; Local butterfly ") }
     decimal(graph_value(command, schedule, d, i, 10))
     emit(b"</footer>")
+    compare(command)
     0
 }
 
@@ -189,4 +192,58 @@ pub fn page() -> u32 uses (log: mut Log) {
     emit(b"<article></article>")
     emit(b"<aside>Choose a layer or follow an input or output to its neighbor. Slot numbers start at zero. The exponent on each input gives the power of the transform root used as its weight.</aside></main>")
     5
+}
+
+// Read the selected cover and its price from the same CTFE result.
+// Encoding 0 is private, 1 cooperative, 2 native literal widths.
+fn row<const N: usize>(_ label: [u8; N], _ plan: NativePlan, _ encoding: u32, _ selected: bool)
+    uses (log: mut Log) {
+    if selected { emit(b"<tr aria-current='true'>") }
+    else { emit(b"<tr>") }
+    emit(b"<th scope='row'>")
+    emit(label)
+    emit(b"</th><td>")
+    var word = plan.word
+    while word != 0 {
+        var width = word & 3
+        if encoding == 2 {
+            width = word & 7
+            word = word >> 3
+        } else {
+            if width == 3 { width = if encoding == 1 { 7 } else { 4 } }
+            word = word >> 2
+        }
+        decimal(width)
+        if word != 0 { emit(b" + ") }
+    }
+    emit(b"</td><td>")
+    assert(plan.work <= 0xffffffff)
+    decimal(plan.work.downcast_truncate())
+    emit(b"</td></tr>")
+}
+
+fn compare(_ command: u32) uses (log: mut Log) {
+    if command == 0xfffffffa { return }
+    let replay = command == 0xfffffff6
+    emit(b"<details><summary>How Fe chose the passes</summary>")
+    if replay {
+        emit(b"<p>Fe tried three ways to nest the same transform. Each row shows the cheapest pass sequence found for that shape using RTX 5090 prices.</p>")
+    } else {
+        emit(b"<p>Private passes keep values in one invocation. Cooperative passes can share them across a workgroup. A snapshot forces a break after layer 1 so its result can be read.</p>")
+    }
+    emit(b"<table><thead><tr><th>Plan</th><th>Layers per pass</th><th>Cost (ns)</th></tr></thead><tbody>")
+    if replay {
+        row(b"Bush", PRICE_B, 2, WINNER.tree == 0)
+        row(b"Left", PRICE_L, 2, WINNER.tree == 1)
+        row(b"Right", PRICE_R, 2, WINNER.tree == 2)
+    } else {
+        row(b"Cooperative", COOPERATIVE_PLAN, 1, command == 0xfffffff8)
+        row(b"With snapshot", COOPERATIVE_EXPOSED_PLAN, 1, command == 0xfffffff7)
+        row(b"Private", MEASURED_PLAN, 0, command == 0xfffffffb)
+        row(b"With snapshot", EXPOSED_PLAN, 0, command == 0xfffffff9)
+    }
+    emit(b"</tbody></table><p>Highlighted row = current plan. Costs are estimates from ")
+    if replay { emit(b"native Vulkan") }
+    else { emit(b"AMD RDNA 3 WebGPU") }
+    emit(b" measurements, including gaps between passes. They do not measure this page load.</p></details>")
 }

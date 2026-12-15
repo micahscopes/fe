@@ -20,6 +20,11 @@ const checkPreview = async html=>{
  const replay=opt.dataset.entry==='rtx_replay'
  if(replay && (!el('.note').textContent.includes('selected the bush') ||
     !el('#status').textContent.startsWith('2 + 7 + 7 layers')))throw Error('wrong replay')
+ const panel=el('details')
+ panel.open=true
+ const row=el('tr[aria-current]')
+ if(doc.querySelectorAll('tbody tr').length!==(replay?3:4)||
+    !el('#status').textContent.startsWith(row.cells[1].textContent+' layers'))throw Error('wrong comparison')
  const expected=replay?3:opt.value.includes('exposed')?(opt.value.startsWith('cached')?4:9):(opt.value.startsWith('cached')?3:8)
  if(doc.querySelectorAll('.pass').length!==expected)throw Error('passes '+el('#status').textContent)
  const before=el('article').innerHTML
@@ -34,6 +39,7 @@ const checkPreview = async html=>{
  if(el('[aria-current]').textContent!=='16'||doc.querySelectorAll('.port:disabled').length!==2)throw Error('sink')
  for(let j=0;j<15;j++)el('.ports:first-child button:last-child').click()
  if(el('[aria-current]').textContent!=='1'||el('input').value!=='32767')throw Error('reverse')
+ if(!el('details').open)throw Error('lost comparison')
  if(doc.documentElement.scrollWidth>w)throw Error('horizontal overflow')
  results.push([w,opt.value,doc.documentElement.scrollWidth,el('footer').textContent])
  }

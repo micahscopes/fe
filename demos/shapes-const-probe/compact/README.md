@@ -614,3 +614,15 @@ run measured 696.3 ms serial and 530.15 ms paired (four samples each,
 median). This includes allocation, uploads, dispatch, mapping, CPU
 verification and cleanup through the validation scope. It excludes
 pipeline creation and rendering. These are page verification timings.
+
+### Comparing schedules in the explorer
+
+Expand **How Fe chose the passes**. The browser profiles compare
+cooperative and private execution with and without a snapshot. The
+RTX replay compares the three shape decompositions under one native
+price model. Each row uses the CTFE plan's packed path and total work.
+The browser checks that the highlighted sequence matches the actual
+launch trace. The certificate generator also checks its price against
+an independent lower bound before Lean verifies that bound. The costs
+are estimates under separate profiles. Comparing them across devices
+does not measure a hardware speedup.
