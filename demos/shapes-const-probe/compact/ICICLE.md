@@ -24,3 +24,5 @@ gpu-run -- "$OUT/sppark-bench" > "$OUT/sppark.log"
 ```
 
 The CUDA timer uses beginning and ending events on the same stream as the in-place transform. Host timing starts before upload and ends after synchronized download. Input and output are raw canonical words. The linear map with Montgomery twiddles preserves this scale. Every coefficient of a dense warmup spectrum is checked against independently computed powers of 31 before the ten measured all-ones inputs. Ignore round zero, which includes first-use setup.
+
+For the upstream control use [Supranational sppark](https://github.com/supranational/sppark/tree/08033103c14ff3c742e710b9463dde42acc0f058) at this revision as SPPARK and repeat the same commands. Keep separate logs. Its field definition and BabyBear root table match the fork byte for byte. Its NTT kernel sources differ.

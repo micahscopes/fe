@@ -1,4 +1,4 @@
-// RISC Zero sppark, unmodified BabyBear kernels. Canonical input is valid
+// Upstream and RISC Zero sppark, unmodified BabyBear kernels. Canonical input is valid
 // because every butterfly is linear and its twiddle is in Montgomery form.
 #include <chrono>
 #include <cstdio>
