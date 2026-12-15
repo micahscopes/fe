@@ -329,3 +329,53 @@ fn compact_ntt() {
         println!("{name} {} bytes", wgsl.len());
     }
 }
+
+#[test]
+fn compact_ntt_products() {
+    let dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demos/shapes-const-probe/compact");
+    let url = Url::from_directory_path(dir.canonicalize().unwrap()).unwrap();
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Gpu);
+    assert!(!init_ingot(&mut db, &url));
+    driver::generation::prepare_ingots(&mut db, std::slice::from_ref(&url)).unwrap();
+    let ingot = db.workspace().containing_ingot(&db, url).unwrap();
+    let diags = db.run_on_ingot(ingot);
+    assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
+    // Three independent products in one workgroup with inactive lanes.
+    let a: Vec<u32> = (0..48u32).map(|i| i.wrapping_mul(2654435761)).collect();
+    let b: Vec<u32> = (0..48u32).map(|i| u32::MAX - i * 13007).collect();
+    let mut expected = vec![0; 49];
+    expected[48] = POISON;
+    for start in [0, 16, 32] {
+        for i in 0..16 {
+            for j in 0..16 {
+                let k = start + (i + j) % 16;
+                let term = u128::from(a[start + i]) * u128::from(b[start + j]);
+                expected[k] = ((u128::from(expected[k]) + term) % 2_013_265_921) as u32;
+            }
+        }
+    }
+    let buffers = BTreeMap::from([(0, a), (1, vec![POISON; 49]), (2, b)]);
+    for name in ["poly_mm", "poly_mc", "poly_cc"] {
+        let entry = find_func(&db, ingot.root_mod(&db), name).unwrap();
+        let stage = lower_function(&db, entry).unwrap_or_else(|d| panic!("{name}: {d}"));
+        let (wgsl, _) = wgsl_roundtrip(&stage.module);
+        let mut state = StageState { buffers: buffers.clone(), global_x: 0 };
+        assert_eq!(
+            run_dispatch(&stage.module, stage.root, &mut state, 64).unwrap(),
+            Dispatch::Completed
+        );
+        assert_eq!(state.buffers[&1], expected, "{name} interpreter");
+        let gpu = device::run_stage(&wgsl, &buffers, 1, 1, true);
+        assert_eq!(gpu.status, Some(0));
+        assert_eq!(gpu.output, expected, "{name} Vulkan");
+        if let Some(dir) = common::out_dir() {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.wgsl")), &wgsl).unwrap();
+        }
+        println!("{name} {} bytes, three verified products", wgsl.len());
+    }
+}

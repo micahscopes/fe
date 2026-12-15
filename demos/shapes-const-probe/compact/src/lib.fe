@@ -396,7 +396,11 @@ impl Generate for Family {
         let m18 = stage_entry(ident_of(b"mixed18"), quote { dispatch(MIXED18, ROOT18, POLICY18) })
         let m20 = stage_entry(ident_of(b"mixed20"), quote { dispatch(MIXED20, ROOT20, POLICY20) })
         let m22 = stage_entry(ident_of(b"mixed22"), quote { dispatch(MIXED22, ROOT22, POLICY22) })
-        append(append(append(bush, left), append(right, big)), append(append(m18, m20), m22))
+        let transforms = append(append(append(bush, left), append(right, big)), append(append(m18, m20), m22))
+        let mm = stage_entry(ident_of(b"poly_mm"), quote { product_batch(MM) })
+        let mc = stage_entry(ident_of(b"poly_mc"), quote { product_batch(MC) })
+        let cc = stage_entry(ident_of(b"poly_cc"), quote { product_batch(CC) })
+        append(transforms, append(mm, append(mc, cc)))
     }
 }
 
@@ -444,9 +448,9 @@ fn composition_preserves_cyclic_product() {
             want[k] = want[k] + a[i] * b[j]
         }
     }
-    assert(same(run_product(a, b, EXPENSIVE, KEEP_MONT), want))
-    assert(same(run_product(a, b, EXPENSIVE, KEEP_MIXED), want))
-    assert(same(run_product(a, b, CHEAP, RECODE), want))
+    assert(same(run_product(a, b, MM), want))
+    assert(same(run_product(a, b, MC), want))
+    assert(same(run_product(a, b, CC), want))
     let plans = [L, R, B]
     for i in 0..3 {
         for j in 0..3 {
@@ -488,7 +492,7 @@ static_assert(RECODE[0] == 1 && RECODE[2] == 14)
 
 // K::from_residue(x) keeps the word x in storage. Multiplying it by
 // a Montgomery twiddle preserves this scale throughout a linear transform.
-fn spectrum(_ a: [K; 16], _ mode: u64, _ layers: [Layer; 4]) -> [K; 16] {
+fn spectrum(_ a: [K; 16], _ mode: u32, _ layers: [Layer; 4]) -> [K; 16] {
     assert(mode == 1 || mode == 2)
     var words = a
     if mode == 1 {
@@ -497,11 +501,22 @@ fn spectrum(_ a: [K; 16], _ mode: u64, _ layers: [Layer; 4]) -> [K; 16] {
     execute<16, 4>(layers, words, K::primitive_root(16))
 }
 
-fn run_product(_ a: [K; 16], _ b: [K; 16], _ menu: [[u64; 3]; 2],
-               _ selected: [u64; 3]) -> [K; 16] {
+// Erase costs at compile time. Only the checked representation choices
+// cross the boundary into the GPU subset.
+const fn modes(_ menu: [[u64; 3]; 2], _ selected: [u64; 3]) -> [u32; 3] {
     let mode = selected[0]
     assert((mode == 1 || mode == 2) && selected[1] == 1)
     let plan = if mode == 1 { menu[0] } else { menu[1] }
+    assert(plan[0] >= 1 && plan[0] <= 2 && plan[1] >= 1 && plan[1] <= 2)
+    assert((mode == 2) == (plan[0] == 2 && plan[1] == 2))
+    [plan[0].downcast_truncate(), plan[1].downcast_truncate(), mode.downcast_truncate()]
+}
+const MM: [u32; 3] = modes(EXPENSIVE, KEEP_MONT)
+const MC: [u32; 3] = modes(EXPENSIVE, KEEP_MIXED)
+const CC: [u32; 3] = modes(CHEAP, RECODE)
+
+fn run_product(_ a: [K; 16], _ b: [K; 16], _ plan: [u32; 3]) -> [K; 16] {
+    let mode = plan[2]
     let x = spectrum(a, plan[0], L)
     let y = spectrum(b, plan[1], R)
     var xy = [K::zero(); 16]
@@ -546,4 +561,25 @@ fn nested_cost_matches_flat_search() {
     assert(dead[0][0] == 0 && dead[0][1] == 0 && dead[0][2] == 0)
     let tie = join_work<2, 1, 1>([2, 1], [1], [[[1], [2]]])
     assert(tie[0][0] == 1 && tie[0][2] == 4)
+}
+
+// One complete cyclic product per active invocation. Both read buffers
+// hold canonical coefficients in consecutive groups of sixteen.
+#[cfg(target = "gpu")]
+fn product_batch(_ plan: [u32; 3]) uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
+) {
+    let lane = at.global_x() as usize
+    assert(src.len() == params.len() && src.len() % 16 == 0)
+    if lane < src.len() / 16 {
+        let base = lane * 16
+        var a = [K::zero(); 16]
+        var b = [K::zero(); 16]
+        for i in 0..16 {
+            a[i] = K::from_rep(src.load(base+i))
+            b[i] = K::from_rep(params.load(base+i))
+        }
+        let result = run_product(a, b, plan)
+        for i in 0..16 { dst.store(base+i, result[i].to_rep()) }
+    }
 }
