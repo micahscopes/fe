@@ -443,18 +443,18 @@ module.exports = grammar({
       $.recv_arm_pattern,
       optional(seq('->', field('return_type', $._type))),
       optional($.uses_clause),
-      field('body', $.block),
+      optional(field('body', $.block)),
     ),
 
     recv_arm_pattern: $ => choice(
       $.wildcard_pattern,
       seq(
         field('name', choice($.identifier, $.path)),
-        optional(seq(
+        optional(prec.dynamic(1, seq(
           '{',
           sepTrailing($._record_pattern_field_element, ','),
           '}',
-        )),
+        ))),
       ),
     ),
 
@@ -478,7 +478,7 @@ module.exports = grammar({
 
     msg_variant_params: $ => seq(
       '{',
-      sepTrailing(choice($.record_field_def, $._spread_quote_splice), ','),
+      sepTrailing(choice($._record_field_def_item, $._spread_quote_splice), ','),
       '}',
     ),
 
