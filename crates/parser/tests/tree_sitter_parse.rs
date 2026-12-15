@@ -1791,7 +1791,7 @@ fn tree_sitter_agrees_on_message_variant_and_receiver_arm_quotations() {
             0,
         ),
         (
-            "const fn make() { quote msg_variants { Ping { #[example] x: u256 } } }",
+            "const fn make() { quote msg_variants { Ping { #[example]\nx: u256 } } }",
             &["msg_variant_list"][..],
             0,
         ),
