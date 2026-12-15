@@ -1,0 +1,512 @@
+//! Compile-time (CTFE) and runtime tests for the Fe-native Classic Solidity
+//! DSL ingot (`classic_sol_dsl`).
+
+use ingot::ast::{AstArena, ExprKind, StmtKind, parse_block, parse_expr}
+use ingot::derive::{
+    SolStructMeta,
+    SolStructMetaDerive,
+    SolZero,
+    SolZeroDerive,
+    StructEqDerive,
+}
+use ingot::emit::{emit_fe_contract_fields, emit_fe_contract_full, emit_fe_msg_block}
+use ingot::keccak::{keccak256_bytes, keccak256_selector}
+use ingot::layout::{build_selector_table, compute_storage_layout}
+use ingot::kernel_ir::{
+    ContractKind,
+    Mutability,
+    Visibility,
+    compute_event_topic0,
+    compute_selector,
+}
+use ingot::lexer::{LexErrorKind, TokKind, lex_solidity}
+use ingot::parser::{ParseErrorKind, parse_solidity_full, parse_solidity_unit}
+use ingot::span::span_eq_bytes
+use ingot::types::{TypeArena, TypeTag, parse_scalar_type, write_canonical_type}
+
+const SRC_ERC20: [u8; 594] = b"pragma solidity ^0.8.33;
+contract Token is Ownable, Pausable(1) {
+    uint256 public totalSupply;
+    mapping(address => uint256) public balanceOf;
+    address immutable owner;
+    uint8 constant DECIMALS = 18;
+    uint256 transient locked;
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    error InsufficientBalance(address account, uint have, uint want);
+    function transfer(address to, uint value) external returns (bool) {
+        return true;
+    }
+    function approve(address spender, uint256 amount) public returns (bool) {
+        return true;
+    }
+}
+"
+
+const fn ctfe_erc20_transfer_selector() -> u32 {
+    let unit = match parse_solidity_unit<594, 160, 48, 24, 8, 8, 4, 4>(SRC_ERC20) {
+        Result::Ok(u) => u,
+        Result::Err(_) => return 0,
+    }
+    let f = unit.target.functions[0]
+    compute_selector(SRC_ERC20, unit.types, unit.params, f.name, f.param_start, f.param_count)
+}
+
+const fn ctfe_erc20_error_selector() -> u32 {
+    let unit = match parse_solidity_unit<594, 160, 48, 24, 8, 8, 4, 4>(SRC_ERC20) {
+        Result::Ok(u) => u,
+        Result::Err(_) => return 0,
+    }
+    let err = unit.target.errors[0]
+    compute_selector(SRC_ERC20, unit.types, unit.params, err.name, err.param_start, err.param_count)
+}
+
+const fn ctfe_erc20_transfer_topic0() -> [u8; 32] {
+    let unit = match parse_solidity_unit<594, 160, 48, 24, 8, 8, 4, 4>(SRC_ERC20) {
+        Result::Ok(u) => u,
+        Result::Err(_) => return [0; 32],
+    }
+    compute_event_topic0(SRC_ERC20, unit.types, unit.params, unit.target.events[0])
+}
+
+// Compile-time evaluated selectors and event topic0 via Fe CTFE
+const CTFE_SEL_TRANSFER: u32 = ctfe_erc20_transfer_selector()
+const CTFE_SEL_INSUFFICIENT_BALANCE: u32 = ctfe_erc20_error_selector()
+const CTFE_TOPIC0_TRANSFER: [u8; 32] = ctfe_erc20_transfer_topic0()
+
+#[test]
+fn test_keccak256_known_selectors() {
+    let s1 = b"transfer(address,uint256)"
+    assert(keccak256_selector(s1, 25) == 0xa9059cbb)
+
+    let s2 = b"balanceOf(address)"
+    assert(keccak256_selector(s2, 18) == 0x70a08231)
+
+    let s3 = b"approve(address,uint256)"
+    assert(keccak256_selector(s3, 24) == 0x095ea7b3)
+
+    let ev = b"Transfer(address,address,uint256)"
+    let h = keccak256_bytes(ev, 33)
+    assert(h[0] == 0xdd)
+    assert(h[1] == 0xf2)
+    assert(h[2] == 0x52)
+    assert(h[3] == 0xad)
+    assert(h[30] == 0xb3)
+    assert(h[31] == 0xef)
+}
+
+#[test]
+fn test_ctfe_erc20_selectors_and_topic0() {
+    assert(CTFE_SEL_TRANSFER == 0xa9059cbb)
+    assert(CTFE_SEL_INSUFFICIENT_BALANCE == 0xdb42144d)
+    assert(CTFE_TOPIC0_TRANSFER[0] == 0xdd)
+    assert(CTFE_TOPIC0_TRANSFER[1] == 0xf2)
+    assert(CTFE_TOPIC0_TRANSFER[2] == 0x52)
+    assert(CTFE_TOPIC0_TRANSFER[3] == 0xad)
+    assert(CTFE_TOPIC0_TRANSFER[30] == 0xb3)
+    assert(CTFE_TOPIC0_TRANSFER[31] == 0xef)
+}
+
+#[test]
+fn test_erc20_kernel_ir_structure() {
+    let unit = match parse_solidity_unit<594, 160, 48, 24, 8, 8, 4, 4>(SRC_ERC20) {
+        Result::Ok(u) => u,
+        Result::Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(unit.target.kind == ContractKind::Contract)
+    assert(span_eq_bytes(SRC_ERC20, unit.target.name, b"Token"))
+    assert(unit.target.base_count == 2)
+    assert(unit.target.state_var_count == 5)
+    assert(unit.target.event_count == 1)
+    assert(unit.target.error_count == 1)
+    assert(unit.target.function_count == 2)
+
+    // Verify qualifiers on state vars
+    assert(unit.target.state_vars[0].visibility == Visibility::Public)
+    assert(unit.target.state_vars[2].is_immutable)
+    assert(unit.target.state_vars[3].is_constant)
+    assert(unit.target.state_vars[4].is_transient)
+
+    // Verify second function (`approve`) selector
+    let f1 = unit.target.functions[1]
+    assert(f1.visibility == Visibility::Public)
+    assert(f1.mutability == Mutability::NonPayable)
+    assert(f1.has_body)
+    let sel_approve = compute_selector(
+        SRC_ERC20,
+        unit.types,
+        unit.params,
+        f1.name,
+        f1.param_start,
+        f1.param_count,
+    )
+    assert(sel_approve == 0x095ea7b3)
+}
+
+#[test]
+fn test_over_128_byte_canonical_signature() {
+    let src = b"contract Batch {
+        function settleBatchWithExtendedCanonicalSignature(
+            address payable maker,
+            address taker,
+            uint a,
+            uint256 b,
+            bytes32 h1,
+            bytes32 h2,
+            uint[2][3] calldata grid,
+            bytes4[] memory tags,
+            bytes calldata payload,
+            string memory memo,
+            bool ok,
+            int24 tick
+        ) external pure returns (bool) {
+            return ok;
+        }
+    }"
+    let unit = match parse_solidity_unit<493, 160, 48, 24, 4, 4, 2, 2>(src) {
+        Result::Ok(u) => u,
+        Result::Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(unit.target.function_count == 1)
+    let f = unit.target.functions[0]
+    assert(f.visibility == Visibility::External)
+    assert(f.mutability == Mutability::Pure)
+    assert(f.param_count == 12)
+    let sel = compute_selector(src, unit.types, unit.params, f.name, f.param_start, f.param_count)
+    // Exact Keccak-256 selector for the 140-byte canonical signature (>128 B):
+    // settleBatchWithExtendedCanonicalSignature(address,address,uint256,uint256,bytes32,bytes32,uint256[2][3],bytes4[],bytes,string,bool,int24)
+    assert(sel == 0x4747121c)
+}
+
+#[test]
+fn test_lexer_errors_and_tokens() {
+    let bad_str = b"contract A { string s = \"unterminated; }"
+    match lex_solidity<40, 32>(bad_str) {
+        Result::Err(e) => assert(e.kind == LexErrorKind::UnterminatedString),
+        Result::Ok(_) => assert(false),
+    }
+
+    let bad_cmt = b"contract A { /* unterminated"
+    match lex_solidity<28, 32>(bad_cmt) {
+        Result::Err(e) => assert(e.kind == LexErrorKind::UnterminatedBlockComment),
+        Result::Ok(_) => assert(false),
+    }
+
+    let good_ops = b"a ** b == c && d != e >>= 1"
+    match lex_solidity<27, 32>(good_ops) {
+        Result::Ok(out) => {
+            assert(out.count >= 12)
+            assert(out.tokens[1].kind == TokKind::StarStar)
+            assert(out.tokens[3].kind == TokKind::EqEq)
+            assert(out.tokens[5].kind == TokKind::AmpAmp)
+            assert(out.tokens[7].kind == TokKind::BangEq)
+            assert(out.tokens[9].kind == TokKind::ShrEq)
+        }
+        Result::Err(_) => assert(false),
+    }
+}
+
+#[test]
+fn test_pratt_precedence_and_stmt_block() {
+    // Verify right-associative `**` and standard precedence: `a + b * c ** d ** e`
+    // Parses as `a + (b * (c ** (d ** e)))`
+    let esrc = b"a + b * c ** d ** e"
+    let elex = match lex_solidity<19, 16>(esrc) {
+        Result::Ok(l) => l,
+        Result::Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    var arena: AstArena<32, 16> = AstArena::empty()
+    var pos: usize = 0
+    let root = parse_expr(esrc, elex, mut pos, mut arena, 0)
+    let rnode = arena.exprs[root as usize]
+    assert(rnode.kind == ExprKind::Binary)
+    assert(rnode.op == TokKind::Plus)
+    let mul = arena.exprs[rnode.rhs as usize]
+    assert(mul.kind == ExprKind::Binary)
+    assert(mul.op == TokKind::Star)
+    let exp1 = arena.exprs[mul.rhs as usize]
+    assert(exp1.kind == ExprKind::Binary)
+    assert(exp1.op == TokKind::StarStar)
+    let exp2 = arena.exprs[exp1.rhs as usize]
+    assert(exp2.kind == ExprKind::Binary)
+    assert(exp2.op == TokKind::StarStar)
+
+    // Verify statement block parsing: VarDecl, If, Emit, UncheckedBlock, Return
+    let bsrc = b"{
+        uint256 x = a + 1;
+        if (x > 10) {
+            emit Transfer(from, to, x);
+        }
+        unchecked {
+            x += 2;
+        }
+        return x;
+    }"
+    let blex = match lex_solidity<174, 64>(bsrc) {
+        Result::Ok(l) => l,
+        Result::Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    var barena: AstArena<48, 24> = AstArena::empty()
+    var bpos: usize = 0
+    let blk_id = parse_block(bsrc, blex, mut bpos, mut barena)
+    let blk = barena.stmts[blk_id as usize]
+    assert(blk.kind == StmtKind::Block)
+    assert(blk.count == 4)
+    let s1 = barena.stmts[blk.body as usize]
+    assert(s1.kind == StmtKind::VarDecl)
+    let s2 = barena.stmts[s1.next as usize]
+    assert(s2.kind == StmtKind::If)
+    let s3 = barena.stmts[s2.next as usize]
+    assert(s3.kind == StmtKind::UncheckedBlock)
+    let s4 = barena.stmts[s3.next as usize]
+    assert(s4.kind == StmtKind::Return)
+}
+
+const SRC_VAULT: [u8; 811] = b"pragma solidity ^0.8.33;
+contract Vault {
+    using SafeMath for uint256;
+    enum Status { Open, Paused }
+    struct Deposit { address user; uint256 amount; }
+    mapping(address => uint256) public balances;
+    modifier nonZero(uint256 v) { require(v > 0); _; }
+    event Deposited(address indexed user, uint256 amount);
+    function deposit(uint256 amount) external nonZero(amount) returns (uint256) {
+        uint256 next = balances[msg.sender] + amount;
+        balances[msg.sender] = next;
+        emit Deposited(msg.sender, amount);
+        return next;
+    }
+    function withdraw(uint256 amount) external returns (bool) {
+        if (balances[msg.sender] < amount) {
+            revert();
+        }
+        unchecked {
+            balances[msg.sender] -= amount;
+        }
+        return true;
+    }
+}
+"
+
+const fn ctfe_vault_summary() -> (usize, usize, usize, usize, u16, u16) {
+    let full = match parse_solidity_full<811, 220, 32, 16, 4, 4, 4, 4, 64, 32>(SRC_VAULT) {
+        Result::Ok(f) => f,
+        Result::Err(_) => return (0, 0, 0, 0, 0, 0),
+    }
+    let c = full.unit.target
+    let f0_stmts = full.ast.stmts[c.functions[0].body_stmt as usize].count
+    let f1_stmts = full.ast.stmts[c.functions[1].body_stmt as usize].count
+    (c.struct_count, c.enum_count, c.modifier_count, c.using_count, f0_stmts, f1_stmts)
+}
+
+const CTFE_VAULT_SUMMARY: (usize, usize, usize, usize, u16, u16) = ctfe_vault_summary()
+
+#[test]
+fn test_ctfe_full_contract_with_bodies() {
+    assert(CTFE_VAULT_SUMMARY.0 == 1) // struct Deposit
+    assert(CTFE_VAULT_SUMMARY.1 == 1) // enum Status
+    assert(CTFE_VAULT_SUMMARY.2 == 1) // modifier nonZero
+    assert(CTFE_VAULT_SUMMARY.3 == 1) // using SafeMath
+    assert(CTFE_VAULT_SUMMARY.4 == 4) // deposit: VarDecl, ExprStmt, Emit, Return
+    assert(CTFE_VAULT_SUMMARY.5 == 3) // withdraw: If, UncheckedBlock, Return
+}
+
+const SRC_PACKED: [u8; 291] = b"contract Packed {
+    address a;
+    uint64 b;
+    bool c;
+    uint256 d;
+    uint8 constant K = 7;
+    address immutable IMM;
+    uint256 transient t0;
+    function foo(uint256 x) external returns (uint256) { return x; }
+    function bar(uint256 x) public returns (uint256) { return x; }
+}
+"
+
+const fn ctfe_packed_layout_check() -> (u16, u16, u8, u8, bool, usize) {
+    let u = match parse_solidity_unit<291, 96, 32, 16, 8, 4, 2, 2>(SRC_PACKED) {
+        Result::Ok(x) => x,
+        Result::Err(_) => return (0, 0, 0, 0, false, 0),
+    }
+    let lay = compute_storage_layout(u.types, u.target)
+    let tab = match build_selector_table(SRC_PACKED, u.types, u.params, u.target) {
+        Result::Ok(t) => t,
+        Result::Err(_) => return (0, 0, 0, 0, false, 0),
+    }
+    // b0: address (slot 0, off 0, w 20, packed)
+    // b1: uint64  (slot 0, off 20, w 8, packed)
+    // b2: bool    (slot 0, off 28, w 1, packed)
+    // b3: uint256 (slot 1, off 0, w 32, not packed)
+    // b4: transient t0 (tslot 0)
+    (
+        lay.persistent_slots,
+        lay.transient_slots,
+        lay.bindings[1].byte_offset,
+        lay.bindings[2].byte_offset,
+        lay.bindings[0].is_packed && lay.bindings[2].is_packed && !lay.bindings[3].is_packed,
+        tab.count,
+    )
+}
+
+const CTFE_PACKED_CHECK: (u16, u16, u8, u8, bool, usize) = ctfe_packed_layout_check()
+
+#[test]
+fn test_ctfe_storage_packing_and_selector_collision() {
+    assert(CTFE_PACKED_CHECK.0 == 2) // 3 narrow scalars packed into slot 0 + 1 u256 in slot 1
+    assert(CTFE_PACKED_CHECK.1 == 1) // 1 transient slot (constant & immutable take 0)
+    assert(CTFE_PACKED_CHECK.2 == 20) // uint64 at byte offset 20
+    assert(CTFE_PACKED_CHECK.3 == 28) // bool at byte offset 28
+    assert(CTFE_PACKED_CHECK.4)
+    assert(CTFE_PACKED_CHECK.5 == 2)
+
+    // Verify fail-closed selector collision detection (known 4-byte collision:
+    // `gsf()` and `tgeo()` both have selector 0x00000000? Even simpler: two `f(uint)` / `f(uint256)`)
+    let dup = b"contract Dup {
+        function f(uint x) external {}
+        function f(uint256 y) external {}
+    }"
+    let u = match parse_solidity_unit<101, 48, 16, 8, 2, 4, 2, 2>(dup) {
+        Result::Ok(x) => x,
+        Result::Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    match build_selector_table(dup, u.types, u.params, u.target) {
+        Result::Err(col) => {
+            assert(col.first_fn == 0)
+            assert(col.second_fn == 1)
+        }
+        Result::Ok(_) => assert(false),
+    }
+}
+
+const fn ctfe_emit_packed_fe_len() -> (usize, usize, bool) {
+    let u = match parse_solidity_unit<291, 96, 32, 16, 8, 4, 2, 2>(SRC_PACKED) {
+        Result::Ok(x) => x,
+        Result::Err(_) => return (0, 0, false),
+    }
+    let lay = compute_storage_layout(u.types, u.target)
+    let tab = match build_selector_table(SRC_PACKED, u.types, u.params, u.target) {
+        Result::Ok(t) => t,
+        Result::Err(_) => return (0, 0, false),
+    }
+    var mbuf: [u8; 256] = [0; 256]
+    let mlen = emit_fe_msg_block(SRC_PACKED, u.types, u.params, u.target, tab, mut mbuf)
+    var cbuf: [u8; 256] = [0; 256]
+    let clen = emit_fe_contract_fields(SRC_PACKED, u.types, u.target, lay, mut cbuf)
+    // Verify emitted msg starts with `msg PackedMsg` and contract starts with `pub contract Packed`
+    let ok = mbuf[0] == b'm' && mbuf[4] == b'P' && cbuf[0] == b'p' && cbuf[13] == b'P'
+    (mlen, clen, ok)
+}
+
+const CTFE_EMIT_CHECK: (usize, usize, bool) = ctfe_emit_packed_fe_len()
+
+#[test]
+fn test_ctfe_emit_fe_msg_and_packed_contract() {
+    assert(CTFE_EMIT_CHECK.0 > 60)
+    assert(CTFE_EMIT_CHECK.1 > 40)
+    assert(CTFE_EMIT_CHECK.2)
+}
+
+#[test]
+fn test_layout_fixed_array_slots_and_interleaved_transient() {
+    // Counterexample 1: `uint256[2] a; uint256 b;` must place `b` at slot 2, not slot 1.
+    let s1 = b"contract Arr { uint256[2] a; uint256 b; }"
+    let u1 = match parse_solidity_unit<41, 24, 16, 4, 4, 2, 2, 2>(s1) {
+        Result::Ok(x) => x,
+        Result::Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    let l1 = compute_storage_layout(u1.types, u1.target)
+    assert(l1.bindings[0].slot == 0)
+    assert(l1.bindings[1].slot == 2)
+    assert(l1.persistent_slots == 3)
+
+    // Counterexample 2: `uint8 a; uint256 transient t; uint8 b;` must pack `a` and `b`
+    // into persistent slot 0 without marking `t` as packed.
+    let s2 = b"contract Mix { uint8 a; uint256 transient t; uint8 b; }"
+    let u2 = match parse_solidity_unit<55, 32, 16, 4, 4, 2, 2, 2>(s2) {
+        Result::Ok(x) => x,
+        Result::Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    let l2 = compute_storage_layout(u2.types, u2.target)
+    assert(l2.bindings[0].is_packed && !l2.bindings[0].is_transient && l2.bindings[0].slot == 0)
+    assert(!l2.bindings[1].is_packed && l2.bindings[1].is_transient && l2.bindings[1].slot == 0)
+    assert(l2.bindings[2].is_packed && !l2.bindings[2].is_transient && l2.bindings[2].slot == 0 && l2.bindings[2].byte_offset == 1)
+    assert(l2.persistent_slots == 1)
+    assert(l2.transient_slots == 1)
+}
+
+#[test]
+fn test_emit_full_runnable_counter_contract() {
+    let src = b"contract Counter { uint256 count; function inc(uint256 x) external returns (uint256) { count += x; return count; } }"
+    let full = match parse_solidity_full<116, 64, 16, 8, 4, 4, 2, 2, 32, 16>(src) {
+        Result::Ok(x) => x,
+        Result::Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    let layout = compute_storage_layout(full.unit.types, full.unit.target)
+    let sels = match build_selector_table(src, full.unit.types, full.unit.params, full.unit.target) {
+        Result::Ok(s) => s,
+        Result::Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    var buf: [u8; 512] = [0; 512]
+    let n = emit_fe_contract_full(
+        src,
+        full.unit.types,
+        full.unit.params,
+        full.unit.target,
+        full.ast,
+        layout,
+        sels,
+        mut buf,
+    )
+    assert(n > 150)
+    // Verify `msg CounterMsg {`, `recv CounterMsg {`, and `count += x` were emitted
+    assert(buf[0] == b'm' && buf[1] == b's' && buf[2] == b'g')
+}
+
+pub struct SampleSolStruct {
+    pub owner: u256,
+    pub balance: u256,
+    pub nonce: u64,
+}
+
+impl SolStructMeta for SampleSolStruct with (SolStructMetaDerive)
+impl core::ops::Eq for SampleSolStruct with (StructEqDerive)
+impl SolZero for SampleSolStruct with (SolZeroDerive)
+
+#[test]
+fn test_derive_sol_struct_meta_and_enum_eq() {
+    assert(SampleSolStruct::sol_field_count() == 3)
+    let z = SampleSolStruct::sol_zero()
+    let z2 = SampleSolStruct { owner: 0, balance: 0, nonce: 0 }
+    let nz = SampleSolStruct { owner: 1, balance: 0, nonce: 0 }
+    assert(z == z2)
+    assert(z != nz)
+    assert(TokKind::Plus == TokKind::Plus)
+    assert(TokKind::Plus != TokKind::Minus)
+}

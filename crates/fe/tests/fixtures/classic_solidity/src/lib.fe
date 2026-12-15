@@ -1,0 +1,74 @@
+//! Fe-native Classic Solidity DSL ingot (`classic_sol_dsl`).
+//!
+//! Built in tandem with the Rust `classic-sol` frontend against `b"..."`
+//! byte-string literals (`argotorg/fe#2155`), targeting full Classic Solidity
+//! parameterized types, canonical ABI selectors/event topics (>128 B safe),
+//! and the shared denotational Kernel IR.
+
+pub use derive::{EnumEqDerive, SolStructMeta, SolStructMetaDerive}
+pub use span::{Span, span_eq_bytes, spans_eq}
+pub use keccak::{keccak256_bytes, keccak256_selector}
+pub use types::{
+    DataLoc,
+    TypeArena,
+    TypeNode,
+    TypeTag,
+    buf_push,
+    buf_push_bytes,
+    buf_push_u64,
+    parse_scalar_type,
+    write_canonical_type,
+}
+pub use lexer::{LexError, LexErrorKind, LexOutput, TokKind, Token, lex_solidity}
+pub use kernel_ir::{
+    ContractKind,
+    KContract,
+    KError,
+    KEvent,
+    KFnEntry,
+    KParam,
+    KStateVar,
+    Mutability,
+    Visibility,
+    compute_event_topic0,
+    compute_selector,
+}
+pub use parser::{
+    ParseError,
+    ParseErrorKind,
+    ParsedFullUnit,
+    ParsedUnit,
+    parse_solidity_full,
+    parse_solidity_unit,
+}
+pub use ast::{
+    AstArena,
+    ExprKind,
+    ExprNode,
+    StmtKind,
+    StmtNode,
+    infix_bp,
+    parse_block,
+    parse_expr,
+    parse_stmt,
+}
+pub use layout::{
+    SelectorCollision,
+    SelectorEntry,
+    SelectorTable,
+    SlotBinding,
+    StorageLayout,
+    build_selector_table,
+    compute_storage_layout,
+    scalar_storage_bytes,
+}
+pub use emit::{
+    buf_push_hex_u32,
+    buf_push_span,
+    emit_fe_contract_fields,
+    emit_fe_contract_full,
+    emit_fe_expr,
+    emit_fe_msg_block,
+    emit_fe_stmt,
+    write_fe_type,
+}

@@ -1,0 +1,745 @@
+//! Compile-time Classic Solidity parser over `b"..."` targeting the shared
+//! Kernel IR (`KContract`, `TypeArena`, `KParam`) with full parameterized types,
+//! events, custom errors, modifiers, constructors, fallback/receive, inheritance,
+//! `transient`/`immutable`/`constant`, and balanced statement blocks.
+
+use core::marker::Copy
+use core::result::Result
+use ingot::ast::{AstArena, parse_block}
+use ingot::kernel_ir::{
+    ContractKind,
+    KContract,
+    KError,
+    KEvent,
+    KFnEntry,
+    KParam,
+    KStateVar,
+    Mutability,
+    Visibility,
+}
+use ingot::lexer::{LexOutput, TokKind, Token, lex_solidity}
+use ingot::span::{Span, span_eq_bytes}
+use ingot::types::{DataLoc, TypeArena, TypeNode, TypeTag, parse_scalar_type}
+
+pub enum ParseErrorKind {
+    LexFailed,
+    ExpectedIdent,
+    ExpectedToken,
+    UnexpectedToken,
+    CapacityExceeded,
+}
+
+impl Copy for ParseErrorKind {}
+
+pub struct ParseError {
+    pub kind: ParseErrorKind,
+    pub span: Span,
+}
+
+impl Copy for ParseError {}
+
+pub struct ParsedUnit<
+    const TCAP: usize,
+    const PCAP: usize,
+    const MAX_VARS: usize,
+    const MAX_FNS: usize,
+    const MAX_EVS: usize,
+    const MAX_ERRS: usize,
+> {
+    pub types: TypeArena<TCAP>,
+    pub params: [KParam; PCAP],
+    pub param_count: usize,
+    pub target: KContract<MAX_VARS, MAX_FNS, MAX_EVS, MAX_ERRS>,
+}
+
+impl<
+    const TCAP: usize,
+    const PCAP: usize,
+    const MAX_VARS: usize,
+    const MAX_FNS: usize,
+    const MAX_EVS: usize,
+    const MAX_ERRS: usize,
+> Copy for ParsedUnit<TCAP, PCAP, MAX_VARS, MAX_FNS, MAX_EVS, MAX_ERRS> {}
+
+pub struct ParsedFullUnit<
+    const TCAP: usize,
+    const PCAP: usize,
+    const MAX_VARS: usize,
+    const MAX_FNS: usize,
+    const MAX_EVS: usize,
+    const MAX_ERRS: usize,
+    const ECAP: usize,
+    const SCAP: usize,
+> {
+    pub unit: ParsedUnit<TCAP, PCAP, MAX_VARS, MAX_FNS, MAX_EVS, MAX_ERRS>,
+    pub ast: AstArena<ECAP, SCAP>,
+}
+
+impl<
+    const TCAP: usize,
+    const PCAP: usize,
+    const MAX_VARS: usize,
+    const MAX_FNS: usize,
+    const MAX_EVS: usize,
+    const MAX_ERRS: usize,
+    const ECAP: usize,
+    const SCAP: usize,
+> Copy for ParsedFullUnit<TCAP, PCAP, MAX_VARS, MAX_FNS, MAX_EVS, MAX_ERRS, ECAP, SCAP> {}
+
+const fn tok_at<const TOK_CAP: usize>(_ lex: LexOutput<TOK_CAP>, _ pos: usize) -> Token {
+    if pos < lex.count {
+        lex.tokens[pos]
+    } else {
+        lex.tokens[lex.count - 1]
+    }
+}
+
+const fn is_kw<const N: usize, const TOK_CAP: usize, const M: usize>(
+    _ src: [u8; N],
+    _ lex: LexOutput<TOK_CAP>,
+    _ pos: usize,
+    _ kw: [u8; M],
+) -> bool {
+    let t = tok_at(lex, pos)
+    t.kind == TokKind::Ident && span_eq_bytes(src, t.span, kw)
+}
+
+const fn skip_balanced<const TOK_CAP: usize>(
+    _ lex: LexOutput<TOK_CAP>,
+    _ pos: mut usize,
+    _ open: TokKind,
+    _ close: TokKind,
+) -> bool {
+    if tok_at(lex, pos).kind != open {
+        return false
+    }
+    var depth: usize = 0
+    while pos < lex.count {
+        let k = tok_at(lex, pos).kind
+        if k == open {
+            depth += 1
+        } else if k == close {
+            depth -= 1
+            pos += 1
+            if depth == 0 {
+                return true
+            }
+            continue
+        } else if k == TokKind::Eof {
+            return false
+        }
+        pos += 1
+    }
+    false
+}
+
+const fn parse_u64_span<const N: usize>(_ src: [u8; N], _ sp: Span) -> u64 {
+    var acc: u64 = 0
+    var i: usize = 0
+    while i < sp.len {
+        let ch = src[sp.start + i]
+        if ch >= b'0' && ch <= b'9' {
+            acc = acc * 10 + ((ch - b'0') as u64)
+        }
+        i += 1
+    }
+    acc
+}
+
+const fn parse_type<const N: usize, const TOK_CAP: usize, const TCAP: usize>(
+    _ src: [u8; N],
+    _ lex: LexOutput<TOK_CAP>,
+    _ pos: mut usize,
+    _ types: mut TypeArena<TCAP>,
+) -> Result<ParseError, u16> {
+    let t = tok_at(lex, pos)
+    if t.kind != TokKind::Ident {
+        return Result::Err(ParseError { kind: ParseErrorKind::ExpectedIdent, span: t.span })
+    }
+    var tid: u16 = 0
+    if span_eq_bytes(src, t.span, b"mapping") {
+        pos += 1
+        if tok_at(lex, pos).kind != TokKind::LParen {
+            return Result::Err(ParseError { kind: ParseErrorKind::ExpectedToken, span: tok_at(lex, pos).span })
+        }
+        pos += 1
+        let key_ty = match parse_type(src, lex, mut pos, mut types) {
+            Result::Ok(k) => k,
+            Result::Err(e) => return Result::Err(e),
+        }
+        // Optional key name in Solidity 0.8.18+
+        if tok_at(lex, pos).kind == TokKind::Ident {
+            pos += 1
+        }
+        if tok_at(lex, pos).kind != TokKind::FatArrow {
+            return Result::Err(ParseError { kind: ParseErrorKind::ExpectedToken, span: tok_at(lex, pos).span })
+        }
+        pos += 1
+        let val_ty = match parse_type(src, lex, mut pos, mut types) {
+            Result::Ok(v) => v,
+            Result::Err(e) => return Result::Err(e),
+        }
+        if tok_at(lex, pos).kind == TokKind::Ident {
+            pos += 1
+        }
+        if tok_at(lex, pos).kind != TokKind::RParen {
+            return Result::Err(ParseError { kind: ParseErrorKind::ExpectedToken, span: tok_at(lex, pos).span })
+        }
+        pos += 1
+        var mnode = TypeNode::empty()
+        mnode.tag = TypeTag::Mapping
+        mnode.child0 = key_ty
+        mnode.child1 = val_ty
+        mnode.span = t.span
+        tid = types.push(mnode)
+    } else if span_eq_bytes(src, t.span, b"function") {
+        pos += 1
+        let _ = skip_balanced(lex, mut pos, TokKind::LParen, TokKind::RParen)
+        var is_ext = false
+        while pos < lex.count {
+            if is_kw(src, lex, pos, b"external") {
+                is_ext = true
+                pos += 1
+            } else if is_kw(src, lex, pos, b"internal")
+                || is_kw(src, lex, pos, b"pure")
+                || is_kw(src, lex, pos, b"view")
+                || is_kw(src, lex, pos, b"payable")
+            {
+                pos += 1
+            } else if is_kw(src, lex, pos, b"returns") {
+                pos += 1
+                let _ = skip_balanced(lex, mut pos, TokKind::LParen, TokKind::RParen)
+            } else {
+                break
+            }
+        }
+        var fnode = TypeNode::empty()
+        fnode.tag = TypeTag::FnPtr
+        fnode.width = if is_ext { 1 } else { 0 }
+        fnode.span = t.span
+        tid = types.push(fnode)
+    } else {
+        var node = parse_scalar_type(src, t.span)
+        pos += 1
+        // Dotted user type e.g. `Lib.MyStruct`
+        while tok_at(lex, pos).kind == TokKind::Dot && tok_at(lex, pos + 1).kind == TokKind::Ident {
+            pos += 1
+            node.tag = TypeTag::User
+            node.span = tok_at(lex, pos).span
+            pos += 1
+        }
+        if node.tag == TypeTag::Address && is_kw(src, lex, pos, b"payable") {
+            node.tag = TypeTag::AddressPayable
+            pos += 1
+        }
+        tid = types.push(node)
+    }
+
+    // Postfix array brackets `[]` and `[N]`
+    while tok_at(lex, pos).kind == TokKind::LBracket {
+        pos += 1
+        if tok_at(lex, pos).kind == TokKind::RBracket {
+            pos += 1
+            var anode = TypeNode::empty()
+            anode.tag = TypeTag::DynArray
+            anode.child0 = tid
+            tid = types.push(anode)
+        } else {
+            let len_tok = tok_at(lex, pos)
+            let alen = parse_u64_span(src, len_tok.span)
+            while tok_at(lex, pos).kind != TokKind::RBracket && tok_at(lex, pos).kind != TokKind::Eof {
+                pos += 1
+            }
+            if tok_at(lex, pos).kind != TokKind::RBracket {
+                return Result::Err(ParseError { kind: ParseErrorKind::ExpectedToken, span: tok_at(lex, pos).span })
+            }
+            pos += 1
+            var anode = TypeNode::empty()
+            anode.tag = TypeTag::FixedArray
+            anode.child0 = tid
+            anode.array_len = alen
+            tid = types.push(anode)
+        }
+    }
+
+    Result::Ok(tid)
+}
+
+const fn parse_param_list<const N: usize, const TOK_CAP: usize, const TCAP: usize, const PCAP: usize>(
+    _ src: [u8; N],
+    _ lex: LexOutput<TOK_CAP>,
+    _ pos: mut usize,
+    _ types: mut TypeArena<TCAP>,
+    _ params: mut [KParam; PCAP],
+    _ param_count: mut usize,
+) -> Result<ParseError, (u16, u16)> {
+    if tok_at(lex, pos).kind != TokKind::LParen {
+        return Result::Err(ParseError { kind: ParseErrorKind::ExpectedToken, span: tok_at(lex, pos).span })
+    }
+    pos += 1
+    let start: u16 = param_count.downcast_truncate()
+    var count: u16 = 0
+    while tok_at(lex, pos).kind != TokKind::RParen && tok_at(lex, pos).kind != TokKind::Eof {
+        let pty = match parse_type(src, lex, mut pos, mut types) {
+            Result::Ok(t) => t,
+            Result::Err(e) => return Result::Err(e),
+        }
+        var loc = DataLoc::None
+        var indexed = false
+        while pos < lex.count {
+            if is_kw(src, lex, pos, b"memory") {
+                loc = DataLoc::Memory
+                pos += 1
+            } else if is_kw(src, lex, pos, b"calldata") {
+                loc = DataLoc::Calldata
+                pos += 1
+            } else if is_kw(src, lex, pos, b"storage") {
+                loc = DataLoc::Storage
+                pos += 1
+            } else if is_kw(src, lex, pos, b"indexed") {
+                indexed = true
+                pos += 1
+            } else {
+                break
+            }
+        }
+        if (pty as usize) < types.count {
+            types.nodes[pty as usize].loc = loc
+        }
+        var pname = Span::empty()
+        if tok_at(lex, pos).kind == TokKind::Ident {
+            pname = tok_at(lex, pos).span
+            pos += 1
+        }
+        if param_count >= PCAP {
+            return Result::Err(ParseError { kind: ParseErrorKind::CapacityExceeded, span: pname })
+        }
+        params[param_count] = KParam { name: pname, ty: pty, indexed }
+        param_count += 1
+        count += 1
+        if tok_at(lex, pos).kind == TokKind::Comma {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if tok_at(lex, pos).kind != TokKind::RParen {
+        return Result::Err(ParseError { kind: ParseErrorKind::ExpectedToken, span: tok_at(lex, pos).span })
+    }
+    pos += 1
+    Result::Ok((start, count))
+}
+
+/// Parses a Classic Solidity contract source from `b"..."` into a `ParsedUnit`
+/// (skipping function bodies to minimize CTFE steps when only ABI/signatures are needed).
+pub const fn parse_solidity_unit<
+    const N: usize,
+    const TOK_CAP: usize,
+    const TCAP: usize,
+    const PCAP: usize,
+    const MAX_VARS: usize,
+    const MAX_FNS: usize,
+    const MAX_EVS: usize,
+    const MAX_ERRS: usize,
+>(
+    _ src: [u8; N],
+) -> Result<ParseError, ParsedUnit<TCAP, PCAP, MAX_VARS, MAX_FNS, MAX_EVS, MAX_ERRS>> {
+    var dummy_ast: AstArena<1, 1> = AstArena::empty()
+    parse_solidity_core<N, TOK_CAP, TCAP, PCAP, MAX_VARS, MAX_FNS, MAX_EVS, MAX_ERRS, 1, 1>(
+        src,
+        mut dummy_ast,
+        false,
+    )
+}
+
+/// Parses a Classic Solidity contract source from `b"..."` including every
+/// function body into `AstArena<ECAP, SCAP>`.
+pub const fn parse_solidity_full<
+    const N: usize,
+    const TOK_CAP: usize,
+    const TCAP: usize,
+    const PCAP: usize,
+    const MAX_VARS: usize,
+    const MAX_FNS: usize,
+    const MAX_EVS: usize,
+    const MAX_ERRS: usize,
+    const ECAP: usize,
+    const SCAP: usize,
+>(
+    _ src: [u8; N],
+) -> Result<ParseError, ParsedFullUnit<TCAP, PCAP, MAX_VARS, MAX_FNS, MAX_EVS, MAX_ERRS, ECAP, SCAP>> {
+    var ast: AstArena<ECAP, SCAP> = AstArena::empty()
+    let unit = match parse_solidity_core<N, TOK_CAP, TCAP, PCAP, MAX_VARS, MAX_FNS, MAX_EVS, MAX_ERRS, ECAP, SCAP>(
+        src,
+        mut ast,
+        true,
+    ) {
+        Result::Ok(u) => u,
+        Result::Err(e) => return Result::Err(e),
+    }
+    Result::Ok(ParsedFullUnit { unit, ast })
+}
+
+const fn parse_solidity_core<
+    const N: usize,
+    const TOK_CAP: usize,
+    const TCAP: usize,
+    const PCAP: usize,
+    const MAX_VARS: usize,
+    const MAX_FNS: usize,
+    const MAX_EVS: usize,
+    const MAX_ERRS: usize,
+    const ECAP: usize,
+    const SCAP: usize,
+>(
+    _ src: [u8; N],
+    _ ast: mut AstArena<ECAP, SCAP>,
+    _ parse_bodies: bool,
+) -> Result<ParseError, ParsedUnit<TCAP, PCAP, MAX_VARS, MAX_FNS, MAX_EVS, MAX_ERRS>> {
+    let lex = match lex_solidity<N, TOK_CAP>(src) {
+        Result::Ok(l) => l,
+        Result::Err(e) => return Result::Err(ParseError { kind: ParseErrorKind::LexFailed, span: e.span }),
+    }
+    var types: TypeArena<TCAP> = TypeArena::empty()
+    var params: [KParam; PCAP] = [KParam::empty(); PCAP]
+    var param_count: usize = 0
+    var unit_contract: KContract<MAX_VARS, MAX_FNS, MAX_EVS, MAX_ERRS> = KContract::empty()
+    var pos: usize = 0
+
+    // Skip top-level pragma / import / file-level items until contract header
+    while pos < lex.count && tok_at(lex, pos).kind != TokKind::Eof {
+        if is_kw(src, lex, pos, b"pragma") || is_kw(src, lex, pos, b"import") || is_kw(src, lex, pos, b"using") {
+            while tok_at(lex, pos).kind != TokKind::Semi && tok_at(lex, pos).kind != TokKind::Eof {
+                pos += 1
+            }
+            if tok_at(lex, pos).kind == TokKind::Semi {
+                pos += 1
+            }
+            continue
+        }
+        if is_kw(src, lex, pos, b"abstract")
+            || is_kw(src, lex, pos, b"contract")
+            || is_kw(src, lex, pos, b"interface")
+            || is_kw(src, lex, pos, b"library")
+        {
+            break
+        }
+        pos += 1
+    }
+
+    if is_kw(src, lex, pos, b"abstract") {
+        unit_contract.kind = ContractKind::AbstractContract
+        pos += 1
+        if is_kw(src, lex, pos, b"contract") {
+            pos += 1
+        }
+    } else if is_kw(src, lex, pos, b"interface") {
+        unit_contract.kind = ContractKind::Interface
+        pos += 1
+    } else if is_kw(src, lex, pos, b"library") {
+        unit_contract.kind = ContractKind::Library
+        pos += 1
+    } else if is_kw(src, lex, pos, b"contract") {
+        unit_contract.kind = ContractKind::Contract
+        pos += 1
+    } else {
+        return Result::Err(ParseError { kind: ParseErrorKind::ExpectedToken, span: tok_at(lex, pos).span })
+    }
+
+    let cname_tok = tok_at(lex, pos)
+    if cname_tok.kind != TokKind::Ident {
+        return Result::Err(ParseError { kind: ParseErrorKind::ExpectedIdent, span: cname_tok.span })
+    }
+    unit_contract.name = cname_tok.span
+    pos += 1
+
+    // Optional `is Base1, Base2(args)` inheritance clause
+    if is_kw(src, lex, pos, b"is") {
+        pos += 1
+        while tok_at(lex, pos).kind != TokKind::LBrace && tok_at(lex, pos).kind != TokKind::Eof {
+            if tok_at(lex, pos).kind == TokKind::Ident {
+                unit_contract.base_count += 1
+                pos += 1
+                while tok_at(lex, pos).kind == TokKind::Dot && tok_at(lex, pos + 1).kind == TokKind::Ident {
+                    pos += 2
+                }
+                if tok_at(lex, pos).kind == TokKind::LParen {
+                    let _ = skip_balanced(lex, mut pos, TokKind::LParen, TokKind::RParen)
+                }
+            }
+            if tok_at(lex, pos).kind == TokKind::Comma {
+                pos += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    if tok_at(lex, pos).kind != TokKind::LBrace {
+        return Result::Err(ParseError { kind: ParseErrorKind::ExpectedToken, span: tok_at(lex, pos).span })
+    }
+    pos += 1
+
+    // Contract items
+    while tok_at(lex, pos).kind != TokKind::RBrace && tok_at(lex, pos).kind != TokKind::Eof {
+        if is_kw(src, lex, pos, b"event") {
+            pos += 1
+            let ename = tok_at(lex, pos).span
+            pos += 1
+            let (ps, pc) = match parse_param_list(src, lex, mut pos, mut types, mut params, mut param_count) {
+                Result::Ok(p) => p,
+                Result::Err(e) => return Result::Err(e),
+            }
+            var anon = false
+            if is_kw(src, lex, pos, b"anonymous") {
+                anon = true
+                pos += 1
+            }
+            if tok_at(lex, pos).kind == TokKind::Semi {
+                pos += 1
+            }
+            if unit_contract.event_count < MAX_EVS {
+                unit_contract.events[unit_contract.event_count] = KEvent {
+                    name: ename,
+                    param_start: ps,
+                    param_count: pc,
+                    anonymous: anon,
+                }
+                unit_contract.event_count += 1
+            }
+            continue
+        }
+
+        if is_kw(src, lex, pos, b"error")
+            && tok_at(lex, pos + 1).kind == TokKind::Ident
+            && tok_at(lex, pos + 2).kind == TokKind::LParen
+        {
+            pos += 1
+            let ename = tok_at(lex, pos).span
+            pos += 1
+            let (ps, pc) = match parse_param_list(src, lex, mut pos, mut types, mut params, mut param_count) {
+                Result::Ok(p) => p,
+                Result::Err(e) => return Result::Err(e),
+            }
+            if tok_at(lex, pos).kind == TokKind::Semi {
+                pos += 1
+            }
+            if unit_contract.error_count < MAX_ERRS {
+                unit_contract.errors[unit_contract.error_count] = KError {
+                    name: ename,
+                    param_start: ps,
+                    param_count: pc,
+                }
+                unit_contract.error_count += 1
+            }
+            continue
+        }
+
+        if is_kw(src, lex, pos, b"struct") {
+            unit_contract.struct_count += 1
+            while tok_at(lex, pos).kind != TokKind::LBrace
+                && tok_at(lex, pos).kind != TokKind::Semi
+                && tok_at(lex, pos).kind != TokKind::Eof
+            {
+                pos += 1
+            }
+            if tok_at(lex, pos).kind == TokKind::LBrace {
+                let _ = skip_balanced(lex, mut pos, TokKind::LBrace, TokKind::RBrace)
+            } else if tok_at(lex, pos).kind == TokKind::Semi {
+                pos += 1
+            }
+            continue
+        }
+
+        if is_kw(src, lex, pos, b"enum") {
+            unit_contract.enum_count += 1
+            while tok_at(lex, pos).kind != TokKind::LBrace
+                && tok_at(lex, pos).kind != TokKind::Semi
+                && tok_at(lex, pos).kind != TokKind::Eof
+            {
+                pos += 1
+            }
+            if tok_at(lex, pos).kind == TokKind::LBrace {
+                let _ = skip_balanced(lex, mut pos, TokKind::LBrace, TokKind::RBrace)
+            } else if tok_at(lex, pos).kind == TokKind::Semi {
+                pos += 1
+            }
+            continue
+        }
+
+        if is_kw(src, lex, pos, b"modifier") {
+            unit_contract.modifier_count += 1
+            while tok_at(lex, pos).kind != TokKind::LBrace
+                && tok_at(lex, pos).kind != TokKind::Semi
+                && tok_at(lex, pos).kind != TokKind::Eof
+            {
+                pos += 1
+            }
+            if tok_at(lex, pos).kind == TokKind::LBrace {
+                let _ = skip_balanced(lex, mut pos, TokKind::LBrace, TokKind::RBrace)
+            } else if tok_at(lex, pos).kind == TokKind::Semi {
+                pos += 1
+            }
+            continue
+        }
+
+        if is_kw(src, lex, pos, b"using") || is_kw(src, lex, pos, b"type") {
+            if is_kw(src, lex, pos, b"using") {
+                unit_contract.using_count += 1
+            }
+            while tok_at(lex, pos).kind != TokKind::Semi && tok_at(lex, pos).kind != TokKind::Eof {
+                pos += 1
+            }
+            if tok_at(lex, pos).kind == TokKind::Semi {
+                pos += 1
+            }
+            continue
+        }
+
+        if is_kw(src, lex, pos, b"function")
+            || is_kw(src, lex, pos, b"constructor")
+            || is_kw(src, lex, pos, b"fallback")
+            || is_kw(src, lex, pos, b"receive")
+        {
+            var entry = KFnEntry::empty()
+            if is_kw(src, lex, pos, b"constructor") {
+                entry.is_constructor = true
+                entry.name = tok_at(lex, pos).span
+                pos += 1
+            } else if is_kw(src, lex, pos, b"fallback") {
+                entry.is_fallback = true
+                entry.name = tok_at(lex, pos).span
+                pos += 1
+            } else if is_kw(src, lex, pos, b"receive") {
+                entry.is_receive = true
+                entry.name = tok_at(lex, pos).span
+                pos += 1
+            } else {
+                pos += 1
+                if tok_at(lex, pos).kind == TokKind::Ident {
+                    entry.name = tok_at(lex, pos).span
+                    pos += 1
+                }
+            }
+            let (ps, pc) = match parse_param_list(src, lex, mut pos, mut types, mut params, mut param_count) {
+                Result::Ok(p) => p,
+                Result::Err(e) => return Result::Err(e),
+            }
+            entry.param_start = ps
+            entry.param_count = pc
+
+            while tok_at(lex, pos).kind != TokKind::LBrace
+                && tok_at(lex, pos).kind != TokKind::Semi
+                && tok_at(lex, pos).kind != TokKind::Eof
+            {
+                if is_kw(src, lex, pos, b"public") {
+                    entry.visibility = Visibility::Public
+                    pos += 1
+                } else if is_kw(src, lex, pos, b"external") {
+                    entry.visibility = Visibility::External
+                    pos += 1
+                } else if is_kw(src, lex, pos, b"internal") {
+                    entry.visibility = Visibility::Internal
+                    pos += 1
+                } else if is_kw(src, lex, pos, b"private") {
+                    entry.visibility = Visibility::Private
+                    pos += 1
+                } else if is_kw(src, lex, pos, b"pure") {
+                    entry.mutability = Mutability::Pure
+                    pos += 1
+                } else if is_kw(src, lex, pos, b"view") {
+                    entry.mutability = Mutability::View
+                    pos += 1
+                } else if is_kw(src, lex, pos, b"payable") {
+                    entry.mutability = Mutability::Payable
+                    pos += 1
+                } else if is_kw(src, lex, pos, b"returns") {
+                    pos += 1
+                    let (rs, rc) = match parse_param_list(src, lex, mut pos, mut types, mut params, mut param_count) {
+                        Result::Ok(r) => r,
+                        Result::Err(e) => return Result::Err(e),
+                    }
+                    entry.ret_start = rs
+                    entry.ret_count = rc
+                } else if tok_at(lex, pos).kind == TokKind::LParen {
+                    let _ = skip_balanced(lex, mut pos, TokKind::LParen, TokKind::RParen)
+                } else {
+                    pos += 1
+                }
+            }
+
+            if tok_at(lex, pos).kind == TokKind::LBrace {
+                entry.has_body = true
+                if parse_bodies {
+                    entry.body_stmt = parse_block(src, lex, mut pos, mut ast)
+                } else {
+                    let _ = skip_balanced(lex, mut pos, TokKind::LBrace, TokKind::RBrace)
+                }
+            } else if tok_at(lex, pos).kind == TokKind::Semi {
+                pos += 1
+            }
+            if unit_contract.function_count < MAX_FNS {
+                unit_contract.functions[unit_contract.function_count] = entry
+                unit_contract.function_count += 1
+            }
+            continue
+        }
+
+        // State variable declaration
+        let sv_ty = match parse_type(src, lex, mut pos, mut types) {
+            Result::Ok(t) => t,
+            Result::Err(e) => return Result::Err(e),
+        }
+        var sv = KStateVar::empty()
+        sv.ty = sv_ty
+        while pos < lex.count {
+            if is_kw(src, lex, pos, b"public") {
+                sv.visibility = Visibility::Public
+                pos += 1
+            } else if is_kw(src, lex, pos, b"internal") {
+                sv.visibility = Visibility::Internal
+                pos += 1
+            } else if is_kw(src, lex, pos, b"private") {
+                sv.visibility = Visibility::Private
+                pos += 1
+            } else if is_kw(src, lex, pos, b"constant") {
+                sv.is_constant = true
+                pos += 1
+            } else if is_kw(src, lex, pos, b"immutable") {
+                sv.is_immutable = true
+                pos += 1
+            } else if is_kw(src, lex, pos, b"transient") {
+                sv.is_transient = true
+                pos += 1
+            } else if is_kw(src, lex, pos, b"override") {
+                pos += 1
+                if tok_at(lex, pos).kind == TokKind::LParen {
+                    let _ = skip_balanced(lex, mut pos, TokKind::LParen, TokKind::RParen)
+                }
+            } else {
+                break
+            }
+        }
+        if tok_at(lex, pos).kind == TokKind::Ident {
+            sv.name = tok_at(lex, pos).span
+            pos += 1
+        }
+        while tok_at(lex, pos).kind != TokKind::Semi && tok_at(lex, pos).kind != TokKind::Eof {
+            pos += 1
+        }
+        if tok_at(lex, pos).kind == TokKind::Semi {
+            pos += 1
+        }
+        if unit_contract.state_var_count < MAX_VARS {
+            unit_contract.state_vars[unit_contract.state_var_count] = sv
+            unit_contract.state_var_count += 1
+        }
+    }
+
+    Result::Ok(ParsedUnit {
+        types,
+        params,
+        param_count,
+        target: unit_contract,
+    })
+}

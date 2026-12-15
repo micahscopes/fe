@@ -1,0 +1,68 @@
+//! Zero-copy byte spans over compile-time `[u8; N]` Solidity sources.
+
+use core::marker::Copy
+use core::ops::Eq
+use ingot::derive::StructEqDerive
+
+pub struct Span {
+    pub start: usize,
+    pub len: usize,
+}
+
+impl Copy for Span {}
+
+impl Eq for Span with (StructEqDerive)
+
+impl Span {
+    pub const fn empty() -> Self {
+        Self { start: 0, len: 0 }
+    }
+
+    pub const fn new(_ start: usize, _ len: usize) -> Self {
+        Self { start, len }
+    }
+
+    pub const fn end(self) -> usize {
+        self.start + self.len
+    }
+
+    pub const fn merge(self, _ other: Self) -> Self {
+        let s = if self.start < other.start { self.start } else { other.start }
+        let e1 = self.end()
+        let e2 = other.end()
+        let e = if e1 > e2 { e1 } else { e2 }
+        Self { start: s, len: e - s }
+    }
+}
+
+pub const fn spans_eq<const N: usize>(_ src: [u8; N], _ a: Span, _ b: Span) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    var i: usize = 0
+    while i < a.len {
+        if src[a.start + i] != src[b.start + i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub const fn span_eq_bytes<const N: usize, const M: usize>(
+    _ src: [u8; N],
+    _ span: Span,
+    _ lit: [u8; M],
+) -> bool {
+    if span.len != M {
+        return false
+    }
+    var i: usize = 0
+    while i < M {
+        if src[span.start + i] != lit[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}

@@ -1,0 +1,278 @@
+//! Compile-time Classic Solidity storage slot packing layout (`StorageLayout`)
+//! and ABI selector dispatch table with compile-time selector collision checking
+//! (`SelectorTable`), sharing the exact semantics of the Rust `classic-sol` frontend.
+
+use core::marker::Copy
+use core::result::Result
+use ingot::kernel_ir::{
+    KContract,
+    KParam,
+    Visibility,
+    compute_selector,
+}
+use ingot::span::Span
+use ingot::types::{TypeArena, TypeTag}
+
+/// Static byte width of a Solidity scalar type for storage slot packing.
+/// Returns 0 for dynamic/mapping/non-packable types (which always start a fresh 32-byte slot).
+pub const fn scalar_storage_bytes<const TCAP: usize>(_ types: TypeArena<TCAP>, _ tid: u16) -> u8 {
+    let idx = tid as usize
+    if idx >= types.count {
+        return 0
+    }
+    let node = types.nodes[idx]
+    match node.tag {
+        TypeTag::Bool => 1,
+        TypeTag::Address => 20,
+        TypeTag::Uint => (node.width / 8).downcast_truncate(),
+        TypeTag::Int => (node.width / 8).downcast_truncate(),
+        TypeTag::BytesFixed => node.width.downcast_truncate(),
+        _ => 0,
+    }
+}
+
+pub struct SlotBinding {
+    pub var_index: u16,
+    pub slot: u16,
+    pub byte_offset: u8,
+    pub byte_width: u8,
+    pub is_packed: bool,
+    pub is_transient: bool,
+}
+
+impl Copy for SlotBinding {}
+
+impl SlotBinding {
+    pub const fn empty() -> Self {
+        Self {
+            var_index: 0,
+            slot: 0,
+            byte_offset: 0,
+            byte_width: 0,
+            is_packed: false,
+            is_transient: false,
+        }
+    }
+}
+
+pub struct StorageLayout<const MAX_VARS: usize> {
+    pub bindings: [SlotBinding; MAX_VARS],
+    pub binding_count: usize,
+    pub persistent_slots: u16,
+    pub transient_slots: u16,
+}
+
+impl<const MAX_VARS: usize> Copy for StorageLayout<MAX_VARS> {}
+
+/// Number of 32-byte storage slots occupied by a non-scalar Solidity type.
+/// Handles fixed-size arrays (`uint256[2]` -> 2 slots, `uint8[33]` -> 2 slots);
+/// mappings and dynamic arrays occupy 1 root slot.
+pub const fn type_storage_slots<const TCAP: usize>(_ types: TypeArena<TCAP>, _ tid: u16) -> u16 {
+    let idx = tid as usize
+    if idx >= types.count {
+        return 1
+    }
+    let node = types.nodes[idx]
+    if node.tag == TypeTag::FixedArray {
+        let n = node.array_len
+        if n == 0 {
+            return 0
+        }
+        let ew = scalar_storage_bytes(types, node.child0)
+        if ew > 0 && ew <= 16 {
+            let per_slot = (32 / (ew as u64))
+            return ((n + per_slot - 1) / per_slot).downcast_truncate()
+        }
+        let eslots = type_storage_slots(types, node.child0) as u64
+        return (n * eslots).downcast_truncate()
+    }
+    1
+}
+
+/// Computes Classic Solidity persistent and transient storage slot layout with
+/// consecutive narrow-scalar slot packing (EVM 32-byte slot packing rules).
+pub const fn compute_storage_layout<
+    const TCAP: usize,
+    const MAX_VARS: usize,
+    const MAX_FNS: usize,
+    const MAX_EVS: usize,
+    const MAX_ERRS: usize,
+>(
+    _ types: TypeArena<TCAP>,
+    _ target: KContract<MAX_VARS, MAX_FNS, MAX_EVS, MAX_ERRS>,
+) -> StorageLayout<MAX_VARS> {
+    var bindings: [SlotBinding; MAX_VARS] = [SlotBinding::empty(); MAX_VARS]
+    var bcount: usize = 0
+
+    var cur_slot: u16 = 0
+    var cur_offset: u8 = 0
+    var slot_has_data = false
+    var last_persistent_idx: usize = 0
+    var t_slot: u16 = 0
+
+    var i: usize = 0
+    while i < target.state_var_count {
+        let sv = target.state_vars[i]
+        if sv.is_constant || sv.is_immutable {
+            i += 1
+            continue
+        }
+        let w = scalar_storage_bytes(types, sv.ty)
+        if sv.is_transient {
+            bindings[bcount] = SlotBinding {
+                var_index: i.downcast_truncate(),
+                slot: t_slot,
+                byte_offset: 0,
+                byte_width: if w == 0 { 32 } else { w },
+                is_packed: false,
+                is_transient: true,
+            }
+            bcount += 1
+            t_slot += 1
+            i += 1
+            continue
+        }
+
+        if w > 0 && w < 32 {
+            if slot_has_data && (cur_offset as u16) + (w as u16) <= 32 {
+                // Pack into current persistent slot (never touch an interleaved transient binding)
+                bindings[last_persistent_idx].is_packed = true
+                bindings[bcount] = SlotBinding {
+                    var_index: i.downcast_truncate(),
+                    slot: cur_slot,
+                    byte_offset: cur_offset,
+                    byte_width: w,
+                    is_packed: true,
+                    is_transient: false,
+                }
+                last_persistent_idx = bcount
+                bcount += 1
+                cur_offset += w
+            } else {
+                if slot_has_data {
+                    cur_slot += 1
+                }
+                bindings[bcount] = SlotBinding {
+                    var_index: i.downcast_truncate(),
+                    slot: cur_slot,
+                    byte_offset: 0,
+                    byte_width: w,
+                    is_packed: false,
+                    is_transient: false,
+                }
+                last_persistent_idx = bcount
+                bcount += 1
+                cur_offset = w
+                slot_has_data = true
+            }
+        } else {
+            if slot_has_data {
+                cur_slot += 1
+                cur_offset = 0
+                slot_has_data = false
+            }
+            bindings[bcount] = SlotBinding {
+                var_index: i.downcast_truncate(),
+                slot: cur_slot,
+                byte_offset: 0,
+                byte_width: 32,
+                is_packed: false,
+                is_transient: false,
+            }
+            last_persistent_idx = bcount
+            bcount += 1
+            cur_slot += type_storage_slots(types, sv.ty)
+        }
+        i += 1
+    }
+
+    let total_persistent = if slot_has_data { cur_slot + 1 } else { cur_slot }
+    StorageLayout {
+        bindings,
+        binding_count: bcount,
+        persistent_slots: total_persistent,
+        transient_slots: t_slot,
+    }
+}
+
+pub struct SelectorEntry {
+    pub fn_index: u16,
+    pub selector: u32,
+    pub name: Span,
+}
+
+impl Copy for SelectorEntry {}
+
+impl SelectorEntry {
+    pub const fn empty() -> Self {
+        Self { fn_index: 0, selector: 0, name: Span::empty() }
+    }
+}
+
+pub struct SelectorCollision {
+    pub first_fn: u16,
+    pub second_fn: u16,
+    pub selector: u32,
+}
+
+impl Copy for SelectorCollision {}
+
+pub struct SelectorTable<const MAX_FNS: usize> {
+    pub entries: [SelectorEntry; MAX_FNS],
+    pub count: usize,
+}
+
+impl<const MAX_FNS: usize> Copy for SelectorTable<MAX_FNS> {}
+
+/// Builds the ABI dispatch selector table for all external/public functions
+/// and fails closed at compile time if two functions share a 4-byte selector.
+pub const fn build_selector_table<
+    const N: usize,
+    const TCAP: usize,
+    const PCAP: usize,
+    const MAX_VARS: usize,
+    const MAX_FNS: usize,
+    const MAX_EVS: usize,
+    const MAX_ERRS: usize,
+>(
+    _ src: [u8; N],
+    _ types: TypeArena<TCAP>,
+    _ params: [KParam; PCAP],
+    _ target: KContract<MAX_VARS, MAX_FNS, MAX_EVS, MAX_ERRS>,
+) -> Result<SelectorCollision, SelectorTable<MAX_FNS>> {
+    var entries: [SelectorEntry; MAX_FNS] = [SelectorEntry::empty(); MAX_FNS]
+    var count: usize = 0
+
+    var i: usize = 0
+    while i < target.function_count {
+        let f = target.functions[i]
+        if f.is_constructor || f.is_fallback || f.is_receive {
+            i += 1
+            continue
+        }
+        if f.visibility == Visibility::Public || f.visibility == Visibility::External {
+            let sel = compute_selector(src, types, params, f.name, f.param_start, f.param_count)
+            // Fail closed on duplicate 4-byte selector
+            var j: usize = 0
+            while j < count {
+                if entries[j].selector == sel {
+                    return Result::Err(SelectorCollision {
+                        first_fn: entries[j].fn_index,
+                        second_fn: i.downcast_truncate(),
+                        selector: sel,
+                    })
+                }
+                j += 1
+            }
+            entries[count] = SelectorEntry {
+                fn_index: i.downcast_truncate(),
+                selector: sel,
+                name: f.name,
+            }
+            count += 1
+        }
+        i += 1
+    }
+
+    Result::Ok(SelectorTable { entries, count })
+}

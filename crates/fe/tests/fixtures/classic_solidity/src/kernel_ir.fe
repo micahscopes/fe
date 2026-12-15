@@ -1,0 +1,251 @@
+//! Fe-native mirror of the shared Classic Solidity denotational Kernel IR
+//! plus arbitrary-length canonical ABI selector & event topic0 computation.
+
+use core::marker::Copy
+use core::ops::Eq
+use ingot::derive::EnumEqDerive
+use ingot::keccak::{keccak256_bytes, keccak256_selector}
+use ingot::span::Span
+use ingot::types::{TypeArena, buf_push, write_canonical_type}
+
+pub enum ContractKind {
+    Contract,
+    AbstractContract,
+    Interface,
+    Library,
+}
+
+impl Copy for ContractKind {}
+
+impl Eq for ContractKind with (EnumEqDerive)
+
+pub enum Visibility {
+    Public,
+    External,
+    Internal,
+    Private,
+}
+
+impl Copy for Visibility {}
+
+impl Eq for Visibility with (EnumEqDerive)
+
+pub enum Mutability {
+    NonPayable,
+    View,
+    Pure,
+    Payable,
+}
+
+impl Copy for Mutability {}
+
+impl Eq for Mutability with (EnumEqDerive)
+
+pub struct KParam {
+    pub name: Span,
+    pub ty: u16,
+    pub indexed: bool,
+}
+
+impl Copy for KParam {}
+
+impl KParam {
+    pub const fn empty() -> Self {
+        Self { name: Span::empty(), ty: 0, indexed: false }
+    }
+}
+
+pub struct KStateVar {
+    pub name: Span,
+    pub ty: u16,
+    pub visibility: Visibility,
+    pub is_constant: bool,
+    pub is_immutable: bool,
+    pub is_transient: bool,
+}
+
+impl Copy for KStateVar {}
+
+impl KStateVar {
+    pub const fn empty() -> Self {
+        Self {
+            name: Span::empty(),
+            ty: 0,
+            visibility: Visibility::Internal,
+            is_constant: false,
+            is_immutable: false,
+            is_transient: false,
+        }
+    }
+}
+
+pub struct KFnEntry {
+    pub name: Span,
+    pub param_start: u16,
+    pub param_count: u16,
+    pub ret_start: u16,
+    pub ret_count: u16,
+    pub visibility: Visibility,
+    pub mutability: Mutability,
+    pub is_constructor: bool,
+    pub is_fallback: bool,
+    pub is_receive: bool,
+    pub has_body: bool,
+    pub body_stmt: u16,
+}
+
+impl Copy for KFnEntry {}
+
+impl KFnEntry {
+    pub const fn empty() -> Self {
+        Self {
+            name: Span::empty(),
+            param_start: 0,
+            param_count: 0,
+            ret_start: 0,
+            ret_count: 0,
+            visibility: Visibility::Public,
+            mutability: Mutability::NonPayable,
+            is_constructor: false,
+            is_fallback: false,
+            is_receive: false,
+            has_body: false,
+            body_stmt: 0,
+        }
+    }
+}
+
+pub struct KEvent {
+    pub name: Span,
+    pub param_start: u16,
+    pub param_count: u16,
+    pub anonymous: bool,
+}
+
+impl Copy for KEvent {}
+
+impl KEvent {
+    pub const fn empty() -> Self {
+        Self { name: Span::empty(), param_start: 0, param_count: 0, anonymous: false }
+    }
+}
+
+pub struct KError {
+    pub name: Span,
+    pub param_start: u16,
+    pub param_count: u16,
+}
+
+impl Copy for KError {}
+
+impl KError {
+    pub const fn empty() -> Self {
+        Self { name: Span::empty(), param_start: 0, param_count: 0 }
+    }
+}
+
+pub struct KContract<const MAX_VARS: usize, const MAX_FNS: usize, const MAX_EVS: usize, const MAX_ERRS: usize> {
+    pub kind: ContractKind,
+    pub name: Span,
+    pub base_count: usize,
+    pub state_vars: [KStateVar; MAX_VARS],
+    pub state_var_count: usize,
+    pub functions: [KFnEntry; MAX_FNS],
+    pub function_count: usize,
+    pub events: [KEvent; MAX_EVS],
+    pub event_count: usize,
+    pub errors: [KError; MAX_ERRS],
+    pub error_count: usize,
+    pub struct_count: usize,
+    pub enum_count: usize,
+    pub modifier_count: usize,
+    pub using_count: usize,
+}
+
+impl<const MAX_VARS: usize, const MAX_FNS: usize, const MAX_EVS: usize, const MAX_ERRS: usize> Copy
+    for KContract<MAX_VARS, MAX_FNS, MAX_EVS, MAX_ERRS> {}
+
+impl<const MAX_VARS: usize, const MAX_FNS: usize, const MAX_EVS: usize, const MAX_ERRS: usize>
+    KContract<MAX_VARS, MAX_FNS, MAX_EVS, MAX_ERRS>
+{
+    pub const fn empty() -> Self {
+        Self {
+            kind: ContractKind::Contract,
+            name: Span::empty(),
+            base_count: 0,
+            state_vars: [KStateVar::empty(); MAX_VARS],
+            state_var_count: 0,
+            functions: [KFnEntry::empty(); MAX_FNS],
+            function_count: 0,
+            events: [KEvent::empty(); MAX_EVS],
+            event_count: 0,
+            errors: [KError::empty(); MAX_ERRS],
+            error_count: 0,
+            struct_count: 0,
+            enum_count: 0,
+            modifier_count: 0,
+            using_count: 0,
+        }
+    }
+}
+
+/// Computes the 4-byte Ethereum ABI selector for a parsed function or custom error
+/// using a 512-byte canonical signature buffer (no 128-byte cap).
+pub const fn compute_selector<const N: usize, const TCAP: usize, const PCAP: usize>(
+    _ src: [u8; N],
+    _ types: TypeArena<TCAP>,
+    _ params: [KParam; PCAP],
+    _ name: Span,
+    _ pstart: u16,
+    _ pcount: u16,
+) -> u32 {
+    var buf: [u8; 512] = [0; 512]
+    var len: usize = 0
+    var i: usize = 0
+    while i < name.len {
+        let _ = buf_push(mut buf, mut len, src[name.start + i])
+        i += 1
+    }
+    let _ = buf_push(mut buf, mut len, b'(')
+    var p: usize = 0
+    let pc = pcount as usize
+    let ps = pstart as usize
+    while p < pc {
+        if p > 0 {
+            let _ = buf_push(mut buf, mut len, b',')
+        }
+        let _ = write_canonical_type(src, types, params[ps + p].ty, mut buf, mut len)
+        p += 1
+    }
+    let _ = buf_push(mut buf, mut len, b')')
+    keccak256_selector(buf, len)
+}
+
+/// Computes the 32-byte Ethereum event topic0 hash for a parsed Solidity event.
+pub const fn compute_event_topic0<const N: usize, const TCAP: usize, const PCAP: usize>(
+    _ src: [u8; N],
+    _ types: TypeArena<TCAP>,
+    _ params: [KParam; PCAP],
+    _ ev: KEvent,
+) -> [u8; 32] {
+    var buf: [u8; 512] = [0; 512]
+    var len: usize = 0
+    var i: usize = 0
+    while i < ev.name.len {
+        let _ = buf_push(mut buf, mut len, src[ev.name.start + i])
+        i += 1
+    }
+    let _ = buf_push(mut buf, mut len, b'(')
+    var p: usize = 0
+    let pc = ev.param_count as usize
+    let ps = ev.param_start as usize
+    while p < pc {
+        if p > 0 {
+            let _ = buf_push(mut buf, mut len, b',')
+        }
+        let _ = write_canonical_type(src, types, params[ps + p].ty, mut buf, mut len)
+        p += 1
+    }
+    let _ = buf_push(mut buf, mut len, b')')
+    keccak256_bytes(buf, len)
+}
