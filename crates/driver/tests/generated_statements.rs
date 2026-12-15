@@ -140,7 +140,7 @@ const fn unused() -> Code<Item> {
     let [error] = diagnostics.as_slice() else {
         panic!("{}", db.format_complete_diagnostics(&diagnostics));
     };
-    assert_eq!(error.error_code.to_string(), "19-0000");
+    assert_eq!(error.error_code.to_string(), "8-0165");
     assert!(error.message.contains("Code<Stmts>"), "{error:?}");
     let primary = error.first_span().unwrap();
     assert_eq!(primary.file, file);
