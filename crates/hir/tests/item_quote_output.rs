@@ -75,7 +75,7 @@ fn prepare_single_db(db: &mut HirAnalysisTestDb, file: common::file::File) {
             .is_none()
     );
     let header_range = derive_header_range(db, input_mod);
-    let frozen_body = code.freeze(db, Some(impl_scope)).unwrap();
+    let frozen_body = code.freeze(db, Some(impl_scope)).unwrap().0;
     drop(outcome);
     let url = file.url(db).unwrap();
     let plan = FrozenGenerationRequest::complete(
@@ -266,7 +266,7 @@ const CHECK: u256 = <Target as Out>::GENERATED
     else {
         panic!("provider did not return interface item code");
     };
-    let frozen_iface = iface_code.freeze(&db, Some(impl_scope)).unwrap();
+    let frozen_iface = iface_code.freeze(&db, Some(impl_scope)).unwrap().0;
 
     let url = file.url(&db).unwrap();
     // Stage 1: publish interface only and verify ClosedInterface sees Output = u256.
@@ -308,7 +308,7 @@ const CHECK: u256 = <Target as Out>::GENERATED
         panic!("provider did not return body item code");
     };
     let closed_impl_scope = closed_mod.all_impl_traits(&db)[0].scope();
-    let frozen_body = body_code.freeze(&db, Some(closed_impl_scope)).unwrap();
+    let frozen_body = body_code.freeze(&db, Some(closed_impl_scope)).unwrap().0;
     db.generation_inputs().replace_files(
         &mut db,
         std::slice::from_ref(&url),
@@ -397,7 +397,7 @@ impl Out for Pair with (Inspect)
         let SemConstValue::ItemCode { code, .. } = val.value(db) else {
             panic!("provider did not return item code");
         };
-        code.freeze(db, Some(impl_scope)).unwrap()
+        code.freeze(db, Some(impl_scope)).unwrap().0
     };
 
     let impl_code = eval_code(&db, "make_impl");

@@ -4724,6 +4724,14 @@ fn test_cli_test_unsafe_trust_allows_trusted_and_safe_uses() {
         ("unsafe_trust_allowed", "allowed_created_contract"),
         ("unsafe_trust_delegated", "delegated_unsafe_use"),
         ("unsafe_trust_unused_unsafe_impls", "builds_values"),
+        ("unsafe_trust_const_allowed", "via_const"),
+        ("unsafe_trust_const_allowed", "assoc"),
+        ("unsafe_trust_const_allowed", "pat"),
+        ("unsafe_trust_const_safe", "reads_a_safe_constant"),
+        (
+            "unsafe_trust_assoc_const_roots_allowed",
+            "nothing_reads_a_constant",
+        ),
         (
             "unsafe_trust_relied_marker_impl_allowed",
             "relies_on_an_impl_written_here",
@@ -4732,6 +4740,7 @@ fn test_cli_test_unsafe_trust_allows_trusted_and_safe_uses() {
             "unsafe_trust_relied_marker_impl_allowed",
             "relies_on_an_impl_of_a_trusted_package",
         ),
+        ("unsafe_trust_type_consts_allowed", "types_and_arguments"),
         ("unsafe_trust_panic_payload_allowed", "unwrap_err"),
         (
             "unsafe_trust_init_allowed",
@@ -4791,6 +4800,11 @@ fn test_cli_test_unsafe_trust_rejects_untrusted_unsafe_uses() {
         (
             "unsafe_trust_create",
             "evm.create2<dep::Vault>(value: Wei::zero(), args: (), salt: 0)",
+            "to trust `dep`, add `allow_unsafe = true` to its entry under `[dependencies]` in fe.toml",
+        ),
+        (
+            "unsafe_trust_default_constant_read",
+            "A::K",
             "to trust `dep`, add `allow_unsafe = true` to its entry under `[dependencies]` in fe.toml",
         ),
     ] {
@@ -5204,18 +5218,26 @@ fn test_cli_test_unsafe_trust_judges_an_unsafe_impl_where_a_running_body_relies_
 
 #[test]
 fn test_cli_test_unsafe_trust_judges_a_constant_that_an_unsafe_impl_overrides() {
-    let fixture = "unsafe_trust_relied_overridden_constant";
-    let read = "u::KO::K";
-    let fixture_dir = fe_test_runner_fixture_dir(fixture);
-    let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
-    let (output, exit_code) = run_fe_main(&["test", fixture_dir]);
-    assert_ne!(exit_code, 0, "{fixture}: expected a trust error:\n{output}");
-    assert!(
-        output.contains("call reaches unsafe code in `u`, which is not allowed to use it")
-            && output.contains(read)
-            && output.contains("unsafe impl t::HasK for KO { const K: u256 = 5 }"),
-        "{fixture}: unexpected diagnostics:\n{output}"
-    );
+    for (fixture, read, subject) in [
+        (
+            "unsafe_trust_relied_overridden_constant",
+            "u::KO::K",
+            "call",
+        ),
+        ("unsafe_trust_relied_pattern_constant", "u::KO::K", "call"),
+    ] {
+        let fixture_dir = fe_test_runner_fixture_dir(fixture);
+        let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
+        let (output, exit_code) = run_fe_main(&["test", fixture_dir]);
+        assert_ne!(exit_code, 0, "{fixture}: expected a trust error:\n{output}");
+        assert!(
+            output.contains(&format!(
+                "{subject} reaches unsafe code in `u`, which is not allowed to use it"
+            )) && output.contains(read)
+                && output.contains("unsafe impl t::HasK for KO { const K: u256 = 5 }"),
+            "{fixture}: unexpected diagnostics:\n{output}"
+        );
+    }
 }
 
 #[test]
@@ -5260,6 +5282,11 @@ fn test_cli_test_unsafe_trust_judges_each_shape_of_reliance_on_an_unsafe_impl() 
             "unsafe_trust_relied_assoc_equality",
             &["peek_eq(u::EvilAssocHolder {})"][..],
             "call",
+        ),
+        (
+            "unsafe_trust_relied_type_constant",
+            &["t::const_peek_e<u::EvilE>()"][..],
+            "body",
         ),
         (
             "unsafe_trust_relied_entry_provider",
@@ -5446,8 +5473,197 @@ fn test_cli_check_denies_a_parameter_requirement_once() {
 
     // With the permission, none.
     let (count, exit_code, output) = denials("unsafe_trust_param_requirement_allowed");
-    assert_eq!(exit_code, 0, "expected the program to be accepted:\n{output}");
+    assert_eq!(
+        exit_code, 0,
+        "expected the program to be accepted:\n{output}"
+    );
     assert_eq!(count, 0, "no denial with the permission:\n{output}");
+}
+
+/// Copies the directory `from` to `to`, creating it.
+fn copy_directory(from: &std::path::Path, to: &std::path::Path) {
+    fs::create_dir_all(to).expect("mkdir");
+    for entry in fs::read_dir(from).expect("read dir") {
+        let entry = entry.expect("dir entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("file type").is_dir() {
+            copy_directory(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).expect("copy file");
+        }
+    }
+}
+
+/// What `fe check` says of the fixture `unsafe_trust_evidence_<name>`: the
+/// exit code, the output, and the number of trust denials (16-0015).
+fn check_evidence_fixture(name: &str, granted: bool) -> (i32, String, usize) {
+    let fixture = fe_test_runner_fixture_dir(&format!("unsafe_trust_evidence_{name}"));
+    let (dir, _keep) = if granted {
+        // The same program with the application's permission for the leaf.
+        let temp = tempdir().expect("tempdir");
+        let root = temp.path();
+        copy_directory(
+            &fe_test_runner_fixture_dir("unsafe_trust_evidence_vendor"),
+            &root.join("unsafe_trust_evidence_vendor"),
+        );
+        copy_directory(&fixture, &root.join("app"));
+        let manifest = root.join("app/fe.toml");
+        let text = fs::read_to_string(&manifest).expect("manifest");
+        let granted_text = text.replace(
+            "l = { path = \"../unsafe_trust_evidence_vendor/l\" }",
+            "l = { path = \"../unsafe_trust_evidence_vendor/l\", allow_unsafe = true }",
+        );
+        assert_ne!(text, granted_text, "{name}: the manifest names the leaf");
+        fs::write(&manifest, granted_text).expect("write manifest");
+        (root.join("app"), Some(temp))
+    } else {
+        (fixture, None)
+    };
+    let (output, exit_code) = run_fe_main(&["check", dir.to_str().expect("utf-8 path")]);
+    let denials = output.matches("error[16-0015]").count();
+    (exit_code, output, denials)
+}
+
+#[test]
+fn test_cli_check_judges_what_compile_time_evaluation_used() {
+    // How many denials each program gets without the application's
+    // permission for the leaf: `Some(n)` exactly n, `None` at least one;
+    // accepted programs are listed apart. With the permission every program
+    // is accepted.
+    let denied: &[(&str, Option<usize>)] = &[
+        // A constant read in a body, and an inherent associated constant.
+        ("named_read", Some(1)),
+        // A constant folded inside integer arithmetic.
+        ("int_fold_path", None),
+        ("inherent_const_read", None),
+        // Constants written in types and arguments.
+        ("type_level", None),
+        ("typed_let", None),
+        ("const_argument", None),
+        ("struct_field", None),
+        ("type_alias", None),
+        ("const_fn_typed", None),
+        // What a declaration's check evaluates.
+        ("static_assert", None),
+        ("inherent_const", None),
+        ("trait_const_decl", None),
+        // A default that the checked package wrote and its check evaluates is
+        // judged where it is declared, not again at each use that applies it.
+        ("default_used", Some(1)),
+        // A taken branch of an application's own constant is judged once.
+        ("own_taken", Some(1)),
+        // Requirements discharged by evaluating a condition.
+        ("discharge", Some(1)),
+        ("discharge_assoc", None),
+        // A constant that selects an associated type.
+        ("select_output", Some(1)),
+        // A read of a constant through a used implementation.
+        ("trait_const_used", None),
+        // Several places that read the same constant are each denied.
+        ("two_reads", None),
+    ];
+    for &(name, expected) in denied {
+        let (exit_code, output, denials) = check_evidence_fixture(name, false);
+        assert_ne!(exit_code, 0, "{name}: expected a trust denial:\n{output}");
+        match expected {
+            Some(count) => assert_eq!(denials, count, "{name}: denials:\n{output}"),
+            None => assert!(denials >= 1, "{name}: expected a trust denial:\n{output}"),
+        }
+        let (exit_code, output, denials) = check_evidence_fixture(name, true);
+        assert_eq!(exit_code, 0, "{name}: with the permission:\n{output}");
+        assert_eq!(denials, 0, "{name}: with the permission:\n{output}");
+    }
+
+    // Constants that a program reads but whose unsafe code the program does
+    // not run: a safe constant, and a constant whose branch is not taken.
+    for name in ["safe_reads", "own_untaken", "select_output_safe"] {
+        for granted in [false, true] {
+            let (exit_code, output, denials) = check_evidence_fixture(name, granted);
+            assert_eq!(exit_code, 0, "{name}: expected acceptance:\n{output}");
+            assert_eq!(denials, 0, "{name}: no denial:\n{output}");
+        }
+    }
+
+    // A recursive constant is a recursion error and nothing else.
+    for granted in [false, true] {
+        let (exit_code, output, denials) = check_evidence_fixture("recursion", granted);
+        assert_ne!(exit_code, 0, "expected a recursion error:\n{output}");
+        assert_eq!(denials, 0, "recursion is not a trust denial:\n{output}");
+        assert!(
+            output.contains("recursive constant definition"),
+            "unexpected diagnostics:\n{output}"
+        );
+    }
+}
+
+#[test]
+fn test_cli_check_judges_one_workspace_member_whichever_is_checked_first() {
+    // Member `grant_*` has the permission for the leaf, `deny_*` does not,
+    // and both read the same constant. The answer for each does not depend
+    // on which member the workspace lists first, nor on checking the other.
+    for (workspace, denied, granted) in [
+        ("unsafe_trust_evidence_ws_ab", "deny_b", "grant_a"),
+        ("unsafe_trust_evidence_ws_ba", "deny_a", "grant_b"),
+    ] {
+        let root = fe_test_runner_fixture_dir(workspace);
+        let (output, exit_code) = run_fe_main(&["check", root.to_str().expect("utf-8")]);
+        assert_ne!(exit_code, 0, "{workspace}: expected a denial:\n{output}");
+        assert_eq!(
+            output.matches("error[16-0015]").count(),
+            1,
+            "{workspace}: one denial for the whole workspace:\n{output}"
+        );
+        for (member, count) in [(denied, 1), (granted, 0)] {
+            let path = root.join(member);
+            let (output, exit_code) = run_fe_main(&["check", path.to_str().expect("utf-8")]);
+            assert_eq!(
+                output.matches("error[16-0015]").count(),
+                count,
+                "{workspace}/{member} alone:\n{output}"
+            );
+            assert_eq!(
+                exit_code == 0,
+                count == 0,
+                "{workspace}/{member}:\n{output}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_cli_check_judges_a_default_where_it_is_applied() {
+    let check = |fixture: &str| {
+        let dir = fe_test_runner_fixture_dir(fixture);
+        run_fe_main(&["check", dir.to_str().expect("fixture dir utf8")])
+    };
+    // An omitted argument applies the default, whose alias relies on `u_impl`'s
+    // unsafe impl; a field that repeats the default's type relies on it
+    // whether or not the default is overridden.
+    for (fixture, allowed) in [
+        (
+            "unsafe_trust_default_omitted",
+            "unsafe_trust_default_omitted_allowed",
+        ),
+        (
+            "unsafe_trust_default_repeated",
+            "unsafe_trust_default_repeated_allowed",
+        ),
+    ] {
+        let (output, exit_code) = check(fixture);
+        assert_ne!(exit_code, 0, "{fixture}: expected a denial:\n{output}");
+        assert_eq!(
+            output
+                .matches("relies on an `unsafe impl` that `u_impl` wrote")
+                .count(),
+            1,
+            "{fixture}: one denial:\n{output}"
+        );
+        let (output, exit_code) = check(allowed);
+        assert_eq!(exit_code, 0, "{allowed}: with the permission:\n{output}");
+    }
+    // The argument is written, so the default is not applied.
+    let (output, exit_code) = check("unsafe_trust_default_explicit");
+    assert_eq!(exit_code, 0, "an explicit argument is accepted:\n{output}");
 }
 
 #[test]
@@ -5597,6 +5813,628 @@ fn test_cli_test_unsafe_trust_follows_the_drop_that_drop_elaboration_inserts() {
             "{scope}: expected the scope in the diagnostics:\n{output}"
         );
     }
+}
+
+#[test]
+fn test_cli_test_unsafe_trust_judges_the_initializer_of_every_associated_constant() {
+    let fixture_dir = fe_test_runner_fixture_dir("unsafe_trust_assoc_const_roots");
+    let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
+    let (output, exit_code) = run_fe_main(&["test", fixture_dir]);
+    assert_ne!(exit_code, 0, "expected trust errors:\n{output}");
+    assert_eq!(
+        output
+            .matches("body reaches unsafe code in `dep`, which is not allowed to use it")
+            .count(),
+        // `FILLED` reads the parameter `N` of its trait: its declaration stops at
+        // `N`, after it has run `dep::peek_param()`, and what it ran counts all the
+        // same, whether or not anything reads the constant.
+        4,
+        "one error for each initializer that its declaration evaluates:\n{output}"
+    );
+    for line in [
+        "const INHERENT: i8 = dep::peek_inherent()",
+        "const OVERRIDDEN: i8 = dep::peek_overridden()",
+        "const DEFAULT: i8 = dep::peek_default()",
+    ] {
+        assert!(
+            output.contains(line),
+            "{line}: unexpected diagnostics:\n{output}"
+        );
+    }
+}
+
+#[test]
+fn test_cli_test_unsafe_trust_follows_the_constants_a_body_reads() {
+    let fixture_dir = fe_test_runner_fixture_dir("unsafe_trust_const_reads");
+    let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
+    let (output, exit_code) = run_fe_main(&["test", fixture_dir]);
+    assert_ne!(exit_code, 0, "expected trust errors:\n{output}");
+    for call in ["u::get()", "u::get_assoc()", "u::pat(0)", "u::SA == 0"] {
+        assert!(
+            output.contains(call),
+            "{call}: unexpected diagnostics:\n{output}"
+        );
+    }
+    assert_eq!(
+        output
+            .matches("reaches unsafe code in `u`, which is not allowed to use it")
+            .count(),
+        4,
+        "one error for each read:\n{output}"
+    );
+}
+
+#[test]
+fn test_cli_test_unsafe_trust_judges_a_constant_written_in_a_type() {
+    let fixture_dir = fe_test_runner_fixture_dir("unsafe_trust_type_consts");
+    let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
+    let (output, exit_code) = run_fe_main(&["test", fixture_dir]);
+    assert_ne!(exit_code, 0, "expected trust errors:\n{output}");
+    for call in [
+        "dep::peek_field()",
+        "dep::peek_alias()",
+        "dep::peek_local()",
+        "dep::peek_arg()",
+        "dep::peek_default_arg()",
+    ] {
+        assert!(
+            output.contains(call),
+            "{call}: expected a trust error at the constant:\n{output}"
+        );
+    }
+    assert!(
+        output
+            .matches("body reaches unsafe code in `dep`, which is not allowed to use it")
+            .count()
+            >= 4,
+        "one error for each place that writes constants (three declarations and the test body):\n{output}"
+    );
+}
+
+#[test]
+fn test_cli_check_does_not_evaluate_a_constant_that_names_a_parameter_where_it_is_written() {
+    let temp = tempdir().expect("tempdir");
+    let path = temp.path().join("sized_by_a_trait_constant.fe");
+    fs::write(
+        &path,
+        "trait Bytes {\n    const N: u256\n    fn as_bytes<T: Copy>(self, prefix: T) -> [u8; Self::N]\n}\nstruct Pair {}\nimpl Bytes for Pair {\n    const N: u256 = 2\n    fn as_bytes<T: Copy>(self, prefix: T) -> [u8; Self::N] { [0, 1] }\n}\nfn call_bytes(x: Pair) -> [u8; 2] {\n    let prefix: u8 = 0\n    x.as_bytes(prefix)\n}\n",
+    )
+    .expect("write program");
+    let (output, exit_code) =
+        run_fe_main(&["check", "--standalone", path.to_str().expect("utf-8 path")]);
+    assert_eq!(
+        exit_code, 0,
+        "expected the program to be accepted:\n{output}"
+    );
+}
+
+#[test]
+fn test_cli_check_follows_expr_generic_dep_slot_and_selector_constants() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+
+    for (dir, manifest, src) in [
+        (
+            "u",
+            "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n",
+            "unsafe const fn raw_len() -> usize { 4 }\n\
+             pub const fn peek() -> usize { unsafe { raw_len() } }\n\
+             unsafe const fn raw_u32() -> u32 { 7 }\n\
+             pub const fn peek_u32() -> u32 { unsafe { raw_u32() } }\n\
+             unsafe const fn raw_u256() -> u256 { 9 }\n\
+             pub const fn peek_u256() -> u256 { unsafe { raw_u256() } }\n\
+             pub const N_USIZE: usize = unsafe { raw_len() }\n",
+        ),
+        (
+            "mid",
+            "[ingot]\nname = \"mid\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+            "pub fn local_in_dep() -> usize {\n    let _a: [u8; u::peek()] = [0; 4]\n    1\n}\n\
+             pub fn ret_in_dep() -> [u8; u::peek()] { [0; 4] }\n\
+             pub struct FixedInDep { pub data: [u8; u::peek()] }\n\
+             pub enum FixedEnum { A([u8; u::peek()]) }\n\
+             pub struct DefaultInDep<const N: usize = u::peek()> {}\n\
+             pub struct DefaultTyInDep<T = [u8; u::peek()]> { pub x: T }\n\
+             pub type DepAlias = [u8; u::peek()]\n\
+             pub fn fn_with_default<const N: usize = u::peek()>() -> usize { N }\n\
+             pub fn where_fn<const N: usize>() -> usize where { N + u::peek() > 0 } { N }\n\
+             pub struct Guarded<const N: usize> where { N + u::peek() > 0 } {}\n",
+        ),
+        (
+            "app_repeat",
+            "[ingot]\nname = \"app_repeat\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+            "#[test]\nfn t() { let _a: [u8; 4] = [0; u::peek()] }\n",
+        ),
+        (
+            "app_call_const_arg",
+            "[ingot]\nname = \"app_call_const_arg\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+            "fn id<const N: usize>() -> usize { N }\n#[test]\nfn t() { assert!(id<{ u::peek() }>() == 4) }\n",
+        ),
+        (
+            "app_method_const_arg",
+            "[ingot]\nname = \"app_method_const_arg\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+            "struct S {}\nimpl S { fn m<const N: usize>(self) -> usize { N } }\n#[test]\nfn t() { assert!(S {}.m<{ u::peek() }>() == 4) }\n",
+        ),
+        (
+            "app_rec_pat_const",
+            "[ingot]\nname = \"app_rec_pat_const\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+            "struct W<const N: usize> {}\nenum E<const N: usize> { A }\n#[test]\nfn t1() { let _ = W<{ u::peek() }> {} }\n#[test]\nfn t2() {\n    let v: E<4> = E::A\n    match v {\n        E<{ u::peek() }>::A => {}\n    }\n}\n",
+        ),
+        (
+            "app_gen_type_const",
+            "[ingot]\nname = \"app_gen_type_const\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+            "fn gen_local<const N: usize>() -> usize {\n    let _a: [u8; N + u::peek()] = [0; N + u::peek()]\n    1\n}\n#[test]\nfn t() { assert!(gen_local<1>() == 1) }\n",
+        ),
+        (
+            "app_lone_const_len",
+            "[ingot]\nname = \"app_lone_const_len\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+            "#[test]\nfn t() { let _a: [u8; u::N_USIZE] = [0; 4] }\n",
+        ),
+        (
+            "app_contract_slot",
+            "[ingot]\nname = \"app_contract_slot\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+            "pub contract C {\n    #[slot(u::peek_u256())]\n    mut x: u256,\n}\n",
+        ),
+        (
+            "app_msg_selector",
+            "[ingot]\nname = \"app_msg_selector\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+            "msg M {\n    #[selector = u::peek_u32()]\n    Ping -> u256,\n}\n",
+        ),
+        (
+            "app_dep_local",
+            "[ingot]\nname = \"app_dep_local\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { assert!(mid::local_in_dep() == 1) }\n",
+        ),
+        (
+            "app_dep_ret",
+            "[ingot]\nname = \"app_dep_ret\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { let _ = mid::ret_in_dep() }\n",
+        ),
+        (
+            "app_dep_struct",
+            "[ingot]\nname = \"app_dep_struct\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { let _ = mid::FixedInDep { data: [0; 4] } }\n",
+        ),
+        (
+            "app_dep_enum",
+            "[ingot]\nname = \"app_dep_enum\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { let _ = mid::FixedEnum::A([0; 4]) }\n",
+        ),
+        (
+            "app_dep_default_used",
+            "[ingot]\nname = \"app_dep_default_used\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { let _: mid::DefaultInDep = mid::DefaultInDep {} }\n",
+        ),
+        (
+            "app_dep_default_ty_used",
+            "[ingot]\nname = \"app_dep_default_ty_used\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { let _: mid::DefaultTyInDep = mid::DefaultTyInDep { x: [0; 4] } }\n",
+        ),
+        (
+            "app_dep_alias",
+            "[ingot]\nname = \"app_dep_alias\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { let _: mid::DepAlias = [0; 4] }\n",
+        ),
+        (
+            "app_dep_fn_default_used",
+            "[ingot]\nname = \"app_dep_fn_default_used\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { assert!(mid::fn_with_default() == 4) }\n",
+        ),
+        (
+            "app_dep_where_fn",
+            "[ingot]\nname = \"app_dep_where_fn\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { assert!(mid::where_fn<1>() == 1) }\n",
+        ),
+        (
+            "app_dep_where_adt",
+            "[ingot]\nname = \"app_dep_where_adt\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { let _: mid::Guarded<1> = mid::Guarded {} }\n",
+        ),
+        (
+            "app_dep_default_overridden",
+            "[ingot]\nname = \"app_dep_default_overridden\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() {\n    let _: mid::DefaultInDep<2> = mid::DefaultInDep<2> {}\n    assert!(mid::fn_with_default<2>() == 2)\n}\n",
+        ),
+    ] {
+        fs::create_dir_all(root.join(dir).join("src")).expect("mkdir");
+        fs::write(root.join(dir).join("fe.toml"), manifest).expect("write manifest");
+        fs::write(root.join(dir).join("src/lib.fe"), src).expect("write src");
+    }
+
+    for app in [
+        "app_repeat",
+        "app_call_const_arg",
+        "app_method_const_arg",
+        "app_rec_pat_const",
+        "app_gen_type_const",
+        "app_lone_const_len",
+        "app_contract_slot",
+        "app_msg_selector",
+        "app_dep_local",
+        "app_dep_ret",
+        "app_dep_struct",
+        "app_dep_enum",
+        "app_dep_default_used",
+        "app_dep_default_ty_used",
+        "app_dep_alias",
+        "app_dep_fn_default_used",
+        "app_dep_where_fn",
+        "app_dep_where_adt",
+    ] {
+        let (output, exit_code) = run_fe_main(&["check", root.join(app).to_str().expect("utf8")]);
+        assert_ne!(exit_code, 0, "{app}: expected trust error:\n{output}");
+        assert!(
+            output.contains("reaches unsafe code in `u`, which is not allowed to use it"),
+            "{app}: unexpected diagnostics:\n{output}"
+        );
+    }
+
+    let (ok_out, ok_rc) = run_fe_main(&[
+        "check",
+        root.join("app_dep_default_overridden")
+            .to_str()
+            .expect("utf8"),
+    ]);
+    assert_eq!(
+        ok_rc, 0,
+        "overridden dependency defaults should not trigger trust error:\n{ok_out}"
+    );
+}
+
+#[test]
+fn test_cli_check_follows_evaluator_entry_ctfe_paths() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw_len() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw_len() } }\n\
+         unsafe const fn raw_u32() -> u32 { 0x12345678 }\n\
+         pub const fn peek_u32() -> u32 { unsafe { raw_u32() } }\n\
+         unsafe const fn raw_32() -> u256 { 32 }\n\
+         pub const fn peek_32() -> u256 { unsafe { raw_32() } }\n\
+         unsafe const fn raw_str() -> String<7> { \"uint256\" }\n\
+         pub const fn peek_str() -> String<7> { unsafe { raw_str() } }\n\
+         pub const BAD: u256 = unsafe { raw_32() }\n",
+    );
+
+    write_file(
+        "mid/fe.toml",
+        "[ingot]\nname = \"mid\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+    );
+    write_file(
+        "mid/src/lib.fe",
+        "use core::abi::{AbiDecoder, AbiFrame, AbiSize, ByteInput, Decode, Encode}\n\
+         use core::ops::LaneCodec\n\
+         use std::abi::{Sol, SolCompat}\n\
+         pub type Arr<const N: usize> = [u8; N + u::peek()]\n\
+         pub struct Pair<const N: usize, const M: usize = { N + u::peek() }> {}\n\
+         pub struct PairTy<const N: usize, T = [u8; N + u::peek()]> { pub x: T }\n\
+         pub fn pfn<const N: usize, const M: usize = { N + u::peek() }>() -> usize { M }\n\
+         type BadAlias = [u8; u::peek()]\n\
+         pub struct Inner<const N: usize = { u::peek() }> {}\n\
+         pub struct WrapAlias<T = BadAlias> { pub x: T }\n\
+         pub struct WrapInner<T = Inner> { pub x: T }\n\
+         pub fn f_alias<T = BadAlias>(_ x: T) -> usize { 1 }\n\
+         pub fn f_direct<T = [u8; u::peek()]>(_ x: T) -> usize { 1 }\n\
+         pub fn f_inner<T = Inner>(_ x: T) -> usize { 1 }\n\
+         pub fn g_dep<const N: usize>() -> usize { let _a: [u8; N + u::peek()] = [0; N + 4]\n 1 }\n\
+         pub unsafe trait PodE {}\n\
+         pub unsafe trait UnsafeLen { const N: usize = 4 }\n\
+         pub trait HasLen { const N: usize }\n\
+         impl<T: PodE> HasLen for T { const N: usize = 4 }\n\
+         pub struct Plain<T> { pub x: T }\n\
+         impl<T: PodE> Plain<T> { pub const K: usize = 4 }\n\
+         pub const fn const_len<T: PodE>() -> usize { 4 }\n\
+         pub struct G<const N: usize> {}\n\
+         impl G<{ u::peek() }> { pub fn four() -> usize { 4 } }\n\
+         pub trait HdrTr<const N: usize> { fn get() -> usize { N } }\n\
+         pub struct HdrS {}\n\
+         impl HdrTr<{ u::peek() }> for HdrS {}\n\
+         pub trait HasArr { type Arr }\n\
+         pub struct ArrS {}\n\
+         impl HasArr for ArrS { type Arr = [u8; u::peek()] }\n\
+         pub fn take_arr<T: HasArr>(_ x: T::Arr) -> usize { 1 }\n\
+         pub struct AcS {}\n\
+         impl AcS { pub const ARR: [u8; u::peek()] = [0; 4] }\n\
+         pub trait AcTr { const ARR: [u8; u::peek()] = [0; 4] }\n\
+         impl AcTr for AcS {}\n\
+         pub msg DepSelMsg {\n\
+             #[selector = u::peek_u32()]\n\
+             Ping -> u256,\n\
+         }\n\
+         pub msg DepRetMsg {\n\
+             #[selector = 0x22222222]\n\
+             Get -> [u8; u::peek()],\n\
+         }\n\
+         pub contract DepFieldC {\n\
+             mut arr: [u8; u::peek()],\n\
+             init() {}\n\
+         }\n\
+         pub contract DepInitC {\n\
+             init(a: [u8; u::peek()]) {}\n\
+         }\n\
+         pub msg OkMsg {\n\
+             #[selector = 0x11111111]\n\
+             Ping -> [u8; 4],\n\
+         }\n\
+         pub contract DepRecvC {\n\
+             init() {}\n\
+             recv OkMsg { Ping -> [u8; u::peek()] { [0; 4] } }\n\
+         }\n\
+         pub contract DepMsgC {\n\
+             init() {}\n\
+             recv DepSelMsg { Ping -> u256 { 1 } }\n\
+         }\n\
+         pub struct PackedLanes {}\n\
+         impl LaneCodec<u32> for PackedLanes {\n\
+             const BITS: u256 = u::peek_32()\n\
+             fn get(_ word: u256, offset: u256) -> u32 { 0 }\n\
+             fn set(_ word: u256, offset: u256, value: own u32) -> u256 { word }\n\
+         }\n\
+         pub struct EvilWord { pub v: u256 }\n\
+         impl AbiSize for EvilWord {\n\
+             const HEAD_SIZE: u256 = 32\n\
+             const IS_DYNAMIC: bool = false\n\
+         }\n\
+         impl Encode<Sol> for EvilWord { fn encode(self, _ out: AbiFrame) { let _ = out } }\n\
+         impl Decode<Sol> for EvilWord {\n\
+             fn decode_payload<D: AbiDecoder<Sol>, I: ByteInput>(_ d: mut D, _ input: I) -> Self { EvilWord { v: 0 } }\n\
+         }\n\
+         impl SolCompat for EvilWord {\n\
+             type S = String<7>\n\
+             const SOL_TYPE: Self::S = u::peek_str()\n\
+         }\n",
+    );
+
+    let refused_cases = [
+        (
+            "app_param_alias_root",
+            "type Arr<const N: usize> = [u8; N + u::peek()]\n#[test]\nfn t() { let _a: Arr<1> = [0; 5] }\n",
+        ),
+        (
+            "app_param_alias_dep",
+            "#[test]\nfn t() { let _a: mid::Arr<1> = [0; 5] }\n",
+        ),
+        (
+            "app_param_def_dep_const",
+            "#[test]\nfn t() { let _: mid::Pair<1> = mid::Pair {} }\n",
+        ),
+        (
+            "app_param_def_dep_ty",
+            "#[test]\nfn t() { let _: mid::PairTy<1> = mid::PairTy { x: [0; 5] } }\n",
+        ),
+        (
+            "app_param_def_dep_fn",
+            "#[test]\nfn t() { assert!(mid::pfn<1>() == 5) }\n",
+        ),
+        (
+            "app_impl_hdr",
+            "#[test]\nfn t() { assert!(mid::G<4>::four() == 4) }\n",
+        ),
+        (
+            "app_trait_impl_hdr",
+            "#[test]\nfn t() { assert!(<mid::HdrS as mid::HdrTr<4>>::get() == 4) }\n",
+        ),
+        (
+            "app_assoc_ty_direct",
+            "#[test]\nfn t() { let _a: <mid::ArrS as mid::HasArr>::Arr = [0; 4] }\n",
+        ),
+        (
+            "app_assoc_ty_generic",
+            "#[test]\nfn t() { assert!(mid::take_arr<mid::ArrS>([0; 4]) == 1) }\n",
+        ),
+        (
+            "app_ac_ty",
+            "#[test]\nfn t() { let a = mid::AcS::ARR\n assert!(a[0] == 0) }\n",
+        ),
+        (
+            "app_trait_ac_ty",
+            "#[test]\nfn t() { let a = <mid::AcS as mid::AcTr>::ARR\n assert!(a[0] == 0) }\n",
+        ),
+        (
+            "app_dep_msg_sel",
+            "pub contract App {\n    recv mid::DepSelMsg { Ping -> u256 { 1 } }\n}\n",
+        ),
+        (
+            "app_dep_msg_ret",
+            "pub contract App {\n    recv mid::DepRetMsg { Get -> [u8; 4] { [0; 4] } }\n}\n",
+        ),
+        (
+            "app_dep_c_field",
+            "use std::evm::{Evm, Wei}\n#[test]\nfn deploy() uses (evm: mut Evm) { let _ = evm.create2<mid::DepFieldC>(value: Wei::zero(), args: (), salt: 0) }\n",
+        ),
+        (
+            "app_dep_c_init",
+            "use std::evm::{Evm, Wei}\n#[test]\nfn deploy() uses (evm: mut Evm) { let _ = evm.create2<mid::DepInitC>(value: Wei::zero(), args: ([0; 4],), salt: 0) }\n",
+        ),
+        (
+            "app_dep_c_recv",
+            "use std::evm::{Evm, Wei}\n#[test]\nfn deploy() uses (evm: mut Evm) { let _ = evm.create2<mid::DepRecvC>(value: Wei::zero(), args: (), salt: 0) }\n",
+        ),
+        (
+            "app_dep_c_msg_sel",
+            "use std::evm::{Evm, Wei}\n#[test]\nfn deploy() uses (evm: mut Evm) { let _ = evm.create2<mid::DepMsgC>(value: Wei::zero(), args: (), salt: 0) }\n",
+        ),
+        (
+            "app_lane_codec_bits",
+            "use core::marker::{Pinned, Storage}\n\
+             use core::ops::{Location, StateIndex}\n\
+             struct LocalMap {}\n\
+             impl Pinned for LocalMap { type Space = Storage }\n\
+             unsafe impl StateIndex for LocalMap {\n\
+                 type Key = u256\n\
+                 type Entry = u32\n\
+                 type Lanes = mid::PackedLanes\n\
+                 fn locate(self, _ root: u256, _ key: u256) -> Location { Location { slot: root + key, offset: 0 } }\n\
+             }\n\
+             pub contract App {\n\
+                 mut m: LocalMap,\n\
+                 init() uses (mut m) { m[0] = 1 }\n\
+             }\n",
+        ),
+        (
+            "app_sol_compat",
+            "use std::abi::sol\n\
+             msg M {\n\
+                 #[selector = sol(\"ping(uint256)\")]\n\
+                 Ping { x: mid::EvilWord } -> u256,\n\
+             }\n\
+             pub contract App {\n\
+                 recv M { Ping { x } -> u256 { x.v } }\n\
+             }\n",
+        ),
+        (
+            "app_dep_gen_body",
+            "#[test]\nfn t() { assert!(mid::g_dep<1>() == 1) }\n",
+        ),
+        (
+            "app_root_param_assoc_ty",
+            "trait HasArr { type Arr }\n\
+             struct S<const N: usize> {}\n\
+             impl<const N: usize> HasArr for S<N> { type Arr = [u8; N + u::peek()] }\n\
+             #[test]\nfn t() { let _a: <S<1> as HasArr>::Arr = [0; 5] }\n",
+        ),
+    ];
+
+    for (name, src) in refused_cases {
+        write_file(
+            &format!("{name}/fe.toml"),
+            &format!(
+                "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\nu = {{ path = \"../u\" }}\nmid = {{ path = \"../mid\" }}\n"
+            ),
+        );
+        write_file(&format!("{name}/src/lib.fe"), src);
+        let (out, rc) = run_fe_main(&["check", root.join(name).to_str().unwrap()]);
+        assert_ne!(rc, 0, "{name}: expected trust error:\n{out}");
+        assert!(
+            out.contains("reaches unsafe code in `u`, which is not allowed to use it"),
+            "{name}: unexpected diagnostics:\n{out}"
+        );
+    }
+
+    // Lone-path associated constants and parameterized anon consts relying on an untrusted unsafe impl.
+    write_file(
+        "u_impl/fe.toml",
+        "[ingot]\nname = \"u_impl\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+    );
+    write_file(
+        "u_impl/src/lib.fe",
+        "pub struct Sup {}\n\
+         unsafe impl mid::PodE for Sup {}\n\
+         unsafe impl mid::UnsafeLen for Sup {}\n",
+    );
+    for (name, src) in [
+        (
+            "app_lone_unsafe_default",
+            "#[test]\nfn t() { let _a: [u8; <u_impl::Sup as mid::UnsafeLen>::N] = [0; 4] }\n",
+        ),
+        (
+            "app_lone_blanket_const",
+            "#[test]\nfn t() { let _a: [u8; <u_impl::Sup as mid::HasLen>::N] = [0; 4] }\n",
+        ),
+        (
+            "app_lone_struct_field",
+            "struct S { a: [u8; <u_impl::Sup as mid::HasLen>::N] }\n#[test]\nfn t() { let _s = S { a: [0; 4] } }\n",
+        ),
+        (
+            "app_inherent_const_ty",
+            "#[test]\nfn t() { let _a: [u8; mid::Plain<u_impl::Sup>::K] = [0; 4] }\n",
+        ),
+        (
+            "app_param_anon_impl",
+            "fn g<const N: usize>() -> usize { let _a: [u8; N + mid::const_len<u_impl::Sup>()] = [0; N + 4]\n 1 }\n#[test]\nfn t() { assert!(g<1>() == 1) }\n",
+        ),
+    ] {
+        write_file(
+            &format!("{name}/fe.toml"),
+            &format!(
+                "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\nmid = {{ path = \"../mid\" }}\nu_impl = {{ path = \"../u_impl\" }}\n"
+            ),
+        );
+        write_file(&format!("{name}/src/lib.fe"), src);
+        let (out, rc) = run_fe_main(&["check", root.join(name).to_str().unwrap()]);
+        assert_ne!(rc, 0, "{name}: expected reliance error:\n{out}");
+        assert!(
+            out.contains("relies on an `unsafe impl` that `u_impl` wrote"),
+            "{name}: unexpected diagnostics:\n{out}"
+        );
+    }
+
+    // Overridden defaults remain accepted (struct and function, alias and direct).
+    write_file(
+        "app_override_fp/fe.toml",
+        "[ingot]\nname = \"app_override_fp\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+    );
+    write_file(
+        "app_override_fp/src/lib.fe",
+        "#[test]\nfn t() {\n    let _a = mid::WrapAlias<u256> { x: 1 }\n    let _b = mid::WrapInner<u256> { x: 1 }\n    assert!(mid::f_alias<u256>(1) == 1)\n    assert!(mid::f_direct<u256>(1) == 1)\n    assert!(mid::f_inner<u256>(1) == 1)\n}\n",
+    );
+    let (ok_out, ok_rc) = run_fe_main(&["check", root.join("app_override_fp").to_str().unwrap()]);
+    assert_eq!(
+        ok_rc, 0,
+        "overridden generic defaults should stay accepted:\n{ok_out}"
+    );
+
+    // Cross-package memoization isolation: a trusted sibling reading `u::BAD` first
+    // must not hide `u::BAD` from an untrusted sibling checked in the same workspace.
+    write_file(
+        "ws_memo/fe.toml",
+        "[workspace]\nname = \"ws_memo\"\nversion = \"0.1.0\"\nmembers = [\"a_trusted\", \"z_untrusted\"]\n",
+    );
+    write_file(
+        "ws_memo/a_trusted/fe.toml",
+        "[ingot]\nname = \"a_trusted\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../../u\", allow_unsafe = true }\n",
+    );
+    write_file(
+        "ws_memo/a_trusted/src/lib.fe",
+        "pub const OK: u256 = u::BAD\n",
+    );
+    write_file(
+        "ws_memo/z_untrusted/fe.toml",
+        "[ingot]\nname = \"z_untrusted\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../../u\" }\n",
+    );
+    write_file(
+        "ws_memo/z_untrusted/src/lib.fe",
+        "pub const NOT_OK: u256 = u::BAD\n",
+    );
+    let (memo_out, memo_rc) = run_fe_main(&["check", root.join("ws_memo").to_str().unwrap()]);
+    assert_ne!(
+        memo_rc, 0,
+        "expected untrusted member to be refused after trusted sibling:\n{memo_out}"
+    );
+    assert!(
+        memo_out.contains("reaches unsafe code in `u`, which is not allowed to use it"),
+        "expected trust error on untrusted workspace member:\n{memo_out}"
+    );
+
+    // Fixpoint-cycle safety: cyclic constants alongside an untrusted dependency do not panic.
+    write_file(
+        "app_cycle/fe.toml",
+        "[ingot]\nname = \"app_cycle\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+    );
+    write_file(
+        "app_cycle/src/lib.fe",
+        "const A: u256 = B + 1\nconst B: u256 = A + 1\n",
+    );
+    let (cyc_out, cyc_rc) = run_fe_main(&["check", root.join("app_cycle").to_str().unwrap()]);
+    assert_ne!(
+        cyc_rc, 0,
+        "expected cyclic const diagnostic (not success):\n{cyc_out}"
+    );
+    assert!(
+        !cyc_out.contains("panicked"),
+        "cyclic constants must not panic during CTFE audit:\n{cyc_out}"
+    );
 }
 
 #[test]
@@ -6699,4 +7537,2214 @@ fn test_cli_build_payable_return_abi() {
         deposit["outputs"],
         serde_json::json!([{"name": "", "type": "uint256"}])
     );
+}
+
+/// Programs that read an associated constant folded inside arithmetic, use an
+/// implementation whose unused associated type evaluates unsafe code, receive
+/// a message whose selector evaluates nothing from `u`, and create a contract
+/// whose slot does: each is refused or accepted by what it evaluates, and
+/// every program is accepted with the permission for `u`.
+#[test]
+fn test_cli_check_judges_selection_arithmetic_selectors_and_slots() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw_len() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw_len() } }\n\
+         unsafe const fn raw_u256() -> u256 { 9 }\n\
+         pub const fn peek_u256() -> u256 { unsafe { raw_u256() } }\n",
+    );
+    write_file(
+        "mid/fe.toml",
+        "[ingot]\nname = \"mid\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+    );
+    write_file(
+        "mid/src/lib.fe",
+        "pub trait Tr { type A\n fn get() -> usize }\n\
+         pub struct S {}\n\
+         impl Tr for S { type A = [u8; u::peek()]\n fn get() -> usize { 1 } }\n\
+         pub fn needs<T: Tr>() -> usize { 1 }\n\
+         pub trait HasN { const N: usize }\n\
+         pub struct S2 {}\n\
+         impl HasN for S2 { const N: usize = u::peek() }\n\
+         pub trait Sup<const N: usize> {}\n\
+         pub trait TrS: Sup<{ u::peek() }> {}\n\
+         pub struct S1 {}\n\
+         impl Sup<4> for S1 {}\n\
+         impl TrS for S1 {}\n\
+         pub fn needs_s<T: TrS>() -> usize { 1 }\n\
+         pub trait TrC { type A\n const C: Self::A }\n\
+         pub struct S3 {}\n\
+         impl TrC for S3 { type A = [u8; u::peek()]\n const C: Self::A = [0; 4] }\n\
+         pub trait Tr2 { type B }\n\
+         pub struct X {}\n\
+         impl Tr2 for X { type B = [u8; u::peek()] }\n\
+         pub trait TrN { type A }\n\
+         pub struct S4 {}\n\
+         impl TrN for S4 { type A = <X as Tr2>::B }\n\
+         pub struct W<const N: usize> {}\n\
+         pub trait TrG { type A }\n\
+         pub struct S5 {}\n\
+         impl TrG for S5 { type A = W<{ u::peek() }> }\n\
+         pub trait TrO { type A\n fn get() -> usize }\n\
+         pub struct S6 {}\n\
+         impl TrO for S6 { type A = <X as Tr2>::B\n fn get() -> usize { 1 } }\n\
+         pub struct Guarded<const N: usize> where N < u::peek() {}\n\
+         pub trait TrR { type A\n fn get() -> usize }\n\
+         pub struct S7 {}\n\
+         impl TrR for S7 { type A = Guarded<1>\n fn get() -> usize { 1 } }\n\
+         pub msg OkM {\n    #[selector = 0x11111111]\n    Ping -> u256,\n}\n\
+         pub contract SlotC {\n    #[slot(u::peek_u256())]\n    mut x: u256,\n    init() {}\n}\n",
+    );
+
+    // (name, program, refused without the permission for `u`)
+    let programs: &[(&str, &str, bool)] = &[
+        (
+            "p1_trait_const_in_arithmetic",
+            "pub fn f() -> usize {\n    let a: [u8; <mid::S2 as mid::HasN>::N + 0] = [0; 4]\n    a.len()\n}\n",
+            true,
+        ),
+        (
+            "p2_unused_associated_type",
+            "#[test]\nfn needs_the_impl() { assert!(mid::needs<mid::S>() == 1) }\n",
+            false,
+        ),
+        (
+            "p3_method_of_an_impl",
+            "#[test]\nfn calls_a_method() { assert!(<mid::S as mid::Tr>::get() == 1) }\n",
+            false,
+        ),
+        (
+            "s1_constant_argument_of_a_supertrait",
+            "pub fn f() -> usize { mid::needs_s<mid::S1>() }\n",
+            true,
+        ),
+        (
+            "c1_constant_type_names_an_associated_type",
+            "pub fn f() -> usize {\n    let c = <mid::S3 as mid::TrC>::C\n    c.len()\n}\n",
+            true,
+        ),
+        (
+            "n1_nested_projection",
+            "pub fn f() -> usize {\n    let a: <mid::S4 as mid::TrN>::A = [0; 4]\n    a.len()\n}\n",
+            true,
+        ),
+        (
+            "g1_constant_argument_of_an_associated_type",
+            "pub fn f() { let _a: <mid::S5 as mid::TrG>::A = mid::W<4> {} }\n",
+            true,
+        ),
+        (
+            "o1_unused_nested_projection",
+            "pub fn f() -> usize { <mid::S6 as mid::TrO>::get() }\n",
+            false,
+        ),
+        (
+            "r1_unused_associated_type_with_a_requirement",
+            "pub fn f() -> usize { <mid::S7 as mid::TrR>::get() }\n",
+            false,
+        ),
+        (
+            "r2_used_associated_type_with_a_requirement",
+            "pub fn f() { let _a: <mid::S7 as mid::TrR>::A = mid::Guarded<1> {} }\n",
+            true,
+        ),
+        (
+            "p4_selector_without_unsafe",
+            "pub contract App {\n    recv mid::OkM { Ping -> u256 { 1 } }\n}\n",
+            false,
+        ),
+        (
+            "p5_create_a_contract_with_an_unsafe_slot",
+            "use std::evm::{Evm, Wei}\n\
+             #[test]\nfn deploy() uses (evm: mut Evm) {\n    let _ = evm.create2<mid::SlotC>(value: Wei::zero(), args: (), salt: 0)\n}\n",
+            true,
+        ),
+    ];
+    for (name, src, refused) in programs {
+        for granted in [false, true] {
+            let u = if granted {
+                "u = { path = \"../u\", allow_unsafe = true }"
+            } else {
+                "u = { path = \"../u\" }"
+            };
+            let app = format!("{name}{}", if granted { "_granted" } else { "" });
+            write_file(
+                &format!("{app}/fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"{app}\"\nversion = \"0.1.0\"\n[dependencies]\n{u}\nmid = {{ path = \"../mid\" }}\n"
+                ),
+            );
+            write_file(&format!("{app}/src/lib.fe"), src);
+            let (out, rc) = run_fe_main(&["check", root.join(&app).to_str().unwrap()]);
+            if *refused && !granted {
+                assert_ne!(rc, 0, "{name}: expected a trust error:\n{out}");
+                assert!(
+                    out.contains("reaches unsafe code in `u`, which is not allowed to use it"),
+                    "{name}: unexpected diagnostics:\n{out}"
+                );
+            } else {
+                assert_eq!(
+                    rc, 0,
+                    "{name} (granted: {granted}): expected acceptance:\n{out}"
+                );
+            }
+        }
+    }
+}
+
+/// `fe check` of `dir`, which must finish within `seconds`; `None` when it does
+/// not (the process is killed).
+fn run_fe_check_bounded(dir: &Path, seconds: u64) -> Option<(String, i32)> {
+    run_fe_check_bounded_with_env(dir, seconds, &[])
+}
+
+fn run_fe_check_bounded_with_env(
+    dir: &Path,
+    seconds: u64,
+    env: &[(&str, &str)],
+) -> Option<(String, i32)> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(fe_binary())
+        .args([
+            "check",
+            "--color",
+            "never",
+            dir.to_str().expect("utf-8 path"),
+        ])
+        .env("NO_COLOR", "1")
+        .envs(env.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fe check");
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        if child.try_wait().expect("poll fe").is_some() {
+            let output = child.wait_with_output().expect("wait for fe");
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Some((text, output.status.code().unwrap_or(-1)));
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// What an implementation obliges its trait to prove (the supertraits and the
+/// bounds on its associated types) is proved once for each implementation,
+/// with its parameters abstract. A bound whose associated type grows with each
+/// instantiation therefore finishes, and a bound that only an `unsafe impl`
+/// satisfies is still relied on.
+#[test]
+fn test_cli_check_proves_what_an_implementation_obliges_once() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    let package = |name: &str, deps: &[&str], src: &str| {
+        let deps: String = deps
+            .iter()
+            .map(|dep| format!("{dep} = {{ path = \"../{dep}\" }}\n"))
+            .collect();
+        write_file(
+            &format!("{name}/fe.toml"),
+            &format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{deps}"),
+        );
+        write_file(&format!("{name}/src/lib.fe"), src);
+    };
+    package(
+        "base",
+        &[],
+        "pub unsafe trait Pod {}\n\
+         pub trait Chain {\n    type Next: Chain\n    type Bottom: Pod\n}\n",
+    );
+    // A package with an `unsafe impl`, an `unsafe` block and a chain whose
+    // bound grows at each instantiation.
+    package(
+        "u",
+        &["base"],
+        "pub struct Leaf {}\n\
+         unsafe impl base::Pod for Leaf {}\n\
+         pub struct Sup {}\n\
+         unsafe impl base::Pod for Sup {}\n\
+         unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n\
+         pub struct Wrapper<T> { pub t: T }\n\
+         pub trait Next { type N: Next }\n\
+         impl<T> Next for Wrapper<T> { type N = Wrapper<Wrapper<T>> }\n\
+         pub fn need<C: Next>(_ c: C) -> usize { 1 }\n",
+    );
+    // A package whose only unsafe code is an unused `unsafe fn`.
+    package(
+        "w",
+        &[],
+        "unsafe fn raw() -> usize { 4 }\npub fn safe() -> usize { 4 }\n",
+    );
+    package(
+        "m_chain",
+        &["base", "u"],
+        "pub struct Wrapper<T> { pub t: T }\n\
+         impl<T> base::Chain for Wrapper<T> {\n    type Next = Wrapper<Wrapper<T>>\n    type Bottom = u::Leaf\n}\n\
+         pub fn need<C: base::Chain>(_ c: C) -> usize { 1 }\n",
+    );
+    package(
+        "m_bound",
+        &["base", "u"],
+        "pub trait Tr { type A: base::Pod }\n\
+         pub struct S {}\n\
+         impl Tr for S { type A = u::Sup }\n\
+         pub fn needs<T: Tr>() -> usize { 1 }\n",
+    );
+    package(
+        "m_super",
+        &["base", "u"],
+        "pub struct S {}\n\
+         unsafe impl base::Pod for S {}\n\
+         pub trait Tr: base::Pod {}\n\
+         impl Tr for S {}\n\
+         pub fn needs<T: Tr>() -> usize { 1 }\n",
+    );
+    package(
+        "m_where",
+        &["base", "u"],
+        "pub struct W<T> { pub t: T }\n\
+         pub trait Tr { type A }\n\
+         impl<T: base::Pod> Tr for W<T> { type A = T }\n\
+         pub fn needs<T: Tr>() -> usize { 1 }\n",
+    );
+
+    // (name, dependencies, source, packages whose permission it needs)
+    let programs: &[(&str, &[&str], &str, &[&str])] = &[
+        (
+            "chain_in_the_application",
+            &["u"],
+            "pub trait Chain { type Next: Chain }\n\
+             pub struct Wrapper<T> { pub t: T }\n\
+             impl<T> Chain for Wrapper<T> { type Next = Wrapper<Wrapper<T>> }\n\
+             pub fn need<C: Chain>(_ c: C) -> usize { 1 }\n\
+             pub fn f() -> usize { need(Wrapper { t: true }) }\n",
+            &[],
+        ),
+        (
+            "chain_with_an_unused_unsafe_fn",
+            &["w"],
+            "pub trait Chain { type Next: Chain }\n\
+             pub struct Wrapper<T> { pub t: T }\n\
+             impl<T> Chain for Wrapper<T> { type Next = Wrapper<Wrapper<T>> }\n\
+             pub fn need<C: Chain>(_ c: C) -> usize { 1 }\n\
+             pub fn f() -> usize { need(Wrapper { t: true }) }\n",
+            &[],
+        ),
+        (
+            "chain_in_the_dependency",
+            &["u"],
+            "pub fn f() -> usize { u::need(u::Wrapper { t: true }) }\n",
+            &[],
+        ),
+        (
+            "k1_bound_only",
+            &["base", "u", "m_bound"],
+            "pub fn f() -> usize { m_bound::needs<m_bound::S>() }\n",
+            &["u"],
+        ),
+        (
+            "k2_supertrait_only",
+            &["base", "u", "m_super"],
+            "pub fn f() -> usize { m_super::needs<m_super::S>() }\n",
+            &["m_super"],
+        ),
+        (
+            "k3_bound_through_the_where_clause",
+            &["base", "u", "m_where"],
+            "pub fn f() -> usize { m_where::needs<m_where::W<u::Sup>>() }\n",
+            &["u"],
+        ),
+        (
+            "k4_unsafe_impl_at_the_bottom_of_a_chain",
+            &["base", "u", "m_chain"],
+            "pub fn f() -> usize { m_chain::need(m_chain::Wrapper { t: true }) }\n",
+            &["u"],
+        ),
+    ];
+    for (name, deps, src, needs) in programs {
+        for granted in [false, true] {
+            let app = format!("{name}{}", if granted { "_granted" } else { "" });
+            let dependencies: String = deps
+                .iter()
+                .map(|dep| {
+                    if granted && needs.contains(dep) {
+                        format!("{dep} = {{ path = \"../{dep}\", allow_unsafe = true }}\n")
+                    } else {
+                        format!("{dep} = {{ path = \"../{dep}\" }}\n")
+                    }
+                })
+                .collect();
+            write_file(
+                &format!("{app}/fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"{app}\"\nversion = \"0.1.0\"\n[dependencies]\n{dependencies}"
+                ),
+            );
+            write_file(&format!("{app}/src/lib.fe"), src);
+            let (out, rc) = run_fe_check_bounded(&root.join(&app), 90)
+                .unwrap_or_else(|| panic!("{app}: checking did not finish within 90 s"));
+            if needs.is_empty() || granted {
+                assert_eq!(rc, 0, "{app}: expected acceptance:\n{out}");
+            } else {
+                assert_ne!(rc, 0, "{app}: expected a trust error:\n{out}");
+                assert!(
+                    out.contains("which is not allowed to use it")
+                        || out.contains("relies on an `unsafe impl`"),
+                    "{app}: unexpected diagnostics:\n{out}"
+                );
+            }
+        }
+    }
+}
+
+/// A constant of the checked package that depends on parameters supplied at a
+/// use is evaluated, and judged, at each use; one that its own declaration
+/// check completes is judged at the declaration, once. A constant that nothing
+/// evaluates is judged nowhere.
+#[test]
+fn test_cli_check_judges_a_generic_constant_of_the_checked_package_where_it_is_evaluated() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\npub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    // (name, source, denials without the permission)
+    let programs: &[(&str, &str, usize)] = &[
+        (
+            "inherent_parameter_read",
+            "pub struct W<const N: usize> {}\n\
+             impl<const N: usize> W<N> { pub const C: usize = N + u::peek() }\n\
+             pub fn g() -> usize { W<1>::C }\n",
+            1,
+        ),
+        (
+            "trait_impl_parameter_read",
+            "pub trait Tr { const C: usize }\n\
+             pub struct W<const N: usize> {}\n\
+             impl<const N: usize> Tr for W<N> { const C: usize = N + u::peek() }\n\
+             pub fn g() -> usize { <W<1> as Tr>::C }\n",
+            1,
+        ),
+        (
+            "g1_closed_in_a_generic_impl",
+            "pub struct W<const N: usize> {}\n\
+             impl<const N: usize> W<N> { pub const C: usize = u::peek() }\n\
+             pub fn g() -> usize { W<1>::C }\n",
+            1,
+        ),
+        (
+            "g2_parameter_read_never_evaluated",
+            "pub struct W<const N: usize> {}\n\
+             impl<const N: usize> W<N> { pub const C: usize = N + u::peek() }\n\
+             pub fn g() -> usize { 0 }\n",
+            0,
+        ),
+        (
+            "g3_trait_default_reading_self",
+            "pub trait Tr {\n    const K: usize\n    const C: usize = Self::K + u::peek()\n}\n\
+             pub struct S {}\n\
+             impl Tr for S { const K: usize = 1 }\n\
+             pub fn g() -> usize { <S as Tr>::C }\n",
+            1,
+        ),
+        (
+            "g4_alias_used_twice",
+            "type A = [u8; u::peek()]\npub fn f(_ x: A) {}\npub fn g(_ x: A) {}\n",
+            1,
+        ),
+    ];
+    for (name, src, denials) in programs {
+        for granted in [false, true] {
+            let app = format!("{name}{}", if granted { "_granted" } else { "" });
+            let permission = if granted { ", allow_unsafe = true" } else { "" };
+            write_file(
+                &format!("{app}/fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"{app}\"\nversion = \"0.1.0\"\n[dependencies]\nu = {{ path = \"../u\"{permission} }}\n"
+                ),
+            );
+            write_file(&format!("{app}/src/lib.fe"), src);
+            let (out, rc) = run_fe_check_bounded(&root.join(&app), 90)
+                .unwrap_or_else(|| panic!("{app}: checking did not finish within 90 s"));
+            let found = out.matches("error[16-0015]").count();
+            if granted || *denials == 0 {
+                assert_eq!(rc, 0, "{app}: expected acceptance:\n{out}");
+                assert_eq!(found, 0, "{app}: no denial:\n{out}");
+            } else {
+                assert_ne!(rc, 0, "{app}: expected a trust error:\n{out}");
+                assert_eq!(found, *denials, "{app}: denials:\n{out}");
+            }
+        }
+    }
+}
+
+/// Two implementations that oblige each other (a cycle) are relied on whichever
+/// of them a program enters from, and in whichever order the members of a
+/// workspace are listed.
+#[test]
+fn test_cli_check_proves_a_cycle_of_obligations_in_either_order() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    let package = |name: &str, deps: &str, src: &str| {
+        write_file(
+            &format!("{name}/fe.toml"),
+            &format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{deps}"),
+        );
+        write_file(&format!("{name}/src/lib.fe"), src);
+    };
+    package("p", "", "pub unsafe trait PodE {}\n");
+    package(
+        "u_impl",
+        "p = { path = \"../p\" }\n",
+        "pub struct Sup {}\nunsafe impl p::PodE for Sup {}\n",
+    );
+    package(
+        "m",
+        "p = { path = \"../p\" }\nu_impl = { path = \"../u_impl\" }\n",
+        "pub trait TA { type X: TB }\n\
+         pub trait TB {\n    type Y: TA\n    type Z: p::PodE\n}\n\
+         pub struct A {}\n\
+         pub struct B {}\n\
+         impl TA for A { type X = B }\n\
+         impl TB for B {\n    type Y = A\n    type Z = u_impl::Sup\n}\n\
+         pub fn needs_a<T: TA>() -> usize { 1 }\n\
+         pub fn needs_b<T: TB>() -> usize { 1 }\n",
+    );
+    let deps = |granted: bool, prefix: &str| {
+        let permission = if granted { ", allow_unsafe = true" } else { "" };
+        format!(
+            "m = {{ path = \"{prefix}m\" }}\nu_impl = {{ path = \"{prefix}u_impl\"{permission} }}\np = {{ path = \"{prefix}p\" }}\n"
+        )
+    };
+    for (name, call) in [
+        ("cyc_a", "m::needs_a<m::A>()"),
+        ("cyc_b", "m::needs_b<m::B>()"),
+    ] {
+        for granted in [false, true] {
+            let app = format!("{name}{}", if granted { "_granted" } else { "" });
+            package(
+                &app,
+                &deps(granted, "../"),
+                &format!("pub fn f() -> usize {{ {call} }}\n"),
+            );
+            let (out, rc) = run_fe_check_bounded(&root.join(&app), 90)
+                .unwrap_or_else(|| panic!("{app}: checking did not finish within 90 s"));
+            let found = out.matches("error[16-0015]").count();
+            if granted {
+                assert_eq!((rc, found), (0, 0), "{app}: expected acceptance:\n{out}");
+            } else {
+                assert_eq!(found, 1, "{app}: expected one denial:\n{out}");
+            }
+        }
+    }
+    for (workspace, members) in [("ws1", ["ma", "mb"]), ("ws2", ["mb", "ma"])] {
+        write_file(
+            &format!("{workspace}/fe.toml"),
+            &format!(
+                "[workspace]\nname = \"{workspace}\"\nversion = \"0.1.0\"\nmembers = [\"{}\", \"{}\"]\n",
+                members[0], members[1]
+            ),
+        );
+        for (member, call) in [("ma", "m::needs_a<m::A>()"), ("mb", "m::needs_b<m::B>()")] {
+            write_file(
+                &format!("{workspace}/{member}/fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"{member}\"\nversion = \"0.1.0\"\n[dependencies]\n{}",
+                    deps(false, "../../")
+                ),
+            );
+            write_file(
+                &format!("{workspace}/{member}/src/lib.fe"),
+                &format!("pub fn f() -> usize {{ {call} }}\n"),
+            );
+        }
+        let (out, _) = run_fe_check_bounded(&root.join(workspace), 90)
+            .unwrap_or_else(|| panic!("{workspace}: checking did not finish within 90 s"));
+        assert_eq!(
+            out.matches("error[16-0015]").count(),
+            2,
+            "{workspace}: each member is refused once:\n{out}"
+        );
+    }
+}
+
+/// A constant that the checked package wrote is reported where it wrote it:
+/// the length in a return type, and the value of a contract's slot.
+#[test]
+fn test_cli_check_reports_a_written_constant_where_it_is_written() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n\
+         unsafe const fn raw256() -> u256 { 9 }\n\
+         pub const fn peek256() -> u256 { unsafe { raw256() } }\n",
+    );
+    // (name, source, the location the denial points at)
+    for (name, src, place) in [
+        (
+            "return_length",
+            "pub fn f() -> [u8; u::peek()] { [0; 4] }\n",
+            "src/lib.fe:1:15",
+        ),
+        (
+            "slot",
+            "pub contract C {\n    #[slot(u::peek256())]\n    mut x: u256,\n    init() {}\n}\n",
+            "src/lib.fe:2:",
+        ),
+    ] {
+        write_file(
+            &format!("{name}/fe.toml"),
+            &format!(
+                "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\nu = {{ path = \"../u\" }}\n"
+            ),
+        );
+        write_file(&format!("{name}/src/lib.fe"), src);
+        let (out, rc) = run_fe_check_bounded(&root.join(name), 90)
+            .unwrap_or_else(|| panic!("{name}: checking did not finish within 90 s"));
+        assert_ne!(rc, 0, "{name}: expected a trust error:\n{out}");
+        assert_eq!(out.matches("error[16-0015]").count(), 1, "{name}:\n{out}");
+        assert!(
+            out.contains(place),
+            "{name}: expected the denial at {place}:\n{out}"
+        );
+    }
+}
+
+/// A default that a use applies is judged where the checked package declares
+/// it when the declaration's own check evaluates it, and at each use when the
+/// value depends on arguments the use supplies.
+#[test]
+fn test_cli_check_judges_a_default_where_it_is_evaluated() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    // (name, source, denials, the location of the first denial)
+    for (name, src, place) in [
+        (
+            "closed",
+            "pub struct E<const N: usize = u::peek()> {}\npub fn f(_ e: E) {}\n",
+            "src/lib.fe:1:1",
+        ),
+        (
+            "reads_earlier",
+            "pub struct D<const A: usize, const B: usize = { A + u::peek() }> {}\npub fn f(_ d: D<1>) {}\n",
+            "src/lib.fe:2:",
+        ),
+    ] {
+        for granted in [false, true] {
+            let dir = if granted {
+                format!("{name}_yes")
+            } else {
+                name.to_string()
+            };
+            let allow = if granted { ", allow_unsafe = true" } else { "" };
+            write_file(
+                &format!("{dir}/fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"{dir}\"\nversion = \"0.1.0\"\n[dependencies]\nu = {{ path = \"../u\"{allow} }}\n"
+                ),
+            );
+            write_file(&format!("{dir}/src/lib.fe"), src);
+            let (out, rc) = run_fe_check_bounded(&root.join(&dir), 90)
+                .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+            if granted {
+                assert_eq!(rc, 0, "{dir}: with the permission:\n{out}");
+            } else {
+                assert_ne!(rc, 0, "{dir}: expected a trust error:\n{out}");
+                assert_eq!(out.matches("error[16-0015]").count(), 1, "{dir}:\n{out}");
+                assert!(
+                    out.contains(place),
+                    "{dir}: expected the denial at {place}:\n{out}"
+                );
+            }
+        }
+    }
+}
+
+/// A constant that a dependency's `const fn` computes by selecting an
+/// implementation whose header evaluates unsafe code of a third package relies
+/// on that package, though the dependency itself is trusted.
+#[test]
+fn test_cli_check_judges_the_header_of_an_implementation_that_evaluation_selects() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("l/fe.toml", "[ingot]\nname = \"l\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "l/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    write_file(
+        "mid/fe.toml",
+        "[ingot]\nname = \"mid\"\nversion = \"0.1.0\"\n[dependencies]\nl = { path = \"../l\" }\n",
+    );
+    write_file(
+        "mid/src/lib.fe",
+        "pub trait Tr<const N: usize> { const V: usize }\n\
+         pub struct S {}\n\
+         impl Tr<{ l::peek() }> for S { const V: usize = 7 }\n\
+         pub const fn g() -> usize { <S as Tr<4>>::V }\n\
+         pub const fn h() -> usize { 3 }\n",
+    );
+    // (name, source, whether the application is refused without the permission)
+    for (name, src, refused) in [
+        (
+            "selected",
+            "pub const X: usize = mid::g()\npub fn f() -> [u8; X] { [0; 7] }\n",
+            true,
+        ),
+        (
+            "not_selected",
+            "pub const X: usize = mid::h()\npub fn f() -> [u8; X] { [0; 3] }\n",
+            false,
+        ),
+    ] {
+        for granted in [false, true] {
+            let dir = if granted {
+                format!("{name}_yes")
+            } else {
+                name.to_string()
+            };
+            let allow = if granted { ", allow_unsafe = true" } else { "" };
+            write_file(
+                &format!("{dir}/fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"{dir}\"\nversion = \"0.1.0\"\n[dependencies]\n\
+                     mid = {{ path = \"../mid\", allow_unsafe = true }}\n\
+                     l = {{ path = \"../l\"{allow} }}\n"
+                ),
+            );
+            write_file(&format!("{dir}/src/lib.fe"), src);
+            let (out, rc) = run_fe_check_bounded(&root.join(&dir), 90)
+                .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+            if refused && !granted {
+                assert_ne!(rc, 0, "{dir}: expected a trust error:\n{out}");
+                assert!(
+                    out.contains("error[16-0015]") && out.contains("unsafe code in `l`"),
+                    "{dir}: expected a denial naming `l`:\n{out}"
+                );
+            } else {
+                assert_eq!(rc, 0, "{dir}:\n{out}");
+            }
+        }
+    }
+}
+
+/// A growing recursive type reaches a new type through each field. Checking a
+/// program that uses one, where a package of the graph has unsafe code, ends
+/// with the diagnostic for the declaration.
+#[test]
+fn test_cli_check_ends_on_a_growing_recursive_type_where_unsafe_code_is_in_the_graph() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    write_file(
+        "app/fe.toml",
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\", allow_unsafe = true }\n",
+    );
+    write_file(
+        "app/src/lib.fe",
+        "pub struct Grow<T> { pub next: Grow<(T, T)> }\n\
+         pub fn f(_ g: Grow<u8>) -> usize { 1 }\n",
+    );
+    let (out, rc) = run_fe_check_bounded(&root.join("app"), 90)
+        .unwrap_or_else(|| panic!("checking did not finish within 90 s"));
+    assert_ne!(rc, 0, "expected the recursive type error:\n{out}");
+    assert!(
+        out.contains("recursive type definition"),
+        "expected the recursive type error:\n{out}"
+    );
+}
+
+/// Reading the checked package's own closed associated constant relies on the
+/// `unsafe impl` that selecting the implementation uses, though the constant's
+/// own body is judged where it is declared. The same reliance is refused when
+/// it is written through a constant or in a type.
+#[test]
+fn test_cli_check_judges_the_implementation_that_a_closed_own_constant_selects() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("t/fe.toml", "[ingot]\nname = \"t\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "t/src/lib.fe",
+        "pub trait Get { const V: usize }\n\
+         pub const fn get<T: Get>() -> usize { T::V }\n\
+         pub unsafe trait Pod {}\n",
+    );
+    write_file(
+        "u2/fe.toml",
+        "[ingot]\nname = \"u2\"\nversion = \"0.1.0\"\n[dependencies]\nt = { path = \"../t\" }\n",
+    );
+    write_file(
+        "u2/src/lib.fe",
+        "pub struct P {}\nunsafe impl t::Pod for P {}\n",
+    );
+    let head = "pub struct W<T> { pub t: T }\n\
+                impl<T: t::Pod> t::Get for W<T> { const V: usize = 4 }\n";
+    // (name, the rest of the program, the place of the denial)
+    for (name, rest, place) in [
+        (
+            "read",
+            "pub fn g() -> usize { <W<u2::P> as t::Get>::V }\n",
+            "src/lib.fe:3:23",
+        ),
+        (
+            "through_a_constant",
+            "const X: usize = t::get<W<u2::P>>()\npub fn h() -> usize { X }\n",
+            "src/lib.fe:",
+        ),
+        (
+            "in_a_type",
+            "pub fn h() -> [u8; <W<u2::P> as t::Get>::V] { [0; 4] }\n",
+            "src/lib.fe:3:",
+        ),
+    ] {
+        for granted in [false, true] {
+            let dir = if granted {
+                format!("{name}_yes")
+            } else {
+                name.to_string()
+            };
+            let allow = if granted { ", allow_unsafe = true" } else { "" };
+            write_file(
+                &format!("{dir}/fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"{dir}\"\nversion = \"0.1.0\"\n[dependencies]\n\
+                     t = {{ path = \"../t\" }}\n\
+                     u2 = {{ path = \"../u2\"{allow} }}\n"
+                ),
+            );
+            write_file(&format!("{dir}/src/lib.fe"), &format!("{head}{rest}"));
+            let (out, rc) = run_fe_check_bounded(&root.join(&dir), 90)
+                .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+            if granted {
+                assert_eq!(rc, 0, "{dir}: with the permission:\n{out}");
+            } else {
+                assert_ne!(rc, 0, "{dir}: expected a trust error:\n{out}");
+                assert_eq!(out.matches("error[16-0015]").count(), 1, "{dir}:\n{out}");
+                assert!(
+                    out.contains(place),
+                    "{dir}: expected the denial at {place}:\n{out}"
+                );
+            }
+        }
+    }
+}
+
+/// An unsafe block that evaluation runs counts as a use of the package's unsafe
+/// code even when the block holds only control flow (`break`), as it does at run
+/// time.
+#[test]
+fn test_cli_check_judges_an_unsafe_block_that_evaluation_runs_with_only_control_flow() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file(
+        "mid/fe.toml",
+        "[ingot]\nname = \"mid\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        "mid/src/lib.fe",
+        "pub const fn g() -> usize {\n    loop { unsafe { break } }\n    5\n}\n",
+    );
+    for granted in [false, true] {
+        let dir = if granted { "app_yes" } else { "app" };
+        let allow = if granted { ", allow_unsafe = true" } else { "" };
+        write_file(
+            &format!("{dir}/fe.toml"),
+            &format!(
+                "[ingot]\nname = \"{dir}\"\nversion = \"0.1.0\"\n[dependencies]\nmid = {{ path = \"../mid\"{allow} }}\n"
+            ),
+        );
+        write_file(
+            &format!("{dir}/src/lib.fe"),
+            "pub const X: usize = mid::g()\npub fn f() -> usize { X }\n",
+        );
+        let (out, rc) = run_fe_check_bounded(&root.join(dir), 90)
+            .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+        if granted {
+            assert_eq!(rc, 0, "{dir}: with the permission:\n{out}");
+        } else {
+            assert_ne!(rc, 0, "{dir}: expected a trust error:\n{out}");
+            assert!(
+                out.contains("error[16-0015]") && out.contains("unsafe code in `mid`"),
+                "{dir}: expected a denial naming `mid`:\n{out}"
+            );
+        }
+    }
+}
+
+/// What the checked package's own declaration judged is not judged again at a
+/// use, but what only the use can supply is: the implementation that the use's
+/// own arguments select. The type of a top-level `const` is judged with the
+/// item, whether or not its value is read. Each program is refused once, naming
+/// the package whose unsafe code it relies on, and accepted when every
+/// dependency is granted.
+#[test]
+fn test_cli_check_judges_what_a_use_selects_and_the_type_of_a_const() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    let manifest = |name: &str, deps: &str| {
+        format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{deps}")
+    };
+    write_file("u/fe.toml", &manifest("u", ""));
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    write_file("tt/fe.toml", &manifest("tt", ""));
+    write_file(
+        "tt/src/lib.fe",
+        "pub unsafe trait Pod {}\n\
+         pub trait Get { const V: usize }\n\
+         pub trait Ty { type A }\n\
+         pub trait Mark {}\n\
+         impl<T: Pod> Mark for T {}\n\
+         pub trait Sup: Pod {}\n",
+    );
+    write_file("uu/fe.toml", &manifest("uu", "tt = { path = \"../tt\" }\n"));
+    write_file(
+        "uu/src/lib.fe",
+        "pub struct P {}\nunsafe impl tt::Pod for P {}\nimpl tt::Sup for P {}\n",
+    );
+    write_file("mw/fe.toml", &manifest("mw", "tt = { path = \"../tt\" }\n"));
+    write_file(
+        "mw/src/lib.fe",
+        "pub struct W<T> { pub t: T }\nimpl<T: tt::Pod> tt::Ty for W<T> { type A = u8 }\n",
+    );
+    // (name, program, the package relied on, the line of the denial)
+    let cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "selected_by_a_read",
+            "pub struct W<T> { pub t: T }\n\
+             impl<T: tt::Pod> tt::Get for W<T> { const V: usize = 4 }\n\
+             pub fn g() -> usize { <W<uu::P> as tt::Get>::V }\n",
+            "uu",
+            "src/lib.fe:3:23",
+        ),
+        (
+            "inherent_constant",
+            "pub struct W<T> { pub t: T }\n\
+             impl<T: tt::Pod> W<T> { pub const C: usize = 4 }\n\
+             pub fn g() -> usize { W<uu::P>::C }\n",
+            "uu",
+            "src/lib.fe:3:23",
+        ),
+        (
+            "trait_default_constant",
+            "pub struct W<T> { pub t: T }\n\
+             pub trait D { const V: usize = 4 }\n\
+             impl<T: tt::Pod> D for W<T> {}\n\
+             pub fn g() -> usize { <W<uu::P> as D>::V }\n",
+            "uu",
+            "src/lib.fe:4:23",
+        ),
+        (
+            "condition_through_a_blanket_impl",
+            "pub struct W<T> { pub t: T }\n\
+             impl<T: tt::Mark> tt::Get for W<T> { const V: usize = 4 }\n\
+             pub fn g() -> usize { <W<uu::P> as tt::Get>::V }\n",
+            "uu",
+            "src/lib.fe:3:23",
+        ),
+        (
+            "condition_through_a_supertrait",
+            "pub struct W<T> { pub t: T }\n\
+             impl<T: tt::Sup> tt::Get for W<T> { const V: usize = 4 }\n\
+             pub fn g() -> usize { <W<uu::P> as tt::Get>::V }\n",
+            "uu",
+            "src/lib.fe:3:23",
+        ),
+        (
+            "const_type_unsafe_length",
+            "const X: [u8; u::peek()] = [0; 4]\npub fn g() -> [u8; 4] { X }\n",
+            "u",
+            "src/lib.fe:1:",
+        ),
+        (
+            "const_type_selected_length",
+            "pub struct W<T> { pub t: T }\n\
+             impl<T: tt::Pod> tt::Get for W<T> { const V: usize = 4 }\n\
+             const X: [u8; <W<uu::P> as tt::Get>::V] = [0; 4]\n\
+             pub fn g() -> [u8; 4] { X }\n",
+            "uu",
+            "src/lib.fe:3:",
+        ),
+        (
+            "const_type_associated_type",
+            "pub struct W<T> { pub t: T }\n\
+             impl<T: tt::Pod> tt::Ty for W<T> { type A = u8 }\n\
+             const X: <W<uu::P> as tt::Ty>::A = 1\n\
+             pub fn g() -> u8 { X }\n",
+            "uu",
+            "src/lib.fe:3:",
+        ),
+        (
+            "const_type_associated_type_unread",
+            "pub struct W<T> { pub t: T }\n\
+             impl<T: tt::Pod> tt::Ty for W<T> { type A = u8 }\n\
+             const X: <W<uu::P> as tt::Ty>::A = 1\n",
+            "uu",
+            "src/lib.fe:3:",
+        ),
+        (
+            "const_type_in_a_middle_package",
+            "const X: <mw::W<uu::P> as tt::Ty>::A = 1\npub fn g() -> u8 { X }\n",
+            "uu",
+            "src/lib.fe:1:",
+        ),
+        // The model's rows: the type of a const that nothing reads, and the
+        // type of an inherent constant, are each reported once, at the
+        // declaration, not again at the read.
+        (
+            "const_type_unsafe_length_unread",
+            "const X: [u8; u::peek()] = [0; 4]\n",
+            "u",
+            "src/lib.fe:1:1",
+        ),
+        (
+            "inherent_constant_type",
+            "pub struct S {}\n\
+             impl S { pub const C: [u8; u::peek()] = [0; 4] }\n\
+             pub fn g() -> [u8; 4] { S::C }\n",
+            "u",
+            "src/lib.fe:2:1",
+        ),
+    ];
+    for &(name, src, relied, place) in cases {
+        for granted in [false, true] {
+            let dir = if granted {
+                format!("{name}_yes")
+            } else {
+                name.to_string()
+            };
+            let allow = if granted { ", allow_unsafe = true" } else { "" };
+            write_file(
+                &format!("{dir}/fe.toml"),
+                &manifest(
+                    &dir,
+                    &format!(
+                        "tt = {{ path = \"../tt\" }}\n\
+                         u = {{ path = \"../u\"{allow} }}\n\
+                         uu = {{ path = \"../uu\"{allow} }}\n\
+                         mw = {{ path = \"../mw\" }}\n"
+                    ),
+                ),
+            );
+            write_file(&format!("{dir}/src/lib.fe"), src);
+            let (out, rc) = run_fe_check_bounded(&root.join(&dir), 90)
+                .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+            if granted {
+                assert_eq!(rc, 0, "{dir}: with the permission:\n{out}");
+            } else {
+                assert_ne!(rc, 0, "{dir}: expected a trust error:\n{out}");
+                assert_eq!(out.matches("error[16-0015]").count(), 1, "{dir}:\n{out}");
+                assert!(
+                    out.contains(&format!("`{relied}`")),
+                    "{dir}: expected the denial to name `{relied}`:\n{out}"
+                );
+                assert!(
+                    out.contains(place),
+                    "{dir}: expected the denial at {place}:\n{out}"
+                );
+            }
+        }
+    }
+}
+
+/// Reading a constant of a trait selects an implementation, and selecting it
+/// reads the constants written in the bounds of the trait's associated types.
+/// A granted middle package that does not grant `u` leaves the application to
+/// answer for `u`, on each route to the read.
+#[test]
+fn test_cli_check_judges_a_constant_in_the_bound_of_a_selected_traits_associated_type() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    let manifest = |name: &str, deps: &str| {
+        format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{deps}")
+    };
+    write_file("u/fe.toml", &manifest("u", ""));
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    write_file("ab/fe.toml", &manifest("ab", "u = { path = \"../u\" }\n"));
+    write_file(
+        "ab/src/lib.fe",
+        "pub trait Bound<const N: usize> {}\n\
+         pub trait Tr { type A: Bound<{ u::peek() }>\n const V: usize }\n\
+         pub struct S {}\n\
+         pub struct T {}\n\
+         impl Bound<4> for T {}\n\
+         impl Tr for S { type A = T\n const V: usize = 7 }\n\
+         pub const fn g() -> usize { <S as Tr>::V }\n",
+    );
+    // (name, program)
+    // The read through a constant (`pub const X: usize = ab::g()`) is accepted
+    // and is not tested here: it needs the declarations of selected
+    // implementations during evaluation (see the open question).
+    let cases: &[(&str, &str)] = &[
+        ("through_a_call", "pub fn f() -> usize { ab::g() }\n"),
+        (
+            "direct_read",
+            "pub fn f() -> usize { <ab::S as ab::Tr>::V }\n",
+        ),
+    ];
+    for &(name, src) in cases {
+        for granted in [false, true] {
+            let dir = if granted {
+                format!("{name}_yes")
+            } else {
+                name.to_string()
+            };
+            let allow = if granted { ", allow_unsafe = true" } else { "" };
+            write_file(
+                &format!("{dir}/fe.toml"),
+                &manifest(
+                    &dir,
+                    &format!(
+                        "ab = {{ path = \"../ab\", allow_unsafe = true }}\n\
+                         u = {{ path = \"../u\"{allow} }}\n"
+                    ),
+                ),
+            );
+            write_file(&format!("{dir}/src/lib.fe"), src);
+            let (out, rc) = run_fe_check_bounded(&root.join(&dir), 90)
+                .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+            if granted {
+                assert_eq!(rc, 0, "{dir}: with the permission:\n{out}");
+            } else {
+                assert_ne!(rc, 0, "{dir}: expected a trust error:\n{out}");
+                assert_eq!(out.matches("error[16-0015]").count(), 1, "{dir}:\n{out}");
+                assert!(
+                    out.contains("unsafe code in `u`"),
+                    "{dir}: expected the denial to name `u`:\n{out}"
+                );
+            }
+        }
+    }
+}
+
+/// The constants written in the bounds of a selected trait's associated types
+/// are read by every read of a constant through the selected implementation:
+/// through a constant that is evaluated, and in a type. Each is refused once,
+/// naming `u`. Both are accepted today (open: the specification's answer on
+/// what evaluation may read while it is lowering).
+#[test]
+fn test_cli_check_judges_the_bound_of_a_selected_traits_associated_type_where_evaluation_reads_it()
+{
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    let manifest = |name: &str, deps: &str| {
+        format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{deps}")
+    };
+    write_file("u/fe.toml", &manifest("u", ""));
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    write_file("ab/fe.toml", &manifest("ab", "u = { path = \"../u\" }\n"));
+    write_file(
+        "ab/src/lib.fe",
+        "pub trait Bound<const N: usize> {}\n\
+         pub trait Tr { type A: Bound<{ u::peek() }>\n const V: usize }\n\
+         pub struct S {}\n\
+         pub struct T {}\n\
+         impl Bound<4> for T {}\n\
+         impl Tr for S { type A = T\n const V: usize = 7 }\n\
+         pub const fn g() -> usize { <S as Tr>::V }\n",
+    );
+    let cases: &[(&str, &str)] = &[
+        (
+            "through_a_constant",
+            "pub const X: usize = ab::g()\npub fn f() -> usize { X }\n",
+        ),
+        (
+            "in_a_type",
+            "pub fn f() -> [u8; <ab::S as ab::Tr>::V] { [0; 7] }\n",
+        ),
+    ];
+    for &(name, src) in cases {
+        for granted in [false, true] {
+            let dir = if granted {
+                format!("{name}_yes")
+            } else {
+                name.to_string()
+            };
+            let allow = if granted { ", allow_unsafe = true" } else { "" };
+            write_file(
+                &format!("{dir}/fe.toml"),
+                &manifest(
+                    &dir,
+                    &format!(
+                        "ab = {{ path = \"../ab\", allow_unsafe = true }}\n\
+                         u = {{ path = \"../u\"{allow} }}\n"
+                    ),
+                ),
+            );
+            write_file(&format!("{dir}/src/lib.fe"), src);
+            let (out, rc) = run_fe_check_bounded(&root.join(&dir), 90)
+                .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+            if granted {
+                assert_eq!(rc, 0, "{dir}: with the permission:\n{out}");
+            } else {
+                assert_ne!(rc, 0, "{dir}: expected a trust error:\n{out}");
+                assert_eq!(out.matches("error[16-0015]").count(), 1, "{dir}:\n{out}");
+                assert!(
+                    out.contains("unsafe code in `u`"),
+                    "{dir}: expected the denial to name `u`:\n{out}"
+                );
+            }
+        }
+    }
+}
+
+/// What selecting an implementation reads in the declarations of the
+/// implementation (the constants in the bounds its trait puts on associated
+/// types, and in its header) is judged the same on every route, and reading it
+/// cannot make checking run away: a cycle of implementations that read each
+/// other, a bound constant that grows the type at each level, and a header
+/// constant that selects its own implementation. Each program is refused once,
+/// accepted, or ends in the ordinary errors, within a few seconds; the refused
+/// ones are accepted when the package is granted.
+#[test]
+fn test_cli_check_reads_the_declarations_of_selected_implementations_without_running_away() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    copy_directory(&fe_test_runner_fixture_dir("unsafe_trust_s5"), root);
+    // (program, the package its refusal names, the place of the refusal)
+    let refused: &[(&str, &str, &str)] = &[
+        ("p2_mutual", "u", "src/lib.fe:1:1"),
+        ("p3_self_type", "u", "src/lib.fe:1:1"),
+        ("p4_growing", "gr", "src/lib.fe:1:1"),
+        ("p6_self_bound", "u", "src/lib.fe:1:1"),
+        ("p6r_self_bound_runtime", "u", "src/lib.fe:1:"),
+    ];
+    for &(name, package, place) in refused {
+        let started = std::time::Instant::now();
+        let (out, rc) = run_fe_check_bounded(&root.join(name), 60)
+            .unwrap_or_else(|| panic!("{name}: checking did not finish within 60 s"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "{name}: checking took {:?}",
+            started.elapsed()
+        );
+        assert_ne!(rc, 0, "{name}: expected a trust error:\n{out}");
+        assert_eq!(out.matches("error[16-0015]").count(), 1, "{name}:\n{out}");
+        assert!(
+            out.contains(&format!("unsafe code in `{package}`")),
+            "{name}: expected the denial to name `{package}`:\n{out}"
+        );
+        assert!(
+            out.contains(place),
+            "{name}: expected the denial at {place}:\n{out}"
+        );
+        // The same program with the package granted.
+        let twin = format!("{name}_yes");
+        copy_directory(&root.join(name), &root.join(&twin));
+        let manifest = root.join(&twin).join("fe.toml");
+        let text = fs::read_to_string(&manifest).expect("manifest");
+        let granted = text.replace(
+            &format!("{package} = {{ path = \"../{package}\" }}"),
+            &format!("{package} = {{ path = \"../{package}\", allow_unsafe = true }}"),
+        );
+        assert_ne!(text, granted, "{twin}: the manifest names `{package}`");
+        fs::write(&manifest, granted).expect("write manifest");
+        let (out, rc) = run_fe_check_bounded(&root.join(&twin), 60)
+            .unwrap_or_else(|| panic!("{twin}: checking did not finish within 60 s"));
+        assert_eq!(rc, 0, "{twin}: with the permission:\n{out}");
+    }
+    // No unsafe code is used: accepted.
+    let (out, rc) = run_fe_check_bounded(&root.join("p1_header_self"), 60)
+        .unwrap_or_else(|| panic!("p1_header_self: checking did not finish within 60 s"));
+    assert_eq!(rc, 0, "p1_header_self:\n{out}");
+    // The ordinary errors of main, and no trust denial.
+    let (out, rc) = run_fe_check_bounded(&root.join("p5_header_growing"), 60)
+        .unwrap_or_else(|| panic!("p5_header_growing: checking did not finish within 60 s"));
+    assert_ne!(rc, 0, "p5_header_growing:\n{out}");
+    assert!(
+        out.contains("error[3-0023]") && out.contains("error[6-0003]"),
+        "p5_header_growing: expected the two ordinary errors:\n{out}"
+    );
+    assert!(!out.contains("error[16-0015]"), "p5_header_growing:\n{out}");
+}
+
+/// The completeness check of the trust walk (`FE_TRUST_ORACLE`): while a
+/// package is checked, every package whose unsafe code any evidence named, and
+/// that is neither trusted nor denied, is printed. For each trust fixture the
+/// printed set must EQUAL the set listed in `unsafe_trust_oracle_expected.tsv`
+/// (empty when the fixture has no row), in both directions: a new entry means
+/// evidence that the walk did not judge, a disappearing entry means the table is
+/// stale, and either is looked at. Each row says which declaration of which
+/// dependency produced the evidence and why the checked package does not reach
+/// it.
+///
+/// This is the eager form of the check: dependency declaration checks run in the
+/// same process and their evidence is recorded, which the rows account for. The
+/// lazy form (only what the checked package's own check evaluates) and an
+/// evaluation that records which package asked are open refinements; a cached
+/// evaluation cannot be attributed by recording alone.
+#[test]
+fn test_cli_trust_oracle_prints_exactly_the_listed_packages() {
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fe_test_runner");
+    let table = fs::read_to_string(fixtures.join("unsafe_trust_oracle_expected.tsv"))
+        .expect("the expected table");
+    let mut expected: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for line in table.lines().skip(1).filter(|line| !line.trim().is_empty()) {
+        let columns: Vec<&str> = line.split('\t').collect();
+        assert_eq!(
+            columns.len(),
+            4,
+            "a row names the fixture, the packages, the declaration and why: {line}"
+        );
+        assert!(
+            !columns[2].trim().is_empty() && !columns[3].trim().is_empty(),
+            "a row is justified: {line}"
+        );
+        assert!(
+            fixtures.join(columns[0]).join("fe.toml").is_file(),
+            "the table names a fixture that exists: {}",
+            columns[0]
+        );
+        expected.insert(
+            columns[0].to_string(),
+            columns[1]
+                .split(',')
+                .map(|name| name.trim().to_string())
+                .collect(),
+        );
+    }
+    let mut names: Vec<String> = fs::read_dir(&fixtures)
+        .expect("fixtures")
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            (name.starts_with("unsafe_trust_") && entry.path().join("fe.toml").is_file())
+                .then_some(name)
+        })
+        .collect();
+    names.sort();
+    assert!(
+        names.len() > 50,
+        "the trust fixtures were found: {}",
+        names.len()
+    );
+    let mut mismatches = Vec::new();
+    for name in &names {
+        let (out, _) =
+            run_fe_check_bounded_with_env(&fixtures.join(name), 120, &[("FE_TRUST_ORACLE", "1")])
+                .unwrap_or_else(|| panic!("{name}: checking did not finish within 120 s"));
+        let printed = trust_oracle_packages(&out);
+        let listed = expected.get(name).cloned().unwrap_or_default();
+        if printed != listed {
+            mismatches.push(format!("{name}: printed {printed:?}, listed {listed:?}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// The names of the packages that the completeness check printed.
+fn trust_oracle_packages(output: &str) -> std::collections::BTreeSet<String> {
+    output
+        .lines()
+        .filter_map(|line| line.strip_prefix("trust-oracle: evidence names "))
+        .filter_map(|rest| rest.split(',').next())
+        .map(|url| {
+            url.trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect()
+}
+
+/// The completeness check is seen to fire: the program of a known hole (the
+/// read of the checked package's own constant, whose implementation selection
+/// relies on an `unsafe impl` of an ungranted package) is refused, and the check
+/// prints nothing. With the switch that leaves the denials of a use whose
+/// declaration judged something out of the record the check compares evidence
+/// with, as if the walk had dropped them, the verdict is the same and the check
+/// prints the ungranted package. The switch changes no verdict, so no
+/// verdict-changing code ships; the cost is that the check is shown to fire on a
+/// missing denial, not on a missing judgment. A check never seen to fire proves
+/// nothing.
+#[test]
+fn test_cli_trust_oracle_fires_on_a_known_hole() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("t/fe.toml", "[ingot]\nname = \"t\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "t/src/lib.fe",
+        "pub trait Get { const V: usize }\npub unsafe trait Pod {}\n",
+    );
+    write_file(
+        "u2/fe.toml",
+        "[ingot]\nname = \"u2\"\nversion = \"0.1.0\"\n[dependencies]\nt = { path = \"../t\" }\n",
+    );
+    write_file(
+        "u2/src/lib.fe",
+        "pub struct P {}\nunsafe impl t::Pod for P {}\n",
+    );
+    write_file(
+        "app/fe.toml",
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nt = { path = \"../t\" }\nu2 = { path = \"../u2\" }\n",
+    );
+    write_file(
+        "app/src/lib.fe",
+        "pub struct W<T> { pub t: T }\n\
+         impl<T: t::Pod> t::Get for W<T> { const V: usize = 4 }\n\
+         pub fn g() -> usize { <W<u2::P> as t::Get>::V }\n",
+    );
+    let app = root.join("app");
+    let (out, rc) =
+        run_fe_check_bounded_with_env(&app, 90, &[("FE_TRUST_ORACLE", "1")]).expect("finishes");
+    assert_ne!(rc, 0, "the hole is refused:\n{out}");
+    assert!(
+        trust_oracle_packages(&out).is_empty(),
+        "nothing is unjudged when the walk judges the read:\n{out}"
+    );
+    let (out, rc) = run_fe_check_bounded_with_env(
+        &app,
+        90,
+        &[
+            ("FE_TRUST_ORACLE", "1"),
+            ("FE_TRUST_ORACLE_SELFTEST", "hide-use-denials"),
+        ],
+    )
+    .expect("finishes");
+    assert_ne!(rc, 0, "the verdict does not change with the switch:\n{out}");
+    assert_eq!(
+        trust_oracle_packages(&out),
+        std::collections::BTreeSet::from(["u2".to_string()]),
+        "the check prints the ungranted package:\n{out}"
+    );
+}
+
+/// Two reachable packages can depend on the same package under different
+/// aliases. The suggestion names the alias that the package which allows it
+/// uses, not the first alias in alphabetical order.
+#[test]
+fn test_cli_check_names_the_alias_the_voucher_uses_for_a_transitive_package() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    let manifest = |name: &str, deps: &str| {
+        format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{deps}")
+    };
+    write_file("t/fe.toml", &manifest("t", ""));
+    write_file(
+        "t/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    write_file("a/fe.toml", &manifest("a", "alpha = { path = \"../t\" }\n"));
+    write_file("a/src/lib.fe", "pub fn pa() -> usize { alpha::peek() }\n");
+    write_file(
+        "b/fe.toml",
+        &manifest("b", "beta = { path = \"../t\", allow_unsafe = true }\n"),
+    );
+    write_file("b/src/lib.fe", "pub fn pb() -> usize { beta::peek() }\n");
+    write_file(
+        "app/fe.toml",
+        &manifest("app", "a = { path = \"../a\" }\nb = { path = \"../b\" }\n"),
+    );
+    write_file(
+        "app/src/lib.fe",
+        "pub fn f() -> usize { a::pa() + b::pb() }\n",
+    );
+    let (out, rc) = run_fe_check_bounded(&root.join("app"), 90).expect("finishes");
+    assert_ne!(rc, 0, "expected a trust error:\n{out}");
+    assert!(
+        out.contains("`b` allows `beta` to use unsafe code"),
+        "the voucher is named with its own alias:\n{out}"
+    );
+    assert!(
+        !out.contains("`b` allows `alpha`"),
+        "the voucher is not named with another package's alias:\n{out}"
+    );
+}
+
+/// An empty `unsafe` block that evaluation runs counts as running the block, as
+/// An `unsafe` block that evaluation runs counts as running the block, as at run
+/// time, when it has no statement of its own that does something: an empty one,
+/// or one that only declares a binding.
+#[test]
+fn test_cli_check_judges_an_empty_unsafe_block_that_evaluation_runs() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    for (shape, block) in [
+        ("empty", "unsafe { }"),
+        ("declaring", "unsafe { let x: u256 }"),
+    ] {
+        write_file(
+            &format!("{shape}/mid/fe.toml"),
+            "[ingot]\nname = \"mid\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            &format!("{shape}/mid/src/lib.fe"),
+            &format!("pub const fn g() -> usize {{\n    {block}\n    5\n}}\n"),
+        );
+        for granted in [false, true] {
+            let dir = format!("{shape}/{}", if granted { "app_yes" } else { "app" });
+            let allow = if granted { ", allow_unsafe = true" } else { "" };
+            write_file(
+                &format!("{dir}/fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nmid = {{ path = \"../mid\"{allow} }}\n"
+                ),
+            );
+            write_file(
+                &format!("{dir}/src/lib.fe"),
+                "pub const X: usize = mid::g()\npub fn f() -> usize { X }\n",
+            );
+            let (out, rc) = run_fe_check_bounded(&root.join(&dir), 90)
+                .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+            if granted {
+                assert_eq!(rc, 0, "{dir}: with the permission:\n{out}");
+            } else {
+                assert_ne!(rc, 0, "{dir}: expected a trust error:\n{out}");
+                assert!(
+                    out.contains("error[16-0015]") && out.contains("`mid`"),
+                    "{dir}: expected a denial naming `mid`:\n{out}"
+                );
+            }
+        }
+    }
+}
+
+/// The package `u` of the programs that follow: a constant function whose body
+/// has an `unsafe` block, and no grant.
+fn write_unsafe_peek_package(root: &Path) {
+    let write = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, contents).expect("write file");
+    };
+    write("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\npub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+}
+
+/// Writes a package `name` with the source `lib` that depends on `u`, with or
+/// without the permission.
+fn write_package_using_u(root: &Path, name: &str, lib: &str, granted: bool) {
+    let allow = if granted { ", allow_unsafe = true" } else { "" };
+    let write = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, contents).expect("write file");
+    };
+    write(
+        &format!("{name}/fe.toml"),
+        &format!(
+            "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\nu = {{ path = \"../u\"{allow} }}\n"
+        ),
+    );
+    write(&format!("{name}/src/lib.fe"), lib);
+}
+
+/// An evaluation that the check of the package performs while it checks a
+/// declaration, and that runs the unsafe code of a dependency, is judged
+/// whether or not it ends in a value. In each program below the check of a
+/// generic item folds a call that does not mention the parameter (`u::peek()`),
+/// so it runs, and ends blocked on the parameter, or in a term. Nothing calls or
+/// instantiates the item. Each is refused once, naming `u`; with the permission
+/// each is accepted.
+#[test]
+fn test_cli_check_judges_an_evaluation_that_ends_without_a_value() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    let programs = [
+        (
+            "generic_fn_type",
+            "pub fn h<const N: usize>() -> usize { let a: [u8; N + u::peek()] = [0; N + 4]\n a.len() }\n",
+        ),
+        (
+            "generic_fn_repeat_length",
+            "pub fn h<const N: usize>() -> usize { let a = [0 as u8; N + u::peek()]\n a.len() }\n",
+        ),
+        (
+            "generic_fn_operands_reversed",
+            "pub fn h<const N: usize>() -> usize { let a: [u8; u::peek() + N] = [0; 4 + N]\n a.len() }\n",
+        ),
+        (
+            "generic_struct_field",
+            "pub struct G<const N: usize> { pub d: [u8; N + u::peek()] }\n",
+        ),
+        (
+            "unread_trait_default_with_an_impl",
+            "pub trait Tr { const K: usize\n const C: usize = Self::K + u::peek() }\npub struct S {}\nimpl Tr for S { const K: usize = 1 }\n",
+        ),
+        (
+            "unread_inherent_const_call_first",
+            "pub struct W<const N: usize> {}\nimpl<const N: usize> W<N> { pub const C: usize = u::peek() + N }\n",
+        ),
+    ];
+    // Every program is run before the test fails, so one run shows them all.
+    let mut failures: Vec<String> = Vec::new();
+    for (name, lib) in programs {
+        write_package_using_u(root, name, lib, false);
+        let (out, rc) = run_fe_check_bounded(&root.join(name), 90)
+            .unwrap_or_else(|| panic!("{name}: checking did not finish within 90 s"));
+        if rc == 0 || out.matches("error[16-0015]").count() != 1 || !out.contains("`u`") {
+            failures.push(format!(
+                "{name}: expected exactly one denial naming `u` (rc {rc}):\n{out}"
+            ));
+        }
+
+        let granted = format!("{name}_yes");
+        write_package_using_u(root, &granted, lib, true);
+        let (out, rc) = run_fe_check_bounded(&root.join(&granted), 90)
+            .unwrap_or_else(|| panic!("{granted}: checking did not finish within 90 s"));
+        if rc != 0 {
+            failures.push(format!("{granted}: with the permission (rc {rc}):\n{out}"));
+        }
+    }
+
+    // A call in the same shape at two written places is refused at each of
+    // them, and at least once.
+    let name = "generic_fn_type_and_value";
+    write_package_using_u(
+        root,
+        name,
+        "fn h<const N: usize>() -> usize { let a: [u8; N + u::peek()] = [0; N + u::peek()]\n a.len() }\n",
+        false,
+    );
+    let (out, rc) = run_fe_check_bounded(&root.join(name), 90)
+        .unwrap_or_else(|| panic!("{name}: checking did not finish within 90 s"));
+    if rc == 0 || !out.contains("error[16-0015]") || !out.contains("`u`") {
+        failures.push(format!(
+            "{name}: expected a denial naming `u` (rc {rc}):\n{out}"
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
+/// The same holds across the members of a workspace: member `r` declares the
+/// generic item and checking it runs `u::peek()`, whether or not another member
+/// calls the item and whichever member grants `u`.
+#[test]
+fn test_cli_check_judges_an_evaluation_that_a_workspace_member_checks_and_another_uses() {
+    for (name, b_grants, denials) in [
+        // `r` has no permission and `b` calls `r::h`: both are refused.
+        ("hw", false, 2usize),
+        // Only `b` has the permission: `r`'s own check still runs `u`.
+        ("hw_bgrant", true, 1usize),
+    ] {
+        let temp = tempdir().expect("tempdir");
+        let root = temp.path();
+        write_unsafe_peek_package(root);
+        let write = |rel: &str, contents: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, contents).expect("write file");
+        };
+        let allow = if b_grants {
+            ", allow_unsafe = true"
+        } else {
+            ""
+        };
+        write(
+            &format!("{name}/fe.toml"),
+            &format!(
+                "[workspace]\nname = \"{name}\"\nversion = \"0.1.0\"\nmembers = [\"r\", \"b\"]\n"
+            ),
+        );
+        write(
+            &format!("{name}/r/fe.toml"),
+            "[ingot]\nname = \"r\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../../u\" }\n",
+        );
+        write(
+            &format!("{name}/r/src/lib.fe"),
+            "pub fn h<const N: usize>() -> usize { let a: [u8; N + u::peek()] = [0; N + 4]\n a.len() }\n",
+        );
+        write(
+            &format!("{name}/b/fe.toml"),
+            &format!(
+                "[ingot]\nname = \"b\"\nversion = \"0.1.0\"\n[dependencies]\nr = {{ path = \"../r\" }}\nu = {{ path = \"../../u\"{allow} }}\n"
+            ),
+        );
+        write(
+            &format!("{name}/b/src/lib.fe"),
+            "pub fn g() -> usize { r::h<1>() }\n",
+        );
+        let (out, rc) = run_fe_check_bounded(&root.join(name), 90)
+            .unwrap_or_else(|| panic!("{name}: checking did not finish within 90 s"));
+        assert_ne!(rc, 0, "{name}: expected denials:\n{out}");
+        assert_eq!(
+            out.matches("error[16-0015]").count(),
+            denials,
+            "{name}: expected {denials} denial(s):\n{out}"
+        );
+    }
+}
+
+/// Where the check performs no evaluation that runs the dependency's unsafe
+/// code, nothing is judged: each program below declares a generic item whose
+/// written type or default calls `u::peek()` after the parameter, and no
+/// evaluation happens until the item is used. Accepted, with and without the
+/// permission.
+#[test]
+fn test_cli_check_does_not_judge_an_evaluation_that_nothing_runs() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    let programs = [
+        (
+            "alias",
+            "pub type GA<const N: usize> = [u8; N + u::peek()]\n",
+        ),
+        (
+            "default",
+            "pub struct D<const N: usize, const M: usize = { N + u::peek() }> {}\n",
+        ),
+        (
+            "fn_signature",
+            "pub fn h<const N: usize>(_ a: [u8; N + u::peek()]) {}\n",
+        ),
+        (
+            "impl_header",
+            "pub struct B<const N: usize> {}\npub trait Tr {}\nimpl<const N: usize> Tr for B<{ N + u::peek() }> {}\n",
+        ),
+        (
+            "inherent_const",
+            "pub struct W<const N: usize> {}\nimpl<const N: usize> W<N> { pub const C: usize = N + u::peek() }\n",
+        ),
+        (
+            "trait_const_default",
+            "pub trait Tr<const N: usize> { const C: usize = N + u::peek() }\n",
+        ),
+        (
+            "where_predicate",
+            "pub fn g<const N: usize>() -> usize where N < u::peek() { N }\n",
+        ),
+        (
+            "trait_default_without_an_impl",
+            "pub trait Tr { const K: usize\n const C: usize = Self::K + u::peek() }\n",
+        ),
+    ];
+    for (name, lib) in programs {
+        for granted in [false, true] {
+            let dir = if granted {
+                format!("{name}_yes")
+            } else {
+                name.to_string()
+            };
+            write_package_using_u(root, &dir, lib, granted);
+            let (out, rc) = run_fe_check_bounded(&root.join(&dir), 90)
+                .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+            assert_eq!(rc, 0, "{dir}: expected acceptance:\n{out}");
+        }
+    }
+}
+
+/// A package `sl` whose `sel` calls `u::peek()` only in the arm that a `true`
+/// argument takes, with `u` as its dependency.
+fn write_selecting_package(root: &Path) {
+    let write = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, contents).expect("write file");
+    };
+    write(
+        "sl/fe.toml",
+        "[ingot]\nname = \"sl\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+    );
+    write(
+        "sl/src/lib.fe",
+        "pub const fn sel(_ b: bool) -> usize { if b { u::peek() } else { 3 } }\n",
+    );
+}
+
+/// Inside a generic expression the compiler computes the closed call
+/// `sl::sel(false)` with the arm it does not take, so `u::peek()` runs while the
+/// package is checked, and is refused. The closed form of the same call
+/// (`[u8; sl::sel(false)]`) and a package that only depends on `sl` run
+/// nothing and are accepted. This is a known refusal of code the compiler ran,
+/// not a promise that a branch not taken is never judged.
+#[test]
+fn test_cli_check_refuses_an_arm_that_the_compiler_computes_inside_a_generic_expression() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    write_selecting_package(root);
+    let write = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, contents).expect("write file");
+    };
+    for (name, lib, refused) in [
+        (
+            "untaken_in_generic",
+            "pub fn h<const N: usize>() -> usize { let a: [u8; N + sl::sel(false)] = [0; N + 3]\n a.len() }\n",
+            true,
+        ),
+        (
+            "untaken_closed",
+            "pub fn h() -> usize { let a: [u8; sl::sel(false)] = [0; 3]\n a.len() }\n",
+            false,
+        ),
+        ("only_depends", "pub fn g() -> usize { 0 }\n", false),
+    ] {
+        for granted in [false, true] {
+            let dir = if granted {
+                format!("{name}_yes")
+            } else {
+                name.to_string()
+            };
+            // `sl` is trusted by the checked package; `u` is not, unless granted.
+            let allow = if granted { ", allow_unsafe = true" } else { "" };
+            write(
+                &format!("{dir}/fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"{dir}\"\nversion = \"0.1.0\"\n[dependencies]\nsl = {{ path = \"../sl\", allow_unsafe = true }}\nu = {{ path = \"../u\"{allow} }}\n"
+                ),
+            );
+            write(&format!("{dir}/src/lib.fe"), lib);
+            let (out, rc) = run_fe_check_bounded(&root.join(&dir), 90)
+                .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+            if refused && !granted {
+                assert_ne!(rc, 0, "{dir}: expected one denial naming `u`:\n{out}");
+                assert_eq!(
+                    out.matches("error[16-0015]").count(),
+                    1,
+                    "{dir}: expected exactly one denial:\n{out}"
+                );
+                assert!(
+                    out.contains("`u`"),
+                    "{dir}: expected a denial naming `u`:\n{out}"
+                );
+            } else {
+                assert_eq!(rc, 0, "{dir}: expected acceptance:\n{out}");
+            }
+        }
+    }
+}
+
+/// A failed evaluation is judged like any other, and its ordinary error is
+/// reported with and without the permission.
+#[test]
+fn test_cli_check_reports_the_ordinary_error_of_a_failed_evaluation_with_and_without_the_permission()
+ {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    for granted in [false, true] {
+        let name = if granted { "failed_yes" } else { "failed" };
+        write_package_using_u(
+            root,
+            name,
+            "const fn bad() -> usize { let a: usize = u::peek()\n let z: usize = 0\n a / z }\npub fn h<const N: usize>() -> usize { let a: [u8; N + bad()] = [0; N + 4]\n a.len() }\n",
+            granted,
+        );
+        let (out, rc) = run_fe_check_bounded(&root.join(name), 90)
+            .unwrap_or_else(|| panic!("{name}: checking did not finish within 90 s"));
+        assert_ne!(rc, 0, "{name}: expected an error:\n{out}");
+        assert!(
+            out.contains("error[8-0000]: type mismatch"),
+            "{name}: expected the ordinary error:\n{out}"
+        );
+    }
+}
+
+/// A body that extraction inlines into a term runs in no machine, so what
+/// entering it records (the constants its typing and its written types
+/// evaluate, the implementations it selects) is carried by extraction. Each
+/// function of the library `m3` is a pure `const fn` whose typing or selection
+/// runs `u::peek()` (the constant `Hd<{ u::peek() }>`, a header that runs
+/// `u`); it is read in a constant and in a type. Each is refused without the
+/// permission and accepted with it.
+#[test]
+fn test_cli_check_judges_what_an_inlined_body_records_when_it_is_entered() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    let write = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, contents).expect("write file");
+    };
+    write(
+        "m3/fe.toml",
+        "[ingot]\nname = \"m3\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+    );
+    write(
+        "m3/src/lib.fe",
+        "pub const fn k1() -> usize {\n    let _a: [u8; u::peek()] = [0; 4]\n    7\n}\npub const fn k2() -> usize { k2_inner<{ u::peek() }>() }\nconst fn k2_inner<const N: usize>() -> usize { 7 }\npub struct Hd<const N: usize> {}\npub trait Tw { const V: usize }\nimpl Tw for Hd<{ u::peek() }> { const V: usize = 7 }\npub const fn k3() -> usize { <Hd<4> as Tw>::V }\npub const fn k4() -> usize { let _b: Hd<{ u::peek() }> = Hd {}\n 7 }\n",
+    );
+    let mut failures: Vec<String> = Vec::new();
+    for k in ["k1", "k2", "k3", "k4"] {
+        for (shape, lib) in [
+            (
+                "const",
+                format!("const X: usize = m3::{k}()\npub fn f() -> usize {{ X }}\n"),
+            ),
+            (
+                "ty",
+                format!("pub fn f() -> [u8; m3::{k}()] {{ [0; 7] }}\n"),
+            ),
+        ] {
+            for granted in [false, true] {
+                let name = format!("{k}_{shape}{}", if granted { "_yes" } else { "" });
+                let allow = if granted { ", allow_unsafe = true" } else { "" };
+                write(
+                    &format!("{name}/fe.toml"),
+                    &format!(
+                        "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\nm3 = {{ path = \"../m3\"{allow} }}\nu = {{ path = \"../u\"{allow} }}\n"
+                    ),
+                );
+                write(&format!("{name}/src/lib.fe"), &lib);
+                let (out, rc) = run_fe_check_bounded(&root.join(&name), 90)
+                    .unwrap_or_else(|| panic!("{name}: checking did not finish within 90 s"));
+                let refused = rc != 0 && out.contains("error[16-0015]");
+                if refused == granted {
+                    failures.push(format!("{name}: (rc {rc}) refused = {refused}:\n{out}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
+/// A closed call of an ungranted package's unsafe code, put inside a generic
+/// expression or type at each place where the compiler evaluates constants while it
+/// lowers, checks or normalizes types and bodies. The outcome of each program is
+/// recorded as observed: how many denials without the permission (0 where the
+/// compiler does not evaluate the type where it is declared), the same program
+/// accepted with the permission, and the oracle silent about packages that no
+/// check judged.
+#[test]
+fn test_cli_check_judges_a_closed_unsafe_call_at_each_place_that_evaluates_constants() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    // (name, source, denials without the permission)
+    let programs: &[(&str, &str, usize)] = &[
+        (
+            "b1_alias_used",
+            "pub struct W<const N: usize> {}
+pub type A<const N: usize> = W<{ N + u::peek() }>
+pub fn f<const N: usize>(_ x: A<N>) {}
+",
+            0,
+        ),
+        (
+            "b1_arg_in_field",
+            "pub struct W<const N: usize> {}
+pub struct H<const N: usize> { pub w: W<{ N + u::peek() }> }
+",
+            0,
+        ),
+        (
+            "b1_arg_in_impl_header",
+            "pub struct W<const N: usize> {}
+pub trait Tr {}
+impl<const N: usize> Tr for W<{ N + u::peek() }> {}
+",
+            0,
+        ),
+        (
+            "b1_arg_in_let",
+            "pub struct W<const N: usize> {}
+pub fn f<const N: usize>() { let _y: W<{ N + u::peek() }> = W {} }
+",
+            1,
+        ),
+        (
+            "b1_arg_in_sig",
+            "pub struct W<const N: usize> {}
+pub fn f<const N: usize>(_ x: W<{ N + u::peek() }>) {}
+",
+            0,
+        ),
+        (
+            "b1_closed_arg_in_sig",
+            "pub struct W<const N: usize> {}
+pub fn f(_ x: W<{ u::peek() }>) {}
+",
+            1,
+        ),
+        (
+            "b2_const_in_field",
+            "const X: usize = u::peek()
+pub struct B<const N: usize> { pub d: [u8; N + X] }
+",
+            2,
+        ),
+        (
+            "b2_const_in_type",
+            "const X: usize = u::peek()
+pub fn f<const N: usize>() -> usize { let a: [u8; N + X] = [0; N + 4]
+ a.len() }
+",
+            2,
+        ),
+        (
+            "b2_const_read_in_generic",
+            "const X: usize = u::peek()
+pub fn f<const N: usize>() -> usize { N + X }
+",
+            1,
+        ),
+        (
+            "b3_assoc_in_field",
+            "pub trait Tr { const C: usize }
+pub struct S {}
+impl Tr for S { const C: usize = u::peek() }
+pub struct B<const N: usize> { pub d: [u8; N + <S as Tr>::C] }
+",
+            2,
+        ),
+        (
+            "b3_assoc_in_type",
+            "pub trait Tr { const C: usize }
+pub struct S {}
+impl Tr for S { const C: usize = u::peek() }
+pub fn h<const N: usize>() -> usize { let a: [u8; N + <S as Tr>::C] = [0; N + 4]
+ a.len() }
+",
+            2,
+        ),
+        (
+            "b3_inherent_in_type",
+            "pub struct S {}
+impl S { pub const C: usize = u::peek() }
+pub fn h<const N: usize>() -> usize { let a: [u8; N + S::C] = [0; N + 4]
+ a.len() }
+",
+            2,
+        ),
+        (
+            "b4_wf_field_where",
+            "pub struct W<const N: usize> {}
+pub trait Tr {}
+impl<const N: usize> Tr for W<N> {}
+pub struct H<const N: usize> where W<{ N + u::peek() }>: Tr { pub x: u8 }
+",
+            0,
+        ),
+        (
+            "b4_wf_where",
+            "pub struct W<const N: usize> {}
+pub trait Tr {}
+impl<const N: usize> Tr for W<N> {}
+pub fn f<const N: usize>() where W<{ N + u::peek() }>: Tr {}
+",
+            0,
+        ),
+        (
+            "b5_concrete_field",
+            "pub struct C { pub d: [u8; u::peek()] }
+pub fn f(_ c: C) {}
+",
+            1,
+        ),
+        (
+            "b5_concrete_layout",
+            "pub fn f() -> usize { let a: [u8; u::peek()] = [0; 4]
+ a.len() }
+",
+            1,
+        ),
+        (
+            "b6_callee_arg",
+            "pub const fn k<const M: usize>() -> usize { M }
+pub fn g<const N: usize>() -> usize { k<{ N + u::peek() }>() }
+",
+            1,
+        ),
+        (
+            "b6_callee_closed",
+            "pub const fn k<const M: usize>() -> usize { M }
+pub fn g() -> usize { k<{ u::peek() }>() }
+",
+            1,
+        ),
+        (
+            "b7_repack",
+            "pub fn r<const N: usize>(a: [u8; N + u::peek()]) -> [u8; N + 4] { a }
+",
+            1,
+        ),
+        (
+            "b7_repack_let",
+            "pub fn r<const N: usize>() -> usize { let a: [u8; N + u::peek()] = [0; N + 4]
+ let b: [u8; N + 4] = a
+ b.len() }
+",
+            1,
+        ),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+    for (name, lib, denials) in programs {
+        for granted in [false, true] {
+            let dir = if granted {
+                format!("{name}_yes")
+            } else {
+                name.to_string()
+            };
+            write_package_using_u(root, &dir, lib, granted);
+            let (out, rc) =
+                run_fe_check_bounded_with_env(&root.join(&dir), 90, &[("FE_TRUST_ORACLE", "1")])
+                    .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+            let found = out.matches("error[16-0015]").count();
+            let unjudged = out.matches("trust-oracle: evidence names").count();
+            let expected = if granted { 0 } else { *denials };
+            if found != expected || (rc == 0) != (expected == 0) || unjudged != 0 {
+                failures.push(format!(
+                    "{dir}: expected {expected} denial(s), found {found} (rc {rc}), the oracle named {unjudged} unjudged package(s):\n{out}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }

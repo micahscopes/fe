@@ -1,3 +1,4 @@
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use crate::{
     hir_def::{
         AssocTypeGenericArg, GenericArg, GenericArgListId, IdentId, ItemKind, Partial, PathId,
@@ -502,6 +503,15 @@ pub(crate) fn check_written_ty<'db>(
     )
 }
 
+/// Whether `diags` from `check_written_ty` contains any error other than
+/// visibility (`PathResDiag::Invisible`). A visibility error leaves the denoted
+/// type usable for subsequent checks; any other written-type error does not.
+pub(crate) fn has_non_visibility_written_ty_error(diags: &[TyDiagCollection<'_>]) -> bool {
+    diags
+        .iter()
+        .any(|diag| !matches!(diag, TyDiagCollection::PathRes(PathResDiag::Invisible(..))))
+}
+
 pub(crate) fn check_written_ty_with_cx<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
@@ -654,7 +664,7 @@ impl<'db> WrittenTyChecker<'_, 'db> {
         if !ty.is_const_ty(self.db) {
             walk_type(self, ctxt, hir_ty);
         }
-        if self.diags.len() > errors_before {
+        if has_non_visibility_written_ty_error(&self.diags[errors_before..]) {
             return;
         }
         // A list splice in an argument list has no length where a quotation is
@@ -670,8 +680,10 @@ impl<'db> WrittenTyChecker<'_, 'db> {
         let span: DynLazySpan<'db> = ctxt.span().unwrap().into();
         self.report_invalid_ty(ty, span.clone());
 
-        // A type is checked further only when nothing inside it was reported.
-        if ty.has_invalid(self.db) || self.diags.len() > errors_before {
+        // A type is checked further only when nothing inside it failed beyond visibility.
+        if ty.has_invalid(self.db)
+            || has_non_visibility_written_ty_error(&self.diags[errors_before..])
+        {
             return;
         }
         if ty.has_projection(self.db) {
@@ -1706,6 +1718,7 @@ pub(crate) fn demanded_ground_const_cause<'db>(
     struct GroundConstDemand<'db> {
         db: &'db dyn HirAnalysisDb,
         cause: Option<InvalidCause<'db>>,
+        sink: EvidenceSink<'db>,
     }
     impl<'db> TyVisitor<'db> for GroundConstDemand<'db> {
         fn db(&self) -> &'db dyn HirAnalysisDb {
@@ -1722,15 +1735,20 @@ pub(crate) fn demanded_ground_const_cause<'db>(
                 )
                 && ty_is_fully_ground(self.db, ty)
             {
-                self.cause =
-                    first_invalid_ty_cause(self.db, const_ty.evaluate(self.db, None).ty(self.db));
+                let evaluated = const_ty.evaluate_into(self.db, &mut self.sink, None);
+                self.cause = first_invalid_ty_cause(self.db, evaluated.ty(self.db));
                 return;
             }
             walk_ty(self, ty);
         }
     }
 
-    let mut visitor = GroundConstDemand { db, cause: None };
+    // TODO(S7): thread to the result of this query
+    let mut visitor = GroundConstDemand {
+        db,
+        cause: None,
+        sink: EvidenceSink::escape(Escape::Unthreaded),
+    };
     visitor.visit_ty(ty);
     visitor.cause
 }

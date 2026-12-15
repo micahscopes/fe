@@ -1,5 +1,6 @@
 //! Declaration-owned generic defaults and their application-site instantiation.
 
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use salsa::SalsaValue;
 
 use super::{
@@ -10,9 +11,9 @@ use super::{
     },
     diagnostics::{TyDiagCollection, TyLowerDiag},
     shape::Shape,
-    subst::ParameterSubst,
+    subst::{ParameterSubst, substitute_complete},
     trait_resolution::{PredicateListId, constraint::collect_candidate_constraints},
-    ty_check::check_generic_default_body_types,
+    ty_check::{WrittenSource, check_generic_default_body_types},
     ty_def::{
         ArgumentFailure, ArgumentFailureOrigin, BorrowKind, InvalidCause, Kind, PrimTy, TyBase,
         TyData, TyId, TyParam,
@@ -438,6 +439,33 @@ pub(crate) fn tuple_as_shape<'db>(
     }
 }
 
+/// Records, for the use that applies the default of the type parameter
+/// `index` of `owner`, what that default's written type requires and
+/// evaluates, with the arguments before it (`subst`) in place of the
+/// owner's parameters. An explicit argument carries its own, from where it is
+/// written.
+fn carry_default_requirements<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    index: SourceParamIndex,
+    subst: &CompleteSubst<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) {
+    let (goals, consts) = super::ty_check::default_written_requirements(db, owner, index.0);
+    for (goal, name) in goals {
+        if let Ok(goal) = substitute_complete(db, goal, subst) {
+            lowering_cx.record_projection(goal, name);
+        }
+    }
+    for written in consts {
+        if let Some(written) = written.substituted(db, subst)
+            && let TyData::ConstTy(const_ty) = written.const_ty.data(db)
+        {
+            lowering_cx.record_const(*const_ty, written.expected, written.source);
+        }
+    }
+}
+
 impl<'db> GenericParamTypeSet<'db> {
     pub(crate) fn complete_args(
         self,
@@ -494,13 +522,26 @@ impl<'db> GenericParamTypeSet<'db> {
                 None => default_arg(db, owner, index, &subst, application)?,
             };
             let Some(arg) = arg else { break };
-            // Record a default at the use that instantiates it. An overridden
-            // default is never instantiated.
-            if from_default
-                && let Some(lowering_cx) = application.lowering_cx()
+            // A constant argument, or a default that the use instantiates, is
+            // evaluated where the use is, as the parameter's type says, so it
+            // is a written constant of the use. An overridden default is never
+            // instantiated, so never recorded.
+            if let Some(lowering_cx) = application.lowering_cx()
                 && let TyData::ConstTy(const_ty) = arg.data(db)
             {
-                lowering_cx.record_const(*const_ty);
+                // A default that the use applies belongs to the declaration
+                // that wrote it where that declaration evaluates it itself.
+                let source = from_default
+                    .then(|| const_default_source(db, owner, index))
+                    .flatten();
+                lowering_cx.record_const(*const_ty, expected, source);
+            }
+            // An omitted argument takes the default, which brings what the
+            // default writes: the bounds, projections and constants the
+            // lowered default no longer holds (an alias's bounds, a
+            // constant already evaluated). They hold of the use.
+            if from_default && let Some(lowering_cx) = application.lowering_cx() {
+                carry_default_requirements(db, owner, index, &subst, lowering_cx);
             }
             // Explicit eager const arguments must have the same identity
             // here as after TyId::app; later defaults capture this prefix.
@@ -520,6 +561,25 @@ impl<'db> GenericParamTypeSet<'db> {
         }
         Ok(args.split_off(offset))
     }
+}
+
+/// The declaration of the constant default of the parameter `index` of `owner`,
+/// uninstantiated: what the declaration's own check evaluates.
+fn const_default_source<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    index: SourceParamIndex,
+) -> Option<WrittenSource<'db>> {
+    let default = generic_default(db, owner, index.0);
+    let Ok(Some(GenericDefault::Const { value, expected })) = default.as_ref() else {
+        return None;
+    };
+    let expected = expected.instantiate_identity();
+    Some(WrittenSource {
+        item: ItemKind::from(owner),
+        const_ty: TyId::const_ty(db, ConstTyId::from_body(db, *value, Some(expected), None)),
+        expected: Some(expected),
+    })
 }
 
 /// Instantiates `owner`'s default for `index` under `subst`, the substitution
@@ -588,11 +648,13 @@ fn instantiate_type_default<'db>(
         .instantiate_subst(db, subst)
         .unwrap_or_else(|error| panic!("invalid default template for {owner:?}: {error:?}"));
     if matches!(application, DefaultApplication::Evaluate(_)) {
+        // TODO(S7): thread to the result of this query
         canonicalize_ty_for_mode(
             db,
             applied,
             ConstCanonEnv::new(owner.scope(), PredicateListId::empty_list(db), None),
             ConstCanonMode::Identity,
+            &mut EvidenceSink::escape(Escape::Unthreaded),
         )
     } else {
         applied

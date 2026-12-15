@@ -1,0 +1,6 @@
+[ingot]
+name = "e6_field_owner_const_yes"
+version = "0.1.0"
+[dependencies]
+ff = { path = "../ff", allow_unsafe = true }
+u = { path = "../u", allow_unsafe = true }

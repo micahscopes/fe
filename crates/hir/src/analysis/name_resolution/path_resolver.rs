@@ -2406,7 +2406,7 @@ fn resolve_type_member<'db>(
     if let TyData::QualifiedTy(trait_inst) = ty.data(db) {
         // Associated type projection
         if let Some(assoc_ty) = trait_inst.project_assoc_ty(db, ident) {
-            lowering_cx.record_projection(*trait_inst);
+            lowering_cx.record_projection(*trait_inst, Some(ident));
             let ty = match assoc_at_mode_arg(db, assoc_ty, path, report_application) {
                 Some(res) => res?,
                 None => assoc_ty,
@@ -2539,26 +2539,32 @@ fn resolve_type_member<'db>(
                 ConstBodyLowering::Eager => impl_trait.trait_inst_result(db).ok()?,
                 ConstBodyLowering::Deferred => impl_trait.candidate_trait_inst_result(db).ok()?,
             };
-            if lowering_cx.impl_assoc_type() == Some(impl_trait) {
+            let assoc_ty = if lowering_cx.impl_assoc_type() == Some(impl_trait) {
                 if impl_trait.has_disputed_assoc_type(db, trait_inst.def(db), ident) {
-                    return trait_inst.project_assoc_ty(db, ident);
-                }
-                match lowering_cx.const_bodies() {
-                    ConstBodyLowering::Eager => lower_checked_impl_assoc_ty(db, impl_trait, ident),
-                    ConstBodyLowering::Deferred => {
-                        lower_candidate_impl_assoc_ty(db, impl_trait, ident)
+                    trait_inst.project_assoc_ty(db, ident)
+                } else {
+                    match lowering_cx.const_bodies() {
+                        ConstBodyLowering::Eager => {
+                            lower_checked_impl_assoc_ty(db, impl_trait, ident)
+                        }
+                        ConstBodyLowering::Deferred => {
+                            lower_candidate_impl_assoc_ty(db, impl_trait, ident)
+                        }
                     }
+                    .or_else(|| trait_inst.project_assoc_ty(db, ident))
                 }
-                .or_else(|| trait_inst.project_assoc_ty(db, ident))
             } else {
                 trait_inst.project_assoc_ty(db, ident)
-            }
+            };
+            assoc_ty.map(|assoc_ty| (assoc_ty, trait_inst))
         })
     } else {
         None
     };
 
-    if let Some(assoc_ty) = impl_self_assoc {
+    if let Some((assoc_ty, impl_trait_inst)) = impl_self_assoc {
+        // `Self::A` reads the implementation's own `A`.
+        lowering_cx.record_projection(impl_trait_inst, Some(ident));
         if let Some(res) = assoc_at_mode_arg(db, assoc_ty, path, report_application) {
             return Ok(PathRes::Ty(res?));
         }
@@ -2722,7 +2728,7 @@ fn resolve_type_member<'db>(
         0 => unreachable!(),
         1 => {
             let (_, candidate) = dedup.into_iter().next().unwrap();
-            lowering_cx.record_projection(candidate.instance);
+            lowering_cx.record_projection(candidate.instance, Some(ident));
             if let Some(assoc_trait_nameable) = assoc_trait_nameable {
                 *assoc_trait_nameable = candidate.nameable;
             }

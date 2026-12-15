@@ -7,4 +7,4 @@ error[3-0058]: type normalization limit exceeded
   ┌─ trait_family_projected_cycle.fe:9:16
   │
 9 │     type Fam = trait Rel<App<<S as P>::Fam, u8>>
-  │                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+  │                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the types here cannot be resolved within the limit

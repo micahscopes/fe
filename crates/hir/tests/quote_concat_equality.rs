@@ -50,7 +50,7 @@ fn evaluate<'db>(db: &'db HirAnalysisTestDb, owner: BodyOwner<'db>) -> (ItemCode
     let SemConstValue::ItemCode { code, .. } = value.value(db) else {
         panic!("{value:?}")
     };
-    let frozen = code.freeze(db, None).expect("a checked list freezes");
+    let frozen = code.freeze(db, None).expect("a checked list freezes").0;
     (code.clone(), frozen)
 }
 

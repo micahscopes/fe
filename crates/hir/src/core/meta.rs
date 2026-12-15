@@ -15,7 +15,7 @@ use crate::{
     analysis::{
         HirAnalysisDb,
         name_resolution::{PendingModule, is_scope_visible_from},
-        semantic::{SemConstId, SemConstScalar, SemConstValue},
+        semantic::{EvidenceSink, SemConstId, SemConstScalar, SemConstValue},
         ty::{
             adt_def::{AdtRef, instantiate_adt_field_shape},
             const_ty::ConstTyData,
@@ -1039,6 +1039,7 @@ fn freeze_generic_arg<'db>(
     arg: TyId<'db>,
     header: Option<ScopeId<'db>>,
     requester: ScopeId<'db>,
+    sink: &mut EvidenceSink<'db>,
 ) -> Result<common::generation::FrozenGenericArg, &'static str> {
     use common::generation::{FrozenConst, FrozenGenericArg};
     if let TyData::ConstTy(const_ty) = arg.data(db) {
@@ -1049,7 +1050,10 @@ fn freeze_generic_arg<'db>(
                 FrozenConst::HeaderParam(idx)
             }
             _ => {
-                let evaluated = const_ty.evaluate(db, None);
+                // The frozen value is handed to the provider's request, so the
+                // evidence of computing it goes to the sink that the request
+                // header's judgment reads.
+                let evaluated = const_ty.evaluate_into(db, sink, None);
                 let ConstTyData::Value(verified) = evaluated.data(db) else {
                     return Err("const generic argument must be evaluated or a header parameter");
                 };
@@ -1066,7 +1070,7 @@ fn freeze_generic_arg<'db>(
         return Ok(FrozenGenericArg::Const(frozen));
     }
     Ok(FrozenGenericArg::Type(freeze_raw_ty(
-        db, arg, header, requester,
+        db, arg, header, requester, sink,
     )?))
 }
 
@@ -1076,6 +1080,7 @@ pub(crate) fn freeze_raw_ty<'db>(
     ty: TyId<'db>,
     header: Option<ScopeId<'db>>,
     requester: ScopeId<'db>,
+    sink: &mut EvidenceSink<'db>,
 ) -> Result<common::generation::FrozenTy, &'static str> {
     use crate::analysis::ty::AddressSpace;
     use common::generation::FrozenTy;
@@ -1095,10 +1100,10 @@ pub(crate) fn freeze_raw_ty<'db>(
             let Some((&self_ty, rest)) = args.split_first() else {
                 return Err("associated type projection has no self type");
             };
-            let frozen_self = freeze_raw_ty(db, self_ty, header, requester)?;
+            let frozen_self = freeze_raw_ty(db, self_ty, header, requester, sink)?;
             let frozen_args = rest
                 .iter()
-                .map(|&arg| freeze_generic_arg(db, arg, header, requester))
+                .map(|&arg| freeze_generic_arg(db, arg, header, requester, sink))
                 .collect::<Result<Vec<_>, _>>()?;
             return Ok(FrozenTy::AssocTy {
                 self_ty: Box::new(frozen_self),
@@ -1122,7 +1127,7 @@ pub(crate) fn freeze_raw_ty<'db>(
             } else {
                 Some(
                     args.iter()
-                        .map(|&arg| freeze_generic_arg(db, arg, header, requester))
+                        .map(|&arg| freeze_generic_arg(db, arg, header, requester, sink))
                         .collect::<Result<Vec<_>, _>>()?,
                 )
             };
@@ -1134,19 +1139,19 @@ pub(crate) fn freeze_raw_ty<'db>(
         }
         TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_))) => Ok(FrozenTy::Tuple(
             args.iter()
-                .map(|&elem| freeze_raw_ty(db, elem, header, requester))
+                .map(|&elem| freeze_raw_ty(db, elem, header, requester, sink))
                 .collect::<Result<Vec<_>, _>>()?,
         )),
         TyData::TyBase(TyBase::Prim(PrimTy::Array)) => {
             let [elem, len_ty] = args else {
                 return Err("array type must carry element and length");
             };
-            let len = match freeze_generic_arg(db, *len_ty, header, requester)? {
+            let len = match freeze_generic_arg(db, *len_ty, header, requester, sink)? {
                 common::generation::FrozenGenericArg::Const(c) => c,
                 _ => return Err("array length must be a constant"),
             };
             Ok(FrozenTy::Array {
-                elem: Box::new(freeze_raw_ty(db, *elem, header, requester)?),
+                elem: Box::new(freeze_raw_ty(db, *elem, header, requester, sink)?),
                 len,
             })
         }
@@ -1155,7 +1160,7 @@ pub(crate) fn freeze_raw_ty<'db>(
                 return Err("pointer type must carry target type");
             };
             Ok(FrozenTy::Ptr(Box::new(freeze_raw_ty(
-                db, *inner, header, requester,
+                db, *inner, header, requester, sink,
             )?)))
         }
         TyData::TyBase(TyBase::Prim(prim)) => {
@@ -1165,7 +1170,7 @@ pub(crate) fn freeze_raw_ty<'db>(
                 .ok_or("mode or unsupported primitive type cannot be frozen directly")?;
             let frozen_args = args
                 .iter()
-                .map(|&arg| freeze_generic_arg(db, arg, header, requester))
+                .map(|&arg| freeze_generic_arg(db, arg, header, requester, sink))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(FrozenTy::Primitive {
                 name: hir_primitive.name(db).data(db).to_string(),
@@ -1182,6 +1187,7 @@ pub(crate) fn freeze_type_handle<'db>(
     db: &'db dyn HirAnalysisDb,
     handle: TypeHandle<'db>,
     header: Option<ScopeId<'db>>,
+    sink: &mut EvidenceSink<'db>,
 ) -> Result<common::generation::FrozenTy, &'static str> {
     if let TypeOrigin::FieldOf(prov) = handle.origin()
         && let Some(declared) = prov.declared
@@ -1195,7 +1201,7 @@ pub(crate) fn freeze_type_handle<'db>(
             field_index: prov.field_index,
         });
     }
-    freeze_raw_ty(db, handle.ty(), header, handle.requesting_scope())
+    freeze_raw_ty(db, handle.ty(), header, handle.requesting_scope(), sink)
 }
 
 /// Freeze a `VariantHandle` into a `FrozenVariantRef`.
@@ -1203,6 +1209,7 @@ pub(crate) fn freeze_variant_handle<'db>(
     db: &'db dyn HirAnalysisDb,
     handle: VariantHandle<'db>,
     header: Option<ScopeId<'db>>,
+    sink: &mut EvidenceSink<'db>,
 ) -> Result<common::generation::FrozenVariantRef, &'static str> {
     let requester = handle.owner().requesting_scope();
     let (_, decl) = freeze_decl_ref(db, DeclaredOwner::Enum(handle.enum_def()), requester)?;
@@ -1213,7 +1220,7 @@ pub(crate) fn freeze_variant_handle<'db>(
         Some(
             raw_args
                 .iter()
-                .map(|&arg| freeze_generic_arg(db, arg, header, requester))
+                .map(|&arg| freeze_generic_arg(db, arg, header, requester, sink))
                 .collect::<Result<Vec<_>, _>>()?,
         )
     };
@@ -1229,6 +1236,7 @@ pub(crate) fn freeze_field_handle<'db>(
     db: &'db dyn HirAnalysisDb,
     handle: FieldHandle<'db>,
     header: Option<ScopeId<'db>>,
+    sink: &mut EvidenceSink<'db>,
 ) -> Result<common::generation::FrozenFieldRef, &'static str> {
     use common::generation::{FrozenFieldOwner, FrozenFieldRef};
     let requester = handle.owner_type().requesting_scope();
@@ -1242,7 +1250,7 @@ pub(crate) fn freeze_field_handle<'db>(
                 Some(
                     raw_args
                         .iter()
-                        .map(|&arg| freeze_generic_arg(db, arg, header, requester))
+                        .map(|&arg| freeze_generic_arg(db, arg, header, requester, sink))
                         .collect::<Result<Vec<_>, _>>()?,
                 )
             };
@@ -1252,12 +1260,12 @@ pub(crate) fn freeze_field_handle<'db>(
             let (_, raw_args) = owner.ty().decompose_ty_app(db);
             let elems = raw_args
                 .iter()
-                .map(|&elem| freeze_raw_ty(db, elem, header, requester))
+                .map(|&elem| freeze_raw_ty(db, elem, header, requester, sink))
                 .collect::<Result<Vec<_>, _>>()?;
             FrozenFieldOwner::Tuple(elems)
         }
         FieldOwner::Variant(variant) => {
-            FrozenFieldOwner::Variant(freeze_variant_handle(db, variant, header)?)
+            FrozenFieldOwner::Variant(freeze_variant_handle(db, variant, header, sink)?)
         }
     };
     Ok(FrozenFieldRef {
@@ -2903,28 +2911,51 @@ impl<'db> ItemCode<'db> {
         }
     }
 
-    /// Freeze this fragment into stage-independent `FrozenCode` for a probe.
+    /// Freeze this fragment into stage-independent `FrozenCode` for a probe,
+    /// with the evidence of the evaluations that freezing made (a constant
+    /// argument of a type that the code names is computed to hand its value on).
     /// With no derive header, captured declarations are checked from each
-    /// quotation's writer scope.
+    /// quotation's writer scope. The caller judges the evidence where the
+    /// fragment's request is written. When freezing fails the failure refuses the
+    /// program, so the evidence of the attempt is not needed.
     pub fn freeze(
         &self,
         db: &'db dyn HirAnalysisDb,
         header: Option<ScopeId<'db>>,
-    ) -> Result<common::generation::FrozenCode, &'static str> {
+    ) -> Result<
+        (
+            common::generation::FrozenCode,
+            crate::analysis::semantic::PackageEvidence<'db>,
+        ),
+        &'static str,
+    > {
         self.validate(db)?;
-        self.freeze_validated(db, header, header)
+        let mut sink = EvidenceSink::for_query();
+        let frozen = self.freeze_validated(db, header, header, &mut sink);
+        let evidence = sink.finish(db);
+        frozen.map(|code| (code, evidence))
     }
 
-    /// Freeze provider output for the actual request. The derive header, if
+    /// Freeze provider output for the actual request, with the evidence of the
+    /// evaluations that freezing made, as `freeze` does. The derive header, if
     /// present, separately identifies the only binders a frozen type may name.
     pub fn freeze_for_request(
         &self,
         db: &'db dyn HirAnalysisDb,
         requester: ScopeId<'db>,
         header: Option<ScopeId<'db>>,
-    ) -> Result<common::generation::FrozenCode, &'static str> {
+    ) -> Result<
+        (
+            common::generation::FrozenCode,
+            crate::analysis::semantic::PackageEvidence<'db>,
+        ),
+        &'static str,
+    > {
         self.validate(db)?;
-        self.freeze_validated(db, header, Some(requester))
+        let mut sink = EvidenceSink::for_query();
+        let frozen = self.freeze_validated(db, header, Some(requester), &mut sink);
+        let evidence = sink.finish(db);
+        frozen.map(|code| (code, evidence))
     }
 
     fn freeze_validated(
@@ -2932,6 +2963,7 @@ impl<'db> ItemCode<'db> {
         db: &'db dyn HirAnalysisDb,
         header: Option<ScopeId<'db>>,
         requester: Option<ScopeId<'db>>,
+        sink: &mut EvidenceSink<'db>,
     ) -> Result<common::generation::FrozenCode, &'static str> {
         use common::generation::{FrozenCode, FrozenHoleValue};
         match &self.data {
@@ -2940,37 +2972,37 @@ impl<'db> ItemCode<'db> {
             // shared fragment is frozen once however often it occurs.
             CodeData::InitList(items) => {
                 Ok(FrozenCode::InitList(items.try_map(|item| {
-                    item.freeze_validated(db, header, requester)
+                    item.freeze_validated(db, header, requester, sink)
                 })?))
             }
             CodeData::Concat { kind, parts } => Ok(FrozenCode::Concat {
                 kind: *kind,
-                parts: parts.try_map(|part| part.freeze_validated(db, header, requester))?,
+                parts: parts.try_map(|part| part.freeze_validated(db, header, requester, sink))?,
             }),
             CodeData::ConstructType { ty, inits } => Ok(FrozenCode::ConstructType {
-                ty: freeze_raw_ty(db, ty.ty(), header, ty.requesting_scope())?,
+                ty: freeze_raw_ty(db, ty.ty(), header, ty.requesting_scope(), sink)?,
                 inits: inits
                     .iter()
-                    .map(|item| item.freeze_validated(db, header, requester))
+                    .map(|item| item.freeze_validated(db, header, requester, sink))
                     .collect::<Result<Vec<_>, _>>()?,
             }),
             CodeData::ConstructVariant { variant, inits } => Ok(FrozenCode::ConstructVariant {
-                variant: freeze_variant_handle(db, *variant, header)?,
+                variant: freeze_variant_handle(db, *variant, header, sink)?,
                 inits: inits
                     .iter()
-                    .map(|item| item.freeze_validated(db, header, requester))
+                    .map(|item| item.freeze_validated(db, header, requester, sink))
                     .collect::<Result<Vec<_>, _>>()?,
             }),
             CodeData::TypePat { ty, slot } => Ok(FrozenCode::TypePat {
-                ty: freeze_raw_ty(db, ty.ty(), header, ty.requesting_scope())?,
+                ty: freeze_raw_ty(db, ty.ty(), header, ty.requesting_scope(), sink)?,
                 slot: *slot,
             }),
             CodeData::VariantPat { variant, slot } => Ok(FrozenCode::VariantPat {
-                variant: freeze_variant_handle(db, *variant, header)?,
+                variant: freeze_variant_handle(db, *variant, header, sink)?,
                 slot: *slot,
             }),
             CodeData::FieldBinding { field, slot } => Ok(FrozenCode::FieldBinding {
-                field: freeze_field_handle(db, *field, header)?,
+                field: freeze_field_handle(db, *field, header, sink)?,
                 slot: *slot,
             }),
             CodeData::Template {
@@ -2980,7 +3012,7 @@ impl<'db> ItemCode<'db> {
                 elem_kinds,
                 ..
             } => {
-                let captures = self.freeze_captures(db, header, requester)?;
+                let captures = self.freeze_captures(db, header, requester, sink)?;
                 let body = key.owner(db).body(db).ok_or("quote producer has no body")?;
                 let quote_file = body
                     .top_mod(db)
@@ -3002,10 +3034,10 @@ impl<'db> ItemCode<'db> {
                         }
                         SemConstValue::Meta { value, .. } => match value {
                             MetaValue::Type(handle) => Ok(FrozenHoleValue::Type(
-                                freeze_type_handle(db, *handle, header)?,
+                                freeze_type_handle(db, *handle, header, sink)?,
                             )),
                             MetaValue::Field(handle) => Ok(FrozenHoleValue::Field(
-                                freeze_field_handle(db, *handle, header)?,
+                                freeze_field_handle(db, *handle, header, sink)?,
                             )),
                             MetaValue::Ident(handle) => {
                                 Ok(FrozenHoleValue::Ident(handle.freeze(db)))
@@ -3015,7 +3047,7 @@ impl<'db> ItemCode<'db> {
                             }
                         },
                         SemConstValue::ItemCode { code, .. } => Ok(FrozenHoleValue::Code(
-                            code.freeze_validated(db, header, requester)?,
+                            code.freeze_validated(db, header, requester, sink)?,
                         )),
                         _ => Err("unsupported quotation splice value"),
                     })
@@ -3043,6 +3075,7 @@ impl<'db> ItemCode<'db> {
         db: &'db dyn HirAnalysisDb,
         header: Option<ScopeId<'db>>,
         requester: Option<ScopeId<'db>>,
+        sink: &mut EvidenceSink<'db>,
     ) -> Result<Vec<(String, common::generation::FrozenTy)>, &'static str> {
         use common::generation::FrozenCodeKind;
         let CodeData::Template {
@@ -3091,7 +3124,7 @@ impl<'db> ItemCode<'db> {
                     .ok_or("a type parameter of the quotation's function has no type argument")?;
                 captures.push((
                     name,
-                    freeze_raw_ty(db, arg, header, requester.unwrap_or(scope))?,
+                    freeze_raw_ty(db, arg, header, requester.unwrap_or(scope), sink)?,
                 ));
             }
         }
@@ -3502,7 +3535,7 @@ pub fn native_module_provider<'db>(
             span: path_span.into(),
         });
     }
-    let mut evidence = crate::analysis::semantic::EvidenceBuilder::default();
+    let mut evidence = crate::analysis::semantic::EvidenceSink::for_query();
     evidence.union(db, written_module_provider_evidence(db, request));
     evidence.union(
         db,
@@ -4399,7 +4432,7 @@ pub fn native_derive_provider<'db>(
             impl_trait,
         });
     }
-    let mut evidence = crate::analysis::semantic::EvidenceBuilder::default();
+    let mut evidence = crate::analysis::semantic::EvidenceSink::for_query();
     evidence.union(db, written_evidence);
     evidence.union(db, target_evidence);
     evidence.union(db, application_evidence);

@@ -34,9 +34,9 @@ use crate::{
         analysis_pass::ModuleAnalysisPass,
         diagnostics::{DiagnosticVoucher, SpannedHirAnalysisDb},
         semantic::{
-            PackageEvidence, SemOrigin, SemanticCodeRegionRef, SemanticCodeRegionTarget,
-            SemanticInstance, SemanticInstanceKey, contract_init_decode_key,
-            core_method_callee_key,
+            EvidenceBuilder, PackageEvidence, SConst, SExpr, SStmtKind, SemOrigin,
+            SemanticCodeRegionRef, SemanticCodeRegionTarget, SemanticInstance, SemanticInstanceKey,
+            contract_init_decode_key, core_method_callee_key,
             diagnostics::{
                 BlockedSemanticBody, SemanticDiagnosticId, SemanticDiagnosticSpan,
                 SemanticNormalizationFailure,
@@ -55,26 +55,26 @@ use crate::{
             drop_glue::{adt_drop_impl, ty_has_drop_glue},
             provider::AddressSpace,
             ty_check::{
-                BodyOwner, ReturnProjectionStep, declaration_const_evaluations,
-                declaration_evaluation_evidence, declared_requirement_evidence,
-                written_type_consts,
+                BodyOwner, ReturnProjectionStep, contract_selector_evaluations,
+                declaration_const_evaluations, declaration_evaluation_evidence,
             },
-            ty_def::TyData,
         },
     },
     hir_def::{Contract, ItemKind, StmtId, TopLevelMod},
 };
 
+use self::trust::declaration_judged;
 pub use self::trust::{TrustSite, UntrustedUnsafeUse};
 pub(crate) use self::trust::{
-    evaluated_written_const_evidence, instance_ctfe_evidence, instance_impl_reliance,
-    instance_lowering_evidence, unsafe_entry_site,
+    const_selection_reliance, entry_evidence, evaluated_written_const_evidence,
+    instance_ctfe_evidence, unsafe_entry_site,
 };
 use self::{
     check::{access_components, drop_components},
     place::Step,
     trust::UnsafeTrust,
 };
+use crate::{hir_def::HirIngot, semantic::ingot_growing_cycles};
 
 #[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
 pub enum SemanticAccessCheckResult<'db> {
@@ -481,6 +481,7 @@ fn instance_callees<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
     call: Option<SemanticDiagnosticSpan<'db>>,
+    generated: &GeneratedCallees<'db>,
 ) -> Vec<(SemanticInstanceKey<'db>, SemanticDiagnosticSpan<'db>)> {
     let owner = instance.key(db).owner(db);
     match call {
@@ -488,11 +489,7 @@ fn instance_callees<'db>(
             .callees(db)
             .iter()
             .map(|callee| callee.key)
-            .chain(
-                generated_callees(db, instance)
-                    .into_iter()
-                    .map(|(key, _)| key),
-            )
+            .chain(generated.callees.iter().map(|&(key, _)| key))
             .map(|key| (key, call.clone()))
             .collect(),
         None => {
@@ -518,9 +515,10 @@ fn instance_callees<'db>(
                         })
                     })
                 });
-            let generated = generated_callees(db, instance)
-                .into_iter()
-                .map(|(key, origin)| (key, at(origin)));
+            let generated = generated
+                .callees
+                .iter()
+                .map(|&(key, origin)| (key, at(origin)));
             calls.chain(loops).chain(generated).collect()
         }
     }
@@ -598,68 +596,45 @@ fn collect_semantic_access_with_blocked<'db>(
     let mut seen = FxHashSet::default();
     let mut seen_diags = FxHashSet::default();
     let mut seen_untrusted = FxHashSet::default();
+    let mut seen_contracts = FxHashSet::default();
+    // An instance reached both as run-time code and as compile-time code is
+    // walked in each state for trust, but its ordinary warnings are reported once.
+    let mut warned = FxHashSet::default();
     let mut diags: Vec<Box<dyn DiagnosticVoucher + 'db>> = Vec::new();
+    // The check of an ingot's types finds the ones that grow without end
+    // (`ingot_growing_cycles`), which evaluates the closed parts of the array
+    // lengths in their fields; the root module of the package judges it once.
+    if let Some(trust) = &trust
+        && top_mod == top_mod.ingot(db).root_mod(db)
+    {
+        diags.extend(
+            trust
+                .judge_evidence(
+                    db,
+                    ingot_growing_cycles(db, top_mod.ingot(db)).evidence,
+                    SemanticDiagnosticSpan::Item(ItemKind::TopMod(top_mod)),
+                    &mut seen_untrusted,
+                )
+                .into_iter()
+                .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
+        );
+    }
     // What the checks of the module's own declarations evaluate is judged where
-    // the declaration is: the values of constants, assertions, defaults and
-    // slots (`declaration_const_evaluations`), and the constants written in the
-    // types that its types and impls declare. (A function's body and signature
-    // are judged with the function.)
+    // the declaration is, by the one function that lists it
+    // (`declaration_judged`). (A function's body and signature are judged with
+    // the function.) What a derive request's provider path and generated
+    // interface write is not listed here: the request judges it at its header
+    // (`written_provider_evidence`, `written_generated_interface_evidence`).
     if let Some(trust) = &trust {
         for &item in top_mod
             .all_items(db)
             .iter()
             .filter(|item| item.top_mod(db) == top_mod)
         {
-            for evaluation in declaration_const_evaluations(db, item) {
+            for (place, evidence) in declaration_judged(db, item) {
                 diags.extend(
                     trust
-                        .judge_evidence(
-                            db,
-                            declaration_evaluation_evidence(db, evaluation),
-                            SemanticDiagnosticSpan::Item(item),
-                            &mut seen_untrusted,
-                        )
-                        .into_iter()
-                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
-                );
-            }
-            // Each written type is judged where it is written.
-            for (span, evidence) in declared_requirement_evidence(db, item) {
-                diags.extend(
-                    trust
-                        .judge_evidence(
-                            db,
-                            *evidence,
-                            SemanticDiagnosticSpan::Written(span.clone()),
-                            &mut seen_untrusted,
-                        )
-                        .into_iter()
-                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
-                );
-            }
-            if !matches!(
-                item,
-                ItemKind::Struct(_)
-                    | ItemKind::Enum(_)
-                    | ItemKind::TypeAlias(_)
-                    | ItemKind::Trait(_)
-                    | ItemKind::Impl(_)
-                    | ItemKind::ImplTrait(_)
-            ) {
-                continue;
-            }
-            for written in written_type_consts(db, item) {
-                let TyData::ConstTy(const_ty) = written.data(db) else {
-                    continue;
-                };
-                diags.extend(
-                    trust
-                        .judge_evidence(
-                            db,
-                            evaluated_written_const_evidence(db, *const_ty),
-                            SemanticDiagnosticSpan::Item(item),
-                            &mut seen_untrusted,
-                        )
+                        .judge_evidence(db, evidence, place, &mut seen_untrusted)
                         .into_iter()
                         .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
                 );
@@ -693,36 +668,141 @@ fn collect_semantic_access_with_blocked<'db>(
                     }
                 }
             }
-            // The constants it names run at compile time, wherever its code
-            // runs: what they used is judged here, at the place that names them.
-            if let Some(trust) = judge.filter(|_| !compile_time) {
-                for &(origin, evidence, constant_ingot) in instance_ctfe_evidence(db, instance) {
-                    if constant_ingot == Some(top_mod.ingot(db)) {
-                        continue;
-                    }
-                    let requesting = call
-                        .clone()
-                        .unwrap_or(SemanticDiagnosticSpan::Origin { owner, origin });
+            // A contract of another package that this module's code receives
+            // messages for, or creates, is checked and built for this package: what
+            // its declaration evaluates (its slots, the selectors of the variants it
+            // receives) is judged where it is reached, the first time.
+            if let Some(trust) = judge.filter(|_| !compile_time)
+                && let BodyOwner::ContractInit { contract }
+                | BodyOwner::ContractRecvArm { contract, .. } = owner
+                && contract.top_mod(db).ingot(db) != top_mod.ingot(db)
+                && seen_contracts.insert(contract)
+            {
+                let requesting = call.clone().unwrap_or_else(|| body_span(owner));
+                let evaluations = declaration_const_evaluations(db, ItemKind::Contract(contract))
+                    .into_iter()
+                    .chain(
+                        contract_selector_evaluations(db, contract)
+                            .into_iter()
+                            .map(|(_, evaluation)| evaluation),
+                    );
+                for evaluation in evaluations {
                     diags.extend(
                         trust
-                            .judge_evidence(db, evidence, requesting, &mut seen_untrusted)
+                            .judge_evidence(
+                                db,
+                                declaration_evaluation_evidence(db, evaluation),
+                                requesting.clone(),
+                                &mut seen_untrusted,
+                            )
                             .into_iter()
                             .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
                     );
                 }
             }
+            // The constants it names run at compile time, wherever its code
+            // runs: what they used is judged here, at the place that names them.
+            if let Some(trust) = judge.filter(|_| !compile_time) {
+                let mut reported_here = EvidenceBuilder::default();
+                for &(origin, evidence, constant_ingot) in instance_ctfe_evidence(db, instance) {
+                    // The only place where ownership of evidence is decided. Report
+                    // law: a denial for an author may be left out only when another
+                    // denial for that author is emitted for this package. So the
+                    // authors that the checked package's own check of the declaration
+                    // already answered for are taken out of the use's evidence, by
+                    // comparing the two; what the declaration could not have judged,
+                    // the proofs that select an implementation for the use's own
+                    // arguments, stays and is reported at the use. Only what the
+                    // declaration that the use names judged is taken out: another
+                    // declaration's denial, and what a derive request reports at its
+                    // header, leave the use's evidence whole.
+                    let owned = constant_ingot
+                        .and_then(|declared| declared.judged_evidence(db, top_mod.ingot(db)));
+                    // Self-test of the completeness check, which changes no
+                    // verdict: with `FE_TRUST_ORACLE_SELFTEST=hide-use-denials`
+                    // the denials of a use whose declaration judged something are
+                    // reported as usual but left out of the record that the check
+                    // compares evidence with, as if the walk had dropped them, so
+                    // that the check can be seen to fire.
+                    let hide_denials = owned.is_some()
+                        && crate::analysis::semantic::ctfe::oracle::selftest_hide_use_denials();
+                    let evidence = match owned {
+                        Some(owned) => evidence.without_authors(db, owned),
+                        None => evidence,
+                    };
+                    if evidence.is_empty() {
+                        continue;
+                    }
+                    // A body reports an author once: what an earlier entry of this
+                    // instance reported (the typing of a closed part, the same part
+                    // as a written constant) is left out, as another denial for the
+                    // author is emitted.
+                    let evidence = evidence.without_authors(db, reported_here.finish(db));
+                    if evidence.is_empty() {
+                        continue;
+                    }
+                    // A constant that the checked package wrote is reported where it
+                    // wrote it; the place must be in the requesting package.
+                    let requesting = constant_ingot
+                        .filter(|declared| declared.ingot == top_mod.ingot(db))
+                        .and_then(|declared| declared.written_span(db))
+                        .map(SemanticDiagnosticSpan::Written)
+                        .or_else(|| call.clone())
+                        .unwrap_or(SemanticDiagnosticSpan::Origin { owner, origin });
+                    // Only the self-test copies the denials.
+                    let mut hidden = hide_denials.then(|| seen_untrusted.clone());
+                    let seen = hidden.as_mut().unwrap_or(&mut seen_untrusted);
+                    diags.extend(
+                        trust
+                            .judge_evidence(db, evidence, requesting, seen)
+                            .into_iter()
+                            .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
+                    );
+                    reported_here.union(db, evidence);
+                }
+            }
             match body_check(db, instance) {
                 SemanticAccessCheckResult::Ok { warnings, .. } => {
-                    if own.contains(&instance) {
+                    if own.contains(&instance) && warned.insert(instance) {
                         diags.extend(
                             warnings
                                 .iter()
                                 .map(|diag| Box::new(*diag) as Box<dyn DiagnosticVoucher + 'db>),
                         );
                     }
-                    let callees = instance_callees(db, instance, call);
+                    let generated = generated_callees(db, instance);
+                    // The lanes of a collection it indexes are found by evaluating
+                    // the codec's `BITS`.
+                    if let Some(trust) = judge.filter(|_| !compile_time) {
+                        for &(origin, evidence) in &generated.lanes {
+                            let requesting = call
+                                .clone()
+                                .unwrap_or(SemanticDiagnosticSpan::Origin { owner, origin });
+                            diags.extend(
+                                trust
+                                    .judge_evidence(db, evidence, requesting, &mut seen_untrusted)
+                                    .into_iter()
+                                    .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
+                            );
+                        }
+                    }
+                    let entry_call = call.clone();
+                    let callees = instance_callees(db, instance, call, &generated);
                     pending.extend(callees.into_iter().map(|(key, call)| {
                         (SemanticInstance::new(db, key), Some(call), compile_time)
+                    }));
+                    // A constant the body names runs at compile time: its body, and
+                    // what it calls, are checked as the body that names it is, and
+                    // what they use is judged by the evidence of the evaluation.
+                    pending.extend(generated.consts.iter().map(|&(key, origin)| {
+                        let at = match &entry_call {
+                            Some(call) => call.clone(),
+                            None => match origin {
+                                SemOrigin::Synthetic => body_span(owner),
+                                origin => SemanticDiagnosticSpan::Origin { owner, origin },
+                            },
+                        };
+                        (SemanticInstance::new(db, key), Some(at), true)
                     }));
                 }
                 SemanticAccessCheckResult::Blocked(body) => blocked.push(body.clone()),
@@ -733,6 +813,11 @@ fn collect_semantic_access_with_blocked<'db>(
                 }
             }
         }
+    }
+    if crate::analysis::semantic::ctfe::oracle::enabled()
+        && let Some(trust) = &trust
+    {
+        trust.report_unjudged(db, &seen_untrusted);
     }
     diags
 }
@@ -787,6 +872,17 @@ fn contract_bodies<'db>(
     iter::once(BodyOwner::ContractInit { contract }).chain(arms)
 }
 
+/// What an instance generates: the callees its statements stand for, and the
+/// unsafe code that finding the lanes of each collection it indexes used
+/// (`LaneCodec::BITS`), each with the indexing statement.
+#[derive(Default)]
+struct GeneratedCallees<'db> {
+    callees: Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)>,
+    /// The constants the body names, which run at compile time.
+    consts: Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)>,
+    lanes: Vec<(SemOrigin<'db>, PackageEvidence<'db>)>,
+}
+
 /// The instances the compiler runs for `instance` that no semantic call site
 /// records, each with the statement or body that makes it run:
 /// - for each entry of a place it names, the collection's
@@ -806,23 +902,44 @@ fn contract_bodies<'db>(
 fn generated_callees<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-) -> Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)> {
+) -> GeneratedCallees<'db> {
     let root = |owner| root_semantic_instance_key(db, owner).ok();
     if let Some((_, contract)) = instance.contract_metadata(db) {
         let owner = instance.key(db).owner(db);
-        return contract_bodies(db, contract)
-            .filter_map(root)
-            .map(|key| (key, SemOrigin::Body(owner)))
-            .collect();
+        return GeneratedCallees {
+            callees: contract_bodies(db, contract)
+                .filter_map(root)
+                .map(|key| (key, SemOrigin::Body(owner)))
+                .collect(),
+            consts: Vec::new(),
+            lanes: Vec::new(),
+        };
     }
     let SemanticBodyAdmission::Ready(admitted) = semantic_body_admission(db, instance) else {
-        return Vec::new();
+        return GeneratedCallees::default();
     };
     let body = admitted.body(db);
     let owner = instance.key(db).owner(db);
     let scope = owner.scope();
     let assumptions = instance.assumptions(db);
+    // Admission folds constants, so the constants the body names are found
+    // before it. They run at compile time, so their bodies are walked for their
+    // ordinary diagnostics but not judged for trust (`compile_time`).
+    let consts: Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)> = instance
+        .body(db)
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter_map(|stmt| match &stmt.kind {
+            SStmtKind::Assign {
+                expr: SExpr::Const(SConst::Ref(constant)),
+                ..
+            } => Some((constant.instance(db), stmt.origin)),
+            _ => None,
+        })
+        .collect();
     let mut callees: Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)> = Vec::new();
+    let mut lanes: Vec<(SemOrigin<'db>, PackageEvidence<'db>)> = Vec::new();
     let env = instance.key(db).impl_env(db);
     callees.extend(instance.call_sites(db).iter().filter_map(|(&expr, site)| {
         let callee = site.callee?.key;
@@ -892,8 +1009,12 @@ fn generated_callees<'db>(
                     "locate",
                     vec![collection],
                 );
-                let codec_args = instance
-                    .state_index_lanes(db, collection)
+                let found = instance.state_index_lanes_evaluated(db, collection);
+                if !found.evidence.is_empty() {
+                    lanes.push((statement.origin, found.evidence));
+                }
+                let codec_args = found
+                    .lanes
                     .zip(body.place_prefix_ty(db, place, idx + 1))
                     .map(|(lanes, element)| vec![lanes.codec, instance.normalized_ty(db, element)]);
                 let codec = codec_args.into_iter().flat_map(|args| {
@@ -987,7 +1108,11 @@ fn generated_callees<'db>(
             NStatementKind::End { .. } | NStatementKind::CheckIndex { .. } => {}
         }
     }
-    callees
+    GeneratedCallees {
+        callees,
+        consts,
+        lanes,
+    }
 }
 
 /// The unsafe trust of a build for the compile-time evaluations that

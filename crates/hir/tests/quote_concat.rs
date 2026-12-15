@@ -132,7 +132,7 @@ fn frozen<'db>(db: &'db HirAnalysisTestDb, owner: BodyOwner<'db>) -> FrozenCode 
     let SemConstValue::ItemCode { code, .. } = value.value(db) else {
         panic!("{value:?}")
     };
-    code.freeze(db, None).expect("a checked list freezes")
+    code.freeze(db, None).expect("a checked list freezes").0
 }
 
 /// The source offset of each part of a frozen concatenation, in order.

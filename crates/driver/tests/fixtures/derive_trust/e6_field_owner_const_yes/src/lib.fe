@@ -1,0 +1,2 @@
+pub struct Subject<const N: usize> { pub x: u256 }
+impl ff::Read for Subject<{ u::peek() }> with (ff::Prov)

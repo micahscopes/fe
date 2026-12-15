@@ -1,0 +1,42 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/computed_type_header_visibility.fe
+---
+error[2-0003]: `Hidden` is not visible
+   ┌─ computed_type_header_visibility.fe:21:9
+   │
+ 9 │     struct Hidden<T> {}
+   │            ------ `Hidden` is defined here
+   ·
+21 │ impl m::Hidden<bool> {
+   │         ^^^^^^ `Hidden` is not visible
+
+error[2-0003]: `Hidden` is not visible
+   ┌─ computed_type_header_visibility.fe:31:25
+   │
+ 9 │     struct Hidden<T> {}
+   │            ------ `Hidden` is defined here
+   ·
+31 │ impl<const N: usize> m::Hidden<Tree<N>> {
+   │                         ^^^^^^ `Hidden` is not visible
+
+error[3-0098]: computed types are not allowed in implementation headers
+   ┌─ computed_type_header_visibility.fe:27:22
+   │
+27 │ impl<const N: usize> Visible<Tree<N>> {}
+   │                      ^^^^^^^^^^^^^^^^ implement the trait for the type it computes instead
+
+error[3-0098]: computed types are not allowed in implementation headers
+   ┌─ computed_type_header_visibility.fe:31:22
+   │
+31 │ impl<const N: usize> m::Hidden<Tree<N>> {
+   │                      ^^^^^^^^^^^^^^^^^^ implement the trait for the type it computes instead
+
+error[6-0019]: conflicting associated const definitions
+   ┌─ computed_type_header_visibility.fe:23:11
+   │
+22 │     const A: u256 = 1
+   │           - previous definition here
+23 │     const A: u256 = 2
+   │           ^ `A` is defined more than once

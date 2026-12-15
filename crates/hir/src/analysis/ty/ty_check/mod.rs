@@ -7,12 +7,13 @@ pub use const_requirements::{
     admit_header_type_application,
 };
 pub(crate) use const_requirements::{
-    StepCheck, admit_derive_subject, check_declared_type_requirements,
-    declared_requirement_evidence, retained_bound_requirements, type_fn_step,
-    type_fn_step_var_blocked, written_generated_interface_evidence,
+    Members, StepCheck, WrittenConst, WrittenSource, admit_derive_subject,
+    check_declared_type_requirements, declared_requirement_evidence, default_written_requirements,
+    retained_bound_requirements, type_fn_step, type_fn_step_var_blocked, written_const_span,
+    written_consts_in, written_generated_interface_evidence,
     written_generated_interface_type_check, written_module_provider_check,
     written_module_provider_evidence, written_provider_evidence, written_provider_type_check,
-    written_type_bounds, written_type_consts, written_type_trust_goals,
+    written_type_bounds, written_type_consts, written_type_projected, written_type_trust_goals,
 };
 mod contract;
 mod effect_env;
@@ -34,7 +35,8 @@ pub use self::contract::{
     recv_arm_resolution, recv_msg,
 };
 pub(crate) use self::contract::{
-    contract_field_slot, contract_slot_bodies, eval_msg_variant_selector,
+    contract_field_slot, contract_selector_evaluations, contract_slot_bodies,
+    eval_msg_variant_selector, msg_variant_hir_impl,
 };
 pub(crate) use self::env::{func_declared_bounds, func_signature};
 pub use self::path::RecordLike;
@@ -133,9 +135,9 @@ use super::{
 use crate::analysis::semantic::SemanticCodeRegionRef;
 use crate::analysis::semantic::{
     BinaryOp, BlockedInfo, ConstDependency, ConstUsePolicy, CtfeConfig, CtfeError,
-    EffectProviderSubst, EvalFailure, EvalOutcome, Evaluated, EvidenceBuilder, GenericSubst,
-    ImplEnv, Overflow, PackageEvidence, RuntimeSizeError, SemConstId, SemConstScalar,
-    SemConstValue, SemOrigin, SemanticDiagnosticId, SemanticInstance, SemanticInstanceKey, UnaryOp,
+    EffectProviderSubst, EvalFailure, EvalOutcome, Evaluated, EvidenceSink, GenericSubst, ImplEnv,
+    Overflow, PackageEvidence, RuntimeSizeError, SemConstId, SemConstScalar, SemConstValue,
+    SemOrigin, SemanticDiagnosticId, SemanticInstance, SemanticInstanceKey, UnaryOp,
     const_computation_for_instance, describe_const_computation, eval_body_owner_const,
     eval_const_instance, reify_runtime_const_for_ty, runtime_size_bytes_with_source,
 };
@@ -145,7 +147,7 @@ use crate::analysis::ty::{
     const_ty::{
         CallableInputOrigin, ConstBodyLowering, ConstTyData, ConstTyId, LoweringContext,
         const_body_assumptions, invalid_cause_from_eval_failure, origin_expr_for_const_eval_diag,
-        root_ctfe_error,
+        root_ctfe_error, written_body_closed_parts_evidence,
     },
     normalize::{normalize_ty, normalize_with_trait_evidence},
     pattern_ir::{
@@ -674,13 +676,25 @@ pub(crate) fn check_where_const_predicates<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: WhereClauseOwner<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
-    check_where_const_predicates_with_evidence(db, owner, &mut Default::default())
+    // The evidence of a declaration's own conditions is judged with the
+    // declaration (`declaration_const_evaluations`).
+    where_predicate_diags(db, owner, |_| {})
 }
 
+/// `check_where_const_predicates`, adding the evidence of each condition it
+/// evaluates to `used`.
 fn check_where_const_predicates_with_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: WhereClauseOwner<'db>,
-    used: &mut EvidenceBuilder<'db>,
+    used: &mut EvidenceSink<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
+    where_predicate_diags(db, owner, |evidence| used.union(db, evidence))
+}
+
+fn where_predicate_diags<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: WhereClauseOwner<'db>,
+    mut gathered: impl FnMut(PackageEvidence<'db>),
 ) -> Vec<FuncBodyDiag<'db>> {
     let mut diags = Vec::new();
     for step in where_predicate_plan(db, owner) {
@@ -689,7 +703,7 @@ fn check_where_const_predicates_with_evidence<'db>(
             WherePredicateStep::Evaluate(body) => {
                 let owner = BodyOwner::const_predicate(db, body);
                 let (outcome, evidence) = condition_outcome(db, owner, GenericSubst::none(db));
-                used.union(db, evidence);
+                gathered(evidence);
                 diags.extend(const_predicate_outcome_diag(db, body, outcome));
             }
         }
@@ -833,17 +847,13 @@ pub(super) fn condition_outcome_in<'db>(
 }
 
 /// The outcome of a condition's evaluation, with the evidence of the unsafe
-/// code that the evaluation used, when it finished with a value.
+/// code that the evaluation used, whatever it ended in.
 fn condition_outcome_from<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
     evaluated: Evaluated<'db, SemConstId<'db>>,
 ) -> (ConditionOutcome<'db>, PackageEvidence<'db>) {
-    let evidence = if matches!(evaluated.outcome, EvalOutcome::Ready(_)) {
-        evaluated.evidence
-    } else {
-        PackageEvidence::default()
-    };
+    let evidence = evaluated.evidence;
     let outcome = match evaluated.outcome {
         EvalOutcome::Ready(value) => match static_assert_bool_value(db, value) {
             Some(true) => ConditionOutcome::True,
@@ -1614,6 +1624,19 @@ pub(crate) fn inherent_impl_const_bodies<'db>(
         .collect()
 }
 
+/// The bodies of the constant conditions that `item`'s `where` clause writes,
+/// whether or not its check evaluates them: a condition that depends on a
+/// generic parameter is checked where the declaration is used, but what it
+/// writes is written here.
+pub(crate) fn where_predicate_bodies<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> Vec<Body<'db>> {
+    WhereClauseOwner::from_item_opt(item)
+        .map(|owner| owner.where_clause(db).const_predicates(db).to_vec())
+        .unwrap_or_default()
+}
+
 /// The bodies that the check of `item`'s declaration evaluates at compile
 /// time, each with the type it is checked against and how its value is used:
 /// the value of a constant, the condition of a static assertion, the values
@@ -1661,6 +1684,31 @@ pub(crate) fn declaration_const_evaluations<'db>(
                 .filter(|evaluation| well_typed(evaluation)),
         ),
         ItemKind::ImplTrait(impl_trait) => {
+            // The `SELECTOR` of a variant that a `msg` desugars into.
+            if matches!(
+                impl_trait.origin(db),
+                crate::span::HirOrigin::Desugared(crate::span::DesugaredOrigin::Msg(_))
+            ) {
+                let selector_name = IdentId::new(db, "SELECTOR".to_string());
+                found.extend(
+                    impl_trait
+                        .hir_consts(db)
+                        .iter()
+                        .find(|c| c.name.to_opt() == Some(selector_name))
+                        .and_then(|c| c.value.to_opt())
+                        .map(|body| DeclarationEvaluation {
+                            body,
+                            expected: TyId::new(
+                                db,
+                                TyData::TyBase(TyBase::Prim(
+                                    crate::analysis::ty::ty_def::PrimTy::U32,
+                                )),
+                            ),
+                            policy: ConstUsePolicy::RequireValue,
+                        })
+                        .filter(|evaluation| well_typed(evaluation)),
+                );
+            }
             if let Some(consts) = impl_trait_const_bodies(db, impl_trait) {
                 found.extend(
                     consts
@@ -1685,15 +1733,28 @@ pub(crate) fn declaration_const_evaluations<'db>(
                 })
                 .filter(|evaluation| well_typed(evaluation)),
         ),
-        ItemKind::Contract(contract) => found.extend(
-            contract_slot_bodies(db, contract)
-                .map(|body| DeclarationEvaluation {
-                    body,
-                    expected: TyId::u256(db),
-                    policy: ConstUsePolicy::RequireValue,
-                })
-                .filter(|evaluation| well_typed(evaluation)),
-        ),
+        ItemKind::Contract(contract) => {
+            found.extend(
+                contract_slot_bodies(db, contract)
+                    .map(|body| DeclarationEvaluation {
+                        body,
+                        expected: TyId::u256(db),
+                        policy: ConstUsePolicy::RequireValue,
+                    })
+                    .filter(|evaluation| well_typed(evaluation)),
+            );
+            // A variant written in another package is evaluated by the check
+            // of the contract that receives it; the package's own variants
+            // are judged where its `msg` declares them.
+            let own = contract.top_mod(db).ingot(db);
+            found.extend(
+                contract_selector_evaluations(db, contract)
+                    .into_iter()
+                    .filter(|(ingot, _)| *ingot != own)
+                    .map(|(_, evaluation)| evaluation)
+                    .filter(|evaluation| well_typed(evaluation)),
+            );
+        }
         _ => {}
     }
     if let Some(owner) = GenericParamOwner::from_item_opt(item) {
@@ -1715,8 +1776,10 @@ pub(crate) fn declaration_const_evaluations<'db>(
 
 /// The evidence of the evaluation that `evaluation`'s declaration check
 /// makes: the evaluation of `const_body_ctfe_diags`, which is cached, so this
-/// reads what the diagnostic pass computed. Only an evaluation that finished
-/// counts.
+/// reads what the diagnostic pass computed. Whatever the evaluation ends in
+/// (a value, a term that waits on a parameter of the declaration, a block or a
+/// failure), the check ran what it ran, so the evidence is that of the
+/// evaluation as far as it went.
 pub(crate) fn declaration_evaluation_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     evaluation: DeclarationEvaluation<'db>,
@@ -1725,14 +1788,13 @@ pub(crate) fn declaration_evaluation_evidence<'db>(
         body: evaluation.body,
         expected: evaluation.expected,
     };
+    let mut used = EvidenceSink::for_query();
     match evaluation.policy {
         ConstUsePolicy::RequireValue => {
-            let evaluated = eval_body_owner_const(db, owner, GenericSubst::none(db));
-            if matches!(evaluated.outcome, EvalOutcome::Ready(_)) {
-                evaluated.evidence
-            } else {
-                PackageEvidence::default()
-            }
+            used.union(
+                db,
+                eval_body_owner_const(db, owner, GenericSubst::none(db)).evidence,
+            );
         }
         ConstUsePolicy::AllowDependent | ConstUsePolicy::OptionalFold => {
             let key = SemanticInstanceKey::of(
@@ -1744,14 +1806,20 @@ pub(crate) fn declaration_evaluation_evidence<'db>(
                 EvidenceList::none(db),
             );
             let request = const_computation_for_instance(db, key, Vec::new());
-            let described = describe_const_computation(db, request, CtfeConfig::default());
-            if matches!(described.outcome, EvalOutcome::Ready(_)) {
-                described.evidence
-            } else {
-                PackageEvidence::default()
-            }
+            used.union(
+                db,
+                describe_const_computation(db, request, CtfeConfig::default()).evidence,
+            );
         }
     }
+    // The value is a constant expression the declaration writes: each of its
+    // largest parameter-free parts is judged here, whether or not the
+    // compiler evaluated it while it checked the declaration.
+    used.union(
+        db,
+        written_body_closed_parts_evidence(db, evaluation.body, evaluation.expected),
+    );
+    used.finish(db)
 }
 
 /// CTFE-validates an anonymous const body (a top-level `const` initializer or
@@ -4160,7 +4228,7 @@ impl<'db> TyChecker<'db> {
     }
 
     fn new_internal(db: &'db dyn HirAnalysisDb, env: TyCheckEnv<'db>, expected: TyId<'db>) -> Self {
-        let table = UnificationTable::new(db);
+        let table = UnificationTable::new_for_query(db);
         // A shape whose impl is known is the parts it lists. A result
         // reported where it is declared has no yields to check.
         let projection_shape = match env.owner() {
@@ -5836,10 +5904,10 @@ mod typed_body_tables {
         pub(super) path_applications: Vec<(DynLazySpan<'db>, TyId<'db>)>,
         /// Alias bounds and written associated-type projections recorded while
         /// resolving the body's paths, for unsafe-impl reliance checking.
-        pub(super) path_trust_goals: Vec<TraitInstId<'db>>,
+        pub(super) path_trust_goals: Vec<crate::analysis::ty::const_ty::ProjectionGoal<'db>>,
         /// The constants written in types in the body's paths, as constant
         /// types: array lengths and constant arguments, unevaluated.
-        pub(super) path_consts: Vec<TyId<'db>>,
+        pub(super) path_consts: Vec<WrittenConst<'db>>,
         /// What the compile-time evaluations made while typing the body
         /// used, with the place that asked for each, for the unsafe trust
         /// check. Carries no types, so instantiation leaves it as it is.
@@ -6344,10 +6412,13 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
             .for_each(|(_, ty)| *ty = ty.fold_with(db, folder));
         this.path_trust_goals
             .iter_mut()
-            .for_each(|goal| *goal = goal.fold_with(db, folder));
-        this.path_consts
-            .iter_mut()
-            .for_each(|written| *written = written.fold_with(db, folder));
+            .for_each(|goal| goal.0 = goal.0.fold_with(db, folder));
+        this.path_consts.iter_mut().for_each(|written| {
+            written.const_ty = written.const_ty.fold_with(db, folder);
+            written.expected = written
+                .expected
+                .map(|expected| expected.fold_with(db, folder));
+        });
         this.into()
     }
 }
@@ -6452,12 +6523,12 @@ impl<'db> TypedBody<'db> {
         &self.tables.path_applications
     }
 
-    pub(crate) fn path_trust_goals(&self) -> &[TraitInstId<'db>] {
+    pub(crate) fn path_trust_goals(&self) -> &[crate::analysis::ty::const_ty::ProjectionGoal<'db>] {
         &self.tables.path_trust_goals
     }
 
     /// The constants written in types in the body's paths, as constant types.
-    pub(crate) fn path_consts(&self) -> &[TyId<'db>] {
+    pub(crate) fn path_consts(&self) -> &[WrittenConst<'db>] {
         &self.tables.path_consts
     }
 

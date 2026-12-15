@@ -1,0 +1,3 @@
+pub struct Subject {}
+impl pw::Tag for Subject with (pw::Prov<ab::S>)
+pub fn run(x: Subject) -> u256 { x.tag() }

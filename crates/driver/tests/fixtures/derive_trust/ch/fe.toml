@@ -1,0 +1,5 @@
+[ingot]
+name = "ch"
+version = "0.1.0"
+[dependencies]
+tt = { path = "../tt" }

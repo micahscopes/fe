@@ -2571,8 +2571,18 @@ fn evaluate_provider_instance<'db>(
             "provider returned an ordinary value rather than checked item code".into(),
         ));
     };
-    code.freeze_for_request(db, header.scope(), derive_input.map(|(_, scope)| scope))
-        .map_err(|cause| error(range, cause.into()))
+    // Freezing computes the constant arguments of the types the code names and
+    // hands their values on, so those evaluations are evidence of the request
+    // and are judged at its header like the provider's own.
+    let (frozen, freeze_evidence) = code
+        .freeze_for_request(db, header.scope(), derive_input.map(|(_, scope)| scope))
+        .map_err(|cause| error(range, cause.into()))?;
+    if let Some(failure) =
+        provider_evidence_error(db, header, freeze_evidence, requesting_roots, &url, site)
+    {
+        return Err(failure);
+    }
+    Ok(frozen)
 }
 
 #[cfg(test)]

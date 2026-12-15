@@ -1,0 +1,7 @@
+[ingot]
+name = "e1_provider_sel_yes"
+version = "0.1.0"
+[dependencies]
+tt = { path = "../tt" }
+pv = { path = "../pv" }
+uu = { path = "../uu", allow_unsafe = true }

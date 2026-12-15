@@ -402,7 +402,7 @@ const fn read_tag() -> u256 {
     else {
         panic!("not item code");
     };
-    let frozen_iface = iface_code.freeze(&db, Some(impl_prop.scope())).unwrap();
+    let frozen_iface = iface_code.freeze(&db, Some(impl_prop.scope())).unwrap().0;
     drop((outcome, tag_outcome));
     db.generation_inputs().replace_files(
         &mut db,
@@ -467,7 +467,7 @@ const fn read_tag() -> u256 {
     else {
         panic!("not item code");
     };
-    let frozen_body = body_code.freeze(&db, Some(closed_impl.scope())).unwrap();
+    let frozen_body = body_code.freeze(&db, Some(closed_impl.scope())).unwrap().0;
     drop((closed_fields, closed_tag));
     db.generation_inputs().replace_files(
         &mut db,

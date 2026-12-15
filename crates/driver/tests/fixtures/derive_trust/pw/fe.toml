@@ -1,0 +1,5 @@
+[ingot]
+name = "pw"
+version = "0.1.0"
+[dependencies]
+ab = { path = "../ab" }

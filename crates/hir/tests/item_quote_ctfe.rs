@@ -483,7 +483,7 @@ const fn balanced() -> Code<Item> {
         let SemConstValue::ItemCode { code, .. } = value.value().value(&db) else {
             panic!("{name} must produce item code");
         };
-        let frozen = code.freeze(&db, None).expect("the fold must freeze");
+        let frozen = code.freeze(&db, None).expect("the fold must freeze").0;
 
         // The public evaluator reports budget exhaustion. Find the smallest
         // successful step budget while rejecting any other failure.
