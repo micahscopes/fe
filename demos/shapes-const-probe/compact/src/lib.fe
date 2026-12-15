@@ -477,11 +477,7 @@ fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32, _ policy: Ch
             let steps = if op == 0xfffffff6 {
                 if D == 22 { RTX22 } else { RTX16 }
             } else if D == 22 { LARGE_COVER }
-            else if op == 0xfffffff7 { COOPERATIVE_EXPOSED }
-            else if op == 0xfffffff8 { COOPERATIVE }
-            else if op == 0xfffffff9 { EXPOSED }
-            else if op == 0xfffffffb { MEASURED }
-            else { SENSITIVITY }
+            else { browser_schedule(op) }
             dst.store(n+1, steps)
         }
     }
@@ -1247,6 +1243,96 @@ fn bush_region_contract() {
             for k in 0..128 {
                 values[k] = ports[reads[k] as usize]
                 assert(values[k] == expected[k])
+            }
+        }
+    }
+}
+
+// The view accepts the exact command and returned schedule word used by
+// the browser. An unknown command or a stale schedule has no graph.
+const fn browser_schedule(_ command: u32) -> u32 {
+    if command == 0xfffffff7 { COOPERATIVE_EXPOSED }
+    else if command == 0xfffffff8 { COOPERATIVE }
+    else if command == 0xfffffff9 { EXPOSED }
+    else if command == 0xfffffffb { MEASURED }
+    else if command == 0xfffffffa { SENSITIVITY }
+    else { 0 }
+}
+
+// One node at a time keeps the graph proportional to the visible window.
+// The index is the first operand's global slot at the requested layer.
+fn graph_value(_ command: u32, _ schedule: u32, _ depth: u32, _ index: u32, _ field: u32) -> u32 {
+    if schedule == 0 || schedule != browser_schedule(command) || depth >= 16 || index >= 32768 {
+        return 0xffffffff
+    }
+    let d = depth as usize
+    let i = index as usize
+    let layer = B65536[d]
+    let (sum, diff) = destinations(layer, i)
+    let wide: usize = if command == 0xfffffff7 || command == 0xfffffff8 { 7 } else { 4 }
+    var word = schedule
+    var pass: usize = 0
+    var start: usize = 0
+    while word != 0 {
+        let tag = word & 3
+        let width = if tag == 3 { wide } else { tag as usize }
+        if d < start+width {
+            // Invert digit_slot: the inserted digits and high digits
+            // identify the local butterfly, the rest name the region.
+            let step = d-start
+            let stride: usize = 65536 >> width
+            let region = ((i >> d) << start) % stride + i % (1 << start)
+            let local = ((i >> d) / (stride >> start)) * (1 << step) + (i >> start) % (1 << step)
+            let value: usize = if field == 0 { i }
+                else if field == 1 { i+32768 }
+                else if field == 2 { sum }
+                else if field == 3 { diff }
+                else if field == 4 { digit_phase(layer, d, i) }
+                else if field == 5 { digit_phase(layer, d, i+32768) }
+                else if field == 6 { pass }
+                else if field == 7 { start }
+                else if field == 8 { width }
+                else if field == 9 { region }
+                else if field == 10 { local }
+                else if field == 11 { layer.before }
+                else if field == 12 { layer.after }
+                else { return 0xffffffff }
+            return value.downcast_truncate()
+        }
+        pass += 1
+        start += width
+        word = word >> 2
+    }
+    0xffffffff
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn graph_word(_ command: u32, _ schedule: u32, _ depth: u32, _ index: u32, _ field: u32) -> u32 {
+    graph_value(command, schedule, depth, index, field)
+}
+
+#[test]
+fn graph_contract() {
+    for op in 0..5 {
+        let delta: u32 = op.downcast_truncate()
+        let command: u32 = 0xfffffff7 + delta
+        let schedule = browser_schedule(command)
+        assert(schedule != 0)
+        assert(graph_value(command, schedule ^ 1, 0, 0, 0) == 0xffffffff)
+        assert(graph_value(command, schedule, 16, 0, 0) == 0xffffffff)
+        assert(graph_value(command, schedule, 0, 32768, 0) == 0xffffffff)
+        assert(graph_value(command, schedule, 0, 0, 13) == 0xffffffff)
+        for depth in 0..16 {
+            let d: u32 = depth.downcast_truncate()
+            for k in 0..33 {
+                let i: u32 = ((k * 9973) % 32768).downcast_truncate()
+                let start = graph_value(command, schedule, d, i, 7) as usize
+                let width = graph_value(command, schedule, d, i, 8) as usize
+                let region = graph_value(command, schedule, d, i, 9) as usize
+                let local = graph_value(command, schedule, d, i, 10) as usize
+                assert(local < (1 << (width-1)) && region < (65536 >> width))
+                assert(digit_slot(region, 65536 >> width, start, (d as usize)-start, local) == i as usize)
             }
         }
     }

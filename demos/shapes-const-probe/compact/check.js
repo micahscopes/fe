@@ -110,7 +110,8 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
             if(name.includes('@')) {
                 layer=buffer(bytes+(auto||sequence||cut>1?4:0),U.STORAGE|U.COPY_SRC|U.COPY_DST)
                 const t=performance.now()
-                device.queue.writeBuffer(command,0,new Uint32Array([cooperative&&!calibration?(mode==='exposed'?0xfffffff7:0xfffffff8):mode==='exposed'?0xfffffff9:mode==='measured'?0xfffffffb:mode==='sensitivity'?0xfffffffa:mode==='gpu'?0xfffffffe:mode==='host'?0xfffffffd:0xffffffff]))
+                const opcode=cooperative&&!calibration?(mode==='exposed'?0xfffffff7:0xfffffff8):mode==='exposed'?0xfffffff9:mode==='measured'?0xfffffffb:mode==='sensitivity'?0xfffffffa:mode==='gpu'?0xfffffffe:mode==='host'?0xfffffffd:0xffffffff
+                device.queue.writeBuffer(command,0,new Uint32Array([opcode]))
                 const enc=device.createCommandEncoder()
                 enc.clearBuffer(status)
                 const pass=enc.beginComputePass({timestampWrites:{
@@ -133,6 +134,8 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                 if(new Uint32Array(mapped,16,1)[0]) throw Error(name+' table fault')
                 if(interval) {
                     let word=new Uint32Array(mapped,20,1)[0]
+                    log.setup[name].command=opcode
+                    log.setup[name].schedule=word
                     sequence=[]
                     let total=0
                     while(word) {

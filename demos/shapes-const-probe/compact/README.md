@@ -232,3 +232,38 @@ as the third argument. Save the streams as host-MODE-WAIT.log and
 host-MODE-WAIT.err. Run `python3 resident_report.py DIRECTORY host`.
 The host interval ends when the mapped range is available. CPU checking
 and a copy into application-owned memory are excluded.
+
+### Querying the executed 65,536-point graph
+
+Build this ingot with a Wasm-enabled Fe compiler using
+`fe build --backend wasm -O 0 --emit wasm --out-dir DIR .`.
+The scalar export `graph_word(command, schedule, depth, index, field)` reads
+one field of a butterfly on demand. The inputs and result are u32. Use the
+command sent to the GPU and the raw schedule word read back during setup,
+recorded in each browser receipt. The view and GPU entry share
+`browser_schedule` and B65536. A mismatch, zero or unknown schedule,
+out-of-range depth, butterfly or field returns 0xffffffff. The caller
+must separately check completion, shader identity and status before
+showing a result. A schedule word alone cannot attest that a run completed.
+
+| Fields | Meaning |
+|---|---|
+| 0, 1 | Input slots at this layer |
+| 2, 3 | Sum and difference destinations |
+| 4, 5 | Exponents of the primitive 65,536th root for each input |
+| 6, 7, 8 | Zero-based pass number, first layer and width |
+| 9, 10 | Region and local butterfly within the pass |
+| 11, 12 | Outer replication factors before and after the split |
+
+Depth ranges from 0 through 15. Index ranges from 0 through 32,767.
+For a seven-layer region field 9 is the workgroup and field 10 is its
+lane. For private regions field 9 is the invocation and field 10 is
+its local butterfly. The two cooperative twiddle providers share a
+logical graph. The host retains their distinct pipeline identities.
+
+Load check-graph.js alongside check.js and run
+`await checkGraph(wasmBytes, correctness)` with the six-profile receipt
+above. A true third argument checks every node. The JavaScript verifier
+reconstructs the tree independently by halving intervals. It is test
+infrastructure. The generated browser bridge and interactive UI remain
+separate integration work.
