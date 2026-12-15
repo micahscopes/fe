@@ -211,12 +211,9 @@ fn replay<K: Field>(_ graph: Schedule<K, 16, 4, 32>, _ depth: usize, _ input: [K
     state
 }
 
-// The transform of an impulse at j has ratio root^j in native integer residues.
-fn basis<S: * -> * + Container + CircuitFft, M: MulWide32>(_ cuts: [usize; 3])
-    where S::Out: Fft + Container, <S::Out as Fft>::Out: Container + Index
-{
-    let w = BabyBear31<M>::primitive_root(16)
-    let graph = fft_schedule<S, BabyBear31<M>, 16, 4, 64, 32>(w).unwrap()
+// Compute the canonical root once. Runtime field operations still use
+// the selected 32-bit provider and the field's own representation conversion.
+const fn root16() -> u32 {
     let modulus: u64 = 2013265921
     var root: u64 = 31
     var exponent: usize = 125829120
@@ -226,6 +223,18 @@ fn basis<S: * -> * + Container + CircuitFft, M: MulWide32>(_ cuts: [usize; 3])
         root = (root * root) % modulus
         exponent = exponent / 2
     }
+    omega.downcast_truncate()
+}
+const ROOT16: u32 = root16()
+
+// The transform of an impulse at j has ratio root^j in native integer residues.
+fn basis<S: * -> * + Container + CircuitFft, M: MulWide32>(_ cuts: [usize; 3])
+    where S::Out: Fft + Container, <S::Out as Fft>::Out: Container + Index
+{
+    let w = BabyBear31<M>::primitive_root(16)
+    let graph = fft_schedule<S, BabyBear31<M>, 16, 4, 64, 32>(w).unwrap()
+    let modulus: u64 = 2013265921
+    let omega = ROOT16 as u64
     assert((w.to_rep() as u64) == omega)
     var ratio: u64 = 1
     for j in 0..16 {
@@ -290,7 +299,7 @@ fn batch<S: * -> * + Fft + Container, K: NttField + Field<Rep = u32>>() uses (
     if row < src.len() / 16 {
         var xs = [K::zero(); 16]
         for i in 0..16 { xs[i] = K::from_rep(src.load(16 * row + i)) }
-        let ys = S::fft<K>(from_array<S, K, 16>(xs), K::primitive_root(16))
+        let ys = S::fft<K>(from_array<S, K, 16>(xs), K::from_rep(ROOT16))
         let flat = to_array<S::Out, K, 16>(ys)
         for i in 0..16 { dst.store(16 * row + i, flat[i].to_rep()) }
     }
@@ -317,7 +326,7 @@ pub fn iterative() uses (at: Invocation, src: ReadBuffer<0, u32>, dst: mut Write
             let j = ((i & 1) << 3) | ((i & 2) << 1) | ((i & 4) >> 1) | ((i & 8) >> 3)
             xs[j] = LargeField::from_rep(src.load(16 * row + i))
         }
-        let root = LargeField::primitive_root(16)
+        let root = LargeField::from_rep(ROOT16)
         var powers = [LargeField::one(); 8]
         for i in 1..8 { powers[i] = powers[i - 1] * root }
         var half: usize = 1
