@@ -12,13 +12,16 @@ impl MulWide32 for LimbMul32 {
         let a1: u32 = a >> 16
         let b0: u32 = b & 0xffff
         let b1: u32 = b >> 16
-        let p00: u32 = a0 * b0
-        let p01: u32 = a0 * b1
-        let p10: u32 = a1 * b0
-        let p11: u32 = a1 * b1
-        let mid: u32 = (p00 >> 16) + (p01 & 0xffff) + (p10 & 0xffff)
+        // Wrapping is exact here. Each product is at most 65535².
+        // The middle sum is below 3*65536. Every partial high sum
+        // is bounded by floor(a*b/2^32), hence fits in a word.
+        let p00: u32 = a0.wrapping_mul(b0)
+        let p01: u32 = a0.wrapping_mul(b1)
+        let p10: u32 = a1.wrapping_mul(b0)
+        let p11: u32 = a1.wrapping_mul(b1)
+        let mid: u32 = (p00 >> 16).wrapping_add(p01 & 0xffff).wrapping_add(p10 & 0xffff)
         let lo: u32 = (p00 & 0xffff) | (mid << 16)
-        let hi: u32 = p11 + (p01 >> 16) + (p10 >> 16) + (mid >> 16)
+        let hi: u32 = p11.wrapping_add(p01 >> 16).wrapping_add(p10 >> 16).wrapping_add(mid >> 16)
         (hi, lo)
     }
 }
