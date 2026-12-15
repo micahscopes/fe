@@ -505,6 +505,9 @@ fn cooperative_tile() {
     assert!(lower_function(&db, table).is_err());
     let cached = lower_table_exchange(&db, table, 16).unwrap();
     common::naga_roundtrip(&cached).unwrap();
+    let large = find_func(&db, ingot.root_mod(&db), "large_round").unwrap();
+    let cached22 = lower_table_exchange(&db, large, 22).unwrap();
+    common::naga_roundtrip(&cached22).unwrap();
     let lowered = lower_function(&db, bush).unwrap();
     let digit = |depth| fe_gpu::wgsl::print_digit_exchange(&lowered.module, lowered.root, depth);
     assert!(digit(6).is_err() && digit(23).is_err());
@@ -569,6 +572,7 @@ fn cooperative_tile() {
     assert_eq!(failed.output, short[&1]);
     if let Some(dir) = common::out_dir() {
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cached22.wgsl"), &cached22).unwrap();
         std::fs::write(dir.join("cached.wgsl"), &cached).unwrap();
         std::fs::write(dir.join("digit.wgsl"), &shader).unwrap();
         std::fs::write(dir.join("tile128.wgsl"), &text).unwrap();

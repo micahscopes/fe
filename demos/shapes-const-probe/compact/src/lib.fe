@@ -300,11 +300,30 @@ const fn packed_steps(_ boundary: u32, _ observers: [Demand; 16], _ cooperative:
     }
     let plan = observed_segments<16, 3>([1,2,wide], costs, boundary, readers)
     assert(plan.feasible)
-    let path = plan.next
+    pack_cover<16>(plan.next, wide)
+}
+
+// Large-device trial with equal pass prices, independent of AMD timings.
+const fn minimum_passes<const D: usize>(_ prices: [[u32; 3]; D]) -> u32 {
+    let readers = requirements<D>(at_layer<D>(D, SNAPSHOT), [false; D], [0; D])
+    let plan = observed_segments<D, 3>([1,2,7], prices, 0, readers)
+    assert(plan.feasible)
+    pack_cover<D>(plan.next, 7)
+}
+
+const LARGE_COVER: u32 = minimum_passes<22>([
+    [1,1,1], [1,1,1], [1,1,1], [1,1,1], [1,1,1], [1,1,1],
+    [1,1,1], [1,1,1], [1,1,1], [1,1,1], [1,1,1], [1,1,1],
+    [1,1,1], [1,1,1], [1,1,1], [1,1,1], [1,1,1], [1,1,1],
+    [1,1,1], [1,1,1], [1,1,1], [1,1,1],
+])
+
+const fn pack_cover<const D: usize>(_ path: [usize; D], _ wide: usize) -> u32 {
     var pos: usize = 0
     var result: u32 = 0
     var shift: u32 = 0
-    while pos < 16 {
+    while pos < D {
+        assert(shift < 32)
         let width = path[pos]
         assert(width == 1 || width == 2 || width == wide)
         let tag: u32 = if width == wide { 3 } else { width.downcast_truncate() }
@@ -312,7 +331,7 @@ const fn packed_steps(_ boundary: u32, _ observers: [Demand; 16], _ cooperative:
         shift += 2
         pos += width
     }
-    assert(pos == 16)
+    assert(pos == D)
     result
 }
 
@@ -387,9 +406,9 @@ fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32, _ policy: Ch
     let n: usize = 1 << D
     let root = K::from_rep(canonical)
     if op == 0xfffffff7 || op == 0xfffffff8 || op == 0xfffffff9 || op == 0xfffffffb || op == 0xfffffffa {
-        assert(D == 16)
+        assert(D == 16 || (D == 22 && op == 0xfffffff8))
         if i == 0 {
-            let steps = if op == 0xfffffff7 { COOPERATIVE_EXPOSED } else if op == 0xfffffff8 { COOPERATIVE } else if op == 0xfffffff9 { EXPOSED } else if op == 0xfffffffb { MEASURED } else { SENSITIVITY }
+            let steps = if D == 22 { LARGE_COVER } else if op == 0xfffffff7 { COOPERATIVE_EXPOSED } else if op == 0xfffffff8 { COOPERATIVE } else if op == 0xfffffff9 { EXPOSED } else if op == 0xfffffffb { MEASURED } else { SENSITIVITY }
             dst.store(n+1, steps)
         }
     }
@@ -1081,11 +1100,11 @@ fn tile_round_contract() {
 
 // The same digit embedding as fused, with the register vector distributed
 // over a workgroup. The outer shape fixes every phase, including cross terms.
-fn bush_phases(_ start: u32, _ group: u32, _ step: u32, _ lane: u32) -> [usize; 2] {
+fn region_phases<const D: usize>(_ layers: [Layer; D], _ start: u32, _ group: u32, _ step: u32, _ lane: u32) -> [usize; 2] {
     let d = (start + step) as usize
-    let slot = digit_slot(group as usize, 512, start as usize, step as usize, lane as usize)
-    let layer = B65536[d]
-    [digit_phase(layer, d, slot), digit_phase(layer, d, slot+32768)]
+    let slot = digit_slot(group as usize, (1 << D)/128, start as usize, step as usize, lane as usize)
+    let layer = layers[d]
+    [digit_phase(layer, d, slot), digit_phase(layer, d, slot+(1 << D)/2)]
 }
 
 fn exchange_pair(_ step: u32, _ lane: u32, _ a: K, _ b: K) -> [u32; 4] {
@@ -1095,18 +1114,30 @@ fn exchange_pair(_ step: u32, _ lane: u32, _ a: K, _ b: K) -> [u32; 4] {
 }
 
 pub fn bush_round(_ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: u32, _ right: u32) -> [u32; 4] {
-    let powers = bush_phases(start, group, step, lane)
+    let powers = region_phases(B65536, start, group, step, lane)
     let w = K::from_rep(ROOT65536)
     exchange_pair(step, lane, K::from_residue(left) * pow_size(w, powers[0]),
         K::from_residue(right) * pow_size(w, powers[1]))
 }
 
 #[cfg(target = "gpu")]
-pub fn table_round(_ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: u32, _ right: u32) -> [u32; 4]
+fn cached_region<const D: usize>(_ layers: [Layer; D], _ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: u32, _ right: u32) -> [u32; 4]
     uses (params: ReadBuffer<2, u32>) {
-    let powers = bush_phases(start, group, step, lane)
+    let powers = region_phases(layers, start, group, step, lane)
     exchange_pair(step, lane, K::from_residue(left) * K::from_residue(params.load(1+powers[0])),
         K::from_residue(right) * K::from_residue(params.load(1+powers[1])))
+}
+
+#[cfg(target = "gpu")]
+pub fn table_round(_ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: u32, _ right: u32) -> [u32; 4]
+    uses (params: ReadBuffer<2, u32>) {
+    cached_region(B65536, start, group, step, lane, left, right)
+}
+
+#[cfg(target = "gpu")]
+pub fn large_round(_ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: u32, _ right: u32) -> [u32; 4]
+    uses (params: ReadBuffer<2, u32>) {
+    cached_region(MIXED22, start, group, step, lane, left, right)
 }
 
 // Check one nontrivial group at every legal position against the ordinary

@@ -5,6 +5,8 @@ fn main() {
     let dir = std::env::args().nth(1).unwrap();
     let wide = std::env::args().nth(2).as_deref() == Some("wide");
     let bounded = std::env::args().nth(2).as_deref() == Some("bounded");
+    let reverse = std::env::args().nth(2).as_deref() == Some("cooperative-reverse");
+    let cooperative = reverse || std::env::args().nth(2).as_deref() == Some("cooperative");
     let planned = std::env::args().nth(2).as_deref() == Some("planned");
     let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
     let a = pollster::block_on(instance.enumerate_adapters(Backends::VULKAN))
@@ -28,6 +30,9 @@ fn main() {
         ("mixed20", 1 << 20),
         ("mixed22", 1 << 22),
     ] {
+        if cooperative && !matches!(n.ilog2(), 16 | 22) {
+            continue;
+        }
         let code = std::fs::read_to_string(format!("{dir}/{name}.wgsl")).unwrap();
         // Diagnostic control only. Change just the provider body, leaving
         // the Fe schedule, field reduction and dispatch protocol intact.
@@ -62,17 +67,28 @@ fn main() {
         } else {
             code
         };
-        let module = d.create_shader_module(ShaderModuleDescriptor {
-            label: None,
-            source: ShaderSource::Wgsl(code.into()),
-        });
-        let pipe = d.create_compute_pipeline(&ComputePipelineDescriptor {
-            label: None,
-            layout: None,
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
+        let compile = |code: String| {
+            let module = d.create_shader_module(ShaderModuleDescriptor {
+                label: None,
+                source: ShaderSource::Wgsl(code.into()),
+            });
+            d.create_compute_pipeline(&ComputePipelineDescriptor {
+                label: None,
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let pipe = compile(code);
+        let tile = cooperative.then(|| {
+            let file = if n.ilog2() == 16 {
+                "cached"
+            } else {
+                "cached22"
+            };
+            compile(std::fs::read_to_string(format!("{dir}/{file}.wgsl")).unwrap())
         });
         let buf = |size, usage| {
             d.create_buffer(&BufferDescriptor {
@@ -88,7 +104,7 @@ fn main() {
                 BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
             )
         };
-        let group = |i, bs: &[&Buffer]| {
+        let bind = |pipe: &ComputePipeline, i, bs: &[&Buffer]| {
             d.create_bind_group(&BindGroupDescriptor {
                 label: None,
                 layout: &pipe.get_bind_group_layout(i),
@@ -102,6 +118,7 @@ fn main() {
                     .collect::<Vec<_>>(),
             })
         };
+        let group = |i, bs: &[&Buffer]| bind(&pipe, i, bs);
         let size = n as u64 * 4;
         let x = [storage(size + 4), storage(size + 4)];
         let params = storage(size + 8);
@@ -115,7 +132,13 @@ fn main() {
         });
         let resolve = buf(256, BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC);
         let read = buf(size + 256, BufferUsages::COPY_DST | BufferUsages::MAP_READ);
-        let command = if planned { 0xfffffffcu32 } else { u32::MAX };
+        let command = if cooperative {
+            0xfffffff8u32
+        } else if planned {
+            0xfffffffcu32
+        } else {
+            u32::MAX
+        };
         q.write_buffer(&cmd, 0, &command.to_le_bytes());
         let mut enc = d.create_command_encoder(&Default::default());
         {
@@ -125,12 +148,12 @@ fn main() {
             p.set_bind_group(1, &status[0], &[]);
             p.dispatch_workgroups(n / 128, 1, 1);
         }
-        if planned {
+        if planned || cooperative {
             enc.copy_buffer_to_buffer(&params, size + 4, &read, 0, 4);
             enc.copy_buffer_to_buffer(&flags[0], 0, &read, 4, 4);
         }
         q.submit([enc.finish()]);
-        let cuts = if planned {
+        let mut cuts = if planned || cooperative {
             read.slice(..).map_async(MapMode::Read, |r| r.unwrap());
             d.poll(PollType::wait_indefinitely()).unwrap();
             let view = read.slice(..).get_mapped_range();
@@ -138,20 +161,47 @@ fn main() {
             let radix = u32::from_le_bytes(view[..4].try_into().unwrap());
             drop(view);
             read.unmap();
-            assert!(matches!(radix, 2 | 4 | 16) && n.ilog2() % radix.ilog2() == 0);
-            vec![radix.ilog2()]
+            if cooperative {
+                let mut word = radix;
+                let mut steps = Vec::new();
+                while word != 0 {
+                    steps.push(match word & 3 {
+                        1 => 1,
+                        2 => 2,
+                        3 => 7,
+                        _ => panic!("bad tag"),
+                    });
+                    word >>= 2;
+                }
+                assert_eq!(steps.iter().sum::<u32>(), n.ilog2());
+                assert!(steps.contains(&7));
+                eprintln!("{name} CTFE {steps:?}");
+                vec![vec![2; n.ilog2() as usize / 2], steps]
+            } else {
+                assert!(matches!(radix, 2 | 4 | 16) && n.ilog2() % radix.ilog2() == 0);
+                vec![vec![radix.ilog2(); (n.ilog2() / radix.ilog2()) as usize]]
+            }
         } else {
-            vec![1, 2, 4]
+            [1, 2, 4]
+                .into_iter()
+                .filter(|cut| n.ilog2() % cut == 0)
+                .map(|cut| vec![cut; (n.ilog2() / cut) as usize])
+                .collect()
         };
         let layers = storage(4 * n.ilog2() as u64);
         for i in 0..n.ilog2() {
             q.write_buffer(&layers, 4 * i as u64, &i.to_le_bytes());
         }
-        for cut in cuts {
-            if n.ilog2() % cut != 0 {
-                continue;
-            }
-            let passes = n.ilog2() / cut;
+        if reverse {
+            cuts.reverse();
+        }
+        for steps in cuts {
+            let passes = steps.len() as u32;
+            let label = steps.iter().copied().max().unwrap();
+            // The current compact protocol has one radix word for all
+            // noncollective passes. Refuse a path requiring a mid-run change.
+            let cut = steps.iter().copied().find(|&w| w != 7).unwrap_or(1);
+            assert!(steps.iter().all(|&w| w == 7 || w == cut));
             // A table without a final radix word selects the unfused path.
             let params = if planned {
                 params.clone()
@@ -170,9 +220,27 @@ fn main() {
                 group(0, &[&x[1], &x[0], &params]),
             ];
 
-            for round in 0..=10 {
+            let tile_bindings = tile.as_ref().map(|t| {
+                let groups = [
+                    bind(t, 0, &[&x[0], &x[1], &params]),
+                    bind(t, 0, &[&x[1], &x[0], &params]),
+                ];
+                let status: Vec<_> = flags.iter().map(|f| bind(t, 1, &[f])).collect();
+                (t, groups, status)
+            });
+            let p = 2013265921u64;
+            for round in (if cooperative { -1i32 } else { 0 })..=10 {
                 let mut input = vec![1u32; n as usize];
-                if round == 0 {
+                // A dense geometric sequence checks every input address and
+                // every frequency independently of the FFT decomposition.
+                let mut power = 1u64;
+                if round == -1 {
+                    for x in &mut input {
+                        *x = power as u32;
+                        power = power * 2 % p;
+                    }
+                    assert_ne!(power, 1);
+                } else if round == 0 {
                     input[1] = 2;
                 }
                 let bytes = input
@@ -185,8 +253,17 @@ fn main() {
                     q.write_buffer(b, size, &0xdeadbeefu32.to_le_bytes())
                 }
                 let mut enc = d.create_command_encoder(&Default::default());
+                let mut begin = 0;
                 for i in 0..passes {
-                    enc.copy_buffer_to_buffer(&layers, (i * cut * 4) as u64, &params, 0, 4);
+                    let width = steps[i as usize];
+                    let (pipeline, groups, status, count) = if width == 7 {
+                        let (t, g, s) = tile_bindings.as_ref().unwrap();
+                        (*t, g, s, n / 128)
+                    } else {
+                        (&pipe, &groups, &status, n / (64 << width))
+                    };
+                    enc.copy_buffer_to_buffer(&layers, (begin * 4) as u64, &params, 0, 4);
+                    begin += width;
                     let mut p = enc.begin_compute_pass(&ComputePassDescriptor {
                         timestamp_writes: (i == 0 || i + 1 == passes).then_some(
                             ComputePassTimestampWrites {
@@ -197,10 +274,10 @@ fn main() {
                         ),
                         ..Default::default()
                     });
-                    p.set_pipeline(&pipe);
+                    p.set_pipeline(pipeline);
                     p.set_bind_group(0, &groups[(i % 2) as usize], &[]);
                     p.set_bind_group(1, &status[i as usize + 1], &[]);
-                    p.dispatch_workgroups(n / (64 << cut), 1, 1);
+                    p.dispatch_workgroups(count, 1, 1);
                 }
                 enc.resolve_query_set(&queries, 0..2, &resolve, 0);
                 enc.copy_buffer_to_buffer(&resolve, 0, &read, 0, 16);
@@ -222,25 +299,35 @@ fn main() {
                 for g in view[128..136].chunks_exact(4) {
                     assert_eq!(g, 0xdeadbeefu32.to_le_bytes());
                 }
-                let p = 2013265921u64;
                 let mut root = 31u64;
                 for _ in n.ilog2()..27 {
                     root = root * root % p;
                 }
                 root = (0..15).fold(1, |a, _| a * root % p);
-                let mut w = if round == 0 { 1 } else { 0 };
+                let mut w = if round <= 0 { 1 } else { 0 };
                 for (i, y) in view[256..].chunks_exact(4).enumerate() {
-                    assert_eq!(
-                        u32::from_le_bytes(y.try_into().unwrap()),
-                        if i == 0 { n + w as u32 } else { w as u32 },
-                        "{i}"
-                    );
+                    let value = u32::from_le_bytes(y.try_into().unwrap());
+                    if round == -1 {
+                        // (1 - 2*w^k) * F[k] = 1 - 2^n
+                        assert!((value as u64) < p);
+                        assert_eq!(
+                            value as u64 * (p + 1 - 2 * w % p) % p,
+                            (p + 1 - power) % p,
+                            "{i}"
+                        );
+                    } else {
+                        assert_eq!(value, if i == 0 { n + w as u32 } else { w as u32 }, "{i}");
+                    }
                     w = w * root % p;
                 }
                 drop(view);
                 read.unmap();
+                if round == -1 {
+                    eprintln!("{name} {label} dense verified {n}");
+                    continue;
+                }
                 println!(
-                    "{name} {cut} {round} {} {host}",
+                    "{name} {label} {round} {} {host}",
                     ticks as f64 * q.get_timestamp_period() as f64 / 1e6
                 );
             }

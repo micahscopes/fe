@@ -171,3 +171,28 @@ for (let i = offset; i < offset + 5; ++i)
     trials["cached@s" + "1".repeat(i) + "7" + "1".repeat(9-i)] = base
 await check(trials, 65536, 15, false, true, null, {cached})
 ```
+
+### Comparing cooperative Vulkan with native CUDA
+
+Build resident.rs with Rust 2024, wgpu 29 and pollster. Export the shaders
+from the full shapes_matrix tests to one directory. Supply that directory
+as the first argument, then use cooperative-reverse and cooperative in
+separate runs. Run the upstream sppark.cu fixture after each. Capture
+stdout and stderr separately as rtx-cooperative-reverse.log and .err,
+rtx-cooperative-reverse-cuda.log and .err, and the same names without
+-reverse. Run `python3 resident_report.py DIRECTORY` on those files.
+
+Both Fe runs compare the two-layer control with the Fe-generated tag
+sequence. Label 7 identifies a schedule containing a seven-layer region.
+The exact sequence appears on stderr. Before timing, the Vulkan fixture
+checks a dense geometric series by multiplying each output by its
+denominator. Both fixtures then check a perturbed vector in round zero
+and all coefficients of ten timed all-ones transforms. Both use forward,
+natural-order BabyBear transforms. Timestamps span the device transform
+and host times span upload through readback. Host synchronization and
+fault reporting differ. Timings exclude setup and reference checks.
+
+At depth 16 the measured AMD profile is reused unchanged on NVIDIA.
+At depth 22 the planner assigns unit cost to every legal pass as a
+minimum-pass experiment. The native host currently supports one ordinary
+radix per schedule plus cooperative regions. It rejects other mixtures.
