@@ -1,11 +1,12 @@
 use crate::analysis::HirAnalysisDb;
 use crate::analysis::semantic::{SemanticInstanceKey, instance::row_expansion_for_key};
+use crate::analysis::ty::corelib::resolve_lib_trait_path;
 use crate::analysis::ty::diagnostics::{BodyDiag, FuncBodyDiag};
-use crate::analysis::ty::effects::{EffectKeyKind, rows::RowKey};
+use crate::analysis::ty::effects::{EffectKeyKind, rows::RowExpansion};
 use crate::analysis::ty::trait_def::ImplementorOrigin;
 use crate::analysis::ty::trait_resolution::TraitSolveCx;
 use crate::analysis::ty::ty_check::{BodyOwner, Callable, EffectParamSite, TypedBody};
-use crate::analysis::ty::ty_def::{BorrowKind, ClosureDef, InvalidCause};
+use crate::analysis::ty::ty_def::{BorrowKind, ClosureDef, InvalidCause, TyId};
 use crate::hir_def::{
     Body, CallableDef, Cond, CondId, Expr, ExprId, Func, Partial, Pat, Stmt, StmtId,
 };
@@ -49,7 +50,7 @@ pub(crate) enum InstanceEffects<'db> {
     Pure,
     ImmutableProviders,
     Unsupported,
-    Abstract(RowKey<'db>),
+    Blocked(TyId<'db>),
 }
 
 /// Classify an instance's effects using the same row expansion as call
@@ -73,24 +74,58 @@ pub(crate) fn const_instance_effects<'db>(
     let Some(requirements) = requirements else {
         return InstanceEffects::Unsupported;
     };
-    let mut has_providers = requirements.iter().any(immutable_trait_provider);
+    let has_providers = requirements.iter().any(immutable_trait_provider);
     if requirements
         .iter()
         .any(|requirement| requirement.key.key_row().is_some())
     {
-        let expansion = row_expansion_for_key(db, key);
-        if let Some(&(_, row)) = expansion.abstract_rows.first() {
-            return InstanceEffects::Abstract(row);
-        }
-        if !expansion
+        return classify_expanded_effects(db, &row_expansion_for_key(db, key), has_providers);
+    }
+    provider_effects(has_providers)
+}
+
+fn classify_expanded_effects<'db>(
+    db: &'db dyn HirAnalysisDb,
+    expansion: &RowExpansion<'db>,
+    mut has_providers: bool,
+) -> InstanceEffects<'db> {
+    if expansion.instantiation_failed {
+        return InstanceEffects::Unsupported;
+    }
+    let mut dependency = None;
+    for row in expansion.abstract_rows.iter().map(|&(_, row)| row).chain(
+        expansion
             .components
             .iter()
-            .all(|component| immutable_trait_provider(&component.requirement))
-        {
+            .filter_map(|component| component.requirement.key.key_row()),
+    ) {
+        let Some(ty) = row
+            .inst
+            .args(db)
+            .iter()
+            .copied()
+            .chain(row.inst.assoc_type_bindings(db).values().copied())
+            .find(|ty| ty.has_param(db) || ty.has_var(db) || ty.has_projection(db))
+        else {
+            return InstanceEffects::Unsupported;
+        };
+        dependency.get_or_insert(ty);
+    }
+    for component in &expansion.components {
+        let requirement = &component.requirement;
+        if immutable_trait_provider(requirement) {
+            has_providers = true;
+        } else if requirement.is_mut || requirement.key.key_row().is_none() {
             return InstanceEffects::Unsupported;
         }
-        has_providers |= !expansion.components.is_empty();
     }
+    if let Some(dependency) = dependency {
+        return InstanceEffects::Blocked(dependency);
+    }
+    provider_effects(has_providers)
+}
+
+fn provider_effects<'db>(has_providers: bool) -> InstanceEffects<'db> {
     if has_providers {
         InstanceEffects::ImmutableProviders
     } else {
@@ -258,11 +293,26 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
             // A generated header still uses the trait declaration until its
             // members have been prepared.
             Some(method) if method.declared_only_impl().is_some() => Some(func),
-            Some(method) if matches!(method.origin(self.db), ImplementorOrigin::Assumption) => None,
-            Some(method) => method.body(),
-            None if callable.trait_inst().is_none() => Some(func),
-            None => None,
+            Some(method) if matches!(method.origin(self.db), ImplementorOrigin::Assumption) => self
+                .undecided_callable(func, callable)
+                .map(|nominal| method.body().unwrap_or(nominal)),
+            Some(method) => method
+                .body()
+                .or_else(|| self.undecided_callable(func, callable)),
+            _ => self.undecided_callable(func, callable),
         }
+    }
+
+    fn undecided_callable(&self, func: Func<'db>, callable: &Callable<'db>) -> Option<Func<'db>> {
+        // Only the canonical callable traits resolve constness at the use.
+        let defers = callable.trait_inst().is_some_and(|inst| {
+            ["core::functional::Fn", "core::functional::FnMut"]
+                .into_iter()
+                .any(|path| {
+                    resolve_lib_trait_path(self.db, func.scope(), path) == Some(inst.def(self.db))
+                })
+        });
+        (!defers).then_some(func)
     }
 
     fn check_call_target(&mut self, expr: ExprId) {
@@ -490,5 +540,76 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
                 self.check_match_pat(*rhs);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        analysis::ty::effects::rows::{RowComponentRequirement, RowPath},
+        test_db::{HirAnalysisTestDb, find_func},
+    };
+
+    #[test]
+    fn const_effects_distinguish_empty_failed_and_dependent_nested_rows() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "const_rows.fe".into(),
+            "const fn consume<F: Fn(u256) -> u256>() uses F::E {}",
+        );
+        let (module, _) = db.top_mod(file);
+        let func = find_func(&db, module, "consume");
+        let mut requirement = const_fn_requirements(&db, func, None)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let row = requirement.key.key_row().unwrap();
+        let mut expansion = RowExpansion::default();
+        assert!(matches!(
+            classify_expanded_effects(&db, &expansion, false),
+            InstanceEffects::Pure
+        ));
+        expansion.instantiation_failed = true;
+        assert!(matches!(
+            classify_expanded_effects(&db, &expansion, false),
+            InstanceEffects::Unsupported
+        ));
+        expansion.instantiation_failed = false;
+        expansion.abstract_rows.push((requirement.binding_idx, row));
+        let InstanceEffects::Blocked(direct) = classify_expanded_effects(&db, &expansion, false)
+        else {
+            panic!("expected the direct row to block on the generic parameter");
+        };
+        expansion.abstract_rows.clear();
+        let path = RowPath::entry(requirement.binding_idx);
+        expansion.components.push(RowComponentRequirement {
+            path: path.clone(),
+            requirement: requirement.clone(),
+        });
+        assert!(
+            matches!(classify_expanded_effects(&db, &expansion, false), InstanceEffects::Blocked(nested) if direct == nested)
+        );
+        let mut immutable = requirement.clone();
+        immutable.key = EffectRequirementKey::Trait(row.inst);
+        expansion.components[0].requirement = immutable;
+        assert!(matches!(
+            classify_expanded_effects(&db, &expansion, false),
+            InstanceEffects::ImmutableProviders
+        ));
+        expansion.components[0].requirement.key = EffectRequirementKey::Type(TyId::u256(&db));
+        assert!(matches!(
+            classify_expanded_effects(&db, &expansion, false),
+            InstanceEffects::Unsupported
+        ));
+        expansion.components[0].requirement = requirement.clone();
+        requirement.is_mut = true;
+        expansion
+            .components
+            .push(RowComponentRequirement { path, requirement });
+        assert!(matches!(
+            classify_expanded_effects(&db, &expansion, false),
+            InstanceEffects::Unsupported
+        ));
     }
 }

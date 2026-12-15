@@ -2402,6 +2402,7 @@ pub enum CodeData<'db> {
 pub struct ItemCode<'db> {
     data: CodeData<'db>,
     expanded_nodes: usize,
+    contains_scoped_bindings: bool,
 }
 
 impl<'db> ItemCode<'db> {
@@ -2418,6 +2419,7 @@ impl<'db> ItemCode<'db> {
         Self {
             data: CodeData::Empty { kind },
             expanded_nodes: 0,
+            contains_scoped_bindings: false,
         }
     }
 
@@ -2461,6 +2463,7 @@ impl<'db> ItemCode<'db> {
                 declaration,
             },
             expanded_nodes: 1,
+            contains_scoped_bindings: true,
         }
     }
 
@@ -2508,6 +2511,7 @@ impl<'db> ItemCode<'db> {
                 body: Box::new(self),
             },
             expanded_nodes,
+            contains_scoped_bindings: true,
         })
     }
 
@@ -2632,6 +2636,8 @@ impl<'db> ItemCode<'db> {
         ) {
             return Err(AppendError::Invalid("append requires list fragments"));
         }
+        let contains_scoped_bindings =
+            first.contains_scoped_bindings || second.contains_scoped_bindings;
         let expanded_nodes = first
             .expanded_nodes
             .saturating_add(second.expanded_nodes)
@@ -2654,6 +2660,7 @@ impl<'db> ItemCode<'db> {
             return Ok(Self {
                 data: CodeData::InitList(items),
                 expanded_nodes,
+                contains_scoped_bindings,
             });
         }
         let (first_parts, second_parts) = (first.list_parts(), second.list_parts());
@@ -2669,6 +2676,7 @@ impl<'db> ItemCode<'db> {
                 Ok(Self {
                     data: CodeData::Empty { kind },
                     expanded_nodes,
+                    contains_scoped_bindings,
                 })
             }
             1 => {
@@ -2692,6 +2700,7 @@ impl<'db> ItemCode<'db> {
                 Ok(Self {
                     data: CodeData::Concat { kind, parts },
                     expanded_nodes,
+                    contains_scoped_bindings,
                 })
             }
         }
@@ -2725,12 +2734,15 @@ impl<'db> ItemCode<'db> {
         let debit = meter
             .charge(expanded_nodes)
             .map_err(|_| AppendError::BudgetExceeded)?;
+        let contains_scoped_bindings =
+            list.contains_scoped_bindings || expr.contains_scoped_bindings;
         let items = existing
             .concat(&PersistentList::singleton(expr), debit)
             .map_err(|_| AppendError::Invalid(LIST_TOO_LONG))?;
         Ok(Self {
             data: CodeData::InitList(items),
             expanded_nodes,
+            contains_scoped_bindings,
         })
     }
 
@@ -2744,15 +2756,20 @@ impl<'db> ItemCode<'db> {
         if items.len() != count {
             return Err("initializer count does not match struct or tuple field count");
         }
-        let expanded_nodes = items
-            .iter()
-            .fold(1usize, |acc, item| acc.saturating_add(item.expanded_nodes));
+        let (expanded_nodes, contains_scoped_bindings) =
+            items.iter().fold((1usize, false), |(nodes, scoped), item| {
+                (
+                    nodes.saturating_add(item.expanded_nodes),
+                    scoped || item.contains_scoped_bindings,
+                )
+            });
         Ok(Self {
             data: CodeData::ConstructType {
                 ty,
                 inits: items.iter().cloned().collect(),
             },
             expanded_nodes,
+            contains_scoped_bindings,
         })
     }
 
@@ -2767,15 +2784,20 @@ impl<'db> ItemCode<'db> {
         if items.len() != count {
             return Err("initializer count does not match enum variant field count");
         }
-        let expanded_nodes = items
-            .iter()
-            .fold(1usize, |acc, item| acc.saturating_add(item.expanded_nodes));
+        let (expanded_nodes, contains_scoped_bindings) =
+            items.iter().fold((1usize, false), |(nodes, scoped), item| {
+                (
+                    nodes.saturating_add(item.expanded_nodes),
+                    scoped || item.contains_scoped_bindings,
+                )
+            });
         Ok(Self {
             data: CodeData::ConstructVariant {
                 variant,
                 inits: items.iter().cloned().collect(),
             },
             expanded_nodes,
+            contains_scoped_bindings,
         })
     }
 
@@ -2788,6 +2810,7 @@ impl<'db> ItemCode<'db> {
         Ok(Self {
             data: CodeData::TypePat { ty, slot },
             expanded_nodes: count.saturating_add(1),
+            contains_scoped_bindings: false,
         })
     }
 
@@ -2801,6 +2824,7 @@ impl<'db> ItemCode<'db> {
         Ok(Self {
             data: CodeData::VariantPat { variant, slot },
             expanded_nodes: count.saturating_add(1),
+            contains_scoped_bindings: false,
         })
     }
 
@@ -2813,6 +2837,7 @@ impl<'db> ItemCode<'db> {
         Ok(Self {
             data: CodeData::FieldBinding { field, slot },
             expanded_nodes: 1,
+            contains_scoped_bindings: false,
         })
     }
 
@@ -2853,12 +2878,13 @@ impl<'db> ItemCode<'db> {
                 elem_kinds: Box::new([]),
             },
             expanded_nodes: 0,
+            contains_scoped_bindings: false,
         };
         let mut rejected_operand = None;
         value
             .validate_with_site(db, &mut rejected_operand)
             .map_err(|reason| (rejected_operand, reason))?;
-        value.expanded_nodes = value
+        (value.expanded_nodes, value.contains_scoped_bindings) = value
             .expanded_node_count(db)
             .map_err(|reason| (None, reason))?;
         Ok(value)
@@ -2878,25 +2904,34 @@ impl<'db> ItemCode<'db> {
         Ok(self)
     }
 
+    pub(crate) fn contains_scoped_bindings(&self) -> bool {
+        self.contains_scoped_bindings
+    }
+
     pub(crate) fn expanded_nodes(&self) -> usize {
         self.expanded_nodes
     }
 
-    fn expanded_node_count(&self, db: &'db dyn HirAnalysisDb) -> Result<usize, &'static str> {
+    fn expanded_node_count(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Result<(usize, bool), &'static str> {
         match &self.data {
             CodeData::Template { holes, .. } => {
                 let own_nodes = self.syntax(db)?.syntax().descendants().count();
-                let nodes = holes
+                Ok(holes
                     .iter()
-                    .fold(own_nodes, |nodes, hole| match hole.value(db) {
-                        SemConstValue::ItemCode { code, .. } => {
-                            nodes.saturating_add(code.expanded_nodes())
+                    .fold((own_nodes, false), |(nodes, scoped), hole| {
+                        match hole.value(db) {
+                            SemConstValue::ItemCode { code, .. } => (
+                                nodes.saturating_add(code.expanded_nodes()),
+                                scoped || code.contains_scoped_bindings,
+                            ),
+                            _ => (nodes, scoped),
                         }
-                        _ => nodes,
-                    });
-                Ok(nodes)
+                    }))
             }
-            _ => Ok(self.expanded_nodes),
+            _ => Ok((self.expanded_nodes, self.contains_scoped_bindings)),
         }
     }
 

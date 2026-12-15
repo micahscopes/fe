@@ -184,9 +184,25 @@ fn lower_member_code<'db>(
             binder: ScopedBindingKind::Receiver,
             body,
         } if body.kind() == FrozenCodeKind::Item => {
+            let diagnostics_before = ctxt.diagnostics.len();
             ctxt.enter_scoped_binding(ScopedBindingKind::Receiver);
             lower_member_code(ctxt, body, lower);
-            ctxt.leave_scoped_binding();
+            if !ctxt.leave_scoped_binding() && ctxt.diagnostics.len() == diagnostics_before {
+                let range = ctxt
+                    .quote_frames
+                    .last()
+                    .map(|frame| frame.quote_range)
+                    .or_else(|| {
+                        ctxt.module_request
+                            .or(ctxt.derive_header)
+                            .map(RequestSite::display_range)
+                    })
+                    .unwrap_or_else(|| parser::TextRange::empty(0.into()));
+                ctxt.record_generation_error(
+                    range,
+                    "closed receiver binding did not declare a receiver arm parameter",
+                );
+            }
         }
         FrozenCode::Empty {
             kind: FrozenCodeKind::Item,

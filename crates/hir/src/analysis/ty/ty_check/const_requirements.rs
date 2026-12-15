@@ -259,7 +259,7 @@ pub enum EvaluationStop<'db> {
     StepLimit,
     RecursionLimit,
     RecursiveConst,
-    NonConstCall,
+    NonConstCall(Option<crate::hir_def::Func<'db>>),
     /// Evaluation reached a body that fails its semantic analysis.
     BodyCheck(SemanticDiagnosticId<'db>),
 }
@@ -272,7 +272,9 @@ impl<'db> RequirementFailure<'db> {
             InvalidCause::ConstEvalStepLimitExceeded { .. } => EvaluationStop::StepLimit,
             InvalidCause::ConstEvalRecursionLimitExceeded { .. } => EvaluationStop::RecursionLimit,
             InvalidCause::ConstEvalRecursiveConst { .. } => EvaluationStop::RecursiveConst,
-            InvalidCause::ConstEvalNonConstCall { .. } => EvaluationStop::NonConstCall,
+            InvalidCause::ConstEvalNonConstCall { implementation, .. } => {
+                EvaluationStop::NonConstCall(*implementation)
+            }
             InvalidCause::ConstEvalBodyCheck { diagnostic, .. } => {
                 EvaluationStop::BodyCheck(*diagnostic)
             }
