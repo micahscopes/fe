@@ -394,7 +394,7 @@ fn block_splice_declares(ctxt: &FileLowerCtxt<'_>, stmt: &ast::Stmt, name: &str)
 /// Whether the items that the item code `code` splices into a block include one
 /// that declares `name`, directly or through the item code it splices in turn.
 fn item_code_declares(ctxt: &FileLowerCtxt<'_>, code: &FrozenCode, name: &str) -> bool {
-    if let FrozenCode::BindReceiver { body } = code {
+    if let FrozenCode::BindScoped { body, .. } = code {
         return item_code_declares(ctxt, body, name);
     }
     if let FrozenCode::Concat {

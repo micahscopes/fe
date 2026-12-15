@@ -82,7 +82,7 @@ impl Seed for RecvArms {}
 impl Seed for Uses {}
 impl Seed for Stmts {}
 
-/// A scoped binding for a generated receiver pattern and its arm body.
+/// A scoped binding for a generated receiver parameter or statement local.
 pub struct ParamBinding {
     pat: Code<Pat>,
     expr: Code<Expr>,
@@ -91,12 +91,12 @@ pub struct ParamBinding {
 impl Copy for ParamBinding {}
 
 impl ParamBinding {
-    /// Declare the binding in the receiver pattern.
+    /// Declare the binding in a receiver pattern or a statement declaration.
     pub const fn pattern(self) -> Code<Pat> {
         self.pat
     }
 
-    /// Refer to the binding in the receiver body.
+    /// Refer to the binding where its declaration is in scope.
     pub const fn value(self) -> Code<Expr> {
         self.expr
     }
@@ -109,14 +109,26 @@ pub const fn bind_param<K, F: Fn(ParamBinding) -> Code<K>>(
     _ body: F,
 ) -> Code<K> uses F::E {
     let pat = open_recv_binding(label)
-    let expr = recv_binding_expr(pat)
-    close_recv_binding<K>(pat, body(ParamBinding { pat, expr }))
+    let expr = scoped_binding_expr(pat)
+    close_scoped_binding<K>(pat, body(ParamBinding { pat, expr }))
+}
+
+/// Bind one local declaration in the returned statements. Its initializer
+/// cannot name the binding. Use `var` in the quotation to make it mutable.
+pub const fn bind_local<F: Fn(ParamBinding) -> Code<Stmts>>(
+    _ label: Ident,
+    _ body: F,
+) -> Code<Stmts> uses F::E {
+    let pat = open_local_binding(label)
+    let expr = scoped_binding_expr(pat)
+    close_scoped_binding<Stmts>(pat, body(ParamBinding { pat, expr }))
 }
 
 extern {
     const fn open_recv_binding(_ label: Ident) -> Code<Pat>
-    const fn recv_binding_expr(_ pat: Code<Pat>) -> Code<Expr>
-    const fn close_recv_binding<K>(_ pat: Code<Pat>, _ result: Code<K>) -> Code<K>
+    const fn open_local_binding(_ label: Ident) -> Code<Pat>
+    const fn scoped_binding_expr(_ pat: Code<Pat>) -> Code<Expr>
+    const fn close_scoped_binding<K>(_ pat: Code<Pat>, _ result: Code<K>) -> Code<K>
 
     /// Check the half-open byte interval for one Fe identifier.
     pub const fn ident<const N: usize>(_ bytes: [u8; N], _ start: usize, _ end: usize) -> Ident

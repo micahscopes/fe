@@ -202,14 +202,22 @@ pub enum FrozenHoleValue {
     Code(FrozenCode),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum ScopedBindingKind {
+    Receiver,
+    Local,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FrozenCode {
-    /// A locally closed receiver binder. Its installation gets its own identity.
-    BindReceiver {
+    /// A locally closed binder. Its installation gets its own identity.
+    BindScoped {
+        binder: ScopedBindingKind,
         body: Box<FrozenCode>,
     },
-    /// A reference counted outward from the nearest enclosing `BindReceiver`.
-    ReceiverBinding {
+    /// A reference counted outward from the nearest enclosing `BindScoped`.
+    ScopedBinding {
+        binder: ScopedBindingKind,
         depth: usize,
         label: FrozenIdent,
         declaration: bool,
@@ -278,11 +286,11 @@ impl FrozenCode {
     pub fn kind(&self) -> FrozenCodeKind {
         match self {
             Self::Template { kind, .. } | Self::Empty { kind } | Self::Concat { kind, .. } => *kind,
-            Self::BindReceiver { body } => body.kind(),
-            Self::ReceiverBinding {
+            Self::BindScoped { body, .. } => body.kind(),
+            Self::ScopedBinding {
                 declaration: true, ..
             } => FrozenCodeKind::Pat,
-            Self::ReceiverBinding {
+            Self::ScopedBinding {
                 declaration: false, ..
             } => FrozenCodeKind::Expr,
             Self::InitList(_) => FrozenCodeKind::Init,

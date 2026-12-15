@@ -329,8 +329,9 @@ pub enum NumericExternIntrinsic {
 #[derive(Clone, Copy)]
 pub(crate) enum MetaExternIntrinsic {
     OpenRecvBinding,
-    RecvBindingExpr,
-    CloseRecvBinding,
+    OpenLocalBinding,
+    ScopedBindingExpr,
+    CloseScopedBinding,
     Ident,
     IdentOf,
     FieldName,
@@ -488,13 +489,17 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::Meta(
             MetaExternIntrinsic::OpenRecvBinding,
         ))
-    } else if lib_func_matches(db, func, "core::meta::recv_binding_expr") {
+    } else if lib_func_matches(db, func, "core::meta::open_local_binding") {
         Some(CtfeExternIntrinsic::Meta(
-            MetaExternIntrinsic::RecvBindingExpr,
+            MetaExternIntrinsic::OpenLocalBinding,
         ))
-    } else if lib_func_matches(db, func, "core::meta::close_recv_binding") {
+    } else if lib_func_matches(db, func, "core::meta::scoped_binding_expr") {
         Some(CtfeExternIntrinsic::Meta(
-            MetaExternIntrinsic::CloseRecvBinding,
+            MetaExternIntrinsic::ScopedBindingExpr,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::close_scoped_binding") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::CloseScopedBinding,
         ))
     } else if lib_func_matches(db, func, "core::meta::field_binding") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::FieldBinding))

@@ -5,7 +5,7 @@
 //! provenance for private and dependency definitions without exposing
 //! implementation sets or layout internals.
 
-use common::generation::RequestSite;
+use common::generation::{RequestSite, ScopedBindingKind};
 use common::persistent_list::{PersistentList, StepMeter};
 use num_bigint::Sign;
 use parser::ast::{self, prelude::*};
@@ -2340,11 +2340,13 @@ pub fn code_kind_from_ty<'db>(
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum CodeData<'db> {
-    BindReceiver {
+    BindScoped {
+        binder: ScopedBindingKind,
         token: usize,
         body: Box<ItemCode<'db>>,
     },
-    ReceiverBinding {
+    ScopedBinding {
+        binder: ScopedBindingKind,
         token: usize,
         label: IdentHandle<'db>,
         declaration: bool,
@@ -2418,11 +2420,11 @@ impl<'db> ItemCode<'db> {
             CodeData::Template { kind, .. }
             | CodeData::Empty { kind }
             | CodeData::Concat { kind, .. } => *kind,
-            CodeData::BindReceiver { body, .. } => body.kind(),
-            CodeData::ReceiverBinding {
+            CodeData::BindScoped { body, .. } => body.kind(),
+            CodeData::ScopedBinding {
                 declaration: true, ..
             } => FrozenCodeKind::Pat,
-            CodeData::ReceiverBinding {
+            CodeData::ScopedBinding {
                 declaration: false, ..
             } => FrozenCodeKind::Expr,
             CodeData::InitList(_) => FrozenCodeKind::Init,
@@ -2433,13 +2435,15 @@ impl<'db> ItemCode<'db> {
         }
     }
 
-    pub(crate) fn receiver_binding(
+    pub(crate) fn scoped_binding(
+        binder: ScopedBindingKind,
         token: usize,
         label: IdentHandle<'db>,
         declaration: bool,
     ) -> Self {
         Self {
-            data: CodeData::ReceiverBinding {
+            data: CodeData::ScopedBinding {
+                binder,
                 token,
                 label,
                 declaration,
@@ -2448,32 +2452,46 @@ impl<'db> ItemCode<'db> {
         }
     }
 
-    pub(crate) fn close_receiver(
+    pub(crate) fn close_scoped_binding(
         self,
         db: &'db dyn HirAnalysisDb,
+        binder: ScopedBindingKind,
         token: usize,
         active: &[usize],
     ) -> Result<Self, &'static str> {
         use common::generation::FrozenCodeKind;
-        if !matches!(self.kind(), FrozenCodeKind::Item | FrozenCodeKind::RecvArms) {
-            return Err("receiver binding callback must return Code<Item> or Code<RecvArms>");
+        match (binder, self.kind()) {
+            (ScopedBindingKind::Receiver, FrozenCodeKind::Item | FrozenCodeKind::RecvArms)
+            | (ScopedBindingKind::Local, FrozenCodeKind::Stmts) => {}
+            (ScopedBindingKind::Receiver, _) => {
+                return Err("receiver binding callback must return Code<Item> or Code<RecvArms>");
+            }
+            (ScopedBindingKind::Local, _) => {
+                return Err("local binding callback must return Code<Stmts>");
+            }
         }
         let mut declarations = 0;
-        self.visit_free_receiver_bindings(db, &mut |found, declaration| {
+        self.visit_free_scoped_bindings(db, &mut |found, declaration| {
             if !active.contains(&found) {
-                return Err("receiver binding escaped its callback");
+                return Err("scoped binding escaped its callback");
             }
             declarations += usize::from(found == token && declaration);
             Ok(())
         })?;
         if declarations != 1 {
-            return Err(
-                "callback must return exactly one declaring receiver pattern for its binding",
-            );
+            return Err(match binder {
+                ScopedBindingKind::Receiver => {
+                    "callback must return exactly one declaring receiver pattern for its binding"
+                }
+                ScopedBindingKind::Local => {
+                    "callback must return exactly one declaring local pattern for its binding"
+                }
+            });
         }
         let expanded_nodes = self.expanded_nodes.saturating_add(1);
         Ok(Self {
-            data: CodeData::BindReceiver {
+            data: CodeData::BindScoped {
+                binder,
                 token,
                 body: Box::new(self),
             },
@@ -2481,28 +2499,28 @@ impl<'db> ItemCode<'db> {
         })
     }
 
-    pub(crate) fn visit_free_receiver_bindings(
+    pub(crate) fn visit_free_scoped_bindings(
         &self,
         db: &'db dyn HirAnalysisDb,
         visit: &mut impl FnMut(usize, bool) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
-        self.visit_receiver_bindings(db, &mut Vec::new(), visit)
+        self.visit_scoped_bindings(db, &mut Vec::new(), visit)
     }
 
-    fn visit_receiver_bindings(
+    fn visit_scoped_bindings(
         &self,
         db: &'db dyn HirAnalysisDb,
         enclosing: &mut Vec<usize>,
         visit: &mut impl FnMut(usize, bool) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         match &self.data {
-            CodeData::BindReceiver { token, body } => {
+            CodeData::BindScoped { token, body, .. } => {
                 enclosing.push(*token);
-                let result = body.visit_receiver_bindings(db, enclosing, visit);
+                let result = body.visit_scoped_bindings(db, enclosing, visit);
                 enclosing.pop();
                 result?;
             }
-            CodeData::ReceiverBinding {
+            CodeData::ScopedBinding {
                 token, declaration, ..
             } if !enclosing.contains(token) => {
                 visit(*token, *declaration)?;
@@ -2510,18 +2528,18 @@ impl<'db> ItemCode<'db> {
             CodeData::Template { holes, .. } => {
                 for hole in holes.iter() {
                     if let SemConstValue::ItemCode { code, .. } = hole.value(db) {
-                        code.visit_receiver_bindings(db, enclosing, visit)?;
+                        code.visit_scoped_bindings(db, enclosing, visit)?;
                     }
                 }
             }
             CodeData::InitList(items) | CodeData::Concat { parts: items, .. } => {
                 for item in items.iter() {
-                    item.visit_receiver_bindings(db, enclosing, visit)?;
+                    item.visit_scoped_bindings(db, enclosing, visit)?;
                 }
             }
             CodeData::ConstructType { inits, .. } | CodeData::ConstructVariant { inits, .. } => {
                 for item in inits.iter() {
-                    item.visit_receiver_bindings(db, enclosing, visit)?;
+                    item.visit_scoped_bindings(db, enclosing, visit)?;
                 }
             }
             _ => {}
@@ -3094,14 +3112,20 @@ impl<'db> ItemCode<'db> {
     ) -> Result<common::generation::FrozenCode, &'static str> {
         use common::generation::{FrozenCode, FrozenHoleValue};
         match &self.data {
-            CodeData::BindReceiver { token, body } => {
+            CodeData::BindScoped {
+                binder,
+                token,
+                body,
+            } => {
                 let mut local = enclosing.to_vec();
                 local.push(*token);
-                Ok(FrozenCode::BindReceiver {
+                Ok(FrozenCode::BindScoped {
+                    binder: *binder,
                     body: Box::new(body.freeze_validated(db, header, requester, &local)?),
                 })
             }
-            CodeData::ReceiverBinding {
+            CodeData::ScopedBinding {
+                binder,
                 token,
                 label,
                 declaration,
@@ -3110,8 +3134,9 @@ impl<'db> ItemCode<'db> {
                     .iter()
                     .rev()
                     .position(|current| current == token)
-                    .ok_or("receiver binding escaped its callback")?;
-                Ok(FrozenCode::ReceiverBinding {
+                    .ok_or("scoped binding escaped its callback")?;
+                Ok(FrozenCode::ScopedBinding {
+                    binder: *binder,
                     depth,
                     label: label.freeze(db),
                     declaration: *declaration,
@@ -3310,8 +3335,8 @@ impl<'db> ItemCode<'db> {
     ) -> Result<(), &'static str> {
         use common::generation::FrozenCodeKind;
         match &self.data {
-            CodeData::BindReceiver { body, .. } => return body.validate(db),
-            CodeData::ReceiverBinding { label, .. } => return label.validate(db),
+            CodeData::BindScoped { body, .. } => return body.validate(db),
+            CodeData::ScopedBinding { label, .. } => return label.validate(db),
             CodeData::Empty { .. } => return Ok(()),
             // A fragment shared by several occurrences is checked once.
             CodeData::InitList(items) => {
