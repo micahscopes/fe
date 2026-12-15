@@ -846,13 +846,31 @@ impl<'db> LazyBodySpan<'db> {
     }
 }
 
-define_lazy_span_node!(
-    LazyContractFieldsSpan,
-    ast::ContractFields,
-    @idx {
-        (field, LazyFieldDefSpan),
+define_lazy_span_node!(LazyContractFieldsSpan, ast::ContractFields, @idx {});
+
+impl<'db> LazyContractFieldsSpan<'db> {
+    pub fn field(mut self, idx: usize) -> LazyFieldDefSpan<'db> {
+        use crate::hir_def::scope_graph::DeclarationElement;
+
+        fn f(origin: ResolvedOrigin, arg: LazyArg) -> ResolvedOrigin {
+            let LazyArg::DeclarationElement(DeclarationElement::Field(idx)) = arg else {
+                unreachable!()
+            };
+            origin.map(|node| {
+                ast::ContractFields::cast(node)?
+                    .into_iter()
+                    .nth(idx)
+                    .map(|field| field.syntax().clone().into())
+            })
+        }
+
+        self.0.push(LazyTransitionFn {
+            f,
+            arg: LazyArg::DeclarationElement(DeclarationElement::Field(idx)),
+        });
+        LazyFieldDefSpan(self.0)
     }
-);
+}
 
 define_lazy_span_node!(
     LazyContractInitSpan,

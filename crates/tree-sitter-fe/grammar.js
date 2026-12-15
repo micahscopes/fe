@@ -410,8 +410,7 @@ module.exports = grammar({
     contract_fields: $ => repeat1($._contract_field_item),
 
     _contract_field_item: $ => seq(
-      optional($.attribute_list),
-      $.record_field_def,
+      choice(seq(optional($.attribute_list), $.record_field_def), $._spread_quote_splice),
       optional(','),
     ),
 
@@ -477,7 +476,7 @@ module.exports = grammar({
 
     msg_variant_params: $ => seq(
       '{',
-      sepTrailing($.record_field_def, ','),
+      sepTrailing(choice($.record_field_def, $._spread_quote_splice), ','),
       '}',
     ),
 

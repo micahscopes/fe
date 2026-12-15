@@ -432,7 +432,7 @@ fn report_attr_misuse<'db>(
     let db = ctxt.db();
     ctxt.report(AttrMisuseError {
         kind,
-        file: ctxt.top_mod().file(db),
+        file: ctxt.syntax_top_mod().file(db),
         primary_range,
         attr_name,
         target: target.kind,

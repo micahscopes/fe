@@ -1002,7 +1002,7 @@ impl ToDoc for ast::ContractFields {
 
         for child in self.syntax().children_with_tokens() {
             let entry_doc = match child {
-                NodeOrToken::Node(node) => ast::RecordFieldDef::cast(node)
+                NodeOrToken::Node(node) => ast::DeclListElement::<ast::RecordFieldDef>::cast(node)
                     .map(|field| field.to_doc(ctx).append(alloc.text(","))),
                 NodeOrToken::Token(token) => match token.kind() {
                     SyntaxKind::Newline => {
@@ -2086,7 +2086,7 @@ impl ToDoc for ast::MsgVariantParams {
             self.syntax(),
             "{",
             "}",
-            ast::RecordFieldDef::cast,
+            ast::DeclListElement::<ast::RecordFieldDef>::cast,
             indent,
             true,
         )

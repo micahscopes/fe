@@ -24,7 +24,7 @@ use crate::analysis::ty::ty_error::diag_from_invalid_cause;
 use crate::analysis::{
     HirAnalysisDb, analysis_pass::ModuleAnalysisPass, diagnostics::DiagnosticVoucher,
 };
-use crate::hir_def::{ItemKind, Mod, Struct, TopLevelMod};
+use crate::hir_def::{ItemKind, Mod, Struct, TopLevelMod, scope_graph::DeclarationElement};
 use crate::lower::parse_file_impl;
 use crate::semantic::get_variant_selector_info;
 use crate::span::{DesugaredOrigin, HirOrigin, MsgDesugaredFocus};
@@ -67,6 +67,12 @@ fn check_msg_mod<'db>(
     msg_mod: Mod<'db>,
     ty_diags: &mut Vec<FuncBodyDiag<'db>>,
 ) -> Vec<Box<dyn DiagnosticVoucher + 'db>> {
+    let top_mod = top_mod
+        .scope_graph(db)
+        .quoted_top_mods
+        .get(&ItemKind::Mod(msg_mod))
+        .copied()
+        .unwrap_or(top_mod);
     let file = top_mod.file(db);
 
     let mut seen: FxHashMap<u32, (parser::TextRange, String)> = FxHashMap::default();
@@ -236,17 +242,23 @@ fn check_variant_field_abi_requirements<'db>(
             }
         };
 
-        let primary_range = msg_variant_field(db, top_mod, struct_, idx).map_or_else(
-            || msg_variant_focus_range(db, top_mod, struct_, MsgDesugaredFocus::Selector),
-            |field| {
-                field
+        let (file, primary_range) = msg_variant_field(db, top_mod, struct_, idx).map_or_else(
+            || {
+                (
+                    top_mod.file(db),
+                    msg_variant_focus_range(db, top_mod, struct_, MsgDesugaredFocus::Selector),
+                )
+            },
+            |(file, field)| {
+                let range = field
                     .ty()
-                    .map_or(field.syntax().text_range(), |ty| ty.syntax().text_range())
+                    .map_or(field.syntax().text_range(), |ty| ty.syntax().text_range());
+                (file, range)
             },
         );
         diags.push(Box::new(MsgDiagnostic {
             kind,
-            file: top_mod.file(db),
+            file,
             primary_range,
             secondary_range: None,
             variant_name: variant_name.to_string(),
@@ -323,9 +335,14 @@ fn check_variant_signature_types<'db>(
             .and_then(|field| field.name.to_opt())
             .map(|name| name.data(db).to_string())
             .unwrap_or_default();
-        let range = msg_variant_field(db, top_mod, struct_, idx).map_or_else(
-            || msg_variant_focus_range(db, top_mod, struct_, MsgDesugaredFocus::Selector),
-            |field| field.syntax().text_range(),
+        let (file, range) = msg_variant_field(db, top_mod, struct_, idx).map_or_else(
+            || {
+                (
+                    file,
+                    msg_variant_focus_range(db, top_mod, struct_, MsgDesugaredFocus::Selector),
+                )
+            },
+            |(file, field)| (file, field.syntax().text_range()),
         );
         diags.push(Box::new(MsgDiagnostic {
             kind: MsgDiagnosticKind::AbiTypeMismatch {
@@ -347,12 +364,26 @@ fn msg_variant_field<'db>(
     top_mod: TopLevelMod<'db>,
     struct_: Struct<'db>,
     field_idx: usize,
-) -> Option<ast::RecordFieldDef> {
+) -> Option<(common::file::File, ast::RecordFieldDef)> {
+    let owner = struct_.scope();
+    if let Some(syntax) = owner
+        .scope_graph(db)
+        .declaration_elements
+        .get(&(owner, DeclarationElement::Field(field_idx)))
+    {
+        let root = SyntaxNode::new_root(parse_file_impl(db, syntax.top_mod).root.clone());
+        let field = ast::RecordFieldDef::cast(syntax.node.try_to_node(&root)?)?;
+        return Some((syntax.top_mod.file(db), field));
+    }
     let (msg_ptr, variant_idx) = msg_origin_for_variant_struct(db, struct_)?;
     let root = SyntaxNode::new_root(parse_file_impl(db, top_mod).root.clone());
-    let msg_node = msg_ptr.to_node(&root);
+    let msg_node = msg_ptr
+        .syntax_node_ptr()
+        .try_to_node(&root)
+        .and_then(ast::Msg::cast)?;
     let variant = msg_node.variants()?.into_iter().nth(variant_idx)?;
-    variant.params()?.into_iter().nth(field_idx)
+    let field = variant.params()?.into_iter().nth(field_idx)?;
+    Some((top_mod.file(db), field))
 }
 
 fn msg_variant_structs<'db>(
@@ -378,7 +409,13 @@ fn msg_variant_focus_range<'db>(
     };
 
     let root = SyntaxNode::new_root(parse_file_impl(db, top_mod).root.clone());
-    let msg_node = msg_ptr.to_node(&root);
+    let Some(msg_node) = msg_ptr
+        .syntax_node_ptr()
+        .try_to_node(&root)
+        .and_then(ast::Msg::cast)
+    else {
+        return parser::TextRange::empty(0.into());
+    };
 
     if !matches!(focus, MsgDesugaredFocus::Selector) {
         return msg_node.syntax().text_range();

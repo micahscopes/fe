@@ -1642,7 +1642,9 @@ fn declaration_list_kind(kind: parser::SyntaxKind) -> Option<common::generation:
     use common::generation::FrozenCodeKind;
     Some(match kind {
         parser::SyntaxKind::FuncParamList => FrozenCodeKind::Params,
-        parser::SyntaxKind::RecordFieldDefList => FrozenCodeKind::Fields,
+        parser::SyntaxKind::RecordFieldDefList
+        | parser::SyntaxKind::ContractFields
+        | parser::SyntaxKind::MsgVariantParams => FrozenCodeKind::Fields,
         parser::SyntaxKind::VariantDefList => FrozenCodeKind::Variants,
         _ => return None,
     })
