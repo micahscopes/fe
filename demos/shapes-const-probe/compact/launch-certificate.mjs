@@ -1,0 +1,73 @@
+// Generate only closed data and proof applications. The candidate lower
+// bounds computed here are untrusted. Lean checks every offered edge.
+import {readFileSync} from 'node:fs'
+import {createHash} from 'node:crypto'
+import assert from 'node:assert/strict'
+
+const [file,receipt]=process.argv.slice(2)
+const bytes=readFileSync(file), raw=readFileSync(receipt)
+const source=readFileSync(new URL('src/lib.fe',import.meta.url),'utf8')
+const hash=data=>createHash('sha256').update(data).digest('hex')
+const rows=name=>JSON.parse(source.split('const '+name+':')[1].split('=')[1].split('\n]')[0].replace(/,\s*$/,'')+']')
+const regular=rows('INTERVALS'), tiles=rows('SEVEN')
+assert.equal(regular.length,16)
+assert.equal(tiles.length,10)
+const {setup,traces}=JSON.parse(raw)
+let log=[]
+const {instance:{exports:fe}}=await WebAssembly.instantiate(bytes,{env:{
+    sys_wasm_log_u64:x=>log.push(Number(x)),__fe_revert(){throw Error('trap')}
+}})
+const call=(entry,word,pass)=>{
+    log=[]
+    const count=fe[entry](word,pass,0,0xdeadbeef)>>>0
+    assert(count>0&&count<=16)
+    return [count,log]
+}
+const lean=JSON.stringify
+console.log("import Readers")
+console.log('-- Wasm',hash(bytes),'receipt',hash(raw),'Fe source',hash(source))
+console.log('open Readers Readers.Certificate\nset_option maxHeartbeats 4000000')
+for(const [entry,name] of Object.entries({cached_private:'cached@measured',cached_visible:'cached@exposed',
+        local_private:'b65536@measured',local_visible:'b65536@exposed'})){
+    const {command,schedule,steps}=setup[name]
+    const [count,init]=call(entry,0,-1)
+    assert.deepEqual(init,[command,65536,512])
+    assert.equal(count,steps.length)
+    const trace=steps.map((w,i)=>{
+        const [n,row]=call(entry,schedule,i)
+        assert.equal(n,count)
+        assert.equal(row[1],w)
+        return row
+    })
+    assert.deepEqual(traces[name],[...trace,...trace,...trace],entry+" differs from WebGPU calls")
+    const visible=name.endsWith('@exposed'), cached=name.startsWith('cached@')
+    const costs=regular.map((row,i)=>[...row,cached?(tiles[i]??0):0])
+    const gap=23642
+    const v=Array(17).fill(0)
+    for(let i=15;i>=0;i--){
+        const options=[1,2,4,7].map((w,j)=>{
+            const price=costs[i][j]
+            if(!price||i+w>16||(visible&&i===0&&w!==1))return Infinity
+            return price+(i+w===16?0:gap)+v[i+w]
+        })
+        v[i]=Math.min(...options)
+        assert(Number.isSafeInteger(v[i]))
+    }
+    const bad=trace.map(row=>row.slice())
+    bad[0][7]=visible?0:1
+    const wrong=v.slice()
+    wrong[0]++
+    console.log(`namespace ${entry}
+def prices : Profile := ⟨${lean(costs)}, ${gap}, ${visible}⟩
+def dual : List Nat := ${lean(v)}
+def launches : List (List Nat) := ${lean(trace)}
+theorem checked : valid prices dual 0 0 launches = true := by decide +kernel
+theorem best : Path (edge prices) 0 16 ${v[0]} ∧
+    ∀ alt, Path (edge prices) 0 16 alt → ${v[0]} ≤ alt :=
+  verified prices dual launches (by decide +kernel) rfl checked
+example : valid prices dual 0 0 ${lean(bad)} = false := by decide +kernel
+example : lower prices ${lean(wrong)} = false := by decide +kernel
+#print axioms checked
+#print axioms best
+end ${entry}`)
+}

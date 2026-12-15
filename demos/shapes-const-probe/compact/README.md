@@ -305,3 +305,51 @@ six-profile check.js receipt to compare the generated launch records
 against independently decoded hardware schedules. It also checks every
 output against the BigInt reference, then corrupts and shortens each
 readback. Neither check.js nor check-launch.mjs ships in the preview.
+
+### Replaying the graph and placement proofs
+
+From this directory, with Lean 4.35 and a writable scratch directory:
+
+```sh
+lean Layer.lean
+lean -o "$scratch/Readers.olean" Readers.lean
+LEAN_PATH="$scratch" lean verification/BrowserPlans.lean
+```
+
+Layer.graphToKernel and kernelToGraph show that the graph's region and
+local coordinates invert the slot embedding. sourceDecode reduces the
+shift and mask expression for a scratch read to a producer and output
+port. tileAtCut proves equality of values after every round for any pure
+butterfly family, including ones that depend on the global lower input
+index. tileResult specializes the final observation to the write address.
+Use depth 6 for 64 lanes, 128 words and seven rounds. These laws concern
+natural indices and completed snapshots. Device synchronization, fault
+handling, compiler correctness and the field transform itself have separate
+obligations.
+
+The four BrowserPlans certificates check all eight launch fields, including
+the requested first-layer publication, and prove minimum modeled cost under
+the supplied browser prices. The lower bound ranges over all legal widths,
+including the four-layer option pruned in the cooperative profile.
+The proofs use kernel reduction. Each example also checks rejection of an
+incorrect publication and of an overstated lower bound. These results do
+not establish which schedule is fastest on another device.
+
+To refresh the evidence, run tracePreview(html) from check-preview.js on
+a secure WebGPU test page and save the returned object as JSON. The test
+instruments a temporary copy of the local preview. It records binding
+identities, parameter writes, dispatch extents and publication choices
+after a successful readback. Run the following with the same Wasm file
+used to package the page.
+
+```sh
+node launch-certificate.mjs MODULE.wasm RECEIPT.json > "$scratch/Replay.lean"
+LEAN_PATH="$scratch" lean "$scratch/Replay.lean"
+```
+
+The generator compares the trace for each of three inputs with a fresh
+call to each Wasm export. Lean checks the resulting concrete data against
+the model. Receipt collection and extraction from Fe source are outside
+the proof. The fixture records SHA-256 hashes for the Wasm, receipt and
+compact src/lib.fe. Run the differential checker separately for output
+arithmetic and malformed responses.

@@ -111,3 +111,81 @@ theorem interior (d : Demand) (canCopy : Bool) (cost : Nat) :
 end Readers
 #print axioms Readers.joinMeaning
 #print axioms Readers.interior
+
+namespace Readers.Certificate
+
+/- The browser profile consists of 16 layers. Every row lists the prices
+   of widths 1, 2, 4 and 7. Zero means unavailable. The independent checker
+   includes width four even where Fe pruned it by dominance. -/
+structure Profile where
+  rows : List (List Nat)
+  gap : Nat
+  visible : Bool
+
+def widths := [1, 2, 4, 7]
+
+def available (p : Profile) (i w : Nat) : Nat :=
+  if i+w > 16 || (p.visible && i == 0 && w != 1) then 0
+  else (p.rows[i]?.getD [])[widths.idxOf w]?.getD 0
+
+def cost (p : Profile) (i w : Nat) :=
+  available p i w + if i+w == 16 then 0 else p.gap
+
+def edge (p : Profile) (i j c : Nat) :=
+  i < 16 ∧ ∃ w ∈ widths, available p i w ≠ 0 ∧ j = i+w ∧ c = cost p i w
+
+def value (v : List Nat) (i : Nat) := v[i]?.getD 0
+
+def lower (p : Profile) (v : List Nat) :=
+  (List.range 16).all fun i => widths.all fun w =>
+    available p i w == 0 || decide (value v i ≤ cost p i w + value v (i+w))
+
+theorem bound {p : Profile} {v : List Nat} (h : lower p v = true) :
+    ∀ i j c, edge p i j c → value v i ≤ c + value v j := by
+  intro i j c e
+  obtain ⟨hi, w, hw, nz, rfl, rfl⟩ := e
+  have hh := List.all_eq_true.mp (List.all_eq_true.mp h i (List.mem_range.mpr hi)) w hw
+  simpa [nz] using hh
+
+/-- The eight scalar fields emitted by the Wasm launch entry. -/
+def frame (p : Profile) (i w pass : Nat) : List Nat :=
+  [i, w, if w == 7 then 1 else 0,
+   if w == 7 then 512 else 1024 / 2^w, pass%2, 1-pass%2,
+   if w == 7 then 0 else 2^w,
+   if i+w == 16 then 2 else if p.visible && i == 0 then 1 else 0]
+
+def valid (p : Profile) (v : List Nat) (i pass : Nat) : List (List Nat) → Bool
+  | [] => i == 16
+  | row :: rows =>
+    let w := row[1]?.getD 0
+    decide (i < 16) && widths.contains w && available p i w != 0 &&
+      row == frame p i w pass &&
+      value v i == cost p i w + value v (i+w) &&
+      valid p v (i+w) (pass+1) rows
+
+theorem selected {p : Profile} {v : List Nat} (terminal : value v 16 = 0)
+    (rows : List (List Nat)) (i pass : Nat) (h : valid p v i pass rows = true) :
+    Path (fun a b c => edge p a b c ∧ value v a = c + value v b) i 16 (value v i) := by
+  induction rows generalizing i pass with
+  | nil =>
+    simp [valid] at h
+    subst i
+    rw [terminal]
+    exact .done 16
+  | cons row rows ih =>
+    simp only [valid, Bool.and_eq_true, decide_eq_true_eq, List.contains_iff_mem,
+      bne_iff_ne, beq_iff_eq] at h
+    obtain ⟨⟨⟨⟨⟨hi, hw⟩, nz⟩, _⟩, eq⟩, tail⟩ := h
+    rw [eq]
+    exact .step ⟨⟨hi, _, hw, nz, rfl, rfl⟩, eq⟩ (ih _ _ tail)
+
+/-- A checked launch trace realizes an optimum under this price table.
+    A tied path is allowed. This theorem makes no timing prediction. -/
+theorem verified (p : Profile) (v : List Nat) (rows : List (List Nat))
+    (lo : lower p v = true) (terminal : value v 16 = 0)
+    (ok : valid p v 0 0 rows = true) :
+    Path (edge p) 0 16 (value v 0) ∧ ∀ alt, Path (edge p) 0 16 alt → value v 0 ≤ alt :=
+  optimal (value v) (bound lo) terminal (selected terminal rows 0 0 ok)
+
+end Readers.Certificate
+#print axioms Readers.Certificate.verified

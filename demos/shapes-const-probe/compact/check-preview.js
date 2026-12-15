@@ -62,3 +62,64 @@ async function checkRefusal(html){
     }
     return results
 }
+
+// Observe a disposable copy of the bundle at the WebGPU call boundary.
+// Reconstruct launch fields from bindings and queue writes, independently
+// of the words array passed back by the Wasm entry.
+async function tracePreview(html) {
+    function inject(needle,replacement) {
+        if (html.split(needle).length!==2) throw Error('missing or ambiguous trace point '+needle)
+        html=html.replace(needle,()=>replacement)
+    }
+    inject('const bind=(pipeline,group,buffers)=>device.createBindGroup({',
+        `const bound=new WeakMap(), writes=new WeakMap()
+        const write=device.queue.writeBuffer.bind(device.queue)
+        const observe=(buffer,offset,data)=>{
+            write(buffer,offset,data)
+            if(data.length===1){
+                if(!writes.has(buffer))writes.set(buffer,new Map())
+                writes.get(buffer).set(offset,data[0])
+            }
+        }
+        const track=desc=>{
+            const group=device.createBindGroup(desc)
+            bound.set(group,desc.entries.map(e=>e.resource.buffer))
+            return group
+        }
+        const bind=(pipeline,group,buffers)=>track({`)
+    inject('device.queue.writeBuffer(buffer,offset,Uint32Array.of(value))',
+        'observe(buffer,offset,Uint32Array.of(value))')
+    inject('const setup={}', 'const setup={}, traces={}')
+    inject('const entry=fe[option.dataset.entry]',`const trace=traces[option.value]=[]
+            const entry=fe[option.dataset.entry]`)
+    inject('pass.setPipeline(pipelines[id])', `const used=pipelines[id]
+                pass.setPipeline(used)`)
+    inject('pass.dispatchWorkgroups(extent)',`const groupsX=extent
+                pass.dispatchWorkgroups(groupsX)`)
+    inject('return {fault,sentinel,value}',`
+                    const [src,dst,table]=bound.get(group)
+                    if (result!==dst || sentinel!==guard || fault!==0) throw Error('bad reply')
+                    if(table===params){
+                        const controls=writes.get(table)
+                        const kernel=pipelines.indexOf(used)
+                        const radix=kernel===1?0:controls.get(size+4)
+                        if(bytes!==(publication?size:0))throw Error('wrong readback size')
+                        trace.push([controls.get(0),kernel===1?7:Math.log2(radix),
+                            kernel,groupsX,buffers.indexOf(src),buffers.indexOf(dst),radix,publication])
+                    }else if(table!==config || writes.get(table).get(0)!==command ||
+                              groupsX!==512 || used!==pipelines[0]) throw Error('bad setup')
+                    return {fault,sentinel,value}`)
+    inject('return {draw,setup}', 'window.completed={setup,traces};return {draw,setup}')
+    const frame=document.createElement('iframe')
+    try{
+        frame.srcdoc=html
+        document.body.append(frame)
+        for(let t=0;t<240;t++){
+            await new Promise(resolve=>setTimeout(resolve,50))
+            if(frame.contentWindow.completed)return frame.contentWindow.completed
+            const status=frame.contentDocument.querySelector('#status')?.textContent
+            if(status?.startsWith('Unable'))throw Error(status)
+        }
+        throw Error('no completed run')
+    }finally{frame.remove()}
+}
