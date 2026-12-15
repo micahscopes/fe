@@ -103,12 +103,21 @@ impl<'db> Body<'db> {
     }
 
     pub(super) fn lower_ast_nameless(f_ctxt: &mut FileLowerCtxt<'db>, ast: ast::Expr) -> Self {
+        let body_kind = if f_ctxt.writer_side()
+            && ast.syntax().descendants().any(|node| {
+                node.kind() == parser::SyntaxKind::QuoteHoleExpr
+                    && f_ctxt.writer_hole(node.text_range()) != u16::MAX
+            }) {
+            BodyKind::QuoteTemplate
+        } else {
+            BodyKind::Anonymous
+        };
         Self::lower_ast_with_variant(
             f_ctxt,
             Some(ast),
             None,
             TrackedItemVariant::NamelessBody,
-            BodyKind::Anonymous,
+            body_kind,
         )
     }
 

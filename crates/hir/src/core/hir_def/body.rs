@@ -206,6 +206,8 @@ impl<'db> Body<'db> {
 pub enum BodyKind {
     FuncBody,
     Anonymous,
+    /// The writer-side form of a const expression that contains a quotation hole.
+    QuoteTemplate,
 }
 
 #[derive(Debug, Hash, Clone, PartialEq, Eq, SalsaValue)]

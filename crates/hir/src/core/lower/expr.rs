@@ -23,6 +23,11 @@ impl<'db> Expr<'db> {
                 let types = Self::lower_quote_types(ctxt, &quote);
                 Self::ItemQuote(holes, types)
             }
+            ast::ExprKind::QuoteHole(_) if ctxt.f_ctxt.writer_side() => {
+                // A const expression inside the written type template has no
+                // splice value until the template is instantiated.
+                return ctxt.push_invalid_expr(HirOrigin::raw(&ast));
+            }
             ast::ExprKind::QuoteHole(hole) => {
                 use common::generation::{FrozenHoleValue, FrozenScalar};
                 match ctxt.f_ctxt.current_hole(hole.syntax().text_range()) {

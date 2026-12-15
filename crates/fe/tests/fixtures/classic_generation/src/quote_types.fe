@@ -1,0 +1,235 @@
+//! Translate parsed Solidity types into checked Fe type quotations.
+
+use core::meta::{Code, Ty}
+use classic_sol_dsl::Span
+use classic_sol_dsl::{DataLoc, TypeArena, TypeNode, TypeTag}
+use std::abi::{Bytes, DynArray, DynString, FixedBytes}
+use std::abi::sol
+use std::evm::{Address, StorageMap}
+
+pub enum QuoteTypeErrorKind {
+    InvalidTypeId,
+    InvalidWidth,
+    InvalidArrayLength,
+    UnsupportedType,
+    UnsupportedStorageType,
+    UnsupportedMappingKey,
+}
+
+pub struct QuoteTypeError {
+    pub kind: QuoteTypeErrorKind,
+    pub span: Span,
+}
+
+/// The caller chooses where to place the type. Array and dynamic ABI types here
+/// describe values. A storage layout or a borrow cannot be inferred from them.
+pub const fn quote_type<const CAP: usize>(
+    _ arena: TypeArena<CAP>,
+    _ tid: u16,
+) -> Result<QuoteTypeError, Code<Ty>> {
+    quote_type_at(arena, tid as usize, Span::empty())
+}
+
+const fn quote_type_at<const CAP: usize>(
+    _ arena: TypeArena<CAP>,
+    _ index: usize,
+    _ enclosing: Span,
+) -> Result<QuoteTypeError, Code<Ty>> {
+    if index >= arena.count || index >= CAP {
+        return Result::Err(QuoteTypeError { kind: QuoteTypeErrorKind::InvalidTypeId, span: enclosing })
+    }
+    let node: TypeNode = arena.nodes[index]
+    let span = if node.span.len == 0 { enclosing } else { node.span }
+    if node.loc == DataLoc::Storage && node.tag != TypeTag::Mapping {
+        let span = type_span(arena, index, enclosing)
+        return Result::Err(QuoteTypeError { kind: QuoteTypeErrorKind::UnsupportedStorageType, span })
+    }
+
+    match node.tag {
+        TypeTag::Void => Result::Ok(quote type { () }),
+        TypeTag::Bool => Result::Ok(quote type { bool }),
+        TypeTag::Address => Result::Ok(quote type { Address }),
+        TypeTag::Uint => quote_unsigned(node.width, span),
+        TypeTag::Int => quote_signed(node.width, span),
+        TypeTag::BytesFixed => {
+            if node.width == 0 || node.width > 32 {
+                return Result::Err(QuoteTypeError { kind: QuoteTypeErrorKind::InvalidWidth, span })
+            }
+            let width = node.width as usize
+            Result::Ok(quote type { FixedBytes<{ ${width} }> })
+        }
+        TypeTag::DynBytes => Result::Ok(quote type { Bytes }),
+        TypeTag::DynString => Result::Ok(quote type { DynString }),
+        TypeTag::FixedArray | TypeTag::DynArray => {
+            let child = node.child0 as usize
+            if child >= index {
+                return Result::Err(QuoteTypeError { kind: QuoteTypeErrorKind::InvalidTypeId, span })
+            }
+            let elem = match quote_type_at(arena, child, span) {
+                Result::Ok(ty) => ty,
+                Result::Err(error) => return Result::Err(error),
+            }
+            if node.tag == TypeTag::DynArray {
+                return Result::Ok(quote type { DynArray<${elem}> })
+            }
+            if node.array_len == 0 || (node.array_len as u256) > (usize::max() as u256) {
+                let span = type_span(arena, index, enclosing)
+                return Result::Err(QuoteTypeError { kind: QuoteTypeErrorKind::InvalidArrayLength, span })
+            }
+            let length: usize = node.array_len.downcast_truncate()
+            Result::Ok(quote type { [${elem}; ${length}] })
+        }
+        TypeTag::Mapping => quote_mapping(arena, index, node, span),
+        TypeTag::AddressPayable | TypeTag::User | TypeTag::FnPtr => {
+            Result::Err(QuoteTypeError { kind: QuoteTypeErrorKind::UnsupportedType, span })
+        }
+    }
+}
+
+/// The current parser omits spans on array nodes. Use the element type's span
+/// for a fault on that array when it is available.
+const fn type_span<const CAP: usize>(_ arena: TypeArena<CAP>, _ index: usize, _ enclosing: Span) -> Span {
+    var current = index
+    loop {
+        let node = arena.nodes[current]
+        if node.span.len != 0 {
+            return node.span
+        }
+        if node.tag != TypeTag::FixedArray && node.tag != TypeTag::DynArray {
+            return enclosing
+        }
+        let child = node.child0 as usize
+        if child >= current {
+            return enclosing
+        }
+        current = child
+    }
+}
+
+const fn quote_mapping<const CAP: usize>(
+    _ arena: TypeArena<CAP>,
+    _ index: usize,
+    _ node: TypeNode,
+    _ span: Span,
+) -> Result<QuoteTypeError, Code<Ty>> {
+    if node.loc == DataLoc::Memory || node.loc == DataLoc::Calldata {
+        return Result::Err(QuoteTypeError { kind: QuoteTypeErrorKind::UnsupportedType, span })
+    }
+    let key = node.child0 as usize
+    let value = node.child1 as usize
+    if key >= index || value >= index {
+        return Result::Err(QuoteTypeError { kind: QuoteTypeErrorKind::InvalidTypeId, span })
+    }
+
+    // Only these types have std StorageKey encodings matching Solidity.
+    let key_node = arena.nodes[key]
+    let valid_key = match key_node.tag {
+        TypeTag::Address | TypeTag::Bool => true,
+        TypeTag::Int | TypeTag::Uint => native_int_width(key_node.width),
+        _ => false,
+    }
+    if !valid_key {
+        let key_span = type_span(arena, key, span)
+        return Result::Err(QuoteTypeError { kind: QuoteTypeErrorKind::UnsupportedMappingKey, span: key_span })
+    }
+    let k = match quote_type_at(arena, key, span) {
+        Result::Ok(ty) => ty,
+        Result::Err(error) => return Result::Err(error),
+    }
+
+    let value_node = arena.nodes[value]
+    let supported_value = match value_node.tag {
+        TypeTag::Address | TypeTag::Bool | TypeTag::Mapping => true,
+        TypeTag::Int | TypeTag::Uint => native_int_width(value_node.width),
+        _ => false,
+    }
+    if !supported_value {
+        let value_span = type_span(arena, value, span)
+        return Result::Err(QuoteTypeError { kind: QuoteTypeErrorKind::UnsupportedStorageType, span: value_span })
+    }
+    let v = match quote_type_at(arena, value, span) {
+        Result::Ok(ty) => ty,
+        Result::Err(error) => return Result::Err(error),
+    }
+    Result::Ok(quote type { StorageMap<${k}, ${v}> })
+}
+
+const fn native_int_width(_ width: u16) -> bool {
+    width == 8 || width == 16 || width == 32 || width == 64 || width == 128 || width == 256
+}
+
+const fn quote_unsigned(_ width: u16, _ span: Span) -> Result<QuoteTypeError, Code<Ty>> {
+    match width {
+        8 => Result::Ok(quote type { u8 }),
+        16 => Result::Ok(quote type { u16 }),
+        24 => Result::Ok(quote type { sol::Uint24 }),
+        32 => Result::Ok(quote type { u32 }),
+        40 => Result::Ok(quote type { sol::Uint40 }),
+        48 => Result::Ok(quote type { sol::Uint48 }),
+        56 => Result::Ok(quote type { sol::Uint56 }),
+        64 => Result::Ok(quote type { u64 }),
+        72 => Result::Ok(quote type { sol::Uint72 }),
+        80 => Result::Ok(quote type { sol::Uint80 }),
+        88 => Result::Ok(quote type { sol::Uint88 }),
+        96 => Result::Ok(quote type { sol::Uint96 }),
+        104 => Result::Ok(quote type { sol::Uint104 }),
+        112 => Result::Ok(quote type { sol::Uint112 }),
+        120 => Result::Ok(quote type { sol::Uint120 }),
+        128 => Result::Ok(quote type { u128 }),
+        136 => Result::Ok(quote type { sol::Uint136 }),
+        144 => Result::Ok(quote type { sol::Uint144 }),
+        152 => Result::Ok(quote type { sol::Uint152 }),
+        160 => Result::Ok(quote type { sol::Uint160 }),
+        168 => Result::Ok(quote type { sol::Uint168 }),
+        176 => Result::Ok(quote type { sol::Uint176 }),
+        184 => Result::Ok(quote type { sol::Uint184 }),
+        192 => Result::Ok(quote type { sol::Uint192 }),
+        200 => Result::Ok(quote type { sol::Uint200 }),
+        208 => Result::Ok(quote type { sol::Uint208 }),
+        216 => Result::Ok(quote type { sol::Uint216 }),
+        224 => Result::Ok(quote type { sol::Uint224 }),
+        232 => Result::Ok(quote type { sol::Uint232 }),
+        240 => Result::Ok(quote type { sol::Uint240 }),
+        248 => Result::Ok(quote type { sol::Uint248 }),
+        256 => Result::Ok(quote type { u256 }),
+        _ => Result::Err(QuoteTypeError { kind: QuoteTypeErrorKind::InvalidWidth, span }),
+    }
+}
+
+const fn quote_signed(_ width: u16, _ span: Span) -> Result<QuoteTypeError, Code<Ty>> {
+    match width {
+        8 => Result::Ok(quote type { i8 }),
+        16 => Result::Ok(quote type { i16 }),
+        24 => Result::Ok(quote type { sol::Int24 }),
+        32 => Result::Ok(quote type { i32 }),
+        40 => Result::Ok(quote type { sol::Int40 }),
+        48 => Result::Ok(quote type { sol::Int48 }),
+        56 => Result::Ok(quote type { sol::Int56 }),
+        64 => Result::Ok(quote type { i64 }),
+        72 => Result::Ok(quote type { sol::Int72 }),
+        80 => Result::Ok(quote type { sol::Int80 }),
+        88 => Result::Ok(quote type { sol::Int88 }),
+        96 => Result::Ok(quote type { sol::Int96 }),
+        104 => Result::Ok(quote type { sol::Int104 }),
+        112 => Result::Ok(quote type { sol::Int112 }),
+        120 => Result::Ok(quote type { sol::Int120 }),
+        128 => Result::Ok(quote type { i128 }),
+        136 => Result::Ok(quote type { sol::Int136 }),
+        144 => Result::Ok(quote type { sol::Int144 }),
+        152 => Result::Ok(quote type { sol::Int152 }),
+        160 => Result::Ok(quote type { sol::Int160 }),
+        168 => Result::Ok(quote type { sol::Int168 }),
+        176 => Result::Ok(quote type { sol::Int176 }),
+        184 => Result::Ok(quote type { sol::Int184 }),
+        192 => Result::Ok(quote type { sol::Int192 }),
+        200 => Result::Ok(quote type { sol::Int200 }),
+        208 => Result::Ok(quote type { sol::Int208 }),
+        216 => Result::Ok(quote type { sol::Int216 }),
+        224 => Result::Ok(quote type { sol::Int224 }),
+        232 => Result::Ok(quote type { sol::Int232 }),
+        240 => Result::Ok(quote type { sol::Int240 }),
+        248 => Result::Ok(quote type { sol::Int248 }),
+        256 => Result::Ok(quote type { i256 }),
+        _ => Result::Err(QuoteTypeError { kind: QuoteTypeErrorKind::InvalidWidth, span }),
+    }
+}
