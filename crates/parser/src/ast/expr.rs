@@ -1422,6 +1422,18 @@ impl QuoteExpr {
         support::child(self.syntax())
     }
 
+    pub fn param_list(&self) -> Option<super::FuncParamList> {
+        support::child(self.syntax())
+    }
+
+    pub fn field_list(&self) -> Option<super::RecordFieldDefList> {
+        support::child(self.syntax())
+    }
+
+    pub fn variant_list(&self) -> Option<super::VariantDefList> {
+        support::child(self.syntax())
+    }
+
     /// Whether this is `quote type { .. }`.
     pub fn is_type_quote(&self) -> bool {
         support::token(self.syntax(), SK::TypeKw).is_some()

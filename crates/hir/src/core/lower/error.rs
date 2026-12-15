@@ -90,19 +90,21 @@ pub(super) fn lower_error_struct<'db>(
     let where_clause =
         crate::hir_def::WhereClauseId::lower_ast_opt(builder.ctxt(), ast.where_clause());
 
-    let parsed_fields = parse_error_fields(builder.ctxt(), &ast, struct_name.as_deref());
-
-    let fields_hir = FieldDefListId::new(db, parsed_fields.hir_fields);
-
-    let name_ident = IdentId::lower_token_partial(builder.ctxt(), struct_name_token);
-
-    let struct_ = builder.struct_item(
+    let name_ident = builder
+        .ctxt()
+        .lower_name(struct_name_token, ast.name_hole());
+    let struct_name = name_ident.to_opt().map(|name| name.data(db).to_string());
+    let (struct_, parsed_fields) = builder.struct_item_with_fields(
         name_ident,
         attributes,
         vis,
         generic_params,
         where_clause,
-        fields_hir,
+        |ctxt| {
+            let mut parsed_fields = parse_error_fields(ctxt, &ast, struct_name.as_deref());
+            let fields = FieldDefListId::new(db, std::mem::take(&mut parsed_fields.hir_fields));
+            (fields, parsed_fields)
+        },
     );
 
     // Generate trait impls only when the struct is well-formed
@@ -181,7 +183,6 @@ fn parse_error_fields<'db>(
     struct_name: Option<&str>,
 ) -> ParsedErrorFields<'db> {
     let db = ctxt.db();
-    let file = ctxt.top_mod().file(db);
 
     let mut hir_fields = Vec::new();
     let mut field_type_paths = Vec::new();
@@ -197,44 +198,53 @@ fn parse_error_fields<'db>(
         };
     };
 
-    for field in fields {
-        super::item::report_unsupported_field_mut(ctxt, &field, "error field");
-        let attrs = AttrListId::lower_ast_opt(ctxt, field.attr_list());
-        let name_tok = field.name();
-        let name_ident = IdentId::lower_token_partial(ctxt, name_tok.clone());
-        let ty_ref = TypeId::lower_ast_partial(ctxt, field.ty());
-        let vis = super::lower_field_visibility(&field);
+    super::generated::lower_declaration_elements(
+        ctxt,
+        fields.syntax(),
+        common::generation::FrozenCodeKind::Fields,
+        &mut |ctxt, field: ast::RecordFieldDef| {
+            ctxt.record_declaration_element(
+                crate::hir_def::scope_graph::DeclarationElement::Field(hir_fields.len()),
+                field.syntax(),
+            );
+            super::item::report_unsupported_field_mut(ctxt, &field, "error field");
+            let attrs = AttrListId::lower_ast_opt(ctxt, field.attr_list());
+            let name_tok = field.name();
+            let name_ident = ctxt.lower_name(name_tok.clone(), field.name_hole());
+            let ty_ref = TypeId::lower_ast_partial(ctxt, field.ty());
+            let vis = super::lower_field_visibility(&field);
 
-        hir_fields.push(FieldDef::new(attrs, name_ident, ty_ref, vis, false, false));
+            hir_fields.push(FieldDef::new(attrs, name_ident, ty_ref, vis, false, false));
 
-        let (Some(name_ident), Some(ty)) = (name_ident.to_opt(), ty_ref.to_opt()) else {
-            is_valid = false;
-            continue;
-        };
+            let (Some(name_ident), Some(ty)) = (name_ident.to_opt(), ty_ref.to_opt()) else {
+                is_valid = false;
+                return;
+            };
 
-        let TypeKind::Path(Partial::Present(path)) = ty.data(db) else {
-            ctxt.report(AbiFieldDiagnostic {
-                kind: if matches!(ty.data(db), TypeKind::Array(..)) {
-                    AbiFieldDiagnosticKind::UnsupportedArray
-                } else {
-                    AbiFieldDiagnosticKind::Unsupported
-                },
-                context: AbiFieldContext::Error,
-                ty: ty.pretty_print(db),
-                file,
-                primary_range: field
-                    .ty()
-                    .map_or_else(|| field.syntax().text_range(), |t| t.syntax().text_range()),
-                struct_name: struct_name.map(|s| s.to_string()),
-                field_name: name_tok.map(|n| n.text().to_string()),
-            });
-            is_valid = false;
-            continue;
-        };
+            let TypeKind::Path(Partial::Present(path)) = ty.data(db) else {
+                ctxt.report(AbiFieldDiagnostic {
+                    kind: if matches!(ty.data(db), TypeKind::Array(..)) {
+                        AbiFieldDiagnosticKind::UnsupportedArray
+                    } else {
+                        AbiFieldDiagnosticKind::Unsupported
+                    },
+                    context: AbiFieldContext::Error,
+                    ty: ty.pretty_print(db),
+                    file: ctxt.syntax_top_mod().file(db),
+                    primary_range: field
+                        .ty()
+                        .map_or_else(|| field.syntax().text_range(), |t| t.syntax().text_range()),
+                    struct_name: struct_name.map(|s| s.to_string()),
+                    field_name: name_tok.map(|n| n.text().to_string()),
+                });
+                is_valid = false;
+                return;
+            };
 
-        field_type_paths.push(*path);
-        field_specs.push((name_ident, ty));
-    }
+            field_type_paths.push(*path);
+            field_specs.push((name_ident, ty));
+        },
+    );
 
     ParsedErrorFields {
         hir_fields,

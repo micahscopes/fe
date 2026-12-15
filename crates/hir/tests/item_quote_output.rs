@@ -1,6 +1,6 @@
 use common::{
     InputDb,
-    generation::{FrozenCode, FrozenCodeKind, FrozenGenerationRequest},
+    generation::{FrozenCode, FrozenCodeKind, FrozenGenerationRequest, RequestSite},
     ingot::Stage,
 };
 use fe_hir::{
@@ -76,10 +76,11 @@ fn prepare_single_db(db: &mut HirAnalysisTestDb, file: common::file::File) {
     );
     let header_range = derive_header_range(db, input_mod);
     let frozen_body = code.freeze(db, Some(impl_scope)).unwrap();
+    drop(outcome);
     let url = file.url(db).unwrap();
     let plan = FrozenGenerationRequest::complete(
         url.clone(),
-        header_range,
+        RequestSite::Header(header_range),
         FrozenCode::Empty {
             kind: FrozenCodeKind::Item,
         },
@@ -274,7 +275,7 @@ const CHECK: u256 = <Target as Out>::GENERATED
         std::slice::from_ref(&url),
         &[FrozenGenerationRequest::with_interface(
             url.clone(),
-            header_range,
+            RequestSite::Header(header_range),
             frozen_iface.clone(),
         )],
     );
@@ -313,7 +314,7 @@ const CHECK: u256 = <Target as Out>::GENERATED
         std::slice::from_ref(&url),
         &[FrozenGenerationRequest::complete(
             url.clone(),
-            header_range,
+            RequestSite::Header(header_range),
             frozen_iface,
             frozen_body,
         )],
@@ -409,7 +410,7 @@ impl Out for Pair with (Inspect)
         std::slice::from_ref(&url),
         &[FrozenGenerationRequest::complete(
             url.clone(),
-            header_range,
+            RequestSite::Header(header_range),
             FrozenCode::Empty {
                 kind: FrozenCodeKind::Item,
             },
@@ -434,7 +435,7 @@ impl Out for Pair with (Inspect)
         std::slice::from_ref(&url),
         &[FrozenGenerationRequest::with_interface(
             url.clone(),
-            header_range,
+            RequestSite::Header(header_range),
             fn_code,
         )],
     );
@@ -455,7 +456,7 @@ impl Out for Pair with (Inspect)
         std::slice::from_ref(&url),
         &[FrozenGenerationRequest::complete(
             url.clone(),
-            header_range,
+            RequestSite::Header(header_range),
             FrozenCode::Empty {
                 kind: FrozenCodeKind::Item,
             },

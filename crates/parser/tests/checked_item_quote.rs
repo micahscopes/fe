@@ -109,18 +109,13 @@ fn caller() -> u256 {
 }
 
 #[test]
-fn quoted_item_whitelist_does_not_restrict_ordinary_local_declarations() {
+fn quoted_items_and_ordinary_local_declarations_share_item_grammar() {
     let nested = "const fn make() { quote { fn generated() { trait Local { const VALUE: u256 }\n impl Local for Pair { const VALUE: u256 = 7 } } } }";
     let (_, errors) = parse_source_file(nested, RecoveryMode::NoRecover);
     assert!(errors.is_empty(), "{errors:?}");
     let root_trait = "const fn make() { quote { trait Local { const VALUE: u256 } } }";
-    let (_, errors) = parse_source_file(root_trait, RecoveryMode::Recover);
-    assert!(
-        errors.iter().any(|error| error
-            .msg()
-            .contains("only functions, constants, types and impls can be quoted")),
-        "{errors:?}"
-    );
+    let (_, errors) = parse_source_file(root_trait, RecoveryMode::NoRecover);
+    assert!(errors.is_empty(), "{errors:?}");
     // An associated type member is quotable; its destination admits it.
     let member_type = "const fn make() { quote { type Unit = u256\n const fn f() {} } }";
     let (_, errors) = parse_source_file(member_type, RecoveryMode::NoRecover);
@@ -377,8 +372,170 @@ fn an_import_may_open_a_quoted_expression_block() {
     }
     // A quote of imports and items stays an item quote.
     let source = "const fn items() { quote {\n use m::a\n fn f() {}\n } }";
-    let (green, _) = parse_source_file(source, RecoveryMode::Recover);
+    let (green, errors) = parse_source_file(source, RecoveryMode::Recover);
+    assert!(errors.is_empty(), "{errors:?}");
     let root = SyntaxNode::new_root(green);
     let quote = root.descendants().find_map(QuoteExpr::cast).unwrap();
     assert!(quote.item_list().is_some());
+}
+
+#[test]
+fn item_quote_declarations_signatures_and_identifier_holes() {
+    use fe_parser::SyntaxKind;
+    use fe_parser::ast::{
+        CallArg, Enum, Func, FuncParam, Mod, PathSegment, Struct, Trait, TypeAlias,
+    };
+
+    let source = r#"const fn provider() {
+    let decls = quote {
+        pub struct ${record} { pub ${field}: u256 }
+        pub enum ${choice} { ${variant}, Named { ${field}: u256 } }
+        pub type ${alias} = ${record}
+        pub mod ${child} {
+            pub fn make(_ ${param}: u256) -> super::${record} {
+                super::${record} { ${field}: ${param} }
+            }
+        }
+        pub trait ${interface} {
+            type ${assoc}
+            shape ${args}
+            ${members}
+            const fn ${method}(self, _ ${param}: ${ty}) -> ${ret}
+        }
+        impl ${record} {
+            fn call(self, ${param}: u256) {
+                let ${choice}::${variant} = input
+                match input { ${choice}::${variant} => () }
+                invoke(${label}: ${param})
+            }
+        }
+        use m::n
+        extern { fn external() }
+    }
+    let required = quote {
+        fn ${another}(self, _ ${param}: u256)
+        type ${required_type}: Bound
+        uses ${required_effect}
+        fn with_bounds(self) where ${record}: Bound
+        ${members}
+        fn on_next_line()
+            -> u256
+        { 1 }
+    }
+}"#;
+    let (green, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+    assert!(errors.is_empty(), "{errors:?}");
+    let root = SyntaxNode::new_root(green);
+    assert_eq!(root.to_string(), source);
+    assert!(
+        root.descendants()
+            .all(|node| node.kind() != SyntaxKind::Error)
+    );
+    let mut quotes = root.descendants().filter_map(QuoteExpr::cast);
+    let items = quotes.next().unwrap().item_list().unwrap();
+    assert_eq!(items.clone().into_iter().count(), 8);
+    assert!(
+        items
+            .syntax()
+            .descendants()
+            .find_map(Struct::cast)
+            .unwrap()
+            .name_hole()
+            .is_some()
+    );
+    assert!(
+        items
+            .syntax()
+            .descendants()
+            .find_map(Enum::cast)
+            .unwrap()
+            .name_hole()
+            .is_some()
+    );
+    assert!(
+        items
+            .syntax()
+            .descendants()
+            .find_map(TypeAlias::cast)
+            .unwrap()
+            .name_hole()
+            .is_some()
+    );
+    assert!(
+        items
+            .syntax()
+            .descendants()
+            .find_map(Mod::cast)
+            .unwrap()
+            .name_hole()
+            .is_some()
+    );
+    let trait_ = items.syntax().descendants().find_map(Trait::cast).unwrap();
+    assert!(trait_.name_hole().is_some());
+    let method = trait_.syntax().descendants().find_map(Func::cast).unwrap();
+    assert!(method.body().is_none());
+    let parameter = method
+        .syntax()
+        .descendants()
+        .filter_map(FuncParam::cast)
+        .nth(1)
+        .unwrap();
+    assert!(parameter.name_hole().is_some());
+    assert!(parameter.name().is_none());
+    assert!(parameter.is_label_suppressed());
+    assert_eq!(
+        items
+            .syntax()
+            .descendants()
+            .filter_map(PathSegment::cast)
+            .filter(|segment| segment.name_hole().is_some())
+            .count(),
+        6
+    );
+    assert!(
+        items
+            .syntax()
+            .descendants()
+            .find_map(CallArg::cast)
+            .unwrap()
+            .label_hole()
+            .is_some()
+    );
+    let members = quotes.next().unwrap().item_list().unwrap();
+    let funcs: Vec<_> = members
+        .syntax()
+        .descendants()
+        .filter_map(Func::cast)
+        .collect();
+    assert_eq!(funcs.len(), 3);
+    assert!(funcs[0].body().is_none());
+    assert!(funcs[1].body().is_none());
+    assert!(funcs[2].body().is_some());
+    assert_eq!(members.hole_items().count(), 1);
+    assert_eq!(
+        members
+            .syntax()
+            .children()
+            .filter(|child| matches!(
+                child.kind(),
+                SyntaxKind::TraitTypeItem | SyntaxKind::TraitUsesItem
+            ))
+            .count(),
+        2
+    );
+    assert!(quotes.next().is_none());
+
+    for source in [
+        "fn authored()",
+        "struct ${name} {}",
+        "fn authored(_ ${name}: u256) {}",
+        "fn authored() -> super::${name} {}",
+        "fn provider() { quote { mod nested { fn no_body() } } }",
+        "fn provider() { quote { let n = 1
+ fn no_body() } }",
+        "fn provider() { quote { trait T { struct Nested {} } } }",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(!errors.is_empty(), "{source}");
+    }
 }

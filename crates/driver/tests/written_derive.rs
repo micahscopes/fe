@@ -127,6 +127,146 @@ fn eval_const(db: &DriverDataBase, file: File, name: &str) -> String {
     }
 }
 
+#[test]
+fn identifier_metadata_is_checked_in_ctfe() {
+    use hir::{
+        analysis::semantic::{CtfeError, EvalFailure, SemConstId, SemConstValue, sem_const_eq},
+        core::meta::MetaValue,
+    };
+
+    let mut db = new_db();
+    let source = r#"
+use core::meta::Ident
+use names::NAMES
+
+mod names {
+    use core::meta::{Ident, field, field_name, ident, ident_of, type_of, variant, variant_name}
+
+    struct Row { value: u8 }
+    enum Choice { Default, Other }
+    type Name = Ident
+
+    pub const NAMES: (Name, Name, Name, Name, Name) = (
+        ident([255, 65, 66, 0], 1, 3),
+        ident_of([65, 66]),
+        ident([65, 66], 1, 2),
+        field_name(field(type_of<Row>(), 0)),
+        variant_name(variant(type_of<Choice>(), 1)),
+    )
+}
+
+const fn answer() -> (Ident, Ident, Ident, Ident, Ident) { NAMES }
+"#;
+    let file = load_standalone(&mut db, "checked_identifiers", source);
+    fn eval(db: &DriverDataBase, file: File) -> EvalOutcome<'_, SemConstId<'_>> {
+        let owner = BodyOwner::Func(find_func(db, file, "answer"), None);
+        eval_body_owner_const_with_args(
+            db,
+            owner,
+            GenericSubst::for_body_owner(db, owner, Vec::new()),
+            Vec::new(),
+        )
+        .outcome
+    }
+    let diags = collect_file_diagnostics(&db, file);
+    assert!(diags.is_empty(), "{diags}");
+    let EvalOutcome::Ready(value) = eval(&db, file) else {
+        panic!("expected CTFE to return the checked names");
+    };
+    let SemConstValue::Tuple { elems, .. } = value.value(&db) else {
+        panic!("expected a constant tuple of identifier metadata");
+    };
+    assert_eq!(elems.len(), 5);
+    assert!(sem_const_eq(&db, elems[0], elems[1]));
+    let expected = [
+        ("AB", Some((1, 3)), "ident("),
+        ("AB", Some((0, 2)), "ident_of("),
+        ("B", Some((1, 2)), "ident("),
+        ("value", None, "field_name("),
+        ("Other", None, "variant_name("),
+    ];
+    for (elem, (spelling, interval, constructor)) in elems.iter().zip(expected) {
+        let SemConstValue::Meta {
+            value: MetaValue::Ident(handle),
+            ..
+        } = elem.value(&db)
+        else {
+            panic!("expected an issued identifier");
+        };
+        let frozen = handle.freeze(&db);
+        assert_eq!(frozen.spelling, spelling);
+        assert_eq!(frozen.interval, interval);
+        let Some(common::generation::FrozenDeclRef::Authored {
+            file: origin,
+            range,
+        }) = frozen.operation
+        else {
+            panic!("expected an authored constructor call");
+        };
+        assert_eq!(Some(origin), file.url(&db));
+        let start = usize::from(range.start());
+        let end = usize::from(range.end());
+        assert!(source[start..end].starts_with(constructor));
+    }
+
+    let invalid_inputs = [
+        "ident_of([])",
+        "ident_of([95])",
+        "ident_of([102, 110])",
+        "ident_of([97, 98, 32, 99, 100])",
+        "ident_of([97, 58, 58, 98])",
+        "ident_of([49, 120])",
+        "ident_of([255])",
+        "ident_of([97, 0])",
+        "ident([97, 0], 0, 2)",
+        "ident_of([97, 32])",
+        "ident_of([32, 97])",
+        "ident_of([97, 47, 47])",
+    ];
+    for (index, (expr, expected)) in invalid_inputs
+        .into_iter()
+        .map(|expr| (expr, "expected one Fe identifier"))
+        .chain([
+            ("ident([65, 66], 1, 0)", "identifier span out of bounds"),
+            ("ident([65, 66], 0, 3)", "identifier span out of bounds"),
+            (
+                "field_name(field(type_of<(u8, bool)>(), 0))",
+                "reflected field has no named identifier",
+            ),
+        ])
+        .enumerate()
+    {
+        let source = format!(
+            "use core::meta::{{Ident, ident, ident_of, field_name, field, type_of}}\n\
+             const fn answer() -> Ident {{ {expr} }}\n"
+        );
+        let file = load_standalone(&mut db, &format!("bad_identifier_{index}"), &source);
+        let outcome = eval(&db, file);
+        assert!(
+            matches!(&outcome, EvalOutcome::Failed(EvalFailure::Ctfe(
+                CtfeError::InvalidOperation { message, .. }
+            )) if message == expected),
+            "{expr}: {outcome:?}",
+        );
+    }
+
+    let runtime = load_standalone(
+        &mut db,
+        "identifier_runtime_escape",
+        "use core::meta::{Ident, ident_of}\nfn escape() -> (Ident, u8) { (ident_of([65]), 0) }\n",
+    );
+    let diags = collect_file_diagnostics(&db, runtime);
+    assert!(diags.contains("8-0137"), "{diags}");
+
+    let forged = load_standalone(
+        &mut db,
+        "identifier_forgery",
+        "use core::meta::Ident\nconst NAME: Ident = Ident { seal: true }\n",
+    );
+    let diags = collect_file_diagnostics(&db, forged);
+    assert!(diags.contains("`seal` is not visible"), "{diags}");
+}
+
 fn write_package(dir: &Path, name: &str, deps: &[(&str, &str)], files: &[(&str, &str)]) -> Url {
     std::fs::create_dir_all(dir.join("src")).unwrap();
     let mut toml = format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
@@ -1300,6 +1440,96 @@ pub const fn total_remaining() -> usize {
     assert!(collect_ingot_diagnostics(&db, &pkg_url).is_empty());
     let lib_file = db.workspace().get(&db, &lib_url).unwrap();
     assert_eq!(eval_const(&db, lib_file, "total_remaining"), "6");
+}
+
+/// A module whose only generated member comes from a provider in another
+/// module reads the linked scope graph; without it, the lowered graph. Edits
+/// move the module between the two while its own names keep resolving.
+#[test]
+fn a_module_switches_between_linked_and_lowered_scope_graphs_across_edits() {
+    let with_header = r#"use ingot::{Fields, FieldsProv}
+
+pub struct Three { pub a: u256, pub b: u256, pub c: u256 }
+
+impl Fields for Three with (FieldsProv)
+
+const fn local() -> usize { 10 }
+
+pub const fn beta_total() -> usize {
+    <Three as Fields>::fields() + local()
+}
+"#;
+    let without_header = r#"pub struct Three { pub a: u256, pub b: u256, pub c: u256 }
+
+const fn local() -> usize { 10 }
+
+pub const fn beta_total() -> usize {
+    local()
+}
+"#;
+    let temp = tempfile::tempdir().unwrap();
+    let pkg_url = write_package(
+        &temp.path().join("switch"),
+        "switch",
+        &[],
+        &[
+            (
+                "src/lib.fe",
+                r#"use core::derive::Derive
+use core::meta::{Code, Item, Type, field_count}
+
+pub trait Fields {
+    type SelfTy
+    const fn fields() -> usize
+}
+
+pub struct FieldsProv {}
+
+impl Derive<trait Fields> for FieldsProv {
+    const fn interface(_ ty: Type) -> Code<Item> {
+        quote { type SelfTy = ${ty} }
+    }
+
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let n = field_count(ty)
+        quote {
+            const fn fields() -> usize { ${n} }
+        }
+    }
+}
+"#,
+            ),
+            (
+                "src/alpha.fe",
+                r#"use ingot::{Fields, FieldsProv}
+
+pub struct One { pub a: u256 }
+
+impl Fields for One with (FieldsProv)
+"#,
+            ),
+            ("src/beta.fe", with_header),
+        ],
+    );
+
+    let mut db = new_db();
+    assert!(!init_ingot(&mut db, &pkg_url));
+    prepare_ingots(&mut db, std::slice::from_ref(&pkg_url))
+        .unwrap_or_else(|err| panic!("initial prepare failed: {}", err.located(&db)));
+    assert!(collect_ingot_diagnostics(&db, &pkg_url).is_empty());
+    let beta_url = pkg_url.join("src/beta.fe").unwrap();
+    let beta_file = db.workspace().get(&db, &beta_url).unwrap();
+    assert_eq!(eval_const(&db, beta_file, "beta_total"), "13");
+
+    for (source, expected) in [(without_header, "10"), (with_header, "13")] {
+        db.workspace()
+            .update(&mut db, beta_url.clone(), source.to_string());
+        prepare_ingots(&mut db, std::slice::from_ref(&pkg_url))
+            .unwrap_or_else(|err| panic!("prepare after an edit failed: {}", err.located(&db)));
+        assert!(collect_ingot_diagnostics(&db, &pkg_url).is_empty());
+        let beta_file = db.workspace().get(&db, &beta_url).unwrap();
+        assert_eq!(eval_const(&db, beta_file, "beta_total"), expected);
+    }
 }
 
 #[test]
@@ -4411,4 +4641,87 @@ fn refused_ambiguity_names_a_third_matching_provider() {
 #[test]
 fn refused_ambiguity_leaves_out_a_provider_whose_condition_fails() {
     refused_ambiguity_report("refused_one_excluded", &["A", "B", "Excluded"], &["A", "B"]);
+}
+
+#[test]
+fn computed_names_have_static_quote_slots() {
+    use common::generation::{FrozenCode, FrozenHoleValue};
+    use hir::analysis::semantic::SemConstValue;
+
+    let mut db = new_db();
+    let valid = r#"
+use core::meta::{Code, Ident, Item, ident_of}
+type Name = Ident
+const fn template(_ name: Name, _ arg: Ident) -> Code<Item> {
+    quote {
+        pub struct ${name} { pub value: u256 }
+        pub trait Reader {
+            fn read(self, _ ${arg}: ${name}) -> u256
+        }
+        impl ${name} {
+            pub const fn read(_ ${arg}: u256) -> u256 { ${arg} }
+        }
+    }
+}
+const fn make() -> Code<Item> {
+    template(ident_of([80, 97, 99, 107, 101, 116]), ident_of([120]))
+}
+"#;
+    let file = load_standalone(&mut db, "valid_computed_quote_names", valid);
+    let diagnostics = collect_file_diagnostics(&db, file);
+    assert!(diagnostics.is_empty(), "{diagnostics}");
+
+    let owner = BodyOwner::Func(find_func(&db, file, "make"), None);
+    let result = eval_body_owner_const_with_args(
+        &db,
+        owner,
+        GenericSubst::for_body_owner(&db, owner, Vec::new()),
+        Vec::new(),
+    );
+    let EvalOutcome::Ready(value) = result.outcome else {
+        panic!(
+            "could not evaluate the item quotation: {:?}",
+            result.outcome
+        );
+    };
+    let SemConstValue::ItemCode { code, .. } = value.value(&db) else {
+        panic!("expected evaluated item code");
+    };
+    let FrozenCode::Template { holes, .. } = code.freeze(&db, None).unwrap() else {
+        panic!("expected a frozen item template");
+    };
+    let spellings: Vec<_> = holes
+        .iter()
+        .map(|hole| match hole {
+            FrozenHoleValue::Ident(name) => {
+                assert!(name.operation.is_some());
+                assert_eq!(name.interval, Some((0, name.spelling.len())));
+                name.spelling.as_str()
+            }
+            unexpected => panic!("expected a frozen identifier, got {unexpected:?}"),
+        })
+        .collect();
+    assert_eq!(spellings, ["Packet", "x", "Packet", "Packet", "x", "x"]);
+    drop(result);
+
+    for (name, declaration) in [
+        ("declaration", "struct ${bad} {}"),
+        ("parameter", "fn f(_ ${bad}: u256) {}"),
+        ("path", "fn f() { super::${bad} }"),
+        ("argument_label", "fn f() { g(${bad}: 0) }"),
+    ] {
+        let source = format!(
+            "use core::meta::{{Code, Item}}\nconst fn unused(_ bad: u256) -> Code<Item> {{ quote {{ {declaration} }} }}\n"
+        );
+        let file = load_standalone(&mut db, name, &source);
+        let diagnostics = collect_file_diagnostics(&db, file);
+        assert_eq!(
+            diagnostics
+                .matches("name quotation hole requires a `core::meta::Ident` splice")
+                .count(),
+            1,
+            "{diagnostics}"
+        );
+        assert_eq!(diagnostics.matches("error[").count(), 1, "{diagnostics}");
+    }
 }

@@ -2,10 +2,11 @@ use std::io;
 
 use crate::core::lower::LowerDiagnostic;
 use common::{
+    generation::RequestSite,
     indexmap::{IndexMap, IndexSet},
     ingot::Ingot,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use salsa::SalsaValue;
 
 use super::{
@@ -38,8 +39,54 @@ pub struct ScopeGraph<'db> {
     pub quote_mods: Vec<TopLevelMod<'db>>,
     /// Producer top-level modules for items/bodies lowered from cross-file quotes.
     pub quoted_top_mods: IndexMap<ItemKind<'db>, TopLevelMod<'db>>,
+    /// The module request and quotation that contributed each generated item.
+    pub(crate) module_generated_items: IndexMap<ItemKind<'db>, ModuleItemOrigin<'db>>,
+    /// Writer syntax for declaration elements in an expanded list.
+    pub(crate) declaration_elements:
+        FxHashMap<(ScopeId<'db>, DeclarationElement), super::GeneratedMemberSyntax<'db>>,
     /// Generated items whose lexical parent is a producer scope in another module.
     pub foreign_origins: Vec<(ScopeId<'db>, super::AuthoredScope<'db>)>,
+    /// Whether no scope of this graph has a published ancestor.
+    ///
+    /// Following parent scopes from any scope of the graph never visits a
+    /// scope with a publication parent or a body written under a quotation.
+    /// This holds exactly when the graph is rooted at a top-level module, no
+    /// scope in it has a publication parent and no body in it has quotation
+    /// frames. Parent scopes of such a graph stay within it or climb through
+    /// `super` edges to enclosing top-level modules, which are never
+    /// published and are not bodies. A graph rooted at a body is never
+    /// unpublished, because its root continues into another graph.
+    pub unpublished: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) enum DeclarationElement {
+    Param(usize),
+    Field(usize),
+    Variant(usize),
+    VariantField(usize, usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub struct ModuleItemOrigin<'db> {
+    pub(crate) request_module: TopLevelMod<'db>,
+    pub(crate) request_site: RequestSite,
+    pub(crate) quote_module: TopLevelMod<'db>,
+    pub(crate) quote_range: parser::TextRange,
+}
+
+impl<'db> ModuleItemOrigin<'db> {
+    pub(crate) fn for_item(db: &'db dyn HirDb, item: ItemKind<'db>) -> Option<Self> {
+        item.top_mod(db)
+            .scope_graph(db)
+            .module_generated_items
+            .get(&item)
+            .copied()
+    }
+
+    pub(crate) fn same_request(self, other: Self) -> bool {
+        self.request_module == other.request_module && self.request_site == other.request_site
+    }
 }
 
 impl<'db> ScopeGraph<'db> {
@@ -72,11 +119,14 @@ impl<'db> ScopeGraph<'db> {
 
     /// Returns the all edges outgoing from the given `scope`.
     pub fn edges(&self, scope: ScopeId<'db>) -> &IndexSet<ScopeEdge<'db>> {
-        let scope_data = self
-            .scopes
+        &self.scope(scope).edges
+    }
+
+    /// Returns the record of the given `scope`.
+    pub fn scope(&self, scope: ScopeId<'db>) -> &Scope<'db> {
+        self.scopes
             .get(&scope)
-            .unwrap_or_else(|| panic!("no scope entry for key: {scope:?}"));
-        &scope_data.edges
+            .unwrap_or_else(|| panic!("no scope entry for key: {scope:?}"))
     }
 
     /// Write a scope graph as a dot file format to given `w`.
@@ -238,9 +288,15 @@ impl<'db> ScopeId<'db> {
     }
 
     pub fn is_in_published_item(self, db: &'db dyn HirDb) -> bool {
-        let mut scope = Some(self);
-        while let Some(current) = scope {
-            if current.is_published(db) {
+        let graph = self.scope_graph(db);
+        if graph.unpublished {
+            return false;
+        }
+        // The graph of `self` is already read; later scopes may lie in others.
+        let mut current = self;
+        let mut data = graph.scope(self);
+        loop {
+            if data.publication_parent.is_some() {
                 return true;
             }
             if let ScopeId::Item(ItemKind::Body(body)) | ScopeId::Block(body, _) = current
@@ -248,9 +304,12 @@ impl<'db> ScopeId<'db> {
             {
                 return true;
             }
-            scope = current.parent(db);
+            let Some(parent) = data.parent() else {
+                return false;
+            };
+            current = parent;
+            data = current.data(db);
         }
-        false
     }
 
     pub fn syntax_top_mod(self, db: &'db dyn HirDb) -> TopLevelMod<'db> {
@@ -263,12 +322,17 @@ impl<'db> ScopeId<'db> {
                 ScopeId::Item(ItemKind::TopMod(top_mod)) => return top_mod,
                 _ => {}
             }
-            if scope.is_published(db) {
+            let graph = scope.scope_graph(db);
+            if let Some(origin) = graph.module_generated_items.get(&scope.item()) {
+                return origin.quote_module;
+            }
+            let data = graph.scope(scope);
+            if data.publication_parent.is_some() {
                 return scope
                     .lex_parent(db)
                     .map_or_else(|| scope.top_mod(db), |producer| producer.top_mod(db));
             }
-            match scope.parent(db) {
+            match data.parent() {
                 Some(parent) => scope = parent,
                 None => return scope.top_mod(db),
             }
@@ -277,6 +341,28 @@ impl<'db> ScopeId<'db> {
 
     /// Returns `true` if `self` is a transitive reflexive child of `of`.
     pub fn is_transitive_child_of(self, db: &dyn HirDb, of: ScopeId) -> bool {
+        // An unpublished scope has at most one parent, shared by `lex_parent`
+        // and `parent`, and its chain follows the lexical tree. Only a
+        // published scope can lead into a cycle.
+        let mut scope = self;
+        loop {
+            if scope == of {
+                return true;
+            }
+            let data = scope.data(db);
+            if data.publication_parent.is_some() {
+                return scope.published_ancestry_reaches(db, of);
+            }
+            match data.parent() {
+                Some(parent) => scope = parent,
+                None => return false,
+            }
+        }
+    }
+
+    /// Reachability from a published scope over both its lexical origin and its
+    /// publication parent, which can lead into other modules and back.
+    fn published_ancestry_reaches(self, db: &dyn HirDb, of: ScopeId) -> bool {
         let mut pending = vec![self];
         let mut seen = FxHashSet::default();
         while let Some(scope) = pending.pop() {
@@ -305,22 +391,11 @@ impl<'db> ScopeId<'db> {
 
     /// Returns the parent scope of this scope.
     /// The parent scope is
-    /// 1. the lexical parent if it exists
-    /// 2. the parent module if 1. does not exist
+    /// 1. the publication parent of a generated item
+    /// 2. the lexical parent if 1. does not exist
+    /// 3. the parent module if 1. and 2. do not exist
     pub fn parent(self, db: &'db dyn HirDb) -> Option<Self> {
-        if let Some(publication) = self.data(db).publication_parent {
-            return Some(publication);
-        }
-        let mut super_dest = None;
-        for edge in self.edges(db) {
-            if let EdgeKind::Lex(_) = edge.kind {
-                return Some(edge.dest);
-            }
-            if let EdgeKind::Super(_) = edge.kind {
-                super_dest = Some(edge.dest);
-            }
-        }
-        super_dest
+        self.data(db).parent()
     }
 
     /// Returns the lexical parent scope of this scope.
@@ -548,6 +623,24 @@ impl<'db> Scope<'db> {
             vis,
             publication_parent: None,
         }
+    }
+
+    /// The parent scope: the publication parent of a generated item, else the
+    /// lexical parent, else the parent module.
+    pub fn parent(&self) -> Option<ScopeId<'db>> {
+        if let Some(publication) = self.publication_parent {
+            return Some(publication);
+        }
+        let mut super_dest = None;
+        for edge in &self.edges {
+            if let EdgeKind::Lex(_) = edge.kind {
+                return Some(edge.dest);
+            }
+            if let EdgeKind::Super(_) = edge.kind {
+                super_dest = Some(edge.dest);
+            }
+        }
+        super_dest
     }
 }
 

@@ -681,6 +681,9 @@ impl<'db> TyChecker<'db> {
                     FrozenCodeKind::Init => "core::meta::Init",
                     FrozenCodeKind::Ty => "core::meta::Ty",
                     FrozenCodeKind::TyList => "core::meta::TyList",
+                    FrozenCodeKind::Params => "core::meta::Params",
+                    FrozenCodeKind::Fields => "core::meta::Fields",
+                    FrozenCodeKind::Variants => "core::meta::Variants",
                 };
                 let code = crate::analysis::ty::corelib::resolve_lib_type_path(
                     self.db,
@@ -6603,6 +6606,9 @@ pub(super) fn body_diag_from_method_selection_err<'db>(
     method: Spanned<'db, IdentId<'db>>,
 ) -> FuncBodyDiag<'db> {
     match err {
+        MethodSelectionError::PendingModule(cause) => {
+            PathResDiag::PendingModule(method.span, cause).into()
+        }
         MethodSelectionError::ReceiverTypeMustBeKnown => {
             BodyDiag::TypeMustBeKnown(receiver.span).into()
         }
@@ -6656,6 +6662,11 @@ fn resolve_ident_expr<'db>(
     let hygiene_scope = path.hygiene_scope(db);
 
     let resolve_bucket = |bucket: &NameResBucket<'db>, scope| {
+        if let Some(cause) = bucket.pending_read(true) {
+            return ResolvedPathInBody::Diag(
+                PathResDiag::PendingModule(ident_span.clone(), cause.clone()).into(),
+            );
+        }
         // First, surface any ambiguity/conflict in the bucket as a dedicated
         // name-resolution diagnostic instead of silently degrading to
         // "undefined variable".
@@ -6687,6 +6698,11 @@ fn resolve_ident_expr<'db>(
         let Ok(res) = bucket.pick_any(&[NameDomain::VALUE, NameDomain::TYPE]) else {
             return ResolvedPathInBody::Invalid;
         };
+        if path.destination(db) && !res.is_visible_at_destination(db, env.scope()) {
+            return ResolvedPathInBody::Diag(
+                PathResDiag::Invisible(ident_span.clone(), ident, res.kind.name_span(db)).into(),
+            );
+        }
         let Ok(reso) =
             resolve_name_res_with_minter(db, res, path, scope, env.assumptions(), lowering_cx)
         else {
@@ -6722,7 +6738,9 @@ fn resolve_ident_expr<'db>(
     }
 
     let directive = QueryDirective::for_scope(db, body_scope);
-    let directive = if hygiene_scope.is_some() {
+    let directive = if path.destination(db) {
+        directive.at_destination()
+    } else if hygiene_scope.is_some() {
         directive.disallow_enclosing_item_bindings()
     } else {
         directive
@@ -6945,6 +6963,9 @@ fn code_kind_name(kind: common::generation::FrozenCodeKind) -> String {
         FrozenCodeKind::Init => "Init",
         FrozenCodeKind::Ty => "Ty",
         FrozenCodeKind::TyList => "TyList",
+        FrozenCodeKind::Params => "Params",
+        FrozenCodeKind::Fields => "Fields",
+        FrozenCodeKind::Variants => "Variants",
     }
     .to_string()
 }

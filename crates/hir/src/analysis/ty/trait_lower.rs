@@ -45,8 +45,99 @@ pub(crate) enum ImplSelfKey<'db> {
 #[derive(Debug, Clone, PartialEq, Eq, Default, SalsaValue)]
 pub(crate) struct TraitImplTable<'db> {
     pub(crate) by_trait: FxHashMap<Trait<'db>, Vec<ImplTrait<'db>>>,
+    pub(crate) unindexed_trait: Vec<ImplTrait<'db>>,
     pub(crate) by_self: FxHashMap<ImplSelfKey<'db>, Vec<ImplTrait<'db>>>,
     pub(crate) unindexed_self: Vec<ImplTrait<'db>>,
+}
+
+/// Visit the input positions that ordinary structural matching can observe.
+/// A reducible head does not make its arguments rigid.
+pub(crate) fn rigid_input_matches<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    mut predicate: impl FnMut(TyId<'db>) -> bool,
+) -> bool {
+    fn visit<'db>(
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+        predicate: &mut impl FnMut(TyId<'db>) -> bool,
+    ) -> bool {
+        let (head, args) = ty.decompose_ty_app(db);
+        let type_args = match head.data(db) {
+            TyData::TyVar(_) => return predicate(head),
+            TyData::TyBase(TyBase::Adt(_) | TyBase::Contract(_)) => args,
+            TyData::TyBase(TyBase::Prim(PrimTy::Array)) => &args[..args.len().min(1)],
+            TyData::TyBase(TyBase::Prim(
+                PrimTy::Tuple(_)
+                | PrimTy::Ptr(_)
+                | PrimTy::View
+                | PrimTy::BorrowMut
+                | PrimTy::BorrowRef,
+            )) => args,
+            _ => return false,
+        };
+        predicate(head) || type_args.iter().any(|&arg| visit(db, arg, predicate))
+    }
+    visit(db, ty, &mut predicate)
+}
+
+pub(crate) fn has_open_rigid_input<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    rigid_input_matches(db, ty, |head| {
+        matches!(
+            head.data(db),
+            TyData::TyVar(var)
+                if matches!(var.sort, super::ty_def::TyVarSort::General | super::ty_def::TyVarSort::Diverging)
+        )
+    })
+}
+
+pub(crate) fn request_owns_rigid_input<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: crate::hir_def::scope_graph::ModuleItemOrigin<'db>,
+    ty: TyId<'db>,
+) -> bool {
+    use crate::hir_def::scope_graph::ModuleItemOrigin;
+    rigid_input_matches(db, ty, |head| {
+        head.as_scope(db)
+            .and_then(ScopeId::to_item)
+            .and_then(|item| ModuleItemOrigin::for_item(db, item))
+            .is_some_and(|origin| origin.same_request(request))
+    })
+}
+
+pub(crate) fn pending_module_in_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> Option<(
+    crate::analysis::name_resolution::PendingModule<'db>,
+    Option<PathId<'db>>,
+)> {
+    match first_invalid_ty_cause(db, ty)? {
+        InvalidCause::PendingModule { cause, path } => Some((cause, path)),
+        _ => None,
+    }
+}
+
+pub(crate) fn pending_module_in_trait_error<'db>(
+    db: &'db dyn HirAnalysisDb,
+    error: &TraitRefLowerError<'db>,
+) -> Option<(
+    crate::analysis::name_resolution::PendingModule<'db>,
+    Option<PathId<'db>>,
+)> {
+    let TraitRefLowerError::PathResError(mut err) = error.clone() else {
+        return None;
+    };
+    loop {
+        match err.kind {
+            PathResErrorKind::PendingModule(cause) => return Some((cause, Some(err.failed_at))),
+            PathResErrorKind::TraitGenericArgType { result, .. }
+            | PathResErrorKind::QualifiedTypeType(result)
+            | PathResErrorKind::QualifiedTypeTrait(result) => err = (*result).err()?,
+            PathResErrorKind::InvalidTraitArg { arg, .. } => return pending_module_in_ty(db, arg),
+            _ => return None,
+        }
+    }
 }
 
 fn raw_impl_trait_def<'db>(
@@ -60,7 +151,7 @@ fn raw_impl_trait_def<'db>(
     }
 }
 
-fn raw_impl_self_key<'db>(
+pub(crate) fn raw_impl_self_key<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: ImplTrait<'db>,
 ) -> Option<ImplSelfKey<'db>> {
@@ -133,6 +224,8 @@ pub(crate) fn collect_trait_impls<'db>(
                 .entry(trait_def)
                 .or_default()
                 .push(impl_);
+        } else {
+            impl_table.unindexed_trait.push(impl_);
         }
         if let Some(self_key) = raw_impl_self_key(db, impl_) {
             impl_table.by_self.entry(self_key).or_default().push(impl_);
@@ -1017,6 +1110,7 @@ pub(crate) enum TraitRefLowerError<'db> {
     /// `type_fn::impl_header_diagnostic`, which reports it.
     ComputedTypeInHeader,
     ExternalTraitForExternalType,
+    GeneratedImplOutsideRequest,
     /// Error is expected to be reported elsewhere.
     Ignored,
 }
@@ -1030,6 +1124,132 @@ mod tests {
     use crate::{
         analysis::ty::ty_def::InvalidCause, core::hir_def::Partial, test_db::HirAnalysisTestDb,
     };
+
+    #[test]
+    fn generated_ownership_uses_only_rigid_header_inputs() {
+        use crate::{hir_def::scope_graph::ModuleItemOrigin, span::LazySpan};
+        use common::{
+            InputDb,
+            generation::{FrozenCode, FrozenCodeKind, FrozenGenerationRequest, RequestSite},
+            ingot::Stage,
+        };
+        use parser::ast::{self, prelude::*};
+
+        let source = r#"
+struct Host {}
+trait Flag {}
+const ITEMS: Code<Item> = quote {
+    pub struct S {}
+    pub trait Local {}
+    trait Pick { type Out }
+    impl Pick for S { type Out = S }
+    type Ignore<T> = Host
+    impl<T> Flag for T where T: Local {}
+    impl Flag for Ignore<S> {}
+    impl Flag for <S as Pick>::Out {}
+    impl Flag for S {}
+}
+pub mod numbers with (Provider)
+"#;
+        let (green, errors) = parser::parse_source_file(source, parser::RecoveryMode::Recover);
+        assert!(errors.is_empty(), "{errors:?}");
+        let tree = parser::SyntaxNode::new_root(green);
+        let quote = tree.descendants().find_map(ast::QuoteExpr::cast).unwrap();
+        let header = tree.descendants().find_map(ast::Mod::cast).unwrap();
+
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(Utf8PathBuf::from("rigid_inputs.fe"), source);
+        let url = file.url(&db).unwrap();
+        let plans = db.generation_inputs();
+        plans.set_requests_by_target(
+            &mut db,
+            &[FrozenGenerationRequest::module(
+                url.clone(),
+                RequestSite::Module(header.syntax().text_range()),
+                FrozenCode::Template {
+                    kind: FrozenCodeKind::Item,
+                    quote_file: url,
+                    quote_range: quote.syntax().text_range(),
+                    producer_module: None,
+                    producer_block: None,
+                    holes: Vec::new(),
+                    elem_kinds: Vec::new(),
+                    captures: Vec::new(),
+                },
+            )],
+        );
+
+        // Install HIR directly so a candidate's other diagnostics cannot
+        // prevent checking the ownership predicate on its written receiver.
+        let top = db.top_mod_in(file, Stage::ClosedInterface);
+        for (header, expected) in [
+            ("impl<T> Flag for T", false),
+            ("impl Flag for Ignore<S>", false),
+            ("impl Flag for <S as Pick>::Out", false),
+            ("impl Flag for S", true),
+        ] {
+            let implementation = top
+                .all_impl_traits(&db)
+                .iter()
+                .find(|implementation| {
+                    let span = implementation.span().resolve(&db).unwrap();
+                    source[usize::from(span.range.start())..usize::from(span.range.end())]
+                        .starts_with(header)
+                })
+                .unwrap_or_else(|| panic!("missing implementation {header}"));
+            let origin = ModuleItemOrigin::for_item(&db, (*implementation).into()).unwrap();
+            let assumptions =
+                crate::analysis::ty::trait_resolution::constraint::collect_candidate_constraints(
+                    &db,
+                    (*implementation).into(),
+                )
+                .instantiate_identity();
+            let receiver = lower_hir_ty_with_minter(
+                &db,
+                implementation.type_ref(&db).to_opt().unwrap(),
+                implementation.scope(),
+                assumptions,
+                &LoweringContext::for_rigid_inputs(),
+            );
+            assert!(!receiver.has_invalid(&db), "{header}: {receiver:?}");
+            assert_eq!(
+                request_owns_rigid_input(&db, origin, receiver),
+                expected,
+                "{header}"
+            );
+            match header {
+                "impl<T> Flag for T" => {
+                    assert!(receiver.has_param(&db));
+                    let bound = assumptions
+                        .list(&db)
+                        .iter()
+                        .find(|bound| {
+                            let def = bound.def(&db);
+                            def.name(&db)
+                                .to_opt()
+                                .is_some_and(|name| name.data(&db) == "Local")
+                        })
+                        .expect("where-clause bound names Local");
+                    assert!(
+                        ModuleItemOrigin::for_item(&db, bound.def(&db).into())
+                            .is_some_and(|local| local.same_request(origin))
+                    );
+                }
+                "impl Flag for Ignore<S>" => assert_eq!(receiver.pretty_print(&db), "Host"),
+                "impl Flag for <S as Pick>::Out" => {
+                    let TyData::AssocTy(projection) = receiver.data(&db) else {
+                        panic!("rigid lowering erased the projection: {receiver:?}");
+                    };
+                    assert!(request_owns_rigid_input(
+                        &db,
+                        origin,
+                        projection.trait_.self_ty(&db)
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
 
     #[test]
     fn lower_trait_ref_cycle_initial_returns_cycle() {

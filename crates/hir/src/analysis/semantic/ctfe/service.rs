@@ -1726,10 +1726,7 @@ fn force_const_computation_in_context<'db>(
                     use_.solve_cx(db),
                     use_.inst(),
                 ) {
-                    return EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::PendingProvider {
-                        origin,
-                        request,
-                    }));
+                    return EvalOutcome::Failed(EvalFailure::Ctfe(request.ctfe_error(db, origin)));
                 }
                 let dependent = use_
                     .inst()

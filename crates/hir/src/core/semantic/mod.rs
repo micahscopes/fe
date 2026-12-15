@@ -43,7 +43,7 @@ use crate::analysis::ty::shape::{
 use crate::analysis::ty::ty_def::{AssocTy, BorrowKind, Kind, ShapeMode};
 use crate::analysis::ty::{ty_check::written_type_bounds, ty_error::check_written_ty};
 use crate::hir_def::params::{FuncParamMode, KindBound as HirKindBound};
-use crate::hir_def::scope_graph::ScopeId;
+use crate::hir_def::scope_graph::{ModuleItemOrigin, ScopeId};
 use crate::span::types::LazyTySpan;
 use crate::{HirDb, SpannedHirDb};
 pub use reference::{
@@ -98,6 +98,7 @@ use crate::analysis::ty::trait_def::{
 use crate::analysis::ty::trait_lower::{
     TraitRefLowerError, assoc_ty_mismatch_expected_kind, collect_implementor_methods,
     collect_trait_impls, lower_impl_trait, lower_trait_ref, lower_trait_ref_deferred,
+    lower_trait_ref_with_minter, request_owns_rigid_input,
 };
 use crate::analysis::ty::trait_resolution::constraint::{
     collect_candidate_constraints, collect_constraints, collect_func_decl_constraints,
@@ -4371,6 +4372,7 @@ impl<'db> SuperTraitRefView<'db> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InherentImplAdmissibility<'db> {
+    OutsideRequest(ModuleItemOrigin<'db>),
     Admissible {
         ty: TyId<'db>,
     },
@@ -4467,10 +4469,10 @@ impl<'db> Impl<'db> {
         InherentAssocConstView { owner: self, idx }
     }
 
-    pub(crate) fn inherent_impl_admissibility(
+    pub(crate) fn inherent_impl_header(
         self,
         db: &'db dyn HirAnalysisDb,
-    ) -> InherentImplAdmissibility<'db> {
+    ) -> Result<TyId<'db>, InherentImplAdmissibility<'db>> {
         let ty = self.ty(db);
         let written = self.written_ty(db);
         if header_names_computed_type(db, written, ty)
@@ -4485,19 +4487,44 @@ impl<'db> Impl<'db> {
                     None,
                 ))
         {
-            return InherentImplAdmissibility::ComputedTypeInHeader;
+            return Err(InherentImplAdmissibility::ComputedTypeInHeader);
         }
         if ty.has_invalid(db) {
-            return InherentImplAdmissibility::InvalidTy { ty };
+            return Err(InherentImplAdmissibility::InvalidTy { ty });
         }
         let ingot = self.top_mod(db).ingot(db);
         if !ty.is_inherent_impl_allowed(db, ingot) {
             let base = ty.base_ty(db);
-            return InherentImplAdmissibility::NotAllowed {
+            return Err(InherentImplAdmissibility::NotAllowed {
                 ty,
                 is_nominal: !base.is_param(db),
-            };
+            });
         }
+        if let Some(request) = ModuleItemOrigin::for_item(db, self.into())
+            && let Some(hir_ty) = self.type_ref(db).to_opt()
+        {
+            let inputs = lower_hir_ty_with_minter(
+                db,
+                hir_ty,
+                self.scope(),
+                collect_candidate_constraints(db, self.into()).instantiate_identity(),
+                &LoweringContext::for_rigid_inputs(),
+            );
+            if !request_owns_rigid_input(db, request, inputs) {
+                return Err(InherentImplAdmissibility::OutsideRequest(request));
+            }
+        }
+        Ok(ty)
+    }
+
+    pub(crate) fn inherent_impl_admissibility(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> InherentImplAdmissibility<'db> {
+        let ty = match self.inherent_impl_header(db) {
+            Ok(ty) => ty,
+            Err(error) => return error,
+        };
         match check_ty_wf(
             db,
             TraitSolveCx::new(db, self.scope()).with_assumptions(param_env(db, self.into())),
@@ -4514,7 +4541,8 @@ impl<'db> Impl<'db> {
     ) -> Option<TyId<'db>> {
         match self.inherent_impl_admissibility(db) {
             InherentImplAdmissibility::Admissible { ty } => Some(ty),
-            InherentImplAdmissibility::NotAllowed { .. }
+            InherentImplAdmissibility::OutsideRequest(_)
+            | InherentImplAdmissibility::NotAllowed { .. }
             | InherentImplAdmissibility::InvalidTy { .. }
             | InherentImplAdmissibility::IllFormed { .. }
             | InherentImplAdmissibility::ComputedTypeInHeader => None,
@@ -4857,6 +4885,37 @@ impl<'db> ImplTrait<'db> {
             }
             TraitImplAdmissibility::UnsafeLocalBoundBlanketImpl => {
                 return Err(TraitRefLowerError::UnsafeLocalBoundBlanketImpl);
+            }
+        }
+
+        if let Some(request) = ModuleItemOrigin::for_item(db, self.into())
+            && !ModuleItemOrigin::for_item(db, trait_inst.def(db).into())
+                .is_some_and(|origin| origin.same_request(request))
+        {
+            let lowering_cx = LoweringContext::for_rigid_inputs();
+            let Some(hir_ty) = self.type_ref(db).to_opt() else {
+                return Err(TraitRefLowerError::Ignored);
+            };
+            let receiver =
+                lower_hir_ty_with_minter(db, hir_ty, self.scope(), assumptions, &lowering_cx);
+            let has_witness = request_owns_rigid_input(db, request, receiver)
+                || lower_trait_ref_with_minter(
+                    db,
+                    receiver,
+                    trait_ref,
+                    self.scope(),
+                    assumptions,
+                    None,
+                    &lowering_cx,
+                )
+                .is_ok_and(|inst| {
+                    inst.args(db)
+                        .iter()
+                        .skip(1)
+                        .any(|&arg| request_owns_rigid_input(db, request, arg))
+                });
+            if !has_witness {
+                return Err(TraitRefLowerError::GeneratedImplOutsideRequest);
             }
         }
 
@@ -5271,6 +5330,15 @@ impl<'db> ImplTrait<'db> {
                 .into(),
             ),
             TraitRefLowerError::Cycle => Some(TraitLowerDiag::CyclicTraitRef(self).into()),
+            TraitRefLowerError::GeneratedImplOutsideRequest => {
+                ModuleItemOrigin::for_item(db, self.into()).map(|origin| {
+                    ImplDiag::GeneratedImplOutsideRequest {
+                        primary: self.span().ty().into(),
+                        origin,
+                    }
+                    .into()
+                })
+            }
             TraitRefLowerError::UnsafeLocalBoundBlanketImpl => {
                 Some(TraitLowerDiag::UnsafeLocalBoundBlanketImpl(self).into())
             }

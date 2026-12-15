@@ -2,11 +2,12 @@ use crate::{
     hir_def::{IdentId, PathId, TopLevelMod, Trait},
     span::DynLazySpan,
 };
+use common::diagnostics::{DiagnosticPass, GlobalErrorCode};
 use either::Either;
 use salsa::SalsaValue;
 use thin_vec::ThinVec;
 
-use super::NameRes;
+use super::{NameRes, PendingModule};
 use crate::analysis::{
     HirAnalysisDb,
     ty::ty_def::Kind,
@@ -14,8 +15,15 @@ use crate::analysis::{
 };
 use crate::hir_def::CallableDef;
 
+pub const PENDING_MODULE_ERROR_CODE: GlobalErrorCode = GlobalErrorCode {
+    pass: DiagnosticPass::NameResolution,
+    local_code: 21,
+};
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub enum PathResDiag<'db> {
+    PendingModule(DynLazySpan<'db>, PendingModule<'db>),
+
     /// The definition conflicts with other definitions.
     Conflict(IdentId<'db>, ThinVec<DynLazySpan<'db>>),
 
@@ -118,7 +126,7 @@ impl<'db> PathResDiag<'db> {
                 .filter_map(|span| span.top_mod(db))
                 .min()
                 .unwrap(),
-            Self::NotFound(span, _) => span.top_mod(db).unwrap(),
+            Self::PendingModule(span, _) | Self::NotFound(span, _) => span.top_mod(db).unwrap(),
             Self::MethodNotFound { primary, .. } => primary.top_mod(db).unwrap(),
             Self::Invisible(span, _, _) => span.top_mod(db).unwrap(),
             Self::Ambiguous(span, _, _) => span.top_mod(db).unwrap(),
@@ -161,6 +169,7 @@ impl<'db> PathResDiag<'db> {
 
     pub fn local_code(&self) -> u16 {
         match self {
+            Self::PendingModule(..) => PENDING_MODULE_ERROR_CODE.local_code,
             Self::Conflict(..) => 1,
             Self::NotFound(..) => 2,
             Self::Invisible(..) => 3,

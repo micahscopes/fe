@@ -2911,3 +2911,465 @@ pub fn check(p: Pair) -> u256 {
 
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn generated_module_edit() {
+    const SOURCE: &str = include_str!("../../fe/tests/generated_modules_support/arithmetic.fe");
+    const HEADER: &str = "pub mod numbers with (Arithmetic)\n";
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let uri = Url::from_file_path(root.join("arithmetic.fe")).unwrap();
+    let mut client = MockLspClient::start().await;
+    client
+        .initialize_at(Url::from_directory_path(&root).unwrap())
+        .await;
+
+    let removed = SOURCE.replace(HEADER, "");
+    assert_ne!(removed, SOURCE);
+    let restored = format!("\n\n{SOURCE}");
+    let is_standalone_hint = |diagnostic: &Diagnostic| {
+        diagnostic.severity == Some(DiagnosticSeverity::HINT)
+            && diagnostic.code.is_none()
+            && diagnostic.message.starts_with(STANDALONE_MESSAGE)
+    };
+    for (version, source, present) in [
+        (1, SOURCE, true),
+        (2, &removed, false),
+        (3, &restored, true),
+    ] {
+        client.clear_diagnostics();
+        if version == 1 {
+            client.did_open(&uri, source);
+        } else {
+            client.did_change(&uri, version, source);
+        }
+        // The change schedules diagnostics through the real LSP notification path.
+        client.wait_for_text(&uri, source).await;
+        let matches_edit = |publication: &PublishedDiagnostics| {
+            publication.uri == uri
+                && (publication.diagnostics.iter().all(is_standalone_hint) == present)
+        };
+        assert!(
+            client.wait_for_diagnostics(matches_edit).await,
+            "version {version}: {:?}",
+            client.diagnostics_for_uri(&uri)
+        );
+        let published = client.diagnostics();
+        assert!(
+            published.iter().all(|publication| publication.uri == uri),
+            "version {version}: unrelated diagnostic publication: {published:?}"
+        );
+        let publication = published.into_iter().find(matches_edit).unwrap();
+        let (hints, caller_diagnostics): (Vec<_>, Vec<_>) = publication
+            .diagnostics
+            .iter()
+            .partition(|diagnostic| is_standalone_hint(diagnostic));
+        assert_eq!(hints.len(), 1, "version {version}: {publication:?}");
+        assert_eq!(hints[0].range, Range::default());
+        assert_eq!(
+            caller_diagnostics.len(),
+            usize::from(!present),
+            "version {version}: {publication:?}"
+        );
+
+        let position = |pattern: &str, name: &str| {
+            let (line, text) = source
+                .lines()
+                .enumerate()
+                .find(|(_, text)| text.contains(pattern))
+                .unwrap();
+            Position::new(
+                line as u32,
+                (text.find(pattern).unwrap() + pattern.find(name).unwrap()) as u32,
+            )
+        };
+        if !present {
+            let diagnostic = caller_diagnostics[0];
+            assert_eq!(
+                diagnostic.code,
+                Some(NumberOrString::String("2-0002".into()))
+            );
+            let missing = "`numbers` is not found";
+            assert_eq!(diagnostic.message, format!("{missing}\n{missing}"));
+            let start = position("numbers::twice", "numbers");
+            assert_eq!(
+                diagnostic.range,
+                Range::new(start, Position::new(start.line, start.character + 7)),
+            );
+        }
+
+        for (name, declaration, reference) in [
+            ("twice", "pub const fn twice", "numbers::twice"),
+            ("LIMIT", "pub const LIMIT", "numbers::LIMIT"),
+        ] {
+            let at = position(reference, name);
+            let definition = client
+                .goto_definition(&uri, at.line, at.character + 1)
+                .await
+                .unwrap();
+            if present {
+                let start = position(declaration, name);
+                let span = Range::new(
+                    start,
+                    Position::new(start.line, start.character + name.len() as u32),
+                );
+                match definition {
+                    Some(GotoDefinitionResponse::Scalar(location)) => {
+                        assert_eq!(location.uri, uri);
+                        assert_eq!(location.range, span);
+                    }
+                    Some(GotoDefinitionResponse::Link(links)) if links.len() == 1 => {
+                        assert_eq!(links[0].target_uri, uri);
+                        assert_eq!(links[0].target_selection_range, span);
+                    }
+                    response => panic!("expected one definition for {name}, got {response:?}"),
+                }
+            } else {
+                assert!(
+                    definition.is_none(),
+                    "stale definition for {name}: {definition:?}"
+                );
+            }
+        }
+
+        let at = position("numbers::twice", "twice");
+        let completion = client
+            .completion(&uri, at.line, at.character)
+            .await
+            .unwrap();
+        let items = match completion {
+            Some(CompletionResponse::Array(items)) => items,
+            Some(CompletionResponse::List(list)) => list.items,
+            None => Vec::new(),
+        };
+        for name in ["twice", "LIMIT"] {
+            assert_eq!(
+                items.iter().filter(|item| item.label == name).count(),
+                usize::from(present),
+                "version {version}: completions for {name}: {items:?}"
+            );
+        }
+    }
+
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn generated_module_type_fragment_error_points_to_its_writer() {
+    const SOURCE: &str = include_str!("../../driver/tests/fixtures/module_fragment_origin.fe");
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let uri = Url::from_file_path(root.join("module_fragment_origin.fe")).unwrap();
+    let mut client = MockLspClient::start().await;
+    client
+        .initialize_at(Url::from_directory_path(&root).unwrap())
+        .await;
+
+    client.did_open(&uri, SOURCE);
+    assert!(client.wait_for_diagnostic_code(&uri, "6-0003").await);
+    let publication = client
+        .diagnostics()
+        .into_iter()
+        .find(|publication| publication.uri == uri)
+        .unwrap();
+    let errors: Vec<_> = publication
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
+        .collect();
+    let [error] = errors.as_slice() else {
+        panic!("expected one fragment error: {publication:?}");
+    };
+    assert_eq!(error.code, Some(NumberOrString::String("6-0003".into())));
+    assert_eq!(
+        error.message,
+        "trait bound is not satisfied\n`bool` doesn't implement `Name`"
+    );
+    let writer = Range::new(Position::new(6, 17), Position::new(6, 40));
+    assert_eq!(error.range, writer);
+
+    let requests: Vec<_> = publication
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.message == "module requested here")
+        .collect();
+    let [request] = requests.as_slice() else {
+        panic!("expected one module request label: {publication:?}");
+    };
+    assert_eq!(
+        request.range,
+        Range::new(Position::new(21, 0), Position::new(21, 28))
+    );
+    let Some([related]) = request.related_information.as_deref() else {
+        panic!("expected the request to link to the fragment writer: {request:?}");
+    };
+    assert_eq!(related.location.uri, uri);
+    assert_eq!(related.location.range, writer);
+
+    client.clear_diagnostics();
+    let fixed = SOURCE.replace("type_of<bool>()", "type_of<u8>()");
+    assert_ne!(fixed, SOURCE);
+    client.did_change(&uri, 2, &fixed);
+    client.wait_for_text(&uri, &fixed).await;
+    assert!(
+        client
+            .wait_for_diagnostics(|publication| {
+                publication.uri == uri
+                    && matches!(
+                        publication.diagnostics.as_slice(),
+                        [hint] if hint.severity == Some(DiagnosticSeverity::HINT)
+                            && hint.message.starts_with(STANDALONE_MESSAGE)
+                    )
+            })
+            .await,
+        "fragment diagnostics did not clear: {:?}",
+        client.diagnostics_for_uri(&uri)
+    );
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn generated_packet_edit() {
+    const PROVIDER: &str = r#"use core::meta::{Code, Generate, Item, ident_of}
+
+pub struct Provider {}
+impl Generate for Provider {
+    const fn generate() -> Code<Item> {
+        let p = ident_of([80, 97, 99, 107, 101, 116])
+        let method = ident_of([114, 101, 97, 100])
+        quote {
+            pub struct ${p} { pub value: u256 }
+            impl ${p} { pub const fn ${method}(self) -> u256 { self.value } }
+        }
+    }
+}
+"#;
+    const HEADER: &str = "pub mod numbers with (Provider)";
+    const CALLER: &str =
+        "const fn answer() -> u256 { let p = numbers::Packet { value: 19 }\n p.read() }\n";
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let uri = Url::from_file_path(root.join("packet.fe")).unwrap();
+    let mut client = MockLspClient::start().await;
+    client
+        .initialize_at(Url::from_directory_path(&root).unwrap())
+        .await;
+
+    let added = PROVIDER.replace("{ self.value }", "{ self.value + 1 }");
+    let renamed = added.replace("[114, 101, 97, 100]", "[112, 101, 101, 107]");
+    let updated = CALLER.replace("p.read()", "p.peek()");
+    let moved = format!("{renamed}\n\n{HEADER}\n{updated}");
+    let duplicated = renamed.replace(
+        "pub struct ${p} { pub value: u256 }",
+        "pub struct ${p} { pub value: u256 }\n            pub struct Packet { pub value: u256 }",
+    );
+    // The emitted impl still references Packet when both declarations exist.
+    // Remove the external caller to isolate the conflict and that ambiguity.
+    let revisions = [
+        (
+            format!("{PROVIDER}{HEADER}\n{CALLER}"),
+            Some(("read", "read")),
+            None,
+        ),
+        (
+            format!("{added}{HEADER}\n{CALLER}"),
+            Some(("read", "read")),
+            None,
+        ),
+        (
+            format!("{renamed}{HEADER}\n{CALLER}"),
+            Some(("peek", "read")),
+            Some("2-0010"),
+        ),
+        (
+            format!("{renamed}{HEADER}\n{updated}"),
+            Some(("peek", "peek")),
+            None,
+        ),
+        (moved.clone(), Some(("peek", "peek")), None),
+        (format!("{duplicated}\n\n{HEADER}\n"), None, Some("3-0100")),
+        (format!("{duplicated}\n\n"), None, None),
+        (moved, Some(("peek", "peek")), None),
+    ];
+
+    for (index, (source, expected_method, expected_code)) in revisions.into_iter().enumerate() {
+        let version = i32::try_from(index + 1).unwrap();
+        let span = |prefix: &str, token: &str| {
+            let pattern = format!("{prefix}{token}");
+            let (line, text) = source
+                .lines()
+                .enumerate()
+                .find(|(_, text)| text.contains(&pattern))
+                .unwrap_or_else(|| panic!("version {version}: missing {pattern:?}"));
+            let start = (text.find(&pattern).unwrap() + prefix.len()) as u32;
+            Range::new(
+                Position::new(line as u32, start),
+                Position::new(line as u32, start + token.len() as u32),
+            )
+        };
+        client.clear_diagnostics();
+        if index == 0 {
+            client.did_open(&uri, &source);
+        } else {
+            client.did_change(&uri, version, &source);
+        }
+        client.wait_for_text(&uri, &source).await;
+        let current = |publication: &PublishedDiagnostics| {
+            publication.uri == uri
+                && match expected_code {
+                    Some(code) => publication.diagnostics.iter().any(|diagnostic| {
+                        matches!(&diagnostic.code, Some(NumberOrString::String(actual)) if actual == code)
+                    }),
+                    None => matches!(
+                        publication.diagnostics.as_slice(),
+                        [hint] if hint.severity == Some(DiagnosticSeverity::HINT)
+                            && hint.message.starts_with(STANDALONE_MESSAGE)
+                    ),
+                }
+        };
+        assert!(
+            client.wait_for_diagnostics(current).await,
+            "version {version}: {:?}",
+            client.diagnostics_for_uri(&uri)
+        );
+        let publications = client.diagnostics();
+        let publication = publications
+            .iter()
+            .find(|publication| current(publication))
+            .unwrap();
+        let errors: Vec<_> = publication
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
+            .collect();
+        assert_eq!(
+            errors.len(),
+            usize::from(expected_code.is_some()) + usize::from(expected_code == Some("3-0100")),
+            "version {version}: {publication:?}"
+        );
+
+        if expected_code == Some("2-0010") {
+            let error = errors[0];
+            assert!(
+                error.message.starts_with("no method named `read`"),
+                "{error:?}"
+            );
+            assert_eq!(error.range, span("p.", "read"));
+        }
+        if expected_code == Some("3-0100") {
+            let find_error = |code: &str| {
+                *errors.iter().find(|error| {
+                matches!(&error.code, Some(NumberOrString::String(actual)) if actual == code)
+            }).unwrap_or_else(|| panic!("missing {code}: {errors:?}"))
+            };
+            let ambiguity = find_error("2-0004");
+            assert_eq!(ambiguity.range, span("impl ", "${p}"));
+            let error = find_error("3-0100");
+            assert_eq!(
+                error.message,
+                "conflicting definitions of `Packet`\n`Packet` is defined here"
+            );
+            assert_eq!(error.range, span("pub struct ", "${p}"));
+            for (message, expected) in [
+                ("`Packet` is redefined here", span("pub struct ", "Packet")),
+                ("module requested here", span("", HEADER)),
+            ] {
+                let matching: Vec<_> = publication
+                    .diagnostics
+                    .iter()
+                    .filter(|label| {
+                        label.message == message
+                            && label.related_information.as_ref().is_some_and(|links| {
+                                links.iter().any(|link| link.location.range == error.range)
+                            })
+                    })
+                    .collect();
+                let [label] = matching.as_slice() else {
+                    panic!("version {version}: expected {message}: {publication:?}");
+                };
+                assert_eq!(label.range, expected);
+                let Some([related]) = label.related_information.as_deref() else {
+                    panic!("version {version}: missing conflict link: {label:?}");
+                };
+                assert_eq!(related.location.uri, uri);
+                assert_eq!(related.location.range, error.range);
+            }
+            assert_eq!(publication.diagnostics.len(), 8, "{publication:?}");
+        }
+
+        if expected_code == Some("3-0100") {
+            continue;
+        }
+        let Some(DocumentSymbolResponse::Nested(symbols)) =
+            client.document_symbols(&uri).await.unwrap()
+        else {
+            panic!("version {version}: expected document symbols");
+        };
+        for name in ["read", "peek", "Packet", "numbers"] {
+            let expected = expected_method
+                .is_some_and(|(method, _)| name == method || matches!(name, "Packet" | "numbers"));
+            let matching: Vec<_> = symbols
+                .iter()
+                .filter(|symbol| symbol.name.split_whitespace().last() == Some(name))
+                .collect();
+            assert_eq!(
+                matching.len(),
+                usize::from(expected),
+                "version {version}: {symbols:?}"
+            );
+            if expected && name == "numbers" {
+                assert_eq!(matching[0].selection_range, span("pub mod ", "numbers"));
+            }
+        }
+
+        let Some((method, call)) = expected_method else {
+            continue;
+        };
+        let call = span("p.", call);
+        let definition = client
+            .goto_definition(&uri, call.start.line, call.start.character + 1)
+            .await
+            .unwrap();
+        if expected_code.is_some() {
+            assert!(
+                definition.is_none(),
+                "version {version}: stale definition {definition:?}"
+            );
+        } else {
+            let expected = span("pub const fn ", "${method}");
+            match definition {
+                Some(GotoDefinitionResponse::Scalar(location)) => {
+                    assert_eq!(location.uri, uri);
+                    assert_eq!(location.range, expected);
+                }
+                Some(GotoDefinitionResponse::Link(links)) if links.len() == 1 => {
+                    assert_eq!(links[0].target_uri, uri);
+                    assert_eq!(links[0].target_selection_range, expected);
+                }
+                response => {
+                    panic!("version {version}: expected one method definition: {response:?}")
+                }
+            }
+        }
+        let items = match client
+            .completion(&uri, call.start.line, call.start.character)
+            .await
+            .unwrap()
+        {
+            Some(CompletionResponse::Array(items)) => items,
+            Some(CompletionResponse::List(list)) => list.items,
+            None => Vec::new(),
+        };
+        for name in ["read", "peek"] {
+            assert_eq!(
+                items.iter().filter(|item| item.label == name).count(),
+                usize::from(name == method),
+                "version {version}: completions for {name}: {items:?}"
+            );
+        }
+    }
+    client.shutdown().await;
+}

@@ -11,6 +11,19 @@ ast_node! {
     IntoIterator<Item=FuncParam>,
 }
 
+impl FuncParamList {
+    pub fn elements(&self) -> impl Iterator<Item = super::DeclListElement<FuncParam>> {
+        self.syntax()
+            .children()
+            .filter_map(super::DeclListElement::cast)
+    }
+
+    /// Whether this list is the body of a `quote params` expression.
+    pub fn is_braced(&self) -> bool {
+        support::token(self.syntax(), SK::LBrace).is_some()
+    }
+}
+
 ast_node! {
     /// A single parameter.
     /// `self`
@@ -21,6 +34,11 @@ ast_node! {
     SK::FnParam,
 }
 impl FuncParam {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the `ref` keyword for shorthand borrowed receivers (`ref self`).
     pub fn ref_token(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::RefKw)
@@ -60,7 +78,9 @@ impl FuncParam {
 
         match (param_names.next(), param_names.next()) {
             (Some(FuncParamName::Underscore(_)), Some(_)) => true,
-            (Some(FuncParamName::Underscore(_)), None) => self.pat().is_some(),
+            (Some(FuncParamName::Underscore(_)), None) => {
+                self.pat().is_some() || self.name_hole().is_some()
+            }
             _ => false,
         }
     }
@@ -85,7 +105,7 @@ impl FuncParam {
     /// Returns the name of the parameter.
     /// `a` in `_ a: u256`.
     pub fn name(&self) -> Option<FuncParamName> {
-        if self.pat().is_some() {
+        if self.pat().is_some() || self.name_hole().is_some() {
             return None;
         }
         let mut param_names = self.syntax().children_with_tokens().filter_map(|child| {
@@ -183,6 +203,11 @@ ast_node! {
     SK::CallArg,
 }
 impl CallArg {
+    /// A name splice in this slot inside a quotation.
+    pub fn label_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the label of the argument.
     /// `label1` in `label1: arg1`.
     pub fn label(&self) -> Option<SyntaxToken> {
@@ -204,6 +229,11 @@ ast_node! {
     SK::TypeGenericParam,
 }
 impl TypeGenericParam {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
     }
@@ -223,6 +253,11 @@ ast_node! {
     SK::ShapeGenericParam,
 }
 impl ShapeGenericParam {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// The parameter's name, after the `shape` keyword.
     pub fn name(&self) -> Option<SyntaxToken> {
         self.syntax()
@@ -240,6 +275,11 @@ ast_node! {
     SK::ConstGenericParam,
 }
 impl ConstGenericParam {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the const generic parameter.
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
@@ -331,6 +371,11 @@ ast_node! {
     SK::AssocTypeGenericArg,
 }
 impl AssocTypeGenericArg {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
     }
@@ -465,6 +510,11 @@ ast_node! {
     SK::UsesParam,
 }
 impl UsesParam {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the `mut` keyword if present.
     pub fn mut_token(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::MutKw)

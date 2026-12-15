@@ -2,7 +2,7 @@
 //! emitted source string. Provider evaluation has completed before this query.
 use super::FileLowerCtxt;
 use crate::hir_def::{QuotedPathOrigin, TopLevelMod};
-use common::generation::{FrozenCode, FrozenCodeKind, FrozenHoleValue};
+use common::generation::{FrozenCode, FrozenCodeKind, FrozenHoleValue, RequestSite};
 use parser::ast::{self, prelude::*};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -10,9 +10,10 @@ pub struct GenerationLoweringError {
     pub file: common::file::File,
     pub primary_range: parser::TextRange,
     pub message: String,
-    pub request_range: Option<parser::TextRange>,
+    pub request: Option<RequestSite>,
 }
 
+#[derive(Clone)]
 pub(crate) struct ActiveQuoteFrame<'db> {
     pub(super) frame_id: usize,
     pub(super) quote_top_mod: TopLevelMod<'db>,
@@ -51,6 +52,7 @@ impl<'db> ActiveQuoteFrame<'db> {
 pub(super) enum QuotedMember {
     Item(ast::Item),
     Shape(ast::TraitShapeItem),
+    Associated(ast::TraitItem),
 }
 
 impl QuotedMember {
@@ -58,7 +60,7 @@ impl QuotedMember {
     pub(super) fn item_kind(&self) -> Option<ast::ItemKind> {
         match self {
             Self::Item(item) => item.kind(),
-            Self::Shape(_) => None,
+            Self::Shape(_) | Self::Associated(_) => None,
         }
     }
 
@@ -66,6 +68,7 @@ impl QuotedMember {
         match self {
             Self::Item(item) => item.syntax(),
             Self::Shape(shape) => shape.syntax(),
+            Self::Associated(item) => item.syntax(),
         }
     }
 }
@@ -108,8 +111,15 @@ fn lower_member_code<'db>(
                         lower(ctxt, QuotedMember::Item(item));
                     } else if let Some(shape) = ast::TraitShapeItem::cast(child.clone()) {
                         lower(ctxt, QuotedMember::Shape(shape));
-                    } else if let Some(hole) = ast::QuoteHole::cast(child) {
+                    } else if let Some(member) = ast::TraitItem::cast(child.clone()) {
+                        lower(ctxt, QuotedMember::Associated(member));
+                    } else if let Some(hole) = ast::QuoteHole::cast(child.clone()) {
                         lower_member_hole(ctxt, hole, lower);
+                    } else {
+                        ctxt.record_generation_error(
+                            child.text_range(),
+                            "this quotation child is not supported in this member list",
+                        );
                     }
                 }
             } else if let Some(block) = quote.body() {
@@ -151,6 +161,24 @@ fn lower_member_code<'db>(
     }
 }
 
+/// Install the returned items in the authored module's already-entered scope.
+pub(super) fn lower_generated_module_items<'db>(ctxt: &mut FileLowerCtxt<'db>, code: &FrozenCode) {
+    lower_member_code(ctxt, code, &mut lower_generated_module_member);
+}
+
+pub(super) fn lower_generated_module_member<'db>(
+    ctxt: &mut FileLowerCtxt<'db>,
+    member: QuotedMember,
+) {
+    match member {
+        QuotedMember::Item(item) => crate::hir_def::ItemKind::lower_ast(ctxt, item),
+        member => ctxt.record_generation_error(
+            member.syntax().text_range(),
+            "an associated member belongs inside a trait or implementation",
+        ),
+    }
+}
+
 /// Lower an explicit derive's output as members of its authored header. The
 /// header owns the implementation's identity, binders, and requirements; the
 /// provider supplies every member, which ordinary impl conformance then admits
@@ -160,18 +188,7 @@ pub(super) fn lower_derive_members<'db>(
     code: &FrozenCode,
     lower: &mut dyn FnMut(&mut FileLowerCtxt<'db>, QuotedMember),
 ) {
-    if !matches!(
-        code,
-        FrozenCode::Template {
-            kind: FrozenCodeKind::Item,
-            ..
-        } | FrozenCode::Concat {
-            kind: FrozenCodeKind::Item,
-            ..
-        } | FrozenCode::Empty {
-            kind: FrozenCodeKind::Item
-        }
-    ) {
+    if code.kind() != FrozenCodeKind::Item {
         ctxt.record_generation_error(
             parser::TextRange::empty(0.into()),
             "a derived implementation requires Code<Item> members",
@@ -195,5 +212,75 @@ pub(super) fn lower_member_hole<'db>(
             hole.syntax().text_range(),
             "member quotation hole requires Code<Item>",
         );
+    }
+}
+
+/// Lower complete elements in destination order. Each fragment contributes
+/// its own writer frame while the destination retains its enclosing scope.
+pub(super) fn lower_declaration_elements<'db, T: AstNode<Language = parser::FeLang>>(
+    ctxt: &mut FileLowerCtxt<'db>,
+    list: &parser::SyntaxNode,
+    kind: FrozenCodeKind,
+    lower: &mut dyn FnMut(&mut FileLowerCtxt<'db>, T),
+) {
+    for element in list.children().filter_map(ast::DeclListElement::cast) {
+        match element {
+            ast::DeclListElement::Element(element) => lower(ctxt, element),
+            ast::DeclListElement::Spread(hole) => {
+                let range = hole.syntax().text_range();
+                match ctxt.current_hole(range) {
+                    Some(FrozenHoleValue::Code(code)) => {
+                        lower_declaration_code(ctxt, &code, kind, range, lower);
+                    }
+                    _ => ctxt.record_generation_error(range, "expected a declaration list splice"),
+                }
+            }
+        }
+    }
+}
+
+fn lower_declaration_code<'db, T: AstNode<Language = parser::FeLang>>(
+    ctxt: &mut FileLowerCtxt<'db>,
+    code: &FrozenCode,
+    kind: FrozenCodeKind,
+    range: parser::TextRange,
+    lower: &mut dyn FnMut(&mut FileLowerCtxt<'db>, T),
+) {
+    if code.kind() != kind {
+        ctxt.record_generation_error(range, "declaration list splice has the wrong list category");
+        return;
+    }
+    match code {
+        FrozenCode::Empty { .. } => {}
+        FrozenCode::Concat { parts, .. } => {
+            for part in parts {
+                lower_declaration_code(ctxt, part, kind, range, lower);
+            }
+        }
+        FrozenCode::Template {
+            quote_file,
+            quote_range,
+            producer_module,
+            producer_block,
+            holes,
+            ..
+        } => {
+            let (quote, frame) = ctxt.resolve_quote_template(
+                quote_file,
+                *quote_range,
+                *producer_module,
+                *producer_block,
+                true,
+                holes.clone(),
+            );
+            ctxt.quote_frames.push(frame);
+            if let Some(list) = crate::core::meta::quote_declaration_list(&quote) {
+                lower_declaration_elements(ctxt, &list, kind, lower);
+            } else {
+                ctxt.record_generation_error(*quote_range, "expected a declaration list quotation");
+            }
+            ctxt.quote_frames.pop();
+        }
+        _ => ctxt.record_generation_error(range, "expected a declaration list fragment"),
     }
 }

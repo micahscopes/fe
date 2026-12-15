@@ -43,9 +43,12 @@ module.exports = grammar({
     $._quote_enter,
     $._quote_leave,
     $._quote_splice_start,
+    $._module_header_end,
+    $._quote_signature_end,
   ],
 
   word: $ => $.identifier,
+  inline: $ => [$._quoted_name, $._quote_splice],
 
   supertypes: $ => [
     $._type,
@@ -62,6 +65,8 @@ module.exports = grammar({
     [$.where_clause, $._condition_atom_no_let],
     [$.tuple_expression, $.tuple_pattern],
     [$._expression, $._pattern],
+    [$.match_arm_list, $.quote_members],
+    [$.trait_type_item, $.type_alias],
     [$._expression, $.identifier_pattern, $.path_segment],
     [$.match_arm_list, $.block],
     [$.literal_pattern, $.literal],
@@ -69,19 +74,26 @@ module.exports = grammar({
     [$._expression, $._condition_atom_no_let, $._path, $.path_segment],
     [$.where_clause],
     [$._type, $._expression],
+    [$._type, $.path_segment],
+    [$._type, $._expression, $.path_segment],
+    [$._pattern, $.path_segment],
+    [$._expression, $._pattern, $.path_segment],
+    [$._expression, $._condition_atom_no_let, $.path_segment],
+    [$._expression, $._condition_operand, $._condition_atom_no_let, $.path_segment],
     // `pub (` in a tuple struct field is either a visibility restriction such
     // as `pub(ingot)` or a plain `pub` followed by a tuple type.
     [$.visibility],
     [$.qualified_path_type, $.qualified_path_expression],
     [$.tuple_type, $.tuple_expression],
     // A quotation body that is a block, a list of members or a list of items
-    // reads alike until a splice, a shape member or the end settles it. A body
-    // that starts with splices is also an arm list until an arm or an item
-    // follows them.
+    // reads alike until a splice, a shape member or the end settles it. A splice
+    // that ends a statement is the same tokens in all three, whether it is a
+    // splice of one element or a list splice.
     [$.quote_members, $.quote_items, $.block],
-    [$._expression, $.match_arm_list, $.quote_splice_statement],
-    [$.match_arm_list, $.quote_splice_statement],
-    [$.match_arm_list, $.quote_spread_statement],
+    [$.quote_items, $.block],
+    [$._expression, $._terminated_quote_splice, $.quote_splice_statement],
+    [$._terminated_quote_splice, $.quote_splice_statement],
+    [$._terminated_quote_splice, $.quote_spread_statement],
     // Self type vs self path segment vs expression
     [$.self_type, $.path_segment],
     [$.self_type, $._expression, $.path_segment],
@@ -115,6 +127,9 @@ module.exports = grammar({
     // `init` block or a `recv` block
     [$.contract_fields],
     [$.where_clause, $._condition_operand, $._condition_atom_no_let],
+    [$.where_clause, $._condition_operand, $._condition_atom_no_let, $._path, $.path_segment],
+    [$.where_clause, $._condition_operand, $._condition_atom_no_let, $._path],
+    [$.where_clause, $._condition_operand, $._condition_atom_no_let, $.path_segment],
     [$._condition_operand, $._condition_atom_no_let, $._path],
     [$._condition_operand, $._condition_atom_no_let, $._path, $.path_segment],
     [$._condition_operand, $._condition_atom_no_let],
@@ -181,7 +196,7 @@ module.exports = grammar({
     use_tree: $ => prec.right(seq(
       repeat(seq($.use_path_segment, '::')),
       choice(
-        seq($.use_path_segment, optional(seq('as', choice($.identifier, '_')))),
+        seq($.use_path_segment, optional(seq('as', choice($._quoted_name, '_')))),
         $.use_tree_list,
         '*',
       ),
@@ -194,7 +209,7 @@ module.exports = grammar({
     ),
 
     use_path_segment: $ => choice(
-      $.identifier,
+      $._quoted_name,
       'self',
       'super',
       'ingot',
@@ -205,7 +220,7 @@ module.exports = grammar({
       optional($.attribute_list),
       optional($.visibility),
       'const',
-      field('name', choice($.identifier, $.quote_splice)),
+      field('name', $._quoted_name),
       ':',
       field('type', $._type),
       '=',
@@ -218,6 +233,11 @@ module.exports = grammar({
       $._function_signature,
       // A block that could be the body or a braced `where` condition after a
       // `,` is the body, as the compiler's parser reads it.
+      field('body', prec.dynamic(1, $.block)),
+    )),
+
+    _member_function: $ => prec.right(seq(
+      $._function_signature,
       optional(field('body', prec.dynamic(1, $.block))),
     )),
 
@@ -228,7 +248,7 @@ module.exports = grammar({
       optional('unsafe'),
       optional('const'),
       'fn',
-      field('name', choice($.identifier, $.quote_splice)),
+      field('name', $._quoted_name),
       optional($.generic_param_list),
       $.parameter_list,
       optional(seq('->', field('return_type', $._type))),
@@ -238,9 +258,11 @@ module.exports = grammar({
 
     parameter_list: $ => seq(
       '(',
-      sepTrailing($.parameter, ','),
+      sepTrailing($._parameter_list_element, ','),
       ')',
     ),
+
+    _parameter_list_element: $ => choice($.parameter, listSplice($)),
 
     parameter: $ => choice(
       // spread parameter: `..A`, the parameters a shape lists
@@ -255,7 +277,7 @@ module.exports = grammar({
       seq(
         optional(choice('mut', 'var', 'ref', 'own')),
         field('label', choice($.identifier, '_')),
-        field('name', choice($.identifier, '_')),
+        field('name', choice($._quoted_name, '_')),
         ':',
         field('type', $._type),
       ),
@@ -263,7 +285,7 @@ module.exports = grammar({
       // e.g., `bar: i32`, `var baz: own u256`
       seq(
         optional(choice('mut', 'var', 'ref', 'own')),
-        field('name', choice($.identifier, '_')),
+        field('name', choice($._quoted_name, '_')),
         ':',
         field('type', $._type),
       ),
@@ -289,7 +311,7 @@ module.exports = grammar({
       optional($.attribute_list),
       optional($.visibility),
       'struct',
-      field('name', $.identifier),
+      field('name', $._quoted_name),
       optional($.generic_param_list),
       choice(
         seq(
@@ -317,7 +339,7 @@ module.exports = grammar({
 
     record_field_def_list: $ => seq(
       '{',
-      sepTrailing($._record_field_def_item, ','),
+      sepTrailing(choice($._record_field_def_item, listSplice($)), ','),
       '}',
     ),
 
@@ -330,7 +352,7 @@ module.exports = grammar({
       optional($.visibility),
       optional('unsafe'),
       optional('mut'),
-      field('name', $.identifier),
+      field('name', $._quoted_name),
       ':',
       field('type', $._type),
     ),
@@ -340,7 +362,7 @@ module.exports = grammar({
       optional($.attribute_list),
       optional($.visibility),
       'enum',
-      field('name', $.identifier),
+      field('name', $._quoted_name),
       optional($.generic_param_list),
       optional($.where_clause),
       field('body', $.variant_def_list),
@@ -348,13 +370,13 @@ module.exports = grammar({
 
     variant_def_list: $ => seq(
       '{',
-      sepTrailing($.variant_def, ','),
+      sepTrailing(choice($.variant_def, listSplice($)), ','),
       '}',
     ),
 
     variant_def: $ => seq(
       optional($.attribute_list),
-      field('name', $.identifier),
+      field('name', $._quoted_name),
       optional(choice(
         $.tuple_type,
         $.record_field_def_list,
@@ -366,7 +388,7 @@ module.exports = grammar({
       optional($.attribute_list),
       optional($.visibility),
       'contract',
-      field('name', $.identifier),
+      field('name', $._quoted_name),
       optional($.uses_clause),
       '{',
       optional($.contract_fields),
@@ -430,7 +452,7 @@ module.exports = grammar({
       optional($.attribute_list),
       optional($.visibility),
       'msg',
-      field('name', $.identifier),
+      field('name', $._quoted_name),
       '{',
       sepTrailing($.msg_variant, ','),
       '}',
@@ -438,7 +460,7 @@ module.exports = grammar({
 
     msg_variant: $ => seq(
       optional($.attribute_list),
-      field('name', $.identifier),
+      field('name', $._quoted_name),
       optional($.msg_variant_params),
       optional(seq('->', field('return_type', $._type))),
     ),
@@ -469,7 +491,7 @@ module.exports = grammar({
       // (mode prefix on type handled by mode_type in _type rule)
       seq(
         optional(choice('mut', 'mut?', 'ref', 'own')),
-        field('name', choice($.identifier, '_')),
+        field('name', choice($._quoted_name, '_')),
         ':',
         field('type', $._type),
       ),
@@ -487,7 +509,7 @@ module.exports = grammar({
       optional($.visibility),
       optional('unsafe'),
       'trait',
-      field('name', $.identifier),
+      field('name', $._quoted_name),
       optional($.generic_param_list),
       optional($.super_trait_list),
       optional($.where_clause),
@@ -518,11 +540,11 @@ module.exports = grammar({
     trait_item_list: $ => seq(
       '{',
       repeat(choice(
-        $.function_definition,
+        alias($._member_function, $.function_definition),
         $.trait_type_item,
         $.trait_const_item,
         $.trait_uses_item,
-        $.quote_splice,
+        $._quote_splice,
         $.trait_shape_item,
       )),
       '}',
@@ -532,7 +554,7 @@ module.exports = grammar({
     trait_shape_item: $ => seq(
       optional($.attribute_list),
       'shape',
-      field('name', $.identifier),
+      field('name', $._quoted_name),
       optional(seq('=', $._type)),
     ),
 
@@ -540,14 +562,14 @@ module.exports = grammar({
     trait_uses_item: $ => seq(
       optional($.attribute_list),
       'uses',
-      field('name', $.identifier),
+      field('name', $._quoted_name),
       optional(seq('=', choice($.uses_param_list, $.uses_param))),
     ),
 
     trait_type_item: $ => seq(
       optional($.attribute_list),
       'type',
-      field('name', $.identifier),
+      field('name', $._quoted_name),
       optional(seq(':', $.type_bound_list)),
       optional(seq('=', $._type)),
     ),
@@ -555,7 +577,7 @@ module.exports = grammar({
     trait_const_item: $ => seq(
       optional($.attribute_list),
       'const',
-      field('name', choice($.identifier, $.quote_splice)),
+      field('name', $._quoted_name),
       ':',
       field('type', $._type),
       optional(seq('=', field('value', $._expression))),
@@ -567,7 +589,7 @@ module.exports = grammar({
       optional($.attribute_list),
       optional($.visibility),
       'const',
-      field('name', choice($.identifier, $.quote_splice)),
+      field('name', $._quoted_name),
       ':',
       field('type', $._type),
       optional(seq('=', field('value', $._expression))),
@@ -606,7 +628,7 @@ module.exports = grammar({
 
     impl_item_list: $ => seq(
       '{',
-      repeat(choice($.function_definition, $.impl_const_item, $.quote_splice)),
+      repeat(choice($.function_definition, $.impl_const_item, $._quote_splice)),
       '}',
     ),
 
@@ -615,7 +637,7 @@ module.exports = grammar({
       optional($.attribute_list),
       optional($.visibility),
       'type',
-      field('name', $.identifier),
+      field('name', $._quoted_name),
       optional($.generic_param_list),
       '=',
       field('type', $._type),
@@ -655,16 +677,37 @@ module.exports = grammar({
       optional(','),
     ),
 
-    // Module definition
+    // Module definition or bodyless provider request.
     mod_definition: $ => seq(
       optional($.attribute_list),
       optional($.visibility),
       'mod',
-      field('name', $.identifier),
-      '{',
-      optional($.inner_attribute_list),
-      repeat($._item),
-      '}',
+      field('name', $._quoted_name),
+      choice(
+        seq(
+          '{',
+          optional($.inner_attribute_list),
+          repeat(choice($._item, $._terminated_quote_splice)),
+          '}',
+        ),
+        seq(
+          'with',
+          '(',
+          field('generate_provider', $.module_provider_path),
+          ')',
+          alias($._module_header_end, ';'),
+        ),
+      ),
+    ),
+
+    module_provider_path: $ => seq(
+      $._module_provider_segment,
+      repeat(seq('::', $._module_provider_segment)),
+    ),
+
+    _module_provider_segment: $ => choice(
+      seq($.path_segment, optional($.generic_arg_list)),
+      seq($._generic_open, $._type, 'as', $.trait_ref, '>'),
     ),
 
     // Extern block
@@ -674,7 +717,7 @@ module.exports = grammar({
       '{',
       // An extern function has no body, so a block in its `where` clause is
       // always a condition.
-      repeat(alias($._function_signature, $.function_definition)),
+      repeat(choice(alias($._function_signature, $.function_definition), $._quote_splice)),
       '}',
     ),
 
@@ -689,18 +732,18 @@ module.exports = grammar({
     // `shape A`: a callable's parameter list
     shape_generic_param: $ => seq(
       'shape',
-      field('name', $.identifier),
+      field('name', $._quoted_name),
     ),
 
     type_generic_param: $ => seq(
-      field('name', $.identifier),
+      field('name', $._quoted_name),
       optional(seq(':', $.type_bound_list)),
       optional(seq('=', field('default', $._type))),
     ),
 
     const_generic_param: $ => seq(
       'const',
-      field('name', $.identifier),
+      field('name', $._quoted_name),
       ':',
       field('type', $._type),
       optional(seq('=', field('default', choice($.block, $.literal)))),
@@ -762,7 +805,7 @@ module.exports = grammar({
 
     // `Item = T`, or an associated shape at a mode, `Step<ref> = ref T`
     assoc_type_generic_arg: $ => seq(
-      field('name', $.identifier),
+      field('name', $._quoted_name),
       optional(field('mode', $.generic_arg_list)),
       '=',
       field('type', $._type),
@@ -770,7 +813,7 @@ module.exports = grammar({
 
     where_clause: $ => seq(
       'where',
-      sep1(choice($.where_predicate, $.where_const_predicate, $.quote_splice, listSplice($)), ','),
+      sep1(choice($.where_predicate, $.where_const_predicate, $._quote_splice), ','),
       optional(','),
     ),
 
@@ -814,7 +857,7 @@ module.exports = grammar({
       'as',
       field('trait', $.trait_ref),
       '>',
-      repeat1(seq('::', field('name', $.identifier))),
+      repeat1(seq('::', field('name', $._quoted_name))),
     )),
 
     path_type: $ => prec.right(PREC.PATH + 5, seq(
@@ -901,7 +944,7 @@ module.exports = grammar({
       'as',
       field('trait', $.trait_ref),
       '>',
-      repeat1(seq('::', field('name', $.identifier))),
+      repeat1(seq('::', field('name', $._quoted_name))),
     )),
 
     binary_expression: $ => {
@@ -1106,14 +1149,14 @@ module.exports = grammar({
       prec(1, seq(
         field('path', $._path),
         '::',
-        field('name', choice($.identifier, 'self', 'Self', 'super', 'ingot')),
+        field('name', choice($._quoted_name, 'self', 'Self', 'super', 'ingot')),
       )),
       // Generic path segment: Foo<T>::name, Self::Ptr<T>::name
       prec(1, seq(
         field('path', $._path),
         field('type_arguments', $.generic_arg_list),
         '::',
-        field('name', choice($.identifier, 'self', 'Self', 'super', 'ingot')),
+        field('name', choice($._quoted_name, 'self', 'Self', 'super', 'ingot')),
       )),
     ),
 
@@ -1131,7 +1174,7 @@ module.exports = grammar({
 
     record_field: $ => choice(
       seq(
-        field('name', choice($.identifier, $.quote_splice)),
+        field('name', $._quoted_name),
         ':',
         field('value', $._expression),
       ),
@@ -1468,7 +1511,7 @@ module.exports = grammar({
 
     match_arm_list: $ => seq(
       '{',
-      repeat(choice($.match_arm, seq(choice($.quote_splice, listSplice($)), choice(',', $._terminator)))),
+      repeat(choice($.match_arm, $._terminated_quote_splice, seq($._quote_splice, ','))),
       '}',
     ),
 
@@ -1512,12 +1555,17 @@ module.exports = grammar({
       seq(
         alias($._quote_keyword, 'quote'),
         optional('!'),
-        'type',
-        $._quote_enter,
-        field('body', $.quote_type_list),
+        choice(
+          seq('type', $._quote_enter, field('body', $.quote_type_list)),
+          seq('params', $._quote_enter, field('body', $.quote_param_list)),
+          seq('fields', $._quote_enter, field('body', $.record_field_def_list)),
+          seq('variants', $._quote_enter, field('body', $.variant_def_list)),
+        ),
         $._quote_leave,
       ),
     ),
+
+    quote_param_list: $ => seq('{', sepTrailing($._parameter_list_element, ','), '}'),
 
     quote_type_list: $ => seq('{', sepTrailing(choice($._type, listSplice($)), ','), '}'),
 
@@ -1530,28 +1578,46 @@ module.exports = grammar({
 
     quote_where: $ => seq('{', $.where_clause, '}'),
 
-    // The members of an implementation that declare an associated shape, such
-    // as `quote { shape Step = (own usize, D::Step) }`. A block cannot hold a
-    // shape, so a body with one is read as members.
+    // Required signatures and associated members are permitted at the
+    // quotation boundary, even where ordinary blocks require definitions.
     quote_members: $ => seq(
       '{',
-      repeat(choice($._statement, $._item)),
-      $.trait_shape_item,
-      repeat(choice($._statement, $._item, $.trait_shape_item)),
+      repeat(choice($._item, $._terminated_quote_splice)),
+      $._quoted_member,
+      repeat(choice($._item, $._terminated_quote_splice, $._quoted_member)),
       '}',
     ),
+
+    _terminated_quote_splice: $ => seq($._quote_splice, $._terminator),
+
+    _quoted_member: $ => choice(
+      seq(alias($._function_signature, $.function_definition), $._quote_signature_end),
+      $.trait_type_item,
+      $.trait_uses_item,
+      $.trait_shape_item,
+    ),
+
+    _quoted_name: $ => choice($.identifier, $.quote_splice),
 
     quote_open_list: $ => seq('(', sepTrailing($.identifier, ','), ')'),
 
     quote_splice: $ => seq(alias($._quote_splice_start, '$'), '{', field('value', $._expression), '}'),
 
+    // A splice of one element, or a list splice, in a position that takes a
+    // list of elements: an item list (module, implementation, trait and
+    // extern members), a quoted member list and the lists named below.
+    _quote_splice: $ => choice($.quote_splice, listSplice($)),
+
     // A list splice, `${..xs}`, stands for the elements of a list. The
     // compiler's parser accepts it only as an element of a tuple type, a
     // generic argument list, a tuple expression, a call argument list without
-    // a label, a match arm list, a where clause, a quoted item list and the
-    // list of `quote type { .. }`. Those rules name `listSplice` (below); no
-    // other position does, so the marker is refused elsewhere as it is by the
-    // compiler. The node is a `quote_splice` with a `spread` field.
+    // a label, a match arm list, a where clause, a quoted item list, the
+    // list of `quote type { .. }`, a parameter list, a record field list, a
+    // variant list, and the members of a module, an implementation, a trait
+    // or an extern block. Those rules name `listSplice` (below), directly or
+    // through `_quote_splice`; no other position does, so the marker is
+    // refused elsewhere as it is by the compiler. The node is a
+    // `quote_splice` with a `spread` field.
     quote_list_splice: $ => seq(alias($._quote_splice_start, '$'), '{', field('spread', '..'), field('value', $._expression), '}'),
 
     // The body of a quotation that is a list of items and splices: splices, then
@@ -1650,7 +1716,7 @@ module.exports = grammar({
 
     call_arg: $ => choice(
       seq(
-        field('label', $.identifier),
+        field('label', $._quoted_name),
         ':',
         field('value', $._expression),
       ),
@@ -1803,7 +1869,7 @@ module.exports = grammar({
 
     record_pattern_field: $ => choice(
       seq(
-        field('name', choice($.identifier, $.quote_splice)),
+        field('name', $._quoted_name),
         ':',
         field('pattern', $._pattern),
       ),
@@ -1812,7 +1878,7 @@ module.exports = grammar({
       $.path_tuple_pattern,
       // Scoped path in field position: e.g., `Bar::Unit` inside `Foo { x, Bar::Unit }`
       $.scoped_path,
-      field('name', choice($.identifier, $.quote_splice)),
+      field('name', $._quoted_name),
       // Marked shorthand bindings: `Foo { mut x, ref y, var z }`
       $.mut_pattern,
       $.maybe_mut_pattern,
@@ -1832,7 +1898,7 @@ module.exports = grammar({
     // _path: shared between expression and type contexts
     // Used as the left side of scoped_path for recursive qualification
     _path: $ => choice(
-      $.identifier,
+      $._quoted_name,
       $.scoped_path,
       'self',
       'Self',
@@ -1847,7 +1913,7 @@ module.exports = grammar({
     )),
 
     path_segment: $ => choice(
-      $.identifier,
+      $._quoted_name,
       // A trait may be named `Constraint`, `Fn`, or `FnMut`, which also appear
       // in kind bounds and callable trait shapes.
       alias('Constraint', $.identifier),

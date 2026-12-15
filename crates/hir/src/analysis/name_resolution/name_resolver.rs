@@ -1,19 +1,16 @@
 use std::{cmp, fmt, mem};
 
-use crate::{
-    core::{
-        hir_def::{
-            Enum, EnumVariant, GenericParam, GenericParamOwner, HirIngot, IdentId, ItemKind, Mod,
-            TopLevelMod, Trait, Use, Visibility,
-            prim_ty::PrimTy,
-            scope_graph::{
-                EdgeKind, FieldEdge, GenericParamEdge, ModEdge, ScopeId, TraitEdge, TraitTypeEdge,
-                TypeEdge, ValueEdge, VariantEdge,
-            },
+use crate::core::{
+    hir_def::{
+        Enum, EnumVariant, GenericParam, GenericParamOwner, HirIngot, IdentId, ItemKind, Mod,
+        TopLevelMod, Trait, Use, Visibility,
+        prim_ty::PrimTy,
+        scope_graph::{
+            EdgeKind, FieldEdge, GenericParamEdge, ModEdge, ScopeId, TraitEdge, TraitTypeEdge,
+            TypeEdge, ValueEdge, VariantEdge,
         },
-        span::DynLazySpan,
     },
-    hir_def::scope_graph::ScopeEdge,
+    span::DynLazySpan,
 };
 use bitflags::bitflags;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -21,8 +18,8 @@ use salsa::SalsaValue;
 use thin_vec::ThinVec;
 
 use super::{
-    import_resolver::Importer,
-    visibility_checker::{is_scope_visible_from, is_use_visible},
+    import_resolver::{Importer, PendingModule},
+    visibility_checker::{is_scope_visible_at_destination, is_scope_visible_from, is_use_visible},
 };
 use crate::analysis::HirAnalysisDb;
 
@@ -54,6 +51,9 @@ pub struct QueryDirective {
     /// A quote-local probe follows lexical parents only within generated code.
     stay_inside_quote: bool,
 
+    /// Follow the ordinary parent at a generated declaration.
+    destination: bool,
+
     /// If `allow_assoc_fn` is `false`, functions defined in an `impl`,
     /// `impl trait` or `trait` scope are not visible. This is the case for
     /// queries propagated to a lexical parent: like in Rust, associated
@@ -83,6 +83,7 @@ impl QueryDirective {
             allow_lex: true,
             allow_external: true,
             stay_inside_quote: false,
+            destination: false,
             allow_assoc_fn: true,
             allow_enclosing_item_bindings: true,
         }
@@ -96,6 +97,11 @@ impl QueryDirective {
 
     pub(super) fn disallow_external(mut self) -> Self {
         self.allow_external = false;
+        self
+    }
+
+    pub(crate) fn at_destination(mut self) -> Self {
+        self.destination = true;
         self
     }
 
@@ -134,9 +140,52 @@ impl Default for QueryDirective {
 pub struct NameResBucket<'db> {
     // Contains a maximum of 3 entries (one for each distinct NameDomain)
     pub(super) bucket: ThinVec<(NameDomain, NameResolutionResult<'db, NameRes<'db>>)>,
+    generation: ThinVec<(NameDomain, NameDerivation<'db>, PendingModule<'db>)>,
 }
 
 impl<'db> NameResBucket<'db> {
+    pub(super) fn pending_in(
+        &self,
+        domains: NameDomain,
+        excluding_use: Option<Use<'db>>,
+    ) -> impl Iterator<Item = (NameDomain, &PendingModule<'db>)> {
+        self.generation
+            .iter()
+            .filter_map(move |(domain, rank, cause)| {
+                if !domains.intersects(*domain)
+                    || excluding_use.is_some_and(|use_| rank.use_stmt() == Some(use_))
+                {
+                    return None;
+                }
+                let decisive = match self.pick(*domain) {
+                    Ok(res) => rank.cmp_precedence(&res.derivation).is_ge(),
+                    Err(NameResolutionError::Ambiguous(candidates)) => {
+                        candidates.first().is_some_and(|candidate| {
+                            rank.cmp_precedence(&candidate.derivation).is_gt()
+                        })
+                    }
+                    Err(NameResolutionError::NotFound | NameResolutionError::Invisible(_)) => true,
+                    Err(_) => false,
+                };
+                decisive.then_some((*domain, cause))
+            })
+    }
+
+    /// Value paths try the value namespace before falling back to types.
+    pub(crate) fn pending_read(&self, prefer_value: bool) -> Option<&PendingModule<'db>> {
+        if prefer_value {
+            if let Some((_, cause)) = self.pending_in(NameDomain::VALUE, None).next() {
+                return Some(cause);
+            }
+            if self.pick(NameDomain::VALUE).is_ok() {
+                return None;
+            }
+        }
+        self.pending_in(NameDomain::TYPE, None)
+            .next()
+            .map(|(_, cause)| cause)
+    }
+
     /// Returns the number of resolutions in the bucket.
     pub fn len(&self) -> usize {
         self.iter_ok().count()
@@ -189,6 +238,7 @@ impl<'db> NameResBucket<'db> {
     }
 
     pub(super) fn merge(&mut self, db: &dyn HirAnalysisDb, bucket: &NameResBucket<'db>) {
+        self.generation.extend(bucket.generation.iter().cloned());
         for (domain, err) in bucket.errors() {
             if let Err(NameResolutionError::NotFound) = self.pick(domain) {
                 self.bucket.push((domain, Err(err.clone())));
@@ -249,6 +299,9 @@ impl<'db> NameResBucket<'db> {
     }
 
     fn set_lexed_derivation(&mut self) {
+        for (_, derivation, _) in &mut self.generation {
+            derivation.lexed();
+        }
         for (_, res) in &mut self.bucket {
             match res {
                 Ok(res) => res.derivation.lexed(),
@@ -265,6 +318,7 @@ impl<'db> From<NameRes<'db>> for NameResBucket<'db> {
     fn from(res: NameRes<'db>) -> Self {
         Self {
             bucket: ThinVec::from([(res.domain, Ok(res))]),
+            generation: ThinVec::new(),
         }
     }
 }
@@ -313,6 +367,23 @@ impl<'db> NameRes<'db> {
                 NameResKind::Prim(_) => true,
             },
         }
+    }
+
+    pub(crate) fn is_visible_at_destination(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        from: ScopeId<'db>,
+    ) -> bool {
+        let scope = match self.derivation.origin() {
+            NameDerivation::NamedImported(use_) | NameDerivation::GlobImported(use_) => {
+                ScopeId::from_item((*use_).into())
+            }
+            _ => match self.kind {
+                NameResKind::Scope(scope) => scope,
+                NameResKind::Prim(_) => return true,
+            },
+        };
+        is_scope_visible_at_destination(db, scope, from)
     }
 
     /// Returns `true` if the resolution is a type.
@@ -540,13 +611,37 @@ impl<'db, 'a> NameResolver<'db, 'a> {
         let mut found_scopes = FxHashSet::default();
         let scope = query.scope(self.db);
         let s_graph = scope.scope_graph(self.db);
+        let scope_data = s_graph.scope(scope);
+        let directive = query.directive(self.db);
 
         {
             // Edges only need the query's name and whether lexical scopes apply.
             let name = query.name(self.db);
-            let allow_lex = query.directive(self.db).allows_lex_at(self.db, scope);
-            let mut process_edge =
-                |edge: &ScopeEdge<'db>| match edge.kind.propagate(self.db, name, allow_lex) {
+            let allow_lex = directive.allows_lex_at(self.db, scope);
+            if allow_lex && directive.destination {
+                parent = scope_data.publication_parent;
+            }
+            let allow_lex = allow_lex && parent.is_none();
+            let hide_assoc_fns = !directive.allow_assoc_fn
+                && matches!(
+                    scope,
+                    ScopeId::Item(ItemKind::Impl(_) | ItemKind::ImplTrait(_) | ItemKind::Trait(_))
+                );
+            let only_lex = !directive.allow_enclosing_item_bindings
+                && !matches!(
+                    scope,
+                    ScopeId::Block(..) | ScopeId::Item(ItemKind::Mod(_) | ItemKind::TopMod(_))
+                );
+            for edge in &scope_data.edges {
+                if only_lex && !matches!(edge.kind, EdgeKind::Lex(_)) {
+                    continue;
+                }
+                if hide_assoc_fns && matches!(edge.dest, ScopeId::Item(ItemKind::Func(_))) {
+                    continue;
+                }
+                match edge.kind.propagate(self.db, name, allow_lex) {
+                    PropagationResult::UnPropagated => continue,
+
                     PropagationResult::Terminated => {
                         if found_scopes.insert(edge.dest) {
                             let res = NameRes::new_from_scope(
@@ -562,28 +657,7 @@ impl<'db, 'a> NameResolver<'db, 'a> {
                         debug_assert!(parent.is_none());
                         parent = Some(edge.dest);
                     }
-
-                    PropagationResult::UnPropagated => {}
-                };
-
-            let hide_assoc_fns = !query.directive(self.db).allow_assoc_fn
-                && matches!(
-                    scope,
-                    ScopeId::Item(ItemKind::Impl(_) | ItemKind::ImplTrait(_) | ItemKind::Trait(_))
-                );
-            let only_lex = !query.directive(self.db).allow_enclosing_item_bindings
-                && !matches!(
-                    scope,
-                    ScopeId::Block(..) | ScopeId::Item(ItemKind::Mod(_) | ItemKind::TopMod(_))
-                );
-            for edge in s_graph.edges(scope) {
-                if only_lex && !matches!(edge.kind, EdgeKind::Lex(_)) {
-                    continue;
                 }
-                if hide_assoc_fns && matches!(edge.dest, ScopeId::Item(ItemKind::Func(_))) {
-                    continue;
-                }
-                process_edge(edge);
             }
         }
 
@@ -603,24 +677,43 @@ impl<'db, 'a> NameResolver<'db, 'a> {
             }
         }
 
+        let name = query.name(self.db);
+        if self.importer.tracks_generation()
+            && !(name.is_self(self.db)
+                || name.is_super(self.db)
+                || name.is_ingot(self.db)
+                || name.is_self_ty(self.db))
+        {
+            if let Some(cause) = PendingModule::at_scope(self.db, scope) {
+                bucket.generation.extend(
+                    [NameDomain::TYPE, NameDomain::VALUE]
+                        .into_iter()
+                        .map(|domain| (domain, NameDerivation::Def, cause.clone())),
+                );
+            }
+            bucket.generation.extend(
+                self.importer
+                    .imports(self.db, scope)
+                    .generation_for_name(self.db, scope, name)
+                    .map(|(domain, rank, cause)| (domain, rank, cause.clone())),
+            );
+        }
+
         // 4. Look for the name in the lexical scope if it exists.
         if let Some(parent) = parent {
-            let mut directive = query
-                .directive(self.db)
-                .disallow_external()
-                .disallow_assoc_fn();
-            if scope.data(self.db).publication_parent.is_some() {
-                directive = directive.disallow_enclosing_item_bindings();
+            let mut parent_directive = directive.disallow_external().disallow_assoc_fn();
+            if !directive.destination && scope_data.publication_parent.is_some() {
+                parent_directive = parent_directive.disallow_enclosing_item_bindings();
             }
             let query_for_parent =
-                EarlyNameQueryId::new(self.db, query.name(self.db), parent, directive);
+                EarlyNameQueryId::new(self.db, query.name(self.db), parent, parent_directive);
 
             let mut resolved = self.resolve_query(query_for_parent);
             resolved.set_lexed_derivation();
             bucket.merge(self.db, &resolved);
         }
 
-        if !query.directive(self.db).allow_external {
+        if !directive.allow_external {
             return bucket;
         }
 

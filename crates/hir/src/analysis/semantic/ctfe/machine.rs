@@ -52,12 +52,14 @@ use crate::{
     },
     core::{
         meta::{
-            FieldHandle, MetaValue, ReflectionError, TypeHandle, VariantHandle, verify_meta_value,
+            FieldHandle, IdentHandle, MetaValue, ReflectionError, TypeHandle, VariantHandle,
+            verify_meta_value,
         },
         semantic::storage_slot_span,
     },
-    hir_def::{ArithBinOp, CompBinOp, scope_graph::ScopeId},
+    hir_def::{ArithBinOp, CompBinOp, EnumVariant, scope_graph::ScopeId},
     projection::{IndexSource, Projection},
+    span::HirOrigin,
 };
 
 use super::{
@@ -97,6 +99,8 @@ pub enum CtfeError<'db> {
     Aborted {
         origin: SemOrigin<'db>,
         abort: ConstAbort<'db>,
+        /// Bounded value text for diagnostics that can report a panic payload.
+        payload: Option<String>,
     },
     InvalidOperation {
         origin: SemOrigin<'db>,
@@ -125,6 +129,11 @@ pub enum CtfeError<'db> {
     PendingProvider {
         origin: SemOrigin<'db>,
         request: crate::hir_def::ImplTrait<'db>,
+    },
+    PendingModule {
+        origin: SemOrigin<'db>,
+        cause: crate::analysis::name_resolution::PendingModule<'db>,
+        read: Option<crate::span::DynLazySpan<'db>>,
     },
     /// Evaluation demanded a member from a derive header whose Stage-2 bodies
     /// have not been generated yet.
@@ -339,7 +348,9 @@ pub(super) fn execute_resolved_const_computation_with_steps<'db>(
     let mut machine = CtfeMachine::new(db, config);
     machine.steps = *steps;
     machine.requesting_scope = args.iter().find_map(|arg| match arg.value(db) {
-        SemConstValue::Meta { value, .. } => Some(value.scope()),
+        SemConstValue::Meta { value, .. } if !matches!(value, MetaValue::Ident(_)) => {
+            Some(value.scope(db))
+        }
         _ => None,
     });
     let args = args
@@ -731,6 +742,87 @@ impl<'db> CtfeConstValue<'db> {
                     .collect::<Vec<_>>()
                     .into_boxed_slice(),
             ),
+        }
+    }
+
+    fn panic_payload(&self, db: &'db dyn HirAnalysisDb) -> Option<String> {
+        self.render_panic_payload(db, 8, &mut 32)
+    }
+
+    fn render_panic_payload(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        depth: usize,
+        remaining: &mut usize,
+    ) -> Option<String> {
+        if depth == 0 || *remaining == 0 {
+            return None;
+        }
+        // Check the shallow expansion budget before copying interned children.
+        // Never render a description, name handle, reflected type or quote.
+        if let CtfeConstKind::Interned(value) = self.kind {
+            let children = match value.value().value(db) {
+                SemConstValue::Tuple { elems, .. } | SemConstValue::Array { elems, .. } => elems,
+                SemConstValue::Struct { fields, .. } | SemConstValue::Enum { fields, .. } => fields,
+                _ => return None,
+            };
+            if children.len() >= *remaining
+                || children.iter().any(|child| match child.value(db) {
+                    SemConstValue::Scalar {
+                        value: SemConstScalar::Bytes(bytes),
+                        ..
+                    } => bytes.len() > 64,
+                    SemConstValue::Scalar {
+                        value: SemConstScalar::Int { value },
+                        ..
+                    } => value.bits() > 256,
+                    _ => false,
+                })
+            {
+                return None;
+            }
+            return Self::expand_sem_const_shallow(db, value)
+                .render_panic_payload(db, depth, remaining);
+        }
+        *remaining -= 1;
+        let mut render_children = |children: &[CtfeConstValue<'db>]| -> Option<String> {
+            if children.len() > *remaining {
+                return None;
+            }
+            let children = children
+                .iter()
+                .map(|child| child.render_panic_payload(db, depth - 1, remaining))
+                .collect::<Option<Vec<_>>>()?;
+            Some(children.join(", "))
+        };
+        match &self.kind {
+            CtfeConstKind::Unit => Some("()".into()),
+            CtfeConstKind::Bool(value) => Some(value.to_string()),
+            CtfeConstKind::Int { value, .. } => match value {
+                CtfeInt::Big(value) if value.bits() > 256 => None,
+                _ => Some(value.to_bigint().to_string()),
+            },
+            CtfeConstKind::Bytes { bytes, .. } if bytes.len() <= 64 => {
+                let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                Some(format!("0x{hex}"))
+            }
+            CtfeConstKind::Tuple { elems, .. } => {
+                let fields = render_children(elems)?;
+                let comma = if elems.len() == 1 { "," } else { "" };
+                Some(format!("({fields}{comma})"))
+            }
+            CtfeConstKind::Array { elems, .. } => Some(format!("[{}]", render_children(elems)?)),
+            CtfeConstKind::Struct { fields, .. } => {
+                Some(format!("struct({})", render_children(fields)?))
+            }
+            CtfeConstKind::Enum {
+                variant, fields, ..
+            } => Some(format!(
+                "variant #{}({})",
+                variant.0,
+                render_children(fields)?
+            )),
+            _ => None,
         }
     }
 
@@ -2007,19 +2099,25 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 self.eval_bit_count(false, result_ty, args, origin)
             }
             Some(CtfeExternIntrinsic::Abort(kind)) => {
+                let mut payload = None;
                 let abort = match (kind, args) {
                     (AbortIntrinsic::Panic, []) => ConstAbort::Panic,
                     (AbortIntrinsic::PanicCode, [code]) => {
                         ConstAbort::PanicCode(self.expect_u256_const(code, origin)?)
                     }
                     (AbortIntrinsic::PanicWithValue, [value]) => {
+                        payload = value.panic_payload(self.db);
                         ConstAbort::PanicWithValue(value.ty(self.db))
                     }
                     (AbortIntrinsic::Todo, []) => ConstAbort::Todo,
                     (AbortIntrinsic::RevertEmpty, []) => ConstAbort::RevertEmpty,
                     _ => return Err(CtfeError::NotConstEvaluable { origin }.into()),
                 };
-                Err(CtfeError::Aborted { origin, abort })
+                Err(CtfeError::Aborted {
+                    origin,
+                    abort,
+                    payload,
+                })
             }
             Some(CtfeExternIntrinsic::SizeOf) => {
                 return self.eval_intrinsic_size_of(instance, result_ty, args, origin);
@@ -2052,6 +2150,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             ReflectionError::PendingProvider(request) => {
                 CtfeError::PendingProvider { origin, request }
             }
+            ReflectionError::PendingModule { cause, read } => CtfeError::PendingModule {
+                origin,
+                cause,
+                read,
+            },
             other => CtfeError::InvalidOperation {
                 origin,
                 message: other.message().into(),
@@ -2153,6 +2256,80 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             .ok_or(CtfeError::OutOfBounds { origin })
     }
 
+    fn identifier_bytes(
+        &mut self,
+        bytes: &CtfeConstValue<'db>,
+        bounds: Option<(&CtfeConstValue<'db>, &CtfeConstValue<'db>)>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, (Vec<u8>, (usize, usize))> {
+        let invalid = || CtfeError::NotConstEvaluable { origin };
+        let len = match &bytes.kind {
+            CtfeConstKind::Array { elems, .. } => elems.len(),
+            CtfeConstKind::Bytes { bytes, .. } => bytes.len(),
+            CtfeConstKind::Interned(value) => match value.value().value(self.db) {
+                SemConstValue::Array { elems, .. } => elems.len(),
+                _ => return Err(invalid().into()),
+            },
+            _ => return Err(invalid().into()),
+        };
+        let bad_span = || CtfeError::InvalidOperation {
+            origin,
+            message: "identifier span out of bounds".into(),
+        };
+        let (start, end) = if let Some((start, end)) = bounds {
+            (
+                self.expect_int(start.clone(), origin)?
+                    .to_usize()
+                    .ok_or_else(bad_span)?,
+                self.expect_int(end.clone(), origin)?
+                    .to_usize()
+                    .ok_or_else(bad_span)?,
+            )
+        } else {
+            (0, len)
+        };
+        if start > end || end > len {
+            return Err(bad_span().into());
+        }
+        self.charge_steps(end - start, origin)?;
+        let mut spelling = Vec::with_capacity(end - start);
+        for index in start..end {
+            let byte = self.project_value(bytes, CtfePathElem::Index(index), origin)?;
+            spelling.push(self.expect_int(byte, origin)?.to_u8().ok_or_else(invalid)?);
+        }
+        Ok((spelling, (start, end)))
+    }
+
+    fn pack_ident(
+        &self,
+        instance: SemanticInstance<'db>,
+        result_ty: TyId<'db>,
+        spelling: &str,
+        interval: Option<(usize, usize)>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, CtfeConstValue<'db>> {
+        let caller = self.frames.last().map_or_else(
+            || instance.key(self.db).owner(self.db),
+            |frame| frame.body.owner.key(self.db).owner(self.db),
+        );
+        let operation = caller.body(self.db).and_then(|body| {
+            let SemOrigin::Expr(expr) = origin else {
+                return None;
+            };
+            let HirOrigin::Raw(ptr) = body.source_map(self.db).expr_map.node_to_source(expr) else {
+                return None;
+            };
+            let top_mod = body.expr_quote_chain(self.db, expr).first().copied()?;
+            Some((top_mod.file(self.db), ptr.syntax_node_ptr().text_range()))
+        });
+        let ident = IdentHandle::issue(self.db, spelling, caller.scope(), operation, interval)
+            .map_err(|message| CtfeError::InvalidOperation {
+                origin,
+                message: message.into(),
+            })?;
+        self.pack_meta_value(result_ty, MetaValue::Ident(ident), origin)
+    }
+
     fn pack_item_code(
         &mut self,
         result_ty: TyId<'db>,
@@ -2222,6 +2399,48 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeConstValue<'db>> {
         match kind {
+            MetaExternIntrinsic::Ident | MetaExternIntrinsic::IdentOf => {
+                let (bytes, bounds) = match (kind, args) {
+                    (MetaExternIntrinsic::Ident, [bytes, start, end]) => {
+                        (bytes, Some((start, end)))
+                    }
+                    (MetaExternIntrinsic::IdentOf, [bytes]) => (bytes, None),
+                    _ => return Err(CtfeError::NotConstEvaluable { origin }.into()),
+                };
+                let (bytes, interval) = self.identifier_bytes(bytes, bounds, origin)?;
+                let spelling =
+                    std::str::from_utf8(&bytes).map_err(|_| CtfeError::InvalidOperation {
+                        origin,
+                        message: "expected one Fe identifier".into(),
+                    })?;
+                self.pack_ident(instance, result_ty, spelling, Some(interval), origin)
+            }
+            MetaExternIntrinsic::FieldName => {
+                let [field] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let name = self
+                    .expect_meta_field(field, origin)?
+                    .name(self.db)
+                    .ok_or_else(|| CtfeError::InvalidOperation {
+                        origin,
+                        message: "reflected field has no named identifier".into(),
+                    })?;
+                self.pack_ident(instance, result_ty, name.data(self.db), None, origin)
+            }
+            MetaExternIntrinsic::VariantName => {
+                let [variant] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let variant = self.expect_meta_variant(variant, origin)?;
+                let name = EnumVariant::new(variant.enum_def(), variant.index())
+                    .name(self.db)
+                    .ok_or_else(|| CtfeError::InvalidOperation {
+                        origin,
+                        message: "reflected variant has no named identifier".into(),
+                    })?;
+                self.pack_ident(instance, result_ty, name, None, origin)
+            }
             MetaExternIntrinsic::TypeOf => {
                 if !args.is_empty() {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
@@ -2889,13 +3108,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             .map_err(|error| match error {
                 RuntimeSizeError::Overflow => CtfeError::ArithmeticOverflow { origin },
                 RuntimeSizeError::UnavailableConcrete => {
-                    if let Some(request) = crate::analysis::ty::normalize::pending_provider_origin(
+                    if let Some(request) = crate::analysis::ty::normalize::pending_trait_read(
                         self.db,
                         scope,
                         caller_assumptions,
                         ty,
                     ) {
-                        CtfeError::PendingProvider { origin, request }
+                        request.ctfe_error(self.db, origin)
                     } else {
                         CtfeError::InvalidOperation {
                             origin,
@@ -2924,13 +3143,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             })?
             // Only a type that still names a parameter has no size yet.
             .ok_or_else(|| {
-                if let Some(request) = crate::analysis::ty::normalize::pending_provider_origin(
+                if let Some(request) = crate::analysis::ty::normalize::pending_trait_read(
                     self.db,
                     scope,
                     caller_assumptions,
                     ty,
                 ) {
-                    EvalStop::from(CtfeError::PendingProvider { origin, request })
+                    EvalStop::from(request.ctfe_error(self.db, origin))
                 } else {
                     EvalStop::Blocked(BlockedInfo::new(
                         ConstDemandKind::Layout,
@@ -2983,13 +3202,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
         let slots = storage_slot_span(self.db, ty)
             .map_err(|_| {
-                if let Some(request) = crate::analysis::ty::normalize::pending_provider_origin(
+                if let Some(request) = crate::analysis::ty::normalize::pending_trait_read(
                     self.db,
                     scope,
                     caller_assumptions,
                     ty,
                 ) {
-                    CtfeError::PendingProvider { origin, request }
+                    request.ctfe_error(self.db, origin)
                 } else {
                     CtfeError::InvalidOperation {
                         origin,
@@ -2999,13 +3218,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             })?
             // Only a type that still names a parameter has no slots yet.
             .ok_or_else(|| {
-                if let Some(request) = crate::analysis::ty::normalize::pending_provider_origin(
+                if let Some(request) = crate::analysis::ty::normalize::pending_trait_read(
                     self.db,
                     scope,
                     caller_assumptions,
                     ty,
                 ) {
-                    EvalStop::from(CtfeError::PendingProvider { origin, request })
+                    EvalStop::from(request.ctfe_error(self.db, origin))
                 } else {
                     EvalStop::Blocked(BlockedInfo::new(
                         ConstDemandKind::Layout,

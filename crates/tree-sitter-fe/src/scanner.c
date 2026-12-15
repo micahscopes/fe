@@ -16,6 +16,8 @@ enum TokenType {
   QUOTE_ENTER,
   QUOTE_LEAVE,
   QUOTE_SPLICE_START,
+  MODULE_HEADER_END,
+  QUOTE_SIGNATURE_END,
 };
 
 typedef struct {
@@ -116,8 +118,8 @@ static bool skip_block_comment(TSLexer *lexer) {
 //   .y()     <- no semicolon after x
 //   .z()     <- no semicolon after .y()
 //
-static bool scan_automatic_semicolon(TSLexer *lexer) {
-  lexer->result_symbol = AUTOMATIC_SEMICOLON;
+static bool scan_automatic_semicolon(TSLexer *lexer, enum TokenType terminator) {
+  lexer->result_symbol = terminator;
   lexer->mark_end(lexer);
 
   bool saw_newline = false;
@@ -163,9 +165,18 @@ static bool scan_automatic_semicolon(TSLexer *lexer) {
     }
 
     // We've found a non-whitespace, non-comment character.
+    // A brace after a module provider is an invalid body, even on the next line.
+    if (terminator == MODULE_HEADER_END && c == '{') return false;
     if (!saw_newline) {
       // Still on the same line -- no semicolon (more expression follows)
       return false;
+    }
+
+    // A quoted signature can continue with its body, return type or uses
+    // clause on the following line. The where clause is handled below.
+    if (terminator == QUOTE_SIGNATURE_END) {
+      if (c == '{') return false;
+      if (c == 'u') return !scan_word(lexer, "uses");
     }
 
     // We're past a newline. Check for continuation tokens.
@@ -180,7 +191,8 @@ static bool scan_automatic_semicolon(TSLexer *lexer) {
     if (c == '-') {
       // `-=` is a continuation; unary/binary `-` starts a new expression.
       advance(lexer);
-      return lexer->lookahead != '=';
+      return lexer->lookahead != '=' &&
+             !(terminator == QUOTE_SIGNATURE_END && lexer->lookahead == '>');
     }
 
     if (c == '*') {
@@ -503,9 +515,16 @@ static bool scan_quote_keyword(TSLexer *lexer) {
     if (!skip_quote_trivia(lexer, false)) return false;
     return lexer->lookahead == '{';
   }
-  // `quote type { .. }` quotes types.
-  if (lexer->lookahead == 't') {
-    if (!scan_word(lexer, "type")) return false;
+  // Explicit list heads are contextual and require a following body.
+  const char *list_head = NULL;
+  switch (lexer->lookahead) {
+    case 't': list_head = "type"; break;
+    case 'p': list_head = "params"; break;
+    case 'f': list_head = "fields"; break;
+    case 'v': list_head = "variants"; break;
+  }
+  if (list_head) {
+    if (!scan_word(lexer, list_head)) return false;
     if (!skip_quote_trivia(lexer, false)) return false;
     return lexer->lookahead == '{';
   }
@@ -551,8 +570,16 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
 
   // Try automatic semicolon first, but if it returns false and other tokens
   // are also valid, fall through to check them.
-  if (valid_symbols[AUTOMATIC_SEMICOLON]) {
-    if (scan_automatic_semicolon(lexer)) {
+  if (valid_symbols[MODULE_HEADER_END]) {
+    if (scan_automatic_semicolon(lexer, MODULE_HEADER_END)) {
+      return true;
+    }
+  } else if (valid_symbols[QUOTE_SIGNATURE_END]) {
+    if (scan_automatic_semicolon(lexer, QUOTE_SIGNATURE_END)) {
+      return true;
+    }
+  } else if (valid_symbols[AUTOMATIC_SEMICOLON]) {
+    if (scan_automatic_semicolon(lexer, AUTOMATIC_SEMICOLON)) {
       return true;
     }
     // Automatic semicolon not needed -- fall through to check other tokens

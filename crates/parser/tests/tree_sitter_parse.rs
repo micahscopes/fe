@@ -924,6 +924,92 @@ fn tree_sitter_agrees_on_reflected_declaration_names_and_trait_member_splices() 
 }
 
 #[test]
+fn tree_sitter_agrees_on_module_provider_headers() {
+    use fe_parser::{SyntaxNode, ast, ast::prelude::AstNode};
+
+    let mut parser = new_parser();
+    for (source, expected) in [
+        ("mod numbers with (Arithmetic)", Some("Arithmetic")),
+        (
+            "pub mod numbers with (\n // provider\n ingot::providers::Scaled<10>\n)\nfn after() {}",
+            Some("ingot::providers::Scaled<10>"),
+        ),
+        (
+            "mod numbers with (Family<u8>::Provider)",
+            Some("Family<u8>::Provider"),
+        ),
+        (
+            "mod numbers with (<Record as Family>::Provider)",
+            Some("<Record as Family>::Provider"),
+        ),
+        ("mod with with (with)", Some("with")),
+        ("mod with { fn ordinary() {} }", None),
+        (
+            "mod outer { mod numbers with (Arithmetic) }",
+            Some("Arithmetic"),
+        ),
+    ] {
+        let (green, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let module = SyntaxNode::new_root(green)
+            .descendants()
+            .filter_map(ast::Mod::cast)
+            .last()
+            .unwrap();
+        let provider = module
+            .generate_provider()
+            .map(|path| path.syntax().text().to_string());
+        assert_eq!(provider.as_deref().map(str::trim), expected, "{source}");
+        assert_eq!(module.items().is_none(), expected.is_some(), "{source}");
+
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        assert!(!root.has_error(), "{source}: {}", root.to_sexp());
+        let mut cursor = root.walk();
+        let mut module_node = root
+            .named_children(&mut cursor)
+            .find(|node| node.kind() == "mod_definition")
+            .unwrap();
+        if source.starts_with("mod outer") {
+            let mut cursor = module_node.walk();
+            module_node = module_node
+                .named_children(&mut cursor)
+                .find(|node| node.kind() == "mod_definition")
+                .unwrap();
+        }
+        let provider = module_node
+            .child_by_field_name("generate_provider")
+            .map(|node| &source[node.byte_range()]);
+        assert_eq!(provider, expected, "{source}");
+        assert_eq!(
+            module_node
+                .children(&mut module_node.walk())
+                .any(|node| node.kind() == "{"),
+            expected.is_none(),
+            "{source}"
+        );
+    }
+
+    for source in [
+        "mod numbers with Arithmetic",
+        "mod numbers with ()",
+        "mod numbers with (Arithmetic",
+        "mod numbers with (Arithmetic, Other)",
+        "mod numbers with (Arithmetic);",
+        "mod numbers with (Arithmetic) {}",
+        "mod numbers with (Arithmetic)\n{}",
+        "mod numbers with (Arithmetic) where T: Ord",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(!errors.is_empty(), "compiler accepted {source:?}");
+        assert!(
+            !parse_errors(&mut parser, source).is_empty(),
+            "editor accepted {source:?}"
+        );
+    }
+}
+
+#[test]
 fn tree_sitter_agrees_on_trait_provider_headers() {
     let mut parser = new_parser();
     for valid in [
@@ -1110,28 +1196,78 @@ fn recovered() -> u256 { 7 }
 }
 
 #[test]
-fn quotation_and_recursive_type_function_parse_alike_in_both_frontends() {
-    let mut parser = new_parser();
-    for source in [
-        "fn quote(recursive: u8) -> u8 {\n    recursive\n}",
-        "pub recursive type fn Fixed<const N: usize>() -> (*) { match N { 0 => u256, _ => Fixed<{N - 1}> } }",
-        "const fn splice_named_recursive() {\n    let recursive: u256 = 1\n    let _q = quote { ${recursive} + 1 }\n}",
-    ] {
-        let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
-        assert!(errors.is_empty(), "{source}: {errors:?}");
-        let errors = parse_errors(&mut parser, source);
-        assert!(errors.is_empty(), "{source}: {errors:?}");
+fn tree_sitter_agrees_on_quoted_declarations_and_identifier_holes() {
+    let source = r#"const fn provider() {
+    let declarations = quote {
+        pub struct ${record} { pub ${field}: u256 }
+        pub enum ${choice} { ${variant}, Named { ${field}: u256 } }
+        pub type ${alias} = ${record}
+        pub mod ${child} {
+            pub fn make(_ ${param}: u256) -> super::${record} {
+                super::${record} { ${field}: ${param} }
+            }
+        }
+        pub trait ${interface} {
+            type ${assoc}
+            shape ${args}
+            ${members}
+            const fn ${method}(self, _ ${param}: ${ty}) -> ${ret}
+        }
+        impl ${record} {
+            fn call(self, ${param}: u256) {
+                let ${choice}::${variant} = input
+                match input { ${choice}::${variant} => () }
+                invoke(${label}: ${param})
+            }
+        }
+        use m::n
+        extern { fn external() }
     }
-    // A type function is not a quotable item. The native parser refuses it.
-    // KNOWN DIFFERENCE: the tree-sitter grammar accepts it today; the two
-    // frontends should agree once the grammar refuses a quoted type function.
-    let source = "const fn quoted_type_fn() {\n    let _q = quote { recursive type fn Bad<const N: usize>() -> (*) { match N { _ => u8 } } }\n}";
-    let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
-    assert!(!errors.is_empty(), "native parser accepted {source}");
-    assert!(
-        parse_errors(&mut parser, source).is_empty(),
-        "tree-sitter now refuses {source}; make the frontends agree and drop this note"
+    let required = quote {
+        fn ${another}(self, _ ${param}: u256)
+        type ${required_type}: Bound
+        uses ${required_effect}
+        fn with_bounds(self) where ${record}: Bound
+        ${members}
+        fn on_next_line()
+            -> u256
+        { 1 }
+    }
+}"#;
+
+    let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut parser = new_parser();
+    let errors = parse_errors(&mut parser, source);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let tree = parser.parse(source, None).unwrap();
+    let sexp = tree.root_node().to_sexp();
+    assert_eq!(
+        sexp.matches("quote_splice").count(),
+        source.matches("${").count(),
+        "{sexp}"
     );
+    for shape in [
+        " (quote_members ",
+        "name: (quote_splice",
+        "(path_segment (quote_splice",
+        "label: (quote_splice",
+    ] {
+        assert!(sexp.contains(shape), "{shape}\n{sexp}");
+    }
+
+    for invalid in [
+        "fn authored()",
+        "struct ${name} {}",
+        "fn authored(_ ${name}: u256) {}",
+        "fn authored() -> super::${name} {}",
+        "fn provider() { quote { mod nested { fn no_body() } } }",
+        "fn provider() { quote { let n = 1\n fn no_body() } }",
+    ] {
+        let (_, errors) = parse_source_file(invalid, RecoveryMode::NoRecover);
+        assert!(!errors.is_empty(), "{invalid}");
+        assert!(!parse_errors(&mut parser, invalid).is_empty(), "{invalid}");
+    }
 }
 
 #[test]
@@ -1418,9 +1554,9 @@ fn tree_sitter_and_the_parser_refuse_a_list_splice_outside_a_list() {
         "const fn m() { quote { const fn f() { S { x: ${..v} } } } }",
         "const fn m() { quote { const fn f() { ${..a} } } }",
         "const fn m() { quote { const fn f() { let y = 1\n ${..xs} } } }",
-        // a pattern and a member of an implementation
+        // a pattern; a member of an implementation takes a list splice since
+        // declaration lists were added, see the declaration list test below
         "const fn m() { quote { (_, ${..p}) } }",
-        "const fn m() { quote { impl S { ${..ms} } } }",
         // outside any quotation
         "fn f() { g(${..xs}) }",
     ] {
@@ -1475,4 +1611,82 @@ fn tree_sitter_reads_a_quotation_that_is_only_list_splices_like_an_unmarked_one(
         parse_errors(&mut parser, marked).is_empty(),
         "tree-sitter now refuses {marked}; make the frontends agree and drop this note"
     );
+}
+
+#[test]
+fn quotation_and_recursive_type_function_parse_alike_in_both_frontends() {
+    let mut parser = new_parser();
+    for source in [
+        "fn quote(recursive: u8) -> u8 {\n    recursive\n}",
+        "pub recursive type fn Fixed<const N: usize>() -> (*) { match N { 0 => u256, _ => Fixed<{N - 1}> } }",
+        "const fn splice_named_recursive() {\n    let recursive: u256 = 1\n    let _q = quote { ${recursive} + 1 }\n}",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let errors = parse_errors(&mut parser, source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+    }
+    // A type function is not a quotable item. The native parser refuses it.
+    // KNOWN DIFFERENCE: the tree-sitter grammar accepts it today; the two
+    // frontends should agree once the grammar refuses a quoted type function.
+    let source = "const fn quoted_type_fn() {\n    let _q = quote { recursive type fn Bad<const N: usize>() -> (*) { match N { _ => u8 } } }\n}";
+    let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+    assert!(!errors.is_empty(), "native parser accepted {source}");
+    assert!(
+        parse_errors(&mut parser, source).is_empty(),
+        "tree-sitter now refuses {source}; make the frontends agree and drop this note"
+    );
+}
+
+#[test]
+fn tree_sitter_agrees_on_declaration_list_quotations() {
+    let mut parser = new_parser();
+    for (source, spreads) in [
+        ("const fn m() { quote params {} }", 0),
+        ("const fn m() { quote fields { pub ${name}: u8 } }", 0),
+        ("const fn m() { quote variants { ${name} } }", 0),
+        (
+            "const fn m() { quote params { _ ${name}: u8, ${..ps} } }",
+            1,
+        ),
+        ("const fn m() { quote fields { ${..fs}, pub x: u8 } }", 1),
+        ("const fn m() { quote variants { A, ${..vs}, B } }", 1),
+        (
+            "const fn m() { quote { trait T { fn f(self, ${..ps})\n ${..ms} } } }",
+            2,
+        ),
+        ("const fn m() { quote { impl T { ${..ms} } } }", 1),
+        (
+            "const fn m() { quote { enum E { A { ${..fs} }, ${..vs} } } }",
+            2,
+        ),
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let errors = parse_errors(&mut parser, source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let tree = parser.parse(source, None).unwrap();
+        let sexp = tree.root_node().to_sexp();
+        assert!(sexp.contains("quote_expression"), "{source}: {sexp}");
+        let mut pending = vec![tree.root_node()];
+        let mut found_spreads = 0;
+        while let Some(node) = pending.pop() {
+            found_spreads += usize::from(
+                node.kind() == "quote_splice" && node.child_by_field_name("spread").is_some(),
+            );
+            let mut cursor = node.walk();
+            pending.extend(node.children(&mut cursor));
+        }
+        assert_eq!(found_spreads, spreads, "{source}: {sexp}");
+    }
+
+    for source in [
+        "const fn m() { quote params { _ ${..name}: u8 } }",
+        "const fn m() { quote fields { pub ${..name}: u8 } }",
+        "const fn m() { quote variants { ${..vs}(u8) } }",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(!errors.is_empty(), "{source}");
+        assert!(!parse_errors(&mut parser, source).is_empty(), "{source}");
+    }
 }

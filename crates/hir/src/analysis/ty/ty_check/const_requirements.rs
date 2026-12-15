@@ -647,20 +647,21 @@ fn requirement_declaration<'db>(
 }
 
 /// Admits the declaration of one application inside an admitted type. A
-/// record or enum is admitted by `admit_adt_declaration`. A recursive type fn
+/// record or enum is admitted by `check_adt_declaration`. A recursive type fn
 /// application is a type not computed yet, as a projection is, so admission
 /// refuses it instead of reading its declaration.
 fn admit_application_declaration<'db>(
     db: &'db dyn HirAnalysisDb,
     application: TyId<'db>,
     declaration: WhereClauseOwner<'db>,
+    defer_pending_fields: bool,
 ) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
     match declaration {
         WhereClauseOwner::Struct(_) | WhereClauseOwner::Enum(_) => {
             let adt = application
                 .adt_def(db)
                 .expect("a record or enum application");
-            admit_adt_declaration(db, adt.adt_ref(db))
+            check_adt_declaration(db, adt.adt_ref(db), defer_pending_fields)
         }
         _ => Err(GroundTypeAdmissionError {
             kind: GroundTypeAdmissionKind::UnsupportedInput,
@@ -711,16 +712,17 @@ pub(crate) fn retained_bound_requirements<'db>(
                 if let Some((declaration, _, _)) = requirement_declaration(db, application)
                     && declarations.insert(declaration)
                 {
-                    let evidence = admit_application_declaration(db, application, declaration)
-                        .map_err(|error| {
-                            let cause = match error.kind {
-                                GroundTypeAdmissionKind::UnsupportedInput => {
-                                    GroundBoundAdmissionCause::UnsupportedInput
-                                }
-                                _ => GroundBoundAdmissionCause::ConditionsNotAdmitted,
-                            };
-                            (cause, error.diagnostics)
-                        })?;
+                    let evidence =
+                        admit_application_declaration(db, application, declaration, false)
+                            .map_err(|error| {
+                                let cause = match error.kind {
+                                    GroundTypeAdmissionKind::UnsupportedInput => {
+                                        GroundBoundAdmissionCause::UnsupportedInput
+                                    }
+                                    _ => GroundBoundAdmissionCause::ConditionsNotAdmitted,
+                                };
+                                (cause, error.diagnostics)
+                            })?;
                     used.union(db, evidence);
                 }
                 Ok(())
@@ -845,14 +847,26 @@ pub fn admit_adt_declaration<'db>(
     db: &'db dyn HirAnalysisDb,
     adt_ref: crate::analysis::ty::adt_def::AdtRef<'db>,
 ) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
+    check_adt_declaration(db, adt_ref, false)
+}
+
+fn check_adt_declaration<'db>(
+    db: &'db dyn HirAnalysisDb,
+    adt_ref: crate::analysis::ty::adt_def::AdtRef<'db>,
+    defer_pending_fields: bool,
+) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
     use crate::semantic::diagnostics::Diagnosable;
     let declaration = match adt_ref {
         crate::analysis::ty::adt_def::AdtRef::Struct(record) => WhereClauseOwner::Struct(record),
         crate::analysis::ty::adt_def::AdtRef::Enum(enum_) => WhereClauseOwner::Enum(enum_),
     };
     let adt = adt_ref.as_adt(db);
-    let mut diagnostics: Vec<FuncBodyDiag<'db>> = adt_ref
-        .diags(db)
+    let declaration_diags = if defer_pending_fields {
+        adt_ref.nominal_subject_diags(db)
+    } else {
+        adt_ref.diags(db)
+    };
+    let mut diagnostics: Vec<FuncBodyDiag<'db>> = declaration_diags
         .into_iter()
         .map(FuncBodyDiag::from)
         .collect();
@@ -888,7 +902,7 @@ pub fn admit_ground_type_application<'db>(
     origin: ItemKind<'db>,
     span: DynLazySpan<'db>,
 ) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
-    admit_type_application(db, ty, origin, span, None)
+    admit_type_application(db, ty, origin, span, None, false)
 }
 
 /// Admit the target of an explicit derive header that declares binders, before
@@ -900,7 +914,17 @@ pub fn admit_header_type_application<'db>(
     header: ItemKind<'db>,
     span: DynLazySpan<'db>,
 ) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
-    admit_type_application(db, ty, header, span, Some(header))
+    admit_type_application(db, ty, header, span, Some(header), false)
+}
+
+pub(crate) fn admit_derive_subject<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    origin: ItemKind<'db>,
+    span: DynLazySpan<'db>,
+    header: Option<ItemKind<'db>>,
+) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
+    admit_type_application(db, ty, origin, span, header, true)
 }
 
 fn admit_type_application<'db>(
@@ -909,6 +933,7 @@ fn admit_type_application<'db>(
     origin: ItemKind<'db>,
     span: DynLazySpan<'db>,
     header: Option<ItemKind<'db>>,
+    defer_pending_fields: bool,
 ) -> Result<PackageEvidence<'db>, GroundTypeAdmissionError<'db>> {
     use crate::analysis::ty::trait_resolution::{
         GoalSatisfiability, TraitSolveCx, check_ty_wf, constraint::ty_constraints,
@@ -941,7 +966,7 @@ fn admit_type_application<'db>(
         {
             used.union(
                 db,
-                admit_application_declaration(db, application, declaration)?,
+                admit_application_declaration(db, application, declaration, defer_pending_fields)?,
             );
         }
         for &bound in ty_constraints(db, application).list(db) {
@@ -2567,7 +2592,7 @@ pub(crate) fn written_provider_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     request: ImplTrait<'db>,
 ) -> PackageEvidence<'db> {
-    written_region_evidence(db, request, WrittenRegionKind::Provider)
+    written_region_evidence(db, request.into(), WrittenRegionKind::Provider)
 }
 
 pub(crate) fn written_generated_interface_type_check<'db>(
@@ -2586,15 +2611,30 @@ pub(crate) fn written_generated_interface_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     request: ImplTrait<'db>,
 ) -> PackageEvidence<'db> {
-    written_region_evidence(db, request, WrittenRegionKind::GeneratedInterface)
+    written_region_evidence(db, request.into(), WrittenRegionKind::GeneratedInterface)
+}
+
+pub(crate) fn written_module_provider_check<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: crate::hir_def::Mod<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
+    let region = WrittenTypeRegion::new(db, ItemKind::Mod(request), WrittenRegionKind::Provider);
+    written_type_region_diags(db, region)
+}
+
+pub(crate) fn written_module_provider_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: crate::hir_def::Mod<'db>,
+) -> PackageEvidence<'db> {
+    written_region_evidence(db, request.into(), WrittenRegionKind::Provider)
 }
 
 fn written_region_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
-    request: ImplTrait<'db>,
+    request: ItemKind<'db>,
     kind: WrittenRegionKind,
 ) -> PackageEvidence<'db> {
-    let region = WrittenTypeRegion::new(db, ItemKind::ImplTrait(request), kind);
+    let region = WrittenTypeRegion::new(db, request, kind);
     let mut used = EvidenceBuilder::default();
     for &(_, evidence) in &written_type_check_query(db, region).evidence {
         used.union(db, evidence);
@@ -3266,6 +3306,14 @@ fn collect_written<'db>(
             if let Some(ty) = request.derive_provider_ty(db) {
                 let span = LazyTySpan::from_written_path(request.span().derive_provider());
                 collector.visit_ty(&mut VisitorCtxt::new(db, request.scope(), span), ty);
+            }
+        }
+        (WrittenRegionKind::Provider, ItemKind::Mod(request)) => {
+            if let Some(ty) = request.generate_provider_ty(db)
+                && let Some(scope) = request.scope().parent_item(db).map(ItemKind::scope)
+            {
+                let span = LazyTySpan::from_written_path(request.span().generate_provider());
+                collector.visit_ty(&mut VisitorCtxt::new(db, scope, span), ty);
             }
         }
         (WrittenRegionKind::GeneratedInterface, ItemKind::ImplTrait(request)) => {

@@ -1,0 +1,130 @@
+//! Generates a typed Fe trait from a Web IDL interface of instance operations.
+
+use core::meta::{Code, Generate, Item, Params, Ty, append, empty, ident}
+use core::option::Option
+use core::panic_with_value
+use core::result::Result
+use ingot::parse_error::ParseError
+use ingot::span::{Span, span_eq_bytes}
+use ingot::webidl::{IdlDefault, IdlInterface, IdlType, IdlTypeKind, parse_webidl}
+
+pub struct GPUBufferDescriptor { pub size: u256 }
+pub struct GPUBuffer { pub size: u256 }
+
+// The payload is (error code, byte start, byte end). Values below 19 are
+// parser error tags.
+const UNSUPPORTED_TYPE: u8 = 19
+const UNSUPPORTED_MEMBER: u8 = 20
+
+const fn input_error(_ kind: u8, _ span: Span) -> ! {
+    panic_with_value((kind, span.start, span.end()))
+}
+
+const fn bind_type<const N: usize>(_ src: [u8; N], _ ty: IdlType, _ is_result: bool) -> Code<Ty> {
+    if ty.nullable {
+        input_error(UNSUPPORTED_TYPE, ty.span)
+    }
+    match ty.kind {
+        IdlTypeKind::Undefined => {
+            if is_result {
+                return quote type { () }
+            }
+        },
+        IdlTypeKind::Boolean => { return quote type { bool } },
+        IdlTypeKind::Named => {
+            if span_eq_bytes(src, ty.span, b"GPUBufferDescriptor") {
+                return quote type { GPUBufferDescriptor }
+            }
+            if span_eq_bytes(src, ty.span, b"GPUBuffer") {
+                return quote type { GPUBuffer }
+            }
+        },
+        _ => {},
+    }
+    input_error(UNSUPPORTED_TYPE, ty.span)
+}
+
+/// Supports instance operations with required positional parameters and the
+/// types mapped by `bind_type`. Returns one public trait with no default bodies.
+pub const fn bind_interface<const N: usize>(_ src: [u8; N]) -> Code<Item> {
+    let parsed: Result<ParseError, IdlInterface<4, 8, 16>> = parse_webidl<N, 128, 4, 8, 16>(src)
+    let iface = match parsed {
+        Result::Ok(iface) => iface,
+        Result::Err(error) => input_error(error.kind.tag(), error.span),
+    }
+
+    if let Option::Some(parent) = iface.parent {
+        input_error(UNSUPPORTED_MEMBER, parent)
+    }
+    if iface.attr_count > 0 {
+        input_error(UNSUPPORTED_MEMBER, iface.attributes[0].span)
+    }
+    if iface.const_count > 0 {
+        input_error(UNSUPPORTED_MEMBER, iface.consts[0].span)
+    }
+
+    let name = ident(src, iface.name.start, iface.name.end())
+    var methods: Code<Item> = empty<Item>()
+    var i: usize = 0
+    while i < iface.op_count {
+        let op = iface.operations[i]
+        if op.is_static {
+            input_error(UNSUPPORTED_MEMBER, op.span)
+        }
+        let method = ident(src, op.name.start, op.name.end())
+        let result = bind_type(src, op.return_ty, true)
+        var params: Code<Params> = empty<Params>()
+        var j = op.param_start
+        while j < op.param_start + op.param_count {
+            let param = iface.params[j]
+            let has_default = match param.default_val {
+                IdlDefault::None => false,
+                _ => true,
+            }
+            if param.is_optional || has_default {
+                input_error(UNSUPPORTED_MEMBER, param.span)
+            }
+            let label = ident(src, param.name.start, param.name.end())
+            let ty = bind_type(src, param.ty, false)
+            params = append(params, quote params { _ ${label}: ${ty} })
+            j += 1
+        }
+        methods = append(methods, quote { fn ${method}(self, ${..params}) -> ${result} })
+        i += 1
+    }
+    quote { pub trait ${name} { ${methods} } }
+}
+
+pub struct Bindings {}
+
+impl Generate for Bindings {
+    const fn generate() -> Code<Item> {
+        bind_interface(b"interface GPUDevice {
+    undefined destroy();
+    GPUBuffer createBuffer(GPUBufferDescriptor descriptor);
+};")
+    }
+}
+
+pub mod gpu with (Bindings)
+
+use gpu::GPUDevice
+
+pub struct Device {}
+
+impl GPUDevice for Device {
+    fn destroy(self) {}
+
+    fn createBuffer(self, _ descriptor: GPUBufferDescriptor) -> GPUBuffer {
+        GPUBuffer { size: descriptor.size }
+    }
+}
+
+#[test]
+fn generated_gpu_device() {
+    let first = Device {}
+    let second = Device {}
+    first.destroy()
+    let buffer = second.createBuffer(GPUBufferDescriptor { size: 17 })
+    assert(buffer.size == 17)
+}

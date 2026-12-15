@@ -4,6 +4,8 @@
 //! URLs and authored syntax ranges, and `Stage::InterfaceInput` reads no plans
 //! for the ingot being prepared.
 
+use std::sync::Arc;
+
 use parser::TextRange;
 use rustc_hash::FxHashMap;
 use salsa::{Durability, Setter};
@@ -55,33 +57,56 @@ pub enum FrozenCodeKind {
     Ty,
     /// An ordered list of type fragments (`Code<TyList>`), each with its own kind.
     TyList,
+    /// Complete named parameters, excluding the receiver.
+    Params,
+    /// Complete named field declarations.
+    Fields,
+    /// Complete enum variant declarations.
+    Variants,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FrozenDeclKind {
     Struct,
     Enum,
+    Trait,
+    Module,
 }
 
-/// An authored type declaration, identified by its file URL and syntax range.
+/// A declaration rebound by its authored syntax or its publication in a
+/// completed module request.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct FrozenDeclRef {
-    pub file: Url,
-    pub range: TextRange,
+pub enum FrozenDeclRef {
+    Authored {
+        file: Url,
+        range: TextRange,
+    },
+    Completed {
+        request_file: Url,
+        request_site: RequestSite,
+        path: Vec<FrozenDeclPathSegment>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FrozenDeclPathSegment {
+    pub kind: FrozenDeclKind,
+    pub name: String,
+    pub disambiguator: usize,
 }
 
 /// A frozen type handle retaining declaration, field, or header-parameter
 /// provenance so it can be rebound into staged HIR without crossing databases.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FrozenTy {
-    /// An authored struct or enum, either over its own declaration parameters
+    /// A struct or enum, either over its own declaration parameters
     /// (`args: None`) or applied to arguments (`args: Some(...)`).
     Declared {
         kind: FrozenDeclKind,
         decl: FrozenDeclRef,
         args: Option<Vec<FrozenGenericArg>>,
     },
-    /// A field's authored type syntax on a struct or enum variant over the
+    /// A field's declared type on a struct or enum variant over the
     /// owner's own declaration parameters, retaining its declaration scope.
     AuthoredField {
         owner_kind: FrozenDeclKind,
@@ -152,11 +177,21 @@ pub struct FrozenFieldRef {
     pub index: usize,
 }
 
+/// A checked name and the source of the operation that produced it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FrozenIdent {
+    pub spelling: String,
+    pub operation: Option<FrozenDeclRef>,
+    /// The half-open input byte interval, when constructed from bytes.
+    pub interval: Option<(usize, usize)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FrozenHoleValue {
     Scalar(FrozenScalar),
     Type(FrozenTy),
     Field(FrozenFieldRef),
+    Ident(FrozenIdent),
     Code(FrozenCode),
 }
 
@@ -240,72 +275,131 @@ impl FrozenCode {
     }
 }
 
-/// One derive header's staged plan, keyed by its authored file and syntax range.
+/// The authored occurrence that a generation request comes from, within one
+/// file. It is the identity of the request; the file is held beside it by the
+/// caller (`Url` plus site), so the two together name one request.
 ///
-/// Interface equations (Stage 1) and member bodies (Stage 2) are stored
-/// separately so `Stage::ClosedInterface` observes only fixed interfaces while
-/// `Stage::Prepared` observes both.
+/// A site contains only authored syntax ranges and a slot number, never an item
+/// identifier of any lowered view, so it means the same thing in every stage.
+/// Two sites with the same written range are different requests when their
+/// variants or slots differ: a derive header, a module request and the five
+/// headers that a `#[abi]` attribute abbreviates can all start from one range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum RequestSite {
+    /// An authored `impl Trait for Type with (Provider)` header.
+    Header(TextRange),
+    /// An authored `mod name with (Provider)` module request.
+    Module(TextRange),
+    /// One header of the fixed expansion of an authored short form such as
+    /// `#[abi]`. `attr` is the range of the attribute the user wrote and `slot`
+    /// indexes the expansion's ordered table of headers (zero for the first).
+    ShortForm { attr: TextRange, slot: u8 },
+}
+
+impl RequestSite {
+    /// The range written in the source for this request, for display only.
+    ///
+    /// This is a projection that forgets the variant and the slot. Never use it
+    /// to find, compare or deduplicate requests: `Header(r)`, `Module(r)` and
+    /// every `ShortForm { attr: r, .. }` share one range and are distinct sites.
+    pub fn display_range(self) -> TextRange {
+        match self {
+            Self::Header(range) | Self::Module(range) => range,
+            Self::ShortForm { attr, .. } => attr,
+        }
+    }
+
+    /// Sort by written position, then by request kind and slot.
+    pub fn source_order(self) -> (u32, u32, u8, u8) {
+        let (range, kind, slot) = match self {
+            Self::Header(range) => (range, 0, 0),
+            Self::Module(range) => (range, 1, 0),
+            Self::ShortForm { attr, slot } => (attr, 2, slot),
+        };
+        (range.start().into(), range.end().into(), kind, slot)
+    }
+}
+
+/// A frozen result keyed by the authored request's file and site.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FrozenGenerationRequest {
     pub target_file: Url,
-    /// Authored derive header receiving these generated members.
-    pub request_impl: TextRange,
-    /// Whether Stage-1 interface calculation finished for this header.
-    pub has_interface: bool,
-    /// Stage-1 interface declarations (associated types and shapes).
+    pub site: RequestSite,
+    output: FrozenGenerationOutput,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum FrozenGenerationOutput {
+    Module(Arc<FrozenCode>),
+    Derive(Arc<FrozenDeriveMembers>),
+}
+
+/// A derive's interface is available before its members have bodies.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FrozenDeriveMembers {
     pub interface: FrozenCode,
-    /// Whether Stage-2 body fill finished for this header.
-    pub has_body: bool,
-    /// Stage-2 member definitions (methods and constants).
-    pub body: FrozenCode,
+    pub body: Option<FrozenCode>,
 }
 
 impl FrozenGenerationRequest {
-    pub fn with_interface(
-        target_file: Url,
-        request_impl: TextRange,
-        interface: FrozenCode,
-    ) -> Self {
+    pub fn module(target_file: Url, site: RequestSite, items: FrozenCode) -> Self {
         Self {
             target_file,
-            request_impl,
-            has_interface: true,
-            interface,
-            has_body: false,
-            body: FrozenCode::Empty {
-                kind: FrozenCodeKind::Item,
-            },
+            site,
+            output: FrozenGenerationOutput::Module(Arc::new(items)),
+        }
+    }
+
+    pub fn with_interface(target_file: Url, site: RequestSite, interface: FrozenCode) -> Self {
+        Self {
+            target_file,
+            site,
+            output: FrozenGenerationOutput::Derive(Arc::new(FrozenDeriveMembers {
+                interface,
+                body: None,
+            })),
         }
     }
 
     pub fn complete(
         target_file: Url,
-        request_impl: TextRange,
+        site: RequestSite,
         interface: FrozenCode,
         body: FrozenCode,
     ) -> Self {
         Self {
             target_file,
-            request_impl,
-            has_interface: true,
-            interface,
-            has_body: true,
-            body,
+            site,
+            output: FrozenGenerationOutput::Derive(Arc::new(FrozenDeriveMembers {
+                interface,
+                body: Some(body),
+            })),
         }
     }
 
-    /// The interface-only projection of this plan, read in `Stage::ClosedInterface`.
-    pub fn interface_only(&self) -> Option<Self> {
-        self.has_interface.then(|| Self {
-            target_file: self.target_file.clone(),
-            request_impl: self.request_impl,
-            has_interface: true,
-            interface: self.interface.clone(),
-            has_body: false,
-            body: FrozenCode::Empty {
-                kind: FrozenCodeKind::Item,
-            },
-        })
+    fn interface_only(&self) -> Self {
+        match &self.output {
+            FrozenGenerationOutput::Module(_) => self.clone(),
+            FrozenGenerationOutput::Derive(members) => Self::with_interface(
+                self.target_file.clone(),
+                self.site,
+                members.interface.clone(),
+            ),
+        }
+    }
+
+    pub fn derive_members(&self) -> Option<&FrozenDeriveMembers> {
+        match &self.output {
+            FrozenGenerationOutput::Derive(members) => Some(members),
+            FrozenGenerationOutput::Module(_) => None,
+        }
+    }
+
+    pub fn module_items(&self) -> Option<&FrozenCode> {
+        match &self.output {
+            FrozenGenerationOutput::Module(items) => Some(items),
+            FrozenGenerationOutput::Derive(_) => None,
+        }
     }
 }
 
@@ -386,7 +480,7 @@ impl GenerationInputs {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileGeneration {
-    pub members: FxHashMap<TextRange, FrozenGenerationRequest>,
+    pub members: FxHashMap<RequestSite, FrozenGenerationRequest>,
 }
 
 fn collect_by_file(
@@ -396,18 +490,12 @@ fn collect_by_file(
     let mut files = FxHashMap::<Url, FileGeneration>::default();
     for plan in requests {
         let projected = if interface_only {
-            let Some(p) = plan.interface_only() else {
-                continue;
-            };
-            p
+            plan.interface_only()
         } else {
             plan.clone()
         };
         let output = files.entry(projected.target_file.clone()).or_default();
-        output
-            .members
-            .entry(projected.request_impl)
-            .or_insert(projected);
+        output.members.entry(projected.site).or_insert(projected);
     }
     files
 }
@@ -503,14 +591,14 @@ mod tests {
 
         let iface_only = FrozenGenerationRequest::with_interface(
             first_url.clone(),
-            range,
+            RequestSite::Header(range),
             FrozenCode::Empty {
                 kind: FrozenCodeKind::Item,
             },
         );
         let full = FrozenGenerationRequest::complete(
             second_url.clone(),
-            range,
+            RequestSite::Header(range),
             FrozenCode::Empty {
                 kind: FrozenCodeKind::Item,
             },
@@ -528,19 +616,177 @@ mod tests {
 
         // ClosedInterface sees interface-only projections with has_body == false.
         let closed_second = plans_for(&db, second, Stage::ClosedInterface).unwrap();
-        assert!(closed_second.members[&range].has_interface);
-        assert!(!closed_second.members[&range].has_body);
+        assert!(
+            closed_second.members[&RequestSite::Header(range)]
+                .derive_members()
+                .is_some()
+        );
+        assert!(
+            !closed_second.members[&RequestSite::Header(range)]
+                .derive_members()
+                .unwrap()
+                .body
+                .is_some()
+        );
 
         // Prepared sees the full plan.
         let prepared_second = plans_for(&db, second, Stage::Prepared).unwrap();
-        assert!(prepared_second.members[&range].has_body);
+        assert!(
+            prepared_second.members[&RequestSite::Header(range)]
+                .derive_members()
+                .unwrap()
+                .body
+                .is_some()
+        );
 
         // Clearing second leaves first intact.
         inputs.clear_files(&mut db, &[second_url]);
         assert!(plans_for(&db, second, Stage::Prepared).is_none());
         assert_eq!(
-            plans_for(&db, first, Stage::Prepared).unwrap().members[&range],
+            plans_for(&db, first, Stage::Prepared).unwrap().members[&RequestSite::Header(range)],
             iface_only
         );
+    }
+
+    #[test]
+    fn staged_plans_preserve_overlapping_request_sites() {
+        let mut db = TestDatabase::default();
+        let url = Url::parse("file:///overlapping.fe").unwrap();
+        let file = db
+            .workspace()
+            .touch(&mut db, url.clone(), Some(String::new()));
+        let range = TextRange::new(0.into(), 10.into());
+        let header = RequestSite::Header(range);
+        let module = RequestSite::Module(range);
+        let first = RequestSite::ShortForm {
+            attr: range,
+            slot: 0,
+        };
+        let second = RequestSite::ShortForm {
+            attr: range,
+            slot: 1,
+        };
+        let code = |offset: u32| FrozenCode::Template {
+            kind: FrozenCodeKind::Item,
+            quote_file: url.clone(),
+            quote_range: TextRange::new(offset.into(), (offset + 1).into()),
+            producer_module: None,
+            producer_block: None,
+            holes: Vec::new(),
+            elem_kinds: Vec::new(),
+            captures: Vec::new(),
+        };
+        let plans = [
+            FrozenGenerationRequest::complete(url.clone(), header, code(11), code(12)),
+            FrozenGenerationRequest::module(url.clone(), module, code(13)),
+            FrozenGenerationRequest::complete(url.clone(), first, code(14), code(15)),
+            FrozenGenerationRequest::complete(url.clone(), second, code(16), code(17)),
+        ];
+        let inputs = db.generation_inputs();
+        inputs.set_requests_by_target(&mut db, &plans);
+
+        assert!(plans_for(&db, file, Stage::InterfaceInput).is_none());
+        let closed = plans_for(&db, file, Stage::ClosedInterface).unwrap();
+        let prepared = plans_for(&db, file, Stage::Prepared).unwrap();
+        assert_eq!(closed.members.len(), plans.len());
+        assert_eq!(prepared.members.len(), plans.len());
+        for plan in &plans {
+            assert_eq!(closed.members[&plan.site], plan.interface_only());
+            assert_eq!(&prepared.members[&plan.site], plan);
+        }
+
+        inputs.replace_files(
+            &mut db,
+            std::slice::from_ref(&url),
+            &[plans[3].clone(), plans[1].clone(), plans[0].clone()],
+        );
+        for stage in [Stage::ClosedInterface, Stage::Prepared] {
+            let current = plans_for(&db, file, stage).unwrap();
+            assert_eq!(current.members.len(), 3);
+            assert!(!current.members.contains_key(&first));
+            assert_eq!(
+                current.members[&second].derive_members().unwrap().interface,
+                code(16),
+            );
+        }
+    }
+
+    #[test]
+    fn sites_over_one_range_are_distinct_but_display_the_same_range() {
+        let range = TextRange::new(4.into(), 19.into());
+        let header = RequestSite::Header(range);
+        let module = RequestSite::Module(range);
+        let slots: Vec<_> = (0..5)
+            .map(|slot| RequestSite::ShortForm { attr: range, slot })
+            .collect();
+
+        let mut all = vec![header, module];
+        all.extend(slots);
+        for (i, a) in all.iter().enumerate() {
+            for (j, b) in all.iter().enumerate() {
+                assert_eq!(a == b, i == j, "{a:?} against {b:?}");
+            }
+            assert_eq!(a.display_range(), range);
+        }
+
+        let distinct: std::collections::HashSet<_> = all.iter().copied().collect();
+        assert_eq!(distinct.len(), 7);
+    }
+
+    #[test]
+    fn sites_with_different_ranges_or_slots_are_unequal() {
+        let first = TextRange::new(0.into(), 5.into());
+        let second = TextRange::new(0.into(), 6.into());
+        assert_ne!(RequestSite::Header(first), RequestSite::Header(second));
+        assert_ne!(RequestSite::Module(first), RequestSite::Module(second));
+        assert_ne!(
+            RequestSite::ShortForm {
+                attr: first,
+                slot: 0
+            },
+            RequestSite::ShortForm {
+                attr: second,
+                slot: 0
+            },
+        );
+        assert_eq!(
+            RequestSite::ShortForm {
+                attr: first,
+                slot: 3
+            },
+            RequestSite::ShortForm {
+                attr: first,
+                slot: 3
+            },
+        );
+        assert_eq!(
+            RequestSite::ShortForm {
+                attr: second,
+                slot: 2
+            }
+            .display_range(),
+            second
+        );
+    }
+
+    #[test]
+    fn a_map_keyed_by_site_keeps_one_entry_per_site() {
+        let range = TextRange::new(7.into(), 30.into());
+        let mut by_site = FxHashMap::<RequestSite, u32>::default();
+        by_site.insert(RequestSite::Header(range), 100);
+        by_site.insert(RequestSite::Module(range), 200);
+        for slot in 0..5u8 {
+            by_site.insert(RequestSite::ShortForm { attr: range, slot }, slot.into());
+        }
+
+        assert_eq!(by_site.len(), 7);
+        assert_eq!(by_site[&RequestSite::Header(range)], 100);
+        assert_eq!(by_site[&RequestSite::Module(range)], 200);
+        for slot in 0..5u8 {
+            assert_eq!(
+                by_site[&RequestSite::ShortForm { attr: range, slot }],
+                u32::from(slot)
+            );
+        }
     }
 }

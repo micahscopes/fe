@@ -634,11 +634,11 @@ impl Tag for Subject with (Provider)
         assert!(!driver::init_ingot(&mut backend.db, &app));
         backend.prepare_package_roots(std::slice::from_ref(&app));
         let file = backend.db.workspace().get(&backend.db, &shared).unwrap();
-        let [interface] = plans_for(&backend.db, file, Stage::Prepared)
+        let [interface] = plans_for(&backend.db, file, Stage::ClosedInterface)
             .unwrap()
             .members
             .values()
-            .map(|plan| plan.interface_only().unwrap())
+            .cloned()
             .collect::<Vec<_>>()
             .try_into()
             .expect("one prepared request");

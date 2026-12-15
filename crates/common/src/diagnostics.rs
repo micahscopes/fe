@@ -2,7 +2,7 @@ use std::fmt;
 
 use parser::TextRange;
 
-use crate::file::File;
+use crate::{file::File, generation::RequestSite};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CompleteDiagnostic {
@@ -28,6 +28,45 @@ impl CompleteDiagnostic {
             notes,
             error_code,
         }
+    }
+
+    /// Turn attributed diagnostic spans into additional source labels.
+    /// Secondary references normally do not make an authored error belong
+    /// to generated code. Conflict diagnostics can opt in for all definitions.
+    pub fn with_module_request_labels(mut self, include_secondary: bool) -> Self {
+        let mut requests = Vec::new();
+        for label in &mut self.sub_diagnostics {
+            let contributes = label.is_primary() || include_secondary;
+            if let Some(span) = &mut label.span
+                && let Some((file, site)) = span.generation_request.take()
+                && contributes
+            {
+                let span = Span::new(file, site.display_range(), SpanKind::Original)
+                    .with_generation_request(file, site);
+                if !requests.contains(&span) {
+                    requests.push(span);
+                }
+            }
+        }
+        for request in requests {
+            if self.sub_diagnostics.iter().any(|label| {
+                label.span.as_ref().is_some_and(|span| {
+                    span == &request
+                        || (span.generation_request().is_none()
+                            && span.file == request.file
+                            && span.range == request.range
+                            && span.kind == request.kind)
+                })
+            }) {
+                continue;
+            }
+            self.sub_diagnostics.push(SubDiagnostic::new(
+                LabelStyle::Secondary,
+                "module requested here".into(),
+                Some(request),
+            ));
+        }
+        self
     }
 
     /// The span of the primary label, or else of any label that has one. A
@@ -138,6 +177,7 @@ pub struct Span {
     pub file: File,
     pub range: TextRange,
     pub kind: SpanKind,
+    generation_request: Option<(File, RequestSite)>,
 }
 
 impl PartialOrd for Span {
@@ -149,13 +189,27 @@ impl PartialOrd for Span {
 impl Ord for Span {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         match self.file.cmp(&other.file) {
-            std::cmp::Ordering::Equal => self.range.start().cmp(&other.range.start()),
+            std::cmp::Ordering::Equal => self
+                .range
+                .start()
+                .cmp(&other.range.start())
+                .then_with(|| self.range.end().cmp(&other.range.end()))
+                .then_with(|| self.kind.cmp(&other.kind))
+                .then_with(|| {
+                    self.generation_request
+                        .map(|(file, site)| (file, site.source_order()))
+                        .cmp(
+                            &other
+                                .generation_request
+                                .map(|(file, site)| (file, site.source_order())),
+                        )
+                }),
             ord => ord,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SpanKind {
     /// A node corresponding is originally written in the source code.
     Original,
@@ -178,7 +232,23 @@ pub enum SpanKind {
 
 impl Span {
     pub fn new(file: File, range: TextRange, kind: SpanKind) -> Self {
-        Self { file, range, kind }
+        Self {
+            file,
+            range,
+            kind,
+            generation_request: None,
+        }
+    }
+
+    /// Attach the authored request to a diagnostic span resolved from
+    /// a particular generated occurrence.
+    pub fn with_generation_request(mut self, file: File, site: RequestSite) -> Self {
+        self.generation_request = Some((file, site));
+        self
+    }
+
+    pub fn generation_request(&self) -> Option<(File, RequestSite)> {
+        self.generation_request
     }
 }
 

@@ -1,0 +1,36 @@
+// Existing derive slots: are they keyed by slot number only, or also by the
+// call site that issued them? The pattern and the reference are issued by two
+// different helper functions, so a site-keyed rule would not connect them.
+use core::derive::Derive
+use core::meta::{Code, Item, Pat, Expr, Type, field, type_pat, field_binding}
+
+pub trait Six {
+    fn six(self) -> u256
+}
+
+pub struct SixDerive {}
+
+const fn pattern_of(_ ty: Type) -> Code<Pat> { type_pat(ty, 0) }
+const fn use_of(_ ty: Type) -> Code<Expr> { field_binding(field(ty, 0), 0) }
+
+impl Derive<trait Six> for SixDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let pattern = pattern_of(ty)
+        let binding = use_of(ty)
+        quote {
+            fn six(self) -> u256 {
+                let ${pattern} = self
+                ${binding} + 1
+            }
+        }
+    }
+}
+
+pub struct Data { pub a: u256 }
+
+impl Six for Data with (SixDerive)
+
+#[test]
+fn six_from_two_sites() {
+    assert!(Data { a: 5 }.six() == 6)
+}

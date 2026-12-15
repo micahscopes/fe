@@ -1,4 +1,4 @@
-use common::ingot::IngotKind;
+use common::{generation::RequestSite, ingot::IngotKind};
 use parser::ast::{self, WhereClauseOwner, prelude::*};
 
 use super::{
@@ -8,6 +8,7 @@ use super::{
     },
 };
 use crate::{
+    hir_def::scope_graph::DeclarationElement,
     hir_def::{
         AttrListId, Body, BodyKind, CompBinOp, EffectParamListId, FuncParamListId, GenericArg,
         GenericArgListId, GenericParamListId, IdentId, IntegerId, ModeMarker, Partial, PathId,
@@ -90,8 +91,18 @@ pub(crate) fn lower_module_items(ctxt: &mut FileLowerCtxt<'_>, items: ast::ItemL
     if !cfg_holds(ctxt, items.inner_attr_list(), target("module", None)) {
         return;
     }
-    for item in items {
-        ItemKind::lower_ast(ctxt, item);
+    for node in items.syntax().children() {
+        if let Some(item) = ast::Item::cast(node.clone()) {
+            ItemKind::lower_ast(ctxt, item);
+        } else if ctxt.module_request.is_some()
+            && let Some(hole) = ast::QuoteHole::cast(node)
+        {
+            super::generated::lower_member_hole(
+                ctxt,
+                hole,
+                &mut super::generated::lower_generated_module_member,
+            );
+        }
     }
 }
 
@@ -470,6 +481,13 @@ impl<'db> ItemKind<'db> {
                 Mod::lower_ast(ctxt, mod_);
             }
             ast::ItemKind::Func(fn_) => {
+                if !ctxt.quote_frames.is_empty() && fn_.body().is_none() {
+                    ctxt.record_generation_error(
+                        fn_.syntax().text_range(),
+                        "a generated module function requires a body",
+                    );
+                    return;
+                }
                 validate_func_attrs(
                     ctxt,
                     fn_.attr_list(),
@@ -530,7 +548,7 @@ impl<'db> ItemKind<'db> {
                 TypeFnDef::lower_ast(ctxt, def);
             }
             ast::ItemKind::Impl(impl_) => {
-                if !ctxt.quote_frames.is_empty() {
+                if ctxt.module_request.is_none() && !ctxt.quote_frames.is_empty() {
                     ctxt.record_generation_error(
                         impl_.syntax().text_range(),
                         "`impl` declarations are not allowed inside generated code",
@@ -550,7 +568,14 @@ impl<'db> ItemKind<'db> {
                 Trait::lower_ast(ctxt, trait_);
             }
             ast::ItemKind::ImplTrait(impl_trait) => {
-                if !ctxt.quote_frames.is_empty() {
+                if ctxt.module_request.is_some() && impl_trait.derive_provider().is_some() {
+                    ctxt.record_generation_error(
+                        impl_trait.syntax().text_range(),
+                        "a generation request must be authored",
+                    );
+                    return;
+                }
+                if ctxt.module_request.is_none() && !ctxt.quote_frames.is_empty() {
                     ctxt.record_generation_error(
                         impl_trait.syntax().text_range(),
                         "`impl` declarations are not allowed inside generated code",
@@ -579,10 +604,29 @@ impl<'db> ItemKind<'db> {
                 StaticAssert::lower_ast(ctxt, assert_);
             }
             ast::ItemKind::Use(use_) => {
+                if ctxt.module_request.is_some()
+                    && ast.syntax().parent().is_some_and(|parent| {
+                        ast::QuoteItemList::can_cast(parent.kind())
+                            || ast::ItemList::can_cast(parent.kind())
+                    })
+                {
+                    ctxt.record_generation_error(
+                        use_.syntax().text_range(),
+                        "a generated module cannot declare imports",
+                    );
+                    return;
+                }
                 validate_unsupported_item_attrs(ctxt, use_.attr_list(), "use", None);
                 Use::lower_ast(ctxt, use_);
             }
             ast::ItemKind::Extern(extern_) => {
+                if ctxt.module_request.is_some() {
+                    ctxt.record_generation_error(
+                        extern_.syntax().text_range(),
+                        "a generated module cannot declare foreign linkage",
+                    );
+                    return;
+                }
                 validate_unsupported_item_attrs(ctxt, extern_.attr_list(), "extern", None);
                 if let Some(extern_block) = extern_.extern_block() {
                     for fn_ in extern_block {
@@ -602,11 +646,16 @@ impl<'db> ItemKind<'db> {
 
 impl<'db> Mod<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Mod) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let generate_provider_ty = ast.generate_provider().map(|path| {
+            let path = PathId::lower_ast(ctxt, path);
+            TypeId::new(
+                ctxt.db(),
+                crate::hir_def::TypeKind::Path(Partial::Present(path)),
+            )
+        });
+        let name = ctxt.lower_name(ast.name(), ast.name_hole());
         let id = ctxt.joined_id(TrackedItemVariant::Mod(name));
         ctxt.enter_item_scope(id, true);
-
-        ctxt.insert_synthetic_prelude_use();
 
         validate_module_inner_attrs(ctxt, ast.items().and_then(|items| items.inner_attr_list()));
         let attributes = AttrListId::lower_ast_merged(
@@ -615,12 +664,45 @@ impl<'db> Mod<'db> {
             ast.items().and_then(|items| items.inner_attr_list()),
         );
         let vis = super::lower_visibility(&ast);
+        let mut pending_generation = false;
         if let Some(items) = ast.items() {
+            ctxt.insert_synthetic_prelude_use();
             lower_module_items(ctxt, items);
+        } else if generate_provider_ty.is_some() {
+            let range = ast.syntax().text_range();
+            let site = RequestSite::Module(range);
+            if !ctxt.quote_frames.is_empty() {
+                ctxt.record_generation_error(range, "a generation request must be authored");
+            } else if let Some(items) = super::module_plans(ctxt.db(), ctxt.top_mod())
+                .and_then(|generation| generation.members.get(&site))
+                .and_then(|plan| plan.module_items())
+            {
+                ctxt.insert_synthetic_prelude_use();
+                let enclosing = ctxt.module_request.replace(site);
+                super::generated::lower_generated_module_items(ctxt, items);
+                ctxt.module_request = enclosing;
+            } else {
+                pending_generation = matches!(
+                    ctxt.top_mod().stage(ctxt.db()),
+                    common::ingot::Stage::InterfaceInput | common::ingot::Stage::Diagnostics { .. }
+                );
+            }
+        } else {
+            ctxt.insert_synthetic_prelude_use();
         }
 
         let origin = HirOrigin::raw(&ast);
-        let mod_ = Self::new(ctxt.db(), id, name, attributes, vis, ctxt.top_mod(), origin);
+        let mod_ = Self::new(
+            ctxt.db(),
+            id,
+            name,
+            attributes,
+            vis,
+            ctxt.top_mod(),
+            origin,
+            generate_provider_ty,
+            pending_generation,
+        );
         ctxt.leave_item_scope(mod_)
     }
 }
@@ -637,7 +719,7 @@ impl<'db> Func<'db> {
     fn lower_ast_impl(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Func, is_extern: bool) -> Self {
         let sig = ast.sig();
         let name = if let Some(hole) = sig.name_hole() {
-            ctxt.lower_field_hole_ident(hole.syntax().text_range())
+            ctxt.lower_member_hole_ident(hole.syntax().text_range())
         } else {
             IdentId::lower_token_partial(ctxt, sig.name())
         };
@@ -757,7 +839,7 @@ impl<'db> Struct<'db> {
     }
 
     fn lower_plain(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Struct, is_tuple: bool) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = ctxt.lower_name(ast.name(), ast.name_hole());
         let id = ctxt.joined_id(TrackedItemVariant::Struct(name));
         ctxt.enter_item_scope(id, false);
 
@@ -806,7 +888,9 @@ fn lower_uses_params<'db>(
         .flatten()
         .chain(param)
         .map(|p| EffectParam {
-            name: p.name().map(|n| IdentId::lower_token(ctxt, n.syntax())),
+            name: ctxt
+                .lower_name(p.name().map(|n| n.syntax()), p.name_hole())
+                .to_opt(),
             key_ty: TypeId::lower_ast_partial(ctxt, p.ty()),
             mode: if p.mut_token().is_some() {
                 ModeMarker::Mut
@@ -829,7 +913,7 @@ impl<'db> AssocRow<'db> {
             ast.name().map(|name| name.text().to_string()),
         );
         AssocRow {
-            name: IdentId::lower_token_partial(ctxt, ast.name()),
+            name: ctxt.lower_name(ast.name(), ast.name_hole()),
             effects: ast
                 .eq()
                 .map(|_| lower_uses_params(ctxt, ast.param_list(), ast.param())),
@@ -839,7 +923,7 @@ impl<'db> AssocRow<'db> {
 
 impl<'db> Enum<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Enum) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = ctxt.lower_name(ast.name(), ast.name_hole());
         let id = ctxt.joined_id(TrackedItemVariant::Enum(name));
         ctxt.enter_item_scope(id, false);
 
@@ -868,7 +952,7 @@ impl<'db> Enum<'db> {
 
 impl<'db> TypeAlias<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TypeAlias) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.alias());
+        let name = ctxt.lower_name(ast.alias(), ast.name_hole());
         let id = ctxt.joined_id(TrackedItemVariant::TypeAlias(name));
         ctxt.enter_item_scope(id, false);
 
@@ -1034,7 +1118,7 @@ impl<'db> Impl<'db> {
 
 impl<'db> Trait<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Trait) -> Self {
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = ctxt.lower_name(ast.name(), ast.name_hole());
         let id = ctxt.joined_id(TrackedItemVariant::Trait(name));
         ctxt.enter_item_scope(id, false);
 
@@ -1056,67 +1140,67 @@ impl<'db> Trait<'db> {
         let mut consts = vec![];
         let mut rows = vec![];
 
+        let mut lower_trait_member = |ctxt: &mut FileLowerCtxt<'db>, member| {
+            use super::generated::QuotedMember;
+
+            let member = match member {
+                QuotedMember::Associated(item) => item.kind(),
+                QuotedMember::Shape(shape) => ast::TraitItemKind::Shape(shape),
+                QuotedMember::Item(item) => match item.kind() {
+                    Some(ast::ItemKind::Func(func)) => ast::TraitItemKind::Func(func),
+                    Some(ast::ItemKind::Const(c)) => {
+                        validate_spliced_const(ctxt, &c);
+                        consts.push(AssocConstDecl::lower_quoted_const(ctxt, c));
+                        return;
+                    }
+                    _ => {
+                        ctxt.record_generation_error(
+                            item.syntax().text_range(),
+                            "trait member quotation requires an associated declaration",
+                        );
+                        return;
+                    }
+                },
+            };
+            match member {
+                ast::TraitItemKind::Func(func) => lower_spliced_func(ctxt, func),
+                ast::TraitItemKind::Type(t) => {
+                    validate_assoc_item_attrs(
+                        ctxt,
+                        t.attr_list(),
+                        "type",
+                        t.name().map(|name| name.text().to_string()),
+                    );
+                    types.push(AssocTyDecl::lower_ast(ctxt, t));
+                }
+                ast::TraitItemKind::Const(c) => {
+                    validate_assoc_item_attrs(
+                        ctxt,
+                        c.attr_list(),
+                        "const",
+                        c.name().map(|name| name.text().to_string()),
+                    );
+                    consts.push(AssocConstDecl::lower_ast(ctxt, c));
+                }
+                ast::TraitItemKind::Uses(row) => rows.push(AssocRow::lower_ast(ctxt, row)),
+                ast::TraitItemKind::Shape(shape) => {
+                    validate_assoc_item_attrs(
+                        ctxt,
+                        shape.attr_list(),
+                        "shape",
+                        shape.name().map(|name| name.text().to_string()),
+                    );
+                    types.push(AssocTyDecl::lower_shape_ast(ctxt, shape));
+                }
+            }
+        };
         if let Some(item_list) = ast.item_list() {
             for child in item_list.syntax().children() {
-                let Some(impl_item) = ast::TraitItem::cast(child.clone()) else {
-                    if let Some(hole) = ast::QuoteHole::cast(child) {
-                        super::generated::lower_member_hole(ctxt, hole, &mut |ctxt, member| {
-                            match member.item_kind() {
-                                Some(ast::ItemKind::Func(func)) => {
-                                    lower_spliced_func(ctxt, func);
-                                }
-                                Some(ast::ItemKind::Const(c)) => {
-                                    validate_spliced_const(ctxt, &c);
-                                    consts.push(AssocConstDecl::lower_quoted_const(ctxt, c));
-                                }
-                                _ => ctxt.record_generation_error(
-                                    member.syntax().text_range(),
-                                    "trait member quotation requires functions or constants",
-                                ),
-                            }
-                        });
-                    }
-                    continue;
-                };
-                match impl_item.kind() {
-                    ast::TraitItemKind::Func(func) => {
-                        validate_func_attrs(
-                            ctxt,
-                            func.attr_list(),
-                            FuncKind::Associated,
-                            func.sig().name().map(|name| name.text().to_string()),
-                        );
-                        Func::lower_ast(ctxt, func);
-                    }
-                    ast::TraitItemKind::Type(t) => {
-                        validate_assoc_item_attrs(
-                            ctxt,
-                            t.attr_list(),
-                            "type",
-                            t.name().map(|name| name.text().to_string()),
-                        );
-                        types.push(AssocTyDecl::lower_ast(ctxt, t));
-                    }
-                    ast::TraitItemKind::Const(c) => {
-                        validate_assoc_item_attrs(
-                            ctxt,
-                            c.attr_list(),
-                            "const",
-                            c.name().map(|name| name.text().to_string()),
-                        );
-                        consts.push(AssocConstDecl::lower_ast(ctxt, c));
-                    }
-                    ast::TraitItemKind::Uses(row) => rows.push(AssocRow::lower_ast(ctxt, row)),
-                    ast::TraitItemKind::Shape(shape) => {
-                        validate_assoc_item_attrs(
-                            ctxt,
-                            shape.attr_list(),
-                            "shape",
-                            shape.name().map(|name| name.text().to_string()),
-                        );
-                        types.push(AssocTyDecl::lower_shape_ast(ctxt, shape));
-                    }
-                };
+                if let Some(item) = ast::TraitItem::cast(child.clone()) {
+                    lower_trait_member(ctxt, super::generated::QuotedMember::Associated(item));
+                } else if let Some(hole) = ast::QuoteHole::cast(child) {
+                    super::generated::lower_member_hole(ctxt, hole, &mut lower_trait_member);
+                }
             }
         }
 
@@ -1146,7 +1230,7 @@ impl<'db> Trait<'db> {
 impl<'db> AssocTyDecl<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitTypeItem) -> Self {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = ctxt.lower_name(ast.name(), ast.name_hole());
         let bounds = ast
             .bounds()
             .map(|bounds| {
@@ -1172,7 +1256,7 @@ impl<'db> AssocTyDecl<'db> {
     fn lower_shape_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitShapeItem) -> Self {
         AssocTyDecl {
             attributes: AttrListId::lower_ast_opt(ctxt, ast.attr_list()),
-            name: IdentId::lower_token_partial(ctxt, ast.name()),
+            name: ctxt.lower_name(ast.name(), ast.name_hole()),
             bounds: vec![TypeBound::Kind(Partial::Present(KindBound::Shape))],
             default: TypeId::lower_ast_partial(ctxt, ast.ty()).to_opt(),
         }
@@ -1241,6 +1325,26 @@ impl<'db> ImplTrait<'db> {
                                 super::generated::QuotedMember::Item(item) => item,
                                 super::generated::QuotedMember::Shape(shape) => {
                                     types.push(AssocTyDef::lower_quoted_shape(ctxt, shape));
+                                    return;
+                                }
+                                super::generated::QuotedMember::Associated(member) => {
+                                    match member.kind() {
+                                        ast::TraitItemKind::Type(t) => {
+                                            types.push(AssocTyDef {
+                                                generated: Some(
+                                                    ctxt.generated_member_syntax(t.syntax()),
+                                                ),
+                                                ..AssocTyDef::lower_ast(ctxt, t)
+                                            });
+                                        }
+                                        ast::TraitItemKind::Uses(row) => {
+                                            rows.push(AssocRow::lower_ast(ctxt, row));
+                                        }
+                                        _ => ctxt.record_generation_error(
+                                            member.syntax().text_range(),
+                                            "trait impl quotation requires a defined member",
+                                        ),
+                                    }
                                     return;
                                 }
                             };
@@ -1315,17 +1419,28 @@ impl<'db> ImplTrait<'db> {
         // body members (Stage 2: methods and constants), admitted by ordinary
         // conformance checks.
         let db = ctxt.db();
-        let plan = super::module_plans(db, ctxt.top_mod())
-            .and_then(|generation| generation.members.get(&ast.syntax().text_range()))
-            .cloned();
+        let site = RequestSite::Header(ast.syntax().text_range());
+        let plan = ctxt
+            .quote_frames
+            .is_empty()
+            .then(|| super::module_plans(db, ctxt.top_mod()))
+            .flatten()
+            .and_then(|generation| generation.members.get(&site))
+            .and_then(|plan| plan.derive_members());
         if let Some(plan) = plan {
-            let enclosing = ctxt.derive_header.replace(ast.syntax().text_range());
-            if plan.has_interface {
+            let enclosing = ctxt.derive_header.replace(site);
+            {
                 let mut lower_interface =
                     |ctxt: &mut FileLowerCtxt<'db>, member: super::generated::QuotedMember| {
                         match member {
                             super::generated::QuotedMember::Shape(shape) => {
                                 types.push(AssocTyDef::lower_quoted_shape(ctxt, shape));
+                            }
+                            super::generated::QuotedMember::Associated(member) => {
+                                ctxt.record_generation_error(
+                                    member.syntax().text_range(),
+                                    "a derive interface quotation requires defined associated types or shapes",
+                                );
                             }
                             super::generated::QuotedMember::Item(item) => match item.kind() {
                                 Some(ast::ItemKind::TypeAlias(alias)) => {
@@ -1350,14 +1465,14 @@ impl<'db> ImplTrait<'db> {
                     };
                 super::generated::lower_derive_members(ctxt, &plan.interface, &mut lower_interface);
             }
-            if plan.has_body {
+            if let Some(body) = &plan.body {
                 let mut lower_body =
                     |ctxt: &mut FileLowerCtxt<'db>, member: super::generated::QuotedMember| {
                         let item = match member {
                             super::generated::QuotedMember::Item(item) => item,
-                            super::generated::QuotedMember::Shape(shape) => {
+                            other => {
                                 ctxt.record_generation_error(
-                                    shape.syntax().text_range(),
+                                    other.syntax().text_range(),
                                     "a derive body quotation may only produce functions or constants",
                                 );
                                 return;
@@ -1390,7 +1505,7 @@ impl<'db> ImplTrait<'db> {
                             ),
                         }
                     };
-                super::generated::lower_derive_members(ctxt, &plan.body, &mut lower_body);
+                super::generated::lower_derive_members(ctxt, body, &mut lower_body);
             }
             ctxt.derive_header = enclosing;
         }
@@ -1456,7 +1571,7 @@ impl<'db> AssocTyDef<'db> {
         );
         Some(AssocTyDef {
             attributes: AttrListId::lower_ast_opt(ctxt, ast.attr_list()),
-            name: IdentId::lower_token_partial(ctxt, ast.alias()),
+            name: ctxt.lower_name(ast.alias(), ast.name_hole()),
             type_ref: TypeId::lower_ast_partial(ctxt, ast.ty()),
             is_shape: false,
             generated: Some(ctxt.generated_member_syntax(ast.syntax())),
@@ -1467,7 +1582,7 @@ impl<'db> AssocTyDef<'db> {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         AssocTyDef {
             attributes,
-            name: IdentId::lower_token_partial(ctxt, ast.name()),
+            name: ctxt.lower_name(ast.name(), ast.name_hole()),
             type_ref: TypeId::lower_ast_partial(ctxt, ast.ty()),
             is_shape: false,
             generated: None,
@@ -1493,7 +1608,7 @@ impl<'db> AssocTyDef<'db> {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         AssocTyDef {
             attributes,
-            name: IdentId::lower_token_partial(ctxt, ast.name()),
+            name: ctxt.lower_name(ast.name(), ast.name_hole()),
             type_ref: TypeId::lower_ast_partial(ctxt, ast.ty()),
             is_shape: true,
             generated: None,
@@ -1505,7 +1620,7 @@ impl<'db> AssocConstDecl<'db> {
     fn lower_quoted_const(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Const) -> Self {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         let name = if let Some(hole) = ast.name_hole() {
-            ctxt.lower_field_hole_ident(hole.syntax().text_range())
+            ctxt.lower_member_hole_ident(hole.syntax().text_range())
         } else {
             IdentId::lower_token_partial(ctxt, ast.name())
         };
@@ -1524,7 +1639,7 @@ impl<'db> AssocConstDecl<'db> {
     fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitConstItem) -> Self {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         let name = if let Some(hole) = ast.name_hole() {
-            ctxt.lower_field_hole_ident(hole.syntax().text_range())
+            ctxt.lower_member_hole_ident(hole.syntax().text_range())
         } else {
             IdentId::lower_token_partial(ctxt, ast.name())
         };
@@ -1545,7 +1660,7 @@ impl<'db> AssocConstDef<'db> {
     fn lower_quoted_const(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Const) -> Self {
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         let name = if let Some(hole) = ast.name_hole() {
-            ctxt.lower_field_hole_ident(hole.syntax().text_range())
+            ctxt.lower_member_hole_ident(hole.syntax().text_range())
         } else {
             IdentId::lower_token_partial(ctxt, ast.name())
         };
@@ -1568,7 +1683,7 @@ impl<'db> AssocConstDef<'db> {
         AssocConstDef {
             attributes,
             name: if let Some(hole) = ast.name_hole() {
-                ctxt.lower_field_hole_ident(hole.syntax().text_range())
+                ctxt.lower_member_hole_ident(hole.syntax().text_range())
             } else {
                 IdentId::lower_token_partial(ctxt, ast.name())
             },
@@ -1583,7 +1698,7 @@ impl<'db> AssocConstDef<'db> {
 impl<'db> Const<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Const) -> Self {
         let name = if let Some(hole) = ast.name_hole() {
-            ctxt.lower_field_hole_ident(hole.syntax().text_range())
+            ctxt.lower_member_hole_ident(hole.syntax().text_range())
         } else {
             IdentId::lower_token_partial(ctxt, ast.name())
         };
@@ -1690,21 +1805,30 @@ impl<'db> FieldDefListId<'db> {
         ctxt: &mut FileLowerCtxt<'db>,
         ast: ast::RecordFieldDefList,
         field_kind: &'static str,
+        variant: Option<usize>,
     ) -> Self {
         let is_tuple = ast.is_tuple();
-        let fields = ast
-            .into_iter()
-            .enumerate()
-            .map(|(idx, field)| {
+        let mut fields = Vec::new();
+        super::generated::lower_declaration_elements(
+            ctxt,
+            ast.syntax(),
+            common::generation::FrozenCodeKind::Fields,
+            &mut |ctxt, field: ast::RecordFieldDef| {
+                let element = match variant {
+                    Some(variant) => DeclarationElement::VariantField(variant, fields.len()),
+                    None => DeclarationElement::Field(fields.len()),
+                };
+                ctxt.record_declaration_element(element, field.syntax());
                 let mut field = FieldDef::lower_ast_with_context(ctxt, field, field_kind);
                 if is_tuple {
                     // Tuple fields are named by their position, which is what
                     // `s.0` resolves against.
-                    field.name = Partial::Present(IdentId::new(ctxt.db(), idx.to_string()));
+                    field.name =
+                        Partial::Present(IdentId::new(ctxt.db(), fields.len().to_string()));
                 }
-                field
-            })
-            .collect::<Vec<_>>();
+                fields.push(field);
+            },
+        );
         Self::new(ctxt.db(), fields)
     }
 
@@ -1714,7 +1838,7 @@ impl<'db> FieldDefListId<'db> {
         field_kind: &'static str,
     ) -> Self {
         ast.map_or(Self::new(ctxt.db(), Vec::new()), |ast| {
-            Self::lower_ast_with_context(ctxt, ast, field_kind)
+            Self::lower_ast_with_context(ctxt, ast, field_kind, None)
         })
     }
 }
@@ -1735,7 +1859,7 @@ impl<'db> FieldDef<'db> {
         );
         report_unsupported_field_mut(ctxt, &ast, field_kind);
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = ctxt.lower_name(ast.name(), ast.name_hole());
         let type_ref = TypeId::lower_ast_partial(ctxt, ast.ty());
         let vis = super::lower_field_visibility(&ast);
 
@@ -1748,10 +1872,20 @@ impl<'db> FieldDef<'db> {
 
 impl<'db> VariantDefListId<'db> {
     fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::VariantDefList) -> Self {
-        let variants = ast
-            .into_iter()
-            .map(|variant| VariantDef::lower_ast(ctxt, variant))
-            .collect::<Vec<_>>();
+        let mut variants = Vec::new();
+        super::generated::lower_declaration_elements(
+            ctxt,
+            ast.syntax(),
+            common::generation::FrozenCodeKind::Variants,
+            &mut |ctxt, variant: ast::VariantDef| {
+                let index = variants.len();
+                ctxt.record_declaration_element(
+                    DeclarationElement::Variant(index),
+                    variant.syntax(),
+                );
+                variants.push(VariantDef::lower_ast(ctxt, variant, index));
+            },
+        );
         Self::new(ctxt.db(), variants)
     }
 
@@ -1763,15 +1897,15 @@ impl<'db> VariantDefListId<'db> {
 }
 
 impl<'db> VariantDef<'db> {
-    fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::VariantDef) -> Self {
+    fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::VariantDef, index: usize) -> Self {
         report_unsupported_member_attrs(ctxt, ast.attr_list(), "variant", None);
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
-        let name = IdentId::lower_token_partial(ctxt, ast.name());
+        let name = ctxt.lower_name(ast.name(), ast.name_hole());
         let kind = match ast.kind() {
             ast::VariantKind::Unit => VariantKind::Unit,
             ast::VariantKind::Tuple(t) => VariantKind::Tuple(TupleTypeId::lower_ast(ctxt, t)),
             ast::VariantKind::Record(r) => VariantKind::Record(
-                FieldDefListId::lower_ast_with_context(ctxt, r, "enum variant field"),
+                FieldDefListId::lower_ast_with_context(ctxt, r, "enum variant field", Some(index)),
             ),
         };
 

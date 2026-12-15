@@ -378,6 +378,59 @@ const fn explode() -> Code<Item> {
 }
 
 #[test]
+fn declaration_list_doubling_stops_at_the_local_ctfe_step_limit() {
+    for (marker, category, element) in [
+        ("Params", "params", "_ x: u8"),
+        ("Fields", "fields", "pub x: u8"),
+        ("Variants", "variants", "One"),
+    ] {
+        let source = format!(
+            r#"
+use core::meta::{{Code, {marker}, append}}
+
+const fn explode() -> Code<{marker}> {{
+    var items: Code<{marker}> = quote {category} {{ {element} }}
+    var i: usize = 0
+    while i < 64 {{
+        let doubled = append(items, items)
+        items = quote {category} {{ ${{..doubled}} }}
+        i += 1
+    }}
+    items
+}}
+"#,
+        );
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(format!("doubling_{category}.fe").into(), &source);
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+
+        let owner = BodyOwner::Func(find_func(&db, module, "explode"), None);
+        let computation = const_computation_for_instance(
+            &db,
+            identity_semantic_instance_key(&db, owner),
+            Vec::new(),
+        );
+        let outcome = force_const_computation(
+            &db,
+            computation,
+            CtfeConfig {
+                step_limit: 2048,
+                ..CtfeConfig::default()
+            },
+        )
+        .outcome;
+        assert!(
+            matches!(
+                outcome,
+                EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::StepLimitExceeded { .. }))
+            ),
+            "{marker}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
 fn append_left_and_balanced_folds_preserve_order() {
     let mut db = HirAnalysisTestDb::default();
     let file = db.new_stand_alone(

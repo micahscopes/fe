@@ -88,11 +88,19 @@ pub(super) fn lower_abi_struct<'db>(
     let vis = super::lower_visibility(&ast);
     let generic_params = GenericParamListId::lower_ast_opt(builder.ctxt(), ast.generic_params());
     let where_clause = WhereClauseId::lower_ast_opt(builder.ctxt(), ast.where_clause());
-    let fields =
-        FieldDefListId::lower_ast_opt_with_context(builder.ctxt(), ast.fields(), "struct field");
-    let name = IdentId::lower_token_partial(builder.ctxt(), ast.name());
-
-    let struct_ = builder.struct_item(name, attributes, vis, generic_params, where_clause, fields);
+    let name = builder.ctxt().lower_name(ast.name(), ast.name_hole());
+    let (struct_, fields) = builder.struct_item_with_fields(
+        name,
+        attributes,
+        vis,
+        generic_params,
+        where_clause,
+        |ctxt| {
+            let fields =
+                FieldDefListId::lower_ast_opt_with_context(ctxt, ast.fields(), "struct field");
+            (fields, fields)
+        },
+    );
 
     if !generic_params.data(db).is_empty() {
         ctxt.report(AbiStructDiagnostic {

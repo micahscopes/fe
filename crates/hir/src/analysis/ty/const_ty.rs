@@ -125,6 +125,7 @@ pub(crate) enum ConstBodyLowering {
 #[derive(Debug)]
 pub(crate) struct LoweringContext<'db> {
     const_bodies: ConstBodyLowering,
+    preserve_projections: bool,
     /// The impl whose associated type this lowering lowers: there `Self::A`
     /// is the impl's own binding of `A`.
     impl_assoc_type: Option<ImplTrait<'db>>,
@@ -160,6 +161,7 @@ impl<'db> LoweringContext<'db> {
     pub(crate) fn for_const_bodies(const_bodies: ConstBodyLowering) -> Self {
         Self {
             const_bodies,
+            preserve_projections: false,
             impl_assoc_type: None,
             resolutions: None,
             projections: None,
@@ -167,6 +169,18 @@ impl<'db> LoweringContext<'db> {
             default_diagnostic_owner: OnceCell::new(),
             recording_paused: std::cell::Cell::new(false),
         }
+    }
+
+    /// Resolve input types without turning associated outputs into concrete inputs.
+    pub(crate) fn for_rigid_inputs() -> Self {
+        Self {
+            preserve_projections: true,
+            ..Self::deferred()
+        }
+    }
+
+    pub(crate) fn preserves_projections(&self) -> bool {
+        self.preserve_projections
     }
 
     /// Makes this lowering lower an associated type of `impl_trait`.
@@ -2401,6 +2415,12 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
     {
         return InvalidCause::UnavailableDeriveRequest(*request);
     }
+    if let CtfeError::PendingModule { cause, .. } = root_err {
+        return InvalidCause::PendingModule {
+            cause: cause.clone(),
+            path: None,
+        };
+    }
     let Some(body) = owner.body(db) else {
         return InvalidCause::Other;
     };
@@ -2465,6 +2485,7 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
         CtfeError::TypingCycle { .. } => {
             unreachable!("a typing cycle is named before the body is read")
         }
+        CtfeError::PendingModule { .. } => unreachable!("handled before requesting a body"),
         CtfeError::CalleeError { .. } => {
             unreachable!("root_ctfe_error must unwrap callee failures")
         }
@@ -2514,6 +2535,7 @@ pub(crate) fn root_ctfe_error<'a, 'db>(
         | CtfeError::InvalidBody { origin }
         | CtfeError::BodyCheckFailed { origin, .. }
         | CtfeError::PendingProvider { origin, .. }
+        | CtfeError::PendingModule { origin, .. }
         | CtfeError::DeclaredOnly { origin, .. }
         | CtfeError::DivisionByZero { origin }
         | CtfeError::ArithmeticOverflow { origin }

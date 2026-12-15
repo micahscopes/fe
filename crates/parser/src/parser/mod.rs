@@ -233,6 +233,28 @@ impl<S: TokenStream> Parser<S> {
         self.current_kind() == Some(SyntaxKind::Dollar) && self.quote_scope_depth() > 0
     }
 
+    /// Parses a quotation splice in a syntactic name slot.
+    pub(super) fn parse_name_hole(&mut self) -> Result<bool, Recovery<ErrProof>> {
+        if !self.at_quote_hole() {
+            return Ok(false);
+        }
+        self.parse(expr_atom::QuoteHoleScope::default())?;
+        Ok(true)
+    }
+
+    pub(super) fn find_and_pop_name(
+        &mut self,
+        owner: SyntaxKind,
+    ) -> Result<(), Recovery<ErrProof>> {
+        if self.at_quote_hole() {
+            self.pop_recovery_stack();
+            self.parse_name_hole()?;
+        } else if self.find_and_pop(SyntaxKind::Ident, ExpectedKind::Name(owner))? {
+            self.bump();
+        }
+        Ok(())
+    }
+
     pub fn expect_and_pop_recovery_stack(&mut self) -> Result<(), Recovery<ErrProof>> {
         let current = self.current_kind();
         let r = if current.is_some() && self.scope_aux_recovery().contains(&current.unwrap()) {

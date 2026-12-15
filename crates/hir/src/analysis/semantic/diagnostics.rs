@@ -20,7 +20,7 @@ use crate::{
         ty::ty_check::{BodyOwner, SmirLoweringIssue},
     },
     hir_def::{Body, ExprId, ItemKind, Partial},
-    span::{DynLazySpan, LazySpan},
+    span::{DiagnosticSpan, DynLazySpan},
 };
 
 pub(crate) fn operand_origin<'db>(operand: NOperand, fallback: SemOrigin<'db>) -> SemOrigin<'db> {
@@ -171,13 +171,13 @@ impl<'db> SemanticDiagnostic<'db> {
 }
 
 impl DiagnosticVoucher for SemanticDiagnosticId<'_> {
-    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         self.diag(db).to_complete(db)
     }
 }
 
 impl DiagnosticVoucher for SemanticDiagnostic<'_> {
-    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let local_code = match self.kind {
             SemanticDiagnosticKind::AccessConflict => 1,
             SemanticDiagnosticKind::MoveConflict => 2,

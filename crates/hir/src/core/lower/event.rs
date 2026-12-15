@@ -76,19 +76,21 @@ pub(super) fn lower_event_struct<'db>(
     let where_clause =
         crate::hir_def::WhereClauseId::lower_ast_opt(builder.ctxt(), ast.where_clause());
 
-    let parsed_fields = parse_event_fields(builder.ctxt(), &ast, struct_name.as_deref());
-
-    let fields_hir = FieldDefListId::new(db, parsed_fields.hir_fields);
-
-    let name_ident = IdentId::lower_token_partial(builder.ctxt(), struct_name_token);
-
-    let struct_ = builder.struct_item(
+    let name_ident = builder
+        .ctxt()
+        .lower_name(struct_name_token, ast.name_hole());
+    let struct_name = name_ident.to_opt().map(|name| name.data(db).to_string());
+    let (struct_, parsed_fields) = builder.struct_item_with_fields(
         name_ident,
         attributes,
         vis,
         generic_params,
         where_clause,
-        fields_hir,
+        |ctxt| {
+            let mut parsed_fields = parse_event_fields(ctxt, &ast, struct_name.as_deref());
+            let fields = FieldDefListId::new(db, std::mem::take(&mut parsed_fields.hir_fields));
+            (fields, parsed_fields)
+        },
     );
 
     // Generate `impl Event` only when the struct is well-formed enough to do so.
@@ -189,88 +191,97 @@ fn parse_event_fields<'db>(
         };
     };
 
-    for field in fields {
-        validate_attr_rules(
-            ctxt,
-            field.attr_list(),
-            AttrTarget::new(
-                "event field",
-                field.name().map(|name| name.text().to_string()),
-            ),
-            &[AttrRule::supported(
-                "indexed",
-                AttrForm::Bare,
-                "`#[indexed]`",
-            )],
-        );
-        super::item::report_unsupported_field_mut(ctxt, &field, "event field");
-        let indexed_attrs = named_attr_specs(field.attr_list(), "indexed");
-        let attrs = lower_attrs_without_named(ctxt, field.attr_list(), "indexed");
-        let indexed_range = indexed_attrs.first().map(|attr| attr.range);
-        let is_indexed = indexed_range.is_some();
-        if is_indexed {
-            indexed_count += 1;
-            if let Some(r) = indexed_range {
-                indexed_ranges.push(r);
+    super::generated::lower_declaration_elements(
+        ctxt,
+        fields.syntax(),
+        common::generation::FrozenCodeKind::Fields,
+        &mut |ctxt, field: ast::RecordFieldDef| {
+            ctxt.record_declaration_element(
+                crate::hir_def::scope_graph::DeclarationElement::Field(hir_fields.len()),
+                field.syntax(),
+            );
+            validate_attr_rules(
+                ctxt,
+                field.attr_list(),
+                AttrTarget::new(
+                    "event field",
+                    field.name().map(|name| name.text().to_string()),
+                ),
+                &[AttrRule::supported(
+                    "indexed",
+                    AttrForm::Bare,
+                    "`#[indexed]`",
+                )],
+            );
+            super::item::report_unsupported_field_mut(ctxt, &field, "event field");
+            let indexed_attrs = named_attr_specs(field.attr_list(), "indexed");
+            let attrs = lower_attrs_without_named(ctxt, field.attr_list(), "indexed");
+            let indexed_range = indexed_attrs.first().map(|attr| attr.range);
+            let is_indexed = indexed_range.is_some();
+            if is_indexed {
+                indexed_count += 1;
+                if let Some(r) = indexed_range {
+                    indexed_ranges.push((ctxt.syntax_top_mod().file(db), r));
+                }
             }
-        }
-        if indexed_attrs.iter().any(|attr| !attr.is_bare()) || indexed_attrs.len() > 1 {
-            is_valid = false;
-        }
+            if indexed_attrs.iter().any(|attr| !attr.is_bare()) || indexed_attrs.len() > 1 {
+                is_valid = false;
+            }
 
-        let name_tok = field.name();
-        let name_ident = IdentId::lower_token_partial(ctxt, name_tok.clone());
+            let name_tok = field.name();
+            let name_ident = ctxt.lower_name(name_tok.clone(), field.name_hole());
 
-        let ty_ref = TypeId::lower_ast_partial(ctxt, field.ty());
+            let ty_ref = TypeId::lower_ast_partial(ctxt, field.ty());
 
-        let vis = super::lower_field_visibility(&field);
+            let vis = super::lower_field_visibility(&field);
 
-        hir_fields.push(FieldDef::new(
-            attrs, name_ident, ty_ref, vis, is_indexed, false,
-        ));
+            hir_fields.push(FieldDef::new(
+                attrs, name_ident, ty_ref, vis, is_indexed, false,
+            ));
 
-        let (Some(name_ident), Some(ty)) = (name_ident.to_opt(), ty_ref.to_opt()) else {
-            is_valid = false;
-            continue;
-        };
+            let (Some(name_ident), Some(ty)) = (name_ident.to_opt(), ty_ref.to_opt()) else {
+                is_valid = false;
+                return;
+            };
 
-        // Extract the type path. We need it to generate `FieldType::SOL_TYPE`
-        // in the TOPIC0 computation. Non-path types (tuples, etc.) are not
-        // supported as event fields.
-        let TypeKind::Path(Partial::Present(_)) = ty.data(db) else {
-            ctxt.report(AbiFieldDiagnostic {
-                kind: if matches!(ty.data(db), TypeKind::Array(..)) {
-                    AbiFieldDiagnosticKind::UnsupportedArray
-                } else {
-                    AbiFieldDiagnosticKind::Unsupported
-                },
-                context: AbiFieldContext::Event,
-                ty: ty.pretty_print(db),
-                file,
-                primary_range: field
-                    .ty()
-                    .map_or_else(|| field.syntax().text_range(), |t| t.syntax().text_range()),
-                struct_name: struct_name.map(|s| s.to_string()),
-                field_name: name_tok.map(|n| n.text().to_string()),
-            });
-            is_valid = false;
-            continue;
-        };
+            // Extract the type path. We need it to generate `FieldType::SOL_TYPE`
+            // in the TOPIC0 computation. Non-path types (tuples, etc.) are not
+            // supported as event fields.
+            let TypeKind::Path(Partial::Present(_)) = ty.data(db) else {
+                ctxt.report(AbiFieldDiagnostic {
+                    kind: if matches!(ty.data(db), TypeKind::Array(..)) {
+                        AbiFieldDiagnosticKind::UnsupportedArray
+                    } else {
+                        AbiFieldDiagnosticKind::Unsupported
+                    },
+                    context: AbiFieldContext::Event,
+                    ty: ty.pretty_print(db),
+                    file: ctxt.syntax_top_mod().file(db),
+                    primary_range: field
+                        .ty()
+                        .map_or_else(|| field.syntax().text_range(), |t| t.syntax().text_range()),
+                    struct_name: struct_name.map(|s| s.to_string()),
+                    field_name: name_tok.map(|n| n.text().to_string()),
+                });
+                is_valid = false;
+                return;
+            };
 
-        ordered_field_types.push(ty);
+            ordered_field_types.push(ty);
 
-        if is_indexed {
-            indexed_fields.push((name_ident, ty));
-        } else {
-            data_fields.push((name_ident, ty));
-        }
-    }
+            if is_indexed {
+                indexed_fields.push((name_ident, ty));
+            } else {
+                data_fields.push((name_ident, ty));
+            }
+        },
+    );
 
     if indexed_count > 3 {
-        let primary_range = indexed_ranges
+        let (file, primary_range) = indexed_ranges
             .get(3)
             .copied()
-            .unwrap_or_else(|| ast.syntax().text_range());
+            .unwrap_or_else(|| (file, ast.syntax().text_range()));
         ctxt.report(EventError {
             kind: EventErrorKind::TooManyIndexedFields { indexed_count },
             file,

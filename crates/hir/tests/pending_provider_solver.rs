@@ -1,4 +1,9 @@
-use common::{InputDb, generation::FrozenGenerationRequest, indexmap::IndexMap, ingot::Stage};
+use common::{
+    InputDb,
+    generation::{FrozenGenerationRequest, RequestSite},
+    indexmap::IndexMap,
+    ingot::Stage,
+};
 use fe_hir::{
     analysis::{
         semantic::{
@@ -10,7 +15,8 @@ use fe_hir::{
             normalize::{normalize_ty, pending_provider_origin},
             trait_def::TraitInstId,
             trait_resolution::{
-                GoalSatisfiability, PredicateListId, TraitSolveCx, goal_holds, is_goal_satisfiable,
+                GoalSatisfiability, PendingTraitRead, PredicateListId, TraitSolveCx, goal_holds,
+                is_goal_satisfiable,
             },
             ty_check::BodyOwner,
             ty_def::TyId,
@@ -117,7 +123,7 @@ impl BlanketTrait for Target with (Prov)
     );
     assert_eq!(
         is_goal_satisfiable(&db, solve_cx, defaulted_eq_goal),
-        GoalSatisfiability::PendingProvider(impl_defaulted)
+        GoalSatisfiability::PendingProvider(PendingTraitRead::Derive(impl_defaulted))
     );
     assert!(!goal_holds(&db, solve_cx, defaulted_eq_goal));
 
@@ -136,7 +142,7 @@ impl BlanketTrait for Target with (Prov)
     );
     assert_eq!(
         is_goal_satisfiable(&db, solve_cx, target_blanket_goal),
-        GoalSatisfiability::PendingProvider(impl_blanket_derive)
+        GoalSatisfiability::PendingProvider(PendingTraitRead::Derive(impl_blanket_derive))
     );
     assert!(!goal_holds(&db, solve_cx, target_blanket_goal));
 
@@ -397,12 +403,13 @@ const fn read_tag() -> u256 {
         panic!("not item code");
     };
     let frozen_iface = iface_code.freeze(&db, Some(impl_prop.scope())).unwrap();
+    drop((outcome, tag_outcome));
     db.generation_inputs().replace_files(
         &mut db,
         std::slice::from_ref(&url),
         &[FrozenGenerationRequest::with_interface(
             url.clone(),
-            header_range,
+            RequestSite::Header(header_range),
             frozen_iface.clone(),
         )],
     );
@@ -461,12 +468,13 @@ const fn read_tag() -> u256 {
         panic!("not item code");
     };
     let frozen_body = body_code.freeze(&db, Some(closed_impl.scope())).unwrap();
+    drop((closed_fields, closed_tag));
     db.generation_inputs().replace_files(
         &mut db,
         std::slice::from_ref(&url),
         &[FrozenGenerationRequest::complete(
             url.clone(),
-            header_range,
+            RequestSite::Header(header_range),
             frozen_iface,
             frozen_body,
         )],
@@ -568,7 +576,7 @@ impl<T> Tr for T {
             let goal = TraitInstId::new(&db, tr, vec![target], assoc, ModeMarker::None);
             assert_eq!(
                 is_goal_satisfiable(&db, solve_cx, goal),
-                GoalSatisfiability::PendingProvider(impl_derive),
+                GoalSatisfiability::PendingProvider(PendingTraitRead::Derive(impl_derive)),
                 "order {idx}: goal with Out = {} must stay PendingProvider",
                 expected_ty.pretty_print(&db)
             );
@@ -704,7 +712,7 @@ impl<T: Key> Pair<T::K> for T with (Prov)
         let goal_a = TraitInstId::new(&db, pair, vec![s_ty, tag_a], assoc, ModeMarker::None);
         assert_eq!(
             is_goal_satisfiable(&db, solve_cx, goal_a),
-            GoalSatisfiability::PendingProvider(impl_derive),
+            GoalSatisfiability::PendingProvider(PendingTraitRead::Derive(impl_derive)),
             "order {idx}: Pair<TagA, Out = u256> must remain PendingProvider"
         );
     }
@@ -790,7 +798,7 @@ impl<T: Gate> Core for T {
             let goal = TraitInstId::new(&db, core_trait, vec![target], assoc, ModeMarker::None);
             assert_eq!(
                 is_goal_satisfiable(&db, solve_cx, goal),
-                GoalSatisfiability::PendingProvider(impl_derive),
+                GoalSatisfiability::PendingProvider(PendingTraitRead::Derive(impl_derive)),
                 "order {idx}: converging state for Out = {} must stay PendingProvider",
                 expected_ty.pretty_print(&db)
             );

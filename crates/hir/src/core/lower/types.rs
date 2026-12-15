@@ -40,6 +40,12 @@ impl<'db> TypeId<'db> {
                 Some(common::generation::FrozenHoleValue::Type(frozen)) => {
                     return TypeId::thaw(ctxt, &frozen);
                 }
+                Some(common::generation::FrozenHoleValue::Ident(ident)) => {
+                    TypeKind::Path(Partial::Present(PathId::at_destination(
+                        ctxt.db(),
+                        IdentId::new(ctxt.db(), ident.spelling),
+                    )))
+                }
                 Some(common::generation::FrozenHoleValue::Code(
                     code @ common::generation::FrozenCode::Template {
                         kind: common::generation::FrozenCodeKind::Ty,
@@ -343,6 +349,7 @@ fn bind_path_to_scope<'db>(
         } => {
             let generic_args = bind_generic_arg_list_to_scope(db, generic_args, scope, param_names);
             if parent.is_none()
+                && !path.destination(db)
                 && let Partial::Present(ident_id) = ident
             {
                 if ident_id.is_ingot(db) {
@@ -383,6 +390,7 @@ fn bind_path_to_scope<'db>(
                 },
                 parent,
                 path.local_quote_origin(db),
+                path.destination(db),
             )
         }
         PathKind::QualifiedType { type_, trait_ } => {
@@ -576,28 +584,14 @@ impl<'db> TypeId<'db> {
         use common::generation::FrozenTy;
         let db = ctxt.db();
         let kind = match frozen {
-            FrozenTy::Declared { decl, args, .. } => {
-                let record = ctxt.authored_record_at(&decl.file, decl.range);
+            FrozenTy::Declared { kind, decl, args } => {
+                let Some(record) = ctxt.frozen_record(decl, *kind) else {
+                    return Self::new(db, TypeKind::Path(Partial::Absent));
+                };
                 let generic_args = match args {
                     Some(args) => GenericArgListId::thaw(ctxt, args),
                     None => {
-                        let params: Vec<_> = record
-                            .generic_params()
-                            .into_iter()
-                            .flatten()
-                            .map(|param| {
-                                let name = match param.kind() {
-                                    ast::GenericParamKind::Type(p) => p.name(),
-                                    ast::GenericParamKind::Const(p) => p.name(),
-                                    ast::GenericParamKind::Shape(p) => p.name(),
-                                }
-                                .map(|name| IdentId::new(db, name.text().to_string()));
-                                (
-                                    name,
-                                    matches!(param.kind(), ast::GenericParamKind::Const(_)),
-                                )
-                            })
-                            .collect();
+                        let params = record.generic_params(db);
                         if params.is_empty() {
                             GenericArgListId::none(db)
                         } else {
@@ -635,10 +629,12 @@ impl<'db> TypeId<'db> {
                 decl,
                 variant_index,
                 field_index,
-                ..
+                owner_kind,
             } => {
-                let record = ctxt.authored_record_at(&decl.file, decl.range);
-                if record.field_has_type(*variant_index, *field_index) {
+                let Some(record) = ctxt.frozen_record(decl, *owner_kind) else {
+                    return Self::new(db, TypeKind::Path(Partial::Absent));
+                };
+                if record.field_has_type(db, *variant_index, *field_index) {
                     TypeKind::AuthoredField(AuthoredFieldType::new(
                         db,
                         record.scope,
@@ -683,8 +679,8 @@ impl<'db> TypeId<'db> {
             } => {
                 let type_ = Self::thaw(ctxt, self_ty);
                 let trait_args = GenericArgListId::thaw(ctxt, trait_args);
-                let trait_path = ctxt.authored_trait_path(trait_decl, trait_args);
-                let trait_ = TraitRefId::new(db, Partial::Present(trait_path));
+                let trait_path = ctxt.frozen_trait_path(trait_decl, trait_args);
+                let trait_ = TraitRefId::new(db, trait_path);
                 let path = PathId::new(db, PathKind::QualifiedType { type_, trait_ }, None)
                     .push_ident(db, IdentId::new(db, name.clone()));
                 TypeKind::Path(Partial::Present(path))

@@ -46,7 +46,7 @@ define_lazy_span_node!(
     LazyFuncSignatureSpan,
     ast::FuncSignature,
     @token {
-        (name, name),
+        (name, name, name_hole),
     }
     @node {
         (generic_params, generic_params, LazyGenericParamListSpan),
@@ -66,6 +66,7 @@ define_lazy_span_node!(
     }
     @node {
         (attributes, attr_list, LazyAttrListSpan),
+        (generate_provider, generate_provider, LazyPathSpan),
     }
 );
 impl<'db> LazyModSpan<'db> {
@@ -77,7 +78,13 @@ impl<'db> LazyModSpan<'db> {
     pub fn name(mut self) -> LazySpanAtom<'db> {
         fn f(origin: ResolvedOrigin, _: LazyArg) -> ResolvedOrigin {
             origin
-                .map(|node| ast::Mod::cast(node).and_then(|m| m.name()).map(Into::into))
+                .map(|node| {
+                    let module = ast::Mod::cast(node)?;
+                    module
+                        .name_hole()
+                        .map(|hole| hole.syntax().clone().into())
+                        .or_else(|| module.name().map(Into::into))
+                })
                 .map_desugared(|root, desugared| match desugared {
                     DesugaredOrigin::Msg(msg) => msg
                         .msg
@@ -191,9 +198,10 @@ impl<'db> LazyStructSpan<'db> {
         fn f(origin: ResolvedOrigin, _: LazyArg) -> ResolvedOrigin {
             origin
                 .map(|node| {
-                    ast::Struct::cast(node)
-                        .and_then(|n| n.name())
-                        .map(Into::into)
+                    let item = ast::Struct::cast(node)?;
+                    item.name_hole()
+                        .map(|hole| hole.syntax().clone().into())
+                        .or_else(|| item.name().map(Into::into))
                 })
                 .map_desugared(|root, desugared| match desugared {
                     DesugaredOrigin::Msg(mut msg) => {
@@ -217,7 +225,7 @@ define_lazy_span_node!(
     @token {
         (pub_kw, pub_kw),
         (unsafe_kw, unsafe_kw),
-        (name, name),
+        (name, name, name_hole),
     }
     @node {
         (attributes, attr_list, LazyAttrListSpan),
@@ -238,7 +246,7 @@ define_lazy_span_node!(
     @token {
         (pub_kw, pub_kw),
         (unsafe_kw, unsafe_kw),
-        (name, name),
+        (name, name, name_hole),
     }
     @node {
         (attributes, attr_list, LazyAttrListSpan),
@@ -259,7 +267,7 @@ define_lazy_span_node!(
     @token {
         (pub_kw, pub_kw),
         (unsafe_kw, unsafe_kw),
-        (alias, alias),
+        (alias, alias, name_hole),
     }
     @node {
         (attributes, attr_list, LazyAttrListSpan),
@@ -431,7 +439,7 @@ define_lazy_span_node!(
     @token {
         (pub_kw, pub_kw),
         (unsafe_kw, unsafe_kw),
-        (name, name),
+        (name, name, name_hole),
     }
     @node {
         (attributes, attr_list, LazyAttrListSpan),
@@ -566,7 +574,7 @@ define_lazy_span_node!(
     LazyTraitUsesSpan,
     ast::TraitUsesItem,
     @token {
-        (name, name),
+        (name, name, name_hole),
     }
 );
 impl<'db> LazyTraitUsesSpan<'db> {
@@ -616,9 +624,10 @@ impl<'db> LazyTraitTypeSpan<'db> {
     pub fn name(mut self) -> LazySpanAtom<'db> {
         fn f(origin: ResolvedOrigin, _: LazyArg) -> ResolvedOrigin {
             origin.map(|node| {
-                ast::AssocTypeSyntax::cast(node)
-                    .and_then(|item| item.name())
-                    .map(Into::into)
+                let item = ast::AssocTypeSyntax::cast(node)?;
+                item.name_hole()
+                    .map(|hole| hole.syntax().clone().into())
+                    .or_else(|| item.name().map(Into::into))
             })
         }
 
@@ -672,7 +681,7 @@ define_lazy_span_node!(
     LazyTraitConstSpan,
     ast::AssocConstSyntax,
     @token {
-        (name, name),
+        (name, name, name_hole),
     }
     @node {
         (ty, ty, LazyTySpan),
@@ -736,7 +745,7 @@ define_lazy_span_node!(
     LazyConstSpan,
     ast::Const,
     @token {
-        (name, name),
+        (name, name, name_hole),
     }
     @node {
         (attributes, attr_list, LazyAttrListSpan),
@@ -912,10 +921,32 @@ define_lazy_span_node!(
 define_lazy_span_node!(
     LazyFieldDefListSpan,
     ast::RecordFieldDefList,
-    @idx {
-        (field, LazyFieldDefSpan),
-    }
+    @idx {}
 );
+
+impl<'db> LazyFieldDefListSpan<'db> {
+    pub fn field(mut self, idx: usize) -> LazyFieldDefSpan<'db> {
+        use crate::hir_def::scope_graph::DeclarationElement;
+
+        fn f(origin: ResolvedOrigin, arg: LazyArg) -> ResolvedOrigin {
+            let LazyArg::DeclarationElement(DeclarationElement::Field(idx)) = arg else {
+                unreachable!()
+            };
+            origin.map(|node| {
+                ast::RecordFieldDefList::cast(node)?
+                    .into_iter()
+                    .nth(idx)
+                    .map(|field| field.syntax().clone().into())
+            })
+        }
+
+        self.0.push(LazyTransitionFn {
+            f,
+            arg: LazyArg::DeclarationElement(DeclarationElement::Field(idx)),
+        });
+        LazyFieldDefSpan(self.0)
+    }
+}
 
 define_lazy_span_node!(
     LazyFieldDefSpan,
@@ -934,9 +965,12 @@ impl<'db> LazyFieldDefSpan<'db> {
     pub fn name(mut self) -> LazySpanAtom<'db> {
         fn f(origin: ResolvedOrigin, _: LazyArg) -> ResolvedOrigin {
             origin.map(|node| {
-                ast::RecordFieldDef::cast(node).map(|field| match field.name() {
-                    Some(name) => name.into(),
-                    None => field.syntax().clone().into(),
+                ast::RecordFieldDef::cast(node).map(|field| {
+                    field
+                        .name_hole()
+                        .map(|hole| hole.syntax().clone().into())
+                        .or_else(|| field.name().map(Into::into))
+                        .unwrap_or_else(|| field.syntax().clone().into())
                 })
             })
         }
@@ -951,16 +985,38 @@ impl<'db> LazyFieldDefSpan<'db> {
 define_lazy_span_node!(
     LazyVariantDefListSpan,
     ast::VariantDefList,
-    @idx {
-        (variant, LazyVariantDefSpan),
-    }
+    @idx {}
 );
+
+impl<'db> LazyVariantDefListSpan<'db> {
+    pub fn variant(mut self, idx: usize) -> LazyVariantDefSpan<'db> {
+        use crate::hir_def::scope_graph::DeclarationElement;
+
+        fn f(origin: ResolvedOrigin, arg: LazyArg) -> ResolvedOrigin {
+            let LazyArg::DeclarationElement(DeclarationElement::Variant(idx)) = arg else {
+                unreachable!()
+            };
+            origin.map(|node| {
+                ast::VariantDefList::cast(node)?
+                    .into_iter()
+                    .nth(idx)
+                    .map(|variant| variant.syntax().clone().into())
+            })
+        }
+
+        self.0.push(LazyTransitionFn {
+            f,
+            arg: LazyArg::DeclarationElement(DeclarationElement::Variant(idx)),
+        });
+        LazyVariantDefSpan(self.0)
+    }
+}
 
 define_lazy_span_node!(
     LazyVariantDefSpan,
     ast::VariantDef,
     @token {
-        (name, name),
+        (name, name, name_hole),
     }
     @node {
         (fields, fields, LazyFieldDefListSpan),

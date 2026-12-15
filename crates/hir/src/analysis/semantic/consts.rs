@@ -50,6 +50,9 @@ impl<'db> SemConstId<'db> {
             SemConstValue::Description(term) => term.pretty_print_concrete(db),
             SemConstValue::ItemCode { .. } => "<checked item code>".into(),
             SemConstValue::Meta { value, .. } => match value {
+                crate::core::meta::MetaValue::Ident(handle) => {
+                    format!("<ident {}>", handle.text(db))
+                }
                 crate::core::meta::MetaValue::Type(handle) => {
                     format!("<type {}>", handle.ty().pretty_print(db))
                 }
@@ -309,19 +312,13 @@ fn verify_sem_const_shape_impl<'db>(
         SemConstValue::Meta { ty, value } => {
             if crate::analysis::ty::corelib::resolve_lib_type_path(
                 db,
-                value.scope(),
+                value.scope(db),
                 value.carrier_path(),
             ) != Some(*ty)
             {
                 return Err("reflection handle has a different declared carrier type");
             }
-            use crate::core::meta::MetaValue;
-            match value {
-                MetaValue::Type(handle) => handle.validate(db)?,
-                MetaValue::Variant(variant) => variant.validate(db)?,
-                MetaValue::Field(field) => field.validate(db)?,
-            }
-            Ok(())
+            value.validate(db)
         }
         SemConstValue::Unit => Ok(()),
         SemConstValue::Description(term) if allow_dependent && !term.ty(db).has_invalid(db) => {
@@ -489,6 +486,16 @@ pub fn sem_const_eq<'db>(
             SemConstValue::ItemCode { ty: a, code: x },
             SemConstValue::ItemCode { ty: b, code: y },
         ) => a == b && x == y,
+        (
+            SemConstValue::Meta {
+                ty: a,
+                value: crate::core::meta::MetaValue::Ident(x),
+            },
+            SemConstValue::Meta {
+                ty: b,
+                value: crate::core::meta::MetaValue::Ident(y),
+            },
+        ) => a == b && x.text(db) == y.text(db),
         (SemConstValue::Meta { ty: a, value: x }, SemConstValue::Meta { ty: b, value: y }) => {
             a == b && x == y
         }

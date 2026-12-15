@@ -1,5 +1,4 @@
-//! Written derive together with recursive type functions: the combinations that
-//! neither feature covers alone. Each fixture needs both features.
+//! Written generation requests together with recursive type functions.
 
 use common::{
     InputDb,
@@ -100,6 +99,46 @@ fn derive_provider_naming_a_computed_type_is_refused_at_the_provider_clause() {
         report.contains(&format!(":{}", location(PROVIDER, "Pick<1>)"))),
         "{report}"
     );
+}
+
+#[test]
+fn module_provider_naming_a_computed_type_is_refused_at_the_provider_clause() {
+    let declarations = r#"use core::meta::{Code, Generate, Item}
+
+pub struct Provider {}
+impl Generate for Provider {
+    const fn generate() -> Code<Item> {
+        quote { pub const VALUE: u256 = 7 }
+    }
+}
+recursive type fn Pick<const N: usize>() -> (*) {
+    match N {
+        0 => Provider
+        _ => Pick<{N - 1}>
+    }
+}
+type Choice = Pick<1>
+"#;
+    let mut db = new_db();
+    let control = format!(
+        "{declarations}pub mod made with (Provider)\npub const ANSWER: u256 = made::VALUE\n"
+    );
+    let (_, accepted) = report(&mut db, "module_control", &control);
+    assert!(accepted.is_empty(), "{accepted}");
+
+    for (name, provider) in [("module_direct", "Pick<1>"), ("module_alias", "Choice")] {
+        let source = format!("{declarations}pub mod made with ({provider})\n");
+        let (_, refusal) = report(&mut db, name, &source);
+        let expected = location(&source, &format!("{provider})"));
+        assert_eq!(error_count(&refusal), 1, "{refusal}");
+        assert!(
+            refusal.contains(
+                "error[19-0000]: the provider of a module request must be written as a concrete type or an alias of one; a type computed by a type function cannot select a provider"
+            ),
+            "{refusal}"
+        );
+        assert!(refusal.contains(&format!(":{expected}")), "{refusal}");
+    }
 }
 
 #[test]

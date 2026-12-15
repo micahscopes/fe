@@ -98,8 +98,12 @@ impl LspDiagnostics for DriverDataBase {
             let top_mod = map_file_to_mod(self, file);
             let diagnostics = pass_manager.run_on_module(self, top_mod);
             tracing::debug!("[fe:timing]  file {url}: {:?}", t_file.elapsed());
-            let mut finalized_diags: Vec<CompleteDiagnostic> =
-                diagnostics.iter().map(|d| d.to_complete(self)).collect();
+            let mut finalized_diags: Vec<CompleteDiagnostic> = diagnostics
+                .iter()
+                .map(|diagnostic| {
+                    self.complete_diagnostic(diagnostic.as_ref(), top_mod.stage(self))
+                })
+                .collect();
             if finalized_diags
                 .iter()
                 .any(|d| d.severity == common::diagnostics::Severity::Error)

@@ -45,3 +45,4 @@ pub use tables::{
     build_solidity_selector_table,
     build_webidl_method_table,
 }
+pub use webidl_interface::{GPUBuffer, GPUBufferDescriptor, bind_interface}

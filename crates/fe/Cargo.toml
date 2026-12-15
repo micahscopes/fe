@@ -63,6 +63,9 @@ axum = { version = "0.8", optional = true }
 mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
+parser.workspace = true
+tree-sitter = "0.24"
+tree-sitter-fe = { path = "../tree-sitter-fe" }
 num-bigint.workspace = true
 dir-test.workspace = true
 test-utils.workspace = true

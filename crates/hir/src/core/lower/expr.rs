@@ -58,6 +58,12 @@ impl<'db> Expr<'db> {
                         );
                         Self::Cast(value, crate::hir_def::Partial::Present(ty))
                     }
+                    Some(FrozenHoleValue::Ident(ident)) => {
+                        Self::Path(Partial::Present(PathId::at_destination(
+                            ctxt.f_ctxt.db(),
+                            IdentId::new(ctxt.f_ctxt.db(), ident.spelling),
+                        )))
+                    }
                     Some(FrozenHoleValue::Code(code)) => {
                         return Self::lower_code(ctxt, &code, &ast);
                     }
@@ -630,14 +636,17 @@ impl<'db> Expr<'db> {
                     decl,
                     args,
                 } => {
-                    let record = ctxt.f_ctxt.authored_record_at(&decl.file, decl.range);
+                    let Some(record) = ctxt.f_ctxt.frozen_record(decl, FrozenDeclKind::Struct)
+                    else {
+                        return ctxt.push_invalid_expr(HirOrigin::raw(origin_ast));
+                    };
                     let generic_args = args.as_deref().map_or_else(
                         || GenericArgListId::none(db),
                         |args| GenericArgListId::thaw(ctxt.f_ctxt, args),
                     );
                     let path = record.path(db, generic_args);
-                    if record.is_tuple_struct() {
-                        if record.field_count(None) != Some(inits.len()) {
+                    if record.is_tuple_struct(db) {
+                        if record.field_count(db, None) != Some(inits.len()) {
                             ctxt.f_ctxt.record_generation_error(
                                 origin_ast.syntax().text_range(),
                                 "struct constructor argument count does not match field count",
@@ -688,9 +697,12 @@ impl<'db> Expr<'db> {
                 }
             },
             FrozenCode::ConstructVariant { variant, inits } => {
-                let record = ctxt
+                let Some(record) = ctxt
                     .f_ctxt
-                    .authored_record_at(&variant.decl.file, variant.decl.range);
+                    .frozen_record(&variant.decl, FrozenDeclKind::Enum)
+                else {
+                    return ctxt.push_invalid_expr(HirOrigin::raw(origin_ast));
+                };
                 let generic_args = variant.args.as_deref().map_or_else(
                     || GenericArgListId::none(db),
                     |args| GenericArgListId::thaw(ctxt.f_ctxt, args),
@@ -705,8 +717,8 @@ impl<'db> Expr<'db> {
                     },
                     Some(enum_path),
                 );
-                match record.variant(variant.variant_index).map(|v| v.kind()) {
-                    Some(ast::VariantKind::Unit) => {
+                match record.variant_shape(db, variant.variant_index) {
+                    Some(super::RecordVariantShape::Unit) => {
                         if !inits.is_empty() {
                             ctxt.f_ctxt.record_generation_error(
                                 origin_ast.syntax().text_range(),
@@ -719,8 +731,8 @@ impl<'db> Expr<'db> {
                             HirOrigin::raw(origin_ast),
                         )
                     }
-                    Some(ast::VariantKind::Tuple(tuple)) => {
-                        if tuple.into_iter().count() != inits.len() {
+                    Some(super::RecordVariantShape::Tuple(count)) => {
+                        if count != inits.len() {
                             ctxt.f_ctxt.record_generation_error(
                                 origin_ast.syntax().text_range(),
                                 "enum variant constructor argument count does not match field count",
@@ -740,7 +752,7 @@ impl<'db> Expr<'db> {
                             .collect();
                         ctxt.push_expr(Self::Call(callee, call_args), HirOrigin::raw(origin_ast))
                     }
-                    Some(ast::VariantKind::Record(_)) => {
+                    Some(super::RecordVariantShape::Record) => {
                         let labels = record
                             .field_labels(db, Some(variant.variant_index))
                             .unwrap_or_default();
@@ -1272,9 +1284,10 @@ impl<'db> CallArg<'db> {
     }
 
     fn lower_ast(ctxt: &mut BodyCtxt<'_, 'db>, ast: ast::CallArg) -> Self {
-        let label = ast
-            .label()
-            .map(|label| IdentId::lower_token(ctxt.f_ctxt, label));
+        let label = ctxt
+            .f_ctxt
+            .lower_name(ast.label(), ast.label_hole())
+            .to_opt();
         let expr = Expr::push_to_body_opt(ctxt, ast.expr());
         Self { label, expr }
     }

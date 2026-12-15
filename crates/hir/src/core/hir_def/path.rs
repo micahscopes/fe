@@ -10,6 +10,9 @@ pub struct PathId<'db> {
     pub parent: Option<PathId<'db>>,
     #[returns(copy)]
     pub(crate) local_quote_origin: Option<QuotedPathOrigin<'db>>,
+    /// This segment belongs to a computed path rooted at the destination.
+    #[returns(copy)]
+    pub(crate) destination: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -37,10 +40,35 @@ pub enum PathKind<'db> {
     },
 }
 
+impl<'db> PathKind<'db> {
+    pub fn ident(self, db: &'db dyn HirDb) -> Partial<IdentId<'db>> {
+        match self {
+            PathKind::Ident { ident, .. } => ident,
+            PathKind::BoundIngot { display, .. } => Partial::Present(display),
+            PathKind::BoundItem { display, .. } => display.ident(db),
+            PathKind::InScope { display, .. } => display.ident(db),
+            PathKind::QualifiedType { .. } => Partial::Absent,
+        }
+    }
+}
+
 impl<'db> PathId<'db> {
     pub fn new(db: &'db dyn HirDb, kind: PathKind<'db>, parent: Option<Self>) -> Self {
-        Self::intern(db, kind, parent, None)
+        Self::intern(db, kind, parent, None, false)
     }
+    pub(crate) fn at_destination(db: &'db dyn HirDb, ident: IdentId<'db>) -> Self {
+        Self::intern(
+            db,
+            PathKind::Ident {
+                ident: Partial::Present(ident),
+                generic_args: GenericArgListId::none(db),
+            },
+            None,
+            None,
+            true,
+        )
+    }
+
     pub fn from_str(db: &'db dyn HirDb, s: &str) -> Self {
         Self::from_ident(db, IdentId::new(db, s.to_string()))
     }
@@ -111,17 +139,21 @@ impl<'db> PathId<'db> {
         }
     }
 
-    pub fn hygiene_scope(self, db: &'db dyn HirDb) -> Option<super::scope_graph::ScopeId<'db>> {
-        if let Some(parent) = self.parent(db) {
-            parent.hygiene_scope(db)
-        } else {
-            match self.kind(db) {
-                PathKind::InScope { scope, .. } | PathKind::BoundIngot { scope, .. } => {
-                    Some(scope.resolve(db))
-                }
-                _ => None,
-            }
+    /// The authored scope written at the root of this path, unresolved. Only
+    /// interned reads are performed.
+    pub fn hygiene_root(self, db: &'db dyn HirDb) -> Option<super::AuthoredScope<'db>> {
+        let mut root = self;
+        while let Some(parent) = root.parent(db) {
+            root = parent;
         }
+        match root.kind(db) {
+            PathKind::InScope { scope, .. } | PathKind::BoundIngot { scope, .. } => Some(scope),
+            _ => None,
+        }
+    }
+
+    pub fn hygiene_scope(self, db: &'db dyn HirDb) -> Option<super::scope_graph::ScopeId<'db>> {
+        self.hygiene_root(db).map(|scope| scope.resolve(db))
     }
 
     pub fn local_ident(self, db: &'db dyn HirDb) -> Option<IdentId<'db>> {
@@ -206,7 +238,13 @@ impl<'db> PathId<'db> {
                 },
                 kind => kind,
             };
-            PathId::intern(db, kind, None, self.local_quote_origin(db))
+            PathId::intern(
+                db,
+                kind,
+                None,
+                self.local_quote_origin(db),
+                self.destination(db),
+            )
         }
     }
 
@@ -263,13 +301,7 @@ impl<'db> PathId<'db> {
     }
 
     pub fn ident(self, db: &'db dyn HirDb) -> Partial<IdentId<'db>> {
-        match self.kind(db) {
-            PathKind::Ident { ident, .. } => ident,
-            PathKind::BoundIngot { display, .. } => Partial::Present(display),
-            PathKind::BoundItem { display, .. } => display.ident(db),
-            PathKind::InScope { display, .. } => display.ident(db),
-            PathKind::QualifiedType { .. } => Partial::Absent,
-        }
+        self.kind(db).ident(db)
     }
 
     pub fn generic_args(self, db: &'db dyn HirDb) -> GenericArgListId<'db> {
@@ -312,6 +344,7 @@ impl<'db> PathId<'db> {
             kind,
             self.parent(db),
             self.local_quote_origin(db),
+            self.destination(db),
         ))
     }
 
@@ -338,7 +371,13 @@ impl<'db> PathId<'db> {
             },
             kind @ PathKind::QualifiedType { .. } => kind,
         };
-        PathId::intern(db, kind, parent, self.local_quote_origin(db))
+        PathId::intern(
+            db,
+            kind,
+            parent,
+            self.local_quote_origin(db),
+            self.destination(db),
+        )
     }
 
     pub fn pretty_print(self, db: &dyn HirDb) -> String {

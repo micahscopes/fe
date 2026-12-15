@@ -18,7 +18,8 @@ use crate::{
     HirDb, SpannedHirDb,
     hir_def::{
         Body, Const, Contract, Enum, Func, Impl, ImplTrait, ItemKind, Mod, StaticAssert, Struct,
-        TopLevelMod, Trait, TypeAlias, TypeFnDef, Use, scope_graph::ScopeId,
+        TopLevelMod, Trait, TypeAlias, TypeFnDef, Use,
+        scope_graph::{DeclarationElement, ScopeId},
     },
     lower::top_mod_ast,
 };
@@ -40,6 +41,7 @@ pub(crate) struct LazyTransitionFn {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum LazyArg {
     Idx(usize),
+    DeclarationElement(DeclarationElement),
     None,
 }
 
@@ -480,7 +482,33 @@ impl LazySpan for SpanTransitionChain<'_> {
     fn resolve(&self, db: &dyn SpannedHirDb) -> Option<Span> {
         let mut resolved = self.root.init(db);
 
+        let mut variant = None;
         for LazyTransitionFn { f, arg } in &self.chain {
+            if let LazyArg::DeclarationElement(element) = *arg {
+                let element = match element {
+                    DeclarationElement::Variant(index) => {
+                        variant = Some(index);
+                        element
+                    }
+                    DeclarationElement::Field(index) if let Some(variant) = variant => {
+                        DeclarationElement::VariantField(variant, index)
+                    }
+                    _ => element,
+                };
+                let owner = self.scope(db);
+                if let Some(syntax) = owner
+                    .scope_graph(db)
+                    .declaration_elements
+                    .get(&(owner, element))
+                {
+                    let node = syntax
+                        .node
+                        .try_to_node(top_mod_ast(db, syntax.top_mod).syntax());
+                    let kind = node.map_or(ResolvedOriginKind::None, ResolvedOriginKind::Node);
+                    resolved = ResolvedOrigin::new(syntax.top_mod.file(db), kind);
+                    continue;
+                }
+            }
             resolved = f(resolved, *arg);
         }
 
@@ -498,6 +526,18 @@ impl LazySpan for SpanTransitionChain<'_> {
                 desugared.resolve(db, root, resolved.file)
             }
             ResolvedOriginKind::None => return None,
+        })
+    }
+
+    fn resolve_for_diagnostic(&self, db: &dyn SpannedHirDb) -> Option<Span> {
+        let span = self.resolve(db)?;
+        let origin =
+            crate::hir_def::scope_graph::ModuleItemOrigin::for_item(db, self.scope(db).item());
+        Some(match origin {
+            Some(origin) => {
+                span.with_generation_request(origin.request_module.file(db), origin.request_site)
+            }
+            None => span,
         })
     }
 }
@@ -563,7 +603,7 @@ macro_rules! define_lazy_span_node {
         $(,
             $sk_node: ty
             $(,
-                $(@token {$(($name_token:ident, $getter_token:ident),)*})?
+                $(@token {$(($name_token:ident, $getter_token:ident $(, $getter_hole:ident)?),)*})?
                 $(@node {$(($name_node:ident, $getter_node:ident, $result:tt),)*})?
                 $(@idx { $(($name_iter:ident, $result_iter:tt),)*})?
                 $(,)?
@@ -586,8 +626,12 @@ macro_rules! define_lazy_span_node {
                         use parser::ast::prelude::*;
                         fn f(origin: crate::span::transition::ResolvedOrigin, _: crate::span::transition::LazyArg) -> crate::span::transition::ResolvedOrigin {
                             origin.map(|node| <$sk_node as AstNode>::cast(node)
-                                .and_then(|n| n.$getter_token())
-                                .map(|n| n.into()))
+                                .and_then(|n| {
+                                    $(if let Some(hole) = n.$getter_hole() {
+                                        return Some(hole.syntax().clone().into());
+                                    })?
+                                    n.$getter_token().map(Into::into)
+                                }))
                         }
 
                         let lazy_transition = crate::span::transition::LazyTransitionFn {
@@ -652,7 +696,11 @@ macro_rules! define_lazy_span_node {
 
         impl<'db> crate::span::LazySpan for $name<'db> {
             fn resolve(&self, db: &dyn crate::SpannedHirDb) -> Option<common::diagnostics::Span> {
-                self.0.resolve(db)
+                crate::span::LazySpan::resolve(&self.0, db)
+            }
+
+            fn resolve_for_diagnostic(&self, db: &dyn crate::SpannedHirDb) -> Option<common::diagnostics::Span> {
+                self.0.resolve_for_diagnostic(db)
             }
         }
 

@@ -13,7 +13,8 @@ This ingot demonstrates writing hosted-language front-ends directly in Fe `const
    - Computes real 4-byte Ethereum ABI selectors (`transfer(address,uint256)` -> `0xa9059cbb`, `balanceOf(address)` -> `0x70a08231`, `totalSupply()` -> `0x18160ddd`, `deposit(uint)` -> `0xb6b55f25`) at compile time from a parsed Solidity contract literal and queries the `const` table at run time.
    - Flattens a parsed WebGPU `GPUDevice` Web IDL interface into a `const` getter/setter/operation dispatch table queried at run time.
 
-These `const` tables stand in for generated Fe items until interface-declared `Derive` + hygienic `quote` land.
+4. **Typed Web IDL interface (`src/webidl_interface.fe`)**
+   Generates a Fe trait from a reduced `GPUDevice` interface using the same parser. The authored `Device` implementation supplies the behavior, and Fe checks calls against the generated signatures.
 
 ## Module layout
 
@@ -23,6 +24,7 @@ These `const` tables stand in for generated Fe items until interface-declared `D
 - `src/parse_error.fe` — `ParseError`, `ParseErrorKind`, `TokenCursor`
 - `src/solidity.fe` — fixed-capacity Solidity AST and parser
 - `src/webidl.fe` — fixed-capacity Web IDL AST and parser
+- `src/webidl_interface.fe` — Web IDL trait generator and authored test adapter
 - `src/keccak.fe` — pure `const fn` slice Keccak-256 for dynamic-length ABI signatures
 - `src/tables.fe` — `SolSelectorTable` and `IdlMethodTable` builders and runtime lookups
 - `src/lex_tests.fe`, `src/parse_tests.fe`, `src/use_tests.fe` — compile-time `static_assert` and `#[test]` suites

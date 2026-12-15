@@ -4,7 +4,8 @@ use common::indexmap::IndexSet;
 use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{
-        items_in_scope::item_scope, path_resolver::resolve_trait_path_definition, resolve_imports,
+        PendingModule, items_in_scope::item_scope, path_resolver::resolve_trait_path_definition,
+        resolve_imports,
     },
 };
 
@@ -50,7 +51,11 @@ pub(crate) fn traits_available_for_selection<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     traits: impl IntoIterator<Item = Trait<'db>>,
-) -> IndexSet<Trait<'db>> {
+    check_imports: bool,
+) -> Result<IndexSet<Trait<'db>>, PendingModule<'db>> {
+    if check_imports && let Some(cause) = pending_trait_import(db, scope) {
+        return Err(cause);
+    }
     let mut pending: Vec<Trait<'db>> = available_traits_in_scope(db, scope)
         .iter()
         .copied()
@@ -63,7 +68,23 @@ pub(crate) fn traits_available_for_selection<'db>(
         }
         pending.extend(declared_super_traits(db, trait_def));
     }
-    available
+    Ok(available)
+}
+
+/// A trait imported into the selection environment could supply a candidate
+/// even if the currently visible set has no applicable trait.
+pub(crate) fn pending_trait_import<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+) -> Option<PendingModule<'db>> {
+    let mut scope = item_scope(db, scope);
+    loop {
+        let imports = &resolve_imports(db, scope.ingot(db)).1;
+        if let Some(cause) = imports.generation_for_traits(scope).next() {
+            return Some(cause.clone());
+        }
+        scope = item_scope(db, scope.parent(db)?);
+    }
 }
 
 /// The traits that the declaration of `trait_def` names as its super-traits,

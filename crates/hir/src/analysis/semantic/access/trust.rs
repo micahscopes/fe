@@ -862,7 +862,7 @@ pub struct UntrustedUnsafeUse<'db> {
 }
 
 impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
-    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+    fn build_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let ingot = self.author;
         let name = self.dependency_name(db, ingot.base(db));
         let (secondary_text, secondary) = match self.site {

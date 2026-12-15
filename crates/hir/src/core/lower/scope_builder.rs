@@ -9,7 +9,7 @@ use crate::{
         FieldParent, Func, FuncParamListId, FuncParamName, GenericParamListId, GenericParamOwner,
         HirIngot, Impl, ItemKind, TopLevelMod, TrackedItemId, TrackedItemVariant, Trait, Use,
         VariantDefListId, VariantKind, Visibility,
-        scope_graph::{EdgeKind, Scope, ScopeEdge, ScopeGraph, ScopeId},
+        scope_graph::{DeclarationElement, EdgeKind, Scope, ScopeEdge, ScopeGraph, ScopeId},
     },
 };
 
@@ -103,6 +103,26 @@ impl<'db> ScopeGraphBuilder<'db> {
         self.enter_item_scope(id, false, quote_top_mod);
     }
 
+    pub(super) fn record_module_item_origin(
+        &mut self,
+        item: ItemKind<'db>,
+        origin: crate::hir_def::scope_graph::ModuleItemOrigin<'db>,
+    ) {
+        self.graph.module_generated_items.insert(item, origin);
+    }
+
+    pub(super) fn record_declaration_element(
+        &mut self,
+        element: DeclarationElement,
+        syntax: crate::hir_def::GeneratedMemberSyntax<'db>,
+    ) {
+        if let Some(&owner) = self.scope_stack.last() {
+            self.graph
+                .declaration_elements
+                .insert((owner, element), syntax);
+        }
+    }
+
     pub(super) fn intern_quote_mod(&mut self, quote_top_mod: TopLevelMod<'db>) -> u16 {
         if let Some(idx) = self
             .graph
@@ -122,6 +142,11 @@ impl<'db> ScopeGraphBuilder<'db> {
         use ItemKind::*;
 
         self.id_stack.pop();
+        if let Body(body) = item
+            && !body.quote_origins(self.db).frames.is_empty()
+        {
+            self.graph.has_quoted_body = true;
+        }
         if let Some(Some(quote_top_mod)) = self.quote_mod_stack.pop() {
             self.graph.quoted_top_mods.insert(item, quote_top_mod);
         }
@@ -701,7 +726,15 @@ struct IntermediateScopeGraph<'db> {
     unresolved_uses: FxHashSet<Use<'db>>,
     quote_mods: Vec<TopLevelMod<'db>>,
     quoted_top_mods: common::indexmap::IndexMap<ItemKind<'db>, TopLevelMod<'db>>,
+    module_generated_items: common::indexmap::IndexMap<
+        ItemKind<'db>,
+        crate::hir_def::scope_graph::ModuleItemOrigin<'db>,
+    >,
+    declaration_elements:
+        FxHashMap<(NodeId, DeclarationElement), crate::hir_def::GeneratedMemberSyntax<'db>>,
     foreign_origins: Vec<(NodeId, AuthoredScope<'db>)>,
+    /// Whether a body in the graph was written under a quotation.
+    has_quoted_body: bool,
 }
 
 impl<'db> IntermediateScopeGraph<'db> {
@@ -717,6 +750,14 @@ impl<'db> IntermediateScopeGraph<'db> {
             .collect();
         // The first scope entered is the root.
         let root = self.nodes[NodeId::new(0)].0;
+        // Every publication parent is set before the graph is built. A graph
+        // rooted at a body continues into the graph of its function.
+        let unpublished = matches!(root, ScopeId::Item(ItemKind::TopMod(_)))
+            && !self.has_quoted_body
+            && self
+                .nodes
+                .values()
+                .all(|(_, scope)| scope.publication_parent.is_none());
         for (from_node, edges) in self.edges {
             for (dest_node, kind) in edges {
                 let dest = self.nodes[dest_node].0;
@@ -725,6 +766,11 @@ impl<'db> IntermediateScopeGraph<'db> {
             }
         }
 
+        let declaration_elements = self
+            .declaration_elements
+            .into_iter()
+            .map(|((node, element), syntax)| ((self.nodes[node].0, element), syntax))
+            .collect();
         let scopes = self
             .nodes
             .into_iter()
@@ -739,7 +785,10 @@ impl<'db> IntermediateScopeGraph<'db> {
             lower_diagnostics,
             quote_mods: self.quote_mods,
             quoted_top_mods: self.quoted_top_mods,
+            module_generated_items: self.module_generated_items,
+            declaration_elements,
             foreign_origins,
+            unpublished,
         }
     }
 

@@ -10,9 +10,33 @@ impl<'db> PathId<'db> {
     pub(super) fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Path) -> Self {
         let db = ctxt.db();
 
+        // Skipping the writer anchor on the first `super` preserves the
+        // entire relative path, including the destination's parent steps.
+        let destination_head = !ctxt.quote_frames.is_empty()
+            && ast
+                .segments()
+                .find(|segment| !matches!(segment.kind(), Some(ast::PathSegmentKind::Super(_))))
+                .and_then(|segment| segment.name_hole())
+                .is_some_and(|hole| ctxt.ident_hole(hole.syntax().text_range()).is_some());
+
         let mut path: Option<Self> = None;
         let mut segments = ast.into_iter().peekable();
         while let Some(seg) = segments.next() {
+            if let Some(hole) = seg.name_hole() {
+                let ident = ctxt.lower_name(None, Some(hole));
+                let generic_args = GenericArgListId::lower_ast_opt(ctxt, seg.generic_args());
+                path = Some(Self::intern(
+                    db,
+                    PathKind::Ident {
+                        ident,
+                        generic_args,
+                    },
+                    path,
+                    None,
+                    destination_head,
+                ));
+                continue;
+            }
             match seg.kind() {
                 Some(ast::PathSegmentKind::QualifiedType(qualified)) => {
                     let type_ = TypeId::lower_ast_partial(ctxt, qualified.ty());
@@ -20,7 +44,7 @@ impl<'db> PathId<'db> {
 
                     if let (Partial::Present(type_), Partial::Present(trait_)) = (type_, trait_) {
                         let kind = PathKind::QualifiedType { type_, trait_ };
-                        path = Some(Self::new(db, kind, path));
+                        path = Some(Self::intern(db, kind, path, None, destination_head));
                     } else {
                         // If either type or trait names are missing, just make an empty path segment
                         path = Some(Self::new(
@@ -67,7 +91,7 @@ impl<'db> PathId<'db> {
                     };
                     if is_bound {
                         let local_quote_origin = segments.peek().is_some().then_some(origin);
-                        path = Some(Self::intern(db, kind, None, local_quote_origin));
+                        path = Some(Self::intern(db, kind, None, local_quote_origin, false));
                         continue;
                     }
 
@@ -88,7 +112,9 @@ impl<'db> PathId<'db> {
                     ));
                 }
                 Some(ast::PathSegmentKind::Super(_))
-                    if path.is_none() && ctxt.quote_names_resolve_at_producer() =>
+                    if path.is_none()
+                        && !destination_head
+                        && ctxt.quote_names_resolve_at_producer() =>
                 {
                     let display_ident = IdentId::make_super(db);
                     let generic_args = GenericArgListId::lower_ast_opt(ctxt, seg.generic_args());
@@ -130,7 +156,7 @@ impl<'db> PathId<'db> {
                         generic_args,
                     };
 
-                    path = Some(Self::new(db, kind, path));
+                    path = Some(Self::intern(db, kind, path, None, destination_head));
                 }
                 None => {
                     // Missing segment kind, create an Ident with absent ident
@@ -139,7 +165,7 @@ impl<'db> PathId<'db> {
                         ident: Partial::Absent,
                         generic_args,
                     };
-                    path = Some(Self::new(db, kind, path));
+                    path = Some(Self::intern(db, kind, path, None, destination_head));
                 }
             }
         }
@@ -164,7 +190,8 @@ impl<'db> PathId<'db> {
 /// a sub-quote) become items of that block, so they bind the fragment's own
 /// uses as well. The items that a statement `${items}` of a block splices bind
 /// a name of the template only if the template lists it (`open_name_bound_by_splice`).
-/// The members of a fragment spliced into an `impl` are not in scope as bare
+/// Module fragments bind their own items in the nearest module or quotation
+/// item list. The members of a fragment spliced into an `impl` are not in scope as bare
 /// names, so they do not.
 ///
 /// A name written where only a type can be named (`names_only_a_type`) is bound
@@ -187,53 +214,62 @@ pub(super) fn quote_name_is_bound(
             && !(type_only && declares_only_a_value(&item))
             && item_declares_name(&item, name)
     };
-    syntax
+    for node in syntax
         .ancestors()
         .take_while(|node| ast::QuoteExpr::cast(node.clone()).is_none())
-        .any(|node| {
-            if generic_param_names(&node)
-                .iter()
-                .any(|declared| declared == name)
-            {
+    {
+        if generic_param_names(&node)
+            .iter()
+            .any(|declared| declared == name)
+        {
+            return true;
+        }
+        if let Some(func) = ast::Func::cast(node.clone())
+            && !type_only
+        {
+            let sig = func.sig();
+            if sig.params().is_some_and(|params| {
+                params.into_iter().any(|param| match param.name() {
+                    Some(ast::FuncParamName::Ident(ident)) => ident.text() == name,
+                    Some(ast::FuncParamName::SelfParam(_)) => name == "self",
+                    _ => false,
+                })
+            }) {
                 return true;
             }
-            if let Some(func) = ast::Func::cast(node.clone())
-                && !type_only
-            {
-                let sig = func.sig();
-                if sig.params().is_some_and(|params| {
-                    params.into_iter().any(|param| match param.name() {
-                        Some(ast::FuncParamName::Ident(ident)) => ident.text() == name,
-                        Some(ast::FuncParamName::SelfParam(_)) => name == "self",
-                        _ => false,
-                    })
-                }) {
+            if let Some(uses) = sig.uses_clause() {
+                let (list, single) = (uses.param_list(), uses.param());
+                if list
+                    .into_iter()
+                    .flatten()
+                    .chain(single)
+                    .any(|p| p.name().is_some_and(|n| n.syntax().text() == name))
+                {
                     return true;
                 }
-                if let Some(uses) = sig.uses_clause() {
-                    let (list, single) = (uses.param_list(), uses.param());
-                    if list
-                        .into_iter()
-                        .flatten()
-                        .chain(single)
-                        .any(|p| p.name().is_some_and(|n| n.syntax().text() == name))
-                    {
-                        return true;
-                    }
-                }
             }
-            if spliced_into_body && let Some(items) = ast::QuoteItemList::cast(node.clone()) {
-                return items
-                    .syntax()
-                    .children()
-                    .filter_map(ast::Item::cast)
-                    .any(binds);
-            }
-            if let Some(block) = ast::BlockExpr::cast(node) {
-                return block.items().any(binds);
-            }
-            false
-        })
+        }
+        // Inline modules have their own namespace. An unqualified use
+        // may bind here but cannot climb to the containing item list.
+        if ctxt.module_request.is_some() && ast::ItemList::cast(node.clone()).is_some() {
+            return node.children().filter_map(ast::Item::cast).any(binds);
+        }
+        if (spliced_into_body || ctxt.module_request.is_some())
+            && let Some(items) = ast::QuoteItemList::cast(node.clone())
+        {
+            return items
+                .syntax()
+                .children()
+                .filter_map(ast::Item::cast)
+                .any(binds);
+        }
+        if let Some(block) = ast::BlockExpr::cast(node)
+            && block.items().any(binds)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `segment`, the segment of a path, is a whole path that is written
