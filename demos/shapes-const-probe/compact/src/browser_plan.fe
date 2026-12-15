@@ -181,6 +181,7 @@ pub fn drive(_ p: Plan, _ word: u32, _ base: u32, _ ready: u32, _ fault: u32, _ 
         if word != 0 { return REJECT }
         log_u64(p.command as u64)
         log_u64((N/128) as u64)
+        ingot::buffer_bridge::setup_writes(p.command)
         return SETUP
     }
     if word != p.word || completed > total { return REJECT }
@@ -190,6 +191,7 @@ pub fn drive(_ p: Plan, _ word: u32, _ base: u32, _ ready: u32, _ fault: u32, _ 
     log_u64(vector as u64)
     log_u64(if pass == 0 { 1 } else { 0 })
     let _ = send(p, word, pass, fault, guard)
+    ingot::buffer_bridge::pass_writes(p.entries[pass as usize], vector)
     TRANSFORM
 }
 

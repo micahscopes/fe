@@ -84,6 +84,11 @@ async function checkRefusal(html){
         ['copy','let cursor=0','words[6]=3;let cursor=0',0,'Invalid copy range'],
         ['alias','let cursor=0','words[5]=0;let cursor=0',0,'Invalid copy range'],
         ['omitted','const result=destination','words.pop();const result=destination',0,'Missing readback'],
+        ['upload-role','writeBatch(words.slice(2),null)','words[6]=0;writeBatch(words.slice(2),null)',0,'Invalid upload record'],
+        ['upload-duplicate','writeBatch(words.slice(2),null)','words.push(...words.slice(2,6));writeBatch(words.slice(2),null)',0,'Invalid upload record'],
+        ['upload-incomplete','writeBatch(words.slice(2),null)','writeBatch(words.slice(2,6),null)',0,'Incomplete upload batch'],
+        ['upload-range','writeBatch(words.slice(10),','words[11]=4;writeBatch(words.slice(10),',1,'Invalid upload record'],
+        ['upload-vector','writeBatch(words.slice(10),','words[13]=2;writeBatch(words.slice(10),',1,'Invalid upload record'],
         ['group-alias','fe.bind_groups()','fe.bind_groups();words[5]=words[4]',0,'Invalid binding record'],
         ['group-role','fe.bind_groups()','fe.bind_groups();words[6]=1',0,'Wrong binding role'],
         ['group-duplicate','fe.bind_groups()','fe.bind_groups();words[7]=0',0,'Invalid binding record'],
@@ -103,6 +108,8 @@ async function checkRefusal(html){
             if(!html.includes(original))throw Error('missing injection point')
             frame.srcdoc=html.replace('const budget=3*1024*1024','const budget=1500000').replace(original,()=>mutant).replace('device.queue.submit(',
                 'window.submits=(window.submits||0)+1; device.queue.submit(')
+                .replace('device.queue.writeBuffer(buffer,offset,data)',
+                    '{window.uploads=(window.uploads||0)+1;device.queue.writeBuffer(buffer,offset,data)}')
             document.body.append(frame)
             for(let t=0;t<100;t++){
                 await new Promise(resolve=>setTimeout(resolve,50))
@@ -112,6 +119,8 @@ async function checkRefusal(html){
             if((frame.contentWindow.submits??0)!==expected || doc.querySelector('article').children.length ||
                 !doc.querySelector('form').hidden || !reason.includes(message??(name==='stale'?'Fe rejected':'GPU pass failed')))
                 throw Error(name+' '+reason+' submits '+frame.contentWindow.submits)
+            if(name.startsWith('upload-')&&(frame.contentWindow.uploads??0)!==2*expected)
+                throw Error(name+' wrote a partial batch')
             results.push([name,expected,reason])
         }finally{frame.remove()}
     }
@@ -142,8 +151,23 @@ async function tracePreview(html) {
             return group
         }
         const bind=(pipeline,group,buffers)=>track({`)
-    inject('device.queue.writeBuffer(buffer,offset,Uint32Array.of(value))',
-        'observe(buffer,offset,Uint32Array.of(value))')
+    inject('device.queue.writeBuffer(buffer,offset,data)',
+        '{sent.push([arena.indexOf(buffer),offset,data.byteLength,data.length===1?data[0]:null]);observe(buffer,offset,data)}')
+    inject('const steps=[]','const steps=[], sent=[]')
+    inject('const slots=[group,flags[id]]',`
+                const [inputSlot,outputSlot,tableSlot]=bound.get(group)
+                const expectedWrites=[]
+                if(tableSlot===config)expectedWrites.push([1,0,4,command],[2,0,4,guard])
+                else{
+                    const prior=trace.length%count
+                    if(!prior)expectedWrites.push([arena.indexOf(inputSlot),0,size,null],[3,size,4,guard],[4,size,4,guard])
+                    const begin=prior?trace.slice(-prior).reduce((sum,row)=>sum+row[1],0):0
+                    expectedWrites.push([2,0,4,begin])
+                    if(id===0)expectedWrites.push([2,size+4,4,n/(64*extent)])
+                }
+                if(JSON.stringify(sent)!==JSON.stringify(expectedWrites))throw Error('queue write mismatch')
+                sent.length=0
+                const slots=[group,flags[id]]`)
     inject('const setup={}', 'const setup={}, traces={}, liveBuffers=new Set(), liveTickets=new Set();let peak=0')
     inject('const buffers=[first,second]',`for(const b of arena){
                 if(liveBuffers.has(b))throw Error('shared mutable buffer')

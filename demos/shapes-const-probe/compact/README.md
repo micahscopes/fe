@@ -720,3 +720,22 @@ a secondary cleanup error and a successful run. The test counts device
 releases and verifies that failed runs expose no controls or graph.
 The loss test injects a notification without resetting the physical GPU.
 No retry or recovery after actual driver loss has been demonstrated.
+
+### Uploads on the serial driver
+
+A successful profile_step appends queue writes after the two setup
+words or ten transform words. The reduced GPUQueue.writeBuffer binding
+emits the arena slot, byte offset, byte length and payload. Four bytes
+denote a scalar. A whole vector denotes a verification input by index.
+The adapter snapshots the records before invoking browser_input because
+both Wasm calls share a log. It validates the complete batch and prepares
+every payload before writing. This prevents a malformed record from
+causing partial writes. A browser exception during delivery can still
+leave writes in the retiring arena.
+
+tracePreview compares each write at the WebGPU boundary with the bound
+buffers, launch extent and prior layer widths. Five profiles produce 199
+writes in 86 submissions. checkRefusal counts writes before rejecting
+wrong roles, duplicates, omissions, offsets and vector identities. The
+Node certificate checks each Wasm upload list against the recorded
+schedule. Lean checks the schedule and register trace separately.

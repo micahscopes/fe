@@ -68,7 +68,6 @@ async function runProfiles(assets,options) {
     async function execute(){
         live()
         const U=GPUBufferUsage, guard=0xdeadbeef
-        const put=(buffer,offset,value)=>device.queue.writeBuffer(buffer,offset,Uint32Array.of(value))
         const compile=code=>device.createComputePipelineAsync({layout:'auto',
             compute:{module:device.createShaderModule({code}),entryPoint:'main'}})
         const bind=(pipeline,group,buffers)=>device.createBindGroup({
@@ -257,6 +256,44 @@ async function runProfiles(assets,options) {
                     if(verified&&!queueState)throw Error('Invalid queue completion.')
                 }
             }
+            // Copy the stream before a nested Wasm call replaces the log.
+            // Check every role and range before delivering any writes.
+            function writeBatch(records,step){
+                const batch=[]
+                let mask=0
+                for(let i=0;i<records.length;i+=4){
+                    const [slot,offset,bytes,value]=records.slice(i,i+4)
+                    const buffer=arena[slot]
+                    let role=0
+                    if(!step){
+                        if(buffer===config&&!offset&&bytes===4&&value===command)role=1
+                        if(buffer===params&&!offset&&bytes===4&&value===guard)role=2
+                    }else{
+                        if(buffer===params&&bytes===4){
+                            if(!offset&&value===step.start)role=1
+                            if(offset===size+4&&value===step.radix)role=2
+                        }
+                        if(buffer===buffers[step.src]&&!offset&&bytes===size&&value===step.vector)role=4
+                        if(buffers.includes(buffer)&&offset===size&&bytes===4&&value===guard)
+                            role=buffer===first?8:16
+                    }
+                    if(!role||(mask&role))throw Error('Invalid upload record.')
+                    mask|=role
+                    batch.push({buffer,offset,bytes,value})
+                }
+                const required=step?1|(step.radix?2:0)|(step.upload?28:0):3
+                if(mask!==required)throw Error('Incomplete upload batch.')
+                for(const item of batch){
+                    if(item.bytes===4)item.data=Uint32Array.of(item.value)
+                    else{
+                        words=[]
+                        const vector=item.value
+                        if(fe.browser_input(vector)!==n||words.length!==n)throw Error('Invalid input.')
+                        item.data=Uint32Array.from(words)
+                    }
+                }
+                for(const {buffer,offset,data} of batch)device.queue.writeBuffer(buffer,offset,data)
+            }
             const steps=[]
             let schedule=0, previous={fault:0,sentinel:guard}
             for(;;){
@@ -265,29 +302,21 @@ async function runProfiles(assets,options) {
                 const action=fe.profile_step(command,schedule,base,queueState,
                     previous.fault,previous.sentinel)>>>0
                 if(action===0&&words.length===0)break
-                if(action===1&&words.length===2){
+                if(action===1&&words.length>=2){
                     if(queueState!==base||words[0]!==command||words[1]!==setupGroups)
                         throw Error('Invalid profile setup.')
-                    put(config,0,command)
-                    put(params,0,guard)
+                    writeBatch(words.slice(2),null)
                     const init=handles.get(6)
                     previous=await launch(0,init,setupGroups,2,0,0)
                     schedule=previous.value
                     continue
                 }
-                if(action!==2||words.length!==10)throw Error('Fe rejected the GPU schedule.')
+                if(action!==2||words.length<10)throw Error('Fe rejected the GPU schedule.')
                 const [vector,upload,start,width,id,extent,src,dst,radix,publish]=words
                 if(src>1||dst!==1-src||id>1||!extent||upload>1||publish>2)
                     throw Error('Malformed launch descriptor.')
-                if(upload){
-                    words=[]
-                    if(fe.browser_input(vector)!==n||words.length!==n)throw Error('Invalid input.')
-                    device.queue.writeBuffer(buffers[src],0,Uint32Array.from(words))
-                    for(const b of buffers)put(b,size,guard)
-                }
+                writeBatch(words.slice(10),{vector,upload,start,src,radix})
                 if(!vector)steps.push(width)
-                put(params,0,start)
-                if(radix)put(params,size+4,radix)
                 previous=await launch(id,handles.get(2*id+src),extent,dst,vector,publish)
             }
             if(failed)return

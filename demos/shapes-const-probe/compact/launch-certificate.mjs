@@ -195,13 +195,18 @@ for(const [entry,name] of Object.entries({cached_private:'cached@measured',cache
         assert.deepEqual(log,expected)
     }
     const reject=0xffffffff
-    drive(base,0,1,[command,512])
+    drive(base,0,1,[command,512,1,0,4,command,2,0,4,guard])
     drive(base,schedule,reject,[])
     drive(base-2,0,reject,[])
     drive(0xfffffffc,0,reject,[],0,guard,0xfffffffc)
     for(const [index,row] of traces[name].entries()){
         const ready=base+2*(index+1)
-        drive(ready,schedule,2,[Math.floor(index/count),+(index%count===0),...row])
+        const vector=Math.floor(index/count), first=index%count===0
+        const writes=first?[3+row[4],0,bytesPerVector,vector,
+            3,bytesPerVector,4,guard,4,bytesPerVector,4,guard]:[]
+        writes.push(2,0,4,row[0])
+        if(row[6])writes.push(2,bytesPerVector+4,4,row[6])
+        drive(ready,schedule,2,[vector,+first,...row,...writes])
         drive(ready,schedule^1,reject,[])
         drive(ready,schedule,reject,[],50)
         drive(ready,schedule,reject,[],0,0)
