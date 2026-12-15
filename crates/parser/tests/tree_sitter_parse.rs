@@ -1751,3 +1751,139 @@ fn tree_sitter_distinguishes_quoted_aliases_from_associated_types() {
         assert_eq!(types, [tree_sitter_kind], "{source}");
     }
 }
+
+#[test]
+fn tree_sitter_agrees_on_message_variant_and_receiver_arm_quotations() {
+    use fe_parser::{SyntaxKind, SyntaxNode};
+
+    let mut parser = new_parser();
+    let cases = [
+        (
+            "const fn make() { quote msg_variants {} }",
+            &["msg_variant_list"][..],
+            0,
+        ),
+        (
+            "const fn make() { quote recv_arms {} }",
+            &["recv_arm_list"][..],
+            0,
+        ),
+        (
+            r#"const fn make() {
+    quote msg_variants {
+        #[selector = 1]
+        ${variant} { ${field}: u256 } -> u256,
+        // Additional variants
+        ${..variants},
+        #[selector = 2]
+        Last,
+    }
+    quote recv_arms {
+        #[payable]
+        CounterMsg::Inc { x } -> u256 { x }
+        // Additional arms
+        ${..arms}
+        _ { () }
+    }
+}"#,
+            &["msg_variant_list", "recv_arm_list"][..],
+            2,
+        ),
+        (
+            r#"const fn make() {
+    quote {
+        pub msg ${message} {
+            #[selector = 1]
+            ${variant} { ${field}: u256, ${..fields} } -> u256,
+            ${..variants},
+            #[selector = 2]
+            Last,
+        }
+        pub contract Counter {
+            ${..storage}
+            recv {
+                CounterMsg::Inc { x } -> u256 { x }
+                ${..arms}
+                _ { () }
+            }
+        }
+    }
+}"#,
+            &[][..],
+            4,
+        ),
+        (
+            r#"msg CounterMsg {
+    #[selector = 1]
+    Inc { x: u256 } -> u256,
+}
+contract Counter {
+    recv {
+        CounterMsg::Inc { x } -> u256 { x }
+    }
+}
+fn msg_variants() {}
+fn recv_arms() {}"#,
+            &[][..],
+            0,
+        ),
+    ];
+
+    for (source, bodies, spread_count) in cases {
+        let (green, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let root = SyntaxNode::new_root(green);
+        let native_bodies: Vec<_> = root
+            .descendants()
+            .filter(|node| node.kind() == SyntaxKind::QuoteExpr)
+            .flat_map(|node| node.children())
+            .filter_map(|node| match node.kind() {
+                SyntaxKind::MsgVariantList => Some("msg_variant_list"),
+                SyntaxKind::RecvArmList => Some("recv_arm_list"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(native_bodies, bodies, "{source}");
+        let native_spreads = root
+            .descendants_with_tokens()
+            .filter(|element| element.kind() == SyntaxKind::Dot2)
+            .count();
+        assert_eq!(native_spreads, spread_count, "{source}");
+
+        let tree = parser.parse(source, None).unwrap();
+        let mut errors = Vec::new();
+        collect_errors(tree.root_node(), source, &mut errors);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let mut found_bodies = Vec::new();
+        let mut found_spreads = 0;
+        let mut pending = vec![tree.root_node()];
+        while let Some(node) = pending.pop() {
+            if node.kind() == "quote_expression"
+                && let Some(body) = node.child_by_field_name("body")
+                && matches!(body.kind(), "msg_variant_list" | "recv_arm_list")
+            {
+                found_bodies.push(body.kind());
+            }
+            if node.kind() == "quote_splice" && node.child_by_field_name("spread").is_some() {
+                found_spreads += 1;
+            }
+            let mut cursor = node.walk();
+            pending.extend(node.children(&mut cursor));
+        }
+        found_bodies.sort_unstable();
+        assert_eq!(found_bodies, bodies, "{source}");
+        assert_eq!(found_spreads, spread_count, "{source}");
+    }
+
+    for source in [
+        "msg CounterMsg { ${..variants} }",
+        "contract Counter { recv { ${..arms} } }",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(!errors.is_empty(), "native parser accepted {source}");
+        assert!(
+            !parse_errors(&mut parser, source).is_empty(),
+            "tree-sitter accepted {source}"
+        );
+    }
+}

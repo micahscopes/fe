@@ -424,6 +424,24 @@ pub(super) fn report_unsupported_member_attrs<'db>(
     );
 }
 
+/// Check the destination restriction when fields are written in another quote.
+pub(super) fn report_unsupported_entry_field_unsafe(
+    ctxt: &mut FileLowerCtxt<'_>,
+    field: &ast::RecordFieldDef,
+) {
+    if field
+        .syntax()
+        .parent()
+        .is_some_and(|parent| parent.kind() == parser::SyntaxKind::RecordFieldDefList)
+        && let Some(keyword) = field.unsafe_kw()
+    {
+        ctxt.record_generation_error(
+            keyword.text_range(),
+            "only struct and enum variant fields can be `unsafe`",
+        );
+    }
+}
+
 pub(super) fn report_unsupported_field_mut<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     field: &ast::RecordFieldDef,
@@ -435,7 +453,7 @@ pub(super) fn report_unsupported_field_mut<'db>(
     let db = ctxt.db();
     ctxt.report(FieldModifierError {
         kind: FieldModifierErrorKind::UnsupportedMut,
-        file: ctxt.top_mod().file(db),
+        file: ctxt.syntax_top_mod().file(db),
         primary_range: mut_kw.text_range(),
         field_kind,
         field_name: field.name().map(|name| name.text().to_string()),

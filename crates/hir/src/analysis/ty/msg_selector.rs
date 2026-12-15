@@ -22,7 +22,7 @@ use crate::analysis::ty::ty_error::diag_from_invalid_cause;
 use crate::analysis::{
     HirAnalysisDb, analysis_pass::ModuleAnalysisPass, diagnostics::DiagnosticVoucher,
 };
-use crate::hir_def::{ItemKind, Mod, Struct, TopLevelMod};
+use crate::hir_def::{ItemKind, Mod, Struct, TopLevelMod, scope_graph::DeclarationElement};
 use crate::lower::{map_file_to_mod_in_impl, top_mod_ast};
 use crate::semantic::get_variant_selector_info;
 use crate::span::{DesugaredOrigin, HirOrigin, msg_selector_range};
@@ -248,17 +248,15 @@ fn check_variant_field_abi_requirements<'db>(
             }
         };
 
-        let primary_range = variant
-            .params()
-            .and_then(|fields| fields.into_iter().nth(idx))
-            .map_or_else(
-                || msg_selector_range(variant),
-                |field| {
-                    field
-                        .ty()
-                        .map_or(field.syntax().text_range(), |ty| ty.syntax().text_range())
-                },
-            );
+        let (file, primary_range) = msg_variant_field(db, struct_, file, variant, idx).map_or_else(
+            || (file, msg_selector_range(variant)),
+            |(file, field)| {
+                let range = field
+                    .ty()
+                    .map_or(field.syntax().text_range(), |ty| ty.syntax().text_range());
+                (file, range)
+            },
+        );
         diags.push(Box::new(MsgDiagnostic {
             kind,
             file,
@@ -337,13 +335,10 @@ fn check_variant_signature_types<'db>(
             .and_then(|field| field.name.to_opt())
             .map(|name| name.data(db).to_string())
             .unwrap_or_default();
-        let range = variant
-            .params()
-            .and_then(|fields| fields.into_iter().nth(idx))
-            .map_or_else(
-                || msg_selector_range(variant),
-                |field| field.syntax().text_range(),
-            );
+        let (file, range) = msg_variant_field(db, struct_, file, variant, idx).map_or_else(
+            || (file, msg_selector_range(variant)),
+            |(file, field)| (file, field.syntax().text_range()),
+        );
         diags.push(Box::new(MsgDiagnostic {
             kind: MsgDiagnosticKind::AbiTypeMismatch {
                 selector_ty: selector_ty.clone(),
@@ -357,6 +352,27 @@ fn check_variant_signature_types<'db>(
             variant_name: variant_name.to_string(),
         }) as _);
     }
+}
+
+fn msg_variant_field<'db>(
+    db: &'db dyn HirAnalysisDb,
+    struct_: Struct<'db>,
+    file: common::file::File,
+    variant: &ast::MsgVariant,
+    field_idx: usize,
+) -> Option<(common::file::File, ast::RecordFieldDef)> {
+    let owner = struct_.scope();
+    if let Some(syntax) = owner
+        .scope_graph(db)
+        .declaration_elements
+        .get(&(owner, DeclarationElement::Field(field_idx)))
+    {
+        let root = top_mod_ast(db, syntax.top_mod);
+        let field = ast::RecordFieldDef::cast(syntax.node.try_to_node(root.syntax())?)?;
+        return Some((syntax.top_mod.file(db), field));
+    }
+    let field = variant.params()?.into_iter().nth(field_idx)?;
+    Some((file, field))
 }
 
 fn msg_variant_structs<'db>(
