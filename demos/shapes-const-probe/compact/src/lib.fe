@@ -1,3 +1,4 @@
+use structure::Comp
 use core::num::IntDowncast
 use parallel_plan::profiled_depth
 use structure::stage::slot_at
@@ -170,7 +171,13 @@ fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32) uses (
             let radix = if op == 0xfffffffe { DEVICE_RADIX } else { MAPPED_RADIX }
             dst.store(n+1, radix)
         }
-        if i < n { dst.store(i + 1, pow_size(root, i).to_rep()) }
+        // A primitive even-order root has w^(n/2) = -1. One lane
+        // supplies both halves, halving work and the X dispatch extent.
+        if i < n/2 {
+            let power = pow_size(root, i)
+            dst.store(i + 1, power.to_rep())
+            dst.store(i + 1 + n/2, (K::zero() - power).to_rep())
+        }
     } else if params.len() == n + 2 {
         let radix = params.load(n+1)
         if radix == 4 { fused<D, 4>(layers, op as usize, i, root) }
@@ -214,4 +221,36 @@ pub fn b65536() uses (
     at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) {
     dispatch(B65536, ROOT65536)
+}
+
+// Hold the first sixteen binary coordinates fixed across the sweep.
+// The largest size matches the published ICICLE BabyBear profile.
+type Mixed18 = Comp<Bush<4>, RPow<Pair, 2>>
+const MIXED18: [Layer; 18] = stages<Mixed18, 18>()
+const ROOT18: u32 = babybear_root<262144>()
+#[cfg(target = "gpu")]
+pub fn mixed18() uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
+) {
+    dispatch(MIXED18, ROOT18)
+}
+
+type Mixed20 = Comp<Bush<4>, RPow<Pair, 4>>
+const MIXED20: [Layer; 20] = stages<Mixed20, 20>()
+const ROOT20: u32 = babybear_root<1048576>()
+#[cfg(target = "gpu")]
+pub fn mixed20() uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
+) {
+    dispatch(MIXED20, ROOT20)
+}
+
+type Mixed22 = Comp<Bush<4>, RPow<Pair, 6>>
+const MIXED22: [Layer; 22] = stages<Mixed22, 22>()
+const ROOT22: u32 = babybear_root<4194304>()
+#[cfg(target = "gpu")]
+pub fn mixed22() uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
+) {
+    dispatch(MIXED22, ROOT22)
 }

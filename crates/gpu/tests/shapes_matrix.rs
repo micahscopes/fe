@@ -266,11 +266,13 @@ fn compact_ntt() {
         .map(|i| (i + 1).wrapping_mul(2654435761))
         .collect();
     let want = direct_sum(&input, 2_013_265_921, 31);
-    for name in ["b256", "l256", "r256", "b65536"] {
+    for name in [
+        "b256", "l256", "r256", "b65536", "mixed18", "mixed20", "mixed22",
+    ] {
         let entry = find_func(&db, ingot.root_mod(&db), name).unwrap();
         let stage = lower_function(&db, entry).unwrap_or_else(|d| panic!("{name}: {d}"));
         let (wgsl, _) = wgsl_roundtrip(&stage.module);
-        if name != "b65536" {
+        if name.ends_with("256") {
             let mut values = input.clone();
             for layer in 0..8 {
                 let buffers =

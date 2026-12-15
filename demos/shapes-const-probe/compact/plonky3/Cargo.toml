@@ -1,0 +1,21 @@
+[package]
+name = "shape-control"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+p3-dft = "=0.4.3-succinct"
+p3-baby-bear = "=0.4.3-succinct"
+p3-field = "=0.4.3-succinct"
+getrandom = { version = "0.2", features = ["custom"] }
+
+[profile.test-release]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

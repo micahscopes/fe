@@ -40,7 +40,26 @@ function reference(xs) {
     return Uint32Array.from(ys, Number)
 }
 
-async function check(shaders, n, repeats) {
+// Match the constant input in the published CUDA harness. For a separate
+// correctness gate, perturb one element. Linearity gives a dense spectrum
+// n*delta(k,0) + omega^k. This avoids a multi-million-element boxed FFT.
+function scalingInputs(n) {
+    const p=2013265921n
+    let root=1n
+    for(let a=31n,k=(p-1n)/BigInt(n);k;k>>=1n,a=a*a%p) if(k&1n) root=root*a%p
+    const ones=new Uint32Array(n).fill(1)
+    const edit=ones.slice()
+    edit[1]=2
+    const dc=new Uint32Array(n)
+    dc[0]=n
+    const dense=dc.slice()
+    let w=1n
+    for(let i=0;i<n;i++,w=w*root%p) dense[i]+=Number(w)
+    if(w!==1n||dense[n/2]!==Number(p-1n)) throw Error('root order')
+    return {inputs:[edit,ones],wants:[dense,dc]}
+}
+
+async function check(shaders, n, repeats, scaling=false) {
     const adapter = await navigator.gpu.requestAdapter()
     const {vendor,architecture} = adapter.info
     const device = await adapter.requestDevice({requiredFeatures:['timestamp-query']})
@@ -71,7 +90,7 @@ async function check(shaders, n, repeats) {
             const mode=name.split('@')[1]
             const auto=mode==='gpu'||mode==='host'
             let cut=auto?1:Number(mode||1)
-            if(![1,2,4].includes(cut)) throw Error('invalid cut')
+            if(![1,2,4].includes(cut)||depth%cut) throw Error('invalid cut')
             if(name.includes('@')) {
                 layer=buffer(bytes+(auto||cut>1?4:0),U.STORAGE|U.COPY_SRC|U.COPY_DST)
                 const t=performance.now()
@@ -83,7 +102,7 @@ async function check(shaders, n, repeats) {
                 pass.setPipeline(pipeline)
                 pass.setBindGroup(0,group(0,[data[0],layer,command]))
                 pass.setBindGroup(1,statusGroup)
-                pass.dispatchWorkgroups(Math.ceil(n/64))
+                pass.dispatchWorkgroups(Math.ceil(n/128))
                 pass.end()
                 enc.resolveQuerySet(queries,0,2,times,0)
                 enc.copyBufferToBuffer(times,0,read,0,16)
@@ -98,7 +117,7 @@ async function check(shaders, n, repeats) {
                 if(new Uint32Array(mapped,16,1)[0]) throw Error(name+' table fault')
                 if(auto) {
                     const radix=new Uint32Array(mapped,20,1)[0]
-                    if(radix!==4&&radix!==16) throw Error('unexpected planned radix '+radix)
+                    if((radix!==4&&radix!==16)||depth%Math.log2(radix)) throw Error('unexpected planned radix '+radix)
                     cut=Math.log2(radix)
                     log.setup[name].cut=cut
                 }
@@ -116,14 +135,20 @@ async function check(shaders, n, repeats) {
         }
         const guard = 0xdeadbeef
         const seed = new Uint32Array(n+1).fill(guard)
-        const inputs = [
+        const inputs = scaling ? [] : [
             Uint32Array.from({length:n},(_,i)=>Math.imul(i+1,2654435761)>>>0),
             Uint32Array.from({length:n},(_,i)=>i===n-3?1:0),
             Uint32Array.from({length:n},(_,i)=>[0,1,2013265920,2013265921,4294967295][i%5]),
         ]
         const wants=inputs.map(reference)
+        if(scaling) {
+            const vectors=scalingInputs(n)
+            inputs.push(...vectors.inputs)
+            wants.push(...vectors.wants)
+            log.input='ones, perturbed warmup'
+        }
         for(let round=0;round<=repeats;round++) {
-            const index=round%inputs.length
+            const index=scaling?Math.min(1,round):round%inputs.length
             for(let j=0;j<names.length;j++) {
                 const i=(round+j)%names.length,name=names[i]
                 const {pipeline,statusGroup,groups,layer,cut}=programs[i]
