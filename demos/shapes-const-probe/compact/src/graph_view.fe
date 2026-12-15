@@ -1,7 +1,7 @@
 // A bounded window of the graph. All dynamic markup values are unsigned
 // decimal integers. Only the host adapter handles DOM events and byte IO.
 use std::wasm::{Log, log_u64}
-use ingot::{graph_value, WINNER, NativePlan, PRICE_B, PRICE_L, PRICE_R}
+use ingot::{leading_op, digit_slot, graph_value, WINNER, NativePlan, PRICE_B, PRICE_L, PRICE_R}
 use ingot::{COOPERATIVE_PLAN, COOPERATIVE_EXPOSED_PLAN, MEASURED_PLAN, EXPOSED_PLAN}
 use core::num::IntDowncast
 use ingot::{CACHED_PRIVATE_NAME, CACHED_VISIBLE_NAME, LOCAL_PRIVATE_NAME, LOCAL_VISIBLE_NAME, RTX_REPLAY_NAME}
@@ -29,6 +29,15 @@ fn predecessor(_ d: u32, _ slot: u32) -> u32 {
     (d-1)*HALF + slot / (2*bit) * bit + slot%bit
 }
 
+// Match the private_pair branch in dispatch. A later two-layer pass
+// and a pass publishing an intermediate both use different kernels.
+fn registers_at(_ command: u32, _ schedule: u32, _ d: u32, _ i: u32) -> bool {
+    d < 2 && graph_value(command,schedule,d,i,7) == 0 &&
+        graph_value(command,schedule,d,i,8) == 2 &&
+        graph_value(command,schedule,1,i,12) == 16384
+}
+
+// Events 24..27 follow an operation within the current invocation.
 // Events 0..15 select a layer, 16..19 follow a port, 20 edits
 // the index, 21 reprojects the cursor and 22 opens the view.
 pub fn transition(_ command: u32, _ schedule: u32, _ cursor: u32, _ event: u32, _ value: u32) -> u32 {
@@ -47,6 +56,13 @@ pub fn transition(_ command: u32, _ schedule: u32, _ cursor: u32, _ event: u32, 
     }
     if event == 20 && value < HALF { return d*HALF+value }
     if event == 21 { return cursor }
+    if event >= 24 && event < 28 && registers_at(command,schedule,d,i) {
+        let region = graph_value(command,schedule,d,i,9) as usize
+        let step = ((event-24)/2) as usize
+        let k = (event%2) as usize
+        let slot: u32 = digit_slot(region,16384,0,step,k).downcast_truncate()
+        return ((event-24)/2)*HALF + slot
+    }
     if event == 22 { return 8*HALF+137 }
     INVALID
 }
@@ -75,6 +91,40 @@ fn port(_ d: u32, _ slot: u32, _ edge: u32, _ exponent: u32) uses (log: mut Log)
     } else if d == 15 { emit(b"Final slot") }
     else { emit(b"Follow &rarr;") }
     emit(b"</span></button>")
+}
+
+fn register_view(_ d: u32, _ local: u32) uses (log: mut Log) {
+    emit(b"<div class='registers'><strong>Inside this invocation</strong>")
+    emit(b"<p>Four values stay private across two layers. The x and y slots alternate between layers. Only one input needs a twiddle. Select a butterfly to trace its wires.</p>")
+    emit(b"<div class='pairs'>")
+    var j: u32 = 0
+    while j < 4 {
+        let step = j/2
+        let op = leading_op(step as usize, (j%2) as usize)
+        node(24+j)
+        if j == 2*d+local { emit(b" aria-pressed='true'") }
+        else { emit(b" aria-pressed='false'") }
+        emit(b"><small>Layer ")
+        decimal(step+1)
+        emit(b"</small><b>")
+        if step == 0 { emit(b"x") } else { emit(b"y") }
+        decimal(op.low.downcast_truncate())
+        emit(b", ")
+        if step == 0 { emit(b"x") } else { emit(b"y") }
+        decimal(op.high.downcast_truncate())
+        emit(b" &rarr; ")
+        if step == 0 { emit(b"y") } else { emit(b"x") }
+        decimal(op.sum.downcast_truncate())
+        emit(b", ")
+        if step == 0 { emit(b"y") } else { emit(b"x") }
+        decimal(op.difference.downcast_truncate())
+        emit(b"</b>")
+        if op.right == 1 { emit(b"Second &times; &omega;<sup>16384</sup>") }
+        else { emit(b"No multiply") }
+        emit(b"</button>")
+        j += 1
+    }
+    emit(b"</div></div>")
 }
 
 pub fn render(_ command: u32, _ schedule: u32, _ d: u32, _ i: u32) -> u32 uses (log: mut Log) {
@@ -113,6 +163,11 @@ pub fn render(_ command: u32, _ schedule: u32, _ d: u32, _ i: u32) -> u32 uses (
         else { emit(b"right nesting") }
         emit(b" from three shapes and 5,593 schedules per shape.")
     }
+    if d >= 2 && registers_at(command,schedule,0,i) {
+        emit(b" ")
+        node(0)
+        emit(b" class='inspect'>Explore the first four values per invocation &rarr;</button>")
+    }
     emit(b"</p><section><div class='ports'>")
     port(d, i, 0, graph_value(command, schedule, d, i, 4))
     port(d, i+32768, 1, graph_value(command, schedule, d, i, 5))
@@ -133,6 +188,9 @@ pub fn render(_ command: u32, _ schedule: u32, _ d: u32, _ i: u32) -> u32 uses (
     else { emit(b" &middot; Local butterfly ") }
     decimal(graph_value(command, schedule, d, i, 10))
     emit(b"</footer>")
+    if registers_at(command,schedule,d,i) {
+        register_view(d, graph_value(command,schedule,d,i,10))
+    }
     compare(command)
     0
 }

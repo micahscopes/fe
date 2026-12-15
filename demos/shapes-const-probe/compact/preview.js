@@ -32,7 +32,9 @@ async function startPreview() {
         const button=event.target.closest('button[data-event]')
         if(!button)return
         render(Number(button.dataset.event))
-        article.querySelector('[aria-current]')?.focus({preventScroll:true})
+        const inspect=button.closest('.pairs')||button.matches('.inspect')
+        const target=article.querySelector(inspect?'.pairs [aria-pressed=true]':'nav [aria-current]')
+        target?.focus({preventScroll:!inspect})
     })
     form.hidden=false
     render(Number(form.dataset.open))

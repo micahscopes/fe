@@ -35,6 +35,25 @@ const checkPreview = async html=>{
  if(buttons().length!==16)throw Error('layers')
  buttons()[0].click()
  if(doc.querySelectorAll('.port:disabled').length!==2)throw Error('source')
+ if(replay){
+  const slots=[16383,32767,32766,32767]
+  for(const j of [0,2,3,1]){
+   el('.pairs button[data-event="'+(24+j)+'"]').click()
+   const active=el('.pairs [aria-pressed=true]')
+   if(!active||Number(active.dataset.event)!==24+j||Number(el('input').value)!==slots[j]||
+      Number(el('nav [aria-current]').textContent)!==1+(j>>1)||
+      !el('footer').textContent.includes('Invocation 16383')||
+      !!active.querySelector('sup')!==(j===3))throw Error('register '+j)
+   if(doc.documentElement.scrollWidth>w)throw Error('register overflow')
+  }
+ }
+ buttons()[2].click()
+ if(el('.registers'))throw Error('unexpected register schedule')
+ if(replay || opt.value==='b65536@measured'){
+  el('.inspect').click()
+  if(doc.activeElement!==el('.pairs [aria-pressed=true]'))throw Error('register focus')
+ }else if(el('.inspect'))throw Error('wrong kernel link')
+ buttons()[0].click()
  for(let j=0;j<15;j++)el('.ports:last-child button:last-child').click()
  if(el('[aria-current]').textContent!=='16'||doc.querySelectorAll('.port:disabled').length!==2)throw Error('sink')
  for(let j=0;j<15;j++)el('.ports:first-child button:last-child').click()
