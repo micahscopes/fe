@@ -180,22 +180,60 @@ fn device_profile() {
 pub const fn segments<const D: usize, const K: usize>(
     _ widths: [usize; K], _ costs: [[u32; K]; D], _ boundary: u32,
 ) -> [usize; D] {
+    let hidden = Reader { visible: false, copyable: false, cost: 0 }
+    observed_segments<D, K>(widths, costs, boundary, [hidden; D]).next
+}
+
+/// A reader after a layer either needs an actual pass boundary or can
+/// consume a separately published copy. An unobserved layer costs nothing.
+pub struct Reader { pub visible: bool, pub copyable: bool, pub cost: u32 }
+impl Copy for Reader {}
+
+/// next retains the best first width for every suffix (zero if infeasible).
+/// publish describes only the chosen path from layer zero. A pass ending
+/// at a visible boundary already provides its value without an extra copy.
+pub struct Cover<const D: usize> {
+    pub next: [usize; D],
+    pub publish: [bool; D],
+    pub work: u64,
+    pub feasible: bool,
+}
+
+/// Offered kernels must support all permitted copies together. The caller
+/// accounts for storage and guarantees that copies have no aliases.
+/// Costs of distinct publications add. No observation can be bought away.
+pub const fn observed_segments<const D: usize, const K: usize>(
+    _ widths: [usize; K], _ costs: [[u32; K]; D], _ boundary: u32,
+    _ readers: [Reader; D],
+) -> Cover<D> {
     var next: [usize; D] = [0; D]
     var total: [u64; D] = [0; D]
-    // At most D edges. Each is bounded by two u32 costs.
-    if D > 0x7fffffff { return next }
+    var publish = [false; D]
+    // Each layer pays at most one u32 pass price and either a boundary
+    // or a copy. The same bound applies to every candidate suffix.
+    assert(D <= 0x7fffffff)
+    // A backward scan gives the nearest mandatory cut and suffix
+    // publication prices. Each candidate then takes constant work.
+    var limit = D
+    var copies: [u64; D] = [0; D]
     var i = D
     while i > 0 {
         i -= 1
+        let reader = readers[i]
+        if reader.visible && !reader.copyable { limit = i+1 }
+        let rest: u64 = if i+1 == D { 0 } else { copies[i+1] }
+        copies[i] = if reader.visible { rest + (reader.cost as u64) } else { rest }
         var k: usize = 0
         while k < K {
             let w = widths[k]
             let ns = costs[i][k]
-            if w != 0 && w <= D-i && ns != 0 {
+            if w != 0 && w <= limit-i && ns != 0 {
                 let end = i+w
                 if end == D || next[end] != 0 {
                     let tail: u64 = if end == D { 0 } else { total[end] + (boundary as u64) }
-                    let candidate = (ns as u64) + tail
+                    // The pass already returns its endpoint.
+                    let extra = copies[i] - copies[end-1]
+                    let candidate = (ns as u64) + tail + extra
                     if next[i] == 0 || candidate < total[i] ||
                         (candidate == total[i] && w < next[i]) {
                         total[i] = candidate
@@ -206,7 +244,18 @@ pub const fn segments<const D: usize, const K: usize>(
             k += 1
         }
     }
-    next
+    let feasible = D == 0 || next[0] != 0
+    if feasible {
+        while i < D {
+            let end = i + next[i]
+            while i+1 < end {
+                publish[i] = readers[i].visible
+                i += 1
+            }
+            i = end
+        }
+    }
+    Cover { next, publish, work: if D == 0 { 0 } else { total[0] }, feasible }
 }
 
 #[test]
@@ -313,4 +362,63 @@ pub const fn select_region<const N: usize>(_ budget: usize, _ regions: [Region; 
         i += 1
     }
     best
+}
+
+// Independent oracle. Each of three interior boundaries is hidden,
+// copyable or mandatory. Enumerate every cut mask in tie priority order.
+#[test]
+fn observed_covers() {
+    let hidden = Reader { visible: false, copyable: false, cost: 0 }
+    let forced = Reader { visible: true, copyable: false, cost: 0 }
+    let impossible = observed_segments<2, 1>([2], [[1],[0]], 0, [forced, hidden])
+    assert(!impossible.feasible && !impossible.publish[0])
+    for code in 0..27 {
+        var readers = [hidden; 4]
+        var digits = code
+        for j in 0..3 {
+            let kind = digits % 3
+            readers[j] = Reader { visible: kind != 0, copyable: kind == 1, cost: 2 }
+            digits = digits / 3
+        }
+        readers[3] = forced
+        for price in 0..6 {
+            let plan = observed_segments<4, 4>([4,3,2,1],
+                [[11,8,6,2],[0,8,6,2],[0,0,6,2],[0,0,0,2]], price.downcast_truncate(), readers)
+            var best: u64 = 0
+            var cuts: usize = 0
+            for m in 0..8 {
+                let mask: usize = 7-m
+                var work: u64 = 0
+                var legal = true
+                var width: usize = 0
+                for j in 0..4 {
+                    width += 1
+                    if j == 3 || (mask & (4 >> j)) != 0 {
+                        let cost: u64 = if width == 1 { 2 } else if width == 2 { 6 }
+                            else if width == 3 { 8 } else { 11 }
+                        work += cost
+                        if j != 3 { work += price.downcast_truncate() }
+                        width = 0
+                    } else if readers[j].visible {
+                        if !readers[j].copyable { legal = false }
+                        work += 2
+                    }
+                }
+                if legal && (best == 0 || work < best) {
+                    best = work
+                    cuts = mask
+                }
+            }
+            assert(plan.feasible && plan.work == best)
+            var start: usize = 0
+            for j in 0..4 {
+                let cut = j == 3 || (cuts & (4 >> j)) != 0
+                assert(plan.publish[j] == (!cut && readers[j].visible))
+                if cut {
+                    assert(plan.next[start] == j+1-start)
+                    start = j+1
+                }
+            }
+        }
+    }
 }
