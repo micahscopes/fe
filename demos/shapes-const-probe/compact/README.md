@@ -279,7 +279,7 @@ output before allowing navigation. Select a schedule, type a butterfly
 index or follow a port to a neighboring layer. The snapshot options
 require an additional visible result after the first layer.
 
-The Fe draw_graph export emits a bounded ASCII fragment through the Wasm
+The Fe graph_event export emits the index, a status line and a bounded ASCII fragment through the Wasm
 log effect. It owns the pass grouping, labels, SVG and destination links.
 The preview shell supplies styling and DOM events. The Fe generator emits
 five Wasm entries. Four combine placement and observation. The fifth
@@ -526,3 +526,24 @@ epoch and lease protocol. The native serial_queue test exercises 86
 submissions. Wasm checks cover exhaustion, malformed ranges and stale
 tickets. Browser instrumentation checks map ranges, release and early
 termination. The Lean certificates still cover the launch plans only.
+
+### Navigating the execution graph
+
+Fe owns the cursor and transition function. The host retains the opaque
+cursor word, forwards events and installs the returned frame. A layer
+jump preserves the butterfly index. Following a port uses the selected
+shape’s actual global slot. Switching profiles preserves the layer and
+index and recalculates the corresponding invocation or workgroup. This
+does not assert that intermediate values are equal between shapes.
+
+Events 0 through 15 select a layer. Events 16 through 19 follow the two
+inputs, sum and difference. Event 20 edits the index, 21 redisplays the
+selection and 22 opens the view. Invalid cursors, stale schedules and
+nonexistent neighbors return the failure sentinel with no frame.
+
+The native round_trip_ports test follows both result ports at each
+adjacent layer pair. Layer.followResult and Layer.followInput prove
+the round trips of the mathematical slot maps, including the recovered
+port. They do not prove the DOM adapter or the compiled Wasm. The
+browser checks the initial cursor, invalid edits, schedule changes and
+navigation in both directions at 360 and 900 pixels.

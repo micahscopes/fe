@@ -1548,3 +1548,31 @@ pub fn queue_resolve(_ state: u32, _ ticket: u32, _ fault: u32, _ guard: u32, _ 
     uses (log: mut std::wasm::Log) {
     queue_bridge::resolve(state, ticket, fault, guard, verified)
 }
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn graph_event(_ command: u32, _ schedule: u32, _ cursor: u32, _ event: u32, _ value: u32) -> u32
+    uses (log: mut std::wasm::Log) {
+    graph_view::update(command, schedule, cursor, event, value)
+}
+
+#[test]
+fn round_trip_ports() {
+    let command: u32 = 0xfffffff6
+    let word = browser_schedule(command)
+    for depth in 0..15 {
+        let d: u32 = depth.downcast_truncate()
+        for sample in 0..33 {
+            let i: u32 = ((sample*9973)%32768).downcast_truncate()
+            let cursor = d*32768+i
+            for side in 0..2 {
+                let k: u32 = side.downcast_truncate()
+                let slot = graph_value(command,word,d,i,2+k)
+                let next = graph_view::transition(command,word,cursor,18+k,0)
+                assert(next == (d+1)*32768 + slot%32768)
+                let back = graph_view::transition(command,word,next,16+slot/32768,0)
+                assert(back == cursor)
+            }
+        }
+    }
+}

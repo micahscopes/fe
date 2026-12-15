@@ -9,28 +9,30 @@ function fail(error) {
 async function startPreview() {
     if(!navigator.gpu) throw Error('Open in a secure browser with WebGPU.')
     const receipt=await runProfiles(assets,select.options)
-    let depth=8
-    function render(next=depth,index=input.valueAsNumber) {
-        if(!input.checkValidity()||!Number.isInteger(index)) return
+    let cursor=0
+    function render(event,value=0) {
         try {
-            const {command,schedule,steps}=receipt.setup[select.value]
-            article.innerHTML=receipt.draw(command,schedule,next,index)
-            depth=next
-            input.value=index
-            statusLine.textContent=steps.join(' + ')+' layers · '+steps.length+' passes · 65,536 outputs verified on 3 inputs'
+            const {command,schedule}=receipt.setup[select.value]
+            const frame=receipt.draw(command,schedule,cursor,event,value)
+            article.innerHTML=frame.html
+            input.value=frame.index
+            statusLine.textContent=frame.status
+            cursor=frame.next
         } catch(error) { fail(error) }
     }
-    input.addEventListener('change',()=>render())
-    form.addEventListener('submit',event=>{event.preventDefault();render()})
-    select.addEventListener('change',()=>render())
+    function edit(){
+        if(input.checkValidity()&&Number.isInteger(input.valueAsNumber))render(20,input.valueAsNumber)
+    }
+    input.addEventListener('change',edit)
+    form.addEventListener('submit',event=>{event.preventDefault();edit()})
+    select.addEventListener('change',()=>render(21))
     article.addEventListener('click',event=>{
-        const destination=event.target.closest('button[data-depth]')
-        if(!destination) return
-        if(!input.checkValidity()) input.value=destination.dataset.index
-        render(Number(destination.dataset.depth),Number(destination.dataset.index))
+        const button=event.target.closest('button[data-event]')
+        if(!button)return
+        render(Number(button.dataset.event))
         article.querySelector('[aria-current]')?.focus({preventScroll:true})
     })
     form.hidden=false
-    render()
+    render(22)
 }
 startPreview().catch(fail)

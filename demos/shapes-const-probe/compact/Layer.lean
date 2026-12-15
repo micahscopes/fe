@@ -480,3 +480,48 @@ end Layer
 #print axioms Layer.embedUpper
 #print axioms Layer.tileAtCut
 #print axioms Layer.tileResult
+
+namespace Layer
+
+/-- Following a result gives a consumer and one of its two input ports.
+    Following that input recovers the original producer and output port. -/
+theorem followResult (g groups i bit : Nat) (hg : 0 < g)
+    (hi : i < groups*g) (hb : bit < 2) :
+    let half := groups*g
+    let slot := dest g i bit
+    let consumer := slot%half
+    let port := slot/half
+    let source := consumer + port*half
+    consumer < half ∧ port < 2 ∧ undo g source = i ∧ source/g%2 = bit := by
+  intro half slot consumer port source
+  have hh : 0 < half := Nat.lt_of_le_of_lt (Nat.zero_le _) hi
+  have small : i%g + bit*g < 2*g := by
+    have r := Nat.mod_lt i hg
+    rcases (show bit = 0 ∨ bit = 1 by omega) with rfl | rfl <;> simp <;> omega
+  have lim := (Nat.div_lt_iff_lt_mul hg).mpr hi
+  have bound := Nat.mul_le_mul_right (2*g) lim
+  rw [Nat.succ_mul, show groups * (2*g) = 2*(groups*g) by ac_rfl] at bound
+  have hs : slot < 2*half := by unfold slot half dest; omega
+  have same : source = slot := by
+    unfold source consumer port
+    rw [Nat.mul_comm, Nat.mod_add_div]
+  rw [same]
+  exact ⟨Nat.mod_lt _ hh, (Nat.div_lt_iff_lt_mul hh).mpr hs, recover g i bit hg hb⟩
+
+/-- The reverse journey also retains the input port, including when
+    the chosen result crosses the midpoint of the array. -/
+theorem followInput (g half i port : Nat) (hg : 0 < g)
+    (hi : i < half) (hp : port < 2) :
+    let slot := i + port*half
+    let result := dest g (undo g slot) (slot/g%2)
+    result%half = i ∧ result/half = port ∧ slot < 2*half := by
+  intro slot result
+  unfold result
+  rw [destUndo _ _ hg]
+  have parts := digit half port i hi
+  unfold slot
+  rw [Nat.add_comm i]
+  exact ⟨parts.2, parts.1, (Nat.div_lt_iff_lt_mul (by omega : 0 < half)).mp (by rw [parts.1]; exact hp)⟩
+end Layer
+#print axioms Layer.followResult
+#print axioms Layer.followInput

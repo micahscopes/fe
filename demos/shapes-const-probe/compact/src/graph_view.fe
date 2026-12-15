@@ -16,24 +16,48 @@ fn decimal(_ n: u32) uses (log: mut Log) {
     }
 }
 
-fn node(_ depth: u32, _ index: u32) uses (log: mut Log) {
-    emit(b"<button type='button' data-depth='")
-    decimal(depth)
-    emit(b"' data-index='")
-    decimal(index)
+// A cursor names a butterfly, not a physical lane. A change of
+// schedule preserves the logical cursor and recomputes its placement.
+const HALF: u32 = 32768
+const INVALID: u32 = 0xffffffff
+
+fn predecessor(_ d: u32, _ slot: u32) -> u32 {
+    let bit: u32 = 1 << (d-1)
+    (d-1)*HALF + slot / (2*bit) * bit + slot%bit
+}
+
+// Events 0..15 select a layer, 16..19 follow a port, 20 edits
+// the index, 21 reprojects the cursor and 22 opens the view.
+pub fn transition(_ command: u32, _ schedule: u32, _ cursor: u32, _ event: u32, _ value: u32) -> u32 {
+    if cursor >= 16*HALF { return INVALID }
+    let d = cursor/HALF
+    let i = cursor%HALF
+    if graph_value(command,schedule,d,i,6) == INVALID { return INVALID }
+    if event < 16 { return event*HALF+i }
+    if event < 18 {
+        if d == 0 { return INVALID }
+        return predecessor(d,graph_value(command,schedule,d,i,event-16))
+    }
+    if event < 20 {
+        if d == 15 { return INVALID }
+        return (d+1)*HALF + graph_value(command,schedule,d,i,event-16)%HALF
+    }
+    if event == 20 && value < HALF { return d*HALF+value }
+    if event == 21 { return cursor }
+    if event == 22 { return 8*HALF+137 }
+    INVALID
+}
+
+fn node(_ event: u32) uses (log: mut Log) {
+    emit(b"<button type='button' data-event='")
+    decimal(event)
     emit(b"'")
 }
 
-// An input slot was created by removing the preceding frequency bit.
-// A result slot is consumed by folding the two halves together.
 fn port(_ d: u32, _ slot: u32, _ edge: u32, _ exponent: u32) uses (log: mut Log) {
     let input = edge < 2
-    if input && d > 0 {
-        let bit: u32 = 1 << (d-1)
-        node(d-1, slot / (2*bit) * bit + slot%bit)
-    } else if !input && d < 15 {
-        node(d+1, slot%32768)
-    } else { emit(b"<button type='button' disabled") }
+    if (input && d > 0) || (!input && d < 15) { node(16+edge) }
+    else { emit(b"<button type='button' disabled") }
     emit(b" class='port'><small>")
     if input { emit(b"Input") }
     else if edge == 2 { emit(b"Sum") }
@@ -66,7 +90,7 @@ pub fn render(_ command: u32, _ schedule: u32, _ d: u32, _ i: u32) -> u32 uses (
         emit(b"'>")
         var j: u32 = 0
         while j < count {
-            node(start+j, i)
+            node(start+j)
             if d == start+j { emit(b" aria-current='step'") }
             emit(b">")
             decimal(start+j+1)
@@ -107,4 +131,28 @@ pub fn render(_ command: u32, _ schedule: u32, _ d: u32, _ i: u32) -> u32 uses (
     decimal(graph_value(command, schedule, d, i, 10))
     emit(b"</footer>")
     0
+}
+
+// Output is the index, a zero-terminated ASCII status, then the frame.
+pub fn update(_ command: u32, _ schedule: u32, _ cursor: u32, _ event: u32, _ value: u32) -> u32
+    uses (log: mut Log) {
+    let next = transition(command,schedule,cursor,event,value)
+    if next == INVALID { return INVALID }
+    let index = next%HALF
+    log_u64(index as u64)
+    var start: u32 = 0
+    var count: u32 = 0
+    while start < 16 {
+        let width = graph_value(command,schedule,start,index,8)
+        if count != 0 { emit(b" + ") }
+        decimal(width)
+        start += width
+        count += 1
+    }
+    emit(b" layers / ")
+    decimal(count)
+    emit(b" passes / 65,536 outputs verified on 3 inputs")
+    log_u64(0)
+    let _ = render(command,schedule,next/HALF,index)
+    next
 }

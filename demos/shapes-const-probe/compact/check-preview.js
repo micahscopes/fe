@@ -9,16 +9,22 @@ const checkPreview = async html=>{
  for(let j=0;j<120;j++){await sleep(100);if(frame.contentDocument.querySelector('footer')||frame.contentDocument.querySelector('#status')?.textContent.startsWith('Unable')) break}
  const doc=frame.contentDocument, el=q=>doc.querySelector(q)
  if(!el('footer'))throw Error(el('#status')?.textContent||'no frame')
+ if(el('[aria-current]').textContent!=='9'||el('input').value!=='137')throw Error('initial cursor')
  const results=[]
  for(const w of [900,360]){
  frame.style.width=w+'px';await sleep(100)
  for(const opt of el('select').options){
+ const prior=[el('[aria-current]').textContent,el('input').value]
  el('select').value=opt.value;el('select').dispatchEvent(new Event('change'))
+ if(el('[aria-current]').textContent!==prior[0]||el('input').value!==prior[1])throw Error('cursor moved')
  const replay=opt.dataset.entry==='rtx_replay'
  if(replay && (!el('.note').textContent.includes('selected the bush') ||
     !el('#status').textContent.startsWith('2 + 7 + 7 layers')))throw Error('wrong replay')
  const expected=replay?3:opt.value.includes('exposed')?(opt.value.startsWith('cached')?4:9):(opt.value.startsWith('cached')?3:8)
  if(doc.querySelectorAll('.pass').length!==expected)throw Error('passes '+el('#status').textContent)
+ const before=el('article').innerHTML
+ el('input').value=32768;el('input').dispatchEvent(new Event('change'))
+ if(before!==el('article').innerHTML)throw Error('invalid edit changed view')
  el('input').value=32767;el('input').dispatchEvent(new Event('change'))
  const buttons=()=>[...doc.querySelectorAll('nav button')]
  if(buttons().length!==16)throw Error('layers')

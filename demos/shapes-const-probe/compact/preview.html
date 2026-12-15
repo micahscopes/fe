@@ -28,9 +28,9 @@ footer{text-align:center;padding:14px 0;font:14px/1.8 ui-monospace,monospace}asi
 <p>Explore a 65,536-point number-theoretic transform. Each butterfly combines two weighted inputs into a sum and a difference.</p>
 <form hidden>
 <label>Execution<select id="profile"><option data-entry="cached_private" value="cached@measured">Cooperative</option><option data-entry="cached_visible" value="cached@exposed">Cooperative + snapshot</option><option data-entry="local_private" value="b65536@measured">Private</option><option data-entry="local_visible" value="b65536@exposed">Private + snapshot</option><option data-entry="rtx_replay" value="rtx@replay">RTX schedule replay</option></select></label>
-<label>Butterfly index<input id="index" type="number" min="0" max="32767" value="137" required></label>
+<label>Butterfly index<input id="index" type="number" min="0" max="32767" required></label>
 </form>
-<div id="status" role="status">Running four schedules and checking every output…</div>
+<div id="status" role="status">Running five schedules and checking every output…</div>
 <article></article>
 <aside>Choose a layer or follow an input or output to its neighbor. Slot numbers start at zero. The exponent on each input gives the power of the transform root used as its weight.</aside>
 </main>

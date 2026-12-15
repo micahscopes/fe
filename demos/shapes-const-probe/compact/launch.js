@@ -10,11 +10,14 @@ async function runProfiles(assets,options) {
             words.push(Number(x))
         }
     }})
-    const draw=(command,schedule,depth,index)=>{
+    const draw=(command,schedule,cursor,event,value)=>{
         words=[]
-        if(fe.draw_graph(command,schedule,depth,index)!==0 || words.length>16384 ||
-            words.some(x=>x>127)) throw Error('Invalid graph frame.')
-        return String.fromCharCode(...words)
+        const next=fe.graph_event(command,schedule,cursor,event,value)>>>0
+        const sep=words.indexOf(0,1)
+        if(next===0xffffffff||words.length>16384||sep<2||sep===words.length-1||
+            words.slice(1).some(x=>x>127))throw Error('Invalid graph frame.')
+        return {next,index:words[0],status:String.fromCharCode(...words.slice(1,sep)),
+            html:String.fromCharCode(...words.slice(sep+1))}
     }
     const adapter=await navigator.gpu.requestAdapter()
     if(!adapter) throw Error('No WebGPU adapter available.')

@@ -99,6 +99,14 @@ function lowerBounds(costs,gap,visible){
 for(const [entry,name] of Object.entries({cached_private:'cached@measured',cached_visible:'cached@exposed',
         local_private:'b65536@measured',local_visible:'b65536@exposed',rtx_replay:'rtx@replay'})){
     const {command,schedule,steps}=setup[name]
+    for(const [cursor,event,value,word] of [
+        [0,16,0,schedule],[15*32768,19,0,schedule],[0,20,32768,schedule],
+        [16*32768,21,0,schedule],[0,23,0,schedule],[0,22,0,schedule^1]
+    ]){
+        log=[]
+        assert.equal(fe.graph_event(command,word,cursor,event,value)>>>0,0xffffffff)
+        assert.deepEqual(log,[])
+    }
     const [count,init]=call(entry,0,-1)
     assert.deepEqual(init,[command,65536,512])
     assert.equal(count,steps.length)
