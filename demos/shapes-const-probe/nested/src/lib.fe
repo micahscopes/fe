@@ -391,3 +391,193 @@ fn joint_choices() {
         }
     }
 }
+
+// Field::inv maps zero to zero. Replace zeros by the multiplicative
+// identity during the scan so every prefix and the total are invertible.
+fn units<K: Field>(_ xs: [K; 16]) -> [K; 16] {
+    var safe = xs
+    for i in 0..16 {
+        if xs[i] == K::zero() { safe[i] = K::one() }
+    }
+    safe
+}
+
+// Before visiting i, carry is the inverse product through i inclusive.
+// Removing the exclusive prefix gives inv(xs[i]). Multiplying by
+// safe[i] then restores the invariant for i-1.
+fn distribute<K: Field>(_ xs: [K; 16], _ safe: [K; 16], _ before: [K; 16], _ total: K) -> [K; 16] {
+    var carry = total.inv()
+    var result = [K::zero(); 16]
+    var i: usize = 16
+    while i > 0 {
+        i -= 1
+        let value = carry * before[i]
+        if xs[i] != K::zero() { result[i] = value }
+        carry = carry * safe[i]
+    }
+    result
+}
+
+fn invert_scan<K: Field>(_ xs: [K; 16], _ depth: usize) -> [K; 16] {
+    let safe = units<K>(xs)
+    let (before, total) = blocked_scan<K, structure::Product>(safe, depth)
+    distribute<K>(xs, safe, before, total)
+}
+
+// The storage model charges one live field value per slot of the scan.
+// The reverse sweep uses 32 products. BabyBear pow_by squares once per
+// bit and multiplies once per set bit of p-2.
+const fn inversion_region(_ depth: usize, _ fixed: usize) -> Region {
+    let width: usize = 1 << depth
+    let blocks = 16/width
+    Region { depth, live: width, uses_per_run: fixed + 32 + blocks, overhead: 8*blocks }
+}
+
+const fn inversion_plan(_ words: usize) -> Plan {
+    var exponent: usize = 2013265919
+    var uses_inv: usize = 0
+    while exponent != 0 {
+        uses_inv += 1 + exponent%2
+        exponent /= 2
+    }
+    let fixed = 32 + uses_inv
+    with (Options = Products {}) {
+        select_region<3>(words, [
+            inversion_region(1, fixed), inversion_region(2, fixed), inversion_region(4, fixed),
+        ])
+    }
+}
+const INV_S: Plan = inversion_plan(10)
+const INV_M: Plan = inversion_plan(24)
+const INV_L: Plan = inversion_plan(96)
+static_assert(inversion_plan(9).depth == 0)
+static_assert(INV_S.depth == 1 && INV_S.variant == 0)
+static_assert(INV_M.depth == 2 && INV_M.variant == 1)
+static_assert(INV_L.depth == 4 && INV_L.variant == 1)
+
+fn inversion_law<S: * -> * + Container + Index, K: Field>(_ xs: [K; 16], _ depth: usize) {
+    let safe = units<K>(xs)
+    let (prefix, total) = S::lscan<structure::Product, K>(from_array<S, K, 16>(safe))
+    let shaped = distribute<K>(xs, safe, to_array<S, K, 16>(prefix), total)
+    let actual = invert_scan<K>(xs, depth)
+    for i in 0..16 {
+        let expected = xs[i].inv()
+        assert(shaped[i] == expected && actual[i] == expected)
+    }
+}
+
+fn inversion_cases<K: Field>(_ depth: usize) {
+    for hole in 0..19 {
+        var xs = [K::zero(); 16]
+        for i in 0..16 {
+            if hole != 16 && hole != i && (hole != 17 || i%2 == 1) {
+                xs[i] = K::from_size(i+1)
+            }
+        }
+        inversion_law<LPow<Pair,4>, K>(xs,depth)
+        inversion_law<RPow<Pair,4>, K>(xs,depth)
+        inversion_law<Bush<2>, K>(xs,depth)
+    }
+}
+
+#[test]
+fn batch_inversion() {
+    inversion_cases<structure::F17U32>(2)
+    inversion_cases<BabyBear31<<Product<{INV_S.variant}> as Select>::Provider>>(INV_S.depth)
+    inversion_cases<BabyBear31<<Product<{INV_M.variant}> as Select>::Provider>>(INV_M.depth)
+    inversion_cases<BabyBear31<<Product<{INV_L.variant}> as Select>::Provider>>(INV_L.depth)
+}
+
+#[cfg(target = "gpu")]
+fn inverse_rows<K: Field<Rep = u32>, const D: usize>() uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>,
+) {
+    let row = at.global_x() as usize
+    if row < src.len()/16 {
+        var xs = [K::zero(); 16]
+        for i in 0..16 { xs[i] = K::from_rep(src.load(16*row+i)) }
+        let ys = invert_scan<K>(xs, D)
+        for i in 0..16 { dst.store(16*row+i, ys[i].to_rep()) }
+    }
+}
+
+#[cfg(target = "gpu")]
+pub fn inverse_tight() uses (at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>) {
+    inverse_rows<BabyBear31<<Product<{INV_S.variant}> as Select>::Provider>, {INV_S.depth}>()
+}
+
+#[cfg(target = "gpu")]
+pub fn inverse_roomy() uses (at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>) {
+    inverse_rows<BabyBear31<<Product<{INV_L.variant}> as Select>::Provider>, {INV_L.depth}>()
+}
+
+// One inversion per element, same limb implementation as inverse_roomy.
+#[cfg(target = "gpu")]
+pub fn inverse_direct() uses (at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>) {
+    let i = at.global_x() as usize
+    if i < src.len() {
+        dst.store(i, LargeField::from_rep(src.load(i)).inv().to_rep())
+    }
+}
+
+// Compare against all six combined implementations without using the
+// planner's region formula. The fixed exponent has 31 bits, 30 set.
+#[test]
+fn inverse_menu() {
+    for budget in 0..98 {
+        let actual = inversion_plan(budget)
+        var best: usize = 0
+        var chosen: usize = 0
+        for candidate in 0..6 {
+            let v = candidate%2
+            let index = candidate/2
+            let live = [2,4,16][index]
+            let uses_count = [133,129,126][index]
+            let cost = uses_count*(4-v) + [64,32,8][index]
+            if live*(5+v) <= budget && (best == 0 || cost < best) {
+                best = cost
+                chosen = candidate
+            }
+        }
+        assert(best == actual.cost)
+        if best == 0 { assert(actual.depth == 0) }
+        else { assert(actual.variant == chosen%2 && actual.depth == 1 << (chosen/2)) }
+    }
+}
+
+// Wasm comparison uses the same selected field and one call per full
+// array. Emit every result so the caller can check outside the timer.
+#[cfg(target = "wasm")]
+fn compare_inverses<K: Field<Rep = u32>, const D: usize>(_ input: std::wasm::HostText) -> u32
+    uses (log: mut std::wasm::Log) {
+    if input.len() == 0 || input.len()%64 != 0 { return 1 }
+    let bytes = input.copy()
+    for row in 0..((input.len() as usize)/64) {
+        var xs = [K::zero(); 16]
+        for i in 0..16 {
+            let j = row*64 + 4*i
+            let x = (bytes.byte_at(j) as u32) | ((bytes.byte_at(j+1) as u32)<<8)
+                | ((bytes.byte_at(j+2) as u32)<<16) | ((bytes.byte_at(j+3) as u32)<<24)
+            xs[i] = K::from_rep(x)
+        }
+        if D == 0 {
+            for i in 0..16 { std::wasm::log_u64(xs[i].inv().to_rep() as u64) }
+        } else {
+            let ys = invert_scan<K>(xs, D)
+            for i in 0..16 { std::wasm::log_u64(ys[i].to_rep() as u64) }
+        }
+    }
+    0
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn direct_cpu(_ input: std::wasm::HostText) -> u32 uses (log: mut std::wasm::Log) {
+    compare_inverses<LargeField, 0>(input)
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn batch_cpu(_ input: std::wasm::HostText) -> u32 uses (log: mut std::wasm::Log) {
+    compare_inverses<BabyBear31<<Product<{INV_L.variant}> as Select>::Provider>, {INV_L.depth}>(input)
+}

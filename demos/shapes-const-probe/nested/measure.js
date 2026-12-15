@@ -1,6 +1,7 @@
 // DevTools measurement fixture only. Supply emitted WGSL by entry name.
 // Every sample uploads inputs and reads all outputs, status, guard and timestamps.
 async function measure(shaders, counts = [1, 64, 1024, 4096], repeats = 11) {
+    const inverse = Object.keys(shaders).every(name => name.startsWith('inverse_'))
     const adapter = await navigator.gpu.requestAdapter()
     const device = await adapter.requestDevice({requiredFeatures: ['timestamp-query']})
     const {vendor, architecture} = adapter.info
@@ -33,7 +34,14 @@ async function measure(shaders, counts = [1, 64, 1024, 4096], repeats = 11) {
             const words = 16*count, bytes = 4*words
             const xs = Uint32Array.from({length: words}, (_, i) =>
                 (Math.imul(i+1, 2654435761) ^ (i>>3)) >>> 0)
-            const want = Uint32Array.from(xs, (_, i) => {
+            if (inverse) {
+                xs[0] = 0
+                xs[1] = Number(p)
+                xs[2] = 0xffffffff
+                for (let i = 31; i < words; i += 47) xs[i] = 0
+            }
+            const want = Uint32Array.from(xs, (x, i) => {
+                if (inverse) return Number(power(BigInt(x), p-2n))
                 let sum = 0n
                 for (let j=0; j<16; j++) sum += BigInt(xs[(i & ~15)+j])*factors[(i%16)*16+j]
                 return Number(sum%p)
@@ -63,7 +71,7 @@ async function measure(shaders, counts = [1, 64, 1024, 4096], repeats = 11) {
                     pass.setPipeline(pipelines[name])
                     pass.setBindGroup(0,groups[i][0])
                     pass.setBindGroup(1,groups[i][1])
-                    pass.dispatchWorkgroups(Math.ceil(count/64))
+                    pass.dispatchWorkgroups(Math.ceil((name === 'inverse_direct' ? words : count)/64))
                     pass.end()
                     enc.resolveQuerySet(queries,0,2,times,0)
                     enc.copyBufferToBuffer(times,0,read,0,16)

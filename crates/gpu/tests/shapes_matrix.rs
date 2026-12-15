@@ -625,3 +625,55 @@ pub fn early(_ step: u32, _ lane: u32, _ a: u32, _ b: u32) -> [u32; 4] {
         }
     });
 }
+
+#[test]
+fn nested_inverse() {
+    let dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demos/shapes-const-probe/nested");
+    let url = Url::from_directory_path(dir.canonicalize().unwrap()).unwrap();
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Gpu);
+    assert!(!init_ingot(&mut db, &url));
+    let ingot = db.workspace().containing_ingot(&db, url).unwrap();
+    let diags = db.run_on_ingot(ingot);
+    assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
+    const P: u32 = 2_013_265_921;
+    let mut input = vec![0; 16];
+    input.extend([0, P, 2 * P, u32::MAX, P - 1, P + 1, 1, 2].repeat(2));
+    for hole in 0..=16 {
+        input.extend((0..16).map(|i| if i == hole { 0 } else { P - i - 1 }));
+    }
+    for name in ["inverse_tight", "inverse_roomy", "inverse_direct"] {
+        let entry = find_func(&db, ingot.root_mod(&db), name).unwrap();
+        let stage = lower_function(&db, entry).unwrap_or_else(|d| panic!("{name}: {d}"));
+        let (wgsl, _) = wgsl_roundtrip(&stage.module);
+        let buffers = BTreeMap::from([(0, input.clone()), (1, vec![POISON; input.len() + 1])]);
+        let groups = if name == "inverse_direct" { 5 } else { 1 };
+        let mut state = StageState {
+            buffers: buffers.clone(),
+            global_x: 0,
+        };
+        let dispatch = run_dispatch(&stage.module, stage.root, &mut state, groups * WORKGROUP_SIZE)
+            .unwrap();
+        let gpu = device::run_stage(&wgsl, &buffers, 1, groups, true);
+        assert_eq!(dispatch, Dispatch::Completed);
+        assert_eq!(gpu.status, Some(0));
+        assert_eq!(state.buffers[&1], gpu.output);
+        assert_eq!(gpu.output[input.len()], POISON);
+        for (&x, &y) in input.iter().zip(&gpu.output) {
+            assert!(y < P);
+            if x % P == 0 {
+                assert_eq!(y, 0);
+            } else {
+                assert_eq!(u64::from(x) * u64::from(y) % u64::from(P), 1);
+            }
+        }
+        if let Some(dir) = common::out_dir() {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.wgsl")), &wgsl).unwrap();
+        }
+        println!("{name} {} bytes on {}", wgsl.len(), gpu.adapter);
+    }
+}
