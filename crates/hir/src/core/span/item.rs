@@ -409,10 +409,7 @@ define_lazy_span_node!(LazyImplItemListSpan, ast::ImplItemList,);
 
 impl<'db> LazyImplItemListSpan<'db> {
     pub fn assoc_const(mut self, idx: usize) -> LazyTraitConstSpan<'db> {
-        use crate::{
-            hir_def::scope_graph::DeclarationElement,
-            span::transition::{LazyArg, LazyTransitionFn, ResolvedOrigin},
-        };
+        use crate::span::transition::{LazyArg, LazyTransitionFn, ResolvedOrigin};
         use parser::ast::prelude::*;
 
         fn f(origin: ResolvedOrigin, arg: LazyArg) -> ResolvedOrigin {
@@ -437,7 +434,7 @@ impl<'db> LazyImplItemListSpan<'db> {
 
         let lazy_transition = LazyTransitionFn {
             f,
-            arg: LazyArg::DeclarationElement(DeclarationElement::Recv(idx)),
+            arg: LazyArg::Idx(idx),
         };
         self.0.push(lazy_transition);
         LazyTraitConstSpan(self.0)
@@ -509,7 +506,7 @@ impl<'db> LazyTraitItemListSpan<'db> {
 
         let lazy_transition = LazyTransitionFn {
             f,
-            arg: LazyArg::DeclarationElement(DeclarationElement::Recv(idx)),
+            arg: LazyArg::Idx(idx),
         };
         self.0.push(lazy_transition);
         LazyTraitTypeSpan(self.0)
@@ -541,7 +538,7 @@ impl<'db> LazyTraitItemListSpan<'db> {
 
         let lazy_transition = LazyTransitionFn {
             f,
-            arg: LazyArg::DeclarationElement(DeclarationElement::Recv(idx)),
+            arg: LazyArg::Idx(idx),
         };
         self.0.push(lazy_transition);
         LazyTraitConstSpan(self.0)
@@ -574,7 +571,7 @@ impl<'db> LazyTraitItemListSpan<'db> {
 
         let lazy_transition = LazyTransitionFn {
             f,
-            arg: LazyArg::DeclarationElement(DeclarationElement::Recv(idx)),
+            arg: LazyArg::Idx(idx),
         };
         self.0.push(lazy_transition);
         LazyTraitUsesSpan(self.0)
@@ -615,7 +612,7 @@ impl<'db> LazyTraitUsesSpan<'db> {
 
         self.0.push(LazyTransitionFn {
             f,
-            arg: LazyArg::DeclarationElement(DeclarationElement::Recv(idx)),
+            arg: LazyArg::Idx(idx),
         });
         LazyUsesParamSpan(self.0)
     }
