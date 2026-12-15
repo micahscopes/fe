@@ -64,3 +64,16 @@ commands return packed CTFE choices through the same setup stage.
 Save those receipts as interval-measured.json and interval-sensitivity.json
 and rerun the oracle. Test the resulting schedules on varied inputs with
 scaling false. The diagnostic runner checks every output and every fault.
+
+## Observe a selected cut at execution
+
+Run `cargo test --locked --profile test-release -p fe-gpu --test shapes_matrix witnessed_cuts -- --nocapture` with software Vulkan (llvmpipe). Four generated entries specialize the same 16-point bush. CTFE prices two single layers at 3 units each plus a boundary price. A joined pair costs 9 in private or 10 with publication. The latter is a synthetic extension of the [two-way model](https://github.com/fe-lang/sonatina-verification/blob/ae289d2901a1506938e2b80a93e44dbc114da61d/docs/notes/fe-scheduling.md). The final pair stays fused in every case.
+
+| Entry | Boundary price | Reader of the first result | Expected completed layers |
+|---|---:|---|---|
+| split16 | 3 | None, tie favors split | 1, 2, 4 |
+| private16 | 4 | None | 2, 4 |
+| observed16 | 5 | Requires a separate pass result | 1, 2, 4 |
+| publish16 | 5 | Can consume a copy alongside the second result | 2, 4 |
+
+The caller binds separate input and output buffers. One command word gives the starting layer. Words 0 through 15 of the output hold the next state, 16 through 31 hold the optional first-layer copy, 32 gives the next layer and 33 is a guard. A successful completion status is required before reading any result. The test follows the returned layer, checks every published value, checks untouched words and compares the final vector with a direct integer transform. This is a diagnostic protocol. It does not check arbitrary runtime aliasing or prove that the device compiler kept intermediate values in registers.

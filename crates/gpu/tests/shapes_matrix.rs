@@ -380,3 +380,67 @@ fn compact_ntt_products() {
         println!("{name} {} bytes, three verified products", wgsl.len());
     }
 }
+
+#[test]
+fn witnessed_cuts() {
+    let dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demos/shapes-const-probe/compact");
+    let url = Url::from_directory_path(dir.canonicalize().unwrap()).unwrap();
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Gpu);
+    assert!(!init_ingot(&mut db, &url));
+    driver::generation::prepare_ingots(&mut db, std::slice::from_ref(&url)).unwrap();
+    let ingot = db.workspace().containing_ingot(&db, url).unwrap();
+    let diags = db.run_on_ingot(ingot);
+    assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
+    let input: Vec<u32> = (1..=16u32).map(|i| i.wrapping_mul(2654435761)).collect();
+    let p = 2_013_265_921u64;
+    let expected = direct_sum(&input, p as u32, 31);
+    let mut first = Vec::new();
+    for i in 0..8 {
+        let a = u64::from(input[i]) % p;
+        let b = u64::from(input[i + 8]) % p;
+        first.extend([((a + b) % p) as u32, ((a + p - b) % p) as u32]);
+    }
+    let mut shared = None;
+    for name in ["split16", "private16", "publish16", "observed16"] {
+        let entry = find_func(&db, ingot.root_mod(&db), name).unwrap();
+        let stage = lower_function(&db, entry).unwrap_or_else(|d| panic!("{name}: {d}"));
+        let (wgsl, _) = wgsl_roundtrip(&stage.module);
+        let mut values = input.clone();
+        let mut trace = vec![0];
+        while *trace.last().unwrap() < 4 {
+            let start = *trace.last().unwrap();
+            let buffers = BTreeMap::from([(0, values), (1, vec![POISON; 34]), (2, vec![start])]);
+            let (state, dispatch, gpu) = run(&stage, &wgsl, buffers);
+            assert_eq!(dispatch, Dispatch::Completed);
+            assert_eq!(gpu.status, Some(0));
+            assert_eq!(gpu.output, state.buffers[&1]);
+            assert_eq!(gpu.output[33], POISON);
+            let end = gpu.output[32];
+            assert!(start < end && end <= 4);
+            trace.push(end);
+            values = gpu.output[..16].to_vec();
+            if end == 1 {
+                assert_eq!(values, first);
+            }
+            if end == 2 {
+                assert_eq!(&values, shared.get_or_insert_with(|| values.clone()));
+            }
+            if name == "publish16" && start == 0 {
+                assert_eq!(gpu.output[16..32], first);
+            } else {
+                assert_eq!(gpu.output[16..32], [POISON; 16]);
+            }
+        }
+        if matches!(name, "split16" | "observed16") {
+            assert_eq!(trace, [0, 1, 2, 4]);
+        } else {
+            assert_eq!(trace, [0, 2, 4]);
+        }
+        assert_eq!(values, expected);
+        println!("{name} completed layers {trace:?}");
+    }
+}

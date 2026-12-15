@@ -292,7 +292,7 @@ fn factor(_ root: K, _ exponent: usize) -> K uses (params: ReadBuffer<2, u32>) {
 // The final optional word of the table selects a legal cut. One
 // invocation owns a complete independent subgraph for the whole pass.
 #[cfg(target = "gpu")]
-fn fused<const D: usize, const R: usize>(_ layers: [Layer; D], _ start: usize, _ i: usize, _ root: K) uses (
+fn fused<const D: usize, const R: usize, const PUBLISH: usize>(_ layers: [Layer; D], _ start: usize, _ i: usize, _ root: K) uses (
     src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) {
     let stride: usize = (1 << D) / R
@@ -312,6 +312,13 @@ fn fused<const D: usize, const R: usize>(_ layers: [Layer; D], _ start: usize, _
                 let target = insert_digit(k, step, 1, 0)
                 ys[target] = a + b
                 ys[target+width] = a - b
+            }
+            // Forward locally and independently satisfy a promised reader.
+            if PUBLISH == 1 && step == 0 {
+                for k in 0..R {
+                    let addr = digit_slot(i, stride, start, 1, k)
+                    dst.store((1 << D) + addr, ys[k].residue())
+                }
             }
             xs = ys
             step += 1
@@ -364,11 +371,55 @@ fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32, _ policy: Ch
                 dst.store(s, (a + b).residue())
                 dst.store(t, (a - b).residue())
             }
-        } else if radix == 4 { fused<D, 4>(layers, op as usize, i, root) }
+        } else if radix == 4 { fused<D, 4, 0>(layers, op as usize, i, root) }
         else {
             assert(radix == 16)
-            fused<D, 16>(layers, op as usize, i, root)
+            fused<D, 16, 0>(layers, op as usize, i, root)
         }
+    }
+}
+
+// The first two layers of a bush, with a possible external reader of
+// the first result. Forwarding with publication costs one extra unit.
+// Zero in the cost table excludes an unavailable implementation.
+struct FirstPair { width: usize, publish: usize }
+const fn first_pair(_ boundary: u32, _ observed: bool, _ can_publish: bool) -> FirstPair {
+    let joined: u32 = if !observed { 9 } else if can_publish { 10 } else { 0 }
+    let width = segments<2, 2>([1, 2], [[3, joined], [3, 0]], boundary)[0]
+    FirstPair { width, publish: if observed && width == 2 { 1 } else { 0 } }
+}
+const TIE: FirstPair = first_pair(3, false, false)
+const PRIVATE: FirstPair = first_pair(4, false, false)
+const OBSERVED: FirstPair = first_pair(5, true, false)
+const FORWARD: FirstPair = first_pair(5, true, true)
+static_assert(first_pair(2, false, false).width == 1)
+static_assert(TIE.width == 1 && TIE.publish == 0)
+static_assert(PRIVATE.width == 2 && PRIVATE.publish == 0)
+static_assert(OBSERVED.width == 1 && OBSERVED.publish == 0)
+static_assert(FORWARD.width == 2 && FORWARD.publish == 1)
+const W16: u32 = babybear_root<16>()
+
+// Caller supplies disjoint input and output storage. The first 16 words
+// hold the pass result, the next 16 hold an optional publication, and
+// word 32 names the next layer. Only a completed pass may be consumed.
+#[cfg(target = "gpu")]
+fn witnessed<const CUT: usize, const KEEP: usize>() uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
+) {
+    let layer_word = params.load(0)
+    let start = layer_word as usize
+    assert(params.len() == 1 && (start == 0 || (CUT == 1 && start == 1) || start == 2))
+    let i = at.global_x() as usize
+    let root = K::from_rep(W16)
+    if start == 2 {
+        fused<4, 4, 0>(B, start, i, root)
+        if i == 0 { dst.store(32, 4) }
+    } else if CUT == 2 {
+        fused<4, 4, KEEP>(B, start, i, root)
+        if i == 0 { dst.store(32, 2) }
+    } else {
+        fused<4, 2, 0>(B, start, i, root)
+        if i == 0 { dst.store(32, layer_word + 1) }
     }
 }
 
@@ -400,7 +451,12 @@ impl Generate for Family {
         let mm = stage_entry(ident_of(b"poly_mm"), quote { product_batch<{ MM[0] }, { MM[1] }, { MM[2] }>() })
         let mc = stage_entry(ident_of(b"poly_mc"), quote { product_batch<{ MC[0] }, { MC[1] }, { MC[2] }>() })
         let cc = stage_entry(ident_of(b"poly_cc"), quote { product_batch<{ CC[0] }, { CC[1] }, { CC[2] }>() })
-        append(transforms, append(mm, append(mc, cc)))
+        let split = stage_entry(ident_of(b"split16"), quote { witnessed<{ TIE.width }, { TIE.publish }>() })
+        let private = stage_entry(ident_of(b"private16"), quote { witnessed<{ PRIVATE.width }, { PRIVATE.publish }>() })
+        let kept = stage_entry(ident_of(b"publish16"), quote { witnessed<{ FORWARD.width }, { FORWARD.publish }>() })
+        let blocked = stage_entry(ident_of(b"observed16"), quote { witnessed<{ OBSERVED.width }, { OBSERVED.publish }>() })
+        let checks = append(append(split, private), append(kept, blocked))
+        append(checks, append(transforms, append(mm, append(mc, cc))))
     }
 }
 
