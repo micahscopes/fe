@@ -1664,6 +1664,12 @@ pub fn encode_pass(_ pipeline: u32, _ extent: u32) -> u32 uses (log: mut std::wa
 
 #[cfg(target = "wasm")]
 #[unsafe(export)]
+pub fn device_step(_ state: u32, _ success: u32) -> u32 {
+    device_bridge::advance(state, success)
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
 pub fn pipeline_batch() -> u32 uses (log: mut std::wasm::Log) {
     pipeline_bridge::issue()
 }

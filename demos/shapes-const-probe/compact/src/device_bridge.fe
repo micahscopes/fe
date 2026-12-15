@@ -1,0 +1,82 @@
+// One run owns at most one adapter, device and validation scope.
+// Omitting both optional request descriptors selects browser defaults.
+use core::meta::{Code, Generate, Item, append, ident}
+use core::result::Result
+use ctfe_lexer::{parse_webidl, span_eq_bytes, IdlInterface, IdlTypeKind, ParseError}
+
+pub struct DeviceBindings {}
+
+const fn bind<const L: usize>(_ src: [u8; L]) -> Code<Item> {
+    let parsed: Result<ParseError, IdlInterface<1,1,1>> = parse_webidl<L,64,1,1,1>(src)
+    let iface = match parsed {
+        Result::Ok(value) => value,
+        Result::Err(_) => { panic() },
+    }
+    assert(iface.op_count == 1 && iface.attr_count == 0 && iface.const_count == 0)
+    let op = iface.operations[0]
+    assert(!op.is_static && !op.return_ty.nullable)
+    let method = ident(src, op.name.start, op.name.end())
+    if span_eq_bytes(src, iface.name, b"GPU") {
+        assert(span_eq_bytes(src, op.name, b"requestAdapter") && op.param_count == 0)
+        assert(span_eq_bytes(src, op.return_ty.span, b"Promise<GPUAdapter?>"))
+        return quote { pub fn ${method}() -> u32 { 1 } }
+    }
+    if span_eq_bytes(src, iface.name, b"GPUAdapter") {
+        assert(span_eq_bytes(src, op.name, b"requestDevice") && op.param_count == 0)
+        assert(span_eq_bytes(src, op.return_ty.span, b"Promise<GPUDevice>"))
+        return quote { pub fn ${method}() -> u32 { 2 } }
+    }
+    assert(span_eq_bytes(src, iface.name, b"GPUDevice"))
+    if span_eq_bytes(src, op.name, b"pushErrorScope") {
+        assert(op.param_count == 1 && op.return_ty.kind == IdlTypeKind::Undefined)
+        let p = iface.params[0]
+        assert(!p.is_optional && !p.ty.nullable && span_eq_bytes(src, p.ty.span, b"GPUErrorFilter"))
+        return quote { pub fn ${method}() -> u32 { 3 } }
+    }
+    assert(op.param_count == 0)
+    if span_eq_bytes(src, op.name, b"popErrorScope") {
+        assert(span_eq_bytes(src, op.return_ty.span, b"Promise<GPUError?>"))
+        return quote { pub fn ${method}() -> u32 { 5 } }
+    }
+    assert(span_eq_bytes(src, op.name, b"destroy") && op.return_ty.kind == IdlTypeKind::Undefined)
+    quote { pub fn ${method}() -> u32 { 6 } }
+}
+
+impl Generate for DeviceBindings {
+    const fn generate() -> Code<Item> {
+        let adapter = bind(b"interface GPU { Promise<GPUAdapter?> requestAdapter(); };")
+        let device = bind(b"interface GPUAdapter { Promise<GPUDevice> requestDevice(); };")
+        let push = bind(b"interface GPUDevice { undefined pushErrorScope(GPUErrorFilter filter); };")
+        let pop = bind(b"interface GPUDevice { Promise<GPUError?> popErrorScope(); };")
+        let release = bind(b"interface GPUDevice { undefined destroy(); };")
+        append(append(adapter, device), append(push, append(pop, release)))
+    }
+}
+pub mod gpu with (DeviceBindings)
+
+// The low byte names the next operation. Bit 8 carries failure through
+// scope closure and device release. Only state 7 publishes a receipt.
+pub fn advance(_ state: u32, _ success: u32) -> u32 {
+    let ok = success == 1
+    if state == 0 && ok { return gpu::requestAdapter() }
+    if state == 1 && ok { return gpu::requestDevice() }
+    if state == 2 && ok { return gpu::pushErrorScope() }
+    if state == 3 { return if ok { 4 } else { 256 + gpu::destroy() } }
+    if state == 4 { return gpu::popErrorScope() + if ok { 0 } else { 256 } }
+    if state == 5 || state == 261 {
+        return gpu::destroy() + if state == 5 && ok { 0 } else { 256 }
+    }
+    if state == 6 && ok { return 7 }
+    0
+}
+
+#[test]
+fn resource_lifetime() {
+    assert(advance(0,1) == 1 && advance(1,1) == 2 && advance(2,1) == 3)
+    assert(advance(3,1) == 4 && advance(4,1) == 5 && advance(5,1) == 6)
+    assert(advance(6,1) == 7 && advance(7,1) == 0)
+    assert(advance(1,0) == 0 && advance(2,0) == 0 && advance(3,0) == 262)
+    assert(advance(4,0) == 261 && advance(261,1) == 262 && advance(261,0) == 262)
+    assert(advance(5,0) == 262 && advance(6,0) == 0)
+    assert(advance(262,1) == 0 && advance(262,0) == 0)
+}

@@ -144,12 +144,12 @@ async function tracePreview(html) {
         const bind=(pipeline,group,buffers)=>track({`)
     inject('device.queue.writeBuffer(buffer,offset,Uint32Array.of(value))',
         'observe(buffer,offset,Uint32Array.of(value))')
-    inject('const setup={}', 'const setup={}, traces={}, live=new Set(), liveTickets=new Set();let peak=0')
+    inject('const setup={}', 'const setup={}, traces={}, liveBuffers=new Set(), liveTickets=new Set();let peak=0')
     inject('const buffers=[first,second]',`for(const b of arena){
-                if(live.has(b))throw Error('shared mutable buffer')
-                live.add(b)
+                if(liveBuffers.has(b))throw Error('shared mutable buffer')
+                liveBuffers.add(b)
             }
-            if(live.size>12)throw Error('arena budget exceeded')
+            if(liveBuffers.size>12)throw Error('arena budget exceeded')
             const buffers=[first,second]`)
     inject('const flags=[handles.get(4),handles.get(5)]',`const flags=[handles.get(4),handles.get(5)]
             const expectedGroups=[[first,second,params],[second,first,params],
@@ -159,7 +159,7 @@ async function tracePreview(html) {
                 if(actual.length!==expected.length||expected.some((buf,i)=>buf!==actual[i]))
                     throw Error('unexpected bind group '+key)
             })`)
-    inject('for(const b of arena)b.destroy()',`for(const b of arena){live.delete(b);b.destroy()}`)
+    inject('for(const b of arena)b.destroy()',`for(const b of arena){liveBuffers.delete(b);b.destroy()}`)
     inject('let queueState=base',`const trace=traces[option.value]=[]
             let queueState=base`)
     inject('const pass=encoder.beginComputePass()',`let used,groupsX
@@ -206,7 +206,7 @@ async function tracePreview(html) {
                     }else if(table!==config || writes.get(table).get(0)!==command ||
                               groupsX!==512 || used!==pipelines[0]) throw Error('bad setup')
                     return {fault,sentinel,value}`)
-    inject('return {draw,setup}', 'if(peak!==width||liveTickets.size||live.size)throw Error("bad overlap");window.completed={setup,traces};return {draw,setup}')
+    inject('return {draw,setup}', 'if(peak!==width||liveTickets.size||liveBuffers.size)throw Error("bad overlap");window.completed={setup,traces};return {draw,setup}')
     const frame=document.createElement('iframe')
     try{
         frame.srcdoc=html
@@ -303,6 +303,53 @@ async function checkCompilation(html){
                 (reject?!doc.querySelector('#status').textContent.includes('ordered rejection'):!doc.querySelector('footer')))
                 throw Error('pipeline retirement '+w.atDestroy+' '+doc.querySelector('#status').textContent)
             results.push([reject,w.atDestroy,!!w.sent])
+        }finally{frame.remove()}
+    }
+    return results
+}
+
+// Exercise the device driver in disposable frames. Inject loss at a map
+// boundary without destroying the desktop session's actual adapter.
+async function checkDevice(html){
+    const cases=[
+        ['no adapter','await navigator.gpu.requestAdapter()','null','1',0,'No WebGPU adapter'],
+        ['denied','await adapter.requestDevice()','await Promise.reject(Error("denied"))','12',0,'denied'],
+        ['scope','device.pushErrorScope(\'validation\')','(()=>{throw Error("scope")})()','1236',0,'scope'],
+        ['loss','device.lost.then','window.lose=info=>{loss=Error("WebGPU device lost. "+info.message)};device.lost.then',
+            '123456',1,'WebGPU device lost. test'],
+        ['validation','const error=await device.popErrorScope()','await device.popErrorScope();const error=Error("validation failed")',
+            '123456',86,'validation failed'],
+        ['cleanup','const error=await device.popErrorScope()','await device.popErrorScope();throw Error("cleanup")',
+            '123456',0,'primary'],
+        ['success','let released=false','let released=false','123456',86,'']
+    ]
+    const results=[]
+    for(const [name,original,mutation,sequence,submits,message] of cases){
+        const frame=document.createElement('iframe')
+        try{
+            if(!html.includes(original))throw Error('missing device injection '+name)
+            let src=html.replace(original,()=>mutation)
+                .replace('let adapter,device','window.ops="";window.sent=0;window.releases=0;let adapter,device')
+                .replace('switch(state&255)','window.ops+=String(state&255);switch(state&255)')
+                .replace('device.queue.submit(', 'window.sent++;device.queue.submit(')
+                .replaceAll('device.destroy()', 'void (window.releases++,device.destroy())')
+                .replace('const budget=3*1024*1024','const budget=1500000')
+            if(name==='loss')src=src.replace('await read.mapAsync(mode,offset,length)',
+                'const mapping=read.mapAsync(mode,offset,length);window.lose({message:"test"});await mapping')
+            if(name==='cleanup')src=src.replace('pipeline=await compile(sources[source])','throw Error("primary")')
+            frame.srcdoc=src
+            document.body.append(frame)
+            const w=frame.contentWindow, doc=()=>frame.contentDocument
+            for(let t=0;t<240;t++){
+                await new Promise(resolve=>setTimeout(resolve,50))
+                if(doc().querySelector('footer')||doc().querySelector('#status')?.textContent.startsWith('Unable'))break
+            }
+            const status=doc().querySelector('#status')?.textContent
+            if(w.ops!==sequence||w.releases!==Number(sequence.endsWith('6'))||w.sent!==submits||
+                (message?(!status.includes(message)||!doc().querySelector('form').hidden||
+                    doc().querySelector('article').children.length):!doc().querySelector('footer')))
+                throw Error([name,status,w.ops,w.releases,w.sent].join(' '))
+            results.push([name,w.ops,w.releases,w.sent])
         }finally{frame.remove()}
     }
     return results

@@ -701,3 +701,22 @@ of real browser results and checks that an injected rejection prevents
 submission while all siblings retire. This addresses the fixed shader
 family only. Device creation, actual API calls and promise transport
 still use the JavaScript adapter.
+
+### Device lifetime
+
+The Fe device driver requests a default adapter and device, opens a
+validation scope, runs the profiles, checks the scope and retires the
+device. Its generated methods use the no-argument forms of the two
+requests and the validation filter for the scope. The next request
+depends on the previous result. A failed run still pops an open scope.
+The failure bit survives cleanup and prevents publishing the receipt.
+The browser adapter executes requests and retains the first exception.
+An emergency release handles traps outside the Fe transition function.
+
+Run checkDevice on the packed HTML. Its disposable frames cover a
+missing adapter, device request rejection, scope setup failure, simulated
+loss during a real map, a validation error after all submissions,
+a secondary cleanup error and a successful run. The test counts device
+releases and verifies that failed runs expose no controls or graph.
+The loss test injects a notification without resetting the physical GPU.
+No retry or recovery after actual driver loss has been demonstrated.

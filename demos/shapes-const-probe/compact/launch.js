@@ -19,21 +19,64 @@ async function runProfiles(assets,options) {
         return {next,index:words[0],status:String.fromCharCode(...words.slice(1,sep)),
             html:String.fromCharCode(...words.slice(sep+1))}
     }
-    const adapter=await navigator.gpu.requestAdapter()
-    if(!adapter) throw Error('No WebGPU adapter available.')
-    const device=await adapter.requestDevice()
-    const U=GPUBufferUsage, guard=0xdeadbeef
-    const put=(buffer,offset,value)=>device.queue.writeBuffer(buffer,offset,Uint32Array.of(value))
-    const compile=code=>device.createComputePipelineAsync({layout:'auto',
-        compute:{module:device.createShaderModule({code}),entryPoint:'main'}})
-    const bind=(pipeline,group,buffers)=>device.createBindGroup({
-        layout:pipeline.getBindGroupLayout(group),
-        entries:buffers.map((buffer,binding)=>({binding,resource:{buffer}}))
-    })
-    const budget=3*1024*1024
-    const setup={}
-    try {
-        device.pushErrorScope('validation')
+    let adapter,device,loss,receipt,failure
+    const live=()=>{if(loss)throw loss}
+    let state=fe.device_step(0,1)
+    let released=false
+    try{
+        while(state&&state!==7){
+            let ok=1
+            try{
+                switch(state&255){
+                case 1:
+                    adapter=await navigator.gpu.requestAdapter()
+                    if(!adapter)throw Error('No WebGPU adapter available.')
+                    break
+                case 2:
+                    device=await adapter.requestDevice()
+                    device.lost.then(info=>{
+                        if(!released)loss=Error('WebGPU device lost. '+info.message)
+                    })
+                    break
+                case 3: device.pushErrorScope('validation');break
+                case 4: receipt=await execute();live();break
+                case 5:{
+                    const error=await device.popErrorScope()
+                    live()
+                    if(error)throw error
+                    break
+                }
+                case 6:
+                    released=true
+                    device.destroy()
+                    break
+                default:throw Error('Invalid device request.')
+                }
+            }catch(error){
+                failure??=error
+                ok=0
+            }
+            state=fe.device_step(state,ok)
+        }
+        if(failure)throw failure
+        if(state!==7||!released||!receipt)throw Error('Incomplete device lifetime.')
+        return receipt
+    }finally{
+        // A Wasm trap can bypass the normal release request.
+        if(device&&!released)device.destroy()
+    }
+    async function execute(){
+        live()
+        const U=GPUBufferUsage, guard=0xdeadbeef
+        const put=(buffer,offset,value)=>device.queue.writeBuffer(buffer,offset,Uint32Array.of(value))
+        const compile=code=>device.createComputePipelineAsync({layout:'auto',
+            compute:{module:device.createShaderModule({code}),entryPoint:'main'}})
+        const bind=(pipeline,group,buffers)=>device.createBindGroup({
+            layout:pipeline.getBindGroupLayout(group),
+            entries:buffers.map((buffer,binding)=>({binding,resource:{buffer}}))
+        })
+        const budget=3*1024*1024
+        const setup={}
         words=[]
         let pending=fe.pipeline_batch()>>>0
         const sources=[assets.base,assets.cached,assets.winner,assets.tile]
@@ -55,6 +98,7 @@ async function runProfiles(assets,options) {
             }
             compiled[slot]=pipeline
         }))
+        live()
         const rejection=replies.find(r=>r.status==='rejected')
         if(rejection)throw rejection.reason
         if(pending!==16)throw Error('Invalid pipeline completion.')
@@ -182,10 +226,12 @@ async function runProfiles(assets,options) {
                     mode!==GPUMapMode.READ||offset!==0||length!==cursor)
                     throw Error('Invalid queue request.')
                 queueState=ticket
+                live()
                 device.queue.submit([encoder.finish()])
                 await read.mapAsync(mode,offset,length)
                 let fault=0xffffffff,sentinel=0,verified=0
                 try{
+                    live()
                     const mapped=read.getMappedRange(offset,length)
                     const header=new Uint32Array(mapped,0,2)
                     fault=header[0]
@@ -258,8 +304,6 @@ async function runProfiles(assets,options) {
             }))
             if(failed)throw failed
         }
-        const error=await device.popErrorScope()
-        if(error)throw error
         return {draw,setup}
-    }finally{device.destroy()}
+    }
 }
