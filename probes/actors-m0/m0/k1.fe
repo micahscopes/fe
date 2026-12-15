@@ -1,0 +1,111 @@
+trait Request { type Reply }
+trait Handles<M: Request> {
+    fn handle(mut self, _ m: own M) -> M::Reply
+}
+trait ReplyTo<M: Request> {
+    fn put(mut self, _ reply: own M::Reply)
+}
+trait Provider<M: Request> {
+    fn serve(self, _ actor: mut Acct, _ m: own M, _ gate: mut Gate)
+}
+
+struct CanSpend { amount: u32 }
+struct IsFrozen { account: u32 }
+impl Request for CanSpend { type Reply = bool }
+impl Request for IsFrozen { type Reply = bool }
+
+struct Acct { spend_calls: u32, frozen_calls: u32 }
+impl Handles<CanSpend> for Acct {
+    fn handle(mut self, _ m: own CanSpend) -> bool {
+        self.spend_calls += 1
+        m.amount <= 10
+    }
+}
+impl Handles<IsFrozen> for Acct {
+    fn handle(mut self, _ m: own IsFrozen) -> bool {
+        self.frozen_calls += 1
+        m.account == 0
+    }
+}
+
+struct Gate { spend_puts: u32, frozen_puts: u32, spend: bool, frozen: bool }
+impl ReplyTo<CanSpend> for Gate {
+    fn put(mut self, _ reply: own bool) {
+        self.spend_puts += 1
+        self.spend = reply
+    }
+}
+impl ReplyTo<IsFrozen> for Gate {
+    fn put(mut self, _ reply: own bool) {
+        self.frozen_puts += 1
+        self.frozen = reply
+    }
+}
+
+struct HandServe {}
+impl Provider<CanSpend> for HandServe {
+    fn serve(self, _ actor: mut Acct, _ m: own CanSpend, _ gate: mut Gate) {
+        <Gate as ReplyTo<CanSpend>>::put(mut gate, <Acct as Handles<CanSpend>>::handle(mut actor, m))
+    }
+}
+impl Provider<IsFrozen> for HandServe {
+    fn serve(self, _ actor: mut Acct, _ m: own IsFrozen, _ gate: mut Gate) {
+        <Gate as ReplyTo<IsFrozen>>::put(mut gate, <Acct as Handles<IsFrozen>>::handle(mut actor, m))
+    }
+}
+
+struct FaultyServe { twice: bool }
+impl Provider<CanSpend> for FaultyServe {
+    fn serve(self, _ actor: mut Acct, _ m: own CanSpend, _ gate: mut Gate) {
+        let reply = if self.twice {
+            let amount = m.amount
+            let reply = <Acct as Handles<CanSpend>>::handle(mut actor, m)
+            let _ = <Acct as Handles<CanSpend>>::handle(mut actor, CanSpend { amount })
+            reply
+        } else {
+            <Acct as Handles<IsFrozen>>::handle(mut actor, IsFrozen { account: 0 })
+        }
+        <Gate as ReplyTo<CanSpend>>::put(mut gate, reply)
+    }
+}
+impl Provider<IsFrozen> for FaultyServe {
+    fn serve(self, _ actor: mut Acct, _ m: own IsFrozen, _ gate: mut Gate) {
+        <HandServe as Provider<IsFrozen>>::serve(HandServe {}, mut actor, m, mut gate)
+    }
+}
+
+fn observe<P: Provider<M>, M: Request>(_ provider: P, _ m: own M) -> (Acct, Gate) {
+    var actor = Acct { spend_calls: 0, frozen_calls: 0 }
+    var gate = Gate { spend_puts: 0, frozen_puts: 0, spend: false, frozen: true }
+    <P as Provider<M>>::serve(provider, mut actor, m, mut gate)
+    (actor, gate)
+}
+
+fn spend_conforms(_ actor: ref Acct, _ gate: ref Gate) -> bool {
+    actor.spend_calls == 1 && actor.frozen_calls == 0 &&
+        gate.spend_puts == 1 && gate.frozen_puts == 0 && gate.spend && gate.frozen
+}
+
+fn conforms<P: Provider<CanSpend> + Provider<IsFrozen>>(_ spend: P, _ frozen: P) -> bool {
+    let (spend_actor, spend_gate) = observe(spend, CanSpend { amount: 7 })
+    let (frozen_actor, frozen_gate) = observe(frozen, IsFrozen { account: 1 })
+    spend_conforms(spend_actor, spend_gate) &&
+        frozen_actor.spend_calls == 0 && frozen_actor.frozen_calls == 1 &&
+        frozen_gate.spend_puts == 0 && frozen_gate.frozen_puts == 1 &&
+        !frozen_gate.spend && !frozen_gate.frozen
+}
+
+#[test]
+fn hand_serve_keeps_request_identity() {
+    assert(conforms(HandServe {}, HandServe {}))
+
+    assert(!conforms(FaultyServe { twice: false }, FaultyServe { twice: false }))
+    let (wrong_actor, wrong_gate) = observe(FaultyServe { twice: false }, CanSpend { amount: 7 })
+    assert(wrong_actor.spend_calls == 0 && wrong_actor.frozen_calls == 1)
+    assert(wrong_gate.spend_puts == 1 && wrong_gate.frozen_puts == 0 && wrong_gate.spend && wrong_gate.frozen)
+
+    assert(!conforms(FaultyServe { twice: true }, FaultyServe { twice: true }))
+    let (twice_actor, twice_gate) = observe(FaultyServe { twice: true }, CanSpend { amount: 7 })
+    assert(twice_actor.spend_calls == 2 && twice_actor.frozen_calls == 0)
+    assert(twice_gate.spend_puts == 1 && twice_gate.frozen_puts == 0 && twice_gate.spend && twice_gate.frozen)
+}
