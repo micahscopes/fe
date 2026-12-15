@@ -61,6 +61,14 @@ queue('queue_resolve',[0xfffffffd,0xfffffffd,0,guard,1],0xfffffffe,[3])
 layout('allocate_buffers',[65536],[0,4,140,1,4,136,2,bytesPerVector+8,140,
     3,bytesPerVector+4,140,4,bytesPerVector+4,140,5,bytesPerVector+8,9])
 for(const n of [0,65535,65537,0xffffffff])layout('allocate_buffers',[n],[])
+// Check the complete descriptor stream, including groups unused by a profile.
+log=[]
+fe.bind_groups()
+assert.deepEqual(log,[
+    0,0,0,3,3,4,2, 1,0,0,3,4,3,2, 4,0,1,1,0,
+    2,1,0,3,3,4,2, 3,1,0,3,4,3,2, 5,1,1,1,0,
+    6,0,0,3,3,2,1,
+])
 const statusCopy=[0,0,5,0,4]
 layout('readback_copies',[2,0],[...statusCopy,2,0,5,4,4,2,bytesPerVector+4,5,8,4])
 for(const dst of [0,1])for(const publication of [0,1,2]){

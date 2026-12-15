@@ -73,8 +73,29 @@ async function runProfiles(assets,options) {
             }
             const [status,config,params,first,second,read]=arena
             const buffers=[first,second]
-            const flags=pipelines.map(pipe=>bind(pipe,1,[status]))
-            const groups=pipelines.map(pipe=>buffers.map((src,i)=>bind(pipe,0,[src,buffers[1-i],params])))
+            words=[]
+            fe.bind_groups()
+            const handles=new Map()
+            for(let pc=0;pc<words.length;){
+                const [slot,pipe,layout,count]=words.slice(pc,pc+4)
+                pc+=4
+                const ids=words.slice(pc,pc+count)
+                pc+=count
+                if(handles.has(slot)||slot>6||pipe>1||layout>1||
+                   count!==(layout?1:3)||ids.length!==count||
+                   ids.some(i=>i>=5)||new Set(ids).size!==count)
+                    throw Error('Invalid binding record.')
+                const resources=ids.map(i=>arena[i])
+                const [a,b,c]=resources
+                // Check the binding contract before handing the descriptor to WebGPU.
+                const valid=layout ? slot===4+pipe&&a===status :
+                    slot===6 ? pipe===0&&a===first&&b===params&&c===config :
+                    slot<4&&pipe===(slot>>1)&&a===buffers[slot%2]&&buffers.includes(b)&&c===params
+                if(!valid)throw Error('Wrong binding role.')
+                handles.set(slot,bind(pipelines[pipe],layout,resources))
+            }
+            if(handles.size!==7)throw Error('Incomplete bindings.')
+            const flags=[handles.get(4),handles.get(5)]
             // One in-flight request per buffer set. Copy guards and status
             // before releasing any readback, even on a private transition.
             async function launch(id,group,extent,destination,vector,publication) {
@@ -180,7 +201,7 @@ async function runProfiles(assets,options) {
                         throw Error('Invalid profile setup.')
                     put(config,0,command)
                     put(params,0,guard)
-                    const init=bind(pipelines[0],0,[buffers[0],params,config])
+                    const init=handles.get(6)
                     previous=await launch(0,init,setupGroups,2,0,0)
                     schedule=previous.value
                     continue
@@ -198,7 +219,7 @@ async function runProfiles(assets,options) {
                 if(!vector)steps.push(width)
                 put(params,0,start)
                 if(radix)put(params,size+4,radix)
-                previous=await launch(id,groups[id][src],extent,dst,vector,publish)
+                previous=await launch(id,handles.get(2*id+src),extent,dst,vector,publish)
             }
             if(failed)return
             if(steps.length!==count)throw Error('Incomplete profile.')

@@ -1664,6 +1664,12 @@ pub fn encode_pass(_ pipeline: u32, _ extent: u32) -> u32 uses (log: mut std::wa
 
 #[cfg(target = "wasm")]
 #[unsafe(export)]
+pub fn bind_groups() uses (log: mut std::wasm::Log) {
+    buffer_bridge::groups()
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
 pub fn allocate_buffers(_ n: u32) -> u32 uses (log: mut std::wasm::Log) {
     buffer_bridge::allocate(n)
 }

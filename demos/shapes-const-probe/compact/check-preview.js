@@ -80,6 +80,10 @@ async function checkRefusal(html){
         ['copy','let cursor=0','words[6]=3;let cursor=0',0,'Invalid copy range'],
         ['alias','let cursor=0','words[5]=0;let cursor=0',0,'Invalid copy range'],
         ['omitted','const result=destination','words.pop();const result=destination',0,'Missing readback'],
+        ['group-alias','fe.bind_groups()','fe.bind_groups();words[5]=words[4]',0,'Invalid binding record'],
+        ['group-role','fe.bind_groups()','fe.bind_groups();words[6]=1',0,'Wrong binding role'],
+        ['group-duplicate','fe.bind_groups()','fe.bind_groups();words[7]=0',0,'Invalid binding record'],
+        ['group-omitted','fe.bind_groups()','fe.bind_groups();words.splice(-7)',0,'Incomplete bindings'],
         ['size','const [slot,bytes,usage]','words[1]=0;const [slot,bytes,usage]',0,'Invalid allocation'],
         ['duplicate','const slots=[group,flags[id]]','words.splice(-1,0,3,extent);const slots=[group,flags[id]]',0,'Invalid dispatch'],
         ['missing','const slots=[group,flags[id]]','words.splice(-3,2);const slots=[group,flags[id]]',0,'Unfinished pass'],
@@ -143,6 +147,14 @@ async function tracePreview(html) {
             }
             if(live.size>12)throw Error('arena budget exceeded')
             const buffers=[first,second]`)
+    inject('const flags=[handles.get(4),handles.get(5)]',`const flags=[handles.get(4),handles.get(5)]
+            const expectedGroups=[[first,second,params],[second,first,params],
+                [first,second,params],[second,first,params],[status],[status],[first,params,config]]
+            expectedGroups.forEach((expected,key)=>{
+                const actual=bound.get(handles.get(key))
+                if(actual.length!==expected.length||expected.some((buf,i)=>buf!==actual[i]))
+                    throw Error('unexpected bind group '+key)
+            })`)
     inject('for(const b of arena)b.destroy()',`for(const b of arena){live.delete(b);b.destroy()}`)
     inject('let queueState=base',`const trace=traces[option.value]=[]
             let queueState=base`)

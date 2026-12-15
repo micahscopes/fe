@@ -660,3 +660,23 @@ The direct and derived variants emitted identical winner WGSL. The
 specialization saved about 8% of GPU time. Host variation exceeded the
 device improvement. The extra path increased winner WGSL from 26,685
 to 31,138 bytes. These figures exclude shader compilation.
+
+### Bind groups in the browser bridge
+
+The compact Fe client parses a reduced GPUDevice.createBindGroup
+declaration at compile time. Its generated wrapper emits a result handle,
+pipeline index, layout index, entry count and one arena slot per binding
+in binding order. The descriptor supports whole storage buffers only.
+The result handle is a bridge convention, outside the WebIDL arguments.
+
+For each profile Fe builds two ping-pong groups for each pipeline,
+one status group per pipeline and one setup group. The adapter checks
+the seven handles and their resource roles before submitting work.
+It resolves layouts and creates the actual WebGPU objects. JavaScript
+still handles device and pipeline creation, promises and DOM events.
+
+Run tracePreview to check the actual resources of all seven groups per
+profile, including unused groups. checkRefusal covers duplicate handles,
+missing groups, aliasing and incorrect parameter roles. The Node launch
+certificate checks the complete descriptor stream before emitting the
+Lean schedule certificate. The latter proves scheduling properties only.
