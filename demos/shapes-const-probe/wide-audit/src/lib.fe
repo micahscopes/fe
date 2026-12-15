@@ -1,0 +1,12 @@
+use wide32::{MulWide32, LimbMul32}
+
+#[unsafe(export)]
+pub fn via_limbs(_ a: u32, _ b: u32) -> u64 {
+    let (hi, lo) = LimbMul32::mul_wide(a, b)
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+#[unsafe(export)]
+pub fn via_widen(_ a: u32, _ b: u32) -> u64 {
+    (a as u64) * (b as u64)
+}
