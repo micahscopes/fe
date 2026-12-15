@@ -241,3 +241,48 @@ fn sphincs_permutation() {
         );
     }
 }
+
+#[test]
+fn keygen_chains() {
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Gpu);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../demos/sphincs/fe/chains")
+        .canonicalize()
+        .unwrap();
+    let url = Url::from_directory_path(path).unwrap();
+    assert!(!driver::init_ingot(&mut db, &url));
+    let ingot = db.workspace().containing_ingot(&db, url).unwrap();
+    let diags = db.run_on_ingot(ingot);
+    assert!(diags.is_empty(), "{}", diags.format_diags(&db));
+    let top = db.top_mod(ingot.root_file(&db).unwrap());
+    let plan = lower_function(&db, find_func(&db, top, "keygen_plan").unwrap()).unwrap();
+    let mut state = StageState {
+        buffers: BTreeMap::from([(0, vec![0; 5])]),
+        global_x: 0,
+    };
+    assert_eq!(
+        run_dispatch(&plan.module, plan.root, &mut state, 1).unwrap(),
+        Dispatch::Completed
+    );
+    let schedule = &state.buffers[&0];
+    let [tile, group, steps, leaves, columns] = schedule[..] else {
+        unreachable!()
+    };
+    assert!(tile.is_power_of_two() && leaves.is_multiple_of(tile));
+    assert!(group > 0 && group <= steps && columns > 0);
+    println!("Fe schedule {schedule:?}");
+    let entry = find_func(&db, top, "keygen_chains").unwrap();
+    let lowered = lower_function(&db, entry).unwrap();
+    let (wgsl, _) = wgsl_roundtrip(&lowered.module);
+    if let Some(path) = std::env::var_os("FE_KEYGEN_EXPORT") {
+        std::fs::write(
+            Path::new(&path).with_extension("plan"),
+            format!("{schedule:?}"),
+        )
+        .unwrap();
+        std::fs::write(path, wgsl).unwrap();
+    }
+}

@@ -3,6 +3,8 @@
 use core::marker::Copy
 use core::num::IntDowncast
 use permutation::{Lane, State, permute}
+#[cfg(target = "gpu")]
+use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
 
 pub type Digest = [u8; 18]
 type Address = [u8; 22]
@@ -29,10 +31,21 @@ pub enum NodeLabel {
     Fors { pub tree: TreeId, pub keypair: u32, pub tree_number: u32, pub height: u32, pub index: u32 },
 }
 
+// Select the low byte without widening through the core u256 conversion path.
+fn low_byte(_ x: u32) -> u8 {
+    let nibbles: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    nibbles[((x >> 4) & 15) as usize] * 16 + nibbles[(x & 15) as usize]
+}
+
+fn byte_shift(_ i: usize) -> u32 {
+    let shifts: [u32; 4] = [0, 8, 16, 24]
+    shifts[i % 4]
+}
+
 fn write_be32(_ address: mut Address, _ offset: usize, _ word: u32) {
     for i in 0..4 {
-        let shift: u32 = ((3 - i) * 8).downcast_truncate()
-        address[offset + i] = (word >> shift).downcast_truncate()
+        let shift: u32 = byte_shift(3 - i)
+        address[offset + i] = low_byte(word >> shift)
     }
 }
 
@@ -53,15 +66,15 @@ fn compressed_address(
 fn read_le32(_ block: ref RateBlock, _ offset: usize) -> u32 {
     var word: u32 = 0
     for i in 0..4 {
-        let shift: u32 = (i * 8).downcast_truncate()
+        let shift: u32 = byte_shift(i)
         word = word | ((block[offset + i] as u32) << shift)
     }
     word
 }
 
-fn hash_labelled(
+fn labelled_state(
     _ seed: ref Digest, _ address: ref Address, _ first: ref Digest, _ second: Option<Digest>,
-) -> Digest {
+) -> State {
     var block: RateBlock = [0; 136]
     for i in 0..18 {
         block[i] = seed[i]
@@ -91,14 +104,24 @@ fn hash_labelled(
             hi: read_le32(ref block, 8 * i + 4),
         }
     }
-    permute(mut state)
+    state
+}
 
+fn hash_labelled(
+    _ seed: ref Digest, _ address: ref Address, _ first: ref Digest, _ second: Option<Digest>,
+) -> Digest {
+    var state = labelled_state(seed, address, first, second)
+    permute(mut state)
+    extract_digest(ref state)
+}
+
+fn extract_digest(_ state: ref State) -> Digest {
     var digest: Digest = [0; 18]
     for i in 0..18 {
         let lane = state[i / 8]
         let word = if i % 8 < 4 { lane.lo } else { lane.hi }
-        let shift: u32 = ((i % 4) * 8).downcast_truncate()
-        digest[i] = (word >> shift).downcast_truncate()
+        let shift: u32 = byte_shift(i)
+        digest[i] = low_byte(word >> shift)
     }
     digest
 }
@@ -108,14 +131,41 @@ fn hash_labelled(
 pub fn chain(
     _ seed: ref Digest, _ label: ref ChainLabel, _ value: Digest, _ start: u32, _ end: u32,
 ) -> Digest {
-    var digest = value
+    if start >= end {
+        return value
+    }
+    let address = compressed_address(label.layer, label.tree, 0, label.keypair, label.chain_index, start)
+    var state = labelled_state(seed, ref address, ref value, Option::None)
+    // The first 36 bytes are invariant. The final address word is big endian.
+    let a = state[0]
+    let b = state[1]
+    let c = state[2]
+    let d = state[3]
+    let e = state[4]
     var step = start
     while step < end {
-        let address = compressed_address(label.layer, label.tree, 0, label.keypair, label.chain_index, step)
-        digest = hash_labelled(ref seed, ref address, ref digest, Option::None)
+        permute(mut state)
         step += 1
+        if step < end {
+            // Re-absorb the previous 18-byte digest and Keccak padding in place.
+            let x = state[0]
+            let y = state[1]
+            let z = state[2]
+            state = [Lane { lo: 0, hi: 0 }; 25]
+            state[0] = a
+            state[1] = b
+            state[2] = c
+            state[3] = d
+            let word = ((step & 255) << 24) | ((step & 65280) << 8)
+                | ((step >> 8) & 65280) | (step >> 24)
+            state[4] = Lane { lo: e.lo, hi: word }
+            state[5] = x
+            state[6] = y
+            state[7] = Lane { lo: (z.lo & 65535) | 65536, hi: 0 }
+            state[16] = Lane { lo: 0, hi: 0x80000000 }
+        }
     }
-    digest
+    extract_digest(ref state)
 }
 
 /// Hash the ordered children of a binary Merkle node.
@@ -156,6 +206,16 @@ fn labelled_hash_fixtures() {
         0x50, 0xd9, 0x95, 0x19, 0x54, 0x3b, 0x66, 0xc6, 0x47,
         0x3c, 0x46, 0x41, 0xd2, 0x36, 0x78, 0x45, 0x2b, 0x63,
     ]
+    // Independent address construction checks packed updates across a carry.
+    let packed = chain(ref seed, ref label, left, 254, 257)
+    var direct = left
+    var position: u32 = 254
+    while position < 257 {
+        let addr = compressed_address(label.layer, label.tree, 0, label.keypair, label.chain_index, position)
+        direct = hash_labelled(ref seed, ref addr, ref direct, Option::None)
+        position += 1
+    }
+    assert_digest(ref packed, ref direct)
     let full = chain(ref seed, ref label, left, 0, 15)
     assert_digest(ref full, ref chain_expected)
     for cut in 0..16 {
@@ -188,4 +248,146 @@ fn labelled_hash_fixtures() {
     let fors = NodeLabel::Fors { tree: tree, keypair: 0x11223344, tree_number: 7, height: 3, index: 21 }
     let fors_result = hash_node(ref seed, fors, ref left, right)
     assert_digest(ref fors_result, ref fors_expected)
+}
+
+/// The top tree is indexed by (keypair, chain). Slicing the outer dimension
+/// changes storage offsets only. Cryptographic labels always use global indices.
+fn top_label(_ first: u32, _ index: u32) -> ChainLabel {
+    ChainLabel {
+        layer: 2,
+        tree: TreeId { high: 0, low: 0 },
+        keypair: first + index / COLUMNS,
+        chain_index: index % COLUMNS,
+    }
+}
+
+/// Pull a map through the ordered composition of labelled steps. Each point
+/// depends on its own digest only, so the full interval can run in one lane.
+pub fn endpoint(_ seed: ref Digest, _ label: ref ChainLabel, _ start: Digest) -> Digest {
+    chain(seed, label, start, 0, STEPS)
+}
+
+#[test]
+fn tile_law() {
+    for i in 0..72 {
+        let j: u32 = i.downcast_truncate()
+        let whole = top_label(0, 127 * 36 + j)
+        let part = top_label(127, j)
+        assert(whole.keypair == part.keypair)
+        assert(whole.chain_index == part.chain_index)
+        assert(part.keypair * 36 + part.chain_index == 127 * 36 + j)
+    }
+}
+
+/// Header: lane count, first keypair, first step, seed. Each digest occupies five little
+/// endian words, with two zero bytes of padding in its final word.
+#[cfg(target = "gpu")]
+pub fn keygen_chains() uses (
+    at: Invocation,
+    src: ReadBuffer<0, u32>,
+    dst: mut WriteBuffer<1, u32>,
+) {
+    let index = at.global_x()
+    if index >= src.load(0) {
+        return
+    }
+    let label = top_label(src.load(1), index)
+    let base = (index as usize) * 5
+    var seed: Digest = [0; 18]
+    var start: Digest = [0; 18]
+    for i in 0..18 {
+        let shift: u32 = byte_shift(i)
+        seed[i] = low_byte(src.load(3 + i / 4) >> shift)
+        start[i] = low_byte(src.load(8 + base + i / 4) >> shift)
+    }
+    let offset = src.load(2)
+    let end = if GROUP == STEPS {
+        endpoint(ref seed, ref label, start)
+    } else {
+        let limit = if offset + GROUP < STEPS { offset + GROUP } else { STEPS }
+        chain(ref seed, ref label, start, offset, limit)
+    }
+    for i in 0..5 {
+        var word: u32 = 0
+        for j in 0..4 {
+            let k = 4 * i + j
+            if k < 18 {
+                let shift: u32 = byte_shift(j)
+                word = word | ((end[k] as u32) << shift)
+            }
+        }
+        dst.store(base + i, word)
+    }
+}
+
+/// A map of ordered steps has no cross-lane dependencies. Compose adjacent
+/// steps until the work budget is exhausted. Choose complete binary subtrees
+/// so every cut is also a cut of the Merkle shape.
+const fn subtree(_ leaves: u32, _ columns: u32, _ bytes: u32) -> u32 {
+    var width: u32 = 1
+    while width < leaves && 32 + 2 * width * columns * 20 <= bytes {
+        width = width * 2
+    }
+    width
+}
+
+const fn fuse(_ steps: u32, _ lanes: u32, _ work: u32) -> u32 {
+    let capacity = work / lanes
+    if steps < capacity { steps } else { capacity }
+}
+
+/// Minimize round trips over the complete subtree cuts. Break ties by
+/// moving fewer intermediate digests (larger groups). A zero width denotes
+/// no feasible GPU plan and is rejected by the exporter.
+const fn choose_tile(_ leaves: u32, _ columns: u32, _ steps: u32, _ bytes: u32, _ work: u32) -> u32 {
+    var width = subtree(leaves, columns, bytes)
+    var best: u32 = 0
+    var cost: u32 = 0
+    var passes: u32 = 0
+    while width > 0 {
+        let group = fuse(steps, width * columns, work)
+        if group > 0 && 32 + width * columns * 20 <= bytes {
+            let rounds = 1 + (steps - 1) / group
+            let dispatches = (leaves / width) * rounds
+            if best == 0 || dispatches < cost || (dispatches == cost && rounds < passes) {
+                best = width
+                cost = dispatches
+                passes = rounds
+            }
+        }
+        width = width / 2
+    }
+    best
+}
+
+const LEAVES: u32 = 1 << 10
+const COLUMNS: u32 = 36
+const STEPS: u32 = 15
+const FRAME_BYTES: u32 = 98304
+const PERMUTATIONS: u32 = 70000
+const TILE: u32 = choose_tile(LEAVES, COLUMNS, STEPS, FRAME_BYTES, PERMUTATIONS)
+const GROUP: u32 = fuse(STEPS, TILE * COLUMNS, PERMUTATIONS)
+
+/// The host reads the same CTFE values through the build-time interpreter.
+#[cfg(target = "gpu")]
+pub fn keygen_plan() uses (dst: mut WriteBuffer<0, u32>) {
+    dst.store(0, TILE)
+    dst.store(1, GROUP)
+    dst.store(2, STEPS)
+    dst.store(3, LEAVES)
+    dst.store(4, COLUMNS)
+}
+
+#[test]
+fn schedule_laws() {
+    assert(choose_tile(1024, 36, 15, 98304, 70000) == 128)
+    assert(choose_tile(1024, 36, 15, 49152, 16384) == 64)
+    // 128 leaves at 8 steps and 64 at 15 both need 16 dispatches.
+    assert(choose_tile(1024, 36, 15, 98304, 36864) == 64)
+    assert(choose_tile(1024, 36, 15, 751, 70000) == 0)
+    assert(choose_tile(1024, 36, 15, 98304, 35) == 0)
+    assert(TILE * COLUMNS * GROUP <= PERMUTATIONS)
+    assert(32 + TILE * COLUMNS * 20 <= FRAME_BYTES)
+    assert(subtree(LEAVES, COLUMNS, 49152) == 64)
+    assert(fuse(STEPS, TILE * COLUMNS, 32768) == 7)
 }

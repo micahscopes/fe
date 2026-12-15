@@ -102,3 +102,36 @@ WOTS+C counters and the SHA3-256 fingerprint are mandatory checks.
 It interprets the same tree with the labelled Keccak hash, using eight
 public leaves under prefix 5. All eight paths lead to the independently
 computed root. Exchanging the first two siblings invalidates every path.
+
+### Compile-time schedule for the public key fixture
+
+Each of 1,024 leaves has 36 labelled chains. Pointwise composition
+preserves order within each chain. For any cut c, applying [a,c) and
+then [c,b) equals applying [a,b). Splitting the outer map at a subtree
+boundary preserves every global label. The tests in chains check both
+laws and the packed implementation against direct hashing.
+
+Fe evaluates choose_tile at compile time over complete binary subtrees.
+For each feasible width w it fuses as many consecutive steps g as the
+work budget permits. The cost is (1024 / w) × ceil(15 / g) dispatches.
+Ties favor fewer intermediate transfers. FRAME_BYTES bounds one input
+frame and PERMUTATIONS bounds work per dispatch. Both are experimental
+policy inputs. They are independent of browser adapter limits.
+
+From the repository root with a writable scratch directory in OUT run
+
+```sh
+FE_KEYGEN_EXPORT="$OUT/keygen.wgsl" cargo test -p fe-gpu --test sphincs_permutation keygen_chains -- --exact --nocapture
+bash demos/sphincs/check/keygen-probe.sh "$OUT/keygen.wgsl" > "$OUT/probe.js"
+```
+
+The test reads the Fe constants through the GIR interpreter and writes
+a matching .plan next to the shader. Regenerate both together. The script
+requires Python, Rust wasm32-unknown-unknown, wasm-ld and wasm-opt.
+Call the emitted async function in a secure browser context supporting
+WebGPU timestamps and WebAssembly JSPI. Read globalThis.slabPerf for
+the raw trials. The public fixture checks the seed and root after every
+key generation. Rust/Wasm prepares starts, runs the plan and finishes
+the tree. The Fe shader owns the full labelled chain computation.
+This search applies to independent chains with a shared length.
+It does not infer independence from arbitrary Fe programs.
