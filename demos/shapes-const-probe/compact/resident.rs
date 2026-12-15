@@ -9,7 +9,14 @@ fn main() {
     // Diagnostic only. Active polling trades CPU for readback latency.
     let poll = std::env::args().nth(3).as_deref() == Some("poll");
     let winner = mode == "winner";
-    let shapes = matches!(mode.as_str(), "shapes" | "price-shapes");
+    let trace = mode == "trace-shapes";
+    let trial = if trace {
+        Some(0)
+    } else {
+        mode.strip_prefix("validate-")
+            .map(|s| s.parse::<usize>().unwrap())
+    };
+    let shapes = trial.is_some() || matches!(mode.as_str(), "shapes" | "price-shapes");
     let native = winner || shapes || matches!(mode.as_str(), "native" | "native-reverse");
     let reverse = matches!(mode.as_str(), "cooperative-reverse" | "native-reverse");
     let calibrate = matches!(mode.as_str(), "calibrate" | "price-shapes");
@@ -32,7 +39,7 @@ fn main() {
         ..Default::default()
     }))
     .unwrap();
-    for (name, n) in [
+    let mut entries = [
         ("win65536", 65536),
         ("b65536", 65536u32),
         ("l65536", 65536),
@@ -40,7 +47,12 @@ fn main() {
         ("mixed18", 1 << 18),
         ("mixed20", 1 << 20),
         ("mixed22", 1 << 22),
-    ] {
+    ];
+    if let Some(index) = trial {
+        assert!(index < 9);
+        entries[1..4].rotate_left(index % 3);
+    }
+    for (name, n) in entries {
         if winner != (name == "win65536") {
             continue;
         }
@@ -220,6 +232,12 @@ fn main() {
                 .map(|cut| vec![cut; (n.ilog2() / cut) as usize])
                 .collect()
         };
+        if let Some(index) = trial {
+            // All minimum-pass covers of 16 layers. Rotate independently
+            // of the shape order to balance every pair of positions.
+            cuts = vec![vec![2, 7, 7], vec![7, 2, 7], vec![7, 7, 2]];
+            cuts.rotate_left(index / 3);
+        }
         if calibrate {
             // Each legal (start, width) occurs in one full transform at
             // its offset modulo width. Fill uncovered ends with singles.
@@ -250,7 +268,11 @@ fn main() {
         }
         for steps in cuts {
             let passes = steps.len() as u32;
-            let label = steps.iter().copied().max().unwrap();
+            let label = if trial.is_some() {
+                steps.iter().fold(0, |acc, width| 10 * acc + width)
+            } else {
+                steps.iter().copied().max().unwrap()
+            };
             // Only change the radix word when a path mixes local widths.
             let cut = steps.iter().copied().find(|&w| w != 7).unwrap_or(1);
             let mixed = steps.iter().any(|&w| w != 7 && w != cut);
@@ -322,7 +344,7 @@ fn main() {
                     }
                     begin += width;
                     let mut p = enc.begin_compute_pass(&ComputePassDescriptor {
-                        timestamp_writes: if calibrate {
+                        timestamp_writes: if calibrate || trace {
                             Some(ComputePassTimestampWrites {
                                 query_set: &queries,
                                 beginning_of_pass_write_index: Some(2 * i),
@@ -342,7 +364,7 @@ fn main() {
                     p.set_bind_group(1, &status[i as usize + 1], &[]);
                     p.dispatch_workgroups(count, 1, 1);
                 }
-                let count = if calibrate { 2 * passes } else { 2 };
+                let count = if calibrate || trace { 2 * passes } else { 2 };
                 enc.resolve_query_set(&queries, 0..count, &resolve, 0);
                 enc.copy_buffer_to_buffer(&resolve, 0, &read, 256, 8 * count as u64);
                 for i in 0..=passes {
@@ -392,7 +414,7 @@ fn main() {
                     );
                 }
                 let ticks = stamp(count as usize - 1) - stamp(0);
-                if calibrate && round > 0 {
+                if (calibrate || trace) && round > 0 {
                     let mut start = 0;
                     for (i, width) in steps.iter().enumerate() {
                         let gap = if i == 0 {

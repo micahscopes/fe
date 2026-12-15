@@ -1,18 +1,34 @@
 """Generate measured inputs and independent exhaustive Fe test assertions."""
 from native_costs import WIDTHS, collect, covers
 from pathlib import Path
+from statistics import median
 import sys
+
+
+def outgoing(lines, name):
+    samples = {w: [] for w in WIDTHS}
+    for line in lines:
+        row = line.split()
+        if row[:2] == ["sample", name]:
+            _, start, width, _, gap = map(int, row[2:])
+            if start:
+                samples[previous].append(gap)
+            previous = width
+    return {w: round(median(values)) for w, values in samples.items()}
 
 
 def fixture(lines):
     scores = []
     for tag in "BLR":
-        costs, gap = collect(lines, tag.lower() + "65536", 16)
-        print(f"const PRICE_{tag}: NativePlan = priced_native<16>([")
+        name = tag.lower() + "65536"
+        costs, _ = collect(lines, name, 16)
+        gaps = outgoing(lines, name)
+        print(f"const PRICE_{tag}: NativePlan = priced_outgoing<16>([")
         for i in range(16):
             print("    " + str([costs.get((i, w), 0) for w in WIDTHS]) + ",")
-        print(f"], {gap})")
-        options = list(covers(costs, gap, 16))
+        print(f"], {[gaps[w] for w in WIDTHS]})")
+        options = [(work + sum(gaps[w] for w in path[:-1]), path)
+                   for work, path in covers(costs, 0, 16)]
         score = min(p for p, _ in options)
         scores.append(score)
         print(f"static_assert(PRICE_{tag}.work == {score})")

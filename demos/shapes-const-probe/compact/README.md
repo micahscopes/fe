@@ -379,8 +379,8 @@ shapes. All six cases checked every output against independent formulas.
 
 ### Selecting both shape and pass boundaries at compile time
 
-Run `resident "$FE_GPU_OUT_DIR" price-shapes poll > calibration.log`,
-then `python3 shape_costs.py calibration.log`. The output replaces the
+Run `resident "$FE_GPU_OUT_DIR" price-shapes poll > price-shapes.log`,
+then `python3 shape_costs.py price-shapes.log`. The output replaces the
 generated block from PRICE_B through the WINNER.tree assertion in src/lib.fe.
 Rebuild the matrix and run `resident "$FE_GPU_OUT_DIR" winner poll`.
 The generated win65536 and win_round functions consume the same Fe choice.
@@ -388,14 +388,15 @@ Keep the two shader files from the same build.
 
 The fixture uses only a final reader. Per shape, 14 complete schedules
 sample all 54 legal intervals of width 1, 2, 4 or 7. Fe minimizes the sum
-of pass medians and one median inter-pass gap per internal boundary.
+of pass medians and the median gap following each nonfinal pass, grouped
+by that pass’s width. The final pass incurs no outgoing gap.
 Python independently enumerates 5,593 covers per shape and emits assertions
 on the score, membership in the set of minimizing paths, and winning tree.
 The packed native protocol supports at most ten passes and will reject a
 longer winner at compile time. This limit applies to transporting a choice,
 not to the search.
 
-The recorded RTX 5090 profile predicts 22,432 ns for bush, 22,528 ns for
+The original pooled-gap RTX 5090 model predicted 22,432 ns for bush, 22,528 ns for
 left and 22,448 ns for right. Those differences are too small to establish
 a hardware ranking. In particular the gap medians vary by up to 48 ns.
 The predicted sums are estimates, not measured whole-transform timings.
@@ -403,3 +404,42 @@ The predicted sums are estimates, not measured whole-transform timings.
 A fresh winner run returned 2 + 7 + 7. Ten polled trials gave medians
 of 25.44 µs on device and 268.81 µs through readback, versus 79.184 µs
 and 484.62 µs for eight pairs in that run. Both checked every output.
+
+### Checking the cost model against whole transforms
+
+Use the same build and device as the calibration. Save the calibration
+as price-shapes.log. Run these modes in separate processes.
+
+```sh
+for i in 0 1 2 3 4 5 6 7 8; do
+    resident "$FE_GPU_OUT_DIR" "validate-$i" poll > "validate-$i.log" || exit 1
+done
+python3 validate_shapes.py .
+resident "$FE_GPU_OUT_DIR" trace-shapes poll > trace-shapes.log
+```
+
+Validation rotates shapes and the three possible minimum-pass covers
+independently. Every combination appears once at every position. The
+harness checks a dense input and an edited input before ten timed trials
+of each combination. The report takes the median of nine trial medians.
+The separate trace inserts timestamps at every pass, which can perturb
+timing. Use the validation runs for whole-transform comparisons.
+
+On the first RTX 5090 sweep, ending with width 2 was slowest across
+all three shapes. The original pooled model tied all three placements
+on bush and left, and preferred the slowest one on right. The diagnostic
+trace measured a median gap of 14.88 µs between widths 7 and 2 on bush,
+versus 11.79 µs between 2 and 7. These timestamps include backend
+scheduling effects and cannot isolate the cost of a hardware barrier.
+
+The revised model uses the original calibration grouped by preceding
+width. It can distinguish the final pass while retaining the same
+additive search. It still ties 277 and 727 for these prices. The
+three-digit labels spell out pass widths in execution order.
+
+In a second sweep with the revised model frozen and block order reversed,
+772 was fastest in zero of 27 shape-by-block comparisons. The median GPU
+time across those comparisons was 25.472 µs for both 277 and 727, versus
+27.600 µs for 772. Mean absolute error across nine shape/path medians
+fell from 4.546 to 3.696 µs. This remains a ranking heuristic for this
+device and workload. It overestimated all nine whole-transform medians.
