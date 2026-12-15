@@ -91,14 +91,14 @@ impl<'db> SpanTransitionChain<'db> {
             ChainRoot::Expr(e) => e.body.top_mod(db),
             ChainRoot::Pat(p) => p.body.top_mod(db),
             ChainRoot::AssocMember(m) => m.item().top_mod(db),
-            ChainRoot::Generated(g) => g.home,
+            ChainRoot::Generated(g) => g.home(db),
         }
     }
 
     /// The HIR scope this span originates from, used e.g. for visibility
     /// checks at the error location. For body-relative roots this is the
     /// body's scope; for item roots it is the item's own scope.
-    pub(super) fn scope(&self) -> ScopeId<'db> {
+    pub(super) fn scope(&self, db: &'db dyn HirDb) -> ScopeId<'db> {
         match self.root {
             ChainRoot::ItemKind(item) => ScopeId::from_item(item),
             ChainRoot::TopMod(top_mod) => ScopeId::from_item(top_mod.into()),
@@ -120,7 +120,7 @@ impl<'db> SpanTransitionChain<'db> {
             ChainRoot::Expr(e) => e.body.scope(),
             ChainRoot::Pat(p) => p.body.scope(),
             ChainRoot::AssocMember(m) => ScopeId::from_item(m.item()),
-            ChainRoot::Generated(g) => g.scope,
+            ChainRoot::Generated(g) => g.scope(db),
         }
     }
 
@@ -141,15 +141,16 @@ impl<'db> SpanTransitionChain<'db> {
             ChainRoot::Stmt(stmt) => Some(stmt.body),
             ChainRoot::Expr(expr) => Some(expr.body),
             ChainRoot::Pat(pat) => Some(pat.body),
-            ChainRoot::Generated(generated) => generated.body,
+            ChainRoot::Generated(generated) => generated.body(db),
             _ => None,
         };
-        Self::new(GeneratedRoot {
+        Self::new(GeneratedRoot::new(
+            db,
             syntax,
-            home: self.top_mod(db),
-            scope: self.scope(),
+            self.top_mod(db),
+            self.scope(db),
             body,
-        })
+        ))
     }
 }
 
@@ -182,32 +183,33 @@ pub(crate) enum ChainRoot<'db> {
 /// was spliced into: where a list splice got an element of a tuple type or a generic
 /// argument list. It keeps the home of the span it was made from, which is where the
 /// error is reported.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, SalsaValue)]
+///
+/// The four fields are interned, so that the root is one id like the other roots.
+/// A span is held by every frame of every pass that walks a type, and a root that
+/// holds these fields inline makes each of those frames, and so the deepest type
+/// a pass can check, larger.
+#[salsa::interned]
+#[derive(Debug)]
 pub(crate) struct GeneratedRoot<'db> {
-    syntax: crate::hir_def::GeneratedMemberSyntax<'db>,
-    home: TopLevelMod<'db>,
-    scope: ScopeId<'db>,
-    body: Option<Body<'db>>,
-}
-
-impl<'db> GeneratedRoot<'db> {
-    pub(crate) fn home_top_mod(self) -> TopLevelMod<'db> {
-        self.home
-    }
-
-    pub(crate) fn body(self) -> Option<Body<'db>> {
-        self.body
-    }
+    #[returns(copy)]
+    pub(crate) syntax: crate::hir_def::GeneratedMemberSyntax<'db>,
+    #[returns(copy)]
+    pub(crate) home: TopLevelMod<'db>,
+    #[returns(copy)]
+    pub(crate) scope: ScopeId<'db>,
+    #[returns(copy)]
+    pub(crate) body: Option<Body<'db>>,
 }
 
 impl ChainInitiator for GeneratedRoot<'_> {
     fn init(&self, db: &dyn crate::SpannedHirDb) -> ResolvedOrigin {
-        let root = top_mod_ast(db, self.syntax.top_mod);
-        let kind = match self.syntax.node.try_to_node(root.syntax()) {
+        let syntax = self.syntax(db);
+        let root = top_mod_ast(db, syntax.top_mod);
+        let kind = match syntax.node.try_to_node(root.syntax()) {
             Some(node) => ResolvedOriginKind::Node(node),
             None => ResolvedOriginKind::None,
         };
-        ResolvedOrigin::new(self.syntax.top_mod.file(db), kind)
+        ResolvedOrigin::new(syntax.top_mod.file(db), kind)
     }
 }
 
