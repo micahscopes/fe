@@ -1,6 +1,6 @@
 use crate::analysis::HirAnalysisDb;
 use crate::analysis::semantic::{SemanticInstanceKey, instance::row_expansion_for_key};
-use crate::analysis::ty::corelib::resolve_lib_trait_path;
+use crate::analysis::ty::closure::CallableTrait;
 use crate::analysis::ty::diagnostics::{BodyDiag, FuncBodyDiag};
 use crate::analysis::ty::effects::{EffectKeyKind, rows::RowExpansion};
 use crate::analysis::ty::trait_def::ImplementorOrigin;
@@ -305,13 +305,9 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
 
     fn undecided_callable(&self, func: Func<'db>, callable: &Callable<'db>) -> Option<Func<'db>> {
         // Only the canonical callable traits resolve constness at the use.
-        let defers = callable.trait_inst().is_some_and(|inst| {
-            ["core::functional::Fn", "core::functional::FnMut"]
-                .into_iter()
-                .any(|path| {
-                    resolve_lib_trait_path(self.db, func.scope(), path) == Some(inst.def(self.db))
-                })
-        });
+        let defers = callable
+            .trait_inst()
+            .is_some_and(|inst| CallableTrait::of(self.db, inst.def(self.db)).is_some());
         (!defers).then_some(func)
     }
 
