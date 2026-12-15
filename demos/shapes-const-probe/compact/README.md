@@ -376,3 +376,30 @@ encoding, submission and polled readback with pipelines and tables ready.
 
 The runs used fixed order. Repeat in alternating order before ranking
 shapes. All six cases checked every output against independent formulas.
+
+### Selecting both shape and pass boundaries at compile time
+
+Run `resident "$FE_GPU_OUT_DIR" price-shapes poll > calibration.log`,
+then `python3 shape_costs.py calibration.log`. The output replaces the
+generated block from PRICE_B through the WINNER.tree assertion in src/lib.fe.
+Rebuild the matrix and run `resident "$FE_GPU_OUT_DIR" winner poll`.
+The generated win65536 and win_round functions consume the same Fe choice.
+Keep the two shader files from the same build.
+
+The fixture uses only a final reader. Per shape, 14 complete schedules
+sample all 54 legal intervals of width 1, 2, 4 or 7. Fe minimizes the sum
+of pass medians and one median inter-pass gap per internal boundary.
+Python independently enumerates 5,593 covers per shape and emits assertions
+on the score, membership in the set of minimizing paths, and winning tree.
+The packed native protocol supports at most ten passes and will reject a
+longer winner at compile time. This limit applies to transporting a choice,
+not to the search.
+
+The recorded RTX 5090 profile predicts 22,432 ns for bush, 22,528 ns for
+left and 22,448 ns for right. Those differences are too small to establish
+a hardware ranking. In particular the gap medians vary by up to 48 ns.
+The predicted sums are estimates, not measured whole-transform timings.
+
+A fresh winner run returned 2 + 7 + 7. Ten polled trials gave medians
+of 25.44 µs on device and 268.81 µs through readback, versus 79.184 µs
+and 484.62 µs for eight pairs in that run. Both checked every output.

@@ -8,10 +8,11 @@ fn main() {
     let mode = std::env::args().nth(2).unwrap_or_default();
     // Diagnostic only. Active polling trades CPU for readback latency.
     let poll = std::env::args().nth(3).as_deref() == Some("poll");
-    let shapes = mode == "shapes";
-    let native = shapes || matches!(mode.as_str(), "native" | "native-reverse");
+    let winner = mode == "winner";
+    let shapes = matches!(mode.as_str(), "shapes" | "price-shapes");
+    let native = winner || shapes || matches!(mode.as_str(), "native" | "native-reverse");
     let reverse = matches!(mode.as_str(), "cooperative-reverse" | "native-reverse");
-    let calibrate = std::env::args().nth(2).as_deref() == Some("calibrate");
+    let calibrate = matches!(mode.as_str(), "calibrate" | "price-shapes");
     let cooperative =
         native || calibrate || reverse || std::env::args().nth(2).as_deref() == Some("cooperative");
     let planned = std::env::args().nth(2).as_deref() == Some("planned");
@@ -32,6 +33,7 @@ fn main() {
     }))
     .unwrap();
     for (name, n) in [
+        ("win65536", 65536),
         ("b65536", 65536u32),
         ("l65536", 65536),
         ("r65536", 65536),
@@ -39,6 +41,9 @@ fn main() {
         ("mixed20", 1 << 20),
         ("mixed22", 1 << 22),
     ] {
+        if winner != (name == "win65536") {
+            continue;
+        }
         if (shapes && n != 65536) || (!shapes && matches!(name, "l65536" | "r65536")) {
             continue;
         }
@@ -95,7 +100,9 @@ fn main() {
         };
         let pipe = compile(code);
         let tile = cooperative.then(|| {
-            let file = if name == "l65536" {
+            let file = if winner {
+                "cachedWin"
+            } else if name == "l65536" {
                 "cachedL"
             } else if name == "r65536" {
                 "cachedR"

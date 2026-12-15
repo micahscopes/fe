@@ -268,7 +268,7 @@ fn compact_ntt() {
         .collect();
     let want = direct_sum(&input, 2_013_265_921, 31);
     for name in [
-        "b256", "l256", "r256", "b65536", "l65536", "r65536", "mixed18", "mixed20", "mixed22",
+        "b256", "l256", "r256", "b65536", "l65536", "r65536", "win65536", "mixed18", "mixed20", "mixed22",
     ] {
         let entry = find_func(&db, ingot.root_mod(&db), name).unwrap();
         let stage = lower_function(&db, entry).unwrap_or_else(|d| panic!("{name}: {d}"));
@@ -505,7 +505,7 @@ fn cooperative_tile() {
     assert!(lower_function(&db, table).is_err());
     let cached = lower_table_exchange(&db, table, 16).unwrap();
     common::naga_roundtrip(&cached).unwrap();
-    for (entry, file) in [("l_round", "cachedL.wgsl"), ("r_round", "cachedR.wgsl")] {
+    for (entry, file) in [("l_round", "cachedL.wgsl"), ("r_round", "cachedR.wgsl"), ("win_round", "cachedWin.wgsl")] {
         let func = find_func(&db, ingot.root_mod(&db), entry).unwrap();
         let shader = lower_table_exchange(&db, func, 16).unwrap();
         common::naga_roundtrip(&shader).unwrap();
