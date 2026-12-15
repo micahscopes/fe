@@ -1602,13 +1602,16 @@ module.exports = grammar({
 
     // Required signatures and associated members are permitted at the
     // quotation boundary, even where ordinary blocks require definitions.
-    quote_members: $ => seq(
+    // A body whose only member is `type A = T` also reads as a block of items,
+    // where it is a type alias, as the compiler reads it: a member has no `=`
+    // or generic parameters. The block wins that tie.
+    quote_members: $ => prec.dynamic(-1, seq(
       '{',
       repeat(choice($._item, $._terminated_quote_splice)),
       $._quoted_member,
       repeat(choice($._item, $._terminated_quote_splice, $._quoted_member)),
       '}',
-    ),
+    )),
 
     _terminated_quote_splice: $ => seq($._quote_splice, $._terminator),
 
