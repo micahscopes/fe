@@ -1,0 +1,62 @@
+struct Ask { pub amount: u32 }
+struct Counter { pub total: u32 }
+struct Increment { pub amount: u32 }
+
+impl core::actor::Request for Ask {
+    type Reply = u32
+}
+
+impl core::actor::Handles<Ask> for Counter {
+    uses E = (increment: Increment)
+
+    fn handle(mut self, _ request: own Ask) -> u32 uses E {
+        self.total += request.amount + increment.amount
+        self.total
+    }
+}
+
+fn deliver<M: actor::Request, A: actor::Handles<M>>(
+    _ counter: mut A,
+    _ request: own M,
+) -> M::Reply uses A::E {
+    counter.handle(request)
+}
+
+fn prelude_bounds<M: Request, A: Handles<M>>(_ handler: mut A, _ request: own M) -> M::Reply
+uses A::E {
+    deliver(mut handler, request)
+}
+
+fn observe(_ resolution: own core::actor::Resolution<Ask>) -> u32 {
+    match resolution {
+        actor::Resolution::Reply(reply) => reply
+        actor::Resolution::Fault(cause) => cause.code
+        actor::Resolution::Cancelled => 0
+        actor::Resolution::Blocked(origin, cause) => {
+            assert(origin.incarnation == 1)
+            assert(origin.serial == 2)
+            match cause.stage {
+                Option::Some(stage) => assert(stage == 2)
+                Option::None => assert(false)
+            }
+            assert(cause.code == 7)
+            cause.code
+        }
+        actor::Resolution::Lost => 1
+    }
+}
+
+#[test]
+fn actor_core_minimum() {
+    var counter = Counter { total: 0 }
+    let increment = Increment { amount: 3 }
+    let reply = with (Increment = increment) {
+        prelude_bounds(mut counter, Ask { amount: 4 })
+    }
+    assert(reply == 7)
+    assert(counter.total == 7)
+    assert(observe(actor::Resolution::Reply(reply)) == 7)
+    let origin: core::actor::Occurrence = actor::Occurrence { incarnation: 1, serial: 2 }
+    let cause: core::actor::FaultCause = actor::FaultCause { stage: Option::Some(2), code: 7 }
+    assert(observe(actor::Resolution::Blocked(origin, cause)) == 7)
+}

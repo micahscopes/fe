@@ -5,6 +5,7 @@ pub use clone::Clone
 pub use marker::{Clearable, Copy, Pinned, Snapshot}
 pub use abi::{self, *}
 pub use message::MsgVariant
+pub use actor
 pub use error::ErrorVariant
 pub use ops::{self, *}
 pub use ptr::{self, *}

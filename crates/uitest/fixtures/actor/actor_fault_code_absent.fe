@@ -1,0 +1,1 @@
+fn read_code(_ code: core::actor::FaultCode) {}

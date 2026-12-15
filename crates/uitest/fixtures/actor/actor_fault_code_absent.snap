@@ -1,0 +1,10 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/actor/actor_fault_code_absent.fe
+---
+error[2-0002]: `FaultCode` is not found
+  ┌─ actor_fault_code_absent.fe:1:35
+  │
+1 │ fn read_code(_ code: core::actor::FaultCode) {}
+  │                                   ^^^^^^^^^ `FaultCode` is not found

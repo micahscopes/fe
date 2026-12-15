@@ -6700,3 +6700,31 @@ fn test_cli_build_payable_return_abi() {
         serde_json::json!([{"name": "", "type": "uint256"}])
     );
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn actor_core_minimum() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ingots/actor/fixtures/m0/core_minimum");
+    let output = Command::new("timeout")
+        .args([
+            "120",
+            "prlimit",
+            "--as=12000000000",
+            "--",
+            fe_binary(),
+            "test",
+        ])
+        .arg(fixture)
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run actor core minimum fixture");
+    let receipt = normalize_output(&String::from_utf8_lossy(&output.stdout));
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{receipt}\n{errors}");
+    assert!(
+        receipt.contains("PASS  [<time>] actor_core_minimum"),
+        "{receipt}\n{errors}"
+    );
+    print!("{receipt}");
+}

@@ -258,3 +258,38 @@ mod wasm {
         db.run_on_top_mod(top_mod);
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn actor_resolution_exhaustive() {
+    macro_rules! check {
+        ($name:literal, $reason:literal) => {{
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/actor/", $name, ".fe");
+            let content = include_str!(concat!("../fixtures/actor/", $name, ".fe"));
+            let diags = diagnostics(&mut DriverDataBase::default(), path, content);
+            assert_eq!(
+                diags
+                    .lines()
+                    .filter(|line| line.starts_with("error["))
+                    .count(),
+                1,
+                "{diags}"
+            );
+            assert!(diags.contains($reason), "{diags}");
+            snap_test!(diags, path);
+            print!("{diags}");
+        }};
+    }
+
+    check!("actor_resolution_exhaustive", "Resolution::Lost");
+    check!(
+        "actor_request_conflict",
+        "error[5-0001]: conflicting trait implementations"
+    );
+    check!("actor_fault_code_absent", "`FaultCode` is not found");
+    check!("actor_fault_stage_required", "missing `stage`");
+    check!(
+        "actor_handler_reply_mismatch",
+        "expected `bool`, found `u32`"
+    );
+}

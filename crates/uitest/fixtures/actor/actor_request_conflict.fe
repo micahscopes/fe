@@ -1,0 +1,9 @@
+struct Ask {}
+
+impl core::actor::Request for Ask {
+    type Reply = u32
+}
+
+impl Request for Ask {
+    type Reply = bool
+}

@@ -1,0 +1,13 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/actor/actor_request_conflict.fe
+---
+error[5-0001]: conflicting trait implementations
+  ┌─ actor_request_conflict.fe:3:31
+  │
+3 │ impl core::actor::Request for Ask {
+  │                               ^^^ this trait implementation
+  ·
+7 │ impl Request for Ask {
+  │                  --- conflicts with this trait implementation

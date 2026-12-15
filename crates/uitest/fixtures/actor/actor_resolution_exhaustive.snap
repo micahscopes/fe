@@ -1,0 +1,17 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/actor/actor_resolution_exhaustive.fe
+---
+error[8-0034]: non-exhaustive patterns: type `Resolution<Ask>` is not covered
+   ┌─ actor_resolution_exhaustive.fe:10:5
+   │
+10 │ ╭     match resolution {
+11 │ │         Resolution::Reply(reply) => reply
+12 │ │         Resolution::Fault(cause) => cause.code
+13 │ │         Resolution::Cancelled => 0
+14 │ │         Resolution::Blocked(_, cause) => cause.code
+15 │ │     }
+   │ ╰─────^ match expression does not cover all possible values
+   │
+   = Not covered: `Resolution::Lost`

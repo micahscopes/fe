@@ -1,0 +1,15 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/actor/actor_handler_reply_mismatch.fe
+---
+error[6-0008]: method `handle` has incompatible return type
+   ┌─ actor_handler_reply_mismatch.fe:11:8
+   │
+11 │     fn handle(mut self, _ request: own Ask) -> u32 uses E {
+   │        ^^^^^^ expected `bool`, found `u32`
+   │
+   ┌─ src/actor.fe:11:8
+   │
+11 │     fn handle(mut self, _ m: own M) -> M::Reply uses E
+   │        ------ trait requires this return type

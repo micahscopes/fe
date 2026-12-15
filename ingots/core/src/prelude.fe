@@ -5,6 +5,7 @@ pub use super::{
     error::ErrorVariant,
     map::HashMap,
     message::MsgVariant,
+    actor::{Request, Handles},
     num::Abs,
     num::Bounded,
     num::IntDowncast,

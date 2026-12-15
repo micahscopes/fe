@@ -1,0 +1,35 @@
+use super::option::Option
+
+/// The reply relation of a request type.
+pub trait Request {
+    type Reply
+}
+
+/// The handler for request `M`, with its own effect row.
+pub trait Handles<M: Request> {
+    uses E
+    fn handle(mut self, _ m: own M) -> M::Reply uses E
+}
+
+/// The identity of one admitted asynchronous use. Never reused or truncated.
+pub struct Occurrence {
+    pub incarnation: u64,
+    pub serial: u64,
+}
+
+/// Why an occurrence that ran did not reply.
+/// The stage is the failing stage of a composite request, or None for any other fault.
+/// The code space is shared by every target.
+pub struct FaultCause {
+    pub stage: Option<u16>,
+    pub code: u32,
+}
+
+/// The five outcomes of an asynchronous resolution.
+pub enum Resolution<M: Request> {
+    Reply(M::Reply),
+    Fault(FaultCause),
+    Cancelled,
+    Blocked(Occurrence, FaultCause),
+    Lost,
+}
