@@ -10,6 +10,8 @@ const count: u256 = 701
 
 pub enum BodyErrorKind {
     MissingBody,
+    UnsupportedNamedResult,
+    UnsupportedLiteralDivision,
     UnsupportedStatement,
     UnsupportedExpression,
     UnsupportedType,
@@ -143,6 +145,16 @@ pub const fn translate_arms<
         }
         var reply: Option<Word> = Option::None
         if function.ret_count > 0 {
+            // Named results are locals in Solidity, even when their spelling
+            // matches a state variable. Refuse them before body lookup.
+            var ordinal: usize = 0
+            while ordinal < (function.ret_count as usize) {
+                let name = full.unit.params[(function.ret_start as usize) + ordinal].name
+                if name.len > 0 {
+                    return failure(BodyErrorKind::UnsupportedNamedResult, name)
+                }
+                ordinal += 1
+            }
             let ret = full.unit.params[function.ret_start as usize]
             let node = full.unit.types.nodes[ret.ty as usize]
             reply = word_type(node, entry.reply)
@@ -530,6 +542,19 @@ const fn hint<const N: usize, const P: usize, const V: usize, const E: usize, co
     }
 }
 
+const fn literal_only<const E: usize, const S: usize>(_ ast: AstArena<E, S>, _ id: u16) -> bool {
+    if id == 0 || (id as usize) >= ast.expr_count { return false }
+    let node = ast.exprs[id as usize]
+    match node.kind {
+        ExprKind::NumberLit | ExprKind::HexLit | ExprKind::BoolLit => true,
+        ExprKind::Unary => literal_only(ast, node.lhs),
+        ExprKind::Binary => literal_only(ast, node.lhs) && literal_only(ast, node.rhs),
+        ExprKind::Ternary => literal_only(ast, node.lhs)
+            && literal_only(ast, node.rhs) && literal_only(ast, node.extra),
+        _ => false,
+    }
+}
+
 const fn emit_expr<const N: usize, const P: usize, const V: usize, const E: usize, const S: usize>(
     _ cx: Context<N, P, V, E, S>, _ id: u16, _ expected: Word, _ at: Span, _ effects: mut Effects<V>,
 ) -> Result<BodyError, Code<Expr>> {
@@ -601,6 +626,11 @@ const fn emit_expr<const N: usize, const P: usize, const V: usize, const E: usiz
             failure(BodyErrorKind::UnsupportedExpression, node.span)
         }
         ExprKind::Binary => {
+            // Integer words cannot represent Solidity's rational literal
+            // intermediates. Keep runtime division for typed operands.
+            if node.op == TokKind::Slash && literal_only(cx.ast, node.lhs) && literal_only(cx.ast, node.rhs) {
+                return failure(BodyErrorKind::UnsupportedLiteralDivision, node.span)
+            }
             let logical = node.op == TokKind::AmpAmp || node.op == TokKind::PipePipe
             let compares = comparison(node.op)
             if (compares || logical) != (expected.width == 0) {
