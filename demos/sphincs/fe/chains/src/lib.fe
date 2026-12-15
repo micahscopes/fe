@@ -140,6 +140,53 @@ pub fn chain(
     extract_digest(ref state)
 }
 
+/// Layout of seed || address || digest || suffix within one Keccak block.
+/// Offsets are bytes. Keccak words are little endian after address encoding.
+const DIGEST_BYTES: u32 = 18
+const RATE_BYTES: u32 = 136
+const LAYER_AT: u32 = DIGEST_BYTES
+const TREE_LOW_AT: u32 = LAYER_AT + 1 + 4
+const DOMAIN_AT: u32 = TREE_LOW_AT + 4
+const KEYPAIR_AT: u32 = DOMAIN_AT + 1
+const CHAIN_AT: u32 = KEYPAIR_AT + 4
+const STEP_AT: u32 = CHAIN_AT + 4
+const DIGEST_AT: u32 = STEP_AT + 4
+const SUFFIX_AT: u32 = DIGEST_AT + DIGEST_BYTES
+
+const fn bit_in_word(_ byte: u32) -> u32 {
+    (byte % 4) * 8
+}
+
+const fn lane_at(_ byte: u32) -> usize {
+    (byte / 8) as usize
+}
+
+const fn preceding_mask(_ byte: u32) -> u32 {
+    (1 << bit_in_word(byte)) - 1
+}
+
+const LAYER_SHIFT: u32 = bit_in_word(LAYER_AT)
+const TREE_LEFT: u32 = bit_in_word(TREE_LOW_AT)
+const TREE_RIGHT: u32 = 32 - TREE_LEFT
+const SEED_MASK: u32 = preceding_mask(LAYER_AT)
+const TAIL_MASK: u32 = preceding_mask(SUFFIX_AT)
+const SUFFIX: u32 = 1 << bit_in_word(SUFFIX_AT)
+const PAD: u32 = 128 << bit_in_word(RATE_BYTES - 1)
+const STEP_LANE: usize = lane_at(STEP_AT)
+const FIRST_LANE: usize = lane_at(DIGEST_AT)
+const LAST_LANE: usize = lane_at(SUFFIX_AT)
+const PAD_LANE: usize = lane_at(RATE_BYTES - 1)
+
+#[test]
+fn layout_laws() {
+    assert(DIGEST_AT == 40 && SUFFIX_AT == 58)
+    assert(FIRST_LANE * 8 == 40 && LAST_LANE == FIRST_LANE + 2)
+    assert(STEP_LANE == 4 && PAD_LANE == 16)
+    assert(TREE_LEFT + TREE_RIGHT == 32)
+    assert(TAIL_MASK == 65535 && SUFFIX == 65536 && PAD == 0x80000000)
+    assert((TAIL_MASK & SUFFIX) == 0)
+}
+
 fn reverse_bytes(_ word: u32) -> u32 {
     ((word & 255) << 24) | ((word & 65280) << 8)
         | ((word >> 8) & 65280) | (word >> 24)
@@ -153,7 +200,7 @@ fn advance(_ state: mut State, _ start: u32, _ end: u32) {
     let b = state[1]
     let c = state[2]
     let d = state[3]
-    let e = state[4]
+    let e = state[STEP_LANE]
     var step = start
     while step < end {
         permute(mut state)
@@ -169,11 +216,11 @@ fn advance(_ state: mut State, _ start: u32, _ end: u32) {
             state[2] = c
             state[3] = d
             let word = reverse_bytes(step)
-            state[4] = Lane { lo: e.lo, hi: word }
-            state[5] = x
-            state[6] = y
-            state[7] = Lane { lo: (z.lo & 65535) | 65536, hi: 0 }
-            state[16] = Lane { lo: 0, hi: 0x80000000 }
+            state[STEP_LANE] = Lane { lo: e.lo, hi: word }
+            state[FIRST_LANE] = x
+            state[FIRST_LANE + 1] = y
+            state[LAST_LANE] = Lane { lo: (z.lo & TAIL_MASK) | SUFFIX, hi: 0 }
+            state[PAD_LANE] = Lane { lo: 0, hi: PAD }
         }
     }
 }
@@ -344,20 +391,20 @@ fn map_chain(_ index: u32, _ label: ref ChainLabel, _ group: u32, _ extra: usize
     state[0] = Lane { lo: src.load(3), hi: src.load(4) }
     state[1] = Lane { lo: src.load(5), hi: src.load(6) }
     let tree = reverse_bytes(label.tree.low)
-    state[2] = Lane { lo: (src.load(7) & 65535) | ((label.layer as u32) << 16), hi: tree << 24 }
+    state[2] = Lane { lo: (src.load(7) & SEED_MASK) | ((label.layer as u32) << LAYER_SHIFT), hi: tree << TREE_LEFT }
     let leaf = label.keypair
-    state[3] = Lane { lo: tree >> 8, hi: reverse_bytes(leaf) }
-    state[4] = Lane { lo: reverse_bytes(label.chain_index), hi: reverse_bytes(offset) }
-    state[5] = Lane { lo: src.load(extra + base + 8), hi: src.load(extra + base + 9) }
-    state[6] = Lane { lo: src.load(extra + base + 10), hi: src.load(extra + base + 11) }
-    state[7] = Lane { lo: (src.load(extra + base + 12) & 65535) | 65536, hi: 0 }
-    state[16] = Lane { lo: 0, hi: 0x80000000 }
+    state[3] = Lane { lo: tree >> TREE_RIGHT, hi: reverse_bytes(leaf) }
+    state[STEP_LANE] = Lane { lo: reverse_bytes(label.chain_index), hi: reverse_bytes(offset) }
+    state[FIRST_LANE] = Lane { lo: src.load(extra + base + 8), hi: src.load(extra + base + 9) }
+    state[FIRST_LANE + 1] = Lane { lo: src.load(extra + base + 10), hi: src.load(extra + base + 11) }
+    state[LAST_LANE] = Lane { lo: (src.load(extra + base + 12) & TAIL_MASK) | SUFFIX, hi: 0 }
+    state[PAD_LANE] = Lane { lo: 0, hi: PAD }
     advance(mut state, offset, limit)
     dst.store(base, state[0].lo)
     dst.store(base + 1, state[0].hi)
     dst.store(base + 2, state[1].lo)
     dst.store(base + 3, state[1].hi)
-    dst.store(base + 4, state[2].lo & 65535)
+    dst.store(base + 4, state[2].lo & TAIL_MASK)
 }
 
 /// A map of ordered steps has no cross-lane dependencies. Compose adjacent
