@@ -158,7 +158,89 @@ pub fn print_module(m: &Module) -> Result<String, PrintError> {
 }
 
 pub fn print_module_with_stats(m: &Module) -> Result<(String, PrintStats), PrintError> {
+    print_with_entry(m, None)
+}
+
+// Even a helper reached through a nested call must be independent of the
+// physical device. Only the collective wrapper owns bindings and lane IDs.
+fn touches_device(body: &[Stmt]) -> bool {
+    body.iter().any(|stmt| {
+        match stmt {
+            Stmt::BufStore { .. } => return true,
+            Stmt::If { then, els, .. } if touches_device(then) || touches_device(els) => {
+                return true;
+            }
+            Stmt::Loop { body } | Stmt::Block { body } => return touches_device(body),
+            _ => {}
+        }
+        let mut found = false;
+        stmt.each_expr(&mut |expr| {
+            visit_expr(expr, &mut |e| {
+                found |= matches!(
+                    e,
+                    Expr::GlobalX | Expr::BufLoad { .. } | Expr::BufLen { .. }
+                );
+            })
+        });
+        found
+    })
+}
+
+/// Emit a closed workgroup map followed by a gather at every phase.
+/// The pure Fe function receives (round, lane, left, right) and returns
+/// two producer values and two source ports. Only this wrapper owns
+/// storage and barriers. The caller supplies disjoint input/output bindings
+/// and a zeroed status word, and checks status before consuming any tile.
+pub fn print_exchange(m: &Module, root: FuncId, rounds: u32) -> Result<String, PrintError> {
+    let Some(f) = m.functions.get(root) else {
+        return Err(PrintError::Malformed("missing exchange function".into()));
+    };
+    if m.stage.is_some()
+        || m.entry.is_some()
+        || !(1..=32).contains(&rounds)
+        || m.functions
+            .iter()
+            .any(|function| touches_device(&function.body))
+        || f.params.len() != 4
+        || f.params.iter().any(|p| p.by_ref || p.ty != Ty::U32)
+        || f.ret != Some(Ty::array(Ty::U32, 4))
+    {
+        return Err(PrintError::Malformed(
+            "expected a pure four-word exchange function and 1..32 rounds".into(),
+        ));
+    }
+    print_with_entry(m, Some((root, rounds))).map(|(text, _)| text)
+}
+
+fn print_with_entry(
+    m: &Module,
+    exchange: Option<(FuncId, u32)>,
+) -> Result<(String, PrintStats), PrintError> {
     let mut names = std::collections::HashSet::new();
+    if exchange.is_some() {
+        names.extend(
+            [
+                "tile_in",
+                "tile_out",
+                "scratch",
+                "failed",
+                "group_count",
+                "group_id",
+                "lane",
+                "base",
+                "phase",
+                "a",
+                "b",
+                "ports",
+                "live",
+                "workgroupBarrier",
+                "atomicLoad",
+                "atomicStore",
+                "arrayLength",
+            ]
+            .map(str::to_owned),
+        );
+    }
     // Names of the stage's module-scope variables come first, so no item takes them.
     let mut buf_names = HashMap::new();
     let invocation = unique(&mut names, "invocation_x");
@@ -175,7 +257,8 @@ pub fn print_module_with_stats(m: &Module) -> Result<(String, PrintStats), Print
         .then(|| unique(&mut names, "fault"));
     let entry_faults = m.stage.as_ref().is_some_and(|s| can_fault(s.root))
         || m.entry.as_ref().is_some_and(|e| can_fault(e.kernel));
-    let status = entry_faults.then(|| (unique(&mut names, "Status"), unique(&mut names, "status")));
+    let status = (entry_faults || exchange.is_some())
+        .then(|| (unique(&mut names, "Status"), unique(&mut names, "status")));
     let struct_names = m
         .structs
         .iter()
@@ -207,7 +290,11 @@ pub fn print_module_with_stats(m: &Module) -> Result<(String, PrintStats), Print
     }
     if let Some((ty, var)) = &p.status {
         writeln!(out, "struct {ty} {{\n  code: atomic<u32>,\n}}").unwrap();
-        writeln!(out, "@group(1) @binding(0) var<storage, read_write> {var}: {ty};").unwrap();
+        writeln!(
+            out,
+            "@group(1) @binding(0) var<storage, read_write> {var}: {ty};"
+        )
+        .unwrap();
     }
     for (i, s) in m.structs.iter().enumerate() {
         let mut fnames = std::collections::HashSet::new();
@@ -227,10 +314,75 @@ pub fn print_module_with_stats(m: &Module) -> Result<(String, PrintStats), Print
     if let Some(stage) = &m.stage {
         p.stage_entry(stage, &mut out)?;
     }
+    if let Some((root, rounds)) = exchange {
+        p.exchange_entry(root, rounds, &mut out);
+    }
     Ok((out, p.stats))
 }
 
 impl<'m> Printer<'m> {
+    fn exchange_entry(&self, root: FuncId, rounds: u32, out: &mut String) {
+        let status = &self.status.as_ref().unwrap().1;
+        let kernel = &self.func_names[root];
+        let code = FaultKind::IndexOutOfBounds.code();
+        let check = self.fault.as_ref().map_or_else(String::new, |fault| {
+            format!("if {fault} != 0u {{ atomicStore(&failed, {fault}); }}")
+        });
+        // A lane fault ends the pure call only. All lanes still reach both
+        // barriers, so no lane reuses scratch while another is reading it.
+        // The second barrier also separates the last read of failed from
+        // the next round's writes. No failed group publishes any results.
+        writeln!(
+            out,
+            r#"
+@group(0) @binding(0) var<storage, read> tile_in: array<u32>;
+@group(0) @binding(1) var<storage, read_write> tile_out: array<u32>;
+var<workgroup> scratch: array<u32, 128>;
+var<workgroup> failed: atomic<u32>;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) group_id: vec3<u32>,
+        @builtin(num_workgroups) group_count: vec3<u32>,
+        @builtin(local_invocation_index) lane: u32) {{
+  if group_count.y != 1u || group_count.z != 1u ||
+     group_count.x > arrayLength(&tile_in) / 128u ||
+     group_count.x > arrayLength(&tile_out) / 128u {{
+    atomicStore(&{status}.code, {code}u);
+    return;
+  }}
+  let base = group_id.x * 128u;
+  var a = tile_in[base + lane];
+  var b = tile_in[base + lane + 64u];
+  var live = true;
+  for (var phase = 0u; phase < {rounds}u; phase++) {{
+    var ports: array<u32, 4>;
+    if live {{
+      ports = {kernel}(phase, lane, a, b);
+      {check}
+      if ports[2] >= 128u || ports[3] >= 128u {{
+        atomicStore(&failed, {code}u);
+      }}
+      scratch[2u * lane] = ports[0];
+      scratch[2u * lane + 1u] = ports[1];
+    }}
+    workgroupBarrier();
+    live = atomicLoad(&failed) == 0u;
+    if live {{
+      a = scratch[ports[2]];
+      b = scratch[ports[3]];
+    }}
+    workgroupBarrier();
+  }}
+  if live {{
+    tile_out[base + lane] = a;
+    tile_out[base + lane + 64u] = b;
+  }} else if lane == 0u {{
+    atomicStore(&{status}.code, atomicLoad(&failed));
+  }}
+}}"#
+        )
+        .unwrap();
+    }
+
     fn ty(&self, t: &Ty) -> String {
         match t {
             Ty::Bool => "bool".into(),

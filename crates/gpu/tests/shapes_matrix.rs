@@ -484,3 +484,78 @@ fn witnessed_cuts() {
         println!("{name} completed layers {trace:?}");
     }
 }
+
+#[test]
+fn cooperative_tile() {
+    use fe_gpu::wgsl::print_exchange;
+    let dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demos/shapes-const-probe/compact");
+    let url = Url::from_directory_path(dir.canonicalize().unwrap()).unwrap();
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Gpu);
+    assert!(!init_ingot(&mut db, &url));
+    driver::generation::prepare_ingots(&mut db, std::slice::from_ref(&url)).unwrap();
+    let ingot = db.workspace().containing_ingot(&db, url).unwrap();
+    let f = find_func(&db, ingot.root_mod(&db), "tile_round").unwrap();
+    let entry = lower_function(&db, f).unwrap();
+    assert!(print_exchange(&entry.module, entry.root, 0).is_err());
+    assert!(print_exchange(&entry.module, entry.root, 33).is_err());
+    let mut impure = entry.module.clone();
+    impure.functions[entry.root]
+        .body
+        .push(fe_gpu::gir::Stmt::Block {
+            body: vec![fe_gpu::gir::Stmt::Return(Some(fe_gpu::gir::Expr::GlobalX))],
+        });
+    assert!(print_exchange(&impure, entry.root, 7).is_err());
+    let text = print_exchange(&entry.module, entry.root, 7).unwrap();
+    common::naga_roundtrip(&text).unwrap();
+    let input: Vec<u32> = (1..=256u32).map(|i| i.wrapping_mul(2654435761)).collect();
+    let mut expected: Vec<_> = input
+        .chunks_exact(128)
+        .flat_map(|xs| direct_sum(xs, 2_013_265_921, 31))
+        .collect();
+    expected.push(POISON);
+    let buffers = BTreeMap::from([(0, input.clone()), (1, vec![POISON; 257])]);
+    let gpu = device::run_stage(&text, &buffers, 1, 2, true);
+    assert_eq!(gpu.status, Some(0));
+    assert_eq!(gpu.output, expected);
+    let short = BTreeMap::from([(0, input[..255].to_vec()), (1, vec![POISON; 257])]);
+    let failed = device::run_stage(&text, &short, 1, 2, true);
+    assert_eq!(failed.status, Some(FaultKind::IndexOutOfBounds.code()));
+    assert_eq!(failed.output, short[&1]);
+    if let Some(dir) = common::out_dir() {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tile128.wgsl"), &text).unwrap();
+    }
+}
+
+#[test]
+fn cooperative_faults() {
+    let source = r#"
+pub fn invalid(_ step: u32, _ lane: u32, _ a: u32, _ b: u32) -> [u32; 4] {
+    let port: u32 = if lane == 37 && step == 2 { 128 } else { 0 }
+    [a, b, port, 1]
+}
+pub fn early(_ step: u32, _ lane: u32, _ a: u32, _ b: u32) -> [u32; 4] {
+    assert(lane != 37 || step != 2)
+    [a, b, 0, 1]
+}
+"#;
+    common::with_source("exchange.fe", source, Target::Gpu, |db, top| {
+        for (name, fault) in [
+            ("invalid", FaultKind::IndexOutOfBounds),
+            ("early", FaultKind::AssertFailed),
+        ] {
+            let f = find_func(db, top, name).unwrap();
+            let entry = lower_function(db, f).unwrap();
+            let text = fe_gpu::wgsl::print_exchange(&entry.module, entry.root, 7).unwrap();
+            common::naga_roundtrip(&text).unwrap();
+            let buffers = BTreeMap::from([(0, vec![1; 128]), (1, vec![POISON; 128])]);
+            let gpu = device::run_stage(&text, &buffers, 1, 1, true);
+            assert_eq!(gpu.status, Some(fault.code()));
+            assert_eq!(gpu.output, buffers[&1]);
+        }
+    });
+}

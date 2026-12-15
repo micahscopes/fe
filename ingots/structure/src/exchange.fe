@@ -61,3 +61,13 @@ pub const fn local_to<const N: usize, const W: usize>(
     }
     true
 }
+
+// Closed form for one output of the route, in physical word indices.
+// The bit inserted at the current step becomes the producer's port.
+pub const fn source_word(_ step: u32, _ slot: u32) -> u32 {
+    assert(step < 31)
+    let bit: u32 = 1 << step
+    let lower = slot & (bit-1)
+    let higher = slot >> (step+1)
+    ((higher << step) | lower) * 2 + ((slot >> step) & 1)
+}

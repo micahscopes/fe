@@ -113,3 +113,20 @@ The shape objective charges a synthetic layer price per nonidentity phase. The p
 A consumer observing the second bush result changes which decompositions are eligible. For example, after the second layer the right-associated value at position i differs from the bush value by the factor ω raised to floor(i/4) times (i mod 2), even though final coefficients agree. The planner conservatively requires equal phase actions through the last observed interior layer. At the second price profile that excludes right nesting and selects the bush, at three extra work units. This criterion suffices for the fixed binary family. It may reject equivalent implementations that cancel earlier differences before an observation.
 
 The native basis test checks the phase relation, final coefficients and a distinguishing intermediate. The browser uses direct sums with the residual phase and compares every slot at each completed cut. The shader takes only the projected layer table and scalar schedule. CTFE work scores use u64 and stay on the host.
+
+### Cooperative exchange experiment
+
+Run the compact native tests including `tile_round_contract` and the GPU
+`shapes_matrix` tests filtered to `cooperative`. Set `FE_GPU_OUT_DIR` to an
+output directory to collect `tile128.wgsl`. For a hardware check on a secure
+WebGPU page load `check.js` and `check-tile.js` into the same scope and call
+`await checkTile(shaderText)` with the emitted source. This external fixture
+checks every basis vector, three dense inputs, an output guard and two short
+bindings against independent arithmetic and expected fault behavior.
+
+The Fe lane function returns two values and two gather ports. The experimental
+WGSL emitter owns scratch, uniform barriers and publication. Dispatch one
+64-lane workgroup per independent 128-point transform with disjoint bindings
+and a cleared status word. Discard the whole result on any error. The emitter
+does not specify priority between simultaneous faults. This test does not
+change the planner for larger transforms.

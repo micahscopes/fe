@@ -30,7 +30,7 @@ function reference(xs) {
             }
         }
     }
-    const selected = n===256 ? Array.from(xs.keys()) : [0,1,2,17,255,256,8191,n/2,n-1]
+    const selected = n<=256 ? Array.from(xs.keys()) : [0,1,2,17,255,256,8191,n/2,n-1]
     for (const k of selected) {
         const step = power(root,BigInt(k))
         let sum=0n,w=1n
