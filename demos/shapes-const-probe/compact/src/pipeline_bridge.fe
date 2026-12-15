@@ -1,0 +1,101 @@
+// One device per run. Result handles are local to that device.
+// Each module is consumed once, with automatic layout and entry point main.
+use core::num::IntDowncast
+use core::meta::{Code, Generate, Item, append, ident}
+use core::result::Result
+use ctfe_lexer::{parse_webidl, span_eq_bytes, IdlInterface, ParseError}
+use std::wasm::{Log, log_u64}
+
+pub struct Module { pub slot: u32 }
+pub struct PipelineDescriptor { pub shader: Module }
+pub struct PipelineBindings {}
+
+const fn bind<const L: usize>(_ src: [u8; L]) -> Code<Item> {
+    let parsed: Result<ParseError, IdlInterface<1,1,1>> = parse_webidl<L,64,1,1,1>(src)
+    let iface = match parsed {
+        Result::Ok(value) => value,
+        Result::Err(_) => { panic() },
+    }
+    assert(span_eq_bytes(src, iface.name, b"GPUDevice"))
+    assert(iface.op_count == 1 && iface.attr_count == 0 && iface.const_count == 0)
+    let op = iface.operations[0]
+    assert(!op.is_static && !op.return_ty.nullable && op.param_count == 1)
+    let p = iface.params[0]
+    assert(!p.is_optional && !p.ty.nullable)
+    let method = ident(src, op.name.start, op.name.end())
+    if span_eq_bytes(src, op.name, b"createShaderModule") {
+        assert(span_eq_bytes(src, op.return_ty.span, b"GPUShaderModule"))
+        assert(span_eq_bytes(src, p.ty.span, b"GPUShaderModuleDescriptor"))
+        return quote {
+            pub fn ${method}(_ source: u32) -> Module uses (log: mut Log) {
+                log_u64(source as u64)
+                Module { slot: source }
+            }
+        }
+    }
+    assert(span_eq_bytes(src, op.name, b"createComputePipelineAsync"))
+    assert(span_eq_bytes(src, op.return_ty.span, b"Promise<GPUComputePipeline>"))
+    assert(span_eq_bytes(src, p.ty.span, b"GPUComputePipelineDescriptor"))
+    quote {
+        pub fn ${method}(_ slot: u32, _ descriptor: PipelineDescriptor) uses (log: mut Log) {
+            log_u64(descriptor.shader.slot as u64)
+            log_u64(slot as u64)
+        }
+    }
+}
+
+impl Generate for PipelineBindings {
+    const fn generate() -> Code<Item> {
+        let shader = bind(b"interface GPUDevice {
+            GPUShaderModule createShaderModule(GPUShaderModuleDescriptor descriptor);
+        };")
+        let pipeline = bind(b"interface GPUDevice {
+            Promise<GPUComputePipeline> createComputePipelineAsync(GPUComputePipelineDescriptor descriptor);
+        };")
+        append(shader, pipeline)
+    }
+}
+pub mod gpu with (PipelineBindings)
+
+// Each pair consists of the private kernel and the matching workgroup
+// kernel. The low bit selects the kernel inside a pair.
+const SOURCES: [u32; 4] = [0, 1, 2, 3]
+pub const READY: u32 = 16
+
+pub fn issue() -> u32 uses (log: mut Log) {
+    var slot: u32 = 0
+    while slot < 4 {
+        let shader = gpu::createShaderModule(SOURCES[slot as usize])
+        gpu::createComputePipelineAsync(slot, PipelineDescriptor { shader })
+        slot += 1
+    }
+    READY + 15
+}
+
+// Pending bits can be discharged in any order. Zero is absorbing failure.
+// A reply after the last one invalidates the batch.
+pub const fn resolve(_ state: u32, _ slot: u32, _ source: u32, _ success: u32) -> u32 {
+    if state <= READY || state >= 32 || slot >= 4 || success != 1 { return 0 }
+    let bit: u32 = 1 << slot
+    if state & bit == 0 || SOURCES[slot as usize] != source { return 0 }
+    state - bit
+}
+
+#[test]
+fn pipeline_laws() {
+    for i in 0..16 {
+        for j in 0..4 {
+            let state: u32 = READY + i.downcast_truncate()
+            let slot: u32 = j.downcast_truncate()
+            let next = resolve(state, slot, slot, 1)
+            assert(resolve(next, slot, slot, 1) == 0)
+            assert(resolve(state, slot, slot, 0) == 0)
+            assert(resolve(state, slot, slot ^ 1, 1) == 0)
+            for k in 0..4 {
+                let other: u32 = k.downcast_truncate()
+                assert(resolve(next, other, other, 1) ==
+                    resolve(resolve(state, other, other, 1), slot, slot, 1))
+            }
+        }
+    }
+}

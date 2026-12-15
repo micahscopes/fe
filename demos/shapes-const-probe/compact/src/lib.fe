@@ -1664,6 +1664,18 @@ pub fn encode_pass(_ pipeline: u32, _ extent: u32) -> u32 uses (log: mut std::wa
 
 #[cfg(target = "wasm")]
 #[unsafe(export)]
+pub fn pipeline_batch() -> u32 uses (log: mut std::wasm::Log) {
+    pipeline_bridge::issue()
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn pipeline_reply(_ state: u32, _ slot: u32, _ source: u32, _ success: u32) -> u32 {
+    pipeline_bridge::resolve(state, slot, source, success)
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
 pub fn bind_groups() uses (log: mut std::wasm::Log) {
     buffer_bridge::groups()
 }

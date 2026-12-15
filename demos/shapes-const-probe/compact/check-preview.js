@@ -71,6 +71,10 @@ const checkPreview = async html=>{
 // stale schedule or a guard overwrite must stop before the next submit.
 async function checkRefusal(html){
     const cases=[
+        ['shader-ref','const sources=[assets','words[1]=3;const sources=[assets',0,'Invalid shader reference'],
+        ['pipeline-duplicate','const sources=[assets','words[5]=0;const sources=[assets',0,'Invalid pipeline completion'],
+        ['pipeline-missing','const sources=[assets','words.pop();const sources=[assets',0,'Incomplete pipeline batch'],
+        ['pipeline-rejected','pipeline=await compile(sources[source])','if(slot===2)throw Error("compile rejected");pipeline=await compile(sources[source])',0,'compile rejected'],
         ['pending','profile_step(command,schedule,base,queueState,','profile_step(command,schedule,base,queueState|1,',0,'Fe rejected'],
         ['before-base','profile_step(command,schedule,base,queueState,','profile_step(command,schedule,base+2,queueState,',0,'Fe rejected'],
         ['reply','queue_resolve(queueState,ticket,','queue_resolve(queueState,ticket-2,',1,'Stale map reply'],
@@ -140,7 +144,7 @@ async function tracePreview(html) {
         const bind=(pipeline,group,buffers)=>track({`)
     inject('device.queue.writeBuffer(buffer,offset,Uint32Array.of(value))',
         'observe(buffer,offset,Uint32Array.of(value))')
-    inject('const setup={}', 'const setup={}, traces={}, live=new Set(), pending=new Set();let peak=0')
+    inject('const setup={}', 'const setup={}, traces={}, live=new Set(), liveTickets=new Set();let peak=0')
     inject('const buffers=[first,second]',`for(const b of arena){
                 if(live.has(b))throw Error('shared mutable buffer')
                 live.add(b)
@@ -178,13 +182,13 @@ async function tracePreview(html) {
                     if(from!==expected)throw Error('wrong source offset')
                     encoder.copyBufferToBuffer(source,from,read,to,length)`)
     inject('await read.mapAsync(mode,offset,length)',`
-                if(pending.has(ticket))throw Error('ticket collision')
-                pending.add(ticket)
-                peak=Math.max(peak,pending.size)
+                if(liveTickets.has(ticket))throw Error('ticket collision')
+                liveTickets.add(ticket)
+                peak=Math.max(peak,liveTickets.size)
                 if(mode!==GPUMapMode.READ||offset!==0||length!==8+bytes||
                     read.mapState!=='unmapped')throw Error('bad map')
                 await read.mapAsync(mode,offset,length)`)
-    inject('read.unmap()',`pending.delete(ticket);read.unmap()
+    inject('read.unmap()',`liveTickets.delete(ticket);read.unmap()
                     if(read.mapState!=='unmapped'||queueState!==ticket+1)throw Error('bad release')`)
     inject('if(fe.browser_input(vector)!==n',`if(trace.length!==vector*count)throw Error('bad upload order')
                     if(fe.browser_input(vector)!==n`)
@@ -202,7 +206,7 @@ async function tracePreview(html) {
                     }else if(table!==config || writes.get(table).get(0)!==command ||
                               groupsX!==512 || used!==pipelines[0]) throw Error('bad setup')
                     return {fault,sentinel,value}`)
-    inject('return {draw,setup}', 'if(peak!==width||pending.size||live.size)throw Error("bad overlap");window.completed={setup,traces};return {draw,setup}')
+    inject('return {draw,setup}', 'if(peak!==width||liveTickets.size||live.size)throw Error("bad overlap");window.completed={setup,traces};return {draw,setup}')
     const frame=document.createElement('iframe')
     try{
         frame.srcdoc=html
@@ -259,6 +263,46 @@ async function timeWaves(html){
             }
             if(!frame.contentWindow.elapsed)throw Error('missing sample')
             results.push([width,frame.contentWindow.elapsed])
+        }finally{frame.remove()}
+    }
+    return results
+}
+
+// Let WebGPU compile normally but release replies in descending slot order.
+// In the rejection case the last two successful requests must still retire.
+async function checkCompilation(html){
+    const results=[]
+    for(const reject of [false,true]){
+        const frame=document.createElement('iframe')
+        try{
+            frame.srcdoc=html.replace('const compiled=[], requests=[]',`
+                const waiting=[], order=window.order=[]
+                let arrived=0
+                async function gated(source,slot){
+                    const pipeline=await compile(sources[source])
+                    await new Promise(resolve=>{
+                        waiting[slot]=resolve
+                        if(++arrived===4)waiting[3]()
+                    })
+                    if(slot===2&&${reject})throw Error('ordered rejection')
+                    return pipeline
+                }
+                const compiled=[], requests=[]`)
+                .replace('pipeline=await compile(sources[source])\n            }finally',
+                    'pipeline=await gated(source,slot)\n            }finally')
+                .replace('pending=fe.pipeline_reply','order.push(slot);if(slot)waiting[slot-1]();pending=fe.pipeline_reply')
+                .replace('device.queue.submit(', 'window.sent=true;device.queue.submit(')
+                .replace('device.destroy()', 'window.atDestroy=order.join();device.destroy()')
+            document.body.append(frame)
+            for(let t=0;t<240;t++){
+                await new Promise(resolve=>setTimeout(resolve,50))
+                if(frame.contentWindow.atDestroy!==undefined)break
+            }
+            const w=frame.contentWindow, doc=frame.contentDocument
+            if(w.atDestroy!=='3,2,1,0'||!!w.sent===reject||
+                (reject?!doc.querySelector('#status').textContent.includes('ordered rejection'):!doc.querySelector('footer')))
+                throw Error('pipeline retirement '+w.atDestroy+' '+doc.querySelector('#status').textContent)
+            results.push([reject,w.atDestroy,!!w.sent])
         }finally{frame.remove()}
     }
     return results

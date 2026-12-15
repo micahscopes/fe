@@ -680,3 +680,24 @@ profile, including unused groups. checkRefusal covers duplicate handles,
 missing groups, aliasing and incorrect parameter roles. The Node launch
 certificate checks the complete descriptor stream before emitting the
 Lean schedule certificate. The latter proves scheduling properties only.
+
+### Pipeline compilation
+
+Fe parses reduced WebIDL declarations for createShaderModule and
+createComputePipelineAsync. Each request carries a source handle,
+the corresponding module handle and a pipeline result slot. The
+host supplies WGSL assets, automatic layout and the main entry point.
+All four requests are independent. The device and result slots are
+local to one batch and are never reused for a retry.
+
+Fe tracks the pending set in four bits. Bit four distinguishes a live
+batch from terminal failure. Only the live empty set permits execution.
+A mismatched source, duplicate completion or rejection invalidates the
+whole batch. The adapter drains the promises before destroying the device.
+
+The launch certificate script checks all 24 reply orders against the
+built Wasm. checkCompilation in check-preview.js forces reverse delivery
+of real browser results and checks that an injected rejection prevents
+submission while all siblings retire. This addresses the fixed shader
+family only. Device creation, actual API calls and promise transport
+still use the JavaScript adapter.

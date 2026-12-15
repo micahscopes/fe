@@ -34,8 +34,30 @@ async function runProfiles(assets,options) {
     const setup={}
     try {
         device.pushErrorScope('validation')
-        const ordinary=await Promise.all([compile(assets.base),compile(assets.cached)])
-        const replay=await Promise.all([compile(assets.winner),compile(assets.tile)])
+        words=[]
+        let pending=fe.pipeline_batch()>>>0
+        const sources=[assets.base,assets.cached,assets.winner,assets.tile]
+        const compiled=[], requests=[]
+        if(!pending||words.length!==3*sources.length)throw Error('Incomplete pipeline batch.')
+        for(let i=0;i<words.length;i+=3){
+            const [source,module,slot]=words.slice(i,i+3)
+            if(source!==module||!sources[source]||slot>=sources.length)
+                throw Error('Invalid shader reference.')
+            requests.push({source,slot})
+        }
+        // A failed compile must drain its siblings before device teardown.
+        const replies=await Promise.allSettled(requests.map(async ({source,slot})=>{
+            let pipeline
+            try{
+                pipeline=await compile(sources[source])
+            }finally{
+                pending=fe.pipeline_reply(pending,slot,source,pipeline?1:0)>>>0
+            }
+            compiled[slot]=pipeline
+        }))
+        const rejection=replies.find(r=>r.status==='rejected')
+        if(rejection)throw rejection.reason
+        if(pending!==16)throw Error('Invalid pipeline completion.')
         const profiles=new Map()
         for(const option of options){
             const entry=fe[option.dataset.entry]
@@ -59,8 +81,9 @@ async function runProfiles(assets,options) {
         let failed
         async function run({command,n,setupGroups,count,option,base}){
             let queueState=base
-            const pipelines=[ordinary,replay][fe.shader_pair(command)]
-            if(!pipelines)throw Error('Unknown shader pair.')
+            const pair=fe.shader_pair(command)>>>0
+            const pipelines=compiled.slice(2*pair,2*pair+2)
+            if(pipelines.length!==2)throw Error('Unknown shader pair.')
             const size=n*4, arena=[]
             words=[]
             if(fe.allocate_buffers(n)!==0||words.length!==18)throw Error('Invalid arena.')

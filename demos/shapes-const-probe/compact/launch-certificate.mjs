@@ -27,6 +27,25 @@ for(const [id,x] of [[2,1],[0,0],[1,513],[0xffffffff,512]]){
     assert.equal(fe.encode_pass(id,x),1)
     assert.deepEqual(log,[])
 }
+// Exhaust all four-pipeline reply orders and every invalid single reply
+// at each pending set. This check exercises the emitted Wasm directly.
+log=[]
+const initial=fe.pipeline_batch()
+assert.equal(initial,31)
+assert.deepEqual(log,[0,0,0,1,1,1,2,2,2,3,3,3])
+function completions(state,slots){
+    assert.equal(state,16+slots.reduce((mask,x)=>mask|(1<<x),0))
+    for(const x of [0,1,2,3,4,0xffffffff]){
+        assert.equal(fe.pipeline_reply(state,x,x,0),0)
+        assert.equal(fe.pipeline_reply(state,x,x^1,1),0)
+        if(!slots.includes(x))assert.equal(fe.pipeline_reply(state,x,x,1),0)
+    }
+    if(!slots.length)return 1
+    return slots.reduce((n,x)=>n+completions(fe.pipeline_reply(state,x,x,1),
+        slots.filter(y=>y!==x)),0)
+}
+assert.equal(completions(initial,[0,1,2,3]),24)
+assert.equal(fe.pipeline_reply(0,0,0,1),0)
 function checkEncoder(id,x){
     log=[]
     assert.equal(fe.encode_pass(id,x),0)
