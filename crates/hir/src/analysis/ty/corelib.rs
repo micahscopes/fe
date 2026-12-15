@@ -345,6 +345,7 @@ pub(crate) enum MetaExternIntrinsic {
     FieldIndex,
     FieldType,
     Empty,
+    Append,
     PushInit,
     Construct,
     ConstructVariant,
@@ -454,6 +455,8 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::FieldType))
     } else if lib_func_matches(db, func, "core::meta::empty") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Empty))
+    } else if lib_func_matches(db, func, "core::meta::append") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Append))
     } else if lib_func_matches(db, func, "core::meta::push_init") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::PushInit))
     } else if lib_func_matches(db, func, "core::meta::construct") {

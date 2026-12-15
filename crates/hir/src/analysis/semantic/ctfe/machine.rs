@@ -1800,7 +1800,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     origin: operand.map_or(origin, SemOrigin::Expr),
                     message: message.into(),
                 })?;
-                self.pack_item_code(result_ty, code, origin)
+                // The charge covers every occurrence a spliced list stands for, so
+                // it comes before the kind of each occurrence is taken.
+                self.charge_steps(code.expanded_nodes(), origin)?;
+                let code = code.with_elem_kinds(self.db).map_err(|refusal| {
+                    CtfeError::InvalidOperation {
+                        origin: refusal.operand.map_or(origin, SemOrigin::Expr),
+                        message: refusal.message,
+                    }
+                })?;
+                self.pack_charged_item_code(result_ty, code, origin)
                     .map(CtfeValue::Value)
             }
             SExpr::CodeRegionRef { .. } => Err(CtfeError::NotConstEvaluable { origin }.into()),
@@ -2151,6 +2160,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeConstValue<'db>> {
         self.charge_steps(code.expanded_nodes(), origin)?;
+        self.pack_charged_item_code(result_ty, code, origin)
+    }
+
+    /// Packs a fragment whose expanded nodes have already been charged.
+    fn pack_charged_item_code(
+        &mut self,
+        result_ty: TyId<'db>,
+        code: crate::core::meta::ItemCode<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, CtfeConstValue<'db>> {
         let sem = SemConstId::new(
             self.db,
             SemConstValue::ItemCode {
@@ -2394,6 +2413,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let code = crate::core::meta::ItemCode::empty(kind);
                 self.pack_item_code(result_ty, code, origin)
             }
+            MetaExternIntrinsic::Append => {
+                let [first, second] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let first = self.expect_item_code(first, origin)?;
+                let second = self.expect_item_code(second, origin)?;
+                // The result is charged to the step meter inside `append`, before it
+                // exists, with the amount `pack_item_code` charged after it.
+                let code =
+                    crate::core::meta::ItemCode::append(&first, &second, &mut self.step_meter())
+                        .map_err(|error| append_error(error, origin))?;
+                self.pack_charged_item_code(result_ty, code, origin)
+            }
             MetaExternIntrinsic::PushInit => {
                 let [list, expr] = args else {
                     return Err(CtfeError::NotConstEvaluable { origin }.into());
@@ -2401,13 +2433,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let list = self.expect_item_code(list, origin)?;
                 let expr = self.expect_item_code(expr, origin)?;
                 let code =
-                    crate::core::meta::ItemCode::push_init(&list, expr).map_err(|message| {
-                        CtfeError::InvalidOperation {
-                            origin,
-                            message: message.into(),
-                        }
-                    })?;
-                self.pack_item_code(result_ty, code, origin)
+                    crate::core::meta::ItemCode::push_init(&list, expr, &mut self.step_meter())
+                        .map_err(|error| append_error(error, origin))?;
+                self.pack_charged_item_code(result_ty, code, origin)
             }
             MetaExternIntrinsic::Construct => {
                 let [ty, inits] = args else {
@@ -3804,13 +3832,44 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         self.charge_steps(1, origin)
     }
 
+    /// The evaluator's step budget as the meter that pays for code lists: the
+    /// existing step count and the existing step limit, nothing else.
+    ///
+    /// `PersistentList::concat` accepts nothing else as payment for sharing
+    /// storage, which keeps every code list no longer than the steps charged
+    /// for it. The cost of comparing code lists rests on this: if the charge
+    /// for the expanded size of a code list is ever made sublinear in its
+    /// number of occurrences, the comparison in `common::persistent_list` must
+    /// be revisited in the same change.
+    fn step_meter(&mut self) -> common::persistent_list::StepMeter<'_> {
+        common::persistent_list::StepMeter::new(&mut self.steps, self.config.step_limit)
+    }
+
+    /// Charges `count` steps, or fails with `StepLimitExceeded` and leaves the
+    /// count unchanged. The arithmetic lives in `StepMeter::charge`, the one
+    /// place that makes the debit a code list needs to share storage, so the
+    /// evaluator and the lists cannot disagree about what was charged.
     fn charge_steps(&mut self, count: usize, origin: SemOrigin<'db>) -> Result<(), CtfeError<'db>> {
-        self.steps = self
-            .steps
-            .checked_add(count)
-            .filter(|steps| *steps <= self.config.step_limit)
-            .ok_or(CtfeError::StepLimitExceeded { origin })?;
-        Ok(())
+        self.step_meter()
+            .charge(count)
+            .map(drop)
+            .map_err(|_| CtfeError::StepLimitExceeded { origin })
+    }
+}
+
+/// The refusal of `ItemCode::append` or `push_init` as an evaluator error: the
+/// operands were invalid, or the step meter refused the charge, which is the
+/// same step-limit error `charge_steps` reports.
+fn append_error<'db>(
+    error: crate::core::meta::AppendError,
+    origin: SemOrigin<'db>,
+) -> CtfeError<'db> {
+    match error {
+        crate::core::meta::AppendError::Invalid(message) => CtfeError::InvalidOperation {
+            origin,
+            message: message.into(),
+        },
+        crate::core::meta::AppendError::BudgetExceeded => CtfeError::StepLimitExceeded { origin },
     }
 }
 

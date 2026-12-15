@@ -535,7 +535,7 @@ fn lower_msg_variant_impl<'db>(
             Some(ret_ty) => TypeId::lower_ast_partial(builder.ctxt(), Some(ret_ty)),
             None => Partial::Present(TypeId::new(
                 db,
-                TypeKind::Tuple(TupleTypeId::new(db, vec![])),
+                TypeKind::Tuple(TupleTypeId::plain(db, vec![])),
             )),
         };
         let types = vec![builder.assoc_ty("Return", return_ty)];

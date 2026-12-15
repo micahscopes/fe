@@ -1221,7 +1221,7 @@ impl<'db> ImplTrait<'db> {
                 }),
                 _ => None,
             }));
-            let args = GenericArgListId::new(db, args, true);
+            let args = GenericArgListId::plain(db, args, true);
             let path = match path.parent(db) {
                 Some(parent) => parent.push_ident_args(db, ident, args),
                 None => PathId::from_ident(db, ident),

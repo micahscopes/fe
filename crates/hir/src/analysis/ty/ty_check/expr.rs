@@ -523,7 +523,7 @@ impl<'db> TyChecker<'db> {
         self.env.set_never_coercion(expr, false);
         self.env.enter_expr(expr);
         let mut actual = match expr_data {
-            Expr::ItemQuote(holes) => 'quote: {
+            Expr::ItemQuote(holes, written_tys) => 'quote: {
                 use crate::core::meta::{
                     hole_slot, quote_holes, quote_is_all_hole_stmts, quote_syntax_kinds,
                 };
@@ -599,6 +599,79 @@ impl<'db> TyChecker<'db> {
                         break 'quote ExprProp::invalid(self.db);
                     }
                 }
+                if matches!(kind, FrozenCodeKind::Ty | FrozenCodeKind::TyList)
+                    && let Some(quote) = &quote
+                    && let Some(list) = quote.type_list()
+                {
+                    // Each written type is judged once, here, where the quotation is
+                    // written, used or not: its names, its visibility and its kind.
+                    // A splice and `Self` take their kind from their value or from
+                    // the destination.
+                    let mut refused = false;
+                    for (index, element) in list.into_iter().enumerate() {
+                        let Some(Some(hir_ty)) = written_tys.get(index).copied() else {
+                            continue;
+                        };
+                        if matches!(element.kind(), parser::ast::TypeKind::QuoteHole(_))
+                            || crate::core::meta::names_destination(&element)
+                        {
+                            continue;
+                        }
+                        let span = expr
+                            .span(self.body())
+                            .into_quote_expr()
+                            .type_list()
+                            .elem_ty(index);
+                        let errors = crate::analysis::ty::ty_error::check_written_ty_by(
+                            self.db,
+                            self.viewer(MemberSite::Current),
+                            hir_ty,
+                            span.clone(),
+                            self.env.assumptions(),
+                        );
+                        if !errors.is_empty() {
+                            refused = true;
+                            for diag in errors {
+                                self.push_diag(diag);
+                            }
+                        } else if !hir_ty.has_open_args(self.db) {
+                            // The twin of a handwritten `type S = Option`: the code and
+                            // the kinds are the same, the expected kind being the one
+                            // `fragment_kind_admitted` admits. A type with a list splice
+                            // in an argument list has the kind its expansion gives it,
+                            // judged where it is spliced.
+                            let given =
+                                crate::core::meta::written_ty(self.db, self.env.scope(), hir_ty);
+                            // The type as a whole is judged by the kind `fragment_kind_admitted`
+                            // admits. A type parameter of this function is judged by the position
+                            // it stands at, as in any written type, and that is done above by the
+                            // ordinary check: a constructor parameter is a valid argument of a
+                            // constructor position and is not a standalone fragment. A bare
+                            // parameter is the whole type and is judged by its declared kind here,
+                            // once, whether or not the function is ever instantiated.
+                            let admitted = |ty: TyId<'db>| {
+                                crate::core::meta::fragment_kind_admitted(
+                                    &crate::core::meta::freeze_kind(ty.kind(self.db)),
+                                )
+                            };
+                            let offending =
+                                (!given.has_invalid(self.db) && !admitted(given)).then_some(given);
+                            if let Some(given) = offending {
+                                refused = true;
+                                self.push_diag(TyDiagCollection::from(
+                                    TyLowerDiag::InvalidTypeArgKind {
+                                        span: span.into(),
+                                        expected: Some(crate::core::meta::admitted_fragment_kind()),
+                                        given,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    if refused {
+                        break 'quote ExprProp::invalid(self.db);
+                    }
+                }
                 let marker_path = match kind {
                     FrozenCodeKind::Item => "core::meta::Item",
                     FrozenCodeKind::Expr => "core::meta::Expr",
@@ -606,6 +679,8 @@ impl<'db> TyChecker<'db> {
                     FrozenCodeKind::Arm => "core::meta::Arm",
                     FrozenCodeKind::Where => "core::meta::Where",
                     FrozenCodeKind::Init => "core::meta::Init",
+                    FrozenCodeKind::Ty => "core::meta::Ty",
+                    FrozenCodeKind::TyList => "core::meta::TyList",
                 };
                 let code = crate::analysis::ty::corelib::resolve_lib_type_path(
                     self.db,
@@ -6868,6 +6943,8 @@ fn code_kind_name(kind: common::generation::FrozenCodeKind) -> String {
         FrozenCodeKind::Arm => "Arm",
         FrozenCodeKind::Where => "Where",
         FrozenCodeKind::Init => "Init",
+        FrozenCodeKind::Ty => "Ty",
+        FrozenCodeKind::TyList => "TyList",
     }
     .to_string()
 }
@@ -6908,7 +6985,7 @@ impl<'db> TyChecker<'db> {
 
     /// The syntax of the quotation `expr`, in the module that holds the text
     /// of the body: a generated body's text is its producer's.
-    fn quote_syntax_node(&self, expr: ExprId) -> Option<parser::ast::QuoteExpr> {
+    pub(super) fn quote_syntax_node(&self, expr: ExprId) -> Option<parser::ast::QuoteExpr> {
         use parser::ast::{self, prelude::*};
         let body = self.env.body();
         let crate::span::HirOrigin::Raw(ptr) =

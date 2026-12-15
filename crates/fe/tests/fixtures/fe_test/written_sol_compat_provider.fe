@@ -1,0 +1,279 @@
+// A written `Derive<trait SolCompat>` provider with no arity-specific code. It
+// writes the Solidity type name of a record as the exact `S` and `SOL_TYPE` that
+// `#[abi]` generates: the flat list "(" f0 "," f1 .. ")" regrouped into
+// tuples of at most 16 (the largest `AsBytes` tuple), a chunk of one kept as
+// that element. Each row below is checked against an `#[abi]` twin with the
+// same fields: `S` is interchangeable in both directions and the bytes are
+// equal. Records of 0, 1, 2, 7, 8, 16, 20, 24 and 128 fields, a generic record
+// (including `Pair<Pair<u8>>`), a nested tuple field and a tuple struct.
+use core::derive::Derive
+use core::meta::{Code, Expr, Init, Item, Ty, TyList, Type, append, empty, field, field_count, field_type, push_init}
+use std::abi::{Bytes, Bytes4, DynArray, DynString, SolCompat, SolPunctuation, Uint24}
+use std::evm::Address
+
+const ARITY: usize = 16
+
+pub struct StructSolCompat {}
+impl Derive<trait SolCompat> for StructSolCompat {
+    const fn interface(_ record: Type) -> Code<Item> {
+        let s = name_ty(record, top(field_count(record)), 0)
+        quote { type S = ${s} }
+    }
+    const fn derive(_ record: Type) -> Code<Item> {
+        let v = name_value(record, top(field_count(record)), 0)
+        quote { const SOL_TYPE: Self::S = ${v} }
+    }
+}
+
+// Elements of the flat list: "(", then each field's name separated by ",", then ")".
+const fn flat_len(_ n: usize) -> usize {
+    if n == 0 { return 2 }
+    2 * n + 1
+}
+// Number of elements after `level` regroupings into chunks of ARITY.
+const fn count_at(_ n: usize, _ level: usize) -> usize {
+    var c = flat_len(n)
+    var l: usize = 0
+    while l < level {
+        c = (c + ARITY - 1) / ARITY
+        l += 1
+    }
+    c
+}
+// The level whose chunk 0 is the whole of `S`.
+const fn top(_ n: usize) -> usize {
+    var c = flat_len(n)
+    var l: usize = 1
+    while c > ARITY {
+        c = (c + ARITY - 1) / ARITY
+        l += 1
+    }
+    l
+}
+
+const fn flat_ty(_ record: Type, _ i: usize) -> Code<Ty> {
+    if i % 2 == 1 && i < 2 * field_count(record) {
+        let f = field_type(field(record, i / 2))
+        return quote type { <${f} as SolCompat>::S }
+    }
+    quote type { SolPunctuation }
+}
+const fn flat_value(_ record: Type, _ i: usize) -> Code<Expr> {
+    let n = field_count(record)
+    if i % 2 == 1 && i < 2 * n {
+        let f = field_type(field(record, i / 2))
+        return quote { <${f} as SolCompat>::SOL_TYPE }
+    }
+    if i == 0 { return quote { "(" } }
+    if i == flat_len(n) - 1 { return quote { ")" } }
+    quote { "," }
+}
+
+// Element `i` at `level`: chunk `i` of the level below, kept bare when it holds
+// one element, otherwise the tuple of its elements.
+const fn name_ty(_ record: Type, _ level: usize, _ i: usize) -> Code<Ty> {
+    if level == 0 { return flat_ty(record, i) }
+    let below = count_at(field_count(record), level - 1)
+    let lo = i * ARITY
+    var hi = lo + ARITY
+    if hi > below { hi = below }
+    if hi - lo == 1 { return name_ty(record, level - 1, lo) }
+    var parts: Code<TyList> = empty<TyList>()
+    var j = lo
+    while j < hi {
+        let t = name_ty(record, level - 1, j)
+        let one: Code<TyList> = quote type { ${t} }
+        parts = append(parts, one)
+        j += 1
+    }
+    quote type { (${..parts}) }
+}
+const fn name_value(_ record: Type, _ level: usize, _ i: usize) -> Code<Expr> {
+    if level == 0 { return flat_value(record, i) }
+    let below = count_at(field_count(record), level - 1)
+    let lo = i * ARITY
+    var hi = lo + ARITY
+    if hi > below { hi = below }
+    if hi - lo == 1 { return name_value(record, level - 1, lo) }
+    var parts: Code<Init> = empty<Init>()
+    var j = lo
+    while j < hi {
+        parts = push_init(parts, name_value(record, level - 1, j))
+        j += 1
+    }
+    quote { (${..parts}) }
+}
+
+// ---------------------------------------------------------------- 0 to 2 fields
+pub struct HE {}
+impl SolCompat for HE with (StructSolCompat)
+#[abi]
+pub struct AE {}
+
+pub struct H1 { pub a: u8 }
+impl SolCompat for H1 with (StructSolCompat)
+#[abi]
+pub struct A1 { pub a: u8 }
+
+pub struct H2 { pub a: u8, pub b: u16 }
+impl SolCompat for H2 with (StructSolCompat)
+#[abi]
+pub struct A2 { pub a: u8, pub b: u16 }
+
+// ---------------------------------------------------------------- 7 and 8 fields: a flat 15-tuple, then a 16-tuple and ")"
+pub struct H7 { pub a: u8, pub b: u16, pub c: u32, pub d: u64, pub e: u128, pub f: u256, pub g: bool }
+impl SolCompat for H7 with (StructSolCompat)
+#[abi]
+pub struct A7 { pub a: u8, pub b: u16, pub c: u32, pub d: u64, pub e: u128, pub f: u256, pub g: bool }
+
+pub struct H8 { pub a: u8, pub b: u16, pub c: u32, pub d: u64, pub e: u128, pub f: u256, pub g: bool, pub h: Address }
+impl SolCompat for H8 with (StructSolCompat)
+#[abi]
+pub struct A8 { pub a: u8, pub b: u16, pub c: u32, pub d: u64, pub e: u128, pub f: u256, pub g: bool, pub h: Address }
+
+// ---------------------------------------------------------------- wide records
+pub struct HF16 { pub f0: u8, pub f1: u16, pub f2: u32, pub f3: u64, pub f4: u128, pub f5: u256, pub f6: bool, pub f7: Address, pub f8: i8, pub f9: i16, pub f10: i32, pub f11: i64, pub f12: i128, pub f13: i256, pub f14: Bytes4, pub f15: Uint24 }
+impl SolCompat for HF16 with (StructSolCompat)
+#[abi]
+pub struct AF16 { pub f0: u8, pub f1: u16, pub f2: u32, pub f3: u64, pub f4: u128, pub f5: u256, pub f6: bool, pub f7: Address, pub f8: i8, pub f9: i16, pub f10: i32, pub f11: i64, pub f12: i128, pub f13: i256, pub f14: Bytes4, pub f15: Uint24 }
+
+pub struct HF20 { pub a0: u256, pub a1: Bytes, pub a2: u8, pub a3: DynArray<u16>, pub a4: bool, pub a5: Address, pub a6: DynString, pub a7: [u8; 2], pub a8: u64, pub a9: Bytes, pub a10: i32, pub a11: u128, pub a12: DynArray<Bytes>, pub a13: u256, pub a14: bool, pub a15: u8, pub a16: Bytes4, pub a17: i8, pub a18: u32, pub a19: Bytes }
+impl SolCompat for HF20 with (StructSolCompat)
+#[abi]
+pub struct AF20 { pub a0: u256, pub a1: Bytes, pub a2: u8, pub a3: DynArray<u16>, pub a4: bool, pub a5: Address, pub a6: DynString, pub a7: [u8; 2], pub a8: u64, pub a9: Bytes, pub a10: i32, pub a11: u128, pub a12: DynArray<Bytes>, pub a13: u256, pub a14: bool, pub a15: u8, pub a16: Bytes4, pub a17: i8, pub a18: u32, pub a19: Bytes }
+
+pub struct H24 { pub f0: u8, pub f1: Bytes, pub f2: u8, pub f3: Bytes, pub f4: u8, pub f5: Bytes, pub f6: u8, pub f7: Bytes, pub f8: u8, pub f9: Bytes, pub f10: u8, pub f11: Bytes, pub f12: u8, pub f13: Bytes, pub f14: u8, pub f15: Bytes, pub f16: u8, pub f17: Bytes, pub f18: u8, pub f19: Bytes, pub f20: u8, pub f21: Bytes, pub f22: u8, pub f23: Bytes }
+impl SolCompat for H24 with (StructSolCompat)
+#[abi]
+pub struct A24 { pub f0: u8, pub f1: Bytes, pub f2: u8, pub f3: Bytes, pub f4: u8, pub f5: Bytes, pub f6: u8, pub f7: Bytes, pub f8: u8, pub f9: Bytes, pub f10: u8, pub f11: Bytes, pub f12: u8, pub f13: Bytes, pub f14: u8, pub f15: Bytes, pub f16: u8, pub f17: Bytes, pub f18: u8, pub f19: Bytes, pub f20: u8, pub f21: Bytes, pub f22: u8, pub f23: Bytes }
+
+// 128 fields: 257 elements, two regroupings, `S` is `(U, P)` with `U` a 16-tuple of 16-tuples.
+pub struct H128 { pub f0: u8, pub f1: u8, pub f2: u8, pub f3: u8, pub f4: u8, pub f5: u8, pub f6: u8, pub f7: u8, pub f8: u8, pub f9: u8, pub f10: u8, pub f11: u8, pub f12: u8, pub f13: u8, pub f14: u8, pub f15: u8, pub f16: u8, pub f17: u8, pub f18: u8, pub f19: u8, pub f20: u8, pub f21: u8, pub f22: u8, pub f23: u8, pub f24: u8, pub f25: u8, pub f26: u8, pub f27: u8, pub f28: u8, pub f29: u8, pub f30: u8, pub f31: u8, pub f32: u8, pub f33: u8, pub f34: u8, pub f35: u8, pub f36: u8, pub f37: u8, pub f38: u8, pub f39: u8, pub f40: u8, pub f41: u8, pub f42: u8, pub f43: u8, pub f44: u8, pub f45: u8, pub f46: u8, pub f47: u8, pub f48: u8, pub f49: u8, pub f50: u8, pub f51: u8, pub f52: u8, pub f53: u8, pub f54: u8, pub f55: u8, pub f56: u8, pub f57: u8, pub f58: u8, pub f59: u8, pub f60: u8, pub f61: u8, pub f62: u8, pub f63: u8, pub f64: u8, pub f65: u8, pub f66: u8, pub f67: u8, pub f68: u8, pub f69: u8, pub f70: u8, pub f71: u8, pub f72: u8, pub f73: u8, pub f74: u8, pub f75: u8, pub f76: u8, pub f77: u8, pub f78: u8, pub f79: u8, pub f80: u8, pub f81: u8, pub f82: u8, pub f83: u8, pub f84: u8, pub f85: u8, pub f86: u8, pub f87: u8, pub f88: u8, pub f89: u8, pub f90: u8, pub f91: u8, pub f92: u8, pub f93: u8, pub f94: u8, pub f95: u8, pub f96: u8, pub f97: u8, pub f98: u8, pub f99: u8, pub f100: u8, pub f101: u8, pub f102: u8, pub f103: u8, pub f104: u8, pub f105: u8, pub f106: u8, pub f107: u8, pub f108: u8, pub f109: u8, pub f110: u8, pub f111: u8, pub f112: u8, pub f113: u8, pub f114: u8, pub f115: u8, pub f116: u8, pub f117: u8, pub f118: u8, pub f119: u8, pub f120: u8, pub f121: u8, pub f122: u8, pub f123: u8, pub f124: u8, pub f125: u8, pub f126: u8, pub f127: u8 }
+impl SolCompat for H128 with (StructSolCompat)
+#[abi]
+pub struct A128 { pub f0: u8, pub f1: u8, pub f2: u8, pub f3: u8, pub f4: u8, pub f5: u8, pub f6: u8, pub f7: u8, pub f8: u8, pub f9: u8, pub f10: u8, pub f11: u8, pub f12: u8, pub f13: u8, pub f14: u8, pub f15: u8, pub f16: u8, pub f17: u8, pub f18: u8, pub f19: u8, pub f20: u8, pub f21: u8, pub f22: u8, pub f23: u8, pub f24: u8, pub f25: u8, pub f26: u8, pub f27: u8, pub f28: u8, pub f29: u8, pub f30: u8, pub f31: u8, pub f32: u8, pub f33: u8, pub f34: u8, pub f35: u8, pub f36: u8, pub f37: u8, pub f38: u8, pub f39: u8, pub f40: u8, pub f41: u8, pub f42: u8, pub f43: u8, pub f44: u8, pub f45: u8, pub f46: u8, pub f47: u8, pub f48: u8, pub f49: u8, pub f50: u8, pub f51: u8, pub f52: u8, pub f53: u8, pub f54: u8, pub f55: u8, pub f56: u8, pub f57: u8, pub f58: u8, pub f59: u8, pub f60: u8, pub f61: u8, pub f62: u8, pub f63: u8, pub f64: u8, pub f65: u8, pub f66: u8, pub f67: u8, pub f68: u8, pub f69: u8, pub f70: u8, pub f71: u8, pub f72: u8, pub f73: u8, pub f74: u8, pub f75: u8, pub f76: u8, pub f77: u8, pub f78: u8, pub f79: u8, pub f80: u8, pub f81: u8, pub f82: u8, pub f83: u8, pub f84: u8, pub f85: u8, pub f86: u8, pub f87: u8, pub f88: u8, pub f89: u8, pub f90: u8, pub f91: u8, pub f92: u8, pub f93: u8, pub f94: u8, pub f95: u8, pub f96: u8, pub f97: u8, pub f98: u8, pub f99: u8, pub f100: u8, pub f101: u8, pub f102: u8, pub f103: u8, pub f104: u8, pub f105: u8, pub f106: u8, pub f107: u8, pub f108: u8, pub f109: u8, pub f110: u8, pub f111: u8, pub f112: u8, pub f113: u8, pub f114: u8, pub f115: u8, pub f116: u8, pub f117: u8, pub f118: u8, pub f119: u8, pub f120: u8, pub f121: u8, pub f122: u8, pub f123: u8, pub f124: u8, pub f125: u8, pub f126: u8, pub f127: u8 }
+
+// ---------------------------------------------------------------- generic, tuple and tuple-struct records
+// `#[abi]` does not accept a generic record: the header states the bound, the twins are concrete.
+pub struct Pair<T> { pub a: T, pub data: Bytes, pub b: T }
+impl<T: SolCompat> SolCompat for Pair<T> with (StructSolCompat)
+#[abi]
+pub struct APairU8 { pub a: u8, pub data: Bytes, pub b: u8 }
+#[abi]
+pub struct APairPair { pub a: APairU8, pub data: Bytes, pub b: APairU8 }
+
+pub struct HTupleNest { pub t: ((u8, (u16, Bytes)), u8) }
+impl SolCompat for HTupleNest with (StructSolCompat)
+#[abi]
+pub struct ATupleNest { pub t: ((u8, (u16, Bytes)), u8) }
+
+pub struct TS(pub u8, pub Bytes, pub u256)
+impl SolCompat for TS with (StructSolCompat)
+#[abi]
+pub struct ATS { pub f0: u8, pub f1: Bytes, pub f2: u256 }
+
+// ---------------------------------------------------------------- tests
+// Each row: `S` of the header and of the twin are interchangeable both ways,
+// and the Solidity names are equal byte for byte.
+#[test]
+fn e_row() {
+    let s: <AE as SolCompat>::S = <HE as SolCompat>::SOL_TYPE
+    let t: <HE as SolCompat>::S = <AE as SolCompat>::SOL_TYPE
+    let e: String<2> = "()"
+    assert(<HE as SolCompat>::SOL_TYPE.as_bytes() == <AE as SolCompat>::SOL_TYPE.as_bytes())
+    assert(<HE as SolCompat>::SOL_TYPE.as_bytes() == e.as_bytes())
+}
+#[test]
+fn one_field() {
+    let s: <A1 as SolCompat>::S = <H1 as SolCompat>::SOL_TYPE
+    let t: <H1 as SolCompat>::S = <A1 as SolCompat>::SOL_TYPE
+    let e: String<7> = "(uint8)"
+    assert(<H1 as SolCompat>::SOL_TYPE.as_bytes() == <A1 as SolCompat>::SOL_TYPE.as_bytes())
+    assert(<H1 as SolCompat>::SOL_TYPE.as_bytes() == e.as_bytes())
+}
+#[test]
+fn two_fields() {
+    let s: <A2 as SolCompat>::S = <H2 as SolCompat>::SOL_TYPE
+    let t: <H2 as SolCompat>::S = <A2 as SolCompat>::SOL_TYPE
+    let e: String<14> = "(uint8,uint16)"
+    assert(<H2 as SolCompat>::SOL_TYPE.as_bytes() == <A2 as SolCompat>::SOL_TYPE.as_bytes())
+    assert(<H2 as SolCompat>::SOL_TYPE.as_bytes() == e.as_bytes())
+}
+#[test]
+fn seven_fields_flat() {
+    let s: <A7 as SolCompat>::S = <H7 as SolCompat>::SOL_TYPE
+    let t: <H7 as SolCompat>::S = <A7 as SolCompat>::SOL_TYPE
+    let e0: String<31> = "(uint8,uint16,uint32,uint64,uin"
+    let e1: String<18> = "t128,uint256,bool)"
+    assert(<H7 as SolCompat>::SOL_TYPE.as_bytes() == <A7 as SolCompat>::SOL_TYPE.as_bytes())
+    assert(<H7 as SolCompat>::SOL_TYPE.as_bytes() == (e0, e1).as_bytes())
+}
+#[test]
+fn eight_fields_chunked() {
+    let s: <A8 as SolCompat>::S = <H8 as SolCompat>::SOL_TYPE
+    let t: <H8 as SolCompat>::S = <A8 as SolCompat>::SOL_TYPE
+    let e0: String<31> = "(uint8,uint16,uint32,uint64,uin"
+    let e1: String<26> = "t128,uint256,bool,address)"
+    assert(<H8 as SolCompat>::SOL_TYPE.as_bytes() == <A8 as SolCompat>::SOL_TYPE.as_bytes())
+    assert(<H8 as SolCompat>::SOL_TYPE.as_bytes() == (e0, e1).as_bytes())
+}
+#[test]
+fn sixteen_fields() {
+    let s: <AF16 as SolCompat>::S = <HF16 as SolCompat>::SOL_TYPE
+    let t: <HF16 as SolCompat>::S = <AF16 as SolCompat>::SOL_TYPE
+    let e0: String<31> = "(uint8,uint16,uint32,uint64,uin"
+    let e1: String<31> = "t128,uint256,bool,address,int8,"
+    let e2: String<31> = "int16,int32,int64,int128,int256"
+    let e3: String<15> = ",bytes4,uint24)"
+    assert(<HF16 as SolCompat>::SOL_TYPE.as_bytes() == <AF16 as SolCompat>::SOL_TYPE.as_bytes())
+    assert(<HF16 as SolCompat>::SOL_TYPE.as_bytes() == (e0, e1, e2, e3).as_bytes())
+}
+#[test]
+fn twenty_fields_dynamic() {
+    let s: <AF20 as SolCompat>::S = <HF20 as SolCompat>::SOL_TYPE
+    let t: <HF20 as SolCompat>::S = <AF20 as SolCompat>::SOL_TYPE
+    assert(<HF20 as SolCompat>::SOL_TYPE.as_bytes() == <AF20 as SolCompat>::SOL_TYPE.as_bytes())
+}
+#[test]
+fn twenty_four_fields() {
+    let s: <A24 as SolCompat>::S = <H24 as SolCompat>::SOL_TYPE
+    let t: <H24 as SolCompat>::S = <A24 as SolCompat>::SOL_TYPE
+    assert(<H24 as SolCompat>::SOL_TYPE.as_bytes() == <A24 as SolCompat>::SOL_TYPE.as_bytes())
+}
+#[test]
+fn one_hundred_twenty_eight_fields() {
+    let s: <A128 as SolCompat>::S = <H128 as SolCompat>::SOL_TYPE
+    let t: <H128 as SolCompat>::S = <A128 as SolCompat>::SOL_TYPE
+    assert(<H128 as SolCompat>::SOL_TYPE.as_bytes() == <A128 as SolCompat>::SOL_TYPE.as_bytes())
+}
+#[test]
+fn generic_pair_of_u8() {
+    let s: <APairU8 as SolCompat>::S = <Pair<u8> as SolCompat>::SOL_TYPE
+    let t: <Pair<u8> as SolCompat>::S = <APairU8 as SolCompat>::SOL_TYPE
+    let e: String<19> = "(uint8,bytes,uint8)"
+    assert(<Pair<u8> as SolCompat>::SOL_TYPE.as_bytes() == <APairU8 as SolCompat>::SOL_TYPE.as_bytes())
+    assert(<Pair<u8> as SolCompat>::SOL_TYPE.as_bytes() == e.as_bytes())
+}
+#[test]
+fn generic_pair_of_pair() {
+    let s: <APairPair as SolCompat>::S = <Pair<Pair<u8>> as SolCompat>::SOL_TYPE
+    let t: <Pair<Pair<u8>> as SolCompat>::S = <APairPair as SolCompat>::SOL_TYPE
+    let e0: String<31> = "((uint8,bytes,uint8),bytes,(uin"
+    let e1: String<16> = "t8,bytes,uint8))"
+    assert(<Pair<Pair<u8>> as SolCompat>::SOL_TYPE.as_bytes() == <APairPair as SolCompat>::SOL_TYPE.as_bytes())
+    assert(<Pair<Pair<u8>> as SolCompat>::SOL_TYPE.as_bytes() == (e0, e1).as_bytes())
+}
+#[test]
+fn nested_tuple_field() {
+    let s: <ATupleNest as SolCompat>::S = <HTupleNest as SolCompat>::SOL_TYPE
+    let t: <HTupleNest as SolCompat>::S = <ATupleNest as SolCompat>::SOL_TYPE
+    assert(<HTupleNest as SolCompat>::SOL_TYPE.as_bytes() == <ATupleNest as SolCompat>::SOL_TYPE.as_bytes())
+}
+#[test]
+fn tuple_struct() {
+    let s: <ATS as SolCompat>::S = <TS as SolCompat>::SOL_TYPE
+    let t: <TS as SolCompat>::S = <ATS as SolCompat>::SOL_TYPE
+    let e: String<21> = "(uint8,bytes,uint256)"
+    assert(<TS as SolCompat>::SOL_TYPE.as_bytes() == <ATS as SolCompat>::SOL_TYPE.as_bytes())
+    assert(<TS as SolCompat>::SOL_TYPE.as_bytes() == e.as_bytes())
+}

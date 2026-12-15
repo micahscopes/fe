@@ -159,6 +159,9 @@ impl super::Parse for TupleTypeScope {
             SyntaxKind::TupleType,
             (SyntaxKind::LParen, SyntaxKind::RParen),
             |parser| {
+                if super::expr_atom::at_spread_hole(parser) {
+                    return parser.parse(super::expr_atom::QuoteHoleTypeScope::new(true));
+                }
                 parse_type(parser, None)?;
                 Ok(())
             },

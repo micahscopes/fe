@@ -11,14 +11,14 @@ use crate::{
     },
     hir_def::{
         Body, CallArg, Cond, CondId, Const, Contract, ContractInit, ContractRecv, ContractRecvArm,
-        ContractRecvArmListId, EffectParam, EffectParamListId, Enum, EnumVariant, Expr, ExprId,
-        Field, FieldDef, FieldDefListId, FieldIndex, FieldParent, Func, FuncParam, FuncParamListId,
-        FuncParamName, GenericArg, GenericArgListId, GenericParam, GenericParamListId, IdentId,
-        Impl, ImplTrait, ItemKind, KindBound, LitKind, MatchArm, Mod, Partial, Pat, PatId, PathId,
-        PathKind, StaticAssert, Stmt, StmtId, Struct, TopLevelMod, Trait, TraitRefId, TupleTypeId,
-        TypeAlias, TypeBound, TypeFnDef, TypeId, TypeKind, Use, UseAlias, UsePathId,
-        UsePathSegment, VariantDef, VariantDefListId, VariantKind, WhereClauseId,
-        WhereClausePredicate, WherePredicate,
+        ContractRecvArmListId, EffectParam, EffectParamListId, ElemOrigin, Enum, EnumVariant, Expr,
+        ExprId, Field, FieldDef, FieldDefListId, FieldIndex, FieldParent, Func, FuncParam,
+        FuncParamListId, FuncParamName, GenericArg, GenericArgListId, GenericParam,
+        GenericParamListId, IdentId, Impl, ImplTrait, ItemKind, KindBound, LitKind, MatchArm, Mod,
+        Partial, Pat, PatId, PathId, PathKind, StaticAssert, Stmt, StmtId, Struct, TopLevelMod,
+        Trait, TraitRefId, TupleTypeId, TypeAlias, TypeBound, TypeFnDef, TypeId, TypeKind, Use,
+        UseAlias, UsePathId, UsePathSegment, VariantDef, VariantDefListId, VariantKind,
+        WhereClauseId, WhereClausePredicate, WherePredicate,
         attr::{self, AttrArgValue},
         scope_graph::ScopeId,
     },
@@ -1346,7 +1346,7 @@ pub fn walk_expr<'db, V>(
             );
         }
 
-        Expr::ItemQuote(holes) => {
+        Expr::ItemQuote(holes, _) => {
             for hole in holes {
                 visit_node_in_body!(visitor, ctxt, hole, expr);
             }
@@ -1777,10 +1777,19 @@ pub fn walk_generic_arg_list<'db, V>(
     V: Visitor<'db> + ?Sized,
 {
     for (i, arg) in args.data(ctxt.db).iter().enumerate() {
-        ctxt.with_new_ctxt(
-            |span| span.arg(i),
-            |ctxt| visitor.visit_generic_arg(ctxt, arg),
-        );
+        match args.origin(ctxt.db, i) {
+            ElemOrigin::Written(index) => ctxt.with_new_ctxt(
+                |span| span.arg(index),
+                |ctxt| visitor.visit_generic_arg(ctxt, arg),
+            ),
+            ElemOrigin::Spliced(syntax) => {
+                let db = ctxt.db;
+                ctxt.with_replaced_ctxt(
+                    |span| span.spliced_arg(db, syntax),
+                    |ctxt| visitor.visit_generic_arg(ctxt, arg),
+                );
+            }
+        }
     }
 }
 
@@ -2139,7 +2148,10 @@ pub fn walk_type<'db, V>(
                 );
             }
         }
-        TypeKind::Primitive(..) | TypeKind::Never | TypeKind::AuthoredField(_) => {}
+        TypeKind::Primitive(..)
+        | TypeKind::Never
+        | TypeKind::AuthoredField(_)
+        | TypeKind::QuotePlaceholder(..) => {}
     }
 }
 
@@ -2154,7 +2166,17 @@ pub fn walk_tuple_type<'db, V>(
         let Some(elem) = elem.to_opt() else {
             continue;
         };
-        ctxt.with_new_ctxt(|span| span.elem_ty(i), |ctxt| visitor.visit_ty(ctxt, elem));
+        let db = ctxt.db();
+        match ty.origin(db, i) {
+            ElemOrigin::Written(index) => ctxt.with_new_ctxt(
+                |span| span.elem_ty(index),
+                |ctxt| visitor.visit_ty(ctxt, elem),
+            ),
+            ElemOrigin::Spliced(syntax) => ctxt.with_replaced_ctxt(
+                |span| span.spliced_elem(db, syntax),
+                |ctxt| visitor.visit_ty(ctxt, elem),
+            ),
+        }
     }
 }
 
@@ -2357,6 +2379,7 @@ where
             ChainRoot::Use(use_) => use_.top_mod(self.db),
             ChainRoot::Body(body) => body.top_mod(self.db),
             ChainRoot::AssocMember(member) => member.item().top_mod(self.db),
+            ChainRoot::Generated(generated) => generated.home(self.db),
             ChainRoot::Stmt(_) | ChainRoot::Expr(_) | ChainRoot::Pat(_) => {
                 self.body().top_mod(self.db)
             }
@@ -2420,6 +2443,7 @@ where
             ChainRoot::Expr(expr) => expr.body,
             ChainRoot::Stmt(stmt) => stmt.body,
             ChainRoot::Pat(pat) => pat.body,
+            ChainRoot::Generated(generated) => generated.body(self.db).unwrap_or_else(|| panic!()),
             _ => panic!(),
         }
     }
@@ -2450,6 +2474,27 @@ where
 
         let n_pop = new_ctxt.span.0.as_ref().unwrap().len() - chain_len;
         *self = new_ctxt.pop(n_pop);
+    }
+
+    /// Like `with_new_ctxt`, for the span of a node written elsewhere, which no
+    /// transition from this span reaches (an element that a list splice took from a
+    /// fragment). This span is kept and restored.
+    fn with_replaced_ctxt<F1, F2, U>(&mut self, f1: F1, f2: F2)
+    where
+        T: SpanDowncast<'db>,
+        F1: FnOnce(T) -> U,
+        F2: FnOnce(&mut VisitorCtxt<'db, U>),
+        U: LazySpan + SpanDowncast<'db> + Into<DynLazySpan<'db>>,
+    {
+        let saved = self.span.clone();
+        let mut new_ctxt = self.transition(f1);
+        f2(&mut new_ctxt);
+        *self = Self {
+            db: self.db,
+            span: saved,
+            scope_stack: new_ctxt.scope_stack,
+            _t: PhantomData,
+        };
     }
 
     fn transition<F, U>(&mut self, f: F) -> VisitorCtxt<'db, U>

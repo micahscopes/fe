@@ -39,6 +39,10 @@ impl<'db> LazyExprSpan<'db> {
         LazyCastExprSpan(self.0)
     }
 
+    pub fn into_quote_expr(self) -> LazyQuoteExprSpan<'db> {
+        LazyQuoteExprSpan(self.0)
+    }
+
     pub fn into_closure_expr(self) -> LazyClosureExprSpan<'db> {
         LazyClosureExprSpan(self.0)
     }
@@ -121,6 +125,22 @@ define_lazy_span_node!(
     ast::UnExpr,
     @node {
         (op, op, LazySpanAtom),
+    }
+);
+
+define_lazy_span_node!(
+    LazyQuoteExprSpan,
+    ast::QuoteExpr,
+    @node {
+        (type_list, type_list, LazyQuoteTypeListSpan),
+    }
+);
+
+define_lazy_span_node!(
+    LazyQuoteTypeListSpan,
+    ast::QuoteTypeList,
+    @idx {
+        (elem_ty, LazyTySpan),
     }
 );
 

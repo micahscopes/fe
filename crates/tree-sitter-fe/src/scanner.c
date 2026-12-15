@@ -503,6 +503,12 @@ static bool scan_quote_keyword(TSLexer *lexer) {
     if (!skip_quote_trivia(lexer, false)) return false;
     return lexer->lookahead == '{';
   }
+  // `quote type { .. }` quotes types.
+  if (lexer->lookahead == 't') {
+    if (!scan_word(lexer, "type")) return false;
+    if (!skip_quote_trivia(lexer, false)) return false;
+    return lexer->lookahead == '{';
+  }
   if (lexer->lookahead != '{') return false;
   return explicit_intro || !quote_body_looks_like_record_init(lexer);
 }

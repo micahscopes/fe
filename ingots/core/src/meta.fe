@@ -16,7 +16,7 @@ impl Copy for Variant {}
 
 /// Fe syntax held as a compile-time value, built by `quote { .. }` or
 /// structural constructors. `K` is its category: `Expr`, `Pat`, `Arm`,
-/// `Item`, `Where`, or `Init`. A code value has no runtime representation.
+/// `Item`, `Where`, `Init`, `Ty` (a type) or `TyList`. A code value has no runtime representation.
 pub struct Code<K> { seal: bool }
 impl<K> Copy for Code<K> {}
 
@@ -33,6 +33,13 @@ pub struct Where {}
 /// An ordered list of field initializer expressions for `construct` and
 /// `construct_variant`.
 pub struct Init {}
+/// A type fragment: type syntax whose names resolve where it was written. Only
+/// kind `*` is admitted today; the position a fragment is spliced at must take
+/// its kind. Built by `quote type { .. }`; a `core::meta::Type` handle may stand
+/// in its place, never the reverse.
+pub struct Ty {}
+/// An ordered list of type fragments, spliced into a type list as `${..xs}`.
+pub struct TyList {}
 
 /// The kinds of code that a fold starts from: `empty<K>()` takes only these.
 pub trait Seed {}
@@ -40,6 +47,7 @@ impl Seed for Item {}
 impl Seed for Arm {}
 impl Seed for Where {}
 impl Seed for Init {}
+impl Seed for TyList {}
 
 extern {
     /// Obtain the compiler-issued `Type` handle for `T`, retaining its identity.
@@ -75,6 +83,10 @@ extern {
 
     /// The empty fragment of kind `K`.
     pub const fn empty<K: Seed>() -> Code<K>
+
+    /// The concatenation of two fragments of the same list kind `K`.
+    /// `append(empty, l) = l = append(l, empty)` and `append` is associative.
+    pub const fn append<K: Seed>(_ a: Code<K>, _ b: Code<K>) -> Code<K>
 
     /// Append one initializer expression to an ordered `Code<Init>` list.
     pub const fn push_init(_ list: Code<Init>, _ expr: Code<Expr>) -> Code<Init>

@@ -130,3 +130,15 @@ define_lazy_span_node!(
         (len, len, LazyBodySpan),
     }
 );
+
+impl<'db> LazyTupleTypeSpan<'db> {
+    /// The span of an element that a list splice got from a fragment, written at
+    /// `syntax`.
+    pub(crate) fn spliced_elem(
+        &self,
+        db: &'db dyn crate::HirDb,
+        syntax: crate::hir_def::GeneratedMemberSyntax<'db>,
+    ) -> LazyTySpan<'db> {
+        LazyTySpan(self.0.generated_at(db, syntax))
+    }
+}

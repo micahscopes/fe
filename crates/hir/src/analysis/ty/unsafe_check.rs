@@ -483,7 +483,7 @@ impl<'db> UnsafeChecker<'db, '_> {
         }
 
         match expr_data {
-            Expr::ItemQuote(holes) => holes.iter().for_each(|&hole| self.check_expr(hole)),
+            Expr::ItemQuote(holes, _) => holes.iter().for_each(|&hole| self.check_expr(hole)),
             Expr::Lit(_) | Expr::Path(_) | Expr::UnsupportedMacroCall => {}
             Expr::Block(stmts, BlockKind::Unsafe) => {
                 let outer = std::mem::replace(&mut self.in_unsafe, true);

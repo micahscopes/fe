@@ -179,6 +179,11 @@ ast_node! {
     SK::QuoteHoleType,
 }
 impl QuoteHoleType {
+    /// Whether this is a list splice `${..xs}`.
+    pub fn is_spread(&self) -> bool {
+        support::token(self.syntax(), SK::Dot2).is_some()
+    }
+
     pub fn expr(&self) -> Option<super::Expr> {
         support::child(self.syntax())
     }
