@@ -142,3 +142,14 @@ two chains at leaf 513 with independent Rust byte packing, checks a final
 one-step interval and ensures an excess invocation leaves its slot untouched.
 For a scheduling control, replacing TILE and GROUP with 128 and 15 in
 this configuration should emit identical shader and plan files.
+
+### Lower trees during signing
+
+Set FE_SIGNING_EXPORT to "$OUT/signing.wgsl" and run the signing_chains
+test in the same target. Pass the shader and decoded 5,646-byte public
+fixture to keygen-probe.sh. This runs the same paired experiment with
+signing timed after key generation. Each signature is checked in full.
+Only the two lower trees' chain maps run on the GPU. The Rust fixture
+still handles FORS, short parent reductions, search and serialization.
+The header has one more word for the first tree identifier. Dropping five
+low bits derives the second. The Fe planner accounts for this word.

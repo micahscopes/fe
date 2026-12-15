@@ -244,6 +244,20 @@ fn sphincs_permutation() {
 
 #[test]
 fn keygen_chains() {
+    check_chains(false);
+}
+
+#[test]
+fn signing_chains() {
+    check_chains(true);
+}
+
+fn check_chains(signing: bool) {
+    let (plan_name, entry_name, export) = if signing {
+        ("signing_plan", "signing_chains", "FE_SIGNING_EXPORT")
+    } else {
+        ("keygen_plan", "keygen_chains", "FE_KEYGEN_EXPORT")
+    };
     let mut db = DriverDataBase::default();
     db.compilation_settings()
         .set_target(&mut db)
@@ -258,7 +272,7 @@ fn keygen_chains() {
     let diags = db.run_on_ingot(ingot);
     assert!(diags.is_empty(), "{}", diags.format_diags(&db));
     let top = db.top_mod(ingot.root_file(&db).unwrap());
-    let plan = lower_function(&db, find_func(&db, top, "keygen_plan").unwrap()).unwrap();
+    let plan = lower_function(&db, find_func(&db, top, plan_name).unwrap()).unwrap();
     let mut state = StageState {
         buffers: BTreeMap::from([(0, vec![0; 5])]),
         global_x: 0,
@@ -274,25 +288,31 @@ fn keygen_chains() {
     assert!(tile.is_power_of_two() && leaves.is_multiple_of(tile));
     assert!(group > 0 && group <= steps && columns > 0);
     println!("Fe schedule {schedule:?}");
-    let entry = find_func(&db, top, "keygen_chains").unwrap();
+    let entry = find_func(&db, top, entry_name).unwrap();
     let lowered = lower_function(&db, entry).unwrap();
     let (wgsl, _) = wgsl_roundtrip(&lowered.module);
-    for offset in [0, steps - 1] {
-        let (input, expected) =
-            vector::top_chain_case(offset as usize, (offset + group).min(steps) as usize);
-        let mut stage = StageState {
-            buffers: BTreeMap::from([(0, input), (1, vec![SENTINEL; 15])]),
-            global_x: 0,
-        };
-        assert_eq!(
-            run_dispatch(&lowered.module, lowered.root, &mut stage, 3).unwrap(),
-            Dispatch::Completed
-        );
-        let (result, tail) = stage.buffers[&1].split_at(expected.len());
-        assert_eq!(result, expected);
-        assert_eq!(tail, &[SENTINEL; 5]);
+    for row in if signing { vec![31, 32] } else { vec![513] } {
+        for offset in [0, steps - 1] {
+            let (input, expected) = vector::chain_case(
+                row,
+                signing,
+                offset as usize,
+                (offset + group).min(steps) as usize,
+            );
+            let mut stage = StageState {
+                buffers: BTreeMap::from([(0, input), (1, vec![SENTINEL; 15])]),
+                global_x: 0,
+            };
+            assert_eq!(
+                run_dispatch(&lowered.module, lowered.root, &mut stage, 3).unwrap(),
+                Dispatch::Completed
+            );
+            let (result, tail) = stage.buffers[&1].split_at(expected.len());
+            assert_eq!(result, expected);
+            assert_eq!(tail, &[SENTINEL; 5]);
+        }
     }
-    if let Some(path) = std::env::var_os("FE_KEYGEN_EXPORT") {
+    if let Some(path) = std::env::var_os(export) {
         std::fs::write(
             Path::new(&path).with_extension("plan"),
             format!("{schedule:?}"),

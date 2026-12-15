@@ -302,21 +302,55 @@ pub fn keygen_chains() uses (
         return
     }
     let label = top_label(src.load(1), index)
+    map_chain(index, ref label, GROUP, 0)
+}
+
+/// Rows of the two lower trees are concatenated. Word 8 holds the first
+/// tree identifier. Removing five low bits gives the next layer's tree.
+#[cfg(target = "gpu")]
+pub fn signing_chains() uses (
+    at: Invocation,
+    src: ReadBuffer<0, u32>,
+    dst: mut WriteBuffer<1, u32>,
+) {
+    let index = at.global_x()
+    if index >= src.load(0) {
+        return
+    }
+    let row = src.load(1) + index / COLUMNS
+    let second = row >= LOWER_WIDTH
+    let tree = src.load(8)
+    let layer: u8 = if second { 1 } else { 0 }
+    let label = ChainLabel {
+        layer: layer,
+        tree: TreeId { high: 0, low: if second { tree / LOWER_WIDTH } else { tree } },
+        keypair: row % LOWER_WIDTH,
+        chain_index: index % COLUMNS,
+    }
+    map_chain(index, ref label, SIGN_GROUP, 1)
+}
+
+#[cfg(target = "gpu")]
+fn map_chain(_ index: u32, _ label: ref ChainLabel, _ group: u32, _ extra: usize) uses (
+    src: ReadBuffer<0, u32>,
+    dst: mut WriteBuffer<1, u32>,
+) {
     let base = (index as usize) * 5
     let offset = src.load(2)
-    let limit = if offset + GROUP < STEPS { offset + GROUP } else { STEPS }
+    let limit = if offset + group < STEPS { offset + group } else { STEPS }
     // Keccak absorbs little-endian lanes. The label uses big-endian words.
-    // The top tree has layer 2, tree 0 and chain domain 0.
+    // Both shapes use chain domain zero and tree identifiers below 2^32.
     var state: State = [Lane { lo: 0, hi: 0 }; 25]
     state[0] = Lane { lo: src.load(3), hi: src.load(4) }
     state[1] = Lane { lo: src.load(5), hi: src.load(6) }
-    state[2] = Lane { lo: (src.load(7) & 65535) | ((label.layer as u32) << 16), hi: 0 }
+    let tree = reverse_bytes(label.tree.low)
+    state[2] = Lane { lo: (src.load(7) & 65535) | ((label.layer as u32) << 16), hi: tree << 24 }
     let leaf = label.keypair
-    state[3] = Lane { lo: 0, hi: reverse_bytes(leaf) }
+    state[3] = Lane { lo: tree >> 8, hi: reverse_bytes(leaf) }
     state[4] = Lane { lo: reverse_bytes(label.chain_index), hi: reverse_bytes(offset) }
-    state[5] = Lane { lo: src.load(base + 8), hi: src.load(base + 9) }
-    state[6] = Lane { lo: src.load(base + 10), hi: src.load(base + 11) }
-    state[7] = Lane { lo: (src.load(base + 12) & 65535) | 65536, hi: 0 }
+    state[5] = Lane { lo: src.load(extra + base + 8), hi: src.load(extra + base + 9) }
+    state[6] = Lane { lo: src.load(extra + base + 10), hi: src.load(extra + base + 11) }
+    state[7] = Lane { lo: (src.load(extra + base + 12) & 65535) | 65536, hi: 0 }
     state[16] = Lane { lo: 0, hi: 0x80000000 }
     advance(mut state, offset, limit)
     dst.store(base, state[0].lo)
@@ -373,6 +407,20 @@ const FRAME_BYTES: u32 = 98304
 const PERMUTATIONS: u32 = 70000
 const TILE: u32 = choose_tile(LEAVES, COLUMNS, STEPS, FRAME_BYTES, PERMUTATIONS)
 const GROUP: u32 = fuse(STEPS, TILE * COLUMNS, PERMUTATIONS)
+
+const LOWER_WIDTH: u32 = 1 << 5
+const SIGN_ROWS: u32 = 2 * LOWER_WIDTH
+const SIGN_TILE: u32 = choose_tile(SIGN_ROWS, COLUMNS, STEPS, FRAME_BYTES - 4, PERMUTATIONS)
+const SIGN_GROUP: u32 = fuse(STEPS, SIGN_TILE * COLUMNS, PERMUTATIONS)
+
+#[cfg(target = "gpu")]
+pub fn signing_plan() uses (dst: mut WriteBuffer<0, u32>) {
+    dst.store(0, SIGN_TILE)
+    dst.store(1, SIGN_GROUP)
+    dst.store(2, STEPS)
+    dst.store(3, SIGN_ROWS)
+    dst.store(4, COLUMNS)
+}
 
 /// The host reads the same CTFE values through the build-time interpreter.
 #[cfg(target = "gpu")]

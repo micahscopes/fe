@@ -411,15 +411,28 @@ pub(super) fn check(cpu: fn(&mut [u64; 25]), batch: impl Fn(&mut [[u64; 25]])) {
     }
 }
 
-/// Independent byte-oriented oracle for the packed top-tree GPU entry.
-pub(super) fn top_chain_case(offset: usize, stop: usize) -> (Vec<u32>, Vec<u32>) {
+/// Independent byte-oriented oracle for the packed GPU entry.
+pub(super) fn chain_case(
+    row: usize,
+    signing: bool,
+    offset: usize,
+    stop: usize,
+) -> (Vec<u32>, Vec<u32>) {
     let fixture = Fixture {
         cpu: |s| *s = super::keccak_f1600(*s),
         public_seed: std::array::from_fn(|i| i as u8),
     };
-    let pos = Position {
-        leaf: 513,
-        ..Position::at(0, 2)
+    let index = 0x0abc_def0;
+    let pos = if signing {
+        Position {
+            leaf: row % 32,
+            ..Position::at(index, (row / 32) as u8)
+        }
+    } else {
+        Position {
+            leaf: row,
+            ..Position::at(0, 2)
+        }
     };
     let pack = |hash: Hash| {
         let mut bytes = [0; 20];
@@ -432,8 +445,11 @@ pub(super) fn top_chain_case(offset: usize, stop: usize) -> (Vec<u32>, Vec<u32>)
             .map(u32::from_le_bytes)
             .collect::<Vec<_>>()
     };
-    let mut input = vec![2, pos.leaf as u32, offset as u32];
+    let mut input = vec![2, row as u32, offset as u32];
     input.extend(pack(fixture.public_seed));
+    if signing {
+        input.push((index >> LOWER_HEIGHT) as u32);
+    }
     let mut expected = Vec::new();
     for (i, start) in fixture.wots_starts(pos).into_iter().take(2).enumerate() {
         input.extend(pack(fixture.chain(pos, i, start, offset)));

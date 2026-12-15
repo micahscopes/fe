@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # From repo root, pass the public fixture's emitted keygen.wgsl.
+# For signing pass signing.wgsl and the decoded public signature file.
 # stdout is an async browser function. Read globalThis.slabPerf after calling it.
 # Experimental JSPI probe for test_python_key0_0 only.
 set -euo pipefail
 tmp=$(mktemp -d)
 trap 'rm -f "$tmp/key.wasm" "$tmp/opt.wasm"; rmdir "$tmp"' EXIT
-python - "$1" <<'PY' | rustc -C link-arg=--allow-undefined --crate-type cdylib --target wasm32-unknown-unknown -C linker=wasm-ld --edition 2024 -O -Awarnings - -o "$tmp/key.wasm"
+python - "$@" <<'PY' | rustc -C link-arg=--allow-undefined --crate-type cdylib --target wasm32-unknown-unknown -C linker=wasm-ld --edition 2024 -O -Awarnings - -o "$tmp/key.wasm"
 from pathlib import Path
 import json,sys
 plan=json.loads(Path(sys.argv[1]).with_suffix('.plan').read_text())
@@ -14,12 +15,47 @@ print('const PLAN:[usize;5]=',plan,';')
 p=Path('crates/gpu/tests/sphincs_permutation')
 r=p.with_suffix('.rs').read_text()
 print(r[r.index('type State ='):r.index('fn words(')])
-v=(p/'vector.rs').read_text().split('    let (r, index, digest)')[0]
-v=v.replace('    let mut key =','    for _ in 0..28 { unsafe{super::tick(0);} let mut key =')
-i=v.index('    let leaves = (0..1 << KEPT_HEIGHT)')
-j=v.index('    let kept =',i)
-v=v[:i]+'''let leaves = if unsafe{super::mode()}==0 {
-(0..1<<KEPT_HEIGHT).map(|leaf| fixture.wots_pk(Position{leaf,..top})).collect()
+if len(sys.argv)==3:
+    expected=Path(sys.argv[2]).read_bytes()
+    assert len(expected)==5646
+    v=(p/'vector.rs').read_text().split('    if let Some(path)')[0]
+    v=v.replace('let (r, index, digest) = fixture.randomizer','for _ in 0..28 { unsafe {super::tick(0);} let (r, index, digest) = fixture.randomizer')
+    v=v.replace('assert_eq!(counters','unsafe{super::tick(1);} assert_eq!(counters')
+    i=v.index('        for step in 0..CHAIN_STEPS')
+    j=v.index('        let keys = leaves',i)
+    v=v[:i]+"""if unsafe{super::mode()}==0 {
+""" +v[i:j]+"""} else {
+        let [tile,group,steps,rows,columns]=super::PLAN;
+        assert_eq!((rows,columns,steps),(leaves.len(),CHAINS,CHAIN_STEPS));
+        assert_eq!(positions[1].tree,positions[0].tree >> LOWER_HEIGHT);
+        for (part,starts) in chains.chunks_mut(tile*columns).enumerate(){
+            let count=starts.len();
+            let mut frame=vec![0u8;36+20*count];
+            frame[..4].copy_from_slice(&(count as u32).to_le_bytes());
+            frame[4..8].copy_from_slice(&((part*tile) as u32).to_le_bytes());
+            frame[12..30].copy_from_slice(&self.public_seed);
+            frame[32..36].copy_from_slice(&(positions[0].tree as u32).to_le_bytes());
+            for (slot,start) in frame[36..].chunks_exact_mut(20).zip(starts.iter()){
+                slot[..N].copy_from_slice(start);
+            }
+            for offset in (0..steps).step_by(group) {
+                frame[8..12].copy_from_slice(&(offset as u32).to_le_bytes());
+                unsafe{super::dispatch(frame.as_mut_ptr(),count);}
+            }
+            for (slot,end) in frame[36..].chunks_exact(20).zip(starts){
+                end.copy_from_slice(&slot[..N]);
+            }
+        }
+    }
+""" +v[j:]
+    print('mod vector {',v,'assert_eq!(sig.as_slice(),&',list(expected),');}}}',sep=chr(10))
+else:
+    v=(p/'vector.rs').read_text().split('    let (r, index, digest)')[0]
+    v=v.replace('    let mut key =','    for _ in 0..28 { unsafe{super::tick(0);} let mut key =')
+    i=v.index('    let leaves = (0..1 << KEPT_HEIGHT)')
+    j=v.index('    let kept =',i)
+    v=v[:i]+'''let leaves = if unsafe{super::mode()}==0 {
+    (0..1<<KEPT_HEIGHT).map(|leaf| fixture.wots_pk(Position{leaf,..top})).collect()
 } else {
 let mut leaves=Vec::new();
 let width=1<<KEPT_HEIGHT;
@@ -47,11 +83,11 @@ for base in (0..width).step_by(tile) {
     }
 } leaves};
 '''+v[j:]
-print('mod vector {',v,'unsafe{super::tick(1);} assert_eq!(public_seed,&',list(bytes.fromhex('81bb540acd7d0f1cbe22541a629baac7dfab')),');assert_eq!(root,',list(bytes.fromhex('8050723f30790d0a7f2f3896bea66adaf442')),');}}}',sep=chr(10))
-print('unsafe extern "C" {fn mode()->u32;fn tick(i:u32);fn dispatch(p:*mut u8,n:usize);} #[unsafe(no_mangle)] pub fn run(gpu:u32){vector::check(|s| *s=keccak_f1600(*s),|_|unreachable!());}')
+    print('mod vector {',v,'unsafe{super::tick(1);} assert_eq!(public_seed,&',list(bytes.fromhex('81bb540acd7d0f1cbe22541a629baac7dfab')),');assert_eq!(root,',list(bytes.fromhex('8050723f30790d0a7f2f3896bea66adaf442')),');}}}',sep=chr(10))
+print('unsafe extern "C" {fn mode()->u32;fn tick(i:u32);fn dispatch(p:*mut u8,n:usize);} #[unsafe(no_mangle)] pub fn run(gpu:u32){vector::check(|s| *s=keccak_f1600(*s),|xs|for s in xs{*s=keccak_f1600(*s)});}')
 PY
 wasm-opt -all --disable-compact-imports --strip-debug -O3 "$tmp/key.wasm" -o "$tmp/opt.wasm"
-python - "$1" "$tmp/opt.wasm" <<'PY'
+python - "$1" "$tmp/opt.wasm" "$#" <<'PY'
 import base64,json,sys
 from pathlib import Path
 source=Path(sys.argv[1]).read_text()
@@ -155,8 +191,8 @@ const querySet=device.createQuerySet({type:'timestamp',count:2}),resolve=device.
 
 let adapter=await init(SHADER_CODE);
 let start;
-let {instance}=await WebAssembly.instantiate(Uint8Array.fromBase64("WASM_DATA"),{env:{mode:()=>rec.gpu,tick(i){if(!i){rec={gpu:[0,1,1,0][rows.length%4],b:[]};start=now()}else if(i==1){rec.ms=now()-start;rows.push(rec)}else if(i==2){row=now()}else rec.b.push(now()-row)},dispatch:new WebAssembly.Suspending(async(p,k)=>{row=[k,now()];let f=new Uint8Array(instance.exports.memory.buffer,p,32+k*20);
-await dispatchFrame(f,k,f.subarray(32));row.push(now());rec.b.push(row)})}})
+let {instance}=await WebAssembly.instantiate(Uint8Array.fromBase64("WASM_DATA"),{env:{mode:()=>rec.gpu,tick(i){if(!i){rec={gpu:[0,1,1,0][rows.length%4],b:[]};start=now()}else if(i==1){rec.ms=now()-start;rows.push(rec)}else if(i==2){row=now()}else rec.b.push(now()-row)},dispatch:new WebAssembly.Suspending(async(p,k)=>{row=[k,now()];let f=new Uint8Array(instance.exports.memory.buffer,p,HEADER_BYTES+k*20);
+await dispatchFrame(f,k,f.subarray(HEADER_BYTES));row.push(now());rec.b.push(row)})}})
 let run=WebAssembly.promising(instance.exports.run);await run(1);globalThis.slabPerf=rows;return {adapter,n:rows.length,example:rows[1].b[0],times:rows.map(r=>r.ms)}}'''
-print(template.replace('SHADER_CODE',json.dumps(source)).replace('WASM_DATA',base64.b64encode(Path(sys.argv[2]).read_bytes()).decode()))
+print(template.replace('HEADER_BYTES','36' if sys.argv[3]=='2' else '32').replace('SHADER_CODE',json.dumps(source)).replace('WASM_DATA',base64.b64encode(Path(sys.argv[2]).read_bytes()).decode()))
 PY
