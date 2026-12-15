@@ -277,6 +277,21 @@ fn keygen_chains() {
     let entry = find_func(&db, top, "keygen_chains").unwrap();
     let lowered = lower_function(&db, entry).unwrap();
     let (wgsl, _) = wgsl_roundtrip(&lowered.module);
+    for offset in [0, steps - 1] {
+        let (input, expected) =
+            vector::top_chain_case(offset as usize, (offset + group).min(steps) as usize);
+        let mut stage = StageState {
+            buffers: BTreeMap::from([(0, input), (1, vec![SENTINEL; 15])]),
+            global_x: 0,
+        };
+        assert_eq!(
+            run_dispatch(&lowered.module, lowered.root, &mut stage, 3).unwrap(),
+            Dispatch::Completed
+        );
+        let (result, tail) = stage.buffers[&1].split_at(expected.len());
+        assert_eq!(result, expected);
+        assert_eq!(tail, &[SENTINEL; 5]);
+    }
     if let Some(path) = std::env::var_os("FE_KEYGEN_EXPORT") {
         std::fs::write(
             Path::new(&path).with_extension("plan"),

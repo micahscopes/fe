@@ -135,3 +135,10 @@ key generation. Rust/Wasm prepares starts, runs the plan and finishes
 the tree. The Fe shader owns the full labelled chain computation.
 This search applies to independent chains with a shared length.
 It does not infer independence from arbitrary Fe programs.
+
+The GPU entry packs the top-tree label and digest directly into Keccak
+lanes. It shares advance with the byte-oriented chain. The GIR test compares
+two chains at leaf 513 with independent Rust byte packing, checks a final
+one-step interval and ensures an excess invocation leaves its slot untouched.
+For a scheduling control, replacing TILE and GROUP with 128 and 15 in
+this configuration should emit identical shader and plan files.

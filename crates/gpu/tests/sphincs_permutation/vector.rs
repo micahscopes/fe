@@ -410,3 +410,34 @@ pub(super) fn check(cpu: fn(&mut [u64; 25]), batch: impl Fn(&mut [[u64; 25]])) {
         );
     }
 }
+
+/// Independent byte-oriented oracle for the packed top-tree GPU entry.
+pub(super) fn top_chain_case(offset: usize, stop: usize) -> (Vec<u32>, Vec<u32>) {
+    let fixture = Fixture {
+        cpu: |s| *s = super::keccak_f1600(*s),
+        public_seed: std::array::from_fn(|i| i as u8),
+    };
+    let pos = Position {
+        leaf: 513,
+        ..Position::at(0, 2)
+    };
+    let pack = |hash: Hash| {
+        let mut bytes = [0; 20];
+        bytes[..N].copy_from_slice(&hash);
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let mut input = vec![2, pos.leaf as u32, offset as u32];
+    input.extend(pack(fixture.public_seed));
+    let mut expected = Vec::new();
+    for (i, start) in fixture.wots_starts(pos).into_iter().take(2).enumerate() {
+        input.extend(pack(fixture.chain(pos, i, start, offset)));
+        expected.extend(pack(fixture.chain(pos, i, start, stop)));
+    }
+    (input, expected)
+}

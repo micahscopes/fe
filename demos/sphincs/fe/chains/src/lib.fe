@@ -136,6 +136,18 @@ pub fn chain(
     }
     let address = compressed_address(label.layer, label.tree, 0, label.keypair, label.chain_index, start)
     var state = labelled_state(seed, ref address, ref value, Option::None)
+    advance(mut state, start, end)
+    extract_digest(ref state)
+}
+
+fn reverse_bytes(_ word: u32) -> u32 {
+    ((word & 255) << 24) | ((word & 65280) << 8)
+        | ((word >> 8) & 65280) | (word >> 24)
+}
+
+/// The input is the padded first chain block. Subsequent steps share the
+/// prefix. Only the step word and the digest change.
+fn advance(_ state: mut State, _ start: u32, _ end: u32) {
     // The first 36 bytes are invariant. The final address word is big endian.
     let a = state[0]
     let b = state[1]
@@ -156,8 +168,7 @@ pub fn chain(
             state[1] = b
             state[2] = c
             state[3] = d
-            let word = ((step & 255) << 24) | ((step & 65280) << 8)
-                | ((step >> 8) & 65280) | (step >> 24)
+            let word = reverse_bytes(step)
             state[4] = Lane { lo: e.lo, hi: word }
             state[5] = x
             state[6] = y
@@ -165,7 +176,6 @@ pub fn chain(
             state[16] = Lane { lo: 0, hi: 0x80000000 }
         }
     }
-    extract_digest(ref state)
 }
 
 /// Hash the ordered children of a binary Merkle node.
@@ -293,31 +303,27 @@ pub fn keygen_chains() uses (
     }
     let label = top_label(src.load(1), index)
     let base = (index as usize) * 5
-    var seed: Digest = [0; 18]
-    var start: Digest = [0; 18]
-    for i in 0..18 {
-        let shift: u32 = byte_shift(i)
-        seed[i] = low_byte(src.load(3 + i / 4) >> shift)
-        start[i] = low_byte(src.load(8 + base + i / 4) >> shift)
-    }
     let offset = src.load(2)
-    let end = if GROUP == STEPS {
-        endpoint(ref seed, ref label, start)
-    } else {
-        let limit = if offset + GROUP < STEPS { offset + GROUP } else { STEPS }
-        chain(ref seed, ref label, start, offset, limit)
-    }
-    for i in 0..5 {
-        var word: u32 = 0
-        for j in 0..4 {
-            let k = 4 * i + j
-            if k < 18 {
-                let shift: u32 = byte_shift(j)
-                word = word | ((end[k] as u32) << shift)
-            }
-        }
-        dst.store(base + i, word)
-    }
+    let limit = if offset + GROUP < STEPS { offset + GROUP } else { STEPS }
+    // Keccak absorbs little-endian lanes. The label uses big-endian words.
+    // The top tree has layer 2, tree 0 and chain domain 0.
+    var state: State = [Lane { lo: 0, hi: 0 }; 25]
+    state[0] = Lane { lo: src.load(3), hi: src.load(4) }
+    state[1] = Lane { lo: src.load(5), hi: src.load(6) }
+    state[2] = Lane { lo: (src.load(7) & 65535) | ((label.layer as u32) << 16), hi: 0 }
+    let leaf = label.keypair
+    state[3] = Lane { lo: 0, hi: reverse_bytes(leaf) }
+    state[4] = Lane { lo: reverse_bytes(label.chain_index), hi: reverse_bytes(offset) }
+    state[5] = Lane { lo: src.load(base + 8), hi: src.load(base + 9) }
+    state[6] = Lane { lo: src.load(base + 10), hi: src.load(base + 11) }
+    state[7] = Lane { lo: (src.load(base + 12) & 65535) | 65536, hi: 0 }
+    state[16] = Lane { lo: 0, hi: 0x80000000 }
+    advance(mut state, offset, limit)
+    dst.store(base, state[0].lo)
+    dst.store(base + 1, state[0].hi)
+    dst.store(base + 2, state[1].lo)
+    dst.store(base + 3, state[1].hi)
+    dst.store(base + 4, state[2].lo & 65535)
 }
 
 /// A map of ordered steps has no cross-lane dependencies. Compose adjacent
