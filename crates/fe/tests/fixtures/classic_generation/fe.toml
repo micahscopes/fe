@@ -1,0 +1,6 @@
+[ingot]
+name = "classic_generation"
+version = "0.1.0"
+
+[dependencies]
+classic_sol_dsl = { path = "../classic_solidity" }
