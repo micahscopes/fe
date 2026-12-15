@@ -81,7 +81,7 @@ pub mod made with (Provider)
 
     let text = top
         .all_funcs(&db)
-        .into_iter()
+        .iter()
         .find(|func| {
             func.name(&db)
                 .to_opt()

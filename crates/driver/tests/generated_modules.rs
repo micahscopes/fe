@@ -1407,7 +1407,7 @@ pub contract Counter {
         };
         let message = top
             .all_mods(&db)
-            .into_iter()
+            .iter()
             .find(|module| module.name(&db).to_opt().unwrap().data(&db) == "numbers")
             .unwrap()
             .children_non_nested(&db)
