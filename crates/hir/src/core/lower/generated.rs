@@ -97,6 +97,30 @@ impl<'db> FileLowerCtxt<'db> {
             .is_some_and(|binding| binding.declared_in.is_some())
     }
 
+    pub(super) fn lower_receiver_items(
+        &mut self,
+        range: Option<parser::TextRange>,
+        lower: impl FnOnce(&mut Self),
+    ) {
+        let diagnostics_before = self.diagnostics.len();
+        self.enter_scoped_binding(ScopedBindingKind::Receiver);
+        lower(self);
+        if !self.leave_scoped_binding() && self.diagnostics.len() == diagnostics_before {
+            let range = range
+                .or_else(|| self.quote_frames.last().map(|frame| frame.quote_range))
+                .or_else(|| {
+                    self.module_request
+                        .or(self.derive_header)
+                        .map(RequestSite::display_range)
+                })
+                .unwrap_or_else(|| parser::TextRange::empty(0.into()));
+            self.record_generation_error(
+                range,
+                "closed receiver binding did not declare a receiver arm parameter",
+            );
+        }
+    }
+
     pub(super) fn lower_receiver_binding(
         &mut self,
         depth: usize,
@@ -184,25 +208,7 @@ fn lower_member_code<'db>(
             binder: ScopedBindingKind::Receiver,
             body,
         } if body.kind() == FrozenCodeKind::Item => {
-            let diagnostics_before = ctxt.diagnostics.len();
-            ctxt.enter_scoped_binding(ScopedBindingKind::Receiver);
-            lower_member_code(ctxt, body, lower);
-            if !ctxt.leave_scoped_binding() && ctxt.diagnostics.len() == diagnostics_before {
-                let range = ctxt
-                    .quote_frames
-                    .last()
-                    .map(|frame| frame.quote_range)
-                    .or_else(|| {
-                        ctxt.module_request
-                            .or(ctxt.derive_header)
-                            .map(RequestSite::display_range)
-                    })
-                    .unwrap_or_else(|| parser::TextRange::empty(0.into()));
-                ctxt.record_generation_error(
-                    range,
-                    "closed receiver binding did not declare a receiver arm parameter",
-                );
-            }
+            ctxt.lower_receiver_items(None, |ctxt| lower_member_code(ctxt, body, lower));
         }
         FrozenCode::Empty {
             kind: FrozenCodeKind::Item,

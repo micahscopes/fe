@@ -12,7 +12,7 @@ use hir::{
 use url::Url;
 
 const PRELUDE: &str = r#"
-use core::meta::{Code, Expr, Generate, Item, bind_param, ident_of}
+use core::meta::{Code, Expr, Generate, Item, append, bind_param, ident_of}
 mod messages {
     pub msg Api {
         #[selector = 0x01]
@@ -332,5 +332,98 @@ impl Generate for Generator {{
             &edited[usize::from(range.start())..usize::from(range.end())],
             "${x.pattern()}"
         );
+    }
+}
+
+#[test]
+fn scoped_item_code_in_blocks_keeps_declarations_and_checks_placement() {
+    for (placement, uses_extra) in [
+        ("bound", false),
+        ("nested", false),
+        ("append<Item>(bound, extra)", true),
+    ] {
+        for (declarations, expected_error) in [
+            (
+                r#"
+contract Reader {
+    recv messages::Api {
+        Read { amount: ${x.pattern()}, enabled: _ } -> u256 { ${x.value()} }
+        Other {} -> u256 { 0 }
+    }
+}
+"#,
+                None,
+            ),
+            (
+                "fn wrong() { let ${x.pattern()}: u256 = 1 }",
+                Some("receiver binding is outside its receiver"),
+            ),
+            (
+                r#"
+#[cfg(target = "wasm")]
+contract Disabled {
+    recv messages::Api {
+        Read { amount: ${x.pattern()}, enabled: _ } -> u256 { 0 }
+        Other {} -> u256 { 0 }
+    }
+}
+"#,
+                Some("closed receiver binding did not declare a receiver arm parameter"),
+            ),
+        ] {
+            let extra_call = if uses_extra { "tail()" } else { "" };
+            let source = format!(
+                r#"
+let bound: Code<Item> = bind_param(ident_of([120]), |x| quote {{
+    {declarations}
+    fn keep() {{}}
+}})
+let nested: Code<Item> = quote {{ ${{bound}} }}
+let extra: Code<Item> = quote {{ fn tail() {{}} }}
+let code = {placement}
+quote {{
+    pub fn check() {{
+        ${{code}}
+        keep()
+        {extra_call}
+    }}
+}}
+"#
+            );
+            let (mut db, file) = setup(&source);
+            fe_driver::project_target::set_target(&mut db, common::compilation::Target::Evm);
+            let prepared = prepare_file(&mut db, file);
+            if let Some(expected) = expected_error {
+                let report = prepared
+                    .expect_err("an invalid scoped declaration must prevent publication")
+                    .located(&db);
+                assert!(report.contains(expected), "{placement}: {report}");
+            } else {
+                assert!(prepared.unwrap_or_else(|err| panic!("{placement}: {}", err.located(&db))));
+                let diagnostics = errors(&db, file);
+                assert!(
+                    diagnostics.is_empty(),
+                    "{placement}: {}",
+                    db.format_complete_diagnostics(&diagnostics)
+                );
+                let top = db.top_mod(file);
+                let contracts = top.all_contracts(&db);
+                assert_eq!(contracts.len(), 1, "{placement}");
+                assert_eq!(contracts[0].name(&db).unwrap().data(&db), "Reader");
+                let functions = top.all_funcs(&db);
+                assert!(
+                    functions
+                        .iter()
+                        .any(|func| func.name(&db).unwrap().data(&db) == "keep")
+                );
+                if uses_extra {
+                    assert!(
+                        functions
+                            .iter()
+                            .any(|func| func.name(&db).unwrap().data(&db) == "tail")
+                    );
+                }
+            }
+        }
     }
 }
