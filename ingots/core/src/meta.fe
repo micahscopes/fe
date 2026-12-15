@@ -96,20 +96,21 @@ impl ParamBinding {
     }
 }
 
-/// Bind one local in a generated receiver pattern and close it around the returned item code.
-pub const fn bind_param<F: Fn(ParamBinding) -> Code<Item>>(
+/// Bind one local in a generated receiver pattern and close it around the returned code.
+/// The callback returns a receiver arm list or items containing the receiver.
+pub const fn bind_param<K, F: Fn(ParamBinding) -> Code<K>>(
     _ label: Ident,
     _ body: F,
-) -> Code<Item> uses F::E {
+) -> Code<K> uses F::E {
     let pat = open_recv_binding(label)
     let expr = recv_binding_expr(pat)
-    close_recv_binding(pat, body(ParamBinding { pat, expr }))
+    close_recv_binding<K>(pat, body(ParamBinding { pat, expr }))
 }
 
 extern {
     const fn open_recv_binding(_ label: Ident) -> Code<Pat>
     const fn recv_binding_expr(_ pat: Code<Pat>) -> Code<Expr>
-    const fn close_recv_binding(_ pat: Code<Pat>, _ result: Code<Item>) -> Code<Item>
+    const fn close_recv_binding<K>(_ pat: Code<Pat>, _ result: Code<K>) -> Code<K>
 
     /// Check the half-open byte interval for one Fe identifier.
     pub const fn ident<const N: usize>(_ bytes: [u8; N], _ start: usize, _ end: usize) -> Ident

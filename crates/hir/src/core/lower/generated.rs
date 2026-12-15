@@ -79,6 +79,18 @@ pub(super) struct ReceiverBinding<'db> {
 }
 
 impl<'db> FileLowerCtxt<'db> {
+    fn with_receiver_binding(&mut self, lower: impl FnOnce(&mut Self)) -> bool {
+        let identity = self.next_quote_frame_id();
+        self.receiver_bindings.push(ReceiverBinding {
+            identity,
+            declared_in: None,
+        });
+        lower(self);
+        self.receiver_bindings
+            .pop()
+            .is_some_and(|binding| binding.declared_in.is_some())
+    }
+
     pub(super) fn lower_receiver_binding(
         &mut self,
         depth: usize,
@@ -121,14 +133,8 @@ fn lower_member_code<'db>(
     lower: &mut dyn FnMut(&mut FileLowerCtxt<'db>, QuotedMember),
 ) {
     match value {
-        FrozenCode::BindReceiver { body } => {
-            let identity = ctxt.next_quote_frame_id();
-            ctxt.receiver_bindings.push(ReceiverBinding {
-                identity,
-                declared_in: None,
-            });
-            lower_member_code(ctxt, body, lower);
-            ctxt.receiver_bindings.pop();
+        FrozenCode::BindReceiver { body } if body.kind() == FrozenCodeKind::Item => {
+            ctxt.with_receiver_binding(|ctxt| lower_member_code(ctxt, body, lower));
         }
         FrozenCode::Empty {
             kind: FrozenCodeKind::Item,
@@ -298,6 +304,18 @@ fn lower_declaration_code<'db, T: AstNode<Language = parser::FeLang>>(
         return;
     }
     match code {
+        FrozenCode::BindReceiver { body } if kind == FrozenCodeKind::RecvArms => {
+            let diagnostics_before = ctxt.diagnostics.len();
+            let declared = ctxt.with_receiver_binding(|ctxt| {
+                lower_declaration_code(ctxt, body, kind, range, lower)
+            });
+            if !declared && ctxt.diagnostics.len() == diagnostics_before {
+                ctxt.record_generation_error(
+                    range,
+                    "closed receiver binding did not declare a receiver arm parameter",
+                );
+            }
+        }
         FrozenCode::Empty { .. } => {}
         FrozenCode::Concat { parts, .. } => {
             for part in parts {

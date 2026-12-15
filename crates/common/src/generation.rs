@@ -274,7 +274,7 @@ impl FrozenCode {
     pub fn kind(&self) -> FrozenCodeKind {
         match self {
             Self::Template { kind, .. } | Self::Empty { kind } | Self::Concat { kind, .. } => *kind,
-            Self::BindReceiver { .. } => FrozenCodeKind::Item,
+            Self::BindReceiver { body } => body.kind(),
             Self::ReceiverBinding {
                 declaration: true, ..
             } => FrozenCodeKind::Pat,
