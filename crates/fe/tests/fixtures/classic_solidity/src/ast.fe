@@ -6,6 +6,7 @@ use core::ops::Eq
 use ingot::derive::EnumEqDerive
 use ingot::lexer::{LexOutput, TokKind, Token}
 use ingot::span::{Span, span_eq_bytes}
+use ingot::types::{DataLoc, TypeNode, TypeTag, parse_scalar_type}
 
 pub enum ExprKind {
     Empty,
@@ -84,6 +85,10 @@ impl Eq for StmtKind with (EnumEqDerive)
 pub struct StmtNode {
     pub kind: StmtKind,
     pub span: Span,
+    /// The entire declared type in VarDecl, including dimensions and qualifiers.
+    pub declared_type_span: Span,
+    /// The parsed leaf type when the declaration has no array dimensions.
+    pub declared_type: Option<TypeNode>,
     pub expr: u16,
     pub body: u16,
     pub alt: u16,
@@ -98,6 +103,8 @@ impl StmtNode {
         Self {
             kind: StmtKind::Empty,
             span: Span::empty(),
+            declared_type_span: Span::empty(),
+            declared_type: Option::None,
             expr: 0,
             body: 0,
             alt: 0,
@@ -785,11 +792,18 @@ pub const fn parse_stmt<
     // Local variable declaration heuristic: `<type> [memory|calldata|storage] <ident> [= expr];`
     if t.kind == TokKind::Ident
         && (tok_at(lex, pos + 1).kind == TokKind::Ident
-            || tok_at(lex, pos + 1).kind == TokKind::LBracket)
+            || tok_at(lex, pos + 1).kind == TokKind::LBracket
+            || tok_at(lex, pos + 1).kind == TokKind::Dot)
     {
         // Advance past type + optional array brackets + optional data loc + name
         var p = pos + 1
+        var leaf = true
+        while tok_at(lex, p).kind == TokKind::Dot && tok_at(lex, p + 1).kind == TokKind::Ident {
+            leaf = false
+            p += 2
+        }
         while tok_at(lex, p).kind == TokKind::LBracket {
+            leaf = false
             p += 1
             while tok_at(lex, p).kind != TokKind::RBracket && tok_at(lex, p).kind != TokKind::Eof {
                 p += 1
@@ -798,14 +812,24 @@ pub const fn parse_stmt<
                 p += 1
             }
         }
-        if is_kw(src, lex, p, b"memory")
-            || is_kw(src, lex, p, b"calldata")
-            || is_kw(src, lex, p, b"storage")
-            || is_kw(src, lex, p, b"payable")
-        {
+        let payable = is_kw(src, lex, p, b"payable")
+        if payable {
+            p += 1
+        }
+        let loc = if is_kw(src, lex, p, b"memory") {
+            DataLoc::Memory
+        } else if is_kw(src, lex, p, b"calldata") {
+            DataLoc::Calldata
+        } else if is_kw(src, lex, p, b"storage") {
+            DataLoc::Storage
+        } else {
+            DataLoc::None
+        }
+        if loc != DataLoc::None {
             p += 1
         }
         if tok_at(lex, p).kind == TokKind::Ident {
+            let declared_type_span = t.span.merge(tok_at(lex, p - 1).span)
             let name_tok = tok_at(lex, p)
             p += 1
             var init_e: u16 = 0
@@ -822,6 +846,17 @@ pub const fn parse_stmt<
             var node = StmtNode::empty()
             node.kind = StmtKind::VarDecl
             node.span = name_tok.span
+            node.declared_type_span = declared_type_span
+            if leaf {
+                var ty = parse_scalar_type(src, t.span)
+                ty.loc = loc
+                if payable && ty.tag == TypeTag::Address {
+                    ty.tag = TypeTag::AddressPayable
+                }
+                if !payable || ty.tag == TypeTag::AddressPayable {
+                    node.declared_type = Option::Some(ty)
+                }
+            }
             node.expr = init_e
             return arena.push_stmt(node)
         }
