@@ -69,3 +69,43 @@ theorem fusedStep (g w j q u bit : Nat) (hu : u < g) (hq : q < w) :
   omega
 end Layer
 #print axioms Layer.fusedStep
+
+namespace Layer
+
+/-- A shifted mask extracts a digit without changing its place value. -/
+theorem scaledDigit (x a b : Nat) :
+    (x &&& (2^(b+a) - 2^a)) = (x % 2^(b+a) / 2^a) * 2^a := by
+  have mask : 2^(b+a) - 2^a = (2^b - 1) <<< a := by
+    rw [Nat.shiftLeft_eq, Nat.sub_mul, Nat.one_mul, Nat.pow_add]
+  have extract : (x &&& ((2^b-1) <<< a)) =
+      ((x >>> a) &&& (2^b-1)) <<< a := by
+    apply Nat.eq_of_testBit_eq
+    intro i
+    by_cases h : i ≥ a
+    · simp [h, Nat.add_sub_of_le h, Bool.and_comm]
+    · simp [h]
+  rw [mask, extract, Nat.and_two_pow_sub_one_eq_mod, Nat.shiftLeft_eq,
+      Nat.shiftRight_eq_div_pow, Nat.pow_add, Nat.mul_comm (2^b), Nat.mod_mul_right_div_self]
+
+end Layer
+#print axioms Layer.scaledDigit
+
+/-- Both masked digits give the original layer phase, at every valid slot. -/
+theorem Layer.maskPhase (slot a b c d : Nat)
+    (bound : slot / 2^(b+a) < 2^(d+c)) :
+    (slot &&& (2^(b+a) - 2^a)) *
+        ((slot >>> (b+a)) &&& (2^(d+c) - 2^c)) =
+    (slot % 2^(b+a) / 2^a) * (slot / 2^(b+a) / 2^c) * 2^a * 2^c := by
+  rw [Nat.shiftRight_eq_div_pow, Layer.scaledDigit, Layer.scaledDigit,
+      Nat.mod_eq_of_lt bound]
+  ac_rfl
+#print axioms Layer.maskPhase
+
+/-- If the transform extent fits in one word, the masked product does too. -/
+theorem Layer.maskBound (slot g f h r d : Nat)
+    (small : g*f < 2^32) :
+    (slot &&& (g-h)) * ((slot >>> d) &&& (f-r)) < 2^32 := by
+  have left : (slot &&& (g-h)) ≤ g := Nat.le_trans Nat.and_le_right (Nat.sub_le _ _)
+  have right : ((slot >>> d) &&& (f-r)) ≤ f := Nat.le_trans Nat.and_le_right (Nat.sub_le _ _)
+  exact Nat.lt_of_le_of_lt (Nat.mul_le_mul left right) small
+#print axioms Layer.maskBound

@@ -171,6 +171,33 @@ static_assert(choices<16>().gpu == 2 && choices<16>().host == 16)
 static_assert(choices<22>().gpu == 2 && choices<22>().vulkan == 4)
 static_assert(choose<18>([10, 9, 1]) == 4)
 
+// Each radix-tree digit occupies a contiguous interval of bits.
+// For powers of two a | b, (x mod b) rounded down to a multiple
+// of a is x & (b-a). Retain the two digits in their original scale.
+const fn digit_phase(_ layer: Layer, _ d: usize, _ slot: usize) -> usize {
+    let u = slot & (layer.prefix - layer.before)
+    let j = (slot >> d) & (layer.suffix - layer.after)
+    u * j
+}
+
+fn check_digits<const D: usize>(_ layers: [Layer; D]) {
+    for d in 0..D {
+        let layer = layers[d]
+        assert(layer.prefix == 1 << d)
+        for i in 0..(1 << D) {
+            assert(digit_phase(layer, d, i) == phase(layer, i))
+        }
+    }
+}
+
+#[test]
+fn digit_phases_match_division() {
+    check_digits(R256)
+    check_digits(L256)
+    check_digits(B256)
+    check_digits(B65536)
+}
+
 // The optional table is produced once by the same Fe entry. Its first word
 // is the current layer and its remaining words are powers in Montgomery form.
 // Multiplying a canonical residue x by a Montgomery twiddle wR
@@ -201,8 +228,8 @@ fn fused<const D: usize, const R: usize>(_ layers: [Layer; D], _ start: usize, _
             var ys = [K::zero(); R]
             for k in 0..R/2 {
                 let slot = slot_at(i, stride, g, width, k)
-                let a = xs[k] * factor(root, phase(layer, slot))
-                let b = xs[k+R/2] * factor(root, phase(layer, slot + (1 << D) / 2))
+                let a = xs[k] * factor(root, digit_phase(layer, d, slot))
+                let b = xs[k+R/2] * factor(root, digit_phase(layer, d, slot + (1 << D) / 2))
                 let target = (k / width) * (2 * width) + (k % width)
                 ys[target] = a + b
                 ys[target+width] = a - b
@@ -243,8 +270,8 @@ fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32, _ policy: Ch
         if radix == 2 {
             if i < n / 2 {
                 let layer = layers[op as usize]
-                let a = K::from_residue(src.load(i)) * factor(root, phase(layer, i))
-                let b = K::from_residue(src.load(i+n/2)) * factor(root, phase(layer, i+n/2))
+                let a = K::from_residue(src.load(i)) * factor(root, digit_phase(layer, op as usize, i))
+                let b = K::from_residue(src.load(i+n/2)) * factor(root, digit_phase(layer, op as usize, i+n/2))
                 let (s,t) = destinations(layer, i)
                 dst.store(s, (a + b).residue())
                 dst.store(t, (a - b).residue())
