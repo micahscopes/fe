@@ -177,7 +177,8 @@ static_assert(choose<18>([10, 9, 1]) == 4)
 const fn digit_phase(_ layer: Layer, _ d: usize, _ slot: usize) -> usize {
     let u = slot & (layer.prefix - layer.before)
     let j = (slot >> d) & (layer.suffix - layer.after)
-    u * j
+    // Layer.maskBound bounds the product by prefix*suffix = N.
+    u.wrapping_mul(j)
 }
 
 fn check_digits<const D: usize>(_ layers: [Layer; D]) {
