@@ -397,9 +397,9 @@ impl Generate for Family {
         let m20 = stage_entry(ident_of(b"mixed20"), quote { dispatch(MIXED20, ROOT20, POLICY20) })
         let m22 = stage_entry(ident_of(b"mixed22"), quote { dispatch(MIXED22, ROOT22, POLICY22) })
         let transforms = append(append(append(bush, left), append(right, big)), append(append(m18, m20), m22))
-        let mm = stage_entry(ident_of(b"poly_mm"), quote { product_batch(MM) })
-        let mc = stage_entry(ident_of(b"poly_mc"), quote { product_batch(MC) })
-        let cc = stage_entry(ident_of(b"poly_cc"), quote { product_batch(CC) })
+        let mm = stage_entry(ident_of(b"poly_mm"), quote { product_batch<{ MM[0] }, { MM[1] }, { MM[2] }>() })
+        let mc = stage_entry(ident_of(b"poly_mc"), quote { product_batch<{ MC[0] }, { MC[1] }, { MC[2] }>() })
+        let cc = stage_entry(ident_of(b"poly_cc"), quote { product_batch<{ CC[0] }, { CC[1] }, { CC[2] }>() })
         append(transforms, append(mm, append(mc, cc)))
     }
 }
@@ -448,9 +448,9 @@ fn composition_preserves_cyclic_product() {
             want[k] = want[k] + a[i] * b[j]
         }
     }
-    assert(same(run_product(a, b, MM), want))
-    assert(same(run_product(a, b, MC), want))
-    assert(same(run_product(a, b, CC), want))
+    assert(same(run_product<{ MM[0] }, { MM[1] }, { MM[2] }>(a, b), want))
+    assert(same(run_product<{ MC[0] }, { MC[1] }, { MC[2] }>(a, b), want))
+    assert(same(run_product<{ CC[0] }, { CC[1] }, { CC[2] }>(a, b), want))
     let plans = [L, R, B]
     for i in 0..3 {
         for j in 0..3 {
@@ -492,10 +492,10 @@ static_assert(RECODE[0] == 1 && RECODE[2] == 14)
 
 // K::from_residue(x) keeps the word x in storage. Multiplying it by
 // a Montgomery twiddle preserves this scale throughout a linear transform.
-fn spectrum(_ a: [K; 16], _ mode: u32, _ layers: [Layer; 4]) -> [K; 16] {
-    assert(mode == 1 || mode == 2)
+fn spectrum<const MODE: u32>(_ a: [K; 16], _ layers: [Layer; 4]) -> [K; 16] {
+    assert(MODE == 1 || MODE == 2)
     var words = a
-    if mode == 1 {
+    if MODE == 1 {
         for i in 0..16 { words[i] = K::from_residue(a[i].to_rep()) }
     }
     execute<16, 4>(layers, words, K::primitive_root(16))
@@ -515,13 +515,12 @@ const MM: [u32; 3] = modes(EXPENSIVE, KEEP_MONT)
 const MC: [u32; 3] = modes(EXPENSIVE, KEEP_MIXED)
 const CC: [u32; 3] = modes(CHEAP, RECODE)
 
-fn run_product(_ a: [K; 16], _ b: [K; 16], _ plan: [u32; 3]) -> [K; 16] {
-    let mode = plan[2]
-    let x = spectrum(a, plan[0], L)
-    let y = spectrum(b, plan[1], R)
+fn run_product<const X: u32, const Y: u32, const Z: u32>(_ a: [K; 16], _ b: [K; 16]) -> [K; 16] {
+    let x = spectrum<X>(a, L)
+    let y = spectrum<Y>(b, R)
     var xy = [K::zero(); 16]
     for i in 0..16 {
-        let lhs = if plan[0] == 1 && plan[1] == 1 {
+        let lhs = if X == 1 && Y == 1 {
             K::from_rep(x[i].residue())
         } else { x[i] }
         xy[i] = lhs * y[i]
@@ -531,7 +530,7 @@ fn run_product(_ a: [K; 16], _ b: [K; 16], _ plan: [u32; 3]) -> [K; 16] {
     var result = [K::zero(); 16]
     for i in 0..16 {
         let word = z[i] * scale
-        result[i] = if mode == 1 { K::from_rep(word.residue()) } else { word }
+        result[i] = if Z == 1 { K::from_rep(word.residue()) } else { word }
     }
     result
 }
@@ -566,7 +565,7 @@ fn nested_cost_matches_flat_search() {
 // One complete cyclic product per active invocation. Both read buffers
 // hold canonical coefficients in consecutive groups of sixteen.
 #[cfg(target = "gpu")]
-fn product_batch(_ plan: [u32; 3]) uses (
+fn product_batch<const X: u32, const Y: u32, const Z: u32>() uses (
     at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) {
     let lane = at.global_x() as usize
@@ -579,7 +578,7 @@ fn product_batch(_ plan: [u32; 3]) uses (
             a[i] = K::from_rep(src.load(base+i))
             b[i] = K::from_rep(params.load(base+i))
         }
-        let result = run_product(a, b, plan)
+        let result = run_product<X, Y, Z>(a, b)
         for i in 0..16 { dst.store(base+i, result[i].to_rep()) }
     }
 }
