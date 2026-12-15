@@ -1,0 +1,6 @@
+[ingot]
+name = "chains"
+version = "0.1.0"
+
+[dependencies]
+permutation = { path = "../permutation" }

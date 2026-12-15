@@ -1,0 +1,269 @@
+//! Bounded first choice over the canonical flat order of a structure shape.
+//! Each slot contains a resolved attempt. Scan combines values only, so
+//! regrouping the scan performs no speculative effects.
+//!
+//! Ordered chunks can be concatenated by combining their totals left to right.
+//! For windows arriving out of order, aggregate candidates by minimum original
+//! ordinal. Publish only once all windows that could contain an earlier
+//! success are resolved.
+
+use core::{Copy, Functor, Option}
+use structure::{Container, LScan, Monoid}
+
+pub struct Located<T> {
+    pub ordinal: u32,
+    pub payload: T,
+}
+
+impl<T: Copy> Copy for Located<T> {}
+
+/// Selects the leftmost present value. None is a two-sided identity.
+/// Both associations of three operands select the same leftmost value.
+/// Swapping two distinct present values changes the result.
+pub struct FirstPresent {}
+
+impl<T: Copy> Monoid<Option<T>> for FirstPresent {
+    fn empty() -> Option<T> { Option::None }
+
+    fn op(_ left: own Option<T>, _ right: own Option<T>) -> Option<T> {
+        match left {
+            Option::Some(_) => left,
+            Option::None => right,
+        }
+    }
+}
+
+/// Returns exclusive prefixes and the total in canonical position order.
+pub fn scan_first<S: * -> * + LScan, T: Copy>(
+    _ values: own S<Option<T>>,
+) -> (S<Option<T>>, Option<T>) {
+    S::lscan<FirstPresent, Option<T>>(values)
+}
+
+pub struct Attempt<T> {
+    pub accepted: bool,
+    pub value: Located<T>,
+}
+
+impl<T: Copy> Copy for Attempt<T> {}
+
+fn successful<T: Copy>(_ attempt: own Attempt<T>) -> Option<Located<T>> {
+    if attempt.accepted { Option::Some(attempt.value) } else { Option::None }
+}
+
+/// Preserves the winning attempt's label and payload, including any wrapped
+/// representation carried inside that payload.
+pub fn scan_attempts<S: * -> * + Container, T: Copy>(
+    _ attempts: own S<Attempt<T>>,
+) -> (S<Option<Located<T>>>, Option<Located<T>>) {
+    scan_first<S, Located<T>>(S::map(attempts, successful<T>))
+}
+
+pub enum OrbitEvent {
+    Unknown,
+    Escaped(u32),
+}
+
+impl Copy for OrbitEvent {}
+
+fn orbit_event(_ sample: own Located<Option<u32>>) -> Option<Located<OrbitEvent>> {
+    let event = match sample.payload {
+        Option::None => OrbitEvent::Unknown,
+        Option::Some(radius_squared) => {
+            if radius_squared <= 4 { return Option::None }
+            OrbitEvent::Escaped(radius_squared)
+        }
+    }
+    Option::Some(Located { ordinal: sample.ordinal, payload: event })
+}
+
+/// Samples hold squared radii in orbit order. The first radius above four
+/// certifies an escape only if all earlier samples are known to be inside.
+/// None means every sample in the window was observed inside the threshold.
+pub fn first_orbit_event<S: * -> * + Container>(
+    _ samples: own S<Located<Option<u32>>>,
+) -> Option<Located<OrbitEvent>> {
+    let (_, first) = scan_first<S, Located<OrbitEvent>>(S::map(samples, orbit_event))
+    first
+}
+
+use structure::{Bush, Index, LPow, Pair, RPow, from_array}
+
+struct TestPayload {
+    encoded: u32,
+    original: u32,
+}
+
+impl Copy for TestPayload {}
+
+type TestChoice = Option<Located<TestPayload>>
+type TestAttempt = Attempt<TestPayload>
+type Half = RPow<Pair, 3>
+
+fn same_choice(_ a: TestChoice, _ b: TestChoice) -> bool {
+    match (a, b) {
+        (Option::None, Option::None) => true,
+        (Option::Some(x), Option::Some(y)) => {
+            x.ordinal == y.ordinal && x.payload.encoded == y.payload.encoded
+                && x.payload.original == y.payload.original
+        },
+        _ => false,
+    }
+}
+
+fn fixture_slot(_ i: u32) -> TestAttempt {
+    let original = 248 + i
+    Attempt {
+        accepted: false,
+        value: Located {
+            ordinal: 1000 + i,
+            payload: TestPayload { encoded: original % 256, original },
+        },
+    }
+}
+
+fn fixture() -> [TestAttempt; 16] {
+    var xs = [fixture_slot(0); 16]
+    for i in 0..16 {
+        xs[i] = fixture_slot(i.downcast().unwrap())
+    }
+    xs
+}
+
+// Independent flat search. It reads the original accepted bit and payload
+// for each slot and shares neither the candidate conversion nor the monoid.
+fn scalar_first(_ xs: [TestAttempt; 16], _ end: usize) -> TestChoice {
+    for i in 0..end {
+        if xs[i].accepted { return Option::Some(xs[i].value) }
+    }
+    Option::None
+}
+
+fn check_window<S: * -> * + Container + Index>(_ xs: [TestAttempt; 16]) {
+    let (prefixes, total) = scan_attempts<S, TestPayload>(from_array<S, TestAttempt, 16>(xs))
+
+    var left = [xs[0]; 8]
+    var right = [xs[8]; 8]
+    for i in 0..8 {
+        left[i] = xs[i]
+        right[i] = xs[8 + i]
+    }
+    let (left_prefixes, left_total) =
+        scan_attempts<Half, TestPayload>(from_array<Half, TestAttempt, 8>(left))
+    let (right_prefixes, right_total) =
+        scan_attempts<Half, TestPayload>(from_array<Half, TestAttempt, 8>(right))
+
+    for i in 0..16 {
+        assert(same_choice(S::at(prefixes, i), scalar_first(xs, i)))
+    }
+    for i in 0..8 {
+        assert(same_choice(S::at(prefixes, i), <Half as Index>::at(left_prefixes, i)))
+        let joined = FirstPresent::op(left_total, <Half as Index>::at(right_prefixes, i))
+        assert(same_choice(S::at(prefixes, 8 + i), joined))
+    }
+    assert(same_choice(left_total, scalar_first(xs, 8)))
+    assert(same_choice(total, scalar_first(xs, 16)))
+    assert(same_choice(total, FirstPresent::op(left_total, right_total)))
+}
+
+fn check_fixtures<S: * -> * + Container + Index>() {
+    var xs = fixture()
+    check_window<S>(xs)
+    xs[15].accepted = true
+    check_window<S>(xs)
+    xs[8].accepted = true
+    xs[9].accepted = true
+    check_window<S>(xs)
+    xs[7].accepted = true
+    check_window<S>(xs)
+}
+
+#[test]
+fn selection_lpow() { check_fixtures<LPow<Pair, 4>>() }
+
+#[test]
+fn selection_rpow() { check_fixtures<RPow<Pair, 4>>() }
+
+#[test]
+fn selection_bush() { check_fixtures<Bush<2>>() }
+
+#[test]
+fn first_present_laws() {
+    let none = <FirstPresent as Monoid<TestChoice>>::empty()
+    let before_wrap = Option::Some(fixture_slot(7).value)
+    let after_wrap = Option::Some(fixture_slot(8).value)
+    let end = Option::Some(fixture_slot(15).value)
+    let choices = [none, before_wrap, after_wrap, end]
+    for i in 0..4 {
+        let a = choices[i]
+        assert(same_choice(FirstPresent::op(none, a), a))
+        assert(same_choice(FirstPresent::op(a, none), a))
+        for j in 0..4 {
+            let b = choices[j]
+            for k in 0..4 {
+                let c = choices[k]
+                assert(same_choice(
+                    FirstPresent::op(FirstPresent::op(a, b), c),
+                    FirstPresent::op(a, FirstPresent::op(b, c)),
+                ))
+            }
+        }
+    }
+    assert(same_choice(FirstPresent::op(before_wrap, after_wrap), before_wrap))
+    assert(same_choice(FirstPresent::op(after_wrap, before_wrap), after_wrap))
+    assert(!same_choice(before_wrap, after_wrap))
+}
+
+fn orbit_sample(_ ordinal: u32, _ radius_squared: Option<u32>) -> Located<Option<u32>> {
+    Located { ordinal, payload: radius_squared }
+}
+
+fn orbit_window(_ second: Option<u32>, _ third: Option<u32>) -> Option<Located<OrbitEvent>> {
+    let samples = [
+        orbit_sample(40, Option::Some(1)),
+        orbit_sample(41, second),
+        orbit_sample(42, third),
+        orbit_sample(43, Option::Some(4)),
+    ]
+    first_orbit_event<Bush<1>>(from_array<Bush<1>, Located<Option<u32>>, 4>(samples))
+}
+
+#[test]
+fn orbit_threshold() {
+    let blocked = orbit_window(Option::None, Option::Some(9)).unwrap()
+    assert(blocked.ordinal == 41)
+    assert(match blocked.payload {
+        OrbitEvent::Unknown => true,
+        OrbitEvent::Escaped(_) => false,
+    })
+
+    let escaped = orbit_window(Option::Some(9), Option::None).unwrap()
+    assert(escaped.ordinal == 41)
+    assert(match escaped.payload {
+        OrbitEvent::Unknown => false,
+        OrbitEvent::Escaped(radius_squared) => radius_squared == 9,
+    })
+
+    assert(orbit_window(Option::Some(2), Option::Some(4)).is_none())
+}
+
+use structure::Comp
+
+// Structural order wins even when neither ordinal order nor the encoding
+// happens to be increasing. Build and observe the shape without flat codecs.
+#[test]
+fn structural_order() {
+    let late_label = Attempt { accepted: true, value: Located { ordinal: 90, payload: 255 as u32 } }
+    let small_label = Attempt { accepted: true, value: Located { ordinal: 2, payload: 0 as u32 } }
+    let miss = Attempt { accepted: false, value: Located { ordinal: 1, payload: 1 as u32 } }
+    let shape: Comp<Pair, Pair, Attempt<u32>> = Comp { inner: Pair {
+        a: Pair { a: miss, b: late_label },
+        b: Pair { a: small_label, b: miss },
+    } }
+    let (prefix, winner) = scan_attempts<Comp<Pair, Pair>, u32>(shape)
+    assert(prefix.inner.a.a.is_none())
+    assert(prefix.inner.a.b.is_none())
+    assert(prefix.inner.b.a.unwrap().ordinal == 90)
+    assert(prefix.inner.b.b.unwrap().ordinal == 90)
+    assert(winner.unwrap().payload == 255)
+}

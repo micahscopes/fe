@@ -1,0 +1,191 @@
+//! Labelled WOTS+C chain steps and binary Merkle nodes for leanSPHINCS.
+
+use core::marker::Copy
+use core::num::IntDowncast
+use permutation::{Lane, State, permute}
+
+pub type Digest = [u8; 18]
+type Address = [u8; 22]
+type RateBlock = [u8; 136]
+
+/// The two words of a 64-bit tree identifier, most significant word first.
+pub struct TreeId {
+    pub high: u32,
+    pub low: u32,
+}
+
+impl Copy for TreeId {}
+
+pub struct ChainLabel {
+    pub layer: u8,
+    pub tree: TreeId,
+    pub keypair: u32,
+    pub chain_index: u32,
+}
+
+pub enum NodeLabel {
+    Tree { pub layer: u8, pub tree: TreeId, pub height: u32, pub index: u32 },
+    /// Use the index within the indicated FORS tree at this height (1 through 10).
+    Fors { pub tree: TreeId, pub keypair: u32, pub tree_number: u32, pub height: u32, pub index: u32 },
+}
+
+fn write_be32(_ address: mut Address, _ offset: usize, _ word: u32) {
+    for i in 0..4 {
+        let shift: u32 = ((3 - i) * 8).downcast_truncate()
+        address[offset + i] = (word >> shift).downcast_truncate()
+    }
+}
+
+fn compressed_address(
+    _ layer: u8, _ tree: TreeId, _ kind: u8, _ keypair: u32, _ word2: u32, _ word3: u32,
+) -> Address {
+    var address: Address = [0; 22]
+    address[0] = layer
+    write_be32(mut address, 1, tree.high)
+    write_be32(mut address, 5, tree.low)
+    address[9] = kind
+    write_be32(mut address, 10, keypair)
+    write_be32(mut address, 14, word2)
+    write_be32(mut address, 18, word3)
+    address
+}
+
+fn read_le32(_ block: ref RateBlock, _ offset: usize) -> u32 {
+    var word: u32 = 0
+    for i in 0..4 {
+        let shift: u32 = (i * 8).downcast_truncate()
+        word = word | ((block[offset + i] as u32) << shift)
+    }
+    word
+}
+
+fn hash_labelled(
+    _ seed: ref Digest, _ address: ref Address, _ first: ref Digest, _ second: Option<Digest>,
+) -> Digest {
+    var block: RateBlock = [0; 136]
+    for i in 0..18 {
+        block[i] = seed[i]
+        block[40 + i] = first[i]
+    }
+    for i in 0..22 {
+        block[18 + i] = address[i]
+    }
+    let end = match second {
+        Option::Some(right) => {
+            for i in 0..18 {
+                block[58 + i] = right[i]
+            }
+            76
+        }
+        Option::None => 58
+    }
+
+    // Keccak-256 suffix and final pad bit, both in the first rate block.
+    block[end] = 0x01
+    block[135] = 0x80
+
+    var state: State = [Lane { lo: 0, hi: 0 }; 25]
+    for i in 0..17 {
+        state[i] = Lane {
+            lo: read_le32(ref block, 8 * i),
+            hi: read_le32(ref block, 8 * i + 4),
+        }
+    }
+    permute(mut state)
+
+    var digest: Digest = [0; 18]
+    for i in 0..18 {
+        let lane = state[i / 8]
+        let word = if i % 8 < 4 { lane.lo } else { lane.hi }
+        let shift: u32 = ((i % 4) * 8).downcast_truncate()
+        digest[i] = (word >> shift).downcast_truncate()
+    }
+    digest
+}
+
+/// Advance through the half-open interval [start, end), labelling each step with its index.
+/// WOTS+C uses positions 0 through 15. An empty interval returns the input digest.
+pub fn chain(
+    _ seed: ref Digest, _ label: ref ChainLabel, _ value: Digest, _ start: u32, _ end: u32,
+) -> Digest {
+    var digest = value
+    var step = start
+    while step < end {
+        let address = compressed_address(label.layer, label.tree, 0, label.keypair, label.chain_index, step)
+        digest = hash_labelled(ref seed, ref address, ref digest, Option::None)
+        step += 1
+    }
+    digest
+}
+
+/// Hash the ordered children of a binary Merkle node.
+pub fn hash_node(_ seed: ref Digest, _ label: NodeLabel, _ left: ref Digest, _ right: Digest) -> Digest {
+    let address = match label {
+        NodeLabel::Tree { layer, tree, height, index } => {
+            compressed_address(layer, tree, 2, 0, height, index)
+        }
+        NodeLabel::Fors { tree, keypair, tree_number, height, index } => {
+            let forest_index = (tree_number << (10 - height)) + index
+            compressed_address(0, tree, 3, keypair, height, forest_index)
+        }
+    }
+    hash_labelled(ref seed, ref address, ref left, Option::Some(right))
+}
+
+fn assert_digest(_ actual: ref Digest, _ expected: ref Digest) {
+    for i in 0..18 {
+        assert(actual[i] == expected[i])
+    }
+}
+
+#[test]
+fn labelled_hash_fixtures() {
+    var seed: Digest = [0; 18]
+    var left: Digest = [0; 18]
+    var right: Digest = [0; 18]
+    for i in 0..18 {
+        seed[i] = i.downcast_truncate()
+        left[i] = (32 + i).downcast_truncate()
+        right[i] = (160 + i).downcast_truncate()
+    }
+    let tree = TreeId { high: 0x01020304, low: 0x05060708 }
+    let label = ChainLabel { layer: 1, tree: tree, keypair: 0x11223344, chain_index: 13 }
+
+    // Expected digests from the pinned reference, using public fixture bytes.
+    let chain_expected: Digest = [
+        0x50, 0xd9, 0x95, 0x19, 0x54, 0x3b, 0x66, 0xc6, 0x47,
+        0x3c, 0x46, 0x41, 0xd2, 0x36, 0x78, 0x45, 0x2b, 0x63,
+    ]
+    let full = chain(ref seed, ref label, left, 0, 15)
+    assert_digest(ref full, ref chain_expected)
+    for cut in 0..16 {
+        let step: u32 = cut.downcast_truncate()
+        let prefix = chain(ref seed, ref label, left, 0, step)
+        let identity = chain(ref seed, ref label, prefix, step, step)
+        let joined = chain(ref seed, ref label, prefix, step, 15)
+        assert_digest(ref identity, ref prefix)
+        assert_digest(ref joined, ref full)
+    }
+
+    let ordered_expected: Digest = [
+        0xd1, 0xcf, 0x68, 0x93, 0x57, 0xd6, 0x9a, 0x36, 0x19,
+        0x31, 0xf0, 0xc2, 0x4c, 0x58, 0x13, 0x35, 0xf4, 0xad,
+    ]
+    let swapped_expected: Digest = [
+        0xe9, 0x2b, 0xbe, 0x6d, 0xdf, 0x7f, 0xf7, 0xaf, 0x9b,
+        0xef, 0x99, 0x37, 0x3d, 0xa5, 0x3b, 0xb2, 0x7a, 0x85,
+    ]
+    let ordered = hash_node(ref seed, NodeLabel::Tree { layer: 1, tree: tree, height: 3, index: 21 }, ref left, right)
+    let swapped = hash_node(ref seed, NodeLabel::Tree { layer: 1, tree: tree, height: 3, index: 21 }, ref right, left)
+    assert_digest(ref ordered, ref ordered_expected)
+    assert_digest(ref swapped, ref swapped_expected)
+    assert(ordered[0] != swapped[0])
+
+    let fors_expected: Digest = [
+        0xa8, 0x78, 0xb1, 0x8b, 0xae, 0x6f, 0xc3, 0x35, 0xf1,
+        0x63, 0xdd, 0x5c, 0xd2, 0x06, 0x6a, 0x21, 0xf2, 0x0e,
+    ]
+    let fors = NodeLabel::Fors { tree: tree, keypair: 0x11223344, tree_number: 7, height: 3, index: 21 }
+    let fors_result = hash_node(ref seed, fors, ref left, right)
+    assert_digest(ref fors_result, ref fors_expected)
+}
