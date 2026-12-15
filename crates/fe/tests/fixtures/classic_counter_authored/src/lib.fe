@@ -1,0 +1,19 @@
+pub mod token {
+    use std::abi::sol
+
+    pub msg CounterMsg {
+        #[selector = sol("inc(uint256)")]
+        Inc { x: u256 } -> u256,
+    }
+
+    pub contract Counter {
+        mut count: u256,
+
+        recv CounterMsg {
+            Inc { x } -> u256 uses (mut count) {
+                count += x
+                count
+            }
+        }
+    }
+}

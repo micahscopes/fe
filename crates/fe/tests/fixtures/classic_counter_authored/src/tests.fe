@@ -1,0 +1,58 @@
+use core::hash::keccak256_word
+use core::ptr::MemBuffer
+use ingot::token::{Counter, CounterMsg}
+use std::evm::{Call, Ctx, Evm}
+
+#[test]
+fn counter_dispatch_and_storage() uses (evm: mut Evm) {
+    let first = evm.create2<Counter>(value: Wei::zero(), args: (), salt: 0)
+    let second = evm.create2<Counter>(value: Wei::zero(), args: (), salt: 1)
+    assert!(first != second)
+
+    let five: u256 = evm.call(
+        addr: first,
+        gas: 100000,
+        value: Wei::zero(),
+        message: CounterMsg::Inc { x: 5 },
+    )
+    assert!(five == 5)
+
+    // Hash inc(uint256) independently of the message and ABI metadata.
+    let digest = keccak256_word([105 as u8, 110, 99, 40, 117, 105, 110, 116, 50, 53, 54, 41])
+    let selector_word = (digest >> 224) << 224
+    var calldata = MemBuffer::with_capacity(36)
+    calldata.write_word(offset: 0, value: selector_word ^ (1 << 224))
+    calldata.write_word(offset: 4, value: 7)
+    with (Call = evm, Ctx = evm) {
+        let unknown = evm.try_call_raw(
+            addr: first,
+            gas: 100000,
+            value: Wei::zero(),
+            args: calldata.span(),
+        )
+        assert!(!unknown.success())
+        assert!(unknown.returndata_len() == 0)
+    }
+
+    let twelve: u256 = evm.call(
+        addr: first,
+        gas: 100000,
+        value: Wei::zero(),
+        message: CounterMsg::Inc { x: 7 },
+    )
+    assert!(twelve == 12)
+
+    calldata.write_word(offset: 0, value: selector_word)
+    calldata.write_word(offset: 4, value: 7)
+    with (Call = evm, Ctx = evm) {
+        let reply = evm.try_call_raw(
+            addr: second,
+            gas: 100000,
+            value: Wei::zero(),
+            args: calldata.span(),
+        )
+        assert!(reply.success())
+        assert!(reply.returndata_len() == 32)
+        assert!(reply.returndata().read_word(0) == 7)
+    }
+}
