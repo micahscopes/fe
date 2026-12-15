@@ -80,7 +80,7 @@ const fn invariant<T>(_ value: own Result<BodyError, T>) -> T {
 const fn present<T>(_ value: own Option<T>) -> T {
     match value {
         Option::Some(value) => value,
-        Option::None => core::panic_with_value(1u8),
+        Option::None => core::panic_with_value(1 as u8),
     }
 }
 
@@ -145,7 +145,7 @@ pub const fn translate_arms<
             let ret = full.unit.params[function.ret_start as usize]
             let node = full.unit.types.nodes[ret.ty as usize]
             reply = word_type(node, entry.reply)
-            if function.ret_count != 1 || reply.is_none() {
+            if function.ret_count != 1 || match reply { Option::None => true, Option::Some(_) => false } {
                 return failure(BodyErrorKind::UnsupportedType, node.span)
             }
         }
@@ -330,7 +330,8 @@ const fn state_value<const N: usize, const P: usize, const V: usize, const E: us
             if word.width == 0 {
                 quote { ((${name} >> ${shift}) & ${mask}) != 0 }
             } else {
-                quote { ((${name} >> ${shift}) & ${mask}) as ${ty} }
+                quote { let narrowed: ${ty} = ((${name} >> ${shift}) & ${mask}).downcast_truncate()
+                    narrowed }
             }
         }
     }
@@ -359,7 +360,8 @@ const fn literal<const N: usize>(_ src: [u8; N], _ span: Span, _ word: Word) -> 
         index += 1
     }
     let ty = word.ty
-    Result::Ok(quote { ${value} as ${ty} })
+    Result::Ok(quote { let literal_value: ${ty} = ${value}.downcast_truncate()
+        literal_value })
 }
 
 const fn binary(_ op: TokKind, _ lhs: Code<Expr>, _ rhs: Code<Expr>, _ span: Span) -> Result<BodyError, Code<Expr>> {

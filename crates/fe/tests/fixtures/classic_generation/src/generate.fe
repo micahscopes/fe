@@ -94,10 +94,10 @@ pub const fn generate_contract<
     }
 
     let fields = storage.fields
-    let contract = match (has_message, storage.initialization) {
-        (true, Option::Some(init)) => {
-            let requirements = init.requirements
-            let statements = init.statements
+    let contract_item = match (has_message, storage.initialization) {
+        (true, Option::Some(initialization)) => {
+            let requirements = initialization.requirements
+            let statements = initialization.statements
             quote {
                 pub contract ${contract_name} {
                     ${..fields}
@@ -112,9 +112,9 @@ pub const fn generate_contract<
                 recv ${message_name} { ${..arms} }
             }
         },
-        (false, Option::Some(init)) => {
-            let requirements = init.requirements
-            let statements = init.statements
+        (false, Option::Some(initialization)) => {
+            let requirements = initialization.requirements
+            let statements = initialization.statements
             quote {
                 pub contract ${contract_name} {
                     ${..fields}
@@ -130,8 +130,8 @@ pub const fn generate_contract<
         let message: Code<Item> = quote {
             pub msg ${message_name} { ${..variants} }
         }
-        append(append(storage.constants, message), contract)
+        append(append(storage.constants, message), contract_item)
     } else {
-        append(storage.constants, contract)
+        append(storage.constants, contract_item)
     }
 }
