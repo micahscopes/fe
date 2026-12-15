@@ -24,20 +24,24 @@ pub const fn fuse(_ steps: u32, _ lanes: u32, _ work: u32) -> u32 {
     if steps < capacity { steps } else { capacity }
 }
 
+/// Zero width and zero steps together denote an infeasible schedule.
+pub struct RowPlan { pub width: u32, pub steps: u32 }
+impl Copy for RowPlan {}
+
 /// For power-of-two rows enumerate aligned subtree cuts. Minimize total
 /// dispatches, then intermediate writes. Return zero if no cut is feasible.
 /// Products in the objective are widened before multiplication.
-pub const fn plan_rows(
+pub const fn row_plan(
     _ rows: u32, _ columns: u32, _ steps: u32, _ header: u32,
     _ stride: u32, _ bytes: u32, _ work: u32,
-) -> u32 {
+) -> RowPlan {
     if rows == 0 || columns == 0 || steps == 0 || stride == 0 || header > bytes {
-        return 0
+        return RowPlan { width: 0, steps: 0 }
     }
-    if (rows & (rows - 1)) != 0 { return 0 }
+    if (rows & (rows - 1)) != 0 { return RowPlan { width: 0, steps: 0 } }
     let max_rows = (bytes - header) / stride / columns
     var width = rows
-    var best: u32 = 0
+    var best = RowPlan { width: 0, steps: 0 }
     var cost: u64 = 0
     var passes: u32 = 0
     while width > 0 {
@@ -46,8 +50,8 @@ pub const fn plan_rows(
             if group > 0 {
                 let rounds = 1 + (steps - 1) / group
                 let dispatches = ((rows / width) as u64) * (rounds as u64)
-                if best == 0 || dispatches < cost || (dispatches == cost && rounds < passes) {
-                    best = width
+                if best.width == 0 || dispatches < cost || (dispatches == cost && rounds < passes) {
+                    best = RowPlan { width, steps: group }
                     cost = dispatches
                     passes = rounds
                 }
@@ -56,6 +60,42 @@ pub const fn plan_rows(
         width = width / 2
     }
     best
+}
+
+pub const fn plan_rows(
+    _ rows: u32, _ columns: u32, _ steps: u32, _ header: u32,
+    _ stride: u32, _ bytes: u32, _ work: u32,
+) -> u32 {
+    row_plan(rows, columns, steps, header, stride, bytes, work).width
+}
+
+#[test]
+fn row_plan_matches_exhaustive_search() {
+    // Enumerate every feasible pair, including partial last passes.
+    for budget in 0..122 {
+        let work: u32 = budget.downcast_truncate()
+        let plan = row_plan(8, 3, 5, 4, 2, 52, work)
+        if work < 3 {
+            assert(plan.width == 0 && plan.steps == 0)
+        } else {
+            assert(plan.width > 0 && 8 % plan.width == 0)
+            assert(plan.steps > 0 && plan.steps <= 5)
+            assert(4 + 6 * plan.width <= 52 && 3 * plan.width * plan.steps <= work)
+            let rounds = 1 + 4 / plan.steps
+            let cost = (8 / plan.width) * rounds
+            for w in 1..9 {
+                let width: u32 = w.downcast_truncate()
+                for g in 1..6 {
+                    let group: u32 = g.downcast_truncate()
+                    if 8 % width == 0 && 3 * width * group <= work {
+                        let passes = 1 + 4 / group
+                        let other = (8 / width) * passes
+                        assert(cost < other || (cost == other && rounds <= passes))
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

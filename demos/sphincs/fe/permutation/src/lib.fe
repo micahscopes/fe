@@ -1,0 +1,165 @@
+//! Keccak-f[1600] on a 5 by 5 grid of 64-bit lanes.
+
+use core::marker::Copy
+#[cfg(target = "gpu")]
+use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
+
+pub struct Lane {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+impl Copy for Lane {}
+
+/// Lane (x, y) is at x + 5*y. The halves hold bits 0..31 and 32..63.
+pub type State = [Lane; 25]
+
+const ZERO: Lane = Lane { lo: 0, hi: 0 }
+
+const RHO_OFFSETS: [u32; 25] = [
+     0,  1, 62, 28, 27,
+    36, 44,  6, 55, 20,
+     3, 10, 43, 25, 39,
+    41, 45, 15, 21,  8,
+    18,  2, 61, 56, 14,
+]
+
+const ROUND_LOW: [u32; 24] = [
+    0x00000001, 0x00008082, 0x0000808a, 0x80008000,
+    0x0000808b, 0x80000001, 0x80008081, 0x00008009,
+    0x0000008a, 0x00000088, 0x80008009, 0x8000000a,
+    0x8000808b, 0x0000008b, 0x00008089, 0x00008003,
+    0x00008002, 0x00000080, 0x0000800a, 0x8000000a,
+    0x80008081, 0x00008080, 0x80000001, 0x80008008,
+]
+
+const ROUND_HIGH: [u32; 24] = [
+    0, 0, 0x80000000, 0x80000000,
+    0, 0, 0x80000000, 0x80000000,
+    0, 0, 0, 0,
+    0, 0x80000000, 0x80000000, 0x80000000,
+    0x80000000, 0x80000000, 0, 0x80000000,
+    0x80000000, 0x80000000, 0, 0x80000000,
+]
+
+/// Rotate the lane to the left by amount modulo 64.
+pub fn rotate_left(_ lane: Lane, _ amount: u32) -> Lane {
+    let halves = if (amount & 32) == 0 {
+        lane
+    } else {
+        Lane { lo: lane.hi, hi: lane.lo }
+    }
+    let shift = amount & 31
+    if shift == 0 {
+        return halves
+    }
+    let carry = 32 - shift
+    Lane {
+        lo: (halves.lo << shift) | (halves.hi >> carry),
+        hi: (halves.hi << shift) | (halves.lo >> carry),
+    }
+}
+
+fn xor_lane(_ a: Lane, _ b: Lane) -> Lane {
+    Lane { lo: a.lo ^ b.lo, hi: a.hi ^ b.hi }
+}
+
+/// Mix each column with the parities of its two neighbours.
+fn theta(_ state: mut State) {
+    var parity: [Lane; 5] = [ZERO; 5]
+    for x in 0..5 {
+        var sum = ZERO
+        for y in 0..5 {
+            sum = xor_lane(sum, state[x + 5 * y])
+        }
+        parity[x] = sum
+    }
+    for x in 0..5 {
+        let delta = xor_lane(parity[(x + 4) % 5], rotate_left(parity[(x + 1) % 5], 1))
+        for y in 0..5 {
+            let i = x + 5 * y
+            state[i] = xor_lane(state[i], delta)
+        }
+    }
+}
+
+/// Rotate each lane by its position-specific offset.
+fn rho(_ state: mut State) {
+    let offsets = RHO_OFFSETS
+    for i in 0..25 {
+        state[i] = rotate_left(state[i], offsets[i])
+    }
+}
+
+/// Move lane (x, y) to (y, 2*x + 3*y mod 5).
+fn pi(_ state: ref State) -> State {
+    var shuffled: State = [ZERO; 25]
+    for y in 0..5 {
+        for x in 0..5 {
+            shuffled[y + 5 * ((2 * x + 3 * y) % 5)] = state[x + 5 * y]
+        }
+    }
+    shuffled
+}
+
+/// Mix adjacent lanes within each row using the same snapshot of the row.
+fn chi(_ shuffled: ref State, _ state: mut State) {
+    for y in 0..5 {
+        let row = 5 * y
+        for x in 0..5 {
+            let a = shuffled[row + x]
+            let b = shuffled[row + (x + 1) % 5]
+            let c = shuffled[row + (x + 2) % 5]
+            state[row + x] = Lane {
+                lo: a.lo ^ (!b.lo & c.lo),
+                hi: a.hi ^ (!b.hi & c.hi),
+            }
+        }
+    }
+}
+
+/// Inject the round constant into lane (0, 0).
+fn iota(_ state: mut State, _ round: usize) {
+    let low = ROUND_LOW
+    let high = ROUND_HIGH
+    state[0] = xor_lane(state[0], Lane { lo: low[round], hi: high[round] })
+}
+
+/// Apply all 24 rounds in place.
+pub fn permute(_ state: mut State) {
+    for round in 0..24 {
+        theta(mut state)
+        rho(mut state)
+        let shuffled = pi(ref state)
+        chi(ref shuffled, mut state)
+        iota(mut state, round)
+    }
+}
+
+/// Each invocation maps one state. Slot 0 starts with a count, then packs
+/// each state's lanes low word first. Slot 1 uses the same packing with no count.
+#[cfg(target = "gpu")]
+pub fn permute_batch() uses (
+    at: Invocation,
+    src: ReadBuffer<0, u32>,
+    dst: mut WriteBuffer<1, u32>,
+) {
+    let index = at.global_x()
+    if index >= src.load(0) {
+        return
+    }
+
+    let base = (index as usize) * 50
+    var state: State = [ZERO; 25]
+    for i in 0..25 {
+        let first = base + 1 + 2 * i
+        state[i] = Lane { lo: src.load(first), hi: src.load(first + 1) }
+    }
+    permute(mut state)
+    for i in 0..25 {
+        let first = base + 2 * i
+        let lane = state[i]
+        dst.store(first, lane.lo)
+        dst.store(first + 1, lane.hi)
+    }
+}

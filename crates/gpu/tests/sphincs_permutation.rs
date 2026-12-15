@@ -1,0 +1,327 @@
+#[path = "sphincs_permutation/browser.rs"]
+mod browser;
+mod common;
+#[path = "sphincs_permutation/vector.rs"]
+mod vector;
+
+use ::common::{InputDb, compilation::Target};
+use common::{device, find_func, rng::Rng, wgsl_roundtrip};
+use driver::DriverDataBase;
+use fe_gpu::{
+    gir::{Access, Binding, Ty},
+    interp::{Dispatch, StageState, run_dispatch},
+    lower::lower_function,
+};
+use salsa::Setter;
+use std::{collections::BTreeMap, path::Path};
+use url::Url;
+
+type State = [u64; 25];
+const WORDS: usize = 50;
+const WORKGROUP: usize = 64;
+const SENTINEL: u32 = 0xdead_beef;
+
+const ROUND_CONSTANTS: [u64; 24] = [
+    0x0000_0000_0000_0001,
+    0x0000_0000_0000_8082,
+    0x8000_0000_0000_808a,
+    0x8000_0000_8000_8000,
+    0x0000_0000_0000_808b,
+    0x0000_0000_8000_0001,
+    0x8000_0000_8000_8081,
+    0x8000_0000_0000_8009,
+    0x0000_0000_0000_008a,
+    0x0000_0000_0000_0088,
+    0x0000_0000_8000_8009,
+    0x0000_0000_8000_000a,
+    0x0000_0000_8000_808b,
+    0x8000_0000_0000_008b,
+    0x8000_0000_0000_8089,
+    0x8000_0000_0000_8003,
+    0x8000_0000_0000_8002,
+    0x8000_0000_0000_0080,
+    0x0000_0000_0000_800a,
+    0x8000_0000_8000_000a,
+    0x8000_0000_8000_8081,
+    0x8000_0000_0000_8080,
+    0x0000_0000_8000_0001,
+    0x8000_0000_8000_8008,
+];
+
+const ZERO_ANSWER: State = [
+    0xf125_8f79_40e1_dde7,
+    0x84d5_ccf9_33c0_478a,
+    0xd598_261e_a65a_a9ee,
+    0xbd15_4730_6f80_494d,
+    0x8b28_4e05_6253_d057,
+    0xff97_a42d_7f8e_6fd4,
+    0x90fe_e5a0_a446_47c4,
+    0x8c5b_da0c_d619_2e76,
+    0xad30_a6f7_1b19_059c,
+    0x3093_5ab7_d08f_fc64,
+    0xeb5a_a93f_2317_d635,
+    0xa9a6_e626_0d71_2103,
+    0x81a5_7c16_dbcf_555f,
+    0x43b8_31cd_0347_c826,
+    0x01f2_2f1a_11a5_569f,
+    0x05e5_635a_21d9_ae61,
+    0x64be_fef2_8cc9_70f2,
+    0x6136_7095_7bc4_6611,
+    0xb87c_5a55_4fd0_0ecb,
+    0x8c3e_e88a_1ccf_32c8,
+    0x940c_7922_ae3a_2614,
+    0x1841_f924_a2c5_09e4,
+    0x16f5_3526_e704_65c2,
+    0x75f6_44e9_7f30_a13b,
+    0xeaf1_ff7b_5cec_a249,
+];
+
+// Work in native u64 lanes and apply theta, rho/pi, chi and iota in coordinate order.
+fn keccak_f1600(mut state: State) -> State {
+    const RHO: [u32; 25] = [
+        0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56,
+        14,
+    ];
+    for rc in ROUND_CONSTANTS {
+        let parity: [u64; 5] =
+            std::array::from_fn(|x| (0..5).fold(0, |sum, y| sum ^ state[x + 5 * y]));
+        let mut rotated = [0; 25];
+        for y in 0..5 {
+            for x in 0..5 {
+                let lane = x + 5 * y;
+                let theta = state[lane] ^ parity[(x + 4) % 5] ^ parity[(x + 1) % 5].rotate_left(1);
+                rotated[y + 5 * ((2 * x + 3 * y) % 5)] = theta.rotate_left(RHO[lane]);
+            }
+        }
+        for (row, shuffled) in state
+            .as_chunks_mut::<5>()
+            .0
+            .iter_mut()
+            .zip(rotated.as_chunks::<5>().0)
+        {
+            for x in 0..5 {
+                row[x] = shuffled[x] ^ (!shuffled[(x + 1) % 5] & shuffled[(x + 2) % 5]);
+            }
+        }
+        state[0] ^= rc;
+    }
+    state
+}
+
+fn words(state: State) -> [u32; WORDS] {
+    std::array::from_fn(|i| (state[i / 2] >> (32 * (i % 2))) as u32)
+}
+
+#[test]
+fn sphincs_permutation() {
+    let zero = [0; 25];
+    assert_eq!(keccak_f1600(zero), ZERO_ANSWER, "zero-state known answer");
+    let zero_words = words(ZERO_ANSWER);
+    // Pin the lane order across a row boundary and check both halves of each lane.
+    assert_eq!(zero_words[2..4], [0x33c0_478a, 0x84d5_ccf9]); // (1, 0)
+    assert_eq!(zero_words[10..12], [0x7f8e_6fd4, 0xff97_a42d]); // (0, 1)
+
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Gpu);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../demos/sphincs/fe/permutation")
+        .canonicalize()
+        .expect("permutation ingot directory");
+    let url = Url::from_directory_path(path).expect("permutation ingot URL");
+    assert!(
+        !driver::init_ingot(&mut db, &url),
+        "ingot resolution failed"
+    );
+    let ingot = db
+        .workspace()
+        .containing_ingot(&db, url)
+        .expect("registered ingot");
+    let diags = db.run_on_ingot(ingot);
+    assert!(diags.is_empty(), "{}", diags.format_diags(&db));
+    let top = db.top_mod(ingot.root_file(&db).expect("permutation root file"));
+    let entry = find_func(&db, top, "permute_batch").expect("permute_batch entry");
+    let lowered = lower_function(&db, entry).unwrap_or_else(|err| panic!("permute_batch: {err}"));
+    let manifest = lowered
+        .manifest
+        .as_ref()
+        .expect("permutation stage manifest");
+    assert_eq!(
+        manifest.buffers,
+        [
+            Binding {
+                slot: 0,
+                elem: Ty::U32,
+                access: Access::Read
+            },
+            Binding {
+                slot: 1,
+                elem: Ty::U32,
+                access: Access::ReadWrite
+            },
+        ]
+    );
+    let (wgsl, _) = wgsl_roundtrip(&lowered.module);
+
+    let mut asymmetric = [0; 25];
+    asymmetric[1] = 0x0123_4567_89ab_cdef;
+    asymmetric[5] = 0x8000_0000_0000_0001;
+    let mut rng = Rng(0x4b45_4343_414b_1600);
+    let states: Vec<_> = [zero, asymmetric]
+        .into_iter()
+        .chain((2..65).map(|_| std::array::from_fn(|_| rng.next_u64())))
+        .collect();
+    for (case, batch) in [
+        ("zero count", &[][..]),
+        ("mixed", &states[..3]),
+        ("65 states", &states[..]),
+    ] {
+        let workgroups = batch.len().div_ceil(WORKGROUP).max(1);
+        let threads = workgroups * WORKGROUP;
+        // The input has no padding. Every excess invocation has writable sentinel space.
+        let input = std::iter::once(batch.len() as u32)
+            .chain(batch.iter().copied().flat_map(words))
+            .collect();
+        let buffers = BTreeMap::from([(0, input), (1, vec![SENTINEL; threads * WORDS])]);
+        let expected: Vec<_> = batch
+            .iter()
+            .copied()
+            .map(|state| words(keccak_f1600(state)))
+            .collect();
+        let mut state = StageState {
+            buffers: buffers.clone(),
+            global_x: 0,
+        };
+        let dispatch = run_dispatch(&lowered.module, lowered.root, &mut state, threads as u32)
+            .unwrap_or_else(|err| panic!("{case} GIR dispatch: {err}"));
+        assert_eq!(dispatch, Dispatch::Completed, "{case} GIR status");
+
+        let gpu = device::run_stage(&wgsl, &buffers, 1, workgroups as u32, manifest.status);
+        assert!(
+            gpu.adapter.to_ascii_lowercase().contains("llvmpipe"),
+            "expected llvmpipe, got {}",
+            gpu.adapter
+        );
+        assert_eq!(
+            gpu.status,
+            manifest.status.then_some(0),
+            "{case} Vulkan status"
+        );
+        for (backend, output) in [("GIR", &state.buffers[&1]), ("Vulkan", &gpu.output)] {
+            assert_eq!(output.len(), threads * WORDS, "{case} {backend} length");
+            let (active, tail) = output.split_at(batch.len() * WORDS);
+            for (index, (got, want)) in active
+                .as_chunks::<WORDS>()
+                .0
+                .iter()
+                .zip(&expected)
+                .enumerate()
+            {
+                assert_eq!(got, want, "{case} {backend} state {index}");
+            }
+            assert!(
+                tail.iter().all(|&word| word == SENTINEL),
+                "{case} {backend} wrote the tail"
+            );
+        }
+    }
+
+    if let Some(path) = std::env::var_os("FE_SPHINCS_EXPORT") {
+        std::fs::write(&path, &wgsl).unwrap();
+        browser::check(Path::new(&path));
+    } else {
+        vector::check(
+            |s| *s = keccak_f1600(*s),
+            |xs| {
+                for s in xs {
+                    *s = keccak_f1600(*s);
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn keygen_chains() {
+    check_chains(false);
+}
+
+#[test]
+fn signing_chains() {
+    check_chains(true);
+}
+
+fn check_chains(signing: bool) {
+    let (plan_name, entry_name, export) = if signing {
+        ("signing_plan", "signing_chains", "FE_SIGNING_EXPORT")
+    } else {
+        ("keygen_plan", "keygen_chains", "FE_KEYGEN_EXPORT")
+    };
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Gpu);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../demos/sphincs/fe/chains")
+        .canonicalize()
+        .unwrap();
+    let url = Url::from_directory_path(path).unwrap();
+    assert!(!driver::init_ingot(&mut db, &url));
+    let ingot = db.workspace().containing_ingot(&db, url).unwrap();
+    let diags = db.run_on_ingot(ingot);
+    assert!(diags.is_empty(), "{}", diags.format_diags(&db));
+    let top = db.top_mod(ingot.root_file(&db).unwrap());
+    let plan = lower_function(&db, find_func(&db, top, plan_name).unwrap()).unwrap();
+    let mut state = StageState {
+        buffers: BTreeMap::from([(0, vec![0; 5])]),
+        global_x: 0,
+    };
+    assert_eq!(
+        run_dispatch(&plan.module, plan.root, &mut state, 1).unwrap(),
+        Dispatch::Completed
+    );
+    let schedule = &state.buffers[&0];
+    let [tile, group, steps, leaves, columns] = schedule[..] else {
+        unreachable!()
+    };
+    assert!(tile.is_power_of_two() && leaves.is_multiple_of(tile));
+    assert!(group > 0 && group <= steps && columns > 0);
+    println!("Fe schedule {schedule:?}");
+    let entry = find_func(&db, top, entry_name).unwrap();
+    let lowered = lower_function(&db, entry).unwrap();
+    let (wgsl, _) = wgsl_roundtrip(&lowered.module);
+    for row in if signing { vec![31, 32] } else { vec![513] } {
+        for offset in [0, steps - 1] {
+            let (input, expected) = vector::chain_case(
+                row,
+                signing,
+                offset as usize,
+                (offset + group).min(steps) as usize,
+            );
+            let mut stage = StageState {
+                buffers: BTreeMap::from([(0, input), (1, vec![SENTINEL; 15])]),
+                global_x: 0,
+            };
+            let status = lowered.manifest.as_ref().unwrap().status;
+            let gpu = device::run_stage(&wgsl, &stage.buffers, 1, 1, status);
+            assert_eq!(gpu.status, status.then_some(0));
+            assert_eq!(
+                run_dispatch(&lowered.module, lowered.root, &mut stage, 3).unwrap(),
+                Dispatch::Completed
+            );
+            assert_eq!(gpu.output, stage.buffers[&1], "{entry_name} {row} {offset}");
+            let (result, tail) = stage.buffers[&1].split_at(expected.len());
+            assert_eq!(result, expected);
+            assert_eq!(tail, &[SENTINEL; 5]);
+        }
+    }
+    if let Some(path) = std::env::var_os(export) {
+        std::fs::write(
+            Path::new(&path).with_extension("plan"),
+            format!("{schedule:?}"),
+        )
+        .unwrap();
+        std::fs::write(path, wgsl).unwrap();
+    }
+}
