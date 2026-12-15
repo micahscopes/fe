@@ -59,11 +59,11 @@ function scalingInputs(n) {
     return {inputs:[edit,ones],wants:[dense,dc]}
 }
 
-async function check(shaders, n, repeats, scaling=false) {
+async function check(shaders, n, repeats, scaling=false, resident=false) {
     const adapter = await navigator.gpu.requestAdapter()
     const {vendor,architecture} = adapter.info
     const device = await adapter.requestDevice({requiredFeatures:['timestamp-query']})
-    const log = {vendor,architecture,n,compileMs:{},setup:{},samples:[]}
+    const log = {vendor,architecture,n,resident,compileMs:{},setup:{},samples:[]}
     const U=GPUBufferUsage, bytes=4*(n+1)
     const buffer=(size,usage)=>device.createBuffer({size,usage})
     const depth=Math.log2(n)
@@ -71,9 +71,11 @@ async function check(shaders, n, repeats, scaling=false) {
         const data = [0,1].map(()=>buffer(bytes,U.COPY_SRC|U.COPY_DST|U.STORAGE))
         const status = buffer(4,U.COPY_SRC|U.COPY_DST|U.STORAGE)
         const command = buffer(4,U.STORAGE|U.COPY_DST)
-        const queries = device.createQuerySet({type:'timestamp',count:2})
-        const times = buffer(16,U.QUERY_RESOLVE|U.COPY_SRC)
-        const read = buffer(bytes+24,U.COPY_DST|U.MAP_READ)
+        const queries = device.createQuerySet({type:'timestamp',count:2*depth})
+        const times = buffer(16*depth,U.QUERY_RESOLVE|U.COPY_SRC)
+        const layers=buffer(4*depth,U.COPY_SRC|U.COPY_DST)
+        device.queue.writeBuffer(layers,0,Uint32Array.from({length:depth},(_,i)=>i))
+        const read = buffer(bytes+24*depth,U.COPY_DST|U.MAP_READ)
         const names = Object.keys(shaders)
         const programs = []
         for (const name of names) {
@@ -157,36 +159,47 @@ async function check(shaders, n, repeats, scaling=false) {
                 device.queue.writeBuffer(data[0],0,inputs[index])
                 device.queue.writeBuffer(data[1],0,seed)
                 let ns=0
-                for(let d=0;d<depth;d+=cut) {
-                    device.queue.writeBuffer(layer,0,new Uint32Array([d]))
+                const passes=depth/cut, batch=resident?passes:1
+                for(let first=0;first<passes;first+=batch) {
                     const enc=device.createCommandEncoder()
-                    enc.clearBuffer(status)
-                    const pass=enc.beginComputePass({timestampWrites:{
-                        querySet:queries,beginningOfPassWriteIndex:0,endOfPassWriteIndex:1}})
-                    pass.setPipeline(pipeline)
-                    pass.setBindGroup(0,groups[(d/cut)%2])
-                    pass.setBindGroup(1,statusGroup)
-                    pass.dispatchWorkgroups(Math.ceil(n/(64*(1<<cut))))
-                    pass.end()
-                    enc.resolveQuerySet(queries,0,2,times,0)
-                    enc.copyBufferToBuffer(times,0,read,0,16)
-                    enc.copyBufferToBuffer(status,0,read,16,4)
-                    const dest=data[1-(d/cut)%2]
-                    enc.copyBufferToBuffer(dest,n*4,read,20,4)
-                    if(d===depth-cut) enc.copyBufferToBuffer(dest,0,read,24,n*4)
+                    for(let k=0;k<batch;k++) {
+                        const step=first+k
+                        enc.copyBufferToBuffer(layers,4*step*cut,layer,0,4)
+                        enc.clearBuffer(status)
+                        const pass=enc.beginComputePass({timestampWrites:{
+                            querySet:queries,beginningOfPassWriteIndex:2*k,endOfPassWriteIndex:2*k+1}})
+                        pass.setPipeline(pipeline)
+                        pass.setBindGroup(0,groups[step%2])
+                        pass.setBindGroup(1,statusGroup)
+                        pass.dispatchWorkgroups(Math.ceil(n/(64*(1<<cut))))
+                        pass.end()
+                        // Snapshot each pass before reusing its buffers. A fault
+                        // invalidates the entire private result before publication.
+                        const offset=16*batch+8*k
+                        enc.copyBufferToBuffer(status,0,read,offset,4)
+                        enc.copyBufferToBuffer(data[1-step%2],n*4,read,offset+4,4)
+                    }
+                    enc.resolveQuerySet(queries,0,2*batch,times,0)
+                    enc.copyBufferToBuffer(times,0,read,0,16*batch)
+                    const last=first+batch===passes
+                    if(last) enc.copyBufferToBuffer(data[passes%2],0,read,24*batch,n*4)
                     device.queue.submit([enc.finish()])
                     await read.mapAsync(GPUMapMode.READ)
                     const mapped=read.getMappedRange()
                     const ms=performance.now()-start
-                    const [begin,end]=new BigUint64Array(mapped,0,2)
-                    const [fault,sentinel]=new Uint32Array(mapped,16,2)
-                    if(fault || sentinel!==guard) throw Error(name+' layer '+d+' fault '+fault+' guard '+sentinel)
-                    ns+=Number(end-begin)
-                    if(d===depth-cut) {
-                        const got=new Uint32Array(mapped,24,n)
+                    const ticks=new BigUint64Array(mapped,0,2*batch)
+                    for(let k=0;k<batch;k++) {
+                        const [fault,sentinel]=new Uint32Array(mapped,16*batch+8*k,2)
+                        if(fault || sentinel!==guard)
+                            throw Error(name+' layer '+(first+k)*cut+' fault '+fault+' guard '+sentinel)
+                        ns+=Number(ticks[2*k+1]-ticks[2*k])
+                    }
+                    if(last) {
+                        const got=new Uint32Array(mapped,24*batch,n)
                         for(let k=0;k<n;k++) if(got[k]!==wants[index][k])
                             throw Error(name+' coefficient '+k+': '+got[k]+' expected '+wants[index][k])
-                        log.samples.push({name,round,index,ns,ms})
+                        const spanNs=resident?Number(ticks[ticks.length-1]-ticks[0]):null
+                        log.samples.push({name,round,index,ns,ms,spanNs})
                     }
                     read.unmap()
                 }
