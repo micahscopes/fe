@@ -1,12 +1,12 @@
+use arithmetic::{Products, Product, Select}
 use core::Copy
 use structure::{Monoid, LScan}
 use parallel_plan::{Options, Offer, Plan, Region, select_region}
 use structure::field32::babybear_root
-use structure::field32::Serial
 use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
 use structure::{CircuitFft, Schedule, fft_schedule}
 use structure::{Container, Index, Fft, Field, NttField, Pair, LPow, RPow, from_array, to_array, inverse, same}
-use structure::{BabyBear31, Bush, LimbMul32, MulWide32, check_shape_expected}
+use structure::{BabyBear31, Bush, MulWide32, check_shape_expected}
 // Both schedules denote addition modulo 2^64 in the same low/high layout.
 struct Word { lo: u32, hi: u32 }
 
@@ -107,23 +107,10 @@ const fn optimal() -> bool {
 }
 static_assert(optimal())
 
-struct Products {}
-impl Options for Products {
-    const fn count(ref self) -> usize { 2 }
-    const fn offer(ref self, _ i: usize) -> Offer {
-        if i == 0 { Offer { words: 5, cost: 4 } }
-        else { Offer { words: 6, cost: 3 } }
-    }
-}
-
 const fn product_plan(_ budget: usize) -> Plan {
     with (Options = Products {}) { plan(budget) }
 }
 
-struct Product<const I: usize> {}
-trait Select { type Provider: MulWide32 }
-impl Select for Product<0> { type Provider = Serial }
-impl Select for Product<1> { type Provider = LimbMul32 }
 const SMALL: Plan = product_plan(80)
 const LARGE: Plan = product_plan(96)
 static_assert(SMALL.depth == 4 && SMALL.variant == 0)

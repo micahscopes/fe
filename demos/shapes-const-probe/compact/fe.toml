@@ -5,3 +5,4 @@ version = "0.1.0"
 [dependencies]
 structure = { path = "../../../ingots/structure" }
 parallel_plan = { path = "../../../ingots/parallel_plan" }
+arithmetic = { path = "../arithmetic" }

@@ -1,3 +1,5 @@
+use arithmetic::{priced, Product, Select}
+use structure::MulWide32
 use core::meta::{Code, Generate, Item, Ident, Expr, append, ident_of}
 use structure::Comp
 use core::num::IntDowncast
@@ -58,11 +60,17 @@ fn matches_wires() {
 }
 
 fn execute<const N: usize, const D: usize>(_ layers: [Layer; D], _ xs: [K; N], _ root: K) -> [K; N] {
-    var powers = [K::one(); N]
+    execute_range<K, N, D>(layers, xs, root, 0, D)
+}
+
+fn execute_range<F: Field, const N: usize, const D: usize>(
+    _ layers: [Layer; D], _ xs: [F; N], _ root: F, _ start: usize, _ end: usize,
+) -> [F; N] {
+    var powers = [F::one(); N]
     for i in 1..N { powers[i] = powers[i-1] * root }
     var src = xs
-    for d in 0..D {
-        var dst = [K::zero(); N]
+    for d in start..end {
+        var dst = [F::zero(); N]
         let layer = layers[d]
         for i in 0..N/2 {
             let (s,t) = destinations(layer, i)
@@ -300,31 +308,31 @@ const SENSITIVITY: u32 = packed_steps(7500, [UNUSED; 16])
 // the input scale, so data stays canonical throughout.
 // A single parameter word selects on-demand evaluation for comparison.
 #[cfg(target = "gpu")]
-fn factor(_ root: K, _ exponent: usize) -> K uses (params: ReadBuffer<2, u32>) {
+fn factor<M: MulWide32>(_ root: BabyBear31<M>, _ exponent: usize) -> BabyBear31<M> uses (params: ReadBuffer<2, u32>) {
     if params.len() == 1 { pow_size(root, exponent) }
-    else { K::from_residue(params.load(1 + exponent)) }
+    else { BabyBear31<M>::from_residue(params.load(1 + exponent)) }
 }
 
 // The final optional word of the table selects a legal cut. One
 // invocation owns a complete independent subgraph for the whole pass.
 #[cfg(target = "gpu")]
-fn fused<const D: usize, const R: usize, const PUBLISH: usize>(_ layers: [Layer; D], _ start: usize, _ i: usize, _ root: K) uses (
+fn fused<M: MulWide32, const D: usize, const R: usize, const PUBLISH: usize>(_ layers: [Layer; D], _ start: usize, _ i: usize, _ root: BabyBear31<M>) uses (
     src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) {
     let stride: usize = (1 << D) / R
     if i < stride {
         var step: usize = 0
-        var xs = [K::zero(); R]
-        for k in 0..R { xs[k] = K::from_residue(src.load(i + k * stride)) }
+        var xs = [BabyBear31<M>::zero(); R]
+        for k in 0..R { xs[k] = BabyBear31<M>::from_residue(src.load(i + k * stride)) }
         var width: usize = 1
         var d = start
         while width < R {
             let layer = layers[d]
-            var ys = [K::zero(); R]
+            var ys = [BabyBear31<M>::zero(); R]
             for k in 0..R/2 {
                 let slot = digit_slot(i, stride, start, step, k)
-                let a = xs[k] * factor(root, digit_phase(layer, d, slot))
-                let b = xs[k+R/2] * factor(root, digit_phase(layer, d, slot + (1 << D) / 2))
+                let a = xs[k] * factor<M>(root, digit_phase(layer, d, slot))
+                let b = xs[k+R/2] * factor<M>(root, digit_phase(layer, d, slot + (1 << D) / 2))
                 let target = insert_digit(k, step, 1, 0)
                 ys[target] = a + b
                 ys[target+width] = a - b
@@ -380,17 +388,17 @@ fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32, _ policy: Ch
         if radix == 2 {
             if i < n / 2 {
                 let layer = layers[op as usize]
-                let a = K::from_residue(src.load(i)) * factor(root, digit_phase(layer, op as usize, i))
-                let b = K::from_residue(src.load(i+n/2)) * factor(root, digit_phase(layer, op as usize, i+n/2))
+                let a = K::from_residue(src.load(i)) * factor<LimbMul32>(root, digit_phase(layer, op as usize, i))
+                let b = K::from_residue(src.load(i+n/2)) * factor<LimbMul32>(root, digit_phase(layer, op as usize, i+n/2))
                 let s = insert_digit(i, op as usize, 1, 0)
                 let t = s + layer.prefix
                 dst.store(s, (a + b).residue())
                 dst.store(t, (a - b).residue())
             }
-        } else if radix == 4 { fused<D, 4, 0>(layers, op as usize, i, root) }
+        } else if radix == 4 { fused<LimbMul32, D, 4, 0>(layers, op as usize, i, root) }
         else {
             assert(radix == 16)
-            fused<D, 16, 0>(layers, op as usize, i, root)
+            fused<LimbMul32, D, 16, 0>(layers, op as usize, i, root)
         }
     }
 }
@@ -400,10 +408,19 @@ fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32, _ policy: Ch
 const HIDDEN: Reader = Reader { visible: false, copyable: false, cost: 0 }
 const REQUIRED: Reader = Reader { visible: true, copyable: false, cost: 0 }
 const COPYABLE: Reader = Reader { visible: true, copyable: true, cost: 1 }
-const fn recipe(_ boundary: u32, _ observers: [Demand; 4]) -> u32 {
+struct Recipe { path: u32, single: usize, pair: usize, work: u64 }
+const fn recipe(_ budget: usize, _ boundary: u32, _ observers: [Demand; 4]) -> Recipe {
     let ports = together<4>(at_layer<4>(4, SNAPSHOT), observers)
     let readers = requirements<4>(ports, [true; 4], [1; 4])
-    let plan = observed_segments<4, 2>([1, 2], [[3,9],[3,9],[3,5],[3,0]], boundary, readers)
+    let single = priced(budget, 1)
+    let pair = priced(budget, 2)
+    assert(single.depth == 1)
+    let a: u32 = single.cost.downcast_truncate()
+    let b: u32 = pair.cost.downcast_truncate()
+    let one = a+1
+    let two: u32 = if pair.depth == 0 { 0 } else { b+5 }
+    let last: u32 = if pair.depth == 0 { 0 } else { b+1 }
+    let plan = observed_segments<4, 2>([1, 2], [[one,two],[one,two],[one,last],[one,0]], boundary, readers)
     assert(plan.feasible)
     var start: usize = 0
     var result: u32 = 0
@@ -415,39 +432,47 @@ const fn recipe(_ boundary: u32, _ observers: [Demand; 4]) -> u32 {
         result = result | (tag << shift)
         start += width
     }
-    result
+    Recipe { path: result, single: single.variant, pair: pair.variant, work: plan.work }
 }
 const PREVIEW: [Demand; 4] = at_layer<4>(1, SNAPSHOT)
 const WAIT: [Demand; 4] = at_layer<4>(1, BEFORE_NEXT)
 const CHECKPOINTS: [Demand; 4] = together<4>(WAIT, at_layer<4>(3, BEFORE_NEXT))
-const TIE: u32 = recipe(3, [UNUSED; 4])
-const PRIVATE: u32 = recipe(4, [UNUSED; 4])
-const OBSERVED: u32 = recipe(5, together<4>(PREVIEW, WAIT))
-const FORWARD: u32 = recipe(5, together<4>(PREVIEW, PREVIEW))
-const MIDDLE: u32 = recipe(5, together<4>(CHECKPOINTS, at_layer<4>(2, SNAPSHOT)))
-static_assert(recipe(2, [UNUSED; 4]) == 0x25)
-static_assert(recipe(5, PREVIEW) == FORWARD && recipe(5, WAIT) == OBSERVED)
-static_assert(TIE == 0x25 && PRIVATE == 0x22 && OBSERVED == 0x25)
-static_assert(FORWARD == 0x23 && MIDDLE == 0x4d)
+const TIE: Recipe = recipe(24, 3, [UNUSED; 4])
+const PRIVATE: Recipe = recipe(24, 4, [UNUSED; 4])
+const OBSERVED: Recipe = recipe(24, 5, together<4>(PREVIEW, WAIT))
+const FORWARD: Recipe = recipe(24, 5, together<4>(PREVIEW, PREVIEW))
+const MIDDLE: Recipe = recipe(20, 7, together<4>(CHECKPOINTS, at_layer<4>(2, SNAPSHOT)))
+static_assert(recipe(24, 2, [UNUSED; 4]).path == 0x25)
+static_assert(recipe(24, 5, PREVIEW).path == FORWARD.path && recipe(24, 5, WAIT).path == OBSERVED.path)
+static_assert(TIE.path == 0x25 && PRIVATE.path == 0x22 && OBSERVED.path == 0x25)
+static_assert(FORWARD.path == 0x23 && MIDDLE.path == 0x4d)
+static_assert(MIDDLE.single == 1 && MIDDLE.pair == 0)
+static_assert(recipe(20, 4, [UNUSED; 4]).path == 0x25)
+static_assert(recipe(12, 4, [UNUSED; 4]).path == 0x55)
 const W16: u32 = babybear_root<16>()
 
 // Caller supplies disjoint input and output storage. The first 16 words
 // hold the pass result, the next 16 hold an optional publication, and
 // word 32 names the next layer. Only a completed pass may be consumed.
 #[cfg(target = "gpu")]
-fn witnessed<const PATH: u32>() uses (
+fn witnessed<const PATH: u32, const A: usize, const T: usize>()
+    uses (
     at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
-) {
+) where Product<A>: Select, Product<T>: Select {
     let layer_word = params.load(0)
     let start = layer_word as usize
     assert(params.len() == 1 && start < 4)
     let tag = (PATH >> (2 * layer_word)) & 3
     assert(tag != 0)
     let i = at.global_x() as usize
-    let root = K::from_rep(W16)
-    if tag == 1 { fused<4, 2, 0>(B, start, i, root) }
-    else if tag == 2 { fused<4, 4, 0>(B, start, i, root) }
-    else { fused<4, 4, 1>(B, start, i, root) }
+    if tag == 1 {
+        let root = BabyBear31<<Product<A> as Select>::Provider>::from_rep(W16)
+        fused<<Product<A> as Select>::Provider, 4, 2, 0>(B, start, i, root)
+    } else {
+        let root = BabyBear31<<Product<T> as Select>::Provider>::from_rep(W16)
+        if tag == 2 { fused<<Product<T> as Select>::Provider, 4, 4, 0>(B, start, i, root) }
+        else { fused<<Product<T> as Select>::Provider, 4, 4, 1>(B, start, i, root) }
+    }
     if i == 0 {
         let width: u32 = if tag == 1 { 1 } else { 2 }
         dst.store(32, layer_word + width)
@@ -482,11 +507,11 @@ impl Generate for Family {
         let mm = stage_entry(ident_of(b"poly_mm"), quote { product_batch<{ MM[0] }, { MM[1] }, { MM[2] }>() })
         let mc = stage_entry(ident_of(b"poly_mc"), quote { product_batch<{ MC[0] }, { MC[1] }, { MC[2] }>() })
         let cc = stage_entry(ident_of(b"poly_cc"), quote { product_batch<{ CC[0] }, { CC[1] }, { CC[2] }>() })
-        let split = stage_entry(ident_of(b"split16"), quote { witnessed<TIE>() })
-        let private = stage_entry(ident_of(b"private16"), quote { witnessed<PRIVATE>() })
-        let kept = stage_entry(ident_of(b"publish16"), quote { witnessed<FORWARD>() })
-        let blocked = stage_entry(ident_of(b"observed16"), quote { witnessed<OBSERVED>() })
-        let middle = stage_entry(ident_of(b"middle16"), quote { witnessed<MIDDLE>() })
+        let split = stage_entry(ident_of(b"split16"), quote { witnessed<{ TIE.path }, { TIE.single }, { TIE.pair }>() })
+        let private = stage_entry(ident_of(b"private16"), quote { witnessed<{ PRIVATE.path }, { PRIVATE.single }, { PRIVATE.pair }>() })
+        let kept = stage_entry(ident_of(b"publish16"), quote { witnessed<{ FORWARD.path }, { FORWARD.single }, { FORWARD.pair }>() })
+        let blocked = stage_entry(ident_of(b"observed16"), quote { witnessed<{ OBSERVED.path }, { OBSERVED.single }, { OBSERVED.pair }>() })
+        let middle = stage_entry(ident_of(b"middle16"), quote { witnessed<{ MIDDLE.path }, { MIDDLE.single }, { MIDDLE.pair }>() })
         let checks = append(middle, append(append(split, private), append(kept, blocked)))
         append(checks, append(transforms, append(mm, append(mc, cc))))
     }
@@ -731,4 +756,109 @@ fn measured_certificates() {
     }
     check_certificate([HIDDEN; 16], 23642)
     check_certificate([REQUIRED; 16], 0xffffffff)
+}
+
+// Enumerate all five 1/2-layer partitions and both arithmetic choices
+// per pass, independently of region selection and interval optimization.
+// Earlier partitions have shorter first unequal steps, matching tie order.
+#[test]
+fn arithmetic_under_observation() {
+    let partitions: [[usize; 4]; 5] = [[1,1,1,1],[1,1,2,0],[1,2,1,0],[2,1,1,0],[2,2,0,0]]
+    let cases = [[UNUSED; 4], PREVIEW, WAIT, together<4>(CHECKPOINTS, at_layer<4>(2, SNAPSHOT))]
+    for ports in cases {
+        for budget in 10..26 {
+            for boundary in 0..9 {
+                let actual = recipe(budget, boundary.downcast_truncate(), ports)
+                var best: usize = 999
+                var path: usize = 0
+                var providers: usize = 0
+                for widths in partitions {
+                    for bits in 0..16 {
+                        var legal = true
+                        var cost: usize = 0
+                        var code: usize = 0
+                        var start: usize = 0
+                        for width in widths {
+                            if width != 0 {
+                                let variant = (bits >> start) & 1
+                                if (5+variant) * (1 << width) > budget { legal = false }
+                                if start != 0 { cost += boundary }
+                                cost += width * (4-variant)
+                                cost += if width == 1 || start == 2 { 1 } else { 5 }
+                                var tag = width
+                                if width == 2 && ports[start].visible {
+                                    if ports[start].early { legal = false }
+                                    cost += 1
+                                    tag = 3
+                                }
+                                code = code | (tag << (2*start))
+                                start += width
+                            }
+                        }
+                        if legal && cost < best {
+                            best = cost
+                            path = code
+                            providers = bits
+                        }
+                    }
+                }
+                assert(actual.path as usize == path && actual.work == best.downcast_truncate())
+                for j in 0..4 {
+                    let tag = (path >> (2*j)) & 3
+                    if tag != 0 {
+                        let variant = if tag == 1 { actual.single } else { actual.pair }
+                        assert(variant == ((providers >> j) & 1))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The native interpreter shares stage descriptors and the CTFE recipe.
+// It evaluates whole layers by their ordinary position maps. Unlike the
+// kernel it has no lane-local permutation and uses canonical conversions.
+fn native_interval<M: MulWide32>(_ words: [u32; 16], _ start: usize, _ width: usize) -> [u32; 16] {
+    var xs = [BabyBear31<M>::zero(); 16]
+    for i in 0..16 { xs[i] = BabyBear31<M>::from_rep(words[i]) }
+    let ys = execute_range<BabyBear31<M>, 16, 4>(B, xs, BabyBear31<M>::from_rep(W16), start, start+width)
+    var out: [u32; 16] = [0; 16]
+    for i in 0..16 { out[i] = ys[i].to_rep() }
+    out
+}
+
+fn native_path<const PATH: u32, const A: usize, const T: usize>(_ input: [u32; 16]) -> [u32; 16]
+    where Product<A>: Select, Product<T>: Select
+{
+    var state = input
+    var start: usize = 0
+    while start < 4 {
+        let tag = ((PATH as usize) >> (2*start)) & 3
+        assert(tag != 0)
+        if tag == 1 {
+            state = native_interval<<Product<A> as Select>::Provider>(state, start, 1)
+            start += 1
+        } else {
+            state = native_interval<<Product<T> as Select>::Provider>(state, start, 2)
+            start += 2
+        }
+    }
+    assert(start == 4)
+    state
+}
+
+#[test]
+fn changing_provider_preserves_values() {
+    for j in 0..17 {
+        var input: [u32; 16] = [0; 16]
+        if j < 16 { input[j] = 1 } else {
+            for i in 0..16 { input[i] = 0xffffffff - i.downcast_truncate() }
+        }
+        let mixed = native_path<{ MIDDLE.path }, { MIDDLE.single }, { MIDDLE.pair }>(input)
+        let fixed = native_path<{ PRIVATE.path }, { PRIVATE.single }, { PRIVATE.pair }>(input)
+        var xs = [K::zero(); 16]
+        for i in 0..16 { xs[i] = K::from_rep(input[i]) }
+        let want = dft<K, 16>(xs, K::from_rep(W16))
+        for i in 0..16 { assert(mixed[i] == fixed[i] && mixed[i] == want[i].to_rep()) }
+    }
 }

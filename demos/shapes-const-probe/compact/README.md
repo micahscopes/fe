@@ -67,7 +67,7 @@ scaling false. The diagnostic runner checks every output and every fault.
 
 ## Observe a selected cut at execution
 
-Run `cargo test --locked --profile test-release -p fe-gpu --test shapes_matrix witnessed_cuts -- --nocapture` with software Vulkan (llvmpipe). Five generated entries specialize the same 16-point bush. CTFE prices two single layers at 3 units each plus a boundary price. A joined pair costs 9 for the first or middle pair and 5 for the last pair. Publishing an interior result costs one extra unit. The latter is a synthetic extension of the [two-way model](https://github.com/fe-lang/sonatina-verification/blob/ae289d2901a1506938e2b80a93e44dbc114da61d/docs/notes/fe-scheduling.md). The planner searches all four layers. Its packed recipe has two bits per starting layer. Zero forbids entry, one runs a single layer, two fuses a pair privately and three also publishes the interior result.
+Run `cargo test --locked --profile test-release -p fe-gpu --test shapes_matrix witnessed_cuts -- --nocapture` with software Vulkan (llvmpipe). Five generated entries specialize the same 16-point bush. CTFE first asks the [arithmetic provider](../arithmetic/src/lib.fe) which implementation fits each width. With 24 words the faster limb implementation fits both. In synthetic work units each single costs 4. A joined pair costs 11 for the first or middle pair and 7 for the last pair. Relative to the earlier two-layer model this adds one unit per layer to every path. Publishing an interior result costs one extra unit. The latter is a synthetic extension of the [two-way model](https://github.com/fe-lang/sonatina-verification/blob/ae289d2901a1506938e2b80a93e44dbc114da61d/docs/notes/fe-scheduling.md). The planner searches all four layers. Its packed recipe has two bits per starting layer. Zero forbids entry, one runs a single layer, two fuses a pair privately and three also publishes the interior result.
 
 | Entry | Boundary price | Reader obligations | Expected completed layers |
 |---|---:|---|---|
@@ -75,7 +75,9 @@ Run `cargo test --locked --profile test-release -p fe-gpu --test shapes_matrix w
 | private16 | 4 | None | 2, 4 |
 | observed16 | 5 | Requires a separate pass result | 1, 2, 4 |
 | publish16 | 5 | Can consume a copy alongside the second result | 2, 4 |
-| middle16 | 5 | Requires boundaries after one and three and a copy after two | 1, 3, 4 |
+| middle16 | 7 | Requires boundaries after one and three and a copy after two | 1, 3, 4 |
+
+The first four entries use 24 words. The last entry gets 20, so the middle pair needs the five-word serial provider for each of its four live values. Its price becomes 13 before publication. The two singles still use the six-word limb provider. All entries exchange canonical field words, so a provider switch requires no rescaling. These budgets test composition and are not measured register counts. The native test `arithmetic_under_observation` enumerates five partitions and both provider choices at every pass for 16 budgets, nine boundary prices and four consumer profiles.
 
 The caller binds separate input and output buffers. One command word gives the starting layer. Words 0 through 15 of the output hold the next state, 16 through 31 hold the optional interior copy, 32 gives the next layer and 33 is a guard. A successful completion status is required before reading any result. The test follows the returned layer, checks every published value, checks untouched words and compares the final vector with a direct integer transform. This is a diagnostic protocol. It does not check arbitrary runtime aliasing or prove that the device compiler kept intermediate values in registers.
 

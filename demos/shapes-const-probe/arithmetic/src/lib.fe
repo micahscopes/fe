@@ -1,0 +1,27 @@
+//! Synthetic storage and work offers. Index 0 uses the serial widening
+//! product. Index 1 uses a parallel limb product in the same encoding.
+use parallel_plan::{Options, Offer, Plan, Region, select_region}
+use structure::{MulWide32, LimbMul32}
+use structure::field32::Serial
+
+pub struct Products {}
+impl Options for Products {
+    const fn count(ref self) -> usize { 2 }
+    const fn offer(ref self, _ i: usize) -> Offer {
+        if i == 0 { Offer { words: 5, cost: 4 } }
+        else { Offer { words: 6, cost: 3 } }
+    }
+}
+
+pub struct Product<const I: usize> {}
+pub trait Select { type Provider: MulWide32 }
+impl Select for Product<0> { type Provider = Serial }
+impl Select for Product<1> { type Provider = LimbMul32 }
+
+// One cost unit per layer stands for a fixed batch of field products.
+// Each layer grouping has its own simultaneous live set.
+pub const fn priced(_ budget: usize, _ width: usize) -> Plan {
+    assert(width == 1 || width == 2)
+    let region = Region { depth: width, live: 1 << width, uses_per_run: width, overhead: 0 }
+    with (Options = Products {}) { select_region<1>(budget, [region]) }
+}
