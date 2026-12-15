@@ -265,19 +265,61 @@ pub fn lower_function_with<'db>(
     func: Func<'db>,
     options: Options,
 ) -> Result<Lowered, LowerDiag> {
+    lower_root(db, func, options, false)
+}
+
+/// Compile a lane with one immutable parameter table. The table is a
+/// source-level ability, never an implicit permission on a pure entry.
+pub fn lower_table_exchange<'db>(
+    db: &'db dyn SpannedHirAnalysisDb,
+    func: Func<'db>,
+    depth: u32,
+) -> Result<String, LowerDiag> {
+    let lowered = lower_root(db, func, Options::default(), true)?;
+    crate::wgsl::print_table_exchange(&lowered.module, lowered.root, depth).map_err(|error| {
+        LowerDiag {
+            function: func_name(db, func),
+            message: error.to_string(),
+        }
+    })
+}
+
+fn lower_root<'db>(
+    db: &'db dyn SpannedHirAnalysisDb,
+    func: Func<'db>,
+    options: Options,
+    table_lane: bool,
+) -> Result<Lowered, LowerDiag> {
     let fname = func_name(db, func);
     let (manifest, rights) = stage_access(db, func)?;
-    if manifest.is_some() && func.params(db).count() != 0 {
+    if table_lane
+        && (rights.invocation
+            || !matches!(
+                manifest.as_ref().map(|m| m.buffers.as_slice()),
+                Some([Binding {
+                    slot: 2,
+                    elem: Ty::U32,
+                    access: Access::Read
+                }])
+            ))
+    {
+        return Err(LowerDiag {
+            function: fname,
+            message: "exchange requires only ReadBuffer<2, u32>".into(),
+        });
+    }
+    if !table_lane && manifest.is_some() && func.params(db).count() != 0 {
         return Err(LowerDiag {
             function: fname,
             message: "a compute stage takes no arguments: its inputs are the abilities in `uses`"
                 .into(),
         });
     }
-    let key = root_semantic_instance_key(db, BodyOwner::Func(func, None)).map_err(|e| LowerDiag {
-        function: fname.clone(),
-        message: format!("no root semantic instance: {e:?}"),
-    })?;
+    let key =
+        root_semantic_instance_key(db, BodyOwner::Func(func, None)).map_err(|e| LowerDiag {
+            function: fname.clone(),
+            message: format!("no root semantic instance: {e:?}"),
+        })?;
     let inst = SemanticInstance::new(db, key);
     if inst.return_shape(db).is_some() {
         return Err(LowerDiag {
@@ -289,7 +331,8 @@ pub fn lower_function_with<'db>(
     lw.rights = rights;
     let root = lw.lower_instance(inst)?;
     // Whether a fault is reachable from the root decides whether the shader has a status binding.
-    let mut manifest = manifest;
+    // The collective wrapper owns the entry. Never register the lane as a stage.
+    let mut manifest = if table_lane { None } else { manifest };
     if let Some(manifest) = &mut manifest {
         if lw.module.functions[root].ret.is_some() {
             return Err(LowerDiag {

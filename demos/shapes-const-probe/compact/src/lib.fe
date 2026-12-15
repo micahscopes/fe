@@ -272,19 +272,29 @@ const fn at_layer<const D: usize>(_ completed: usize, _ demand: Demand) -> [Dema
     ports
 }
 
-// Little-endian two-bit tags 1, 2 and 3 denote one, two and four layers.
+// AMD RDNA 3, WebGPU, medians of 15 cached seven-layer passes per start.
+// See digit_report.py for the independent reconstruction.
+const SEVEN: [u32; 10] = [
+    142707, 141706, 143630, 144912, 145352,
+    145112, 146555, 146675, 155411, 152967,
+]
+
+// Little-endian tags 1, 2 and 3 select the profile's three candidates.
 // Every path covers exactly 16 layers. No tag may straddle the last layer.
 const fn packed_steps(_ boundary: u32, _ observers: [Demand; 16], _ cooperative: bool) -> u32 {
     let ports = together<16>(at_layer<16>(16, SNAPSHOT), observers)
     let readers = requirements<16>(ports, [false; 16], [0; 16])
-    // Experimental profile prices a seven-layer exchange optimistically
-    // to force measurement. Tag 3 selects the profile's third implementation.
+    // For this profile two two-layer passes dominate each four-layer
+    // pass, including the extra boundary. They also preserve more cuts.
     var costs = INTERVALS
     let wide: usize = if cooperative { 7 } else { 4 }
     if cooperative {
         var j: usize = 0
         while j < 16 {
-            costs[j][2] = if j <= 9 { 100000 } else { 0 }
+            if j <= 12 {
+                assert(costs[j][1] + boundary + costs[j+2][1] < costs[j][2])
+            }
+            costs[j][2] = if j <= 9 { SEVEN[j] } else { 0 }
             j += 1
         }
     }
@@ -1071,16 +1081,32 @@ fn tile_round_contract() {
 
 // The same digit embedding as fused, with the register vector distributed
 // over a workgroup. The outer shape fixes every phase, including cross terms.
-pub fn bush_round(_ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: u32, _ right: u32) -> [u32; 4] {
+fn bush_phases(_ start: u32, _ group: u32, _ step: u32, _ lane: u32) -> [usize; 2] {
     let d = (start + step) as usize
     let slot = digit_slot(group as usize, 512, start as usize, step as usize, lane as usize)
     let layer = B65536[d]
-    let w = K::from_rep(ROOT65536)
-    let a = K::from_residue(left) * pow_size(w, digit_phase(layer, d, slot))
-    let b = K::from_residue(right) * pow_size(w, digit_phase(layer, d, slot+32768))
+    [digit_phase(layer, d, slot), digit_phase(layer, d, slot+32768)]
+}
+
+fn exchange_pair(_ step: u32, _ lane: u32, _ a: K, _ b: K) -> [u32; 4] {
     let x = structure::exchange::source_word(step, lane)
     let y = structure::exchange::source_word(step, lane+64)
     [(a+b).residue(), (a-b).residue(), x, y]
+}
+
+pub fn bush_round(_ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: u32, _ right: u32) -> [u32; 4] {
+    let powers = bush_phases(start, group, step, lane)
+    let w = K::from_rep(ROOT65536)
+    exchange_pair(step, lane, K::from_residue(left) * pow_size(w, powers[0]),
+        K::from_residue(right) * pow_size(w, powers[1]))
+}
+
+#[cfg(target = "gpu")]
+pub fn table_round(_ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: u32, _ right: u32) -> [u32; 4]
+    uses (params: ReadBuffer<2, u32>) {
+    let powers = bush_phases(start, group, step, lane)
+    exchange_pair(step, lane, K::from_residue(left) * K::from_residue(params.load(1+powers[0])),
+        K::from_residue(right) * K::from_residue(params.load(1+powers[1])))
 }
 
 // Check one nontrivial group at every legal position against the ordinary

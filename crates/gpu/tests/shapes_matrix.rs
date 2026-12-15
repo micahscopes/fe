@@ -499,6 +499,12 @@ fn cooperative_tile() {
     driver::generation::prepare_ingots(&mut db, std::slice::from_ref(&url)).unwrap();
     let ingot = db.workspace().containing_ingot(&db, url).unwrap();
     let bush = find_func(&db, ingot.root_mod(&db), "bush_round").unwrap();
+    use fe_gpu::lower::lower_table_exchange;
+    assert!(lower_table_exchange(&db, bush, 16).is_err());
+    let table = find_func(&db, ingot.root_mod(&db), "table_round").unwrap();
+    assert!(lower_function(&db, table).is_err());
+    let cached = lower_table_exchange(&db, table, 16).unwrap();
+    common::naga_roundtrip(&cached).unwrap();
     let lowered = lower_function(&db, bush).unwrap();
     let digit = |depth| fe_gpu::wgsl::print_digit_exchange(&lowered.module, lowered.root, depth);
     assert!(digit(6).is_err() && digit(23).is_err());
@@ -511,7 +517,25 @@ fn cooperative_tile() {
     // The first seven layers on ones leave only the DC term per tile.
     let mut valid = invalid;
     valid.insert(2, vec![0]);
+    let missing = device::run_stage(&cached, &valid, 1, 512, true);
+    assert_eq!(missing.status, Some(FaultKind::IndexOutOfBounds.code()));
+    assert_eq!(missing.output, valid[&1]);
     let first = device::run_stage(&shader, &valid, 1, 512, true);
+    let mut powers = vec![0u32];
+    let mut w = (1u64 << 32) % 2013265921;
+    // Use the primitive 65536th root 31^30720.
+    let mut root = 1u64;
+    for _ in 0..30720 {
+        root = root * 31 % 2013265921;
+    }
+    for _ in 0..65536 {
+        powers.push(w as u32);
+        w = w * root % 2013265921;
+    }
+    valid.insert(2, powers);
+    let via_table = device::run_stage(&cached, &valid, 1, 512, true);
+    assert_eq!(via_table.status, Some(0));
+    assert_eq!(via_table.output, first.output);
     assert_eq!(first.status, Some(0));
     for (i, word) in first.output.iter().enumerate() {
         assert_eq!(*word, if i % 128 == 0 { 128 } else { 0 }, "word {i}");
@@ -545,6 +569,7 @@ fn cooperative_tile() {
     assert_eq!(failed.output, short[&1]);
     if let Some(dir) = common::out_dir() {
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cached.wgsl"), &cached).unwrap();
         std::fs::write(dir.join("digit.wgsl"), &shader).unwrap();
         std::fs::write(dir.join("tile128.wgsl"), &text).unwrap();
     }
@@ -553,6 +578,11 @@ fn cooperative_tile() {
 #[test]
 fn cooperative_faults() {
     let source = r#"
+use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
+pub fn wrong_slot() uses (data: ReadBuffer<3, u32>) {}
+pub fn writable() uses (data: mut WriteBuffer<2, u32>) {}
+pub fn device_id() uses (data: ReadBuffer<2, u32>, at: Invocation) {}
+
 pub fn invalid(_ step: u32, _ lane: u32, _ a: u32, _ b: u32) -> [u32; 4] {
     let port: u32 = if lane == 37 && step == 2 { 128 } else { 0 }
     [a, b, port, 1]
@@ -563,6 +593,11 @@ pub fn early(_ step: u32, _ lane: u32, _ a: u32, _ b: u32) -> [u32; 4] {
 }
 "#;
     common::with_source("exchange.fe", source, Target::Gpu, |db, top| {
+        for name in ["wrong_slot", "writable", "device_id"] {
+            let f = find_func(db, top, name).unwrap();
+            let err = fe_gpu::lower::lower_table_exchange(db, f, 16).unwrap_err();
+            assert!(err.to_string().contains("requires only ReadBuffer"));
+        }
         for (name, fault) in [
             ("invalid", FaultKind::IndexOutOfBounds),
             ("early", FaultKind::AssertFailed),

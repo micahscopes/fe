@@ -161,25 +161,35 @@ pub fn print_module_with_stats(m: &Module) -> Result<(String, PrintStats), Print
     print_with_entry(m, None)
 }
 
-// Even a helper reached through a nested call must be independent of the
-// physical device. Only the collective wrapper owns bindings and lane IDs.
-fn touches_device(body: &[Stmt]) -> bool {
+// Check every helper as well as the root. Only an explicitly authorized
+// immutable parameter table may be shared with a lane.
+fn exceeds_exchange_rights(body: &[Stmt], table: bool) -> bool {
     body.iter().any(|stmt| {
         match stmt {
             Stmt::BufStore { .. } => return true,
-            Stmt::If { then, els, .. } if touches_device(then) || touches_device(els) => {
+            Stmt::If { then, els, .. }
+                if exceeds_exchange_rights(then, table) || exceeds_exchange_rights(els, table) =>
+            {
                 return true;
             }
-            Stmt::Loop { body } | Stmt::Block { body } => return touches_device(body),
+            Stmt::Loop { body } | Stmt::Block { body } => {
+                return exceeds_exchange_rights(body, table);
+            }
             _ => {}
         }
         let mut found = false;
         stmt.each_expr(&mut |expr| {
             visit_expr(expr, &mut |e| {
-                found |= matches!(
-                    e,
-                    Expr::GlobalX | Expr::BufLoad { .. } | Expr::BufLen { .. }
-                );
+                found |= match e {
+                    Expr::BufLoad {
+                        slot: 2,
+                        elem: Ty::U32,
+                        ..
+                    }
+                    | Expr::BufLen { slot: 2 } => !table,
+                    Expr::GlobalX | Expr::BufLoad { .. } | Expr::BufLen { .. } => true,
+                    _ => false,
+                };
             })
         });
         found
@@ -192,19 +202,22 @@ fn touches_device(body: &[Stmt]) -> bool {
 /// storage and barriers. The caller supplies disjoint input/output bindings
 /// and a zeroed status word, and checks status before consuming any tile.
 pub fn print_exchange(m: &Module, root: FuncId, rounds: u32) -> Result<String, PrintError> {
-    checked_exchange(m, root, rounds, None)
+    checked_exchange(m, root, rounds, None, false)
 }
 
 /// Gather a seven-bit digit from the high end and insert it at the
 /// position in binding 2. Pass the insertion position and group index
 /// to the pure lane function before the usual four arguments.
 pub fn print_digit_exchange(m: &Module, root: FuncId, depth: u32) -> Result<String, PrintError> {
-    if !(7..=22).contains(&depth) {
-        return Err(PrintError::Malformed(
-            "digit exchange exceeds dispatch limits".into(),
-        ));
-    }
-    checked_exchange(m, root, 7, Some(depth))
+    checked_exchange(m, root, 7, Some(depth), false)
+}
+
+pub(crate) fn print_table_exchange(
+    m: &Module,
+    root: FuncId,
+    depth: u32,
+) -> Result<String, PrintError> {
+    checked_exchange(m, root, 7, Some(depth), true)
 }
 
 fn checked_exchange(
@@ -212,7 +225,13 @@ fn checked_exchange(
     root: FuncId,
     rounds: u32,
     depth: Option<u32>,
+    table: bool,
 ) -> Result<String, PrintError> {
+    if depth.is_some_and(|d| !(7..=22).contains(&d)) {
+        return Err(PrintError::Malformed(
+            "digit exchange exceeds dispatch limits".into(),
+        ));
+    }
     let Some(f) = m.functions.get(root) else {
         return Err(PrintError::Malformed("missing exchange function".into()));
     };
@@ -221,13 +240,13 @@ fn checked_exchange(
         || !(1..=32).contains(&rounds)
         || m.functions
             .iter()
-            .any(|function| touches_device(&function.body))
+            .any(|function| exceeds_exchange_rights(&function.body, table))
         || f.params.len() != (if depth.is_some() { 6 } else { 4 })
         || f.params.iter().any(|p| p.by_ref || p.ty != Ty::U32)
         || f.ret != Some(Ty::array(Ty::U32, 4))
     {
         return Err(PrintError::Malformed(
-            "expected a pure exchange function with matching layout and 1..32 rounds".into(),
+            "expected an authorized exchange function with matching layout and 1..32 rounds".into(),
         ));
     }
     print_with_entry(m, Some((root, rounds, depth))).map(|(text, _)| text)
@@ -268,6 +287,9 @@ fn print_with_entry(
     }
     // Names of the stage's module-scope variables come first, so no item takes them.
     let mut buf_names = HashMap::new();
+    if let Some((_, _, Some(_))) = exchange {
+        buf_names.insert(2, "tile_params".to_owned());
+    }
     let invocation = unique(&mut names, "invocation_x");
     if let Some(stage) = &m.stage {
         for b in &stage.manifest.buffers {

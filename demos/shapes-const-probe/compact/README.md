@@ -133,28 +133,41 @@ change the planner for larger transforms.
 
 ### Seven-layer regions of the 65,536-point bush
 
-The cooperative profile gives the compiler a deliberately optimistic 100 µs
-trial price for seven layers. Its candidates have widths 1, 2 and 7. The
-default retains 1, 2 and 4. The last two bits of each successive schedule
-word encode a one-based candidate index. The browser consumes that choice.
-It never chooses the cut positions.
+The cooperative profile uses measured AMD RDNA 3 costs for widths 1, 2
+and 7. CTFE checks that two width-2 passes including the extra boundary
+cost less than width 4 at every legal position. The original profile retains
+1, 2 and 4. Successive two-bit tags, least significant first, select a
+one-based candidate index. The browser consumes the cuts computed by Fe.
 
 Run the full GPU shapes_matrix test with FE_GPU_OUT_DIR set. On a secure
-WebGPU page with timestamp queries, load check.js and provide the emitted
-b65536.wgsl and digit.wgsl strings as base and tile. For correctness run
+WebGPU page with timestamp queries, load check.js. Supply the emitted
+b65536.wgsl, digit.wgsl and cached.wgsl as base, digit and cached strings.
 
 ```js
-await check({"b65536@measured":base, "digit@measured":base,
-             "digit@exposed":base, "b65536@exposed":base},
-            65536, 2, false, true, null, tile)
+const programs = {"b65536@measured":base, "digit@measured":base, "cached@measured":base}
+const correctness = await check({...programs, "cached@exposed":base,
+    "digit@exposed":base, "b65536@exposed":base}, 65536, 2, false, true, null, {digit,cached})
+const timing = await check(programs, 65536, 42, false, true, null, {digit,cached})
 ```
 
-For alternating paired timing, omit both exposed entries and use 40 repeats.
-Save the returned object as JSON and run `python3 digit_report.py receipt.json`.
-This independently enumerates legal covers and excludes round zero from timing.
-GPU span includes gaps between passes. Host time includes upload, guards,
-submission and readback but excludes pipeline creation, setup and CPU validation.
+Save each returned object as JSON and run `python3 digit_report.py receipt.json`.
+The checker independently enumerates legal covers including width 4, and
+excludes round zero from timing. GPU span includes gaps between passes.
+Host time includes upload, guards, submission and readback but excludes
+pipeline creation, setup and CPU validation. The digit variant evaluates
+powers on demand at exactly the cuts chosen for cached. The cached and
+baseline variants read the same Fe-generated table format. Only the cached
+lane declares ReadBuffer<2, u32>. The backend refuses invocation access,
+writes and other slots for this lane.
 
-The seven-layer kernel computes twiddles on demand. The existing kernel reads
-a precomputed table. This comparison measures the two complete implementations.
-To isolate the effect of cooperation, give both the same twiddle provider.
+To remeasure the seven-layer fixture run the following separately for
+offsets 0 and 5. Save as cal7-0.json and cal7-5.json. A second argument
+to digit_report.py names their directory and checks that the medians
+reproduce the embedded fixture. New runs will vary with device and load.
+
+```js
+const trials = {}
+for (let i = offset; i < offset + 5; ++i)
+    trials["cached@s" + "1".repeat(i) + "7" + "1".repeat(9-i)] = base
+await check(trials, 65536, 15, false, true, null, {cached})
+```
