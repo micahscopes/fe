@@ -599,6 +599,9 @@ impl super::Parse for QuoteExprScope {
             Some(QuoteListHead::Types) => return parser.parse(QuoteTypeListScope::default()),
             Some(QuoteListHead::Params) => return parser.parse(QuoteParamListScope::default()),
             Some(QuoteListHead::Fields) => return parser.parse(RecordFieldDefListScope::default()),
+            Some(QuoteListHead::PatFields) => {
+                return parser.parse(super::pat::RecordPatFieldListScope::default());
+            }
             Some(QuoteListHead::Variants) => return parser.parse(VariantDefListScope::default()),
             Some(QuoteListHead::MsgVariants) => {
                 return parser.parse(MsgVariantListScope::default());
@@ -620,6 +623,7 @@ enum QuoteListHead {
     Types,
     Params,
     Fields,
+    PatFields,
     Variants,
     MsgVariants,
     RecvArms,
@@ -632,6 +636,7 @@ impl QuoteListHead {
             (SyntaxKind::TypeKw, _) => Some(Self::Types),
             (SyntaxKind::Ident, "params") => Some(Self::Params),
             (SyntaxKind::Ident, "fields") => Some(Self::Fields),
+            (SyntaxKind::Ident, "pat_fields") => Some(Self::PatFields),
             (SyntaxKind::Ident, "variants") => Some(Self::Variants),
             (SyntaxKind::Ident, "msg_variants") => Some(Self::MsgVariants),
             (SyntaxKind::Ident, "recv_arms") => Some(Self::RecvArms),

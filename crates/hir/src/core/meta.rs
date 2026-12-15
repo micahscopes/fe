@@ -1375,6 +1375,7 @@ pub(crate) fn hole_slot(
                 FrozenCodeKind::Item
                     | FrozenCodeKind::Params
                     | FrozenCodeKind::Fields
+                    | FrozenCodeKind::PatFields
                     | FrozenCodeKind::Variants
                     | FrozenCodeKind::MsgVariants
                     | FrozenCodeKind::RecvArms
@@ -1393,6 +1394,12 @@ pub(crate) fn hole_slot(
                 | parser::SyntaxKind::ImplItemList
                 | parser::SyntaxKind::TraitItemList,
             ) => HoleSlot::Items,
+            Some(parser::SyntaxKind::RecordPatField)
+                if kind == FrozenCodeKind::PatFields
+                    && syntax_hole.syntax().ancestors().nth(3).as_ref() == Some(quote.syntax()) =>
+            {
+                HoleSlot::Name
+            }
             Some(
                 parser::SyntaxKind::FieldExpr
                 | parser::SyntaxKind::RecordField
@@ -1473,6 +1480,9 @@ impl HoleSlot {
             HoleSlot::InitSpread => "expression list splice requires a `Code<Init>` splice",
             HoleSlot::DeclarationSpread(FrozenCodeKind::Params) => {
                 "parameter list splice requires a `Code<Params>` splice"
+            }
+            HoleSlot::DeclarationSpread(FrozenCodeKind::PatFields) => {
+                "record pattern field list splice requires a `Code<PatFields>` splice"
             }
             HoleSlot::DeclarationSpread(FrozenCodeKind::Fields) => {
                 "field list splice requires a `Code<Fields>` splice"
@@ -1653,6 +1663,7 @@ fn declaration_list_kind(kind: parser::SyntaxKind) -> Option<common::generation:
         parser::SyntaxKind::RecordFieldDefList
         | parser::SyntaxKind::ContractFields
         | parser::SyntaxKind::MsgVariantParams => FrozenCodeKind::Fields,
+        parser::SyntaxKind::RecordPatFieldList => FrozenCodeKind::PatFields,
         parser::SyntaxKind::VariantDefList => FrozenCodeKind::Variants,
         parser::SyntaxKind::MsgVariantList => FrozenCodeKind::MsgVariants,
         parser::SyntaxKind::RecvArmList => FrozenCodeKind::RecvArms,
@@ -2300,6 +2311,7 @@ pub fn code_kind_from_ty<'db>(
         ("core::meta::TyList", FrozenCodeKind::TyList),
         ("core::meta::Params", FrozenCodeKind::Params),
         ("core::meta::Fields", FrozenCodeKind::Fields),
+        ("core::meta::PatFields", FrozenCodeKind::PatFields),
         ("core::meta::Variants", FrozenCodeKind::Variants),
         ("core::meta::MsgVariants", FrozenCodeKind::MsgVariants),
         ("core::meta::RecvArms", FrozenCodeKind::RecvArms),
@@ -2454,6 +2466,7 @@ impl<'db> ItemCode<'db> {
                 | FrozenCodeKind::TyList
                 | FrozenCodeKind::Params
                 | FrozenCodeKind::Fields
+                | FrozenCodeKind::PatFields
                 | FrozenCodeKind::Variants
                 | FrozenCodeKind::MsgVariants
                 | FrozenCodeKind::RecvArms
@@ -3315,6 +3328,7 @@ impl<'db> ItemCode<'db> {
             }
             FrozenCodeKind::Params
             | FrozenCodeKind::Fields
+            | FrozenCodeKind::PatFields
             | FrozenCodeKind::Variants
             | FrozenCodeKind::MsgVariants
             | FrozenCodeKind::RecvArms => {

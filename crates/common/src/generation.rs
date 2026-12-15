@@ -61,6 +61,8 @@ pub enum FrozenCodeKind {
     Params,
     /// Complete named field declarations.
     Fields,
+    /// Complete record pattern fields.
+    PatFields,
     /// Complete enum variant declarations.
     Variants,
     MsgVariants,

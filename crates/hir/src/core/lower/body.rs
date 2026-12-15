@@ -507,6 +507,42 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
             .collect()
     }
 
+    pub(super) fn lower_record_pat_fields(
+        &mut self,
+        fields: Option<ast::RecordPatFieldList>,
+    ) -> Vec<RecordPatField<'db>> {
+        let Some(fields) = fields else {
+            return Vec::new();
+        };
+        let frame_count = self.f_ctxt.quote_frames.len();
+        let mut elements = Vec::new();
+        super::generated::lower_declaration_elements(
+            self.f_ctxt,
+            fields.syntax(),
+            common::generation::FrozenCodeKind::PatFields,
+            &mut |ctxt, field: ast::RecordPatField| {
+                elements.push((field, ctxt.quote_frames[frame_count..].to_vec()));
+            },
+        );
+        elements
+            .into_iter()
+            .map(|(ast, frames)| {
+                self.f_ctxt.quote_frames.extend(frames);
+                let quote_mod = self.current_quote_mod_idx();
+                let field = RecordPatField::lower_ast(self, &ast);
+                self.source_map.record_pat_fields.insert_with_quote_mod(
+                    field.pat,
+                    HirOrigin::raw(&ast),
+                    quote_mod,
+                );
+                while self.f_ctxt.quote_frames.len() > frame_count {
+                    self.f_ctxt.pop_quote_frame();
+                }
+                field
+            })
+            .collect()
+    }
+
     /// `let pat = %label` for each field of `arm_pat`, the pattern of a recv
     /// arm lowered from `ast`, whose pattern destructures it, which the arm's
     /// body begins with. The arm's pattern binds such a field by its `%` name
@@ -517,7 +553,7 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
         arm_pat: PatId,
         ast: Option<ast::Pat>,
     ) -> Vec<StmtId> {
-        let (Some(ast::PatKind::Record(record)), Partial::Present(Pat::Record(path, fields))) =
+        let (Some(ast::PatKind::Record(_)), Partial::Present(Pat::Record(path, fields))) =
             (ast.map(|ast| ast.kind()), self.pats[arm_pat].clone())
         else {
             return Vec::new();
@@ -526,8 +562,7 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
         let mut lets = Vec::new();
         let fields = fields
             .into_iter()
-            .zip(record.fields().into_iter().flatten())
-            .map(|(field, field_ast)| {
+            .map(|field| {
                 let Partial::Present(label) = field.label else {
                     return field;
                 };
@@ -538,18 +573,40 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
                 {
                     return field;
                 }
+                let Some(HirOrigin::Raw(field_origin)) = self
+                    .source_map
+                    .record_pat_fields
+                    .node_to_source
+                    .get(field.pat)
+                else {
+                    return field;
+                };
+                let field_origin = field_origin.clone();
+                let ptr = field_origin.syntax_node_ptr();
+                let quote_mod = self
+                    .source_map
+                    .record_pat_fields
+                    .node_to_quote_mod(field.pat);
                 let name = PathId::from_ident(db, FuncParamName::destructured_field(db, label));
-                let ptr = SyntaxNodePtr::new(field_ast.syntax());
                 let pat = self.push_pat(
                     Pat::Path(Partial::Present(name), BindingMarker::Plain),
                     HirOrigin::Expanded(ptr),
                 );
                 let source =
                     self.push_expr(Expr::Path(Partial::Present(name)), HirOrigin::Expanded(ptr));
-                lets.push(self.push_stmt(
+                let stmt = self.push_stmt(
                     Stmt::Let(field.pat, None, Some(source), None),
                     HirOrigin::Expanded(ptr),
-                ));
+                );
+                self.source_map.pat_map.node_to_quote_mod[pat] = quote_mod;
+                self.source_map.expr_map.node_to_quote_mod[source] = quote_mod;
+                self.source_map.stmt_map.node_to_quote_mod[stmt] = quote_mod;
+                self.source_map.record_pat_fields.insert_with_quote_mod(
+                    pat,
+                    HirOrigin::Raw(field_origin),
+                    quote_mod,
+                );
+                lets.push(stmt);
                 RecordPatField {
                     label: field.label,
                     pat,

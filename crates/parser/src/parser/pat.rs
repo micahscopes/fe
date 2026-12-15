@@ -178,7 +178,7 @@ impl super::Parse for PathPatScope {
     }
 }
 
-define_scope! { RecordPatFieldListScope, RecordPatFieldList, (Comma, RBrace) }
+define_scope! { pub(super) RecordPatFieldListScope, RecordPatFieldList, (Comma, RBrace) }
 impl super::Parse for RecordPatFieldListScope {
     type Error = Recovery<ErrProof>;
 
@@ -188,7 +188,11 @@ impl super::Parse for RecordPatFieldListScope {
             true,
             SyntaxKind::RecordPatFieldList,
             (SyntaxKind::LBrace, SyntaxKind::RBrace),
-            |parser| parser.parse(RecordPatFieldScope::default()),
+            |parser| {
+                super::expr_atom::parse_declaration_list_element(parser, |parser| {
+                    parser.parse(RecordPatFieldScope::default())
+                })
+            },
         )
     }
 }
