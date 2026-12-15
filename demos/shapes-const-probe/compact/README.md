@@ -37,3 +37,30 @@ The profile inputs are full-transform costs at one, two and four layers
 per dispatch. A zero marks missing evidence. Capacity and divisibility
 filter candidates before ranking. These are explicit hardware fixtures,
 with no runtime device detection or claim that a choice stays optimal.
+
+## Composing passes with a fixed exchange type
+
+A schedule is a path from boundary 0 to D. An edge of width w composes
+the next w layers and returns the same canonical buffer representation.
+The additive model charges the measured interval plus a boundary cost
+between edges. The rule assumes execution of a pure transform on private
+buffers. Effects, changed layouts or residency constraints require more
+state than a layer index. Do not combine profiles across such boundaries.
+
+The Fe planner stores the best continuation at each boundary. It considers
+D times K candidates, with K the number of widths, and uses two arrays of
+D words each. The 16-layer experiment has 48 candidate positions, 44
+measured intervals and 4,930 full covers. Fe CTFE does no enumeration.
+The separate Python oracle enumerates every path and verifies the choice.
+
+For calibration, use check.js with scaling and resident set to true.
+Record cal-W-R.json for each width W in 1, 2, 4 and offset R from zero
+through W-1. Suffix the shader name with @s followed by R ones, as many
+W digits as fit, then enough ones to finish at depth 16. Run ten measured
+rounds and one warmup. Run intervals.py on the directory of receipts.
+The median of per-run inter-pass gap estimates was 23,642 ns. The
+alternative 7,500 ns is hypothetical. The @measured and @sensitivity
+commands return packed CTFE choices through the same setup stage.
+Save those receipts as interval-measured.json and interval-sensitivity.json
+and rerun the oracle. Test the resulting schedules on varied inputs with
+scaling false. The diagnostic runner checks every output and every fault.

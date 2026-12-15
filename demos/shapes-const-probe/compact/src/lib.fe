@@ -1,6 +1,6 @@
 use structure::Comp
 use core::num::IntDowncast
-use parallel_plan::profiled_depth
+use parallel_plan::{profiled_depth, segments}
 use structure::stage::slot_at
 use structure::field32::babybear_root
 use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
@@ -232,6 +232,50 @@ fn digit_slots_match_composition() {
     }
 }
 
+// Measured pass times indexed by starting layer and depth (1, 2, 4).
+// Missing intervals are zero. See intervals.py for the independent oracle.
+const INTERVALS: [[u32; 3]; 16] = [
+    [21581, 49553, 149080],
+    [20338, 49653, 146655],
+    [20198, 47569, 153248],
+    [20298, 47870, 146054],
+    [20319, 47770, 140964],
+    [20258, 47990, 142147],
+    [20138, 47790, 143409],
+    [20438, 50836, 141125],
+    [22782, 50936, 143730],
+    [20398, 48531, 140304],
+    [20178, 47610, 142387],
+    [20278, 48470, 141806],
+    [20418, 47670, 141004],
+    [20318, 47570, 0],
+    [20398, 47570, 0],
+    [20318, 0, 0],
+]
+
+// Little-endian two-bit tags 1, 2 and 3 denote one, two and four layers.
+// Every path covers exactly 16 layers. No tag may straddle the last layer.
+const fn packed_steps(_ boundary: u32) -> u32 {
+    let path = segments<16, 3>([1,2,4], INTERVALS, boundary)
+    var pos: usize = 0
+    var result: u32 = 0
+    var shift: u32 = 0
+    while pos < 16 {
+        let width = path[pos]
+        assert(width == 1 || width == 2 || width == 4)
+        let tag: u32 = if width == 4 { 3 } else { width.downcast_truncate() }
+        result = result | (tag << shift)
+        shift += 2
+        pos += width
+    }
+    assert(pos == 16)
+    result
+}
+
+const MEASURED: u32 = packed_steps(23642)
+// A hypothetical lower boundary cost for a sensitivity test only.
+const SENSITIVITY: u32 = packed_steps(7500)
+
 // The optional table is produced once by the same Fe entry. Its first word
 // is the current layer and its remaining words are powers in Montgomery form.
 // Multiplying a canonical residue x by a Montgomery twiddle wR
@@ -286,8 +330,15 @@ fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32, _ policy: Ch
     let op = params.load(0)
     let n: usize = 1 << D
     let root = K::from_rep(canonical)
-    if op == 0xffffffff || op == 0xfffffffe || op == 0xfffffffd || op == 0xfffffffc {
-        if op != 0xffffffff && i == 0 {
+    if op == 0xfffffffb || op == 0xfffffffa {
+        assert(D == 16)
+        if i == 0 {
+            let steps = if op == 0xfffffffb { MEASURED } else { SENSITIVITY }
+            dst.store(n+1, steps)
+        }
+    }
+    if op == 0xfffffffb || op == 0xfffffffa || op == 0xffffffff || op == 0xfffffffe || op == 0xfffffffd || op == 0xfffffffc {
+        if op >= 0xfffffffc && op != 0xffffffff && i == 0 {
             let radix = if op == 0xfffffffe { policy.gpu }
                 else if op == 0xfffffffd { policy.host } else { policy.vulkan }
             assert(radix != 0)

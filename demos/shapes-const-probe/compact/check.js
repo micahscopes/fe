@@ -73,8 +73,8 @@ async function check(shaders, n, repeats, scaling=false, resident=false) {
         const command = buffer(4,U.STORAGE|U.COPY_DST)
         const queries = device.createQuerySet({type:'timestamp',count:2*depth})
         const times = buffer(16*depth,U.QUERY_RESOLVE|U.COPY_SRC)
-        const layers=buffer(4*depth,U.COPY_SRC|U.COPY_DST)
-        device.queue.writeBuffer(layers,0,Uint32Array.from({length:depth},(_,i)=>i))
+        const layers=buffer(4*(depth+5),U.COPY_SRC|U.COPY_DST)
+        device.queue.writeBuffer(layers,0,Uint32Array.from({length:depth+5},(_,i)=>i<depth?i:1<<(i-depth)))
         const read = buffer(bytes+24*depth,U.COPY_DST|U.MAP_READ)
         const names = Object.keys(shaders)
         const programs = []
@@ -90,13 +90,17 @@ async function check(shaders, n, repeats, scaling=false, resident=false) {
             const statusGroup=group(1,[status])
             let layer=command
             const mode=name.split('@')[1]
-            const auto=mode==='gpu'||mode==='host'
-            let cut=auto?1:Number(mode||1)
+            const interval=mode==='measured'||mode==='sensitivity'
+            let sequence=!interval&&mode?.startsWith('s') ? [...mode.slice(1)].map(Number) : null
+            if(sequence && (!resident || sequence.some(x=>![1,2,4].includes(x)) ||
+                sequence.reduce((x,y)=>x+y,0)!==depth)) throw Error('invalid segmentation')
+            const auto=interval||mode==='gpu'||mode==='host'
+            let cut=auto||sequence?1:Number(mode||1)
             if(![1,2,4].includes(cut)||depth%cut) throw Error('invalid cut')
             if(name.includes('@')) {
-                layer=buffer(bytes+(auto||cut>1?4:0),U.STORAGE|U.COPY_SRC|U.COPY_DST)
+                layer=buffer(bytes+(auto||sequence||cut>1?4:0),U.STORAGE|U.COPY_SRC|U.COPY_DST)
                 const t=performance.now()
-                device.queue.writeBuffer(command,0,new Uint32Array([mode==='gpu'?0xfffffffe:mode==='host'?0xfffffffd:0xffffffff]))
+                device.queue.writeBuffer(command,0,new Uint32Array([mode==='measured'?0xfffffffb:mode==='sensitivity'?0xfffffffa:mode==='gpu'?0xfffffffe:mode==='host'?0xfffffffd:0xffffffff]))
                 const enc=device.createCommandEncoder()
                 enc.clearBuffer(status)
                 const pass=enc.beginComputePass({timestampWrites:{
@@ -117,7 +121,21 @@ async function check(shaders, n, repeats, scaling=false, resident=false) {
                 const [begin,end]=new BigUint64Array(mapped,0,2)
                 log.setup[name]={ns:Number(end-begin),ms:performance.now()-t}
                 if(new Uint32Array(mapped,16,1)[0]) throw Error(name+' table fault')
-                if(auto) {
+                if(interval) {
+                    let word=new Uint32Array(mapped,20,1)[0]
+                    sequence=[]
+                    let total=0
+                    while(word) {
+                        const tag=word&3
+                        if(!tag) throw Error('missing interval')
+                        const width=1<<(tag-1)
+                        sequence.push(width)
+                        total+=width
+                        word>>>=2
+                    }
+                    if(total!==depth) throw Error('incomplete schedule')
+                    log.setup[name].steps=sequence
+                } else if(auto) {
                     const radix=new Uint32Array(mapped,20,1)[0]
                     if((radix!==2&&radix!==4&&radix!==16)||depth%Math.log2(radix)) throw Error('unexpected planned radix '+radix)
                     cut=Math.log2(radix)
@@ -132,7 +150,13 @@ async function check(shaders, n, repeats, scaling=false, resident=false) {
                 read.unmap()
                 if(!auto&&cut>1) device.queue.writeBuffer(layer,bytes,new Uint32Array([1<<cut]))
             }
-            programs.push({pipeline,statusGroup,layer,cut,
+            let position=0
+            const steps=(sequence||Array(depth/cut).fill(cut)).map(width=>{
+                const begin=position
+                position+=width
+                return {begin,width}
+            })
+            programs.push({pipeline,statusGroup,layer,steps,sequence,
                 groups:[group(0,[data[0],data[1],layer]),group(0,[data[1],data[0],layer])]})
         }
         const guard = 0xdeadbeef
@@ -153,25 +177,27 @@ async function check(shaders, n, repeats, scaling=false, resident=false) {
             const index=scaling?Math.min(1,round):round%inputs.length
             for(let j=0;j<names.length;j++) {
                 const i=(round+j)%names.length,name=names[i]
-                const {pipeline,statusGroup,groups,layer,cut}=programs[i]
+                const {pipeline,statusGroup,groups,layer,steps,sequence}=programs[i]
                 const start=performance.now()
                 device.queue.writeBuffer(data[0],0,seed)
                 device.queue.writeBuffer(data[0],0,inputs[index])
                 device.queue.writeBuffer(data[1],0,seed)
                 let ns=0
-                const passes=depth/cut, batch=resident?passes:1
+                const passes=steps.length, batch=resident?passes:1
                 for(let first=0;first<passes;first+=batch) {
                     const enc=device.createCommandEncoder()
                     for(let k=0;k<batch;k++) {
                         const step=first+k
-                        enc.copyBufferToBuffer(layers,4*step*cut,layer,0,4)
+                        const {begin,width}=steps[step]
+                        enc.copyBufferToBuffer(layers,4*begin,layer,0,4)
+                        if(sequence) enc.copyBufferToBuffer(layers,4*(depth+width),layer,bytes,4)
                         enc.clearBuffer(status)
                         const pass=enc.beginComputePass({timestampWrites:{
                             querySet:queries,beginningOfPassWriteIndex:2*k,endOfPassWriteIndex:2*k+1}})
                         pass.setPipeline(pipeline)
                         pass.setBindGroup(0,groups[step%2])
                         pass.setBindGroup(1,statusGroup)
-                        pass.dispatchWorkgroups(Math.ceil(n/(64*(1<<cut))))
+                        pass.dispatchWorkgroups(Math.ceil(n/(64*(1<<width))))
                         pass.end()
                         // Snapshot each pass before reusing its buffers. A fault
                         // invalidates the entire private result before publication.
@@ -191,7 +217,7 @@ async function check(shaders, n, repeats, scaling=false, resident=false) {
                     for(let k=0;k<batch;k++) {
                         const [fault,sentinel]=new Uint32Array(mapped,16*batch+8*k,2)
                         if(fault || sentinel!==guard)
-                            throw Error(name+' layer '+(first+k)*cut+' fault '+fault+' guard '+sentinel)
+                            throw Error(name+' layer ' +steps[first+k].begin+' fault '+fault+' guard '+sentinel)
                         ns+=Number(ticks[2*k+1]-ticks[2*k])
                     }
                     if(last) {
@@ -199,7 +225,8 @@ async function check(shaders, n, repeats, scaling=false, resident=false) {
                         for(let k=0;k<n;k++) if(got[k]!==wants[index][k])
                             throw Error(name+' coefficient '+k+': '+got[k]+' expected '+wants[index][k])
                         const spanNs=resident?Number(ticks[ticks.length-1]-ticks[0]):null
-                        log.samples.push({name,round,index,ns,ms,spanNs})
+                        const passNs=sequence&&resident?steps.map((_,j)=>Number(ticks[2*j+1]-ticks[2*j])):undefined
+                        log.samples.push({name,round,index,ns,ms,spanNs,passNs})
                     }
                     read.unmap()
                 }

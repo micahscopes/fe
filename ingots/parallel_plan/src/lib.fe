@@ -169,3 +169,56 @@ fn device_profile() {
     assert(profiled_depth<4>(4, SAMPLE_NS, 3000000) == 2)
     assert(profiled_depth<4>(16, [0, 0, 1, 0], 1) == 0)
 }
+
+/// Shortest path over ordered layer boundaries with one common exchange
+/// representation. Each row records the measured cost of a legal interval
+/// starting there. A zero cost means unavailable. Widths are in layers.
+/// Only consecutive, effect-independent layers may be offered together.
+/// If representation or resource state crosses a boundary, that state
+/// must be part of the search key before this recurrence can be used.
+pub const fn segments<const D: usize, const K: usize>(
+    _ widths: [usize; K], _ costs: [[u32; K]; D], _ boundary: u32,
+) -> [usize; D] {
+    var next: [usize; D] = [0; D]
+    var total: [u64; D] = [0; D]
+    // At most D edges. Each is bounded by two u32 costs.
+    if D > 0x7fffffff { return next }
+    var i = D
+    while i > 0 {
+        i -= 1
+        var k: usize = 0
+        while k < K {
+            let w = widths[k]
+            let ns = costs[i][k]
+            if w != 0 && w <= D-i && ns != 0 {
+                let end = i+w
+                if end == D || next[end] != 0 {
+                    let tail: u64 = if end == D { 0 } else { total[end] + (boundary as u64) }
+                    let candidate = (ns as u64) + tail
+                    if next[i] == 0 || candidate < total[i] ||
+                        (candidate == total[i] && w < next[i]) {
+                        total[i] = candidate
+                        next[i] = w
+                    }
+                }
+            }
+            k += 1
+        }
+    }
+    next
+}
+
+#[test]
+fn segment_choices() {
+    // Greedy selection would choose the first short interval and pay 100.
+    let steps = segments<3, 2>([1,2], [[1,5],[100,0],[1,0]], 0)
+    assert(steps[0] == 2 && steps[2] == 1)
+    let dead = segments<3, 2>([1,2], [[1,0],[0,0],[1,1]], 0)
+    assert(dead[0] == 0 && dead[1] == 0 && dead[2] == 1)
+    let tie = segments<2, 2>([2,1], [[2,1],[0,1]], 0)
+    assert(tie[0] == 1)
+    let fused = segments<2, 2>([2,1], [[2,1],[0,1]], 1)
+    assert(fused[0] == 2)
+    let invalid = segments<1, 2>([0,2], [[1,1]], 0)
+    assert(invalid[0] == 0)
+}
