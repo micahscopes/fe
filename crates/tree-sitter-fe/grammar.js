@@ -64,7 +64,6 @@ module.exports = grammar({
     [$.uses_param, $._type],
     [$._match_arm_splice, $.quote_spread_statement],
     [$.uses_param, $.path_segment],
-    [$._quote_item_splice, $.block],
     [$.record_expression, $._pattern_path],
     [$._pattern_path, $.path],
     [$.where_clause, $._expression, $._condition_atom_no_let],
@@ -82,10 +81,10 @@ module.exports = grammar({
     [$._quoted_match_arm_list, $.quote_members],
     [$.trait_type_item, $.type_alias],
     [$._expression, $.identifier_pattern, $.path_segment],
-    [$._quoted_match_arm_list, $.block],
+    [$._quoted_match_arm_list, $._quote_block],
     // Shared declarations can begin either a quoted member list or a block.
     // Keep both parses until a member-only form or a statement resolves it.
-    [$.quote_members, $.block],
+    [$.quote_members, $._quote_block],
     [$.literal_pattern, $.literal],
     [$._expression, $._condition_atom_no_let, $._path],
     [$._expression, $._condition_atom_no_let, $._path, $.path_segment],
@@ -106,8 +105,8 @@ module.exports = grammar({
     // reads alike until a splice, a shape member or the end settles it. A body
     // that starts with splices is also an arm list until an arm or an item
     // follows them.
-    [$.quote_members, $.quote_items, $.block],
-    [$.quote_items, $.block],
+    [$.quote_members, $.quote_items, $._quote_block],
+    [$.quote_items, $._quote_block],
     [$._expression, $._quoted_match_arm_list, $.quote_splice_statement],
     [$._quoted_match_arm_list, $.quote_splice_statement],
     [$._quoted_match_arm_list, $.quote_spread_statement],
@@ -1570,7 +1569,7 @@ module.exports = grammar({
         optional('!'),
         optional($.quote_open_list),
         $._quote_enter,
-        field('body', choice($.block, $.quote_pattern, $.quote_where, alias($._quoted_match_arm_list, $.match_arm_list), $.quote_members, $.quote_items)),
+        field('body', choice(alias($._quote_block, $.block), $.quote_pattern, $.quote_where, alias($._quoted_match_arm_list, $.match_arm_list), $.quote_members, $.quote_items)),
         $._quote_leave,
       ),
       // `quote type { T, ${t}, ${..ts} }`
@@ -1657,9 +1656,8 @@ module.exports = grammar({
 
     quote_splice: $ => seq(alias($._quote_splice_start, '$'), '{', field('value', $._expression), '}'),
     // The body of a quotation that is a list of items and splices: splices, then
-    // an item, as the compiler's parser reads it. It is the body only when a
-    // block cannot be, that is, when a list splice stands among the items, as in
-    // `quote { fn f() {}\n ${..items} }`.
+    // an item, as the compiler's parser reads it. An item list is required
+    // when a list splice stands among the items.
     quote_items: $ => prec.dynamic(-1, seq(
       '{',
       repeat($._quote_item_splice),
@@ -1778,6 +1776,10 @@ module.exports = grammar({
       repeat(choice($._statement, $._item, alias($.quote_spread_statement, $.expression_statement))),
       '}',
     ),
+
+    // An unheaded quotation's root block admits scalar expression splices.
+    // A spread at that boundary needs an item, an arm or an explicit list head.
+    _quote_block: $ => seq('{', repeat(choice($._statement, $._item)), '}'),
 
     let_statement: $ => seq(
       choice('let', 'var'),

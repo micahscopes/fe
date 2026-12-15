@@ -174,7 +174,13 @@ impl super::Parse for BlockExprScope {
                 continue;
             }
 
-            parse_declaration_list_element(parser, parse_stmt)?;
+            // The unheaded quotation classifier has not selected a statement
+            // list here. Its root block retains scalar expression splices.
+            if in_quote_body && !self.statements_only {
+                parse_stmt(parser)?;
+            } else {
+                parse_declaration_list_element(parser, parse_stmt)?;
+            }
 
             parser.set_newline_as_trivia(false);
             parser.expect(&[SyntaxKind::Newline, SyntaxKind::RBrace], None)?;

@@ -1581,6 +1581,26 @@ fn tree_sitter_holds_a_list_splice_in_the_positions_the_parser_accepts() {
             vec!["quote_items"],
         ),
         (
+            "const fn m() { quote! { ${..items}\n fn f() { ${..steps} } } }",
+            vec!["quote_items", "block"],
+        ),
+        (
+            "const fn m() { quote { const fn f() { ${..steps} } } }",
+            vec!["block"],
+        ),
+        (
+            "const fn m() { quote { const fn f() { let y = 1\n ${..steps}\n y } } }",
+            vec!["block"],
+        ),
+        (
+            "const fn m() { quote { if true { ${..steps} } } }",
+            vec!["block"],
+        ),
+        (
+            "const fn m() { quote stmts { ${..steps} } }",
+            vec!["quote_statement_list"],
+        ),
+        (
             "const fn m() { quote type { u8, ${..ts} } }",
             vec!["quote_type_list"],
         ),
@@ -1669,15 +1689,14 @@ fn tree_sitter_and_the_parser_refuse_a_list_splice_outside_a_list() {
         "const fn m() { quote { fn f(_ x: ${..t}) {} } }",
         "const fn m() { quote { type S = Pair<A = ${..ts}> } }",
         // a labeled call argument, an operand, an index, a field receiver,
-        // an initializer, a record field value, a statement of a block
+        // an initializer, a record field value or a return value
         "const fn m() { quote { const fn f() -> u8 { g(a: ${..xs}) } } }",
         "const fn m() { quote { const fn f() { ${..a} + 1 } } }",
         "const fn m() { quote { const fn f() { x[${..i}] } } }",
         "const fn m() { quote { const fn f() { ${..a}.x } } }",
         "const fn m() { quote { const fn f() { let y = ${..xs} } } }",
         "const fn m() { quote { const fn f() { S { x: ${..v} } } } }",
-        "const fn m() { quote { const fn f() { ${..a} } } }",
-        "const fn m() { quote { const fn f() { let y = 1\n ${..xs} } } }",
+        "const fn m() { quote { const fn f() { return ${..xs} } } }",
         // a pattern
         "const fn m() { quote { (_, ${..p}) } }",
         // outside any quotation
@@ -1702,6 +1721,7 @@ fn tree_sitter_and_the_parser_refuse_a_list_splice_outside_a_list() {
         "const fn m() { quote { const fn f() -> u8 { g(a: ${xs}) } } }",
         "const fn m() { quote { const fn f() { ${a} + 1 } } }",
         "const fn m() { quote { const fn f() { S { x: ${v} } } } }",
+        "const fn m() { quote { const fn f() { return ${xs} } } }",
         "const fn m() { quote { const fn f() { let y = 1\n ${xs} } } }",
         "const fn m() { quote { (_, ${p}) } }",
         "const fn m() { quote { impl S { ${ms} } } }",
@@ -1721,13 +1741,20 @@ fn tree_sitter_and_the_parser_refuse_a_quotation_of_only_marked_splices() {
     assert!(errors.is_empty(), "{ordinary}: {errors:?}");
     assert!(parse_errors(&mut parser, ordinary).is_empty(), "{ordinary}");
 
-    let marked = "const fn m() { quote { ${..xs} } }";
-    let (_, errors) = parse_source_file(marked, RecoveryMode::NoRecover);
-    assert!(!errors.is_empty(), "the parser accepted {marked}");
-    assert!(
-        !parse_errors(&mut parser, marked).is_empty(),
-        "tree-sitter accepted {marked}"
-    );
+    for marked in [
+        "const fn m() { quote { ${..xs} } }",
+        "const fn m() { quote! { ${..xs}\n ${..ys} } }",
+        "const fn m() { quote(v) { ${..xs} } }",
+        "const fn m() { quote { ${..xs}\n v } }",
+        "const fn m() { quote { let v = 1\n ${..xs} } }",
+    ] {
+        let (_, errors) = parse_source_file(marked, RecoveryMode::NoRecover);
+        assert!(!errors.is_empty(), "the parser accepted {marked}");
+        assert!(
+            !parse_errors(&mut parser, marked).is_empty(),
+            "tree-sitter accepted {marked}"
+        );
+    }
 }
 
 #[test]
