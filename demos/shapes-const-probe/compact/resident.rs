@@ -3,6 +3,8 @@ use std::time::Instant;
 use wgpu::*;
 fn main() {
     let dir = std::env::args().nth(1).unwrap();
+    let wide = std::env::args().nth(2).as_deref() == Some("wide");
+    let bounded = std::env::args().nth(2).as_deref() == Some("bounded");
     let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
     let a = pollster::block_on(instance.enumerate_adapters(Backends::VULKAN))
         .into_iter()
@@ -10,12 +12,50 @@ fn main() {
         .unwrap();
     println!("{}", a.get_info().name);
     let (d, q) = pollster::block_on(a.request_device(&DeviceDescriptor {
-        required_features: Features::TIMESTAMP_QUERY,
+        required_features: Features::TIMESTAMP_QUERY
+            | if wide {
+                Features::SHADER_INT64
+            } else {
+                Features::empty()
+            },
         ..Default::default()
     }))
     .unwrap();
     for (name, n) in [("b65536", 65536u32), ("mixed22", 1 << 22)] {
         let code = std::fs::read_to_string(format!("{dir}/{name}.wgsl")).unwrap();
+        // Diagnostic control only. Change just the provider body, leaving
+        // the Fe schedule, field reduction and dispatch protocol intact.
+        let code = if wide || bounded {
+            let mut code = code;
+            let begin = code
+                .find("fn mul_wide(a: u32, b: u32) -> Tuple3 {")
+                .unwrap();
+            let end = begin + code[begin..].find("\n}").unwrap() + 2;
+            code.replace_range(
+                begin..end,
+                if bounded {
+                    // Keep every product and carry. Each product is at most
+                    // 65535^2, mid < 3*65536 and hi is floor(a*b/2^32).
+                    "fn mul_wide(a: u32, b: u32) -> Tuple3 {
+                        let a0 = a & 65535u; let a1 = a >> 16u;
+                        let b0 = b & 65535u; let b1 = b >> 16u;
+                        let p00 = a0*b0; let p01 = a0*b1;
+                        let p10 = a1*b0; let p11 = a1*b1;
+                        let mid = (p00 >> 16u) + (p01 & 65535u) + (p10 & 65535u);
+                        let hi = p11 + (p01 >> 16u) + (p10 >> 16u) + (mid >> 16u);
+                        return Tuple3(hi, (p00 & 65535u) | (mid << 16u));
+                    }"
+                } else {
+                    "fn mul_wide(a: u32, b: u32) -> Tuple3 {
+                let product = u64(a) * u64(b);
+                return Tuple3(u32(product >> 32u), u32(product));
+            }"
+                },
+            );
+            code
+        } else {
+            code
+        };
         let module = d.create_shader_module(ShaderModuleDescriptor {
             label: None,
             source: ShaderSource::Wgsl(code.into()),
