@@ -137,8 +137,8 @@ struct Printer<'m> {
     fault: Option<String>,
     /// The struct type and the variable of the status binding; present when the entry can fault.
     status: Option<(String, String)>,
-    /// The module-scope names of variables, which no local of a function may take.
-    module_vars: std::collections::HashSet<String>,
+    /// Reserve module variables, types and callees against local shadowing.
+    module_names: std::collections::HashSet<String>,
     stats: PrintStats,
 }
 
@@ -176,7 +176,6 @@ pub fn print_module_with_stats(m: &Module) -> Result<(String, PrintStats), Print
     let entry_faults = m.stage.as_ref().is_some_and(|s| can_fault(s.root))
         || m.entry.as_ref().is_some_and(|e| can_fault(e.kernel));
     let status = entry_faults.then(|| (unique(&mut names, "Status"), unique(&mut names, "status")));
-    let module_vars = names.clone();
     let struct_names = m
         .structs
         .iter()
@@ -196,7 +195,7 @@ pub fn print_module_with_stats(m: &Module) -> Result<(String, PrintStats), Print
         may_fault,
         fault,
         status,
-        module_vars,
+        module_names: names.clone(),
         stats: PrintStats::default(),
     };
     let mut out = String::new();
@@ -365,7 +364,7 @@ impl<'m> Printer<'m> {
 
     fn function(&mut self, idx: usize, out: &mut String) -> Result<(), PrintError> {
         let f = &self.m.functions[idx];
-        let mut names = self.module_vars.clone();
+        let mut names = self.module_names.clone();
         let param_names: Vec<String> = f.params.iter().map(|p| unique(&mut names, &p.name)).collect();
         let local_names: Vec<String> = f.locals.iter().map(|l| unique(&mut names, &l.name)).collect();
         let mut cx = FnCtx {

@@ -80,3 +80,24 @@ fn unsupported_type_names_type_and_function() {
         assert_eq!(err.function, "wide");
     });
 }
+
+#[test]
+fn parameters_and_locals_cannot_shadow_callees() {
+    common::with_fixture("scalar.fe", |db, top_mod| {
+        let f = common::find_func(db, top_mod, "scalar").unwrap();
+        let mut lowered = lower_function(db, f).unwrap();
+        let root = lowered.root;
+        let functions = &mut lowered.module.functions;
+        let helper = functions
+            .iter()
+            .find(|f| f.name == "helper")
+            .unwrap()
+            .name
+            .clone();
+        functions[root].params[0].name = helper.clone();
+        common::wgsl_roundtrip(&lowered.module);
+        lowered.module.functions[root].params[0].name = "n".into();
+        lowered.module.functions[root].locals[0].name = helper;
+        common::wgsl_roundtrip(&lowered.module);
+    });
+}
