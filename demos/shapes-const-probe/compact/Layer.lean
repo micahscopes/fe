@@ -131,3 +131,52 @@ theorem digitSlot (i stride start bits k : Nat) :
   rw [insertDigit, Nat.shiftRight_eq_div_pow]
 end Layer
 #print axioms Layer.digitSlot
+
+namespace Layer
+
+/-- A fused pass writes digit k of lane i to this address. -/
+def writeSlot (i start bits k : Nat) :=
+  ((i >>> start) <<< (start + bits)) +
+    ((k &&& (2^bits-1)) <<< start) + (i &&& (2^start-1))
+
+/-- Recover the lane and its local digit from a single destination.
+    No enumeration of the array or restriction to a particular radix. -/
+theorem decodeWrite (i start bits k : Nat) (hk : k < 2^bits) :
+    let s := writeSlot i start bits k
+    (s / 2^start / 2^bits) * 2^start + s % 2^start = i ∧
+    (s / 2^start) % 2^bits = k := by
+  intro s
+  have low := Nat.mod_lt i (Nat.two_pow_pos start)
+  have split : s = (i / 2^start * 2^bits + k) * 2^start + i % 2^start := by
+    unfold s writeSlot
+    rw [insertDigit, Nat.mod_eq_of_lt hk, Nat.add_mul, Nat.mul_right_comm (i / 2^start)]
+  have a := digit _ (i / 2^start * 2^bits + k) _ low
+  have b := digit _ (i / 2^start) _ hk
+  rw [split, a.1, a.2, b.1, b.2]
+  exact ⟨by rw [Nat.mul_comm, Nat.add_comm, Nat.mod_add_div], rfl⟩
+
+theorem disjointWrites (i j start bits k l : Nat) (hk : k < 2^bits)
+    (hl : l < 2^bits) (hne : i ≠ j ∨ k ≠ l) :
+    writeSlot i start bits k ≠ writeSlot j start bits l := by
+  intro heq
+  have a := decodeWrite i start bits k hk
+  have b := decodeWrite j start bits l hl
+  rw [heq] at a
+  exact hne.elim (fun h => h (a.1.symm.trans b.1)) (fun h => h (a.2.symm.trans b.2))
+end Layer
+#print axioms Layer.disjointWrites
+
+/-- The lane count consists of whole low-digit groups. -/
+theorem Layer.writeBound (i start bits k groups : Nat)
+    (hi : i < groups * 2^start) (hk : k < 2^bits) :
+    Layer.writeSlot i start bits k < groups * 2^start * 2^bits := by
+  have p := Nat.two_pow_pos start
+  have q := Nat.two_pow_pos bits
+  have h := (Nat.div_lt_iff_lt_mul p).mpr hi
+  have dec := (Layer.decodeWrite i start bits k hk).1
+  have high := congrArg (fun x => x / 2^start) dec
+  rw [(Layer.digit _ _ _ (Nat.mod_lt _ p)).1] at high
+  rw [← high] at h
+  rw [Nat.mul_right_comm groups]
+  exact (Nat.div_lt_iff_lt_mul p).mp ((Nat.div_lt_iff_lt_mul q).mp h)
+#print axioms Layer.writeBound
