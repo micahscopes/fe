@@ -1,0 +1,63 @@
+//! A route names the source of each requested output. It is a pullback
+//! on values. Composition follows the requests back to their sources.
+//! These operations model immutable values and require no device effects.
+use core::Copy
+
+pub const fn identity<const N: usize>() -> [usize; N] {
+    var out: [usize; N] = [0; N]
+    var i: usize = 0
+    while i < N {
+        out[i] = i
+        i += 1
+    }
+    out
+}
+
+pub const fn compose<const N: usize>(_ first: [usize; N], _ second: [usize; N]) -> [usize; N] {
+    var out: [usize; N] = [0; N]
+    var i: usize = 0
+    while i < N {
+        assert(first[i] < N && second[i] < N)
+        out[i] = first[second[i]]
+        i += 1
+    }
+    out
+}
+
+pub fn gather<A: Copy, const N: usize>(_ route: [usize; N], _ xs: [A; N]) -> [A; N] {
+    var out = xs
+    for i in 0..N { out[i] = xs[route[i]] }
+    out
+}
+
+// A tile of N values contains N/2 lanes. Lane k owns result ports
+// 2*k and 2*k+1. The next butterfly reads positions k and k+N/2.
+// Remove the bit inserted at this stage to recover the producer lane.
+pub const fn butterfly_route<const N: usize>(_ step: usize) -> [usize; N] {
+    assert(N >= 2 && (N & (N-1)) == 0 && step < 32)
+    let bit: usize = 1 << step
+    assert(bit <= N/2)
+    var out: [usize; N] = [0; N]
+    var i: usize = 0
+    while i < N {
+        let slot = i/2 + (i%2)*(N/2)
+        let producer = (slot / (bit*2))*bit + slot%bit
+        out[i] = 2*producer + (slot/bit)%2
+        i += 1
+    }
+    out
+}
+
+// Scope is a supplied partition of physical lanes. No relation between
+// hardware subgroup IDs and local invocation indices is assumed.
+pub const fn local_to<const N: usize, const W: usize>(
+    _ route: [usize; N], _ partition: [usize; W],
+) -> bool {
+    if N%2 != 0 || N/2 != W { return false }
+    var i: usize = 0
+    while i < N {
+        if route[i] >= N || partition[i/2] != partition[route[i]/2] { return false }
+        i += 1
+    }
+    true
+}

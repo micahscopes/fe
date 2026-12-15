@@ -959,3 +959,62 @@ fn intermediate_changes_choice() {
     }
     assert(differs)
 }
+
+const ROUTE: [usize; 128] = structure::exchange::butterfly_route<128>(0)
+static_assert(structure::exchange::local_to<128, 64>(ROUTE, [0; 64]))
+static_assert(!structure::exchange::local_to<128, 64>(ROUTE, structure::exchange::identity<64>()))
+
+#[test]
+fn exchange_routes() {
+    let ids = structure::exchange::identity<128>()
+    let second_route = structure::exchange::butterfly_route<128>(1)
+    let combined = structure::exchange::compose<128>(ROUTE, second_route)
+    let first = structure::exchange::gather<usize, 128>(ROUTE, ids)
+    let twice = structure::exchange::gather<usize, 128>(second_route, first)
+    var groups: [usize; 64] = [0; 64]
+    for k in 0..64 { groups[k] = k/32 }
+    assert(!structure::exchange::local_to<128, 64>(ROUTE, groups))
+    for i in 0..128 { assert(twice[i] == combined[i]) }
+    for step in 0..7 {
+        let route = structure::exchange::butterfly_route<128>(step)
+        let width: usize = 1 << step
+        for k in 0..64 {
+            for port in 0..2 {
+                let target = (k/width)*(width*2) + k%width + port*width
+                let next = 2*(target%64) + target/64
+                assert(route[next] == 2*k + port)
+            }
+        }
+    }
+}
+
+// Bulk interpretation of 64 lanes, two registers apiece. Each exchange
+// reads an immutable snapshot of all outputs of the previous round.
+const TILE128: [Layer; 7] = stages<RPow<Pair, 7>, 7>()
+#[test]
+fn tile_exchange() {
+    let xs = ramp<K, 128>()
+    let w = K::primitive_root(128)
+    let expected_tile = dft<K, 128>(xs, w)
+    var lanes = [K::zero(); 128]
+    for lane in 0..64 {
+        lanes[2*lane] = xs[lane]
+        lanes[2*lane+1] = xs[lane+64]
+    }
+    for step in 0..7 {
+        let layer = TILE128[step]
+        var outputs = [K::zero(); 128]
+        for lane in 0..64 {
+            let a = lanes[2*lane] * pow_size(w, phase(layer, lane))
+            let b = lanes[2*lane+1] * pow_size(w, phase(layer, lane+64))
+            outputs[2*lane] = a+b
+            outputs[2*lane+1] = a-b
+        }
+        let route = structure::exchange::butterfly_route<128>(step)
+        lanes = structure::exchange::gather<K, 128>(route, outputs)
+    }
+    for lane in 0..64 {
+        assert(lanes[2*lane] == expected_tile[lane])
+        assert(lanes[2*lane+1] == expected_tile[lane+64])
+    }
+}
