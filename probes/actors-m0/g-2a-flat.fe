@@ -1,0 +1,33 @@
+use core::meta::{Code, Generate, Item, append, empty, field_type, type_of, variant, variant_count, variant_field}
+
+pub trait Member<P> {}
+
+pub struct ProtocolItems<P> {}
+impl<P> Generate for ProtocolItems<P> {
+    const fn generate() -> Code<Item> {
+        let protocol = type_of<P>()
+        var items: Code<Item> = empty<Item>()
+        var i: usize = 0
+        while i < variant_count(protocol) {
+            let payload = field_type(variant_field(variant(protocol, i), 0))
+            let member = quote { impl Member<${protocol}> for ${payload} {} }
+            items = append(items, member)
+            i = i + 1
+        }
+        items
+    }
+}
+
+pub struct Read {}
+pub struct Write {}
+pub enum Mode { Enabled, Disabled }
+pub enum Flat { Read(Read), Write(Write), Mode(Mode) }
+
+pub mod members with (ProtocolItems<Flat>)
+
+fn require_member<M: Member<Flat>>() {}
+pub fn all_three_members() {
+    require_member<Read>()
+    require_member<Write>()
+    require_member<Mode>()
+}

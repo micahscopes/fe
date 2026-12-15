@@ -1,0 +1,20 @@
+use core::meta::{Code, Generate, Item, Type, type_of}
+
+pub trait Protocol {}
+pub struct Read {}
+pub struct Write {}
+pub enum Nested { Read(Read), Write(Write) }
+
+pub struct ProtocolItems {}
+impl Generate for ProtocolItems {
+    const fn generate() -> Code<Item> {
+        let protocol = type_of<Nested>()
+        quote { impl Protocol for ${protocol} {} }
+    }
+}
+pub mod members with (ProtocolItems)
+
+// A static positive control for the generated impl. This does not query a
+// reflected payload for Protocol membership.
+const fn protocol_type<P: Protocol>() -> Type { type_of<P>() }
+pub const fn nested_protocol() -> Type { protocol_type<Nested>() }

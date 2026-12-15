@@ -1,0 +1,11 @@
+pub trait Request { type Reply }
+
+pub enum Mode { Enabled, Disabled }
+impl Request for Mode { type Reply = bool }
+
+fn receive<M: Request<Reply = bool>>(_ message: own M) -> bool { true }
+
+#[test]
+fn enum_can_be_an_ordinary_request() {
+    assert(receive(Mode::Enabled))
+}

@@ -1,0 +1,117 @@
+// Written derive control with three selectors and an observable fallback type.
+use core::abi::{Abi, ByteInput, decode_frame_from, encode_return_alloc}
+use core::derive::Derive
+use core::message::MsgVariant
+use core::meta::{Arm, Code, Item, Type, empty, field_type, type_of, variant, variant_count, variant_field}
+use core::ptr
+use core::ptr::MemBuffer
+use std::abi::Sol
+use std::evm::{Address, Evm, Call, revert_empty}
+
+pub trait Request { type Reply }
+pub trait Handles<M: Request> {
+    fn handle(mut self, _ m: own M) -> M::Reply
+}
+pub trait Fallback { const MARKER: u256 }
+
+pub trait SolEntry<A, F> {
+    fn route<I: ByteInput>(_ a: mut A, _ sel: <Sol as Abi>::Selector, _ input: I) -> Option<MemBuffer>
+}
+
+pub struct SolEntryItems {}
+impl<A, F: Fallback> Derive<trait SolEntry<A, F>> for SolEntryItems {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let ta = type_of<A>()
+        let tw = type_of<Sol>()
+        let fallback = type_of<F>()
+        var arms: Code<Arm> = empty<Arm>()
+        var vi: usize = 0
+        while vi < variant_count(ty) {
+            let m = field_type(variant_field(variant(ty, vi), 0))
+            arms = quote(a, input) {
+                ${arms}
+                <${m} as MsgVariant<${tw}>>::SELECTOR => {
+                    let len = input.len()
+                    let req: ${m} = decode_frame_from<${tw}, ${m}, _>(input, <${tw} as Abi>::SELECTOR_SIZE, len)
+                    Option::Some(encode_return_alloc<${tw}, <${m} as Request>::Reply>(<${ta} as Handles<${m}>>::handle(mut a, req)))
+                }
+            }
+            vi = vi + 1
+        }
+        quote {
+            fn route<I: ByteInput>(_ a: mut ${ta}, _ sel: <${tw} as Abi>::Selector, _ input: I) -> Option<MemBuffer> {
+                match sel {
+                    ${arms}
+                    _ => Option::Some(encode_return_alloc<Sol, u256>(<${fallback} as Fallback>::MARKER))
+                }
+            }
+        }
+    }
+}
+
+msg Erc20 {
+    #[selector = sol("transfer(address,uint256)")]
+    Transfer { to: Address, amount: u256 } -> bool,
+    #[selector = sol("balanceOf(address)")]
+    BalanceOf { owner: Address } -> u256,
+    #[selector = sol("paused()")]
+    Paused -> bool,
+}
+msg Unknown {
+    #[selector = sol("unknown()")]
+    CallFallback -> u256,
+}
+impl Request for Erc20::Transfer { type Reply = bool }
+impl Request for Erc20::BalanceOf { type Reply = u256 }
+impl Request for Erc20::Paused { type Reply = bool }
+pub enum Erc20Msg { Transfer(Erc20::Transfer), BalanceOf(Erc20::BalanceOf), Paused(Erc20::Paused) }
+
+pub struct Token {}
+impl Handles<Erc20::Transfer> for Token {
+    fn handle(mut self, _ m: own Erc20::Transfer) -> bool { m.amount == 0 }
+}
+impl Handles<Erc20::BalanceOf> for Token {
+    fn handle(mut self, _ m: own Erc20::BalanceOf) -> u256 { 7 }
+}
+impl Handles<Erc20::Paused> for Token {
+    fn handle(mut self, _ m: own Erc20::Paused) -> bool { true }
+}
+
+pub struct MarkerFallback {}
+impl Fallback for MarkerFallback { const MARKER: u256 = 91 }
+impl SolEntry<Token, MarkerFallback> for Erc20Msg with (SolEntryItems)
+
+#[contract_init(TokenContract)]
+fn init() uses (evm: mut Evm) {
+    let len = evm.code_region_len(runtime)
+    let offset = evm.code_region_offset(runtime)
+    var dest = ptr::MemBuffer::new(len.downcast_unchecked())
+    evm.codecopy(dest: mut dest, dest_offset: 0, src_offset: offset, len)
+    evm.return_data(data: dest.span())
+}
+
+#[contract_runtime(TokenContract)]
+fn runtime() uses (evm: mut Evm) {
+    var token = Token {}
+    match <Erc20Msg as SolEntry<Token, MarkerFallback>>::route(mut token, evm.selector(), evm.input()) {
+        Option::Some(buf) => evm.return_data(data: buf.span()),
+        Option::None => revert_empty(),
+    }
+}
+
+#[test]
+fn derived_entry_dispatches() uses (evm: mut Evm) {
+    let len = evm.code_region_len(init)
+    let offset = evm.code_region_offset(init)
+    var code = ptr::MemBuffer::new(len.downcast_unchecked())
+    evm.codecopy(dest: mut code, dest_offset: 0, src_offset: offset, len)
+    let addr = evm.create2_raw(value: Wei::zero(), init_code: code.span(), salt: 1)
+    let b: u256 = with (Call = evm) { addr.call(Erc20::BalanceOf { owner: Address::new(5) }) }
+    assert(b == 7)
+    let ok: bool = with (Call = evm) { addr.call(Erc20::Transfer { to: Address::new(5), amount: 0 }) }
+    assert(ok)
+    let paused: bool = with (Call = evm) { addr.call(Erc20::Paused {}) }
+    assert(paused)
+    let fallback: u256 = with (Call = evm) { addr.call(Unknown::CallFallback {}) }
+    assert(fallback == 91)
+}
