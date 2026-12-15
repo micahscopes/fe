@@ -1,0 +1,20 @@
+use classic_generation::generate_contract
+use classic_sol_dsl::parse_solidity_full
+use core::meta::{Code, Generate, Item}
+
+const count: u256 = 40
+
+const SOURCE: [u8; 116] = b"contract Counter { uint256 count; function inc(uint256 x) external returns (uint256) { count += x; return count; } }"
+
+pub struct CounterSol {}
+
+impl Generate for CounterSol {
+    const fn generate() -> Code<Item> {
+        match parse_solidity_full<116, 64, 16, 8, 4, 4, 2, 2, 32, 16>(SOURCE) {
+            Result::Ok(full) => generate_contract(SOURCE, full),
+            Result::Err(error) => core::panic_with_value((0 as u8, error.span.start, error.span.len)),
+        }
+    }
+}
+
+pub mod token with (CounterSol)

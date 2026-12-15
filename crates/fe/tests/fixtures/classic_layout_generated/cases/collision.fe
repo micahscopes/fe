@@ -1,0 +1,21 @@
+use classic_generation::generate_contract
+use classic_sol_dsl::parse_solidity_full
+use core::meta::{Code, Generate, Item }
+
+const SOURCE: [u8; 101] = b"contract Dup {
+        function f(uint x) external {}
+        function f(uint256 y) external {}
+    }"
+
+pub struct CollisionSol {}
+
+impl Generate for CollisionSol {
+    const fn generate() -> Code<Item> {
+        match parse_solidity_full<101, 48, 16, 8, 2, 4, 2, 2, 16, 12>(SOURCE) {
+            Result::Ok(full) => generate_contract(SOURCE, full),
+            Result::Err(error) => core::panic_with_value((0 as u8, error.span.start, error.span.len)),
+        }
+    }
+}
+
+pub mod token with (CollisionSol)

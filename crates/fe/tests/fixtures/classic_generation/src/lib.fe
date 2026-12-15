@@ -1,2 +1,3 @@
 pub use quote_types::{QuoteTypeError, QuoteTypeErrorKind, quote_type}
 pub use entries::{Entry, EntryDescriptors, EntryError, EntryErrorKind, EntryParameter, describe_entries}
+pub use generate::generate_contract

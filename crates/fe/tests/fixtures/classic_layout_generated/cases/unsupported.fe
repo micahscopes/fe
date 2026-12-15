@@ -1,0 +1,22 @@
+use classic_generation::generate_contract
+use classic_sol_dsl::parse_solidity_full
+use core::meta::{Code, Generate, Item }
+
+const SOURCE: [u8; 106] = b"contract Unsupported {
+    event Marker(uint256 value);
+    function run() external { emit Marker(1); }
+}
+"
+
+pub struct UnsupportedSol {}
+
+impl Generate for UnsupportedSol {
+    const fn generate() -> Code<Item> {
+        match parse_solidity_full<106, 48, 16, 8, 2, 4, 2, 2, 24, 16>(SOURCE) {
+            Result::Ok(full) => generate_contract(SOURCE, full),
+            Result::Err(error) => core::panic_with_value((0 as u8, error.span.start, error.span.len)),
+        }
+    }
+}
+
+pub mod token with (UnsupportedSol)
