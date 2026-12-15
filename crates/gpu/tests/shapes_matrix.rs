@@ -363,6 +363,7 @@ fn compact_ntt_products() {
         let entry = find_func(&db, ingot.root_mod(&db), name).unwrap();
         let stage = lower_function(&db, entry).unwrap_or_else(|d| panic!("{name}: {d}"));
         let (wgsl, _) = wgsl_roundtrip(&stage.module);
+        assert!(!wgsl.contains("if true {") && !wgsl.contains("if false {"), "{name}");
         let mut state = StageState { buffers: buffers.clone(), global_x: 0 };
         assert_eq!(
             run_dispatch(&stage.module, stage.root, &mut state, 64).unwrap(),

@@ -18,9 +18,86 @@ pub fn simplify_function(f: &mut Function) {
 /// that write a buffer and those that can fault, directly or through a callee. An assignment
 /// that calls one is kept even when its target is never read.
 pub fn simplify_function_with(f: &mut Function, writers: &HashSet<FuncId>) {
+    fold_literal_branches(&mut f.body);
     strip_tails(&mut f.body);
     flatten_blocks(&mut f.body);
     remove_dead_locals(f, writers);
+}
+
+// An If introduces neither a leave target nor a loop. Its selected arm can
+// replace it in place without renumbering transfers. Only literal conditions
+// qualify, so no potentially faulting condition evaluation is discarded.
+fn fold_literal_branches(body: &mut Vec<Stmt>) {
+    let original = std::mem::take(body);
+    body.reserve(original.len());
+    for mut stmt in original {
+        match stmt {
+            Stmt::If {
+                cond: Expr::ConstBool(test),
+                then,
+                els,
+            } => {
+                let mut selected = if test { then } else { els };
+                fold_literal_branches(&mut selected);
+                body.append(&mut selected);
+            }
+            _ => {
+                match &mut stmt {
+                    Stmt::If { then, els, .. } => {
+                        fold_literal_branches(then);
+                        fold_literal_branches(els);
+                    }
+                    Stmt::Loop { body } | Stmt::Block { body } => fold_literal_branches(body),
+                    _ => {}
+                }
+                body.push(stmt);
+            }
+        }
+        // A selected transfer may now precede the old continuation.
+        if matches!(
+            body.last(),
+            Some(Stmt::Break | Stmt::Continue | Stmt::Leave(_) | Stmt::Return(_) | Stmt::Fault(_))
+        ) {
+            break;
+        }
+    }
+}
+
+#[test]
+fn literal_arm_preserves_first_transfer_and_dynamic_condition() {
+    for transfer in [
+        Stmt::Break,
+        Stmt::Continue,
+        Stmt::Leave(1),
+        Stmt::Return(None),
+        Stmt::Fault(7),
+    ] {
+        let mut body = vec![Stmt::If {
+            cond: Expr::read(Place::param(0)),
+            then: vec![
+                Stmt::If {
+                    cond: Expr::ConstBool(false),
+                    then: vec![Stmt::Fault(8)],
+                    els: vec![Stmt::If {
+                        cond: Expr::ConstBool(true),
+                        then: vec![transfer.clone()],
+                        els: vec![Stmt::Fault(9)],
+                    }],
+                },
+                Stmt::Fault(10),
+            ],
+            els: vec![Stmt::Fault(11)],
+        }];
+        fold_literal_branches(&mut body);
+        assert_eq!(
+            body,
+            vec![Stmt::If {
+                cond: Expr::read(Place::param(0)),
+                then: vec![transfer],
+                els: vec![Stmt::Fault(11)],
+            }]
+        );
+    }
 }
 
 fn strip_tail_leave(body: &mut Vec<Stmt>) {
