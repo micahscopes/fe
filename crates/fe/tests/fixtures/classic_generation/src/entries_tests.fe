@@ -1,0 +1,211 @@
+use classic_sol_dsl::{keccak256_selector, parse_solidity_full, parse_solidity_unit, span_eq_bytes}
+use core::meta::{Code, Generate, Item, append}
+use ingot::entries::{EntryError, EntryErrorKind, describe_entries}
+use ingot::quote_types::QuoteTypeErrorKind
+
+const COUNTER: [u8; 116] = b"contract Counter { uint256 count; function inc(uint256 x) external returns (uint256) { count += x; return count; } }"
+const PROBE: [u8; 147] = b"contract Probe { function mix(uint8, bool flag) public returns (uint8, bool) {} function hidden(uint8 x) internal {} function reset() external {} }"
+
+struct ParsedEntries {}
+
+impl Generate for ParsedEntries {
+    const fn generate() -> Code<Item> {
+        append(counter_entries(), probe_entries())
+    }
+}
+
+const fn require_some<T>(_ value: own Option<T>) -> T {
+    match value {
+        Option::Some(value) => value,
+        Option::None => core::panic_with_value(1u8),
+    }
+}
+
+const fn require_entries<T>(_ value: own Result<EntryError, T>) -> T {
+    match value {
+        Result::Ok(value) => value,
+        Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
+    }
+}
+
+const fn counter_entries() -> Code<Item> {
+    let full = match parse_solidity_full<116, 64, 16, 8, 4, 4, 2, 2, 32, 16>(COUNTER) {
+        Result::Ok(full) => full,
+        Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
+    }
+    let result = require_entries(describe_entries(COUNTER, full.unit))
+    let entry = require_some(result.entries[0])
+    if result.count != 1 || entry.function_index != 0 || entry.param_count != 1
+        || !span_eq_bytes(COUNTER, entry.source_name, b"inc")
+        || !full.unit.target.functions[entry.function_index as usize].has_body {
+        core::panic_with_value(2u8)
+    }
+    let param = require_some(result.params[entry.param_start])
+    if !span_eq_bytes(COUNTER, param.source_name, b"x") {
+        core::panic_with_value(3u8)
+    }
+    let contract_name = result.contract_name
+    let message_name = result.message_name
+    let variant = entry.variant
+    let label = param.label
+    let param_ty = param.ty
+    let reply = entry.reply
+    let selector = entry.selector
+
+    quote {
+        pub type ${contract_name} = ${reply}
+        pub mod ${message_name} {
+            pub struct ${variant} { pub ${label}: ${param_ty} }
+        }
+        pub const COUNTER_SELECTOR: u32 = ${selector}
+    }
+}
+
+const fn probe_entries() -> Code<Item> {
+    let unit = match parse_solidity_unit<147, 64, 16, 8, 2, 4, 2, 2>(PROBE) {
+        Result::Ok(unit) => unit,
+        Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
+    }
+    let result = require_entries(describe_entries(PROBE, unit))
+    let entry = require_some(result.entries[0])
+    let reset = require_some(result.entries[1])
+    if result.count != 2 || entry.function_index != 0 || entry.param_count != 2
+        || reset.function_index != 2 || reset.param_count != 0 {
+        core::panic_with_value(4u8)
+    }
+    let first = require_some(result.params[entry.param_start])
+    let second = require_some(result.params[entry.param_start + 1])
+    if first.source_name.len != 0 || !span_eq_bytes(PROBE, second.source_name, b"flag") {
+        core::panic_with_value(5u8)
+    }
+    let contract_name = result.contract_name
+    let message_name = result.message_name
+    let variant = entry.variant
+    let first_label = first.label
+    let second_label = second.label
+    let first_ty = first.ty
+    let second_ty = second.ty
+    let reply = entry.reply
+    let reset_name = reset.variant
+    let reset_reply = reset.reply
+
+    quote {
+        pub type ${contract_name} = ${reply}
+        pub type ${reset_name} = ${reset_reply}
+        pub mod ${message_name} {
+            pub struct ${variant} {
+                pub ${first_label}: ${first_ty},
+                pub ${second_label}: ${second_ty},
+            }
+        }
+    }
+}
+
+mod described with (ParsedEntries)
+
+const INC_SELECTOR: u32 = keccak256_selector(b"inc(uint256)", 12)
+
+#[test]
+fn classic_entry_descriptors_reuse_parsed_positions_names_and_selector() {
+    let inc = described::CounterMsg::Inc { x: 5 }
+    let reply: described::Counter = inc.x
+    let typed: u256 = reply
+    assert(typed == 5)
+    assert(described::COUNTER_SELECTOR == INC_SELECTOR)
+
+    let mix = described::ProbeMsg::Mix { p0: 7, flag: true }
+    let reply: described::Probe = (mix.p0, mix.flag)
+    let typed: (u8, bool) = reply
+    assert(typed.0 == 7 && typed.1)
+    let empty: described::Reset = ()
+}
+
+const DUPLICATE_SELECTOR: [u8; 101] = b"contract Dup {
+        function f(uint x) external {}
+        function f(uint256 y) external {}
+    }"
+const DUPLICATE_VARIANT: [u8; 79] = b"contract Dup { function f(uint8 x) external {} function F(bool y) external {} }"
+const DUPLICATE_PARAMETER: [u8; 56] = b"contract Dup { function f(uint8 x, bool x) external {} }"
+const DUPLICATE_P0: [u8; 55] = b"contract Dup { function f(uint8, bool p0) external {} }"
+const DUPLICATE_P1: [u8; 55] = b"contract Dup { function f(uint8 p1, bool) external {} }"
+const UNSUPPORTED: [u8; 50] = b"contract Dup { function f(Unknown x) external {} }"
+
+const fn entry_error<const N: usize>(_ src: [u8; N]) -> EntryError {
+    let unit = match parse_solidity_unit<N, 64, 16, 8, 2, 4, 2, 2>(src) {
+        Result::Ok(unit) => unit,
+        Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
+    }
+    match describe_entries(src, unit) {
+        Result::Ok(_) => core::panic_with_value(6u8),
+        Result::Err(error) => error,
+    }
+}
+
+const fn check_selector_collision() -> bool {
+    let error = entry_error(DUPLICATE_SELECTOR)
+    let related = require_some(error.related)
+    match error.kind {
+        EntryErrorKind::SelectorCollision(selector) => {
+            selector == keccak256_selector(b"f(uint256)", 10)
+                && span_eq_bytes(DUPLICATE_SELECTOR, related, b"f")
+                && span_eq_bytes(DUPLICATE_SELECTOR, error.span, b"f")
+                && related.start < error.span.start
+        }
+        _ => false,
+    }
+}
+
+const fn check_duplicate_variant() -> bool {
+    let error = entry_error(DUPLICATE_VARIANT)
+    match error.kind {
+        EntryErrorKind::DuplicateVariant => {
+            span_eq_bytes(DUPLICATE_VARIANT, require_some(error.related), b"f")
+                && span_eq_bytes(DUPLICATE_VARIANT, error.span, b"F")
+        }
+        _ => false,
+    }
+}
+
+const fn check_duplicate_parameter<const N: usize, const M: usize>(
+    _ src: [u8; N],
+    _ label: [u8; M],
+    _ related: [u8; 1],
+) -> bool {
+    let error = entry_error(src)
+    match error.kind {
+        EntryErrorKind::DuplicateParameter => {
+            let previous = require_some(error.related)
+            span_eq_bytes(src, error.span, label)
+                && span_eq_bytes(src, previous, related)
+                && previous.start < error.span.start
+        }
+        _ => false,
+    }
+}
+
+const fn check_unsupported() -> bool {
+    let error = entry_error(UNSUPPORTED)
+    match error.kind {
+        EntryErrorKind::Type(QuoteTypeErrorKind::UnsupportedType) => {
+            span_eq_bytes(UNSUPPORTED, error.span, b"Unknown")
+        }
+        _ => false,
+    }
+}
+
+const SELECTOR_COLLISION: bool = check_selector_collision()
+const VARIANT_COLLISION: bool = check_duplicate_variant()
+const PARAMETER_COLLISION: bool = check_duplicate_parameter(DUPLICATE_PARAMETER, b"x", b"x")
+const P0_COLLISION: bool = check_duplicate_parameter(DUPLICATE_P0, b"p0", b"f")
+const P1_COLLISION: bool = check_duplicate_parameter(DUPLICATE_P1, b"p1", b"f")
+const UNSUPPORTED_TYPE: bool = check_unsupported()
+
+#[test]
+fn classic_entry_descriptors_reject_duplicates_and_keep_solidity_spans() {
+    assert(SELECTOR_COLLISION)
+    assert(VARIANT_COLLISION)
+    assert(PARAMETER_COLLISION)
+    assert(P0_COLLISION)
+    assert(P1_COLLISION)
+    assert(UNSUPPORTED_TYPE)
+}
