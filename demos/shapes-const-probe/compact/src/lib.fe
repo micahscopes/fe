@@ -1,3 +1,4 @@
+use structure::field32::babybear_root
 use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
 use structure::{BabyBear31, LimbMul32, Field, NttField, Container, CircuitFft, fft_schedule, pow_size, destinations, same, dft, ramp}
 use structure::{RPow, LPow, Pair, Bush, stages, phase, Layer}
@@ -95,16 +96,19 @@ const B65536: [Layer; 16] = stages<Bush<4>, 16>()
 static_assert(B65536[8].prefix == 256 && B65536[8].suffix == 256)
 static_assert(phase(B65536[8], 65535) == 65025)
 
+const ROOT256: u32 = babybear_root<256>()
+const ROOT65536: u32 = babybear_root<65536>()
+
 // Use the canonical exchange representation at the pass boundary.
 #[cfg(target = "gpu")]
-fn dispatch<const D: usize>(_ layers: [Layer; D]) uses (
+fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32) uses (
     at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) {
     let i = at.global_x() as usize
     let layer = layers[params.load(0) as usize]
     let n = layer.prefix * layer.suffix
     if i < n / 2 {
-        let root = K::primitive_root(n)
+        let root = K::from_rep(canonical)
         let a = K::from_rep(src.load(i)) * pow_size(root, phase(layer, i))
         let b = K::from_rep(src.load(i+n/2)) * pow_size(root, phase(layer, i+n/2))
         let (s,t) = destinations(layer, i)
@@ -117,26 +121,26 @@ fn dispatch<const D: usize>(_ layers: [Layer; D]) uses (
 pub fn b256() uses (
     at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) {
-    dispatch(B256)
+    dispatch(B256, ROOT256)
 }
 
 #[cfg(target = "gpu")]
 pub fn r256() uses (
     at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) {
-    dispatch(R256)
+    dispatch(R256, ROOT256)
 }
 
 #[cfg(target = "gpu")]
 pub fn l256() uses (
     at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) {
-    dispatch(L256)
+    dispatch(L256, ROOT256)
 }
 
 #[cfg(target = "gpu")]
 pub fn b65536() uses (
     at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) {
-    dispatch(B65536)
+    dispatch(B65536, ROOT65536)
 }

@@ -217,3 +217,17 @@ impl<const P: u32, const G: u32, M: MulWide32> NttField for Mont31<P, G, M> {
 pub type F17U32 = Fp16<17, 3>
 /// Modulus 2^31 - 2^27 + 1, generator 31, in Montgomery form; 2-adicity 27.
 pub type BabyBear31<M: MulWide32> = Mont31<2013265921, 31, M>
+
+/// Canonical primitive root for a closed transform size. Only CTFE needs u64.
+pub const fn babybear_root<const N: usize>() -> u32 where N > 0, 2013265920 % N == 0 {
+    let modulus: u64 = 2013265921
+    var root: u64 = 31
+    var exponent: usize = 2013265920 / N
+    var omega: u64 = 1
+    while exponent > 0 {
+        if exponent % 2 == 1 { omega = (omega * root) % modulus }
+        root = (root * root) % modulus
+        exponent = exponent / 2
+    }
+    omega.downcast_truncate()
+}

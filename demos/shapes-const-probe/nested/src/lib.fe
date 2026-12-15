@@ -1,3 +1,4 @@
+use structure::field32::babybear_root
 use structure::field32::Serial
 use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
 use structure::{CircuitFft, Schedule, fft_schedule}
@@ -197,19 +198,7 @@ fn replay<K: Field>(_ graph: Schedule<K, 16, 4, 32>, _ depth: usize, _ input: [K
 
 // Compute the canonical root once. Runtime field operations still use
 // the selected 32-bit provider and the field's own representation conversion.
-const fn root16() -> u32 {
-    let modulus: u64 = 2013265921
-    var root: u64 = 31
-    var exponent: usize = 125829120
-    var omega: u64 = 1
-    while exponent > 0 {
-        if exponent % 2 == 1 { omega = (omega * root) % modulus }
-        root = (root * root) % modulus
-        exponent = exponent / 2
-    }
-    omega.downcast_truncate()
-}
-const ROOT16: u32 = root16()
+const ROOT16: u32 = babybear_root<16>()
 
 // The transform of an impulse at j has ratio root^j in native integer residues.
 fn basis<S: * -> * + Container + CircuitFft, M: MulWide32>(_ cuts: [usize; 3])
