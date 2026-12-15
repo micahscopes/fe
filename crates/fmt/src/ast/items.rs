@@ -1100,7 +1100,9 @@ impl ToDoc for ast::Contract {
                 _ if !in_body => continue,
                 NodeOrToken::Node(node) => {
                     let entry_doc = if let Some(fields) = ast::ContractFields::cast(node.clone()) {
-                        (fields.iter().next().is_some() || has_comment_tokens(fields.syntax()))
+                        (fields.syntax().children().any(|node| {
+                            ast::DeclListElement::<ast::RecordFieldDef>::cast(node).is_some()
+                        }) || has_comment_tokens(fields.syntax()))
                             .then(|| fields.to_doc(ctx))
                     } else if let Some(init) = ast::ContractInit::cast(node.clone()) {
                         Some(init.to_doc(ctx))
