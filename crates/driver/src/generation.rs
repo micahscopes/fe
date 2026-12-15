@@ -888,7 +888,7 @@ fn evaluation_error<'db>(
             *origin,
             "initialize this local before reading it during provider evaluation".into(),
         ),
-        CtfeError::NonConstCall { origin } => (
+        CtfeError::NonConstCall { origin, .. } => (
             *origin,
             "cannot call non-const function in const context".to_string(),
         ),

@@ -37,7 +37,10 @@ use crate::{
             wrapping_pow,
         },
         ty::{
-            const_check::const_effects_supported,
+            const_check::{
+                InstanceEffects, const_closure_parent, const_instance_effects,
+                non_const_implementation,
+            },
             const_ty::{ConstTyData, ConstTyId},
             corelib::{
                 AbortIntrinsic, CtfeExternIntrinsic, MetaExternIntrinsic, NumericExternIntrinsic,
@@ -57,7 +60,7 @@ use crate::{
         },
         semantic::storage_slot_span,
     },
-    hir_def::{ArithBinOp, CompBinOp, EnumVariant, scope_graph::ScopeId},
+    hir_def::{ArithBinOp, CompBinOp, EnumVariant, Func, scope_graph::ScopeId},
     projection::{IndexSource, Projection},
     span::HirOrigin,
 };
@@ -114,6 +117,7 @@ pub enum CtfeError<'db> {
     },
     NonConstCall {
         origin: SemOrigin<'db>,
+        implementation: Option<Func<'db>>,
     },
     InvalidBody {
         origin: SemOrigin<'db>,
@@ -185,6 +189,18 @@ pub enum CtfeError<'db> {
 }
 
 impl<'db> CtfeError<'db> {
+    /// Name the selected trait implementation as well as the call site.
+    pub(super) fn non_const_call(
+        db: &'db dyn HirAnalysisDb,
+        origin: SemOrigin<'db>,
+        func: Func<'db>,
+    ) -> Self {
+        Self::NonConstCall {
+            origin,
+            implementation: non_const_implementation(db, func),
+        }
+    }
+
     /// Whether the root error (through any `CalleeError` chain) is a
     /// recursive-const error.
     pub fn root_is_recursive_const(&self) -> bool {
@@ -1221,8 +1237,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             && func.is_extern(self.db)
         {
             if !func.is_const(self.db) {
-                return Err(CtfeError::NonConstCall { origin }.into());
+                return Err(CtfeError::non_const_call(self.db, origin, func).into());
             }
+            self.admit_instance_effects(instance.key(self.db), origin)?;
             let body = instance
                 .admitted_body(self.db)
                 .map_err(|_| CtfeError::InvalidBody { origin })?;
@@ -1425,11 +1442,32 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     | LocalBinding::ParamPart { .. } => None,
                 })
                 .collect::<Vec<_>>(),
+            // A closure's inputs are its environment, then its parameters.
+            BodyOwner::Closure { def, .. } => body
+                .entry_locals
+                .iter()
+                .filter_map(|local| match body.local(*local)?.source? {
+                    binding @ (LocalBinding::Param {
+                        site: ParamSite::Closure(candidate) | ParamSite::ClosureEnv(candidate),
+                        ..
+                    }
+                    | LocalBinding::ParamPart {
+                        site: ParamSite::Closure(candidate) | ParamSite::ClosureEnv(candidate),
+                        ..
+                    }) if candidate == def => Some((
+                        instance
+                            .key(self.db)
+                            .typed_body(self.db)
+                            .input_index(binding)?,
+                        *local,
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
             BodyOwner::Const(_)
             | BodyOwner::AnonConstBody { .. }
             | BodyOwner::ContractInit { .. }
-            | BodyOwner::ContractRecvArm { .. }
-            | BodyOwner::Closure { .. } => Vec::new(),
+            | BodyOwner::ContractRecvArm { .. } => Vec::new(),
         };
         arg_locals.sort_unstable_by_key(|(idx, _)| *idx);
         if args.len() != arg_locals.len()
@@ -1469,6 +1507,17 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 } if matches!(
                     instance.key(self.db).owner(self.db),
                     BodyOwner::Func(owner, owner_mode) if owner == func && owner_mode == mode
+                ) =>
+                {
+                    Some((idx as u32, *local))
+                }
+                LocalBinding::EffectParam {
+                    site: EffectParamSite::Closure(def),
+                    idx,
+                    ..
+                } if matches!(
+                    instance.key(self.db).owner(self.db),
+                    BodyOwner::Closure { def: owner, .. } if owner == def
                 ) =>
                 {
                     Some((idx as u32, *local))
@@ -1558,31 +1607,73 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         Ok(())
     }
 
+    /// Expand an instance's effect row for this use, and refuse a use whose
+    /// row has a component other than an immutable trait provider. A row that
+    /// still depends on a parameter waits for the instance that runs.
+    fn admit_instance_effects(
+        &self,
+        key: SemanticInstanceKey<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, ()> {
+        match const_instance_effects(self.db, key) {
+            InstanceEffects::Pure | InstanceEffects::ImmutableProviders => Ok(()),
+            InstanceEffects::Unsupported => Err(CtfeError::NotConstEvaluable { origin }.into()),
+            InstanceEffects::Abstract(row) => {
+                let dependency = row
+                    .inst
+                    .args(self.db)
+                    .iter()
+                    .copied()
+                    .chain(row.inst.assoc_type_bindings(self.db).values().copied())
+                    .find(|ty| {
+                        ty.has_param(self.db) || ty.has_var(self.db) || ty.has_projection(self.db)
+                    });
+                if let Some(ty) = dependency {
+                    Err(EvalStop::Blocked(BlockedInfo::new(
+                        ConstDemandKind::CallableSelection,
+                        ConstDependency::Type(ty),
+                        origin,
+                    )))
+                } else {
+                    Err(CtfeError::NotConstEvaluable { origin }.into())
+                }
+            }
+        }
+    }
+
     fn const_evaluable_body(
         &self,
         instance: SemanticInstance<'db>,
         origin: SemOrigin<'db>,
-    ) -> Result<&'body SemanticBody<'db>, CtfeError<'db>> {
+    ) -> EvalResult<'db, &'body SemanticBody<'db>> {
         match instance.key(self.db).owner(self.db) {
             BodyOwner::Func(func, _) if !func.is_const(self.db) => {
-                Err(CtfeError::NonConstCall { origin })
+                Err(CtfeError::non_const_call(self.db, origin, func).into())
             }
-            BodyOwner::Func(func, mode) if !const_effects_supported(self.db, func, mode) => {
-                Err(CtfeError::NotConstEvaluable { origin })
+            BodyOwner::ContractInit { .. } | BodyOwner::ContractRecvArm { .. } => {
+                Err(CtfeError::NotConstEvaluable { origin }.into())
             }
-            BodyOwner::ContractInit { .. }
-            | BodyOwner::ContractRecvArm { .. }
-            | BodyOwner::Closure { .. } => Err(CtfeError::NotConstEvaluable { origin }),
+            BodyOwner::Closure { def, .. } if const_closure_parent(self.db, def).is_none() => {
+                Err(CtfeError::NonConstCall {
+                    origin,
+                    implementation: None,
+                }
+                .into())
+            }
             owner @ (BodyOwner::Func(_, _)
+            | BodyOwner::Closure { .. }
             | BodyOwner::Const(_)
             | BodyOwner::AnonConstBody { .. }) => {
+                if matches!(owner, BodyOwner::Func(..) | BodyOwner::Closure { .. }) {
+                    self.admit_instance_effects(instance.key(self.db), origin)?;
+                }
                 // A body whose typing is part of a cycle is provisional, and
                 // evaluating it is part of that cycle. Refusing it the same way
                 // in every iteration, including when only its admission check
                 // sees the cycle, keeps the cycle named whichever query starts
                 // it.
                 if instance.in_typing_cycle(self.db) {
-                    return Err(CtfeError::TypingCycle { origin });
+                    return Err(CtfeError::TypingCycle { origin }.into());
                 }
                 // An instance that reaches the instance limits recurses
                 // without end, as evaluation past its own limit does.
@@ -1599,11 +1690,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 match body_check(self.db, instance) {
                     SemanticAccessCheckResult::Ok { .. } => Ok(body),
                     // A blocked body's errors are reported upstream.
-                    SemanticAccessCheckResult::Blocked(_) => Err(CtfeError::InvalidBody { origin }),
+                    SemanticAccessCheckResult::Blocked(_) => {
+                        Err(CtfeError::InvalidBody { origin }.into())
+                    }
                     SemanticAccessCheckResult::Err(diagnostic) => Err(CtfeError::BodyCheckFailed {
                         origin: SemOrigin::Body(owner),
                         diagnostic: *diagnostic,
-                    }),
+                    }
+                    .into()),
                 }
             }
         }
@@ -1778,18 +1872,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     .collect::<Vec<_>>();
                 let instance = self.instance_for_key(callee.key);
                 if !effect_args.is_empty() {
-                    let BodyOwner::Func(func, mode) = instance.key(self.db).owner(self.db) else {
-                        return Err(CtfeError::NotConstEvaluable { origin }.into());
-                    };
-                    if !const_effects_supported(self.db, func, mode) {
-                        return Err(CtfeError::NotConstEvaluable { origin }.into());
-                    }
+                    self.admit_instance_effects(instance.key(self.db), origin)?;
                 }
                 if let BodyOwner::Func(func, _) = instance.key(self.db).owner(self.db)
                     && func.is_extern(self.db)
                 {
                     if !func.is_const(self.db) {
-                        return Err(CtfeError::NonConstCall { origin }.into());
+                        return Err(CtfeError::non_const_call(self.db, origin, func).into());
                     }
                     let value_args = self.value_args(args, origin)?;
                     self.record_entered(instance);
@@ -1800,7 +1889,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 if let BodyOwner::Func(func, _) = instance.key(self.db).owner(self.db)
                     && !func.is_const(self.db)
                 {
-                    return Err(CtfeError::NonConstCall { origin }.into());
+                    return Err(CtfeError::non_const_call(self.db, origin, func).into());
                 }
                 match self.eval_instance(instance, args, effects, origin) {
                     Ok(value) => Ok(value),

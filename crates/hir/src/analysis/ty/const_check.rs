@@ -1,31 +1,126 @@
 use crate::analysis::HirAnalysisDb;
+use crate::analysis::semantic::{SemanticInstanceKey, instance::row_expansion_for_key};
 use crate::analysis::ty::diagnostics::{BodyDiag, FuncBodyDiag};
+use crate::analysis::ty::effects::{EffectKeyKind, rows::RowKey};
+use crate::analysis::ty::trait_def::ImplementorOrigin;
 use crate::analysis::ty::trait_resolution::TraitSolveCx;
-use crate::analysis::ty::ty_check::{Callable, EffectParamSite, TypedBody};
-use crate::analysis::ty::ty_def::{BorrowKind, InvalidCause};
+use crate::analysis::ty::ty_check::{BodyOwner, Callable, EffectParamSite, TypedBody};
+use crate::analysis::ty::ty_def::{BorrowKind, ClosureDef, InvalidCause};
 use crate::hir_def::{
     Body, CallableDef, Cond, CondId, Expr, ExprId, Func, Partial, Pat, Stmt, StmtId,
 };
-use crate::semantic::{EffectEnvView, EffectRequirementKey};
+use crate::semantic::{EffectEnvView, EffectRequirement, EffectRequirementKey};
 use crate::span::DynLazySpan;
 
-/// Const transport admits immutable trait dictionaries, not storage providers.
-pub(crate) fn const_effects_supported(
-    db: &dyn HirAnalysisDb,
-    func: Func<'_>,
+fn immutable_trait_provider(requirement: &EffectRequirement<'_>) -> bool {
+    !requirement.is_mut && matches!(requirement.key, EffectRequirementKey::Trait(_))
+}
+
+fn const_declaration_requirement(requirement: &EffectRequirement<'_>) -> bool {
+    !requirement.is_mut
+        && matches!(
+            requirement.key,
+            EffectRequirementKey::Trait(_) | EffectRequirementKey::Row(_)
+        )
+}
+
+/// A declaration may use immutable trait providers and rows that each
+/// instance expands.
+fn const_fn_requirements<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: Func<'db>,
     mode: Option<BorrowKind>,
-) -> bool {
+) -> Option<Vec<EffectRequirement<'db>>> {
     if !func.has_effects(db) {
-        return true;
+        return Some(Vec::new());
     }
     if func.is_extern(db) {
-        return false;
+        return None;
     }
     let requirements = EffectEnvView::new(EffectParamSite::Func(func, mode)).requirements(db);
-    requirements.len() == func.effects(db).data(db).len()
-        && requirements.iter().all(|requirement| {
-            !requirement.is_mut && matches!(requirement.key, EffectRequirementKey::Trait(_))
-        })
+    (requirements.len() == func.effects(db).data(db).len()
+        && requirements.iter().all(const_declaration_requirement))
+    .then_some(requirements)
+}
+
+/// What an instance of a `const fn` needs from its caller, once its rows are
+/// expanded for that instance.
+pub(crate) enum InstanceEffects<'db> {
+    Pure,
+    ImmutableProviders,
+    Unsupported,
+    Abstract(RowKey<'db>),
+}
+
+/// Classify an instance's effects using the same row expansion as call
+/// lowering. A row introduces no slot of its own: each component of its
+/// expansion must be an immutable trait provider.
+pub(crate) fn const_instance_effects<'db>(
+    db: &'db dyn HirAnalysisDb,
+    key: SemanticInstanceKey<'db>,
+) -> InstanceEffects<'db> {
+    let requirements = match key.owner(db) {
+        BodyOwner::Func(func, mode) => const_fn_requirements(db, func, mode),
+        BodyOwner::Closure { def, .. } => {
+            let requirements = EffectEnvView::new(EffectParamSite::Closure(def)).requirements(db);
+            requirements
+                .iter()
+                .all(const_declaration_requirement)
+                .then_some(requirements)
+        }
+        _ => None,
+    };
+    let Some(requirements) = requirements else {
+        return InstanceEffects::Unsupported;
+    };
+    let mut has_providers = requirements.iter().any(immutable_trait_provider);
+    if requirements
+        .iter()
+        .any(|requirement| requirement.key.key_row().is_some())
+    {
+        let expansion = row_expansion_for_key(db, key);
+        if let Some(&(_, row)) = expansion.abstract_rows.first() {
+            return InstanceEffects::Abstract(row);
+        }
+        if !expansion
+            .components
+            .iter()
+            .all(|component| immutable_trait_provider(&component.requirement))
+        {
+            return InstanceEffects::Unsupported;
+        }
+        has_providers |= !expansion.components.is_empty();
+    }
+    if has_providers {
+        InstanceEffects::ImmutableProviders
+    } else {
+        InstanceEffects::Pure
+    }
+}
+
+/// The `const fn` that a closure written in compile-time code belongs to. The
+/// closure is compile-time code, held to the const rules of that function. A
+/// closure of any other owner is not: it is run-time code. A closure nested in
+/// a closure belongs to the nearest owner that is not a closure.
+pub(crate) fn const_closure_parent<'db>(
+    db: &'db dyn HirAnalysisDb,
+    def: ClosureDef<'db>,
+) -> Option<Func<'db>> {
+    match BodyOwner::closure_parent(db, def) {
+        Some(BodyOwner::Func(func, _)) if func.is_const(db) => Some(func),
+        _ => None,
+    }
+}
+
+/// The method to name when a call of `func` is refused as not a `const fn`:
+/// the one a trait call runs, so that the refusal says which implementation
+/// was selected. A call of any other function names no second place.
+pub(crate) fn non_const_implementation<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: Func<'db>,
+) -> Option<Func<'db>> {
+    (func.containing_impl_trait(db).is_some() || func.containing_trait(db).is_some())
+        .then_some(func)
 }
 
 pub(crate) fn check_const_fn_body<'db>(
@@ -38,8 +133,8 @@ pub(crate) fn check_const_fn_body<'db>(
         return Vec::new();
     };
 
-    let mut diags = check_const_body_expressions(db, body, typed_body);
-    if !const_effects_supported(db, func, mode) {
+    let mut diags = ConstFnChecker::run(db, body, typed_body, true).diags;
+    if const_fn_requirements(db, func, mode).is_none() {
         diags.insert(
             0,
             BodyDiag::ConstFnEffectsNotAllowed(func.span().effects().into()).into(),
@@ -54,7 +149,7 @@ pub(crate) fn check_const_body_expressions<'db>(
     body: Body<'db>,
     typed_body: &TypedBody<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
-    ConstFnChecker::run(db, body, typed_body).diags
+    ConstFnChecker::run(db, body, typed_body, false).diags
 }
 
 /// The first call that a constant may not make, as the failure evaluation
@@ -66,23 +161,32 @@ pub(crate) fn const_body_language_failure<'db>(
     body: Body<'db>,
     typed_body: &TypedBody<'db>,
 ) -> Option<InvalidCause<'db>> {
-    ConstFnChecker::run(db, body, typed_body).failure
+    ConstFnChecker::run(db, body, typed_body, false).failure
 }
 
 struct ConstFnChecker<'db, 'a> {
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
     typed_body: &'a TypedBody<'db>,
+    /// Whether closures are checked as part of the body: they are in a
+    /// `const fn`, and refused in a constant initializer or an array length.
+    closures: bool,
     diags: Vec<FuncBodyDiag<'db>>,
     failure: Option<InvalidCause<'db>>,
 }
 
 impl<'db, 'a> ConstFnChecker<'db, 'a> {
-    fn run(db: &'db dyn HirAnalysisDb, body: Body<'db>, typed_body: &'a TypedBody<'db>) -> Self {
+    fn run(
+        db: &'db dyn HirAnalysisDb,
+        body: Body<'db>,
+        typed_body: &'a TypedBody<'db>,
+        closures: bool,
+    ) -> Self {
         let mut checker = Self {
             db,
             body,
             typed_body,
+            closures,
             diags: Vec::new(),
             failure: None,
         };
@@ -103,7 +207,10 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
         site: ExprId,
         callable: &Callable<'db>,
     ) -> bool {
-        let Some(callee) = self.callable_func(callable) else {
+        // A call through a bound or a provider is decided at each compile-time
+        // use that reaches it, against the implementation that use selects;
+        // here only a call whose implementation is decided is judged.
+        let Some(callee) = self.decided_callable_func(callable) else {
             return false;
         };
 
@@ -114,9 +221,13 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
                     primary,
                     callee: callable.callable_def(),
                 },
-                InvalidCause::ConstEvalNonConstCall { body, expr },
+                InvalidCause::ConstEvalNonConstCall {
+                    body,
+                    expr,
+                    implementation: non_const_implementation(self.db, callee),
+                },
             )
-        } else if !const_effects_supported(self.db, callee, callable.mode()) {
+        } else if const_fn_requirements(self.db, callee, callable.mode()).is_none() {
             (
                 BodyDiag::ConstFnEffectfulCall {
                     primary,
@@ -131,19 +242,27 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
         true
     }
 
-    fn callable_func(&self, callable: &Callable<'db>) -> Option<Func<'db>> {
+    /// The function the call runs, when the checker can decide it from the
+    /// call's recorded evidence: the implementation a trait call selects, or
+    /// the callee itself when the call is of no trait method. A trait call
+    /// whose implementation depends on the instance is not decided here.
+    fn decided_callable_func(&self, callable: &Callable<'db>) -> Option<Func<'db>> {
         let CallableDef::Func(func) = callable.callable_def() else {
             return None;
         };
-        if let Some(method) = callable.selected_method(
+        match callable.selected_method(
             self.db,
             TraitSolveCx::new(self.db, self.body.scope())
                 .with_assumptions(self.typed_body.assumptions()),
-        ) && let Some(impl_func) = method.body()
-        {
-            return Some(impl_func);
+        ) {
+            // A generated header still uses the trait declaration until its
+            // members have been prepared.
+            Some(method) if method.declared_only_impl().is_some() => Some(func),
+            Some(method) if matches!(method.origin(self.db), ImplementorOrigin::Assumption) => None,
+            Some(method) => method.body(),
+            None if callable.trait_inst().is_none() => Some(func),
+            None => None,
         }
-        Some(func)
     }
 
     fn check_call_target(&mut self, expr: ExprId) {
@@ -158,7 +277,7 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
         if self.typed_body.call_effect_args(expr).is_some_and(|args| {
             args.iter().any(|arg| {
                 arg.required_mut
-                    || arg.key_kind != super::effects::EffectKeyKind::Trait
+                    || !matches!(arg.key_kind, EffectKeyKind::Trait | EffectKeyKind::Row)
                     || arg.provider.is_some_and(|space| {
                         space != crate::analysis::ty::provider::AddressSpace::Memory
                     })
@@ -252,6 +371,7 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
 
             Expr::Block(stmts, _) => stmts.iter().for_each(|stmt| self.check_stmt(*stmt)),
 
+            Expr::Closure { body, .. } if self.closures => self.check_expr(*body),
             Expr::Closure { .. } => self.push(
                 BodyDiag::ClosureInConstContext {
                     primary: expr.span(self.body).into(),

@@ -247,6 +247,9 @@ impl RequirementFailure<'_> {
                 "constant evaluation exceeded its recursion limit"
             }
             Self::Evaluation(EvaluationStop::RecursiveConst) => "recursive constant evaluation",
+            Self::Evaluation(EvaluationStop::NonConstCall) => {
+                "constant evaluation reached a function that is not a `const fn`"
+            }
             Self::Evaluation(EvaluationStop::BodyCheck(_)) => {
                 "constant evaluation runs a body that fails its analysis"
             }
@@ -3026,13 +3029,26 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             ),
 
-            Self::ConstEvalNonConstCall(span) => primary_diag(
-                Severity::Error,
-                "non-const function call in const context",
-                "calls in const context must be `const fn`",
-                span.resolve(db),
-                error_code,
-            ),
+            Self::ConstEvalNonConstCall {
+                span,
+                implementation,
+            } => {
+                let mut diagnostic = primary_diag(
+                    Severity::Error,
+                    "non-const function call in const context",
+                    "calls in const context must be `const fn`",
+                    span.resolve(db),
+                    error_code,
+                );
+                if let Some(implementation) = implementation {
+                    diagnostic.sub_diagnostics.push(SubDiagnostic::new(
+                        LabelStyle::Secondary,
+                        "this implementation runs here, and it is not a `const fn`".into(),
+                        implementation.resolve(db),
+                    ));
+                }
+                diagnostic
+            }
 
             Self::ConstEvalDivisionByZero(span) => primary_diag(
                 Severity::Error,
@@ -6512,8 +6528,8 @@ impl DiagnosticVoucher for BodyDiag<'_> {
 
             BodyDiag::ClosureInConstContext { primary } => primary_diag(
                 severity,
-                "closures cannot be used in constant contexts",
-                "constant evaluation cannot evaluate a closure",
+                "closures cannot be written in a constant's initializer",
+                "write the closure in a `const fn` that the constant calls",
                 primary.resolve(db),
                 error_code,
             ),
