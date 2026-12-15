@@ -16,3 +16,19 @@ Fe computes the layer descriptions from the actual shape at compile time. One de
 - Run `lean Layer.lean` for the address recovery and local phase identities. They concern the mathematical model.
 - The GPU test `compact_ntt` in `crates/gpu/tests/shapes_matrix.rs` emits validated shaders into FE_GPU_OUT_DIR. It exercises three associations at 256 on the interpreter and software Vulkan. The 65,536-point shader is intended for hardware testing.
 - The DevTools fixture `check.js` accepts a dictionary of those shader sources, a size and a repeat count. It computes independent expectations, checks producer status and the output guard before every dependent pass, and compares every final word. It is measurement infrastructure outside the application. The first round is warmup.
+
+## Reusing and fusing layers
+
+In the test fixture the suffix `@1`, `@2` or `@4` requests a power table and groups that many consecutive binary layers in a pass. No suffix uses a single parameter word and computes the powers on demand. The same Fe entry produces the optional power table when given the reserved command 0xffffffff. Word zero of the table is reserved for the next layer index. When present, the final extra word specifies the local transform size, 4 or 16. The test verifies every power before using it, then checks every pass status before consuming the output.
+
+For local size R, a worker gathers R slots separated by n/R. If g frequencies were complete before this pass, the local slot t·w+q after log₂(w) further layers represents the global slot
+
+    floor((i+t·n/R)/g) · g · w + q·g + i mod g
+
+The next butterfly combines slots separated by R/2 locally and n/2 globally. The two destinations add the new bit to q. See `Layer.fusedStep` for the commuting address calculation. The phase calculation always uses the global address, so the grouping does not alter the tree or its twiddles.
+
+For the 65,536-point bush, suffixes `@gpu` and `@host` request the radix
+selected by Fe CTFE from recorded device or mapped elapsed times. Table
+generation returns the selected radix in the extra word. The harness reads
+that word before dispatch and never overwrites it in these modes. The
+recorded costs are hardware fixtures and do not establish legal bounds.

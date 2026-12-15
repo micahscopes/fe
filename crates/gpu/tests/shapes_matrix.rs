@@ -290,6 +290,34 @@ fn compact_ntt() {
                 values = gpu.output[..256].to_vec();
             }
             assert_eq!(values, want);
+            let invoke = |input: Vec<u32>, params: Vec<u32>, count| {
+                let mut state = StageState {
+                    buffers: BTreeMap::from([(0, input), (1, vec![POISON; 258]), (2, params)]),
+                    global_x: 0,
+                };
+                assert_eq!(
+                    run_dispatch(&stage.module, stage.root, &mut state, count).unwrap(),
+                    Dispatch::Completed
+                );
+                let output = state.buffers.remove(&1).unwrap();
+                assert_eq!(output[257], POISON);
+                output
+            };
+            let table = invoke(input.clone(), vec![u32::MAX], 256);
+            for depth in [1u32, 2, 4] {
+                let mut params = table[..257].to_vec();
+                if depth > 1 {
+                    params.push(1 << depth);
+                }
+                let mut values = input.clone();
+                for layer in (0..8).step_by(depth as usize) {
+                    params[0] = layer;
+                    let output = invoke(values, params.clone(), 256 >> depth);
+                    assert_eq!(output[256], POISON);
+                    values = output[..256].to_vec();
+                }
+                assert_eq!(values, want);
+            }
         }
         if let Some(dir) = common::out_dir() {
             std::fs::create_dir_all(&dir).unwrap();

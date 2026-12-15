@@ -64,3 +64,11 @@ pub const fn destinations(_ layer: Layer, _ i: usize) -> (usize, usize) {
     let sum = (i / g) * (2 * g) + (i % g)
     (sum, sum + g)
 }
+
+// A cut leaves n/r independent transforms. After s layers of one such
+// transform, width=2^s frequency digits have moved to the low side.
+// Local slot t*width+q denotes global slot (i/g+t*stride/g)*g*width+q*g+i%g.
+pub const fn slot_at(_ i: usize, _ stride: usize, _ g: usize, _ width: usize, _ slot: usize) -> usize {
+    let base = i + (slot / width) * stride
+    (base / g) * g * width + (slot % width) * g + (base % g)
+}

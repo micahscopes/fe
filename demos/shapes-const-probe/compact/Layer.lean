@@ -50,3 +50,22 @@ theorem liftPhase (g h r j u inner outer : Nat) (hu : u*h+inner < g)
 end Layer
 #print axioms Layer.recover
 #print axioms Layer.liftPhase
+
+namespace Layer
+
+/-- A local slot t*w+q at width w is global slot j*(g*w)+q*g+u.
+    Moving one bit across the cut commutes with expanding to global slots.
+    This is why a fused layer can keep its private results in a local array. -/
+theorem fusedStep (g w j q u bit : Nat) (hu : u < g) (hq : q < w) :
+    dest (g*w) (j*(g*w)+(q*g+u)) bit =
+    j*(g*(2*w)) + ((q+bit*w)*g+u) := by
+  have small : q*g+u < g*w := by
+    have h := Nat.mul_le_mul_right g hq
+    rw [Nat.succ_mul, Nat.mul_comm w g] at h
+    omega
+  unfold dest
+  rw [(digit _ _ _ small).1, (digit _ _ _ small).2, Nat.add_mul]
+  rw [show 2*(g*w) = g*(2*w) by ac_rfl, show bit*(g*w) = bit*w*g by ac_rfl]
+  omega
+end Layer
+#print axioms Layer.fusedStep

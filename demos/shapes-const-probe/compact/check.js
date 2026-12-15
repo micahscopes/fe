@@ -68,10 +68,14 @@ async function check(shaders, n, repeats) {
             })
             const statusGroup=group(1,[status])
             let layer=command
-            if(name.endsWith('@table')) {
-                layer=buffer(bytes,U.STORAGE|U.COPY_SRC|U.COPY_DST)
+            const mode=name.split('@')[1]
+            const auto=mode==='gpu'||mode==='host'
+            let cut=auto?1:Number(mode||1)
+            if(![1,2,4].includes(cut)) throw Error('invalid cut')
+            if(name.includes('@')) {
+                layer=buffer(bytes+(auto||cut>1?4:0),U.STORAGE|U.COPY_SRC|U.COPY_DST)
                 const t=performance.now()
-                device.queue.writeBuffer(command,0,new Uint32Array([0xffffffff]))
+                device.queue.writeBuffer(command,0,new Uint32Array([mode==='gpu'?0xfffffffe:mode==='host'?0xfffffffd:0xffffffff]))
                 const enc=device.createCommandEncoder()
                 enc.clearBuffer(status)
                 const pass=enc.beginComputePass({timestampWrites:{
@@ -84,6 +88,7 @@ async function check(shaders, n, repeats) {
                 enc.resolveQuerySet(queries,0,2,times,0)
                 enc.copyBufferToBuffer(times,0,read,0,16)
                 enc.copyBufferToBuffer(status,0,read,16,4)
+                if(auto) enc.copyBufferToBuffer(layer,bytes,read,20,4)
                 enc.copyBufferToBuffer(layer,4,read,24,n*4)
                 device.queue.submit([enc.finish()])
                 await read.mapAsync(GPUMapMode.READ)
@@ -91,6 +96,12 @@ async function check(shaders, n, repeats) {
                 const [begin,end]=new BigUint64Array(mapped,0,2)
                 log.setup[name]={ns:Number(end-begin),ms:performance.now()-t}
                 if(new Uint32Array(mapped,16,1)[0]) throw Error(name+' table fault')
+                if(auto) {
+                    const radix=new Uint32Array(mapped,20,1)[0]
+                    if(radix!==4&&radix!==16) throw Error('unexpected planned radix '+radix)
+                    cut=Math.log2(radix)
+                    log.setup[name].cut=cut
+                }
                 const got=new Uint32Array(mapped,24,n)
                 const p=2013265921n
                 let root=1n
@@ -98,8 +109,9 @@ async function check(shaders, n, repeats) {
                 for(let i=0,w=1n;i<n;i++,w=w*root%p)
                     if(got[i]!==Number(w)) throw Error(name+' table entry '+i)
                 read.unmap()
+                if(!auto&&cut>1) device.queue.writeBuffer(layer,bytes,new Uint32Array([1<<cut]))
             }
-            programs.push({pipeline,statusGroup,layer,
+            programs.push({pipeline,statusGroup,layer,cut,
                 groups:[group(0,[data[0],data[1],layer]),group(0,[data[1],data[0],layer])]})
         }
         const guard = 0xdeadbeef
@@ -114,29 +126,29 @@ async function check(shaders, n, repeats) {
             const index=round%inputs.length
             for(let j=0;j<names.length;j++) {
                 const i=(round+j)%names.length,name=names[i]
-                const {pipeline,statusGroup,groups,layer}=programs[i]
+                const {pipeline,statusGroup,groups,layer,cut}=programs[i]
                 const start=performance.now()
                 device.queue.writeBuffer(data[0],0,seed)
                 device.queue.writeBuffer(data[0],0,inputs[index])
                 device.queue.writeBuffer(data[1],0,seed)
                 let ns=0
-                for(let d=0;d<depth;d++) {
+                for(let d=0;d<depth;d+=cut) {
                     device.queue.writeBuffer(layer,0,new Uint32Array([d]))
                     const enc=device.createCommandEncoder()
                     enc.clearBuffer(status)
                     const pass=enc.beginComputePass({timestampWrites:{
                         querySet:queries,beginningOfPassWriteIndex:0,endOfPassWriteIndex:1}})
                     pass.setPipeline(pipeline)
-                    pass.setBindGroup(0,groups[d%2])
+                    pass.setBindGroup(0,groups[(d/cut)%2])
                     pass.setBindGroup(1,statusGroup)
-                    pass.dispatchWorkgroups(Math.ceil(n/128))
+                    pass.dispatchWorkgroups(Math.ceil(n/(64*(1<<cut))))
                     pass.end()
                     enc.resolveQuerySet(queries,0,2,times,0)
                     enc.copyBufferToBuffer(times,0,read,0,16)
                     enc.copyBufferToBuffer(status,0,read,16,4)
-                    const dest=data[1-d%2]
+                    const dest=data[1-(d/cut)%2]
                     enc.copyBufferToBuffer(dest,n*4,read,20,4)
-                    if(d===depth-1) enc.copyBufferToBuffer(dest,0,read,24,n*4)
+                    if(d===depth-cut) enc.copyBufferToBuffer(dest,0,read,24,n*4)
                     device.queue.submit([enc.finish()])
                     await read.mapAsync(GPUMapMode.READ)
                     const mapped=read.getMappedRange()
@@ -145,7 +157,7 @@ async function check(shaders, n, repeats) {
                     const [fault,sentinel]=new Uint32Array(mapped,16,2)
                     if(fault || sentinel!==guard) throw Error(name+' layer '+d+' fault '+fault+' guard '+sentinel)
                     ns+=Number(end-begin)
-                    if(d===depth-1) {
+                    if(d===depth-cut) {
                         const got=new Uint32Array(mapped,24,n)
                         for(let k=0;k<n;k++) if(got[k]!==wants[index][k])
                             throw Error(name+' coefficient '+k+': '+got[k]+' expected '+wants[index][k])
