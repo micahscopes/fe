@@ -4,7 +4,7 @@ use crate::{HirDb, hir_def::TrackedItemId};
 #[derive(Debug, PartialOrd, Ord)]
 pub struct IdentId<'db> {
     pub data: String,
-    receiver_binding: Option<(TrackedItemId<'db>, usize)>,
+    scoped_binding: Option<(TrackedItemId<'db>, usize)>,
 }
 
 impl<'db> IdentId<'db> {
@@ -12,11 +12,11 @@ impl<'db> IdentId<'db> {
         Self::intern(db, data.into(), None)
     }
 
-    pub(crate) fn is_receiver_binding(self, db: &dyn HirDb) -> bool {
-        self.receiver_binding(db).is_some()
+    pub(crate) fn is_scoped_binding(self, db: &dyn HirDb) -> bool {
+        self.scoped_binding(db).is_some()
     }
 
-    pub(crate) fn for_receiver_binding(
+    pub(crate) fn for_scoped_binding(
         db: &'db dyn HirDb,
         label: String,
         receiver: TrackedItemId<'db>,
