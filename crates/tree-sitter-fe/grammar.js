@@ -48,7 +48,7 @@ module.exports = grammar({
   ],
 
   word: $ => $.identifier,
-  inline: $ => [$._quoted_name, $._quote_splice, $._spread_quote_splice],
+  inline: $ => [$._quoted_name, $._quote_splice, $._spread_quote_splice, $._non_mode_type],
 
   supertypes: $ => [
     $._type,
@@ -58,6 +58,13 @@ module.exports = grammar({
   ],
 
   conflicts: $ => [
+    [$._mutable_uses_type, $.mode_type],
+    [$.uses_param, $._type, $.path_segment],
+    [$._uses_list_element, $.tuple_type],
+    [$.uses_param, $._type],
+    [$._match_arm_splice, $.quote_spread_statement],
+    [$.uses_param, $.path_segment],
+    [$._quote_item_splice, $.block],
     [$.record_expression, $._pattern_path],
     [$._pattern_path, $.path],
     [$.where_clause, $._expression, $._condition_atom_no_let],
@@ -445,12 +452,7 @@ module.exports = grammar({
         field('name', choice($.identifier, $.path)),
         optional(seq(
           '{',
-          sepTrailing(choice(
-            // Labeled binding: `a: x` or `a: (x, y)`
-            seq(field('name', $.identifier), ':', field('binding', $._pattern)),
-            $.identifier,
-            $.rest_pattern,
-          ), ','),
+          sepTrailing($._record_pattern_field_element, ','),
           '}',
         )),
       ),
@@ -489,28 +491,26 @@ module.exports = grammar({
       ),
     ),
 
-    uses_param_list: $ => seq(
+    uses_param_list: $ => prec(1, seq(
       '(',
-      sepTrailing($.uses_param, ','),
+      sepTrailing($._uses_list_element, ','),
       ')',
-    ),
+    )),
 
-    uses_param: $ => prec.left(choice(
-      // labeled: `name: Type` or `mut name: Type` or `name: mut Type`
-      // (mode prefix on type handled by mode_type in _type rule)
-      seq(
-        optional(choice('mut', 'mut?', 'ref', 'own')),
+    _uses_list_element: $ => choice($.uses_param, $._spread_quote_splice),
+
+    uses_param: $ => prec.left(seq(
+      optional(seq(
         field('name', choice($._quoted_name, '_')),
         ':',
-        field('type', $._type),
-      ),
-      // unlabeled: `Type` or `mut Type` or `Storage<T>`
-      seq(
-        optional(choice('mut', 'mut?', 'ref', 'own')),
-        field('type', $.path),
-        optional($.generic_arg_list),
-      ),
+      )),
+      field('type', choice(
+        $._non_mode_type,
+        alias($._mutable_uses_type, $.mode_type),
+      )),
     )),
+
+    _mutable_uses_type: $ => seq(field('mode', choice('mut', 'mut?')), field('type', $._type)),
 
     // Trait definition
     trait_definition: $ => seq(
@@ -838,14 +838,15 @@ module.exports = grammar({
 
     // ==================== TYPES ====================
 
-    _type: $ => choice(
+    _type: $ => choice($._non_mode_type, $.mode_type),
+
+    _non_mode_type: $ => choice(
       $.quote_splice,
       $.path_type,
       $.trait_family_type,
       $.tuple_type,
       $.array_type,
       $.pointer_type,
-      $.mode_type,
       $.self_type,
       $.never_type,
       $.qualified_path_type,
@@ -1583,6 +1584,9 @@ module.exports = grammar({
           seq('variants', $._quote_enter, field('body', $.variant_def_list)),
           seq('msg_variants', $._quote_enter, field('body', alias($._msg_variant_list, $.msg_variant_list))),
           seq('recv_arms', $._quote_enter, field('body', alias($._recv_arm_list, $.recv_arm_list))),
+          seq('uses', $._quote_enter, field('body', $.quote_uses_list)),
+          seq('stmts', $._quote_enter, field('body', $.quote_statement_list)),
+          seq('pat_fields', $._quote_enter, field('body', $.quote_pattern_field_list)),
         ),
         $._quote_leave,
       ),
@@ -1591,6 +1595,16 @@ module.exports = grammar({
     quote_param_list: $ => seq('{', sepTrailing($._parameter_list_element, ','), '}'),
 
     quote_type_list: $ => seq('{', sepTrailing(choice($._type, $._spread_quote_splice), ','), '}'),
+
+    quote_uses_list: $ => seq('{', sepTrailing($._uses_list_element, ','), '}'),
+
+    quote_statement_list: $ => seq(
+      '{',
+      repeat(choice($._statement, alias($.quote_spread_statement, $.expression_statement))),
+      '}',
+    ),
+
+    quote_pattern_field_list: $ => seq('{', sepTrailing($._record_pattern_field_element, ','), '}'),
 
     // A quote body that reads only as a pattern, such as `(_, mut y)`, is a
     // pattern. A body that reads both ways is a block, such as `Some(v)` or a
@@ -1761,7 +1775,7 @@ module.exports = grammar({
 
     block: $ => seq(
       '{',
-      repeat(choice($._statement, $._item)),
+      repeat(choice($._statement, $._item, alias($.quote_spread_statement, $.expression_statement))),
       '}',
     ),
 
@@ -1885,9 +1899,11 @@ module.exports = grammar({
       $._pattern_path,
       optional(field('type_arguments', $.generic_arg_list)),
       '{',
-      sepTrailing($.record_pattern_field, ','),
+      sepTrailing($._record_pattern_field_element, ','),
       '}',
     )),
+
+    _record_pattern_field_element: $ => choice($.record_pattern_field, $._spread_quote_splice),
 
     record_pattern_field: $ => choice(
       seq(
@@ -1907,6 +1923,10 @@ module.exports = grammar({
       $.ref_pattern,
       $.var_pattern,
       $.rest_pattern,
+      $.wildcard_pattern,
+      $.literal_pattern,
+      $.tuple_pattern,
+      $.or_pattern,
     ),
 
     or_pattern: $ => prec.left(seq(

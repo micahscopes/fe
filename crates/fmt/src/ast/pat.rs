@@ -142,7 +142,7 @@ impl ToDoc for ast::RecordPatFieldList {
             self.syntax(),
             "{",
             "}",
-            ast::RecordPatField::cast,
+            ast::DeclListElement::<ast::RecordPatField>::cast,
             indent,
             true,
         )
@@ -152,6 +152,9 @@ impl ToDoc for ast::RecordPatFieldList {
 impl ToDoc for ast::RecordPatField {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let alloc = &ctx.alloc;
+        if has_comment_tokens(self.syntax()) {
+            return alloc.text(ctx.snippet(self.syntax().text_range()));
+        }
 
         let hole = self.syntax().children().find_map(ast::QuoteHole::cast);
         if let Some(hole) = hole {
