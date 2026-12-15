@@ -343,3 +343,33 @@ pub fn explicit_reservation_conflict(_ pair: Pair) -> u32 {
         },
     );
 }
+
+#[test]
+fn constant_schedule_projection() {
+    let source = r#"
+struct Plan { layers: [u32; 2], work: u64 }
+const PICK: Plan = Plan { layers: [3, 7], work: 4294967296 }
+const LAYERS: [u32; 2] = PICK.layers
+pub fn projected(_ i: usize) -> u32 { PICK.layers[i] }
+pub fn staged(_ i: usize) -> u32 { LAYERS[i] }
+pub fn score() -> u64 { PICK.work }
+"#;
+    with_source("schedule_projection.fe", source, Target::Gpu, |db, top| {
+        let score = find_func(db, top, "score").unwrap();
+        let err = lower_function(db, score).err().expect("runtime u64 remains unsupported");
+        assert!(err.message.contains("u64"), "{err}");
+        for name in ["staged", "projected"] {
+            let f = find_func(db, top, name).unwrap();
+            let entry = lower_function(db, f).unwrap_or_else(|e| panic!("{name}: {e}"));
+            use fe_gpu::gir::Val;
+            use fe_gpu::interp::{EvalError, run};
+            for (i, expected) in [(0, 3), (1, 7)] {
+                let out = run(&entry.module, entry.root, vec![Val::U32(i)]).unwrap();
+                assert_eq!(out.ret, Some(Val::U32(expected)));
+            }
+            let err = run(&entry.module, entry.root, vec![Val::U32(2)]).unwrap_err();
+            assert_eq!(err, EvalError::Fault(FaultKind::IndexOutOfBounds.code()));
+            wgsl_roundtrip(&entry.module);
+        }
+    });
+}

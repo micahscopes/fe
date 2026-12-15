@@ -1606,6 +1606,13 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 }
             }
         }
+        // Normalization may fold a field projection and retain the original
+        // constant definition. A temporary root can still use that definition
+        // even when no expression or terminator names it directly.
+        let rooted: HashSet<_> = self.body.roots.iter().filter_map(|root| match &root.kind {
+            NRootKind::Temporary { value } => Some(vidx(*value)),
+            _ => None,
+        }).collect();
         // Values.
         for i in 0..self.body.values.len() {
             let ty = self.body.values[i].ty;
@@ -1645,6 +1652,21 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 && self.body.values[i].source.is_some_and(|binding| {
                     matches!(binding, LocalBinding::Local { is_mut: false, .. })
                 });
+            // Only an evaluated, unused aggregate reference can disappear.
+            // Preserve runtime data, checks, drops and every use via a place.
+            let id = NValueId::from_u32(i as u32);
+            if !rooted.contains(&i)
+                && let Some((_, NExpr::Const(c @ SConst::Ref(_)))) = self.body.defining_expr(id)
+                && !self.body.value_is_used_with(id, |expr| {
+                    let mut used = false;
+                    expr.for_each_value_operand(|op| used |= op.value == id);
+                    used
+                })
+                && matches!(self.const_id(c)?.value(db), SemConstValue::Struct { .. })
+            {
+                self.slots[i] = Slot::Erased;
+                continue;
+            }
             let slot = match definition {
                 _ if self.lw.is_erased_value_ty(ty) => Slot::Erased,
                 NValueDefinition::EntryParam { param } => match self.param_of_entry.get(&param) {
