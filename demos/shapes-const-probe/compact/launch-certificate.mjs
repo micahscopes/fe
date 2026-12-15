@@ -101,6 +101,40 @@ function lowerBounds(costs,gap,visible){
     }
     return v
 }
+const arena=4*65536*4+32
+function waves(budget,width){
+    log=[]
+    assert.equal(fe.profile_waves(budget),width)
+    assert.equal(log.length,width?10:0)
+    return Array.from({length:log.length/2},(_,i)=>log.slice(i*2,i*2+2))
+}
+waves(arena-1,0)
+const serial=waves(arena,1), paired=waves(2*arena,2)
+assert.deepEqual(waves(2*arena-1,1),serial)
+assert.deepEqual(waves(3*1024*1024,2),paired)
+const bases=new Map(serial)
+assert.equal(bases.size,5)
+assert.deepEqual([...paired].sort(),[...serial].sort())
+const waits=new Map(Object.values(setup).map(({command,steps})=>[command,1+3*steps.length]))
+function span(list){
+    let sum=0
+    for(let i=0;i<list.length;i+=2)sum+=Math.max(...list.slice(i,i+2).map(([c])=>waits.get(c)))
+    return sum
+}
+function optimum(list){
+    if(!list.length)return 0
+    if(list.length===1)return waits.get(list[0][0])
+    return Math.min(...list.flatMap((a,i)=>list.slice(i+1).map(b=>
+        span([a,b])+optimum(list.filter(x=>x!==a&&x!==b)))))
+}
+assert.equal(span(paired),optimum(serial))
+for(const [c,b] of paired)for(const [d,e] of paired)if(c!==d){
+    assert(b+2*waits.get(c)<e||e+2*waits.get(d)<b)
+    queue('queue_resolve',[b+1,e+1,0,guard,1],0,[])
+    log=[]
+    assert.equal(fe.profile_step(c,0,e,e,0,guard)>>>0,0xffffffff)
+    assert.deepEqual(log,[])
+}
 for(const [entry,name] of Object.entries({cached_private:'cached@measured',cached_visible:'cached@exposed',
         local_private:'b65536@measured',local_visible:'b65536@exposed',rtx_replay:'rtx@replay'})){
     assert(controls.includes(`<option data-entry='${entry}' value='${name}'>`))
@@ -127,7 +161,7 @@ for(const [entry,name] of Object.entries({cached_private:'cached@measured',cache
     assert.deepEqual(traces[name],[...trace,...trace,...trace],entry+" differs from WebGPU calls")
     // Walk the serial driver independently, using the recorded launches
     // and the per-entry CTFE cover as separate oracles.
-    const base=100, end=base+2*(1+traces[name].length)
+    const base=bases.get(command), end=base+2*(1+traces[name].length)
     function drive(ready,word,action,expected,fault=0,sentinel=guard,origin=base){
         log=[]
         assert.equal(fe.profile_step(command,word,origin,ready,fault,sentinel)>>>0,action)

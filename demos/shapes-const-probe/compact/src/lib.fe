@@ -1602,6 +1602,7 @@ pub fn shader_pair(_ command: u32) -> u32 {
 #[unsafe(export)]
 pub fn profile_step(_ command: u32, _ word: u32, _ base: u32, _ ready: u32, _ fault: u32, _ guard: u32) -> u32
     uses (log: mut std::wasm::Log) {
+    if base != profile_base(command) { return browser_plan::REJECT }
     let p = if command == CACHED.command { CACHED }
         else if command == CACHED_VISIBLE.command { CACHED_VISIBLE }
         else if command == LOCAL.command { LOCAL }
@@ -1609,4 +1610,61 @@ pub fn profile_step(_ command: u32, _ word: u32, _ base: u32, _ ready: u32, _ fa
         else if command == REPLAY.command { REPLAY }
         else { return browser_plan::REJECT }
     browser_plan::drive(p, word, base, ready, fault, guard)
+}
+
+// Four vector payloads and 32 bytes of metadata per live profile.
+// Includes staging. This is a logical buffer budget, excluding driver costs.
+const ARENA_BYTES: u32 = 4*4*browser_plan::N+32
+const COMMANDS: [u32; 5] = [CACHED.command, CACHED_VISIBLE.command, LOCAL.command, LOCAL_VISIBLE.command, REPLAY.command]
+const fn submissions(_ p: browser_plan::Plan) -> u32 {
+    let count = 1+browser_plan::VECTORS*p.count
+    assert(count < 64)
+    count
+}
+const JOBS: [u32; 5] = [submissions(CACHED), submissions(CACHED_VISIBLE), submissions(LOCAL), submissions(LOCAL_VISIBLE), submissions(REPLAY)]
+const PAIRS: browser_plan::Waves<5> = browser_plan::waves<5>(JOBS, ARENA_BYTES, 2*ARENA_BYTES)
+static_assert(PAIRS.width == 2 && PAIRS.waits == 51)
+
+fn profile_base(_ command: u32) -> u32 {
+    var i: usize = 0
+    while i < 5 {
+        if COMMANDS[i] == command {
+            let index: u32 = i.downcast_truncate()
+            return 2+128*index
+        }
+        i += 1
+    }
+    0
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn profile_waves(_ budget: u32) -> u32 uses (log: mut std::wasm::Log) {
+    if budget < ARENA_BYTES { return 0 }
+    let paired = budget >= 2*ARENA_BYTES
+    for i in 0..5 {
+        let j = if paired { PAIRS.order[i] } else { i }
+        let command = COMMANDS[j]
+        std::wasm::log_u64(command as u64)
+        std::wasm::log_u64(profile_base(command) as u64)
+    }
+    if paired { 2 } else { 1 }
+}
+
+#[test]
+fn independent_profiles() {
+    let serial = browser_plan::waves<5>(JOBS, ARENA_BYTES, ARENA_BYTES)
+    assert(serial.waits == 86 && serial.width == 1)
+    assert(browser_plan::waves<5>(JOBS, ARENA_BYTES, ARENA_BYTES-1).width == 0)
+    for i in 0..5 {
+        let base = profile_base(COMMANDS[i])
+        assert(base != 0 && base%2 == 0)
+        for j in 0..5 {
+            if i != j {
+                assert(PAIRS.order[i] != PAIRS.order[j])
+                let other = profile_base(COMMANDS[j])
+                assert(base+2*JOBS[i] < other || other+2*JOBS[j] < base)
+            }
+        }
+    }
 }

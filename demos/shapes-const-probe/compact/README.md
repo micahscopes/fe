@@ -520,7 +520,7 @@ session. The final even state refuses to wrap. A rejected promise or
 stale ticket aborts the run and the host destroys the device.
 
 This assumes the host keeps the latest state and one outstanding
-promise per device. Tickets do not prevent a host from replaying an
+promise per arena. Tickets do not prevent a host from replaying an
 old state word. Concurrent actors and device reuse require the wider
 epoch and lease protocol. The native serial_queue test exercises 86
 submissions. Wasm checks cover exhaustion, malformed ranges and stale
@@ -561,7 +561,7 @@ checks the exact five expected option and entry combinations.
 The HTML template supplies document metadata and CSS. The host still
 installs listeners, delivers promises, creates browser objects and
 interprets emitted GPU instructions. The preview remains a standalone
-diagnostic with a serial device session.
+diagnostic with a fresh device session.
 
 ### Driving verification from completed requests
 
@@ -576,6 +576,41 @@ rejects the transition with no commands.
 
 As with the queue bridge, the interpreter must retain the actual base
 and latest state. This serial model does not allow interleaved clients
-on the same queue. The Wasm checker tests each transition against the
+on the same arena. The Wasm checker tests each transition against the
 recorded dispatches and injects invalid replies at every pass. The
 browser trace checks upload order and vector identity separately.
+
+### Scheduling independent profiles
+
+The Fe scheduler consumes the submission counts of the five CTFE plans,
+including setup and every verification vector. Independent profiles
+have separate writable resources and no intermediate publication to one
+another. The only visible result is the complete verified page. Each
+arena reserves 1,048,608 logical buffer bytes, excluding driver memory,
+shared pipelines and Wasm storage. The preview offers 3 MiB. Two arenas
+fit and three exceed the budget by 96 bytes.
+
+For equal reservations and a fixed width, sort jobs by decreasing wait
+count and group consecutive jobs. Among schedules with a join after each
+group, this minimizes the sum of the maximum counts in each group.
+The independent checker exhausts pairings, checks the exact admission
+thresholds and rejects cross-profile tickets. The modeled critical path
+falls from 86 to 51 waits. All 86 submissions still execute. This
+model does not assert that GPU kernels execute simultaneously.
+
+Each command owns a disjoint ticket range for one run. Fe checks the
+base against the command. The host retains the latest state per arena
+and consumes Wasm output synchronously before yielding. On failure it
+drains the current group and suppresses publication and later groups.
+No ticket range is reused before device destruction. This is a bounded
+instance of independent work, without general actor cancellation,
+persistent epochs or shared writable leases.
+
+Run tracePreview(html) to check two in-flight maps and disjoint live
+buffers, checkCrossed(html) to exchange both pending setup replies,
+and checkRefusal(html) for isolated single-arena fault cases.
+timeWaves(html) alternates budgets on fresh devices. The first browser
+run measured 696.3 ms serial and 530.15 ms paired (four samples each,
+median). This includes allocation, uploads, dispatch, mapping, CPU
+verification and cleanup through the validation scope. It excludes
+pipeline creation and rendering. These are page verification timings.

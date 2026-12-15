@@ -192,3 +192,39 @@ pub fn drive(_ p: Plan, _ word: u32, _ base: u32, _ ready: u32, _ fault: u32, _ 
     let _ = send(p, word, pass, fault, guard)
     TRANSFORM
 }
+
+// Equal-size independent arenas. Sort descending and take contiguous
+// waves. The maximum of wave j is at least the (j*width)-th largest
+// job (zero based) when the wave maxima are sorted. This attains it.
+// Cost counts waits on the critical path, not elapsed GPU time.
+pub struct Waves<const K: usize> {
+    pub order: [usize; K],
+    pub width: usize,
+    pub waits: u32,
+}
+
+pub const fn waves<const K: usize>(_ jobs: [u32; K], _ arena: u32, _ budget: u32) -> Waves<K> {
+    assert(arena > 0)
+    let capacity = (budget/arena) as usize
+    let width = if capacity < K { capacity } else { K }
+    var order: [usize; K] = [0; K]
+    var i: usize = 0
+    var waits: u32 = 0
+    while i < K {
+        var j = i
+        while j > 0 && jobs[order[j-1]] < jobs[i] {
+            order[j] = order[j-1]
+            j -= 1
+        }
+        order[j] = i
+        i += 1
+    }
+    if width > 0 {
+        i = 0
+        while i < K {
+            waits += jobs[order[i]]
+            i += width
+        }
+    }
+    Waves { order, width, waits }
+}

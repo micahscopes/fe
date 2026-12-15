@@ -30,18 +30,35 @@ async function runProfiles(assets,options) {
         layout:pipeline.getBindGroupLayout(group),
         entries:buffers.map((buffer,binding)=>({binding,resource:{buffer}}))
     })
-    let queueState=2
+    const budget=3*1024*1024
     const setup={}
     try {
         device.pushErrorScope('validation')
         const ordinary=await Promise.all([compile(assets.base),compile(assets.cached)])
         const replay=await Promise.all([compile(assets.winner),compile(assets.tile)])
+        const profiles=new Map()
         for(const option of options){
             const entry=fe[option.dataset.entry]
             words=[]
             const count=entry(0,-1,0,guard)>>>0
             if(count<1||count>16||words.length!==3) throw Error('Invalid profile.')
             const [command,n,setupGroups]=words
+            if(profiles.has(command))throw Error('Duplicate profile.')
+            profiles.set(command,{command,n,setupGroups,count,option})
+        }
+        words=[]
+        const width=fe.profile_waves(budget)
+        if(!width||words.length!==2*profiles.size)throw Error('Invalid wave plan.')
+        const jobs=[]
+        for(let i=0;i<words.length;i+=2){
+            const profile=profiles.get(words[i])
+            if(!profile)throw Error('Unknown wave member.')
+            profiles.delete(words[i])
+            jobs.push({...profile,base:words[i+1]})
+        }
+        let failed
+        async function run({command,n,setupGroups,count,option,base}){
+            let queueState=base
             const pipelines=[ordinary,replay][fe.shader_pair(command)]
             if(!pipelines)throw Error('Unknown shader pair.')
             const size=n*4, arena=[]
@@ -150,9 +167,10 @@ async function runProfiles(assets,options) {
                     if(verified&&!queueState)throw Error('Invalid queue completion.')
                 }
             }
-            const base=queueState, steps=[]
+            const steps=[]
             let schedule=0, previous={fault:0,sentinel:guard}
             for(;;){
+                if(failed)break
                 words=[]
                 const action=fe.profile_step(command,schedule,base,queueState,
                     previous.fault,previous.sentinel)>>>0
@@ -182,9 +200,19 @@ async function runProfiles(assets,options) {
                 if(radix)put(params,size+4,radix)
                 previous=await launch(id,groups[id][src],extent,dst,vector,publish)
             }
+            if(failed)return
             if(steps.length!==count)throw Error('Incomplete profile.')
             setup[option.value]={command,schedule,steps}
             for(const b of arena)b.destroy()
+        }
+        // Shared Wasm calls and log consumption are synchronous. No view or
+        // log slice survives an await. Drain each wave before releasing the
+        // device, including when another member throws.
+        for(let i=0;i<jobs.length;i+=width){
+            await Promise.all(jobs.slice(i,i+width).map(async job=>{
+                try{await run(job)}catch(error){failed??=error}
+            }))
+            if(failed)throw failed
         }
         const error=await device.popErrorScope()
         if(error)throw error

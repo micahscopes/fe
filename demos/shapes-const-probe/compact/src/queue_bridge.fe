@@ -1,4 +1,4 @@
-// A serial host retains one state word per WebGPU device. The request
+// The host retains one serial state word per profile arena. The request
 // number never wraps. A completion can spend only the pending request.
 use core::meta::{Code, Generate, Item, append, ident}
 use core::result::Result

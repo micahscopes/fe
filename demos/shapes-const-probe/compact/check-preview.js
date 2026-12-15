@@ -68,7 +68,7 @@ async function checkRefusal(html){
         const frame=document.createElement('iframe')
         try{
             if(!html.includes(original))throw Error('missing injection point')
-            frame.srcdoc=html.replace(original,()=>mutant).replace('device.queue.submit(',
+            frame.srcdoc=html.replace('const budget=3*1024*1024','const budget=1500000').replace(original,()=>mutant).replace('device.queue.submit(',
                 'window.submits=(window.submits||0)+1; device.queue.submit(')
             document.body.append(frame)
             for(let t=0;t<100;t++){
@@ -111,9 +111,16 @@ async function tracePreview(html) {
         const bind=(pipeline,group,buffers)=>track({`)
     inject('device.queue.writeBuffer(buffer,offset,Uint32Array.of(value))',
         'observe(buffer,offset,Uint32Array.of(value))')
-    inject('const setup={}', 'const setup={}, traces={}')
-    inject('const entry=fe[option.dataset.entry]',`const trace=traces[option.value]=[]
-            const entry=fe[option.dataset.entry]`)
+    inject('const setup={}', 'const setup={}, traces={}, live=new Set(), pending=new Set();let peak=0')
+    inject('const buffers=[first,second]',`for(const b of arena){
+                if(live.has(b))throw Error('shared mutable buffer')
+                live.add(b)
+            }
+            if(live.size>12)throw Error('arena budget exceeded')
+            const buffers=[first,second]`)
+    inject('for(const b of arena)b.destroy()',`for(const b of arena){live.delete(b);b.destroy()}`)
+    inject('let queueState=base',`const trace=traces[option.value]=[]
+            let queueState=base`)
     inject('const pass=encoder.beginComputePass()',`let used,groupsX
                 const bindings=[]
                 const pass=encoder.beginComputePass()`)
@@ -134,10 +141,13 @@ async function tracePreview(html) {
                     if(from!==expected)throw Error('wrong source offset')
                     encoder.copyBufferToBuffer(source,from,read,to,length)`)
     inject('await read.mapAsync(mode,offset,length)',`
+                if(pending.has(ticket))throw Error('ticket collision')
+                pending.add(ticket)
+                peak=Math.max(peak,pending.size)
                 if(mode!==GPUMapMode.READ||offset!==0||length!==8+bytes||
                     read.mapState!=='unmapped')throw Error('bad map')
                 await read.mapAsync(mode,offset,length)`)
-    inject('read.unmap()',`read.unmap()
+    inject('read.unmap()',`pending.delete(ticket);read.unmap()
                     if(read.mapState!=='unmapped'||queueState!==ticket+1)throw Error('bad release')`)
     inject('if(fe.browser_input(vector)!==n',`if(trace.length!==vector*count)throw Error('bad upload order')
                     if(fe.browser_input(vector)!==n`)
@@ -155,7 +165,7 @@ async function tracePreview(html) {
                     }else if(table!==config || writes.get(table).get(0)!==command ||
                               groupsX!==512 || used!==pipelines[0]) throw Error('bad setup')
                     return {fault,sentinel,value}`)
-    inject('return {draw,setup}', 'window.completed={setup,traces};return {draw,setup}')
+    inject('return {draw,setup}', 'if(peak!==width||pending.size||live.size)throw Error("bad overlap");window.completed={setup,traces};return {draw,setup}')
     const frame=document.createElement('iframe')
     try{
         frame.srcdoc=html
@@ -168,4 +178,51 @@ async function tracePreview(html) {
         }
         throw Error('no completed run')
     }finally{frame.remove()}
+}
+
+// Hold the first two setup replies until both requests are in flight,
+// then exchange their tickets. Neither may authorize another dispatch.
+async function checkCrossed(html){
+    const frame=document.createElement('iframe')
+    try{
+        frame.srcdoc=html.replace('const setup={}',`const setup={}, tickets=[]
+            let release
+            const both=new Promise(r=>release=r)
+            window.submits=0`)
+            .replace('device.queue.submit(', 'window.submits++;tickets.push(ticket);if(tickets.length===2)release();device.queue.submit(')
+            .replace('await read.mapAsync(mode,offset,length)','await read.mapAsync(mode,offset,length);await both')
+            .replace('queue_resolve(queueState,ticket,','queue_resolve(queueState,tickets.find(t=>t!==ticket),')
+            .replace('device.destroy()', 'window.retired=true;device.destroy()')
+        document.body.append(frame)
+        for(let t=0;t<200;t++){
+            await new Promise(resolve=>setTimeout(resolve,50))
+            const w=frame.contentWindow, doc=frame.contentDocument
+            if(!w.retired)continue
+            if(w.submits!==2||!doc.querySelector('#status').textContent.includes('Stale map reply')||
+                !doc.querySelector('form').hidden||doc.querySelector('article').children.length)
+                throw Error('unexpected crossed reply outcome')
+            return w.submits
+        }
+        throw Error('crossed reply timeout')
+    }finally{frame.remove()}
+}
+
+// Fresh device per sample. Exclude module compilation and page rendering.
+async function timeWaves(html){
+    const results=[]
+    for(const width of [1,2,2,1,1,2,2,1]){
+        const frame=document.createElement('iframe')
+        try{
+            frame.srcdoc=html.replace('const budget=3*1024*1024','const budget='+width*1500000)
+                .replace('const profiles=new Map()', 'const started=performance.now();const profiles=new Map()')
+                .replace('return {draw,setup}', 'window.elapsed=performance.now()-started;return {draw,setup}')
+            document.body.append(frame)
+            for(let t=0;t<240&&!frame.contentWindow.elapsed;t++){
+                await new Promise(resolve=>setTimeout(resolve,50))
+            }
+            if(!frame.contentWindow.elapsed)throw Error('missing sample')
+            results.push([width,frame.contentWindow.elapsed])
+        }finally{frame.remove()}
+    }
+    return results
 }
