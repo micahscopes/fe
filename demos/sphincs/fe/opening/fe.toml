@@ -1,0 +1,8 @@
+[ingot]
+name = "sphincs_opening"
+version = "0.1.0"
+
+[dependencies]
+structure = { path = "../../../../ingots/structure" }
+sphincs_tree = { path = "../tree" }
+chains = { path = "../chains" }

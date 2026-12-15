@@ -1,0 +1,60 @@
+//! Interpret a binary shape with the real labelled hash instead of a test algebra.
+use core::{Copy, Default}
+use core::num::IntDowncast
+use structure::{Pair, RPow, from_array}
+use sphincs_tree::{Node, root, open, climb}
+use chains::{Digest, TreeId, NodeLabel, hash_node}
+
+struct Value { bytes: Digest }
+impl Copy for Value {}
+impl Default for Value {
+    fn default() -> Self { Value { bytes: [0; 18] } }
+}
+
+type Eight = RPow<Pair, 3>
+struct PublicTree {}
+impl Node<Value> for PublicTree {
+    fn node(_ height: usize, _ position: u64, _ children: own Pair<Value>) -> Value {
+        let seed: Digest = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]
+        let label = NodeLabel::Tree {
+            layer: 1,
+            tree: TreeId { high: 0x01020304, low: 0x05060708 },
+            height: height.downcast().unwrap(),
+            index: position.downcast().unwrap(),
+        }
+        let left = children.a.bytes
+        Value { bytes: hash_node(ref seed, label, ref left, children.b.bytes) }
+    }
+}
+
+fn same(_ x: Value, _ y: Value) -> bool {
+    for i in 0..18 {
+        if x.bytes[i] != y.bytes[i] { return false }
+    }
+    true
+}
+
+#[test]
+fn opening_agrees_with_labelled_fold() {
+    // Independent bottom-up reference at a6d1db6, layer 1, subtree 5.
+    let expected = Value { bytes: [
+        0x2f,0x74,0xc9,0x48,0x16,0x7f,0x1d,0xed,0x84,
+        0x08,0x96,0xbb,0x8d,0x66,0xf7,0x73,0x72,0x6a,
+    ] }
+    var leaves = [Value::default(); 8]
+    for i in 0..8 {
+        let digit: u8 = (i + 1).downcast().unwrap()
+        leaves[i] = Value { bytes: [digit; 18] }
+    }
+    let tree = from_array<Eight, Value, 8>(leaves)
+    assert(same(root<Eight, PublicTree, Value>(tree, 5).unwrap(), expected))
+    for i in 0..8 {
+        let index: u64 = i.downcast().unwrap()
+        let proof = open<Eight, PublicTree, Value, 3>(tree, 5, index).unwrap()
+        assert(same(proof.leaf, leaves[i]))
+        let result = climb<PublicTree, Value, 3>(3, 5, index, proof.leaf, proof.siblings).unwrap()
+        assert(same(result, expected))
+        let swapped = [proof.siblings[1], proof.siblings[0], proof.siblings[2]]
+        assert(!same(climb<PublicTree, Value, 3>(3, 5, index, proof.leaf, swapped).unwrap(), expected))
+    }
+}
