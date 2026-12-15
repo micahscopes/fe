@@ -1,0 +1,12 @@
+use core::meta::{Code, Generate, Item}
+
+pub struct AssertProvider<const VALID: bool> {}
+
+impl<const VALID: bool> Generate for AssertProvider<VALID> {
+    const fn generate() -> Code<Item> {
+        core::assert(VALID)
+        quote { pub fn admitted() {} }
+    }
+}
+
+pub mod refused with (AssertProvider<false>)
