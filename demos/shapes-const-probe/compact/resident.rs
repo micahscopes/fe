@@ -21,7 +21,12 @@ fn main() {
         ..Default::default()
     }))
     .unwrap();
-    for (name, n) in [("b65536", 65536u32), ("mixed22", 1 << 22)] {
+    for (name, n) in [
+        ("b65536", 65536u32),
+        ("mixed18", 1 << 18),
+        ("mixed20", 1 << 20),
+        ("mixed22", 1 << 22),
+    ] {
         let code = std::fs::read_to_string(format!("{dir}/{name}.wgsl")).unwrap();
         // Diagnostic control only. Change just the provider body, leaving
         // the Fe schedule, field reduction and dispatch protocol intact.
@@ -102,10 +107,6 @@ fn main() {
         let cmd = storage(4);
         let flags: Vec<_> = (0..=n.ilog2()).map(|_| storage(4)).collect();
         let status: Vec<_> = flags.iter().map(|f| group(1, &[f])).collect();
-        let groups = [
-            group(0, &[&x[0], &x[1], &params]),
-            group(0, &[&x[1], &x[0], &params]),
-        ];
         let queries = d.create_query_set(&QuerySetDescriptor {
             label: None,
             ty: QueryType::Timestamp,
@@ -127,12 +128,27 @@ fn main() {
         for i in 0..n.ilog2() {
             q.write_buffer(&layers, 4 * i as u64, &i.to_le_bytes());
         }
-        for cut in [2u32, 4] {
+        for cut in [1u32, 2, 4] {
             if n.ilog2() % cut != 0 {
                 continue;
             }
             let passes = n.ilog2() / cut;
-            q.write_buffer(&params, size + 4, &(1u32 << cut).to_le_bytes());
+            // A table without a final radix word selects the unfused path.
+            let params = if cut == 1 {
+                let short = storage(size + 4);
+                let mut enc = d.create_command_encoder(&Default::default());
+                enc.copy_buffer_to_buffer(&params, 0, &short, 0, size + 4);
+                q.submit([enc.finish()]);
+                short
+            } else {
+                q.write_buffer(&params, size + 4, &(1u32 << cut).to_le_bytes());
+                params.clone()
+            };
+            let groups = [
+                group(0, &[&x[0], &x[1], &params]),
+                group(0, &[&x[1], &x[0], &params]),
+            ];
+
             for round in 0..=10 {
                 let mut input = vec![1u32; n as usize];
                 if round == 0 {
