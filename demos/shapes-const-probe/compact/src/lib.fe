@@ -119,17 +119,57 @@ static_assert(phase(B65536[8], 65535) == 65025)
 const ROOT256: u32 = babybear_root<256>()
 const ROOT65536: u32 = babybear_root<65536>()
 
-// Hardware fixtures only. Warm full-transform medians, nanoseconds.
-// The arrays are ordered by depth, with zero for unmeasured cuts.
-const BUSH_DEVICE: [u32; 16] = [2366380, 2212993, 0, 2817206, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-const BUSH_MAPPED: [u32; 16] = [61800000, 32350000, 0, 18250000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-static_assert(profiled_depth<16>(16, BUSH_DEVICE, 0) == 2)
-static_assert(profiled_depth<16>(16, BUSH_MAPPED, 0) == 4)
-static_assert(profiled_depth<16>(4, BUSH_MAPPED, 0) == 2)
-static_assert(profiled_depth<16>(1, BUSH_MAPPED, 0) == 0)
+// Full transform medians in ns, shared RTX 5090 Vulkan and Radeon 780M
+// WebGPU. Zero means unmeasured. Capacity and divisibility determine
+// legality independently of this cost table.
+struct Choices { gpu: u32, host: u32, vulkan: u32 }
 
-const DEVICE_RADIX: u32 = (1 << profiled_depth<16>(16, BUSH_DEVICE, 0)).downcast_truncate()
-const MAPPED_RADIX: u32 = (1 << profiled_depth<16>(16, BUSH_MAPPED, 0)).downcast_truncate()
+const fn choose<const D: usize>(_ times: [u32; 3]) -> u32 {
+    var profile: [u32; D] = [0; D]
+    profile[0] = times[0]
+    profile[1] = times[1]
+    profile[3] = times[2]
+    let cut = profiled_depth<D>(16, profile, 0)
+    assert(cut != 0)
+    (1 << cut).downcast_truncate()
+}
+
+const fn choices<const D: usize>() -> Choices {
+    if D == 16 {
+        Choices {
+            gpu: choose<D>([902994, 1015646, 1261427]),
+            host: choose<D>([4850000, 4400000, 4250000]),
+            vulkan: choose<D>([138576, 99552, 169056]),
+        }
+    } else if D == 18 {
+        Choices {
+            gpu: choose<D>([2715476, 3354694, 0]),
+            host: choose<D>([8500000, 9750000, 0]),
+            vulkan: choose<D>([182704, 137440, 0]),
+        }
+    } else if D == 20 {
+        Choices {
+            gpu: choose<D>([10231098, 13441641, 12484645]),
+            host: choose<D>([27250000, 27700000, 28350000]),
+            vulkan: choose<D>([372336, 286720, 288000]),
+        }
+    } else if D == 22 {
+        Choices {
+            gpu: choose<D>([45956952, 58197138, 0]),
+            host: choose<D>([97100000, 112300000, 0]),
+            vulkan: choose<D>([1021808, 879728, 0]),
+        }
+    } else { Choices { gpu: 0, host: 0, vulkan: 0 } }
+}
+
+const POLICY8: Choices = choices<8>()
+const POLICY16: Choices = choices<16>()
+const POLICY18: Choices = choices<18>()
+const POLICY20: Choices = choices<20>()
+const POLICY22: Choices = choices<22>()
+static_assert(choices<16>().gpu == 2 && choices<16>().host == 16)
+static_assert(choices<22>().gpu == 2 && choices<22>().vulkan == 4)
+static_assert(choose<18>([10, 9, 1]) == 4)
 
 // The optional table is produced once by the same Fe entry. Its first word
 // is the current layer and its remaining words are powers in Montgomery form.
@@ -177,17 +217,18 @@ fn fused<const D: usize, const R: usize>(_ layers: [Layer; D], _ start: usize, _
 
 // Use the canonical exchange representation at the pass boundary.
 #[cfg(target = "gpu")]
-fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32) uses (
+fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32, _ policy: Choices) uses (
     at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) {
     let i = at.global_x() as usize
     let op = params.load(0)
     let n: usize = 1 << D
     let root = K::from_rep(canonical)
-    if op == 0xffffffff || op == 0xfffffffe || op == 0xfffffffd {
+    if op == 0xffffffff || op == 0xfffffffe || op == 0xfffffffd || op == 0xfffffffc {
         if op != 0xffffffff && i == 0 {
-            assert(n == 65536)
-            let radix = if op == 0xfffffffe { DEVICE_RADIX } else { MAPPED_RADIX }
+            let radix = if op == 0xfffffffe { policy.gpu }
+                else if op == 0xfffffffd { policy.host } else { policy.vulkan }
+            assert(radix != 0)
             dst.store(n+1, radix)
         }
         // A primitive even-order root has w^(n/2) = -1. One lane
@@ -197,20 +238,22 @@ fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32) uses (
             dst.store(i + 1, power.residue())
             dst.store(i + 1 + n/2, (K::zero() - power).residue())
         }
-    } else if params.len() == n + 2 {
-        let radix = params.load(n+1)
-        if radix == 4 { fused<D, 4>(layers, op as usize, i, root) }
+    } else {
+        let radix = if params.len() == n + 2 { params.load(n+1) } else { 2 }
+        if radix == 2 {
+            if i < n / 2 {
+                let layer = layers[op as usize]
+                let a = K::from_residue(src.load(i)) * factor(root, phase(layer, i))
+                let b = K::from_residue(src.load(i+n/2)) * factor(root, phase(layer, i+n/2))
+                let (s,t) = destinations(layer, i)
+                dst.store(s, (a + b).residue())
+                dst.store(t, (a - b).residue())
+            }
+        } else if radix == 4 { fused<D, 4>(layers, op as usize, i, root) }
         else {
             assert(radix == 16)
             fused<D, 16>(layers, op as usize, i, root)
         }
-    } else if i < n / 2 {
-        let layer = layers[op as usize]
-        let a = K::from_residue(src.load(i)) * factor(root, phase(layer, i))
-        let b = K::from_residue(src.load(i+n/2)) * factor(root, phase(layer, i+n/2))
-        let (s,t) = destinations(layer, i)
-        dst.store(s, (a + b).residue())
-        dst.store(t, (a - b).residue())
     }
 }
 
@@ -218,28 +261,28 @@ fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32) uses (
 pub fn b256() uses (
     at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) {
-    dispatch(B256, ROOT256)
+    dispatch(B256, ROOT256, POLICY8)
 }
 
 #[cfg(target = "gpu")]
 pub fn r256() uses (
     at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) {
-    dispatch(R256, ROOT256)
+    dispatch(R256, ROOT256, POLICY8)
 }
 
 #[cfg(target = "gpu")]
 pub fn l256() uses (
     at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) {
-    dispatch(L256, ROOT256)
+    dispatch(L256, ROOT256, POLICY8)
 }
 
 #[cfg(target = "gpu")]
 pub fn b65536() uses (
     at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) {
-    dispatch(B65536, ROOT65536)
+    dispatch(B65536, ROOT65536, POLICY16)
 }
 
 // Hold the first sixteen binary coordinates fixed across the sweep.
@@ -251,7 +294,7 @@ const ROOT18: u32 = babybear_root<262144>()
 pub fn mixed18() uses (
     at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) {
-    dispatch(MIXED18, ROOT18)
+    dispatch(MIXED18, ROOT18, POLICY18)
 }
 
 type Mixed20 = Comp<Bush<4>, RPow<Pair, 4>>
@@ -261,7 +304,7 @@ const ROOT20: u32 = babybear_root<1048576>()
 pub fn mixed20() uses (
     at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) {
-    dispatch(MIXED20, ROOT20)
+    dispatch(MIXED20, ROOT20, POLICY20)
 }
 
 type Mixed22 = Comp<Bush<4>, RPow<Pair, 6>>
@@ -271,5 +314,5 @@ const ROOT22: u32 = babybear_root<4194304>()
 pub fn mixed22() uses (
     at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) {
-    dispatch(MIXED22, ROOT22)
+    dispatch(MIXED22, ROOT22, POLICY22)
 }

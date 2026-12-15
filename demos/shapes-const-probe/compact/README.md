@@ -15,11 +15,11 @@ Fe computes the layer descriptions from the actual shape at compile time. One de
 - Run `fe test --backend native -O 0` on this ingot. The 16-point check tracks intermediate slot renamings and compares every ordered edge and weight against the original labelled computation. Both input and output must be in natural order. Larger checks compare with direct sums.
 - Run `lean Layer.lean` for the address recovery and local phase identities. They concern the mathematical model.
 - The GPU test `compact_ntt` in `crates/gpu/tests/shapes_matrix.rs` emits validated shaders into FE_GPU_OUT_DIR. It exercises three associations at 256 on the interpreter and software Vulkan. The 65,536-point shader is intended for hardware testing.
-- The DevTools fixture `check.js` accepts a dictionary of those shader sources, a size and a repeat count. It computes independent expectations, checks producer status and the output guard before every dependent pass, and compares every final word. It is measurement infrastructure outside the application. The first round is warmup.
+- The DevTools fixture `check.js` accepts a dictionary of those shader sources, a size and a repeat count. It computes independent expectations, records producer status and the output guard at every pass, and compares every final word. It is measurement infrastructure outside the application. The first round is warmup.
 
 ## Reusing and fusing layers
 
-In the test fixture the suffix `@1`, `@2` or `@4` requests a power table and groups that many consecutive binary layers in a pass. No suffix uses a single parameter word and computes the powers on demand. The same Fe entry produces the optional power table when given the reserved command 0xffffffff. Word zero of the table is reserved for the next layer index. When present, the final extra word specifies the local transform size, 4 or 16. The test verifies every power before using it, then checks every pass status before consuming the output.
+In the test fixture the suffix `@1`, `@2` or `@4` requests a power table and groups that many consecutive binary layers in a pass. No suffix uses a single parameter word and computes the powers on demand. The same Fe entry produces the optional power table when given the reserved command 0xffffffff. Word zero of the table is reserved for the next layer index. When present, the final extra word specifies the local transform size, 2, 4 or 16. The test verifies every power before using it, then checks every pass status before publishing the output. Resident mode submits all passes together and snapshots each guard and fault before reusing buffers. Intermediate results stay private.
 
 For local size R, a worker gathers R slots separated by n/R. If g frequencies were complete before this pass, the local slot t·w+q after log₂(w) further layers represents the global slot
 
@@ -27,8 +27,13 @@ For local size R, a worker gathers R slots separated by n/R. If g frequencies we
 
 The next butterfly combines slots separated by R/2 locally and n/2 globally. The two destinations add the new bit to q. See `Layer.fusedStep` for the commuting address calculation. The phase calculation always uses the global address, so the grouping does not alter the tree or its twiddles.
 
-For the 65,536-point bush, suffixes `@gpu` and `@host` request the radix
-selected by Fe CTFE from recorded device or mapped elapsed times. Table
-generation returns the selected radix in the extra word. The harness reads
-that word before dispatch and never overwrites it in these modes. The
-recorded costs are hardware fixtures and do not establish legal bounds.
+For depths 16, 18, 20 and 22, the WebGPU suffixes `@gpu` and `@host`
+request the radix selected by Fe CTFE using the Radeon 780M device span or
+elapsed time. The native `resident.rs` fixture accepts `planned` after the
+shader directory to request the RTX 5090 profile. In each case the host
+reads the selected radix from the table before dispatch and does not
+overwrite it. The costs are recorded medians for one submission, in ns.
+The profile inputs are full-transform costs at one, two and four layers
+per dispatch. A zero marks missing evidence. Capacity and divisibility
+filter candidates before ranking. These are explicit hardware fixtures,
+with no runtime device detection or claim that a choice stays optimal.

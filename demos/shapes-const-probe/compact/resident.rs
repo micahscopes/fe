@@ -5,6 +5,7 @@ fn main() {
     let dir = std::env::args().nth(1).unwrap();
     let wide = std::env::args().nth(2).as_deref() == Some("wide");
     let bounded = std::env::args().nth(2).as_deref() == Some("bounded");
+    let planned = std::env::args().nth(2).as_deref() == Some("planned");
     let instance = Instance::new(InstanceDescriptor::new_without_display_handle());
     let a = pollster::block_on(instance.enumerate_adapters(Backends::VULKAN))
         .into_iter()
@@ -114,7 +115,8 @@ fn main() {
         });
         let resolve = buf(256, BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC);
         let read = buf(size + 256, BufferUsages::COPY_DST | BufferUsages::MAP_READ);
-        q.write_buffer(&cmd, 0, &u32::MAX.to_le_bytes());
+        let command = if planned { 0xfffffffcu32 } else { u32::MAX };
+        q.write_buffer(&cmd, 0, &command.to_le_bytes());
         let mut enc = d.create_command_encoder(&Default::default());
         {
             let mut p = enc.begin_compute_pass(&Default::default());
@@ -123,18 +125,37 @@ fn main() {
             p.set_bind_group(1, &status[0], &[]);
             p.dispatch_workgroups(n / 128, 1, 1);
         }
+        if planned {
+            enc.copy_buffer_to_buffer(&params, size + 4, &read, 0, 4);
+            enc.copy_buffer_to_buffer(&flags[0], 0, &read, 4, 4);
+        }
         q.submit([enc.finish()]);
+        let cuts = if planned {
+            read.slice(..).map_async(MapMode::Read, |r| r.unwrap());
+            d.poll(PollType::wait_indefinitely()).unwrap();
+            let view = read.slice(..).get_mapped_range();
+            assert_eq!(&view[4..8], &[0; 4]);
+            let radix = u32::from_le_bytes(view[..4].try_into().unwrap());
+            drop(view);
+            read.unmap();
+            assert!(matches!(radix, 2 | 4 | 16) && n.ilog2() % radix.ilog2() == 0);
+            vec![radix.ilog2()]
+        } else {
+            vec![1, 2, 4]
+        };
         let layers = storage(4 * n.ilog2() as u64);
         for i in 0..n.ilog2() {
             q.write_buffer(&layers, 4 * i as u64, &i.to_le_bytes());
         }
-        for cut in [1u32, 2, 4] {
+        for cut in cuts {
             if n.ilog2() % cut != 0 {
                 continue;
             }
             let passes = n.ilog2() / cut;
             // A table without a final radix word selects the unfused path.
-            let params = if cut == 1 {
+            let params = if planned {
+                params.clone()
+            } else if cut == 1 {
                 let short = storage(size + 4);
                 let mut enc = d.create_command_encoder(&Default::default());
                 enc.copy_buffer_to_buffer(&params, 0, &short, 0, size + 4);

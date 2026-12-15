@@ -119,7 +119,7 @@ async function check(shaders, n, repeats, scaling=false, resident=false) {
                 if(new Uint32Array(mapped,16,1)[0]) throw Error(name+' table fault')
                 if(auto) {
                     const radix=new Uint32Array(mapped,20,1)[0]
-                    if((radix!==4&&radix!==16)||depth%Math.log2(radix)) throw Error('unexpected planned radix '+radix)
+                    if((radix!==2&&radix!==4&&radix!==16)||depth%Math.log2(radix)) throw Error('unexpected planned radix '+radix)
                     cut=Math.log2(radix)
                     log.setup[name].cut=cut
                 }
