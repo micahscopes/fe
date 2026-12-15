@@ -249,3 +249,36 @@ fn failed_assertion() {
         .collect();
     assert_eq!(check("assert_positive", cases), 1);
 }
+
+#[test]
+fn bounded_products_preserve_faults() {
+    let pairs = || u32_pairs(9901);
+    assert_eq!(
+        bin_u32("halves", pairs(), |a, b| Ok(u((a & 65535) * (b >> 16)))),
+        0
+    );
+    assert!(
+        bin_u32("wider", pairs(), |a, b| overflow(
+            (a & 131071).checked_mul(b >> 16),
+            u
+        )) > 0
+    );
+    assert!(
+        bin_u32("changed", pairs(), |a, b| overflow(
+            a.checked_mul(b >> 16),
+            u
+        )) > 0
+    );
+    assert!(
+        bin_u32("prior_div", pairs(), |a, b| {
+            let x = a.checked_div(b).ok_or(FaultKind::DivisionByZero)?;
+            Ok(u((x & 65535) * (b >> 16)))
+        }) > 0
+    );
+    with_fixture("fault_ops.fe", |db, top| {
+        let f = find_func(db, top, "halves").unwrap();
+        let lowered = lower_function(db, f).unwrap();
+        let (shader, _) = wgsl_roundtrip(&lowered.module);
+        assert!(!shader.contains(" / "), "{shader}");
+    });
+}

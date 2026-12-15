@@ -41,3 +41,19 @@ pub fn assert_positive(_ a: u32) -> u32 {
     assert!(a > 0)
     a
 }
+
+pub fn halves(_ a: u32, _ b: u32) -> u32 {
+    let lo = a & 65535
+    let hi = b >> 16
+    lo * hi
+}
+pub fn wider(_ a: u32, _ b: u32) -> u32 { (a & 131071) * (b >> 16) }
+pub fn changed(_ a: u32, _ b: u32) -> u32 {
+    var x = a & 65535
+    if a > 65535 { x = a }
+    x * (b >> 16)
+}
+pub fn prior_div(_ a: u32, _ b: u32) -> u32 {
+    let x = (a / b) & 65535
+    x * (b >> 16)
+}

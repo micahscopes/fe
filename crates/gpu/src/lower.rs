@@ -1303,6 +1303,50 @@ struct FnLower<'a, 'db> {
     temps: usize,
 }
 
+/// Conservative upper bound for a u32 operand in the current straight-line
+/// prefix. A constant mask clears bits and a logical shift discards them.
+/// Only follow whole-local copies. Never cross a call (including a by-ref
+/// write), projection, branch, fault or loop. Unknown is the full range.
+fn unsigned_ceiling<'a>(mut e: &'a Expr, prefix: &'a [Stmt]) -> u32 {
+    for stmt in prefix.iter().rev().take(64).map(Some).chain([None]) {
+        let local = match e {
+            Expr::ConstU32(n) => return *n,
+            Expr::Binary(BinOp::And, a, b) => {
+                return match (&**a, &**b) {
+                    (Expr::ConstU32(mask), _) | (_, Expr::ConstU32(mask)) => *mask,
+                    _ => u32::MAX,
+                };
+            }
+            Expr::Binary(BinOp::Shr, _, count) => {
+                return match &**count {
+                    Expr::ConstU32(c) if *c < 32 => u32::MAX >> c,
+                    _ => u32::MAX,
+                };
+            }
+            Expr::Read(Place {
+                var: Var::Local(i),
+                path,
+            }) if path.is_empty() => *i,
+            _ => break,
+        };
+        let Some(Stmt::Assign { place, value }) = stmt else {
+            break;
+        };
+        if !place.path.is_empty() {
+            break;
+        }
+        let mut call = false;
+        visit_expr(value, &mut |x| call |= matches!(x, Expr::Call { .. }));
+        if call {
+            break;
+        }
+        if place.var == Var::Local(local) {
+            e = value;
+        }
+    }
+    u32::MAX
+}
+
 impl<'a, 'db> FnLower<'a, 'db> {
     fn db(&self) -> &'db dyn SpannedHirAnalysisDb {
         self.lw.db
@@ -2822,6 +2866,17 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 };
                 if !checked {
                     return Ok(self.wrap(num, Expr::bin(g, a, b)));
+                }
+                // Keep both operands and their evaluation order. Only the
+                // impossible overflow edge disappears, never an earlier fault.
+                if num.kind == U32
+                    && num.bits == 32
+                    && matches!(op, PrimOp::Mul)
+                    && unsigned_ceiling(&a, out)
+                        .checked_mul(unsigned_ceiling(&b, out))
+                        .is_some()
+                {
+                    return Ok(Expr::bin(g, a, b));
                 }
                 // checked: the wrapping operation plus a test that leads to a fault
                 let t = tmp_for(self);
