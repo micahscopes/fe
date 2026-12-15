@@ -562,3 +562,20 @@ The HTML template supplies document metadata and CSS. The host still
 installs listeners, delivers promises, creates browser objects and
 interprets emitted GPU instructions. The preview remains a standalone
 diagnostic with a serial device session.
+
+### Driving verification from completed requests
+
+For each selected profile the host retains the queue state at entry.
+The Fe profile_step export derives the number of successful submissions
+from the difference between the current ready state and that base. It
+first requests setup, then requests each pass of the CTFE cover on each
+verification input. It signals a new upload only on the first pass of
+an input. Completion requires the last verified reply. A pending state,
+insufficient ticket space, a stale schedule, a fault or a changed guard
+rejects the transition with no commands.
+
+As with the queue bridge, the interpreter must retain the actual base
+and latest state. This serial model does not allow interleaved clients
+on the same queue. The Wasm checker tests each transition against the
+recorded dispatches and injects invalid replies at every pass. The
+browser trace checks upload order and vector identity separately.

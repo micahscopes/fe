@@ -1597,3 +1597,16 @@ pub fn shader_pair(_ command: u32) -> u32 {
         command == LOCAL.command || command == LOCAL_VISIBLE.command { 0 }
     else { 0xffffffff }
 }
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn profile_step(_ command: u32, _ word: u32, _ base: u32, _ ready: u32, _ fault: u32, _ guard: u32) -> u32
+    uses (log: mut std::wasm::Log) {
+    let p = if command == CACHED.command { CACHED }
+        else if command == CACHED_VISIBLE.command { CACHED_VISIBLE }
+        else if command == LOCAL.command { LOCAL }
+        else if command == LOCAL_VISIBLE.command { LOCAL_VISIBLE }
+        else if command == REPLAY.command { REPLAY }
+        else { return browser_plan::REJECT }
+    browser_plan::drive(p, word, base, ready, fault, guard)
+}

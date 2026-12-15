@@ -150,31 +150,39 @@ async function runProfiles(assets,options) {
                     if(verified&&!queueState)throw Error('Invalid queue completion.')
                 }
             }
-            put(config,0,command)
-            put(params,0,guard) // Setup reserves word zero for the first pass.
-            const init=bind(pipelines[0],0,[buffers[0],params,config])
-            const ready=await launch(0,init,setupGroups,2,0,0)
-            const schedule=ready.value
-            const steps=[]
-            for(let vector=0;vector<3;vector++){
+            const base=queueState, steps=[]
+            let schedule=0, previous={fault:0,sentinel:guard}
+            for(;;){
                 words=[]
-                if(fe.browser_input(vector)!==n||words.length!==n)throw Error('Invalid input.')
-                device.queue.writeBuffer(buffers[0],0,Uint32Array.from(words))
-                for(const b of buffers)put(b,size,guard)
-                let previous=ready
-                for(let i=0;i<count;i++){
-                    words=[]
-                    if((entry(schedule,i,previous.fault,previous.sentinel)>>>0)!==count||words.length!==8)
-                        throw Error('Fe rejected the GPU schedule.')
-                    const [start,width,id,extent,src,dst,radix,publish]=words
-                    if(src>1||dst!==1-src||id>1||!extent||(publish===2)!==(i===count-1))
-                        throw Error('Malformed launch descriptor.')
-                    if(!vector)steps.push(width)
-                    put(params,0,start)
-                    if(radix)put(params,size+4,radix)
-                    previous=await launch(id,groups[id][src],extent,dst,vector,publish)
+                const action=fe.profile_step(command,schedule,base,queueState,
+                    previous.fault,previous.sentinel)>>>0
+                if(action===0&&words.length===0)break
+                if(action===1&&words.length===2){
+                    if(queueState!==base||words[0]!==command||words[1]!==setupGroups)
+                        throw Error('Invalid profile setup.')
+                    put(config,0,command)
+                    put(params,0,guard)
+                    const init=bind(pipelines[0],0,[buffers[0],params,config])
+                    previous=await launch(0,init,setupGroups,2,0,0)
+                    schedule=previous.value
+                    continue
                 }
+                if(action!==2||words.length!==10)throw Error('Fe rejected the GPU schedule.')
+                const [vector,upload,start,width,id,extent,src,dst,radix,publish]=words
+                if(src>1||dst!==1-src||id>1||!extent||upload>1||publish>2)
+                    throw Error('Malformed launch descriptor.')
+                if(upload){
+                    words=[]
+                    if(fe.browser_input(vector)!==n||words.length!==n)throw Error('Invalid input.')
+                    device.queue.writeBuffer(buffers[src],0,Uint32Array.from(words))
+                    for(const b of buffers)put(b,size,guard)
+                }
+                if(!vector)steps.push(width)
+                put(params,0,start)
+                if(radix)put(params,size+4,radix)
+                previous=await launch(id,groups[id][src],extent,dst,vector,publish)
             }
+            if(steps.length!==count)throw Error('Incomplete profile.')
             setup[option.value]={command,schedule,steps}
             for(const b of arena)b.destroy()
         }

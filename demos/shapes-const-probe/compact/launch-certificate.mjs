@@ -125,6 +125,30 @@ for(const [entry,name] of Object.entries({cached_private:'cached@measured',cache
         return row
     })
     assert.deepEqual(traces[name],[...trace,...trace,...trace],entry+" differs from WebGPU calls")
+    // Walk the serial driver independently, using the recorded launches
+    // and the per-entry CTFE cover as separate oracles.
+    const base=100, end=base+2*(1+traces[name].length)
+    function drive(ready,word,action,expected,fault=0,sentinel=guard,origin=base){
+        log=[]
+        assert.equal(fe.profile_step(command,word,origin,ready,fault,sentinel)>>>0,action)
+        assert.deepEqual(log,expected)
+    }
+    const reject=0xffffffff
+    drive(base,0,1,[command,512])
+    drive(base,schedule,reject,[])
+    drive(base-2,0,reject,[])
+    drive(0xfffffffc,0,reject,[],0,guard,0xfffffffc)
+    for(const [index,row] of traces[name].entries()){
+        const ready=base+2*(index+1)
+        drive(ready,schedule,2,[Math.floor(index/count),+(index%count===0),...row])
+        drive(ready,schedule^1,reject,[])
+        drive(ready,schedule,reject,[],50)
+        drive(ready,schedule,reject,[],0,0)
+        drive(ready-1,schedule,reject,[])
+    }
+    drive(end,schedule,0,[])
+    drive(end,schedule,reject,[],50)
+    drive(end+2,schedule,reject,[])
     const visible=name.endsWith('@exposed'), cached=name.startsWith('cached@')
     const replay=entry==="rtx_replay"
     const costs=replay?outgoing("B"):regular.map((row,i)=>[...row,cached?(tiles[i]??0):0])

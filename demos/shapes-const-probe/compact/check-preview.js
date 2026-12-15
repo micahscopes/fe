@@ -46,6 +46,8 @@ const checkPreview = async html=>{
 // stale schedule or a guard overwrite must stop before the next submit.
 async function checkRefusal(html){
     const cases=[
+        ['pending','profile_step(command,schedule,base,queueState,','profile_step(command,schedule,base,queueState|1,',0,'Fe rejected'],
+        ['before-base','profile_step(command,schedule,base,queueState,','profile_step(command,schedule,base+2,queueState,',0,'Fe rejected'],
         ['reply','queue_resolve(queueState,ticket,','queue_resolve(queueState,ticket-2,',1,'Stale map reply'],
         ['busy','queue_issue(queueState,cursor)','queue_issue(queueState|1,cursor)',0,'Invalid queue request'],
         ['rejection','await read.mapAsync(mode,offset,length)','await Promise.reject(Error("map rejected"))',1,'map rejected'],
@@ -59,7 +61,7 @@ async function checkRefusal(html){
         ['slot','const slots=[group,flags[id]]','words[4]=1;const slots=[group,flags[id]]',0,'Invalid group'],
         ['status','tile_out[tile_dest] = a;', 'atomicStore(&status.code, 50u); tile_out[tile_dest] = a;',2],
         ['guard','tile_out[tile_dest] = a;', 'if tile_dest == 0u { tile_out[65536u] = 0u; } tile_out[tile_dest] = a;',2],
-        ['stale','const schedule=ready.value','const schedule=ready.value^1',1]
+        ['stale','schedule=previous.value','schedule=previous.value^1',1]
     ]
     const results=[]
     for(const [name,original,mutant,expected,message] of cases){
@@ -137,10 +139,13 @@ async function tracePreview(html) {
                 await read.mapAsync(mode,offset,length)`)
     inject('read.unmap()',`read.unmap()
                     if(read.mapState!=='unmapped'||queueState!==ticket+1)throw Error('bad release')`)
+    inject('if(fe.browser_input(vector)!==n',`if(trace.length!==vector*count)throw Error('bad upload order')
+                    if(fe.browser_input(vector)!==n`)
     inject('return {fault,sentinel,value}',`
                     const [src,dst,table]=bound.get(group)
                     if (result!==dst || sentinel!==guard || fault!==0) throw Error('bad reply')
                     if(table===params){
+                        if(vector!==Math.floor(trace.length/count))throw Error('wrong verification input')
                         const controls=writes.get(table)
                         const kernel=pipelines.indexOf(used)
                         const radix=kernel===1?0:controls.get(size+4)

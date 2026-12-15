@@ -118,7 +118,7 @@ fn sample(_ vector: u32, _ index: u32, _ geometric: u64) -> u64 {
 }
 
 pub fn input(_ vector: u32) -> u32 uses (log: mut Log) {
-    if vector >= 3 { return REJECT }
+    if vector >= VECTORS { return REJECT }
     var geometric: u64 = 1
     var i: u32 = 0
     while i < N {
@@ -130,7 +130,7 @@ pub fn input(_ vector: u32) -> u32 uses (log: mut Log) {
 }
 
 pub fn verify(_ vector: u32, _ publication: u32, _ result: std::wasm::HostText) -> u32 {
-    if vector >= 3 || result.len() != 4*N || (publication != 1 && publication != 2) { return REJECT }
+    if vector >= VECTORS || result.len() != 4*N || (publication != 1 && publication != 2) { return REJECT }
     let bytes = result.copy()
     let factor = if vector == 1 { power(ROOT, N-1) } else { ROOT }
     var w: u64 = 1
@@ -160,4 +160,35 @@ pub fn verify(_ vector: u32, _ publication: u32, _ result: std::wasm::HostText) 
         i += 1
     }
     N
+}
+
+// The queue advances by two for each successful map. A profile starts
+// with one setup, then repeats its cover on every verification input.
+// No host-supplied pass or vector index participates in this decision.
+pub const VECTORS: u32 = 3
+pub const DONE: u32 = 0
+pub const SETUP: u32 = 1
+pub const TRANSFORM: u32 = 2
+
+pub fn drive(_ p: Plan, _ word: u32, _ base: u32, _ ready: u32, _ fault: u32, _ guard: u32) -> u32
+    uses (log: mut Log) {
+    if base < 2 || base%2 != 0 || ready < base || ready%2 != 0 { return REJECT }
+    if fault != 0 || guard != GUARD { return REJECT }
+    let total = 1 + VECTORS*p.count
+    if base > 0xfffffffe - 2*total { return REJECT }
+    let completed = (ready-base)/2
+    if completed == 0 {
+        if word != 0 { return REJECT }
+        log_u64(p.command as u64)
+        log_u64((N/128) as u64)
+        return SETUP
+    }
+    if word != p.word || completed > total { return REJECT }
+    if completed == total { return DONE }
+    let pass = (completed-1)%p.count
+    let vector = (completed-1)/p.count
+    log_u64(vector as u64)
+    log_u64(if pass == 0 { 1 } else { 0 })
+    let _ = send(p, word, pass, fault, guard)
+    TRANSFORM
 }
