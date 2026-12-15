@@ -450,3 +450,32 @@ time across those comparisons was 25.472 µs for both 277 and 727, versus
 27.600 µs for 772. Mean absolute error across nine shape/path medians
 fell from 4.546 to 3.696 µs. This remains a ranking heuristic for this
 device and workload. It overestimated all nine whole-transform medians.
+
+### Generated compute-pass calls
+
+The preview uses the Fe CTFE parser from examples/ctfe-lexer. The
+BindPass generator in src/pass_encoder.fe consumes a reduced WebIDL
+interface containing the four required operation signatures used here.
+It flattens mixins, uses a non-null group and leaves offsets and extra
+dimensions at their defaults. It generates typed Fe functions with an
+explicit Log effect. Their bodies emit instructions for the host. This
+is a closed subset with handwritten operation codecs. It does not parse
+the full WebGPU specification.
+
+The Fe encode_pass export selects a pipeline, binds data and status,
+dispatches once and ends the pass. Pipeline and group slots refer only to
+objects provided for that launch. Invalid pipeline or extent requests
+produce no commands. The interpreter checks the slots and extent, and
+requires exactly one dispatch with both bindings before submission.
+The host still owns device setup, allocation, queue and readback, event
+handling and DOM updates. This is the pass encoder portion of the bridge.
+The actor lifetime protocol remains separate.
+
+Run checkPreview, checkRefusal and tracePreview on the packaged HTML.
+The refusal tests inject a duplicate dispatch, a missing dispatch and
+a wrong group slot, each rejected before submission. Other cases check
+GPU status, output guard and stale schedule handling. The certificate
+generator also compares the encoder stream with the requested launch,
+including setup, and checks rejection of invalid requests. Lean proves
+the plan properties described above. The JS interpreter is outside the
+proof.

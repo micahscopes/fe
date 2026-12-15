@@ -1517,3 +1517,9 @@ pub fn browser_input(_ vector: u32) -> u32 uses (log: mut std::wasm::Log) {
 pub fn browser_verify(_ vector: u32, _ publication: u32, _ result: std::wasm::HostText) -> u32 {
     browser_plan::verify(vector, publication, result)
 }
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn encode_pass(_ pipeline: u32, _ extent: u32) -> u32 uses (log: mut std::wasm::Log) {
+    pass_encoder::encode(pipeline, extent)
+}

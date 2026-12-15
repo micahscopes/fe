@@ -48,14 +48,43 @@ async function runProfiles(assets,options) {
             // One in-flight request per buffer set. Copy guards and status
             // before releasing any readback, even on a private transition.
             async function launch(id,group,extent,result,offset,bytes,vector,publication,guardOffset=size) {
+                words=[]
+                if(fe.encode_pass(id,extent)!==0)throw Error('Invalid pass request.')
+                // The operation stream cannot address objects outside this launch.
+                const slots=[group,flags[id]]
                 const encoder=device.createCommandEncoder()
                 encoder.clearBuffer(status)
                 const pass=encoder.beginComputePass()
-                pass.setPipeline(pipelines[id])
-                pass.setBindGroup(0,group)
-                pass.setBindGroup(1,flags[id])
-                pass.dispatchWorkgroups(extent)
-                pass.end()
+                let ended=false, dispatched=false, selected=false, mask=0
+                for(let pc=0;pc<words.length;){
+                    if(ended)throw Error('Operation after pass end.')
+                    switch(words[pc++]){
+                    case 1:{
+                        const slot=words[pc++]
+                        if(selected||slot!==id)throw Error('Unexpected pipeline.')
+                        pass.setPipeline(pipelines[slot])
+                        selected=true
+                        break
+                    }
+                    case 2:{
+                        const index=words[pc++], slot=words[pc++]
+                        if(index!==slot||!slots[slot]||(mask & (1<<slot)))throw Error('Invalid group.')
+                        pass.setBindGroup(index,slots[slot])
+                        mask|=1<<slot
+                        break
+                    }
+                    case 3:{
+                        const x=words[pc++]
+                        if(!selected||mask!==3||dispatched||x!==extent)throw Error('Invalid dispatch.')
+                        pass.dispatchWorkgroups(x)
+                        dispatched=true
+                        break
+                    }
+                    case 4: pass.end(); ended=true; break
+                    default: throw Error('Unknown pass operation.')
+                    }
+                }
+                if(!ended||!dispatched)throw Error('Unfinished pass.')
                 encoder.copyBufferToBuffer(status,0,read,0,4)
                 encoder.copyBufferToBuffer(result,guardOffset,read,4,4)
                 if(bytes)encoder.copyBufferToBuffer(result,offset,read,8,bytes)

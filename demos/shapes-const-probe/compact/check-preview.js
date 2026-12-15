@@ -40,12 +40,15 @@ const checkPreview = async html=>{
 // stale schedule or a guard overwrite must stop before the next submit.
 async function checkRefusal(html){
     const cases=[
+        ['duplicate','const slots=[group,flags[id]]','words.splice(-1,0,3,extent);const slots=[group,flags[id]]',0,'Invalid dispatch'],
+        ['missing','const slots=[group,flags[id]]','words.splice(-3,2);const slots=[group,flags[id]]',0,'Unfinished pass'],
+        ['slot','const slots=[group,flags[id]]','words[4]=1;const slots=[group,flags[id]]',0,'Invalid group'],
         ['status','tile_out[tile_dest] = a;', 'atomicStore(&status.code, 50u); tile_out[tile_dest] = a;',2],
         ['guard','tile_out[tile_dest] = a;', 'if tile_dest == 0u { tile_out[65536u] = 0u; } tile_out[tile_dest] = a;',2],
         ['stale','const schedule=ready.value','const schedule=ready.value^1',1]
     ]
     const results=[]
-    for(const [name,original,mutant,expected] of cases){
+    for(const [name,original,mutant,expected,message] of cases){
         const frame=document.createElement('iframe')
         try{
             if(!html.includes(original))throw Error('missing injection point')
@@ -57,8 +60,8 @@ async function checkRefusal(html){
                 if(frame.contentDocument.querySelector('#status')?.textContent.startsWith('Unable'))break
             }
             const doc=frame.contentDocument, reason=doc.querySelector('#status')?.textContent
-            if(frame.contentWindow.submits!==expected || doc.querySelector('article').children.length ||
-                !doc.querySelector('form').hidden || !reason.includes(name==='stale'?'Fe rejected':'GPU pass failed'))
+            if((frame.contentWindow.submits??0)!==expected || doc.querySelector('article').children.length ||
+                !doc.querySelector('form').hidden || !reason.includes(message??(name==='stale'?'Fe rejected':'GPU pass failed')))
                 throw Error(name+' '+reason+' submits '+frame.contentWindow.submits)
             results.push([name,expected,reason])
         }finally{frame.remove()}
@@ -95,10 +98,17 @@ async function tracePreview(html) {
     inject('const setup={}', 'const setup={}, traces={}')
     inject('const entry=fe[option.dataset.entry]',`const trace=traces[option.value]=[]
             const entry=fe[option.dataset.entry]`)
-    inject('pass.setPipeline(pipelines[id])', `const used=pipelines[id]
-                pass.setPipeline(used)`)
-    inject('pass.dispatchWorkgroups(extent)',`const groupsX=extent
-                pass.dispatchWorkgroups(groupsX)`)
+    inject('const pass=encoder.beginComputePass()',`let used,groupsX
+                const bindings=[]
+                const pass=encoder.beginComputePass()`)
+    inject('pass.setPipeline(pipelines[slot])', `used=pipelines[slot]
+                        pass.setPipeline(used)`)
+    inject('pass.setBindGroup(index,slots[slot])',`bindings.push([index,slots[slot]])
+                        pass.setBindGroup(index,slots[slot])`)
+    inject('pass.dispatchWorkgroups(x)',`if(groupsX!==undefined||!used||bindings.length!==2||
+                        bindings.some(([index,obj],i)=>index!==i||obj!==slots[i])) throw Error('bad bindings')
+                        groupsX=x
+                        pass.dispatchWorkgroups(groupsX)`)
     inject('return {fault,sentinel,value}',`
                     const [src,dst,table]=bound.get(group)
                     if (result!==dst || sentinel!==guard || fault!==0) throw Error('bad reply')

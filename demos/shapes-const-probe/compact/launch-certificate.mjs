@@ -17,6 +17,17 @@ let log=[]
 const {instance:{exports:fe}}=await WebAssembly.instantiate(bytes,{env:{
     sys_wasm_log_u64:x=>log.push(Number(x)),__fe_revert(){throw Error('trap')}
 }})
+for(const [id,x] of [[2,1],[0,0],[1,513],[0xffffffff,512]]){
+    log=[]
+    assert.equal(fe.encode_pass(id,x),1)
+    assert.deepEqual(log,[])
+}
+function checkEncoder(id,x){
+    log=[]
+    assert.equal(fe.encode_pass(id,x),0)
+    assert.deepEqual(log,[1,id,2,0,0,2,1,1,3,x,4])
+}
+checkEncoder(0,512)
 const call=(entry,word,pass)=>{
     log=[]
     const count=fe[entry](word,pass,0,0xdeadbeef)>>>0
@@ -57,6 +68,7 @@ for(const [entry,name] of Object.entries({cached_private:'cached@measured',cache
         const [n,row]=call(entry,schedule,i)
         assert.equal(n,count)
         assert.equal(row[1],w)
+        checkEncoder(row[2],row[3])
         return row
     })
     assert.deepEqual(traces[name],[...trace,...trace,...trace],entry+" differs from WebGPU calls")
