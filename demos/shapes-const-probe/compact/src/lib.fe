@@ -1,7 +1,7 @@
 use core::meta::{Code, Generate, Item, Ident, Expr, append, ident_of}
 use structure::Comp
 use core::num::IntDowncast
-use parallel_plan::{profiled_depth, segments}
+use parallel_plan::{profiled_depth, segments, join_work}
 use structure::stage::slot_at
 use structure::field32::babybear_root
 use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
@@ -444,6 +444,9 @@ fn composition_preserves_cyclic_product() {
             want[k] = want[k] + a[i] * b[j]
         }
     }
+    assert(same(run_product(a, b, EXPENSIVE, KEEP_MONT), want))
+    assert(same(run_product(a, b, EXPENSIVE, KEEP_MIXED), want))
+    assert(same(run_product(a, b, CHEAP, RECODE), want))
     let plans = [L, R, B]
     for i in 0..3 {
         for j in 0..3 {
@@ -452,4 +455,95 @@ fn composition_preserves_cyclic_product() {
             }
         }
     }
+}
+
+// Each forward transform offers canonical words (1) or Montgomery words
+// (2). A Montgomery multiply consumes one power of R. Two canonical
+// inputs therefore require an explicit conversion of one spectrum.
+// Synthetic additive costs exercise selection independently of hardware.
+const fn spectrum_product(_ convert: u64) -> [[u64; 3]; 2] {
+    join_work<2, 2, 2>([4, 7], [5, 9], [
+        [[convert, 1], [1, 0]],
+        [[0, 0], [0, 1]],
+    ])
+}
+const EXPENSIVE: [[u64; 3]; 2] = spectrum_product(10)
+const CHEAP: [[u64; 3]; 2] = spectrum_product(2)
+static_assert(EXPENSIVE[0][0] == 2 && EXPENSIVE[0][1] == 1 && EXPENSIVE[0][2] == 13)
+static_assert(CHEAP[0][0] == 1 && CHEAP[0][1] == 1 && CHEAP[0][2] == 11)
+static_assert(EXPENSIVE[1][2] == 17)
+
+// The enclosing inverse accepts either scale and returns canonical words.
+// Its scale factor can include the final conversion. Only the first child
+// denotes a spectrum here, the second is a singleton inverse implementation.
+const fn pipeline(_ menu: [[u64; 3]; 2], _ canonical_cost: u64) -> [u64; 3] {
+    join_work<2, 1, 1>([menu[0][2], menu[1][2]], [1], [[[canonical_cost], [2]]])[0]
+}
+const KEEP_MONT: [u64; 3] = pipeline(EXPENSIVE, 10)
+const KEEP_MIXED: [u64; 3] = pipeline(EXPENSIVE, 2)
+const RECODE: [u64; 3] = pipeline(CHEAP, 2)
+static_assert(KEEP_MONT[0] == 2 && KEEP_MONT[2] == 20)
+static_assert(KEEP_MIXED[0] == 1 && KEEP_MIXED[2] == 16)
+static_assert(RECODE[0] == 1 && RECODE[2] == 14)
+
+// K::from_residue(x) keeps the word x in storage. Multiplying it by
+// a Montgomery twiddle preserves this scale throughout a linear transform.
+fn spectrum(_ a: [K; 16], _ mode: u64, _ layers: [Layer; 4]) -> [K; 16] {
+    assert(mode == 1 || mode == 2)
+    var words = a
+    if mode == 1 {
+        for i in 0..16 { words[i] = K::from_residue(a[i].to_rep()) }
+    }
+    execute<16, 4>(layers, words, K::primitive_root(16))
+}
+
+fn run_product(_ a: [K; 16], _ b: [K; 16], _ menu: [[u64; 3]; 2],
+               _ selected: [u64; 3]) -> [K; 16] {
+    let mode = selected[0]
+    assert((mode == 1 || mode == 2) && selected[1] == 1)
+    let plan = if mode == 1 { menu[0] } else { menu[1] }
+    let x = spectrum(a, plan[0], L)
+    let y = spectrum(b, plan[1], R)
+    var xy = [K::zero(); 16]
+    for i in 0..16 {
+        let lhs = if plan[0] == 1 && plan[1] == 1 {
+            K::from_rep(x[i].residue())
+        } else { x[i] }
+        xy[i] = lhs * y[i]
+    }
+    let z = execute<16, 4>(B, xy, K::primitive_root(16).inv())
+    let scale = K::from_rep(16).inv()
+    var result = [K::zero(); 16]
+    for i in 0..16 {
+        let word = z[i] * scale
+        result[i] = if mode == 1 { K::from_rep(word.residue()) } else { word }
+    }
+    result
+}
+
+// Enumerate complete pipelines independently of the two nested joins.
+// The four realizations are CC with conversion, CM, MC and MM.
+#[test]
+fn nested_cost_matches_flat_search() {
+    let costs: [u64; 8] = [0, 1, 2, 3, 4, 6, 10, 4294967296]
+    for convert in costs {
+        for back in costs {
+            let menu = spectrum_product(convert)
+            let chosen = pipeline(menu, back)
+            var best: u64 = 7 + 9 + 1 + 1 + 2
+            if back != 0 {
+                let mixed1 = 4 + 9 + 1 + 1 + back
+                let mixed2 = 7 + 5 + 1 + 1 + back
+                let recode = 4 + 5 + convert + 1 + back
+                if mixed1 < best { best = mixed1 }
+                if mixed2 < best { best = mixed2 }
+                if convert != 0 && recode < best { best = recode }
+            }
+            assert(chosen[2] == best)
+        }
+    }
+    let dead = join_work<2, 1, 1>([0, 2], [1], [[[1], [0]]])
+    assert(dead[0][0] == 0 && dead[0][1] == 0 && dead[0][2] == 0)
+    let tie = join_work<2, 1, 1>([2, 1], [1], [[[1], [2]]])
+    assert(tie[0][0] == 1 && tie[0][2] == 4)
 }

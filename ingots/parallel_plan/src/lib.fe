@@ -222,3 +222,36 @@ fn segment_choices() {
     let invalid = segments<1, 2>([0,2], [[1,1]], 0)
     assert(invalid[0] == 0)
 }
+
+/// Compose two finite menus for an additive work objective. Each result
+/// boundary retains its own cheapest witness [left, right, work]. Indices
+/// are one-based. Zero in any cost table means unavailable. A result with
+/// no witness stays zero, so failure cannot become a free implementation.
+/// The client supplies only legal joins. Ties use the first pair in order.
+/// Costs must fit checked u64 addition, including all nested joins.
+pub const fn join_work<const L: usize, const R: usize, const O: usize>(
+    _ left: [u64; L], _ right: [u64; R], _ costs: [[[u64; R]; L]; O],
+) -> [[u64; 3]; O] {
+    assert(L <= 0xffffffff && R <= 0xffffffff)
+    var out: [[u64; 3]; O] = [[0; 3]; O]
+    var o: usize = 0
+    while o < O {
+        var i: usize = 0
+        while i < L {
+            var j: usize = 0
+            while j < R {
+                let edge = costs[o][i][j]
+                if left[i] != 0 && right[j] != 0 && edge != 0 {
+                    let total = left[i] + right[j] + edge
+                    if out[o][2] == 0 || total < out[o][2] {
+                        out[o] = [(i+1).downcast_truncate(), (j+1).downcast_truncate(), total]
+                    }
+                }
+                j += 1
+            }
+            i += 1
+        }
+        o += 1
+    }
+    out
+}
