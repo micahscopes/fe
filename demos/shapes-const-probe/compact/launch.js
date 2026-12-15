@@ -27,6 +27,7 @@ async function runProfiles(assets,options) {
         layout:pipeline.getBindGroupLayout(group),
         entries:buffers.map((buffer,binding)=>({binding,resource:{buffer}}))
     })
+    let queueState=2
     const setup={}
     try {
         device.pushErrorScope('validation')
@@ -109,11 +110,22 @@ async function runProfiles(assets,options) {
                     encoder.copyBufferToBuffer(source,from,read,to,length)
                     cursor+=length
                 }
+                words=[]
+                const ticket=fe.queue_issue(queueState,cursor)>>>0
+                const [send,slot,map,mode,offset,length]=words
+                if(!ticket||words.length!==6||send!==1||slot!==0||map!==2||
+                    mode!==GPUMapMode.READ||offset!==0||length!==cursor)
+                    throw Error('Invalid queue request.')
+                queueState=ticket
                 device.queue.submit([encoder.finish()])
-                await read.mapAsync(GPUMapMode.READ)
+                await read.mapAsync(mode,offset,length)
+                let fault=0xffffffff,sentinel=0,verified=0
                 try{
-                    const mapped=read.getMappedRange()
-                    const [fault,sentinel,value]=new Uint32Array(mapped,0,3)
+                    const mapped=read.getMappedRange(offset,length)
+                    const header=new Uint32Array(mapped,0,2)
+                    fault=header[0]
+                    sentinel=header[1]
+                    const value=destination===2?new Uint32Array(mapped,8,1)[0]:0
                     if(fault||sentinel!==guard)throw Error('GPU pass failed or wrote past its output.')
                     if(publication){
                         const mark=fe.arena_mark()
@@ -124,8 +136,15 @@ async function runProfiles(assets,options) {
                             if(checked!==n)throw Error('Output mismatch at slot '+checked)
                         }finally{fe.arena_release(mark)}
                     }
+                    verified=1
                     return {fault,sentinel,value}
-                }finally{read.unmap()}
+                }finally{
+                    words=[]
+                    queueState=fe.queue_resolve(queueState,ticket,fault,sentinel,verified)>>>0
+                    if(words.length!==1||words[0]!==3)throw Error('Stale map reply.')
+                    read.unmap()
+                    if(verified&&!queueState)throw Error('Invalid queue completion.')
+                }
             }
             put(config,0,command)
             put(params,0,guard) // Setup reserves word zero for the first pass.

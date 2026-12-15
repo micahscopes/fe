@@ -40,6 +40,9 @@ const checkPreview = async html=>{
 // stale schedule or a guard overwrite must stop before the next submit.
 async function checkRefusal(html){
     const cases=[
+        ['reply','queue_resolve(queueState,ticket,','queue_resolve(queueState,ticket-2,',1,'Stale map reply'],
+        ['busy','queue_issue(queueState,cursor)','queue_issue(queueState|1,cursor)',0,'Invalid queue request'],
+        ['rejection','await read.mapAsync(mode,offset,length)','await Promise.reject(Error("map rejected"))',1,'map rejected'],
         ['wrong-word','let cursor=0','words[6]=4;let cursor=0',0,'Invalid copy range'],
         ['copy','let cursor=0','words[6]=3;let cursor=0',0,'Invalid copy range'],
         ['alias','let cursor=0','words[5]=0;let cursor=0',0,'Invalid copy range'],
@@ -122,6 +125,12 @@ async function tracePreview(html) {
                     const expected=to===0?0:to===4?(result===params?0:size):(result===params?size+4:0)
                     if(from!==expected)throw Error('wrong source offset')
                     encoder.copyBufferToBuffer(source,from,read,to,length)`)
+    inject('await read.mapAsync(mode,offset,length)',`
+                if(mode!==GPUMapMode.READ||offset!==0||length!==8+bytes||
+                    read.mapState!=='unmapped')throw Error('bad map')
+                await read.mapAsync(mode,offset,length)`)
+    inject('read.unmap()',`read.unmap()
+                    if(read.mapState!=='unmapped'||queueState!==ticket+1)throw Error('bad release')`)
     inject('return {fault,sentinel,value}',`
                     const [src,dst,table]=bound.get(group)
                     if (result!==dst || sentinel!==guard || fault!==0) throw Error('bad reply')

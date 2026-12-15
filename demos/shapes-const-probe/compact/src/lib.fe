@@ -1535,3 +1535,16 @@ pub fn allocate_buffers(_ n: u32) -> u32 uses (log: mut std::wasm::Log) {
 pub fn readback_copies(_ destination: u32, _ publication: u32) -> u32 uses (log: mut std::wasm::Log) {
     buffer_bridge::readback(destination, publication)
 }
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn queue_issue(_ state: u32, _ bytes: u32) -> u32 uses (log: mut std::wasm::Log) {
+    queue_bridge::issue(state, bytes)
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn queue_resolve(_ state: u32, _ ticket: u32, _ fault: u32, _ guard: u32, _ verified: u32) -> u32
+    uses (log: mut std::wasm::Log) {
+    queue_bridge::resolve(state, ticket, fault, guard, verified)
+}

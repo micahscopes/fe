@@ -467,7 +467,7 @@ dispatches once and ends the pass. Pipeline and group slots refer only to
 objects provided for that launch. Invalid pipeline or extent requests
 produce no commands. The interpreter checks the slots and extent, and
 requires exactly one dispatch with both bindings before submission.
-The host still owns device setup, queue submission, asynchronous mapping, event
+The host still owns device setup, promise delivery, event
 handling and DOM updates. This is the pass encoder portion of the bridge.
 The actor lifetime protocol remains separate.
 
@@ -504,3 +504,25 @@ actual allocation sizes and usage flags, inspect copy offsets and inject
 malformed records. These are runtime checks outside the Lean schedule
 proof. The generated bindings are a reduced WebIDL subset with explicit
 codecs, not a general resource lifetime implementation.
+
+### Serial queue and completion
+
+The QueueBindings generator in src/queue_bridge.fe consumes reduced
+signatures for submit, mapAsync and unmap. One command buffer is in
+scope. Fe requests exactly 8 bytes for private passes, 12 for setup
+and 262,152 for publication. The host interprets the commands, holds
+the state word and awaits the browser promise. It maps only this range.
+
+Even states starting at 2 are ready. Issue returns an odd ticket.
+Only a matching completion emits unmap, including a matching failed
+GPU result. Only verified success advances the state. Zero stops the
+session. The final even state refuses to wrap. A rejected promise or
+stale ticket aborts the run and the host destroys the device.
+
+This assumes the host keeps the latest state and one outstanding
+promise per device. Tickets do not prevent a host from replaying an
+old state word. Concurrent actors and device reuse require the wider
+epoch and lease protocol. The native serial_queue test exercises 86
+submissions. Wasm checks cover exhaustion, malformed ranges and stale
+tickets. Browser instrumentation checks map ranges, release and early
+termination. The Lean certificates still cover the launch plans only.

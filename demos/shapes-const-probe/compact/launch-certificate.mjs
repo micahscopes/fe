@@ -34,6 +34,25 @@ function layout(entry,args,expected){
     assert.deepEqual(log,expected)
 }
 const bytesPerVector=65536*4
+function queue(name,args,state,commands){
+    log=[]
+    assert.equal(fe[name](...args)>>>0,state)
+    assert.deepEqual(log,commands)
+}
+const guard=0xdeadbeef
+for(const size of [8,12,bytesPerVector+8]){
+    queue('queue_issue',[2,size],3,[1,0,2,1,0,size])
+    queue('queue_issue',[3,size],0,[])
+}
+for(const size of [0,4,9,16,bytesPerVector,0xffffffff])queue('queue_issue',[2,size],0,[])
+for(const state of [0,1,0xfffffffe,0xffffffff])queue('queue_issue',[state,8],0,[])
+queue('queue_resolve',[3,3,0,guard,1],4,[3])
+queue('queue_resolve',[3,3,50,guard,1],0,[3])
+queue('queue_resolve',[3,3,0,guard,0],0,[3])
+queue('queue_resolve',[3,3,0,0,1],0,[3])
+queue('queue_resolve',[5,3,0,guard,1],0,[])
+queue('queue_resolve',[4,3,0,guard,1],0,[])
+queue('queue_resolve',[0xfffffffd,0xfffffffd,0,guard,1],0xfffffffe,[3])
 layout('allocate_buffers',[65536],[0,4,140,1,4,136,2,bytesPerVector+8,140,
     3,bytesPerVector+4,140,4,bytesPerVector+4,140,5,bytesPerVector+8,9])
 for(const n of [0,65535,65537,0xffffffff])layout('allocate_buffers',[n],[])
