@@ -88,7 +88,7 @@ impl Generate for LoopBodies {
                 #[selector = 1]
                 Unnamed { p0: u256 } -> u256,
                 #[selector = 2]
-                Run {} -> u256,
+                Run -> u256,
             }
             pub contract Flow {
                 recv FlowMsg { ${..bodies} }
@@ -114,9 +114,9 @@ impl Generate for PairBodies {
                 #[selector = 2]
                 SetRight { value: u8 },
                 #[selector = 3]
-                GetLeft {} -> u8,
+                GetLeft -> u8,
                 #[selector = 4]
-                GetRight {} -> u8,
+                GetRight -> u8,
             }
             pub contract Pair {
                 mut packed_slot_0: u256,
