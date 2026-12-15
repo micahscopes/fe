@@ -189,3 +189,16 @@ theorem verified (p : Profile) (v : List Nat) (rows : List (List Nat))
 
 end Readers.Certificate
 #print axioms Readers.Certificate.verified
+
+namespace Readers.Certificate
+
+/-- A competing shape needs a lower bound, even without a launch trace. -/
+theorem alternative {p : Profile} {v : List Nat} (lo : lower p v = true)
+    {i j c : Nat} (terminal : value v j = 0) (path : Path (edge p) i j c) :
+    value v i ≤ c := by
+  induction path with
+  | done i => exact Nat.le_of_eq terminal
+  | step h _ ih =>
+    exact Nat.le_trans (bound lo _ _ _ h) (Nat.add_le_add_left (ih terminal) _)
+
+end Readers.Certificate

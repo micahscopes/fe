@@ -1,5 +1,5 @@
 import Readers
--- Wasm 171ca16393b37df63a8e6799304c9beacdfbaf849bbaaf353eee35c26afc9411 receipt fb10de8a78b2829f8339b07e1568059ffbb1cdd35a5feea0a34ae40995f751d8 Fe source 14d544eca840f101ed852552dee47792c86cfac8252c16ce2a82167be2233def
+-- Wasm b5b0e6bc191b40c4faf3253154ab577a584bbde9eef3801987dfd2af6e6661ff receipt 6c63dd1743dac8a94ab3c36cc261e885f372dc5486e16e38f3494898f288c766 Fe source dd8df28a9a26d346ba812af71ca56943a07c99296977de51a02c884173c74617
 open Readers Readers.Certificate
 set_option maxHeartbeats 4000000
 namespace cached_private
@@ -54,3 +54,28 @@ example : lower prices [567971,522747,478767,451496,407556,380044,336144,308652,
 #print axioms checked
 #print axioms best
 end local_visible
+def pricesL : Profile := ⟨[[10336,12400,34784,16144],[10336,12432,34784,16144],[10336,12416,34784,16144],[10336,12400,34816,16144],[10336,12400,34784,16144],[10336,12432,34784,16144],[10336,12432,34784,16144],[10336,12400,34784,16176],[10336,12400,34784,16176],[10336,12400,34784,1184],[10336,12400,34784,0],[10336,12400,34784,0],[10336,12400,1088,0],[10336,12400,0,0],[10336,1184,0,0],[1216,0,0,0]], 0, false⟩
+def dualL : List Nat := [29728,27664,17328,29632,27568,17232,23920,13584,11520,1184,13488,11424,1088,11520,1184,1216,0]
+theorem againstL (c : Nat) (h : Path (edge pricesL) 0 16 c) : 28928 ≤ c := by
+  have lo : lower pricesL dualL = true := by decide +kernel
+  exact Nat.le_trans (show 28928 ≤ value dualL 0 by decide +kernel) (alternative lo rfl h)
+#print axioms againstL
+def pricesR : Profile := ⟨[[10368,12448,35248,16336],[10368,12448,35248,16336],[10368,12480,35248,16336],[10368,12448,35248,16336],[10368,12448,35248,16336],[10368,12464,35248,16336],[10368,12480,35248,16336],[10368,12448,35248,16352],[10368,12448,35248,16368],[10368,12448,35264,1184],[10368,12448,35248,0],[10368,12464,35248,0],[10368,12480,1088,0],[10368,12448,0,0],[10368,1184,0,0],[1216,0,0,0]], 0, false⟩
+def dualR : List Nat := [29968,27888,17520,29872,27792,17424,24000,13632,11552,1184,13536,11456,1088,11552,1184,1216,0]
+theorem againstR (c : Nat) (h : Path (edge pricesR) 0 16 c) : 28928 ≤ c := by
+  have lo : lower pricesR dualR = true := by decide +kernel
+  exact Nat.le_trans (show 28928 ≤ value dualR 0 by decide +kernel) (alternative lo rfl h)
+#print axioms againstR
+namespace rtx_replay
+def prices : Profile := ⟨[[10304,12448,35072,15296],[10304,12448,35056,15296],[10304,12448,35056,15296],[10304,12448,35056,15296],[10304,12448,35056,15264],[10304,12480,35056,15296],[10304,12480,35056,15296],[10304,12448,35056,15328],[10304,12448,35056,15328],[10304,12448,35072,1184],[10304,12448,35056,0],[10304,12464,35056,0],[10304,12464,1088,0],[10304,12448,0,0],[10304,1184,0,0],[1216,0,0,0]], 0, false⟩
+def dual : List Nat := [28928,26784,16480,28832,26656,16384,23936,13632,11488,1184,13536,11392,1088,11488,1184,1216,0]
+def launches : List (List Nat) := [[0,2,0,256,0,1,4,0],[2,7,1,512,1,0,0,0],[9,7,1,512,0,1,0,2]]
+theorem checked : valid prices dual 0 0 launches = true := by decide +kernel
+theorem best : Path (edge prices) 0 16 28928 ∧
+    ∀ alt, Path (edge prices) 0 16 alt → 28928 ≤ alt :=
+  verified prices dual launches (by decide +kernel) rfl checked
+example : valid prices dual 0 0 [[0,2,0,256,0,1,4,1],[2,7,1,512,1,0,0,0],[9,7,1,512,0,1,0,2]] = false := by decide +kernel
+example : lower prices [28929,26784,16480,28832,26656,16384,23936,13632,11488,1184,13536,11392,1088,11488,1184,1216,0] = false := by decide +kernel
+#print axioms checked
+#print axioms best
+end rtx_replay

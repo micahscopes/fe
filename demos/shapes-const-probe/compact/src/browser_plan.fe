@@ -29,6 +29,7 @@ pub struct Plan {
 pub const fn plan(_ command: u32) -> Plan {
     let expected = browser_schedule(command)
     assert(expected != 0)
+    let replay = command == 0xfffffff6
     let cooperative = command == 0xfffffff7 || command == 0xfffffff8
     let snapshot = command == 0xfffffff7 || command == 0xfffffff9
     let empty = Launch { start: 0, width: 0, pipeline: 0, groups: 0, source: 0, destination: 0, radix: 0, publish: 0 }
@@ -37,9 +38,10 @@ pub const fn plan(_ command: u32) -> Plan {
     var start: u32 = 0
     var count: u32 = 0
     while word != 0 {
-        let tag = word & 3
+        let tag = if replay { word & 7 } else { word & 3 }
         assert(tag != 0)
-        let width = if tag == 3 { if cooperative { 7 } else { 4 } } else { tag }
+        let width = if replay { tag } else if tag == 3 { if cooperative { 7 } else { 4 } } else { tag }
+        assert(width == 1 || width == 2 || width == 4 || width == 7)
         assert(start+width <= 16)
         if snapshot && count == 0 { assert(width == 1) }
         let tile = width == 7
@@ -56,7 +58,7 @@ pub const fn plan(_ command: u32) -> Plan {
         }
         start += width
         count += 1
-        word = word >> 2
+        word = if replay { word >> 3 } else { word >> 2 }
     }
     assert(start == 16)
     Plan { command, word: expected, count, entries }

@@ -1377,7 +1377,8 @@ fn bush_region_contract() {
 // The view accepts the exact command and returned schedule word used by
 // the browser. An unknown command or a stale schedule has no graph.
 const fn browser_schedule(_ command: u32) -> u32 {
-    if command == 0xfffffff7 { COOPERATIVE_EXPOSED }
+    if command == 0xfffffff6 { WIN_WORD }
+    else if command == 0xfffffff7 { COOPERATIVE_EXPOSED }
     else if command == 0xfffffff8 { COOPERATIVE }
     else if command == 0xfffffff9 { EXPOSED }
     else if command == 0xfffffffb { MEASURED }
@@ -1393,7 +1394,8 @@ fn graph_value(_ command: u32, _ schedule: u32, _ depth: u32, _ index: u32, _ fi
     }
     let d = depth as usize
     let i = index as usize
-    let layer = B65536[d]
+    let replay = command == 0xfffffff6
+    let layer = if replay { WIN_LAYERS[d] } else { B65536[d] }
     let (sum, diff) = destinations(layer, i)
     let wide: usize = if command == 0xfffffff7 || command == 0xfffffff8 { 7 } else { 4 }
     var word = schedule
@@ -1401,7 +1403,7 @@ fn graph_value(_ command: u32, _ schedule: u32, _ depth: u32, _ index: u32, _ fi
     var start: usize = 0
     while word != 0 {
         let tag = word & 3
-        let width = if tag == 3 { wide } else { tag as usize }
+        let width = if replay { (word & 7) as usize } else if tag == 3 { wide } else { tag as usize }
         if d < start+width {
             // Invert digit_slot: the inserted digits and high digits
             // identify the local butterfly, the rest name the region.
@@ -1427,7 +1429,7 @@ fn graph_value(_ command: u32, _ schedule: u32, _ depth: u32, _ index: u32, _ fi
         }
         pass += 1
         start += width
-        word = word >> 2
+        word = if replay { word >> 3 } else { word >> 2 }
     }
     0xffffffff
 }
@@ -1440,9 +1442,9 @@ pub fn graph_word(_ command: u32, _ schedule: u32, _ depth: u32, _ index: u32, _
 
 #[test]
 fn graph_contract() {
-    for op in 0..5 {
+    for op in 0..6 {
         let delta: u32 = op.downcast_truncate()
-        let command: u32 = 0xfffffff7 + delta
+        let command: u32 = 0xfffffff6 + delta
         let schedule = browser_schedule(command)
         assert(schedule != 0)
         assert(graph_value(command, schedule ^ 1, 0, 0, 0) == 0xffffffff)
@@ -1484,6 +1486,7 @@ const fn browser_entry(_ name: Ident, _ command: Code<Expr>) -> Code<Item> {
     }
 }
 
+const REPLAY: browser_plan::Plan = browser_plan::plan(0xfffffff6)
 const CACHED: browser_plan::Plan = browser_plan::plan(0xfffffff8)
 const CACHED_VISIBLE: browser_plan::Plan = browser_plan::plan(0xfffffff7)
 const LOCAL: browser_plan::Plan = browser_plan::plan(0xfffffffb)
@@ -1495,7 +1498,8 @@ impl Generate for BrowserEntries {
         let b = browser_entry(ident_of(b"cached_visible"), quote { (CACHED_VISIBLE) })
         let c = browser_entry(ident_of(b"local_private"), quote { (LOCAL) })
         let d = browser_entry(ident_of(b"local_visible"), quote { (LOCAL_VISIBLE) })
-        append(append(a,b),append(c,d))
+        let e = browser_entry(ident_of(b"rtx_replay"), quote { (REPLAY) })
+        append(append(a,b),append(append(c,d),e))
     }
 }
 

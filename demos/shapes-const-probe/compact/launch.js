@@ -31,13 +31,15 @@ async function runProfiles(assets,options) {
     const setup={}
     try {
         device.pushErrorScope('validation')
-        const pipelines=await Promise.all([compile(assets.base),compile(assets.cached)])
+        const ordinary=await Promise.all([compile(assets.base),compile(assets.cached)])
+        const replay=await Promise.all([compile(assets.winner),compile(assets.tile)])
         for(const option of options){
             const entry=fe[option.dataset.entry]
             words=[]
             const count=entry(0,-1,0,guard)>>>0
             if(count<1||count>16||words.length!==3) throw Error('Invalid profile.')
             const [command,n,setupGroups]=words
+            const pipelines=command===0xfffffff6?replay:ordinary
             const size=n*4, status=data(4), config=data(4), params=data(size+8)
             const buffers=[data(size+4),data(size+4)]
             const read=device.createBuffer({size:size+8,usage:U.MAP_READ|U.COPY_DST})

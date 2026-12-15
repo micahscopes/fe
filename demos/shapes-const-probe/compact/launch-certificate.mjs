@@ -27,8 +27,28 @@ const lean=JSON.stringify
 console.log("import Readers")
 console.log('-- Wasm',hash(bytes),'receipt',hash(raw),'Fe source',hash(source))
 console.log('open Readers Readers.Certificate\nset_option maxHeartbeats 4000000')
+function outgoing(tag){
+    const marker='const PRICE_'+tag+': NativePlan = priced_outgoing<16>('
+    const [rows,gaps]=JSON.parse('['+source.split(marker)[1].split(')')[0].replace(/,\s*]/g,']')+']')
+    assert.equal(rows.length,16)
+    assert.equal(gaps.length,4)
+    return rows.map((row,i)=>row.map((x,k)=>x && i+[1,2,4,7][k]<16?x+gaps[k]:x))
+}
+function lowerBounds(costs,gap,visible){
+    const v=Array(17).fill(0)
+    for(let i=15;i>=0;i--){
+        const options=[1,2,4,7].map((w,j)=>{
+            const price=costs[i][j]
+            if(!price||i+w>16||(visible&&i===0&&w!==1))return Infinity
+            return price+(i+w===16?0:gap)+v[i+w]
+        })
+        v[i]=Math.min(...options)
+        assert(Number.isSafeInteger(v[i]))
+    }
+    return v
+}
 for(const [entry,name] of Object.entries({cached_private:'cached@measured',cached_visible:'cached@exposed',
-        local_private:'b65536@measured',local_visible:'b65536@exposed'})){
+        local_private:'b65536@measured',local_visible:'b65536@exposed',rtx_replay:'rtx@replay'})){
     const {command,schedule,steps}=setup[name]
     const [count,init]=call(entry,0,-1)
     assert.deepEqual(init,[command,65536,512])
@@ -41,17 +61,21 @@ for(const [entry,name] of Object.entries({cached_private:'cached@measured',cache
     })
     assert.deepEqual(traces[name],[...trace,...trace,...trace],entry+" differs from WebGPU calls")
     const visible=name.endsWith('@exposed'), cached=name.startsWith('cached@')
-    const costs=regular.map((row,i)=>[...row,cached?(tiles[i]??0):0])
-    const gap=23642
-    const v=Array(17).fill(0)
-    for(let i=15;i>=0;i--){
-        const options=[1,2,4,7].map((w,j)=>{
-            const price=costs[i][j]
-            if(!price||i+w>16||(visible&&i===0&&w!==1))return Infinity
-            return price+(i+w===16?0:gap)+v[i+w]
-        })
-        v[i]=Math.min(...options)
-        assert(Number.isSafeInteger(v[i]))
+    const replay=entry==="rtx_replay"
+    const costs=replay?outgoing("B"):regular.map((row,i)=>[...row,cached?(tiles[i]??0):0])
+    const gap=replay?0:23642
+    const v=lowerBounds(costs,gap,visible)
+    if(replay){
+        assert(source.includes('static_assert(WINNER.tree == 0)'))
+        for(const tag of ['L','R']){
+            const alt=outgoing(tag), bound=lowerBounds(alt,0,false)
+            console.log(`def prices${tag} : Profile := ⟨${lean(alt)}, 0, false⟩
+def dual${tag} : List Nat := ${lean(bound)}
+theorem against${tag} (c : Nat) (h : Path (edge prices${tag}) 0 16 c) : ${v[0]} ≤ c := by
+  have lo : lower prices${tag} dual${tag} = true := by decide +kernel
+  exact Nat.le_trans (show ${v[0]} ≤ value dual${tag} 0 by decide +kernel) (alternative lo rfl h)
+#print axioms against${tag}`)
+        }
     }
     const bad=trace.map(row=>row.slice())
     bad[0][7]=visible?0:1

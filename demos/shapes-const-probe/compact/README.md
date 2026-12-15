@@ -274,7 +274,7 @@ Build the Wasm ingot and export the shapes_matrix shaders to the same
 directory. Run `node preview.mjs DIR preview.html` from this directory.
 Open the single file in Chromium with WebGPU enabled.
 Use localhost if the browser restricts WebGPU on files. The page needs no
-network assets. It runs four profiles on three inputs and validates each
+network assets. It runs five profiles on three inputs and validates each
 output before allowing navigation. Select a schedule, type a butterfly
 index or follow a port to a neighboring layer. The snapshot options
 require an additional visible result after the first layer.
@@ -282,7 +282,11 @@ require an additional visible result after the first layer.
 The Fe draw_graph export emits a bounded ASCII fragment through the Wasm
 log effect. It owns the pass grouping, labels, SVG and destination links.
 The preview shell supplies styling and DOM events. The Fe generator emits
-four Wasm entries, one per combination of placement profile and observation.
+five Wasm entries. Four combine placement and observation. The fifth
+replays the shape and schedule selected under the native RTX 5090 prices
+on the local WebGPU adapter. It uses both generated winner shaders and
+the native three-bit width encoding. Replay makes no claim that this is
+the fastest plan for the browser.
 Each closes over its CTFE plan. The startup call returns a setup command,
 element count, workgroup count and number of passes. For each pass Fe checks
 the returned schedule, previous status, guard and pass range before emitting
@@ -327,9 +331,12 @@ natural indices and completed snapshots. Device synchronization, fault
 handling, compiler correctness and the field transform itself have separate
 obligations.
 
-The four BrowserPlans certificates check all eight launch fields, including
+The five BrowserPlans certificates check all eight launch fields, including
 the requested first-layer publication, and prove minimum modeled cost under
-the supplied browser prices. The lower bound ranges over all legal widths,
+the supplied prices. For the RTX replay the certificate checks the bush
+trace and lower bounds for both other shapes after charging outgoing
+gaps to nonfinal passes. Selection of the bush is checked against the
+recorded Fe assertion by the generator. The lower bound ranges over all legal widths,
 including the four-layer option pruned in the cooperative profile.
 The proofs use kernel reduction. Each example also checks rejection of an
 incorrect publication and of an overstated lower bound. These results do

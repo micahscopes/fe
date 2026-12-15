@@ -14,7 +14,10 @@ const checkPreview = async html=>{
  frame.style.width=w+'px';await sleep(100)
  for(const opt of el('select').options){
  el('select').value=opt.value;el('select').dispatchEvent(new Event('change'))
- const expected=opt.value.includes('exposed')?(opt.value.startsWith('cached')?4:9):(opt.value.startsWith('cached')?3:8)
+ const replay=opt.dataset.entry==='rtx_replay'
+ if(replay && (!el('.note').textContent.includes('selected the bush') ||
+    !el('#status').textContent.startsWith('2 + 7 + 7 layers')))throw Error('wrong replay')
+ const expected=replay?3:opt.value.includes('exposed')?(opt.value.startsWith('cached')?4:9):(opt.value.startsWith('cached')?3:8)
  if(doc.querySelectorAll('.pass').length!==expected)throw Error('passes '+el('#status').textContent)
  el('input').value=32767;el('input').dispatchEvent(new Event('change'))
  const buttons=()=>[...doc.querySelectorAll('nav button')]

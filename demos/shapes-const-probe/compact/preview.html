@@ -27,7 +27,7 @@ footer{text-align:center;padding:14px 0;font:14px/1.8 ui-monospace,monospace}asi
 <h1>Follow a butterfly</h1>
 <p>Explore a 65,536-point number-theoretic transform. Each butterfly combines two weighted inputs into a sum and a difference.</p>
 <form hidden>
-<label>Execution<select id="profile"><option data-entry="cached_private" value="cached@measured">Cooperative</option><option data-entry="cached_visible" value="cached@exposed">Cooperative + snapshot</option><option data-entry="local_private" value="b65536@measured">Private</option><option data-entry="local_visible" value="b65536@exposed">Private + snapshot</option></select></label>
+<label>Execution<select id="profile"><option data-entry="cached_private" value="cached@measured">Cooperative</option><option data-entry="cached_visible" value="cached@exposed">Cooperative + snapshot</option><option data-entry="local_private" value="b65536@measured">Private</option><option data-entry="local_visible" value="b65536@exposed">Private + snapshot</option><option data-entry="rtx_replay" value="rtx@replay">RTX schedule replay</option></select></label>
 <label>Butterfly index<input id="index" type="number" min="0" max="32767" value="137" required></label>
 </form>
 <div id="status" role="status">Running four schedules and checking every output…</div>
