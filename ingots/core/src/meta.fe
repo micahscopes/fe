@@ -19,7 +19,7 @@ impl Copy for Variant {}
 
 /// Fe syntax held as a compile-time value, built by `quote { .. }` or
 /// structural constructors. `K` is its category: `Expr`, `Pat`, `Arm`,
-/// `Item`, `Where`, `Init`, `Ty`, `TyList`, `Params`, `Fields`, `Variants`, `MsgVariants`, or `RecvArms`.
+/// `Item`, `Where`, `Init`, `Ty`, `TyList`, `Params`, `Fields`, `Variants`, `MsgVariants`, `RecvArms`, or `Uses`.
 /// A code value has no runtime representation.
 pub struct Code<K> { seal: bool }
 impl<K> Copy for Code<K> {}
@@ -59,6 +59,8 @@ pub struct Variants {}
 pub struct MsgVariants {}
 /// Arms of a receiver block.
 pub struct RecvArms {}
+/// Effect requirements in a uses row.
+pub struct Uses {}
 
 /// The kinds of code that a fold starts from: `empty<K>()` takes only these.
 pub trait Seed {}
@@ -72,6 +74,7 @@ impl Seed for Fields {}
 impl Seed for Variants {}
 impl Seed for MsgVariants {}
 impl Seed for RecvArms {}
+impl Seed for Uses {}
 
 /// A scoped binding for a generated receiver pattern and its arm body.
 pub struct ParamBinding {

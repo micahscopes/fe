@@ -18,7 +18,8 @@ use super::{
 use crate::{
     hir_def::{
         Body, Const, Contract, Enum, Func, Impl, ImplTrait, ItemKind, Mod, StaticAssert, Struct,
-        TopLevelMod, Trait, TypeAlias, TypeFnDef, Use, scope_graph::DeclarationElement,
+        TopLevelMod, Trait, TypeAlias, TypeFnDef, Use,
+        scope_graph::{DeclarationElement, RequirementList},
     },
     span::{
         DesugaredOrigin, DesugaredUseFocus, MsgDesugaredFocus,
@@ -551,7 +552,7 @@ impl<'db> LazyTraitItemListSpan<'db> {
 
         fn f(origin: ResolvedOrigin, arg: LazyArg) -> ResolvedOrigin {
             let idx = match arg {
-                LazyArg::Idx(idx) => idx,
+                LazyArg::RequirementSite(RequirementList::AssocRow(idx)) => idx,
                 _ => unreachable!(),
             };
 
@@ -571,7 +572,7 @@ impl<'db> LazyTraitItemListSpan<'db> {
 
         let lazy_transition = LazyTransitionFn {
             f,
-            arg: LazyArg::Idx(idx),
+            arg: LazyArg::RequirementSite(RequirementList::AssocRow(idx)),
         };
         self.0.push(lazy_transition);
         LazyTraitUsesSpan(self.0)
@@ -594,7 +595,7 @@ impl<'db> LazyTraitUsesSpan<'db> {
 
         fn f(origin: ResolvedOrigin, arg: LazyArg) -> ResolvedOrigin {
             let idx = match arg {
-                LazyArg::Idx(idx) => idx,
+                LazyArg::DeclarationElement(DeclarationElement::Requirement(_, idx)) => idx,
                 _ => unreachable!(),
             };
             origin.map(|node| {
@@ -612,7 +613,10 @@ impl<'db> LazyTraitUsesSpan<'db> {
 
         self.0.push(LazyTransitionFn {
             f,
-            arg: LazyArg::Idx(idx),
+            arg: LazyArg::DeclarationElement(DeclarationElement::Requirement(
+                RequirementList::Item,
+                idx,
+            )),
         });
         LazyUsesParamSpan(self.0)
     }
@@ -878,10 +882,26 @@ define_lazy_span_node!(
     ast::ContractInit,
     @node {
         (params, params, LazyFuncParamListSpan),
-        (effects, uses_clause, LazyUsesClauseSpan),
         (body, body, LazyBodySpan),
     }
 );
+
+impl<'db> LazyContractInitSpan<'db> {
+    pub fn effects(mut self) -> LazyUsesClauseSpan<'db> {
+        fn f(origin: ResolvedOrigin, _: LazyArg) -> ResolvedOrigin {
+            origin.map(|node| {
+                ast::ContractInit::cast(node)?
+                    .uses_clause()
+                    .map(|uses| uses.syntax().clone().into())
+            })
+        }
+        self.0.push(LazyTransitionFn {
+            f,
+            arg: LazyArg::RequirementSite(RequirementList::Init),
+        });
+        LazyUsesClauseSpan(self.0)
+    }
+}
 
 impl<'db> LazyContractSpan<'db> {
     /// Nth recv span

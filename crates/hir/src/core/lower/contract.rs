@@ -4,7 +4,7 @@ use crate::{
     hir_def::{
         AttrListId, BlockKind, Body, BodyKind, Contract, ContractInit, ContractRecv,
         ContractRecvArm, ContractRecvArmListId, ContractRecvListId, Expr, FieldDef, FieldDefListId,
-        FuncParamListId, Pat, TrackedItemVariant, TypeId,
+        FuncParamListId, Pat, TrackedItemVariant, TypeId, scope_graph::RequirementList,
     },
     lower::{
         FileLowerCtxt,
@@ -73,7 +73,11 @@ impl<'db> ContractRecvArm<'db> {
         };
         let body = body_ctxt.build(body_ast.as_ref(), body_expr, BodyKind::FuncBody);
         let ret_ty = ast.ret_ty().map(|ty| TypeId::lower_ast(ctxt, ty));
-        let effects = lower_uses_clause_opt(ctxt, ast.uses_clause());
+        let effects = lower_uses_clause_opt(
+            ctxt,
+            ast.uses_clause(),
+            RequirementList::RecvArm(recv_idx, arm_idx),
+        );
         let attributes =
             super::payable::lower_contract_entry_attrs_opt(ctxt, ast.attr_list(), "recv arm");
 
@@ -97,7 +101,7 @@ impl<'db> Contract<'db> {
         let vis = super::lower_visibility(&ast);
         let fields = lower_contract_fields_opt(ctxt, ast.fields());
         // Contract-level uses clause
-        let effects = lower_uses_clause_opt(ctxt, ast.uses_clause());
+        let effects = lower_uses_clause_opt(ctxt, ast.uses_clause(), RequirementList::Item);
 
         let init = ast
             .init_block()
@@ -247,7 +251,7 @@ fn lower_contract_init<'db>(
         .params()
         .map(|p| FuncParamListId::lower_ast(ctxt, p, false))
         .unwrap_or_else(|| FuncParamListId::new(db, vec![]));
-    let effects = lower_uses_clause_opt(ctxt, init_ast.uses_clause());
+    let effects = lower_uses_clause_opt(ctxt, init_ast.uses_clause(), RequirementList::Init);
     let body_ast = init_ast
         .body()
         .map(|b| ast::Expr::cast(b.syntax().clone()).unwrap());

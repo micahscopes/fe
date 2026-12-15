@@ -19,7 +19,7 @@ use crate::{
     hir_def::{
         Body, Const, Contract, Enum, Func, Impl, ImplTrait, ItemKind, Mod, StaticAssert, Struct,
         TopLevelMod, Trait, TypeAlias, TypeFnDef, Use,
-        scope_graph::{DeclarationElement, ScopeId},
+        scope_graph::{DeclarationElement, RequirementList, ScopeId},
     },
     lower::top_mod_ast,
 };
@@ -42,6 +42,7 @@ pub(crate) struct LazyTransitionFn {
 pub(crate) enum LazyArg {
     Idx(usize),
     DeclarationElement(DeclarationElement),
+    RequirementSite(RequirementList),
     None,
 }
 
@@ -490,7 +491,11 @@ impl LazySpan for SpanTransitionChain<'_> {
 
         let mut variant = None;
         let mut recv = 0;
+        let mut requirement_site = RequirementList::Item;
         for LazyTransitionFn { f, arg } in &self.chain {
+            if let LazyArg::RequirementSite(site) = *arg {
+                requirement_site = site;
+            }
             if let LazyArg::DeclarationElement(element) = *arg {
                 let element = match element {
                     DeclarationElement::Variant(index) => {
@@ -504,7 +509,13 @@ impl LazySpan for SpanTransitionChain<'_> {
                         recv = index;
                         element
                     }
-                    DeclarationElement::RecvArm(_, arm) => DeclarationElement::RecvArm(recv, arm),
+                    DeclarationElement::RecvArm(_, arm) => {
+                        requirement_site = RequirementList::RecvArm(recv, arm);
+                        DeclarationElement::RecvArm(recv, arm)
+                    }
+                    DeclarationElement::Requirement(_, idx) => {
+                        DeclarationElement::Requirement(requirement_site, idx)
+                    }
                     _ => element,
                 };
                 let owner = self.scope(db);

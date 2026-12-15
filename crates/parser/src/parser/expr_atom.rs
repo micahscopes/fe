@@ -7,6 +7,7 @@ use super::token_stream::LexicalToken;
 use super::{
     ErrProof, Parser, Recovery, define_scope,
     expr::{parse_condition_expr, parse_expr, parse_expr_no_struct},
+    func::QuotedUsesListScope,
     item::{ItemScope, MsgVariantListScope, RecvArmListScope, VariantDefListScope},
     param::{ClosureParamListScope, ItemBlock, QuoteParamListScope, parse_where_clause_opt},
     parse_list, parse_pat,
@@ -604,6 +605,7 @@ impl super::Parse for QuoteExprScope {
                 return parser.parse(MsgVariantListScope::default());
             }
             Some(QuoteListHead::RecvArms) => return parser.parse(RecvArmListScope::default()),
+            Some(QuoteListHead::Uses) => return parser.parse(QuotedUsesListScope::default()),
             None => {}
         }
         match quote_body_kind(parser) {
@@ -623,6 +625,7 @@ enum QuoteListHead {
     Variants,
     MsgVariants,
     RecvArms,
+    Uses,
 }
 
 impl QuoteListHead {
@@ -635,6 +638,7 @@ impl QuoteListHead {
             (SyntaxKind::Ident, "variants") => Some(Self::Variants),
             (SyntaxKind::Ident, "msg_variants") => Some(Self::MsgVariants),
             (SyntaxKind::Ident, "recv_arms") => Some(Self::RecvArms),
+            (SyntaxKind::UsesKw, _) => Some(Self::Uses),
             _ => None,
         }
     }

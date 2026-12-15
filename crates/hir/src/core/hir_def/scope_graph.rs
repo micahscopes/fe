@@ -67,6 +67,15 @@ pub(crate) enum DeclarationElement {
     VariantField(usize, usize),
     Recv(usize),
     RecvArm(usize, usize),
+    Requirement(RequirementList, usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) enum RequirementList {
+    Item,
+    Init,
+    RecvArm(usize, usize),
+    AssocRow(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]

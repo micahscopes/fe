@@ -1378,6 +1378,7 @@ pub(crate) fn hole_slot(
                     | FrozenCodeKind::Variants
                     | FrozenCodeKind::MsgVariants
                     | FrozenCodeKind::RecvArms
+                    | FrozenCodeKind::Uses
             ),
         },
         parser::SyntaxKind::QuoteHolePat => HoleSlot::Pat,
@@ -1485,6 +1486,9 @@ impl HoleSlot {
             }
             HoleSlot::DeclarationSpread(FrozenCodeKind::RecvArms) => {
                 "receiver arm list splice requires a `Code<RecvArms>` splice"
+            }
+            HoleSlot::DeclarationSpread(FrozenCodeKind::Uses) => {
+                "requirement list splice requires a `Code<Uses>` splice"
             }
             HoleSlot::DeclarationSpread(_) => unreachable!("expected a declaration list kind"),
             HoleSlot::Pat | HoleSlot::PatExpr => {
@@ -1656,6 +1660,7 @@ fn declaration_list_kind(kind: parser::SyntaxKind) -> Option<common::generation:
         parser::SyntaxKind::VariantDefList => FrozenCodeKind::Variants,
         parser::SyntaxKind::MsgVariantList => FrozenCodeKind::MsgVariants,
         parser::SyntaxKind::RecvArmList => FrozenCodeKind::RecvArms,
+        parser::SyntaxKind::UsesParamList => FrozenCodeKind::Uses,
         _ => return None,
     })
 }
@@ -2303,6 +2308,7 @@ pub fn code_kind_from_ty<'db>(
         ("core::meta::Variants", FrozenCodeKind::Variants),
         ("core::meta::MsgVariants", FrozenCodeKind::MsgVariants),
         ("core::meta::RecvArms", FrozenCodeKind::RecvArms),
+        ("core::meta::Uses", FrozenCodeKind::Uses),
     ] {
         if resolve_lib_type_path(db, scope, path) == Some(marker) {
             return Some(kind);
@@ -2565,6 +2571,7 @@ impl<'db> ItemCode<'db> {
                 | FrozenCodeKind::Variants
                 | FrozenCodeKind::MsgVariants
                 | FrozenCodeKind::RecvArms
+                | FrozenCodeKind::Uses
         ) {
             return Err(AppendError::Invalid("append requires list fragments"));
         }
@@ -3452,7 +3459,8 @@ impl<'db> ItemCode<'db> {
             | FrozenCodeKind::Fields
             | FrozenCodeKind::Variants
             | FrozenCodeKind::MsgVariants
-            | FrozenCodeKind::RecvArms => {
+            | FrozenCodeKind::RecvArms
+            | FrozenCodeKind::Uses => {
                 if quote_declaration_list(&quote)
                     .and_then(|list| declaration_list_kind(list.kind()))
                     != Some(*kind)
