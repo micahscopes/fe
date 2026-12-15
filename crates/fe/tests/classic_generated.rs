@@ -396,7 +396,7 @@ fn effect_errors(report: &str, generated: bool) -> Vec<(&str, Vec<&str>)> {
             let expected_context = if heading.contains("8-0051") {
                 source.contains("uses")
             } else {
-                source.contains("+=") || (generated && source.contains("quote"))
+                source.contains("+=") || (generated && source.contains("${name} = ${value}"))
             };
             field && expected_context
         });
@@ -584,23 +584,21 @@ fn classic_generated_counter() {
     let asked = "classic_counter_generated";
     let source = check_production_source(&root.join(asked), &["Counter"]);
     let writer = read(&root.join("classic_generation/src/bodies.fe"));
-    let decoys: BTreeSet<_> = [&source, &writer]
+    let decoys: BTreeSet<_> = [(&source, 2), (&writer, 1)]
         .into_iter()
-        .map(|file| {
+        .flat_map(|(file, expected)| {
             let values: Vec<_> = file
                 .lines()
                 .filter_map(|line| line.trim().strip_prefix("const count: u256 = "))
                 .collect();
-            let [value] = values.as_slice() else {
-                panic!("expected one count decoy per scope: {values:?}");
-            };
-            *value
+            assert_eq!(values.len(), expected, "expected one count decoy per scope");
+            values
         })
         .collect();
     assert_eq!(
         decoys.len(),
-        2,
-        "Counter writer and outer decoys must differ"
+        3,
+        "writer, caller and destination decoys must differ"
     );
     assert!(
         source.contains("pub mod token with ("),
