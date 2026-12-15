@@ -79,7 +79,7 @@ const fn counter_fields() -> Code<Fields> {
     }
     match declarations.initialization {
         Option::None => declarations.fields,
-        Option::Some(_) => core::panic_with_value(8u8),
+        Option::Some(_) => core::panic_with_value(8 as u8),
     }
 }
 
@@ -112,7 +112,7 @@ const fn pair_fields() -> Code<Fields> {
     }
     match declarations.initialization {
         Option::None => declarations.fields,
-        Option::Some(_) => core::panic_with_value(9u8),
+        Option::Some(_) => core::panic_with_value(9 as u8),
     }
 }
 
@@ -172,7 +172,7 @@ const fn storage_failure<const N: usize>(_ src: [u8; N]) -> StorageError {
     }
     match fold_storage(src, full) {
         Result::Err(error) => error,
-        Result::Ok(_) => core::panic_with_value(7u8),
+        Result::Ok(_) => core::panic_with_value(7 as u8),
     }
 }
 

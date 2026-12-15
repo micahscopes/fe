@@ -319,7 +319,7 @@ pub const fn fold_storage<
                         Result::Ok(value) => value,
                         Result::Err(error) => return Result::Err(error),
                     }
-                    constants = append(constants, quote { const ${name}: ${ty} = ${value} as ${ty} })
+                    constants = append(constants, quote { const ${name}: ${ty} = ${value}.downcast_truncate() })
                 }
                 LogicalAccess::Immutable => {
                     if let Option::Some(span) = original.initializer_span {
