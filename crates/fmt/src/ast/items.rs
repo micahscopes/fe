@@ -1002,7 +1002,7 @@ impl ToDoc for ast::ContractFields {
 
         for child in self.syntax().children_with_tokens() {
             let entry_doc = match child {
-                NodeOrToken::Node(node) => ast::RecordFieldDef::cast(node)
+                NodeOrToken::Node(node) => ast::DeclListElement::<ast::RecordFieldDef>::cast(node)
                     .map(|field| field.to_doc(ctx).append(alloc.text(","))),
                 NodeOrToken::Token(token) => match token.kind() {
                     SyntaxKind::Newline => {
@@ -1246,7 +1246,11 @@ impl ToDoc for ast::ContractRecv {
 
 impl ToDoc for ast::RecvArmList {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
-        block_items_doc(self.syntax(), ast::RecvArm::cast, ctx)
+        block_items_doc(
+            self.syntax(),
+            ast::DeclListElement::<ast::RecvArm>::cast,
+            ctx,
+        )
     }
 }
 
@@ -2048,7 +2052,7 @@ impl ToDoc for ast::MsgVariantList {
             self.syntax(),
             "{",
             "}",
-            ast::MsgVariant::cast,
+            ast::DeclListElement::<ast::MsgVariant>::cast,
             indent,
             true,
         )
@@ -2086,7 +2090,7 @@ impl ToDoc for ast::MsgVariantParams {
             self.syntax(),
             "{",
             "}",
-            ast::RecordFieldDef::cast,
+            ast::DeclListElement::<ast::RecordFieldDef>::cast,
             indent,
             true,
         )

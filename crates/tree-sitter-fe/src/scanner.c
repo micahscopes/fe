@@ -522,6 +522,8 @@ static bool scan_quote_keyword(TSLexer *lexer) {
     case 'p': list_head = "params"; break;
     case 'f': list_head = "fields"; break;
     case 'v': list_head = "variants"; break;
+    case 'm': list_head = "msg_variants"; break;
+    case 'r': list_head = "recv_arms"; break;
   }
   if (list_head) {
     if (!scan_word(lexer, list_head)) return false;

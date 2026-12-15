@@ -410,8 +410,7 @@ module.exports = grammar({
     contract_fields: $ => repeat1($._contract_field_item),
 
     _contract_field_item: $ => seq(
-      optional($.attribute_list),
-      $.record_field_def,
+      choice(seq(optional($.attribute_list), $.record_field_def), $._spread_quote_splice),
       optional(','),
     ),
 
@@ -427,10 +426,10 @@ module.exports = grammar({
       optional($.attribute_list),
       'recv',
       optional(field('message_type', $.path)),
-      '{',
-      repeat($.recv_arm),
-      '}',
+      $._recv_arm_list,
     ),
+
+    _recv_arm_list: $ => seq('{', repeat(choice($.recv_arm, $._spread_quote_splice)), '}'),
 
     recv_arm: $ => seq(
       optional($.attribute_list),
@@ -463,10 +462,10 @@ module.exports = grammar({
       optional($.visibility),
       'msg',
       field('name', $._quoted_name),
-      '{',
-      sepTrailing($.msg_variant, ','),
-      '}',
+      $._msg_variant_list,
     ),
+
+    _msg_variant_list: $ => seq('{', sepTrailing(choice($.msg_variant, $._spread_quote_splice), ','), '}'),
 
     msg_variant: $ => seq(
       optional($.attribute_list),
@@ -477,7 +476,7 @@ module.exports = grammar({
 
     msg_variant_params: $ => seq(
       '{',
-      sepTrailing($.record_field_def, ','),
+      sepTrailing(choice($.record_field_def, $._spread_quote_splice), ','),
       '}',
     ),
 
@@ -1582,6 +1581,8 @@ module.exports = grammar({
           seq('params', $._quote_enter, field('body', $.quote_param_list)),
           seq('fields', $._quote_enter, field('body', $.record_field_def_list)),
           seq('variants', $._quote_enter, field('body', $.variant_def_list)),
+          seq('msg_variants', $._quote_enter, field('body', alias($._msg_variant_list, $.msg_variant_list))),
+          seq('recv_arms', $._quote_enter, field('body', alias($._recv_arm_list, $.recv_arm_list))),
         ),
         $._quote_leave,
       ),

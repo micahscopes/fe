@@ -551,7 +551,11 @@ impl ToDoc for ast::QuoteExpr {
 
         let declaration_list = self.param_list().is_some()
             || self.field_list().is_some()
-            || self.variant_list().is_some();
+            || self.variant_list().is_some()
+            || self.syntax().children().any(|node| {
+                ast::MsgVariantList::can_cast(node.kind())
+                    || ast::RecvArmList::can_cast(node.kind())
+            });
         if self.item_list().is_none() && !declaration_list {
             return alloc.text(ctx.snippet(self.syntax().text_range()));
         }
@@ -571,7 +575,11 @@ impl ToDoc for ast::QuoteExpr {
                     })
                     .or_else(|| {
                         ast::VariantDefList::cast(node.clone()).map(|list| list.to_doc(ctx))
-                    });
+                    })
+                    .or_else(|| {
+                        ast::MsgVariantList::cast(node.clone()).map(|list| list.to_doc(ctx))
+                    })
+                    .or_else(|| ast::RecvArmList::cast(node.clone()).map(|list| list.to_doc(ctx)));
                 if let Some(list) = list {
                     return Some(TokenPiece::new(list).space_before());
                 }
@@ -580,8 +588,12 @@ impl ToDoc for ast::QuoteExpr {
                 })
             },
             |token| {
-                (declaration_list && matches!(token.text(), "params" | "fields" | "variants"))
-                    .then(|| TokenPiece::new(alloc.text(ctx.token(&token))).space_before())
+                (declaration_list
+                    && matches!(
+                        token.text(),
+                        "params" | "fields" | "variants" | "msg_variants" | "recv_arms"
+                    ))
+                .then(|| TokenPiece::new(alloc.text(ctx.token(&token))).space_before())
             },
         )
     }

@@ -7,7 +7,7 @@ use super::token_stream::LexicalToken;
 use super::{
     ErrProof, Parser, Recovery, define_scope,
     expr::{parse_condition_expr, parse_expr, parse_expr_no_struct},
-    item::{ItemScope, VariantDefListScope},
+    item::{ItemScope, MsgVariantListScope, RecvArmListScope, VariantDefListScope},
     param::{ClosureParamListScope, ItemBlock, QuoteParamListScope, parse_where_clause_opt},
     parse_list, parse_pat,
     stmt::parse_stmt,
@@ -600,6 +600,10 @@ impl super::Parse for QuoteExprScope {
             Some(QuoteListHead::Params) => return parser.parse(QuoteParamListScope::default()),
             Some(QuoteListHead::Fields) => return parser.parse(RecordFieldDefListScope::default()),
             Some(QuoteListHead::Variants) => return parser.parse(VariantDefListScope::default()),
+            Some(QuoteListHead::MsgVariants) => {
+                return parser.parse(MsgVariantListScope::default());
+            }
+            Some(QuoteListHead::RecvArms) => return parser.parse(RecvArmListScope::default()),
             None => {}
         }
         match quote_body_kind(parser) {
@@ -617,6 +621,8 @@ enum QuoteListHead {
     Params,
     Fields,
     Variants,
+    MsgVariants,
+    RecvArms,
 }
 
 impl QuoteListHead {
@@ -627,6 +633,8 @@ impl QuoteListHead {
             (SyntaxKind::Ident, "params") => Some(Self::Params),
             (SyntaxKind::Ident, "fields") => Some(Self::Fields),
             (SyntaxKind::Ident, "variants") => Some(Self::Variants),
+            (SyntaxKind::Ident, "msg_variants") => Some(Self::MsgVariants),
+            (SyntaxKind::Ident, "recv_arms") => Some(Self::RecvArms),
             _ => None,
         }
     }

@@ -1403,7 +1403,7 @@ fn is_desugared_msg_mod<'db>(db: &'db dyn SpannedHirDb, m: hir::hir_def::Mod<'db
 fn is_desugared_msg_variant_struct<'db>(db: &'db dyn SpannedHirDb, s: Struct<'db>) -> bool {
     matches!(
         span::struct_ast(db, s),
-        HirOrigin::Desugared(DesugaredOrigin::Msg(msg)) if msg.variant_idx.is_some()
+        HirOrigin::Desugared(DesugaredOrigin::Msg(msg)) if msg.is_variant()
     )
 }
 

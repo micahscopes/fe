@@ -1,0 +1,84 @@
+pub mod token {
+    use std::abi::sol
+    use std::evm::{Address, TSlot}
+
+    const K: u8 = 7
+
+    pub msg PackedMsg {
+        #[selector = sol("foo(uint256)")]
+        Foo { x: u256 } -> u256,
+        #[selector = sol("bar(uint256)")]
+        Bar { x: u256 } -> u256,
+    }
+
+    pub contract Packed {
+        // Word 0 contains a, b and c at byte offsets 0, 20 and 28.
+        mut packed_slot_0: u256,
+        mut d: u256,
+        mut t0: TSlot<u256>,
+        IMM: Address,
+
+        init() uses (mut IMM) {
+            IMM = Address::new(0)
+        }
+
+        recv PackedMsg {
+            Foo { x } -> u256 { x }
+            Bar { x } -> u256 { x }
+        }
+    }
+
+    pub msg PackedPairMsg {
+        #[selector = sol("setLeft(uint8)")]
+        SetLeft { value: u8 },
+        #[selector = sol("setRight(uint8)")]
+        SetRight { value: u8 },
+        #[selector = sol("getLeft()")]
+        GetLeft -> u8,
+        #[selector = sol("getRight()")]
+        GetRight -> u8,
+    }
+
+    pub contract PackedPair {
+        mut packed_slot_0: u256,
+
+        recv PackedPairMsg {
+            SetLeft { value } uses (mut packed_slot_0) {
+                packed_slot_0 = (packed_slot_0 & (u256::max() ^ 0xff)) | (value as u256)
+            }
+
+            SetRight { value } uses (mut packed_slot_0) {
+                packed_slot_0 = (packed_slot_0 & (u256::max() ^ (0xff << 8))) | ((value as u256) << 8)
+            }
+
+            GetLeft -> u8 uses (packed_slot_0) {
+                (packed_slot_0 & 0xff).downcast_truncate()
+            }
+
+            GetRight -> u8 uses (packed_slot_0) {
+                ((packed_slot_0 >> 8) & 0xff).downcast_truncate()
+            }
+        }
+    }
+
+    pub msg BodiesMsg {
+        #[selector = sol("unnamed(uint256)")]
+        Unnamed { p0: u256 } -> u256,
+        #[selector = sol("run()")]
+        Run -> u256,
+    }
+
+    pub contract Bodies {
+        recv BodiesMsg {
+            Unnamed { p0: _ } -> u256 { 17 }
+
+            Run -> u256 {
+                var n: u256 = 1
+                while n < 8 {
+                    n *= 2
+                }
+                if n == 8 { 12 } else { 0 }
+            }
+        }
+    }
+}

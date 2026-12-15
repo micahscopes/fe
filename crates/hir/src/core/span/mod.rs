@@ -278,11 +278,7 @@ impl HirOrigin<ast::Struct> {
                 Some(origin.event_struct.syntax_node_ptr().text_range())
             }
             Self::Desugared(DesugaredOrigin::Msg(origin)) => origin
-                .msg
-                .to_node(root)
-                .variants()?
-                .into_iter()
-                .nth(origin.variant_idx?)
+                .variant(root)
                 .map(|variant| variant.syntax().text_range()),
             _ => None,
         }
@@ -299,7 +295,7 @@ impl HirOrigin<ast::Struct> {
                         | DesugaredOrigin::Error(_)
                         | DesugaredOrigin::Event(_)
                         | DesugaredOrigin::Msg(MsgDesugared {
-                            variant_idx: Some(_),
+                            source: MsgDesugaredSource::Variant(_),
                             ..
                         })
                 )
@@ -370,18 +366,51 @@ where
 /// Tracks the origin of HIR nodes desugared from a `msg` block.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MsgDesugared {
-    /// The original `msg` AST node.
-    pub msg: AstPtr<ast::Msg>,
-    /// If this is a desugared variant, the index of the variant.
-    pub variant_idx: Option<usize>,
-    /// Which part of the msg/variant to point to.
+    pub file: common::file::File,
+    pub source: MsgDesugaredSource,
     pub focus: MsgDesugaredFocus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MsgDesugaredSource {
+    Block(AstPtr<ast::Msg>),
+    Variant(AstPtr<ast::MsgVariant>),
+}
+
+impl MsgDesugared {
+    pub fn is_variant(&self) -> bool {
+        matches!(self.source, MsgDesugaredSource::Variant(_))
+    }
+
+    pub(crate) fn variant(&self, root: &parser::SyntaxNode) -> Option<ast::MsgVariant> {
+        let MsgDesugaredSource::Variant(ptr) = &self.source else {
+            return None;
+        };
+        ast::MsgVariant::cast(ptr.syntax_node_ptr().try_to_node(root)?)
+    }
+}
+
+pub(crate) fn msg_selector_range(variant: &ast::MsgVariant) -> parser::TextRange {
+    use parser::ast::AttrListOwner as _;
+    if let Some(attr_list) = variant.attr_list() {
+        for attr in attr_list {
+            if let ast::AttrKind::Normal(normal) = attr.kind()
+                && let Some(path) = normal.path()
+                && path.text() == "selector"
+            {
+                return attr.syntax().text_range();
+            }
+        }
+    }
+    variant
+        .name()
+        .map_or_else(|| variant.syntax().text_range(), |name| name.text_range())
 }
 
 /// Specifies which part of a desugared msg block to point to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MsgDesugaredFocus {
-    /// Point to the entire msg block (or variant if variant_idx is set).
+    /// Point to the entire msg block or variant.
     #[default]
     Block,
     /// Point to the variant name.

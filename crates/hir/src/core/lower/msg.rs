@@ -16,7 +16,7 @@ use crate::{
         Visibility,
     },
     lower::FileLowerCtxt,
-    span::{MsgDesugared, MsgDesugaredFocus},
+    span::{MsgDesugared, MsgDesugaredFocus, MsgDesugaredSource},
 };
 
 use super::body::BodyCtxt;
@@ -43,7 +43,7 @@ use super::body::BodyCtxt;
 /// }
 /// ```
 pub(super) fn lower_msg_as_mod<'db>(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Msg) -> Mod<'db> {
-    let name = IdentId::lower_token_partial(ctxt, ast.name());
+    let name = ctxt.lower_name(ast.name(), ast.name_hole());
 
     // Lower any existing attributes on the msg block
     let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
@@ -52,17 +52,34 @@ pub(super) fn lower_msg_as_mod<'db>(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Msg
 
     // Create the desugared origin pointing to the original msg AST
     let msg_desugared = MsgDesugared {
-        msg: parser::ast::AstPtr::new(&ast),
-        variant_idx: None,
+        file: ctxt.syntax_top_mod().file(ctxt.db()),
+        source: MsgDesugaredSource::Block(parser::ast::AstPtr::new(&ast)),
         focus: Default::default(),
     };
 
     let mut builder = HirBuilder::new(ctxt, msg_desugared, ast.syntax());
     builder.desugared_mod(name, attributes, vis, |builder| {
         if let Some(variants) = ast.variants() {
-            for (idx, variant) in variants.into_iter().enumerate() {
-                lower_msg_variant(builder, &ast, idx, variant);
-            }
+            builder.lower_declaration_elements(
+                variants.syntax(),
+                common::generation::FrozenCodeKind::MsgVariants,
+                |builder, variant: ast::MsgVariant| {
+                    let db = builder.db();
+                    let origin = MsgDesugared {
+                        file: builder.ctxt().syntax_top_mod().file(db),
+                        source: MsgDesugaredSource::Variant(parser::ast::AstPtr::new(&variant)),
+                        focus: MsgDesugaredFocus::VariantName,
+                    };
+                    if variant.syntax().parent().as_ref() == Some(variants.syntax()) {
+                        lower_msg_variant(&mut builder.with_desugared(origin), &variant);
+                    } else {
+                        // Names synthesized by the codecs must avoid the
+                        // identifiers of the fragment that wrote the variant.
+                        let mut builder = HirBuilder::new(builder.ctxt(), origin, variant.syntax());
+                        lower_msg_variant(&mut builder, &variant);
+                    }
+                },
+            );
         }
     })
 }
@@ -70,24 +87,16 @@ pub(super) fn lower_msg_as_mod<'db>(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Msg
 /// Lowers a single msg variant to a struct and an impl MsgVariant block.
 fn lower_msg_variant<'db>(
     builder: &mut HirBuilder<'_, 'db, MsgDesugared>,
-    msg_ast: &ast::Msg,
-    variant_idx: usize,
-    variant: ast::MsgVariant,
+    variant: &ast::MsgVariant,
 ) {
-    let mut builder = builder.with_desugared(MsgDesugared {
-        msg: parser::ast::AstPtr::new(msg_ast),
-        variant_idx: Some(variant_idx),
-        focus: MsgDesugaredFocus::VariantName,
-    });
-
     // Create the struct for this variant
-    let struct_ = lower_msg_variant_struct(&mut builder, &variant);
+    let struct_ = lower_msg_variant_struct(builder, variant);
 
     // Create the impl MsgVariant for this variant
-    lower_msg_variant_impl(&mut builder, &variant, struct_);
+    lower_msg_variant_impl(builder, variant, struct_);
 
     // Create `impl Encode<Sol> for Variant` and `impl Decode<Sol> for Variant`.
-    lower_msg_variant_encode_decode_impls(&mut builder, &variant, struct_);
+    lower_msg_variant_encode_decode_impls(builder, struct_);
 }
 
 fn variant_struct_ty<'db>(db: &'db dyn HirDb, struct_: Struct<'db>) -> TypeId<'db> {
@@ -99,44 +108,29 @@ fn variant_struct_ty<'db>(db: &'db dyn HirDb, struct_: Struct<'db>) -> TypeId<'d
     TypeId::new(db, TypeKind::Path(Partial::Present(self_type_path)))
 }
 
-fn lower_msg_variant_field_specs<'db>(
-    ctxt: &mut FileLowerCtxt<'db>,
-    variant: &ast::MsgVariant,
-) -> Vec<(IdentId<'db>, TypeId<'db>)> {
-    let mut fields = Vec::new();
-    if let Some(params_ast) = variant.params() {
-        for field in params_ast.into_iter() {
-            let Some(name_token) = field.name() else {
-                continue;
-            };
-            let field_name = IdentId::lower_token(ctxt, name_token);
-            let Some(field_ty) = TypeId::lower_ast_partial(ctxt, field.ty()).to_opt() else {
-                continue;
-            };
-            fields.push((field_name, field_ty));
-        }
-    }
-    fields
-}
-
 fn lower_msg_variant_encode_decode_impls<'db>(
     builder: &mut HirBuilder<'_, 'db, MsgDesugared>,
-    variant: &ast::MsgVariant,
     struct_: Struct<'db>,
 ) {
-    lower_msg_variant_abi_size_impl(builder, variant, struct_);
-    lower_msg_variant_encode_impl(builder, variant, struct_);
-    lower_msg_variant_decode_trait_impl(builder, variant, struct_);
+    let db = builder.db();
+    let fields: Vec<_> = struct_
+        .fields(db)
+        .data(db)
+        .iter()
+        .filter_map(|field| Some((field.name.to_opt()?, field.type_ref.to_opt()?)))
+        .collect();
+    lower_msg_variant_abi_size_impl(builder, struct_, &fields);
+    lower_msg_variant_encode_impl(builder, struct_, &fields);
+    lower_msg_variant_decode_trait_impl(builder, struct_, &fields);
 }
 
 fn lower_msg_variant_abi_size_impl<'db>(
     builder: &mut HirBuilder<'_, 'db, MsgDesugared>,
-    variant: &ast::MsgVariant,
     struct_: Struct<'db>,
+    fields: &[(IdentId<'db>, TypeId<'db>)],
 ) -> ImplTrait<'db> {
     let db = builder.db();
     let roots = builder.roots();
-    let field_specs = lower_msg_variant_field_specs(builder.ctxt(), variant);
     let trait_path = PathId::from_ident(db, roots.core)
         .push_str(db, "abi")
         .push_str(db, "AbiSize");
@@ -147,12 +141,12 @@ fn lower_msg_variant_abi_size_impl<'db>(
         TrackedItemVariant::ImplTrait(impl_trait_idx),
         |builder, id| {
             let consts = vec![
-                create_head_size_assoc_const(builder, &field_specs),
-                create_is_dynamic_assoc_const(builder, &field_specs),
+                create_head_size_assoc_const(builder, fields),
+                create_is_dynamic_assoc_const(builder, fields),
             ];
             let impl_trait =
                 builder.new_impl_trait(id, trait_ref, ty, vec![], consts, builder.origin());
-            create_payload_size_func(builder, &field_specs);
+            create_payload_size_func(builder, fields);
             impl_trait
         },
     )
@@ -208,11 +202,9 @@ pub(super) fn create_payload_size_func<'db, O: Clone + Into<crate::span::Desugar
 
 fn lower_msg_variant_encode_impl<'db>(
     builder: &mut HirBuilder<'_, 'db, MsgDesugared>,
-    variant: &ast::MsgVariant,
     struct_: Struct<'db>,
+    fields: &[(IdentId<'db>, TypeId<'db>)],
 ) -> ImplTrait<'db> {
-    let field_specs = lower_msg_variant_field_specs(builder.ctxt(), variant);
-
     let impl_trait_idx = builder.ctxt().next_impl_trait_idx();
     let trait_ref = Partial::Present(builder.core_abi_trait_ref_sol("Encode"));
     let ty = Partial::Present(variant_struct_ty(builder.db(), struct_));
@@ -222,7 +214,7 @@ fn lower_msg_variant_encode_impl<'db>(
             let impl_trait =
                 builder.new_impl_trait(id, trait_ref, ty, vec![], vec![], builder.origin());
 
-            builder.encode_func(&field_specs);
+            builder.encode_func(fields);
 
             impl_trait
         },
@@ -387,11 +379,10 @@ fn emit_msg_decode_from_fields<'db>(
 
 fn lower_msg_variant_decode_trait_impl<'db>(
     builder: &mut HirBuilder<'_, 'db, MsgDesugared>,
-    variant: &ast::MsgVariant,
     struct_: Struct<'db>,
+    fields: &[(IdentId<'db>, TypeId<'db>)],
 ) -> ImplTrait<'db> {
     let db = builder.db();
-    let fields = lower_msg_variant_field_specs(builder.ctxt(), variant);
     let field_names = fields.iter().map(|(name, _)| *name).collect::<Vec<_>>();
 
     let trait_ref = builder.core_abi_trait_ref_sol("Decode");
@@ -454,7 +445,7 @@ fn lower_msg_variant_decode_trait_impl<'db>(
                 if !fields.is_empty() {
                     body.bind_input_len(input_len_ident, input_ident);
                 }
-                emit_msg_decode_from_fields(body, &fields, &field_names, decode_input);
+                emit_msg_decode_from_fields(body, fields, &field_names, decode_input);
             },
         );
     })
@@ -465,7 +456,9 @@ fn lower_msg_variant_struct<'db>(
     builder: &mut HirBuilder<'_, 'db, MsgDesugared>,
     variant: &ast::MsgVariant,
 ) -> Struct<'db> {
-    let name = IdentId::lower_token_partial(builder.ctxt(), variant.name());
+    let name = builder
+        .ctxt()
+        .lower_name(variant.name(), variant.name_hole());
     super::item::report_unsupported_member_attrs(
         builder.ctxt(),
         variant.attr_list(),
@@ -473,8 +466,9 @@ fn lower_msg_variant_struct<'db>(
         variant.name().map(|name| name.text().to_string()),
     );
     let attributes = filter_msg_variant_attrs(builder.ctxt(), variant.attr_list());
-    let fields = lower_msg_variant_fields(builder.ctxt(), variant.params());
-    builder.pub_struct(name, attributes, fields)
+    builder.pub_struct(name, attributes, |ctxt| {
+        lower_msg_variant_fields(ctxt, variant.params())
+    })
 }
 
 /// Lowers msg variant params to field definitions, making all fields public.
@@ -482,30 +476,41 @@ fn lower_msg_variant_fields<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     params: Option<ast::MsgVariantParams>,
 ) -> FieldDefListId<'db> {
-    let db = ctxt.db();
-    match params {
-        Some(params) => {
-            let fields = params
-                .into_iter()
-                .map(|field| {
-                    super::item::report_unsupported_member_attrs(
-                        ctxt,
-                        field.attr_list(),
-                        "field",
-                        None,
-                    );
-                    super::item::report_unsupported_field_mut(ctxt, &field, "msg variant field");
-                    let attributes = AttrListId::lower_ast_opt(ctxt, field.attr_list());
-                    let name = IdentId::lower_token_partial(ctxt, field.name());
-                    let type_ref = TypeId::lower_ast_partial(ctxt, field.ty());
-                    // All msg variant fields are public
-                    FieldDef::new(attributes, name, type_ref, Visibility::Public, false, false)
-                })
-                .collect::<Vec<_>>();
-            FieldDefListId::new(db, fields)
-        }
-        None => FieldDefListId::new(db, vec![]),
+    let mut fields = Vec::new();
+    if let Some(params) = params {
+        super::generated::lower_declaration_elements(
+            ctxt,
+            params.syntax(),
+            common::generation::FrozenCodeKind::Fields,
+            &mut |ctxt, field: ast::RecordFieldDef| {
+                ctxt.record_declaration_element(
+                    crate::hir_def::scope_graph::DeclarationElement::Field(fields.len()),
+                    field.syntax(),
+                );
+                super::item::report_unsupported_entry_field_unsafe(ctxt, &field);
+                super::item::report_unsupported_member_attrs(
+                    ctxt,
+                    field.attr_list(),
+                    "field",
+                    None,
+                );
+                super::item::report_unsupported_field_mut(ctxt, &field, "msg variant field");
+                let attributes = AttrListId::lower_ast_opt(ctxt, field.attr_list());
+                let name = ctxt.lower_name(field.name(), field.name_hole());
+                let type_ref = TypeId::lower_ast_partial(ctxt, field.ty());
+                // All msg variant fields are public.
+                fields.push(FieldDef::new(
+                    attributes,
+                    name,
+                    type_ref,
+                    Visibility::Public,
+                    false,
+                    false,
+                ));
+            },
+        );
     }
+    FieldDefListId::new(ctxt.db(), fields)
 }
 
 /// Creates an `impl MsgVariant for VariantStruct` block.
@@ -525,9 +530,10 @@ fn lower_msg_variant_impl<'db>(
 
     let ty = variant_struct_ty(db, struct_);
 
-    let variant_name = variant
-        .name()
-        .map(|t| t.text().to_string())
+    let variant_name = struct_
+        .name(db)
+        .to_opt()
+        .map(|name| name.data(db).to_string())
         .unwrap_or_default();
 
     builder.impl_trait_assocs_build(trait_ref, ty, |builder| {
@@ -569,7 +575,7 @@ fn create_selector_const<'db>(
     use parser::ast::prelude::*;
 
     let db = ctxt.db();
-    let file = ctxt.top_mod().file(db);
+    let file = ctxt.syntax_top_mod().file(db);
     let selector_name = IdentId::new(db, "SELECTOR".to_string());
     let selector_ty = TypeId::new(
         db,
@@ -589,7 +595,7 @@ fn create_selector_const<'db>(
                 kind: error_kind,
                 file,
                 primary_range: parsed.range,
-                secondary_range: None,
+                secondary_span: None,
                 variant_name: variant_name.to_string(),
             });
             Body::lower_ast_with_variant(
@@ -618,7 +624,7 @@ fn create_selector_const<'db>(
             kind: MsgDiagnosticKind::Missing,
             file,
             primary_range: variant_range,
-            secondary_range: None,
+            secondary_span: None,
             variant_name: variant_name.to_string(),
         });
         Body::lower_ast_with_variant(
