@@ -19,7 +19,7 @@ impl Copy for Variant {}
 
 /// Fe syntax held as a compile-time value, built by `quote { .. }` or
 /// structural constructors. `K` is its category: `Expr`, `Pat`, `Arm`,
-/// `Item`, `Where`, `Init`, `Ty`, `TyList`, `Params`, `Fields`, or `Variants`.
+/// `Item`, `Where`, `Init`, `Ty`, `TyList`, `Params`, `Fields`, `Variants`, `MsgVariants`, or `RecvArms`.
 /// A code value has no runtime representation.
 pub struct Code<K> { seal: bool }
 impl<K> Copy for Code<K> {}
@@ -55,6 +55,10 @@ pub struct Params {}
 pub struct Fields {}
 /// Variants of an enum.
 pub struct Variants {}
+/// Variants of a message declaration.
+pub struct MsgVariants {}
+/// Arms of a receiver block.
+pub struct RecvArms {}
 
 /// The kinds of code that a fold starts from: `empty<K>()` takes only these.
 pub trait Seed {}
@@ -66,6 +70,8 @@ impl Seed for TyList {}
 impl Seed for Params {}
 impl Seed for Fields {}
 impl Seed for Variants {}
+impl Seed for MsgVariants {}
+impl Seed for RecvArms {}
 
 extern {
     /// Check the half-open byte interval for one Fe identifier.

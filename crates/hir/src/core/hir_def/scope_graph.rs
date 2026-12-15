@@ -65,6 +65,8 @@ pub(crate) enum DeclarationElement {
     Field(usize),
     Variant(usize),
     VariantField(usize, usize),
+    Recv(usize),
+    RecvArm(usize, usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]

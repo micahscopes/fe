@@ -150,6 +150,31 @@ where
         }
     }
 
+    pub(super) fn lower_declaration_elements<T: AstNode<Language = parser::FeLang>>(
+        &mut self,
+        list: &SyntaxNode,
+        kind: common::generation::FrozenCodeKind,
+        mut lower: impl FnMut(&mut HirBuilder<'_, 'db, O>, T),
+    ) {
+        let roots = self.roots;
+        let reserved = &self.reserved;
+        let desugared = &self.desugared;
+        super::generated::lower_declaration_elements(
+            self.ctxt,
+            list,
+            kind,
+            &mut |ctxt, element| {
+                let mut builder = HirBuilder {
+                    ctxt,
+                    roots,
+                    desugared: desugared.clone(),
+                    reserved: Rc::clone(reserved),
+                };
+                lower(&mut builder, element);
+            },
+        );
+    }
+
     pub(super) fn empty_attrs(&self) -> AttrListId<'db> {
         AttrListId::new(self.db(), vec![])
     }

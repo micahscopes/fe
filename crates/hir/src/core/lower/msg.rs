@@ -16,7 +16,7 @@ use crate::{
         Visibility,
     },
     lower::FileLowerCtxt,
-    span::{MsgDesugared, MsgDesugaredFocus},
+    span::{MsgDesugared, MsgDesugaredFocus, MsgDesugaredSource},
 };
 
 use super::body::BodyCtxt;
@@ -52,17 +52,34 @@ pub(super) fn lower_msg_as_mod<'db>(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Msg
 
     // Create the desugared origin pointing to the original msg AST
     let msg_desugared = MsgDesugared {
-        msg: parser::ast::AstPtr::new(&ast),
-        variant_idx: None,
+        file: ctxt.syntax_top_mod().file(ctxt.db()),
+        source: MsgDesugaredSource::Block(parser::ast::AstPtr::new(&ast)),
         focus: Default::default(),
     };
 
     let mut builder = HirBuilder::new(ctxt, msg_desugared, ast.syntax());
     builder.desugared_mod(name, attributes, vis, |builder| {
         if let Some(variants) = ast.variants() {
-            for (idx, variant) in variants.into_iter().enumerate() {
-                lower_msg_variant(builder, &ast, idx, variant);
-            }
+            builder.lower_declaration_elements(
+                variants.syntax(),
+                common::generation::FrozenCodeKind::MsgVariants,
+                |builder, variant: ast::MsgVariant| {
+                    let db = builder.db();
+                    let origin = MsgDesugared {
+                        file: builder.ctxt().syntax_top_mod().file(db),
+                        source: MsgDesugaredSource::Variant(parser::ast::AstPtr::new(&variant)),
+                        focus: MsgDesugaredFocus::VariantName,
+                    };
+                    if variant.syntax().parent().as_ref() == Some(variants.syntax()) {
+                        lower_msg_variant(&mut builder.with_desugared(origin), &variant);
+                    } else {
+                        // Names synthesized by the codecs must avoid the
+                        // identifiers of the fragment that wrote the variant.
+                        let mut builder = HirBuilder::new(builder.ctxt(), origin, variant.syntax());
+                        lower_msg_variant(&mut builder, &variant);
+                    }
+                },
+            );
         }
     })
 }
@@ -70,24 +87,16 @@ pub(super) fn lower_msg_as_mod<'db>(ctxt: &mut FileLowerCtxt<'db>, ast: ast::Msg
 /// Lowers a single msg variant to a struct and an impl MsgVariant block.
 fn lower_msg_variant<'db>(
     builder: &mut HirBuilder<'_, 'db, MsgDesugared>,
-    msg_ast: &ast::Msg,
-    variant_idx: usize,
-    variant: ast::MsgVariant,
+    variant: &ast::MsgVariant,
 ) {
-    let mut builder = builder.with_desugared(MsgDesugared {
-        msg: parser::ast::AstPtr::new(msg_ast),
-        variant_idx: Some(variant_idx),
-        focus: MsgDesugaredFocus::VariantName,
-    });
-
     // Create the struct for this variant
-    let struct_ = lower_msg_variant_struct(&mut builder, &variant);
+    let struct_ = lower_msg_variant_struct(builder, variant);
 
     // Create the impl MsgVariant for this variant
-    lower_msg_variant_impl(&mut builder, &variant, struct_);
+    lower_msg_variant_impl(builder, variant, struct_);
 
     // Create `impl Encode<Sol> for Variant` and `impl Decode<Sol> for Variant`.
-    lower_msg_variant_encode_decode_impls(&mut builder, &variant, struct_);
+    lower_msg_variant_encode_decode_impls(builder, variant, struct_);
 }
 
 fn variant_struct_ty<'db>(db: &'db dyn HirDb, struct_: Struct<'db>) -> TypeId<'db> {
@@ -569,7 +578,7 @@ fn create_selector_const<'db>(
     use parser::ast::prelude::*;
 
     let db = ctxt.db();
-    let file = ctxt.top_mod().file(db);
+    let file = ctxt.syntax_top_mod().file(db);
     let selector_name = IdentId::new(db, "SELECTOR".to_string());
     let selector_ty = TypeId::new(
         db,
@@ -589,7 +598,7 @@ fn create_selector_const<'db>(
                 kind: error_kind,
                 file,
                 primary_range: parsed.range,
-                secondary_range: None,
+                secondary_span: None,
                 variant_name: variant_name.to_string(),
             });
             Body::lower_ast_with_variant(
@@ -618,7 +627,7 @@ fn create_selector_const<'db>(
             kind: MsgDiagnosticKind::Missing,
             file,
             primary_range: variant_range,
-            secondary_range: None,
+            secondary_span: None,
             variant_name: variant_name.to_string(),
         });
         Body::lower_ast_with_variant(

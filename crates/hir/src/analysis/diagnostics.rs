@@ -792,12 +792,12 @@ impl DiagnosticVoucher for crate::MsgDiagnostic {
                     self.variant_name, selector, first_variant_name
                 ),
                 vec!["each variant in a msg block must have a unique selector".to_string()],
-                self.secondary_range.map(|range| SubDiagnostic {
+                self.secondary_span.clone().map(|span| SubDiagnostic {
                     style: LabelStyle::Secondary,
                     message: format!(
                         "`{first_variant_name}` with selector {selector:#010x} declared here"
                     ),
-                    span: Some(Span::new(self.file, range, SpanKind::Original)),
+                    span: Some(span),
                 }),
             ),
             MsgDiagnosticKind::AbiTypeMismatch {

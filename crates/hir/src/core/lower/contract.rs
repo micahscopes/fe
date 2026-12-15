@@ -20,11 +20,20 @@ pub(super) const SLOT_TARGETS: &str = "`mut` contract fields";
 
 impl<'db> ContractRecvArmListId<'db> {
     fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, recv_idx: usize, ast: ast::RecvArmList) -> Self {
-        let arms = ast
-            .into_iter()
-            .enumerate()
-            .map(|(idx, arm)| ContractRecvArm::lower_ast(ctxt, recv_idx, idx, arm))
-            .collect::<Vec<_>>();
+        let mut arms = Vec::new();
+        super::generated::lower_declaration_elements(
+            ctxt,
+            ast.syntax(),
+            common::generation::FrozenCodeKind::RecvArms,
+            &mut |ctxt, arm: ast::RecvArm| {
+                let arm_idx = arms.len();
+                ctxt.record_declaration_element(
+                    crate::hir_def::scope_graph::DeclarationElement::RecvArm(recv_idx, arm_idx),
+                    arm.syntax(),
+                );
+                arms.push(ContractRecvArm::lower_ast(ctxt, recv_idx, arm_idx, arm));
+            },
+        );
         Self::new(ctxt.db(), arms)
     }
 }

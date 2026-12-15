@@ -25,8 +25,8 @@ pub struct MsgDiagnostic {
     pub file: common::file::File,
     /// Range of the primary span.
     pub primary_range: parser::TextRange,
-    /// Range of the secondary span, when the diagnostic relates two declarations.
-    pub secondary_range: Option<parser::TextRange>,
+    /// The other declaration in a diagnostic spanning two declarations.
+    pub secondary_span: Option<common::diagnostics::Span>,
     pub variant_name: String,
 }
 
