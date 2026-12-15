@@ -491,11 +491,11 @@ module.exports = grammar({
       ),
     ),
 
-    uses_param_list: $ => prec(1, seq(
+    uses_param_list: $ => prec.dynamic(2, prec(1, seq(
       '(',
       sepTrailing($._uses_list_element, ','),
       ')',
-    )),
+    ))),
 
     _uses_list_element: $ => choice($.uses_param, $._spread_quote_splice),
 
