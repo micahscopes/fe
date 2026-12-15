@@ -1,0 +1,39 @@
+// Compare the same fully initialized aggregate across two call boundaries.
+fn fill(_ seed: u32, _ out: mut [u32; 64]) {
+    var x = seed
+    for i in 0..64 {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223)
+        out[i] = x
+    }
+}
+
+fn make(_ seed: u32) -> [u32; 64] {
+    var out: [u32; 64] = [0; 64]
+    fill(seed, mut out)
+    out
+}
+
+#[unsafe(export)]
+pub fn returned(_ seed: u32, _ index: u32) -> u32 {
+    let out = make(seed)
+    out[(index % 64) as usize]
+}
+
+#[unsafe(export)]
+pub fn written(_ seed: u32, _ index: u32) -> u32 {
+    var out: [u32; 64] = [0; 64]
+    fill(seed, mut out)
+    out[(index % 64) as usize]
+}
+
+// The final word must stay zero. Dropping the initializer here is invalid.
+#[unsafe(export)]
+pub fn partial(_ seed: u32, _ index: u32) -> u32 {
+    var out: [u32; 64] = [0; 64]
+    var x = seed
+    for i in 0..63 {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223)
+        out[i] = x
+    }
+    out[(index % 64) as usize]
+}
