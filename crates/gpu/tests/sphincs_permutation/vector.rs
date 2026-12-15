@@ -457,3 +457,29 @@ pub(super) fn chain_case(
     }
     (input, expected)
 }
+
+/// Public synthetic inputs for a whole scheduled rectangle. No signing material.
+pub(super) fn chain_reference(signing: bool, rows: usize) -> Vec<u8> {
+    let fixture = Fixture {
+        cpu: |s| *s = super::keccak_f1600(*s),
+        public_seed: std::array::from_fn(|i| i as u8),
+    };
+    let mut bytes = Vec::with_capacity(rows * CHAINS * 20);
+    for row in 0..rows {
+        let pos = if signing {
+            Position {
+                leaf: row % 32,
+                ..Position::at(0x0abc_def0, (row / 32) as u8)
+            }
+        } else {
+            Position { leaf: row, ..Position::at(0, 2) }
+        };
+        for column in 0..CHAINS {
+            let lane = row * CHAINS + column;
+            let start = std::array::from_fn(|i| (lane * 37 + (lane >> 8) + i * 13) as u8);
+            bytes.extend(fixture.chain(pos, column, start, CHAIN_STEPS));
+            bytes.extend([0, 0]);
+        }
+    }
+    bytes
+}

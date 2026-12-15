@@ -317,6 +317,13 @@ fn check_chains(signing: bool) {
         }
     }
     if let Some(path) = std::env::var_os(export) {
+        assert_eq!(steps as usize, 15);
+        assert_eq!(columns, 36);
+        std::fs::write(
+            Path::new(&path).with_extension("expected"),
+            vector::chain_reference(signing, leaves as usize),
+        )
+        .unwrap();
         std::fs::write(
             Path::new(&path).with_extension("plan"),
             format!("{schedule:?}"),

@@ -33,3 +33,29 @@ widths and step counts for a small rectangle. The GPU tests compare
 public fixture outputs and untouched padding against an independent
 implementation. They cover chain kernels only within the signature
 workflow. They do not time full signing or verify an entire signature.
+
+## Whole rectangles on WebGPU
+
+Set FE_KEYGEN_EXPORT and FE_SIGNING_EXPORT to absolute paths ending in
+`top.wgsl` and `lower.wgsl` in one existing directory for the Cargo test
+above. It emits both shaders, their Fe plans, and independent Rust outputs.
+Run `node demos/sphincs/check/pack-rows.mjs DIRECTORY top lower` and evaluate
+the printed async function on a secure WebGPU page with timestamp queries.
+Repeat with the names reversed. Every readback must match the SHA-256 digest
+of the corresponding complete Rust output and have zero fault status.
+Inputs are public byte patterns. Each chain executes all 15 steps.
+
+Slab Chromium, AMD RDNA 3, medians of 12 samples after one warmup per case.
+Each cell gives GPU pass time / host elapsed time in milliseconds.
+
+| Case | Chains | Dispatches | Top first | Lower first |
+|---|---:|---:|---:|---:|
+| Top | 36,864 | 8 | 264.52 / 267.60 | 264.62 / 268.10 |
+| Lower | 2,304 | 1 | 31.04 / 32.95 | 21.93 / 23.15 |
+
+GPU time sums the compute passes. Host time includes uploads, clears,
+encoding, submission and full mapped readback. Pipeline creation, fixture
+construction and digest verification are outside both measurements.
+Each tile has its own buffers within one submission, so the frame budget
+limits individual bindings, not total memory. The lower case varied
+substantially between runs. These measurements establish a baseline only.
