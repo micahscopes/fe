@@ -1266,8 +1266,13 @@ impl<'db> TyChecker<'db> {
             } else {
                 field_pat.label(hir_db, rec_checker.tc.body())
             };
-            let field_span =
-                LazyRecordPatFieldSpan::for_lowered(rec_checker.tc.body(), field_pat.pat, pat, i);
+            let field_span = LazyRecordPatFieldSpan::for_lowered(
+                hir_db,
+                rec_checker.tc.body(),
+                field_pat.pat,
+                pat,
+                i,
+            );
             let expected = match rec_checker.feed_label(label, field_span.into()) {
                 Ok(ty) => ty,
                 Err(diag) => {
