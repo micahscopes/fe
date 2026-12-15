@@ -430,3 +430,42 @@ pub fn mixed22() uses (
 ) {
     dispatch(MIXED22, ROOT22, POLICY22)
 }
+
+// The three transforms may choose their factorizations independently.
+// Natural order and the field representation are their shared contract.
+fn cyclic_product(_ a: [K; 16], _ b: [K; 16], _ left: [Layer; 4],
+                  _ right: [Layer; 4], _ back: [Layer; 4]) -> [K; 16] {
+    let w = K::primitive_root(16)
+    let x = execute<16, 4>(left, a, w)
+    let y = execute<16, 4>(right, b, w)
+    var xy = [K::zero(); 16]
+    for i in 0..16 { xy[i] = x[i] * y[i] }
+    var result = execute<16, 4>(back, xy, w.inv())
+    let scale = K::from_rep(16).inv()
+    for i in 0..16 { result[i] = result[i] * scale }
+    result
+}
+
+#[test]
+fn composition_preserves_cyclic_product() {
+    let a = ramp<K, 16>()
+    var b = [K::zero(); 16]
+    b[0] = K::from_rep(2013265920)
+    b[3] = K::from_rep(7)
+    b[15] = K::from_rep(19)
+    var want = [K::zero(); 16]
+    for i in 0..16 {
+        for j in 0..16 {
+            let k = (i + j) % 16
+            want[k] = want[k] + a[i] * b[j]
+        }
+    }
+    let plans = [L, R, B]
+    for i in 0..3 {
+        for j in 0..3 {
+            for k in 0..3 {
+                assert(same(cyclic_product(a, b, plans[i], plans[j], plans[k]), want))
+            }
+        }
+    }
+}
