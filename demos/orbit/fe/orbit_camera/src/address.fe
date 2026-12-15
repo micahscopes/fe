@@ -1,0 +1,106 @@
+use core::marker::Copy
+use core::num::IntDowncast
+use ingot::view::{Camera, clamp_camera}
+
+/// Decoded URL parameter bytes. Zero length represents a missing or empty component.
+pub struct AddressPart {
+    pub bytes: [u8; 28],
+    pub len: usize,
+}
+
+impl Copy for AddressPart {}
+
+/// URL query bytes in canonical field order. Only the first len bytes are used.
+pub struct Address {
+    pub bytes: [u8; 94],
+    pub len: usize,
+}
+
+pub fn read_hex(_ part: AddressPart) -> Option<i256> {
+    if part.len == 0 || part.len > 28 {
+        return Option::None
+    }
+    let negative = part.bytes[0] == 45
+    let start: usize = if negative { 1 } else { 0 }
+    if part.len <= start || part.len - start > 27 {
+        return Option::None
+    }
+    var magnitude: i256 = 0
+    var index = start
+    while index < part.len {
+        let byte = part.bytes[index]
+        let nibble = if byte >= 48 && byte <= 57 {
+            byte - 48
+        } else if byte >= 97 && byte <= 102 {
+            byte - 87
+        } else {
+            return Option::None
+        }
+        magnitude = (magnitude << 4) + (nibble as i256)
+        index = index + 1
+    }
+    Option::Some(if negative { -magnitude } else { magnitude })
+}
+
+pub fn decode_camera(_ re: AddressPart, _ im: AddressPart, _ u: AddressPart, _ reset: Camera) -> Option<Camera> {
+    match (read_hex(re), read_hex(im), read_hex(u)) {
+        (Option::Some(re), Option::Some(im), Option::Some(u)) => {
+            if u > 0 { Option::Some(clamp_camera(Camera { re: re, im: im, u: u }, reset)) }
+            else { Option::None }
+        }
+        _ => Option::None,
+    }
+}
+
+fn write_hex(_ address: own Address, _ value: i256) -> Address {
+    var output = address
+    var magnitude = value
+    if value < 0 {
+        output.bytes[output.len] = 45
+        output.len = output.len + 1
+        magnitude = -value
+    }
+    let start = output.len
+    var end = start
+    loop {
+        let nibble: u8 = (magnitude & 15).downcast_truncate()
+        output.bytes[end] = if nibble < 10 { nibble + 48 } else { nibble + 87 }
+        end = end + 1
+        magnitude = magnitude >> 4
+        if magnitude == 0 {
+            break
+        }
+    }
+    var left = start
+    var right = end - 1
+    while left < right {
+        let swap = output.bytes[left]
+        output.bytes[left] = output.bytes[right]
+        output.bytes[right] = swap
+        left = left + 1
+        right = right - 1
+    }
+    output.len = end
+    output
+}
+
+pub fn encode_camera(_ camera: Camera) -> Address {
+    var address = Address { bytes: [0; 94], len: 3 }
+    address.bytes[0] = 114
+    address.bytes[1] = 101
+    address.bytes[2] = 61
+    address = write_hex(address, camera.re)
+    let im = address.len
+    address.bytes[im] = 38
+    address.bytes[im + 1] = 105
+    address.bytes[im + 2] = 109
+    address.bytes[im + 3] = 61
+    address.len = im + 4
+    address = write_hex(address, camera.im)
+    let u = address.len
+    address.bytes[u] = 38
+    address.bytes[u + 1] = 117
+    address.bytes[u + 2] = 61
+    address.len = u + 3
+    write_hex(address, camera.u)
+}

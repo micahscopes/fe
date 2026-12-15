@@ -1,0 +1,389 @@
+use core::num::leading_zeros
+use core::string::StringBytes
+use ingot::{Address, AddressPart, BoxSize, Camera, CssPoint, Event, State, CENTRE_LIMIT, MIN_U, ONE}
+use ingot::{box_size, clamp_camera, decode_camera, distance, encode_camera, init, init_from_address}
+use ingot::{number_from_bits, orbit_reference, plane_at, point_from_client, step, zoom_about}
+
+fn bits(_ integer: u64) -> u64 {
+    if integer == 0 { return 0 }
+    let exponent = 63 - leading_zeros(integer)
+    ((exponent + 1023) << 52) | ((integer << (52 - exponent)) & 0x000fffffffffffff)
+}
+
+fn point(_ x: u64, _ y: u64) -> CssPoint {
+    point_from_client(bits(x), bits(y), 0, 0)
+}
+
+fn phone() -> BoxSize {
+    box_size(bits(390), bits(844))
+}
+
+fn same(_ actual: Camera, _ expected: Camera) {
+    assert(actual.re == expected.re)
+    assert(actual.im == expected.im)
+    assert(actual.u == expected.u)
+}
+
+fn field(_ text: String<28>) -> AddressPart {
+    var part = AddressPart { bytes: [0; 28], len: text.len() }
+    var i: usize = 0
+    while i < part.len {
+        part.bytes[i] = text.byte_at(i)
+        i = i + 1
+    }
+    part
+}
+
+fn from_start() -> State {
+    init_from_address(orbit_reference(), phone(),
+        field("-60000000000000000000000"), field("0"), field("24c24c24c24c24c24c24c"))
+}
+
+fn down(_ state: own State, _ id: i64, _ p: CssPoint, _ time: u64) -> State {
+    step(state, Event::PointerDown(id, p, false, 0), bits(time), false)
+}
+
+fn move_to(_ state: own State, _ id: i64, _ p: CssPoint, _ time: u64) -> State {
+    step(state, Event::PointerMove(id, p), bits(time), false)
+}
+
+fn drag(_ state: own State, _ a: CssPoint, _ b: CssPoint, _ time: u64) -> State {
+    let started = down(state, 1, a, time)
+    let moved = move_to(started, 1, b, time + 10)
+    step(moved, Event::PointerRelease(1, true), bits(time + 20), false)
+}
+
+fn replay(_ dense: bool) -> State {
+    var state = down(from_start(), 1, point(100, 200), 0)
+    if dense {
+        var i: u64 = 1
+        while i < 80 {
+            state = move_to(state, 1, point(100 + i, 200 + i / 2), i)
+            i = i + 1
+        }
+    }
+    state = move_to(state, 1, point(180, 250), 90)
+    step(state, Event::PointerRelease(1, true), bits(100), false)
+}
+
+fn tick_replay(_ state: own State, _ time: u64) -> State {
+    let animated = step(state, Event::Key(61, false), bits(time), false)
+    assert(animated.requests.key_handled && animated.requests.tick)
+    let early = step(animated, Event::Tick, bits(time + 50), false)
+    assert(early.requests.redraw && early.requests.tick && early.interacting)
+    let mid = step(early, Event::Tick, bits(time + 100), false)
+    assert(mid.requests.redraw && mid.requests.arm_settle)
+    step(mid, Event::Tick, bits(time + 200), false)
+}
+
+#[test]
+fn camera_event_replay_sparse_and_dense() {
+    let start = from_start()
+    let a = replay(false)
+    let b = replay(true)
+    let c = replay(true)
+    same(a.view, b.view)
+    same(b.view, c.view)
+    // Existing browser pan fixture on the 390 by 844 box.
+    same(b.view, Camera { re: -0x6b7cb7cb7cb7cb7cb7cb7c0, im: 0x72df2df2df2df2df2df2d8, u: start.view.u })
+    assert(b.view.re < start.view.re && b.view.im > start.view.im)
+    let was = plane_at(start.view, start.size, point(100, 200))
+    let carried = plane_at(b.view, b.size, point(180, 250))
+    assert(was.re == carried.re && was.im == carried.im)
+    let b_end = tick_replay(b, 200)
+    let c_end = tick_replay(c, 200)
+    same(b_end.view, c_end.view)
+    assert(!b_end.requests.tick && !c_end.requests.tick)
+    assert(b_end.settle_at == c_end.settle_at)
+    let settled = step(b_end, Event::Settle, bits(540), false)
+    assert(!settled.interacting && settled.requests.sync_address && settled.requests.redraw)
+}
+
+#[test]
+fn camera_pans_compose_at_pixel_and_fractional_endpoints() {
+    let a = point(100, 200)
+    let b = point(135, 227)
+    let c = point(180, 250)
+    let ab = drag(from_start(), a, b, 0)
+    let abc = drag(ab, b, c, 100)
+    let ac = drag(from_start(), a, c, 0)
+    same(abc.view, ac.view)
+    let start = from_start()
+    assert(abc.view.re - start.view.re == -80 * start.view.u)
+    assert(abc.view.im - start.view.im == 50 * start.view.u)
+    assert(abc.view.u == start.view.u)
+
+    let a = CssPoint { x: 195 * ONE + ONE / 131072, y: 422 * ONE - ONE / 262144 }
+    let b = CssPoint { x: 195 * ONE + ONE / 65536, y: 422 * ONE + ONE / 131072 }
+    let c = CssPoint { x: 195 * ONE + 3 * ONE / 131072, y: 422 * ONE - ONE / 131072 }
+    let ab = drag(from_start(), a, b, 0)
+    let abc = drag(ab, b, c, 100)
+    let ac = drag(from_start(), a, c, 0)
+    same(abc.view, ac.view)
+    assert(abc.view.re == start.view.re - start.view.u / 32768 + start.view.u / 65536)
+    assert(abc.view.im == start.view.im)
+}
+
+#[test]
+fn camera_zoom_anchor_grid_and_limits() {
+    let state = init(orbit_reference(), phone())
+    let p = CssPoint { x: 300 * ONE + ONE / 8, y: 120 * ONE - ONE / 16 }
+    let before = plane_at(state.view, state.size, p)
+    let zoomed = zoom_about(state.view, state.size, p, 2 * ONE, state.reset)
+    let after = plane_at(zoomed, state.size, p)
+    assert(before.re == after.re && before.im == after.im)
+    assert(zoomed.u == state.view.u / 2)
+
+    let below = number_from_bits(0x3ff000007fffffff)
+    let tie = number_from_bits(0x3ff0000080000000)
+    let p = point(300, 120)
+    same(zoom_about(state.view, state.size, p, below, state.reset), state.view)
+    same(zoom_about(state.view, state.size, p, tie, state.reset),
+        Camera { re: -0x5ffff87627db13a9b13b864, im: 0x15ae998ec501fd5e8c8, u: 0x126124ec4ed74d73b13b26 })
+
+    let min_view = zoom_about(state.view, state.size, p, ONE << 80, state.reset)
+    assert(min_view.u == MIN_U && MIN_U == 1 << 48)
+    let max_view = zoom_about(state.view, state.size, p, ONE / 4, state.reset)
+    assert(max_view.u == state.reset.u * 2)
+    let far = clamp_camera(Camera { re: 1 << 120, im: -(1 << 120), u: state.reset.u }, state.reset)
+    assert(far.re == 5 << 90 && far.im == -(5 << 90))
+    let start = init(orbit_reference(), phone())
+    let edge = drag(start, point(1500, 1500), point(0, 0), 0)
+    assert(edge.view.re == CENTRE_LIMIT && edge.view.im == -CENTRE_LIMIT)
+}
+
+#[test]
+fn camera_distance_uses_subpixel_ties_towards_positive_infinity() {
+    let unit = 1 << 48
+    assert(distance(unit, number_from_bits(0x3edfffffffffffff)) == 0)
+    assert(distance(unit, number_from_bits(0x3ee0000000000000)) == 1 << 32)
+    assert(distance(unit, number_from_bits(0xbee0000000000000)) == 0)
+    assert(distance(unit, number_from_bits(0xbee0000000000001)) == -(1 << 32))
+    assert(distance(unit + 65535, -ONE / 65536) == -(1 << 32))
+    let box = box_size(0x3ff8000000000000, bits(1))
+    assert(box.width == 3 * ONE / 2)
+    let p = point_from_client(0x4059100000000000, 0x4069040000000000, bits(100), bits(200))
+    assert(p.x == ONE / 4 && p.y == ONE / 8)
+}
+
+fn check_text<const N: usize>(_ address: Address, _ text: String<N>) {
+    assert(address.len == text.len())
+    var i: usize = 0
+    while i < address.len {
+        assert(address.bytes[i] == text.byte_at(i))
+        i = i + 1
+    }
+}
+
+fn cut(_ address: ref Address, _ start: usize, _ count: usize) -> AddressPart {
+    var part = AddressPart { bytes: [0; 28], len: count }
+    var i: usize = 0
+    while i < count {
+        part.bytes[i] = address.bytes[start + i]
+        i = i + 1
+    }
+    part
+}
+
+#[test]
+fn camera_url_roundtrip_and_canonical_aliases() {
+    let reset = init(orbit_reference(), phone()).reset
+    let camera = Camera { re: -(3 << 88) + 5, im: 123456789, u: 1 << 80 }
+    let address = encode_camera(camera)
+    // Split the encoded output at the fixture's field boundaries.
+    let back = decode_camera(cut(ref address, 3, 24), cut(ref address, 31, 7), cut(ref address, 41, 21), reset)
+    match back {
+        Option::Some(view) => same(view, camera),
+        Option::None => assert(false),
+    }
+    let alias = init_from_address(orbit_reference(), phone(), field("-000"), field("000a"), field("0001000000000000"))
+    assert(!alias.following)
+    check_text(encode_camera(alias.view), "re=0&im=a&u=1000000000000")
+    let low = init_from_address(orbit_reference(), phone(), field("fffffffffffffffffffffffffff"), field("-fffffffffffffffffffffffffff"), field("1"))
+    assert(low.view.re == CENTRE_LIMIT && low.view.im == -CENTRE_LIMIT && low.view.u == MIN_U)
+    let high = init_from_address(orbit_reference(), phone(), field("0"), field("0"), field("fffffffffffffffffffffffffff"))
+    assert(high.view.u == reset.u * 2)
+    let empty = field("")
+    let zero = field("0")
+    let one = field("1")
+    assert(decode_camera(empty, zero, one, reset).is_none())
+    assert(decode_camera(field("A"), zero, one, reset).is_none())
+    assert(decode_camera(field("+1"), zero, one, reset).is_none())
+    assert(decode_camera(field("0x1"), zero, one, reset).is_none())
+    assert(decode_camera(field("ffffffffffffffffffffffffffff"), zero, one, reset).is_none())
+    assert(decode_camera(zero, zero, field("-0"), reset).is_none())
+    assert(decode_camera(zero, zero, field("-1"), reset).is_none())
+    assert(decode_camera(zero, zero, field("1 "), reset).is_none())
+    let fallback = init_from_address(orbit_reference(), phone(), zero, zero, empty)
+    assert(fallback.following)
+    same(fallback.view, reset)
+}
+
+fn pinch(_ dense: bool) -> State {
+    let a = down(from_start(), 7, point(120, 400), 0)
+    var both = down(a, 8, point(270, 400), 1)
+    if dense {
+        var i: u64 = 1
+        while i < 50 {
+            both = move_to(both, 7, point(120 - i, 400 + i / 2), 2 * i)
+            both = move_to(both, 8, point(270 + i, 400 + i / 2), 2 * i + 1)
+            i = i + 1
+        }
+    }
+    let a_end = move_to(both, 7, point(70, 420), 101)
+    move_to(a_end, 8, point(320, 420), 102)
+}
+
+#[test]
+fn camera_pinch_rebases_when_contacts_and_box_change() {
+    let sparse = pinch(false)
+    let dense = pinch(true)
+    // Existing browser pinch fixture, including its factor rounding.
+    same(sparse.view, Camera { re: -0x60000000000000000000000, im: 0x2fc9630568a859d1641880, u: 0x160e2d691402c5ce24d04 })
+    same(dense.view, sparse.view)
+    let start = from_start()
+    let was = plane_at(start.view, start.size, point(195, 400))
+    let carried = plane_at(dense.view, dense.size, point(195, 420))
+    assert(was.re == carried.re && was.im == carried.im)
+
+    let extra = down(dense, 9, point(230, 340), 103)
+    assert(!extra.requests.capture_pointer)
+    let ignored = move_to(extra, 9, point(240, 350), 104)
+    same(ignored.view, sparse.view)
+    assert(!ignored.requests.redraw)
+    let cancel = step(ignored, Event::PointerRelease(7, false), bits(105), false)
+    same(cancel.view, sparse.view)
+    let stationary = move_to(cancel, 8, point(320, 420), 106)
+    same(stationary.view, sparse.view)
+    let resized = step(stationary, Event::Resize(box_size(bits(380), bits(640))), bits(107), false)
+    let before = plane_at(resized.view, resized.size, point(320, 420))
+    let moved = move_to(resized, 8, point(340, 450), 108)
+    let after = plane_at(moved.view, moved.size, point(340, 450))
+    assert(before.re == after.re && before.im == after.im)
+    assert(moved.view.u == sparse.view.u)
+    let blocked = step(moved, Event::PointerDown(1, point(0, 0), true, 2), bits(109), false)
+    assert(!blocked.requests.capture_pointer)
+}
+
+#[test]
+fn camera_pinch_spread_threshold_and_floor() {
+    let start = from_start()
+    let p = point(100, 300)
+    let near = CssPoint { x: p.x + ONE / 2, y: p.y }
+    let a = down(from_start(), 1, p, 0)
+    let both = down(a, 2, near, 1)
+    let moved = move_to(both, 2, point(110, 300), 2)
+    assert(moved.view.u == start.view.u)
+
+    let a = down(from_start(), 1, p, 0)
+    let both = down(a, 2, point(101, 300), 1)
+    let together = move_to(both, 2, p, 2)
+    assert(together.view.u == 2 * start.view.u)
+}
+
+#[test]
+fn camera_wheel_modes_and_control_match_browser() {
+    let p = point(200, 400)
+    let pixel = step(init(orbit_reference(), phone()), Event::Wheel(p, bits(32), 0, false), 0, false)
+    same(pixel.view, Camera { re: -0x60484c81131793e296f7da8, im: -0x13e1d6b20ce244b650f5b0, u: 0x1348814904a4b8696f91ea })
+    let line = step(init(orbit_reference(), phone()), Event::Wheel(p, bits(2), 1, false), 0, false)
+    same(line.view, pixel.view)
+    assert(!pixel.requests.tick && pixel.requests.redraw)
+    let page = step(init(orbit_reference(), phone()), Event::Wheel(p, bits(1), 2, false), 0, false)
+    same(page.view, Camera { re: -0x64b8cef3bc6c795e5867394, im: -0x14c6c1ca09dd4938b82c958, u: 0x217d55eb2281305bda8fe6 })
+    let ctrl = step(init(orbit_reference(), phone()), Event::Wheel(p, bits(32), 0, true), 0, false)
+    same(ctrl.view, Camera { re: -0x622a83af7fa43a9c2fca254, im: -0x987dd04319f6848d2463d8, u: 0x194f9843f99a0121beffa6 })
+    let out = step(init(orbit_reference(), phone()), Event::Wheel(p, bits(1 << 25), 2, false), 0, false)
+    assert(out.view.u == 2 * out.reset.u)
+    let closer = step(init(orbit_reference(), phone()), Event::Wheel(p, bits(1 << 25) | (1 << 63), 2, false), 0, false)
+    assert(closer.view.u == MIN_U)
+}
+
+fn tap(_ state: own State, _ p: CssPoint, _ start: u64, _ release: u64, _ up: bool) -> State {
+    let pressed = down(state, 4, p, start)
+    step(pressed, Event::PointerRelease(4, up), bits(release), true)
+}
+
+#[test]
+fn camera_taps_easing_keys_and_settle() {
+    let p = point(100, 200)
+    let first = tap(init(orbit_reference(), phone()), p, 0, 50, true)
+    let second = tap(first, p, 250, 300, true)
+    assert(second.view.u == second.reset.u / 2 && !second.requests.tick)
+    let a = plane_at(second.reset, second.size, p)
+    let b = plane_at(second.view, second.size, p)
+    assert(a.re == b.re && a.im == b.im)
+
+    let first = tap(init(orbit_reference(), phone()), p, 0, 50, false)
+    let second = tap(first, p, 250, 300, true)
+    assert(second.view.u == second.reset.u)
+    let third = tap(second, p, 650, 700, true)
+    assert(third.view.u == third.reset.u)
+
+    let first = tap(init(orbit_reference(), phone()), p, 0, 300, true)
+    let second = tap(first, p, 320, 350, true)
+    assert(second.view.u == second.reset.u)
+    let third = tap(second, point(140, 200), 380, 400, true)
+    assert(third.view.u == third.reset.u)
+
+    let first = down(init(orbit_reference(), phone()), 4, p, 0)
+    let moved = move_to(first, 4, point(111, 200), 20)
+    let returned = move_to(moved, 4, p, 30)
+    let released = step(returned, Event::PointerRelease(4, true), bits(40), true)
+    let tapped = tap(released, p, 60, 80, true)
+    assert(tapped.view.u == tapped.reset.u)
+
+    let waiting = step(init(orbit_reference(), phone()), Event::ZoomIn, bits(100), false)
+    assert(waiting.requests.tick && !waiting.requests.redraw)
+    let mid = step(waiting, Event::Tick, bits(200), false)
+    assert(mid.view.u == 0xcff0b20682639ebf62a9d)
+    let end = step(mid, Event::Tick, bits(300), false)
+    assert(end.view.u == 0x930930930930930930931 && !end.requests.tick)
+    let early = step(end, Event::Settle, bits(439), false)
+    assert(early.interacting && !early.requests.sync_address)
+    let settled = step(early, Event::Settle, bits(440), false)
+    assert(!settled.interacting && settled.requests.sync_address)
+    let left = step(settled, Event::Key(0x4172726f774c656674, false), bits(450), false)
+    assert(left.requests.key_handled && left.view.re < left.reset.re)
+    let right = step(init(orbit_reference(), phone()), Event::Key(0x4172726f775269676874, true), 0, false)
+    assert(right.requests.key_handled && right.view.re > right.reset.re)
+    let up = step(init(orbit_reference(), phone()), Event::Key(0x4172726f775570, false), 0, false)
+    assert(up.view.im > 0)
+    let down = step(init(orbit_reference(), phone()), Event::Key(0x4172726f77446f776e, false), 0, false)
+    assert(down.view.im < 0)
+    let other = step(down, Event::Key(65, false), 0, false)
+    assert(!other.requests.key_handled && !other.requests.redraw)
+    let reset = step(left, Event::Key(48, false), bits(500), false)
+    assert(reset.requests.key_handled && reset.following)
+    same(reset.view, reset.reset)
+}
+
+#[test]
+fn camera_fits_reference_and_keeps_reference_mode_on_resize() {
+    let reference = orbit_reference()
+    let size = box_size(bits(224), bits(160))
+    let start = init(reference, size)
+    same(start.view, reference.camera)
+    let resized = step(start, Event::Resize(phone()), 0, false)
+    assert(resized.view.u == 0x1261261261261261261262)
+    assert(resized.view.u * 390 >= reference.camera.u * 224 && resized.view.u * 844 >= reference.camera.u * 160)
+    let shown = step(resized, Event::ShowReference, bits(1), false)
+    assert(shown.reference_mode && !shown.following && shown.requests.clear_frame)
+    let smaller = step(shown, Event::Resize(box_size(bits(140), bits(250))), bits(2), false)
+    assert(smaller.reference_mode && smaller.requests.redraw)
+    same(smaller.view, reference.camera)
+    let left = down(smaller, 0, point(50, 100), 3)
+    assert(!left.reference_mode && left.following && left.requests.clear_frame)
+    same(left.view, left.reset)
+    let other = step(left, Event::Settle, bits(143), false)
+    assert(other.interacting && other.requests.arm_settle && !other.requests.sync_address)
+    let reset = step(other, Event::Reset, bits(200), false)
+    assert(reset.following && !reset.reference_mode)
+    same(reset.view, reset.reset)
+
+    let zooming = step(init(reference, phone()), Event::ZoomOut, 0, false)
+    let cancelled = down(zooming, 1, point(50, 100), 30)
+    assert(!cancelled.requests.tick)
+    let stale = step(cancelled, Event::Tick, bits(200), false)
+    assert(!stale.requests.redraw && stale.view.u == stale.reset.u)
+}

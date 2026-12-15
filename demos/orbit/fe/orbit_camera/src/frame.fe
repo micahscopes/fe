@@ -1,0 +1,147 @@
+use core::marker::Copy
+use ingot::numbers::{CSS_LIMIT, ONE, clamp, max, min, number_from_bits, round_grid, sqrt_floor}
+use ingot::view::{BoxSize, Camera, orbit_reference}
+
+const MAX_FRAME_SIDE: u32 = 4096
+pub(ingot) const GPU_WORK: i256 = 1 << 27
+const GPU_PIXELS: i256 = 1 << 19
+const WASM_PIXELS: i256 = 1 << 16
+const WASM_WORK: i256 = 1 << 23
+// The stage's eight base-8192 digits have 91 fractional bits and one integer digit.
+const STAGE_BOUND: i256 = 8192 << 91
+
+pub enum FrameMode {
+    GpuCoarse,
+    GpuSettled,
+    WasmCoarse,
+    WasmSettled,
+    Reference,
+}
+
+impl Copy for FrameMode {}
+
+pub struct FramePixels {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Copy for FramePixels {}
+
+/// The uncapped device-density request, rounded to the nearest whole pixel.
+pub struct DevicePixels {
+    pub width: u128,
+    pub height: u128,
+}
+
+pub(ingot) struct FramePlan {
+    pub requested: DevicePixels,
+    pub actual: FramePixels,
+    pub css: BoxSize,
+    pub limit: u32,
+    reference: bool,
+}
+
+impl FramePlan {
+    /// Return the actual centre and half pixel only if they and every pixel centre fit the stage.
+    pub(ingot) fn stage_view(self, _ camera: Camera) -> Option<(Camera, i256)> {
+        let view = if self.reference { orbit_reference().camera } else { camera }
+        // Even at the largest frame width and smallest CSS width, a larger scale cannot fit.
+        // This also bounds the product below for callers supplying arbitrary camera integers.
+        if view.u <= 0 || view.u >= 2 * (MAX_FRAME_SIDE as i256) * STAGE_BOUND {
+            return Option::None
+        }
+        let half = if self.reference {
+            view.u / 2
+        } else {
+            view.u * self.css.width / (2 * ONE * (self.actual.width as i256))
+        }
+        if half == 0 || half >= STAGE_BOUND
+            || !axis_fits(view.re, half, self.actual.width)
+            || !axis_fits(view.im, half, self.actual.height)
+        {
+            return Option::None
+        }
+        Option::Some((view, half))
+    }
+}
+
+fn axis_fits(_ centre: i256, _ half: i256, _ side: u32) -> bool {
+    let room = STAGE_BOUND - ((side - 1) as i256) * half
+    centre > -room && centre < room
+}
+
+fn frame_side(_ side: i256) -> u32 {
+    clamp(side, 1, MAX_FRAME_SIDE as i256).downcast_truncate()
+}
+
+fn device_side(_ css: i256, _ density: i256) -> i256 {
+    max(1, round_grid(css * density / ONE, ONE))
+}
+
+fn fit_axis(_ axis: i256, _ other: i256, _ native: i256, _ budget: i256, _ longest: i256) -> i256 {
+    let by_work = sqrt_floor(budget * axis / other)
+    let by_side = (MAX_FRAME_SIDE as i256) * axis / longest
+    min(native, min(by_work, by_side))
+}
+
+/// For live frames the limit is the current orbit iteration limit, in 1..=1024.
+/// The reference has its own geometry and limit.
+pub(ingot) fn plan_frame(_ box_css: BoxSize, _ density_bits: u64, _ limit: u32, _ mode: FrameMode) -> Option<FramePlan> {
+    let css = BoxSize {
+        width: clamp(box_css.width, ONE, CSS_LIMIT),
+        height: clamp(box_css.height, ONE, CSS_LIMIT),
+    }
+    let (pixel_limit, work_limit, reduction, use_measured_css) = match mode {
+        FrameMode::GpuCoarse => (GPU_PIXELS, GPU_WORK, 4, false),
+        FrameMode::GpuSettled => (2 * GPU_PIXELS, GPU_WORK, 1, true),
+        FrameMode::WasmCoarse => (WASM_PIXELS, WASM_WORK, 4, false),
+        FrameMode::WasmSettled => (WASM_PIXELS, WASM_WORK, 1, false),
+        FrameMode::Reference => {
+            let reference = orbit_reference()
+            return Option::Some(FramePlan {
+                requested: DevicePixels { width: reference.width as u128, height: reference.height as u128 },
+                actual: FramePixels { width: reference.width, height: reference.height },
+                css: css,
+                limit: 128,
+                reference: true,
+            })
+        }
+    }
+    if limit == 0 || limit > 1024 {
+        return Option::None
+    }
+    let raw_density = number_from_bits(density_bits)
+    let density = if raw_density > 0 { raw_density } else { ONE }
+    let native_width = device_side(css.width, density)
+    let native_height = device_side(css.height, density)
+    let requested = DevicePixels {
+        width: native_width.downcast_truncate(),
+        height: native_height.downcast_truncate(),
+    }
+    let budget = min(pixel_limit, work_limit / (limit as i256))
+    let (size, width, height) = if use_measured_css {
+        // Fit both axes at the same density before quantizing them to whole pixels.
+        let longest = max(css.width, css.height)
+        (
+            css,
+            fit_axis(css.width, css.height, native_width, budget, longest),
+            fit_axis(css.height, css.width, native_height, budget, longest),
+        )
+    } else {
+        // Preserve the page's rounded CSS geometry and quarter-side previews.
+        let w = round_grid(css.width, ONE)
+        let h = round_grid(css.height, ONE)
+        (
+            BoxSize { width: w * ONE, height: h * ONE },
+            min(w * density / ONE, sqrt_floor(budget * w / h)) / reduction,
+            min(h * density / ONE, sqrt_floor(budget * h / w)) / reduction,
+        )
+    }
+    Option::Some(FramePlan {
+        requested: requested,
+        actual: FramePixels { width: frame_side(width), height: frame_side(height) },
+        css: size,
+        limit: limit,
+        reference: false,
+    })
+}

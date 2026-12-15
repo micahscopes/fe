@@ -1,0 +1,438 @@
+use ingot::address::{AddressPart, decode_camera}
+use ingot::numbers::{ONE, LN_2, ZOOM_GRID, binary_round, clamp, exp_grid, max, min, number_from_bits, round_grid, times}
+use ingot::view::{BoxSize, Camera, CssPoint, Reference, carry_anchor, clamp_camera, middle, midpoint, reset_camera, spread}
+
+const TAP_MS: i256 = 300 * ONE
+const SETTLE_MS: i256 = 140 * ONE
+
+/// Browser event kinds. Times and wheel deltas are binary64 words, and geometry
+/// is obtained from box_size and point_from_client.
+pub enum Event {
+    PointerDown(i64, CssPoint, bool, i32),
+    PointerMove(i64, CssPoint),
+    PointerRelease(i64, bool),
+    Wheel(CssPoint, u64, u32, bool),
+    Key(u128, bool),
+    ZoomIn,
+    ZoomOut,
+    Tick,
+    Settle,
+    Reset,
+    ShowReference,
+    Resize(BoxSize),
+    SetCamera(Camera),
+}
+
+/// Requests emitted by the most recent event. Tick stays true while a zoom is pending.
+pub struct Requests {
+    pub capture_pointer: bool,
+    pub key_handled: bool,
+    pub clear_frame: bool,
+    pub redraw: bool,
+    pub tick: bool,
+    pub arm_settle: bool,
+    pub sync_address: bool,
+}
+
+fn empty_requests() -> Requests {
+    Requests {
+        capture_pointer: false, key_handled: false, clear_frame: false, redraw: false,
+        tick: false, arm_settle: false, sync_address: false,
+    }
+}
+
+struct Contacts {
+    count: u8,
+    first_id: i64,
+    second_id: i64,
+    first: CssPoint,
+    second: CssPoint,
+}
+
+impl Contacts {
+    fn slot(self, _ id: i64) -> u8 {
+        if self.count > 0 && self.first_id == id { 1 }
+        else if self.count == 2 && self.second_id == id { 2 }
+        else { 0 }
+    }
+}
+
+struct Gesture {
+    view: Camera,
+    point: CssPoint,
+    spread: i256,
+}
+
+struct Tap {
+    valid: bool,
+    point: CssPoint,
+    time: i256,
+}
+
+struct Animation {
+    pending: bool,
+    from: Camera,
+    size: BoxSize,
+    point: CssPoint,
+    started: i256,
+    zoom_in: bool,
+}
+
+pub struct State {
+    pub size: BoxSize,
+    pub view: Camera,
+    pub reset: Camera,
+    pub following: bool,
+    pub reference_mode: bool,
+    pub interacting: bool,
+    pub settle_at: i256,
+    pub requests: Requests,
+    reference: Reference,
+    contacts: Contacts,
+    gesture: Gesture,
+    tap_start: Tap,
+    last_tap: Tap,
+    animating: bool,
+    animation: Animation,
+}
+
+pub fn init(_ reference: Reference, _ size: BoxSize) -> State {
+    let reset = reset_camera(reference, size)
+    let origin = CssPoint { x: 0, y: 0 }
+    State {
+        size: size, view: reset, reset: reset, reference: reference,
+        following: true, reference_mode: false, interacting: false, settle_at: 0,
+        requests: empty_requests(),
+        contacts: Contacts { count: 0, first_id: 0, second_id: 0, first: origin, second: origin },
+        gesture: Gesture { view: reset, point: origin, spread: 0 },
+        tap_start: Tap { valid: false, point: origin, time: 0 },
+        last_tap: Tap { valid: false, point: origin, time: 0 },
+        animating: false,
+        animation: Animation {
+            pending: false, from: reset, size: size, point: origin, started: 0, zoom_in: true,
+        },
+    }
+}
+
+pub fn init_from_address(
+    _ reference: Reference, _ size: BoxSize, _ re: AddressPart, _ im: AddressPart, _ u: AddressPart,
+) -> State {
+    var state = init(reference, size)
+    match decode_camera(re, im, u, state.reset) {
+        Option::Some(view) => {
+            state.view = view
+            state.following = false
+        }
+        Option::None => {}
+    }
+    state
+}
+
+fn touch(_ state: mut State, _ now: i256) {
+    state.interacting = true
+    state.settle_at = now + SETTLE_MS
+    state.requests.arm_settle = true
+}
+
+fn leave_reference(_ state: mut State) {
+    if state.reference_mode {
+        state.reference_mode = false
+        state.following = true
+        state.view = state.reset
+        state.requests.clear_frame = true
+    }
+}
+
+fn set_camera(_ state: mut State, _ camera: Camera, _ now: i256) {
+    leave_reference(mut state)
+    state.view = camera
+    state.following = false
+    state.requests.redraw = true
+    touch(mut state, now)
+}
+
+fn reset_view(_ state: mut State, _ now: i256) {
+    leave_reference(mut state)
+    state.following = true
+    state.view = state.reset
+    state.animating = false
+    state.requests.redraw = true
+    touch(mut state, now)
+}
+
+fn zoom_by(_ state: mut State, _ zoom_in: bool, _ point: CssPoint, _ now: i256, _ reduced_motion: bool) {
+    leave_reference(mut state)
+    if reduced_motion {
+        let factor = if zoom_in { 2 * ZOOM_GRID } else { ZOOM_GRID / 2 }
+        let camera = carry_anchor(state.view, state.size, point, point, factor, state.reset)
+        set_camera(mut state, camera, now)
+    } else {
+        state.animation = Animation {
+            pending: true, from: state.view, size: state.size, point: point,
+            started: now, zoom_in: zoom_in,
+        }
+        state.animating = true
+    }
+}
+
+fn tick(_ state: mut State, _ now: i256) {
+    if !state.animation.pending {
+        return
+    }
+    let elapsed = binary_round(now - state.animation.started)
+    let t = binary_round(clamp(elapsed / 200, 0, ONE))
+    let twice = binary_round(2 * t)
+    let squared = binary_round(times(t, t))
+    let eased = binary_round(times(squared, binary_round(3 * ONE - twice)))
+    let power = times(if state.animation.zoom_in { LN_2 } else { -LN_2 }, eased)
+    let factor = exp_grid(power)
+    let p = state.animation.point
+    let camera = carry_anchor(state.animation.from, state.animation.size, p, p, factor, state.reset)
+    if t == ONE {
+        state.animation.pending = false
+        state.animating = false
+    }
+    set_camera(mut state, camera, now)
+}
+
+fn rebase(_ state: mut State) {
+    if state.contacts.count > 0 {
+        let two = state.contacts.count == 2
+        let a = state.contacts.first
+        let b = state.contacts.second
+        state.gesture = Gesture {
+            view: state.view, point: if two { midpoint(a, b) } else { a },
+            spread: if two { spread(a, b) } else { 0 },
+        }
+    }
+}
+
+fn pointer_down(_ state: mut State, _ id: i64, _ point: CssPoint, _ mouse: bool, _ button: i32, _ now: i256) {
+    let slot = state.contacts.slot(id)
+    if (mouse && button != 0) || (state.contacts.count == 2 && slot == 0) {
+        return
+    }
+    state.animation.pending = false
+    state.animating = false
+    leave_reference(mut state)
+    if slot == 1 || state.contacts.count == 0 {
+        state.contacts.first_id = id
+        state.contacts.first = point
+    } else {
+        state.contacts.second_id = id
+        state.contacts.second = point
+    }
+    if slot == 0 {
+        state.contacts.count = state.contacts.count + 1
+    }
+    state.tap_start = Tap { valid: state.contacts.count == 1, point: point, time: now }
+    rebase(mut state)
+    state.requests.capture_pointer = true
+    touch(mut state, now)
+}
+
+fn pointer_move(_ state: mut State, _ id: i64, _ point: CssPoint, _ now: i256) {
+    let slot = state.contacts.slot(id)
+    if slot == 0 {
+        return
+    }
+    if slot == 1 {
+        state.contacts.first = point
+    } else {
+        state.contacts.second = point
+    }
+    if state.tap_start.valid && spread(point, state.tap_start.point) > 10 * ONE {
+        state.tap_start.valid = false
+    }
+    let two = state.contacts.count == 2
+    let a = state.contacts.first
+    let b = state.contacts.second
+    let target = if two { midpoint(a, b) } else { a }
+    let factor = if two && state.gesture.spread >= ONE {
+        let ratio = binary_round(max(spread(a, b), ONE / 2) * ONE / state.gesture.spread)
+        round_grid(ratio, ONE / ZOOM_GRID)
+    } else {
+        ZOOM_GRID
+    }
+    let camera = carry_anchor(state.gesture.view, state.size, state.gesture.point, target, factor, state.reset)
+    set_camera(mut state, camera, now)
+}
+
+fn pointer_release(_ state: mut State, _ id: i64, _ up: bool, _ now: i256, _ reduced_motion: bool) {
+    let slot = state.contacts.slot(id)
+    if slot == 0 {
+        return
+    }
+    let point = if slot == 1 { state.contacts.first } else { state.contacts.second }
+    if slot == 1 && state.contacts.count == 2 {
+        state.contacts.first_id = state.contacts.second_id
+        state.contacts.first = state.contacts.second
+    }
+    state.contacts.count = state.contacts.count - 1
+    if up && state.tap_start.valid && binary_round(now - state.tap_start.time) < TAP_MS && state.contacts.count == 0 {
+        if state.last_tap.valid && binary_round(now - state.last_tap.time) < TAP_MS + 100 * ONE
+            && spread(point, state.last_tap.point) < 40 * ONE {
+            state.last_tap.valid = false
+            zoom_by(mut state, true, point, now, reduced_motion)
+        } else {
+            state.last_tap = Tap { valid: true, point: point, time: now }
+        }
+    }
+    state.tap_start.valid = false
+    rebase(mut state)
+    touch(mut state, now)
+}
+
+fn wheel(_ state: mut State, _ point: CssPoint, _ delta: u64, _ mode: u32, _ ctrl: bool, _ now: i256) {
+    let pixels = if mode == 1 { 16 } else if mode == 2 { 400 } else { 1 }
+    let sensitivity = number_from_bits(if ctrl { 0x3f847ae147ae147b } else { 0x3f589374bc6a7efa })
+    let amount = binary_round(number_from_bits(delta) * pixels)
+    let factor = exp_grid(binary_round(times(-amount, sensitivity)))
+    let camera = carry_anchor(state.view, state.size, point, point, factor, state.reset)
+    set_camera(mut state, camera, now)
+}
+
+// The key is the UTF-8 bytes of KeyboardEvent.key packed in big-endian order.
+const ARROW_LEFT: u128 = 0x4172726f774c656674
+const ARROW_RIGHT: u128 = 0x4172726f775269676874
+const ARROW_UP: u128 = 0x4172726f775570
+const ARROW_DOWN: u128 = 0x4172726f77446f776e
+
+fn key(_ state: mut State, _ code: u128, _ shift: bool, _ now: i256, _ reduced_motion: bool) {
+    let centre = middle(state.size)
+    state.requests.key_handled = true
+    if code == ARROW_LEFT || code == ARROW_RIGHT || code == ARROW_UP || code == ARROW_DOWN {
+        let fraction = number_from_bits(if shift { 0x3fd999999999999a } else { 0x3fbeb851eb851eb8 })
+        let amount = binary_round(times(fraction, min(state.size.width, state.size.height)))
+        let dx = if code == ARROW_LEFT { amount } else if code == ARROW_RIGHT { -amount } else { 0 }
+        let dy = if code == ARROW_UP { amount } else if code == ARROW_DOWN { -amount } else { 0 }
+        let target = CssPoint { x: binary_round(centre.x + dx), y: binary_round(centre.y + dy) }
+        let camera = carry_anchor(state.view, state.size, centre, target, ZOOM_GRID, state.reset)
+        set_camera(mut state, camera, now)
+    } else if code == 43 || code == 61 || code == 45 || code == 95 {
+        zoom_by(mut state, code == 43 || code == 61, centre, now, reduced_motion)
+    } else if code == 48 {
+        reset_view(mut state, now)
+    } else {
+        state.requests.key_handled = false
+    }
+}
+
+pub fn step(_ state: own State, _ event: own Event, _ time: u64, _ reduced_motion: bool) -> State {
+    var next = state
+    let now = number_from_bits(time)
+    next.requests = empty_requests()
+    match event {
+        Event::PointerDown(id, point, mouse, button) => pointer_down(mut next, id, point, mouse, button, now),
+        Event::PointerMove(id, point) => pointer_move(mut next, id, point, now),
+        Event::PointerRelease(id, up) => pointer_release(mut next, id, up, now, reduced_motion),
+        Event::Wheel(point, delta, mode, ctrl) => wheel(mut next, point, delta, mode, ctrl, now),
+        Event::Key(code, shift) => key(mut next, code, shift, now, reduced_motion),
+        Event::ZoomIn => {
+            let p = middle(next.size)
+            zoom_by(mut next, true, p, now, reduced_motion)
+        }
+        Event::ZoomOut => {
+            let p = middle(next.size)
+            zoom_by(mut next, false, p, now, reduced_motion)
+        }
+        Event::Tick => tick(mut next, now),
+        Event::Settle => {
+            if next.interacting && now < next.settle_at {
+                next.requests.arm_settle = true
+            } else if next.interacting {
+                if next.contacts.count > 0 || next.animating {
+                    touch(mut next, now)
+                } else {
+                    next.interacting = false
+                    next.requests.redraw = true
+                    next.requests.sync_address = true
+                }
+            }
+        }
+        Event::Reset => reset_view(mut next, now),
+        Event::ShowReference => {
+            next.reference_mode = true
+            next.following = false
+            next.view = next.reference.camera
+            next.requests.clear_frame = true
+            next.requests.redraw = true
+            touch(mut next, now)
+        }
+        Event::SetCamera(camera) => {
+            let bounded = clamp_camera(camera, next.reset)
+            set_camera(mut next, bounded, now)
+        }
+        Event::Resize(size) => {
+            next.size = size
+            next.reset = reset_camera(next.reference, size)
+            if next.following {
+                next.view = next.reset
+            } else if !next.reference_mode {
+                next.view = clamp_camera(next.view, next.reset)
+            }
+            rebase(mut next)
+            next.requests.redraw = true
+        }
+    }
+    next.requests.tick = next.animation.pending
+    next
+}
+
+/// The adapter serializes semantic fields independently of the compiler's State layout.
+/// The caller supplies the fixed reference on decode. Requests describe only the last step.
+pub const STATE_FIELDS: usize = 37
+
+pub fn state_fields(_ state: State) -> [i256; STATE_FIELDS] {
+    let flags = (state.following as i256) | ((state.reference_mode as i256) << 1)
+        | ((state.interacting as i256) << 2) | ((state.animating as i256) << 3)
+        | ((state.tap_start.valid as i256) << 4) | ((state.last_tap.valid as i256) << 5)
+        | ((state.animation.pending as i256) << 6) | ((state.animation.zoom_in as i256) << 7)
+    [
+        state.size.width, state.size.height, state.view.re, state.view.im, state.view.u,
+        state.reset.re, state.reset.im, state.reset.u, flags, state.settle_at,
+        state.contacts.count as i256, state.contacts.first_id as i256, state.contacts.second_id as i256,
+        state.contacts.first.x, state.contacts.first.y, state.contacts.second.x, state.contacts.second.y,
+        state.gesture.view.re, state.gesture.view.im, state.gesture.view.u,
+        state.gesture.point.x, state.gesture.point.y, state.gesture.spread,
+        state.tap_start.point.x, state.tap_start.point.y, state.tap_start.time,
+        state.last_tap.point.x, state.last_tap.point.y, state.last_tap.time,
+        state.animation.from.re, state.animation.from.im, state.animation.from.u,
+        state.animation.size.width, state.animation.size.height,
+        state.animation.point.x, state.animation.point.y, state.animation.started,
+    ]
+}
+
+pub fn state_from_fields(_ reference: Reference, _ fields: own [i256; STATE_FIELDS]) -> State {
+    let flags = fields[8]
+    State {
+        size: BoxSize { width: fields[0], height: fields[1] },
+        view: Camera { re: fields[2], im: fields[3], u: fields[4] },
+        reset: Camera { re: fields[5], im: fields[6], u: fields[7] },
+        following: flags & 1 != 0, reference_mode: flags & 2 != 0,
+        interacting: flags & 4 != 0, animating: flags & 8 != 0,
+        settle_at: fields[9], requests: empty_requests(), reference: reference,
+        contacts: Contacts {
+            count: fields[10].downcast_truncate(),
+            first_id: fields[11].downcast_truncate(), second_id: fields[12].downcast_truncate(),
+            first: CssPoint { x: fields[13], y: fields[14] },
+            second: CssPoint { x: fields[15], y: fields[16] },
+        },
+        gesture: Gesture {
+            view: Camera { re: fields[17], im: fields[18], u: fields[19] },
+            point: CssPoint { x: fields[20], y: fields[21] }, spread: fields[22],
+        },
+        tap_start: Tap {
+            valid: flags & 16 != 0, point: CssPoint { x: fields[23], y: fields[24] }, time: fields[25],
+        },
+        last_tap: Tap {
+            valid: flags & 32 != 0, point: CssPoint { x: fields[26], y: fields[27] }, time: fields[28],
+        },
+        animation: Animation {
+            pending: flags & 64 != 0, zoom_in: flags & 128 != 0,
+            from: Camera { re: fields[29], im: fields[30], u: fields[31] },
+            size: BoxSize { width: fields[32], height: fields[33] },
+            point: CssPoint { x: fields[34], y: fields[35] }, started: fields[36],
+        },
+    }
+}

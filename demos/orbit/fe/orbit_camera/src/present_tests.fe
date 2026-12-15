@@ -1,0 +1,226 @@
+use ingot::{Backend, Band, BoxSize, JobInputs, ONE, PresentationPolicy, PreviewTransition}
+use ingot::{iteration_limit, orbit_reference, reset_camera}
+
+const UNIT_DENSITY: u64 = 0x3ff0000000000000
+
+fn inputs() -> JobInputs {
+    let css = BoxSize { width: 100 * ONE, height: 36 * ONE }
+    let reset = reset_camera(orbit_reference(), css)
+    JobInputs {
+        css: css, density_bits: UNIT_DENSITY, camera: reset, reset_u: reset.u,
+        reference_mode: false, interacting: true, backend: Backend::Gpu, dispatch_pixels: 3600,
+    }
+}
+
+fn submit_preview(_ policy: mut PresentationPolicy) -> u64 {
+    let job = policy.start(inputs(), PreviewTransition::Discard).unwrap()
+    let band = policy.next_band(job.epoch).unwrap()
+    assert(policy.complete(band, 0))
+    let ticket = policy.begin(job.epoch, 0).unwrap()
+    assert(ticket.preview_epoch.is_none() && ticket.progress == 255)
+    assert(policy.present(ticket) && !policy.present(ticket))
+    job.epoch
+}
+
+#[test]
+fn presentation_transition() {
+    var policy = PresentationPolicy::new()
+    let coarse = submit_preview(mut policy)
+    var input = inputs()
+    input.interacting = false
+    let sharp = policy.start(input, PreviewTransition::Retain(coarse)).unwrap()
+    assert(sharp.epoch > coarse && !policy.is_current(coarse))
+    assert(policy.retained_preview(sharp.epoch).unwrap() == coarse)
+    assert(policy.begin(sharp.epoch, 1000).is_none())
+    let band = policy.next_band(sharp.epoch).unwrap()
+    assert(policy.complete(band, 0))
+
+    let max_time: u64 = 0xffffffffffffffff
+    let start = max_time - 160
+    assert(policy.begin(coarse, start).is_none())
+    let first = policy.begin(sharp.epoch, start).unwrap()
+    assert(first.epoch == sharp.epoch && first.preview_epoch.unwrap() == coarse && first.progress == 0)
+    assert(policy.wants_tick(sharp.epoch) && !policy.wants_tick(coarse))
+    assert(policy.begin(sharp.epoch, start).is_none())
+    assert(policy.tick(sharp.epoch, start).is_none())
+    assert(policy.tick(sharp.epoch, start - 1).is_none())
+    assert(policy.tick(coarse, start + 1).is_none())
+    let half = policy.tick(sharp.epoch, start + 80).unwrap()
+    assert(half.preview_epoch.unwrap() == coarse && half.progress == 127)
+    assert(!policy.present(first) && policy.tick(sharp.epoch, start + 79).is_none())
+    var wrong_preview = half
+    wrong_preview.preview_epoch = Option::Some(sharp.epoch)
+    assert(!policy.present(wrong_preview))
+    assert(policy.present(half) && !policy.present(half))
+    let last = policy.tick(sharp.epoch, start + 159).unwrap()
+    assert(last.progress < 255 && last.progress > half.progress)
+    let end = policy.tick(sharp.epoch, max_time).unwrap()
+    assert(end.time_ms == max_time && end.progress == 255 && end.preview_epoch.is_none())
+    assert(policy.retained_preview(sharp.epoch).is_none() && !policy.wants_tick(sharp.epoch))
+    assert(!policy.present(last) && policy.present(end) && !policy.present(last))
+    assert(!policy.present(end) && policy.tick(sharp.epoch, max_time).is_none())
+
+    let coarse = submit_preview(mut policy)
+    let sharp = policy.start(input, PreviewTransition::Retain(coarse)).unwrap()
+    let band = policy.next_band(sharp.epoch).unwrap()
+    assert(policy.complete(band, 0))
+    assert(policy.retained_preview(sharp.epoch).unwrap() == coarse)
+    let too_late = max_time - 159
+    let direct = policy.begin(sharp.epoch, too_late).unwrap()
+    assert(direct.epoch == sharp.epoch && direct.time_ms == too_late)
+    assert(direct.progress == 255 && direct.preview_epoch.is_none())
+    assert(policy.retained_preview(sharp.epoch).is_none() && !policy.wants_tick(sharp.epoch))
+    assert(policy.tick(sharp.epoch, max_time).is_none() && policy.present(direct))
+
+    let coarse = submit_preview(mut policy)
+    let sharp = policy.start(input, PreviewTransition::Retain(coarse)).unwrap()
+    let band = policy.next_band(sharp.epoch).unwrap()
+    assert(policy.complete(band, 0))
+    let before_reset = policy.begin(sharp.epoch, 50).unwrap()
+    policy.reset()
+    let replacement = policy.start(input, PreviewTransition::Retain(coarse)).unwrap()
+    let band = policy.next_band(replacement.epoch).unwrap()
+    assert(policy.complete(band, 0))
+    let direct = policy.begin(replacement.epoch, 60).unwrap()
+    assert(direct.progress == 255 && direct.preview_epoch.is_none())
+    assert(!policy.present(before_reset) && policy.tick(sharp.epoch, 61).is_none())
+    assert(policy.present(direct))
+}
+
+#[test]
+fn preview_requires_completion_permission_and_compatible_view() {
+    var policy = PresentationPolicy::new()
+    var input = inputs()
+    input.interacting = false
+
+    let coarse = policy.start(inputs(), PreviewTransition::Discard).unwrap()
+    let band = policy.next_band(coarse.epoch).unwrap()
+    assert(policy.complete(band, 0))
+    let pending = policy.begin(coarse.epoch, 4).unwrap()
+    let direct = policy.start(input, PreviewTransition::Retain(coarse.epoch)).unwrap()
+    assert(!policy.present(pending) && policy.retained_preview(direct.epoch).is_none())
+
+    submit_preview(mut policy)
+    let direct = policy.start(input, PreviewTransition::Discard).unwrap()
+    assert(policy.retained_preview(direct.epoch).is_none())
+
+    let coarse = submit_preview(mut policy)
+    let wrong_source = policy.start(input, PreviewTransition::Retain(coarse + (1 << 32))).unwrap()
+    assert(policy.retained_preview(wrong_source.epoch).is_none())
+
+    let coarse = submit_preview(mut policy)
+    input.css.width = input.css.width + 1
+    let resized = policy.start(input, PreviewTransition::Retain(coarse)).unwrap()
+    assert(policy.retained_preview(resized.epoch).is_none())
+    input.css.width = input.css.width - 1
+
+    let coarse = submit_preview(mut policy)
+    input.density_bits = input.density_bits + 1
+    let density = policy.start(input, PreviewTransition::Retain(coarse)).unwrap()
+    assert(policy.retained_preview(density.epoch).is_none())
+    input.density_bits = UNIT_DENSITY
+
+    let coarse = submit_preview(mut policy)
+    input.camera.re = input.camera.re + 1
+    let panned = policy.start(input, PreviewTransition::Retain(coarse)).unwrap()
+    assert(policy.retained_preview(panned.epoch).is_none())
+    input.camera.re = input.camera.re - 1
+
+    let coarse = submit_preview(mut policy)
+    input.backend = Backend::Wasm
+    let switched = policy.start(input, PreviewTransition::Retain(coarse)).unwrap()
+    assert(policy.retained_preview(switched.epoch).is_none())
+    input.backend = Backend::Gpu
+
+    let coarse = submit_preview(mut policy)
+    input.reference_mode = true
+    let reference = policy.start(input, PreviewTransition::Retain(coarse)).unwrap()
+    assert(policy.retained_preview(reference.epoch).is_none())
+    input.reference_mode = false
+
+    let coarse = submit_preview(mut policy)
+    input.dispatch_pixels = 0
+    assert(policy.start(input, PreviewTransition::Retain(coarse)).is_none())
+    assert(!policy.ready(coarse))
+}
+
+#[test]
+fn exact_fault_ticket_authorizes_fallback_once() {
+    var policy = PresentationPolicy::new()
+    let coarse = submit_preview(mut policy)
+    var input = inputs()
+    input.interacting = false
+    let sharp = policy.start(input, PreviewTransition::Retain(coarse)).unwrap()
+    let band = policy.next_band(sharp.epoch).unwrap()
+    let high = Band { epoch: band.epoch + (1 << 32), first_row: band.first_row, rows: band.rows }
+    let row = Band { epoch: band.epoch, first_row: band.first_row + 1, rows: band.rows }
+    let extent = Band { epoch: band.epoch, first_row: band.first_row, rows: band.rows + 1 }
+    assert(!policy.fail(high) && !policy.fail(row) && !policy.fail(extent))
+    assert(policy.is_current(sharp.epoch) && !policy.ready(sharp.epoch))
+    assert(policy.retained_preview(sharp.epoch).unwrap() == coarse)
+    assert(policy.fail(band) && !policy.fail(band) && !policy.complete(band, 1))
+    assert(policy.retained_preview(sharp.epoch).is_none() && !policy.is_current(sharp.epoch))
+    input.backend = Backend::Wasm
+    let fallback = policy.start(input, PreviewTransition::Retain(coarse)).unwrap()
+    let fresh = policy.next_band(fallback.epoch).unwrap()
+    assert(fresh.first_row == band.first_row && fresh.rows == band.rows)
+    assert(!policy.fail(band) && policy.complete(fresh, 0) && !policy.fail(fresh))
+    assert(policy.ready(fallback.epoch))
+    assert(policy.begin(fallback.epoch, 100).unwrap().preview_epoch.is_none())
+}
+
+#[test]
+fn exact_pending_presentation_authorizes_failure_once() {
+    var policy = PresentationPolicy::new()
+    let coarse = policy.start(inputs(), PreviewTransition::Discard).unwrap()
+    let band = policy.next_band(coarse.epoch).unwrap()
+    assert(policy.complete(band, 0))
+    let filter = policy.begin(coarse.epoch, 0).unwrap()
+    assert(policy.fail_presentation(filter))
+    assert(!policy.ready(coarse.epoch) && !policy.present(filter))
+
+    let coarse = submit_preview(mut policy)
+    var input = inputs()
+    input.interacting = false
+    let sharp = policy.start(input, PreviewTransition::Retain(coarse)).unwrap()
+    let band = policy.next_band(sharp.epoch).unwrap()
+    assert(policy.complete(band, 0))
+    let stale = policy.begin(sharp.epoch, 10).unwrap()
+    let pending = policy.tick(sharp.epoch, 11).unwrap()
+    assert(!policy.fail_presentation(stale) && !policy.fail_presentation(filter))
+    var wrong = pending
+    wrong.time_ms = stale.time_ms
+    assert(!policy.fail_presentation(wrong))
+    wrong = pending
+    wrong.epoch = pending.epoch + (1 << 32)
+    assert(!policy.fail_presentation(wrong))
+    wrong = pending
+    wrong.progress = pending.progress + 1
+    assert(!policy.fail_presentation(wrong))
+    wrong = pending
+    wrong.preview_epoch = Option::None
+    assert(!policy.fail_presentation(wrong))
+    assert(policy.ready(sharp.epoch) && policy.wants_tick(sharp.epoch))
+    assert(policy.retained_preview(sharp.epoch).unwrap() == coarse)
+    assert(policy.fail_presentation(pending) && !policy.fail_presentation(pending))
+    assert(!policy.present(pending) && !policy.is_current(sharp.epoch))
+    assert(policy.retained_preview(sharp.epoch).is_none() && !policy.wants_tick(sharp.epoch))
+    assert(policy.tick(sharp.epoch, 12).is_none())
+}
+
+#[test]
+fn iteration_zoom_boundaries() {
+    assert(iteration_limit(100, 200).unwrap() == 128)
+    assert(iteration_limit(100, 100).unwrap() == 128)
+    assert(iteration_limit(100, 50).unwrap() == 168)
+    assert(iteration_limit(100, 25).unwrap() == 208)
+    // Integer scale pairs straddling the first half-step and the round-up to the cap.
+    assert(iteration_limit(1000000, 991374).unwrap() == 128)
+    assert(iteration_limit(1000000, 991373).unwrap() == 129)
+    assert(iteration_limit(1000000000000000, 182259835).unwrap() == 1023)
+    assert(iteration_limit(1000000000000000, 182259834).unwrap() == 1024)
+    assert(iteration_limit((1 << 93) - 1, 1).unwrap() == 1024)
+    assert(iteration_limit(1, 1 << 250).unwrap() == 128)
+    assert(iteration_limit(1 << 93, 1).is_none())
+    assert(iteration_limit(100, 0).is_none() && iteration_limit(0, 100).is_none())
+}

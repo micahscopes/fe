@@ -1,0 +1,11 @@
+//! The camera's pure timed event fold and exact address codec.
+pub use numbers::{ONE, number_from_bits}
+pub use view::{Camera, PlanePoint, CssPoint, BoxSize, Reference, MIN_U, CENTRE_LIMIT}
+pub use view::{orbit_reference, box_size, point_from_client, reset_camera, clamp_camera, distance, plane_at, zoom_about}
+pub use address::{Address, AddressPart, read_hex, decode_camera, encode_camera}
+pub use fold::{Event, Requests, State, init, init_from_address, step}
+pub use fold::{STATE_FIELDS, state_fields, state_from_fields}
+pub use frame::{FrameMode, FramePixels, DevicePixels}
+pub use bands::Band
+pub use jobs::{Backend, JobInputs, RenderJob, JobPolicy, iteration_limit}
+pub use present::{Presentation, PresentationPolicy, PreviewTransition}

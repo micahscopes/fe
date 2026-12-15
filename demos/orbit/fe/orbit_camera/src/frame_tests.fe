@@ -1,0 +1,284 @@
+use ingot::{Backend, Band, BoxSize, Camera, FrameMode, FramePixels, JobInputs, JobPolicy, ONE}
+use ingot::{box_size, orbit_reference, reset_camera}
+use ingot::bands::{MAX_BAND_PIXELS, MAX_BAND_WORK}
+use ingot::frame::{GPU_WORK, plan_frame}
+
+const ANDROID_WIDTH: u64 = 0x4079b6db80000000
+const ANDROID_HEIGHT: u64 = 0x40884c30c0000000
+const ANDROID_DENSITY: u64 = 0x4005000000000000
+const IOS_WIDTH: u64 = 0x4079200000000000
+const IOS_HEIGHT: u64 = 0x4086500000000000
+const IOS_DENSITY: u64 = 0x4008000000000000
+const UNIT_DENSITY: u64 = 0x3ff0000000000000
+
+fn dimensions(_ frame: FramePixels, _ width: u32, _ height: u32) {
+    assert(frame.width == width && frame.height == height)
+}
+
+fn work_bound(_ frame: FramePixels, _ limit: u32) {
+    let pixels = (frame.width as i256) * (frame.height as i256)
+    assert(pixels <= 1 << 20)
+    assert(pixels * (limit as i256) <= GPU_WORK)
+}
+
+#[test]
+fn sharp_phone_projection() {
+    let android = box_size(ANDROID_WIDTH, ANDROID_HEIGHT)
+    let ios = box_size(IOS_WIDTH, IOS_HEIGHT)
+    let a = plan_frame(android, ANDROID_DENSITY, 128, FrameMode::GpuSettled).unwrap()
+    let b = plan_frame(ios, IOS_DENSITY, 128, FrameMode::GpuSettled).unwrap()
+    assert(a.requested.width == 1080 && a.requested.height == 2041)
+    assert(b.requested.width == 1206 && b.requested.height == 2142)
+    dimensions(a.actual, 744, 1407)
+    dimensions(b.actual, 768, 1364)
+    work_bound(a.actual, 128)
+    work_bound(b.actual, 128)
+
+    let pinch_a = plan_frame(android, ANDROID_DENSITY, 197, FrameMode::GpuSettled).unwrap().actual
+    let pinch_b = plan_frame(ios, IOS_DENSITY, 199, FrameMode::GpuSettled).unwrap().actual
+    dimensions(pinch_a, 600, 1134)
+    dimensions(pinch_b, 616, 1094)
+    work_bound(pinch_a, 197)
+    work_bound(pinch_b, 199)
+
+    let deep_a = plan_frame(android, ANDROID_DENSITY, 1024, FrameMode::GpuSettled).unwrap().actual
+    let deep_b = plan_frame(ios, IOS_DENSITY, 1024, FrameMode::GpuSettled).unwrap().actual
+    dimensions(deep_a, 263, 497)
+    dimensions(deep_b, 271, 482)
+    work_bound(deep_a, 1024)
+    work_bound(deep_b, 1024)
+}
+
+#[test]
+fn coarse_fallback_reference_and_css_scale() {
+    let android = box_size(ANDROID_WIDTH, ANDROID_HEIGHT)
+    let ios = box_size(IOS_WIDTH, IOS_HEIGHT)
+    let a = plan_frame(android, ANDROID_DENSITY, 128, FrameMode::GpuCoarse).unwrap()
+    let b = plan_frame(ios, IOS_DENSITY, 128, FrameMode::GpuCoarse).unwrap()
+    dimensions(a.actual, 131, 249)
+    dimensions(b.actual, 135, 241)
+    dimensions(plan_frame(android, ANDROID_DENSITY, 128, FrameMode::WasmSettled).unwrap().actual, 186, 352)
+    dimensions(plan_frame(ios, IOS_DENSITY, 128, FrameMode::WasmSettled).unwrap().actual, 192, 341)
+    dimensions(plan_frame(android, ANDROID_DENSITY, 128, FrameMode::WasmCoarse).unwrap().actual, 46, 88)
+    dimensions(plan_frame(ios, IOS_DENSITY, 128, FrameMode::WasmCoarse).unwrap().actual, 48, 85)
+    dimensions(plan_frame(android, ANDROID_DENSITY, 1024, FrameMode::WasmSettled).unwrap().actual, 65, 124)
+    dimensions(plan_frame(ios, IOS_DENSITY, 1024, FrameMode::WasmSettled).unwrap().actual, 67, 120)
+
+    let camera = orbit_reference().camera
+    assert(a.css.width == 411 * ONE && a.css.height == 778 * ONE)
+    assert(a.stage_view(camera).unwrap().1 == camera.u * 411 / (2 * 131))
+    let sharp = plan_frame(android, ANDROID_DENSITY, 128, FrameMode::GpuSettled).unwrap()
+    assert(sharp.css.width == android.width && sharp.css.height == android.height)
+    let across = sharp.stage_view(camera).unwrap().1 * (2 * (sharp.actual.width as i256))
+    let span = camera.u * android.width / ONE
+    assert(across <= span && span - across < 2 * (sharp.actual.width as i256))
+    // The projected height matches the box aspect to within a pixel on each axis.
+    let aspect_error = android.width * (sharp.actual.height as i256) - android.height * (sharp.actual.width as i256)
+    assert(aspect_error < android.width + android.height && aspect_error > -(android.width + android.height))
+
+    let reference = plan_frame(android, 0x7ff8000000000000, 0, FrameMode::Reference).unwrap()
+    dimensions(reference.actual, 224, 160)
+    assert(reference.requested.width == 224 && reference.requested.height == 160 && reference.limit == 128)
+    assert(reference.stage_view(camera).unwrap().1 == 1 << 84)
+}
+
+#[test]
+fn frame_extremes_and_native_density() {
+    let css = BoxSize { width: 100 * ONE, height: 50 * ONE }
+    let native = plan_frame(css, 0x4000000000000000, 128, FrameMode::GpuSettled).unwrap()
+    dimensions(native.actual, 200, 100)
+    assert(native.requested.width == 200 && native.requested.height == 100)
+    assert(plan_frame(css, UNIT_DENSITY, 0, FrameMode::GpuSettled).is_none())
+    assert(plan_frame(css, UNIT_DENSITY, 0xffffffff, FrameMode::WasmSettled).is_none())
+
+    let huge: i256 = 1 << 250
+    let invalid = BoxSize { width: -huge, height: 0 }
+    dimensions(plan_frame(invalid, 0x7ff0000000000000, 128, FrameMode::GpuSettled).unwrap().actual, 1, 1)
+    dimensions(plan_frame(css, 0xbff0000000000000, 128, FrameMode::GpuSettled).unwrap().actual, 100, 50)
+    let wide = plan_frame(BoxSize { width: huge, height: ONE }, 0x7fe1ccf385ebc8a0, 1024, FrameMode::GpuSettled).unwrap()
+    assert(wide.requested.width == 1 << 76)
+    dimensions(wide.actual, 4096, 1)
+    work_bound(wide.actual, 1024)
+    let tall = plan_frame(BoxSize { width: ONE, height: huge }, 0x7fe1ccf385ebc8a0, 1024, FrameMode::GpuSettled).unwrap()
+    dimensions(tall.actual, 1, 4096)
+    work_bound(tall.actual, 1024)
+    let side_cap = plan_frame(BoxSize { width: 10000 * ONE, height: 100 * ONE }, UNIT_DENSITY, 128, FrameMode::GpuSettled).unwrap()
+    dimensions(side_cap.actual, 4096, 40)
+}
+
+fn inputs(_ css: BoxSize, _ density: u64, _ backend: Backend, _ cap: u64) -> JobInputs {
+    let reset = reset_camera(orbit_reference(), css)
+    JobInputs {
+        css: css, density_bits: density, camera: reset, reset_u: reset.u,
+        reference_mode: false, interacting: false, backend: backend, dispatch_pixels: cap,
+    }
+}
+
+#[test]
+fn job_policy_replacement_and_reset() {
+    let css = BoxSize { width: 100 * ONE, height: 36 * ONE }
+    var input = inputs(css, UNIT_DENSITY, Backend::Gpu, 3600)
+    var policy = JobPolicy::new()
+    assert(!policy.is_current(0) && policy.next_band(0).is_none())
+
+    input.interacting = true
+    let coarse = policy.start(input).unwrap()
+    assert(match coarse.mode { FrameMode::GpuCoarse => true, _ => false })
+    dimensions(coarse.actual, 25, 9)
+    let stale_coarse = policy.next_band(coarse.epoch).unwrap()
+    let replaced = policy.start(input).unwrap()
+    let replaced_band = policy.next_band(replaced.epoch).unwrap()
+    assert(replaced.epoch > coarse.epoch && replaced_band.rows == stale_coarse.rows)
+    assert(!policy.complete(stale_coarse, 1) && !policy.ready(coarse.epoch))
+    assert(!policy.complete(Band { epoch: replaced.epoch, first_row: 1, rows: replaced_band.rows }, 1))
+    assert(!policy.complete(Band { epoch: replaced.epoch, first_row: 0, rows: 1 }, 1))
+    assert(policy.next_band(replaced.epoch).is_none() && !policy.ready(replaced.epoch))
+
+    input.interacting = false
+    let settled = policy.start(input).unwrap()
+    assert(match settled.mode { FrameMode::GpuSettled => true, _ => false })
+    dimensions(settled.actual, 100, 36)
+    let stale_sharp = policy.next_band(settled.epoch).unwrap()
+    assert(!policy.complete(replaced_band, 1) && !policy.ready(settled.epoch))
+
+    policy.reset()
+    assert(!policy.is_current(settled.epoch) && policy.next_band(settled.epoch).is_none())
+    input.backend = Backend::Wasm
+    let fallback = policy.start(input).unwrap()
+    assert(match fallback.mode { FrameMode::WasmSettled => true, _ => false })
+    let current = policy.next_band(fallback.epoch).unwrap()
+    assert(fallback.epoch > settled.epoch && current.first_row == stale_sharp.first_row && current.rows == stale_sharp.rows)
+    assert(!policy.complete(stale_sharp, 1) && !policy.ready(fallback.epoch))
+    assert(policy.complete(current, 0) && !policy.complete(current, 1))
+    assert(policy.ready(fallback.epoch) && policy.next_band(fallback.epoch).is_none())
+    policy.reset()
+    assert(!policy.ready(fallback.epoch) && !policy.complete(current, 0))
+
+    input.interacting = true
+    let wasm_preview = policy.start(input).unwrap()
+    assert(match wasm_preview.mode { FrameMode::WasmCoarse => true, _ => false })
+    let last_band = policy.next_band(wasm_preview.epoch).unwrap()
+    assert(policy.complete(last_band, 0) && policy.ready(wasm_preview.epoch))
+    input.reference_mode = true
+    input.reset_u = 0
+    let reference = policy.start(input).unwrap()
+    assert(match reference.mode { FrameMode::Reference => true, _ => false })
+    assert(!policy.ready(wasm_preview.epoch))
+    dimensions(reference.actual, 224, 160)
+    assert(reference.limit == 128 && reference.half_pixel == 1 << 84)
+    assert(reference.centre_re == orbit_reference().camera.re && reference.centre_im == orbit_reference().camera.im)
+    let reference_band = policy.next_band(reference.epoch).unwrap()
+    input.dispatch_pixels = 223
+    assert(policy.start(input).is_none())
+    assert(!policy.is_current(reference.epoch) && !policy.complete(reference_band, 0))
+}
+
+#[test]
+fn band_pacing_and_hard_dispatch_bounds() {
+    let android = box_size(ANDROID_WIDTH, ANDROID_HEIGHT)
+    var policy = JobPolicy::new()
+    var deep_input = inputs(android, ANDROID_DENSITY, Backend::Gpu, 0xffffffffffffffff)
+    deep_input.camera.u = deep_input.camera.u >> 23
+    let deep = policy.start(deep_input).unwrap()
+    dimensions(deep.actual, 263, 497)
+    let first = policy.next_band(deep.epoch).unwrap()
+    assert(first.first_row == 0 && first.rows == 8 && policy.complete(first, 0xffffffffffffffff))
+    let slower = policy.next_band(deep.epoch).unwrap()
+    assert(slower.first_row == 8 && slower.rows == 4 && policy.complete(slower, 1))
+
+    var y: u32 = 12
+    var hit_work_cap = false
+    while y < deep.actual.height {
+        assert(!policy.ready(deep.epoch))
+        let band = policy.next_band(deep.epoch).unwrap()
+        assert(band.first_row == y && band.rows > 0)
+        let work = band.rows * deep.actual.width * deep.limit
+        assert(work <= MAX_BAND_WORK)
+        if MAX_BAND_WORK - work < deep.actual.width * deep.limit {
+            hit_work_cap = true
+        }
+        assert(policy.complete(band, 1))
+        y = y + band.rows
+    }
+    assert(hit_work_cap && y == deep.actual.height && policy.ready(deep.epoch))
+
+    let cap: u32 = 32768
+    let sharp = policy.start(inputs(android, ANDROID_DENSITY, Backend::Gpu, cap as u64)).unwrap()
+    dimensions(sharp.actual, 744, 1407)
+    y = 0
+    var next_rows: u32 = 22
+    while y < sharp.actual.height {
+        let band = policy.next_band(sharp.epoch).unwrap()
+        assert(band.first_row == y && band.rows * sharp.actual.width <= cap)
+        y = y + band.rows
+        assert(band.rows == if y == sharp.actual.height { 21 } else { next_rows })
+        assert(policy.complete(band, 1))
+        next_rows = 44
+    }
+    assert(y == sharp.actual.height && policy.ready(sharp.epoch))
+
+    let roomy = policy.start(inputs(android, ANDROID_DENSITY, Backend::Gpu, 0xffffffffffffffff)).unwrap()
+    y = 0
+    var hit_pixel_cap = false
+    while y < roomy.actual.height {
+        let band = policy.next_band(roomy.epoch).unwrap()
+        let pixels = band.rows * roomy.actual.width
+        assert(band.first_row == y && pixels <= MAX_BAND_PIXELS)
+        if MAX_BAND_PIXELS - pixels < roomy.actual.width {
+            hit_pixel_cap = true
+        }
+        y = y + band.rows
+        assert(policy.complete(band, 1))
+    }
+    assert(hit_pixel_cap && y == roomy.actual.height && policy.ready(roomy.epoch))
+}
+
+#[test]
+fn fractional_dpr_uses_fixed_point() {
+    let css = BoxSize { width: 200 * ONE, height: 100 * ONE }
+    let fractional: u64 = 0x3ff3333333333333
+    var policy = JobPolicy::new()
+    var input = inputs(css, fractional, Backend::Wasm, 65536)
+    let settled = policy.start(input).unwrap()
+    assert(settled.requested.width == 240 && settled.requested.height == 120)
+    dimensions(settled.actual, 239, 119)
+    input.interacting = true
+    dimensions(policy.start(input).unwrap().actual, 59, 29)
+    input.backend = Backend::Gpu
+    dimensions(policy.start(input).unwrap().actual, 59, 29)
+    input.density_bits = fractional + 1
+    dimensions(policy.start(input).unwrap().actual, 60, 30)
+    input.interacting = false
+    dimensions(policy.start(input).unwrap().actual, 240, 120)
+}
+
+#[test]
+fn stage_coordinate_range_guard() {
+    let tall = BoxSize { width: ONE, height: 4096 * ONE }
+    var input = inputs(tall, UNIT_DENSITY, Backend::Gpu, 65536)
+    var policy = JobPolicy::new()
+    let safe = policy.start(input).unwrap()
+    dimensions(safe.actual, 1, 4096)
+    input.camera.u = 2 * input.camera.u
+    assert(policy.start(input).is_none() && !policy.is_current(safe.epoch))
+
+    let units: i256 = 1 << 91
+    let edge: i256 = 8192 * units
+    input.css.height = 3 * ONE
+    input.camera = Camera { re: 0, im: edge - units - 1, u: units }
+    assert(policy.start(input).unwrap().half_pixel == units / 2)
+    input.camera.im = edge - units
+    assert(policy.start(input).is_none())
+    input.camera.im = -(edge - units)
+    assert(policy.start(input).is_none())
+    input.camera.im = -(edge - units - 1)
+    assert(policy.start(input).is_some())
+    input.camera.re = -edge
+    assert(policy.start(input).is_none())
+    input.camera = Camera { re: 0, im: 0, u: 2 * edge }
+    assert(policy.start(input).is_none())
+    input.camera.u = 1 << 250
+    assert(policy.start(input).is_none())
+    input.camera.u = 1
+    assert(policy.start(input).is_none())
+}

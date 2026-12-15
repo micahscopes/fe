@@ -1,0 +1,104 @@
+// Browser numbers use 80 fractional guard bits. Camera units are separate integers.
+use core::num::leading_zeros
+
+pub const ONE: i256 = 1 << 80
+pub const CSS_LIMIT: i256 = 1 << 110
+pub const ZOOM_GRID: i256 = 1 << 20
+pub const LN_2: i256 = 0xb17217f7d1cf79abc9e3
+
+pub fn min(_ a: i256, _ b: i256) -> i256 {
+    if a < b { a } else { b }
+}
+
+pub fn max(_ a: i256, _ b: i256) -> i256 {
+    if a > b { a } else { b }
+}
+
+pub fn clamp(_ value: i256, _ lo: i256, _ hi: i256) -> i256 {
+    min(max(value, lo), hi)
+}
+
+/// Interpret a raw binary64 word without host arithmetic.
+pub fn number_from_bits(_ bits: u64) -> i256 {
+    let exponent = ((bits >> 52) & 2047) as i256
+    if exponent == 2047 || exponent == 0 {
+        return 0
+    }
+    let significand = ((bits & 0x000fffffffffffff) | 0x0010000000000000) as i256
+    let shift = exponent - 1023 + 28
+    let magnitude = if shift >= 74 {
+        1 << 126
+    } else if shift >= 0 {
+        significand << shift
+    } else if shift > -53 {
+        significand >> -shift
+    } else {
+        0
+    }
+    if bits >> 63 != 0 { -magnitude } else { magnitude }
+}
+
+// Round an arithmetic result to binary64 significance before using it in another browser operation.
+pub fn binary_round(_ value: i256) -> i256 {
+    let magnitude = if value < 0 { -value } else { value }
+    let shift = 203 - leading_zeros(magnitude)
+    if shift <= 0 {
+        return value
+    }
+    let unit = (1 as i256) << shift
+    let high = magnitude >> shift
+    let low = magnitude & (unit - 1)
+    let rounded = if low > unit / 2 || (low == unit / 2 && high & 1 != 0) {
+        (high + 1) << shift
+    } else {
+        high << shift
+    }
+    if value < 0 { -rounded } else { rounded }
+}
+
+pub fn times(_ a: i256, _ b: i256) -> i256 {
+    a * b / ONE
+}
+
+// Nearest grid point, including negative half ties toward +infinity.
+pub fn round_grid(_ value: i256, _ unit: i256) -> i256 {
+    let biased = value + unit / 2
+    let whole = biased / unit
+    if biased < 0 && biased % unit != 0 { whole - 1 } else { whole }
+}
+
+pub fn sqrt_floor(_ value: i256) -> i256 {
+    if value == 0 {
+        return 0
+    }
+    // Start just above the root and descend by integer Newton iteration.
+    var root = (1 as i256) << ((257 - leading_zeros(value)) / 2)
+    var next = (root + value / root) / 2
+    while next < root {
+        root = next
+        next = (root + value / root) / 2
+    }
+    root
+}
+
+pub fn exp_grid(_ power: i256) -> i256 {
+    if power < -16 * ONE {
+        return 1
+    }
+    if power > 100 * ONE {
+        return 1 << 165
+    }
+    // Reduce to half a power of two on either side of zero before the Taylor sum.
+    let shifts = round_grid(power, LN_2)
+    let remainder = power - shifts * LN_2
+    var term = ONE
+    var sum = ONE
+    var n: i256 = 1
+    while n <= 20 {
+        term = times(term, remainder) / n
+        sum = sum + term
+        n = n + 1
+    }
+    let factor = if shifts < 0 { sum >> -shifts } else { sum << shifts }
+    max(1, round_grid(binary_round(factor), ONE / ZOOM_GRID))
+}

@@ -1,0 +1,167 @@
+use core::marker::Copy
+use ingot::bands::{Band, BandSchedule}
+use ingot::frame::{DevicePixels, FrameMode, FramePixels, plan_frame}
+use ingot::numbers::ONE
+use ingot::view::{BoxSize, Camera}
+
+pub enum Backend {
+    Gpu,
+    Wasm,
+}
+
+impl Copy for Backend {}
+
+/// Measured geometry, current camera state and the backend's effective dispatch capacity.
+pub struct JobInputs {
+    pub css: BoxSize,
+    pub density_bits: u64,
+    pub camera: Camera,
+    /// Scale of the fitted camera used as the zoom baseline.
+    pub reset_u: i256,
+    pub reference_mode: bool,
+    pub interacting: bool,
+    pub backend: Backend,
+    pub dispatch_pixels: u64,
+}
+
+impl Copy for JobInputs {}
+
+/// Select iterations from the zoom relative to the fitted view.
+pub fn iteration_limit(_ reset_u: i256, _ camera_u: i256) -> Option<u32> {
+    // Even the reference fitted into a 1 px box has scale below 2^93.
+    if reset_u <= 0 || reset_u >= 1 << 93 || camera_u <= 0 {
+        return Option::None
+    }
+    if camera_u >= reset_u {
+        return Option::Some(128)
+    }
+
+    // The ratio has at most 173 bits. Saturate before normalizing or squaring.
+    var zoom = reset_u * ONE / camera_u
+    if zoom >= ONE << 23 {
+        return Option::Some(1024)
+    }
+    var stops: u32 = 0
+    while zoom >= 2 * ONE {
+        zoom = zoom / 2
+        stops = stops + 1
+    }
+    // Repeated squaring on the 2^-80 grid extracts 40 fractional log2 bits.
+    // Each square is below 2^162. Truncation can shift a rounding boundary.
+    let unit: u64 = 1 << 40
+    var bit = unit / 2
+    var fraction: u64 = 0
+    while bit != 0 {
+        zoom = zoom * zoom / ONE
+        if zoom >= 2 * ONE {
+            zoom = zoom / 2
+            fraction = fraction + bit
+        }
+        bit = bit / 2
+    }
+    let extra: u32 = ((fraction * 40 + unit / 2) / unit).downcast_truncate()
+    let limit = 128 + 40 * stops + extra
+    Option::Some(if limit > 1024 { 1024 } else { limit })
+}
+
+pub struct RenderJob {
+    pub epoch: u64,
+    pub mode: FrameMode,
+    pub requested: DevicePixels,
+    pub actual: FramePixels,
+    pub css: BoxSize,
+    pub limit: u32,
+    pub centre_re: i256,
+    pub centre_im: i256,
+    pub half_pixel: i256,
+}
+
+/// Keep one policy for the renderer lifetime, including across backend changes.
+pub struct JobPolicy {
+    schedule: BandSchedule,
+    target_us: u64,
+}
+
+fn frame_mode(_ reference_mode: bool, _ interacting: bool, _ backend: Backend) -> FrameMode {
+    if reference_mode {
+        return FrameMode::Reference
+    }
+    match backend {
+        Backend::Gpu => if interacting { FrameMode::GpuCoarse } else { FrameMode::GpuSettled },
+        Backend::Wasm => if interacting { FrameMode::WasmCoarse } else { FrameMode::WasmSettled },
+    }
+}
+
+impl JobPolicy {
+    pub fn new() -> Self {
+        Self { schedule: BandSchedule::new(), target_us: 0 }
+    }
+
+    /// Invalidate pending readbacks and any frame awaiting presentation.
+    pub fn reset(mut self) {
+        self.schedule.reset()
+    }
+
+    /// Replace the active generation using the current inputs, including after interaction settles.
+    pub fn start(mut self, _ input: JobInputs) -> Option<RenderJob> {
+        self.reset()
+        let mode = frame_mode(input.reference_mode, input.interacting, input.backend)
+        let limit = if input.reference_mode {
+            128
+        } else {
+            match iteration_limit(input.reset_u, input.camera.u) {
+                Option::Some(limit) => limit,
+                Option::None => return Option::None,
+            }
+        }
+        let plan = match plan_frame(input.css, input.density_bits, limit, mode) {
+            Option::Some(plan) => plan,
+            Option::None => return Option::None,
+        }
+        let (camera, half) = match plan.stage_view(input.camera) {
+            Option::Some(view) => view,
+            Option::None => return Option::None,
+        }
+        let epoch = match self.schedule.start(plan, input.dispatch_pixels) {
+            Option::Some(epoch) => epoch,
+            Option::None => return Option::None,
+        }
+        self.target_us = match input.backend {
+            Backend::Gpu => 24000,
+            Backend::Wasm => 8000,
+        }
+        Option::Some(RenderJob {
+            epoch: epoch,
+            mode: mode,
+            requested: plan.requested,
+            actual: plan.actual,
+            css: plan.css,
+            limit: plan.limit,
+            centre_re: camera.re,
+            centre_im: camera.im,
+            half_pixel: half,
+        })
+    }
+
+    pub fn next_band(mut self, _ epoch: u64) -> Option<Band> {
+        self.schedule.next_band(epoch)
+    }
+
+    /// Supply measured microseconds, or zero if timing is unavailable.
+    pub fn complete(mut self, _ band: Band, _ elapsed_us: u64) -> bool {
+        self.schedule.complete(band, elapsed_us, self.target_us)
+    }
+
+    /// A true result authorizes fallback once for this dispatch.
+    pub fn fail(mut self, _ band: Band) -> bool {
+        self.schedule.fail(band)
+    }
+
+    pub fn is_current(self, _ epoch: u64) -> bool {
+        self.schedule.is_current(epoch)
+    }
+
+    pub fn ready(self, _ epoch: u64) -> bool {
+        self.schedule.ready(epoch)
+    }
+}

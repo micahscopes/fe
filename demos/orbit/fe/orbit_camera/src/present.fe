@@ -1,0 +1,200 @@
+use core::marker::Copy
+use ingot::bands::Band
+use ingot::jobs::{Backend, JobInputs, JobPolicy, RenderJob}
+
+// Provisional linear fade duration in monotonic whole milliseconds.
+const FADE_MS: u64 = 160
+const MAX_TIME_MS: u64 = 0xffffffffffffffff
+
+pub enum PreviewTransition {
+    Discard,
+    Retain(u64),
+}
+
+impl Copy for PreviewTransition {}
+
+/// Ticket for a ready frame or a blend using a specific retained preview.
+/// A direct presentation has no preview and progress 255.
+pub struct Presentation {
+    pub epoch: u64,
+    pub preview_epoch: Option<u64>,
+    pub time_ms: u64,
+    pub progress: u8,
+}
+
+impl Copy for Presentation {}
+
+/// One instance owns job and presentation decisions for the renderer lifetime.
+pub struct PresentationPolicy {
+    jobs: JobPolicy,
+    coarse: Option<(u64, JobInputs)>,
+    coarse_presented: bool,
+    retained: Option<u64>,
+    begun: bool,
+    fade_times: Option<(u64, u64)>,
+    pending: Option<Presentation>,
+}
+
+fn same_view(_ a: JobInputs, _ b: JobInputs) -> bool {
+    let same_backend = match (a.backend, b.backend) {
+        (Backend::Gpu, Backend::Gpu) => true,
+        (Backend::Wasm, Backend::Wasm) => true,
+        _ => false,
+    }
+    same_backend && a.css.width == b.css.width && a.css.height == b.css.height
+        && a.density_bits == b.density_bits && a.reset_u == b.reset_u
+        && a.camera.re == b.camera.re && a.camera.im == b.camera.im && a.camera.u == b.camera.u
+}
+
+impl PresentationPolicy {
+    pub fn new() -> Self {
+        Self {
+            jobs: JobPolicy::new(), coarse: Option::None, coarse_presented: false,
+            retained: Option::None, begun: false, fade_times: Option::None, pending: Option::None,
+        }
+    }
+
+    fn clear_presentation(mut self) {
+        self.coarse = Option::None
+        self.coarse_presented = false
+        self.retained = Option::None
+        self.begun = false
+        self.fade_times = Option::None
+        self.pending = Option::None
+    }
+
+    pub fn reset(mut self) {
+        self.jobs.reset()
+        self.clear_presentation()
+    }
+
+    /// Retain only a presented coarse preview explicitly named by this same-view settle.
+    pub fn start(mut self, _ input: JobInputs, _ transition: PreviewTransition) -> Option<RenderJob> {
+        let retained = match (transition, self.coarse) {
+            (PreviewTransition::Retain(epoch), Option::Some((coarse_epoch, previous))) => {
+                if epoch == coarse_epoch && self.coarse_presented && self.jobs.ready(epoch)
+                    && !input.reference_mode && !input.interacting && same_view(previous, input)
+                {
+                    Option::Some(epoch)
+                } else {
+                    Option::None
+                }
+            }
+            _ => Option::None,
+        }
+        self.clear_presentation()
+        match self.jobs.start(input) {
+            Option::Some(job) => {
+                self.retained = retained
+                if input.interacting && !input.reference_mode {
+                    self.coarse = Option::Some((job.epoch, input))
+                }
+                Option::Some(job)
+            }
+            Option::None => Option::None,
+        }
+    }
+
+    pub fn next_band(mut self, _ epoch: u64) -> Option<Band> {
+        self.jobs.next_band(epoch)
+    }
+
+    pub fn complete(mut self, _ band: Band, _ elapsed_us: u64) -> bool {
+        self.jobs.complete(band, elapsed_us)
+    }
+
+    pub fn fail(mut self, _ band: Band) -> bool {
+        if !self.jobs.fail(band) {
+            return false
+        }
+        self.clear_presentation()
+        true
+    }
+
+    pub fn is_current(self, _ epoch: u64) -> bool {
+        self.jobs.is_current(epoch)
+    }
+
+    pub fn ready(self, _ epoch: u64) -> bool {
+        self.jobs.ready(epoch)
+    }
+
+    pub fn retained_preview(self, _ epoch: u64) -> Option<u64> {
+        if self.is_current(epoch) { self.retained } else { Option::None }
+    }
+
+    pub fn wants_tick(self, _ epoch: u64) -> bool {
+        self.is_current(epoch) && self.fade_times.is_some()
+    }
+
+    /// Start on the first frame callback that can present this ready job.
+    /// A retained fade requires enough clock range to reach its endpoint.
+    pub fn begin(mut self, _ epoch: u64, _ time_ms: u64) -> Option<Presentation> {
+        if self.begun || !self.ready(epoch) {
+            return Option::None
+        }
+        self.begun = true
+        if self.retained.is_some() && time_ms <= MAX_TIME_MS - FADE_MS {
+            self.fade_times = Option::Some((time_ms, time_ms))
+            return self.issue(epoch, time_ms, 0)
+        }
+        self.retained = Option::None
+        self.issue(epoch, time_ms, 255)
+    }
+
+    /// Each accepted tick supersedes any presentation still pending from an earlier tick.
+    pub fn tick(mut self, _ epoch: u64, _ time_ms: u64) -> Option<Presentation> {
+        let (start, last) = match self.fade_times {
+            Option::Some(times) => times,
+            Option::None => return Option::None,
+        }
+        if !self.ready(epoch) || time_ms <= last {
+            return Option::None
+        }
+        let elapsed = time_ms - start
+        if elapsed >= FADE_MS {
+            self.fade_times = Option::None
+            self.retained = Option::None
+            return self.issue(epoch, time_ms, 255)
+        }
+        self.fade_times = Option::Some((start, time_ms))
+        self.issue(epoch, time_ms, (elapsed * 255 / FADE_MS).downcast_truncate())
+    }
+
+    fn issue(mut self, _ epoch: u64, _ time_ms: u64, _ progress: u8) -> Option<Presentation> {
+        let ticket = Presentation {
+            epoch: epoch, preview_epoch: self.retained, time_ms: time_ms, progress: progress,
+        }
+        self.pending = Option::Some(ticket)
+        Option::Some(ticket)
+    }
+
+    fn is_pending(self, _ ticket: Presentation) -> bool {
+        let expected = match self.pending {
+            Option::Some(expected) => expected,
+            Option::None => return false,
+        }
+        ticket.epoch == expected.epoch && ticket.time_ms == expected.time_ms
+            && ticket.preview_epoch == expected.preview_epoch && ticket.progress == expected.progress
+            && self.ready(ticket.epoch)
+    }
+
+    /// Invalidate the job when a pass for the exact pending ticket fails.
+    pub fn fail_presentation(mut self, _ ticket: Presentation) -> bool {
+        if !self.is_pending(ticket) {
+            return false
+        }
+        self.reset()
+        true
+    }
+
+    /// Consume a ticket at publication, after any required passes have succeeded.
+    pub fn present(mut self, _ ticket: Presentation) -> bool {
+        if !self.is_pending(ticket) {
+            return false
+        }
+        self.pending = Option::None
+        self.coarse_presented = self.coarse.is_some()
+        true
+    }
+}

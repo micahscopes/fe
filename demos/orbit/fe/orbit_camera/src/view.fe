@@ -1,0 +1,133 @@
+use core::marker::Copy
+use ingot::numbers::{ONE, CSS_LIMIT, ZOOM_GRID, binary_round, clamp, max, number_from_bits, round_grid, sqrt_floor}
+
+pub const MIN_U: i256 = 1 << 48
+pub const CENTRE_LIMIT: i256 = 5 << 90
+
+pub struct Camera {
+    pub re: i256,
+    pub im: i256,
+    pub u: i256,
+}
+
+impl Copy for Camera {}
+
+pub struct PlanePoint {
+    pub re: i256,
+    pub im: i256,
+}
+
+pub struct CssPoint {
+    pub x: i256,
+    pub y: i256,
+}
+
+impl Copy for CssPoint {}
+
+pub struct BoxSize {
+    pub width: i256,
+    pub height: i256,
+}
+
+impl Copy for BoxSize {}
+
+pub struct Reference {
+    pub camera: Camera,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Copy for Reference {}
+
+pub fn orbit_reference() -> Reference {
+    Reference {
+        camera: Camera { re: -(3 << 89), im: 0, u: 1 << 85 },
+        width: 224,
+        height: 160,
+    }
+}
+
+pub fn box_size(_ width: u64, _ height: u64) -> BoxSize {
+    BoxSize {
+        width: clamp(number_from_bits(width), ONE, CSS_LIMIT),
+        height: clamp(number_from_bits(height), ONE, CSS_LIMIT),
+    }
+}
+
+pub fn point_from_client(_ x: u64, _ y: u64, _ left: u64, _ top: u64) -> CssPoint {
+    CssPoint {
+        x: clamp(binary_round(number_from_bits(x) - number_from_bits(left)), -CSS_LIMIT, CSS_LIMIT),
+        y: clamp(binary_round(number_from_bits(y) - number_from_bits(top)), -CSS_LIMIT, CSS_LIMIT),
+    }
+}
+
+pub fn middle(_ size: BoxSize) -> CssPoint {
+    CssPoint { x: size.width / 2, y: size.height / 2 }
+}
+
+pub fn midpoint(_ a: CssPoint, _ b: CssPoint) -> CssPoint {
+    CssPoint { x: binary_round(a.x + b.x) / 2, y: binary_round(a.y + b.y) / 2 }
+}
+
+pub fn squared_distance(_ a: CssPoint, _ b: CssPoint) -> i256 {
+    let dx = binary_round(a.x - b.x)
+    let dy = binary_round(a.y - b.y)
+    dx * dx + dy * dy
+}
+
+pub fn spread(_ a: CssPoint, _ b: CssPoint) -> i256 {
+    binary_round(sqrt_floor(squared_distance(a, b)))
+}
+
+pub fn reset_camera(_ reference: Reference, _ size: BoxSize) -> Camera {
+    let width = round_grid(size.width, ONE)
+    let height = round_grid(size.height, ONE)
+    let across = (reference.camera.u * (reference.width as i256) + width - 1) / width
+    let down = (reference.camera.u * (reference.height as i256) + height - 1) / height
+    Camera { re: reference.camera.re, im: reference.camera.im, u: max(across, down) }
+}
+
+fn clamp_scale(_ u: i256, _ reset: Camera) -> i256 {
+    clamp(u, MIN_U, 2 * reset.u)
+}
+
+pub fn clamp_camera(_ camera: Camera, _ reset: Camera) -> Camera {
+    Camera {
+        re: clamp(camera.re, -CENTRE_LIMIT, CENTRE_LIMIT),
+        im: clamp(camera.im, -CENTRE_LIMIT, CENTRE_LIMIT),
+        u: clamp_scale(camera.u, reset),
+    }
+}
+
+pub fn distance(_ u: i256, _ offset: i256) -> i256 {
+    let subpixels = round_grid(offset, ONE / 65536)
+    u * subpixels / 65536
+}
+
+pub fn plane_at(_ camera: Camera, _ size: BoxSize, _ p: CssPoint) -> PlanePoint {
+    let centre = middle(size)
+    PlanePoint {
+        re: camera.re + distance(camera.u, binary_round(p.x - centre.x)),
+        im: camera.im - distance(camera.u, binary_round(p.y - centre.y)),
+    }
+}
+
+pub fn carry_anchor(
+    _ camera: Camera, _ size: BoxSize, _ from: CssPoint, _ to: CssPoint,
+    _ factor_on_grid: i256, _ reset: Camera,
+) -> Camera {
+    let u = clamp_scale(camera.u * ZOOM_GRID / max(1, factor_on_grid), reset)
+    let anchor = plane_at(camera, size, from)
+    let offset = plane_at(Camera { re: 0, im: 0, u: u }, size, to)
+    Camera {
+        re: clamp(anchor.re - offset.re, -CENTRE_LIMIT, CENTRE_LIMIT),
+        im: clamp(anchor.im - offset.im, -CENTRE_LIMIT, CENTRE_LIMIT),
+        u: u,
+    }
+}
+
+pub fn zoom_about(
+    _ camera: Camera, _ size: BoxSize, _ point: CssPoint, _ factor: i256, _ reset: Camera,
+) -> Camera {
+    carry_anchor(camera, size, point, point, round_grid(factor, ONE / ZOOM_GRID), reset)
+}
