@@ -72,3 +72,42 @@ end Readers
 #print axioms Readers.legal
 #print axioms Readers.charge
 #print axioms Readers.optimal
+
+namespace Readers
+
+/-- A port denotes conditions on the time at which one immutable value
+    is available. An early reply counts as a snapshot too. -/
+inductive Demand where
+  | unused
+  | snapshot
+  | beforeNext
+
+def join : Demand → Demand → Demand
+  | .beforeNext, _ | _, .beforeNext => .beforeNext
+  | .snapshot, _ | _, .snapshot => .snapshot
+  | .unused, .unused => .unused
+
+def accepts (boundary copied : Bool) : Demand → Prop
+  | .unused => True
+  | .snapshot => boundary = true ∨ copied = true
+  | .beforeNext => boundary = true
+
+theorem joinMeaning (a b : Demand) (boundary copied : Bool) :
+    accepts boundary copied (join a b) ↔
+      accepts boundary copied a ∧ accepts boundary copied b := by
+  cases a <;> cases b <;> simp [join, accepts] <;> exact fun h => Or.inl h
+
+/-- The offer of a copy belongs to the implementation. A mandatory
+    edge cannot be discharged by offering a cheap copy. -/
+def requirement (canCopy : Bool) (cost : Nat) : Demand → Reader
+  | .unused => .hidden
+  | .snapshot => if canCopy then .copy cost else .mandatory
+  | .beforeNext => .mandatory
+
+theorem interior (d : Demand) (canCopy : Bool) (cost : Nat) :
+    requirement canCopy cost d ≠ .mandatory ↔ accepts false canCopy d := by
+  cases d <;> cases canCopy <;> simp [requirement, accepts]
+
+end Readers
+#print axioms Readers.joinMeaning
+#print axioms Readers.interior

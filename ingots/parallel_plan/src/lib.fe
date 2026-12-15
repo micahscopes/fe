@@ -422,3 +422,71 @@ fn observed_covers() {
         }
     }
 }
+
+/// Requirements on one immutable output of one producer occurrence.
+/// Multiple consumers may share the same publication. They retain their
+/// own reply identities and leases. An early consumer requires a cut.
+pub struct Demand { pub visible: bool, pub early: bool }
+impl Copy for Demand {}
+pub const UNUSED: Demand = Demand { visible: false, early: false }
+pub const SNAPSHOT: Demand = Demand { visible: true, early: false }
+pub const BEFORE_NEXT: Demand = Demand { visible: true, early: true }
+
+pub const fn combine(_ a: Demand, _ b: Demand) -> Demand {
+    assert((!a.early || a.visible) && (!b.early || b.visible))
+    Demand { visible: a.visible || b.visible, early: a.early || b.early }
+}
+
+/// Add the requirements of a consumer to the producer's output ports.
+/// Position zero is the first layer's result. Only combine ports of the
+/// same producer, encoding and lifetime with immutable shared access.
+pub const fn together<const D: usize>(_ a: [Demand; D], _ b: [Demand; D]) -> [Demand; D] {
+    var result = [UNUSED; D]
+    var i: usize = 0
+    while i < D {
+        result[i] = combine(a[i], b[i])
+        i += 1
+    }
+    result
+}
+
+/// The consumer describes when it needs the value. The implementation
+/// supplies its ability to publish a copy and the price for doing so.
+pub const fn requirements<const D: usize>(
+    _ ports: [Demand; D], _ copies: [bool; D], _ price: [u32; D],
+) -> [Reader; D] {
+    var result = [Reader { visible: false, copyable: false, cost: 0 }; D]
+    var i: usize = 0
+    while i < D {
+        let port = ports[i]
+        assert(!port.early || port.visible)
+        result[i] = Reader { visible: port.visible, copyable: copies[i] && !port.early, cost: price[i] }
+        i += 1
+    }
+    result
+}
+
+const fn equal_demand(_ a: Demand, _ b: Demand) -> bool {
+    a.visible == b.visible && a.early == b.early
+}
+
+#[test]
+fn demand_laws() {
+    let all = [UNUSED, SNAPSHOT, BEFORE_NEXT]
+    for a in all {
+        assert(equal_demand(combine(UNUSED, a), a))
+        assert(equal_demand(combine(a, a), a))
+        for b in all {
+            assert(equal_demand(combine(a, b), combine(b, a)))
+            for c in all {
+                assert(equal_demand(combine(combine(a, b), c), combine(a, combine(b, c))))
+            }
+        }
+    }
+    let both = together<2>([SNAPSHOT, BEFORE_NEXT], [SNAPSHOT, SNAPSHOT])
+    let readers = requirements<2>(both, [true; 2], [1; 2])
+    assert(readers[0].visible && readers[0].copyable)
+    assert(readers[1].visible && !readers[1].copyable)
+    let no_copy = requirements<2>(both, [false; 2], [0; 2])
+    assert(no_copy[0].visible && !no_copy[0].copyable)
+}
