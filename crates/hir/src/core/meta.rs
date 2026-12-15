@@ -1600,7 +1600,7 @@ fn hole_kinds_admitted<'db>(
         SemConstValue::Meta {
             value: MetaValue::Type(handle),
             ..
-        } => vec![freeze_kind(&handle.ty().kind(db))],
+        } => vec![freeze_kind(handle.ty().kind(db))],
         SemConstValue::ItemCode { code, .. } => code.distinct_elem_kinds(),
         _ => Vec::new(),
     };
@@ -1971,7 +1971,7 @@ fn supplied_kinds<'db>(
         SemConstValue::Meta {
             value: MetaValue::Type(handle),
             ..
-        } if !list => Some(vec![freeze_kind(&handle.ty().kind(db))]),
+        } if !list => Some(vec![freeze_kind(handle.ty().kind(db))]),
         _ => None,
     }
 }
@@ -1983,7 +1983,7 @@ pub(crate) fn written_type_kind<'db>(
     scope: ScopeId<'db>,
     ty: crate::hir_def::TypeId<'db>,
 ) -> common::generation::FrozenTyKind {
-    freeze_kind(&written_ty(db, scope, ty).kind(db))
+    freeze_kind(written_ty(db, scope, ty).kind(db))
 }
 
 /// The type parameters of the writer's own scope (the function or
@@ -2627,7 +2627,7 @@ impl<'db> ItemCode<'db> {
                     Some(SemConstValue::Meta {
                         value: MetaValue::Type(handle),
                         ..
-                    }) if !hole.is_spread() => kinds.push(freeze_kind(&handle.ty().kind(db))),
+                    }) if !hole.is_spread() => kinds.push(freeze_kind(handle.ty().kind(db))),
                     _ => return Err("type quotation splice has no kind".into()),
                 }
             } else if names_destination(&element) {
@@ -2648,7 +2648,7 @@ impl<'db> ItemCode<'db> {
                         _ => None,
                     };
                     kinds.push(match instantiated {
-                        Some(arg) => freeze_kind(&arg.kind(db)),
+                        Some(arg) => freeze_kind(arg.kind(db)),
                         None => written_type_kind(db, scope, ty),
                     });
                 }

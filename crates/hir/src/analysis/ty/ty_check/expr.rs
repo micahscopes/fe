@@ -651,7 +651,7 @@ impl<'db> TyChecker<'db> {
                             // once, whether or not the function is ever instantiated.
                             let admitted = |ty: TyId<'db>| {
                                 crate::core::meta::fragment_kind_admitted(
-                                    &crate::core::meta::freeze_kind(&ty.kind(self.db)),
+                                    &crate::core::meta::freeze_kind(ty.kind(self.db)),
                                 )
                             };
                             let offending =

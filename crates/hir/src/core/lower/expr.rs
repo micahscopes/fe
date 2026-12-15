@@ -546,7 +546,7 @@ impl<'db> Expr<'db> {
             .iter()
             .map(|hole| hole.syntax().text_range())
             .collect();
-        let saved = std::mem::replace(&mut ctxt.f_ctxt.writer_holes, Some(holes));
+        let saved = ctxt.f_ctxt.writer_holes.replace(holes);
         let types = list
             .into_iter()
             .map(|ty| match ty.kind() {
