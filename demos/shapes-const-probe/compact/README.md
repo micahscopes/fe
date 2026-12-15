@@ -67,7 +67,7 @@ scaling false. The diagnostic runner checks every output and every fault.
 
 ## Observe a selected cut at execution
 
-Run `cargo test --locked --profile test-release -p fe-gpu --test shapes_matrix witnessed_cuts -- --nocapture` with software Vulkan (llvmpipe). Five generated entries specialize the same 16-point bush. CTFE first asks the [arithmetic provider](../arithmetic/src/lib.fe) which implementation fits each width. With 24 words the faster limb implementation fits both. In synthetic work units each single costs 4. A joined pair costs 11 for the first or middle pair and 7 for the last pair. Relative to the earlier two-layer model this adds one unit per layer to every path. Publishing an interior result costs one extra unit. The latter is a synthetic extension of the [two-way model](https://github.com/fe-lang/sonatina-verification/blob/ae289d2901a1506938e2b80a93e44dbc114da61d/docs/notes/fe-scheduling.md). The planner searches all four layers. Its packed recipe has two bits per starting layer. Zero forbids entry, one runs a single layer, two fuses a pair privately and three also publishes the interior result.
+Run `cargo test --locked --profile test-release -p fe-gpu --test shapes_matrix witnessed_cuts -- --nocapture` with software Vulkan (llvmpipe). Five generated entries specialize the same 16-point bush. Three more select a decomposition at compile time. CTFE first asks the [arithmetic provider](../arithmetic/src/lib.fe) which implementation fits each width. With 24 words the faster limb implementation fits both. In synthetic work units each single costs 4. A joined pair costs 11 for the first or middle pair and 7 for the last pair. Relative to the earlier two-layer model this adds one unit per layer to every path. Publishing an interior result costs one extra unit. The latter is a synthetic extension of the [two-way model](https://github.com/fe-lang/sonatina-verification/blob/ae289d2901a1506938e2b80a93e44dbc114da61d/docs/notes/fe-scheduling.md). The planner searches all four layers. Its packed recipe has two bits per starting layer. Zero forbids entry, one runs a single layer, two fuses a pair privately and three also publishes the interior result.
 
 | Entry | Boundary price | Reader obligations | Expected completed layers |
 |---|---:|---|---|
@@ -76,6 +76,9 @@ Run `cargo test --locked --profile test-release -p fe-gpu --test shapes_matrix w
 | observed16 | 5 | Requires a separate pass result | 1, 2, 4 |
 | publish16 | 5 | Can consume a copy alongside the second result | 2, 4 |
 | middle16 | 7 | Requires boundaries after one and three and a copy after two | 1, 3, 4 |
+| left16 | 4 | Final only, expensive early phases | 2, 4 |
+| right16 | 4 | Final only, expensive late phases | 2, 4 |
+| guarded16 | 4 | Same prices as right16, bush snapshot at two | 2, 4 |
 
 The first four entries use 24 words. The last entry gets 20, so the middle pair needs the five-word serial provider for each of its four live values. Its price becomes 13 before publication. The two singles still use the six-word limb provider. All entries exchange canonical field words, so a provider switch requires no rescaling. These budgets test composition and are not measured register counts. The native test `arithmetic_under_observation` enumerates five partitions and both provider choices at every pass for 16 budgets, nine boundary prices and four consumer profiles.
 
@@ -102,3 +105,11 @@ The observation model describes one part of an actor contract. It makes no assum
 ### Two browser workers
 
 Load check.js and [check-workers.js](check-workers.js) together, then call `await checkWorkers(code)` with the generated b65536 shader in a WebGPU-capable secure context that permits blob workers. Two diagnostic JavaScript workers talk directly over a MessageChannel. The CPU worker transfers the input, calculates an independent reference, checks the request identity and verifies every returned coefficient and requested snapshot. The GPU worker runs one request at a time using the Fe-selected schedule. Each run currently opens and destroys a device. This tests transfer and publication semantics only. It does not measure throughput, implement an actor runtime or exercise generated Web IDL.
+
+### Select a decomposition independently of pass widths
+
+The shape objective charges a synthetic layer price per nonidentity phase. The planner counts these from the generated layer descriptors. Prices [0,5,2,1] select left nesting. Prices [0,1,2,5] select right nesting. Each score is independent of the cut positions, so the planner can solve for the best cuts once. All three shapes use the same slot permutation for each binary layer.
+
+A consumer observing the second bush result changes which decompositions are eligible. For example, after the second layer the right-associated value at position i differs from the bush value by the factor ω raised to floor(i/4) times (i mod 2), even though final coefficients agree. The planner conservatively requires equal phase actions through the last observed interior layer. At the second price profile that excludes right nesting and selects the bush, at three extra work units. This criterion suffices for the fixed binary family. It may reject equivalent implementations that cancel earlier differences before an observation.
+
+The native basis test checks the phase relation, final coefficients and a distinguishing intermediate. The browser uses direct sums with the residual phase and compares every slot at each completed cut. The shader takes only the projected layer table and scalar schedule. CTFE work scores use u64 and stay on the host.

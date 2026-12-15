@@ -449,13 +449,79 @@ static_assert(FORWARD.path == 0x23 && MIDDLE.path == 0x4d)
 static_assert(MIDDLE.single == 1 && MIDDLE.pair == 0)
 static_assert(recipe(20, 4, [UNUSED; 4]).path == 0x25)
 static_assert(recipe(12, 4, [UNUSED; 4]).path == 0x55)
+// External intermediate requests refer to bush coordinates. Equal final
+// transforms alone do not imply equal prefix values. Before an observed
+// boundary require identical phase actions at every previous layer.
+// Binary destinations depend only on the layer number for these shapes.
+const fn compatible(_ layers: [Layer; 4], _ ports: [Demand; 4]) -> bool {
+    var d: usize = 3
+    var needed = false
+    while d > 0 {
+        d -= 1
+        needed = needed || ports[d].visible
+        if needed {
+            var i: usize = 0
+            while i < 16 {
+                if phase(layers[d], i) != phase(B[d], i) { return false }
+                i += 1
+            }
+        }
+    }
+    true
+}
+
+// A synthetic profile prices nonidentity phases separately by layer.
+// Since this cost is independent of the partition, we can minimize cuts
+// once and compose the two optima without enumerating their cross product.
+const fn phase_work(_ layers: [Layer; 4], _ prices: [u32; 4]) -> u64 {
+    var work: u64 = 0
+    var d: usize = 0
+    while d < 4 {
+        var i: usize = 0
+        while i < 16 {
+            if phase(layers[d], i) != 0 { work += prices[d] as u64 }
+            i += 1
+        }
+        d += 1
+    }
+    work
+}
+struct Selected { tree: usize, layers: [Layer; 4], cuts: Recipe, work: u64 }
+const fn select_shape(_ prices: [u32; 4], _ budget: usize, _ boundary: u32, _ ports: [Demand; 4]) -> Selected {
+    let trees = [B, L, R]
+    let cuts = recipe(budget, boundary, ports)
+    var best: usize = 0
+    var score = phase_work(B, prices)
+    var t: usize = 1
+    while t < 3 {
+        let work = phase_work(trees[t], prices)
+        if work < score && compatible(trees[t], ports) {
+            best = t
+            score = work
+        }
+        t += 1
+    }
+    let work = score + cuts.work
+    Selected { tree: best, layers: trees[best], cuts, work }
+}
+const LEFT_CHOICE: Selected = select_shape([0,5,2,1], 24, 4, [UNUSED; 4])
+const RIGHT_CHOICE: Selected = select_shape([0,1,2,5], 24, 4, [UNUSED; 4])
+const GUARDED: Selected = select_shape([0,1,2,5], 24, 4, at_layer<4>(2, SNAPSHOT))
+static_assert(LEFT_CHOICE.tree == 1 && RIGHT_CHOICE.tree == 2 && GUARDED.tree == 0)
+static_assert(LEFT_CHOICE.cuts.path == RIGHT_CHOICE.cuts.path && GUARDED.cuts.path == PRIVATE.path)
+static_assert(GUARDED.work == RIGHT_CHOICE.work + 3)
+static_assert(select_shape([0,1,2,5], 12, 4, [UNUSED; 4]).cuts.path == 0x55)
+// Project at CTFE so the u64 score never enters the shader subset.
+const LEFT_LAYERS: [Layer; 4] = LEFT_CHOICE.layers
+const RIGHT_LAYERS: [Layer; 4] = RIGHT_CHOICE.layers
+const GUARDED_LAYERS: [Layer; 4] = GUARDED.layers
 const W16: u32 = babybear_root<16>()
 
 // Caller supplies disjoint input and output storage. The first 16 words
 // hold the pass result, the next 16 hold an optional publication, and
 // word 32 names the next layer. Only a completed pass may be consumed.
 #[cfg(target = "gpu")]
-fn witnessed<const PATH: u32, const A: usize, const T: usize>()
+fn witnessed<const PATH: u32, const A: usize, const T: usize>(_ layers: [Layer; 4])
     uses (
     at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) where Product<A>: Select, Product<T>: Select {
@@ -467,11 +533,11 @@ fn witnessed<const PATH: u32, const A: usize, const T: usize>()
     let i = at.global_x() as usize
     if tag == 1 {
         let root = BabyBear31<<Product<A> as Select>::Provider>::from_rep(W16)
-        fused<<Product<A> as Select>::Provider, 4, 2, 0>(B, start, i, root)
+        fused<<Product<A> as Select>::Provider, 4, 2, 0>(layers, start, i, root)
     } else {
         let root = BabyBear31<<Product<T> as Select>::Provider>::from_rep(W16)
-        if tag == 2 { fused<<Product<T> as Select>::Provider, 4, 4, 0>(B, start, i, root) }
-        else { fused<<Product<T> as Select>::Provider, 4, 4, 1>(B, start, i, root) }
+        if tag == 2 { fused<<Product<T> as Select>::Provider, 4, 4, 0>(layers, start, i, root) }
+        else { fused<<Product<T> as Select>::Provider, 4, 4, 1>(layers, start, i, root) }
     }
     if i == 0 {
         let width: u32 = if tag == 1 { 1 } else { 2 }
@@ -507,13 +573,17 @@ impl Generate for Family {
         let mm = stage_entry(ident_of(b"poly_mm"), quote { product_batch<{ MM[0] }, { MM[1] }, { MM[2] }>() })
         let mc = stage_entry(ident_of(b"poly_mc"), quote { product_batch<{ MC[0] }, { MC[1] }, { MC[2] }>() })
         let cc = stage_entry(ident_of(b"poly_cc"), quote { product_batch<{ CC[0] }, { CC[1] }, { CC[2] }>() })
-        let split = stage_entry(ident_of(b"split16"), quote { witnessed<{ TIE.path }, { TIE.single }, { TIE.pair }>() })
-        let private = stage_entry(ident_of(b"private16"), quote { witnessed<{ PRIVATE.path }, { PRIVATE.single }, { PRIVATE.pair }>() })
-        let kept = stage_entry(ident_of(b"publish16"), quote { witnessed<{ FORWARD.path }, { FORWARD.single }, { FORWARD.pair }>() })
-        let blocked = stage_entry(ident_of(b"observed16"), quote { witnessed<{ OBSERVED.path }, { OBSERVED.single }, { OBSERVED.pair }>() })
-        let middle = stage_entry(ident_of(b"middle16"), quote { witnessed<{ MIDDLE.path }, { MIDDLE.single }, { MIDDLE.pair }>() })
+        let split = stage_entry(ident_of(b"split16"), quote { witnessed<{ TIE.path }, { TIE.single }, { TIE.pair }>(B) })
+        let private = stage_entry(ident_of(b"private16"), quote { witnessed<{ PRIVATE.path }, { PRIVATE.single }, { PRIVATE.pair }>(B) })
+        let kept = stage_entry(ident_of(b"publish16"), quote { witnessed<{ FORWARD.path }, { FORWARD.single }, { FORWARD.pair }>(B) })
+        let blocked = stage_entry(ident_of(b"observed16"), quote { witnessed<{ OBSERVED.path }, { OBSERVED.single }, { OBSERVED.pair }>(B) })
+        let middle = stage_entry(ident_of(b"middle16"), quote { witnessed<{ MIDDLE.path }, { MIDDLE.single }, { MIDDLE.pair }>(B) })
+        let l16 = stage_entry(ident_of(b"left16"), quote { witnessed<{ LEFT_CHOICE.cuts.path }, { LEFT_CHOICE.cuts.single }, { LEFT_CHOICE.cuts.pair }>(LEFT_LAYERS) })
+        let r16 = stage_entry(ident_of(b"right16"), quote { witnessed<{ RIGHT_CHOICE.cuts.path }, { RIGHT_CHOICE.cuts.single }, { RIGHT_CHOICE.cuts.pair }>(RIGHT_LAYERS) })
+        let guard = stage_entry(ident_of(b"guarded16"), quote { witnessed<{ GUARDED.cuts.path }, { GUARDED.cuts.single }, { GUARDED.cuts.pair }>(GUARDED_LAYERS) })
+        let choices = append(guard, append(l16, r16))
         let checks = append(middle, append(append(split, private), append(kept, blocked)))
-        append(checks, append(transforms, append(mm, append(mc, cc))))
+        append(choices, append(checks, append(transforms, append(mm, append(mc, cc)))))
     }
 }
 
@@ -861,4 +931,31 @@ fn changing_provider_preserves_values() {
         let want = dft<K, 16>(xs, K::from_rep(W16))
         for i in 0..16 { assert(mixed[i] == fixed[i] && mixed[i] == want[i].to_rep()) }
     }
+}
+
+// Independent check of the visibility condition on every basis vector.
+// The right tree has already applied part of the outer phase at layer 2.
+#[test]
+fn intermediate_changes_choice() {
+    let w = K::from_rep(W16)
+    var differs = false
+    for j in 0..16 {
+        var xs = [K::zero(); 16]
+        xs[j] = K::one()
+        let expected = dft<K, 16>(xs, w)
+        let reference = execute_range<K, 16, 4>(B, xs, w, 0, 2)
+        let alternatives = [LEFT_CHOICE.layers, RIGHT_CHOICE.layers, GUARDED.layers]
+        for t in 0..3 {
+            let mid = execute_range<K, 16, 4>(alternatives[t], xs, w, 0, 2)
+            let end = execute_range<K, 16, 4>(alternatives[t], mid, w, 2, 4)
+            assert(same(end, expected))
+            if t == 1 {
+                if !same(mid, reference) { differs = true }
+                for i in 0..16 {
+                    assert(mid[i] == reference[i] * pow_size(w, (i/4)*(i%2)))
+                }
+            } else { assert(same(mid, reference)) }
+        }
+    }
+    assert(differs)
 }

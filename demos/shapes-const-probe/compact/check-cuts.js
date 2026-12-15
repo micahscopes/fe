@@ -10,7 +10,7 @@ async function checkCuts(shaders) {
     })
     // Each complete subtree transforms a strided subsequence. Compute it
     // by the definition, without using the butterfly or layer descriptors.
-    function reference(input, end) {
+    function reference(input, end, name) {
         const size = 1 << end, stride = 16/size
         let root = 1n
         for (let a=31n, e=(p-1n)/BigInt(size); e; e>>=1n, a=a*a%p)
@@ -23,11 +23,11 @@ async function checkCuts(shaders) {
             // The third layer is inside the second half of the bush.
             // Its lower two frequency bits have already acquired the
             // outer phase for the remaining input digit.
-            if (end===3) {
+            if (end===3 || (end===2 && name==='right16')) {
                 let w=1n
                 for(let a=31n,e=(p-1n)/16n;e;e>>=1n,a=a*a%p)
                     if(e&1n) w=w*a%p
-                sum *= w**BigInt(row*(freq%4))
+                sum *= w**BigInt(row*(freq%(size/2)))
             }
             return Number(sum%p)
         })
@@ -44,7 +44,7 @@ async function checkCuts(shaders) {
     try {
         const src=data(16), dst=data(34), cmd=data(1), status=data(1)
         const read=device.createBuffer({size:140,usage:U.COPY_DST|U.MAP_READ})
-        for (const name of ['split16','private16','publish16','observed16','middle16']) {
+        for (const name of ['split16','private16','publish16','observed16','middle16','left16','right16','guarded16']) {
             const module=device.createShaderModule({code:shaders[name]})
             const pipe=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'main'}})
             const group=(index,buffers)=>device.createBindGroup({
@@ -88,7 +88,7 @@ async function checkCuts(shaders) {
                     const end=words[32]
                     if (words[34] || words[33]!==poison || end!==expectedTrace[trace.length])
                         throw Error(JSON.stringify({name,vector,start,end,status:words[34],guard:words[33]}))
-                    const want=reference(input,end)
+                    const want=reference(input,end,name)
                     const copy=name==='publish16'&&start===0 ? reference(input,1)
                         :name==='middle16'&&start===1 ? reference(input,2) : null
                     for (let i=0;i<16;i++) {

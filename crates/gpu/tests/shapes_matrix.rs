@@ -411,6 +411,9 @@ fn witnessed_cuts() {
         "publish16",
         "observed16",
         "middle16",
+        "left16",
+        "right16",
+        "guarded16",
     ] {
         let entry = find_func(&db, ingot.root_mod(&db), name).unwrap();
         let stage = lower_function(&db, entry).unwrap_or_else(|d| panic!("{name}: {d}"));
@@ -432,7 +435,9 @@ fn witnessed_cuts() {
             if end == 1 {
                 assert_eq!(values, first);
             }
-            if end == 2 {
+            if end == 2 && name == "right16" {
+                assert_ne!(&values, shared.as_ref().unwrap());
+            } else if end == 2 {
                 assert_eq!(&values, shared.get_or_insert_with(|| values.clone()));
             }
             if name == "publish16" && start == 0 {
