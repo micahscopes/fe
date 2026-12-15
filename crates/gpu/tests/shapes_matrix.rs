@@ -259,6 +259,7 @@ fn compact_ntt() {
         .set_target(&mut db)
         .to(Target::Gpu);
     assert!(!init_ingot(&mut db, &url));
+    driver::generation::prepare_ingots(&mut db, std::slice::from_ref(&url)).unwrap();
     let ingot = db.workspace().containing_ingot(&db, url).unwrap();
     let diags = db.run_on_ingot(ingot);
     assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));

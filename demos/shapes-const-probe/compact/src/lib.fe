@@ -1,3 +1,4 @@
+use core::meta::{Code, Generate, Item, Ident, Expr, append, ident_of}
 use structure::Comp
 use core::num::IntDowncast
 use parallel_plan::{profiled_depth, segments}
@@ -371,65 +372,48 @@ fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32, _ policy: Ch
     }
 }
 
-#[cfg(target = "gpu")]
-pub fn b256() uses (
-    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
-) {
-    dispatch(B256, ROOT256, POLICY8)
+// The table, root and cost model are supplied as one closed dispatch
+// expression. Only the declaration template supplies the buffer contract.
+pub struct Family {}
+
+const fn stage_entry(_ name: Ident, _ run: Code<Expr>) -> Code<Item> {
+    quote {
+        pub fn ${name}() uses (
+            at: Invocation, src: ReadBuffer<0, u32>,
+            dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
+        ) {
+            ${run}
+        }
+    }
+}
+
+impl Generate for Family {
+    const fn generate() -> Code<Item> {
+        let bush = stage_entry(ident_of(b"b256"), quote { dispatch(B256, ROOT256, POLICY8) })
+        let left = stage_entry(ident_of(b"l256"), quote { dispatch(L256, ROOT256, POLICY8) })
+        let right = stage_entry(ident_of(b"r256"), quote { dispatch(R256, ROOT256, POLICY8) })
+        let big = stage_entry(ident_of(b"b65536"), quote { dispatch(B65536, ROOT65536, POLICY16) })
+        let m18 = stage_entry(ident_of(b"mixed18"), quote { dispatch(MIXED18, ROOT18, POLICY18) })
+        let m20 = stage_entry(ident_of(b"mixed20"), quote { dispatch(MIXED20, ROOT20, POLICY20) })
+        let m22 = stage_entry(ident_of(b"mixed22"), quote { dispatch(MIXED22, ROOT22, POLICY22) })
+        append(append(append(bush, left), append(right, big)), append(append(m18, m20), m22))
+    }
 }
 
 #[cfg(target = "gpu")]
-pub fn r256() uses (
-    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
-) {
-    dispatch(R256, ROOT256, POLICY8)
-}
-
-#[cfg(target = "gpu")]
-pub fn l256() uses (
-    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
-) {
-    dispatch(L256, ROOT256, POLICY8)
-}
-
-#[cfg(target = "gpu")]
-pub fn b65536() uses (
-    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
-) {
-    dispatch(B65536, ROOT65536, POLICY16)
-}
+pub mod kernels with (Family)
 
 // Hold the first sixteen binary coordinates fixed across the sweep.
 // The largest size matches the published ICICLE BabyBear profile.
 type Mixed18 = Comp<Bush<4>, RPow<Pair, 2>>
 const MIXED18: [Layer; 18] = stages<Mixed18, 18>()
 const ROOT18: u32 = babybear_root<262144>()
-#[cfg(target = "gpu")]
-pub fn mixed18() uses (
-    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
-) {
-    dispatch(MIXED18, ROOT18, POLICY18)
-}
-
 type Mixed20 = Comp<Bush<4>, RPow<Pair, 4>>
 const MIXED20: [Layer; 20] = stages<Mixed20, 20>()
 const ROOT20: u32 = babybear_root<1048576>()
-#[cfg(target = "gpu")]
-pub fn mixed20() uses (
-    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
-) {
-    dispatch(MIXED20, ROOT20, POLICY20)
-}
-
 type Mixed22 = Comp<Bush<4>, RPow<Pair, 6>>
 const MIXED22: [Layer; 22] = stages<Mixed22, 22>()
 const ROOT22: u32 = babybear_root<4194304>()
-#[cfg(target = "gpu")]
-pub fn mixed22() uses (
-    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
-) {
-    dispatch(MIXED22, ROOT22, POLICY22)
-}
 
 // The three transforms may choose their factorizations independently.
 // Natural order and the field representation are their shared contract.
