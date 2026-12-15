@@ -547,3 +547,18 @@ the round trips of the mathematical slot maps, including the recovered
 port. They do not prove the DOM adapter or the compiled Wasm. The
 browser checks the initial cursor, invalid edits, schedule changes and
 navigation in both directions at 360 and 900 pixels.
+
+### Packaging the controls
+
+The packager executes explorer_page in the digest-checked Wasm at
+build time. Fe supplies the main element, options, event numbers,
+input limits and help text. The byte strings for the option entry names
+also generate the exported functions. The packager calls each entry
+and rejects duplicate commands, unknown shader pairs and missing
+profiles before writing HTML. The independent certificate generator
+checks the exact five expected option and entry combinations.
+
+The HTML template supplies document metadata and CSS. The host still
+installs listeners, delivers promises, creates browser objects and
+interprets emitted GPU instructions. The preview remains a standalone
+diagnostic with a serial device session.

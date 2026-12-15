@@ -42,7 +42,8 @@ async function runProfiles(assets,options) {
             const count=entry(0,-1,0,guard)>>>0
             if(count<1||count>16||words.length!==3) throw Error('Invalid profile.')
             const [command,n,setupGroups]=words
-            const pipelines=command===0xfffffff6?replay:ordinary
+            const pipelines=[ordinary,replay][fe.shader_pair(command)]
+            if(!pipelines)throw Error('Unknown shader pair.')
             const size=n*4, arena=[]
             words=[]
             if(fe.allocate_buffers(n)!==0||words.length!==18)throw Error('Invalid arena.')

@@ -17,6 +17,11 @@ let log=[]
 const {instance:{exports:fe}}=await WebAssembly.instantiate(bytes,{env:{
     sys_wasm_log_u64:x=>log.push(Number(x)),__fe_revert(){throw Error('trap')}
 }})
+assert.equal(fe.explorer_page(),5)
+const controls=String.fromCharCode(...log)
+assert.equal((controls.match(/<option /g)??[]).length,5)
+for(const unknown of [0,0xfffffff5,0xfffffffa,0xfffffffc,0xffffffff])
+    assert.equal(fe.shader_pair(unknown)>>>0,0xffffffff)
 for(const [id,x] of [[2,1],[0,0],[1,513],[0xffffffff,512]]){
     log=[]
     assert.equal(fe.encode_pass(id,x),1)
@@ -98,7 +103,9 @@ function lowerBounds(costs,gap,visible){
 }
 for(const [entry,name] of Object.entries({cached_private:'cached@measured',cached_visible:'cached@exposed',
         local_private:'b65536@measured',local_visible:'b65536@exposed',rtx_replay:'rtx@replay'})){
+    assert(controls.includes(`<option data-entry='${entry}' value='${name}'>`))
     const {command,schedule,steps}=setup[name]
+    assert.equal(fe.shader_pair(command),entry==='rtx_replay'?1:0)
     for(const [cursor,event,value,word] of [
         [0,16,0,schedule],[15*32768,19,0,schedule],[0,20,32768,schedule],
         [16*32768,21,0,schedule],[0,23,0,schedule],[0,22,0,schedule^1]

@@ -21,11 +21,11 @@ async function startPreview() {
         } catch(error) { fail(error) }
     }
     function edit(){
-        if(input.checkValidity()&&Number.isInteger(input.valueAsNumber))render(20,input.valueAsNumber)
+        if(input.checkValidity()&&Number.isInteger(input.valueAsNumber))render(Number(input.dataset.event),input.valueAsNumber)
     }
     input.addEventListener('change',edit)
     form.addEventListener('submit',event=>{event.preventDefault();edit()})
-    select.addEventListener('change',()=>render(21))
+    select.addEventListener('change',()=>render(Number(select.dataset.event)))
     article.addEventListener('click',event=>{
         const button=event.target.closest('button[data-event]')
         if(!button)return
@@ -33,6 +33,6 @@ async function startPreview() {
         article.querySelector('[aria-current]')?.focus({preventScroll:true})
     })
     form.hidden=false
-    render(22)
+    render(Number(form.dataset.open))
 }
 startPreview().catch(fail)

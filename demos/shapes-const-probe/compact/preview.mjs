@@ -9,7 +9,30 @@ const artifact=name=>readFileSync(join(dir,name))
 const {module:wasm}=JSON.parse(artifact('shapes_const_compact.manifest.json'))
 const bytes=artifact(wasm.file)
 if(createHash('sha256').update(bytes).digest('hex')!==wasm.sha256) throw Error('Wasm digest mismatch')
+// Render static controls once using the very same Wasm shipped to the browser.
+const words=[]
+const {instance:{exports:fe}}=await WebAssembly.instantiate(bytes,{env:{
+    __fe_revert(){throw Error('Fe rejected the page')},
+    sys_wasm_log_u64(x){
+        if(x<0n||x>0xffffffffn||words.length>=16384)throw Error('Invalid page data')
+        words.push(Number(x))
+    }
+}})
+const count=fe.explorer_page()
+if(words.some(x=>x<32||x>126))throw Error('Invalid page text')
+const page=String.fromCharCode(...words)
+const controls=[...page.matchAll(/<option data-entry='([a-z_]+)' value='([^']+)'>/g)]
+if(!count||controls.length!==count||new Set(controls.map(x=>x[2])).size!==count)
+    throw Error('Missing or duplicate profile')
+const commands=new Set()
+for(const [,entry] of controls){
+    words.length=0
+    const passes=fe[entry](0,-1,0,0xdeadbeef)>>>0
+    if(!passes||passes>16||words.length!==3||(fe.shader_pair(words[0])>>>0)>1||
+        commands.has(words[0]))throw Error('Invalid profile '+entry)
+    commands.add(words[0])
+}
 const inputs={base:artifact('b65536.wgsl').toString(),cached:artifact('cached.wgsl').toString(),winner:artifact('win65536.wgsl').toString(),tile:artifact('cachedWin.wgsl').toString(),wasm:bytes.toString('base64')}
 const script=[local('launch.js'),'const assets='+JSON.stringify(inputs),local('preview.js')].join('\n')
 if(/<\/script/i.test(script)) throw Error('unexpected closing tag')
-writeFileSync(destination,local('preview.html').replace('<!-- runner -->',()=>'<script type="module">'+script+'</script>'))
+writeFileSync(destination,local('preview.html').replace('<!-- controls -->',()=>page).replace('<!-- runner -->',()=>'<script type="module">'+script+'</script>'))

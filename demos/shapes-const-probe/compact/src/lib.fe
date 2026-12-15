@@ -1473,6 +1473,12 @@ pub fn draw_graph(_ command: u32, _ schedule: u32, _ depth: u32, _ index: u32) -
     graph_view::render(command, schedule, depth, index)
 }
 
+const CACHED_PRIVATE_NAME: [u8; 14] = b"cached_private"
+const CACHED_VISIBLE_NAME: [u8; 14] = b"cached_visible"
+const LOCAL_PRIVATE_NAME: [u8; 13] = b"local_private"
+const LOCAL_VISIBLE_NAME: [u8; 13] = b"local_visible"
+const RTX_REPLAY_NAME: [u8; 10] = b"rtx_replay"
+
 pub struct BrowserEntries {}
 
 const fn browser_entry(_ name: Ident, _ command: Code<Expr>) -> Code<Item> {
@@ -1494,11 +1500,11 @@ const LOCAL_VISIBLE: browser_plan::Plan = browser_plan::plan(0xfffffff9)
 
 impl Generate for BrowserEntries {
     const fn generate() -> Code<Item> {
-        let a = browser_entry(ident_of(b"cached_private"), quote { (CACHED) })
-        let b = browser_entry(ident_of(b"cached_visible"), quote { (CACHED_VISIBLE) })
-        let c = browser_entry(ident_of(b"local_private"), quote { (LOCAL) })
-        let d = browser_entry(ident_of(b"local_visible"), quote { (LOCAL_VISIBLE) })
-        let e = browser_entry(ident_of(b"rtx_replay"), quote { (REPLAY) })
+        let a = browser_entry(ident_of(CACHED_PRIVATE_NAME), quote { (CACHED) })
+        let b = browser_entry(ident_of(CACHED_VISIBLE_NAME), quote { (CACHED_VISIBLE) })
+        let c = browser_entry(ident_of(LOCAL_PRIVATE_NAME), quote { (LOCAL) })
+        let d = browser_entry(ident_of(LOCAL_VISIBLE_NAME), quote { (LOCAL_VISIBLE) })
+        let e = browser_entry(ident_of(RTX_REPLAY_NAME), quote { (REPLAY) })
         append(append(a,b),append(append(c,d),e))
     }
 }
@@ -1575,4 +1581,19 @@ fn round_trip_ports() {
             }
         }
     }
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn explorer_page() -> u32 uses (log: mut std::wasm::Log) {
+    graph_view::page()
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn shader_pair(_ command: u32) -> u32 {
+    if command == REPLAY.command { 1 }
+    else if command == CACHED.command || command == CACHED_VISIBLE.command ||
+        command == LOCAL.command || command == LOCAL_VISIBLE.command { 0 }
+    else { 0xffffffff }
 }

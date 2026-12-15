@@ -22,17 +22,6 @@ svg{width:42%;height:248px}path{fill:none;stroke:#327164;stroke-width:2}circle{f
 footer{text-align:center;padding:14px 0;font:14px/1.8 ui-monospace,monospace}aside{margin-top:18px;border-top:1px solid #b4c5ba;padding-top:15px;font-size:14px}
 @media(max-width:620px){main{padding:20px 12px}nav{gap:3px;flex-wrap:wrap}.pass{min-width:calc(24px * var(--layers))}nav button{min-width:24px}section{padding:6px}.ports{width:32%}svg{width:36%}small{font-size:10px;letter-spacing:0}form{gap:9px}.port{padding:3px}header{font-size:10px}}
 </style>
-<main>
-<header><span>Fe &nbsp; / &nbsp; Shape into circuit</span><span>WebGPU probe</span></header>
-<h1>Follow a butterfly</h1>
-<p>Explore a 65,536-point number-theoretic transform. Each butterfly combines two weighted inputs into a sum and a difference.</p>
-<form hidden>
-<label>Execution<select id="profile"><option data-entry="cached_private" value="cached@measured">Cooperative</option><option data-entry="cached_visible" value="cached@exposed">Cooperative + snapshot</option><option data-entry="local_private" value="b65536@measured">Private</option><option data-entry="local_visible" value="b65536@exposed">Private + snapshot</option><option data-entry="rtx_replay" value="rtx@replay">RTX schedule replay</option></select></label>
-<label>Butterfly index<input id="index" type="number" min="0" max="32767" required></label>
-</form>
-<div id="status" role="status">Running five schedules and checking every output…</div>
-<article></article>
-<aside>Choose a layer or follow an input or output to its neighbor. Slot numbers start at zero. The exponent on each input gives the power of the transform root used as its weight.</aside>
-</main>
+<!-- controls -->
 <!-- runner -->
 </html>

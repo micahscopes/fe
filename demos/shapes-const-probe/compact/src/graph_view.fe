@@ -2,6 +2,7 @@
 // decimal integers. Only the host adapter handles DOM events and byte IO.
 use std::wasm::{Log, log_u64}
 use ingot::{graph_value, WINNER}
+use ingot::{CACHED_PRIVATE_NAME, CACHED_VISIBLE_NAME, LOCAL_PRIVATE_NAME, LOCAL_VISIBLE_NAME, RTX_REPLAY_NAME}
 
 fn emit<const N: usize>(_ bytes: [u8; N]) uses (log: mut Log) {
     for i in 0..N { log_u64(bytes[i] as u64) }
@@ -155,4 +156,37 @@ pub fn update(_ command: u32, _ schedule: u32, _ cursor: u32, _ event: u32, _ va
     log_u64(0)
     let _ = render(command,schedule,next/HALF,index)
     next
+}
+
+// The same byte strings supply generated export identifiers and controls.
+// These strings are fixed by the program, never supplied by DOM events.
+fn option<const N: usize, const K: usize, const L: usize>(
+    _ entry: [u8; N], _ key: [u8; K], _ label: [u8; L]
+) uses (log: mut Log) {
+    emit(b"<option data-entry='")
+    emit(entry)
+    emit(b"' value='")
+    emit(key)
+    emit(b"'>")
+    emit(label)
+    emit(b"</option>")
+}
+
+pub fn page() -> u32 uses (log: mut Log) {
+    emit(b"<main><header><span>Fe &nbsp; / &nbsp; Shape into circuit</span><span>WebGPU probe</span></header>")
+    emit(b"<h1>Follow a butterfly</h1>")
+    emit(b"<p>Explore a 65,536-point number-theoretic transform. Each butterfly combines two weighted inputs into a sum and a difference.</p>")
+    emit(b"<form hidden data-open='22'><label>Execution<select id='profile' data-event='21'>")
+    option(CACHED_PRIVATE_NAME, b"cached@measured", b"Cooperative")
+    option(CACHED_VISIBLE_NAME, b"cached@exposed", b"Cooperative + snapshot")
+    option(LOCAL_PRIVATE_NAME, b"b65536@measured", b"Private")
+    option(LOCAL_VISIBLE_NAME, b"b65536@exposed", b"Private + snapshot")
+    option(RTX_REPLAY_NAME, b"rtx@replay", b"RTX schedule replay")
+    emit(b"</select></label><label>Butterfly index<input id='index' data-event='20' type='number' min='0' max='")
+    decimal(HALF-1)
+    emit(b"' required></label></form>")
+    emit(b"<div id='status' role='status'>Running the schedules and checking every output&hellip;</div>")
+    emit(b"<article></article>")
+    emit(b"<aside>Choose a layer or follow an input or output to its neighbor. Slot numbers start at zero. The exponent on each input gives the power of the transform root used as its weight.</aside></main>")
+    5
 }
