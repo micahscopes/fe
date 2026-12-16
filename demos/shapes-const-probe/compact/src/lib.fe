@@ -2721,7 +2721,7 @@ pub mod browser_entries with (BrowserEntries)
 
 #[cfg(target = "wasm")]
 #[unsafe(export)]
-pub fn browser_input(_ vector: u32) -> u32 uses (sink: mut browser_plan::InputSink) {
+pub fn browser_input(_ vector: u32) -> u32 uses (sink: mut wasm_words::WordSink) {
     browser_plan::input(vector)
 }
 

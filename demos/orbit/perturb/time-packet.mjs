@@ -1,3 +1,4 @@
+import {wordBinding} from '../../webidl-catalog/word-binding.mjs'
 // Emit a browser probe. Hold the Wasm producer, host and all inputs fixed.
 // Only the two compiled packet readers differ. Never ship the timing hooks.
 import {readFileSync} from 'node:fs'
@@ -5,6 +6,7 @@ import {createHash} from 'node:crypto'
 const [module,...paths]=process.argv.slice(2)
 if(paths.length!==2)throw Error('Expected Wasm and two orbit_pixels.wgsl files')
 const bytes=readFileSync(module)
+const manifest=JSON.parse(readFileSync(module.replace(/\.wasm$/,'.manifest.json')))
 const shaders=paths.map(path=>readFileSync(path,'utf8'))
 const hashes=[bytes,...shaders].map(v=>createHash('sha256').update(v).digest('hex'))
 const local=name=>readFileSync(new URL(name,import.meta.url),'utf8')
@@ -34,6 +36,7 @@ hook('await host.GPUBuffer_mapAsync(read,GPUMapMode.READ)',`
 hook('return {width,height,counts','return {gpu,width,height,counts')
 console.log(`async()=>{
 ${local('../../shapes-const-probe/compact/gpu-host.js')}
+${wordBinding(bytes,manifest,'orbit_frame')}
 ${code}
 const wasm=Uint8Array.from(atob('${bytes.toString('base64')}'),c=>c.charCodeAt(0))
 const shaders=${JSON.stringify(shaders)}

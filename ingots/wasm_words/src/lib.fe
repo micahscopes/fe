@@ -1,0 +1,25 @@
+//! A synchronous loan of an initialized sequence of Wasm u32 words.
+use core::ptr::MemVec
+use core::num::IntDowncast
+
+// The sink borrows a complete vector during this call. It cannot
+// retain a view across a drop, memory growth or asynchronous submission.
+pub trait WordSink {
+    fn receive(mut self, _ vector: u32, _ values: MemVec<u32>) -> bool
+}
+
+#[cfg(target = "wasm")]
+extern {
+    fn receive_input(_ vector: u32, _ address: u32, _ count: u32) -> bool
+}
+
+#[cfg(target = "wasm")]
+impl WordSink for std::wasm::Host {
+    fn receive(mut self, _ vector: u32, _ values: MemVec<u32>) -> bool {
+        // The initialized vector stays live through the synchronous import.
+        // The receiver copies its words before returning.
+        let address: u32 = (values.ptr() as usize).downcast().unwrap()
+        let count: u32 = values.len().downcast().unwrap()
+        unsafe { receive_input(vector, address, count) }
+    }
+}

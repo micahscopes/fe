@@ -1,12 +1,16 @@
+import {wordBinding} from '../../webidl-catalog/word-binding.mjs'
 import {readFileSync} from 'node:fs'
 import {createHash} from 'node:crypto'
 import {join} from 'node:path'
 const [dir]=process.argv.slice(2)
 const local=f=>readFileSync(new URL(f,import.meta.url),'utf8')
-const wasm=readFileSync(join(dir,'perturb_reference.wasm')).toString('base64')
+const bytes=readFileSync(join(dir,'perturb_reference.wasm'))
+const manifest=JSON.parse(readFileSync(join(dir,'perturb_reference.manifest.json')))
+const wasm=bytes.toString('base64')
 const shader=readFileSync(join(dir,'orbit_pixels.wgsl'),'utf8')
 const preview=['horizontal','vertical','fade'].map(name=>readFileSync(join(dir,'orbit_'+name+'.wgsl'),'utf8'))
 const start=`${local('../../shapes-const-probe/compact/gpu-host.js')}
+${wordBinding(bytes,manifest,'orbit_frame')}
 ${local('frame.js')}
 const orbit=await openOrbit(Uint8Array.from(atob('${wasm}'),c=>c.charCodeAt(0)),${JSON.stringify(shader)},${JSON.stringify(preview)})`
 if(process.argv[3]==='page') {

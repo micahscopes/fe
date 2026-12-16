@@ -31,3 +31,13 @@ The browser asks the Wasm producer for prefix lengths. To compare with an earlie
 Run `node demos/orbit/perturb/time-packet.mjs CURRENT.wasm OLD.wgsl NEW.wgsl > probe.js` with the reference Wasm and two orbit_pixels shaders. Evaluate the emitted async function in a WebGPU browser with timestamp queries and call it once. It opens a device per shader, holds the producer and requests fixed and alternates execution order. Each view has two warm-up pairs and twelve measured pairs. Counts, colours, prefix and retries must match throughout.
 
 The result includes input hashes and milliseconds. Compare the medians of `gpu` (compute pass) and `wall` (frame including packet production and readback) separately for each view and reader. Output comparison runs outside both timers. Device and pipeline setup is recorded separately and depends on cache state. Run the independent frame oracle too, since two readers can agree on an incorrect result.
+
+### Frame delivery
+
+Keep perturb_reference.manifest.json beside the Wasm file. The packager
+uses the same WordSink binding as the transform explorer. The derived
+writer fills a packet privately and sends it once. The host obtains the
+header, edge stride and upper bound from Fe before requesting the packet.
+Early termination may shorten the orbit by whole edges. The copied
+prefix stays valid across asynchronous GPU work. The smaller camera
+messages still use the scalar log.

@@ -5,3 +5,4 @@ version = "0.1.0"
 [dependencies]
 structure = { path = "../../../../ingots/structure" }
 render = { path = "../orbit" }
+wasm_words = { path = "../../../../ingots/wasm_words", allow_unsafe = true }

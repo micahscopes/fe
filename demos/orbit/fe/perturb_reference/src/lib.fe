@@ -912,16 +912,34 @@ pub fn orbit_packet_steps(_ length: u32) -> u32 {
     count.downcast().unwrap()
 }
 
+// Reuse the derived record traversal, keeping the bounded prefix private
+// until the entire packet is ready. View-only calls still use scalar Log.
+#[cfg(target = "wasm")]
+struct PacketWriter { words: core::ptr::MemVec<u32> }
+
+#[cfg(target = "wasm")]
+impl std::wasm::Log for PacketWriter {
+    fn log_i32(mut self, value: i32) { assert(false) }
+    fn log_u64(mut self, value: u64) { self.words.push(value.downcast().unwrap()) }
+}
+
 #[cfg(target = "wasm")]
 #[unsafe(export)]
 pub fn orbit_frame(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32,
     _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h0: u32,
-) uses (log: mut std::wasm::Log) {
+) -> u32 uses (sink: mut wasm_words::WordSink) {
     assert(w > 0 && w <= 8192 && h > 0 && h <= 8192 && exponent <= 96)
     assert(steps <= 512)
     let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h0) }
-    emit_view(w,h,steps,exponent,anchor)
-    stream_centers(anchor.fixed(),steps)
+    let capacity = orbit_packet_words(steps)
+    var packet = PacketWriter { words: core::ptr::MemVec<u32>::with_capacity(capacity as usize) }
+    with (std::wasm::Log = mut packet) {
+        emit_view(w,h,steps,exponent,anchor)
+        stream_centers(anchor.fixed(),steps)
+    }
+    let count: u32 = packet.words.len().downcast().unwrap()
+    assert(orbit_packet_steps(count) <= steps)
+    if sink.receive(0, packet.words) { count } else { 0 }
 }
 
 // The perturbed orbit needs a local defect for each edge, not a

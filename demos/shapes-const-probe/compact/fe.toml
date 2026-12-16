@@ -7,3 +7,4 @@ structure = { path = "../../../ingots/structure" }
 parallel_plan = { path = "../../../ingots/parallel_plan" }
 arithmetic = { path = "../arithmetic" }
 ctfe_lexer = { path = "../../../examples/ctfe-lexer" }
+wasm_words = { path = "../../../ingots/wasm_words", allow_unsafe = true }

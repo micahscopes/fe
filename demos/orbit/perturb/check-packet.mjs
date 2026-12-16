@@ -1,14 +1,27 @@
 // Compare a new Fe packet ABI with the last published Wasm producer.
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
+import {wordBinding} from '../../webidl-catalog/word-binding.mjs'
+import {runInThisContext} from 'node:vm'
 async function producer(path){
     let packet
-    const {instance:{exports:fe}}=await WebAssembly.instantiate(readFileSync(path),{env:{
+    const bytes=readFileSync(path)
+    const bulk=WebAssembly.Module.imports(new WebAssembly.Module(bytes)).some(i=>i.name==='receive_input')
+    const port=bulk?runInThisContext('(()=>{'+wordBinding(bytes,
+        JSON.parse(readFileSync(path.replace(/\.wasm$/,'.manifest.json'))),'orbit_frame')+';return wordPort})()')(()=>fe):null
+    const {instance:{exports:fe}}=await WebAssembly.instantiate(bytes,{env:{
+        ...port?.imports,
         sys_wasm_log_u64:x=>packet.push(Number(x)),
         __fe_revert(){throw Error('rejected packet extent')},
     }})
     return {fe,run(name,...args){
         packet=[]
+        if(port&&name==='orbit_frame'){
+            const header=fe.orbit_packet_words(0)
+            const data=port.orbit_frame(0,header,fe.orbit_packet_words(args[2]),fe.orbit_packet_words(1)-header,...args)
+            assert.equal(packet.length,0)
+            return Array.from(data)
+        }
         fe[name](...args)
         return packet
     }}

@@ -1,8 +1,10 @@
 // Transport for an immutable frame request. All WebGPU calls use the
 // generated catalog bindings. Reuse the pipeline across requests.
 async function openOrbit(wasm, code, preview=[]) {
+    const port=wordPort(()=>fe)
     let packet = []
     const {instance:{exports:fe}} = await WebAssembly.instantiate(wasm,{env:{
+        ...port.imports,
         sys_wasm_log_u64:n=>packet.push(Number(n)),
         __fe_revert(){ throw Error('Fe frame rejected') },
     }})
@@ -105,12 +107,13 @@ async function openOrbit(wasm, code, preview=[]) {
     }
     async function frame(view, maxPrefix=Infinity, progress=()=>{}) {
         const request = [...view]
-        packet=[]
-        fe.orbit_frame(...request)
         const [width,height,budget] = request
+        const header=fe.orbit_packet_words(0)
+        const stride=fe.orbit_packet_words(1)-header
+        const payload=port.orbit_frame(0,header,fe.orbit_packet_words(budget),stride,...request)
         const n=width*height
-        const prefix=Math.min(fe.orbit_packet_steps(packet.length),maxPrefix)
-        const input=Uint32Array.from(packet.slice(0,fe.orbit_packet_words(prefix)))
+        const prefix=Math.min(fe.orbit_packet_steps(payload.length),maxPrefix)
+        const input=payload.subarray(0,fe.orbit_packet_words(prefix))
         const size=4*(n+1)
         const sentinel=0xdeadbeef
         const src=buffer(input.byteLength,U.STORAGE|U.COPY_DST)

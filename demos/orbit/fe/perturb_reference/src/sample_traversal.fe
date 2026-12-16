@@ -8,6 +8,15 @@ use std::wasm::Log
 
 struct Cursor { words: [u32; 39], at: usize }
 
+impl wasm_words::WordSink for Cursor {
+    fn receive(mut self, _ vector: u32, _ values: core::ptr::MemVec<u32>) -> bool {
+        if vector != 0 || self.at != 0 || values.len() > 39 { return false }
+        for i in 0..values.len() { self.words[i] = values[i] }
+        self.at = values.len()
+        true
+    }
+}
+
 impl Log for Cursor {
     fn log_i32(mut self, value: i32) {
         assert(false)
@@ -61,7 +70,7 @@ fn orbit_sample_traversal() uses (arithmetic: RootArithmetic) {
     }
     // Check the actual streamed packet, including its header, in this test.
     var packet = Cursor { words: [0; 39], at: 0 }
-    with (Log = mut packet) {
+    with (wasm_words::WordSink = mut packet) {
         ingot::orbit_frame(17,23,3,96,0x01234567,0x89abcdef,0x10002468,0x80000001,
             0x00023456,0xcafebeef,0x20001357,0)
     }
@@ -91,7 +100,7 @@ fn orbit_sample_traversal() uses (arithmetic: RootArithmetic) {
     check_component(decoded.center.im, im)
     assert(decoded.defect == 0xfedcba98 && c.at == 39)
     packet.at = 0
-    with (Log = mut packet) {
+    with (wasm_words::WordSink = mut packet) {
         ingot::orbit_frame(17,23,0,96,1,2,3,0x76543210,5,6,7,0x92345678)
     }
     assert(packet.at == 12)

@@ -1,3 +1,4 @@
+import {wordBinding} from '../../webidl-catalog/word-binding.mjs'
 // Generate an external timing probe. Retain the generated host, the Fe
 // ordering of the five profiles and every publication and fault check.
 import assert from 'node:assert/strict'
@@ -26,9 +27,15 @@ instrument('let queueState=base',`
     const started=performance.now(), maps=[], checks=[], inputs=[], trace=[]
     if(product)throw Error('Unexpected product')
     trial.traces[option.value]=trace`)
-instrument('if(fe.browser_input(vector)!==n', 'const began=performance.now()')
-instrument(runner.includes('receive_input(')?'}finally{pendingInput=undefined}':'item.data=Uint32Array.from(words)',
-    'inputs.push(performance.now()-began)')
+const generated=runner.includes('wordPort(')
+if(generated){
+    instrument('item.data=port.browser_input(', 'const began=performance.now()')
+    instrument("if(words.length)throw Error('Invalid input.')", 'inputs.push(performance.now()-began)')
+}else{
+    instrument('if(fe.browser_input(vector)!==n', 'const began=performance.now()')
+    instrument(runner.includes('receive_input(')?'}finally{pendingInput=undefined}':'item.data=Uint32Array.from(words)',
+        'inputs.push(performance.now()-began)')
+}
 instrument('host.GPUQueue_submit(', 'const submitted=performance.now()')
 instrument('let fault=0xffffffff', 'maps.push(performance.now()-submitted)')
 instrument('verified=1', 'if(publication)checks.push(performance.now()-checkedAt)')
@@ -49,7 +56,7 @@ async function variant(dir,index){
         __fe_revert(){throw Error('Fe trap')},sys_wasm_log_u64:x=>words.push(Number(x))
     }})
     assert.equal(WebAssembly.Module.imports(new WebAssembly.Module(wasm)).some(x=>x.name==='receive_input'),
-        runner.includes('receive_input('),'Use the matching FE_PROFILE_CLIENT')
+        generated||runner.includes('receive_input('),'Use the matching FE_PROFILE_CLIENT')
     assert.equal(fe.web_tiles(),4)
     fe.explorer_page()
     const options=[...String.fromCharCode(...words).matchAll(/<option data-entry='([a-z_]+)' value='([^']+)'>/g)]
@@ -59,6 +66,11 @@ async function variant(dir,index){
     const count=fe.snapshot_launches(fe.snapshot_choice(256))
     assert.equal(count,4)
     const trained=Array.from({length:count},(_,i)=>words[3+4*i])
+    if(generated){
+        const source=wordBinding(wasm,JSON.parse(readFileSync(join(dir,'shapes_const_compact.manifest.json'))),'browser_input')
+        if(index===0)runner=source+'\n'+runner
+        else assert.ok(runner.startsWith(source))
+    }
     hashes[index]={wasm:sha(wasm),base:sha(base)}
     return {wasm:wasm.toString('base64'),base,options,trained}
 }

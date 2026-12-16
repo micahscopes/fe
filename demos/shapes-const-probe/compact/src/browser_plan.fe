@@ -144,29 +144,7 @@ fn sample(_ vector: u32, _ index: u32, _ geometric: u64) -> u64 {
     else { geometric }
 }
 
-// The sink borrows a complete vector during this call. It cannot
-// retain a view across a drop, memory growth or asynchronous submission.
-pub trait InputSink {
-    fn receive(mut self, _ vector: u32, _ values: MemVec<u32>) -> bool
-}
-
-#[cfg(target = "wasm")]
-extern {
-    fn receive_input(_ vector: u32, _ address: u32, _ count: u32) -> bool
-}
-
-#[cfg(target = "wasm")]
-impl InputSink for std::wasm::Host {
-    fn receive(mut self, _ vector: u32, _ values: MemVec<u32>) -> bool {
-        // The initialized vector stays live through the synchronous import.
-        // The receiver copies its words before returning.
-        let address: u32 = (values.ptr() as usize).downcast().unwrap()
-        let count: u32 = values.len().downcast().unwrap()
-        unsafe { receive_input(vector, address, count) }
-    }
-}
-
-pub fn input(_ vector: u32) -> u32 uses (sink: mut InputSink) {
+pub fn input(_ vector: u32) -> u32 uses (sink: mut wasm_words::WordSink) {
     if vector >= VECTORS { return REJECT }
     var values = MemVec<u32>::with_capacity(N as usize)
     var geometric: u64 = 1

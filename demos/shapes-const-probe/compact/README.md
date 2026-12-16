@@ -788,9 +788,9 @@ words or ten transform words. The reduced GPUQueue.writeBuffer binding
 emits the arena slot, byte offset, byte length and payload. Four bytes
 denote a scalar. A whole vector denotes a verification input by index.
 The adapter checks the complete batch before delivery. For each vector
-browser_input fills a MemVec of u32 values and calls the InputSink effect.
+browser_input fills a MemVec of u32 values and uses the shared wasm_words::WordSink effect.
 Its Wasm provider calls env.receive_input(vector, address, count) once.
-The host accepts exactly one reply for the pending input and copies the
+The manifest-generated host accepts exactly one reply for the pending input and copies the
 aligned, in-bounds words before returning. Fe drops the vector on both
 success and refusal. No view survives the call. The generated writeBuffer
 method receives the prepared copy after the entire batch is ready. This prevents a malformed record from

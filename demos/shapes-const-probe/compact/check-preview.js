@@ -154,8 +154,8 @@ async function checkRefusal(html){
         ['upload-count','const item=pendingInput','count--;const item=pendingInput',1,'Invalid input range'],
         ['upload-identity','const item=pendingInput','vector++;const item=pendingInput',1,'Invalid input range'],
         ['upload-repeat','const item=pendingInput','pendingInput.data=[];const item=pendingInput',1,'Invalid input range'],
-        ['upload-rejected','item.data=new Uint32Array(memory,start,count).slice()','return 0',1,'Invalid input'],
-        ['upload-missing','item.data=new Uint32Array(memory,start,count).slice()','return 1',1,'Invalid input'],
+        ['upload-rejected','item.data=new Uint32Array(buffer,start,count).slice()','return 0',1,'Invalid input'],
+        ['upload-missing','item.data=new Uint32Array(buffer,start,count).slice()','return 1',1,'Invalid input'],
         ['upload-role','writeBatch(words.slice(2),null)','words[6]=0;writeBatch(words.slice(2),null)',0,'Invalid upload record'],
         ['upload-duplicate','writeBatch(words.slice(2),null)','words.push(...words.slice(2,6));writeBatch(words.slice(2),null)',0,'Invalid upload record'],
         ['upload-incomplete','writeBatch(words.slice(2),null)','writeBatch(words.slice(2,6),null)',0,'Incomplete upload batch'],
@@ -299,8 +299,8 @@ async function tracePreview(html) {
                 await host.GPUBuffer_mapAsync(read,mode,offset,length)`)
     inject('host.GPUBuffer_unmap(read)',`liveTickets.delete(ticket);host.GPUBuffer_unmap(read)
                     if(read.mapState!=='unmapped'||queueState!==ticket+1)throw Error('bad release')`)
-    inject('if(fe.browser_input(vector)!==n',`if(trace.length!==vector*count)throw Error('bad upload order')
-                    if(fe.browser_input(vector)!==n`)
+    inject('item.data=port.browser_input(',`if(trace.length!==vector*count)throw Error('bad upload order')
+                    item.data=port.browser_input(`)
     inject('return {fault,sentinel,value}',`
                     const [src,dst,table]=bound.get(group)
                     if (result!==dst || sentinel!==guard || fault!==0) throw Error('bad reply')

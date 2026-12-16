@@ -1,3 +1,4 @@
+import {wordBinding} from '../../webidl-catalog/word-binding.mjs'
 // Standalone test harness only. Keep the diagnostic WebGPU runner out of
 // the application bundle. All graph geometry and navigation come from Fe.
 import {readFileSync, writeFileSync} from 'node:fs'
@@ -6,7 +7,8 @@ import {createHash} from 'node:crypto'
 const [dir,destination]=process.argv.slice(2)
 const local=name=>readFileSync(new URL(name,import.meta.url),'utf8')
 const artifact=name=>readFileSync(join(dir,name))
-const {module:wasm}=JSON.parse(artifact('shapes_const_compact.manifest.json'))
+const manifest=JSON.parse(artifact('shapes_const_compact.manifest.json'))
+const {module:wasm}=manifest
 const bytes=artifact(wasm.file)
 if(createHash('sha256').update(bytes).digest('hex')!==wasm.sha256) throw Error('Wasm digest mismatch')
 // Render static controls once using the very same Wasm shipped to the browser.
@@ -80,6 +82,6 @@ const requested=new Set(Array.from(client.matchAll(/\bhost\.(\w+)\(/g), m=>m[1])
 const provided=new Set(Array.from(host.matchAll(/((?:GPU|Navigator)\w+):\((?:self,)?\.\.\.args/g), m=>m[1]))
 if(!requested.size||requested.size!==provided.size||[...requested].some(name=>!provided.has(name)))
     throw Error('Regenerate the WebGPU host for this client')
-const script=[browser,host,client,'const assets='+JSON.stringify(inputs),local('preview.js')].join('\n')
+const script=[browser,host,wordBinding(bytes,manifest,'browser_input'),client,'const assets='+JSON.stringify(inputs),local('preview.js')].join('\n')
 if(/<\/script/i.test(script)) throw Error('unexpected closing tag')
 writeFileSync(destination,local('preview.html').replace('<!-- controls -->',()=>page).replace('<!-- runner -->',()=>'<script type="module">'+script+'</script>'))

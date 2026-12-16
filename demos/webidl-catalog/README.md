@@ -125,3 +125,33 @@ subset. The separately built native catalog executable took 24.628 s
 to compile once with the existing Fe compiler at O2. The complete
 inventory with TSV serialization took a median 5.803 s. Normal preview
 packaging reads the checked-in bindings and skips these steps.
+
+## Borrowed words for WebGPU uploads
+
+The Fe ingot `wasm_words` provides the WordSink effect. Its Wasm provider
+borrows a MemVec of u32 for one synchronous host call. The import receives
+a key, linear memory address and word count. It returns success after
+copying the initialized words. The Fe producer reports the accepted
+count. The import is the ingot's only unsafe call. Each client explicitly
+trusts this dependency.
+
+The application packagers call wordBinding with the Wasm bytes, matching
+Fe manifest and producer name. The generator checks the module digest,
+import shape, unsigned producer signature and exported name. It emits a
+producer-specific wrapper around a shared JavaScript receiver. Each call
+has an expected key, minimum, maximum and stride in words. A receiver
+must deliver exactly once before return. A nested call, missing reply,
+wrong key, bad range or disagreement on the count fails the operation.
+After return the copy can be passed to the catalog's generated WebIDL
+writeBuffer method. No browser operation receives the original Fe view.
+
+Build both ingots to DIR and run the adapter tests from the repository root.
+
+```sh
+node demos/webidl-catalog/check-word-binding.mjs DIR/perturb_reference.wasm DIR/shapes_const_compact.wasm
+```
+
+The tests include simulated memory growth, stale metadata and invalid
+nested calls. The explorer's check-launch and Orbit's check-packet
+independently check actual contents. This adapter supports synchronous,
+nonempty u32 buffers. Callers still provide the semantic extent and key.

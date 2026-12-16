@@ -2,21 +2,11 @@
 // geometry, input data and output validation. Await each individual reply.
 async function runProfiles(assets,options) {
     const wasm=Uint8Array.from(atob(assets.wasm),c=>c.charCodeAt(0))
-    let words=[], pendingInput
+    let words=[]
+    const port=wordPort(()=>fe)
     const {instance:{exports:fe}}=await WebAssembly.instantiate(wasm,{env:{
         __fe_revert(){throw Error('Fe rejected the request.')},
-        receive_input(vector,address,count){
-            const item=pendingInput
-            if(!item||item.data||item.value!==vector||count*4!==item.bytes||
-                (address&3)!==0||address===0)throw Error('Invalid input range.')
-            const memory=fe.memory.buffer
-            const start=address>>>0
-            if(start+item.bytes>memory.byteLength)throw Error('Invalid input range.')
-            // Fe owns the allocation and releases it on return. Copy before
-            // another Wasm call can grow memory or recycle this allocation.
-            item.data=new Uint32Array(memory,start,count).slice()
-            return 1
-        },
+        ...port.imports,
         sys_wasm_log_u64(x){
             if(x<0n || x>0xffffffffn || words.length>=65536) throw Error('Invalid Fe message.')
             words.push(Number(x))
@@ -357,10 +347,8 @@ async function runProfiles(assets,options) {
                     else{
                         words=[]
                         const vector=item.value
-                        pendingInput=item
-                        try{
-                            if(fe.browser_input(vector)!==n||words.length||!item.data)throw Error('Invalid input.')
-                        }finally{pendingInput=undefined}
+                        item.data=port.browser_input(vector,n,n,1,vector)
+                        if(words.length)throw Error('Invalid input.')
                     }
                 }
                 for(const {buffer,offset,data} of batch)host.GPUQueue_writeBuffer(host.GPUDevice_get_queue(device),buffer,offset,data)
