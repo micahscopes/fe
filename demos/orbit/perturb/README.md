@@ -225,3 +225,34 @@ The first call ignores overlap permissions. Repeat in reverse order.
 The pixel hashes, area and retry counts must agree. The timings include
 host work through the final canvas write and exclude pipeline compilation.
 Individual stage times overlap, so adding them overstates elapsed time.
+
+## A dual-number reference for distance and perturbation
+
+Build the two Wasm ingots above, then run
+`node demos/orbit/perturb/check-distance.mjs "$out"`.
+[distance.fe](../fe/perturb_reference/src/distance.fe) is a Wasm experiment.
+The live preview still evaluates pixels directly.
+
+The generator evaluates `plus(square(state),parameter)` on dual expressions.
+A pending square lets the addition reuse the Q96 fused orbit step and
+its rounding defect. The tangent follows D₀ = 0, D′ = 2zD + 1.
+CTFE also builds the reduced logarithm polynomial. The view supplies
+the coordinates, so orbit values and derivatives are computed at runtime.
+
+* `distance_sample` uses the ordinary disk check to stop, then estimates
+  |z| log |z| / |D| at first escape. A successful escape emits the real
+  and imaginary derivative mantissas biased by 2²⁹, their common scale s,
+  and the distance mantissa. Divide the unbiased derivative words by
+  2²⁸ and multiply by 2ˢ. Divide the distance word by 2²⁸ and by 2ˢ.
+  Zero means no escape in budget. The all-ones return means unavailable.
+* `distance_prefix` emits Q96 reference coordinates and the same derivative
+  at power-of-two checkpoints. For a block starting at zero, the input
+  displacement is zero and the coefficient multiplying Δc is D. The test
+  compares that linear prediction and its tangent with nearby orbits.
+
+The test uses central differences at ±2⁻²⁴⁰ with 1,024 fractional bits
+and checks the escape decision with interval arithmetic. The timing
+comparison alternates direct retry and distance calls on the same grid.
+The derivative is approximate, especially after cancellation. It carries
+no certified error bound. The sample test does not justify skipping a
+block, inferring a common colour, or declaring an interior region.

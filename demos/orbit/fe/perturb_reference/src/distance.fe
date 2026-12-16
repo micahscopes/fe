@@ -1,0 +1,225 @@
+//! Forward differentiation of a reference orbit. The tangent is a
+//! rendering estimate. Only the primal disk may decide escape.
+#![cfg(target = "wasm")]
+use ingot::{Fixed, Magnitude, OrbitCenter, Complex, Decision, component, square_plus_anchor, norm_upper, grow_disk, classify_disk, grid_shift, grid_delta}
+use ingot::words::{self, Limbs}
+use structure::LimbMul32
+use core::meta::{Code, Expr, Item, Generate, ident_of}
+use std::wasm::{Log, log_u64}
+
+type Z = OrbitCenter<Magnitude>
+// At escape |z| < 4 + 5√2, so its Q28 norm squared fits i64.
+// The recurrence only multiplies components bounded by three and two.
+const Q: i64 = 268435456
+
+// A derivative represents (x + iy) * 2^scale / Q. Keep both components
+// below two before the next product, even on long exterior orbits.
+struct Tangent { x: i64, y: i64, scale: u32 }
+impl core::Copy for Tangent {}
+fn signed(_ value: Fixed<Magnitude>) -> i64 {
+    let m = value.magnitude()
+    let v = (m.at(3) as i64)*Q + ((m.at(2) >> 4) as i64)
+    if value.negative() { -v } else { v }
+}
+fn abs(_ x: i64) -> i64 { if x < 0 { -x } else { x } }
+fn twice_product(_ z: Z, _ d: Tangent) -> Tangent {
+    let a = signed(z.re)
+    let b = signed(z.im)
+    Tangent { x: (a*d.x-b*d.y)/(Q/2), y: (b*d.x+a*d.y)/(Q/2), scale: d.scale }
+}
+
+fn seed(_ scale: u32) -> Tangent {
+    let x = if scale > 28 { 0 } else { (268435456 as u32) >> scale }
+    Tangent { x: x as i64, y: 0, scale }
+}
+fn add(_ a: Tangent, _ b: Tangent) -> Tangent {
+    assert(a.scale == b.scale)
+    Tangent { x: a.x+b.x, y: a.y+b.y, scale: a.scale }
+}
+fn normalize(_ d: Tangent) -> Tangent {
+    var t = d
+    while abs(t.x) >= 2*Q || abs(t.y) >= 2*Q {
+        t.x /= 2
+        t.y /= 2
+        t.scale += 1
+    }
+    while t.scale > 0 && abs(t.x) < Q && abs(t.y) < Q {
+        t.x *= 2
+        t.y *= 2
+        t.scale -= 1
+    }
+    t
+}
+
+// The two components are Fe expressions at generation time.
+// (u + εv)² = u² + ε(2uv), with ε² = 0.
+struct Dual { value: Code<Expr>, tangent: Code<Expr> }
+// Keep a pending square until the following addition. This lets
+// quotation reuse the ordinary fused step and its rounding defect.
+struct Squared { base: Code<Expr>, tangent: Code<Expr> }
+const fn square(_ u: Dual) -> Squared {
+    let v = u.value
+    let d = u.tangent
+    Squared { base: v, tangent: quote { twice_product(${v},${d}) } }
+}
+const fn plus(_ u: Squared, _ w: Dual) -> Dual {
+    let v = u.base
+    let d = u.tangent
+    let a = w.value
+    let b = w.tangent
+    Dual {
+        value: quote { square_plus_anchor<Magnitude,LimbMul32>(${v},${a})? },
+        tangent: quote { add(${d},${b}) },
+    }
+}
+
+// Stage the logarithm as a fixed polynomial. The range reduction and
+// the actual argument depend on the view.
+const fn natural(_ n: usize) -> Code<Expr> {
+    if n == 0 { return quote { 0 as i64 } }
+    let high = natural(n/2)
+    if n%2 == 0 { quote { (2*${high}) } }
+    else { quote { (2*${high}+1) } }
+}
+const fn log_series(_ t: Code<Expr>) -> Code<Expr> {
+    var result = quote { 0 as i64 }
+    var n: usize = 8
+    while n > 0 {
+        n -= 1
+        let odd = natural(2*n+1)
+        result = quote { (2*Q/${odd} + (${result}*${t}/Q)*${t}/Q) }
+    }
+    quote { ${result}*${t}/Q }
+}
+
+struct Derivative {}
+impl Generate for Derivative {
+    const fn generate() -> Code<Item> {
+        let z = ident_of(b"z")
+        let c = ident_of(b"c")
+        let d = ident_of(b"d")
+        let state = Dual { value: quote { ${z} }, tangent: quote { ${d} } }
+        let parameter = Dual { value: quote { ${c} }, tangent: quote { seed(${d}.scale) } }
+        let next = plus(square(state),parameter)
+        let value = next.value
+        let derivative = next.tangent
+        let t = ident_of(b"t")
+        let polynomial = log_series(quote { ${t} })
+        quote {
+            pub fn reduced_log(_ ${t}: i64) -> i64 { ${polynomial} }
+            pub fn step(_ ${z}: Z, _ ${c}: Z, _ ${d}: Tangent) -> Option<((Z,u32),Tangent)> {
+                Option::Some((${value},normalize(${derivative})))
+            }
+        }
+    }
+}
+pub mod analytic with (Derivative)
+
+fn length(_ x: i64, _ y: i64) -> i64 {
+    let n = x*x+y*y
+    var r = abs(x)+abs(y)
+    if r == 0 { return 0 }
+    while true {
+        let next = (r+n/r)/2
+        if next >= r { return r }
+        r = next
+    }
+    r
+}
+
+// Range reduction leaves 0 <= t <= 1/3 in log(x)=2 atanh(t).
+fn logarithm(_ r: i64) -> i64 {
+    var x = r
+    var result: i64 = 0
+    while x >= 2*Q {
+        x /= 2
+        result += 186065279
+    }
+    let t = (x-Q)*Q/(x+Q)
+    result + analytic::reduced_log(t)
+}
+
+// Report r log(r) / |D| as a mantissa with a separate binary exponent.
+// 0 means no escape in budget. An uncertain orbit returns the sentinel.
+#[unsafe(export)]
+pub fn distance_sample(_ side: u32, _ budget: u32, _ zoom: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32, _ i: u32,
+) -> u32 uses (log: mut Log) {
+    let shift = grid_shift(side,zoom)
+    assert(i < side*side && budget > 0 && budget <= 8192)
+    let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h) }
+    let point = match anchor.fixed().plus(grid_delta(i,side,zoom,shift).fixed()) {
+        Option::Some(v) => v,
+        Option::None => return 0xffffffff,
+    }
+    if point.re.magnitude().at(3) > 4 || point.im.magnitude().at(3) > 4 { return 0xffffffff }
+    var z = Z::zero()
+    var tangent = Tangent { x: 0, y: 0, scale: 0 }
+    var radius = words::zero<Magnitude>()
+    var k: u32 = 0
+    while k < budget {
+        let ((next,local),delta) = match analytic::step(z,point,tangent) {
+            Option::Some(v) => v,
+            Option::None => return 0xffffffff,
+        }
+        radius = match grow_disk<Magnitude,LimbMul32>(norm_upper(z),radius,local) {
+            Option::Some(v) => v,
+            Option::None => return 0xffffffff,
+        }
+        k += 1
+        match classify_disk<Magnitude,LimbMul32>(next,radius) {
+            Option::Some(Decision::Continue) => {
+                z = next
+                tangent = delta
+            }
+            Option::Some(Decision::Escape) => {
+                let r = length(signed(next.re),signed(next.im))
+                let speed = length(delta.x,delta.y)
+                if speed == 0 || r < 2*Q { return 0xffffffff }
+                log_u64((delta.x+2*Q).downcast().unwrap())
+                log_u64((delta.y+2*Q).downcast().unwrap())
+                log_u64(delta.scale as u64)
+                log_u64((r*logarithm(r)/speed).downcast().unwrap())
+                return k
+            }
+            _ => return 0xffffffff,
+        }
+    }
+    0
+}
+
+// For the opening block δ0 = 0, so only the parameter coefficient
+// B of δn ≈ A δ0 + B δc survives. It is the same tangent used by DE.
+// These observations measure the linearization, never authorize a skip.
+use ingot::packet::Walk
+use ingot::Real
+
+#[unsafe(export)]
+pub fn distance_prefix(_ budget: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
+) -> u32 uses (log: mut Log) {
+    assert(budget > 0 && budget <= 8192)
+    let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h) }
+    let point = anchor.fixed()
+    var z = Z::zero()
+    var tangent = Tangent { x: 0, y: 0, scale: 0 }
+    var k: u32 = 0
+    while k < budget {
+        let ((next,_),delta) = match analytic::step(z,point,tangent) {
+            Option::Some(v) => v,
+            Option::None => return k,
+        }
+        if next.re.magnitude().at(3) > 2 || next.im.magnitude().at(3) > 2 { return k }
+        k += 1
+        z = next
+        tangent = delta
+        if k & (k-1) == 0 {
+            let center = Complex { re: Real { value: next.re }, im: Real { value: next.im } }
+            center.put()
+            log_u64((delta.x+2*Q).downcast().unwrap())
+            log_u64((delta.y+2*Q).downcast().unwrap())
+            log_u64(delta.scale as u64)
+        }
+    }
+    k
+}
