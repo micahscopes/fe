@@ -57,3 +57,12 @@ pub fn prior_div(_ a: u32, _ b: u32) -> u32 {
     let x = (a / b) & 65535
     x * (b >> 16)
 }
+
+pub fn identities(_ a: u32) -> u32 { ((0 + a) * 1 + 0) - 0 }
+pub fn identities_signed(_ a: i32) -> i32 { (1 * (a - 0)) + 0 }
+#[arithmetic(unchecked)]
+pub fn identities_wrap(_ a: u32) -> u32 { (a + 0) * 1 }
+pub fn left_sub(_ a: u32) -> u32 { 0 - a }
+pub fn identity_div(_ a: u32, _ b: u32) -> u32 { 0 + (a / b) }
+pub fn identity_overflow(_ a: u32, _ b: u32) -> u32 { (a + b) * 1 }
+pub fn zero_product(_ a: u32, _ b: u32) -> u32 { (a / b) * 0 }

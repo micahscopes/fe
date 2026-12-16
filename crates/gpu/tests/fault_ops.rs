@@ -282,3 +282,49 @@ fn bounded_products_preserve_faults() {
         assert!(!shader.contains(" / "), "{shader}");
     });
 }
+
+#[test]
+fn integer_identities_preserve_the_other_operand() {
+    let unsigned = || {
+        [0, 1, 17, u32::MAX]
+            .map(|x| (vec![u(x)], Ok(u(x))))
+            .to_vec()
+    };
+    assert_eq!(check("identities", unsigned()), 0);
+    assert_eq!(check("identities_wrap", unsigned()), 0);
+    let signed = [i32::MIN, -1, 0, 1, i32::MAX].map(|x| (vec![i(x)], Ok(i(x))));
+    assert_eq!(check("identities_signed", signed.to_vec()), 0);
+    assert_eq!(
+        check(
+            "left_sub",
+            vec![
+                (vec![u(0)], Ok(u(0))),
+                (vec![u(1)], Err(FaultKind::Overflow))
+            ]
+        ),
+        1
+    );
+    for name in ["identity_div", "zero_product"] {
+        assert!(
+            bin_u32(name, u32_pairs(9912), |a, b| {
+                let quotient = a.checked_div(b).ok_or(FaultKind::DivisionByZero)?;
+                Ok(u(if name == "identity_div" { quotient } else { 0 }))
+            }) > 0
+        );
+    }
+    assert!(
+        bin_u32("identity_overflow", u32_pairs(9913), |a, b| overflow(
+            a.checked_add(b),
+            u
+        )) > 0
+    );
+    with_fixture("fault_ops.fe", |db, top| {
+        for name in ["identities", "identities_wrap", "identities_signed"] {
+            let lowered = lower_function(db, find_func(db, top, name).unwrap()).unwrap();
+            let (shader, _) = wgsl_roundtrip(&lowered.module);
+            for op in [" + ", " - ", " * ", "fault = 17u"] {
+                assert!(!shader.contains(op), "{name}: {shader}");
+            }
+        }
+    });
+}

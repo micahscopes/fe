@@ -3008,6 +3008,23 @@ impl<'a, 'db> FnLower<'a, 'db> {
         let int_ty = if num.kind == I32 { Ty::I32 } else { Ty::U32 };
         let zero = if num.kind == I32 { Expr::ConstI32(0) } else { Expr::ConstU32(0) };
         let one = if num.kind == I32 { Expr::ConstI32(1) } else { Expr::ConstU32(1) };
+        // Full-width integer identities cannot overflow. Remove only the
+        // literal, retaining the other operand exactly once, including any
+        // call or fault. Narrow results still need their representation mask.
+        if num.bits == 32
+            && word(num.kind)
+            && let Some(rhs) = b.as_ref()
+        {
+            match op {
+                PrimOp::Add | PrimOp::WrapAdd if a == zero => return Ok(rhs.clone()),
+                PrimOp::Add | PrimOp::WrapAdd | PrimOp::Sub | PrimOp::WrapSub if *rhs == zero => {
+                    return Ok(a);
+                }
+                PrimOp::Mul | PrimOp::WrapMul if a == one => return Ok(rhs.clone()),
+                PrimOp::Mul | PrimOp::WrapMul if *rhs == one => return Ok(a),
+                _ => {}
+            }
+        }
         let tmp_for = |this: &mut Self| this.new_temp(int_ty.clone());
         let b_or = |b: Option<Expr>| b.ok_or_else(|| "missing operand".to_string());
         Ok(match op {
