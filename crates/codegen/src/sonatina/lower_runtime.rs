@@ -209,7 +209,7 @@ pub(super) fn compile_runtime_package_sonatina(
     db: &DriverDataBase,
     package: &RuntimePackage<'_>,
 ) -> Result<Module, LowerError> {
-    let isa = super::create_evm_isa(db.compilation_settings().evm_target(db).version());
+    let isa = super::create_evm_isa(db.compilation_settings().evm_target(db));
     compile_runtime_package_sonatina_for_isa(db, package, &isa, true, &[], NativePanics::Trap)
         .map(|(module, _)| module)
 }
@@ -232,7 +232,7 @@ pub(super) fn compile_runtime_package_sonatina_with_external_code(
     external_code: &[((String, mir::RuntimeSectionName), Vec<u8>)],
     origins: bool,
 ) -> Result<Module, LowerError> {
-    let isa = super::create_evm_isa(db.compilation_settings().evm_target(db).version());
+    let isa = super::create_evm_isa(db.compilation_settings().evm_target(db));
     let builder = ModuleBuilder::new(fe_module_ctx(&isa));
     let mut lowerer = ModuleLowerer::new(
         db,
@@ -3452,6 +3452,26 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                         verifier,
                         key,
                         msg,
+                    ),
+                    Type::I256,
+                )
+            }
+            RuntimeBuiltin::HasClaimMem {
+                verifier,
+                offset,
+                len,
+            } => {
+                use sonatina_ir::inst::evm::EvmHasClaimMem;
+
+                let verifier = self.local_value(*verifier)?;
+                let offset = self.local_value(*offset)?;
+                let len = self.local_value(*len)?;
+                self.fb.insert_inst(
+                    EvmHasClaimMem::new(
+                        self.module.required_inst::<EvmHasClaimMem>()?,
+                        verifier,
+                        offset,
+                        len,
                     ),
                     Type::I256,
                 )

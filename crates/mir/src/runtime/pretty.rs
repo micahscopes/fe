@@ -903,6 +903,16 @@ fn format_builtin<'db>(db: &'db dyn MirDb, builtin: &RuntimeBuiltin<'db>) -> Str
             format_local_id(*key),
             format_local_id(*msg)
         ),
+        RuntimeBuiltin::HasClaimMem {
+            verifier,
+            offset,
+            len,
+        } => format!(
+            "hasclaim_mem {}, {}, {}",
+            format_local_id(*verifier),
+            format_local_id(*offset),
+            format_local_id(*len)
+        ),
         RuntimeBuiltin::SetCodeFrom { source } => {
             format!("setcodefrom {}", format_local_id(*source))
         }

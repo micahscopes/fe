@@ -484,6 +484,16 @@ fn builtin_result_class<'db>(
             verify_word_value(body, *msg)?;
             Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
         }
+        RuntimeBuiltin::HasClaimMem {
+            verifier,
+            offset,
+            len,
+        } => {
+            verify_word_value(body, *verifier)?;
+            verify_address_operand(db, body, *offset, AddressSpace::Memory)?;
+            verify_word_value(body, *len)?;
+            Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
+        }
         RuntimeBuiltin::FrameDataCopy {
             dst,
             offset,

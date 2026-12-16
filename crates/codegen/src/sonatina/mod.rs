@@ -79,7 +79,8 @@ use sonatina_ir::{
     HasInst,
     inst::{cast::IntToPtr, control_flow::Return, data::SymAddr},
 };
-use sonatina_triple::{Architecture, EvmVersion, OperatingSystem, TargetTriple, Vendor};
+#[cfg(feature = "cranelift")]
+use sonatina_triple::{Architecture, OperatingSystem, TargetTriple, Vendor};
 use sonatina_verifier::{
     Location, VerificationLevel, VerificationReport, VerifierConfig, verify_module,
 };
@@ -193,18 +194,8 @@ pub enum NativeTarget {
 }
 
 /// The Sonatina EVM target for the fork the compilation selected.
-pub(crate) fn create_evm_isa(version: common::compilation::EvmVersion) -> Evm {
-    use common::compilation::EvmVersion as Fork;
-    let version = match version {
-        Fork::Osaka => EvmVersion::Osaka,
-        Fork::Amsterdam => EvmVersion::Amsterdam,
-        Fork::Bogota => EvmVersion::Bogota,
-    };
-    Evm::new(TargetTriple::new(
-        Architecture::Evm,
-        Vendor::Ethereum,
-        OperatingSystem::Evm(version),
-    ))
+pub(crate) fn create_evm_isa(target: common::compilation::EvmTarget) -> Evm {
+    Evm::new(target.sonatina_target().expect("validated Fe EVM target"))
 }
 
 /// Verifies `module` only in builds with debug assertions: full verification

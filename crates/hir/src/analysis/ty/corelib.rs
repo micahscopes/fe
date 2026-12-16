@@ -257,6 +257,7 @@ define_runtime_intrinsics! {
     TxTrace => (Std, ["evm", "ops", "txtrace"]),
     EventDataCopy => (Std, ["evm", "ops", "eventdatacopy"]),
     HasClaim => (Std, ["evm", "ops", "hasclaim"]),
+    HasClaimMem => (Std, ["evm", "ops", "hasclaim_mem"]),
     SetCodeFrom => (Std, ["evm", "ops", "setcodefrom"]),
     SetSelfDelegate => (Std, ["evm", "ops", "setselfdelegate"]),
     Gas => (Std, ["evm", "ops", "gas"]),

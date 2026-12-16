@@ -2051,6 +2051,7 @@ fn unavailable_evm_instruction<'db>(
             FrameDataCopy => "evm_frame_data_copy",
             FrameParam => "evm_frame_param",
             HasClaim => "evm_has_claim",
+            HasClaimMem => "evm_has_claim_mem",
             Approve | ApproveVerify => "evm_approve",
             SetSelfDelegate => "evm_set_self_delegate",
             SetCodeFrom => "evm_set_code_from",

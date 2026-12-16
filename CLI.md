@@ -288,6 +288,7 @@ with `+NUMBER` or `-NUMBER` suffixes on `bogota`.
 fe build --evm-version bogota account.fe
 fe build --evm-version bogota+7906 trace.fe
 fe build --evm-version bogota-7851+8298 migrator.fe
+fe build --evm-version bogota+12930 variable_claim.fe
 ```
 
 | Proposal | Enabled by Bogota | Instructions and scope |
@@ -299,6 +300,19 @@ fe build --evm-version bogota-7851+8298 migrator.fe
 | EIP-7906 | No | `TXTRACE`, `EVENTDATACOPY`, ASSERT frames |
 | EIP-8298 | No | `SETCODEFROM` |
 | EIP-8250 | No | Keyed nonces |
+| EIPs PR #12907 | No | VERIFY-only approval |
+| EIPs PR #12930 | No | Memory-based `HASCLAIM` |
+| EIPs PR #12931 | No | 40-byte signing hash |
+| EIPs PR #12932 | No | 40-byte leanSPHINCS verification |
+| EIPs PR #12845 | No | SSZ frame transactions |
+
+`bogota+12930+12931+12932` pairs the 40-byte signing hash with its verifier.
+Both require variable claims. The SSZ draft uses fixed claims, so select
+`bogota+12845` separately. Transaction encoding and proof verification run
+in the execution client.
+
+`bogota+12930` requires EIP-8141. Use `FrameTx::has_claim_encoded` with
+the resolved claim bytes, including the two length bytes.
 
 `SETSELFDELEGATE` and `SETCODEFROM` share opcode `0xa7`. For an instruction whose
 proposal is off, Fe points to the call and reports the target value that enables

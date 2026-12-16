@@ -342,6 +342,60 @@ fn test_cli_evm_version_requires_evm_backend() {
 }
 
 #[test]
+fn test_frame_revision_dependencies() {
+    use common::compilation::EvmTarget;
+    for version in [
+        "bogota+12930+12931+12932",
+        "bogota+12907+12845",
+        "bogota-7851+8298",
+    ] {
+        let target = version.parse::<EvmTarget>().unwrap();
+        let triple = target.sonatina_target().unwrap();
+        assert_eq!(
+            triple.operating_system.has_variable_claims(),
+            version.contains("+12930")
+        );
+        assert_eq!(target.to_string().parse::<EvmTarget>().unwrap(), target);
+    }
+    for version in [
+        "bogota+12931",
+        "bogota+12931+12932",
+        "bogota+12930+12845",
+        "bogota+12845+12930",
+        "bogota-8141+12907",
+    ] {
+        assert!(version.parse::<EvmTarget>().is_err(), "{version}");
+    }
+}
+
+#[test]
+fn test_cli_variable_claims() {
+    let fixture = frame_tx_fixture("variable_claim.fe");
+    let out = tempdir().unwrap();
+    let (output, status) = build(&fixture, out.path(), "bogota+12930", &[]);
+    assert_eq!(status, 0, "{output}");
+    assert_counts(&runtime(out.path(), "Probe"), &[(op::HASCLAIM, 1)]);
+
+    for (fixture, target, message) in [
+        (fixture, "bogota", "requires EIPs PR #12930"),
+        (
+            frame_tx_fixture("eip_gates/hasclaim.fe"),
+            "bogota+12930",
+            "Word-based HASCLAIM requires the legacy claim format",
+        ),
+        (
+            frame_tx_fixture("variable_claim.fe"),
+            "bogota-8141+12930",
+            "requires EIP-8141",
+        ),
+    ] {
+        let (output, status) = build(&fixture, out.path(), target, &[]);
+        assert_ne!(status, 0, "{output}");
+        assert!(output.contains(message), "{output}");
+    }
+}
+
+#[test]
 fn test_cli_eip_documentation_matches_proposals() {
     let mut table = String::from(
         "| Proposal | Enabled by Bogota | Instructions and scope |\n| --- | --- | --- |\n",
@@ -354,13 +408,12 @@ fn test_cli_eip_documentation_matches_proposals() {
             .collect();
         scope.extend(proposal.additional_scope.map(str::to_owned));
         let default = if proposal.bogota_default { "Yes" } else { "No" };
-        writeln!(
-            table,
-            "| EIP-{} | {default} | {} |",
-            proposal.number,
-            scope.join(", ")
-        )
-        .unwrap();
+        let name = if proposal.number >= 10000 {
+            format!("EIPs PR #{}", proposal.number)
+        } else {
+            format!("EIP-{}", proposal.number)
+        };
+        writeln!(table, "| {name} | {default} | {} |", scope.join(", ")).unwrap();
     }
     let cli = include_str!("../../../CLI.md");
     let crlf = normalize_newlines(cli).replace('\n', "\r\n");
@@ -381,6 +434,11 @@ fn test_cli_eip_metadata_round_trips_the_selected_proposals() {
             "Probe",
         ),
         ("frame_account.fe", "bogota", "FrameAccount"),
+        (
+            "variable_claim.fe",
+            "bogota+7906+12907+12930+12931+12932",
+            "Probe",
+        ),
     ] {
         let original = tempdir().unwrap();
         let rebuilt = tempdir().unwrap();

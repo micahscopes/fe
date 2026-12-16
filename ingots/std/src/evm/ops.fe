@@ -84,6 +84,7 @@ extern {
     pub(ingot) unsafe fn framedatacopy(dest: *u8, offset: u256, len: u256, frame_index: u256)
     pub(ingot) fn frameparam(frame_index: u256, param: u256) -> u256
     pub(ingot) fn hasclaim(verifier: u256, key: u256, message: u256) -> u256
+    pub(ingot) unsafe fn hasclaim_mem(verifier: u256, offset: *u8, len: u256) -> u256
 
     // -------------------------------------------------------------------------
     // Calls / create

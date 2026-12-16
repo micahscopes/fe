@@ -1,0 +1,27 @@
+// The secp256k1 claim from ethereum/EIPs #12932, revision ee55b436.
+// The account checks the transaction's own signing hash, not an input hash.
+use core::ptr::FixedMemBuffer
+use std::evm::{Address, FrameTx}
+
+msg ProbeMsg {
+    #[selector = sol("run()")]
+    Run -> u256,
+}
+
+pub contract MixedClaim uses (frame: mut FrameTx) {
+    recv ProbeMsg {
+        Run -> u256 uses (frame) {
+            var claim = FixedMemBuffer<66>::alloc()
+            claim.span().set(0, 32)
+            claim.span().set(1, 32)
+            claim.span().write_word(offset: 2, value: 0x7e5f4552091a69125d5dfcb7b8c2659029395bdf)
+            claim.span().write_word(offset: 34, value: frame.tx_param(8))
+            let verifier = Address::from_word_truncate(0x81a1)
+            if frame.has_claim_encoded(verifier, claim: claim.span()) {
+                1
+            } else {
+                0
+            }
+        }
+    }
+}

@@ -1,0 +1,23 @@
+use core::ptr::FixedMemBuffer
+use std::evm::{Address, FrameTx}
+
+msg ProbeMsg {
+    #[selector = sol("run()")]
+    Run -> u256,
+}
+
+pub contract Probe uses (frame: mut FrameTx) {
+    recv ProbeMsg {
+        Run -> u256 uses (frame) {
+            var claim = FixedMemBuffer<70>::alloc()
+            claim.span().set(0, 36)
+            claim.span().set(1, 32)
+            claim.span().set(2, 1)
+            if frame.has_claim_encoded(verifier: Address::zero(), claim: claim.span()) {
+                1
+            } else {
+                0
+            }
+        }
+    }
+}

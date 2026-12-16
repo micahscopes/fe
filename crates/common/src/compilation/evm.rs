@@ -1,6 +1,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+const VARIABLE_CLAIMS: u16 = 12930;
+
 /// The Ethereum fork whose instruction set EVM code may use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvmVersion {
@@ -94,6 +96,36 @@ pub const EVM_PROPOSALS: &[EvmProposal] = &[
         instructions: &[],
         additional_scope: Some("Keyed nonces"),
     },
+    EvmProposal {
+        number: 12907,
+        bogota_default: false,
+        instructions: &[],
+        additional_scope: Some("VERIFY-only approval"),
+    },
+    EvmProposal {
+        number: VARIABLE_CLAIMS,
+        bogota_default: false,
+        instructions: &[],
+        additional_scope: Some("Memory-based `HASCLAIM`"),
+    },
+    EvmProposal {
+        number: 12931,
+        bogota_default: false,
+        instructions: &[],
+        additional_scope: Some("40-byte signing hash"),
+    },
+    EvmProposal {
+        number: 12932,
+        bogota_default: false,
+        instructions: &[],
+        additional_scope: Some("40-byte leanSPHINCS verification"),
+    },
+    EvmProposal {
+        number: 12845,
+        bogota_default: false,
+        instructions: &[],
+        additional_scope: Some("SSZ frame transactions"),
+    },
 ];
 
 pub fn evm_instruction_mnemonic(ir_name: &str) -> String {
@@ -120,7 +152,7 @@ impl EvmProposal {
 pub struct EvmTarget {
     version: EvmVersion,
     // Bits correspond to entries in EVM_PROPOSALS.
-    proposals: u8,
+    proposals: u16,
 }
 
 impl Default for EvmTarget {
@@ -147,8 +179,22 @@ impl EvmTarget {
         self.version
     }
 
+    pub fn has_variable_claims(self) -> bool {
+        self.enabled()
+            .any(|(_, proposal)| proposal.number == VARIABLE_CLAIMS)
+    }
+
     /// Diagnoses disabled instructions and suggests a valid target for them.
     pub fn instruction_error(self, instruction: &str) -> Option<String> {
+        if instruction == "evm_has_claim_mem" {
+            return (!self.has_variable_claims()).then(|| {
+                "Memory-based HASCLAIM requires EIPs PR #12930; use --evm-version bogota+12930"
+                    .into()
+            });
+        }
+        if instruction == "evm_has_claim" && self.has_variable_claims() {
+            return Some("Word-based HASCLAIM requires the legacy claim format; use FrameTx::has_claim_encoded for variable claims".into());
+        }
         let (index, proposal) = EVM_PROPOSALS.iter().enumerate().find(|(_, proposal)| {
             proposal
                 .instructions
@@ -195,6 +241,18 @@ impl EvmTarget {
             .filter(move |(index, _)| self.has(*index))
     }
 
+    /// Plain Bogota in Sonatina preserves its historical instruction superset.
+    /// Spell out the devnet defaults to keep Fe's narrower target intact.
+    pub fn sonatina_target(self) -> Result<sonatina_triple::TargetTriple, String> {
+        let name = if self == Self::new(EvmVersion::Bogota) {
+            "bogota+8141".to_owned()
+        } else {
+            self.to_string()
+        };
+        sonatina_triple::TargetTriple::parse(&format!("evm-ethereum-{name}"))
+            .map_err(|error| error.to_string())
+    }
+
     fn validate(self) -> Result<Self, String> {
         for (index, proposal) in self.enabled() {
             for (previous, other) in self.enabled().take_while(|(other, _)| *other < index) {
@@ -208,6 +266,7 @@ impl EvmTarget {
                 }
             }
         }
+        self.sonatina_target()?;
         Ok(self)
     }
 }

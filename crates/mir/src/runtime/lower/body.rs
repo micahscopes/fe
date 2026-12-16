@@ -4222,6 +4222,19 @@ impl<'db> RmirEmitter<'db> {
                     Some(word.clone()),
                 )
             }
+            RuntimeBuiltinFuncKind::HasClaimMem => {
+                let [verifier, offset, len] = args else {
+                    return None;
+                };
+                builtin(
+                    crate::runtime::RuntimeBuiltin::HasClaimMem {
+                        verifier: *verifier,
+                        offset: *offset,
+                        len: *len,
+                    },
+                    Some(word.clone()),
+                )
+            }
             RuntimeBuiltinFuncKind::SetCodeFrom => {
                 let [source] = args else { return None };
                 builtin(

@@ -1568,6 +1568,9 @@ pub trait FrameTx: EvmCapabilitySeal {
     /// key, message)`: that `verifier` accepted a proof for `key` and `message`. A
     /// claim is as sound as its verifier, so pass one the account trusts.
     fn has_claim(self, verifier: Address, key: u256, message: u256) -> bool
+    /// Tests for an encoded resolved claim (EIPs PR #12930). The span holds
+    /// the key length, message length, key, and message, in that order.
+    fn has_claim_encoded(self, verifier: Address, claim: MemSpan) -> bool
     /// Ends the frame successfully with empty return data, and approves the
     /// transaction as `scope` says. Reverts when the frame may not give that
     /// scope.
@@ -1651,6 +1654,15 @@ impl FrameTx for Evm {
     }
     fn has_claim(self, verifier: Address, key: u256, message: u256) -> bool {
         ops::hasclaim(verifier: verifier.inner, key, message) != 0
+    }
+    fn has_claim_encoded(self, verifier: Address, claim: MemSpan) -> bool {
+        unsafe {
+            ops::hasclaim_mem(
+                verifier: verifier.inner,
+                offset: claim.ptr(),
+                len: claim.len() as u256,
+            ) != 0
+        }
     }
     fn approve(mut self, _ scope: Grant) -> ! {
         self.approve_raw(scope.scope())

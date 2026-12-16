@@ -1421,6 +1421,12 @@ pub enum RuntimeBuiltin<'db> {
         key: RValueId,
         msg: RValueId,
     },
+    /// Tests for a resolved claim encoded in memory.
+    HasClaimMem {
+        verifier: RValueId,
+        offset: RValueId,
+        len: RValueId,
+    },
     /// Records replacement code from an eligible account.
     SetCodeFrom {
         source: RValueId,
@@ -1833,6 +1839,7 @@ impl<'db> RuntimeBuiltin<'db> {
             | Self::FrameParam { .. }
             | Self::TxTrace { .. }
             | Self::HasClaim { .. }
+            | Self::HasClaimMem { .. }
             | Self::SetCodeFrom { .. }
             | Self::ExtCodeCopy { .. }
             | Self::BlackBox { .. }
@@ -2027,6 +2034,11 @@ macro_rules! walks {
                         verifier: a,
                         key: b,
                         msg: c,
+                    }
+                    | Self::HasClaimMem {
+                        verifier: a,
+                        offset: b,
+                        len: c,
                     }
                     | Self::Log1 {
                         offset: a,

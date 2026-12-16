@@ -13,6 +13,7 @@ doctest = false
 camino.workspace = true
 paste.workspace = true
 salsa.workspace = true
+sonatina-triple.workspace = true
 serde-semver.workspace = true
 smol_str.workspace = true
 rust-embed = "8.5.0"
