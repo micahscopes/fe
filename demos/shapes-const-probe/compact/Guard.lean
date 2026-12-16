@@ -28,3 +28,25 @@ theorem addSub (p x y : Nat) (hp : p < 2^31) (hx : x < p) (hy : y < p) :
 #print axioms reduction
 #print axioms addSub
 end Guard
+
+namespace Guard
+
+/-- Exact high halves for a residue product and the Montgomery correction.
+The correction multiplier may be any word. No inverse property is needed
+for the overflow checks or for closure after the final subtraction. -/
+theorem reducedProduct (p x y q carry : Nat) (hp : p < 2^31)
+    (hx : x < p) (hy : y < p) (hq : q < 2^32) (hc : carry ≤ 1) :
+    let hi := x * y / 2^32
+    let qh := q * p / 2^32
+    let u := hi + qh + carry
+    hi + qh < 2^32 ∧ u < 2^32 ∧ (if u ≥ p then u - p else u) < p := by
+  have h₁ := highWord x y p (by omega) hy
+  have h₂ : q * p / 2^32 < p := by
+    apply (Nat.div_lt_iff_lt_mul (by decide : 0 < 2^32)).mpr
+    rw [Nat.mul_comm p]
+    exact Nat.mul_lt_mul_of_pos_right hq (by omega)
+  dsimp
+  split <;> omega
+
+#print axioms reducedProduct
+end Guard

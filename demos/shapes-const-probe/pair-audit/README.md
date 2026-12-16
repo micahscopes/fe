@@ -59,3 +59,39 @@ Host-inclusive run medians varied between 7.0 and 12.9 ms. No stable
 host improvement established. The device result includes changes to
 inlining, branching and fault plumbing together. It does not isolate
 individual Sonatina passes or show a gain over the extended product path.
+
+## Separating the effect of arithmetic fault checks
+
+Copy the first scratch directory above (gir) to siblings redc, sum and
+field, then run `python ablate.py PARENT`. This diagnostic edits only
+two pinned WGSL files per variant. It preserves the GIR call structure,
+fault propagation at call sites, address checks and synchronization.
+Run the same harness on each directory. Device medians in microseconds
+for successive processes, using limbs throughout:
+
+| checks removed in both cooperative passes | time |
+|---|---:|
+| all five | 219.760 |
+| two reduction additions | 223.136 |
+| three field add/sub checks | 227.072 |
+| all five | 220.144 |
+| none | 230.896 |
+
+The exact products matter. For these calls the inputs are reduced modulo
+P or already canonical, and the provider computes the exact high half.
+Guard.reducedProduct in ../compact/Guard.lean proves that both additions
+fit and reduction restores the invariant for any correction word and
+carry at most one. Guard.addSub covers the three remaining checks.
+Run `lean ../compact/Guard.lean` to verify these bounds. This does not
+verify the shader translation, the high-half provider or the call sites.
+A compiler pass needs evidence for those premises. In particular a
+user-defined implementation of MulWide32 can return arbitrary words.
+Blindly dropping checks for all implementations would change semantics.
+
+Changing the final runner argument from limbs to cooperative uses the
+experimental SPIR-V extended multiply in the two cooperative passes.
+In ABBA order the original measured 220.736 and 220.944 µs, and field
+measured 209.648 and 210.224 µs. Host-inclusive medians ranged from
+12.38 to 12.76 ms. All nine ablation and control processes passed the
+full dense, perturbed and constant checks. These results motivate
+range analysis that composes with target-specific product selection.
