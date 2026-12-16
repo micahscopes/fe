@@ -957,3 +957,14 @@ ABBA order took 39.216, 32.064, 32.048 and 39.216 µs. The measured
 totals were 365.248, 360.848, 356.464 and 366.496 µs. All four runs
 verified the full dense result. The earlier placement calibration
 predates this specialization.
+
+### Browser buffer lifetime
+
+The generated GPUBuffer.destroy binding in src/buffer_bridge.fe emits
+a reverse walk over the successfully allocated prefix of a profile.
+The adapter calls release_buffers on every exit, checks the entire
+slot sequence, then destroys those handles. Device teardown remains
+the fallback if the Wasm call traps. Run checkRelease(html) from
+check-preview.js alongside checkDevice and checkRefusal. It covers
+three buffers allocated before failure, six on readback failure and
+thirty across the five successful profiles.

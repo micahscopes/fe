@@ -2018,6 +2018,12 @@ pub fn allocate_buffers(_ n: u32) -> u32 uses (log: mut std::wasm::Log) {
 
 #[cfg(target = "wasm")]
 #[unsafe(export)]
+pub fn release_buffers(_ created: u32) -> u32 uses (log: mut std::wasm::Log) {
+    buffer_bridge::release(created)
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
 pub fn readback_copies(_ destination: u32, _ publication: u32) -> u32 uses (log: mut std::wasm::Log) {
     buffer_bridge::readback(destination, publication)
 }

@@ -125,11 +125,26 @@ async function runProfiles(assets,options) {
         }
         let failed
         async function run({command,n,setupGroups,count,option,base}){
-            let queueState=base
             const pair=fe.shader_pair(command)>>>0
             const pipelines=compiled.slice(2*pair,2*pair+2)
             if(pipelines.length!==2)throw Error('Unknown shader pair.')
             const size=n*4, arena=[]
+            try {
+                await performProfile({command,n,setupGroups,count,option,base,pipelines,size,arena})
+            } catch(error) {
+                failed??=error
+            } finally {
+                // Validate the complete Fe destruction stream before touching
+                // a handle. The device remains the fallback on a Wasm trap.
+                words=[]
+                if(fe.release_buffers(arena.length)!==0||words.length!==arena.length||
+                    words.some((slot,i)=>slot!==arena.length-1-i))
+                    throw Error('Invalid buffer release.')
+                for(const slot of words)arena[slot].destroy()
+            }
+        }
+        async function performProfile({command,n,setupGroups,count,option,base,pipelines,size,arena}){
+            let queueState=base
             words=[]
             if(fe.allocate_buffers(n)!==0||words.length!==18)throw Error('Invalid arena.')
             for(let i=0;i<words.length;i+=3){
@@ -324,7 +339,6 @@ async function runProfiles(assets,options) {
             if(failed)return
             if(steps.length!==count)throw Error('Incomplete profile.')
             setup[option.value]={command,schedule,steps}
-            for(const b of arena)b.destroy()
         }
         // Shared Wasm calls and log consumption are synchronous. No view or
         // log slice survives an await. Drain each wave before releasing the

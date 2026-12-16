@@ -78,6 +78,8 @@ queue('queue_resolve',[3,3,0,0,1],0,[3])
 queue('queue_resolve',[5,3,0,guard,1],0,[])
 queue('queue_resolve',[4,3,0,guard,1],0,[])
 queue('queue_resolve',[0xfffffffd,0xfffffffd,0,guard,1],0xfffffffe,[3])
+for(let n=0;n<=6;n++)queue("release_buffers",[n],0,Array.from({length:n},(_,i)=>n-i-1))
+for(const n of [7,0xffffffff])queue("release_buffers",[n],1,[])
 layout('allocate_buffers',[65536],[0,4,140,1,4,136,2,bytesPerVector+8,140,
     3,bytesPerVector+4,140,4,bytesPerVector+4,140,5,bytesPerVector+8,9])
 for(const n of [0,65535,65537,0xffffffff])layout('allocate_buffers',[n],[])

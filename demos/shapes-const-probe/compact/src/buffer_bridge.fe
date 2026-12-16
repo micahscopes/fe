@@ -27,6 +27,15 @@ const fn bind<const L: usize>(_ src: [u8; L]) -> Code<Item> {
     let op = iface.operations[0]
     assert(!op.is_static && !op.return_ty.nullable)
     let method = ident(src, op.name.start, op.name.end())
+    if span_eq_bytes(src, iface.name, b"GPUBuffer") {
+        assert(span_eq_bytes(src, op.name, b"destroy"))
+        assert(op.return_ty.kind == IdlTypeKind::Undefined && op.param_count == 0)
+        return quote {
+            pub fn ${method}(_ buffer: Buffer) uses (log: mut Log) {
+                log_u64(buffer.slot as u64)
+            }
+        }
+    }
     var i: usize = 0
     while i < op.param_count {
         let p = iface.params[i]
@@ -107,7 +116,8 @@ impl Generate for BindBuffers {
         let write = bind(b"interface GPUQueue {
             undefined writeBuffer(GPUBuffer buffer, GPUSize64 bufferOffset, GPUAllowSharedBufferSource data);
         };")
-        append(append(groups, write), append(bind(b"interface GPUDevice { GPUBuffer createBuffer(GPUBufferDescriptor descriptor); };"),
+        let release = bind(b"interface GPUBuffer { undefined destroy(); };")
+        append(append(groups, append(write, release)), append(bind(b"interface GPUDevice { GPUBuffer createBuffer(GPUBufferDescriptor descriptor); };"),
             bind(b"interface GPUCommandEncoder {
                 undefined copyBufferToBuffer(GPUBuffer source, GPUSize64 sourceOffset,
                     GPUBuffer destination, GPUSize64 destinationOffset, GPUSize64 size);
@@ -137,6 +147,18 @@ pub fn allocate(_ n: u32) -> u32 uses (log: mut Log) {
     let _ = gpu::createBuffer(Descriptor { slot: FIRST, bytes: BYTES+4, usage: DATA })
     let _ = gpu::createBuffer(Descriptor { slot: FIRST+1, bytes: BYTES+4, usage: DATA })
     let _ = gpu::createBuffer(Descriptor { slot: READ, bytes: BYTES+8, usage: MAP_READ | COPY_DST })
+    0
+}
+
+// Creation commits a prefix of slots. Reverse that prefix on every
+// exit, including partial allocation. No uncreated slot may be released.
+pub fn release(_ created: u32) -> u32 uses (log: mut Log) {
+    if created > READ+1 { return 1 }
+    var remaining = created
+    while remaining > 0 {
+        remaining -= 1
+        gpu::destroy(Buffer { slot: remaining })
+    }
     0
 }
 

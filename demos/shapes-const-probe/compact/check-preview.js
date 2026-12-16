@@ -195,7 +195,10 @@ async function tracePreview(html) {
                 if(actual.length!==expected.length||expected.some((buf,i)=>buf!==actual[i]))
                     throw Error('unexpected bind group '+key)
             })`)
-    inject('for(const b of arena)b.destroy()',`for(const b of arena){liveBuffers.delete(b);b.destroy()}`)
+    inject('for(const slot of words)arena[slot].destroy()',`for(const slot of words){
+                if(!liveBuffers.delete(arena[slot]))throw Error('unknown or repeated release')
+                arena[slot].destroy()
+            }`)
     inject('let queueState=base',`const trace=traces[option.value]=[]
             let queueState=base`)
     inject('const pass=encoder.beginComputePass()',`let used,groupsX
@@ -386,6 +389,36 @@ async function checkDevice(html){
                     doc().querySelector('article').children.length):!doc().querySelector('footer')))
                 throw Error([name,status,w.ops,w.releases,w.sent].join(' '))
             results.push([name,w.ops,w.releases,w.sent])
+        }finally{frame.remove()}
+    }
+    return results
+}
+
+// Observe actual release calls after success and failed prefixes.
+async function checkRelease(html) {
+    const results=[]
+    for(const [name,count,needle,change] of [
+        ['partial',3,'arena.push(device.createBuffer','if(slot===3)throw Error("partial");arena.push(device.createBuffer'],
+        ['readback',6,'await read.mapAsync(mode,offset,length)','throw Error("readback")'],
+        ['complete',30,'const jobs=[]','const jobs=[]']
+    ]){
+        const frame=document.createElement('iframe')
+        try{
+            if(!html.includes(needle))throw Error('missing injection '+name)
+            frame.srcdoc=html.replace(needle,change)
+                .replace('const budget=3*1024*1024','window.events=[];const budget=1500000')
+                .replace('arena[slot].destroy()', '(window.events.push(slot),arena[slot].destroy())')
+            document.body.append(frame)
+            for(let t=0;t<240;t++){
+                await new Promise(resolve=>setTimeout(resolve,50))
+                const doc=frame.contentDocument
+                if(doc.querySelector('footer')||doc.querySelector('#status')?.textContent.startsWith('Unable'))break
+            }
+            const log=frame.contentWindow.events, doc=frame.contentDocument
+            if(log?.length!==count||log.some((slot,i)=>slot!==(count-i-1)%6)||
+               (name==='complete'?!doc.querySelector('footer'):!doc.querySelector('#status').textContent.includes(name)))
+                throw Error('release '+name+' '+log+' '+doc.querySelector('#status')?.textContent)
+            results.push([name,log.length])
         }finally{frame.remove()}
     }
     return results
