@@ -629,7 +629,7 @@ fn scale_private<M: MulWide32>(_ x: BabyBear31<M>, _ root: BabyBear31<M>, _ expo
 // The final optional word of the table selects a legal cut. One
 // invocation owns a complete independent subgraph for the whole pass.
 #[cfg(target = "gpu")]
-fn fused<M: MulWide32, const D: usize, const R: usize, const PUBLISH: usize>(_ layers: [Layer; D], _ start: usize, _ i: usize, _ root: BabyBear31<M>) uses (
+fn fused<M: MulWide32, const D: usize, const R: usize, const PUBLISH: usize, const TERMINAL: bool>(_ layers: [Layer; D], _ start: usize, _ i: usize, _ root: BabyBear31<M>) uses (
     src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) {
     let stride: usize = (1 << D) / R
@@ -643,9 +643,12 @@ fn fused<M: MulWide32, const D: usize, const R: usize, const PUBLISH: usize>(_ l
             let layer = layers[d]
             var ys = [BabyBear31<M>::zero(); R]
             for k in 0..R/2 {
-                let slot = digit_slot(i, stride, start, step, k)
-                let a = scale_private<M>(xs[k], root, digit_phase(layer, d, slot))
-                let b = scale_private<M>(xs[k+R/2], root, digit_phase(layer, d, slot + (1 << D) / 2))
+                let slot = if TERMINAL { i + k*stride } else { digit_slot(i, stride, start, step, k) }
+                let other = slot + (1 << D) / 2
+                let low = if TERMINAL { tail_phase(slot, d) } else { digit_phase(layer, d, slot) }
+                let high = if TERMINAL { tail_phase(other, d) } else { digit_phase(layer, d, other) }
+                let a = scale_private<M>(xs[k], root, low)
+                let b = scale_private<M>(xs[k+R/2], root, high)
                 let target = insert_digit(k, step, 1, 0)
                 ys[target] = a + b
                 ys[target+width] = a - b
@@ -662,7 +665,10 @@ fn fused<M: MulWide32, const D: usize, const R: usize, const PUBLISH: usize>(_ l
             width = width * 2
             d = d + 1
         }
-        for k in 0..R { dst.store(insert_digit(i, start, step, k), xs[k].residue()) }
+        for k in 0..R {
+            let target = if TERMINAL { i + k*stride } else { insert_digit(i, start, step, k) }
+            dst.store(target, xs[k].residue())
+        }
     }
 }
 
@@ -790,9 +796,28 @@ fn private_pair<const D: usize>(_ i: usize, _ root: K) uses (
     }
 }
 
+// At a terminal cut, the register digit occupies the high bits of
+// the slot throughout. A layer using just the previous frequency bit
+// and all remaining input bits has a single-bit low phase mask.
+const fn chain_tail<const D: usize>(_ layers: [Layer; D]) -> bool {
+    if D < 5 { return false }
+    var d = D-4
+    while d < D {
+        let l = layers[d]
+        if l.prefix != 1 << d || l.before != 1 << (d-1)
+            || l.suffix != 1 << (D-d) || l.after != 1 { return false }
+        d += 1
+    }
+    true
+}
+
+const fn tail_phase(_ slot: usize, _ d: usize) -> usize {
+    (slot & (1 << (d-1))).wrapping_mul(slot >> d)
+}
+
 // Use the canonical exchange representation at the pass boundary.
 #[cfg(target = "gpu")]
-fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32, _ policy: Choices, _ native_word: u32) uses (
+fn dispatch<const D: usize, const TAIL: bool>(_ layers: [Layer; D], _ canonical: u32, _ policy: Choices, _ native_word: u32) uses (
     at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
 ) {
     let i = at.global_x() as usize
@@ -838,10 +863,11 @@ fn dispatch<const D: usize>(_ layers: [Layer; D], _ canonical: u32, _ policy: Ch
         } else if radix == 4 && op == 0 && layers[1].after == n / 4 {
             private_pair<D>(i, root)
         } else if radix == 4 {
-            fused<LimbMul32, D, 4, 0>(layers, op as usize, i, root)
+            fused<LimbMul32, D, 4, 0, false>(layers, op as usize, i, root)
         } else {
             assert(radix == 16)
-            fused<LimbMul32, D, 16, 0>(layers, op as usize, i, root)
+            if TAIL && op as usize == D-4 { fused<LimbMul32, D, 16, 0, true>(layers, D-4, i, root) }
+            else { fused<LimbMul32, D, 16, 0, false>(layers, op as usize, i, root) }
         }
     }
 }
@@ -976,11 +1002,11 @@ fn witnessed<const PATH: u32, const A: usize, const T: usize>(_ layers: [Layer; 
     let i = at.global_x() as usize
     if tag == 1 {
         let root = BabyBear31<<Product<A> as Select>::Provider>::from_rep(W16)
-        fused<<Product<A> as Select>::Provider, 4, 2, 0>(layers, start, i, root)
+        fused<<Product<A> as Select>::Provider, 4, 2, 0, false>(layers, start, i, root)
     } else {
         let root = BabyBear31<<Product<T> as Select>::Provider>::from_rep(W16)
-        if tag == 2 { fused<<Product<T> as Select>::Provider, 4, 4, 0>(layers, start, i, root) }
-        else { fused<<Product<T> as Select>::Provider, 4, 4, 1>(layers, start, i, root) }
+        if tag == 2 { fused<<Product<T> as Select>::Provider, 4, 4, 0, false>(layers, start, i, root) }
+        else { fused<<Product<T> as Select>::Provider, 4, 4, 1, false>(layers, start, i, root) }
     }
     if i == 0 {
         let width: u32 = if tag == 1 { 1 } else { 2 }
@@ -1005,16 +1031,16 @@ const fn stage_entry(_ name: Ident, _ run: Code<Expr>) -> Code<Item> {
 
 impl Generate for Family {
     const fn generate() -> Code<Item> {
-        let bush = stage_entry(ident_of(b"b256"), quote { dispatch(B256, ROOT256, POLICY8, RTX16) })
-        let left = stage_entry(ident_of(b"l256"), quote { dispatch(L256, ROOT256, POLICY8, RTX16) })
-        let right = stage_entry(ident_of(b"r256"), quote { dispatch(R256, ROOT256, POLICY8, RTX16) })
-        let big = stage_entry(ident_of(b"b65536"), quote { dispatch(B65536, ROOT65536, POLICY16, RTX16) })
-        let big_l = stage_entry(ident_of(b"l65536"), quote { dispatch(L65536, ROOT65536, POLICY16, RTX16) })
-        let big_r = stage_entry(ident_of(b"r65536"), quote { dispatch(R65536, ROOT65536, POLICY16, RTX16) })
-        let win = stage_entry(ident_of(b"win65536"), quote { dispatch(WIN_LAYERS, ROOT65536, POLICY16, WIN_WORD) })
-        let m18 = stage_entry(ident_of(b"mixed18"), quote { dispatch(MIXED18, ROOT18, POLICY18, RTX16) })
-        let m20 = stage_entry(ident_of(b"mixed20"), quote { dispatch(MIXED20, ROOT20, POLICY20, RTX16) })
-        let m22 = stage_entry(ident_of(b"mixed22"), quote { dispatch(MIXED22, ROOT22, POLICY22, RTX22) })
+        let bush = stage_entry(ident_of(b"b256"), quote { dispatch<8, { chain_tail<8>(B256) }>(B256, ROOT256, POLICY8, RTX16) })
+        let left = stage_entry(ident_of(b"l256"), quote { dispatch<8, { chain_tail<8>(L256) }>(L256, ROOT256, POLICY8, RTX16) })
+        let right = stage_entry(ident_of(b"r256"), quote { dispatch<8, { chain_tail<8>(R256) }>(R256, ROOT256, POLICY8, RTX16) })
+        let big = stage_entry(ident_of(b"b65536"), quote { dispatch<16, { chain_tail<16>(B65536) }>(B65536, ROOT65536, POLICY16, RTX16) })
+        let big_l = stage_entry(ident_of(b"l65536"), quote { dispatch<16, { chain_tail<16>(L65536) }>(L65536, ROOT65536, POLICY16, RTX16) })
+        let big_r = stage_entry(ident_of(b"r65536"), quote { dispatch<16, { chain_tail<16>(R65536) }>(R65536, ROOT65536, POLICY16, RTX16) })
+        let win = stage_entry(ident_of(b"win65536"), quote { dispatch<16, { chain_tail<16>(WIN_LAYERS) }>(WIN_LAYERS, ROOT65536, POLICY16, WIN_WORD) })
+        let m18 = stage_entry(ident_of(b"mixed18"), quote { dispatch<18, { chain_tail<18>(MIXED18) }>(MIXED18, ROOT18, POLICY18, RTX16) })
+        let m20 = stage_entry(ident_of(b"mixed20"), quote { dispatch<20, { chain_tail<20>(MIXED20) }>(MIXED20, ROOT20, POLICY20, RTX16) })
+        let m22 = stage_entry(ident_of(b"mixed22"), quote { dispatch<22, { chain_tail<22>(MIXED22) }>(MIXED22, ROOT22, POLICY22, RTX22) })
         let transforms = append(append(append(bush, left), append(right, append(big, append(big_l, append(big_r, win))))), append(append(m18, m20), m22))
         let mm = stage_entry(ident_of(b"poly_mm"), quote { product_batch<{ MM[0] }, { MM[1] }, { MM[2] }>() })
         let mc = stage_entry(ident_of(b"poly_mc"), quote { product_batch<{ MC[0] }, { MC[1] }, { MC[2] }>() })
@@ -2092,6 +2118,28 @@ fn scaled_word_law() {
         for j in 0..8 {
             let expected = K::from_residue(words[i]) * K::from_residue(words[j])
             assert(scaled_word(words[i], words[j]).residue() == expected.residue())
+        }
+    }
+}
+
+#[test]
+fn terminal_cut_law() {
+    assert(chain_tail<22>(MIXED22))
+    assert(!chain_tail<16>(B65536))
+    // Every step and every local word. Cover each individual free bit,
+    // its complement, and the endpoints of the fixed prefix.
+    let stride: usize = 1 << 18
+    for sample in 0..38 {
+        let bit: usize = if sample < 2 { 0 } else { 1 << ((sample-2)/2) }
+        let i = if sample%2 == 0 { bit } else { stride-1-bit }
+        for k in 0..16 {
+            let slot = i + k*stride
+            assert(slot == insert_digit(i, 18, 4, k))
+            for step in 0..4 {
+                let d = 18+step
+                assert(slot == digit_slot(i, stride, 18, step, k))
+                assert(tail_phase(slot, d) == phase(MIXED22[d], slot))
+            }
         }
     }
 }

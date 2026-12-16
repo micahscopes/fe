@@ -941,3 +941,20 @@ scaled_word in cached_region, then also scale_private in fused.
 The two workgroup passes went from about 98 and 97 µs to 92 and
 95 µs. Adding the private change reduced the last four-layer pass
 from 44.1 to 39.2 µs. These runs include extra timestamp queries.
+
+### Terminal specialization
+
+Fe CTFE checks the last four layer descriptions for a single low
+frequency bit and all remaining input bits. When a 16-register pass
+ends at the transform boundary, the local digit already occupies the
+high four bits. The same fused definition can therefore use i+k*stride
+at every step and replace the general phase by a one-bit mask times
+the remaining high input. Other placements retain the generic path.
+
+The terminal_cut_law checks the phase and both address formulas for
+every local digit and step, using prefix endpoints, single bits and
+complements. With trace-native on the RTX 5090, the final 4M pass in
+ABBA order took 39.216, 32.064, 32.048 and 39.216 µs. The measured
+totals were 365.248, 360.848, 356.464 and 366.496 µs. All four runs
+verified the full dense result. The earlier placement calibration
+predates this specialization.
