@@ -16,23 +16,24 @@ function hook(key,text){
     code=code.replace(key,()=>text)
 }
 hook('host.GPUAdapter_requestDevice(adapter)',"host.GPUAdapter_requestDevice(adapter,{requiredFeatures:['timestamp-query']})")
-hook('    let pipe',`
+hook('    let pipe\n',`
     const querySet=d.createQuerySet({type:'timestamp',count:2})
     const resolve=buffer(16,U.QUERY_RESOLVE|U.COPY_SRC)
     const times=buffer(16,U.COPY_DST|U.MAP_READ)
-    let pipe`)
+    let pipe\n`)
 hook('host.GPUCommandEncoder_beginComputePass(enc)',`host.GPUCommandEncoder_beginComputePass(enc,
     {timestampWrites:{querySet,beginningOfPassWriteIndex:0,endOfPassWriteIndex:1}})`)
 hook('host.GPUCommandEncoder_copyBufferToBuffer(enc,dst,0,read,0,size)',`
         enc.resolveQuerySet(querySet,0,2,resolve,0)
         host.GPUCommandEncoder_copyBufferToBuffer(enc,resolve,0,times,0,16)
         host.GPUCommandEncoder_copyBufferToBuffer(enc,dst,0,read,0,size)`)
-hook('await host.GPUBuffer_mapAsync(read,GPUMapMode.READ)',`
-        await Promise.all([host.GPUBuffer_mapAsync(read,GPUMapMode.READ),times.mapAsync(GPUMapMode.READ)])
+hook('        if(words[n]!==sentinel',`
+        await times.mapAsync(GPUMapMode.READ)
         const [begin,end]=new BigUint64Array(times.getMappedRange())
         times.unmap()
         if(end<=begin)throw Error('invalid timestamp')
-        const gpu=Number(end-begin)/1e6`)
+        const gpu=Number(end-begin)/1e6
+        if(words[n]!==sentinel`)
 hook('return {width,height,counts','return {gpu,width,height,counts')
 console.log(`async()=>{
 ${local('../../shapes-const-probe/compact/gpu-host.js')}

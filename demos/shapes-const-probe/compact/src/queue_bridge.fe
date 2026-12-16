@@ -1,103 +1,26 @@
-// The host retains one serial state word per profile arena. The request
-// number never wraps. A completion can spend only the pending request.
-use core::meta::{Code, Generate, Item, append, ident}
-use core::result::Result
-use ctfe_lexer::{parse_webidl, span_eq_bytes, IdlInterface, IdlTypeKind, ParseError}
-use std::wasm::{Log, log_u64}
+use std::wasm::Log
 use ingot::browser_plan::{N, GUARD}
 
-pub struct QueueBindings {}
-const fn bind<const L: usize>(_ src: [u8; L]) -> Code<Item> {
-    let parsed: Result<ParseError, IdlInterface<1,1,3>> = parse_webidl<L,64,1,1,3>(src)
-    let iface = match parsed {
-        Result::Ok(value) => value,
-        Result::Err(_) => { panic() },
-    }
-    assert(iface.op_count == 1 && iface.attr_count == 0 && iface.const_count == 0)
-    let op = iface.operations[0]
-    assert(!op.is_static && !op.return_ty.nullable)
-    let method = ident(src, op.name.start, op.name.end())
-    var i: usize = 0
-    while i < op.param_count {
-        let p = iface.params[i]
-        assert(!p.is_optional && !p.ty.nullable)
-        i += 1
-    }
-    if span_eq_bytes(src, iface.name, b"GPUQueue") {
-        assert(span_eq_bytes(src, op.name, b"submit") && op.param_count == 1)
-        assert(op.return_ty.kind == IdlTypeKind::Undefined)
-        assert(span_eq_bytes(src, iface.params[0].ty.span, b"sequence<GPUCommandBuffer>"))
-        return quote {
-            pub fn ${method}(_ command: u32) uses (log: mut Log) {
-                log_u64(1)
-                log_u64(command as u64)
-            }
-        }
-    }
-    assert(span_eq_bytes(src, iface.name, b"GPUBuffer"))
-    if span_eq_bytes(src, op.name, b"unmap") {
-        assert(op.param_count == 0 && op.return_ty.kind == IdlTypeKind::Undefined)
-        return quote {
-            pub fn ${method}() uses (log: mut Log) { log_u64(3) }
-        }
-    }
-    assert(span_eq_bytes(src, op.name, b"mapAsync") && op.param_count == 3)
-    assert(span_eq_bytes(src, op.return_ty.span, b"Promise<undefined>"))
-    assert(span_eq_bytes(src, iface.params[0].ty.span, b"GPUMapModeFlags"))
-    assert(span_eq_bytes(src, iface.params[1].ty.span, b"GPUSize64"))
-    assert(span_eq_bytes(src, iface.params[2].ty.span, b"GPUSize64"))
-    quote {
-        pub fn ${method}(_ mode: u32, _ offset: u32, _ bytes: u32) uses (log: mut Log) {
-            log_u64(2)
-            log_u64(mode as u64)
-            log_u64(offset as u64)
-            log_u64(bytes as u64)
-        }
-    }
-}
-
-impl Generate for QueueBindings {
-    const fn generate() -> Code<Item> {
-        let submit = bind(b"interface GPUQueue { undefined submit(sequence<GPUCommandBuffer> commands); };")
-        let request = bind(b"interface GPUBuffer {
-            Promise<undefined> mapAsync(GPUMapModeFlags mode, GPUSize64 offset, GPUSize64 size);
-        };")
-        let release = bind(b"interface GPUBuffer { undefined unmap(); };")
-        append(submit, append(request, release))
-    }
-}
-pub mod gpu with (QueueBindings)
-
-// Zero is terminal failure. Even states are ready, odd states await
-// mapping. The only command buffer in scope is slot zero.
 pub const fn begin(_ state: u32, _ bytes: u32) -> u32 {
-    if state == 0 || state%2 != 0 || state >= 0xfffffffe { return 0 }
     if bytes != 8 && bytes != 12 && bytes != 8+4*N && bytes != 8+4*ingot::PRODUCT_WORDS { return 0 }
-    state+1
+    webgpu_queue::begin(state)
 }
+
 pub const fn complete(_ state: u32, _ ticket: u32, _ fault: u32, _ guard: u32, _ verified: bool) -> u32 {
-    if state < 3 || state == 0xffffffff || state%2 == 0 || state != ticket { return 0 }
-    if fault != 0 || guard != GUARD || !verified { return 0 }
-    state+1
+    let result = webgpu_queue::complete(state, ticket, true, fault == 0 && guard == GUARD && verified)
+    if result.unmap { result.next } else { 0 }
 }
 
 pub fn issue(_ state: u32, _ bytes: u32) -> u32 uses (log: mut Log) {
-    let pending = begin(state, bytes)
-    if pending != 0 {
-        gpu::submit(0)
-        gpu::mapAsync(1, 0, bytes)
-    }
-    pending
+    if begin(state, bytes) == 0 { return 0 }
+    webgpu_queue::issue(state, bytes)
 }
 
 pub fn resolve(_ state: u32, _ ticket: u32, _ fault: u32, _ guard: u32, _ verified: u32) -> u32
     uses (log: mut Log) {
-    // Only the matching mapped request may release this buffer, even
-    // when the GPU reports failure. A rejected promise was never mapped.
-    if state >= 3 && state != 0xffffffff && state%2 == 1 && state == ticket {
-        gpu::unmap()
-    }
-    complete(state, ticket, fault, guard, verified == 1)
+    // The explorer stops its entire profile on a crossed reply.
+    let next = webgpu_queue::resolve(state, ticket, true, fault == 0 && guard == GUARD && verified == 1)
+    if next == state { 0 } else { next }
 }
 
 #[test]

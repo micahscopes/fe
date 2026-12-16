@@ -13,21 +13,15 @@ async function checkEpochs(html,interruptFade=false) {
         window.record.bands.push([Number(token),y,result.height,performance.now()-start])
         layer.set(result.colours,y*width)`)
     inject('ctx.putImageData(new ImageData(pixels,width,height),0,0)', 'window.record.paint.push([Number(token),width]);ctx.putImageData(new ImageData(pixels,width,height),0,0)')
-    if(interruptFade){
-        inject('await host.GPUBuffer_mapAsync(reader,GPUMapMode.READ)',`
-            if(window.record.interrupt && n===1792*1280){
-                window.record.interrupt=false
-                window.record.reset=performance.now()
-                document.querySelector('#reset').click()
-            }
-            await host.GPUBuffer_mapAsync(reader,GPUMapMode.READ)`)
-    }else inject('await host.GPUBuffer_mapAsync(read,GPUMapMode.READ)',`
-        if(window.record.interrupt && request[0]===1792 && window.record.bands.at(-1)?.[1]>=480){
+    const target=interruptFade?'bytes===4*1792*1280+4':
+        '(bytes-8)%(4*1792)===0 && window.record.bands.at(-1)?.[1]>=480'
+    inject('await host.GPUBuffer_mapAsync(reader,mode,offset,length)',`
+        if(window.record.interrupt && ${target}){
             window.record.interrupt=false
             window.record.reset=performance.now()
             document.querySelector('#reset').click()
         }
-        await host.GPUBuffer_mapAsync(read,GPUMapMode.READ)`)
+        await host.GPUBuffer_mapAsync(reader,mode,offset,length)`)
     inject('paint(data)\n', 'window.record.progress??=[];window.record.progress.push([Number(token),progress]);paint(data)\n')
     inject("output.textContent='Rendering…'",`
         if(window.record.reset)window.record.resumed??=performance.now()

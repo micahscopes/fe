@@ -41,3 +41,16 @@ header, edge stride and upper bound from Fe before requesting the packet.
 Early termination may shorten the orbit by whole edges. The copied
 prefix stays valid across asynchronous GPU work. The smaller camera
 messages still use the scalar log.
+
+## Readback ownership
+
+Preview and band reads use the same Fe queue protocol as the NTT explorer.
+Fe checks the full 64-bit frame epoch and decides whether a mapping must
+be released. JavaScript pairs tickets with browser buffers, awaits promises,
+copies current pixels, replays release actions and destroys the buffers.
+
+Run `node check-lifetime.mjs <artifact-directory>` here with the Wasm and
+manifest from perturb_reference. The controllable host exercises partial
+allocation, failed compilation, submission and mapping, stale replies and
+two reads finishing in reverse order. In time-packet.mjs the timestamp
+read follows pixel readback. Wall time includes both waits.

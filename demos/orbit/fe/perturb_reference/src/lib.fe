@@ -1136,3 +1136,16 @@ pub fn orbit_move(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32,
     }
     emit_view(w,h,steps,next,point)
 }
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_queue_issue(_ ready: u32, _ bytes: u32) -> u32 uses (log: mut std::wasm::Log) {
+    webgpu_queue::issue(ready, bytes)
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_queue_resolve(_ state: u32, _ ticket: u32, _ mapped: bool, _ epoch: u64, _ active: u64) -> u32
+    uses (log: mut std::wasm::Log) {
+    webgpu_queue::resolve(state, ticket, mapped, epoch != 0 && epoch == active)
+}

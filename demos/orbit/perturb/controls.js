@@ -28,7 +28,7 @@
                     const started=performance.now()
                     const result=await orbit.submit(band,token,y,()=>{
                         if(!active(token))throw Error('Superseded')
-                    })
+                    },()=>revision)
                     if(!camera.orbit_accept_band(revision,y,band[1],result.epoch,result.first,result.height)){
                         if(!active(token))return
                         throw Error('Unexpected band completion')

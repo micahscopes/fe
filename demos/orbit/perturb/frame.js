@@ -17,11 +17,13 @@ async function openOrbit(wasm, code, preview=[]) {
     const U = GPUBufferUsage
     async function compile(source) {
         host.GPUDevice_pushErrorScope(d,'validation')
-        const module = host.GPUDevice_createShaderModule(d,host.GPUShaderModuleDescriptor_make_code(source))
-        const stage = host.GPUProgrammableStage_make_module_entryPoint(module,'main')
-        const pipeline = await host.GPUDevice_createComputePipelineAsync(d,
-            host.GPUComputePipelineDescriptor_make_layout_compute('auto',stage))
-        const err = await host.GPUDevice_popErrorScope(d)
+        let pipeline,err
+        try{
+            const module=host.GPUDevice_createShaderModule(d,host.GPUShaderModuleDescriptor_make_code(source))
+            const stage=host.GPUProgrammableStage_make_module_entryPoint(module,'main')
+            pipeline=await host.GPUDevice_createComputePipelineAsync(d,
+                host.GPUComputePipelineDescriptor_make_layout_compute('auto',stage))
+        }finally{err=await host.GPUDevice_popErrorScope(d)}
         if(err) throw Error(err.message)
         return pipeline
     }
@@ -43,15 +45,66 @@ async function openOrbit(wasm, code, preview=[]) {
         host.GPUComputePassEncoder_dispatchWorkgroups(pass,Math.ceil(n/64)+1)
         host.GPUComputePassEncoder_end(pass)
     }
-    // One owner per view. The coarse image and the sharp upload stay
-    // resident across ticks. Only the image being presented comes back.
-    function transition(epoch,current) {
+    // Each suspended read owns its own reader and ticket. No Wasm log
+    // or view is retained while another profile can use the instance.
+    const pending=new WeakMap()
+    let ready=2
+    async function readback(reader,bytes,epoch,current,record){
+        if(pending.has(reader))throw Error('Readback already pending')
+        packet=[]
+        const ticket=fe.orbit_queue_issue(ready,bytes)>>>0
+        const [submit,slot,map,mode,offset,length]=packet
+        if(!ticket||packet.length!==6||submit!==1||slot!==0||map!==2||
+            mode!==GPUMapMode.READ||offset!==0||length!==bytes)
+            throw Error('Invalid readback request')
+        ready=ticket+1
+        pending.set(reader,ticket)
+        let mapped=false
+        try{
+            host.GPUDevice_pushErrorScope(d,'validation')
+            let error
+            try{
+                const enc=host.GPUDevice_createCommandEncoder(d)
+                record(enc)
+                host.GPUQueue_submit(queue,[host.GPUCommandEncoder_finish(enc)])
+            }finally{error=await host.GPUDevice_popErrorScope(d)}
+            if(error)throw Error(error.message)
+            await host.GPUBuffer_mapAsync(reader,mode,offset,length)
+            mapped=true
+        }finally{
+            packet=[]
+            try{
+                const state=pending.get(reader)
+                pending.delete(reader)
+                const next=fe.orbit_queue_resolve(state,ticket,mapped,epoch,current())>>>0
+                if(mapped){
+                    if(packet.length!==1||packet[0]!==3)throw Error('Invalid unmap request')
+                    if(next!==ticket+1)throw Error('Superseded')
+                }else if(packet.length||next)throw Error('Invalid rejection')
+            }catch(error){
+                if(mapped)host.GPUBuffer_unmap(reader)
+                throw error
+            }
+        }
+        try{return new Uint32Array(host.GPUBuffer_getMappedRange(reader,offset,length)).slice()}
+        finally{host.GPUBuffer_unmap(reader)}
+    }
+    function arena(){
         const owned=[]
-        function allocate(size,usage) {
+        function allocate(size,usage){
             const b=buffer(size,usage)
             owned.push(b)
             return b
         }
+        function close(){
+            while(owned.length)host.GPUBuffer_destroy(owned.pop())
+        }
+        return {allocate,close}
+    }
+    // One owner per view. The coarse image and the sharp upload stay
+    // resident across ticks. Only the image being presented comes back.
+    function transition(epoch,current) {
+        const {allocate,close}=arena()
         const write=(b,data)=>host.GPUQueue_writeBuffer(queue,b,0,data)
         function upload(data) {
             const b=allocate(data.byteLength,U.STORAGE|U.COPY_DST)
@@ -62,20 +115,13 @@ async function openOrbit(wasm, code, preview=[]) {
         const storage=n=>allocate(4*n,U.STORAGE|U.COPY_SRC)
         const download=n=>allocate(4*n+4,U.COPY_DST|U.MAP_READ)
         async function run(n,output,reader,record) {
-            host.GPUDevice_pushErrorScope(d,'validation')
-            const enc=host.GPUDevice_createCommandEncoder(d)
-            record(enc)
-            host.GPUCommandEncoder_copyBufferToBuffer(enc,output,0,reader,0,n*4)
-            host.GPUCommandEncoder_copyBufferToBuffer(enc,status,0,reader,n*4,4)
-            host.GPUQueue_submit(queue,[host.GPUCommandEncoder_finish(enc)])
-            const err=await host.GPUDevice_popErrorScope(d)
-            if(err)throw Error(err.message)
-            await host.GPUBuffer_mapAsync(reader,GPUMapMode.READ)
-            try {
-                const data=new Uint32Array(host.GPUBuffer_getMappedRange(reader))
-                if(data[n]!==0)throw Error('Preview GPU fault '+data[n])
-                return data.slice(0,n)
-            } finally { host.GPUBuffer_unmap(reader) }
+            const data=await readback(reader,4*n+4,epoch,current,enc=>{
+                record(enc)
+                host.GPUCommandEncoder_copyBufferToBuffer(enc,output,0,reader,0,n*4)
+                host.GPUCommandEncoder_copyBufferToBuffer(enc,status,0,reader,n*4,4)
+            })
+            if(data[n]!==0)throw Error('Preview GPU fault '+data[n])
+            return data.subarray(0,n)
         }
         let valid,status,coarse,blurred
         async function blur(width,height,pixels) {
@@ -102,10 +148,9 @@ async function openOrbit(wasm, code, preview=[]) {
                 return {ticket,data}
             }
         }
-        function close(){for(const b of owned.splice(0))host.GPUBuffer_destroy(b)}
         return {blur,settle,close}
     }
-    async function frame(view, maxPrefix=Infinity, progress=()=>{}) {
+    async function frame(view, maxPrefix=Infinity, progress=()=>{},epoch=1n,current=()=>epoch) {
         const request = [...view]
         const [width,height,budget] = request
         const header=fe.orbit_packet_words(0)
@@ -116,24 +161,21 @@ async function openOrbit(wasm, code, preview=[]) {
         const input=payload.subarray(0,fe.orbit_packet_words(prefix))
         const size=4*(n+1)
         const sentinel=0xdeadbeef
-        const src=buffer(input.byteLength,U.STORAGE|U.COPY_DST)
-        const dst=buffer(size,U.STORAGE|U.COPY_SRC|U.COPY_DST)
-        const status=buffer(4,U.STORAGE|U.COPY_SRC)
-        const read=buffer(size+4,U.COPY_DST|U.MAP_READ)
+        const {allocate,close}=arena()
+        let words
         try {
-        host.GPUDevice_pushErrorScope(d,'validation')
-        host.GPUQueue_writeBuffer(queue,src,0,input)
-        host.GPUQueue_writeBuffer(queue,dst,0,new Uint32Array(n+1).fill(sentinel))
-        const enc=host.GPUDevice_createCommandEncoder(d)
-        dispatch(enc,pipe,[src,dst],status,n)
-        host.GPUCommandEncoder_copyBufferToBuffer(enc,dst,0,read,0,size)
-        host.GPUCommandEncoder_copyBufferToBuffer(enc,status,0,read,size,4)
-        host.GPUQueue_submit(queue,[host.GPUCommandEncoder_finish(enc)])
-        const err=await host.GPUDevice_popErrorScope(d)
-        if(err) throw Error(err.message)
-        await host.GPUBuffer_mapAsync(read,GPUMapMode.READ)
-        const words=new Uint32Array(host.GPUBuffer_getMappedRange(read)).slice()
-        host.GPUBuffer_unmap(read)
+            const src=allocate(input.byteLength,U.STORAGE|U.COPY_DST)
+            const dst=allocate(size,U.STORAGE|U.COPY_SRC|U.COPY_DST)
+            const status=allocate(4,U.STORAGE|U.COPY_SRC)
+            const read=allocate(size+4,U.COPY_DST|U.MAP_READ)
+            words=await readback(read,size+4,epoch,current,enc=>{
+                host.GPUQueue_writeBuffer(queue,src,0,input)
+                host.GPUQueue_writeBuffer(queue,dst,0,new Uint32Array(n+1).fill(sentinel))
+                dispatch(enc,pipe,[src,dst],status,n)
+                host.GPUCommandEncoder_copyBufferToBuffer(enc,dst,0,read,0,size)
+                host.GPUCommandEncoder_copyBufferToBuffer(enc,status,0,read,size,4)
+            })
+        } finally { close() }
         if(words[n]!==sentinel || words[n+1]!==0) throw Error('GPU fault or guard overwrite '+words[n+1])
         const counts=words.subarray(0,n)
         let retries=0
@@ -154,13 +196,10 @@ async function openOrbit(wasm, code, preview=[]) {
             colours[i]=palette[counts[i]]
         }
         return {width,height,counts,colours,retries,prefix}
-        } finally {
-            for(const b of [src,dst,status,read])host.GPUBuffer_destroy(b)
-        }
     }
     // Preserve the submitted ticket across the asynchronous GPU readback.
-    async function submit(view,epoch,first,progress) {
-        const pixels=await frame(view,Infinity,progress)
+    async function submit(view,epoch,first,progress,current) {
+        const pixels=await frame(view,Infinity,progress,epoch,current)
         return {...pixels,epoch,first}
     }
     function capture(fn,...args) {
