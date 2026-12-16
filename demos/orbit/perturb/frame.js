@@ -3,7 +3,7 @@
 async function openOrbit(wasm, code, preview=[], lazy=false) {
     const port=wordPort(()=>fe)
     let packet = []
-    const {instance:{exports:fe}} = await WebAssembly.instantiate(wasm,{env:{
+    const {module:compiled,instance:{exports:fe}} = await WebAssembly.instantiate(wasm,{env:{
         ...port.imports,
         sys_wasm_log_u64:n=>packet.push(Number(n)),
         __fe_revert(){ throw Error('Fe frame rejected') },
@@ -32,9 +32,9 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
     // scopes for preparation and dispatch must never overlap.
     const sources=[code,...preview],pipelines=[]
     const names=['perturbation','horizontal blur','vertical blur','fade']
-    let closed=false,preparing
+    let closed=false,preparing,retry
     function close(){
-        if(!closed){closed=true;host.GPUDevice_destroy(d)}
+        if(!closed){closed=true;retry?.stop('Orbit closed');host.GPUDevice_destroy(d)}
     }
     async function prepare(count,progress=()=>{}){
         if(count>sources.length)throw Error('Missing Orbit pass')
@@ -274,25 +274,32 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
     }
     // The generated preview has no reference edges. A suspended retry
     // must keep the same camera, absolute grid index and epoch.
-    async function resolvedPreview(view,epoch,current,{onRetry=()=>{},...options}={}){
+    async function resolvedPreview(view,epoch,current,{onRetry=()=>{},signal,...options}={}){
+        const check=()=>{
+            if(closed)throw Error('Orbit closed')
+            if(signal?.aborted||current()!==epoch)throw Error('Superseded')
+        }
+        check()
         const request=[...view]
-        const result=await explorer(request,0,epoch,current,options)
+        const active=()=>closed||signal?.aborted?0n:current()
+        const result=await explorer(request,0,epoch,active,options)
         const {counts,first}=result
         const start=performance.now()
-        let retries=0,last=start
-        const check=()=>{if(current()!==epoch)throw Error('Superseded')}
+        let retries=0
         for(let i=0;i<counts.length;i++){
             if(counts[i]===0xffffffff){
                 check()
-                if(performance.now()-last>=8){
-                    await new Promise(resolve=>setTimeout(resolve,0))
-                    check()
-                    last=performance.now()
-                }
                 const index=first+i
                 onRetry(index)
                 check()
-                counts[i]=fe.explorer_retry(...request,index)
+                retry??=retryPort(compiled)
+                const abort=()=>retry.cancel(request)
+                signal?.addEventListener('abort',abort,{once:true})
+                try{
+                    const count=await retry.run(request,index,epoch)
+                    check()
+                    counts[i]=count
+                }finally{signal?.removeEventListener('abort',abort)}
                 retries++
                 if(counts[i]===0xffffffff)throw Error('Unresolved explorer pixel '+index)
             }

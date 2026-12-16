@@ -245,3 +245,15 @@ The generator checks the pinned declarations, including inherited
 members, against the types consumed by this adapter. The event names
 and the typed projection are still selected explicitly. It supports the
 two input families here, with the browser supplying native event objects.
+
+### Orbit retry worker
+
+From the pinned catalog directory, with SRC set to the absolute path of demos/webidl-catalog, run
+
+```sh
+LC_ALL=C ./catalog --surface Worker,DedicatedWorkerGlobalScope,URL,Blob idl/*.idl >worker-orbit.tsv
+node "$SRC/worker-provider.mjs" worker-orbit.tsv worker-host.js
+cmp worker-host.js "$SRC/worker-host.js"
+```
+
+The generator checks both one-argument postMessage overloads and terminate. For constructors and static URL methods the current catalog supplies spans only. The generator verifies those complete declarations before emitting the adapter. Browser event hooks and the retry message format are explicit. The Orbit exporter checks the Fe retry signature against the Wasm manifest in perturb/retry.mjs.

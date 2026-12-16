@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {createHash} from 'node:crypto'
 import {join} from 'node:path'
+import {retryBinding} from './retry.mjs'
 import {completion} from './reply.mjs'
 import {wordBinding} from '../../webidl-catalog/word-binding.mjs'
 import {home,component,round,escape} from './home-oracle.mjs'
@@ -33,6 +34,7 @@ const code=readFileSync(join(dir,['preview','compare'].includes(mode)?'explorer_
 console.log(`async()=>{
 ${local('../../shapes-const-probe/compact/gpu-host.js')}
 ${wordBinding(wasm,manifest,'explorer_frame',completion)}
+${retryBinding(manifest)}
 ${local('frame.js')}
 const view=${JSON.stringify(view)},samples=${JSON.stringify(samples)}
 const start=performance.now()
@@ -64,6 +66,7 @@ try{
                 if(resolved.retries!==pending||indices.length!==pending||new Set(indices).size!==pending||
                     indices.some(i=>fast.counts[i]!==0xffffffff)||resolved.counts.some((x,i)=>x!==exact.counts[i]))
                     throw Error('incorrect sparse repair')
+                let interruption
                 if(indices.length){
                     const first=indices[0]
                     const single=await orbit.resolvedPreview(request,1n,()=>1n,{first,length:1})
@@ -73,17 +76,34 @@ try{
                         await orbit.resolvedPreview(request,epoch,()=>epoch,{first,length:1,onRetry:()=>epoch++})
                         throw Error('stale retry published')
                     }catch(e){if(e.message!=='Superseded')throw e}
+                    const cancel=new AbortController()
+                    let started
+                    try{
+                        await orbit.resolvedPreview(request,2n,()=>2n,{first,length:1,signal:cancel.signal,onRetry(){
+                            started=performance.now()
+                            setTimeout(()=>cancel.abort(),0)
+                        }})
+                        throw Error('in-flight retry published')
+                    }catch(e){
+                        if(e.message!=='Superseded'||!cancel.signal.aborted)throw e
+                        interruption=performance.now()-started
+                    }
                 }
                 const warm=[]
                 for(let j=0;j<3;j++){
                     const begin=performance.now()
-                    const again=await orbit.resolvedPreview(request,1n,()=>1n,{limit:side*side})
+                    let ticks=0,timer,again
+                    try{
+                        again=await orbit.resolvedPreview(request,1n,()=>1n,{limit:side*side,onRetry(){
+                            timer??=setInterval(()=>ticks++,4)
+                        }})
+                    }finally{clearInterval(timer)}
                     const ms=performance.now()-begin
                     if(again.retries!==pending||again.counts.some((x,i)=>x!==exact.counts[i]))throw Error('unstable replay')
-                    warm.push({ms,retryMs:again.retryMs})
+                    warm.push({ms,retryMs:again.retryMs,ticks})
                 }
                 runs.push({side,checked,pending,unresolved,fast:fast.dispatchMs,exact:exact.dispatchMs,windows:exact.windows,
-                    indices,retryMs:resolved.retryMs,completeMs:resolved.buildMs+resolved.dispatchMs+resolved.retryMs,warm})
+                    indices,interruption,retryMs:resolved.retryMs,completeMs:resolved.buildMs+resolved.dispatchMs+resolved.retryMs,warm})
             }
         }finally{control.close()}
         return runs

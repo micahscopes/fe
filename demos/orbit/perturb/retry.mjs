@@ -1,0 +1,72 @@
+import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
+
+function retrySide(){
+    const host=workerHost()
+    let fe
+    const unexpected=()=>{throw Error('Unexpected Fe retry effect')}
+    self.onmessageerror=()=>host.reply(null)
+    self.onmessage=({data:{module,ticket,epoch,view,index}})=>{
+        if(!fe){
+            fe=new WebAssembly.Instance(module,{env:{
+                __fe_revert:unexpected,receive_input:unexpected,sys_wasm_log_u64:unexpected,
+            }}).exports
+        }
+        const count=fe.explorer_retry(...view,index)>>>0
+        host.reply({ticket,epoch,index,count})
+    }
+}
+
+// One private module instance per renderer. Terminating it interrupts
+// synchronous Wasm without sharing memory with the presentation thread.
+function retryPort(module){
+    const host=workerHost()
+    let endpoint,pending,serial=0n
+    function stop(message='Superseded'){
+        const job=pending
+        pending=undefined
+        if(endpoint)host.close(endpoint)
+        endpoint=undefined
+        job?.reject(Error(message))
+    }
+    function run(view,index,epoch){
+        if(pending)stop()
+        const first=!endpoint
+        if(first){
+            const worker=endpoint=host.open(workerHost.toString()+'\n('+retrySide.toString()+')()')
+            worker.onerror=worker.onmessageerror=()=>{
+                if(worker===endpoint)stop('Fe retry worker failed')
+            }
+            worker.onmessage=({data})=>{
+                if(worker!==endpoint)return
+                const job=pending
+                if(!job||data?.ticket!==job.ticket||data.epoch!==job.epoch||data.index!==job.index||
+                    !Number.isInteger(data.count)||data.count<0||data.count>0xffffffff){
+                    stop('Invalid retry reply')
+                    return
+                }
+                pending=undefined
+                job.resolve(data.count)
+            }
+        }
+        const ticket=++serial
+        return new Promise((resolve,reject)=>{
+            pending={resolve,reject,ticket,epoch,index,view}
+            try{host.send(endpoint,{module:first?module:undefined,ticket,epoch,view,index})}
+            catch{stop('Fe retry submission failed')}
+        })
+    }
+    return {run,stop,cancel(view){if(pending?.view===view)stop()}}
+}
+
+export function retryBinding(manifest){
+    const entries=manifest.exports.filter(e=>e.name==='explorer_retry')
+    assert.equal(entries.length,1)
+    const [entry]=entries
+    assert.equal(entry.kind,'function')
+    assert.deepEqual(entry.params.map(p=>p.name),['side','steps','zoom','a','b','c','d','e','f','g','h','i'])
+    for(const p of entry.params)assert.deepEqual([p.type,p.wasm],['u32',['i32']])
+    assert.deepEqual(entry.result,{type:'u32',wasm:['i32']})
+    const host=readFileSync(new URL('../../webidl-catalog/worker-host.js',import.meta.url),'utf8')
+    return [host,retrySide,retryPort].join('\n')
+}
