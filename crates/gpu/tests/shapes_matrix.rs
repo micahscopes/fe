@@ -1139,6 +1139,12 @@ fn prefix_exchange() {
         let transform = name.ends_with("_ntt");
         let rounds = if transform { 4 } else { 5 };
         let shader = fe_gpu::wgsl::print_exchange(&entry.module, entry.root, rounds).unwrap();
+        if name == "moving_ntt" {
+            let literal = "array<u32, 128>(";
+            assert_eq!(shader.matches(literal).count(), 1);
+            let body = shader.split_once("fn moving_ntt(").unwrap().1;
+            assert!(body.find(literal).unwrap() < body.find("fault = ").unwrap());
+        }
         common::naga_roundtrip(&shader).unwrap();
         let buffers = BTreeMap::from([(0, input.clone()), (1, vec![POISON; 257])]);
         let gpu = device::run_stage(&shader, &buffers, 1, 2, true);
