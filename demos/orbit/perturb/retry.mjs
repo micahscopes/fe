@@ -12,6 +12,19 @@ function retrySide(){
                 __fe_revert:unexpected,receive_input:unexpected,sys_wasm_log_u64:unexpected,
             }}).exports
         }
+        if(index===-1){
+            const lab=new Uint32Array(view.length),rgba=new Uint32Array(view.length)
+            const colours=new Map()
+            const inside=fe.explorer_lab(0)>>>0
+            for(let i=0;i<view.length;i++){
+                const pixel=view[i]===0?inside:fe.explorer_lab(view[i])>>>0
+                lab[i]=pixel
+                if(!colours.has(pixel))colours.set(pixel,fe.explorer_display(pixel)>>>0)
+                rgba[i]=colours.get(pixel)
+            }
+            host.reply({ticket,epoch,index,lab,rgba})
+            return
+        }
         const count=fe.explorer_retry(...view,index)>>>0
         host.reply({ticket,epoch,index,count})
     }
@@ -41,12 +54,14 @@ function retryPort(module){
                 if(worker!==endpoint)return
                 const job=pending
                 if(!job||data?.ticket!==job.ticket||data.epoch!==job.epoch||data.index!==job.index||
-                    !Number.isInteger(data.count)||data.count<0||data.count>0xffffffff){
+                    (job.index===-1?
+                        ![data.lab,data.rgba].every(x=>x instanceof Uint32Array&&x.length===job.view.length):
+                        !Number.isInteger(data.count)||data.count<0||data.count>0xffffffff)){
                     stop('Invalid retry reply')
                     return
                 }
                 pending=undefined
-                job.resolve(data.count)
+                job.resolve(job.index===-1?{lab:data.lab,rgba:data.rgba}:data.count)
             }
         }
         const ticket=++serial
@@ -67,6 +82,13 @@ export function retryBinding(manifest){
     assert.deepEqual(entry.params.map(p=>p.name),['side','steps','zoom','a','b','c','d','e','f','g','h','i'])
     for(const p of entry.params)assert.deepEqual([p.type,p.wasm],['u32',['i32']])
     assert.deepEqual(entry.result,{type:'u32',wasm:['i32']})
+    for(const [name,param] of [['explorer_lab','sample'],['explorer_display','pixel']]){
+        const rows=manifest.exports.filter(e=>e.name===name)
+        assert.equal(rows.length,1)
+        assert.equal(rows[0].kind,'function')
+        assert.deepEqual(rows[0].params.map(p=>[p.name,p.type,p.wasm]),[[param,'u32',['i32']]])
+        assert.deepEqual(rows[0].result,{type:'u32',wasm:['i32']})
+    }
     const host=readFileSync(new URL('../../webidl-catalog/worker-host.js',import.meta.url),'utf8')
     return [host,retrySide,retryPort].join('\n')
 }

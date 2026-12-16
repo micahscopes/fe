@@ -52,6 +52,9 @@ for(const key of ['onerror','onmessageerror']){
     workers.at(-1)[key]()
     await assert.rejects(call,/worker failed/)
 }
+const malformed=port.run(new Uint32Array(2),-1,epoch)
+workers.at(-1).reply({lab:new Uint32Array(2),rgba:new Uint32Array(1)})
+await assert.rejects(malformed,/Invalid retry reply/)
 const cancel=port.run(a,7,epoch)
 port.cancel(a)
 await assert.rejects(cancel,/Superseded/)

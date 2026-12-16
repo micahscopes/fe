@@ -272,6 +272,12 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
             return {first,counts,windows,prefix,buildMs:sent-start,dispatchMs:performance.now()-sent}
         }finally{close()}
     }
+    async function previewGrid(view,epoch,current,options){
+        const result=await explorer(view,0,epoch,current,options)
+        const samples=result.counts
+        const counts=samples.map(word=>word===0xffffffff?word:word>>>16)
+        return {...result,samples,counts}
+    }
     // The generated preview has no reference edges. A suspended retry
     // must keep the same camera, absolute grid index and epoch.
     async function resolvedPreview(view,epoch,current,{onRetry=()=>{},signal,...options}={}){
@@ -282,8 +288,8 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
         check()
         const request=[...view]
         const active=()=>closed||signal?.aborted?0n:current()
-        const result=await explorer(request,0,epoch,active,options)
-        const {counts,first}=result
+        const result=await previewGrid(request,epoch,active,options)
+        const {counts,samples,first}=result
         const start=performance.now()
         let retries=0
         for(let i=0;i<counts.length;i++){
@@ -296,17 +302,33 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
                 const abort=()=>retry.cancel(request)
                 signal?.addEventListener('abort',abort,{once:true})
                 try{
-                    const count=await retry.run(request,index,epoch)
+                    const sample=await retry.run(request,index,epoch)
                     check()
-                    counts[i]=count
+                    samples[i]=sample
+                    counts[i]=sample===0xffffffff?sample:sample>>>16
                 }finally{signal?.removeEventListener('abort',abort)}
                 retries++
                 if(counts[i]===0xffffffff)throw Error('Unresolved explorer pixel '+index)
             }
-            if(counts[i]>request[1])throw Error('Invalid explorer count at '+(first+i))
+            if((!counts[i]&&samples[i])||counts[i]>request[1])throw Error('Invalid explorer count at '+(first+i))
         }
         check()
         return {...result,retries,retryMs:performance.now()-start}
+    }
+    async function colourPreview(samples,epoch,current,signal){
+        const check=()=>{
+            if(closed)throw Error('Orbit closed')
+            if(signal?.aborted||current()!==epoch)throw Error('Superseded')
+        }
+        check()
+        retry??=retryPort(compiled)
+        const abort=()=>retry.cancel(samples)
+        signal?.addEventListener('abort',abort,{once:true})
+        try{
+            const result=await retry.run(samples,-1,epoch)
+            check()
+            return result
+        }finally{signal?.removeEventListener('abort',abort)}
     }
     async function frame(view, maxPrefix=Infinity, progress=()=>{},epoch=1n,current=()=>epoch) {
         const request = [...view]
@@ -358,6 +380,6 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
         fe.orbit_focus(...view,index)
         return packet
     }
-    return {...(port.explorer_frame?{explorer,resolvedPreview}:{frame,submit}),transition,focus,level,move,band,prepare,close,
+    return {...(port.explorer_frame?{explorer,previewGrid,resolvedPreview,colourPreview}:{frame,submit}),transition,focus,level,move,band,prepare,close,
         vendor:adapter.info.vendor,architecture:adapter.info.architecture}
 }

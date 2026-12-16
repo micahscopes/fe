@@ -21,14 +21,22 @@ const product=([a,b],[c,d])=>{
     const products=[a*c,a*d,b*c,b*d]
     return [products.reduce((x,y)=>x<y?x:y)>>bits,(products.reduce((x,y)=>x>y?x:y)+unit-1n)>>bits]
 }
-export function escape(x,y,budget){
+export function escape(x,y,budget,detail){
     let r=[0n,0n],i=[0n,0n]
     for(let step=1;step<=budget;step++){
         const rr=product(r,r),ii=product(i,i),ri=product(r,i)
         r=[rr[0]-ii[1]+x,rr[1]-ii[0]+x]
         i=[2n*ri[0]+y,2n*ri[1]+y]
         const u=product(r,r),v=product(i,i)
-        if(u[0]+v[0]>4n*unit)return step
+        if(u[0]+v[0]>4n*unit){
+            if(detail){
+                const low=4n*unit*65536n/(u[1]+v[1])
+                const high=4n*unit*65536n/(u[0]+v[0])
+                assert.equal(low,high)
+                detail.phase=Number(low)
+            }
+            return step
+        }
         if(u[1]+v[1]>4n*unit)return null
     }
     return 0

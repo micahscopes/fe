@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Orbit · Deep view</title>
+<style>
+*{box-sizing:border-box}
+body{background:#0b0a13;color:#f5f1ff;margin:0;font:15px system-ui,sans-serif}
+main{min-height:100svh;display:grid;grid-template-rows:auto 1fr auto;gap:16px;padding:20px max(16px,env(safe-area-inset-left))}
+header,footer,nav{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header,footer{width:min(100%,960px);margin:auto}
+h1{font:normal 30px Georgia,serif;margin:0;letter-spacing:-1px}
+a{color:#d1c7ec;text-underline-offset:4px}
+section{display:grid;place-items:center}
+canvas{display:block;width:min(100%,max(300px,100svh - 166px),960px);height:auto;aspect-ratio:1;background:#100e19;border-radius:6px}
+small,output{font:13px/1.5 ui-monospace,monospace;color:#c7beda;font-variant-numeric:tabular-nums}
+button{font:inherit;font-variant-numeric:tabular-nums;border:1px solid #514963;border-radius:8px;background:#211d30;color:inherit;padding:9px 14px;cursor:pointer}
+button[aria-pressed=true]{background:#d7c7ff;border-color:#d7c7ff;color:#191326}
+button:focus-visible{outline:3px solid #ffa751}
+nav{gap:7px}
+@media(max-width:620px){main{padding-top:max(16px,env(safe-area-inset-top));padding-bottom:max(16px,env(safe-area-inset-bottom))}small{width:100%}footer{justify-content:center}}
+</style>
+<main>
+<header><h1>Orbit · Deep view</h1><a href="/">Explorer</a><small>77,120,816× · 1,856 iterations</small></header>
+<section><canvas width="64" height="64" aria-label="Mandelbrot set at the original deep opening view"></canvas></section>
+<footer>
+<nav aria-label="Render resolution"><span>Pixels</span><button>64</button><button>128</button><button>256</button><button>512</button></nav>
+<output role="status">Preparing WebGPU…</output>
+</footer>
+</main>
+<script type="module">
+/* LOAD */
+const canvas=document.querySelector('canvas'),ctx=canvas.getContext('2d')
+const status=document.querySelector('output'),buttons=[...document.querySelectorAll('button')]
+let orbit,revision=0n,controller,running=false,closed=false,requested=256
+const current=()=>revision
+function select(side){
+    requested=side
+    revision++
+    controller?.abort()
+    for(const b of buttons)b.setAttribute('aria-pressed',String(Number(b.textContent)===side))
+    if(orbit&&!running&&!closed)draw()
+}
+async function draw(){
+    running=true
+    try{
+        await orbit.prepare(1,()=>{status.textContent='Compiling the preview…'})
+        while(!closed){
+            const epoch=revision,target=requested
+            controller=new AbortController()
+            const {signal}=controller
+            try{
+                const levels=canvas.dataset.side?[target]:[64,target].filter((x,i,a)=>a.indexOf(x)===i)
+                for(const side of levels){
+                    const start=performance.now()
+                    status.textContent='Rendering '+side+' × '+side+'…'
+                    const result=await orbit.resolvedPreview([side,...preset],epoch,current,{
+                        limit:65536,signal,onRetry:()=>{status.textContent='Checking boundary pixels…'}
+                    })
+                    status.textContent='Applying the palette…'
+                    const {rgba}=await orbit.colourPreview(result.samples,epoch,current,signal)
+                    if(signal.aborted||epoch!==revision||closed)break
+                    canvas.width=canvas.height=side
+                    ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer),side,side),0,0)
+                    canvas.dataset.side=String(side)
+                    status.textContent=side+' × '+side+' · '+Math.round(performance.now()-start)+' ms'
+                }
+            }catch(e){if(epoch===revision&&!closed)throw e}
+            if(epoch===revision)break
+        }
+    }catch(e){if(!closed)status.textContent=e.message}
+    finally{running=false}
+}
+for(const b of buttons)b.onclick=()=>select(Number(b.textContent))
+select(requested)
+addEventListener('pagehide',event=>{
+    if(event.persisted)return
+    closed=true
+    controller?.abort()
+    orbit?.close()
+})
+try{
+    orbit=await create()
+    if(closed)orbit.close()
+    else draw()
+}catch(e){status.textContent=e.message}
+</script>
+</html>

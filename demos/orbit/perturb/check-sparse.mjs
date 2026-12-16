@@ -15,10 +15,13 @@ for(const [side,indices] of [
     for(const i of indices){
         const dx=BigInt(2*(i%side)+1-side)*zoom/BigInt(side)
         const dy=BigInt(side-1-2*Math.floor(i/side))*zoom/BigInt(side)
-        const expected=escape(re+dx,im+dy,budget)
+        const detail={}
+        const expected=escape(re+dx,im+dy,budget,detail)
         assert.notEqual(expected,null)
         assert.equal(escape(round(re)+dx,round(im)+dy,budget),expected)
-        assert.equal(api.explorer_retry(side,budget,zoomBits,...center,i)>>>0,expected,'pixel '+i)
+        const sample=api.explorer_retry(side,budget,zoomBits,...center,i)>>>0
+        assert.equal(sample>>>16,expected,'pixel '+i)
+        assert.ok(Math.abs((sample&65535)-(detail.phase??0))<=2,'phase '+i)
         checked++
     }
     for(const i of [side*side,0xffffffff])

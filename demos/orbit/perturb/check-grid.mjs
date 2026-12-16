@@ -16,16 +16,18 @@ const {budget,re,im,zoom,zoomBits}=await home(dir)
 const view=[side,budget,zoomBits,...component(round(re)),...component(round(im))]
 const ranges=side===2048?[[0,8],[side*side/2-4,8],[side*side-8,8]]:[[0,side*side]]
 const samples=ranges.map(([first,length])=>{
-    const expected=[]
+    const expected=[],phases=[]
     for(let i=first;i<first+length;i++){
         const x=i%side,y=Math.floor(i/side)
         const dx=BigInt(2*x+1-side)*zoom/BigInt(side),dy=BigInt(side-2*y-1)*zoom/BigInt(side)
-        const actual=escape(re+dx,im+dy,budget)
+        const detail={}
+        const actual=escape(re+dx,im+dy,budget,detail)
+        phases.push(detail.phase??0)
         assert.notEqual(actual,null)
         assert.equal(escape(round(re)+dx,round(im)+dy,budget),actual)
         expected.push(actual)
     }
-    return {first,length,expected}
+    return {first,length,expected,phases}
 })
 const local=name=>readFileSync(new URL(name,import.meta.url),'utf8')
 const wasm=readFileSync(join(dir,'perturb_reference.wasm'))
@@ -49,7 +51,7 @@ try{
             for(const side of [64,128,256]){
                 const request=view.slice()
                 request[0]=side
-                const fast=await orbit.explorer(request,0,1n,()=>1n,{limit:side*side})
+                const fast=await orbit.previewGrid(request,1n,()=>1n,{limit:side*side})
                 const exact=await control.explorer(request)
                 let pending=0,unresolved=0,checked=0
                 for(let i=0;i<side*side;i++){
@@ -89,6 +91,11 @@ try{
                         interruption=performance.now()-started
                     }
                 }
+                const colourStart=performance.now()
+                const {rgba}=await orbit.colourPreview(resolved.samples,1n,()=>1n)
+                const colourMs=performance.now()-colourStart
+                if(rgba.some(x=>x>>>24!==255))throw Error('incorrect alpha')
+                const bins=new Set(rgba).size
                 const warm=[]
                 for(let j=0;j<3;j++){
                     const begin=performance.now()
@@ -103,27 +110,31 @@ try{
                     warm.push({ms,retryMs:again.retryMs,ticks})
                 }
                 runs.push({side,checked,pending,unresolved,fast:fast.dispatchMs,exact:exact.dispatchMs,windows:exact.windows,
-                    indices,interruption,retryMs:resolved.retryMs,completeMs:resolved.buildMs+resolved.dispatchMs+resolved.retryMs,warm})
+                    indices,interruption,bins,colourMs,retryMs:resolved.retryMs,completeMs:resolved.buildMs+resolved.dispatchMs+resolved.retryMs,warm})
             }
         }finally{control.close()}
         return runs
     }
     if(${mode==='preview'}){
-        for(const {first,length,expected} of samples){
+        for(const {first,length,expected,phases} of samples){
             for(const limit of [length,Math.ceil(length/3)]){
-                const {counts,dispatchMs,buildMs}=await orbit.explorer(view,0,1n,()=>1n,{first,length,limit})
+                const {counts,samples:packed,dispatchMs,buildMs}=await orbit.previewGrid(view,1n,()=>1n,{first,length,limit})
                 const bad=expected.findIndex((x,i)=>counts[i]!==0xffffffff&&counts[i]!==x)
                 if(bad!==-1)throw Error('wrong preview '+(first+bad)+' got '+counts[bad]+' expected '+expected[bad])
                 const pending=counts.filter(x=>x===0xffffffff).length
                 if(counts.length!==length||pending>Math.floor(length/1000))throw Error('incomplete preview '+pending)
-                runs.push({first,length,limit,dispatchMs,buildMs,pending})
+                let phaseError=0
+                for(let i=0;i<length;i++)if(packed[i]!==0xffffffff)
+                    phaseError=Math.max(phaseError,Math.abs((packed[i]&65535)-phases[i]))
+                if(phaseError>2)throw Error('incorrect escape phase '+phaseError)
+                runs.push({first,length,limit,dispatchMs,buildMs,pending,phaseError})
             }
         }
         if(view[0]===2048){
             for(const side of [64,128,256]){
                 const request=view.slice()
                 request[0]=side
-                const {counts,dispatchMs,buildMs}=await orbit.explorer(request,0,1n,()=>1n,{limit:side*side})
+                const {counts,dispatchMs,buildMs}=await orbit.previewGrid(request,1n,()=>1n,{limit:side*side})
                 runs.push({side,dispatchMs,buildMs,pending:counts.filter(x=>x===0xffffffff).length})
             }
         }

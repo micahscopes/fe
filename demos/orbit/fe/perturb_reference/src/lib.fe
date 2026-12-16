@@ -1414,7 +1414,7 @@ pub fn explorer_retry(_ side: u32, _ steps: u32, _ zoom: u32,
         k += 1
         match classify_disk<Magnitude,LimbMul32>(next,radius) {
             Option::Some(Decision::Continue) => { z = next }
-            Option::Some(Decision::Escape) => return k,
+            Option::Some(Decision::Escape) => return smooth_escape(k,preview_digits(next.re),preview_digits(next.im)),
             _ => return PENDING,
         }
     }
@@ -1643,10 +1643,33 @@ fn preview_abs(_ x: [u32;8]) -> u32 {
     if n >= SIGN { zero.wrapping_sub(n) } else { n }
 }
 
+// Keep the certified iteration in the high half and the smooth
+// palette offset 4/|z|² in Q16 in the low half. Colour precision never
+// participates in the escape decision. Zero and PENDING stay distinct.
+fn preview_q26(_ x: [u32;8]) -> u32 {
+    let n = (x[7] << 26) | (x[6] << 13) | x[5]
+    let zero: u32 = 0
+    if n >= SIGN { zero.wrapping_sub(n) } else { n }
+}
+
+fn escape_square(_ x: [u32;8], _ y: [u32;8]) -> u32 {
+    let ax = preview_q26(x)
+    let ay = preview_q26(y)
+    let (sx,_) = LimbMul32::mul_wide(ax,ax)
+    let (sy,_) = LimbMul32::mul_wide(ay,ay)
+    sx+sy
+}
+
+fn smooth_escape(_ count: u32, _ x: [u32;8], _ y: [u32;8]) -> u32 {
+    let divisor = escape_square(x,y) >> 6
+    let phase = if divisor <= 65536 { 65535 } else { 0xffffffff/divisor }
+    (count << 16) | phase
+}
+
 // Each component truncates its coordinate by less than one Q91 unit.
 // Omitted columns contribute < 7 units per product, then the guard
 // loses < 1. Both components together cost < 32 units, one Q86 unit.
-fn preview_count(_ point: OrbitCenter<Magnitude>, _ steps: u32) -> u32 {
+fn preview_sample(_ point: OrbitCenter<Magnitude>, _ steps: u32) -> u32 {
     let a = preview_digits(point.re)
     let b = preview_digits(point.im)
     var x: [u32;8] = [0;8]
@@ -1664,9 +1687,9 @@ fn preview_count(_ point: OrbitCenter<Magnitude>, _ steps: u32) -> u32 {
         let error = if scale == 2 { (hi >> 15)+1 } else { 1 }
         let outer = 16386+error
         let inner = 16382-error
-        if p > outer || q > outer { return i }
+        if p > outer || q > outer { return smooth_escape(i,x,y) }
         let square = p*p+q*q
-        if square > outer*outer { return i }
+        if square > outer*outer { return smooth_escape(i,x,y) }
         if square > inner*inner {
             // Recheck in Q26. With projection included, the norm
             // error is below d units. For d <= 2^26 the squared
@@ -1675,15 +1698,9 @@ fn preview_count(_ point: OrbitCenter<Magnitude>, _ steps: u32) -> u32 {
             let d = 3 + (if scale == 2 { hi >> 2 } else if scale == 1 { hi >> 15 } else { 0 })
             if d > 67108864 { return PENDING }
             let margin = (5*d+63) >> 6
-            let xx = (x[7] << 26) | (x[6] << 13) | x[5]
-            let yy = (y[7] << 26) | (y[6] << 13) | y[5]
-            let zero: u32 = 0
-            let ax = if xx >= SIGN { zero.wrapping_sub(xx) } else { xx }
-            let ay = if yy >= SIGN { zero.wrapping_sub(yy) } else { yy }
-            let (sx,_) = LimbMul32::mul_wide(ax,ax)
-            let (sy,_) = LimbMul32::mul_wide(ay,ay)
-            if sx+sy >= 4194304+margin { return i }
-            if sx+sy+2+margin > 4194304 { return PENDING }
+            let fine = escape_square(x,y)
+            if fine >= 4194304+margin { return smooth_escape(i,x,y) }
+            if fine+2+margin > 4194304 { return PENDING }
         }
         if i == steps { return 0 }
         // Compute the factor before rescaling. At either transition
@@ -1738,7 +1755,7 @@ pub fn explorer_preview() uses (
         let i = first+lane
         let delta = grid_delta(i,side,zoom,shift)
         let result = match header.anchor.fixed().plus(delta.fixed()) {
-            Option::Some(point) => preview_count(point,frame.budget),
+            Option::Some(point) => preview_sample(point,frame.budget),
             Option::None => PENDING,
         }
         dst.store(lane as usize,result)
@@ -1749,11 +1766,19 @@ pub fn explorer_preview() uses (
 #[test]
 fn preview_decisions() {
     let z = OrbitCenter<Magnitude>::zero()
-    assert(preview_count(z,64) == 0)
+    assert(preview_sample(z,64) == 0)
     let one = component(0,0,0,1).value
     let two = component(0,0,0,2).value
-    assert(preview_count(OrbitCenter { re: two, im: z.im },4) == PENDING)
-    assert(preview_count(OrbitCenter { re: one, im: one },4) == 2)
-    assert(preview_count(OrbitCenter { re: one.negated(), im: z.im },32) == 0)
-    assert(preview_count(OrbitCenter { re: two.negated(), im: one },4) == 1)
+    assert(preview_sample(OrbitCenter { re: two, im: z.im },4) == PENDING)
+    assert(preview_sample(OrbitCenter { re: one, im: one },4) >> 16 == 2)
+    assert(preview_sample(OrbitCenter { re: one.negated(), im: z.im },32) == 0)
+    assert(preview_sample(OrbitCenter { re: two.negated(), im: one },4) >> 16 == 1)
 }
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn explorer_lab(_ sample: u32) -> u32 { palette::lab(sample) }
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn explorer_display(_ pixel: u32) -> u32 { palette::display(pixel) }

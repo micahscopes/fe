@@ -1,0 +1,92 @@
+//! The explorer's five shortest OKLCH arcs, OKLab 12:10:10 storage
+//! and display transfer. Signed Q26 throughout, except hue in degrees
+//! times Q26 and a Q16 fractional escape count at the call boundary.
+const UNIT: i64 = 67108864
+
+fn times(_ a: i64, _ b: i64) -> i64 { (a*b)/UNIT }
+fn ratio(_ n: i64, _ d: i64) -> i64 { (n*UNIT)/d }
+fn cube(_ x: i64) -> i64 { times(times(x,x),x) }
+fn clip(_ x: i64) -> i64 { if x < 0 { 0 } else if x > UNIT { UNIT } else { x } }
+
+fn sine(_ degrees: i64) -> i64 {
+    var h = degrees % (360*UNIT)
+    if h > 180*UNIT { h -= 360*UNIT }
+    if h > 90*UNIT { h = 180*UNIT-h }
+    if h < -90*UNIT { h = -180*UNIT-h }
+    let x = h*314159265/18000000000
+    let q = times(x,x)
+    var term = x
+    var sum = x
+    var k: i64 = 2
+    while k <= 12 {
+        term = -times(term,q)/(k*(k+1))
+        sum += term
+        k += 2
+    }
+    sum
+}
+
+fn pack(_ l: i64, _ a: i64, _ b: i64) -> u32 {
+    let light: u32 = ((clip(l)*4095+UNIT/2)/UNIT).downcast().unwrap()
+    let green: u32 = ((a*2048+512*UNIT+UNIT/2)/UNIT).downcast().unwrap()
+    let blue: u32 = ((b*2048+512*UNIT+UNIT/2)/UNIT).downcast().unwrap()
+    light | (green << 12) | (blue << 22)
+}
+
+fn mix(_ start: i64, _ end: i64, _ u: i64) -> i64 {
+    start*UNIT+(end-start)*u
+}
+
+pub(ingot) fn lab(_ sample: u32) -> u32 {
+    if sample == 0 { return pack(ratio(140,1000),ratio(8,1000),ratio(-18,1000)) }
+    assert(sample >> 16 >= 1 && sample >> 16 <= 8192)
+    let lights: [i64;6] = [580,650,780,730,650,580]
+    let chromas: [i64;6] = [215,240,155,142,127,215]
+    // Unwrap 335 to 65 through zero and close the final arc at 275.
+    let hues: [i64;6] = [275,335,425,525,595,635]
+    let phase = (sample & 0xffffff)*5
+    let i = (phase >> 24) as usize
+    let u = ((phase & 0xffffff) as i64)*4
+    let ease = times(times(u,u),3*UNIT-2*u)
+    let l = mix(lights[i],lights[i+1],ease)/1000
+    let chroma = mix(chromas[i],chromas[i+1],ease)/1000
+    let h = mix(hues[i],hues[i+1],ease)
+    pack(l,times(chroma,sine(h+90*UNIT)),times(chroma,sine(h)))
+}
+
+fn root(_ x: i64) -> i64 {
+    let n = x*UNIT
+    var a = UNIT
+    while true {
+        let b = (a+n/a)/2
+        if b >= a { return a }
+        a = b
+    }
+    a
+}
+
+// Square-root sRGB approximation with the linear toe, as in mb2.
+fn channel(_ linear: i64) -> u32 {
+    let x = clip(linear)
+    var t = x*1292/100
+    if x > ratio(31308,10000000) {
+        let a = root(x)
+        let b = root(a)
+        let c = root(b)
+        t = (662002687*a+684122060*b-323583601*c-22541147*x)/1000000000
+    }
+    ((clip(t)*255+UNIT/2)/UNIT).downcast().unwrap()
+}
+
+pub(ingot) fn display(_ pixel: u32) -> u32 {
+    let light = ratio((pixel&4095) as i64,4095)
+    let a = ratio((((pixel >> 12)&1023) as i64)-512,2048)
+    let b = ratio(((pixel >> 22) as i64)-512,2048)
+    let l = cube(light+(396337777*a+215803757*b)/1000000000)
+    let m = cube(light-(105561346*a+63854173*b)/1000000000)
+    let s = cube(light-(89484178*a+1291485548*b)/1000000000)
+    let red = channel((4076741662*l-3307711591*m+230969929*s)/1000000000)
+    let green = channel((-1268438005*l+2609757401*m-341319397*s)/1000000000)
+    let blue = channel((-4196086*l-703418615*m+1707614701*s)/1000000000)
+    0xff000000 | red | (green << 8) | (blue << 16)
+}

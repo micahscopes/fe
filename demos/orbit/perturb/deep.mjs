@@ -1,0 +1,22 @@
+// Export the original home preset from the Fe camera. No test oracle,
+// browser-side orbit arithmetic or reference shader goes into this page.
+import {readFileSync} from 'node:fs'
+import {join} from 'node:path'
+import {wordBinding} from '../../webidl-catalog/word-binding.mjs'
+import {retryBinding} from './retry.mjs'
+import {completion} from './reply.mjs'
+import {home,component,round} from './home-oracle.mjs'
+const dir=process.argv[2]
+const local=name=>readFileSync(new URL(name,import.meta.url),'utf8')
+const {budget,re,im,zoomBits}=await home(dir)
+const preset=[budget,zoomBits,...component(round(re)),...component(round(im))]
+const wasm=readFileSync(join(dir,'perturb_reference.wasm'))
+const manifest=JSON.parse(readFileSync(join(dir,'perturb_reference.manifest.json')))
+const code=readFileSync(join(dir,'explorer_preview.wgsl'),'utf8')
+const load=`${local('../../shapes-const-probe/compact/gpu-host.js')}
+${wordBinding(wasm,manifest,'explorer_frame',completion)}
+${retryBinding(manifest)}
+${local('frame.js')}
+const preset=${JSON.stringify(preset)}
+const create=()=>openOrbit(Uint8Array.from(atob('${wasm.toString('base64')}'),c=>c.charCodeAt(0)),${JSON.stringify(code)},[],true)`
+console.log(local('deep.html').replace('/* LOAD */',()=>load))
