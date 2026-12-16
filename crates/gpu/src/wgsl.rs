@@ -159,7 +159,7 @@ pub fn print_module(m: &Module) -> Result<String, PrintError> {
 }
 
 pub fn print_module_with_stats(m: &Module) -> Result<(String, PrintStats), PrintError> {
-    print_with_entry(m, None)
+    print_with_entry(m, None, RoundForm::Loop)
 }
 
 /// Emit a closed workgroup map followed by a gather at every phase.
@@ -192,12 +192,28 @@ fn checked_exchange(
 }
 
 pub fn emit_exchange(checked: CheckedExchange<'_>) -> Result<String, PrintError> {
-    print_with_entry(checked.module(), Some(checked.entry())).map(|(text, _)| text)
+    emit_exchange_rounds(checked, RoundForm::Loop)
+}
+
+/// Only specialize the phase index. Keep every synchronization, fault
+/// check and publication in the same order in both realizations.
+#[derive(Clone, Copy)]
+pub enum RoundForm {
+    Loop,
+    Unrolled,
+}
+
+pub fn emit_exchange_rounds(
+    checked: CheckedExchange<'_>,
+    form: RoundForm,
+) -> Result<String, PrintError> {
+    print_with_entry(checked.module(), Some(checked.entry()), form).map(|(text, _)| text)
 }
 
 fn print_with_entry(
     m: &Module,
     exchange: Option<ExchangeEntry>,
+    form: RoundForm,
 ) -> Result<(String, PrintStats), PrintError> {
     let mut names = std::collections::HashSet::new();
     if exchange.is_some() {
@@ -309,13 +325,13 @@ fn print_with_entry(
         p.stage_entry(stage, &mut out)?;
     }
     if let Some(entry) = exchange {
-        p.exchange_entry(entry, &mut out);
+        p.exchange_entry(entry, form, &mut out);
     }
     Ok((out, p.stats))
 }
 
 impl<'m> Printer<'m> {
-    fn exchange_entry(&self, entry: ExchangeEntry, out: &mut String) {
+    fn exchange_entry(&self, entry: ExchangeEntry, form: RoundForm, out: &mut String) {
         let ExchangeEntry {
             root,
             rounds,
@@ -437,9 +453,25 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
     return;
   }}
 {layout}
-  var live = true;
-  for (var phase = 0u; phase < {rounds}u; phase++) {{
-    var ports: array<u32, 4>;
+  var live = true;"#
+        )
+        .unwrap();
+        let copies = match form {
+            RoundForm::Loop => 1,
+            RoundForm::Unrolled => rounds,
+        };
+        for phase in 0..copies {
+            match form {
+                RoundForm::Loop => writeln!(
+                    out,
+                    "  for (var phase = 0u; phase < {rounds}u; phase++) {{"
+                ),
+                RoundForm::Unrolled => writeln!(out, "  {{\n    let phase={phase}u;"),
+            }
+            .unwrap();
+            writeln!(
+                out,
+                r#"    var ports: array<u32, 4>;
     if live {{
       ports = {kernel}({args}phase, lane, a, b);
       {check}
@@ -456,8 +488,13 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
       b = scratch[{offset}ports[3]];
     }}
     workgroupBarrier();
-  }}
-  if live {{
+  }}"#
+            )
+            .unwrap();
+        }
+        writeln!(
+            out,
+            r#"  if live {{
     tile_out[tile_dest] = a;
     tile_out[tile_dest + (64u << digit_pos)] = b;
   }} else if lane == 0u {{

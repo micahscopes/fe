@@ -394,10 +394,32 @@ fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> (Vec<u32>, Vec
                     db, large, 22, count, 256, start,
                 ).unwrap();
                 common::naga_roundtrip(&fixed).unwrap();
+                let specialized = fe_gpu::lower::lower_table_with(
+                    db,
+                    large,
+                    22,
+                    count,
+                    256,
+                    fe_gpu::exchange::TableHeader::At(start),
+                    |checked| {
+                        fe_gpu::wgsl::emit_exchange_rounds(
+                            checked,
+                            fe_gpu::wgsl::RoundForm::Unrolled,
+                        )
+                    },
+                )
+                .unwrap();
+                common::naga_roundtrip(&specialized).unwrap();
+                assert_eq!(specialized.matches("workgroupBarrier();").count(), 14);
                 if let Some(dir) = output.as_ref() {
                     std::fs::create_dir_all(dir).unwrap();
                     let file = format!("placed-{count}-{start}.wgsl");
                     std::fs::write(dir.join(file), fixed).unwrap();
+                    std::fs::write(
+                        dir.join(format!("unrolled-{count}-{start}.wgsl")),
+                        specialized,
+                    )
+                    .unwrap();
                 }
             }
         } else {
@@ -879,11 +901,25 @@ pub fn early(_ step: u32, _ lane: u32, _ a: u32, _ b: u32) -> [u32; 4] {
         let matching = device::run_stage(&fixed, &separate, 1, 1, true);
         assert_eq!(matching.status, Some(0));
         assert_eq!(matching.output, good.output);
+        let unrolled = |header| {
+            lower_table_with(db, f, 9, 4, 256, header, |checked| {
+                fe_gpu::wgsl::emit_exchange_rounds(checked, fe_gpu::wgsl::RoundForm::Unrolled)
+            })
+            .unwrap()
+        };
+        let expanded = unrolled(TableHeader::At(2));
+        let expanded_inline = unrolled(TableHeader::Inline);
+        let replay = device::run_stage(&expanded, &separate, 1, 1, true);
+        assert_eq!(replay.status, matching.status);
+        assert_eq!(replay.output, matching.output);
         // Position 1 is valid for the dynamic kernel but wrong here.
         separate.get_mut(&3).unwrap()[0] = 1;
         let stale = device::run_stage(&fixed, &separate, 1, 1, true);
         assert_eq!(stale.status, Some(FaultKind::IndexOutOfBounds.code()));
         assert_eq!(stale.output, separate[&1]);
+        let rejected = device::run_stage(&expanded, &separate, 1, 1, true);
+        assert_eq!(rejected.status, stale.status);
+        assert_eq!(rejected.output, stale.output);
         separate.get_mut(&3).unwrap()[0] = 3;
         let invalid = device::run_stage(&split, &separate, 1, 1, true);
         assert_eq!(invalid.status, Some(FaultKind::IndexOutOfBounds.code()));
@@ -896,6 +932,9 @@ pub fn early(_ step: u32, _ lane: u32, _ a: u32, _ b: u32) -> [u32; 4] {
             ]);
             let run = device::run_stage(&shader, &buffers, 1, 1, true);
             assert_eq!(run.status, Some(FaultKind::AssertFailed.code()));
+            let replay = device::run_stage(&expanded_inline, &buffers, 1, 1, true);
+            assert_eq!(replay.status, run.status);
+            assert_eq!(replay.output, run.output);
             for (i, value) in run.output.iter().enumerate() {
                 let expected = if i as u32 % 4 == bad {
                     POISON
