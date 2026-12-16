@@ -218,3 +218,52 @@ static_assert(layout_choice(1,10) == 0)
 static_assert(layout_choice(10,1) == 3)
 #[unsafe(export)]
 pub fn shared_digits() -> u32 { BALANCED }
+
+// A run of k private exchanges needs 2^k pairs owned by each
+// invocation. Scan the binary words once, retaining all ties for
+// the fewest shared exchanges. Two controls retain all exchanges
+// or keep adjacent pairs of layers together.
+struct LocalMenu { n: usize, words: [u32;6] }
+impl core::Copy for LocalMenu {}
+const fn local_menu(_ width: u32, _ threads: u32) -> LocalMenu {
+    let pairs = 1 << (width-1)
+    assert(threads > 0 && pairs % threads == 0)
+    let capacity = pairs / threads
+    var menu = LocalMenu { n: 2, words: [0;6] }
+    var best: u32 = 0
+    var mask: u32 = 0
+    while mask < pairs {
+        var run: u32 = 1
+        var count: u32 = 0
+        var bits = mask
+        while bits != 0 && run <= capacity {
+            if bits & 1 == 0 { run = 1 }
+            else {
+                count += 1
+                run *= 2
+            }
+            bits = bits >> 1
+        }
+        if run <= capacity && count >= best {
+            if count > best {
+                menu.n = 2
+                best = count
+            }
+            // Count ties even when an intermediate optimum has many.
+            if menu.n < 6 { menu.words[menu.n] = mask }
+            menu.n += 1
+        }
+        mask += 1
+    }
+    assert(menu.n <= 6 && capacity >= 2)
+    var bit: u32 = 0
+    while bit+1 < width {
+        menu.words[1] = menu.words[1] | (1 << bit)
+        bit += 2
+    }
+    menu
+}
+const LOCAL: LocalMenu = local_menu(11,256)
+static_assert(LOCAL.n == 6)
+#[unsafe(export)]
+pub fn local_cuts(_ index: u32) -> u32 { LOCAL.words[index as usize] }

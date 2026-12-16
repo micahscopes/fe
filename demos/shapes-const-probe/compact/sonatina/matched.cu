@@ -189,9 +189,10 @@ int main(int argc, char **argv) try {
 #ifdef NTT_LARGE
   if (argc != 2 && argc != 3)
     throw std::runtime_error("expected EXPANDED_DIR [COMPACT_DIR] or "
-                             "(--selected|--placements) COMPACT_DIR");
+                             "(--selected|--placements|--private) COMPACT_DIR");
   const bool selected = std::string(argv[1]) == "--selected";
-  const bool placed = std::string(argv[1]) == "--placements";
+  const bool local = std::string(argv[1]) == "--private";
+  const bool placed = local || std::string(argv[1]) == "--placements";
   if ((selected || placed) && argc != 3)
     throw std::runtime_error("expected a compact directory");
 #else
@@ -214,10 +215,14 @@ int main(int argc, char **argv) try {
     Layout layout(dir, compact);
     tables.push_back(layout.device);
     if (placed) {
-      for (unsigned digit : {0, 1, 2, 3, 5, 11}) {
-        auto path = dir + "/low-" + std::to_string(digit);
+      const std::vector<unsigned> digits =
+          local ? std::vector<unsigned>{0, 1, 2, 3, 4, 5}
+                : std::vector<unsigned>{0, 1, 2, 3, 5, 11};
+      for (unsigned digit : digits) {
+        auto label = (local ? "private-" : "low-") + std::to_string(digit);
+        auto path = dir + "/" + label;
         std::ifstream control(path + "/selected-plan");
-        methods.push_back({"low-" + std::to_string(digit) + "-"});
+        methods.push_back({label + "-"});
         methods.back().load(path, control, layout);
         if (!(control >> std::ws).eof() || methods.back().passes.size() != 2)
           throw std::runtime_error("invalid placement control");

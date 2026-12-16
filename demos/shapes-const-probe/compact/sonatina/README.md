@@ -693,3 +693,45 @@ counts addresses. These estimates are not hardware counters. The model
 was added after the sweep. Equal weights tie r = 1 and 2. Preferring fewer
 load sectors breaks that tie. The model misses the differences among r >= 3.
 The search currently fixes the cover before considering placement.
+
+### Invocation-private cuts
+
+For a pass of width 11 there are 1024 pairs and 256 invocations. A run
+of k private exchanges requires 2^k pairs per invocation. Each output
+inserts one local digit. If the top bit now belongs to a thread, the
+next pair needs two owners and the exchange must be shared. Otherwise
+the inserted digit stays local and selects one of the thread's results.
+Sonatina 631d8e5c checks this condition before forwarding values and
+alternates scratch banks by shared exchange count. Publishing an
+intermediate copy leaves that choice intact.
+
+Fe enumerates 1024 masks. The builder independently routes the actual
+2048 slots per layer and finds 504 legal masks, four of them with seven
+private exchanges. Run with fresh compact artifacts as above.
+
+```sh
+node large/place.mjs "$COMPACT" "$EMIT_PASS" --private
+for i in 1 2 3 4; do
+    gpu-run --exclusive --timeout 100 "$OUT/matched" --private "$COMPACT" \
+        > "$LOGS/matched-$i.log" 2> "$LOGS/passes-$i.log" || exit 1
+done
+python3 matched-report.py "$LOGS" --private
+python3 large/pass-report.py "$LOGS/passes-1.log" --private
+```
+
+| Group widths per pass | Barriers | Registers by pass | Graph µs |
+| --- | ---: | --- | ---: |
+| Eleven singles | 10 | 34, 43 | 194.448 |
+| Five pairs then one | 5 | 46, 48 | 196.544 |
+| 3 + 3 + 3 + 2 | 3 | 47, 48 | 198.096 |
+| 3 + 3 + 2 + 3 | 3 | 47, 48 | 197.120 |
+| 3 + 2 + 3 + 3 | 3 | 46, 48 | 197.984 |
+| 2 + 3 + 3 + 3 | 3 | 48, 48 | 197.360 |
+
+RTX 5090, median of 168 measured samples each, sppark 67.408 µs.
+Both passes use the same cut mask here. The control is byte-identical
+to the two-digit placement. It won all four runs. The most aggressive
+masks cut shared loads and stores from 80 each to 24 each per thread
+per pass in PTX, but changed ownership and register allocation too.
+Keep the control as default. Minimizing barriers alone misranks these
+candidates.

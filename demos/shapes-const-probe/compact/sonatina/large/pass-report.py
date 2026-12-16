@@ -6,6 +6,10 @@ from sys import argv
 if not __debug__:
     raise SystemExit('Assertions required')
 names = [f'low-{r}-11+11' for r in (0, 1, 2, 3, 5, 11)]
+if argv[2:] == ['--private']:
+    names = [f'private-{n}-11+11' for n in range(6)]
+elif argv[2:]:
+    raise SystemExit('Expected LOG [--private]')
 data = {name: [] for name in names}
 lines = [s.split() for s in Path(argv[1]).read_text().splitlines() if s.startswith('pass ')]
 assert len(lines) == 36 * len(names)
