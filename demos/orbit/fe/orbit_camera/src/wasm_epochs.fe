@@ -86,14 +86,18 @@ fn current_completions_require_the_exact_pending_result() {
 
 // Bound the number of dispatches as well as each dispatch's work.
 // The fixed cost of preparing a reference can exceed the entire target.
-// Even then, allow at most two bands per full-sized tile, plus a tail.
+// A full tile has 143360 pixels. On a busy view a half tile can still
+// block the next request for hundreds of milliseconds. Limit subdivision
+// to eight pieces. A larger target amortizes setup in cheap regions.
+const INTERACTIVE_US: u64 = 150000
+const MAX_PIECES: u32 = 8
 #[cfg(target = "wasm")]
 #[unsafe(export)]
 pub fn orbit_gpu_rows(_ rows: u32, _ elapsed_us: u64, _ capacity: u32) -> u32 {
     assert(capacity > 0 && capacity <= 4096 && rows <= capacity)
     if rows == 0 { return capacity }
-    let proposed = ingot::bands::adjust_rows(rows, elapsed_us, ingot::jobs::GPU_TARGET_US, capacity)
-    let floor = (capacity + 1) / 2
+    let proposed = ingot::bands::adjust_rows(rows, elapsed_us, INTERACTIVE_US, capacity)
+    let floor = (capacity + MAX_PIECES - 1) / MAX_PIECES
     if proposed < floor { floor } else { proposed }
 }
 
@@ -103,15 +107,18 @@ fn adaptive_gpu_rows() {
     assert(orbit_gpu_rows(0, 0, 80) == 80)
     assert(orbit_gpu_rows(57, 0, 80) == 57)
     assert(orbit_gpu_rows(57, 1, 80) == 80)
-    assert(orbit_gpu_rows(57, 24000, 80) == 57)
-    assert(orbit_gpu_rows(57, 0xffffffffffffffff, 80) == 40)
+    assert(orbit_gpu_rows(57, 150000, 80) == 57)
+    assert(orbit_gpu_rows(57, 0xffffffffffffffff, 80) == 29)
     assert(orbit_gpu_rows(1, 48000, 1) == 1)
-    assert(orbit_gpu_rows(41, 48000, 81) == 41)
+    assert(orbit_gpu_rows(11, 480000, 81) == 11)
     var rows: u32 = 80
     for _i in 0..32 {
-        rows = orbit_gpu_rows(rows, 45000, 80)
-        assert(rows >= 40 && rows <= 80)
+        rows = orbit_gpu_rows(rows, 450000, 80)
+        assert(rows >= 10 && rows <= 80)
     }
+    assert(rows == 10)
+    for _i in 0..8 { rows = orbit_gpu_rows(rows, 1000, 80) }
+    assert(rows == 80)
 }
 
 #[cfg(target = "wasm")]

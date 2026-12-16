@@ -1,10 +1,12 @@
 import {wordBinding} from '../../webidl-catalog/word-binding.mjs'
-// Emit a browser probe. Hold the Wasm producer, host and all inputs fixed.
-// Only the two compiled packet readers differ. Never ship the timing hooks.
+// Compare two packet readers or vary band partition with a single shader.
+// Keep the timing hooks out of the shipped host.
 import {readFileSync} from 'node:fs'
 import {createHash} from 'node:crypto'
 const [module,...paths]=process.argv.slice(2)
-if(paths.length!==2)throw Error('Expected Wasm and two orbit_pixels.wgsl files')
+const bands=paths.length===2&&paths[1]==='--bands'
+if(bands)paths.pop()
+if(!bands&&paths.length!==2)throw Error('Expected Wasm, shader and either another shader or --bands')
 const bytes=readFileSync(module)
 const manifest=JSON.parse(readFileSync(module.replace(/\.wasm$/,'.manifest.json')))
 const shaders=paths.map(path=>readFileSync(path,'utf8'))
@@ -35,13 +37,15 @@ hook('        if(words[n]!==sentinel',`
         const gpu=Number(end-begin)/1e6
         if(words[n]!==sentinel`)
 hook('return {width,height,counts','return {gpu,width,height,counts')
-console.log(`async()=>{
+const prefix=`async()=>{
 ${local('../../shapes-const-probe/compact/gpu-host.js')}
 ${wordBinding(bytes,manifest,'orbit_frame')}
 ${code}
 const wasm=Uint8Array.from(atob('${bytes.toString('base64')}'),c=>c.charCodeAt(0))
 const shaders=${JSON.stringify(shaders)}
-const devices=[], setup=[], samples=[]
+const hashes=${JSON.stringify(hashes)}
+`
+const readers=`const devices=[], setup=[], samples=[]
 try {
     for(const source of shaders){
         const t=performance.now()
@@ -66,6 +70,6 @@ try {
             if(pair>=0)samples.push({view,pair,reader,gpu,wall,prefix,retries})
         }
     }
-    return {vendor,architecture,hashes:${JSON.stringify(hashes)},setup,views,samples}
-}finally{for(const d of devices)d.close()}
-}`)
+    return {vendor,architecture,hashes,setup,views,samples}
+}finally{for(const d of devices)d.close()}`
+console.log(prefix+(bands?local('time-bands.js'):readers)+'\n}')

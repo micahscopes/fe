@@ -11,9 +11,11 @@ Generate the shaders with `FE_GPU_OUT_DIR="$out" cargo test -p fe-gpu --test orb
 
 The camera exports allocate nonzero 64-bit epochs, reject late replies and pace the next band. The browser retains the epoch as a BigInt. A submitted promise retains its epoch and first row. An accepted readback advances the band cursor. Only a completely assembled layer may replace the canvas. The GPU work cannot be withdrawn once submitted.
 
-The frame producer caps each dispatch at 143,360 pixels. A 24 ms target is advisory. Preparing a fresh reference for every band has a fixed cost, so the Fe controller permits at most twice the normal number of dispatches per level. A shortened final band may be smaller. A different partition can change reference orbits and retries. Pixel coordinates and certified escape counts must stay invariant.
+The frame producer caps each dispatch at 143,360 pixels. The first band uses the full capacity. Subsequent requests target 150 ms per band, including host work. Fe scales the previous row count by at most a factor of two in either direction. A floor of one eighth of capacity bounds the number of dispatches even when the reference alone is expensive. A shortened final band may be smaller. A different partition can change reference orbits and retries. Pixel coordinates and certified escape counts must stay invariant.
 
-In a secure desktop WebGPU context, evaluate check-epochs.js and call `await checkEpochs(html)` with the exported page text. This disposable iframe renders at 1792 × 1280, zooms and resets while a readback is pending. It checks the reset image digest and displayed generations. The timings include host work. Resume latency runs from the injected reset until the next render starts. It excludes time to display the next frame.
+In a secure desktop WebGPU context, evaluate check-epochs.js and call `await checkEpochs(html)` with the exported page text. This disposable iframe renders at 1792 × 1280, zooms and resets while a readback is pending. It checks the reset image digest and displayed generations. The timings include host work. The probe interrupts the band containing row 520. It measures reset to map completion, next render start and first replacement canvas write separately. The last measure excludes browser compositing. Pass true as the second argument to interrupt the fade instead.
+
+For a fixed-area comparison, run `node demos/orbit/perturb/time-packet.mjs "$out/perturb_reference.wasm" "$out/orbit_pixels.wgsl" --bands > probe.js`. Evaluate the emitted function in a WebGPU browser with timestamp queries. Each sample processes 40 rows in pieces of 40, 20, 10 or 5 rows. Compare maxWall for interruption cost and wall for total time. The latter includes the extra timestamp read. All partitions must match the unsplit counts and colours. The two test areas have different escape rates.
 
 
 For a settling view the GPU blurs the coarse image horizontally and vertically. Fe computes fade progress over 160 ms. The browser reuses GPU buffers for the preview and sharp pixels until the last readback or cancellation. The submission snapshot contains the submitted and current 64-bit epochs, low words first. Fe checks the ticket again after readback. Reduced motion skips the fade. A view already at target resolution goes straight to sharp pixels.
@@ -67,3 +69,5 @@ Run `node check-dispatch.mjs <artifact-directory>` to compare the emitted
 routes, binding access and dispatch counts against the four WGSL files.
 The extra workgroup exercises the shaders' bounds checks. Empty or
 oversized launches and unknown operations must emit no commands.
+
+Run `node check-pacing.mjs <path-to-orbit_camera.wasm> 150000 8` here to check the shipped row controller across timer boundaries. Its target applies to subsequent bands. The first full band and coarse preview can exceed it.
