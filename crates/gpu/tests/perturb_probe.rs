@@ -6,7 +6,7 @@ use ::common::{InputDb, compilation::Target};
 use common::{find_func, out_dir, wgsl_roundtrip, with_source};
 use driver::{DriverDataBase, init_ingot};
 use fe_gpu::gir::{FaultKind, Val};
-use fe_gpu::interp::{EvalError, run};
+use fe_gpu::interp::{Dispatch, EvalError, StageState, run, run_dispatch};
 use fe_gpu::lower::{LowerDiag, Lowered, lower_function};
 use hir::hir_def::{HirIngot, TopLevelMod};
 use salsa::Setter;
@@ -143,6 +143,35 @@ fn probe_controls() {
     );
 }
 
+// Independent packet literals. At c = 1 the exact iterates are 1, 2, 5.
+// One complete edge must rebase and escape at 3. A partial edge is invalid.
+fn check_packet(stage: &Lowered) {
+    const EMPTY: u32 = 0xdead_beef;
+    let header = [1, 1, 3, 96, 0, 0, 0, 1, 0, 0, 0, 0];
+    let edge = [0, 0, 0, 1, 0, 0, 0, 0, 0];
+    for count in 0..=edge.len() {
+        let input = [header.as_slice(), &edge[..count]].concat();
+        let mut state = StageState {
+            buffers: [(0, input), (1, vec![EMPTY; 2])].into(),
+            global_x: 0,
+        };
+        let dispatch = run_dispatch(&stage.module, stage.root, &mut state, 2).unwrap();
+        if count == 0 || count == edge.len() {
+            assert_eq!(dispatch, Dispatch::Completed);
+            assert_eq!(state.buffers[&1], [3, EMPTY]);
+        } else {
+            assert_eq!(
+                dispatch,
+                Dispatch::Faulted {
+                    code: FaultKind::AssertFailed.code(),
+                    invocation: 0,
+                }
+            );
+            assert_eq!(state.buffers[&1], [EMPTY; 2]);
+        }
+    }
+}
+
 #[test]
 fn perturb_probe() {
     probe_controls();
@@ -160,6 +189,7 @@ fn perturb_probe() {
         !init_ingot(&mut db, &url),
         "ingot loading reported diagnostics"
     );
+    driver::generation::prepare_ingots(&mut db, std::slice::from_ref(&url)).unwrap();
     let ingot = db
         .workspace()
         .containing_ingot(&db, url.clone())
@@ -189,6 +219,7 @@ fn perturb_probe() {
     }
 
     let stage = lower(&db, ingot.root_mod(&db), "orbit_pixels").expect("frame stage");
+    check_packet(&stage);
     let (code, _) = wgsl_roundtrip(&stage.module);
     if let Some(dir) = out_dir() {
         std::fs::write(dir.join("orbit_pixels.wgsl"), &code).unwrap();
@@ -198,6 +229,7 @@ fn perturb_probe() {
     let consumer = db
         .workspace()
         .touch(&mut db, consumer_url, Some(PIXEL_CONSUMER.into()));
+    driver::generation::prepare_ingots(&mut db, std::slice::from_ref(&url)).unwrap();
     let module = db.top_mod(consumer);
     let diagnostics = db.run_on_top_mod(module);
     assert!(

@@ -1,5 +1,6 @@
 //! Checked reference samples, perturbation and direct retry for exact dyadic coordinates.
 use core::Copy
+use ingot::packet::{Geometry, Header, Edge, Walk}
 use structure::{LimbMul32, MulWide32}
 use ingot::words::{self, Limbs, Words}
 
@@ -853,11 +854,11 @@ fn direct_pixel_retry() uses (arithmetic: RootArithmetic) {
 // A trusted frame packet binds the coordinate scale to its exact prefix.
 // Four header words (width, height, budget, half-pixel exponent), then
 // the anchor and one (center, incoming defect) per step. z0 is exact zero.
-const HEADER: usize = 12
-const STRIDE: usize = 2 * COMPONENT_WORDS + 1
+const HEADER: usize = Header::WORDS
+const STRIDE: usize = Edge::WORDS
 const PENDING: u32 = 0xffffffff
 
-fn component(_ a: u32, _ b: u32, _ c: u32, _ d: u32) -> Real {
+pub(ingot) fn component(_ a: u32, _ b: u32, _ c: u32, _ d: u32) -> Real {
     match Real::from_scaled(d >= SIGN, [a,b,c,d & 0x7fffffff]) {
         Option::Some(r) => r,
         Option::None => {
@@ -895,11 +896,20 @@ fn offset(_ i: u32, _ w: u32, _ h: u32, _ exponent: u32) -> Complex {
 }
 
 #[cfg(target = "wasm")]
-fn send_component(_ r: Real) uses (log: mut std::wasm::Log) {
-    let words = r.scaled_magnitude()
-    for i in 0..3 { std::wasm::log_u64(words[i] as u64) }
-    let tag: u32 = if r.negative() { SIGN } else { 0 }
-    std::wasm::log_u64((words[3] | tag) as u64)
+#[unsafe(export)]
+pub fn orbit_packet_words(_ count: u32) -> u32 {
+    assert(count <= 512)
+    (HEADER + STRIDE * (count as usize)).downcast().unwrap()
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_packet_steps(_ length: u32) -> u32 {
+    let n = length as usize
+    assert(n >= HEADER && (n - HEADER) % STRIDE == 0)
+    let count = (n - HEADER) / STRIDE
+    assert(count <= MAX_STEPS)
+    count.downcast().unwrap()
 }
 
 #[cfg(target = "wasm")]
@@ -910,12 +920,7 @@ pub fn orbit_frame(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32,
     assert(w > 0 && w <= 8192 && h > 0 && h <= 8192 && exponent <= 96)
     assert(steps <= 512)
     let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h0) }
-    std::wasm::log_u64(w as u64)
-    std::wasm::log_u64(h as u64)
-    std::wasm::log_u64(steps as u64)
-    std::wasm::log_u64(exponent as u64)
-    send_component(anchor.re)
-    send_component(anchor.im)
+    emit_view(w,h,steps,exponent,anchor)
     stream_centers(anchor.fixed(),steps)
 }
 
@@ -935,9 +940,9 @@ fn stream_centers(
         }
         // Avoid following a diverging center into huge canceling terms.
         if next.re.magnitude().at(3) > 2 || next.im.magnitude().at(3) > 2 { return }
-        send_component(Real { value: next.re })
-        send_component(Real { value: next.im })
-        std::wasm::log_u64(defect as u64)
+        let center = Complex { re: Real { value: next.re }, im: Real { value: next.im } }
+        let edge = Edge { center, defect }
+        edge.put()
         current = next
         i += 1
     }
@@ -966,11 +971,6 @@ pub fn orbit_colour(_ count: u32) -> u32 {
     render::palette(count)
 }
 
-#[cfg(target = "gpu")]
-fn read_component(_ at: usize) -> Real uses (src: std::gpu::ReadBuffer<0,u32>) {
-    component(src.load(at),src.load(at+1),src.load(at+2),src.load(at+3))
-}
-
 // Stream the shared reference. No per-lane copy of the 513 sample array.
 #[cfg(target = "gpu")]
 fn follow_packet<M: MulWide32>(_ delta: OrbitCenter<Magnitude>, _ steps: u32) -> u32
@@ -987,13 +987,14 @@ fn follow_packet<M: MulWide32>(_ delta: OrbitCenter<Magnitude>, _ steps: u32) ->
         var point = zero
         var defect: u32 = 0
         if at < src.len() {
-            point = Complex { re: read_component(at), im: read_component(at+4) }.fixed()
-            defect = src.load(at+8)
+            let edge = Edge::take(at)
+            point = edge.center.fixed()
+            defect = edge.defect
         } else if at == src.len() {
             // Change origin exactly once. For the zero reference the
             // difference is the current center, and the parameter offset
             // is the pixel itself. No rounding or change to the radius.
-            let anchor = Complex { re: read_component(4), im: read_component(8) }.fixed()
+            let anchor = Header::take(0).anchor.fixed()
             shift = match anchor.plus(delta) {
                 Option::Some(value) => value,
                 Option::None => return PENDING,
@@ -1036,13 +1037,12 @@ pub fn orbit_pixels() uses (
     at: std::gpu::Invocation, src: std::gpu::ReadBuffer<0,u32>,
     dst: mut std::gpu::WriteBuffer<1,u32>,
 ) {
-    let w = src.load(0)
-    let h = src.load(1)
-    let steps = src.load(2)
+    let frame = Geometry::take(0)
+    let steps = frame.budget
     let i = at.global_x()
     assert(src.len() >= HEADER && (src.len()-HEADER)%STRIDE == 0 && steps <= 512)
-    if i < w*h {
-        let delta = offset(i,w,h,src.load(3))
+    if i < frame.width*frame.height {
+        let delta = offset(i,frame.width,frame.height,frame.exponent)
         dst.store(i as usize, follow_packet<LimbMul32>(delta.fixed(),steps))
     }
 }
@@ -1053,13 +1053,10 @@ pub fn orbit_focus(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32,
     _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h0: u32, _ i: u32,
 ) uses (log: mut std::wasm::Log) {
     let delta = offset(i,w,h,exponent)
-    std::wasm::log_u64(w as u64)
-    std::wasm::log_u64(h as u64)
-    std::wasm::log_u64(steps as u64)
     let next = if exponent < 96 { exponent+1 } else { exponent }
-    std::wasm::log_u64(next as u64)
-    send_component(component(a,b,c,d).plus(delta.re).unwrap())
-    send_component(component(e,f,g,h0).plus(delta.im).unwrap())
+    let point = Complex { re: component(a,b,c,d).plus(delta.re).unwrap(),
+        im: component(e,f,g,h0).plus(delta.im).unwrap() }
+    emit_view(w,h,steps,next,point)
 }
 
 // Refinement doubles both dimensions and halves pixel spacing. Camera
@@ -1078,12 +1075,9 @@ pub fn orbit_level(_ target: u32, _ exponent: u32) -> u32 {
 fn emit_view(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32, _ point: Complex)
     uses (log: mut std::wasm::Log)
 {
-    std::wasm::log_u64(w as u64)
-    std::wasm::log_u64(h as u64)
-    std::wasm::log_u64(steps as u64)
-    std::wasm::log_u64(exponent as u64)
-    send_component(point.re)
-    send_component(point.im)
+    let geometry = Geometry { width: w, height: h, budget: steps, exponent }
+    let header = Header { geometry, anchor: point }
+    header.put()
 }
 
 #[cfg(target = "wasm")]

@@ -1,0 +1,91 @@
+//! One record order for the streamed Wasm log and random-access GPU reads.
+use core::derive::Derive
+use core::meta::{Code, Expr, Init, Item, Pat, Type, construct, empty, field, field_binding, field_count, field_type, ident_of, push_init, type_pat}
+use std::gpu::ReadBuffer
+use std::wasm::{Log, log_u64}
+use ingot::{Complex, Real, component}
+
+pub(ingot) trait Walk {
+    const WORDS: usize
+    fn put(self) uses (log: mut Log)
+    fn take(_ at: usize) -> Self uses (src: ReadBuffer<0, u32>)
+}
+
+impl Walk for u32 {
+    const WORDS: usize = 1
+    fn put(self) uses (log: mut Log) { log_u64(self as u64) }
+    fn take(_ at: usize) -> Self uses (src: ReadBuffer<0, u32>) { src.load(at) }
+}
+
+// Traverse fields in declaration order in both directions. Each field's
+// own Walk instance accounts for its full width.
+struct RecordWalk {}
+impl Derive<trait Walk> for RecordWalk {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let base = ident_of(b"at")
+        let pat: Code<Pat> = type_pat(ty, 0)
+        var writes: Code<Expr> = quote { () }
+        var reads: Code<Init> = empty<Init>()
+        var offset: Code<Expr> = quote { 0 }
+        var i: usize = 0
+        while i < field_count(ty) {
+            let value: Code<Expr> = field_binding(field(ty, i), 0)
+            writes = quote { { ${writes}
+                ${value}.put()
+            } }
+            let member = field_type(field(ty, i))
+            reads = push_init(reads, quote { Walk::take(${base} + ${offset}) })
+            offset = quote { ${offset} + <${member} as Walk>::WORDS }
+            i += 1
+        }
+        let record: Code<Expr> = construct(ty, reads)
+        quote {
+            const WORDS: usize = ${offset}
+            fn put(self) uses (log: mut Log) {
+                let ${pat} = self
+                ${writes}
+            }
+            fn take(_ ${base}: usize) -> Self uses (src: ReadBuffer<0, u32>) { ${record} }
+        }
+    }
+}
+
+struct Component { lo: u32, mid: u32, hi: u32, tagged: u32 }
+impl Walk for Component with (RecordWalk)
+
+impl Walk for Real {
+    const WORDS: usize = Component::WORDS
+    fn put(self) uses (log: mut Log) {
+        let bits = self.scaled_magnitude()
+        let sign: u32 = if self.negative() { 0x80000000 } else { 0 }
+        let value = Component { lo: bits[0], mid: bits[1], hi: bits[2], tagged: bits[3] | sign }
+        value.put()
+    }
+    fn take(_ at: usize) -> Self uses (src: ReadBuffer<0, u32>) {
+        let value = Component::take(at)
+        component(value.lo, value.mid, value.hi, value.tagged)
+    }
+}
+
+impl Walk for Complex with (RecordWalk)
+
+pub(ingot) struct Geometry {
+    pub width: u32,
+    pub height: u32,
+    pub budget: u32,
+    pub exponent: u32,
+}
+impl Walk for Geometry with (RecordWalk)
+
+pub(ingot) struct Header {
+    pub geometry: Geometry,
+    pub anchor: Complex,
+}
+pub(ingot) struct Edge {
+    pub center: Complex,
+    pub defect: u32,
+}
+impl Walk for Header with (RecordWalk)
+impl Walk for Edge with (RecordWalk)
+
+static_assert(Header::WORDS == 12 && Edge::WORDS == 9)

@@ -19,3 +19,9 @@ In a secure desktop WebGPU context, evaluate check-epochs.js and call `await che
 For a settling view the GPU blurs the coarse image horizontally and vertically. Fe computes fade progress over 160 ms. The browser reuses GPU buffers for the preview and sharp pixels until the last readback or cancellation. The submission snapshot contains the submitted and current 64-bit epochs, low words first. Fe checks the ticket again after readback. Reduced motion skips the fade. A view already at target resolution goes straight to sharp pixels.
 
 With motion enabled, `await checkEpochs(html,true)` interrupts the first fade readback of a zoom. Verify that no full-size image from the cancelled view is painted and both completed fades run from 0 to 255.
+
+## Packet layout
+
+The Fe declaration in ../fe/perturb_reference/src/packet.fe defines the payload. RecordWalk generates the word count, the sequential Wasm writer and the indexed GPU reader in field order. Each field supplies its own width. The signed real representation is the leaf conversion. Geometry is the header prefix. An edge carries its incoming local defect, distinct from the accumulated enclosure radius.
+
+The browser asks the Wasm producer for prefix lengths. To compare with an earlier module, run `node demos/orbit/perturb/check-packet.mjs CURRENT.wasm PREVIOUS.wasm`. This exercises the previous byte contract, including deliberately asymmetric limbs and truncated extents. The grouped Fe tests check the derived reader against independently specified words. The Rust perturb_probe prepares generated declarations before diagnostics and checks whole, empty and partial edges in the GPU interpreter.

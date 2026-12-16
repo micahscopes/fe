@@ -107,9 +107,10 @@ async function openOrbit(wasm, code, preview=[]) {
         const request = [...view]
         packet=[]
         fe.orbit_frame(...request)
-        const [width,height,budget] = packet
+        const [width,height,budget] = request
         const n=width*height
-        const input=Uint32Array.from(packet.slice(0,12+9*maxPrefix))
+        const prefix=Math.min(fe.orbit_packet_steps(packet.length),maxPrefix)
+        const input=Uint32Array.from(packet.slice(0,fe.orbit_packet_words(prefix)))
         const size=4*(n+1)
         const sentinel=0xdeadbeef
         const src=buffer(input.byteLength,U.STORAGE|U.COPY_DST)
@@ -149,7 +150,7 @@ async function openOrbit(wasm, code, preview=[]) {
             if(counts[i]>budget) throw Error('Unresolved pixel '+i)
             colours[i]=palette[counts[i]]
         }
-        return {width,height,counts,colours,retries,prefix:(input.length-12)/9}
+        return {width,height,counts,colours,retries,prefix}
         } finally {
             for(const b of [src,dst,status,read])host.GPUBuffer_destroy(b)
         }

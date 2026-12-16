@@ -1,8 +1,8 @@
 //! Bounded wire law for three Orbit edges. The ninth word is the incoming
 //! defect of the center, independent of the accumulated enclosure radius.
 #![cfg(target = "wasm")]
-use core::derive::Derive
-use core::meta::{Code, Expr, Init, Item, Pat, Type, construct, empty, field, field_binding, field_count, push_init, type_pat}
+use ingot::packet::{Edge, Header, Walk}
+use std::gpu::ReadBuffer
 use ingot::{Complex, Real, RootArithmetic, build}
 use std::wasm::Log
 
@@ -19,68 +19,14 @@ impl Log for Cursor {
     }
 }
 
-trait Walk {
-    fn put(self) uses (cursor: mut Cursor)
-    fn take() -> Self uses (cursor: mut Cursor)
+impl ReadBuffer<0, u32> for Cursor {
+    fn load(self, _ index: usize) -> u32 { self.words[index] }
+    fn len(self) -> usize { self.at }
 }
 
-impl Walk for u32 {
-    fn put(self) uses (cursor: mut Cursor) {
-        cursor.words[cursor.at] = self
-        cursor.at += 1
-    }
-
-    fn take() -> Self uses (cursor: mut Cursor) {
-        let value = cursor.words[cursor.at]
-        cursor.at += 1
-        value
-    }
-}
-
-// Traverse fields in declaration order in both directions. Each field's
-// own Walk instance accounts for its full width.
-struct RecordWalk {}
-impl Derive<trait Walk> for RecordWalk {
-    const fn derive(_ ty: Type) -> Code<Item> {
-        let pat: Code<Pat> = type_pat(ty, 0)
-        var writes: Code<Expr> = quote { () }
-        var reads: Code<Init> = empty<Init>()
-        var i: usize = 0
-        while i < field_count(ty) {
-            let value: Code<Expr> = field_binding(field(ty, i), 0)
-            writes = quote { { ${writes}
-                ${value}.put()
-            } }
-            reads = push_init(reads, quote { Walk::take() })
-            i += 1
-        }
-        let record: Code<Expr> = construct(ty, reads)
-        quote {
-            fn put(self) uses (cursor: mut Cursor) {
-                let ${pat} = self
-                ${writes}
-            }
-            fn take() -> Self uses (cursor: mut Cursor) { ${record} }
-        }
-    }
-}
-
-struct Component { lo: u32, mid: u32, hi: u32, tagged: u32 }
-struct Edge { re: Component, im: Component, defect: u32 }
-impl Walk for Component with (RecordWalk)
-impl Walk for Edge with (RecordWalk)
-
-fn pack(_ value: Real) -> Component {
-    let bits = value.scaled_magnitude()
-    let sign: u32 = if value.negative() { 0x80000000 } else { 0 }
-    Component { lo: bits[0], mid: bits[1], hi: bits[2], tagged: bits[3] | sign }
-}
-
-fn check_component(_ wire: Component, _ value: Real) {
-    let bits = value.scaled_magnitude()
-    assert(wire.lo == bits[0] && wire.mid == bits[1] && wire.hi == bits[2])
-    assert((wire.tagged & 0x7fffffff) == bits[3])
-    assert((wire.tagged >= 0x80000000) == value.negative())
+fn check_component(_ wire: Real, _ value: Real) {
+    assert(wire.negative() == value.negative())
+    for i in 0..4 { assert(wire.scaled_magnitude()[i] == value.scaled_magnitude()[i]) }
 }
 
 #[cfg(target = "wasm")]
@@ -100,20 +46,18 @@ fn orbit_sample_traversal() uses (arithmetic: RootArithmetic) {
     var c = Cursor { words: [0xffffffff; 39], at: 12 }
     for i in 0..3 {
         let point = orbit.sample(i+1).unwrap().center
-        let edge = Edge { re: pack(point.re), im: pack(point.im), defect: orbit.incoming_defect(i+1).unwrap() }
-        with (Cursor = mut c) { edge.put() }
+        let edge = Edge { center: point, defect: orbit.incoming_defect(i+1).unwrap() }
+        with (Log = mut c) { edge.put() }
         assert(c.at == 12 + 9*(i+1))
     }
     for i in 0..12 { assert(c.words[i] == 0xffffffff) }
     for i in 0..27 { assert(c.words[12+i] == expected[i]) }
-    c.at = 12
     for i in 0..3 {
-        let edge = with (Cursor = mut c) { Edge::take() }
+        let edge = with (ReadBuffer<0, u32> = c) { Edge::take(12 + 9*i) }
         let point = orbit.sample(i+1).unwrap().center
-        check_component(edge.re, point.re)
-        check_component(edge.im, point.im)
+        check_component(edge.center.re, point.re)
+        check_component(edge.center.im, point.im)
         assert(edge.defect == orbit.incoming_defect(i+1).unwrap())
-        assert(c.at == 12 + 9*(i+1))
     }
     // Check the actual streamed packet, including its header, in this test.
     var packet = Cursor { words: [0; 39], at: 0 }
@@ -124,6 +68,11 @@ fn orbit_sample_traversal() uses (arithmetic: RootArithmetic) {
     let header: [u32; 12] = [17,23,3,96,0x01234567,0x89abcdef,0x10002468,0x80000001,
         0x00023456,0xcafebeef,0x20001357,0]
     assert(packet.at == 39)
+    let decoded = with (ReadBuffer<0, u32> = packet) { Header::take(0) }
+    assert(decoded.geometry.width == 17 && decoded.geometry.height == 23)
+    assert(decoded.geometry.budget == 3 && decoded.geometry.exponent == 96)
+    check_component(decoded.anchor.re, anchor.re)
+    check_component(decoded.anchor.im, anchor.im)
     for i in 0..12 { assert(packet.words[i] == header[i]) }
     for i in 12..39 { assert(packet.words[i] == c.words[i]) }
 
@@ -131,16 +80,15 @@ fn orbit_sample_traversal() uses (arithmetic: RootArithmetic) {
     // remaining high bits with a synthetic edge and a zero-step header.
     let re = Real::from_scaled(false, [1,2,3,0x76543210]).unwrap()
     let im = Real::from_scaled(true, [5,6,7,0x12345678]).unwrap()
-    let wide = Edge { re: pack(re), im: pack(im), defect: 0xfedcba98 }
+    let wide = Edge { center: Complex { re, im }, defect: 0xfedcba98 }
     let words: [u32; 9] = [1,2,3,0x76543210,5,6,7,0x92345678,0xfedcba98]
     c.at = 30
-    with (Cursor = mut c) { wide.put() }
+    with (Log = mut c) { wide.put() }
     assert(c.at == 39)
     for i in 0..9 { assert(c.words[30+i] == words[i]) }
-    c.at = 30
-    let decoded = with (Cursor = mut c) { Edge::take() }
-    check_component(decoded.re, re)
-    check_component(decoded.im, im)
+    let decoded = with (ReadBuffer<0, u32> = c) { Edge::take(30) }
+    check_component(decoded.center.re, re)
+    check_component(decoded.center.im, im)
     assert(decoded.defect == 0xfedcba98 && c.at == 39)
     packet.at = 0
     with (Log = mut packet) {
@@ -149,4 +97,14 @@ fn orbit_sample_traversal() uses (arithmetic: RootArithmetic) {
     assert(packet.at == 12)
     assert(packet.words[0] == 17 && packet.words[1] == 23 && packet.words[2] == 0 && packet.words[3] == 96)
     for i in 0..8 { assert(packet.words[4+i] == words[i]) }
+}
+
+#[test]
+fn packet_extents() {
+    for i in 0..513 {
+        let n: u32 = i.downcast_truncate()
+        let width = ingot::orbit_packet_words(n)
+        assert(width == 12 + 9*n)
+        assert(ingot::orbit_packet_steps(width) == n)
+    }
 }
