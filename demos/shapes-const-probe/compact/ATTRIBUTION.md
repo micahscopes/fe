@@ -970,3 +970,37 @@ tile in the first, middle and final rounds. On the RTX 5090 the two
 and 209.568 µs for 13 barriers, ABBA, ten measured transforms per
 process. All five shader files of the experimental variant matched
 the subsequent compiler output byte for byte. No meaningful speedup.
+
+### Register exchange after range analysis
+
+On the RTX 5090, repeat the route series above using the post-760ffcbc37
+matrix export. Keep the compact Wasm and private passes identical. Use
+the spv_probe + route_probe runner with multi-subgroup support. Prepare
+the baseline by placing the compiler's selected-expanded shaders under
+the names expected by the fe policy. In Bash, reuse run_series above.
+
+```bash
+mkdir -p "$LOGS/shared"
+cp "$DIR"/*.wgsl "$LOGS/shared/"
+for i in 0 9; do
+    cp "$DIR/selected-expanded-4-$i.wgsl" "$LOGS/shared/placed-4-$i.wgsl"
+done
+for mode in direct8 direct4 stripe8; do
+    node route_probe.mjs "$WASM" "$DIR" "$LOGS/$mode" "$mode" unroll
+done
+run_series fresh shared direct8 direct4 stripe8 stripe8 direct4 direct8 shared
+python3 route_report.py "$LOGS" fresh
+```
+
+| Cooperative geometry | GPU µs first | GPU µs reverse | pooled GPU µs | pooled host ms |
+|---|---:|---:|---:|---:|
+| Shared, four tiles | 209.888 | 209.904 | 209.888 | 12.5854 |
+| Direct, eight subgroups | 207.600 | 207.712 | 207.616 | 13.1005 |
+| Direct, four subgroups | 217.808 | 217.776 | 217.808 | 13.6227 |
+| Staged, eight subgroups | 212.384 | 212.640 | 212.576 | 12.2964 |
+
+All blocks passed full dense validation. Each reports ten measured
+4M transforms with Fe-selected product mask 5. The direct eight-subgroup
+diagnostic saves 1.1% device time. Its geometry and shuffle implementation
+change together. The comparison cannot isolate barrier latency. No
+host improvement established. Keep the portable shared path as default.

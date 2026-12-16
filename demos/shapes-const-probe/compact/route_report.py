@@ -13,17 +13,28 @@ def resident_samples(base, err, rows):
 
 
 root = Path(sys.argv[1])
-for series, prefix in [('stripe', ''), ('rounds', 'unroll'), ('sharedrounds', ''), ('routehold', '')]:
+series_list = [('stripe', ''), ('rounds', 'unroll'), ('sharedrounds', ''), ('routehold', '')]
+if sys.argv[2:]:
+    assert sys.argv[2:] == ['fresh']
+    series_list = [('fresh', '')]
+for series, prefix in series_list:
     modes = ['rankgpu'] + [prefix + name for name in ('direct4','stripe4','direct8','stripe8')]
     if series == 'sharedrounds':
         modes = ['rankgpu', 'unrollshared', 'unrolldirect4']
     if series == 'routehold':
         modes = ['cuda', 'unrolldirect8', 'rankgpu']
+    if series == 'fresh':
+        modes = ['shared', 'direct8', 'direct4', 'stripe8']
     runs = defaultdict(list)
     for i, mode in enumerate(modes + modes[::-1], 1):
         base = root / f'{series}-{i}-{mode}'
         err = base.with_suffix('.err').read_text()
         rows = base.with_suffix('.log').read_text().splitlines()
+        if series == 'fresh':
+            assert err.count('cooperative=true extended=true') == 2
+            assert err.count('validated fe ') == 6
+            assert 'mixed22 2 dense verified 4194304' in err
+            assert ('checked placed-4-0' in err) == (mode == 'shared')
         if mode == 'cuda':
             assert 'NVIDIA GeForce RTX 5090 CUDA' in err
             timed = [row.split() for row in rows if row.startswith('4194304 NN ')]
