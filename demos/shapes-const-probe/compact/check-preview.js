@@ -15,8 +15,13 @@ const checkPreview = async html=>{
  frame.style.width=w+'px';await sleep(100)
  for(const opt of el('select').options){
  const productPanel=el('#product')
- if(productPanel.hidden||productPanel.querySelectorAll('tbody tr').length!==4||
-     !productPanel.querySelector('.chosen')?.textContent.includes('442'))throw Error('product choice')
+ const products=[...productPanel.querySelectorAll('tbody tr')]
+ const prices=products.map(row=>Number(row.dataset.productNs))
+ const winner=prices.indexOf(Math.min(...prices))
+ if(productPanel.hidden||products.length!==4||prices.some(n=>!Number.isSafeInteger(n)||n<=0)||
+    products.some((row,i)=>row.classList.contains('chosen')!==(i===winner)||
+        row.cells[2].textContent!==Math.round(prices[i]/1000)+' µs'+(i===winner?' (chosen)':'')))
+     throw Error('product choice')
  productPanel.open=true
  if(productPanel.scrollWidth>productPanel.clientWidth+1)throw Error('product overflow')
  const prior=[el('[aria-current]').textContent,el('input').value]

@@ -870,3 +870,85 @@ fn returned_table_argument_stops_at_nested_call() {
         assert_eq!(m.functions[f].locals.len(), usize::from(nested));
     }
 }
+
+#[test]
+fn flattened_transfer_skips_only_the_inner_continuation() {
+    // Specialization removes the only branch targeting the inner block.
+    // Splicing it into the parent exposes Leave(0) before a stale fault.
+    let mut m = Module::default();
+    let f = m.add_function(Function {
+        name: "route".into(),
+        params: vec![],
+        ret: Some(Ty::U32),
+        locals: vec![local("result", Ty::U32)],
+        body: vec![
+            Stmt::Block {
+                body: vec![
+                    Stmt::Block {
+                        body: vec![
+                            set(0, c(42)),
+                            Stmt::If {
+                                cond: Expr::ConstBool(true),
+                                then: vec![Stmt::Leave(1)],
+                                els: vec![Stmt::Leave(0)],
+                            },
+                        ],
+                    },
+                    Stmt::Fault(17),
+                ],
+            },
+            Stmt::Return(Some(l(0))),
+        ],
+    });
+    let before = run(&m, f, vec![]).unwrap().ret;
+    assert_eq!(before, Some(Val::U32(42)));
+    crate::simplify::simplify_function(&mut m.functions[f]);
+    assert_eq!(run(&m, f, vec![]).unwrap().ret, before);
+    assert_eq!(m.functions[f].body, [set(0, c(42)), Stmt::Return(Some(l(0)))]);
+    assert!(!m.may_fault()[f]);
+    naga_roundtrip(&print_module(&m).unwrap()).unwrap();
+}
+
+#[test]
+fn flattened_transfer_preserves_dynamic_fault_and_loop_targets() {
+    let mut m = Module::default();
+    let f = m.add_function(Function {
+        name: "walk".into(),
+        params: vec![Param { name: "limit".into(), ty: Ty::U32, by_ref: false }],
+        ret: Some(Ty::U32),
+        locals: vec![local("i", Ty::U32)],
+        body: vec![
+            Stmt::Loop {
+                body: vec![
+                    set(0, add(l(0), c(1))),
+                    Stmt::If {
+                        cond: eq(p(0), c(0)),
+                        then: vec![Stmt::Fault(50)],
+                        els: vec![],
+                    },
+                    Stmt::If {
+                        cond: lt(l(0), p(0)),
+                        then: vec![Stmt::Block { body: vec![Stmt::Continue] }, Stmt::Fault(17)],
+                        els: vec![],
+                    },
+                    Stmt::Block { body: vec![Stmt::Break] },
+                    Stmt::Fault(18),
+                ],
+            },
+            Stmt::Return(Some(l(0))),
+        ],
+    });
+    let check = |m: &Module| {
+        assert_eq!(run(m, f, vec![Val::U32(0)]), Err(EvalError::Fault(50)));
+        for x in 1..5 {
+            assert_eq!(run(m, f, vec![Val::U32(x)]).unwrap().ret, Some(Val::U32(x)));
+        }
+    };
+    check(&m);
+    crate::simplify::simplify_function(&mut m.functions[f]);
+    check(&m);
+    let text = print_module(&m).unwrap();
+    assert!(text.contains("fault = 50u;"));
+    assert!(!text.contains("fault = 17u;") && !text.contains("fault = 18u;"));
+    naga_roundtrip(&text).unwrap();
+}

@@ -2476,7 +2476,7 @@ static_assert(!finish_product(product_routes(31, 10, 7), 10).score.feasible)
 // Median GPU nanoseconds for a complete dispatch of 65 cyclic products.
 // Each row identifies both forward representations. Never infer component
 // prices from these observations, or mix them with the 65,536-point NTT.
-pub const PRODUCT_NS: [u32; 4] = [484509, 463290, 461326, 442029]
+pub const PRODUCT_NS: [u32; 4] = [485111, 464051, 462388, 442991]
 pub const PRODUCT_MODES: [[u32; 3]; 4] = [CC, MC, CM, MM]
 pub const PRODUCT_WORDS: u32 = 65*16
 

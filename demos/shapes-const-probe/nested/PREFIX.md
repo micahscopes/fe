@@ -301,16 +301,17 @@ warmup pair and alternates the next 24 pairs across three inputs.
 
 | Slab AMD RDNA 3, 4,096 rows | GPU µs F/R | Wall ms F/R |
 |---|---:|---:|
-| Retained | 163.31 / 163.01 | 3.30 / 2.95 |
-| Boundary and resume | 186.71 / 185.79 | 6.25 / 5.50 |
+| Retained | 163.73 / 163.55 | 3.60 / 3.30 |
+| Boundary and resume | 187.09 / 187.09 | 7.00 / 6.05 |
 
 SCAN_NS uses rounded forward GPU medians for this batch size. The
-reverse order is a separate check. Both runs favor retention in all
-pairs. This tests a choice between these two implementations only.
+reverse order is a separate check. Retention won 48 of 48 GPU pairs
+and 47 of 48 wall pairs. This tests a choice between these two implementations only.
 
 The checker replays the emitted route tables with ordered lists and
 binds the measurements to exact shader hashes. Lean checks the ordered
 block and resumed definitions in the free monoid. Neither check proves
-the backend. In particular the boundary shader currently contains
-unreachable continuation text after an unconditional break. The
-execution checks establish which output words actually reach storage.
+the backend. The GPU regression also counts calls after the generated
+blocks have been flattened. Each split shader has just one half of the
+scan. The fused shader has both. These measurements use the reduced
+boundary shader and include no samples from the earlier emission.

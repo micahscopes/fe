@@ -21,7 +21,6 @@ pub fn simplify_function(f: &mut Function) {
 /// that calls one is kept even when its target is never read.
 pub fn simplify_function_with(f: &mut Function, writers: &HashSet<FuncId>) {
     fold_literal_branches(&mut f.body);
-    strip_tails(&mut f.body);
     flatten_blocks(&mut f.body);
     prune_impossible_guards(&mut f.body);
     if projection::project(f) {
@@ -143,10 +142,7 @@ fn fold_literal_branches(body: &mut Vec<Stmt>) {
             }
         }
         // A selected transfer may now precede the old continuation.
-        if matches!(
-            body.last(),
-            Some(Stmt::Break | Stmt::Continue | Stmt::Leave(_) | Stmt::Return(_) | Stmt::Fault(_))
-        ) {
+        if ends_sequence(body) {
             break;
         }
     }
@@ -215,26 +211,6 @@ fn strip_tail_continue(body: &mut Vec<Stmt>) {
     }
 }
 
-fn strip_tails(body: &mut [Stmt]) {
-    for s in body.iter_mut() {
-        match s {
-            Stmt::If { then, els, .. } => {
-                strip_tails(then);
-                strip_tails(els);
-            }
-            Stmt::Loop { body } => {
-                strip_tails(body);
-                strip_tail_continue(body);
-            }
-            Stmt::Block { body } => {
-                strip_tails(body);
-                strip_tail_leave(body);
-            }
-            _ => {}
-        }
-    }
-}
-
 /// Does `body` contain a `Leave` that leaves the block `depth` blocks out?
 fn leaves_target(body: &[Stmt], depth: u32) -> bool {
     body.iter().any(|s| match s {
@@ -262,6 +238,15 @@ fn shift_leaves(body: &mut [Stmt], depth: u32) {
     }
 }
 
+// Only a direct transfer ends this sequence. A transfer inside an
+// unflattened block or loop can target that frame and fall through here.
+fn ends_sequence(body: &[Stmt]) -> bool {
+    matches!(
+        body.last(),
+        Some(Stmt::Break | Stmt::Continue | Stmt::Leave(_) | Stmt::Return(_) | Stmt::Fault(_))
+    )
+}
+
 fn flatten_blocks(body: &mut Vec<Stmt>) {
     let old = std::mem::take(body);
     for mut s in old {
@@ -270,7 +255,16 @@ fn flatten_blocks(body: &mut Vec<Stmt>) {
                 flatten_blocks(then);
                 flatten_blocks(els);
             }
-            Stmt::Loop { body } | Stmt::Block { body } => flatten_blocks(body),
+            // Process tails after splicing children. A shifted Leave(1)
+            // can now be the final Leave(0) of this block.
+            Stmt::Loop { body } => {
+                flatten_blocks(body);
+                strip_tail_continue(body);
+            }
+            Stmt::Block { body } => {
+                flatten_blocks(body);
+                strip_tail_leave(body);
+            }
             _ => {}
         }
         if let Stmt::Block { body: inner } = &mut s
@@ -279,6 +273,9 @@ fn flatten_blocks(body: &mut Vec<Stmt>) {
             let mut inner = std::mem::take(inner);
             shift_leaves(&mut inner, 0);
             body.extend(inner);
+            if ends_sequence(body) {
+                break;
+            }
             continue;
         }
         body.push(s);

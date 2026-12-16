@@ -1531,6 +1531,10 @@ fn scan_publication() {
         let f = find_func(&db, ingot.root_mod(&db), name).unwrap();
         let entry = lower_function(&db, f).unwrap_or_else(|e| panic!("{name}: {e}"));
         let (wgsl, _) = wgsl_roundtrip(&entry.module);
+        // Only the fused entry may contain both halves. A flattened
+        // block used to leave the resume call after a WGSL break.
+        let calls = if name == "scan_saved" { 2 } else { 1 };
+        assert_eq!(wgsl.matches(" = routed_steps(").count(), calls, "{name}");
         let mut want = expected.to_vec();
         want.push(POISON);
         let buffers = BTreeMap::from([(0, input.to_vec()), (1, vec![POISON; want.len()])]);

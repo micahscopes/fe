@@ -837,7 +837,7 @@ const fn scan_publication(_ demand: Demand, _ words: u32, _ prices: [u32;2]) -> 
 // on AMD RDNA 3, including both passes of the boundary route.
 const BLOCK_CUT: usize = layout::block_cut<4>(layout::FOUR,4)
 static_assert(BLOCK_CUT > 0 && BLOCK_CUT < 4)
-const SCAN_NS: [u32;2] = [163307,186711]
+const SCAN_NS: [u32;2] = [163727,187092]
 const LATE_SCAN: usize = scan_publication(combine(SNAPSHOT,SNAPSHOT),16,SCAN_NS)
 const EARLY_SCAN: usize = scan_publication(combine(SNAPSHOT,BEFORE_NEXT),16,SCAN_NS)
 static_assert(LATE_SCAN == 0 && EARLY_SCAN == 1)
