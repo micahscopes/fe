@@ -1921,6 +1921,9 @@ module.exports = grammar({
     record_pattern: $ => prec(3, seq(
       $._pattern_path,
       optional(field('type_arguments', $.generic_arg_list)),
+      // A quoted record can still be a pattern after the scanner has
+      // marked the brace for the competing record expression.
+      optional($._record_brace_before_block),
       '{',
       sepTrailing($._record_pattern_field_element, ','),
       '}',
