@@ -275,9 +275,16 @@ fn main() {
         let read = buf(size + 768, BufferUsages::COPY_DST | BufferUsages::MAP_READ);
         let joint = placed && !pricing;
         let mut packed_layout = None;
-        let from_fe = cfg!(spv_probe) && joint && std::env::args().nth(5).as_deref() == Some("fe");
+        let policy = std::env::args().nth(5);
+        let select_rounds = policy.as_deref() == Some("fe-rounds");
+        assert!(!select_rounds || (cfg!(spv_probe) && joint));
+        let from_fe =
+            cfg!(spv_probe) && joint && (select_rounds || policy.as_deref() == Some("fe"));
+        let mut round_form = None;
         let mut products = 0u32;
-        let command = if from_fe {
+        let command = if select_rounds {
+            0xfffffff2u32
+        } else if from_fe {
             0xfffffff3u32
         } else if joint {
             0xfffffff4u32
@@ -318,6 +325,17 @@ fn main() {
             if joint {
                 let mut packed = u32::from_le_bytes(view[8..12].try_into().unwrap());
                 if from_fe {
+                    if select_rounds {
+                        assert_eq!(packed >> 30, 3, "missing round selection");
+                        let form = if packed & 0x2000_0000 != 0 {
+                            "expanded"
+                        } else {
+                            "loop"
+                        };
+                        round_form = Some(form);
+                        eprintln!("{name} Fe rounds {form}");
+                        packed &= !0x6000_0000;
+                    }
                     assert_eq!(packed >> 31, 1, "missing native product plan");
                     products = (packed >> 16) & 0x7fff;
                     packed &= 0xffff;
@@ -550,7 +568,10 @@ fn main() {
                 for (index, (&width, &tiles)) in steps.iter().zip(&counts).enumerate() {
                     let file = match (use_variants, width) {
                         (true, _) if !generated => format!("edge-{tiles}-{begin}-{width}"),
-                        (true, 7) if placed => format!("placed-{tiles}-{begin}"),
+                        (true, 7) if placed => match round_form {
+                            Some(form) => format!("selected-{form}-{tiles}-{begin}"),
+                            None => format!("placed-{tiles}-{begin}"),
+                        },
                         (_, 7) => format!("shared_tile{tiles}"),
                         (true, _) => format!("pass{begin:02}"),
                         _ => "shared22".to_string(),

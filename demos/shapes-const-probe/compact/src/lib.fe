@@ -653,6 +653,34 @@ const PRODUCT_PRICES: [[u32; 4]; 4] = [
 ]
 const PRODUCTS22: u32 = product_plan(PLACED22, 3, PRODUCT_PRICES)
 
+// These whole-program medians apply only to the measured combination
+// of cover, placement and arithmetic. The reversed blocks are held out.
+// A target with no evidence or no expansion budget keeps the loop.
+const fn expand_rounds(_ placed: [u32; 3], _ products: u32, _ copies: usize, _ ns: [u32; 2]) -> bool {
+    if placed[0] != 17879 || placed[1] != 36 || products != 5 { return false }
+    let form = cheapest(2, |i: usize| {
+        if i == 0 || copies >= 7 { measured_offer(ns[i]) } else { measured_offer(0) }
+    })
+    form == 1
+}
+
+const ROUND_NS: [u32; 2] = [256784, 220480]
+const EXPAND22: bool = expand_rounds(PLACED22, PRODUCTS22, 7, ROUND_NS)
+
+#[test]
+fn round_selection() {
+    let layout: [u32; 3] = [17879,36,0]
+    assert(expand_rounds(layout, 5, 7, ROUND_NS))
+    assert(!expand_rounds(layout, 5, 6, ROUND_NS))
+    assert(!expand_rounds(layout, 0, 7, ROUND_NS))
+    assert(!expand_rounds([17879,9,0], 5, 7, ROUND_NS))
+    assert(!expand_rounds([2367,36,0], 5, 7, ROUND_NS))
+    assert(!expand_rounds(layout, 5, 7, [1,2]))
+    assert(!expand_rounds(layout, 5, 7, [1,1]))
+    assert(!expand_rounds(layout, 5, 7, [0,0]))
+    assert(!expand_rounds(layout, 5, 7, [1,0]))
+}
+
 #[test]
 fn product_plan_laws() {
     let p: [u32; 3] = [17879, 36, 1]
@@ -1096,11 +1124,19 @@ fn dispatch<const D: usize, const TAIL: bool>(_ layers: [Layer; D], _ canonical:
     let root = K::from_rep(canonical)
     // Opt-in layout setup. Word zero is reused for the first layer
     // index only after the host has read the physical tile count.
-    let layout = (op == 0xfffffff3 || op == 0xfffffff5 || op == 0xfffffff4) && D == 22
-    if layout && i == 0 {
-        dst.store(0, if op == 0xfffffff3 { 0x80000000 | (PRODUCTS22 << 16) | PLACED22[1] }
-            else if op == 0xfffffff4 { PLACED22[1] } else { TILES22 })
-        dst.store(n+1, native_word)
+    var layout = false
+    if D == 22 {
+        layout = op == 0xfffffff2 || op == 0xfffffff3 || op == 0xfffffff5 || op == 0xfffffff4
+        if layout && i == 0 {
+            // f2 adds a format bit and the round decision above the product
+            // mask. A 32-bit cover holds at most ten complete 3-bit passes.
+            dst.store(0, if op == 0xfffffff2 {
+                let form: u32 = if EXPAND22 { 0xe0000000 } else { 0xc0000000 }
+                form | (PRODUCTS22 << 16) | PLACED22[1]
+            } else if op == 0xfffffff3 { 0x80000000 | (PRODUCTS22 << 16) | PLACED22[1] }
+                else if op == 0xfffffff4 { PLACED22[1] } else { TILES22 })
+            dst.store(n+1, native_word)
+        }
     }
     if op >= 0xfffffff6 && op < 0xfffffffc {
         assert(D == 16 || (D == 22 && (op == 0xfffffff8 || op == 0xfffffff6)))

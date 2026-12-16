@@ -883,3 +883,47 @@ authorized lane and the same placement, barriers, status and guards.
 The shapes_matrix test exports unrolled-COUNT-START.wgsl alongside
 placed-COUNT-START.wgsl. The wrapper expansion needs no subgroup
 features and can be compared byte for byte to the shared control.
+
+### Selecting the exchange loop in Fe
+
+The native diagnostic can ask Fe to choose the round form by using
+`fe-rounds` instead of `fe` with the same spv_probe build. Use a fresh
+shapes_matrix export. The route_probe option is unnecessary here.
+The experiment targets the measured RTX 5090 configuration only.
+
+```sh
+for policy in fe fe-rounds fe-rounds fe; do
+    gpu-run -- "$BENCH" "$DIR" native poll placed-auto "$policy" || exit 1
+done
+```
+
+The CTFE input ROUND_NS uses only the first sharedrounds blocks
+(256784 ns loop, 220480 ns expanded). The held-out reverse blocks
+measured 257536 and 220464 ns. The prices are for the entire cover,
+four tiles at both exchanges and native product mask 5. The planner
+falls back to the loop for a different composition or an expansion
+budget below seven copies. The budget limits generated code. It is
+independent of hardware subgroup support.
+
+Setup command 0xfffffff2 returns the original cover, tile counts and
+product mask. In word zero bits 31 and 30 identify this format and
+bit 29 selects expansion. The exporter interprets this setup to name
+the selected artifact at each measured position. The resident host
+executes the same setup and loads the matching geometry and form.
+Keep the manifest and shaders from the same trusted export. The
+descriptor checks geometry and cannot authenticate a renamed body.
+The older 0xfffffff3 product-only request remains available.
+
+The compiler test changes just prices, then just expansion budget, in
+one database. Each reselects the loop without changing placement or
+product choices. Withdrawing the long-cover prices changes both pass
+positions and tile counts, also selecting loops. Restoring the source
+recovers the original recipe. The browser setup uses a separate size
+guard and has no 4M selection dependency.
+
+The final matched run above measured 257.424 µs for fe and 220.912 µs
+for fe-rounds on the GPU. Both host medians rounded to 12.392 ms.
+Twenty samples per policy excluded warmup and the dense check.
+Both selected WGSL exchange files matched the earlier shared unroll
+diagnostic byte for byte. The experimental native SPIR-V product
+substitution remains common to the two runs.

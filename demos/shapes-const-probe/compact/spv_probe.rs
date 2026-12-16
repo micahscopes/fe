@@ -133,7 +133,7 @@ pub fn compile(d: &Device, text: &str, planned: bool) -> ComputePipeline {
     let mode = std::env::args().nth(5).unwrap();
     let cooperative = text.contains("fn large_round(");
     let extended = match mode.as_str() {
-        "fe" => planned,
+        "fe" | "fe-rounds" => planned,
         "extended" => true,
         "limbs" => false,
         "cooperative" => cooperative,

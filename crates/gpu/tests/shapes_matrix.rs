@@ -252,7 +252,9 @@ fn nested_products() {
 // The setup invocation that publishes the GPU plan also determines
 // which specializations to export. Interpret only lane zero. Its root
 // table writes still need a full-size destination.
-fn selected_stages(setup: &Lowered) -> (Vec<u32>, Vec<(u32, u32)>) {
+type NativeChoice = (Vec<u32>, Vec<(u32, u32)>, bool);
+
+fn selected_stages(setup: &Lowered) -> NativeChoice {
     let n = 1 << 22;
     let mut state = StageState {
         buffers: BTreeMap::from([
@@ -282,6 +284,16 @@ fn selected_stages(setup: &Lowered) -> (Vec<u32>, Vec<(u32, u32)>) {
     assert_eq!(products >> 31, 1);
     let mask = (products >> 16) & 0x7fff;
     assert_eq!(mask, if (word, packed) == (17879, 36) { 5 } else { 0 });
+    state.buffers.get_mut(&2).unwrap()[0] = 0xffff_fff2;
+    state.buffers.get_mut(&1).unwrap().fill(POISON);
+    assert_eq!(
+        run_dispatch(&setup.module, setup.root, &mut state, 1).unwrap(),
+        Dispatch::Completed
+    );
+    let rounds = state.buffers[&1][0];
+    assert_eq!(state.buffers[&1][n + 1], word);
+    assert_eq!(rounds & !0x2000_0000, products | 0x4000_0000);
+    let expanded = rounds & 0x2000_0000 != 0;
     let mut stages = Vec::new();
     let mut start = 0;
     while word != 0 {
@@ -299,7 +311,7 @@ fn selected_stages(setup: &Lowered) -> (Vec<u32>, Vec<(u32, u32)>) {
     }
     assert_eq!(start, 22);
     assert_eq!(packed, 0);
-    (tiles, stages)
+    (tiles, stages, expanded)
 }
 
 #[test]
@@ -323,6 +335,25 @@ fn compact_ntt() {
         .get(&db, &url.join("src/lib.fe").unwrap())
         .unwrap();
     let source = file.text(&db).clone();
+    // Change just the round price, then withdraw the expansion budget.
+    // Neither may change the cover, tile positions or arithmetic.
+    assert!(original.2);
+    for (needle, replacement) in [
+        ("[256784, 220480]", "[1, 2]"),
+        ("PRODUCTS22, 7, ROUND_NS", "PRODUCTS22, 6, ROUND_NS"),
+    ] {
+        let changed = source.replacen(needle, replacement, 1);
+        assert_ne!(changed, source);
+        file.set_text(&mut db).to(changed);
+        driver::generation::prepare_ingots(&mut db, std::slice::from_ref(&url)).unwrap();
+        let ingot = db.workspace().containing_ingot(&db, url.clone()).unwrap();
+        let top = ingot.root_mod(&db);
+        let setup = lower_function(&db, find_func(&db, top, "mixed22").unwrap()).unwrap();
+        let (tiles, stages, expanded) = selected_stages(&setup);
+        assert_eq!(tiles, original.0);
+        assert_eq!(stages, original.1);
+        assert!(!expanded);
+    }
     let edited = source.replacen(
         "let ns = rows[i][1]",
         "let ns = if depth == 22 && rows[i][0] >> 12 != 0 { 0 } else { rows[i][1] }",
@@ -335,6 +366,7 @@ fn compact_ntt() {
     assert_ne!(original.0, alternate.0);
     assert_ne!(original.1, alternate.1);
     assert!(alternate.1.len() <= 4);
+    assert!(!alternate.2);
 
     // Re-enable the observations in the same database and check that
     // previously removed declarations return and obsolete ones vanish.
@@ -361,7 +393,7 @@ fn check_positions<'db>(
     }
 }
 
-fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> (Vec<u32>, Vec<(u32, u32)>) {
+fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> NativeChoice {
     let ingot = db.workspace().containing_ingot(db, url.clone()).unwrap();
     let diags = db.run_on_ingot(ingot);
     assert!(!diags.has_errors(db), "{}", diags.format_diags(db));
@@ -371,7 +403,7 @@ fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> (Vec<u32>, Vec
     let want = direct_sum(&input, 2_013_265_921, 31);
     let top = ingot.root_mod(db);
     let setup = lower_function(db, find_func(db, top, "mixed22").unwrap()).unwrap();
-    let (tiles, stages) = selected_stages(&setup);
+    let (tiles, stages, expanded) = selected_stages(&setup);
     println!("setup selected {tiles:?} tiles and stages {stages:?}");
     let output = common::out_dir().map(|dir| if repriced { dir.join("repriced") } else { dir });
     check_positions(db, top, &stages);
@@ -384,8 +416,10 @@ fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> (Vec<u32>, Vec
         ]
     };
     let mut entries: Vec<_> = base.iter().map(|name| (name.to_string(), None)).collect();
+    let mut chosen_tiles = tiles.iter();
     for &(start, width) in &stages {
         if width == 7 {
+            let chosen = *chosen_tiles.next().expect("missing Fe tile count");
             let large = find_func(db, top, "large_round").unwrap();
             // Keep the logical cover fixed while pricing each legal
             // workgroup size. The selected one is in this same family.
@@ -413,6 +447,12 @@ fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> (Vec<u32>, Vec
                 assert_eq!(specialized.matches("workgroupBarrier();").count(), 14);
                 if let Some(dir) = output.as_ref() {
                     std::fs::create_dir_all(dir).unwrap();
+                    if count == chosen {
+                        let form = if expanded { "expanded" } else { "loop" };
+                        let selected = if expanded { &specialized } else { &fixed };
+                        let file = format!("selected-{form}-{count}-{start}.wgsl");
+                        std::fs::write(dir.join(file), selected).unwrap();
+                    }
                     let file = format!("placed-{count}-{start}.wgsl");
                     std::fs::write(dir.join(file), fixed).unwrap();
                     std::fs::write(
@@ -426,6 +466,7 @@ fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> (Vec<u32>, Vec
             entries.push((format!("pass{start:02}"), Some((start, 1u32 << width))));
         }
     }
+    assert!(chosen_tiles.next().is_none());
     for (name, header) in entries {
         let entry = find_func(db, top, &name).unwrap();
         let stage = lower_function(db, entry).unwrap_or_else(|d| panic!("{name}: {d}"));
@@ -525,7 +566,7 @@ fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> (Vec<u32>, Vec
         }
         println!("{name} {} bytes", wgsl.len());
     }
-    (tiles, stages)
+    (tiles, stages, expanded)
 }
 
 #[test]
