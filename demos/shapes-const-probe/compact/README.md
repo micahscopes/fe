@@ -363,6 +363,7 @@ after a successful readback. Run the following with the same Wasm file
 used to package the page.
 
 ```sh
+node check-launch.mjs MODULE.wasm RECEIPT.json --exhaustive
 node launch-certificate.mjs MODULE.wasm RECEIPT.json > "$scratch/Replay.lean"
 LEAN_PATH="$scratch" lean "$scratch/Replay.lean"
 ```
@@ -373,6 +374,20 @@ the model. Receipt collection and extraction from Fe source are outside
 the proof. The fixture records SHA-256 hashes for the Wasm, receipt and
 compact src/lib.fe. Run the differential checker separately for output
 arithmetic and malformed responses.
+
+The exhaustive check uses all 32,768 butterfly positions at each of
+16 layers in each of five profiles. It reconstructs input and output
+indices, phases, region and local coordinates by halving the transform
+interval. It compares the dispatch fields with the captured WebGPU
+trace. A mismatch in any of the 19 fields fails the check.
+
+The certificate generator also checks that all butterflies in one
+layer report the same launch. Lean expands each checked launch into
+one row per layer, retaining its pass number, and checks equality with
+the rows obtained from the graph. The general layerCoverage theorem
+derives the number of rows from a valid trace. A changed publication
+flag must fail the equality even when the layer boundaries match.
+The Wasm queries and trace acquisition remain external to Lean.
 
 ### Holding the pass boundaries fixed across shapes
 

@@ -1,14 +1,22 @@
 // Diagnostic only. Validate the Fe view against a completed browser run.
 // Reconstruct the balanced binary tree independently by halving intervals.
 async function checkGraph(bytes, receipt, exhaustive=false) {
-    if (receipt.n!==65536 || !receipt.resident) throw Error('unsupported graph')
+    if (!receipt.traces && (receipt.n!==65536 || !receipt.resident)) throw Error('unsupported graph')
     const {instance}=await WebAssembly.instantiate(bytes,{env:{sys_wasm_log_u64(){throw Error("unexpected graph output")},__fe_revert(){throw Error('Fe graph trap')}}})
     const query=(...args)=>instance.exports.graph_word(...args)>>>0
     let nodes=0, paths=0
     for (const [name,{command,schedule,steps}] of Object.entries(receipt.setup)) {
         if (!command || !schedule || !steps) throw Error('missing schedule')
-        const runs=receipt.samples.filter(row=>row.name===name)
-        if (!runs.length || runs.some(row=>row.passNs.length!==steps.length)) throw Error('missing execution')
+        const trace=receipt.traces?.[name]
+        if(receipt.traces){
+            if(!trace||trace.length!==3*steps.length)throw Error('incomplete dispatch trace')
+            for(const [i,row] of trace.entries()){
+                if(row.length!==8||row[1]!==steps[i%steps.length])throw Error('wrong dispatch width')
+            }
+        }else{
+            const runs=receipt.samples.filter(row=>row.name===name)
+            if(!runs.length||runs.some(row=>row.passNs.length!==steps.length))throw Error('missing execution')
+        }
         if (query(command,schedule^1,0,0,0)!==0xffffffff) throw Error('accepted stale schedule')
         let start=0
         for (const [pass,width] of steps.entries()) {
@@ -31,6 +39,7 @@ async function checkGraph(bytes, receipt, exhaustive=false) {
                     const local=Math.floor(i/(span*stride))*span+Math.floor(i/bit)%span
                     const want=[i,i+32768,sum,sum+prefix,phase(i),phase(i+32768),
                         pass,start,width,region,local,before,after]
+                    if(trace)want.push(...trace[pass].slice(2))
                     for(let field=0;field<want.length;field++) {
                         const got=query(command,schedule,d,i,field)
                         if(got!==want[field]) throw Error([name,d,i,field,got,want[field]].join(' '))
@@ -44,5 +53,5 @@ async function checkGraph(bytes, receipt, exhaustive=false) {
         paths++
     }
     if(!paths) throw Error('no graph')
-    return {paths,nodes,fields:13}
+    return {paths,nodes,fields:receipt.traces?19:13}
 }

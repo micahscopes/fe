@@ -69,3 +69,12 @@ for(let vector=0;vector<3;vector++){
     }
     console.log('vector',vector,'verified')
 }
+
+if(process.argv.includes('--exhaustive')){
+    const checkGraph=vm.runInNewContext(readFileSync(new URL('check-graph.js',import.meta.url),'utf8')+'\ncheckGraph')
+    const summary=await checkGraph(readFileSync(file),{setup:profiles,traces},true)
+    assert.equal(summary.paths,5)
+    assert.equal(summary.nodes,5*16*32768)
+    assert.equal(summary.fields,19)
+    console.log(summary)
+}

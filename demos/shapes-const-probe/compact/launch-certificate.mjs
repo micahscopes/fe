@@ -210,6 +210,17 @@ for(const [entry,name] of Object.entries({cached_private:'cached@measured',cache
         return row
     })
     assert.deepEqual(traces[name],[...trace,...trace,...trace],entry+" differs from WebGPU calls")
+    // Query the display independently of the queue trace. These fields
+    // must not depend on which butterfly is selected within a layer.
+    const fields=[6,7,8,13,14,15,16,17,18]
+    const views=Array.from({length:16},(_,depth)=>{
+        const read=(i,f)=>fe.graph_word(command,schedule,depth,i,f)>>>0
+        const row=fields.map(f=>read(0,f))
+        for(let i=1;i<32768;i++)for(let j=0;j<fields.length;j++){
+            if(read(i,fields[j])!==row[j])throw Error(entry+' inconsistent layer '+depth+' at '+i)
+        }
+        return row
+    })
     if(entry==='cached_private'){
         const cover=trace.flatMap(([start,width,,groups])=>[start,width,groups])
         for(const stale of [0,schedule^1]){
@@ -285,6 +296,14 @@ def prices : Profile := ⟨${lean(costs)}, ${gap}, ${visible}, ${cached?fe.web_t
 def dual : List Nat := ${lean(v)}
 def launches : List (List Nat) := ${lean(trace)}
 theorem checked : valid prices dual 0 0 launches = true := by decide +kernel
+def displayed : List (List Nat) := ${lean(views)}
+theorem projection : displayed = layerViews 0 launches := by decide +kernel
+theorem coverage : displayed.length = 16 := by
+  rw [projection]
+  simpa using layerCoverage checked
+example : displayed ≠ layerViews 0 ${lean(bad)} := by decide +kernel
+#print axioms projection
+#print axioms coverage
 theorem best : Path (edge prices) 0 16 ${v[0]} ∧
     ∀ alt, Path (edge prices) 0 16 alt → ${v[0]} ≤ alt :=
   verified prices dual launches (by decide +kernel) rfl checked

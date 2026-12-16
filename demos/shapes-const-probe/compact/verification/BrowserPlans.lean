@@ -1,5 +1,5 @@
 import Readers
--- Wasm e76a63886114ac783cca4d2fa7011eafb947afa82743c3ba4d0aa055f6446345 receipt 71ed0f39b9b8fef38ae6dd6f83f424ce8666c87bebeec337d90d3f30fded2e81 Fe source 01cb6b1a08ba95df8d5d7f41a755eca94120f7ad00441de38f990fe5c8b0c3e4
+-- Wasm 48596d588d4674624b4b7d85e03d621c05840b1896d5ce93371977f486c7b23e receipt 5edc53bfc648f174fda2aaebce275b5178285995ec8af5a723d85ef99a21bbea Fe source be754e4f23d83c0c074213a08e060e2fcb8f167bbbdda14165d6425c94fdef13
 open Readers Readers.Certificate
 set_option maxHeartbeats 4000000
 namespace cached_private
@@ -7,6 +7,14 @@ def prices : Profile := ⟨[[22642,23605,142427,113934],[20759,52018,143189,1115
 def dual : List Nat := [298003,291951,251493,317462,291413,247829,223785,180161,157517,111328,182186,157139,113515,88268,44684,20639,0]
 def launches : List (List Nat) := [[0,2,0,256,0,1,4,0],[2,7,1,128,1,0,0,0],[9,7,1,128,0,1,0,2]]
 theorem checked : valid prices dual 0 0 launches = true := by decide +kernel
+def displayed : List (List Nat) := [[0,0,2,0,256,0,1,4,0],[0,0,2,0,256,0,1,4,0],[1,2,7,1,128,1,0,0,0],[1,2,7,1,128,1,0,0,0],[1,2,7,1,128,1,0,0,0],[1,2,7,1,128,1,0,0,0],[1,2,7,1,128,1,0,0,0],[1,2,7,1,128,1,0,0,0],[1,2,7,1,128,1,0,0,0],[2,9,7,1,128,0,1,0,2],[2,9,7,1,128,0,1,0,2],[2,9,7,1,128,0,1,0,2],[2,9,7,1,128,0,1,0,2],[2,9,7,1,128,0,1,0,2],[2,9,7,1,128,0,1,0,2],[2,9,7,1,128,0,1,0,2]]
+theorem projection : displayed = layerViews 0 launches := by decide +kernel
+theorem coverage : displayed.length = 16 := by
+  rw [projection]
+  simpa using layerCoverage checked
+example : displayed ≠ layerViews 0 [[0,2,0,256,0,1,4,1],[2,7,1,128,1,0,0,0],[9,7,1,128,0,1,0,2]] := by decide +kernel
+#print axioms projection
+#print axioms coverage
 theorem best : Path (edge prices) 0 16 298003 ∧
     ∀ alt, Path (edge prices) 0 16 alt → 298003 ≤ alt :=
   verified prices dual launches (by decide +kernel) rfl checked
@@ -20,6 +28,14 @@ def prices : Profile := ⟨[[22642,23605,142427,113934],[20759,52018,143189,1115
 def dual : List Nat := [337498,291951,251493,317462,291413,247829,223785,180161,157517,111328,182186,157139,113515,88268,44684,20639,0]
 def launches : List (List Nat) := [[0,1,0,512,0,1,2,1],[1,7,1,128,1,0,0,0],[8,1,0,512,0,1,2,0],[9,7,1,128,1,0,0,2]]
 theorem checked : valid prices dual 0 0 launches = true := by decide +kernel
+def displayed : List (List Nat) := [[0,0,1,0,512,0,1,2,1],[1,1,7,1,128,1,0,0,0],[1,1,7,1,128,1,0,0,0],[1,1,7,1,128,1,0,0,0],[1,1,7,1,128,1,0,0,0],[1,1,7,1,128,1,0,0,0],[1,1,7,1,128,1,0,0,0],[1,1,7,1,128,1,0,0,0],[2,8,1,0,512,0,1,2,0],[3,9,7,1,128,1,0,0,2],[3,9,7,1,128,1,0,0,2],[3,9,7,1,128,1,0,0,2],[3,9,7,1,128,1,0,0,2],[3,9,7,1,128,1,0,0,2],[3,9,7,1,128,1,0,0,2],[3,9,7,1,128,1,0,0,2]]
+theorem projection : displayed = layerViews 0 launches := by decide +kernel
+theorem coverage : displayed.length = 16 := by
+  rw [projection]
+  simpa using layerCoverage checked
+example : displayed ≠ layerViews 0 [[0,1,0,512,0,1,2,0],[1,7,1,128,1,0,0,0],[8,1,0,512,0,1,2,0],[9,7,1,128,1,0,0,2]] := by decide +kernel
+#print axioms projection
+#print axioms coverage
 theorem best : Path (edge prices) 0 16 337498 ∧
     ∀ alt, Path (edge prices) 0 16 alt → 337498 ≤ alt :=
   verified prices dual launches (by decide +kernel) rfl checked
@@ -33,6 +49,14 @@ def prices : Profile := ⟨[[22642,23605,142427,0],[20759,52018,143189,0],[20839
 def dual : List Nat := [512716,509870,466206,436110,392446,366478,323094,297166,254664,225529,182186,157139,113515,88268,44684,20639,0]
 def launches : List (List Nat) := [[0,2,0,256,0,1,4,0],[2,2,0,256,1,0,4,0],[4,2,0,256,0,1,4,0],[6,2,0,256,1,0,4,0],[8,2,0,256,0,1,4,0],[10,2,0,256,1,0,4,0],[12,2,0,256,0,1,4,0],[14,2,0,256,1,0,4,2]]
 theorem checked : valid prices dual 0 0 launches = true := by decide +kernel
+def displayed : List (List Nat) := [[0,0,2,0,256,0,1,4,0],[0,0,2,0,256,0,1,4,0],[1,2,2,0,256,1,0,4,0],[1,2,2,0,256,1,0,4,0],[2,4,2,0,256,0,1,4,0],[2,4,2,0,256,0,1,4,0],[3,6,2,0,256,1,0,4,0],[3,6,2,0,256,1,0,4,0],[4,8,2,0,256,0,1,4,0],[4,8,2,0,256,0,1,4,0],[5,10,2,0,256,1,0,4,0],[5,10,2,0,256,1,0,4,0],[6,12,2,0,256,0,1,4,0],[6,12,2,0,256,0,1,4,0],[7,14,2,0,256,1,0,4,2],[7,14,2,0,256,1,0,4,2]]
+theorem projection : displayed = layerViews 0 launches := by decide +kernel
+theorem coverage : displayed.length = 16 := by
+  rw [projection]
+  simpa using layerCoverage checked
+example : displayed ≠ layerViews 0 [[0,2,0,256,0,1,4,1],[2,2,0,256,1,0,4,0],[4,2,0,256,0,1,4,0],[6,2,0,256,1,0,4,0],[8,2,0,256,0,1,4,0],[10,2,0,256,1,0,4,0],[12,2,0,256,0,1,4,0],[14,2,0,256,1,0,4,2]] := by decide +kernel
+#print axioms projection
+#print axioms coverage
 theorem best : Path (edge prices) 0 16 512716 ∧
     ∀ alt, Path (edge prices) 0 16 alt → 512716 ≤ alt :=
   verified prices dual launches (by decide +kernel) rfl checked
@@ -46,6 +70,14 @@ def prices : Profile := ⟨[[22642,23605,142427,0],[20759,52018,143189,0],[20839
 def dual : List Nat := [555417,509870,466206,436110,392446,366478,323094,297166,254664,225529,182186,157139,113515,88268,44684,20639,0]
 def launches : List (List Nat) := [[0,1,0,512,0,1,2,1],[1,1,0,512,1,0,2,0],[2,2,0,256,0,1,4,0],[4,2,0,256,1,0,4,0],[6,2,0,256,0,1,4,0],[8,2,0,256,1,0,4,0],[10,2,0,256,0,1,4,0],[12,2,0,256,1,0,4,0],[14,2,0,256,0,1,4,2]]
 theorem checked : valid prices dual 0 0 launches = true := by decide +kernel
+def displayed : List (List Nat) := [[0,0,1,0,512,0,1,2,1],[1,1,1,0,512,1,0,2,0],[2,2,2,0,256,0,1,4,0],[2,2,2,0,256,0,1,4,0],[3,4,2,0,256,1,0,4,0],[3,4,2,0,256,1,0,4,0],[4,6,2,0,256,0,1,4,0],[4,6,2,0,256,0,1,4,0],[5,8,2,0,256,1,0,4,0],[5,8,2,0,256,1,0,4,0],[6,10,2,0,256,0,1,4,0],[6,10,2,0,256,0,1,4,0],[7,12,2,0,256,1,0,4,0],[7,12,2,0,256,1,0,4,0],[8,14,2,0,256,0,1,4,2],[8,14,2,0,256,0,1,4,2]]
+theorem projection : displayed = layerViews 0 launches := by decide +kernel
+theorem coverage : displayed.length = 16 := by
+  rw [projection]
+  simpa using layerCoverage checked
+example : displayed ≠ layerViews 0 [[0,1,0,512,0,1,2,0],[1,1,0,512,1,0,2,0],[2,2,0,256,0,1,4,0],[4,2,0,256,1,0,4,0],[6,2,0,256,0,1,4,0],[8,2,0,256,1,0,4,0],[10,2,0,256,0,1,4,0],[12,2,0,256,1,0,4,0],[14,2,0,256,0,1,4,2]] := by decide +kernel
+#print axioms projection
+#print axioms coverage
 theorem best : Path (edge prices) 0 16 555417 ∧
     ∀ alt, Path (edge prices) 0 16 alt → 555417 ≤ alt :=
   verified prices dual launches (by decide +kernel) rfl checked
@@ -71,6 +103,14 @@ def prices : Profile := ⟨[[10304,12448,35072,15296],[10304,12448,35056,15296],
 def dual : List Nat := [28928,26784,16480,28832,26656,16384,23936,13632,11488,1184,13536,11392,1088,11488,1184,1216,0]
 def launches : List (List Nat) := [[0,2,0,256,0,1,4,0],[2,7,1,512,1,0,0,0],[9,7,1,512,0,1,0,2]]
 theorem checked : valid prices dual 0 0 launches = true := by decide +kernel
+def displayed : List (List Nat) := [[0,0,2,0,256,0,1,4,0],[0,0,2,0,256,0,1,4,0],[1,2,7,1,512,1,0,0,0],[1,2,7,1,512,1,0,0,0],[1,2,7,1,512,1,0,0,0],[1,2,7,1,512,1,0,0,0],[1,2,7,1,512,1,0,0,0],[1,2,7,1,512,1,0,0,0],[1,2,7,1,512,1,0,0,0],[2,9,7,1,512,0,1,0,2],[2,9,7,1,512,0,1,0,2],[2,9,7,1,512,0,1,0,2],[2,9,7,1,512,0,1,0,2],[2,9,7,1,512,0,1,0,2],[2,9,7,1,512,0,1,0,2],[2,9,7,1,512,0,1,0,2]]
+theorem projection : displayed = layerViews 0 launches := by decide +kernel
+theorem coverage : displayed.length = 16 := by
+  rw [projection]
+  simpa using layerCoverage checked
+example : displayed ≠ layerViews 0 [[0,2,0,256,0,1,4,1],[2,7,1,512,1,0,0,0],[9,7,1,512,0,1,0,2]] := by decide +kernel
+#print axioms projection
+#print axioms coverage
 theorem best : Path (edge prices) 0 16 28928 ∧
     ∀ alt, Path (edge prices) 0 16 alt → 28928 ≤ alt :=
   verified prices dual launches (by decide +kernel) rfl checked

@@ -164,6 +164,23 @@ def valid (p : Profile) (v : List Nat) (i pass : Nat) : List (List Nat) → Bool
       value v i == cost p i w + value v (i+w) &&
       valid p v (i+w) (pass+1) rows
 
+/-- Each layer displays its containing pass and the entire launch row.
+    Expanding a fused launch here never adds another submission. -/
+def layerViews (pass : Nat) : List (List Nat) → List (List Nat)
+  | [] => []
+  | row :: rows =>
+    List.replicate (row[1]?.getD 0) (pass :: row) ++ layerViews (pass+1) rows
+
+theorem layerCoverage {p : Profile} {v : List Nat} {i pass : Nat}
+    {rows : List (List Nat)} (h : valid p v i pass rows = true) :
+    i + (layerViews pass rows).length = 16 := by
+  induction rows generalizing i pass with
+  | nil => simpa [valid, layerViews] using h
+  | cons row rows ih =>
+    simp only [valid, Bool.and_eq_true] at h
+    rw [layerViews, List.length_append, List.length_replicate, ← Nat.add_assoc]
+    exact ih h.2
+
 theorem selected {p : Profile} {v : List Nat} (terminal : value v 16 = 0)
     (rows : List (List Nat)) (i pass : Nat) (h : valid p v i pass rows = true) :
     Path (fun a b c => edge p a b c ∧ value v a = c + value v b) i 16 (value v i) := by
