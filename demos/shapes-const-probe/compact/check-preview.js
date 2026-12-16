@@ -432,3 +432,27 @@ async function checkRelease(html) {
     }
     return results
 }
+
+// Instrument only the generated method wrappers in a disposable frame.
+async function checkCatalogHost(html){
+    const instrumented=html.replace('const host={','window.hits={};const host={')
+        .replace(/(GPU\w+):\(self,\.\.\.args\)=>\{/g,'$&window.hits.$1=(window.hits.$1||0)+1;')
+    const frame=document.createElement('iframe')
+    try {
+        frame.srcdoc=instrumented
+        document.body.append(frame)
+        for(let i=0;i<240;i++){
+            await new Promise(resolve=>setTimeout(resolve,50))
+            const doc=frame.contentDocument
+            if(doc.querySelector('footer'))break
+            if(doc.querySelector('#status')?.textContent.startsWith('Unable'))
+                throw Error(doc.querySelector('#status').textContent)
+        }
+        const hits=frame.contentWindow.hits
+        if(!frame.contentDocument.querySelector('footer')||Object.keys(hits).length!==25||
+           hits.GPUQueue_submit!==86||hits.GPUComputePassEncoder_dispatchWorkgroups!==86||
+           hits.GPUCommandEncoder_copyBufferToBuffer!==198||hits.GPUBuffer_destroy!==30||
+           hits.GPUDevice_destroy!==1)throw Error('Incomplete generated host replay')
+        return hits
+    } finally {frame.remove()}
+}
