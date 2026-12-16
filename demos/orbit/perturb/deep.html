@@ -170,7 +170,7 @@ async function draw(){
                 const retained=displayed===snapshot?canvas.width:displayed?(covered?192:64):0
                 const start=performance.now()
                 const holes=[]
-                let image,words,completed=0,lastPaint=-Infinity
+                let tiled=false,chosen=false,image,words,completed=0,lastPaint=-Infinity
                 function request(pass){
                     const plan=clock.record(7,()=>camera.orbit_explorer_pass(target,pass,retained,width,height))
                     if(!plan.length)return
@@ -179,9 +179,24 @@ async function draw(){
                     const length=w*h
                     if(!pass)status.textContent='Rendering '+side+' × '+side+'…'
                     return {side,first,w,h,stride,left,length,overlap,
-                        start:()=>orbit.samplePreview([side,...snapshot],epoch,current,{
-                            first,length,limit:length,signal,defer:true,grid:[w,stride],
-                        }),
+                        async start(){
+                            if(left&&!chosen){
+                                chosen=true
+                                // Small views cost more to prepare than the saved work.
+                                tiled=width*height>=2000000&&snapshot[0]>=512&&snapshot[0]<=1024
+                                    &&await orbit.prepareTiles()
+                                if(signal.aborted||epoch!==revision)throw Error('Superseded')
+                            }
+                            if(left&&tiled){
+                                const phase=tilePhase(side,width,height,first,stride)
+                                this.slots=phase.slots
+                                this.length=phase.slots.length
+                                return orbit.sampleTiles([side,...snapshot],epoch,current,phase)
+                            }
+                            return orbit.samplePreview([side,...snapshot],epoch,current,{
+                                first,length,limit:length,signal,defer:true,grid:[w,stride],
+                            })
+                        },
                     }
                 }
                 for await(const {job,value} of orderedJobs(request,signal)){
@@ -219,14 +234,14 @@ async function draw(){
                             image=back.getImageData(0,0,side,side)
                             words=new Uint32Array(image.data.buffer)
                         }
-                        for(let y=0,k=0;y<h;y++){
-                            let slot=first+y*side*stride
-                            for(let x=0;x<w;x++,slot+=stride,k++){
-                                if(value.samples[k]===0xffffffff)holes.push(slot)
-                                else words[slot]=rgba[k]
-                            }
+                        for(let k=0;k<length;k++){
+                            const slot=job.slots?job.slots[k]:first+stride*(Math.floor(k/w)*side+k%w)
+                            if(value.samples[k]===0xffffffff)holes.push(slot)
+                            else words[slot]=rgba[k]
                         }
                         completed+=length
+                        if(left===1&&completed!==width*height)throw Error('Incomplete sample lattice')
+                        canvas.dataset.schedule=tiled?'tiles':'grid'
                         // Fold fast completions into one reveal. Never delay
                         // the first or final sample set for a camera.
                         const now=performance.now()

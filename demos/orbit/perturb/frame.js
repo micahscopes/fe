@@ -1,6 +1,6 @@
 // Transport for an immutable frame request. All WebGPU calls use the
 // generated catalog bindings. Reuse the pipeline across requests.
-async function openOrbit(wasm, code, preview=[], lazy=false, useOpening=false, repairShader=null) {
+async function openOrbit(wasm, code, preview=[], lazy=false, useOpening=false, repairShader=null, tileShaders=null) {
     const port=wordPort(()=>fe)
     let packet = []
     const {module:compiled,instance:{exports:fe}} = await WebAssembly.instantiate(wasm,{env:{
@@ -370,6 +370,63 @@ async function openOrbit(wasm, code, preview=[], lazy=false, useOpening=false, r
     }
     // Sonatina checked maps bind indices, results, status and one
     // immutable environment shared by every invocation of this pass.
+    // Compile once after the first preview. A failed compilation keeps
+    // the original schedule for the entire frame, including every phase.
+    let tilePipelines
+    async function prepareTiles(){
+        if(!tileShaders)return false
+        tilePipelines??=(async()=>{
+            const [regions,children]=await Promise.all(tileShaders.map(async file=>{
+                const response=await fetch(file)
+                if(!response.ok)throw Error('Missing tile shader')
+                return response.text()
+            }))
+            return [await compile(regions,'orbit_region'),await compile(children,'orbit_child')]
+        })().catch(e=>{console.warn('Orbit tile compilation failed',e);return null})
+        return !!await tilePipelines
+    }
+    async function sampleTiles(view,epoch,current,phase){
+        const [parent,child]=await tilePipelines
+        const {origins,lanes}=phase,n=origins.length,size=16*n
+        if(!n||size>131072||current()!==epoch||closed)throw Error('Invalid tile request')
+        const {allocate,close}=arena()
+        const input=data=>{
+            const b=allocate(data.byteLength,U.STORAGE|U.COPY_DST)
+            host.GPUQueue_writeBuffer(queue,b,0,data)
+            return b
+        }
+        try{
+            const sentinel=0xdeadbeef,bytes=4*(size+1)
+            const src=input(origins),request=input(Uint32Array.of(1,4,...view))
+            const params=input(Uint32Array.of(4,...view))
+            const regions=input(new Uint32Array(n).fill(sentinel))
+            const prior=input(new Uint32Array(n).fill(sentinel))
+            const plane=()=>allocate(bytes,U.STORAGE|U.COPY_SRC|U.COPY_DST)
+            const dst=plane(),status=plane(),guard=new Uint32Array(size+1).fill(sentinel)
+            const read=allocate(2*bytes,U.COPY_DST|U.MAP_READ)
+            const words=await readback(read,2*bytes,epoch,current,enc=>{
+                const run=(pipe,count,buffers)=>{
+                    const pass=host.GPUCommandEncoder_beginComputePass(enc)
+                    host.GPUComputePassEncoder_setPipeline(pass,pipe)
+                    host.GPUComputePassEncoder_setBindGroup(pass,0,bind(pipe,0,buffers))
+                    host.GPUComputePassEncoder_dispatchWorkgroups(pass,Math.ceil(count/16))
+                    host.GPUComputePassEncoder_end(pass)
+                }
+                host.GPUQueue_writeBuffer(queue,dst,0,guard)
+                host.GPUQueue_writeBuffer(queue,status,0,guard)
+                run(parent,n,[src,regions,prior,request])
+                run(child,size,[regions,dst,status,params,prior])
+                host.GPUCommandEncoder_copyBufferToBuffer(enc,dst,0,read,0,bytes)
+                host.GPUCommandEncoder_copyBufferToBuffer(enc,status,0,read,bytes,bytes)
+            })
+            if(words[size]!==sentinel||words[2*size+1]!==sentinel)throw Error('Tile guard overwrite')
+            for(let i=0;i<size;i++){
+                if(words[size+1+i]!==0||words[i]===sentinel)throw Error('Tile sample fault')
+            }
+            const samples=Uint32Array.from(lanes,i=>words[i])
+            return ()=>({samples})
+        }finally{close()}
+    }
     let repairPipeline
     async function checkedSamples(pipeline,view,indices,epoch,current){
         const n=indices.length,bytes=(n+1)*4,sentinel=0xdeadbeef
@@ -513,6 +570,6 @@ async function openOrbit(wasm, code, preview=[], lazy=false, useOpening=false, r
         fe.orbit_focus(...view,index)
         return packet
     }
-    return {...(port.explorer_frame?{explorer,previewGrid,samplePreview,resolvedPreview,colourPreview,repairPreview}:{frame,submit}),transition,focus,level,move,band,prepare,close,
+    return {...(port.explorer_frame?{explorer,previewGrid,samplePreview,resolvedPreview,colourPreview,repairPreview,prepareTiles,sampleTiles}:{frame,submit}),transition,focus,level,move,band,prepare,close,
         vendor:adapter.info.vendor,architecture:adapter.info.architecture}
 }
