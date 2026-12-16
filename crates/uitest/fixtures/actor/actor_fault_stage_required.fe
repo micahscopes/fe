@@ -1,0 +1,5 @@
+use core::actor::FaultCause
+
+fn fault() -> FaultCause {
+    FaultCause { code: 7 }
+}

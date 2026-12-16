@@ -1,0 +1,14 @@
+struct Ask {}
+struct Counter {}
+
+impl Request for Ask {
+    type Reply = bool
+}
+
+impl Handles<Ask> for Counter {
+    uses E = ()
+
+    fn handle(mut self, _ request: own Ask) -> u32 uses E {
+        7
+    }
+}

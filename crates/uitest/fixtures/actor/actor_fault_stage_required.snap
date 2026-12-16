@@ -1,0 +1,13 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/actor/actor_fault_stage_required.fe
+---
+error[8-0011]: missing fields in record pattern
+  ┌─ actor_fault_stage_required.fe:4:16
+  │
+4 │     FaultCause { code: 7 }
+  │                ^^^^^^^^^^^
+  │                │
+  │                missing `stage`
+  │                Consider using `FaultCause { stage, code }` instead

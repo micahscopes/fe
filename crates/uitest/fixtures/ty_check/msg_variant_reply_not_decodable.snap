@@ -1,0 +1,10 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/msg_variant_reply_not_decodable.fe
+---
+error[6-0003]: trait bound is not satisfied
+   ┌─ msg_variant_reply_not_decodable.fe:27:6
+   │
+27 │ impl MsgVariant<Sol> for Ping {
+   │      ^^^^^^^^^^^^^^^ `Opaque` doesn't implement `Decode<Sol>`

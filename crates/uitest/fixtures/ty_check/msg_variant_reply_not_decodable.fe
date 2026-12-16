@@ -1,0 +1,29 @@
+use core::abi::{AbiSize, Decode, Encode}
+use std::abi::Sol
+
+pub struct Opaque { pub value: u256 }
+pub struct Ping {}
+
+impl Request for Ping { type Reply = Opaque }
+
+impl AbiSize for Ping {
+    const HEAD_SIZE: u256 = 0
+    const IS_DYNAMIC: bool = false
+}
+
+impl Encode<Sol> for Ping {
+    fn encode(self, _ out: core::abi::AbiFrame) {}
+}
+
+impl Decode<Sol> for Ping {
+    fn decode_payload<D: core::abi::AbiDecoder<Sol>, I: core::abi::ByteInput>(
+        _ decoder: mut D,
+        _ input: I,
+    ) -> Self {
+        Ping {}
+    }
+}
+
+impl MsgVariant<Sol> for Ping {
+    const SELECTOR: u32 = 1
+}

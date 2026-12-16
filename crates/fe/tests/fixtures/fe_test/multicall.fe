@@ -1,5 +1,5 @@
 // std::evm::multicall: batched self-delegatecalls with bubbled reverts.
-use core::abi::Encode
+use core::abi::{Decode, Encode}
 use core::message::MsgVariant
 use std::abi::{Bytes, DynArray, dyn_array_from}
 use std::evm::{Address, Call, Ctx, Evm, CallOutcome, encode_error, encode_msg_calldata, is_error, wei}
@@ -61,7 +61,7 @@ pub contract Box uses (ctx: Ctx, call: mut Call) {
 }
 
 fn entry<M>(_ message: own M) -> Bytes
-where M: MsgVariant<Sol> + Encode<Sol>
+where M: MsgVariant<Sol> + Encode<Sol>, M::Reply: Decode<Sol>
 {
     Bytes::from_payload(source: encode_msg_calldata(message).span())
 }

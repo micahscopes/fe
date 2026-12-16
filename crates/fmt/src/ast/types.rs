@@ -1297,9 +1297,13 @@ impl ToDoc for ast::AssocTypeGenericArg {
 impl ToDoc for ast::TupleType {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         if !has_comment_tokens(self.syntax()) {
-            let mut items: Vec<_> = self.elem_tys().map(|ty| ty.to_doc(ctx)).collect();
-            if items.len() == 1 {
-                return singleton_tuple(ctx, "(", ")", items.pop().unwrap());
+            let mut elems = self.elem_tys();
+            // A spread alone already makes a tuple.
+            if let Some(elem) = elems.next()
+                && elems.next().is_none()
+                && !matches!(elem.kind(), ast::TypeKind::QuoteHole(hole) if hole.is_spread())
+            {
+                return singleton_tuple(ctx, "(", ")", elem.to_doc(ctx));
             }
         }
 

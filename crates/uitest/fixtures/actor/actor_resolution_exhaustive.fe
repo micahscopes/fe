@@ -1,0 +1,16 @@
+use core::actor::Resolution
+
+struct Ask {}
+
+impl Request for Ask {
+    type Reply = u32
+}
+
+fn observe(_ resolution: own Resolution<Ask>) -> u32 {
+    match resolution {
+        Resolution::Reply(reply) => reply
+        Resolution::Fault(cause) => cause.code
+        Resolution::Cancelled => 0
+        Resolution::Blocked(_, cause) => cause.code
+    }
+}

@@ -1125,18 +1125,33 @@ pub fn check_contract_init_body<'db>(
     check_body(db, BodyOwner::ContractInit { contract })
 }
 
-/// Gets the Return type from a type's MsgVariant trait implementation.
-/// Specifically looks for the MsgVariant trait and returns `None` if no impl is found.
+/// Gets the reply type from the variant's Request implementation.
 pub(super) fn get_msg_variant_return_type<'db>(
     db: &'db dyn HirAnalysisDb,
     variant_ty: TyId<'db>,
     scope: ScopeId<'db>,
 ) -> Option<TyId<'db>> {
-    // The one lookup that the selector, the dispatch and the trust check share.
-    let msg_variant_impl = msg_variant_implementor(db, variant_ty, scope)?;
+    let request_trait = resolve_core_trait(db, scope, &["actor", "Request"])?;
+
+    let canonical_ty = Canonical::new(db, variant_ty);
+    let scope_ingot = scope.ingot(db);
+    let search_ingots = [
+        Some(scope_ingot),
+        variant_ty.ingot(db).filter(|&ingot| ingot != scope_ingot),
+    ];
+
+    // Find the Request impl specifically, probing both:
+    // - the call-site ingot (for local traits implemented for external types), and
+    // - the receiver type's ingot (for external traits implemented in the type's ingot).
+    let request_impl = search_ingots.into_iter().flatten().find_map(|ingot| {
+        impls_for_ty(db, ingot, canonical_ty)
+            .iter()
+            .find(|impl_| impl_.trait_def(db).eq(&request_trait))
+            .copied()
+    })?;
 
     // The candidate impl leaves the constants of its associated types
-    // unevaluated: take `Return` as the impl defines it, checked.
-    let return_name = IdentId::new(db, "Return".to_string());
-    complete_impl_assoc_ty(db, msg_variant_impl, return_name)?.assoc_ty(db, return_name)
+    // unevaluated: take `Reply` as the impl defines it, checked.
+    let reply_name = IdentId::new(db, "Reply".to_string());
+    complete_impl_assoc_ty(db, request_impl, reply_name)?.assoc_ty(db, reply_name)
 }
