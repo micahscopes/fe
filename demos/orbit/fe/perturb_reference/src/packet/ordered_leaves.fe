@@ -1,0 +1,396 @@
+//! RecordWalk with an additional interpretation in the same field loop.
+//! A path is a typed projection on one shared Edge. Feeding distinct word
+//! positions through Edge::take gives those paths comparable coordinates.
+#![cfg(target = "wasm")]
+use super::{Edge, Walk}
+use core::derive::Derive
+use core::meta::{Code, Expr, Init, Item, Pat, Type, construct, empty, field, field_binding, field_count, field_name, field_type, ident_of, push_init, type_pat}
+use ingot::{Complex, Real}
+use std::gpu::ReadBuffer
+use std::wasm::{Log, log_u64}
+
+struct Wire { words: [u32; 9], written: usize }
+impl Wire {
+    fn empty() -> Self { Self { words: [0; 9], written: 0 } }
+}
+
+impl Log for Wire {
+    fn log_i32(mut self, value: i32) { assert(false) }
+    fn log_u64(mut self, value: u64) {
+        self.words[self.written] = value.downcast().unwrap()
+        self.written += 1
+    }
+}
+
+impl ReadBuffer<0, u32> for Wire {
+    fn load(self, _ index: usize) -> u32 { self.words[index] }
+    fn len(self) -> usize { self.written }
+}
+
+// Any payload access through this buffer aborts the test.
+struct RefusePayload {}
+impl ReadBuffer<0, u32> for RefusePayload {
+    fn load(self, _ index: usize) -> u32 {
+        assert(false)
+        0
+    }
+    fn len(self) -> usize {
+        assert(false)
+        0
+    }
+}
+
+struct Paths {
+    start: [u32; 9],
+    width: [usize; 9],
+    count: usize,
+}
+
+impl Paths {
+    fn empty() -> Self { Self { start: [0; 9], width: [0; 9], count: 0 } }
+
+    fn leaf(_ start: u32, _ width: usize) -> Self {
+        var result = Self::empty()
+        result.start[0] = start
+        result.width[0] = width
+        result.count = 1
+        result
+    }
+
+    fn append(mut self, _ child: Paths) {
+        for i in 0..child.count {
+            self.start[self.count] = child.start[i]
+            self.width[self.count] = child.width[i]
+            self.count += 1
+        }
+    }
+
+    fn check_coverage(self) {
+        var seen: [bool; 9] = [false; 9]
+        for i in 0..self.count {
+            assert(self.width[i] > 0)
+            for j in 0..self.width[i] {
+                let at = (self.start[i] as usize) + j
+                assert(at < Edge::WORDS && !seen[at])
+                seen[at] = true
+            }
+        }
+        for i in 0..Edge::WORDS { assert(seen[i]) }
+    }
+
+    fn emit(self) uses (log: mut Log) {
+        log_u64(self.count.downcast().unwrap())
+        for i in 0..self.count {
+            log_u64(self.start[i] as u64)
+            log_u64(self.width[i].downcast().unwrap())
+        }
+    }
+
+    fn agrees(self, _ other: Paths) -> bool {
+        if self.count != other.count { return false }
+        for i in 0..self.count {
+            if self.start[i] != other.start[i] || self.width[i] != other.width[i] {
+                return false
+            }
+        }
+        true
+    }
+
+    fn complete(self, _ total: usize) -> bool {
+        if total > 9 || self.count > 9 { return false }
+        var seen: [bool; 9] = [false; 9]
+        for i in 0..self.count {
+            if self.width[i] == 0 { return false }
+            for j in 0..self.width[i] {
+                let at = (self.start[i] as usize) + j
+                if at >= total || seen[at] { return false }
+                seen[at] = true
+            }
+        }
+        for i in 0..total {
+            if !seen[i] { return false }
+        }
+        true
+    }
+}
+
+trait Anchor { type Root }
+trait Trace: Anchor {
+    const SIZE: usize
+    fn write(self) uses (log: mut Log)
+    fn read(_ at: usize) -> Self uses (src: ReadBuffer<0, u32>)
+    fn paths(_ root: Self::Root) -> Paths
+}
+
+// Preserve the existing handwritten codecs as leaves. A Real's representation
+// is the entire four-word Walk, not the fields of the fixed-point library.
+impl Anchor for u32 { type Root = u32 }
+impl Anchor for Real { type Root = Real }
+impl Trace for u32 {
+    const SIZE: usize = u32::WORDS
+    fn write(self) uses (log: mut Log) { self.put() }
+    fn read(_ at: usize) -> Self uses (src: ReadBuffer<0, u32>) { u32::take(at) }
+    fn paths(_ root: u32) -> Paths { Paths::leaf(root, Self::WORDS) }
+}
+impl Trace for Real {
+    const SIZE: usize = Real::WORDS
+    fn write(self) uses (log: mut Log) { self.put() }
+    fn read(_ at: usize) -> Self uses (src: ReadBuffer<0, u32>) { Real::take(at) }
+    fn paths(_ root: Real) -> Paths {
+        var words = Wire::empty()
+        with (Log = mut words) { root.put() }
+        assert(words.written == Self::WORDS)
+        Paths::leaf(words.words[0], Self::WORDS)
+    }
+}
+
+struct TracedRecord {}
+impl Derive<trait Trace> for TracedRecord {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let base = ident_of(b"at")
+        let root = ident_of(b"root")
+        let pat: Code<Pat> = type_pat(ty, 0)
+        var writes: Code<Expr> = quote { () }
+        var reads: Code<Init> = empty<Init>()
+        var offset: Code<Expr> = quote { 0 }
+        var paths: Code<Expr> = quote { Paths::empty() }
+        var i: usize = 0
+        while i < field_count(ty) {
+            let f = field(ty, i)
+            let value: Code<Expr> = field_binding(f, 0)
+            writes = quote { { ${writes}
+                ${value}.write()
+            } }
+            let member = field_type(f)
+            let label = field_name(f)
+            reads = push_init(reads, quote { Trace::read(${base} + ${offset}) })
+            offset = quote { ${offset} + <${member} as Trace>::SIZE }
+            paths = quote { {
+                var result = ${paths}
+                result.append(<${member} as Trace>::paths(${root}.${label}))
+                result
+            } }
+            i += 1
+        }
+        let record: Code<Expr> = construct(ty, reads)
+        quote {
+            const SIZE: usize = ${offset}
+            fn write(self) uses (log: mut Log) {
+                let ${pat} = self
+                ${writes}
+            }
+            fn read(_ ${base}: usize) -> Self uses (src: ReadBuffer<0, u32>) { ${record} }
+            fn paths(_ ${root}: Self::Root) -> Paths { ${paths} }
+        }
+    }
+}
+
+struct Renamed { center: Complex, defect: u32 }
+struct Moved { defect: u32, center: Complex }
+struct MovedRenamed { defect: u32, center: Complex }
+struct Swapped { im: Real, re: Real }
+struct Inverted { center: Swapped, defect: u32 }
+
+impl Anchor for Complex { type Root = Complex }
+impl Anchor for Swapped { type Root = Complex }
+impl Anchor for Edge { type Root = Edge }
+impl Anchor for Renamed { type Root = Edge }
+impl Anchor for Moved { type Root = Edge }
+impl Anchor for MovedRenamed { type Root = Edge }
+impl Anchor for Inverted { type Root = Edge }
+impl Trace for Complex with (TracedRecord)
+impl Trace for Swapped with (TracedRecord)
+impl Trace for Edge with (TracedRecord)
+impl Trace for Renamed with (TracedRecord)
+impl Trace for Moved with (TracedRecord)
+impl Trace for MovedRenamed with (TracedRecord)
+impl Trace for Inverted with (TracedRecord)
+
+static_assert(Edge::SIZE == Edge::WORDS && Edge::SIZE == 9)
+static_assert(Renamed::SIZE == Edge::SIZE && Moved::SIZE == Edge::SIZE && Inverted::SIZE == Edge::SIZE)
+static_assert(MovedRenamed::SIZE == Edge::SIZE)
+
+// A checked pair token produced by comparing the runtime path descriptors of
+// two independently generated Trace endpoints on one shared marker anchor.
+// This is a runtime check, not a compile-time guarantee, and outer nominal
+// names are not compared.
+struct OrderedPair<A, B> { leaves: usize }
+
+impl<A: Trace, B: Trace> OrderedPair<A, B> {
+    fn count(self) -> usize { self.leaves }
+
+    fn read(self, _ at: usize) -> (A, B) uses (src: ReadBuffer<0, u32>) {
+        let left = A::read(at)
+        let right = B::read(at)
+        (left, right)
+    }
+}
+
+fn ordered_pair<A: Trace, B: Trace + Anchor<Root = A::Root>>(
+    _ marker: A::Root,
+) -> Option<OrderedPair<A, B>> {
+    if A::SIZE != B::SIZE { return Option::None }
+    let left = A::paths(marker)
+    let right = B::paths(marker)
+    if left.count != right.count { return Option::None }
+    if !left.complete(A::SIZE) || !right.complete(B::SIZE) { return Option::None }
+    if !left.agrees(right) { return Option::None }
+    Option::Some(OrderedPair<A, B> { leaves: left.count })
+}
+
+fn read_ordered_pair<A: Trace, B: Trace + Anchor<Root = A::Root>>(
+    _ marker: A::Root, _ at: usize,
+) -> Option<(A, B)> uses (src: ReadBuffer<0, u32>) {
+    match ordered_pair<A, B>(marker) {
+        Option::Some(paired) => Option::Some(paired.read(at)),
+        Option::None => Option::None,
+    }
+}
+
+#[test]
+fn ordered_leaf_paths() uses (log: mut Log) {
+    var markers = Wire::empty()
+    for i in 0..Edge::WORDS { markers.log_u64(value: i.downcast().unwrap()) }
+    let root = with (ReadBuffer<0, u32> = markers) { Edge::take(0) }
+    let paths = Edge::paths(root)
+    let renamed = Renamed::paths(root)
+    let moved = Moved::paths(root)
+    let inverted = Inverted::paths(root)
+    paths.check_coverage()
+    renamed.check_coverage()
+    moved.check_coverage()
+    inverted.check_coverage()
+    assert(paths.agrees(renamed))
+    assert(!paths.agrees(moved))
+    assert(!paths.agrees(inverted))
+    assert(!moved.agrees(inverted))
+    assert(inverted.count == paths.count)
+    for i in 0..paths.count { assert(inverted.width[i] == paths.width[i]) }
+    paths.emit()
+    renamed.emit()
+    moved.emit()
+    inverted.emit()
+    var end: usize = 0
+    for i in 0..paths.count {
+        assert(paths.start[i] as usize == end)
+        end += paths.width[i]
+    }
+    assert(end == Edge::WORDS)
+}
+
+#[test]
+fn ordered_leaf_wire() uses (log: mut Log) {
+    let edge = Edge {
+        center: Complex {
+            re: Real::from_scaled(false, [11, 12, 13, 14]).unwrap(),
+            im: Real::from_scaled(true, [21, 22, 23, 24]).unwrap(),
+        },
+        defect: 31,
+    }
+    var wire = Wire::empty()
+    with (Log = mut wire) { edge.put() }
+    let decoded = with (ReadBuffer<0, u32> = wire) { Edge::read(0) }
+    var traced = Wire::empty()
+    with (Log = mut traced) { decoded.write() }
+    let expected: [u32; 9] = [11, 12, 13, 14, 21, 22, 23, 0x80000018, 31]
+    assert(wire.written == Edge::WORDS && traced.written == Edge::WORDS)
+    for i in 0..Edge::WORDS {
+        assert(wire.words[i] == expected[i])
+        assert(traced.words[i] == expected[i])
+        log_u64(wire.words[i] as u64)
+    }
+}
+
+#[test]
+fn ordered_pair_paths() {
+    var markers = Wire::empty()
+    for i in 0..Edge::WORDS { markers.log_u64(value: i.downcast().unwrap()) }
+    let root = with (ReadBuffer<0, u32> = markers) { Edge::take(0) }
+    let same = ordered_pair<Edge, Edge>(root)
+    match same {
+        Option::Some(paired) => assert(paired.count() == 3),
+        Option::None => assert(false),
+    }
+    let renamed = ordered_pair<Edge, Renamed>(root)
+    match renamed {
+        Option::Some(paired) => assert(paired.count() == 3),
+        Option::None => assert(false),
+    }
+    let moved = ordered_pair<Edge, Moved>(root)
+    assert(moved.is_none())
+    let inverted = ordered_pair<Edge, Inverted>(root)
+    assert(inverted.is_none())
+    let swapped = ordered_pair<Complex, Swapped>(root.center)
+    assert(swapped.is_none())
+    let reordered = ordered_pair<Moved, MovedRenamed>(root)
+    match reordered {
+        Option::Some(paired) => assert(paired.count() == 3),
+        Option::None => assert(false),
+    }
+}
+
+#[test]
+fn ordered_pair_read() {
+    var markers = Wire::empty()
+    for i in 0..Edge::WORDS { markers.log_u64(value: i.downcast().unwrap()) }
+    let root = with (ReadBuffer<0, u32> = markers) { Edge::take(0) }
+    let refuse = RefusePayload {}
+    let moved = with (ReadBuffer<0, u32> = refuse) {
+        read_ordered_pair<Edge, Moved>(root, 0)
+    }
+    assert(moved.is_none())
+    let inverted = with (ReadBuffer<0, u32> = refuse) {
+        read_ordered_pair<Edge, Inverted>(root, 0)
+    }
+    assert(inverted.is_none())
+    let moved_producer = with (ReadBuffer<0, u32> = refuse) {
+        read_ordered_pair<Moved, Edge>(root, 0)
+    }
+    assert(moved_producer.is_none())
+    let inverted_producer = with (ReadBuffer<0, u32> = refuse) {
+        read_ordered_pair<Inverted, Edge>(root, 0)
+    }
+    assert(inverted_producer.is_none())
+    let swapped = with (ReadBuffer<0, u32> = refuse) {
+        read_ordered_pair<Complex, Swapped>(root.center, 0)
+    }
+    assert(swapped.is_none())
+    let edge = Edge {
+        center: Complex {
+            re: Real::from_scaled(false, [11, 12, 13, 14]).unwrap(),
+            im: Real::from_scaled(true, [21, 22, 23, 24]).unwrap(),
+        },
+        defect: 31,
+    }
+    var wire = Wire::empty()
+    with (Log = mut wire) { edge.put() }
+    let accepted = with (ReadBuffer<0, u32> = wire) {
+        read_ordered_pair<Edge, Renamed>(root, 0)
+    }
+    match accepted {
+        Option::Some((left, right)) => {
+            assert(left.defect == 31 && right.defect == 31)
+            assert(ingot::equal_real(left.center.re, edge.center.re))
+            assert(ingot::equal_real(left.center.im, edge.center.im))
+            assert(ingot::equal_real(right.center.re, edge.center.re))
+            assert(ingot::equal_real(right.center.im, edge.center.im))
+        }
+        Option::None => assert(false),
+    }
+    var moved_wire = Wire::empty()
+    with (Log = mut moved_wire) { Moved { defect: 31, center: edge.center }.write() }
+    assert(moved_wire.written == Edge::WORDS && moved_wire.words[0] == 31)
+    let reordered = with (ReadBuffer<0, u32> = moved_wire) {
+        read_ordered_pair<Moved, MovedRenamed>(root, 0)
+    }
+    match reordered {
+        Option::Some((left, right)) => {
+            assert(left.defect == 31 && right.defect == 31)
+            assert(ingot::equal_real(left.center.re, edge.center.re))
+            assert(ingot::equal_real(left.center.im, edge.center.im))
+            assert(ingot::equal_real(right.center.re, edge.center.re))
+            assert(ingot::equal_real(right.center.im, edge.center.im))
+        }
+        Option::None => assert(false),
+    }
+}
