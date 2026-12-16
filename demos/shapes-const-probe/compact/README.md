@@ -1182,3 +1182,37 @@ each block. Only the two cooperative SPIR-V modules changed. Fewer
 barriers did not outweigh the other changes in this measurement.
 Keep one page as the default. The extra storage, addressing and sticky
 failure test all change together. No single cause follows from this test.
+
+### Retaining every legal implementation for calibration
+
+Use `parallel_plan::frontier::covers` when the measured cost belongs to
+a whole sequence. Supply the widths of interchangeable implementations,
+mandatory cuts after layers and availability by starting layer. Distinct
+IDs of equal width survive. A parent can price the resulting witnesses
+without assuming independent timings. Use the path solver instead for
+layout dependencies across cuts.
+
+The search visits candidates from the final pass backwards. For six
+implementations and four passes the unpruned tree contains at most
+6 + 36 + 216 + 1296 = 1554 candidate edges. A time or storage budget
+that cannot enumerate the whole menu yields zero rows and an incomplete
+flag. A complete empty menu instead means no legal schedule exists.
+This bound counts candidate edges, not evaluator instructions.
+
+In the snapshot experiment, the reader at layer one requires a cut.
+The other three launches admit 36 physical plans. Reproduce the check
+against independently enumerated Lean data from this directory.
+
+```sh
+node check-layouts.mjs "$out" json frontier > "$out/frontier.json"
+node frontier-certificate.mjs "$out/frontier.json" > "$out/Snapshot.lean"
+lean "$out/Snapshot.lean"
+node check-layouts.mjs "$out" verify calibrated
+```
+
+The closed theorem checks starts, widths, tile counts, group counts,
+publication and order for the supplied menu. It makes no claim about the
+Fe compiler, GPU arithmetic or optimality on other devices. The nested
+scan uses the same search with three blocks, four possible widths, a cut
+after eight values and a bound of 4 + 16 + 64 attempts. Its six recipes
+all agree with the bush scan on noncommuting affine maps.

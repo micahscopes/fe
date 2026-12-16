@@ -32,3 +32,8 @@ trait is still opaque. Accepting it unconditionally could change which
 method is selected. See the glob extension case in the driver test
 generated_module_selection.rs. The compact device bridge uses the
 module-qualified form.
+
+The range and counter controls still diverge on f12fe425a6. The new
+acceptance site is compact/src/lib.fe in snapshot_frontier. The range
+form needs constant start, has, next and at for the finite index loops.
+Its full test must preserve every physical launch in the 36-row menu.

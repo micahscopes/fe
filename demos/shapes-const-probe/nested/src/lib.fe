@@ -368,19 +368,71 @@ static_assert(SCAN_L.depth == 4 && SCAN_L.variant == 1)
 fn blocked_scan<A: Copy, M: Monoid<A>>(_ xs: [A; 16], _ depth: usize) -> ([A; 16], A) {
     let width: usize = 1 << depth
     assert(width <= 16 && width != 0)
+    scan_blocks<A,M,16>(xs, [width; 16], 16/width)
+}
+
+fn scan_blocks<A: Copy, M: Monoid<A>, const N: usize>(
+    _ xs: [A; 16], _ widths: [usize; N], _ count: usize,
+) -> ([A; 16], A) {
+    assert(count <= N)
     var out = [M::empty(); 16]
     var carry: A = M::empty()
-    for block in 0..(16 / width) {
+    var start: usize = 0
+    for block in 0..count {
+        let width = widths[block]
+        assert(width > 0 && width <= 16-start)
         var local: A = M::empty()
-        let start = block * width
         for i in start..start+width {
             out[i] = local
             local = M::op(local, xs[i])
         }
         for i in start..start+width { out[i] = M::op(carry, out[i]) }
         carry = M::op(carry, local)
+        start += width
     }
+    assert(start == 16)
     (out, carry)
+}
+
+// The same exact-cover search as the GPU transform. A consumer needs
+// the carry after element eight. Keep all three-block implementations,
+// including unequal widths, until the enclosing computation prices them.
+const BLOCKS: [usize; 4] = [2,4,6,8]
+const fn scan_covers() -> parallel_plan::frontier::Menu<3,6> {
+    var cuts = [false; 16]
+    cuts[7] = true
+    parallel_plan::frontier::covers<16,4,3,6>(BLOCKS, cuts, [[true; 4]; 16], 84)
+}
+const SCAN_COVERS: parallel_plan::frontier::Menu<3,6> = scan_covers()
+static_assert(SCAN_COVERS.complete && SCAN_COVERS.count == 6)
+
+#[test]
+fn unequal_scan_covers() {
+    check_covers<Bush<2>>()
+}
+
+fn check_covers<S: * -> * + Container + Index>() {
+    let id: Affine<SmallField> = Compose::empty()
+    var xs = [id; 16]
+    for i in 0..16 {
+        xs[i] = Affine { m: SmallField::from_size(i+2), b: SmallField::one() }
+    }
+    let (expected, total) = S::lscan<Compose, Affine<SmallField>>(
+        from_array<S, Affine<SmallField>, 16>(xs))
+    var seen: u64 = 0
+    for recipe in SCAN_COVERS.recipes {
+        let widths = [BLOCKS[recipe[0]], BLOCKS[recipe[1]], BLOCKS[recipe[2]]]
+        assert(widths[0] == 8 || widths[0]+widths[1] == 8)
+        let key: u64 = (recipe[0]*16+recipe[1]*4+recipe[2]).downcast().unwrap()
+        assert(seen & (1 << key) == 0)
+        seen |= 1 << key
+        let (prefix, end) = scan_blocks<Affine<SmallField>,Compose,3>(xs, widths, 3)
+        for i in 0..16 {
+            let y = S::at(expected, i)
+            assert(prefix[i].m == y.m && prefix[i].b == y.b)
+        }
+        assert(end.m == total.m && end.b == total.b)
+    }
 }
 
 fn scan_law<S: * -> * + Container + Index, K: Field>(_ depth: usize) {

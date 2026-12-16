@@ -928,39 +928,47 @@ impl core::Copy for ReplayCover {}
 const fn snapshot_frontier() -> [ReplayCover; 36] {
     let empty = ReplayCover { priced: NativePlan { word: 0, work: 0 }, counts: [0; 10] }
     var result = [empty; 36]
-    var size: usize = 0
-    var code: usize = 0
-    while code < 216 {
-        var digits = code
-        var start: usize = 1
-        var word: u32 = 1
-        var work = INTERVALS[0][0] as u64
+    let widths: [usize; 6] = [1,2,4,7,7,7]
+    let readers = requirements<16>(at_layer<16>(1, SNAPSHOT), [false; 16], [0; 16])
+    var cuts = [false; 16]
+    var allowed = [[false; 6]; 16]
+    var pos: usize = 0
+    while pos < 16 {
+        cuts[pos] = readers[pos].visible
+        var digit: usize = 0
+        while digit < 6 {
+            allowed[pos][digit] = if digit < 3 { INTERVALS[pos][digit] != 0 }
+                else { pos < 10 && TILE_COSTS[digit-3][pos] != 0 }
+            digit += 1
+        }
+        pos += 1
+    }
+    let menu = parallel_plan::frontier::covers<16,6,4,36>(widths, cuts, allowed, 1554)
+    assert(menu.complete && menu.count == 36)
+    var i: usize = 0
+    while i < 36 {
+        var start: usize = 0
+        var word: u32 = 0
+        var work: u64 = 0
         var counts: [u32; 10] = [0; 10]
-        var pass: u32 = 1
-        while pass < 4 && start < 16 {
-            let digit = digits % 6
-            digits /= 6
-            let tag: u32 = [1,2,4,7,7,7][digit]
-            let width = tag as usize
-            if start + width > 16 { break }
+        var pass: u32 = 0
+        while pass < 4 {
+            let digit = menu.recipes[i][pass as usize]
+            let width = widths[digit]
             let ns = if digit < 3 { INTERVALS[start][digit] } else {
                 counts[start] = [1,2,4][digit-3]
                 TILE_COSTS[digit-3][start]
             }
-            if ns == 0 { break }
-            work += (ns as u64) + (BROWSER_GAP as u64)
+            if pass > 0 { work += BROWSER_GAP as u64 }
+            work += ns as u64
+            let tag: u32 = width.downcast_truncate()
             word |= tag << (3*pass)
             start += width
             pass += 1
         }
-        if pass == 4 && start == 16 {
-            assert(size < 36)
-            result[size] = ReplayCover { priced: NativePlan { word, work }, counts }
-            size += 1
-        }
-        code += 1
+        result[i] = ReplayCover { priced: NativePlan { word, work }, counts }
+        i += 1
     }
-    assert(size == 36)
     result
 }
 const SNAPSHOT_FRONTIER: [ReplayCover; 36] = snapshot_frontier()
