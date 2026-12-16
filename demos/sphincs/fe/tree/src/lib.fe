@@ -1,0 +1,263 @@
+//! An indexed binary Merkle tree over `RPow<Pair, A>`. The leaves are
+//! already interpreted values. The node algebra combines two ordered children
+//! at a given height and position.
+//!
+//! Starting the root at position `c` gives a node of local index `i` at
+//! height `h` the position `c * 2^(A-h) + i`. Descending from position
+//! `p` gives children at `2*p` and `2*p+1`, preserving that formula.
+//! Climbing from the global leaf position reverses the same calculation.
+//! At each step the current position's parity determines the child order.
+//! An opening at a node of height `h` puts the other child's root in slot
+//! `h-1` and obtains the earlier slots from the chosen child.
+//! Inductively, each step computes the same labelled parent as the fold.
+//!
+//! For constant-cost nodes, the fold has work W(A) = 2 W(A-1) + O(1)
+//! and dependency span S(A) = S(A-1) + O(1), with constant base cases.
+//! Thus it has O(2^A) work, O(A+1) span and exactly 2^A - 1 node calls.
+//! An opening folds disjoint sibling subtrees with a total of 2^A - 1 - A
+//! internal nodes. At each level the sibling fold and the next path step
+//! can proceed independently, giving O(2^A) work and O(A+1) span.
+//! Climbing takes A successive node calls and O(A+1) work and span.
+//! The span bounds describe the dependency graph with independent branches
+//! evaluated in parallel. These Fe functions execute sequentially.
+
+use core::{Copy, Default}
+use structure::{Comp, Pair, Par1, RPow, from_array}
+
+/// A pure algebra for ordered internal-node evaluation.
+pub trait Node<K> {
+    fn node(_ height: usize, _ position: u64, _ children: own Pair<K>) -> K
+}
+
+/// Structural operations for the binary powers of `Pair`.
+///
+/// The recursive methods expect checked addresses, a local index in range
+/// and sufficient sibling slots for the height of the current subtree.
+/// Use `root` and `open` to check those preconditions at the boundary.
+pub trait MerkleShape where Self: * -> * {
+    const HEIGHT: usize
+
+    fn fold_at<N: Node<K>, K: Copy>(self: Self<K>, _ position: u64) -> K
+
+    fn open_at<N: Node<K>, K: Copy, const A: usize>(
+        self: Self<K>, _ position: u64, _ index: u64, _ siblings: mut [K; A],
+    ) -> K
+}
+
+impl MerkleShape for Par1 {
+    const HEIGHT: usize = 0
+
+    fn fold_at<N: Node<K>, K: Copy>(self: Self<K>, _ position: u64) -> K {
+        self.a
+    }
+
+    fn open_at<N: Node<K>, K: Copy, const A: usize>(
+        self: Self<K>, _ position: u64, _ index: u64, _ siblings: mut [K; A],
+    ) -> K {
+        self.a
+    }
+}
+
+impl<F: * -> * + MerkleShape> MerkleShape for Comp<Pair, F> {
+    const HEIGHT: usize = F::HEIGHT + 1
+
+    fn fold_at<N: Node<K>, K: Copy>(self: Self<K>, _ position: u64) -> K {
+        let left = F::fold_at<N, K>(self.inner.a, 2 * position)
+        let right = F::fold_at<N, K>(self.inner.b, 2 * position + 1)
+        N::node(Self::HEIGHT, position, Pair { a: left, b: right })
+    }
+
+    fn open_at<N: Node<K>, K: Copy, const A: usize>(
+        self: Self<K>, _ position: u64, _ index: u64, _ siblings: mut [K; A],
+    ) -> K {
+        let half = (1 as u64) << F::HEIGHT.downcast_truncate()
+        let left = 2 * position
+        let right = left + 1
+        if index < half {
+            siblings[F::HEIGHT] = F::fold_at<N, K>(self.inner.b, right)
+            F::open_at<N, K, A>(self.inner.a, left, index, mut siblings)
+        } else {
+            siblings[F::HEIGHT] = F::fold_at<N, K>(self.inner.a, left)
+            F::open_at<N, K, A>(self.inner.b, right, index - half, mut siblings)
+        }
+    }
+}
+
+const MAX_POSITION: u64 = 0xffffffffffffffff
+
+/// The leaf count and the last leaf position must both fit in a u64.
+fn valid_prefix(_ height: usize, _ prefix: u64) -> bool {
+    height < 64 && prefix <= MAX_POSITION >> height.downcast_truncate()
+}
+
+fn valid_leaf(_ height: usize, _ prefix: u64, _ index: u64) -> bool {
+    valid_prefix(height, prefix) && index < ((1 as u64) << height.downcast_truncate())
+}
+
+/// Fold a shaped tree whose root has the given forest prefix.
+pub fn root<S: * -> * + MerkleShape, N: Node<K>, K: Copy>(
+    _ tree: S<K>, _ prefix: u64,
+) -> Option<K> {
+    if !valid_prefix(S::HEIGHT, prefix) {
+        return Option::None
+    }
+    Option::Some(S::fold_at<N, K>(tree, prefix))
+}
+
+pub struct Opening<K, const A: usize> {
+    pub leaf: K,
+    pub siblings: [K; A],
+}
+
+/// Open a local leaf index. Sibling slot zero is adjacent to the leaf.
+pub fn open<S: * -> * + MerkleShape, N: Node<K>, K: Copy + Default, const A: usize>(
+    _ tree: S<K>, _ prefix: u64, _ index: u64,
+) -> Option<Opening<K, A>> {
+    if A != S::HEIGHT || !valid_leaf(S::HEIGHT, prefix, index) {
+        return Option::None
+    }
+    // The descent writes every slot before the buffer is returned.
+    var siblings: [K; A] = [K::default(); A]
+    let leaf = S::open_at<N, K, A>(tree, prefix, index, mut siblings)
+    Option::Some(Opening { leaf, siblings })
+}
+
+/// Reconstruct a candidate root. The caller supplies the expected tree height
+/// and compares the result with its trusted root.
+pub fn climb<N: Node<K>, K: Copy, const A: usize>(
+    _ height: usize, _ prefix: u64, _ index: u64, _ leaf: own K, _ siblings: [K; A],
+) -> Option<K> {
+    if A != height || !valid_leaf(height, prefix, index) {
+        return Option::None
+    }
+    var position = (prefix << height.downcast_truncate()) + index
+    var value = leaf
+    for z in 0..A {
+        let sibling = siblings[z]
+        let children = if position % 2 == 0 {
+            Pair { a: value, b: sibling }
+        } else {
+            Pair { a: sibling, b: value }
+        }
+        position = position / 2
+        value = N::node(z + 1, position, children)
+    }
+    Option::Some(value)
+}
+
+// A non-cryptographic arithmetic fixture that exposes child order and both labels.
+struct Labelled {}
+impl Node<u64> for Labelled {
+    fn node(_ height: usize, _ position: u64, _ children: own Pair<u64>) -> u64 {
+        let label: u64 = height.downcast_truncate()
+        children.a.wrapping_mul(3)
+            .wrapping_add(children.b.wrapping_mul(5))
+            .wrapping_add(label.wrapping_mul(11))
+            .wrapping_add(position.wrapping_mul(17))
+    }
+}
+
+type Tree3 = RPow<Pair, 3>
+const LEAVES: [u64; 8] = [2, 3, 5, 7, 11, 13, 17, 19]
+
+/// Bottom-up oracle over flat levels. Each loop reads only the previous level.
+fn oracle(_ prefix: u64) -> [[u64; 8]; 4] {
+    var levels = [[0 as u64; 8]; 4]
+    levels[0] = LEAVES
+    var width: usize = 8
+    for height in 1..4 {
+        width = width / 2
+        for i in 0..width {
+            let left = levels[height - 1][2 * i]
+            let right = levels[height - 1][2 * i + 1]
+            let level_width: u64 = width.downcast_truncate()
+            let index: u64 = i.downcast_truncate()
+            let label: u64 = height.downcast_truncate()
+            let address = prefix * level_width + index
+            levels[height][i] = 3 * left + 5 * right + 11 * label + 17 * address
+        }
+    }
+    levels
+}
+
+fn check_openings(_ prefix: u64) {
+    let tree = from_array<Tree3, u64, 8>(LEAVES)
+    let levels = oracle(prefix)
+    let expected = levels[3][0]
+    assert(root<Tree3, Labelled, u64>(tree, prefix) == Option::Some(expected))
+    for i in 0..8 {
+        let index: u64 = i.downcast_truncate()
+        let opening = open<Tree3, Labelled, u64, 3>(tree, prefix, index).unwrap()
+        assert(opening.leaf == levels[0][i])
+        for z in 0..3 {
+            assert(opening.siblings[z] == levels[z][(i >> z) ^ 1])
+        }
+        let rebuilt = climb<Labelled, u64, 3>(3, prefix, index, opening.leaf, opening.siblings)
+        assert(rebuilt == Option::Some(expected))
+
+        // Flip the bottom orientation, or reconstruct under the wrong prefix.
+        let flipped = climb<Labelled, u64, 3>(3, prefix, index ^ 1, opening.leaf, opening.siblings)
+        let relabelled = climb<Labelled, u64, 3>(3, prefix + 1, index, opening.leaf, opening.siblings)
+        assert(flipped != Option::Some(expected))
+        assert(relabelled != Option::Some(expected))
+    }
+}
+
+struct WrongHeight {}
+impl Node<u64> for WrongHeight {
+    fn node(_ height: usize, _ position: u64, _ children: own Pair<u64>) -> u64 {
+        Labelled::node(height - 1, position, children)
+    }
+}
+
+#[test]
+fn tree_laws() {
+    check_openings(0)
+    check_openings(5)
+
+    let tree = from_array<Tree3, u64, 8>(LEAVES)
+    let opening = open<Tree3, Labelled, u64, 3>(tree, 5, 0).unwrap()
+    let expected = root<Tree3, Labelled, u64>(tree, 5).unwrap()
+    let siblings = opening.siblings
+    let reversed = [siblings[2], siblings[1], siblings[0]]
+    assert(climb<Labelled, u64, 3>(3, 5, 0, opening.leaf, reversed) != Option::Some(expected))
+    assert(climb<WrongHeight, u64, 3>(3, 5, 0, opening.leaf, siblings) != Option::Some(expected))
+}
+
+#[test]
+fn tree_validates_path_and_address() {
+    let tree = from_array<Tree3, u64, 8>(LEAVES)
+    let opening = open<Tree3, Labelled, u64, 3>(tree, 5, 0).unwrap()
+    let siblings = opening.siblings
+    assert(open<Tree3, Labelled, u64, 3>(tree, 5, 8).is_none())
+    assert(open<Tree3, Labelled, u64, 2>(tree, 5, 0).is_none())
+    assert(climb<Labelled, u64, 3>(3, 5, 8, opening.leaf, siblings).is_none())
+    let short = [siblings[0], siblings[1]]
+    let long = [siblings[0], siblings[1], siblings[2], 0]
+    assert(climb<Labelled, u64, 2>(3, 5, 0, opening.leaf, short).is_none())
+    assert(climb<Labelled, u64, 4>(3, 5, 0, opening.leaf, long).is_none())
+
+    let too_large = (1 as u64) << 61
+    assert(root<Tree3, Labelled, u64>(tree, too_large).is_none())
+    assert(open<Tree3, Labelled, u64, 3>(tree, too_large, 0).is_none())
+    assert(climb<Labelled, u64, 3>(3, too_large, 0, opening.leaf, siblings).is_none())
+    assert(climb<Labelled, u64, 64>(64, 0, 0, 2, [0; 64]).is_none())
+
+    let last_prefix = too_large - 1
+    let last = open<Tree3, Labelled, u64, 3>(tree, last_prefix, 7).unwrap()
+    let expected = root<Tree3, Labelled, u64>(tree, last_prefix).unwrap()
+    assert(climb<Labelled, u64, 3>(3, last_prefix, 7, last.leaf, last.siblings) == Option::Some(expected))
+}
+
+#[test]
+fn tree_height_zero() {
+    let leaf = Par1 { a: 42 as u64 }
+    let prefix = 0xffffffffffffffff as u64
+    assert(root<Par1, Labelled, u64>(leaf, prefix) == Option::Some(42))
+    let empty = open<Par1, Labelled, u64, 0>(leaf, prefix, 0).unwrap()
+    assert(empty.leaf == 42)
+    assert(climb<Labelled, u64, 0>(0, prefix, 0, empty.leaf, empty.siblings) == Option::Some(42))
+    assert(open<Par1, Labelled, u64, 0>(leaf, prefix, 1).is_none())
+    assert(climb<Labelled, u64, 0>(0, 0, 1, empty.leaf, empty.siblings).is_none())
+    assert(climb<Labelled, u64, 1>(0, 0, 0, empty.leaf, [0]).is_none())
+}
