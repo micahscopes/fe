@@ -927,3 +927,34 @@ Twenty samples per policy excluded warmup and the dense check.
 Both selected WGSL exchange files matched the earlier shared unroll
 diagnostic byte for byte. The experimental native SPIR-V product
 substitution remains common to the two runs.
+
+## Exchange bounds on browser WebGPU
+
+Run `node time-preview.mjs before.html after.html` and repeat with
+`reverse` as the last argument. Evaluate each emitted function in a
+secure Chromium WebGPU page with timestamp-query. Use preview.mjs
+bundles with identical Wasm and private shaders. Only cached and tile
+are replaced. Both variants run the same launch.js with per-profile
+timestamp resources, concurrent Fe waves and per-pass readback.
+Discard the first pair in each order. For each profile and vector sum
+the timestamp deltas over its transform passes, excluding setup.
+These sums include any contention during a pass and omit host gaps.
+
+AMD RDNA 3, 65,536 elements, median µs over 24 transforms per cell
+(eight launches with three vectors each), compiler aeda925124 versus
+its parent with identical Wasm:
+
+| profile | prior | bounds |
+|---|---:|---:|
+| cached measured | 261.711 | 250.771 |
+| cached exposed | 287.040 | 273.212 |
+| RTX schedule replayed on AMD | 282.230 | 270.447 |
+| private measured (unchanged) | 389.050 | 391.515 |
+| private exposed (unchanged) | 411.472 | 416.381 |
+
+Cached measured improved in both orders (262.212 to 251.272 and
+257.163 to 245.642). Control movement reversed direction. Whole
+instrumented runProfiles wall medians were 531.0 and 528.7 ms for
+device setup, pipeline creation, all five profiles, checks and release.
+No material startup gain established. This uses the temporary preview
+adapter and does not measure the production bridge.
