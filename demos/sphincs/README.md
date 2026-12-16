@@ -1,5 +1,7 @@
 # Scheduling public hash chains
 
+For the integrated v4 replay, start with [the preview guide](PREVIEW.md).
+
 This slice of the application examples from d35bf0fb48 exercises the same
 `parallel_plan` ingot as the nested transform. The input is a rectangle of
 independent chains. Within each chain the order of labelled Keccak calls
