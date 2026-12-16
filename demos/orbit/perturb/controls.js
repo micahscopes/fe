@@ -61,6 +61,13 @@
         const final=orbit.level(view,target())
         lastLevel=final
         const label='2^'+(view[3]-8)+'× · '
+        const prepare=async count=>{
+            if(orbit.prepare)await orbit.prepare(count,(index,total,name)=>{
+                if(active(token))output.textContent='Preparing '+name+' · '+index+'/'+total
+            })
+            return active(token)
+        }
+        if(orbit.prepare&&!await prepare(1))return
         const transition=orbit.transition(token,()=>revision)
         try {
             for(const level of final?[0,final]:[0]){
@@ -98,12 +105,18 @@
                 if(!active(token))return
                 if(!final)paint(layer)
                 else if(!level){
+                    // Put a complete frame on screen before compiling presentation passes.
+                    if(orbit.prepare){
+                        paint(layer)
+                        if(!await prepare(3))return
+                    }
                     const soft=await transition.blur(width,height,layer)
                     if(!active(token))return
                     paint(soft)
                 }else if(matchMedia('(prefers-reduced-motion: reduce)').matches){
                     paint(layer)
                 }else{
+                    if(orbit.prepare&&!await prepare(4))return
                     const blend=transition.settle(width,height,layer)
                     const next=clock.sequence(token)
                     for(;;){

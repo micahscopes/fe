@@ -100,3 +100,43 @@ for(const failure of ['compile','alloc1','alloc2','alloc3','alloc4','write','sub
     assert.deepEqual([scopes,owned.size,mapped.size,deviceClosed],[0,0,0,1])
     console.log(failure,{created,unmapped,copies})
 }
+
+// The camera can be attached while compilation is pending. A second
+// request shares the same pipeline. Disposal rejects a late completion.
+for(const cancel of [false,true]){
+    let outstanding=0,closed=0,compiles=0,release
+    const callbacks=[]
+    const host=new Proxy({
+        GPU_requestAdapter:()=>({info:{}}),
+        GPUDevice_createComputePipelineAsync(){
+            assert.equal(++outstanding,1)
+            compiles++
+            return new Promise(resolve=>{release=()=>{outstanding--;resolve({})}})
+        },
+        GPUDevice_destroy(){closed++},
+    },{get:(obj,key)=>obj[key]??(()=>undefined)})
+    const start=open(host,{}, {},{})
+    const orbit=await start(wasm,'',['','',''],true)
+    assert.equal(compiles,0)
+    const progress=(i,n,name)=>callbacks.push([i,n,name])
+    const first=orbit.prepare(1,progress),second=orbit.prepare(1,progress)
+    assert.equal(compiles,1)
+    if(cancel)orbit.close()
+    release()
+    if(cancel)await Promise.all([assert.rejects(first,/closed/),assert.rejects(second,/closed/)])
+    else{
+        await Promise.all([first,second])
+        await orbit.prepare(1,progress)
+        assert.equal(compiles,1)
+        for(const n of [2,3,4]){
+            const next=orbit.prepare(n,progress)
+            release()
+            await next
+        }
+        assert.equal(compiles,4)
+    }
+    assert.deepEqual(callbacks.map(([i])=>i),cancel?[1]:[1,2,3,4])
+    orbit.close()
+    assert.equal(closed,1)
+    assert.equal(outstanding,0)
+}

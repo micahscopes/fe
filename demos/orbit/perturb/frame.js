@@ -1,6 +1,6 @@
 // Transport for an immutable frame request. All WebGPU calls use the
 // generated catalog bindings. Reuse the pipeline across requests.
-async function openOrbit(wasm, code, preview=[]) {
+async function openOrbit(wasm, code, preview=[], lazy=false) {
     const port=wordPort(()=>fe)
     let packet = []
     const {instance:{exports:fe}} = await WebAssembly.instantiate(wasm,{env:{
@@ -27,17 +27,37 @@ async function openOrbit(wasm, code, preview=[]) {
         if(err) throw Error(err.message)
         return pipeline
     }
-    let pipe
-    const stages=[]
-    try {
-        pipe=await compile(code)
-        for(const source of preview)stages.push(await compile(source))
-    } catch(e) { host.GPUDevice_destroy(d); throw e }
+    // Keep at most one compiler request in flight on mobile. The page
+    // installs its camera before warming the first pipeline. Validation
+    // scopes for preparation and dispatch must never overlap.
+    const sources=[code,...preview],pipelines=[]
+    const names=['perturbation','horizontal blur','vertical blur','fade']
+    let closed=false,preparing
+    function close(){
+        if(!closed){closed=true;host.GPUDevice_destroy(d)}
+    }
+    async function prepare(count,progress=()=>{}){
+        if(count>sources.length)throw Error('Missing Orbit pass')
+        while(pipelines.length<count){
+            if(closed)throw Error('Orbit closed')
+            if(!preparing){
+                const id=pipelines.length
+                progress(id+1,sources.length,names[id])
+                preparing=compile(sources[id]).then(pipeline=>{
+                    if(closed)throw Error('Orbit closed')
+                    pipelines.push(pipeline)
+                }).catch(error=>{
+                    throw Error('Orbit '+names[id]+' pipeline failed · '+error.message)
+                }).finally(()=>{preparing=undefined})
+            }
+            await preparing
+        }
+    }
+    if(!lazy)try{await prepare(sources.length)}catch(error){close();throw error}
     const bind = (pipeline,i,bs)=>host.GPUDevice_createBindGroup(d,
         host.GPUBindGroupDescriptor_make_layout_entries(
             host.GPUComputePipeline_getBindGroupLayout(pipeline,i),bs.map((b,j)=>
                 host.GPUBindGroupEntry_make_binding_resource(j,host.GPUBufferBinding_make_buffer(b)))))
-    const pipelines=[pipe,...stages]
     function dispatch(enc,operation,arena,status,n) {
         packet=[]
         const count=fe.orbit_dispatch(operation,n)
@@ -222,6 +242,6 @@ async function openOrbit(wasm, code, preview=[]) {
         fe.orbit_focus(...view,index)
         return packet
     }
-    return {frame,transition,submit,focus,level,move,band,close:()=>host.GPUDevice_destroy(d),
+    return {frame,transition,submit,focus,level,move,band,prepare,close,
         vendor:adapter.info.vendor,architecture:adapter.info.architecture}
 }

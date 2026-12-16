@@ -15,7 +15,7 @@ const preview=['horizontal','vertical','fade'].map(name=>readFileSync(join(dir,'
 const start=`${local('../../shapes-const-probe/compact/gpu-host.js')}
 ${wordBinding(bytes,manifest,'orbit_frame',completion)}
 ${local('frame.js')}
-const orbit=await openOrbit(Uint8Array.from(atob('${wasm}'),c=>c.charCodeAt(0)),${JSON.stringify(shader)},${JSON.stringify(preview)})`
+const orbit=await openOrbit(Uint8Array.from(atob('${wasm}'),c=>c.charCodeAt(0)),${JSON.stringify(shader)},${JSON.stringify(preview)},${process.argv[3]==='page'})`
 if(process.argv[3]==='page') {
     const module=readFileSync(join(dir,'orbit_camera.wasm'))
     const cameraManifest=JSON.parse(readFileSync(join(dir,'orbit_camera.manifest.json')))
