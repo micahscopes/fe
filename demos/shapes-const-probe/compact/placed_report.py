@@ -1,11 +1,13 @@
 """Read a mirrored 4M stage-specialization sweep and two upstream runs."""
 from pathlib import Path
 from statistics import median
+import ast
 import math
 import sys
 
 folder = Path(sys.argv[1])
 devices = set()
+plans = set()
 order = ["shared-auto", "generated-auto", "placed-auto"]
 results = {key: [] for key in [*order, "cuda"]}
 for i, key in enumerate(order + order[::-1] + ["cuda"] * 2, 1):
@@ -17,11 +19,16 @@ for i, key in enumerate(order + order[::-1] + ["cuda"] * 2, 1):
         target = ["4194304", "NN"]
     else:
         devices.add(log.pop(0))
-        assert "mixed22 CTFE [7, 2, 7, 2, 4]" in err
-        assert "mixed22 Fe selected 4 tiles" in err
-        for mode in [2, 7]:
+        plan, = (line for line in err if line.startswith("mixed22 CTFE "))
+        layout, = (line for line in err if line.startswith("mixed22 Fe selected "))
+        widths = tuple(ast.literal_eval(plan.removeprefix("mixed22 CTFE ")))
+        tiles = int(layout.split()[3])
+        assert tiles in (1, 2, 4) and sum(widths) == 22
+        assert all(type(w) is int and w in (1, 2, 4, 7) for w in widths)
+        plans.add((tiles, widths))
+        for mode in (2, max(widths)):
             assert f"mixed22 {mode} dense verified 4194304" in err
-        target = ["mixed22", "7"]
+        target = ["mixed22", str(max(widths))]
     rows = [line.split() for line in log if line.split()[:2] == target]
     assert [int(row[2]) for row in rows] == list(range(11))
     for _, _, _, gpu, host in rows[1:]:
@@ -30,7 +37,9 @@ for i, key in enumerate(order + order[::-1] + ["cuda"] * 2, 1):
         results[key].append(sample)
 
 assert len(devices) == 1
-print(devices.pop())
+assert len(plans) == 1, "cannot compare runs with different schedules"
+tiles, widths = plans.pop()
+print(devices.pop(), tiles, "tiles", widths)
 print("probe | samples | device µs | host ms")
 for key, samples in results.items():
     device, host = map(median, zip(*samples))

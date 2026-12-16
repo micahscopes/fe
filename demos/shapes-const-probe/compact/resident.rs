@@ -371,7 +371,7 @@ fn main() {
         } else {
             1
         };
-        let tile = cooperative.then(|| {
+        let tile = (cooperative && !shared).then(|| {
             let striped = format!("striped{tiles}");
             let file = if tiles > 1 && n == 1 << 22 {
                 &striped
@@ -388,12 +388,9 @@ fn main() {
             };
             compile(std::fs::read_to_string(format!("{dir}/{file}.wgsl")).unwrap())
         });
-        let split = shared.then(|| {
-            let load = |name: &str| {
-                compile(std::fs::read_to_string(format!("{dir}/{name}.wgsl")).unwrap())
-            };
-            [load("shared22"), load(&format!("shared_tile{tiles}"))]
-        });
+        // Load shared artifacts on demand. A specialized cover can be
+        // exported independently of all the other measured layouts.
+        let mut kernels = std::collections::BTreeMap::new();
         let radices = storage(20);
         for width in [1u32, 2, 4] {
             q.write_buffer(&radices, 4 * width as u64, &(1u32 << width).to_le_bytes());
@@ -415,10 +412,17 @@ fn main() {
                     .collect();
             }
         }
+        // Preserve which cover came from setup even when the largest
+        // width coincides with the reference or the run order changes.
+        let selected_index = if reverse {
+            0
+        } else {
+            cuts.len().saturating_sub(1)
+        };
         if reverse {
             cuts.reverse();
         }
-        for steps in cuts {
+        for (index, steps) in cuts.into_iter().enumerate() {
             let passes = steps.len() as u32;
             let label = if sweep || trial.is_some() {
                 steps.iter().fold(0, |acc, width| 10 * acc + width)
@@ -459,37 +463,30 @@ fn main() {
             let mut immutable = Vec::new();
             // Only the Fe-selected schedule has specialized artifacts.
             // Keep the width-two reference on the original ABI.
-            let variants = (specialized && label != 2).then(|| {
+            let use_variants = specialized && index == selected_index;
+            let mut split = Vec::new();
+            if shared {
                 let mut begin = 0;
-                steps
-                    .iter()
-                    .map(|&width| {
-                        let path = if !generated {
-                            format!("{dir}/edge-{tiles}-{begin}-{width}.wgsl")
-                        } else if placed && width == 7 {
-                            format!("{dir}/placed-{tiles}-{begin}.wgsl")
-                        } else if width == 7 {
-                            format!("{dir}/shared_tile{tiles}.wgsl")
-                        } else {
-                            format!("{dir}/pass{begin:02}.wgsl")
-                        };
-                        begin += width;
-                        compile(std::fs::read_to_string(path).unwrap())
-                    })
-                    .collect::<Vec<_>>()
-            });
-            let kernel_at = |i: usize| {
-                if let Some(v) = &variants {
-                    &v[i]
-                } else {
-                    &split.as_ref().unwrap()[usize::from(steps[i] == 7)]
+                for &width in &steps {
+                    let file = match (use_variants, width) {
+                        (true, _) if !generated => format!("edge-{tiles}-{begin}-{width}"),
+                        (true, 7) if placed => format!("placed-{tiles}-{begin}"),
+                        (_, 7) => format!("shared_tile{tiles}"),
+                        (true, _) => format!("pass{begin:02}"),
+                        _ => "shared22".to_string(),
+                    };
+                    let pipeline = kernels.entry(file.clone()).or_insert_with(|| {
+                        compile(std::fs::read_to_string(format!("{dir}/{file}.wgsl")).unwrap())
+                    });
+                    split.push(pipeline.clone());
+                    begin += width;
                 }
-            };
+            }
             let mut split_status = Vec::new();
-            if split.is_some() {
+            if shared {
                 let mut begin = 0u32;
                 for (i, &width) in steps.iter().enumerate() {
-                    let pipeline = kernel_at(i);
+                    let pipeline = &split[i];
                     let header = storage(8);
                     q.write_buffer(&header, 0, &begin.to_le_bytes());
                     q.write_buffer(&header, 4, &(1u32 << width).to_le_bytes());
@@ -562,11 +559,10 @@ fn main() {
                 });
                 for i in 0..passes {
                     let width = steps[i as usize];
-                    let (pipeline, groups, status, count) = if width == 7 {
-                        let (t, g, s) = tile_bindings.as_ref().unwrap();
-                        (*t, g, s, n / (128 * per_group))
+                    let count = if width == 7 {
+                        n / (128 * per_group)
                     } else {
-                        (&pipe, &groups, &status, n / (64 << width))
+                        n / (64 << width)
                     };
                     if !fixed {
                         enc.copy_buffer_to_buffer(&layers, (begin * 4) as u64, &params, 0, 4);
@@ -608,10 +604,13 @@ fn main() {
                             .forget_lifetime();
                         &mut individual
                     };
-                    let (pipeline, flag) = if split.is_some() {
-                        (kernel_at(i as usize), &split_status[i as usize])
+                    let (pipeline, flag, groups) = if shared {
+                        (&split[i as usize], &split_status[i as usize], &groups)
+                    } else if width == 7 {
+                        let (t, g, s) = tile_bindings.as_ref().unwrap();
+                        (*t, &s[i as usize + 1], g)
                     } else {
-                        (pipeline, &status[i as usize + 1])
+                        (&pipe, &status[i as usize + 1], &groups)
                     };
                     p.set_pipeline(pipeline);
                     p.set_bind_group(

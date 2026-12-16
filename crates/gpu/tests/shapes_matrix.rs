@@ -249,6 +249,39 @@ fn nested_products() {
     assert_ne!(shaders[0], shaders[1]);
 }
 
+// The setup invocation that publishes the GPU plan also determines
+// which specializations to export. Interpret only lane zero. Its root
+// table writes still need a full-size destination.
+fn selected_stages(setup: &Lowered) -> (u32, Vec<(u32, u32)>) {
+    let n = 1 << 22;
+    let mut state = StageState {
+        buffers: BTreeMap::from([
+            (0, vec![POISON]),
+            (1, vec![POISON; n + 2]),
+            (2, vec![0xffff_fff5]),
+        ]),
+        global_x: 0,
+    };
+    assert_eq!(
+        run_dispatch(&setup.module, setup.root, &mut state, 1).unwrap(),
+        Dispatch::Completed
+    );
+    let tiles = state.buffers[&1][0];
+    assert!(matches!(tiles, 1 | 2 | 4));
+    let mut word = state.buffers[&1][n + 1];
+    let mut stages = Vec::new();
+    let mut start = 0;
+    while word != 0 {
+        let width = word & 7;
+        assert!(matches!(width, 1 | 2 | 4 | 7));
+        stages.push((start, width));
+        word >>= 3;
+        start += width;
+    }
+    assert_eq!(start, 22);
+    (tiles, stages)
+}
+
 #[test]
 fn compact_ntt() {
     let dir =
@@ -260,32 +293,111 @@ fn compact_ntt() {
         .to(Target::Gpu);
     assert!(!init_ingot(&mut db, &url));
     driver::generation::prepare_ingots(&mut db, std::slice::from_ref(&url)).unwrap();
+    let original = check_cover(&db, &url, false);
+
+    // Withdraw prices for covers longer than four passes in this
+    // database only. Three bits encode a pass. Avoid pinning any price
+    // or chosen cut in the exporter.
+    let file = db
+        .workspace()
+        .get(&db, &url.join("src/lib.fe").unwrap())
+        .unwrap();
+    let source = file.text(&db).clone();
+    let edited = source.replacen(
+        "let ns = rows[i][1]",
+        "let ns = if depth == 22 && rows[i][0] >> 12 != 0 { 0 } else { rows[i][1] }",
+        1,
+    );
+    assert_ne!(edited, source);
+    file.set_text(&mut db).to(edited);
+    driver::generation::prepare_ingots(&mut db, std::slice::from_ref(&url)).unwrap();
+    let alternate = check_cover(&db, &url, true);
+    assert_ne!(original.0, alternate.0);
+    assert_ne!(original.1, alternate.1);
+    assert!(alternate.1.len() <= 4);
+
+    // Re-enable the observations in the same database and check that
+    // previously removed declarations return and obsolete ones vanish.
+    file.set_text(&mut db).to(source);
+    driver::generation::prepare_ingots(&mut db, std::slice::from_ref(&url)).unwrap();
     let ingot = db.workspace().containing_ingot(&db, url).unwrap();
+    let top = ingot.root_mod(&db);
+    let setup = lower_function(&db, find_func(&db, top, "mixed22").unwrap()).unwrap();
+    assert_eq!(selected_stages(&setup), original);
+    check_positions(&db, top, &original.1);
+}
+
+fn check_positions<'db>(
+    db: &'db DriverDataBase,
+    top: hir::hir_def::TopLevelMod<'db>,
+    stages: &[(u32, u32)],
+) {
+    for start in 0..22 {
+        let expected = stages.iter().any(|&(s, width)| s == start && width != 7);
+        assert_eq!(
+            find_func(db, top, &format!("pass{start:02}")).is_some(),
+            expected
+        );
+    }
+}
+
+fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> (u32, Vec<(u32, u32)>) {
+    let ingot = db.workspace().containing_ingot(db, url.clone()).unwrap();
     let diags = db.run_on_ingot(ingot);
-    assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
+    assert!(!diags.has_errors(db), "{}", diags.format_diags(db));
     let input: Vec<u32> = (0..256u32)
         .map(|i| (i + 1).wrapping_mul(2654435761))
         .collect();
     let want = direct_sum(&input, 2_013_265_921, 31);
-    for name in [
-        "b256", "l256", "r256", "b65536", "l65536", "r65536", "win65536", "mixed18", "mixed20",
-        "mixed22", "shared22", "pass07", "pass16", "pass18",
-    ] {
-        let entry = find_func(&db, ingot.root_mod(&db), name).unwrap();
-        let stage = lower_function(&db, entry).unwrap_or_else(|d| panic!("{name}: {d}"));
+    let top = ingot.root_mod(db);
+    let setup = lower_function(db, find_func(db, top, "mixed22").unwrap()).unwrap();
+    let (tiles, stages) = selected_stages(&setup);
+    println!("setup selected {tiles} tiles and stages {stages:?}");
+    let output = common::out_dir().map(|dir| if repriced { dir.join("repriced") } else { dir });
+    check_positions(db, top, &stages);
+    let base: &[&str] = if repriced {
+        &["mixed22", "shared22"]
+    } else {
+        &[
+            "b256", "l256", "r256", "b65536", "l65536", "r65536", "win65536", "mixed18", "mixed20",
+            "mixed22", "shared22",
+        ]
+    };
+    let mut entries: Vec<_> = base.iter().map(|name| (name.to_string(), None)).collect();
+    for &(start, width) in &stages {
+        if width == 7 {
+            let large = find_func(db, top, "large_round").unwrap();
+            let fixed =
+                fe_gpu::lower::lower_split_exchange_at(db, large, 22, tiles, 256, start).unwrap();
+            common::naga_roundtrip(&fixed).unwrap();
+            if let Some(dir) = output.as_ref() {
+                std::fs::create_dir_all(dir).unwrap();
+                let file = format!("placed-{tiles}-{start}.wgsl");
+                std::fs::write(dir.join(file), fixed).unwrap();
+            }
+        } else {
+            entries.push((format!("pass{start:02}"), Some((start, 1u32 << width))));
+        }
+    }
+    for (name, header) in entries {
+        let entry = find_func(db, top, &name).unwrap();
+        let stage = lower_function(db, entry).unwrap_or_else(|d| panic!("{name}: {d}"));
         let (wgsl, _) = wgsl_roundtrip(&stage.module);
-        if let Some(pos) = name.strip_prefix("pass") {
-            let start = pos.parse::<u32>().unwrap();
-            let radix = if start == 18 { 16 } else { 4 };
+        if let Some((start, radix)) = header {
             // A mismatched artifact must fail before any source or table
             // access. The one-word buffers would otherwise fault or change.
             for header in [vec![start + 1, radix], vec![start, radix * 2]] {
-                let buffers = BTreeMap::from([
-                    (0, vec![0]), (1, vec![POISON]), (2, vec![0]), (3, header),
-                ]);
+                let buffers =
+                    BTreeMap::from([(0, vec![0]), (1, vec![POISON]), (2, vec![0]), (3, header)]);
                 let (state, dispatch, gpu) = run(&stage, &wgsl, buffers);
                 let code = FaultKind::AssertFailed.code();
-                assert_eq!(dispatch, Dispatch::Faulted { code, invocation: 0 });
+                assert_eq!(
+                    dispatch,
+                    Dispatch::Faulted {
+                        code,
+                        invocation: 0
+                    }
+                );
                 assert_eq!(gpu.status, Some(code));
                 assert_eq!(state.buffers[&1], [POISON]);
                 assert_eq!(gpu.output, [POISON]);
@@ -340,12 +452,13 @@ fn compact_ntt() {
                 assert_eq!(values, want);
             }
         }
-        if let Some(dir) = common::out_dir() {
-            std::fs::create_dir_all(&dir).unwrap();
+        if let Some(dir) = output.as_ref() {
+            std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join(format!("{name}.wgsl")), &wgsl).unwrap();
         }
         println!("{name} {} bytes", wgsl.len());
     }
+    (tiles, stages)
 }
 
 #[test]
@@ -538,14 +651,6 @@ fn cooperative_tile() {
         assert!(split.contains("let digit_pos = tile_header[0]"));
         if let Some(dir) = common::out_dir() {
             std::fs::write(PathBuf::from(dir).join(format!("shared_tile{width}.wgsl")), split).unwrap();
-        }
-    }
-    for start in [0, 9] {
-        let fixed = fe_gpu::lower::lower_split_exchange_at(&db, large, 22, 4, 256, start).unwrap();
-        common::naga_roundtrip(&fixed).unwrap();
-        if let Some(dir) = common::out_dir() {
-            let file = format!("placed-4-{start}.wgsl");
-            std::fs::write(PathBuf::from(dir).join(file), fixed).unwrap();
         }
     }
     let cached22 = lower_table_exchange(&db, large, 22).unwrap();
