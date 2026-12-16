@@ -1,0 +1,79 @@
+//! Bounded arithmetic retries for a single exact represented sample.
+use core::Copy
+use ingot::{Complex, OrbitCenter, RetryResult, RootArithmetic, Status, retry_disk, retry_pixel, widen}
+use ingot::words::Words
+
+type WideMagnitude = Words<{384 / 32 + 1}>
+
+/// The highest fractional precision allowed for the orbit arithmetic.
+pub enum RetryPrecision {
+    Bits192,
+    Bits384,
+}
+impl Copy for RetryPrecision {}
+
+pub struct Refinement {
+    /// The precision that produced this result.
+    pub precision: RetryPrecision,
+    pub result: RetryResult,
+}
+
+/// Retry from zero at 192 bits. A wider retry is allowed only for ambiguity
+/// or arithmetic overflow. Both attempts use the same exact pixel and budget.
+pub fn refine_pixel(_ pixel: Complex, _ steps: usize, _ cap: RetryPrecision) -> Refinement
+    uses (arithmetic: RootArithmetic)
+{
+    let initial = retry_pixel(pixel, steps)
+    match (cap, initial.status) {
+        (RetryPrecision::Bits384, Status::Ambiguous) | (RetryPrecision::Bits384, Status::ArithmeticOverflow) => {
+            let coordinate = OrbitCenter {
+                re: widen<WideMagnitude>(pixel.re),
+                im: widen<WideMagnitude>(pixel.im),
+            }
+            Refinement { precision: RetryPrecision::Bits384, result: retry_disk(arithmetic, coordinate, steps) }
+        }
+        _ => Refinement { precision: RetryPrecision::Bits192, result: initial },
+    }
+}
+
+#[cfg(target = "wasm")]
+use ingot::{Real, expect_retry}
+
+#[cfg(target = "wasm")]
+#[test]
+fn refinement_respects_the_arithmetic_cap() uses (arithmetic: RootArithmetic) {
+    // For -2 <= c <= -1 with Im(c)=0, [c,-c] is invariant under z²+c.
+    // The finite-precision disks can still overlap the bailout threshold.
+    let pixel = Complex {
+        re: Real::from_scaled(true, [0xffffffff, 0xffffffff, 0xffffffff, 1]).unwrap(),
+        im: Real::zero(),
+    }
+    let capped = refine_pixel(pixel, 147, RetryPrecision::Bits192)
+    match capped.precision { RetryPrecision::Bits192 => {}, _ => assert(false) }
+    expect_retry(capped.result, Status::Ambiguous, 146)
+
+    let refined = refine_pixel(pixel, 147, RetryPrecision::Bits384)
+    match refined.precision { RetryPrecision::Bits384 => {}, _ => assert(false) }
+    expect_retry(refined.result, Status::Complete, 147)
+
+    let unresolved = refine_pixel(pixel, 343, RetryPrecision::Bits384)
+    match unresolved.precision { RetryPrecision::Bits384 => {}, _ => assert(false) }
+    expect_retry(unresolved.result, Status::Ambiguous, 342)
+}
+
+#[cfg(target = "wasm")]
+#[test]
+fn refinement_keeps_certified_results_and_step_capacity() uses (arithmetic: RootArithmetic) {
+    let pixel = Complex { re: Real::from_scaled(false, [0, 0, 0, 1]).unwrap(), im: Real::zero() }
+    let inside = refine_pixel(pixel, 2, RetryPrecision::Bits384)
+    match inside.precision { RetryPrecision::Bits192 => {}, _ => assert(false) }
+    expect_retry(inside.result, Status::Complete, 2)
+
+    let escaped = refine_pixel(pixel, 3, RetryPrecision::Bits384)
+    match escaped.precision { RetryPrecision::Bits192 => {}, _ => assert(false) }
+    expect_retry(escaped.result, Status::Escaped, 3)
+
+    let capacity = refine_pixel(Complex::zero(), 513, RetryPrecision::Bits384)
+    match capacity.precision { RetryPrecision::Bits192 => {}, _ => assert(false) }
+    expect_retry(capacity.result, Status::CapacityExhausted, 512)
+}

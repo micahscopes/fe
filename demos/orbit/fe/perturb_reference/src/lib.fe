@@ -1,6 +1,7 @@
 //! Checked reference samples, perturbation and direct retry for exact dyadic coordinates.
 use core::Copy
 use ingot::packet::{Geometry, Header, Edge, Walk}
+pub use refinement::{refine_pixel, Refinement, RetryPrecision}
 use structure::{LimbMul32, MulWide32}
 use ingot::words::{self, Limbs, Words}
 
@@ -521,7 +522,7 @@ pub struct RetryResult {
 /// Retry an unresolved difference result from the exact represented pixel.
 /// Completion certifies continuation through the requested finite budget.
 pub fn retry_pixel(_ pixel: Complex, _ steps: usize) -> RetryResult uses (arithmetic: RootArithmetic) {
-    let coordinate = OrbitCenter { re: widen(pixel.re), im: widen(pixel.im) }
+    let coordinate = OrbitCenter { re: widen<RetryMagnitude>(pixel.re), im: widen<RetryMagnitude>(pixel.im) }
     retry_disk(arithmetic, coordinate, steps)
 }
 
@@ -571,9 +572,9 @@ fn retry_disk<A: RootArithmetic, W: Limbs>(
     RetryResult { status, certified_steps }
 }
 
-fn widen(_ value: Real) -> Fixed<RetryMagnitude> {
-    let offset = (RETRY_PRECISION - PRECISION) / 32
-    var bits = words::zero<RetryMagnitude>()
+fn widen<W: Limbs>(_ value: Real) -> Fixed<W> {
+    let offset = W::SIZE - COMPONENT_WORDS
+    var bits = words::zero<W>()
     for i in 0..COMPONENT_WORDS { bits = bits.with_word(i + offset, value.value.bits.at(i)) }
     Fixed { bits }
 }
@@ -798,7 +799,7 @@ fn expect_retry(_ result: RetryResult, _ status: Status, _ certified_steps: usiz
 #[cfg(target = "wasm")]
 fn check_retry_threshold<A: RootArithmetic>(_ arithmetic: A, _ two: Real, _ zero: Real) {
     // At retry precision, the same center stays pending with a nonzero radius.
-    let boundary = Enclosure { center: OrbitCenter { re: widen(two), im: widen(zero) }, radius: 1 }
+    let boundary = Enclosure { center: OrbitCenter { re: widen<RetryMagnitude>(two), im: widen<RetryMagnitude>(zero) }, radius: 1 }
     match decision<RetryMagnitude, A::Provider>(boundary).unwrap() {
         Decision::Ambiguous => {}
         _ => assert(false),
@@ -846,7 +847,7 @@ fn direct_pixel_retry() uses (arithmetic: RootArithmetic) {
     let signed = Complex { re: real(true, 0, 0x40000000, 7), im: real(false, 0, 0x20000000, 11) }
     expect_retry(retry_pixel(signed, 128), Status::Complete, 128)
 
-    let overflow = retry_with(arithmetic, OrbitCenter { re: widen(below_two.negated()), im: widen(zero) }, 512)
+    let overflow = retry_with(arithmetic, OrbitCenter { re: widen<RetryMagnitude>(below_two.negated()), im: widen<RetryMagnitude>(zero) }, 512)
     match overflow.status { Status::ArithmeticOverflow => {}, _ => assert(false) }
     assert(overflow.certified_steps > 0 && overflow.certified_steps < 512)
 }
