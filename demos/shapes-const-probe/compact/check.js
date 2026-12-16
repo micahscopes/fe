@@ -481,6 +481,22 @@ async function validateJoint(shaders, visible, control, reverse=false) {
     const original = visible ? 'exposed' : 'measured'
     const entries = [['baseline',bush,original],['cover',bush,'s'+control],
                      ['shape',selected,original],['both',selected,'joint']]
+    return comparePolicies(entries,visible,control,reverse)
+}
+
+// Hold the cover fixed so only the choice of association changes.
+async function validateActive(shaders, visible, control, reverse=false) {
+    const entries = [
+        ['baseline',[shaders.b65536,shaders.cached4],visible?'exposed':'measured'],
+        ['scalar',visible?[shaders.joint_visible,shaders.visible_round]:
+                          [shaders.joint_private,shaders.private_round],'joint'],
+        ['active',visible?[shaders.active_visible,shaders.active_visible_round]:
+                          [shaders.active_private,shaders.active_private_round],'joint']
+    ]
+    return comparePolicies(entries,visible,control,reverse)
+}
+
+async function comparePolicies(entries,visible,control,reverse) {
     const programs={}, byName={}
     for(const [label,[kernel,tile],mode] of reverse?entries.reverse():entries) {
         if(!kernel || !tile?.includes('@workgroup_size(256)')) throw Error(label)
@@ -489,7 +505,9 @@ async function validateJoint(shaders, visible, control, reverse=false) {
         byName[name]=tile
     }
     const result=await check(programs,65536,36,false,true,null,{byName})
-    const setup=Object.entries(result.setup).find(([key])=>key.startsWith('cached4@joint@'))[1]
-    if(setup.steps.join('')!==control) throw Error('schedule mismatch')
+    for(const [key,setup] of Object.entries(result.setup)){
+        if(key.startsWith('cached4@joint@') && setup.steps.join('')!==control)
+            throw Error('schedule mismatch for '+key)
+    }
     return {...result,reverse,visible}
 }

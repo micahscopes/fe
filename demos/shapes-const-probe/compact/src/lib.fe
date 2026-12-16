@@ -1669,7 +1669,7 @@ const fn joint_candidate<const P: usize>(_ recipe: [usize; P]) -> JointPlan {
     JointPlan { layers: shape.layers, word: pack_cover<16>(path, 7), work: base + shape.work }
 }
 
-const fn joint_family<const P: usize, const C: usize>() -> [JointPlan; C] {
+const fn joint_menu<const P: usize, const C: usize>() -> parallel_plan::frontier::Menu<P,C> {
     var allowed = [[false; 3]; 16]
     var start: usize = 0
     while start < 16 {
@@ -1682,6 +1682,22 @@ const fn joint_family<const P: usize, const C: usize>() -> [JointPlan; C] {
     }
     let menu = parallel_plan::frontier::covers<16,3,P,C>(JOINT_WIDTHS, [false; 16], allowed, 120)
     assert(menu.complete && menu.count == C)
+    menu
+}
+
+const fn cover_word<const P: usize>(_ recipe: [usize; P]) -> u32 {
+    var word: u32 = 0
+    var i: usize = P
+    while i > 0 {
+        i -= 1
+        let id: u32 = recipe[i].downcast_truncate()
+        word = (word << 2) | (id+1)
+    }
+    word
+}
+
+const fn joint_family<const P: usize, const C: usize>() -> [JointPlan; C] {
+    let menu = joint_menu<P,C>()
     var plans = [JointPlan { layers: B65536, word: 0, work: 0 }; C]
     var i: usize = 0
     while i < C {
@@ -1719,6 +1735,151 @@ static_assert(PRIVATE_PLAN.word == 62 && PRIVATE_PLAN.work == 289934133)
 static_assert(PUBLISHED_PLAN.word == 221 && PUBLISHED_PLAN.work == 322139168)
 static_assert(same_layers<16>(PRIVATE_TREE, stages<PrivateShape, 16>()))
 static_assert(same_layers<16>(PUBLISHED_TREE, stages<PublishedShape, 16>()))
+
+// Cooperative pass intercept and price per active group of 32 invocations.
+// A group is charged once if any lane executes the nonidentity action.
+// Private passes retain the scalar price. See active_report.py.
+const GROUP_FEES: [[u32; 2]; 10] = [
+    [87815869,2698], [88837679,2388], [90105991,2588],
+    [0; 2], [0; 2], [0; 2], [0; 2],
+    [86242068,2377], [84584532,2975], [87938912,2497],
+]
+struct GroupRate { moving: usize, price: u64, opening: u64 }
+impl core::Copy for GroupRate {}
+
+const fn group_cost(_ rate: GroupRate, _ j: Join) -> u64 {
+    let l = join_layer<16>(j)
+    var a = l.prefix-l.before
+    var b = l.suffix-l.after
+    // The low and high digit masks are disjoint. If a digit intersects
+    // the varying bits, every group can make that digit nonzero.
+    if (a & rate.moving) != 0 { a = l.prefix }
+    if ((b << j.cut) & rate.moving) != 0 { b = l.suffix }
+    let slots: u64 = (a*b).downcast_truncate()
+    let units = if rate.moving == 0 { slots } else { slots >> 5 }
+    let lost: u64 = if j.end == 2 { 0 } else { rate.opening }
+    units*rate.price + lost
+}
+
+struct GroupProfile { rates: [GroupRate; 16], base: u64, lower: u64 }
+const fn group_profile(_ word: u32) -> GroupProfile {
+    var rates = [GroupRate { moving: 0, price: 0, opening: 0 }; 16]
+    var code = word
+    var start: usize = 0
+    var base: u64 = 0
+    while code != 0 {
+        let id = ((code & 3) - 1) as usize
+        let width = JOINT_WIDTHS[id]
+        let fee = if width == 7 { GROUP_FEES[start] } else { JOINT_FEES[start][id] }
+        assert(fee[0] != 0)
+        if start > 0 { base += JOINT_GAP }
+        base += fee[0] as u64
+        var step: usize = 0
+        while step < width {
+            // Four interleaved tiles times eight lanes per tile.
+            let moving: usize = if width == 7 { tile_slot<16>(3,start,step,7) } else { 0 }
+            let opening: u64 = if start == 0 && width == 2 && step == 1 { JOINT_OPEN as u64 } else { 0 }
+            rates[start+step] = GroupRate { moving, price: fee[1] as u64, opening }
+            step += 1
+        }
+        start += width
+        code = code >> 2
+    }
+    assert(start == 16)
+    // Each gap occurs once. Extending either mask can only activate
+    // additional groups, so the smallest span is an admissible bound.
+    var lower = base
+    var k: usize = 1
+    while k < 16 {
+        lower += group_cost(rates[k], Join { first: k-1, cut: k, end: k+1 })
+        k += 1
+    }
+    GroupProfile { rates, base, lower }
+}
+
+const fn group_solve(_ word: u32, _ profile: GroupProfile) -> JointPlan {
+    // Each factor depends on only one endpoint. Scale private prices
+    // by 32 so that both kinds share the same final division.
+    var l: [[u64;16];16] = [[0;16];16]
+    var r: [[u64;16];16] = [[0;16];16]
+    var cut: usize = 1
+    while cut < 16 {
+        let rate = profile.rates[cut]
+        let price = if rate.moving == 0 { rate.price*32 } else { rate.price }
+        var i: usize = 0
+        while i < cut {
+            let a: usize = (1 << cut)-(1 << i)
+            let n: u64 = (if (a & rate.moving) != 0 { 1 << cut } else { a }).downcast_truncate()
+            l[cut][i] = price*n
+            i += 1
+        }
+        var j = cut+1
+        while j <= 16 {
+            let b: usize = (1 << (16-cut))-(1 << (16-j))
+            r[cut][j-1] = (if ((b << cut) & rate.moving) != 0 { 1 << (16-cut) } else { b }).downcast_truncate()
+            j += 1
+        }
+        cut += 1
+    }
+    let left = l
+    let right = r
+    let opening = profile.rates[1].opening
+    let tree = associate<16>(|j: Join| {
+        let penalty: u64 = if j.cut == 1 && j.end != 2 { opening } else { 0 }
+        Score { feasible: true, work: ((left[j.cut][j.first]*right[j.cut][j.end-1]) >> 5) + penalty }
+    })
+    var layers = B65536
+    var k: usize = 1
+    while k < 16 {
+        layers[k] = join_layer<16>(tree.nodes[k])
+        k += 1
+    }
+    JointPlan { word, layers, work: profile.base + tree.score.work }
+}
+
+const fn group_plan(_ first: bool) -> JointPlan {
+    var best = JointPlan { word: 0, layers: B65536, work: 0 }
+    let three = joint_menu<3,3>()
+    let four = joint_menu<4,6>()
+    var i: usize = 0
+    while i < 9 {
+        let word = if i < 3 { cover_word<3>(three.recipes[i]) } else { cover_word<4>(four.recipes[i-3]) }
+        if !first || (word & 3) == 1 {
+            let profile = group_profile(word)
+            if best.word == 0 || profile.lower < best.work {
+                let plan = group_solve(word,profile)
+                if best.word == 0 || plan.work < best.work { best = plan }
+            }
+        }
+        i += 1
+    }
+    assert(best.word != 0)
+    best
+}
+const ACTIVE_PLAN: JointPlan = group_plan(false)
+const ACTIVE_FIRST: JointPlan = group_plan(true)
+const ACTIVE_TREE: [Layer; 16] = ACTIVE_PLAN.layers
+const ACTIVE_VISIBLE: [Layer; 16] = ACTIVE_FIRST.layers
+const ACTIVE_MASKS: [usize; 16] = phase_masks<16>(ACTIVE_TREE)
+const ACTIVE_FIRST_MASKS: [usize; 16] = phase_masks<16>(ACTIVE_VISIBLE)
+type FourRight = RPow<Pair,4>
+type ActiveShape = Comp<Comp<Comp<Comp<Comp<LPow<Pair,5>,FourRight>,Pair>,Pair>,Pair>,FourRight>
+type ActiveFirstShape = Comp<Comp<Comp<Comp<Comp<LPow<Pair,4>,FourRight>,TwoLeaves>,Pair>,Pair>,FourRight>
+static_assert(ACTIVE_PLAN.word == 62 && ACTIVE_PLAN.work == 284214933)
+static_assert(ACTIVE_FIRST.word == 221 && ACTIVE_FIRST.work == 319479238)
+static_assert(same_layers<16>(ACTIVE_TREE, stages<ActiveShape,16>()))
+static_assert(same_layers<16>(ACTIVE_VISIBLE, stages<ActiveFirstShape,16>()))
+
+#[test]
+fn group_optima() {
+    for i in 0..9 {
+        let word = joint_offer(i).word
+        let profile = group_profile(word)
+        let plan = group_solve(word,profile)
+        assert(profile.lower <= plan.work && plan.work >= ACTIVE_PLAN.work)
+        if (word & 3) == 1 { assert(plan.work >= ACTIVE_FIRST.work) }
+    }
+}
 
 // Cross-check the linear specialization against the cubic recurrence,
 // including a tie, a cheap general opening and a forced contraction.
@@ -2017,9 +2178,18 @@ impl Generate for Family {
         let hidden_round = exchange_entry(ident_of(b"private_round"), quote { (PRIVATE_MASKS) })
         let visible_round = exchange_entry(ident_of(b"visible_round"), quote { (PUBLISHED_MASKS) })
         let cooperative = append(append(hidden, hidden_round), append(visible, visible_round))
+        let group_hidden = stage_entry(ident_of(b"active_private"), quote {
+            dispatch<16, { chain_tail<16>(ACTIVE_TREE) }>(ACTIVE_TREE, ROOT65536, POLICY16, ACTIVE_PLAN.word)
+        })
+        let group_visible = stage_entry(ident_of(b"active_visible"), quote {
+            dispatch<16, { chain_tail<16>(ACTIVE_VISIBLE) }>(ACTIVE_VISIBLE, ROOT65536, POLICY16, ACTIVE_FIRST.word)
+        })
+        let group_hidden_round = exchange_entry(ident_of(b"active_private_round"), quote { (ACTIVE_MASKS) })
+        let group_visible_round = exchange_entry(ident_of(b"active_visible_round"), quote { (ACTIVE_FIRST_MASKS) })
+        let grouped = append(append(group_hidden, group_hidden_round), append(group_visible, group_visible_round))
         let small = append(bush, append(left, right))
         let measured = append(append(win, append(fit, trained)), append(zig, zag))
-        let large = append(append(big, append(big_l, big_r)), append(measured, append(cooperative, calibration_entries())))
+        let large = append(append(big, append(big_l, big_r)), append(measured, append(append(cooperative, grouped), calibration_entries())))
         let transforms = append(append(small, large), append(append(m18, m20), append(m22, append(shared, private_stages(RTX22)))))
         let square: Code<Item> = quote {
             pub fn square16() uses (
@@ -2797,7 +2967,7 @@ const fn phase_masks<const D: usize>(_ layers: [Layer; D]) -> [usize; D] {
 
 // The group occupies D-7 bits. Its low start bits stay fixed and
 // the remaining bits shift up by step. The lane supplies both gaps.
-fn tile_slot<const D: usize>(_ group: usize, _ start: usize, _ step: usize, _ lane: usize) -> usize {
+const fn tile_slot<const D: usize>(_ group: usize, _ start: usize, _ step: usize, _ lane: usize) -> usize {
     let bottom = (1 << start) - 1
     let middle = (1 << step) - 1
     let g = (group & bottom) | ((group & !bottom) << step)

@@ -1306,3 +1306,41 @@ unwinds already installed callbacks, and failure or a non-persisted
 page exit closes the group. A persisted page keeps its callbacks for
 history restoration. Use checkPreview and tracePreview to replay the
 graph controls and compare the actual schedule after rebuilding.
+
+### Pricing cooperative groups
+
+The four-tile layout interleaves four groups and eight lanes of each tile
+in 32 consecutive invocations. At each join, project those five varying
+bits with the same tile_slot used to place data. When a phase digit
+intersects that projection, some invocation in every group can make the
+digit nonzero. Otherwise its original nonzero count applies. The two
+digits have disjoint bits, so these choices can hold simultaneously.
+Multiply the counts and divide by 32. This models an active group for
+each half of a butterfly. Actual hardware issue width is an assumption.
+
+The price now depends on the placement at the cut. The scalar Cartesian
+argument no longer suffices. Fe shares the legal cover menu with the
+scalar policy, bounds each cover by shrinking every join to its two
+adjacent leaves, then applies interval search to the surviving covers.
+The two endpoint factors are tabulated separately to stay within the
+default CTFE budget. The native group_optima test solves all nine covers
+without pruning. Association.lean checks both optima over every legal
+tree and cover, including the case where a reader needs layer zero.
+
+Export association_blocks, cooperative_tile and compact_ntt to the
+same FE_GPU_OUT_DIR. In Chromium with WebGPU timestamps, supply the
+WGSL files keyed by stem to validateActive(shaders, visible, control,
+reverse). Run both orders for each reader setting. The control string
+is 277 for private and 1717 for visible. Save JSON as
+joint-active-{private,publish}{f,r}.json alongside the joint calibration
+logs. Run python3 active_report.py LOGS FE_GPU_OUT_DIR to refit, solve
+without pruning, compare exact shader masks, enumerate group activity
+and report paired deltas. Run lean Association.lean separately.
+
+On one Slab Chromium AMD RDNA 3 session, private GPU medians were
+236.6 and 236.2 µs, compared with 250.5 and 250.8 for scalar pricing
+and 239.6 and 239.9 for bush. With a reader the active policy took
+254.5 and 255.0 µs, effectively tied with bush. These are sums of
+timestamped passes. The separate span includes inter-pass gaps and the
+wall timer runs through output mapping. Compilation and setup are
+separate. There was no consistent wall-time win.

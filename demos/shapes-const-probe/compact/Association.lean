@@ -171,16 +171,18 @@ def read (t : Array Nat) (i j : Nat) := t[17*i+j]!
 
 -- Construction is outside the trusted argument. Check each inequality
 -- again, independently of how the potential was obtained.
-def table (ws : List Nat) : Array Nat := Id.run do
+def potentials (charge : Nat → Nat → Nat → Nat) : Array Nat := Id.run do
   let mut t := Array.replicate 289 0
   for span in [2:17] do
     for i in [0:17-span] do
       let j := i+span
       let mut best := 2^64
       for k in [i+1:j] do
-        best := min best (read t i k + read t k j + price ws i k j)
+        best := min best (read t i k + read t k j + charge i k j)
       t := t.set! (17*i+j) best
   return t
+
+def table (ws : List Nat) := potentials (price ws)
 
 def target (v : Bool) := if v then 322139168 else 289934133
 
@@ -229,5 +231,72 @@ theorem published :
   have r := Cost.join (by decide : 0 < 8) (by decide : 8 < 16) (chain ws 0 7) (chain ws 8 7)
   exact ⟨by native_decide, _, r, by decide⟩
 
+namespace Active
+
+def fee (pos width : Nat) : Nat × Nat :=
+  if width != 7 then Joint.fee pos width else
+  match pos with
+  | 0 => (87815869,2698) | 1 => (88837679,2388) | 2 => (90105991,2588)
+  | 7 => (86242068,2377) | 8 => (84584532,2975) | 9 => (87938912,2497)
+  | _ => (0,0)
+
+def base (pos : Nat) : List Nat → Nat
+  | [] => 0
+  | w::ws => (fee pos w).1 + base (pos+w) ws + (if ws.isEmpty then 0 else 22542250)
+
+def atCut (pos k : Nat) : List Nat → Nat × Nat
+  | [] => (0,0)
+  | w::ws => if k < pos+w then (pos,w) else atCut (pos+w) k ws
+
+def price (ws : List Nat) (i k j : Nat) : Nat :=
+  let (pos,w) := atCut 0 k ws
+  if w != 7 then Joint.price ws i k j else
+  let step := k-pos
+  let x := 3 + 512*(7/2^step)
+  let moving := (x/2^pos * 2^step + 7%2^step)*2^pos + x%2^pos
+  let a := 2^k - 2^i
+  let b := 2^(16-k) - 2^(16-j)
+  let left := if a &&& moving = 0 then a else 2^k
+  let right := if b &&& (moving / 2^k) = 0 then b else 2^(16-k)
+  left * right / 32 * (fee pos w).2
+
+def target (v : Bool) := if v then 319479238 else 284214933
+
+def valid (v : Bool) (ws : List Nat) (t : Array Nat) : Bool :=
+  decide ((∀ i : Fin 16, read t i (i.val+1) = 0) ∧
+    (∀ i k j : Fin 17, i < k → k < j →
+      read t i j ≤ read t i k + read t k j + price ws i k j) ∧
+    target v ≤ base 0 ws + read t 0 16)
+
+private theorem checked : ∀ v : Bool,
+    (legal v).all (fun ws => valid v ws (potentials (price ws))) = true := by native_decide
+
+theorem optimal {v : Bool} {ws : List Nat} {n : Nat} (legalPath : ws ∈ legal v)
+    (t : Cost (price ws) 0 16 n) : target v ≤ base 0 ws + n := by
+  have cert : valid v ws (potentials (price ws)) = true := List.all_eq_true.mp (checked v) ws legalPath
+  unfold valid at cert
+  obtain ⟨leaf,join,lower⟩ := of_decide_eq_true cert
+  exact Nat.le_trans lower (Nat.add_le_add (Nat.le_refl _) (bound leaf join t (by decide)))
+
+-- Construct the exact two Fe type witnesses, independently of the search.
+def Witness (ws : List Nat) (i j : Nat) := {n : Nat // Cost (price ws) i j n}
+def one (ws : List Nat) (i : Nat) : Witness ws i (i+1) := ⟨0, .leaf i⟩
+def pair {ws : List Nat} {i k j : Nat} (a : Witness ws i k) (b : Witness ws k j)
+    (l : i < k := by decide) (r : k < j := by decide) : Witness ws i j :=
+  ⟨_, .join l r a.property b.property⟩
+
+def winner (v : Bool) : Witness (if v then [1,7,1,7] else [2,7,7]) 0 16 :=
+  let x := one (if v then [1,7,1,7] else [2,7,7])
+  let a := pair (pair (pair (x 0) (x 1)) (x 2)) (x 3)
+  let b := if v then
+      pair (pair a (pair (x 4) (pair (x 5) (pair (x 6) (x 7))))) (pair (x 8) (x 9))
+    else
+      pair (pair (pair a (x 4)) (pair (x 5) (pair (x 6) (pair (x 7) (x 8))))) (x 9)
+  pair (pair (pair b (x 10)) (x 11)) (pair (x 12) (pair (x 13) (pair (x 14) (x 15))))
+
+theorem attained : ∀ v : Bool, let ws := if v then [1,7,1,7] else [2,7,7]
+    ws ∈ legal v ∧ base 0 ws + (winner v).val = target v := by native_decide
+
+end Active
 end Joint
 end Association

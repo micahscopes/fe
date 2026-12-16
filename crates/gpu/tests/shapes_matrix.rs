@@ -661,6 +661,8 @@ fn association_blocks() {
     let choices = [
         ("joint_private".to_string(), "private_round".to_string(), Some(62)),
         ("joint_visible".to_string(), "visible_round".to_string(), Some(221)),
+        ("active_private".to_string(), "active_private_round".to_string(), Some(62)),
+        ("active_visible".to_string(), "active_visible_round".to_string(), Some(221)),
     ];
     for (name, round_name, expected) in fixtures.chain(choices) {
         let entry = find_func(&db, ingot.root_mod(&db), &name).unwrap();
