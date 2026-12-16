@@ -184,3 +184,5 @@ both component magnitudes upward in Q13. For any positive estimate t,
 the ceiling of (x² + y² + t²)/(2t) bounds the Euclidean norm. Norm.lean
 checks the inequality and numerator capacity. It does not prove the GPU
 implementation, the reference recurrence or the camera conversion.
+
+For the published startup preview, pass the archived overview.png after the page argument. This optional asset is the settled 448 × 320 default canvas captured with toDataURL on release 69531b995a. The exporter pins its SHA-256. When changing the opening view or palette, omit the asset until a new capture matches the completed render. Check that a saved orbit fragment skips the background, and that a camera change or first paint clears it.

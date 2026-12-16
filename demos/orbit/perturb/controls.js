@@ -80,6 +80,7 @@
                     }
                     const pixels=new Uint8ClampedArray(data.buffer,data.byteOffset,data.byteLength)
                     ctx.putImageData(new ImageData(pixels,width,height),0,0)
+                    canvas.style.backgroundImage=''
                 }
                 let preferred=height, capacity
                 for(let y=0;y<height;){
@@ -170,6 +171,7 @@
         if(closed)return
         const epoch=nextRevision()
         if(!historyStep(time===undefined?nav.edit:nav.wheel,epoch,view,time))return
+        canvas.style.backgroundImage=''
         requested=view
         return renderLatest(epoch)
     }
@@ -194,6 +196,7 @@
         }
         unsubscribe.reset()
         canvas.style.transform=''
+        canvas.style.backgroundImage=''
         requested=view
         renderLatest(epoch)
     }

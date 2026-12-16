@@ -17,7 +17,7 @@ small{letter-spacing:.05em}
 button{background:#231f33;color:inherit;border:1px solid #484159;font:inherit;border-radius:8px;padding:6px 14px;cursor:pointer}
 button:disabled{opacity:.5;cursor:default}
 button:hover:enabled,button:focus-visible{background:#463b67}
-canvas{width:min(100cqw,140cqh);height:auto;aspect-ratio:7/5;display:block;border-radius:10px;cursor:grab;touch-action:none;user-select:none}
+canvas{background-size:100% 100%;width:min(100cqw,140cqh);height:auto;aspect-ratio:7/5;display:block;border-radius:10px;cursor:grab;touch-action:none;user-select:none}
 canvas:active{cursor:grabbing}
 
 footer{color:#d1cbe0;font-size:14px}
@@ -30,6 +30,7 @@ footer{color:#d1cbe0;font-size:14px}
 <section><canvas width="448" height="320" aria-label="Mandelbrot set. Select a point to zoom in." aria-busy="true"></canvas></section>
 <footer><span>Drag to pan · Tap, pinch or scroll to zoom</span><output role="status">Preparing WebGPU…</output></footer>
 </main>
+<!-- STARTUP -->
 <script type="module">
 const canvas=document.querySelector('canvas'), output=document.querySelector('output')
 const back=document.querySelector('#back'), reset=document.querySelector('#reset')

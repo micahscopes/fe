@@ -27,7 +27,19 @@ if(process.argv[3]==='page') {
         Uint8Array.from(atob('${camera}'),c=>c.charCodeAt(0)),
         {env:{...clock.imports,__fe_revert(){throw Error('Fe camera rejected the request')}}})
 ${start}`
-    console.log(local('page.html').replace('/* LOAD */',()=>load).replace('/* CONTROLS */',()=>local('controls.js')))
+    // Optional exact capture of the default Fe frame. Keep it out of the
+    // render buffers and never show it in place of a restored camera.
+    let startup=''
+    if(process.argv[4]){
+        const png=readFileSync(process.argv[4])
+        if(createHash('sha256').update(png).digest('hex')!=='5297ea76f82b5a1e4c4ae48aa0c56379e7dae4221a51987b4cd584fad78e776f')
+            throw Error('Unexpected Orbit startup frame')
+        startup=`<script>
+if(!new URLSearchParams(location.hash.slice(1)).has('orbit'))
+    document.querySelector('canvas').style.backgroundImage='url(data:image/png;base64,${png.toString('base64')})'
+</script>`
+    }
+    console.log(local('page.html').replace('<!-- STARTUP -->',()=>startup).replace('/* LOAD */',()=>load).replace('/* CONTROLS */',()=>local('controls.js')))
     process.exitCode=0
 } else {
 const expected=JSON.parse(local('../site/expected.json'))
