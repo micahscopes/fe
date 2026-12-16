@@ -11,7 +11,7 @@ const fn needs_snapshot(_ command: u32) -> bool {
 }
 
 pub const fn setup_opcode(_ command: u32) -> u32 {
-    if command == GROUP_PRIVATE_ID || command == GROUP_VISIBLE_ID { 0xfffffff6 } else { command }
+    if command == GROUP_PRIVATE_ID || command == GROUP_VISIBLE_ID || command == ingot::GRID_ID { 0xfffffff6 } else { command }
 }
 
 pub const GUARD: u32 = 0xdeadbeef
@@ -35,6 +35,24 @@ pub struct Plan {
     pub word: u32,
     pub count: u32,
     pub entries: [Launch; 16],
+}
+
+// Only complete outputs leave the private square transpose.
+pub const fn grid_plan() -> Plan {
+    let grid = ingot::GRID
+    let width = grid.digit_bits * grid.rounds
+    assert(width * 2 == 16 && grid.groups * grid.tiles == 1 << width)
+    let empty = Launch { start: 0, width: 0, pipeline: 0, groups: 0, source: 0, destination: 0, radix: 0, publish: 0 }
+    var entries = [empty;16]
+    var k: u32 = 0
+    while k < 2 {
+        entries[k as usize] = Launch {
+            start: k*width, width, pipeline: 1, groups: grid.groups,
+            source: k, destination: 1-k, radix: 0, publish: 2*k,
+        }
+        k += 1
+    }
+    Plan { command: ingot::GRID_ID, word: ingot::GRID_WORD, count: 2, entries }
 }
 
 pub const fn plan(_ command: u32) -> Plan {

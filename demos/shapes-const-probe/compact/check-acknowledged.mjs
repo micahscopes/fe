@@ -63,8 +63,12 @@ async function variant(dir,index){
     const options=[...String.fromCharCode(...words).matchAll(/<option data-entry='([a-z_]+)' value='([^']+)'>/g)]
         .map(([,entry,value])=>({dataset:{entry},value}))
     const grouped=runner.includes('assets.active_private')
-    assert.equal(options.length,grouped?7:5)
+    assert.equal(options.length,runner.includes('assets.register_setup')?8:grouped?7:5)
     if(grouped && index===0){
+        if(runner.includes('assets.register_setup'))for(const key of ['register_setup','register_round']){
+            common[key]=readFileSync(join(shared,key+'.wgsl'),'utf8')
+            hashes[key]=sha(common[key])
+        }
         for(const key of ['active_private','active_visible','active_private_round','active_visible_round']){
             common[key]=readFileSync(join(shared,key+'.wgsl'),'utf8')
             hashes[key]=sha(common[key])

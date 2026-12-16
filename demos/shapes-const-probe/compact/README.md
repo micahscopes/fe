@@ -1481,6 +1481,30 @@ and one warmup. Both use the same three inputs and guard checks.
 
 Paired GPU ratios to the handwritten control were 1.736 and 1.666.
 The wall measurements show no consistent improvement. This is a private
-forward transform at one size on one device. The live explorer still
-describes its original profiles. The benchmark uses the same test host
-for every program.
+forward transform at one size on one device. The benchmark uses the
+same test host for every program.
+
+### Inspect the two-pass transform
+
+Select Four values per lane in the explorer. Each pass covers eight
+binary layers. Pick a butterfly to see its workgroup, lane and quartet,
+including the alternating scratch pages. The first pass applies the
+cross-factor weight on output. Layer nine reads the weighted value.
+The private plan cannot supply an intermediate snapshot. Select an
+exposed profile to request one.
+
+The generated browser host runs all eight profiles. The register plan
+uses a fixed 8 + 8 split and chooses tile count using the recorded
+calibration in register-profile.json. Packaging checks the winning
+geometry and all three measured shader bodies up to temporary names.
+These prices describe the calibration device, not a fresh browser timing.
+
+Capture tracePreview from check-preview.js and pass the resulting JSON
+and built Wasm to the independent replay and Lean certificate generator.
+
+    node check-launch.mjs shapes_const_compact.wasm trace.json --exhaustive
+    node launch-certificate.mjs shapes_const_compact.wasm trace.json > Replay.lean
+
+Exhaustive replay compares 19 fields per butterfly across 4,194,304
+nodes. The certificate checks launch structure. Device output checks
+and deliberate shader mutations separately exercise numerical results.

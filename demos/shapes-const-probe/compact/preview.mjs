@@ -45,7 +45,7 @@ const commands=new Set()
 for(const [,entry] of controls){
     words.length=0
     const passes=fe[entry](0,-1,0,0xdeadbeef)>>>0
-    if(!passes||passes>16||words.length!==3||(fe.shader_pair(words[0])>>>0)>3||
+    if(!passes||passes>16||words.length!==3||(fe.shader_pair(words[0])>>>0)>4||
         commands.has(words[0]))throw Error('Invalid profile '+entry)
     commands.add(words[0])
 }
@@ -78,6 +78,48 @@ for(const key of ['active_private','active_visible']){
     if(!inputs[key+'_round'].includes('@workgroup_size('+64*tiles+')'))
         throw Error('Wrong cooperative layout for '+key)
 }
+// The setup receipt carries digit width, round count and occupancy.
+// Check it against both the selected Wasm launch and exact tile artifact.
+const gridID=[...commands].find(id=>fe.shader_pair(id)===4)
+inputs.register_setup=artifact('register_setup.wgsl').toString()
+inputs.register_round=artifact('register_round.wgsl').toString()
+const gridWord=Number(inputs.register_setup.match(/dispatch\(array<Layer, 16>.*?, (\d+)u\);/)?.[1])
+const columns=(gridWord>>>8)&255
+if(!gridID||![1,2,4].includes(columns)||gridWord!==0x88040002+256*columns||
+    inputs.register_round!==artifact('register_'+columns+'.wgsl').toString()||
+    !inputs.register_round.includes('@workgroup_size('+64*columns+')')||
+    !inputs.register_round.includes('fn register_round('))
+    throw Error('Stale register geometry')
+for(let i=0;i<2;i++){
+    words.length=0
+    if(fe.register_private(gridWord,i,0,0xdeadbeef)!==2||
+        words.join()!==[8*i,8,1,256/columns,i,1-i,0,2*i].join())
+        throw Error('Stale register plan')
+}
+// The generator may number local vN temporaries differently. Preserve
+// every use and alias while verifying the calibrated shader bodies.
+const gridProfile=JSON.parse(local('register-profile.json'))
+words.length=0
+if(fe.draw_graph(gridID,gridWord,8,137)!==0)throw Error('Missing register graph')
+const rows=[...String.fromCharCode(...words).matchAll(/<tr( aria-current='true')?><th>([124])<\/th><td>8 \+ 8<\/td><td>(\d+)<\/td>/g)]
+if(gridProfile.vendor!=='amd'||gridProfile.architecture!=='rdna-3'||gridProfile.points!==65536||
+    rows.length!==3||gridProfile.rows.length!==3)throw Error('Incomplete register prices')
+const prices=gridProfile.rows.map(({columns:t,alpha256,ns},i)=>{
+    const ids=new Map()
+    const source=artifact('register_'+t+'.wgsl').toString().replace(/\bv\d+\b/g,key=>{
+        if(!ids.has(key))ids.set(key,'v'+ids.size)
+        return ids.get(key)
+    })
+    if(t!==2**i||t!==Number(rows[i][2])||!!rows[i][1] !== (t===columns)||
+        createHash('sha256').update(source).digest('hex')!==alpha256||
+        ns.length!==36||ns.some(n=>!Number.isSafeInteger(n)||n<=0))
+        throw Error('Stale register measurements')
+    const sorted=ns.slice().sort((a,b)=>a-b)
+    const shown=Number(rows[i][3])
+    if(Math.abs(2*shown-sorted[17]-sorted[18])>1)throw Error('Wrong register median')
+    return shown
+})
+if(columns!==2**prices.indexOf(Math.min(...prices)))throw Error('Wrong register choice')
 // The Wasm planner and the GPU specialization must name the same winner.
 // Compare the complete shader, permitting only the generated function name.
 const index=fe.product_choice()

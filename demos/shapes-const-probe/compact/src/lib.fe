@@ -3099,7 +3099,8 @@ fn bush_region_contract() {
 // The view accepts the exact command and returned schedule word used by
 // the browser. An unknown command or a stale schedule has no graph.
 const fn browser_schedule(_ command: u32) -> u32 {
-    if command == GROUP_PRIVATE_ID { ACTIVE_PLAN.word }
+    if command == GRID_ID { GRID_WORD }
+    else if command == GROUP_PRIVATE_ID { ACTIVE_PLAN.word }
     else if command == GROUP_VISIBLE_ID { ACTIVE_FIRST.word }
     else { fixed_schedule(command) }
 }
@@ -3118,7 +3119,8 @@ const fn fixed_schedule(_ command: u32) -> u32 {
 // Sensitivity is a diagnostic profile only and cannot enter the queue.
 const SENSITIVITY_LAUNCH: browser_plan::Plan = browser_plan::plan(0xfffffffa)
 fn launch_plan_for(_ command: u32) -> browser_plan::Plan {
-    if command == GROUP_PRIVATE_ID { GROUP_PRIVATE }
+    if command == GRID_ID { GRID_LAUNCH }
+    else if command == GROUP_PRIVATE_ID { GROUP_PRIVATE }
     else if command == GROUP_VISIBLE_ID { GROUP_VISIBLE }
     else if command == CACHED.command { CACHED }
     else if command == CACHED_VISIBLE.command { CACHED_VISIBLE }
@@ -3140,7 +3142,8 @@ fn graph_value(_ command: u32, _ schedule: u32, _ depth: u32, _ index: u32, _ fi
     let d = depth as usize
     let i = index as usize
     let replay = command == 0xfffffff6
-    let layer = if command == GROUP_PRIVATE_ID { ACTIVE_TREE[d] }
+    let layer = if command == GRID_ID { GRID_LAYERS[d] }
+        else if command == GROUP_PRIVATE_ID { ACTIVE_TREE[d] }
         else if command == GROUP_VISIBLE_ID { ACTIVE_VISIBLE[d] }
         else if replay { WIN_LAYERS[d] } else { B65536[d] }
     let (sum, diff) = destinations(layer, i)
@@ -3192,8 +3195,8 @@ pub fn graph_word(_ command: u32, _ schedule: u32, _ depth: u32, _ index: u32, _
 
 #[test]
 fn graph_contract() {
-    for op in 0..8 {
-        let command: u32 = if op == 7 { SENSITIVITY_LAUNCH.command } else { COMMANDS[op] }
+    for op in 0..9 {
+        let command: u32 = if op == 8 { SENSITIVITY_LAUNCH.command } else { COMMANDS[op] }
         let schedule = browser_schedule(command)
         assert(schedule != 0)
         assert(graph_value(command, schedule ^ 1, 0, 0, 0) == 0xffffffff)
@@ -3245,6 +3248,16 @@ const fn browser_entry(_ name: Ident, _ command: Code<Expr>) -> Code<Item> {
 
 // These are browser profile IDs. Both specialized kernels answer the
 // same setup query with the cover selected for their own association.
+// Each round extends the completed low digits by one quartet.
+// The top composition joins the two matrix dimensions.
+type Quartet = Comp<Pair,Pair>
+type Axis = Comp<Comp<Comp<Quartet,Quartet>,Quartet>,Quartet>
+const GRID_LAYERS: [Layer;16] = stages<Comp<Axis,Axis>,16>()
+const GRID_ID: u32 = 3
+const GRID_NAME: [u8; 16] = b"register_private"
+// Distinguish the two-pass receipt even if a different tile count wins.
+const GRID_WORD: u32 = 0x88000000 | (GRID.rounds << 16) | (GRID.tiles << 8) | GRID.digit_bits
+const GRID_LAUNCH: browser_plan::Plan = browser_plan::grid_plan()
 const GROUP_PRIVATE_ID: u32 = 1
 const GROUP_VISIBLE_ID: u32 = 2
 const GROUP_PRIVATE: browser_plan::Plan = browser_plan::plan(GROUP_PRIVATE_ID)
@@ -3291,7 +3304,8 @@ impl Generate for BrowserEntries {
         let e = browser_entry(ident_of(RTX_REPLAY_NAME), quote { (REPLAY) })
         let f = browser_entry(ident_of(GROUP_PRIVATE_NAME), quote { (GROUP_PRIVATE) })
         let g = browser_entry(ident_of(GROUP_VISIBLE_NAME), quote { (GROUP_VISIBLE) })
-        append(append(append(a,b),append(append(c,d),e)),append(f,g))
+        let h = browser_entry(ident_of(GRID_NAME), quote { (GRID_LAUNCH) })
+        append(append(append(a,b),append(append(c,d),e)),append(append(f,g),h))
     }
 }
 
@@ -3459,7 +3473,8 @@ pub fn explorer_page() -> u32 uses (log: mut std::wasm::Log) {
 #[cfg(target = "wasm")]
 #[unsafe(export)]
 pub fn shader_pair(_ command: u32) -> u32 {
-    if command == GROUP_PRIVATE_ID { 2 }
+    if command == GRID_ID { 4 }
+    else if command == GROUP_PRIVATE_ID { 2 }
     else if command == GROUP_VISIBLE_ID { 3 }
     else if command == REPLAY.command { 1 }
     else if command == CACHED.command || command == CACHED_VISIBLE.command ||
@@ -3480,7 +3495,7 @@ pub fn profile_step(_ command: u32, _ word: u32, _ base: u32, _ ready: u32, _ fa
 // Four vector payloads and 32 bytes of metadata per live profile.
 // Includes staging. This is a logical buffer budget, excluding driver costs.
 const ARENA_BYTES: u32 = 4*4*browser_plan::N+32
-const COMMANDS: [u32; 7] = [CACHED.command, CACHED_VISIBLE.command, LOCAL.command, LOCAL_VISIBLE.command, REPLAY.command, GROUP_PRIVATE_ID, GROUP_VISIBLE_ID]
+const COMMANDS: [u32; 8] = [CACHED.command, CACHED_VISIBLE.command, LOCAL.command, LOCAL_VISIBLE.command, REPLAY.command, GROUP_PRIVATE_ID, GROUP_VISIBLE_ID, GRID_ID]
 const fn submissions(_ passes: u32) -> u32 {
     let count = 1+browser_plan::VECTORS*passes
     assert(count < 64)
@@ -3492,20 +3507,20 @@ const fn submissions(_ passes: u32) -> u32 {
 // out every three-pass cover. Check both contracts at compile time.
 static_assert(GROUP_PRIVATE.count == 3 || GROUP_PRIVATE.count == 4)
 static_assert(GROUP_VISIBLE.count == 4)
-const fn profile_jobs(_ private_count: u32) -> [u32; 7] {
+const fn profile_jobs(_ private_count: u32) -> [u32; 8] {
     [submissions(CACHED.count), submissions(CACHED_VISIBLE.count), submissions(LOCAL.count),
-     submissions(LOCAL_VISIBLE.count), submissions(REPLAY.count), submissions(private_count), submissions(4)]
+     submissions(LOCAL_VISIBLE.count), submissions(REPLAY.count), submissions(private_count), submissions(4), submissions(GRID_LAUNCH.count)]
 }
-const SHORT_WAVES: browser_plan::Waves<7> = browser_plan::waves<7>(profile_jobs(3), ARENA_BYTES, 2*ARENA_BYTES)
-const LONG_WAVES: browser_plan::Waves<7> = browser_plan::waves<7>(profile_jobs(4), ARENA_BYTES, 2*ARENA_BYTES)
+const SHORT_WAVES: browser_plan::Waves<8> = browser_plan::waves<8>(profile_jobs(3), ARENA_BYTES, 2*ARENA_BYTES)
+const LONG_WAVES: browser_plan::Waves<8> = browser_plan::waves<8>(profile_jobs(4), ARENA_BYTES, 2*ARENA_BYTES)
 
-fn profile_pairs() -> browser_plan::Waves<7> {
+fn profile_pairs() -> browser_plan::Waves<8> {
     if GROUP_PRIVATE.count == 3 { SHORT_WAVES } else { LONG_WAVES }
 }
 
 fn profile_base(_ command: u32) -> u32 {
     var i: usize = 0
-    while i < 7 {
+    while i < 8 {
         if COMMANDS[i] == command {
             let index: u32 = i.downcast_truncate()
             return 2+128*index
@@ -3521,7 +3536,7 @@ pub fn profile_waves(_ budget: u32) -> u32 uses (log: mut std::wasm::Log) {
     if budget < ARENA_BYTES { return 0 }
     let pairs = profile_pairs()
     let paired = budget >= 2*ARENA_BYTES
-    for i in 0..7 {
+    for i in 0..8 {
         let j = if paired { pairs.order[i] } else { i }
         let command = COMMANDS[j]
         std::wasm::log_u64(command as u64)
@@ -3535,14 +3550,14 @@ fn independent_profiles() {
     let jobs = profile_jobs(GROUP_PRIVATE.count)
     let pairs = profile_pairs()
     assert(pairs.width == 2 && pairs.waits == 61)
-    let serial = browser_plan::waves<7>(jobs, ARENA_BYTES, ARENA_BYTES)
-    assert(serial.waits == 109 && serial.width == 1)
-    assert(browser_plan::waves<7>(jobs, ARENA_BYTES, ARENA_BYTES-1).width == 0)
-    for i in 0..7 {
+    let serial = browser_plan::waves<8>(jobs, ARENA_BYTES, ARENA_BYTES)
+    assert(serial.waits == 116 && serial.width == 1)
+    assert(browser_plan::waves<8>(jobs, ARENA_BYTES, ARENA_BYTES-1).width == 0)
+    for i in 0..8 {
         assert(jobs[i] == submissions(launch_plan_for(COMMANDS[i]).count))
         let base = profile_base(COMMANDS[i])
         assert(base != 0 && base%2 == 0)
-        for j in 0..7 {
+        for j in 0..8 {
             if i != j {
                 assert(pairs.order[i] != pairs.order[j])
                 let other = profile_base(COMMANDS[j])
@@ -4074,7 +4089,10 @@ const fn grid_entries() -> Code<Item> {
             [q[0].residue(),q[1].residue(),q[2].residue(),q[3].residue()]
         }
     }
-    append(geometry,lane)
+    let setup = stage_entry(ident_of(b"register_setup"), quote {
+        dispatch<16, { chain_tail<16>(B65536) }>(B65536, ROOT65536, POLICY16, GRID_WORD)
+    })
+    append(setup,append(geometry,lane))
 }
 
 #[test]

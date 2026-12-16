@@ -108,7 +108,8 @@ async function runProfiles(assets,options) {
         words=[]
         let pending=fe.pipeline_batch()>>>0
         const sources=[assets.base,assets.cached,assets.winner,assets.tile,
-            assets.active_private,assets.active_private_round,assets.active_visible,assets.active_visible_round]
+            assets.active_private,assets.active_private_round,assets.active_visible,assets.active_visible_round,
+            assets.register_setup,assets.register_round]
         const compiled=[], requests=[]
         if(!pending||words.length!==3*sources.length)throw Error('Incomplete pipeline batch.')
         for(let i=0;i<words.length;i+=3){

@@ -18,9 +18,9 @@ let log=[]
 const {instance:{exports:fe}}=await WebAssembly.instantiate(bytes,{env:{receive_input(){throw Error('Unexpected input vector')},
     sys_wasm_log_u64:x=>log.push(Number(x)),__fe_revert(){throw Error('trap')}
 }})
-assert.equal(fe.explorer_page(),7)
+assert.equal(fe.explorer_page(),8)
 const controls=String.fromCharCode(...log)
-assert.equal((controls.match(/<option /g)??[]).length,7)
+assert.equal((controls.match(/<option /g)??[]).length,8)
 // Cover every listener, graph button and key, plus unknown handles
 // and both sides of the input bound. Check the emitted operation order.
 for(const handler of [0,1,2,3,4,5,0xffffffff])
@@ -43,25 +43,29 @@ for(const [id,x] of [[2,1],[0,0],[1,513],[0xffffffff,512]]){
     assert.equal(fe.encode_pass(id,x),1)
     assert.deepEqual(log,[])
 }
-// Exhaust all eight-pipeline reply orders and every invalid single reply
+// Exhaust all ten-pipeline reply orders and every invalid single reply
 // at each pending set. This check exercises the emitted Wasm directly.
 log=[]
 const initial=fe.pipeline_batch()
-assert.equal(initial,511)
-const slots=Array.from({length:8},(_,i)=>i)
+assert.equal(initial,2047)
+const slots=Array.from({length:10},(_,i)=>i)
 assert.deepEqual(log,slots.flatMap(x=>[x,x,x]))
+const counted=new Map()
 function completions(state,slots){
-    assert.equal(state,256+slots.reduce((mask,x)=>mask|(1<<x),0))
-    for(const x of [0,1,2,3,4,5,6,7,8,0xffffffff]){
+    assert.equal(state,1024+slots.reduce((mask,x)=>mask|(1<<x),0))
+    if(counted.has(state))return counted.get(state)
+    for(const x of [...Array(11).keys(),0xffffffff]){
         assert.equal(fe.pipeline_reply(state,x,x,0),0)
         assert.equal(fe.pipeline_reply(state,x,x^1,1),0)
         if(!slots.includes(x))assert.equal(fe.pipeline_reply(state,x,x,1),0)
     }
     if(!slots.length)return 1
-    return slots.reduce((n,x)=>n+completions(fe.pipeline_reply(state,x,x,1),
+    const count=slots.reduce((n,x)=>n+completions(fe.pipeline_reply(state,x,x,1),
         slots.filter(y=>y!==x)),0)
+    counted.set(state,count)
+    return count
 }
-assert.equal(completions(initial,slots),40320)
+assert.equal(completions(initial,slots),3628800)
 assert.equal(fe.pipeline_reply(0,0,0,1),0)
 function checkEncoder(id,x){
     log=[]
@@ -157,7 +161,7 @@ const arena=4*65536*4+32
 function waves(budget,width){
     log=[]
     assert.equal(fe.profile_waves(budget),width)
-    assert.equal(log.length,width?14:0)
+    assert.equal(log.length,width?16:0)
     return Array.from({length:log.length/2},(_,i)=>log.slice(i*2,i*2+2))
 }
 waves(arena-1,0)
@@ -165,7 +169,7 @@ const serial=waves(arena,1), paired=waves(2*arena,2)
 assert.deepEqual(waves(2*arena-1,1),serial)
 assert.deepEqual(waves(3*1024*1024,2),paired)
 const bases=new Map(serial)
-assert.equal(bases.size,7)
+assert.equal(bases.size,8)
 assert.deepEqual([...paired].sort(),[...serial].sort())
 const waits=new Map(Object.values(setup).map(({command,steps})=>[command,1+3*steps.length]))
 function span(list){
@@ -189,11 +193,11 @@ for(const [c,b] of paired)for(const [d,e] of paired)if(c!==d){
 }
 for(const [entry,name] of Object.entries({cached_private:'cached@measured',cached_visible:'cached@exposed',
         local_private:'b65536@measured',local_visible:'b65536@exposed',rtx_replay:'rtx@replay',
-        group_private:'groups@measured',group_visible:'groups@exposed'})){
+        register_private:'grid@measured',group_private:'groups@measured',group_visible:'groups@exposed'})){
     assert(controls.includes(`<option data-entry='${entry}' value='${name}'>`))
     const {command,schedule,steps}=setup[name]
     const grouped=name.startsWith('groups@')
-    assert.equal(fe.shader_pair(command),grouped?(entry==='group_visible'?3:2):entry==='rtx_replay'?1:0)
+    assert.equal(fe.shader_pair(command),command===3?4:grouped?(entry==='group_visible'?3:2):entry==='rtx_replay'?1:0)
     for(const [cursor,event,value,word] of [
         [0,16,0,schedule],[15*32768,19,0,schedule],[0,20,32768,schedule],
         [16*32768,21,0,schedule],[0,23,0,schedule],[0,22,0,schedule^1]
@@ -283,7 +287,7 @@ for(const [entry,name] of Object.entries({cached_private:'cached@measured',cache
         assert.deepEqual(log,expected)
     }
     const reject=0xffffffff
-    drive(base,0,1,[command,512,1,0,4,grouped?0xfffffff6:command,2,0,4,guard])
+    drive(base,0,1,[command,512,1,0,4,grouped||command===3?0xfffffff6:command,2,0,4,guard])
     drive(base,schedule,reject,[])
     drive(base-2,0,reject,[])
     drive(0xfffffffc,0,reject,[],0,guard,0xfffffffc)
@@ -303,6 +307,17 @@ for(const [entry,name] of Object.entries({cached_private:'cached@measured',cache
     drive(end,schedule,0,[])
     drive(end,schedule,reject,[],50)
     drive(end+2,schedule,reject,[])
+    if(entry==='register_private'){
+        assert.deepEqual(trace,[[0,8,1,64,0,1,0,0],[8,8,1,64,1,0,0,2]])
+        console.log(`namespace register_private
+def launches : List (List Nat) := ${lean(trace)}
+def displayed : List (List Nat) := ${lean(views)}
+theorem projection : displayed = layerViews 0 launches := by decide +kernel
+theorem coverage : displayed.length = 16 := by decide +kernel
+#print axioms projection
+end register_private`)
+        continue
+    }
     const visible=name.endsWith('@exposed'), cached=name.startsWith('cached@')
     const tiles=layouts[Math.log2(fe.web_tiles())]
     assert(tiles)

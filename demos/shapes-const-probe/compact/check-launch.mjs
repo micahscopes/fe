@@ -18,10 +18,10 @@ const {instance:{exports:fe}}=await WebAssembly.instantiate(readFileSync(file),{
 }})
 const tiles=fe.web_tiles()
 assert.ok([1,2,4].includes(tiles))
-for(const [entry,key] of Object.entries({group_private:'groups@measured',group_visible:'groups@exposed',cached_private:'cached@measured',cached_visible:'cached@exposed',
+for(const [entry,key] of Object.entries({register_private:'grid@measured',group_private:'groups@measured',group_visible:'groups@exposed',cached_private:'cached@measured',cached_visible:'cached@exposed',
         local_private:'b65536@measured',local_visible:'b65536@exposed',rtx_replay:'rtx@replay'})) {
     const {command,schedule,steps}=profiles[key]
-    assert.equal(fe.setup_opcode(command)>>>0,key.startsWith('groups@')?0xfffffff6:command)
+    assert.equal(fe.setup_opcode(command)>>>0,command===3||key.startsWith('groups@')?0xfffffff6:command)
     const call=(word,next,status=0,guard=0xdeadbeef)=>{
         log=[]
         return fe[entry](word,next,status,guard)>>>0
@@ -32,8 +32,8 @@ for(const [entry,key] of Object.entries({group_private:'groups@measured',group_v
     let start=0
     for(const [i,width] of steps.entries()){
         assert.equal(call(schedule,i),steps.length)
-        assert.deepEqual(log,[start,width,+(width===7),width===7?512/(entry==='rtx_replay'?1:tiles):1024/(2**width),i%2,1-i%2,
-            width===7?0:2**width,i===steps.length-1?2:i===0&&key.endsWith('@exposed')?1:0])
+        assert.deepEqual(log,[start,width,+(width>=7),width===8?64:width===7?512/(entry==='rtx_replay'?1:tiles):1024/(2**width),i%2,1-i%2,
+            width>=7?0:2**width,i===steps.length-1?2:i===0&&key.endsWith('@exposed')?1:0])
         // Check every layer, including the interior of a fused dispatch.
         // The independently captured trace records the actual GPU calls.
         for(let d=start;d<start+width;d++){
@@ -108,8 +108,8 @@ console.log('input lifetime verified')
 if(process.argv.includes('--exhaustive')){
     const checkGraph=vm.runInNewContext(readFileSync(new URL('check-graph.js',import.meta.url),'utf8')+'\ncheckGraph')
     const summary=await checkGraph(readFileSync(file),{setup:profiles,traces},true)
-    assert.equal(summary.paths,7)
-    assert.equal(summary.nodes,7*16*32768)
+    assert.equal(summary.paths,8)
+    assert.equal(summary.nodes,8*16*32768)
     assert.equal(summary.fields,19)
     console.log(summary)
 }
