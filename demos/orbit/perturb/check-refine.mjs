@@ -7,7 +7,7 @@ for(let side=1;side<=2048;side++)for(const retained of [0,64,192,2048]){
     const height=retained===2048?Math.ceil(9*side/16):side
     const x0=(side-width)>>1,y0=(side-height)>>1
     const levels=[64,192].filter(level=>retained<level&&level<side)
-    const seen=new Set()
+    const seen=new Set(),residues=new Set()
     let done=0,last
     for(let pass=0;pass<140;pass++){
         packet.length=0
@@ -29,6 +29,15 @@ for(let side=1;side<=2048;side++)for(const retained of [0,64,192,2048]){
         assert.equal(h,Math.ceil((height-y)/stride))
         assert.ok(w*h>0&&w*h<=65536)
         if(last)assert.equal(left,last-1)
+        else assert.ok(w*h<=17408) // ceil on both axes of a 65536-point parent
+        // Each grid is a union of residue classes modulo 16. Disjoint
+        // classes plus the area equality prove exact coverage.
+        assert.equal(16%stride,0)
+        for(let a=x;a<Math.min(16,width);a+=stride)
+            for(let b=y;b<Math.min(16,height);b+=stride){
+                assert.ok(!residues.has(a+16*b))
+                residues.add(a+16*b)
+            }
         last=left
         assert.ok(!seen.has(first))
         seen.add(first)

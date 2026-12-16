@@ -1,4 +1,10 @@
-# Orbit perturbation preview
+# Orbit
+
+The live explorer uses one interface. Export with `node demos/orbit/perturb/deep.mjs "$out" "$out/home.png" > "$out/index.html"` after building the two Wasm ingots and the preview kernel as below. Install deep-redirect.html as deep.html for old bookmarks. Overview changes the camera in place. Browser Back restores a completed camera. A v2 address stores the ten Q96 renderer words. Valid old v1 addresses restore the centre and horizontal span within the new camera limits. The new minimum half-span is 2⁻⁶².
+
+The Fe input reducer returns a delay for expensive sampling. Motion updates the retained image immediately. A release with no remaining contacts schedules the render without a delay. A pause during contact or a wheel burst schedules it after 120 or 70 ms respectively. A projected image covering the square can skip both preview passes. CTFE generates the phase order for exact sampling. Splitting only the initial phase into four disjoint children shortens the first batch without changing any sample coordinates. Run `checkPinch("/",390,844,3)` from check-pinch.js on the served origin to replay a dense phone viewport. This uses synthetic contacts on the available GPU.
+
+## Earlier discrete camera and isolated shader checks
 
 Build both Wasm ingots with the same Fe compiler and use the matching GPU kernels. From the repository root, with an output directory in $out and the selected compiler in $fe, run
 

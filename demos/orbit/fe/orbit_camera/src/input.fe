@@ -370,7 +370,7 @@ pub fn orbit_deep_input(
     _ s0: u64, _ s1: u64, _ s2: u64, _ s3: u64, _ s4: u64, _ s5: u64, _ s6: u64, _ s7: u64,
     _ s8: u64, _ s9: u64, _ s10: u64, _ s11: u64, _ s12: u64, _ s13: u64, _ s14: u64,
     _ s15: u64, _ s16: u64, _ s17: u64,
-) uses (log: mut Log) {
+) -> u32 uses (log: mut Log) {
     assert(kind >= DOWN && kind <= WHEEL)
     let old = span(zoom)
     var state = Gesture::restore([s0,s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11,s12,s13,s14,s15,s16])
@@ -399,4 +399,32 @@ pub fn orbit_deep_input(
             signed(old*ZOOM_GRID/next)
         }
     }
+    // The camera follows every event. Request fresh samples after a
+    // pause, or immediately when the final contact leaves the surface.
+    if state.count != 0 { 120 } else if kind == WHEEL { 70 } else { 0 }
+}
+
+// Restore the signed Q96 centre. The old overview was 448 cells wide,
+// each spanning 2^(1-exponent), so preserve its horizontal half-span.
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_explorer_restore(_ width: u32, _ height: u32, _ budget: u32, _ value: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
+) uses (log: mut Log) {
+    let zoom = if width == 448 && height == 320 {
+        if budget == 0 || budget > 512 || value < 8 || value > 96 { return }
+        let bits = 0x3fe00000 - ((value-8) << 23)
+        if bits < 0x20800000 { 0x20800000 } else { bits }
+    } else {
+        if width != 0 || height != 0 || value < 0x20800000 || value > 0x40400000 { return }
+        if budget != ingot::explorer::explorer_steps(value) { return }
+        value
+    }
+    let u = coordinate(a,b,c,d)
+    let v = coordinate(e,f,g,h)
+    if u < -5*PLANE/2 || u > PLANE || v < -3*PLANE/2 || v > 3*PLANE/2 { return }
+    log_u64(ingot::explorer::explorer_steps(zoom) as u64)
+    log_u64(zoom as u64)
+    put_coordinate(u)
+    put_coordinate(v)
 }

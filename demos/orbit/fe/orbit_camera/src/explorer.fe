@@ -106,6 +106,26 @@ pub struct Lattice {
     pub remaining: u32,
 }
 
+// Build the largest legal square of phases once. Each four-way split
+// chooses opposite corners first. Projecting its offsets by 8/stride
+// gives the same order for every smaller power-of-two square.
+const fn phase_order() -> [u32;64] {
+    var order: [u32;64] = [0;64]
+    var i: usize = 0
+    while i < 64 {
+        var code: u32 = i.downcast_truncate()
+        var bit: u32 = 4
+        while bit != 0 {
+            order[i] += bit * (((code ^ (code >> 1)) & 1) + 8*(code & 1))
+            bit /= 2
+            code >>= 2
+        }
+        i += 1
+    }
+    order
+}
+const ORDER: [u32;64] = phase_order()
+
 // Each refinement samples the whole visible field. Visit opposite
 // corners first, then halve the spacing in each successive group of
 // four. The phases partition the exact target lattice, including odd
@@ -127,18 +147,25 @@ pub fn refinement(_ side: u32, _ pass: u32, _ retained: u32, _ width: u32, _ hei
     // Clamp each axis independently for a very narrow viewport.
     let nx = if width < stride { width } else { stride }
     let ny = if height < stride { height } else { stride }
-    if index >= nx*ny { return Refinement::Complete }
+    // A four-way cut of the first phase reduces time to first paint.
+    // The union of its children is exactly the parent. Keep the rest
+    // fused for throughput, and leave narrow or small views alone.
+    let split = width > stride && height > stride
+        && ((width-1)/stride+1)*((height-1)/stride+1) > 16384
+    let count = nx*ny + (if split { 3 } else { 0 })
+    if index >= count { return Refinement::Complete }
     var x: u32 = 0
     var y: u32 = 0
-    if nx == stride && ny == stride {
-        var bit = stride/2
-        var code = index
-        while bit != 0 {
-            x += bit*((code ^ (code >> 1)) & 1)
-            y += bit*(code & 1)
-            bit /= 2
-            code >>= 2
-        }
+    if split && index < 4 {
+        let child = ORDER[index as usize]
+        x = (child%8)/4*stride
+        y = (child/8)/4*stride
+        stride *= 2
+    } else if nx == stride && ny == stride {
+        let phase = if split { index-3 } else { index }
+        let offset = ORDER[phase as usize]
+        x = (offset%8)*stride/8
+        y = (offset/8)*stride/8
     } else {
         x = index%nx
         y = index/nx
@@ -146,7 +173,7 @@ pub fn refinement(_ side: u32, _ pass: u32, _ retained: u32, _ width: u32, _ hei
     let first = ((side-height)/2+y)*side + (side-width)/2+x
     Refinement::Samples(Lattice {
         first: first, columns: (width-1-x)/stride+1, rows: (height-1-y)/stride+1,
-        stride: stride, remaining: nx*ny-index,
+        stride: stride, remaining: count-index,
     })
 }
 

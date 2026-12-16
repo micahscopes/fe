@@ -59,7 +59,7 @@ export function inputBinding(manifest){
 
 // Unlike the discrete grid, this camera consumes the original wheel
 // units and returns a Q96 view plus the old image's placement.
-function subscribeDeep(target,camera,record,view,accept){
+function subscribeDeep(target,camera,record,view,accept,schedule=()=>{}){
     const h=inputHost
     const buffer=new DataView(new ArrayBuffer(8))
     function bits(x){
@@ -77,7 +77,8 @@ function subscribeDeep(target,camera,record,view,accept){
             if(wheel)h.preventDefault(event)
             const e=wheel?h.WheelEvent(event):h.PointerEvent(event)
             const r=h.DOMRect(h.getBoundingClientRect(target))
-            const packet=record(32,()=>camera.orbit_deep_input(kind,BigInt(e.pointerId??0),e.button===0,
+            let delay
+            const packet=record(32,()=>delay=camera.orbit_deep_input(kind,BigInt(e.pointerId??0),e.button===0,
                 bits(e.clientX),bits(e.clientY),bits(e.deltaY??0),e.deltaMode??0,
                 bits(r.left),bits(r.top),bits(r.width),bits(r.height),...view().slice(1),...state))
             const [tag,...args]=packet.slice(18).map(Number)
@@ -85,6 +86,7 @@ function subscribeDeep(target,camera,record,view,accept){
             if(tag===1)h.setPointerCapture(target,e.pointerId)
             state=packet.slice(0,18)
             if(tag===2)accept(args.slice(0,10),...args.slice(10))
+            schedule(delay)
         })
     close.reset=()=>{state=Array(18).fill(0n)}
     return close
@@ -96,7 +98,7 @@ export function deepInputBinding(manifest){
         ...['zoom',...'abcdefgh'].map(n=>[n,'u32']),...Array.from({length:18},(_,i)=>['s'+i,'u64'])]
     const params=fields.map(([name,type])=>({name,type,wasm:[type==='u64'?'i64':'i32']}))
     assert.deepEqual(manifest.exports.filter(e=>e.name==='orbit_deep_input'),
-        [{name:'orbit_deep_input',kind:'function',params,result:null}])
+        [{name:'orbit_deep_input',kind:'function',params,result:{type:'u32',wasm:['i32']}}])
     assert.deepEqual(manifest.exports.filter(e=>e.name==='orbit_listeners'),
         [{name:'orbit_listeners',kind:'function',params:[],result:null}])
     return readFileSync(new URL('input-host.js',import.meta.url),'utf8')+'\n'+subscribeEvents+'\n'+subscribeDeep+'\n'

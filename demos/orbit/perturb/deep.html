@@ -2,34 +2,35 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Orbit · Deep view</title>
+<title>Orbit</title>
 <style>
 *{box-sizing:border-box}
 body{background:#0b0a13;color:#f5f1ff;margin:0;font:15px system-ui,sans-serif;overflow:hidden}
 main,section{position:fixed;inset:0;overflow:hidden}
 header,footer,nav{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
-header,footer{position:absolute;z-index:1;left:50%;transform:translateX(-50%);width:max-content;max-width:calc(100% - 24px);border-radius:16px;border:1px solid #ffffff26;background:#110d20d9;padding:10px 14px}
+header,footer{position:absolute;z-index:1;left:50%;transform:translateX(-50%);width:max-content;max-width:calc(100% - 2 * max(12px,env(safe-area-inset-left),env(safe-area-inset-right)));border-radius:16px;border:1px solid #ffffff26;background:#110d20d9;padding:10px 14px}
 header{top:max(12px,env(safe-area-inset-top))}
 footer{bottom:max(12px,env(safe-area-inset-bottom))}
 h1{font:normal 26px Georgia,serif;margin:0;letter-spacing:-1px}
-a{color:#d1c7ec;text-underline-offset:4px}
-article{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);overflow:hidden;touch-action:none;cursor:grab;width:100vmax;height:100vmax;width:100dvmax;height:100dvmax;background:#100e19}
+summary{cursor:pointer;font-size:14px;padding:6px}
+details[open] nav{padding-top:4px}
+article{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);overflow:hidden;touch-action:none;cursor:grab;user-select:none;-webkit-user-select:none;width:100vmax;height:100vmax;width:100dvmax;height:100dvmax;background:#100e19}
 article:active{cursor:grabbing}
-.plane{position:absolute;inset:0;transform-origin:0 0}
+.plane{position:absolute;inset:0;transform-origin:0 0;will-change:transform}
 canvas{display:block;width:100%;height:100%;transform-origin:0 0}
 small,output{font:13px/1.5 ui-monospace,monospace;color:#ded7ee;font-variant-numeric:tabular-nums}
 button{font:inherit;font-variant-numeric:tabular-nums;border:1px solid #514963;border-radius:8px;background:#211d30;color:inherit;padding:8px 12px;cursor:pointer}
 button[aria-pressed=true]{background:#d7c7ff;border-color:#d7c7ff;color:#191326}
 button:focus-visible{outline:3px solid #ffa751}
 nav{gap:5px}
-@media(max-width:620px){header,footer{justify-content:center;gap:6px;padding:7px 10px}h1{font-size:21px}small,output{width:100%;text-align:center;font-size:12px}button{padding:7px 9px;font-size:14px}}
+@media(max-width:620px){header,footer{justify-content:center;gap:6px;padding:7px 10px}h1{font-size:21px}small{width:100%;text-align:center;font-size:12px}output{font-size:12px}button{padding:7px 9px;font-size:14px}}
 @media(max-height:480px){small,nav span,h1{display:none}header,footer{padding:4px 8px}}
 </style>
 <main>
-<header><h1>Orbit · Deep view</h1><button id="home">Home</button><a href="/">Explorer</a><small>77,120,816× · 1,856 iterations</small></header>
+<header><h1>Orbit</h1><button id="home">Home</button><button id="overview">Overview</button><small>77,120,816× · 1,856 iterations</small></header>
 <section><article><div class="plane"><canvas width="64" height="64" aria-label="Mandelbrot set · Drag to pan, tap, pinch or scroll to zoom"></canvas></div></article></section>
 <footer>
-<nav aria-label="Render resolution"><span>Pixels</span><button data-auto>Auto</button><button>64</button><button>128</button><button>256</button><button>512</button></nav>
+<details><summary>Resolution</summary><nav aria-label="Render resolution"><span>Pixels</span><button data-auto>Auto</button><button>64</button><button>128</button><button>256</button><button>512</button></nav></details>
 <output role="status">Preparing WebGPU…</output>
 </footer>
 </main>
@@ -41,7 +42,7 @@ let orbit,camera,clock,observer,revision=0n,controller,running=false,closed=fals
 const current=()=>revision
 const targetBox=document.querySelector('article'),plane=document.querySelector('.plane')
 const reduced=matchMedia('(prefers-reduced-motion: reduce)')
-let viewport='',softening,homeImage
+let viewport='',homeImage,timer,moving=false,edited=false
 function visible(side){
     if(requested)return [side,side]
     const span=Math.max(innerWidth,innerHeight,1)
@@ -64,16 +65,11 @@ function retain(ms){
     const fade=old.animate([{opacity:1},{opacity:0}],{duration:ms,easing:'cubic-bezier(.333333,0,.666667,1)',fill:'forwards'})
     fade.finished.then(()=>old.remove(),()=>old.remove())
 }
-function soften(){
-    if(reduced.matches||softening?.playState==='running')return
-    const radius=Math.min(24,24*targetBox.clientWidth/backing)
-    const peak='blur('+radius+'px)',curve='cubic-bezier(.333333,0,.666667,1)'
-    softening=plane.animate([
-        {filter:'blur(0px)',offset:0,easing:curve},
-        {filter:peak,offset:160/1960},
-        {filter:peak,offset:360/1960,easing:curve},
-        {filter:'blur(0px)',offset:1},
-    ],1960)
+// Only a replacement preview needs softening. Never rasterize a moving
+// full-resolution plane through a CSS filter on every contact update.
+function revealPreview(){
+    if(!reduced.matches)canvas.animate([{filter:'blur(2px)'},{filter:'blur(0px)'}],
+        {duration:550,easing:'ease-out'})
 }
 let view=preset,unsubscribe,scale=1,tx=0,ty=0,displayed
 function place(){
@@ -90,14 +86,43 @@ function clearPlacement(){
 }
 function change(next,x,y,k){
     if(next.every((v,i)=>v===view[i]))return
-    soften()
+    if(!moving){
+        moving=true
+        revision++
+        controller?.abort()
+    }
     const factor=k/1048576
     tx=tx*factor+x/1048576
     ty=ty*factor+y/1048576
     scale*=factor
     place()
     view=next
-    select(requested)
+    edited=true
+}
+// Fe returns the time to wait after this event. A final release can
+// commit a drag without changing the last reported coordinates.
+function schedule(delay){
+    if(!moving||closed)return
+    clearTimeout(timer)
+    if(delay)timer=setTimeout(()=>select(requested),delay)
+    else select(requested)
+}
+function restore(){
+    const encoded=new URLSearchParams(location.hash.slice(1)).get('orbit')
+    if(!encoded||!/^v(1\.[a-f0-9]{96}|2\.[a-f0-9]{80})$/.test(encoded))return preset
+    const words=encoded.slice(3).match(/.{8}/g).map(x=>parseInt(x,16))
+    const args=words.length===10?[0,0,...words]:words
+    const reply=clock.record(10,()=>camera.orbit_explorer_restore(...args))
+    return reply.length===10?reply.map(Number):preset
+}
+function publish(snapshot){
+    if(!edited||snapshot!==view)return
+    edited=false
+    const url=new URL(location.href),params=new URLSearchParams(url.hash.slice(1))
+    if(snapshot===preset)params.delete('orbit')
+    else params.set('orbit','v2.'+snapshot.map(x=>x.toString(16).padStart(8,'0')).join(''))
+    url.hash=params.toString()
+    if(url.href!==location.href)history.pushState(history.state,'',url)
 }
 const bits=x=>new Uint32Array(Float32Array.of(x).buffer)[0]
 function extent(side){
@@ -109,6 +134,8 @@ function resize(){
     if(side!==backing||visible(side).join()!==viewport)select(requested)
 }
 function select(side){
+    clearTimeout(timer)
+    moving=false
     requested=side
     if(camera)backing=extent(side)
     viewport=visible(backing).join()
@@ -116,6 +143,7 @@ function select(side){
     const mag=Math.fround(3/zoom)
     document.querySelector('small').textContent=mag.toLocaleString('en-US',{maximumFractionDigits:2})+'× · '+view[0].toLocaleString('en-US')+' iterations'
     document.querySelector('#home').disabled=view===preset
+    document.querySelector('#overview').disabled=!camera
     revision++
     controller?.abort()
     for(const b of buttons)b.setAttribute('aria-pressed',String((b.hasAttribute('data-auto')?0:Number(b.textContent))===side))
@@ -125,7 +153,7 @@ async function draw(){
     running=true
     try{
         await orbit.prepare(1,()=>{status.textContent='Compiling the preview…'})
-        while(!closed){
+        while(!closed&&!moving){
             const epoch=revision,target=backing,snapshot=view
             controller=new AbortController()
             const {signal}=controller
@@ -133,9 +161,10 @@ async function draw(){
                 const [width,height]=visible(target)
                 // Preserve the reprojected frame through rapid input.
                 // A 64-square image is only useful on an empty canvas.
-                const retained=displayed===snapshot?canvas.width:displayed?64:0
+                const covered=plane.style.transform!==''&&tx<=0&&ty<=0&&tx+scale>=1&&ty+scale>=1
+                const retained=displayed===snapshot?canvas.width:displayed?(covered?192:64):0
                 const start=performance.now()
-                let image,words,total,lastPaint=-Infinity
+                let image,words,completed=0,lastPaint=-Infinity
                 for(let pass=0;!signal.aborted;pass++){
                     const plan=clock.record(6,()=>camera.orbit_explorer_pass(target,pass,retained,width,height))
                     if(!plan.length)break
@@ -152,9 +181,9 @@ async function draw(){
                         retain(350)
                         canvas.width=canvas.height=side
                         ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer),side,side),0,0)
+                        revealPreview()
                     }else{
                         if(!image){
-                            total=left
                             const base=document.createElement('canvas')
                             base.width=base.height=side
                             const back=base.getContext('2d')
@@ -167,6 +196,7 @@ async function draw(){
                             let slot=first+y*side*stride
                             for(let x=0;x<w;x++,slot+=stride)words[slot]=rgba[k++]
                         }
+                        completed+=length
                         // Fold fast completions into one reveal. Never delay
                         // the first or final sample set for a camera.
                         const now=performance.now()
@@ -178,12 +208,13 @@ async function draw(){
                     }
                     clearPlacement()
                     displayed=snapshot
+                    if(left===1)publish(snapshot)
                     canvas.dataset.side=String(side)
                     canvas.dataset.rows=String(left===1?target:0)
                     canvas.dataset.remaining=String(left)
                     status.textContent=left===1?
                         side+' × '+side+' · '+Math.round(performance.now()-start)+' ms':
-                        target+' × '+target+' · '+(left?'Refining '+Math.floor(100*(total-left+1)/total)+'%':'Preview '+side)
+                        target+' × '+target+' · '+(left?'Refining '+Math.floor(100*completed/(width*height))+'%':'Preview '+side)
                 }
             }catch(e){if(epoch===revision&&!closed)throw e}
             if(epoch===revision)break
@@ -192,23 +223,29 @@ async function draw(){
     finally{running=false}
 }
 for(const b of buttons)b.onclick=()=>select(b.hasAttribute('data-auto')?0:Number(b.textContent))
-document.querySelector('#home').onclick=()=>{
+function visit(next,write){
     unsubscribe?.reset()
-    view=preset
+    view=next
+    edited=write
     for(const old of plane.querySelectorAll('canvas[aria-hidden]'))old.remove()
-    softening?.cancel()
     clearPlacement()
-    if(homeImage){
+    if(next===preset&&homeImage){
         canvas.width=canvas.height=256
         ctx.drawImage(homeImage,0,0)
         displayed=preset
     }
     select(requested)
 }
+document.querySelector('#home').onclick=()=>visit(preset,true)
+document.querySelector('#overview').onclick=()=>{
+    const span=bits(Math.min(3,1.75*Math.max(1,innerHeight/innerWidth)))
+    visit([camera.orbit_explorer_steps(span),span,0,0,0xc0000000,0x80000000,0,0,0,0],true)
+}
 select(requested)
 addEventListener('pagehide',event=>{
     if(event.persisted)return
     closed=true
+    clearTimeout(timer)
     controller?.abort()
     observer?.disconnect()
     removeEventListener('resize',resize)
@@ -232,17 +269,20 @@ try{
     const module=await WebAssembly.instantiate(cameraBytes,
         {env:{...clock.imports,__fe_revert(){throw Error('Fe camera rejected the request')}}})
     camera=module.instance.exports
+    view=restore()
+    select(requested)
+    addEventListener('popstate',()=>visit(restore(),false))
     backing=extent(requested)
     viewport=visible(backing).join()
     if(!closed){
-        unsubscribe=subscribeDeep(targetBox,camera,clock.record,()=>view,change)
+        unsubscribe=subscribeDeep(targetBox,camera,clock.record,()=>view,change,schedule)
         observer=new ResizeObserver(resize)
         observer.observe(targetBox)
         addEventListener('resize',resize)
     }
     orbit=await create()
     if(closed)orbit.close()
-    else draw()
+    else if(!moving)draw()
 }catch(e){status.textContent=e.message}
 </script>
 </html>

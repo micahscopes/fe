@@ -18,13 +18,13 @@ const {instance:{exports:camera}}=await WebAssembly.instantiate(bytes,{env:{
 const {budget,re,im,zoomBits}=await home(dir)
 const preset=[budget,zoomBits,...component(round(re)),...component(round(im))]
 let view=preset,actions=0
-const entries=new Map(),captures=[]
+const entries=new Map(),captures=[],delays=[]
 const close=subscribeDeep({
     addEventListener(name,fn){entries.set(name,fn)},
     removeEventListener(name){entries.delete(name)},
     getBoundingClientRect(){return {left:0,top:0,width:512,height:512}},
     setPointerCapture(id){captures.push(id)}
-},camera,clock.record,()=>view,next=>{view=next;actions++})
+},camera,clock.record,()=>view,next=>{view=next;actions++},delay=>delays.push(delay))
 const point=(type,id,x,y)=>entries.get('pointer'+type)({pointerId:id,button:0,clientX:x,clientY:y})
 function coordinate(v,k){
     const [a,b,c,d]=v.slice(k,k+4).map(BigInt)
@@ -59,6 +59,7 @@ const pinched=view
 point('up',1,128,256)
 point('move',2,444,276)
 point('up',2,444,276)
+assert.deepEqual(delays.slice(-6),[120,120,120,120,120,0])
 assert.deepEqual(plane(view,444,276),plane(pinched,384,256))
 view=preset
 point('down',1,98,64)
@@ -74,6 +75,18 @@ for(let j=0;j<100;j++)wheel(-999)
 assert.equal(view[1],0x20800000)
 for(let j=0;j<100;j++)wheel(999)
 assert.equal(float(view[1]),3)
+assert.equal(delays.at(-1),70)
+const restore=words=>clock.record(10,()=>camera.orbit_explorer_restore(...words)).map(Number)
+assert.deepEqual(restore([0,0,...preset]),preset)
+const centre=[0,0,0xc0000000,0x80000000,0,0,0,0]
+for(let exponent=8;exponent<=96;exponent++){
+    const restored=restore([448,320,128,exponent,...centre])
+    assert.equal(float(restored[1]),Math.max(2**-62,448*2**-exponent))
+    assert.deepEqual(restored.slice(2),centre)
+}
+assert.deepEqual(restore([448,320,128,97,...centre]),[])
+assert.deepEqual(restore([0,0,256,0x7f800000,...centre]),[])
+assert.deepEqual(restore([0,0,256,0x40400000,0,0,0,99,0,0,0,0]),[])
 close()
 assert.equal(entries.size,0)
 console.log({actions,captures,wheelCases:27})
