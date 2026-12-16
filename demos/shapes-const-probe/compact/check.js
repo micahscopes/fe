@@ -233,22 +233,29 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                 if(n!==65536 || mode!=='1' || !resident || !digitShader?.radix4)
                     throw Error('invalid radix-four control')
                 const before=performance.now()
-                const code=digitShader.radix4[policy]
-                if(!code)throw Error("missing radix-four variant")
-                const threads=Number(/@workgroup_size\((\d+)\)/.exec(code)?.[1])
-                if(![64,128,256].includes(threads))throw Error('invalid register grid size')
-                const module=device.createShaderModule({code})
-                const hand=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'main'}})
+                const variant=digitShader.radix4[policy]
+                if(!variant)throw Error("missing radix-four variant")
+                const build=async code=>{
+                    const threads=Number(/@workgroup_size\((\d+)\)/.exec(code)?.[1])
+                    if(![64,128,256].includes(threads))throw Error('invalid register grid size')
+                    const module=device.createShaderModule({code})
+                    const hand=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'main'}})
+                    const bind=(index,bs)=>device.createBindGroup({
+                        layout:hand.getBindGroupLayout(index),
+                        entries:bs.map((buffer,binding)=>({binding,resource:{buffer}})),
+                    })
+                    const kernel={pipeline:hand,statusGroup:bind(1,[status]),
+                        groups:[bind(0,[data[0],data[1],layer]),bind(0,[data[1],data[0],layer])]}
+                    return {hand:kernel,count:n/(4*threads),threads}
+                }
+                const cut=variant.cut??8
+                if(![6,8,10].includes(cut))throw Error('invalid register cut')
+                const first=await build(variant.first??variant)
+                const second=variant.second?await build(variant.second):first
                 log.compileMs[name]+=performance.now()-before
-                const bind=(index,bs)=>device.createBindGroup({
-                    layout:hand.getBindGroupLayout(index),
-                    entries:bs.map((buffer,binding)=>({binding,resource:{buffer}})),
-                })
-                const kernel={pipeline:hand,statusGroup:bind(1,[status]),
-                    groups:[bind(0,[data[0],data[1],layer]),bind(0,[data[1],data[0],layer])]}
-                steps.splice(0,steps.length,...[0,8].map(begin=>({begin,width:8,hand:kernel,count:n/(4*threads)})))
-                log.setup[name].threads=threads
-                sequence=[8,8]
+                steps.splice(0,steps.length,{begin:0,width:cut,...first},{begin:cut,width:16-cut,...second})
+                log.setup[name].threads=variant.second?[first.threads,second.threads]:first.threads
+                sequence=[cut,16-cut]
                 log.setup[name].steps=sequence
             }
             const boundary=steps.length

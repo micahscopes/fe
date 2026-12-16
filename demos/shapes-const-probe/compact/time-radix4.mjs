@@ -31,8 +31,11 @@ for(const [label,expr] of Object.entries({
 const grid=process.argv.includes('grid')
 if(grid)assets.grid=load('register_round')
 if(process.argv.includes('sweep'))for(const t of [1,2,4])assets['tiles'+t]=load('register_'+t)
+if(process.argv.includes('axes'))for(const cut of [6,8,10]){
+    assets['axis'+cut]={cut,first:load('axis_'+cut+'_0'),second:load('axis_'+cut+'_'+cut)}
+}
 const hashes=Object.fromEntries(Object.entries(assets).map(
-    ([name,code])=>[name,createHash('sha256').update(code).digest('hex')]))
+    ([name,code])=>[name,createHash('sha256').update(typeof code==='string'?code:JSON.stringify(code)).digest('hex')]))
 if(process.argv[4]==='hashes'){console.log(JSON.stringify(hashes));process.exit(0)}
 console.log(`async()=>{
 ${local('check.js')}

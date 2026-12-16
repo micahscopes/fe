@@ -2,15 +2,14 @@ import Std
 
 namespace RegisterGrid
 
--- Input n = row * side + col. Output k = second * side + first.
--- The two length-side transforms and their cross twist supply exactly
--- the direct DFT exponent modulo the order of the enclosing root.
-theorem factors (side row col first second : Nat) :
-    ((row * side + col) * (second * side + first)) % (side * side) =
-    (side * (row * first + col * second) + col * first) % (side * side) := by
-  have e : (row * side + col) * (second * side + first) =
-      (side * (row * first + col * second) + col * first) +
-      (row * second) * (side * side) := by
+-- Input row * cols + col. Output second * rows + first.
+-- Each local root advances by the size of the complementary factor.
+theorem factors (rows cols row col first second : Nat) :
+    ((row * cols + col) * (second * rows + first)) % (rows * cols) =
+    (cols * row * first + rows * col * second + col * first) % (rows * cols) := by
+  have e : (row * cols + col) * (second * rows + first) =
+      (cols * row * first + rows * col * second + col * first) +
+      (row * second) * (rows * cols) := by
     grind
   rw [e, Nat.add_mul_mod_self_right]
 
@@ -29,15 +28,19 @@ def decode (stride index : Nat) :=
 
 -- All nonterminal register rounds. The inverse recovers both the
 -- original lane and the exact output port. This also rules out races.
-theorem scratch (s lane port : Nat) (hs : s = 1 ∨ s = 4 ∨ s = 16)
-    (hl : lane < 64) (hp : port < 4) :
-    scatter s lane port < 256 ∧ decode s (scatter s lane port) = (lane, port) := by
-  rcases hs with rfl | rfl | rfl <;> simp [scatter, decode] <;> omega
+theorem scratch (size s lane port : Nat)
+    (hs : (size = 64 ∧ (s = 1 ∨ s = 4)) ∨
+          (size = 256 ∧ (s = 1 ∨ s = 4 ∨ s = 16)) ∨
+          (size = 1024 ∧ (s = 1 ∨ s = 4 ∨ s = 16 ∨ s = 64)))
+    (hl : lane < size / 4) (hp : port < 4) :
+    scatter s lane port < size ∧ decode s (scatter s lane port) = (lane, port) := by
+  rcases hs with ⟨rfl, rfl | rfl⟩ | ⟨rfl, rfl | rfl | rfl⟩ |
+    ⟨rfl, rfl | rfl | rfl | rfl⟩ <;> simp [scatter, decode] <;> omega
 
 -- The factorization uses the same fourth root at every local join.
-theorem root (s : Nat) (hs : s = 1 ∨ s = 4 ∨ s = 16 ∨ s = 64) :
+theorem root (s : Nat) (hs : s = 1 ∨ s = 4 ∨ s = 16 ∨ s = 64 ∨ s = 256) :
     s * (65536 / (4 * s)) = 16384 := by
-  rcases hs with rfl | rfl | rfl | rfl <;> decide
+  rcases hs with rfl | rfl | rfl | rfl | rfl <;> decide
 
 #print axioms factors
 #print axioms phase

@@ -83,7 +83,7 @@ fn page_lifetimes() {
     }
 }
 
-// Equal-size factors with a private transposed intermediate. Every
+// Two factors with a private transposed intermediate. Every
 // intermediate observer needs a different offer, including an observer
 // at the matrix boundary where the twist and layout are still private.
 pub struct RegisterGrid {
@@ -95,30 +95,86 @@ pub struct RegisterGrid {
 }
 impl Copy for RegisterGrid {}
 
-pub const fn register_grid<const D: usize>(
-    _ bits: u32, _ readers: [super::Demand;D], _ threads: u32,
-    _ scratch_bytes: u32, _ prices: [u32;3],
-) -> RegisterGrid {
-    let none = RegisterGrid { digit_bits: 0, rounds: 0, tiles: 0, groups: 0, ns: 0 }
-    if D > 20 || D < 4 || D%2 != 0 || bits == 0 || bits > 3 { return none }
-    let depth: u32 = (D/2).downcast_truncate()
-    if depth % bits != 0 || depth / bits < 2 { return none }
+// One axis owns its local pages. The other axis counts independent
+// columns. No price is needed to enumerate legal calibration candidates.
+const fn capacity(_ depth: u32, _ other: u32, _ bits: u32,
+    _ threads: u32, _ scratch_bytes: u32) -> u32 {
+    if depth > 10 || other > 10 || bits == 0 || bits > 3 { return 0 }
+    if depth % bits != 0 || depth / bits < 2 { return 0 }
+    let side: u32 = 1 << depth
+    let lanes = side >> bits
+    let bytes = 4*(2*side+1)
+    let budget = if scratch_bytes < 16384 { scratch_bytes } else { 16384 }
+    let limit = if threads/lanes < budget/bytes { threads/lanes } else { budget/bytes }
+    if limit < (1 << other) { limit } else { 1 << other }
+}
+
+const EMPTY_GRID: RegisterGrid = RegisterGrid { digit_bits: 0, rounds: 0, tiles: 0, groups: 0, ns: 0 }
+
+pub struct RegisterSplit {
+    pub first: RegisterGrid,
+    pub second: RegisterGrid,
+}
+impl Copy for RegisterSplit {}
+
+pub const fn register_split<const D: usize>(
+    _ cut: u32, _ bits: u32, _ readers: [super::Demand;D],
+    _ threads: u32, _ scratch_bytes: u32, _ left: u32, _ right: u32,
+) -> RegisterSplit {
+    let none = RegisterSplit { first: EMPTY_GRID, second: EMPTY_GRID }
+    if D > 20 || D < 4 { return none }
+    let depth: u32 = D.downcast_truncate()
+    if cut >= depth || left == 0 || right == 0 { return none }
+    if left & (left-1) != 0 || right & (right-1) != 0 { return none }
+    let rest = depth-cut
+    if left > capacity(cut,rest,bits,threads,scratch_bytes)
+        || right > capacity(rest,cut,bits,threads,scratch_bytes) { return none }
     var i: usize = 0
     while i+1 < D {
         if readers[i].visible || readers[i].early { return none }
         i += 1
     }
-    let side: u32 = 1 << depth
-    let lanes = side >> bits
-    // Two alternating data pages and a sticky failure word per tile.
-    let bytes = 4*(2*side+1)
-    let budget = if scratch_bytes < 16384 { scratch_bytes } else { 16384 }
-    let capacity = if threads/lanes < budget/bytes { threads/lanes } else { budget/bytes }
+    RegisterSplit {
+        first: RegisterGrid { digit_bits: bits, rounds: cut/bits, tiles: left, groups: (1 << rest)/left, ns: 0 },
+        second: RegisterGrid { digit_bits: bits, rounds: rest/bits, tiles: right, groups: (1 << cut)/right, ns: 0 },
+    }
+}
+
+pub const fn register_grid<const D: usize>(
+    _ bits: u32, _ readers: [super::Demand;D], _ threads: u32,
+    _ scratch_bytes: u32, _ prices: [u32;3],
+) -> RegisterGrid {
+    if D > 20 || D < 4 || D%2 != 0 { return EMPTY_GRID }
+    let cut: u32 = (D/2).downcast_truncate()
     let counts: [u32;3] = [1,2,4]
-    let pick = super::calibrated<3>(prices,counts,capacity)
-    if pick == 3 { return none }
+    let pick = super::calibrated<3>(prices,counts,capacity(cut,cut,bits,threads,scratch_bytes))
+    if pick == 3 { return EMPTY_GRID }
     let tiles = counts[pick]
-    RegisterGrid { digit_bits: bits, rounds: depth/bits, tiles, groups: side/tiles, ns: prices[pick] }
+    var grid = register_split<D>(cut,bits,readers,threads,scratch_bytes,tiles,tiles).first
+    if grid.tiles != 0 { grid.ns = prices[pick] }
+    grid
+}
+
+#[test]
+fn rectangular_grid_contract() {
+    let hidden = [super::UNUSED;16]
+    for i in 0..18 {
+        let cut: u32 = i.downcast_truncate()
+        let plan = register_split<16>(cut,2,hidden,256,16384,1,1)
+        assert((plan.first.tiles != 0) == (cut == 6 || cut == 8 || cut == 10))
+        assert(plan.first.groups == 0 || plan.first.groups * (1 << cut) == 65536)
+        assert(plan.second.groups == 0 || plan.second.groups * (1 << (16-cut)) == 65536)
+    }
+    assert(register_split<16>(6,2,hidden,256,8256,16,1).first.groups == 64)
+    assert(register_split<16>(6,2,hidden,256,8255,16,1).first.groups == 0)
+    assert(register_split<16>(6,2,hidden,256,8196,1,1).second.groups == 64)
+    assert(register_split<16>(6,2,hidden,256,8195,1,1).second.groups == 0)
+    assert(register_split<16>(6,2,hidden,255,16384,1,1).second.tiles == 0)
+    assert(register_split<16>(6,2,hidden,256,16384,3,1).first.tiles == 0)
+    assert(register_split<16>(6,2,hidden,256,16384,1,2).first.tiles == 0)
+    var visible = hidden
+    visible[5] = super::SNAPSHOT
+    assert(register_split<16>(6,2,visible,256,16384,16,1).first.tiles == 0)
 }
 
 use core::num::IntDowncast

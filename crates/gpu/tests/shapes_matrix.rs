@@ -1242,7 +1242,7 @@ fn prefix_exchange() {
 
 #[test]
 fn register_grid() {
-    use fe_gpu::exchange::RegisterGrid;
+    use fe_gpu::exchange::{RegisterGrid, RegisterPass};
     use fe_gpu::lower::lower_register_grid;
     let dir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demos/shapes-const-probe/compact");
@@ -1269,6 +1269,7 @@ fn register_grid() {
         panic!("invalid grid");
     };
     let grid = RegisterGrid {
+        pass: RegisterPass::Square,
         digit_bits,
         rounds,
         tiles,
@@ -1279,6 +1280,18 @@ fn register_grid() {
     assert!(lower_register_grid(&db, find("table_round"), grid, 256).is_err());
     assert!(lower_register_grid(&db, entry, grid, 255).is_err());
     for bad in [
+        RegisterGrid {
+            pass: RegisterPass::First { second_bits: 0 },
+            ..grid
+        },
+        RegisterGrid {
+            pass: RegisterPass::Second { first_bits: 11 },
+            ..grid
+        },
+        RegisterGrid {
+            pass: RegisterPass::First { second_bits: 1 },
+            ..grid
+        },
         RegisterGrid { tiles: 3, ..grid },
         RegisterGrid { tiles: 8, ..grid },
         RegisterGrid { rounds: 0, ..grid },
@@ -1310,6 +1323,107 @@ fn register_grid() {
     for _ in 0..n {
         table.push(((w << 32) % p) as u32);
         w = w * root % p;
+    }
+    // Dense geometric input admits a direct oracle for both the private
+    // matrix and the published vector. For q = 31 * root^k the sum of
+    // q^j over one column, times (1-q^columns), is q^column*(1-31^n).
+    let mut power = 1u64;
+    let dense: Vec<u32> = (0..n)
+        .map(|_| {
+            let x = power;
+            power = power * 31 % p;
+            x as u32
+        })
+        .collect();
+    let numerator = (p + 1 - power) % p;
+    assert_ne!(numerator, 0);
+    let plan = lower_function(&db, find("axis_plan")).unwrap();
+    let result = fe_gpu::interp::run(&plan.module, plan.root, vec![]).unwrap();
+    let Some(Array(selected)) = result.ret else {
+        panic!("missing axis plan")
+    };
+    let &[U32(winner), U32(left), U32(right)] = selected.as_slice() else {
+        panic!("invalid axis plan")
+    };
+    assert_eq!(winner, 10);
+    for cut in [6u32, 8, 10] {
+        let mut input = dense.clone();
+        for start in [0, cut] {
+            let depth = if start == 0 { cut } else { 16 - cut };
+            let (descriptor, kernel) = match depth {
+                6 => ("short_geometry", "short_round"),
+                8 => ("register_geometry", "register_round"),
+                10 => ("long_geometry", "long_round"),
+                _ => unreachable!(),
+            };
+            let axis = lower_function(&db, find(descriptor)).unwrap();
+            let Some(Array(words)) = fe_gpu::interp::run(&axis.module, axis.root, vec![])
+                .unwrap()
+                .ret
+            else {
+                panic!("missing axis")
+            };
+            let &[U32(digit_bits), U32(rounds), U32(tiles), U32(count)] = words.as_slice() else {
+                panic!("invalid axis")
+            };
+            assert_eq!(digit_bits * rounds, depth);
+            let columns = 1u32 << (16 - depth);
+            assert_eq!(tiles * count, columns);
+            if cut == winner {
+                assert_eq!(count, if start == 0 { left } else { right });
+            }
+            let pass = if start == 0 {
+                RegisterPass::First {
+                    second_bits: 16 - cut,
+                }
+            } else {
+                RegisterPass::Second { first_bits: cut }
+            };
+            let spec = RegisterGrid {
+                digit_bits,
+                rounds,
+                tiles,
+                pass,
+            };
+            let code = lower_register_grid(&db, find(kernel), spec, 256).unwrap();
+            common::naga_roundtrip(&code).unwrap();
+            if let Some(dir) = common::out_dir() {
+                std::fs::write(dir.join(format!("axis_{cut}_{start}.wgsl")), &code).unwrap();
+            }
+            let mut params = table.clone();
+            params[0] = if start == 0 { cut } else { 0 };
+            let mut buffers = BTreeMap::from([(0, input), (1, vec![POISON; n + 1]), (2, params)]);
+            let wrong = device::run_stage(&code, &buffers, 1, count, true);
+            assert_eq!(wrong.status, Some(FaultKind::IndexOutOfBounds.code()));
+            assert!(wrong.output.iter().all(|&x| x == POISON));
+            buffers.get_mut(&2).unwrap()[0] = start;
+            let mut actual = device::run_stage(&code, &buffers, 1, count, true);
+            assert_eq!(actual.status, Some(0));
+            assert_eq!(actual.output.pop(), Some(POISON));
+            input = actual.output;
+            let stride = if start == 0 { columns as usize } else { 1 };
+            let mut q = 31;
+            for k in 0..n / stride {
+                let mut step = q;
+                for _ in 0..stride.trailing_zeros() {
+                    step = step * step % p;
+                }
+                assert_ne!(step, 1);
+                let mut expected = numerator;
+                for j in 0..stride {
+                    let address = j * (n / stride) + k;
+                    let word = u64::from(input[address]);
+                    assert!(word < p);
+                    assert_eq!(
+                        word * (p + 1 - step) % p,
+                        expected,
+                        "cut {cut} start {start} address {address}"
+                    );
+                    expected = expected * q % p;
+                }
+                q = q * root % p;
+            }
+        }
     }
     let run = |xs: Vec<u32>, params: Vec<u32>, groups| {
         let buffers = BTreeMap::from([(0, xs), (1, vec![POISON; n + 1]), (2, params)]);

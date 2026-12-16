@@ -4038,7 +4038,7 @@ use structure::Fft
 const QUARTER_ROOT: u32 = babybear_root<4>()
 
 // The low digits already transformed select the phase of each child.
-// One full turn in the enclosing 256 by 256 transform is 65536 steps.
+// One full turn in the enclosing transform is 65536 steps.
 const fn quarter_phase(_ round: usize, _ lane: usize) -> usize {
     let prefix: usize = 1 << (2*round)
     (lane % prefix) * (65536 / (4*prefix))
@@ -4050,20 +4050,24 @@ const GRID_PRICES: [u32;3] = [195507,156334,133490]
 const GRID: parallel_plan::exchange::RegisterGrid =
     parallel_plan::exchange::register_grid<16>(2,[UNUSED;16],256,16384,GRID_PRICES)
 
-const fn grid_entries() -> Code<Item> {
-    if GRID.tiles == 0 { return core::meta::empty<Item>() }
-    let last = stage_number(GRID.rounds-1)
-    let bits = stage_number(GRID.digit_bits)
-    let rounds = stage_number(GRID.rounds)
-    let tiles = stage_number(GRID.tiles)
-    let groups = stage_number(GRID.groups)
+const fn grid_axis(_ shape: parallel_plan::exchange::RegisterGrid, _ descriptor: Ident, _ entry: Ident) -> Code<Item> {
+    if shape.tiles == 0 { return core::meta::empty<Item>() }
+    let last = stage_number(shape.rounds-1)
+    let bits = stage_number(shape.digit_bits)
+    let rounds = stage_number(shape.rounds)
+    let tiles = stage_number(shape.tiles)
+    let groups = stage_number(shape.groups)
     let geometry: Code<Item> = quote {
-        pub fn register_geometry() -> [u32;4] {
+        pub fn ${descriptor}() -> [u32;4] {
             [${bits},${rounds},${tiles},${groups}]
         }
     }
+    let stride: u32 = 1 << ((shape.rounds-1)*shape.digit_bits)
+    let one = stage_number(stride)
+    let two = stage_number(2*stride)
+    let three = stage_number(3*stride)
     let lane: Code<Item> = quote {
-        pub fn register_round(_ start: u32, _ column: u32, _ round: u32, _ lane: u32,
+        pub fn ${entry}(_ start: u32, _ column: u32, _ round: u32, _ lane: u32,
             _ a: u32, _ b: u32, _ c: u32, _ d: u32) -> [u32;4] uses (params: ReadBuffer<2,u32>) {
             let k = quarter_phase(round as usize,lane as usize)
             let x = K::from_residue(a)
@@ -4081,18 +4085,78 @@ const fn grid_entries() -> Code<Item> {
                 let i = lane as usize
                 return [
                     (q[0] * K::from_residue(params.load(1+j*i))).residue(),
-                    (q[1] * K::from_residue(params.load(1+j*(i+64)))).residue(),
-                    (q[2] * K::from_residue(params.load(1+j*(i+128)))).residue(),
-                    (q[3] * K::from_residue(params.load(1+j*(i+192)))).residue(),
+                    (q[1] * K::from_residue(params.load(1+j*(i+${one})))).residue(),
+                    (q[2] * K::from_residue(params.load(1+j*(i+${two})))).residue(),
+                    (q[3] * K::from_residue(params.load(1+j*(i+${three})))).residue(),
                 ]
             }
             [q[0].residue(),q[1].residue(),q[2].residue(),q[3].residue()]
         }
     }
+    append(geometry,lane)
+}
+
+// Whole-transform prices bind both axes together. The cost of an axis
+// depends on which pass performs the twist and transpose.
+const AXIS_NS: [u32;3] = [137398,131266,119745]
+
+const fn axis_offer(_ i: usize, _ readers: [Demand;16], _ threads: u32, _ bytes: u32)
+    -> parallel_plan::exchange::RegisterSplit {
+    let cuts: [u32;3] = [6,8,10]
+    let tiles: [u32;3] = [16,4,1]
+    parallel_plan::exchange::register_split<16>(cuts[i],2,readers,threads,bytes,tiles[i],tiles[2-i])
+}
+
+const fn choose_axes(_ readers: [Demand;16], _ threads: u32, _ bytes: u32, _ ns: [u32;3]) -> usize {
+    var required: [u32;3] = [1;3]
+    var i: usize = 0
+    while i < 3 {
+        if axis_offer(i,readers,threads,bytes).first.tiles != 0 { required[i] = 0 }
+        i += 1
+    }
+    parallel_plan::calibrated<3>(ns,required,0)
+}
+
+#[test]
+fn axis_selection() {
+    let hidden = [UNUSED;16]
+    assert(choose_axes(hidden,256,16384,AXIS_NS) == 2)
+    assert(choose_axes(hidden,256,16384,[1,2,3]) == 0)
+    assert(choose_axes(hidden,256,8208,AXIS_NS) == 1)
+    assert(choose_axes(hidden,256,8207,AXIS_NS) == 3)
+    assert(choose_axes(hidden,255,16384,AXIS_NS) == 3)
+    assert(choose_axes(hidden,256,16384,[1,2,0]) == 3)
+    for i in 0..16 {
+        var demand = hidden
+        demand[i] = BEFORE_NEXT
+        assert((choose_axes(demand,256,16384,AXIS_NS) != 3) == (i == 15))
+    }
+}
+
+const fn selected_axes() -> Code<Item> {
+    let index = choose_axes([UNUSED;16],256,16384,AXIS_NS)
+    if index == 3 { return core::meta::empty<Item>() }
+    let plan = axis_offer(index,[UNUSED;16],256,16384)
+    let cut = stage_number(plan.first.rounds * plan.first.digit_bits)
+    let first = stage_number(plan.first.groups)
+    let second = stage_number(plan.second.groups)
+    quote {
+        pub fn axis_plan() -> [u32;3] { [${cut},${first},${second}] }
+    }
+}
+
+const fn grid_entries() -> Code<Item> {
+    if GRID.tiles == 0 { return core::meta::empty<Item>() }
+    let square = grid_axis(GRID,ident_of(b"register_geometry"),ident_of(b"register_round"))
+    // Both traversal orders use the same axis kernels. A zero tag marks
+    // the axis responsible for the twist before the transposed store.
+    let rect = axis_offer(0,[UNUSED;16],256,16384)
+    let short = grid_axis(rect.first,ident_of(b"short_geometry"),ident_of(b"short_round"))
+    let long = grid_axis(rect.second,ident_of(b"long_geometry"),ident_of(b"long_round"))
     let setup = stage_entry(ident_of(b"register_setup"), quote {
         dispatch<16, { chain_tail<16>(B65536) }>(B65536, ROOT65536, POLICY16, GRID_WORD)
     })
-    append(setup,append(geometry,lane))
+    append(setup,append(square,append(short,append(long,selected_axes()))))
 }
 
 #[test]

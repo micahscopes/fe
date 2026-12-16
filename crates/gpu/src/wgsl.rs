@@ -375,12 +375,15 @@ impl<'m> Printer<'m> {
     // bits. Every word has one writer, so alternating pages need only one
     // barrier per transition. A failing tile must still reach every barrier.
     fn register_entry(&self, root: FuncId, grid: crate::exchange::RegisterGrid, out: &mut String) {
+        use crate::exchange::RegisterPass;
         let crate::exchange::RegisterGrid {
+            pass,
             digit_bits,
             rounds,
             tiles,
         } = grid;
         let depth = digit_bits * rounds;
+        let columns = 1u32 << pass.column_bits(depth);
         let size = 1 << depth;
         let radix = 1 << digit_bits;
         let lanes = size / radix;
@@ -413,17 +416,18 @@ fn main(@builtin(local_invocation_index) physical_lane: u32,
   let base = tile_index * {size}u;"#,
             scratch = 2 * words,
             threads = lanes * tiles,
-            groups = size / tiles,
-            length = size * size
+            groups = columns / tiles,
+            length = size * columns
         )
         .unwrap();
         // No early return on a table-dependent branch. The table is
         // immutable but uniformity analysis need not infer that fact.
-        writeln!(
-            out,
-            "  var live = digit_pos == 0u || digit_pos == {depth}u;"
-        )
-        .unwrap();
+        let valid = match pass {
+            RegisterPass::Square => format!("digit_pos == 0u || digit_pos == {depth}u"),
+            RegisterPass::First { .. } => "digit_pos == 0u".into(),
+            RegisterPass::Second { first_bits } => format!("digit_pos == {first_bits}u"),
+        };
+        writeln!(out, "  var live = {valid};").unwrap();
         writeln!(
             out,
             "  if !live {{ atomicStore(&{status}.code, {code}u); }}"
@@ -434,7 +438,7 @@ fn main(@builtin(local_invocation_index) physical_lane: u32,
                 .map(|i| {
                     let offset = i * lanes;
                     if r == 0 {
-                        format!("tile_in[column + (lane + {offset}u) * {size}u]")
+                        format!("tile_in[column + (lane + {offset}u) * {columns}u]")
                     } else {
                         let address = ((r - 1) % 2) * words + offset;
                         format!("scratch[base + lane + {address}u]")
@@ -478,7 +482,7 @@ fn main(@builtin(local_invocation_index) physical_lane: u32,
         writeln!(out, "  if live {{").unwrap();
         for i in 0..radix {
             let k = format!("(lane + {}u)", i * lanes);
-            writeln!(out, "    tile_out[select({k} * {size}u + column, column * {size}u + {k}, digit_pos == 0u)] = digit{}[{i}];", rounds-1).unwrap();
+            writeln!(out, "    tile_out[select({k} * {columns}u + column, column * {size}u + {k}, digit_pos == 0u)] = digit{}[{i}];", rounds-1).unwrap();
         }
         writeln!(out, "  }} else if lane == 0u {{").unwrap();
         writeln!(out, "    let first = atomicLoad(&failed[tile_index]);").unwrap();

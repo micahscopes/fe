@@ -4,61 +4,87 @@ import re
 import sys
 
 
-def verify(source, tiles):
+def verify(source, tiles, depth=8, start=None):
+    size = 1 << depth
+    columns = 65536 // size
+    lanes = size // 4
+    count = depth // 2
+    kernel = {6: 'short', 8: 'register', 10: 'long'}[depth]
     main = source.split('fn main(')[1]
-    assert f'array<u32, {512*tiles}>;' in source
+    assert f'array<u32, {2*size*tiles}>;' in source
     assert f'let tile_index = physical_lane % {tiles}u;' in main
     assert f'let lane = physical_lane / {tiles}u;' in main
     assert f'let column = group_id.x * {tiles}u + tile_index;' in main
-    assert 'let base = tile_index * 256u;' in main
-    assert f'group_count.x != {256//tiles}u' in main
-    assert f'@workgroup_size({64*tiles})' in source
+    assert f'let base = tile_index * {size}u;' in main
+    if start is not None:
+        assert f'var live = digit_pos == {start}u;' in main
+    assert f'group_count.x != {columns//tiles}u' in main
+    assert f'@workgroup_size({lanes*tiles})' in source
     # Each dictionary represents a sum of distinct inputs with a root
-    # exponent modulo 256. Repeated and missing terms are both errors.
+    # exponent modulo the local order. Repeated and missing terms are both errors.
     pages = {}
     rounds = main.split('workgroupBarrier();')
-    assert len(rounds) == 5
-    for r, text in enumerate(rounds[:4]):
-        calls = re.findall(r'digit(\d) = register_round\(digit_pos, column, (\d)u, lane, (.*)\);', text)
+    assert len(rounds) == count+1
+    for r, text in enumerate(rounds[:count]):
+        calls = re.findall(rf'digit(\d) = {kernel}_round\(digit_pos, column, (\d)u, lane, (.*)\);', text)
         (dest, phase, args), = calls
         assert int(dest) == int(phase) == r
         pattern = (r'scratch\[base \+ lane \+ (\d+)u\]' if r else
-                   r'tile_in\[column \+ \(lane \+ (\d+)u\) \* 256u\]')
-        reads = [int(re.fullmatch(pattern, a)[1]) for a in args.split(', ')]
+                   rf'tile_in\[column \+ \(lane \+ (\d+)u\) \* {columns}u\]')
+        reads = []
+        for arg in args.split(', '):
+            match = re.fullmatch(pattern, arg)
+            assert match, arg
+            reads.append(int(match[1]))
         assert len(reads) == 4
         stores = re.findall(
             r'scratch\[base \+ \(lane / (\d+)u\) \* (\d+)u \+ lane % (\d+)u \+ (\d+)u\]'
             r' = digit(\d)\[(\d)\];', text)
-        assert len(stores) == (4 if r < 3 else 0)
+        assert len(stores) == (4 if r+1 < count else 0)
         before = pages
         pages = {}
-        for lane in range(64):
+        for lane in range(lanes):
             inputs = [before[lane+k] if r else {lane+k: 0} for k in reads]
             for port in range(4):
                 # Independent DFT of the four branches at their combined
                 # frequency. Use the full frequency instead of a separate
                 # twist and local fourth root as in the Fe program.
                 frequency = lane % (4**r) + port * (4**r)
-                step = frequency * (256 // (4**(r+1)))
+                step = frequency * (size // (4**(r+1)))
                 terms = {}
                 for j, branch in enumerate(inputs):
                     assert terms.keys().isdisjoint(branch)
-                    terms.update((i, (power + j*step) % 256) for i, power in branch.items())
-                if r == 3:
-                    assert terms == {i: (frequency*i) % 256 for i in range(256)}
+                    terms.update((i, (power + j*step) % size) for i, power in branch.items())
+                if r+1 == count:
+                    assert terms == {i: (frequency*i) % size for i in range(size)}
                     continue
                 div, mul, mod, add, digit, slot = map(int, stores[port])
                 assert (digit, slot) == (r, port)
                 address = lane//div * mul + lane%mod + add
                 assert address not in before and address not in pages
                 pages[address] = terms
-        if r < 3:
-            base = (r % 2)*256*tiles
-            assert set(pages) == set(range(base, base+256))
-    outputs = re.findall(
-        r'tile_out\[select\(\(lane \+ (\d+)u\) \* 256u \+ column, column \* 256u \+ '
-        r'\(lane \+ (\d+)u\), digit_pos == 0u\)\] = digit3\[(\d)\];', rounds[4])
-    assert outputs == [(str(64*j), str(64*j), str(j)) for j in range(4)]
+        if r+1 < count:
+            base = (r % 2)*size*tiles
+            assert set(pages) == set(range(base, base+size))
+    for port in range(4):
+        k = f'(lane + {lanes*port}u)'
+        store = (f'tile_out[select({k} * {columns}u + column, column * {size}u + '
+                 f'{k}, digit_pos == 0u)] = digit{count-1}[{port}];')
+        assert rounds[count].count(store) == 1
+    assert main.count('tile_out[') == 4
+    # Recover the physical launch coordinates independently of the
+    # coefficient propagation. Every input and output has one owner.
+    if start is not None:
+        loaded, stored = set(), set()
+        for group in range(columns//tiles):
+            for physical in range(lanes*tiles):
+                col = group*tiles + physical % tiles
+                lane = physical//tiles
+                for port in range(4):
+                    k = lane + port*lanes
+                    loaded.add(col + k*columns)
+                    stored.add(col*size + k if start == 0 else k*columns + col)
+        assert loaded == stored == set(range(65536))
 
 
 def main(directory):
@@ -77,6 +103,23 @@ def main(directory):
                 continue
             raise ValueError(f'missed mutation at {old}')
         print(tiles, 'tiles, 65536 local coefficients checked, five mutations rejected')
+
+    for cut in (6, 8, 10):
+        for start in (0, cut):
+            depth = cut if start == 0 else 16-cut
+            tiles = 1024 >> depth
+            source = (Path(directory) / f'axis_{cut}_{start}.wgsl').read_text()
+            verify(source, tiles, depth, start)
+            for old, new in [(f'var live = digit_pos == {start}u;', 'var live = true;'),
+                             (f') * {65536 >> depth}u]', ') * 1u]'),
+                             ('= digit1[1];', '= digit1[2];')]:
+                assert old in source
+                try:
+                    verify(source.replace(old, new, 1), tiles, depth, start)
+                except (AssertionError, KeyError):
+                    continue
+                raise ValueError(f'missed mutation at {old}')
+            print(cut, start, 'axis', 1 << (2*depth), 'coefficients, three mutations rejected')
 
 
 if __name__ == '__main__':

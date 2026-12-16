@@ -119,12 +119,32 @@ pub(crate) fn check(
     })
 }
 
-/// A square matrix factored into equal power-of-two digits. A lane maps
+/// A shared square kernel accepts both pass tags. A specialized axis
+/// only accepts its own tag, even if the two axes have equal size.
+#[derive(Clone, Copy, Debug)]
+pub enum RegisterPass {
+    Square,
+    First { second_bits: u32 },
+    Second { first_bits: u32 },
+}
+
+impl RegisterPass {
+    pub(crate) fn column_bits(self, depth: u32) -> u32 {
+        match self {
+            Self::Square => depth,
+            Self::First { second_bits } => second_bits,
+            Self::Second { first_bits } => first_bits,
+        }
+    }
+}
+
+/// A matrix axis factored into equal power-of-two digits. A lane maps
 /// one digit in registers. Adjacent rounds rotate the next digit into
 /// those registers. The first pass transposes on store, the second keeps
 /// the column fixed. Each pass receives its start bit from table word 0.
 #[derive(Clone, Copy, Debug)]
 pub struct RegisterGrid {
+    pub pass: RegisterPass,
     pub digit_bits: u32,
     pub rounds: u32,
     pub tiles: u32,
@@ -133,6 +153,7 @@ pub struct RegisterGrid {
 impl RegisterGrid {
     pub(crate) fn check(self, m: &Module, root: FuncId, max_threads: u32) -> Result<(), String> {
         let Self {
+            pass,
             digit_bits,
             rounds,
             tiles,
@@ -144,10 +165,17 @@ impl RegisterGrid {
         {
             return Err("invalid register grid".into());
         }
+        let column_bits = pass.column_bits(rounds * digit_bits);
+        if !(1..=10).contains(&column_bits) {
+            return Err("invalid register column count".into());
+        }
         let size = 1u32 << (rounds * digit_bits);
         let radix = 1u32 << digit_bits;
         // Two pages and one failure word per tile, within 16 KiB.
-        if tiles > size || tiles * (2 * size + 1) > 4096 || tiles * (size / radix) > max_threads {
+        if tiles > (1 << column_bits)
+            || tiles * (2 * size + 1) > 4096
+            || tiles * (size / radix) > max_threads
+        {
             return Err("register grid exceeds enabled workgroup limits".into());
         }
         let Some(f) = m.functions.get(root) else {

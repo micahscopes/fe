@@ -1508,3 +1508,58 @@ and built Wasm to the independent replay and Lean certificate generator.
 Exhaustive replay compares 19 fields per butterfly across 4,194,304
 nodes. The certificate checks launch structure. Device output checks
 and deliberate shader mutations separately exercise numerical results.
+
+### Choosing the matrix shape
+
+At 65,536 points the private quartet program admits three ordered
+factorizations within 256 threads and 16 KiB per group. The local digit
+has two bits. Each factor needs at least two digits, at most ten bits
+and a whole number of digits. Together the factors must cover 16 bits.
+The 64, 256 and 1,024 point axes use 16, 4 and 1 tiles respectively
+at full occupancy. Each axis therefore launches 64 workgroups.
+
+For rows R and columns C, input i·C+j contributes to output v·R+u
+with exponent C·i·u + j·u + R·j·v modulo R·C. The first axis stores
+at j·R+u with the middle term already applied. The second reads that
+array by column and writes v·R+u. Swapping factors changes which
+axis pays for the twist. Prices are for the complete ordered pair.
+
+On AMD RDNA 3 with WebGPU timestamps, each cell gives forward and
+reverse program order. The transform direction stays forward. Each
+run rotates eight variants through 36 timed rounds after warmup.
+
+| Split | GPU sum µs | GPU span µs | Wall ms |
+|---|---:|---:|---:|
+| 6 + 10 | 137.40 / 135.72 | 158.18 / 157.26 | 3.20 / 2.90 |
+| 8 + 8 | 131.27 / 129.30 | 162.08 / 158.68 | 3.30 / 2.90 |
+| 10 + 6 | 119.75 / 115.84 | 148.46 / 145.93 | 3.30 / 2.90 |
+| Handwritten WGSL | 76.80 / 74.52 | 99.27 / 94.00 | 3.30 / 2.90 |
+
+Fe uses the forward sum medians rounded to ns. The reverse order
+confirms the ranking. The time from submission through readback shows
+no clear advantage. The external comparison runs the six specialized
+shaders. The published explorer retains its shared square shader.
+
+Run shapes_matrix with FE_GPU_OUT_DIR set, then in this directory run
+
+    lean RegisterGrid.lean
+    python3 register_replay.py "$FE_GPU_OUT_DIR"
+    node time-radix4.mjs "$FE_GPU_OUT_DIR" forward axes
+    node time-radix4.mjs "$FE_GPU_OUT_DIR" reverse axes
+
+Evaluate each printed function on the same WebGPU device and save its
+returned object as JSON. Check both captures with
+
+    python3 radix4_report.py "$FE_GPU_OUT_DIR" forward.json reverse.json axes
+
+The GPU test also checks the exact intermediate for a dense geometric
+input. At frequency u put q = 31·ω^u. A column j sums to
+q^j·(1−31^65536)/(1−q^C). Multiplying through by the denominator
+checks every word without a second butterfly implementation. The
+final spectrum uses the same identity with C = 1. A wrong pass tag
+must fault before any output becomes visible.
+
+For the recorded calibration pair only, append `calibration` after
+`axes` in the Python command. This additionally checks that the
+device family and forward medians match the Fe price table. Use the
+ordinary command for independent repeat measurements.
