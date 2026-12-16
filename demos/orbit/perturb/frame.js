@@ -78,6 +78,11 @@ async function openOrbit(wasm, code) {
         }
         return {width,height,counts,colours,retries,prefix:(input.length-12)/9}
     }
-    return {frame,close:()=>host.GPUDevice_destroy(d),
+    function focus(view,index) {
+        packet=[]
+        fe.orbit_focus(...view,index)
+        return packet
+    }
+    return {frame,focus,close:()=>host.GPUDevice_destroy(d),
         vendor:adapter.info.vendor,architecture:adapter.info.architecture}
 }

@@ -933,6 +933,8 @@ fn stream_centers(
             Option::Some(pair) => pair,
             Option::None => return,
         }
+        // Avoid following a diverging center into huge canceling terms.
+        if next.re.magnitude().at(3) > 2 || next.im.magnitude().at(3) > 2 { return }
         send_component(Real { value: next.re })
         send_component(Real { value: next.im })
         std::wasm::log_u64(defect as u64)
@@ -976,15 +978,34 @@ fn follow_packet<M: MulWide32>(_ delta: OrbitCenter<Magnitude>, _ steps: u32) ->
 {
     let zero = OrbitCenter<Magnitude>::zero()
     var previous = zero
+    var shift = delta
     var difference = zero
     var radius = words::zero<Magnitude>()
     var i: u32 = 0
     while i < steps {
         let at = HEADER + STRIDE*(i as usize)
-        if at + STRIDE > src.len() { return PENDING }
-        let point = Complex { re: read_component(at), im: read_component(at+4) }.fixed()
+        var point = zero
+        var defect: u32 = 0
+        if at < src.len() {
+            point = Complex { re: read_component(at), im: read_component(at+4) }.fixed()
+            defect = src.load(at+8)
+        } else if at == src.len() {
+            // Change origin exactly once. For the zero reference the
+            // difference is the current center, and the parameter offset
+            // is the pixel itself. No rounding or change to the radius.
+            let anchor = Complex { re: read_component(4), im: read_component(8) }.fixed()
+            shift = match anchor.plus(delta) {
+                Option::Some(value) => value,
+                Option::None => return PENDING,
+            }
+            difference = match previous.plus(difference) {
+                Option::Some(value) => value,
+                Option::None => return PENDING,
+            }
+            previous = zero
+        }
         let (center,d,next,local) = match difference_centers<Magnitude,M>(
-            previous,point,src.load(at+8),delta,difference,
+            previous,point,defect,shift,difference,
         ) {
             Option::Some(result) => result,
             Option::None => return PENDING,
@@ -1024,4 +1045,19 @@ pub fn orbit_pixels() uses (
         let delta = offset(i,w,h,src.load(3))
         dst.store(i as usize, follow_packet<LimbMul32>(delta.fixed(),steps))
     }
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_focus(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h0: u32, _ i: u32,
+) uses (log: mut std::wasm::Log) {
+    let delta = offset(i,w,h,exponent)
+    std::wasm::log_u64(w as u64)
+    std::wasm::log_u64(h as u64)
+    std::wasm::log_u64(steps as u64)
+    let next = if exponent < 96 { exponent+1 } else { exponent }
+    std::wasm::log_u64(next as u64)
+    send_component(component(a,b,c,d).plus(delta.re).unwrap())
+    send_component(component(e,f,g,h0).plus(delta.im).unwrap())
 }

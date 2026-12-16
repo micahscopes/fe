@@ -33,6 +33,7 @@ function oracle(re,im,budget) {
     return 0
 }
 const frames=[]
+globalThis.orbitTrial ??= {}
 globalThis.orbitTrial.frames=frames
 const still=[48,32,32,5,0,0,0xc0000000,0x80000000,0,0,0,0]
 for(const [name,view,cap] of [
@@ -48,7 +49,8 @@ for(const [name,view,cap] of [
     const {width,height,counts,colours,retries,prefix}=await orbit.frame(view,cap,(i,retries)=>globalThis.orbitTrial.current={name,i,retries})
     const ms=performance.now()-start
     globalThis.orbitTrial.current={name,retries,prefix,ms}
-    if(name==='short'&&retries===0)throw Error('Retry control did not retry')
+    if(name==='short'&&retries!==0)throw Error('Short prefix failed to rebase')
+    if(name==='near-tie'&&retries!==1)throw Error('Ambiguous tie did not retry')
     let escaped=0
     const re=coordinate(view,4), im=coordinate(view,8), half=unit>>BigInt(view[3])
     for(let i=0;i<counts.length;i++) {

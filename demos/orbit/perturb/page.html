@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Orbit · Fe perturbation preview</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#090810;color:#f5f2fa;font:16px/1.45 system-ui,sans-serif}
+main{width:min(96vw,1120px,121vh);margin:2vh auto}
+header,footer,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,footer{justify-content:space-between}
+h1{margin:0;font:500 31px Georgia,serif;letter-spacing:-1px}
+small,output{font:13px/1.6 ui-monospace,monospace;color:#c3bdd4}
+small{letter-spacing:.05em}
+button{background:#231f33;color:inherit;border:1px solid #484159;font:inherit;border-radius:8px;padding:6px 14px;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+button:hover:enabled,button:focus-visible{background:#463b67}
+canvas{width:100%;height:auto;display:block;border:1px solid #39344a;border-radius:12px;margin:14px 0;cursor:crosshair;touch-action:manipulation}
+canvas[aria-busy=true]{cursor:progress}
+footer{color:#d1cbe0;font-size:14px}
+@media(max-width:600px){main{width:94vw}small{display:none}button{font-size:14px}}
+</style>
+<main>
+<header><nav><h1>Orbit</h1><small>Fe · WebGPU · Perturbation preview</small></nav>
+<nav><button id="back" disabled>Back</button><button id="reset" disabled>Reset</button></nav></header>
+<canvas width="448" height="320" aria-label="Mandelbrot set. Select a point to zoom in." aria-busy="true"></canvas>
+<footer><span>Click or tap to centre and zoom 2×</span><output role="status">Preparing WebGPU…</output></footer>
+</main>
+<script type="module">
+const canvas=document.querySelector('canvas'), output=document.querySelector('output')
+const back=document.querySelector('#back'), reset=document.querySelector('#reset')
+async function startPreview(){
+    /* LOAD */
+    const initial=[448,320,128,8,0,0,0xc0000000,0x80000000,0,0,0,0]
+    const stack=[]
+    let busy=false
+    async function show(view,keep) {
+        if(busy)return
+        busy=back.disabled=reset.disabled=true
+        canvas.setAttribute('aria-busy','true')
+        output.textContent='Rendering…'
+        try {
+            const result=await orbit.frame(view,Infinity,(i,n)=>{
+                output.textContent='Checking pixel '+(i+1)+' · '+n+' retries'
+            })
+            const rgba=new Uint8ClampedArray(result.colours.buffer)
+            canvas.getContext('2d').putImageData(new ImageData(rgba,result.width,result.height),0,0)
+            stack.length=keep
+            stack.push(view)
+            output.textContent='2^'+(view[3]-8)+'× · '+result.prefix+' reference steps · '+result.retries+' retries'
+        } catch(e) {output.textContent=e.message}
+        finally {
+            busy=false
+            back.disabled=reset.disabled=stack.length<2
+            canvas.setAttribute('aria-busy','false')
+        }
+    }
+    canvas.onclick=event=>{
+        if(busy||!stack.length)return
+        const rect=canvas.getBoundingClientRect()
+        const x=Math.floor(canvas.width*(event.clientX-rect.left)/rect.width)
+        const y=Math.floor(canvas.height*(event.clientY-rect.top)/rect.height)
+        if(x<0||y<0||x>=canvas.width||y>=canvas.height)return
+        show(orbit.focus(stack.at(-1),y*canvas.width+x),stack.length)
+    }
+    back.onclick=()=>show(stack.at(-2),stack.length-2)
+    reset.onclick=()=>show(initial,0)
+    addEventListener('pagehide',e=>{if(!e.persisted)orbit.close()})
+    await show(initial,0)
+}
+startPreview().catch(e=>{output.textContent=e.message})
+</script>
+</html>
