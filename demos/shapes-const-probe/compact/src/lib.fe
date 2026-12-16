@@ -1144,6 +1144,48 @@ const fn stage_entry(_ name: Ident, _ run: Code<Expr>) -> Code<Item> {
     }
 }
 
+// Stage positions are known once CTFE has selected the complete cover.
+// Quote small integer expressions until core::meta offers a literal builder.
+const fn stage_number(_ n: u32) -> Code<Expr> {
+    if n == 0 { return quote { 0 } }
+    if n == 1 { return quote { 1 } }
+    let hi = stage_number(n >> 1)
+    if n & 1 == 0 { quote { (${hi} << 1) } }
+    else { quote { ((${hi} << 1) + 1) } }
+}
+
+const fn private_stages(_ path: u32) -> Code<Item> {
+    var items = core::meta::empty<Item>()
+    var remaining = path
+    var start: u32 = 0
+    while remaining != 0 {
+        let width = remaining & 7
+        assert(width == 1 || width == 2 || width == 4 || width == 7)
+        if width != 7 {
+            var label = b"pass00"
+            label[4] = (48 + start / 10).downcast_truncate()
+            label[5] = (48 + start % 10).downcast_truncate()
+            let name = ident_of(label)
+            let pos = stage_number(start)
+            let radix = stage_number(1 << width)
+            let entry: Code<Item> = quote {
+                pub fn ${name}() uses (
+                    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>,
+                    params: ReadBuffer<2, u32>, header: ReadBuffer<3, u32>,
+                ) {
+                    assert(header.load(0) == ${pos} && header.load(1) == ${radix})
+                    execute_pass<22, { chain_tail<22>(MIXED22) }>(MIXED22, K::from_rep(ROOT22), ${pos}, ${radix}, at.global_x() as usize)
+                }
+            }
+            items = append(items, entry)
+        }
+        start += width
+        remaining = remaining >> 3
+    }
+    assert(start == 22)
+    items
+}
+
 impl Generate for Family {
     const fn generate() -> Code<Item> {
         let bush = stage_entry(ident_of(b"b256"), quote { dispatch<8, { chain_tail<8>(B256) }>(B256, ROOT256, POLICY8, RTX16) })
@@ -1164,7 +1206,7 @@ impl Generate for Family {
                 execute_pass<22, { chain_tail<22>(MIXED22) }>(MIXED22, K::from_rep(ROOT22), header.load(0), header.load(1), at.global_x() as usize)
             }
         }
-        let transforms = append(append(append(bush, left), append(right, append(big, append(big_l, append(big_r, win))))), append(append(m18, m20), append(m22, shared)))
+        let transforms = append(append(append(bush, left), append(right, append(big, append(big_l, append(big_r, win))))), append(append(m18, m20), append(m22, append(shared, private_stages(RTX22)))))
         let mm = stage_entry(ident_of(b"poly_mm"), quote { product_batch<{ MM[0] }, { MM[1] }, { MM[2] }>() })
         let mc = stage_entry(ident_of(b"poly_mc"), quote { product_batch<{ MC[0] }, { MC[1] }, { MC[2] }>() })
         let cc = stage_entry(ident_of(b"poly_cc"), quote { product_batch<{ CC[0] }, { CC[1] }, { CC[2] }>() })

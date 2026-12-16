@@ -269,11 +269,28 @@ fn compact_ntt() {
     let want = direct_sum(&input, 2_013_265_921, 31);
     for name in [
         "b256", "l256", "r256", "b65536", "l65536", "r65536", "win65536", "mixed18", "mixed20",
-        "mixed22", "shared22",
+        "mixed22", "shared22", "pass07", "pass16", "pass18",
     ] {
         let entry = find_func(&db, ingot.root_mod(&db), name).unwrap();
         let stage = lower_function(&db, entry).unwrap_or_else(|d| panic!("{name}: {d}"));
         let (wgsl, _) = wgsl_roundtrip(&stage.module);
+        if let Some(pos) = name.strip_prefix("pass") {
+            let start = pos.parse::<u32>().unwrap();
+            let radix = if start == 18 { 16 } else { 4 };
+            // A mismatched artifact must fail before any source or table
+            // access. The one-word buffers would otherwise fault or change.
+            for header in [vec![start + 1, radix], vec![start, radix * 2]] {
+                let buffers = BTreeMap::from([
+                    (0, vec![0]), (1, vec![POISON]), (2, vec![0]), (3, header),
+                ]);
+                let (state, dispatch, gpu) = run(&stage, &wgsl, buffers);
+                let code = FaultKind::AssertFailed.code();
+                assert_eq!(dispatch, Dispatch::Faulted { code, invocation: 0 });
+                assert_eq!(gpu.status, Some(code));
+                assert_eq!(state.buffers[&1], [POISON]);
+                assert_eq!(gpu.output, [POISON]);
+            }
+        }
         if name.ends_with("256") {
             let mut values = input.clone();
             for layer in 0..8 {
@@ -523,6 +540,14 @@ fn cooperative_tile() {
             std::fs::write(PathBuf::from(dir).join(format!("shared_tile{width}.wgsl")), split).unwrap();
         }
     }
+    for start in [0, 9] {
+        let fixed = fe_gpu::lower::lower_split_exchange_at(&db, large, 22, 4, 256, start).unwrap();
+        common::naga_roundtrip(&fixed).unwrap();
+        if let Some(dir) = common::out_dir() {
+            let file = format!("placed-4-{start}.wgsl");
+            std::fs::write(PathBuf::from(dir).join(file), fixed).unwrap();
+        }
+    }
     let cached22 = lower_table_exchange(&db, large, 22).unwrap();
     common::naga_roundtrip(&cached22).unwrap();
     for width in [2, 4] {
@@ -668,6 +693,19 @@ pub fn early(_ step: u32, _ lane: u32, _ a: u32, _ b: u32) -> [u32; 4] {
         let good = device::run_stage(&split, &separate, 1, 1, true);
         assert_eq!(good.status, Some(0));
         assert_eq!(good.output, separate[&0]);
+        let at = |n| fe_gpu::lower::lower_split_exchange_at(db, f, 9, 4, 256, n);
+        assert!(at(3).is_err());
+        assert!(at(u32::MAX).is_err());
+        let fixed = at(2).unwrap();
+        common::naga_roundtrip(&fixed).unwrap();
+        let matching = device::run_stage(&fixed, &separate, 1, 1, true);
+        assert_eq!(matching.status, Some(0));
+        assert_eq!(matching.output, good.output);
+        // Position 1 is valid for the dynamic kernel but wrong here.
+        separate.get_mut(&3).unwrap()[0] = 1;
+        let stale = device::run_stage(&fixed, &separate, 1, 1, true);
+        assert_eq!(stale.status, Some(FaultKind::IndexOutOfBounds.code()));
+        assert_eq!(stale.output, separate[&1]);
         separate.get_mut(&3).unwrap()[0] = 3;
         let invalid = device::run_stage(&split, &separate, 1, 1, true);
         assert_eq!(invalid.status, Some(FaultKind::IndexOutOfBounds.code()));

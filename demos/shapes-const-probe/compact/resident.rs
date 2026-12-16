@@ -47,8 +47,11 @@ fn main() {
         "tiles-8" => 8,
         _ => 1,
     };
-    let auto = matches!(probe.as_str(), "tiles-auto" | "shared-auto");
-    let shared = matches!(probe.as_str(), "shared-4" | "shared-auto");
+    let placed = probe == "placed-auto";
+    let generated = placed || probe == "generated-auto";
+    let specialized = generated || probe == "edge-auto";
+    let auto = specialized || matches!(probe.as_str(), "tiles-auto" | "shared-auto");
+    let shared = specialized || matches!(probe.as_str(), "shared-4" | "shared-auto");
     let joined = shared || probe == "joined-4";
     let fixed = joined || matches!(probe.as_str(), "fixed" | "fixed-4");
     let int64 = probe == "int64";
@@ -454,11 +457,39 @@ fn main() {
             // Control for command-buffer copies. Duplicate the table only
             // for this experiment. All setup precedes the dense check.
             let mut immutable = Vec::new();
+            // Only the Fe-selected schedule has specialized artifacts.
+            // Keep the width-two reference on the original ABI.
+            let variants = (specialized && label != 2).then(|| {
+                let mut begin = 0;
+                steps
+                    .iter()
+                    .map(|&width| {
+                        let path = if !generated {
+                            format!("{dir}/edge-{tiles}-{begin}-{width}.wgsl")
+                        } else if placed && width == 7 {
+                            format!("{dir}/placed-{tiles}-{begin}.wgsl")
+                        } else if width == 7 {
+                            format!("{dir}/shared_tile{tiles}.wgsl")
+                        } else {
+                            format!("{dir}/pass{begin:02}.wgsl")
+                        };
+                        begin += width;
+                        compile(std::fs::read_to_string(path).unwrap())
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let kernel_at = |i: usize| {
+                if let Some(v) = &variants {
+                    &v[i]
+                } else {
+                    &split.as_ref().unwrap()[usize::from(steps[i] == 7)]
+                }
+            };
             let mut split_status = Vec::new();
-            if let Some(kernels) = &split {
+            if split.is_some() {
                 let mut begin = 0u32;
                 for (i, &width) in steps.iter().enumerate() {
-                    let pipeline = &kernels[usize::from(width == 7)];
+                    let pipeline = kernel_at(i);
                     let header = storage(8);
                     q.write_buffer(&header, 0, &begin.to_le_bytes());
                     q.write_buffer(&header, 4, &(1u32 << width).to_le_bytes());
@@ -577,8 +608,8 @@ fn main() {
                             .forget_lifetime();
                         &mut individual
                     };
-                    let (pipeline, flag) = if let Some(kernels) = &split {
-                        (&kernels[usize::from(width == 7)], &split_status[i as usize])
+                    let (pipeline, flag) = if split.is_some() {
+                        (kernel_at(i as usize), &split_status[i as usize])
                     } else {
                         (pipeline, &status[i as usize + 1])
                     };

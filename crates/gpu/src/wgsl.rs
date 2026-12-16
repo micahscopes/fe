@@ -216,6 +216,7 @@ pub fn print_digit_exchange(m: &Module, root: FuncId, depth: u32) -> Result<Stri
 pub(crate) enum TableHeader {
     Inline,
     Separate,
+    At(u32),
 }
 
 pub(crate) fn print_table_exchange(
@@ -240,6 +241,11 @@ fn checked_exchange(
         return Err(PrintError::Malformed(
             "digit exchange exceeds dispatch limits".into(),
         ));
+    }
+    if let Some(TableHeader::At(start)) = table
+        && depth.is_none_or(|d| start > d - 7)
+    {
+        return Err(PrintError::Malformed("digit position outside exchange".into()));
     }
     if !matches!(tiles, 1 | 2 | 4 | 8) || (tiles > 1 && depth.is_none_or(|d| 1 << (d - 7) < tiles))
     {
@@ -271,7 +277,7 @@ fn checked_exchange(
             rounds,
             depth,
             tiles,
-            split: table == Some(TableHeader::Separate),
+            table,
         }),
     )
     .map(|(text, _)| text)
@@ -282,7 +288,7 @@ struct ExchangeEntry {
     rounds: u32,
     depth: Option<u32>,
     tiles: u32,
-    split: bool,
+    table: Option<TableHeader>,
 }
 fn print_with_entry(
     m: &Module,
@@ -410,14 +416,22 @@ impl<'m> Printer<'m> {
             rounds,
             depth,
             tiles,
-            split,
+            table,
         } = entry;
+        let split = matches!(table, Some(TableHeader::Separate | TableHeader::At(_)));
         let header = if split {
             "@group(0) @binding(3) var<storage, read> tile_header: array<u32>;"
         } else {
             ""
         };
-        let position = if split { "tile_header" } else { "tile_params" };
+        let (position, guard) = match table {
+            Some(TableHeader::At(start)) => (
+                format!("{start}u"),
+                format!("tile_header[0] != {start}u || "),
+            ),
+            Some(TableHeader::Separate) => ("tile_header[0]".into(), String::new()),
+            _ => ("tile_params[0]".into(), String::new()),
+        };
         let status = &self.status.as_ref().unwrap().1;
         let kernel = &self.func_names[root];
         let code = FaultKind::IndexOutOfBounds.code();
@@ -459,8 +473,8 @@ impl<'m> Printer<'m> {
                 "@group(0) @binding(2) var<storage, read> tile_params: array<u32>;",
                 format!(
                     r#"
-  let digit_pos = {position}[0];
-  if group_count.x != {groups}u || digit_pos > {limit}u {{
+  let digit_pos = {position};
+  if {guard}group_count.x != {groups}u || digit_pos > {limit}u {{
     atomicStore(&{status}.code, {code}u);
     return;
   }}

@@ -308,6 +308,21 @@ pub fn lower_split_exchange<'db>(
     )
 }
 
+/// Specialize a split-header exchange to one input digit. Keep checking
+/// its dispatch header so a stale schedule cannot publish a permutation.
+pub fn lower_split_exchange_at<'db>(
+    db: &'db dyn SpannedHirAnalysisDb,
+    func: Func<'db>,
+    depth: u32,
+    tiles: u32,
+    max_threads: u32,
+    start: u32,
+) -> Result<String, LowerDiag> {
+    lower_table_layout(
+        db, func, depth, tiles, max_threads, crate::wgsl::TableHeader::At(start),
+    )
+}
+
 fn lower_table_layout<'db>(
     db: &'db dyn SpannedHirAnalysisDb,
     func: Func<'db>,

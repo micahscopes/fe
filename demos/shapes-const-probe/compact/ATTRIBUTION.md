@@ -336,3 +336,77 @@ In a separate shared-auto run, Fe selected four tiles and widths
 7,2,7,2,4. Both the width-two reference and the selected schedule
 passed the dense check. The selected GPU median was 285.856 µs over
 ten timed trials after warmup.
+
+## Which boundary is worth changing?
+
+An internal edge at depth d can have its own permutation P. The
+producer stores logical value x at P(x) and the consumer loads the
+same address. Keep the natural layout at both external endpoints.
+The algebra in verification/EdgeLayout.lean proves cancellation for
+arbitrary pure passes, injectivity and the 22-bit range for each
+placement. Run lean -DwarningAsError=true on that file. It uses
+bv_decide with its native proof checker. The printed axiom lists
+include the native checker. This does not verify shader lowering,
+fault behavior or the correspondence of the emitted code to the model.
+
+Run python3 edge_probe.py SHADERS DEST followed by zero or more of
+the edge names below. Use distinct directories. The script is a
+diagnostic on compiler output, independent of the Fe code generator.
+The fixture uses widths 7,2,7,2,4. Each swap exchanges equally sized
+fields of a 32-bit word address, counting bits from zero. The read
+and write variants bring one or three lane bits into adjacent memory
+positions around the second cooperative pass.
+
+| Edge | Depth | First bits | Count | Dynamic µs | Specialized µs |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Natural | | | | 287.216 | 267.600 |
+| first | 7 | 0 and 7 | 2 | 294.576 | 272.784 |
+| read | 9 | 2 and 15 | 1 | 292.864 | 268.384 |
+| write | 16 | 2 and 9 | 1 | 292.848 | 268.992 |
+| read3 | 9 | 2 and 15 | 3 | 294.656 | 271.408 |
+| write3 | 16 | 2 and 9 | 3 | 296.880 | 271.600 |
+| read write | 9 and 16 | as above | 1 | 297.184 | 269.584 |
+| read3 write3 | 9 and 16 | as above | 3 | 302.256 | 276.192 |
+
+For each column run resident DEST native poll with shared-auto or
+edge-auto respectively, in row order and then reverse. The specialized
+diagnostic checks each actual dispatch header against its expected
+position before using a literal position. It also specializes the
+private radix. Each cell reports the median of 20 timed transforms
+after excluding warmups. Each run passed the dense check. The two
+columns are separate sweeps. None of these swaps improved the median.
+The strongest signal was the natural-order control with constant
+pass arguments. Small differences can be noise.
+
+## Specialize from the selected Fe cover
+
+Generate the shaders with the full shapes_matrix test and FE_GPU_OUT_DIR.
+Run resident SHADERS native poll PROBE for shared-auto, generated-auto
+and placed-auto, then repeat in reverse order. Save stdout and stderr
+in placed-I-PROBE.log and placed-I-PROBE.err respectively, starting
+with I equal to one. Follow with sppark.cu linked against upstream
+08033103c14ff3c742e710b9463dde42acc0f058 twice with I equal to seven
+and eight and PROBE equal to cuda. Run python3 placed_report.py LOG_DIR.
+
+| Implementation | GPU µs | Host ms |
+| --- | ---: | ---: |
+| shared-auto | 286.800 | 6.869 |
+| generated-auto | 278.512 | 7.312 |
+| placed-auto | 267.168 | 7.037 |
+| sppark CUDA | 60.368 | 6.652 |
+
+All Fe rows use compiler output directly. The private_stages generator
+walks RTX22 at compile time. It quotes the position and radix into a
+checked entry for each private pass. The generated-auto variant uses
+these entries and keeps the cooperative positions dynamic. The
+placed-auto variant also fixes each cooperative digit position in
+the backend wrapper. Only the fixture export list names the current
+private and cooperative starts explicitly. A different cover requires
+updating that list. The selected artifact checks its position before
+writing any result. The private kernel also checks its radix. Tests
+include valid positions supplied to the wrong specialization.
+
+The combined GPU improvement is 6.85% relative to shared-auto, leaving
+a 4.43× device ratio to CUDA. This is native Vulkan on the RTX 5090.
+Compilation and table setup precede timing. Host measurements include
+transfer and synchronization and show no improvement in this sweep.
