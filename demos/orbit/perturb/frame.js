@@ -1,0 +1,83 @@
+// Transport for an immutable frame request. All WebGPU calls use the
+// generated catalog bindings. Reuse the pipeline across requests.
+async function openOrbit(wasm, code) {
+    let packet = []
+    const {instance:{exports:fe}} = await WebAssembly.instantiate(wasm,{env:{
+        sys_wasm_log_u64:n=>packet.push(Number(n)),
+        __fe_revert(){ throw Error('Fe frame rejected') },
+    }})
+    const adapter = await host.GPU_requestAdapter(host.Navigator_get_gpu(navigator))
+    if(!adapter || adapter.info.isFallbackAdapter) throw Error('Hardware WebGPU required')
+    const d = await host.GPUAdapter_requestDevice(adapter)
+    const queue = host.GPUDevice_get_queue(d)
+    const buffer = (size,usage)=>host.GPUDevice_createBuffer(d,
+        host.GPUBufferDescriptor_make_size_usage(size,usage))
+    const U = GPUBufferUsage
+    let pipe
+    try {
+        host.GPUDevice_pushErrorScope(d,'validation')
+        const module = host.GPUDevice_createShaderModule(d,host.GPUShaderModuleDescriptor_make_code(code))
+        const stage = host.GPUProgrammableStage_make_module_entryPoint(module,'main')
+        pipe = await host.GPUDevice_createComputePipelineAsync(d,
+            host.GPUComputePipelineDescriptor_make_layout_compute('auto',stage))
+        const err = await host.GPUDevice_popErrorScope(d)
+        if(err) throw Error(err.message)
+    } catch(e) { host.GPUDevice_destroy(d); throw e }
+    const bind = (i,bs)=>host.GPUDevice_createBindGroup(d,
+        host.GPUBindGroupDescriptor_make_layout_entries(
+            host.GPUComputePipeline_getBindGroupLayout(pipe,i),bs.map((b,j)=>
+                host.GPUBindGroupEntry_make_binding_resource(j,host.GPUBufferBinding_make_buffer(b)))))
+    async function frame(view, maxPrefix=Infinity, progress=()=>{}) {
+        const request = [...view]
+        packet=[]
+        fe.orbit_frame(...request)
+        const [width,height,budget] = packet
+        const n=width*height
+        const input=Uint32Array.from(packet.slice(0,12+9*maxPrefix))
+        const size=4*(n+1)
+        const sentinel=0xdeadbeef
+        const src=buffer(input.byteLength,U.STORAGE|U.COPY_DST)
+        const dst=buffer(size,U.STORAGE|U.COPY_SRC|U.COPY_DST)
+        const status=buffer(4,U.STORAGE|U.COPY_SRC)
+        const read=buffer(size+4,U.COPY_DST|U.MAP_READ)
+        host.GPUDevice_pushErrorScope(d,'validation')
+        host.GPUQueue_writeBuffer(queue,src,0,input)
+        host.GPUQueue_writeBuffer(queue,dst,0,new Uint32Array(n+1).fill(sentinel))
+        const enc=host.GPUDevice_createCommandEncoder(d)
+        const pass=host.GPUCommandEncoder_beginComputePass(enc)
+        host.GPUComputePassEncoder_setPipeline(pass,pipe)
+        host.GPUComputePassEncoder_setBindGroup(pass,0,bind(0,[src,dst]))
+        host.GPUComputePassEncoder_setBindGroup(pass,1,bind(1,[status]))
+        host.GPUComputePassEncoder_dispatchWorkgroups(pass,Math.ceil(n/64)+1)
+        host.GPUComputePassEncoder_end(pass)
+        host.GPUCommandEncoder_copyBufferToBuffer(enc,dst,0,read,0,size)
+        host.GPUCommandEncoder_copyBufferToBuffer(enc,status,0,read,size,4)
+        host.GPUQueue_submit(queue,[host.GPUCommandEncoder_finish(enc)])
+        const err=await host.GPUDevice_popErrorScope(d)
+        if(err) throw Error(err.message)
+        await host.GPUBuffer_mapAsync(read,GPUMapMode.READ)
+        const words=new Uint32Array(host.GPUBuffer_getMappedRange(read)).slice()
+        host.GPUBuffer_unmap(read)
+        if(words[n]!==sentinel || words[n+1]!==0) throw Error('GPU fault or guard overwrite '+words[n+1])
+        const counts=words.subarray(0,n)
+        let retries=0
+        let last=performance.now()
+        const colours=new Uint32Array(n)
+        for(let i=0;i<n;i++) {
+            if(counts[i]===0xffffffff) {
+                if(performance.now()-last>32) {
+                    progress(i,retries)
+                    await new Promise(resolve=>setTimeout(resolve,0))
+                    last=performance.now()
+                }
+                retries++
+                counts[i]=fe.orbit_retry(...request,i)
+            }
+            if(counts[i]>budget) throw Error('Unresolved pixel '+i)
+            colours[i]=fe.orbit_colour(counts[i])
+        }
+        return {width,height,counts,colours,retries,prefix:(input.length-12)/9}
+    }
+    return {frame,close:()=>host.GPUDevice_destroy(d),
+        vendor:adapter.info.vendor,architecture:adapter.info.architecture}
+}

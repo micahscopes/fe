@@ -301,12 +301,16 @@ impl Decision {
 }
 
 fn decision<W: Limbs, M: MulWide32>(_ sample: Enclosure<W>) -> Option<Decision> {
-    let x = sample.center.re.magnitude()
-    let y = sample.center.im.magnitude()
+    classify_disk<W,M>(sample.center,words::single<W>(0,sample.radius))
+}
+
+fn classify_disk<W: Limbs, M: MulWide32>(_ center: OrbitCenter<W>, _ e: W) -> Option<Decision> {
+    let x = center.re.magnitude()
+    let y = center.im.magnitude()
     let squared = words::add(words::product<W, M>(x, x), words::product<W, M>(y, y))?
-    // At either precision the largest one-word radius is below two.
     let two = words::single<W>(W::SIZE - 1, 2)
-    let e = words::single<W>(0, sample.radius)
+    // No positive inner threshold remains. Decline to certify either way.
+    if !words::less(e,two) { return Option::Some(Decision::Ambiguous) }
     let upper = words::add(two, e)?
     if words::less(words::product<W, M>(upper, upper), squared) {
         return Option::Some(Decision::Escape)
@@ -507,7 +511,46 @@ pub struct RetryResult {
 /// Completion certifies continuation through the requested finite budget.
 pub fn retry_pixel(_ pixel: Complex, _ steps: usize) -> RetryResult uses (arithmetic: RootArithmetic) {
     let coordinate = OrbitCenter { re: widen(pixel.re), im: widen(pixel.im) }
-    retry_with(arithmetic, coordinate, steps)
+    retry_disk(arithmetic, coordinate, steps)
+}
+
+// Use all limbs for the error bound during direct recovery. For a disk
+// of radius e around z, squaring adds at most (2|z|+e)e to the local
+// rounding defect. Round the product up in units of the last limb.
+fn disk_step<W: Limbs, M: MulWide32>(
+    _ center: OrbitCenter<W>, _ radius: W, _ coordinate: OrbitCenter<W>,
+) -> Option<(OrbitCenter<W>, W, Decision)> {
+    let (next, local) = square_plus_anchor<W,M>(center,coordinate)?
+    let l = words::add(center.re.magnitude(),center.im.magnitude())?
+    let factor = words::add(words::add(l,l)?,radius)?
+    let (growth, tail) = truncate<W>(words::product<W,M>(factor,radius))?
+    let e = words::add(growth,words::single<W>(0,local + tail))?
+    Option::Some((next,e,classify_disk<W,M>(next,e)?))
+}
+
+fn retry_disk<A: RootArithmetic, W: Limbs>(
+    _ arithmetic: A, _ coordinate: OrbitCenter<W>, _ steps: usize,
+) -> RetryResult {
+    var center = OrbitCenter<W>::zero()
+    var radius = words::zero<W>()
+    var certified_steps: usize = 0
+    while certified_steps < steps && certified_steps < MAX_STEPS {
+        let (next, e, classification) = match disk_step<W,A::Provider>(center,radius,coordinate) {
+            Option::Some(result) => result,
+            Option::None => return RetryResult { status: Status::ArithmeticOverflow, certified_steps },
+        }
+        match classification {
+            Decision::Continue => {
+                center = next
+                radius = e
+                certified_steps += 1
+            }
+            Decision::Escape => return RetryResult { status: Status::Escaped, certified_steps: certified_steps+1 },
+            Decision::Ambiguous => return RetryResult { status: Status::Ambiguous, certified_steps },
+        }
+    }
+    let status = if certified_steps == steps { Status::Complete } else { Status::CapacityExhausted }
+    RetryResult { status, certified_steps }
 }
 
 fn widen(_ value: Real) -> Fixed<RetryMagnitude> {
@@ -785,7 +828,160 @@ fn direct_pixel_retry() uses (arithmetic: RootArithmetic) {
     let signed = Complex { re: real(true, 0, 0x40000000, 7), im: real(false, 0, 0x20000000, 11) }
     expect_retry(retry_pixel(signed, 128), Status::Complete, 128)
 
-    let overflow = retry_pixel(Complex { re: below_two.negated(), im: zero }, 512)
+    let overflow = retry_with(arithmetic, OrbitCenter { re: widen(below_two.negated()), im: widen(zero) }, 512)
     match overflow.status { Status::ArithmeticOverflow => {}, _ => assert(false) }
     assert(overflow.certified_steps > 0 && overflow.certified_steps < 512)
+}
+
+// A trusted frame packet binds the coordinate scale to its exact prefix.
+// Four header words (width, height, budget, half-pixel exponent), then
+// the anchor and one (center, incoming defect) per step. z0 is exact zero.
+const HEADER: usize = 12
+const STRIDE: usize = 2 * COMPONENT_WORDS + 1
+const PENDING: u32 = 0xffffffff
+
+fn component(_ a: u32, _ b: u32, _ c: u32, _ d: u32) -> Real {
+    match Real::from_scaled(d >= SIGN, [a,b,c,d & 0x7fffffff]) {
+        Option::Some(r) => r,
+        Option::None => {
+            assert(false)
+            Real::zero()
+        }
+    }
+}
+
+// Signed dyadic displacement in the same 96-bit scale as the reference.
+// The extent bound leaves ample room for the integer part.
+fn displacement(_ x: u32, _ width: u32, _ exponent: u32) -> Real {
+    let twice = 2*x + 1
+    let negative = twice < width
+    let n = if negative { width - twice } else { twice - width }
+    let bit = 96 - exponent
+    let i = (bit / 32) as usize
+    let shift = bit % 32
+    var limbs: [u32; 4] = [0; 4]
+    limbs[i] = n << shift
+    if shift != 0 { limbs[i+1] = n >> (32-shift) }
+    match Real::from_scaled(negative,limbs) {
+        Option::Some(r) => r,
+        Option::None => {
+            assert(false)
+            Real::zero()
+        }
+    }
+}
+
+fn offset(_ i: u32, _ w: u32, _ h: u32, _ exponent: u32) -> Complex {
+    assert(w > 0 && w <= 8192 && h > 0 && h <= 8192 && exponent <= 96)
+    assert(i < w*h)
+    Complex { re: displacement(i%w,w,exponent), im: displacement(i/w,h,exponent).negated() }
+}
+
+#[cfg(target = "wasm")]
+fn send_component(_ r: Real) uses (log: mut std::wasm::Log) {
+    let words = r.scaled_magnitude()
+    for i in 0..3 { std::wasm::log_u64(words[i] as u64) }
+    let tag: u32 = if r.negative() { SIGN } else { 0 }
+    std::wasm::log_u64((words[3] | tag) as u64)
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_frame(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h0: u32,
+) uses (arithmetic: RootArithmetic, log: mut std::wasm::Log) {
+    assert(w > 0 && w <= 8192 && h > 0 && h <= 8192 && exponent <= 96)
+    assert(steps <= 512)
+    let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h0) }
+    let orbit = build(anchor,steps as usize)
+    std::wasm::log_u64(w as u64)
+    std::wasm::log_u64(h as u64)
+    std::wasm::log_u64(steps as u64)
+    std::wasm::log_u64(exponent as u64)
+    send_component(anchor.re)
+    send_component(anchor.im)
+    var i: usize = 1
+    while i < orbit.len() {
+        let point = orbit.sample(i).unwrap().center
+        send_component(point.re)
+        send_component(point.im)
+        std::wasm::log_u64(orbit.incoming_defect(i).unwrap() as u64)
+        i += 1
+    }
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_retry(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h0: u32, _ i: u32,
+) -> u32 uses (arithmetic: RootArithmetic) {
+    let delta = offset(i,w,h,exponent)
+    let point = Complex { re: component(a,b,c,d).plus(delta.re).unwrap(),
+        im: component(e,f,g,h0).plus(delta.im).unwrap() }
+    let retry = retry_pixel(point,steps as usize)
+    match retry.status {
+        Status::Escaped => retry.certified_steps.downcast().unwrap(),
+        Status::Complete => 0,
+        _ => PENDING,
+    }
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_colour(_ count: u32) -> u32 {
+    assert(count <= 512)
+    render::palette(count)
+}
+
+#[cfg(target = "gpu")]
+fn read_component(_ at: usize) -> Real uses (src: std::gpu::ReadBuffer<0,u32>) {
+    component(src.load(at),src.load(at+1),src.load(at+2),src.load(at+3))
+}
+
+// Stream the shared reference. No per-lane copy of the 513 sample array.
+#[cfg(target = "gpu")]
+fn follow_packet<M: MulWide32>(_ delta: OrbitCenter<Magnitude>, _ steps: u32) -> u32
+    uses (src: std::gpu::ReadBuffer<0,u32>)
+{
+    let zero = OrbitCenter<Magnitude>::zero()
+    var previous = zero
+    var state = DifferenceState { difference: zero, radius: 0 }
+    var i: u32 = 0
+    while i < steps {
+        let at = HEADER + STRIDE*(i as usize)
+        if at + STRIDE > src.len() { return PENDING }
+        let point = Complex { re: read_component(at), im: read_component(at+4) }.fixed()
+        let (difference,next,classification) = match difference_step<Magnitude,M>(
+            previous,point,src.load(at+8),delta,state,
+        ) {
+            Option::Some(result) => result,
+            Option::None => return PENDING,
+        }
+        i += 1
+        match classification {
+            Decision::Ambiguous => return PENDING,
+            Decision::Escape => return i,
+            Decision::Continue => {
+                previous = point
+                state = DifferenceState { difference, radius: next.radius }
+            }
+        }
+    }
+    0
+}
+
+#[cfg(target = "gpu")]
+pub fn orbit_pixels() uses (
+    at: std::gpu::Invocation, src: std::gpu::ReadBuffer<0,u32>,
+    dst: mut std::gpu::WriteBuffer<1,u32>,
+) {
+    let w = src.load(0)
+    let h = src.load(1)
+    let steps = src.load(2)
+    let i = at.global_x()
+    assert(src.len() >= HEADER && (src.len()-HEADER)%STRIDE == 0 && steps <= 512)
+    if i < w*h {
+        let delta = offset(i,w,h,src.load(3))
+        dst.store(i as usize, follow_packet<LimbMul32>(delta.fixed(),steps))
+    }
 }
