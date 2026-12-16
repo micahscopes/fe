@@ -269,6 +269,19 @@ fn selected_stages(setup: &Lowered) -> (Vec<u32>, Vec<(u32, u32)>) {
     let mut packed = state.buffers[&1][0];
     let mut tiles = Vec::new();
     let mut word = state.buffers[&1][n + 1];
+    // The optional native product plan must preserve the portable cover.
+    state.buffers.get_mut(&2).unwrap()[0] = 0xffff_fff3;
+    state.buffers.get_mut(&1).unwrap().fill(POISON);
+    assert_eq!(
+        run_dispatch(&setup.module, setup.root, &mut state, 1).unwrap(),
+        Dispatch::Completed
+    );
+    let products = state.buffers[&1][0];
+    assert_eq!(state.buffers[&1][n + 1], word);
+    assert_eq!(products & 0xffff, packed);
+    assert_eq!(products >> 31, 1);
+    let mask = (products >> 16) & 0x7fff;
+    assert_eq!(mask, if (word, packed) == (17879, 36) { 5 } else { 0 });
     let mut stages = Vec::new();
     let mut start = 0;
     while word != 0 {

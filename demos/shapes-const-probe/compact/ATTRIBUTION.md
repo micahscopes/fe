@@ -690,3 +690,22 @@ The two effects have opposite signs. A single device-wide arithmetic
 price would miss this. These data do not identify a register spill,
 prove the machine instructions selected by the driver, or measure
 a direct Fe SPIR-V backend. No browser artifact changed.
+
+### Fe selects the inner product policy
+
+The first four calibration runs supply PRODUCT_PRICES. Reverse runs
+are excluded. The Fe constant product_plan filters by outer cover,
+tile placement and available implementations, then expands the
+chosen class policy into one bit per pass. A missing calibration
+selects limbs. Command 0xfffffff3 opts into the native probe, with
+bit 31 marking the response, bits 16–30 carrying product choices
+and the low half carrying the original tile counts.
+
+Repeat the previous loop with limbs fe fe limbs, prefix feprod-
+and run `python3 spv_report.py "$LOGS" --fe`. A fresh export gave
+267.488 µs for limbs and 256.928 µs for Fe's mask 5. Host times
+were 12.409 and 12.499 ms. All six timed shader inputs matched the
+calibration files byte for byte. The repriced 7,7,4,4 export with
+one and four tiles returned mask zero and passed the dense check.
+The binary substitution remains a Rust diagnostic. The browser
+certificates cover the browser plans only.

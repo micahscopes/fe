@@ -185,10 +185,10 @@ fn main() {
         } else {
             code
         };
-        let compile = |mut code: String| {
+        let compile = |mut code: String, _extended: bool| {
             #[cfg(spv_probe)]
             if probe == "placed-auto" && code.contains("@binding(3)") {
-                return spv_probe::compile(&d, &code);
+                return spv_probe::compile(&d, &code, _extended);
             }
             // Native Vulkan diagnostic. Replace precisely one product body.
             if int64 {
@@ -226,7 +226,7 @@ fn main() {
                 cache: None,
             })
         };
-        let pipe = compile(code);
+        let pipe = compile(code, false);
         let use_plan = auto && n == 1 << 22;
         let mut tiles = tiles;
         let buf = |size, usage| {
@@ -273,7 +273,11 @@ fn main() {
         let read = buf(size + 768, BufferUsages::COPY_DST | BufferUsages::MAP_READ);
         let joint = placed && !pricing;
         let mut packed_layout = None;
-        let command = if joint {
+        let from_fe = cfg!(spv_probe) && joint && std::env::args().nth(5).as_deref() == Some("fe");
+        let mut products = 0u32;
+        let command = if from_fe {
+            0xfffffff3u32
+        } else if joint {
             0xfffffff4u32
         } else if use_plan {
             0xfffffff5u32
@@ -310,7 +314,14 @@ fn main() {
             assert_eq!(&view[4..8], &[0; 4]);
             let radix = u32::from_le_bytes(view[..4].try_into().unwrap());
             if joint {
-                packed_layout = Some(u32::from_le_bytes(view[8..12].try_into().unwrap()));
+                let mut packed = u32::from_le_bytes(view[8..12].try_into().unwrap());
+                if from_fe {
+                    assert_eq!(packed >> 31, 1, "missing native product plan");
+                    products = (packed >> 16) & 0x7fff;
+                    packed &= 0xffff;
+                    eprintln!("{name} Fe product mask {products}");
+                }
+                packed_layout = Some(packed);
             } else if use_plan {
                 tiles = u32::from_le_bytes(view[8..12].try_into().unwrap());
                 assert!(matches!(tiles, 1 | 2 | 4 | 8));
@@ -404,7 +415,10 @@ fn main() {
             } else {
                 "cached22"
             };
-            compile(std::fs::read_to_string(format!("{dir}/{file}.wgsl")).unwrap())
+            compile(
+                std::fs::read_to_string(format!("{dir}/{file}.wgsl")).unwrap(),
+                false,
+            )
         });
         // Load shared artifacts on demand. A specialized cover can be
         // exported independently of all the other measured layouts.
@@ -527,7 +541,10 @@ fn main() {
             let mut split = Vec::new();
             if shared {
                 let mut begin = 0;
-                for (&width, &tiles) in steps.iter().zip(&counts) {
+                if use_variants {
+                    assert_eq!(products >> steps.len(), 0, "trailing product choices");
+                }
+                for (index, (&width, &tiles)) in steps.iter().zip(&counts).enumerate() {
                     let file = match (use_variants, width) {
                         (true, _) if !generated => format!("edge-{tiles}-{begin}-{width}"),
                         (true, 7) if placed => format!("placed-{tiles}-{begin}"),
@@ -535,8 +552,12 @@ fn main() {
                         (true, _) => format!("pass{begin:02}"),
                         _ => "shared22".to_string(),
                     };
-                    let pipeline = kernels.entry(file.clone()).or_insert_with(|| {
-                        compile(std::fs::read_to_string(format!("{dir}/{file}.wgsl")).unwrap())
+                    let extended = use_variants && products & (1 << index) != 0;
+                    let pipeline = kernels.entry((file.clone(), extended)).or_insert_with(|| {
+                        compile(
+                            std::fs::read_to_string(format!("{dir}/{file}.wgsl")).unwrap(),
+                            extended,
+                        )
                     });
                     split.push(pipeline.clone());
                     begin += width;

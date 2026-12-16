@@ -636,6 +636,56 @@ const PLACEMENTS: [[u32; 3]; 18] = [
 const PLACED22: [u32; 3] = placement<18>(FINALISTS, 256, PLACEMENTS)
 const RTX22: u32 = PLACED22[0]
 
+// Prices are whole compositions for one cover and tile placement.
+// Bit zero permits extended products in exchange passes, bit one in
+// private passes. A missing observation never authorizes a substitution.
+const fn product_plan(_ placed: [u32; 3], _ available: u32, _ prices: [[u32; 4]; 4]) -> u32 {
+    var policy: u32 = 0
+    var cost: u32 = 0
+    var i: usize = 0
+    while i < 4 {
+        let row = prices[i]
+        if row[0] == placed[0] && row[1] == placed[1] && row[2] < 4
+            && (row[2] & available) == row[2] && row[3] != 0 && (cost == 0 || row[3] < cost) {
+            cost = row[3]
+            policy = row[2]
+        }
+        i += 1
+    }
+    var cover = placed[0]
+    var mask: u32 = 0
+    var bit: u32 = 1
+    while cover != 0 {
+        let kind: u32 = if cover & 7 == 7 { 1 } else { 2 }
+        if (policy & kind) != 0 { mask = mask | bit }
+        bit = bit << 1
+        cover = cover >> 3
+    }
+    mask
+}
+
+// Forward calibration only. The reverse order is held out.
+const PRODUCT_PRICES: [[u32; 4]; 4] = [
+    [17879, 36, 0, 267584],
+    [17879, 36, 1, 257408],
+    [17879, 36, 2, 301888],
+    [17879, 36, 3, 291552],
+]
+const PRODUCTS22: u32 = product_plan(PLACED22, 3, PRODUCT_PRICES)
+
+#[test]
+fn product_plan_laws() {
+    let p: [u32; 3] = [17879, 36, 1]
+    assert(product_plan(p, 3, PRODUCT_PRICES) == 5)
+    assert(product_plan(p, 0, PRODUCT_PRICES) == 0)
+    assert(product_plan(p, 2, PRODUCT_PRICES) == 0)
+    assert(product_plan([17879, 9, 1], 3, PRODUCT_PRICES) == 0)
+    assert(product_plan([2367, 36, 1], 3, PRODUCT_PRICES) == 0)
+    let changed: [[u32; 4]; 4] = [[17879, 36, 0, 4], [17879, 36, 1, 0], [17879, 36, 2, 2], [17879, 36, 3, 1]]
+    assert(product_plan(p, 2, changed) == 26)
+    assert(product_plan(p, 3, changed) == 31)
+}
+
 #[test]
 fn placement_laws() {
     let a: u32 = 17879
@@ -1071,9 +1121,10 @@ fn dispatch<const D: usize, const TAIL: bool>(_ layers: [Layer; D], _ canonical:
     let root = K::from_rep(canonical)
     // Opt-in layout setup. Word zero is reused for the first layer
     // index only after the host has read the physical tile count.
-    let layout = (op == 0xfffffff5 || op == 0xfffffff4) && D == 22
+    let layout = (op == 0xfffffff3 || op == 0xfffffff5 || op == 0xfffffff4) && D == 22
     if layout && i == 0 {
-        dst.store(0, if op == 0xfffffff4 { PLACED22[1] } else { TILES22 })
+        dst.store(0, if op == 0xfffffff3 { 0x80000000 | (PRODUCTS22 << 16) | PLACED22[1] }
+            else if op == 0xfffffff4 { PLACED22[1] } else { TILES22 })
         dst.store(n+1, native_word)
     }
     if op >= 0xfffffff6 && op < 0xfffffffc {

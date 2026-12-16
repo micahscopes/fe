@@ -106,7 +106,7 @@ unsafe extern "C" {
     fn spvDiagnosticPrint(diagnostic: *mut std::ffi::c_void) -> i32;
 }
 
-pub fn compile(d: &Device, text: &str) -> ComputePipeline {
+pub fn compile(d: &Device, text: &str, planned: bool) -> ComputePipeline {
     let m = naga::front::wgsl::parse_str(text).unwrap();
     let info = Validator::new(ValidationFlags::all(), Capabilities::all())
         .validate(&m)
@@ -133,6 +133,7 @@ pub fn compile(d: &Device, text: &str) -> ComputePipeline {
     let mode = std::env::args().nth(5).unwrap();
     let cooperative = text.contains("fn large_round(");
     let extended = match mode.as_str() {
+        "fe" => planned,
         "extended" => true,
         "limbs" => false,
         "cooperative" => cooperative,
