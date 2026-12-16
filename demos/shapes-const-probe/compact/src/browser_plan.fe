@@ -27,7 +27,21 @@ pub struct Plan {
 }
 
 pub const fn plan(_ command: u32) -> Plan {
-    let expected = browser_schedule(command)
+    let p = expand(command, browser_schedule(command), ingot::BROWSER_MENUS[4].counts)
+    // The current browser bundle ships one cooperative pipeline. Verify
+    // its coverage at each selected start, including ties in the model.
+    var i: u32 = 0
+    while i < p.count {
+        let step = p.entries[i as usize]
+        if step.width == 7 && command != 0xfffffff6 {
+            assert(step.groups * 128 * WEB_TILES == N)
+        }
+        i += 1
+    }
+    p
+}
+
+pub const fn expand(_ command: u32, _ expected: u32, _ counts: [u32; 10]) -> Plan {
     assert(expected != 0)
     let replay = command == 0xfffffff6
     let cooperative = command == 0xfffffff7 || command == 0xfffffff8
@@ -45,8 +59,8 @@ pub const fn plan(_ command: u32) -> Plan {
         assert(start+width <= 16)
         if snapshot && count == 0 { assert(width == 1) }
         let tile = width == 7
-        let divisor: u32 = if tile { if replay { 128 } else { 128 * WEB_TILES } } else { 64 << width }
-        assert(N%divisor == 0)
+        let divisor: u32 = if tile { if replay { 128 } else { 128 * counts[start as usize] } } else { 64 << width }
+        assert(divisor > 0 && N%divisor == 0)
         entries[count as usize] = Launch {
             start, width,
             pipeline: if tile { 1 } else { 0 },

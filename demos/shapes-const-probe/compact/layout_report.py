@@ -42,9 +42,67 @@ def enumerate_paths(regular, row, gap, visible, start=0):
         for cost, tail in enumerate_paths(regular,row,gap,visible,start+w):
             yield cost+ns+(gap if tail else 0), (w,)+tail
 
+
+def check_witnesses(regular, tiles, gap, receipt):
+    """Enumerate every cut and tile count, including dominated four-layer passes."""
+    def paths(mask, visible, start):
+        if start == 16:
+            yield 0, ()
+            return
+        choices = [(w, 0, t) for w, t in zip((1, 2, 4), regular[start], strict=True)]
+        if start <= 9:
+            choices += [(7, 1 << i, row[start]) for i, row in enumerate(tiles) if mask & (1 << i)]
+        for width, count, ns in choices:
+            if not ns or (visible and start == 0 and width != 1):
+                continue
+            for work, rest in paths(mask, visible, start+width):
+                yield work+ns+(gap if rest else 0), ((width, count),)+rest
+
+    plans = receipt["plans"]
+    assert len(plans) == 10
+    for visible in (False, True):
+        for mask in (1, 2, 3, 4, 7):
+            name = f"mask{mask}@" + ("exposed" if visible else "measured")
+            plan = plans[name]
+            best = min(paths(mask, visible, 0))
+            actual = tuple((s["width"], s["tiles"]) for s in plan["steps"])
+            assert best == (plan["cost"], actual), (name, best, plan)
+            print(name, best)
+
+
+def summarize(receipt, run):
+    """Check a whole replay before comparing spans. Exclude round zero."""
+    assert run["hashes"] == receipt["hashes"]
+    assert run["n"] == 65536 and run["resident"]
+    plans = receipt["plans"]
+    assert set(run["setup"]) == set(plans)
+    assert len(run["samples"]) == 31 * len(plans)
+    for name, plan in plans.items():
+        setup = run["setup"][name]
+        assert setup["plan"] == plan
+        if name.endswith("@exposed"):
+            assert setup["checkedPublishedWords"] == run["n"]
+        rows = [r for r in run["samples"] if r["name"] == name]
+        assert [r["round"] for r in rows] == list(range(31))
+        for r in rows:
+            assert r["index"] == r["round"] % 3 and r["ms"] > 0
+            assert len(r["passNs"]) == len(plan["steps"]) and min(r["passNs"]) > 0
+            assert sum(r["passNs"]) == r["ns"] <= r["spanNs"]
+        timed = rows[1:]
+        print(name, "GPU sum ns", median(r["ns"] for r in timed),
+              "span ns", median(r["spanNs"] for r in timed),
+              "wall ms", round(median(r["ms"] for r in timed), 3))
+
+
 if __name__ == "__main__":
     regular, tiles, gap = prices(Path(sys.argv[1]))
     print(regular, tiles, gap)
     for idx, row in enumerate(tiles):
         plans = [min(enumerate_paths(regular,row,gap,visible)) for visible in (False,True)]
         print(2**idx,plans,sum(p[0] for p in plans))
+    if len(sys.argv) > 2:
+        receipt = json.loads(Path(sys.argv[2]).read_text())
+        check_witnesses(regular, tiles, gap, receipt)
+        for sample in sys.argv[3:]:
+            print(sample)
+            summarize(receipt, json.loads(Path(sample).read_text()))

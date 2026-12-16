@@ -855,23 +855,87 @@ const fn browser_choice(_ prices: [[u32; 10]; 3], _ limit: usize) -> BrowserChoi
     assert(best.tiles != 0)
     best
 }
-// Private intermediates have canonical addresses. Any exchange may
-// independently take the cheapest legal implementation at its start.
-// This is exact for additive prices and a layout-independent gap.
-const fn flexible_prices(_ rows: [[u32; 10]; 3], _ limit: usize) -> [u32; 10] {
-    assert(limit >= 64)
-    var result: [u32; 10] = [0; 10]
+// The next pass sees canonical values at the same addresses for all
+// three tile counts. Keep the winning implementation with its price.
+// Each exit denotes a distinct seven-layer interval.
+struct TileOffer { tiles: u32, ns: u32 }
+impl core::Copy for TileOffer {}
+impl Ranked for TileOffer {
+    const fn improves(self, _ previous: Self) -> bool {
+        measured_offer(self.ns).improves(measured_offer(previous.ns))
+    }
+}
+
+struct TileMenu { prices: [u32; 10], counts: [u32; 10] }
+impl core::Copy for TileMenu {}
+
+const fn tile_menu(_ rows: [[u32; 10]; 3], _ allowed: u32) -> TileMenu {
+    let empty = TileOffer { tiles: 0, ns: 0 }
+    let offers = by_exit([empty; 10], 30, |i: usize| {
+        let start = i % 10
+        let layout = i / 10
+        let tiles: u32 = [1,2,4][layout]
+        let offer = if allowed & tiles == 0 { empty }
+            else { TileOffer { tiles, ns: rows[layout][start] } }
+        (start, offer)
+    })
+    var prices: [u32; 10] = [0; 10]
+    var counts: [u32; 10] = [0; 10]
     var i: usize = 0
     while i < 10 {
-        let column = i
-        let best = cheapest(3, |layout: usize| {
-            if (64 << layout) <= limit { measured_offer(rows[layout][column]) }
-            else { measured_offer(0) }
-        })
-        if best < 3 { result[i] = rows[best][i] }
+        prices[i] = offers[i].ns
+        counts[i] = offers[i].tiles
         i += 1
     }
-    result
+    TileMenu { prices, counts }
+}
+
+const fn flexible_prices(_ rows: [[u32; 10]; 3], _ limit: usize) -> [u32; 10] {
+    assert(limit >= 64)
+    tile_menu(rows, if limit >= 256 { 7 } else if limit >= 128 { 3 } else { 1 }).prices
+}
+
+// Each mask names an admitted set of 1, 2 or 4 tiles. The same expansion
+// supplies the diagnostic launches and the graph shown in the explorer.
+const BROWSER_MENUS: [TileMenu; 5] = [
+    tile_menu(TILE_COSTS, 1), tile_menu(TILE_COSTS, 2), tile_menu(TILE_COSTS, 3),
+    tile_menu(TILE_COSTS, 4), tile_menu(TILE_COSTS, 7),
+]
+const fn tile_cover(_ menu: TileMenu, _ visible: bool) -> NativePlan {
+    let readers = if visible { at_layer<16>(1, SNAPSHOT) } else { [UNUSED; 16] }
+    packed_steps(BROWSER_GAP, readers, true, menu.prices)
+}
+
+const fn tile_covers(_ visible: bool) -> [NativePlan; 5] {
+    var covers = [NativePlan { word: 0, work: 0 }; 5]
+    var i: usize = 0
+    while i < 5 {
+        covers[i] = tile_cover(BROWSER_MENUS[i], visible)
+        i += 1
+    }
+    covers
+}
+const HIDDEN_COVERS: [NativePlan; 5] = tile_covers(false)
+const VISIBLE_COVERS: [NativePlan; 5] = tile_covers(true)
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn tile_launches(_ index: u32, _ visible: u32) -> u32 uses (log: mut std::wasm::Log) {
+    if index >= 5 || visible > 1 { return 0 }
+    let i = index as usize
+    let priced = if visible == 1 { VISIBLE_COVERS[i] } else { HIDDEN_COVERS[i] }
+    let command: u32 = if visible == 1 { 0xfffffff7 } else { 0xfffffff8 }
+    let p = browser_plan::expand(command, priced.word, BROWSER_MENUS[i].counts)
+    std::wasm::log_u64(priced.work)
+    std::wasm::log_u64(priced.word as u64)
+    for j in 0..(p.count as usize) {
+        let step = p.entries[j]
+        std::wasm::log_u64(step.start as u64)
+        std::wasm::log_u64(step.width as u64)
+        std::wasm::log_u64(step.groups as u64)
+        std::wasm::log_u64(step.publish as u64)
+    }
+    p.count
 }
 
 const fn flexible_browser(_ limit: usize, _ visible: bool) -> NativePlan {
@@ -903,9 +967,9 @@ fn browser_layout_law() {
 }
 
 const WEB_TILES: u32 = WEB_CHOICE.tiles
-const COOPERATIVE_PLAN: NativePlan = WEB_CHOICE.hidden
+const COOPERATIVE_PLAN: NativePlan = HIDDEN_COVERS[4]
 const COOPERATIVE: u32 = COOPERATIVE_PLAN.word
-const COOPERATIVE_EXPOSED_PLAN: NativePlan = WEB_CHOICE.visible
+const COOPERATIVE_EXPOSED_PLAN: NativePlan = VISIBLE_COVERS[4]
 const COOPERATIVE_EXPOSED: u32 = COOPERATIVE_EXPOSED_PLAN.word
 static_assert((COOPERATIVE_EXPOSED & 3) == 1 && COOPERATIVE_EXPOSED != COOPERATIVE)
 

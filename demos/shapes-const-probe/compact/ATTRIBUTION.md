@@ -1166,3 +1166,68 @@ On the RTX 5090 the regenerated Fe setup selected products 5 with no
 cut (209.552 µs) and products 21 with cut 8 (214.560 µs). Each ran ten
 warm measurements and verified all 4194304 outputs. These prices apply
 only to this measured device profile, cover and placement.
+
+## Retaining the tile count for every launch
+
+The 65,536-point planner retains both the minimum price and the winning
+tile count for each possible seven-layer interval. Each layout exposes
+the same canonical output addresses. Distinct starting layers remain
+separate. The suffix search decides which intervals to use. The launch
+expander reads the stored tile count at each selected start. The graph
+recovers lanes and workgroups from that launch's extent. The single
+pipeline preview checks at compile time that it can serve every selected
+exchange. The diagnostic runner can switch pipelines within one transform.
+
+Build the compact Wasm and put it beside b65536, cached, cached2 and
+cached4 WGSL. Run the following from this directory. CAL holds the six
+calibration captures from calibrateLayouts. Evaluate and call each
+emitted async function on a WebGPU page supporting timestamp queries.
+
+```sh
+node check-layouts.mjs DIR json > plans.json
+python3 layout_report.py CAL plans.json
+node check-layouts.mjs DIR forward > forward.js
+node check-layouts.mjs DIR reverse > reverse.js
+node check-layouts.mjs DIR forward order > order.js
+node check-layouts.mjs DIR reverse order > order-reverse.js
+```
+
+The mask bits admit one, two and four tiles respectively. Masks 1, 2
+and 4 hold the layout fixed, 3 permits up to 128 invocations, and 7
+permits up to 256. These limits constrain the planner on the same AMD
+RDNA 3 device. All ten Fe plans agreed with independent enumeration of
+cuts and layouts including four-layer passes. Each run checks all outputs
+against a BigInt transform and checks the layer-one snapshot when requested.
+A warm-up precedes 30 timed trials per candidate. The probe submits the
+transform as a batch. The interactive explorer waits after each pass.
+
+On four runs alternating forward and reverse program order, mask 3 used
+one tile then two for both contracts. With a private intermediate it
+beat both fixed alternatives within the 128-invocation limit in each
+run. Median spans were 294–299 microseconds for mask 3 and 299–301 for
+mask 2. With a snapshot, mask 3 lost to mask 2 in three runs. Their
+cuts also differed. The measured interval model predicted the opposite.
+
+The order controls keep the first publication and both tile counts fixed.
+They shift the second private layer across the two exchanges, recomputing
+the start of every interval. The mathematical layers remain in order.
+With four tiles, 1+1+7+7 took 352.3 and 351.5 microseconds versus 360.5
+and 362.4 for 1+7+1+7. The earlier private layer also won for each other
+tested tile pair in both orders. Submission through readback remained
+about 2.8–2.9 ms. This identifies an inaccurate ranking under the old
+prices. The experiment cannot distinguish a change in device conditions
+from an interaction between adjacent passes. Preserve the original
+calibration and remeasure before changing the deployed choice.
+
+With shaders regenerated after 63d7160d4a, the same Wasm plans and two
+reversed replay orders, the private mixed pair took 285.8 and 287.6
+microseconds versus 287.4 and 287.1 for two fixed tiles. With a snapshot
+the mixed plan took 368.3 and 367.6 versus 352.0 and 351.5. The unrestricted
+four-tile plan took 277.3 and 277.6 private, 351.9 and 350.7 exposed.
+
+In separate order controls with those shaders, four tiles favoured
+1+7+1+7 in both orders (334.8 and 333.8 microseconds versus 336.4 and
+335.7 for 1+1+7+7). Two tiles still favoured the early private layer.
+The old ordering result does not generalize. Keep whole-plan samples tied
+to shader hashes and compare alternatives within the same run. The
+separate runs had different absolute timings even for identical plans.

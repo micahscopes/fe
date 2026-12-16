@@ -107,16 +107,17 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
             const mode=name.split('@')[1]
             const layout=name.split('@')[0]
             const pair=/^pair([124])([124])$/.exec(layout)
-            const cached=!!pair || ['cached','cached2','cached4'].includes(layout)
+            const plan=digitShader?.plans?.[name]
+            const cached=!!plan || !!pair || ['cached','cached2','cached4'].includes(layout)
             const tiles=layout==='cached4'?4:layout==='cached2'?2:1
             const cooperative=cached || name.startsWith('digit@')
             const tileSource=typeof digitShader==='string' ? (cached?null:digitShader) :
-                digitShader?.[pair?'cached':cached?layout:'digit']
-            const calibration=cached && /^s[1247]+$/.test(mode)
+                digitShader?.[plan||pair?'cached':cached?layout:'digit']
+            const calibration=!!plan || cached && /^s[1247]+$/.test(mode)
             if(cooperative && (!resident || !tileSource || n!==65536 || (!calibration && !['measured','exposed'].includes(mode))))
                 throw Error('invalid exchange profile')
-            const interval=mode==='exposed'||mode==='measured'||mode==='sensitivity'
-            let sequence=!interval&&mode?.startsWith('s') ? [...mode.slice(1)].map(Number) : null
+            const interval=!plan && (mode==='exposed'||mode==='measured'||mode==='sensitivity')
+            let sequence=plan?plan.steps.map(s=>s.width):!interval&&mode?.startsWith('s') ? [...mode.slice(1)].map(Number) : null
             if(sequence && (!resident || sequence.some(x=>![1,2,4].includes(x) && !(calibration && x===7)) ||
                 sequence.reduce((x,y)=>x+y,0)!==depth)) throw Error('invalid segmentation')
             const auto=interval||mode==='gpu'||mode==='host'
@@ -125,7 +126,7 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
             if(name.includes('@')) {
                 layer=buffer(bytes+(auto||sequence||cut>1?4:0),U.STORAGE|U.COPY_SRC|U.COPY_DST)
                 const t=performance.now()
-                const opcode=cooperative&&!calibration?(mode==='exposed'?0xfffffff7:0xfffffff8):mode==='exposed'?0xfffffff9:mode==='measured'?0xfffffffb:mode==='sensitivity'?0xfffffffa:mode==='gpu'?0xfffffffe:mode==='host'?0xfffffffd:0xffffffff
+                const opcode=plan?0xffffffff:cooperative&&!calibration?(mode==='exposed'?0xfffffff7:0xfffffff8):mode==='exposed'?0xfffffff9:mode==='measured'?0xfffffffb:mode==='sensitivity'?0xfffffffa:mode==='gpu'?0xfffffffe:mode==='host'?0xfffffffd:0xffffffff
                 device.queue.writeBuffer(command,0,new Uint32Array([opcode]))
                 const enc=device.createCommandEncoder()
                 enc.clearBuffer(status)
@@ -185,16 +186,30 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                 position+=width
                 return {begin,width}
             })
+            if(plan){
+                for(const [i,step] of steps.entries()){
+                    const {start,groups,publish}=plan.steps[i]
+                    if(start!==step.begin||publish!==(i===steps.length-1?2:i===0&&mode==='exposed'?1:0))
+                        throw Error('inconsistent Fe launch')
+                    if(step.width===7?![128,256,512].includes(groups):groups!==1024/(1<<step.width))
+                        throw Error('wrong Fe dispatch extent')
+                    step.count=groups
+                }
+                if(mode==='exposed'&&steps[0].width!==1)throw Error('missing snapshot')
+                log.setup[name].plan=plan
+            }
             if(cooperative) {
                 if(!sequence.includes(7)) throw Error('exchange never selected')
                 const exchanges=steps.filter(step=>step.width===7)
                 if(pair && exchanges.length!==2) throw Error('expected two exchanges')
                 const compiled=new Map()
                 for(const [i,step] of exchanges.entries()) {
-                    const count=pair?Number(pair[i+1]):tiles
+                    const count=plan?512/step.count:pair?Number(pair[i+1]):tiles
                     if(!compiled.has(count)) {
-                        const source=pair?digitShader[count===1?'cached':'cached'+count]:tileSource
+                        const source=plan||pair?digitShader[count===1?'cached':'cached'+count]:tileSource
                         if(!source) throw Error('missing exchange shader')
+                        if(plan&&!source.includes('@workgroup_size('+64*count+')'))
+                            throw Error('wrong tile kernel')
                         const before=performance.now()
                         const module=device.createShaderModule({code:source})
                         const tile=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'main'}})
