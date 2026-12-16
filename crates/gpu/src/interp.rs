@@ -506,7 +506,7 @@ fn word(v: &Val) -> Option<u32> {
     }
 }
 
-fn binary(op: BinOp, a: Val, b: Val) -> Result<Val, EvalError> {
+pub(crate) fn binary(op: BinOp, a: Val, b: Val) -> Result<Val, EvalError> {
     use BinOp::*;
     if let (Val::Bool(x), Val::Bool(y)) = (&a, &b) {
         return Ok(Val::Bool(match op {

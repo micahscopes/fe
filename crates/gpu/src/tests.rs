@@ -770,3 +770,51 @@ fn every_reachable_block_appears_once_in_a_larger_graph() {
     assert_eq!(case.stats.emitted_blocks, 12);
     let _ = (&case.module, case.fid, &case.cfg);
 }
+
+#[test]
+fn literal_table_projection_respects_guards_and_writes() {
+    for (index, write, expected) in [
+        (2, false, Ok(Some(Val::U32(13)))),
+        (2, true, Ok(Some(Val::U32(41)))),
+        (3, false, Err(EvalError::Fault(50))),
+        (u32::MAX, false, Err(EvalError::Fault(17))),
+    ] {
+        let mut m = Module::default();
+        let table = Expr::MakeArray {
+            elem: Ty::U32,
+            items: vec![c(7), c(9), c(11), c(13)],
+        };
+        let mut body = vec![
+            set(0, table),
+            set(1, add(c(index), c(1))),
+            Stmt::If {
+                cond: lt(l(1), c(index)),
+                then: vec![Stmt::Fault(17)],
+                els: vec![],
+            },
+            Stmt::If {
+                cond: Expr::bin(BinOp::Ge, l(1), c(4)),
+                then: vec![Stmt::Fault(50)],
+                els: vec![],
+            },
+        ];
+        let place = Place::local(0).index(l(1));
+        if write {
+            body.push(Stmt::Assign { place: place.clone(), value: c(41) });
+        }
+        body.push(Stmt::Return(Some(Expr::read(place))));
+        let f = m.add_function(Function {
+            name: "row".into(),
+            params: vec![],
+            locals: vec![local("table", Ty::array(Ty::U32, 4)), local("index", Ty::U32)],
+            ret: Some(Ty::U32),
+            body,
+        });
+        assert_eq!(run(&m, f, vec![]).map(|r| r.ret), expected);
+        crate::simplify::simplify_function(&mut m.functions[f]);
+        assert_eq!(run(&m, f, vec![]).map(|r| r.ret), expected);
+        if !write {
+            assert!(m.functions[f].locals.is_empty());
+        }
+    }
+}

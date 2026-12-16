@@ -9,6 +9,7 @@
 use std::collections::HashSet;
 
 use crate::gir::*;
+mod projection;
 mod tables;
 
 pub fn simplify_function(f: &mut Function) {
@@ -23,6 +24,9 @@ pub fn simplify_function_with(f: &mut Function, writers: &HashSet<FuncId>) {
     strip_tails(&mut f.body);
     flatten_blocks(&mut f.body);
     prune_impossible_guards(&mut f.body);
+    if projection::project(f) {
+        fold_literal_branches(&mut f.body);
+    }
     tables::share(f);
     remove_dead_locals(f, writers);
 }
