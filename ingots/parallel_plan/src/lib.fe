@@ -463,35 +463,62 @@ pub const fn region_at<const N: usize>(_ regions: [Region; N], _ i: usize) -> Pl
     realize(r, i % n, child)
 }
 
+/// An implementation exposes only storage and cost to its parent.
+/// Zero words denotes an unavailable witness, including at interior nodes.
+pub trait Resident: Copy {
+    const fn absent() -> Self
+    const fn offer(self) -> Offer
+}
+
+impl Resident for Plan {
+    const fn absent() -> Self { Plan { variant: 0, depth: 0, cost: 0, words: 0 } }
+    const fn offer(self) -> Offer { Offer { words: self.words, cost: self.cost } }
+}
+
 /// Independent children sharing storage capacity. Costs add as work,
 /// without making any claim about overlap in elapsed time.
-pub struct Joint { pub left: Plan, pub right: Plan, pub words: usize, pub cost: usize }
-impl Copy for Joint {}
-impl Ranked for Joint {
-    const fn improves(self, _ previous: Self) -> bool {
-        self.words != 0 && (previous.words == 0 || self.cost < previous.cost)
+pub struct Joint<L, R> { pub left: L, pub right: R, pub words: usize, pub cost: usize }
+impl<L: Copy, R: Copy> Copy for Joint<L, R> {}
+impl<L: Resident, R: Resident> Resident for Joint<L, R> {
+    const fn absent() -> Self {
+        Joint { left: L::absent(), right: R::absent(), words: 0, cost: 0 }
     }
+    const fn offer(self) -> Offer { Offer { words: self.words, cost: self.cost } }
+}
+
+impl<L: Resident, R: Resident> Ranked for Joint<L, R> {
+    const fn improves(self, _ previous: Self) -> bool {
+        self.offer().improves(previous.offer())
+    }
+}
+
+/// Form one candidate without prematurely minimizing either child.
+/// The caller supplies representable work sums.
+pub const fn pair_in<L: Resident, R: Resident>(
+    _ budget: usize, _ left: L, _ right: R,
+) -> Joint<L, R> {
+    let a = left.offer()
+    let b = right.offer()
+    if a.words == 0 || b.words == 0 || a.words > budget || b.words > budget - a.words {
+        return Joint<L, R>::absent()
+    }
+    Joint { left, right, words: a.words + b.words, cost: a.cost + b.cost }
 }
 
 /// Visit each left alternative once. For fixed left the cheapest right
 /// under the residual budget minimizes total work. Both witnesses survive.
 pub const fn together_in<
-    F: Fn(usize) -> Plan, G: Fn(usize) -> Plan,
->(_ budget: usize, _ count: usize, _ at: F, _ fit: G) -> Joint uses (F::E, G::E) {
-    let none = Plan { variant: 0, depth: 0, cost: 0, words: 0 }
-    let empty = Joint { left: none, right: none, words: 0, cost: 0 }
-    var best = empty
+    L: Resident, R: Resident, F: Fn(usize) -> L, G: Fn(usize) -> R,
+>(_ budget: usize, _ count: usize, _ at: F, _ fit: G) -> Joint<L, R> uses (F::E, G::E) {
+    var best = Joint<L, R>::absent()
     var i: usize = 0
     while i < count {
         let left = at(i)
-        let pair = if left.words == 0 || left.words > budget { empty } else {
-            let room = budget - left.words
-            let right = fit(room)
-            if right.words == 0 || right.words > room { empty } else {
-                Joint { left, right, words: left.words + right.words, cost: left.cost + right.cost }
-            }
+        let words = left.offer().words
+        if words > 0 && words <= budget {
+            let pair = pair_in(budget, left, fit(budget - words))
+            if pair.improves(best) { best = pair }
         }
-        if pair.improves(best) { best = pair }
         i += 1
     }
     best
@@ -717,4 +744,23 @@ fn joint_boundaries() {
     assert(exact.words == 4 && exact.cost == 0 && exact.left.variant == 2)
     let tie = together_in(5, 2, |i: usize| { rows[i] }, |_: usize| { b })
     assert(tie.words == 5 && tie.cost == 0 && tie.left.variant == 1)
+}
+
+#[test]
+fn regroup_ties() {
+    // The first alternative is wider. Preserve menu order even when
+    // the second would leave more space at exactly the same cost.
+    let a = Plan { variant: 1, depth: 1, cost: 0, words: 3 }
+    let b = Plan { variant: 2, depth: 1, cost: 0, words: 2 }
+    let rows = [a, b]
+    let left = together_in(7, 4, |i: usize| {
+        pair_in(7, rows[i/2], rows[i%2])
+    }, |_: usize| { b })
+    let right = together_in(7, 2, |i: usize| { rows[i] }, |room: usize| {
+        together_in(room, 2, |i: usize| { rows[i] }, |_: usize| { b })
+    })
+    assert(left.words == 7 && right.words == 7)
+    assert(left.left.left.variant == 1 && right.left.variant == 1)
+    assert(left.left.right.variant == 2 && right.right.left.variant == 2)
+    assert(left.right.variant == 2 && right.right.right.variant == 2)
 }

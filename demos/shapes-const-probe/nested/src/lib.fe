@@ -1,7 +1,7 @@
 use arithmetic::{Products, Product, Select}
 use core::Copy
 use structure::{Monoid, LScan}
-use parallel_plan::{Options, Offer, Plan, Region, select_region, Joint, region_at, together_in}
+use parallel_plan::{Options, Offer, Plan, Region, select_region, Joint, pair_in, region_at, together_in}
 use structure::field32::babybear_root
 use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
 use structure::{CircuitFft, Schedule, fft_schedule}
@@ -292,26 +292,26 @@ impl<K: Field> Monoid<Affine<K>> for Compose {
     }
 }
 
+// Count two products per composition. A local exclusive scan,
+// block-total carry and prefix adjustment use 32 + 16/width ops.
+const SCAN: [Region; 3] = [
+    Region { depth: 1, live: 4, uses_per_run: 80, overhead: 64 },
+    Region { depth: 2, live: 8, uses_per_run: 72, overhead: 32 },
+    Region { depth: 4, live: 32, uses_per_run: 66, overhead: 8 },
+]
+
 const fn scan_plan(_ words: usize) -> Plan {
-    // Count two products per composition. A local exclusive scan,
-    // block-total carry and prefix adjustment use 32 + 16/width ops.
-    with (Options = Products {}) {
-        select_region<3>(words, [
-            Region { depth: 1, live: 4, uses_per_run: 80, overhead: 64 },
-            Region { depth: 2, live: 8, uses_per_run: 72, overhead: 32 },
-            Region { depth: 4, live: 32, uses_per_run: 66, overhead: 8 },
-        ])
-    }
+    with (Options = Products {}) { select_region<3>(words, SCAN) }
 }
 
-const fn resident(_ budget: usize) -> Joint {
+const fn resident(_ budget: usize) -> Joint<Plan, Plan> {
     with (Options = Products {}) {
-        together_in(budget, 3 * (Products {}).count(),
+        together_in(budget, MENU,
             |i: usize| { region_at<3>(TRANSFORM, i) },
             |room: usize| { scan_plan(room) })
     }
 }
-const BOTH: Joint = resident(116)
+const BOTH: Joint<Plan, Plan> = resident(116)
 static_assert(BOTH.words == 72 && BOTH.cost == 276)
 static_assert(BOTH.left.depth == 2 && BOTH.right.depth == 2)
 static_assert(BOTH.left.variant == 1 && BOTH.right.variant == 1)
@@ -837,4 +837,87 @@ fn table_pair(_ table: [u32; 128], _ phase: u32, _ lane: u32, _ x: u32, _ y: u32
 
 pub fn table_ntt(_ phase: u32, _ lane: u32, _ x: u32, _ y: u32) -> [u32; 4] {
     table_pair(MOVING_NTT,phase,lane,x,y)
+}
+
+// Regroup independent work without reordering the offers within a leaf.
+const MENU: usize = 3 * (Products {}).count()
+
+const fn left_group(_ budget: usize) -> Joint<Joint<Plan, Plan>, Plan> {
+    with (Options = Products {}) {
+        together_in(budget, MENU * MENU, |i: usize| {
+            pair_in(budget, region_at<3>(TRANSFORM, i / MENU), region_at<3>(SCAN, i % MENU))
+        }, |room: usize| { inversion_plan(room) })
+    }
+}
+
+const fn tail_group(_ budget: usize) -> Joint<Plan, Plan> {
+    with (Options = Products {}) {
+        together_in(budget, MENU, |i: usize| { region_at<3>(SCAN, i) },
+            |room: usize| { inversion_plan(room) })
+    }
+}
+
+const fn right_group(_ budget: usize) -> Joint<Plan, Joint<Plan, Plan>> {
+    with (Options = Products {}) {
+        together_in(budget, MENU, |i: usize| { region_at<3>(TRANSFORM, i) },
+            |room: usize| { tail_group(room) })
+    }
+}
+
+const TRIPLE: Joint<Plan, Joint<Plan, Plan>> = right_group(70)
+static_assert(TRIPLE.words == 68 && TRIPLE.cost == 755)
+static_assert(left_group(70).cost == TRIPLE.cost)
+
+// Independent six-by-six-by-six oracle. The inverse exponent has 31 bits
+// and 30 set bits, plus 32 products to distribute the inverse.
+fn triple_oracle(_ budget: usize) -> (usize, usize, usize) {
+    var used: usize = 0
+    var work: usize = 0
+    var index: usize = 216
+    for i in 0..216 {
+        let x = i / 36
+        let y = (i / 6) % 6
+        let z = i % 6
+        let d: usize = 1 << (x / 2)
+        let a: usize = 1 << d
+        let b: usize = 1 << (1 << (y / 2))
+        let c: usize = 1 << (1 << (z / 2))
+        let words = a * (5 + x%2) + 2*b * (5 + y%2) + c * (5 + z%2)
+        let cost = 4 * (4 - x%2) + 32/d
+            + 2 * (32 + 16/b) * (4 - y%2) + 128/b
+            + (93 + 32 + 16/c) * (4 - z%2) + 128/c
+        if words <= budget && (used == 0 || cost < work) {
+            used = words
+            work = cost
+            index = i
+        }
+    }
+    (used, work, index)
+}
+
+fn check_leaf(_ a: Plan, _ b: Plan, _ i: usize) {
+    assert(a.variant == i%2 && a.depth == 1 << (i/2))
+    assert(a.variant == b.variant && a.depth == b.depth)
+    assert(a.words == b.words && a.cost == b.cost)
+}
+
+#[test]
+fn regrouping() {
+    for budget in 0..386 {
+        let a = left_group(budget)
+        let b = right_group(budget)
+        let (used, work, i) = triple_oracle(budget)
+        assert(a.words == used && b.words == used && a.cost == work && b.cost == work)
+        if i == 216 {
+            assert(a.left.words == 0 && a.right.words == 0)
+            assert(b.left.words == 0 && b.right.words == 0)
+        } else {
+            check_leaf(a.left.left, b.left, i / 36)
+            check_leaf(a.left.right, b.right.left, (i / 6) % 6)
+            check_leaf(a.right, b.right.right, i % 6)
+        }
+    }
+    basis<Bush<2>, <Product<{TRIPLE.left.variant}> as Select>::Provider>([TRIPLE.left.depth; 3])
+    scan_shapes<BabyBear31<<Product<{TRIPLE.right.left.variant}> as Select>::Provider>>(TRIPLE.right.left.depth)
+    inversion_cases<BabyBear31<<Product<{TRIPLE.right.right.variant}> as Select>::Provider>>(TRIPLE.right.right.depth)
 }

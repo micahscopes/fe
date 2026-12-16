@@ -57,6 +57,16 @@ At 116 words the cheapest transform spends 96, leaving a 20-word scan and costin
 
 The Fe test `resident_choices` compares both witnesses with all 36 pairs at every budget from 0 through 289. It executes the compile-time selection on the transform basis and ordered scan prefixes. [Nested.residual](nested/Nested.lean) proves that replacing the right menu by an optimal response preserves feasibility at every work limit. Its hypothesis requires a feasible minimum whenever a feasible right choice exists. The theorem concerns the mathematical search rule. Fe execution is checked separately.
 
+### Regrouping a third computation
+
+`Resident` exposes a storage and work offer plus an absent witness. Both `Plan` and `Joint<L, R>` implement it. A parent can use either as a child and still reach every selected provider and cut. For example, `TRIPLE.right.left.variant` selects the scan's multiplication provider at compile time.
+
+The three independent requests are a transform, an affine scan and a batch inversion. To group the first two, `pair_in` forms every feasible pair before asking the inversion planner what fits. To group the last two, the transform instead asks a nested `together_in` for the best scan and inversion in the remaining space. Committing to the locally cheapest first pair would lose options. The two searches preserve the same left-to-right menu order on ties.
+
+[Nested.regroup](nested/Nested.lean) proves that each fixed triple has identical feasibility, storage and work under either grouping for any budget. It assumes exact arithmetic. The Fe tests additionally check which concrete provider wins.
+
+At 70 words, the transform takes 20 words with the serial product at depth two. The scan takes 24 with the parallel product at depth one. Inversion takes 24 with the parallel product at depth two. The test executes these choices on native and compares both searches with 216 triples at each budget from 0 to 385. A separate tied menu checks that equal cost preserves the first feasible witness even when another leaves more space. These tests concern independent work with additive footprints. They make no assumption that a GPU actually runs the three jobs concurrently.
+
 [Polynomial multiplication](compact/src/lib.fe) makes the general problem visible. Two forward transforms feed a pointwise product and an inverse. A mixed representation costs 13 before the remaining work, versus 17 for two Montgomery outputs. Under one profile the totals become 24 versus 20. Dropping the second alternative early loses the optimum. This is a synthetic example of a real interface requirement.
 
 The proposed handoff retains a candidate for each externally distinguishable boundary. Record ordered ports, encoding, placement, observations, permissions, remaining launch conditions, cost and a recipe pointing to the chosen children. Compare costs only after establishing legality. Keep the recipe through specialization so a checker can compare the chosen program to the emitted one. The existing uniform cuts, interval search and representation joins still use different selection code.

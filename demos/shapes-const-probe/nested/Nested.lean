@@ -133,3 +133,30 @@ theorem Nested.residual {L R : Type} (lw lc : L → Nat) (rw rc : R → Nat)
     exact ⟨l, s, hl, hs, by omega, cheap⟩
 
 #print axioms Nested.residual
+
+namespace Nested
+
+/-- Zero words denotes an absent implementation. Natural numbers assume
+    representable sums in Fe. -/
+structure Usage where
+  words : Nat
+  cost : Nat
+
+def pairIn (budget : Nat) (a b : Usage) : Usage :=
+  if 0 < a.words ∧ 0 < b.words ∧ a.words + b.words ≤ budget then
+    ⟨a.words + b.words, a.cost + b.cost⟩
+  else ⟨0, 0⟩
+
+/-- Discarding an over-budget prefix cannot lose a feasible triple.
+    This equality is pointwise in the three original menu entries. -/
+theorem regroup (budget : Nat) (x y z : Usage) :
+    pairIn budget (pairIn budget x y) z =
+      pairIn budget x (pairIn budget y z) := by
+  by_cases h : 0 < x.words ∧ 0 < y.words ∧ x.words + y.words ≤ budget <;>
+    by_cases k : 0 < y.words ∧ 0 < z.words ∧ y.words + z.words ≤ budget <;>
+    simp only [pairIn, h, k, ↓reduceIte] <;>
+    (repeat' split) <;> simp_all [Nat.add_assoc] <;> omega
+
+end Nested
+
+#print axioms Nested.regroup
