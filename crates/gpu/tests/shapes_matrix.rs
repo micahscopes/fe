@@ -1127,10 +1127,16 @@ fn prefix_exchange() {
         "interleaved_round",
         "moving_round",
         "moving_ntt",
+        "packed_ntt",
+        "fixed_ntt",
+        "local_ntt",
+        "table_ntt",
+        "packed_round",
+        "fixed_round",
     ] {
         let f = find_func(&db, ingot.root_mod(&db), name).unwrap();
         let entry = lower_function(&db, f).unwrap();
-        let transform = name == "moving_ntt";
+        let transform = name.ends_with("_ntt");
         let rounds = if transform { 4 } else { 5 };
         let shader = fe_gpu::wgsl::print_exchange(&entry.module, entry.root, rounds).unwrap();
         common::naga_roundtrip(&shader).unwrap();

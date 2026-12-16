@@ -178,3 +178,20 @@ fn exhaustive_layouts() {
         }
     }
 }
+
+// One word per instruction. Reject oversized fields before shifting.
+// The physical route and the butterfly coefficients are unchanged.
+pub const fn pack<const N: usize, const W: usize, const D: usize>(
+    _ fields: [u32; N],
+) -> [u32; D] {
+    assert(W > 0 && W <= 4 && N/W == D && N%W == 0)
+    var words: [u32; D] = [0; D]
+    var i: usize = 0
+    while i < N {
+        assert(fields[i] < 256)
+        let shift: u32 = ((i%W)*8).downcast_truncate()
+        words[i/W] = words[i/W] | (fields[i] << shift)
+        i += 1
+    }
+    words
+}

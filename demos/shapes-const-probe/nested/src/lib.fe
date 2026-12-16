@@ -683,13 +683,17 @@ const STRIPE_PORTS: [u32; 160] = layout::scan_ports([1; 4])
 const MOVING_PORTS: [u32; 160] = layout::scan_ports(layout::SCAN[1].exits)
 
 // Affine maps modulo 2^16. m*x+b follows a*x+c giving (m*a, m*c+b).
-fn prefix_round(_ ports: [u32; 160], _ phase: u32, _ lane: u32, _ x: u32, _ y: u32) -> [u32; 4] {
+fn affine_value(_ phase: u32, _ x: u32, _ y: u32) -> u32 {
     let m = x & 65535
-    let value = if phase == 0 { m | (y << 16) } else {
+    if phase == 0 { m | (y << 16) } else {
         let linear = (m * (y & 65535)) & 65535
         let offset = m * (y >> 16) + (x >> 16)
         linear | (offset << 16)
     }
+}
+
+fn prefix_round(_ ports: [u32; 160], _ phase: u32, _ lane: u32, _ x: u32, _ y: u32) -> [u32; 4] {
+    let value = affine_value(phase,x,y)
     let at = (phase*32 + 2*(lane%16)) as usize
     let base = 2*(lane/16)*16
     let a: u32 = ports[at]
@@ -721,4 +725,63 @@ pub fn moving_ntt(_ phase: u32, _ lane: u32, _ x: u32, _ y: u32) -> [u32; 4] {
     let result = Pair { a, b }.fft(structure::F17U32::from_rep(16))
     let base = 16*(lane/8)
     [result.a.to_rep(), result.b.to_rep(), base+MOVING_NTT[at+2], base+MOVING_NTT[at+3]]
+}
+
+const FIXED_NTT: [u32; 128] = layout::transform_ports([0; 4],structure::stages<Bush<2>,4>())
+const PACKED_MOVING: [u32; 32] = layout::pack<128,4,32>(MOVING_NTT)
+const PACKED_FIXED: [u32; 32] = layout::pack<128,4,32>(FIXED_NTT)
+const PACKED_SCAN: [u32; 80] = layout::pack<160,2,80>(MOVING_PORTS)
+const PACKED_ADJ: [u32; 80] = layout::pack<160,2,80>(ADJ_PORTS)
+
+fn packed_pair(_ word: u32, _ lane: u32, _ x: u32, _ y: u32) -> [u32; 4] {
+    let a = structure::F17U32::from_rep(x) * structure::F17U32::from_rep(word & 255)
+    let b = structure::F17U32::from_rep(y) * structure::F17U32::from_rep((word >> 8) & 255)
+    let result = Pair { a, b }.fft(structure::F17U32::from_rep(16))
+    let base = 16*(lane/8)
+    [result.a.to_rep(), result.b.to_rep(), base+((word >> 16) & 255), base+(word >> 24)]
+}
+
+pub fn packed_ntt(_ phase: u32, _ lane: u32, _ x: u32, _ y: u32) -> [u32; 4] {
+    packed_pair(PACKED_MOVING[(phase*8+lane%8) as usize],lane,x,y)
+}
+
+pub fn fixed_ntt(_ phase: u32, _ lane: u32, _ x: u32, _ y: u32) -> [u32; 4] {
+    packed_pair(PACKED_FIXED[(phase*8+lane%8) as usize],lane,x,y)
+}
+
+fn packed_affine(_ word: u32, _ phase: u32, _ lane: u32, _ x: u32, _ y: u32) -> [u32; 4] {
+    let base = 32*(lane/16)
+    [affine_value(phase,x,y), 1, base+(word & 255), base+(word >> 8)]
+}
+
+pub fn packed_round(_ phase: u32, _ lane: u32, _ x: u32, _ y: u32) -> [u32; 4] {
+    packed_affine(PACKED_SCAN[(phase*16+lane%16) as usize],phase,lane,x,y)
+}
+
+pub fn fixed_round(_ phase: u32, _ lane: u32, _ x: u32, _ y: u32) -> [u32; 4] {
+    packed_affine(PACKED_ADJ[(phase*16+lane%16) as usize],phase,lane,x,y)
+}
+
+// Controls for repeated materialization of the same constant table.
+pub fn local_ntt(_ phase: u32, _ lane: u32, _ x: u32, _ y: u32) -> [u32; 4] {
+    let table = MOVING_NTT
+    let at = (32*phase + 4*(lane%8)) as usize
+    let a = structure::F17U32::from_rep(x) * structure::F17U32::from_rep(table[at])
+    let b = structure::F17U32::from_rep(y) * structure::F17U32::from_rep(table[at+1])
+    let result = Pair { a, b }.fft(structure::F17U32::from_rep(16))
+    let base = 16*(lane/8)
+    [result.a.to_rep(), result.b.to_rep(), base+table[at+2], base+table[at+3]]
+}
+
+fn table_pair(_ table: [u32; 128], _ phase: u32, _ lane: u32, _ x: u32, _ y: u32) -> [u32; 4] {
+    let at = (32*phase + 4*(lane%8)) as usize
+    let a = structure::F17U32::from_rep(x) * structure::F17U32::from_rep(table[at])
+    let b = structure::F17U32::from_rep(y) * structure::F17U32::from_rep(table[at+1])
+    let result = Pair { a, b }.fft(structure::F17U32::from_rep(16))
+    let base = 16*(lane/8)
+    [result.a.to_rep(), result.b.to_rep(), base+table[at+2], base+table[at+3]]
+}
+
+pub fn table_ntt(_ phase: u32, _ lane: u32, _ x: u32, _ y: u32) -> [u32; 4] {
+    table_pair(MOVING_NTT,phase,lane,x,y)
 }
