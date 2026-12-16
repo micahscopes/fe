@@ -127,10 +127,10 @@ async function checkRefusal(html){
         const frame=document.createElement('iframe')
         try{
             if(!html.includes(original))throw Error('missing injection point')
-            frame.srcdoc=html.replace('const budget=3*1024*1024','const budget=1500000').replace(original,()=>mutant).replace('host.GPUQueue_submit(device.queue,',
-                'window.submits=(window.submits||0)+1; host.GPUQueue_submit(device.queue,')
-                .replace('host.GPUQueue_writeBuffer(device.queue,buffer,offset,data)',
-                    '{window.uploads=(window.uploads||0)+1;host.GPUQueue_writeBuffer(device.queue,buffer,offset,data)}')
+            frame.srcdoc=html.replace('const budget=3*1024*1024','const budget=1500000').replace(original,()=>mutant).replace('host.GPUQueue_submit(host.GPUDevice_get_queue(device),',
+                'window.submits=(window.submits||0)+1; host.GPUQueue_submit(host.GPUDevice_get_queue(device),')
+                .replace('host.GPUQueue_writeBuffer(host.GPUDevice_get_queue(device),buffer,offset,data)',
+                    '{window.uploads=(window.uploads||0)+1;host.GPUQueue_writeBuffer(host.GPUDevice_get_queue(device),buffer,offset,data)}')
             document.body.append(frame)
             for(let t=0;t<100;t++){
                 await new Promise(resolve=>setTimeout(resolve,50))
@@ -158,7 +158,7 @@ async function tracePreview(html) {
     }
     inject('const bind=(pipeline,group,buffers)=>host.GPUDevice_createBindGroup(device,{',
         `const bound=new WeakMap(), writes=new WeakMap()
-        const write=device.queue.writeBuffer.bind(device.queue)
+        const write=host.GPUDevice_get_queue(device).writeBuffer.bind(host.GPUDevice_get_queue(device))
         const observe=(buffer,offset,data)=>{
             write(buffer,offset,data)
             if(data.length===1){
@@ -172,7 +172,7 @@ async function tracePreview(html) {
             return group
         }
         const bind=(pipeline,group,buffers)=>track({`)
-    inject('host.GPUQueue_writeBuffer(device.queue,buffer,offset,data)',
+    inject('host.GPUQueue_writeBuffer(host.GPUDevice_get_queue(device),buffer,offset,data)',
         '{sent.push([arena.indexOf(buffer),offset,data.byteLength,data.length===1?data[0]:null]);observe(buffer,offset,data)}')
     inject('const steps=[]','const steps=[], sent=[]')
     inject('const slots=[group,flags[id]]',`
@@ -278,7 +278,7 @@ async function checkCrossed(html){
             let release
             const both=new Promise(r=>release=r)
             window.submits=0`)
-            .replace('host.GPUQueue_submit(device.queue,', 'window.submits++;tickets.push(ticket);if(tickets.length===2)release();host.GPUQueue_submit(device.queue,')
+            .replace('host.GPUQueue_submit(host.GPUDevice_get_queue(device),', 'window.submits++;tickets.push(ticket);if(tickets.length===2)release();host.GPUQueue_submit(host.GPUDevice_get_queue(device),')
             .replace('await host.GPUBuffer_mapAsync(read,mode,offset,length)','await host.GPUBuffer_mapAsync(read,mode,offset,length);await both')
             .replace('queue_resolve(queueState,ticket,','queue_resolve(queueState,tickets.find(t=>t!==ticket),')
             .replace('host.GPUDevice_destroy(device)', 'window.retired=true;host.GPUDevice_destroy(device)')
@@ -339,7 +339,7 @@ async function checkCompilation(html){
                 .replace('pipeline=await compile(sources[source])\n            }finally',
                     'pipeline=await gated(source,slot)\n            }finally')
                 .replace('pending=fe.pipeline_reply','order.push(slot);if(slot)waiting[slot-1]();pending=fe.pipeline_reply')
-                .replace('host.GPUQueue_submit(device.queue,', 'window.sent=true;host.GPUQueue_submit(device.queue,')
+                .replace('host.GPUQueue_submit(host.GPUDevice_get_queue(device),', 'window.sent=true;host.GPUQueue_submit(host.GPUDevice_get_queue(device),')
                 .replace('host.GPUDevice_destroy(device)', 'window.atDestroy=order.join();host.GPUDevice_destroy(device)')
             document.body.append(frame)
             for(let t=0;t<240;t++){
@@ -360,10 +360,10 @@ async function checkCompilation(html){
 // boundary without destroying the desktop session's actual adapter.
 async function checkDevice(html){
     const cases=[
-        ['no adapter','await host.GPU_requestAdapter(navigator.gpu)','null','1',0,'No WebGPU adapter'],
+        ['no adapter','await host.GPU_requestAdapter(host.Navigator_get_gpu(navigator))','null','1',0,'No WebGPU adapter'],
         ['denied','await host.GPUAdapter_requestDevice(adapter)','await Promise.reject(Error("denied"))','12',0,'denied'],
         ['scope','host.GPUDevice_pushErrorScope(device,\'validation\')','(()=>{throw Error("scope")})()','1236',0,'scope'],
-        ['loss','device.lost.then','window.lose=info=>{loss=Error("WebGPU device lost. "+info.message)};device.lost.then',
+        ['loss','host.GPUDevice_get_lost(device).then','window.lose=info=>{loss=Error("WebGPU device lost. "+info.message)};host.GPUDevice_get_lost(device).then',
             '123456',1,'WebGPU device lost. test'],
         ['validation','const error=await host.GPUDevice_popErrorScope(device)','await host.GPUDevice_popErrorScope(device);const error=Error("validation failed")',
             '123456',86,'validation failed'],
@@ -379,7 +379,7 @@ async function checkDevice(html){
             let src=html.replace(original,()=>mutation)
                 .replace('let adapter,device','window.ops="";window.sent=0;window.releases=0;let adapter,device')
                 .replace('switch(state&255)','window.ops+=String(state&255);switch(state&255)')
-                .replace('host.GPUQueue_submit(device.queue,', 'window.sent++;host.GPUQueue_submit(device.queue,')
+                .replace('host.GPUQueue_submit(host.GPUDevice_get_queue(device),', 'window.sent++;host.GPUQueue_submit(host.GPUDevice_get_queue(device),')
                 .replaceAll('host.GPUDevice_destroy(device)', 'void (window.releases++,host.GPUDevice_destroy(device))')
                 .replace('const budget=3*1024*1024','const budget=1500000')
             if(name==='loss')src=src.replace('await host.GPUBuffer_mapAsync(read,mode,offset,length)',
@@ -436,7 +436,7 @@ async function checkRelease(html) {
 // Instrument only the generated method wrappers in a disposable frame.
 async function checkCatalogHost(html){
     const instrumented=html.replace('const host={','window.hits={};const host={')
-        .replace(/(GPU\w+):\(self,\.\.\.args\)=>\{/g,'$&window.hits.$1=(window.hits.$1||0)+1;')
+        .replace(/((?:GPU|Navigator)\w+):\(self,\.\.\.args\)=>\{/g,'$&window.hits.$1=(window.hits.$1||0)+1;')
     const frame=document.createElement('iframe')
     try {
         frame.srcdoc=instrumented
@@ -449,10 +449,42 @@ async function checkCatalogHost(html){
                 throw Error(doc.querySelector('#status').textContent)
         }
         const hits=frame.contentWindow.hits
-        if(!frame.contentDocument.querySelector('footer')||Object.keys(hits).length!==25||
+        if(!frame.contentDocument.querySelector('footer')||Object.keys(hits).length!==29||
+           hits.Navigator_get_gpu!==1||hits.GPUDevice_get_lost!==1||
+           hits.GPUBuffer_get_size!==396||!hits.GPUDevice_get_queue||
            hits.GPUQueue_submit!==86||hits.GPUComputePassEncoder_dispatchWorkgroups!==86||
            hits.GPUCommandEncoder_copyBufferToBuffer!==198||hits.GPUBuffer_destroy!==30||
            hits.GPUDevice_destroy!==1)throw Error('Incomplete generated host replay')
         return hits
+    } finally {frame.remove()}
+}
+
+// Exercise the error-only getter using a separate disposable device.
+// Do not disturb any device used by the surrounding page.
+async function checkCatalogLoss(html) {
+    const frame=document.createElement('iframe')
+    try {
+        frame.srcdoc=html.replace('const assets=', 'window.testHost=host;const assets=')
+            .replace(/(window\.testHost=host;)[\s\S]*?<\/script>/,'$1</script>')
+        document.body.append(frame)
+        const w=frame.contentWindow
+        for(let i=0;i<100&&!w.testHost;i++)await new Promise(r=>setTimeout(r,20))
+        const host=w.testHost
+        const adapter=await host.GPU_requestAdapter(host.Navigator_get_gpu(w.navigator))
+        const device=await host.GPUAdapter_requestDevice(adapter)
+        const lost=host.GPUDevice_get_lost(device)
+        host.GPUDevice_destroy(device)
+        const info=await lost
+        const message=host.GPUDeviceLostInfo_get_message(info)
+        if(typeof message!=='string'||message!==info.message||info.reason!=='destroyed')
+            throw Error('Incorrect loss getter')
+        for(const [name,wrong] of [['GPUDeviceLostInfo_get_message',{message}],
+            ['Navigator_get_gpu',{}],['GPUDevice_get_lost',adapter],
+            ['GPUDevice_get_queue',adapter],['GPUBuffer_get_size',{size:64}]]){
+            let rejected=false
+            try {await host[name](wrong)} catch(e){rejected=e instanceof w.TypeError}
+            if(!rejected)throw Error('Missing receiver check for '+name)
+        }
+        return {reason:info.reason,rejected:5}
     } finally {frame.remove()}
 }

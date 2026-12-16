@@ -20,10 +20,10 @@ replace('let queueState=base',`
     const times=host.GPUDevice_createBuffer(device,{size:16,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST})
     let queueState=base`)
 replace('host.GPUCommandEncoder_beginComputePass(encoder)', 'host.GPUCommandEncoder_beginComputePass(encoder,{timestampWrites:{querySet,beginningOfPassWriteIndex:0,endOfPassWriteIndex:1}})')
-replace('host.GPUQueue_submit(device.queue,[host.GPUCommandEncoder_finish(encoder)])',`
+replace('host.GPUQueue_submit(host.GPUDevice_get_queue(device),[host.GPUCommandEncoder_finish(encoder)])',`
     encoder.resolveQuerySet(querySet,0,2,resolve,0)
     host.GPUCommandEncoder_copyBufferToBuffer(encoder,resolve,0,times,0,16)
-    host.GPUQueue_submit(device.queue,[host.GPUCommandEncoder_finish(encoder)])`)
+    host.GPUQueue_submit(host.GPUDevice_get_queue(device),[host.GPUCommandEncoder_finish(encoder)])`)
 replace('await host.GPUBuffer_mapAsync(read,mode,offset,length)',`
     await Promise.all([host.GPUBuffer_mapAsync(read,mode,offset,length),times.mapAsync(GPUMapMode.READ)])
     const [start,end]=new BigUint64Array(times.getMappedRange())

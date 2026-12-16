@@ -29,13 +29,13 @@ async function runProfiles(assets,options) {
             try{
                 switch(state&255){
                 case 1:
-                    adapter=await host.GPU_requestAdapter(navigator.gpu)
+                    adapter=await host.GPU_requestAdapter(host.Navigator_get_gpu(navigator))
                     if(!adapter)throw Error('No WebGPU adapter available.')
                     break
                 case 2:
                     device=await host.GPUAdapter_requestDevice(adapter)
-                    device.lost.then(info=>{
-                        if(!released)loss=Error('WebGPU device lost. '+info.message)
+                    host.GPUDevice_get_lost(device).then(info=>{
+                        if(!released)loss=Error('WebGPU device lost. '+host.GPUDeviceLostInfo_get_message(info))
                     })
                     break
                 case 3: host.GPUDevice_pushErrorScope(device,'validation');break
@@ -253,10 +253,10 @@ async function runProfiles(assets,options) {
                     const [src,from,dst,to,length]=words.slice(pc,pc+5)
                     const source=arena[src]
                     if(source!==(pc===0?status:result)||arena[dst]!==read||to!==cursor||
-                        length!==(pc<10?4:bytes)||from%4||from+length>source.size||
+                        length!==(pc<10?4:bytes)||from%4||from+length>host.GPUBuffer_get_size(source)||
                         (pc===0&&from!==0)||(pc===10&&from!==(destination===2?size+4:0))||
                         (pc===5&&from!==(destination===2?0:size))||
-                        to+length>read.size)throw Error('Invalid copy range.')
+                        to+length>host.GPUBuffer_get_size(read))throw Error('Invalid copy range.')
                     host.GPUCommandEncoder_copyBufferToBuffer(encoder,source,from,read,to,length)
                     cursor+=length
                 }
@@ -268,7 +268,7 @@ async function runProfiles(assets,options) {
                     throw Error('Invalid queue request.')
                 queueState=ticket
                 live()
-                host.GPUQueue_submit(device.queue,[host.GPUCommandEncoder_finish(encoder)])
+                host.GPUQueue_submit(host.GPUDevice_get_queue(device),[host.GPUCommandEncoder_finish(encoder)])
                 await host.GPUBuffer_mapAsync(read,mode,offset,length)
                 let fault=0xffffffff,sentinel=0,verified=0
                 try{
@@ -334,7 +334,7 @@ async function runProfiles(assets,options) {
                         item.data=Uint32Array.from(words)
                     }
                 }
-                for(const {buffer,offset,data} of batch)host.GPUQueue_writeBuffer(device.queue,buffer,offset,data)
+                for(const {buffer,offset,data} of batch)host.GPUQueue_writeBuffer(host.GPUDevice_get_queue(device),buffer,offset,data)
             }
             const steps=[]
             let schedule=0, previous={fault:0,sentinel:guard}

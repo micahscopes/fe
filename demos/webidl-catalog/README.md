@@ -68,7 +68,7 @@ absolute demos/shapes-const-probe/compact directory.
 
 ```sh
 export LC_ALL=C
-for i in GPU GPUAdapter GPUDevice GPUQueue GPUBuffer GPUComputePipeline GPUCommandEncoder GPUComputePassEncoder
+for i in Navigator GPU GPUAdapter GPUDevice GPUDeviceLostInfo GPUQueue GPUBuffer GPUComputePipeline GPUCommandEncoder GPUComputePassEncoder
 do
     ./catalog --surface "$i" idl/*.idl >"$i.tsv" || exit 1
 done
@@ -77,14 +77,18 @@ cmp gpu-host.js "$COMPACT/gpu-host.js"
 ```
 
 Fe resolves member spans. WebIDL2 decodes signatures. The generator reads
-explicit host calls in launch.js, writes the 25 requested wrappers
+explicit host calls in launch.js, writes the 25 method wrappers and five readonly getters
 and records their overloads in gpu-host.js.json. The standard preview
 bundles the checked-in gpu-host.js directly. No client rewriting occurs.
 Removing the binding mixin from the compute pass surface must fail
 generation at setBindGroup.
-Browser overload conversion and exception handling still apply. Properties,
-dictionary construction, promises and scheduling remain in the client.
+Browser overload conversion and exception handling still apply. The client still
+constructs dictionaries and sequences asynchronous replies.
 
 Load compact/check-preview.js in a secure WebGPU browser context and pass
 the hosted HTML string to checkPreview and checkCatalogHost separately.
 The latter counts calls in a disposable frame for the current five profiles.
+
+checkCatalogLoss uses a disposable device to exercise the loss message
+getter and checks rejection of wrong receivers for all five getters.
+The promise-valued lost getter can report the error asynchronously.
