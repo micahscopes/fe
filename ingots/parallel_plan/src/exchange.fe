@@ -1,0 +1,84 @@
+//! Within a workgroup each round publishes one page, then gathers from it.
+//! A page includes data and the corresponding failure flags. At the next
+//! boundary, other lanes may still be gathering from the previous page.
+use core::Copy
+use super::{cheapest, measured_offer}
+
+pub struct Storage {
+    pub rounds: u32,
+    pub pages: u32,
+    pub bytes: u64,
+}
+
+impl Copy for Storage {}
+
+impl Storage {
+    pub const fn page(self, _ round: u32) -> u32 {
+        assert(round < self.rounds)
+        round % self.pages
+    }
+
+    pub const fn wait_after_read(self, _ round: u32) -> bool {
+        assert(round < self.rounds)
+        self.pages == 1 && round + 1 < self.rounds
+    }
+
+    pub const fn barriers(self) -> u64 {
+        let n = self.rounds as u64
+        if self.pages == 1 { n + (n - 1) } else { n }
+    }
+}
+
+// One page requires a separate reuse boundary. With two pages the
+// next publication barrier already separates every pair of uses.
+// More pages cannot remove the cross-lane publication dependency.
+pub const fn storage(_ rounds: u32, _ bytes_per_page: u32, _ pages: u32) -> Storage {
+    assert(rounds > 0 && bytes_per_page > 0)
+    assert(pages == 1 || pages == 2)
+    Storage { rounds, pages, bytes: (pages as u64) * (bytes_per_page as u64) }
+}
+
+// Return both witnesses to the caller. A parent can impose an additional
+// footprint budget before selecting among measurements of its own cover.
+pub const fn options(_ rounds: u32, _ bytes_per_page: u32) -> [Storage; 2] {
+    [storage(rounds,bytes_per_page,1), storage(rounds,bytes_per_page,2)]
+}
+
+pub const fn choose(_ menu: [Storage; 2], _ limit: u64, _ ns: [u32; 2]) -> usize {
+    cheapest(2, |i: usize| {
+        if menu[i].bytes <= limit { measured_offer(ns[i]) }
+        else { measured_offer(0) }
+    })
+}
+
+const MENU: [Storage; 2] = options(7,2064)
+static_assert(MENU[0].barriers() == 13 && MENU[1].barriers() == 7)
+static_assert(choose(MENU,4127,[10,8]) == 0)
+static_assert(choose(MENU,4128,[10,8]) == 1)
+static_assert(choose(MENU,4128,[8,8]) == 0)
+static_assert(choose(MENU,2063,[10,8]) == 2)
+static_assert(choose(MENU,4128,[0,0]) == 2)
+
+#[test]
+fn page_lifetimes() {
+    var n: u32 = 1
+    while n <= 32 {
+        let menu = options(n,516)
+        for k in 0..2 {
+            let s = menu[k]
+            var read_at: [u64; 2] = [0; 2]
+            var epoch: u64 = 0
+            var i: u32 = 0
+            while i < n {
+                let p = s.page(i) as usize
+                if i >= s.pages { assert(read_at[p] < epoch) }
+                epoch += 1
+                read_at[p] = epoch
+                if s.wait_after_read(i) { epoch += 1 }
+                i += 1
+            }
+            assert(epoch == s.barriers())
+        }
+        n += 1
+    }
+}

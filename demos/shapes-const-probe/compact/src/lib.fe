@@ -2979,3 +2979,30 @@ fn subgroup_loads() {
     check_loads<7>(INPUT4)
     check_loads<8>(INPUT8)
 }
+
+// Whole-tile options for the seven-round cooperative child. A word of
+// fault state belongs to each tile on each page. Keep both witnesses
+// until the parent supplies its workgroup budget and measured prices.
+const DIGIT_STORAGE: [parallel_plan::exchange::Storage; 2] =
+    parallel_plan::exchange::options(7,4*(128+1)*4)
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn digit_page(_ form: u32, _ round: u32) -> u32 {
+    assert(form < 2 && round < 7)
+    DIGIT_STORAGE[form as usize].page(round)
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn digit_reuse_barrier(_ form: u32, _ round: u32) -> u32 {
+    assert(form < 2 && round < 7)
+    if DIGIT_STORAGE[form as usize].wait_after_read(round) { 1 } else { 0 }
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn digit_shared_bytes(_ form: u32) -> u32 {
+    assert(form < 2)
+    DIGIT_STORAGE[form as usize].bytes.downcast_truncate()
+}
