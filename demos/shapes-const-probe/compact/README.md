@@ -871,3 +871,39 @@ A GPU realization must preserve fault reporting and suppress publication
 for the entire failed workgroup, even when one invocation owns several
 butterflies. An observed intermediate layer also needs an explicit
 publication or a break in the pair.
+
+### Attributing the 4M gap
+
+Run `resident SHADERS trace-native poll > trace.log`, then
+`python3 trace_native.py SHADERS trace.log`. The script cross-checks the
+private layer fields against the cooperative phase masks and checks the
+timestamp sums against each timed run. It counts power-zero operands
+in the active 72724 path assuming the normal root table. It does not
+count instructions retired by hardware.
+
+On the RTX 5090 the ten timed medians in µs were as follows.
+
+| First layer | Width | Pass | Preceding gap |
+| --- | ---: | ---: | ---: |
+| 0 | 7 | 98.736 | 0 |
+| 7 | 2 | 42.848 | 17.040 |
+| 9 | 7 | 96.896 | 11.728 |
+| 16 | 2 | 42.000 | 16.032 |
+| 18 | 4 | 44.144 | 13.664 |
+
+Median totals were 324.656 µs inside passes and 58.464 µs between
+them over a 382.752 µs span. Medians need not add. The gaps include
+parameter copies, dependencies and timestamp overhead. The separate
+two-timestamp run measured 376.368 µs. These are native Vulkan runs.
+No browser is involved.
+
+Of 92,274,688 factors, 50,331,647 are unity. For each layer the low
+and high fields are disjoint, their product is below N and either
+zero field suffices. Count the union by inclusion-exclusion. Neither
+private pair at layer 7 or 16 reaches the leading-pair specialization.
+The hot tile loads two factors and performs two Montgomery products
+per butterfly. A CTFE specialization can remove statically known
+identities given a guaranteed root table. Arbitrary table contents,
+bounds failures and observable intermediate outputs need separate
+treatment. Lane-varying tests may diverge. This count is an opportunity
+bound, not a prediction of speedup.

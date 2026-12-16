@@ -38,8 +38,8 @@ fn main() {
     // Diagnostic only. Active polling trades CPU for readback latency.
     let poll = std::env::args().nth(3).as_deref() == Some("poll");
     let winner = mode == "winner";
-    let trace = mode == "trace-shapes";
-    let trial = if trace {
+    let trace = matches!(mode.as_str(), "trace-shapes" | "trace-native");
+    let trial = if mode == "trace-shapes" {
         Some(0)
     } else {
         mode.strip_prefix("validate-")
@@ -47,7 +47,10 @@ fn main() {
     };
     let shapes = trial.is_some() || matches!(mode.as_str(), "shapes" | "price-shapes");
     let sweep = matches!(mode.as_str(), "sweep22" | "sweep22-reverse");
-    let native = sweep || winner || shapes || matches!(mode.as_str(), "native" | "native-reverse");
+    let native = sweep
+        || winner
+        || shapes
+        || matches!(mode.as_str(), "native" | "native-reverse" | "trace-native");
     let reverse = matches!(
         mode.as_str(),
         "cooperative-reverse" | "native-reverse" | "sweep22-reverse"
