@@ -3,9 +3,12 @@
     const current=()=>stack.at(-1)
     let revision=0n, running=false, closed=false
     const active=token=>camera.orbit_is_current(revision,token)
-    const target=()=>Math.ceil(canvas.getBoundingClientRect().width*devicePixelRatio)
+    // CSS transforms preview gestures. They must never change the render grid.
+    const target=()=>Math.ceil(parseFloat(getComputedStyle(canvas).width)*devicePixelRatio)
+    let lastLevel=orbit.level(current(),target())
     async function render(view,token){
         const final=orbit.level(view,target())
+        lastLevel=final
         const label='2^'+(view[3]-8)+'× · '
         const transition=orbit.transition(token,()=>revision)
         try {
@@ -108,8 +111,8 @@
     },inputWords)
     back.onclick=()=>{if(stack.length>1)stack.pop();requestFrame()}
     reset.onclick=()=>{stack.length=1;requestFrame()}
-    let lastLevel=orbit.level(current(),target())
     const resize=new ResizeObserver(()=>{
+        if(closed)return
         const level=orbit.level(current(),target())
         if(level!==lastLevel){lastLevel=level;requestFrame()}
     })
