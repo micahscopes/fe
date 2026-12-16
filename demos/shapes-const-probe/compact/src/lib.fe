@@ -757,7 +757,53 @@ const fn browser_choice(_ prices: [[u32; 10]; 3], _ limit: usize) -> BrowserChoi
         visible: packed_steps(BROWSER_GAP, at_layer<16>(1, SNAPSHOT), true, prices[best]),
     }
 }
+// Private intermediates have canonical addresses. Any exchange may
+// independently take the cheapest legal implementation at its start.
+// This is exact for additive prices and a layout-independent gap.
+const fn flexible_prices(_ rows: [[u32; 10]; 3], _ limit: usize) -> [u32; 10] {
+    assert(limit >= 64)
+    var best = rows[0]
+    var level: usize = 1
+    while level < 3 && (64 << level) <= limit {
+        var i: usize = 0
+        while i < 10 {
+            let price = rows[level][i]
+            if price != 0 && (best[i] == 0 || price < best[i]) { best[i] = price }
+            i += 1
+        }
+        level += 1
+    }
+    best
+}
+
+const fn flexible_browser(_ limit: usize, _ visible: bool) -> NativePlan {
+    let readers = if visible { at_layer<16>(1, SNAPSHOT) } else { [UNUSED; 16] }
+    packed_steps(BROWSER_GAP, readers, true, flexible_prices(TILE_COSTS, limit))
+}
+
+// Only share the pipeline if each reader contract still attains its
+// independent minimum. A changed calibration must recheck this equality.
 const WEB_CHOICE: BrowserChoice = browser_choice(TILE_COSTS, 256)
+static_assert(WEB_CHOICE.hidden.work == flexible_browser(256, false).work)
+static_assert(WEB_CHOICE.visible.work == flexible_browser(256, true).work)
+
+#[test]
+fn browser_layout_law() {
+    let one = flexible_prices(TILE_COSTS, 64)
+    let two = flexible_prices(TILE_COSTS, 128)
+    let four = flexible_prices(TILE_COSTS, 256)
+    for i in 0..10 {
+        assert(one[i] == TILE_COSTS[0][i])
+        assert(two[i] <= one[i] && four[i] <= two[i])
+    }
+    // Under a tighter limit the shared pipeline costs real work.
+    let common = browser_choice(TILE_COSTS, 128)
+    let independent = flexible_browser(128, false).work + flexible_browser(128, true).work
+    assert(independent < common.hidden.work + common.visible.work)
+    let missing = flexible_prices([[0; 10], [3; 10], [0; 10]], 256)
+    assert(missing[0] == 3 && missing[9] == 3)
+}
+
 const WEB_TILES: u32 = WEB_CHOICE.tiles
 const COOPERATIVE_PLAN: NativePlan = WEB_CHOICE.hidden
 const COOPERATIVE: u32 = COOPERATIVE_PLAN.word

@@ -59,6 +59,14 @@ function scalingInputs(n) {
     return {inputs:[edit,ones],wants:[dense,dc]}
 }
 
+function variedInputs(n) {
+    return [
+        Uint32Array.from({length:n},(_,i)=>Math.imul(i+1,2654435761)>>>0),
+        Uint32Array.from({length:n},(_,i)=>i===n-3?1:0),
+        Uint32Array.from({length:n},(_,i)=>[0,1,2013265920,2013265921,4294967295][i%5]),
+    ]
+}
+
 async function check(shaders, n, repeats, scaling=false, resident=false, request=null, digitShader=null) {
     if (request && (scaling || repeats!==0 || request.input.length!==n || Object.keys(shaders).length!==1))
         throw Error('one transform required per worker request')
@@ -94,11 +102,12 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
             let layer=command
             const mode=name.split('@')[1]
             const layout=name.split('@')[0]
-            const cached=['cached','cached2','cached4'].includes(layout)
+            const pair=/^pair([124])([124])$/.exec(layout)
+            const cached=!!pair || ['cached','cached2','cached4'].includes(layout)
             const tiles=layout==='cached4'?4:layout==='cached2'?2:1
             const cooperative=cached || name.startsWith('digit@')
             const tileSource=typeof digitShader==='string' ? (cached?null:digitShader) :
-                digitShader?.[cached?layout:'digit']
+                digitShader?.[pair?'cached':cached?layout:'digit']
             const calibration=cached && /^s[1247]+$/.test(mode)
             if(cooperative && (!resident || !tileSource || n!==65536 || (!calibration && !['measured','exposed'].includes(mode))))
                 throw Error('invalid exchange profile')
@@ -172,30 +181,37 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                 position+=width
                 return {begin,width}
             })
-            let digit
             if(cooperative) {
                 if(!sequence.includes(7)) throw Error('exchange never selected')
-                const before=performance.now()
-                const module=device.createShaderModule({code:tileSource})
-                const tile=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'main'}})
-                log.compileMs[name]+=performance.now()-before
-                const bind=(index,bs)=>device.createBindGroup({
-                    layout:tile.getBindGroupLayout(index),
-                    entries:bs.map((buffer,binding)=>({binding,resource:{buffer}})),
-                })
-                digit={tiles,pipeline:tile,statusGroup:bind(1,[status]),
-                    groups:[bind(0,[data[0],data[1],layer]),bind(0,[data[1],data[0],layer])]}
+                const exchanges=steps.filter(step=>step.width===7)
+                if(pair && exchanges.length!==2) throw Error('expected two exchanges')
+                const compiled=new Map()
+                for(const [i,step] of exchanges.entries()) {
+                    const count=pair?Number(pair[i+1]):tiles
+                    if(!compiled.has(count)) {
+                        const source=pair?digitShader[count===1?'cached':'cached'+count]:tileSource
+                        if(!source) throw Error('missing exchange shader')
+                        const before=performance.now()
+                        const module=device.createShaderModule({code:source})
+                        const tile=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'main'}})
+                        log.compileMs[name]+=performance.now()-before
+                        const bind=(index,bs)=>device.createBindGroup({
+                            layout:tile.getBindGroupLayout(index),
+                            entries:bs.map((buffer,binding)=>({binding,resource:{buffer}})),
+                        })
+                        compiled.set(count,{tiles:count,pipeline:tile,statusGroup:bind(1,[status]),
+                            groups:[bind(0,[data[0],data[1],layer]),bind(0,[data[1],data[0],layer])]})
+                    }
+                    step.digit=compiled.get(count)
+                }
+                if(pair) log.setup[name].counts=exchanges.map(step=>step.digit.tiles)
             }
-            programs.push({pipeline,statusGroup,layer,steps,sequence,digit,
+            programs.push({pipeline,statusGroup,layer,steps,sequence,
                 groups:[group(0,[data[0],data[1],layer]),group(0,[data[1],data[0],layer])]})
         }
         const guard = 0xdeadbeef
         const seed = new Uint32Array(n+1).fill(guard)
-        const inputs = request ? [request.input] : scaling ? [] : [
-            Uint32Array.from({length:n},(_,i)=>Math.imul(i+1,2654435761)>>>0),
-            Uint32Array.from({length:n},(_,i)=>i===n-3?1:0),
-            Uint32Array.from({length:n},(_,i)=>[0,1,2013265920,2013265921,4294967295][i%5]),
-        ]
+        const inputs = request ? [request.input] : scaling ? [] : variedInputs(n)
         const wants=request ? [] : inputs.map(reference)
         if(scaling) {
             const vectors=scalingInputs(n)
@@ -207,7 +223,7 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
             const index=scaling?Math.min(1,round):round%inputs.length
             for(let j=0;j<names.length;j++) {
                 const i=(round+j)%names.length,name=names[i]
-                const {layer,steps,sequence,digit}=programs[i]
+                const {layer,steps,sequence}=programs[i]
                 const start=performance.now()
                 device.queue.writeBuffer(data[0],0,seed)
                 device.queue.writeBuffer(data[0],0,inputs[index])
@@ -218,7 +234,7 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                     const enc=device.createCommandEncoder()
                     for(let k=0;k<batch;k++) {
                         const step=first+k
-                        const {begin,width}=steps[step]
+                        const {begin,width,digit}=steps[step]
                         enc.copyBufferToBuffer(layers,4*begin,layer,0,4)
                         if(sequence && width!==7) enc.copyBufferToBuffer(layers,4*(depth+width),layer,bytes,4)
                         enc.clearBuffer(status)
@@ -297,4 +313,14 @@ async function calibrateLayouts(kernel, layouts, offset) {
     }
     const r=await check(entries,65536,15,false,true,null,layouts)
     return [r.vendor,r.architecture,r.samples.filter(s=>s.round).map(s=>[s.name,s.passNs,s.spanNs-s.ns])]
+}
+
+// Two independent exchange choices on Fe's selected cover.
+async function compareTiles(b65536, layouts, mode, reverse=false) {
+    if(!['measured','exposed'].includes(mode)) throw Error('unknown reader')
+    const names=['11','12','14','21','22','24','41','42','44'].map(x=>'pair'+x+'@'+mode)
+    if(reverse) names.reverse()
+    const r=await check(Object.fromEntries(names.map(n=>[n,b65536])),65536,27,false,true,null,layouts)
+    return [r.vendor,r.architecture,r.setup,
+        r.samples.filter(s=>s.round).map(s=>[names.indexOf(s.name),s.round,s.ns,s.spanNs,s.ms])]
 }

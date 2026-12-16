@@ -288,3 +288,40 @@ theorem joint (x y : Nat) (px : Path (edge hidden) 0 16 x)
 #print axioms joint
 end layout${2**i}`)
 }
+
+// A path may choose a different pipeline at every edge. One potential
+// must satisfy the Bellman inequalities for all three physical layouts.
+const flexible=layouts[0].map((_,i)=>Math.min(...layouts.map(row=>row[i]).filter(Boolean)))
+for(const visible of [false,true]){
+    const key=visible?'visible':'hidden', entry=visible?'cached_visible':'cached_private'
+    const v=lowerBounds(costsFor(flexible),gapNs,visible)
+    const target=visible?b:a
+    assert.equal(v[0],target)
+    console.log(`namespace mixed_${key}
+def dual : List Nat := ${lean(v)}
+def allowed (i j c : Nat) :=
+  edge layout1.${key} i j c ∨ edge layout2.${key} i j c ∨ edge layout4.${key} i j c
+
+theorem boundAll : ∀ i j c, allowed i j c → value dual i ≤ c + value dual j := by
+  have h1 : lower layout1.${key} dual = true := by decide +kernel
+  have h2 : lower layout2.${key} dual = true := by decide +kernel
+  have h4 : lower layout4.${key} dual = true := by decide +kernel
+  intro i j c h
+  rcases h with h|h|h
+  · exact bound h1 i j c h
+  · exact bound h2 i j c h
+  · exact bound h4 i j c h
+
+theorem lowerAll {i j c : Nat} (terminal : value dual j = 0)
+    (path : Path allowed i j c) : value dual i ≤ c := by
+  induction path with
+  | done i => exact Nat.le_of_eq terminal
+  | step h _ ih =>
+    exact Nat.le_trans (boundAll _ _ _ h) (Nat.add_le_add_left (ih terminal) _)
+
+theorem best (c : Nat) (path : Path allowed 0 16 c) :
+    Path (edge ${entry}.prices) 0 16 ${target} ∧ ${target} ≤ c :=
+  ⟨${entry}.best.1, lowerAll rfl path⟩
+#print axioms best
+end mixed_${key}`)
+}

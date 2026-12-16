@@ -1,5 +1,5 @@
 import Readers
--- Wasm 245bb82f2081a24b801feb21ee732c6965d0e6998267b5beb3f793b891d437c9 receipt 71ed0f39b9b8fef38ae6dd6f83f424ce8666c87bebeec337d90d3f30fded2e81 Fe source 8eb38b6705f02d82fa709f455dfc2d71a2cfcf6bba0ea52f2ee4f1a92322e977
+-- Wasm 245bb82f2081a24b801feb21ee732c6965d0e6998267b5beb3f793b891d437c9 receipt 71ed0f39b9b8fef38ae6dd6f83f424ce8666c87bebeec337d90d3f30fded2e81 Fe source 80359592d41c1c8ada0657c117093e7e7539079cda933176f016c25a4326c4fe
 open Readers Readers.Certificate
 set_option maxHeartbeats 4000000
 namespace cached_private
@@ -127,3 +127,57 @@ theorem joint (x y : Nat) (px : Path (edge hidden) 0 16 x)
       (Nat.add_le_add (alternative hx rfl px) (alternative hy rfl py))⟩
 #print axioms joint
 end layout4
+namespace mixed_hidden
+def dual : List Nat := [298003,291951,251493,317462,291413,247829,223785,180161,157517,111328,182186,157139,113515,88268,44684,20639,0]
+def allowed (i j c : Nat) :=
+  edge layout1.hidden i j c ∨ edge layout2.hidden i j c ∨ edge layout4.hidden i j c
+
+theorem boundAll : ∀ i j c, allowed i j c → value dual i ≤ c + value dual j := by
+  have h1 : lower layout1.hidden dual = true := by decide +kernel
+  have h2 : lower layout2.hidden dual = true := by decide +kernel
+  have h4 : lower layout4.hidden dual = true := by decide +kernel
+  intro i j c h
+  rcases h with h|h|h
+  · exact bound h1 i j c h
+  · exact bound h2 i j c h
+  · exact bound h4 i j c h
+
+theorem lowerAll {i j c : Nat} (terminal : value dual j = 0)
+    (path : Path allowed i j c) : value dual i ≤ c := by
+  induction path with
+  | done i => exact Nat.le_of_eq terminal
+  | step h _ ih =>
+    exact Nat.le_trans (boundAll _ _ _ h) (Nat.add_le_add_left (ih terminal) _)
+
+theorem best (c : Nat) (path : Path allowed 0 16 c) :
+    Path (edge cached_private.prices) 0 16 298003 ∧ 298003 ≤ c :=
+  ⟨cached_private.best.1, lowerAll rfl path⟩
+#print axioms best
+end mixed_hidden
+namespace mixed_visible
+def dual : List Nat := [337498,291951,251493,317462,291413,247829,223785,180161,157517,111328,182186,157139,113515,88268,44684,20639,0]
+def allowed (i j c : Nat) :=
+  edge layout1.visible i j c ∨ edge layout2.visible i j c ∨ edge layout4.visible i j c
+
+theorem boundAll : ∀ i j c, allowed i j c → value dual i ≤ c + value dual j := by
+  have h1 : lower layout1.visible dual = true := by decide +kernel
+  have h2 : lower layout2.visible dual = true := by decide +kernel
+  have h4 : lower layout4.visible dual = true := by decide +kernel
+  intro i j c h
+  rcases h with h|h|h
+  · exact bound h1 i j c h
+  · exact bound h2 i j c h
+  · exact bound h4 i j c h
+
+theorem lowerAll {i j c : Nat} (terminal : value dual j = 0)
+    (path : Path allowed i j c) : value dual i ≤ c := by
+  induction path with
+  | done i => exact Nat.le_of_eq terminal
+  | step h _ ih =>
+    exact Nat.le_trans (boundAll _ _ _ h) (Nat.add_le_add_left (ih terminal) _)
+
+theorem best (c : Nat) (path : Path allowed 0 16 c) :
+    Path (edge cached_visible.prices) 0 16 337498 ∧ 337498 ≤ c :=
+  ⟨cached_visible.best.1, lowerAll rfl path⟩
+#print axioms best
+end mixed_visible

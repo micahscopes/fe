@@ -505,3 +505,56 @@ and the price table. Lean checks that the chosen indices minimize
 the finite lists of recorded times separately in each direction.
 The Python trace extraction is trusted. This is neither a proof of
 universal performance nor a proof of the shader arithmetic.
+
+## Browser comparison on the Radeon 780M
+
+Chromium reported AMD RDNA 3. Each trial transforms one 65,536-word
+BabyBear vector forward in natural order. The timer runs from the
+first input copy through a JavaScript-readable result view. No extra
+copy to retain that view is charged on either side. Setup, compilation,
+reference computation and verification are outside the timed region.
+Fe includes command encoding, transfers, GPU execution, timestamp and
+fault readback, and mapping. Plonky3 includes conversion to and from
+the field representation and allocation inside the Rust wrapper.
+Every output word was checked against a BigInt reference.
+
+| Implementation | Median ms |
+| --- | ---: |
+| Fe WebGPU, 2,7,7 | 3.50 |
+| Plonky3 Radix2Bowers | 4.35 |
+| Plonky3 Radix2Dit | 5.70 |
+| Plonky3 Radix2DFTSmallBatch | 5.80 |
+| Plonky3 Radix2DitParallel | 7.70 |
+
+The four Plonky3 0.8.0 algorithms ran single-threaded with Wasm SIMD
+enabled, including the parallel algorithm. No thread pool was used.
+Fe's median GPU span was 291.667 µs, including inter-pass gaps.
+That figure excludes host transfers. Across the four blocks the
+Bowers medians ranged from 3.70 to 5.30 ms and Fe from 2.90 to
+3.75 ms. Interpret the pooled 1.24× ratio as a device-specific result.
+
+Build plonky3/Cargo.toml with cargo build --locked --profile test-release
+--target wasm32-unknown-unknown and RUSTFLAGS="-C target-feature=+simd128".
+Load check.js and plonky3/measure.js. Call compareBrowser twice with
+base64 shape_control.wasm, b65536.wgsl and cached4.wgsl as strings,
+with reverse false then true. Each block after warmup rotates 24 trials
+over dense, impulse and boundary inputs. Pool 96 trials per method.
+
+## Browser layout comparison
+
+Call compareTiles with b65536.wgsl, an object containing cached,
+cached2 and cached4 shader strings, and measured or exposed. Run each
+order with reverse false then true. Both profiles selected four tiles
+for both exchanges in the independent sweep, with 27 timed runs per
+candidate in each order. Median GPU spans for that pair were
+292.1 and 292.2 µs for the ordinary profile and 347.2 and 346.1 µs
+for the profile that also reads back layer one. The ordinary cover
+was 2,7,7. The snapshot cover was 1,7,1,7.
+
+Fe checks at compile time that sharing a single pipeline attains the
+minimum modeled cost for both reader contracts even when each pass
+can choose independently. BrowserPlans.lean checks a common lower
+bound across all three edge sets for each contract. This depends on
+the price model and budget. At 128 threads the native sensitivity
+test finds a strictly cheaper mixed layout. The preview still ships
+one shared pipeline for the measured 256-thread budget.

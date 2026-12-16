@@ -10,10 +10,9 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-p3-dft = "=0.4.3-succinct"
-p3-baby-bear = "=0.4.3-succinct"
-p3-field = "=0.4.3-succinct"
-getrandom = { version = "0.2", features = ["custom"] }
+p3-dft = "=0.8.0"
+p3-baby-bear = "=0.8.0"
+p3-field = "=0.8.0"
 
 [profile.test-release]
 inherits = "release"
