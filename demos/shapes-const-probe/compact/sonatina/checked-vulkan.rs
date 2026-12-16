@@ -5,7 +5,7 @@ use std::{fs, path::Path};
 use wgpu::util::DeviceExt;
 use wgpu::*;
 
-fn replay(d: &Device, q: &Queue, root: &Path, entry: &str) {
+fn replay(d: &Device, q: &Queue, root: &Path, entry: &str, param_words: Option<usize>) {
     let rows = fs::read(root.join(format!("{entry}.cases"))).unwrap();
     assert!(!rows.is_empty() && rows.len().is_multiple_of(12));
     let n = rows.len() / 12;
@@ -15,25 +15,37 @@ fn replay(d: &Device, q: &Queue, root: &Path, entry: &str) {
         .collect();
     let sentinel = 0xdeadbeef_u32.to_le_bytes().repeat(n + 1);
     let size = sentinel.len() as u64;
-    let buffers = [&input, &sentinel, &sentinel].map(|contents| {
-        d.create_buffer_init(&util::BufferInitDescriptor {
-            label: None,
-            contents,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+    let mut payloads = vec![&input, &sentinel, &sentinel];
+    let params;
+    if let Some(words) = param_words {
+        params = fs::read(root.join(format!("{entry}.params"))).unwrap();
+        assert_eq!(params.len(), words.checked_mul(4).unwrap());
+        payloads.push(&params);
+    }
+    let buffers: Vec<_> = payloads
+        .into_iter()
+        .map(|contents| {
+            d.create_buffer_init(&util::BufferInitDescriptor {
+                label: None,
+                contents,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            })
         })
-    });
-    let entries = [0, 1, 2].map(|binding| BindGroupLayoutEntry {
-        binding,
-        visibility: ShaderStages::COMPUTE,
-        ty: BindingType::Buffer {
-            ty: BufferBindingType::Storage {
-                read_only: binding == 0,
+        .collect();
+    let entries: Vec<_> = (0..buffers.len() as u32)
+        .map(|binding| BindGroupLayoutEntry {
+            binding,
+            visibility: ShaderStages::COMPUTE,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Storage {
+                    read_only: binding == 0 || binding == 3,
+                },
+                has_dynamic_offset: false,
+                min_binding_size: None,
             },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    });
+            count: None,
+        })
+        .collect();
     let layout = d.create_bind_group_layout(&BindGroupLayoutDescriptor {
         label: None,
         entries: &entries,
@@ -43,10 +55,12 @@ fn replay(d: &Device, q: &Queue, root: &Path, entry: &str) {
         bind_group_layouts: &[Some(&layout)],
         immediate_size: 0,
     });
-    let entries = [0, 1, 2].map(|binding| BindGroupEntry {
-        binding,
-        resource: buffers[binding as usize].as_entire_binding(),
-    });
+    let entries: Vec<_> = (0..buffers.len() as u32)
+        .map(|binding| BindGroupEntry {
+            binding,
+            resource: buffers[binding as usize].as_entire_binding(),
+        })
+        .collect();
     let group = d.create_bind_group(&BindGroupDescriptor {
         label: None,
         layout: &layout,
@@ -54,7 +68,7 @@ fn replay(d: &Device, q: &Queue, root: &Path, entry: &str) {
     });
     let words = validated::validated(&root.join(format!("{entry}.spv")));
     // SAFETY: trusted compiler output only, validated for Vulkan 1.1. The
-    // checked map guards every array length and uses this three-buffer ABI.
+    // checked map guards every array length and uses the declared shared word count.
     let module = unsafe {
         d.create_shader_module_passthrough(ShaderModuleDescriptorPassthrough {
             spirv: Some(words.into()),
@@ -119,6 +133,10 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let dir = args.next().unwrap();
     for entry in args {
-        replay(&d, &q, Path::new(&dir), &entry)
+        let (name, words) = match entry.split_once(':') {
+            Some((name, n)) => (name, Some(n.parse::<usize>().unwrap())),
+            None => (entry.as_str(), None),
+        };
+        replay(&d, &q, Path::new(&dir), name, words)
     }
 }

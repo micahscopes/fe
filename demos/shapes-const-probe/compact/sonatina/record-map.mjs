@@ -1,7 +1,7 @@
 // Load ../gpu-host.js as a classic script before running this diagnostic.
 // Output and optional status each expose one extra record. An invocation
 // just beyond the input count must write neither, even on a partial group.
-export async function checkRecords(code,input,count,outputWords,verify,codes=null) {
+export async function checkRecords(code,input,count,outputWords,verify,codes=null,params=null) {
     if (codes && codes.length!==count) throw Error('Wrong status count')
     const adapter = await host.GPU_requestAdapter(host.Navigator_get_gpu(navigator))
     if (!adapter) throw Error('Missing adapter')
@@ -24,6 +24,12 @@ export async function checkRecords(code,input,count,outputWords,verify,codes=nul
             const status = buffer(statusSize,U.STORAGE|U.COPY_SRC|U.COPY_DST)
             bindings.push(status)
             host.GPUQueue_writeBuffer(queue,status,0,new Uint32Array(count+1).fill(0xffffffff))
+        }
+        if(params){
+            if(!codes||!(params instanceof Uint32Array)||!params.length)throw Error('Invalid shared words')
+            const shared=buffer(params.byteLength,U.STORAGE|U.COPY_DST)
+            host.GPUQueue_writeBuffer(queue,shared,0,params)
+            bindings.push(shared)
         }
         const module = host.GPUDevice_createShaderModule(d,host.GPUShaderModuleDescriptor_make_code(code))
         const stage = host.GPUProgrammableStage_make_module_entryPoint(module,undefined)

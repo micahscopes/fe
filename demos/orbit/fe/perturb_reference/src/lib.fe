@@ -2148,7 +2148,7 @@ fn repair_sample(_ point: OrbitCenter<Magnitude>, _ steps: u32) -> u32 {
     let b = repair_digits(point.im)
     var x = a
     var y = b
-    var m: u64 = 0
+    var m: u32 = 0
     var e: u32 = 0
     var i: u32 = 1
     while i <= steps {
@@ -2162,8 +2162,11 @@ fn repair_sample(_ point: OrbitCenter<Magnitude>, _ steps: u32) -> u32 {
         if square+6 > 4194304 { return PENDING }
         if i == steps { return 0 }
         let factor = 2*norm_q13(preview_abs(p)+1,preview_abs(q)+1)+1
-        m = ((m*(factor as u64)+8191)>>13)+1
-        if m >= 1073741824 {
+        // At most 2^29 * 40000 before the Q13 shift. Keep at least
+        // sixteen significant bits after each outward rescale.
+        let (high,low) = LimbMul32::mul_wide(m,factor)
+        m = ((high<<19) | (low>>13)) + 2
+        if m >= 536870912 {
             m = (m+8191)>>13
             e += 13
             if e > 78 { return PENDING }
@@ -2178,4 +2181,20 @@ fn repair_sample(_ point: OrbitCenter<Magnitude>, _ steps: u32) -> u32 {
         i += 1
     }
     PENDING
+}
+
+
+// The caller schedules this wider pass over unresolved indices only.
+// Preserve PENDING so the host can escalate to the full enclosure.
+#[cfg(target = "wasm")]
+pub fn grid_repair(_ i: u32, _ side: u32, _ steps: u32, _ zoom: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
+) -> u32 {
+    let shift = grid_shift(side,zoom)
+    assert(i < side*side && steps > 0 && steps <= 8192)
+    let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h) }
+    match anchor.fixed().plus(grid_delta(i,side,zoom,shift).fixed()) {
+        Option::Some(point) => repair_sample(point,steps),
+        Option::None => PENDING,
+    }
 }

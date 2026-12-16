@@ -3,7 +3,7 @@
 The portable definition lives in perturb_reference. A single-word
 input is sufficient to specialize one camera to a checked map. The
 home constants are the camera's Q96 expansion, zoom bits and budget.
-Changing the user camera at runtime will require a shared input record.
+The dynamic entry takes the same camera as eleven shared words at binding 3.
 The full home entry is a migration test. A successful norm alone does
 not qualify a backend to replace the renderer.
 
@@ -73,3 +73,70 @@ On the RTX 5090 and Slab RDNA3 the three controls each matched all
 failures and 2,046 product overflows. The product oracle uses BigInt.
 These results establish agreement on the tested cases. No speed
 comparison between devices follows from them.
+
+### Dynamic camera and sparse repair
+
+Each lane reads one absolute pixel index. The read-only shared parameters
+are side, iteration limit, binary32 half-span, and two signed Q96 camera
+coordinates of four words each. The CPU oracle passes these same words
+as arguments. The shared buffer is independent of the number of pixels.
+
+```sh
+for entry in orbit_home orbit_distance orbit_view orbit_view_distance orbit_repair; do
+    case "$entry" in
+        orbit_home|orbit_distance) words=0 ;;
+        *) words=11 ;;
+    esac
+    for target in wgsl spv; do
+        "$EMIT" "$OUT/sona_orbit.wasm.sona" "$OUT/$entry.$target" "$entry" "$words"
+    done
+done
+node "$probe/check-home.mjs" "$OUT" "$CONTROL" --sonatina --shared > "$OUT/view.js"
+node "$probe/check-home.mjs" "$OUT" "$CONTROL" --sonatina --shared --distance > "$OUT/view-distance.js"
+node "$probe/check-repair.mjs" "$OUT" > "$OUT/repair.js"
+checked-vulkan "$OUT" orbit_view:11 orbit_view_distance:11 orbit_repair:11
+```
+
+For the fixed camera omit --shared. For a comparison against the deployed
+compatibility shaders omit --sonatina. Every portable replay appends an
+invalid lane to test fault status, preservation of failed outputs and
+partial workgroup bounds. The repair probe uses all five unresolved pixels
+of the 1,000× camera below. A second argument selects a JSON capture of
+req and indices. The capture may still have unresolved words, which must
+stay pending on all targets.
+
+### Full-resolution speed test
+
+Run the async expression in rate.js on the deployed page with no argument
+to compare a deliberately imprecise f32 control. It uses device timestamp
+queries, a warmup, and five timed dispatches. The page counter includes
+the visible crop, intermediate previews, readbacks, colour work and all
+repairs. It excludes pipeline warmup. The f32 timing excludes colour,
+presentation and the final readback. Pass 'host' to feed zero samples
+through the viewer without running a GPU calculation. Use 'live' for
+an ordinary page run. The probe requires an unchanged viewer template.
+
+The fixed viewport is 2,544 × 1,343 CSS pixels at device scale one.
+The current viewer caps the backing square at 2,048 and samples a
+2,048 × 1,082 crop. This is below native display resolution. A fully
+refined realtime result requires a fresh complete frame, with no host
+repair, provisional colours, or unresolved samples. Measure sustained
+presentation cadence as well as computation time. The probe alone
+cannot demonstrate that result.
+
+### Colour transfer control
+
+```sh
+node "$probe/bake-palette.mjs" "$CONTROL"
+node "$probe/check-palette.mjs" "$CONTROL" > "$OUT/palette.js"
+```
+
+The offline bake enumerates every escape phase through Fe Wasm. It stores
+the interior colour, 4,097 run offsets and pairs of phase and RGBA words.
+Each page begins with an explicit colour. The build refuses pages with
+more than five runs, then compares all escape and distance lookups to
+the original Fe exports. The diagnostic shader measures the lookup over
+a synthetic mix of 2,215,936 interior, escape and distance samples. It
+excludes transfer and display. An unresolved word must be handled before
+this stage. The lookup is valid for final RGBA only. Retain OKLab for any
+operation whose semantics require blending before display transfer.

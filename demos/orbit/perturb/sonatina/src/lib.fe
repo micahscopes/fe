@@ -2,7 +2,16 @@
 // one-word checked map ABI. The parameter is a pixel index.
 #[unsafe(export)]
 pub fn orbit_home(_ i: u32) -> u32 {
-    perturb_reference::grid_sample(i,128,1856,858198785,
+    home<false>(i)
+}
+
+#[unsafe(export)]
+pub fn orbit_distance(_ i: u32) -> u32 {
+    home<true>(i)
+}
+
+fn home<const WITH_SLOPE: bool>(_ i: u32) -> u32 {
+    perturb_reference::grid_sample<WITH_SLOPE>(i,128,1856,858198785,
         2632890544,710669340,740145701,2147483649,
         3684397494,2950418506,1270552429,0)
 }
@@ -26,4 +35,27 @@ pub fn orbit_order(_ x: u32) -> u32 {
 #[unsafe(export)]
 pub fn orbit_product(_ x: u32) -> u32 {
     x * (x & 65535) * 3
+}
+
+// One varying index and eleven shared words. Keep the Wasm calling
+// convention so the same definition supplies the CPU replay.
+#[unsafe(export)]
+pub fn orbit_view(_ i: u32, _ side: u32, _ budget: u32, _ zoom: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
+) -> u32 {
+    perturb_reference::grid_sample<false>(i,side,budget,zoom,a,b,c,d,e,f,g,h)
+}
+
+#[unsafe(export)]
+pub fn orbit_view_distance(_ i: u32, _ side: u32, _ budget: u32, _ zoom: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
+) -> u32 {
+    perturb_reference::grid_sample<true>(i,side,budget,zoom,a,b,c,d,e,f,g,h)
+}
+
+#[unsafe(export)]
+pub fn orbit_repair(_ i: u32, _ side: u32, _ budget: u32, _ zoom: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
+) -> u32 {
+    perturb_reference::grid_repair(i,side,budget,zoom,a,b,c,d,e,f,g,h)
 }
