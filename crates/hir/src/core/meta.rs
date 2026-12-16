@@ -3233,7 +3233,9 @@ impl<'db> ItemCode<'db> {
             }
             CodeData::Concat { kind, parts } => Ok(FrozenCode::Concat {
                 kind: *kind,
-                parts: parts.try_map(|part| part.freeze_validated(db, header, requester, sink, enclosing))?,
+                parts: parts.try_map(|part| {
+                    part.freeze_validated(db, header, requester, sink, enclosing)
+                })?,
             }),
             CodeData::ConstructType { ty, inits } => Ok(FrozenCode::ConstructType {
                 ty: freeze_raw_ty(db, ty.ty(), header, ty.requesting_scope(), sink)?,
