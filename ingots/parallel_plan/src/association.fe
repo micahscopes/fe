@@ -18,6 +18,14 @@ pub struct Tree<const D: usize> {
 // the first split at the root, then recursively in each child. There are
 // D*(D-1)*(D+1)/6 possible splits, regardless of the number of trees.
 pub const fn associate<const D: usize, F: Fn(Join) -> Score>(_ charge: F) -> Tree<D> uses F::E {
+    let (tree, _) = analyze<D>(charge)
+    tree
+}
+
+// Keep the costs of the discarded intervals for clients that explain a
+// choice. For [i,j), costs[i][j-1] includes the best two children and
+// their join. Infeasible intervals carry no meaningful work estimate.
+pub const fn analyze<const D: usize, F: Fn(Join) -> Score>(_ charge: F) -> (Tree<D>, [[Score; D]; D]) uses F::E {
     assert(D > 0)
     let absent = Score { feasible: false, work: 0 }
     // Index columns by the final included leaf to keep the array square.
@@ -67,7 +75,17 @@ pub const fn associate<const D: usize, F: Fn(Join) -> Score>(_ charge: F) -> Tre
             gap += 1
         }
     }
-    Tree { score, nodes }
+    (Tree { score, nodes }, costs)
+}
+
+#[test]
+fn discarded_intervals() {
+    let (tree, costs) = analyze<4>(|j: Join| {
+        Score { feasible: j.first != 1 || j.end != 3, work: if j.cut == 2 { 5 } else { 2 } }
+    })
+    assert(!costs[1][2].feasible && costs[1][1].feasible && costs[1][1].work == 0)
+    assert(costs[0][2].feasible && costs[0][2].work == 7)
+    assert(costs[0][3].work == 9 && tree.score.work == costs[0][3].work)
 }
 
 #[test]

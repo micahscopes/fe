@@ -26,6 +26,24 @@ const checkPreview = async html=>{
  const replay=opt.dataset.entry==='rtx_replay'
  if(replay && (!el('.note').textContent.includes('selected the bush') ||
     !el('#status').textContent.startsWith('2 + 7 + 7 layers')))throw Error('wrong replay')
+ const tree=()=>[...doc.querySelectorAll('.tree button')]
+ const leaves=[...doc.querySelectorAll('.tree span')]
+ if(tree().length!==15||leaves.length!==16||leaves.some((x,i)=>Number(x.textContent)!==i+1))
+     throw Error('incomplete factor tree')
+ const original=Number(el('nav [aria-current]').textContent)
+ for(let k=1;k<16;k++){
+     const button=tree()[k-1]
+     if(+button.dataset.event!==k||button.scrollWidth>button.clientWidth+1)throw Error('factor label')
+     button.click()
+     const selected=el('.tree [aria-pressed=true]')
+     if(!selected||+selected.dataset.event!==k||Number(el('nav [aria-current]').textContent)!==k+1||
+        el('input').value!==prior[1]||!!el('.estimate')!==grouped)
+         throw Error('factor navigation '+opt.value+' '+k)
+ }
+ doc.querySelector('nav button').click()
+ if(el('.tree [aria-pressed=true]')||el('.estimate')||!el('.split').textContent.includes('Both weights are one'))
+     throw Error('initial action has no split')
+ doc.querySelectorAll('nav button')[original-1].click()
  const panel=el('details')
  panel.open=true
  const row=el('tr[aria-current]')

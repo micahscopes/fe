@@ -368,6 +368,29 @@ mask table with those descriptors. The setup query asks each specialized
 kernel for its own cover. Its browser profile ID stays separate from
 that query, since multiple kernels implement the same operation.
 
+Under **How the factors fit together**, each column is one radix-two
+factor. Each bar spans the factors combined at a layer. Choose a bar
+to select that layer at the same butterfly index. Layer 1 has no join.
+For example, try layer 9 at index 137, then switch between Active lanes
+and Cooperative. Both runs group the layers as 2 + 7 + 7. Their trees
+give different weights to the butterfly inputs.
+
+The active-lane profiles also show how Fe chose each split. The library
+function `parallel_plan::association::analyze` returns the chosen tree
+and every interval's best score. For the chosen cover, Fe CTFE ranks
+the other splits of each selected interval with their own best children.
+Only the alternative cut, rounded saving and exact tie flag are needed
+by the renderer. An estimate fixes the passes and excludes their common
+overhead. Comparing the two splits is a model prediction. It does not
+time a single butterfly.
+
+The launch certificate reads every displayed interval and layer number.
+For the active-lane options it also reads each alternative from the
+rendered text. Association.lean reconstructs the ranking by sorting all
+legal splits of each interval by cost and then position. BrowserPlans
+checks the extracted rows against that ranking with Lean native_decide,
+which trusts Lean's native evaluator.
+
 The comparison below the graph is a separate batch of 65 length-16
 cyclic products. The Fe compiler ranks four full programs using median
 GPU timestamps from [product-profile.json](product-profile.json).

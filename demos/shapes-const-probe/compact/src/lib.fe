@@ -1797,7 +1797,13 @@ const fn group_profile(_ word: u32) -> GroupProfile {
     GroupProfile { rates, base, lower }
 }
 
-const fn group_solve(_ word: u32, _ profile: GroupProfile) -> JointPlan {
+struct GroupSolution {
+    plan: JointPlan,
+    costs: [[Score;16];16],
+}
+impl core::Copy for GroupSolution {}
+
+const fn group_solve(_ word: u32, _ profile: GroupProfile) -> GroupSolution {
     // Each factor depends on only one endpoint. Scale private prices
     // by 32 so that both kinds share the same final division.
     var l: [[u64;16];16] = [[0;16];16]
@@ -1824,7 +1830,7 @@ const fn group_solve(_ word: u32, _ profile: GroupProfile) -> JointPlan {
     let left = l
     let right = r
     let opening = profile.rates[1].opening
-    let tree = associate<16>(|j: Join| {
+    let (tree, costs) = parallel_plan::association::analyze<16>(|j: Join| {
         let penalty: u64 = if j.cut == 1 && j.end != 2 { opening } else { 0 }
         Score { feasible: true, work: ((left[j.cut][j.first]*right[j.cut][j.end-1]) >> 5) + penalty }
     })
@@ -1834,11 +1840,14 @@ const fn group_solve(_ word: u32, _ profile: GroupProfile) -> JointPlan {
         layers[k] = join_layer<16>(tree.nodes[k])
         k += 1
     }
-    JointPlan { word, layers, work: profile.base + tree.score.work }
+    GroupSolution { plan: JointPlan { word, layers, work: profile.base + tree.score.work }, costs }
 }
 
-const fn group_plan(_ first: bool) -> JointPlan {
-    var best = JointPlan { word: 0, layers: B65536, work: 0 }
+const fn group_plan(_ first: bool) -> GroupSolution {
+    var best = GroupSolution {
+        plan: JointPlan { word: 0, layers: B65536, work: 0 },
+        costs: [[Score { feasible: false, work: 0 };16];16],
+    }
     let three = joint_menu<3,3>()
     let four = joint_menu<4,6>()
     var i: usize = 0
@@ -1846,18 +1855,20 @@ const fn group_plan(_ first: bool) -> JointPlan {
         let word = if i < 3 { cover_word<3>(three.recipes[i]) } else { cover_word<4>(four.recipes[i-3]) }
         if !first || (word & 3) == 1 {
             let profile = group_profile(word)
-            if best.word == 0 || profile.lower < best.work {
-                let plan = group_solve(word,profile)
-                if best.word == 0 || plan.work < best.work { best = plan }
+            if best.plan.word == 0 || profile.lower < best.plan.work {
+                let candidate = group_solve(word,profile)
+                if best.plan.word == 0 || candidate.plan.work < best.plan.work { best = candidate }
             }
         }
         i += 1
     }
-    assert(best.word != 0)
+    assert(best.plan.word != 0)
     best
 }
-const ACTIVE_PLAN: JointPlan = group_plan(false)
-const ACTIVE_FIRST: JointPlan = group_plan(true)
+const HIDDEN_SOLUTION: GroupSolution = group_plan(false)
+const VISIBLE_SOLUTION: GroupSolution = group_plan(true)
+const ACTIVE_PLAN: JointPlan = HIDDEN_SOLUTION.plan
+const ACTIVE_FIRST: JointPlan = VISIBLE_SOLUTION.plan
 const ACTIVE_TREE: [Layer; 16] = ACTIVE_PLAN.layers
 const ACTIVE_VISIBLE: [Layer; 16] = ACTIVE_FIRST.layers
 const ACTIVE_MASKS: [usize; 16] = phase_masks<16>(ACTIVE_TREE)
@@ -1875,7 +1886,22 @@ fn group_optima() {
     for i in 0..9 {
         let word = joint_offer(i).word
         let profile = group_profile(word)
-        let plan = group_solve(word,profile)
+        let solution = group_solve(word,profile)
+        let plan = solution.plan
+        for first in 0..16 {
+            for end in (first+1)..17 {
+                let score = solution.costs[first][end-1]
+                assert(score.feasible)
+                var attained = end == first+1 && score.work == 0
+                for cut in (first+1)..end {
+                    let children = solution.costs[first][cut-1].work + solution.costs[cut][end-1].work
+                    let work = children + group_cost(profile.rates[cut], Join { first, cut, end })
+                    assert(score.work <= work)
+                    if score.work == work { attained = true }
+                }
+                assert(attained)
+            }
+        }
         assert(profile.lower <= plan.work && plan.work >= ACTIVE_PLAN.work)
         if (word & 3) == 1 { assert(plan.work >= ACTIVE_FIRST.work) }
     }

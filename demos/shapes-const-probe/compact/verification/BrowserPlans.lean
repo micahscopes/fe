@@ -1,6 +1,6 @@
 import Readers
 import Association
--- Wasm 4a58540c976871ef858b73f91d9fe4f05f5a6c5fd0848a3f329eba33c57919ec receipt 894d1aaed6323e3d90dc6d672741061ae627b63e4b40cbfe406336da411ac58a Fe source 36b199df844656a2cc9a2f7f691524277ddf95ad59012ee02ef0adff4bfd7663
+-- Wasm e742c0d4bc07b5fa41265390a0a955c7150fd6e57884ebafff39389a01e5ea08 receipt 894d1aaed6323e3d90dc6d672741061ae627b63e4b40cbfe406336da411ac58a Fe source 6141e2a40e014da2e38d8d0946a0fa8380cc690ebdf219e27afec159c3aa6cc7
 open Readers Readers.Certificate
 set_option maxHeartbeats 4000000
 namespace cached_private
@@ -123,6 +123,10 @@ end rtx_replay
 namespace group_private
 def launches : List (List Nat) := [[0,2,0,256,0,1,4,0],[2,7,1,128,1,0,0,0],[9,7,1,128,0,1,0,2]]
 def displayed : List (List Nat) := [[0,0,2,0,256,0,1,4,0],[0,0,2,0,256,0,1,4,0],[1,2,7,1,128,1,0,0,0],[1,2,7,1,128,1,0,0,0],[1,2,7,1,128,1,0,0,0],[1,2,7,1,128,1,0,0,0],[1,2,7,1,128,1,0,0,0],[1,2,7,1,128,1,0,0,0],[1,2,7,1,128,1,0,0,0],[2,9,7,1,128,0,1,0,2],[2,9,7,1,128,0,1,0,2],[2,9,7,1,128,0,1,0,2],[2,9,7,1,128,0,1,0,2],[2,9,7,1,128,0,1,0,2],[2,9,7,1,128,0,1,0,2],[2,9,7,1,128,0,1,0,2]]
+def alternatives : List (List Nat) := [[0,1,2,0,0,0],[0,2,3,1,23850,0],[0,3,4,2,1325,0],[0,4,5,3,1325,0],[0,5,9,6,0,1],[5,6,9,7,0,1],[6,7,9,8,0,1],[7,8,9,0,0,0],[0,9,10,5,6,0],[0,10,11,5,89,0],[0,11,12,5,130,0],[0,12,16,13,0,1],[12,13,16,14,0,1],[13,14,16,15,0,1],[14,15,16,0,0,0]]
+theorem splits : Association.Joint.Active.decisions [2,7,7] = alternatives := by native_decide
+example : Association.Joint.Active.decisions [2,7,7] ≠ alternatives.reverse := by native_decide
+#print axioms splits
 theorem geometry : launches = cached_private.launches := by decide +kernel
 theorem projection : displayed = layerViews 0 launches := by decide +kernel
 theorem coverage : displayed.length = 16 := by decide +kernel
@@ -135,6 +139,10 @@ end group_private
 namespace group_visible
 def launches : List (List Nat) := [[0,1,0,512,0,1,2,1],[1,7,1,128,1,0,0,0],[8,1,0,512,0,1,2,0],[9,7,1,128,1,0,0,2]]
 def displayed : List (List Nat) := [[0,0,1,0,512,0,1,2,1],[1,1,7,1,128,1,0,0,0],[1,1,7,1,128,1,0,0,0],[1,1,7,1,128,1,0,0,0],[1,1,7,1,128,1,0,0,0],[1,1,7,1,128,1,0,0,0],[1,1,7,1,128,1,0,0,0],[1,1,7,1,128,1,0,0,0],[2,8,1,0,512,0,1,2,0],[3,9,7,1,128,1,0,0,2],[3,9,7,1,128,1,0,0,2],[3,9,7,1,128,1,0,0,2],[3,9,7,1,128,1,0,0,2],[3,9,7,1,128,1,0,0,2],[3,9,7,1,128,1,0,0,2],[3,9,7,1,128,1,0,0,2]]
+def alternatives : List (List Nat) := [[0,1,2,0,0,0],[0,2,3,1,1223,0],[0,3,4,2,1223,0],[0,4,8,5,0,1],[4,5,8,6,0,1],[5,6,8,7,0,1],[6,7,8,0,0,0],[0,8,10,4,151,0],[8,9,10,0,0,0],[0,10,11,4,190,0],[0,11,12,4,209,0],[0,12,16,13,0,1],[12,13,16,14,0,1],[13,14,16,15,0,1],[14,15,16,0,0,0]]
+theorem splits : Association.Joint.Active.decisions [1,7,1,7] = alternatives := by native_decide
+example : Association.Joint.Active.decisions [1,7,1,7] ≠ alternatives.reverse := by native_decide
+#print axioms splits
 theorem geometry : launches = cached_visible.launches := by decide +kernel
 theorem projection : displayed = layerViews 0 launches := by decide +kernel
 theorem coverage : displayed.length = 16 := by decide +kernel

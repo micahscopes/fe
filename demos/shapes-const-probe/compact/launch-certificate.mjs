@@ -224,6 +224,45 @@ for(const [entry,name] of Object.entries({cached_private:'cached@measured',cache
         }
         return row
     })
+    // Read all 15 interior nodes from the markup that the visitor sees.
+    // Layer zero has no join. Compare displayed intervals to the graph
+    // descriptors and send the selected and alternative gaps to Lean.
+    const decisions=[]
+    for(let d=0;d<16;d++){
+        log=[]
+        assert.equal(fe.draw_graph(command,schedule,d,137),0)
+        const html=String.fromCharCode(...log)
+        const bars=[...html.matchAll(/data-event='(\d+)' style='grid-area:(\d+)\/(\d+)\/auto\/(\d+)' aria-label='Layer (\d+), factors (\d+) to (\d+)' aria-pressed='(true|false)'>L(\d+)<\/button>/g)]
+        assert.equal(bars.length,15)
+        const spans=bars.map(m=>[+m[3]-1,+m[4]-1])
+        for(const [index,m] of bars.entries()){
+            const k=index+1, [lo,hi]=spans[index]
+            const row=1+spans.filter(([a,b],i)=>i!==index&&a<=lo&&hi<=b).length
+            assert.deepEqual([+m[1],+m[2],+m[5],+m[6],+m[7],m[8],+m[9]],
+                             [k,row,k+1,lo+1,hi,String(d===k),k+1])
+            assert(lo<k&&k<hi)
+            assert.equal(fe.graph_word(command,schedule,k,137,11),2**lo)
+            assert.equal(fe.graph_word(command,schedule,k,137,12),2**(16-hi))
+        }
+        const estimate=html.match(/<p class='estimate'>([^<]+)<\/p>/)?.[1]
+        assert.equal(!!estimate,grouped&&d!==0)
+        if(!d)continue
+        const [lo,hi]=spans[d-1]
+        const phase=i=>Math.floor((i%2**d)/2**lo)*Math.floor(i/2**(d+16-hi))*2**(lo+16-hi)
+        assert(html.includes('Layer '+(d+1)+' joins '+2**(d-lo)+' &times; '+2**(hi-d)+
+            ' points. At butterfly 137 the two root exponents are '+phase(137)+' and '+phase(32905)+'.'))
+        if(!grouped)continue
+        if(hi===lo+2){
+            assert.equal(estimate,'Two factors have only one possible split.')
+            decisions.push([lo,d,hi,0,0,0])
+        }else{
+            const tie=estimate.match(/splitting after factor (\d+) ties with splitting after factor (\d+)\./)
+            const win=estimate.match(/splitting after factor (\d+) saves an estimated (\d+) ns over the next best split after factor (\d+)\./)
+            assert(tie||win)
+            assert.equal(Number((tie||win)[1]),d)
+            decisions.push([lo,d,hi,Number(tie?tie[2]:win[3]),tie?0:Number(win[2]),+!!tie])
+        }
+    }
     if(entry==='cached_private'){
         const cover=trace.flatMap(([start,width,,groups])=>[start,width,groups])
         for(const stale of [0,schedule^1]){
@@ -285,6 +324,10 @@ for(const [entry,name] of Object.entries({cached_private:'cached@measured',cache
         console.log(`namespace ${entry}
 def launches : List (List Nat) := ${lean(trace)}
 def displayed : List (List Nat) := ${lean(views)}
+def alternatives : List (List Nat) := ${lean(decisions)}
+theorem splits : Association.Joint.Active.decisions ${lean(steps)} = alternatives := by native_decide
+example : Association.Joint.Active.decisions ${lean(steps)} ≠ alternatives.reverse := by native_decide
+#print axioms splits
 theorem geometry : launches = ${baseline}.launches := by decide +kernel
 theorem projection : displayed = layerViews 0 launches := by decide +kernel
 theorem coverage : displayed.length = 16 := by decide +kernel

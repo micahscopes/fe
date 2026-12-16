@@ -263,6 +263,7 @@ pub fn render(_ command: u32, _ schedule: u32, _ d: u32, _ i: u32) -> u32 uses (
     if registers_at(command,schedule,d,i) {
         register_view(d, graph_value(command,schedule,d,i,10))
     }
+    nesting(command,schedule,d,i)
     compare(command)
     0
 }
@@ -409,4 +410,163 @@ fn compare(_ command: u32) uses (log: mut Log) {
     if replay { emit(b"native Vulkan") }
     else { emit(b"AMD RDNA 3 WebGPU") }
     emit(b" measurements, including gaps between passes. They do not measure this page load.</p></details>")
+}
+
+// The grid is an interval tree. Its columns are the ordered radix-two
+// factors and each row is one level of nesting. Layer zero has no join.
+use ingot::{group_cost, group_profile, GroupSolution, HIDDEN_SOLUTION, VISIBLE_SOLUTION}
+use parallel_plan::Join
+
+const fn exponent(_ power: u32) -> u32 {
+    var n: u32 = 0
+    while (1 << n) < power { n += 1 }
+    assert((1 << n) == power)
+    n
+}
+
+fn grid_position(_ row: u32, _ first: u32, _ end: u32) uses (log: mut Log) {
+    emit(b" style='grid-area:")
+    decimal(row)
+    emit(b"/")
+    decimal(first+1)
+    emit(b"/auto/")
+    decimal(end+1)
+    emit(b"'")
+}
+
+fn nesting(_ command: u32, _ schedule: u32, _ d: u32, _ index: u32) uses (log: mut Log) {
+    var starts: [u32;16] = [0;16]
+    var ends: [u32;16] = [16;16]
+    var k: u32 = 1
+    while k < 16 {
+        starts[k as usize] = exponent(graph_value(command,schedule,k,index,11))
+        ends[k as usize] = 16-exponent(graph_value(command,schedule,k,index,12))
+        k += 1
+    }
+    emit(b"<div class='nest'><strong>How the factors fit together</strong>")
+    emit(b"<p>Each column is a factor of two. Pick a bar to visit the layer that joins its two branches. The numbers below the bars are factor positions.</p>")
+    emit(b"<div class='tree' role='group' aria-label='Factor tree'>")
+    // Give a leaf its own cell directly under its parent.
+    for item in 1..32 {
+        let leaf = item >= 16
+        let cut: u32 = item.downcast_truncate()
+        let lo = if leaf { cut-16 } else { starts[item] }
+        let hi = if leaf { lo+1 } else { ends[item] }
+        var row: u32 = 1
+        for parent in 1..16 {
+            if item != parent && starts[parent] <= lo && hi <= ends[parent] { row += 1 }
+        }
+        if leaf {
+            emit(b"<span")
+            grid_position(row,lo,hi)
+            emit(b">")
+            decimal(lo+1)
+            emit(b"</span>")
+        } else {
+            node(cut)
+            grid_position(row,lo,hi)
+            emit(b" aria-label='Layer ")
+            decimal(cut+1)
+            emit(b", factors ")
+            decimal(lo+1)
+            emit(b" to ")
+            decimal(hi)
+            emit(b"'")
+            if d == cut { emit(b" aria-pressed='true'") }
+            else { emit(b" aria-pressed='false'") }
+            emit(b">L")
+            decimal(cut+1)
+            emit(b"</button>")
+        }
+    }
+    emit(b"</div><p class='split'>Layer ")
+    decimal(d+1)
+    if d == 0 {
+        emit(b" starts the transform. Both weights are one for every nesting.</p></div>")
+        return
+    }
+    let first = starts[d as usize]
+    let end = ends[d as usize]
+    emit(b" joins ")
+    decimal(1 << (d-first))
+    emit(b" &times; ")
+    decimal(1 << (end-d))
+    emit(b" points. At butterfly ")
+    decimal(index)
+    emit(b" the two root exponents are ")
+    decimal(graph_value(command,schedule,d,index,4))
+    emit(b" and ")
+    decimal(graph_value(command,schedule,d,index,5))
+    emit(b".</p>")
+    if command == GROUP_PRIVATE_ID || command == GROUP_VISIBLE_ID {
+        split_price(command, d)
+    }
+    emit(b"</div>")
+}
+
+// Compare each alternative using its own optimal children from CTFE.
+// Pass overhead is unchanged because this comparison fixes the cover.
+struct Alternative { cut: u32, saving: u32, tied: bool }
+impl core::Copy for Alternative {}
+
+const fn alternatives(_ solution: GroupSolution) -> [Alternative;16] {
+    let costs = solution.costs
+    let rates = group_profile(solution.plan.word).rates
+    var rows = [Alternative { cut: 0, saving: 0, tied: false };16]
+    var k: usize = 1
+    while k < 16 {
+        let layer = solution.plan.layers[k]
+        let first = exponent(layer.before.downcast_truncate()) as usize
+        let end = 16-(exponent(layer.after.downcast_truncate()) as usize)
+        let j = Join { first, cut: k, end }
+        let chosen = costs[j.first][j.end-1].work
+        var next: usize = 0
+        var other: u64 = 0
+        var cut = j.first+1
+        while cut < j.end {
+            let join = Join { first: j.first, cut, end: j.end }
+            let cost = group_cost(rates[cut], join) +
+                costs[j.first][cut-1].work + costs[cut][j.end-1].work
+            if cut == j.cut { assert(chosen == cost) }
+            else {
+                assert(chosen < cost || (chosen == cost && j.cut < cut))
+                if next == 0 || cost < other {
+                    next = cut
+                    other = cost
+                }
+            }
+            cut += 1
+        }
+        if next != 0 {
+            rows[k] = Alternative { cut: next.downcast_truncate(),
+                saving: ((other-chosen+500)/1000).downcast_truncate(), tied: chosen == other }
+        }
+        k += 1
+    }
+    rows
+}
+
+// Only the compact decisions cross into the browser.
+const HIDDEN_CHOICES: [Alternative;16] = alternatives(HIDDEN_SOLUTION)
+const VISIBLE_CHOICES: [Alternative;16] = alternatives(VISIBLE_SOLUTION)
+
+fn split_price(_ command: u32, _ d: u32) uses (log: mut Log) {
+    let alt = if command == GROUP_PRIVATE_ID { HIDDEN_CHOICES[d as usize] } else { VISIBLE_CHOICES[d as usize] }
+    emit(b"<p class='estimate'>")
+    if alt.cut == 0 {
+        emit(b"Two factors have only one possible split.")
+    } else {
+        emit(b"With the passes fixed, splitting after factor ")
+        decimal(d)
+        if alt.tied { emit(b" ties with splitting after factor ") }
+        else {
+            emit(b" saves an estimated ")
+            decimal(alt.saving)
+            emit(b" ns over the next best split after factor ")
+        }
+        decimal(alt.cut)
+        emit(b". Each split includes its best child trees.")
+        if alt.tied { emit(b" Fe takes the earlier split.") }
+    }
+    emit(b"</p>")
 }

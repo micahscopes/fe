@@ -260,6 +260,29 @@ def price (ws : List Nat) (i k j : Nat) : Nat :=
   let right := if b &&& (moving / 2^k) = 0 then b else 2^(16-k)
   left * right / 32 * (fee pos w).2
 
+-- Recover the decisions independently of the Fe tree traversal. Rank
+-- all splits by the full cost with optimal children, then the gap index.
+-- In-order traversal emits exactly one row per interior gap. Row fields
+-- are first, gap, end, runner-up gap (zero if none), rounded ns, tie bit.
+def explain (ws : List Nat) (t : Array Nat) : Nat → Nat → Nat → List (List Nat)
+  | 0, _, _ => []
+  | fuel+1, i, j =>
+    let splits := (List.range (j-i-1)).map fun offset =>
+      let k := i+1+offset
+      (read t i k + read t k j + price ws i k j, k)
+    let ranked := splits.mergeSort fun a b =>
+      a.1 < b.1 || (a.1 == b.1 && a.2 <= b.2)
+    match ranked with
+    | [] => []
+    | (best,k)::rest =>
+      let row := match rest with
+        | [] => [i,k,j,0,0,0]
+        | (second,next)::_ =>
+          [i,k,j,next,(second-best+500)/1000,if best == second then 1 else 0]
+      explain ws t fuel i k ++ [row] ++ explain ws t fuel k j
+
+def decisions (ws : List Nat) := explain ws (potentials (price ws)) 16 0 16
+
 def target (v : Bool) := if v then 319479238 else 284214933
 
 def valid (v : Bool) (ws : List Nat) (t : Array Nat) : Bool :=
