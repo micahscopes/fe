@@ -1,0 +1,15 @@
+// The placement selector needs to visit each price exactly once.
+const fn cheapest(_ costs: [u32; 2]) -> u32 {
+    var best = costs[0]
+    for i in 0..2 {
+        if costs[i] < best { best = costs[i] }
+    }
+    best
+}
+
+const BEST: u32 = cheapest([9, 4])
+
+#[test]
+fn selected() {
+    assert(BEST == 4)
+}
