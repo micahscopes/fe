@@ -56,6 +56,7 @@ async (mode='compare')=>{
             return {timings,counts:new Uint32Array(read.getMappedRange()).slice()}
         }finally{device.destroy()}
     }
+    const capture=mode==='capture'?new Uint32Array(width*height):null
     const probe=mode==='compare'?await referenceRate():null
     const frame=document.createElement('iframe')
     frame.style='pointer-events:none;position:fixed;left:-3000px;top:0;width:2544px;height:1343px'
@@ -77,6 +78,12 @@ async (mode='compare')=>{
     let compared=0,pending=0,disagree=0,classification=0
     const win=frame.contentWindow
     win.measure=(slot,word)=>{
+        if(capture){
+            const i=slot-width*firstRow
+            if(i<0||i>=capture.length)throw Error('Wrong crop')
+            capture[i]=word
+            compared++
+        }
         if(word===0xffffffff){pending++;return}
         if(!probe)return
         const got=probe.counts[slot-width*firstRow],expected=word>>>16&16383
@@ -90,6 +97,10 @@ async (mode='compare')=>{
             await new Promise(resolve=>setTimeout(resolve,50))
             const doc=win.document
             if(doc.querySelector('canvas')?.dataset.remaining==='1'){
+                if(capture){
+                    if(compared!==capture.length)throw Error('Incomplete frame')
+                    return capture
+                }
                 if(probe&&compared+pending!==width*height)throw Error('Incomplete frame')
                 return {mode,view:doc.querySelector('small').textContent,status:doc.querySelector('output').textContent,
                     compared,pending,disagree,classification,gpuMs:probe?.timings}

@@ -59,3 +59,15 @@ pub fn orbit_repair(_ i: u32, _ side: u32, _ budget: u32, _ zoom: u32,
 ) -> u32 {
     perturb_reference::grid_repair(i,side,budget,zoom,a,b,c,d,e,f,g,h)
 }
+
+// A fully device-local schedule. Every lane selects its own precision,
+// so the decision requires neither compaction nor a readback. Remaining
+// uncertainty stays explicit and prevents publication of an invalid frame.
+#[unsafe(export)]
+pub fn orbit_refined(_ i: u32, _ side: u32, _ budget: u32, _ zoom: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
+) -> u32 {
+    let sample = orbit_view(i,side,budget,zoom,a,b,c,d,e,f,g,h)
+    if sample != 0xffffffff { return sample }
+    orbit_repair(i,side,budget,zoom,a,b,c,d,e,f,g,h)
+}

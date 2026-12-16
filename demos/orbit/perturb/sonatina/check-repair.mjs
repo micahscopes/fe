@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 const [dir,fixture]=process.argv.slice(2)
 const {req,indices}=fixture?JSON.parse(readFileSync(fixture)):
-    {"indices":[2754592,2680979,2574371,2138220,1888864],"req":[2048,832,994352038,2484978284,3840448698,3187921927,2147483648,3286935599,2006099001,494163862,0]}
+    JSON.parse(readFileSync(new URL('./camera-1000.json',import.meta.url)))
 const {api}=await load(dir,'sona_orbit')
 const [side,budget,zoom]=req
 const scale=BigInt(0x800000|(zoom&0x7fffff))<<BigInt((zoom>>>23)-54)

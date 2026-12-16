@@ -140,3 +140,25 @@ a synthetic mix of 2,215,936 interior, escape and distance samples. It
 excludes transfer and display. An unresolved word must be handled before
 this stage. The lookup is valid for final RGBA only. Retain OKLab for any
 operation whose semantics require blending before display transfer.
+
+### Device-local precision choice
+
+The fused entry evaluates the same definition at preview precision and
+repeats uncertain lanes at repair precision. An unresolved word remains
+a publication failure. No renderer is allowed to promote it to interior.
+
+```sh
+"$EMIT" "$OUT/sona_orbit.wasm.sona" "$OUT/orbit_refined.wgsl" orbit_refined 11
+"$EMIT" "$OUT/sona_orbit.wasm.sona" "$OUT/orbit_refined.spv" orbit_refined 11
+node "$probe/check-refined.mjs" "$OUT" > "$OUT/refined.js"
+```
+
+Evaluate the generated async expression on Orbit with timestamp queries.
+The separate reference render captures the compatibility shader's sample
+words before CPU repair. The five pending locations must match the fixed
+fixture. Their expected values are computed by Fe Wasm and checked against
+independent intervals in check-repair.mjs. The candidate sees only pixel
+indices and a single shared camera buffer. Every output and every status
+word is read back for verification. Device timestamps include the compute
+passes. The host timing includes queue waits and final readback, excludes
+initial uploads and excludes compilation. Neither measures presentation.
