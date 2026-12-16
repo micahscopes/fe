@@ -151,9 +151,8 @@ pub const fn register_snapshot<const D: usize>(
     let none = RegisterSplit { first: EMPTY_GRID, second: EMPTY_GRID }
     if D > 20 || D < 4 || prefix == 0 || prefix >= bits || prefix as usize >= D { return none }
     let depth: u32 = D.downcast_truncate()
-    if output_words < (1 << depth) { return none }
     let slot = (prefix-1) as usize
-    if !readers[slot].visible || readers[slot].early { return none }
+    if !super::Publication::Retain(1 << depth).serves(readers[slot],output_words) { return none }
     var remaining = readers
     remaining[slot] = super::UNUSED
     register_split<D>(cut,bits,remaining,threads,scratch_bytes,left,right)

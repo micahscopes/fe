@@ -642,6 +642,69 @@ pub const fn combine(_ a: Demand, _ b: Demand) -> Demand {
     Demand { visible: a.visible || b.visible, early: a.early || b.early }
 }
 
+/// How a producer makes one demanded value available. A boundary
+/// lets the reader run before the next step. A retained copy becomes
+/// available when the fused region completes. Storage counts additional
+/// payload words beyond the ordinary result and its protocol metadata.
+pub enum Publication {
+    Boundary,
+    Retain(u32),
+}
+
+impl Copy for Publication {}
+
+impl Publication {
+    pub const fn serves(self, _ reader: Demand, _ available: u32) -> bool {
+        if !reader.visible { return false }
+        match self {
+            Publication::Boundary => true,
+            Publication::Retain(words) => !reader.early && words != 0 && words <= available,
+        }
+    }
+}
+
+/// Select within one observed port. Each row describes a complete,
+/// otherwise legal program. Preserve the index for the parent's witness.
+/// Missing prices and an empty feasible menu both return N.
+pub const fn publication_choice<const N: usize>(
+    _ reader: Demand, _ available: u32, _ routes: [Publication;N], _ ns: [u32;N],
+) -> usize {
+    var blocked: [u32;N] = [0;N]
+    var i: usize = 0
+    while i < N {
+        if !routes[i].serves(reader,available) { blocked[i] = 1 }
+        i += 1
+    }
+    calibrated<N>(ns,blocked,0)
+}
+
+#[test]
+fn publication_laws() {
+    let routes = [Publication::Retain(8),Publication::Retain(4),Publication::Boundary]
+    let costs: [u32;3] = [1,2,3]
+    assert(publication_choice<3>(UNUSED,8,routes,costs) == 3)
+    assert(publication_choice<3>(SNAPSHOT,8,routes,[1,1,1]) == 0)
+    assert(publication_choice<3>(SNAPSHOT,8,routes,[2,2,1]) == 2)
+    assert(publication_choice<3>(BEFORE_NEXT,8,routes,[0,1,2]) == 3)
+    assert(!Publication::Retain(0).serves(SNAPSHOT,8))
+    assert(publication_choice<1>(BEFORE_NEXT,8,[Publication::Retain(8)],[1]) == 1)
+    for n in 0..10 {
+        let words: u32 = n.downcast_truncate()
+        let best: usize = if words < 4 { 2 } else if words < 8 { 1 } else { 0 }
+        assert(publication_choice<3>(SNAPSHOT,words,routes,costs) == best)
+        // A shared immutable copy satisfies two readers exactly when it
+        // satisfies both separately. Their joint storage charge is once.
+        for a in [SNAPSHOT, BEFORE_NEXT] {
+            for b in [SNAPSHOT, BEFORE_NEXT] {
+                for route in routes {
+                    assert(route.serves(combine(a,b),words) ==
+                        (route.serves(a,words) && route.serves(b,words)))
+                }
+            }
+        }
+    }
+}
+
 /// Add the requirements of a consumer to the producer's output ports.
 /// Position zero is the first layer's result. Only combine ports of the
 /// same producer, encoding and lifetime with immutable shared access.

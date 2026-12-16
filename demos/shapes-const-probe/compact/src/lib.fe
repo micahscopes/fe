@@ -4,7 +4,7 @@ use structure::MulWide32
 use core::meta::{Code, Generate, Item, Ident, Expr, append, ident_of}
 use structure::Comp
 use core::num::IntDowncast
-use parallel_plan::{Demand, UNUSED, SNAPSHOT, BEFORE_NEXT, together, requirements}
+use parallel_plan::{Publication, publication_choice, Demand, UNUSED, SNAPSHOT, BEFORE_NEXT, together, requirements}
 use parallel_plan::{Reader, observed_segments, profiled_depth, join_work}
 use structure::stage::slot_at
 use structure::field32::babybear_root
@@ -3278,10 +3278,8 @@ const PREFIX_AXES: parallel_plan::exchange::RegisterSplit = observed_offer(PREFI
 const PREFIX_CUT: u32 = PREFIX_AXES.first.rounds * PREFIX_AXES.first.digit_bits
 const PREFIX_LAYERS: [Layer;16] = if PREFIX_CUT == 10 { stages<Comp<LongAxis,ShortAxis>,16>() }
     else if PREFIX_CUT == 6 { stages<Comp<ShortAxis,LongAxis>,16>() } else { GRID_LAYERS }
-// Bit seven records the separate first-layer destination.
-const PREFIX_WORD: u32 = (PREFIX_CUT << 28) | ((16-PREFIX_CUT) << 24)
-    | (PREFIX_AXES.first.tiles << 16) | (PREFIX_AXES.second.tiles << 8) | 0x82
-const PREFIX_LAUNCH: browser_plan::Plan = browser_plan::grid_plan(PREFIX_ID,PREFIX_WORD,PREFIX_AXES.first,PREFIX_AXES.second)
+const PREFIX_LAUNCH: browser_plan::Plan = prefix_launch(SNAPSHOT,browser_plan::N,PREFIX_NS)
+const PREFIX_WORD: u32 = PREFIX_LAUNCH.word
 const GRID_ID: u32 = 3
 const GRID_NAME: [u8; 16] = b"register_private"
 // Distinguish the two-pass receipt even if a different tile count wins.
@@ -3290,7 +3288,7 @@ const GRID_LAUNCH: browser_plan::Plan = browser_plan::grid_plan(GRID_ID,GRID_WOR
 const GROUP_PRIVATE_ID: u32 = 1
 const GROUP_VISIBLE_ID: u32 = 2
 const GROUP_PRIVATE: browser_plan::Plan = browser_plan::plan(GROUP_PRIVATE_ID)
-const GROUP_VISIBLE: browser_plan::Plan = browser_plan::plan(GROUP_VISIBLE_ID)
+const GROUP_VISIBLE: browser_plan::Plan = prefix_launch(BEFORE_NEXT,browser_plan::N,PREFIX_NS)
 const REPLAY: browser_plan::Plan = browser_plan::plan(0xfffffff6)
 const CACHED: browser_plan::Plan = browser_plan::plan(0xfffffff8)
 
@@ -4291,14 +4289,27 @@ const fn observed_offer(_ i: usize, _ demand: Demand, _ words: u32) -> parallel_
 const PREFIX_NS: [u32;4] = [143409,137819,138661,269708]
 
 const fn choose_prefix(_ reader: Demand, _ words: u32, _ ns: [u32;4]) -> usize {
-    if !reader.visible { return 4 }
-    var blocked: [u32;4] = [0;4]
-    var i: usize = 0
-    while i < 3 {
-        if observed_offer(i,reader,words).first.tiles == 0 { blocked[i] = 1 }
-        i += 1
-    }
-    parallel_plan::calibrated<4>(ns,blocked,0)
+    let copy = Publication::Retain(browser_plan::N)
+    publication_choice<4>(reader,words,[copy,copy,copy,Publication::Boundary],ns)
+}
+
+// Check the geometry of every measured row before comparing prices.
+// The outer choice owns the deadline and storage check. The selected
+// inner plan must still supply a legal physical witness.
+static_assert(observed_offer(0,SNAPSHOT,browser_plan::N).first.tiles != 0)
+static_assert(observed_offer(1,SNAPSHOT,browser_plan::N).first.tiles != 0)
+static_assert(observed_offer(2,SNAPSHOT,browser_plan::N).first.tiles != 0)
+
+const fn prefix_launch(_ reader: Demand, _ words: u32, _ ns: [u32;4]) -> browser_plan::Plan {
+    let i = choose_prefix(reader,words,ns)
+    assert(i < 4)
+    if i == 3 { return browser_plan::plan(GROUP_VISIBLE_ID) }
+    let axes = observed_offer(i,reader,words)
+    let cut = axes.first.rounds * axes.first.digit_bits
+    // Bit seven records the separate first-layer destination.
+    let word = (cut << 28) | ((16-cut) << 24)
+        | (axes.first.tiles << 16) | (axes.second.tiles << 8) | 0x82
+    browser_plan::grid_plan(PREFIX_ID,word,axes.first,axes.second)
 }
 
 const PREFIX_INDEX: usize = choose_prefix(SNAPSHOT,65536,PREFIX_NS)
@@ -4306,6 +4317,16 @@ const PREFIX_INDEX: usize = choose_prefix(SNAPSHOT,65536,PREFIX_NS)
 #[test]
 fn prefix_selection() {
     assert(PREFIX_INDEX == 1)
+    let late = parallel_plan::combine(SNAPSHOT,SNAPSHOT)
+    let urgent = parallel_plan::combine(late,BEFORE_NEXT)
+    let saved = prefix_launch(late,65536,PREFIX_NS)
+    assert(saved.count == 2 && saved.entries[0].publish == browser_plan::SAVED)
+    assert(saved.word == PREFIX_WORD && saved.entries[0].width == PREFIX_CUT)
+    for ref cut in [prefix_launch(urgent,65536,PREFIX_NS),prefix_launch(late,65535,PREFIX_NS),
+                prefix_launch(late,65536,[2,3,4,1])] {
+        assert(cut.command == GROUP_VISIBLE_ID && cut.word == ACTIVE_FIRST.word)
+        assert(cut.entries[0].width == 1 && cut.entries[0].publish == 1)
+    }
     assert(choose_prefix(SNAPSHOT,65536,[1,2,3,4]) == 0)
     assert(choose_prefix(SNAPSHOT,65536,[3,2,1,4]) == 2)
     assert(choose_prefix(SNAPSHOT,65536,[2,3,4,1]) == 3)

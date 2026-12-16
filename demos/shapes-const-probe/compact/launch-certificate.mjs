@@ -505,3 +505,16 @@ theorem best (c : Nat) (path : Path allowed 0 16 c) :
 #print axioms best
 end mixed_${key}`)
 }
+
+// Compare both publication routes on the first actual dispatch. Layer
+// correctness is checked separately by the three full-vector controls.
+console.log(`namespace first_layer
+def retained : List Nat := ${lean(traces['prefix@exposed'][0])}
+def boundary : List Nat := ${lean(traces['groups@exposed'][0])}
+theorem routes : firstServes retained 65536 (.snapshot) = true ∧
+    firstServes retained 65535 (.snapshot) = false ∧
+    firstServes retained 65536 (.beforeNext) = false ∧
+    firstServes boundary 0 (.beforeNext) = true ∧
+    firstServes boundary 0 (.snapshot) = true := by decide +kernel
+#print axioms routes
+end first_layer`)

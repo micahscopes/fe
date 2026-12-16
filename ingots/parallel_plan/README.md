@@ -44,3 +44,32 @@ cuts. The profile never grants permission to exceed a resource limit.
 The 16-point and 65,536-point examples are fixtures for the measured
 device. In the larger example the best depth changes from two to four
 when the objective includes a browser status read after each dispatch.
+
+## One output with several readers
+
+A producer may supply the same immutable intermediate at a pass boundary
+or retain a copy until the region completes. Combine reader demands
+before choosing a route. For two readers of the same value, encoding
+and lifetime, the law for every route and budget is
+
+    route.serves(combine(a,b), budget)
+        == (route.serves(a,budget) && route.serves(b,budget))
+
+Here both a and b request the value. An unused port belongs to the
+private planner. A retained copy charges its payload once regardless
+of reader count. An early reader requires the producer to stop before
+the next step. Extra storage cannot satisfy that deadline.
+
+Pass complete per-program prices and one Publication per row to
+publication_choice. The returned index identifies the program with the
+first lowest feasible price. N means no choice, including missing
+prices. The caller must check each program's geometry, buffer lifetime
+and representation independently. The payload budget excludes guards,
+readback storage and ordinary result space. The host budgets those too.
+
+In the compact transform, prefix_launch applies this rule to three
+register decompositions and one explicit first-layer boundary. With
+65,536 spare words the measured late reader selects two passes.
+Removing one word or adding an early reader selects four. The
+decomposition and price tables belong to this client. The publication
+law is independent of the operation performed in a layer.

@@ -220,3 +220,39 @@ theorem alternative {p : Profile} {v : List Nat} (lo : lower p v = true)
     exact Nat.le_trans (bound lo _ _ _ h) (Nat.add_le_add_left (ih terminal) _)
 
 end Readers.Certificate
+
+namespace Readers
+
+/-- An observed output can be exposed at the cut or kept in separate
+    storage. The capacity counts payload words once per immutable value. -/
+inductive Publication where
+  | boundary
+  | retain (words : Nat)
+
+def serves (route : Publication) (budget : Nat) (d : Demand) : Bool :=
+  match route, d with
+  | _, .unused => false
+  | .boundary, _ => true
+  | .retain n, .snapshot => 0 < n && n ≤ budget
+  | .retain _, .beforeNext => false
+
+theorem shared (route : Publication) (budget : Nat) (a b : Demand)
+    (ha : a ≠ .unused) (hb : b ≠ .unused) :
+    serves route budget (join a b) = (serves route budget a && serves route budget b) := by
+  cases a <;> cases b <;> cases route <;> simp_all [join, serves]
+
+theorem storage (n budget : Nat) :
+    serves (.retain n) budget .snapshot = true ↔ 0 < n ∧ n ≤ budget := by
+  simp [serves]
+
+/-- Read the complete first dispatch descriptor. An ordinary publication
+    must end at layer one. The separate output is a full vector. -/
+def firstServes (row : List Nat) (budget : Nat) (d : Demand) : Bool :=
+  match row with
+  | [0, 1, _, _, 0, 1, _, 1] => serves .boundary budget d
+  | [0, w, 1, _, 0, 1, 0, 4] => w > 1 && serves (.retain 65536) budget d
+  | _ => false
+
+end Readers
+#print axioms Readers.shared
+#print axioms Readers.storage
