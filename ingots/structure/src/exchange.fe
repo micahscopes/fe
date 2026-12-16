@@ -92,3 +92,80 @@ pub const fn register_pairs<const N: usize, const W: usize>(
     }
     dest
 }
+
+/// Layouts map logical ports to physical words. Fan-out is legal for
+/// reads, never for ownership. Invalid layouts and missing sources fail.
+pub const fn valid_transport<const N: usize>(
+    _ producer: [usize; N], _ route: [usize; N], _ consumer: [usize; N],
+) -> bool {
+    var written = [false; N]
+    var assigned = [false; N]
+    var i: usize = 0
+    while i < N {
+        if producer[i] >= N || consumer[i] >= N || route[i] >= N { return false }
+        if written[producer[i]] || assigned[consumer[i]] { return false }
+        written[producer[i]] = true
+        assigned[consumer[i]] = true
+        i += 1
+    }
+    true
+}
+
+/// Reading physical[consumer[j]] must fetch producer[route[j]].
+pub const fn transport<const N: usize>(
+    _ producer: [usize; N], _ route: [usize; N], _ consumer: [usize; N],
+) -> [usize; N] {
+    assert(valid_transport<N>(producer, route, consumer))
+    var physical: [usize; N] = [0; N]
+    var i: usize = 0
+    while i < N {
+        physical[consumer[i]] = producer[route[i]]
+        i += 1
+    }
+    physical
+}
+
+/// Candidate layout for two butterflies per invocation. Pair local
+/// results first. Across owners, each keeps one port and sends the other.
+/// The caller checks that this is a permutation before using it.
+pub const fn paired_layout<const N: usize>(
+    _ previous: [usize; N], _ route: [usize; N],
+) -> [usize; N] {
+    assert(N%4 == 0)
+    var next: [usize; N] = [0; N]
+    var i: usize = 0
+    while i < N {
+        let a = previous[route[i]]
+        let b = previous[route[i+1]]
+        let base = if a/2 == b/2 { a - a%2 }
+            else if a/4 == b/4 { 4*(a/4) + 2*(a%2) }
+            else if a%2 == 0 { a } else { b - b%2 }
+        next[i] = base
+        next[i+1] = base+1
+        i += 2
+    }
+    next
+}
+
+/// Recognize local pairing, identity or an XOR exchange. N means
+/// unsupported. A shuffle must deliver the correct operand and port,
+/// not merely reach the right invocation.
+pub const fn paired_mask<const N: usize>(_ reads: [usize; N]) -> usize {
+    assert(N >= 4 && N%4 == 0)
+    let mask = reads[1]/4
+    if mask >= N/4 || (mask != 0 && (mask & (mask-1)) != 0) { return N }
+    var i: usize = 0
+    while i < N {
+        let p = i/4
+        let r = (i/2)%2
+        let j = i%2
+        let high: usize = if (p & mask) == 0 { 0 } else { 1 }
+        let owner = if j == high { p } else { p ^ mask }
+        let expected = if mask == 0 {
+            if reads[1] == 1 { i } else { 4*p + 2*j + r }
+        } else { 4*owner + 2*r + high }
+        if reads[i] != expected { return N }
+        i += 1
+    }
+    mask
+}

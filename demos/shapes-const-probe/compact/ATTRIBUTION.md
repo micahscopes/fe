@@ -754,3 +754,51 @@ As a negative control copy the exported directory, replace
 placed-4-0.wgsl with placed-4-9.wgsl, and repeat placed-auto fe.
 The width-two reference still runs. The selected program must stop
 with a stale exchange descriptor before launching its first exchange.
+
+### Changing ownership inside a cooperative pass
+
+Use the same 4M Fe setup and five entries as placed-auto fe. Build the
+SPIR-V diagnostic above with an additional --cfg route_probe for both
+controls. ROUTE must be separate from the input directory. Run from compact.
+
+```sh
+node route_probe.mjs "$WASM" "$DIR" "$ROUTE"
+for path in "$DIR" "$ROUTE" "$ROUTE" "$DIR"; do
+    gpu-run -- "$OUT/route" "$path" native poll placed-auto fe || exit 1
+done
+python3 ntt_ops.py "$DIR"
+```
+
+The Fe Wasm export exchange_partner carries the masks derived from
+transporting the logical route. The Node diagnostic checks logical
+pairing by forward insertion at every layer before emitting the two
+specialized wrappers. These wrappers depend on the specific Fe lane
+function and table. They cannot specialize arbitrary dynamic gathers.
+Their distinct header requests 32768 groups of 32, one tile per full
+subgroup. Neither wrapper is enabled in portable emission.
+
+RTX 5090, native wgpu Vulkan with the Fe-selected product mask 5.
+All four runs verified the dense geometric input before timing. The
+table pools twenty measured transforms per row, excluding warmup.
+
+| Ownership | GPU µs | Host including transfer and readback, ms |
+|---|---:|---:|
+| Interleaved four-tile shared control | 257.024 | 9.861 |
+| One tile, changing ownership and XOR exchange | 343.200 | 7.038 |
+
+Host measurements varied markedly between control blocks. The new
+candidate loses on the device. It also changes workgroup size and
+global access. At input the 32 lanes read 32 words spaced 32768
+words apart. The old mapping interleaves groups of four adjacent
+words. No transaction counts or causal attribution follow. Test a
+joint change of load layout and exchange before promoting a schedule.
+The valid-input experiment does not establish simultaneous fault
+equivalence. Keep the existing path as the default.
+
+The source-level count in ntt_ops.py distinguishes field products
+from machine instructions. For 22 layers both paths compute 46137344
+butterflies. Fe uses 41943041 nonidentity data products with a cached
+table. The upstream narrow CUDA model counts 48234496 data products,
+7340032 root updates and 2223608 partial root products. These counts
+exclude setup, representation conversions, reduction internals and
+address arithmetic. They cannot predict issue counts or elapsed time.

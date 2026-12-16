@@ -2605,3 +2605,131 @@ fn terminal_cut_law() {
         }
     }
 }
+
+// A compact witness for the 128-word tile. The shuffle masks are
+// consequences of the ordered routes and the initial register placement.
+const fn partner_masks() -> [usize; 7] {
+    var layout: [usize; 128] = [0; 128]
+    var i: usize = 0
+    while i < 128 {
+        layout[i] = 4*((i/2)%32) + 2*(i/64) + i%2
+        i += 1
+    }
+    var masks: [usize; 7] = [0; 7]
+    var d: usize = 0
+    while d < 7 {
+        let route = structure::exchange::butterfly_route<128>(d)
+        let next = structure::exchange::paired_layout<128>(layout, route)
+        let reads = structure::exchange::transport<128>(layout, route, next)
+        let mask = structure::exchange::paired_mask<128>(reads)
+        assert(mask < 32)
+        if mask == 0 { assert((d == 0 && reads[1] == 2) || (d == 6 && reads[1] == 1)) }
+        masks[d] = mask
+        layout = next
+        d += 1
+    }
+    masks
+}
+const PARTNERS: [usize; 7] = partner_masks()
+static_assert(PARTNERS[0] == 0 && PARTNERS[1] == 16 && PARTNERS[5] == 1 && PARTNERS[6] == 0)
+
+#[test]
+fn layout_transport_laws() {
+    let ids = structure::exchange::identity<16>()
+    var p = ids
+    var c = ids
+    var fan = ids
+    for i in 0..16 {
+        p[i] = (5*i+1)%16
+        c[i] = (3*i+7)%16
+        fan[i] = i/2
+    }
+    let read = structure::exchange::transport<16>(p, fan, c)
+    for i in 0..16 { assert(read[c[i]] == p[i/2]) }
+    let a = structure::exchange::transport<16>(p, fan, ids)
+    let b = structure::exchange::transport<16>(ids, ids, c)
+    let ab = structure::exchange::compose<16>(a, b)
+    for i in 0..16 { assert(ab[i] == read[i]) }
+    assert(!structure::exchange::valid_transport<16>(fan, ids, c))
+    assert(!structure::exchange::valid_transport<16>(p, ids, fan))
+    fan[5] = 16
+    assert(!structure::exchange::valid_transport<16>(p, fan, c))
+    var swapped = ids
+    swapped[4] = 5
+    swapped[5] = 4
+    assert(structure::exchange::paired_mask<16>(swapped) == 16)
+}
+
+// Independent replay. Insert a bit at the producer and check the two
+// destination labels at each consumer, before comparing field values.
+fn replay_partners(_ masks: [usize; 7], _ xs: [K; 128]) -> bool {
+    var words = xs
+    var owners: [usize; 64] = [0; 64]
+    for p in 0..32 {
+        for r in 0..2 {
+            let k = p+32*r
+            owners[2*p+r] = k
+            words[4*p+2*r] = xs[k]
+            words[4*p+2*r+1] = xs[k+64]
+        }
+    }
+    for d in 0..7 {
+        let bit: usize = 1 << d
+        let mask = masks[d]
+        if mask >= 32 { return false }
+        var labels: [usize; 128] = [0; 128]
+        var results = words
+        for t in 0..64 {
+            let k = owners[t]
+            let pair = tile_pair(d, k, words[2*t], words[2*t+1])
+            for port in 0..2 {
+                labels[2*t+port] = 2*bit*(k/bit) + k%bit + port*bit
+                results[2*t+port] = pair[port]
+            }
+        }
+        var seen = [false; 64]
+        for p in 0..32 {
+            for r in 0..2 {
+                let t = 2*p+r
+                let high: usize = if (p & mask) == 0 { 0 } else { 1 }
+                let here = 2*t+high
+                let peer = 4*(p ^ mask)+2*r+high
+                let left = if d == 0 { 4*p+r } else if d == 6 || high == 0 { here } else { peer }
+                let right = if d == 0 { 4*p+2+r } else if d == 6 { here+1 }
+                    else if high == 0 { peer } else { here }
+                let k = labels[left]
+                if k >= 64 || seen[k] || labels[right] != k+64 { return false }
+                seen[k] = true
+                owners[t] = k
+                words[2*t] = results[left]
+                words[2*t+1] = results[right]
+            }
+        }
+    }
+    var out = xs
+    for t in 0..64 {
+        out[owners[t]] = words[2*t]
+        out[owners[t]+64] = words[2*t+1]
+    }
+    same(out, dft<K, 128>(xs, K::primitive_root(128)))
+}
+
+#[test]
+fn changing_ownership() {
+    let xs = ramp<K, 128>()
+    assert(replay_partners(PARTNERS, xs))
+    for d in 1..6 {
+        var broken = PARTNERS
+        broken[d] = broken[d] ^ 1
+        assert(!replay_partners(broken, xs))
+    }
+}
+
+// Offline native diagnostic. The width requirement is part of the
+// witness and must be checked again by the executing shader.
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn exchange_partner(_ step: u32) -> u32 {
+    assert(step < 7)
+    PARTNERS[step as usize].downcast_truncate()
+}

@@ -61,7 +61,7 @@ fn main() {
     let fixed = joined || matches!(probe.as_str(), "fixed" | "fixed-4");
     let int64 = probe == "int64";
     let eight = matches!(probe.as_str(), "striped8" | "linear8");
-    let subgroup = matches!(probe.as_str(), "paired" | "subgroup");
+    let subgroup = cfg!(route_probe) || matches!(probe.as_str(), "paired" | "subgroup");
     assert!(fixed || int64 || eight || subgroup || auto || tiles > 1 || probe.is_empty());
     let bounded = std::env::args().nth(2).as_deref() == Some("bounded");
     let mode = std::env::args().nth(2).unwrap_or_default();
@@ -560,22 +560,35 @@ fn main() {
                     if placed && use_variants && width == 7 {
                         let plan = dispatch::DigitDispatch::new(n.ilog2(), tiles, begin).unwrap();
                         let limits = d.limits();
-                        let groups = plan
-                            .check(
-                                &source,
-                                limits
-                                    .max_compute_invocations_per_workgroup
-                                    .min(limits.max_compute_workgroup_size_x),
-                                limits.max_compute_workgroups_per_dimension,
-                                limits.max_compute_workgroup_storage_size,
-                            )
-                            .expect("exchange launch contract");
-                        eprintln!(
-                            "checked {file} groups={groups} threads={} shared={}",
-                            plan.threads(),
-                            plan.shared_bytes()
-                        );
-                        launches[index] = Some(groups);
+                        #[cfg(route_probe)]
+                        if source.starts_with("// fe-route-probe ") {
+                            assert_eq!((n, tiles), (1 << 22, 4));
+                            assert!(
+                                source.starts_with(&format!(
+                                    "// fe-route-probe 22 {begin} 32 32768\n"
+                                ))
+                            );
+                            assert!(limits.max_compute_workgroups_per_dimension >= 32768);
+                            launches[index] = Some(32768);
+                        }
+                        if launches[index].is_none() {
+                            let groups = plan
+                                .check(
+                                    &source,
+                                    limits
+                                        .max_compute_invocations_per_workgroup
+                                        .min(limits.max_compute_workgroup_size_x),
+                                    limits.max_compute_workgroups_per_dimension,
+                                    limits.max_compute_workgroup_storage_size,
+                                )
+                                .expect("exchange launch contract");
+                            eprintln!(
+                                "checked {file} groups={groups} threads={} shared={}",
+                                plan.threads(),
+                                plan.shared_bytes()
+                            );
+                            launches[index] = Some(groups);
+                        }
                     }
                     let pipeline = kernels
                         .entry((file.clone(), extended))
