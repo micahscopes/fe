@@ -1,0 +1,9 @@
+// Reverse the low sixteen index bits for a radix-two 65536-point placement.
+#[unsafe(export)]
+pub fn reverse16(_ index: u32) -> u32 {
+    let x = index & 0xffff
+    let a = ((x & 0x5555) << 1) | ((x >> 1) & 0x5555)
+    let b = ((a & 0x3333) << 2) | ((a >> 2) & 0x3333)
+    let c = ((b & 0x0f0f) << 4) | ((b >> 4) & 0x0f0f)
+    ((c & 255) << 8) | (c >> 8)
+}
