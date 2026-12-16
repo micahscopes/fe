@@ -2262,7 +2262,6 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
                 ident,
                 ty,
                 parent_res,
-                parent_scope,
                 cx,
                 decided_by_value,
                 assoc_trait_nameable,
@@ -2377,7 +2376,6 @@ fn resolve_type_member<'db>(
     ident: IdentId<'db>,
     ty: TyId<'db>,
     parent_res: Option<PathRes<'db>>,
-    parent_scope: ScopeId<'db>,
     cx: SegmentResolveCx<'_, 'db>,
     decided_by_value: &mut bool,
     assoc_trait_nameable: Option<&mut bool>,
@@ -2502,7 +2500,7 @@ fn resolve_type_member<'db>(
     // so entering it here would make shape discovery depend on validation.
     if is_tail && resolve_tail_as_value && lowering_cx.const_bodies() == ConstBodyLowering::Eager {
         let receiver_ty = Canonicalized::new(db, ty);
-        match select_method_candidate(db, &receiver_ty, ident, parent_scope, assumptions, None) {
+        match select_method_candidate(db, &receiver_ty, ident, scope, assumptions, None) {
             Ok(cand) => {
                 *decided_by_value = true;
                 return Ok(PathRes::Method(ty, cand));

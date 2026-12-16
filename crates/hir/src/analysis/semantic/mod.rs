@@ -25,7 +25,7 @@ pub use instance::{
     SemanticInstance, SemanticInstanceKey, TypedBodyTemplate, contract_init_decode_key,
     core_method_callee_key, exceeds_instance_limits, generated_callee, generated_callee_key,
     identity_semantic_instance_key, instantiate_typed_body, instantiated_effect_env,
-    panic_payload_revert_key, recv_arm_decode_args_key, recv_arm_host_ty,
+    panic_payload_revert_key, recv_arm_decode_args_key, recv_arm_field_decoders, recv_arm_host_ty,
     recv_arm_return_value_key, resolved_provider_binding_for_instance_effect,
     root_semantic_instance_key, trait_method_callee_key, typed_body_template,
     validate_instantiated_effect_env_key,
