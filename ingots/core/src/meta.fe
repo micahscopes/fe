@@ -135,6 +135,31 @@ pub const fn bind_local<F: Fn(ParamBinding) -> Code<Stmts>>(
     close_scoped_binding<Stmts>(pat, body(ParamBinding { pat, expr }))
 }
 
+/// Introduce a nonempty group of fresh locals in one callback. Labels may
+/// repeat. Each pattern must be declared exactly once in the result.
+/// Declaration order in the quoted statements determines visibility.
+pub const fn bind_locals<const N: usize, F: Fn([ParamBinding; N]) -> Code<Stmts>>(
+    _ labels: [Ident; N],
+    _ body: F,
+) -> Code<Stmts> uses F::E {
+    ingot::assert(N > 0)
+    let first = open_local_binding(labels[0])
+    var locals = [ParamBinding { pat: first, expr: scoped_binding_expr(first) }; N]
+    var i: usize = 1
+    while i < N {
+        let pat = open_local_binding(labels[i])
+        locals[i] = ParamBinding { pat, expr: scoped_binding_expr(pat) }
+        i += 1
+    }
+    var result = body(locals)
+    // Close in stack order, just as nested bind_local callbacks would.
+    while i > 0 {
+        i -= 1
+        result = close_scoped_binding<Stmts>(locals[i].pattern(), result)
+    }
+    result
+}
+
 extern {
     const fn open_recv_binding(_ label: Ident) -> Code<Pat>
     const fn open_local_binding(_ label: Ident) -> Code<Pat>

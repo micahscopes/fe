@@ -1,0 +1,26 @@
+// A concrete size discharges both requirements independently. In a
+// generated declaration the caller must also be able to forward its bound.
+use core::meta::{Code, Generate, Item, Stmts}
+
+const fn first<const N: usize>(_ xs: [u32; N]) -> u32 where N > 0 {
+    xs[0]
+}
+
+const fn scoped<F: Fn() -> Code<Stmts>>(_ body: F) -> Code<Stmts> uses F::E { body() }
+
+const fn forward<const M: usize>(_ xs: [u32; M]) -> Code<Stmts> where M > 0 {
+    assert(first<M>(xs) == 3)
+    scoped(|| quote stmts { return })
+}
+
+struct Probe {}
+impl Generate for Probe {
+    const fn generate() -> Code<Item> {
+        let body = forward<2>([3,7])
+        quote { pub fn check() { ${..body} } }
+    }
+}
+pub mod result with (Probe)
+
+#[test]
+fn generated() { result::check() }

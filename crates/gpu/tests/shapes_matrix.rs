@@ -1258,7 +1258,24 @@ fn register_grid() {
     assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
     let find = |name| find_func(&db, ingot.root_mod(&db), name).unwrap();
     let private = lower_function(&db, find("register_sixteen")).unwrap();
+    // A CTFE table of references should leave only scalar/pair locals.
+    // Input, powers and result arrays are part of the function boundary.
+    let bush = private
+        .module
+        .functions
+        .iter()
+        .find(|f| f.name == "bush")
+        .expect("generated private transform");
+    assert!(
+        bush.locals.iter().all(|v| !matches!(v.ty, Ty::Array { .. })),
+        "unexpected temporary array in the generated transform: {:?}",
+        bush.locals
+    );
     let (shader, _) = wgsl_roundtrip(&private.module);
+    if let Some(dir) = common::out_dir() {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("register_sixteen.wgsl"), &shader).unwrap();
+    }
     for input in inputs() {
         let expected = direct_sum(&input, 2_013_265_921, 31);
         let buffers = BTreeMap::from([(0, input.to_vec()), (1, vec![POISON; 17])]);

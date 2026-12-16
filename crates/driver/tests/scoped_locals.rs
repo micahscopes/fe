@@ -14,7 +14,7 @@ use hir::{
 use url::Url;
 
 const SUPPORT: &str = r#"
-use core::meta::{Code, Expr, Generate, Item, Stmts, append, bind_local, ident_of}
+use core::meta::{Code, Expr, Generate, Item, Stmts, append, bind_local, bind_locals, ident_of}
 pub struct Generator {}
 const fn double(_ place: Code<Expr>) -> Code<Stmts> {
     quote stmts {
@@ -148,4 +148,79 @@ fn scoped_local_rejects_escape_without_a_declaration() {
         "let escaped: u256 = ${x.value()}",
         "exactly one declaring local pattern",
     );
+}
+
+#[test]
+fn local_group_reuses_one_label_without_capture() {
+    let (mut db, file) = setup(
+        r#"
+let body = bind_locals([ident_of([120]); 32], |xs| {
+    var declarations = core::meta::empty<Stmts>()
+    var sum: Code<Expr> = quote { 0 }
+    var i: usize = 0
+    while i < 32 {
+        let x = xs[i]
+        let next = if i == 0 { quote { 1 } } else { quote { ${xs[i-1].value()} + 1 } }
+        declarations = append(declarations, quote stmts { let ${x.pattern()}: u256 = ${next} })
+        sum = quote { ${sum} + ${x.value()} }
+        i += 1
+    }
+    quote stmts {
+        ${..declarations}
+        return ${sum}
+    }
+})
+quote {
+    pub const fn left() -> u256 { ${..body} }
+    pub const fn right() -> u256 { ${..body} }
+}
+"#,
+    );
+    assert!(prepare_file(&mut db, file).unwrap_or_else(|err| panic!("{}", err.located(&db))));
+    let top = db.top_mod(file);
+    let hir = db.run_on_ingot(top.ingot(&db));
+    assert!(!hir.has_errors(&db), "{}", hir.format_diags(&db));
+    for name in ["left", "right"] {
+        let function = top
+            .all_funcs(&db)
+            .iter()
+            .copied()
+            .find(|func| func.name(&db).unwrap().data(&db) == name)
+            .unwrap();
+        let owner = BodyOwner::Func(function, None);
+        let outcome = eval_body_owner_const_with_args(
+            &db,
+            owner,
+            GenericSubst::for_body_owner(&db, owner, Vec::new()),
+            Vec::new(),
+        )
+        .outcome;
+        match outcome {
+            EvalOutcome::Ready(value) => assert_eq!(value.pretty_print(&db), "528"),
+            outcome => panic!("expected {name} to evaluate to 528, got {outcome:?}"),
+        }
+    }
+}
+
+#[test]
+fn local_group_checks_each_declaration_and_its_visibility() {
+    for (statements, expected) in [
+        (
+            "let ${xs[0].pattern()}: u256 = 1",
+            "exactly one declaring local pattern",
+        ),
+        (
+            "let ${xs[0].pattern()}: u256 = ${xs[1].value()}\nlet ${xs[1].pattern()}: u256 = 1",
+            "local binding must be declared once before it is used",
+        ),
+    ] {
+        let source = format!(
+            "let body = bind_locals([ident_of([120]); 2], |xs| quote stmts {{\n{statements}\n}})\n\
+             quote {{ pub fn attempt() {{ ${{..body}} }} }}"
+        );
+        let (mut db, file) = setup(&source);
+        let error = prepare_file(&mut db, file).expect_err("invalid group was published");
+        let report = error.located(&db);
+        assert!(report.contains(expected), "{report}");
+    }
 }

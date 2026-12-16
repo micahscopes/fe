@@ -4156,20 +4156,8 @@ fn exhaustive_associations() {
 // A snapshot changes only the result projection. Both pairs are already
 // available in the register digit, before the quarter-turn weight.
 struct RegisterTransforms {}
-use core::meta::{bind_local, Stmts}
+use core::meta::{bind_locals, Stmts}
 
-// Name a computed value once. The continuation can reuse its expression
-// without duplicating its computation or capturing a caller's local.
-const fn share_value(_ binding: core::meta::ParamBinding, _ expression: Code<Expr>,
-    _ tail: Code<Stmts>) -> Code<Stmts> {
-    let pattern = binding.pattern()
-    quote stmts {
-        let ${pattern} = ${expression}
-        ${..tail}
-    }
-}
-
-// Both placements interpret exactly the same pair leaf and weights.
 const fn register_pair<const N: usize>(
     _ op: LeadingOp, _ src: [Code<Expr>;N], _ factors: [Code<Expr>;N],
 ) -> Code<Expr> {
@@ -4179,47 +4167,35 @@ const fn register_pair<const N: usize>(
     quote { Pair { a: ${left}, b: ${right} }.fft(${root}) }
 }
 
-// A layer is a parallel set of disjoint writes. Only the composition
-// of layers nests scopes. Each butterfly is shared by its two outputs.
+// Each layer introduces one hygienic local per independent pair. Only
+// the references cross the layer boundary. None of these CTFE tables
+// become arrays in the generated program.
 const fn register_body<const N: usize, const D: usize>(
     _ layers: [Layer;D], _ factors: [Code<Expr>;N], _ step: usize,
-    _ src: [Code<Expr>;N],
+    _ src: [Code<Expr>;N], _ saved: [Code<Expr>;N], _ copy: bool,
 ) -> Code<Stmts> {
-    assert(step < D)
-    let width = stage_number(N.downcast_truncate())
-    bind_local(ident_of(b"layer"), |storage| {
-        let pattern = storage.pattern()
-        let dst = storage.value()
-        var writes = core::meta::empty<Stmts>()
+    assert(N > 0 && N%2 == 0 && step < D)
+    bind_locals([ident_of(b"butterfly");N/2], |pairs| {
+        var declarations = core::meta::empty<Stmts>()
         var next = src
         var i: usize = 0
         while i < N/2 {
             let op = register_op(layers[step],i)
             let pair = register_pair<N>(op,src,factors)
-            let a = stage_number(op.sum.downcast_truncate())
-            let b = stage_number(op.difference.downcast_truncate())
-            let emit = bind_local(ident_of(b"butterfly"), |binding| {
-                let value = binding.value()
-                share_value(binding,pair,quote stmts {
-                    ${dst}[${a}] = ${value}.a
-                    ${dst}[${b}] = ${value}.b
-                })
-            })
-            writes = append(writes,emit)
-            next[op.sum] = quote { ${dst}[${a}] }
-            next[op.difference] = quote { ${dst}[${b}] }
+            let pattern = pairs[i].pattern()
+            let value = pairs[i].value()
+            declarations = append(declarations,quote stmts { let ${pattern} = ${pair} })
+            next[op.sum] = quote { ${value}.a }
+            next[op.difference] = quote { ${value}.b }
             i += 1
         }
+        let snapshot = if step == 0 && copy { next } else { saved }
         let tail = if step+1 < D {
-            register_body<N,D>(layers,factors,step+1,next)
+            register_body<N,D>(layers,factors,step+1,next,snapshot,copy)
         } else {
-            quote stmts { return ${dst} }
+            register_result<N>(next,snapshot,copy)
         }
-        quote stmts {
-            var ${pattern} = [K::zero();${width}]
-            ${..writes}
-            ${..tail}
-        }
+        append(declarations,tail)
     })
 }
 
@@ -4229,39 +4205,23 @@ const fn register_weight<const N: usize>(_ x: Code<Expr>, _ factors: [Code<Expr>
     quote { ${x} * ${factor} }
 }
 
-// Four bindings fit in a single scope chain. Forward the projections
-// directly, retaining the first layer only when the caller observes it.
-const fn scalar_digit(
-    _ factors: [Code<Expr>;4], _ step: usize, _ index: usize,
-    _ src: [Code<Expr>;4], _ dst: [Code<Expr>;4], _ saved: [Code<Expr>;4], _ copy: bool,
+// Only the output ABI distinguishes the three fixed array lengths.
+const fn register_result<const N: usize>(
+    _ x: [Code<Expr>;N], _ saved: [Code<Expr>;N], _ copy: bool,
 ) -> Code<Stmts> {
-    if step == 2 {
-        let a = src[0]
-        let b = src[1]
-        let c = src[2]
-        let d = src[3]
-        if !copy { return quote stmts { return [${a},${b},${c},${d}] } }
-        let e = saved[0]
-        let f = saved[1]
-        let g = saved[2]
-        let h = saved[3]
-        return quote stmts { return [${a},${b},${c},${d},${e},${f},${g},${h}] }
-    }
-    let op = register_op(FOUR[step],index)
-    let pair = register_pair<4>(op,src,factors)
-    bind_local(ident_of(b"butterfly"), |binding| {
-        let value = binding.value()
-        var next = dst
-        next[op.sum] = quote { ${value}.a }
-        next[op.difference] = quote { ${value}.b }
-        let tail = if index == 0 {
-            scalar_digit(factors,step,1,src,next,saved,copy)
-        } else {
-            let snapshot = if step == 0 && copy { next } else { saved }
-            scalar_digit(factors,step+1,0,next,next,snapshot,copy)
+    if N == 4 {
+        if !copy { return quote stmts { return [${x[0]},${x[1]},${x[2]},${x[3]}] } }
+        return quote stmts {
+            return [${x[0]},${x[1]},${x[2]},${x[3]},${saved[0]},${saved[1]},${saved[2]},${saved[3]}]
         }
-        share_value(binding,pair,tail)
-    })
+    }
+    assert(N == 16 && !copy)
+    quote stmts {
+        return [
+            ${x[0]},${x[1]},${x[2]},${x[3]},${x[4]},${x[5]},${x[6]},${x[7]},
+            ${x[8]},${x[9]},${x[10]},${x[11]},${x[12]},${x[13]},${x[14]},${x[15]},
+        ]
+    }
 }
 
 const fn register_entry(_ name: Ident, _ layers: [Layer;4]) -> Code<Item> {
@@ -4276,7 +4236,7 @@ const fn register_entry(_ name: Ident, _ layers: [Layer;4]) -> Code<Item> {
         powers[i] = quote { ${w}[${slot}] }
         i += 1
     }
-    let body = register_body<16,4>(layers,powers,0,inputs)
+    let body = register_body<16,4>(layers,powers,0,inputs,inputs,false)
     quote {
         pub fn ${name}(_ ${x}: [K;16], _ ${w}: [K;16]) -> [K;16] {
             ${..body}
@@ -4293,7 +4253,7 @@ const fn quartet_entry(_ name: Ident, _ copy: bool) -> Code<Item> {
     let width: Code<Expr> = if copy { quote { 8 } } else { quote { 4 } }
     let inputs: [Code<Expr>;4] = [quote { ${a} },quote { ${b} },quote { ${c} },quote { ${d} }]
     let factors: [Code<Expr>;4] = [quote { K::one() },quote { ${w} },quote { ${w} * ${w} },quote { ${w} * ${w} * ${w} }]
-    let body = scalar_digit(factors,0,0,inputs,inputs,inputs,copy)
+    let body = register_body<4,2>(FOUR,factors,0,inputs,inputs,copy)
     quote {
         pub fn ${name}(_ ${a}: K, _ ${b}: K, _ ${c}: K, _ ${d}: K, _ ${w}: K) -> [K;${width}] {
             ${..body}

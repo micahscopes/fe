@@ -47,12 +47,16 @@ same experiment at 24 already reaches the limit. No GPU code is needed
 to reproduce this result.
 
 The real client has 32 butterflies at size 16. Earlier code nested
-the continuation of *each* butterfly. In compact/src/lib.fe,
-register_body now composes four layers of sibling bindings. This needs
-one local array per layer. The short scalar_digit variant avoids those
-arrays. A useful extension would let a generator introduce a collection
-of independent fresh bindings and refer to them together in the next
-scope, with bounded depth and no mutable table in the emitted program.
-The test for that extension should check both identifier hygiene and
-generated code size. Increasing an evaluator limit alone does not give
-the client a scalable representation.
+the continuation of each butterfly. The current core::meta::bind_locals
+opens a group with a loop and closes it in reverse order. The Fe client
+composes four layers of eight bindings under the same depth budget.
+The scoped_locals driver tests check repeated labels and visibility.
+
+## Forwarding a size requirement
+
+Run `fe test --backend native forward_count.fe`. On f12fe425a6 the
+forwarder calls first before invoking a callback. The checker rejects
+the forwarded bound with 8-0093. Replacing `scoped(|| quote stmts { return })`
+with `quote stmts { return }` passes. The callback captures nothing.
+In the register generator this prevented forwarding the nonempty group
+requirement, so bind_locals checks it with an assertion at CTFE.

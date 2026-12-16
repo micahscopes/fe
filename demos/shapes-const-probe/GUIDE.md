@@ -135,14 +135,15 @@ Only the shape changes. The shape supplies the phases and destinations
 through `register_op`. The two operands of pair k are k and k + N/2.
 `register_pair` omits unit weights and invokes the ordinary Fe pair FFT.
 `register_body` binds each pair once and names its two destinations
-in a fresh layer. The generated sixteen-point body contains no loop
+in a CTFE table of projections. The generated sixteen-point body contains no loop
 over stages or pairs. The input conversion and power table are separate.
 
 The four-value digit used inside the 65,536-point GPU program has the
-same pair interpretation. Its `scalar_digit` keeps references to scalar
-projections, so a request for the first layer can return those references
-alongside the final values. See [the depth reduction](reductions/README.md)
-for why the larger generator uses a different representation.
+same generator. `core::meta::bind_locals` supplies one fresh variable
+per butterfly in a single callback, even when all labels are identical.
+A request for the first layer keeps its references alongside the final
+values. The GPU test checks that no temporary arrays remain in the
+sixteen-point body. See [the depth reduction](reductions/README.md).
 
 Run the native suite with `fe test --backend native demos/shapes-const-probe/compact`.
 The `register_grid` test in `crates/gpu/tests/shapes_matrix.rs` checks
