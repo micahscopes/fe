@@ -1,0 +1,201 @@
+//! Official SSZ Uint64 test vectors from ssz-test-vectors-v0.2.0.tar.gz.
+//!
+//! Archive sha256: a4431f19f99b6f153517cc53c96a0aba6e0713255e7283f795452b13ca91a776
+//!
+//! Vector paths are relative to the archive root:
+//!   fixtures/ssz/uint64/valid/default-uint64.json
+//!   fixtures/ssz/uint64/valid/uint64-zero.json
+//!   fixtures/ssz/uint64/valid/uint64-one.json
+//!   fixtures/ssz/uint64/valid/uint64-high_bit.json
+//!   fixtures/ssz/uint64/valid/uint64-max.json
+//!   fixtures/ssz/uint64/invalid/empty_input-invalid-uint64.json
+//!   fixtures/ssz/uint64/invalid/uint64-invalid-one_byte_short.json
+//!   fixtures/ssz/uint64/invalid/uint64-invalid-one_byte_long.json
+
+use core::option::Option
+use ingot::uint64::{decode_u64, encode_u64, hash_tree_root_u64}
+
+#[test]
+fn encodes_official_uint64_vectors() {
+    // fixtures/ssz/uint64/valid/uint64-zero.json
+    assert!(encode_u64(0) == [0, 0, 0, 0, 0, 0, 0, 0])
+    // fixtures/ssz/uint64/valid/default-uint64.json
+    assert!(encode_u64(0) == [0, 0, 0, 0, 0, 0, 0, 0])
+    // fixtures/ssz/uint64/valid/uint64-one.json
+    assert!(encode_u64(1) == [0x01, 0, 0, 0, 0, 0, 0, 0])
+    // fixtures/ssz/uint64/valid/uint64-high_bit.json
+    assert!(
+        encode_u64(9223372036854775808) == [0, 0, 0, 0, 0, 0, 0, 0x80],
+    )
+    // fixtures/ssz/uint64/valid/uint64-max.json
+    assert!(
+        encode_u64(18446744073709551615) == [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+    )
+}
+
+#[test]
+fn decodes_official_uint64_vectors() {
+    // fixtures/ssz/uint64/valid/uint64-zero.json
+    assert!(decode_u64([0, 0, 0, 0, 0, 0, 0, 0]) == Option::Some(0))
+    // fixtures/ssz/uint64/valid/default-uint64.json
+    let default_bytes: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    assert!(decode_u64(default_bytes) == Option::Some(0))
+    // fixtures/ssz/uint64/valid/uint64-one.json
+    let one_bytes: [u8; 8] = [0x01, 0, 0, 0, 0, 0, 0, 0]
+    assert!(decode_u64(one_bytes) == Option::Some(1))
+    // fixtures/ssz/uint64/valid/uint64-high_bit.json
+    let high_bit_bytes: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0x80]
+    assert!(
+        decode_u64(high_bit_bytes) == Option::Some(9223372036854775808),
+    )
+    // fixtures/ssz/uint64/valid/uint64-max.json
+    let max_bytes: [u8; 8] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+    assert!(
+        decode_u64(max_bytes) == Option::Some(18446744073709551615),
+    )
+}
+
+#[test]
+fn round_trips_official_uint64_vectors() {
+    assert!(decode_u64(encode_u64(0)) == Option::Some(0))
+    assert!(decode_u64(encode_u64(1)) == Option::Some(1))
+    assert!(
+        decode_u64(encode_u64(9223372036854775808)) == Option::Some(9223372036854775808),
+    )
+    assert!(
+        decode_u64(encode_u64(18446744073709551615)) == Option::Some(18446744073709551615),
+    )
+}
+
+#[test]
+fn rejects_short_and_long_uint64_inputs() {
+    // fixtures/ssz/uint64/invalid/empty_input-invalid-uint64.json
+    let empty: [u8; 0] = []
+    assert!(decode_u64(empty).is_none())
+    // fixtures/ssz/uint64/invalid/uint64-invalid-one_byte_short.json
+    let short: [u8; 7] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]
+    assert!(decode_u64(short).is_none())
+    // fixtures/ssz/uint64/invalid/uint64-invalid-one_byte_long.json
+    let long: [u8; 9] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09]
+    assert!(decode_u64(long).is_none())
+    // Lengths other than eight are rejected as well.
+    let one: [u8; 1] = [0x01]
+    assert!(decode_u64(one).is_none())
+    let wide: [u8; 32] = [0; 32]
+    assert!(decode_u64(wide).is_none())
+}
+
+#[test]
+fn hashes_official_uint64_vectors() {
+    // fixtures/ssz/uint64/valid/uint64-zero.json and default-uint64.json
+    let zero_root: [u8; 32] = [0; 32]
+    assert!(hash_tree_root_u64(0) == zero_root)
+    // fixtures/ssz/uint64/valid/uint64-one.json
+    let one_root: [u8; 32] = [
+        0x01,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]
+    assert!(hash_tree_root_u64(1) == one_root)
+    // fixtures/ssz/uint64/valid/uint64-high_bit.json
+    let high_bit_root: [u8; 32] = [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x80,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]
+    assert!(hash_tree_root_u64(9223372036854775808) == high_bit_root)
+    // fixtures/ssz/uint64/valid/uint64-max.json
+    let max_root: [u8; 32] = [
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0xff,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]
+    assert!(hash_tree_root_u64(18446744073709551615) == max_root)
+}

@@ -1,0 +1,62 @@
+//! SSZ Uint64 serialization and Merkle root.
+
+use core::num::IntDowncast
+use core::option::Option
+
+/// Number of bytes in a serialized SSZ Uint64.
+pub const U64_LEN: usize = 8
+
+/// Number of bytes in an SSZ chunk.
+pub const CHUNK_LEN: usize = 32
+
+/// Serializes a Uint64 as eight little-endian bytes.
+pub const fn encode_u64(_ value: u64) -> [u8; U64_LEN] {
+    var bytes: [u8; U64_LEN] = [0; U64_LEN]
+    var rest = value
+    var i: usize = 0
+    while i < U64_LEN {
+        let byte: u8 = (rest & 0xff).downcast_truncate()
+        bytes[i] = byte
+        rest = rest >> 8
+        i += 1
+    }
+    bytes
+}
+
+/// Decodes an SSZ Uint64 from exactly eight little-endian bytes.
+///
+/// Any other input length is rejected with `Option::None`; the input is
+/// neither padded nor truncated.
+pub const fn decode_u64<const N: usize>(_ bytes: [u8; N]) -> Option<u64> {
+    if N != U64_LEN {
+        return Option::None
+    }
+    var value: u64 = 0
+    var i: usize = 0
+    while i < U64_LEN {
+        let shift: u64 = (i * 8).downcast_truncate()
+        value |= (bytes[i] as u64) << shift
+        i += 1
+    }
+    Option::Some(value)
+}
+
+/// Packs the serialized bytes of a basic SSZ value into one 32-byte chunk.
+///
+/// The bytes occupy the left of the chunk and the right is zero padded.
+pub const fn chunk_from_bytes<const N: usize>(_ bytes: [u8; N]) -> [u8; CHUNK_LEN] {
+    assert!(N <= CHUNK_LEN)
+    var chunk: [u8; CHUNK_LEN] = [0; CHUNK_LEN]
+    var i: usize = 0
+    while i < N {
+        chunk[i] = bytes[i]
+        i += 1
+    }
+    chunk
+}
+
+/// Returns the SSZ `hash_tree_root` of a Uint64: its little-endian encoding
+/// right zero padded to one 32-byte chunk.
+pub const fn hash_tree_root_u64(_ value: u64) -> [u8; CHUNK_LEN] {
+    chunk_from_bytes(encode_u64(value))
+}
