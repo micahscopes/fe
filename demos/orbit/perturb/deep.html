@@ -122,7 +122,10 @@ function publish(snapshot){
     if(snapshot===preset)params.delete('orbit')
     else params.set('orbit','v2.'+snapshot.map(x=>x.toString(16).padStart(8,'0')).join(''))
     url.hash=params.toString()
-    if(url.href!==location.href)history.pushState(history.state,'',url)
+    if(url.href!==location.href){
+        try{history.pushState(history.state,"",url)}
+        catch(error){edited=true;console.warn("Could not save Orbit camera",error)}
+    }
 }
 const bits=x=>new Uint32Array(Float32Array.of(x).buffer)[0]
 function extent(side){
@@ -136,6 +139,8 @@ function resize(){
 function select(side){
     clearTimeout(timer)
     moving=false
+    // Camera history belongs to the gesture, even if rendering stalls.
+    publish(view)
     requested=side
     if(camera)backing=extent(side)
     viewport=visible(backing).join()
@@ -213,7 +218,6 @@ async function draw(){
                     }
                     clearPlacement()
                     displayed=snapshot
-                    if(left===1)publish(snapshot)
                     canvas.dataset.side=String(side)
                     canvas.dataset.rows=String(left===1?target:0)
                     canvas.dataset.remaining=String(left)
