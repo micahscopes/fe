@@ -12,20 +12,41 @@ pub const fn measured_offer(_ ns: u32) -> Score {
     Score { feasible: ns != 0, work: ns as u64 }
 }
 
-/// First feasible minimum. Returning count leaves the fallback to the caller.
-pub const fn cheapest<F: Fn(usize) -> Score>(_ count: usize, _ price: F) -> usize uses F::E {
-    var best = count
-    var cost: u64 = 0
+/// Within one observable boundary, feasible witnesses outrank infeasible
+/// ones. Strict improvement keeps the earliest witness on ties.
+pub trait Ranked: Copy {
+    const fn improves(self, _ previous: Self) -> bool
+}
+
+impl Ranked for Score {
+    const fn improves(self, _ previous: Self) -> bool {
+        self.feasible && (!previous.feasible || self.work < previous.work)
+    }
+}
+
+/// Evaluate each offer once, retaining its full witness for the parent.
+/// Supply an infeasible witness for empty menus. The index then stays count.
+pub const fn minimum<T: Ranked, F: Fn(usize) -> T>(
+    _ count: usize, _ empty: T, _ offer_at: F,
+) -> (usize, T) uses F::E {
+    var index = count
+    var best = empty
     var i: usize = 0
     while i < count {
-        let candidate = price(i)
-        if candidate.feasible && (best == count || candidate.work < cost) {
-            cost = candidate.work
-            best = i
+        let candidate = offer_at(i)
+        if candidate.improves(best) {
+            best = candidate
+            index = i
         }
         i += 1
     }
-    best
+    (index, best)
+}
+
+/// First feasible minimum. Returning count leaves the fallback to the caller.
+pub const fn cheapest<F: Fn(usize) -> Score>(_ count: usize, _ price: F) -> usize uses F::E {
+    let (index, _) = minimum(count, measured_offer(0), price)
+    index
 }
 
 #[test]
@@ -388,20 +409,27 @@ pub trait Options {
 }
 pub struct Plan { pub variant: usize, pub depth: usize, pub cost: usize }
 
-// The inner planner sees only a per-value allowance. A zero word
-// count signals no fit. Ties retain the first candidate.
-struct Choice { variant: usize, words: usize, cost: usize }
-const fn inner(_ allowance: usize) -> Choice uses (ops: Options) {
-    var best = Choice { variant: 0, words: 0, cost: 0 }
-    var i: usize = 0
-    while i < ops.count() {
-        let op = ops.offer(i)
-        if op.words != 0 && op.words <= allowance && (best.words == 0 || op.cost < best.cost) {
-            best = Choice { variant: i, words: op.words, cost: op.cost }
-        }
-        i = i + 1
+impl Copy for Offer {}
+impl Ranked for Offer {
+    const fn improves(self, _ previous: Self) -> bool {
+        self.words != 0 && (previous.words == 0 || self.cost < previous.cost)
     }
-    best
+}
+
+impl Copy for Plan {}
+impl Ranked for Plan {
+    const fn improves(self, _ previous: Self) -> bool {
+        self.depth != 0 && (previous.depth == 0 || self.cost < previous.cost)
+    }
+}
+
+// The inner planner sees only a per-value allowance.
+const fn inner(_ allowance: usize) -> (usize, Offer) uses (ops: Options) {
+    let empty = Offer { words: 0, cost: 0 }
+    minimum(ops.count(), empty, |i: usize| {
+        let op = ops.offer(i)
+        if op.words <= allowance { op } else { empty }
+    })
 }
 
 /// A region describes a legal uniform grouping of a fixed computation.
@@ -419,22 +447,17 @@ impl Copy for Region {}
 /// Fit a child to each possible parent before minimizing additive cost.
 /// Ties keep the first witness. Depth zero signals no feasible plan.
 pub const fn select_region<const N: usize>(_ budget: usize, _ regions: [Region; N]) -> Plan uses (ops: Options) {
-    var best = Plan { variant: 0, depth: 0, cost: 0 }
-    var i: usize = 0
-    while i < N {
+    let empty = Plan { variant: 0, depth: 0, cost: 0 }
+    let (_, selected) = minimum(N, empty, |i: usize| {
         let r = regions[i]
-        if r.live != 0 && r.depth != 0 {
-            let child = inner(budget / r.live)
-            if child.words != 0 {
-                let cost = r.uses_per_run * child.cost + r.overhead
-                if best.depth == 0 || cost < best.cost {
-                    best = Plan { variant: child.variant, depth: r.depth, cost }
-                }
+        if r.live == 0 || r.depth == 0 { empty } else {
+            let (variant, child) = inner(budget / r.live)
+            if child.words == 0 { empty } else {
+                Plan { variant, depth: r.depth, cost: r.uses_per_run * child.cost + r.overhead }
             }
         }
-        i += 1
-    }
-    best
+    })
+    selected
 }
 
 // Independent oracle. Each of three interior boundaries is hidden,
@@ -600,4 +623,31 @@ fn crossover_laws() {
     assert(crossover<2>([5,5], [2,6], [4,4]) == 0)
     assert(crossover<3>([1,5,9], [2,6,2], [4,4,4]) == 0)
     assert(crossover<2>([1,0xffffffff], [1,0xffffffff], [0xffffffff,1]) == 0x80000001)
+}
+
+// The faster provider does not fit the wider parent. Both compositions
+// cost one at budget eight, so the parent order must determine the full witness.
+struct FreeOptions {}
+impl Options for FreeOptions {
+    const fn count(ref self) -> usize { 3 }
+    const fn offer(ref self, _ i: usize) -> Offer {
+        if i == 0 { Offer { words: 0, cost: 0 } }
+        else if i == 1 { Offer { words: 2, cost: 1 } }
+        else { Offer { words: 4, cost: 0 } }
+    }
+}
+
+#[test]
+fn nested_witness_law() {
+    let wide = Region { depth: 2, live: 4, uses_per_run: 1, overhead: 0 }
+    let narrow = Region { depth: 1, live: 2, uses_per_run: 1, overhead: 1 }
+    with (Options = FreeOptions {}) {
+        let first = select_region<2>(8, [wide, narrow])
+        let second = select_region<2>(8, [narrow, wide])
+        assert(first.depth == 2 && first.variant == 1 && first.cost == 1)
+        assert(second.depth == 1 && second.variant == 2 && second.cost == 1)
+        let free = select_region<2>(16, [narrow, wide])
+        assert(free.depth == 2 && free.variant == 2 && free.cost == 0)
+        assert(select_region<2>(3, [wide, narrow]).depth == 0)
+    }
 }

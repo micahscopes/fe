@@ -1,4 +1,4 @@
-use parallel_plan::{Score, cheapest, measured_offer}
+use parallel_plan::{Ranked, Score, minimum, cheapest, measured_offer}
 use arithmetic::{priced, Product, Select}
 use structure::MulWide32
 use core::meta::{Code, Generate, Item, Ident, Expr, append, ident_of}
@@ -313,6 +313,7 @@ const fn packed_steps(_ boundary: u32, _ observers: [Demand; 16], _ cooperative:
 // Native RTX 5090 pass medians in ns, columns 1, 2, 4, 7.
 // The native probe transports up to ten literal three-bit widths.
 struct NativePlan { word: u32, work: u64 }
+impl core::Copy for NativePlan {}
 const fn native_schedule<const D: usize>(_ costs: [[u32; 4]; D], _ boundary: u32) -> u32 {
     priced_native<D>(costs, boundary).word
 }
@@ -359,13 +360,8 @@ const fn priced_outgoing<const D: usize>(_ costs: [[u32; 4]; D], _ gaps: [u32; 4
 // Only the final vector is visible. Each shape has its own interval costs.
 struct ShapePlan { tree: usize, plan: NativePlan }
 const fn cheapest_shape(_ choices: [NativePlan; 3]) -> ShapePlan {
-    var best: usize = 0
-    var t: usize = 1
-    while t < 3 {
-        if choices[t].work < choices[best].work { best = t }
-        t += 1
-    }
-    ShapePlan { tree: best, plan: NativePlan { word: choices[best].word, work: choices[best].work } }
+    let tree = cheapest(3, |i: usize| { Score { feasible: true, work: choices[i].work } })
+    ShapePlan { tree, plan: choices[tree] }
 }
 const WINNER: ShapePlan = cheapest_shape([PRICE_B, PRICE_L, PRICE_R])
 const WIN_LAYERS: [Layer; 16] = [B65536, L65536, R65536][WINNER.tree]
@@ -762,21 +758,29 @@ const fn pack_cover<const D: usize>(_ path: [usize; D], _ wide: usize) -> u32 {
 // A single physical pipeline serves both reader contracts. Compare
 // layouts only after each contract has optimized its own legal cuts.
 struct BrowserChoice { tiles: u32, hidden: NativePlan, visible: NativePlan }
+impl core::Copy for BrowserChoice {}
+impl Ranked for BrowserChoice {
+    const fn improves(self, _ previous: Self) -> bool {
+        self.tiles != 0 && (previous.tiles == 0 ||
+            self.hidden.work + self.visible.work < previous.hidden.work + previous.visible.work)
+    }
+}
+
 const fn browser_choice(_ prices: [[u32; 10]; 3], _ limit: usize) -> BrowserChoice {
     assert(limit >= 64)
-    let best = cheapest(3, |layout: usize| {
+    let absent = NativePlan { word: 0, work: 0 }
+    let empty = BrowserChoice { tiles: 0, hidden: absent, visible: absent }
+    let (_, best) = minimum(3, empty, |layout: usize| {
         if (64 << layout) <= limit {
-            let a = packed_steps(BROWSER_GAP, [UNUSED; 16], true, prices[layout])
-            let b = packed_steps(BROWSER_GAP, at_layer<16>(1, SNAPSHOT), true, prices[layout])
-            Score { feasible: true, work: a.work+b.work }
-        } else { Score { feasible: false, work: 0 } }
+            BrowserChoice {
+                tiles: [1, 2, 4][layout],
+                hidden: packed_steps(BROWSER_GAP, [UNUSED; 16], true, prices[layout]),
+                visible: packed_steps(BROWSER_GAP, at_layer<16>(1, SNAPSHOT), true, prices[layout]),
+            }
+        } else { empty }
     })
-    assert(best < 3)
-    BrowserChoice {
-        tiles: if best == 0 { 1 } else if best == 1 { 2 } else { 4 },
-        hidden: packed_steps(BROWSER_GAP, [UNUSED; 16], true, prices[best]),
-        visible: packed_steps(BROWSER_GAP, at_layer<16>(1, SNAPSHOT), true, prices[best]),
-    }
+    assert(best.tiles != 0)
+    best
 }
 // Private intermediates have canonical addresses. Any exchange may
 // independently take the cheapest legal implementation at its start.

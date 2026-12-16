@@ -43,6 +43,10 @@ The native and Wasm routes use Sonatina. The [GPU lowerer](../../crates/gpu/src/
 
 ## Why a child must sometimes keep several answers
 
+In Synthesis 3, [minimum](../../ingots/parallel_plan/src/lib.fe) visits each alternative once. Its callback returns a complete candidate. A strict comparison keeps the first witness on a tie. Each use supplies an infeasible initial candidate. Only compare candidates that meet the same external contract. The parent sets the budget before the child ranks providers, since the cheapest provider in isolation can exceed the parent's live storage.
+
+The browser uses the same function to select a common layout. Each layout carries both plans, one with a private intermediate and one with a visible snapshot. The winning plans feed dispatch directly. Missing measurements are excluded, while a valid computed cost of zero can win. The conditional Lean theorem in [Nested.lean](nested/Nested.lean) allows the number of child operations to depend on the cut and excludes zero-footprint providers. It assumes local and outer minimization and arithmetic without overflow.
+
 [The nested client](nested/src/lib.fe) offers two ways to compute a widening product. A parent gives the child a per-value allowance derived from its live width. With 80 words a depth-four transform fits the five-word implementation. With 96 it can select the six-word implementation. The scores are synthetic. Ordered scan reuses this interface and changes the number of live values and products. Composing 2x+1 then 3x+1 gives 6x+4. Reversing them gives 6x+3. A sum-only test would miss the error. Check both every exclusive prefix and the final total.
 
 [Polynomial multiplication](compact/src/lib.fe) makes the general problem visible. Two forward transforms feed a pointwise product and an inverse. A mixed representation costs 13 before the remaining work, versus 17 for two Montgomery outputs. Under one profile the totals become 24 versus 20. Dropping the second alternative early loses the optimum. This is a synthetic example of a real interface requirement.
@@ -55,12 +59,13 @@ From the Fe repository root with its build prerequisites installed, use the same
 
 ~~~sh
 cargo build --locked -p fe
+target/debug/fe test --backend native -O 0 ingots/parallel_plan
 target/debug/fe test --backend native -O 0 demos/shapes-const-probe/nested
 target/debug/fe test --backend native -O 0 demos/shapes-const-probe/compact
 cargo test --locked --profile test-release -p fe-gpu --test shapes_matrix nested_products -- --nocapture
 ~~~
 
-If Cargo uses a custom target directory, substitute its debug path. The recorded native run used the prebuilt synthesis compiler at d972c3be01. Five nested tests and eight compact tests passed. The nested tests compare both planners with six joint alternatives at each budget from 0 through 193. The GPU test passed on llvmpipe. It checks specialized arithmetic and transform answers. Its nested entry calls the shape transform directly, so it cannot attest that the selected cut ran. The compact client separately exercises generated GPU stages. Treat physical timings, correctness and schedule identity as separate results.
+If Cargo uses a custom target directory, substitute its debug path. With the Synthesis 3 compiler at f12fe425a6, 11 planner tests, eight nested tests and 36 compact tests passed. The nested tests compare both planners with six joint alternatives at each budget from 0 through 193. The GPU test passed on llvmpipe. It checks specialized arithmetic and transform answers. Its nested entry calls the shape transform directly, so it cannot attest that the selected cut ran. The compact client separately exercises generated GPU stages. Treat physical timings, correctness and schedule identity as separate results.
 
 ## First joint experiment
 

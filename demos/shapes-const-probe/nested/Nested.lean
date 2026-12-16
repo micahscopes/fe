@@ -1,24 +1,25 @@
 import Std
 
 /- A cut chooses the number of simultaneous values. An implementation has a
-   per-value footprint and a local cost. Natural numbers assume no overflow.
+   positive per-value footprint and a local cost. Work varies by cut,
+   as in ordered scan. Cut ranges over the admitted nonzero depths. Natural numbers assume no overflow.
    This proves the optimization rule, not correctness of GPU compilation. -/
 namespace Nested
 
 variable {Cut Impl : Type}
 variable (width : Cut → Nat) (words cost : Impl → Nat)
-variable (overhead : Cut → Nat) (work budget : Nat)
+variable (overhead : Cut → Nat) (work : Cut → Nat) (budget : Nat)
 
-def fits (d : Cut) (i : Impl) := words i * width d ≤ budget
+def fits (d : Cut) (i : Impl) := 0 < words i ∧ words i * width d ≤ budget
 
-def score (d : Cut) (i : Impl) := work * cost i + overhead d
+def score (d : Cut) (i : Impl) := work d * cost i + overhead d
 
 /-- Only feasible cuts need a local optimum. This allows a planner to report
     infeasible subproblems without fabricating feasible implementations. -/
 theorem compose (choose : Cut → Impl) (best : Cut)
     (positive : ∀ d, 0 < width d)
-    (inner : ∀ d i, words i ≤ budget / width d →
-      words (choose d) ≤ budget / width d ∧ cost (choose d) ≤ cost i)
+    (inner : ∀ d i, 0 < words i → words i ≤ budget / width d →
+      0 < words (choose d) ∧ words (choose d) ≤ budget / width d ∧ cost (choose d) ≤ cost i)
     (feasible : fits width words budget best (choose best))
     (outer : ∀ d, fits width words budget d (choose d) →
       score cost overhead work best (choose best) ≤ score cost overhead work d (choose d)) :
@@ -27,9 +28,9 @@ theorem compose (choose : Cut → Impl) (best : Cut)
       score cost overhead work best (choose best) ≤ score cost overhead work d i := by
   refine ⟨feasible, ?_⟩
   intro d i h
-  have ⟨ok, cheaper⟩ := inner d i ((Nat.le_div_iff_mul_le (positive d)).mpr h)
-  exact Nat.le_trans (outer d ((Nat.le_div_iff_mul_le (positive d)).mp ok))
-    (Nat.add_le_add_right (Nat.mul_le_mul_left work cheaper) _)
+  have ⟨valid, ok, cheaper⟩ := inner d i h.1 ((Nat.le_div_iff_mul_le (positive d)).mpr h.2)
+  exact Nat.le_trans (outer d ⟨valid, (Nat.le_div_iff_mul_le (positive d)).mp ok⟩)
+    (Nat.add_le_add_right (Nat.mul_le_mul_left (work d) cheaper) _)
 
 /-- Substitution of equivalent arithmetic operations across an arbitrary
     sequence of steps. The interpreter can also be instantiated by a cut. -/
