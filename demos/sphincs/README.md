@@ -85,3 +85,75 @@ alone to the fixed grid loops produced byte-identical WGSL to the original.
 The measurements establish the combined effect of specialization and
 fusion. They do not isolate register allocation or establish a speedup
 for a complete signer. Compilation time is excluded.
+
+## Observing a chain without changing its endpoint
+
+For fixed public labels and seed, a step has type (index, digest) →
+digest. Keccak rounds have the same form with a full 25-lane state.
+Running a prefix of length a and resuming at its absolute end for b
+more steps must equal the run of length a + b. The local index may
+restart at zero only if the implementation adds the original offset.
+Checkpoints.lean proves this law and both intermediate publications
+for any total step. It includes a counterexample to resetting the index.
+
+A reader can request any interior position k. The checkpoint example
+requires exactly three nonempty passes. With equal work per step, Fe
+minimizes the length of the longest pass. The first pass may end at k,
+leaving two passes for the suffix, or the second may end there, leaving
+two passes for the prefix. One of the two split pieces has at least
+half the length of that side, rounded up. These two possibilities give
+an independent lower bound. This objective limits work between cuts.
+It does not predict elapsed time or minimize total traffic.
+
+The search uses the same parallel_plan::frontier::covers as the NTT
+snapshot and affine scan. For 24 rounds, the maximum width is twelve
+and there are 88 legal triples. Native Fe compares every checkpoint
+against the separate theta, rho, pi, chi and iota operations. The usual
+unobserved permutation still runs in one loop. For 15 labelled chain
+steps, the maximum width is seven and there are 28 triples. CTFE retains
+a pair of boundaries for each of the fourteen possible requests.
+
+The checkpoint shader takes the lower-tree header with one additional
+word at index 9 containing k. The digests now start at word 10. Word 2
+is the absolute step. Only zero and the two selected boundaries are legal
+starts. The caller must associate each digest with the correct start,
+label and seed. A valid index alone cannot establish that association.
+
+To reproduce, set FE_SIGNING_EXPORT and FE_CHECKPOINT_EXPORT to absolute
+paths ending in lower.wgsl and cuts.wgsl in the same existing directory.
+Run the sphincs_permutation Cargo test above. From this directory run
+
+```sh
+node check/checkpoint-certificate.mjs "$out/cuts.plan" > "$out/Cuts.lean"
+lean "$out/Cuts.lean"
+node check/pack-checkpoints.mjs "$out" > "$out/checkpoints.js"
+```
+
+Lean checks the interpreter's fourteen pairs against the lower bound.
+This certifies the abstract peak step count for those pairs. It does
+not prove Fe lowering or cryptographic correctness. The browser probe
+uses public synthetic rows on a hardware WebGPU adapter. It alternates
+a single endpoint pass and three passes with intermediate readback copies.
+The latter feed output to the next input with device copies. Each run
+uses one submission. Every published digest array is checked against
+Rust after timing. The two modes expose different amounts of data.
+
+### Public fixture measurements
+
+On Slab Chromium WebGPU, AMD RDNA 3, the two repeats each alternated
+56 pairs after warmup. Each pair used 2,304 chains. The probe varies k
+over all fourteen interior steps four times. These medians are from the
+second run. Times exclude compilation and digest verification.
+
+| Publication | Longest pass | Sum of passes | GPU span | Host through map |
+|---|---:|---:|---:|---:|
+| Endpoint only | 686 µs | 686 µs | 686 µs | 2.6 ms |
+| Both cuts and endpoint | 280 µs | 703 µs | 753 µs | 2.7 ms |
+
+The GPU span includes work between the first and last timestamp.
+Shorter individual passes cost extra copies and elapsed time. The single
+submission cannot be cancelled between passes. No complete signature
+is assembled in this probe. Invalid checkpoint 0, checkpoint 15 and a
+start outside the selected pair all raised a device fault and preserved
+every output sentinel. The adapter uses the generated WebIDL methods
+except for the timestamp query setup and resolution.

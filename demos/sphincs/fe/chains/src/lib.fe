@@ -353,6 +353,58 @@ pub fn signing_chains() uses (
     if index >= src.load(0) {
         return
     }
+    lower_chain(index, SIGN_GROUP, 1)
+}
+
+// A public reader requests the digest after step k. Bound each submission
+// to seven permutations per lane. At most 7 + 49 + 343 candidate edges.
+const STOPS: [[usize; 2]; 15] = parallel_plan::frontier::checkpoints<15,7,28>(
+    [1,2,3,4,5,6,7], 399)
+
+// Narrow the bounded schedule once at CTFE. The device transports u32.
+const fn transport_stops() -> [[u32; 2]; 15] {
+    var result: [[u32; 2]; 15] = [[0; 2]; 15]
+    var i: usize = 1
+    while i < 15 {
+        let pair = STOPS[i]
+        assert(pair[0] > 0 && pair[0] < pair[1] && pair[1] < 15)
+        result[i] = [pair[0].downcast_truncate(), pair[1].downcast_truncate()]
+        i += 1
+    }
+    result
+}
+const DEVICE_STOPS: [[u32; 2]; 15] = transport_stops()
+
+#[cfg(target = "gpu")]
+pub fn checkpoint_plan() uses (dst: mut WriteBuffer<0, u32>) {
+    for k in 1..15 {
+        dst.store(2*(k-1), DEVICE_STOPS[k][0])
+        dst.store(2*(k-1)+1, DEVICE_STOPS[k][1])
+    }
+}
+
+// Word 9 names the required checkpoint. Word 2 is the absolute start
+// of this pass. Reject stale starts before any digest can be written.
+#[cfg(target = "gpu")]
+pub fn checkpoint_chains() uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>,
+) {
+    let index = at.global_x()
+    if index >= src.load(0) { return }
+    let k = src.load(9) as usize
+    assert(k > 0 && k < 15)
+    let a: u32 = DEVICE_STOPS[k][0]
+    let b: u32 = DEVICE_STOPS[k][1]
+    let start = src.load(2)
+    assert(start == 0 || start == a || start == b)
+    let end = if start == 0 { a } else if start == a { b } else { STEPS }
+    lower_chain(index, end-start, 2)
+}
+
+#[cfg(target = "gpu")]
+fn lower_chain(_ index: u32, _ group: u32, _ extra: usize) uses (
+    src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>,
+) {
     let row = src.load(1) + index / COLUMNS
     let second = row >= LOWER_WIDTH
     let tree = src.load(8)
@@ -363,7 +415,7 @@ pub fn signing_chains() uses (
         keypair: row % LOWER_WIDTH,
         chain_index: index % COLUMNS,
     }
-    map_chain(index, ref label, SIGN_GROUP, 1)
+    map_chain(index, ref label, group, extra)
 }
 
 #[cfg(target = "gpu")]
@@ -449,4 +501,34 @@ fn schedule_laws() {
     assert(32 + TILE * COLUMNS * 20 <= FRAME_BYTES)
     assert(choose_tile(LEAVES, COLUMNS, STEPS, 49152, PERMUTATIONS) == 64)
     assert(fuse(STEPS, TILE * COLUMNS, 32768) == 7)
+}
+
+#[test]
+fn checkpoint_law() {
+    let seed: Digest = [11; 18]
+    let start: Digest = [17; 18]
+    let label = top_label(17, 35)
+    let full = endpoint(ref seed, ref label, start)
+    for k in 1..15 {
+        let cuts = STOPS[k]
+        assert(cuts[0] == k || cuts[1] == k)
+        let expected_prefix = chain(ref seed, ref label, start, 0, k.downcast_truncate())
+        var digest = start
+        var first: usize = 0
+        var peak: usize = 0
+        for end in [cuts[0],cuts[1],15] {
+            assert(end > first && end-first <= 7)
+            if end-first > peak { peak = end-first }
+            digest = chain(ref seed, ref label, digest, first.downcast_truncate(), end.downcast_truncate())
+            if end == k { assert_digest(ref digest, ref expected_prefix) }
+            first = end
+        }
+        assert_digest(ref digest, ref full)
+        // Independently try every pair of interior boundaries.
+        for a in 1..14 {
+            for b in a+1..15 {
+                if a == k || b == k { assert(a >= peak || b-a >= peak || 15-b >= peak) }
+            }
+        }
+    }
 }

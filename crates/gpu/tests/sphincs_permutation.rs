@@ -334,3 +334,96 @@ fn check_chains(signing: bool) {
         std::fs::write(path, wgsl).unwrap();
     }
 }
+
+#[test]
+fn checkpoint_chains() {
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Gpu);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../demos/sphincs/fe/chains")
+        .canonicalize()
+        .unwrap();
+    let url = Url::from_directory_path(path).unwrap();
+    assert!(!driver::init_ingot(&mut db, &url));
+    driver::generation::prepare_ingots(&mut db, std::slice::from_ref(&url)).unwrap();
+    let ingot = db.workspace().containing_ingot(&db, url).unwrap();
+    let diags = db.run_on_ingot(ingot);
+    assert!(diags.is_empty(), "{}", diags.format_diags(&db));
+    let top = db.top_mod(ingot.root_file(&db).unwrap());
+    let plan = lower_function(&db, find_func(&db, top, "checkpoint_plan").unwrap()).unwrap();
+    let mut state = StageState {
+        buffers: BTreeMap::from([(0, vec![0; 28])]),
+        global_x: 0,
+    };
+    assert_eq!(
+        run_dispatch(&plan.module, plan.root, &mut state, 1).unwrap(),
+        Dispatch::Completed
+    );
+    let stops = &state.buffers[&0];
+    let kernel = lower_function(&db, find_func(&db, top, "checkpoint_chains").unwrap()).unwrap();
+    let (wgsl, _) = wgsl_roundtrip(&kernel.module);
+    let status = kernel.manifest.as_ref().unwrap().status;
+    assert!(status);
+    for (i, pair) in stops.chunks_exact(2).enumerate() {
+        let k = i as u32 + 1;
+        assert!(pair.contains(&k));
+        let row = 31 + i % 2;
+        let mut start = 0;
+        let mut prev: Option<Vec<u32>> = None;
+        for end in [pair[0], pair[1], 15] {
+            assert!((1..=7).contains(&(end - start)));
+            let (mut input, expected) = vector::chain_case(row, true, start as usize, end as usize);
+            input.insert(9, k);
+            if let Some(last) = prev {
+                assert_eq!(input[10..], last);
+                input[10..].copy_from_slice(&last);
+            }
+            let mut stage = StageState {
+                buffers: BTreeMap::from([(0, input), (1, vec![SENTINEL; 15])]),
+                global_x: 0,
+            };
+            if k == 8 {
+                let gpu = device::run_stage(&wgsl, &stage.buffers, 1, 1, status);
+                assert_eq!(gpu.status, Some(0));
+                assert_eq!(gpu.output[..10], expected);
+                assert_eq!(gpu.output[10..], [SENTINEL; 5]);
+            }
+            assert_eq!(
+                run_dispatch(&kernel.module, kernel.root, &mut stage, 3).unwrap(),
+                Dispatch::Completed
+            );
+            assert_eq!(stage.buffers[&1][..10], expected);
+            assert_eq!(stage.buffers[&1][10..], [SENTINEL; 5]);
+            prev = Some(stage.buffers[&1][..10].to_vec());
+            start = end;
+        }
+    }
+    for (k, start) in [(0, 0), (15, 0), (8, 14)] {
+        let (mut input, _) = vector::chain_case(31, true, 0, 0);
+        input[2] = start;
+        input.insert(9, k);
+        let mut stage = StageState {
+            buffers: BTreeMap::from([(0, input), (1, vec![SENTINEL; 15])]),
+            global_x: 0,
+        };
+        assert!(matches!(
+            run_dispatch(&kernel.module, kernel.root, &mut stage, 3).unwrap(),
+            Dispatch::Faulted { .. }
+        ));
+        assert_eq!(stage.buffers[&1], [SENTINEL; 15]);
+    }
+    if let Some(path) = std::env::var_os("FE_CHECKPOINT_EXPORT") {
+        let expected: Vec<_> = (1..=15)
+            .flat_map(|steps| vector::chain_prefix(true, 64, steps))
+            .collect();
+        std::fs::write(Path::new(&path).with_extension("expected"), expected).unwrap();
+        std::fs::write(
+            Path::new(&path).with_extension("plan"),
+            format!("{stops:?}"),
+        )
+        .unwrap();
+        std::fs::write(path, wgsl).unwrap();
+    }
+}

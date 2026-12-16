@@ -88,3 +88,46 @@ fn exact_covers() {
     assert(one.complete && one.count == 1)
     assert(one.recipes[0][0] == 0 && one.recipes[0][1] == 2)
 }
+
+/// For each requested interior checkpoint, minimize the longest of three
+/// intervals. Equal step costs and identical boundary representations are
+/// required. A pair of zero boundaries denotes an impossible request.
+/// Index by the number of completed steps, keeping index zero unused.
+pub const fn checkpoints<const D: usize, const K: usize, const C: usize>(
+    _ widths: [usize; K], _ attempts: usize,
+) -> [[usize; 2]; D] {
+    let menu = covers<D,K,3,C>(widths, [false; D], [[true; K]; D], attempts)
+    assert(menu.complete)
+    var result: [[usize; 2]; D] = [[0; 2]; D]
+    var peak = [D; D]
+    var i: usize = 0
+    while i < menu.count {
+        let ids = menu.recipes[i]
+        let a = widths[ids[0]]
+        let b = widths[ids[1]]
+        let c = widths[ids[2]]
+        let ab = if a > b { a } else { b }
+        let longest = if ab > c { ab } else { c }
+        let stops = [a,a+b]
+        var j: usize = 0
+        while j < 2 {
+            let stop = stops[j]
+            if longest < peak[stop] {
+                result[stop] = stops
+                peak[stop] = longest
+            }
+            j += 1
+        }
+        i += 1
+    }
+    result
+}
+
+#[test]
+fn checkpoint_laws() {
+    let rows = checkpoints<9,3,27>([1,3,5], 39)
+    assert(rows[0][0] == 0 && rows[2][0] == 0 && rows[7][1] == 0)
+    assert(rows[3][0] == 3 && rows[3][1] == 6)
+    assert(rows[6][0] == 3 && rows[6][1] == 6)
+    assert(rows[8][1] == 8)
+}

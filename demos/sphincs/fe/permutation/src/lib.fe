@@ -128,7 +128,13 @@ fn iota(_ state: mut State, _ round: usize) {
 
 /// Apply all 24 rounds in place.
 pub fn permute(_ state: mut State) {
-    for round in 0..24 {
+    rounds(mut state, 0, 24)
+}
+
+// Absolute indices keep iota aligned when a caller resumes a saved state.
+pub fn rounds(_ state: mut State, _ first: usize, _ end: usize) {
+    assert(first <= end && end <= 24)
+    for round in first..end {
         var delta: [Lane; 5] = [ZERO; 5]
         var tmp: State = [ZERO; 25]
         scheduled::step(mut state, mut delta, mut tmp)
@@ -254,6 +260,43 @@ fn generated_round_law() {
         for i in 0..25 {
             assert(reference[i].lo == actual[i].lo)
             assert(reference[i].hi == actual[i].hi)
+        }
+    }
+}
+
+// Split the permutation only when a consumer observes an interior state.
+// Twelve possible widths, at most 12 + 144 + 1728 candidate edges.
+const ROUND_CUTS: [[usize; 2]; 24] = parallel_plan::frontier::checkpoints<24,12,88>(
+    [1,2,3,4,5,6,7,8,9,10,11,12], 1884)
+
+#[test]
+fn checkpoint_rounds() {
+    var original: State = [ZERO; 25]
+    original[1] = Lane { lo: 0xffffffff, hi: 0x80000000 }
+    original[17] = Lane { lo: 0x12345678, hi: 0xabcdef12 }
+    var expected = original
+    permute(mut expected)
+    var prefix = original
+    for stop in 1..24 {
+        theta(mut prefix)
+        rho(mut prefix)
+        let shuffled = pi(ref prefix)
+        chi(ref shuffled, mut prefix)
+        iota(mut prefix, stop-1)
+        let cuts = ROUND_CUTS[stop]
+        assert(cuts[0] == stop || cuts[1] == stop)
+        var state = original
+        var first: usize = 0
+        for end in [cuts[0],cuts[1],24] {
+            assert(first < end && end-first <= 12)
+            rounds(mut state, first, end)
+            if end == stop || end == 24 {
+                let want = if end == stop { prefix } else { expected }
+                for i in 0..25 {
+                    assert(state[i].lo == want[i].lo && state[i].hi == want[i].hi)
+                }
+            }
+            first = end
         }
     }
 }

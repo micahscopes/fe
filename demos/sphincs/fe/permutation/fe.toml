@@ -1,3 +1,6 @@
 [ingot]
 name = "permutation"
 version = "0.1.0"
+
+[dependencies]
+parallel_plan = { path = "../../../../ingots/parallel_plan" }
