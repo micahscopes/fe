@@ -1,6 +1,7 @@
 // Export the original home preset from the Fe camera. No test oracle,
 // browser-side orbit arithmetic or reference shader goes into this page.
 import {readFileSync} from 'node:fs'
+import {createHash} from 'node:crypto'
 import {join} from 'node:path'
 import {deepInputBinding} from '../../webidl-catalog/input.mjs'
 import {animationBinding} from '../../webidl-catalog/animation.mjs'
@@ -17,6 +18,10 @@ const manifest=JSON.parse(readFileSync(join(dir,'perturb_reference.manifest.json
 const code=readFileSync(join(dir,'explorer_preview.wgsl'),'utf8')
 const camera=readFileSync(join(dir,'orbit_camera.wasm'))
 const cameraManifest=JSON.parse(readFileSync(join(dir,'orbit_camera.manifest.json')))
+// A captured frame is specific to the home preset, palette and grid.
+const png=process.argv[3]?readFileSync(process.argv[3]):null
+if(png&&createHash('sha256').update(png).digest('hex')!=='10b1db7b77c0cc9b1bce63136374fcd2fbee4e20178fdd533d6cab7964178d23')
+    throw Error('Unexpected home preview')
 const load=`${animationBinding(camera,cameraManifest)}
 ${deepInputBinding(cameraManifest)}
 const cameraBytes=Uint8Array.from(atob('${camera.toString('base64')}'),c=>c.charCodeAt(0))
@@ -25,5 +30,6 @@ ${wordBinding(wasm,manifest,'explorer_frame',completion)}
 ${retryBinding(manifest)}
 ${local('frame.js')}
 const preset=${JSON.stringify(preset)}
+const startup=${JSON.stringify(png?'data:image/png;base64,'+png.toString('base64'):null)}
 const create=()=>openOrbit(Uint8Array.from(atob('${wasm.toString('base64')}'),c=>c.charCodeAt(0)),${JSON.stringify(code)},[],true)`
 console.log(local('deep.html').replace('/* LOAD */',()=>load))

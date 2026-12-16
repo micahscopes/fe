@@ -89,3 +89,43 @@ pub fn orbit_explorer_home() uses (log: mut std::wasm::Log) {
     log.log_u64(value: HOME.zoom as u64)
     for i in 0..2 { log.log_u64(value: HOME.orientation[i] as u64) }
 }
+
+// A complete low-resolution layer precedes centre-out bands on the
+// requested grid. The last band may be shorter. Rows always belong to
+// the original square, even when the viewport clips its sides.
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_explorer_pass(_ side: u32, _ pass: u32, _ retained: u32)
+    uses (log: mut std::wasm::Log) {
+    assert(side > 0 && side <= 2048)
+    var index = pass
+    for level in [64,192] {
+        if retained < level && side > level {
+            if index == 0 {
+                log.log_u64(value: level as u64)
+                log.log_u64(value: 0)
+                log.log_u64(value: level as u64)
+                log.log_u64(value: 0)
+                return
+            }
+            index -= 1
+        }
+    }
+    let rows = 32768/side
+    let count = (side-1)/rows+1
+    if index >= count { return }
+    // Visit the middle block, its left neighbour, its right neighbour,
+    // then the next pair. Even counts end on the leftmost block.
+    let mid = count/2
+    let block = if index%2 == 0 { mid+index/2 } else { mid-(index+1)/2 }
+    let first = block*rows
+    let n = if side-first < rows { side-first } else { rows }
+    let short = count*rows-side
+    let done = if index == count-1 { side } else if count%2 == 0 && index == count-2 {
+        (index+1)*rows-short
+    } else { (index+1)*rows }
+    log.log_u64(value: side as u64)
+    log.log_u64(value: first as u64)
+    log.log_u64(value: n as u64)
+    log.log_u64(value: done as u64)
+}

@@ -11,7 +11,7 @@ import {home,component,round,escape} from './home-oracle.mjs'
 const [dir,size='8',mode]=process.argv.slice(2)
 const side=Number(size)
 assert.ok(!mode||mode==='preview'||mode==='slice'||(['scale','depth','cadence','compare'].includes(mode)&&side===2048))
-assert.ok(Number.isInteger(side)&&side>0&&(side<=64||side===2048)&&(side&(side-1))===0)
+assert.ok(Number.isInteger(side)&&side>0&&(side<=64||side===2048))
 const {budget,re,im,zoom,zoomBits}=await home(dir)
 const view=[side,budget,zoomBits,...component(round(re)),...component(round(im))]
 const ranges=side===2048?[[0,8],[side*side/2-4,8],[side*side-8,8]]:[[0,side*side]]
@@ -24,7 +24,7 @@ const samples=ranges.map(([first,length])=>{
         const actual=escape(re+dx,im+dy,budget,detail)
         phases.push(detail.phase??0)
         assert.notEqual(actual,null)
-        assert.equal(escape(round(re)+dx,round(im)+dy,budget),actual)
+        assert.equal(escape(round(re)+round(dx),round(im)+round(dy),budget),actual)
         expected.push(actual)
     }
     return {first,length,expected,phases}

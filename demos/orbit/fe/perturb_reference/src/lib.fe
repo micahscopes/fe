@@ -1249,7 +1249,7 @@ pub fn orbit_dispatch(_ operation: u32, _ pixels: u32) -> u32 uses (log: mut std
 #[cfg(target = "wasm")]
 #[unsafe(export)]
 pub fn explorer_window(_ side: u32, _ first: u32, _ limit: u32) -> u32 {
-    if side == 0 || side > 2048 || (side & (side-1)) != 0 { return 0 }
+    if side == 0 || side > 2048 { return 0 }
     if first >= side*side { return 0 }
     let left = side*side-first
     let cap = if limit > 65534*64 { 65534*64 } else { limit }
@@ -1259,7 +1259,7 @@ pub fn explorer_window(_ side: u32, _ first: u32, _ limit: u32) -> u32 {
 #[cfg(target = "wasm")]
 #[test]
 fn window_bounds() {
-    assert(explorer_window(3,0,1) == 0 && explorer_window(2048,0,0) == 0)
+    assert(explorer_window(3,0,1) == 1 && explorer_window(2049,0,1) == 0 && explorer_window(2048,0,0) == 0)
     assert(explorer_window(2048,0,0xffffffff) == 65534*64)
     assert(explorer_window(2048,65534*64,0xffffffff) == 128)
     assert(explorer_window(2048,0xffffffff,8) == 0)
@@ -1309,10 +1309,10 @@ pub fn orbit_deep_sample(_ steps: u32, _ a: u32, _ b: u32, _ c: u32, _ d: u32,
 
 /// Outward Q13 component bound. Every previous center is zero or a
 /// certified continuation, hence at most two in magnitude.
-fn upper_component(_ value: Magnitude) -> u32 {
-    let whole = value.at(3)
+fn upper_component<W: Limbs>(_ value: W) -> u32 {
+    let whole = value.at(W::SIZE-1)
     assert(whole <= 2)
-    (whole << 13) + (value.at(2) >> 19) + 1
+    (whole << 13) + (value.at(W::SIZE-2) >> 19) + 1
 }
 
 /// For any t>0, (x²+y²+t²)/(2t) >= sqrt(x²+y²).
@@ -1325,25 +1325,20 @@ fn norm_q13(_ x: u32, _ y: u32) -> u32 {
     (x*x + y*y + t*t + (2*t-1)) / (2*t)
 }
 
-fn norm_upper(_ z: OrbitCenter<Magnitude>) -> Magnitude {
+fn norm_upper<W: Limbs>(_ z: OrbitCenter<W>) -> W {
     let n = norm_q13(upper_component(z.re.magnitude()),upper_component(z.im.magnitude()))
-    let fraction = words::single<Magnitude>(2,(n & 8191) << 19)
-    fraction.with_word(3,n >> 13)
+    let fraction = words::single<W>(W::SIZE-2,(n & 8191) << 19)
+    fraction.with_word(W::SIZE-1,n >> 13)
 }
 
 // The explorer entry has its own geometry contract. The fourth word
 // encodes the binary32 half-span, not the discrete camera exponent.
-// Select only grids for which every offset is exactly representable.
+// Shift the binary32 significand into Q96 before dividing by the
+// requested side. The camera minimum keeps at least 11 guard bits.
 fn grid_shift(_ side: u32, _ zoom: u32) -> u32 {
-    assert(side > 0 && side <= 2048 && (side & (side-1)) == 0)
-    var n = side
-    var bits: u32 = 54
-    while n > 1 {
-        n = n >> 1
-        bits += 1
-    }
-    assert((zoom >> 23) >= bits && zoom <= 0x40400000)
-    (zoom >> 23)-bits
+    assert(side > 0 && side <= 2048)
+    assert((zoom >> 23) >= 65 && zoom <= 0x40400000)
+    (zoom >> 23)-54
 }
 
 #[cfg(target = "wasm")]
@@ -1373,6 +1368,24 @@ fn grid_component(_ x: u32, _ side: u32, _ zoom: u32, _ shift: u32) -> Real {
         let carry = high >> (32-bits)
         if carry != 0 { limbs[i+2] = carry }
     }
+    // Long division in base 65536. The remainder is below 2048
+    // so the next partial dividend fits in 27 bits. Round magnitude
+    // once, preserving reflection at the centre of odd-sized grids.
+    var rem: u32 = 0
+    for j in 0..4 {
+        let k = 3-j
+        let upper = (rem << 16) | (limbs[k] >> 16)
+        let lower = ((upper%side) << 16) | (limbs[k] & 65535)
+        limbs[k] = ((upper/side) << 16) | (lower/side)
+        rem = lower%side
+    }
+    if 2*rem >= side {
+        var carry: u32 = 1
+        for j in 0..4 {
+            limbs[j] = limbs[j].wrapping_add(carry)
+            if limbs[j] != 0 { carry = 0 }
+        }
+    }
     let sign = if negative { SIGN } else { 0 }
     component(limbs[0],limbs[1],limbs[2],limbs[3] | sign)
 }
@@ -1399,22 +1412,32 @@ pub fn explorer_retry(_ side: u32, _ steps: u32, _ zoom: u32,
         Option::Some(value) => value,
         Option::None => return PENDING,
     }
-    var z = OrbitCenter<Magnitude>::zero()
-    var radius = words::zero<Magnitude>()
+    let sample = resolve_point(point,steps)
+    if sample != PENDING { return sample }
+    // Keep the same rounded coordinate. Only widen the orbit enclosure.
+    resolve_point(OrbitCenter {
+        re: widen<RetryMagnitude>(Real { value: point.re }),
+        im: widen<RetryMagnitude>(Real { value: point.im }),
+    },steps)
+}
+
+fn resolve_point<W: Limbs>(_ point: OrbitCenter<W>, _ steps: u32) -> u32 {
+    var z = OrbitCenter<W>::zero()
+    var radius = words::zero<W>()
     var k: u32 = 0
     while k < steps {
-        let (next,local) = match square_plus_anchor<Magnitude,LimbMul32>(z,point) {
+        let (next,local) = match square_plus_anchor<W,LimbMul32>(z,point) {
             Option::Some(value) => value,
             Option::None => return PENDING,
         }
-        radius = match grow_disk<Magnitude,LimbMul32>(norm_upper(z),radius,local) {
+        radius = match grow_disk<W,LimbMul32>(norm_upper(z),radius,local) {
             Option::Some(value) => value,
             Option::None => return PENDING,
         }
         k += 1
-        match classify_disk<Magnitude,LimbMul32>(next,radius) {
+        match classify_disk<W,LimbMul32>(next,radius) {
             Option::Some(Decision::Continue) => { z = next }
-            Option::Some(Decision::Escape) => return smooth_escape(k,preview_digits(next.re),preview_digits(next.im)),
+            Option::Some(Decision::Escape) => return smooth_escape(k,orbit_digits(next.re),orbit_digits(next.im)),
             _ => return PENDING,
         }
     }
@@ -1550,6 +1573,15 @@ fn explorer_offset_law() {
     assert(equal_real(first.negated(),last))
     assert(equal_real(last,real(false,2,0xffa00000,0)))
     assert(equal_real(grid_component(0,1,zoom,grid_shift(1,zoom)),Real::zero()))
+    assert(equal_real(grid_component(1,3,zoom,grid_shift(3,zoom)),Real::zero()))
+    let third = grid_component(2,3,0x3f800000,grid_shift(3,0x3f800000))
+    assert(equal_real(third,component(0xaaaaaaab,0xaaaaaaaa,0xaaaaaaaa,0)))
+    for side in [3,7,319,390,844,1291,2047] {
+        let shift = grid_shift(side,0x33271301)
+        let a = grid_component(0,side,0x33271301,shift)
+        let b = grid_component(side-1,side,0x33271301,shift)
+        assert(equal_real(a.negated(),b))
+    }
 }
 
 // Generate the retained diagonals of z²+c in radix 8192. Each real
@@ -1615,12 +1647,12 @@ impl Generate for PreviewSquare {
     }
 }
 
-fn preview_digits(_ z: Fixed<Magnitude>) -> [u32;8] {
+fn orbit_digits<W: Limbs>(_ z: Fixed<W>) -> [u32;8] {
     let w = z.magnitude()
-    let a = w.at(0)
-    let b = w.at(1)
-    let c = w.at(2)
-    let d = w.at(3)
+    let a = w.at(W::SIZE-4)
+    let b = w.at(W::SIZE-3)
+    let c = w.at(W::SIZE-2)
+    let d = w.at(W::SIZE-1)
     assert(d < 16)
     var parts = [(a >> 5)&8191,(a >> 18)&8191,((a >> 31)|(b << 1))&8191,
         (b >> 12)&8191,((b >> 25)|(c << 7))&8191,(c >> 6)&8191,c >> 19,d]
@@ -1670,8 +1702,8 @@ fn smooth_escape(_ count: u32, _ x: [u32;8], _ y: [u32;8]) -> u32 {
 // Omitted columns contribute < 7 units per product, then the guard
 // loses < 1. Both components together cost < 32 units, one Q86 unit.
 fn preview_sample(_ point: OrbitCenter<Magnitude>, _ steps: u32) -> u32 {
-    let a = preview_digits(point.re)
-    let b = preview_digits(point.im)
+    let a = orbit_digits(point.re)
+    let b = orbit_digits(point.im)
     var x: [u32;8] = [0;8]
     var y: [u32;8] = [0;8]
     var hi: u32 = 0
