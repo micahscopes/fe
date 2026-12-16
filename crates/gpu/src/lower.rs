@@ -24,9 +24,8 @@
 //!   grant, with an inert slide, returns a snapshot at the yield. The caller
 //!   holds that data in a local place for the grant.
 //! * Operators on primitives are built-in operations that carry their
-//!   overflow behaviour. The only callees the lowering takes for operations are the numeric
-//!   externs of the core library (`__add_u32`, ...), as the front end resolves them; every
-//!   other callee, a method of a core operator trait included, is lowered as a call.
+//!   overflow behaviour. Core numeric externs and primitive IntDowncast truncation
+//!   are recognized by resolved declaration. Other numeric methods lower as calls.
 //! * What can fault becomes a test and `Stmt::Fault(code)` (`FaultKind` has the codes): an
 //!   operation with `Overflow::Checked`, a division or remainder by zero (in both overflow
 //!   modes), a signed `MIN / -1` in checked mode, a `CheckIndex` statement, an access of a
@@ -37,6 +36,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use common::diagnostics::Span;
+use common::ingot::IngotKind;
 use hir::analysis::{
     diagnostics::SpannedHirAnalysisDb,
     semantic::{
@@ -55,7 +55,8 @@ use hir::analysis::{
         adt_def::AdtRef,
         corelib::{
             NumericExternIntrinsic, RuntimeBuiltinFuncKind, concrete_usize,
-            core_numeric_const_intrinsic, resolve_std_trait, runtime_builtin_func_kind,
+            core_numeric_const_intrinsic, resolve_core_trait, resolve_std_trait,
+            runtime_builtin_func_kind,
         },
         drop_glue::{adt_drop_impl, implements_drop},
         provider::AddressSpace,
@@ -2774,6 +2775,23 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 if let Some((prim, overflow)) = numeric_extern_prim(db, func) {
                     return self.lower_prim_call(dst, prim, overflow, args, out);
                 }
+                // Core's IntWord implementation stages the low bits through u256.
+                // For primitive shader integers these are exactly the bits of a
+                // scalar cast. Custom IntWord conversions must run their own code.
+                if let [arg] = args
+                    && is_core_truncate(db, func)
+                    && let [src, target] = callee.subst(db).generic_args(db)
+                    && src.as_capability(db).is_none()
+                    && target.as_capability(db).is_none()
+                    && let Ok(from) = self.lw.num_of(*src)
+                    && let Ok(to) = self.lw.num_of(*target)
+                    && from.kind != NumKind::Bool
+                    && to.kind != NumKind::Bool
+                {
+                    let value = self.value_of(vidx(arg.value), out)?;
+                    let truncated = self.cast(from, to, value)?;
+                    return self.assign_local(dst, truncated, out);
+                }
                 if func.body(db).is_none() {
                     let who = owner_name(db, callee.owner(db));
                     return Err(format!(
@@ -3461,6 +3479,23 @@ fn literal_predicate(e: &Expr) -> Option<bool> {
         }
         _ => None,
     }
+}
+
+/// Resolve the trait separately because IntDowncast takes a type parameter.
+/// Require the actual core implementation, not a user's implementation of
+/// the same trait. The caller checks both substituted IntWord types.
+fn is_core_truncate<'db>(db: &'db dyn SpannedHirAnalysisDb, func: Func<'db>) -> bool {
+    if func.top_mod(db).ingot(db).kind(db) != IngotKind::Core {
+        return false;
+    }
+    let Some(method) = func.trait_method_def(db) else {
+        return false;
+    };
+    let Some(trait_def) = resolve_core_trait(db, func.scope(), &["num", "IntDowncast"]) else {
+        return false;
+    };
+    method.containing_trait(db) == Some(trait_def)
+        && method.name(db).to_opt().is_some_and(|n| n.data(db) == "downcast_truncate")
 }
 
 /// The primitive operation that `func` is, if the front end resolves it to one of the numeric

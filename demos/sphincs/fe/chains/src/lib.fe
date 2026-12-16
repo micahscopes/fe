@@ -358,28 +358,26 @@ pub fn signing_chains() uses (
 
 // A public reader requests the digest after step k. Bound each submission
 // to seven permutations per lane. At most 7 + 49 + 343 candidate edges.
-const STOPS: [[usize; 2]; 15] = parallel_plan::frontier::checkpoints<15,7,28>(
-    [1,2,3,4,5,6,7], 399)
-
-// Narrow the bounded schedule once at CTFE. The device transports u32.
-const fn transport_stops() -> [[u32; 2]; 15] {
-    var result: [[u32; 2]; 15] = [[0; 2]; 15]
-    var i: usize = 1
-    while i < 15 {
-        let pair = STOPS[i]
+// Every interior step must have a legal pair before the GPU can index it.
+const fn checked_stops() -> [[usize; 2]; 15] {
+    let stops = parallel_plan::frontier::checkpoints<15,7,28>(
+        [1,2,3,4,5,6,7], 399)
+    var k: usize = 1
+    while k < 15 {
+        let pair = stops[k]
         assert(pair[0] > 0 && pair[0] < pair[1] && pair[1] < 15)
-        result[i] = [pair[0].downcast_truncate(), pair[1].downcast_truncate()]
-        i += 1
+        assert(pair[0] == k || pair[1] == k)
+        k += 1
     }
-    result
+    stops
 }
-const DEVICE_STOPS: [[u32; 2]; 15] = transport_stops()
+const STOPS: [[usize; 2]; 15] = checked_stops()
 
 #[cfg(target = "gpu")]
 pub fn checkpoint_plan() uses (dst: mut WriteBuffer<0, u32>) {
     for k in 1..15 {
-        dst.store(2*(k-1), DEVICE_STOPS[k][0])
-        dst.store(2*(k-1)+1, DEVICE_STOPS[k][1])
+        dst.store(2*(k-1), STOPS[k][0].downcast_truncate())
+        dst.store(2*(k-1)+1, STOPS[k][1].downcast_truncate())
     }
 }
 
@@ -393,8 +391,8 @@ pub fn checkpoint_chains() uses (
     if index >= src.load(0) { return }
     let k = src.load(9) as usize
     assert(k > 0 && k < 15)
-    let a: u32 = DEVICE_STOPS[k][0]
-    let b: u32 = DEVICE_STOPS[k][1]
+    let a: u32 = STOPS[k][0].downcast_truncate()
+    let b: u32 = STOPS[k][1].downcast_truncate()
     let start = src.load(2)
     assert(start == 0 || start == a || start == b)
     let end = if start == 0 { a } else if start == a { b } else { STEPS }

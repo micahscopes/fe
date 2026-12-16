@@ -157,3 +157,15 @@ is assembled in this probe. Invalid checkpoint 0, checkpoint 15 and a
 start outside the selected pair all raised a device fault and preserved
 every output sentinel. The adapter uses the generated WebIDL methods
 except for the timestamp query setup and resolution.
+
+### Checkpoint indices on the GPU
+
+The chain kernel reads the same checked table of Fe `usize` indices as
+the CPU and calls `downcast_truncate` at the device boundary. The GPU
+backend recognizes the resolved core method for supported primitive
+integers. Other implementations retain their own conversion semantics.
+Run `cargo test -p fe-gpu --test truncate --test sphincs_permutation`
+with a Vulkan adapter to check lowering and the client. From the repository
+root, `lean demos/shapes-const-probe/compact/Truncate.lean` checks the
+bit identities used to eliminate the intermediate 256-bit word. The
+proof covers the arithmetic model only.

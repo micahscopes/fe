@@ -1,0 +1,26 @@
+use core::num::IntDowncast
+use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
+
+pub fn offset(_ x: usize) -> u32 { x.downcast_truncate() }
+
+pub fn narrow() uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>,
+) {
+    let i = at.global_x() as usize
+    if i >= src.len() { return }
+    let x = src.load(i)
+    let signed: i32 = x.downcast_truncate()
+    let low: u8 = signed.downcast_truncate()
+    let half: u16 = x.downcast_truncate()
+    let index: usize = x.downcast_truncate()
+    dst.store(4*i, offset(index))
+    dst.store(4*i+1, signed.downcast_truncate())
+    dst.store(4*i+2, low as u32)
+    dst.store(4*i+3, half as u32)
+}
+
+// A truncation cannot erase a fault while computing the argument.
+pub fn from_load() uses (src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>) {
+    let byte: u8 = src.load(1).downcast_truncate()
+    dst.store(0, byte as u32)
+}
