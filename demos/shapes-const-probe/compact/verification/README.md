@@ -179,7 +179,7 @@ directory. The checked-in certificate alone suffices for the Lean steps.
 
 ```sh
 export LEAN_PATH="$D"
-for m in Layer Square PathPhase; do
+for m in Layer Square PathPhase ArrayPaths PassPaths; do
   lean -o "$D/$m.olean" "$m.lean" || exit 1
 done
 lean -DautoImplicit=false -DwarningAsError=true verification/OrbitPaths.lean
@@ -200,6 +200,19 @@ checks the decoded terms and rejects a changed stride. Several physical
 schedules share a mathematical decomposition. The separate exhaustive
 test checks every node against an independent model.
 
-The port and twiddle lemmas describe individual steps. A proof that the
-array loop visits precisely these paths, and a proof of backend lowering,
-remain open. Each backend still needs output and intermediate checks.
+ArrayPaths.lean tracks the partial sum at every cut. A slot with
+remaining digit j receives exactly the inputs whose index modulo the
+suffix is j. The two halves of each butterfly partition those inputs.
+The proof starts with singleton slots and ends with all inputs at each
+frequency. The arithmetic uses exact field elements.
+
+PassPaths.lean gives a second interpretation using local tiles. It
+decodes each output slot into its lane and local index and composes
+Layer.tileResult across any list of positive pass widths summing to 16.
+The generator checks the starting layer and width of each pass against
+all three recorded runs. Each generated theorem now equates this tiled
+array computation with the forward transform.
+
+This proves a value law for logical tiles. The Lean functions model the
+Fe operations by hand. The proof leaves physical placement, publications,
+barriers, word arithmetic and compiler lowering to separate checks.

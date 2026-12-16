@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto'
 import assert from 'node:assert/strict'
 const [file,trace]=process.argv.slice(2)
 const bytes=readFileSync(file), raw=readFileSync(trace)
-const {setup}=JSON.parse(raw)
+const {setup,traces}=JSON.parse(raw)
 const hash=b=>createHash('sha256').update(b).digest('hex')
 const trap=()=>{throw Error('unexpected host call')}
 const {instance:{exports:fe}}=await WebAssembly.instantiate(bytes,{env:{
@@ -15,11 +15,20 @@ const names=['b65536@measured','b65536@exposed','cached@measured','cached@expose
     'groups@measured','groups@exposed','rtx@replay','grid@measured','axes@measured','prefix@exposed']
 assert.deepEqual(Object.keys(setup).sort(),[...names].sort())
 assert.equal(new Set(names.map(key=>setup[key].command)).size,names.length)
-const output=['import PathPhase','-- Wasm SHA-256 '+hash(bytes),'-- Trace SHA-256 '+hash(raw),
+const output=['import PassPaths','-- Wasm SHA-256 '+hash(bytes),'-- Trace SHA-256 '+hash(raw),
     'namespace PathPhase.Orbit','open CyclicSquare','set_option maxHeartbeats 1000000']
 for(const name of names){
     const id=name.replace('@','_')
-    const {command,schedule}=setup[name]
+    const {command,schedule,steps}=setup[name]
+    let start=0
+    const cuts=steps.map(w=>{
+        assert.ok(Number.isInteger(w)&&w>0&&w<=16)
+        const cut=[start,w]
+        start+=w
+        return cut
+    })
+    assert.equal(start,16)
+    assert.deepEqual(traces[name].map(t=>t.slice(0,2)),[...cuts,...cuts,...cuts])
     for(const x of [command,schedule])assert.equal(x>>>0,x)
     const rows=Array.from({length:16},(_,d)=>{
         const word=(i,f)=>fe.graph_word(command,schedule,d,i,f)>>>0
@@ -44,8 +53,8 @@ for(const name of names){
         '  ['+rows.map(([a,b])=>'('+a+','+b+')').join(', ')+']',
         'def '+id+'_tree : Tree :=','  '+tree(0,16),
         'theorem '+id+'_correct (input : I → K) (k : I) :',
-        '    pathSum (readRows 1 65536 '+id+') input k = fourier input k :=',
-        '  emitted _ '+id+'_tree (by decide +kernel) input k',
+        '    passes '+id+' ['+steps.join(', ')+'] 0 (buffer input) k.val = fourier input k :=',
+        '  scheduled _ _ '+id+'_tree (by decide +kernel) (by decide +kernel) (by decide +kernel) input k',
         '#print axioms '+id+'_correct')
 }
 output.push('', '-- Refuse a valid power of two attached to the wrong cut.',
