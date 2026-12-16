@@ -1,6 +1,6 @@
 // Export the original home preset from the Fe camera. No test oracle,
 // browser-side orbit arithmetic or reference shader goes into this page.
-import {readFileSync} from 'node:fs'
+import {readFileSync,writeFileSync} from 'node:fs'
 import {createHash} from 'node:crypto'
 import {join} from 'node:path'
 import {deepInputBinding} from '../../webidl-catalog/input.mjs'
@@ -31,6 +31,12 @@ if(preview&&createHash('sha256').update(preview).digest('hex')!=='95aee2d2cd0795
     throw Error('Unexpected distance preview')
 const image=bytes=>JSON.stringify(bytes?'data:image/png;base64,'+bytes.toString('base64'):null)
 const repair=process.argv.includes('--repair')?readFileSync(join(dir,'orbit_repair.wgsl'),'utf8'):null
+const tiles=process.argv.includes('--tiles')?['orbit_region','child-4'].map(name=>{
+    const bytes=readFileSync(join(dir,name+'.wgsl'))
+    const file=name+'-'+createHash('sha256').update(bytes).digest('hex').slice(0,16)+'.wgsl'
+    writeFileSync(join(dir,file),bytes)
+    return file
+}):null
 const load=`${animationBinding(camera,cameraManifest)}
 ${deepInputBinding(cameraManifest)}
 const cameraBytes=Uint8Array.from(atob('${camera.toString('base64')}'),c=>c.charCodeAt(0))
@@ -39,10 +45,11 @@ ${wordBinding(wasm,manifest,'explorer_frame',completion)}
 ${retryBinding(manifest)}
 ${local('frame.js')}
 ${local('ordered.js')}
+${local('tiles.js')}
 const preset=${JSON.stringify(preset)}
 const selectable=${selectable}
 const distanceMode=selectable&&new URLSearchParams(location.search).get('shade')==='distance'
 const startup=distanceMode?${image(preview)}:${image(png)}
 const shader=distanceMode?${JSON.stringify(alternate)}:${JSON.stringify(code)}
-const create=()=>openOrbit(Uint8Array.from(atob('${wasm.toString('base64')}'),c=>c.charCodeAt(0)),shader,[],true,distanceMode||${opening},${JSON.stringify(repair)})`
+const create=()=>openOrbit(Uint8Array.from(atob('${wasm.toString('base64')}'),c=>c.charCodeAt(0)),shader,[],true,distanceMode||${opening},${JSON.stringify(repair)},distanceMode?null:${JSON.stringify(tiles)})`
 console.log(local('deep.html').replace('/* LOAD */',()=>load))

@@ -234,3 +234,12 @@ summed GPU milliseconds, elapsed through queue completion and elapsed
 through validation mapping. The last tile row includes padding outside
 the visible crop. Every valid output must match the reference on the crop.
 One invalid origin tests status propagation and untouched values.
+
+To enable the tile schedule in the viewer, place orbit_region.wgsl and
+child-4.wgsl alongside the existing viewer assets. Add --tiles to the
+deep.mjs export and serve the two hash-suffixed WGSL files beside the
+page. The page requests them only for large escape views. The camera
+phases partition the visible tile grid. Run check-tiles.mjs in the
+parent directory with orbit_camera.wasm to check clipped edges and
+disjoint coverage. The comparison harness forces its reference iframe
+onto the original grid path even when the viewer supports tiles.

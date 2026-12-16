@@ -67,6 +67,8 @@ async (mode='compare')=>{
     }
     replace('new URLSearchParams(location.hash.slice(1))',"new URLSearchParams('orbit="+camera+"')")
     replace('new URLSearchParams(location.search)','new URLSearchParams()')
+    // Always take the compatibility path for the independent control.
+    html=html.replace('tiled=width*height>=2000000','tiled=false')
     if(mode==='host'){
         const start='async function evaluate(input,n,epoch,current,region) {'
         replace(start,start+'return new Uint32Array(n);')
