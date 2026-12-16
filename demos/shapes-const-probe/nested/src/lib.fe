@@ -338,15 +338,20 @@ fn scan_law<S: * -> * + Container + Index, K: Field>(_ depth: usize) {
     }
     let (ys, total) = S::lscan<Compose, Affine<K>>(from_array<S, Affine<K>, 16>(xs))
     let (zs, end) = blocked_scan<Affine<K>, Compose>(xs, depth)
+    let (adj, ta) = routed_scan<Affine<K>, Compose>(xs, ADJACENT)
+    let (stripe, ts) = routed_scan<Affine<K>, Compose>(xs, INTERLEAVED)
     var m = K::one()
     var b = K::zero()
     for i in 0..16 {
         let y = S::at(ys, i)
         assert(y.m == m && y.b == b && zs[i].m == m && zs[i].b == b)
+        assert(adj[i].m == m && adj[i].b == b)
+        assert(stripe[i].m == m && stripe[i].b == b)
         m = xs[i].m * m
         b = xs[i].m * b + xs[i].b
     }
     assert(total.m == m && end.m == m && total.b == b && end.b == b)
+    assert(ta.m == m && ta.b == b && ts.m == m && ts.b == b)
     // f(x)=2x+1 then g(x)=3x+1 yields 6x+4. Reversing gives 6x+3.
     assert(zs[2].b == K::from_size(4))
 }
@@ -621,4 +626,52 @@ fn inverse_crossover() {
         let y = a*(INV_ROOMY_NS[j-1] as u64) + b*(INV_ROOMY_NS[j] as u64)
         assert(use_batch == (y < x))
     }
+}
+
+// One physical slot per value, two slots per logical lane. The supplied
+// partitions are abstract ownership witnesses, independent of device IDs.
+struct PrefixPlan {
+    layout: [usize; 16],
+    reads: [[usize; 16]; 4],
+    local: usize,
+    within: usize,
+}
+
+const fn prefix_plan(_ layout: [usize; 16]) -> PrefixPlan {
+    let lanes = structure::exchange::identity<8>()
+    let groups: [usize; 8] = [0,0,0,0,1,1,1,1]
+    var reads: [[usize; 16]; 4] = [[0; 16]; 4]
+    var local: usize = 0
+    var within: usize = 0
+    var d: usize = 0
+    while d < 4 {
+        let route = structure::exchange::prefix_route<16>(1 << d)
+        let read = structure::exchange::transport<16>(layout, route, layout)
+        reads[d] = read
+        if structure::exchange::local_to<16,8>(read, lanes) { local += 1 << d }
+        if structure::exchange::local_to<16,8>(read, groups) { within += 1 << d }
+        d += 1
+    }
+    PrefixPlan { layout, reads, local, within }
+}
+
+const ADJACENT: PrefixPlan = prefix_plan(structure::exchange::identity<16>())
+const INTERLEAVED: PrefixPlan = prefix_plan([0,2,4,6,8,10,12,14,1,3,5,7,9,11,13,15])
+static_assert(ADJACENT.local == 1 && ADJACENT.within == 7)
+static_assert(INTERLEAVED.local == 0 && INTERLEAVED.within == 3)
+
+fn routed_scan<A: Copy, M: Monoid<A>>(_ xs: [A; 16], _ plan: PrefixPlan) -> ([A; 16], A) {
+    var words = xs
+    for i in 0..16 { words[plan.layout[i]] = xs[i] }
+    for d in 0..4 {
+        let left = structure::exchange::gather<A,16>(plan.reads[d], words)
+        for slot in 0..16 {
+            if plan.reads[d][slot] != slot {
+                words[slot] = M::op(left[slot], words[slot])
+            }
+        }
+    }
+    var out = [M::empty(); 16]
+    for i in 1..16 { out[i] = words[plan.layout[i-1]] }
+    (out, words[plan.layout[15]])
 }

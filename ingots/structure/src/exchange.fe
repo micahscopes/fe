@@ -210,3 +210,18 @@ pub const fn agrees_bits<const D: usize, const N: usize>(
     }
     true
 }
+
+/// Inclusive prefix doubling. Each right half requests the left total.
+/// Left-half requests are identities whose values are ignored. Fan-out
+/// makes this a read route, not an ownership permutation.
+pub const fn prefix_route<const N: usize>(_ half: usize) -> [usize; N] {
+    assert(half > 0 && half <= N/2 && N % (2*half) == 0)
+    var route = identity<N>()
+    var i: usize = 0
+    while i < N {
+        let offset = i % (2*half)
+        if offset >= half { route[i] = i - offset + half - 1 }
+        i += 1
+    }
+    route
+}
