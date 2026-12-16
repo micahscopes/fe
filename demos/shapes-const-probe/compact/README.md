@@ -1656,3 +1656,33 @@ without warmup, and SHA-256 hashes after renaming generated temporaries
 in first-use order. Cut zero labels the four-pass control. Lean checks
 the selected price against all four medians. The other exposed profiles
 retain a dispatch boundary after layer one.
+
+### Time the acknowledged snapshot profiles
+
+Load time-ack-prefix.js in a browser on the explorer origin. Save the
+results of these two calls as forward.json and reverse.json. Save the
+independent tracePreview result from check-preview.js as trace.json.
+
+    await timeAckPrefix('/explorer.html', false)
+    await timeAckPrefix('/explorer.html', true)
+    python3 ack_prefix_report.py index.html trace.json forward.json reverse.json
+
+The disposable frame runs all ten profiles first, then reuses the
+compiled pipelines for isolated serial pairs. Each job allocates fresh
+buffers, sets up its schedule, transforms the same three inputs, checks
+three snapshots and three spectra and releases its buffers. A pair runs
+in alternating order. Discard round zero. All 48 timed pairs on Slab
+AMD RDNA 3 with explorer 206671d120 favored the saved layer.
+
+| Median per three inputs | Boundary F/R | Saved F/R |
+|---|---:|---:|
+| Wall ms | 53.65 / 56.70 | 38.95 / 36.70 |
+| Submit through map ms | 39.20 / 40.65 | 22.55 / 22.50 |
+| Copy and verify ms | 9.05 / 9.55 | 9.40 / 8.85 |
+| Input preparation ms | 2.80 / 2.85 | 3.05 / 2.85 |
+
+Median paired wall speedups were 1.47× and 1.57×. The saved route
+needs seven submissions including setup. The boundary route needs
+thirteen. Submit through map includes GPU work, copies and host waits.
+These intervals cannot isolate the cost of WebGPU. The wall interval
+excludes page load, compilation, other profiles and rendering.
