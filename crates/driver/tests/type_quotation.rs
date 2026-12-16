@@ -1508,3 +1508,47 @@ impl Shape for R {{ type S = {twin_type} }}
         );
     }
 }
+
+#[test]
+fn spread_in_array_literals_preserves_order_and_empty_lists() {
+    let source = r#"
+use core::meta::{Code, Generate, Init, Item, empty, push_init}
+struct Writer {}
+impl Generate for Writer {
+    const fn generate() -> Code<Item> {
+        let none = empty<Init>()
+        let one = push_init(none, quote { 1 })
+        let both = push_init(one, quote { 2 })
+        quote {
+            pub const fn zero() -> [u32;0] { [${..none}] }
+            pub const fn values() -> [u32;5] { [${..one}, 3, ${..none}, ${..both}, 4,] }
+        }
+    }
+}
+pub mod generated with (Writer)
+const fn made() -> bool {
+    let values = generated::values()
+    values[0] == 1 && values[1] == 3 && values[2] == 1 && values[3] == 2 && values[4] == 4
+}
+"#;
+    let mut db = new_db();
+    let file = accepted(&mut db, "array_spread", source);
+    assert_eq!(eval(&db, file, "made"), "true");
+    let wrong = source
+        .replace(
+            "let none = empty<Init>()",
+            "let none = empty<Init>()\nlet bad = quote { 1 }",
+        )
+        .replace("[${..none}]", "[${..bad}]");
+    let report = refused(&mut db, "array_wrong_kind", &wrong);
+    assert!(report.contains("Code<Init>"), "{report}");
+}
+
+#[test]
+fn spread_cannot_supply_an_array_repeat_operand() {
+    for expr in ["[${..xs}; 2]", "[0; ${..xs}]"] {
+        let source = format!("const fn bad() {{ let a = quote {{ {expr} }} }}");
+        let (_, errors) = parser::parse_source_file(&source, parser::RecoveryMode::Recover);
+        assert!(!errors.is_empty(), "{source}");
+    }
+}

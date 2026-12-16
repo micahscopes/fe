@@ -550,17 +550,25 @@ impl super::Parse for ArrayScope {
             return Ok(());
         }
 
-        parse_expr(parser)?;
-        parser.expect(
-            &[
-                SyntaxKind::SemiColon,
-                SyntaxKind::Comma,
-                SyntaxKind::RBracket,
-            ],
-            None,
-        )?;
+        // Only a single expression can be the value of [value; length].
+        // A spread commits to a list, even when it is the first element.
+        let spread = at_spread_hole(parser);
+        if spread {
+            parser.parse(QuoteHoleExprScope::new(true))?;
+            parser.expect(&[SyntaxKind::Comma, SyntaxKind::RBracket], None)?;
+        } else {
+            parse_expr(parser)?;
+            parser.expect(
+                &[
+                    SyntaxKind::SemiColon,
+                    SyntaxKind::Comma,
+                    SyntaxKind::RBracket,
+                ],
+                None,
+            )?;
+        }
 
-        if parser.bump_if(SyntaxKind::SemiColon) {
+        if !spread && parser.bump_if(SyntaxKind::SemiColon) {
             parser.set_scope_kind(SyntaxKind::ArrayRepExpr);
             parse_expr(parser)?;
         } else {
@@ -569,7 +577,11 @@ impl super::Parse for ArrayScope {
                     return Ok(());
                 }
 
-                parse_expr(parser)?;
+                if at_spread_hole(parser) {
+                    parser.parse(QuoteHoleExprScope::new(true))?;
+                } else {
+                    parse_expr(parser)?;
+                }
                 parser.expect(&[SyntaxKind::Comma, SyntaxKind::RBracket], None)?;
             }
         }

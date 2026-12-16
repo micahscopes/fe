@@ -1224,7 +1224,7 @@ module.exports = grammar({
 
     array_expression: $ => seq(
       '[',
-      sepTrailing($._expression, ','),
+      sepTrailing(choice($._expression, $._spread_quote_splice), ','),
       ']',
     ),
 

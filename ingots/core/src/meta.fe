@@ -39,7 +39,8 @@ pub trait Generate {
 }
 /// A list of where predicates.
 pub struct Where {}
-/// An ordered list of field initializer expressions for `construct` and
+/// An ordered list of expressions. Splice it into an array, tuple, or call
+/// with `${..xs}`, or pass field initializers to `construct` or
 /// `construct_variant`.
 pub struct Init {}
 /// A type fragment: type syntax whose names resolve where it was written. Only

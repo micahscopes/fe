@@ -262,24 +262,9 @@ impl<'db> Expr<'db> {
                 Self::Bin(indexed, index, BinOp::Index)
             }
 
-            ast::ExprKind::Tuple(tup) => {
-                let mut elems = Vec::new();
-                for elem in tup.elems() {
-                    match elem {
-                        Some(elem) => Self::lower_list_elem_into(ctxt, elem, &mut elems),
-                        None => elems.push(Self::push_to_body_opt(ctxt, None)),
-                    }
-                }
-                Self::Tuple(elems)
-            }
+            ast::ExprKind::Tuple(tup) => Self::Tuple(Self::lower_expr_list(ctxt, tup.elems())),
 
-            ast::ExprKind::Array(array) => {
-                let elems = array
-                    .elems()
-                    .map(|elem| Self::push_to_body_opt(ctxt, elem))
-                    .collect();
-                Self::Array(elems)
-            }
+            ast::ExprKind::Array(array) => Self::Array(Self::lower_expr_list(ctxt, array.elems())),
 
             ast::ExprKind::ArrayRep(array_rep) => {
                 let val = Self::push_to_body_opt(ctxt, array_rep.val());
@@ -624,6 +609,20 @@ impl<'db> Expr<'db> {
             .collect();
         ctxt.f_ctxt.writer_holes = saved;
         types
+    }
+
+    fn lower_expr_list(
+        ctxt: &mut BodyCtxt<'_, 'db>,
+        elements: impl IntoIterator<Item = Option<ast::Expr>>,
+    ) -> Vec<ExprId> {
+        let mut elems = Vec::new();
+        for elem in elements {
+            match elem {
+                Some(elem) => Self::lower_list_elem_into(ctxt, elem, &mut elems),
+                None => elems.push(Self::push_to_body_opt(ctxt, None)),
+            }
+        }
+        elems
     }
 
     /// Lowers one element of an expression list: an expression, or a list
