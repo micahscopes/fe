@@ -11,6 +11,16 @@ Generate the shaders with `FE_GPU_OUT_DIR="$out" cargo test -p fe-gpu --test orb
 
 The camera exports allocate nonzero 64-bit epochs, reject late replies and pace the next band. The browser retains the epoch as a BigInt. A submitted promise retains its epoch and first row. An accepted readback advances the band cursor. Only a completely assembled layer may replace the canvas. The GPU work cannot be withdrawn once submitted.
 
+The browser writes the exact view to the fragment after the current final frame
+is painted. The `orbit=v1.…` value stores each renderer word as eight lowercase
+hex digits, so sharing or reloading the address preserves deep coordinates.
+Back and Forward replay the address without creating entries. Wheel edits
+less than 200 ms apart share one history entry, and Reset is a discrete view
+change. A failed or superseded frame leaves the address at the last accepted view.
+
+Run `node demos/orbit/perturb/check-history.mjs "$out"` to replay history with
+the built camera module and controlled render completions.
+
 The frame producer caps each dispatch at 143,360 pixels. The first band uses the full capacity. Subsequent requests target 150 ms per band, including host work. Fe scales the previous row count by at most a factor of two in either direction. A floor of one eighth of capacity bounds the number of dispatches even when the reference alone is expensive. A shortened final band may be smaller. A different partition can change reference orbits and retries. Pixel coordinates and certified escape counts must stay invariant.
 
 In a secure desktop WebGPU context, evaluate check-epochs.js and call `await checkEpochs(html)` with the exported page text. This disposable iframe renders at 1792 × 1280, zooms and resets while a readback is pending. It checks the reset image digest and displayed generations. The timings include host work. The probe interrupts the band containing row 520. It measures reset to map completion, next render start and first replacement canvas write separately. The last measure excludes browser compositing. Pass true as the second argument to interrupt the fade instead.

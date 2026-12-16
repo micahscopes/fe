@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs'
 
 // The Fe reducer owns the gesture. Only commit a capture's snapshot after
 // the browser accepts it. Ignore queued callbacks after listener removal.
-function subscribeInput(target,camera,record,grid,accept,words){
+function subscribeInput(target,camera,record,grid,accept,words,acceptWheel){
     const h=inputHost
     const buffer=new DataView(new ArrayBuffer(8))
     function bits(value){
@@ -16,23 +16,27 @@ function subscribeInput(target,camera,record,grid,accept,words){
     const names=['pointerdown','pointermove','pointerup','pointercancel','lostpointercapture','wheel']
     const plan=record(3*names.length,()=>camera.orbit_listeners()).map(Number)
     if(plan.length!==3*names.length)throw Error('Missing input subscriptions')
-    return subscribeEvents(h.addEventListener,h.removeEventListener,plan,[target],names,
+    const close=subscribeEvents(h.addEventListener,h.removeEventListener,plan,[target],names,
         {wheel:h.AddEventListenerOptions(false)},(kind,event,name)=>{
             const wheel=name==='wheel'
             if(wheel)h.preventDefault(event)
             const e=wheel?h.WheelEvent(event):h.PointerEvent(event)
             const rect=h.DOMRect(h.getBoundingClientRect(target))
             const [w,height]=grid()
+            const stamp=bits(e.timeStamp??0)
             const packet=record(words+6,()=>camera.orbit_input(
                 kind,BigInt(e.pointerId??0),e.button===0,bits(e.clientX),bits(e.clientY),
-                bits(e.deltaY??0),bits(e.timeStamp??0),bits(rect.left),bits(rect.top),
+                bits(e.deltaY??0),stamp,bits(rect.left),bits(rect.top),
                 bits(rect.width),bits(rect.height),w,height,...state))
             const [tag,...args]=packet.slice(words).map(Number)
             if([0,0,5,0,1,3][tag]!==args.length)throw Error('Invalid gesture action')
             if(tag===1)h.setPointerCapture(target,e.pointerId)
             state=packet.slice(0,words)
-            if(tag>=2)accept(tag,...args)
+            if(wheel&&tag===5&&acceptWheel)acceptWheel(stamp,...args)
+            else if(tag>=2)accept(tag,...args)
         })
+    close.reset=()=>{state=Array(words).fill(0n)}
+    return close
 }
 
 // The caller verifies the camera module digest together with the clock.

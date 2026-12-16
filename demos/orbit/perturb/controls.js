@@ -1,6 +1,57 @@
-    const stack=[initial]
     const ctx=canvas.getContext('2d')
-    const current=()=>stack.at(-1)
+    const nav={edit:0,wheel:1,pop:2,refresh:3,present:4,written:5}
+    const pack=view=>Array.from({length:6},(_,i)=>BigInt(view[2*i])|(BigInt(view[2*i+1])<<32n))
+    function addressView(){
+        const field=new URLSearchParams(location.hash.slice(1)).get('orbit')
+        if(!field||!/^v1\.[0-9a-f]{96}$/.test(field))return initial
+        return field.slice(3).match(/.{8}/g).map(word=>parseInt(word,16))
+    }
+    let requested=addressView()
+    const seed=view=>clock.record(15,()=>camera.orbit_history_seed(...pack(view)))
+    let historyWords=seed(requested)
+    if(!historyWords.length){
+        requested=initial
+        historyWords=seed(requested)
+    }
+    if(historyWords.length!==15)throw Error('Invalid camera history')
+    const current=()=>requested
+    function historyStep(operation,epoch,view,time=0n){
+        let code
+        const words=clock.record(15,()=>{
+            code=camera.orbit_history_step(operation,epoch,time,...pack(view),...historyWords)
+        })
+        if(code===1&&operation!==nav.present&&words.length===15){
+            historyWords=words
+            return true
+        }
+        if(code===0&&!words.length)return false
+        if(operation===nav.present&&(code===2||code===3)&&words.length===6){
+            const selected=words.flatMap(word=>[Number(word&0xffffffffn),Number(BigInt.asUintN(64,word)>>32n)])
+            return {view:selected,push:code===2}
+        }
+        throw Error('Invalid history reply')
+    }
+    function depth(){
+        const value=history.state?.orbitDepth
+        return Number.isSafeInteger(value)&&value>0?value:0
+    }
+    function buttons(){
+        back.disabled=depth()===0
+        reset.disabled=current().every((word,i)=>word===initial[i])
+    }
+    function writeHistory(epoch){
+        const plan=historyStep(nav.present,epoch,initial)
+        if(!plan)return
+        const address=new URL(location.href)
+        const fields=new URLSearchParams(address.hash.slice(1))
+        fields.set('orbit','v1.'+plan.view.map(word=>word.toString(16).padStart(8,'0')).join(''))
+        address.hash=fields.toString()
+        const state={...history.state,orbitDepth:depth()+Number(plan.push)}
+        if(plan.push)history.pushState(state,'',address)
+        else history.replaceState(state,'',address)
+        if(!historyStep(nav.written,epoch,initial))throw Error('Unacknowledged history write')
+        buttons()
+    }
     let revision=0n, running=false, closed=false
     const active=token=>camera.orbit_is_current(revision,token)
     // CSS transforms preview gestures. They must never change the render grid.
@@ -72,14 +123,23 @@
                 }
                 output.textContent=label+width+' × '+height+(level===final?'':' · Refining…')
             }
+            writeHistory(token)
         } finally { transition.close() }
     }
-    async function requestFrame(){
+    function nextRevision(){
+        const epoch=BigInt.asUintN(64,camera.orbit_next_epoch(revision))
+        if(!epoch)throw Error('Frame counter exhausted')
+        return epoch
+    }
+    function requestFrame(){
         if(closed)return
-        revision=camera.orbit_next_epoch(revision)
+        const epoch=nextRevision()
+        if(historyStep(nav.refresh,epoch,initial))return renderLatest(epoch)
+    }
+    async function renderLatest(epoch){
+        revision=epoch
         clock.sync()
-        if(!revision)throw Error('Frame counter exhausted')
-        back.disabled=reset.disabled=stack.length<2
+        buttons()
         if(running)return
         running=true
         canvas.setAttribute('aria-busy','true')
@@ -93,10 +153,12 @@
         running=false
         canvas.setAttribute('aria-busy','false')
     }
-    function change(view){
-        if(view.every((v,i)=>v===current()[i]))return
-        stack.push(view)
-        requestFrame()
+    function change(view,time){
+        if(closed)return
+        const epoch=nextRevision()
+        if(!historyStep(time===undefined?nav.edit:nav.wheel,epoch,view,time))return
+        requested=view
+        return renderLatest(epoch)
     }
     const unsubscribe=subscribeInput(canvas,camera,clock.record,current,(tag,a,b,x,y,scale)=>{
         if(tag===2){
@@ -108,9 +170,23 @@
         canvas.style.transform=''
         if(tag===4)change(orbit.focus(current(),a))
         if(tag===5)change(orbit.move(current(),a,b,x))
-    },inputWords)
-    back.onclick=()=>{if(stack.length>1)stack.pop();requestFrame()}
-    reset.onclick=()=>{stack.length=1;requestFrame()}
+    },inputWords,(time,from,to,step)=>change(orbit.move(current(),from,to,step),time))
+    function replay(){
+        if(closed)return
+        const epoch=nextRevision()
+        let view=addressView()
+        if(!historyStep(nav.pop,epoch,view)){
+            view=initial
+            if(!historyStep(nav.pop,epoch,view))throw Error('Invalid history replay')
+        }
+        unsubscribe.reset()
+        canvas.style.transform=''
+        requested=view
+        renderLatest(epoch)
+    }
+    window.addEventListener('popstate',replay)
+    back.onclick=()=>{if(!back.disabled)history.back()}
+    reset.onclick=()=>change(initial)
     const resize=new ResizeObserver(()=>{
         if(closed)return
         const level=orbit.level(current(),target())
@@ -123,6 +199,7 @@
         closed=true
         revision=0n
         unsubscribe()
+        window.removeEventListener('popstate',replay)
         resize.disconnect()
         try{clock.sync()}finally{orbit.close()}
     }

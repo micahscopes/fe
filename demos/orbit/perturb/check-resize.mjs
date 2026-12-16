@@ -12,15 +12,18 @@ const host={
         observe(){}
         disconnect(){disconnected=true}
     },
-    initial:[448,320,128,8],inputWords:[],back:{},reset:{},output:{},clock:{sync(){}},
+    initial:[448,320,128,8,...Array(8).fill(0)],inputWords:[],back:{},reset:{},output:{},
+    window:{addEventListener(){},removeEventListener(){}},history:{},location:{hash:''},
+    clock:{sync(){},record(_,call){call();return Array(15).fill(0n)}},
     subscribeInput(_,camera,record,current,fn){emit=fn;return ()=>{}},
-    camera:{orbit_next_epoch:n=>n+1n,orbit_is_current:(n,t)=>n===t},
+    camera:{orbit_next_epoch:n=>n+1n,orbit_is_current:(n,t)=>n===t,
+        orbit_history_seed:()=>1,orbit_history_step:()=>1},
     orbit:{
         level(view,target){
             targets.push(target)
             return Math.min(96-view[3],target>896?2:target>448?1:0)
         },
-        focus:()=>[448,320,128,96],
+        focus:()=>[448,320,128,96,...Array(8).fill(0)],
         transition(){throw Error('Stop after selecting resolution')},
         close(){},
     },

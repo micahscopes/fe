@@ -7,7 +7,7 @@ async function checkEpochs(html,interruptFade=false) {
         if(html.split(key).length!==2)throw Error('Missing probe site '+key)
         html=html.replace(key,()=>replacement)
     }
-    inject('const stack=[initial]', 'window.record={bands:[],paint:[]};const stack=[initial]')
+    inject("const ctx=canvas.getContext('2d')", "window.record={bands:[],paint:[]};const ctx=canvas.getContext('2d')")
     inject('const band=orbit.band', 'window.record.pending={width,y};const start=performance.now();const band=orbit.band')
     inject('layer.set(result.colours,y*width)',`
         window.record.bands.push([Number(token),y,result.height,performance.now()-start])
@@ -93,7 +93,7 @@ async function checkFadeSamples(html){
         if(html.split(site).length!==2)throw Error('Missing sample site '+site)
         html=html.replace(site,()=>body)
     }
-    inject('const stack=[initial]',`
+    inject("const ctx=canvas.getContext('2d')",`
         const times=${JSON.stringify(times)}
         window.samples=[]
         window.requestAnimationFrame=callback=>{
@@ -101,7 +101,7 @@ async function checkFadeSamples(html){
             return setTimeout(()=>callback(times.shift()),0)
         }
         window.cancelAnimationFrame=clearTimeout
-        const stack=[initial]`)
+        const ctx=canvas.getContext('2d')`)
     inject('paint(data)\n',`paint(data)
         window.samples.push([progress,new Uint8ClampedArray(data.buffer,data.byteOffset,data.byteLength),ctx.getImageData(0,0,width,height).data])
 `)
