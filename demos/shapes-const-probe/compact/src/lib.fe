@@ -639,7 +639,8 @@ fn fused<M: MulWide32, const D: usize, const R: usize, const PUBLISH: usize, con
         for k in 0..R { xs[k] = BabyBear31<M>::from_residue(src.load(i + k * stride)) }
         var width: usize = 1
         var d = start
-        while width < R {
+        let limit = if TERMINAL { R/2 } else { R }
+        while width < limit {
             let layer = layers[d]
             var ys = [BabyBear31<M>::zero(); R]
             for k in 0..R/2 {
@@ -664,6 +665,34 @@ fn fused<M: MulWide32, const D: usize, const R: usize, const PUBLISH: usize, con
             step += 1
             width = width * 2
             d = d + 1
+        }
+        // The final chain layer has only exponents 0 and N/4.
+        // Validate the actual table identity once, including noncanonical
+        // encodings. Retain full scaling for an arbitrary zero entry.
+        if TERMINAL {
+            let identity = factor<M>(root, 0)
+            let quarter = factor<M>(root, (1 << D)/4)
+            if identity.residue() == BabyBear31<M>::one().residue() {
+                for k in 0..R/4 {
+                    let a = xs[k]
+                    let b = xs[k+R/2]
+                    xs[k] = a+b
+                    xs[k+R/2] = a-b
+                }
+                for k in R/4..R/2 {
+                    let a = xs[k]
+                    let b = xs[k+R/2] * quarter
+                    xs[k] = a+b
+                    xs[k+R/2] = a-b
+                }
+            } else {
+                for k in 0..R/2 {
+                    let a = xs[k] * identity
+                    let b = xs[k+R/2] * (if k < R/4 { identity } else { quarter })
+                    xs[k] = a+b
+                    xs[k+R/2] = a-b
+                }
+            }
         }
         for k in 0..R {
             let target = if TERMINAL { i + k*stride } else { insert_digit(i, start, step, k) }
@@ -2135,6 +2164,10 @@ fn terminal_cut_law() {
         for k in 0..16 {
             let slot = i + k*stride
             assert(slot == insert_digit(i, 18, 4, k))
+            // The upper half of the last layer uses the quarter root
+            // exactly when its second highest digit is set.
+            let last: usize = if k < 12 { 0 } else { 1 << 20 }
+            assert(phase(MIXED22[21], slot) == last)
             for step in 0..4 {
                 let d = 18+step
                 assert(slot == digit_slot(i, stride, 18, step, k))

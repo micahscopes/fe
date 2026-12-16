@@ -125,3 +125,19 @@ In a separate ABBA trace, the terminal pass took 32.032, 27.584,
 27.616 and 32.096 µs. The totals were 356.720, 351.472, 358.944
 and 363.664 µs. The timings for layout and int64 above predate
 this last specialization. No combined speedup is assumed.
+
+## Whole transform with the two Fe specializations and GIR cleanup
+
+Run resident SHADERS native poll in ABBA order with A at 53ec6302fc
+and B including the final layer. These use only outer GPU timestamps.
+The native controls above are disabled. Run the upstream sppark NN
+fixture twice. Each median excludes warmup and pools 20 samples.
+
+| Size | Fe A GPU µs | Fe B GPU µs | CUDA GPU µs | Fe A host ms | Fe B host ms | CUDA host ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4M | 359.696 | 346.864 | 63.296 | 5.367 | 6.094 | 6.958 |
+| 65K | 27.376 | 27.456 | 10.272 | 0.297 | 0.210 | 0.161 |
+
+The 4M device reduction is 3.57%. The 65K path has no terminal
+four-layer pass. Host latencies include harness-specific transfers
+and synchronization. The 4M host result regressed in this sample.
