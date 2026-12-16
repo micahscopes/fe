@@ -32,9 +32,10 @@ async function openOrbit(wasm, code, preview=[], lazy=false, useOpening=false) {
     // scopes for preparation and dispatch must never overlap.
     const sources=[code,...preview],pipelines=[]
     const names=['perturbation','horizontal blur','vertical blur','fade']
+    const repairs=new Set()
     let closed=false,preparing,retry
     function close(){
-        if(!closed){closed=true;retry?.stop('Orbit closed');host.GPUDevice_destroy(d)}
+        if(!closed){closed=true;retry?.stop('Orbit closed');for(const port of repairs)port.stop('Orbit closed');host.GPUDevice_destroy(d)}
     }
     async function prepare(count,progress=()=>{}){
         if(count>sources.length)throw Error('Missing Orbit pass')
@@ -352,7 +353,7 @@ async function openOrbit(wasm, code, preview=[], lazy=false, useOpening=false) {
         check()
         return {...result,retries,retryMs:performance.now()-start}
     }
-    async function colourPreview(samples,epoch,current,signal,repairView){
+    async function colourPreview(samples,epoch,current,signal){
         const check=()=>{
             if(closed)throw Error('Orbit closed')
             if(signal?.aborted||current()!==epoch)throw Error('Superseded')
@@ -362,10 +363,39 @@ async function openOrbit(wasm, code, preview=[], lazy=false, useOpening=false) {
         const abort=()=>retry.cancel(samples)
         signal?.addEventListener('abort',abort,{once:true})
         try{
-            const result=await retry.run(samples,-1,epoch,repairView)
+            const result=await retry.run(samples,-1,epoch)
             check()
             return result
         }finally{signal?.removeEventListener('abort',abort)}
+    }
+    // Disjoint absolute indices allow out-of-order completion. Keep
+    // one logical processor free and release the pool after this view.
+    async function repairPreview(view,holes,epoch,current,signal,paint){
+        const lanes=Math.min(4,Math.max(1,(navigator.hardwareConcurrency||2)-1),Math.ceil(holes.length/64))
+        const ports=Array.from({length:lanes},()=>retryPort(compiled))
+        for(const port of ports)repairs.add(port)
+        const stop=()=>{for(const port of ports)port.stop()}
+        const check=()=>{
+            if(closed||signal.aborted||current()!==epoch)throw Error('Superseded')
+        }
+        let cursor=0
+        signal.addEventListener('abort',stop,{once:true})
+        try{
+            await Promise.all(ports.map(async port=>{
+                while(cursor<holes.length){
+                    check()
+                    const indices=new Uint32Array(holes.slice(cursor,cursor+16))
+                    cursor+=indices.length
+                    const {rgba}=await port.run(indices,-1,epoch,view)
+                    check()
+                    paint(indices,rgba)
+                }
+            }))
+        }finally{
+            signal.removeEventListener('abort',stop)
+            stop()
+            for(const port of ports)repairs.delete(port)
+        }
     }
     async function frame(view, maxPrefix=Infinity, progress=()=>{},epoch=1n,current=()=>epoch) {
         const request = [...view]
@@ -417,6 +447,6 @@ async function openOrbit(wasm, code, preview=[], lazy=false, useOpening=false) {
         fe.orbit_focus(...view,index)
         return packet
     }
-    return {...(port.explorer_frame?{explorer,previewGrid,samplePreview,resolvedPreview,colourPreview}:{frame,submit}),transition,focus,level,move,band,prepare,close,
+    return {...(port.explorer_frame?{explorer,previewGrid,samplePreview,resolvedPreview,colourPreview,repairPreview}:{frame,submit}),transition,focus,level,move,band,prepare,close,
         vendor:adapter.info.vendor,architecture:adapter.info.architecture}
 }

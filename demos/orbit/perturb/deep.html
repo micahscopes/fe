@@ -242,18 +242,19 @@ async function draw(){
                     if(left===1&&holes.length){
                         canvas.dataset.rows='0'
                         canvas.dataset.remaining='repair'
-                        for(let i=0;i<holes.length;i+=32){
-                            status.textContent='Repairing '+(holes.length-i)+' pixels…'
-                            const indices=new Uint32Array(holes.slice(i,i+32))
-                            const fixed=await orbit.colourPreview(indices,epoch,current,signal,[side,...snapshot])
-                            if(signal.aborted||epoch!==revision||closed)throw Error('Superseded')
-                            for(let j=0;j<indices.length;j++)words[indices[j]]=fixed.rgba[j]
+                        let pending=holes.length
+                        status.textContent='Repairing '+pending+' pixels…'
+                        await orbit.repairPreview([side,...snapshot],holes,epoch,current,signal,(indices,rgba)=>{
+                            for(let j=0;j<indices.length;j++)words[indices[j]]=rgba[j]
+                            pending-=indices.length
                             const now=performance.now()
-                            if(i+32>=holes.length||now-lastPaint>=110){
+                            if(!pending||now-lastPaint>=110){
                                 ctx.putImageData(image,0,0)
                                 lastPaint=now
+                                status.textContent='Repairing '+pending+' pixels…'
                             }
-                        }
+                        })
+                        if(signal.aborted||epoch!==revision||closed)break
                     }
                     canvas.dataset.rows=String(left===1?target:0)
                     canvas.dataset.remaining=String(left)
