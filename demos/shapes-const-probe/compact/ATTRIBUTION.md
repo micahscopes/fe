@@ -1066,3 +1066,43 @@ The rebuilt route runner verified all 4194304 outputs for both control
 and selected schedules. The selected median was 209.696 µs over ten
 warm measurements. SPIR-V word counts agreed with the statistics path
 in dispatch order (6782, 17750, 6786, 17746, 17746).
+
+### Terminal product and dispatch structure
+
+Build resident.rs with spv_probe and route_probe as above. Use the
+shared directory from the matched pipeline experiment. The fe-terminal
+diagnostic asserts the exact cover and mask 5, then sets bit 4 only.
+
+```bash
+for mode in trace-native native; do
+    i=0
+    for policy in fe fe-terminal fe-terminal fe; do
+        i=$((i+1))
+        stem="$LOGS/terminal-$mode-$i"
+        gpu-run -- "$OUT/terminal" "$LOGS/shared" "$mode" poll placed-auto "$policy" \
+            >"$stem.log" 2>"$stem.err" || exit 1
+    done
+done
+python3 terminal_report.py "$LOGS"
+```
+
+RTX 5090, medians over 20 measured transforms per cell. All eight
+processes verified the dense control and the selected 4194304 outputs.
+Separate compute passes carry individual timestamp pairs. The normal
+joined compute pass uses one outer pair and the same fixed bindings.
+
+| Dispatch and product mask | GPU µs | Host ms | Individual GPU µs in execution order |
+|---|---:|---:|---|
+| Separate 5 | 248.576 | 12.7444 | 48.352, 37.472, 43.424, 36.960, 27.456 |
+| Separate 21 | 248.496 | 13.1202 | 48.336, 37.472, 43.456, 36.928, 27.520 |
+| Joined 5 | 209.632 | 12.6580 | unobserved |
+| Joined 21 | 244.672 | 12.7148 | unobserved |
+
+Despite the terminal register reduction from 56 to 48, the joined
+path regressed by 35.040 µs (16.7%). The split trace misses that
+interaction entirely. Splitting changes both pass boundaries and
+instrumentation. These data cannot distinguish driver scheduling,
+synchronization or resource transitions. Preserve mask 5. A cost model
+adding independent pass times would miss the interaction. Check adjacent
+pipeline transitions under the actual grouping before generalizing
+these prices to new schedules.

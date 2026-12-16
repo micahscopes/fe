@@ -68,7 +68,7 @@ fn main() {
     // Diagnostic only. Active polling trades CPU for readback latency.
     let poll = std::env::args().nth(3).as_deref() == Some("poll");
     let winner = mode == "winner";
-    if joined {
+    if joined && !(placed && mode == "trace-native") {
         assert!(matches!(mode.as_str(), "native" | "native-reverse"));
     }
     let trace = matches!(mode.as_str(), "trace-shapes" | "trace-native");
@@ -278,9 +278,12 @@ fn main() {
         let policy = std::env::args().nth(5);
         let select_rounds = policy.as_deref() == Some("fe-rounds");
         assert!(!select_rounds || (cfg!(spv_probe) && joint));
-        let from_fe =
-            cfg!(spv_probe) && joint && (select_rounds || policy.as_deref() == Some("fe"));
+        let from_fe = cfg!(spv_probe)
+            && joint
+            && (select_rounds || matches!(policy.as_deref(), Some("fe" | "fe-terminal")));
         let mut round_form = None;
+        let terminal_probe = policy.as_deref() == Some("fe-terminal");
+        assert!(!terminal_probe || from_fe);
         let mut products = 0u32;
         let command = if select_rounds {
             0xfffffff2u32
@@ -565,6 +568,12 @@ fn main() {
                 if use_variants {
                     assert_eq!(products >> steps.len(), 0, "trailing product choices");
                 }
+                if terminal_probe && use_variants {
+                    assert_eq!(steps.as_slice(), &[7, 2, 7, 2, 4]);
+                    assert_eq!(products, 5);
+                    products |= 1 << 4;
+                    eprintln!("{name} terminal probe mask {products}");
+                }
                 for (index, (&width, &tiles)) in steps.iter().zip(&counts).enumerate() {
                     let file = match (use_variants, width) {
                         (true, _) if !generated => format!("edge-{tiles}-{begin}-{width}"),
@@ -703,7 +712,8 @@ fn main() {
                 let mut enc = d.create_command_encoder(&Default::default());
                 let mut begin = 0;
                 let mut current = 0;
-                let mut combined = joined.then(|| {
+                // Separate passes only for attribution. Preserve fixed bindings.
+                let mut combined = (joined && !trace).then(|| {
                     enc.begin_compute_pass(&ComputePassDescriptor {
                         label: None,
                         timestamp_writes: Some(ComputePassTimestampWrites {
