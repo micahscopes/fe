@@ -1602,46 +1602,70 @@ impl Generate for PreviewSquare {
         let s = ident_of(b"s")
         let u = ident_of(b"u")
         let v = ident_of(b"v")
-        var body: Code<Expr> = quote { () }
-        var k: usize = 6
-        while k <= 14 {
-            var re = quote { ${u} }
-            var im = quote { ${v} }
-            var i: usize = 0
-            while i < 8 && i <= k {
-                if k-i < 8 {
-                    let m = digits[i]
-                    let n = digits[k-i]
-                    re = quote { ${re}.wrapping_add(${x}[${m}].wrapping_mul(${x}[${n}])).wrapping_sub(${y}[${m}].wrapping_mul(${y}[${n}])) }
-                    im = quote { ${im}.wrapping_add(${x}[${m}].wrapping_mul(${y}[${n}]) << 1) }
+        // Each retained diagonal contains both (i,j) and (j,i).
+        // The mixed terms of (x+y)*(x-y) cancel within that diagonal
+        // even modulo 2^32, before the signed carry. This also holds
+        // for the guard digit. Compute each sum and difference once.
+        let generated = core::meta::bind_locals([ident_of(b"term");16], |terms| {
+            var declarations = core::meta::empty<core::meta::Stmts>()
+            var j: usize = 0
+            while j < 8 {
+                let plus = terms[j].pattern()
+                let minus = terms[j+8].pattern()
+                let slot = digits[j]
+                declarations = core::meta::append(declarations,quote stmts {
+                    let ${plus} = ${x}[${slot}].wrapping_add(${y}[${slot}])
+                    let ${minus} = ${x}[${slot}].wrapping_sub(${y}[${slot}])
+                })
+                j += 1
+            }
+            var body: Code<Expr> = quote { () }
+            var k: usize = 6
+            while k <= 14 {
+                var re = quote { ${u} }
+                var im = quote { ${v} }
+                var i: usize = 0
+                while i < 8 && i <= k {
+                    if k-i < 8 {
+                        let m = digits[i]
+                        let n = digits[k-i]
+                        let plus = terms[i].value()
+                        let minus = terms[8+k-i].value()
+                        re = quote { ${re}.wrapping_add(${plus}.wrapping_mul(${minus})) }
+                        im = quote { ${im}.wrapping_add(${x}[${m}].wrapping_mul(${y}[${n}]) << 1) }
+                    }
+                    i += 1
                 }
-                i += 1
-            }
-            var write: Code<Expr> = quote { () }
-            if k >= 7 {
-                let pos = digits[k-7]
-                re = quote { ${re}.wrapping_add(${a}[${pos}]) }
-                im = quote { ${im}.wrapping_add(${b}[${pos}]) }
-                let mask: Code<Expr> = if k == 14 { quote { 0xffffffff } } else { quote { 8191 } }
-                write = quote { {
-                    ${r}[${pos}] = ${u} & ${mask}
-                    ${s}[${pos}] = ${v} & ${mask}
+                var write: Code<Expr> = quote { () }
+                if k >= 7 {
+                    let pos = digits[k-7]
+                    re = quote { ${re}.wrapping_add(${a}[${pos}]) }
+                    im = quote { ${im}.wrapping_add(${b}[${pos}]) }
+                    let mask: Code<Expr> = if k == 14 { quote { 0xffffffff } } else { quote { 8191 } }
+                    write = quote { {
+                        ${r}[${pos}] = ${u} & ${mask}
+                        ${s}[${pos}] = ${v} & ${mask}
+                    } }
+                }
+                body = quote { {
+                    ${body}
+                    ${u} = ${re}
+                    ${v} = ${im}
+                    ${write}
+                    ${u} = (${u}.wrapping_add(0x80000000) >> 13).wrapping_sub(262144)
+                    ${v} = (${v}.wrapping_add(0x80000000) >> 13).wrapping_sub(262144)
                 } }
+                k += 1
             }
-            body = quote { {
+            quote stmts {
+                ${..declarations}
                 ${body}
-                ${u} = ${re}
-                ${v} = ${im}
-                ${write}
-                ${u} = (${u}.wrapping_add(0x80000000) >> 13).wrapping_sub(262144)
-                ${v} = (${v}.wrapping_add(0x80000000) >> 13).wrapping_sub(262144)
-            } }
-            k += 1
-        }
+            }
+        })
         quote {
             pub fn step(_ ${x}: [u32;8], _ ${y}: [u32;8], _ ${a}: [u32;8], _ ${b}: [u32;8],
                 _ ${u}: mut u32, _ ${v}: mut u32, _ ${r}: mut [u32;8], _ ${s}: mut [u32;8]) {
-                ${body}
+                ${..generated}
             }
         }
     }
@@ -1824,3 +1848,48 @@ pub fn explorer_lab(_ sample: u32) -> u32 { palette::lab(sample) }
 #[cfg(target = "wasm")]
 #[unsafe(export)]
 pub fn explorer_display(_ pixel: u32) -> u32 { palette::display(pixel) }
+
+// Independent unfactored schoolbook product. Compare every retained
+// digit and the final carries, including wrapped signed top digits.
+#[cfg(target = "wasm")]
+#[test]
+fn preview_diagonals() {
+    var seed: u32 = 0x912f3cb8
+    for trial in 0..96 {
+        var x: [u32;8] = [0;8]
+        var y: [u32;8] = [0;8]
+        for j in 0..8 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+            let mask: u32 = if j == 7 { 0xffffffff } else { 8191 }
+            x[j] = if trial == 0 { mask } else { seed & mask }
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+            y[j] = if trial == 1 { 0 } else { seed & mask }
+        }
+        var u: u32 = 0
+        var v: u32 = 0
+        var r: [u32;8] = [0;8]
+        var s: [u32;8] = [0;8]
+        preview_math::step(x,y,y,x,mut u,mut v,mut r,mut s)
+        var real: u32 = 0
+        var imag: u32 = 0
+        for k in 6..15 {
+            for i in 0..8 {
+                if i <= k && k-i < 8 {
+                    let j = k-i
+                    real = real.wrapping_add(x[i].wrapping_mul(x[j])).wrapping_sub(y[i].wrapping_mul(y[j]))
+                    imag = imag.wrapping_add(x[i].wrapping_mul(y[j]) << 1)
+                }
+            }
+            if k > 6 {
+                let pos = k-7
+                real = real.wrapping_add(y[pos])
+                imag = imag.wrapping_add(x[pos])
+                let mask: u32 = if k == 14 { 0xffffffff } else { 8191 }
+                assert(r[pos] == (real & mask) && s[pos] == (imag & mask))
+            }
+            real = (real.wrapping_add(0x80000000) >> 13).wrapping_sub(262144)
+            imag = (imag.wrapping_add(0x80000000) >> 13).wrapping_sub(262144)
+        }
+        assert(u == real && v == imag)
+    }
+}
