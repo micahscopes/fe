@@ -214,6 +214,9 @@ fn digit_phases_match_division() {
     check_digits(L65536)
     check_digits(R65536)
     check_digits(B65536)
+    check_digits(ZIG_LARGE)
+    check_digits(ZAG_LARGE)
+    check_digits(FIT_LARGE)
 }
 
 // Insert the low bits of a local index between the completed
@@ -1542,6 +1545,12 @@ const fn join_layer<const D: usize>(_ j: Join) -> Layer {
 struct ShapeChoice<const D: usize> { layers: [Layer; D], work: u64 }
 
 const fn choose_tree<const D: usize>(_ reference: [Layer; D], _ prices: [u32; D], _ ports: [Demand; D]) -> ShapeChoice<D> {
+    priced_tree<D>(reference, prices, ports, 0)
+}
+
+// For fixed pair fusion only, charge the measured difference between the
+// general first pass and private_pair when the first join spans >2 leaves.
+const fn priced_tree<const D: usize>(_ reference: [Layer; D], _ prices: [u32; D], _ ports: [Demand; D], _ opening: u32) -> ShapeChoice<D> {
     assert(D > 0 && D <= 27)
     var locked: usize = 0
     var k: usize = 1
@@ -1555,7 +1564,8 @@ const fn choose_tree<const D: usize>(_ reference: [Layer; D], _ prices: [u32; D]
         let want = reference[j.cut]
         let same = layer.before == want.before && layer.after == want.after
         let count: u64 = ((layer.prefix-layer.before)*(layer.suffix-layer.after)).downcast_truncate()
-        Score { feasible: j.cut >= limit || same, work: count * (prices[j.cut] as u64) }
+        let penalty: u32 = if j.cut == 1 && j.end != 2 { opening } else { 0 }
+        Score { feasible: j.cut >= limit || same, work: count * (prices[j.cut] as u64) + (penalty as u64) }
     })
     assert(tree.score.feasible)
     var layers = reference
@@ -1594,6 +1604,21 @@ const HYBRID_LAYERS: [Layer; 4] = HYBRID.layers
 static_assert(same_layers<4>(HYBRID.layers, ZIG) && same_layers<4>(MIRROR.layers, ZAG))
 const SEARCH65536: ShapeChoice<16> = choose_tree<16>(B65536, [0,1,5,2,0,1,5,2,0,1,5,2,0,1,5,2], [UNUSED; 16])
 static_assert(SEARCH65536.work == 638976)
+// RDNA 3 calibration from association_report.py. Relative picoseconds,
+// omitting the common per-position intercepts. Experimental pairs only.
+const FIT_PAIRS: ShapeChoice<16> = priced_tree<16>(B65536,
+    [0,0,0,0,0,0,182,182,121,121,141,141,28,28,101,101], [UNUSED; 16], 25392250)
+static_assert(FIT_PAIRS.work == 29851008)
+const FIT_LARGE: [Layer; 16] = FIT_PAIRS.layers
+// Independent structural witness for this one calibration.
+type FitSeven = Comp<RPow<Pair, 3>, RPow<Pair, 4>>
+type FitEleven = Comp<FitSeven, RPow<Pair, 4>>
+type FitTree = Comp<Comp<Pair, Pair>, Comp<Pair, Comp<Pair, Comp<Pair, FitEleven>>>>
+static_assert(same_layers<16>(FIT_LARGE, stages<FitTree, 16>()))
+const ZIG_LARGE: [Layer; 16] = SEARCH65536.layers
+const ZAG_LARGE: [Layer; 16] = choose_tree<16>(B65536, [0,2,5,1,0,2,5,1,0,2,5,1,0,2,5,1], [UNUSED; 16]).layers
+type Reflected = Comp<Zag, Comp<Zag, Comp<Zag, Zag>>>
+static_assert(same_layers<16>(ZAG_LARGE, stages<Reflected, 16>()))
 // Zero-priced gaps between four copies give the earliest root at cut 4.
 type Repeated = Comp<Zig, Comp<Zig, Comp<Zig, Zig>>>
 static_assert(same_layers<16>(SEARCH65536.layers, stages<Repeated, 16>()))
@@ -1703,6 +1728,9 @@ impl Generate for Family {
         let big = stage_entry(ident_of(b"b65536"), quote { dispatch<16, { chain_tail<16>(B65536) }>(B65536, ROOT65536, POLICY16, RTX16) })
         let big_l = stage_entry(ident_of(b"l65536"), quote { dispatch<16, { chain_tail<16>(L65536) }>(L65536, ROOT65536, POLICY16, RTX16) })
         let big_r = stage_entry(ident_of(b"r65536"), quote { dispatch<16, { chain_tail<16>(R65536) }>(R65536, ROOT65536, POLICY16, RTX16) })
+        let fit = stage_entry(ident_of(b"fit65536"), quote { dispatch<16, { chain_tail<16>(FIT_LARGE) }>(FIT_LARGE, ROOT65536, POLICY16, RTX16) })
+        let zig = stage_entry(ident_of(b"zig65536"), quote { dispatch<16, { chain_tail<16>(ZIG_LARGE) }>(ZIG_LARGE, ROOT65536, POLICY16, RTX16) })
+        let zag = stage_entry(ident_of(b"zag65536"), quote { dispatch<16, { chain_tail<16>(ZAG_LARGE) }>(ZAG_LARGE, ROOT65536, POLICY16, RTX16) })
         let win = stage_entry(ident_of(b"win65536"), quote { dispatch<16, { chain_tail<16>(WIN_LAYERS) }>(WIN_LAYERS, ROOT65536, POLICY16, WIN_WORD) })
         let m18 = stage_entry(ident_of(b"mixed18"), quote { dispatch<18, { chain_tail<18>(MIXED18) }>(MIXED18, ROOT18, POLICY18, RTX16) })
         let m20 = stage_entry(ident_of(b"mixed20"), quote { dispatch<20, { chain_tail<20>(MIXED20) }>(MIXED20, ROOT20, POLICY20, RTX16) })
@@ -1715,7 +1743,7 @@ impl Generate for Family {
                 execute_pass<22, { chain_tail<22>(MIXED22) }>(MIXED22, K::from_rep(ROOT22), header.load(0), header.load(1), at.global_x() as usize)
             }
         }
-        let transforms = append(append(append(bush, left), append(right, append(big, append(big_l, append(big_r, win))))), append(append(m18, m20), append(m22, append(shared, private_stages(RTX22)))))
+        let transforms = append(append(append(bush, left), append(right, append(big, append(big_l, append(big_r, append(append(win, fit), append(zig, zag))))))), append(append(m18, m20), append(m22, append(shared, private_stages(RTX22)))))
         let square: Code<Item> = quote {
             pub fn square16() uses (
                 at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>,

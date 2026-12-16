@@ -412,7 +412,7 @@ fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> NativeChoice {
     } else {
         &[
             "b256", "l256", "r256", "b65536", "l65536", "r65536", "win65536", "mixed18", "mixed20",
-            "mixed22", "shared22", "square16",
+            "mixed22", "shared22", "square16", "zig65536", "zag65536", "fit65536",
         ]
     };
     let mut entries: Vec<_> = base.iter().map(|name| (name.to_string(), None)).collect();

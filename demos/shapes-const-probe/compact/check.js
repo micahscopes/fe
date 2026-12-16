@@ -418,3 +418,17 @@ async function compareSquare(b65536,cached4,square16,encoded,reverse=false,repea
     const programs=Object.fromEntries(policies.map(p=>['cached4@measured@'+p,b65536]))
     return check(programs,65536,repeats,false,true,null,{cached4,square16,launches})
 }
+
+// Fixed pairs isolate the shape decision. Keep the two hybrids out of
+// training. Rotate within rounds and reverse the initial order on replay.
+async function compareAssociations(shaders, reverse=false, repeats=30) {
+    const names = ['b65536','l65536','r65536','zig65536','zag65536']
+    if (shaders.fit65536) names.push('fit65536')
+    if (reverse) names.reverse()
+    const programs = Object.fromEntries(names.map(name=>{
+        if (!shaders[name]) throw Error('missing '+name)
+        return [name+'@s22222222',shaders[name]]
+    }))
+    const result = await check(programs,65536,repeats,false,true)
+    return {...result, reverse}
+}

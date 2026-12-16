@@ -117,6 +117,29 @@ At 65,536 points the compile-time search checks 680 splits across 16 leaves. Rep
 
 A consumer observing the second bush result changes which decompositions are eligible. For example, after the second layer the right-associated value at position i differs from the bush value by the factor ω raised to floor(i/4) times (i mod 2), even though final coefficients agree. The planner conservatively requires equal phase actions through the last observed interior layer. At the second price profile that excludes right nesting and selects the bush, at three extra work units. This criterion suffices for the fixed binary family. It may reject equivalent implementations that cancel earlier differences before an observation.
 
+### Pricing associations on WebGPU
+
+The experimental `fit65536` entry uses Fe CTFE to choose among all 16-leaf associations for eight fixed two-layer passes. The opening pass has a specialized implementation when the first two leaves are siblings. Charge the observed difference for losing it. For each later pair fit a nonnegative price per nonidentity phase, common to both layers in the pair. Dropping the intercept is sound for ranking under this fixed partition because every candidate executes each pass once. The resulting score is relative and cannot price a different partition. Keep the calibrated three-tree selector and the cooperative schedules separate.
+
+To reproduce the experiment, export the WGSL with `FE_GPU_OUT_DIR` set and run `cargo test --locked --profile test-release -p fe-gpu --test shapes_matrix compact_ntt -- --exact --nocapture`. Load check.js on a secure page with WebGPU timestamps. Pass the WGSL sources keyed by filename stem to `compareAssociations(shaders, reverse)`. Include b65536, l65536, r65536, zig65536 and zag65536. Save the returned JSON once with reverse false and once with true. Repeat with fit65536 added for validation. The fixture rotates order, compares every output against a BigInt transform, and checks the fault and guard after each pass.
+
+Run `python3 association_report.py forward.json reverse.json fit-forward.json fit-reverse.json`. The first two files suffice to regenerate the prices. The script uses only bush, left and right for training. It checks its lane estimates against explicit slot enumeration, fits per-position slopes to median times in each order, averages the slopes and clips at zero. It also reports a separate common-slope diagnostic on the two withheld hybrids. An independent recursive search returns the cost and parenthesization, preferring the earliest cut on ties. The Fe fixture checks both the score and the layers against the corresponding structural type.
+
+On Slab Chromium AMD RDNA 3 each row below gives forward and reverse medians for 30 warm transforms in each order. GPU time sums pass timestamps. Span includes inter-pass commands. Wall time covers input upload through output mapping with resident pipelines and twiddle tables. It excludes compilation, table setup and CPU verification.
+
+| Shape | GPU µs | Span µs | Wall ms |
+|---|---|---|---|
+| Bush | 350.80 / 350.96 | 513.30 / 514.30 | 3.65 / 4.15 |
+| Left | 354.12 / 355.47 | 516.57 / 518.65 | 3.55 / 4.20 |
+| Right | 376.97 / 377.81 | 539.87 / 541.58 | 3.70 / 4.10 |
+| Zig | 369.11 / 369.27 | 532.50 / 532.54 | 3.65 / 4.20 |
+| Zag | 369.41 / 369.37 | 531.92 / 532.56 | 3.60 / 3.95 |
+| Measured choice | 355.29 / 355.05 | 517.39 / 518.51 | 3.60 / 4.15 |
+
+The opening specialization saved about 25 µs in calibration. On the withheld hybrids the common scalar phase price cut mean absolute pass error from 1.64 / 1.73 µs to 0.78 / 1.06 µs. Charging whole groups of 32 or 64 lanes made predictions worse. These are hypothetical lane groupings. The experiment does not identify hardware wave width.
+
+The per-position model assigned zero marginal cost to passes two and three. On validation the selected tree spent 54.20 / 54.70 µs in pass two against 50.23 / 50.15 for bush. Its paired median total deficit was 4.39 / 4.03 µs. This is evidence against promoting the profile. A stronger model needs more independent training shapes at those positions.
+
 The native basis test checks the phase relation, final coefficients and a distinguishing intermediate. The browser uses direct sums with the residual phase and compares every slot at each completed cut. The shader takes only the projected layer table and scalar schedule. CTFE work scores use u64 and stay on the host.
 
 ### Cooperative exchange experiment
