@@ -403,8 +403,20 @@ fn difference_step<W: Limbs, M: MulWide32>(
     _ delta: OrbitCenter<W>,
     _ state: DifferenceState<W>,
 ) -> Option<(OrbitCenter<W>, Enclosure<W>, Decision)> {
+    let (center,difference,next_center,local) = difference_centers<W,M>(
+        reference,next_reference,defect,delta,state.difference,
+    )?
+    let radius = next_radius<W, M>(Enclosure { center, radius: state.radius }, local)?
+    let next = Enclosure { center: next_center, radius }
+    Option::Some((difference, next, decision<W, M>(next)?))
+}
+
+// Both the one-word and full-radius enclosures use the same recurrence.
+fn difference_centers<W: Limbs, M: MulWide32>(
+    _ reference: OrbitCenter<W>, _ next_reference: OrbitCenter<W>,
+    _ defect: u32, _ delta: OrbitCenter<W>, _ d: OrbitCenter<W>,
+) -> Option<(OrbitCenter<W>, OrbitCenter<W>, OrbitCenter<W>, u32)> {
     if W::SIZE < 2 { return Option::None }
-    let d = state.difference
     let center = reference.plus(d)?
     let factor = reference.plus(center)?
     let (xx, exx) = rounded_product<W, M>(d.re, factor.re)?
@@ -417,9 +429,7 @@ fn difference_step<W: Limbs, M: MulWide32>(
 
     // The offset is exact. Only the reference defect and the product tails enter the local charge.
     let local = words::checked_add_word(defect, exx + eyy + exy + eyx)?
-    let radius = next_radius<W, M>(Enclosure { center, radius: state.radius }, local)?
-    let next = Enclosure { center: next_center, radius }
-    Option::Some((difference, next, decision<W, M>(next)?))
+    Option::Some((center,difference,next_center,local))
 }
 
 struct PixelProgress {
@@ -521,11 +531,18 @@ fn disk_step<W: Limbs, M: MulWide32>(
     _ center: OrbitCenter<W>, _ radius: W, _ coordinate: OrbitCenter<W>,
 ) -> Option<(OrbitCenter<W>, W, Decision)> {
     let (next, local) = square_plus_anchor<W,M>(center,coordinate)?
+    let e = disk_radius<W,M>(center,radius,local)?
+    Option::Some((next,e,classify_disk<W,M>(next,e)?))
+}
+
+fn disk_radius<W: Limbs, M: MulWide32>(
+    _ center: OrbitCenter<W>, _ radius: W, _ local: u32,
+) -> Option<W> {
     let l = words::add(center.re.magnitude(),center.im.magnitude())?
     let factor = words::add(words::add(l,l)?,radius)?
     let (growth, tail) = truncate<W>(words::product<W,M>(factor,radius))?
     let e = words::add(growth,words::single<W>(0,local + tail))?
-    Option::Some((next,e,classify_disk<W,M>(next,e)?))
+    Option::Some(e)
 }
 
 fn retry_disk<A: RootArithmetic, W: Limbs>(
@@ -889,23 +906,37 @@ fn send_component(_ r: Real) uses (log: mut std::wasm::Log) {
 #[unsafe(export)]
 pub fn orbit_frame(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32,
     _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h0: u32,
-) uses (arithmetic: RootArithmetic, log: mut std::wasm::Log) {
+) uses (log: mut std::wasm::Log) {
     assert(w > 0 && w <= 8192 && h > 0 && h <= 8192 && exponent <= 96)
     assert(steps <= 512)
     let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h0) }
-    let orbit = build(anchor,steps as usize)
     std::wasm::log_u64(w as u64)
     std::wasm::log_u64(h as u64)
     std::wasm::log_u64(steps as u64)
     std::wasm::log_u64(exponent as u64)
     send_component(anchor.re)
     send_component(anchor.im)
-    var i: usize = 1
-    while i < orbit.len() {
-        let point = orbit.sample(i).unwrap().center
-        send_component(point.re)
-        send_component(point.im)
-        std::wasm::log_u64(orbit.incoming_defect(i).unwrap() as u64)
+    stream_centers(anchor.fixed(),steps)
+}
+
+// The perturbed orbit needs a local defect for each edge, not a
+// certified escape decision about the anchor. Coherent rounded centers
+// remain useful until an operation on a center no longer fits.
+#[cfg(target = "wasm")]
+fn stream_centers(
+    _ anchor: OrbitCenter<Magnitude>, _ steps: u32,
+) uses (log: mut std::wasm::Log) {
+    var current = OrbitCenter<Magnitude>::zero()
+    var i: u32 = 0
+    while i < steps {
+        let (next, defect) = match square_plus_anchor<Magnitude,<std::wasm::Host as RootArithmetic>::Provider>(current,anchor) {
+            Option::Some(pair) => pair,
+            Option::None => return,
+        }
+        send_component(Real { value: next.re })
+        send_component(Real { value: next.im })
+        std::wasm::log_u64(defect as u64)
+        current = next
         i += 1
     }
 }
@@ -945,16 +976,25 @@ fn follow_packet<M: MulWide32>(_ delta: OrbitCenter<Magnitude>, _ steps: u32) ->
 {
     let zero = OrbitCenter<Magnitude>::zero()
     var previous = zero
-    var state = DifferenceState { difference: zero, radius: 0 }
+    var difference = zero
+    var radius = words::zero<Magnitude>()
     var i: u32 = 0
     while i < steps {
         let at = HEADER + STRIDE*(i as usize)
         if at + STRIDE > src.len() { return PENDING }
         let point = Complex { re: read_component(at), im: read_component(at+4) }.fixed()
-        let (difference,next,classification) = match difference_step<Magnitude,M>(
-            previous,point,src.load(at+8),delta,state,
+        let (center,d,next,local) = match difference_centers<Magnitude,M>(
+            previous,point,src.load(at+8),delta,difference,
         ) {
             Option::Some(result) => result,
+            Option::None => return PENDING,
+        }
+        radius = match disk_radius<Magnitude,M>(center,radius,local) {
+            Option::Some(value) => value,
+            Option::None => return PENDING,
+        }
+        let classification = match classify_disk<Magnitude,M>(next,radius) {
+            Option::Some(value) => value,
             Option::None => return PENDING,
         }
         i += 1
@@ -963,7 +1003,7 @@ fn follow_packet<M: MulWide32>(_ delta: OrbitCenter<Magnitude>, _ steps: u32) ->
             Decision::Escape => return i,
             Decision::Continue => {
                 previous = point
-                state = DifferenceState { difference, radius: next.radius }
+                difference = d
             }
         }
     }
