@@ -50,3 +50,27 @@ theorem reducedProduct (p x y q carry : Nat) (hp : p < 2^31)
 
 #print axioms reducedProduct
 end Guard
+
+namespace Guard
+
+/-- Two comparisons suffice when an unsigned input is below three
+    times the divisor. Subtraction in the selected arm never wraps. -/
+theorem twoSubtract (x p : Nat) (h : x < 3*p) :
+    (if x ≥ 2*p then x - 2*p else if x ≥ p then x-p else x) = x % p := by
+  split
+  · rw [Nat.mod_eq_sub_mod (show x ≥ p by omega),
+        Nat.mod_eq_sub_mod (show x-p ≥ p by omega),
+        Nat.mod_eq_of_lt (show x-p-p < p by omega)]
+    omega
+  · split
+    · rw [Nat.mod_eq_sub_mod (show x ≥ p by omega),
+          Nat.mod_eq_of_lt (show x-p < p by omega)]
+    · exact (Nat.mod_eq_of_lt (by omega)).symm
+
+theorem babyBearWord (x : Nat) (h : x < 2^32) :
+    (if x ≥ 4026531842 then x - 4026531842 else
+      if x ≥ 2013265921 then x-2013265921 else x) = x % 2013265921 :=
+  twoSubtract x 2013265921 (by omega)
+
+#print axioms babyBearWord
+end Guard

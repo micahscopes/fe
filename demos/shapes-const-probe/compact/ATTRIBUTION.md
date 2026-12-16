@@ -1004,3 +1004,29 @@ All blocks passed full dense validation. Each reports ten measured
 diagnostic saves 1.1% device time. Its geometry and shuffle implementation
 change together. The comparison cannot isolate barrier latency. No
 host improvement established. Keep the portable shared path as default.
+
+### Exact remainder strength reduction
+
+Guard.lean proves two conditional subtractions suffice for all unsigned
+32-bit inputs at the BabyBear modulus. No range contract on buffers is
+assumed. The diagnostic changes only from_residue in the two cooperative
+kernels. With the preceding shared and direct8 directories prepared:
+
+```bash
+cp -r "$LOGS/shared" "$LOGS/rx-shared"
+cp -r "$LOGS/direct8" "$LOGS/rx-direct8"
+python3 remainder_probe.py "$LOGS"
+for name in base subtract baseFast subtractFast; do
+    mv "$LOGS/rem-$name" "$LOGS/$name"
+done
+run_series rem base subtract baseFast subtractFast subtractFast baseFast subtract base
+python3 route_report.py "$LOGS" rem
+```
+
+On the RTX 5090 the shared device median fell from 209.856 to 209.120 µs,
+and direct8 from 207.616 to 206.992 µs. Host medians in the same order
+were 13.153, 13.002, 13.134 and 13.005 ms. All eight blocks passed dense
+validation. The under-0.4% device change does not justify a compiler
+policy on this evidence. This comparison measures replacing remainder
+with equivalent arithmetic. Eliminating normalization entirely would
+require separate evidence of canonical input at every use.

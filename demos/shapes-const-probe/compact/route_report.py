@@ -15,8 +15,8 @@ def resident_samples(base, err, rows):
 root = Path(sys.argv[1])
 series_list = [('stripe', ''), ('rounds', 'unroll'), ('sharedrounds', ''), ('routehold', '')]
 if sys.argv[2:]:
-    assert sys.argv[2:] == ['fresh']
-    series_list = [('fresh', '')]
+    assert sys.argv[2:] in (['fresh'], ['rem'])
+    series_list = [(sys.argv[2], '')]
 for series, prefix in series_list:
     modes = ['rankgpu'] + [prefix + name for name in ('direct4','stripe4','direct8','stripe8')]
     if series == 'sharedrounds':
@@ -25,16 +25,18 @@ for series, prefix in series_list:
         modes = ['cuda', 'unrolldirect8', 'rankgpu']
     if series == 'fresh':
         modes = ['shared', 'direct8', 'direct4', 'stripe8']
+    if series == 'rem':
+        modes = ['base', 'subtract', 'baseFast', 'subtractFast']
     runs = defaultdict(list)
     for i, mode in enumerate(modes + modes[::-1], 1):
         base = root / f'{series}-{i}-{mode}'
         err = base.with_suffix('.err').read_text()
         rows = base.with_suffix('.log').read_text().splitlines()
-        if series == 'fresh':
+        if series in ('fresh', 'rem'):
             assert err.count('cooperative=true extended=true') == 2
             assert err.count('validated fe ') == 6
             assert 'mixed22 2 dense verified 4194304' in err
-            assert ('checked placed-4-0' in err) == (mode == 'shared')
+            assert ('checked placed-4-0' in err) == (mode in ('shared', 'base', 'subtract'))
         if mode == 'cuda':
             assert 'NVIDIA GeForce RTX 5090 CUDA' in err
             timed = [row.split() for row in rows if row.startswith('4194304 NN ')]
