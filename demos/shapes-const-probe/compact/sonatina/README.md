@@ -59,12 +59,12 @@ import {readFileSync} from 'node:fs'
 import {checkWasm} from './check-transform.mjs'
 console.log(await checkWasm(readFileSync(process.argv[2]+'/sona_transform.wasm')))
 JS
-"$EMIT_RECORD" "$OUT/sona_transform.wasm.sona" "$OUT/transform.wgsl" nt_bush
+"$EMIT_CHECKED" "$OUT/sona_transform.wasm.sona" "$OUT/transform.wgsl" nt_bush
 ```
 
 The Wasm check compares 4112 bins to direct BigInt sums, including
 all impulses, zero, boundary words and 238 dense vectors. The GPU
-acceptance check is checkGpu in check-transform.mjs on the same inputs.
+acceptance check is checkGpu(code, true) in check-transform.mjs on the same inputs.
 The optimized portable IR retains 33 calls to host_revert on this
 compiler revision. Shader emission must preserve observable faults or
 prove them unreachable. A successful Wasm run alone cannot justify
@@ -96,7 +96,7 @@ on index four. A shader implementation must preserve the first fault
 and leave the output sentinel intact on a failing invocation. A target
 without that contract must refuse these entries.
 
-## Portable GPU replay at the synthesis pin
+## Initial portable GPU replay at c0af40ff
 
 On Chromium WebGPU (AMD RDNA 3) the scalar placement and the optimized
 record butterfly each passed 65,537 cases. The latter required unsigned
@@ -167,3 +167,40 @@ can index outside the array. The cases include double failure, failure
 after a successful first field, and successful neighbors in the same
 workgroup. A clean Wasm run establishes the reference only. The GPU
 must pass the separate status and output checks.
+
+## Checked 16-point WebGPU replay at Sonatina 05d77859
+
+Build the Sonatina examples emit_checked_map and emit_record_map with
+the shader-backend feature. Set EMIT_CHECKED and EMIT_RECORD to their
+absolute paths. Build the five Fe inputs above into OUT with the same
+compiler. From this directory run
+
+```sh
+node replay-maps.mjs "$OUT" "$EMIT_RECORD" "$EMIT_CHECKED" > "$OUT/controls.js"
+```
+
+This checks Wasm first, emits eight shaders from the portable IR and
+prints one async function. Evaluate and invoke it in a secure Chromium
+WebGPU context. It creates a fresh device for each check. The replay
+with Fe CLI 5642040af0 on AMD RDNA 3 passed all eight checks.
+
+| Check | Cases | Expected faults |
+| --- | ---: | ---: |
+| add_first | 257 | 128 |
+| index_first | 257 | 128 |
+| checked_pair | 257 | 144 |
+| borrowed_pair, loop_pair, unrolled_pair | 1,025 each | 0 |
+| nt_pair | 65,537 | 0 |
+| nt_bush | 257 vectors, 4,112 bins | 0 |
+
+The target now passes a whole function-local object to a helper that
+declares readonly and nocapture. A non-entry allocation needs an initial
+whole-object store before any other use in the same block. The nested
+shape traversal chooses among projections at branch joins. The emitter
+copies the selected value only for initialized storage outside loops
+whose connected projections and joins have no further writes or escapes.
+
+Each invocation computes an entire Bush<2> transform privately. The
+oracle checks natural-order bins against a direct finite Fourier sum.
+Cooperative dispatch, barriers and large transforms remain separate
+acceptance cases. This run makes no performance claim.
