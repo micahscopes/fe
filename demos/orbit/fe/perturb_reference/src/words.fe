@@ -1,0 +1,155 @@
+//! Little-endian unsigned word shapes and exact carry arithmetic.
+use core::Copy
+use core::ops::{WrappingAdd, WrappingSub}
+use structure::MulWide32
+
+pub(ingot) struct End {}
+impl Copy for End {}
+
+pub(ingot) struct Word<T> {
+    low: u32,
+    rest: T,
+}
+impl<T: Copy> Copy for Word<T> {}
+
+pub(ingot) recursive type fn Words<const N: usize>() -> (*) {
+    match N {
+        0 => End
+        _ => Word<Words<{N - 1}>>
+    }
+}
+
+pub(ingot) enum WordOrder {
+    Less,
+    Equal,
+    Greater,
+}
+
+pub(ingot) trait Limbs: Copy {
+    type Double: Limbs
+    const SIZE: usize
+    fn zero() -> Self
+    fn compare(self, _ other: Self) -> WordOrder
+    fn at(self, _ index: usize) -> u32
+    fn with_word(self, _ index: usize, _ value: u32) -> Self
+}
+
+impl Limbs for End {
+    type Double = End
+    const SIZE: usize = 0
+    fn zero() -> Self { End {} }
+    fn compare(self, _ other: Self) -> WordOrder { WordOrder::Equal }
+    fn at(self, _ index: usize) -> u32 {
+        assert(false)
+        0
+    }
+    fn with_word(self, _ index: usize, _ value: u32) -> Self {
+        assert(false)
+        self
+    }
+}
+
+impl<T: Limbs> Limbs for Word<T> {
+    type Double = Word<Word<T::Double>>
+    const SIZE: usize = T::SIZE + 1
+    fn zero() -> Self { Word { low: 0, rest: T::zero() } }
+    fn compare(self, _ other: Self) -> WordOrder {
+        match self.rest.compare(other.rest) {
+            WordOrder::Equal => {
+                if self.low < other.low {
+                    WordOrder::Less
+                } else if self.low > other.low {
+                    WordOrder::Greater
+                } else {
+                    WordOrder::Equal
+                }
+            }
+            order => order,
+        }
+    }
+    fn at(self, _ index: usize) -> u32 {
+        if index == 0 { self.low } else { self.rest.at(index - 1) }
+    }
+    fn with_word(self, _ index: usize, _ value: u32) -> Self {
+        if index == 0 {
+            Word { low: value, rest: self.rest }
+        } else {
+            Word { low: self.low, rest: self.rest.with_word(index - 1, value) }
+        }
+    }
+}
+
+pub(ingot) fn zero<W: Limbs>() -> W { W::zero() }
+
+pub(ingot) fn less<W: Limbs>(_ a: W, _ b: W) -> bool {
+    match a.compare(b) { WordOrder::Less => true, _ => false }
+}
+
+pub(ingot) fn equal<W: Limbs>(_ a: W, _ b: W) -> bool {
+    match a.compare(b) { WordOrder::Equal => true, _ => false }
+}
+
+pub(ingot) fn is_zero<W: Limbs>(_ a: W) -> bool {
+    equal(a, W::zero())
+}
+
+fn add_word(_ a: u32, _ b: u32) -> (u32, u32) {
+    let sum = a.wrapping_add(b)
+    (sum, if sum < a { 1 } else { 0 })
+}
+
+pub(ingot) fn checked_add_word(_ a: u32, _ b: u32) -> Option<u32> {
+    let (sum, carry) = add_word(a, b)
+    if carry == 0 { Option::Some(sum) } else { Option::None }
+}
+
+pub(ingot) fn add<W: Limbs>(_ a: W, _ b: W) -> Option<W> {
+    var sum = W::zero()
+    var carry: u32 = 0
+    for i in 0..W::SIZE {
+        let (partial, high) = add_word(a.at(i), b.at(i))
+        let (word, extra) = add_word(partial, carry)
+        sum = sum.with_word(i, word)
+        carry = high + extra
+    }
+    if carry == 0 { Option::Some(sum) } else { Option::None }
+}
+
+/// The caller has established a >= b.
+pub(ingot) fn sub<W: Limbs>(_ a: W, _ b: W) -> W {
+    var difference = W::zero()
+    var borrow: u32 = 0
+    for i in 0..W::SIZE {
+        let left = a.at(i)
+        let right = b.at(i)
+        let partial = left.wrapping_sub(right)
+        let word = partial.wrapping_sub(borrow)
+        borrow = if left < right || partial < borrow { 1 } else { 0 }
+        difference = difference.with_word(i, word)
+    }
+    assert(borrow == 0)
+    difference
+}
+
+pub(ingot) fn product<W: Limbs, M: MulWide32>(_ a: W, _ b: W) -> W::Double {
+    var result = W::Double::zero()
+    for row in 0..W::SIZE {
+        var carry: u32 = 0
+        for col in 0..W::SIZE {
+            let index = row + col
+            let (high, low) = M::mul_wide(a.at(row), b.at(col))
+            let (partial, first) = add_word(low, result.at(index))
+            let (word, second) = add_word(partial, carry)
+            result = result.with_word(index, word)
+            // (B - 1)^2 + 2(B - 1) = B^2 - 1 for B = 2^32.
+            carry = high + first + second
+        }
+        result = result.with_word(row + W::SIZE, carry)
+    }
+    result
+}
+
+/// The caller supplies an index below W::SIZE.
+pub(ingot) fn single<W: Limbs>(_ index: usize, _ value: u32) -> W {
+    W::zero().with_word(index, value)
+}

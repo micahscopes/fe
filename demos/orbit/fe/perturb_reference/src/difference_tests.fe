@@ -1,0 +1,205 @@
+//! Exact short-field oracle and perturbation boundary controls.
+#![cfg(target = "wasm")]
+use ingot::{
+    Complex, Decision, DifferenceState, Magnitude, OrbitCenter, PendingReason, PixelOutcome,
+    PixelProgress, Real, RootArithmetic, Sample, Status, build, difference_step, expect_retry,
+    expect_sample, follow_reference, perturb_pixel, real, retry_pixel,
+}
+
+fn dyadic(_ numerator: i32, _ scale: i32) -> Real {
+    let magnitude: u32 = numerator.abs().downcast().unwrap()
+    let denominator: u32 = scale.downcast().unwrap()
+    let fraction = (magnitude % denominator) * (0x80000000 / (denominator / 2))
+    real(numerator < 0, magnitude / denominator, fraction, 0)
+}
+
+fn check_field() uses (arithmetic: RootArithmetic) {
+    let zero = Real::zero()
+    for anchor in [0, 3, 5] {
+        let reference = build(Complex { re: dyadic(anchor, 4), im: zero }, 3)
+        var retries: usize = 0
+        for re in [3, 4, 5] {
+            for im in [-1, 0, 1] {
+                let pixel = Complex { re: dyadic(re, 4), im: dyadic(im, 4) }
+                var x: i32 = 0
+                var y: i32 = 0
+                var scale: i32 = 1
+                for step in 1..4 {
+                    // Independent exact direct iteration. Scales are 4, 16 and 256.
+                    // From a continuation, each input component is at most twice its scale.
+                    let next_scale = if step == 1 { 4 } else { scale * scale }
+                    let next_x = x * x - y * y + re * (next_scale / 4)
+                    y = 2 * x * y + im * (next_scale / 4)
+                    x = next_x
+                    scale = next_scale
+                    let escaped = x * x + y * y > 4 * scale * scale
+                    let result = perturb_pixel(ref reference, pixel, step)
+                    match result.outcome {
+                        PixelOutcome::Complete => {
+                            assert(!escaped && result.certified_steps == step)
+                            expect_sample(result.sample, dyadic(x, scale), dyadic(y, scale), 0)
+                        }
+                        PixelOutcome::Escaped => {
+                            assert(escaped && result.certified_steps == step)
+                            expect_sample(result.sample, dyadic(x, scale), dyadic(y, scale), 0)
+                        }
+                        PixelOutcome::Pending(PendingReason::ReferenceExhausted) => {
+                            assert(anchor == 5 && step == 3 && escaped && result.certified_steps == 2)
+                            expect_retry(retry_pixel(pixel, 3), Status::Escaped, 3)
+                            retries = retries + 1
+                        }
+                        _ => assert(false),
+                    }
+                    if escaped {
+                        assert(step == if re == 5 || (re == 4 && im != 0) { 2 } else { 3 })
+                        break
+                    }
+                }
+            }
+        }
+        assert(retries == if anchor == 5 { 4 } else { 0 })
+    }
+}
+
+fn check_defects() uses (arithmetic: RootArithmetic) {
+    let zero = Real::zero()
+    let one = real(false, 1, 0, 0)
+    let two = real(false, 2, 0, 0)
+    let ulp = real(false, 0, 0, 1)
+    let near = Complex { re: one, im: ulp }
+    let boundary = build(near, 3)
+    assert(boundary.incoming_defect(0).is_none())
+    assert(boundary.incoming_defect(1).unwrap() == 0)
+    assert(boundary.incoming_defect(2).unwrap() == 1)
+    assert(boundary.incoming_defect(3).is_none())
+    let ambiguous = perturb_pixel(ref boundary, near, 3)
+    assert(ambiguous.certified_steps == 1)
+    expect_sample(ambiguous.sample, one, ulp, 0)
+    match ambiguous.outcome {
+        PixelOutcome::Pending(PendingReason::Ambiguous(candidate)) => {
+            // Exact step two is (2 - U²) + 3iU, strictly outside the circle.
+            expect_sample(candidate, two, real(false, 0, 0, 3), 1)
+            expect_retry(retry_pixel(near, 3), Status::Escaped, 2)
+        }
+        _ => assert(false),
+    }
+    // The anchor's ambiguous endpoint is usable for a different pixel.
+    let other = perturb_pixel(ref boundary, Complex::zero(), 3)
+    match other.outcome {
+        PixelOutcome::Pending(PendingReason::ReferenceExhausted) => {}
+        _ => assert(false),
+    }
+    assert(other.certified_steps == 2)
+
+    let tiny = Complex { re: zero, im: ulp }
+    let tiny_reference = build(tiny, 3)
+    let zero_reference = build(Complex::zero(), 2)
+    for step in 2..4 {
+        assert(tiny_reference.incoming_defect(step).unwrap() == 1)
+        let result = perturb_pixel(ref tiny_reference, tiny, step)
+        match result.outcome { PixelOutcome::Complete => {}, _ => assert(false) }
+        assert(result.certified_steps == step)
+        // The omitted terms are -U² at step two and (-U² + U⁴) - 2iU³ at step three.
+        expect_sample(result.sample, zero, ulp, if step == 2 { 1 } else { 2 })
+    }
+    assert(zero_reference.incoming_defect(2).unwrap() == 0)
+    let product_tail = perturb_pixel(ref zero_reference, tiny, 2)
+    match product_tail.outcome { PixelOutcome::Complete => {}, _ => assert(false) }
+    assert(product_tail.certified_steps == 2)
+    expect_sample(product_tail.sample, zero, ulp, 1)
+}
+
+fn check_pending<A: RootArithmetic>(_ arithmetic: A) {
+    let zero = Real::zero()
+    let one = real(false, 1, 0, 0)
+    let below_two = Real::from_scaled(false, [0xffffffff, 0xffffffff, 0xffffffff, 1]).unwrap()
+    let above_two = real(false, 2, 0, 1)
+    let origin = OrbitCenter<Magnitude>::zero()
+    for endpoint in [below_two, above_two] {
+        let state = DifferenceState { difference: origin, radius: 0 }
+        let (_, disk, classification) = difference_step<Magnitude, A::Provider>(
+            origin, Complex { re: endpoint, im: zero }.fixed(), 1, origin, state,
+        ).unwrap()
+        expect_sample(Sample::from_enclosure(disk), endpoint, zero, 1)
+        match classification {
+            Decision::Continue => assert(endpoint.scaled_magnitude()[0] == 0xffffffff),
+            Decision::Ambiguous => assert(endpoint.scaled_magnitude()[0] == 1),
+            _ => assert(false),
+        }
+    }
+    let reference = ingot::build_with(arithmetic, Complex::zero(), 2)
+    let signed = Complex { re: one, im: zero }
+    let radius: u32 = 0xffffffff
+    let progress = PixelProgress {
+        difference: signed.fixed(), sample: Sample { center: signed, radius }, certified_steps: 1,
+    }
+    let overflow = follow_reference(arithmetic, ref reference, origin, 2, progress)
+    match overflow.outcome {
+        PixelOutcome::Pending(PendingReason::ArithmeticOverflow) => {}
+        _ => assert(false),
+    }
+    assert(overflow.certified_steps == 1)
+    expect_sample(overflow.sample, one, zero, radius)
+}
+
+fn check_coordinates_and_prefix() uses (arithmetic: RootArithmetic) {
+    let zero = Real::zero()
+    let ulp = real(false, 0, 0, 1)
+    let lifted = Real::from_radix8192(true, [0, 0, 3, 0, 0, 0, 0, 0]).unwrap()
+    expect_sample(
+        Sample { center: Complex { re: lifted, im: Real::from_radix8192(true, [0; 8]).unwrap() }, radius: 0 },
+        Real::from_scaled(true, [0x80000000, 1, 0, 0]).unwrap(), zero, 0,
+    )
+    assert(Real::from_radix8192(false, [0, 0, 8192, 0, 0, 0, 0, 0]).is_none())
+
+    // -U minus the anchor (2^32 - 1)U crosses a word boundary with a negative sign.
+    let anchor = Complex { re: real(false, 0, 0, 0xffffffff), im: zero }
+    let pixel = Complex { re: ulp.negated(), im: zero }
+    let offset = pixel.fixed().plus(anchor.fixed().negated()).unwrap()
+    let expected = Real::from_scaled(true, [0, 1, 0, 0]).unwrap()
+    assert(ingot::equal_real(Real { value: offset.re }, expected))
+    let reference = build(anchor, 1)
+    let crossed = perturb_pixel(ref reference, pixel, 1)
+    match crossed.outcome { PixelOutcome::Complete => {}, _ => assert(false) }
+    expect_sample(crossed.sample, pixel.re, zero, 0)
+
+    let largest = Real::from_scaled(false, [0xffffffff, 0xffffffff, 0xffffffff, 0x7fffffff]).unwrap()
+    let far = build(Complex { re: largest, im: zero }, 1)
+    let range = perturb_pixel(ref far, pixel, 1)
+    match range.outcome { PixelOutcome::Pending(PendingReason::CoordinateRange) => {}, _ => assert(false) }
+    assert(range.certified_steps == 0)
+    let empty_budget = perturb_pixel(ref far, pixel, 0)
+    match empty_budget.outcome { PixelOutcome::Complete => {}, _ => assert(false) }
+    assert(empty_budget.certified_steps == 0)
+    expect_sample(empty_budget.sample, zero, zero, 0)
+
+    let empty = build(Complex::zero(), 0)
+    let absent = perturb_pixel(ref empty, Complex::zero(), 513)
+    match absent.outcome {
+        PixelOutcome::Pending(PendingReason::ReferenceExhausted) => {
+            expect_retry(retry_pixel(Complex::zero(), 513), Status::CapacityExhausted, 512)
+        }
+        _ => assert(false),
+    }
+    assert(absent.certified_steps == 0)
+    expect_sample(absent.sample, zero, zero, 0)
+
+    let near = Real::from_scaled(true, [0xffffffff, 0xffffffff, 0xffffffff, 1]).unwrap()
+    let failed = build(Complex { re: near, im: zero }, 20)
+    match failed.status() { Status::ArithmeticOverflow => {}, _ => assert(false) }
+    assert(failed.len() == 18 && failed.incoming_defect(18).is_none())
+    let exhausted = perturb_pixel(ref failed, Complex::zero(), 20)
+    match exhausted.outcome {
+        PixelOutcome::Pending(PendingReason::ReferenceOverflow) => {}
+        _ => assert(false),
+    }
+    assert(exhausted.certified_steps == 17)
+}
+
+#[test]
+fn checked_difference() uses (arithmetic: RootArithmetic) {
+    check_field()
+    check_defects()
+    check_pending(arithmetic)
+    check_coordinates_and_prefix()
+}

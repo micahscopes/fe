@@ -1,0 +1,79 @@
+//! Scalar observations for the independent Rust orbit law.
+use ingot::{Complex, Real, RootArithmetic, Status, build}
+use std::wasm::{Log, log_u64}
+
+fn emit_real(_ value: Real) uses (log: mut Log) {
+    log_u64(if value.negative() { 1 } else { 0 })
+    let words = value.scaled_magnitude()
+    for i in 0..4 {
+        log_u64(words[i] as u64)
+    }
+}
+
+fn record(_ id: u64, _ anchor: Complex, _ steps: usize)
+    uses (arithmetic: RootArithmetic, log: mut Log)
+{
+    let orbit = build(anchor, steps)
+    let stored = orbit.len()
+    let actual_anchor = orbit.anchor()
+    let stop: u64 = match orbit.status() {
+        Status::Complete => 0,
+        Status::Escaped => 1,
+        Status::CapacityExhausted => 2,
+        Status::Ambiguous => 3,
+        Status::ArithmeticOverflow => 4,
+    }
+    assert(orbit.sample(stored).is_none())
+    log_u64(id)
+    log_u64(steps.downcast().unwrap())
+    emit_real(actual_anchor.re)
+    emit_real(actual_anchor.im)
+    log_u64(stop)
+    log_u64(stored.downcast().unwrap())
+    log_u64(orbit.certified_count().downcast().unwrap())
+    for i in 0..stored {
+        let sample = orbit.sample(i).unwrap()
+        log_u64(i.downcast().unwrap())
+        emit_real(sample.center.re)
+        emit_real(sample.center.im)
+        log_u64(sample.radius as u64)
+    }
+}
+
+#[cfg(target = "wasm")]
+#[test]
+fn reference_oracle_capture() uses (arithmetic: RootArithmetic, log: mut Log) {
+    let zero = Real::from_scaled(true, [0, 0, 0, 0]).unwrap()
+    let one = Real::from_scaled(false, [0, 0, 0, 1]).unwrap()
+    let minus_one = Real::from_scaled(true, [0, 0, 0, 1]).unwrap()
+    let ulp = Real::from_scaled(false, [1, 0, 0, 0]).unwrap()
+    let minus_two = Real::from_scaled(true, [0, 0, 0, 2]).unwrap()
+    let near = Real::from_scaled(false, [0x26161d69, 0x774241ee, 0x400271a2, 0]).unwrap()
+    let beyond = Real::from_scaled(false, [0x26161d6b, 0x774241ee, 0x400271a2, 0]).unwrap()
+    let signed_re = Real::from_scaled(true, [7, 0, 0x40000000, 0]).unwrap()
+    let signed_im = Real::from_scaled(false, [11, 0, 0x20000000, 0]).unwrap()
+    let below_two = Real::from_scaled(false, [0xffffffff, 0xffffffff, 0xffffffff, 1]).unwrap()
+    let above_two = Real::from_scaled(false, [1, 0, 0, 2]).unwrap()
+    let overflow = Real::from_scaled(true, [0xffffffff, 0xffffffff, 0xffffffff, 1]).unwrap()
+
+    log_u64(0x4f52424954)
+    log_u64(96)
+    record(0, Complex { re: zero, im: zero }, 0)
+    record(1, Complex { re: zero, im: zero }, 512)
+    record(2, Complex { re: minus_two, im: zero }, 512)
+    record(3, Complex { re: minus_two, im: zero }, 513)
+    record(4, Complex { re: near, im: zero }, 512)
+    record(5, Complex { re: near, im: zero }, 513)
+    record(6, Complex { re: beyond, im: zero }, 512)
+    record(7, Complex { re: beyond, im: zero }, 513)
+    record(8, Complex { re: signed_re, im: signed_im }, 64)
+    record(9, Complex { re: signed_re, im: signed_im }, 128)
+    record(10, Complex { re: zero, im: one }, 4)
+    record(11, Complex { re: zero, im: minus_one }, 4)
+    record(12, Complex { re: one, im: ulp }, 10)
+    record(13, Complex { re: overflow, im: zero }, 20)
+    record(14, Complex { re: one, im: zero }, 3)
+    record(15, Complex { re: below_two, im: zero }, 1)
+    record(16, Complex { re: above_two, im: zero }, 1)
+    log_u64(0x454e44)
+}

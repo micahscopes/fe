@@ -1,0 +1,6 @@
+[ingot]
+name = "perturb_reference"
+version = "0.1.0"
+
+[dependencies]
+structure = { path = "../../../../ingots/structure" }

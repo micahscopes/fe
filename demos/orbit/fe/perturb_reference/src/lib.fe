@@ -1,0 +1,791 @@
+//! Checked reference samples, perturbation and direct retry for exact dyadic coordinates.
+use core::Copy
+use structure::{LimbMul32, MulWide32}
+use ingot::words::{self, Limbs, Words}
+
+const PRECISION: usize = 96
+const RETRY_PRECISION: usize = 192
+const COMPONENT_WORDS: usize = PRECISION / 32 + 1
+const SIGN: u32 = 0x80000000
+const MAX_STEPS: usize = 512
+const SAMPLE_CAPACITY: usize = MAX_STEPS + 1
+
+type Magnitude = Words<COMPONENT_WORDS>
+type RetryMagnitude = Words<{RETRY_PRECISION / 32 + 1}>
+
+pub trait RootArithmetic {
+    type Provider: MulWide32
+}
+
+impl RootArithmetic for std::wasm::Host {
+    type Provider = LimbMul32
+}
+
+impl RootArithmetic for std::gpu::Host {
+    type Provider = LimbMul32
+}
+
+/// A signed multiple of 2^-96. Zero has a single representation.
+pub struct Real {
+    value: Fixed<Magnitude>,
+}
+impl Copy for Real {}
+
+impl Real {
+    pub fn zero() -> Self { Real { value: Fixed<Magnitude>::zero() } }
+
+    /// Construct an exact dyadic value from its unsigned, little-endian limbs.
+    pub fn from_scaled(_ negative: bool, _ magnitude: [u32; COMPONENT_WORDS]) -> Option<Self> {
+        var bits = words::zero<Magnitude>()
+        for i in 0..COMPONENT_WORDS { bits = bits.with_word(i, magnitude[i]) }
+        Option::Some(Real { value: Fixed<Magnitude>::from_magnitude(negative, bits)? })
+    }
+
+    pub fn negative(self) -> bool { self.value.negative() }
+
+    /// Lift a represented camera component from eight base-8192 digits at 91 fractional bits.
+    pub fn from_radix8192(_ negative: bool, _ digits: [u32; 8]) -> Option<Self> {
+        var magnitude = words::zero<Magnitude>()
+        for i in 0..8 {
+            let digit = digits[i]
+            if digit >= 8192 { return Option::None }
+            let bit = 13 * i + (PRECISION - 91)
+            let word = bit / 32
+            let shift: u32 = (bit % 32).downcast().unwrap()
+            magnitude = magnitude.with_word(word, magnitude.at(word) | (digit << shift))
+            if shift > 19 {
+                magnitude = magnitude.with_word(
+                    word + 1, magnitude.at(word + 1) | (digit >> (32 - shift)),
+                )
+            }
+        }
+        Option::Some(Real { value: Fixed<Magnitude>::from_magnitude(negative, magnitude)? })
+    }
+
+    pub fn scaled_magnitude(self) -> [u32; COMPONENT_WORDS] {
+        let magnitude = self.value.magnitude()
+        var limbs: [u32; COMPONENT_WORDS] = [0; COMPONENT_WORDS]
+        for i in 0..COMPONENT_WORDS { limbs[i] = magnitude.at(i) }
+        limbs
+    }
+
+    fn negated(self) -> Self { Real { value: self.value.negated() } }
+
+    fn plus(self, _ other: Self) -> Option<Self> {
+        Option::Some(Real { value: self.value.plus(other.value)? })
+    }
+}
+
+pub struct Complex {
+    pub re: Real,
+    pub im: Real,
+}
+impl Copy for Complex {}
+
+impl Complex {
+    pub fn zero() -> Self { Complex { re: Real::zero(), im: Real::zero() } }
+
+    fn fixed(self) -> OrbitCenter<Magnitude> {
+        OrbitCenter { re: self.re.value, im: self.im.value }
+    }
+}
+
+pub struct Sample {
+    pub center: Complex,
+    /// Euclidean error, in units of 2^-96.
+    pub radius: u32,
+}
+impl Copy for Sample {}
+
+impl Sample {
+    fn zero() -> Self { Sample { center: Complex::zero(), radius: 0 } }
+
+    fn from_enclosure(_ enclosure: Enclosure<Magnitude>) -> Self {
+        let center = Complex {
+            re: Real { value: enclosure.center.re },
+            im: Real { value: enclosure.center.im },
+        }
+        Sample { center, radius: enclosure.radius }
+    }
+}
+
+// The last word holds the sign and integer bits. Lower words are fractional.
+struct Fixed<W> {
+    bits: W,
+}
+impl<W: Copy> Copy for Fixed<W> {}
+
+impl<W: Limbs> Fixed<W> {
+    fn zero() -> Self { Fixed { bits: words::zero<W>() } }
+
+    fn from_magnitude(_ negative: bool, _ magnitude: W) -> Option<Self> {
+        let integer = W::SIZE - 1
+        let top = magnitude.at(integer)
+        if top >= SIGN { return Option::None }
+        let sign = if negative && !words::is_zero(magnitude) { SIGN } else { 0 }
+        Option::Some(Fixed { bits: magnitude.with_word(integer, top | sign) })
+    }
+
+    fn negative(self) -> bool { self.bits.at(W::SIZE - 1) >= SIGN }
+
+    fn magnitude(self) -> W {
+        let integer = W::SIZE - 1
+        self.bits.with_word(integer, self.bits.at(integer) & (SIGN - 1))
+    }
+
+    fn negated(self) -> Self {
+        if words::is_zero(self.bits) { return self }
+        let integer = W::SIZE - 1
+        Fixed { bits: self.bits.with_word(integer, self.bits.at(integer) ^ SIGN) }
+    }
+
+    fn plus(self, _ other: Self) -> Option<Self> {
+        let a = self.magnitude()
+        let b = other.magnitude()
+        if self.negative() == other.negative() {
+            Self::from_magnitude(self.negative(), words::add(a, b)?)
+        } else if words::less(a, b) {
+            Self::from_magnitude(other.negative(), words::sub(b, a))
+        } else {
+            Self::from_magnitude(self.negative(), words::sub(a, b))
+        }
+    }
+}
+
+struct OrbitCenter<W> {
+    re: Fixed<W>,
+    im: Fixed<W>,
+}
+impl<W: Copy> Copy for OrbitCenter<W> {}
+
+impl<W: Limbs> OrbitCenter<W> {
+    fn zero() -> Self { OrbitCenter { re: Fixed<W>::zero(), im: Fixed<W>::zero() } }
+
+    fn plus(self, _ other: Self) -> Option<Self> {
+        Option::Some(OrbitCenter { re: self.re.plus(other.re)?, im: self.im.plus(other.im)? })
+    }
+
+    fn negated(self) -> Self {
+        OrbitCenter { re: self.re.negated(), im: self.im.negated() }
+    }
+}
+
+struct Enclosure<W> {
+    center: OrbitCenter<W>,
+    /// Euclidean error in units of the least significant bit of the center.
+    radius: u32,
+}
+impl<W: Copy> Copy for Enclosure<W> {}
+
+impl<W: Limbs> Enclosure<W> {
+    fn zero() -> Self { Enclosure { center: OrbitCenter<W>::zero(), radius: 0 } }
+}
+
+pub enum Status {
+    /// Every requested step certified continuation.
+    Complete,
+    /// The final sample certifies the first strict escape.
+    Escaped,
+    /// All 512 steps certified continuation and the request needs more steps.
+    CapacityExhausted,
+    /// The final enclosure overlaps the bailout boundary.
+    Ambiguous,
+    /// Checked arithmetic failed while extending the certified prefix.
+    ArithmeticOverflow,
+}
+impl Copy for Status {}
+
+pub struct Reference {
+    anchor: Complex,
+    status: Status,
+    count: usize,
+    samples: [Sample; SAMPLE_CAPACITY],
+    defects: [u32; MAX_STEPS],
+}
+
+impl Reference {
+    pub fn anchor(self) -> Complex { self.anchor }
+    pub fn status(self) -> Status { self.status }
+    /// Stored sample count, including the initial zero and any ambiguous enclosure.
+    pub fn len(self) -> usize { self.count }
+
+    /// Certified prefix length, including the initial zero and any certified escape.
+    pub fn certified_count(self) -> usize {
+        match self.status {
+            Status::Ambiguous => self.count - 1,
+            _ => self.count,
+        }
+    }
+
+    /// Read a stored enclosure by orbit index. The certified prefix ends before
+    /// `certified_count()`. An ambiguous enclosure remains readable at that index.
+    pub fn sample(self, _ index: usize) -> Option<Sample> {
+        if index < self.count { Option::Some(self.samples[index]) } else { Option::None }
+    }
+
+    /// Local defect bound, in units of 2^-96, from the previous center to this index.
+    pub fn incoming_defect(self, _ index: usize) -> Option<u32> {
+        if index > 0 && index < self.count { Option::Some(self.defects[index - 1]) } else { Option::None }
+    }
+}
+
+/// Truncate an unsigned product to scale and report whether any bit was lost.
+fn truncate<W: Limbs>(_ full: W::Double) -> Option<(W, u32)> {
+    let fraction = W::SIZE - 1
+    if full.at(fraction + W::SIZE) != 0 { return Option::None }
+    var value = words::zero<W>()
+    for i in 0..W::SIZE { value = value.with_word(i, full.at(i + fraction)) }
+    var tail: u32 = 0
+    for i in 0..fraction { tail = tail | full.at(i) }
+    Option::Some((value, if tail == 0 { 0 } else { 1 }))
+}
+
+fn rounded_product<W: Limbs, M: MulWide32>(_ a: Fixed<W>, _ b: Fixed<W>) -> Option<(Fixed<W>, u32)> {
+    let (value, charge) = truncate<W>(words::product<W, M>(a.magnitude(), b.magnitude()))?
+    Option::Some((Fixed<W>::from_magnitude(a.negative() != b.negative(), value)?, charge))
+}
+
+fn next_radius<W: Limbs, M: MulWide32>(_ sample: Enclosure<W>, _ local: u32) -> Option<u32> {
+    if sample.radius == 0 { return Option::Some(local) }
+    let e = words::single<W>(0, sample.radius)
+    let l = words::add(sample.center.re.magnitude(), sample.center.im.magnitude())?
+    let factor = words::add(words::add(l, l)?, e)?
+    let (growth, tail) = truncate<W>(words::product<W, M>(factor, e))?
+    let low = growth.at(0)
+    if !words::is_zero(growth.with_word(0, 0)) { return Option::None }
+    // The radius occupies one 32-bit word. Both charges are nonnegative,
+    // so a carry at either addition proves the outward bound no longer fits.
+    words::checked_add_word(words::checked_add_word(low, tail)?, local)
+}
+
+// The lost tails bound the local defect of the stored centers independently of the anchor disk.
+fn square_plus_anchor<W: Limbs, M: MulWide32>(
+    _ center: OrbitCenter<W>,
+    _ anchor: OrbitCenter<W>,
+) -> Option<(OrbitCenter<W>, u32)> {
+    let x = center.re
+    let y = center.im
+    let (xx, ex) = rounded_product<W, M>(x, x)?
+    let (yy, ey) = rounded_product<W, M>(y, y)?
+    let (xy, exy) = rounded_product<W, M>(x, y)?
+    let re = xx.plus(yy.negated())?.plus(anchor.re)?
+    let im = xy.plus(xy)?.plus(anchor.im)?
+    Option::Some((OrbitCenter { re, im }, ex + ey + 2 * exy))
+}
+
+// The builder and direct retry step from zero or a certified continuation.
+fn step<W: Limbs, M: MulWide32>(
+    _ sample: Enclosure<W>,
+    _ anchor: OrbitCenter<W>,
+) -> Option<(Enclosure<W>, u32)> {
+    let (center, defect) = square_plus_anchor<W, M>(sample.center, anchor)?
+    let radius = next_radius<W, M>(sample, defect)?
+    Option::Some((Enclosure { center, radius }, defect))
+}
+
+enum Decision {
+    Continue,
+    Escape,
+    Ambiguous,
+}
+impl Copy for Decision {}
+
+impl Decision {
+    fn stop(self) -> Option<Status> {
+        match self {
+            Decision::Continue => Option::None,
+            Decision::Escape => Option::Some(Status::Escaped),
+            Decision::Ambiguous => Option::Some(Status::Ambiguous),
+        }
+    }
+}
+
+fn decision<W: Limbs, M: MulWide32>(_ sample: Enclosure<W>) -> Option<Decision> {
+    let x = sample.center.re.magnitude()
+    let y = sample.center.im.magnitude()
+    let squared = words::add(words::product<W, M>(x, x), words::product<W, M>(y, y))?
+    // At either precision the largest one-word radius is below two.
+    let two = words::single<W>(W::SIZE - 1, 2)
+    let e = words::single<W>(0, sample.radius)
+    let upper = words::add(two, e)?
+    if words::less(words::product<W, M>(upper, upper), squared) {
+        return Option::Some(Decision::Escape)
+    }
+    let lower = words::sub(two, e)
+    if words::less(words::product<W, M>(lower, lower), squared) {
+        Option::Some(Decision::Ambiguous)
+    } else {
+        Option::Some(Decision::Continue)
+    }
+}
+
+fn classified_step<W: Limbs, M: MulWide32>(
+    _ sample: Enclosure<W>,
+    _ anchor: OrbitCenter<W>,
+) -> Option<(Enclosure<W>, Decision, u32)> {
+    let (next, defect) = step<W, M>(sample, anchor)?
+    Option::Some((next, decision<W, M>(next)?, defect))
+}
+
+pub fn build(_ anchor: Complex, _ steps: usize) -> Reference uses (arithmetic: RootArithmetic) {
+    build_with(arithmetic, anchor, steps)
+}
+
+fn build_with<A: RootArithmetic>(_ arithmetic: A, _ anchor: Complex, _ steps: usize) -> Reference {
+    var reference = Reference {
+        anchor,
+        status: Status::Complete,
+        count: 1,
+        samples: [Sample::zero(); SAMPLE_CAPACITY],
+        defects: [0; MAX_STEPS],
+    }
+    let coordinate = anchor.fixed()
+    var sample = Enclosure<Magnitude>::zero()
+    while reference.count <= steps && reference.count < SAMPLE_CAPACITY {
+        let (next, classification, defect) = match classified_step<Magnitude, A::Provider>(sample, coordinate) {
+            Option::Some(result) => result,
+            Option::None => {
+                reference.status = Status::ArithmeticOverflow
+                return reference
+            }
+        }
+        reference.samples[reference.count] = Sample::from_enclosure(next)
+        reference.defects[reference.count - 1] = defect
+        reference.count = reference.count + 1
+        sample = next
+        if let Option::Some(status) = classification.stop() {
+            reference.status = status
+            return reference
+        }
+    }
+    if reference.count <= steps { reference.status = Status::CapacityExhausted }
+    reference
+}
+
+/// Why a pixel could not certify another step.
+pub enum PendingReason {
+    CoordinateRange,
+    ArithmeticOverflow,
+    ReferenceExhausted,
+    ReferenceOverflow,
+    /// The attempted next disk, whose decision overlaps the bailout threshold.
+    Ambiguous(Sample),
+}
+
+pub enum PixelOutcome {
+    Complete,
+    Escaped,
+    Pending(PendingReason),
+}
+
+pub struct PixelResult {
+    pub outcome: PixelOutcome,
+    /// Certified pixel steps after zero, including the first escape when found.
+    pub certified_steps: usize,
+    /// Disk at the last certified step, or the initial exact zero.
+    pub sample: Sample,
+}
+
+struct DifferenceState<W> {
+    difference: OrbitCenter<W>,
+    radius: u32,
+}
+
+// The defect belongs to (reference, next_reference) and their builder's anchor.
+fn difference_step<W: Limbs, M: MulWide32>(
+    _ reference: OrbitCenter<W>,
+    _ next_reference: OrbitCenter<W>,
+    _ defect: u32,
+    _ delta: OrbitCenter<W>,
+    _ state: DifferenceState<W>,
+) -> Option<(OrbitCenter<W>, Enclosure<W>, Decision)> {
+    if W::SIZE < 2 { return Option::None }
+    let d = state.difference
+    let center = reference.plus(d)?
+    let factor = reference.plus(center)?
+    let (xx, exx) = rounded_product<W, M>(d.re, factor.re)?
+    let (yy, eyy) = rounded_product<W, M>(d.im, factor.im)?
+    let (xy, exy) = rounded_product<W, M>(d.re, factor.im)?
+    let (yx, eyx) = rounded_product<W, M>(d.im, factor.re)?
+    let product = OrbitCenter { re: xx.plus(yy.negated())?, im: xy.plus(yx)? }
+    let difference = product.plus(delta)?
+    let next_center = next_reference.plus(difference)?
+
+    // The offset is exact. Only the reference defect and the product tails enter the local charge.
+    let local = words::checked_add_word(defect, exx + eyy + exy + eyx)?
+    let radius = next_radius<W, M>(Enclosure { center, radius: state.radius }, local)?
+    let next = Enclosure { center: next_center, radius }
+    Option::Some((difference, next, decision<W, M>(next)?))
+}
+
+struct PixelProgress {
+    difference: OrbitCenter<Magnitude>,
+    sample: Sample,
+    certified_steps: usize,
+}
+
+impl PixelProgress {
+    fn result(self, _ outcome: own PixelOutcome) -> PixelResult {
+        PixelResult { outcome, certified_steps: self.certified_steps, sample: self.sample }
+    }
+}
+
+/// Certify one represented pixel on a finished reference prefix.
+/// A pending pixel can be retried from zero with the same coordinate and budget.
+pub fn perturb_pixel(
+    _ reference: ref Reference,
+    _ pixel: Complex,
+    _ steps: usize,
+) -> PixelResult uses (arithmetic: RootArithmetic) {
+    let progress = PixelProgress {
+        difference: OrbitCenter<Magnitude>::zero(), sample: Sample::zero(), certified_steps: 0,
+    }
+    if steps == 0 { return progress.result(PixelOutcome::Complete) }
+    let delta = match pixel.fixed().plus(reference.anchor().fixed().negated()) {
+        Option::Some(delta) => delta,
+        Option::None => return progress.result(PixelOutcome::Pending(PendingReason::CoordinateRange)),
+    }
+    follow_reference(arithmetic, reference, delta, steps, progress)
+}
+
+fn follow_reference<A: RootArithmetic>(
+    _ arithmetic: A,
+    _ reference: ref Reference,
+    _ delta: OrbitCenter<Magnitude>,
+    _ steps: usize,
+    _ progress: own PixelProgress,
+) -> PixelResult {
+    var current = progress
+    while current.certified_steps < steps {
+        let index = current.certified_steps
+        let defect = match reference.incoming_defect(index + 1) {
+            Option::Some(defect) => defect,
+            Option::None => {
+                let reason = match reference.status() {
+                    Status::ArithmeticOverflow => PendingReason::ReferenceOverflow,
+                    _ => PendingReason::ReferenceExhausted,
+                }
+                return current.result(PixelOutcome::Pending(reason))
+            }
+        }
+        let state = DifferenceState { difference: current.difference, radius: current.sample.radius }
+        let (difference, next, classification) = match difference_step<Magnitude, A::Provider>(
+            reference.samples[index].center.fixed(),
+            reference.samples[index + 1].center.fixed(),
+            defect,
+            delta,
+            state,
+        ) {
+            Option::Some(next) => next,
+            Option::None => {
+                return current.result(PixelOutcome::Pending(PendingReason::ArithmeticOverflow))
+            }
+        }
+        let sample = Sample::from_enclosure(next)
+        match classification {
+            Decision::Ambiguous => {
+                return current.result(PixelOutcome::Pending(PendingReason::Ambiguous(sample)))
+            }
+            Decision::Continue => {
+                current = PixelProgress { difference, sample, certified_steps: index + 1 }
+            }
+            Decision::Escape => {
+                return PixelResult { outcome: PixelOutcome::Escaped, sample, certified_steps: index + 1 }
+            }
+        }
+    }
+    current.result(PixelOutcome::Complete)
+}
+
+pub struct RetryResult {
+    pub status: Status,
+    /// Certified steps after zero, including the escape step when one is found.
+    pub certified_steps: usize,
+}
+
+/// Retry an unresolved difference result from the exact represented pixel.
+/// Completion certifies continuation through the requested finite budget.
+pub fn retry_pixel(_ pixel: Complex, _ steps: usize) -> RetryResult uses (arithmetic: RootArithmetic) {
+    let coordinate = OrbitCenter { re: widen(pixel.re), im: widen(pixel.im) }
+    retry_with(arithmetic, coordinate, steps)
+}
+
+fn widen(_ value: Real) -> Fixed<RetryMagnitude> {
+    let offset = (RETRY_PRECISION - PRECISION) / 32
+    var bits = words::zero<RetryMagnitude>()
+    for i in 0..COMPONENT_WORDS { bits = bits.with_word(i + offset, value.value.bits.at(i)) }
+    Fixed { bits }
+}
+
+fn retry_with<A: RootArithmetic, W: Limbs>(
+    _ arithmetic: A,
+    _ coordinate: OrbitCenter<W>,
+    _ steps: usize,
+) -> RetryResult {
+    var sample = Enclosure<W>::zero()
+    var certified_steps: usize = 0
+    while certified_steps < steps && certified_steps < MAX_STEPS {
+        match classified_step<W, A::Provider>(sample, coordinate) {
+            Option::Some((next, Decision::Continue, _)) => {
+                sample = next
+                certified_steps = certified_steps + 1
+            }
+            Option::Some((_, Decision::Escape, _)) => {
+                return RetryResult { status: Status::Escaped, certified_steps: certified_steps + 1 }
+            }
+            Option::Some((_, Decision::Ambiguous, _)) => {
+                return RetryResult { status: Status::Ambiguous, certified_steps }
+            }
+            Option::None => {
+                return RetryResult { status: Status::ArithmeticOverflow, certified_steps }
+            }
+        }
+    }
+    let status = if certified_steps == steps { Status::Complete } else { Status::CapacityExhausted }
+    RetryResult { status, certified_steps }
+}
+
+#[cfg(target = "wasm")]
+fn real(_ negative: bool, _ integer: u32, _ high_fraction: u32, _ low: u32) -> Real {
+    Real::from_scaled(negative, [low, 0, high_fraction, integer]).unwrap()
+}
+
+#[cfg(target = "wasm")]
+fn equal_real(_ a: Real, _ b: Real) -> bool {
+    words::equal(a.value.bits, b.value.bits)
+}
+
+#[cfg(target = "wasm")]
+fn expect_sample(_ sample: Sample, _ re: Real, _ im: Real, _ radius: u32) {
+    assert(equal_real(sample.center.re, re))
+    assert(equal_real(sample.center.im, im))
+    assert(sample.radius == radius)
+}
+
+#[cfg(target = "wasm")]
+fn expect_decision<M: MulWide32>(_ center: Complex, _ radius: u32, _ expected: Decision) {
+    let actual = decision<Magnitude, M>(Enclosure { center: center.fixed(), radius }).unwrap()
+    match (expected, actual) {
+        (Decision::Continue, Decision::Continue) => {}
+        (Decision::Escape, Decision::Escape) => {}
+        (Decision::Ambiguous, Decision::Ambiguous) => {}
+        _ => assert(false),
+    }
+}
+
+#[cfg(target = "wasm")]
+fn check_arithmetic<A: RootArithmetic>(_ arithmetic: A) {
+    let zero = Real::zero()
+    let two = real(false, 2, 0, 0)
+    let ulp = real(false, 0, 0, 1)
+    let above = real(false, 2, 0, 1)
+    expect_decision<A::Provider>(Complex { re: two, im: zero }, 0, Decision::Continue)
+    expect_decision<A::Provider>(
+        Complex { re: two.plus(ulp.negated()).unwrap(), im: zero }, 1, Decision::Continue,
+    )
+    expect_decision<A::Provider>(Complex { re: above, im: zero }, 1, Decision::Ambiguous)
+    expect_decision<A::Provider>(
+        Complex { re: real(false, 2, 0, 2), im: zero }, 1, Decision::Escape,
+    )
+    expect_decision<A::Provider>(Complex { re: two, im: ulp }, 0, Decision::Escape)
+
+    // Squaring a(1 - i), a = 1/2 + u, yields -i(1/2 + 2u + 2u²).
+    let a = real(false, 0, 0x80000000, 1)
+    let sample = Enclosure { center: Complex { re: a, im: a.negated() }.fixed(), radius: 0 }
+    let (result, _) = step<Magnitude, A::Provider>(sample, OrbitCenter<Magnitude>::zero()).unwrap()
+    expect_sample(Sample::from_enclosure(result), zero, real(true, 0, 0x80000000, 2), 4)
+
+    let largest = Real::from_scaled(false, [0xffffffff, 0xffffffff, 0xffffffff, 0x7fffffff]).unwrap()
+    assert(Real::from_scaled(false, [0, 0, 0, 0x80000000]).is_none())
+    assert(largest.plus(ulp).is_none())
+    assert(equal_real(Real::from_scaled(true, [0; COMPONENT_WORDS]).unwrap(), zero))
+    let far = Enclosure { center: Complex { re: largest, im: zero }.fixed(), radius: 0 }
+    assert(step<Magnitude, A::Provider>(far, OrbitCenter<Magnitude>::zero()).is_none())
+
+    // Compare both shared providers on a product with carries across all limbs.
+    let magnitude = largest.value.magnitude()
+    let limbs = words::product<Magnitude, LimbMul32>(magnitude, magnitude)
+    let native = words::product<Magnitude, structure::NativeMul32>(magnitude, magnitude)
+    assert(words::equal(limbs, native))
+    // (2^127 - 1)^2 = 2^254 - 2^128 + 1.
+    let expected: [u32; 8] = [1, 0, 0, 0, 0xffffffff, 0xffffffff, 0xffffffff, 0x3fffffff]
+    for i in 0..8 { assert(limbs.at(i) == expected[i]) }
+}
+
+#[cfg(target = "wasm")]
+fn check_capacity_boundary() uses (arithmetic: RootArithmetic) {
+    let zero = Real::zero()
+    let two = real(false, 2, 0, 0)
+    let minus_two = Complex { re: two.negated(), im: zero }
+    let initial = build(minus_two, 0)
+    match initial.status() { Status::Complete => {}, _ => assert(false) }
+    assert(initial.len() == 1 && initial.certified_count() == 1 && initial.sample(1).is_none())
+    expect_sample(initial.sample(0).unwrap(), zero, zero, 0)
+
+    let full = build(minus_two, 512)
+    match full.status() { Status::Complete => {}, _ => assert(false) }
+    let capped = build(minus_two, 513)
+    match capped.status() { Status::CapacityExhausted => {}, _ => assert(false) }
+    assert(full.len() == 513 && full.certified_count() == 513 && full.sample(513).is_none())
+    assert(capped.len() == 513 && capped.certified_count() == 513 && capped.sample(513).is_none())
+    expect_sample(capped.sample(1).unwrap(), two.negated(), zero, 0)
+    expect_sample(capped.sample(512).unwrap(), two, zero, 0)
+    for i in 0..full.len() {
+        let sample = full.sample(i).unwrap()
+        expect_sample(capped.sample(i).unwrap(), sample.center.re, sample.center.im, sample.radius)
+    }
+
+    // These nearby real anchors first reach a bailout decision boundary at step 512.
+    let near = Real::from_scaled(false, [0x26161d69, 0x774241ee, 0x400271a2, 0]).unwrap()
+    let beyond = Real::from_scaled(false, [0x26161d6b, 0x774241ee, 0x400271a2, 0]).unwrap()
+    let pending_center = two.plus(real(true, 0, 0, 2647564)).unwrap()
+    let escape_center = real(false, 2, 0, 12384629)
+    for steps in 512..514 {
+        let pending = build(Complex { re: near, im: zero }, steps)
+        match pending.status() { Status::Ambiguous => {}, _ => assert(false) }
+        assert(pending.len() == 513 && pending.certified_count() == 512 && pending.sample(513).is_none())
+        expect_sample(pending.sample(512).unwrap(), pending_center, zero, 11912759)
+
+        let escape = build(Complex { re: beyond, im: zero }, steps)
+        match escape.status() { Status::Escaped => {}, _ => assert(false) }
+        assert(escape.len() == 513 && escape.certified_count() == 513 && escape.sample(513).is_none())
+        expect_sample(escape.sample(512).unwrap(), escape_center, zero, 11912759)
+    }
+}
+
+#[cfg(target = "wasm")]
+#[test]
+fn reference_enclosure() uses (arithmetic: RootArithmetic) {
+    check_arithmetic(arithmetic)
+    check_capacity_boundary()
+    let zero = Real::zero()
+    let one = real(false, 1, 0, 0)
+    let two = real(false, 2, 0, 0)
+    let limit = build(Complex::zero(), 512)
+    assert(limit.len() == 513 && limit.certified_count() == 513)
+    match limit.status() { Status::Complete => {}, _ => assert(false) }
+    assert(limit.sample(513).is_none())
+    for i in 0..limit.len() { expect_sample(limit.sample(i).unwrap(), zero, zero, 0) }
+
+    let exact = build(Complex { re: zero, im: one }, 4)
+    expect_sample(exact.sample(0).unwrap(), zero, zero, 0)
+    expect_sample(exact.sample(1).unwrap(), zero, one, 0)
+    expect_sample(exact.sample(2).unwrap(), one.negated(), one, 0)
+    expect_sample(exact.sample(3).unwrap(), zero, one.negated(), 0)
+    expect_sample(exact.sample(4).unwrap(), one.negated(), one, 0)
+
+    for steps in [3, 20] {
+        let escape = build(Complex { re: one, im: zero }, steps)
+        match escape.status() { Status::Escaped => {}, _ => assert(false) }
+        assert(escape.len() == 4 && escape.certified_count() == 4 && escape.sample(4).is_none())
+        expect_sample(escape.sample(2).unwrap(), two, zero, 0)
+        expect_sample(escape.sample(3).unwrap(), real(false, 5, 0, 0), zero, 0)
+    }
+
+    // A center this large escapes before it can reach the next square.
+    let large = real(false, 32768, 0, 0)
+    let far = build(Complex { re: large, im: large }, 2)
+    match far.status() { Status::Escaped => {}, _ => assert(false) }
+    assert(far.len() == 2 && far.certified_count() == 2 && far.sample(2).is_none())
+    expect_sample(far.sample(1).unwrap(), large, large, 0)
+
+    let a = real(false, 0, 0x80000000, 1)
+    let short = build(Complex { re: a, im: zero }, 2)
+    let longer = build(Complex { re: a, im: zero }, 3)
+    assert(short.len() == 3 && longer.len() == 4)
+    let anchor = longer.anchor()
+    assert(equal_real(anchor.re, a))
+    let scaled = anchor.re.scaled_magnitude()
+    assert(!anchor.re.negative() && scaled[0] == 1 && scaled[2] == 0x80000000)
+    for i in 0..short.len() {
+        let sample = short.sample(i).unwrap()
+        expect_sample(longer.sample(i).unwrap(), sample.center.re, sample.center.im, sample.radius)
+    }
+    // For u = 2^-96, the exact second iterate is 3/4 + 2u + u².
+    expect_sample(short.sample(2).unwrap(), real(false, 0, 0xc0000000, 2), zero, 1)
+    // The third is 17/16 + 4u + (11/2)u² + 4u³ + u⁴.
+    expect_sample(longer.sample(3).unwrap(), real(false, 1, 0x10000000, 4), zero, 3)
+
+    for steps in [2, 10] {
+        let near = build(Complex { re: one, im: real(false, 0, 0, 1) }, steps)
+        match near.status() { Status::Ambiguous => {}, _ => assert(false) }
+        assert(near.len() == 3 && near.certified_count() == 2 && near.sample(3).is_none())
+        expect_sample(near.sample(2).unwrap(), two, real(false, 0, 0, 3), 1)
+    }
+
+    // From anchor -2 + u, the radius follows e' = 4e + 1 starting at e_2 = 1.
+    // The radius first exceeds one word on step 18.
+    let overflow = build(Complex { re: two.negated().plus(real(false, 0, 0, 1)).unwrap(), im: zero }, 20)
+    match overflow.status() { Status::ArithmeticOverflow => {}, _ => assert(false) }
+    assert(overflow.len() == 18 && overflow.certified_count() == 18 && overflow.sample(18).is_none())
+    assert(overflow.sample(17).unwrap().radius == 1431655765)
+}
+
+#[cfg(target = "wasm")]
+fn expect_retry(_ result: RetryResult, _ status: Status, _ certified_steps: usize) {
+    match (result.status, status) {
+        (Status::Complete, Status::Complete) => {}
+        (Status::Escaped, Status::Escaped) => {}
+        (Status::CapacityExhausted, Status::CapacityExhausted) => {}
+        (Status::Ambiguous, Status::Ambiguous) => {}
+        (Status::ArithmeticOverflow, Status::ArithmeticOverflow) => {}
+        _ => assert(false),
+    }
+    assert(result.certified_steps == certified_steps)
+}
+
+#[cfg(target = "wasm")]
+fn check_retry_threshold<A: RootArithmetic>(_ arithmetic: A, _ two: Real, _ zero: Real) {
+    // At retry precision, the same center stays pending with a nonzero radius.
+    let boundary = Enclosure { center: OrbitCenter { re: widen(two), im: widen(zero) }, radius: 1 }
+    match decision<RetryMagnitude, A::Provider>(boundary).unwrap() {
+        Decision::Ambiguous => {}
+        _ => assert(false),
+    }
+}
+
+#[cfg(target = "wasm")]
+#[test]
+fn direct_pixel_retry() uses (arithmetic: RootArithmetic) {
+    let zero = Real::zero()
+    let one = real(false, 1, 0, 0)
+    let two = real(false, 2, 0, 0)
+    let ulp = real(false, 0, 0, 1)
+
+    // The oracle independently resolved all three ambiguous narrow captures.
+    let complex = Complex { re: one, im: ulp }
+    let narrow = retry_with(arithmetic, complex.fixed(), 10)
+    expect_retry(narrow, Status::Ambiguous, 1)
+    expect_retry(retry_pixel(complex, 10), Status::Escaped, 2)
+    expect_retry(retry_pixel(complex, 2), Status::Escaped, 2)
+    expect_retry(retry_pixel(complex, 1), Status::Complete, 1)
+
+    let near = Real::from_scaled(false, [0x26161d69, 0x774241ee, 0x400271a2, 0]).unwrap()
+    let beyond = Real::from_scaled(false, [0x26161d6b, 0x774241ee, 0x400271a2, 0]).unwrap()
+    for budget in 512..514 {
+        expect_retry(retry_pixel(Complex { re: near, im: zero }, budget), Status::Escaped, 512)
+        expect_retry(retry_pixel(Complex { re: beyond, im: zero }, budget), Status::Escaped, 512)
+    }
+
+    let tied = Complex { re: two.negated(), im: zero }
+    expect_retry(retry_pixel(tied, 0), Status::Complete, 0)
+    expect_retry(retry_pixel(tied, 512), Status::Complete, 512)
+    expect_retry(retry_pixel(tied, 513), Status::CapacityExhausted, 512)
+
+    check_retry_threshold(arithmetic, two, zero)
+    let real_one = Complex { re: one, im: zero }
+    expect_retry(retry_pixel(real_one, 2), Status::Complete, 2)
+    expect_retry(retry_pixel(real_one, 20), Status::Escaped, 3)
+
+    let below_two = two.plus(ulp.negated()).unwrap()
+    let above_two = two.plus(ulp).unwrap()
+    expect_retry(retry_pixel(Complex { re: below_two, im: zero }, 1), Status::Complete, 1)
+    expect_retry(retry_pixel(Complex { re: above_two, im: zero }, 1), Status::Escaped, 1)
+
+    let signed = Complex { re: real(true, 0, 0x40000000, 7), im: real(false, 0, 0x20000000, 11) }
+    expect_retry(retry_pixel(signed, 128), Status::Complete, 128)
+
+    let overflow = retry_pixel(Complex { re: below_two.negated(), im: zero }, 512)
+    match overflow.status { Status::ArithmeticOverflow => {}, _ => assert(false) }
+    assert(overflow.certified_steps > 0 && overflow.certified_steps < 512)
+}
