@@ -1,0 +1,28 @@
+use core::meta::{Code, Generate, Item}
+
+struct Bindings {}
+impl Generate for Bindings {
+    const fn generate() -> Code<Item> {
+        quote { pub trait GPU { fn request_adapter(self) -> u32 } }
+    }
+}
+pub mod discovery with (Bindings)
+
+struct Token {}
+trait Kind { const fn tag(self) -> u32 }
+impl Kind for Token {
+    const fn tag(self) -> u32 { 7 }
+}
+
+struct Reader {}
+impl Generate for Reader {
+    const fn generate() -> Code<Item> {
+        let token = Token {}
+        let value = token.tag()
+        quote { pub const VALUE: u32 = ${value} }
+    }
+}
+pub mod table with (Reader)
+
+#[test]
+fn generated_value() { assert(table::VALUE == 7) }

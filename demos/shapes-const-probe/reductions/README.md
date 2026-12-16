@@ -19,3 +19,16 @@ without permitting arbitrary non-constant iterator methods or cleanup.
 The full acceptance test is compact/src/lib.fe, functions short_cover
 and placement, with the equivalent range loops followed by the
 compact_ntt generation and repricing test.
+
+## Generated trait re-export
+
+Run fe check on pending.fe and qualified.fe separately. The former
+reports 19-0000 at token.tag() on the synthesis compiler f12fe425a6.
+Removing the root re-export leaves discovery::GPU available and the
+second file checks successfully. Replacing the trait implementation
+with an inherent method also passed with the re-export in place.
+These controls isolate extension method selection while the generated
+trait is still opaque. Accepting it unconditionally could change which
+method is selected. See the glob extension case in the driver test
+generated_module_selection.rs. The compact device bridge uses the
+module-qualified form.
