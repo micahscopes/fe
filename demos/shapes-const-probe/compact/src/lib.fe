@@ -965,6 +965,80 @@ const fn snapshot_frontier() -> [ReplayCover; 36] {
 }
 const SNAPSHOT_FRONTIER: [ReplayCover; 36] = snapshot_frontier()
 
+// Four six-bit fields identify the physical passes in logical order.
+// Keep the full span (including publication) separate from interval costs.
+// snapshot-profile.json supplies the samples checked at packaging time.
+const SNAPSHOT_ROWS: [[u32; 2]; 36] = [
+    [2334280, 381356], [2334344, 388188], [2334472, 372679],
+    [2338376, 370335], [2338440, 376186], [2338568, 361699],
+    [2346568, 365066], [2346632, 372039], [2346760, 356289],
+    [8523336, 512522], [8523400, 517772], [8523528, 506150],
+    [8624136, 517571], [8628232, 521379], [8636424, 508775],
+    [14978632, 375565], [14978696, 385343], [14978824, 372198],
+    [15075336, 543200], [15176200, 363562], [15180296, 367630],
+    [15188488, 363923], [15240776, 369814], [15240840, 375164],
+    [15240968, 360978], [15337480, 535606], [15438344, 353182],
+    [15442440, 355147], [15450632, 351940], [15765064, 362661],
+    [15765128, 372118], [15765256, 354987], [15861768, 526448],
+    [15962632, 347332], [15966728, 348334], [15974920, 345128],
+]
+
+const fn snapshot_choices(_ rows: [[u32; 2]; 36]) -> [usize; 3] {
+    var ns: [u32; 36] = [0; 36]
+    var required: [u32; 36] = [64; 36]
+    var i: usize = 0
+    while i < 36 {
+        let cover = SNAPSHOT_FRONTIER[i]
+        var word = cover.priced.word
+        var start: usize = 0
+        var key: u32 = 0
+        var shift: u32 = 0
+        while word != 0 {
+            let width = word & 7
+            let tiles = if width == 7 { cover.counts[start] } else { 0 }
+            key |= (8*width + tiles) << shift
+            if 64*tiles > required[i] { required[i] = 64*tiles }
+            start += width as usize
+            shift += 6
+            word >>= 3
+        }
+        if rows[i][0] != key { return [36; 3] }
+        ns[i] = rows[i][1]
+        i += 1
+    }
+    [
+        parallel_plan::calibrated<36>(ns, required, 64),
+        parallel_plan::calibrated<36>(ns, required, 128),
+        parallel_plan::calibrated<36>(ns, required, 256),
+    ]
+}
+const SNAPSHOT_CHOICES: [usize; 3] = snapshot_choices(SNAPSHOT_ROWS)
+static_assert(SNAPSHOT_CHOICES[0] < 36 && SNAPSHOT_CHOICES[1] < 36 && SNAPSHOT_CHOICES[2] < 36)
+
+#[test]
+fn snapshot_calibration_laws() {
+    var rows = SNAPSHOT_ROWS
+    rows[0] = rows[1]
+    assert(snapshot_choices(rows)[2] == 36)
+    rows = SNAPSHOT_ROWS
+    rows[35][1] = 0
+    assert(snapshot_choices(rows)[0] == 36)
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn snapshot_ns(_ index: u32) -> u32 {
+    if index >= 36 { 0 } else { SNAPSHOT_ROWS[index as usize][1] }
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn snapshot_choice(_ limit: u32) -> u32 {
+    if limit < 64 { return 36 }
+    let i: usize = if limit < 128 { 0 } else if limit < 256 { 1 } else { 2 }
+    SNAPSHOT_CHOICES[i].downcast_truncate()
+}
+
 #[cfg(target = "wasm")]
 #[unsafe(export)]
 pub fn snapshot_launches(_ index: u32) -> u32 uses (log: mut std::wasm::Log) {
@@ -1847,13 +1921,7 @@ pub const PRODUCT_MODES: [[u32; 3]; 4] = [CC, MC, CM, MM]
 pub const PRODUCT_WORDS: u32 = 65*16
 
 const fn measured_product(_ ns: [u32; 4]) -> usize {
-    // An incomplete experiment cannot certify a winner.
-    var i: usize = 0
-    while i < 4 {
-        if ns[i] == 0 { return 4 }
-        i += 1
-    }
-    cheapest(4, |i: usize| { measured_offer(ns[i]) })
+    parallel_plan::calibrated<4>(ns, [0; 4], 0)
 }
 pub const PRODUCT_INDEX: usize = measured_product(PRODUCT_NS)
 static_assert(PRODUCT_INDEX < 4)

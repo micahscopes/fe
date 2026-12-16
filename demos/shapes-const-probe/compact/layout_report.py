@@ -59,6 +59,29 @@ def check_witnesses(regular, tiles, gap, receipt):
                 yield work+ns+(gap if rest else 0), ((width, count),)+rest
 
     plans = receipt["plans"]
+    if len(plans) == 6:
+        profile = json.loads(Path(__file__).with_name("snapshot-profile.json").read_text())
+        assert profile["hashes"] == {k: v for k, v in receipt["hashes"].items() if k != "wasm"}
+        prices_by_key = {}
+        for row in profile["rows"]:
+            ns = row["spanNs"]
+            assert len(ns) == 30 and min(ns) > 0
+            prices_by_key[row["key"]] = int(median(ns) + 0.5)
+        def key(path):
+            return sum((width * 8 + count) << (6 * i) for i, (width, count) in enumerate(path))
+        for mask, cap in [(1, 64), (3, 128), (7, 256)]:
+            candidates = [(cost, path) for cost, path in paths(mask, True, 0) if len(path) == 4]
+            if mask == 7:
+                assert len(profile["rows"]) == 36
+                assert set(prices_by_key) == {key(path) for _, path in candidates}
+            for kind in ("model", "trained"):
+                plan = plans[f"{kind}{cap}@exposed"]
+                actual = tuple((s["width"], s["tiles"]) for s in plan["steps"])
+                scored = [(cost if kind == "model" else prices_by_key[key(path)], path)
+                          for cost, path in candidates]
+                assert (plan["cost"], actual) in scored
+                assert plan["cost"] == min(scored)[0]
+        return
     if len(plans) == 36:
         # Include four-layer passes and every legal split, independently
         # of the Fe digit encoding and of the optimizer's dominance rule.
@@ -87,6 +110,8 @@ def summarize(receipt, run):
     assert run["hashes"] == receipt["hashes"]
     assert run["n"] == 65536 and run["resident"]
     plans = receipt["plans"]
+    if len(plans) == 6:
+        assert (run["vendor"], run["architecture"]) == ("amd", "rdna-3")
     assert set(run["setup"]) == set(plans)
     assert len(run["samples"]) == 31 * len(plans)
     for name, plan in plans.items():

@@ -51,6 +51,33 @@ pub const fn cheapest<F: Fn(usize) -> Score>(_ count: usize, _ price: F) -> usiz
     index
 }
 
+/// A calibrated menu needs an observation for every alternative, even
+/// those outside today's resource budget. Return N on incomplete evidence
+/// or an empty feasible set. The caller binds the rows to the witnesses.
+pub const fn calibrated<const N: usize>(
+    _ ns: [u32; N], _ required: [u32; N], _ available: u32,
+) -> usize {
+    var i: usize = 0
+    while i < N {
+        if ns[i] == 0 { return N }
+        i += 1
+    }
+    cheapest(N, |j: usize| {
+        if required[j] <= available { measured_offer(ns[j]) }
+        else { measured_offer(0) }
+    })
+}
+
+#[test]
+fn calibrated_laws() {
+    let need: [u32; 3] = [2, 1, 4]
+    assert(calibrated<3>([3, 3, 1], need, 0) == 3)
+    assert(calibrated<3>([3, 3, 1], need, 1) == 1)
+    assert(calibrated<3>([3, 3, 1], need, 2) == 0)
+    assert(calibrated<3>([3, 3, 1], need, 4) == 2)
+    assert(calibrated<3>([3, 3, 0], need, 1) == 3)
+}
+
 #[test]
 fn offer_laws() {
     let free = Score { feasible: true, work: 0 }

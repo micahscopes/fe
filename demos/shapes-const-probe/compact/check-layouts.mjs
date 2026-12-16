@@ -4,8 +4,9 @@ import {readFileSync} from 'node:fs'
 import {join} from 'node:path'
 import {createHash} from 'node:crypto'
 import assert from 'node:assert/strict'
+import {calibrated} from './snapshot-profile.mjs'
 const [dir,mode,control]=process.argv.slice(2)
-assert.ok(['json','forward','reverse'].includes(mode))
+assert.ok(['json','forward','reverse'].includes(mode)||(mode==='verify'&&control==='calibrated'))
 const read=name=>readFileSync(join(dir,name))
 const wasm=read('shapes_const_compact.wasm')
 let words=[]
@@ -45,7 +46,11 @@ for(const args of [[5,0],[0,2],[-1,0]]){
     assert.equal(fe.tile_launches(...args),0)
     assert.deepEqual(words,[])
 }
-if(control==='order'||control==='frontier'){
+const sources=Object.fromEntries(['b65536','cached','cached2','cached4'].map(k=>[k,read(k+'.wgsl').toString()]))
+const hashes=Object.fromEntries(Object.entries({...sources,wasm}).map(([name,bytes])=>
+    [name,createHash('sha256').update(bytes).digest('hex')]))
+const trained=control==='calibrated'
+if(control==='order'||control==='frontier'||trained){
     const all=new Map()
     for(let i=0;i<36;i++){
         words=[]
@@ -74,11 +79,32 @@ if(control==='order'||control==='frontier'){
             }
         }
     }else for(const [key,plan] of all)controls['tiles'+key+'@exposed']=plan
-    plans=controls
+    if(trained){
+        const profile=JSON.parse(readFileSync(new URL('snapshot-profile.json',import.meta.url)))
+        const frontier=[...all.values()]
+        plans=calibrated(profile,hashes,frontier,fe)
+        if(mode==='verify'){
+            for(const change of [
+                p=>p.rows.pop(), p=>p.rows[0].spanNs.pop(), p=>p.rows[0].spanNs.fill(0),
+                p=>p.rows[0].spanNs.fill(1), p=>p.rows.reverse(), p=>p.architecture='other',
+                p=>p.resident=false, p=>p.n=16,
+            ]){
+                const copy=structuredClone(profile)
+                change(copy)
+                assert.throws(()=>calibrated(copy,hashes,frontier,fe),assert.AssertionError)
+            }
+            for(const name of Object.keys(profile.hashes)){
+                const stale={...hashes,[name]:'changed'}
+                assert.throws(()=>calibrated(profile,stale,frontier,fe),/Remeasure/)
+            }
+            const changed=structuredClone(frontier)
+            changed[0].steps[1].tiles=2
+            assert.throws(()=>calibrated(profile,hashes,changed,fe),/physical cover/)
+            console.log('Snapshot calibration verified, 13 mutations refused')
+            process.exit(0)
+        }
+    }else plans=controls
 }else assert.equal(control,undefined)
-const sources=Object.fromEntries(['b65536','cached','cached2','cached4'].map(k=>[k,read(k+'.wgsl').toString()]))
-const hashes=Object.fromEntries(Object.entries({...sources,wasm}).map(([name,bytes])=>
-    [name,createHash('sha256').update(bytes).digest('hex')]))
 if(mode==='json')console.log(JSON.stringify({plans,hashes}))
 else {
     const names=Object.keys(plans)
@@ -87,7 +113,7 @@ else {
 ${readFileSync(new URL('check.js',import.meta.url),'utf8')}
 const sources=${JSON.stringify(sources)}
 const runs=Object.fromEntries(${JSON.stringify(names)}.map(name=>[name,sources.b65536]))
-const result=await check(runs,65536,30,false,true,null,{...sources,plans:${JSON.stringify(plans)}})
+const result=await check(runs,65536,30,false,true,null,{...sources,calibrated:${trained},plans:${JSON.stringify(plans)}})
 return {...result,hashes:${JSON.stringify(hashes)}}
 }`)
 }

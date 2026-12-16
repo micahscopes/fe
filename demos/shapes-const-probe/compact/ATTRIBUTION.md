@@ -1264,3 +1264,50 @@ the same two tile counts. This pair alone cannot establish a stable
 preference given the earlier order controls. The cap filters eligible
 workgroups on one device. The timings include snapshot copies and gaps.
 The live planner still uses interval prices.
+
+### Compile-time whole-program selection
+
+The first forward frontier run supplies snapshot-profile.json. For each
+of 36 plans keep 30 GPU spans after warm-up. The measured interval runs
+and reversed run contribute no prices. Each six-bit field in the key is
+eight times the width plus the tile count (zero for a private pass),
+earliest pass first in the low bits. For this fixed-size, resident,
+four-pass snapshot contract the key determines all starts and extents.
+
+Fe checks those keys against its generated alternatives. It uses
+parallel_plan::calibrated to rank complete observations under each thread
+cap, with earlier candidates winning ties. The same function chooses
+among the four cyclic-product implementations. The exported snapshot
+choice identifies an existing launch sequence. The host checks its
+median (rounded half up), membership and minimality before replay.
+The shader hashes bind this profile to the four measured sources.
+A Wasm rebuild is allowed if all physical choices and prices still agree.
+The browser checks vendor and architecture. This does not identify a
+specific board, browser version, driver or power state.
+
+Run these commands from the compact ingot after building the Wasm and
+placing the four matching WGSL files in DIR.
+
+```sh
+node check-layouts.mjs DIR verify calibrated
+node check-layouts.mjs DIR json calibrated > plans.json
+node check-layouts.mjs DIR forward calibrated > forward.js
+node check-layouts.mjs DIR reverse calibrated > reverse.js
+```
+
+Evaluate each generated function on WebGPU and save its return value.
+Run `python3 layout_report.py CALIBRATION plans.json forward.json reverse.json`
+with the original tilecal files. The independent recursion checks both
+the interval predictions and the complete physical alternatives against
+the samples. The model and trained cost fields use different estimators.
+Compare actual spans within a run.
+
+| Thread cap | Model GPU span µs | Fe calibrated GPU span µs |
+|---|---:|---:|
+| 64 | 371.7 / 374.5 | 358.8 / 357.8 |
+| 128 | 364.2 / 363.9 | 350.6 / 350.4 |
+| 256 | 349.9 / 351.3 | 341.2 / 341.8 |
+
+Pairs are fresh forward and reverse medians on AMD RDNA 3. Wall medians
+were 3.0–3.2 ms. The replay batches passes into a resident submission.
+The interactive explorer waits between passes and keeps its own model.

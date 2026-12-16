@@ -72,6 +72,8 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
         throw Error('one transform required per worker request')
     const adapter = await navigator.gpu.requestAdapter()
     const {vendor,architecture} = adapter.info
+    if(digitShader?.calibrated&&(vendor!=='amd'||architecture!=='rdna-3'))
+        throw Error('Wrong adapter for snapshot calibration')
     const device = await adapter.requestDevice({requiredFeatures:['timestamp-query']})
     const log = {vendor,architecture,n,resident,compileMs:{},setup:{},samples:[]}
     const U=GPUBufferUsage, bytes=4*(n+1)
