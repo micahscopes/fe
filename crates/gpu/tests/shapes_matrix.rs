@@ -1076,3 +1076,46 @@ fn nested_inverse() {
         println!("{name} {} bytes on {}", wgsl.len(), gpu.adapter);
     }
 }
+
+#[test]
+fn prefix_exchange() {
+    let dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demos/shapes-const-probe/nested");
+    let url = Url::from_directory_path(dir.canonicalize().unwrap()).unwrap();
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Gpu);
+    assert!(!init_ingot(&mut db, &url));
+    let ingot = db.workspace().containing_ingot(&db, url).unwrap();
+    let diags = db.run_on_ingot(ingot);
+    assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
+    let input: Vec<u32> = (0..256u32).map(|i| i.wrapping_mul(2654435761) | 1).collect();
+    let mut want = vec![POISON; 257];
+    for tile in [0, 128] {
+        for row in (tile..tile + 64).step_by(16) {
+            let (mut m, mut b) = (1u16, 0u16);
+            for i in row..row + 16 {
+                want[i] = u32::from(m) | (u32::from(b) << 16);
+                let k = input[i] as u16;
+                m = k.wrapping_mul(m);
+                b = k.wrapping_mul(b).wrapping_add(input[i + 64] as u16);
+            }
+            want[row + 64..row + 80].fill(u32::from(m) | (u32::from(b) << 16));
+        }
+    }
+    for name in ["adjacent_round", "interleaved_round"] {
+        let f = find_func(&db, ingot.root_mod(&db), name).unwrap();
+        let entry = lower_function(&db, f).unwrap();
+        let shader = fe_gpu::wgsl::print_exchange(&entry.module, entry.root, 5).unwrap();
+        common::naga_roundtrip(&shader).unwrap();
+        let buffers = BTreeMap::from([(0, input.clone()), (1, vec![POISON; 257])]);
+        let gpu = device::run_stage(&shader, &buffers, 1, 2, true);
+        assert_eq!(gpu.status, Some(0));
+        assert_eq!(gpu.output, want);
+        if let Some(dir) = common::out_dir() {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.wgsl")), shader).unwrap();
+        }
+    }
+}

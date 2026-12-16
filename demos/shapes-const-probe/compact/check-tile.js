@@ -1,5 +1,5 @@
 // DevTools correctness test. Load check.js for the independent reference.
-async function checkTile(shader) {
+async function checkTile(shader, oracle=reference) {
     const adapter = await navigator.gpu.requestAdapter()
     if (!adapter || adapter.info.isFallbackAdapter) throw Error('hardware adapter required')
     const {vendor,architecture} = adapter.info
@@ -23,12 +23,12 @@ async function checkTile(shader) {
         expected[input.length]=guard
         for(let j=0;j<n;j++) {
             input[j*n+j]=1
-            expected.set(reference(input.subarray(j*n,(j+1)*n)),j*n)
+            expected.set(oracle(input.subarray(j*n,(j+1)*n)),j*n)
         }
         for(let j=n;j<count;j++) {
             const block=input.subarray(j*n,(j+1)*n)
             for(let i=0;i<n;i++) block[i]=j===n?0xffffffff:j===n+1?Math.imul(i+1,2654435761):i+1
-            expected.set(reference(block),j*n)
+            expected.set(oracle(block),j*n)
         }
         async function run(xs,groups,words,code) {
             const src=data(xs), dst=data(new Uint32Array(words).fill(guard)), status=data(new Uint32Array(1))

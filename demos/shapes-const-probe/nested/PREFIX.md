@@ -33,3 +33,35 @@ Run `lean Prefix.lean` to check one-round transport for any binary
 operation and the exact ordered lists of contributing indices in the
 four-round mathematical model. The proof assumes the transport equation
 and does not certify the Fe compiler or hardware synchronization.
+
+## GPU interpretation
+
+The portable exchange interpreter takes four rows per 64-lane workgroup.
+Each affine map is one logical value. Its multiplier and offset arrive
+in separate 64-word planes. Arithmetic is modulo 65536. A packed word
+puts the multiplier in the low 16 bits and the offset in the high 16.
+The largest offset intermediate is 65535² + 65535, below 2^32.
+
+The two slots of an abstract lane in the table above are separate
+invocations in this implementation. Each invocation has one packed
+value and one operand. Fe CTFE composes the inverse placement with
+the first gather, uses the physical reads for the remaining levels,
+then converts the final inclusive values to the exclusive sequence
+and a broadcast row total. Each round publishes the value and the
+identity. A self request uses the identity as its left operand.
+Port indices are checked against 32 before conversion to u32 in CTFE.
+The scalar runtime conversion through downcast_truncate currently
+reaches unsupported u256 in GPU lowering.
+
+Both layouts use five shared-memory exchanges with the same two barriers
+per round. No hardware subgroup or barrier reduction is claimed.
+
+Run the fe-gpu shapes_matrix test prefix_exchange with FE_GPU_OUT_DIR set.
+It checks two workgroups against a sequential wrapping u16 recurrence.
+Load ../compact/check-tile.js and check-prefix.js in a WebGPU context
+and pass the text of adjacent_round.wgsl and interleaved_round.wgsl
+to checkPrefix. It recovers each prefix from its action on zero and one
+and checks both planes, guard, status and short buffers. On AMD RDNA 3
+each layout passed 131 workgroups (524 rows, 16,768 output words) and
+both short-binding cases. Prefix.lean addresses the logical operation
+and transport law. Packing and shader execution have differential tests.

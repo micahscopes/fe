@@ -675,3 +675,70 @@ fn routed_scan<A: Copy, M: Monoid<A>>(_ xs: [A; 16], _ plan: PrefixPlan) -> ([A;
     for i in 1..16 { out[i] = words[plan.layout[i-1]] }
     (out, words[plan.layout[15]])
 }
+
+// A lane holds a packed affine value and the left operand to prepend.
+// Scratch port zero publishes the current value, port one the identity.
+// Phase zero moves natural input into the chosen layout. The last gather
+// shifts the inclusive results and broadcasts the total in natural order.
+const fn prefix_ports(_ plan: PrefixPlan) -> [u32; 160] {
+    var ports: [usize; 160] = [0; 160]
+    var inverse: [usize; 16] = [0; 16]
+    var i: usize = 0
+    while i < 16 {
+        inverse[plan.layout[i]] = i
+        i += 1
+    }
+    var d: usize = 0
+    while d < 4 {
+        i = 0
+        while i < 16 {
+            let slot = 32*d + 2*i
+            let src = plan.reads[d][i]
+            let current = if d == 0 { inverse[i] } else { i }
+            let left = if d == 0 { inverse[src] } else { src }
+            ports[slot] = 2*current
+            ports[slot+1] = if src == i { 2*current+1 } else { 2*left }
+            i += 1
+        }
+        d += 1
+    }
+    i = 0
+    while i < 16 {
+        ports[128+2*i] = if i == 0 { 1 } else { 2*plan.layout[i-1] }
+        ports[129+2*i] = 2*plan.layout[15]
+        i += 1
+    }
+    var encoded: [u32; 160] = [0; 160]
+    i = 0
+    while i < 160 {
+        assert(ports[i] < 32)
+        encoded[i] = ports[i].downcast_truncate()
+        i += 1
+    }
+    encoded
+}
+const ADJ_PORTS: [u32; 160] = prefix_ports(ADJACENT)
+const STRIPE_PORTS: [u32; 160] = prefix_ports(INTERLEAVED)
+
+// Affine maps modulo 2^16. m*x+b follows a*x+c giving (m*a, m*c+b).
+fn prefix_round(_ ports: [u32; 160], _ phase: u32, _ lane: u32, _ x: u32, _ y: u32) -> [u32; 4] {
+    let m = x & 65535
+    let value = if phase == 0 { m | (y << 16) } else {
+        let linear = (m * (y & 65535)) & 65535
+        let offset = m * (y >> 16) + (x >> 16)
+        linear | (offset << 16)
+    }
+    let at = (phase*32 + 2*(lane%16)) as usize
+    let base = 2*(lane/16)*16
+    let a: u32 = ports[at]
+    let b: u32 = ports[at+1]
+    [value, 1, base+a, base+b]
+}
+
+pub fn adjacent_round(_ phase: u32, _ lane: u32, _ x: u32, _ y: u32) -> [u32; 4] {
+    prefix_round(ADJ_PORTS, phase, lane, x, y)
+}
+
+pub fn interleaved_round(_ phase: u32, _ lane: u32, _ x: u32, _ y: u32) -> [u32; 4] {
+    prefix_round(STRIPE_PORTS, phase, lane, x, y)
+}
