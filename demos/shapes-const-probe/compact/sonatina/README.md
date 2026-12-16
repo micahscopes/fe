@@ -250,3 +250,75 @@ For instance, cached and uncached profiles can emit identical passes.
 The diagnostic uploads expanded parameters, copies buffers between
 passes and reads back every requested cut. Measure optimized device
 execution separately. The Lean result covers the mathematical tile model.
+
+## Direct SPIR-V and native Vulkan
+
+Sonatina d923350b compiles the same Naga module to WGSL or SPIR-V 1.3
+according to the output extension. The native path uses SPIRV-Tools to
+validate the binary for Vulkan 1.1 before passing the unchanged words
+through wgpu to Vulkan. Use only the trusted emitter and its fixtures.
+The host binds each final row directly as the next input. Intermediate
+rows requested by the schedule remain available in the previous buffer.
+
+Use the same compiler, emitter and OUT as above. To regenerate data for
+all ten schedules run
+
+```sh
+for key in $(node -p "Object.keys(require('../verification/orbit-trace.json').setup).join(' ')"); do
+    node replay-pass.mjs "$OUT" "$EMIT_PASS" "$OUT/shapes_const_compact.wasm" "$key" "$OUT/vk" || exit 1
+done
+```
+
+Build replay-vulkan.rs with Rust 2024, wgpu 29 (std and vulkan), pollster
+0.4 and the SPIRV-Tools C library. Here WGPU and POLLSTER are paths to
+the built rlibs, DEPS is a rustc response file with -Ldependency paths
+to their transitive dependencies and SPV holds libspv.so exporting the
+SPIRV-Tools API. Use a matching runtime library path on the GPU host.
+
+```sh
+rustc --edition 2024 -O @"$DEPS" --extern wgpu="$WGPU" --extern pollster="$POLLSTER" \
+    -L "$SPV" -l dylib=spv -C "link-arg=-Wl,-rpath,$SPV" replay-vulkan.rs -o "$OUT/vulkan"
+gpu-run --timeout 100 "$OUT/vulkan" --poll "$OUT"/vk/*
+```
+
+Without --poll the host blocks on device completion. Active polling
+yields between checks and uses additional CPU. The optional --ones
+runs the canonical all-ones timing control after the varied checks.
+
+### Matched CUDA control
+
+Set SPPARK to the unpacked upstream 08033103c14ff3c742e710b9463dde42acc0f058
+sources. The canonical root flag matters. Without it the default root
+for size 65,536 was 1540072241, while the Fe root is 1421947380.
+The CUDA comparison harness now requires the flag.
+
+```sh
+nvcc -std=c++17 -arch=sm_120 -O3 -DFEATURE_BABY_BEAR -DBABY_BEAR_CANONICAL \
+    -I"$SPPARK" ../sppark.cu -o "$OUT/paired-cuda"
+bash compare-vulkan.sh "$OUT" "$LOGS"
+python3 vulkan-report.py "$LOGS" --paired
+```
+
+Both paths read the exact same three input vectors in Montgomery form
+and check every natural-order output word for the forward BabyBear NTT.
+Each round runs three warmups and 21 timed transforms in each variant.
+The four rounds balance backend order and Vulkan schedule order.
+Vulkan timestamps span both compute passes. CUDA uses stream events
+around the upstream in-place transform. The host interval covers input
+upload through mapped output or stream completion. Both exclude setup,
+parameter preparation and verification. Vulkan uses separate output
+buffers and a resident 4 MiB table. No browser timing is included.
+
+On a shared RTX 5090 with NVIDIA 620.70.10, CUDA 13.1 and active polling
+in the Vulkan harness, the medians over 84 samples per variant were
+
+| Variant | GPU µs | Upload through readback µs |
+| --- | ---: | ---: |
+| Sonatina Vulkan 8 + 8 | 8.384 | 169.519 |
+| Sonatina Vulkan 10 + 6 | 10.528 | 161.168 |
+| Upstream sppark NN | 9.696 | 129.043 |
+
+The 8 + 8 device median ranged from 8.352 to 8.416 µs across rounds,
+and sppark from 9.344 to 9.888 µs. Both Vulkan variants had higher
+combined median host time than sppark. Device clocks were unlocked.
+These measurements apply to this size, card, harness and library revision.

@@ -3,11 +3,18 @@
 #include <chrono>
 #include <cstdio>
 #include <vector>
+#include <string>
+#include <fstream>
+#ifndef BABY_BEAR_CANONICAL
+#error "The Fe comparison uses roots derived from 31. Define BABY_BEAR_CANONICAL."
+#endif
 #include <ff/baby_bear.hpp>
 #include <ntt/ntt.cuh>
 #include <util/all_gpus.cpp>
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 2) return 1;
+    const bool varied = argc == 2;
     static_assert(sizeof(fr_t) == 4);
     using clock_type = std::chrono::steady_clock;
     const auto& gpu = select_gpu();
@@ -19,6 +26,7 @@ int main() {
     CUDA_OK(cudaEventCreate(&begin));
     CUDA_OK(cudaEventCreate(&end));
     for (int depth : {16, 18, 20, 22}) {
+        if (varied && depth != 16) continue;
         const unsigned n = 1u << depth;
         const size_t bytes = n * sizeof(fr_t);
         constexpr uint64_t p = 2013265921;
@@ -28,8 +36,22 @@ int main() {
         fr_t* data;
         CUDA_OK(cudaMalloc(&data, bytes));
         std::vector<uint32_t> input(n, 1), output(n);
-        for (int round = 0; round <= 10; ++round) {
-            input[1] = round == 0 ? 2 : 1;
+        // Optional paired run consumes the identical Montgomery vectors
+        // and natural-order final cuts as the Vulkan replay.
+        std::vector<std::vector<uint32_t>> vectors(3), spectra(3);
+        if (varied) {
+            auto read = [&](std::vector<uint32_t>& row, const char* file, int i, int offset) {
+                row.resize(n);
+                std::ifstream f(std::string(argv[1]) + "/" + file + std::to_string(i), std::ios::binary);
+                return bool(f.seekg(offset*bytes).read(reinterpret_cast<char*>(row.data()), bytes));
+            };
+            for (int i = 0; i < 3; ++i)
+                if (!read(vectors[i], "input", i, 0) || !read(spectra[i], "cuts", i, 15)) return 3;
+        }
+        for (int round = varied ? -2 : 0; round <= (varied ? 21 : 10); ++round) {
+            const int index = (round+2)%3;
+            if (varied) input = vectors[index];
+            else input[1] = round == 0 ? 2 : 1;
             auto start = clock_type::now();
             CUDA_OK(cudaMemcpyAsync(data,input.data(),bytes,cudaMemcpyHostToDevice,stream));
             CUDA_OK(cudaEventRecord(begin,stream));
@@ -43,7 +65,7 @@ int main() {
             CUDA_OK(cudaEventElapsedTime(&ms,begin,end));
             uint64_t w = round == 0 ? 1 : 0;
             for (unsigned k = 0; k < n; ++k) {
-                const unsigned expected = w + (k == 0 ? n : 0);
+                const unsigned expected = varied ? spectra[index][k] : w + (k == 0 ? n : 0);
                 if (output[k] != expected) {
                     fprintf(stderr,"n=%u round=%d k=%u got %u expected %u\n",n,round,k,output[k],expected);
                     return 2;

@@ -1,42 +1,8 @@
 // Hardware replay. Validate every cut against Fe's graph and Wasm pair,
 // then check the complete transform with the independent BigInt oracle.
-async function checkPass({key,command,schedule,plan,graph,pair}) {
-    const n=65536, bytes=n*4, p=2013265921n, R=1n<<32n
-    const scaled=x=>Number(BigInt(x)*R%p)
-    const trap=()=>{throw Error('Unexpected Fe host call')}
-    const load=async b64=>(await WebAssembly.instantiate(
-        Uint8Array.from(atob(b64),x=>x.charCodeAt(0)),
-        {env:{__fe_revert:trap,receive_input:trap,sys_wasm_log_u64:trap}})).instance.exports
-    const {graph_word}=await load(graph)
-    const {weighted_component}=await load(pair)
-    const powers=new Uint32Array(n)
-    let w=1n
-    for(let i=0;i<n;i++,w=w*1421947380n%p) powers[i]=scaled(w)
-    const params=new Uint32Array(n*16)
-    const destinations=new Uint32Array(n*16)
-    for(let d=0;d<16;d++) for(let i=0;i<n/2;i++) {
-        for(let side=0;side<2;side++) {
-            const at=d*n+i+side*(n/2)
-            const exponent=graph_word(command,schedule,d,i,4+side)>>>0
-            const slot=graph_word(command,schedule,d,i,2+side)>>>0
-            if(exponent>=n || slot>=n) throw Error('Invalid graph entry')
-            params[at]=powers[exponent]
-            destinations[at]=slot
-        }
-    }
-    function expected(input) {
-        const cuts=new Uint32Array(n*16)
-        for(let d=0;d<16;d++) {
-            const prev=d?cuts.subarray((d-1)*n,d*n):input
-            for(let i=0;i<n/2;i++) {
-                const a=d*n+i,b=a+n/2
-                for(let side=0;side<2;side++)
-                    cuts[d*n+destinations[side?b:a]]=weighted_component(
-                        prev[i],prev[i+n/2],params[a],params[b],side)
-            }
-        }
-        return cuts
-    }
+async function checkPass(fixture) {
+    const {key,plan}=fixture
+    const {n,bytes,params,vectors}=await passFixture(fixture,reference,variedInputs)
     const adapter=await host.GPU_requestAdapter(host.Navigator_get_gpu(navigator))
     const device=await host.GPUAdapter_requestDevice(adapter)
     const q=host.GPUDevice_get_queue(device), U=GPUBufferUsage
@@ -68,11 +34,7 @@ async function checkPass({key,command,schedule,plan,graph,pair}) {
         for(const mode of ['trace','scheduled']) modes[mode]=await Promise.all(plan.map(x=>stage(x,mode)))
         const error=await host.GPUDevice_popErrorScope(device)
         if(error) throw Error(error.message)
-        for(const xs of variedInputs(n)) {
-            const input=Uint32Array.from(xs,scaled)
-            const cuts=expected(input)
-            const want=Uint32Array.from(reference(xs),scaled)
-            for(let i=0;i<n;i++) if(want[i]!==cuts[15*n+i]) throw Error('Wasm vs BigInt at '+i)
+        for(const {input,cuts} of vectors()) {
             for(const [mode,passes] of Object.entries(modes)) {
                 host.GPUDevice_pushErrorScope(device,'validation')
                 host.GPUQueue_writeBuffer(q,src,0,input)

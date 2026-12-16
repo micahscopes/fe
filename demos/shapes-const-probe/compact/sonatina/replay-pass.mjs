@@ -2,10 +2,13 @@
 import {execFileSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
 import {join} from 'node:path'
-import {readFileSync} from 'node:fs'
+import {readFileSync,writeFileSync,mkdirSync} from 'node:fs'
+import {passFixture} from './pass-fixture.mjs'
+import vm from 'node:vm'
 import assert from 'node:assert/strict'
 
-const [dir,emit,graph,key]=process.argv.slice(2)
+const [dir,emit,graph,key,native]=process.argv.slice(2)
+if(native) mkdirSync(join(native,key),{recursive:true})
 const local=name=>readFileSync(new URL(name,import.meta.url),'utf8')
 const proof=local('../verification/OrbitPaths.lean')
 const receipt=local('../verification/orbit-trace.json')
@@ -16,6 +19,7 @@ for(const [label,input] of [['Wasm',wasm],['Trace',receipt]]) {
 }
 const {setup,traces}=JSON.parse(receipt)
 const {command,schedule,steps}=setup[key]
+const manifest=[]
 const pair=readFileSync(join(dir,'sona_butterfly.wasm'))
 const trap=()=>{throw Error('Fe fault')}
 const {instance:{exports:fe}}=await WebAssembly.instantiate(wasm,{env:{
@@ -40,18 +44,35 @@ for(const [i,width] of steps.entries()) {
     const shaders={}
     for(const mode of ['trace','scheduled']) {
         const mask=mode==='trace'?(1<<width)-1:cuts.reduce((m,j)=>m|(1<<j),0)
-        const file=join(dir,'pass-'+start+'-'+width+'-'+mask+'-'+mode+'.wgsl')
+        const name='pass-'+start+'-'+width+'-'+mask+'-'+mode
+        const file=native?join(native,key,name+'.spv'):join(dir,name+'.wgsl')
         execFileSync(emit,[join(dir,'sona_butterfly.wasm.sona'),file,'nt_weighted','16',String(start),String(width),String(mask)])
-        shaders[mode]=readFileSync(file,'utf8')
+        if(native) manifest.push([mode,start,width,mask,name+'.spv'].join(' '))
+        else shaders[mode]=readFileSync(file,'utf8')
     }
     plan.push({start,width,cuts,...shaders})
     start+=width
 }
 assert.equal(start,16)
 const fixture={key,command,schedule,plan,graph:wasm.toString('base64'),pair:pair.toString('base64')}
-console.log(`async()=>{
+const oracle=local('../check.js').split('async function check(')[0]
+if(native) {
+    const {reference,variedInputs}=vm.runInNewContext(oracle+'\n;({reference,variedInputs})')
+    const {params,vectors}=await passFixture(fixture,reference,variedInputs)
+    const write=(name,data)=>writeFileSync(join(native,key,name),data)
+    write('params',params)
+    let i=0
+    for(const {input,cuts} of vectors()) {
+        write('input'+i,input)
+        write('cuts'+i,cuts)
+        i++
+    }
+    assert.equal(i,3)
+    write('plan',manifest.join('\n')+'\n')
+} else console.log(`async()=>{
 ${local('../gpu-host.js')}
-${local('../check.js').split('async function check(')[0]}
+${oracle}
+${local('pass-fixture.mjs').replace('export async','async')}
 ${local('check-pass.js')}
 return checkPass(${JSON.stringify(fixture)})
 }`)
