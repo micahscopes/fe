@@ -305,7 +305,25 @@ async function tracePreview(html) {
         document.body.append(frame)
         for(let t=0;t<240;t++){
             await new Promise(resolve=>setTimeout(resolve,50))
-            if(frame.contentWindow.completed)return frame.contentWindow.completed
+            const doc=frame.contentDocument
+            if(frame.contentWindow.completed && doc.querySelector('footer')){
+                const {setup,traces}=frame.contentWindow.completed
+                const select=doc.querySelector('select')
+                for(const [key,{steps}] of Object.entries(setup)){
+                    select.value=key
+                    select.dispatchEvent(new Event('change'))
+                    for(const [start,width,,groups,src,dst,,publication] of traces[key].slice(0,steps.length)){
+                        const action=['Keep on GPU','Save snapshot','Return result'][publication]
+                        const expected=groups+' workgroups · Buffer '+src+' → '+dst+' · '+action
+                        for(let depth=start;depth<start+width;depth++){
+                            doc.querySelectorAll('nav button')[depth].click()
+                            if(!doc.querySelector('footer').textContent.endsWith(expected))
+                                throw Error('Dispatch mismatch '+key+' layer '+(depth+1))
+                        }
+                    }
+                }
+                return frame.contentWindow.completed
+            }
             const status=frame.contentDocument.querySelector('#status')?.textContent
             if(status?.startsWith('Unable'))throw Error(status)
         }

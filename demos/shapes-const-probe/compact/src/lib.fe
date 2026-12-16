@@ -2203,6 +2203,21 @@ const fn browser_schedule(_ command: u32) -> u32 {
     else { 0 }
 }
 
+// Both the queue and the graph consult the same CTFE launch descriptors.
+// Sensitivity is a diagnostic profile only and cannot enter the queue.
+const SENSITIVITY_LAUNCH: browser_plan::Plan = browser_plan::plan(0xfffffffa)
+fn launch_plan_for(_ command: u32) -> browser_plan::Plan {
+    if command == CACHED.command { CACHED }
+    else if command == CACHED_VISIBLE.command { CACHED_VISIBLE }
+    else if command == LOCAL.command { LOCAL }
+    else if command == LOCAL_VISIBLE.command { LOCAL_VISIBLE }
+    else if command == REPLAY.command { REPLAY }
+    else {
+        assert(command == SENSITIVITY_LAUNCH.command)
+        SENSITIVITY_LAUNCH
+    }
+}
+
 // One node at a time keeps the graph proportional to the visible window.
 // The index is the first operand's global slot at the requested layer.
 fn graph_value(_ command: u32, _ schedule: u32, _ depth: u32, _ index: u32, _ field: u32) -> u32 {
@@ -2214,14 +2229,19 @@ fn graph_value(_ command: u32, _ schedule: u32, _ depth: u32, _ index: u32, _ fi
     let replay = command == 0xfffffff6
     let layer = if replay { WIN_LAYERS[d] } else { B65536[d] }
     let (sum, diff) = destinations(layer, i)
-    let wide: usize = if command == 0xfffffff7 || command == 0xfffffff8 { 7 } else { 4 }
-    var word = schedule
+    let plan = launch_plan_for(command)
     var pass: usize = 0
-    var start: usize = 0
-    while word != 0 {
-        let tag = word & 3
-        let width = if replay { (word & 7) as usize } else if tag == 3 { wide } else { tag as usize }
+    while pass < plan.count as usize {
+        let launch = plan.entries[pass]
+        let start = launch.start as usize
+        let width = launch.width as usize
         if d < start+width {
+            if field == 13 { return launch.pipeline }
+            if field == 14 { return launch.groups }
+            if field == 15 { return launch.source }
+            if field == 16 { return launch.destination }
+            if field == 17 { return launch.radix }
+            if field == 18 { return launch.publish }
             // Invert digit_slot: the inserted digits and high digits
             // identify the local butterfly, the rest name the region.
             let step = d-start
@@ -2245,8 +2265,6 @@ fn graph_value(_ command: u32, _ schedule: u32, _ depth: u32, _ index: u32, _ fi
             return value.downcast_truncate()
         }
         pass += 1
-        start += width
-        word = if replay { word >> 3 } else { word >> 2 }
     }
     0xffffffff
 }
@@ -2267,7 +2285,7 @@ fn graph_contract() {
         assert(graph_value(command, schedule ^ 1, 0, 0, 0) == 0xffffffff)
         assert(graph_value(command, schedule, 16, 0, 0) == 0xffffffff)
         assert(graph_value(command, schedule, 0, 32768, 0) == 0xffffffff)
-        assert(graph_value(command, schedule, 0, 0, 13) == 0xffffffff)
+        assert(graph_value(command, schedule, 0, 0, 19) == 0xffffffff)
         for depth in 0..16 {
             let d: u32 = depth.downcast_truncate()
             for k in 0..33 {
@@ -2509,12 +2527,8 @@ pub fn shader_pair(_ command: u32) -> u32 {
 pub fn profile_step(_ command: u32, _ word: u32, _ base: u32, _ ready: u32, _ fault: u32, _ guard: u32) -> u32
     uses (log: mut std::wasm::Log) {
     if base != profile_base(command) { return browser_plan::REJECT }
-    let p = if command == CACHED.command { CACHED }
-        else if command == CACHED_VISIBLE.command { CACHED_VISIBLE }
-        else if command == LOCAL.command { LOCAL }
-        else if command == LOCAL_VISIBLE.command { LOCAL_VISIBLE }
-        else if command == REPLAY.command { REPLAY }
-        else { return browser_plan::REJECT }
+    if shader_pair(command) == browser_plan::REJECT { return browser_plan::REJECT }
+    let p = launch_plan_for(command)
     browser_plan::drive(p, word, base, ready, fault, guard)
 }
 

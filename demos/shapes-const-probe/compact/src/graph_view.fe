@@ -176,7 +176,7 @@ pub fn render(_ command: u32, _ schedule: u32, _ d: u32, _ i: u32) -> u32 uses (
     let pass = graph_value(command, schedule, d, i, 6)
     if pass == 0xffffffff { return 1 }
     let width = graph_value(command, schedule, d, i, 8)
-    let observed = command == 0xfffffff7 || command == 0xfffffff9
+    let observed = graph_value(command, schedule, 0, i, 18) == 1
     emit(b"<nav aria-label='Execution schedule'>")
     var start: u32 = 0
     while start < 16 {
@@ -244,6 +244,16 @@ pub fn render(_ command: u32, _ schedule: u32, _ d: u32, _ i: u32) -> u32 uses (
         emit(b" &middot; Local butterfly ")
         decimal(local)
     }
+    emit(b"<br> ")
+    decimal(graph_value(command, schedule, d, i, 14))
+    emit(b" workgroups &middot; Buffer ")
+    decimal(graph_value(command, schedule, d, i, 15))
+    emit(b" &rarr; ")
+    decimal(graph_value(command, schedule, d, i, 16))
+    let publication = graph_value(command, schedule, d, i, 18)
+    if publication == 1 { emit(b" &middot; Save snapshot") }
+    else if publication == 2 { emit(b" &middot; Return result") }
+    else { emit(b" &middot; Keep on GPU") }
     emit(b"</footer>")
     if width == 7 {
         let tiles: u32 = if command == 0xfffffff6 { 1 } else { WEB_TILES }

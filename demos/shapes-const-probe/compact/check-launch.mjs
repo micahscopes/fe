@@ -26,7 +26,18 @@ for(const [entry,key] of Object.entries({cached_private:'cached@measured',cached
         assert.equal(call(schedule,i),steps.length)
         assert.deepEqual(log,[start,width,+(width===7),width===7?512/(entry==='rtx_replay'?1:tiles):1024/(2**width),i%2,1-i%2,
             width===7?0:2**width,i===steps.length-1?2:i===0&&key.endsWith('@exposed')?1:0])
-        for(let vector=0;vector<3;vector++)assert.deepEqual(traces[key][vector*steps.length+i],log)
+        // Check every layer, including the interior of a fused dispatch.
+        // The independently captured trace records the actual GPU calls.
+        for(let d=start;d<start+width;d++){
+            const field=n=>fe.graph_word(command,schedule,d,32767,n)>>>0
+            assert.equal(field(6),i)
+            const described=[7,8,13,14,15,16,17,18].map(field)
+            assert.deepEqual(described,log)
+            for(let vector=0;vector<3;vector++)
+                assert.deepEqual(described,traces[key][vector*steps.length+i])
+            assert.equal(field(19),0xffffffff)
+            assert.equal(fe.graph_word(command,schedule^1,d,0,18)>>>0,0xffffffff)
+        }
         for(const bad of [[schedule^1,i],[schedule,i,50],[schedule,i,0,0],[schedule,steps.length]]){
             assert.equal(call(...bad),0xffffffff)
             assert.deepEqual(log,[])
