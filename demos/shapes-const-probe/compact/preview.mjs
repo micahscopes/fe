@@ -18,6 +18,19 @@ const {instance:{exports:fe}}=await WebAssembly.instantiate(bytes,{env:{
         words.push(Number(x))
     }
 }})
+// Capture only the operations selected by the Fe WebIDL declarations.
+// Bind the prototype methods once, preserving the browser's receiver check.
+fe.explorer_methods()
+const fields=String.fromCharCode(...words).split('\0')
+if(fields.pop()!==''||fields.length!==6||fields.some(x=>!/^[_A-Za-z][_A-Za-z0-9]*$/.test(x)))
+    throw Error('Invalid browser method table')
+const methods=[]
+for(let i=0;i<fields.length;i+=2){
+    const [receiver,method]=fields.slice(i,i+2)
+    methods.push('Function.prototype.call.bind('+receiver+'.prototype.'+method+')')
+}
+const browser='const browser=['+methods.join(',')+']'
+words.length=0
 const count=fe.explorer_page()
 if(words.some(x=>x<32||x>126))throw Error('Invalid page text')
 const page=String.fromCharCode(...words)
@@ -37,6 +50,6 @@ if(![1,2,4].includes(tiles))throw Error('Unsupported cooperative layout')
 const cached=artifact(tiles===1?'cached.wgsl':'cached'+tiles+'.wgsl').toString()
 if(!cached.includes('@workgroup_size('+64*tiles+')'))throw Error('Wrong tile shader')
 const inputs={base:artifact('b65536.wgsl').toString(),cached,winner:artifact('win65536.wgsl').toString(),tile:artifact('cachedWin.wgsl').toString(),wasm:bytes.toString('base64')}
-const script=[local('launch.js'),'const assets='+JSON.stringify(inputs),local('preview.js')].join('\n')
+const script=[browser,local('launch.js'),'const assets='+JSON.stringify(inputs),local('preview.js')].join('\n')
 if(/<\/script/i.test(script)) throw Error('unexpected closing tag')
 writeFileSync(destination,local('preview.html').replace('<!-- controls -->',()=>page).replace('<!-- runner -->',()=>'<script type="module">'+script+'</script>'))

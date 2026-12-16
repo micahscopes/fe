@@ -1,3 +1,4 @@
+const [listen,cancel,focus]=browser
 const select=document.querySelector('#profile'), input=document.querySelector('#index')
 const article=document.querySelector('article'), statusLine=document.querySelector('#status')
 const form=document.querySelector('form')
@@ -33,7 +34,7 @@ async function startPreview() {
         if(!targets[target]||!names[kind]||handler>=5||seen.has(handler))
             throw Error('Invalid event binding.')
         seen.add(handler)
-        targets[target].addEventListener(names[kind],event=>{
+        listen(targets[target],names[kind],event=>{
             if(form.hidden)return
             const button=event.target.closest('button[data-event]')
             const code=button?Number(button.dataset.event):0xffffffff
@@ -42,12 +43,13 @@ async function startPreview() {
             const value=input.validity.valid&&Number.isInteger(x)?x:0xffffffff
             try {
                 const reply=respond(handler,code,key,value)
-                if(reply.cancel)event.preventDefault()
+                if(reply.cancel)cancel(event)
                 if(reply.event===undefined)return
                 render(reply.event,value)
                 if(reply.focus!==undefined&&!form.hidden){
                     const selectors=['nav [aria-current]','.pairs [aria-pressed=true]']
-                    article.querySelector(selectors[reply.focus])?.focus({preventScroll:reply.preventScroll})
+                    const node=article.querySelector(selectors[reply.focus])
+                    if(node)focus(node,{preventScroll:reply.preventScroll})
                 }
             } catch(error) { fail(error) }
         })

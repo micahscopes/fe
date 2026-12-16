@@ -53,11 +53,51 @@ const fn bind<const L: usize>(_ src: [u8; L]) -> Code<Item> {
     }
 }
 
+const LISTEN_IDL: [u8; 95] = b"interface EventTarget { undefined addEventListener(DOMString type, EventListener? callback); };"
+const CANCEL_IDL: [u8; 48] = b"interface Event { undefined preventDefault(); };"
+const FOCUS_IDL: [u8; 65] = b"interface HTMLElement { undefined focus(FocusOptions options); };"
+
+// Same schemas feed the typed caller and the browser method table.
+struct Operation { bytes: [u8; 64], len: usize }
+const fn operation<const L: usize>(_ src: [u8; L]) -> Operation {
+    let parsed: Result<ParseError, IdlInterface<1,1,2>> = parse_webidl<L,64,1,1,2>(src)
+    let iface = match parsed {
+        Result::Ok(value) => value,
+        Result::Err(_) => { panic() },
+    }
+    assert(iface.op_count == 1)
+    let op = iface.operations[0]
+    var bytes: [u8; 64] = [0; 64]
+    var i: usize = 0
+    var j = iface.name.start
+    while j < iface.name.end() {
+        bytes[i] = src[j]
+        i += 1
+        j += 1
+    }
+    i += 1
+    j = op.name.start
+    while j < op.name.end() {
+        bytes[i] = src[j]
+        i += 1
+        j += 1
+    }
+    Operation { bytes, len: i }
+}
+const METHODS: [Operation; 3] = [operation(LISTEN_IDL), operation(CANCEL_IDL), operation(FOCUS_IDL)]
+
+pub fn methods() uses (log: mut Log) {
+    for i in 0..3 {
+        for j in 0..METHODS[i].len { log_u64(METHODS[i].bytes[j] as u64) }
+        log_u64(0)
+    }
+}
+
 impl Generate for Events {
     const fn generate() -> Code<Item> {
-        let listen = bind(b"interface EventTarget { undefined addEventListener(DOMString type, EventListener? callback); };")
-        let cancel = bind(b"interface Event { undefined preventDefault(); };")
-        let focus = bind(b"interface HTMLElement { undefined focus(FocusOptions options); };")
+        let listen = bind(LISTEN_IDL)
+        let cancel = bind(CANCEL_IDL)
+        let focus = bind(FOCUS_IDL)
         append(append(listen, cancel), focus)
     }
 }
