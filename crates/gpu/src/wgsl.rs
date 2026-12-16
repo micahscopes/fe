@@ -21,6 +21,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use crate::exchange::{CheckedExchange, ExchangeEntry, TableHeader};
 use crate::gir::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,41 +162,6 @@ pub fn print_module_with_stats(m: &Module) -> Result<(String, PrintStats), Print
     print_with_entry(m, None)
 }
 
-// Check every helper as well as the root. Only an explicitly authorized
-// immutable parameter table may be shared with a lane.
-fn exceeds_exchange_rights(body: &[Stmt], table: bool) -> bool {
-    body.iter().any(|stmt| {
-        match stmt {
-            Stmt::BufStore { .. } => return true,
-            Stmt::If { then, els, .. }
-                if exceeds_exchange_rights(then, table) || exceeds_exchange_rights(els, table) =>
-            {
-                return true;
-            }
-            Stmt::Loop { body } | Stmt::Block { body } => {
-                return exceeds_exchange_rights(body, table);
-            }
-            _ => {}
-        }
-        let mut found = false;
-        stmt.each_expr(&mut |expr| {
-            visit_expr(expr, &mut |e| {
-                found |= match e {
-                    Expr::BufLoad {
-                        slot: 2,
-                        elem: Ty::U32,
-                        ..
-                    }
-                    | Expr::BufLen { slot: 2 } => !table,
-                    Expr::GlobalX | Expr::BufLoad { .. } | Expr::BufLen { .. } => true,
-                    _ => false,
-                };
-            })
-        });
-        found
-    })
-}
-
 /// Emit a closed workgroup map followed by a gather at every phase.
 /// The pure Fe function receives (round, lane, left, right) and returns
 /// two producer values and two source ports. Only this wrapper owns
@@ -212,23 +178,6 @@ pub fn print_digit_exchange(m: &Module, root: FuncId, depth: u32) -> Result<Stri
     checked_exchange(m, root, 7, Some(depth), None, 1)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TableHeader {
-    Inline,
-    Separate,
-    At(u32),
-}
-
-pub(crate) fn print_table_exchange(
-    m: &Module,
-    root: FuncId,
-    depth: u32,
-    tiles: u32,
-    header: TableHeader,
-) -> Result<String, PrintError> {
-    checked_exchange(m, root, 7, Some(depth), Some(header), tiles)
-}
-
 fn checked_exchange(
     m: &Module,
     root: FuncId,
@@ -237,59 +186,15 @@ fn checked_exchange(
     table: Option<TableHeader>,
     tiles: u32,
 ) -> Result<String, PrintError> {
-    if depth.is_some_and(|d| !(7..=22).contains(&d)) {
-        return Err(PrintError::Malformed(
-            "digit exchange exceeds dispatch limits".into(),
-        ));
-    }
-    if let Some(TableHeader::At(start)) = table
-        && depth.is_none_or(|d| start > d - 7)
-    {
-        return Err(PrintError::Malformed("digit position outside exchange".into()));
-    }
-    if !matches!(tiles, 1 | 2 | 4 | 8) || (tiles > 1 && depth.is_none_or(|d| 1 << (d - 7) < tiles))
-    {
-        return Err(PrintError::Malformed(
-            "tile count must divide the digit exchange".into(),
-        ));
-    }
-    let Some(f) = m.functions.get(root) else {
-        return Err(PrintError::Malformed("missing exchange function".into()));
-    };
-    if m.stage.is_some()
-        || m.entry.is_some()
-        || !(1..=32).contains(&rounds)
-        || m.functions
-            .iter()
-            .any(|function| exceeds_exchange_rights(&function.body, table.is_some()))
-        || f.params.len() != (if depth.is_some() { 6 } else { 4 })
-        || f.params.iter().any(|p| p.by_ref || p.ty != Ty::U32)
-        || f.ret != Some(Ty::array(Ty::U32, 4))
-    {
-        return Err(PrintError::Malformed(
-            "expected an authorized exchange function with matching layout and 1..32 rounds".into(),
-        ));
-    }
-    print_with_entry(
-        m,
-        Some(ExchangeEntry {
-            root,
-            rounds,
-            depth,
-            tiles,
-            table,
-        }),
-    )
-    .map(|(text, _)| text)
+    let checked = crate::exchange::check(m, root, rounds, depth, table, tiles)
+        .map_err(PrintError::Malformed)?;
+    emit_exchange(checked)
 }
 
-struct ExchangeEntry {
-    root: FuncId,
-    rounds: u32,
-    depth: Option<u32>,
-    tiles: u32,
-    table: Option<TableHeader>,
+pub fn emit_exchange(checked: CheckedExchange<'_>) -> Result<String, PrintError> {
+    print_with_entry(checked.module(), Some(checked.entry())).map(|(text, _)| text)
 }
+
 fn print_with_entry(
     m: &Module,
     exchange: Option<ExchangeEntry>,

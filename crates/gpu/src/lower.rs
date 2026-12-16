@@ -290,7 +290,12 @@ pub fn lower_striped_exchange<'db>(
     max_threads: u32,
 ) -> Result<String, LowerDiag> {
     lower_table_layout(
-        db, func, depth, tiles, max_threads, crate::wgsl::TableHeader::Inline,
+        db,
+        func,
+        depth,
+        tiles,
+        max_threads,
+        crate::exchange::TableHeader::Inline,
     )
 }
 
@@ -304,7 +309,12 @@ pub fn lower_split_exchange<'db>(
     max_threads: u32,
 ) -> Result<String, LowerDiag> {
     lower_table_layout(
-        db, func, depth, tiles, max_threads, crate::wgsl::TableHeader::Separate,
+        db,
+        func,
+        depth,
+        tiles,
+        max_threads,
+        crate::exchange::TableHeader::Separate,
     )
 }
 
@@ -319,7 +329,12 @@ pub fn lower_split_exchange_at<'db>(
     start: u32,
 ) -> Result<String, LowerDiag> {
     lower_table_layout(
-        db, func, depth, tiles, max_threads, crate::wgsl::TableHeader::At(start),
+        db,
+        func,
+        depth,
+        tiles,
+        max_threads,
+        crate::exchange::TableHeader::At(start),
     )
 }
 
@@ -329,8 +344,30 @@ fn lower_table_layout<'db>(
     depth: u32,
     tiles: u32,
     max_threads: u32,
-    header: crate::wgsl::TableHeader,
+    header: crate::exchange::TableHeader,
 ) -> Result<String, LowerDiag> {
+    lower_table_with(
+        db,
+        func,
+        depth,
+        tiles,
+        max_threads,
+        header,
+        crate::wgsl::emit_exchange,
+    )
+}
+
+/// Lower and authorize the lane once, then let the selected consumer
+/// choose its artifact type. Consumers never receive unchecked Fe effects.
+pub fn lower_table_with<'db, T, E: std::fmt::Display>(
+    db: &'db dyn SpannedHirAnalysisDb,
+    func: Func<'db>,
+    depth: u32,
+    tiles: u32,
+    max_threads: u32,
+    header: crate::exchange::TableHeader,
+    emit: impl FnOnce(crate::exchange::CheckedExchange<'_>) -> Result<T, E>,
+) -> Result<T, LowerDiag> {
     if tiles > max_threads / 64 {
         return Err(LowerDiag {
             function: func_name(db, func),
@@ -338,12 +375,22 @@ fn lower_table_layout<'db>(
         });
     }
     let lowered = lower_root(db, func, Options::default(), true)?;
-    crate::wgsl::print_table_exchange(&lowered.module, lowered.root, depth, tiles, header).map_err(
-        |error| LowerDiag {
-            function: func_name(db, func),
-            message: error.to_string(),
-        },
+    let checked = crate::exchange::check(
+        &lowered.module,
+        lowered.root,
+        7,
+        Some(depth),
+        Some(header),
+        tiles,
     )
+    .map_err(|message| LowerDiag {
+        function: func_name(db, func),
+        message,
+    })?;
+    emit(checked).map_err(|error| LowerDiag {
+        function: func_name(db, func),
+        message: error.to_string(),
+    })
 }
 
 fn lower_root<'db>(

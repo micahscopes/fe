@@ -830,6 +830,34 @@ pub fn early(_ step: u32, _ lane: u32, _ a: u32, _ b: u32) -> [u32; 4] {
         ] {
             assert!(emit(depth, tiles, limit).is_err());
         }
+        // A non-text consumer can inspect the same authorized lane and
+        // dispatch geometry without invoking the WGSL printer.
+        use fe_gpu::{exchange::TableHeader, lower::lower_table_with};
+        let inspect = |lane, start| {
+            lower_table_with(db, lane, 9, 4, 256, TableHeader::At(start), |checked| {
+                let entry = checked.entry();
+                let function = &checked.module().functions[entry.root];
+                Ok::<_, String>((entry, function.params.len()))
+            })
+        };
+        let (entry, arity) = inspect(f, 2).unwrap();
+        assert_eq!(
+            (arity, entry.rounds, entry.depth, entry.tiles),
+            (6, 7, Some(9), 4)
+        );
+        assert_eq!(entry.table, Some(TableHeader::At(2)));
+        for (lane, header) in [(f, 3), (find_func(db, top, "device_id").unwrap(), 2)] {
+            let denied = lower_table_with(
+                db,
+                lane,
+                9,
+                4,
+                256,
+                TableHeader::At(header),
+                |_| -> Result<(), String> { panic!("invalid lane reached consumer") },
+            );
+            assert!(denied.is_err());
+        }
         let shader = emit(9, 4, 256).unwrap();
         common::naga_roundtrip(&shader).unwrap();
         let split = fe_gpu::lower::lower_split_exchange(db, f, 9, 4, 256).unwrap();
