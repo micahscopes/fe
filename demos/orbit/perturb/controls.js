@@ -1,7 +1,8 @@
     const stack=[initial], contacts=new Map()
     const ctx=canvas.getContext('2d')
     const current=()=>stack.at(-1)
-    let revision=0, running=false, gesture=null, lastWheel=-Infinity
+    let revision=0n, running=false, gesture=null, lastWheel=-Infinity
+    const active=token=>camera.orbit_is_current(revision,token)
     const target=()=>Math.ceil(canvas.getBoundingClientRect().width*devicePixelRatio)
     async function render(view,token){
         const final=orbit.level(view,target())
@@ -12,19 +13,29 @@
             layer.width=width
             layer.height=height
             const g=layer.getContext('2d')
+            let preferred=height, capacity
             for(let y=0;y<height;){
-                if(token!==revision)return
-                const band=orbit.band(view,level,y)
-                const result=await orbit.frame(band,Infinity,()=>{
-                    if(token!==revision)throw Error('Superseded')
+                if(!active(token))return
+                const band=orbit.band(view,level,y,preferred)
+                capacity??=band[1]
+                const started=performance.now()
+                const result=await orbit.submit(band,token,y,()=>{
+                    if(!active(token))throw Error('Superseded')
                 })
-                if(token!==revision)return
+                if(!camera.orbit_accept_band(revision,y,band[1],result.epoch,result.first,result.height)){
+                    if(!active(token))return
+                    throw Error('Unexpected band completion')
+                }
+                if(result.width!==width||result.colours.length!==width*result.height)
+                    throw Error('Unexpected band extent')
+                const elapsed=BigInt(Math.round((performance.now()-started)*1000))
+                preferred=camera.orbit_gpu_rows(result.height,elapsed,capacity)
                 const pixels=new Uint8ClampedArray(result.colours.buffer)
                 g.putImageData(new ImageData(pixels,width,result.height),0,y)
                 y+=result.height
                 output.textContent=label+'Refining '+Math.round(100*y/height)+'%'
             }
-            if(token!==revision)return
+            if(!active(token))return
             canvas.width=width
             canvas.height=height
             ctx.drawImage(layer,0,0)
@@ -32,7 +43,8 @@
         }
     }
     async function requestFrame(){
-        revision++
+        revision=camera.orbit_next_epoch(revision)
+        if(!revision)throw Error('Frame counter exhausted')
         back.disabled=reset.disabled=stack.length<2
         if(running)return
         running=true
@@ -41,8 +53,8 @@
             const token=revision
             output.textContent='Rendering…'
             try{await render(current(),token)}
-            catch(e){if(token===revision)output.textContent=e.message}
-            if(token===revision)break
+            catch(e){if(active(token))output.textContent=e.message}
+            if(active(token))break
         }
         running=false
         canvas.setAttribute('aria-busy','false')

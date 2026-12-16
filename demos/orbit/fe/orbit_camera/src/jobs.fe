@@ -4,6 +4,8 @@ use ingot::frame::{DevicePixels, FrameMode, FramePixels, plan_frame}
 use ingot::numbers::ONE
 use ingot::view::{BoxSize, Camera}
 
+pub(ingot) const GPU_TARGET_US: u64 = 24000
+
 pub enum Backend {
     Gpu,
     Wasm,
@@ -127,7 +129,7 @@ impl JobPolicy {
             Option::None => return Option::None,
         }
         self.target_us = match input.backend {
-            Backend::Gpu => 24000,
+            Backend::Gpu => GPU_TARGET_US,
             Backend::Wasm => 8000,
         }
         Option::Some(RenderJob {

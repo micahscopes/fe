@@ -83,3 +83,33 @@ fn current_completions_require_the_exact_pending_result() {
     assert(!orbit_accept_presentation(epoch, false, epoch, preview, 90, 127, epoch, preview, 90, 127))
     assert(!orbit_accept_presentation(epoch, true, 0, 0, 0, 0, epoch, preview, 90, 127))
 }
+
+// Bound the number of dispatches as well as each dispatch's work.
+// The fixed cost of preparing a reference can exceed the entire target.
+// Even then, allow at most two bands per full-sized tile, plus a tail.
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_gpu_rows(_ rows: u32, _ elapsed_us: u64, _ capacity: u32) -> u32 {
+    assert(capacity > 0 && capacity <= 4096 && rows <= capacity)
+    if rows == 0 { return capacity }
+    let proposed = ingot::bands::adjust_rows(rows, elapsed_us, ingot::jobs::GPU_TARGET_US, capacity)
+    let floor = (capacity + 1) / 2
+    if proposed < floor { floor } else { proposed }
+}
+
+#[cfg(target = "wasm")]
+#[test]
+fn adaptive_gpu_rows() {
+    assert(orbit_gpu_rows(0, 0, 80) == 80)
+    assert(orbit_gpu_rows(57, 0, 80) == 57)
+    assert(orbit_gpu_rows(57, 1, 80) == 80)
+    assert(orbit_gpu_rows(57, 24000, 80) == 57)
+    assert(orbit_gpu_rows(57, 0xffffffffffffffff, 80) == 40)
+    assert(orbit_gpu_rows(1, 48000, 1) == 1)
+    assert(orbit_gpu_rows(41, 48000, 81) == 41)
+    var rows: u32 = 80
+    for _i in 0..32 {
+        rows = orbit_gpu_rows(rows, 45000, 80)
+        assert(rows >= 40 && rows <= 80)
+    }
+}

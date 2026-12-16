@@ -83,6 +83,11 @@ async function openOrbit(wasm, code) {
             for(const b of [src,dst,status,read])host.GPUBuffer_destroy(b)
         }
     }
+    // Preserve the submitted ticket across the asynchronous GPU readback.
+    async function submit(view,epoch,first,progress) {
+        const pixels=await frame(view,Infinity,progress)
+        return {...pixels,epoch,first}
+    }
     function capture(fn,...args) {
         packet=[]
         fn(...args)
@@ -90,12 +95,12 @@ async function openOrbit(wasm, code) {
     }
     const level=(view,target)=>fe.orbit_level(target,view[3])
     const move=(view,from,to,step)=>capture(fe.orbit_move,...view,from,to,Math.max(8,Math.min(96,view[3]+step)))
-    const band=(view,level,row)=>capture(fe.orbit_band,...view,level,row)
+    const band=(view,level,row,rows)=>capture(fe.orbit_band,...view,level,row,rows)
     function focus(view,index) {
         packet=[]
         fe.orbit_focus(...view,index)
         return packet
     }
-    return {frame,focus,level,move,band,close:()=>host.GPUDevice_destroy(d),
+    return {frame,submit,focus,level,move,band,close:()=>host.GPUDevice_destroy(d),
         vendor:adapter.info.vendor,architecture:adapter.info.architecture}
 }

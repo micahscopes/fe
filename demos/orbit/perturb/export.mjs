@@ -9,7 +9,12 @@ const start=`${local('../../shapes-const-probe/compact/gpu-host.js')}
 ${local('frame.js')}
 const orbit=await openOrbit(Uint8Array.from(atob('${wasm}'),c=>c.charCodeAt(0)),${JSON.stringify(shader)})`
 if(process.argv[3]==='page') {
-    console.log(local('page.html').replace('/* LOAD */',()=>start).replace('/* CONTROLS */',()=>local('controls.js')))
+    const camera=readFileSync(join(dir,'orbit_camera.wasm')).toString('base64')
+    const load=`const {instance:{exports:camera}}=await WebAssembly.instantiate(
+        Uint8Array.from(atob('${camera}'),c=>c.charCodeAt(0)),
+        {env:{__fe_revert(){throw Error('Fe camera rejected the request')}}})
+${start}`
+    console.log(local('page.html').replace('/* LOAD */',()=>load).replace('/* CONTROLS */',()=>local('controls.js')))
     process.exitCode=0
 } else {
 const expected=JSON.parse(local('../site/expected.json'))

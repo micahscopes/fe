@@ -50,29 +50,32 @@ fn bands_match_exact_full_view_pixels() {
     for level in levels {
         let width: u32 = 448 << level
         let height: u32 = 320 << level
-        let rows: u32 = 320 >> level
-        for first in [0, height / 2 - 1, height - 3] {
-            var capture = view_log()
-            with (Log = capture) {
-                orbit_band(448, 320, 13, 96 - level, 7, 0, 0, 0, 11, 0, 0, 0x80000000, level, first)
-            }
-            let count = if first + rows <= height { rows } else { height - first }
-            assert(capture.len == 12)
-            assert(capture.words[0] == width && capture.words[1] == count)
-            assert(capture.words[2] == 13 && capture.words[3] == 96)
-            let re = logged_units(capture.words[4], capture.words[5], capture.words[6], capture.words[7])
-            let im = logged_units(capture.words[8], capture.words[9], capture.words[10], capture.words[11])
-            for x in [0, width / 2, width - 1] {
-                for y in [0, count / 2, count - 1] {
-                    let local = offset(y * width + x, width, count, capture.words[3])
-                    let global = offset((first + y) * width + x, width, height, 96)
-                    // Independent signed integer oracle, in units of 2^-96.
-                    let expected_re = 7 + 2 * signed(x) + 1 - signed(width)
-                    let expected_im = -11 + signed(height) - 2 * signed(first + y) - 1
-                    assert(re + low_word_units(local.re) == expected_re)
-                    assert(im + low_word_units(local.im) == expected_im)
-                    assert(7 + low_word_units(global.re) == expected_re)
-                    assert(-11 + low_word_units(global.im) == expected_im)
+        let cap: u32 = 320 >> level
+        for preferred in [1, 7, cap, 4096] {
+            let rows = if preferred < cap { preferred } else { cap }
+            for first in [0, height / 2 - 1, height - 3] {
+                var capture = view_log()
+                with (Log = capture) {
+                    orbit_band(448, 320, 13, 96 - level, 7, 0, 0, 0, 11, 0, 0, 0x80000000, level, first, preferred)
+                }
+                let count = if first + rows <= height { rows } else { height - first }
+                assert(capture.len == 12)
+                assert(capture.words[0] == width && capture.words[1] == count)
+                assert(capture.words[2] == 13 && capture.words[3] == 96)
+                let re = logged_units(capture.words[4], capture.words[5], capture.words[6], capture.words[7])
+                let im = logged_units(capture.words[8], capture.words[9], capture.words[10], capture.words[11])
+                for x in [0, width / 2, width - 1] {
+                    for y in [0, count / 2, count - 1] {
+                        let local = offset(y * width + x, width, count, capture.words[3])
+                        let global = offset((first + y) * width + x, width, height, 96)
+                        // Independent signed integer oracle, in units of 2^-96.
+                        let expected_re = 7 + 2 * signed(x) + 1 - signed(width)
+                        let expected_im = -11 + signed(height) - 2 * signed(first + y) - 1
+                        assert(re + low_word_units(local.re) == expected_re)
+                        assert(im + low_word_units(local.im) == expected_im)
+                        assert(7 + low_word_units(global.re) == expected_re)
+                        assert(-11 + low_word_units(global.im) == expected_im)
+                    }
                 }
             }
         }

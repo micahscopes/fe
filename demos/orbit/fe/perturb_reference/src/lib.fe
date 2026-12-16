@@ -1090,13 +1090,14 @@ fn emit_view(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32, _ point: Complex
 #[unsafe(export)]
 pub fn orbit_band(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32,
     _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h0: u32,
-    _ level: u32, _ first: u32,
+    _ level: u32, _ first: u32, _ preferred: u32,
 ) uses (log: mut std::wasm::Log) {
     assert(w == 448 && h == 320 && level <= 2 && exponent+level <= 96)
     let width = w << level
     let height = h << level
-    assert(first < height)
-    let rows = 320 >> level
+    assert(first < height && preferred > 0)
+    let cap: u32 = 320 >> level
+    let rows = if preferred < cap { preferred } else { cap }
     let count = if height-first < rows { height-first } else { rows }
     // h - count - 2*first is the signed displacement in half pixels.
     let dy = displacement(first,height-count+1,exponent+level).negated()
