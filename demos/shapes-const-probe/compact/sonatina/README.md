@@ -548,7 +548,7 @@ exponents for range and identity classification. It materializes 352 MiB
 of Montgomery factors. The current portable emitter limits each region to
 128 MiB of parameters and 65,535 workgroups in X. At this depth that
 allows widths seven and eight. The benchmark enumerates all three splits
-independently of the definition. This enumeration lives in the JS harness.
+independently of the definition. Fe CTFE now enumerates the covers.
 
 The CPU reference uses iterative bit reversal and radix-two decimation in
 time with ordinary modular multiplication. Every warmup and measured
@@ -582,7 +582,7 @@ union gives the slot bits to keep. The builder checks
 Sonatina 41619123 implements this projection for arbitrary parameter rows.
 The client owns the equality check. The resulting table occupies 17,042,292
 bytes, of which layer 16 accounts for 16 MiB. The two 11-layer regions
-now fit the binding budget. The split list is still chosen in the harness.
+now fit the binding budget. Fe derives the split list from these row sizes.
 
 Use the expanded OUT and freshly compiled NTT_LARGE executable above.
 Use separate empty COMPACT and LOGS directories. Keep each plan, layout,
@@ -615,3 +615,30 @@ Holding the 8 + 7 + 7 cuts fixed isolates the change in table layout and
 addressing. Separating cache effects from instruction costs would require
 additional measurements. The two-pass experiment changes region size,
 workgroup size and global transfers together.
+
+### Selecting a 4M cover in Fe
+
+The 22 layers form an ordered set of cuts. Each legal interval between
+cuts is a candidate pass. Fe computes parameter volume from the number of
+retained bits per row, checks the binding and grid limits, and caps each
+pass at the emitter's 16 KiB of shared storage. A forward recurrence
+enumerates all legal covers for the experiment. Separately,
+`parallel_plan::observed_segments` minimizes the number of full-array
+traversals. A required boundary after layer eight forces 8 + 7 + 7.
+A required boundary after layer one leaves no feasible schedule under
+this grid limit. Both cases are compile-time assertions.
+
+The builder independently walks the legal intervals using the actual
+serialized lengths and checks exact set equality and minimal pass count.
+It writes all controls to `plan` and the choice to `selected-plan`.
+After the compact build above, run just the Fe selection against sppark.
+
+```sh
+gpu-run --exclusive --timeout 100 "$OUT/matched" --selected "$COMPACT"
+```
+
+The projected choice is 11 + 11. The expanded costs tie at three
+traversals, so the planner's shorter-first tie break selects 7 + 7 + 8.
+The timings above favor 8 + 7 + 7 among those controls. This objective
+captures the number of global passes and cannot distinguish their
+different placement costs.

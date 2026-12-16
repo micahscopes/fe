@@ -3,6 +3,7 @@
 use structure::{Comp, Bush, RPow, Pair, Layer, stages, phase}
 use structure::field32::babybear_root
 use structure::stage::butterfly
+use parallel_plan::{Reader, observed_segments}
 use core::num::IntDowncast
 
 type Mixed22 = Comp<Bush<4>, RPow<Pair,6>>
@@ -54,3 +55,114 @@ const PROJECTIONS: [u32;22] = projections()
 
 #[unsafe(export)]
 pub fn projection(_ d: u32) -> u32 { PROJECTIONS[d as usize] }
+
+// One row per layer. A projected table has one word per retained digit
+// combination. An expanded table keeps every bit.
+const fn row_words(_ mask: u32) -> u32 {
+    var bits = mask
+    var words: u32 = 1
+    while bits != 0 {
+        words *= 2
+        bits = bits & (bits-1)
+    }
+    words
+}
+
+// A pass on w layers needs 2^(22-w) groups and 2^w shared words in
+// each of two banks. These limits describe the portable pair emitter.
+const WIDTHS: [usize; 11] = [1,2,3,4,5,6,7,8,9,10,11]
+const fn offers(_ masks: [u32;22], _ binding_words: u32) -> [[u32;11];22] {
+    var rows: [u32;22] = [0;22]
+    var i: usize = 0
+    while i < 22 {
+        rows[i] = row_words(masks[i])
+        i += 1
+    }
+    var costs: [[u32;11];22] = [[0;11];22]
+    i = 0
+    while i < 22 {
+        var width: usize = 1
+        var words: u32 = 0
+        while width <= 11 && i+width <= 22 {
+            words += rows[i+width-1]
+            if (1 << (22-width)) <= 65535 && words <= binding_words && binding_words >= 4194304 {
+                // Each pass reads and writes a complete row. Minimize
+                // global traversals, with no assumption about device ns.
+                costs[i][width-1] = 1
+            }
+            width += 1
+        }
+        i += 1
+    }
+    costs
+}
+
+const EXPANDED: [[u32;11];22] = offers([4194303;22], 33554432)
+const PACKED: [[u32;11];22] = offers(PROJECTIONS, 33554432)
+
+// A bit at i denotes the public result after layer i. A reader requiring
+// an actual boundary rules out any pass that crosses its cut.
+const fn select(_ costs: [[u32;11];22], _ required: u32) -> u32 {
+    var readers = [Reader { visible: false, copyable: false, cost: 0 };22]
+    var i: usize = 0
+    while i < 22 {
+        if (required & (1 << i.downcast_truncate())) != 0 {
+            readers[i] = Reader { visible: true, copyable: false, cost: 0 }
+        }
+        i += 1
+    }
+    let plan = observed_segments<22,11>(WIDTHS, costs, 0, readers)
+    if !plan.feasible { return 0 }
+    var cuts: u32 = 0
+    i = 0
+    while i < 22 {
+        i += plan.next[i]
+        cuts = cuts | (1 << (i-1).downcast_truncate())
+    }
+    cuts
+}
+
+// Retain every legal control for the matched experiment. Extend each
+// prefix by one allowed region. Fail at compile time on capacity loss.
+struct Menu { count: usize, cuts: [u32;8] }
+impl core::Copy for Menu {}
+const fn enumerate(_ costs: [[u32;11];22]) -> Menu {
+    var prefixes = [Menu { count: 0, cuts: [0;8] };23]
+    prefixes[0].count = 1
+    var end: usize = 1
+    while end <= 22 {
+        var width: usize = 1
+        var menu = Menu { count: 0, cuts: [0;8] }
+        while width <= end && width <= 11 {
+            let start = end-width
+            if costs[start][width-1] != 0 {
+                let prefix = prefixes[start]
+                var j: usize = 0
+                while j < prefix.count {
+                    assert(menu.count < 8)
+                    menu.cuts[menu.count] = prefix.cuts[j] | (1 << (end-1).downcast_truncate())
+                    menu.count += 1
+                    j += 1
+                }
+            }
+            width += 1
+        }
+        prefixes[end] = menu
+        end += 1
+    }
+    prefixes[22]
+}
+
+const MENUS: [Menu;2] = [enumerate(EXPANDED), enumerate(PACKED)]
+const CHOSEN: [u32;2] = [select(EXPANDED,0), select(PACKED,0)]
+static_assert(MENUS[0].count == 3 && MENUS[1].count == 4)
+static_assert(CHOSEN[1] == (1 << 10) | (1 << 21))
+static_assert(select(PACKED, 1 << 7) == (1 << 7) | (1 << 14) | (1 << 21))
+static_assert(select(PACKED, 1) == 0)
+
+#[unsafe(export)]
+pub fn count(_ mode: u32) -> u32 { MENUS[mode as usize].count.downcast_truncate() }
+#[unsafe(export)]
+pub fn candidate(_ mode: u32, _ index: u32) -> u32 { MENUS[mode as usize].cuts[index as usize] }
+#[unsafe(export)]
+pub fn selected(_ mode: u32) -> u32 { CHOSEN[mode as usize] }

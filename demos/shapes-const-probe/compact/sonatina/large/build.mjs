@@ -17,7 +17,7 @@ let w=(1n<<32n)%p
 for(let i=0;i<n;i++){powers[i]=Number(w);w=w*root%p}
 assert.equal(Number(w),powers[0])
 assert.equal(powers[n/2],Number(p)-powers[0])
-const ports=[], projections=[]
+const ports=[], projections=[], lengths=[]
 const fd=openSync(join(out,'params'),'w')
 for(let d=0;d<depth;d++){
     let mask=3
@@ -41,17 +41,46 @@ for(let d=0;d<depth;d++){
         slot=(slot-keep)&keep
     } while(slot)
     assert.equal(writeSync(fd,row.subarray(0,size)),4*size)
+    lengths.push(size)
     console.log(d,keep.toString(16),size)
 }
 closeSync(fd)
 console.log('root',String(root),'ports',ports.join(''))
 writeFileSync(join(out,'layout'),projections.join(' ')+'\n')
-// Retain the three original controls. Compact tables additionally allow
-// two 11-layer regions within the same per-binding budget.
-const splits=[[8,7,7],[7,8,7],[7,7,8]]
-if(compact) splits.push([11,11])
+// Read Fe's compile-time covers. Check completeness independently by
+// walking forward from each cut against actual serialized row lengths.
+const mode=Number(compact)
+const candidates=Array.from({length:fe.count(mode)},(_,i)=>fe.candidate(mode,i))
+const legal=[]
+function visit(start,cuts){
+    if(start===depth){legal.push(cuts);return}
+    let words=0
+    for(let end=start+1;end<=depth;end++){
+        const tile=2**(end-start)
+        words+=lengths[end-1]
+        if(8*tile>16384||4*words>128*2**20)break
+        if(n/tile<=65535)visit(end,cuts|(1<<(end-1)))
+    }
+}
+visit(0,0)
+assert.deepEqual([...candidates].sort(),legal.sort())
+const selected=fe.selected(mode)
+assert.ok(candidates.includes(selected))
+const widths=cuts=>{
+    const result=[]
+    let start=0
+    for(let i=0;i<depth;i++)if(cuts&(1<<i)){
+        result.push(i+1-start)
+        start=i+1
+    }
+    return result
+}
+const splits=candidates.map(widths)
+assert.equal(widths(selected).length,Math.min(...splits.map(s=>s.length)))
+console.log('selected',widths(selected).join('+'),'among',splits.map(s=>s.join('+')).join(','))
+const chosen=[]
 const manifest=[]
-for(const split of splits){
+for(const [index,split] of splits.entries()){
     let start=0
     for(const width of split){
         const local=ports.slice(start,start+width).reduceRight((bits,v)=>bits*4+v,0)
@@ -60,9 +89,12 @@ for(const split of splits){
         if(!manifest.some(row=>row.endsWith(name)))
             compilePair(emit,out,join(out,name),entry,depth,start,width,1<<(width-1),
                         compact?projections.slice(start,start+width):undefined)
-        manifest.push([start,width,local,name].join(' '))
+        const row=[start,width,local,name].join(' ')
+        manifest.push(row)
+        if(candidates[index]===selected)chosen.push(row)
         start+=width
     }
     assert.equal(start,depth)
 }
 writeFileSync(join(out,'plan'),manifest.join('\n')+'\n')
+writeFileSync(join(out,'selected-plan'),chosen.join('\n')+'\n')

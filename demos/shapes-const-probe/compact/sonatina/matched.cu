@@ -98,13 +98,13 @@ struct Schedule {
   void load(const std::string &root, std::istream &plan, const Layout &layout) {
     params = layout.device;
     unsigned depth = 0;
-    const bool two = name == "compact-11+11";
-    for (unsigned i = 0; i < (two ? 2 : 3); ++i) {
+    std::vector<unsigned> widths;
+    while (depth < Depth) {
       unsigned start, width, mask;
       std::string file;
-      unsigned wanted = two ? 11 : unsigned(name[name.size() - 3 + i] - '0');
       if (!(plan >> start >> width >> mask >> file) || start != depth ||
-          width != wanted || start + width > Depth ||
+          width < 7 || width > 11 || width > Depth - start ||
+          layout.offsets[start + width] - layout.offsets[start] > (1u << 25) ||
           file !=
               "large-" + std::to_string(start) + "-" + std::to_string(width))
         throw std::runtime_error("invalid region");
@@ -122,10 +122,14 @@ struct Schedule {
                                       0, nullptr, nullptr, 0));
       CUDA_OK(cudaLibraryGetKernel(&pass.kernel, pass.lib, "pair_pass"));
       passes.push_back(pass);
+      widths.push_back(width);
       depth += width;
     }
-    if (depth != Depth)
-      throw std::runtime_error("incomplete schedule");
+    for (unsigned i = 0; i < widths.size(); i++) {
+      if (i && widths.size() == 2)
+        name += "+";
+      name += std::to_string(widths[i]);
+    }
   }
 #else
   void load(const std::string &root, const std::string &dir) {
@@ -184,7 +188,11 @@ struct Trial {
 int main(int argc, char **argv) try {
 #ifdef NTT_LARGE
   if (argc != 2 && argc != 3)
-    throw std::runtime_error("expected EXPANDED_DIR [COMPACT_DIR]");
+    throw std::runtime_error(
+        "expected EXPANDED_DIR [COMPACT_DIR] or --selected COMPACT_DIR");
+  const bool selected = std::string(argv[1]) == "--selected";
+  if (selected && argc != 3)
+    throw std::runtime_error("expected --selected COMPACT_DIR");
 #else
   if (argc != 2)
     throw std::runtime_error("expected CUBIN_DIR with vk fixtures");
@@ -199,18 +207,21 @@ int main(int argc, char **argv) try {
 #ifdef NTT_LARGE
   std::vector<Schedule> methods = {{"sppark"}};
   std::vector<uint32_t *> tables;
-  for (int arg = 1; arg < argc; arg++) {
+  for (int arg = selected ? 2 : 1; arg < argc; arg++) {
     bool compact = arg == 2;
     std::string dir = argv[arg];
     Layout layout(dir, compact);
     tables.push_back(layout.device);
-    std::ifstream plan(dir + "/plan");
-    for (auto shape : {"877", "787", "778", "11+11"}) {
-      if (!compact && std::string(shape) == "11+11")
-        continue;
-      methods.push_back({std::string(compact ? "compact-" : "") + shape});
+    std::ifstream plan(dir + (selected ? "/selected-plan" : "/plan"));
+    unsigned loaded = 0;
+    while (plan >> std::ws && !plan.eof()) {
+      if (++loaded > (selected ? 1u : 8u))
+        throw std::runtime_error("unexpected extra schedule");
+      methods.push_back({compact ? "compact-" : ""});
       methods.back().load(dir, plan, layout);
     }
+    if (!loaded || !plan.eof())
+      throw std::runtime_error("missing or unreadable schedule");
   }
   fixtures(inputs, expected);
 #else
