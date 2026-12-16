@@ -25,3 +25,9 @@ With motion enabled, `await checkEpochs(html,true)` interrupts the first fade re
 The Fe declaration in ../fe/perturb_reference/src/packet.fe defines the payload. RecordWalk generates the word count, the sequential Wasm writer and the indexed GPU reader in field order. Each field supplies its own width. The signed real representation is the leaf conversion. Geometry is the header prefix. An edge carries its incoming local defect, distinct from the accumulated enclosure radius.
 
 The browser asks the Wasm producer for prefix lengths. To compare with an earlier module, run `node demos/orbit/perturb/check-packet.mjs CURRENT.wasm PREVIOUS.wasm`. This exercises the previous byte contract, including deliberately asymmetric limbs and truncated extents. The grouped Fe tests check the derived reader against independently specified words. The Rust perturb_probe prepares generated declarations before diagnostics and checks whole, empty and partial edges in the GPU interpreter.
+
+### Comparing packet readers
+
+Run `node demos/orbit/perturb/time-packet.mjs CURRENT.wasm OLD.wgsl NEW.wgsl > probe.js` with the reference Wasm and two orbit_pixels shaders. Evaluate the emitted async function in a WebGPU browser with timestamp queries and call it once. It opens a device per shader, holds the producer and requests fixed and alternates execution order. Each view has two warm-up pairs and twelve measured pairs. Counts, colours, prefix and retries must match throughout.
+
+The result includes input hashes and milliseconds. Compare the medians of `gpu` (compute pass) and `wall` (frame including packet production and readback) separately for each view and reader. Output comparison runs outside both timers. Device and pipeline setup is recorded separately and depends on cache state. Run the independent frame oracle too, since two readers can agree on an incorrect result.
