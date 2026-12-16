@@ -598,10 +598,14 @@ forward plans. Run `lean -DwarningAsError=true Square.lean` in this
 directory for the conditional composition proof, reversal bounds and
 concrete normalization factor. The product theorem proves the cyclic
 convolution law for all pairs of vectors over Fin 2013265921 with
-65536 positions and root 1421947380. The square theorem still assumes
-inversion with normalization and reversal between the two transforms.
-The Fe and browser tests exercise the instantiated identity. Relating
-the direct Lean sum to the generated shader remains separate work.
+65536 positions and root 1421947380. The inversion proof pairs a frequency
+sum with a translate that negates it for each nonzero frequency.
+The composed theorem proves the complete direct-sum identity for
+arbitrary inputs, including both Montgomery scale factors. Separate
+lemmas check the generator exponent and frequency reversal. The
+proof uses the mathematical contract of Montgomery multiplication.
+Correspondence with the word-level reduction, generated schedule
+and GPU execution remains separate work.
 
 ### Isolating workgroup barriers and scratch layout
 
