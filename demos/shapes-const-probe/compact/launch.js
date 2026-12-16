@@ -60,7 +60,9 @@ async function runProfiles(assets,options) {
         }
         if(failure)throw failure
         if(state!==7||!released||!receipt)throw Error('Incomplete device lifetime.')
-        return receipt
+        words=[]
+        const open=fe.explorer_listeners()
+        return {...receipt,open,listeners:words.slice(),route:fe.explorer_route}
     }finally{
         // A Wasm trap can bypass the normal release request.
         if(device&&!released)device.destroy()

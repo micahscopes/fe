@@ -33,6 +33,16 @@ const checkPreview = async html=>{
  el('input').value=32767;el('input').dispatchEvent(new Event('change'))
  const buttons=()=>[...doc.querySelectorAll('nav button')]
  if(buttons().length!==16)throw Error('layers')
+ for(const [key,layer] of [['Home',1],['ArrowLeft',1],['ArrowRight',2],['End',16],['ArrowRight',16],['ArrowLeft',15]]){
+  const e=new frame.contentWindow.KeyboardEvent('keydown',{key,bubbles:true,cancelable:true})
+  el('nav [aria-current]').dispatchEvent(e)
+  if(!e.defaultPrevented||doc.activeElement!==buttons()[layer-1]||
+    Number(el('nav [aria-current]').textContent)!==layer||el('input').value!=='32767')
+    throw Error('key '+key)
+ }
+ const submit=new Event('submit',{bubbles:true,cancelable:true})
+ el('form').dispatchEvent(submit)
+ if(!submit.defaultPrevented)throw Error('form navigation')
  buttons()[0].click()
  if(doc.querySelectorAll('.port:disabled').length!==2)throw Error('source')
  if(replay){

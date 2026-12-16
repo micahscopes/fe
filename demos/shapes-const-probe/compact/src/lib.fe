@@ -1741,6 +1741,18 @@ fn round_trip_ports() {
 
 #[cfg(target = "wasm")]
 #[unsafe(export)]
+pub fn explorer_listeners() -> u32 uses (log: mut std::wasm::Log) {
+    dom_bridge::listeners()
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn explorer_route(_ handler: u32, _ button: u32, _ key: u32, _ index: u32) -> u32 {
+    dom_bridge::route(handler, button, key, index)
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
 pub fn explorer_page() -> u32 uses (log: mut std::wasm::Log) {
     graph_view::page()
 }

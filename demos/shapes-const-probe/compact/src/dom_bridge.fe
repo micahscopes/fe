@@ -1,0 +1,101 @@
+// Reduced DOM event binding. The browser supplies a target, an event
+// and a callback handle. No listener options are needed here.
+use core::meta::{Code, Generate, Item, ident}
+use core::result::Result
+use ctfe_lexer::{parse_webidl, span_eq_bytes, IdlInterface, IdlTypeKind, ParseError}
+use std::wasm::{Log, log_u64}
+
+pub struct Events {}
+
+const fn bind<const L: usize>(_ src: [u8; L]) -> Code<Item> {
+    let parsed: Result<ParseError, IdlInterface<1,1,2>> = parse_webidl<L,64,1,1,2>(src)
+    let iface = match parsed {
+        Result::Ok(value) => value,
+        Result::Err(_) => { panic() },
+    }
+    assert(span_eq_bytes(src, iface.name, b"EventTarget"))
+    assert(iface.op_count == 1 && iface.attr_count == 0 && iface.const_count == 0)
+    let op = iface.operations[0]
+    assert(!op.is_static && op.param_count == 2 && !op.return_ty.nullable)
+    assert(op.return_ty.kind == IdlTypeKind::Undefined)
+    assert(span_eq_bytes(src, op.name, b"addEventListener"))
+    let name = iface.params[0]
+    let callback = iface.params[1]
+    assert(!name.is_optional && !name.ty.nullable && span_eq_bytes(src, name.ty.span, b"DOMString"))
+    assert(!callback.is_optional && callback.ty.nullable && span_eq_bytes(src, callback.ty.span, b"EventListener"))
+    let method = ident(src, op.name.start, op.name.end())
+    quote {
+        pub fn ${method}(_ target: u32, _ kind: u32, _ handler: u32) uses (log: mut Log) {
+            log_u64(target as u64)
+            log_u64(kind as u64)
+            log_u64(handler as u64)
+        }
+    }
+}
+
+impl Generate for Events {
+    const fn generate() -> Code<Item> {
+        bind(b"interface EventTarget { undefined addEventListener(DOMString type, EventListener? callback); };")
+    }
+}
+pub mod dom with (Events)
+
+const FORM: u32 = 0
+const INDEX: u32 = 1
+const PROFILE: u32 = 2
+const GRAPH: u32 = 3
+const CHANGE: u32 = 0
+const SUBMIT: u32 = 1
+const CLICK: u32 = 2
+const KEYDOWN: u32 = 3
+const EDIT: u32 = 0
+const COMMIT: u32 = 1
+const REPROJECT: u32 = 2
+const FOLLOW: u32 = 3
+const NAVIGATE: u32 = 4
+
+pub fn listeners() -> u32 uses (log: mut Log) {
+    dom::addEventListener(INDEX, CHANGE, EDIT)
+    dom::addEventListener(FORM, SUBMIT, COMMIT)
+    dom::addEventListener(PROFILE, CHANGE, REPROJECT)
+    dom::addEventListener(GRAPH, CLICK, FOLLOW)
+    dom::addEventListener(GRAPH, KEYDOWN, NAVIGATE)
+    22
+}
+
+// Low byte is the graph event or IGNORE. Flags request focus and cancellation.
+const IGNORE: u32 = 255
+const LAYER: u32 = 256
+const REGISTER: u32 = 512
+const CANCEL: u32 = 1024
+
+pub const fn route(_ handler: u32, _ button: u32, _ key: u32, _ index: u32) -> u32 {
+    if handler == EDIT || handler == COMMIT {
+        let command: u32 = if index < 32768 { 20 } else { IGNORE }
+        return if handler == COMMIT { CANCEL + command } else { command }
+    }
+    if handler == REPROJECT { return 21 }
+    if handler == FOLLOW {
+        if button < 20 { return LAYER + button }
+        if button == 28 { return REGISTER }
+        if button >= 24 && button < 28 { return REGISTER + button }
+    }
+    if handler == NAVIGATE && button < 16 {
+        if key == 1 { return CANCEL + LAYER + if button == 0 { 0 } else { button-1 } }
+        if key == 2 { return CANCEL + LAYER + if button == 15 { 15 } else { button+1 } }
+        if key == 3 { return CANCEL + LAYER }
+        if key == 4 { return CANCEL + LAYER + 15 }
+    }
+    IGNORE
+}
+
+#[test]
+fn navigation_limits() {
+    assert(route(NAVIGATE, 0, 1, 0) == CANCEL + LAYER)
+    assert(route(NAVIGATE, 15, 2, 0) == CANCEL + LAYER + 15)
+    assert(route(NAVIGATE, 16, 1, 0) == IGNORE)
+    assert(route(COMMIT, 0, 0, 32768) == CANCEL + IGNORE)
+    assert(route(EDIT, 0, 0, 32767) == 20)
+    assert(route(FOLLOW, 28, 0, 0) == REGISTER)
+    assert(route(FOLLOW, 22, 0, 0) == IGNORE)
+}

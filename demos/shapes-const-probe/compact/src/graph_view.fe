@@ -165,7 +165,7 @@ pub fn render(_ command: u32, _ schedule: u32, _ d: u32, _ i: u32) -> u32 uses (
     }
     if d >= 2 && registers_at(command,schedule,0,i) {
         emit(b" ")
-        node(0)
+        node(28)
         emit(b" class='inspect'>Explore the first four values per invocation &rarr;</button>")
     }
     emit(b"</p><section><div class='ports'>")
@@ -237,18 +237,18 @@ pub fn page() -> u32 uses (log: mut Log) {
     emit(b"<main><header><span>Fe &nbsp; / &nbsp; Shape into circuit</span><span>WebGPU probe</span></header>")
     emit(b"<h1>Follow a butterfly</h1>")
     emit(b"<p>Explore a 65,536-point number-theoretic transform. Each butterfly combines two weighted inputs into a sum and a difference.</p>")
-    emit(b"<form hidden data-open='22'><label>Execution<select id='profile' data-event='21'>")
+    emit(b"<form hidden><label>Execution<select id='profile'>")
     option(CACHED_PRIVATE_NAME, b"cached@measured", b"Cooperative")
     option(CACHED_VISIBLE_NAME, b"cached@exposed", b"Cooperative + snapshot")
     option(LOCAL_PRIVATE_NAME, b"b65536@measured", b"Private")
     option(LOCAL_VISIBLE_NAME, b"b65536@exposed", b"Private + snapshot")
     option(RTX_REPLAY_NAME, b"rtx@replay", b"RTX schedule replay")
-    emit(b"</select></label><label>Butterfly index<input id='index' data-event='20' type='number' min='0' max='")
+    emit(b"</select></label><label>Butterfly index<input id='index' type='number' min='0' max='")
     decimal(HALF-1)
     emit(b"' required></label></form>")
     emit(b"<div id='status' role='status'>Running the schedules and checking every output&hellip;</div>")
     emit(b"<article></article>")
-    emit(b"<aside>Choose a layer or follow an input or output to its neighbor. Slot numbers start at zero. The exponent on each input gives the power of the transform root used as its weight.</aside></main>")
+    emit(b"<aside>Use Left, Right, Home or End on a layer, or follow an input or output to its neighbor. Slot numbers start at zero. The exponent on each input gives the power of the transform root used as its weight.</aside></main>")
     5
 }
 

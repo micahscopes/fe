@@ -22,21 +22,36 @@ async function startPreview() {
             cursor=frame.next
         } catch(error) { fail(error) }
     }
-    function edit(){
-        if(input.checkValidity()&&Number.isInteger(input.valueAsNumber))render(Number(input.dataset.event),input.valueAsNumber)
+    const targets=[form,input,select,article]
+    const names=['change','submit','click','keydown']
+    const keys=['','ArrowLeft','ArrowRight','Home','End']
+    const seen=new Set()
+    const {listeners,route,open}=receipt
+    if(listeners.length!==15)throw Error('Missing event bindings.')
+    for(let i=0;i<listeners.length;i+=3){
+        const [target,kind,handler]=listeners.slice(i,i+3)
+        if(!targets[target]||!names[kind]||handler>=5||seen.has(handler))
+            throw Error('Invalid event binding.')
+        seen.add(handler)
+        targets[target].addEventListener(names[kind],event=>{
+            if(form.hidden)return
+            const button=event.target.closest('button[data-event]')
+            const code=button?Number(button.dataset.event):0xffffffff
+            const key=event.altKey||event.metaKey||event.ctrlKey?0:Math.max(0,keys.indexOf(event.key))
+            const x=input.valueAsNumber
+            const value=input.validity.valid&&Number.isInteger(x)?x:0xffffffff
+            const action=route(handler,code,key,value)>>>0
+            if(action&1024)event.preventDefault()
+            if((action&255)===255)return
+            render(action&255,value)
+            if(action&768){
+                const inspect=!!(action&512)
+                const focus=article.querySelector(inspect?'.pairs [aria-pressed=true]':'nav [aria-current]')
+                focus?.focus({preventScroll:!inspect})
+            }
+        })
     }
-    input.addEventListener('change',edit)
-    form.addEventListener('submit',event=>{event.preventDefault();edit()})
-    select.addEventListener('change',()=>render(Number(select.dataset.event)))
-    article.addEventListener('click',event=>{
-        const button=event.target.closest('button[data-event]')
-        if(!button)return
-        render(Number(button.dataset.event))
-        const inspect=button.closest('.pairs')||button.matches('.inspect')
-        const target=article.querySelector(inspect?'.pairs [aria-pressed=true]':'nav [aria-current]')
-        target?.focus({preventScroll:!inspect})
-    })
     form.hidden=false
-    render(Number(form.dataset.open))
+    render(open)
 }
 startPreview().catch(fail)
