@@ -207,7 +207,9 @@ pub fn emit_exchange_rounds(
     checked: CheckedExchange<'_>,
     form: RoundForm,
 ) -> Result<String, PrintError> {
-    print_with_entry(checked.module(), Some(checked.entry()), form).map(|(text, _)| text)
+    let optimized = crate::bounds::optimize(checked.module(), checked.entry().root);
+    let module = optimized.as_ref().unwrap_or(checked.module());
+    print_with_entry(module, Some(checked.entry()), form).map(|(text, _)| text)
 }
 
 fn print_with_entry(

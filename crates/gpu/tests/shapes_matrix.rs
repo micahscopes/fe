@@ -445,6 +445,23 @@ fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> NativeChoice {
                 .unwrap();
                 common::naga_roundtrip(&specialized).unwrap();
                 assert_eq!(specialized.matches("workgroupBarrier();").count(), 14);
+                // The real limb product must bound both Montgomery additions.
+                // Address arithmetic remains checked for arbitrary round inputs.
+                for shader in [&fixed, &specialized] {
+                    let helper = |name: &str| {
+                        shader
+                            .split_once(&format!("fn {name}("))
+                            .unwrap()
+                            .1
+                            .split_once("\n}")
+                            .unwrap()
+                            .0
+                    };
+                    for name in ["redc", "add", "sub"] {
+                        assert!(!helper(name).contains("fault = 17u;"), "{name}");
+                    }
+                    assert!(helper("source_word").contains("fault = 17u;"));
+                }
                 if let Some(dir) = output.as_ref() {
                     std::fs::create_dir_all(dir).unwrap();
                     if count == chosen {

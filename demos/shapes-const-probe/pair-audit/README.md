@@ -95,3 +95,25 @@ measured 209.648 and 210.224 µs. Host-inclusive medians ranged from
 12.38 to 12.76 ms. All nine ablation and control processes passed the
 full dense, perturbed and constant checks. These results motivate
 range analysis that composes with target-specific product selection.
+
+## Compiler implementation
+
+The exchange emitter now runs unsigned interval analysis from the checked
+entry. It evaluates the actual helper graph for each call context, tracking
+flat struct fields and joining both branch environments. The optimization
+only removes a pure comparison guarding a single fault when every context
+agrees. Argument ranges come from actual operations, including remainder,
+masking and partial products. A trait name supplies no range evidence.
+Unanalyzed control transfers, references and budget exhaustion keep the
+original module. The optimization is local to the exchange entry and
+leaves the original interpreter module and all other entry paths alone.
+
+Use the shapes_matrix compact_ntt test with FE_GPU_OUT_DIR to generate
+the shader set. Run the resident spv_probe harness with DIR native poll
+placed-auto fe-rounds. In a matched comparison replacing only the two
+compiler-generated selected-expanded-4 shaders, the RTX 5090 measured
+209.712 and 209.824 µs against 221.088 and 220.656 µs before analysis.
+Host-inclusive medians were 12.366 and 12.422 ms versus 12.352 and
+12.166 ms. All four processes checked every output and guard. Product
+mask 5 and the expanded rounds were selected by Fe. No shader edits
+from either diagnostic script were used for these measurements.
