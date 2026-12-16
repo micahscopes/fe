@@ -51,6 +51,19 @@ fn normalize(_ d: Tangent) -> Tangent {
     t
 }
 
+// The derivative can be a fast rendering estimate or a fixed-point
+// coefficient carrying a bound on the rounding of this step.
+trait Slope: core::Copy {
+    fn twice(self, _ z: Z) -> Option<Self>
+    fn unit(self) -> Self
+    fn combine(self, _ other: Self) -> Option<Self>
+}
+impl Slope for Tangent {
+    fn twice(self, _ z: Z) -> Option<Self> { Option::Some(twice_product(z,self)) }
+    fn unit(self) -> Self { seed(self.scale) }
+    fn combine(self, _ other: Self) -> Option<Self> { Option::Some(normalize(add(self,other))) }
+}
+
 // The two components are Fe expressions at generation time.
 // (u + εv)² = u² + ε(2uv), with ε² = 0.
 struct Dual { value: Code<Expr>, tangent: Code<Expr> }
@@ -60,7 +73,7 @@ struct Squared { base: Code<Expr>, tangent: Code<Expr> }
 const fn square(_ u: Dual) -> Squared {
     let v = u.value
     let d = u.tangent
-    Squared { base: v, tangent: quote { twice_product(${v},${d}) } }
+    Squared { base: v, tangent: quote { ${d}.twice(${v})? } }
 }
 const fn plus(_ u: Squared, _ w: Dual) -> Dual {
     let v = u.base
@@ -69,7 +82,7 @@ const fn plus(_ u: Squared, _ w: Dual) -> Dual {
     let b = w.tangent
     Dual {
         value: quote { square_plus_anchor<Magnitude,LimbMul32>(${v},${a})? },
-        tangent: quote { add(${d},${b}) },
+        tangent: quote { (${d}).combine(${b})? },
     }
 }
 
@@ -99,7 +112,7 @@ impl Generate for Derivative {
         let c = ident_of(b"c")
         let d = ident_of(b"d")
         let state = Dual { value: quote { ${z} }, tangent: quote { ${d} } }
-        let parameter = Dual { value: quote { ${c} }, tangent: quote { seed(${d}.scale) } }
+        let parameter = Dual { value: quote { ${c} }, tangent: quote { ${d}.unit() } }
         let next = plus(square(state),parameter)
         let value = next.value
         let derivative = next.tangent
@@ -107,8 +120,8 @@ impl Generate for Derivative {
         let polynomial = log_series(quote { ${t} })
         quote {
             pub fn reduced_log(_ ${t}: i64) -> i64 { ${polynomial} }
-            pub fn step(_ ${z}: Z, _ ${c}: Z, _ ${d}: Tangent) -> Option<((Z,u32),Tangent)> {
-                Option::Some((${value},normalize(${derivative})))
+            pub fn step<D: Slope>(_ ${z}: Z, _ ${c}: Z, _ ${d}: D) -> Option<((Z,u32),D)> {
+                Option::Some((${value},${derivative}))
             }
         }
     }
@@ -222,4 +235,183 @@ pub fn distance_prefix(_ budget: u32,
         }
     }
     k
+}
+
+use ingot::{rounded_product, truncate, real, grid_component}
+
+struct Coefficient { value: Z, local: u32 }
+impl core::Copy for Coefficient {}
+fn product(_ d: Z, _ z: Z) -> Option<Coefficient> {
+    let (xx,u) = rounded_product<Magnitude,LimbMul32>(d.re,z.re)?
+    let (yy,v) = rounded_product<Magnitude,LimbMul32>(d.im,z.im)?
+    let (xy,w) = rounded_product<Magnitude,LimbMul32>(d.re,z.im)?
+    let (yx,t) = rounded_product<Magnitude,LimbMul32>(d.im,z.re)?
+    let value = Z { re: xx.plus(yy.negated())?, im: xy.plus(yx)? }
+    Option::Some(Coefficient { value, local: u+v+w+t })
+}
+impl Slope for Coefficient {
+    fn twice(self, _ z: Z) -> Option<Self> {
+        let p = product(self.value,z)?
+        p.combine(p)
+    }
+    fn unit(self) -> Self {
+        Coefficient { value: Complex { re: real(false,1,0,0), im: Real::zero() }.fixed(), local: 0 }
+    }
+    fn combine(self, _ other: Self) -> Option<Self> {
+        Option::Some(Coefficient { value: self.value.plus(other.value)?, local: self.local+other.local })
+    }
+}
+
+fn upper_product(_ x: Magnitude, _ y: Magnitude) -> Option<Magnitude> {
+    let (p,t) = truncate<Magnitude>(words::product<Magnitude,LimbMul32>(x,y))?
+    words::add(p,words::single<Magnitude>(0,t))
+}
+
+fn twice_bound(_ x: Magnitude) -> Option<Magnitude> { words::add(x,x) }
+fn size_bound(_ z: Z) -> Option<Magnitude> { words::add(z.re.magnitude(),z.im.magnitude()) }
+
+// For every |h| <= reach, enclose both z(c+h) = z + b*h + e and
+// z'(c+h) = b + f. Errors are absolute Euclidean radii in Q96.
+struct Block { z: Z, b: Coefficient, e: Magnitude, f: Magnitude }
+impl core::Copy for Block {}
+
+fn advance(_ state: Block, _ c: Z, _ reach: Magnitude) -> Option<Block> {
+    let ((z,local),b) = analytic::step(state.z,c,state.b)?
+    let l = norm_upper(state.z)
+    let m = size_bound(state.b.value)?
+    let t = words::add(upper_product(m,reach)?,state.e)?
+    let round_b = words::single<Magnitude>(0,b.local)
+    // e' = 2*z*e + (b*h+e)^2 plus both local defects.
+    let noise = words::add(words::single<Magnitude>(0,local),upper_product(round_b,reach)?)?
+    let linear = twice_bound(upper_product(l,state.e)?)?
+    let e = words::add(words::add(linear,upper_product(t,t)?)?,noise)?
+    // f' = 2*(z*f + (b*h+e)*(b+f)) plus the coefficient defect.
+    let cross = upper_product(t,words::add(m,state.f)?)?
+    let f = words::add(twice_bound(words::add(upper_product(l,state.f)?,cross)?)?,round_b)?
+    let radius = words::add(upper_product(size_bound(b.value)?,reach)?,e)?
+    match classify_disk<Magnitude,LimbMul32>(z,radius)? {
+        Decision::Continue => Option::Some(Block { z, b, e, f }),
+        _ => Option::None,
+    }
+}
+
+fn acceptable(_ block: Block, _ absolute: Magnitude, _ relative: Magnitude) -> bool {
+    if words::less(absolute,block.e) { return false }
+    let x = block.b.value.re.magnitude()
+    let y = block.b.value.im.magnitude()
+    let lower = if words::less(x,y) { y } else { x }
+    // Round down on the allowed side of the inequality.
+    let (allowed,_) = match truncate<Magnitude>(words::product<Magnitude,LimbMul32>(lower,relative)) {
+        Option::Some(pair) => pair,
+        Option::None => return false,
+    }
+    !words::less(allowed,block.f)
+}
+
+fn write_radius(_ value: Magnitude) uses (log: mut Log) {
+    for i in 0..4 { log_u64(value.at(i) as u64) }
+}
+
+// One shared linearization for the entire rounded square lattice.
+// Return the last acceptable cut. A failed step ends the search, even
+// when a later iterate might fall back inside the escape circle.
+#[unsafe(export)]
+pub fn distance_plan(_ side: u32, _ budget: u32, _ zoom: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
+    _ orbit_bits: u32, _ slope_bits: u32,
+) -> u32 uses (log: mut Log) {
+    let shift = grid_shift(side,zoom)
+    assert(budget > 0 && budget <= 8192 && orbit_bits <= 96 && slope_bits <= 96)
+    let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h) }
+    let (best,count) = plan(side,budget,zoom,shift,anchor,orbit_bits,slope_bits)
+    if count > 0 {
+        let center = Complex { re: Real { value: best.z.re }, im: Real { value: best.z.im } }
+        let slope = Complex { re: Real { value: best.b.value.re }, im: Real { value: best.b.value.im } }
+        center.put()
+        slope.put()
+        write_radius(best.e)
+        write_radius(best.f)
+    }
+    count
+}
+
+fn initial() -> Block {
+    let zero = words::zero<Magnitude>()
+    Block { z: Z::zero(), b: Coefficient { value: Z::zero(), local: 0 }, e: zero, f: zero }
+}
+
+fn plan(_ side: u32, _ budget: u32, _ zoom: u32, _ shift: u32, _ anchor: Complex,
+    _ orbit_bits: u32, _ slope_bits: u32,
+) -> (Block,u32) {
+    let reach = twice_bound(grid_component(side-1,side,zoom,shift).value.magnitude()).unwrap()
+    let absolute = words::single<Magnitude>(((96-orbit_bits)/32) as usize,1 << ((96-orbit_bits)%32))
+    let relative = words::single<Magnitude>(((96-slope_bits)/32) as usize,1 << ((96-slope_bits)%32))
+    var block = initial()
+    var best = block
+    var count: u32 = 0
+    var i: u32 = 0
+    while i < budget {
+        block = match advance(block,anchor.fixed(),reach) {
+            Option::Some(next) => next,
+            Option::None => break,
+        }
+        i += 1
+        if acceptable(block,absolute,relative) {
+            best = block
+            count = i
+        }
+    }
+    (best,count)
+}
+
+// Evaluate the linear prediction once and charge its own product tails.
+// Resume from the entire disk. Overlapping the bailout circle is a
+// request for an exact retry, even if the predicted center has escaped.
+fn resume(_ block: Block, _ count: u32, _ budget: u32, _ anchor: Z, _ h: Z) -> Option<u32> {
+    let point = anchor.plus(h)?
+    let offset = product(block.b.value,h)?
+    var z = block.z.plus(offset.value)?
+    var radius = words::add(block.e,words::single<Magnitude>(0,offset.local))?
+    var k = count
+    while k < budget {
+        // The first approximate center can be just outside the circle
+        // despite the block's independent no-escape guarantee.
+        if z.re.magnitude().at(3) > 2 || z.im.magnitude().at(3) > 2 { return Option::None }
+        let (next,local) = square_plus_anchor<Magnitude,LimbMul32>(z,point)?
+        radius = grow_disk<Magnitude,LimbMul32>(norm_upper(z),radius,local)?
+        k += 1
+        match classify_disk<Magnitude,LimbMul32>(next,radius)? {
+            Decision::Continue => { z = next }
+            Decision::Escape => return Option::Some(k),
+            Decision::Ambiguous => return Option::None,
+        }
+    }
+    Option::Some(0)
+}
+
+// Diagnostic batch of evenly spaced lattice points, including corners.
+// All 64 samples share one plan. Never accept a caller-supplied block.
+#[unsafe(export)]
+pub fn distance_batch(_ side: u32, _ budget: u32, _ zoom: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
+    _ orbit_bits: u32, _ slope_bits: u32, _ skip: u32,
+) -> u32 uses (log: mut Log) {
+    let shift = grid_shift(side,zoom)
+    assert(budget > 0 && budget <= 8192 && orbit_bits <= 96 && slope_bits <= 96)
+    let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h) }
+    assert(skip <= 1)
+    let (block,count) = if skip == 1 { plan(side,budget,zoom,shift,anchor,orbit_bits,slope_bits) }
+        else { (initial(),0) }
+    for i in 0..64 {
+        let j: u32 = i.downcast().unwrap()
+        let x = (j%8)*(side-1)/7
+        let y = (j/8)*(side-1)/7
+        let delta = grid_delta(x+side*y,side,zoom,shift)
+        let result = match resume(block,count,budget,anchor.fixed(),delta.fixed()) {
+            Option::Some(n) => n,
+            Option::None => 0xffffffff,
+        }
+        log_u64(result as u64)
+    }
+    count
 }
