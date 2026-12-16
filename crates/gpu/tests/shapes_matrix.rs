@@ -1091,7 +1091,9 @@ fn prefix_exchange() {
     let ingot = db.workspace().containing_ingot(&db, url).unwrap();
     let diags = db.run_on_ingot(ingot);
     assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
-    let input: Vec<u32> = (0..256u32).map(|i| i.wrapping_mul(2654435761) | 1).collect();
+    let input: Vec<u32> = (0..256u32)
+        .map(|i| i.wrapping_mul(2654435761) | 1)
+        .collect();
     let mut want = vec![POISON; 257];
     for tile in [0, 128] {
         for row in (tile..tile + 64).step_by(16) {
@@ -1105,15 +1107,37 @@ fn prefix_exchange() {
             want[row + 64..row + 80].fill(u32::from(m) | (u32::from(b) << 16));
         }
     }
-    for name in ["adjacent_round", "interleaved_round"] {
+    // Eight independent 16-point transforms per workgroup. Inputs and
+    // outputs are two 64-word planes. Use direct powers in natural order.
+    let mut spectrum = vec![POISON; 257];
+    for tile in [0, 128] {
+        for row in (tile..tile + 64).step_by(8) {
+            for k in 0..16 {
+                let mut sum = 0;
+                for i in 0..16 {
+                    let power = (0..i * k).fold(1, |w, _| w * 3 % 17);
+                    sum += input[row + i % 8 + 64 * (i / 8)] % 17 * power;
+                }
+                spectrum[row + k % 8 + 64 * (k / 8)] = sum % 17;
+            }
+        }
+    }
+    for name in [
+        "adjacent_round",
+        "interleaved_round",
+        "moving_round",
+        "moving_ntt",
+    ] {
         let f = find_func(&db, ingot.root_mod(&db), name).unwrap();
         let entry = lower_function(&db, f).unwrap();
-        let shader = fe_gpu::wgsl::print_exchange(&entry.module, entry.root, 5).unwrap();
+        let transform = name == "moving_ntt";
+        let rounds = if transform { 4 } else { 5 };
+        let shader = fe_gpu::wgsl::print_exchange(&entry.module, entry.root, rounds).unwrap();
         common::naga_roundtrip(&shader).unwrap();
         let buffers = BTreeMap::from([(0, input.clone()), (1, vec![POISON; 257])]);
         let gpu = device::run_stage(&shader, &buffers, 1, 2, true);
         assert_eq!(gpu.status, Some(0));
-        assert_eq!(gpu.output, want);
+        assert_eq!(&gpu.output, if transform { &spectrum } else { &want });
         if let Some(dir) = common::out_dir() {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join(format!("{name}.wgsl")), shader).unwrap();

@@ -1,0 +1,180 @@
+// Exchange costs below are abstract work units, independent of timing.
+// Scan moves individual values. Transform moves complete ordered pairs.
+use parallel_plan::path::{Path, paths, cost, BLOCKED}
+use structure::exchange::{transport, identity, butterfly_route, prefix_route}
+use core::num::IntDowncast
+
+pub const fn placement(_ scan: bool, _ id: usize) -> [usize; 16] {
+    assert(id < 3)
+    if id == 0 { return identity<16>() }
+    if scan {
+        if id == 1 { [0,2,4,6,8,10,12,14,1,3,5,7,9,11,13,15] }
+        else { [0,2,1,3,4,6,5,7,8,10,9,11,12,14,13,15] }
+    } else {
+        if id == 1 { [0,1,8,9,2,3,10,11,4,5,12,13,6,7,14,15] }
+        else { [0,1,8,9,4,5,12,13,2,3,10,11,6,7,14,15] }
+    }
+}
+
+const fn charge(_ src: usize, _ dst: usize) -> u32 {
+    if src == dst { 0 } else if src/4 == dst/4 { 1 } else { 9 }
+}
+
+const fn work(_ scan: bool, _ d: usize, _ i: usize, _ j: usize) -> u32 {
+    let a = placement(scan,i)
+    let b = placement(scan,j)
+    let route = if scan { prefix_route<16>(1 << d) } else { butterfly_route<16>(d) }
+    let reads = transport<16>(a,route,b)
+    var score: u32 = 0
+    var k: usize = 0
+    while k < 16 {
+        if scan {
+            let current = a[k]
+            let left = reads[b[k]]
+            score += charge(current,b[k])
+            if current != left { score += charge(left,b[k]) }
+        } else {
+            score += charge(reads[k]/2,k/2)
+        }
+        k += 1
+    }
+    score
+}
+
+const fn frontier(_ scan: bool) -> [Path<4>; 3] {
+    var edges = [[[BLOCKED; 3]; 3]; 4]
+    var d: usize = 0
+    while d < 4 {
+        var i: usize = 0
+        while i < 3 {
+            var j: usize = 0
+            while j < 3 {
+                edges[d][i][j] = cost(work(scan,d,i,j))
+                j += 1
+            }
+            i += 1
+        }
+        d += 1
+    }
+    paths<4,3>(0,edges)
+}
+
+pub const SCAN: [Path<4>; 3] = frontier(true)
+pub const NTT: [Path<4>; 3] = frontier(false)
+static_assert(SCAN[1].known && SCAN[1].work == 237)
+static_assert(NTT[2].known && NTT[2].work == 88)
+
+// The two operands can both move. A left identity is recognized by
+// equal logical sources, even when the destination is a different lane.
+pub const fn scan_ports(_ exits: [usize; 4]) -> [u32; 160] {
+    var ports: [u32; 160] = [0; 160]
+    var a = identity<16>()
+    var d: usize = 0
+    while d < 4 {
+        let b = placement(true,exits[d])
+        let reads = transport<16>(a,prefix_route<16>(1 << d),b)
+        var k: usize = 0
+        while k < 16 {
+            let at = 32*d+2*b[k]
+            let current = a[k]
+            let left = reads[b[k]]
+            let operand = if current == left { 2*current+1 } else { 2*left }
+            assert(current < 16 && operand < 32)
+            ports[at] = (2*current).downcast_truncate()
+            ports[at+1] = operand.downcast_truncate()
+            k += 1
+        }
+        d += 1
+        a = b
+    }
+    var k: usize = 0
+    while k < 16 {
+        ports[128+2*k] = if k == 0 { 1 } else { (2*a[k-1]).downcast_truncate() }
+        ports[129+2*k] = (2*a[15]).downcast_truncate()
+        k += 1
+    }
+    ports
+}
+
+// A butterfly's coefficients are indexed by logical position. Its
+// successor operands are indexed by physical position at the next cut.
+const fn factor(_ exponent: usize) -> u32 {
+    var i: usize = 0
+    var w: u32 = 1
+    while i < exponent {
+        w = w * 3 % 17
+        i += 1
+    }
+    w
+}
+
+pub const fn transform_ports(_ exits: [usize; 4], _ layers: [structure::Layer; 4]) -> [u32; 128] {
+    var table: [u32; 128] = [0; 128]
+    var a = identity<16>()
+    var d: usize = 0
+    while d < 4 {
+        let b = placement(false,exits[d])
+        let reads = transport<16>(a,butterfly_route<16>(d),b)
+        var k: usize = 0
+        while k < 8 {
+            let physical = a[2*k]
+            assert(physical%2 == 0 && a[2*k+1] == physical+1)
+            let slot = 32*d+2*physical
+            table[slot] = factor(structure::phase(layers[d],k))
+            table[slot+1] = factor(structure::phase(layers[d],k+8))
+            table[slot+2] = reads[physical].downcast_truncate()
+            table[slot+3] = reads[physical+1].downcast_truncate()
+            k += 1
+        }
+        a = b
+        d += 1
+    }
+    table
+}
+
+// Independently enumerate all 3^4 paths. The transform oracle pushes
+// each output to its destination by insertion. Scan uses block endpoints.
+// Neither reconstructs a physical gather table.
+fn direct_cost(_ scan: bool, _ exits: [usize; 4]) -> u64 {
+    var total: u64 = 0
+    var a = identity<16>()
+    for d in 0..4 {
+        let b = placement(scan,exits[d])
+        let half: usize = 1 << d
+        for i in 0..16 {
+            if scan {
+                total += charge(a[i],b[i]) as u64
+                if (i/half)%2 != 0 {
+                    let prev = (i/half)*half-1
+                    total += charge(a[prev],b[i]) as u64
+                }
+            } else {
+                let k = i/2
+                let slot = (k/half)*2*half+k%half+(i%2)*half
+                total += charge(a[i]/2,b[2*(slot%8)]/2) as u64
+            }
+        }
+        a = b
+    }
+    total
+}
+
+#[test]
+fn exhaustive_layouts() {
+    for kind in 0..2 {
+        let scan = kind == 1
+        for exit in 0..3 {
+            let chosen = if scan { SCAN[exit] } else { NTT[exit] }
+            assert(chosen.known && !chosen.incomplete && chosen.exits[3] == exit)
+            assert(direct_cost(scan,chosen.exits) == chosen.work)
+            var first: usize = 27
+            for n in 0..27 {
+                let candidate = [n%3,(n/3)%3,n/9,exit]
+                let price = direct_cost(scan,candidate)
+                assert(chosen.work <= price)
+                if price == chosen.work && first == 27 { first = n }
+            }
+            assert(first == chosen.exits[0]+3*chosen.exits[1]+9*chosen.exits[2])
+        }
+    }
+}

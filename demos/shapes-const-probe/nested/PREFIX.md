@@ -65,3 +65,67 @@ and checks both planes, guard, status and short buffers. On AMD RDNA 3
 each layout passed 131 workgroups (524 rows, 16,768 output words) and
 both short-binding cases. Prefix.lean addresses the logical operation
 and transport law. Packing and shader execution have differential tests.
+
+## Choosing a layout at each boundary
+
+A consumer can distinguish equal mathematical results by how their words
+are placed. The best way to produce the result depends on that consumer.
+For example, the cheapest final layout of this transform costs 88 units
+but the natural-order reader needs a different layout. Retaining only the
+88-unit path would discard the best path to natural order.
+
+The generic Fe const function `parallel_plan::path::paths` starts from a
+specified entry and returns a best priced path to **each** exit. A state
+must capture every fact observable by the remaining computation. An
+unpriced legal path makes only the exits it can reach incomplete. A
+forbidden edge contributes nothing. A free edge is legal and priced.
+The depth bound and 32-bit edge prices keep accumulated work within
+64 bits. Equal work favors the lower predecessor ID, comparing from the
+last cut back to the first. Retaining one priced path per state is sound
+for additive work when substituting equal states preserves all suffixes.
+This model does not predict overlap or shared execution costs.
+
+The two clients in src/layout.fe use the same planner and transport
+operation. They charge zero for a local word, one for movement inside
+a four-lane partition and nine for crossing partitions. These abstract
+prices test compositional choices. The portable shader still uses shared
+memory for all rounds. It makes no assumption about hardware subgroup
+width or membership.
+
+| Client | Required exit | Selected exits after each layer | Work |
+| --- | ---: | --- | ---: |
+| Ordered scan | 0 | 0, 0, 0, 0 | 160 |
+| Ordered scan | 1 | 0, 0, 1, 1 | 237 |
+| Ordered scan | 2 | 0, 2, 2, 2 | 164 |
+| F17 transform | 0 | 1, 2, 0, 0 | 156 |
+| F17 transform | 1 | 1, 1, 1, 1 | 92 |
+| F17 transform | 2 | 1, 2, 2, 2 | 88 |
+
+Layout IDs are local to each client. Scan moves individual values.
+The moving_round test requests interleaved halves at exit 1 before
+the separate exclusive shift and total broadcast. Those final reads
+are outside the four-layer price. The current and left inputs can
+both change lanes. Equality of their sources indicates a left identity.
+Comparing the left source with the destination instead would be wrong
+after a move. The two original fixed layouts use the same port builder.
+
+The transform moves whole ordered pairs. The moving_ntt test requests
+natural order at exit 0. Fe derives each logical phase from Bush<2>,
+places its factors at the current physical owner, runs Pair.fft and
+transports both outputs to the next layout. Eight independent transforms
+share one workgroup. Each input and output uses two 64-word planes.
+
+Run the native Fe tests in ingots/parallel_plan and here. The publication
+test checks a child costing 2 with a publication cost of 9 against one
+costing 5 ready to publish. It also tests ties, unknown and unreachable
+alternatives and a sum exceeding 32 bits. The exhaustive_layouts test
+enumerates 81 paths per client. It uses direct insertion for the
+transform and block endpoints for scan.
+
+Run the fe-gpu shapes_matrix prefix_exchange test with FE_GPU_OUT_DIR
+set to an output directory. It checks all four shaders through Naga and
+Vulkan. For WebGPU load ../compact/check-tile.js and check-prefix.js
+then call checkLayouts with the text of moving_round.wgsl and
+moving_ntt.wgsl. The independent transform oracle evaluates the
+polynomial by Horner's rule. Each kernel passed 131 workgroups on
+AMD RDNA 3, covering 16,768 output words and two short-binding cases.

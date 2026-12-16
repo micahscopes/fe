@@ -1,0 +1,87 @@
+//! Retain a recipe for every observable exit of a layered computation.
+//! Two prefixes with the same state must admit exactly the same suffixes.
+//! Use separate states for distinguishable layouts, lifetimes and effects.
+use core::Copy
+
+pub struct Edge {
+    pub legal: bool,
+    pub priced: bool,
+    pub work: u32,
+}
+impl Copy for Edge {}
+
+pub const BLOCKED: Edge = Edge { legal: false, priced: false, work: 0 }
+pub const UNKNOWN: Edge = Edge { legal: true, priced: false, work: 0 }
+pub const fn cost(_ work: u32) -> Edge { Edge { legal: true, priced: true, work } }
+
+pub struct Path<const D: usize> {
+    pub known: bool,
+    pub incomplete: bool,
+    pub work: u64,
+    pub exits: [usize; D],
+}
+impl<const D: usize> Copy for Path<D> {}
+
+/// A row names one layer. Each matrix is indexed by source then destination.
+/// Zero work is legal. Unknown work propagates only along legal paths.
+/// A known path can coexist with an unpriced alternative to the same exit.
+/// Ties prefer lower predecessor IDs starting at the last differing cut.
+pub const fn paths<const D: usize, const N: usize>(
+    _ entry: usize, _ layers: [[[Edge; N]; N]; D],
+) -> [Path<D>; N] {
+    // At most D unsigned 32-bit charges per path, summed in 64 bits.
+    assert(entry < N && D <= 0xffffffff)
+    let empty = Path<D> { known: false, incomplete: false, work: 0, exits: [N; D] }
+    var current = [empty; N]
+    current[entry].known = true
+    var d: usize = 0
+    while d < D {
+        var next = [empty; N]
+        var i: usize = 0
+        while i < N {
+            let prefix = current[i]
+            var j: usize = 0
+            while j < N {
+                let edge = layers[d][i][j]
+                if edge.legal {
+                    if prefix.incomplete || (prefix.known && !edge.priced) {
+                        next[j].incomplete = true
+                    }
+                    if prefix.known && edge.priced {
+                        let work = prefix.work + edge.work as u64
+                        if !next[j].known || work < next[j].work {
+                            next[j].known = true
+                            next[j].work = work
+                            next[j].exits = prefix.exits
+                            next[j].exits[d] = j
+                        }
+                    }
+                }
+                j += 1
+            }
+            i += 1
+        }
+        current = next
+        d += 1
+    }
+    current
+}
+
+#[test]
+fn publication() {
+    // A later reader may require a copy of the locally cheaper register value.
+    let choices = [[cost(2),cost(5)],[BLOCKED,BLOCKED]]
+    let readers = [[cost(0),cost(9)],[BLOCKED,cost(0)]]
+    let best = paths<2,2>(0,[choices,readers])
+    assert(best[0].known && !best[0].incomplete && best[0].work == 2 && best[0].exits[0] == 0)
+    assert(best[1].known && !best[1].incomplete && best[1].work == 5 && best[1].exits[0] == 1)
+    let partial = paths<2,2>(0,[choices,[[UNKNOWN, BLOCKED],[cost(0),UNKNOWN]]])
+    assert(partial[0].known && partial[0].incomplete && partial[0].work == 5)
+    assert(!partial[1].known && partial[1].incomplete)
+    let dead = paths<2,2>(0,[[[UNKNOWN,cost(0)],[BLOCKED,BLOCKED]],[[BLOCKED,BLOCKED],[cost(0),BLOCKED]]])
+    assert(dead[0].known && !dead[0].incomplete && dead[0].work == 0)
+    assert(!dead[1].known && !dead[1].incomplete)
+    let max = cost(0xffffffff)
+    let ties = paths<2,2>(0,[[[max,max],[BLOCKED,BLOCKED]],[[max,max],[max,max]]])
+    assert(ties[1].work == 8589934590 && ties[1].exits[0] == 0)
+}

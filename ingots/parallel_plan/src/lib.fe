@@ -4,6 +4,7 @@
 
 use core::num::IntDowncast
 use core::Copy
+pub use path::{self}
 
 /// A measured zero denotes missing data. Derived work may genuinely be free.
 pub struct Score { pub feasible: bool, pub work: u64 }
