@@ -29,34 +29,77 @@ for (const [d,m] of masks.entries()) {
   assert.equal(new Set(next).size,64)
   k=next
 }
+const mode=process.argv[5] ?? 'direct1'
+assert(mode==='shared' || /^(direct[148]|stripe[48])$/.test(mode))
+const tiles=mode==='shared'?4:Number(mode.at(-1))
+const striped=mode.startsWith('stripe')
+const groups=32768/tiles, threads=32*tiles, scratch=striped?threads*16:0
+let preload=''
+if(striped){
+  const columns=Array.from({length:Math.log2(threads)},(_,i)=>fe.stripe_column(tiles,i))
+  const word=i=>columns.reduce((v,col,j)=>v^((i>>j&1)*col),0)
+  for(let i=0;i<threads;i++) assert.equal(word(i),i%tiles+Math.floor(i/tiles)*32768)
+  const offset=columns.map((col,j)=>`((loader >> ${j}u & 1u)*${col}u)`).join(' ^ ')
+  preload=`
+  let loader = sg * 32u + p;
+  let addr = group_id.x * ${tiles}u + (${offset});
+  let write_slot = loader ^ (loader >> 5u);
+  let logical = p * ${tiles}u + sg;
+  let read_slot = logical ^ (logical >> 5u);
+`
+  for(let i=0;i<4;i++)
+    preload+=`  stage[write_slot + ${i*threads}u] = tile_in[addr + ${i*32*32768}u];\n`
+  preload+='  workgroupBarrier();\n'
+  for(const [i,v] of ['a','c','b','e'].entries())
+    preload+=`  var ${v} = stage[read_slot + ${i*threads}u];\n`
+}
 mkdirSync(dst,{recursive:true})
 for(const file of readdirSync(src).filter(f=>f.endsWith('.wgsl'))){
   let code=readFileSync(join(src,file),'utf8')
   const match=/^placed-4-(0|9)\.wgsl$/.exec(file)
-  if(match){
+  if(match && mode==='shared'){
+    assert.equal(process.argv[6],'unroll')
+    const loop=code.indexOf('  for (var phase = 0u; phase < 7u; phase++) {')
+    const body=code.indexOf('    var ports:',loop)
+    const end=code.indexOf('\n  }\n  if live {',body)
+    assert(loop>0 && body>loop && end>body)
+    const rounds=masks.map((_,d)=>`  {
+    let phase=${d}u;
+${code.slice(body,end)}
+  }`)
+    code=code.slice(0,loop)+rounds.join('\n')+code.slice(end+4)
+  } else if(match){
     const start=Number(match[1])
     assert(code.startsWith(`// fe-digit-v1 22 4 ${start} 256 8192 2064\n`))
     assert(code.includes('var<workgroup> scratch:'))
-    code=`// fe-route-probe 22 ${start} 32 32768\n`+
+    code=`// fe-route-probe 22 ${start} ${threads} ${groups}${tiles===1?"":" "+scratch}\n`+
       code.slice(code.indexOf('\n')+1,code.indexOf('var<workgroup> scratch:'))+`
-@compute @workgroup_size(32)
+${striped?`var<workgroup> stage: array<u32, ${threads*4}>;`:""}
+@compute @workgroup_size(${threads})
 fn main(@builtin(workgroup_id) group_id: vec3<u32>,
         @builtin(num_workgroups) count: vec3<u32>,
+        ${tiles===1?"":"@builtin(subgroup_id) sg: u32,"}
         @builtin(subgroup_invocation_id) p: u32,
+        @builtin(num_subgroups) subgroups: u32,
         @builtin(subgroup_size) width: u32) {
   let pos = ${start}u;
-  if width != 32u || !subgroupAll(p < 32u) || subgroupAdd(1u) != 32u ||
-     any(count != vec3<u32>(32768u,1u,1u)) || arrayLength(&tile_in) < 4194304u ||
+  if subgroups != ${tiles}u || width != 32u || any(count != vec3<u32>(${groups}u,1u,1u)) || arrayLength(&tile_in) < 4194304u ||
      arrayLength(&tile_out) < 4194304u || tile_header[0] != pos {
     atomicStore(&status.code,50u);
     return;
   }
-  let g = group_id.x;
-  let base = g + p * 32768u;
+  ${tiles===1?"let sg = 0u;":""}
+  let g = group_id.x * ${tiles}u + sg;
+  ${striped?preload:`let base = g + p * 32768u;
   var a = tile_in[base];
   var b = tile_in[base + 64u * 32768u];
   var c = tile_in[base + 32u * 32768u];
   var e = tile_in[base + 96u * 32768u];
+  `}
+  if !subgroupAll(p < 32u) || subgroupAdd(1u) != 32u {
+    atomicStore(&status.code,50u);
+    return;
+  }
   var x = p;
   var y = p+32u;
   var live = true;
@@ -100,6 +143,19 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
   }
 }
 `
+    if(process.argv[6]==='unroll'){
+      // Hold the helpers and memory operations fixed, specialize only
+      // the loop index. The validated masks are now compile-time literals.
+      const loop=code.indexOf('  for(var d=0u; d<7u; d++) {')
+      const body=code.indexOf('    var lo:',loop)
+      const end=code.indexOf('\n  }\n  if live {',body)
+      assert(loop>0 && body>loop && end>body)
+      const rounds=masks.map((m,d)=>`  {
+    let d=${d}u;
+${code.slice(body,end).replace("masks[d]",m+"u")}
+  }`)
+      code=code.slice(0,loop)+rounds.join('\n')+code.slice(end+4)
+    }
   }
   writeFileSync(join(dst,file),code)
 }

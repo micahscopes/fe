@@ -563,13 +563,34 @@ fn main() {
                         #[cfg(route_probe)]
                         if source.starts_with("// fe-route-probe ") {
                             assert_eq!((n, tiles), (1 << 22, 4));
-                            assert!(
+                            let (threads, groups, bytes) = [
+                                (32, 32768, 0),
+                                (128, 8192, 0),
+                                (128, 8192, 2048),
+                                (256, 4096, 0),
+                                (256, 4096, 4096),
+                            ]
+                            .into_iter()
+                            .find(|&(t, g, b)| {
+                                let suffix = if t == 32 {
+                                    String::new()
+                                } else {
+                                    format!(" {b}")
+                                };
                                 source.starts_with(&format!(
-                                    "// fe-route-probe 22 {begin} 32 32768\n"
+                                    "// fe-route-probe 22 {begin} {t} {g}{suffix}\n"
                                 ))
+                            })
+                            .expect("unknown subgroup probe geometry");
+                            assert!(
+                                threads
+                                    <= limits
+                                        .max_compute_workgroup_size_x
+                                        .min(limits.max_compute_invocations_per_workgroup)
                             );
-                            assert!(limits.max_compute_workgroups_per_dimension >= 32768);
-                            launches[index] = Some(32768);
+                            assert!(groups <= limits.max_compute_workgroups_per_dimension);
+                            assert!(bytes <= limits.max_compute_workgroup_storage_size);
+                            launches[index] = Some(groups);
                         }
                         if launches[index].is_none() {
                             let groups = plan

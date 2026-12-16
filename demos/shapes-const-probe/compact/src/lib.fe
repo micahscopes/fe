@@ -2794,3 +2794,46 @@ fn bit_layout_laws() {
         assert(sectors(load) == 32/tiles)
     }
 }
+
+// Map logical (subgroup, lane) to a load address. In the striped
+// encoding the tile bits move below the lane bits. Both layouts
+// cover exactly the same input and keep the local register order.
+const fn input_basis<const D: usize>(_ striped: bool) -> [usize; D] {
+    assert(D >= 5 && D <= 8)
+    let tiles: usize = 1 << (D-5)
+    var columns: [usize; D] = [0; D]
+    var i: usize = 0
+    while i < D {
+        let p: usize = 1 << i
+        let slot = if striped { p } else { (p%32)*tiles + p/32 }
+        columns[i] = slot%tiles + (slot/tiles)*32768
+        i += 1
+    }
+    columns
+}
+
+const INPUT4: [usize; 7] = input_basis<7>(true)
+const INPUT8: [usize; 8] = input_basis<8>(true)
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn stripe_column(_ tiles: u32, _ bit: u32) -> u32 {
+    assert(tiles == 4 || tiles == 8)
+    let column = if tiles == 4 { INPUT4[bit as usize] } else { INPUT8[bit as usize] }
+    column.downcast_truncate()
+}
+
+fn check_loads<const D: usize>(_ striped: [usize; D]) {
+    let direct = input_basis<D>(false)
+    let tiles: usize = 1 << (D-5)
+    for i in 0..32*tiles {
+        let local = (i%32)*tiles + i/32
+        let word = structure::exchange::apply_bits<D>(striped, local)
+        assert(word == structure::exchange::apply_bits<D>(direct, i))
+        assert(word == (i%32)*32768+i/32)
+    }
+}
+#[test]
+fn subgroup_loads() {
+    check_loads<7>(INPUT4)
+    check_loads<8>(INPUT8)
+}

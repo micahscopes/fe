@@ -802,3 +802,84 @@ table. The upstream narrow CUDA model counts 48234496 data products,
 7340032 root updates and 2223608 partial root products. These counts
 exclude setup, representation conversions, reduction internals and
 address arithmetic. They cannot predict issue counts or elapsed time.
+
+### Grouping, staging and round specialization
+
+Fe CTFE derives the input basis for four or eight subgroups. The
+diagnostic checks every address, then optionally stages four words per
+invocation through shared memory. The 32-lane stripe touches eight or
+four aligned 32-byte sectors for one input load, respectively. Direct
+subgroup loads touch 32. This is a count of distinct addresses at that
+granularity. No memory transaction counters were collected.
+
+Use the route_probe and spv_probe build above. Set DIR to an unmodified
+shader export, WASM to the compact module, BENCH to the diagnostic,
+CUDA to the upstream sppark executable and LOGS to an empty directory.
+Use the same RTX 5090 throughout. From compact, in Bash, run
+
+```bash
+set -e
+run_series() {
+    local series=$1 i=0 mode
+    shift
+    for mode in "$@"; do
+        i=$((i+1))
+        if [[ $mode == cuda ]]; then
+            gpu-run -- "$CUDA"
+        else
+            gpu-run -- "$BENCH" "$LOGS/$mode" native poll placed-auto fe
+        fi >"$LOGS/$series-$i-$mode.log" 2>"$LOGS/$series-$i-$mode.err"
+    done
+}
+mkdir -p "$LOGS/rankgpu"
+cp "$DIR"/*.wgsl "$LOGS/rankgpu/"
+for mode in direct4 stripe4 direct8 stripe8; do
+    node route_probe.mjs "$WASM" "$DIR" "$LOGS/$mode" "$mode"
+    node route_probe.mjs "$WASM" "$DIR" "$LOGS/unroll$mode" "$mode" unroll
+done
+node route_probe.mjs "$WASM" "$DIR" "$LOGS/unrollshared" shared unroll
+run_series stripe rankgpu direct4 stripe4 direct8 stripe8 stripe8 direct8 stripe4 direct4 rankgpu
+run_series rounds rankgpu unrolldirect4 unrollstripe4 unrolldirect8 unrollstripe8 unrollstripe8 unrolldirect8 unrollstripe4 unrolldirect4 rankgpu
+run_series sharedrounds rankgpu unrollshared unrolldirect4 unrolldirect4 unrollshared rankgpu
+run_series routehold cuda unrolldirect8 rankgpu rankgpu unrolldirect8 cuda
+python3 route_report.py "$LOGS"
+```
+
+Each cell is the pooled GPU median in microseconds for 20 measured 4M
+transforms. Blocks reverse order. Independent jobs sometimes interleaved
+on the shared device. All Fe blocks passed the dense geometric check.
+The upstream control and Fe both checked a perturbed warmup and every
+coefficient of each timed all-ones input.
+
+| Layout | Loop | Seven explicit rounds |
+|---|---:|---:|
+| Four subgroups, direct | 280.352 | 230.192 |
+| Four subgroups, staged | 285.632 | 234.240 |
+| Eight subgroups, direct | 277.120 | 219.072 |
+| Eight subgroups, staged | 283.456 | 223.728 |
+| Original shared exchange, separate matched series | 257.168 | 220.464 |
+
+Staging cost more in each matched pair. The original shared path
+keeps both barriers per round. Specializing only its phase index
+captured most of the improvement. A shader listing alone cannot
+identify which driver optimizations caused that change.
+
+| Fresh comparison | GPU µs | Host ms including transfers |
+|---|---:|---:|
+| Original shared path | 257.312 | 12.314 |
+| Eight subgroups, direct, unrolled | 219.520 | 12.866 |
+| Upstream sppark NN | 59.552 | 7.298 |
+
+Keep device and host conclusions separate. The subgroup diagnostic
+is 3.69 times the CUDA device time. It did not improve the host median.
+The subgroup adapter remains an experiment with a different geometry
+from the original Fe-selected four tiles. Its masks and striped address
+maps come from Fe. The diagnostic chooses the geometry and unrolling.
+The native product experiment still uses SPIR-V substitution.
+
+The checked WGSL emitter also accepts RoundForm::Unrolled for the
+original shared exchange. Its default is Loop. Both use the same
+authorized lane and the same placement, barriers, status and guards.
+The shapes_matrix test exports unrolled-COUNT-START.wgsl alongside
+placed-COUNT-START.wgsl. The wrapper expansion needs no subgroup
+features and can be compared byte for byte to the shared control.
