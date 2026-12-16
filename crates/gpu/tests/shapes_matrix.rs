@@ -516,6 +516,17 @@ fn cooperative_tile() {
     let large = find_func(&db, ingot.root_mod(&db), "large_round").unwrap();
     let cached22 = lower_table_exchange(&db, large, 22).unwrap();
     common::naga_roundtrip(&cached22).unwrap();
+    for width in [2, 4, 8] {
+        let striped = fe_gpu::lower::lower_striped_exchange(&db, large, 22, width, 512).unwrap();
+        common::naga_roundtrip(&striped).unwrap();
+        if let Some(dir) = std::env::var_os("FE_GPU_OUT_DIR") {
+            std::fs::write(
+                PathBuf::from(dir).join(format!("striped{width}.wgsl")),
+                striped,
+            )
+            .unwrap();
+        }
+    }
     let lowered = lower_function(&db, bush).unwrap();
     let digit = |depth| fe_gpu::wgsl::print_digit_exchange(&lowered.module, lowered.root, depth);
     assert!(digit(6).is_err() && digit(23).is_err());
@@ -591,6 +602,12 @@ fn cooperative_tile() {
 fn cooperative_faults() {
     let source = r#"
 use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
+pub fn isolated(_ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ a: u32, _ b: u32) -> [u32; 4]
+    uses (data: ReadBuffer<2, u32>) {
+    let bad = data.load(1)
+    assert(group != bad || step != 3 || lane != 37)
+    [a, b, 2*lane, 2*lane+1]
+}
 pub fn wrong_slot() uses (data: ReadBuffer<3, u32>) {}
 pub fn writable() uses (data: mut WriteBuffer<2, u32>) {}
 pub fn device_id() uses (data: ReadBuffer<2, u32>, at: Invocation) {}
@@ -605,6 +622,38 @@ pub fn early(_ step: u32, _ lane: u32, _ a: u32, _ b: u32) -> [u32; 4] {
 }
 "#;
     common::with_source("exchange.fe", source, Target::Gpu, |db, top| {
+        let f = find_func(db, top, "isolated").unwrap();
+        let emit =
+            |depth, tiles, limit| fe_gpu::lower::lower_striped_exchange(db, f, depth, tiles, limit);
+        for (depth, tiles, limit) in [
+            (7, 2, 128),
+            (9, 0, 256),
+            (9, 3, 256),
+            (10, 8, 256),
+            (9, 4, 255),
+            (12, 16, 1024),
+        ] {
+            assert!(emit(depth, tiles, limit).is_err());
+        }
+        let shader = emit(9, 4, 256).unwrap();
+        common::naga_roundtrip(&shader).unwrap();
+        for bad in 0..4 {
+            let buffers = BTreeMap::from([
+                (0, (0..512).collect()),
+                (1, vec![POISON; 512]),
+                (2, vec![2, bad]),
+            ]);
+            let run = device::run_stage(&shader, &buffers, 1, 1, true);
+            assert_eq!(run.status, Some(FaultKind::AssertFailed.code()));
+            for (i, value) in run.output.iter().enumerate() {
+                let expected = if i as u32 % 4 == bad {
+                    POISON
+                } else {
+                    i as u32
+                };
+                assert_eq!(*value, expected, "tile {bad}, index {i}");
+            }
+        }
         for name in ["wrong_slot", "writable", "device_id"] {
             let f = find_func(db, top, name).unwrap();
             let err = fe_gpu::lower::lower_table_exchange(db, f, 16).unwrap_err();

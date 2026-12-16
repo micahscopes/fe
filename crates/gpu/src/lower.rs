@@ -275,13 +275,33 @@ pub fn lower_table_exchange<'db>(
     func: Func<'db>,
     depth: u32,
 ) -> Result<String, LowerDiag> {
+    lower_striped_exchange(db, func, depth, 1, 64)
+}
+
+/// Interleave 1, 2, 4 or 8 logical tiles in a physical workgroup.
+/// Supply the lesser of the enabled X-axis and workgroup invocation
+/// limits. Dispatch 2^(depth-7) / tiles workgroups along X. Scratch
+/// stays below the WebGPU baseline even at eight tiles.
+pub fn lower_striped_exchange<'db>(
+    db: &'db dyn SpannedHirAnalysisDb,
+    func: Func<'db>,
+    depth: u32,
+    tiles: u32,
+    max_threads: u32,
+) -> Result<String, LowerDiag> {
+    if tiles > max_threads / 64 {
+        return Err(LowerDiag {
+            function: func_name(db, func),
+            message: "exchange exceeds enabled workgroup limits".into(),
+        });
+    }
     let lowered = lower_root(db, func, Options::default(), true)?;
-    crate::wgsl::print_table_exchange(&lowered.module, lowered.root, depth).map_err(|error| {
-        LowerDiag {
+    crate::wgsl::print_table_exchange(&lowered.module, lowered.root, depth, tiles).map_err(
+        |error| LowerDiag {
             function: func_name(db, func),
             message: error.to_string(),
-        }
-    })
+        },
+    )
 }
 
 fn lower_root<'db>(
