@@ -86,12 +86,17 @@ async function runProfiles(assets,options) {
     async function execute(){
         live()
         const U=GPUBufferUsage, guard=0xdeadbeef
-        const compile=code=>host.GPUDevice_createComputePipelineAsync(device,{layout:'auto',
-            compute:{module:host.GPUDevice_createShaderModule(device,{code}),entryPoint:'main'}})
-        const bind=(pipeline,group,buffers)=>host.GPUDevice_createBindGroup(device,{
-            layout:host.GPUComputePipeline_getBindGroupLayout(pipeline,group),
-            entries:buffers.map((buffer,binding)=>({binding,resource:{buffer}}))
-        })
+        const compile=code=>{
+            const shader=host.GPUDevice_createShaderModule(device,host.GPUShaderModuleDescriptor_make_code(code))
+            const stage=host.GPUProgrammableStage_make_module_entryPoint(shader,'main')
+            return host.GPUDevice_createComputePipelineAsync(device,
+                host.GPUComputePipelineDescriptor_make_layout_compute('auto',stage))
+        }
+        const bind=(pipeline,group,buffers)=>host.GPUDevice_createBindGroup(device,
+            host.GPUBindGroupDescriptor_make_layout_entries(
+                host.GPUComputePipeline_getBindGroupLayout(pipeline,group),
+                buffers.map((buffer,binding)=>host.GPUBindGroupEntry_make_binding_resource(
+                    binding,host.GPUBufferBinding_make_buffer(buffer)))))
         const budget=3*1024*1024
         const setup={}
         words=[]
@@ -168,7 +173,7 @@ async function runProfiles(assets,options) {
                 const allowed=slot===5?U.MAP_READ|U.COPY_DST:U.STORAGE|U.COPY_DST|(slot===1?0:U.COPY_SRC)
                 if(slot!==arena.length||!bytes||bytes%4||bytes>size+8||usage!==allowed)
                     throw Error('Invalid allocation.')
-                arena.push(host.GPUDevice_createBuffer(device,{size:bytes,usage}))
+                arena.push(host.GPUDevice_createBuffer(device,host.GPUBufferDescriptor_make_size_usage(bytes,usage)))
             }
             const [status,config,params,first,second,read]=arena
             const buffers=[first,second]

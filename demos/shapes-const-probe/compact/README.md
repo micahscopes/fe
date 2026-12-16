@@ -293,11 +293,11 @@ eight words in order: first layer, width, pipeline, workgroup count, source,
 destination, radix and publication. A publication of 1 means the first-layer
 snapshot and 2 means the final transform. Zero keeps the value private.
 
-The preview uses the [generated WebGPU method and getter table](../../webidl-catalog/README.md)
+The preview uses the [generated WebGPU bindings](../../webidl-catalog/README.md)
 directly. Packaging checks the table against the methods requested by
 launch.js. Fe supplies three inputs, controls the command stream and
-checks readbacks before navigation. The JavaScript client still constructs
-dictionaries and awaits replies. This diagnostic
+checks readbacks before navigation. The JavaScript client still selects
+descriptor arguments and awaits replies. This diagnostic
 does not implement the full shared protocol. Keep it out of Orbit.
 
 On a secure test page call checkPreview(html) and checkRefusal(html) from

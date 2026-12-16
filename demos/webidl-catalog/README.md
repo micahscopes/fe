@@ -68,7 +68,9 @@ absolute demos/shapes-const-probe/compact directory.
 
 ```sh
 export LC_ALL=C
-for i in Navigator GPU GPUAdapter GPUDevice GPUDeviceLostInfo GPUQueue GPUBuffer GPUComputePipeline GPUCommandEncoder GPUComputePassEncoder
+for i in Navigator GPU GPUAdapter GPUDevice GPUDeviceLostInfo GPUQueue GPUBuffer GPUComputePipeline GPUCommandEncoder GPUComputePassEncoder \
+    GPUBufferDescriptor GPUBindGroupDescriptor GPUBindGroupEntry GPUBufferBinding \
+    GPUShaderModuleDescriptor GPUComputePipelineDescriptor GPUProgrammableStage
 do
     ./catalog --surface "$i" idl/*.idl >"$i.tsv" || exit 1
 done
@@ -77,13 +79,27 @@ cmp gpu-host.js "$COMPACT/gpu-host.js"
 ```
 
 Fe resolves member spans. WebIDL2 decodes signatures. The generator reads
-explicit host calls in launch.js, writes the 25 method wrappers and five readonly getters
+explicit host calls in launch.js, writes the 25 methods, five getters and seven dictionary constructors
 and records their overloads in gpu-host.js.json. The standard preview
 bundles the checked-in gpu-host.js directly. No client rewriting occurs.
 Removing the binding mixin from the compute pass surface must fail
 generation at setBindGroup.
-Browser overload conversion and exception handling still apply. The client still
-constructs dictionaries and sequences asynchronous replies.
+Browser overload conversion and exception handling still apply. Dictionary projections list fields in argument order. Inherited required
+fields must be present. Optional fields absent from the projection keep
+browser defaults. WebIDL2 still parses each member and the JavaScript
+client still chooses arguments and sequences asynchronous replies.
+
+Check a missing inherited field from the catalog output directory.
+
+```sh
+sed 's/GPUComputePipelineDescriptor_make_layout_compute/GPUComputePipelineDescriptor_make_compute/' \
+    "$COMPACT/launch.js" >missing.js
+if node "$SRC/preview-host.mjs" missing.js rejected.js package/dist/webidl2.js 2>missing.log
+then
+    exit 1
+fi
+grep 'missing GPUComputePipelineDescriptor.layout' missing.log
+```
 
 Load compact/check-preview.js in a secure WebGPU browser context and pass
 the hosted HTML string to checkPreview and checkCatalogHost separately.

@@ -156,7 +156,7 @@ async function tracePreview(html) {
         if (html.split(needle).length!==2) throw Error('missing or ambiguous trace point '+needle)
         html=html.replace(needle,()=>replacement)
     }
-    inject('const bind=(pipeline,group,buffers)=>host.GPUDevice_createBindGroup(device,{',
+    inject('const bind=(pipeline,group,buffers)=>host.GPUDevice_createBindGroup(device,',
         `const bound=new WeakMap(), writes=new WeakMap()
         const write=host.GPUDevice_get_queue(device).writeBuffer.bind(host.GPUDevice_get_queue(device))
         const observe=(buffer,offset,data)=>{
@@ -171,7 +171,7 @@ async function tracePreview(html) {
             bound.set(group,desc.entries.map(e=>e.resource.buffer))
             return group
         }
-        const bind=(pipeline,group,buffers)=>track({`)
+        const bind=(pipeline,group,buffers)=>track(`)
     inject('host.GPUQueue_writeBuffer(host.GPUDevice_get_queue(device),buffer,offset,data)',
         '{sent.push([arena.indexOf(buffer),offset,data.byteLength,data.length===1?data[0]:null]);observe(buffer,offset,data)}')
     inject('const steps=[]','const steps=[], sent=[]')
@@ -433,10 +433,10 @@ async function checkRelease(html) {
     return results
 }
 
-// Instrument only the generated method wrappers in a disposable frame.
+// Instrument only the generated wrappers in a disposable frame.
 async function checkCatalogHost(html){
     const instrumented=html.replace('const host={','window.hits={};const host={')
-        .replace(/((?:GPU|Navigator)\w+):\(self,\.\.\.args\)=>\{/g,'$&window.hits.$1=(window.hits.$1||0)+1;')
+        .replace(/((?:GPU|Navigator)\w+):\((?:self,)?\.\.\.args\)=>\{/g,'$&window.hits.$1=(window.hits.$1||0)+1;')
     const frame=document.createElement('iframe')
     try {
         frame.srcdoc=instrumented
@@ -449,7 +449,8 @@ async function checkCatalogHost(html){
                 throw Error(doc.querySelector('#status').textContent)
         }
         const hits=frame.contentWindow.hits
-        if(!frame.contentDocument.querySelector('footer')||Object.keys(hits).length!==29||
+        if(!frame.contentDocument.querySelector('footer')||Object.keys(hits).length!==36||
+           hits.GPUBufferDescriptor_make_size_usage!==30||hits.GPUComputePipelineDescriptor_make_layout_compute!==4||
            hits.Navigator_get_gpu!==1||hits.GPUDevice_get_lost!==1||
            hits.GPUBuffer_get_size!==396||!hits.GPUDevice_get_queue||
            hits.GPUQueue_submit!==86||hits.GPUComputePassEncoder_dispatchWorkgroups!==86||

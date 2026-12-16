@@ -7,8 +7,8 @@ GPUDeviceLostInfo_get_message:(self,...args)=>{if(args.length)throw Error("arity
 GPUDevice_pushErrorScope:(self,...args)=>{if(!(args.length>=1&&args.length<=1))throw Error("arity GPUDevice_pushErrorScope");return Reflect.apply(GPUDevice.prototype.pushErrorScope,self,args)},
 GPUDevice_popErrorScope:(self,...args)=>{if(!(args.length>=0&&args.length<=0))throw Error("arity GPUDevice_popErrorScope");return Reflect.apply(GPUDevice.prototype.popErrorScope,self,args)},
 GPUDevice_destroy:(self,...args)=>{if(!(args.length>=0&&args.length<=0))throw Error("arity GPUDevice_destroy");return Reflect.apply(GPUDevice.prototype.destroy,self,args)},
-GPUDevice_createComputePipelineAsync:(self,...args)=>{if(!(args.length>=1&&args.length<=1))throw Error("arity GPUDevice_createComputePipelineAsync");return Reflect.apply(GPUDevice.prototype.createComputePipelineAsync,self,args)},
 GPUDevice_createShaderModule:(self,...args)=>{if(!(args.length>=1&&args.length<=1))throw Error("arity GPUDevice_createShaderModule");return Reflect.apply(GPUDevice.prototype.createShaderModule,self,args)},
+GPUDevice_createComputePipelineAsync:(self,...args)=>{if(!(args.length>=1&&args.length<=1))throw Error("arity GPUDevice_createComputePipelineAsync");return Reflect.apply(GPUDevice.prototype.createComputePipelineAsync,self,args)},
 GPUDevice_createBindGroup:(self,...args)=>{if(!(args.length>=1&&args.length<=1))throw Error("arity GPUDevice_createBindGroup");return Reflect.apply(GPUDevice.prototype.createBindGroup,self,args)},
 GPUComputePipeline_getBindGroupLayout:(self,...args)=>{if(!(args.length>=1&&args.length<=1))throw Error("arity GPUComputePipeline_getBindGroupLayout");return Reflect.apply(GPUComputePipeline.prototype.getBindGroupLayout,self,args)},
 GPUBuffer_destroy:(self,...args)=>{if(!(args.length>=0&&args.length<=0))throw Error("arity GPUBuffer_destroy");return Reflect.apply(GPUBuffer.prototype.destroy,self,args)},
@@ -28,4 +28,11 @@ GPUCommandEncoder_finish:(self,...args)=>{if(!(args.length>=0&&args.length<=1))t
 GPUBuffer_mapAsync:(self,...args)=>{if(!(args.length>=1&&args.length<=3))throw Error("arity GPUBuffer_mapAsync");return Reflect.apply(GPUBuffer.prototype.mapAsync,self,args)},
 GPUBuffer_getMappedRange:(self,...args)=>{if(!(args.length>=0&&args.length<=2))throw Error("arity GPUBuffer_getMappedRange");return Reflect.apply(GPUBuffer.prototype.getMappedRange,self,args)},
 GPUBuffer_unmap:(self,...args)=>{if(!(args.length>=0&&args.length<=0))throw Error("arity GPUBuffer_unmap");return Reflect.apply(GPUBuffer.prototype.unmap,self,args)},
-GPUQueue_writeBuffer:(self,...args)=>{if(!(args.length>=3&&args.length<=5))throw Error("arity GPUQueue_writeBuffer");return Reflect.apply(GPUQueue.prototype.writeBuffer,self,args)}}
+GPUQueue_writeBuffer:(self,...args)=>{if(!(args.length>=3&&args.length<=5))throw Error("arity GPUQueue_writeBuffer");return Reflect.apply(GPUQueue.prototype.writeBuffer,self,args)},
+GPUShaderModuleDescriptor_make_code:(...args)=>{if(args.length!==1)throw Error("arity GPUShaderModuleDescriptor_make_code");return {["code"]:args[0]}},
+GPUProgrammableStage_make_module_entryPoint:(...args)=>{if(args.length!==2)throw Error("arity GPUProgrammableStage_make_module_entryPoint");return {["module"]:args[0],["entryPoint"]:args[1]}},
+GPUComputePipelineDescriptor_make_layout_compute:(...args)=>{if(args.length!==2)throw Error("arity GPUComputePipelineDescriptor_make_layout_compute");return {["layout"]:args[0],["compute"]:args[1]}},
+GPUBindGroupDescriptor_make_layout_entries:(...args)=>{if(args.length!==2)throw Error("arity GPUBindGroupDescriptor_make_layout_entries");return {["layout"]:args[0],["entries"]:args[1]}},
+GPUBindGroupEntry_make_binding_resource:(...args)=>{if(args.length!==2)throw Error("arity GPUBindGroupEntry_make_binding_resource");return {["binding"]:args[0],["resource"]:args[1]}},
+GPUBufferBinding_make_buffer:(...args)=>{if(args.length!==1)throw Error("arity GPUBufferBinding_make_buffer");return {["buffer"]:args[0]}},
+GPUBufferDescriptor_make_size_usage:(...args)=>{if(args.length!==2)throw Error("arity GPUBufferDescriptor_make_size_usage");return {["size"]:args[0],["usage"]:args[1]}}}

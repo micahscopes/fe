@@ -52,7 +52,7 @@ if(!cached.includes('@workgroup_size('+64*tiles+')'))throw Error('Wrong tile sha
 const inputs={base:artifact('b65536.wgsl').toString(),cached,winner:artifact('win65536.wgsl').toString(),tile:artifact('cachedWin.wgsl').toString(),wasm:bytes.toString('base64')}
 const host=local('gpu-host.js'),client=local('launch.js')
 const requested=new Set(Array.from(client.matchAll(/\bhost\.(\w+)\(/g), m=>m[1]))
-const provided=new Set(Array.from(host.matchAll(/((?:GPU|Navigator)\w+):\(self,/g), m=>m[1]))
+const provided=new Set(Array.from(host.matchAll(/((?:GPU|Navigator)\w+):\((?:self,)?\.\.\.args/g), m=>m[1]))
 if(!requested.size||requested.size!==provided.size||[...requested].some(name=>!provided.has(name)))
     throw Error('Regenerate the WebGPU host for this client')
 const script=[browser,host,client,'const assets='+JSON.stringify(inputs),local('preview.js')].join('\n')
