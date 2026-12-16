@@ -9,8 +9,14 @@ fn fixed_add() {
     common::with_fixture("fixed_add.fe", |db, top_mod| {
         let f = common::find_func(db, top_mod, "fixed_add").expect("fixed_add");
         for options in [
-            Options { forward_temps: true, simplify: true },
-            Options { forward_temps: false, simplify: false },
+            Options {
+                forward_temps: true,
+                simplify: true,
+            },
+            Options {
+                forward_temps: false,
+                simplify: false,
+            },
         ] {
             let lowered = lower_function_with(db, f, options).unwrap_or_else(|e| panic!("{e}"));
             let mut n = 0;
@@ -27,7 +33,11 @@ fn fixed_add() {
             }
             eprintln!("fixed_add {options:?}: {n} cases ok");
             let (own, naga_text) = common::wgsl_roundtrip(&lowered.module);
-            eprintln!("fixed_add {options:?}: own={} naga={}", own.len(), naga_text.len());
+            eprintln!(
+                "fixed_add {options:?}: own={} naga={}",
+                own.len(),
+                naga_text.len()
+            );
         }
     });
 }

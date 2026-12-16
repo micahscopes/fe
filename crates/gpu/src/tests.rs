@@ -38,7 +38,8 @@ fn gt(a: Expr, b: Expr) -> Expr {
 
 /// Parse and validate WGSL with naga; returns naga's rewriting.
 fn naga_roundtrip(src: &str) -> Result<String, String> {
-    let module = naga::front::wgsl::parse_str(src).map_err(|e| format!("{}\n{src}", e.emit_to_string(src)))?;
+    let module = naga::front::wgsl::parse_str(src)
+        .map_err(|e| format!("{}\n{src}", e.emit_to_string(src)))?;
     let info = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::empty(),
@@ -69,7 +70,12 @@ fn br(cond: Expr, a: usize, b: usize) -> Term {
 }
 
 /// Run a block graph directly.
-fn run_cfg(module: &Module, fid: FuncId, cfg: &Cfg, args: Vec<Val>) -> Result<Option<Val>, EvalError> {
+fn run_cfg(
+    module: &Module,
+    fid: FuncId,
+    cfg: &Cfg,
+    args: Vec<Val>,
+) -> Result<Option<Val>, EvalError> {
     let mut s = Session::new(module, fid, args);
     let mut b = cfg.entry;
     for _ in 0..100_000 {
@@ -110,7 +116,9 @@ struct Case {
 /// Structure `cfg` as the body of `fn f(x: u32, y: u32) -> u32` with `nlocals` u32 locals,
 /// check it against the graph on `inputs`, and validate the printed WGSL.
 fn check_cfg(name: &str, nlocals: usize, cfg: Cfg, inputs: &[(u32, u32)]) -> Case {
-    let mut locals: Vec<LocalDecl> = (0..nlocals).map(|i| local(&format!("v{i}"), Ty::U32)).collect();
+    let mut locals: Vec<LocalDecl> = (0..nlocals)
+        .map(|i| local(&format!("v{i}"), Ty::U32))
+        .collect();
     let (body, stats) = structure(name, &cfg, &mut locals).expect("structure");
     let mut module = Module::default();
     let fid = module.add_function(Function {
@@ -135,7 +143,11 @@ fn check_cfg(name: &str, nlocals: usize, cfg: Cfg, inputs: &[(u32, u32)]) -> Cas
         let args = vec![Val::U32(x), Val::U32(y)];
         let want = run_cfg(&module, fid, &cfg, args.clone()).expect("graph run");
         let got = run(&module, fid, args).expect("gir run").ret;
-        assert_eq!(want, got, "{name}: x={x} y={y}\n{:#?}", module.functions[fid].body);
+        assert_eq!(
+            want, got,
+            "{name}: x={x} y={y}\n{:#?}",
+            module.functions[fid].body
+        );
     }
     let wgsl = print_module(&module).expect("print");
     if std::env::var_os("GIR_DUMP").is_some() {
@@ -358,7 +370,10 @@ fn break_from_block_inside_loop_uses_a_flag() {
         ],
     });
     for x in 0..5 {
-        assert_eq!(run(&m, f, vec![Val::U32(x)]).unwrap().ret, Some(Val::U32(x)));
+        assert_eq!(
+            run(&m, f, vec![Val::U32(x)]).unwrap().ret,
+            Some(Val::U32(x))
+        );
     }
     let (text, stats) = crate::wgsl::print_module_with_stats(&m).unwrap();
     assert_eq!(stats.flag_exits, 1, "{text}");
@@ -376,7 +391,11 @@ fn call(func: FuncId, args: Vec<Expr>) -> Expr {
 /// `pure` calls nothing that can fault.
 fn fault_module() -> (Module, [FuncId; 4]) {
     let mut m = Module::default();
-    let param = |name: &str| Param { name: name.into(), ty: Ty::U32, by_ref: false };
+    let param = |name: &str| Param {
+        name: name.into(),
+        ty: Ty::U32,
+        by_ref: false,
+    };
     let inner = m.add_function(Function {
         name: "inner".into(),
         params: vec![param("x")],
@@ -399,7 +418,11 @@ fn fault_module() -> (Module, [FuncId; 4]) {
         body: vec![
             Stmt::Loop {
                 body: vec![
-                    Stmt::If { cond: Expr::bin(BinOp::Ge, l(1), c(3)), then: vec![Stmt::Break], els: vec![] },
+                    Stmt::If {
+                        cond: Expr::bin(BinOp::Ge, l(1), c(3)),
+                        then: vec![Stmt::Break],
+                        els: vec![],
+                    },
                     set(0, call(inner, vec![Expr::bin(BinOp::Sub, p(0), l(1))])),
                     set(1, add(l(1), c(1))),
                 ],
@@ -417,7 +440,10 @@ fn fault_module() -> (Module, [FuncId; 4]) {
         params: vec![],
         ret: None,
         locals: vec![],
-        body: vec![Stmt::Call { func: outer, args: vec![Arg::Value(c(7))] }],
+        body: vec![Stmt::Call {
+            func: outer,
+            args: vec![Arg::Value(c(7))],
+        }],
     });
     let pure = m.add_function(Function {
         name: "pure".into(),
@@ -433,11 +459,23 @@ fn fault_module() -> (Module, [FuncId; 4]) {
 fn fault_is_a_result_of_the_interpreter() {
     let (m, [inner, outer, _, _]) = fault_module();
     assert!(m.has_fault());
-    assert_eq!(run(&m, inner, vec![Val::U32(3)]).unwrap().ret, Some(Val::U32(3)));
-    assert_eq!(run(&m, inner, vec![Val::U32(0)]), Err(EvalError::Fault(0x12)));
+    assert_eq!(
+        run(&m, inner, vec![Val::U32(3)]).unwrap().ret,
+        Some(Val::U32(3))
+    );
+    assert_eq!(
+        run(&m, inner, vec![Val::U32(0)]),
+        Err(EvalError::Fault(0x12))
+    );
     // `outer(5)` calls `inner(5)`, `inner(4)`, `inner(3)`; `outer(2)` reaches `inner(0)` in the loop.
-    assert_eq!(run(&m, outer, vec![Val::U32(5)]).unwrap().ret, Some(Val::U32(3)));
-    assert_eq!(run(&m, outer, vec![Val::U32(2)]), Err(EvalError::Fault(0x12)));
+    assert_eq!(
+        run(&m, outer, vec![Val::U32(5)]).unwrap().ret,
+        Some(Val::U32(3))
+    );
+    assert_eq!(
+        run(&m, outer, vec![Val::U32(2)]),
+        Err(EvalError::Fault(0x12))
+    );
 }
 
 #[test]
@@ -452,7 +490,11 @@ fn printer_propagates_faults_through_calls_and_loops() {
     // A condition that calls `inner` is stored and tested before the branch.
     assert!(text.contains("let cond = "), "{text}");
     // The function that cannot fault has no test: its text is the four lines of its body.
-    let pure_fn = text.split("fn pure_(").nth(1).or_else(|| text.split("fn pure(").nth(1)).unwrap();
+    let pure_fn = text
+        .split("fn pure_(")
+        .nth(1)
+        .or_else(|| text.split("fn pure(").nth(1))
+        .unwrap();
     assert!(!pure_fn.contains("fault"), "{text}");
 }
 
@@ -618,20 +660,20 @@ fn nested_loops_with_inner_return() {
         entry: 0,
         blocks: vec![
             blk(vec![set(0, c(0)), set(2, c(0))], Term::Goto(1)), // 0: init
-            blk(vec![], br(lt(l(0), c(3)), 2, 7)),                  // 1: outer header
-            blk(vec![set(1, c(0))], Term::Goto(3)),                 // 2: j = 0
-            blk(vec![], br(lt(l(1), c(3)), 4, 6)),                  // 3: inner header
+            blk(vec![], br(lt(l(0), c(3)), 2, 7)),                // 1: outer header
+            blk(vec![set(1, c(0))], Term::Goto(3)),               // 2: j = 0
+            blk(vec![], br(lt(l(1), c(3)), 4, 6)),                // 3: inner header
             blk(
                 vec![],
                 br(eq(Expr::bin(BinOp::Mul, l(0), l(1)), p(0)), 8, 5),
             ), // 4
-            blk(vec![set(1, add(l(1), c(1)))], Term::Goto(3)),      // 5: j += 1
+            blk(vec![set(1, add(l(1), c(1)))], Term::Goto(3)),    // 5: j += 1
             blk(
                 vec![set(0, add(l(0), c(1))), set(2, add(l(2), c(1)))],
                 Term::Goto(1),
             ), // 6: i += 1
-            blk(vec![], Term::Return(Some(add(l(2), p(1))))),       // 7: exit
-            blk(vec![], Term::Return(Some(add(c(100), l(0))))),     // 8: return in the inner loop
+            blk(vec![], Term::Return(Some(add(l(2), p(1))))),     // 7: exit
+            blk(vec![], Term::Return(Some(add(c(100), l(0))))),   // 8: return in the inner loop
         ],
     };
     let case = check_cfg("nested_loops", 3, cfg, &inputs());
@@ -684,12 +726,12 @@ fn loop_with_two_exits_needs_one_flag() {
         entry: 0,
         blocks: vec![
             blk(vec![set(0, c(0)), set(1, c(0))], br(lt(p(0), c(8)), 1, 5)),
-            blk(vec![], br(lt(l(0), p(0)), 2, 4)),       // 1: header
-            blk(vec![], br(eq(l(0), c(5)), 6, 3)),       // 2: break to merge
+            blk(vec![], br(lt(l(0), p(0)), 2, 4)), // 1: header
+            blk(vec![], br(eq(l(0), c(5)), 6, 3)), // 2: break to merge
             blk(vec![set(0, add(l(0), c(1)))], Term::Goto(1)), // 3
             blk(vec![set(1, add(l(0), c(1000)))], Term::Goto(7)), // 4: after the loop
-            blk(vec![set(1, c(77))], Term::Goto(7)),     // 5
-            blk(vec![set(1, c(5))], Term::Goto(7)),      // 6: the early exit
+            blk(vec![set(1, c(77))], Term::Goto(7)), // 5
+            blk(vec![set(1, c(5))], Term::Goto(7)), // 6: the early exit
             blk(vec![], Term::Return(Some(add(l(1), p(1))))), // 7: merge
         ],
     };
@@ -754,7 +796,10 @@ fn every_reachable_block_appears_once_in_a_larger_graph() {
         blocks: vec![
             blk(vec![set(0, c(0)), set(1, c(0))], Term::Goto(1)),
             blk(vec![], br(lt(l(0), c(6)), 2, 8)),
-            blk(vec![], br(eq(Expr::bin(BinOp::And, l(0), c(1)), c(0)), 3, 4)),
+            blk(
+                vec![],
+                br(eq(Expr::bin(BinOp::And, l(0), c(1)), c(0)), 3, 4),
+            ),
             blk(vec![set(1, add(l(1), c(2)))], Term::Goto(5)),
             blk(vec![set(1, add(l(1), c(3)))], Term::Goto(5)),
             blk(vec![], br(gt(l(1), add(p(0), c(8))), 7, 6)),
@@ -800,13 +845,19 @@ fn literal_table_projection_respects_guards_and_writes() {
         ];
         let place = Place::local(0).index(l(1));
         if write {
-            body.push(Stmt::Assign { place: place.clone(), value: c(41) });
+            body.push(Stmt::Assign {
+                place: place.clone(),
+                value: c(41),
+            });
         }
         body.push(Stmt::Return(Some(Expr::read(place))));
         let f = m.add_function(Function {
             name: "row".into(),
             params: vec![],
-            locals: vec![local("table", Ty::array(Ty::U32, 4)), local("index", Ty::U32)],
+            locals: vec![
+                local("table", Ty::array(Ty::U32, 4)),
+                local("index", Ty::U32),
+            ],
             ret: Some(Ty::U32),
             body,
         });
@@ -825,28 +876,40 @@ fn returned_table_argument_stops_at_nested_call() {
     let array = Ty::array(Ty::U32, 2);
     let mutate = m.add_function(Function {
         name: "mutate".into(),
-        params: vec![Param { name: "a".into(), ty: array.clone(), by_ref: true }],
+        params: vec![Param {
+            name: "a".into(),
+            ty: array.clone(),
+            by_ref: true,
+        }],
         ret: Some(Ty::U32),
         locals: vec![],
         body: vec![
-            Stmt::Assign { place: Place::param(0).index(c(1)), value: c(91) },
+            Stmt::Assign {
+                place: Place::param(0).index(c(1)),
+                value: c(91),
+            },
             Stmt::Return(Some(c(0))),
         ],
     });
     let take = m.add_function(Function {
         name: "second".into(),
-        params: ["x", "y"].map(|name| Param {
-            name: name.into(),
-            ty: Ty::U32,
-            by_ref: false,
-        }).to_vec(),
+        params: ["x", "y"]
+            .map(|name| Param {
+                name: name.into(),
+                ty: Ty::U32,
+                by_ref: false,
+            })
+            .to_vec(),
         ret: Some(Ty::U32),
         locals: vec![],
         body: vec![Stmt::Return(Some(p(1)))],
     });
     for nested in [false, true] {
         let first = if nested {
-            Expr::Call { func: mutate, args: vec![Arg::Ref(Place::local(0))] }
+            Expr::Call {
+                func: mutate,
+                args: vec![Arg::Ref(Place::local(0))],
+            }
         } else {
             c(0)
         };
@@ -856,10 +919,19 @@ fn returned_table_argument_stops_at_nested_call() {
             ret: Some(Ty::U32),
             locals: vec![local("a", array.clone())],
             body: vec![
-                set(0, Expr::MakeArray { elem: Ty::U32, items: vec![c(5), c(7)] }),
+                set(
+                    0,
+                    Expr::MakeArray {
+                        elem: Ty::U32,
+                        items: vec![c(5), c(7)],
+                    },
+                ),
                 Stmt::Return(Some(Expr::Call {
                     func: take,
-                    args: vec![Arg::Value(first), Arg::Value(Expr::read(Place::local(0).index(c(1))))],
+                    args: vec![
+                        Arg::Value(first),
+                        Arg::Value(Expr::read(Place::local(0).index(c(1)))),
+                    ],
                 })),
             ],
         });
@@ -904,7 +976,10 @@ fn flattened_transfer_skips_only_the_inner_continuation() {
     assert_eq!(before, Some(Val::U32(42)));
     crate::simplify::simplify_function(&mut m.functions[f]);
     assert_eq!(run(&m, f, vec![]).unwrap().ret, before);
-    assert_eq!(m.functions[f].body, [set(0, c(42)), Stmt::Return(Some(l(0)))]);
+    assert_eq!(
+        m.functions[f].body,
+        [set(0, c(42)), Stmt::Return(Some(l(0)))]
+    );
     assert!(!m.may_fault()[f]);
     naga_roundtrip(&print_module(&m).unwrap()).unwrap();
 }
@@ -914,7 +989,11 @@ fn flattened_transfer_preserves_dynamic_fault_and_loop_targets() {
     let mut m = Module::default();
     let f = m.add_function(Function {
         name: "walk".into(),
-        params: vec![Param { name: "limit".into(), ty: Ty::U32, by_ref: false }],
+        params: vec![Param {
+            name: "limit".into(),
+            ty: Ty::U32,
+            by_ref: false,
+        }],
         ret: Some(Ty::U32),
         locals: vec![local("i", Ty::U32)],
         body: vec![
@@ -928,10 +1007,17 @@ fn flattened_transfer_preserves_dynamic_fault_and_loop_targets() {
                     },
                     Stmt::If {
                         cond: lt(l(0), p(0)),
-                        then: vec![Stmt::Block { body: vec![Stmt::Continue] }, Stmt::Fault(17)],
+                        then: vec![
+                            Stmt::Block {
+                                body: vec![Stmt::Continue],
+                            },
+                            Stmt::Fault(17),
+                        ],
                         els: vec![],
                     },
-                    Stmt::Block { body: vec![Stmt::Break] },
+                    Stmt::Block {
+                        body: vec![Stmt::Break],
+                    },
                     Stmt::Fault(18),
                 ],
             },

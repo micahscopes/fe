@@ -356,7 +356,9 @@ pub fn score() -> u64 { PICK.work }
 "#;
     with_source("schedule_projection.fe", source, Target::Gpu, |db, top| {
         let score = find_func(db, top, "score").unwrap();
-        let err = lower_function(db, score).err().expect("runtime u64 remains unsupported");
+        let err = lower_function(db, score)
+            .err()
+            .expect("runtime u64 remains unsupported");
         assert!(err.message.contains("u64"), "{err}");
         for name in ["staged", "projected"] {
             let f = find_func(db, top, name).unwrap();

@@ -11,8 +11,14 @@ fn orbit_step() {
         let cases = cases();
         let mut escapes = 0;
         for options in [
-            Options { forward_temps: true, simplify: true },
-            Options { forward_temps: false, simplify: false },
+            Options {
+                forward_temps: true,
+                simplify: true,
+            },
+            Options {
+                forward_temps: false,
+                simplify: false,
+            },
         ] {
             let lowered = lower_function_with(db, f, options).unwrap_or_else(|e| panic!("{e}"));
             escapes = 0;
@@ -32,8 +38,15 @@ fn orbit_step() {
                 cases.len()
             );
             let (own, naga_text) = common::wgsl_roundtrip(&lowered.module);
-            eprintln!("orbit_step {options:?}: own={} naga={}", own.len(), naga_text.len());
+            eprintln!(
+                "orbit_step {options:?}: own={} naga={}",
+                own.len(),
+                naga_text.len()
+            );
         }
-        assert!(escapes > 0 && (escapes as usize) < cases.len(), "escape flag is exercised both ways");
+        assert!(
+            escapes > 0 && (escapes as usize) < cases.len(),
+            "escape flag is exercised both ways"
+        );
     });
 }

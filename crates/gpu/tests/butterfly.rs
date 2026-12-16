@@ -10,8 +10,14 @@ fn butterfly() {
         let f = common::find_func(db, top_mod, "butterfly").expect("butterfly");
         let cases = cases();
         for options in [
-            Options { forward_temps: true, simplify: true },
-            Options { forward_temps: false, simplify: false },
+            Options {
+                forward_temps: true,
+                simplify: true,
+            },
+            Options {
+                forward_temps: false,
+                simplify: false,
+            },
         ] {
             let lowered = lower_function_with(db, f, options).unwrap_or_else(|e| panic!("{e}"));
             for case in &cases {
@@ -26,7 +32,11 @@ fn butterfly() {
             }
             eprintln!("butterfly {options:?}: {} cases ok", cases.len());
             let (own, naga_text) = common::wgsl_roundtrip(&lowered.module);
-            eprintln!("butterfly {options:?}: own={} naga={}", own.len(), naga_text.len());
+            eprintln!(
+                "butterfly {options:?}: own={} naga={}",
+                own.len(),
+                naga_text.len()
+            );
         }
     });
 }

@@ -6,7 +6,11 @@ use fe_gpu::interp::{EvalError, run};
 use fe_gpu::lower::{Options, lower_function, lower_function_with};
 
 fn helper(a: u32, b: u32) -> u32 {
-    if a > b { a.wrapping_sub(b) } else { b.wrapping_sub(a) }
+    if a > b {
+        a.wrapping_sub(b)
+    } else {
+        b.wrapping_sub(a)
+    }
 }
 
 fn reference(n: u32, m: u32) -> u32 {
@@ -31,19 +35,34 @@ fn scalar_lowering() {
     common::with_fixture("scalar.fe", |db, top_mod| {
         let f = common::find_func(db, top_mod, "scalar").expect("scalar");
         let mut rng = Rng(0x9E3779B97F4A7C15);
-        let mut cases: Vec<(u32, u32)> = vec![(0, 0), (1, 0), (2, 5), (60, 1), (7, 7), (u32::MAX, 3)];
+        let mut cases: Vec<(u32, u32)> =
+            vec![(0, 0), (1, 0), (2, 5), (60, 1), (7, 7), (u32::MAX, 3)];
         while cases.len() < 100 {
             cases.push((rng.below(64), rng.below(2000)));
         }
         for options in [
-            Options { forward_temps: true, simplify: true },
-            Options { forward_temps: false, simplify: false },
+            Options {
+                forward_temps: true,
+                simplify: true,
+            },
+            Options {
+                forward_temps: false,
+                simplify: false,
+            },
         ] {
             let lowered = lower_function_with(db, f, options).unwrap_or_else(|e| panic!("{e}"));
             for &(n, m) in &cases {
-                let out = run(&lowered.module, lowered.root, vec![Val::U32(n), Val::U32(m)])
-                    .unwrap_or_else(|e| panic!("run failed for n={n} m={m}: {e}"));
-                assert_eq!(out.ret, Some(Val::U32(reference(n, m))), "n={n} m={m} {options:?}");
+                let out = run(
+                    &lowered.module,
+                    lowered.root,
+                    vec![Val::U32(n), Val::U32(m)],
+                )
+                .unwrap_or_else(|e| panic!("run failed for n={n} m={m}: {e}"));
+                assert_eq!(
+                    out.ret,
+                    Some(Val::U32(reference(n, m))),
+                    "n={n} m={m} {options:?}"
+                );
             }
             let (own, naga_text) = common::wgsl_roundtrip(&lowered.module);
             eprintln!("{options:?}: own={} naga={}", own.len(), naga_text.len());
@@ -61,10 +80,19 @@ fn checked_arithmetic_lowers_to_a_fault() {
         let lowered = lower_function(db, f).unwrap_or_else(|e| panic!("{e}"));
         assert!(lowered.module.has_fault());
         assert_eq!(lowered.module.may_fault(), vec![true]);
-        let ok = run(&lowered.module, lowered.root, vec![Val::U32(40), Val::U32(2)]).expect("run");
+        let ok = run(
+            &lowered.module,
+            lowered.root,
+            vec![Val::U32(40), Val::U32(2)],
+        )
+        .expect("run");
         assert_eq!(ok.ret, Some(Val::U32(42)));
-        let err = run(&lowered.module, lowered.root, vec![Val::U32(u32::MAX), Val::U32(1)])
-            .expect_err("overflow faults");
+        let err = run(
+            &lowered.module,
+            lowered.root,
+            vec![Val::U32(u32::MAX), Val::U32(1)],
+        )
+        .expect_err("overflow faults");
         assert_eq!(err, EvalError::Fault(FaultKind::Overflow.code()));
         let (text, _) = common::wgsl_roundtrip(&lowered.module);
         assert!(text.contains("fault"), "{text}");

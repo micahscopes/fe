@@ -411,8 +411,22 @@ fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> NativeChoice {
         &["mixed22", "shared22"]
     } else {
         &[
-            "b256", "l256", "r256", "b65536", "l65536", "r65536", "win65536", "mixed18", "mixed20",
-            "mixed22", "shared22", "square16", "zig65536", "zag65536", "fit65536", "trained65536",
+            "b256",
+            "l256",
+            "r256",
+            "b65536",
+            "l65536",
+            "r65536",
+            "win65536",
+            "mixed18",
+            "mixed20",
+            "mixed22",
+            "shared22",
+            "square16",
+            "zig65536",
+            "zag65536",
+            "fit65536",
+            "trained65536",
         ]
     };
     let mut entries: Vec<_> = base.iter().map(|name| (name.to_string(), None)).collect();
@@ -424,20 +438,22 @@ fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> NativeChoice {
             // Keep the logical cover fixed while pricing each legal
             // workgroup size. The selected one is in this same family.
             for count in [1, 2, 4] {
-                let fixed = fe_gpu::lower::lower_split_exchange_at(
-                    db, large, 22, count, 256, start,
-                ).unwrap();
+                let fixed =
+                    fe_gpu::lower::lower_split_exchange_at(db, large, 22, count, 256, start)
+                        .unwrap();
                 common::naga_roundtrip(&fixed).unwrap();
-                let emit = |form| fe_gpu::lower::lower_table_with(
-                    db,
-                    large,
-                    22,
-                    count,
-                    256,
-                    fe_gpu::exchange::TableHeader::At(start),
-                    |checked| fe_gpu::wgsl::emit_exchange_rounds(checked, form),
-                )
-                .unwrap();
+                let emit = |form| {
+                    fe_gpu::lower::lower_table_with(
+                        db,
+                        large,
+                        22,
+                        count,
+                        256,
+                        fe_gpu::exchange::TableHeader::At(start),
+                        |checked| fe_gpu::wgsl::emit_exchange_rounds(checked, form),
+                    )
+                    .unwrap()
+                };
                 let specialized = emit(fe_gpu::wgsl::RoundForm::Unrolled);
                 let alternating = emit(fe_gpu::wgsl::RoundForm::Alternating);
                 common::naga_roundtrip(&alternating).unwrap();
@@ -624,8 +640,14 @@ fn compact_ntt_products() {
         let entry = find_func(&db, ingot.root_mod(&db), name).unwrap();
         let stage = lower_function(&db, entry).unwrap_or_else(|d| panic!("{name}: {d}"));
         let (wgsl, _) = wgsl_roundtrip(&stage.module);
-        assert!(!wgsl.contains("if true {") && !wgsl.contains("if false {"), "{name}");
-        let mut state = StageState { buffers: buffers.clone(), global_x: 0 };
+        assert!(
+            !wgsl.contains("if true {") && !wgsl.contains("if false {"),
+            "{name}"
+        );
+        let mut state = StageState {
+            buffers: buffers.clone(),
+            global_x: 0,
+        };
         assert_eq!(
             run_dispatch(&stage.module, stage.root, &mut state, 64).unwrap(),
             Dispatch::Completed
@@ -659,10 +681,26 @@ fn association_blocks() {
     let mut unique = std::collections::BTreeSet::new();
     let fixtures = (0..8).map(|i| (format!("block{i}"), format!("tile{i}"), None));
     let choices = [
-        ("joint_private".to_string(), "private_round".to_string(), Some(62)),
-        ("joint_visible".to_string(), "visible_round".to_string(), Some(221)),
-        ("active_private".to_string(), "active_private_round".to_string(), Some(62)),
-        ("active_visible".to_string(), "active_visible_round".to_string(), Some(221)),
+        (
+            "joint_private".to_string(),
+            "private_round".to_string(),
+            Some(62),
+        ),
+        (
+            "joint_visible".to_string(),
+            "visible_round".to_string(),
+            Some(221),
+        ),
+        (
+            "active_private".to_string(),
+            "active_private_round".to_string(),
+            Some(62),
+        ),
+        (
+            "active_visible".to_string(),
+            "active_visible_round".to_string(),
+            Some(221),
+        ),
     ];
     for (name, round_name, expected) in fixtures.chain(choices) {
         let entry = find_func(&db, ingot.root_mod(&db), &name).unwrap();
@@ -677,19 +715,28 @@ fn association_blocks() {
                 ]),
                 global_x: 0,
             };
-            assert_eq!(run_dispatch(&stage.module, stage.root, &mut state, 1).unwrap(), Dispatch::Completed);
+            assert_eq!(
+                run_dispatch(&stage.module, stage.root, &mut state, 1).unwrap(),
+                Dispatch::Completed
+            );
             assert_eq!(state.buffers[&1][65537..], [word, POISON]);
         }
         let round = find_func(&db, ingot.root_mod(&db), &round_name).unwrap();
         let tile = fe_gpu::lower::lower_striped_exchange(&db, round, 16, 4, 256).unwrap();
         common::naga_roundtrip(&tile).unwrap();
-        assert!(!tile.contains("array<array<u32, 16>"), "unfolded masks in {name}");
+        assert!(
+            !tile.contains("array<array<u32, 16>"),
+            "unfolded masks in {name}"
+        );
         if let Some(dir) = common::out_dir() {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join(format!("{round_name}.wgsl")), &tile).unwrap();
             std::fs::write(dir.join(format!("{name}.wgsl")), &wgsl).unwrap();
         }
-        assert!(!wgsl.contains("array<array<Layer"), "unfolded table in {name}");
+        assert!(
+            !wgsl.contains("array<array<Layer"),
+            "unfolded table in {name}"
+        );
         assert!(unique.insert(wgsl), "duplicate shader for {name}");
     }
 }
@@ -819,7 +866,11 @@ fn cooperative_tile() {
     assert!(lower_function(&db, table).is_err());
     let cached = lower_table_exchange(&db, table, 16).unwrap();
     common::naga_roundtrip(&cached).unwrap();
-    for (entry, file) in [("l_round", "cachedL.wgsl"), ("r_round", "cachedR.wgsl"), ("win_round", "cachedWin.wgsl")] {
+    for (entry, file) in [
+        ("l_round", "cachedL.wgsl"),
+        ("r_round", "cachedR.wgsl"),
+        ("win_round", "cachedWin.wgsl"),
+    ] {
         let func = find_func(&db, ingot.root_mod(&db), entry).unwrap();
         let shader = lower_table_exchange(&db, func, 16).unwrap();
         common::naga_roundtrip(&shader).unwrap();
@@ -1128,8 +1179,13 @@ fn nested_inverse() {
             buffers: buffers.clone(),
             global_x: 0,
         };
-        let dispatch = run_dispatch(&stage.module, stage.root, &mut state, groups * WORKGROUP_SIZE)
-            .unwrap();
+        let dispatch = run_dispatch(
+            &stage.module,
+            stage.root,
+            &mut state,
+            groups * WORKGROUP_SIZE,
+        )
+        .unwrap();
         let gpu = device::run_stage(&wgsl, &buffers, 1, groups, true);
         assert_eq!(dispatch, Dispatch::Completed);
         assert_eq!(gpu.status, Some(0));
@@ -1267,7 +1323,9 @@ fn register_grid() {
         .find(|f| f.name == "bush")
         .expect("generated private transform");
     assert!(
-        bush.locals.iter().all(|v| !matches!(v.ty, Ty::Array { .. })),
+        bush.locals
+            .iter()
+            .all(|v| !matches!(v.ty, Ty::Array { .. })),
         "unexpected temporary array in the generated transform: {:?}",
         bush.locals
     );

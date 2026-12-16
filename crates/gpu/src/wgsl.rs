@@ -45,36 +45,218 @@ pub struct PrintStats {
 }
 
 const RESERVED: &[&str] = &[
-    "alias", "array", "atomic", "bool", "break", "case", "const", "const_assert", "continue",
-    "continuing", "default", "diagnostic", "discard", "else", "enable", "false", "fn", "for", "f16",
-    "f32", "i32", "if", "let", "loop", "override", "private", "ptr", "requires", "return", "sampler",
-    "storage", "struct", "switch", "texture_2d", "true", "u32", "uniform", "var", "vec2", "vec3",
-    "vec4", "while", "workgroup", "function", "mat2x2", "mat3x3", "mat4x4", "main", "input",
-    "output", "id", "select", "bitcast", "arrayLength",
+    "alias",
+    "array",
+    "atomic",
+    "bool",
+    "break",
+    "case",
+    "const",
+    "const_assert",
+    "continue",
+    "continuing",
+    "default",
+    "diagnostic",
+    "discard",
+    "else",
+    "enable",
+    "false",
+    "fn",
+    "for",
+    "f16",
+    "f32",
+    "i32",
+    "if",
+    "let",
+    "loop",
+    "override",
+    "private",
+    "ptr",
+    "requires",
+    "return",
+    "sampler",
+    "storage",
+    "struct",
+    "switch",
+    "texture_2d",
+    "true",
+    "u32",
+    "uniform",
+    "var",
+    "vec2",
+    "vec3",
+    "vec4",
+    "while",
+    "workgroup",
+    "function",
+    "mat2x2",
+    "mat3x3",
+    "mat4x4",
+    "main",
+    "input",
+    "output",
+    "id",
+    "select",
+    "bitcast",
+    "arrayLength",
     // Words that WGSL reserves for future use (`self` is a parameter name in Fe).
-    "NULL", "Self", "abstract", "active", "alignas", "alignof", "as", "asm", "asm_fragment", "async",
-    "attribute", "auto", "await", "become", "binding_array", "cast", "catch", "class", "co_await",
-    "co_return", "co_yield", "coherent", "column_major", "common", "compile", "compile_fragment",
-    "concept", "const_cast", "consteval", "constexpr", "constinit", "crate", "debugger", "decltype",
-    "delete", "demote", "demote_to_helper", "do", "dynamic_cast", "enum", "explicit", "export",
-    "extends", "extern", "external", "fallthrough", "filter", "final", "finally", "friend", "from",
-    "fxgroup", "get", "goto", "groupshared", "highp", "impl", "implements", "import", "inline",
-    "instanceof", "interface", "layout", "lowp", "macro", "macro_rules", "match", "mediump", "meta",
-    "mod", "module", "move", "mut", "mutable", "namespace", "new", "nil", "noexcept", "noinline",
-    "nointerpolation", "noperspective", "null", "nullptr", "of", "operator", "package",
-    "packoffset", "partition", "pass", "patch", "pixelfragment", "precise", "precision", "premerge",
-    "priv", "protected", "pub", "public", "readonly", "ref", "regardless", "register",
-    "reinterpret_cast", "require", "resource", "restrict", "self", "set", "shared", "sizeof",
-    "smooth", "snorm", "static", "static_assert", "static_cast", "std", "subroutine", "super",
-    "target", "template", "this", "thread_local", "throw", "trait", "try", "type", "typedef",
-    "typeid", "typename", "typeof", "union", "unless", "unorm", "unsafe", "unsized", "use", "using",
-    "varying", "virtual", "volatile", "wgsl", "where", "with", "writeonly", "yield",
+    "NULL",
+    "Self",
+    "abstract",
+    "active",
+    "alignas",
+    "alignof",
+    "as",
+    "asm",
+    "asm_fragment",
+    "async",
+    "attribute",
+    "auto",
+    "await",
+    "become",
+    "binding_array",
+    "cast",
+    "catch",
+    "class",
+    "co_await",
+    "co_return",
+    "co_yield",
+    "coherent",
+    "column_major",
+    "common",
+    "compile",
+    "compile_fragment",
+    "concept",
+    "const_cast",
+    "consteval",
+    "constexpr",
+    "constinit",
+    "crate",
+    "debugger",
+    "decltype",
+    "delete",
+    "demote",
+    "demote_to_helper",
+    "do",
+    "dynamic_cast",
+    "enum",
+    "explicit",
+    "export",
+    "extends",
+    "extern",
+    "external",
+    "fallthrough",
+    "filter",
+    "final",
+    "finally",
+    "friend",
+    "from",
+    "fxgroup",
+    "get",
+    "goto",
+    "groupshared",
+    "highp",
+    "impl",
+    "implements",
+    "import",
+    "inline",
+    "instanceof",
+    "interface",
+    "layout",
+    "lowp",
+    "macro",
+    "macro_rules",
+    "match",
+    "mediump",
+    "meta",
+    "mod",
+    "module",
+    "move",
+    "mut",
+    "mutable",
+    "namespace",
+    "new",
+    "nil",
+    "noexcept",
+    "noinline",
+    "nointerpolation",
+    "noperspective",
+    "null",
+    "nullptr",
+    "of",
+    "operator",
+    "package",
+    "packoffset",
+    "partition",
+    "pass",
+    "patch",
+    "pixelfragment",
+    "precise",
+    "precision",
+    "premerge",
+    "priv",
+    "protected",
+    "pub",
+    "public",
+    "readonly",
+    "ref",
+    "regardless",
+    "register",
+    "reinterpret_cast",
+    "require",
+    "resource",
+    "restrict",
+    "self",
+    "set",
+    "shared",
+    "sizeof",
+    "smooth",
+    "snorm",
+    "static",
+    "static_assert",
+    "static_cast",
+    "std",
+    "subroutine",
+    "super",
+    "target",
+    "template",
+    "this",
+    "thread_local",
+    "throw",
+    "trait",
+    "try",
+    "type",
+    "typedef",
+    "typeid",
+    "typename",
+    "typeof",
+    "union",
+    "unless",
+    "unorm",
+    "unsafe",
+    "unsized",
+    "use",
+    "using",
+    "varying",
+    "virtual",
+    "volatile",
+    "wgsl",
+    "where",
+    "with",
+    "writeonly",
+    "yield",
 ];
 
 fn sanitize(name: &str) -> String {
     let mut s: String = name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if s.is_empty() || s.starts_with(|c: char| c.is_ascii_digit()) {
         s.insert(0, 'v');
@@ -394,7 +576,11 @@ impl<'m> Printer<'m> {
         let code = FaultKind::IndexOutOfBounds.code();
         let mut snapshot_check = String::new();
         let results = if let RegisterPass::FirstWithSnapshot { .. } = pass {
-            writeln!(out, "@group(0) @binding(3) var<storage, read_write> tile_snapshot: array<u32>;").unwrap();
+            writeln!(
+                out,
+                "@group(0) @binding(3) var<storage, read_write> tile_snapshot: array<u32>;"
+            )
+            .unwrap();
             snapshot_check = format!("arrayLength(&tile_snapshot) < {}u || ", size * columns);
             2 * radix
         } else {
@@ -433,7 +619,9 @@ fn main(@builtin(local_invocation_index) physical_lane: u32,
         // immutable but uniformity analysis need not infer that fact.
         let valid = match pass {
             RegisterPass::Square => format!("digit_pos == 0u || digit_pos == {depth}u"),
-            RegisterPass::First { .. } | RegisterPass::FirstWithSnapshot { .. } => "digit_pos == 0u".into(),
+            RegisterPass::First { .. } | RegisterPass::FirstWithSnapshot { .. } => {
+                "digit_pos == 0u".into()
+            }
             RegisterPass::Second { first_bits } => format!("digit_pos == {first_bits}u"),
         };
         writeln!(out, "  var live = {valid};").unwrap();
@@ -547,7 +735,11 @@ fn main(@builtin(local_invocation_index) physical_lane: u32,
             (Some(d), Some(TableHeader::At(start))) => {
                 let plan = crate::dispatch::DigitDispatch::new(d, tiles, start)
                     .expect("checked digit geometry");
-                let plan = if alternating { plan.alternating() } else { plan };
+                let plan = if alternating {
+                    plan.alternating()
+                } else {
+                    plan
+                };
                 out.insert_str(0, &plan.header());
                 Some(plan)
             }
@@ -660,11 +852,12 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
         };
         for phase in 0..copies {
             match form {
-                RoundForm::Loop => writeln!(
-                    out,
-                    "  for (var phase = 0u; phase < {rounds}u; phase++) {{"
-                ),
-                RoundForm::Unrolled | RoundForm::Alternating => writeln!(out, "  {{\n    let phase={phase}u;"),
+                RoundForm::Loop => {
+                    writeln!(out, "  for (var phase = 0u; phase < {rounds}u; phase++) {{")
+                }
+                RoundForm::Unrolled | RoundForm::Alternating => {
+                    writeln!(out, "  {{\n    let phase={phase}u;")
+                }
             }
             .unwrap();
             // No subsequent phase overwrites either scratch or failed
@@ -683,11 +876,12 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
             // After the first failing phase neither page is ever written
             // again. An untouched second flag must never revive the tile.
             let prior = if alternating { "live && " } else { "" };
-            let reuse = if alternating || (matches!(form, RoundForm::Unrolled) && phase + 1 == rounds) {
-                ""
-            } else {
-                "    workgroupBarrier();\n"
-            };
+            let reuse =
+                if alternating || (matches!(form, RoundForm::Unrolled) && phase + 1 == rounds) {
+                    ""
+                } else {
+                    "    workgroupBarrier();\n"
+                };
             writeln!(
                 out,
                 r#"    var ports: array<u32, 4>;
@@ -780,7 +974,11 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
             ));
         }
         writeln!(out, "@compute @workgroup_size(64)").unwrap();
-        writeln!(out, "fn main(@builtin(global_invocation_id) id: vec3<u32>) {{").unwrap();
+        writeln!(
+            out,
+            "fn main(@builtin(global_invocation_id) id: vec3<u32>) {{"
+        )
+        .unwrap();
         writeln!(out, "  {} = id.x;", self.invocation).unwrap();
         writeln!(out, "  {}();", self.func_names[stage.root]).unwrap();
         self.store_status(stage.root, out);
@@ -820,7 +1018,9 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
             let mut args = Vec::new();
             for p in &k.params {
                 if p.by_ref {
-                    return Err(PrintError::Malformed("kernel with by-reference parameter".into()));
+                    return Err(PrintError::Malformed(
+                        "kernel with by-reference parameter".into(),
+                    ));
                 }
                 let n = unique(&mut fnames, &p.name);
                 writeln!(fields, "  {}: {},", n, self.ty(&p.ty)).unwrap();
@@ -829,7 +1029,11 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
             writeln!(out, "struct {sname} {{\n{fields}}}").unwrap();
             (sname, args)
         };
-        writeln!(out, "@group(0) @binding(0) var<storage, read> input: array<{in_ty}>;").unwrap();
+        writeln!(
+            out,
+            "@group(0) @binding(0) var<storage, read> input: array<{in_ty}>;"
+        )
+        .unwrap();
         writeln!(
             out,
             "@group(0) @binding(1) var<storage, read_write> output: array<{}>;",
@@ -837,7 +1041,11 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
         )
         .unwrap();
         writeln!(out, "@compute @workgroup_size(64)").unwrap();
-        writeln!(out, "fn main(@builtin(global_invocation_id) id: vec3<u32>) {{").unwrap();
+        writeln!(
+            out,
+            "fn main(@builtin(global_invocation_id) id: vec3<u32>) {{"
+        )
+        .unwrap();
         writeln!(out, "  if id.x >= arrayLength(&input) {{").unwrap();
         writeln!(out, "    return;").unwrap();
         writeln!(out, "  }}").unwrap();
@@ -863,8 +1071,16 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
     fn function(&mut self, idx: usize, out: &mut String) -> Result<(), PrintError> {
         let f = &self.m.functions[idx];
         let mut names = self.module_names.clone();
-        let param_names: Vec<String> = f.params.iter().map(|p| unique(&mut names, &p.name)).collect();
-        let local_names: Vec<String> = f.locals.iter().map(|l| unique(&mut names, &l.name)).collect();
+        let param_names: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| unique(&mut names, &p.name))
+            .collect();
+        let local_names: Vec<String> = f
+            .locals
+            .iter()
+            .map(|l| unique(&mut names, &l.name))
+            .collect();
         let mut cx = FnCtx {
             f,
             local_names,
@@ -1162,10 +1378,9 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
 
     /// The test after a statement that called a function that can fault.
     fn fault_test(&self, cx: &FnCtx, pad: &str, out: &mut String) -> Result<(), PrintError> {
-        let fault = self
-            .fault
-            .as_ref()
-            .ok_or_else(|| PrintError::Malformed("a call that can fault but no fault variable".into()))?;
+        let fault = self.fault.as_ref().ok_or_else(|| {
+            PrintError::Malformed("a call that can fault but no fault variable".into())
+        })?;
         writeln!(out, "{pad}if {fault} != 0u {{").unwrap();
         writeln!(out, "{pad}  {}", self.fault_return(cx)).unwrap();
         writeln!(out, "{pad}}}").unwrap();
@@ -1261,7 +1476,9 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
                     self.fault_test(cx, &pad, out)?;
                 }
             }
-            Stmt::BufStore { slot, index, value, .. } => {
+            Stmt::BufStore {
+                slot, index, value, ..
+            } => {
                 writeln!(
                     out,
                     "{pad}{}[{}] = {};",

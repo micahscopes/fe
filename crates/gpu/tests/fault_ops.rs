@@ -49,7 +49,10 @@ fn check(name: &str, cases: Vec<(Vec<Val>, Expect)>) -> usize {
                 }
             }
         }
-        println!("FAULTOPS {name} cases={} faults={faults} mismatches={mismatches}", cases.len());
+        println!(
+            "FAULTOPS {name} cases={} faults={faults} mismatches={mismatches}",
+            cases.len()
+        );
         assert_eq!(mismatches, 0, "{name}");
         assert!(faults < cases.len(), "{name}: every case faults");
         faults
@@ -57,13 +60,50 @@ fn check(name: &str, cases: Vec<(Vec<Val>, Expect)>) -> usize {
 }
 
 const U32_EDGES: &[u32] = &[
-    0, 1, 2, 3, 5, 255, 256, 257, 46340, 46341, 65534, 65535, 65536, 65537, 0x7fff_ffff,
-    0x8000_0000, 0x8000_0001, 0xffff_fffe, 0xffff_ffff,
+    0,
+    1,
+    2,
+    3,
+    5,
+    255,
+    256,
+    257,
+    46340,
+    46341,
+    65534,
+    65535,
+    65536,
+    65537,
+    0x7fff_ffff,
+    0x8000_0000,
+    0x8000_0001,
+    0xffff_fffe,
+    0xffff_ffff,
 ];
 
 const I32_EDGES: &[i32] = &[
-    i32::MIN, i32::MIN + 1, -65537, -65536, -46341, -46340, -256, -3, -2, -1, 0, 1, 2, 3, 255,
-    46340, 46341, 65535, 65536, 65537, i32::MAX - 1, i32::MAX,
+    i32::MIN,
+    i32::MIN + 1,
+    -65537,
+    -65536,
+    -46341,
+    -46340,
+    -256,
+    -3,
+    -2,
+    -1,
+    0,
+    1,
+    2,
+    3,
+    255,
+    46340,
+    46341,
+    65535,
+    65536,
+    65537,
+    i32::MAX - 1,
+    i32::MAX,
 ];
 
 fn random_u32(rng: &mut Rng) -> u32 {
@@ -102,7 +142,11 @@ fn i32_pairs(seed: u64) -> Vec<(i32, i32)> {
     for _ in 0..4000 {
         let mut one = || {
             let w = random_u32(&mut rng) as i32;
-            if rng.below(2) == 0 { w } else { w.wrapping_neg() }
+            if rng.below(2) == 0 {
+                w
+            } else {
+                w.wrapping_neg()
+            }
         };
         let (a, b) = (one(), one());
         v.push((a, b));
@@ -142,11 +186,23 @@ fn narrow_pairs(bits: u32, seed: u64) -> Vec<(u32, u32)> {
 
 /// Run `name` on the pairs; returns the number of cases that fault.
 fn bin_u32(name: &str, pairs: Vec<(u32, u32)>, f: impl Fn(u32, u32) -> Expect) -> usize {
-    check(name, pairs.into_iter().map(|(a, b)| (vec![u(a), u(b)], f(a, b))).collect())
+    check(
+        name,
+        pairs
+            .into_iter()
+            .map(|(a, b)| (vec![u(a), u(b)], f(a, b)))
+            .collect(),
+    )
 }
 
 fn bin_i32(name: &str, pairs: Vec<(i32, i32)>, f: impl Fn(i32, i32) -> Expect) -> usize {
-    check(name, pairs.into_iter().map(|(a, b)| (vec![i(a), i(b)], f(a, b))).collect())
+    check(
+        name,
+        pairs
+            .into_iter()
+            .map(|(a, b)| (vec![i(a), i(b)], f(a, b)))
+            .collect(),
+    )
 }
 
 fn fits(bits: u32, v: Option<u32>) -> Option<u32> {
@@ -159,7 +215,10 @@ fn unsigned_32() {
     assert!(bin_u32("add_u32", p(), |a, b| overflow(a.checked_add(b), u)) > 0);
     assert!(bin_u32("sub_u32", p(), |a, b| overflow(a.checked_sub(b), u)) > 0);
     assert!(bin_u32("mul_u32", p(), |a, b| overflow(a.checked_mul(b), u)) > 0);
-    assert_eq!(bin_u32("add_u32_w", p(), |a, b| Ok(u(a.wrapping_add(b)))), 0);
+    assert_eq!(
+        bin_u32("add_u32_w", p(), |a, b| Ok(u(a.wrapping_add(b)))),
+        0
+    );
 }
 
 #[test]
@@ -181,7 +240,10 @@ fn signed_32() {
     assert!(bin_i32("add_i32", p(), |a, b| overflow(a.checked_add(b), i)) > 0);
     assert!(bin_i32("sub_i32", p(), |a, b| overflow(a.checked_sub(b), i)) > 0);
     assert!(bin_i32("mul_i32", p(), |a, b| overflow(a.checked_mul(b), i)) > 0);
-    assert_eq!(bin_i32("mul_i32_w", p(), |a, b| Ok(i(a.wrapping_mul(b)))), 0);
+    assert_eq!(
+        bin_i32("mul_i32_w", p(), |a, b| Ok(i(a.wrapping_mul(b)))),
+        0
+    );
     let faults = check(
         "neg_i32",
         I32_EDGES
@@ -215,13 +277,21 @@ fn division_and_remainder() {
         }
     });
     let wrapping = bin_i32("div_i32_w", sp(), |a, b| {
-        if b == 0 { Err(zero) } else { Ok(i(a.wrapping_div(b))) }
+        if b == 0 {
+            Err(zero)
+        } else {
+            Ok(i(a.wrapping_div(b)))
+        }
     });
     // The cases that fault in checked mode and not in wrapping mode are those of `MIN / -1`.
     assert!(checked > wrapping);
     for name in ["rem_i32", "rem_i32_w"] {
         let n = bin_i32(name, sp(), |a, b| {
-            if b == 0 { Err(zero) } else { Ok(i(a.wrapping_rem(b))) }
+            if b == 0 {
+                Err(zero)
+            } else {
+                Ok(i(a.wrapping_rem(b)))
+            }
         });
         assert!(n > 0);
     }
@@ -232,11 +302,40 @@ fn division_and_remainder() {
 #[test]
 fn shifts() {
     let p = || u32_pairs(0xfa17_0006);
-    assert_eq!(bin_u32("shl_u32", p(), |a, b| Ok(u(if b < 32 { a << b } else { 0 }))), 0);
-    assert_eq!(bin_u32("shr_u32", p(), |a, b| Ok(u(if b < 32 { a >> b } else { 0 }))), 0);
+    assert_eq!(
+        bin_u32("shl_u32", p(), |a, b| Ok(u(if b < 32 {
+            a << b
+        } else {
+            0
+        }))),
+        0
+    );
+    assert_eq!(
+        bin_u32("shr_u32", p(), |a, b| Ok(u(if b < 32 {
+            a >> b
+        } else {
+            0
+        }))),
+        0
+    );
     let sp = || i32_pairs(0xfa17_0007);
-    assert_eq!(bin_i32("shl_i32", sp(), |a, b| Ok(i(if (b as u32) < 32 { a << b } else { 0 }))), 0);
-    let sar = |a: i32, b: i32| Ok(i(if (b as u32) < 32 { a >> b } else if a < 0 { -1 } else { 0 }));
+    assert_eq!(
+        bin_i32("shl_i32", sp(), |a, b| Ok(i(if (b as u32) < 32 {
+            a << b
+        } else {
+            0
+        }))),
+        0
+    );
+    let sar = |a: i32, b: i32| {
+        Ok(i(if (b as u32) < 32 {
+            a >> b
+        } else if a < 0 {
+            -1
+        } else {
+            0
+        }))
+    };
     assert_eq!(bin_i32("shr_i32", sp(), sar), 0);
 }
 
@@ -245,7 +344,16 @@ fn shifts() {
 fn failed_assertion() {
     let cases = [0, 1, 2, 65536, u32::MAX]
         .into_iter()
-        .map(|a| (vec![u(a)], if a == 0 { Err(FaultKind::AssertFailed) } else { Ok(u(a)) }))
+        .map(|a| {
+            (
+                vec![u(a)],
+                if a == 0 {
+                    Err(FaultKind::AssertFailed)
+                } else {
+                    Ok(u(a))
+                },
+            )
+        })
         .collect();
     assert_eq!(check("assert_positive", cases), 1);
 }

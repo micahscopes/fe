@@ -483,7 +483,10 @@ fn replace_constructor_tag(stmts: &mut [Stmt], struct_id: usize, tag: u32) -> us
 // The source callee diverges. Force it to return to exercise the fault
 // lowered for the normalized Unreachable at its caller's continuation.
 fn force_unreachable(lowered: &mut Lowered) {
-    let stop = lowered.module.functions.iter_mut()
+    let stop = lowered
+        .module
+        .functions
+        .iter_mut()
         .find(|f| f.name == "enum_stop")
         .unwrap();
     stop.body = vec![Stmt::Return(None)];
@@ -525,15 +528,26 @@ fn enum_lowering() {
                 );
                 wgsl_roundtrip(&lowered.module);
             }
-            for name in ["unit", "empty", "word", "pair", "erase_pair", "replace_word",
-                        "enum_result", "enum_input", "tup"] {
+            for name in [
+                "unit",
+                "empty",
+                "word",
+                "pair",
+                "erase_pair",
+                "replace_word",
+                "enum_result",
+                "enum_input",
+                "tup",
+            ] {
                 let Err(error) = lower_kernel(name) else {
                     panic!("{name} lowered as a scalar test kernel");
                 };
                 assert_eq!(error.function, name);
                 assert!(
                     error.message.contains("enum_lowering.fe:")
-                        && error.message.contains("enum values cannot be used in compute entry buffers"),
+                        && error
+                            .message
+                            .contains("enum values cannot be used in compute entry buffers"),
                     "{error}"
                 );
             }
@@ -621,12 +635,18 @@ fn enum_lowering() {
             stage_case(&lowered, &wgsl, [7, 0, 0], &[42, 15], 0);
             stage_case(&lowered, &wgsl, [8, 0, 0], &[42, 7], 0);
             stage_case(
-                &lowered, &wgsl, [9, 7, 7],
-                &[42, 5, 112, 72, 1, 0, 1, 7, 1, 2, 8, 1, 7, 42, 10, 20, 30], 0,
+                &lowered,
+                &wgsl,
+                [9, 7, 7],
+                &[42, 5, 112, 72, 1, 0, 1, 7, 1, 2, 8, 1, 7, 42, 10, 20, 30],
+                0,
             );
             stage_case(
-                &lowered, &wgsl, [9, 6, 7],
-                &[42, 5, 112, 72, 0, 0, 1, 7, 1, 2, 8, 1, 7, 42, 10, 20, 30], 0,
+                &lowered,
+                &wgsl,
+                [9, 6, 7],
+                &[42, 5, 112, 72, 0, 0, 1, 7, 1, 2, 8, 1, 7, 42, 10, 20, 30],
+                0,
             );
             stage_case(&lowered, &wgsl, [10, 0, 7], &[42, 7, 99], 0);
 
@@ -647,12 +667,18 @@ fn enum_lowering() {
                 EvalError::Fault(code)
             );
             assert_eq!(
-                run(&scalar.module, scalar.root, vec![Val::U32(7)]).unwrap().ret,
+                run(&scalar.module, scalar.root, vec![Val::U32(7)])
+                    .unwrap()
+                    .ret,
                 Some(Val::U32(7))
             );
             let buffers = BTreeMap::from([(0, vec![0, 7]), (1, vec![SENTINEL; 2])]);
             let gpu = device::run_stage(&wgsl, &buffers, 1, 1, true);
-            assert!(gpu.adapter.to_ascii_lowercase().contains("llvmpipe"), "{}", gpu.adapter);
+            assert!(
+                gpu.adapter.to_ascii_lowercase().contains("llvmpipe"),
+                "{}",
+                gpu.adapter
+            );
             assert_eq!((gpu.output, gpu.status), (vec![SENTINEL, 7], Some(code)));
 
             let mut bad = lowered;

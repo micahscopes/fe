@@ -7,9 +7,9 @@ mod common;
 
 use ::common::compilation::Target;
 use common::{find_func, with_source};
+use fe_gpu::gir::Val;
 use fe_gpu::interp::run;
 use fe_gpu::lower::lower_function;
-use fe_gpu::gir::Val;
 
 /// A body-less extern of a user module with the name of a core arithmetic intrinsic. Core's
 /// `__add_u32` is wrapping addition; this one is not, and has no meaning the lowering knows.
@@ -98,10 +98,15 @@ pub fn main() -> u32 {
     a.add(b)
 }
 "#;
-    with_source("core_operator_method.fe", source, Target::Gpu, |db, top_mod| {
-        let main = find_func(db, top_mod, "main").expect("main");
-        let lowered = lower_function(db, main).unwrap_or_else(|e| panic!("{e}"));
-        let out = run(&lowered.module, lowered.root, vec![]).expect("run");
-        assert_eq!(out.ret, Some(Val::U32(42)));
-    });
+    with_source(
+        "core_operator_method.fe",
+        source,
+        Target::Gpu,
+        |db, top_mod| {
+            let main = find_func(db, top_mod, "main").expect("main");
+            let lowered = lower_function(db, main).unwrap_or_else(|e| panic!("{e}"));
+            let out = run(&lowered.module, lowered.root, vec![]).expect("run");
+            assert_eq!(out.ret, Some(Val::U32(42)));
+        },
+    );
 }
