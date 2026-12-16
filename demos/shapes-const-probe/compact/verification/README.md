@@ -70,3 +70,49 @@ The trust boundary includes extraction and connecting the model to the
 Fe and WGSL operations. The shader digests identify the exact inputs.
 The proof covers addresses and exponents. It does not verify barrier
 execution, field multiplication, general compiler lowering or hardware.
+
+## Two butterflies per lane
+
+Run from the compact directory with Lean 4.35.0 and a fresh output
+directory D. WASM is the compact module used by route_probe.mjs.
+
+```sh
+export LEAN_PATH="$D"
+lean -o "$D/Layer.olean" Layer.lean
+lean -DwarningAsError=true -o "$D/Owners.olean" Owners.lean
+node owner-certificate.mjs "$WASM" > "$D/OwnerPlan.lean"
+lean -DwarningAsError=true "$D/OwnerPlan.lean"
+```
+
+The checked-in OwnerPlan.lean records one synthesis build. Its header
+includes the Wasm digest. Rebuild the certificate when the module changes.
+The adapter reads the same seven masks and eight six-column maps as
+the shader generator in basis mode. It proposes inverse maps. Lean
+checks both inverse equations at each cut, the initial load layout,
+and 896 ordered reads against logical digit insertion. Two negative
+examples substitute a different legal shuffle distance and a permutation
+belonging to another cut. Both fail the route check.
+
+Owners.atCut proves agreement with Layer.tiled at every round by induction.
+The generated globalResult connects that replay to Layer.whole for any
+total butterfly function, including one sensitive to phase and port order.
+The mixed22 theorem instantiates the two cooperative regions beginning
+at layers 0 and 9 in the 4,194,304-point schedule. It establishes the
+global distance and output bounds. The separate theorem proves distinct
+destinations for distinct physical writers within a dispatch.
+
+Replaying the recorded module through route_probe.mjs with direct8 basis
+reproduced the two benchmark shaders byte for byte. Their SHA-256 digests
+in order of starting layer were
+
+```text
+94521a1d311ca900970871169a0460e5712147599e5a00dc9e307521d2dad898  placed-4-0.wgsl
+f9ce6622e22b3fb7705dedd129a559c645fd5230df447b1b83b5661b2f7b6ea0  placed-4-9.wgsl
+```
+
+The proof models a full 32-lane subgroup with simultaneous exchanges.
+It assumes the arithmetic and the phase function supplied by the caller.
+It establishes no claim about fault propagation, collective participation,
+GPU code generation, timing or the field implementation. The finite check
+uses propext. The value and separation proofs also use Classical.choice
+and Quot.sound.
