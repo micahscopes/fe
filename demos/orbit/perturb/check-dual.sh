@@ -1,10 +1,10 @@
 #!/bin/sh
 # Run from Fe root with the synthesis CLI. The generated test is disposable.
 set -eu
-src=5a749f23e3be47959a1bdad21a664cae412ded54:client_controls/sparse_clifford/sparse_clifford_control.fe
-dir=$(mktemp -d /lab/argot/scratch/dual.XXXXXXXX)
+src=demos/orbit/perturb/sparse-clifford.fe
+dir=$(mktemp -d "${TMPDIR:-/tmp}/dual.XXXXXXXX")
 trap 'rm -f "$dir/dual.fe"; rmdir "$dir"' EXIT
-git show "$src" > "$dir/dual.fe"
+cat "$src" > "$dir/dual.fe"
 cat >> "$dir/dual.fe" <<'FE'
 
 // Basis in packed blade order 1, e0, e12, e012. Set ε=e0 and i=e12.

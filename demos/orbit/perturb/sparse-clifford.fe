@@ -1,0 +1,840 @@
+use core::ops::Eq
+
+// ============================================================================
+// Signed orthogonal metric and canonical basis-blade algebra
+// ============================================================================
+
+pub trait OrthogonalMetric {
+    const DIM: usize
+    const NONZERO_SQUARES: usize
+    const NEGATIVE_SQUARES: usize
+}
+
+pub struct SignedMetric<
+    const DIM: usize,
+    const NONZERO_SQUARES: usize,
+    const NEGATIVE_SQUARES: usize,
+> {}
+
+impl<const D: usize, const NZ: usize, const NEG: usize> OrthogonalMetric for SignedMetric<
+    D,
+    NZ,
+    NEG,
+> {
+    const DIM: usize = D
+    const NONZERO_SQUARES: usize = NZ
+    const NEGATIVE_SQUARES: usize = NEG
+}
+
+// Cl(1, 1, 1): e0^2 = +1, e1^2 = -1, e2^2 = 0.
+pub type Cl111 = SignedMetric<3, 3, 2>
+// Cl(2, 0, 1): e0^2 = 0, e1^2 = +1, e2^2 = +1.
+pub type Cl201 = SignedMetric<3, 6, 0>
+// Cl(2, 1, 0): e0^2 = +1, e1^2 = +1, e2^2 = -1.
+pub type Cl210 = SignedMetric<3, 7, 4>
+// Cl(3, 0, 0): e0^2 = +1, e1^2 = +1, e2^2 = +1.
+pub type Cl300 = SignedMetric<3, 7, 0>
+
+pub const fn blade_grade(_ blade: usize) -> usize {
+    var rest = blade
+    var grade: usize = 0
+    while rest > 0 {
+        grade += rest & 1
+        rest = rest >> 1
+    }
+    grade
+}
+
+pub const fn support_has(_ mask: usize, _ blade: usize) -> bool {
+    ((mask >> blade) & 1) == 1
+}
+
+pub const fn support_rank(_ mask: usize, _ blade: usize) -> usize {
+    var probe: usize = 0
+    var rank: usize = 0
+    while probe < blade {
+        if support_has(mask, probe) {
+            rank += 1
+        }
+        probe += 1
+    }
+    rank
+}
+
+pub const fn support_count(_ mask: usize, _ blade_count: usize) -> usize {
+    var blade: usize = 0
+    var count: usize = 0
+    while blade < blade_count {
+        if support_has(mask, blade) {
+            count += 1
+        }
+        blade += 1
+    }
+    count
+}
+
+// Count inversions when merging basis blade `left` followed by `right`:
+// every set bit `i` in `left` swaps past every set bit `j < i` in `right`.
+pub const fn swap_count(_ left: usize, _ right: usize, _ dim: usize) -> usize {
+    var bit: usize = 0
+    var swaps: usize = 0
+    while bit < dim {
+        if ((left >> bit) & 1) == 1 {
+            let lower_mask = (1 << bit) - 1
+            swaps += blade_grade(right & lower_mask)
+        }
+        bit += 1
+    }
+    swaps
+}
+
+// Exact signed orthogonal basis-blade product sign in {-1, 0, +1}.
+// Returns 0 when any shared generator squares to zero.
+pub const fn blade_product_sign(
+    _ left: usize,
+    _ right: usize,
+    _ dim: usize,
+    _ nonzero_squares: usize,
+    _ negative_squares: usize,
+) -> i64 {
+    let shared = left & right
+    if (shared & nonzero_squares) != shared {
+        return 0
+    }
+    let inversions = swap_count(left, right, dim)
+    let neg_squares = blade_grade(shared & negative_squares)
+    if ((inversions + neg_squares) & 1) == 1 {
+        -1
+    } else {
+        1
+    }
+}
+
+// ============================================================================
+// Compositional sparse bilinear plan grouped by output blade (value at CTFE)
+// ============================================================================
+
+const MAX_TERMS: usize = 64
+const MAX_BLADES: usize = 16
+
+pub struct PlanTerm {
+    pub out_blade: usize,
+    pub left_slot: usize,
+    pub right_slot: usize,
+    pub weight: i64,
+}
+
+impl Copy for PlanTerm {}
+
+impl Eq for PlanTerm {
+    fn eq(self, _ other: PlanTerm) -> bool {
+        self.out_blade == other.out_blade
+            && self.left_slot == other.left_slot
+            && self.right_slot == other.right_slot
+            && self.weight == other.weight
+    }
+}
+
+pub struct OutputGroup { pub out_blade: usize, pub start: usize, pub count: usize }
+
+impl Copy for OutputGroup {}
+
+impl Eq for OutputGroup {
+    fn eq(self, _ other: OutputGroup) -> bool {
+        self.out_blade == other.out_blade && self.start == other.start && self.count == other.count
+    }
+}
+
+pub struct SparsePlan {
+    pub dim: usize,
+    pub left_support: usize,
+    pub right_support: usize,
+    pub out_support: usize,
+    pub term_count: usize,
+    pub group_count: usize,
+    pub terms: [PlanTerm; MAX_TERMS],
+    pub groups: [OutputGroup; MAX_BLADES],
+}
+
+impl Copy for SparsePlan {}
+
+const fn empty_term() -> PlanTerm {
+    PlanTerm { out_blade: 0, left_slot: 0, right_slot: 0, weight: 0 }
+}
+
+const fn empty_group() -> OutputGroup {
+    OutputGroup { out_blade: 0, start: 0, count: 0 }
+}
+
+pub const fn empty_plan(_ dim: usize, _ left_support: usize, _ right_support: usize) -> SparsePlan {
+    SparsePlan {
+        dim: dim,
+        left_support: left_support,
+        right_support: right_support,
+        out_support: 0,
+        term_count: 0,
+        group_count: 0,
+        terms: [empty_term(); MAX_TERMS],
+        groups: [empty_group(); MAX_BLADES],
+    }
+}
+
+// Construct a sparse geometric-product plan grouped strictly by output blade.
+// Unsupported operand blades and degenerate metric-annihilated pairs never enter.
+pub const fn build_gp_plan<M: OrthogonalMetric>(
+    _ left_support: usize,
+    _ right_support: usize,
+) -> SparsePlan {
+    var plan = empty_plan(M::DIM, left_support, right_support)
+    let blade_count: usize = 1 << M::DIM
+    var out_blade: usize = 0
+    while out_blade < blade_count {
+        let group_start = plan.term_count
+        var l: usize = 0
+        while l < blade_count {
+            if support_has(left_support, l) {
+                let r = l ^ out_blade
+                if support_has(right_support, r) {
+                    let sign = blade_product_sign(
+                        l,
+                        r,
+                        M::DIM,
+                        M::NONZERO_SQUARES,
+                        M::NEGATIVE_SQUARES,
+                    )
+                    if sign != 0 {
+                        plan.terms[plan.term_count] = PlanTerm {
+                            out_blade: out_blade,
+                            left_slot: support_rank(left_support, l),
+                            right_slot: support_rank(right_support, r),
+                            weight: sign,
+                        }
+                        plan.term_count += 1
+                    }
+                }
+            }
+            l += 1
+        }
+        let group_len = plan.term_count - group_start
+        if group_len > 0 {
+            plan.groups[plan.group_count] = OutputGroup {
+                out_blade: out_blade,
+                start: group_start,
+                count: group_len,
+            }
+            plan.group_count += 1
+            plan.out_support = plan.out_support | (1 << out_blade)
+        }
+        out_blade += 1
+    }
+    plan
+}
+
+pub const fn scale_plan(_ plan: SparsePlan, _ factor: i64) -> SparsePlan {
+    if factor == 0 {
+        return empty_plan(plan.dim, plan.left_support, plan.right_support)
+    }
+    var out = plan
+    var i: usize = 0
+    while i < out.term_count {
+        out.terms[i].weight = out.terms[i].weight * factor
+        i += 1
+    }
+    out
+}
+
+pub const fn neg_plan(_ plan: SparsePlan) -> SparsePlan {
+    scale_plan(plan, -1)
+}
+
+pub const fn grade_plan(_ plan: SparsePlan, _ target_grade: usize) -> SparsePlan {
+    var out = empty_plan(plan.dim, plan.left_support, plan.right_support)
+    var g: usize = 0
+    while g < plan.group_count {
+        let grp = plan.groups[g]
+        if blade_grade(grp.out_blade) == target_grade {
+            let start = out.term_count
+            var i: usize = 0
+            while i < grp.count {
+                out.terms[out.term_count] = plan.terms[grp.start + i]
+                out.term_count += 1
+                i += 1
+            }
+            out.groups[out.group_count] = OutputGroup {
+                out_blade: grp.out_blade,
+                start: start,
+                count: grp.count,
+            }
+            out.group_count += 1
+            out.out_support = out.out_support | (1 << grp.out_blade)
+        }
+        g += 1
+    }
+    out
+}
+
+// Re-index a plan for `B * A` onto `(A, B)` operand slots while preserving
+// ascending `(left_slot, right_slot)` order inside each output-blade group.
+pub const fn swap_operands_plan(_ plan: SparsePlan) -> SparsePlan {
+    var out = empty_plan(plan.dim, plan.right_support, plan.left_support)
+    var g: usize = 0
+    while g < plan.group_count {
+        let grp = plan.groups[g]
+        let start = out.term_count
+        var i: usize = 0
+        while i < grp.count {
+            let t = plan.terms[grp.start + i]
+            out.terms[out.term_count] = PlanTerm {
+                out_blade: t.out_blade,
+                left_slot: t.right_slot,
+                right_slot: t.left_slot,
+                weight: t.weight,
+            }
+            out.term_count += 1
+            i += 1
+        }
+        // Insertion sort within the group by (left_slot, right_slot).
+        var a: usize = 1
+        while a < grp.count {
+            let key = out.terms[start + a]
+            var pos = a
+            while pos > 0 {
+                let prev = out.terms[start + pos - 1]
+                let prev_after = prev.left_slot > key.left_slot
+                    || (prev.left_slot == key.left_slot && prev.right_slot > key.right_slot)
+                if prev_after {
+                    out.terms[start + pos] = prev
+                    pos -= 1
+                } else {
+                    break
+                }
+            }
+            out.terms[start + pos] = key
+            a += 1
+        }
+        out.groups[out.group_count] = OutputGroup {
+            out_blade: grp.out_blade,
+            start: start,
+            count: grp.count,
+        }
+        out.group_count += 1
+        out.out_support = out.out_support | (1 << grp.out_blade)
+        g += 1
+    }
+    out
+}
+
+const fn find_group(_ plan: SparsePlan, _ out_blade: usize) -> usize {
+    var g: usize = 0
+    while g < plan.group_count {
+        if plan.groups[g].out_blade == out_blade {
+            return g
+        }
+        g += 1
+    }
+    MAX_BLADES
+}
+
+// Compose two plans over the same operand supports by adding their weights per
+// `(out_blade, left_slot, right_slot)`. Duplicate contributions coalesce into
+// their summed weight; cancelled contributions (`weight == 0`) and empty output
+// groups are removed from the resulting sparse plan.
+pub const fn add_plans(_ left_plan: SparsePlan, _ right_plan: SparsePlan) -> SparsePlan {
+    assert(left_plan.dim == right_plan.dim)
+    assert(left_plan.left_support == right_plan.left_support)
+    assert(left_plan.right_support == right_plan.right_support)
+
+    var out = empty_plan(
+        left_plan.dim,
+        left_plan.left_support,
+        left_plan.right_support,
+    )
+    let blade_count: usize = 1 << left_plan.dim
+    let active_mask = left_plan.out_support | right_plan.out_support
+
+    var out_blade: usize = 0
+    while out_blade < blade_count {
+        if support_has(active_mask, out_blade) {
+            let g1 = find_group(left_plan, out_blade)
+            let g2 = find_group(right_plan, out_blade)
+            let start = out.term_count
+
+            var i: usize = 0
+            let n1 = if g1 < MAX_BLADES {
+                left_plan.groups[g1].count
+            } else {
+                0
+            }
+            let s1 = if g1 < MAX_BLADES {
+                left_plan.groups[g1].start
+            } else {
+                0
+            }
+
+            var j: usize = 0
+            let n2 = if g2 < MAX_BLADES {
+                right_plan.groups[g2].count
+            } else {
+                0
+            }
+            let s2 = if g2 < MAX_BLADES {
+                right_plan.groups[g2].start
+            } else {
+                0
+            }
+
+            while i < n1 || j < n2 {
+                if i < n1 && j < n2 {
+                    let t1 = left_plan.terms[s1 + i]
+                    let t2 = right_plan.terms[s2 + j]
+                    if t1.left_slot == t2.left_slot && t1.right_slot == t2.right_slot {
+                        let combined = t1.weight + t2.weight
+                        if combined != 0 {
+                            out.terms[out.term_count] = PlanTerm {
+                                out_blade: out_blade,
+                                left_slot: t1.left_slot,
+                                right_slot: t1.right_slot,
+                                weight: combined,
+                            }
+                            out.term_count += 1
+                        }
+                        i += 1
+                        j += 1
+                    } else if t1.left_slot < t2.left_slot
+                        || (t1.left_slot == t2.left_slot && t1.right_slot < t2.right_slot) {
+                        out.terms[out.term_count] = t1
+                        out.term_count += 1
+                        i += 1
+                    } else {
+                        out.terms[out.term_count] = t2
+                        out.term_count += 1
+                        j += 1
+                    }
+                } else if i < n1 {
+                    out.terms[out.term_count] = left_plan.terms[s1 + i]
+                    out.term_count += 1
+                    i += 1
+                } else {
+                    out.terms[out.term_count] = right_plan.terms[s2 + j]
+                    out.term_count += 1
+                    j += 1
+                }
+            }
+
+            let count = out.term_count - start
+            if count > 0 {
+                out.groups[out.group_count] = OutputGroup {
+                    out_blade: out_blade,
+                    start: start,
+                    count: count,
+                }
+                out.group_count += 1
+                out.out_support = out.out_support | (1 << out_blade)
+            }
+        }
+        out_blade += 1
+    }
+    out
+}
+
+pub const fn sub_plans(_ left_plan: SparsePlan, _ right_plan: SparsePlan) -> SparsePlan {
+    add_plans(left_plan, neg_plan(right_plan))
+}
+
+pub const fn reverse_negative(_ blade: usize) -> bool {
+    let g = blade_grade(blade)
+    if g < 2 {
+        false
+    } else {
+        (((g * (g - 1)) / 2) & 1) == 1
+    }
+}
+
+pub const fn reverse_plan(_ plan: SparsePlan) -> SparsePlan {
+    var out = plan
+    var i: usize = 0
+    while i < out.term_count {
+        if reverse_negative(out.terms[i].out_blade) {
+            out.terms[i].weight = -out.terms[i].weight
+        }
+        i += 1
+    }
+    out
+}
+
+// ============================================================================
+// Sparse plan evaluators and independent dense basis-blade oracle
+// ============================================================================
+
+pub fn eval_plan_packed<const L: usize, const R: usize, const OUT: usize>(
+    _ plan: SparsePlan,
+    _ left_packed: [i64; L],
+    _ right_packed: [i64; R],
+) -> [i64; OUT] {
+    assert(plan.group_count == OUT)
+    var out: [i64; OUT] = [0; OUT]
+    var g: usize = 0
+    while g < plan.group_count {
+        let grp = plan.groups[g]
+        var acc: i64 = 0
+        var i: usize = 0
+        while i < grp.count {
+            let t = plan.terms[grp.start + i]
+            acc += t.weight * left_packed[t.left_slot] * right_packed[t.right_slot]
+            i += 1
+        }
+        out[g] = acc
+        g += 1
+    }
+    out
+}
+
+pub fn eval_plan_to_dense<const L: usize, const R: usize, const DENSE: usize>(
+    _ plan: SparsePlan,
+    _ left_packed: [i64; L],
+    _ right_packed: [i64; R],
+) -> [i64; DENSE] {
+    var out: [i64; DENSE] = [0; DENSE]
+    var g: usize = 0
+    while g < plan.group_count {
+        let grp = plan.groups[g]
+        var acc: i64 = 0
+        var i: usize = 0
+        while i < grp.count {
+            let t = plan.terms[grp.start + i]
+            acc += t.weight * left_packed[t.left_slot] * right_packed[t.right_slot]
+            i += 1
+        }
+        out[grp.out_blade] = acc
+        g += 1
+    }
+    out
+}
+
+pub fn pack_from_dense<const DENSE: usize, const PACKED: usize>(
+    _ mask: usize,
+    _ dense: [i64; DENSE],
+) -> [i64; PACKED] {
+    var out: [i64; PACKED] = [0; PACKED]
+    var slot: usize = 0
+    var blade: usize = 0
+    while blade < DENSE {
+        if support_has(mask, blade) {
+            out[slot] = dense[blade]
+            slot += 1
+        }
+        blade += 1
+    }
+    assert(slot == PACKED)
+    out
+}
+
+// Independent dense geometric product oracle over all 2^dim x 2^dim blade pairs.
+// Uses direct basis-word insertion sort rather than the sparse planner.
+fn oracle_blade_mul(
+    _ left: usize,
+    _ right: usize,
+    _ dim: usize,
+    _ nonzero_squares: usize,
+    _ negative_squares: usize,
+) -> (usize, i64) {
+    var acc_blade = left
+    var sign: i64 = 1
+    var bit: usize = 0
+    while bit < dim {
+        if ((right >> bit) & 1) == 1 {
+            // Move generator `bit` left past every higher generator set in `acc_blade`.
+            var higher = bit + 1
+            while higher < dim {
+                if ((acc_blade >> higher) & 1) == 1 {
+                    sign = -sign
+                }
+                higher += 1
+            }
+            if ((acc_blade >> bit) & 1) == 1 {
+                if ((nonzero_squares >> bit) & 1) == 0 {
+                    return (0, 0)
+                }
+                if ((negative_squares >> bit) & 1) == 1 {
+                    sign = -sign
+                }
+                acc_blade = acc_blade ^ (1 << bit)
+            } else {
+                acc_blade = acc_blade | (1 << bit)
+            }
+        }
+        bit += 1
+    }
+    (acc_blade, sign)
+}
+
+pub fn dense_gp_oracle<const DENSE: usize>(
+    _ dim: usize,
+    _ nonzero_squares: usize,
+    _ negative_squares: usize,
+    _ left: [i64; DENSE],
+    _ right: [i64; DENSE],
+) -> [i64; DENSE] {
+    var out: [i64; DENSE] = [0; DENSE]
+    var l: usize = 0
+    while l < DENSE {
+        var r: usize = 0
+        while r < DENSE {
+            let (blade, sign) = oracle_blade_mul(l, r, dim, nonzero_squares, negative_squares)
+            if sign != 0 {
+                out[blade] += sign * left[l] * right[r]
+            }
+            r += 1
+        }
+        l += 1
+    }
+    out
+}
+
+fn dense_add<const DENSE: usize>(_ a: [i64; DENSE], _ b: [i64; DENSE]) -> [i64; DENSE] {
+    var out: [i64; DENSE] = [0; DENSE]
+    var i: usize = 0
+    while i < DENSE {
+        out[i] = a[i] + b[i]
+        i += 1
+    }
+    out
+}
+
+fn dense_sub<const DENSE: usize>(_ a: [i64; DENSE], _ b: [i64; DENSE]) -> [i64; DENSE] {
+    var out: [i64; DENSE] = [0; DENSE]
+    var i: usize = 0
+    while i < DENSE {
+        out[i] = a[i] - b[i]
+        i += 1
+    }
+    out
+}
+
+fn dense_grade<const DENSE: usize>(_ a: [i64; DENSE], _ target_grade: usize) -> [i64; DENSE] {
+    var out: [i64; DENSE] = [0; DENSE]
+    var i: usize = 0
+    while i < DENSE {
+        if blade_grade(i) == target_grade {
+            out[i] = a[i]
+        }
+        i += 1
+    }
+    out
+}
+
+fn dense_reverse<const DENSE: usize>(_ a: [i64; DENSE]) -> [i64; DENSE] {
+    var out: [i64; DENSE] = [0; DENSE]
+    var i: usize = 0
+    while i < DENSE {
+        out[i] = if reverse_negative(i) { -a[i] } else { a[i] }
+        i += 1
+    }
+    out
+}
+
+// ============================================================================
+// Compile-time materialized sparse plans (checked at CTFE and executed)
+// ============================================================================
+
+// Support masks for 3D algebras (blades 0..7):
+// Vectors: e0 (bit 1), e1 (bit 2), e2 (bit 4) -> mask (1<<1)|(1<<2)|(1<<4) = 22.
+const VEC_MASK: usize = 22
+// Subalgebra {1, e0, e1, e01}: blades 0, 1, 2, 3 -> mask 15.
+const SUB01_MASK: usize = 15
+// Pseudoscalar {e012}: blade 7 -> mask 128.
+const PSEUDO_MASK: usize = 128
+
+const GP_VEC_CL111: SparsePlan = build_gp_plan<Cl111>(VEC_MASK, VEC_MASK)
+const REV_GP_VEC_CL111: SparsePlan = reverse_plan(GP_VEC_CL111)
+// Second-stage plan derived directly from stage-1 computed output support.
+const GP_STAGE2_CL111: SparsePlan = build_gp_plan<Cl111>(GP_VEC_CL111.out_support, VEC_MASK)
+const SYM_VEC_CL111: SparsePlan = add_plans(GP_VEC_CL111, swap_operands_plan(GP_VEC_CL111))
+const COMM_VEC_CL111: SparsePlan = sub_plans(GP_VEC_CL111, swap_operands_plan(GP_VEC_CL111))
+const ZERO_CANCEL_CL111: SparsePlan = sub_plans(GP_VEC_CL111, GP_VEC_CL111)
+const COMPOSED_MIXED_CL111: SparsePlan = add_plans(GP_VEC_CL111, grade_plan(GP_VEC_CL111, 0))
+const GP_SUB01_CL111: SparsePlan = build_gp_plan<Cl111>(SUB01_MASK, SUB01_MASK)
+const GP_VEC_CL201: SparsePlan = build_gp_plan<Cl201>(VEC_MASK, VEC_MASK)
+const GP_PSEUDO_CL210: SparsePlan = build_gp_plan<Cl210>(PSEUDO_MASK, PSEUDO_MASK)
+const GP_PSEUDO_CL300: SparsePlan = build_gp_plan<Cl300>(PSEUDO_MASK, PSEUDO_MASK)
+
+#[test]
+fn basis_swaps_repeated_squares_and_degenerate_zeros() {
+    // Cl(1, 1, 1): e0^2 = +1, e1^2 = -1, e2^2 = 0.
+    // Swaps.
+    assert(blade_product_sign(1, 2, 3, 3, 2) == 1)
+    assert(blade_product_sign(2, 1, 3, 3, 2) == -1)
+    assert(blade_product_sign(3, 1, 3, 3, 2) == -1)
+    assert(blade_product_sign(3, 2, 3, 3, 2) == -1)
+
+    // Repeated basis squares: +1, -1, 0, and composite e01 * e01 = -(+1)(-1) = +1.
+    assert(blade_product_sign(1, 1, 3, 3, 2) == 1)
+    assert(blade_product_sign(2, 2, 3, 3, 2) == -1)
+    assert(blade_product_sign(4, 4, 3, 3, 2) == 0)
+    assert(blade_product_sign(3, 3, 3, 3, 2) == 1)
+    assert(blade_product_sign(5, 5, 3, 3, 2) == 0)
+
+    // Pseudoscalar squares: Cl(2, 1, 0) has I^2 = +1; Euclidean Cl(3, 0, 0) has I^2 = -1.
+    assert(
+        GP_PSEUDO_CL210.group_count == 1 && GP_PSEUDO_CL210.term_count == 1,
+    )
+    assert(GP_PSEUDO_CL210.terms[0].weight == 1)
+    assert(
+        GP_PSEUDO_CL300.group_count == 1 && GP_PSEUDO_CL300.term_count == 1,
+    )
+    assert(GP_PSEUDO_CL300.terms[0].weight == -1)
+
+    let unit_i: [i64; 1] = [1]
+    let dense_i: [i64; 8] = [0, 0, 0, 0, 0, 0, 0, 1]
+    assert(
+        eval_plan_to_dense<1, 1, 8>(GP_PSEUDO_CL210, unit_i, unit_i)
+            == dense_gp_oracle(3, 7, 4, dense_i, dense_i),
+    )
+    assert(
+        eval_plan_to_dense<1, 1, 8>(GP_PSEUDO_CL300, unit_i, unit_i)
+            == dense_gp_oracle(3, 7, 0, dense_i, dense_i),
+    )
+}
+
+#[test]
+fn sparse_grouping_duplicate_coalescing_and_symbolic_cancellation() {
+    // Vector * Vector in Cl(1, 1, 1): 3 x 3 = 9 pairs, but e2 * e2 = 0 drops 1 pair,
+    // leaving 8 terms grouped strictly into 4 active blades: 0 (2), 3 (2), 5 (2), 6 (2).
+    assert(GP_VEC_CL111.term_count == 8)
+    assert(GP_VEC_CL111.group_count == 4)
+    assert(
+        GP_VEC_CL111.out_support == ((1 << 0) | (1 << 3) | (1 << 5) | (1 << 6)),
+    )
+    let g0 = OutputGroup { out_blade: 0, start: 0, count: 2 }
+    let g1 = OutputGroup { out_blade: 3, start: 2, count: 2 }
+    let g2 = OutputGroup { out_blade: 5, start: 4, count: 2 }
+    let g3 = OutputGroup { out_blade: 6, start: 6, count: 2 }
+    assert(GP_VEC_CL111.groups[0] == g0)
+    assert(GP_VEC_CL111.groups[1] == g1)
+    assert(GP_VEC_CL111.groups[2] == g2)
+    assert(GP_VEC_CL111.groups[3] == g3)
+
+    // Symmetric plan A*B + B*A: all 6 bivector terms cancel symbolically,
+    // leaving only 1 scalar group with duplicate contributions coalesced to +2 and -2.
+    assert(SYM_VEC_CL111.group_count == 1)
+    assert(SYM_VEC_CL111.term_count == 2)
+    assert(SYM_VEC_CL111.out_support == 1)
+    let t0 = PlanTerm { out_blade: 0, left_slot: 0, right_slot: 0, weight: 2 }
+    let t1 = PlanTerm { out_blade: 0, left_slot: 1, right_slot: 1, weight: -2 }
+    assert(SYM_VEC_CL111.terms[0] == t0)
+    assert(SYM_VEC_CL111.terms[1] == t1)
+
+    // Commutator plan A*B - B*A: scalar terms cancel symbolically,
+    // leaving 3 bivector groups with 6 terms of weight +/-2.
+    assert(COMM_VEC_CL111.group_count == 3)
+    assert(COMM_VEC_CL111.term_count == 6)
+    assert(
+        COMM_VEC_CL111.out_support == ((1 << 3) | (1 << 5) | (1 << 6)),
+    )
+
+    // Exact self-cancellation to sparse zero.
+    assert(ZERO_CANCEL_CL111.group_count == 0)
+    assert(ZERO_CANCEL_CL111.term_count == 0)
+    assert(ZERO_CANCEL_CL111.out_support == 0)
+
+    // Composed mixed plan Gp(A, B) + grade_0(Gp(A, B)): scalar weights doubled, bivector weights kept at +/-1.
+    assert(COMPOSED_MIXED_CL111.group_count == 4)
+    assert(COMPOSED_MIXED_CL111.term_count == 8)
+    assert(COMPOSED_MIXED_CL111.terms[0].weight == 2)
+    assert(COMPOSED_MIXED_CL111.terms[1].weight == -2)
+}
+
+#[test]
+fn composed_plans_and_runtime_cancellation_match_independent_oracle() {
+    // Vectors a = 3*e0 - 5*e1 + 7*e2, b = 11*e0 + 13*e1 - 17*e2.
+    let a_dense: [i64; 8] = [0, 3, -5, 0, 7, 0, 0, 0]
+    let b_dense: [i64; 8] = [0, 11, 13, 0, -17, 0, 0, 0]
+    let a_packed: [i64; 3] = pack_from_dense<8, 3>(VEC_MASK, a_dense)
+    let b_packed: [i64; 3] = pack_from_dense<8, 3>(VEC_MASK, b_dense)
+
+    let ab_oracle = dense_gp_oracle(3, 3, 2, a_dense, b_dense)
+    let ba_oracle = dense_gp_oracle(3, 3, 2, b_dense, a_dense)
+
+    assert(
+        eval_plan_to_dense<3, 3, 8>(GP_VEC_CL111, a_packed, b_packed) == ab_oracle,
+    )
+    assert(
+        eval_plan_to_dense<3, 3, 8>(SYM_VEC_CL111, a_packed, b_packed)
+            == dense_add(ab_oracle, ba_oracle),
+    )
+    assert(
+        eval_plan_to_dense<3, 3, 8>(COMM_VEC_CL111, a_packed, b_packed)
+            == dense_sub(ab_oracle, ba_oracle),
+    )
+    assert(
+        eval_plan_to_dense<3, 3, 8>(COMPOSED_MIXED_CL111, a_packed, b_packed)
+            == dense_add(ab_oracle, dense_grade(ab_oracle, 0)),
+    )
+    let zero_dense: [i64; 8] = [0; 8]
+    assert(
+        eval_plan_to_dense<3, 3, 8>(ZERO_CANCEL_CL111, a_packed, b_packed) == zero_dense,
+    )
+
+    // Runtime cancellation of distinct contributions: null vector (e0 + e1)^2 == 0 in Cl(1, 1, 1).
+    let null_dense: [i64; 8] = [0, 4, 4, 0, 0, 0, 0, 0]
+    let null_packed: [i64; 3] = pack_from_dense<8, 3>(VEC_MASK, null_dense)
+    let null_sq = eval_plan_to_dense<3, 3, 8>(GP_VEC_CL111, null_packed, null_packed)
+    assert(null_sq == zero_dense)
+    assert(
+        null_sq == dense_gp_oracle(3, 3, 2, null_dense, null_dense),
+    )
+
+    // Four-term multivector product over {1, e0, e1, e01}: every active output blade
+    // receives four distinct signed contributions, while blades 4..7 stay sparse zero.
+    let m1_dense: [i64; 8] = [2, 3, 5, 7, 0, 0, 0, 0]
+    let m2_dense: [i64; 8] = [11, -13, 17, -19, 0, 0, 0, 0]
+    let m1_packed: [i64; 4] = pack_from_dense<8, 4>(SUB01_MASK, m1_dense)
+    let m2_packed: [i64; 4] = pack_from_dense<8, 4>(SUB01_MASK, m2_dense)
+    assert(
+        GP_SUB01_CL111.group_count == 4 && GP_SUB01_CL111.term_count == 16,
+    )
+    assert(
+        eval_plan_to_dense<4, 4, 8>(GP_SUB01_CL111, m1_packed, m2_packed)
+            == dense_gp_oracle(3, 3, 2, m1_dense, m2_dense),
+    )
+
+    // Second metric Cl(2, 0, 1) (degenerate e0^2 = 0, positive e1^2 = e2^2 = +1).
+    assert(
+        GP_VEC_CL201.group_count == 4 && GP_VEC_CL201.term_count == 8,
+    )
+    assert(
+        eval_plan_to_dense<3, 3, 8>(GP_VEC_CL201, a_packed, b_packed)
+            == dense_gp_oracle(3, 6, 0, a_dense, b_dense),
+    )
+}
+
+#[test]
+fn two_stage_composed_sandwich_and_reverse_match_oracle() {
+    let a_dense: [i64; 8] = [0, 3, -5, 0, 7, 0, 0, 0]
+    let b_dense: [i64; 8] = [0, 11, 13, 0, -17, 0, 0, 0]
+    let c_dense: [i64; 8] = [0, 2, 1, 0, 5, 0, 0, 0]
+    let a_packed: [i64; 3] = pack_from_dense<8, 3>(VEC_MASK, a_dense)
+    let b_packed: [i64; 3] = pack_from_dense<8, 3>(VEC_MASK, b_dense)
+    let c_packed: [i64; 3] = pack_from_dense<8, 3>(VEC_MASK, c_dense)
+
+    let ab_oracle = dense_gp_oracle(3, 3, 2, a_dense, b_dense)
+    assert(
+        eval_plan_to_dense<3, 3, 8>(REV_GP_VEC_CL111, a_packed, b_packed)
+            == dense_reverse(ab_oracle),
+    )
+
+    // Stage 1 produces packed 4-element intermediate; Stage 2 consumes it directly.
+    let ab_packed: [i64; 4] = eval_plan_packed<3, 3, 4>(GP_VEC_CL111, a_packed, b_packed)
+
+    // Distinct vectors (a * b) * c preserve a nonzero trivector e012 (blade 7).
+    let abc_sparse = eval_plan_to_dense<4, 3, 8>(GP_STAGE2_CL111, ab_packed, c_packed)
+    let abc_oracle = dense_gp_oracle(3, 3, 2, ab_oracle, c_dense)
+    assert(abc_sparse == abc_oracle)
+    assert(abc_sparse[7] != 0)
+
+    // Sandwich (a * b) * a cancels the trivector identically at runtime.
+    let aba_sparse = eval_plan_to_dense<4, 3, 8>(GP_STAGE2_CL111, ab_packed, a_packed)
+    let aba_oracle = dense_gp_oracle(3, 3, 2, ab_oracle, a_dense)
+    assert(aba_sparse == aba_oracle)
+    assert(aba_sparse[7] == 0)
+}
