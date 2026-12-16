@@ -46,14 +46,17 @@ fn layout_of(text: &str) -> Layout {
             ref other => panic!("global {name} is not an array: {other:?}"),
         }
     };
-    Layout { in_stride: stride("input"), out_stride: stride("output") }
+    Layout {
+        in_stride: stride("input"),
+        out_stride: stride("output"),
+    }
 }
 
 fn entry_text(k: &Kernel) -> String {
     common::with_fixture(k.fixture, |db, top_mod| {
         let f = common::find_func(db, top_mod, k.name).expect("kernel");
-        let lowered = lower_scalar_kernel_with(db, f, Options::default())
-            .unwrap_or_else(|e| panic!("{e}"));
+        let lowered =
+            lower_scalar_kernel_with(db, f, Options::default()).unwrap_or_else(|e| panic!("{e}"));
         fe_gpu::wgsl::print_module(&lowered.module).expect("print entry")
     })
 }
@@ -77,7 +80,9 @@ struct AdapterDesc {
 fn open() -> (Gpu, AdapterDesc) {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
-    let want = std::env::var("FE_GPU_ADAPTER").ok().filter(|s| !s.is_empty());
+    let want = std::env::var("FE_GPU_ADAPTER")
+        .ok()
+        .filter(|s| !s.is_empty());
     let adapter = match &want {
         Some(w) => adapters
             .iter()
@@ -86,7 +91,9 @@ fn open() -> (Gpu, AdapterDesc) {
                 let names: Vec<_> = adapters.iter().map(|a| a.get_info().name).collect();
                 panic!("no adapter matches FE_GPU_ADAPTER={w}; available: {names:?}")
             }),
-        None => adapters.first().expect("no wgpu adapter found (is a Vulkan ICD visible?)"),
+        None => adapters
+            .first()
+            .expect("no wgpu adapter found (is a Vulkan ICD visible?)"),
     };
     let info = adapter.get_info();
     let desc = AdapterDesc {
@@ -104,7 +111,14 @@ fn open() -> (Gpu, AdapterDesc) {
     device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
         sink.lock().unwrap().push(e.to_string());
     }));
-    (Gpu { device, queue, errors }, desc)
+    (
+        Gpu {
+            device,
+            queue,
+            errors,
+        },
+        desc,
+    )
 }
 
 fn ms(t: std::time::Duration) -> f64 {
@@ -127,8 +141,14 @@ fn bind<'a>(
         label: None,
         layout: &pipeline.get_bind_group_layout(0),
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: input.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: output.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: input.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: output.as_entire_binding(),
+            },
         ],
     })
 }
@@ -148,7 +168,11 @@ fn dispatch(
 ) -> Vec<u32> {
     let in_bytes = (n * lay.in_stride) as u64;
     let out_bytes = (n * lay.out_stride) as u64;
-    assert_eq!(input_words.len() * 4, n * lay.in_stride, "input data matches the element stride");
+    assert_eq!(
+        input_words.len() * 4,
+        n * lay.in_stride,
+        "input data matches the element stride"
+    );
     let usage = |extra| wgpu::BufferUsages::STORAGE | extra;
     let input = g.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("input"),
@@ -189,7 +213,10 @@ fn dispatch(
         g.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &pipeline.get_bind_group_layout(1),
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: b.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: b.as_entire_binding(),
+            }],
         })
     });
     let mut enc = g.device.create_command_encoder(&Default::default());
@@ -209,9 +236,17 @@ fn dispatch(
     g.queue.submit([enc.finish()]);
     let slot = Arc::new(Mutex::new(None));
     let s2 = slot.clone();
-    staging.slice(..).map_async(wgpu::MapMode::Read, move |r| *s2.lock().unwrap() = Some(r));
-    g.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
-    slot.lock().unwrap().take().expect("map callback ran").expect("map ok");
+    staging
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |r| *s2.lock().unwrap() = Some(r));
+    g.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll");
+    slot.lock()
+        .unwrap()
+        .take()
+        .expect("map callback ran")
+        .expect("map ok");
     let view = staging.slice(..).get_mapped_range();
     let out: Vec<u32> = view
         .as_chunks::<4>()
@@ -225,9 +260,17 @@ fn dispatch(
     if status {
         let slot = Arc::new(Mutex::new(None));
         let s2 = slot.clone();
-        status_staging.slice(..).map_async(wgpu::MapMode::Read, move |r| *s2.lock().unwrap() = Some(r));
-        g.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
-        slot.lock().unwrap().take().expect("map callback ran").expect("map ok");
+        status_staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |r| *s2.lock().unwrap() = Some(r));
+        g.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        slot.lock()
+            .unwrap()
+            .take()
+            .expect("map callback ran")
+            .expect("map ok");
         let view = status_staging.slice(..).get_mapped_range();
         let word = u32::from_le_bytes(view[..4].try_into().unwrap());
         drop(view);
@@ -265,12 +308,29 @@ fn run_variant(
 ) -> Row {
     let lay = layout_of(text);
     let status = text.contains("@group(1) @binding(0)");
-    println!("GPUSTATUS {} variant={variant} status_binding={}", k.name, status as u8);
+    println!(
+        "GPUSTATUS {} variant={variant} status_binding={}",
+        k.name, status as u8
+    );
     let first = &cases[0];
     let first_in = first.input_words();
-    assert_eq!(first_in.len() * 4, lay.in_stride, "{}: input stride from the printed text", k.name);
-    assert_eq!(first.want.len() * 4, lay.out_stride, "{}: output stride from the printed text", k.name);
-    let mut timing = Timing { module_ms: vec![], pipeline_ms: vec![], first_dispatch_ms: vec![] };
+    assert_eq!(
+        first_in.len() * 4,
+        lay.in_stride,
+        "{}: input stride from the printed text",
+        k.name
+    );
+    assert_eq!(
+        first.want.len() * 4,
+        lay.out_stride,
+        "{}: output stride from the printed text",
+        k.name
+    );
+    let mut timing = Timing {
+        module_ms: vec![],
+        pipeline_ms: vec![],
+        first_dispatch_ms: vec![],
+    };
     let mut mismatches = 0;
     for rep in 0..REPS {
         let (g, desc) = open();
@@ -283,19 +343,27 @@ fn run_variant(
             source: wgpu::ShaderSource::Wgsl(text.into()),
         });
         timing.module_ms.push(ms(t.elapsed()));
-        pop_check(scope, &format!("{} {variant}: create_shader_module", k.name));
+        pop_check(
+            scope,
+            &format!("{} {variant}: create_shader_module", k.name),
+        );
         // (b) pipeline creation and the error-scope round trip
         let scope = g.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let t = Instant::now();
-        let pipeline = g.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(k.name),
-            layout: None,
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        pop_check(scope, &format!("{} {variant}: create_compute_pipeline", k.name));
+        let pipeline = g
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(k.name),
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        pop_check(
+            scope,
+            &format!("{} {variant}: create_compute_pipeline", k.name),
+        );
         timing.pipeline_ms.push(ms(t.elapsed()));
         // (c) first dispatch of one element, to the end of the wait
         let scope = g.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -330,7 +398,14 @@ fn run_variant(
         let errs = g.errors.lock().unwrap();
         assert!(errs.is_empty(), "uncaptured errors: {errs:?}");
     }
-    Row { kernel: k.name, variant, bytes: text.len(), timing, cases: cases.len(), mismatches }
+    Row {
+        kernel: k.name,
+        variant,
+        bytes: text.len(),
+        timing,
+        cases: cases.len(),
+        mismatches,
+    }
 }
 
 fn slug(s: &str) -> String {
@@ -367,9 +442,21 @@ fn json_list(v: &[f64]) -> String {
 #[test]
 fn gpu_run() {
     let kernels = [
-        Kernel { name: "fixed_add", fixture: "fixed_add.fe", cases: fixed_add::cases },
-        Kernel { name: "orbit_step", fixture: "orbit_step.fe", cases: orbit_step::cases },
-        Kernel { name: "butterfly", fixture: "butterfly.fe", cases: butterfly::cases },
+        Kernel {
+            name: "fixed_add",
+            fixture: "fixed_add.fe",
+            cases: fixed_add::cases,
+        },
+        Kernel {
+            name: "orbit_step",
+            fixture: "orbit_step.fe",
+            cases: orbit_step::cases,
+        },
+        Kernel {
+            name: "butterfly",
+            fixture: "butterfly.fe",
+            cases: butterfly::cases,
+        },
     ];
     let mut adapter = None;
     let mut rows = Vec::new();
@@ -449,6 +536,10 @@ fn gpu_run() {
         println!("wrote {}", path.display());
     }
     for r in &rows {
-        assert_eq!(r.mismatches, 0, "{} {}: GPU output differs from the oracle", r.kernel, r.variant);
+        assert_eq!(
+            r.mismatches, 0,
+            "{} {}: GPU output differs from the oracle",
+            r.kernel, r.variant
+        );
     }
 }

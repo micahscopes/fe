@@ -86,7 +86,10 @@ fn run_stockham_interp(module: &Module, root_fn: usize, input: &[u32], n_root: u
             (1u32, vec![SENTINEL; n]),
             (2u32, params.to_vec()),
         ]);
-        let mut state = StageState { buffers, global_x: 0 };
+        let mut state = StageState {
+            buffers,
+            global_x: 0,
+        };
         let outcome = run_dispatch(module, root_fn, &mut state, threads as u32)
             .unwrap_or_else(|e| panic!("interpreter stage {stage_idx}: {e}"));
         assert_eq!(
@@ -143,9 +146,21 @@ fn verify_ntt_entry(entry_name: &str) {
             manifest,
             Manifest {
                 buffers: vec![
-                    Binding { slot: 0, elem: Ty::U32, access: Access::Read },
-                    Binding { slot: 1, elem: Ty::U32, access: Access::ReadWrite },
-                    Binding { slot: 2, elem: Ty::U32, access: Access::Read },
+                    Binding {
+                        slot: 0,
+                        elem: Ty::U32,
+                        access: Access::Read
+                    },
+                    Binding {
+                        slot: 1,
+                        elem: Ty::U32,
+                        access: Access::ReadWrite
+                    },
+                    Binding {
+                        slot: 2,
+                        elem: Ty::U32,
+                        access: Access::Read
+                    },
                 ],
                 status: true,
             }
@@ -153,8 +168,8 @@ fn verify_ntt_entry(entry_name: &str) {
 
         let own = fe_gpu::wgsl::print_module(&lowered.module)
             .unwrap_or_else(|e| panic!("print `{entry_name}` failed: {e}"));
-        let naga_text = naga_roundtrip(&own)
-            .unwrap_or_else(|e| panic!("naga rejected `{entry_name}`:\n{e}"));
+        let naga_text =
+            naga_roundtrip(&own).unwrap_or_else(|e| panic!("naga rejected `{entry_name}`:\n{e}"));
 
         if let Some(out_dir) = common::out_dir() {
             let wgsl_dir = out_dir.join("wgsl");
@@ -190,11 +205,7 @@ fn verify_ntt_entry(entry_name: &str) {
                 vec![1, 2, 3, 4, 5, 6, 7, 8],
                 Some(vec![2, 1, 12, 3, 13, 6, 14, 8]),
             ),
-            (
-                "unreduced",
-                vec![0, 17, 18, 33, 100, 1000, 16, 34],
-                None,
-            ),
+            ("unreduced", vec![0, 17, 18, 33, 100, 1000, 16, 34], None),
             ("rand_0", random_f17_vec(&mut rng8, 8), None),
             ("rand_1", random_f17_vec(&mut rng8, 8), None),
         ];
@@ -219,8 +230,14 @@ fn verify_ntt_entry(entry_name: &str) {
                 "NTT_CASE {} n=8 case={} interp_mismatches={} gpu_mismatches={} stages_pipeline_ms={:.2}",
                 entry_name, label, mi, mg, pipeline_ms
             );
-            assert_eq!(mi, 0, "{entry_name} N=8 {label}: interp={got_interp:?} want={want:?}");
-            assert_eq!(mg, 0, "{entry_name} N=8 {label}: gpu={got_gpu:?} want={want:?}");
+            assert_eq!(
+                mi, 0,
+                "{entry_name} N=8 {label}: interp={got_interp:?} want={want:?}"
+            );
+            assert_eq!(
+                mg, 0,
+                "{entry_name} N=8 {label}: gpu={got_gpu:?} want={want:?}"
+            );
         }
 
         // N = 16 test vectors over F_17 (g = 3, 4 Stockham stages).
@@ -230,10 +247,7 @@ fn verify_ntt_entry(entry_name: &str) {
                 "impulse",
                 vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             ),
-            (
-                "ramp",
-                (1..=16).collect(),
-            ),
+            ("ramp", (1..=16).collect()),
             ("rand_0", random_f17_vec(&mut rng16, 16)),
             ("rand_1", random_f17_vec(&mut rng16, 16)),
         ];
@@ -254,8 +268,14 @@ fn verify_ntt_entry(entry_name: &str) {
                 "NTT_CASE {} n=16 case={} interp_mismatches={} gpu_mismatches={} stages_pipeline_ms={:.2}",
                 entry_name, label, mi, mg, pipeline_ms
             );
-            assert_eq!(mi, 0, "{entry_name} N=16 {label}: interp={got_interp:?} want={want:?}");
-            assert_eq!(mg, 0, "{entry_name} N=16 {label}: gpu={got_gpu:?} want={want:?}");
+            assert_eq!(
+                mi, 0,
+                "{entry_name} N=16 {label}: interp={got_interp:?} want={want:?}"
+            );
+            assert_eq!(
+                mg, 0,
+                "{entry_name} N=16 {label}: gpu={got_gpu:?} want={want:?}"
+            );
         }
 
         println!(
@@ -275,7 +295,9 @@ fn verify_ntt_entry(entry_name: &str) {
 #[test]
 fn corelib_analyzes_cleanly_under_gpu_target() {
     let mut db = DriverDataBase::default();
-    db.compilation_settings().set_target(&mut db).to(Target::Gpu);
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Gpu);
     let core = db.builtin_core();
     let hir = db.run_on_ingot(core);
     let hir_text = hir.format_diags(&db);
@@ -308,8 +330,8 @@ fn ntt_stage_monomorphic_control_matches_dft_oracle() {
 #[test]
 fn transform_to_gpu_lowering_probes() {
     with_fixture("ntt_stage.fe", |db, top_mod| {
-        let f_struct = find_func(db, top_mod, "refused_struct_buffer")
-            .expect("refused_struct_buffer");
+        let f_struct =
+            find_func(db, top_mod, "refused_struct_buffer").expect("refused_struct_buffer");
         let err_struct = lower_function(db, f_struct)
             .err()
             .expect("refused_struct_buffer must fail lowering")
@@ -394,27 +416,32 @@ pub fn ntt_stage_f17_mono_checked() uses (
     dst.store(dst_base + half, f17_sub(a, t))
 }
 "#;
-    with_source("ntt_stage_checked.fe", source, Target::Gpu, |db, top_mod| {
-        let f = find_func(db, top_mod, "ntt_stage_f17_mono_checked")
-            .expect("ntt_stage_f17_mono_checked");
-        let lowered = lower_function(db, f).unwrap_or_else(|e| panic!("{e}"));
-        let own = fe_gpu::wgsl::print_module(&lowered.module).expect("print");
-        let naga_text = naga_roundtrip(&own).unwrap_or_else(|e| panic!("naga:\n{e}"));
-        if let Some(out_dir) = common::out_dir() {
-            let wgsl_dir = out_dir.join("wgsl");
-            std::fs::create_dir_all(&wgsl_dir).expect("create wgsl dir");
-            std::fs::write(wgsl_dir.join("ntt_stage_f17_mono_checked.wgsl"), &own)
-                .expect("write checked wgsl");
-        }
-        let ramp = vec![1, 2, 3, 4, 5, 6, 7, 8];
-        let got = run_stockham_interp(&lowered.module, lowered.root, &ramp, F17_ROOT_8);
-        assert_eq!(got, dft_oracle(&ramp, F17_P, F17_ROOT_8));
-        println!(
-            "NTT_WGSL ntt_stage_f17_mono_checked own_bytes={} naga_bytes={} functions={} statements={}",
-            own.len(),
-            naga_text.len(),
-            lowered.module.functions.len(),
-            lowered.module.statement_count(),
-        );
-    });
+    with_source(
+        "ntt_stage_checked.fe",
+        source,
+        Target::Gpu,
+        |db, top_mod| {
+            let f = find_func(db, top_mod, "ntt_stage_f17_mono_checked")
+                .expect("ntt_stage_f17_mono_checked");
+            let lowered = lower_function(db, f).unwrap_or_else(|e| panic!("{e}"));
+            let own = fe_gpu::wgsl::print_module(&lowered.module).expect("print");
+            let naga_text = naga_roundtrip(&own).unwrap_or_else(|e| panic!("naga:\n{e}"));
+            if let Some(out_dir) = common::out_dir() {
+                let wgsl_dir = out_dir.join("wgsl");
+                std::fs::create_dir_all(&wgsl_dir).expect("create wgsl dir");
+                std::fs::write(wgsl_dir.join("ntt_stage_f17_mono_checked.wgsl"), &own)
+                    .expect("write checked wgsl");
+            }
+            let ramp = vec![1, 2, 3, 4, 5, 6, 7, 8];
+            let got = run_stockham_interp(&lowered.module, lowered.root, &ramp, F17_ROOT_8);
+            assert_eq!(got, dft_oracle(&ramp, F17_P, F17_ROOT_8));
+            println!(
+                "NTT_WGSL ntt_stage_f17_mono_checked own_bytes={} naga_bytes={} functions={} statements={}",
+                own.len(),
+                naga_text.len(),
+                lowered.module.functions.len(),
+                lowered.module.statement_count(),
+            );
+        },
+    );
 }

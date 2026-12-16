@@ -36,7 +36,10 @@ pub fn with_fixture_for<R>(
     let url = Url::from_file_path(&path).expect("absolute fixture path");
     let content = std::fs::read_to_string(&path).expect("fixture should load");
     db.workspace().touch(&mut db, url.clone(), Some(content));
-    let file = db.workspace().get(&db, &url).expect("file should be loaded");
+    let file = db
+        .workspace()
+        .get(&db, &url)
+        .expect("file should be loaded");
     driver::generation::prepare_file(&mut db, file)
         .unwrap_or_else(|error| panic!("{}", error.located(&db)));
     let top_mod = db.top_mod(file);
@@ -74,10 +77,16 @@ pub fn naga_roundtrip(src: &str) -> Result<String, String> {
 pub fn diagnostics_for(name: &str, source: &str, target: Target) -> String {
     let mut db = DriverDataBase::default();
     db.compilation_settings().set_target(&mut db).to(target);
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
     let url = Url::from_file_path(&path).expect("absolute fixture path");
-    db.workspace().touch(&mut db, url.clone(), Some(source.to_string()));
-    let file = db.workspace().get(&db, &url).expect("file should be loaded");
+    db.workspace()
+        .touch(&mut db, url.clone(), Some(source.to_string()));
+    let file = db
+        .workspace()
+        .get(&db, &url)
+        .expect("file should be loaded");
     driver::generation::prepare_file(&mut db, file)
         .unwrap_or_else(|error| panic!("{}", error.located(&db)));
     let top_mod = db.top_mod(file);
@@ -97,8 +106,12 @@ pub fn with_source<R>(
         .join("tests/fixtures")
         .join(name);
     let url = Url::from_file_path(&path).expect("absolute fixture path");
-    db.workspace().touch(&mut db, url.clone(), Some(source.to_string()));
-    let file = db.workspace().get(&db, &url).expect("file should be loaded");
+    db.workspace()
+        .touch(&mut db, url.clone(), Some(source.to_string()));
+    let file = db
+        .workspace()
+        .get(&db, &url)
+        .expect("file should be loaded");
     driver::generation::prepare_file(&mut db, file)
         .unwrap_or_else(|error| panic!("{}", error.located(&db)));
     let top_mod = db.top_mod(file);

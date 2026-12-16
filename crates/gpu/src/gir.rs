@@ -188,7 +188,9 @@ pub enum Expr {
     /// The x position of this invocation in the dispatch space (stage modules only).
     GlobalX,
     /// The number of elements of the buffer bound at `slot` (stage modules only).
-    BufLen { slot: u32 },
+    BufLen {
+        slot: u32,
+    },
     /// The element of the buffer bound at `slot` (stage modules only). `elem` is `U32`
     /// or `I32`.
     BufLoad {
@@ -366,8 +368,13 @@ impl Module {
     pub(crate) fn contains_enum(&self, ty: &Ty) -> bool {
         match ty {
             Ty::Array { elem, .. } => self.contains_enum(elem),
-            Ty::Struct(id) => self.enum_structs.contains(id)
-                || self.structs[*id].fields.iter().any(|(_, field)| self.contains_enum(field)),
+            Ty::Struct(id) => {
+                self.enum_structs.contains(id)
+                    || self.structs[*id]
+                        .fields
+                        .iter()
+                        .any(|(_, field)| self.contains_enum(field))
+            }
             _ => false,
         }
     }

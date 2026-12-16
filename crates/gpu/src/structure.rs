@@ -68,7 +68,10 @@ impl std::fmt::Display for StructureError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StructureError::Irreducible { function } => {
-                write!(f, "internal error: the block graph of `{function}` is not reducible")
+                write!(
+                    f,
+                    "internal error: the block graph of `{function}` is not reducible"
+                )
             }
             StructureError::Internal { function, message } => {
                 write!(f, "internal error structuring `{function}`: {message}")
@@ -95,7 +98,9 @@ struct Pending {
 
 #[derive(Clone, Debug)]
 enum FrameKind {
-    Block { target: usize },
+    Block {
+        target: usize,
+    },
     Loop {
         header: usize,
         exit: Option<usize>,
@@ -410,9 +415,7 @@ impl<'a> Ctx<'a> {
             self.chain(
                 &outer,
                 frames,
-                &mut |this: &mut Self, frames: &mut Vec<Frame>| {
-                    this.emit_loop(x, &inner, frames)
-                },
+                &mut |this: &mut Self, frames: &mut Vec<Frame>| this.emit_loop(x, &inner, frames),
             )
         } else {
             let ys: Vec<usize> = self.children[x]
@@ -465,9 +468,11 @@ impl<'a> Ctx<'a> {
         frames.push(frame);
         self.stats.loops += 1;
         let ys: Vec<usize> = inner.iter().rev().copied().collect();
-        let body = self.chain(&ys, frames, &mut |this: &mut Self, frames: &mut Vec<Frame>| {
-            this.code_for_node(h, frames)
-        })?;
+        let body = self.chain(
+            &ys,
+            frames,
+            &mut |this: &mut Self, frames: &mut Vec<Frame>| this.code_for_node(h, frames),
+        )?;
         let popped = frames.pop().expect("loop frame");
         assert_eq!(popped.id, loop_id);
         let mut out = vec![Stmt::Loop { body }];

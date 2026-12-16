@@ -124,7 +124,11 @@ fn interpret(
     };
     let outcome = run_dispatch(module, root, &mut state, THREADS as u32)
         .unwrap_or_else(|e| panic!("interpreter: {e}"));
-    assert_eq!(outcome, Dispatch::Completed, "no invocation of these cases faults");
+    assert_eq!(
+        outcome,
+        Dispatch::Completed,
+        "no invocation of these cases faults"
+    );
     state.buffers
 }
 
@@ -204,7 +208,11 @@ fn run_case(case: Case) {
             case.name
         );
         assert_eq!(mismatches_oracle, 0, "{}: adapter vs oracle", case.name);
-        assert_eq!(mismatches_interp, 0, "{}: adapter vs interpreter", case.name);
+        assert_eq!(
+            mismatches_interp, 0,
+            "{}: adapter vs interpreter",
+            case.name
+        );
     });
 }
 
@@ -281,7 +289,10 @@ pub fn main() uses (a: ReadBuffer<0, bool>) {
 "#,
     );
     println!("REFUSED_BOOL {err}");
-    assert!(err.contains("`bool` buffer elements are not supported"), "{err}");
+    assert!(
+        err.contains("`bool` buffer elements are not supported"),
+        "{err}"
+    );
 }
 
 /// The same slot required for reading and for writing, with one element type, is one
@@ -376,7 +387,10 @@ fn refuses_stage_on_evm() {
     let source = read_fixture("stage_add_one.fe");
     let diags = diagnostics_for("stage_add_one.fe", &source, Target::Evm);
     println!("STAGE_ON_EVM\n{diags}");
-    assert!(!diags.is_empty(), "the evm root must not supply the gpu abilities");
+    assert!(
+        !diags.is_empty(),
+        "the evm root must not supply the gpu abilities"
+    );
     assert!(
         diags.contains("the root effect `Evm` does not provide `Invocation`"),
         "{diags}"
@@ -405,7 +419,10 @@ pub fn main() -> u32 {
         let user = find_func(db, top_mod, "sys_gpu_load").expect("user function");
         assert_eq!(runtime_builtin_func_kind(db, user), None);
         for (path, kind) in [
-            ("std::gpu::sys_gpu_global_x", RuntimeBuiltinFuncKind::GpuGlobalX),
+            (
+                "std::gpu::sys_gpu_global_x",
+                RuntimeBuiltinFuncKind::GpuGlobalX,
+            ),
             ("std::gpu::sys_gpu_len", RuntimeBuiltinFuncKind::GpuLen),
             ("std::gpu::sys_gpu_load", RuntimeBuiltinFuncKind::GpuLoad),
             ("std::gpu::sys_gpu_store", RuntimeBuiltinFuncKind::GpuStore),
@@ -431,19 +448,33 @@ fn generated_stage_preserves_effects() {
     with_fixture("generated_stage.fe", |db, top| {
         let entry = find_func(db, top, "entry").unwrap();
         let lowered = lower_function(db, entry).unwrap();
-        assert_eq!(lowered.manifest, Some(Manifest {
-            buffers: vec![
-                Binding { slot: 0, elem: Ty::U32, access: Access::Read },
-                Binding { slot: 1, elem: Ty::U32, access: Access::ReadWrite },
-            ],
-            status: true,
-        }));
+        assert_eq!(
+            lowered.manifest,
+            Some(Manifest {
+                buffers: vec![
+                    Binding {
+                        slot: 0,
+                        elem: Ty::U32,
+                        access: Access::Read
+                    },
+                    Binding {
+                        slot: 1,
+                        elem: Ty::U32,
+                        access: Access::ReadWrite
+                    },
+                ],
+                status: true,
+            })
+        );
         let (wgsl, _) = common::wgsl_roundtrip(&lowered.module);
         let input = words(881, N);
         let mut buffers = BTreeMap::from([(0, input.clone()), (1, vec![SENTINEL; N + 1])]);
         let mut expected = input;
         expected.push(SENTINEL);
-        assert_eq!(interpret(&lowered.module, lowered.root, &buffers)[&1], expected);
+        assert_eq!(
+            interpret(&lowered.module, lowered.root, &buffers)[&1],
+            expected
+        );
         assert_eq!(run_on_gpu(&wgsl, &buffers, 1, true).0, expected);
         buffers.insert(1, vec![SENTINEL; N - 1]);
         let result = device::run_stage(&wgsl, &buffers, 1, WORKGROUPS as u32, true);

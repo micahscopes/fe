@@ -1678,9 +1678,9 @@ fn tree_sitter_reads_parentheses_around_a_list_splice_as_a_tuple() {
 fn tree_sitter_and_the_parser_refuse_a_list_splice_outside_a_list() {
     let mut parser = new_parser();
     for invalid in [
-        // an array is not a tuple, a call or a list the parser admits
-        "const fn m() { quote { const fn f() -> [u8; 2] { [${..xs}] } } }",
+        // an array repeat operand takes an expression, not a spread
         "const fn m() { quote { const fn f() { [${..x}; 2] } } }",
+        "const fn m() { quote { const fn f() { [0; ${..x}] } } }",
         // a type alone, a pointer, an array type, a parameter type, an
         // associated type argument
         "const fn m() { quote { type S = ${..ts} } }",
@@ -1725,6 +1725,20 @@ fn tree_sitter_and_the_parser_refuse_a_list_splice_outside_a_list() {
         "const fn m() { quote { const fn f() { let y = 1\n ${xs} } } }",
         "const fn m() { quote { (_, ${p}) } }",
         "const fn m() { quote { impl S { ${ms} } } }",
+    ] {
+        let (_, errors) = parse_source_file(valid, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{valid}: {errors:?}");
+        let errors = parse_errors(&mut parser, valid);
+        assert!(errors.is_empty(), "{valid}: {errors:?}");
+    }
+}
+
+#[test]
+fn tree_sitter_and_the_parser_accept_list_splices_in_array_literals() {
+    let mut parser = new_parser();
+    for valid in [
+        "const fn m() { quote { const fn f() -> [u8; 2] { [${..xs}] } } }",
+        "const fn m() { quote { const fn f() { [1, ${..xs}, 2] } } }",
     ] {
         let (_, errors) = parse_source_file(valid, RecoveryMode::NoRecover);
         assert!(errors.is_empty(), "{valid}: {errors:?}");

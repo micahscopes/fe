@@ -5,21 +5,24 @@
 
 mod common;
 
-use ::common::compilation::Target;
 use ::common::InputDb;
+use ::common::compilation::Target;
 use ::common::stdlib::HasBuiltinStd;
 use common::diagnostics_for;
-use driver::DriverDataBase;
 use common::find_func;
+use driver::DriverDataBase;
 use fe_gpu::lower::lower_function;
 use salsa::Setter;
-use std::path::PathBuf;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use url::Url;
 
 fn check(tag: &str, target: Target, src: &str) -> String {
     let diags = diagnostics_for("surface_probe.fe", src, target);
-    println!("{tag} target={target:?}\n{}\n--- diagnostics ---\n{diags}\n--- end {tag} ---", src.trim());
+    println!(
+        "{tag} target={target:?}\n{}\n--- diagnostics ---\n{diags}\n--- end {tag} ---",
+        src.trim()
+    );
     diags
 }
 
@@ -33,11 +36,19 @@ fn with_source<R>(
     db.compilation_settings().set_target(&mut db).to(target);
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/surface_probe.fe");
     let url = Url::from_file_path(&path).expect("absolute path");
-    db.workspace().touch(&mut db, url.clone(), Some(src.to_string()));
-    let file = db.workspace().get(&db, &url).expect("file should be loaded");
+    db.workspace()
+        .touch(&mut db, url.clone(), Some(src.to_string()));
+    let file = db
+        .workspace()
+        .get(&db, &url)
+        .expect("file should be loaded");
     let top_mod = db.top_mod(file);
     let diags = db.run_on_top_mod(top_mod);
-    assert!(!diags.has_errors(&db), "source has errors:\n{}", diags.format_diags(&db));
+    assert!(
+        !diags.has_errors(&db),
+        "source has errors:\n{}",
+        diags.format_diags(&db)
+    );
     f(&db, top_mod)
 }
 
@@ -53,7 +64,9 @@ fn dump_and_lower(tag: &str, src: &str, funcs: &[&str]) {
             let lowered = catch_unwind(AssertUnwindSafe(|| lower_function(db, f)));
             match lowered {
                 Ok(Ok(_)) => println!("{tag}_LOWER function={name} OK"),
-                Ok(Err(e)) => println!("{tag}_LOWER function={name} ERROR\n{e}\n--- end {tag}_LOWER ---"),
+                Ok(Err(e)) => {
+                    println!("{tag}_LOWER function={name} ERROR\n{e}\n--- end {tag}_LOWER ---")
+                }
                 Err(e) => println!("{tag}_LOWER function={name} PANIC {:?}", panic_text(&e)),
             }
         }
@@ -286,7 +299,10 @@ fn p4_other_targets_refuse() {
 fn p5_provider_written_in_fe() {
     for target in Target::ALL {
         let split = check("PROBE_P5_SPLIT", target, &p5_split());
-        println!("PROBE_P5_SPLIT target={target:?} accepted={}", split.is_empty());
+        println!(
+            "PROBE_P5_SPLIT target={target:?} accepted={}",
+            split.is_empty()
+        );
         assert!(split.is_empty(), "{split}");
     }
     let main = check("PROBE_P5_SPLIT_MAIN", Target::Gpu, &p5_split_main());
@@ -297,7 +313,10 @@ fn p5_provider_written_in_fe() {
     assert!(single.is_empty(), "{single}");
     let generic = check("PROBE_P5_GENERIC_SLOT", Target::Gpu, &p5_generic_slot());
     println!("PROBE_P5_GENERIC_SLOT accepted={}", generic.is_empty());
-    assert!(generic.contains("missing effect") && generic.contains("is provided twice in one `with`"), "{generic}");
+    assert!(
+        generic.contains("missing effect") && generic.contains("is provided twice in one `with`"),
+        "{generic}"
+    );
 }
 
 const P6_LIBRARY_TRAITS: &str = "
@@ -377,10 +396,18 @@ const fn run_mut() -> usize {
 
 #[test]
 fn p6_compile_time_evaluation() {
-    let a = check("PROBE_P6_LIBRARY_TRAITS", Target::Gpu, &format!("{USE}{P6_LIBRARY_TRAITS}"));
+    let a = check(
+        "PROBE_P6_LIBRARY_TRAITS",
+        Target::Gpu,
+        &format!("{USE}{P6_LIBRARY_TRAITS}"),
+    );
     println!("PROBE_P6_LIBRARY_TRAITS accepted={}", a.is_empty());
     assert!(a.contains("is not a `const fn`"), "{a}");
-    let b = check("PROBE_P6_CONST_TRAITS", Target::Gpu, &format!("{USE}{P6_CONST_TRAITS}"));
+    let b = check(
+        "PROBE_P6_CONST_TRAITS",
+        Target::Gpu,
+        &format!("{USE}{P6_CONST_TRAITS}"),
+    );
     println!("PROBE_P6_CONST_TRAITS accepted={}", b.is_empty());
     assert!(b.is_empty(), "{b}");
     let c = check(
@@ -388,11 +415,24 @@ fn p6_compile_time_evaluation() {
         Target::Gpu,
         &format!("{USE}{P6_CONST_TRAITS}{P6_CONST_WRONG_VALUE}"),
     );
-    println!("PROBE_P6_CONST_TRAITS_WRONG_VALUE accepted={}", c.is_empty());
-    assert!(c.contains("expected `[u8; 32]`, but `[u8; 31]` is given"), "{c}");
-    let d = check("PROBE_P6_MUTABLE", Target::Gpu, &format!("{USE}{P6_MUTABLE}"));
+    println!(
+        "PROBE_P6_CONST_TRAITS_WRONG_VALUE accepted={}",
+        c.is_empty()
+    );
+    assert!(
+        c.contains("expected `[u8; 32]`, but `[u8; 31]` is given"),
+        "{c}"
+    );
+    let d = check(
+        "PROBE_P6_MUTABLE",
+        Target::Gpu,
+        &format!("{USE}{P6_MUTABLE}"),
+    );
     println!("PROBE_P6_MUTABLE accepted={}", d.is_empty());
-    assert!(d.contains("a `const fn` may only use immutable trait providers"), "{d}");
+    assert!(
+        d.contains("a `const fn` may only use immutable trait providers"),
+        "{d}"
+    );
     let e = check(
         "PROBE_P6_MUTABLE_RUN_IN_CONST_FN",
         Target::Gpu,
@@ -413,7 +453,10 @@ pub fn main() uses (src: ReadBuffer<0, u256>, dst: mut WriteBuffer<1, u256>) {{
     );
     let big = check("PROBE_P7_U256", Target::Gpu, &src);
     println!("PROBE_P7_U256 accepted={}", big.is_empty());
-    assert!(big.contains("the root effect `Host` does not provide `ReadBuffer<0, u256>`"), "{big}");
+    assert!(
+        big.contains("the root effect `Host` does not provide `ReadBuffer<0, u256>`"),
+        "{big}"
+    );
     for ty in ["u32", "i32", "bool"] {
         let src = format!(
             "{USE}
@@ -422,7 +465,11 @@ pub fn main() uses (src: ReadBuffer<0, {ty}>, dst: mut WriteBuffer<1, {ty}>) {{
 }}
 "
         );
-        let d = check(&format!("PROBE_P7_{}", ty.to_uppercase()), Target::Gpu, &src);
+        let d = check(
+            &format!("PROBE_P7_{}", ty.to_uppercase()),
+            Target::Gpu,
+            &src,
+        );
         println!("PROBE_P7_{} accepted={}", ty.to_uppercase(), d.is_empty());
         assert!(d.is_empty(), "{d}");
     }
@@ -445,7 +492,11 @@ pub fn main() uses (a: ReadBuffer<0, u32>, b: ReadBuffer<0, i32>, dst: mut Write
 
 #[test]
 fn p9_lowering_and_normalized_body() {
-    dump_and_lower("PROBE_P9", &p5_split_main(), &["main", "stage", "reference"]);
+    dump_and_lower(
+        "PROBE_P9",
+        &p5_split_main(),
+        &["main", "stage", "reference"],
+    );
 }
 
 #[test]
@@ -514,7 +565,11 @@ fn p5_two_slots_and_generic_slot() {
     let a = check("PROBE_P5_TWO_SLOTS", Target::Gpu, &p5_two_slots());
     println!("PROBE_P5_TWO_SLOTS accepted={}", a.is_empty());
     assert!(a.is_empty(), "{a}");
-    let b = check("PROBE_P5_GENERIC_ONE_KEY", Target::Gpu, &p5_generic_one_key());
+    let b = check(
+        "PROBE_P5_GENERIC_ONE_KEY",
+        Target::Gpu,
+        &p5_generic_one_key(),
+    );
     println!("PROBE_P5_GENERIC_ONE_KEY accepted={}", b.is_empty());
     assert!(b.contains("missing effect `ReadBuffer<1, u32>`"), "{b}");
     dump_and_lower("PROBE_P5_TWO_SLOTS", &p5_two_slots(), &["reference"]);

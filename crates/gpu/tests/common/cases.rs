@@ -60,11 +60,20 @@ pub mod fixed_add {
     /// the smaller magnitude from the larger and take the larger one's sign (left on ties).
     fn reference(a: &Fx, b: &Fx) -> Fx {
         if a.neg == b.neg {
-            Fx { neg: a.neg, mag: (&a.mag + &b.mag) % modulus() }
+            Fx {
+                neg: a.neg,
+                mag: (&a.mag + &b.mag) % modulus(),
+            }
         } else if a.mag < b.mag {
-            Fx { neg: b.neg, mag: &b.mag - &a.mag }
+            Fx {
+                neg: b.neg,
+                mag: &b.mag - &a.mag,
+            }
         } else {
-            Fx { neg: a.neg, mag: &a.mag - &b.mag }
+            Fx {
+                neg: a.neg,
+                mag: &a.mag - &b.mag,
+            }
         }
     }
 
@@ -121,7 +130,11 @@ pub mod fixed_add {
                     .collect()
             };
             let a = make(&mut rng);
-            let b = if rng.below(8) == 0 { a.clone() } else { make(&mut rng) };
+            let b = if rng.below(8) == 0 {
+                a.clone()
+            } else {
+                make(&mut rng)
+            };
             out.push((a, rng.below(2), b, rng.below(2)));
         }
         out
@@ -131,12 +144,21 @@ pub mod fixed_add {
         raw_cases()
             .into_iter()
             .map(|(da, sa, db, sb)| {
-                let a = Fx { neg: sa == 1, mag: to_big(&da) };
-                let b = Fx { neg: sb == 1, mag: to_big(&db) };
+                let a = Fx {
+                    neg: sa == 1,
+                    mag: to_big(&da),
+                };
+                let b = Fx {
+                    neg: sb == 1,
+                    mag: to_big(&db),
+                };
                 let want = reference(&a, &b);
                 let mut want_words = vec![want.neg as u32];
                 want_words.extend(from_big(want.mag));
-                Case { args: vec![fixed_val(sa, &da), fixed_val(sb, &db)], want: want_words }
+                Case {
+                    args: vec![fixed_val(sa, &da), fixed_val(sb, &db)],
+                    want: want_words,
+                }
             })
             .collect()
     }
@@ -174,7 +196,19 @@ pub mod butterfly {
 
     pub fn cases() -> Vec<Case> {
         let mut raw: Vec<(u64, u64, u64)> = Vec::new();
-        let edge = [0, 1, 2, P - 1, P - 2, P / 2, P / 2 + 1, 65535, 65536, 1 << 30, (1 << 31) - 1 - (1 << 27)];
+        let edge = [
+            0,
+            1,
+            2,
+            P - 1,
+            P - 2,
+            P / 2,
+            P / 2 + 1,
+            65535,
+            65536,
+            1 << 30,
+            (1 << 31) - 1 - (1 << 27),
+        ];
         for &a in &edge {
             for &b in &edge {
                 for &w in &[0, 1, P - 1, 12345, 1 << 30] {
@@ -231,23 +265,38 @@ pub mod orbit_step {
 
     fn add(a: &Fx, b: &Fx) -> Fx {
         if a.neg == b.neg {
-            Fx { neg: a.neg, mag: (&a.mag + &b.mag) % modulus() }
+            Fx {
+                neg: a.neg,
+                mag: (&a.mag + &b.mag) % modulus(),
+            }
         } else if a.mag < b.mag {
-            Fx { neg: b.neg, mag: &b.mag - &a.mag }
+            Fx {
+                neg: b.neg,
+                mag: &b.mag - &a.mag,
+            }
         } else {
-            Fx { neg: a.neg, mag: &a.mag - &b.mag }
+            Fx {
+                neg: a.neg,
+                mag: &a.mag - &b.mag,
+            }
         }
     }
 
     fn neg(a: &Fx) -> Fx {
-        Fx { neg: !a.neg, mag: a.mag.clone() }
+        Fx {
+            neg: !a.neg,
+            mag: a.mag.clone(),
+        }
     }
 
     /// Product of magnitudes rounded to nearest with ties up, modulo 8192^8.
     fn mul(a: &Fx, b: &Fx) -> Fx {
         let p = &a.mag * &b.mag;
         let half = BigUint::from(1u32) << (FRAC - 1);
-        Fx { neg: a.neg != b.neg, mag: ((p + half) >> FRAC) % modulus() }
+        Fx {
+            neg: a.neg != b.neg,
+            mag: ((p + half) >> FRAC) % modulus(),
+        }
     }
 
     fn exceeds_four(a: &Fx) -> bool {
@@ -274,17 +323,41 @@ pub mod orbit_step {
             v = (v << 13) + rng.below(8192);
         }
         let drop = 13 * L as u32 - FRAC - scale_bits; // keep scale_bits integer bits
-        Fx { neg: rng.below(2) == 1, mag: v >> drop }
+        Fx {
+            neg: rng.below(2) == 1,
+            mag: v >> drop,
+        }
     }
 
     pub fn cases() -> Vec<Case> {
-        let one = Fx { neg: false, mag: BigUint::from(1u32) << FRAC };
-        let two = Fx { neg: false, mag: BigUint::from(2u32) << FRAC };
-        let zero = Fx { neg: false, mag: BigUint::from(0u32) };
-        let nzero = Fx { neg: true, mag: BigUint::from(0u32) };
-        let max = Fx { neg: false, mag: modulus() - 1u32 };
-        let tiny = Fx { neg: false, mag: BigUint::from(1u32) };
-        let half = Fx { neg: true, mag: BigUint::from(1u32) << (FRAC - 1) };
+        let one = Fx {
+            neg: false,
+            mag: BigUint::from(1u32) << FRAC,
+        };
+        let two = Fx {
+            neg: false,
+            mag: BigUint::from(2u32) << FRAC,
+        };
+        let zero = Fx {
+            neg: false,
+            mag: BigUint::from(0u32),
+        };
+        let nzero = Fx {
+            neg: true,
+            mag: BigUint::from(0u32),
+        };
+        let max = Fx {
+            neg: false,
+            mag: modulus() - 1u32,
+        };
+        let tiny = Fx {
+            neg: false,
+            mag: BigUint::from(1u32),
+        };
+        let half = Fx {
+            neg: true,
+            mag: BigUint::from(1u32) << (FRAC - 1),
+        };
         let edge = [zero, nzero, one.clone(), two, max, tiny, half];
         let mut raw: Vec<[Fx; 4]> = Vec::new();
         for a in &edge {
@@ -312,7 +385,10 @@ pub mod orbit_step {
                 want.push(esc);
                 let z = Val::Struct(vec![fx_val(&c[0]), fx_val(&c[1]), Val::U32(0)]);
                 let center = Val::Struct(vec![fx_val(&c[2]), fx_val(&c[3])]);
-                Case { args: vec![z, center], want }
+                Case {
+                    args: vec![z, center],
+                    want,
+                }
             })
             .collect()
     }

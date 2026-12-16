@@ -86,7 +86,13 @@ fn overflow(v: Option<u32>) -> Result<u32, FaultKind> {
 fn words(seed: u64, bound: u32) -> Vec<u32> {
     let mut rng = Rng(seed);
     (0..N)
-        .map(|_| if bound == 0 { rng.next_u32() } else { rng.below(bound) })
+        .map(|_| {
+            if bound == 0 {
+                rng.next_u32()
+            } else {
+                rng.below(bound)
+            }
+        })
         .collect()
 }
 
@@ -103,7 +109,11 @@ fn signed(w: &[i32]) -> Vec<u32> {
 }
 
 /// `n` pseudo-random signed words that include the given edge pairs at the start.
-fn signed_pairs(seed: u64, edges: &[(i32, i32)], keep: impl Fn(i32, i32) -> bool) -> (Vec<u32>, Vec<u32>) {
+fn signed_pairs(
+    seed: u64,
+    edges: &[(i32, i32)],
+    keep: impl Fn(i32, i32) -> bool,
+) -> (Vec<u32>, Vec<u32>) {
     let mut rng = Rng(seed);
     let (mut a, mut b) = (Vec::new(), Vec::new());
     for &(x, y) in edges {
@@ -111,8 +121,16 @@ fn signed_pairs(seed: u64, edges: &[(i32, i32)], keep: impl Fn(i32, i32) -> bool
         b.push(y);
     }
     while a.len() < N {
-        let x = if rng.below(2) == 0 { rng.next_u32() as i32 } else { rng.below(1 << 20) as i32 - (1 << 19) };
-        let y = if rng.below(2) == 0 { rng.next_u32() as i32 } else { rng.below(1 << 10) as i32 - (1 << 9) };
+        let x = if rng.below(2) == 0 {
+            rng.next_u32() as i32
+        } else {
+            rng.below(1 << 20) as i32 - (1 << 19)
+        };
+        let y = if rng.below(2) == 0 {
+            rng.next_u32() as i32
+        } else {
+            rng.below(1 << 10) as i32 - (1 << 9)
+        };
         if keep(x, y) {
             a.push(x);
             b.push(y);
@@ -140,18 +158,38 @@ fn run_cases(fixture: &str, entry: &str, cases: Vec<Case>) {
             std::fs::write(wgsl_dir.join(format!("{stem}.{entry}.wgsl")), &text)
                 .expect("write wgsl");
         }
-        println!("WGSL {stem}.{entry} status_binding={}\n{text}", manifest.status as u8);
-        assert_eq!(manifest.status, text.contains("@group(1) @binding(0)"), "{text}");
+        println!(
+            "WGSL {stem}.{entry} status_binding={}\n{text}",
+            manifest.status as u8
+        );
+        assert_eq!(
+            manifest.status,
+            text.contains("@group(1) @binding(0)"),
+            "{text}"
+        );
         assert_eq!(manifest.status, lowered.module.may_fault()[lowered.root]);
         for case in cases {
             let slots: Vec<u32> = manifest.buffers.iter().map(|b| b.slot).collect();
-            assert_eq!(slots, case.buffers.keys().copied().collect::<Vec<_>>(), "{}", case.name);
+            assert_eq!(
+                slots,
+                case.buffers.keys().copied().collect::<Vec<_>>(),
+                "{}",
+                case.name
+            );
 
-            let mut state = StageState { buffers: case.buffers.clone(), global_x: 0 };
+            let mut state = StageState {
+                buffers: case.buffers.clone(),
+                global_x: 0,
+            };
             let dispatch = run_dispatch(&lowered.module, lowered.root, &mut state, THREADS as u32)
                 .unwrap_or_else(|e| panic!("{}: interpreter: {e}", case.name));
-            let device_run =
-                device::run_stage(&text, &case.buffers, case.output, WORKGROUPS as u32, manifest.status);
+            let device_run = device::run_stage(
+                &text,
+                &case.buffers,
+                case.output,
+                WORKGROUPS as u32,
+                manifest.status,
+            );
             let code_device = device_run.status.unwrap_or(0);
             let device_fault = code_device != 0;
             let interp_fault = dispatch.faulted();
@@ -168,13 +206,31 @@ fn run_cases(fixture: &str, entry: &str, cases: Vec<Case>) {
             };
             println!(
                 "FAULTRUN {} device_fault={} interp_fault={} oracle_fault={} code_device={} mismatches={}",
-                case.name, device_fault as u8, interp_fault as u8, oracle_fault as u8, code_device, mismatches
+                case.name,
+                device_fault as u8,
+                interp_fault as u8,
+                oracle_fault as u8,
+                code_device,
+                mismatches
             );
-            assert_eq!(interp_fault, oracle_fault, "{}: interpreter vs oracle", case.name);
-            assert_eq!(device_fault, oracle_fault, "{}: device vs oracle", case.name);
+            assert_eq!(
+                interp_fault, oracle_fault,
+                "{}: interpreter vs oracle",
+                case.name
+            );
+            assert_eq!(
+                device_fault, oracle_fault,
+                "{}: device vs oracle",
+                case.name
+            );
             if let Err(kind) = &case.oracle {
                 // Each case faults with one kind only, so the codes are comparable here.
-                assert_eq!(code_device, kind.code(), "{}: code of the device", case.name);
+                assert_eq!(
+                    code_device,
+                    kind.code(),
+                    "{}: code of the device",
+                    case.name
+                );
                 assert!(
                     matches!(dispatch, Dispatch::Faulted { code, .. } if code == kind.code()),
                     "{}: code of the interpreter: {dispatch:?}",
@@ -190,7 +246,9 @@ fn run_cases(fixture: &str, entry: &str, cases: Vec<Case>) {
 // ----- the stages -----
 
 fn without_max(w: Vec<u32>) -> Vec<u32> {
-    w.into_iter().map(|x| if x == u32::MAX { x - 1 } else { x }).collect()
+    w.into_iter()
+        .map(|x| if x == u32::MAX { x - 1 } else { x })
+        .collect()
 }
 
 /// F1: `src[i] + 1` with the checked default.
@@ -241,7 +299,10 @@ fn f2_checked_mul() {
 #[test]
 fn f3_division() {
     let a = words(0xfa17_1003, 0);
-    let b: Vec<u32> = words(0xfa17_1004, 0).into_iter().map(|x| x.max(1)).collect();
+    let b: Vec<u32> = words(0xfa17_1004, 0)
+        .into_iter()
+        .map(|x| x.max(1))
+        .collect();
     let mut zero = b.clone();
     zero[300] = 0;
     let mut last_zero = b.clone();
@@ -271,7 +332,10 @@ fn f4_array_index() {
     let mut bad_first = ok.clone();
     bad_first[0] = 4;
     let at = move |x: u32| {
-        table.get((x % 5) as usize).copied().ok_or(FaultKind::IndexOutOfBounds)
+        table
+            .get((x % 5) as usize)
+            .copied()
+            .ok_or(FaultKind::IndexOutOfBounds)
     };
     run_cases(
         "fault_array_index.fe",
@@ -393,7 +457,12 @@ fn f8_signed_multiplication() {
         ("F8_mul_i32_min_times_2_faults", i32::MIN, 2),
         ("F8_mul_i32_neg_65537_times_32768_faults", -65537, 32768),
     ];
-    let mut all = vec![binary("F8_mul_i32_boundaries_ok", a.clone(), b.clone(), mul)];
+    let mut all = vec![binary(
+        "F8_mul_i32_boundaries_ok",
+        a.clone(),
+        b.clone(),
+        mul,
+    )];
     for (name, x, y) in cases {
         let (a, b) = put(&a, &b, 777, x, y);
         all.push(binary(name, a, b, mul));
@@ -423,7 +492,11 @@ fn f9_signed_division_and_remainder() {
     let (az, bz) = put(&a, &b, 321, 17, 0);
     let (amz, bmz) = put(&a, &b, 322, i32::MIN, 0);
     let div_wrapping = |x: u32, y: u32| {
-        if y == 0 { Err(zero) } else { Ok((x as i32).wrapping_div(y as i32) as u32) }
+        if y == 0 {
+            Err(zero)
+        } else {
+            Ok((x as i32).wrapping_div(y as i32) as u32)
+        }
     };
     let div_checked = |x: u32, y: u32| {
         if y == 0 {
@@ -433,19 +506,35 @@ fn f9_signed_division_and_remainder() {
         }
     };
     let rem = |x: u32, y: u32| {
-        if y == 0 { Err(zero) } else { Ok((x as i32).wrapping_rem(y as i32) as u32) }
+        if y == 0 {
+            Err(zero)
+        } else {
+            Ok((x as i32).wrapping_rem(y as i32) as u32)
+        }
     };
     run_cases(
         "fault_i32_ops.fe",
         "div_wrapping",
         vec![
-            binary("F9_div_wrapping_ok_min_by_neg1_is_min", a.clone(), b.clone(), div_wrapping),
-            binary("F9_div_wrapping_zero_faults", az.clone(), bz.clone(), div_wrapping),
+            binary(
+                "F9_div_wrapping_ok_min_by_neg1_is_min",
+                a.clone(),
+                b.clone(),
+                div_wrapping,
+            ),
+            binary(
+                "F9_div_wrapping_zero_faults",
+                az.clone(),
+                bz.clone(),
+                div_wrapping,
+            ),
             binary("F9_div_wrapping_min_by_zero_faults", amz, bmz, div_wrapping),
         ],
     );
     // Checked division: the same inputs fault on the first pair, `MIN / -1`.
-    let (ac, bc) = signed_pairs(0xfa17_100b, &edges[1..], |x, y| y != 0 && x.checked_div(y).is_some());
+    let (ac, bc) = signed_pairs(0xfa17_100b, &edges[1..], |x, y| {
+        y != 0 && x.checked_div(y).is_some()
+    });
     let (a_min, b_min) = put(&ac, &bc, 100, i32::MIN, -1);
     let (acz, bcz) = put(&ac, &bc, 321, 17, 0);
     run_cases(
@@ -453,7 +542,12 @@ fn f9_signed_division_and_remainder() {
         "div_checked",
         vec![
             binary("F9_div_checked_ok", ac, bc, div_checked),
-            binary("F9_div_checked_min_by_neg1_faults", a_min, b_min, div_checked),
+            binary(
+                "F9_div_checked_min_by_neg1_faults",
+                a_min,
+                b_min,
+                div_checked,
+            ),
             binary("F9_div_checked_zero_faults", acz, bcz, div_checked),
         ],
     );
@@ -492,16 +586,21 @@ fn stage_without_a_reachable_fault_has_no_status_binding() {
 /// makes the check redundant: that would be an analysis of ranges.
 #[test]
 fn existing_stages_have_a_status_binding_because_load_and_store_check_bounds() {
-    for fixture in ["stage_add_one.fe", "stage_pair_sum.fe", "stage_prefix_window.fe"] {
+    for fixture in [
+        "stage_add_one.fe",
+        "stage_pair_sum.fe",
+        "stage_prefix_window.fe",
+    ] {
         with_fixture(fixture, |db, top_mod| {
             let main = find_func(db, top_mod, "main").expect("entry `main`");
             let lowered = lower_function(db, main).unwrap_or_else(|e| panic!("{e}"));
             let manifest = lowered.manifest.clone().expect("a stage has a manifest");
             let m = &lowered.module;
             // The root itself has no fault statement: what can fault is a callee.
-            let root_has_own_fault = m.functions[lowered.root].body.iter().any(|s| {
-                matches!(s, fe_gpu::gir::Stmt::Fault(_))
-            });
+            let root_has_own_fault = m.functions[lowered.root]
+                .body
+                .iter()
+                .any(|s| matches!(s, fe_gpu::gir::Stmt::Fault(_)));
             let faulting: Vec<&str> = m
                 .functions
                 .iter()

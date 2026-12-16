@@ -133,7 +133,6 @@ fn a_spread_outside_a_list_is_refused() {
         "quote { fn f(x: ${..t}) {} }",
         "quote { fn f() { ${..a} + 1 } }",
         "quote { fn f() { let x = ${..a} } }",
-        "quote { fn f() { [${..a}] } }",
         "quote { fn f() { match x { ${..p} => 1 } } }",
         "quote { fn ${..name}() {} }",
     ] {
@@ -145,6 +144,28 @@ fn a_spread_outside_a_list_is_refused() {
                     || e.contains("expected")),
             "{body}: {errors:?}"
         );
+    }
+}
+
+#[test]
+fn a_spread_in_an_array_literal_is_accepted() {
+    for body in [
+        "quote { fn f() { [${..a}] } }",
+        "quote { fn f() { [1, ${..a}, 2] } }",
+    ] {
+        let (_, errors) = parse(&quote_wrapping(body));
+        assert!(errors.is_empty(), "{body}: {errors:?}");
+    }
+}
+
+#[test]
+fn a_spread_cannot_supply_an_array_repeat_operand() {
+    for body in [
+        "quote { fn f() { [${..a}; 2] } }",
+        "quote { fn f() { [0; ${..a}] } }",
+    ] {
+        let (_, errors) = parse(&quote_wrapping(body));
+        assert!(!errors.is_empty(), "{body}: {errors:?}");
     }
 }
 

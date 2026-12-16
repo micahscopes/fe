@@ -14,7 +14,9 @@ pub struct Gpu {
 pub fn open() -> (Gpu, String) {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
-    let want = std::env::var("FE_GPU_ADAPTER").ok().filter(|s| !s.is_empty());
+    let want = std::env::var("FE_GPU_ADAPTER")
+        .ok()
+        .filter(|s| !s.is_empty());
     let adapter = match &want {
         Some(w) => adapters
             .iter()
@@ -62,8 +64,14 @@ fn read_back(g: &Gpu, staging: &wgpu::Buffer) -> Vec<u32> {
     staging
         .slice(..)
         .map_async(wgpu::MapMode::Read, move |r| *s2.lock().unwrap() = Some(r));
-    g.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
-    slot.lock().unwrap().take().expect("map callback ran").expect("map ok");
+    g.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll");
+    slot.lock()
+        .unwrap()
+        .take()
+        .expect("map callback ran")
+        .expect("map ok");
     let view = staging.slice(..).get_mapped_range();
     let out: Vec<u32> = view
         .as_chunks::<4>()
@@ -96,14 +104,16 @@ pub fn run_stage(
     pop_check(scope, "create_shader_module");
     let scope = g.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let t = Instant::now();
-    let pipeline = g.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("stage"),
-        layout: None,
-        module: &module,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
+    let pipeline = g
+        .device
+        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("stage"),
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
     pop_check(scope, "create_compute_pipeline");
     let pipeline_ms = t.elapsed().as_secs_f64() * 1000.0;
 
@@ -145,7 +155,10 @@ pub fn run_stage(
         g.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &pipeline.get_bind_group_layout(1),
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: b.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: b.as_entire_binding(),
+            }],
         })
     });
     let out_bytes = (buffers[&output].len() * 4) as u64;
@@ -179,7 +192,14 @@ pub fn run_stage(
     }
     g.queue.submit([enc.finish()]);
     let output_words = read_back(&g, &staging);
-    let status_word = status_buf.is_some().then(|| read_back(&g, &status_staging)[0]);
+    let status_word = status_buf
+        .is_some()
+        .then(|| read_back(&g, &status_staging)[0]);
     pop_check(scope, "dispatch");
-    DeviceRun { output: output_words, status: status_word, pipeline_ms, adapter }
+    DeviceRun {
+        output: output_words,
+        status: status_word,
+        pipeline_ms,
+        adapter,
+    }
 }

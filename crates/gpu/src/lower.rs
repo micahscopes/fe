@@ -43,13 +43,12 @@ use hir::analysis::{
         BinaryOp as SBinaryOp, CarrierBase, DropStep, EvalOutcome, ExecutableBlock, FailReason,
         NBlock, NDataPath, NDataProjection, NDropTarget, NExpr, NIndex, NOperand, NPlace,
         NPlaceBase, NRootId, NRootKind, NStatementKind, NSuccessor, NTerminatorKind,
-        NValueDefinition, NValueId, NormalizedBody, Overflow, RuntimeNormalizedArtifacts,
-        SConst, SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticInstance,
+        NValueDefinition, NValueId, NormalizedBody, Overflow, RuntimeNormalizedArtifacts, SConst,
+        SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticInstance,
         SemanticInstanceKey, UnaryOp as SUnaryOp, VariantIndex,
         capability::semantics::contains_capability, check_semantic_accesses,
         diagnostics::span_for_origin_from_body, eval_const_ref, normalize_runtime_semantic_body,
-        root_semantic_instance_key, runtime_drop_elaboration,
-        typed_body_template,
+        root_semantic_instance_key, runtime_drop_elaboration, typed_body_template,
     },
     ty::{
         adt_def::AdtRef,
@@ -62,9 +61,7 @@ use hir::analysis::{
         provider::AddressSpace,
         shape::Shape,
         ty_check::{BodyOwner, EffectParamSite, LocalBinding},
-        ty_def::{
-            BorrowKind, CapabilityKind, ClosureDef, ClosureTy, PrimTy, TyBase, TyData, TyId,
-        },
+        ty_def::{BorrowKind, CapabilityKind, ClosureDef, ClosureTy, PrimTy, TyBase, TyData, TyId},
     },
 };
 use hir::hir_def::attr::ArithmeticMode;
@@ -177,11 +174,15 @@ struct StageRights {
 
 impl StageRights {
     fn invocation(&self) -> LResult<()> {
-        self.invocation.then_some(()).ok_or_else(|| "stage does not declare Invocation".into())
+        self.invocation
+            .then_some(())
+            .ok_or_else(|| "stage does not declare Invocation".into())
     }
 
     fn read(&self, slot: u32) -> LResult<()> {
-        self.readable.contains(&slot).then_some(())
+        self.readable
+            .contains(&slot)
+            .then_some(())
             .ok_or_else(|| format!("slot {slot} is not declared readable"))
     }
 }
@@ -236,7 +237,11 @@ fn stage_access<'db>(
                     Binding {
                         slot,
                         elem,
-                        access: if is_write { Access::ReadWrite } else { Access::Read },
+                        access: if is_write {
+                            Access::ReadWrite
+                        } else {
+                            Access::Read
+                        },
                     },
                 );
             }
@@ -508,7 +513,9 @@ pub fn lower_scalar_kernel_with<'db>(
         return Err(fail("enum values cannot be used in compute entry buffers"));
     }
     if lowered.manifest.is_some() {
-        return Err(fail("a scalar test kernel uses the input and output buffers of its wrapper"));
+        return Err(fail(
+            "a scalar test kernel uses the input and output buffers of its wrapper",
+        ));
     }
     if kernel.ret.is_none() {
         return Err(fail("a scalar test kernel must return a represented value"));
@@ -731,7 +738,11 @@ impl PrimOp {
 }
 
 impl<'db> Lowerer<'db> {
-    fn new(db: &'db dyn SpannedHirAnalysisDb, options: Options, manifest: Option<Manifest>) -> Self {
+    fn new(
+        db: &'db dyn SpannedHirAnalysisDb,
+        options: Options,
+        manifest: Option<Manifest>,
+    ) -> Self {
         Self {
             db,
             options,
@@ -811,7 +822,9 @@ impl<'db> Lowerer<'db> {
                 None
             }
             _ => {
-                return Err("only functions and statically resolved closures can be lowered".into());
+                return Err(
+                    "only functions and statically resolved closures can be lowered".into(),
+                );
             }
         };
         if let Err(diag) = check_semantic_accesses(db, inst) {
@@ -866,7 +879,9 @@ impl<'db> Lowerer<'db> {
                     body.defining_expr(cond.value)
             {
                 let operand_ty = body.values[vidx(value.value)].ty;
-                let ty = operand_ty.as_capability(db).map_or(operand_ty, |(_, ty)| ty);
+                let ty = operand_ty
+                    .as_capability(db)
+                    .map_or(operand_ty, |(_, ty)| ty);
                 if let Some(en) = ty.as_enum(db) {
                     let index = usize::from(variant.0);
                     *yes &= variant_is_possible(db, inst, ty, index);
@@ -874,8 +889,14 @@ impl<'db> Lowerer<'db> {
                         .any(|i| i != index && variant_is_possible(db, inst, ty, i));
                 }
             }
-            work.extend(data.terminator.kind.successors().into_iter().zip(&edges)
-                .filter_map(|(target, &feasible)| feasible.then_some(target.block)));
+            work.extend(
+                data.terminator
+                    .kind
+                    .successors()
+                    .into_iter()
+                    .zip(&edges)
+                    .filter_map(|(target, &feasible)| feasible.then_some(target.block)),
+            );
             reachable[bi] = Some(edges);
         }
         self.check_drops(&body, &flow.0, &reachable)?;
@@ -1012,8 +1033,11 @@ impl<'db> Lowerer<'db> {
                                 possible = false;
                                 break;
                             }
-                            inst.normalized_enum_variant_field_tys(db, part_ty, VariantIndex(variant))
-                                [usize::from(field)]
+                            inst.normalized_enum_variant_field_tys(
+                                db,
+                                part_ty,
+                                VariantIndex(variant),
+                            )[usize::from(field)]
                         }
                         DropStep::Index(_) => inst.normalized_ty(db, part_ty.generic_args(db)[0]),
                     };
@@ -1189,7 +1213,10 @@ impl<'db> Lowerer<'db> {
             return self.lower_ty(inst, inner);
         }
         if self.laying_out.contains(&ty) {
-            return Err(format!("recursive GPU layout for `{}`", ty.pretty_print(db)));
+            return Err(format!(
+                "recursive GPU layout for `{}`",
+                ty.pretty_print(db)
+            ));
         }
         match ty.base_ty(db).data(db) {
             TyData::TyBase(TyBase::Prim(prim)) => match prim {
@@ -1199,10 +1226,14 @@ impl<'db> Lowerer<'db> {
                 PrimTy::I32 => Ok(Ty::I32),
                 PrimTy::Array => {
                     let (_, args) = ty.decompose_ty_app(db);
-                    let len = ty
-                        .array_len(db)
-                        .ok_or_else(|| format!("array type `{}` has no constant length", ty.pretty_print(db)))?;
-                    let elem = self.lower_ty(inst, *args.first().ok_or("array without element type")?)?;
+                    let len = ty.array_len(db).ok_or_else(|| {
+                        format!(
+                            "array type `{}` has no constant length",
+                            ty.pretty_print(db)
+                        )
+                    })?;
+                    let elem =
+                        self.lower_ty(inst, *args.first().ok_or("array without element type")?)?;
                     Ok(Ty::array(elem, len as u32))
                 }
                 PrimTy::Tuple(_) => self.lower_struct_ty(inst, ty),
@@ -1264,7 +1295,10 @@ impl<'db> Lowerer<'db> {
         let ty = inst.normalized_ty(db, ty);
         let en = ty.as_enum(db).ok_or("expected an enum type")?;
         if self.laying_out.contains(&ty) {
-            return Err(format!("recursive GPU layout for `{}`", ty.pretty_print(db)));
+            return Err(format!(
+                "recursive GPU layout for `{}`",
+                ty.pretty_print(db)
+            ));
         }
         let mut first = 1;
         let variants: Vec<_> = (0..en.len_variants(db))
@@ -1282,13 +1316,22 @@ impl<'db> Lowerer<'db> {
             })
             .collect();
         if variants.iter().all(Option::is_none) {
-            return Err(format!("enum `{}` has no inhabited GPU representation", ty.pretty_print(db)));
+            return Err(format!(
+                "enum `{}` has no inhabited GPU representation",
+                ty.pretty_print(db)
+            ));
         }
         if let Some(&id) = self.structs.get(&ty) {
-            if self.enums[&id].variants.iter().map(|v| v.as_ref().map(|v| &v.fields))
+            if self.enums[&id]
+                .variants
+                .iter()
+                .map(|v| v.as_ref().map(|v| &v.fields))
                 .ne(variants.iter().map(|v| v.as_ref().map(|v| &v.fields)))
             {
-                return Err(format!("inconsistent normalized layout for enum `{}`", ty.pretty_print(db)));
+                return Err(format!(
+                    "inconsistent normalized layout for enum `{}`",
+                    ty.pretty_print(db)
+                ));
             }
             return Ok(id);
         }
@@ -1299,7 +1342,11 @@ impl<'db> Lowerer<'db> {
             if let Some(layout) = layout {
                 for (field, &ty) in layout.fields.iter().enumerate() {
                     self.check_enum_payload(inst, ty)?;
-                    let gir = if self.is_erased_ty(ty) { Ty::U32 } else { self.lower_ty(inst, ty)? };
+                    let gir = if self.is_erased_ty(ty) {
+                        Ty::U32
+                    } else {
+                        self.lower_ty(inst, ty)?
+                    };
                     fields.push((format!("v{variant}_f{field}"), gir));
                 }
             }
@@ -1321,7 +1368,10 @@ impl<'db> Lowerer<'db> {
                 continue;
             }
             if ty.as_capability(db).is_some() {
-                return Err(format!("enum payload contains unsupported access `{}`", ty.pretty_print(db)));
+                return Err(format!(
+                    "enum payload contains unsupported access `{}`",
+                    ty.pretty_print(db)
+                ));
             }
             if ty.is_array(db) {
                 if ty.array_len(db) != Some(0) {
@@ -1336,14 +1386,24 @@ impl<'db> Lowerer<'db> {
     }
 
     fn enum_fields(&self, id: StructId, variant: VariantIndex) -> LResult<(usize, Vec<TyId<'db>>)> {
-        self.enums[&id].variants.get(usize::from(variant.0))
+        self.enums[&id]
+            .variants
+            .get(usize::from(variant.0))
             .and_then(Option::as_ref)
             .map(|layout| (layout.first, layout.fields.clone()))
             .ok_or_else(|| format!("invalid or uninhabited enum variant {}", variant.0))
     }
 
-    fn make_enum(&self, id: StructId, variant: VariantIndex, first: usize, active: Vec<Expr>) -> Expr {
-        let mut fields: Vec<_> = self.module.structs[id].fields.iter()
+    fn make_enum(
+        &self,
+        id: StructId,
+        variant: VariantIndex,
+        first: usize,
+        active: Vec<Expr>,
+    ) -> Expr {
+        let mut fields: Vec<_> = self.module.structs[id]
+            .fields
+            .iter()
             .map(|(_, ty)| self.zero_expr(ty))
             .collect();
         fields[0] = Expr::ConstU32(u32::from(variant.0));
@@ -1356,20 +1416,41 @@ impl<'db> Lowerer<'db> {
         let ty = ty.as_capability(db).map(|(_, t)| t).unwrap_or(ty);
         match ty.base_ty(db).data(db) {
             TyData::TyBase(TyBase::Prim(p)) => Ok(match p {
-                PrimTy::Bool => Num { kind: NumKind::Bool, bits: 1 },
-                PrimTy::U8 => Num { kind: NumKind::U32, bits: 8 },
-                PrimTy::U16 => Num { kind: NumKind::U32, bits: 16 },
-                PrimTy::U32 => Num { kind: NumKind::U32, bits: 32 },
+                PrimTy::Bool => Num {
+                    kind: NumKind::Bool,
+                    bits: 1,
+                },
+                PrimTy::U8 => Num {
+                    kind: NumKind::U32,
+                    bits: 8,
+                },
+                PrimTy::U16 => Num {
+                    kind: NumKind::U32,
+                    bits: 16,
+                },
+                PrimTy::U32 => Num {
+                    kind: NumKind::U32,
+                    bits: 32,
+                },
                 PrimTy::Usize => {
                     self.usize_ty()?;
-                    Num { kind: NumKind::U32, bits: 32 }
+                    Num {
+                        kind: NumKind::U32,
+                        bits: 32,
+                    }
                 }
-                PrimTy::I32 => Num { kind: NumKind::I32, bits: 32 },
+                PrimTy::I32 => Num {
+                    kind: NumKind::I32,
+                    bits: 32,
+                },
                 other => {
                     return Err(format!("numeric type {other:?} is not supported"));
                 }
             }),
-            _ => Err(format!("`{}` is not a primitive numeric type", ty.pretty_print(db))),
+            _ => Err(format!(
+                "`{}` is not a primitive numeric type",
+                ty.pretty_print(db)
+            )),
         }
     }
 
@@ -1393,7 +1474,9 @@ impl<'db> Lowerer<'db> {
             SemConstValue::Scalar { ty, value } => match value {
                 SemConstScalar::Bool(b) => Ok(Expr::ConstBool(*b)),
                 SemConstScalar::Int { value } => match self.num_of(*ty)? {
-                    Num { kind: NumKind::I32, .. } => value
+                    Num {
+                        kind: NumKind::I32, ..
+                    } => value
                         .to_i32()
                         .map(Expr::ConstI32)
                         .ok_or_else(|| format!("constant {value} does not fit i32")),
@@ -1436,19 +1519,27 @@ impl<'db> Lowerer<'db> {
                     .collect::<LResult<Vec<_>>>()?;
                 Ok(Expr::MakeArray { elem: *elem, items })
             }
-            SemConstValue::Enum { ty, variant, fields } => {
+            SemConstValue::Enum {
+                ty,
+                variant,
+                fields,
+            } => {
                 let sid = self.lower_enum_ty(inst, *ty)?;
                 let (first, field_tys) = self.enum_fields(sid, *variant)?;
                 if fields.len() != field_tys.len() {
                     return Err("constant field count does not match its variant".into());
                 }
-                let active = fields.iter().zip(field_tys).map(|(field, ty)| {
-                    if self.is_erased_ty(ty) {
-                        Ok(Expr::ConstU32(0))
-                    } else {
-                        self.const_expr(inst, *field)
-                    }
-                }).collect::<LResult<Vec<_>>>()?;
+                let active = fields
+                    .iter()
+                    .zip(field_tys)
+                    .map(|(field, ty)| {
+                        if self.is_erased_ty(ty) {
+                            Ok(Expr::ConstU32(0))
+                        } else {
+                            self.const_expr(inst, *field)
+                        }
+                    })
+                    .collect::<LResult<Vec<_>>>()?;
                 Ok(self.make_enum(sid, *variant, first, active))
             }
             SemConstValue::Unit => Err("unit constant used as a value".into()),
@@ -1576,8 +1667,12 @@ impl<'a, 'db> FnLower<'a, 'db> {
             if !matches!(term, NTerminatorKind::Yield { .. })
                 && let Some(edges) = &self.reachable[bi]
             {
-                work.extend(term.successors().into_iter().zip(edges)
-                    .filter_map(|(succ, &feasible)| feasible.then_some(succ.block)));
+                work.extend(
+                    term.successors()
+                        .into_iter()
+                        .zip(edges)
+                        .filter_map(|(succ, &feasible)| feasible.then_some(succ.block)),
+                );
             }
         }
         // A block the entry does not reach stays empty; the structuring drops it.
@@ -1601,8 +1696,8 @@ impl<'a, 'db> FnLower<'a, 'db> {
         if self.lw.options.forward_temps {
             self.forward_temps(&mut cfg);
         }
-        let (stmts, stats) = structure(&self.name, &cfg, &mut self.locals)
-            .map_err(|e| e.to_string())?;
+        let (stmts, stats) =
+            structure(&self.name, &cfg, &mut self.locals).map_err(|e| e.to_string())?;
         self.lw.stats.flag_exits += stats.flag_exits;
         let mut f = Function {
             name: self.name.clone(),
@@ -1627,7 +1722,9 @@ impl<'a, 'db> FnLower<'a, 'db> {
     fn return_type(&mut self) -> LResult<Option<Ty>> {
         let mut ret: Option<Ty> = None;
         for (bi, b) in self.body.blocks.iter().enumerate() {
-            if self.reachable[bi].is_none() || !matches!(self.flow[bi], ExecutableBlock::Continues(_)) {
+            if self.reachable[bi].is_none()
+                || !matches!(self.flow[bi], ExecutableBlock::Continues(_))
+            {
                 continue;
             }
             if let NTerminatorKind::Return(Some(op)) = &b.terminator.kind {
@@ -1751,7 +1848,8 @@ impl<'a, 'db> FnLower<'a, 'db> {
             let mut use_place = |place: &NPlace<'db>| {
                 let root = match place.base {
                     NPlaceBase::Root(root) => Some(root),
-                    NPlaceBase::CapabilityTarget { carrier } => self.body
+                    NPlaceBase::CapabilityTarget { carrier } => self
+                        .body
                         .carrier_target(db, carrier)
                         .and_then(|target| match target.base {
                             CarrierBase::Root(root) => Some(root),
@@ -1767,11 +1865,15 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 match &s.kind {
                     NStatementKind::Store { destination, value } => {
                         use_place(destination);
-                        if matches!(destination.base, NPlaceBase::Root(_)) && destination.path.is_empty() {
+                        if matches!(destination.base, NPlaceBase::Root(_))
+                            && destination.path.is_empty()
+                        {
                             stored_to_root.insert(vidx(value.value));
                         }
                     }
-                    NStatementKind::Define { expr, .. } => expr.for_each_place_operand(&mut use_place),
+                    NStatementKind::Define { expr, .. } => {
+                        expr.for_each_place_operand(&mut use_place)
+                    }
                     _ => {}
                 }
             }
@@ -1779,10 +1881,15 @@ impl<'a, 'db> FnLower<'a, 'db> {
         // Normalization may fold a field projection and retain the original
         // constant definition. A temporary root can still use that definition
         // even when no expression or terminator names it directly.
-        let rooted: HashSet<_> = self.body.roots.iter().filter_map(|root| match &root.kind {
-            NRootKind::Temporary { value } => Some(vidx(*value)),
-            _ => None,
-        }).collect();
+        let rooted: HashSet<_> = self
+            .body
+            .roots
+            .iter()
+            .filter_map(|root| match &root.kind {
+                NRootKind::Temporary { value } => Some(vidx(*value)),
+                _ => None,
+            })
+            .collect();
         // Values.
         for i in 0..self.body.values.len() {
             let ty = self.body.values[i].ty;
@@ -1793,7 +1900,8 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 NValueDefinition::Statement { block, statement } => {
                     let bi = bidx(block);
                     self.reachable[bi].is_some()
-                        && (statement as usize) < statement_count(&self.body.blocks[bi], &self.flow[bi])
+                        && (statement as usize)
+                            < statement_count(&self.body.blocks[bi], &self.flow[bi])
                 }
             };
             if !live {
@@ -1805,9 +1913,8 @@ impl<'a, 'db> FnLower<'a, 'db> {
             // it reads (a load or a copy of a parameter) or of a `var` is a
             // temporary.
             let defined_by_source_stmt = match definition {
-                NValueDefinition::Statement { block, statement } => self.body.blocks
-                    [bidx(block)]
-                .statements[statement as usize]
+                NValueDefinition::Statement { block, statement } => self.body.blocks[bidx(block)]
+                    .statements[statement as usize]
                     .source
                     .is_some(),
                 _ => false,
@@ -1875,7 +1982,9 @@ impl<'a, 'db> FnLower<'a, 'db> {
                             if SemanticInstance::new(db, callee.key).is_projection(db) =>
                         {
                             let who = owner_name(db, callee.key.owner(db));
-                            return Err(format!("in callee `{who}`: {UNSUPPORTED_PROJECTION_SHAPE}"));
+                            return Err(format!(
+                                "in callee `{who}`: {UNSUPPORTED_PROJECTION_SHAPE}"
+                            ));
                         }
                         _ => None,
                     };
@@ -1895,11 +2004,10 @@ impl<'a, 'db> FnLower<'a, 'db> {
                         (None, Some(p)) => Slot::Param(p),
                         (None, None) => {
                             let lty = self.lw.lower_ty(self.body.owner, ty)?;
-                            let is_param = matches!(definition, NValueDefinition::BlockParam { .. });
-                            let g = self.new_local(
-                                format!("{}{i}", if is_param { "p" } else { "v" }),
-                                lty,
-                            );
+                            let is_param =
+                                matches!(definition, NValueDefinition::BlockParam { .. });
+                            let g = self
+                                .new_local(format!("{}{i}", if is_param { "p" } else { "v" }), lty);
                             if has_source || is_param {
                                 self.keep.insert(g);
                             }
@@ -1958,19 +2066,17 @@ impl<'a, 'db> FnLower<'a, 'db> {
     }
 
     /// Fault if an index into a fixed-length array is at or beyond its length.
-    fn check_index(
-        &mut self,
-        index: NIndex,
-        array: TyId<'db>,
-        out: &mut Vec<Stmt>,
-    ) -> LResult<()> {
+    fn check_index(&mut self, index: NIndex, array: TyId<'db>, out: &mut Vec<Stmt>) -> LResult<()> {
         let db = self.db();
         let array = array.as_capability(db).map(|(_, t)| t).unwrap_or(array);
         let len = array
             .array_len(db)
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| {
-                format!("index into `{}`, which has no length that fits 32 bits", array.pretty_print(db))
+                format!(
+                    "index into `{}`, which has no length that fits 32 bits",
+                    array.pretty_print(db)
+                )
             })?;
         let index = match index {
             NIndex::Const(c) => Expr::ConstU32(u32::try_from(c).unwrap_or(u32::MAX)),
@@ -1978,9 +2084,12 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 let e = self.value_of(vidx(v), out)?;
                 // An index is read as an unsigned word.
                 match self.lw.num_of(self.value_ty(vidx(v))) {
-                    Ok(Num { kind: NumKind::I32, .. }) => {
-                        Expr::Cast { to: Ty::U32, value: Box::new(e) }
-                    }
+                    Ok(Num {
+                        kind: NumKind::I32, ..
+                    }) => Expr::Cast {
+                        to: Ty::U32,
+                        value: Box::new(e),
+                    },
                     _ => e,
                 }
             }
@@ -2034,10 +2143,13 @@ impl<'a, 'db> FnLower<'a, 'db> {
         };
         for step in &place.path {
             ty = match (step, ty) {
-                (Step::Field(i), Ty::Struct(id)) => &self.lw.module.structs[*id].fields
-                    .get(*i)
-                    .ok_or("field index outside its GPU layout")?
-                    .1,
+                (Step::Field(i), Ty::Struct(id)) => {
+                    &self.lw.module.structs[*id]
+                        .fields
+                        .get(*i)
+                        .ok_or("field index outside its GPU layout")?
+                        .1
+                }
                 (Step::Index(_), Ty::Array { elem, .. }) => elem,
                 _ => return Err("invalid projection prefix for enum payload".into()),
             };
@@ -2049,7 +2161,10 @@ impl<'a, 'db> FnLower<'a, 'db> {
         let local = self.new_temp(ty);
         self.keep.insert(local);
         let place = Place::local(local);
-        out.push(Stmt::Assign { place: place.clone(), value });
+        out.push(Stmt::Assign {
+            place: place.clone(),
+            value,
+        });
         Expr::Read(place)
     }
 
@@ -2059,7 +2174,10 @@ impl<'a, 'db> FnLower<'a, 'db> {
             return Err("enum selector has a different type from its case table".into());
         }
         let tag = self.materialize(Ty::U32, Expr::Read(place.field(0)), out);
-        let invalid = self.lw.enums[&id].variants.iter().enumerate()
+        let invalid = self.lw.enums[&id]
+            .variants
+            .iter()
+            .enumerate()
             .filter(|(_, variant)| variant.is_some())
             .map(|(i, _)| Expr::bin(BinOp::Ne, tag.clone(), Expr::ConstU32(i as u32)))
             .reduce(|a, b| Expr::bin(BinOp::LAnd, a, b))
@@ -2068,7 +2186,12 @@ impl<'a, 'db> FnLower<'a, 'db> {
         Ok(tag)
     }
 
-    fn data_steps(&mut self, path: &NDataPath, place: &mut Place, out: &mut Vec<Stmt>) -> LResult<()> {
+    fn data_steps(
+        &mut self,
+        path: &NDataPath,
+        place: &mut Place,
+        out: &mut Vec<Stmt>,
+    ) -> LResult<()> {
         for (i, step) in path.iter().enumerate() {
             match step {
                 NDataProjection::Field(i) => {
@@ -2088,13 +2211,18 @@ impl<'a, 'db> FnLower<'a, 'db> {
                     place.path.push(Step::Index(Box::new(index)));
                 }
                 NDataProjection::Index(NIndex::Const(c)) => {
-                    place.path.push(Step::Index(Box::new(Expr::ConstU32(*c as u32))));
+                    place
+                        .path
+                        .push(Step::Index(Box::new(Expr::ConstU32(*c as u32))));
                 }
                 NDataProjection::VariantField { variant, field } => {
                     let Ty::Struct(id) = *self.place_type(place)? else {
                         return Err("enum payload projection from a non-enum place".into());
                     };
-                    let layout = self.lw.enums.get(&id)
+                    let layout = self
+                        .lw
+                        .enums
+                        .get(&id)
                         .and_then(|layout| layout.variants.get(usize::from(variant.0)))
                         .and_then(Option::as_ref)
                         .filter(|layout| usize::from(field.0) < layout.fields.len())
@@ -2172,7 +2300,12 @@ impl<'a, 'db> FnLower<'a, 'db> {
         Ok(out)
     }
 
-    fn projection_yield(&mut self, value: NValueId, resume: &NSuccessor, out: &mut Vec<Stmt>) -> LResult<Expr> {
+    fn projection_yield(
+        &mut self,
+        value: NValueId,
+        resume: &NSuccessor,
+        out: &mut Vec<Stmt>,
+    ) -> LResult<Expr> {
         if self.projection.is_none() {
             return Err("yield outside a supported projection".into());
         }
@@ -2267,7 +2400,9 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 } = &s.kind
                 {
                     let i = vidx(*result);
-                    if self.body.values[i].source.is_none() && matches!(self.slots[i], Slot::Local(_)) {
+                    if self.body.values[i].source.is_none()
+                        && matches!(self.slots[i], Slot::Local(_))
+                    {
                         found.push((i, c.clone()));
                     }
                 }
@@ -2307,7 +2442,10 @@ impl<'a, 'db> FnLower<'a, 'db> {
         let mut out: Vec<Stmt> = Vec::new();
         if bi == bidx(self.body.entry) {
             for i in 0..self.body.values.len() {
-                if matches!(self.body.values[i].definition, NValueDefinition::EntryParam { .. }) {
+                if matches!(
+                    self.body.values[i].definition,
+                    NValueDefinition::EntryParam { .. }
+                ) {
                     self.init_temp_roots(i, &mut out)?;
                 }
             }
@@ -2354,18 +2492,16 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 cond,
                 then_target,
                 else_target,
-            } => {
-                match edges.as_slice() {
-                    [true, true] => Term::Branch {
-                        cond: self.value_of(vidx(cond.value), &mut out)?,
-                        then_bb: self.branch_target(&then_target, nblocks, extra)?,
-                        else_bb: self.branch_target(&else_target, nblocks, extra)?,
-                    },
-                    [true, false] => Term::Goto(self.branch_target(&then_target, nblocks, extra)?),
-                    [false, true] => Term::Goto(self.branch_target(&else_target, nblocks, extra)?),
-                    _ => return Err("branch has no inhabited GPU successor".into()),
-                }
-            }
+            } => match edges.as_slice() {
+                [true, true] => Term::Branch {
+                    cond: self.value_of(vidx(cond.value), &mut out)?,
+                    then_bb: self.branch_target(&then_target, nblocks, extra)?,
+                    else_bb: self.branch_target(&else_target, nblocks, extra)?,
+                },
+                [true, false] => Term::Goto(self.branch_target(&then_target, nblocks, extra)?),
+                [false, true] => Term::Goto(self.branch_target(&else_target, nblocks, extra)?),
+                _ => return Err("branch has no inhabited GPU successor".into()),
+            },
             NTerminatorKind::Return(None) => Term::Return(None),
             NTerminatorKind::Return(Some(op)) => {
                 if matches!(self.slots[vidx(op.value)], Slot::Erased) {
@@ -2374,7 +2510,12 @@ impl<'a, 'db> FnLower<'a, 'db> {
                     Term::Return(Some(self.value_of(vidx(op.value), &mut out)?))
                 }
             }
-            NTerminatorKind::MatchEnum { value, enum_ty, cases, default } => {
+            NTerminatorKind::MatchEnum {
+                value,
+                enum_ty,
+                cases,
+                default,
+            } => {
                 let id = self.lw.lower_enum_ty(self.body.owner, enum_ty)?;
                 let count = self.lw.enums[&id].variants.len();
                 let mut keys = HashSet::new();
@@ -2424,9 +2565,11 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 out.push(Stmt::Fault(FaultKind::Unreachable.code()));
                 Term::Return(ret.as_ref().map(|ty| self.lw.zero_expr(ty)))
             }
-            NTerminatorKind::Yield { value, resume } => {
-                Term::Return(Some(self.projection_yield(value.value, &resume, &mut out)?))
-            }
+            NTerminatorKind::Yield { value, resume } => Term::Return(Some(self.projection_yield(
+                value.value,
+                &resume,
+                &mut out,
+            )?)),
         };
         Ok(CfgBlock { stmts: out, term })
     }
@@ -2448,7 +2591,9 @@ impl<'a, 'db> FnLower<'a, 'db> {
                     }
                 }
                 _ => {
-                    return Err("a block parameter that is an access or a place is not supported".into());
+                    return Err(
+                        "a block parameter that is an access or a place is not supported".into(),
+                    );
                 }
             }
         }
@@ -2537,7 +2682,12 @@ impl<'a, 'db> FnLower<'a, 'db> {
         Ok(())
     }
 
-    fn lower_unary(&mut self, op: SUnaryOp, value: &NOperand, out: &mut Vec<Stmt>) -> LResult<Expr> {
+    fn lower_unary(
+        &mut self,
+        op: SUnaryOp,
+        value: &NOperand,
+        out: &mut Vec<Stmt>,
+    ) -> LResult<Expr> {
         let (prim, overflow) = match op {
             SUnaryOp::Neg(o) => (PrimOp::Neg, Some(o)),
             SUnaryOp::Not => (PrimOp::Not, None),
@@ -2578,7 +2728,9 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 },
                 None,
             ),
-            other @ SBinaryOp::Pow(_) => return Err(format!("operator {other:?} is not supported")),
+            other @ SBinaryOp::Pow(_) => {
+                return Err(format!("operator {other:?} is not supported"));
+            }
         };
         let l = vidx(lhs.value);
         let num = self.lw.num_of(self.value_ty(l))?;
@@ -2629,7 +2781,10 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 }
             }
             NExpr::Forward { .. }
-                if erased || matches!(self.slots[dst], Slot::Param(_) | Slot::Carrier) => Ok(()),
+                if erased || matches!(self.slots[dst], Slot::Param(_) | Slot::Carrier) =>
+            {
+                Ok(())
+            }
             NExpr::Forward { src } => {
                 let v = self.value_of(vidx(src.value), out)?;
                 self.assign_local(dst, v, out)
@@ -2686,7 +2841,11 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 let v = self.value_of(vidx(value.value), out)?;
                 self.assign_local(
                     dst,
-                    Expr::ArrayRepeat { elem: *elem, len, value: Box::new(v) },
+                    Expr::ArrayRepeat {
+                        elem: *elem,
+                        len,
+                        value: Box::new(v),
+                    },
                     out,
                 )
             }
@@ -2698,7 +2857,9 @@ impl<'a, 'db> FnLower<'a, 'db> {
                             return Err("operand count does not match its product type".into());
                         }
                         let mut values = Vec::with_capacity(fields.len());
-                        for (i, (field, ty)) in fields.iter().zip(field_tys.iter().copied()).enumerate() {
+                        for (i, (field, ty)) in
+                            fields.iter().zip(field_tys.iter().copied()).enumerate()
+                        {
                             let v = vidx(field.value);
                             let erased = self.lw.is_erased_ty(ty);
                             if erased != matches!(self.slots[v], Slot::Erased) {
@@ -2725,7 +2886,11 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 };
                 self.assign_local(dst, e, out)
             }
-            NExpr::EnumMake { enum_ty, variant, fields } => {
+            NExpr::EnumMake {
+                enum_ty,
+                variant,
+                fields,
+            } => {
                 let id = self.lw.lower_enum_ty(self.body.owner, *enum_ty)?;
                 let (first, field_tys) = self.lw.enum_fields(id, *variant)?;
                 if fields.len() != field_tys.len() {
@@ -2738,12 +2903,18 @@ impl<'a, 'db> FnLower<'a, 'db> {
                     if erased != matches!(self.slots[v], Slot::Erased) {
                         return Err("operand disagrees with its enum field representation".into());
                     }
-                    active.push(if erased { Expr::ConstU32(0) } else { self.value_of(v, out)? });
+                    active.push(if erased {
+                        Expr::ConstU32(0)
+                    } else {
+                        self.value_of(v, out)?
+                    });
                 }
                 self.assign_local(dst, self.lw.make_enum(id, *variant, first, active), out)
             }
             NExpr::GetEnumTag { value } | NExpr::IsEnumVariant { value, .. } => {
-                let id = self.lw.lower_enum_ty(self.body.owner, self.value_ty(vidx(value.value)))?;
+                let id = self
+                    .lw
+                    .lower_enum_ty(self.body.owner, self.value_ty(vidx(value.value)))?;
                 let tag = self.enum_tag(*value, id, out)?;
                 let observed = if let NExpr::IsEnumVariant { variant, .. } = expr {
                     if usize::from(variant.0) >= self.lw.enums[&id].variants.len() {
@@ -2850,7 +3021,10 @@ impl<'a, 'db> FnLower<'a, 'db> {
         }
         let ret_unit = self.lw.module.functions[id].ret.is_none();
         if matches!(self.slots[dst], Slot::Erased) || ret_unit {
-            out.push(Stmt::Call { func: id, args: gargs });
+            out.push(Stmt::Call {
+                func: id,
+                args: gargs,
+            });
             Ok(())
         } else {
             if let Slot::Local(local) = self.slots[dst]
@@ -2858,7 +3032,14 @@ impl<'a, 'db> FnLower<'a, 'db> {
             {
                 self.keep.insert(local);
             }
-            self.assign_local(dst, Expr::Call { func: id, args: gargs }, out)
+            self.assign_local(
+                dst,
+                Expr::Call {
+                    func: id,
+                    args: gargs,
+                },
+                out,
+            )
         }
     }
 
@@ -2900,7 +3081,15 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 self.declared_binding(slot, Some(&elem), false)?;
                 let index = self.value_of(vidx(args[1].value), out)?;
                 self.buffer_bounds(slot, &index, out);
-                self.assign_local(dst, Expr::BufLoad { slot, elem, index: Box::new(index) }, out)
+                self.assign_local(
+                    dst,
+                    Expr::BufLoad {
+                        slot,
+                        elem,
+                        index: Box::new(index),
+                    },
+                    out,
+                )
             }
             RuntimeBuiltinFuncKind::GpuStore => {
                 let slot = self.slot_arg(&args[0])?;
@@ -2910,7 +3099,12 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 let value = self.value_of(vidx(args[2].value), out)?;
                 self.buffer_bounds(slot, &index, out);
                 self.writes = true;
-                out.push(Stmt::BufStore { slot, elem, index, value });
+                out.push(Stmt::BufStore {
+                    slot,
+                    elem,
+                    index,
+                    value,
+                });
                 Ok(())
             }
             _ => Err("unsupported GPU adapter".into()),
@@ -2930,7 +3124,9 @@ impl<'a, 'db> FnLower<'a, 'db> {
     fn slot_arg(&self, a: &NOperand) -> LResult<u32> {
         match self.const_of.get(&vidx(a.value)) {
             Some(Expr::ConstU32(n)) => Ok(*n),
-            _ => Err("the slot of a buffer operation is not a constant after instance resolution".into()),
+            _ => Err(
+                "the slot of a buffer operation is not a constant after instance resolution".into(),
+            ),
         }
     }
 
@@ -2949,7 +3145,9 @@ impl<'a, 'db> FnLower<'a, 'db> {
             return Err("a buffer operation outside a compute stage".into());
         };
         let Some(b) = manifest.buffers.iter().find(|b| b.slot == slot) else {
-            return Err(format!("slot {slot} is not among the buffers the stage declares"));
+            return Err(format!(
+                "slot {slot} is not among the buffers the stage declares"
+            ));
         };
         if let Some(e) = elem
             && *e != b.elem
@@ -3016,8 +3214,14 @@ impl<'a, 'db> FnLower<'a, 'db> {
     fn cast(&self, from: Num, to: Num, a: Expr) -> LResult<Expr> {
         use NumKind::*;
         Ok(match (from.kind, to.kind) {
-            (Bool, U32) => Expr::Cast { to: Ty::U32, value: Box::new(a) },
-            (Bool, I32) => Expr::Cast { to: Ty::I32, value: Box::new(a) },
+            (Bool, U32) => Expr::Cast {
+                to: Ty::U32,
+                value: Box::new(a),
+            },
+            (Bool, I32) => Expr::Cast {
+                to: Ty::I32,
+                value: Box::new(a),
+            },
             (U32, U32) => {
                 if to.bits < from.bits {
                     self.wrap(to, a)
@@ -3026,8 +3230,17 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 }
             }
             (I32, I32) => a,
-            (U32, I32) => Expr::Cast { to: Ty::I32, value: Box::new(a) },
-            (I32, U32) => self.wrap(to, Expr::Cast { to: Ty::U32, value: Box::new(a) }),
+            (U32, I32) => Expr::Cast {
+                to: Ty::I32,
+                value: Box::new(a),
+            },
+            (I32, U32) => self.wrap(
+                to,
+                Expr::Cast {
+                    to: Ty::U32,
+                    value: Box::new(a),
+                },
+            ),
             (a, b) => return Err(format!("cast from {a:?} to {b:?} is not supported")),
         })
     }
@@ -3041,8 +3254,16 @@ impl<'a, 'db> FnLower<'a, 'db> {
         let b = v.next();
         let word = |kind: NumKind| kind != Bool;
         let int_ty = if num.kind == I32 { Ty::I32 } else { Ty::U32 };
-        let zero = if num.kind == I32 { Expr::ConstI32(0) } else { Expr::ConstU32(0) };
-        let one = if num.kind == I32 { Expr::ConstI32(1) } else { Expr::ConstU32(1) };
+        let zero = if num.kind == I32 {
+            Expr::ConstI32(0)
+        } else {
+            Expr::ConstU32(0)
+        };
+        let one = if num.kind == I32 {
+            Expr::ConstI32(1)
+        } else {
+            Expr::ConstU32(1)
+        };
         // Full-width integer identities cannot overflow. Remove only the
         // literal, retaining the other operand exactly once, including any
         // call or fault. Narrow results still need their representation mask.
@@ -3246,7 +3467,11 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 if num.kind == Bool {
                     return Err("division of booleans".into());
                 }
-                let g = if op == PrimOp::Div { BinOp::DivNonZero } else { BinOp::RemNonZero };
+                let g = if op == PrimOp::Div {
+                    BinOp::DivNonZero
+                } else {
+                    BinOp::RemNonZero
+                };
                 // Division and remainder by zero fault in both overflow modes.
                 self.fault_if(
                     Expr::bin(BinOp::Eq, b.clone(), zero.clone()),
@@ -3280,10 +3505,17 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 // negative count is a large one. There is no fault for a count out of range.
                 let b = match b {
                     Expr::ConstI32(c) => Expr::ConstU32(c as u32),
-                    b if num.kind == I32 => Expr::Cast { to: Ty::U32, value: Box::new(b) },
+                    b if num.kind == I32 => Expr::Cast {
+                        to: Ty::U32,
+                        value: Box::new(b),
+                    },
                     b => b,
                 };
-                let g = if op == PrimOp::Shl { BinOp::Shl } else { BinOp::Shr };
+                let g = if op == PrimOp::Shl {
+                    BinOp::Shl
+                } else {
+                    BinOp::Shr
+                };
                 // A count of 32 or more shifts every bit out (or fills with the sign).
                 let (count, big) = match &b {
                     Expr::ConstU32(c) => (b.clone(), *c >= 32),
@@ -3312,7 +3544,11 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 } else {
                     Expr::select(in_range, Expr::bin(g, a.clone(), count), zero.clone())
                 };
-                if op == PrimOp::Shl { self.wrap(num, r) } else { r }
+                if op == PrimOp::Shl {
+                    self.wrap(num, r)
+                } else {
+                    r
+                }
             }
         })
     }
@@ -3403,7 +3639,10 @@ impl<'a, 'db> FnLower<'a, 'db> {
                         // Even a primitive fault check must run after an earlier faulting call.
                         || (matches!(s, Stmt::If { .. }) && contains_faulting_call(&e, &faulting))
                     {
-                        out.push(Stmt::Assign { place: Place::local(t), value: e });
+                        out.push(Stmt::Assign {
+                            place: Place::local(t),
+                            value: e,
+                        });
                     } else {
                         keep.push((t, e));
                     }
@@ -3423,7 +3662,10 @@ impl<'a, 'db> FnLower<'a, 'db> {
                 _ => {}
             }
             for (t, e) in pending.drain(..) {
-                out.push(Stmt::Assign { place: Place::local(t), value: e });
+                out.push(Stmt::Assign {
+                    place: Place::local(t),
+                    value: e,
+                });
             }
             b.stmts = out;
         }
@@ -3431,7 +3673,8 @@ impl<'a, 'db> FnLower<'a, 'db> {
 }
 
 fn has_variant_step(path: &[NDataProjection]) -> bool {
-    path.iter().any(|step| matches!(step, NDataProjection::VariantField { .. }))
+    path.iter()
+        .any(|step| matches!(step, NDataProjection::VariantField { .. }))
 }
 
 /// An already materialized selector, distinct typed keys, and an explicit default.
@@ -3512,7 +3755,10 @@ fn is_core_truncate<'db>(db: &'db dyn SpannedHirAnalysisDb, func: Func<'db>) -> 
         return false;
     };
     method.containing_trait(db) == Some(trait_def)
-        && method.name(db).to_opt().is_some_and(|n| n.data(db) == "downcast_truncate")
+        && method
+            .name(db)
+            .to_opt()
+            .is_some_and(|n| n.data(db) == "downcast_truncate")
 }
 
 /// The primitive operation that `func` is, if the front end resolves it to one of the numeric
@@ -3533,47 +3779,50 @@ fn numeric_extern_prim<'db>(
         N::WrappingBinary(_) => Some(Overflow::Wrapping),
         _ => None,
     };
-    Some((match intrinsic {
-        N::WrappingBinary(op) => match op {
-            ArithBinOp::Add => PrimOp::WrapAdd,
-            ArithBinOp::Sub => PrimOp::WrapSub,
-            ArithBinOp::Mul => PrimOp::WrapMul,
-            ArithBinOp::Div => PrimOp::Div,
-            ArithBinOp::Rem => PrimOp::Rem,
-            ArithBinOp::LShift => PrimOp::Shl,
-            ArithBinOp::RShift => PrimOp::Shr,
-            ArithBinOp::BitAnd => PrimOp::And,
-            ArithBinOp::BitOr => PrimOp::Or,
-            ArithBinOp::BitXor => PrimOp::Xor,
-            ArithBinOp::Pow | ArithBinOp::Range => return None,
+    Some((
+        match intrinsic {
+            N::WrappingBinary(op) => match op {
+                ArithBinOp::Add => PrimOp::WrapAdd,
+                ArithBinOp::Sub => PrimOp::WrapSub,
+                ArithBinOp::Mul => PrimOp::WrapMul,
+                ArithBinOp::Div => PrimOp::Div,
+                ArithBinOp::Rem => PrimOp::Rem,
+                ArithBinOp::LShift => PrimOp::Shl,
+                ArithBinOp::RShift => PrimOp::Shr,
+                ArithBinOp::BitAnd => PrimOp::And,
+                ArithBinOp::BitOr => PrimOp::Or,
+                ArithBinOp::BitXor => PrimOp::Xor,
+                ArithBinOp::Pow | ArithBinOp::Range => return None,
+            },
+            N::CheckedBinary(op) => match op {
+                ArithBinOp::Add => PrimOp::Add,
+                ArithBinOp::Sub => PrimOp::Sub,
+                ArithBinOp::Mul => PrimOp::Mul,
+                ArithBinOp::Div => PrimOp::Div,
+                ArithBinOp::Rem => PrimOp::Rem,
+                _ => return None,
+            },
+            N::Comparison(op) => match op {
+                CompBinOp::Eq => PrimOp::Eq,
+                CompBinOp::NotEq => PrimOp::Ne,
+                CompBinOp::Lt => PrimOp::Lt,
+                CompBinOp::LtEq => PrimOp::Le,
+                CompBinOp::Gt => PrimOp::Gt,
+                CompBinOp::GtEq => PrimOp::Ge,
+            },
+            N::BoolBinary(op) => match op {
+                ArithBinOp::BitAnd => PrimOp::And,
+                ArithBinOp::BitOr => PrimOp::Or,
+                ArithBinOp::BitXor => PrimOp::Xor,
+                _ => return None,
+            },
+            N::BoolNot => PrimOp::Not,
+            N::BitNot => PrimOp::BitNot,
+            N::CheckedNeg => PrimOp::Neg,
+            N::SaturatingBinary(_) | N::OverflowingBinary(_) => return None,
         },
-        N::CheckedBinary(op) => match op {
-            ArithBinOp::Add => PrimOp::Add,
-            ArithBinOp::Sub => PrimOp::Sub,
-            ArithBinOp::Mul => PrimOp::Mul,
-            ArithBinOp::Div => PrimOp::Div,
-            ArithBinOp::Rem => PrimOp::Rem,
-            _ => return None,
-        },
-        N::Comparison(op) => match op {
-            CompBinOp::Eq => PrimOp::Eq,
-            CompBinOp::NotEq => PrimOp::Ne,
-            CompBinOp::Lt => PrimOp::Lt,
-            CompBinOp::LtEq => PrimOp::Le,
-            CompBinOp::Gt => PrimOp::Gt,
-            CompBinOp::GtEq => PrimOp::Ge,
-        },
-        N::BoolBinary(op) => match op {
-            ArithBinOp::BitAnd => PrimOp::And,
-            ArithBinOp::BitOr => PrimOp::Or,
-            ArithBinOp::BitXor => PrimOp::Xor,
-            _ => return None,
-        },
-        N::BoolNot => PrimOp::Not,
-        N::BitNot => PrimOp::BitNot,
-        N::CheckedNeg => PrimOp::Neg,
-        N::SaturatingBinary(_) | N::OverflowingBinary(_) => return None,
-    }, overflow))
+        overflow,
+    ))
 }
 
 // ----- helpers for temporary forwarding -----
@@ -3755,7 +4004,9 @@ fn stmt_writes(s: &Stmt) -> Vec<Var> {
 fn stmt_has_effects(s: &Stmt, writers: &HashSet<FuncId>) -> bool {
     match s {
         // A test that only faults changes nothing but the condition it reads.
-        Stmt::If { then, els, .. } if els.is_empty() && matches!(then.as_slice(), [Stmt::Fault(_)]) => {
+        Stmt::If { then, els, .. }
+            if els.is_empty() && matches!(then.as_slice(), [Stmt::Fault(_)]) =>
+        {
             false
         }
         Stmt::Call { .. } | Stmt::Fault(_) | Stmt::If { .. } | Stmt::BufStore { .. } => true,
@@ -3832,7 +4083,10 @@ fn flush_faulting_temp(
         .position(|(t, e)| contains_faulting_call(e, faulting) && blocks(*t))
     {
         let (t, e) = pending.remove(i);
-        out.push(Stmt::Assign { place: Place::local(t), value: e });
+        out.push(Stmt::Assign {
+            place: Place::local(t),
+            value: e,
+        });
     }
 }
 
@@ -3944,14 +4198,18 @@ mod tests {
             ("if src.len() == 0 { 0 } else { 1 }", "readable"),
         ] {
             let mut db = DriverDataBase::default();
-            db.compilation_settings().set_target(&mut db).to(Target::Gpu);
+            db.compilation_settings()
+                .set_target(&mut db)
+                .to(Target::Gpu);
             let url = Url::parse("file:///stage_rights.fe").unwrap();
-            let source = format!(r#"
+            let source = format!(
+                r#"
 use std::gpu::{{Invocation, ReadBuffer, WriteBuffer}}
 pub fn check_right() uses (at: Invocation, src: ReadBuffer<7, u32>, dst: mut WriteBuffer<7, u32>) {{
     dst.store(0, {expr})
 }}
-"#);
+"#
+            );
             db.workspace().touch(&mut db, url.clone(), Some(source));
             let file = db.workspace().get(&db, &url).unwrap();
             let top = db.top_mod(file);
@@ -3969,7 +4227,9 @@ pub fn check_right() uses (at: Invocation, src: ReadBuffer<7, u32>, dst: mut Wri
             let key = root_semantic_instance_key(&db, BodyOwner::Func(func, None)).unwrap();
             let mut lw = Lowerer::new(&db, Options::default(), manifest);
             lw.rights = rights;
-            let err = lw.lower_instance(SemanticInstance::new(&db, key)).unwrap_err();
+            let err = lw
+                .lower_instance(SemanticInstance::new(&db, key))
+                .unwrap_err();
             assert!(err.to_string().contains(missing), "{expr}: {err}");
         }
     }
@@ -3979,7 +4239,9 @@ pub fn check_right() uses (at: Invocation, src: ReadBuffer<7, u32>, dst: mut Wri
         use crate::interp::{EvalError, run};
 
         let mut db = DriverDataBase::default();
-        db.compilation_settings().set_target(&mut db).to(Target::Gpu);
+        db.compilation_settings()
+            .set_target(&mut db)
+            .to(Target::Gpu);
         let url = Url::parse("file:///normalized_get_enum_tag.fe").unwrap();
         db.workspace().touch(
             &mut db,
@@ -3992,29 +4254,48 @@ pub fn check_right() uses (at: Invocation, src: ReadBuffer<7, u32>, dst: mut Wri
         let inst = SemanticInstance::new(&db, key);
         let mut artifacts = normalize_runtime_semantic_body(&db, inst).unwrap();
         let body = &mut artifacts.body;
-        let input = body.values.iter().position(|value| {
-            matches!(value.definition, NValueDefinition::EntryParam { param: 0 })
-        }).unwrap();
+        let input = body
+            .values
+            .iter()
+            .position(|value| matches!(value.definition, NValueDefinition::EntryParam { param: 0 }))
+            .unwrap();
         let input = NOperand {
             value: NValueId::from_u32(input as u32),
             origin: None,
             mode: ReadMode::Read,
         };
-        let result = body.blocks.iter().find_map(|block| {
-            block.terminator.kind.returned()
-        }).unwrap().value;
+        let result = body
+            .blocks
+            .iter()
+            .find_map(|block| block.terminator.kind.returned())
+            .unwrap()
+            .value;
         let result_data = &body.values[vidx(result)];
-        assert_eq!(result_data.ty, TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::U8))));
+        assert_eq!(
+            result_data.ty,
+            TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::U8)))
+        );
         let NValueDefinition::Statement { block, statement } = result_data.definition else {
             panic!("expected a statement-defined tag result");
         };
         let definition = &mut body.blocks[bidx(block)].statements[statement as usize];
-        definition.kind = NStatementKind::Define { result, expr: NExpr::GetEnumTag { value: input } };
+        definition.kind = NStatementKind::Define {
+            result,
+            expr: NExpr::GetEnumTag { value: input },
+        };
         verify_normalized_body(&db, body).unwrap();
 
-        for options in [Options::default(), Options { forward_temps: false, simplify: false }] {
+        for options in [
+            Options::default(),
+            Options {
+                forward_temps: false,
+                simplify: false,
+            },
+        ] {
             let mut lowerer = Lowerer::new(&db, options, None);
-            let (function, _) = lowerer.lower_normalized_body(Some(func), "tag", artifacts.clone()).unwrap();
+            let (function, _) = lowerer
+                .lower_normalized_body(Some(func), "tag", artifacts.clone())
+                .unwrap();
             assert_eq!(function.ret, Some(Ty::U32));
             let root = lowerer.module.add_function(function);
             let read_tag = |tag| {
@@ -4037,7 +4318,9 @@ pub fn check_right() uses (at: Invocation, src: ReadBuffer<7, u32>, dst: mut Wri
                 result,
                 expr: NExpr::ProjectValue {
                     value: input,
-                    path: NStructuralPath(NDataPath::new(vec![NDataProjection::Field(FieldIndex(0))])),
+                    path: NStructuralPath(NDataPath::new(vec![NDataProjection::Field(
+                        FieldIndex(0),
+                    )])),
                 },
             };
         let mut lowerer = Lowerer::new(&db, Options::default(), None);
@@ -4050,7 +4333,9 @@ pub fn check_right() uses (at: Invocation, src: ReadBuffer<7, u32>, dst: mut Wri
     #[test]
     fn drop_glue_refuses_const_argument_as_owned_component() {
         let mut db = DriverDataBase::default();
-        db.compilation_settings().set_target(&mut db).to(Target::Gpu);
+        db.compilation_settings()
+            .set_target(&mut db)
+            .to(Target::Gpu);
         let url = Url::parse("file:///drop_glue_const_argument.fe").unwrap();
         db.workspace()
             .touch(&mut db, url.clone(), Some("pub fn root() {}".into()));
@@ -4078,7 +4363,9 @@ pub fn check_right() uses (at: Invocation, src: ReadBuffer<7, u32>, dst: mut Wri
     #[test]
     fn a_quotation_is_refused_by_the_expression_lowering() {
         let mut db = DriverDataBase::default();
-        db.compilation_settings().set_target(&mut db).to(Target::Gpu);
+        db.compilation_settings()
+            .set_target(&mut db)
+            .to(Target::Gpu);
         let url = Url::parse("file:///quotation_refusal.fe").unwrap();
         db.workspace().touch(
             &mut db,

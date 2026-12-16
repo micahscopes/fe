@@ -16,9 +16,16 @@ use hir::hir_def::Func;
 pub fn dump_normalized<'db>(db: &'db dyn SpannedHirAnalysisDb, func: Func<'db>) -> String {
     let key = root_semantic_instance_key(db, BodyOwner::Func(func, None)).expect("root key");
     let inst = SemanticInstance::new(db, key);
-    let body = normalize_runtime_semantic_body(db, inst).expect("normalize").body;
+    let body = normalize_runtime_semantic_body(db, inst)
+        .expect("normalize")
+        .body;
     let mut out = String::new();
-    writeln!(out, "== {:?}", func.name(db).to_opt().map(|n| n.data(db).to_string())).unwrap();
+    writeln!(
+        out,
+        "== {:?}",
+        func.name(db).to_opt().map(|n| n.data(db).to_string())
+    )
+    .unwrap();
     for (i, v) in body.values.iter().enumerate() {
         writeln!(
             out,
@@ -30,7 +37,13 @@ pub fn dump_normalized<'db>(db: &'db dyn SpannedHirAnalysisDb, func: Func<'db>) 
         .unwrap();
     }
     for (i, r) in body.roots.iter().enumerate() {
-        writeln!(out, "  root {i}: {} {}", r.ty.pretty_print(db), fmt_root(&r.kind)).unwrap();
+        writeln!(
+            out,
+            "  root {i}: {} {}",
+            r.ty.pretty_print(db),
+            fmt_root(&r.kind)
+        )
+        .unwrap();
     }
     for (bi, b) in body.blocks.iter().enumerate() {
         writeln!(
@@ -108,14 +121,26 @@ fn fmt_def(d: &NValueDefinition) -> String {
 
 fn fmt_expr<'db>(db: &'db dyn SpannedHirAnalysisDb, e: &NExpr<'db>) -> String {
     match e {
-        NExpr::Call { callee, args, effect_args, .. } => {
+        NExpr::Call {
+            callee,
+            args,
+            effect_args,
+            ..
+        } => {
             let name = match callee.key.owner(db) {
                 BodyOwner::Func(f, _) => {
-                    let n = f.name(db).to_opt().map(|n| n.data(db).to_string()).unwrap_or_default();
+                    let n = f
+                        .name(db)
+                        .to_opt()
+                        .map(|n| n.data(db).to_string())
+                        .unwrap_or_default();
                     match f.containing_trait(db) {
                         Some(t) => format!(
                             "{}::{n}",
-                            t.name(db).to_opt().map(|n| n.data(db).to_string()).unwrap_or_default()
+                            t.name(db)
+                                .to_opt()
+                                .map(|n| n.data(db).to_string())
+                                .unwrap_or_default()
                         ),
                         None => n,
                     }
@@ -124,7 +149,9 @@ fn fmt_expr<'db>(db: &'db dyn SpannedHirAnalysisDb, e: &NExpr<'db>) -> String {
             };
             format!(
                 "call {name} args={:?} eff={}",
-                args.iter().map(|a| (a.value.as_u32(), a.mode)).collect::<Vec<_>>(),
+                args.iter()
+                    .map(|a| (a.value.as_u32(), a.mode))
+                    .collect::<Vec<_>>(),
                 effect_args.len(),
             )
         }
@@ -162,7 +189,9 @@ fn fmt_root(r: &NRootKind<'_>) -> String {
 fn fmt_src(s: &Option<LocalBinding<'_>>) -> String {
     match s {
         None => "-".into(),
-        Some(LocalBinding::Param { idx, mode, is_mut, .. }) => {
+        Some(LocalBinding::Param {
+            idx, mode, is_mut, ..
+        }) => {
             format!("Param#{idx}({mode:?}, mut={is_mut})")
         }
         Some(LocalBinding::Local { is_mut, .. }) => format!("Local(mut={is_mut})"),

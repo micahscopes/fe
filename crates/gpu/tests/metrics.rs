@@ -72,17 +72,30 @@ fn metrics() {
         rows.push(measure(
             k,
             fixture,
-            Options { forward_temps: false, simplify: false },
+            Options {
+                forward_temps: false,
+                simplify: false,
+            },
             "no_forwarding_no_simplify",
             false,
         ));
     }
     let mut json = String::from("[\n");
     for (i, r) in rows.iter().enumerate() {
-        let prefix = if r.variant == "default" { "METRIC" } else { "METRIC_UNOPTIMIZED" };
+        let prefix = if r.variant == "default" {
+            "METRIC"
+        } else {
+            "METRIC_UNOPTIMIZED"
+        };
         println!(
             "{prefix} {} own_bytes={} naga_bytes={} functions={} statements={} flag_exits={} max_params={}",
-            r.kernel, r.own_bytes, r.naga_bytes, r.functions, r.statements, r.flag_exits, r.max_params
+            r.kernel,
+            r.own_bytes,
+            r.naga_bytes,
+            r.functions,
+            r.statements,
+            r.flag_exits,
+            r.max_params
         );
         writeln!(
             json,

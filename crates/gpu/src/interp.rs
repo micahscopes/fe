@@ -303,7 +303,12 @@ impl<'m> Interp<'m> {
                 Ok(Flow::Next)
             }
             Stmt::Fault(c) => Err(EvalError::Fault(*c)),
-            Stmt::BufStore { slot, elem, index, value } => {
+            Stmt::BufStore {
+                slot,
+                elem,
+                index,
+                value,
+            } => {
                 let index = self.eval(fr, index)?;
                 let value = self.eval(fr, value)?;
                 let Val::U32(i) = index else {
@@ -313,7 +318,9 @@ impl<'m> Interp<'m> {
                     (Ty::U32, Val::U32(w)) => w,
                     (Ty::I32, Val::I32(w)) => w as u32,
                     (elem, value) => {
-                        return Err(EvalError::TypeMismatch(format!("store {value:?} as {elem}")));
+                        return Err(EvalError::TypeMismatch(format!(
+                            "store {value:?} as {elem}"
+                        )));
                     }
                 };
                 let words = self.stage.buffers.get_mut(slot).ok_or_else(|| {
@@ -328,11 +335,19 @@ impl<'m> Interp<'m> {
         }
     }
 
-    fn eval_call(&mut self, fr: usize, func: FuncId, args: &[Arg]) -> Result<Option<Val>, EvalError> {
+    fn eval_call(
+        &mut self,
+        fr: usize,
+        func: FuncId,
+        args: &[Arg],
+    ) -> Result<Option<Val>, EvalError> {
         let module = self.module;
         let f = &module.functions[func];
         if f.params.len() != args.len() {
-            return Err(EvalError::Malformed(format!("arity mismatch calling {}", f.name)));
+            return Err(EvalError::Malformed(format!(
+                "arity mismatch calling {}",
+                f.name
+            )));
         }
         let mut slots = Vec::new();
         for (p, a) in f.params.iter().zip(args) {
@@ -394,16 +409,22 @@ impl<'m> Interp<'m> {
             cur = match cur {
                 Val::Array(v) => {
                     let len = v.len();
-                    v.get_mut(i)
-                        .ok_or(EvalError::OutOfRange { index: i as u32, len })?
+                    v.get_mut(i).ok_or(EvalError::OutOfRange {
+                        index: i as u32,
+                        len,
+                    })?
                 }
                 Val::Struct(v) => {
                     let len = v.len();
-                    v.get_mut(i)
-                        .ok_or(EvalError::OutOfRange { index: i as u32, len })?
+                    v.get_mut(i).ok_or(EvalError::OutOfRange {
+                        index: i as u32,
+                        len,
+                    })?
                 }
                 other => {
-                    return Err(EvalError::TypeMismatch(format!("projection into {other:?}")));
+                    return Err(EvalError::TypeMismatch(format!(
+                        "projection into {other:?}"
+                    )));
                 }
             };
         }
@@ -474,13 +495,16 @@ impl<'m> Interp<'m> {
                     return Err(EvalError::TypeMismatch(format!("buffer index {index:?}")));
                 };
                 let words = self.buffer(*slot)?;
-                let w = *words
-                    .get(i as usize)
-                    .ok_or(EvalError::OutOfRange { index: i, len: words.len() })?;
+                let w = *words.get(i as usize).ok_or(EvalError::OutOfRange {
+                    index: i,
+                    len: words.len(),
+                })?;
                 match elem {
                     Ty::U32 => Ok(Val::U32(w)),
                     Ty::I32 => Ok(Val::I32(w as i32)),
-                    other => Err(EvalError::TypeMismatch(format!("buffer element type {other}"))),
+                    other => Err(EvalError::TypeMismatch(format!(
+                        "buffer element type {other}"
+                    ))),
                 }
             }
         }
@@ -626,7 +650,10 @@ impl<'m> Session<'m> {
                         locals: args,
                         params: Vec::new(),
                     },
-                    Frame { locals, params: slots },
+                    Frame {
+                        locals,
+                        params: slots,
+                    },
                 ],
                 fuel: 10_000_000,
                 stage: StageState::default(),
