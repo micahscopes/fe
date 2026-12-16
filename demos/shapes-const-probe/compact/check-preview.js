@@ -95,7 +95,7 @@ async function checkRefusal(html){
         ['before-base','profile_step(command,schedule,base,queueState,','profile_step(command,schedule,base+2,queueState,',0,'Fe rejected'],
         ['reply','queue_resolve(queueState,ticket,','queue_resolve(queueState,ticket-2,',1,'Stale map reply'],
         ['busy','queue_issue(queueState,cursor)','queue_issue(queueState|1,cursor)',0,'Invalid queue request'],
-        ['rejection','await read.mapAsync(mode,offset,length)','await Promise.reject(Error("map rejected"))',1,'map rejected'],
+        ['rejection','await host.GPUBuffer_mapAsync(read,mode,offset,length)','await Promise.reject(Error("map rejected"))',1,'map rejected'],
         ['wrong-word','let cursor=0','words[6]=4;let cursor=0',0,'Invalid copy range'],
         ['copy','let cursor=0','words[6]=3;let cursor=0',0,'Invalid copy range'],
         ['alias','let cursor=0','words[5]=0;let cursor=0',0,'Invalid copy range'],
@@ -127,10 +127,10 @@ async function checkRefusal(html){
         const frame=document.createElement('iframe')
         try{
             if(!html.includes(original))throw Error('missing injection point')
-            frame.srcdoc=html.replace('const budget=3*1024*1024','const budget=1500000').replace(original,()=>mutant).replace('device.queue.submit(',
-                'window.submits=(window.submits||0)+1; device.queue.submit(')
-                .replace('device.queue.writeBuffer(buffer,offset,data)',
-                    '{window.uploads=(window.uploads||0)+1;device.queue.writeBuffer(buffer,offset,data)}')
+            frame.srcdoc=html.replace('const budget=3*1024*1024','const budget=1500000').replace(original,()=>mutant).replace('host.GPUQueue_submit(device.queue,',
+                'window.submits=(window.submits||0)+1; host.GPUQueue_submit(device.queue,')
+                .replace('host.GPUQueue_writeBuffer(device.queue,buffer,offset,data)',
+                    '{window.uploads=(window.uploads||0)+1;host.GPUQueue_writeBuffer(device.queue,buffer,offset,data)}')
             document.body.append(frame)
             for(let t=0;t<100;t++){
                 await new Promise(resolve=>setTimeout(resolve,50))
@@ -156,7 +156,7 @@ async function tracePreview(html) {
         if (html.split(needle).length!==2) throw Error('missing or ambiguous trace point '+needle)
         html=html.replace(needle,()=>replacement)
     }
-    inject('const bind=(pipeline,group,buffers)=>device.createBindGroup({',
+    inject('const bind=(pipeline,group,buffers)=>host.GPUDevice_createBindGroup(device,{',
         `const bound=new WeakMap(), writes=new WeakMap()
         const write=device.queue.writeBuffer.bind(device.queue)
         const observe=(buffer,offset,data)=>{
@@ -167,12 +167,12 @@ async function tracePreview(html) {
             }
         }
         const track=desc=>{
-            const group=device.createBindGroup(desc)
+            const group=host.GPUDevice_createBindGroup(device,desc)
             bound.set(group,desc.entries.map(e=>e.resource.buffer))
             return group
         }
         const bind=(pipeline,group,buffers)=>track({`)
-    inject('device.queue.writeBuffer(buffer,offset,data)',
+    inject('host.GPUQueue_writeBuffer(device.queue,buffer,offset,data)',
         '{sent.push([arena.indexOf(buffer),offset,data.byteLength,data.length===1?data[0]:null]);observe(buffer,offset,data)}')
     inject('const steps=[]','const steps=[], sent=[]')
     inject('const slots=[group,flags[id]]',`
@@ -204,39 +204,39 @@ async function tracePreview(html) {
                 if(actual.length!==expected.length||expected.some((buf,i)=>buf!==actual[i]))
                     throw Error('unexpected bind group '+key)
             })`)
-    inject('for(const slot of words)arena[slot].destroy()',`for(const slot of words){
+    inject('for(const slot of words)host.GPUBuffer_destroy(arena[slot])',`for(const slot of words){
                 if(!liveBuffers.delete(arena[slot]))throw Error('unknown or repeated release')
-                arena[slot].destroy()
+                host.GPUBuffer_destroy(arena[slot])
             }`)
     inject('let queueState=base',`const trace=traces[option.value]=[]
             let queueState=base`)
-    inject('const pass=encoder.beginComputePass()',`let used,groupsX
+    inject('const pass=host.GPUCommandEncoder_beginComputePass(encoder)',`let used,groupsX
                 const bindings=[]
-                const pass=encoder.beginComputePass()`)
-    inject('pass.setPipeline(pipelines[slot])', `used=pipelines[slot]
-                        pass.setPipeline(used)`)
-    inject('pass.setBindGroup(index,slots[slot])',`bindings.push([index,slots[slot]])
-                        pass.setBindGroup(index,slots[slot])`)
-    inject('pass.dispatchWorkgroups(x)',`if(groupsX!==undefined||!used||bindings.length!==2||
+                const pass=host.GPUCommandEncoder_beginComputePass(encoder)`)
+    inject('host.GPUComputePassEncoder_setPipeline(pass,pipelines[slot])', `used=pipelines[slot]
+                        host.GPUComputePassEncoder_setPipeline(pass,used)`)
+    inject('host.GPUComputePassEncoder_setBindGroup(pass,index,slots[slot])',`bindings.push([index,slots[slot]])
+                        host.GPUComputePassEncoder_setBindGroup(pass,index,slots[slot])`)
+    inject('host.GPUComputePassEncoder_dispatchWorkgroups(pass,x)',`if(groupsX!==undefined||!used||bindings.length!==2||
                         bindings.some(([index,obj],i)=>index!==i||obj!==slots[i])) throw Error('bad bindings')
                         groupsX=x
-                        pass.dispatchWorkgroups(groupsX)`)
+                        host.GPUComputePassEncoder_dispatchWorkgroups(pass,groupsX)`)
     inject('const [status,config,params,first,second,read]=arena',`
             if(arena.some((buf,i)=>buf.size!==[4,4,size+8,size+4,size+4,size+8][i]||
                 buf.usage!==[140,136,140,140,140,9][i]))throw Error('unexpected GPU allocation')
             const [status,config,params,first,second,read]=arena`)
-    inject('encoder.copyBufferToBuffer(source,from,read,to,length)',`
+    inject('host.GPUCommandEncoder_copyBufferToBuffer(encoder,source,from,read,to,length)',`
                     const expected=to===0?0:to===4?(result===params?0:size):(result===params?size+4:0)
                     if(from!==expected)throw Error('wrong source offset')
-                    encoder.copyBufferToBuffer(source,from,read,to,length)`)
-    inject('await read.mapAsync(mode,offset,length)',`
+                    host.GPUCommandEncoder_copyBufferToBuffer(encoder,source,from,read,to,length)`)
+    inject('await host.GPUBuffer_mapAsync(read,mode,offset,length)',`
                 if(liveTickets.has(ticket))throw Error('ticket collision')
                 liveTickets.add(ticket)
                 peak=Math.max(peak,liveTickets.size)
                 if(mode!==GPUMapMode.READ||offset!==0||length!==8+bytes||
                     read.mapState!=='unmapped')throw Error('bad map')
-                await read.mapAsync(mode,offset,length)`)
-    inject('read.unmap()',`liveTickets.delete(ticket);read.unmap()
+                await host.GPUBuffer_mapAsync(read,mode,offset,length)`)
+    inject('host.GPUBuffer_unmap(read)',`liveTickets.delete(ticket);host.GPUBuffer_unmap(read)
                     if(read.mapState!=='unmapped'||queueState!==ticket+1)throw Error('bad release')`)
     inject('if(fe.browser_input(vector)!==n',`if(trace.length!==vector*count)throw Error('bad upload order')
                     if(fe.browser_input(vector)!==n`)
@@ -278,10 +278,10 @@ async function checkCrossed(html){
             let release
             const both=new Promise(r=>release=r)
             window.submits=0`)
-            .replace('device.queue.submit(', 'window.submits++;tickets.push(ticket);if(tickets.length===2)release();device.queue.submit(')
-            .replace('await read.mapAsync(mode,offset,length)','await read.mapAsync(mode,offset,length);await both')
+            .replace('host.GPUQueue_submit(device.queue,', 'window.submits++;tickets.push(ticket);if(tickets.length===2)release();host.GPUQueue_submit(device.queue,')
+            .replace('await host.GPUBuffer_mapAsync(read,mode,offset,length)','await host.GPUBuffer_mapAsync(read,mode,offset,length);await both')
             .replace('queue_resolve(queueState,ticket,','queue_resolve(queueState,tickets.find(t=>t!==ticket),')
-            .replace('device.destroy()', 'window.retired=true;device.destroy()')
+            .replace('host.GPUDevice_destroy(device)', 'window.retired=true;host.GPUDevice_destroy(device)')
         document.body.append(frame)
         for(let t=0;t<200;t++){
             await new Promise(resolve=>setTimeout(resolve,50))
@@ -339,8 +339,8 @@ async function checkCompilation(html){
                 .replace('pipeline=await compile(sources[source])\n            }finally',
                     'pipeline=await gated(source,slot)\n            }finally')
                 .replace('pending=fe.pipeline_reply','order.push(slot);if(slot)waiting[slot-1]();pending=fe.pipeline_reply')
-                .replace('device.queue.submit(', 'window.sent=true;device.queue.submit(')
-                .replace('device.destroy()', 'window.atDestroy=order.join();device.destroy()')
+                .replace('host.GPUQueue_submit(device.queue,', 'window.sent=true;host.GPUQueue_submit(device.queue,')
+                .replace('host.GPUDevice_destroy(device)', 'window.atDestroy=order.join();host.GPUDevice_destroy(device)')
             document.body.append(frame)
             for(let t=0;t<240;t++){
                 await new Promise(resolve=>setTimeout(resolve,50))
@@ -360,14 +360,14 @@ async function checkCompilation(html){
 // boundary without destroying the desktop session's actual adapter.
 async function checkDevice(html){
     const cases=[
-        ['no adapter','await navigator.gpu.requestAdapter()','null','1',0,'No WebGPU adapter'],
-        ['denied','await adapter.requestDevice()','await Promise.reject(Error("denied"))','12',0,'denied'],
-        ['scope','device.pushErrorScope(\'validation\')','(()=>{throw Error("scope")})()','1236',0,'scope'],
+        ['no adapter','await host.GPU_requestAdapter(navigator.gpu)','null','1',0,'No WebGPU adapter'],
+        ['denied','await host.GPUAdapter_requestDevice(adapter)','await Promise.reject(Error("denied"))','12',0,'denied'],
+        ['scope','host.GPUDevice_pushErrorScope(device,\'validation\')','(()=>{throw Error("scope")})()','1236',0,'scope'],
         ['loss','device.lost.then','window.lose=info=>{loss=Error("WebGPU device lost. "+info.message)};device.lost.then',
             '123456',1,'WebGPU device lost. test'],
-        ['validation','const error=await device.popErrorScope()','await device.popErrorScope();const error=Error("validation failed")',
+        ['validation','const error=await host.GPUDevice_popErrorScope(device)','await host.GPUDevice_popErrorScope(device);const error=Error("validation failed")',
             '123456',86,'validation failed'],
-        ['cleanup','const error=await device.popErrorScope()','await device.popErrorScope();throw Error("cleanup")',
+        ['cleanup','const error=await host.GPUDevice_popErrorScope(device)','await host.GPUDevice_popErrorScope(device);throw Error("cleanup")',
             '123456',0,'primary'],
         ['success','let released=false','let released=false','123456',86,'']
     ]
@@ -379,11 +379,11 @@ async function checkDevice(html){
             let src=html.replace(original,()=>mutation)
                 .replace('let adapter,device','window.ops="";window.sent=0;window.releases=0;let adapter,device')
                 .replace('switch(state&255)','window.ops+=String(state&255);switch(state&255)')
-                .replace('device.queue.submit(', 'window.sent++;device.queue.submit(')
-                .replaceAll('device.destroy()', 'void (window.releases++,device.destroy())')
+                .replace('host.GPUQueue_submit(device.queue,', 'window.sent++;host.GPUQueue_submit(device.queue,')
+                .replaceAll('host.GPUDevice_destroy(device)', 'void (window.releases++,host.GPUDevice_destroy(device))')
                 .replace('const budget=3*1024*1024','const budget=1500000')
-            if(name==='loss')src=src.replace('await read.mapAsync(mode,offset,length)',
-                'const mapping=read.mapAsync(mode,offset,length);window.lose({message:"test"});await mapping')
+            if(name==='loss')src=src.replace('await host.GPUBuffer_mapAsync(read,mode,offset,length)',
+                'const mapping=host.GPUBuffer_mapAsync(read,mode,offset,length);window.lose({message:"test"});await mapping')
             if(name==='cleanup')src=src.replace('pipeline=await compile(sources[source])','throw Error("primary")')
             frame.srcdoc=src
             document.body.append(frame)
@@ -407,8 +407,8 @@ async function checkDevice(html){
 async function checkRelease(html) {
     const results=[]
     for(const [name,count,needle,change] of [
-        ['partial',3,'arena.push(device.createBuffer','if(slot===3)throw Error("partial");arena.push(device.createBuffer'],
-        ['readback',6,'await read.mapAsync(mode,offset,length)','throw Error("readback")'],
+        ['partial',3,'arena.push(host.GPUDevice_createBuffer','if(slot===3)throw Error("partial");arena.push(host.GPUDevice_createBuffer'],
+        ['readback',6,'await host.GPUBuffer_mapAsync(read,mode,offset,length)','throw Error("readback")'],
         ['complete',30,'const jobs=[]','const jobs=[]']
     ]){
         const frame=document.createElement('iframe')
@@ -416,7 +416,7 @@ async function checkRelease(html) {
             if(!html.includes(needle))throw Error('missing injection '+name)
             frame.srcdoc=html.replace(needle,change)
                 .replace('const budget=3*1024*1024','window.events=[];const budget=1500000')
-                .replace('arena[slot].destroy()', '(window.events.push(slot),arena[slot].destroy())')
+                .replace('host.GPUBuffer_destroy(arena[slot])', '(window.events.push(slot),host.GPUBuffer_destroy(arena[slot]))')
             document.body.append(frame)
             for(let t=0;t<240;t++){
                 await new Promise(resolve=>setTimeout(resolve,50))

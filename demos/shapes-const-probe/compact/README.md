@@ -293,13 +293,12 @@ eight words in order: first layer, width, pipeline, workgroup count, source,
 destination, radix and publication. A publication of 1 means the first-layer
 snapshot and 2 means the final transform. Zero keeps the value private.
 
-The temporary launch.js adapter owns buffer lifetimes, issues WebGPU calls
-and waits for each individual reply before continuing. Fe supplies three
-inputs and checks readbacks using independent field identities. Only after
-all checks pass can the user navigate the completed runs. This diagnostic
-does not provide a generated Web IDL adapter or the full shared protocol.
-In particular the host owns sequencing and the binding to this exact bundle.
-A matching schedule alone cannot prove either. Keep this host out of Orbit.
+The preview uses the [generated WebGPU method table](../../webidl-catalog/README.md)
+directly. Packaging checks the table against the methods requested by
+launch.js. Fe supplies three inputs, controls the command stream and
+checks readbacks before navigation. The JavaScript client still constructs
+dictionaries, accesses properties and awaits replies. This diagnostic
+does not implement the full shared protocol. Keep it out of Orbit.
 
 On a secure test page call checkPreview(html) and checkRefusal(html) from
 check-preview.js for the two viewport sizes and injected failures.

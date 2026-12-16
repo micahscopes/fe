@@ -1,4 +1,4 @@
-// Temporary WebGPU adapter. Fe owns the profiles, command stream, launch
+// Generated WebGPU method bindings. Fe owns the profiles, command stream, launch
 // geometry, input data and output validation. Await each individual reply.
 async function runProfiles(assets,options) {
     const wasm=Uint8Array.from(atob(assets.wasm),c=>c.charCodeAt(0))
@@ -29,26 +29,26 @@ async function runProfiles(assets,options) {
             try{
                 switch(state&255){
                 case 1:
-                    adapter=await navigator.gpu.requestAdapter()
+                    adapter=await host.GPU_requestAdapter(navigator.gpu)
                     if(!adapter)throw Error('No WebGPU adapter available.')
                     break
                 case 2:
-                    device=await adapter.requestDevice()
+                    device=await host.GPUAdapter_requestDevice(adapter)
                     device.lost.then(info=>{
                         if(!released)loss=Error('WebGPU device lost. '+info.message)
                     })
                     break
-                case 3: device.pushErrorScope('validation');break
+                case 3: host.GPUDevice_pushErrorScope(device,'validation');break
                 case 4: receipt=await execute();live();break
                 case 5:{
-                    const error=await device.popErrorScope()
+                    const error=await host.GPUDevice_popErrorScope(device)
                     live()
                     if(error)throw error
                     break
                 }
                 case 6:
                     released=true
-                    device.destroy()
+                    host.GPUDevice_destroy(device)
                     break
                 default:throw Error('Invalid device request.')
                 }
@@ -81,15 +81,15 @@ async function runProfiles(assets,options) {
         return {...receipt,open,listeners:words.slice(),respond}
     }finally{
         // A Wasm trap can bypass the normal release request.
-        if(device&&!released)device.destroy()
+        if(device&&!released)host.GPUDevice_destroy(device)
     }
     async function execute(){
         live()
         const U=GPUBufferUsage, guard=0xdeadbeef
-        const compile=code=>device.createComputePipelineAsync({layout:'auto',
-            compute:{module:device.createShaderModule({code}),entryPoint:'main'}})
-        const bind=(pipeline,group,buffers)=>device.createBindGroup({
-            layout:pipeline.getBindGroupLayout(group),
+        const compile=code=>host.GPUDevice_createComputePipelineAsync(device,{layout:'auto',
+            compute:{module:host.GPUDevice_createShaderModule(device,{code}),entryPoint:'main'}})
+        const bind=(pipeline,group,buffers)=>host.GPUDevice_createBindGroup(device,{
+            layout:host.GPUComputePipeline_getBindGroupLayout(pipeline,group),
             entries:buffers.map((buffer,binding)=>({binding,resource:{buffer}}))
         })
         const budget=3*1024*1024
@@ -156,7 +156,7 @@ async function runProfiles(assets,options) {
                 if(fe.release_buffers(arena.length)!==0||words.length!==arena.length||
                     words.some((slot,i)=>slot!==arena.length-1-i))
                     throw Error('Invalid buffer release.')
-                for(const slot of words)arena[slot].destroy()
+                for(const slot of words)host.GPUBuffer_destroy(arena[slot])
             }
         }
         async function performProfile({command,n,setupGroups,count,option,base,pipelines,size,arena}){
@@ -168,7 +168,7 @@ async function runProfiles(assets,options) {
                 const allowed=slot===5?U.MAP_READ|U.COPY_DST:U.STORAGE|U.COPY_DST|(slot===1?0:U.COPY_SRC)
                 if(slot!==arena.length||!bytes||bytes%4||bytes>size+8||usage!==allowed)
                     throw Error('Invalid allocation.')
-                arena.push(device.createBuffer({size:bytes,usage}))
+                arena.push(host.GPUDevice_createBuffer(device,{size:bytes,usage}))
             }
             const [status,config,params,first,second,read]=arena
             const buffers=[first,second]
@@ -211,9 +211,9 @@ async function runProfiles(assets,options) {
                 words=words.slice(4,15)
                 // The operation stream cannot address objects outside this launch.
                 const slots=[group,flags[id]]
-                const encoder=device.createCommandEncoder()
-                encoder.clearBuffer(status)
-                const pass=encoder.beginComputePass()
+                const encoder=host.GPUDevice_createCommandEncoder(device)
+                host.GPUCommandEncoder_clearBuffer(encoder,status)
+                const pass=host.GPUCommandEncoder_beginComputePass(encoder)
                 let ended=false, dispatched=false, selected=false, mask=0
                 for(let pc=0;pc<words.length;){
                     if(ended)throw Error('Operation after pass end.')
@@ -221,25 +221,25 @@ async function runProfiles(assets,options) {
                     case 1:{
                         const slot=words[pc++]
                         if(selected||slot!==id)throw Error('Unexpected pipeline.')
-                        pass.setPipeline(pipelines[slot])
+                        host.GPUComputePassEncoder_setPipeline(pass,pipelines[slot])
                         selected=true
                         break
                     }
                     case 2:{
                         const index=words[pc++], slot=words[pc++]
                         if(index!==slot||!slots[slot]||(mask & (1<<slot)))throw Error('Invalid group.')
-                        pass.setBindGroup(index,slots[slot])
+                        host.GPUComputePassEncoder_setBindGroup(pass,index,slots[slot])
                         mask|=1<<slot
                         break
                     }
                     case 3:{
                         const x=words[pc++]
                         if(!selected||mask!==3||dispatched||x!==extent)throw Error('Invalid dispatch.')
-                        pass.dispatchWorkgroups(x)
+                        host.GPUComputePassEncoder_dispatchWorkgroups(pass,x)
                         dispatched=true
                         break
                     }
-                    case 4: pass.end(); ended=true; break
+                    case 4: host.GPUComputePassEncoder_end(pass); ended=true; break
                     default: throw Error('Unknown pass operation.')
                     }
                 }
@@ -257,7 +257,7 @@ async function runProfiles(assets,options) {
                         (pc===0&&from!==0)||(pc===10&&from!==(destination===2?size+4:0))||
                         (pc===5&&from!==(destination===2?0:size))||
                         to+length>read.size)throw Error('Invalid copy range.')
-                    encoder.copyBufferToBuffer(source,from,read,to,length)
+                    host.GPUCommandEncoder_copyBufferToBuffer(encoder,source,from,read,to,length)
                     cursor+=length
                 }
                 words=[]
@@ -268,12 +268,12 @@ async function runProfiles(assets,options) {
                     throw Error('Invalid queue request.')
                 queueState=ticket
                 live()
-                device.queue.submit([encoder.finish()])
-                await read.mapAsync(mode,offset,length)
+                host.GPUQueue_submit(device.queue,[host.GPUCommandEncoder_finish(encoder)])
+                await host.GPUBuffer_mapAsync(read,mode,offset,length)
                 let fault=0xffffffff,sentinel=0,verified=0
                 try{
                     live()
-                    const mapped=read.getMappedRange(offset,length)
+                    const mapped=host.GPUBuffer_getMappedRange(read,offset,length)
                     const header=new Uint32Array(mapped,0,2)
                     fault=header[0]
                     sentinel=header[1]
@@ -294,7 +294,7 @@ async function runProfiles(assets,options) {
                     words=[]
                     queueState=fe.queue_resolve(queueState,ticket,fault,sentinel,verified)>>>0
                     if(words.length!==1||words[0]!==3)throw Error('Stale map reply.')
-                    read.unmap()
+                    host.GPUBuffer_unmap(read)
                     if(verified&&!queueState)throw Error('Invalid queue completion.')
                 }
             }
@@ -334,7 +334,7 @@ async function runProfiles(assets,options) {
                         item.data=Uint32Array.from(words)
                     }
                 }
-                for(const {buffer,offset,data} of batch)device.queue.writeBuffer(buffer,offset,data)
+                for(const {buffer,offset,data} of batch)host.GPUQueue_writeBuffer(device.queue,buffer,offset,data)
             }
             const steps=[]
             let schedule=0, previous={fault:0,sentinel:guard}

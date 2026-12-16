@@ -63,8 +63,8 @@ and ownership checks before binding to browser calls.
 ### NTT preview host experiment
 
 From the catalog output directory with the pinned IDL and WebIDL2 above,
-set SRC to the absolute demos/webidl-catalog directory and PREVIEW to the
-HTML produced by compact/preview.mjs.
+set SRC to the absolute demos/webidl-catalog directory and COMPACT to the
+absolute demos/shapes-const-probe/compact directory.
 
 ```sh
 export LC_ALL=C
@@ -72,13 +72,16 @@ for i in GPU GPUAdapter GPUDevice GPUQueue GPUBuffer GPUComputePipeline GPUComma
 do
     ./catalog --surface "$i" idl/*.idl >"$i.tsv" || exit 1
 done
-node "$SRC/preview-host.mjs" "$PREVIEW" hosted.html package/dist/webidl2.js
+node "$SRC/preview-host.mjs" "$COMPACT/launch.js" gpu-host.js package/dist/webidl2.js
+cmp gpu-host.js "$COMPACT/gpu-host.js"
 ```
 
-Fe resolves member spans. WebIDL2 decodes signatures. A source rewrite
-specific to the preview routes 25 WebGPU methods through generated wrappers
-and writes hosted.html.json alongside the page. Removing the binding mixin
-from the compute pass surface must fail packaging at setBindGroup.
+Fe resolves member spans. WebIDL2 decodes signatures. The generator reads
+explicit host calls in launch.js, writes the 25 requested wrappers
+and records their overloads in gpu-host.js.json. The standard preview
+bundles the checked-in gpu-host.js directly. No client rewriting occurs.
+Removing the binding mixin from the compute pass surface must fail
+generation at setBindGroup.
 Browser overload conversion and exception handling still apply. Properties,
 dictionary construction, promises and scheduling remain in the client.
 

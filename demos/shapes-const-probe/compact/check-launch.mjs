@@ -4,13 +4,15 @@ import assert from 'node:assert/strict'
 import vm from 'node:vm'
 const reference=vm.runInNewContext(readFileSync(new URL('check.js',import.meta.url),'utf8')+'\nreference')
 const [file,receipt]=process.argv.slice(2)
-const profiles=JSON.parse(readFileSync(receipt)).setup
+const {setup:profiles,traces}=JSON.parse(readFileSync(receipt))
 let log=[]
 const {instance:{exports:fe}}=await WebAssembly.instantiate(readFileSync(file),{env:{
     sys_wasm_log_u64:x=>log.push(Number(x)), __fe_revert(){throw Error('Fe trap')}
 }})
+const tiles=fe.web_tiles()
+assert.ok([1,2,4].includes(tiles))
 for(const [entry,key] of Object.entries({cached_private:'cached@measured',cached_visible:'cached@exposed',
-        local_private:'b65536@measured',local_visible:'b65536@exposed'})) {
+        local_private:'b65536@measured',local_visible:'b65536@exposed',rtx_replay:'rtx@replay'})) {
     const {command,schedule,steps}=profiles[key]
     const call=(word,next,status=0,guard=0xdeadbeef)=>{
         log=[]
@@ -18,11 +20,13 @@ for(const [entry,key] of Object.entries({cached_private:'cached@measured',cached
     }
     assert.equal(call(0,-1),steps.length)
     assert.deepEqual(log,[command,65536,512])
+    assert.equal(traces[key].length,3*steps.length)
     let start=0
     for(const [i,width] of steps.entries()){
         assert.equal(call(schedule,i),steps.length)
-        assert.deepEqual(log,[start,width,+(width===7),width===7?512:1024/(2**width),i%2,1-i%2,
+        assert.deepEqual(log,[start,width,+(width===7),width===7?512/(entry==='rtx_replay'?1:tiles):1024/(2**width),i%2,1-i%2,
             width===7?0:2**width,i===steps.length-1?2:i===0&&key.endsWith('@exposed')?1:0])
+        for(let vector=0;vector<3;vector++)assert.deepEqual(traces[key][vector*steps.length+i],log)
         for(const bad of [[schedule^1,i],[schedule,i,50],[schedule,i,0,0],[schedule,steps.length]]){
             assert.equal(call(...bad),0xffffffff)
             assert.deepEqual(log,[])

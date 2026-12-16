@@ -8,24 +8,24 @@ const assets = html=>JSON.parse(html.match(/^const assets=(.+)$/m)[1])
 const a=assets(before), b=assets(after)
 if(JSON.stringify(options(before))!==JSON.stringify(options(after))||
     ['base','winner','wasm'].some(k=>a[k]!==b[k])) throw Error('unmatched inputs')
-let runner=readFileSync(new URL('launch.js',import.meta.url),'utf8')
+let runner=readFileSync(new URL('gpu-host.js',import.meta.url),'utf8')+'\n'+readFileSync(new URL('launch.js',import.meta.url),'utf8')
 function replace(key,value){
     if(runner.split(key).length!==2)throw Error(key)
     runner=runner.replace(key,()=>value)
 }
-replace('adapter.requestDevice()', "adapter.requestDevice({requiredFeatures:['timestamp-query']})")
+replace('host.GPUAdapter_requestDevice(adapter)', "host.GPUAdapter_requestDevice(adapter,{requiredFeatures:['timestamp-query']})")
 replace('let queueState=base',`
     const querySet=device.createQuerySet({type:'timestamp',count:2})
-    const resolve=device.createBuffer({size:16,usage:GPUBufferUsage.QUERY_RESOLVE|GPUBufferUsage.COPY_SRC})
-    const times=device.createBuffer({size:16,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST})
+    const resolve=host.GPUDevice_createBuffer(device,{size:16,usage:GPUBufferUsage.QUERY_RESOLVE|GPUBufferUsage.COPY_SRC})
+    const times=host.GPUDevice_createBuffer(device,{size:16,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST})
     let queueState=base`)
-replace('encoder.beginComputePass()', 'encoder.beginComputePass({timestampWrites:{querySet,beginningOfPassWriteIndex:0,endOfPassWriteIndex:1}})')
-replace('device.queue.submit([encoder.finish()])',`
+replace('host.GPUCommandEncoder_beginComputePass(encoder)', 'host.GPUCommandEncoder_beginComputePass(encoder,{timestampWrites:{querySet,beginningOfPassWriteIndex:0,endOfPassWriteIndex:1}})')
+replace('host.GPUQueue_submit(device.queue,[host.GPUCommandEncoder_finish(encoder)])',`
     encoder.resolveQuerySet(querySet,0,2,resolve,0)
-    encoder.copyBufferToBuffer(resolve,0,times,0,16)
-    device.queue.submit([encoder.finish()])`)
-replace('await read.mapAsync(mode,offset,length)',`
-    await Promise.all([read.mapAsync(mode,offset,length),times.mapAsync(GPUMapMode.READ)])
+    host.GPUCommandEncoder_copyBufferToBuffer(encoder,resolve,0,times,0,16)
+    host.GPUQueue_submit(device.queue,[host.GPUCommandEncoder_finish(encoder)])`)
+replace('await host.GPUBuffer_mapAsync(read,mode,offset,length)',`
+    await Promise.all([host.GPUBuffer_mapAsync(read,mode,offset,length),times.mapAsync(GPUMapMode.READ)])
     const [start,end]=new BigUint64Array(times.getMappedRange())
     times.unmap()
     if(end<=start)throw Error('invalid timestamp')
