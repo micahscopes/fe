@@ -6,18 +6,25 @@ use ingot::blocks::{Par1, Pair, Comp}
 use ingot::container::Shape
 
 pub trait RadixTree: Shape where Self: * -> * {
+    // Count Pair leaves. Composition multiplies sizes and adds stages.
+    // Law: Self::SIZE == 1 << Self::STAGES.
+    const STAGES: usize
+
     // At an interior cut after g positions, return the sizes of the two
     // children meeting at the cut. A leaf has no interior cuts.
     const fn split(_ g: usize) -> (usize, usize)
 }
 
 impl RadixTree for Par1 {
+    const STAGES: usize = 0
     const fn split(_ g: usize) -> (usize, usize) { (0, 0) }
 }
 impl RadixTree for Pair {
+    const STAGES: usize = 1
     const fn split(_ g: usize) -> (usize, usize) { (0, 0) }
 }
 impl<G: * -> * + RadixTree, F: * -> * + RadixTree> RadixTree for Comp<G, F> {
+    const STAGES: usize = G::STAGES + F::STAGES
     const fn split(_ g: usize) -> (usize, usize) {
         if g < G::SIZE { G::split(g) }
         else if g == G::SIZE { (G::SIZE, F::SIZE) }
@@ -33,7 +40,7 @@ pub struct Layer {
 }
 impl Copy for Layer {}
 
-pub const fn stages<S: * -> * + RadixTree, const D: usize>() -> [Layer; D]
+pub const fn stages<S: * -> * + RadixTree, const D: usize = { S::STAGES }>() -> [Layer; D]
     where S::SIZE == 1 << D
 {
     var layers = [Layer { prefix: 1, suffix: S::SIZE, before: 1, after: 1 }; D]

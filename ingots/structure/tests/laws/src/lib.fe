@@ -194,3 +194,24 @@ fn flat_order_is_row_major() {
     let got: [F17; 4] = to_array<Comp<Pair, Pair>, F17, 4>(x)
     assert(got[0].v == 1 && got[1].v == 2 && got[2].v == 3 && got[3].v == 4)
 }
+
+use structure::{RadixTree, Layer, stages}
+
+const fn stage_count<S: * -> * + RadixTree>() -> bool {
+    S::SIZE == 1 << S::STAGES
+}
+
+#[test]
+fn stage_count_law() {
+    assert(stage_count<Par1>())
+    assert(stage_count<Pair>())
+    assert(stage_count<LPow<Pair,4>>())
+    assert(stage_count<RPow<Pair,4>>())
+    assert(stage_count<Comp<Pair,Bush<2>>>())
+    assert(stage_count<Bush<4>>())
+    let layers: [Layer;16] = stages<Bush<4>>()
+    for i in 0..16 {
+        assert(layers[i].prefix == 1 << i)
+        assert(layers[i].suffix == 65536 >> i)
+    }
+}

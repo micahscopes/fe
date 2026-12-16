@@ -11,9 +11,9 @@ use structure::field32::babybear_root
 use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
 use structure::{BabyBear31, LimbMul32, Field, NttField, Container, CircuitFft, fft_schedule, pow_size, destinations, same, dft, ramp}
 use structure::{RPow, LPow, Pair, Bush, stages, phase, Layer}
-const R: [Layer; 4] = stages<RPow<Pair, 4>, 4>()
-const L: [Layer; 4] = stages<LPow<Pair, 4>, 4>()
-const B: [Layer; 4] = stages<Bush<2>, 4>()
+const R: [Layer; 4] = stages<RPow<Pair, 4>>()
+const L: [Layer; 4] = stages<LPow<Pair, 4>>()
+const B: [Layer; 4] = stages<Bush<2>>()
 static_assert(R[1].after == 1 && L[1].after == 4 && B[1].after == 4)
 static_assert(R[3].before == 4 && L[3].before == 1 && B[3].before == 4)
 static_assert(phase(B[2], 15) == 9)
@@ -87,10 +87,10 @@ fn execute_range<F: Field, const N: usize, const D: usize>(
     src
 }
 
-const R32: [Layer; 5] = stages<RPow<Pair, 5>, 5>()
-const R256: [Layer; 8] = stages<RPow<Pair, 8>, 8>()
-const L256: [Layer; 8] = stages<LPow<Pair, 8>, 8>()
-const B256: [Layer; 8] = stages<Bush<3>, 8>()
+const R32: [Layer; 5] = stages<RPow<Pair, 5>>()
+const R256: [Layer; 8] = stages<RPow<Pair, 8>>()
+const L256: [Layer; 8] = stages<LPow<Pair, 8>>()
+const B256: [Layer; 8] = stages<Bush<3>>()
 
 // Scaling every input by the same unit commutes with a linear layer.
 // Check the boundary convention independently of the GPU program.
@@ -125,9 +125,9 @@ fn compare_shapes() {
     assert(same(execute<256, 8>(B256, x, w), want))
 }
 
-const L65536: [Layer; 16] = stages<LPow<Pair, 16>, 16>()
-const R65536: [Layer; 16] = stages<RPow<Pair, 16>, 16>()
-const B65536: [Layer; 16] = stages<Bush<4>, 16>()
+const L65536: [Layer; 16] = stages<LPow<Pair, 16>>()
+const R65536: [Layer; 16] = stages<RPow<Pair, 16>>()
+const B65536: [Layer; 16] = stages<Bush<4>>()
 static_assert(B65536[8].prefix == 256 && B65536[8].suffix == 256)
 static_assert(phase(B65536[8], 65535) == 65025)
 
@@ -1228,7 +1228,7 @@ fn fused<M: MulWide32, const D: usize, const R: usize, const PUBLISH: usize, con
 
 // A leading composition of two pairs is a replicated four-point NTT.
 // Compute local phase exponents at CTFE and scale them by N/4 in the caller.
-const FOUR: [Layer; 2] = stages<Comp<Pair, Pair>, 2>()
+const FOUR: [Layer; 2] = stages<Comp<Pair, Pair>>()
 
 // Compare the replicated phase with the division-based global definition.
 // A right-associated tree whose first cut spans more than four points
@@ -1963,8 +1963,8 @@ fn cooperative_associations() {
 
 type Zig = Comp<Pair, Comp<Comp<Pair, Pair>, Pair>>
 type Zag = Comp<Comp<Pair, Comp<Pair, Pair>>, Pair>
-const ZIG: [Layer; 4] = stages<Zig, 4>()
-const ZAG: [Layer; 4] = stages<Zag, 4>()
+const ZIG: [Layer; 4] = stages<Zig>()
+const ZAG: [Layer; 4] = stages<Zag>()
 const fn same_layers<const D: usize>(_ a: [Layer; D], _ b: [Layer; D]) -> bool {
     var i: usize = 0
     while i < D {
@@ -2262,13 +2262,13 @@ pub mod kernels with (Family)
 // Hold the first sixteen binary coordinates fixed across the sweep.
 // The largest size matches the published ICICLE BabyBear profile.
 type Mixed18 = Comp<Bush<4>, RPow<Pair, 2>>
-const MIXED18: [Layer; 18] = stages<Mixed18, 18>()
+const MIXED18: [Layer; 18] = stages<Mixed18>()
 const ROOT18: u32 = babybear_root<262144>()
 type Mixed20 = Comp<Bush<4>, RPow<Pair, 4>>
-const MIXED20: [Layer; 20] = stages<Mixed20, 20>()
+const MIXED20: [Layer; 20] = stages<Mixed20>()
 const ROOT20: u32 = babybear_root<1048576>()
 type Mixed22 = Comp<Bush<4>, RPow<Pair, 6>>
-const MIXED22: [Layer; 22] = stages<Mixed22, 22>()
+const MIXED22: [Layer; 22] = stages<Mixed22>()
 const ROOT22: u32 = babybear_root<4194304>()
 
 // F^-1(y) = F(k ↦ y[-k]/N). Folding reversal and normalization
@@ -2844,7 +2844,7 @@ fn exchange_routes() {
 
 // Bulk interpretation of 64 lanes, two registers apiece. Each exchange
 // reads an immutable snapshot of all outputs of the previous round.
-const TILE128: [Layer; 7] = stages<RPow<Pair, 7>, 7>()
+const TILE128: [Layer; 7] = stages<RPow<Pair, 7>>()
 #[test]
 fn tile_exchange() {
     let xs = ramp<K, 128>()
@@ -3265,7 +3265,7 @@ const fn browser_entry(_ name: Ident, _ command: Code<Expr>) -> Code<Item> {
 // The top composition joins the two matrix dimensions.
 type Quartet = Comp<Pair,Pair>
 type Axis = Comp<Comp<Comp<Quartet,Quartet>,Quartet>,Quartet>
-const GRID_LAYERS: [Layer;16] = stages<Comp<Axis,Axis>,16>()
+const GRID_LAYERS: [Layer;16] = stages<Comp<Axis,Axis>>()
 type ShortAxis = Comp<Comp<Quartet,Quartet>,Quartet>
 type LongAxis = Comp<Axis,Quartet>
 const AXIS_ID: u32 = 4
@@ -4156,7 +4156,8 @@ fn exhaustive_associations() {
 // A snapshot changes only the result projection. Both pairs are already
 // available in the register digit, before the quarter-turn weight.
 struct RegisterTransforms {}
-use core::meta::{bind_locals, Stmts}
+use core::meta::{bind_locals, Stmts, Init, push_init}
+use structure::RadixTree
 
 const fn register_pair<const N: usize>(
     _ op: LeadingOp, _ src: [Code<Expr>;N], _ factors: [Code<Expr>;N],
@@ -4205,40 +4206,46 @@ const fn register_weight<const N: usize>(_ x: Code<Expr>, _ factors: [Code<Expr>
     quote { ${x} * ${factor} }
 }
 
-// Only the output ABI distinguishes the three fixed array lengths.
+// Preserve frequency order. A reader of the first layer requests a
+// second, equally ordered segment of the same return value.
+const fn register_segment<const N: usize>(_ x: [Code<Expr>;N]) -> Code<Init> {
+    var values = core::meta::empty<Init>()
+    var i: usize = 0
+    while i < N {
+        values = push_init(values,x[i])
+        i += 1
+    }
+    values
+}
+
 const fn register_result<const N: usize>(
     _ x: [Code<Expr>;N], _ saved: [Code<Expr>;N], _ copy: bool,
 ) -> Code<Stmts> {
-    if N == 4 {
-        if !copy { return quote stmts { return [${x[0]},${x[1]},${x[2]},${x[3]}] } }
-        return quote stmts {
-            return [${x[0]},${x[1]},${x[2]},${x[3]},${saved[0]},${saved[1]},${saved[2]},${saved[3]}]
-        }
-    }
-    assert(N == 16 && !copy)
-    quote stmts {
-        return [
-            ${x[0]},${x[1]},${x[2]},${x[3]},${x[4]},${x[5]},${x[6]},${x[7]},
-            ${x[8]},${x[9]},${x[10]},${x[11]},${x[12]},${x[13]},${x[14]},${x[15]},
-        ]
-    }
+    let values = register_segment(x)
+    let result = if copy { append(values,register_segment(saved)) } else { values }
+    quote stmts { return [${..result}] }
 }
 
-const fn register_entry(_ name: Ident, _ layers: [Layer;4]) -> Code<Item> {
+const fn register_entry<S: * -> * + RadixTree, const D: usize = { S::STAGES },
+    const N: usize = { 1 << D }, const Pairs: usize = { N/2 }>(_ name: Ident) -> Code<Item>
+    where S::SIZE == 1 << D, N == 1 << D, Pairs > 0, 2*Pairs == N
+{
+    let layers = stages<S,D>()
     let x = ident_of(b"inputs")
     let w = ident_of(b"powers")
-    var inputs = [quote { K::zero() };16]
-    var powers = [quote { K::one() };16]
+    let size = stage_number(N.downcast_truncate())
+    var inputs = [quote { K::zero() };N]
+    var powers = [quote { K::one() };N]
     var i: usize = 0
-    while i < 16 {
+    while i < N {
         let slot = stage_number(i.downcast_truncate())
         inputs[i] = quote { ${x}[${slot}] }
         powers[i] = quote { ${w}[${slot}] }
         i += 1
     }
-    let body = register_body<16,4>(layers,powers,0,inputs,inputs,false)
+    let body = register_body<N,D,Pairs>(layers,powers,0,inputs,inputs,false)
     quote {
-        pub fn ${name}(_ ${x}: [K;16], _ ${w}: [K;16]) -> [K;16] {
+        pub fn ${name}(_ ${x}: [K;${size}], _ ${w}: [K;${size}]) -> [K;${size}] {
             ${..body}
         }
     }
@@ -4264,16 +4271,19 @@ const fn quartet_entry(_ name: Ident, _ copy: bool) -> Code<Item> {
 impl Generate for RegisterTransforms {
     const fn generate() -> Code<Item> {
         let small = append(quartet_entry(ident_of(b"quartet"),false),quartet_entry(ident_of(b"with_prefix"),true))
-        let trees = append(register_entry(ident_of(b"left"),L),register_entry(ident_of(b"right"),R))
-        append(append(small,trees),register_entry(ident_of(b"bush"),B))
+        let eight = register_entry<RPow<Pair,3>>(ident_of(b"eight"))
+        let left = register_entry<LPow<Pair,4>>(ident_of(b"left"))
+        let right = register_entry<RPow<Pair,4>>(ident_of(b"right"))
+        let bush = register_entry<Bush<2>>(ident_of(b"bush"))
+        append(append(small,eight),append(append(left,right),bush))
     }
 }
 
 pub mod register_transforms with (RegisterTransforms)
 
-fn register_powers(_ root: K) -> [K;16] {
-    var powers = [K::one();16]
-    for i in 1..16 { powers[i] = powers[i-1]*root }
+fn register_powers<const N: usize>(_ root: K) -> [K;N] {
+    var powers = [K::one();N]
+    for i in 1..N { powers[i] = powers[i-1]*root }
     powers
 }
 
@@ -4285,14 +4295,25 @@ pub fn register_sixteen() uses (
     if at.global_x() != 0 { return }
     var x = [K::zero();16]
     for i in 0..16 { x[i] = K::from_rep(src.load(i)) }
-    let output = register_transforms::bush(x,register_powers(K::from_rep(W16)))
+    let output = register_transforms::bush(x,register_powers<16>(K::from_rep(W16)))
     for i in 0..16 { dst.store(i,output[i].to_rep()) }
+}
+
+#[test]
+fn register_eight_law() {
+    let root = K::primitive_root(8)
+    let powers = register_powers<8>(root)
+    for k in 0..9 {
+        var x = [K::zero();8]
+        if k < 8 { x[k] = K::one() } else { x = ramp<K,8>() }
+        assert(same(register_transforms::eight(x,powers),dft(x,root)))
+    }
 }
 
 #[test]
 fn register_law() {
     let root = K::primitive_root(16)
-    let powers = register_powers(root)
+    let powers = register_powers<16>(root)
     for k in 0..17 {
         var x = [K::zero();16]
         if k < 16 { x[k] = K::one() } else { x = ramp<K,16>() }

@@ -130,8 +130,15 @@ The same law applies to the left and right trees. All use the same input
 and natural frequency order. The test exercises all 16 unit vectors and
 a ramp. It assumes the powers come from the specified primitive root.
 
-Follow `RegisterTransforms` to the three calls to `register_entry`.
-Only the shape changes. The shape supplies the phases and destinations
+In `RegisterTransforms`, the call `register_entry<Bush<2>>(ident_of(b"bush"))`
+supplies the shape and exported name. A `Pair` contributes one stage,
+`Par1` contributes zero and composition adds stage counts. Hence
+`Bush<2>` has four stages and sixteen positions. The compiler checks
+`S::SIZE == 1 << D` before generating the layers. See `stage_count_law`
+in the structure tests for an example up to `Bush<4>` (65,536 positions).
+
+The same generator accepts `RPow<Pair,3>`. The test `register_eight_law`
+checks all eight unit vectors and a ramp. The shape supplies the phases and destinations
 through `register_op`. The two operands of pair k are k and k + N/2.
 `register_pair` omits unit weights and invokes the ordinary Fe pair FFT.
 `register_body` binds each pair once and names its two destinations
@@ -144,8 +151,9 @@ per butterfly in a single callback, even when all labels are identical.
 The pair count defaults to `N/2`. Its two conditions, `Pairs > 0` and
 `2*Pairs == N`, require a nonempty layer with exactly two slots per
 butterfly. The first condition also satisfies the binder's requirement.
-A request for the first layer keeps its references alongside the final
-values. The GPU test checks that no temporary arrays remain in the
+The output is an ordered list of expressions, spliced into an array
+with `quote stmts { return [${..result}] }`. A request for the first
+layer appends its references after the final values. The GPU test checks that no temporary arrays remain in the
 sixteen-point body. See [the depth reduction](reductions/README.md).
 
 Run the native suite with `fe test --backend native demos/shapes-const-probe/compact`.
