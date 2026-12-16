@@ -1,7 +1,7 @@
 use arithmetic::{Products, Product, Select}
 use core::Copy
 use structure::{Monoid, LScan}
-use parallel_plan::{Options, Offer, Plan, Region, select_region}
+use parallel_plan::{Options, Offer, Plan, Region, select_region, Joint, region_at, together_in}
 use structure::field32::babybear_root
 use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
 use structure::{CircuitFft, Schedule, fft_schedule}
@@ -33,12 +33,13 @@ impl Options for Add64 {
 }
 
 // Each cut groups d adjacent layers. Live width is 2^d.
+const TRANSFORM: [Region; 3] = [
+    Region { depth: 1, live: 2, uses_per_run: 4, overhead: 32 },
+    Region { depth: 2, live: 4, uses_per_run: 4, overhead: 16 },
+    Region { depth: 4, live: 16, uses_per_run: 4, overhead: 8 },
+]
 const fn plan(_ budget: usize) -> Plan uses (ops: Options) {
-    select_region<3>(budget, [
-        Region { depth: 1, live: 2, uses_per_run: 4, overhead: 32 },
-        Region { depth: 2, live: 4, uses_per_run: 4, overhead: 16 },
-        Region { depth: 4, live: 16, uses_per_run: 4, overhead: 8 },
-    ])
+    select_region<3>(budget, TRANSFORM)
 }
 
 const fn choose(_ budget: usize) -> Plan {
@@ -302,6 +303,58 @@ const fn scan_plan(_ words: usize) -> Plan {
         ])
     }
 }
+
+const fn resident(_ budget: usize) -> Joint {
+    with (Options = Products {}) {
+        together_in(budget, 3 * (Products {}).count(),
+            |i: usize| { region_at<3>(TRANSFORM, i) },
+            |room: usize| { scan_plan(room) })
+    }
+}
+const BOTH: Joint = resident(116)
+static_assert(BOTH.words == 72 && BOTH.cost == 276)
+static_assert(BOTH.left.depth == 2 && BOTH.right.depth == 2)
+static_assert(BOTH.left.variant == 1 && BOTH.right.variant == 1)
+
+#[test]
+fn resident_choices() {
+    // The locally best transform leaves only 20 words for the scan.
+    let greedy = product_plan(116)
+    assert(greedy.words == 96 && greedy.cost + scan_plan(116 - greedy.words).cost == 404)
+    for budget in 0..290 {
+        let actual = resident(budget)
+        var best: usize = 0
+        var used: usize = 0
+        var lhs: usize = 0
+        var rhs: usize = 0
+        for i in 0..6 {
+            let depth: usize = 1 << (i / 2)
+            let transform_words = (1 << depth) * (5 + i % 2)
+            let transform_cost = 4 * (4 - i % 2) + 32 / depth
+            for j in 0..6 {
+                let width: usize = 1 << (1 << (j / 2))
+                let words = transform_words + 2 * width * (5 + j % 2)
+                let cost = transform_cost + 2 * (32 + 16 / width) * (4 - j % 2) + 128 / width
+                if words <= budget && (used == 0 || cost < best) {
+                    best = cost
+                    used = words
+                    lhs = i
+                    rhs = j
+                }
+            }
+        }
+        assert(actual.cost == best && actual.words == used)
+        if used == 0 {
+            assert(actual.left.depth == 0 && actual.right.depth == 0)
+        } else {
+            assert(actual.left.depth == 1 << (lhs / 2) && actual.left.variant == lhs % 2)
+            assert(actual.right.depth == 1 << (rhs / 2) && actual.right.variant == rhs % 2)
+        }
+    }
+    basis<Bush<2>, <Product<{BOTH.left.variant}> as Select>::Provider>([BOTH.left.depth; 3])
+    scan_shapes<BabyBear31<<Product<{BOTH.right.variant}> as Select>::Provider>>(BOTH.right.depth)
+}
+
 const SCAN_S: Plan = scan_plan(20)
 const SCAN_M: Plan = scan_plan(48)
 static_assert(SCAN_M.depth == 2 && SCAN_M.variant == 1)

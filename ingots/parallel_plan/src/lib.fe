@@ -409,7 +409,7 @@ pub trait Options {
     const fn count(ref self) -> usize
     const fn offer(ref self, _ i: usize) -> Offer
 }
-pub struct Plan { pub variant: usize, pub depth: usize, pub cost: usize }
+pub struct Plan { pub variant: usize, pub depth: usize, pub cost: usize, pub words: usize }
 
 impl Copy for Offer {}
 impl Ranked for Offer {
@@ -446,16 +446,67 @@ pub struct Region {
 
 impl Copy for Region {}
 
+const fn realize(_ r: Region, _ variant: usize, _ child: Offer) -> Plan {
+    Plan { variant, depth: r.depth, cost: r.uses_per_run * child.cost + r.overhead,
+        words: r.live * child.words }
+}
+
+/// Expose alternatives before local minimization. Region-major order gives
+/// the same tie priority as select_region. Callers supply representable costs.
+pub const fn region_at<const N: usize>(_ regions: [Region; N], _ i: usize) -> Plan uses (ops: Options) {
+    let n = ops.count()
+    let empty = Plan { variant: 0, depth: 0, cost: 0, words: 0 }
+    if n == 0 || i / n >= N { return empty }
+    let r = regions[i / n]
+    let child = ops.offer(i % n)
+    if r.live == 0 || r.depth == 0 || child.words == 0 { return empty }
+    realize(r, i % n, child)
+}
+
+/// Independent children sharing storage capacity. Costs add as work,
+/// without making any claim about overlap in elapsed time.
+pub struct Joint { pub left: Plan, pub right: Plan, pub words: usize, pub cost: usize }
+impl Copy for Joint {}
+impl Ranked for Joint {
+    const fn improves(self, _ previous: Self) -> bool {
+        self.words != 0 && (previous.words == 0 || self.cost < previous.cost)
+    }
+}
+
+/// Visit each left alternative once. For fixed left the cheapest right
+/// under the residual budget minimizes total work. Both witnesses survive.
+pub const fn together_in<
+    F: Fn(usize) -> Plan, G: Fn(usize) -> Plan,
+>(_ budget: usize, _ count: usize, _ at: F, _ fit: G) -> Joint uses (F::E, G::E) {
+    let none = Plan { variant: 0, depth: 0, cost: 0, words: 0 }
+    let empty = Joint { left: none, right: none, words: 0, cost: 0 }
+    var best = empty
+    var i: usize = 0
+    while i < count {
+        let left = at(i)
+        let pair = if left.words == 0 || left.words > budget { empty } else {
+            let room = budget - left.words
+            let right = fit(room)
+            if right.words == 0 || right.words > room { empty } else {
+                Joint { left, right, words: left.words + right.words, cost: left.cost + right.cost }
+            }
+        }
+        if pair.improves(best) { best = pair }
+        i += 1
+    }
+    best
+}
+
 /// Fit a child to each possible parent before minimizing additive cost.
 /// Ties keep the first witness. Depth zero signals no feasible plan.
 pub const fn select_region<const N: usize>(_ budget: usize, _ regions: [Region; N]) -> Plan uses (ops: Options) {
-    let empty = Plan { variant: 0, depth: 0, cost: 0 }
+    let empty = Plan { variant: 0, depth: 0, cost: 0, words: 0 }
     let (_, selected) = minimum(N, empty, |i: usize| {
         let r = regions[i]
         if r.live == 0 || r.depth == 0 { empty } else {
             let (variant, child) = inner(budget / r.live)
             if child.words == 0 { empty } else {
-                Plan { variant, depth: r.depth, cost: r.uses_per_run * child.cost + r.overhead }
+                realize(r, variant, child)
             }
         }
     })
@@ -652,4 +703,18 @@ fn nested_witness_law() {
         assert(free.depth == 2 && free.variant == 2 && free.cost == 0)
         assert(select_region<2>(3, [wide, narrow]).depth == 0)
     }
+}
+
+#[test]
+fn joint_boundaries() {
+    let a = Plan { variant: 1, depth: 1, cost: 0, words: 3 }
+    let b = Plan { variant: 2, depth: 1, cost: 0, words: 2 }
+    let rows = [a, b]
+    assert(together_in(8, 0, |i: usize| { rows[i] }, |_: usize| { b }).words == 0)
+    // Even a callback ignoring its allowance cannot exceed capacity.
+    assert(together_in(3, 2, |i: usize| { rows[i] }, |_: usize| { b }).words == 0)
+    let exact = together_in(4, 2, |i: usize| { rows[i] }, |_: usize| { b })
+    assert(exact.words == 4 && exact.cost == 0 && exact.left.variant == 2)
+    let tie = together_in(5, 2, |i: usize| { rows[i] }, |_: usize| { b })
+    assert(tie.words == 5 && tie.cost == 0 && tie.left.variant == 1)
 }

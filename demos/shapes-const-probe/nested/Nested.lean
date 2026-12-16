@@ -112,3 +112,24 @@ theorem bounds (al ah bl bh : Nat)
   omega
 end Nested
 #print axioms Nested.bounds
+
+/-- A parent may ask the right child for just its cheapest feasible
+    implementation after fixing the left. Equivalence for every upper
+    bound on work preserves both the minimum and infeasibility. All
+    witnesses have the same external contract. Costs use exact naturals. -/
+theorem Nested.residual {L R : Type} (lw lc : L → Nat) (rw rc : R → Nat)
+    (pick : Nat → Option R)
+    (optimal : ∀ n r, 0 < rw r → rw r ≤ n →
+      ∃ s, pick n = some s ∧ 0 < rw s ∧ rw s ≤ n ∧ rc s ≤ rc r)
+    (budget limit : Nat) :
+    (∃ l r, 0 < lw l ∧ 0 < rw r ∧ lw l + rw r ≤ budget ∧ lc l + rc r ≤ limit) ↔
+    (∃ l s, 0 < lw l ∧ lw l ≤ budget ∧ pick (budget - lw l) = some s ∧
+      0 < rw s ∧ rw s ≤ budget - lw l ∧ lc l + rc s ≤ limit) := by
+  constructor
+  · rintro ⟨l, r, hl, hr, fits, cheap⟩
+    obtain ⟨s, chosen, pos, room, better⟩ := optimal (budget - lw l) r hr (by omega)
+    exact ⟨l, s, hl, by omega, chosen, pos, room, by omega⟩
+  · rintro ⟨l, s, hl, under, _, hs, room, cheap⟩
+    exact ⟨l, s, hl, hs, by omega, cheap⟩
+
+#print axioms Nested.residual
