@@ -30,6 +30,13 @@ impl Span {
         source.slice(offset: self.start, len: self.end - self.start) == word
     }
 
+    fn identifier(self, _ source: MemSpan) -> Span {
+        if self.start != self.end && source.byte_at(self.start) == 95 {
+            return Span { start: self.start + 1, end: self.end }
+        }
+        self
+    }
+
     fn same(self, _ source: MemSpan, _ other: Span) -> bool {
         let length = self.end - self.start
         if length != other.end - other.start { return false }
@@ -161,6 +168,28 @@ struct Definition {
 }
 impl Copy for Definition {}
 
+struct Edge { from: usize, to: usize, role: u8 }
+impl Copy for Edge {}
+
+const PARTIAL_BASE: u8 = 1
+const INHERITS: u8 = 2
+const INCLUDE_RECEIVER: u8 = 3
+const INCLUDE_MIXIN: u8 = 4
+
+enum LinkError {
+    Duplicate(Definition, Definition),
+    Missing(Definition, Span),
+    Kind(Definition, Definition),
+    Cycle(Definition),
+}
+
+struct SurfaceMember {
+    fragment: Definition,
+    span: Span,
+    relation: u8,
+}
+impl Copy for SurfaceMember {}
+
 struct Catalog { definitions: MemVec<Definition>, members: MemVec<Span> }
 
 impl Catalog {
@@ -186,6 +215,7 @@ impl Catalog {
             var kind: u8 = 0
 
             if first.is(source, "typedef") {
+                if partial { return Result::Err(ParseError { offset: definition_start }) }
                 kind = TYPEDEF
                 let (last, alias) = cursor.range_end(source, 59)?
                 if alias.start == alias.end { return Result::Err(ParseError { offset: definition_start }) }
@@ -245,7 +275,7 @@ impl Catalog {
                 } else {
                     var member = cursor.next(source)?
                     while member.tag != 125 {
-                        if member.tag == END { return Result::Err(ParseError { offset: member.span.start }) }
+                        if member.tag == END || member.tag == 59 { return Result::Err(ParseError { offset: member.span.start }) }
                         cursor.offset = member.span.start
                         let (last, _) = cursor.range_end(source, 59)?
                         self.members.push(Span { start: member.span.start, end: last.span.end })
@@ -255,7 +285,7 @@ impl Catalog {
                 ending = cursor.need(source, 59)?.span.end
             }
             self.definitions.push(Definition {
-                kind, partial, name, target,
+                kind, partial, name: name.identifier(source), target: target.identifier(source),
                 span: Span { start: definition_start, end: ending },
                 file, file_start: start, first_member,
                 member_count: self.members.len() - first_member,
@@ -265,20 +295,161 @@ impl Catalog {
         Result::Ok(())
     }
 
-    fn primary(self, _ source: MemSpan, _ name: Span) -> Option<Definition> {
+    fn primary(self, _ source: MemSpan, _ name: Span) -> Option<usize> {
         let definitions = self.definitions.as_slice()
         for i in 0..definitions.len() {
             let item = definitions.get(i).unwrap()
             if !item.partial && item.kind != INCLUDES && item.name.same(source, name) {
-                return Option::Some(item)
+                return Option::Some(i)
             }
         }
         Option::None
     }
 
-    fn print(self, _ source: MemSpan) uses (args: Args, out: mut Stdout) {
+    fn resolve(self, _ source: MemSpan, _ item: Definition, _ name: Span, _ expected: u8)
+        -> Result<LinkError, usize>
+    {
+        match self.primary(source, name) {
+            Option::None => Result::Err(LinkError::Missing(item, name)),
+            Option::Some(index) => {
+                let found = self.definitions.as_slice().get(index).unwrap()
+                if found.kind != expected { return Result::Err(LinkError::Kind(item, found)) }
+                Result::Ok(index)
+            },
+        }
+    }
+
+    fn link(self, _ source: MemSpan) -> Result<LinkError, MemVec<Edge>> {
+        let definitions = self.definitions.as_slice()
+        let no_parent = definitions.len()
+        var edges: MemVec<Edge> = MemVec::new()
+        var parents: MemVec<usize> = MemVec::new()
+        for from in 0..definitions.len() {
+            let item = definitions.get(from).unwrap()
+            var parent = no_parent
+            if item.partial {
+                let to = self.resolve(source, item, item.name, item.kind)?
+                edges.push(Edge { from, to, role: PARTIAL_BASE })
+            } else if item.kind == INCLUDES {
+                let receiver = self.resolve(source, item, item.name, INTERFACE)?
+                let mixin = self.resolve(source, item, item.target, MIXIN)?
+                edges.push(Edge { from, to: receiver, role: INCLUDE_RECEIVER })
+                edges.push(Edge { from, to: mixin, role: INCLUDE_MIXIN })
+            } else {
+                let first = self.primary(source, item.name).unwrap()
+                if first != from {
+                    return Result::Err(LinkError::Duplicate(definitions.get(first).unwrap(), item))
+                }
+                if item.target.start != item.target.end {
+                    parent = self.resolve(source, item, item.target, item.kind)?
+                    edges.push(Edge { from, to: parent, role: INHERITS })
+                }
+            }
+            parents.push(parent)
+        }
+        let inherited = parents.as_slice()
+        for from in 0..inherited.len() {
+            var slow = inherited.get(from).unwrap()
+            var fast = slow
+            while fast != no_parent {
+                fast = inherited.get(fast).unwrap()
+                if fast == no_parent { break }
+                fast = inherited.get(fast).unwrap()
+                slow = inherited.get(slow).unwrap()
+                if slow == fast {
+                    return Result::Err(LinkError::Cycle(definitions.get(from).unwrap()))
+                }
+            }
+        }
+        Result::Ok(edges)
+    }
+
+    fn add_fragment(self, _ surface: mut MemVec<SurfaceMember>, _ fragment: Definition, _ relation: u8) {
+        let spans = self.members.as_slice()
+        for i in 0..fragment.member_count {
+            surface.push(SurfaceMember {
+                fragment, span: spans.get(fragment.first_member + i).unwrap(), relation,
+            })
+        }
+    }
+
+    fn add_owner(
+        self, _ surface: mut MemVec<SurfaceMember>, _ links: MemVec<Edge>, _ owner: usize, _ relation: u8,
+    ) {
+        let definitions = self.definitions.as_slice()
+        self.add_fragment(mut surface, definitions.get(owner).unwrap(), relation)
+        let edges = links.as_slice()
+        for index in 0..edges.len() {
+            let edge = edges.get(index).unwrap()
+            if edge.role == PARTIAL_BASE && edge.to == owner {
+                self.add_fragment(mut surface, definitions.get(edge.from).unwrap(), relation)
+            }
+        }
+    }
+
+    fn surface(self, _ links: MemVec<Edge>, _ root: usize) -> MemVec<SurfaceMember> {
+        let edges = links.as_slice()
+        var members: MemVec<SurfaceMember> = MemVec::new()
+        var owner = root
+        while true {
+            var parent: Option<usize> = Option::None
+            let relation: u8 = if owner == root { 1 } else { 3 }
+            self.add_owner(mut members, links, owner, relation)
+            for index in 0..edges.len() {
+                let edge = edges.get(index).unwrap()
+                if edge.role == INHERITS && edge.from == owner {
+                    parent = Option::Some(edge.to)
+                } else if edge.role == INCLUDE_RECEIVER && edge.to == owner {
+                    // link() stores both endpoints consecutively for each includes declaration.
+                    let mixin = edges.get(index + 1).unwrap()
+                    let mixin_relation: u8 = if owner == root { 2 } else { 4 }
+                    self.add_owner(mut members, links, mixin.to, mixin_relation)
+                }
+            }
+            match parent {
+                Option::None => { return members },
+                Option::Some(index) => { owner = index },
+            }
+        }
+        members
+    }
+
+    fn print_surface(self, _ source: MemSpan, _ links: MemVec<Edge>, _ name: Span, _ getters: bool)
+        -> Result<ParseError, bool> uses (args: Args, out: mut Stdout)
+    {
+        let root = match self.primary(source, name) {
+            Option::None => { return Result::Ok(false) },
+            Option::Some(index) => index,
+        }
+        let receiver = self.definitions.as_slice().get(root).unwrap()
+        if receiver.kind != INTERFACE { return Result::Ok(false) }
+        let candidates = self.surface(links, root)
+        let members = candidates.as_slice()
+        for i in 0..members.len() {
+            let member = members.get(i).unwrap()
+            let fragment = member.fragment
+            if getters {
+                if let Option::Some((property, scalar)) = readonly_scalar(source, member.span)? {
+                    let method = snake_case(source, property)
+                    let import_owner = snake_case(source, receiver.name)
+                    println!("getter\t", receiver.name.text(source), "\t", property.text(source),
+                        "\t", method, "\t", import_owner, "_get_", method, "\t", scalar, "\t",
+                        fragment.name.text(source), "\t", args.get(fragment.file))
+                }
+            } else {
+                println!("surface\t", receiver.name.text(source), "\t", member.relation, "\t", fragment.name.text(source),
+                    "\t", args.get(fragment.file), "\t", member.span.start - fragment.file_start,
+                    "\t", member.span.end - fragment.file_start)
+            }
+        }
+        Result::Ok(true)
+    }
+
+    fn print(self, _ source: MemSpan, _ edges: MemVec<Edge>) uses (args: Args, out: mut Stdout) {
         let definitions = self.definitions.as_slice()
         let spans = self.members.as_slice()
+        let links = edges.as_slice()
+        var next_link: usize = 0
         for i in 0..definitions.len() {
             let item = definitions.get(i).unwrap()
             let file = args.get(item.file)
@@ -291,30 +462,87 @@ impl Catalog {
                 println!("member\t", file, "\t", item.name.text(source), "\t",
                     member.start - item.file_start, "\t", member.end - item.file_start)
             }
-            if item.partial || item.kind == INCLUDES || item.target.start != item.target.end {
-                let reference = if item.partial { item.name } else { item.target }
-                match self.primary(source, reference) {
-                    Option::Some(base) => {
-                        println!("link\t", file, "\t", item.name.text(source), "\t",
-                            reference.text(source), "\t", args.get(base.file))
-                    },
-                    Option::None => {
-                        println!("unresolved\t", file, "\t", item.name.text(source), "\t", reference.text(source))
-                    },
-                }
+            while next_link < links.len() {
+                let edge = links.get(next_link).unwrap()
+                if edge.from != i { break }
+                let destination = definitions.get(edge.to).unwrap()
+                println!("link\t", edge.role, "\t", file, "\t", item.name.text(source), "\t",
+                    destination.name.text(source), "\t", args.get(destination.file))
+                next_link += 1
             }
         }
     }
 }
 
+fn readonly_scalar(_ source: MemSpan, _ span: Span) -> Result<ParseError, Option<(Span, String<4>)>> {
+    var cursor = Cursor { offset: span.start, end: span.end }
+    let first = cursor.next(source)?
+    if first.tag != NAME || !first.span.is(source, "readonly") { return Result::Ok(Option::None) }
+    let attribute = cursor.next(source)?
+    if attribute.tag != NAME || !attribute.span.is(source, "attribute") { return Result::Ok(Option::None) }
+    let ty = cursor.next(source)?
+    if ty.tag != NAME { return Result::Ok(Option::None) }
+    let scalar: String<4> = if ty.span.is(source, "boolean") {
+        "bool"
+    } else if ty.span.is(source, "unsigned") {
+        let short = cursor.next(source)?
+        if short.tag != NAME || !short.span.is(source, "short") { return Result::Ok(Option::None) }
+        "u16"
+    } else {
+        return Result::Ok(Option::None)
+    }
+    let property = cursor.next(source)?
+    if property.tag != NAME || cursor.next(source)?.tag != 59 { return Result::Ok(Option::None) }
+    Result::Ok(Option::Some((property.span.identifier(source), scalar)))
+}
+
+fn snake_case(_ source: MemSpan, _ span: Span) -> MemBuffer {
+    var name = MemBuffer::new(0)
+    for offset in span.start..span.end {
+        let ch = source.byte_at(offset)
+        if ch >= 65 && ch <= 90 {
+            if offset != span.start { name.push(95) }
+            name.push(ch + 32)
+        } else {
+            name.push(ch)
+        }
+    }
+    name
+}
+
+fn report(_ error: LinkError, _ source: MemSpan) uses (args: Args, err: mut Stderr) {
+    match error {
+        LinkError::Duplicate(first, second) => {
+            eprintln!("duplicate primary ", first.name.text(source), " in ", args.get(first.file),
+                " at byte ", first.name.start - first.file_start, " and ", args.get(second.file),
+                " at byte ", second.name.start - second.file_start)
+        },
+        LinkError::Missing(item, name) => {
+            eprintln!(args.get(item.file), ": missing ", name.text(source),
+                " at byte ", name.start - item.file_start)
+        },
+        LinkError::Kind(item, found) => {
+            eprintln!(args.get(item.file), ": wrong declaration kind for ", found.name.text(source),
+                " (defined in ", args.get(found.file), ")")
+        },
+        LinkError::Cycle(item) => {
+            eprintln!(args.get(item.file), ": inheritance cycle from ", item.name.text(source),
+                " at byte ", item.name.start - item.file_start)
+        },
+    }
+}
+
 pub fn main() -> i32 uses (args: Args, fs: Fs, out: mut Stdout, err: mut Stderr) {
-    if args.count() <= 1 {
-        eprintln!("usage: catalog INPUT.idl...")
+    let getters = args.count() > 1 && args.get(1) == "--getters"
+    let surface = getters || (args.count() > 1 && args.get(1) == "--surface")
+    let first_file: usize = if surface { 3 } else { 1 }
+    if args.count() <= first_file {
+        eprintln!("usage: catalog [--surface|--getters INTERFACE] INPUT.idl...")
         return 2
     }
     var catalog = Catalog { definitions: MemVec::new(), members: MemVec::new() }
     var bytes = MemBuffer::new(0)
-    for file in 1..args.count() {
+    for file in first_file..args.count() {
         let input = match fs.read(args.get(file)) {
             Result::Ok(input) => input,
             Result::Err(error) => {
@@ -332,7 +560,32 @@ pub fn main() -> i32 uses (args: Args, fs: Fs, out: mut Stdout, err: mut Stderr)
             },
         }
     }
-    catalog.print(bytes.span())
+    let start = bytes.len()
+    if surface { bytes.extend_from(args.get(2).span()) }
+    let name = Span { start, end: bytes.len() }
+    match catalog.link(bytes.span()) {
+        Result::Ok(edges) => {
+            if !surface {
+                catalog.print(bytes.span(), edges)
+            } else {
+                match catalog.print_surface(bytes.span(), edges, name, getters) {
+                    Result::Ok(true) => {},
+                    Result::Ok(false) => {
+                        eprintln!("interface not found: ", args.get(2))
+                        return 1
+                    },
+                    Result::Err(_) => {
+                        eprintln!("malformed selected getter on ", args.get(2))
+                        return 1
+                    },
+                }
+            }
+        },
+        Result::Err(error) => {
+            report(error, bytes.span())
+            return 1
+        },
+    }
     0
 }
 

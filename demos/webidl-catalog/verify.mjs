@@ -22,7 +22,7 @@ for (const name of files) {
     tree.set(file, definitions);
     for (const def of definitions) {
         if (!def.partial && def.type !== 'includes') {
-            const name = def.tokens.name.value;
+            const name = def.tokens.name.value.replace(/^_/, '');
             assert(!primary.has(name), `duplicate reference name ${name}`);
             primary.set(name, file);
         }
@@ -53,7 +53,7 @@ for (const [file, ast] of tree) {
     const bytes = raw.get(file);
     let previousEnd = 0;
     for (const def of ast) {
-        const name = def.tokens.name?.value ?? def.tokens.target.value;
+        const name = (def.tokens.name?.value ?? def.tokens.target.value).replace(/^_/, '');
         const target = def.type === 'includes' ? def.tokens.mixin.value : (def.tokens.inheritance?.value ?? '');
         const [start, end, count] = consume('definition', [file, kinds.get(def.type), Boolean(def.partial), name, target]).map(Number);
         const resolvedMembers = def.members ?? [];
@@ -70,15 +70,14 @@ for (const [file, ast] of tree) {
             previousMemberEnd = memberEnd;
             members++;
         }
-        const reference = def.partial ? name : target;
-        if (reference === '') continue;
-        const origin = primary.get(reference);
-        if (origin) {
-            consume('link', [file, name, reference, origin]);
+        const edges = def.partial ? [[1, name]] : def.type === 'includes'
+            ? [[3, name], [4, target]] : target ? [[2, target]] : [];
+        for (const [role, reference] of edges) {
+            const origin = primary.get(reference);
+            assert(origin, reference);
+            assert.deepEqual(consume('link', [role, file, name, reference, origin]), []);
             links++;
             if (def.partial && origin !== file) crossFilePartials++;
-        } else {
-            consume('unresolved', [file, name, reference]);
         }
     }
 }

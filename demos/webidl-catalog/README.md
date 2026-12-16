@@ -7,12 +7,12 @@ WebIDL2, allowing leading trivia before a syntax node. It checks the source
 slice, order, kind, partial flag, name, target, member count and origin.
 
 This restores the inventory checkpoint from the 2026-11-21 session
-01a1fe37-9db1-7f73-80a0-d4d329032994, lines 10395 and 42491–42542.
+01a1fe37-9db1-7f73-80a0-d4d329032994, lines 10395 and 42491–42675.
 The identifier helper is inlined and mutable locals use current Fe syntax.
-This stage treats member bodies as spans. It does not validate arbitrary
+The inventory treats member bodies as spans. It does not validate arbitrary
 Web IDL, resolve every type or generate an adapter. A matching corpus
 ledger alone cannot establish callable coverage. In particular the simple
-primary lookup uses a linear scan and assumes unique primary names.
+primary lookup uses a linear scan and rejects duplicate primary names.
 
 From this directory with FE an absolute compiler path and OUT an empty
 scratch directory, run the following in Bash with Node and GNU tar.
@@ -34,9 +34,28 @@ tar -xzf parser.tgz package/dist/webidl2.js
 export LC_ALL=C
 ./catalog idl/*.idl > corpus.tsv
 node "$src/verify.mjs" idl corpus.tsv "$PWD/package/dist/webidl2.js"
-echo 'd2ebc9c9c8d8c240f588bdccff76a075e4383c26208ec20e3e101502f4c7af05  corpus.tsv' | sha256sum -c
+echo '3c9763ef651be002881e5da26c8c73a685b027a3651dcf9e25fbd1ad9b4dbd0b  corpus.tsv' | sha256sum -c
 ```
 
 Replay on synthesis 3 matched 352 files, 3,736 declaration fragments,
-11,777 members and 1,836 header links, including 405 cross-file partials.
+11,777 members and 2,108 header links, including 405 cross-file partials.
 The ledger had zero unresolved header references.
+
+The linked ledger counts both receiver and mixin edges of each includes
+declaration. This adds 272 edges over the initial inventory. The command
+rejects duplicate primaries, unknown targets, kind conflicts and inheritance
+cycles before emitting a surface.
+
+From the same output directory run
+```sh
+./catalog --surface GPUComputePassEncoder idl/*.idl
+./catalog --surface HTMLElement idl/*.idl
+./catalog --getters Response idl/*.idl
+```
+Surface rows preserve spans and identify direct members (1), mixins (2),
+inherited members (3) and inherited mixins (4). On this pin both setBindGroup
+overloads come from GPUBindingCommandsMixin. HTMLElement receives focus
+from HTMLOrSVGOrMathMLElement and inherits addEventListener from EventTarget.
+The getter projection selects readonly Boolean and unsigned short members
+including Body.bodyUsed. This selection still requires exposure, conversion
+and ownership checks before binding to browser calls.
