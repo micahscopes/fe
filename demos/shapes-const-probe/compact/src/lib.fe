@@ -1267,13 +1267,20 @@ struct LeadingOp {
 
 impl core::Copy for LeadingOp {}
 
-const fn leading_op(_ step: usize, _ k: usize) -> LeadingOp {
-    let target = insert_digit(k, step, 1, 0)
-    let slot = digit_slot(0, 1, 0, step, k)
+// Pair leaves read opposite halves. The shape selects the two weights
+// and the positions of both outputs, independently of register placement.
+const fn register_op(_ layer: Layer, _ k: usize) -> LeadingOp {
+    let half = layer.prefix * layer.suffix / 2
+    assert(k < half)
+    let (sum,difference) = destinations(layer,k)
     LeadingOp {
-        low: k, high: k + 2, sum: target, difference: target + (1 << step),
-        left: phase(FOUR[step], slot), right: phase(FOUR[step], slot + 2),
+        low: k, high: k + half, sum, difference,
+        left: phase(layer,k), right: phase(layer,k+half),
     }
+}
+
+const fn leading_op(_ step: usize, _ k: usize) -> LeadingOp {
+    register_op(FOUR[step],k)
 }
 
 #[cfg(target = "wasm")]
@@ -4148,7 +4155,7 @@ fn exhaustive_associations() {
 // Generate the same four butterflies for either observable boundary.
 // A snapshot changes only the result projection. Both pairs are already
 // available in the register digit, before the quarter-turn weight.
-struct Quartets {}
+struct RegisterTransforms {}
 use core::meta::{bind_local, Stmts}
 
 // Name a computed value once. The continuation can reuse its expression
@@ -4162,6 +4169,121 @@ const fn share_value(_ binding: core::meta::ParamBinding, _ expression: Code<Exp
     }
 }
 
+// Both placements interpret exactly the same pair leaf and weights.
+const fn register_pair<const N: usize>(
+    _ op: LeadingOp, _ src: [Code<Expr>;N], _ factors: [Code<Expr>;N],
+) -> Code<Expr> {
+    let left = register_weight<N>(src[op.low],factors,op.left)
+    let right = register_weight<N>(src[op.high],factors,op.right)
+    let root = factors[1]
+    quote { Pair { a: ${left}, b: ${right} }.fft(${root}) }
+}
+
+// A layer is a parallel set of disjoint writes. Only the composition
+// of layers nests scopes. Each butterfly is shared by its two outputs.
+const fn register_body<const N: usize, const D: usize>(
+    _ layers: [Layer;D], _ factors: [Code<Expr>;N], _ step: usize,
+    _ src: [Code<Expr>;N],
+) -> Code<Stmts> {
+    assert(step < D)
+    let width = stage_number(N.downcast_truncate())
+    bind_local(ident_of(b"layer"), |storage| {
+        let pattern = storage.pattern()
+        let dst = storage.value()
+        var writes = core::meta::empty<Stmts>()
+        var next = src
+        var i: usize = 0
+        while i < N/2 {
+            let op = register_op(layers[step],i)
+            let pair = register_pair<N>(op,src,factors)
+            let a = stage_number(op.sum.downcast_truncate())
+            let b = stage_number(op.difference.downcast_truncate())
+            let emit = bind_local(ident_of(b"butterfly"), |binding| {
+                let value = binding.value()
+                share_value(binding,pair,quote stmts {
+                    ${dst}[${a}] = ${value}.a
+                    ${dst}[${b}] = ${value}.b
+                })
+            })
+            writes = append(writes,emit)
+            next[op.sum] = quote { ${dst}[${a}] }
+            next[op.difference] = quote { ${dst}[${b}] }
+            i += 1
+        }
+        let tail = if step+1 < D {
+            register_body<N,D>(layers,factors,step+1,next)
+        } else {
+            quote stmts { return ${dst} }
+        }
+        quote stmts {
+            var ${pattern} = [K::zero();${width}]
+            ${..writes}
+            ${..tail}
+        }
+    })
+}
+
+const fn register_weight<const N: usize>(_ x: Code<Expr>, _ factors: [Code<Expr>;N], _ exponent: usize) -> Code<Expr> {
+    if exponent == 0 { return x }
+    let factor = factors[exponent]
+    quote { ${x} * ${factor} }
+}
+
+// Four bindings fit in a single scope chain. Forward the projections
+// directly, retaining the first layer only when the caller observes it.
+const fn scalar_digit(
+    _ factors: [Code<Expr>;4], _ step: usize, _ index: usize,
+    _ src: [Code<Expr>;4], _ dst: [Code<Expr>;4], _ saved: [Code<Expr>;4], _ copy: bool,
+) -> Code<Stmts> {
+    if step == 2 {
+        let a = src[0]
+        let b = src[1]
+        let c = src[2]
+        let d = src[3]
+        if !copy { return quote stmts { return [${a},${b},${c},${d}] } }
+        let e = saved[0]
+        let f = saved[1]
+        let g = saved[2]
+        let h = saved[3]
+        return quote stmts { return [${a},${b},${c},${d},${e},${f},${g},${h}] }
+    }
+    let op = register_op(FOUR[step],index)
+    let pair = register_pair<4>(op,src,factors)
+    bind_local(ident_of(b"butterfly"), |binding| {
+        let value = binding.value()
+        var next = dst
+        next[op.sum] = quote { ${value}.a }
+        next[op.difference] = quote { ${value}.b }
+        let tail = if index == 0 {
+            scalar_digit(factors,step,1,src,next,saved,copy)
+        } else {
+            let snapshot = if step == 0 && copy { next } else { saved }
+            scalar_digit(factors,step+1,0,next,next,snapshot,copy)
+        }
+        share_value(binding,pair,tail)
+    })
+}
+
+const fn register_entry(_ name: Ident, _ layers: [Layer;4]) -> Code<Item> {
+    let x = ident_of(b"inputs")
+    let w = ident_of(b"powers")
+    var inputs = [quote { K::zero() };16]
+    var powers = [quote { K::one() };16]
+    var i: usize = 0
+    while i < 16 {
+        let slot = stage_number(i.downcast_truncate())
+        inputs[i] = quote { ${x}[${slot}] }
+        powers[i] = quote { ${w}[${slot}] }
+        i += 1
+    }
+    let body = register_body<16,4>(layers,powers,0,inputs)
+    quote {
+        pub fn ${name}(_ ${x}: [K;16], _ ${w}: [K;16]) -> [K;16] {
+            ${..body}
+        }
+    }
+}
+
 const fn quartet_entry(_ name: Ident, _ copy: bool) -> Code<Item> {
     let a = ident_of(b"a")
     let b = ident_of(b"b")
@@ -4169,26 +4291,9 @@ const fn quartet_entry(_ name: Ident, _ copy: bool) -> Code<Item> {
     let d = ident_of(b"d")
     let w = ident_of(b"w")
     let width: Code<Expr> = if copy { quote { 8 } } else { quote { 4 } }
-    let body = bind_local(ident_of(b"even"), |e| {
-        let even = e.value()
-        let tail = bind_local(ident_of(b"odd"), |o| {
-            let odd = o.value()
-            let tail = bind_local(ident_of(b"low"), |l| {
-                let low = l.value()
-                let tail = bind_local(ident_of(b"high"), |h| {
-                    let high = h.value()
-                    let result: Code<Expr> = if copy {
-                        quote { [${low}.a,${high}.a,${low}.b,${high}.b,${even}.a,${even}.b,${odd}.a,${odd}.b] }
-                    } else { quote { [${low}.a,${high}.a,${low}.b,${high}.b] } }
-                    share_value(h,quote { Pair { a: ${even}.b, b: ${odd}.b * ${w} }.fft(${w}) },
-                        quote stmts { return ${result} })
-                })
-                share_value(l,quote { Pair { a: ${even}.a, b: ${odd}.a }.fft(${w}) },tail)
-            })
-            share_value(o,quote { Pair { a: ${b}, b: ${d} }.fft(${w}) },tail)
-        })
-        share_value(e,quote { Pair { a: ${a}, b: ${c} }.fft(${w}) },tail)
-    })
+    let inputs: [Code<Expr>;4] = [quote { ${a} },quote { ${b} },quote { ${c} },quote { ${d} }]
+    let factors: [Code<Expr>;4] = [quote { K::one() },quote { ${w} },quote { ${w} * ${w} },quote { ${w} * ${w} * ${w} }]
+    let body = scalar_digit(factors,0,0,inputs,inputs,inputs,copy)
     quote {
         pub fn ${name}(_ ${a}: K, _ ${b}: K, _ ${c}: K, _ ${d}: K, _ ${w}: K) -> [K;${width}] {
             ${..body}
@@ -4196,13 +4301,47 @@ const fn quartet_entry(_ name: Ident, _ copy: bool) -> Code<Item> {
     }
 }
 
-impl Generate for Quartets {
+impl Generate for RegisterTransforms {
     const fn generate() -> Code<Item> {
-        append(quartet_entry(ident_of(b"quartet"),false),quartet_entry(ident_of(b"with_prefix"),true))
+        let small = append(quartet_entry(ident_of(b"quartet"),false),quartet_entry(ident_of(b"with_prefix"),true))
+        let trees = append(register_entry(ident_of(b"left"),L),register_entry(ident_of(b"right"),R))
+        append(append(small,trees),register_entry(ident_of(b"bush"),B))
     }
 }
 
-pub mod quartets with (Quartets)
+pub mod register_transforms with (RegisterTransforms)
+
+fn register_powers(_ root: K) -> [K;16] {
+    var powers = [K::one();16]
+    for i in 1..16 { powers[i] = powers[i-1]*root }
+    powers
+}
+
+// One private transform. The adapter only converts boundary words.
+#[cfg(target = "gpu")]
+pub fn register_sixteen() uses (
+    at: Invocation, src: ReadBuffer<0,u32>, dst: mut WriteBuffer<1,u32>,
+) {
+    if at.global_x() != 0 { return }
+    var x = [K::zero();16]
+    for i in 0..16 { x[i] = K::from_rep(src.load(i)) }
+    let output = register_transforms::bush(x,register_powers(K::from_rep(W16)))
+    for i in 0..16 { dst.store(i,output[i].to_rep()) }
+}
+
+#[test]
+fn register_law() {
+    let root = K::primitive_root(16)
+    let powers = register_powers(root)
+    for k in 0..17 {
+        var x = [K::zero();16]
+        if k < 16 { x[k] = K::one() } else { x = ramp<K,16>() }
+        let want = dft(x,root)
+        assert(same(register_transforms::left(x,powers),want))
+        assert(same(register_transforms::right(x,powers),want))
+        assert(same(register_transforms::bush(x,powers),want))
+    }
+}
 
 use structure::Fft
 const QUARTER_ROOT: u32 = babybear_root<4>()
@@ -4249,7 +4388,7 @@ const fn grid_axis(_ shape: parallel_plan::exchange::RegisterGrid, _ descriptor:
                 z = z * K::from_residue(params.load(1+2*k))
                 t = t * K::from_residue(params.load(1+3*k))
             }
-            let q = quartets::quartet(x,y,z,t,K::from_rep(QUARTER_ROOT))
+            let q = register_transforms::quartet(x,y,z,t,K::from_rep(QUARTER_ROOT))
             if start == 0 && round == ${last} {
                 let j = column as usize
                 let i = lane as usize
@@ -4319,7 +4458,7 @@ const fn selected_axes() -> Code<Item> {
 // results in natural order for a late reader of the first layer.
 fn observed_quartet(_ a: K, _ b: K, _ c: K, _ d: K) -> [u32;8] {
     let w = K::from_rep(QUARTER_ROOT)
-    let q = quartets::with_prefix(a,b,c,d,w)
+    let q = register_transforms::with_prefix(a,b,c,d,w)
     [q[0].residue(),q[1].residue(),q[2].residue(),q[3].residue(),
      q[4].residue(),q[5].residue(),q[6].residue(),q[7].residue()]
 }
@@ -4452,7 +4591,7 @@ fn quartet_law() {
         let d = K::from_rep(n*n)
         let xs: Comp<Pair,Pair,K> = Comp { inner: Pair { a: Pair { a,b }, b: Pair { a: c,b: d } } }
         let want = xs.fft(w).inner
-        let got = quartets::quartet(a,b,c,d,w)
+        let got = register_transforms::quartet(a,b,c,d,w)
         let both = observed_quartet(a,b,c,d)
         for j in 0..4 { assert(both[j] == got[j].residue()) }
         assert(both[4] == (a+c).residue() && both[5] == (a-c).residue())

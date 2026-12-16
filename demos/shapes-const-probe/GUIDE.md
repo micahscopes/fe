@@ -121,3 +121,32 @@ The first branch suffices for the transform work. The second is an independent c
 | [Sonatina verification](https://github.com/fe-lang/sonatina-verification/tree/ae289d2901a1506938e2b80a93e44dbc114da61d) | `ae289d2901a1506938e2b80a93e44dbc114da61d` | Four-lane experiment. The older WritePair client pins its own revision. |
 
 The Fe branch labels above are local preparation names. Use the distributed refs for checkout and verify the implementation commits. No separate compiler patch stack is required.
+
+## From a shape to local values
+
+In [compact/src/lib.fe](compact/src/lib.fe), start at `register_law`.
+The equation is `same(register_transforms::bush(x,powers), dft(x,root))`.
+The same law applies to the left and right trees. All use the same input
+and natural frequency order. The test exercises all 16 unit vectors and
+a ramp. It assumes the powers come from the specified primitive root.
+
+Follow `RegisterTransforms` to the three calls to `register_entry`.
+Only the shape changes. The shape supplies the phases and destinations
+through `register_op`. The two operands of pair k are k and k + N/2.
+`register_pair` omits unit weights and invokes the ordinary Fe pair FFT.
+`register_body` binds each pair once and names its two destinations
+in a fresh layer. The generated sixteen-point body contains no loop
+over stages or pairs. The input conversion and power table are separate.
+
+The four-value digit used inside the 65,536-point GPU program has the
+same pair interpretation. Its `scalar_digit` keeps references to scalar
+projections, so a request for the first layer can return those references
+alongside the final values. See [the depth reduction](reductions/README.md)
+for why the larger generator uses a different representation.
+
+Run the native suite with `fe test --backend native demos/shapes-const-probe/compact`.
+The `register_grid` test in `crates/gpu/tests/shapes_matrix.rs` checks
+the sixteen-point bush on the interpreter and software Vulkan against
+a Rust direct sum using 128-bit arithmetic. One invocation computes a
+whole small transform. This is a correspondence test. The larger GPU
+program distributes four-value digits across cooperating invocations.

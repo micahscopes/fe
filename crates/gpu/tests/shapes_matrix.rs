@@ -1257,6 +1257,18 @@ fn register_grid() {
     let diags = db.run_on_ingot(ingot);
     assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
     let find = |name| find_func(&db, ingot.root_mod(&db), name).unwrap();
+    let private = lower_function(&db, find("register_sixteen")).unwrap();
+    let (shader, _) = wgsl_roundtrip(&private.module);
+    for input in inputs() {
+        let expected = direct_sum(&input, 2_013_265_921, 31);
+        let buffers = BTreeMap::from([(0, input.to_vec()), (1, vec![POISON; 17])]);
+        let (state, dispatch, gpu) = run(&private, &shader, buffers);
+        assert_eq!(dispatch, Dispatch::Completed);
+        assert_eq!(gpu.status, Some(0));
+        assert_eq!(gpu.output, state.buffers[&1]);
+        assert_eq!(gpu.output[..16], expected);
+        assert_eq!(gpu.output[16], POISON);
+    }
     let prefix_setup = lower_function(&db, find("prefix_setup")).unwrap();
     let (prefix_shader, _) = wgsl_roundtrip(&prefix_setup.module);
     let axis_setup = lower_function(&db, find("axis_setup")).unwrap();

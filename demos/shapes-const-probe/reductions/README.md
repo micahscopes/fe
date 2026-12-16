@@ -37,3 +37,22 @@ The range and counter controls still diverge on f12fe425a6. The new
 acceptance site is compact/src/lib.fe in snapshot_frontier. The range
 form needs constant start, has, next and at for the finite index loops.
 Its full test must preserve every physical launch in the 36-row menu.
+
+## Scoped locals and CTFE depth
+
+Run `fe test --backend native nested_bindings.fe`. On f12fe425a6 a
+chain of 32 hygienic locals reaches 19-0000 at bind_local. Replacing
+both occurrences of 32 in the test and generator with 16 passes. The
+same experiment at 24 already reaches the limit. No GPU code is needed
+to reproduce this result.
+
+The real client has 32 butterflies at size 16. Earlier code nested
+the continuation of *each* butterfly. In compact/src/lib.fe,
+register_body now composes four layers of sibling bindings. This needs
+one local array per layer. The short scalar_digit variant avoids those
+arrays. A useful extension would let a generator introduce a collection
+of independent fresh bindings and refer to them together in the next
+scope, with bounded depth and no mutable table in the emitted program.
+The test for that extension should check both identifier hygiene and
+generated code size. Increasing an evaluator limit alone does not give
+the client a scalable representation.

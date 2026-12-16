@@ -1,0 +1,32 @@
+// Eight pairs at four layers, with no field arithmetic or GPU effects.
+// The last expression refers to all 32 preceding bindings by identity.
+use core::meta::{Code, Item, Expr, Stmts, Generate, bind_local, ident_of}
+
+const fn chain(_ remaining: usize, _ total: Code<Expr>) -> Code<Stmts> {
+    if remaining == 0 { return quote stmts { return ${total} } }
+    bind_local(ident_of(b"unit"), |binding| {
+        let pattern = binding.pattern()
+        let value = binding.value()
+        let rest = chain(remaining-1, quote { ${total} + ${value} })
+        quote stmts {
+            let ${pattern}: u32 = 1
+            ${..rest}
+        }
+    })
+}
+
+struct Count {}
+impl Generate for Count {
+    const fn generate() -> Code<Item> {
+        let body = chain(32,quote { 0 })
+        quote {
+            pub fn count() -> u32 {
+                ${..body}
+            }
+        }
+    }
+}
+pub mod generated with (Count)
+
+#[test]
+fn all_bindings() { assert(generated::count() == 32) }
