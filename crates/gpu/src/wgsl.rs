@@ -196,11 +196,14 @@ pub fn emit_exchange(checked: CheckedExchange<'_>) -> Result<String, PrintError>
 }
 
 /// Specializing the phase index also exposes the last scratch use.
-/// Both forms preserve the fault check before publication.
+/// All forms preserve the fault check before publication.
 #[derive(Clone, Copy)]
 pub enum RoundForm {
     Loop,
     Unrolled,
+    /// Unroll with alternating scratch and fault pages. Requires twice the
+    /// workgroup storage and only one cross-lane boundary per round.
+    Alternating,
 }
 
 pub fn emit_exchange_rounds(
@@ -360,10 +363,12 @@ impl<'m> Printer<'m> {
         let code = FaultKind::IndexOutOfBounds.code();
         // Consecutive physical invocations span adjacent logical tiles.
         // Each tile retains its own fault word and 128-word scratch slice.
+        let alternating = matches!(form, RoundForm::Alternating);
         let fixed = match (depth, table) {
             (Some(d), Some(TableHeader::At(start))) => {
                 let plan = crate::dispatch::DigitDispatch::new(d, tiles, start)
                     .expect("checked digit geometry");
+                let plan = if alternating { plan.alternating() } else { plan };
                 out.insert_str(0, &plan.header());
                 Some(plan)
             }
@@ -392,9 +397,21 @@ impl<'m> Printer<'m> {
                 "128u * tile_index + ",
             )
         };
-        let check = self.fault.as_ref().map_or_else(String::new, |fault| {
-            format!("if {fault} != 0u {{ atomicStore(&{failed}, {fault}); }}")
-        });
+        let scratch_words = if alternating { 2 * words } else { words };
+        let failure_ty = if alternating {
+            format!("array<atomic<u32>, {}>", 2 * tiles)
+        } else {
+            failure_ty
+        };
+        let flag = |page: u32| {
+            if !alternating {
+                failed.to_string()
+            } else if tiles == 1 {
+                format!("failed[{page}u]")
+            } else {
+                format!("failed[{}u + tile_index]", page * tiles)
+            }
+        };
         // Insert the seven lane/port bits between two disjoint fields
         // of the group index. Every destination has exactly one writer.
         let (binding, layout, args) = if let Some(depth) = depth {
@@ -433,8 +450,8 @@ impl<'m> Printer<'m> {
         };
         // A lane fault ends the pure call only. All lanes reach each
         // emitted barrier, including after a failure.
-        // The second barrier also separates the last read of failed from
-        // the next round's writes. No failed tile publishes any results.
+        // A page contains both data and a fault flag. Either synchronize
+        // before reuse, or write the other page until the next barrier.
         writeln!(
             out,
             r#"
@@ -442,7 +459,7 @@ impl<'m> Printer<'m> {
 @group(0) @binding(1) var<storage, read_write> tile_out: array<u32>;
 {binding}
 {header}
-var<workgroup> scratch: array<u32, {words}>;
+var<workgroup> scratch: array<u32, {scratch_words}>;
 var<workgroup> failed: {failure_ty};
 @compute @workgroup_size({threads})
 fn main(@builtin(workgroup_id) group_id: vec3<u32>,
@@ -460,7 +477,7 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
         .unwrap();
         let copies = match form {
             RoundForm::Loop => 1,
-            RoundForm::Unrolled => rounds,
+            RoundForm::Unrolled | RoundForm::Alternating => rounds,
         };
         for phase in 0..copies {
             match form {
@@ -468,13 +485,26 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
                     out,
                     "  for (var phase = 0u; phase < {rounds}u; phase++) {{"
                 ),
-                RoundForm::Unrolled => writeln!(out, "  {{\n    let phase={phase}u;"),
+                RoundForm::Unrolled | RoundForm::Alternating => writeln!(out, "  {{\n    let phase={phase}u;"),
             }
             .unwrap();
             // No subsequent phase overwrites either scratch or failed
             // after the final gather. Each lane publishes only its own
             // registers. The store-to-gather barrier is still mandatory.
-            let reuse = if matches!(form, RoundForm::Unrolled) && phase + 1 == rounds {
+            let page = phase % 2;
+            let failed = flag(page);
+            let check = self.fault.as_ref().map_or_else(String::new, |fault| {
+                format!("if {fault} != 0u {{ atomicStore(&{failed}, {fault}); }}")
+            });
+            let offset = if alternating && page == 1 {
+                format!("{words}u + {offset}")
+            } else {
+                offset.to_string()
+            };
+            // After the first failing phase neither page is ever written
+            // again. An untouched second flag must never revive the tile.
+            let prior = if alternating { "live && " } else { "" };
+            let reuse = if alternating || (matches!(form, RoundForm::Unrolled) && phase + 1 == rounds) {
                 ""
             } else {
                 "    workgroupBarrier();\n"
@@ -492,7 +522,7 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
       scratch[{offset}2u * lane + 1u] = ports[1];
     }}
     workgroupBarrier();
-    live = atomicLoad(&{failed}) == 0u;
+    live = {prior}atomicLoad(&{failed}) == 0u;
     if live {{
       a = scratch[{offset}ports[2]];
       b = scratch[{offset}ports[3]];
@@ -501,13 +531,19 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
             )
             .unwrap();
         }
+        // Only the page of the first failed round can be nonzero.
+        let failure = if alternating {
+            format!("atomicLoad(&{}) | atomicLoad(&{})", flag(0), flag(1))
+        } else {
+            format!("atomicLoad(&{failed})")
+        };
         writeln!(
             out,
             r#"  if live {{
     tile_out[tile_dest] = a;
     tile_out[tile_dest + (64u << digit_pos)] = b;
   }} else if lane == 0u {{
-    atomicStore(&{status}.code, atomicLoad(&{failed}));
+    atomicStore(&{status}.code, {failure});
   }}
 }}"#
         )

@@ -1087,3 +1087,57 @@ five-dispatch medians over two blocks of ten timed transforms were
 205.600 µs before and 205.680 µs after, with 12.698 and 12.724 ms
 respectively from upload through mapped readback. There is no evidence
 of a speedup for the large transform.
+
+### One or two workgroup pages
+
+Each exchange has producer writes, a publication barrier and consumer
+reads. With one page, another barrier separates those reads from the
+next writes. With two pages a lane can write its next result immediately
+after its own gather. Other lanes still reading the previous result use
+the other page. The next publication barrier protects page reuse two
+rounds later. For seven specialized rounds this changes 13 barriers to
+seven, at the cost of doubling scratch and per-tile failure storage.
+
+The pure lane function, operand order, dispatch cover and external ABI
+are identical. An inactive tile must stay inactive on all later rounds,
+even when the next page's failure flag is zero. At most one page has a
+nonzero code. Every invocation crosses every barrier. Lane zero combines
+the two flags only after the final barrier. The existing convention for
+simultaneous faults within a phase remains in force. The argument leaves
+the winner unspecified when distinct codes race in one phase.
+
+Run the native tests in ingots/parallel_plan and Lean on ExchangeOrder.lean.
+The proofs model cross-lane epochs and first failure assuming a common
+per-tile observation at each barrier. They do not verify the WGSL compiler.
+The compact Fe Wasm exports expose each scheduling choice. The checker
+compares the four physical shaders with these witnesses, checks page
+reuse independently and rejects mutations of barriers and page offsets.
+
+Build this ingot to Wasm and set WASM to shapes_const_compact.wasm.
+Set DIR to the complete shapes_matrix export, RUNNER to the spv_probe
+build of resident.rs and LOGS to an empty directory. These two policies
+force a storage choice for measurement. They use the same Fe product
+mask, 4-tile placement and unrolled rounds, with the ordinary workgroup
+transport. Subgroup diagnostics use different generated code.
+
+```sh
+set -eu
+node check-pages.mjs "$WASM" "$DIR"
+i=0
+for mode in fe-one-page fe-two-pages fe-two-pages fe-one-page; do
+    i=$((i+1))
+    base="$LOGS/pages-$i-$mode"
+    gpu-run --timeout 100 "$RUNNER" "$DIR" native poll placed-auto "$mode" >"$base.log" 2>"$base.err"
+done
+python3 route_report.py "$LOGS" pages
+```
+
+On RTX 5090 the one-page blocks took 209.824 and 209.760 µs, and
+two pages took 213.344 and 213.584 µs. Pooled medians were 209.824
+and 213.408 µs for the whole five-dispatch GPU interval. Upload through
+mapped readback medians were 12.629 and 11.609 ms. Host time varies
+substantially between calls. Both runs verified 4,194,304 dense outputs
+each block. Only the two cooperative SPIR-V modules changed. Fewer
+barriers did not outweigh the other changes in this measurement.
+Keep one page as the default. The extra storage, addressing and sticky
+failure test all change together. No single cause follows from this test.

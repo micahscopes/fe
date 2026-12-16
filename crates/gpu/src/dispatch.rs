@@ -1,10 +1,11 @@
 //! Shared by the compiler and standalone host. One workgroup executes
-//! interleaved 128-word tiles with one additional fault word per tile.
+//! interleaved 128-word tiles with one additional fault word per tile on each page.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DigitDispatch {
     depth: u32,
     tiles: u32,
     start: u32,
+    pages: u32,
 }
 
 impl DigitDispatch {
@@ -20,7 +21,12 @@ impl DigitDispatch {
             depth,
             tiles,
             start,
+            pages: 1,
         })
+    }
+
+    pub fn alternating(self) -> Self {
+        Self { pages: 2, ..self }
     }
 
     pub fn threads(self) -> u32 {
@@ -33,7 +39,7 @@ impl DigitDispatch {
         (1 << self.depth) / self.words()
     }
     pub fn shared_bytes(self) -> u32 {
-        4 * (self.words() + self.tiles)
+        4 * self.pages * (self.words() + self.tiles)
     }
 
     // Keep the launch record in the same artifact as the shader. It is
@@ -77,6 +83,11 @@ mod tests {
     fn dispatch_contract() {
         let plan = DigitDispatch::new(22, 4, 9).unwrap();
         let record = plan.header();
+        let alt = plan.alternating();
+        assert_eq!(alt.check(&alt.header(), 256, 8192, 4128), Ok(8192));
+        assert!(alt.check(&alt.header(), 256, 8192, 4127).is_err());
+        assert!(plan.check(&alt.header(), 256, 8192, 4128).is_err());
+        assert!(alt.check(&record, 256, 8192, 4128).is_err());
         assert_eq!(plan.check(&record, 256, 8192, 2064), Ok(8192));
         for (t, g, b) in [(255, 8192, 2064), (256, 8191, 2064), (256, 8192, 2063)] {
             assert!(plan.check(&record, t, g, b).is_err());

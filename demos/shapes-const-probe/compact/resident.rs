@@ -285,11 +285,18 @@ fn main() {
                     && mode == "native"
                     && std::env::args().nth(6).is_none())
         );
+        let page_probe = match policy.as_deref() {
+            Some("fe-one-page") => Some("unrolled"),
+            Some("fe-two-pages") => Some("alternating"),
+            _ => None,
+        };
+        assert!(page_probe.is_none() || (cfg!(spv_probe) && joint));
         let select_rounds = policy.as_deref() == Some("fe-rounds");
         assert!(!select_rounds || (cfg!(spv_probe) && joint));
         let from_fe = cfg!(spv_probe)
             && joint
             && (grouped
+                || page_probe.is_some()
                 || select_rounds
                 || matches!(policy.as_deref(), Some("fe" | "fe-terminal")));
         let mut round_form = None;
@@ -608,6 +615,9 @@ fn main() {
                 for (index, (&width, &tiles)) in steps.iter().zip(&counts).enumerate() {
                     let file = match (use_variants, width) {
                         (true, _) if !generated => format!("edge-{tiles}-{begin}-{width}"),
+                        (true, 7) if placed && page_probe.is_some() => {
+                            format!("{}-{tiles}-{begin}", page_probe.unwrap())
+                        }
                         (true, 7) if placed => match round_form {
                             Some(form) => format!("selected-{form}-{tiles}-{begin}"),
                             None => format!("placed-{tiles}-{begin}"),
@@ -620,6 +630,11 @@ fn main() {
                     let source = std::fs::read_to_string(format!("{dir}/{file}.wgsl")).unwrap();
                     if placed && use_variants && width == 7 {
                         let plan = dispatch::DigitDispatch::new(n.ilog2(), tiles, begin).unwrap();
+                        let plan = if page_probe == Some("alternating") {
+                            plan.alternating()
+                        } else {
+                            plan
+                        };
                         let limits = d.limits();
                         #[cfg(route_probe)]
                         if source.starts_with("// fe-route-probe ") {

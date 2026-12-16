@@ -428,21 +428,21 @@ fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> NativeChoice {
                     db, large, 22, count, 256, start,
                 ).unwrap();
                 common::naga_roundtrip(&fixed).unwrap();
-                let specialized = fe_gpu::lower::lower_table_with(
+                let emit = |form| fe_gpu::lower::lower_table_with(
                     db,
                     large,
                     22,
                     count,
                     256,
                     fe_gpu::exchange::TableHeader::At(start),
-                    |checked| {
-                        fe_gpu::wgsl::emit_exchange_rounds(
-                            checked,
-                            fe_gpu::wgsl::RoundForm::Unrolled,
-                        )
-                    },
+                    |checked| fe_gpu::wgsl::emit_exchange_rounds(checked, form),
                 )
                 .unwrap();
+                let specialized = emit(fe_gpu::wgsl::RoundForm::Unrolled);
+                let alternating = emit(fe_gpu::wgsl::RoundForm::Alternating);
+                common::naga_roundtrip(&alternating).unwrap();
+                assert_eq!(alternating.matches("workgroupBarrier();").count(), 7);
+                assert!(alternating.contains(&format!("scratch: array<u32, {}>", 256 * count)));
                 common::naga_roundtrip(&specialized).unwrap();
                 assert_eq!(specialized.matches("workgroupBarrier();").count(), 13);
                 // The real limb product must bound both Montgomery additions.
@@ -470,6 +470,11 @@ fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> NativeChoice {
                         let file = format!("selected-{form}-{count}-{start}.wgsl");
                         std::fs::write(dir.join(file), selected).unwrap();
                     }
+                    std::fs::write(
+                        dir.join(format!("alternating-{count}-{start}.wgsl")),
+                        alternating,
+                    )
+                    .unwrap();
                     let file = format!("placed-{count}-{start}.wgsl");
                     std::fs::write(dir.join(file), fixed).unwrap();
                     std::fs::write(
@@ -959,14 +964,21 @@ pub fn early(_ step: u32, _ lane: u32, _ a: u32, _ b: u32) -> [u32; 4] {
         let matching = device::run_stage(&fixed, &separate, 1, 1, true);
         assert_eq!(matching.status, Some(0));
         assert_eq!(matching.output, good.output);
-        let unrolled = |header| {
+        let specialize = |header, form| {
             lower_table_with(db, f, 9, 4, 256, header, |checked| {
-                fe_gpu::wgsl::emit_exchange_rounds(checked, fe_gpu::wgsl::RoundForm::Unrolled)
+                fe_gpu::wgsl::emit_exchange_rounds(checked, form)
             })
             .unwrap()
         };
-        let expanded = unrolled(TableHeader::At(2));
-        let expanded_inline = unrolled(TableHeader::Inline);
+        use fe_gpu::wgsl::RoundForm::{Alternating, Unrolled};
+        let alternate = specialize(TableHeader::At(2), Alternating);
+        let alternate_inline = specialize(TableHeader::Inline, Alternating);
+        common::naga_roundtrip(&alternate).unwrap();
+        let alternate_ok = device::run_stage(&alternate, &separate, 1, 1, true);
+        assert_eq!(alternate_ok.status, matching.status);
+        assert_eq!(alternate_ok.output, matching.output);
+        let expanded = specialize(TableHeader::At(2), Unrolled);
+        let expanded_inline = specialize(TableHeader::Inline, Unrolled);
         let replay = device::run_stage(&expanded, &separate, 1, 1, true);
         assert_eq!(replay.status, matching.status);
         assert_eq!(replay.output, matching.output);
@@ -975,6 +987,9 @@ pub fn early(_ step: u32, _ lane: u32, _ a: u32, _ b: u32) -> [u32; 4] {
         let stale = device::run_stage(&fixed, &separate, 1, 1, true);
         assert_eq!(stale.status, Some(FaultKind::IndexOutOfBounds.code()));
         assert_eq!(stale.output, separate[&1]);
+        let alternate_stale = device::run_stage(&alternate, &separate, 1, 1, true);
+        assert_eq!(alternate_stale.status, stale.status);
+        assert_eq!(alternate_stale.output, stale.output);
         let rejected = device::run_stage(&expanded, &separate, 1, 1, true);
         assert_eq!(rejected.status, stale.status);
         assert_eq!(rejected.output, stale.output);
@@ -991,6 +1006,9 @@ pub fn early(_ step: u32, _ lane: u32, _ a: u32, _ b: u32) -> [u32; 4] {
             ]);
             let run = device::run_stage(&shader, &buffers, 1, 1, true);
             assert_eq!(run.status, Some(FaultKind::AssertFailed.code()));
+            let alt = device::run_stage(&alternate_inline, &buffers, 1, 1, true);
+            assert_eq!(alt.status, run.status);
+            assert_eq!(alt.output, run.output);
             let replay = device::run_stage(&expanded_inline, &buffers, 1, 1, true);
             assert_eq!(replay.status, run.status);
             assert_eq!(replay.output, run.output);

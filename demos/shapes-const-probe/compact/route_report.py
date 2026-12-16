@@ -15,7 +15,7 @@ def resident_samples(base, err, rows):
 root = Path(sys.argv[1])
 series_list = [('stripe', ''), ('rounds', 'unroll'), ('sharedrounds', ''), ('routehold', '')]
 if sys.argv[2:]:
-    assert sys.argv[2:] in (['fresh'], ['rem'], ['ownership'], ['late'])
+    assert sys.argv[2:] in (['fresh'], ['rem'], ['ownership'], ['late'], ['pages'])
     series_list = [(sys.argv[2], '')]
 for series, prefix in series_list:
     modes = ['rankgpu'] + [prefix + name for name in ('direct4','stripe4','direct8','stripe8')]
@@ -29,6 +29,8 @@ for series, prefix in series_list:
         modes = ['recurrence8', 'basis8']
     if series == 'late':
         modes = ['basis8', 'hoist-basis8']
+    if series == 'pages':
+        modes = ['fe-one-page', 'fe-two-pages']
     if series == 'rem':
         modes = ['base', 'subtract', 'baseFast', 'subtractFast']
     fingerprints = set()
@@ -42,6 +44,19 @@ for series, prefix in series_list:
             assert err.count('validated fe ') == 6
             assert 'mixed22 2 dense verified 4194304' in err
             assert ('checked placed-4-0' in err) == (mode in ('shared', 'base', 'subtract'))
+        if series == 'pages':
+            form, size = (('unrolled', 2064) if mode == 'fe-one-page'
+                          else ('alternating', 4128))
+            assert err.count('cooperative=true extended=true') == 2
+            assert err.count(f'validated {mode} ') == 6
+            assert 'mixed22 2 dense verified 4194304' in err
+            for start in (0, 9):
+                marker = f'checked {form}-4-{start} groups=8192 threads=256 shared={size}'
+                assert marker in err.splitlines(), (base, marker)
+            hashes = tuple(line.split()[-1] for line in err.splitlines()
+                           if line.startswith('module fnv1a '))
+            assert len(hashes) == 6
+            fingerprints.add(hashes)
         if series == 'late':
             hashes = tuple(line.split()[-1] for line in err.splitlines()
                            if line.startswith('module fnv1a '))
@@ -56,6 +71,10 @@ for series, prefix in series_list:
         runs[mode].extend((float(row[3])*1000, float(row[4])) for row in timed[1:])
     if series == 'late':
         assert len(fingerprints) == 1, 'SPIR-V modules changed across replays'
+    if series == 'pages':
+        assert len(fingerprints) == 2
+        left, right = fingerprints
+        assert [i for i in range(6) if left[i] != right[i]] == [1, 3]
     print(series, 'GPU us, host ms, GPU us by block')
     for mode, samples in runs.items():
         gpu, host = zip(*samples)
