@@ -77,6 +77,16 @@ async function runProfiles(assets,options) {
             const cancel=reply[pc]===1
             if(cancel)pc++
             if(pc===reply.length)return {cancel}
+            if(reply[pc]===4){
+                const [,command,schedule,op,event]=reply
+                const matches=Object.keys(receipt.setup).filter(name=>{
+                    const run=receipt.setup[name]
+                    return run.command===command&&run.schedule===schedule
+                })
+                if(cancel||reply.length!==5||op!==2||event!==0||matches.length!==1)
+                    throw Error('No unique verified reader schedule.')
+                return {cancel,event,profile:matches[0]}
+            }
             if(reply[pc++]!==2||!(reply[pc]<28))throw Error('Invalid render request.')
             const event=reply[pc++]
             if(pc===reply.length)return {cancel,event}

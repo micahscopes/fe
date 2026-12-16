@@ -23,12 +23,17 @@ const controls=String.fromCharCode(...log)
 assert.equal((controls.match(/<option /g)??[]).length,10)
 // Cover every listener, graph button and key, plus unknown handles
 // and both sides of the input bound. Check the emitted operation order.
-for(const handler of [0,1,2,3,4,5,0xffffffff])
+for(const handler of [0,1,2,3,4,5,6,0xffffffff])
 for(const button of [...Array(30).keys(),0xffffffff])
 for(const key of [0,1,2,3,4,5])
 for(const index of [0,32767,32768,0xffffffff]){
     const action=fe.explorer_route(handler,button,key,index)>>>0
     const expected=action&1024?[1]:[]
+    if(handler===5&&button<3){
+        assert.equal(action,2048)
+        const plan=setup[button===0?'prefix@exposed':'groups@exposed']
+        expected.push(4,plan.command,plan.schedule)
+    }else assert.equal(action&2048,0)
     if((action&255)!==255)expected.push(2,action&255)
     if(action&256)expected.push(3,0,1)
     if(action&512)expected.push(3,1,0)

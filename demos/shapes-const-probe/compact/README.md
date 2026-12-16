@@ -1686,3 +1686,9 @@ needs seven submissions including setup. The boundary route needs
 thirteen. Submit through map includes GPU work, copies and host waits.
 These intervals cannot isolate the cost of WebGPU. The wall interval
 excludes page load, compilation, other profiles and rendering.
+
+### Ask for the first layer
+
+In the butterfly explorer, pick a reader deadline or take away one word of spare space. Each request moves to layer 1 at the current butterfly. The page has already executed all ten profiles and checked their outputs. Fe selects a precomputed plan using the same publication rule as the affine scan. The adapter requires a unique completed receipt with both the command and schedule word. Changing the execution dropdown clears the request.
+
+The retained profile uses 65,536 extra words and two passes of eight layers each. The early reader and the 65,535-word budget both select a boundary after one layer, then seven, one and seven. The price comparison uses the saved AMD measurements. To replay, run checkPreview and tracePreview from check-preview.js on the exported HTML in a secure WebGPU context. Pass the Wasm path and the trace JSON path to launch-certificate.mjs. Check its output with Lean after compiling Readers.lean and Association.lean from the same checkout.

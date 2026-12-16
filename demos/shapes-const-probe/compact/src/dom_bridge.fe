@@ -14,6 +14,7 @@ const COMMIT: u32 = 1
 const REPROJECT: u32 = 2
 const FOLLOW: u32 = 3
 const NAVIGATE: u32 = 4
+const REQUEST: u32 = 5
 
 pub fn listeners() -> u32 uses (log: mut Log) {
     dom::addEventListener(INDEX, CHANGE, EDIT)
@@ -21,6 +22,7 @@ pub fn listeners() -> u32 uses (log: mut Log) {
     dom::addEventListener(PROFILE, CHANGE, REPROJECT)
     dom::addEventListener(GRAPH, CLICK, FOLLOW)
     dom::addEventListener(GRAPH, KEYDOWN, NAVIGATE)
+    dom::addEventListener(FORM, CLICK, REQUEST)
     22
 }
 
@@ -29,12 +31,14 @@ const IGNORE: u32 = 255
 const LAYER: u32 = 256
 const REGISTER: u32 = 512
 const CANCEL: u32 = 1024
+const RECEIPT: u32 = 2048
 
 pub const fn route(_ handler: u32, _ button: u32, _ key: u32, _ index: u32) -> u32 {
     if handler == EDIT || handler == COMMIT {
         let command: u32 = if index < 32768 { 20 } else { IGNORE }
         return if handler == COMMIT { CANCEL + command } else { command }
     }
+    if handler == REQUEST && button < 3 { return RECEIPT }
     if handler == REPROJECT { return 21 }
     if handler == FOLLOW {
         if button < 20 { return LAYER + button }
@@ -56,6 +60,10 @@ pub fn respond(_ handler: u32, _ button: u32, _ key: u32, _ index: u32) uses (lo
     if (action & CANCEL) != 0 { dom::preventDefault() }
     let event = action & 255
     if event == IGNORE { return }
+    if (action & RECEIPT) != 0 {
+        log_u64(4)
+        ingot::reader_receipt(button)
+    }
     log_u64(2)
     log_u64(event as u64)
     if (action & LAYER) != 0 { dom::focus(0, true) }
@@ -70,5 +78,7 @@ fn navigation_limits() {
     assert(route(COMMIT, 0, 0, 32768) == CANCEL + IGNORE)
     assert(route(EDIT, 0, 0, 32767) == 20)
     assert(route(FOLLOW, 28, 0, 0) == REGISTER)
+    assert(route(REQUEST, 2, 0, 0) == RECEIPT)
+    assert(route(REQUEST, 3, 0, 0) == IGNORE)
     assert(route(FOLLOW, 22, 0, 0) == IGNORE)
 }

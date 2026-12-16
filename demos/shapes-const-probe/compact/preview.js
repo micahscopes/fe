@@ -31,10 +31,10 @@ async function startPreview() {
     const keys=['','ArrowLeft','ArrowRight','Home','End']
     const seen=new Set()
     const {listeners,respond,open}=receipt
-    if(listeners.length!==15)throw Error('Missing event bindings.')
+    if(listeners.length!==18)throw Error('Missing event bindings.')
     for(let i=0;i<listeners.length;i+=3){
         const [target,kind,handler]=listeners.slice(i,i+3)
-        if(!targets[target]||!names[kind]||handler>=5||seen.has(handler))
+        if(!targets[target]||!names[kind]||handler>=6||seen.has(handler))
             throw Error('Invalid event binding.')
         seen.add(handler)
     }
@@ -49,6 +49,11 @@ async function startPreview() {
             const reply=respond(handler,code,key,value)
             if(reply.cancel)cancel(event)
             if(reply.event===undefined)return
+            if(reply.profile!==undefined)select.value=reply.profile
+            if(reply.profile!==undefined||event.target===select){
+                for(const node of form.querySelectorAll('fieldset button'))
+                    node.setAttribute('aria-pressed',String(node===button))
+            }
             render(reply.event,value)
             if(reply.focus!==undefined&&!form.hidden){
                 const selectors=['nav [aria-current]','.pairs [aria-pressed=true]']

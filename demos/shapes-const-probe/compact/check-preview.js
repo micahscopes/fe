@@ -13,6 +13,17 @@ const checkPreview = async html=>{
  const results=[]
  for(const w of [900,360]){
  frame.style.width=w+'px';await sleep(100)
+ const requests=[...doc.querySelectorAll('fieldset button')]
+ if(requests.length!==3)throw Error('reader controls')
+ for(const request of [0,1,2,0]){
+    const index=el('input').value
+    requests[request].click()
+    if(el('select').value!==(request?'groups@exposed':'prefix@exposed')||
+       el('nav [aria-current]')?.textContent!=='1'||el('input').value!==index||
+       doc.querySelectorAll('.pass').length!==(request?4:2)||
+       el('fieldset [aria-pressed=true]')!==requests[request]||
+       doc.documentElement.scrollWidth>w)throw Error('reader request '+request+' '+el('#status').textContent)
+ }
  for(const opt of el('select').options){
  const productPanel=el('#product')
  const products=[...productPanel.querySelectorAll('tbody tr')]
@@ -26,6 +37,7 @@ const checkPreview = async html=>{
  if(productPanel.scrollWidth>productPanel.clientWidth+1)throw Error('product overflow')
  const prior=[el('[aria-current]').textContent,el('input').value]
  el('select').value=opt.value;el('select').dispatchEvent(new Event('change'))
+ if(el('fieldset [aria-pressed=true]'))throw Error('stale reader')
  if(el('[aria-current]').textContent!==prior[0]||el('input').value!==prior[1])throw Error('cursor moved')
  const saved=opt.value==='prefix@exposed'
  const axes=saved||opt.value==='axes@measured'

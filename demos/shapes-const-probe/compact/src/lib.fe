@@ -4312,6 +4312,18 @@ const fn prefix_launch(_ reader: Demand, _ words: u32, _ ns: [u32;4]) -> browser
     browser_plan::grid_plan(PREFIX_ID,word,axes.first,axes.second)
 }
 
+// A request selects a checked physical witness. The view must find the
+// same command and schedule in the completed device receipts.
+const SHORT_PREFIX: browser_plan::Plan = prefix_launch(SNAPSHOT,browser_plan::N-1,PREFIX_NS)
+pub fn reader_receipt(_ request: u32) uses (log: mut std::wasm::Log) {
+    assert(request < 3)
+    let plan = if request == 0 { PREFIX_LAUNCH }
+        else if request == 1 { GROUP_VISIBLE }
+        else { SHORT_PREFIX }
+    std::wasm::log_u64(plan.command as u64)
+    std::wasm::log_u64(plan.word as u64)
+}
+
 const PREFIX_INDEX: usize = choose_prefix(SNAPSHOT,65536,PREFIX_NS)
 
 #[test]
