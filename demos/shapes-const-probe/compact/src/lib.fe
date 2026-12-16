@@ -491,7 +491,8 @@ const fn observed_path<const N: usize>(_ depth: u32, _ fallback: u32, _ rows: [[
             word = word >> 3
         }
         assert(total == depth && depth > 0)
-        measured_offer(rows[i][1])
+        let ns = rows[i][1]
+        measured_offer(ns)
     })
     if index == N { fallback } else { rows[index][0] }
 }

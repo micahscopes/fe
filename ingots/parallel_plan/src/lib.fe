@@ -182,22 +182,20 @@ impl<const N: usize> Objective for Profile<N> {
 // A local binary transform of depth d needs 2^d elements. Division
 // avoids shifting by the word size. Equal scores retain the smaller cut.
 const fn best_cut(_ layers: usize, _ capacity: usize) -> usize uses (objective: Objective) {
-    var best: usize = 0
-    var best_score: u64 = 0
-    var depth: usize = 1
+    var count: usize = 0
     var available = capacity
-    while depth <= layers && available >= 2 {
+    while count < layers && available >= 2 {
         available = available / 2
+        count += 1
+    }
+    let index = cheapest(count, |i: usize| {
+        let depth = i + 1
         if layers % depth == 0 {
             let score = objective.score(depth, layers / depth)
-            if score != 0 && (best == 0 || score < best_score) {
-                best_score = score
-                best = depth
-            }
-        }
-        depth += 1
-    }
-    best
+            Score { feasible: score != 0, work: score }
+        } else { Score { feasible: false, work: 0 } }
+    })
+    if index == count { 0 } else { index + 1 }
 }
 
 pub const fn fusion_depth(_ layers: usize, _ capacity: usize) -> usize {
@@ -234,6 +232,7 @@ pub const fn profiled_depth<const N: usize>(
 const SAMPLE_NS: [u32; 4] = [63439, 48130, 0, 82875]
 const DEVICE_ONLY: usize = profiled_depth<4>(16, SAMPLE_NS, 0)
 const READBACK: usize = profiled_depth<4>(16, SAMPLE_NS, 3000000)
+static_assert(DEVICE_ONLY == 2 && READBACK == 4)
 
 #[test]
 fn device_profile() {
