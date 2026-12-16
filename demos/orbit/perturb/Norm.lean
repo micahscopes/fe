@@ -71,3 +71,29 @@ theorem rescale (radius : Nat) : radius ≤ (radius / 8192 + 1) * 8192 := by
 #print axioms outward
 #print axioms rescale
 end Orbit.Preview
+
+namespace Orbit.Preview
+
+-- In Q26, squaring changes the unit to Q52. Each high product
+-- is a Q20 value. The rounded margin encloses both thresholds.
+theorem squareMargin (d : Nat) (h : d ≤ 2^26) :
+    4 * 2^26 * d + d*d ≤ ((5*d+63)/64) * 2^32 := by
+  have bound := Nat.mul_le_mul_right d h
+  omega
+
+-- Two products each lose their low 32 bits.
+theorem highSum (x y : Nat) :
+    (x/2^32 + y/2^32)*2^32 ≤ x+y ∧
+    x+y < (x/2^32 + y/2^32 + 2)*2^32 := by
+  omega
+
+-- Outward projection at Q60. hi is the top word of the radius.
+theorem highRadius (hi lo : Nat) (h : lo < 2^32) :
+    hi*2^32 + lo < (hi/4+1)*2^34 ∧
+    hi*2^32 + lo < (hi/32768+1)*2^47 := by
+  omega
+
+#print axioms squareMargin
+#print axioms highSum
+#print axioms highRadius
+end Orbit.Preview

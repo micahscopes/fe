@@ -1377,6 +1377,50 @@ fn grid_component(_ x: u32, _ side: u32, _ zoom: u32, _ shift: u32) -> Real {
     component(limbs[0],limbs[1],limbs[2],limbs[3] | sign)
 }
 
+fn grid_delta(_ i: u32, _ side: u32, _ zoom: u32, _ shift: u32) -> Complex {
+    Complex {
+        re: grid_component(i%side,side,zoom,shift),
+        im: grid_component(i/side,side,zoom,shift).negated(),
+    }
+}
+
+// Reconstruct one unresolved preview sample on the original lattice.
+// Direct Q96 iteration uses the same outward norm as the GPU control.
+// No second pipeline or full-frame precision upgrade is required.
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn explorer_retry(_ side: u32, _ steps: u32, _ zoom: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32, _ i: u32,
+) -> u32 {
+    let shift = grid_shift(side,zoom)
+    assert(i < side*side && steps > 0 && steps <= 8192)
+    let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h) }
+    let point = match anchor.fixed().plus(grid_delta(i,side,zoom,shift).fixed()) {
+        Option::Some(value) => value,
+        Option::None => return PENDING,
+    }
+    var z = OrbitCenter<Magnitude>::zero()
+    var radius = words::zero<Magnitude>()
+    var k: u32 = 0
+    while k < steps {
+        let (next,local) = match square_plus_anchor<Magnitude,LimbMul32>(z,point) {
+            Option::Some(value) => value,
+            Option::None => return PENDING,
+        }
+        radius = match grow_disk<Magnitude,LimbMul32>(norm_upper(z),radius,local) {
+            Option::Some(value) => value,
+            Option::None => return PENDING,
+        }
+        k += 1
+        match classify_disk<Magnitude,LimbMul32>(next,radius) {
+            Option::Some(Decision::Continue) => { z = next }
+            Option::Some(Decision::Escape) => return k,
+            _ => return PENDING,
+        }
+    }
+    0
+}
+
 #[cfg(target = "gpu")]
 pub fn explorer_pixels() uses (
     at: std::gpu::Invocation, src: std::gpu::ReadBuffer<0,u32>,
@@ -1397,10 +1441,7 @@ pub fn explorer_pixels() uses (
     let lane = at.global_x()
     if lane < count {
         let i = first+lane
-        let delta = Complex {
-            re: grid_component(i%side,side,zoom,shift),
-            im: grid_component(i/side,side,zoom,shift).negated(),
-        }
+        let delta = grid_delta(i,side,zoom,shift)
         dst.store(lane as usize, follow_packet<LimbMul32,true>(delta.fixed(),steps))
     }
 }
@@ -1470,10 +1511,7 @@ pub fn explorer_slice() uses (
         }
     }
     let i = first+lane
-    let delta = Complex {
-        re: grid_component(i%side,side,zoom,shift),
-        im: grid_component(i/side,side,zoom,shift).negated(),
-    }
+    let delta = grid_delta(i,side,zoom,shift)
     let saved = OrbitCenter { re: Fixed { bits: re }, im: Fixed { bits: im } }
     let (result,d,r) = advance_packet<LimbMul32,true>(delta.fixed(),start,stop,saved,radius)
     dst.store(k,result)
@@ -1615,22 +1653,28 @@ fn preview_count(_ point: OrbitCenter<Magnitude>, _ steps: u32) -> u32 {
     var y: [u32;8] = [0;8]
     var hi: u32 = 0
     var lo: u32 = 0
-    var coarse = false
+    var scale: u32 = 0
     var i: u32 = 0
     while i <= steps {
         let p = preview_abs(x)
         let q = preview_abs(y)
-        if p > 16387 || q > 16387 { return i }
+        // Q86, Q73 and Q60 all keep the radius below one.
+        // In Q60 the high word has 28 fractional bits. Round it
+        // outward to Q13 and charge two more units for projection.
+        let error = if scale == 2 { (hi >> 15)+1 } else { 1 }
+        let outer = 16386+error
+        let inner = 16382-error
+        if p > outer || q > outer { return i }
         let square = p*p+q*q
-        // The Q13 projection costs less than sqrt(2) grid units.
-        // The disk radius stays below 2^-13, hence 3 units suffice.
-        if square > 16387*16387 { return i }
-        if square > 16381*16381 {
-            if coarse && hi >= 32768 { return PENDING }
-            // Recheck only the narrow band at Q26. Each component
-            // loses < 1 unit and the disk adds < 1. The sum of high
-            // squares drops < 2 Q20 units. (2 ± 3/2^26)^2 differs
-            // from 4 by < 1 Q20 unit.
+        if square > outer*outer { return i }
+        if square > inner*inner {
+            // Recheck in Q26. With projection included, the norm
+            // error is below d units. For d <= 2^26 the squared
+            // thresholds differ from 4 by at most 5*d/64 Q20 units.
+            // Summing the two high products drops < 2 Q20 units.
+            let d = 3 + (if scale == 2 { hi >> 2 } else if scale == 1 { hi >> 15 } else { 0 })
+            if d > 67108864 { return PENDING }
+            let margin = (5*d+63) >> 6
             let xx = (x[7] << 26) | (x[6] << 13) | x[5]
             let yy = (y[7] << 26) | (y[6] << 13) | y[5]
             let zero: u32 = 0
@@ -1638,20 +1682,21 @@ fn preview_count(_ point: OrbitCenter<Magnitude>, _ steps: u32) -> u32 {
             let ay = if yy >= SIGN { zero.wrapping_sub(yy) } else { yy }
             let (sx,_) = LimbMul32::mul_wide(ax,ax)
             let (sy,_) = LimbMul32::mul_wide(ay,ay)
-            if sx+sy > 4194304 { return i }
-            if sx+sy > 4194304-3 { return PENDING }
+            if sx+sy >= 4194304+margin { return i }
+            if sx+sy+2+margin > 4194304 { return PENDING }
         }
         if i == steps { return 0 }
-        // Round the radius outward once from Q86 to Q73 before
-        // multiplying by the growth factor. The +2 charge still covers
+        // Compute the factor before rescaling. At either transition
+        // the rounded radius is still below one Q13 unit.
+        let factor = 2*norm_q13(p+1,q+1)+error
+        // Round outward by 13 bits. The +2 charge still covers
         // a discarded tail and at least one Q86 unit of local error.
-        if !coarse && hi >= 0x02000000 {
+        if scale < 2 && hi >= 0x02000000 {
             let bottom = (lo >> 13) | (hi << 19)
             lo = bottom.wrapping_add(1)
             hi = (hi >> 13) + (if lo < bottom { 1 } else { 0 })
-            coarse = true
+            scale += 1
         }
-        let factor = 2*norm_q13(p+1,q+1)+1
         let (mid,low) = LimbMul32::mul_wide(lo,factor)
         let (top,high) = LimbMul32::mul_wide(hi,factor)
         let middle = high.wrapping_add(mid)
@@ -1691,10 +1736,7 @@ pub fn explorer_preview() uses (
     let lane = at.global_x()
     if lane < count {
         let i = first+lane
-        let delta = Complex {
-            re: grid_component(i%side,side,zoom,shift),
-            im: grid_component(i/side,side,zoom,shift).negated(),
-        }
+        let delta = grid_delta(i,side,zoom,shift)
         let result = match header.anchor.fixed().plus(delta.fixed()) {
             Option::Some(point) => preview_count(point,frame.budget),
             Option::None => PENDING,

@@ -272,6 +272,35 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
             return {first,counts,windows,prefix,buildMs:sent-start,dispatchMs:performance.now()-sent}
         }finally{close()}
     }
+    // The generated preview has no reference edges. A suspended retry
+    // must keep the same camera, absolute grid index and epoch.
+    async function resolvedPreview(view,epoch,current,{onRetry=()=>{},...options}={}){
+        const request=[...view]
+        const result=await explorer(request,0,epoch,current,options)
+        const {counts,first}=result
+        const start=performance.now()
+        let retries=0,last=start
+        const check=()=>{if(current()!==epoch)throw Error('Superseded')}
+        for(let i=0;i<counts.length;i++){
+            if(counts[i]===0xffffffff){
+                check()
+                if(performance.now()-last>=8){
+                    await new Promise(resolve=>setTimeout(resolve,0))
+                    check()
+                    last=performance.now()
+                }
+                const index=first+i
+                onRetry(index)
+                check()
+                counts[i]=fe.explorer_retry(...request,index)
+                retries++
+                if(counts[i]===0xffffffff)throw Error('Unresolved explorer pixel '+index)
+            }
+            if(counts[i]>request[1])throw Error('Invalid explorer count at '+(first+i))
+        }
+        check()
+        return {...result,retries,retryMs:performance.now()-start}
+    }
     async function frame(view, maxPrefix=Infinity, progress=()=>{},epoch=1n,current=()=>epoch) {
         const request = [...view]
         const [width,height,budget] = request
@@ -322,6 +351,6 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
         fe.orbit_focus(...view,index)
         return packet
     }
-    return {...(port.explorer_frame?{explorer}:{frame,submit}),transition,focus,level,move,band,prepare,close,
+    return {...(port.explorer_frame?{explorer,resolvedPreview}:{frame,submit}),transition,focus,level,move,band,prepare,close,
         vendor:adapter.info.vendor,architecture:adapter.info.architecture}
 }

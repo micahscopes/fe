@@ -59,7 +59,31 @@ try{
                     }
                 }
                 if(unresolved||pending>Math.floor(side*side/1000))throw Error('incomplete coverage '+side)
-                runs.push({side,checked,pending,unresolved,fast:fast.dispatchMs,exact:exact.dispatchMs,windows:exact.windows})
+                const indices=[]
+                const resolved=await orbit.resolvedPreview(request,1n,()=>1n,{limit:side*side,onRetry:i=>indices.push(i)})
+                if(resolved.retries!==pending||indices.length!==pending||new Set(indices).size!==pending||
+                    indices.some(i=>fast.counts[i]!==0xffffffff)||resolved.counts.some((x,i)=>x!==exact.counts[i]))
+                    throw Error('incorrect sparse repair')
+                if(indices.length){
+                    const first=indices[0]
+                    const single=await orbit.resolvedPreview(request,1n,()=>1n,{first,length:1})
+                    if(single.counts[0]!==exact.counts[first]||single.retries!==1)throw Error('wrong retry origin')
+                    let epoch=1n
+                    try{
+                        await orbit.resolvedPreview(request,epoch,()=>epoch,{first,length:1,onRetry:()=>epoch++})
+                        throw Error('stale retry published')
+                    }catch(e){if(e.message!=='Superseded')throw e}
+                }
+                const warm=[]
+                for(let j=0;j<3;j++){
+                    const begin=performance.now()
+                    const again=await orbit.resolvedPreview(request,1n,()=>1n,{limit:side*side})
+                    const ms=performance.now()-begin
+                    if(again.retries!==pending||again.counts.some((x,i)=>x!==exact.counts[i]))throw Error('unstable replay')
+                    warm.push({ms,retryMs:again.retryMs})
+                }
+                runs.push({side,checked,pending,unresolved,fast:fast.dispatchMs,exact:exact.dispatchMs,windows:exact.windows,
+                    indices,retryMs:resolved.retryMs,completeMs:resolved.buildMs+resolved.dispatchMs+resolved.retryMs,warm})
             }
         }finally{control.close()}
         return runs
