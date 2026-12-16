@@ -27,6 +27,19 @@ impl ReadBuffer<0, u32> for Wire {
     fn len(self) -> usize { self.written }
 }
 
+// Any payload access through this buffer aborts the test.
+struct RefusePayload {}
+impl ReadBuffer<0, u32> for RefusePayload {
+    fn load(self, _ index: usize) -> u32 {
+        assert(false)
+        0
+    }
+    fn len(self) -> usize {
+        assert(false)
+        0
+    }
+}
+
 struct Paths {
     start: [u32; 9],
     width: [usize; 9],
@@ -79,6 +92,23 @@ impl Paths {
             if self.start[i] != other.start[i] || self.width[i] != other.width[i] {
                 return false
             }
+        }
+        true
+    }
+
+    fn complete(self, _ total: usize) -> bool {
+        if total > 9 || self.count > 9 { return false }
+        var seen: [bool; 9] = [false; 9]
+        for i in 0..self.count {
+            if self.width[i] == 0 { return false }
+            for j in 0..self.width[i] {
+                let at = (self.start[i] as usize) + j
+                if at >= total || seen[at] { return false }
+                seen[at] = true
+            }
+        }
+        for i in 0..total {
+            if !seen[i] { return false }
         }
         true
     }
@@ -157,6 +187,7 @@ impl Derive<trait Trace> for TracedRecord {
 
 struct Renamed { center: Complex, defect: u32 }
 struct Moved { defect: u32, center: Complex }
+struct MovedRenamed { defect: u32, center: Complex }
 struct Swapped { im: Real, re: Real }
 struct Inverted { center: Swapped, defect: u32 }
 
@@ -165,16 +196,56 @@ impl Anchor for Swapped { type Root = Complex }
 impl Anchor for Edge { type Root = Edge }
 impl Anchor for Renamed { type Root = Edge }
 impl Anchor for Moved { type Root = Edge }
+impl Anchor for MovedRenamed { type Root = Edge }
 impl Anchor for Inverted { type Root = Edge }
 impl Trace for Complex with (TracedRecord)
 impl Trace for Swapped with (TracedRecord)
 impl Trace for Edge with (TracedRecord)
 impl Trace for Renamed with (TracedRecord)
 impl Trace for Moved with (TracedRecord)
+impl Trace for MovedRenamed with (TracedRecord)
 impl Trace for Inverted with (TracedRecord)
 
 static_assert(Edge::SIZE == Edge::WORDS && Edge::SIZE == 9)
 static_assert(Renamed::SIZE == Edge::SIZE && Moved::SIZE == Edge::SIZE && Inverted::SIZE == Edge::SIZE)
+static_assert(MovedRenamed::SIZE == Edge::SIZE)
+
+// A checked pair token produced by comparing the runtime path descriptors of
+// two independently generated Trace endpoints on one shared marker anchor.
+// This is a runtime check, not a compile-time guarantee, and outer nominal
+// names are not compared.
+struct OrderedPair<A, B> { leaves: usize }
+
+impl<A: Trace, B: Trace> OrderedPair<A, B> {
+    fn count(self) -> usize { self.leaves }
+
+    fn read(self, _ at: usize) -> (A, B) uses (src: ReadBuffer<0, u32>) {
+        let left = A::read(at)
+        let right = B::read(at)
+        (left, right)
+    }
+}
+
+fn ordered_pair<A: Trace, B: Trace + Anchor<Root = A::Root>>(
+    _ marker: A::Root,
+) -> Option<OrderedPair<A, B>> {
+    if A::SIZE != B::SIZE { return Option::None }
+    let left = A::paths(marker)
+    let right = B::paths(marker)
+    if left.count != right.count { return Option::None }
+    if !left.complete(A::SIZE) || !right.complete(B::SIZE) { return Option::None }
+    if !left.agrees(right) { return Option::None }
+    Option::Some(OrderedPair<A, B> { leaves: left.count })
+}
+
+fn read_ordered_pair<A: Trace, B: Trace + Anchor<Root = A::Root>>(
+    _ marker: A::Root, _ at: usize,
+) -> Option<(A, B)> uses (src: ReadBuffer<0, u32>) {
+    match ordered_pair<A, B>(marker) {
+        Option::Some(paired) => Option::Some(paired.read(at)),
+        Option::None => Option::None,
+    }
+}
 
 #[test]
 fn ordered_leaf_paths() uses (log: mut Log) {
@@ -227,5 +298,99 @@ fn ordered_leaf_wire() uses (log: mut Log) {
         assert(wire.words[i] == expected[i])
         assert(traced.words[i] == expected[i])
         log_u64(wire.words[i] as u64)
+    }
+}
+
+#[test]
+fn ordered_pair_paths() {
+    var markers = Wire::empty()
+    for i in 0..Edge::WORDS { markers.log_u64(value: i.downcast().unwrap()) }
+    let root = with (ReadBuffer<0, u32> = markers) { Edge::take(0) }
+    let same = ordered_pair<Edge, Edge>(root)
+    match same {
+        Option::Some(paired) => assert(paired.count() == 3),
+        Option::None => assert(false),
+    }
+    let renamed = ordered_pair<Edge, Renamed>(root)
+    match renamed {
+        Option::Some(paired) => assert(paired.count() == 3),
+        Option::None => assert(false),
+    }
+    let moved = ordered_pair<Edge, Moved>(root)
+    assert(moved.is_none())
+    let inverted = ordered_pair<Edge, Inverted>(root)
+    assert(inverted.is_none())
+    let swapped = ordered_pair<Complex, Swapped>(root.center)
+    assert(swapped.is_none())
+    let reordered = ordered_pair<Moved, MovedRenamed>(root)
+    match reordered {
+        Option::Some(paired) => assert(paired.count() == 3),
+        Option::None => assert(false),
+    }
+}
+
+#[test]
+fn ordered_pair_read() {
+    var markers = Wire::empty()
+    for i in 0..Edge::WORDS { markers.log_u64(value: i.downcast().unwrap()) }
+    let root = with (ReadBuffer<0, u32> = markers) { Edge::take(0) }
+    let refuse = RefusePayload {}
+    let moved = with (ReadBuffer<0, u32> = refuse) {
+        read_ordered_pair<Edge, Moved>(root, 0)
+    }
+    assert(moved.is_none())
+    let inverted = with (ReadBuffer<0, u32> = refuse) {
+        read_ordered_pair<Edge, Inverted>(root, 0)
+    }
+    assert(inverted.is_none())
+    let moved_producer = with (ReadBuffer<0, u32> = refuse) {
+        read_ordered_pair<Moved, Edge>(root, 0)
+    }
+    assert(moved_producer.is_none())
+    let inverted_producer = with (ReadBuffer<0, u32> = refuse) {
+        read_ordered_pair<Inverted, Edge>(root, 0)
+    }
+    assert(inverted_producer.is_none())
+    let swapped = with (ReadBuffer<0, u32> = refuse) {
+        read_ordered_pair<Complex, Swapped>(root.center, 0)
+    }
+    assert(swapped.is_none())
+    let edge = Edge {
+        center: Complex {
+            re: Real::from_scaled(false, [11, 12, 13, 14]).unwrap(),
+            im: Real::from_scaled(true, [21, 22, 23, 24]).unwrap(),
+        },
+        defect: 31,
+    }
+    var wire = Wire::empty()
+    with (Log = mut wire) { edge.put() }
+    let accepted = with (ReadBuffer<0, u32> = wire) {
+        read_ordered_pair<Edge, Renamed>(root, 0)
+    }
+    match accepted {
+        Option::Some((left, right)) => {
+            assert(left.defect == 31 && right.defect == 31)
+            assert(ingot::equal_real(left.center.re, edge.center.re))
+            assert(ingot::equal_real(left.center.im, edge.center.im))
+            assert(ingot::equal_real(right.center.re, edge.center.re))
+            assert(ingot::equal_real(right.center.im, edge.center.im))
+        }
+        Option::None => assert(false),
+    }
+    var moved_wire = Wire::empty()
+    with (Log = mut moved_wire) { Moved { defect: 31, center: edge.center }.write() }
+    assert(moved_wire.written == Edge::WORDS && moved_wire.words[0] == 31)
+    let reordered = with (ReadBuffer<0, u32> = moved_wire) {
+        read_ordered_pair<Moved, MovedRenamed>(root, 0)
+    }
+    match reordered {
+        Option::Some((left, right)) => {
+            assert(left.defect == 31 && right.defect == 31)
+            assert(ingot::equal_real(left.center.re, edge.center.re))
+            assert(ingot::equal_real(left.center.im, edge.center.im))
+            assert(ingot::equal_real(right.center.re, edge.center.re))
+            assert(ingot::equal_real(right.center.im, edge.center.im))
+        }
+        Option::None => assert(false),
     }
 }
