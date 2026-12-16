@@ -764,3 +764,36 @@ fn regroup_ties() {
     assert(left.left.right.variant == 2 && right.right.left.variant == 2)
     assert(left.right.variant == 2 && right.right.right.variant == 2)
 }
+
+/// Keep one cheapest witness per distinguishable exit. For each slot,
+/// all candidates must admit the same continuations at the same prices.
+/// Include any future-visible resource difference in the slot identity.
+/// Supply an infeasible witness per slot. Ties keep the earliest candidate.
+pub const fn by_exit<const N: usize, T: Ranked, F: Fn(usize) -> (usize, T)>(
+    _ empty: [T; N], _ count: usize, _ candidate: F,
+) -> [T; N] uses F::E {
+    var best = empty
+    var i: usize = 0
+    while i < count {
+        let (slot, value) = candidate(i)
+        assert(slot < N)
+        if value.improves(best[slot]) { best[slot] = value }
+        i += 1
+    }
+    best
+}
+
+#[test]
+fn exit_witnesses() {
+    let dead = Plan::absent()
+    let a = Plan { variant: 1, depth: 1, words: 4, cost: 0 }
+    let b = Plan { variant: 2, depth: 1, words: 4, cost: 0 }
+    let c = Plan { variant: 3, depth: 1, words: 4, cost: 9 }
+    let candidates: [(usize, Plan); 5] = [(0, c), (1, c), (0, a), (0, b), (2, dead)]
+    let result = by_exit([dead; 3], 5, |i: usize| { candidates[i] })
+    assert(result[0].variant == 1 && result[0].cost == 0)
+    assert(result[1].variant == 3 && result[1].cost == 9)
+    assert(result[2].words == 0)
+    let empty = by_exit([dead; 1], 0, |i: usize| { candidates[i] })
+    assert(empty[0].words == 0)
+}

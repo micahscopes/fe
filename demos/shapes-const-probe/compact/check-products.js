@@ -1,8 +1,9 @@
-// Diagnostic fixture for the three CTFE representation choices.
+// Diagnostic fixture for the four CTFE representation choices.
 // Cross a workgroup boundary and keep the last 63 lanes inactive.
-async function checkProducts(shaders, baseline=null) {
+async function checkProducts(shaders, baseline=null, rounds=baseline?10:0) {
+    if(!Number.isSafeInteger(rounds)||rounds<0)throw Error('invalid measurement count')
     const adapter = await navigator.gpu.requestAdapter()
-    const device = await adapter.requestDevice({requiredFeatures:baseline?['timestamp-query']:[]})
+    const device = await adapter.requestDevice({requiredFeatures:rounds?['timestamp-query']:[]})
     const {vendor, architecture} = adapter.info
     const n = 65 * 16, poison = 0xdeadbeef
     const a = Uint32Array.from({length:n}, (_,i)=>Math.imul(i,2654435761))
@@ -26,10 +27,11 @@ async function checkProducts(shaders, baseline=null) {
     const results={}
     try {
         const left=data(a),right=data(b)
-        const names=['poly_cc','poly_mc','poly_mm']
+        const names=['poly_cc','poly_mc','poly_cm','poly_mm']
         const runs=[]
         for(const name of names) {
           for(const [variant,source] of baseline ? [['before',baseline],['after',shaders]] : [['after',shaders]]) {
+            if(variant==='before' && name==='poly_cm' && !source[name])continue
             const key=variant+'_'+name
 
             const module=device.createShaderModule({code:source[name]})
@@ -41,8 +43,8 @@ async function checkProducts(shaders, baseline=null) {
             const dst=data(new Uint32Array(n+1).fill(poison)),status=data(new Uint32Array(1))
             const read=device.createBuffer({size:4*(n+2)+16,usage:U.COPY_DST|U.MAP_READ})
             const bindings=[group(0,[left,dst,right]),group(1,[status])]
-            const query=baseline?device.createQuerySet({type:'timestamp',count:2}):null
-            const times=baseline?device.createBuffer({size:16,usage:U.QUERY_RESOLVE|U.COPY_SRC}):null
+            const query=rounds?device.createQuerySet({type:'timestamp',count:2}):null
+            const times=rounds?device.createBuffer({size:16,usage:U.QUERY_RESOLVE|U.COPY_SRC}):null
             const rec={products:n/16,coefficients:n,ns:[],ms:[]}
             results[key]=rec
             runs.push(async round=>{
@@ -82,7 +84,7 @@ async function checkProducts(shaders, baseline=null) {
             })
           }
         }
-        for(let round=0;round<=(baseline?10:0);round++)
+        for(let round=0;round<=rounds;round++)
             for(const run of round%2 ? [...runs].reverse() : runs) await run(round)
         return {vendor,architecture,results}
     } finally { device.destroy() }

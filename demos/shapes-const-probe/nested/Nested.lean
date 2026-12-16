@@ -160,3 +160,27 @@ theorem regroup (budget : Nat) (x y z : Usage) :
 end Nested
 
 #print axioms Nested.regroup
+
+/-- If two candidates expose the same exit then the continuation must
+    see the same availability and cost. It may distinguish different
+    exits. Keeping a minimum at each reachable exit preserves the set
+    of feasible work limits, including when every continuation is absent. -/
+theorem Nested.byExit {Candidate Exit : Type}
+    (allowed : Candidate → Prop) (slot : Candidate → Exit)
+    (price : Candidate → Nat) (suffix : Exit → Option Nat)
+    (chosen : Exit → Option Candidate)
+    (optimal : ∀ x, allowed x →
+      ∃ y, chosen (slot x) = some y ∧ allowed y ∧ slot y = slot x ∧ price y ≤ price x)
+    (limit : Nat) :
+    (∃ x n, allowed x ∧ suffix (slot x) = some n ∧ price x + n ≤ limit) ↔
+    (∃ s y n, chosen s = some y ∧ allowed y ∧ slot y = s ∧
+      suffix s = some n ∧ price y + n ≤ limit) := by
+  constructor
+  · rintro ⟨x, n, ok, next, fits⟩
+    obtain ⟨y, picked, valid, same, cheaper⟩ := optimal x ok
+    exact ⟨slot x, y, n, picked, valid, same, next, Nat.le_trans
+      (Nat.add_le_add_right cheaper n) fits⟩
+  · rintro ⟨s, y, n, _, valid, rfl, next, fits⟩
+    exact ⟨y, n, valid, next, fits⟩
+
+#print axioms Nested.byExit

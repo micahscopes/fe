@@ -1,4 +1,4 @@
-use parallel_plan::{Ranked, Score, minimum, cheapest, measured_offer}
+use parallel_plan::{Resident, Offer, Joint, pair_in, by_exit, Ranked, Score, minimum, cheapest, measured_offer}
 use arithmetic::{priced, Product, Select}
 use structure::MulWide32
 use core::meta::{Code, Generate, Item, Ident, Expr, append, ident_of}
@@ -1473,6 +1473,7 @@ impl Generate for Family {
         }
         let mm = stage_entry(ident_of(b"poly_mm"), quote { product_batch<{ MM[0] }, { MM[1] }, { MM[2] }>() })
         let mc = stage_entry(ident_of(b"poly_mc"), quote { product_batch<{ MC[0] }, { MC[1] }, { MC[2] }>() })
+        let cm = stage_entry(ident_of(b"poly_cm"), quote { product_batch<{ CM[0] }, { CM[1] }, { CM[2] }>() })
         let cc = stage_entry(ident_of(b"poly_cc"), quote { product_batch<{ CC[0] }, { CC[1] }, { CC[2] }>() })
         let split = stage_entry(ident_of(b"split16"), quote { witnessed<{ TIE.path }, { TIE.single }, { TIE.pair }>(B) })
         let private = stage_entry(ident_of(b"private16"), quote { witnessed<{ PRIVATE.path }, { PRIVATE.single }, { PRIVATE.pair }>(B) })
@@ -1484,7 +1485,7 @@ impl Generate for Family {
         let guard = stage_entry(ident_of(b"guarded16"), quote { witnessed<{ GUARDED.cuts.path }, { GUARDED.cuts.single }, { GUARDED.cuts.pair }>(GUARDED_LAYERS) })
         let choices = append(guard, append(l16, r16))
         let checks = append(middle, append(append(split, private), append(kept, blocked)))
-        append(choices, append(checks, append(transforms, append(square, append(mm, append(mc, cc))))))
+        append(choices, append(checks, append(transforms, append(square, append(mm, append(mc, append(cm, cc)))))))
     }
 }
 
@@ -1575,6 +1576,7 @@ fn composition_preserves_cyclic_product() {
     }
     assert(same(run_product<{ MM[0] }, { MM[1] }, { MM[2] }>(a, b), want))
     assert(same(run_product<{ MC[0] }, { MC[1] }, { MC[2] }>(a, b), want))
+    assert(same(run_product<{ CM[0] }, { CM[1] }, { CM[2] }>(a, b), want))
     assert(same(run_product<{ CC[0] }, { CC[1] }, { CC[2] }>(a, b), want))
     let plans = [L, R, B]
     for i in 0..3 {
@@ -1636,9 +1638,80 @@ const fn modes(_ menu: [[u64; 3]; 2], _ selected: [u64; 3]) -> [u32; 3] {
     assert((mode == 2) == (plan[0] == 2 && plan[1] == 2))
     [plan[0].downcast_truncate(), plan[1].downcast_truncate(), mode.downcast_truncate()]
 }
-const MM: [u32; 3] = modes(EXPENSIVE, KEEP_MONT)
-const MC: [u32; 3] = modes(EXPENSIVE, KEEP_MIXED)
-const CC: [u32; 3] = modes(CHEAP, RECODE)
+// A spectrum carries its scale through planning. A pair occupies two
+// 16-word buffers. Prices are synthetic, conversion is charged in place.
+struct Spectrum { mode: u32, price: usize }
+impl core::Copy for Spectrum {}
+impl Resident for Spectrum {
+    const fn absent() -> Self { Spectrum { mode: 0, price: 0 } }
+    const fn offer(self) -> Offer {
+        Offer { words: if self.mode == 0 { 0 } else { 16 }, cost: self.price }
+    }
+}
+
+struct ProductRoute {
+    pair: Joint<Spectrum, Spectrum>,
+    output: u32,
+    score: Score,
+}
+impl core::Copy for ProductRoute {}
+impl Ranked for ProductRoute {
+    const fn improves(self, _ previous: Self) -> bool {
+        self.score.improves(previous.score)
+    }
+}
+const fn no_route() -> ProductRoute {
+    ProductRoute { pair: Joint<Spectrum, Spectrum>::absent(), output: 0, score: measured_offer(0) }
+}
+
+// Retain separate minima until the inverse can price the incoming scale.
+// A zero transition price in this profile marks an unavailable conversion.
+const fn product_routes(_ words: usize, _ convert: u64, _ left_mont: usize) -> [ProductRoute; 2] {
+    let left = [Spectrum { mode: 1, price: 4 }, Spectrum { mode: 2, price: left_mont }]
+    let right = [Spectrum { mode: 1, price: 5 }, Spectrum { mode: 2, price: 9 }]
+    by_exit([no_route(); 2], 4, |i: usize| {
+        let a = left[i / 2]
+        let b = right[i % 2]
+        let pair = pair_in(words, a, b)
+        let output: u32 = if a.mode == 2 && b.mode == 2 { 2 } else { 1 }
+        let edge: u64 = if a.mode == 1 && b.mode == 1 { convert } else { 1 }
+        let price: Option<u64> = pair.cost.downcast()
+        let cost = match price {
+            Option::Some(n) => n,
+            Option::None => {
+                assert(false)
+                0
+            },
+        }
+        let score = Score { feasible: pair.words != 0 && edge != 0, work: cost + edge }
+        ((output - 1) as usize, ProductRoute { pair, output, score })
+    })
+}
+
+const fn finish_product(_ routes: [ProductRoute; 2], _ back: u64) -> ProductRoute {
+    let (_, best) = minimum(2, no_route(), |i: usize| {
+        let r = routes[i]
+        let edge: u64 = if r.output == 1 { back } else { 2 }
+        let score = Score { feasible: r.score.feasible && edge != 0, work: r.score.work + 1 + edge }
+        ProductRoute { pair: r.pair, output: r.output, score }
+    })
+    best
+}
+
+const fn product_modes(_ plan: ProductRoute) -> [u32; 3] {
+    assert(plan.score.feasible)
+    [plan.pair.left.mode, plan.pair.right.mode, plan.output]
+}
+const STANDARD: [ProductRoute; 2] = product_routes(32, 10, 7)
+const MM: [u32; 3] = product_modes(finish_product(STANDARD, 10))
+const MC: [u32; 3] = product_modes(finish_product(STANDARD, 2))
+const CC: [u32; 3] = product_modes(finish_product(product_routes(32, 2, 7), 2))
+const CM: [u32; 3] = product_modes(finish_product(product_routes(32, 10, 11), 2))
+static_assert(MM[0] == 2 && MM[1] == 2 && MM[2] == 2)
+static_assert(MC[0] == 2 && MC[1] == 1 && MC[2] == 1)
+static_assert(CC[0] == 1 && CC[1] == 1 && CC[2] == 1)
+static_assert(CM[0] == 1 && CM[1] == 2 && CM[2] == 1)
+static_assert(!finish_product(product_routes(31, 10, 7), 10).score.feasible)
 
 fn run_product<const X: u32, const Y: u32, const Z: u32>(_ a: [K; 16], _ b: [K; 16]) -> [K; 16] {
     let x = spectrum<X>(a, L)
@@ -1679,6 +1752,11 @@ fn nested_cost_matches_flat_search() {
                 if convert != 0 && recode < best { best = recode }
             }
             assert(chosen[2] == best)
+            let typed = finish_product(product_routes(32, convert, 7), back)
+            let expected = modes(menu, chosen)
+            let actual = product_modes(typed)
+            assert(typed.score.work == best)
+            for i in 0..3 { assert(actual[i] == expected[i]) }
         }
     }
     let dead = join_work<2, 1, 1>([0, 2], [1], [[[1], [0]]])
