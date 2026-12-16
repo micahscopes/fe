@@ -4,6 +4,7 @@ use std::wasm::{Log, log_u64}
 use ingot::{leading_op, digit_slot, graph_value, WINNER, NativePlan, PRICE_B, PRICE_L, PRICE_R}
 use ingot::{COOPERATIVE_PLAN, COOPERATIVE_EXPOSED_PLAN, MEASURED_PLAN, EXPOSED_PLAN}
 use core::num::IntDowncast
+use ingot::{GROUP_PRIVATE_NAME, GROUP_VISIBLE_NAME, GROUP_PRIVATE_ID, GROUP_VISIBLE_ID, ACTIVE_PLAN, ACTIVE_FIRST}
 use ingot::{CACHED_PRIVATE_NAME, CACHED_VISIBLE_NAME, LOCAL_PRIVATE_NAME, LOCAL_VISIBLE_NAME, RTX_REPLAY_NAME}
 
 fn emit<const N: usize>(_ bytes: [u8; N]) uses (log: mut Log) {
@@ -332,6 +333,8 @@ pub fn page() -> u32 uses (log: mut Log) {
     emit(b"<h1>Follow a butterfly</h1>")
     emit(b"<p>Explore a 65,536-point number-theoretic transform. Each butterfly combines two weighted inputs into a sum and a difference.</p>")
     emit(b"<form hidden><label>Execution<select id='profile'>")
+    option(GROUP_PRIVATE_NAME, b"groups@measured", b"Active lanes")
+    option(GROUP_VISIBLE_NAME, b"groups@exposed", b"Active lanes + snapshot")
     option(CACHED_PRIVATE_NAME, b"cached@measured", b"Cooperative")
     option(CACHED_VISIBLE_NAME, b"cached@exposed", b"Cooperative + snapshot")
     option(LOCAL_PRIVATE_NAME, b"b65536@measured", b"Private")
@@ -345,7 +348,7 @@ pub fn page() -> u32 uses (log: mut Log) {
     emit(b"<aside>Use Left, Right, Home or End on a layer, or follow an input or output to its neighbor. Slot numbers start at zero. The exponent on each input gives the power of the transform root used as its weight.</aside>")
     product_panel()
     emit(b"</main>")
-    5
+    7
 }
 
 // Read the selected cover and its price from the same CTFE result.
@@ -379,14 +382,20 @@ fn row<const N: usize>(_ label: [u8; N], _ plan: NativePlan, _ encoding: u32, _ 
 fn compare(_ command: u32) uses (log: mut Log) {
     if command == 0xfffffffa { return }
     let replay = command == 0xfffffff6
+    let grouped = command == GROUP_PRIVATE_ID || command == GROUP_VISIBLE_ID
     emit(b"<details><summary>How Fe chose the passes</summary>")
-    if replay {
+    if grouped {
+        emit(b"<p>Fe prices a group of 32 lanes once when any lane needs a nonidentity weight. It searches the ways to nest 16 factors for each legal pass sequence. A snapshot leaves only three of nine sequences available.</p>")
+    } else if replay {
         emit(b"<p>Fe tried three ways to nest the same transform. Each row shows the cheapest pass sequence found for that shape using RTX 5090 prices.</p>")
     } else {
         emit(b"<p>Private passes keep values in one invocation. Cooperative passes can share them across a workgroup. A snapshot forces a break after layer 1 so its result can be read.</p>")
     }
     emit(b"<table><thead><tr><th>Plan</th><th>Layers per pass</th><th>Cost (ns)</th></tr></thead><tbody>")
-    if replay {
+    if grouped {
+        row(b"Active lanes", NativePlan { word: ACTIVE_PLAN.word, work: (ACTIVE_PLAN.work+500)/1000 }, 1, command == GROUP_PRIVATE_ID)
+        row(b"With snapshot", NativePlan { word: ACTIVE_FIRST.word, work: (ACTIVE_FIRST.work+500)/1000 }, 1, command == GROUP_VISIBLE_ID)
+    } else if replay {
         row(b"Bush", PRICE_B, 2, WINNER.tree == 0)
         row(b"Left", PRICE_L, 2, WINNER.tree == 1)
         row(b"Right", PRICE_R, 2, WINNER.tree == 2)

@@ -45,7 +45,7 @@ const commands=new Set()
 for(const [,entry] of controls){
     words.length=0
     const passes=fe[entry](0,-1,0,0xdeadbeef)>>>0
-    if(!passes||passes>16||words.length!==3||(fe.shader_pair(words[0])>>>0)>1||
+    if(!passes||passes>16||words.length!==3||(fe.shader_pair(words[0])>>>0)>3||
         commands.has(words[0]))throw Error('Invalid profile '+entry)
     commands.add(words[0])
 }
@@ -54,6 +54,30 @@ if(![1,2,4].includes(tiles))throw Error('Unsupported cooperative layout')
 const cached=artifact(tiles===1?'cached.wgsl':'cached'+tiles+'.wgsl').toString()
 if(!cached.includes('@workgroup_size('+64*tiles+')'))throw Error('Wrong tile shader')
 const inputs={base:artifact('b65536.wgsl').toString(),cached,winner:artifact('win65536.wgsl').toString(),tile:artifact('cachedWin.wgsl').toString(),wasm:bytes.toString('base64')}
+for(const key of ['active_private','active_visible']){
+    inputs[key]=artifact(key+'.wgsl').toString()
+    inputs[key+'_round']=artifact(key+'_round.wgsl').toString()
+    // Equal pass widths do not imply equal trees. Check the complete
+    // private layer table and its cooperative projection before packing.
+    const pair=key==='active_private'?2:3
+    const command=[...commands].find(id=>fe.shader_pair(id)===pair)
+    const stage=inputs[key].split('\n').find(line=>line.includes('dispatch(array<Layer, 16>('))
+    const layers=[...(stage||'').matchAll(/Layer\((\d+)u, (\d+)u, (\d+)u, (\d+)u\)/g)]
+    const schedule=Number(stage?.match(/, (\d+)u\);$/)?.[1])
+    const tables=[...inputs[key+'_round'].matchAll(/array<u32, 16>\(([^)]*)\)/g)]
+    const masks=tables[0]?.[1].split(', ').map(x=>Number(x.slice(0,-1)))
+    if(!command||!schedule||layers.length!==16||tables.length!==1||masks.length!==16)
+        throw Error('Incomplete profile '+key)
+    for(let i=0;i<16;i++){
+        const [prefix,suffix,before,after]=layers[i].slice(1).map(Number)
+        const field=n=>fe.graph_word(command,schedule,i,0,n)>>>0
+        if(prefix!==2**i||suffix!==2**(16-i)||before!==field(11)||after!==field(12)||
+            masks[i]!==prefix-before+(suffix-after)*prefix)
+            throw Error('Stale association for '+key+' at layer '+i)
+    }
+    if(!inputs[key+'_round'].includes('@workgroup_size('+64*tiles+')'))
+        throw Error('Wrong cooperative layout for '+key)
+}
 // The Wasm planner and the GPU specialization must name the same winner.
 // Compare the complete shader, permitting only the generated function name.
 const index=fe.product_choice()

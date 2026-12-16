@@ -107,7 +107,8 @@ async function runProfiles(assets,options) {
         const setup={}
         words=[]
         let pending=fe.pipeline_batch()>>>0
-        const sources=[assets.base,assets.cached,assets.winner,assets.tile]
+        const sources=[assets.base,assets.cached,assets.winner,assets.tile,
+            assets.active_private,assets.active_private_round,assets.active_visible,assets.active_visible_round]
         const compiled=[], requests=[]
         if(!pending||words.length!==3*sources.length)throw Error('Incomplete pipeline batch.')
         for(let i=0;i<words.length;i+=3){
@@ -129,7 +130,7 @@ async function runProfiles(assets,options) {
         live()
         const rejection=replies.find(r=>r.status==='rejected')
         if(rejection)throw rejection.reason
-        if(pending!==16)throw Error('Invalid pipeline completion.')
+        if(pending!==(1<<sources.length))throw Error('Invalid pipeline completion.')
         const profiles=new Map()
         for(const option of options){
             const entry=fe[option.dataset.entry]
@@ -327,7 +328,7 @@ async function runProfiles(assets,options) {
                         if(buffer===params&&!offset&&bytes===size&&value===1)role=2
                         if(buffer===second&&offset===size&&bytes===4&&value===guard)role=4
                     }else if(!step){
-                        if(buffer===config&&!offset&&bytes===4&&value===command)role=1
+                        if(buffer===config&&!offset&&bytes===4&&value===(fe.setup_opcode(command)>>>0))role=1
                         if(buffer===params&&!offset&&bytes===4&&value===guard)role=2
                     }else{
                         if(buffer===params&&bytes===4){

@@ -22,15 +22,16 @@ const checkPreview = async html=>{
  const prior=[el('[aria-current]').textContent,el('input').value]
  el('select').value=opt.value;el('select').dispatchEvent(new Event('change'))
  if(el('[aria-current]').textContent!==prior[0]||el('input').value!==prior[1])throw Error('cursor moved')
+ const grouped=opt.value.startsWith('groups@')
  const replay=opt.dataset.entry==='rtx_replay'
  if(replay && (!el('.note').textContent.includes('selected the bush') ||
     !el('#status').textContent.startsWith('2 + 7 + 7 layers')))throw Error('wrong replay')
  const panel=el('details')
  panel.open=true
  const row=el('tr[aria-current]')
- if(doc.querySelectorAll('article tbody tr').length!==(replay?3:4)||
+ if(doc.querySelectorAll('article tbody tr').length!==(replay?3:grouped?2:4)||
     !el('#status').textContent.startsWith(row.cells[1].textContent+' layers'))throw Error('wrong comparison')
- const expected=replay?3:opt.value.includes('exposed')?(opt.value.startsWith('cached')?4:9):(opt.value.startsWith('cached')?3:8)
+ const expected=replay?3:opt.value.includes('exposed')?(grouped||opt.value.startsWith('cached')?4:9):(grouped||opt.value.startsWith('cached')?3:8)
  if(doc.querySelectorAll('.pass').length!==expected)throw Error('passes '+el('#status').textContent)
  const before=el('article').innerHTML
  el('input').value=32768;el('input').dispatchEvent(new Event('change'))
@@ -117,7 +118,7 @@ const checkPreview = async html=>{
    }
   }
  }
- if(reads!==((replay||opt.value.startsWith('cached'))?72:0))throw Error('exchange count '+reads)
+ if(reads!==((replay||grouped||opt.value.startsWith('cached'))?72:0))throw Error('exchange count '+reads)
  buttons()[0].click()
  for(let j=0;j<15;j++)el('.ports:last-child button:last-child').click()
  if(el('[aria-current]').textContent!=='16'||doc.querySelectorAll('.port:disabled').length!==2)throw Error('sink')
@@ -176,9 +177,9 @@ async function checkRefusal(html){
         // Setup and the leading private pair precede the first tile.
         ['status','tile_out[tile_dest] = a;', 'atomicStore(&status.code, 50u); tile_out[tile_dest] = a;',3],
         ['guard','tile_out[tile_dest] = a;', 'if tile_dest == 0u { tile_out[65536u] = 0u; } tile_out[tile_dest] = a;',3],
-        ['product-price','assets.product.index)', 'assets.product.index+1)',86,'Stale product profile'],
-        ['product-write','fe.product_uploads()', 'fe.product_uploads();words[7]=0',86,'Invalid upload record'],
-        ['product-result','const checked=(product?', 'if(product)new Uint8Array(fe.memory.buffer,ptr,bytes)[0]^=1;const checked=(product?',87,'Output mismatch at slot 0'],
+        ['product-price','assets.product.index)', 'assets.product.index+1)',109,'Stale product profile'],
+        ['product-write','fe.product_uploads()', 'fe.product_uploads();words[7]=0',109,'Invalid upload record'],
+        ['product-result','const checked=(product?', 'if(product)new Uint8Array(fe.memory.buffer,ptr,bytes)[0]^=1;const checked=(product?',110,'Output mismatch at slot 0'],
         ['stale','schedule=previous.value','schedule=previous.value^1',1]
     ]
     const results=[]
@@ -238,7 +239,7 @@ async function tracePreview(html) {
                 const [inputSlot,outputSlot,tableSlot]=bound.get(group)
                 const expectedWrites=[]
                 if(product)expectedWrites.push([3,0,size,null],[2,0,size,null],[4,size,4,guard])
-                else if(tableSlot===config)expectedWrites.push([1,0,4,command],[2,0,4,guard])
+                else if(tableSlot===config)expectedWrites.push([1,0,4,option.value.startsWith('groups@')?0xfffffff6:command],[2,0,4,guard])
                 else{
                     const prior=trace.length%count
                     if(!prior)expectedWrites.push([arena.indexOf(inputSlot),0,size,null],[3,size,4,guard],[4,size,4,guard])
@@ -319,7 +320,7 @@ async function tracePreview(html) {
                         if(bytes!==(publication?size:0))throw Error('wrong readback size')
                         trace.push([controls.get(0),kernel===1?7:Math.log2(radix),
                             kernel,groupsX,buffers.indexOf(src),buffers.indexOf(dst),radix,publication])
-                    }else if(table!==config || writes.get(table).get(0)!==command ||
+                    }else if(table!==config || writes.get(table).get(0)!==(option.value.startsWith('groups@')?0xfffffff6:command) ||
                               groupsX!==512 || used!==pipelines[0]) throw Error('bad setup')
                     return {fault,sentinel,value}`)
     inject('return {draw,setup}', 'if(peak!==width||liveTickets.size||liveBuffers.size)throw Error("bad overlap");window.completed={setup,traces};return {draw,setup}')
@@ -417,7 +418,7 @@ async function checkCompilation(html){
                     const pipeline=await compile(sources[source])
                     await new Promise(resolve=>{
                         waiting[slot]=resolve
-                        if(++arrived===4)waiting[3]()
+                        if(++arrived===sources.length)waiting[sources.length-1]()
                     })
                     if(slot===2&&${reject})throw Error('ordered rejection')
                     return pipeline
@@ -434,7 +435,7 @@ async function checkCompilation(html){
                 if(frame.contentWindow.atDestroy!==undefined)break
             }
             const w=frame.contentWindow, doc=frame.contentDocument
-            if(w.atDestroy!=='3,2,1,0'||!!w.sent===reject||
+            if(w.atDestroy!=='7,6,5,4,3,2,1,0'||!!w.sent===reject||
                 (reject?!doc.querySelector('#status').textContent.includes('ordered rejection'):!doc.querySelector('footer')))
                 throw Error('pipeline retirement '+w.atDestroy+' '+doc.querySelector('#status').textContent)
             results.push([reject,w.atDestroy,!!w.sent])
@@ -456,10 +457,10 @@ async function checkDevice(html){
         ['loss','host.GPUDevice_get_lost(device).then','window.lose=info=>{loss=Error("WebGPU device lost. "+info.message)};host.GPUDevice_get_lost(device).then',
             '123456',1,'WebGPU device lost. test'],
         ['validation','const error=await host.GPUDevice_popErrorScope(device)','await host.GPUDevice_popErrorScope(device);const error=Error("validation failed")',
-            '123456',87,'validation failed'],
+            '123456',110,'validation failed'],
         ['cleanup','const error=await host.GPUDevice_popErrorScope(device)','await host.GPUDevice_popErrorScope(device);throw Error("cleanup")',
             '123456',0,'primary'],
-        ['success','let released=false','let released=false','123456',87,'']
+        ['success','let released=false','let released=false','123456',110,'']
     ]
     const results=[]
     for(const [name,original,mutation,sequence,submits,message] of cases){
@@ -502,7 +503,7 @@ async function checkRelease(html) {
     for(const [name,count,needle,change] of [
         ['partial',3,'arena.push(host.GPUDevice_createBuffer','if(slot===3)throw Error("partial");arena.push(host.GPUDevice_createBuffer'],
         ['readback',6,'await host.GPUBuffer_mapAsync(read,mode,offset,length)','throw Error("readback")'],
-        ['complete',36,'const jobs=[]','const jobs=[]']
+        ['complete',48,'const jobs=[]','const jobs=[]']
     ]){
         const frame=document.createElement('iframe')
         try{
@@ -543,11 +544,11 @@ async function checkCatalogHost(html){
         }
         const hits=frame.contentWindow.hits
         if(!frame.contentDocument.querySelector('footer')||Object.keys(hits).length!==36||
-           hits.GPUBufferDescriptor_make_size_usage!==36||hits.GPUComputePipelineDescriptor_make_layout_compute!==5||
+           hits.GPUBufferDescriptor_make_size_usage!==48||hits.GPUComputePipelineDescriptor_make_layout_compute!==9||
            hits.Navigator_get_gpu!==1||hits.GPUDevice_get_lost!==1||
-           hits.GPUBuffer_get_size!==402||!hits.GPUDevice_get_queue||
-           hits.GPUQueue_submit!==87||hits.GPUComputePassEncoder_dispatchWorkgroups!==87||
-           hits.GPUCommandEncoder_copyBufferToBuffer!==201||hits.GPUBuffer_destroy!==36||
+           hits.GPUBuffer_get_size!==516||!hits.GPUDevice_get_queue||
+           hits.GPUQueue_submit!==110||hits.GPUComputePassEncoder_dispatchWorkgroups!==110||
+           hits.GPUCommandEncoder_copyBufferToBuffer!==258||hits.GPUBuffer_destroy!==48||
            hits.GPUDevice_destroy!==1)throw Error('Incomplete generated host replay')
         return hits
     } finally {frame.remove()}
@@ -589,13 +590,14 @@ async function checkCatalogLoss(html) {
 // assertion can turn that mutation into a failed run.
 async function checkExchange(html){
     const anchor='if ports[2] >= 128u || ports[3] >= 128u {'
-    if(html.split(anchor).length!==3)throw Error('Expected both cooperative kernels')
+    const kernels=['table_round','win_round','active_private_round','active_visible_round']
+    if(html.split(anchor).length!==kernels.length+1)throw Error('Expected all cooperative kernels')
     const observed=[]
-    for(const target of ['none','table_round','win_round']){
+    for(const target of ['none',...kernels]){
         let kernel=0
         const instrumented=html.replaceAll(anchor,(_,offset)=>{
             const name=html.slice(0,offset).split('ports = ').at(-1).split('(')[0]
-            if(name!==['table_round','win_round'][kernel++])throw Error('Unexpected tile kernel')
+            if(name!==kernels[kernel++])throw Error('Unexpected tile kernel')
             const swap=target===name?
                 'if phase == 3u && lane == 27u { let tmp = ports[2]; ports[2] = ports[3]; ports[3] = tmp; } ':''
             const check=[0,1].map(j=>{
@@ -608,7 +610,7 @@ async function checkExchange(html){
         try{
             await checkCatalogHost(instrumented)
             if(target!=='none')throw Error('Missed port swap in '+target)
-            observed.push('both routes verified')
+            observed.push('all routes verified')
         }catch(error){
             if(target==='none'||!error.message.includes('GPU pass failed'))throw error
             observed.push(target+' swap rejected')
@@ -650,7 +652,7 @@ async function timeBundles(before,after,rounds=12,profileInputs=false){
                         const sample={index,round,ms:performance.now()-start}
                         if(profileInputs){
                             sample.inputs=frame.contentWindow.inputs
-                            if(sample.inputs?.length!==15)throw Error('Incomplete input timings')
+                            if(sample.inputs?.length!==3*doc.querySelectorAll("select option").length)throw Error('Incomplete input timings')
                         }
                         samples.push(sample)
                         break

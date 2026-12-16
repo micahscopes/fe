@@ -1,9 +1,18 @@
 // The host can offer only separate launches. Observe a successful reply
 // before asking for the successor. A failed pass has no successor.
-use ingot::{browser_schedule, WEB_TILES}
+use ingot::{browser_schedule, WEB_TILES, GROUP_PRIVATE_ID, GROUP_VISIBLE_ID}
+
 use std::wasm::{Log, log_u64}
 use core::ptr::MemVec
 use core::num::IntDowncast
+
+const fn needs_snapshot(_ command: u32) -> bool {
+    command == 0xfffffff7 || command == 0xfffffff9 || command == GROUP_VISIBLE_ID
+}
+
+pub const fn setup_opcode(_ command: u32) -> u32 {
+    if command == GROUP_PRIVATE_ID || command == GROUP_VISIBLE_ID { 0xfffffff6 } else { command }
+}
 
 pub const GUARD: u32 = 0xdeadbeef
 pub const REJECT: u32 = 0xffffffff
@@ -51,8 +60,9 @@ pub const fn expand(_ command: u32, _ expected: u32, _ counts: [u32; 10]) -> Pla
 pub const fn expand_widths(_ command: u32, _ expected: u32, _ counts: [u32; 10], _ literal: bool) -> Plan {
     assert(expected != 0)
     let replay = command == 0xfffffff6
-    let cooperative = command == 0xfffffff7 || command == 0xfffffff8
-    let snapshot = command == 0xfffffff7 || command == 0xfffffff9
+    let cooperative = command == 0xfffffff7 || command == 0xfffffff8 ||
+        command == GROUP_PRIVATE_ID || command == GROUP_VISIBLE_ID
+    let snapshot = needs_snapshot(command)
     let empty = Launch { start: 0, width: 0, pipeline: 0, groups: 0, source: 0, destination: 0, radix: 0, publish: 0 }
     var entries = [empty; 16]
     var word = expected
@@ -255,7 +265,7 @@ fn deliver<M: core::actor::Request, A: core::actor::Handles<M>>(_ a: mut A, _ m:
 fn decide(_ p: Plan, _ word: u32, _ base: u32, _ ready: u32, _ fault: u32, _ guard: u32) -> Decision {
     var executor = Executor { base, ready, expected: p.word, count: p.count,
         publishes: p.entries[0].publish == 1 }
-    if p.command == 0xfffffff7 || p.command == 0xfffffff9 {
+    if needs_snapshot(p.command) {
         deliver(mut executor, Advance<true> { word, fault, guard })
     } else {
         deliver(mut executor, Advance<false> { word, fault, guard })
@@ -270,7 +280,7 @@ pub fn drive(_ p: Plan, _ word: u32, _ base: u32, _ ready: u32, _ fault: u32, _ 
         Decision::Setup => {
             log_u64(p.command as u64)
             log_u64((N/128) as u64)
-            ingot::buffer_bridge::setup_writes(p.command)
+            ingot::buffer_bridge::setup_writes(setup_opcode(p.command))
             SETUP
         }
         Decision::LaunchPass(pass, vector) => {
@@ -285,6 +295,12 @@ pub fn drive(_ p: Plan, _ word: u32, _ base: u32, _ ready: u32, _ fault: u32, _ 
 
 #[test]
 fn actor_reader_contract() {
+    var stale = plan(GROUP_PRIVATE_ID)
+    stale.command = GROUP_VISIBLE_ID
+    match decide(stale, stale.word, 2, 4, 0, GUARD) {
+        Decision::Reject => ()
+        _ => assert(false)
+    }
     var executor = Executor { base: 2, ready: 4, expected: 62, count: 3, publishes: false }
     match deliver(mut executor, Advance<true> { word: 62, fault: 0, guard: GUARD }) {
         Decision::Reject => ()

@@ -1,5 +1,6 @@
 import Readers
--- Wasm 48596d588d4674624b4b7d85e03d621c05840b1896d5ce93371977f486c7b23e receipt 5edc53bfc648f174fda2aaebce275b5178285995ec8af5a723d85ef99a21bbea Fe source be754e4f23d83c0c074213a08e060e2fcb8f167bbbdda14165d6425c94fdef13
+import Association
+-- Wasm 4a58540c976871ef858b73f91d9fe4f05f5a6c5fd0848a3f329eba33c57919ec receipt 894d1aaed6323e3d90dc6d672741061ae627b63e4b40cbfe406336da411ac58a Fe source 36b199df844656a2cc9a2f7f691524277ddf95ad59012ee02ef0adff4bfd7663
 open Readers Readers.Certificate
 set_option maxHeartbeats 4000000
 namespace cached_private
@@ -119,6 +120,30 @@ example : lower prices [28929,26784,16480,28832,26656,16384,23936,13632,11488,11
 #print axioms checked
 #print axioms best
 end rtx_replay
+namespace group_private
+def launches : List (List Nat) := [[0,2,0,256,0,1,4,0],[2,7,1,128,1,0,0,0],[9,7,1,128,0,1,0,2]]
+def displayed : List (List Nat) := [[0,0,2,0,256,0,1,4,0],[0,0,2,0,256,0,1,4,0],[1,2,7,1,128,1,0,0,0],[1,2,7,1,128,1,0,0,0],[1,2,7,1,128,1,0,0,0],[1,2,7,1,128,1,0,0,0],[1,2,7,1,128,1,0,0,0],[1,2,7,1,128,1,0,0,0],[1,2,7,1,128,1,0,0,0],[2,9,7,1,128,0,1,0,2],[2,9,7,1,128,0,1,0,2],[2,9,7,1,128,0,1,0,2],[2,9,7,1,128,0,1,0,2],[2,9,7,1,128,0,1,0,2],[2,9,7,1,128,0,1,0,2],[2,9,7,1,128,0,1,0,2]]
+theorem geometry : launches = cached_private.launches := by decide +kernel
+theorem projection : displayed = layerViews 0 launches := by decide +kernel
+theorem coverage : displayed.length = 16 := by decide +kernel
+theorem widths : launches.map (fun row => row[1]!) = [2,7,7] := by decide +kernel
+theorem estimate : (Association.Joint.Active.target false + 500) / 1000 = 284215 := by decide +kernel
+#print axioms geometry
+#print axioms projection
+#print axioms estimate
+end group_private
+namespace group_visible
+def launches : List (List Nat) := [[0,1,0,512,0,1,2,1],[1,7,1,128,1,0,0,0],[8,1,0,512,0,1,2,0],[9,7,1,128,1,0,0,2]]
+def displayed : List (List Nat) := [[0,0,1,0,512,0,1,2,1],[1,1,7,1,128,1,0,0,0],[1,1,7,1,128,1,0,0,0],[1,1,7,1,128,1,0,0,0],[1,1,7,1,128,1,0,0,0],[1,1,7,1,128,1,0,0,0],[1,1,7,1,128,1,0,0,0],[1,1,7,1,128,1,0,0,0],[2,8,1,0,512,0,1,2,0],[3,9,7,1,128,1,0,0,2],[3,9,7,1,128,1,0,0,2],[3,9,7,1,128,1,0,0,2],[3,9,7,1,128,1,0,0,2],[3,9,7,1,128,1,0,0,2],[3,9,7,1,128,1,0,0,2],[3,9,7,1,128,1,0,0,2]]
+theorem geometry : launches = cached_visible.launches := by decide +kernel
+theorem projection : displayed = layerViews 0 launches := by decide +kernel
+theorem coverage : displayed.length = 16 := by decide +kernel
+theorem widths : launches.map (fun row => row[1]!) = [1,7,1,7] := by decide +kernel
+theorem estimate : (Association.Joint.Active.target true + 500) / 1000 = 319479 := by decide +kernel
+#print axioms geometry
+#print axioms projection
+#print axioms estimate
+end group_visible
 namespace layout1
 def hidden : Profile := ⟨[[22642,23605,142427,113614],[20759,52018,143189,112571],[20839,50855,141105,118382],[20759,46728,141586,116539],[20679,46447,134412,118703],[20679,46407,137618,114575],[20719,45525,135895,118302],[20558,48732,136657,118061],[23284,49573,137739,134613],[20759,45485,136336,127399],[20718,45766,134653,0],[20719,47088,136496,0],[20839,45926,135134,0],[20679,45124,0,0],[20678,44684,0,0],[20639,0,0,0]], 22905, false, 1⟩
 def visible : Profile := ⟨[[22642,23605,142427,113614],[20759,52018,143189,112571],[20839,50855,141105,118382],[20759,46728,141586,116539],[20679,46447,134412,118703],[20679,46407,137618,114575],[20719,45525,135895,118302],[20558,48732,136657,118061],[23284,49573,137739,134613],[20759,45485,136336,127399],[20718,45766,134653,0],[20719,47088,136496,0],[20839,45926,135134,0],[20679,45124,0,0],[20678,44684,0,0],[20639,0,0,0]], 22905, true, 1⟩

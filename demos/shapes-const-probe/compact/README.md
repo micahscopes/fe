@@ -350,15 +350,23 @@ separate integration work.
 ### Interactive local diagnostic
 
 Build the Wasm ingot and export the shapes_matrix shaders to the same
-directory, including the `compact_ntt_products` test. From this directory
+directory, including `association_blocks` and `compact_ntt_products`. From this directory
 run `node preview.mjs DIR DIR/index.html`. Keep the source template
 `preview.html` intact.
 Open the single file in Chromium with WebGPU enabled.
 Use localhost if the browser restricts WebGPU on files. The page needs no
-network assets. It runs five profiles on three inputs and validates each
+network assets. It runs seven profiles on three inputs and validates each
 output before allowing navigation. Select a schedule, type a butterfly
 index or follow a port to a neighboring layer. The snapshot options
 require an additional visible result after the first layer.
+
+The first two options run the active-group trees. Select the cooperative
+bush option with the same snapshot setting to compare weights without
+changing the pass boundaries. The packager checks all 16 layer
+descriptors against the Wasm graph and compares the cooperative
+mask table with those descriptors. The setup query asks each specialized
+kernel for its own cover. Its browser profile ID stays separate from
+that query, since multiple kernels implement the same operation.
 
 The comparison below the graph is a separate batch of 65 length-16
 cyclic products. The Fe compiler ranks four full programs using median
@@ -373,11 +381,11 @@ price includes both forward transforms, pointwise multiplication and
 the inverse. It excludes compilation, transfers and CPU verification.
 
 On each page load the visitor's GPU executes only the selected product
-variant after the 86 transform submissions. Fe supplies the two inputs,
+variant after the 109 transform submissions. Fe supplies the two inputs,
 emits the upload, binding and pass requests, and checks every coefficient
 by direct cyclic convolution in Wasm. The product has two workgroups,
 one inactive tail and a guard word. Navigation and the comparison become
-available only after successful device retirement. The five transform
+available only after successful device retirement. The seven transform
 profiles keep their own independent measurements and checks.
 
 In a seven-layer pass, **Inside the workgroup** follows the two inputs
@@ -432,6 +440,7 @@ From this directory, with Lean 4.35 and a writable scratch directory:
 ```sh
 lean Layer.lean
 lean -o "$scratch/Readers.olean" Readers.lean
+lean -o "$scratch/Association.olean" Association.lean
 LEAN_PATH="$scratch" lean verification/BrowserPlans.lean
 ```
 
@@ -446,7 +455,7 @@ natural indices and completed snapshots. Device synchronization, fault
 handling, compiler correctness and the field transform itself have separate
 obligations.
 
-The five BrowserPlans certificates check all eight launch fields, including
+The original five BrowserPlans certificates check all eight launch fields, including
 the requested first-layer publication, and prove minimum modeled cost under
 the supplied prices. For the RTX replay the certificate checks the bush
 trace and lower bounds for both other shapes after charging outgoing
@@ -478,9 +487,9 @@ compact src/lib.fe. Run the differential checker separately for output
 arithmetic and malformed responses.
 
 The exhaustive check uses all 32,768 butterfly positions at each of
-16 layers in each of five profiles. It reconstructs input and output
-indices, phases, region and local coordinates by halving the transform
-interval. It compares the dispatch fields with the captured WebGPU
+16 layers in each of seven profiles. It reconstructs input and output
+indices, phases, region and local coordinates from the two active-group
+shape witnesses or by halving the interval for the balanced profiles. It compares the dispatch fields with the captured WebGPU
 trace. A mismatch in any of the 19 fields fails the check.
 
 The certificate generator also checks that all butterflies in one
@@ -696,7 +705,7 @@ input limits and help text. The byte strings for the option entry names
 also generate the exported functions. The packager calls each entry
 and rejects duplicate commands, unknown shader pairs and missing
 profiles before writing HTML. The independent certificate generator
-checks the exact five expected option and entry combinations.
+checks the exact seven expected option and entry combinations.
 
 The HTML template supplies document metadata and CSS. The host still
 installs listeners, delivers promises, creates browser objects and
@@ -722,7 +731,7 @@ browser trace checks upload order and vector identity separately.
 
 ### Scheduling independent profiles
 
-The Fe scheduler consumes the submission counts of the five CTFE plans,
+The Fe scheduler consumes the submission counts of the seven CTFE plans,
 including setup and every verification vector. Independent profiles
 have separate writable resources and no intermediate publication to one
 another. The only visible result is the complete verified page. Each
@@ -735,7 +744,7 @@ count and group consecutive jobs. Among schedules with a join after each
 group, this minimizes the sum of the maximum counts in each group.
 The independent checker exhausts pairings, checks the exact admission
 thresholds and rejects cross-profile tickets. The modeled critical path
-falls from 86 to 51 waits. All 86 submissions still execute. This
+falls from 109 to 61 waits. All 109 submissions still execute. This
 model does not assert that GPU kernels execute simultaneously.
 
 Each command owns a disjoint ticket range for one run. Fe checks the
@@ -749,11 +758,19 @@ persistent epochs or shared writable leases.
 Run tracePreview(html) to check two in-flight maps and disjoint live
 buffers, checkCrossed(html) to exchange both pending setup replies,
 and checkRefusal(html) for isolated single-arena fault cases.
-timeWaves(html) alternates budgets on fresh devices. The first browser
+timeWaves(html) alternates budgets on fresh devices. The original five-profile browser
 run measured 696.3 ms serial and 530.15 ms paired (four samples each,
 median). This includes allocation, uploads, dispatch, mapping, CPU
 verification and cleanup through the validation scope. It excludes
 pipeline creation and rendering. These are page verification timings.
+
+The active-group queue only needs the number of passes from each
+search. Fe precomputes the queue order for either private length, then
+selects by the winning count. All three-pass covers start with two or
+seven layers, so the first-layer reader must use four passes. Static
+assertions and the independent wave test check these interfaces. Asking
+one constant to evaluate all seven inner searches exceeded the current
+transitive CTFE budget.
 
 ### Comparing schedules in the explorer
 
@@ -762,8 +779,11 @@ cooperative and private execution with and without a snapshot. The
 RTX replay compares the three shape decompositions under one native
 price model. Each row uses the CTFE plan's packed path and total work.
 The browser checks that the highlighted sequence matches the actual
-launch trace. The certificate generator also checks its price against
-an independent lower bound before Lean verifies that bound. The costs
+launch trace. The active-group certificates compare launch geometry
+with the corresponding cooperative trace, verify the graph projection
+and check the displayed nanosecond estimate against the rounded
+picosecond optimum in Association.lean. The other five profiles use
+interval prices with independently checked lower bounds. The costs
 are estimates under separate profiles. Comparing them across devices
 does not measure a hardware speedup.
 
@@ -827,15 +847,15 @@ Fe parses reduced WebIDL declarations for createShaderModule and
 createComputePipelineAsync. Each request carries a source handle,
 the corresponding module handle and a pipeline result slot. The
 host supplies WGSL assets, automatic layout and the main entry point.
-All four requests are independent. The device and result slots are
+All eight transform requests are independent. The device and result slots are
 local to one batch and are never reused for a retry.
 
-Fe tracks the pending set in four bits. Bit four distinguishes a live
+Fe tracks the pending set in eight bits. Bit eight distinguishes a live
 batch from terminal failure. Only the live empty set permits execution.
 A mismatched source, duplicate completion or rejection invalidates the
 whole batch. The adapter drains the promises before destroying the device.
 
-The launch certificate script checks all 24 reply orders against the
+The launch certificate script checks all 40,320 reply orders against the
 built Wasm. checkCompilation in check-preview.js forces reverse delivery
 of real browser results and checks that an injected rejection prevents
 submission while all siblings retire. This addresses the fixed shader
@@ -878,8 +898,8 @@ causing partial writes. A browser exception during delivery can still
 leave writes in the retiring arena.
 
 tracePreview compares each write at the WebGPU boundary with the bound
-buffers, launch extent and prior layer widths. Five profiles produce 199
-writes in 86 submissions. checkRefusal counts writes before rejecting
+buffers, launch extent and prior layer widths. Seven profiles produce 251
+writes in 109 submissions. checkRefusal counts writes before rejecting
 wrong roles, duplicates, omissions, offsets and vector identities. The
 Node certificate checks each Wasm upload list against the recorded
 schedule. Lean checks the schedule and register trace separately.
@@ -1112,7 +1132,7 @@ slot sequence, then destroys those handles. Device teardown remains
 the fallback if the Wasm call traps. Run checkRelease(html) from
 check-preview.js alongside checkDevice and checkRefusal. It covers
 three buffers allocated before failure, six on readback failure and
-thirty across the five successful profiles.
+48 across the seven successful profiles and the product.
 
 ### Generated DOM responses
 

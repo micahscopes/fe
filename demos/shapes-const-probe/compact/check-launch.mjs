@@ -18,9 +18,10 @@ const {instance:{exports:fe}}=await WebAssembly.instantiate(readFileSync(file),{
 }})
 const tiles=fe.web_tiles()
 assert.ok([1,2,4].includes(tiles))
-for(const [entry,key] of Object.entries({cached_private:'cached@measured',cached_visible:'cached@exposed',
+for(const [entry,key] of Object.entries({group_private:'groups@measured',group_visible:'groups@exposed',cached_private:'cached@measured',cached_visible:'cached@exposed',
         local_private:'b65536@measured',local_visible:'b65536@exposed',rtx_replay:'rtx@replay'})) {
     const {command,schedule,steps}=profiles[key]
+    assert.equal(fe.setup_opcode(command)>>>0,key.startsWith('groups@')?0xfffffff6:command)
     const call=(word,next,status=0,guard=0xdeadbeef)=>{
         log=[]
         return fe[entry](word,next,status,guard)>>>0
@@ -107,8 +108,8 @@ console.log('input lifetime verified')
 if(process.argv.includes('--exhaustive')){
     const checkGraph=vm.runInNewContext(readFileSync(new URL('check-graph.js',import.meta.url),'utf8')+'\ncheckGraph')
     const summary=await checkGraph(readFileSync(file),{setup:profiles,traces},true)
-    assert.equal(summary.paths,5)
-    assert.equal(summary.nodes,5*16*32768)
+    assert.equal(summary.paths,7)
+    assert.equal(summary.nodes,7*16*32768)
     assert.equal(summary.fields,19)
     console.log(summary)
 }

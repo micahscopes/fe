@@ -1,7 +1,7 @@
 import {completion} from './reply.mjs'
 import {wordBinding} from '../../webidl-catalog/word-binding.mjs'
 // Generate an external timing probe. Retain the generated host, the Fe
-// ordering of the five profiles and every publication and fault check.
+// ordering of the profiles and every publication and fault check.
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {join} from 'node:path'
@@ -62,7 +62,14 @@ async function variant(dir,index){
     fe.explorer_page()
     const options=[...String.fromCharCode(...words).matchAll(/<option data-entry='([a-z_]+)' value='([^']+)'>/g)]
         .map(([,entry,value])=>({dataset:{entry},value}))
-    assert.equal(options.length,5)
+    const grouped=runner.includes('assets.active_private')
+    assert.equal(options.length,grouped?7:5)
+    if(grouped && index===0){
+        for(const key of ['active_private','active_visible','active_private_round','active_visible_round']){
+            common[key]=readFileSync(join(shared,key+'.wgsl'),'utf8')
+            hashes[key]=sha(common[key])
+        }
+    }
     words.length=0
     const count=fe.snapshot_launches(fe.snapshot_choice(256))
     assert.equal(count,4)
@@ -78,7 +85,11 @@ async function variant(dir,index){
 const variants=[await variant(baseline,0),await variant(mode==='repeat'?baseline:alternative,1)]
 assert.deepEqual(variants[0].options,variants[1].options)
 assert.deepEqual(variants[0].trained,variants[1].trained)
-assert.equal(hashes[0].base,profile.hashes.b65536)
+// Historical measurements pin the original spelling of this helper.
+// Keep the actual bytes in the run hashes. Only the extracted setup
+// function's identifier changed when browser profile IDs were added.
+assert.equal(sha(variants[0].base.replaceAll(/\bfixed_schedule\b/g,'browser_schedule')),
+    profile.hashes.b65536)
 if(!mode)assert.notEqual(hashes[0].base,hashes[1].base)
 if(mode==='wasm')assert.notEqual(hashes[0].wasm,hashes[1].wasm)
 console.log(`async (rounds=12)=>{
@@ -105,7 +116,7 @@ for(let round=0;round<=rounds;round++){
         const {setup}=await runProfiles({...common,...variant},variant.options)
         const total=performance.now()-t
         const key='cached@exposed',timing=trial.timings[key]
-        if(trial.adapter.join('/')!=='amd/rdna-3'||Object.keys(setup).length!==5||
+        if(trial.adapter.join('/')!=='amd/rdna-3'||Object.keys(setup).length!==variant.options.length||
             timing.maps.length!==13||timing.checks.length!==6||timing.inputs.length!==3)throw Error('Incomplete replay')
         const equal=setup[key].steps.join()===variant.trained.join()
         if(equal!==(Boolean(index)&&${!mode}))throw Error('Wrong variant')

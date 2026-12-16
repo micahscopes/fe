@@ -1,5 +1,20 @@
 // Diagnostic only. Validate the Fe view against a completed browser run.
-// Reconstruct the balanced binary tree independently by halving intervals.
+// Reconstruct the two non-balanced trees from the Lean witnesses.
+// Record each split by leaf count, independently of the emitted masks.
+function groupIntervals(visible) {
+    const spans=[[0,16]]
+    const right=n=>n===1?1:[1,right(n-1)]
+    const left=n=>n===1?1:[left(n-1),1]
+    const a=visible?[[left(4),right(4)],[1,1]]:[ [left(5),right(4)],1]
+    function visit(tree,i){
+        if(tree===1)return i+1
+        const k=visit(tree[0],i), j=visit(tree[1],k)
+        spans[k]=[i,j]
+        return j
+    }
+    if(visit([[[a,1],1],right(4)],0)!==16)throw Error('invalid witness')
+    return spans
+}
 async function checkGraph(bytes, receipt, exhaustive=false) {
     if (!receipt.traces && (receipt.n!==65536 || !receipt.resident)) throw Error('unsupported graph')
     const {instance}=await WebAssembly.instantiate(bytes,{env:{receive_input(){throw Error('Unexpected input vector')},sys_wasm_log_u64(){throw Error("unexpected graph output")},__fe_revert(){throw Error('Fe graph trap')}}})
@@ -7,6 +22,7 @@ async function checkGraph(bytes, receipt, exhaustive=false) {
     let nodes=0, paths=0
     for (const [name,{command,schedule,steps}] of Object.entries(receipt.setup)) {
         if (!command || !schedule || !steps) throw Error('missing schedule')
+        const grouped=name.startsWith('groups@')?groupIntervals(name.endsWith('@exposed')):null
         const trace=receipt.traces?.[name]
         if(receipt.traces){
             if(!trace||trace.length!==3*steps.length)throw Error('incomplete dispatch trace')
@@ -23,7 +39,8 @@ async function checkGraph(bytes, receipt, exhaustive=false) {
             const stride=65536/2**width
             for (let d=start;d<start+width;d++) {
                 let lo=0, hi=16
-                if (d!==0) {
+                if(grouped) [lo,hi]=grouped[d]
+                else if (d!==0) {
                     while (d!==(lo+hi)/2) {
                         const mid=(lo+hi)/2
                         if (d<mid) hi=mid

@@ -1402,7 +1402,7 @@ fn dispatch<const D: usize, const TAIL: bool>(_ layers: [Layer; D], _ canonical:
             let steps = if op == 0xfffffff6 {
                 native_word
             } else if D == 22 { LARGE_COVER }
-            else { browser_schedule(op) }
+            else { fixed_schedule(op) }
             dst.store(n+1, steps)
         }
     }
@@ -3073,6 +3073,12 @@ fn bush_region_contract() {
 // The view accepts the exact command and returned schedule word used by
 // the browser. An unknown command or a stale schedule has no graph.
 const fn browser_schedule(_ command: u32) -> u32 {
+    if command == GROUP_PRIVATE_ID { ACTIVE_PLAN.word }
+    else if command == GROUP_VISIBLE_ID { ACTIVE_FIRST.word }
+    else { fixed_schedule(command) }
+}
+
+const fn fixed_schedule(_ command: u32) -> u32 {
     if command == 0xfffffff6 { WIN_WORD }
     else if command == 0xfffffff7 { COOPERATIVE_EXPOSED }
     else if command == 0xfffffff8 { COOPERATIVE }
@@ -3086,7 +3092,9 @@ const fn browser_schedule(_ command: u32) -> u32 {
 // Sensitivity is a diagnostic profile only and cannot enter the queue.
 const SENSITIVITY_LAUNCH: browser_plan::Plan = browser_plan::plan(0xfffffffa)
 fn launch_plan_for(_ command: u32) -> browser_plan::Plan {
-    if command == CACHED.command { CACHED }
+    if command == GROUP_PRIVATE_ID { GROUP_PRIVATE }
+    else if command == GROUP_VISIBLE_ID { GROUP_VISIBLE }
+    else if command == CACHED.command { CACHED }
     else if command == CACHED_VISIBLE.command { CACHED_VISIBLE }
     else if command == LOCAL.command { LOCAL }
     else if command == LOCAL_VISIBLE.command { LOCAL_VISIBLE }
@@ -3106,7 +3114,9 @@ fn graph_value(_ command: u32, _ schedule: u32, _ depth: u32, _ index: u32, _ fi
     let d = depth as usize
     let i = index as usize
     let replay = command == 0xfffffff6
-    let layer = if replay { WIN_LAYERS[d] } else { B65536[d] }
+    let layer = if command == GROUP_PRIVATE_ID { ACTIVE_TREE[d] }
+        else if command == GROUP_VISIBLE_ID { ACTIVE_VISIBLE[d] }
+        else if replay { WIN_LAYERS[d] } else { B65536[d] }
     let (sum, diff) = destinations(layer, i)
     let plan = launch_plan_for(command)
     var pass: usize = 0
@@ -3156,9 +3166,8 @@ pub fn graph_word(_ command: u32, _ schedule: u32, _ depth: u32, _ index: u32, _
 
 #[test]
 fn graph_contract() {
-    for op in 0..6 {
-        let delta: u32 = op.downcast_truncate()
-        let command: u32 = 0xfffffff6 + delta
+    for op in 0..8 {
+        let command: u32 = if op == 7 { SENSITIVITY_LAUNCH.command } else { COMMANDS[op] }
         let schedule = browser_schedule(command)
         assert(schedule != 0)
         assert(graph_value(command, schedule ^ 1, 0, 0, 0) == 0xffffffff)
@@ -3191,6 +3200,8 @@ const CACHED_PRIVATE_NAME: [u8; 14] = b"cached_private"
 const CACHED_VISIBLE_NAME: [u8; 14] = b"cached_visible"
 const LOCAL_PRIVATE_NAME: [u8; 13] = b"local_private"
 const LOCAL_VISIBLE_NAME: [u8; 13] = b"local_visible"
+const GROUP_PRIVATE_NAME: [u8; 13] = b"group_private"
+const GROUP_VISIBLE_NAME: [u8; 13] = b"group_visible"
 const RTX_REPLAY_NAME: [u8; 10] = b"rtx_replay"
 
 pub struct BrowserEntries {}
@@ -3206,6 +3217,12 @@ const fn browser_entry(_ name: Ident, _ command: Code<Expr>) -> Code<Item> {
     }
 }
 
+// These are browser profile IDs. Both specialized kernels answer the
+// same setup query with the cover selected for their own association.
+const GROUP_PRIVATE_ID: u32 = 1
+const GROUP_VISIBLE_ID: u32 = 2
+const GROUP_PRIVATE: browser_plan::Plan = browser_plan::plan(GROUP_PRIVATE_ID)
+const GROUP_VISIBLE: browser_plan::Plan = browser_plan::plan(GROUP_VISIBLE_ID)
 const REPLAY: browser_plan::Plan = browser_plan::plan(0xfffffff6)
 const CACHED: browser_plan::Plan = browser_plan::plan(0xfffffff8)
 
@@ -3246,7 +3263,9 @@ impl Generate for BrowserEntries {
         let c = browser_entry(ident_of(LOCAL_PRIVATE_NAME), quote { (LOCAL) })
         let d = browser_entry(ident_of(LOCAL_VISIBLE_NAME), quote { (LOCAL_VISIBLE) })
         let e = browser_entry(ident_of(RTX_REPLAY_NAME), quote { (REPLAY) })
-        append(append(a,b),append(append(c,d),e))
+        let f = browser_entry(ident_of(GROUP_PRIVATE_NAME), quote { (GROUP_PRIVATE) })
+        let g = browser_entry(ident_of(GROUP_VISIBLE_NAME), quote { (GROUP_VISIBLE) })
+        append(append(append(a,b),append(append(c,d),e)),append(f,g))
     }
 }
 
@@ -3282,6 +3301,13 @@ pub fn encode_pass(_ pipeline: u32, _ extent: u32) -> u32 uses (log: mut std::wa
 #[unsafe(export)]
 pub fn device_step(_ state: u32, _ success: u32) -> u32 {
     device_bridge::advance(state, success)
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn setup_opcode(_ command: u32) -> u32 {
+    if shader_pair(command) == browser_plan::REJECT { return browser_plan::REJECT }
+    browser_plan::setup_opcode(command)
 }
 
 #[cfg(target = "wasm")]
@@ -3407,7 +3433,9 @@ pub fn explorer_page() -> u32 uses (log: mut std::wasm::Log) {
 #[cfg(target = "wasm")]
 #[unsafe(export)]
 pub fn shader_pair(_ command: u32) -> u32 {
-    if command == REPLAY.command { 1 }
+    if command == GROUP_PRIVATE_ID { 2 }
+    else if command == GROUP_VISIBLE_ID { 3 }
+    else if command == REPLAY.command { 1 }
     else if command == CACHED.command || command == CACHED_VISIBLE.command ||
         command == LOCAL.command || command == LOCAL_VISIBLE.command { 0 }
     else { 0xffffffff }
@@ -3426,19 +3454,32 @@ pub fn profile_step(_ command: u32, _ word: u32, _ base: u32, _ ready: u32, _ fa
 // Four vector payloads and 32 bytes of metadata per live profile.
 // Includes staging. This is a logical buffer budget, excluding driver costs.
 const ARENA_BYTES: u32 = 4*4*browser_plan::N+32
-const COMMANDS: [u32; 5] = [CACHED.command, CACHED_VISIBLE.command, LOCAL.command, LOCAL_VISIBLE.command, REPLAY.command]
-const fn submissions(_ p: browser_plan::Plan) -> u32 {
-    let count = 1+browser_plan::VECTORS*p.count
+const COMMANDS: [u32; 7] = [CACHED.command, CACHED_VISIBLE.command, LOCAL.command, LOCAL_VISIBLE.command, REPLAY.command, GROUP_PRIVATE_ID, GROUP_VISIBLE_ID]
+const fn submissions(_ passes: u32) -> u32 {
+    let count = 1+browser_plan::VECTORS*passes
     assert(count < 64)
     count
 }
-const JOBS: [u32; 5] = [submissions(CACHED), submissions(CACHED_VISIBLE), submissions(LOCAL), submissions(LOCAL_VISIBLE), submissions(REPLAY)]
-const PAIRS: browser_plan::Waves<5> = browser_plan::waves<5>(JOBS, ARENA_BYTES, 2*ARENA_BYTES)
-static_assert(PAIRS.width == 2 && PAIRS.waits == 51)
+// Project only what the queue observes. The joint menu has three-
+// and four-pass covers. Generate the wave order for either length,
+// independently of the inner cost model. A first-layer reader rules
+// out every three-pass cover. Check both contracts at compile time.
+static_assert(GROUP_PRIVATE.count == 3 || GROUP_PRIVATE.count == 4)
+static_assert(GROUP_VISIBLE.count == 4)
+const fn profile_jobs(_ private_count: u32) -> [u32; 7] {
+    [submissions(CACHED.count), submissions(CACHED_VISIBLE.count), submissions(LOCAL.count),
+     submissions(LOCAL_VISIBLE.count), submissions(REPLAY.count), submissions(private_count), submissions(4)]
+}
+const SHORT_WAVES: browser_plan::Waves<7> = browser_plan::waves<7>(profile_jobs(3), ARENA_BYTES, 2*ARENA_BYTES)
+const LONG_WAVES: browser_plan::Waves<7> = browser_plan::waves<7>(profile_jobs(4), ARENA_BYTES, 2*ARENA_BYTES)
+
+fn profile_pairs() -> browser_plan::Waves<7> {
+    if GROUP_PRIVATE.count == 3 { SHORT_WAVES } else { LONG_WAVES }
+}
 
 fn profile_base(_ command: u32) -> u32 {
     var i: usize = 0
-    while i < 5 {
+    while i < 7 {
         if COMMANDS[i] == command {
             let index: u32 = i.downcast_truncate()
             return 2+128*index
@@ -3452,9 +3493,10 @@ fn profile_base(_ command: u32) -> u32 {
 #[unsafe(export)]
 pub fn profile_waves(_ budget: u32) -> u32 uses (log: mut std::wasm::Log) {
     if budget < ARENA_BYTES { return 0 }
+    let pairs = profile_pairs()
     let paired = budget >= 2*ARENA_BYTES
-    for i in 0..5 {
-        let j = if paired { PAIRS.order[i] } else { i }
+    for i in 0..7 {
+        let j = if paired { pairs.order[i] } else { i }
         let command = COMMANDS[j]
         std::wasm::log_u64(command as u64)
         std::wasm::log_u64(profile_base(command) as u64)
@@ -3464,17 +3506,21 @@ pub fn profile_waves(_ budget: u32) -> u32 uses (log: mut std::wasm::Log) {
 
 #[test]
 fn independent_profiles() {
-    let serial = browser_plan::waves<5>(JOBS, ARENA_BYTES, ARENA_BYTES)
-    assert(serial.waits == 86 && serial.width == 1)
-    assert(browser_plan::waves<5>(JOBS, ARENA_BYTES, ARENA_BYTES-1).width == 0)
-    for i in 0..5 {
+    let jobs = profile_jobs(GROUP_PRIVATE.count)
+    let pairs = profile_pairs()
+    assert(pairs.width == 2 && pairs.waits == 61)
+    let serial = browser_plan::waves<7>(jobs, ARENA_BYTES, ARENA_BYTES)
+    assert(serial.waits == 109 && serial.width == 1)
+    assert(browser_plan::waves<7>(jobs, ARENA_BYTES, ARENA_BYTES-1).width == 0)
+    for i in 0..7 {
+        assert(jobs[i] == submissions(launch_plan_for(COMMANDS[i]).count))
         let base = profile_base(COMMANDS[i])
         assert(base != 0 && base%2 == 0)
-        for j in 0..5 {
+        for j in 0..7 {
             if i != j {
-                assert(PAIRS.order[i] != PAIRS.order[j])
+                assert(pairs.order[i] != pairs.order[j])
                 let other = profile_base(COMMANDS[j])
-                assert(base+2*JOBS[i] < other || other+2*JOBS[j] < base)
+                assert(base+2*jobs[i] < other || other+2*jobs[j] < base)
             }
         }
     }
