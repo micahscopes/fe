@@ -402,3 +402,52 @@ divided by 56. This reduces sensitivity to fixed timing costs. Grouping
 Vulkan dispatches saves 43% at 64 replays for 8 + 8 and 32% for 10 + 6.
 CUDA graph capture saves about 3% for 8 + 8. The sppark control above
 uses a different timing protocol and supplies no resident baseline.
+
+### Matched CUDA batches
+
+Use the same upstream sppark checkout, CUDA 13.1, sm_120 cubins and
+fixture directories as above. The host needs a supported C++ compiler
+(tested with GCC 15.2) and enough pinned memory for 64 MiB of staging.
+
+```sh
+nvcc -std=c++17 -arch=sm_120 -O3 -DFEATURE_BABY_BEAR -DBABY_BEAR_CANONICAL \
+    -I"$SPPARK" -L"$CUDA_HOME/lib" matched.cu -o "$OUT/matched"
+mkdir -p "$LOGS"
+for i in 1 2 3 4; do
+    gpu-run --timeout 100 "$OUT/matched" "$OUT" > "$LOGS/matched-$i.log" || exit 1
+done
+python3 matched-report.py "$LOGS"
+```
+
+One CUDA runtime loads the generated cubins and calls upstream
+`NTT::Base_dev_ptr` on the same nonblocking stream. Each independent
+row contains 65,536 BabyBear elements. Both implementations return the
+natural-order forward result to that row. Fe writes the first pass to
+a reusable scratch row and the second back to the input. The factor
+tables stay resident. Each graph contains the whole sequence of rows.
+The two kernels per Fe row and three nodes per sppark row run in order.
+
+The harness compares both profiles' fixtures, rotates the three vectors
+and multiplies row s by s+1. Linearity gives the expected spectrum by
+the same scaling in Montgomery representation. Every output word of
+every row is checked for both timed paths. Resident CUDA events start
+after a synchronized upload. A separate wall-clock sample times pinned
+upload through synchronized readback with no intervening host wait.
+Setup, graph capture, verification and fixture generation are excluded.
+The report checks the node counts and variant order. Four runs each
+have three warmups and 24 measured rounds in a balanced Latin square.
+
+| 64 rows on RTX 5090, median µs per transform | Device | Upload through readback |
+| --- | ---: | ---: |
+| sppark stream | 8.319 | 43.156 |
+| Fe 8 + 8 stream | 11.081 | 45.995 |
+| Fe 10 + 6 stream | 11.372 | 46.331 |
+| sppark graph | 7.289 | 41.679 |
+| Fe 8 + 8 graph | 10.258 | 44.520 |
+| Fe 10 + 6 graph | 10.578 | 45.537 |
+
+Across 96 measured batches per row of the table, Fe 8 + 8 graph replay
+took 1.407 times the device time and 1.068 times the host time of sppark
+graph replay. This gap persists with the submissions captured. Each
+batch runs 64 separate transforms in sequence. A kernel with a physical
+batch dimension would need a separate measurement.
