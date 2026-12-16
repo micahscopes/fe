@@ -9,7 +9,8 @@ slice, order, kind, partial flag, name, target, member count and origin.
 This restores the inventory checkpoint from the 2026-11-21 session
 01a1fe37-9db1-7f73-80a0-d4d329032994, lines 10395 and 42491–42675.
 The identifier helper is inlined and mutable locals use current Fe syntax.
-The inventory treats member bodies as spans. It does not validate arbitrary
+The inventory preserves member spans and extracts dictionary field names
+and required flags. It does not validate arbitrary
 Web IDL, resolve every type or generate an adapter. A matching corpus
 ledger alone cannot establish callable coverage. In particular the simple
 primary lookup uses a linear scan and rejects duplicate primary names.
@@ -34,12 +35,15 @@ tar -xzf parser.tgz package/dist/webidl2.js
 export LC_ALL=C
 ./catalog idl/*.idl > corpus.tsv
 node "$src/verify.mjs" idl corpus.tsv "$PWD/package/dist/webidl2.js"
-echo '3c9763ef651be002881e5da26c8c73a685b027a3651dcf9e25fbd1ad9b4dbd0b  corpus.tsv' | sha256sum -c
+echo 'e32dbcf134aa485ceb8497d614b2def92d529a30a5c71c27deedc475eb1e09ef  corpus.tsv' | sha256sum -c
+node "$src/check-fields.mjs"
 ```
 
 Replay on synthesis 3 matched 352 files, 3,736 declaration fragments,
 11,777 members and 2,108 header links, including 405 cross-file partials.
-The ledger had zero unresolved header references.
+The ledger had zero unresolved header references. WebIDL2 agreed on all
+3,415 dictionary fields and all 571 required markers. Dictionary member
+rows append the normalized field name and required flag to the span.
 
 The linked ledger counts both receiver and mixin edges of each includes
 declaration. This adds 272 edges over the initial inventory. The command
@@ -86,7 +90,7 @@ Removing the binding mixin from the compute pass surface must fail
 generation at setBindGroup.
 Browser overload conversion and exception handling still apply. Dictionary projections list fields in argument order. Inherited required
 fields must be present. Optional fields absent from the projection keep
-browser defaults. WebIDL2 still parses each member and the JavaScript
+browser defaults. WebIDL2 still parses interface members and the JavaScript
 client still chooses arguments and sequences asynchronous replies.
 
 Check a missing inherited field from the catalog output directory.

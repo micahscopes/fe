@@ -428,7 +428,12 @@ impl Catalog {
         for i in 0..members.len() {
             let member = members.get(i).unwrap()
             let fragment = member.fragment
-            if getters {
+            if receiver.kind == DICTIONARY {
+                let (field, required) = dictionary_field(source, member.span)?
+                println!("field\t", receiver.name.text(source), "\t", member.relation, "\t", fragment.name.text(source),
+                    "\t", args.get(fragment.file), "\t", member.span.start - fragment.file_start,
+                    "\t", member.span.end - fragment.file_start, "\t", field.text(source), "\t", required)
+            } else if getters {
                 if let Option::Some((property, scalar)) = readonly_scalar(source, member.span)? {
                     let method = snake_case(source, property)
                     let import_owner = snake_case(source, receiver.name)
@@ -445,7 +450,7 @@ impl Catalog {
         Result::Ok(true)
     }
 
-    fn print(self, _ source: MemSpan, _ edges: MemVec<Edge>) uses (args: Args, out: mut Stdout) {
+    fn print(self, _ source: MemSpan, _ edges: MemVec<Edge>) -> Result<ParseError, bool> uses (args: Args, out: mut Stdout) {
         let definitions = self.definitions.as_slice()
         let spans = self.members.as_slice()
         let links = edges.as_slice()
@@ -459,8 +464,15 @@ impl Catalog {
                 "\t", item.member_count)
             for j in 0..item.member_count {
                 let member = spans.get(item.first_member + j).unwrap()
-                println!("member\t", file, "\t", item.name.text(source), "\t",
-                    member.start - item.file_start, "\t", member.end - item.file_start)
+                if item.kind == DICTIONARY {
+                    let (field, required) = dictionary_field(source, member)?
+                    println!("member\t", file, "\t", item.name.text(source), "\t",
+                        member.start - item.file_start, "\t", member.end - item.file_start,
+                        "\t", field.text(source), "\t", required)
+                } else {
+                    println!("member\t", file, "\t", item.name.text(source), "\t",
+                        member.start - item.file_start, "\t", member.end - item.file_start)
+                }
             }
             while next_link < links.len() {
                 let edge = links.get(next_link).unwrap()
@@ -471,7 +483,40 @@ impl Catalog {
                 next_link += 1
             }
         }
+        Result::Ok(true)
     }
+}
+
+// Extract the outer field name before any default. The member scanner
+// already checked delimiter balance. Skip nested type names and attributes.
+fn dictionary_field(_ source: MemSpan, _ span: Span) -> Result<ParseError, (Span, bool)> {
+    var cursor = Cursor { offset: span.start, end: span.end }
+    var required = false
+    var first = true
+    var previous = EMPTY
+    while true {
+        let token = cursor.next(source)?
+        if token.tag == 59 || token.tag == 61 {
+            if previous.start == previous.end || first || (required && token.tag == 61) {
+                return Result::Err(ParseError { offset: token.span.start })
+            }
+            return Result::Ok((previous.identifier(source), required))
+        }
+        if token.tag == END { break }
+        if token.tag == 91 || token.tag == 40 || token.tag == 60 {
+            let closing: u8 = if token.tag == 91 { 93 } else if token.tag == 40 { 41 } else { 62 }
+            cursor.range_end(source, closing)?
+            if token.tag != 91 { first = false }
+            previous = EMPTY
+        } else if first && token.tag == NAME && token.span.is(source, "required") {
+            if required { return Result::Err(ParseError { offset: token.span.start }) }
+            required = true
+        } else {
+            previous = if !first && token.tag == NAME { token.span } else { EMPTY }
+            first = false
+        }
+    }
+    Result::Err(ParseError { offset: span.start })
 }
 
 fn readonly_scalar(_ source: MemSpan, _ span: Span) -> Result<ParseError, Option<(Span, String<4>)>> {
@@ -566,7 +611,10 @@ pub fn main() -> i32 uses (args: Args, fs: Fs, out: mut Stdout, err: mut Stderr)
     match catalog.link(bytes.span()) {
         Result::Ok(edges) => {
             if !surface {
-                catalog.print(bytes.span(), edges)
+                if let Result::Err(error) = catalog.print(bytes.span(), edges) {
+                    eprintln!("malformed dictionary field at byte ", error.offset)
+                    return 1
+                }
             } else {
                 match catalog.print_surface(bytes.span(), edges, name, getters) {
                     Result::Ok(true) => {},
@@ -575,7 +623,7 @@ pub fn main() -> i32 uses (args: Args, fs: Fs, out: mut Stdout, err: mut Stderr)
                         return 1
                     },
                     Result::Err(_) => {
-                        eprintln!("malformed selected getter on ", args.get(2))
+                        eprintln!("malformed selected member on ", args.get(2))
                         return 1
                     },
                 }

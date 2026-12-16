@@ -13,20 +13,20 @@ function surface(receiver,kind="interface"){
     if(surfaces.has(id))return surfaces.get(id)
     const methods=new Map()
     for(const line of readFileSync(receiver+'.tsv','utf8').trimEnd().split('\n')){
-        const [tag,type,relation,owner,file,start,end]=line.split('\t')
-        assert(tag==='surface'&&type===receiver&&/^[1-4]$/.test(relation))
+        const [tag,type,relation,owner,file,start,end,field,required]=line.split('\t')
+        assert(tag===(kind==='dictionary'?'field':'surface')&&type===receiver&&/^[1-4]$/.test(relation))
         assert.match(file,/^idl\/[\w.-]+\.idl$/)
         const source=readFileSync(file).subarray(Number(start),Number(end)).toString()
+        if(kind==='dictionary'){
+            assert(field && /^(true|false)$/.test(required))
+            assert(!methods.has(field),'duplicate dictionary field '+field)
+            methods.set(field,{owner,file,start:Number(start),end:Number(end),source,
+                name:field,required:required==='true'})
+            continue
+        }
         const [iface]=parse(kind+' '+receiver+' { '+source+' };')
         assert.equal(iface.members.length,1)
         const member=iface.members[0]
-        if(kind==='dictionary'){
-            assert.equal(member.type,'field')
-            assert(!methods.has(member.name),'duplicate dictionary field '+member.name)
-            methods.set(member.name,{owner,file,start:Number(start),end:Number(end),source,
-                name:member.name,required:member.required})
-            continue
-        }
         if(member.type==='attribute'&&member.readonly&&!member.special&&member.name){
             const key='get_'+member.name
             assert(!methods.has(key),'ambiguous getter '+receiver+'.'+member.name)

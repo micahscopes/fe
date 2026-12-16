@@ -32,7 +32,7 @@ for (const name of files) {
 const records = readFileSync(ledger, 'utf8').trimEnd().split('\n');
 let current = 0;
 let definitions = 0;
-let members = 0;
+let members = 0, fields = 0, requiredFields = 0;
 let links = 0;
 let crossFilePartials = 0;
 function consume(type, expected) {
@@ -64,7 +64,13 @@ for (const [file, ast] of tree) {
         definitions++;
         let previousMemberEnd = start;
         for (const member of resolvedMembers) {
-            const [memberStart, memberEnd] = consume('member', [file, name]).map(Number);
+            const [begin, finish, ...metadata] = consume('member', [file, name]);
+            const memberStart = Number(begin), memberEnd = Number(finish);
+            if (def.type === 'dictionary') {
+                assert.deepEqual(metadata, [member.name, String(member.required)], name+'.'+member.name);
+                fields++;
+                if (member.required) requiredFields++;
+            } else assert.deepEqual(metadata, []);
             assert(memberStart >= previousMemberEnd && memberEnd < end, `member outside ${name} in ${file}`);
             checkSpan(bytes, memberStart, memberEnd, write([member]));
             previousMemberEnd = memberEnd;
@@ -82,4 +88,4 @@ for (const [file, ast] of tree) {
     }
 }
 assert.equal(current, records.length);
-console.log(JSON.stringify({ files: files.length, definitions, members, links, crossFilePartials }));
+console.log(JSON.stringify({ files: files.length, definitions, members, fields, requiredFields, links, crossFilePartials }));
