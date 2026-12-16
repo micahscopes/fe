@@ -850,3 +850,24 @@ median was 376.368 µs GPU and 5.489 ms host. The corresponding sppark
 CUDA NN runs measured 61.872 µs GPU and 7.025 ms host. The GPU gap is
 6.08×. The host numbers include each harness's own transfer and
 synchronization costs and cannot isolate kernel performance.
+
+### Register pairs inside a seven-layer tile
+
+At any internal boundary, producer lanes i and i+32 own four words.
+Read the next layer's pullback in pairs. Each consumer requests a
+word j and its partner j+64. Inverting the first request yields the
+two consumers of the sums and differences for each i. The Fe CTFE
+function `structure::exchange::register_pairs` checks the partner
+relation, bounds and uniqueness before returning the assignment.
+Changing logical lane numbers between layers lets one invocation
+evaluate both consumers using four private values. A fixed partition
+of lane numbers would miss this opportunity.
+
+`register_tile_law` evaluates all 21 coverings of seven layers by
+singletons and pairs on the 128-element ramp and compares each result
+with the direct DFT. This is a native interpreter of the candidate
+schedules. The current GPU entry still exchanges after every layer.
+A GPU realization must preserve fault reporting and suppress publication
+for the entire failed workgroup, even when one invocation owns several
+butterflies. An observed intermediate layer also needs an explicit
+publication or a break in the pair.

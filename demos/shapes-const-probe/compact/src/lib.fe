@@ -1999,3 +1999,73 @@ fn independent_profiles() {
         }
     }
 }
+
+// A physical invocation takes two producer lanes, then consumes their
+// two sums and two differences locally under a new logical numbering.
+const fn register_tiles() -> [[[usize; 2]; 32]; 6] {
+    var result: [[[usize; 2]; 32]; 6] = [[[0; 2]; 32]; 6]
+    var d: usize = 0
+    while d < 6 {
+        let route = structure::exchange::butterfly_route<128>(d)
+        result[d] = structure::exchange::register_pairs<128, 32>(route)
+        d += 1
+    }
+    result
+}
+
+const REGISTER_TILES: [[[usize; 2]; 32]; 6] = register_tiles()
+
+fn tile_pair(_ d: usize, _ k: usize, _ a: K, _ b: K) -> [K; 2] {
+    let w = K::primitive_root(128)
+    let x = a * pow_size(w, phase(TILE128[d], k))
+    let y = b * pow_size(w, phase(TILE128[d], k+64))
+    [x+y, x-y]
+}
+
+// Every tiling of seven layers by singletons and pairs must have
+// the same meaning, including a pair touching either endpoint.
+#[test]
+fn register_tile_law() {
+    let xs = ramp<K, 128>()
+    let want = dft<K, 128>(xs, K::primitive_root(128))
+    var count: usize = 0
+    for mask in 0..64 {
+        if (mask & (mask << 1)) == 0 {
+            count += 1
+            var values = [K::zero(); 128]
+            for i in 0..64 {
+                values[2*i] = xs[i]
+                values[2*i+1] = xs[i+64]
+            }
+            var d: usize = 0
+            while d < 7 {
+                var out = [K::zero(); 128]
+                if (mask & (1 << d)) != 0 {
+                    for i in 0..32 {
+                        let lo = tile_pair(d, i, values[2*i], values[2*i+1])
+                        let hi = tile_pair(d, i+32, values[2*i+64], values[2*i+65])
+                        for port in 0..2 {
+                            let k = REGISTER_TILES[d][i][port]
+                            let pair = tile_pair(d+1, k, lo[port], hi[port])
+                            out[2*k] = pair[0]
+                            out[2*k+1] = pair[1]
+                        }
+                    }
+                    d += 1
+                } else {
+                    for i in 0..64 {
+                        let pair = tile_pair(d, i, values[2*i], values[2*i+1])
+                        out[2*i] = pair[0]
+                        out[2*i+1] = pair[1]
+                    }
+                }
+                values = structure::exchange::gather<K, 128>(structure::exchange::butterfly_route<128>(d), out)
+                d += 1
+            }
+            for i in 0..64 {
+                assert(values[2*i] == want[i] && values[2*i+1] == want[i+64])
+            }
+        }
+    }
+    assert(count == 21)
+}

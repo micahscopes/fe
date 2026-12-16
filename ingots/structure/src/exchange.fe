@@ -71,3 +71,24 @@ pub const fn source_word(_ step: u32, _ slot: u32) -> u32 {
     let higher = slot >> (step+1)
     ((higher << step) | lower) * 2 + ((slot >> step) & 1)
 }
+
+/// For each producer pair (i, i+W), find both consumer lanes in port
+/// order. A valid block is a permutation of four words with the two
+/// left inputs from i and the two right inputs from i+W. The consumer
+/// numbering can change at each boundary. Reject a nonlocal route.
+pub const fn register_pairs<const N: usize, const W: usize>(
+    _ route: [usize; N],
+) -> [[usize; 2]; W] {
+    assert(N/4 == W && N%4 == 0 && W > 0)
+    var dest = [[N; 2]; W]
+    var k: usize = 0
+    while k < N/2 {
+        let left = route[2*k]
+        let right = route[2*k+1]
+        assert(left < N/2 && right == left + N/2)
+        assert(dest[left/2][left%2] == N)
+        dest[left/2][left%2] = k
+        k += 1
+    }
+    dest
+}
