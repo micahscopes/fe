@@ -2,6 +2,8 @@
 // browser-side orbit arithmetic or reference shader goes into this page.
 import {readFileSync} from 'node:fs'
 import {join} from 'node:path'
+import {deepInputBinding} from '../../webidl-catalog/input.mjs'
+import {animationBinding} from '../../webidl-catalog/animation.mjs'
 import {wordBinding} from '../../webidl-catalog/word-binding.mjs'
 import {retryBinding} from './retry.mjs'
 import {completion} from './reply.mjs'
@@ -13,7 +15,12 @@ const preset=[budget,zoomBits,...component(round(re)),...component(round(im))]
 const wasm=readFileSync(join(dir,'perturb_reference.wasm'))
 const manifest=JSON.parse(readFileSync(join(dir,'perturb_reference.manifest.json')))
 const code=readFileSync(join(dir,'explorer_preview.wgsl'),'utf8')
-const load=`${local('../../shapes-const-probe/compact/gpu-host.js')}
+const camera=readFileSync(join(dir,'orbit_camera.wasm'))
+const cameraManifest=JSON.parse(readFileSync(join(dir,'orbit_camera.manifest.json')))
+const load=`${animationBinding(camera,cameraManifest)}
+${deepInputBinding(cameraManifest)}
+const cameraBytes=Uint8Array.from(atob('${camera.toString('base64')}'),c=>c.charCodeAt(0))
+${local('../../shapes-const-probe/compact/gpu-host.js')}
 ${wordBinding(wasm,manifest,'explorer_frame',completion)}
 ${retryBinding(manifest)}
 ${local('frame.js')}

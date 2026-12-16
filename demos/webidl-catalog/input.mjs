@@ -56,3 +56,48 @@ export function inputBinding(manifest){
     return readFileSync(new URL('input-host.js',import.meta.url),'utf8')+'\n'+subscribeEvents+'\n'+subscribeInput+
         '\nconst inputWords='+words+'\n'
 }
+
+// Unlike the discrete grid, this camera consumes the original wheel
+// units and returns a Q96 view plus the old image's placement.
+function subscribeDeep(target,camera,record,view,accept){
+    const h=inputHost
+    const buffer=new DataView(new ArrayBuffer(8))
+    function bits(x){
+        if(!Number.isFinite(x))throw Error('Nonfinite input')
+        buffer.setFloat64(0,x)
+        return buffer.getBigUint64(0)
+    }
+    let state=Array(18).fill(0n)
+    const names=['pointerdown','pointermove','pointerup','pointercancel','lostpointercapture','wheel']
+    const plan=record(3*names.length,()=>camera.orbit_listeners()).map(Number)
+    if(plan.length!==3*names.length)throw Error('Missing deep subscriptions')
+    const close=subscribeEvents(h.addEventListener,h.removeEventListener,plan,[target],names,
+        {wheel:h.AddEventListenerOptions(false)},(kind,event,name)=>{
+            const wheel=name==='wheel'
+            if(wheel)h.preventDefault(event)
+            const e=wheel?h.WheelEvent(event):h.PointerEvent(event)
+            const r=h.DOMRect(h.getBoundingClientRect(target))
+            const packet=record(32,()=>camera.orbit_deep_input(kind,BigInt(e.pointerId??0),e.button===0,
+                bits(e.clientX),bits(e.clientY),bits(e.deltaY??0),e.deltaMode??0,
+                bits(r.left),bits(r.top),bits(r.width),bits(r.height),...view().slice(1),...state))
+            const [tag,...args]=packet.slice(18).map(Number)
+            if([0,0,13][tag]!==args.length)throw Error('Invalid deep camera reply')
+            if(tag===1)h.setPointerCapture(target,e.pointerId)
+            state=packet.slice(0,18)
+            if(tag===2)accept(args.slice(0,10),...args.slice(10))
+        })
+    close.reset=()=>{state=Array(18).fill(0n)}
+    return close
+}
+
+export function deepInputBinding(manifest){
+    const fields=[['kind','u32'],['id','u64'],['primary','bool'],['x','u64'],['y','u64'],
+        ['delta','u64'],['mode','u32'],...['left','top','width','height'].map(n=>[n,'u64']),
+        ...['zoom',...'abcdefgh'].map(n=>[n,'u32']),...Array.from({length:18},(_,i)=>['s'+i,'u64'])]
+    const params=fields.map(([name,type])=>({name,type,wasm:[type==='u64'?'i64':'i32']}))
+    assert.deepEqual(manifest.exports.filter(e=>e.name==='orbit_deep_input'),
+        [{name:'orbit_deep_input',kind:'function',params,result:null}])
+    assert.deepEqual(manifest.exports.filter(e=>e.name==='orbit_listeners'),
+        [{name:'orbit_listeners',kind:'function',params:[],result:null}])
+    return readFileSync(new URL('input-host.js',import.meta.url),'utf8')+'\n'+subscribeEvents+'\n'+subscribeDeep+'\n'
+}

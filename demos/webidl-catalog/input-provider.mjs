@@ -39,7 +39,7 @@ const parts=[
     method('Element','Element','getBoundingClientRect',0,0,'[NewObject] DOMRect getBoundingClientRect();'),
     method('WheelEvent','Event','preventDefault',0,0,'undefined preventDefault();'),
     project('PointerEvent',[...mouse,['PointerEvent','long','pointerId'],['MouseEvent','short','button']]),
-    project('WheelEvent',[...mouse,['WheelEvent','double','deltaY'],['Event','DOMHighResTimeStamp','timeStamp']]),
+    project('WheelEvent',[...mouse,['WheelEvent','double','deltaY'],['WheelEvent','unsigned long','deltaMode'],['Event','DOMHighResTimeStamp','timeStamp']]),
     project('DOMRect',['left','top','width','height'].map(n=>['DOMRectReadOnly','unrestricted double',n])),
 ]
 assert.equal(member('AddEventListenerOptions','AddEventListenerOptions','passive'),'boolean passive;')

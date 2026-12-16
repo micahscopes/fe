@@ -12,7 +12,9 @@ header,footer{width:min(100%,960px);margin:auto}
 h1{font:normal 30px Georgia,serif;margin:0;letter-spacing:-1px}
 a{color:#d1c7ec;text-underline-offset:4px}
 section{display:grid;place-items:center}
-canvas{display:block;width:min(100%,max(300px,100svh - 166px),960px);height:auto;aspect-ratio:1;background:#100e19;border-radius:6px}
+article{overflow:hidden;touch-action:none;cursor:grab;width:min(100%,max(300px,100svh - 166px),960px);height:auto;aspect-ratio:1;background:#100e19;border-radius:6px}
+article:active{cursor:grabbing}
+canvas{display:block;width:100%;height:100%;transform-origin:0 0}
 small,output{font:13px/1.5 ui-monospace,monospace;color:#c7beda;font-variant-numeric:tabular-nums}
 button{font:inherit;font-variant-numeric:tabular-nums;border:1px solid #514963;border-radius:8px;background:#211d30;color:inherit;padding:9px 14px;cursor:pointer}
 button[aria-pressed=true]{background:#d7c7ff;border-color:#d7c7ff;color:#191326}
@@ -21,8 +23,8 @@ nav{gap:7px}
 @media(max-width:620px){main{padding-top:max(16px,env(safe-area-inset-top));padding-bottom:max(16px,env(safe-area-inset-bottom))}small{width:100%}footer{justify-content:center}}
 </style>
 <main>
-<header><h1>Orbit · Deep view</h1><a href="/">Explorer</a><small>77,120,816× · 1,856 iterations</small></header>
-<section><canvas width="64" height="64" aria-label="Mandelbrot set at the original deep opening view"></canvas></section>
+<header><h1>Orbit · Deep view</h1><button id="home">Home</button><a href="/">Explorer</a><small>77,120,816× · 1,856 iterations</small></header>
+<section><article><canvas width="64" height="64" aria-label="Mandelbrot set · Drag to pan, tap, pinch or scroll to zoom"></canvas></article></section>
 <footer>
 <nav aria-label="Render resolution"><span>Pixels</span><button>64</button><button>128</button><button>256</button><button>512</button></nav>
 <output role="status">Preparing WebGPU…</output>
@@ -31,11 +33,35 @@ nav{gap:7px}
 <script type="module">
 /* LOAD */
 const canvas=document.querySelector('canvas'),ctx=canvas.getContext('2d')
-const status=document.querySelector('output'),buttons=[...document.querySelectorAll('button')]
+const status=document.querySelector('output'),buttons=[...document.querySelectorAll('nav button')]
 let orbit,revision=0n,controller,running=false,closed=false,requested=256
 const current=()=>revision
+const targetBox=document.querySelector('article')
+let view=preset,unsubscribe,scale=1,tx=0,ty=0,displayed
+function place(){
+    canvas.style.transform='translate('+(100*tx)+'%,'+(100*ty)+'%) scale('+scale+')'
+}
+function clearPlacement(){
+    scale=1
+    tx=ty=0
+    canvas.style.transform=''
+}
+function change(next,x,y,k){
+    if(next.every((v,i)=>v===view[i]))return
+    const factor=k/1048576
+    tx=tx*factor+x/1048576
+    ty=ty*factor+y/1048576
+    scale*=factor
+    place()
+    view=next
+    select(requested)
+}
 function select(side){
     requested=side
+    const zoom=new Float32Array(Uint32Array.of(view[1]).buffer)[0]
+    const mag=Math.fround(3/zoom)
+    document.querySelector('small').textContent=mag.toLocaleString('en-US',{maximumFractionDigits:2})+'× · '+view[0].toLocaleString('en-US')+' iterations'
+    document.querySelector('#home').disabled=view===preset
     revision++
     controller?.abort()
     for(const b of buttons)b.setAttribute('aria-pressed',String(Number(b.textContent)===side))
@@ -46,20 +72,22 @@ async function draw(){
     try{
         await orbit.prepare(1,()=>{status.textContent='Compiling the preview…'})
         while(!closed){
-            const epoch=revision,target=requested
+            const epoch=revision,target=requested,snapshot=view
             controller=new AbortController()
             const {signal}=controller
             try{
-                const levels=canvas.dataset.side?[target]:[64,target].filter((x,i,a)=>a.indexOf(x)===i)
+                const levels=displayed===snapshot?[target]:[64,target].filter((x,i,a)=>a.indexOf(x)===i)
                 for(const side of levels){
                     const start=performance.now()
                     status.textContent='Rendering '+side+' × '+side+'…'
-                    const result=await orbit.resolvedPreview([side,...preset],epoch,current,{
+                    const result=await orbit.resolvedPreview([side,...snapshot],epoch,current,{
                         limit:65536,signal,onRetry:()=>{status.textContent='Checking boundary pixels…'}
                     })
                     status.textContent='Applying the palette…'
                     const {rgba}=await orbit.colourPreview(result.samples,epoch,current,signal)
                     if(signal.aborted||epoch!==revision||closed)break
+                    clearPlacement()
+                    displayed=snapshot
                     canvas.width=canvas.height=side
                     ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer),side,side),0,0)
                     canvas.dataset.side=String(side)
@@ -72,14 +100,25 @@ async function draw(){
     finally{running=false}
 }
 for(const b of buttons)b.onclick=()=>select(Number(b.textContent))
+document.querySelector('#home').onclick=()=>{
+    unsubscribe?.reset()
+    view=preset
+    clearPlacement()
+    select(requested)
+}
 select(requested)
 addEventListener('pagehide',event=>{
     if(event.persisted)return
     closed=true
     controller?.abort()
+    unsubscribe?.()
     orbit?.close()
 })
 try{
+    const clock=animationPort(window,()=>camera,current)
+    const {instance:{exports:camera}}=await WebAssembly.instantiate(cameraBytes,
+        {env:{...clock.imports,__fe_revert(){throw Error('Fe camera rejected the request')}}})
+    if(!closed)unsubscribe=subscribeDeep(targetBox,camera,clock.record,()=>view,change)
     orbit=await create()
     if(closed)orbit.close()
     else draw()

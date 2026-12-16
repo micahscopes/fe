@@ -6,7 +6,7 @@ const inputHost={
     getBoundingClientRect:(self)=>self.getBoundingClientRect(),
     preventDefault:(self)=>self.preventDefault(),
     PointerEvent:self=>({clientX:self.clientX,clientY:self.clientY,pointerId:self.pointerId,button:self.button}),
-    WheelEvent:self=>({clientX:self.clientX,clientY:self.clientY,deltaY:self.deltaY,timeStamp:self.timeStamp}),
+    WheelEvent:self=>({clientX:self.clientX,clientY:self.clientY,deltaY:self.deltaY,deltaMode:self.deltaMode,timeStamp:self.timeStamp}),
     DOMRect:self=>({left:self.left,top:self.top,width:self.width,height:self.height}),
     AddEventListenerOptions:passive=>({passive})
 }
