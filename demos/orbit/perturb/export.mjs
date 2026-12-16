@@ -9,7 +9,7 @@ const start=`${local('../../shapes-const-probe/compact/gpu-host.js')}
 ${local('frame.js')}
 const orbit=await openOrbit(Uint8Array.from(atob('${wasm}'),c=>c.charCodeAt(0)),${JSON.stringify(shader)})`
 if(process.argv[3]==='page') {
-    console.log(local('page.html').replace('/* LOAD */',()=>start))
+    console.log(local('page.html').replace('/* LOAD */',()=>start).replace('/* CONTROLS */',()=>local('controls.js')))
     process.exitCode=0
 } else {
 const expected=JSON.parse(local('../site/expected.json'))

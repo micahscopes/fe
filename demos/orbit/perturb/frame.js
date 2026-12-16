@@ -40,6 +40,7 @@ async function openOrbit(wasm, code) {
         const dst=buffer(size,U.STORAGE|U.COPY_SRC|U.COPY_DST)
         const status=buffer(4,U.STORAGE|U.COPY_SRC)
         const read=buffer(size+4,U.COPY_DST|U.MAP_READ)
+        try {
         host.GPUDevice_pushErrorScope(d,'validation')
         host.GPUQueue_writeBuffer(queue,src,0,input)
         host.GPUQueue_writeBuffer(queue,dst,0,new Uint32Array(n+1).fill(sentinel))
@@ -63,6 +64,7 @@ async function openOrbit(wasm, code) {
         let retries=0
         let last=performance.now()
         const colours=new Uint32Array(n)
+        const palette=Uint32Array.from({length:budget+1},(_,i)=>fe.orbit_colour(i))
         for(let i=0;i<n;i++) {
             if(counts[i]===0xffffffff) {
                 if(performance.now()-last>32) {
@@ -74,15 +76,26 @@ async function openOrbit(wasm, code) {
                 counts[i]=fe.orbit_retry(...request,i)
             }
             if(counts[i]>budget) throw Error('Unresolved pixel '+i)
-            colours[i]=fe.orbit_colour(counts[i])
+            colours[i]=palette[counts[i]]
         }
         return {width,height,counts,colours,retries,prefix:(input.length-12)/9}
+        } finally {
+            for(const b of [src,dst,status,read])host.GPUBuffer_destroy(b)
+        }
     }
+    function capture(fn,...args) {
+        packet=[]
+        fn(...args)
+        return packet
+    }
+    const level=(view,target)=>fe.orbit_level(target,view[3])
+    const move=(view,from,to,step)=>capture(fe.orbit_move,...view,from,to,Math.max(8,Math.min(96,view[3]+step)))
+    const band=(view,level,row)=>capture(fe.orbit_band,...view,level,row)
     function focus(view,index) {
         packet=[]
         fe.orbit_focus(...view,index)
         return packet
     }
-    return {frame,focus,close:()=>host.GPUDevice_destroy(d),
+    return {frame,focus,level,move,band,close:()=>host.GPUDevice_destroy(d),
         vendor:adapter.info.vendor,architecture:adapter.info.architecture}
 }

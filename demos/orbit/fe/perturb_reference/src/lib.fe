@@ -1061,3 +1061,65 @@ pub fn orbit_focus(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32,
     send_component(component(a,b,c,d).plus(delta.re).unwrap())
     send_component(component(e,f,g,h0).plus(delta.im).unwrap())
 }
+
+// Refinement doubles both dimensions and halves pixel spacing. Camera
+// history remains in the base grid so resizing cannot change the view.
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_level(_ target: u32, _ exponent: u32) -> u32 {
+    var level: u32 = 0
+    while level < 2 && exponent+level < 96 && (448 << level) < target {
+        level += 1
+    }
+    level
+}
+
+#[cfg(target = "wasm")]
+fn emit_view(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32, _ point: Complex)
+    uses (log: mut std::wasm::Log)
+{
+    std::wasm::log_u64(w as u64)
+    std::wasm::log_u64(h as u64)
+    std::wasm::log_u64(steps as u64)
+    std::wasm::log_u64(exponent as u64)
+    send_component(point.re)
+    send_component(point.im)
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_band(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h0: u32,
+    _ level: u32, _ first: u32,
+) uses (log: mut std::wasm::Log) {
+    assert(w == 448 && h == 320 && level <= 2 && exponent+level <= 96)
+    let width = w << level
+    let height = h << level
+    assert(first < height)
+    let rows = 320 >> level
+    let count = if height-first < rows { height-first } else { rows }
+    // h - count - 2*first is the signed displacement in half pixels.
+    let dy = displacement(first,height-count+1,exponent+level).negated()
+    let point = Complex {
+        re: component(a,b,c,d),
+        im: component(e,f,g,h0).plus(dy).unwrap(),
+    }
+    emit_view(width,count,steps,exponent+level,point)
+}
+
+// A drag or zoom preserves the plane point under the initial contact.
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_move(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h0: u32,
+    _ source: u32, _ dest: u32, _ next: u32,
+) uses (log: mut std::wasm::Log) {
+    assert(next >= 8 && next <= 96)
+    let old = offset(source,w,h,exponent)
+    let new = offset(dest,w,h,next)
+    let point = Complex {
+        re: component(a,b,c,d).plus(old.re).unwrap().plus(new.re.negated()).unwrap(),
+        im: component(e,f,g,h0).plus(old.im).unwrap().plus(new.im.negated()).unwrap(),
+    }
+    emit_view(w,h,steps,next,point)
+}
