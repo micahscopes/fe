@@ -30,10 +30,14 @@ async function runProfiles(assets,options) {
                 switch(state&255){
                 case 1:
                     adapter=await host.GPU_requestAdapter(host.Navigator_get_gpu(navigator))
-                    if(!adapter)throw Error('No WebGPU adapter available.')
+                    if(adapter===null){
+                        ok=2
+                        failure=Error('No WebGPU adapter available.')
+                    }else if(!adapter)throw Error('Invalid adapter reply.')
                     break
                 case 2:
                     device=await host.GPUAdapter_requestDevice(adapter)
+                    if(!device)throw Error('Invalid device reply.')
                     host.GPUDevice_get_lost(device).then(info=>{
                         if(!released)loss=Error('WebGPU device lost. '+host.GPUDeviceLostInfo_get_message(info))
                     })

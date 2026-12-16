@@ -154,7 +154,35 @@ impl Generate for Discovery {
     }
 }
 pub mod discovery with (Discovery)
-use discovery::{GPU, GPUAdapter}
+pub use discovery::{GPU, GPUAdapter}
+
+// A serial discovery session has exactly one adapter and device slot.
+// Ticket 1 accepts null, ticket 2 requires a device. A rejected promise
+// is distinct from a successful null reply. Browser objects stay in JS.
+pub enum DiscoveryError { Rejected, InvalidReply }
+
+impl<T> Pending<T> {
+    pub fn ticket(self) -> u32 { self.ticket }
+}
+
+pub fn adapter_reply(_ ticket: u32, _ outcome: u32) -> Result<DiscoveryError, Option<AdapterHandle>> {
+    if ticket != 1 { return Result::Err(DiscoveryError::InvalidReply) }
+    match outcome {
+        0 => Result::Err(DiscoveryError::Rejected),
+        1 => Result::Ok(Option::Some(AdapterHandle { slot: 0 })),
+        2 => Result::Ok(Option::None),
+        _ => Result::Err(DiscoveryError::InvalidReply),
+    }
+}
+
+pub fn device_reply(_ ticket: u32, _ outcome: u32) -> Result<DiscoveryError, DeviceHandle> {
+    if ticket != 2 { return Result::Err(DiscoveryError::InvalidReply) }
+    match outcome {
+        0 => Result::Err(DiscoveryError::Rejected),
+        1 => Result::Ok(DeviceHandle { slot: 0 }),
+        _ => Result::Err(DiscoveryError::InvalidReply),
+    }
+}
 
 pub struct Browser {}
 impl GPU for Browser {
@@ -169,7 +197,13 @@ fn generated_discovery_replies() {
     let browser = Browser {}
     let adapter: Pending<Option<AdapterHandle>> = browser.requestAdapter()
     assert(adapter.ticket == 1)
-    let available = AdapterHandle { slot: 7 }
+    let available = adapter_reply(adapter.ticket(), 1).unwrap().unwrap()
     let device: Pending<DeviceHandle> = available.requestDevice()
-    assert(device.ticket == 9)
+    assert(device.ticket == 2)
+    assert(device_reply(device.ticket(), 1).unwrap().slot == 0)
+    assert(adapter_reply(1, 2).unwrap().is_none())
+    assert(adapter_reply(1, 0).is_err())
+    assert(adapter_reply(2, 1).is_err())
+    assert(device_reply(2, 2).is_err())
+    assert(device_reply(1, 1).is_err())
 }

@@ -4,6 +4,9 @@ use core::meta::{Code, Generate, Item, append, ident}
 use core::result::Result
 use ctfe_lexer::{parse_webidl, span_eq_bytes, IdlInterface, IdlTypeKind, ParseError}
 
+use ctfe_lexer::{Browser, adapter_reply, device_reply}
+use ctfe_lexer::webidl_interface::{GPU, GPUAdapter}
+
 pub struct DeviceBindings {}
 
 const fn bind<const L: usize>(_ src: [u8; L]) -> Code<Item> {
@@ -16,16 +19,6 @@ const fn bind<const L: usize>(_ src: [u8; L]) -> Code<Item> {
     let op = iface.operations[0]
     assert(!op.is_static && !op.return_ty.nullable)
     let method = ident(src, op.name.start, op.name.end())
-    if span_eq_bytes(src, iface.name, b"GPU") {
-        assert(span_eq_bytes(src, op.name, b"requestAdapter") && op.param_count == 0)
-        assert(span_eq_bytes(src, op.return_ty.span, b"Promise<GPUAdapter?>"))
-        return quote { pub fn ${method}() -> u32 { 1 } }
-    }
-    if span_eq_bytes(src, iface.name, b"GPUAdapter") {
-        assert(span_eq_bytes(src, op.name, b"requestDevice") && op.param_count == 0)
-        assert(span_eq_bytes(src, op.return_ty.span, b"Promise<GPUDevice>"))
-        return quote { pub fn ${method}() -> u32 { 2 } }
-    }
     assert(span_eq_bytes(src, iface.name, b"GPUDevice"))
     if span_eq_bytes(src, op.name, b"pushErrorScope") {
         assert(op.param_count == 1 && op.return_ty.kind == IdlTypeKind::Undefined)
@@ -44,12 +37,10 @@ const fn bind<const L: usize>(_ src: [u8; L]) -> Code<Item> {
 
 impl Generate for DeviceBindings {
     const fn generate() -> Code<Item> {
-        let adapter = bind(b"interface GPU { Promise<GPUAdapter?> requestAdapter(); };")
-        let device = bind(b"interface GPUAdapter { Promise<GPUDevice> requestDevice(); };")
         let push = bind(b"interface GPUDevice { undefined pushErrorScope(GPUErrorFilter filter); };")
         let pop = bind(b"interface GPUDevice { Promise<GPUError?> popErrorScope(); };")
         let release = bind(b"interface GPUDevice { undefined destroy(); };")
-        append(append(adapter, device), append(push, append(pop, release)))
+        append(push, append(pop, release))
     }
 }
 pub mod gpu with (DeviceBindings)
@@ -58,9 +49,23 @@ pub mod gpu with (DeviceBindings)
 // scope closure and device release. Only state 7 publishes a receipt.
 pub fn advance(_ state: u32, _ success: u32) -> u32 {
     let ok = success == 1
-    if state == 0 && ok { return gpu::requestAdapter() }
-    if state == 1 && ok { return gpu::requestDevice() }
-    if state == 2 && ok { return gpu::pushErrorScope() }
+    if state == 0 && ok {
+        let browser = Browser {}
+        return browser.requestAdapter().ticket()
+    }
+    if state == 1 {
+        return match adapter_reply(state, success) {
+            Result::Ok(Option::Some(adapter)) => adapter.requestDevice().ticket(),
+            Result::Ok(Option::None) => 0,
+            Result::Err(_) => 0,
+        }
+    }
+    if state == 2 {
+        return match device_reply(state, success) {
+            Result::Ok(_) => gpu::pushErrorScope(),
+            Result::Err(_) => 0,
+        }
+    }
     if state == 3 { return if ok { 4 } else { 256 + gpu::destroy() } }
     if state == 4 { return gpu::popErrorScope() + if ok { 0 } else { 256 } }
     if state == 5 || state == 261 {
@@ -73,6 +78,7 @@ pub fn advance(_ state: u32, _ success: u32) -> u32 {
 #[test]
 fn resource_lifetime() {
     assert(advance(0,1) == 1 && advance(1,1) == 2 && advance(2,1) == 3)
+    assert(advance(1,2) == 0 && advance(2,2) == 0)
     assert(advance(3,1) == 4 && advance(4,1) == 5 && advance(5,1) == 6)
     assert(advance(6,1) == 7 && advance(7,1) == 0)
     assert(advance(1,0) == 0 && advance(2,0) == 0 && advance(3,0) == 262)

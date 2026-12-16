@@ -45,6 +45,9 @@ The discovery example projects the default-argument forms of requestAdapter
 and requestDevice. The generated traits distinguish a promise resolving to
 a nullable adapter from one resolving to a device. The parser retains
 inner nullability separately from the outer marker. Pending<T> is a typed
-ticket in a test transport. The fixture exercises method generation and
-static reply types only. It does not implement browser promise delivery,
-rejection or handle lifetime.
+ticket for a serial discovery session. The compact preview uses the
+generated traits and delivers browser promise outcomes through its
+device_step export. Outcome 0 means rejection, 1 means a handle and 2
+means a resolved null adapter. A null device is invalid. JavaScript
+retains the browser objects and awaits promises. The ticket is scoped
+to one sequential discovery and does not identify concurrent sessions.

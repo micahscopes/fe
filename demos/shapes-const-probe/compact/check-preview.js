@@ -361,6 +361,9 @@ async function checkCompilation(html){
 async function checkDevice(html){
     const cases=[
         ['no adapter','await host.GPU_requestAdapter(host.Navigator_get_gpu(navigator))','null','1',0,'No WebGPU adapter'],
+        ['adapter rejection','await host.GPU_requestAdapter(host.Navigator_get_gpu(navigator))',
+            'await Promise.reject(Error("unavailable"))','1',0,'unavailable'],
+        ['missing device','await host.GPUAdapter_requestDevice(adapter)','null','12',0,'Invalid device reply'],
         ['denied','await host.GPUAdapter_requestDevice(adapter)','await Promise.reject(Error("denied"))','12',0,'denied'],
         ['scope','host.GPUDevice_pushErrorScope(device,\'validation\')','(()=>{throw Error("scope")})()','1236',0,'scope'],
         ['loss','host.GPUDevice_get_lost(device).then','window.lose=info=>{loss=Error("WebGPU device lost. "+info.message)};host.GPUDevice_get_lost(device).then',
@@ -377,7 +380,8 @@ async function checkDevice(html){
         try{
             if(!html.includes(original))throw Error('missing device injection '+name)
             let src=html.replace(original,()=>mutation)
-                .replace('let adapter,device','window.ops="";window.sent=0;window.releases=0;let adapter,device')
+                .replace('let adapter,device','window.ops="";window.replies=[];window.sent=0;window.releases=0;let adapter,device')
+                .replace('state=fe.device_step(state,ok)','window.replies.push(ok);state=fe.device_step(state,ok)')
                 .replace('switch(state&255)','window.ops+=String(state&255);switch(state&255)')
                 .replace('host.GPUQueue_submit(host.GPUDevice_get_queue(device),', 'window.sent++;host.GPUQueue_submit(host.GPUDevice_get_queue(device),')
                 .replaceAll('host.GPUDevice_destroy(device)', 'void (window.releases++,host.GPUDevice_destroy(device))')
@@ -393,6 +397,8 @@ async function checkDevice(html){
                 if(doc().querySelector('footer')||doc().querySelector('#status')?.textContent.startsWith('Unable'))break
             }
             const status=doc().querySelector('#status')?.textContent
+            if(name==='no adapter'&&w.replies.join()!=='2')throw Error('null was not delivered')
+            if(name==='adapter rejection'&&w.replies.join()!=='0')throw Error('rejection was not delivered')
             if(w.ops!==sequence||w.releases!==Number(sequence.endsWith('6'))||w.sent!==submits||
                 (message?(!status.includes(message)||!doc().querySelector('form').hidden||
                     doc().querySelector('article').children.length):!doc().querySelector('footer')))
