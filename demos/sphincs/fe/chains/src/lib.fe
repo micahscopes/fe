@@ -609,3 +609,35 @@ pub fn observed_chains() uses (
     value = chain(ref seed, ref label, value, first, end)
     write_digest(ref value, base)
 }
+
+/// Same input and arithmetic as the retained route. The observer reads
+/// the endpoint of the pass ending exactly at its requested prefix.
+#[cfg(target = "gpu")]
+pub fn split_chains() uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>,
+) {
+    let index = at.global_x()
+    let count = src.load(0)
+    if index >= count { return }
+    let k = src.load(9)
+    let start = src.load(2)
+    assert(k > 0 && k < STEPS)
+    let a: u32 = STOPS[k as usize][0].downcast_truncate()
+    let b: u32 = STOPS[k as usize][1].downcast_truncate()
+    assert(start == 0 || start == a || start == b)
+    let end = if start == 0 { a } else if start == a { b } else { STEPS }
+    let label = lower_label(index)
+    let seed = read_digest(3)
+    let base = (index as usize)*5
+    let value = chain(ref seed, ref label, read_digest(10+base), start, end)
+    write_digest(ref value, base)
+}
+
+#[cfg(target = "gpu")]
+pub fn observation_plan() uses (dst: mut WriteBuffer<0, u32>) {
+    for k in 1..15 {
+        dst.store(3*(k-1), LATE[k].downcast_truncate())
+        dst.store(3*(k-1)+1, STOPS[k][0].downcast_truncate())
+        dst.store(3*(k-1)+2, STOPS[k][1].downcast_truncate())
+    }
+}

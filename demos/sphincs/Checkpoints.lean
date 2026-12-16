@@ -68,24 +68,38 @@ theorem midpoint {limit a b : Nat} (size : a+b = limit+limit)
   omega
 
 /-- Preserve a full intermediate value during whichever pass contains
-    the requested step. At the midpoint the endpoint itself suffices. -/
-def retained (first limit k : Nat) (x : α) : α × α :=
-  if k ≤ limit then
-    let (saved, _, final) := split step first k (limit-k) limit x
+    the requested step. The two pass lengths need not be equal. -/
+def retained (first left right k : Nat) (x : α) : α × α :=
+  if k ≤ left then
+    let (saved, _, final) := split step first k (left-k) right x
     (saved, final)
   else
-    let (_, saved, final) := split step first limit (k-limit) (limit+limit-k) x
+    let (_, saved, final) := split step first left (k-left) (left+right-k) x
     (saved, final)
 
-theorem retainedMeaning (first limit k : Nat) (within : k ≤ limit+limit) (x : α) :
-    retained step first limit k x =
-      (run step first x k, run step first x (limit+limit)) := by
+theorem retainedMeaning (first left right k : Nat) (within : k ≤ left+right) (x : α) :
+    retained step first left right k x =
+      (run step first x k, run step first x (left+right)) := by
   unfold retained
   split
-  · rw [publications, show k+(limit-k) = limit by omega]
-  · rw [publications, show limit+(k-limit) = k by omega,
-        show k+(limit+limit-k) = limit+limit by omega]
+  · rw [publications, show k+(left-k) = left by omega]
+  · rw [publications, show left+(k-left) = k by omega,
+        show k+(left+right-k) = left+right by omega]
+
+/-- Both possible observed boundaries in a three-pass cover agree with
+    the corresponding two-pass retained program, including odd lengths. -/
+theorem sameObservation (first left right a b c : Nat)
+    (size : left+right = a+b+c) (x : α) :
+    let (p, q, y) := split step first a b c x
+    retained step first left right a x = (p, y) ∧
+    retained step first left right (a+b) x = (q, y) := by
+  rw [publications]
+  dsimp only
+  rw [retainedMeaning step first left right a (by omega),
+      retainedMeaning step first left right (a+b) (by omega), size]
+  exact ⟨rfl, rfl⟩
 
 #print axioms midpoint
 #print axioms retainedMeaning
+#print axioms sameObservation
 end Checkpoints

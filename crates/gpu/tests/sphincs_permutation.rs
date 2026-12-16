@@ -471,6 +471,20 @@ fn check_observer(chains: bool) {
     let kernel = lower_function(&db, find_func(&db, top, entry).unwrap()).unwrap();
     let (wgsl, _) = wgsl_roundtrip(&kernel.module);
     assert!(kernel.manifest.as_ref().unwrap().status);
+    let split = entry.replace("observed_", "split_");
+    let boundary = lower_function(&db, find_func(&db, top, &split).unwrap()).unwrap();
+    let (split_code, _) = wgsl_roundtrip(&boundary.module);
+    assert!(boundary.manifest.as_ref().unwrap().status);
+    let plan = lower_function(&db, find_func(&db, top, "observation_plan").unwrap()).unwrap();
+    let mut state = StageState {
+        buffers: BTreeMap::from([(0, vec![0; 3 * (steps - 1)])]),
+        global_x: 0,
+    };
+    assert_eq!(
+        run_dispatch(&plan.module, plan.root, &mut state, 1).unwrap(),
+        Dispatch::Completed
+    );
+    let plan = &state.buffers[&0];
     let mut cases = Vec::new();
     let initial = [
         [0; 25],
@@ -493,6 +507,33 @@ fn check_observer(chains: bool) {
                     .collect()
             }
         };
+        let [saved, a, b] = plan.as_chunks::<3>().0[k - 1].map(|x| x as usize);
+        assert_eq!(saved, cut);
+        assert!(0 < a && a < b && b < steps && (k == a || k == b));
+        let mut input = if chains {
+            let mut v = vector::chain_case(31 + k % 2, true, 0, 0).0;
+            v.insert(9, k as u32);
+            v
+        } else {
+            let mut v = vec![2, k as u32, 0];
+            v.extend(reference(0));
+            v
+        };
+        for end in [a, b, steps] {
+            let mut stage = StageState {
+                buffers: BTreeMap::from([(0, input.clone()), (1, empty.clone())]),
+                global_x: 0,
+            };
+            assert_eq!(
+                run_dispatch(&boundary.module, boundary.root, &mut stage, 3).unwrap(),
+                Dispatch::Completed
+            );
+            let mut want = empty.clone();
+            want[..2 * width].copy_from_slice(&reference(end));
+            assert_eq!(stage.buffers[&1], want);
+            input[2] = end as u32;
+            input[header..].copy_from_slice(&stage.buffers[&1][..2 * width]);
+        }
         let mut current = reference(0);
         let mut output = empty.clone();
         for (start, end) in [(0, cut), (cut, steps)] {
@@ -546,6 +587,26 @@ fn check_observer(chains: bool) {
         assert_eq!(stage.buffers[&1], empty);
     }
     if let Some(dir) = common::out_dir() {
+        std::fs::write(dir.join(format!("{split}.wgsl")), split_code).unwrap();
+        std::fs::write(dir.join(format!("{entry}.plan")), format!("{plan:?}")).unwrap();
+        if !chains {
+            // Distinct, reproducible states across 64 full workgroups.
+            for end in [0, 8, 16, 24] {
+                let bytes: Vec<_> = (0..4096u32)
+                    .flat_map(|lane| {
+                        let state = std::array::from_fn(|i| {
+                            let x = lane * 50 + 2 * i as u32;
+                            u64::from(x.wrapping_mul(2654435761))
+                                | (u64::from((x + 1).wrapping_mul(2654435761)) << 32)
+                        });
+                        keccak_prefix(state, end)
+                            .into_iter()
+                            .flat_map(u64::to_le_bytes)
+                    })
+                    .collect();
+                std::fs::write(dir.join(format!("rounds-{end}.expected")), bytes).unwrap();
+            }
+        }
         std::fs::write(dir.join(format!("{entry}.wgsl")), wgsl).unwrap();
         std::fs::write(dir.join(format!("{entry}.json")), format!("{cases:?}")).unwrap();
     }
