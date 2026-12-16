@@ -42,6 +42,11 @@ pub const fn plan(_ command: u32) -> Plan {
 }
 
 pub const fn expand(_ command: u32, _ expected: u32, _ counts: [u32; 10]) -> Plan {
+    expand_widths(command, expected, counts, command == 0xfffffff6)
+}
+
+// Literal widths allow a single cover to use both four and seven.
+pub const fn expand_widths(_ command: u32, _ expected: u32, _ counts: [u32; 10], _ literal: bool) -> Plan {
     assert(expected != 0)
     let replay = command == 0xfffffff6
     let cooperative = command == 0xfffffff7 || command == 0xfffffff8
@@ -52,14 +57,20 @@ pub const fn expand(_ command: u32, _ expected: u32, _ counts: [u32; 10]) -> Pla
     var start: u32 = 0
     var count: u32 = 0
     while word != 0 {
-        let tag = if replay { word & 7 } else { word & 3 }
+        let tag = if literal { word & 7 } else { word & 3 }
         assert(tag != 0)
-        let width = if replay { tag } else if tag == 3 { if cooperative { 7 } else { 4 } } else { tag }
+        let width = if literal { tag } else if tag == 3 { if cooperative { 7 } else { 4 } } else { tag }
         assert(width == 1 || width == 2 || width == 4 || width == 7)
         assert(start+width <= 16)
         if snapshot && count == 0 { assert(width == 1) }
         let tile = width == 7
-        let divisor: u32 = if tile { if replay { 128 } else { 128 * counts[start as usize] } } else { 64 << width }
+        var divisor: u32 = 128
+        if !tile { divisor = 64 << width }
+        else if !replay {
+            let tiles = counts[start as usize]
+            assert(tiles == 1 || tiles == 2 || tiles == 4)
+            divisor *= tiles
+        }
         assert(divisor > 0 && N%divisor == 0)
         entries[count as usize] = Launch {
             start, width,
@@ -72,7 +83,7 @@ pub const fn expand(_ command: u32, _ expected: u32, _ counts: [u32; 10]) -> Pla
         }
         start += width
         count += 1
-        word = if replay { word >> 3 } else { word >> 2 }
+        word = if literal { word >> 3 } else { word >> 2 }
     }
     assert(start == 16)
     Plan { command, word: expected, count, entries }

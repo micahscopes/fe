@@ -1231,3 +1231,36 @@ In separate order controls with those shaders, four tiles favoured
 The old ordering result does not generalize. Keep whole-plan samples tied
 to shader hashes and compare alternatives within the same run. The
 separate runs had different absolute timings even for identical plans.
+
+### Whole-program comparison with a first-layer observer
+
+Use the same directory and browser procedure as above, adding frontier
+after each mode (json, forward, reverse). Pass the three saved JSON files
+in that order to layout_report.py after the calibration directory.
+The first replay selects by median GPU span. The second evaluates the
+choice with the variant order reversed. Each uses 30 timed rounds per
+plan. The host supplies measurements and the offline comparison. Fe CTFE
+enumerates the launches, including physical group counts, before timing.
+
+The observer fixes the first pass at width one. For the remaining three
+passes Fe tests all 216 combinations of private widths 1, 2, 4 and
+cooperative width 7 at one, two or four tiles. Exactly 36 cover all 16
+layers. Nine include two width-four passes. A dominance argument that
+replaces a width-four pass with two passes changes the launch budget,
+so it cannot prune this search. The independent recursive checker
+compares the complete set including modeled prices.
+
+For one RDNA 3 pair with the newer shaders the held-out median GPU
+spans in microseconds were as follows.
+
+| Thread cap | Interval choice | Whole-plan choice | Best on second run |
+|---|---:|---:|---:|
+| 64 | 374.3 | 360.2 | 360.2 |
+| 128 | 366.2 | 352.9 | 352.9 |
+| 256 | 351.9 | 341.4 | 341.4 |
+
+All three trained choices moved the private layer earlier, retaining
+the same two tile counts. This pair alone cannot establish a stable
+preference given the earlier order controls. The cap filters eligible
+workgroups on one device. The timings include snapshot copies and gaps.
+The live planner still uses interval prices.

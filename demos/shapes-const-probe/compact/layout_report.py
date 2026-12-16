@@ -59,6 +59,18 @@ def check_witnesses(regular, tiles, gap, receipt):
                 yield work+ns+(gap if rest else 0), ((width, count),)+rest
 
     plans = receipt["plans"]
+    if len(plans) == 36:
+        # Include four-layer passes and every legal split, independently
+        # of the Fe digit encoding and of the optimizer's dominance rule.
+        expected = {(cost, path) for cost, path in paths(7, True, 0) if len(path) == 4}
+        actual = set()
+        for name, plan in plans.items():
+            path = tuple((s["width"], s["tiles"]) for s in plan["steps"])
+            assert name == "tiles" + ",".join(str(t) for _, t in path) + "@exposed"
+            actual.add((plan["cost"], path))
+        assert len(expected) == 36 and expected == actual
+        print("Complete four-pass snapshot set", len(expected), "model minimum", min(expected))
+        return
     assert len(plans) == 10
     for visible in (False, True):
         for mask in (1, 2, 3, 4, 7):
@@ -94,6 +106,28 @@ def summarize(receipt, run):
               "wall ms", round(median(r["ms"] for r in timed), 3))
 
 
+def holdout(plans, train, test):
+    """Select on run one only. Compare with reverse order on the same adapter."""
+    for k in ("vendor", "architecture", "hashes"):
+        assert train[k] == test[k]
+    assert list(train["setup"]) == list(reversed(test["setup"]))
+    def spans(run):
+        rows = defaultdict(list)
+        for r in run["samples"]:
+            if r["round"]:
+                rows[r["name"]].append(r["spanNs"])
+        return {name: median(values) for name, values in rows.items()}
+    calibration, held = spans(train), spans(test)
+    for limit in (1, 2, 4):
+        eligible = [k for k, plan in plans.items() if all(s["tiles"] <= limit for s in plan["steps"])]
+        model = min(eligible, key=lambda k: plans[k]["cost"])
+        measured = min(eligible, key=calibration.get)
+        hindsight = min(eligible, key=held.get)
+        print(limit * 64, "threads, held-out spans ns",
+              "model", model, held[model], "trained", measured, held[measured],
+              "hindsight", hindsight, held[hindsight])
+
+
 if __name__ == "__main__":
     regular, tiles, gap = prices(Path(sys.argv[1]))
     print(regular, tiles, gap)
@@ -103,6 +137,10 @@ if __name__ == "__main__":
     if len(sys.argv) > 2:
         receipt = json.loads(Path(sys.argv[2]).read_text())
         check_witnesses(regular, tiles, gap, receipt)
+        runs = []
         for sample in sys.argv[3:]:
             print(sample)
-            summarize(receipt, json.loads(Path(sample).read_text()))
+            runs.append(json.loads(Path(sample).read_text()))
+            summarize(receipt, runs[-1])
+        if len(receipt["plans"]) == 36 and len(runs) == 2:
+            holdout(receipt["plans"], *runs)

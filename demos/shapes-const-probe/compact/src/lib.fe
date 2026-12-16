@@ -918,6 +918,61 @@ const fn tile_covers(_ visible: bool) -> [NativePlan; 5] {
 const HIDDEN_COVERS: [NativePlan; 5] = tile_covers(false)
 const VISIBLE_COVERS: [NativePlan; 5] = tile_covers(true)
 
+// Retain whole-program alternatives when adjacent costs do not add.
+// A mandatory first publication leaves three launches in a four-pass
+// budget. Each digit selects a physical implementation for the next
+// contiguous interval. All exits have the same canonical representation.
+struct ReplayCover { priced: NativePlan, counts: [u32; 10] }
+impl core::Copy for ReplayCover {}
+
+const fn snapshot_frontier() -> [ReplayCover; 36] {
+    let empty = ReplayCover { priced: NativePlan { word: 0, work: 0 }, counts: [0; 10] }
+    var result = [empty; 36]
+    var size: usize = 0
+    var code: usize = 0
+    while code < 216 {
+        var digits = code
+        var start: usize = 1
+        var word: u32 = 1
+        var work = INTERVALS[0][0] as u64
+        var counts: [u32; 10] = [0; 10]
+        var pass: u32 = 1
+        while pass < 4 && start < 16 {
+            let digit = digits % 6
+            digits /= 6
+            let tag: u32 = [1,2,4,7,7,7][digit]
+            let width = tag as usize
+            if start + width > 16 { break }
+            let ns = if digit < 3 { INTERVALS[start][digit] } else {
+                counts[start] = [1,2,4][digit-3]
+                TILE_COSTS[digit-3][start]
+            }
+            if ns == 0 { break }
+            work += (ns as u64) + (BROWSER_GAP as u64)
+            word |= tag << (3*pass)
+            start += width
+            pass += 1
+        }
+        if pass == 4 && start == 16 {
+            assert(size < 36)
+            result[size] = ReplayCover { priced: NativePlan { word, work }, counts }
+            size += 1
+        }
+        code += 1
+    }
+    assert(size == 36)
+    result
+}
+const SNAPSHOT_FRONTIER: [ReplayCover; 36] = snapshot_frontier()
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn snapshot_launches(_ index: u32) -> u32 uses (log: mut std::wasm::Log) {
+    if index >= 36 { return 0 }
+    let cover = SNAPSHOT_FRONTIER[index as usize]
+    emit_cover(browser_plan::expand_widths(0xfffffff7, cover.priced.word, cover.counts, true), cover.priced)
+}
+
 #[cfg(target = "wasm")]
 #[unsafe(export)]
 pub fn tile_launches(_ index: u32, _ visible: u32) -> u32 uses (log: mut std::wasm::Log) {
@@ -925,7 +980,11 @@ pub fn tile_launches(_ index: u32, _ visible: u32) -> u32 uses (log: mut std::wa
     let i = index as usize
     let priced = if visible == 1 { VISIBLE_COVERS[i] } else { HIDDEN_COVERS[i] }
     let command: u32 = if visible == 1 { 0xfffffff7 } else { 0xfffffff8 }
-    let p = browser_plan::expand(command, priced.word, BROWSER_MENUS[i].counts)
+    emit_cover(browser_plan::expand(command, priced.word, BROWSER_MENUS[i].counts), priced)
+}
+
+#[cfg(target = "wasm")]
+fn emit_cover(_ p: browser_plan::Plan, _ priced: NativePlan) -> u32 uses (log: mut std::wasm::Log) {
     std::wasm::log_u64(priced.work)
     std::wasm::log_u64(priced.word as u64)
     for j in 0..(p.count as usize) {
