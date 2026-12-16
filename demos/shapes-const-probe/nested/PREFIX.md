@@ -202,3 +202,53 @@ estimates. A useful next test changes the transport for local reads.
 These results apply to batched small transforms on this adapter.
 The shader text and timings do not identify the driver's machine-level
 mechanism. See the compact experiment for a separate large transform.
+
+## Trading compositions for depth
+
+The four-round doubling route above is now the unique optimum at height
+four under a simple rule. Joining two independent inclusive scans costs
+one composition for every prefix on the right. The last right prefix
+becomes the new total. The two children receive the same remaining depth
+budget and can run concurrently. The CTFE function bounded_uniform
+minimizes the sum over ordered binary trees. It assumes that a join's
+legality and price depend only on its two child lengths. It does not
+cover arbitrary scan circuits or costs that depend on placement.
+
+The route compiler places each join immediately after its slower child.
+It checks that each read extends a prefix by an adjacent interval from
+the previous snapshot. The CPU interprets this route over a monoid. The
+GPU table uses two addresses per lane and a final exclusive gather.
+The guarded variant marks copies at the consumer of the previous row.
+It still uses the same exchange phases. Counting useful compositions
+alone cannot predict instructions issued by a wave.
+
+Height.lean proves a lower bound for any such tree. Charge k units to
+each leaf. Each right leaf has already paid one unit at the parent.
+The remaining allowances therefore split into k on the left and k−1 on
+the right. Charges of 4, 2 and 2 respectively certify the minima below.
+The independent check-height.py replay recovers a witness from each
+emitted table, checks the exact ordered letters in all outputs, and
+counts trees by exact height and work. The Lean result covers the cost
+model. Shader extraction and execution are checked separately.
+
+| Maximum rounds | Useful compositions | Dense GPU µs | Guarded GPU µs |
+|---|---:|---:|---:|
+| 4 | 32 | 48.531 | 50.635 |
+| 5 | 25 | 57.327 | 59.592 |
+| 6 | 24 | 66.244 | 68.369 |
+
+These are WebGPU timestamp medians on AMD RDNA 3 for 4,096 independent
+16-element affine scans, 1,024 workgroups. Each variant ran 12 measured
+blocks in each order after warmups. Wall medians from buffer writes
+through mapping were 3.35–3.40 ms, excluding compilation and validation
+of the returned words. Extra depth also increases the table size. This
+experiment does not isolate barrier latency.
+
+Set FE_GPU_OUT_DIR to an absolute empty directory and run the shapes_matrix
+integration test filtered to prefix_exchange. From this directory run
+`lean Height.lean` and `python3 check-height.py "$FE_GPU_OUT_DIR"`.
+For each of forward and reverse, evaluate the function emitted by
+`node time-layout.mjs "$FE_GPU_OUT_DIR" 1024 forward height` with the
+corresponding order in a WebGPU browser. Supply the two returned JSON
+files after the directory to check-height.py to verify shader digests
+and reproduce the medians.

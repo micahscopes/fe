@@ -7,8 +7,9 @@ const [dir, size='1024', order='forward', original, shared]=process.argv.slice(2
 const groups=Number(size)
 if(!Number.isInteger(groups)||groups<1||groups>8192||!['forward','reverse'].includes(order))
     throw Error('Expected 1..8192 groups and forward or reverse')
-if(Boolean(original)!==Boolean(shared))throw Error('Supply both comparison directories')
-const names=original?['original_ntt','shared_ntt','moving_ntt','local_ntt']:['moving_ntt','local_ntt','table_ntt','packed_ntt','fixed_ntt','moving_round','packed_round','fixed_round']
+const height=original==='height' && !shared
+if(!height && Boolean(original)!==Boolean(shared))throw Error('Supply both comparison directories')
+const names=height?['fixed_round', 'four_sparse', 'five_round', 'five_sparse', 'six_round', 'six_sparse']:original?['original_ntt','shared_ntt','moving_ntt','local_ntt']:['moving_ntt','local_ntt','table_ntt','packed_ntt','fixed_ntt','moving_round','packed_round','fixed_round']
 const shaders=names.map(name=>{
     const comparison={original_ntt:original,shared_ntt:shared}[name]
     const entry=comparison?'moving_ntt':name

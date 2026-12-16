@@ -161,3 +161,104 @@ fn least_separating_gap() {
         }
     }
 }
+
+// Bound the number of dependent joins on every path. Unlike analyze,
+// this specialization requires translation-invariant legality and work.
+// Its callback sees only the ordered child lengths. Each parent can
+// therefore reuse a subproblem by length and remaining height, but a
+// height-unconstrained optimum cannot stand in for a shorter child.
+// The table holds H*D root choices. Only two score rows are live.
+pub const fn bounded_uniform<const D: usize, const H: usize, F: Fn(usize, usize) -> Score>(
+    _ charge: F,
+) -> Tree<D> uses F::E {
+    assert(D > 0)
+    let absent = Score { feasible: false, work: 0 }
+    var prev = [absent; D]
+    prev[0] = Score { feasible: true, work: 0 }
+    var splits: [[usize; D]; H] = [[0; D]; H]
+    var height: usize = 0
+    while height < H {
+        var next = [absent; D]
+        next[0] = prev[0]
+        var size: usize = 2
+        while size <= D {
+            var cut: usize = 1
+            var best = absent
+            while cut < size {
+                let left = prev[cut-1]
+                let right = prev[size-cut-1]
+                if left.feasible && right.feasible {
+                    let node = charge(cut, size-cut)
+                    if node.feasible {
+                        let total = Score { feasible: true, work: left.work + right.work + node.work }
+                        if total.improves(best) {
+                            best = total
+                            splits[height][size-1] = cut
+                        }
+                    }
+                }
+                cut += 1
+            }
+            next[size-1] = best
+            size += 1
+        }
+        prev = next
+        height += 1
+    }
+    let score = prev[D-1]
+    var nodes = [Join { first: 0, cut: 0, end: 0 }; D]
+    if score.feasible {
+        var gap: usize = 1
+        while gap < D {
+            var first: usize = 0
+            var end = D
+            var h: usize = H
+            while h > 0 {
+                h -= 1
+                let cut = first + splits[h][end-first-1]
+                assert(first < cut && cut < end)
+                if cut == gap {
+                    nodes[gap] = Join { first, cut, end }
+                    break
+                }
+                if gap < cut { end = cut } else { first = cut }
+            }
+            assert(nodes[gap].cut == gap)
+            gap += 1
+        }
+    }
+    Tree { score, nodes }
+}
+
+#[test]
+fn bounded_association_laws() {
+    let free = |_: usize, _: usize| Score { feasible: true, work: 0 }
+    let leaf = bounded_uniform<1,0>(free)
+    assert(leaf.score.feasible && leaf.score.work == 0)
+    let short = bounded_uniform<5,2>(free)
+    assert(!short.score.feasible && short.nodes[1].end == 0)
+    let tied = bounded_uniform<5,3>(free)
+    assert(tied.score.feasible && tied.nodes[1].end == 5 && tied.nodes[3].first == 1)
+    let blocked = bounded_uniform<4,2>(|l: usize, r: usize| {
+        Score { feasible: l != r, work: 0 }
+    })
+    assert(!blocked.score.feasible)
+    // A nonbinding height limit must recover the general DP, including
+    // its tie order and the absolute positions of every reconstructed gap.
+    for mask in 0..32 {
+        let bounded = bounded_uniform<6,5>(|l: usize, r: usize| {
+            Score { feasible: mask & (1 << (l-1)) != 0, work: if l < r { 7 } else { 2 } }
+        })
+        let general = associate<6>(|j: Join| {
+            let l = j.cut-j.first
+            let r = j.end-j.cut
+            Score { feasible: mask & (1 << (l-1)) != 0, work: if l < r { 7 } else { 2 } }
+        })
+        assert(bounded.score.feasible == general.score.feasible)
+        assert(bounded.score.work == general.score.work)
+        for k in 1..6 {
+            assert(bounded.nodes[k].first == general.nodes[k].first)
+            assert(bounded.nodes[k].end == general.nodes[k].end)
+        }
+    }
+}

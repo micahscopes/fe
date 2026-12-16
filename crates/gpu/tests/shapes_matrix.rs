@@ -1206,11 +1206,21 @@ fn prefix_exchange() {
         "table_ntt",
         "packed_round",
         "fixed_round",
+        "four_sparse",
+        "five_round",
+        "five_sparse",
+        "six_round",
+        "six_sparse",
     ] {
         let f = find_func(&db, ingot.root_mod(&db), name).unwrap();
         let entry = lower_function(&db, f).unwrap();
         let transform = name.ends_with("_ntt");
-        let rounds = if transform { 4 } else { 5 };
+        let rounds = match name {
+            "five_round" | "five_sparse" => 6,
+            "six_round" | "six_sparse" => 7,
+            _ if transform => 4,
+            _ => 5,
+        };
         let shader = fe_gpu::wgsl::print_exchange(&entry.module, entry.root, rounds).unwrap();
         if name == "moving_ntt" {
             let literal = "array<u32, 128>(";

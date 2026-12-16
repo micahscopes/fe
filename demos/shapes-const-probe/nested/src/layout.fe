@@ -4,6 +4,103 @@ use parallel_plan::path::{Path, paths, cost, BLOCKED}
 use structure::exchange::{transport, identity, butterfly_route, prefix_route}
 use core::num::IntDowncast
 
+// A join runs its two inclusive scans independently, then prepends the
+// left total to every right prefix. The last right prefix is the new
+// total. Thus the exact work is the right length plus both child costs.
+// Neither the arithmetic provider nor the physical layout enters here.
+use parallel_plan::{Score, Tree}
+use parallel_plan::association::bounded_uniform
+
+pub const fn prefix_tree<const H: usize>() -> Tree<16> {
+    bounded_uniform<16,H>(|_: usize, right: usize| {
+        Score { feasible: true, work: right.downcast_truncate() }
+    })
+}
+
+// A position i always contains the ordered product of [first[i],i].
+// A legal prepend concatenates adjacent intervals from the previous
+// snapshot. This also rules out swapped inputs and premature carries.
+pub const fn ordered<const H: usize>(_ routes: [[usize;16];H]) -> bool {
+    var first = identity<16>()
+    var d: usize = 0
+    while d < H {
+        let prior = first
+        var i: usize = 0
+        while i < 16 {
+            let k = routes[d][i]
+            if k != i {
+                if k >= i || k+1 != prior[i] { return false }
+                first[i] = prior[k]
+            }
+            i += 1
+        }
+        d += 1
+    }
+    var i: usize = 0
+    while i < 16 {
+        if first[i] != 0 { return false }
+        i += 1
+    }
+    true
+}
+
+pub const fn scan_routes<const H: usize>() -> [[usize;16];H] {
+    let tree = prefix_tree<H>()
+    assert(tree.score.feasible)
+    var routes = [identity<16>(); H]
+    var ready: [usize;16] = [0;16]
+    var count: u64 = 0
+    // Increasing interval length visits children before their parent.
+    // Each endpoint supplies both the total and its completion round.
+    var span: usize = 2
+    while span <= 16 {
+        var k: usize = 1
+        while k < 16 {
+            let node = tree.nodes[k]
+            if node.end-node.first == span {
+                let a = ready[k-1]
+                let b = ready[node.end-1]
+                let d = if a > b { a } else { b }
+                assert(d < H)
+                var i = k
+                while i < node.end {
+                    assert(routes[d][i] == i)
+                    routes[d][i] = k-1
+                    count += 1
+                    i += 1
+                }
+                ready[node.end-1] = d+1
+            }
+            k += 1
+        }
+        span += 1
+    }
+    assert(count == tree.score.work && ordered<H>(routes))
+    routes
+}
+
+pub const FOUR: [[usize;16];4] = scan_routes<4>()
+pub const FIVE: [[usize;16];5] = scan_routes<5>()
+pub const SIX: [[usize;16];6] = scan_routes<6>()
+static_assert(!prefix_tree<3>().score.feasible)
+static_assert(prefix_tree<4>().score.work == 32)
+static_assert(prefix_tree<5>().score.work == 25)
+static_assert(prefix_tree<6>().score.work == 24)
+
+#[test]
+fn route_witnesses() {
+    for d in 0..4 {
+        let regular = prefix_route<16>(1 << d)
+        for i in 0..16 { assert(FOUR[d][i] == regular[i]) }
+    }
+    var wrong = FIVE
+    wrong[0][0] = 1
+    assert(!ordered<5>(wrong))
+    wrong = FIVE
+    wrong[4] = identity<16>()
+    assert(!ordered<5>(wrong))
+}
+
 pub const fn placement(_ scan: bool, _ id: usize) -> [usize; 16] {
     assert(id < 3)
     if id == 0 { return identity<16>() }
@@ -20,10 +117,9 @@ const fn charge(_ src: usize, _ dst: usize) -> u32 {
     if src == dst { 0 } else if src/4 == dst/4 { 1 } else { 9 }
 }
 
-const fn work(_ scan: bool, _ d: usize, _ i: usize, _ j: usize) -> u32 {
+const fn work(_ scan: bool, _ route: [usize;16], _ i: usize, _ j: usize) -> u32 {
     let a = placement(scan,i)
     let b = placement(scan,j)
-    let route = if scan { prefix_route<16>(1 << d) } else { butterfly_route<16>(d) }
     let reads = transport<16>(a,route,b)
     var score: u32 = 0
     var k: usize = 0
@@ -41,38 +137,54 @@ const fn work(_ scan: bool, _ d: usize, _ i: usize, _ j: usize) -> u32 {
     score
 }
 
-const fn frontier(_ scan: bool) -> [Path<4>; 3] {
-    var edges = [[[BLOCKED; 3]; 3]; 4]
+pub const fn frontier<const H: usize>(_ scan: bool, _ routes: [[usize;16];H]) -> [Path<H>; 3] {
+    var edges = [[[BLOCKED; 3]; 3]; H]
     var d: usize = 0
-    while d < 4 {
+    while d < H {
         var i: usize = 0
         while i < 3 {
             var j: usize = 0
             while j < 3 {
-                edges[d][i][j] = cost(work(scan,d,i,j))
+                edges[d][i][j] = cost(work(scan,routes[d],i,j))
                 j += 1
             }
             i += 1
         }
         d += 1
     }
-    paths<4,3>(0,edges)
+    paths<H,3>(0,edges)
 }
 
-pub const SCAN: [Path<4>; 3] = frontier(true)
-pub const NTT: [Path<4>; 3] = frontier(false)
+pub const SCAN: [Path<4>; 3] = frontier<4>(true,FOUR)
+const fn transform_routes() -> [[usize;16];4] {
+    var routes = [identity<16>();4]
+    var d: usize = 0
+    while d < 4 {
+        routes[d] = butterfly_route<16>(d)
+        d += 1
+    }
+    routes
+}
+pub const NTT: [Path<4>; 3] = frontier<4>(false,transform_routes())
 static_assert(SCAN[1].known && SCAN[1].work == 237)
 static_assert(NTT[2].known && NTT[2].work == 88)
 
 // The two operands can both move. A left identity is recognized by
 // equal logical sources, even when the destination is a different lane.
 pub const fn scan_ports(_ exits: [usize; 4]) -> [u32; 160] {
-    var ports: [u32; 160] = [0; 160]
+    ports_for<4,160>(FOUR, exits)
+}
+
+pub const fn ports_for<const H: usize, const N: usize>(
+    _ routes: [[usize;16];H], _ exits: [usize;H],
+) -> [u32;N] {
+    assert(N == (H+1)*32)
+    var ports: [u32;N] = [0;N]
     var a = identity<16>()
     var d: usize = 0
-    while d < 4 {
+    while d < H {
         let b = placement(true,exits[d])
-        let reads = transport<16>(a,prefix_route<16>(1 << d),b)
+        let reads = transport<16>(a,routes[d],b)
         var k: usize = 0
         while k < 16 {
             let at = 32*d+2*b[k]
@@ -89,8 +201,8 @@ pub const fn scan_ports(_ exits: [usize; 4]) -> [u32; 160] {
     }
     var k: usize = 0
     while k < 16 {
-        ports[128+2*k] = if k == 0 { 1 } else { (2*a[k-1]).downcast_truncate() }
-        ports[129+2*k] = (2*a[15]).downcast_truncate()
+        ports[H*32+2*k] = if k == 0 { 1 } else { (2*a[k-1]).downcast_truncate() }
+        ports[H*32+1+2*k] = (2*a[15]).downcast_truncate()
         k += 1
     }
     ports
