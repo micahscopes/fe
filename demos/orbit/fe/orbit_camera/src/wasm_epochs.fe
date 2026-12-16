@@ -1,0 +1,85 @@
+//! Scalar browser boundary for generation and pending-result acceptance.
+use ingot::bands::{Band, accepts_band, current_epoch, next_epoch}
+use ingot::present::{Presentation, accepts_presentation}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_next_epoch(_ previous: u64) -> u64 {
+    next_epoch(previous)
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_is_current(_ active: u64, _ epoch: u64) -> bool {
+    current_epoch(active, epoch)
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_accept_band(
+    _ active: u64, _ pending_first: u32, _ pending_rows: u32,
+    _ epoch: u64, _ first: u32, _ rows: u32,
+) -> bool {
+    accepts_band(active, pending_first, pending_rows, Band { epoch, first_row: first, rows })
+}
+
+#[cfg(target = "wasm")]
+fn presentation(_ epoch: u64, _ preview: u64, _ time_ms: u64, _ progress: u8) -> Presentation {
+    Presentation {
+        epoch, preview_epoch: if preview == 0 { Option::None } else { Option::Some(preview) },
+        time_ms, progress,
+    }
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_accept_presentation(
+    _ active: u64, _ ready: bool,
+    _ pending_epoch: u64, _ pending_preview: u64, _ pending_time_ms: u64, _ pending_progress: u8,
+    _ epoch: u64, _ preview: u64, _ time_ms: u64, _ progress: u8,
+) -> bool {
+    accepts_presentation(active, ready,
+        presentation(pending_epoch, pending_preview, pending_time_ms, pending_progress),
+        presentation(epoch, preview, time_ms, progress),
+    )
+}
+
+#[cfg(target = "wasm")]
+#[test]
+fn resize_and_reset_reject_stale_results() {
+    let before_resize = orbit_next_epoch(0)
+    let resized = orbit_next_epoch(before_resize)
+    assert(!orbit_is_current(resized, before_resize))
+    assert(!orbit_accept_band(resized, 0, 4, before_resize, 0, 4))
+    assert(!orbit_accept_presentation(resized, true, resized, 0, 20, 255, before_resize, 0, 20, 255))
+    assert(orbit_accept_band(resized, 0, 4, resized, 0, 4))
+
+    let reset = 0
+    assert(!orbit_is_current(reset, resized) && !orbit_is_current(reset, 0))
+    assert(!orbit_accept_band(reset, 0, 4, resized, 0, 4))
+    assert(!orbit_accept_presentation(reset, true, resized, 0, 20, 255, resized, 0, 20, 255))
+    let restarted = orbit_next_epoch(resized)
+    assert(restarted > resized && orbit_is_current(restarted, restarted))
+    assert(!orbit_accept_band(restarted, 0, 4, resized, 0, 4))
+    assert(orbit_next_epoch(0xffffffffffffffff) == 0)
+}
+
+#[cfg(target = "wasm")]
+#[test]
+fn current_completions_require_the_exact_pending_result() {
+    let epoch = 1 << 32
+    assert(!orbit_accept_band(epoch, 0, 4, epoch, 4, 4))
+    assert(!orbit_accept_band(epoch, 0, 4, epoch, 0, 3))
+    assert(orbit_accept_band(epoch, 0, 4, epoch, 0, 4))
+    assert(!orbit_accept_band(epoch, 4, 4, epoch, 0, 4))
+    assert(orbit_accept_band(epoch, 4, 4, epoch, 4, 4))
+    assert(!orbit_accept_band(epoch, 4, 0, epoch, 4, 0))
+
+    let preview = epoch - 1
+    assert(orbit_accept_presentation(epoch, true, epoch, preview, 90, 127, epoch, preview, 90, 127))
+    assert(!orbit_accept_presentation(epoch, true, epoch, preview, 90, 127, epoch, preview, 10, 0))
+    assert(!orbit_accept_presentation(epoch, true, epoch, preview, 90, 127, epoch, 0, 90, 127))
+    assert(!orbit_accept_presentation(epoch, true, epoch, preview, 90, 127, epoch, preview, 90, 128))
+    assert(!orbit_accept_presentation(epoch, false, epoch, preview, 90, 127, epoch, preview, 90, 127))
+    assert(!orbit_accept_presentation(epoch, true, 0, 0, 0, 0, epoch, preview, 90, 127))
+}

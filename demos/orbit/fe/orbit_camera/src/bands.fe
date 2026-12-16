@@ -13,6 +13,19 @@ pub struct Band {
 
 impl Copy for Band {}
 
+// Zero denotes no active generation and is never issued.
+pub(ingot) fn next_epoch(_ previous: u64) -> u64 {
+    if previous == 0xffffffffffffffff { 0 } else { previous + 1 }
+}
+
+pub(ingot) fn current_epoch(_ active: u64, _ epoch: u64) -> bool {
+    active != 0 && active == epoch
+}
+
+pub(ingot) fn accepts_band(_ active: u64, _ first_row: u32, _ rows: u32, _ band: Band) -> bool {
+    current_epoch(active, band.epoch) && rows != 0 && band.first_row == first_row && band.rows == rows
+}
+
 /// One dispatch in flight per frame. The host may keep an older dispatch draining.
 pub(ingot) struct BandSchedule {
     epoch: u64,
@@ -40,7 +53,8 @@ impl BandSchedule {
     /// Install a validated plan after reset. A device cap smaller than one row rejects the plan.
     pub fn start(mut self, _ plan: FramePlan, _ device_pixels: u64) -> Option<u64> {
         let frame = plan.actual
-        if device_pixels < frame.width as u64 || self.epoch == 0xffffffffffffffff {
+        let epoch = next_epoch(self.epoch)
+        if device_pixels < frame.width as u64 || epoch == 0 {
             return Option::None
         }
         let row_work = frame.width * plan.limit
@@ -51,7 +65,7 @@ impl BandSchedule {
         }
         let pixel_rows = cap / frame.width
         let work_rows = MAX_BAND_WORK / row_work
-        self.epoch = self.epoch + 1
+        self.epoch = epoch
         self.height = frame.height
         self.max_rows = if pixel_rows < work_rows { pixel_rows } else { work_rows }
         self.preferred_rows = bound_rows((FIRST_BAND_WORK + row_work / 2) / row_work, self.max_rows)
@@ -95,12 +109,15 @@ impl BandSchedule {
     }
 
     fn matches_pending(self, _ band: Band) -> bool {
-        self.is_current(band.epoch) && self.pending_rows != 0
-            && band.first_row == self.next_row && band.rows == self.pending_rows
+        accepts_band(self.active_epoch(), self.next_row, self.pending_rows, band)
+    }
+
+    pub fn active_epoch(self) -> u64 {
+        if self.height == 0 { 0 } else { self.epoch }
     }
 
     pub fn is_current(self, _ epoch: u64) -> bool {
-        epoch == self.epoch && self.height != 0
+        current_epoch(self.active_epoch(), epoch)
     }
 
     pub fn ready(self, _ epoch: u64) -> bool {

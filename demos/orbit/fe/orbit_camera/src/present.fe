@@ -1,5 +1,5 @@
 use core::marker::Copy
-use ingot::bands::Band
+use ingot::bands::{Band, current_epoch}
 use ingot::jobs::{Backend, JobInputs, JobPolicy, RenderJob}
 
 // Provisional linear fade duration in monotonic whole milliseconds.
@@ -23,6 +23,14 @@ pub struct Presentation {
 }
 
 impl Copy for Presentation {}
+
+pub(ingot) fn accepts_presentation(
+    _ active: u64, _ ready: bool, _ expected: Presentation, _ ticket: Presentation,
+) -> bool {
+    ready && current_epoch(active, ticket.epoch)
+        && ticket.epoch == expected.epoch && ticket.time_ms == expected.time_ms
+        && ticket.preview_epoch == expected.preview_epoch && ticket.progress == expected.progress
+}
 
 /// One instance owns job and presentation decisions for the renderer lifetime.
 pub struct PresentationPolicy {
@@ -174,9 +182,7 @@ impl PresentationPolicy {
             Option::Some(expected) => expected,
             Option::None => return false,
         }
-        ticket.epoch == expected.epoch && ticket.time_ms == expected.time_ms
-            && ticket.preview_epoch == expected.preview_epoch && ticket.progress == expected.progress
-            && self.ready(ticket.epoch)
+        accepts_presentation(self.jobs.active_epoch(), self.ready(ticket.epoch), expected, ticket)
     }
 
     /// Invalidate the job when a pass for the exact pending ticket fails.

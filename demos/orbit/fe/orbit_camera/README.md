@@ -147,4 +147,26 @@ observe pass status, keep superseded resources alive until work drains, and publ
 after acceptance. Browser callback delivery, exact endpoint bytes and device settle latency
 require integrated checks.
 
+## Wasm result acceptance
+
+Build this ingot with the Wasm backend to export the scalar checks below. Pass `u64`
+arguments and results as JavaScript BigInts. Recover an unsigned return with
+`BigInt.asUintN(64, value)`. Success checks return Wasm `i32` 1 or 0.
+
+- `orbit_next_epoch(previous)` issues the successor, with 0 for exhaustion. Preserve
+  the last issued value when clearing the active epoch. An active epoch of 0 means
+  the frame was invalidated. `orbit_is_current(active, epoch)` tests the current generation.
+- `orbit_accept_band(active, pending_first, pending_rows, epoch, first, rows)` checks
+  the original dispatch tuple against the current pending dispatch. Pending row count 0
+  means the slot is empty. Use the same check before reporting a dispatch failure.
+- `orbit_accept_presentation(active, ready, pending_epoch, pending_preview, pending_time_ms,
+  pending_progress, epoch, preview, time_ms, progress)` checks an entire presentation
+  ticket. Pending epoch 0 means the slot is empty. Preview epoch 0 means direct presentation.
+
+Use the current pending tuple and the callback's original tuple at the point of
+acceptance. Clear the slot on acceptance before using the result or awaiting again.
+An accepted failure also clears the active epoch. The exports are pure, so the host
+retains the epoch counter, readiness and pending tuples between calls. The typed
+`PresentationPolicy` owns those values when used directly in Fe.
+
 Run `fe test --backend wasm demos/orbit/fe/orbit_camera`.

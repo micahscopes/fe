@@ -161,6 +161,10 @@ impl JobPolicy {
         self.schedule.is_current(epoch)
     }
 
+    pub(ingot) fn active_epoch(self) -> u64 {
+        self.schedule.active_epoch()
+    }
+
     pub fn ready(self, _ epoch: u64) -> bool {
         self.schedule.ready(epoch)
     }
