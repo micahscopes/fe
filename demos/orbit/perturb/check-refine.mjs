@@ -1,32 +1,42 @@
 import assert from 'node:assert/strict'
 import {load} from './home-oracle.mjs'
 const {api,packet}=await load(process.argv[2],'orbit_camera')
-let bands=0,previews=0
+let cohorts=0,previews=0,pixels=0
 for(let side=1;side<=2048;side++)for(const retained of [0,64,192,2048]){
-    const seen=new Uint8Array(side)
+    const width=retained===64?Math.ceil(390*side/844):retained===192?1:side
+    const height=retained===2048?Math.ceil(9*side/16):side
+    const x0=(side-width)>>1,y0=(side-height)>>1
     const levels=[64,192].filter(level=>retained<level&&level<side)
-    let done=0
+    const seen=new Set()
+    let done=0,last
     for(let pass=0;pass<140;pass++){
         packet.length=0
-        api.orbit_explorer_pass(side,pass,retained)
+        api.orbit_explorer_pass(side,pass,retained,width,height)
         if(!packet.length)break
-        assert.equal(packet.length,4)
-        const [size,y,n,completed]=packet
-        if(!completed){
+        assert.equal(packet.length,6)
+        const [size,first,w,h,stride,left]=packet
+        if(!left){
             const level=levels.shift()
-            assert.deepEqual([size,y,n],[level,0,level])
+            assert.deepEqual(packet,[level,0,level,level,1,0])
             previews++
             continue
         }
         assert.equal(levels.length,0)
         assert.equal(size,side)
-        assert.ok(n>0&&y+n<=side&&side*n<=32768)
-        for(let i=y;i<y+n;i++)assert.equal(seen[i]++,0)
-        done+=n
-        assert.equal(completed,done)
-        bands++
+        const x=first%side-x0,y=Math.floor(first/side)-y0
+        assert.ok(x>=0&&x<stride&&y>=0&&y<stride)
+        assert.equal(w,Math.ceil((width-x)/stride))
+        assert.equal(h,Math.ceil((height-y)/stride))
+        assert.ok(w*h>0&&w*h<=65536)
+        if(last)assert.equal(left,last-1)
+        last=left
+        assert.ok(!seen.has(first))
+        seen.add(first)
+        done+=w*h
+        cohorts++
     }
-    assert.equal(done,side)
-    assert.ok(seen.every(x=>x===1))
+    assert.equal(last,1)
+    assert.equal(done,width*height)
+    pixels+=done
 }
-console.log({sizes:2048,retained:4,bands,previews})
+console.log({sizes:2048,variants:4,cohorts,previews,pixels})

@@ -17,7 +17,9 @@ small{letter-spacing:.05em}
 button{background:#231f33;color:inherit;border:1px solid #484159;font:inherit;border-radius:8px;padding:6px 14px;cursor:pointer}
 button:disabled{opacity:.5;cursor:default}
 button:hover:enabled,button:focus-visible{background:#463b67}
-canvas{background-size:100% 100%;width:min(100cqw,140cqh);height:auto;aspect-ratio:7/5;display:block;border-radius:10px;cursor:grab;touch-action:none;user-select:none}
+.surface{width:min(100cqw,140cqh);aspect-ratio:7/5;position:relative;overflow:hidden;border-radius:10px;cursor:grab;touch-action:none;user-select:none}
+.plane,canvas{position:absolute;inset:0;width:100%;height:100%;display:block;transform-origin:0 0}
+canvas{background-size:100% 100%}
 canvas:active{cursor:grabbing}
 
 footer{color:#d1cbe0;font-size:14px}
@@ -27,7 +29,7 @@ footer{color:#d1cbe0;font-size:14px}
 <main>
 <header><nav><h1>Orbit</h1><a href="/deep.html" style="color:#d7c7ff;text-underline-offset:4px">Deep view</a><small>Fe · WebGPU · Perturbation preview</small></nav>
 <nav><button id="back" disabled>Back</button><button id="reset" disabled>Reset</button></nav></header>
-<section><canvas width="448" height="320" aria-label="Mandelbrot set. Select a point to zoom in." aria-busy="true"></canvas></section>
+<section><div class="surface"><div class="plane"><canvas width="448" height="320" aria-label="Mandelbrot set. Select a point to zoom in." aria-busy="true"></canvas></div></div></section>
 <footer><span>Drag to pan · Tap, pinch or scroll to zoom</span><output role="status">Preparing WebGPU…</output></footer>
 </main>
 <!-- STARTUP -->

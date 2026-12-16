@@ -15,6 +15,7 @@ h1{font:normal 26px Georgia,serif;margin:0;letter-spacing:-1px}
 a{color:#d1c7ec;text-underline-offset:4px}
 article{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);overflow:hidden;touch-action:none;cursor:grab;width:100vmax;height:100vmax;width:100dvmax;height:100dvmax;background:#100e19}
 article:active{cursor:grabbing}
+.plane{position:absolute;inset:0;transform-origin:0 0}
 canvas{display:block;width:100%;height:100%;transform-origin:0 0}
 small,output{font:13px/1.5 ui-monospace,monospace;color:#ded7ee;font-variant-numeric:tabular-nums}
 button{font:inherit;font-variant-numeric:tabular-nums;border:1px solid #514963;border-radius:8px;background:#211d30;color:inherit;padding:8px 12px;cursor:pointer}
@@ -26,7 +27,7 @@ nav{gap:5px}
 </style>
 <main>
 <header><h1>Orbit · Deep view</h1><button id="home">Home</button><a href="/">Explorer</a><small>77,120,816× · 1,856 iterations</small></header>
-<section><article><canvas width="64" height="64" aria-label="Mandelbrot set · Drag to pan, tap, pinch or scroll to zoom"></canvas></article></section>
+<section><article><div class="plane"><canvas width="64" height="64" aria-label="Mandelbrot set · Drag to pan, tap, pinch or scroll to zoom"></canvas></div></article></section>
 <footer>
 <nav aria-label="Render resolution"><span>Pixels</span><button data-auto>Auto</button><button>64</button><button>128</button><button>256</button><button>512</button></nav>
 <output role="status">Preparing WebGPU…</output>
@@ -38,18 +39,58 @@ const canvas=document.querySelector('canvas'),ctx=canvas.getContext('2d')
 const status=document.querySelector('output'),buttons=[...document.querySelectorAll('nav button')]
 let orbit,camera,clock,observer,revision=0n,controller,running=false,closed=false,requested=0,backing=0
 const current=()=>revision
-const targetBox=document.querySelector('article')
+const targetBox=document.querySelector('article'),plane=document.querySelector('.plane')
+const reduced=matchMedia('(prefers-reduced-motion: reduce)')
+let viewport='',softening,homeImage
+function visible(side){
+    if(requested)return [side,side]
+    const span=Math.max(innerWidth,innerHeight,1)
+    return [innerWidth,innerHeight].map(x=>Math.min(side,Math.ceil(side*x/span)+2))
+}
+// Keep both layers in the moving plane. A gesture during the fade
+// transports them together. The incoming camera is already current.
+function retain(ms){
+    if(!displayed||reduced.matches)return
+    // Keep older fades above newer ones. Removing the previous layer
+    // early creates a visible jump when the next cohort arrives quickly.
+    const old=document.createElement('canvas')
+    old.width=old.height=canvas.width
+    old.getContext('2d').drawImage(canvas,0,0)
+    old.style.cssText='position:absolute;inset:0;pointer-events:none'
+    old.setAttribute('aria-hidden','true')
+    // Background tabs can suspend the animation clock while jobs finish.
+    while(plane.childElementCount>4)plane.lastElementChild.remove()
+    plane.insertBefore(old,canvas.nextSibling)
+    const fade=old.animate([{opacity:1},{opacity:0}],{duration:ms,easing:'cubic-bezier(.333333,0,.666667,1)',fill:'forwards'})
+    fade.finished.then(()=>old.remove(),()=>old.remove())
+}
+function soften(){
+    if(reduced.matches||softening?.playState==='running')return
+    const radius=Math.min(24,24*targetBox.clientWidth/backing)
+    const peak='blur('+radius+'px)',curve='cubic-bezier(.333333,0,.666667,1)'
+    softening=plane.animate([
+        {filter:'blur(0px)',offset:0,easing:curve},
+        {filter:peak,offset:160/1960},
+        {filter:peak,offset:360/1960,easing:curve},
+        {filter:'blur(0px)',offset:1},
+    ],1960)
+}
 let view=preset,unsubscribe,scale=1,tx=0,ty=0,displayed
 function place(){
-    canvas.style.transform='translate('+(100*tx)+'%,'+(100*ty)+'%) scale('+scale+')'
+    plane.style.transform='translate('+(100*tx)+'%,'+(100*ty)+'%) scale('+scale+')'
 }
 function clearPlacement(){
+    if(plane.style.transform){
+        for(const layer of plane.querySelectorAll('canvas[aria-hidden]'))
+            layer.style.transform=plane.style.transform+' '+layer.style.transform
+    }
     scale=1
     tx=ty=0
-    canvas.style.transform=''
+    plane.style.transform=''
 }
 function change(next,x,y,k){
     if(next.every((v,i)=>v===view[i]))return
+    soften()
     const factor=k/1048576
     tx=tx*factor+x/1048576
     ty=ty*factor+y/1048576
@@ -63,11 +104,14 @@ function extent(side){
     return camera.orbit_explorer_side(bits(innerWidth),bits(innerHeight),bits(devicePixelRatio),2048,0,side)
 }
 function resize(){
-    if(camera&&!closed&&extent(requested)!==backing)select(requested)
+    if(!camera||closed)return
+    const side=extent(requested)
+    if(side!==backing||visible(side).join()!==viewport)select(requested)
 }
 function select(side){
     requested=side
     if(camera)backing=extent(side)
+    viewport=visible(backing).join()
     const zoom=new Float32Array(Uint32Array.of(view[1]).buffer)[0]
     const mag=Math.fround(3/zoom)
     document.querySelector('small').textContent=mag.toLocaleString('en-US',{maximumFractionDigits:2})+'× · '+view[0].toLocaleString('en-US')+' iterations'
@@ -86,36 +130,60 @@ async function draw(){
             controller=new AbortController()
             const {signal}=controller
             try{
-                const retained=displayed===snapshot?canvas.width:0
+                const [width,height]=visible(target)
+                // Preserve the reprojected frame through rapid input.
+                // A 64-square image is only useful on an empty canvas.
+                const retained=displayed===snapshot?canvas.width:displayed?64:0
                 const start=performance.now()
+                let image,words,total,lastPaint=-Infinity
                 for(let pass=0;!signal.aborted;pass++){
-                    const plan=clock.record(4,()=>camera.orbit_explorer_pass(target,pass,retained))
+                    const plan=clock.record(6,()=>camera.orbit_explorer_pass(target,pass,retained,width,height))
                     if(!plan.length)break
-                    if(plan.length!==4)throw Error('Invalid refinement plan')
-                    const [side,y,rows,done]=plan.map(Number)
-                    const length=rows*side
+                    if(plan.length!==6)throw Error('Invalid refinement plan')
+                    const [side,first,w,h,stride,left]=plan.map(Number)
+                    const length=w*h
                     if(!pass)status.textContent='Rendering '+side+' × '+side+'…'
                     const result=await orbit.resolvedPreview([side,...snapshot],epoch,current,{
-                        first:y*side,length,limit:length,signal,
+                        first,length,limit:length,signal,grid:[w,stride],
                     })
                     const {rgba}=await orbit.colourPreview(result.samples,epoch,current,signal)
                     if(signal.aborted||epoch!==revision||closed)break
-                    // Keep the last complete image under the incoming bands.
-                    if(canvas.width!==side){
-                        const prior=document.createElement('canvas')
-                        prior.width=prior.height=canvas.width
-                        if(rows<side)prior.getContext('2d').drawImage(canvas,0,0)
+                    if(!left){
+                        retain(350)
                         canvas.width=canvas.height=side
-                        if(rows<side)ctx.drawImage(prior,0,0,side,side)
+                        ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer),side,side),0,0)
+                    }else{
+                        if(!image){
+                            total=left
+                            const base=document.createElement('canvas')
+                            base.width=base.height=side
+                            const back=base.getContext('2d')
+                            back.imageSmoothingQuality='high'
+                            back.drawImage(canvas,side*tx,side*ty,scale*side,scale*side)
+                            image=back.getImageData(0,0,side,side)
+                            words=new Uint32Array(image.data.buffer)
+                        }
+                        for(let y=0,k=0;y<h;y++){
+                            let slot=first+y*side*stride
+                            for(let x=0;x<w;x++,slot+=stride)words[slot]=rgba[k++]
+                        }
+                        // Fold fast completions into one reveal. Never delay
+                        // the first or final sample set for a camera.
+                        const now=performance.now()
+                        if(left>1&&now-lastPaint<110)continue
+                        retain(350)
+                        lastPaint=now
+                        if(canvas.width!==side)canvas.width=canvas.height=side
+                        ctx.putImageData(image,0,0)
                     }
                     clearPlacement()
                     displayed=snapshot
-                    ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer),side,rows),0,y)
                     canvas.dataset.side=String(side)
-                    canvas.dataset.rows=String(done)
-                    status.textContent=done===target?
+                    canvas.dataset.rows=String(left===1?target:0)
+                    canvas.dataset.remaining=String(left)
+                    status.textContent=left===1?
                         side+' × '+side+' · '+Math.round(performance.now()-start)+' ms':
-                        target+' × '+target+' · '+(done?'Refining '+Math.floor(100*done/target)+'%':'Preview '+side)
+                        target+' × '+target+' · '+(left?'Refining '+Math.floor(100*(total-left+1)/total)+'%':'Preview '+side)
                 }
             }catch(e){if(epoch===revision&&!closed)throw e}
             if(epoch===revision)break
@@ -127,7 +195,14 @@ for(const b of buttons)b.onclick=()=>select(b.hasAttribute('data-auto')?0:Number
 document.querySelector('#home').onclick=()=>{
     unsubscribe?.reset()
     view=preset
+    for(const old of plane.querySelectorAll('canvas[aria-hidden]'))old.remove()
+    softening?.cancel()
     clearPlacement()
+    if(homeImage){
+        canvas.width=canvas.height=256
+        ctx.drawImage(homeImage,0,0)
+        displayed=preset
+    }
     select(requested)
 }
 select(requested)
@@ -148,6 +223,7 @@ try{
         if(!closed&&img.naturalWidth===256){
             canvas.width=canvas.height=256
             ctx.drawImage(img,0,0)
+            homeImage=img
             displayed=preset
             canvas.dataset.preview='256'
         }
@@ -157,6 +233,7 @@ try{
         {env:{...clock.imports,__fe_revert(){throw Error('Fe camera rejected the request')}}})
     camera=module.instance.exports
     backing=extent(requested)
+    viewport=visible(backing).join()
     if(!closed){
         unsubscribe=subscribeDeep(targetBox,camera,clock.record,()=>view,change)
         observer=new ResizeObserver(resize)

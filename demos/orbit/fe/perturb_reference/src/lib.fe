@@ -1772,7 +1772,7 @@ pub fn explorer_preview() uses (
     at: std::gpu::Invocation, src: std::gpu::ReadBuffer<0,u32>,
     window: std::gpu::ReadBuffer<1,u32>, dst: mut std::gpu::WriteBuffer<2,u32>,
 ) {
-    assert(src.len() == HEADER && window.len() == 2)
+    assert(src.len() == HEADER && (window.len() == 2 || window.len() == 4))
     let header = Header::take(0)
     let frame = header.geometry
     let side = frame.width
@@ -1784,7 +1784,17 @@ pub fn explorer_preview() uses (
     assert(first < side*side && count > 0 && count <= side*side-first)
     let lane = at.global_x()
     if lane < count {
-        let i = first+lane
+        var i = first+lane
+        if window.len() == 4 {
+            // A strided sample grid lies on the very same Q96 lattice.
+            let width = window.load(2)
+            let stride = window.load(3)
+            assert(width > 0 && width <= side && stride > 0 && stride <= side)
+            let x = first%side + (lane%width)*stride
+            let y = first/side + (lane/width)*stride
+            assert(x < side && y < side)
+            i = y*side+x
+        }
         let delta = grid_delta(i,side,zoom,shift)
         let result = match header.anchor.fixed().plus(delta.fixed()) {
             Option::Some(point) => preview_sample(point,frame.budget),

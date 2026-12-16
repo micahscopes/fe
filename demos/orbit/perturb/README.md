@@ -28,9 +28,9 @@ In a secure desktop WebGPU context, evaluate check-epochs.js and call `await che
 For a fixed-area comparison, run `node demos/orbit/perturb/time-packet.mjs "$out/perturb_reference.wasm" "$out/orbit_pixels.wgsl" --bands > probe.js`. Evaluate the emitted function in a WebGPU browser with timestamp queries. Each sample processes 40 rows in pieces of 40, 20, 10 or 5 rows. Compare maxWall for interruption cost and wall for total time. The latter includes the extra timestamp read. All partitions must match the unsplit counts and colours. The two test areas have different escape rates.
 
 
-For a settling view the GPU blurs the coarse image horizontally and vertically. Fe computes fade progress over 160 ms. The browser reuses GPU buffers for the preview and sharp pixels until the last readback or cancellation. The submission snapshot contains the submitted and current 64-bit epochs, low words first. Fe checks the ticket again after readback. Reduced motion skips the fade. A view already at target resolution goes straight to sharp pixels.
+The overview keeps the displayed image in a moving plane. On release the exact gesture remains applied until the next complete layer arrives. The requested camera uses a discrete zoom grid. GPU bands never become visible individually. The browser compositor fades the retained canvas over the replacement and skips animation for reduced motion. The older shader blend is still available for isolated tests.
 
-With motion enabled, `await checkEpochs(html,true)` interrupts the first fade readback of a zoom. Verify that no full-size image from the cancelled view is painted and both completed fades run from 0 to 255.
+With motion enabled, `await checkEpochs(html,true)` resets during the first crossfade of a zoom. Both variants check for stale full-size writes and retained layers after the reset.
 
 ## Packet layout
 
@@ -93,15 +93,6 @@ and releases a pending waiter when a newer view supersedes it.
 Run `node check-animation.mjs DIR` here against the built camera. The
 controlled provider exercises a zero handle, handle reuse, full-width
 epochs, delayed and duplicate replies, rejection and invalid clocks.
-Use `await checkEpochs(html,'callback')` in the browser to reset after
-registration and before delivery. Compare its image digest to the two
-GPU interruption cases above.
-
-`await checkFadeSamples(html)` supplies controlled timestamps while using
-the real camera, GPU and canvas. It checks every intermediate RGBA byte
-against the two shader endpoints. Canvas readback differences are recorded
-separately. A real display that delivers callbacks more than 160 ms apart
-can show just the two endpoints. This control does not measure frame rate.
 
 ### Discrete gestures
 
@@ -203,7 +194,7 @@ Run `node demos/orbit/perturb/check-sparse.mjs "$out"` for independent interval 
 
 ### Deep opening preview
 
-Run `node demos/orbit/perturb/deep.mjs "$out" > "$out/deep.html"` with the camera Wasm, perturb_reference Wasm and manifest, and matching explorer_preview.wgsl. The exporter reads the home preset through the camera Wasm and rounds its exact expansion to the Q96 grid. The page starts at that location and keeps a signed Q96 centre as the camera moves. Auto fills the viewport with a centred square sized by the Fe camera up to 2048 physical pixels. Choose 64, 128, 256 or 512 for a fixed target. Pass a second argument to deep.mjs for the pinned 256-square home PNG captured from the same Fe renderer. It fills the canvas during pipeline setup. Without it the page starts with a live 64-square preview. Fe schedules previews at 64 and 192 when they improve on retained detail, then refines from the middle out in bands of at most 32768 pixels. Run `node demos/orbit/perturb/check-refine.mjs "$out"` to verify all 2048 sizes with four starting resolutions. Timings start at the grid request after pipeline setup and end at the canvas write.
+Run `node demos/orbit/perturb/deep.mjs "$out" > "$out/deep.html"` with the camera Wasm, perturb_reference Wasm and manifest, and matching explorer_preview.wgsl. The exporter reads the home preset through the camera Wasm and rounds its exact expansion to the Q96 grid. The page starts at that location and keeps a signed Q96 centre as the camera moves. Auto fills the viewport with a centred square sized by the Fe camera up to 2048 physical pixels. Choose 64, 128, 256 or 512 for a fixed target. Pass a second argument to deep.mjs for the pinned 256-square home PNG captured from the same Fe renderer. It fills the canvas during pipeline setup. Without it the page starts with a live 64-square preview. Fe schedules previews at 64 and 192 when they improve on retained detail, then fills interleaved sample lattices of at most 65536 points across the visible crop. Fixed targets cover the whole square. In explorer.fe, each Preview replaces the field, Samples replaces just its lattice, and Complete ends the sequence. Every visible target point belongs to exactly one lattice. The host may combine closely spaced writes into one fade. Interrupted work leaves the projected image in place until a current result arrives. Run `node demos/orbit/perturb/check-refine.mjs "$out"` to verify all 2048 sizes with four starting resolutions. Timings start at the grid request after pipeline setup and end at the canvas write.
 
 An escaped preview or retry word has the iteration in the upper 16 bits and the fractional offset 4/|z|² in Q16 in the lower bits. Zero means interior at the budget and all ones requires a retry. Only the display phase is approximate. The worker runs Fe explorer_lab and explorer_display and reuses display conversions by packed Lab value within each image. The original five OKLCH anchors, smoothstep and shortest arcs are evaluated in signed fixed point. The intermediate is packed as 12:10:10 OKLab for future filtering. The browser copies RGBA into ImageData.
 

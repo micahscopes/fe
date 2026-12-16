@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs'
 function retrySide(){
     const host=workerHost()
     let fe
+    const colours=new Map(),samples=new Map()
     const unexpected=()=>{throw Error('Unexpected Fe retry effect')}
     self.onmessageerror=()=>host.reply(null)
     self.onmessage=({data:{module,ticket,epoch,view,index}})=>{
@@ -14,10 +15,15 @@ function retrySide(){
         }
         if(index===-1){
             const lab=new Uint32Array(view.length),rgba=new Uint32Array(view.length)
-            const colours=new Map()
+            if(colours.size>32768)colours.clear()
+            if(samples.size>65536)samples.clear()
             const inside=fe.explorer_lab(0)>>>0
             for(let i=0;i<view.length;i++){
-                const pixel=view[i]===0?inside:fe.explorer_lab(view[i])>>>0
+                let pixel=view[i]===0?inside:samples.get(view[i])
+                if(pixel===undefined){
+                    pixel=fe.explorer_lab(view[i])>>>0
+                    samples.set(view[i],pixel)
+                }
                 lab[i]=pixel
                 if(!colours.has(pixel))colours.set(pixel,fe.explorer_display(pixel)>>>0)
                 rgba[i]=colours.get(pixel)

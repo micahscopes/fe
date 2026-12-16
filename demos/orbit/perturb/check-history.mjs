@@ -19,7 +19,7 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve))
 
 async function open(url='https://example.test/orbit?theme=dark#keep=yes'){
     let index=0,urlNow=new URL(url),busy=false,width=448,resize,failWrite=false
-    let bandGate,fadeGate,painted=0,captured=0
+    let bandGate,finalGate,painted=0,captured=0
     const entries=[{url:urlNow.href,state:{keep:23}}],log=[],events=new Map(),pops=new Set()
     const canvas={
         style:{},getContext:()=>({putImageData(){painted++}}),
@@ -82,21 +82,14 @@ async function open(url='https://example.test/orbit?theme=dark#keep=yes'){
                 const gate=bandGate
                 bandGate=undefined
                 if(gate)await gate.promise
+                if(width>448&&finalGate){
+                    const endpoint=finalGate
+                    finalGate=undefined
+                    endpoint.open()
+                    await endpoint.promise
+                }
                 return {width,height,epoch,first,colours:new Uint32Array(width*height)}
             },
-            transition(){return {
-                blur:(_,__,data)=>data,
-                settle:(_,__,data)=>async ticket=>{
-                    if(ticket.progress===255&&fadeGate){
-                        const gate=fadeGate
-                        fadeGate=undefined
-                        gate.open()
-                        await gate.promise
-                    }
-                    return {ticket,data}
-                },
-                close(){},
-            }},
             move(view,_,__,step){
                 const next=[...view]
                 next[3]+=step
@@ -133,7 +126,7 @@ async function open(url='https://example.test/orbit?theme=dark#keep=yes'){
         holdBand(){bandGate=hold();return bandGate},
         holdFinal(){
             const gate=hold(),seen=hold()
-            fadeGate={...gate,open:seen.release}
+            finalGate={...gate,open:seen.release}
             return {seen:seen.promise,release:gate.release}
         },
         width(next){width=next;resize()},
@@ -195,7 +188,7 @@ app.width(449)
 assert.equal(app.page.epoch(),beforeResize+1n)
 delayed.release()
 await endpoint.seen
-assert.equal(app.log.length,3,'coarse and provisional fade paints leave history alone')
+assert.equal(app.log.length,3,'coarse paints leave history alone')
 endpoint.release()
 await app.ready()
 assert.equal(app.log.length,4)
@@ -223,4 +216,28 @@ const invalid=await open('https://example.test/orbit?theme=dark#keep=yes&orbit=v
 assert.deepEqual(invalid.page.current(),initial)
 assert.equal(invalid.log.length,0)
 invalid.page.close()
-console.log('History replay passed exact reload, Back and Forward, wheel bursts, resize, final fade and failure controls.')
+console.log('History replay passed exact reload, Back and Forward, wheel bursts, resize, final publication and failure controls.')
+
+// The browser can deliver pointerup long before the next GPU completion.
+// Include a non-dyadic pinch to distinguish the gesture from its snapped grid.
+for(const end of [335,305]){
+    const pinch=await open()
+    const gate=pinch.holdBand(),before=pinch.painted
+    const send=(name,pointerId,clientX)=>pinch.events.get(name)({
+        pointerId,button:0,clientX,clientY:95,timeStamp:20,
+    })
+    send('pointerdown',1,135)
+    send('pointerdown',2,235)
+    send('pointermove',2,end)
+    const pose=pinch.host.canvas.style.transform.trim()
+    assert.match(pose,/scale\(1\.|scale\(2\)/)
+    send('pointerup',2,end)
+    await tick()
+    assert.equal(pinch.painted,before)
+    assert.equal(pinch.host.canvas.style.transform.trim(),pose)
+    gate.release()
+    await pinch.ready()
+    assert.ok(pinch.painted>before)
+    assert.equal(pinch.host.canvas.style.transform,'')
+    pinch.page.close()
+}

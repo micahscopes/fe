@@ -1,4 +1,29 @@
     const ctx=canvas.getContext('2d')
+    // Gesture input is relative to a stable viewport, even while the
+    // last completed image has a pending camera transform.
+    const plane=canvas.parentElement??canvas,surface=plane.parentElement??canvas
+    let placement='',gesture=''
+    const place=()=>{plane.style.transform=[gesture,placement].filter(Boolean).join(' ')}
+    function replaceFrame(duration){
+        if(canvas.ownerDocument&&canvas.dataset.ready&&!matchMedia('(prefers-reduced-motion: reduce)').matches){
+            const old=canvas.ownerDocument.createElement('canvas')
+            old.width=canvas.width
+            old.height=canvas.height
+            old.getContext('2d').drawImage(canvas,0,0)
+            old.style.transform=placement
+            old.style.pointerEvents='none'
+            old.setAttribute('aria-hidden','true')
+            for(const layer of plane.querySelectorAll('canvas[aria-hidden]'))
+                layer.style.transform=placement+' '+layer.style.transform
+            // Background tabs can suspend the animation clock while jobs finish.
+            while(plane.childElementCount>4)plane.lastElementChild.remove()
+            plane.insertBefore(old,canvas.nextSibling)
+            const fade=old.animate([{opacity:1},{opacity:0}],{duration,delay:duration===1600?200:0,easing:'ease-in-out',fill:'both'})
+            fade.finished.then(()=>old.remove(),()=>old.remove())
+        }
+        placement=''
+        place()
+    }
     const nav={edit:0,wheel:1,pop:2,refresh:3,present:4,written:5}
     const pack=view=>Array.from({length:6},(_,i)=>BigInt(view[2*i])|(BigInt(view[2*i+1])<<32n))
     function addressView(){
@@ -68,77 +93,52 @@
             return active(token)
         }
         if(orbit.prepare&&!await prepare(1))return
-        const transition=orbit.transition(token,()=>revision)
-        try {
-            for(const level of final?[0,final]:[0]){
-                const width=view[0]<<level, height=view[1]<<level
-                const layer=new Uint32Array(width*height)
-                function paint(data){
-                    if(canvas.width!==width||canvas.height!==height){
-                        canvas.width=width
-                        canvas.height=height
-                    }
-                    const pixels=new Uint8ClampedArray(data.buffer,data.byteOffset,data.byteLength)
-                    ctx.putImageData(new ImageData(pixels,width,height),0,0)
-                    canvas.style.backgroundImage=''
+        for(let level=0;level<=final;level++){
+            const width=view[0]<<level, height=view[1]<<level
+            const layer=new Uint32Array(width*height)
+            function paint(data){
+                replaceFrame(level===final?1600:300)
+                if(canvas.width!==width||canvas.height!==height){
+                    canvas.width=width
+                    canvas.height=height
                 }
-                let preferred=height, capacity
-                for(let y=0;y<height;){
-                    if(!active(token))return
-                    const band=orbit.band(view,level,y,preferred)
-                    capacity??=band[1]
-                    const started=performance.now()
-                    const result=await orbit.submit(band,token,y,()=>{
-                        if(!active(token))throw Error('Superseded')
-                    },()=>revision)
-                    if(!camera.orbit_accept_band(revision,y,band[1],result.epoch,result.first,result.height)){
-                        if(!active(token))return
-                        throw Error('Unexpected band completion')
-                    }
-                    if(result.width!==width||result.colours.length!==width*result.height)
-                        throw Error('Unexpected band extent')
-                    const elapsed=BigInt(Math.round((performance.now()-started)*1000))
-                    preferred=camera.orbit_gpu_rows(result.height,elapsed,capacity)
-                    layer.set(result.colours,y*width)
-                    y+=result.height
-                    output.textContent=label+'Refining '+Math.round(100*y/height)+'%'
-                }
-                if(!active(token))return
-                if(!final)paint(layer)
-                else if(!level){
-                    // Put a complete frame on screen before compiling presentation passes.
-                    if(orbit.prepare){
-                        paint(layer)
-                        if(!await prepare(3))return
-                    }
-                    const soft=await transition.blur(width,height,layer)
-                    if(!active(token))return
-                    paint(soft)
-                }else if(matchMedia('(prefers-reduced-motion: reduce)').matches){
-                    paint(layer)
-                }else{
-                    if(orbit.prepare&&!await prepare(4))return
-                    const blend=transition.settle(width,height,layer)
-                    const next=clock.sequence(token)
-                    for(;;){
-                        const tick=await next()
-                        if(!tick||!active(token))return
-                        const {time,progress}=tick
-                        const preview=progress===255?0n:token
-                        const {ticket,data}=await blend({epoch:token,preview,time,progress})
-                        if(!camera.orbit_accept_presentation(revision,true,token,preview,time,progress,
-                            ticket.epoch,ticket.preview,ticket.time,ticket.progress)){
-                            if(!active(token))return
-                            throw Error('Unexpected presentation')
-                        }
-                        paint(data)
-                        if(progress===255)break
-                    }
-                }
-                output.textContent=label+width+' × '+height+(level===final?'':' · Refining…')
+                const pixels=new Uint8ClampedArray(data.buffer,data.byteOffset,data.byteLength)
+                ctx.putImageData(new ImageData(pixels,width,height),0,0)
+                if(canvas.dataset)canvas.dataset.ready='true'
+                canvas.style.backgroundImage=''
             }
-            writeHistory(token)
-        } finally { transition.close() }
+            let preferred=height, capacity
+            for(let y=0;y<height;){
+                if(!active(token))return
+                const band=orbit.band(view,level,y,preferred)
+                capacity??=band[1]
+                const started=performance.now()
+                const result=await orbit.submit(band,token,y,()=>{
+                    if(!active(token))throw Error('Superseded')
+                },()=>revision)
+                if(!camera.orbit_accept_band(revision,y,band[1],result.epoch,result.first,result.height)){
+                    if(!active(token))return
+                    throw Error('Unexpected band completion')
+                }
+                if(result.width!==width||result.colours.length!==width*result.height)
+                    throw Error('Unexpected band extent')
+                const elapsed=BigInt(Math.round((performance.now()-started)*1000))
+                preferred=camera.orbit_gpu_rows(result.height,elapsed,capacity)
+                layer.set(result.colours,y*width)
+                y+=result.height
+                output.textContent=label+'Refining '+Math.round(100*y/height)+'%'
+            }
+            if(!active(token))return
+            // Publish only complete layers. Crossfading uses the
+            // compositor, so there is no GPU readback per animation tick.
+            paint(layer)
+            if(canvas.animate&&level!==final&&!matchMedia('(prefers-reduced-motion: reduce)').matches){
+                canvas.animate([{filter:'blur(1.6px)'},{filter:'blur(0px)'}],
+                    {duration:900,easing:'ease-out'})
+            }
+            output.textContent=label+width+' × '+height+(level===final?'':' · Refining…')
+        }
+        writeHistory(token)
     }
     function nextRevision(){
         const epoch=BigInt.asUintN(64,camera.orbit_next_epoch(revision))
@@ -167,25 +167,38 @@
         running=false
         canvas.setAttribute('aria-busy','false')
     }
-    function change(view,time){
+    function change(view,time,from,to){
         if(closed)return
         const epoch=nextRevision()
         if(!historyStep(time===undefined?nav.edit:nav.wheel,epoch,view,time))return
-        canvas.style.backgroundImage=''
+        const [width,height,,exponent]=current()
+        const scale=2**(view[3]-exponent)
+        if(gesture){
+            // Keep the exact contact pose until its replacement is ready.
+            // The overview camera snaps only the requested render to its grid.
+            placement=gesture+' '+placement
+        }else if(from!==undefined){
+            const left=scale*(from%width+0.5),top=scale*(Math.floor(from/width)+0.5)
+            const x=(to===undefined?width/2:to%width+0.5)-left
+            const y=(to===undefined?height/2:Math.floor(to/width)+0.5)-top
+            placement='translate('+(100*x/width)+'%,'+(100*y/height)+'%) scale('+scale+') '+placement
+        }else placement=''
+        gesture=''
+        place()
         requested=view
         return renderLatest(epoch)
     }
-    const unsubscribe=subscribeInput(canvas,camera,clock.record,current,(tag,a,b,x,y,scale)=>{
+    const unsubscribe=subscribeInput(surface,camera,clock.record,current,(tag,a,b,x,y,scale)=>{
         if(tag===2){
-            const unit=2**20
-            canvas.style.transformOrigin=(a/unit)+'px '+(b/unit)+'px'
-            canvas.style.transform='translate('+(x/unit)+'px,'+(y/unit)+'px) scale('+(scale/unit)+')'
+            const unit=2**20,k=scale/unit
+            gesture='translate('+((x+a*(1-k))/unit)+'px,'+((y+b*(1-k))/unit)+'px) scale('+k+')'
+            place()
             return
         }
-        canvas.style.transform=''
-        if(tag===4)change(orbit.focus(current(),a))
-        if(tag===5)change(orbit.move(current(),a,b,x))
-    },inputWords,(time,from,to,step)=>change(orbit.move(current(),from,to,step),time))
+        if(tag===3){gesture='';place()}
+        if(tag===4)change(orbit.focus(current(),a),undefined,a)
+        if(tag===5)change(orbit.move(current(),a,b,x),undefined,a,b)
+    },inputWords,(time,from,to,step)=>change(orbit.move(current(),from,to,step),time,from,to))
     function replay(){
         if(closed)return
         const epoch=nextRevision()
@@ -195,8 +208,8 @@
             if(!historyStep(nav.pop,epoch,view))throw Error('Invalid history replay')
         }
         unsubscribe.reset()
-        canvas.style.transform=''
-        canvas.style.backgroundImage=''
+        gesture=placement=''
+        place()
         requested=view
         renderLatest(epoch)
     }

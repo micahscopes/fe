@@ -186,7 +186,7 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
             const read=allocate(size+4,U.COPY_DST|U.MAP_READ)
             words=await readback(read,size+4,epoch,current,enc=>{
                 if(!region||region.upload)host.GPUQueue_writeBuffer(queue,src,0,input)
-                if(region)host.GPUQueue_writeBuffer(queue,region.window,0,new Uint32Array([region.first,n]))
+                if(region)host.GPUQueue_writeBuffer(queue,region.window,0,new Uint32Array([region.first,n,...(region.grid??[])]))
                 host.GPUQueue_writeBuffer(queue,dst,0,new Uint32Array(n+1).fill(sentinel))
                 if(region)dispatch(enc,3,[src,region.window,dst],status,n)
                 else dispatch(enc,0,[src,dst],status,n)
@@ -233,7 +233,7 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
         }finally{close()}
     }
     async function explorer(view,maxPrefix=Infinity,epoch=1n,current=()=>epoch,
-        {limit=4096,slice=0,onSlice=()=>{},first=0,length=view[0]*view[0]-first,progress=()=>{}}={}) {
+        {limit=4096,slice=0,grid,onSlice=()=>{},first=0,length=view[0]*view[0]-first,progress=()=>{}}={}) {
         const check=()=>{if(current()!==epoch)throw Error('Superseded')}
         check()
         if(![view[0],limit,first,length,slice].every(x=>Number.isSafeInteger(x)&&x>=0&&x<=0xffffffff)||
@@ -242,6 +242,14 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
         if(maxPrefix!==Infinity&&(!Number.isSafeInteger(maxPrefix)||maxPrefix<0))
             throw Error('Invalid reference extent')
         const [side,budget]=view
+        if(grid){
+            const [columns,stride]=grid
+            if(slice||maxPrefix!==0||limit<length||grid.length!==2||length>65536||
+               !grid.every(n=>Number.isInteger(n)&&n>0&&n<=side)||length%columns||
+               first%side+(columns-1)*stride>=side||
+               Math.floor(first/side)+(length/columns-1)*stride>=side)
+                throw Error('Invalid sample lattice')
+        }
         const header=fe.orbit_packet_words(0)
         const stride=fe.orbit_packet_words(1)-header
         const start=performance.now()
@@ -254,12 +262,12 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
         let windows=0
         try{
             const src=allocate(input.byteLength,U.STORAGE|U.COPY_DST)
-            const window=allocate(slice?16:8,U.STORAGE|U.COPY_DST)
+            const window=allocate(slice||grid?16:8,U.STORAGE|U.COPY_DST)
             for(let done=0;done<length;){
                 check()
                 const n=fe.explorer_window(side,first+done,Math.min(limit,length-done))
                 if(!n||n>length-done)throw Error('Invalid grid plan')
-                const region={src,window,first:first+done,upload:done===0}
+                const region={src,window,grid,first:first+done,upload:done===0}
                 const part=slice?await resumeGrid(input,n,epoch,current,region,budget,slice,onSlice):
                     await evaluate(input,n,epoch,current,region)
                 check()
@@ -295,7 +303,8 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
         for(let i=0;i<counts.length;i++){
             if(counts[i]===0xffffffff){
                 check()
-                const index=first+i
+                const [width,stride]=options.grid??[counts.length,1]
+                const index=first+stride*(i%width+Math.floor(i/width)*request[0])
                 onRetry(index)
                 check()
                 retry??=retryPort(compiled)
