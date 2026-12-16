@@ -6,6 +6,7 @@ const select=document.querySelector('#profile'), input=document.querySelector('#
 const article=document.querySelector('article'), statusLine=document.querySelector('#status')
 const form=document.querySelector('form')
 function fail(error) {
+    closed=true
     unsubscribe?.()
     article.replaceChildren()
     form.hidden=true
@@ -14,52 +15,55 @@ function fail(error) {
 async function startPreview() {
     if(!navigator.gpu) throw Error('Open in a secure browser with WebGPU.')
     const receipt=await runProfiles(assets,select.options,verifyAll?undefined:{name:select.value})
-    const runs=new Map(Object.keys(receipt.setup).map(name=>[name,receipt]))
-    let generation=0,pending=false,tail=Promise.resolve()
-    const idle=()=>{input.disabled=false;pending=false}
-    // Reuse verified CPU receipts only. No device handle escapes its run.
-    async function request(reply,value){
-        const name=select.value,epoch=++generation
-        const check=run=>{
-            const record=run.setup[name]
-            if(!record||reply.profile!==undefined&&
-               (reply.command!==record.command||reply.schedule!==record.schedule))
-                throw Error('No matching verified reader schedule.')
-        }
-        let run=runs.get(name)
-        if(!run){
+    if(closed)return
+    const {menu}=receipt
+    for(const [name,record] of Object.entries(receipt.setup)){
+        if(menu(0,name,record).action!==1)throw Error('Invalid initial receipt.')
+    }
+    let cursor=0,view=receipt.setup[select.value],requestedEvent
+    function apply(next,error){
+        if(closed)return
+        switch(next.action){
+        case 1:return
+        case 2:
+            queueMicrotask(()=>{
+                if(!closed)try{apply(menu(2))}catch(e){fail(e)}
+            })
+            return
+        case 3:
             if(verifyAll)throw Error('Missing profile.')
-            pending=true
+            runProfiles({...assets,product:null},select.options,next).then(run=>{
+                if(closed)return
+                const record=run.setup[next.name]
+                if(!record)throw Error('Missing verified run.')
+                apply(menu(3,next.name,record,next.ticket))
+            },e=>{
+                if(!closed)apply(menu(4,next.name,null,next.ticket),e)
+            }).catch(fail)
+            return
+        case 4:
+            if(next.name!==select.value)throw Error('Stale view.')
+            view=next
+            input.disabled=false
+            render(requestedEvent)
+            return
+        case 5:throw error??Error('Verification failed.')
+        }
+    }
+    function request(reply){
+        requestedEvent=reply.event
+        const next=reply.profile===undefined?menu(1,select.value):menu(5,reply.profile,reply)
+        if(next.action!==4){
+            view=null
             input.disabled=true
             article.replaceChildren()
             statusLine.textContent='Verifying '+select.selectedOptions[0].textContent+'…'
-            try{
-                // A rapid sequence of requests may supersede a queued job.
-                // Drain the active device before issuing the newest request.
-                const next=tail.then(()=>{
-                    if(!closed&&generation===epoch)
-                        return runProfiles({...assets,product:null},select.options,{...reply,name})
-                })
-                tail=next.catch(()=>{})
-                run=await next
-                if(closed||generation!==epoch)return
-            }catch(error){
-                if(!closed&&generation===epoch)fail(error)
-                return
-            }
         }
-        check(run)
-        runs.set(name,run)
-        idle()
-        render(reply.event,value)
+        apply(next)
     }
-    if(closed)return
-    let cursor=0
     function render(event,value=0) {
         try {
-            const run=runs.get(select.value)
-            const {command,schedule}=run.setup[select.value]
-            const frame=run.draw(command,schedule,cursor,event,value)
+            const frame=receipt.draw(view.command,view.schedule,cursor,event,value)
             const expanded=article.querySelector('details')?.open
             article.innerHTML=frame.html
             if(expanded)article.querySelector('details').open=true
@@ -95,10 +99,10 @@ async function startPreview() {
             if(reply.profile!==undefined||event.target===select){
                 for(const node of form.querySelectorAll('fieldset button'))
                     node.setAttribute('aria-pressed',String(node===button))
-                request(reply,value).catch(fail)
+                request(reply)
                 return
             }
-            if(pending)return
+            if(!view)return
             render(reply.event,value)
             if(reply.focus!==undefined&&!form.hidden){
                 const selectors=['nav [aria-current]','.pairs [aria-pressed=true]']

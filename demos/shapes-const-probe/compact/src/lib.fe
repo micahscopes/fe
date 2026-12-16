@@ -4463,3 +4463,66 @@ fn quartet_law() {
         assert(got[3].residue() == want.b.b.residue())
     }
 }
+
+// Only the adapter knows the command vocabulary. The menu operates
+// on opaque one-hot identities and a single non-wrapping device ticket.
+use webgpu_queue::menu::{Menu, Message, Action}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn explorer_menu(_ verified: u32, _ wanted: u32, _ active: u32, _ serial: u32,
+    _ op: u32, _ command: u32, _ schedule: u32, _ ticket: u32,
+) -> u32 uses (log: mut std::wasm::Log) {
+    if (verified | wanted | active) >= 1024 || (verified & (wanted | active)) != 0 { return 0 }
+    if wanted != 0 && (wanted & (wanted-1)) != 0 { return 0 }
+    if active != 0 && (serial == 0 || (active & (active-1)) != 0) { return 0 }
+    var menu = Menu { verified, wanted, active, serial }
+    var key: u32 = 0
+    if op == 2 {
+        if command != 0 || schedule != 0 || ticket != 0 { return 0 }
+    } else {
+        let base = profile_base(command)
+        if base == 0 { return 0 }
+        key = 1 << ((base-2)/128)
+        if op < 2 && ticket != 0 { return 0 }
+        if op == 4 || op == 1 {
+            if schedule != 0 { return 0 }
+        } else if schedule != browser_schedule(command) { return 0 }
+    }
+    let message = match op {
+        0 => Message::Seed(key)
+        1 => Message::Select(key)
+        2 => Message::Poll
+        3 => Message::Complete(key,ticket,true)
+        4 => Message::Complete(key,ticket,false)
+        5 => {
+            if ticket != 0 { return 0 }
+            Message::Select(key)
+        }
+        _ => return 0
+    }
+    let action = webgpu_queue::menu::step(mut menu,message)
+    let (code,chosen): (u32,u32) = match action {
+        Action::Reject => return 0
+        Action::Idle => (1,0)
+        Action::Wake => (2,0)
+        Action::Run(k) => (3,k)
+        Action::Show(k) => (4,k)
+        Action::Failed => (5,0)
+    }
+    std::wasm::log_u64(menu.verified as u64)
+    std::wasm::log_u64(menu.wanted as u64)
+    std::wasm::log_u64(menu.active as u64)
+    std::wasm::log_u64(menu.serial as u64)
+    if chosen != 0 {
+        for i in 0..10 {
+            let index: u32 = i.downcast_truncate()
+            if chosen == (1 << index) {
+                let id = COMMANDS[i]
+                std::wasm::log_u64(id as u64)
+                std::wasm::log_u64(browser_schedule(id) as u64)
+            }
+        }
+    }
+    code
+}

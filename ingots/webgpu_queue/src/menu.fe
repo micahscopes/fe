@@ -1,0 +1,124 @@
+// A finite family of immutable jobs. A key must identify the complete
+// inputs and implementation for the lifetime of this actor. A successful
+// receipt authorizes inspection, never access to a released GPU buffer.
+pub struct Menu {
+    pub verified: u32,
+    pub wanted: u32,
+    pub active: u32,
+    pub serial: u32,
+}
+
+pub enum Message {
+    Seed(u32),
+    Select(u32),
+    Poll,
+    Complete(u32,u32,bool),
+}
+
+pub enum Action {
+    Reject,
+    Idle,
+    Wake,
+    Run(u32),
+    Show(u32),
+    Failed,
+}
+
+impl core::actor::Request for Message {
+    type Reply = Action
+}
+
+impl core::actor::Handles<Message> for Menu {
+    uses E = ()
+
+    fn handle(mut self, _ m: own Message) -> Action uses E {
+        match m {
+            Message::Seed(key) => {
+                if !valid(key) || self.serial != 0 || self.wanted != 0 ||
+                    (self.verified & key) != 0 { return Action::Reject }
+                self.verified |= key
+                Action::Idle
+            }
+            Message::Select(key) => {
+                if !valid(key) { return Action::Reject }
+                if (self.verified & key) != 0 {
+                    self.wanted = 0
+                    return Action::Show(key)
+                }
+                let wake = self.wanted == 0 && self.active == 0
+                self.wanted = key
+                if wake { Action::Wake } else { Action::Idle }
+            }
+            Message::Poll => {
+                if self.active != 0 || self.wanted == 0 { return Action::Idle }
+                if self.serial == 0xffffffff { return Action::Reject }
+                self.serial += 1
+                self.active = self.wanted
+                Action::Run(self.active)
+            }
+            Message::Complete(key,ticket,success) => {
+                if self.active == 0 || self.active != key || self.serial != ticket {
+                    return Action::Reject
+                }
+                self.active = 0
+                // A later selection can share this in-flight computation
+                // exactly when it needs the same immutable result.
+                if self.wanted != key {
+                    return if self.wanted == 0 { Action::Idle } else { Action::Wake }
+                }
+                self.wanted = 0
+                if !success { return Action::Failed }
+                self.verified |= key
+                Action::Show(key)
+            }
+        }
+    }
+}
+
+fn valid(_ key: u32) -> bool {
+    key != 0 && (key & (key-1)) == 0
+}
+
+pub fn step(_ menu: mut Menu, _ message: own Message) -> Action {
+    deliver(mut menu,message)
+}
+
+fn deliver<M: core::actor::Request, A: core::actor::Handles<M>>(_ a: mut A, _ m: own M) -> M::Reply
+    uses A::E {
+    a.handle(m)
+}
+
+#[test]
+fn immutable_result_sharing() {
+    var menu = Menu { verified: 0, wanted: 0, active: 0, serial: 0 }
+    match step(mut menu, Message::Select(1)) {
+        Action::Wake => ()
+        _ => assert(false)
+    }
+    match step(mut menu, Message::Poll) {
+        Action::Run(k) => assert(k == 1)
+        _ => assert(false)
+    }
+    let _ = step(mut menu, Message::Select(2))
+    let _ = step(mut menu, Message::Select(1))
+    match step(mut menu, Message::Complete(1,1,true)) {
+        Action::Show(k) => assert(k == 1)
+        _ => assert(false)
+    }
+    let _ = step(mut menu, Message::Select(2))
+    let _ = step(mut menu, Message::Poll)
+    match step(mut menu, Message::Complete(1,1,true)) {
+        Action::Reject => ()
+        _ => assert(false)
+    }
+    assert(menu.active == 2 && menu.serial == 2 && menu.verified == 1)
+    match step(mut menu, Message::Select(1)) {
+        Action::Show(k) => assert(k == 1)
+        _ => assert(false)
+    }
+    match step(mut menu, Message::Complete(2,2,false)) {
+        Action::Idle => ()
+        _ => assert(false)
+    }
+    assert(menu.active == 0 && menu.wanted == 0 && menu.verified == 1)
+}

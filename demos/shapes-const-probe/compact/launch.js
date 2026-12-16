@@ -104,7 +104,25 @@ async function runProfiles(assets,options,selection) {
                 throw Error('Invalid focus request.')
             return {cancel,event,focus:reply[pc+1],preventScroll:!!reply[pc+2]}
         }
-        return {...receipt,open,listeners:words.slice(),respond}
+        const listeners=words.slice()
+        const commands=new Map([...names].map(([command,name])=>[name,command]))
+        let stateWords=[0,0,0,0]
+        const menu=(op,name,record,ticket=0)=>{
+            const command=op===2?0:commands.get(name)
+            if(command===undefined||record&&record.command!==command)
+                throw Error('Unexpected profile identity.')
+            words=[]
+            const action=fe.explorer_menu(...stateWords,op,command,record?.schedule??0,ticket)
+            const result=action===3||action===4
+            if(!action||action>5||words.length!==(result?6:4))
+                throw Error('Invalid selected schedule.')
+            stateWords=words.slice(0,4)
+            if(!result)return {action}
+            const profile=names.get(words[4])
+            if(!profile||!words[5])throw Error('Unknown profile action.')
+            return {action,name:profile,command:words[4],schedule:words[5],ticket:stateWords[3]}
+        }
+        return {...receipt,open,listeners,respond,menu}
     }finally{
         // A Wasm trap can bypass the normal release request.
         if(device&&!released)host.GPUDevice_destroy(device)

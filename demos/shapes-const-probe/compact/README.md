@@ -1695,3 +1695,11 @@ The retained profile uses 65,536 extra words and two passes of eight layers each
 
 
 The selected_batch entry checks the budget and projects the pipeline mask from the launch plan. selected_groups emits the corresponding bind groups. Every request drains its device before another starts. Rapid changes supersede queued requests. The diagnostic full batch remains available to checkPreview and tracePreview. Run checkDemand and checkDemandFailure from check-preview.js on the exported HTML to check the shipped single-profile path. These inspect actual browser calls, repeat selections, a stale reply, invalid bindings, a short budget and a superseded compilation. Use timeBundles with two downloaded exports to compare time to the verified graph and product. Its optional per-input mode assumes a full batch.
+
+### Immutable requests across a device lifetime
+
+The reusable Fe actor in ingots/webgpu_queue/src/menu.fe owns the requested key, the one active ticket and the set of verified keys. A key stands for fixed inputs and a fixed implementation for this page load. Never use this cache for changing input data without changing the key. Once the host has checked every output and released the device, a successful receipt permits the graph to be reconstructed from the command and schedule alone. No GPU data or per-profile Wasm instance needs to be cached.
+
+For an A, B, A selection while A runs, A can serve the last request. For A, B, C only C may follow A. A stale ticket cannot discharge a new run, even with the same command. A late failure of A leaves an already verified view of B intact. The browser transports the actor state, schedules requested microtasks and passes completion messages back. The host is trusted to report device results and preserve that state.
+
+Run node check-menu.mjs WASM TRACE with the current tracePreview JSON. It compares 500 sequences of 100 messages against an independent set and single active job, then reports total checks including invalid messages. Run checkMenu on the exported HTML for two real compilation interleavings. checkDemandFailure checks a delayed failure, a wrong word and insufficient storage.

@@ -862,6 +862,12 @@ async function checkDemandFailure(html){
             for(let i=0;i<400&&!el('footer');i++)await wait(25)
             if(!el('footer'))throw Error('initial view '+el('#status')?.textContent)
             el('fieldset button').click()
+            if(test==='word'){
+                const message=el('#status').textContent
+                if(w.attempt||el('footer')||!message.includes('Invalid selected schedule'))throw Error(message)
+                results.push([test,0,0,0,message])
+                continue
+            }
             if(test==='superseded'){
                 for(let i=0;i<400&&!w.drain;i++)await wait(25)
                 const select=el('select')
@@ -878,6 +884,44 @@ async function checkDemandFailure(html){
                !!el('footer')!==(test==='superseded')||!message.includes(reason[test]))
                 throw Error(test+' '+JSON.stringify(w.attempt)+' '+message)
             results.push([test,compiled,sent,released,message])
+        }finally{frame.remove()}
+    }
+    return results
+}
+
+// Hold one real compilation across selections. If the last request wants
+// the same schedule, share it. Otherwise drain it and run only the latest.
+async function checkMenu(html){
+    const results=[]
+    for(const same of [true,false]){
+        const frame=document.createElement('iframe')
+        const wait=ms=>new Promise(r=>setTimeout(r,ms))
+        frame.srcdoc=html.replace('async function execute(){',`async function execute(){
+            (window.events??=[]).push('start '+selection.name)`)
+            .replace('pipeline=await compile(sources[source])',`
+                if(slot===13&&!window.drain)await new Promise(done=>window.drain=done)
+                pipeline=await compile(sources[source])`)
+            .replace('host.GPUDevice_destroy(device)',"window.events.push('end '+selection.name);host.GPUDevice_destroy(device)")
+        document.body.append(frame)
+        try{
+            const w=frame.contentWindow,el=q=>frame.contentDocument.querySelector(q)
+            for(let i=0;i<400&&!el('footer');i++)await wait(25)
+            const ask=j=>frame.contentDocument.querySelectorAll('fieldset button')[j].click()
+            ask(0)
+            for(let i=0;i<400&&!w.drain;i++)await wait(25)
+            if(!w.drain)throw Error('Missing gated compilation')
+            ask(1);ask(same?0:2)
+            await wait(50)
+            if(w.events.length!==3||el('footer'))throw Error('Concurrent device or early graph')
+            w.drain()
+            for(let i=0;i<400&&!el('footer');i++)await wait(25)
+            const profiles=['axes@measured','prefix@exposed']
+            if(!same)profiles.push('groups@exposed')
+            if(el('select').value!==profiles.at(-1)||el('nav [aria-current]')?.textContent!=='1'||
+               !el('#status').textContent.includes('65,536 outputs verified on 3 inputs')||
+               w.events.join()!==profiles.flatMap(name=>['start '+name,'end '+name]).join())
+                throw Error(w.events.join()+' '+el('#status').textContent)
+            results.push([same,...w.events])
         }finally{frame.remove()}
     }
     return results
