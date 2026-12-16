@@ -1,6 +1,6 @@
 //! Checked reference samples, perturbation and direct retry for exact dyadic coordinates.
 use core::Copy
-use ingot::packet::{Geometry, Header, Edge, Walk}
+use ingot::packet::{Geometry, Header, Edge, Walk, Opening}
 pub use refinement::{refine_pixel, Refinement, RetryPrecision}
 use structure::{LimbMul32, MulWide32}
 use ingot::words::{self, Limbs, Words}
@@ -1726,14 +1726,37 @@ fn smooth_escape(_ count: u32, _ x: [u32;8], _ y: [u32;8]) -> u32 {
 // Omitted columns contribute < 7 units per product, then the guard
 // loses < 1. Both components together cost < 32 units, one Q86 unit.
 fn preview_sample(_ point: OrbitCenter<Magnitude>, _ steps: u32) -> u32 {
+    preview_from(point,steps,OrbitCenter<Magnitude>::zero(),0,0,0)
+}
+
+struct Coefficient { value: OrbitCenter<Magnitude>, local: u32 }
+impl core::Copy for Coefficient {}
+fn product(_ d: OrbitCenter<Magnitude>, _ z: OrbitCenter<Magnitude>) -> Option<Coefficient> {
+    let (xx,u) = rounded_product<Magnitude,LimbMul32>(d.re,z.re)?
+    let (yy,v) = rounded_product<Magnitude,LimbMul32>(d.im,z.im)?
+    let (xy,w) = rounded_product<Magnitude,LimbMul32>(d.re,z.im)?
+    let (yx,t) = rounded_product<Magnitude,LimbMul32>(d.im,z.re)?
+    let value = OrbitCenter { re: xx.plus(yy.negated())?, im: xy.plus(yx)? }
+    Option::Some(Coefficient { value, local: u+v+w+t })
+}
+
+fn predicted(_ opening: Opening, _ delta: OrbitCenter<Magnitude>) -> Option<OrbitCenter<Magnitude>> {
+    let bend = product(opening.curvature.fixed(),delta)?
+    let slope = opening.slope.fixed().plus(bend.value)?
+    let offset = product(slope,delta)?
+    opening.center.fixed().plus(offset.value)
+}
+
+fn preview_from(_ point: OrbitCenter<Magnitude>, _ steps: u32, _ start: OrbitCenter<Magnitude>,
+    _ count: u32, _ upper: u32, _ lower: u32) -> u32 {
     let a = orbit_digits(point.re)
     let b = orbit_digits(point.im)
-    var x: [u32;8] = [0;8]
-    var y: [u32;8] = [0;8]
-    var hi: u32 = 0
-    var lo: u32 = 0
+    var x = orbit_digits(start.re)
+    var y = orbit_digits(start.im)
+    var hi = upper
+    var lo = lower
     var scale: u32 = 0
-    var i: u32 = 0
+    var i = count
     while i <= steps {
         let p = preview_abs(x)
         let q = preview_abs(y)
@@ -1792,13 +1815,9 @@ fn preview_sample(_ point: OrbitCenter<Magnitude>, _ steps: u32) -> u32 {
 }
 
 #[cfg(target = "gpu")]
-pub fn explorer_preview() uses (
-    at: std::gpu::Invocation, src: std::gpu::ReadBuffer<0,u32>,
-    window: std::gpu::ReadBuffer<1,u32>, dst: mut std::gpu::WriteBuffer<2,u32>,
-) {
-    assert(src.len() == HEADER && (window.len() == 2 || window.len() == 4))
-    let header = Header::take(0)
-    let frame = header.geometry
+fn preview_delta(_ frame: Geometry, _ lane: u32) -> Option<Complex>
+    uses (window: std::gpu::ReadBuffer<1,u32>) {
+    assert(window.len() == 2 || window.len() == 4)
     let side = frame.width
     let zoom = frame.exponent
     let shift = grid_shift(side,zoom)
@@ -1806,7 +1825,6 @@ pub fn explorer_preview() uses (
     let first = window.load(0)
     let count = window.load(1)
     assert(first < side*side && count > 0 && count <= side*side-first)
-    let lane = at.global_x()
     if lane < count {
         var i = first+lane
         if window.len() == 4 {
@@ -1819,13 +1837,66 @@ pub fn explorer_preview() uses (
             assert(x < side && y < side)
             i = y*side+x
         }
-        let delta = grid_delta(i,side,zoom,shift)
-        let result = match header.anchor.fixed().plus(delta.fixed()) {
-            Option::Some(point) => preview_sample(point,frame.budget),
-            Option::None => PENDING,
-        }
-        dst.store(lane as usize,result)
+        return Option::Some(grid_delta(i,side,zoom,shift))
     }
+    Option::None
+}
+
+#[cfg(target = "gpu")]
+pub fn explorer_preview() uses (
+    at: std::gpu::Invocation, src: std::gpu::ReadBuffer<0,u32>,
+    window: std::gpu::ReadBuffer<1,u32>, dst: mut std::gpu::WriteBuffer<2,u32>,
+) {
+    assert(src.len() == HEADER)
+    let header = Header::take(0)
+    let lane = at.global_x()
+    let delta = match preview_delta(header.geometry,lane) {
+        Option::Some(d) => d,
+        Option::None => return,
+    }
+    let result = match header.anchor.fixed().plus(delta.fixed()) {
+        Option::Some(point) => preview_sample(point,header.geometry.budget),
+        Option::None => PENDING,
+    }
+    dst.store(lane as usize,result)
+}
+
+#[cfg(target = "gpu")]
+pub fn explorer_opened() uses (
+    at: std::gpu::Invocation, src: std::gpu::ReadBuffer<0,u32>,
+    window: std::gpu::ReadBuffer<1,u32>, dst: mut std::gpu::WriteBuffer<2,u32>,
+) {
+    assert(src.len() == HEADER || src.len() == HEADER+Opening::WORDS)
+    let header = Header::take(0)
+    let lane = at.global_x()
+    let delta = match preview_delta(header.geometry,lane) {
+        Option::Some(d) => d,
+        Option::None => return,
+    }
+    let result = match header.anchor.fixed().plus(delta.fixed()) {
+        Option::Some(point) => {
+            var start = OrbitCenter<Magnitude>::zero()
+            var skip: u32 = 0
+            var upper: u32 = 0
+            var lower: u32 = 0
+            if src.len() > HEADER {
+                let expansion = Opening::take(HEADER)
+                assert(expansion.count <= header.geometry.budget && expansion.upper <= 4)
+                match predicted(expansion,delta.fixed()) {
+                    Option::Some(seed) => {
+                        start = seed
+                        skip = expansion.count
+                        upper = expansion.upper
+                        lower = expansion.lower
+                    }
+                    Option::None => {}
+                }
+            }
+            preview_from(point,header.geometry.budget,start,skip,upper,lower)
+        },
+        Option::None => PENDING,
+    }
+    dst.store(lane as usize,result)
 }
 
 #[cfg(target = "wasm")]

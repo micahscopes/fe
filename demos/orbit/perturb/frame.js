@@ -1,6 +1,6 @@
 // Transport for an immutable frame request. All WebGPU calls use the
 // generated catalog bindings. Reuse the pipeline across requests.
-async function openOrbit(wasm, code, preview=[], lazy=false) {
+async function openOrbit(wasm, code, preview=[], lazy=false, useOpening=false) {
     const port=wordPort(()=>fe)
     let packet = []
     const {module:compiled,instance:{exports:fe}} = await WebAssembly.instantiate(wasm,{env:{
@@ -232,8 +232,9 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
             }
         }finally{close()}
     }
+    let cachedOpening
     async function explorer(view,maxPrefix=Infinity,epoch=1n,current=()=>epoch,
-        {limit=4096,slice=0,grid,onSlice=()=>{},first=0,length=view[0]*view[0]-first,progress=()=>{}}={}) {
+        {limit=4096,slice=0,grid,opening=useOpening,onSlice=()=>{},first=0,length=view[0]*view[0]-first,progress=()=>{}}={}) {
         const check=()=>{if(current()!==epoch)throw Error('Superseded')}
         check()
         if(![view[0],limit,first,length,slice].every(x=>Number.isSafeInteger(x)&&x>=0&&x<=0xffffffff)||
@@ -254,8 +255,26 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
         const stride=fe.orbit_packet_words(1)-header
         const start=performance.now()
         const edges=Math.min(maxPrefix,budget)
-        const input=port.explorer_frame(0,header,header+edges*stride,stride,edges,...view)
+        let input=port.explorer_frame(0,header,header+edges*stride,stride,edges,...view)
         const prefix=(input.length-header)/stride
+        let skipped=0
+        if(opening){
+            if(slice||maxPrefix!==0)throw Error('Opening requires a preview')
+            const key=view.join(',')
+            if(cachedOpening?.key!==key){
+                packet=[]
+                const n=fe.explorer_opening(...view)
+                if(n>budget||(n?packet[0]!==n:packet.length!==0))throw Error('Invalid opening')
+                cachedOpening={key,n,words:Uint32Array.from(packet)}
+            }
+            skipped=cachedOpening.n
+            if(skipped){
+                const joined=new Uint32Array(input.length+cachedOpening.words.length)
+                joined.set(input)
+                joined.set(cachedOpening.words,input.length)
+                input=joined
+            }
+        }
         const sent=performance.now()
         const counts=new Uint32Array(length)
         const {allocate,close}=arena()
@@ -277,7 +296,7 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
                 progress(done,length)
             }
             check()
-            return {first,counts,windows,prefix,buildMs:sent-start,dispatchMs:performance.now()-sent}
+            return {first,counts,windows,prefix,skipped,buildMs:sent-start,dispatchMs:performance.now()-sent}
         }finally{close()}
     }
     async function previewGrid(view,epoch,current,options){

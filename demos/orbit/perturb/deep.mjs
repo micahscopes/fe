@@ -15,11 +15,12 @@ const {budget,re,im,zoomBits}=await home(dir)
 const preset=[budget,zoomBits,...component(round(re)),...component(round(im))]
 const wasm=readFileSync(join(dir,'perturb_reference.wasm'))
 const manifest=JSON.parse(readFileSync(join(dir,'perturb_reference.manifest.json')))
-const code=readFileSync(join(dir,'explorer_preview.wgsl'),'utf8')
+const opening=process.argv.includes('--opening')
+const code=readFileSync(join(dir,opening?'explorer_opened.wgsl':'explorer_preview.wgsl'),'utf8')
 const camera=readFileSync(join(dir,'orbit_camera.wasm'))
 const cameraManifest=JSON.parse(readFileSync(join(dir,'orbit_camera.manifest.json')))
 // A captured frame is specific to the home preset, palette and grid.
-const png=process.argv[3]?readFileSync(process.argv[3]):null
+const png=process.argv[3]&&process.argv[3]!=='--opening'?readFileSync(process.argv[3]):null
 if(png&&createHash('sha256').update(png).digest('hex')!=='10b1db7b77c0cc9b1bce63136374fcd2fbee4e20178fdd533d6cab7964178d23')
     throw Error('Unexpected home preview')
 const load=`${animationBinding(camera,cameraManifest)}
@@ -32,5 +33,5 @@ ${local('frame.js')}
 ${local('ordered.js')}
 const preset=${JSON.stringify(preset)}
 const startup=${JSON.stringify(png?'data:image/png;base64,'+png.toString('base64'):null)}
-const create=()=>openOrbit(Uint8Array.from(atob('${wasm.toString('base64')}'),c=>c.charCodeAt(0)),${JSON.stringify(code)},[],true)`
+const create=()=>openOrbit(Uint8Array.from(atob('${wasm.toString('base64')}'),c=>c.charCodeAt(0)),${JSON.stringify(code)},[],true,${opening})`
 console.log(local('deep.html').replace('/* LOAD */',()=>load))

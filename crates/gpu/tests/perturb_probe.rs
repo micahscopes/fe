@@ -330,6 +330,12 @@ fn perturb_probe() {
         std::fs::write(dir.join("explorer_preview.wgsl"), &code).unwrap();
     }
 
+    let opened = lower(&db, ingot.root_mod(&db), "explorer_opened").expect("opening stage");
+    let (code, _) = wgsl_roundtrip(&opened.module);
+    if let Some(dir) = out_dir() {
+        std::fs::write(dir.join("explorer_opened.wgsl"), &code).unwrap();
+    }
+
     let consumer_url = url.join("src/pixel_probe.fe").expect("pixel consumer URL");
     let consumer = db
         .workspace()

@@ -297,3 +297,30 @@ It rotates five strategies through five timing runs, including planning
 and direct retries. An unchanged iteration budget isolates camera scale.
 The batch measures escape counts only. Final distance shading, interior
 block composition, GPU execution and the live viewer are separate work.
+
+## Quadratic opening on WebGPU
+
+The experimental explorer_opened entry accepts an optional Opening record
+after the ordinary frame header. The Wasm planner and the shader derive the
+same layout with Walk. Fe evaluates Z + (B + C h) h, carrying an outward
+radius through the Q96 products and the Q91 conversion. The normal
+certified loop resumes at this cut. A failed evaluation restarts at zero.
+The host retains one immutable expansion keyed by all camera words and
+the exact grid side. A new frame never reuses a cut for another grid.
+
+Build perturb_reference and run perturb_probe as above. For the experimental
+bundle use `node deep.mjs "$out" --opening > "$out/index.html"` from this
+directory. The normal export uses the smaller direct shader. Run
+`node check-opening.mjs "$out"` and evaluate the emitted async function in
+a WebGPU browser. It compares six full grids, a sparse grid per view,
+48 independent interval samples and final palette bytes. The timer
+includes retries and excludes colour conversion.
+
+A 52-bit radius budget generated 88 extra CPU retries at 256 times the
+opening magnification. The tighter 76-bit policy with at least 64 skipped
+steps avoided extra retries in these six views. At 2^16 through 2^28 times
+the opening magnification, warm 128-square batches fell from about 40 ms
+to 32 ms on Slab RDNA 3. First-use planning costs about 20 ms per view.
+At 2^12 two smooth fractions differed by at most three Q16 units. All
+98,304 escape counts and display pixels matched. These small controls
+do not establish a win for every camera, shader startup or phone.

@@ -237,18 +237,9 @@ pub fn distance_prefix(_ budget: u32,
     k
 }
 
-use ingot::{rounded_product, truncate, real, grid_component}
+use ingot::{truncate, real, grid_component}
 
-struct Coefficient { value: Z, local: u32 }
-impl core::Copy for Coefficient {}
-fn product(_ d: Z, _ z: Z) -> Option<Coefficient> {
-    let (xx,u) = rounded_product<Magnitude,LimbMul32>(d.re,z.re)?
-    let (yy,v) = rounded_product<Magnitude,LimbMul32>(d.im,z.im)?
-    let (xy,w) = rounded_product<Magnitude,LimbMul32>(d.re,z.im)?
-    let (yx,t) = rounded_product<Magnitude,LimbMul32>(d.im,z.re)?
-    let value = Z { re: xx.plus(yy.negated())?, im: xy.plus(yx)? }
-    Option::Some(Coefficient { value, local: u+v+w+t })
-}
+use ingot::{Coefficient, product}
 impl Slope for Coefficient {
     fn twice(self, _ z: Z) -> Option<Self> {
         let p = product(self.value,z)?
@@ -450,3 +441,36 @@ pub fn distance_batch(_ side: u32, _ budget: u32, _ zoom: u32,
     }
     count
 }
+
+// The preview uses the same trusted camera as the planner. Avoid
+// sending an expansion when less than one useful run can be skipped.
+#[unsafe(export)]
+pub fn explorer_opening(_ side: u32, _ budget: u32, _ zoom: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
+) -> u32 uses (log: mut Log) {
+    let shift = grid_shift(side,zoom)
+    assert(budget > 0 && budget <= 8192)
+    let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h) }
+    let (best,count) = plan<true>(side,budget,zoom,shift,anchor,76,10)
+    if count < 64 { return 0 }
+    // Two complex products each discard <4 Q96 units. The inner
+    // defect is scaled by |h| <= 6. Truncating both coordinates
+    // to Q91 costs <64 further Q96 units. One extra Q86 unit
+    // covers all 92, another covers rounding down the radius.
+    let hi = best.e.at(1)
+    assert(best.e.at(3) == 0 && best.e.at(2) == 0 && hi <= 4096)
+    let tail = (hi << 22) | (best.e.at(0) >> 10)
+    let lower = tail.wrapping_add(2)
+    let upper = (hi >> 10) + (if lower < tail { 1 } else { 0 })
+    let opening = Opening {
+        count,
+        center: Complex { re: Real { value: best.z.re }, im: Real { value: best.z.im } },
+        slope: Complex { re: Real { value: best.b.value.re }, im: Real { value: best.b.value.im } },
+        curvature: Complex { re: Real { value: best.q.value.re }, im: Real { value: best.q.value.im } },
+        upper, lower,
+    }
+    opening.put()
+    count
+}
+use ingot::packet::Opening
+use core::ops::WrappingAdd

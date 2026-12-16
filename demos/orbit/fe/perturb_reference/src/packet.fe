@@ -89,3 +89,15 @@ impl Walk for Header with (RecordWalk)
 impl Walk for Edge with (RecordWalk)
 
 static_assert(Header::WORDS == 12 && Edge::WORDS == 9)
+
+// A trusted suffix of the frame that supplied the expansion. The radius
+// already includes the cost of evaluation and conversion to Q91.
+pub(ingot) struct Opening {
+    pub count: u32,
+    pub center: Complex,
+    pub slope: Complex,
+    pub curvature: Complex,
+    pub upper: u32,
+    pub lower: u32,
+}
+impl Walk for Opening with (RecordWalk)
