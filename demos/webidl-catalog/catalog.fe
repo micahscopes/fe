@@ -1,0 +1,344 @@
+use core::{MemBuffer, MemSpan, MemVec}
+use std::env::Args
+use std::fs::Fs
+use std::io::{Stderr, Stdout}
+
+const NAME: u8 = 1
+const TEXT: u8 = 2
+const END: u8 = 0
+const INTERFACE: u8 = 1
+const MIXIN: u8 = 2
+const CALLBACK_INTERFACE: u8 = 3
+const DICTIONARY: u8 = 4
+const NAMESPACE: u8 = 5
+const ENUM: u8 = 6
+const TYPEDEF: u8 = 7
+const CALLBACK: u8 = 8
+const INCLUDES: u8 = 9
+
+struct Span { start: usize, end: usize }
+impl Copy for Span {}
+
+const EMPTY: Span = Span { start: 0, end: 0 }
+
+impl Span {
+    fn text(self, _ source: MemSpan) -> MemBuffer {
+        MemBuffer::from_span(source.slice(offset: self.start, len: self.end - self.start))
+    }
+
+    fn is<const N: usize>(self, _ source: MemSpan, _ word: String<N>) -> bool {
+        source.slice(offset: self.start, len: self.end - self.start) == word
+    }
+
+    fn same(self, _ source: MemSpan, _ other: Span) -> bool {
+        let length = self.end - self.start
+        if length != other.end - other.start { return false }
+        for i in 0..length {
+            if source.byte_at(self.start + i) != source.byte_at(other.start + i) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+struct Token { tag: u8, span: Span }
+impl Copy for Token {}
+
+struct Cursor { offset: usize, end: usize }
+struct ParseError { offset: usize }
+
+fn is_letter(_ byte: u8) -> bool {
+    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+
+impl Cursor {
+    fn next(mut self, _ source: MemSpan) -> Result<ParseError, Token> {
+        while self.offset < self.end {
+            let byte = source.byte_at(self.offset)
+            if byte == 9 || byte == 10 || byte == 13 || byte == 32 {
+                self.offset += 1
+            } else if byte == 47 && self.end - self.offset >= 2 {
+                let next = source.byte_at(self.offset + 1)
+                if next == 47 {
+                    self.offset += 2
+                    while self.offset < self.end {
+                        let ch = source.byte_at(self.offset)
+                        if ch == 10 || ch == 13 { break }
+                        self.offset += 1
+                    }
+                } else if next == 42 {
+                    let opening = self.offset
+                    self.offset += 2
+                    while self.end - self.offset >= 2
+                        && !(source.byte_at(self.offset) == 42 && source.byte_at(self.offset + 1) == 47)
+                    {
+                        self.offset += 1
+                    }
+                    if self.end - self.offset < 2 { return Result::Err(ParseError { offset: opening }) }
+                    self.offset += 2
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        let start = self.offset
+        if start == self.end { return Result::Ok(Token { tag: END, span: Span { start, end: start } }) }
+        let first = source.byte_at(start)
+        self.offset += 1
+        let tag = if first == 34 {
+            while self.offset < self.end && source.byte_at(self.offset) != 34 {
+                self.offset += 1
+            }
+            if self.offset == self.end { return Result::Err(ParseError { offset: start }) }
+            self.offset += 1
+            TEXT
+        } else if is_letter(first) || ((first == 95 || first == 45)
+            && self.offset < self.end && is_letter(source.byte_at(self.offset)))
+        {
+            while self.offset < self.end && is_name_byte(source.byte_at(self.offset)) {
+                self.offset += 1
+            }
+            NAME
+        } else {
+            first
+        }
+        Result::Ok(Token { tag, span: Span { start, end: self.offset } })
+    }
+
+    fn need(mut self, _ source: MemSpan, _ expected: u8) -> Result<ParseError, Token> {
+        let token = self.next(source)?
+        if token.tag != expected { return Result::Err(ParseError { offset: token.span.start }) }
+        Result::Ok(token)
+    }
+
+    // Consume a token range up to its outer delimiter. Quoted text is one token,
+    // so delimiters in strings and comments cannot terminate a declaration.
+    fn range_end(mut self, _ source: MemSpan, _ finish: u8)
+        -> Result<ParseError, (Token, Span)>
+    {
+        var closers: MemVec<u8> = MemVec::new()
+        var last_name = EMPTY
+        while true {
+            let token = self.next(source)?
+            if token.tag == finish && closers.len() == 0 {
+                return Result::Ok((token, last_name))
+            }
+            match token.tag {
+                NAME => { if closers.len() == 0 { last_name = token.span } },
+                40 => { closers.push(41) },
+                60 => { closers.push(62) },
+                91 => { closers.push(93) },
+                123 => { closers.push(125) },
+                41 | 62 | 93 | 125 => {
+                    match closers.pop() {
+                        Option::Some(expected) => {
+                            if token.tag != expected { return Result::Err(ParseError { offset: token.span.start }) }
+                        },
+                        Option::None => { return Result::Err(ParseError { offset: token.span.start }) },
+                    }
+                },
+                END => { return Result::Err(ParseError { offset: token.span.start }) },
+                _ => {},
+            }
+        }
+        Result::Err(ParseError { offset: self.offset })
+    }
+}
+
+struct Definition {
+    kind: u8,
+    partial: bool,
+    name: Span,
+    target: Span,
+    span: Span,
+    file: usize,
+    file_start: usize,
+    first_member: usize,
+    member_count: usize,
+}
+impl Copy for Definition {}
+
+struct Catalog { definitions: MemVec<Definition>, members: MemVec<Span> }
+
+impl Catalog {
+    fn read_file(mut self, _ source: MemSpan, _ file: usize, _ start: usize, _ end: usize)
+        -> Result<ParseError, ()>
+    {
+        var cursor = Cursor { offset: start, end }
+        var token = cursor.next(source)?
+        while token.tag != END {
+            let definition_start = token.span.start
+            if token.tag == 91 {
+                cursor.range_end(source, 93)?
+                token = cursor.need(source, NAME)?
+            }
+            let partial = token.tag == NAME && token.span.is(source, "partial")
+            if partial { token = cursor.need(source, NAME)? }
+            if token.tag != NAME { return Result::Err(ParseError { offset: token.span.start }) }
+
+            let first = token.span
+            var ending = cursor.offset
+            var name = EMPTY
+            var target = EMPTY
+            var kind: u8 = 0
+
+            if first.is(source, "typedef") {
+                kind = TYPEDEF
+                let (last, alias) = cursor.range_end(source, 59)?
+                if alias.start == alias.end { return Result::Err(ParseError { offset: definition_start }) }
+                name = alias
+                ending = last.span.end
+            } else {
+                let second = cursor.need(source, NAME)?
+                name = second.span
+                if first.is(source, "interface") {
+                    kind = INTERFACE
+                    if name.is(source, "mixin") {
+                        kind = MIXIN
+                        name = cursor.need(source, NAME)?.span
+                    }
+                } else if first.is(source, "dictionary") {
+                    kind = DICTIONARY
+                } else if first.is(source, "namespace") {
+                    kind = NAMESPACE
+                } else if first.is(source, "enum") {
+                    kind = ENUM
+                } else if first.is(source, "callback") {
+                    kind = CALLBACK
+                    if name.is(source, "interface") {
+                        kind = CALLBACK_INTERFACE
+                        name = cursor.need(source, NAME)?.span
+                    }
+                } else if second.span.is(source, "includes") {
+                    kind = INCLUDES
+                    name = first
+                    target = cursor.need(source, NAME)?.span
+                } else {
+                    return Result::Err(ParseError { offset: definition_start })
+                }
+
+                if partial && !(kind == INTERFACE || kind == MIXIN || kind == DICTIONARY || kind == NAMESPACE) {
+                    return Result::Err(ParseError { offset: definition_start })
+                }
+                if kind == CALLBACK {
+                    cursor.need(source, 61)?
+                    let (last, _) = cursor.range_end(source, 59)?
+                    ending = last.span.end
+                } else if kind == INCLUDES {
+                    ending = cursor.need(source, 59)?.span.end
+                }
+            }
+
+            let first_member = self.members.len()
+            if kind != TYPEDEF && kind != CALLBACK && kind != INCLUDES {
+                var open = cursor.next(source)?
+                if open.tag == 58 && !partial && (kind == INTERFACE || kind == DICTIONARY) {
+                    target = cursor.need(source, NAME)?.span
+                    open = cursor.next(source)?
+                }
+                if open.tag != 123 { return Result::Err(ParseError { offset: open.span.start }) }
+                if kind == ENUM {
+                    let _ = cursor.range_end(source, 125)?
+                } else {
+                    var member = cursor.next(source)?
+                    while member.tag != 125 {
+                        if member.tag == END { return Result::Err(ParseError { offset: member.span.start }) }
+                        cursor.offset = member.span.start
+                        let (last, _) = cursor.range_end(source, 59)?
+                        self.members.push(Span { start: member.span.start, end: last.span.end })
+                        member = cursor.next(source)?
+                    }
+                }
+                ending = cursor.need(source, 59)?.span.end
+            }
+            self.definitions.push(Definition {
+                kind, partial, name, target,
+                span: Span { start: definition_start, end: ending },
+                file, file_start: start, first_member,
+                member_count: self.members.len() - first_member,
+            })
+            token = cursor.next(source)?
+        }
+        Result::Ok(())
+    }
+
+    fn primary(self, _ source: MemSpan, _ name: Span) -> Option<Definition> {
+        let definitions = self.definitions.as_slice()
+        for i in 0..definitions.len() {
+            let item = definitions.get(i).unwrap()
+            if !item.partial && item.kind != INCLUDES && item.name.same(source, name) {
+                return Option::Some(item)
+            }
+        }
+        Option::None
+    }
+
+    fn print(self, _ source: MemSpan) uses (args: Args, out: mut Stdout) {
+        let definitions = self.definitions.as_slice()
+        let spans = self.members.as_slice()
+        for i in 0..definitions.len() {
+            let item = definitions.get(i).unwrap()
+            let file = args.get(item.file)
+            println!("definition\t", file, "\t", item.kind, "\t", item.partial, "\t",
+                item.name.text(source), "\t", item.target.text(source), "\t",
+                item.span.start - item.file_start, "\t", item.span.end - item.file_start,
+                "\t", item.member_count)
+            for j in 0..item.member_count {
+                let member = spans.get(item.first_member + j).unwrap()
+                println!("member\t", file, "\t", item.name.text(source), "\t",
+                    member.start - item.file_start, "\t", member.end - item.file_start)
+            }
+            if item.partial || item.kind == INCLUDES || item.target.start != item.target.end {
+                let reference = if item.partial { item.name } else { item.target }
+                match self.primary(source, reference) {
+                    Option::Some(base) => {
+                        println!("link\t", file, "\t", item.name.text(source), "\t",
+                            reference.text(source), "\t", args.get(base.file))
+                    },
+                    Option::None => {
+                        println!("unresolved\t", file, "\t", item.name.text(source), "\t", reference.text(source))
+                    },
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> i32 uses (args: Args, fs: Fs, out: mut Stdout, err: mut Stderr) {
+    if args.count() <= 1 {
+        eprintln!("usage: catalog INPUT.idl...")
+        return 2
+    }
+    var catalog = Catalog { definitions: MemVec::new(), members: MemVec::new() }
+    var bytes = MemBuffer::new(0)
+    for file in 1..args.count() {
+        let input = match fs.read(args.get(file)) {
+            Result::Ok(input) => input,
+            Result::Err(error) => {
+                eprintln!(args.get(file), ": ", error)
+                return 1
+            },
+        }
+        let start = bytes.len()
+        bytes.extend_from(input.span())
+        match catalog.read_file(bytes.span(), file, start, bytes.len()) {
+            Result::Ok(()) => {},
+            Result::Err(error) => {
+                eprintln!(args.get(file), ": malformed declaration at byte ", error.offset - start)
+                return 1
+            },
+        }
+    }
+    catalog.print(bytes.span())
+    0
+}
+
+const fn is_name_byte(_ byte: u8) -> bool {
+    (byte >= 65 && byte <= 90)
+        || (byte >= 97 && byte <= 122)
+        || (byte >= 48 && byte <= 57)
+        || byte == 95 || byte == 45
+}
