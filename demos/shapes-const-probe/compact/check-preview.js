@@ -604,3 +604,32 @@ async function checkExchange(html){
     }
     return observed
 }
+
+// Time unmodified, already downloaded bundles to the first verified graph.
+// The checked product must also be visible. Alternate pair order and
+// discard round zero. The GPU driver may retain compiled pipelines.
+async function timeBundles(before,after,rounds=12){
+    const samples=[]
+    for(let round=0;round<=rounds;round++){
+        for(const index of round%2?[1,0]:[0,1]){
+            const frame=document.createElement('iframe')
+            try{
+                const start=performance.now()
+                frame.srcdoc=index?after:before
+                document.body.append(frame)
+                for(;;){
+                    const doc=frame.contentDocument
+                    if(doc.querySelector('footer')&&doc.querySelector('#product')?.hidden===false){
+                        samples.push({index,round,ms:performance.now()-start})
+                        break
+                    }
+                    const status=doc.querySelector('#status')?.textContent
+                    if(status?.startsWith('Unable')||performance.now()-start>15000)
+                        throw Error(status||'Missing verified graph')
+                    await new Promise(resolve=>setTimeout(resolve,5))
+                }
+            }finally{frame.remove()}
+        }
+    }
+    return samples
+}

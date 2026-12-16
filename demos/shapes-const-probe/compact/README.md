@@ -235,7 +235,7 @@ and a copy into application-owned memory are excluded.
 ### Querying the executed 65,536-point graph
 
 Build this ingot with a Wasm-enabled Fe compiler using
-`fe build --backend wasm -O 0 --emit wasm --out-dir DIR .`.
+`fe build --backend wasm -O 2 --emit wasm --out-dir DIR .`.
 The scalar export `graph_word(command, schedule, depth, index, field)` reads
 one field of a butterfly on demand. The inputs and result are u32. Use the
 command sent to the GPU and the raw schedule word read back during setup,

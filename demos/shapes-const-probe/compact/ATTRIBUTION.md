@@ -1311,3 +1311,48 @@ Compare actual spans within a run.
 Pairs are fresh forward and reverse medians on AMD RDNA 3. Wall medians
 were 3.0–3.2 ms. The replay batches passes into a resident submission.
 The interactive explorer waits between passes and keeps its own model.
+
+### Explorer with acknowledged submissions
+
+Use Fe 9c57e5e090 as the interval control and 260b4a7fef on
+local/web-gpu-snapshot-ack for the experimental reader. The second
+build repacks the selected physical passes in the browser encoding
+and checks the shared pipeline. The b65536 shaders differ only in the
+setup reply (221 versus 245). Every pass still needs its own checked
+reply. An intentionally crossed pair refused to start the transform.
+
+Each directory contains shapes_const_compact.wasm and b65536.wgsl.
+Use -O 0 Wasm for both schedule builds. OPT is a build of the control
+at -O 2. SHARED supplies cached4, win65536 and cachedWin WGSL.
+Run the following in the compact ingot.
+
+```sh
+node check-acknowledged.mjs BASE ALT SHARED > order.js
+node check-acknowledged.mjs BASE ALT SHARED crossed > crossed.js
+node check-acknowledged.mjs BASE ALT SHARED repeat > repeat.js
+node check-acknowledged.mjs BASE OPT SHARED wasm > opt.js
+```
+
+Evaluate each function on a secure WebGPU origin and save its result.
+Use `python3 ack_report.py order.json repeat.json opt.json` for medians.
+The probe instruments launch.js, preserves both overlapping Fe-selected
+jobs and includes three inputs per profile. Total time includes device
+and pipeline creation for all five transforms. It excludes the separate
+product demo and page rendering. The snapshot timer covers one profile
+from arena allocation through verification. Map times include scheduling
+and other work while suspended. They cannot identify GPU execution time.
+
+On Slab AMD RDNA 3 the order comparison took 155.6 versus 156.2 ms
+for the snapshot, with the alternative faster in 4/12 pairs. Identical
+builds also fluctuated (155.3 versus 179.5 ms over eight pairs).
+Keep the interval choice for this transport. In a separate 12-pair run
+changing only Wasm optimization, verification of six publications went
+from 67.0 to 6.4 ms and all five profiles from 447.1 to 218.6 ms.
+
+For the complete explorer use timeBundles(before,after) in check-preview.js.
+Both arguments are downloaded HTML strings. The bundled comparison used
+the existing explorer shaders, including the product. Median time from
+iframe creation to observing a verified graph and visible product went
+from 576.1 to 315.4 ms. The candidate won all 12 pairs after warm-up.
+The Wasm includes newer planner code as well as -O 2. This measurement
+excludes network time and uses five-millisecond polling.
