@@ -14,6 +14,11 @@ const checkPreview = async html=>{
  for(const w of [900,360]){
  frame.style.width=w+'px';await sleep(100)
  for(const opt of el('select').options){
+ const productPanel=el('#product')
+ if(productPanel.hidden||productPanel.querySelectorAll('tbody tr').length!==4||
+     !productPanel.querySelector('.chosen')?.textContent.includes('442'))throw Error('product choice')
+ productPanel.open=true
+ if(productPanel.scrollWidth>productPanel.clientWidth+1)throw Error('product overflow')
  const prior=[el('[aria-current]').textContent,el('input').value]
  el('select').value=opt.value;el('select').dispatchEvent(new Event('change'))
  if(el('[aria-current]').textContent!==prior[0]||el('input').value!==prior[1])throw Error('cursor moved')
@@ -23,7 +28,7 @@ const checkPreview = async html=>{
  const panel=el('details')
  panel.open=true
  const row=el('tr[aria-current]')
- if(doc.querySelectorAll('tbody tr').length!==(replay?3:4)||
+ if(doc.querySelectorAll('article tbody tr').length!==(replay?3:4)||
     !el('#status').textContent.startsWith(row.cells[1].textContent+' layers'))throw Error('wrong comparison')
  const expected=replay?3:opt.value.includes('exposed')?(opt.value.startsWith('cached')?4:9):(opt.value.startsWith('cached')?3:8)
  if(doc.querySelectorAll('.pass').length!==expected)throw Error('passes '+el('#status').textContent)
@@ -164,6 +169,9 @@ async function checkRefusal(html){
         // Setup and the leading private pair precede the first tile.
         ['status','tile_out[tile_dest] = a;', 'atomicStore(&status.code, 50u); tile_out[tile_dest] = a;',3],
         ['guard','tile_out[tile_dest] = a;', 'if tile_dest == 0u { tile_out[65536u] = 0u; } tile_out[tile_dest] = a;',3],
+        ['product-price','assets.product.index)', 'assets.product.index+1)',86,'Stale product profile'],
+        ['product-write','fe.product_uploads()', 'fe.product_uploads();words[7]=0',86,'Invalid upload record'],
+        ['product-result','const checked=(product?', 'if(product)new Uint8Array(fe.memory.buffer,ptr,bytes)[0]^=1;const checked=(product?',87,'Output mismatch at slot 0'],
         ['stale','schedule=previous.value','schedule=previous.value^1',1]
     ]
     const results=[]
@@ -182,7 +190,7 @@ async function checkRefusal(html){
             }
             const doc=frame.contentDocument, reason=doc.querySelector('#status')?.textContent
             if((frame.contentWindow.submits??0)!==expected || doc.querySelector('article').children.length ||
-                !doc.querySelector('form').hidden || !reason.includes(message??(name==='stale'?'Fe rejected':'GPU pass failed')))
+                !doc.querySelector('form').hidden || !doc.querySelector('#product').hidden || !reason.includes(message??(name==='stale'?'Fe rejected':'GPU pass failed')))
                 throw Error(name+' '+reason+' submits '+frame.contentWindow.submits)
             if(name.startsWith('upload-')&&(frame.contentWindow.uploads??0)!==2*expected)
                 throw Error(name+' wrote a partial batch')
@@ -218,11 +226,12 @@ async function tracePreview(html) {
         const bind=(pipeline,group,buffers)=>track(`)
     inject('host.GPUQueue_writeBuffer(host.GPUDevice_get_queue(device),buffer,offset,data)',
         '{sent.push([arena.indexOf(buffer),offset,data.byteLength,data.length===1?data[0]:null]);observe(buffer,offset,data)}')
-    inject('const steps=[]','const steps=[], sent=[]')
+    inject('let queueState=base','const sent=[];let queueState=base')
     inject('const slots=[group,flags[id]]',`
                 const [inputSlot,outputSlot,tableSlot]=bound.get(group)
                 const expectedWrites=[]
-                if(tableSlot===config)expectedWrites.push([1,0,4,command],[2,0,4,guard])
+                if(product)expectedWrites.push([3,0,size,null],[2,0,size,null],[4,size,4,guard])
+                else if(tableSlot===config)expectedWrites.push([1,0,4,command],[2,0,4,guard])
                 else{
                     const prior=trace.length%count
                     if(!prior)expectedWrites.push([arena.indexOf(inputSlot),0,size,null],[3,size,4,guard],[4,size,4,guard])
@@ -244,6 +253,7 @@ async function tracePreview(html) {
             const expectedGroups=[[first,second,params],[second,first,params],
                 [first,second,params],[second,first,params],[status],[status],[first,params,config]]
             expectedGroups.forEach((expected,key)=>{
+                if(product&&key!==0&&key!==4)return
                 const actual=bound.get(handles.get(key))
                 if(actual.length!==expected.length||expected.some((buf,i)=>buf!==actual[i]))
                     throw Error('unexpected bind group '+key)
@@ -252,7 +262,7 @@ async function tracePreview(html) {
                 if(!liveBuffers.delete(arena[slot]))throw Error('unknown or repeated release')
                 host.GPUBuffer_destroy(arena[slot])
             }`)
-    inject('let queueState=base',`const trace=traces[option.value]=[]
+    inject('let queueState=base',`const trace=product?[]:(traces[option.value]=[])
             let queueState=base`)
     inject('const pass=host.GPUCommandEncoder_beginComputePass(encoder)',`let used,groupsX
                 const bindings=[]
@@ -266,7 +276,7 @@ async function tracePreview(html) {
                         groupsX=x
                         host.GPUComputePassEncoder_dispatchWorkgroups(pass,groupsX)`)
     inject('const [status,config,params,first,second,read]=arena',`
-            if(arena.some((buf,i)=>buf.size!==[4,4,size+8,size+4,size+4,size+8][i]||
+            if(arena.some((buf,i)=>buf.size!==(product?[4,4,size,size,size+4,size+8]:[4,4,size+8,size+4,size+4,size+8])[i]||
                 buf.usage!==[140,136,140,140,140,9][i]))throw Error('unexpected GPU allocation')
             const [status,config,params,first,second,read]=arena`)
     inject('host.GPUCommandEncoder_copyBufferToBuffer(encoder,source,from,read,to,length)',`
@@ -287,7 +297,10 @@ async function tracePreview(html) {
     inject('return {fault,sentinel,value}',`
                     const [src,dst,table]=bound.get(group)
                     if (result!==dst || sentinel!==guard || fault!==0) throw Error('bad reply')
-                    if(table===params){
+                    if(product){
+                        if(groupsX!==2||publication!==3||bytes!==4160||used!==pipelines[0]||
+                            src!==first||dst!==second||table!==params)throw Error('wrong product dispatch')
+                    }else if(table===params){
                         if(vector!==Math.floor(trace.length/count))throw Error('wrong verification input')
                         const controls=writes.get(table)
                         const kernel=pipelines.indexOf(used)
@@ -431,10 +444,10 @@ async function checkDevice(html){
         ['loss','host.GPUDevice_get_lost(device).then','window.lose=info=>{loss=Error("WebGPU device lost. "+info.message)};host.GPUDevice_get_lost(device).then',
             '123456',1,'WebGPU device lost. test'],
         ['validation','const error=await host.GPUDevice_popErrorScope(device)','await host.GPUDevice_popErrorScope(device);const error=Error("validation failed")',
-            '123456',86,'validation failed'],
+            '123456',87,'validation failed'],
         ['cleanup','const error=await host.GPUDevice_popErrorScope(device)','await host.GPUDevice_popErrorScope(device);throw Error("cleanup")',
             '123456',0,'primary'],
-        ['success','let released=false','let released=false','123456',86,'']
+        ['success','let released=false','let released=false','123456',87,'']
     ]
     const results=[]
     for(const [name,original,mutation,sequence,submits,message] of cases){
@@ -477,7 +490,7 @@ async function checkRelease(html) {
     for(const [name,count,needle,change] of [
         ['partial',3,'arena.push(host.GPUDevice_createBuffer','if(slot===3)throw Error("partial");arena.push(host.GPUDevice_createBuffer'],
         ['readback',6,'await host.GPUBuffer_mapAsync(read,mode,offset,length)','throw Error("readback")'],
-        ['complete',30,'const jobs=[]','const jobs=[]']
+        ['complete',36,'const jobs=[]','const jobs=[]']
     ]){
         const frame=document.createElement('iframe')
         try{
@@ -518,11 +531,11 @@ async function checkCatalogHost(html){
         }
         const hits=frame.contentWindow.hits
         if(!frame.contentDocument.querySelector('footer')||Object.keys(hits).length!==36||
-           hits.GPUBufferDescriptor_make_size_usage!==30||hits.GPUComputePipelineDescriptor_make_layout_compute!==4||
+           hits.GPUBufferDescriptor_make_size_usage!==36||hits.GPUComputePipelineDescriptor_make_layout_compute!==5||
            hits.Navigator_get_gpu!==1||hits.GPUDevice_get_lost!==1||
-           hits.GPUBuffer_get_size!==396||!hits.GPUDevice_get_queue||
-           hits.GPUQueue_submit!==86||hits.GPUComputePassEncoder_dispatchWorkgroups!==86||
-           hits.GPUCommandEncoder_copyBufferToBuffer!==198||hits.GPUBuffer_destroy!==30||
+           hits.GPUBuffer_get_size!==402||!hits.GPUDevice_get_queue||
+           hits.GPUQueue_submit!==87||hits.GPUComputePassEncoder_dispatchWorkgroups!==87||
+           hits.GPUCommandEncoder_copyBufferToBuffer!==201||hits.GPUBuffer_destroy!==36||
            hits.GPUDevice_destroy!==1)throw Error('Incomplete generated host replay')
         return hits
     } finally {frame.remove()}

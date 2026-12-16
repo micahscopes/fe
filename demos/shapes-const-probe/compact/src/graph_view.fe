@@ -304,6 +304,29 @@ fn option<const N: usize, const K: usize, const L: usize>(
     emit(b"</option>")
 }
 
+fn product_panel() uses (log: mut Log) {
+    emit(b"<details id='product' hidden><summary>How Fe chose a polynomial product</summary>")
+    emit(b"<p>Fe checked 65 cyclic products of length 16 on this device. For each one it transformed two inputs, multiplied matching frequencies and transformed back. All 1,040 coefficients matched direct multiplication.</p>")
+    emit(b"<p>Before compilation we timed four ways to store the two spectra on an AMD RDNA 3 GPU. Fe picked the lowest median for the whole batch at compile time. These saved timings are separate from the 65,536-point transform above.</p>")
+    emit(b"<table><thead><tr><th>Left</th><th>Right</th><th>GPU time</th></tr></thead><tbody>")
+    for i in 0..4 {
+        let modes = ingot::PRODUCT_MODES[i]
+        emit(b"<tr data-product-ns='")
+        decimal(ingot::PRODUCT_NS[i])
+        if i == ingot::PRODUCT_INDEX { emit(b"' class='chosen'>") } else { emit(b"'>") }
+        for j in 0..2 {
+            if modes[j] == 1 { emit(b"<td>Canonical</td>") }
+            else { emit(b"<td>Montgomery</td>") }
+        }
+        emit(b"<td>")
+        decimal((ingot::PRODUCT_NS[i]+500)/1000)
+        emit(b" &micro;s")
+        if i == ingot::PRODUCT_INDEX { emit(b" (chosen)") }
+        emit(b"</td></tr>")
+    }
+    emit(b"</tbody></table><p>Montgomery form keeps a scale factor in each word. Using it on both sides saves conversions before the inverse transform.</p></details>")
+}
+
 pub fn page() -> u32 uses (log: mut Log) {
     emit(b"<main><header><span>Fe &nbsp; / &nbsp; Shape into circuit</span><span>WebGPU probe</span></header>")
     emit(b"<h1>Follow a butterfly</h1>")
@@ -319,7 +342,9 @@ pub fn page() -> u32 uses (log: mut Log) {
     emit(b"' required></label></form>")
     emit(b"<div id='status' role='status'>Running the schedules and checking every output&hellip;</div>")
     emit(b"<article></article>")
-    emit(b"<aside>Use Left, Right, Home or End on a layer, or follow an input or output to its neighbor. Slot numbers start at zero. The exponent on each input gives the power of the transform root used as its weight.</aside></main>")
+    emit(b"<aside>Use Left, Right, Home or End on a layer, or follow an input or output to its neighbor. Slot numbers start at zero. The exponent on each input gives the power of the transform root used as its weight.</aside>")
+    product_panel()
+    emit(b"</main>")
     5
 }
 

@@ -149,13 +149,13 @@ async function runProfiles(assets,options) {
             jobs.push({...profile,base:words[i+1]})
         }
         let failed
-        async function run({command,n,setupGroups,count,option,base}){
-            const pair=fe.shader_pair(command)>>>0
-            const pipelines=compiled.slice(2*pair,2*pair+2)
-            if(pipelines.length!==2)throw Error('Unknown shader pair.')
+        async function run({command,n,setupGroups,count,option,base,product}){
+            const pair=product?0:fe.shader_pair(command)>>>0
+            const pipelines=product?[product.pipeline]:compiled.slice(2*pair,2*pair+2)
+            if(!product&&pipelines.length!==2)throw Error('Unknown shader pair.')
             const size=n*4, arena=[]
             try {
-                await performProfile({command,n,setupGroups,count,option,base,pipelines,size,arena})
+                await performProfile({command,n,setupGroups,count,option,base,pipelines,size,arena,product})
             } catch(error) {
                 failed??=error
             } finally {
@@ -168,7 +168,7 @@ async function runProfiles(assets,options) {
                 for(const slot of words)host.GPUBuffer_destroy(arena[slot])
             }
         }
-        async function performProfile({command,n,setupGroups,count,option,base,pipelines,size,arena}){
+        async function performProfile({command,n,setupGroups,count,option,base,pipelines,size,arena,product}){
             let queueState=base
             words=[]
             if(fe.allocate_buffers(n)!==0||words.length!==18)throw Error('Invalid arena.')
@@ -182,7 +182,8 @@ async function runProfiles(assets,options) {
             const [status,config,params,first,second,read]=arena
             const buffers=[first,second]
             words=[]
-            fe.bind_groups()
+            if(product)fe.product_groups()
+            else fe.bind_groups()
             const handles=new Map()
             for(let pc=0;pc<words.length;){
                 const [slot,pipe,layout,count]=words.slice(pc,pc+4)
@@ -202,7 +203,7 @@ async function runProfiles(assets,options) {
                 if(!valid)throw Error('Wrong binding role.')
                 handles.set(slot,bind(pipelines[pipe],layout,resources))
             }
-            if(handles.size!==7)throw Error('Incomplete bindings.')
+            if(product ? handles.size!==2||!handles.has(0)||!handles.has(4) : handles.size!==7)throw Error('Incomplete bindings.')
             const flags=[handles.get(4),handles.get(5)]
             // One in-flight request per buffer set. Copy guards and status
             // before releasing any readback, even on a private transition.
@@ -293,7 +294,7 @@ async function runProfiles(assets,options) {
                         try{
                             const ptr=fe.alloc(bytes)>>>0
                             new Uint8Array(fe.memory.buffer,ptr,bytes).set(new Uint8Array(mapped,8,bytes))
-                            const checked=fe.browser_verify(vector,publication,ptr,bytes)>>>0
+                            const checked=(product?fe.product_verify(ptr,bytes):fe.browser_verify(vector,publication,ptr,bytes))>>>0
                             if(checked!==n)throw Error('Output mismatch at slot '+checked)
                         }finally{fe.arena_release(mark)}
                     }
@@ -316,7 +317,11 @@ async function runProfiles(assets,options) {
                     const [slot,offset,bytes,value]=records.slice(i,i+4)
                     const buffer=arena[slot]
                     let role=0
-                    if(!step){
+                    if(product){
+                        if(buffer===first&&!offset&&bytes===size&&value===0)role=1
+                        if(buffer===params&&!offset&&bytes===size&&value===1)role=2
+                        if(buffer===second&&offset===size&&bytes===4&&value===guard)role=4
+                    }else if(!step){
                         if(buffer===config&&!offset&&bytes===4&&value===command)role=1
                         if(buffer===params&&!offset&&bytes===4&&value===guard)role=2
                     }else{
@@ -332,10 +337,11 @@ async function runProfiles(assets,options) {
                     mask|=role
                     batch.push({buffer,offset,bytes,value})
                 }
-                const required=step?1|(step.radix?2:0)|(step.upload?28:0):3
+                const required=product?7:step?1|(step.radix?2:0)|(step.upload?28:0):3
                 if(mask!==required)throw Error('Incomplete upload batch.')
                 for(const item of batch){
                     if(item.bytes===4)item.data=Uint32Array.of(item.value)
+                    else if(product)item.data=product.inputs.subarray(item.value*n,(item.value+1)*n)
                     else{
                         words=[]
                         const vector=item.value
@@ -344,6 +350,13 @@ async function runProfiles(assets,options) {
                     }
                 }
                 for(const {buffer,offset,data} of batch)host.GPUQueue_writeBuffer(host.GPUDevice_get_queue(device),buffer,offset,data)
+            }
+            if(product){
+                words=[]
+                fe.product_uploads()
+                writeBatch(words.slice(),null)
+                await launch(0,handles.get(0),product.groups,1,0,3)
+                return
             }
             const steps=[]
             let schedule=0, previous={fault:0,sentinel:guard}
@@ -381,6 +394,17 @@ async function runProfiles(assets,options) {
             await Promise.all(jobs.slice(i,i+width).map(async job=>{
                 try{await run(job)}catch(error){failed??=error}
             }))
+            if(failed)throw failed
+        }
+        if(assets.product){
+            if(fe.product_choice()!==assets.product.index)throw Error('Stale product profile.')
+            const pipeline=await compile(assets.product.source)
+            live()
+            words=[]
+            const groups=fe.product_inputs()
+            const n=words.length/2
+            if(!n||n%16||groups!==Math.ceil(n/(64*16)))throw Error('Invalid product inputs.')
+            await run({n,base:2,product:{pipeline,groups,inputs:Uint32Array.from(words)}})
             if(failed)throw failed
         }
         return {draw,setup}

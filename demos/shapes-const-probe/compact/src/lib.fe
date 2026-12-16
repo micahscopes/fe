@@ -1471,6 +1471,9 @@ impl Generate for Family {
                 }
             }
         }
+        let selected = stage_entry(ident_of(b"poly_selected"), quote {
+            product_batch<{ SELECTED_PRODUCT[0] }, { SELECTED_PRODUCT[1] }, { SELECTED_PRODUCT[2] }>()
+        })
         let mm = stage_entry(ident_of(b"poly_mm"), quote { product_batch<{ MM[0] }, { MM[1] }, { MM[2] }>() })
         let mc = stage_entry(ident_of(b"poly_mc"), quote { product_batch<{ MC[0] }, { MC[1] }, { MC[2] }>() })
         let cm = stage_entry(ident_of(b"poly_cm"), quote { product_batch<{ CM[0] }, { CM[1] }, { CM[2] }>() })
@@ -1485,7 +1488,7 @@ impl Generate for Family {
         let guard = stage_entry(ident_of(b"guarded16"), quote { witnessed<{ GUARDED.cuts.path }, { GUARDED.cuts.single }, { GUARDED.cuts.pair }>(GUARDED_LAYERS) })
         let choices = append(guard, append(l16, r16))
         let checks = append(middle, append(append(split, private), append(kept, blocked)))
-        append(choices, append(checks, append(transforms, append(square, append(mm, append(mc, append(cm, cc)))))))
+        append(choices, append(checks, append(transforms, append(square, append(mm, append(mc, append(cm, append(cc, selected))))))))
     }
 }
 
@@ -1712,6 +1715,79 @@ static_assert(MC[0] == 2 && MC[1] == 1 && MC[2] == 1)
 static_assert(CC[0] == 1 && CC[1] == 1 && CC[2] == 1)
 static_assert(CM[0] == 1 && CM[1] == 2 && CM[2] == 1)
 static_assert(!finish_product(product_routes(31, 10, 7), 10).score.feasible)
+
+// Median GPU nanoseconds for a complete dispatch of 65 cyclic products.
+// Each row identifies both forward representations. Never infer component
+// prices from these observations, or mix them with the 65,536-point NTT.
+pub const PRODUCT_NS: [u32; 4] = [484509, 463290, 461326, 442029]
+pub const PRODUCT_MODES: [[u32; 3]; 4] = [CC, MC, CM, MM]
+pub const PRODUCT_WORDS: u32 = 65*16
+
+const fn measured_product(_ ns: [u32; 4]) -> usize {
+    // An incomplete experiment cannot certify a winner.
+    var i: usize = 0
+    while i < 4 {
+        if ns[i] == 0 { return 4 }
+        i += 1
+    }
+    cheapest(4, |i: usize| { measured_offer(ns[i]) })
+}
+pub const PRODUCT_INDEX: usize = measured_product(PRODUCT_NS)
+static_assert(PRODUCT_INDEX < 4)
+pub const SELECTED_PRODUCT: [u32; 3] = PRODUCT_MODES[PRODUCT_INDEX]
+
+#[test]
+fn whole_product_prices() {
+    assert(measured_product([0, 1, 2, 3]) == 4)
+    assert(measured_product([2, 2, 3, 4]) == 0)
+    assert(measured_product([4, 3, 1, 2]) == 2)
+    assert(PRODUCT_INDEX == 3)
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn product_choice() -> u32 { PRODUCT_INDEX.downcast_truncate() }
+
+fn coefficient(_ side: u32, _ i: u32) -> u32 {
+    if side == 0 { i.wrapping_mul(2654435761) } else { 0xffffffff - i*13007 }
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn product_inputs() -> u32 uses (log: mut std::wasm::Log) {
+    for side in 0..2 {
+        for i in 0..(PRODUCT_WORDS as usize) {
+            std::wasm::log_u64(coefficient(side.downcast_truncate(), i.downcast_truncate()) as u64)
+        }
+    }
+    (PRODUCT_WORDS/16 + 63)/64
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn product_verify(_ result: std::wasm::HostText) -> u32 {
+    if result.len() != 4*PRODUCT_WORDS { return browser_plan::REJECT }
+    let bytes = result.copy()
+    let p: u64 = 2013265921
+    var k: u32 = 0
+    while k < PRODUCT_WORDS {
+        let base = k - k%16
+        var sum: u64 = 0
+        var i: u32 = 0
+        while i < 16 {
+            let a = coefficient(0, base+i) as u64
+            let b = coefficient(1, base+(k%16+16-i)%16) as u64
+            sum = (sum + (a*b)%p)%p
+            i += 1
+        }
+        let j = (k as usize)*4
+        let got = (bytes.byte_at(j) as u64) | ((bytes.byte_at(j+1) as u64) << 8)
+            | ((bytes.byte_at(j+2) as u64) << 16) | ((bytes.byte_at(j+3) as u64) << 24)
+        if got != sum { return k }
+        k += 1
+    }
+    PRODUCT_WORDS
+}
 
 fn run_product<const X: u32, const Y: u32, const Z: u32>(_ a: [K; 16], _ b: [K; 16]) -> [K; 16] {
     let x = spectrum<X>(a, L)
@@ -2497,8 +2573,20 @@ pub fn pipeline_reply(_ state: u32, _ slot: u32, _ source: u32, _ success: u32) 
 
 #[cfg(target = "wasm")]
 #[unsafe(export)]
+pub fn product_uploads() uses (log: mut std::wasm::Log) {
+    buffer_bridge::product_writes()
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn product_groups() uses (log: mut std::wasm::Log) {
+    buffer_bridge::bindings(true)
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
 pub fn bind_groups() uses (log: mut std::wasm::Log) {
-    buffer_bridge::groups()
+    buffer_bridge::bindings(false)
 }
 
 #[cfg(target = "wasm")]

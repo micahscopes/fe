@@ -72,7 +72,7 @@ pub mod gpu with (QueueBindings)
 // mapping. The only command buffer in scope is slot zero.
 pub const fn begin(_ state: u32, _ bytes: u32) -> u32 {
     if state == 0 || state%2 != 0 || state >= 0xfffffffe { return 0 }
-    if bytes != 8 && bytes != 12 && bytes != 8+4*N { return 0 }
+    if bytes != 8 && bytes != 12 && bytes != 8+4*N && bytes != 8+4*ingot::PRODUCT_WORDS { return 0 }
     state+1
 }
 pub const fn complete(_ state: u32, _ ticket: u32, _ fault: u32, _ guard: u32, _ verified: bool) -> u32 {

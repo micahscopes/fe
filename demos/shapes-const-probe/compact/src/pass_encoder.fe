@@ -151,6 +151,7 @@ pub mod commands with (CommandBindings)
 pub fn record(_ pipeline: u32, _ extent: u32, _ destination: u32, _ publication: u32) -> u32
     uses (log: mut Log) {
     if !valid_pass(pipeline, extent) || !ingot::buffer_bridge::valid_readback(destination, publication)
+        || (publication == 3 && (pipeline != 0 || extent != (ingot::PRODUCT_WORDS/16+63)/64))
         || (destination == 2 && pipeline != 0) { return 1 }
     commands::createCommandEncoder()
     commands::clearBuffer(ingot::buffer_bridge::status_buffer())

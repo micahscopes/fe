@@ -50,6 +50,31 @@ if(![1,2,4].includes(tiles))throw Error('Unsupported cooperative layout')
 const cached=artifact(tiles===1?'cached.wgsl':'cached'+tiles+'.wgsl').toString()
 if(!cached.includes('@workgroup_size('+64*tiles+')'))throw Error('Wrong tile shader')
 const inputs={base:artifact('b65536.wgsl').toString(),cached,winner:artifact('win65536.wgsl').toString(),tile:artifact('cachedWin.wgsl').toString(),wasm:bytes.toString('base64')}
+// The Wasm planner and the GPU specialization must name the same winner.
+// Compare the complete shader, permitting only the generated function name.
+const index=fe.product_choice()
+const names=['poly_cc','poly_mc','poly_cm','poly_mm']
+const profile=JSON.parse(local('product-profile.json'))
+if(profile.products!==65||profile.points!==16||profile.rows.length!==names.length||
+   profile.vendor!=='amd'||profile.architecture!=='rdna-3')throw Error('Wrong product experiment')
+const medians=profile.rows.map(({name,sha256,ns},i)=>{
+    if(name!==names[i]||ns.length!==20||ns.some(n=>!Number.isSafeInteger(n)||n<=0||n>0xffffffff))
+        throw Error('Incomplete product measurements')
+    if(createHash('sha256').update(artifact(name+'.wgsl')).digest('hex')!==sha256)
+        throw Error('Remeasure changed shader '+name)
+    const sorted=ns.slice().sort((a,b)=>a-b)
+    return Math.round((sorted[9]+sorted[10])/2)
+})
+const displayed=Array.from(page.matchAll(/data-product-ns='(\d+)'/g),m=>Number(m[1]))
+if(displayed.length!==medians.length||medians.some((ns,i)=>ns!==displayed[i]))
+    throw Error('Stale Fe product timing')
+if(index!==medians.indexOf(Math.min(...medians)))throw Error('Wrong measured winner')
+const name=names[index]
+if(!name)throw Error('Incomplete product profile')
+const source=artifact('poly_selected.wgsl').toString()
+if(source.replaceAll('poly_selected',name)!==artifact(name+'.wgsl').toString())
+    throw Error('Product shader does not match Fe selection')
+inputs.product={index,source}
 const host=local('gpu-host.js'),client=local('launch.js')
 const requested=new Set(Array.from(client.matchAll(/\bhost\.(\w+)\(/g), m=>m[1]))
 const provided=new Set(Array.from(host.matchAll(/((?:GPU|Navigator)\w+):\((?:self,)?\.\.\.args/g), m=>m[1]))

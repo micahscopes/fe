@@ -620,7 +620,7 @@ fn compact_ntt_products() {
         }
     }
     let buffers = BTreeMap::from([(0, a), (1, vec![POISON; 49]), (2, b)]);
-    for name in ["poly_mm", "poly_mc", "poly_cm", "poly_cc"] {
+    for name in ["poly_mm", "poly_mc", "poly_cm", "poly_cc", "poly_selected"] {
         let entry = find_func(&db, ingot.root_mod(&db), name).unwrap();
         let stage = lower_function(&db, entry).unwrap_or_else(|d| panic!("{name}: {d}"));
         let (wgsl, _) = wgsl_roundtrip(&stage.module);

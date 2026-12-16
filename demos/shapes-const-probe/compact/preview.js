@@ -54,6 +54,7 @@ async function startPreview() {
             } catch(error) { fail(error) }
         })
     }
+    if(assets.product)document.querySelector('#product').hidden=false
     form.hidden=false
     render(open)
 }

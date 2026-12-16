@@ -270,13 +270,35 @@ separate integration work.
 ### Interactive local diagnostic
 
 Build the Wasm ingot and export the shapes_matrix shaders to the same
-directory. Run `node preview.mjs DIR preview.html` from this directory.
+directory, including the `compact_ntt_products` test. From this directory
+run `node preview.mjs DIR DIR/index.html`. Keep the source template
+`preview.html` intact.
 Open the single file in Chromium with WebGPU enabled.
 Use localhost if the browser restricts WebGPU on files. The page needs no
 network assets. It runs five profiles on three inputs and validates each
 output before allowing navigation. Select a schedule, type a butterfly
 index or follow a port to a neighboring layer. The snapshot options
 require an additional visible result after the first layer.
+
+The comparison below the graph is a separate batch of 65 length-16
+cyclic products. The Fe compiler ranks four full programs using median
+GPU timestamps from [product-profile.json](product-profile.json).
+This AMD RDNA 3 sample uses one warm-up and 20 alternating rounds of
+`checkProducts(shaders, null, 20)`. Round each median to the nearest
+nanosecond, with halves rounded up. Supply the four medians in table
+order to `PRODUCT_NS`. The export checks all four measured WGSL hashes,
+the exact prices rendered by Fe, the selected index and the specialized
+shader body. A changed kernel requires new measurements. The measured
+price includes both forward transforms, pointwise multiplication and
+the inverse. It excludes compilation, transfers and CPU verification.
+
+On each page load the visitor's GPU executes only the selected product
+variant after the 86 transform submissions. Fe supplies the two inputs,
+emits the upload, binding and pass requests, and checks every coefficient
+by direct cyclic convolution in Wasm. The product has two workgroups,
+one inactive tail and a guard word. Navigation and the comparison become
+available only after successful device retirement. The five transform
+profiles keep their own independent measurements and checks.
 
 In a seven-layer pass, **Inside the workgroup** follows the two inputs
 of the selected butterfly. The first round loads from the pass buffer.
