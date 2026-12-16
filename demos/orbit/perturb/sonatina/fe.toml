@@ -1,0 +1,6 @@
+[ingot]
+name = "sona_orbit"
+version = "0.1.0"
+
+[dependencies]
+perturb_reference = { path = "../../fe/perturb_reference" }

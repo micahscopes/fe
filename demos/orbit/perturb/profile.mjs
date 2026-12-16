@@ -25,6 +25,39 @@ edit('record(enc)\n                host.GPUQueue_submit',`record(enc)
                 enc.copyBufferToBuffer(resolve,0,stamps,0,16)
                 host.GPUQueue_submit`)
 edit('return {...(port.explorer_frame','return {elapsed,...(port.explorer_frame')
+if(process.argv[2]==='--pair'){
+    const [, , ,left,right,mode]=process.argv
+    if(!['direct','opening'].includes(mode))throw Error('Specify direct or opening')
+    const source=p=>JSON.stringify(readFileSync(p,'utf8'))
+    const start=s.indexOf('const control=await openOrbit(binary,')
+    if(start<0)throw Error('Expected opening comparison')
+    s=s.slice(0,start)+`
+const control=await openOrbit(binary,${source(left)})
+let orbit
+const report={device:control.architecture,runs:[]}
+try{
+    orbit=await openOrbit(binary,${source(right)})
+    for(const {request,power} of cases){
+        let ref
+        for(let pair=0;pair<7;pair++){
+            for(const variant of [pair%2,1-pair%2]){
+                const r=variant?orbit:control
+                const sample=await r.previewGrid(request,1n,()=>1n,{limit:65536,opening:${mode==='opening'}})
+                const gpu=await r.elapsed()
+                if(sample.windows!==1)throw Error('Expected a single dispatch')
+                ref??=sample.samples
+                const mismatch=ref.findIndex((n,i)=>n!==sample.samples[i])
+                if(mismatch!==-1)throw Error('Sample mismatch '+power+' '+mismatch)
+                report.runs.push({power,pair,variant,gpu,dispatch:sample.dispatchMs,skip:sample.skipped})
+            }
+        }
+    }
+    return report
+}finally{control.close();orbit?.close()}
+}`
+    console.log(s)
+    process.exit(0)
+}
 s=s.slice(0,s.indexOf('    for(const {power,request,checks}'))+`
     ${readFileSync(new URL('./texture-probe.js',import.meta.url),'utf8')}
     const lut=await textureProbe((await WebAssembly.instantiate(binary,{env:{sys_wasm_log_u64(){},receive_input(){},__fe_revert(){throw Error('revert')}}})).instance.exports)

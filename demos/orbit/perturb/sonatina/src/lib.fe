@@ -1,0 +1,22 @@
+// Specialize the existing camera to a 128-square control for the
+// one-word checked map ABI. The parameter is a pixel index.
+#[unsafe(export)]
+pub fn orbit_home(_ i: u32) -> u32 {
+    perturb_reference::grid_sample(i,128,1856,858198785,
+        2632890544,710669340,740145701,2147483649,
+        3684397494,2950418506,1270552429,0)
+}
+
+#[unsafe(export)]
+pub fn orbit_norm(_ pair: u32) -> u32 {
+    perturb_reference::norm_q13(pair >> 16,pair & 65535)
+}
+
+// A failing precondition precedes division. A zero divisor precedes
+// the final increment. Distinguish all three failures in one dispatch.
+#[unsafe(export)]
+pub fn orbit_order(_ x: u32) -> u32 {
+    assert(x != 0xffffffff)
+    let quotient: u32 = 0xffffffff / x
+    quotient + 1
+}

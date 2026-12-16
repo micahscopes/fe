@@ -359,3 +359,29 @@ exactly. Escape uses a truncated phase for comparison only.
 From the Fe root, `sh demos/orbit/perturb/check-dual.sh PATH_TO_FE` tests
 complex dual multiplication with the December sparse Clifford control
 (requires its git object locally). The browser does not evaluate that table.
+
+### Scheduling evidence
+
+[Synaptic Spiral's deep-zoom study](https://synapticspiral.nz/mandelbrot-gpu-deep-zoom-performance.html)
+motivated alternating paired runs, separating host latency from device
+time and measuring the three-product trick. Their M4 experiment used
+different precision, iteration budgets and repair policy. Orbit's Slab
+test times the tangent multiply in a Q91 orbit. The direction of a
+performance result need not transfer across representations.
+
+[Deep Zoom](https://mathr.co.uk/web/deep-zoom.html) distinguishes
+a general block acting on an incoming delta from an opening at zero.
+[Deep zoom theory and practice](https://mathr.co.uk/blog/2021-05-14_deep_zoom_theory_and_practice.html)
+explains the reference, perturbation and series approach. The current
+linear and quadratic openings certify only a prefix. Repeated blocks must
+bound the incoming delta, all intermediate escape tests and tangent error.
+Use the same cut for the derivative and the value.
+
+Pipe the generated distance comparison into
+`node profile.mjs --pair A.wgsl B.wgsl direct` for two escape shaders
+or use `opening` for two opening-aware shaders. The script alternates
+order, compares all packed words including retry flags, and records
+one warm-up pair followed by six timed pairs per view. Check both GPU
+and dispatch medians. The benchmark excludes frame preparation, repair
+and presentation. For the product experiment, specialize the same
+Slope.advance with three_products true and false, keeping the norm fixed.

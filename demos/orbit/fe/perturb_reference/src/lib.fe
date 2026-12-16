@@ -1316,13 +1316,17 @@ fn upper_component<W: Limbs>(_ value: W) -> u32 {
 }
 
 /// For any t>0, (x²+y²+t²)/(2t) >= sqrt(x²+y²).
-/// Choose t near the norm. x,y <= 24576 and t <= 33792 keep the
-/// numerator including the ceiling adjustment below 2^32.
-fn norm_q13(_ x: u32, _ y: u32) -> u32 {
+/// A Q60 error radius can raise a preview component to 24579.
+/// Check the domain once. Then 1 <= t <= 34375 and even the
+/// ceiling numerator is <= 2*25000² + 34375² + 68749 < 2^32.
+pub fn norm_q13(_ x: u32, _ y: u32) -> u32 {
     let hi = if x > y { x } else { y }
     let lo = if x > y { y } else { x }
-    let t = hi + ((3*lo) >> 3)
-    (x*x + y*y + t*t + (2*t-1)) / (2*t)
+    assert(hi > 0 && hi <= 25000)
+    let t = hi.wrapping_add(lo.wrapping_mul(3) >> 3)
+    let twice = t << 1
+    let square = x.wrapping_mul(x).wrapping_add(y.wrapping_mul(y))
+    square.wrapping_add(t.wrapping_mul(t)).wrapping_add(twice.wrapping_sub(1)) / twice
 }
 
 fn norm_upper<W: Limbs>(_ z: OrbitCenter<W>) -> W {
@@ -1551,10 +1555,13 @@ pub fn explorer_slice() uses (
 #[cfg(target = "wasm")]
 #[test]
 fn explorer_norm_law() {
-    let values: [u32;9] = [1,2,3,4095,4096,8191,8192,16385,24576]
+    let values: [u32;11] = [1,2,3,4095,4096,8191,8192,16385,24576,24579,25000]
     for x in values {
         for y in values {
             let bound = norm_q13(x,y)
+            let hi = if x > y { x } else { y }
+            let t = hi + 3*(x+y-hi)/8
+            assert(bound == (x*x+y*y+t*t+2*t-1)/(2*t))
             assert(bound == norm_q13(y,x))
             assert(bound*bound >= x*x+y*y)
         }
@@ -1720,6 +1727,20 @@ fn smooth_escape(_ count: u32, _ x: [u32;8], _ y: [u32;8]) -> u32 {
     let divisor = escape_square(x,y) >> 6
     let phase = if divisor <= 65536 { 65535 } else { 0xffffffff/divisor }
     (count << 16) | phase
+}
+
+/// Scalar grid evaluator for hosts that supply a camera by value.
+pub fn grid_sample(_ index: u32, _ side: u32, _ budget: u32, _ zoom: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
+) -> u32 {
+    let shift = grid_shift(side,zoom)
+    assert(index < side*side && budget > 0 && budget <= 8192)
+    let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h) }
+    let delta = grid_delta(index,side,zoom,shift)
+    match anchor.fixed().plus(delta.fixed()) {
+        Option::Some(point) => preview_sample(point,budget),
+        Option::None => PENDING,
+    }
 }
 
 // Each component truncates its coordinate by less than one Q91 unit.
