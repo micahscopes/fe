@@ -121,6 +121,7 @@ structure Profile where
   rows : List (List Nat)
   gap : Nat
   visible : Bool
+  tiles : Nat
 
 def widths := [1, 2, 4, 7]
 
@@ -150,7 +151,7 @@ theorem bound {p : Profile} {v : List Nat} (h : lower p v = true) :
 /-- The eight scalar fields emitted by the Wasm launch entry. -/
 def frame (p : Profile) (i w pass : Nat) : List Nat :=
   [i, w, if w == 7 then 1 else 0,
-   if w == 7 then 512 else 1024 / 2^w, pass%2, 1-pass%2,
+   if w == 7 then 512 / p.tiles else 1024 / 2^w, pass%2, 1-pass%2,
    if w == 7 then 0 else 2^w,
    if i+w == 16 then 2 else if p.visible && i == 0 then 1 else 0]
 

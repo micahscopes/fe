@@ -1,6 +1,6 @@
 // The host can offer only separate launches. Observe a successful reply
 // before asking for the successor. A failed pass has no successor.
-use ingot::browser_schedule
+use ingot::{browser_schedule, WEB_TILES}
 use std::wasm::{Log, log_u64}
 
 pub const GUARD: u32 = 0xdeadbeef
@@ -45,7 +45,7 @@ pub const fn plan(_ command: u32) -> Plan {
         assert(start+width <= 16)
         if snapshot && count == 0 { assert(width == 1) }
         let tile = width == 7
-        let divisor: u32 = if tile { 128 } else { 64 << width }
+        let divisor: u32 = if tile { if replay { 128 } else { 128 * WEB_TILES } } else { 64 << width }
         assert(N%divisor == 0)
         entries[count as usize] = Launch {
             start, width,

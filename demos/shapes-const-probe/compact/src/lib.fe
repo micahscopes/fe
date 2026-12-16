@@ -580,7 +580,7 @@ const TILES22: u32 = tile_count(RTX22, 17879, 256, [186784, 162864, 153920, 1617
 
 #[test]
 fn tile_budget_law() {
-    assert(TILES22 == 4)
+    assert(TILES22 == 4 && WEB_TILES == 4)
     let ns: [u32; 4] = [20, 15, 10, 5]
     assert(tile_count(1, 1, 127, ns) == 1)
     assert(tile_count(1, 1, 128, ns) == 2)
@@ -637,6 +637,16 @@ const COOPERATIVE: u32 = COOPERATIVE_PLAN.word
 const COOPERATIVE_EXPOSED_PLAN: NativePlan = packed_steps(23642, at_layer<16>(1, SNAPSHOT), true)
 const COOPERATIVE_EXPOSED: u32 = COOPERATIVE_EXPOSED_PLAN.word
 static_assert((COOPERATIVE_EXPOSED & 3) == 1 && COOPERATIVE_EXPOSED != COOPERATIVE)
+// The two browser paths share one compiled cooperative pipeline.
+// Sum their median pass times on RDNA 3. Reject stale path prices.
+const WEB_TILES: u32 = if COOPERATIVE_EXPOSED == 245 {
+    tile_count(COOPERATIVE, 47, 256, [564680, 563458, 544964, 0])
+} else { 1 }
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn web_tiles() -> u32 { WEB_TILES }
+
 const MEASURED_PLAN: NativePlan = packed_steps(23642, [UNUSED; 16], false)
 const MEASURED: u32 = MEASURED_PLAN.word
 const EXPOSED_PLAN: NativePlan = packed_steps(23642, at_layer<16>(1, SNAPSHOT), false)

@@ -93,10 +93,12 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
             const statusGroup=group(1,[status])
             let layer=command
             const mode=name.split('@')[1]
-            const cached=name.startsWith('cached@')
+            const layout=name.split('@')[0]
+            const cached=['cached','cached2','cached4'].includes(layout)
+            const tiles=layout==='cached4'?4:layout==='cached2'?2:1
             const cooperative=cached || name.startsWith('digit@')
             const tileSource=typeof digitShader==='string' ? (cached?null:digitShader) :
-                digitShader?.[cached?'cached':'digit']
+                digitShader?.[cached?layout:'digit']
             const calibration=cached && /^s[1247]+$/.test(mode)
             if(cooperative && (!resident || !tileSource || n!==65536 || (!calibration && !['measured','exposed'].includes(mode))))
                 throw Error('invalid exchange profile')
@@ -181,7 +183,7 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                     layout:tile.getBindGroupLayout(index),
                     entries:bs.map((buffer,binding)=>({binding,resource:{buffer}})),
                 })
-                digit={pipeline:tile,statusGroup:bind(1,[status]),
+                digit={tiles,pipeline:tile,statusGroup:bind(1,[status]),
                     groups:[bind(0,[data[0],data[1],layer]),bind(0,[data[1],data[0],layer])]}
             }
             programs.push({pipeline,statusGroup,layer,steps,sequence,digit,
@@ -226,7 +228,7 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                         pass.setPipeline(pipeline)
                         pass.setBindGroup(0,groups[step%2])
                         pass.setBindGroup(1,statusGroup)
-                        pass.dispatchWorkgroups(width===7?n/128:Math.ceil(n/(64*(1<<width))))
+                        pass.dispatchWorkgroups(width===7?n/(128*digit.tiles):Math.ceil(n/(64*(1<<width))))
                         pass.end()
                         if(step===0 && name.endsWith('@exposed'))
                             enc.copyBufferToBuffer(data[1],0,read,snapshot,n*4)

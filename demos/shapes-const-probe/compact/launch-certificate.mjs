@@ -216,6 +216,7 @@ for(const [entry,name] of Object.entries({cached_private:'cached@measured',cache
     drive(end,schedule,reject,[],50)
     drive(end+2,schedule,reject,[])
     const visible=name.endsWith('@exposed'), cached=name.startsWith('cached@')
+    assert.equal(fe.web_tiles(),4)
     const replay=entry==="rtx_replay"
     const costs=replay?outgoing("B"):regular.map((row,i)=>[...row,cached?(tiles[i]??0):0])
     const gap=replay?0:23642
@@ -231,7 +232,7 @@ for(const [entry,name] of Object.entries({cached_private:'cached@measured',cache
         assert(source.includes('static_assert(WINNER.tree == 0)'))
         for(const tag of ['L','R']){
             const alt=outgoing(tag), bound=lowerBounds(alt,0,false)
-            console.log(`def prices${tag} : Profile := ⟨${lean(alt)}, 0, false⟩
+            console.log(`def prices${tag} : Profile := ⟨${lean(alt)}, 0, false, 1⟩
 def dual${tag} : List Nat := ${lean(bound)}
 theorem against${tag} (c : Nat) (h : Path (edge prices${tag}) 0 16 c) : ${v[0]} ≤ c := by
   have lo : lower prices${tag} dual${tag} = true := by decide +kernel
@@ -244,7 +245,7 @@ theorem against${tag} (c : Nat) (h : Path (edge prices${tag}) 0 16 c) : ${v[0]} 
     const wrong=v.slice()
     wrong[0]++
     console.log(`namespace ${entry}
-def prices : Profile := ⟨${lean(costs)}, ${gap}, ${visible}⟩
+def prices : Profile := ⟨${lean(costs)}, ${gap}, ${visible}, ${cached?fe.web_tiles():1}⟩
 def dual : List Nat := ${lean(v)}
 def launches : List (List Nat) := ${lean(trace)}
 theorem checked : valid prices dual 0 0 launches = true := by decide +kernel

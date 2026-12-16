@@ -185,3 +185,37 @@ timed 4M runs per variant were 347.088 µs and 318.368 µs on device
 (8.27% reduction), 5.640 ms and 6.946 ms host. A fresh two-run
 sppark NN control measured 59.328 µs and 6.596 ms. The device gap
 is 5.37×. The slower host sample warrants separate investigation.
+
+## Browser layout selection on AMD RDNA 3
+
+Use check.js on Chromium WebGPU with the six names formed from
+cached, cached2, cached4 and suffixes @measured, @exposed, in that
+order within each layout. Each name maps to b65536.wgsl. Pass the
+three corresponding cooperative WGSL files by stem as the final
+argument of check(shaders,65536,18,false,true,null,layouts). Each
+round rotates the first program. Round zero is warmup. The three
+inputs cycle through a dense ramp, an impulse and boundary words.
+Check every coefficient and the promised first-layer snapshot.
+
+Fe selects one shared cooperative pipeline for the two known paths.
+The ascending run supplies summed median compute times rounded to
+whole nanoseconds. Rerun for 30 rounds each in orders 4,2,1 and
+2,1,4. The following medians pool these 60 held-out samples per row.
+GPU span includes gaps. Host time includes transfer and readback.
+
+| Schedule | Tiles | Compute µs | GPU span µs | Host ms |
+| --- | ---: | ---: | ---: | ---: |
+| 772 | 1 | 276.238 | 328.116 | 3.1 |
+| 772 | 2 | 280.307 | 333.847 | 3.1 |
+| 772 | 4 | 272.111 | 322.726 | 3.1 |
+| 1177 with snapshot | 1 | 287.559 | 366.308 | 3.0 |
+| 1177 with snapshot | 2 | 281.327 | 360.917 | 3.1 |
+| 1177 with snapshot | 4 | 271.911 | 351.360 | 3.1 |
+
+The browser bridge uses the Fe-selected tile count for both profiles.
+Each seven-layer pass dispatches 128 workgroups of 256 invocations.
+The explorer reports the physical workgroup, lane and tile within
+the workgroup. The separate RTX replay retains one tile. The Lean
+launch certificates verify the physical extents and optimality under
+the recorded interval prices. The layout selection is a subsequent
+measurement on the chosen paths, with no claim of joint optimality.

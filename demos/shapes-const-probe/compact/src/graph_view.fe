@@ -1,7 +1,7 @@
 // A bounded window of the graph. All dynamic markup values are unsigned
 // decimal integers. Only the host adapter handles DOM events and byte IO.
 use std::wasm::{Log, log_u64}
-use ingot::{leading_op, digit_slot, graph_value, WINNER, NativePlan, PRICE_B, PRICE_L, PRICE_R}
+use ingot::{WEB_TILES, leading_op, digit_slot, graph_value, WINNER, NativePlan, PRICE_B, PRICE_L, PRICE_R}
 use ingot::{COOPERATIVE_PLAN, COOPERATIVE_EXPOSED_PLAN, MEASURED_PLAN, EXPOSED_PLAN}
 use core::num::IntDowncast
 use ingot::{CACHED_PRIVATE_NAME, CACHED_VISIBLE_NAME, LOCAL_PRIVATE_NAME, LOCAL_VISIBLE_NAME, RTX_REPLAY_NAME}
@@ -181,12 +181,24 @@ pub fn render(_ command: u32, _ schedule: u32, _ d: u32, _ i: u32) -> u32 uses (
     decimal(pass+1)
     emit(b" &middot; Layer ")
     decimal(d+1)
-    if width == 7 { emit(b" &middot; Workgroup ") }
-    else { emit(b" &middot; Invocation ") }
-    decimal(graph_value(command, schedule, d, i, 9))
-    if width == 7 { emit(b" &middot; Lane ") }
-    else { emit(b" &middot; Local butterfly ") }
-    decimal(graph_value(command, schedule, d, i, 10))
+    let region = graph_value(command, schedule, d, i, 9)
+    let local = graph_value(command, schedule, d, i, 10)
+    if width == 7 {
+        let tiles: u32 = if command == 0xfffffff6 { 1 } else { WEB_TILES }
+        emit(b" &middot; Workgroup ")
+        decimal(region / tiles)
+        emit(b" &middot; Lane ")
+        decimal(local * tiles + region % tiles)
+        emit(b" &middot; Tile ")
+        decimal(region % tiles + 1)
+        emit(b" of ")
+        decimal(tiles)
+    } else {
+        emit(b" &middot; Invocation ")
+        decimal(region)
+        emit(b" &middot; Local butterfly ")
+        decimal(local)
+    }
     emit(b"</footer>")
     if registers_at(command,schedule,d,i) {
         register_view(d, graph_value(command,schedule,d,i,10))

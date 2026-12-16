@@ -7,6 +7,8 @@ import assert from 'node:assert/strict'
 console.log('import Packed\nopen Layer.Packed\nset_option maxHeartbeats 4000000')
 for(const [file,shape] of [
     ['cached','bush 4'], ['cachedWin','bush 4'],
+    ['cached2','bush 4'], ['cached4','bush 4'],
+    ...['striped2','striped4','striped8'].map(file=>[file,'Shape.join (bush 4) (chain false 5)']),
     ['cachedL','chain true 15'], ['cachedR','chain false 15'],
     ['cached22','Shape.join (bush 4) (chain false 5)'],
 ]){

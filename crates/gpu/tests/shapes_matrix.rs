@@ -516,6 +516,17 @@ fn cooperative_tile() {
     let large = find_func(&db, ingot.root_mod(&db), "large_round").unwrap();
     let cached22 = lower_table_exchange(&db, large, 22).unwrap();
     common::naga_roundtrip(&cached22).unwrap();
+    for width in [2, 4] {
+        let striped = fe_gpu::lower::lower_striped_exchange(&db, table, 16, width, 256).unwrap();
+        common::naga_roundtrip(&striped).unwrap();
+        if let Some(dir) = std::env::var_os("FE_GPU_OUT_DIR") {
+            std::fs::write(
+                PathBuf::from(dir).join(format!("cached{width}.wgsl")),
+                striped,
+            )
+            .unwrap();
+        }
+    }
     for width in [2, 4, 8] {
         let striped = fe_gpu::lower::lower_striped_exchange(&db, large, 22, width, 512).unwrap();
         common::naga_roundtrip(&striped).unwrap();

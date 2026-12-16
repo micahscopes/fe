@@ -32,7 +32,11 @@ for(const [,entry] of controls){
         commands.has(words[0]))throw Error('Invalid profile '+entry)
     commands.add(words[0])
 }
-const inputs={base:artifact('b65536.wgsl').toString(),cached:artifact('cached.wgsl').toString(),winner:artifact('win65536.wgsl').toString(),tile:artifact('cachedWin.wgsl').toString(),wasm:bytes.toString('base64')}
+const tiles=fe.web_tiles()
+if(![1,2,4].includes(tiles))throw Error('Unsupported cooperative layout')
+const cached=artifact(tiles===1?'cached.wgsl':'cached'+tiles+'.wgsl').toString()
+if(!cached.includes('@workgroup_size('+64*tiles+')'))throw Error('Wrong tile shader')
+const inputs={base:artifact('b65536.wgsl').toString(),cached,winner:artifact('win65536.wgsl').toString(),tile:artifact('cachedWin.wgsl').toString(),wasm:bytes.toString('base64')}
 const script=[local('launch.js'),'const assets='+JSON.stringify(inputs),local('preview.js')].join('\n')
 if(/<\/script/i.test(script)) throw Error('unexpected closing tag')
 writeFileSync(destination,local('preview.html').replace('<!-- controls -->',()=>page).replace('<!-- runner -->',()=>'<script type="module">'+script+'</script>'))
