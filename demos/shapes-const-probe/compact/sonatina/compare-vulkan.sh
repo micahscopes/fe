@@ -13,6 +13,9 @@ done
 if [[ ${3:-} == --three-way ]]; then
     orders=("cuda vk nv" "nv vk cuda" "vk nv cuda" "cuda nv vk" "nv cuda vk" "vk cuda nv")
     name=triple
+elif [[ ${3:-} == --resident ]]; then
+    orders=("nv vk" "vk nv" "vk nv" "nv vk")
+    name=resident
 elif [[ $# == 2 ]]; then
     orders=("cuda vk" "vk cuda" "vk cuda" "cuda vk")
     name=pair
@@ -30,6 +33,9 @@ for index in "${!orders[@]}"; do
                 args=("$root/replay-cuda" "$root")
             else
                 args=("$root/vulkan" --poll)
+            fi
+            if [[ "$name" == resident ]]; then
+                args+=(--resident)
             fi
             if (( i % 2 )); then
                 args+=("$axes" "$grid")

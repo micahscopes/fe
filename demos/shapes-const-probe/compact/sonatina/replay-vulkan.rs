@@ -159,7 +159,39 @@ fn build(d: &Device, dir: &Path, mode: &str, input: &Buffer, params: &Buffer) ->
     passes
 }
 
-fn run(d: &Device, q: &Queue, dir: &Path, mode: &str, repeats: usize, poll: bool, ones: bool) {
+// wgpu-hal 29 writes both Vulkan timestamps at BOTTOM_OF_PIPE. Without
+// an execution dependency, the first dispatch can overlap the start stamp.
+// Keep the raw encoder separate from wgpu recording. It touches no resources.
+fn timer_barrier(d: &Device) -> CommandBuffer {
+    use ash::vk;
+    let mut barrier = d.create_command_encoder(&Default::default());
+    unsafe {
+        let device = d.as_hal::<hal::api::Vulkan>().unwrap();
+        barrier.as_hal_mut::<hal::api::Vulkan, _, _>(|encoder| {
+            device.raw_device().cmd_pipeline_barrier(
+                encoder.unwrap().raw_handle(),
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[],
+            );
+        });
+    }
+    barrier.finish()
+}
+
+fn run(
+    d: &Device,
+    q: &Queue,
+    dir: &Path,
+    mode: &str,
+    repeats: usize,
+    poll: bool,
+    ones: bool,
+    resident: bool,
+) {
     let input = buffer(d, ROW, BufferUsages::STORAGE | BufferUsages::COPY_DST);
     let params = buffer(d, 16 * ROW, BufferUsages::STORAGE | BufferUsages::COPY_DST);
     q.write_buffer(&params, 0, &load(dir, "params", 16));
@@ -200,11 +232,27 @@ fn run(d: &Device, q: &Queue, dir: &Path, mode: &str, repeats: usize, poll: bool
     let warmup = usize::from(ones && repeats > 0);
     let mut samples = vec![];
     for round in 0..3 + warmup + repeats {
+        let trial = round.saturating_sub(3);
+        // Rotate all command layouts over the same vector for each round.
+        let batch = trial / 8;
+        let variant = (trial % 8 + batch) % 8;
+        let measuring = resident && round >= 3;
+        let single = !measuring || variant >= 4;
+        let count = if measuring {
+            [1, 2, 8, 64][variant % 4]
+        } else {
+            1
+        };
+        let index = if resident && round >= 3 {
+            batch % 3
+        } else {
+            round % 3
+        };
         let canonical = ones && round >= 3;
         let (xs, expected) = if canonical {
             &control[usize::from(round > 3)]
         } else {
-            &vectors[round % 3]
+            &vectors[index]
         };
         let verify = round < 3;
         if verify {
@@ -214,24 +262,32 @@ fn run(d: &Device, q: &Queue, dir: &Path, mode: &str, repeats: usize, poll: bool
         }
         let start = Instant::now();
         q.write_buffer(&input, 0, xs);
+        if measuring {
+            let last = &passes.last().unwrap().output;
+            q.write_buffer(last, last.size() - ROW, &vec![255; ROW as usize]);
+            q.submit([]);
+            d.poll(PollType::wait_indefinitely()).unwrap();
+        }
         let mut enc = d.create_command_encoder(&Default::default());
-        for (i, p) in passes.iter().enumerate() {
+        let total = count * passes.len();
+        let per_pass = if single { total } else { 1 };
+        for i in (0..total).step_by(per_pass) {
             let mut pass = enc.begin_compute_pass(&ComputePassDescriptor {
                 label: None,
-                timestamp_writes: if i == 0 || i + 1 == passes.len() {
-                    Some(ComputePassTimestampWrites {
-                        query_set: &queries,
-                        beginning_of_pass_write_index: (i == 0).then_some(0),
-                        end_of_pass_write_index: (i + 1 == passes.len()).then_some(1),
-                    })
-                } else {
-                    None
-                },
+                timestamp_writes: None,
             });
-            pass.set_pipeline(&p.pipe);
-            pass.set_bind_group(0, &p.group, &[]);
-            pass.dispatch_workgroups(p.groups + u32::from(verify), 1, 1);
+            for j in i..i + per_pass {
+                let p = &passes[j % passes.len()];
+                pass.set_pipeline(&p.pipe);
+                pass.set_bind_group(0, &p.group, &[]);
+                pass.dispatch_workgroups(p.groups + u32::from(verify), 1, 1);
+            }
         }
+        let compute = enc.finish();
+        let mut before = d.create_command_encoder(&Default::default());
+        before.write_timestamp(&queries, 0);
+        let mut enc = d.create_command_encoder(&Default::default());
+        enc.write_timestamp(&queries, 1);
         enc.resolve_query_set(&queries, 0..2, &resolve, 0);
         enc.copy_buffer_to_buffer(&resolve, 0, &read, 0, 16);
         let mut rows = vec![];
@@ -249,7 +305,13 @@ fn run(d: &Device, q: &Queue, dir: &Path, mode: &str, repeats: usize, poll: bool
                 }
             }
         }
-        q.submit([enc.finish()]);
+        q.submit([
+            before.finish(),
+            timer_barrier(d),
+            compute,
+            timer_barrier(d),
+            enc.finish(),
+        ]);
         let slice = read.slice(..256 + rows.len() as u64 * ROW);
         if poll {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -297,6 +359,14 @@ fn run(d: &Device, q: &Queue, dir: &Path, mode: &str, repeats: usize, poll: bool
         read.unmap();
         if verify {
             println!("verified {profile} {mode} {round} {}", rows.len() * 65536);
+        } else if resident {
+            if batch >= 4 {
+                println!(
+                    "resident {profile} {} {count} {} {index} {gpu}",
+                    if single { "single" } else { "vulkan" },
+                    batch - 4
+                );
+            }
         } else if round >= 3 + warmup {
             samples.push((gpu, host));
         }
@@ -314,24 +384,41 @@ fn main() {
         .unwrap();
     println!("{:?}", adapter.get_info());
     let (d, q) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
-        required_features: Features::TIMESTAMP_QUERY | Features::PASSTHROUGH_SHADERS,
+        required_features: Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+            | Features::TIMESTAMP_QUERY
+            | Features::PASSTHROUGH_SHADERS,
         ..Default::default()
     }))
     .unwrap();
     let args: Vec<_> = std::env::args().skip(1).collect();
     let poll = args.iter().any(|a| a == "--poll");
     let ones = args.iter().any(|a| a == "--ones");
-    println!("poll={poll} ones={ones}");
-    for dir in args.iter().filter(|a| *a != "--poll" && *a != "--ones") {
-        run(&d, &q, Path::new(dir), "trace", 0, poll, ones);
+    let resident = args.iter().any(|a| a == "--resident");
+    assert!(!(ones && resident));
+    println!(
+        "poll={poll} ones={ones} timer=ordered layout={}",
+        if resident { "sweep" } else { "single" }
+    );
+    for dir in args
+        .iter()
+        .filter(|a| *a != "--poll" && *a != "--ones" && *a != "--resident")
+    {
+        run(&d, &q, Path::new(dir), "trace", 0, poll, ones, false);
         run(
             &d,
             &q,
             Path::new(dir),
             "scheduled",
-            if ones { 10 } else { 21 },
+            if resident {
+                36 * 8
+            } else if ones {
+                10
+            } else {
+                21
+            },
             poll,
             ones,
+            resident,
         );
     }
 }

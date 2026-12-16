@@ -4,6 +4,9 @@ from statistics import median
 from sys import argv
 import json
 
+if not __debug__:
+    raise SystemExit("Run without -O to validate the logs")
+
 root = Path(argv[1])
 setup = json.loads((Path(__file__).resolve().parents[1] / "verification/orbit-trace.json").read_text())["setup"]
 
@@ -26,7 +29,7 @@ def vk(tag):
     else:
         info, options, *rows = lines(tag)
         assert "backend: Vulkan" in info
-        assert options == f"poll={str(tag!='wait').lower()} ones={str(not varied).lower()}"
+        assert options == f"poll={str(tag!='wait').lower()} ones={str(not varied).lower()} timer=ordered layout=single"
     names = setup if tag == "varied" else ["axes@measured", "grid@measured"]
     values = {key: [] for key in names}
     checked = set()
@@ -50,6 +53,64 @@ def report(label, samples):
     print(f"{label:30} {len(samples):3} {gpu:9.3f} {host:10.3f}")
     return gpu, host
 
+
+def resident():
+    names = ["axes@measured", "grid@measured"]
+    groups = {}
+    device = None
+    slopes = {}
+    for i in range(1, 5):
+        for target, methods in [("nv", ["direct", "graph"]), ("vk", ["vulkan", "single"])]:
+            info, *rows = lines(f"resident-{i}-{target}")
+            if target == "nv":
+                assert info.startswith("CUDA ")
+                device = device or info[5:]
+                assert device == info[5:]
+            else:
+                assert f'name: "{device}"' in info and "backend: Vulkan" in info
+                assert rows.pop(0) == "poll=true ones=false timer=ordered layout=sweep"
+            verified = set()
+            seen = {}
+            for line in rows:
+                if line.startswith("verified "):
+                    _, key, mode, r, words = line.split()
+                    layers = 16 if mode == "trace" else len(setup[key]["steps"])
+                    assert int(words) == layers * 65536
+                    assert (key, mode, int(r)) not in verified
+                    verified.add((key, mode, int(r)))
+                    continue
+                kind, key, method, count, r, index, ns = line.split()
+                assert kind == "resident" and int(ns) > 0
+                assert int(index) == (int(r) + 4) % 3
+                item = key, method, int(count), int(r)
+                assert item not in seen
+                seen[item] = int(ns)
+                groups.setdefault(item[:3], []).append(int(ns) / int(count) / 1000)
+            assert verified == {(k, m, r) for k in names for m in ("trace", "scheduled") for r in range(3)}
+            assert seen.keys() == {(k, m, n, r) for k in names for m in methods for n in (1, 2, 8, 64) for r in range(32)}
+            for key in names:
+                for method in methods:
+                    samples = slopes.setdefault((key, method), [])
+                    for r in range(32):
+                        delta = seen[key, method, 64, r] - seen[key, method, 8, r]
+                        samples.append(delta / (64 - 8) / 1000)
+    print(device)
+    print("profile          method   replays samples median_us_per_transform")
+    for (key, method, count), values in sorted(groups.items()):
+        print(f"{key:16} {method:8} {count:7} {len(values):7} {median(values):.4f}")
+    print("profile          method   samples median_incremental_us_8_to_64")
+    for (key, method), values in sorted(slopes.items()):
+        print(f"{key:16} {method:8} {len(values):7} {median(values):.4f}")
+
+
+if "--varied" in argv:
+    for key, samples in vk("varied").items():
+        report(key, samples)
+    raise SystemExit
+
+if "--resident" in argv:
+    resident()
+    raise SystemExit
 
 print("variant                         n    gpu_us    host_us")
 triple = "--three-way" in argv

@@ -270,15 +270,17 @@ done
 ```
 
 Build replay-vulkan.rs with Rust 2024, wgpu 29 (std and vulkan), pollster
-0.4 and the SPIRV-Tools C library. Here WGPU and POLLSTER are paths to
+0.4, ash 0.38 and the SPIRV-Tools C library. WGPU, ASH and POLLSTER name
 the built rlibs, DEPS is a rustc response file with -Ldependency paths
 to their transitive dependencies and SPV holds libspv.so exporting the
 SPIRV-Tools API. Use a matching runtime library path on the GPU host.
 
 ```sh
-rustc --edition 2024 -O @"$DEPS" --extern wgpu="$WGPU" --extern pollster="$POLLSTER" \
+rustc --edition 2024 -O @"$DEPS" --extern ash="$ASH" --extern wgpu="$WGPU" --extern pollster="$POLLSTER" \
     -L "$SPV" -l dylib=spv -C "link-arg=-Wl,-rpath,$SPV" replay-vulkan.rs -o "$OUT/vulkan"
-gpu-run --timeout 100 "$OUT/vulkan" --poll "$OUT"/vk/*
+mkdir -p "$LOGS"
+gpu-run --timeout 100 "$OUT/vulkan" --poll "$OUT"/vk/* > "$LOGS/sona-vulkan-varied.log"
+python3 vulkan-report.py "$LOGS" --varied
 ```
 
 Without --poll the host blocks on device completion. Active polling
@@ -303,25 +305,21 @@ Both paths read the exact same three input vectors in Montgomery form
 and check every natural-order output word for the forward BabyBear NTT.
 Each round runs three warmups and 21 timed transforms in each variant.
 The four rounds balance backend order and Vulkan schedule order.
-Vulkan timestamps span both compute passes. CUDA uses stream events
+Vulkan groups the dispatches in one compute pass. CUDA uses stream events
 around the upstream in-place transform. The host interval covers input
 upload through mapped output or stream completion. Both exclude setup,
 parameter preparation and verification. Vulkan uses separate output
 buffers and a resident 4 MiB table. No browser timing is included.
 
-On a shared RTX 5090 with NVIDIA 620.70.10, CUDA 13.1 and active polling
-in the Vulkan harness, the medians over 84 samples per variant were
-
-| Variant | GPU µs | Upload through readback µs |
-| --- | ---: | ---: |
-| Sonatina Vulkan 8 + 8 | 8.384 | 169.519 |
-| Sonatina Vulkan 10 + 6 | 10.528 | 161.168 |
-| Upstream sppark NN | 9.696 | 129.043 |
-
-The 8 + 8 device median ranged from 8.352 to 8.416 µs across rounds,
-and sppark from 9.344 to 9.888 µs. Both Vulkan variants had higher
-combined median host time than sppark. Device clocks were unlocked.
-These measurements apply to this size, card, harness and library revision.
+The previous Vulkan pass timestamps (including the 8.384 µs result)
+are withdrawn. In wgpu-hal 29.0.4 both timestamp writes target
+BOTTOM_OF_PIPE. Adding an execution dependency after the start write
+changed timings substantially, and short sequences gave implausible
+scaling. The current harness brackets the compute command buffer with
+two ALL_COMMANDS execution barriers between encoder timestamps.
+It requires TIMESTAMP_QUERY_INSIDE_ENCODERS. This measures an ordered
+interval including the barriers and command buffer transitions.
+It cannot isolate shader instructions. The report rejects old logs.
 
 ### Sonatina CUDA replay
 
@@ -352,22 +350,55 @@ factors where representable, then checks against the unchanged answers.
 Every timed transform also checks the final spectrum outside the timer.
 
 Six rounds cover all backend orders. The table gives medians over 126
-samples per variant on the same shared RTX 5090. CUDA driver events
+samples per variant on a shared RTX 5090 (620.70.10). CUDA driver events
 bracket the launches. Host time includes synchronous copies in both
 directions with the factor table resident. Setup and compilation are
 excluded. Host timings varied significantly across rounds.
 
 | Forward BabyBear, 65,536 | GPU µs | Upload through readback µs |
 | --- | ---: | ---: |
-| Sonatina Vulkan 8 + 8 | 8.384 | 167.835 |
-| Sonatina Vulkan 10 + 6 | 10.528 | 136.917 |
-| Upstream sppark NN | 9.792 | 128.832 |
-| Sonatina CUDA 10 + 6 | 13.296 | 136.997 |
-| Sonatina CUDA 8 + 8 | 13.536 | 133.851 |
+| Sonatina Vulkan 8 + 8 | 22.464 | 184.101 |
+| Sonatina Vulkan 10 + 6 | 22.432 | 166.177 |
+| Upstream sppark NN | 9.952 | 136.928 |
+| Sonatina CUDA 10 + 6 | 13.728 | 134.883 |
+| Sonatina CUDA 8 + 8 | 13.392 | 135.214 |
 
 An experimental replacement for unsigned remainder selected the largest
 multiple of d below or equal to x from 0, d, 2d when UINT32_MAX / d = 2.
 Run `lean -DautoImplicit=false -DwarningAsError=true Reduction.lean` to
 check the arithmetic lemma. It covers the identity and subtraction bounds
-only. The CUDA medians changed to 13.264 and 13.440 µs respectively,
-within round variation. The emitter retains LLVM urem.
+only. The two CUDA medians changed by less than 1% in that experiment. The emitter retains LLVM urem.
+
+### Resident replay and command layout
+
+```sh
+bash compare-vulkan.sh "$OUT" "$LOGS" --resident
+python3 vulkan-report.py "$LOGS" --resident
+```
+
+For each sample the host uploads one vector, poisons the final output
+and waits for completion before timing. Each repetition starts from the
+same input, reuses the same intermediate buffers and overwrites the
+same final spectrum. The host checks the last spectrum of every sample.
+This measures hot replay throughput. A batch of distinct inputs would
+have a different memory footprint.
+
+Four runs balance backend and schedule order. Each rotates eight variants
+over the same three vectors, with four warmups and 32 measured rounds.
+Counts are 1, 2, 8 and 64. CUDA compares direct stream launches with one
+graph containing the entire sequence. Vulkan compares one compute pass
+per dispatch with one for all dispatches. Every kernel boundary and
+published row remains intact. No shader changes are needed.
+
+| 8 + 8, 128 samples each | µs per transform at 64 | Incremental µs |
+| --- | ---: | ---: |
+| CUDA stream | 10.319 | 10.221 |
+| CUDA graph | 10.008 | 9.910 |
+| Vulkan separate passes | 20.553 | 20.432 |
+| Vulkan one pass | 11.640 | 11.451 |
+
+The last column is the median paired difference between 64 and 8 replays
+divided by 56. This reduces sensitivity to fixed timing costs. Grouping
+Vulkan dispatches saves 43% at 64 replays for 8 + 8 and 32% for 10 + 6.
+CUDA graph capture saves about 3% for 8 + 8. The sppark control above
+uses a different timing protocol and supplies no resident baseline.

@@ -60,8 +60,11 @@ void lift_residues(Words &words) {
 
 int main(int argc, char **argv) try {
   const bool lift = argc > 2 && string(argv[2]) == "--lift";
-  if (argc < 3 + lift)
-    throw runtime_error("expected CUBIN_DIR [--lift] FIXTURE_DIR...");
+  const bool resident = argc > 2 && string(argv[2]) == "--resident";
+  const int first = 2 + (lift || resident);
+  if (argc <= first)
+    throw runtime_error(
+        "expected CUBIN_DIR [--lift|--resident] FIXTURE_DIR...");
   auto lib = dlopen("libcuda.so.1", RTLD_NOW);
   if (!lib)
     throw runtime_error(dlerror());
@@ -99,7 +102,7 @@ int main(int argc, char **argv) try {
   CUdeviceptr input, params;
   CHECK(cuMemAlloc_v2, &input, ROW);
   CHECK(cuMemAlloc_v2, &params, 16 * ROW);
-  for (int arg = 2 + lift; arg < argc; arg++) {
+  for (int arg = first; arg < argc; arg++) {
     const path dir = argv[arg];
     const string key = dir.filename().string();
     auto factors = read_words(dir / "params", 16);
@@ -139,7 +142,20 @@ int main(int argc, char **argv) try {
       }
       if (depth != 16)
         throw runtime_error("incomplete schedule");
-      for (int round = 0; round < (trace || lift ? 3 : 24); round++) {
+      auto launch = [&](CUstream stream, bool verify) {
+        CUdeviceptr source = input;
+        for (auto &pass : passes) {
+          auto table = params + pass.start * ROW;
+          void *args[] = {&source, &pass.output, &table};
+          unsigned lanes = min(256u, 1u << (pass.width - 1));
+          CHECK(cuLaunchKernel, pass.kernel, (N >> pass.width) + verify, 1, 1,
+                lanes, 1, 1, 0, stream, args, nullptr);
+          source = pass.output + (pass.rows() - 1) * ROW;
+        }
+        return source;
+      };
+      for (int round = 0; round < (trace || lift || resident ? 3 : 24);
+           round++) {
         bool verify = round < 3;
         const auto &xs = inputs[round % 3], &want = expected[round % 3];
         if (verify)
@@ -148,15 +164,7 @@ int main(int argc, char **argv) try {
         auto start = chrono::steady_clock::now();
         CHECK(cuMemcpyHtoD_v2, input, xs.data(), ROW);
         CHECK(cuEventRecord, begin, nullptr);
-        CUdeviceptr source = input;
-        for (auto &pass : passes) {
-          auto table = params + pass.start * ROW;
-          void *args[] = {&source, &pass.output, &table};
-          unsigned lanes = min(256u, 1u << (pass.width - 1));
-          CHECK(cuLaunchKernel, pass.kernel, (N >> pass.width) + verify, 1, 1,
-                lanes, 1, 1, 0, nullptr, args, nullptr);
-          source = pass.output + (pass.rows() - 1) * ROW;
-        }
+        auto source = launch(nullptr, verify);
         CHECK(cuEventRecord, end, nullptr);
         CHECK(cuMemcpyDtoH_v2, result.data(), source, ROW);
         auto elapsed = chrono::steady_clock::now() - start;
@@ -191,6 +199,73 @@ int main(int argc, char **argv) try {
                << chrono::duration_cast<chrono::nanoseconds>(elapsed).count()
                << '\n';
         }
+      }
+      if (resident && !trace) {
+        LOAD(cuStreamCreate);
+        LOAD(cuStreamDestroy_v2);
+        LOAD(cuStreamBeginCapture_v2);
+        LOAD(cuStreamEndCapture);
+        LOAD(cuGraphInstantiateWithFlags);
+        LOAD(cuGraphLaunch);
+        LOAD(cuGraphExecDestroy);
+        LOAD(cuGraphDestroy);
+        LOAD(cuEventSynchronize);
+        LOAD(cuCtxSynchronize);
+        CUstream stream;
+        CHECK(cuStreamCreate, &stream, CU_STREAM_NON_BLOCKING);
+        struct Trial {
+          unsigned count;
+          CUgraphExec graph;
+        };
+        vector<Trial> trials;
+        const auto &last = passes.back();
+        auto finalRow = last.output + (last.rows() - 1) * ROW;
+        for (unsigned count : {1u, 2u, 8u, 64u}) {
+          CUgraph graph;
+          CUgraphExec exec;
+          CHECK(cuStreamBeginCapture_v2, stream,
+                CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+          for (unsigned i = 0; i < count; ++i)
+            launch(stream, false);
+          CHECK(cuStreamEndCapture, stream, &graph);
+          CHECK(cuGraphInstantiateWithFlags, &exec, graph, 0);
+          CHECK(cuGraphDestroy, graph);
+          trials.push_back({count, nullptr});
+          trials.push_back({count, exec});
+        }
+        // Rotate the variant order and the three input vectors independently.
+        for (unsigned round = 0; round < 36; ++round) {
+          for (unsigned j = 0; j < trials.size(); ++j) {
+            auto [count, graph] = trials[(round + j) % trials.size()];
+            const unsigned index = round % 3;
+            CHECK(cuMemcpyHtoD_v2, input, inputs[index].data(), ROW);
+            CHECK(cuMemsetD32_v2, finalRow, 0xffffffff, N);
+            CHECK(cuCtxSynchronize);
+            CHECK(cuEventRecord, begin, stream);
+            if (graph) {
+              CHECK(cuGraphLaunch, graph, stream);
+            } else {
+              for (unsigned i = 0; i < count; ++i)
+                launch(stream, false);
+            }
+            CHECK(cuEventRecord, end, stream);
+            CHECK(cuEventSynchronize, end);
+            float ms;
+            CHECK(cuEventElapsedTime, &ms, begin, end);
+            CHECK(cuMemcpyDtoH_v2, result.data(), finalRow, ROW);
+            if (!equal(result.begin(), result.begin() + N,
+                       expected[index].begin() + 15 * N))
+              throw runtime_error(key + " resident spectrum mismatch");
+            if (round >= 4)
+              cout << "resident " << key << ' ' << (graph ? "graph" : "direct")
+                   << ' ' << count << ' ' << round - 4 << ' ' << index << ' '
+                   << uint64_t(ms * 1e6 + 0.5) << '\n';
+          }
+        }
+        for (auto trial : trials)
+          if (trial.graph)
+            CHECK(cuGraphExecDestroy, trial.graph);
+        CHECK(cuStreamDestroy_v2, stream);
       }
       for (auto &pass : passes) {
         CHECK(cuMemFree_v2, pass.output);
