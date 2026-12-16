@@ -818,3 +818,55 @@ fn literal_table_projection_respects_guards_and_writes() {
         }
     }
 }
+
+#[test]
+fn returned_table_argument_stops_at_nested_call() {
+    let mut m = Module::default();
+    let array = Ty::array(Ty::U32, 2);
+    let mutate = m.add_function(Function {
+        name: "mutate".into(),
+        params: vec![Param { name: "a".into(), ty: array.clone(), by_ref: true }],
+        ret: Some(Ty::U32),
+        locals: vec![],
+        body: vec![
+            Stmt::Assign { place: Place::param(0).index(c(1)), value: c(91) },
+            Stmt::Return(Some(c(0))),
+        ],
+    });
+    let take = m.add_function(Function {
+        name: "second".into(),
+        params: ["x", "y"].map(|name| Param {
+            name: name.into(),
+            ty: Ty::U32,
+            by_ref: false,
+        }).to_vec(),
+        ret: Some(Ty::U32),
+        locals: vec![],
+        body: vec![Stmt::Return(Some(p(1)))],
+    });
+    for nested in [false, true] {
+        let first = if nested {
+            Expr::Call { func: mutate, args: vec![Arg::Ref(Place::local(0))] }
+        } else {
+            c(0)
+        };
+        let f = m.add_function(Function {
+            name: format!("caller_{nested}"),
+            params: vec![],
+            ret: Some(Ty::U32),
+            locals: vec![local("a", array.clone())],
+            body: vec![
+                set(0, Expr::MakeArray { elem: Ty::U32, items: vec![c(5), c(7)] }),
+                Stmt::Return(Some(Expr::Call {
+                    func: take,
+                    args: vec![Arg::Value(first), Arg::Value(Expr::read(Place::local(0).index(c(1))))],
+                })),
+            ],
+        });
+        let expected = Some(Val::U32(if nested { 91 } else { 7 }));
+        assert_eq!(run(&m, f, vec![]).unwrap().ret, expected);
+        crate::simplify::simplify_function(&mut m.functions[f]);
+        assert_eq!(run(&m, f, vec![]).unwrap().ret, expected);
+        assert_eq!(m.functions[f].locals.len(), usize::from(nested));
+    }
+}

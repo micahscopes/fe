@@ -72,9 +72,31 @@ pub(super) fn project(f: &mut Function) -> bool {
     let mut facts = Facts::default();
     let mut folded = false;
     for stmt in &mut f.body {
-        let mut call = false;
-        stmt.each_expr(&mut |e| visit_expr(e, &mut |x| call |= matches!(x, Expr::Call { .. })));
-        if call {
+        // A direct call consumes its arguments before executing its body.
+        // Do not substitute across a nested call in any argument or index.
+        let mut calls = 0;
+        stmt.each_expr(&mut |e| {
+            visit_expr(e, &mut |x| {
+                if matches!(x, Expr::Call { .. }) {
+                    calls += 1;
+                }
+            })
+        });
+        if calls != 0 || matches!(stmt, Stmt::Call { .. }) {
+            let args = match stmt {
+                Stmt::Call { args, .. } if calls == 0 => args,
+                Stmt::Return(Some(Expr::Call { args, .. }))
+                | Stmt::Assign {
+                    value: Expr::Call { args, .. },
+                    ..
+                } if calls == 1 => args,
+                _ => break,
+            };
+            for arg in args {
+                if let Arg::Value(e) = arg {
+                    facts.replace(e);
+                }
+            }
             break;
         }
         match stmt {
@@ -107,14 +129,6 @@ pub(super) fn project(f: &mut Function) -> bool {
                 if !(if test { then } else { els }).is_empty() {
                     break;
                 }
-            }
-            Stmt::Call { args, .. } => {
-                for arg in args {
-                    if let Arg::Value(e) = arg {
-                        facts.replace(e);
-                    }
-                }
-                break;
             }
             Stmt::Return(Some(e)) => {
                 facts.replace(e);
