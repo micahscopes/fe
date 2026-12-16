@@ -553,7 +553,106 @@ const OBSERVED22: [[u32; 2]; 46] = [
     [1023, 513296], // 7771
 ]
 
-const RTX22: u32 = observed_path<46>(22, INTERVAL22, OBSERVED22)
+// Compare the observed winner with the best short cover after
+// specialization. Old, unspecialized timings only nominate candidates.
+const fn short_cover(_ rows: [[u32; 2]; 46]) -> u32 {
+    var limited = rows
+    var i: usize = 0
+    while i < 46 {
+        if rows[i][0] >> 12 != 0 { limited[i] = [rows[i][0], 0] }
+        i += 1
+    }
+    observed_path<46>(22, INTERVAL22, limited)
+}
+
+const FINALISTS: [u32; 2] = [observed_path<46>(22, INTERVAL22, OBSERVED22), short_cover(OBSERVED22)]
+
+// Each cooperative pass consumes one three-bit tile count. Private
+// passes consume none. Counts compose because the global layout is
+// natural at every boundary. A row prices the complete composition.
+const fn legal_tiles(_ cover: u32, _ packed: u32, _ limit: u32) -> bool {
+    var path = cover
+    var counts = packed
+    var depth: u32 = 0
+    while path != 0 {
+        let width = path & 7
+        if width == 7 {
+            let tiles = counts & 7
+            if (tiles != 1 && tiles != 2 && tiles != 4) || tiles > limit / 64 { return false }
+            counts = counts >> 3
+        } else if width != 1 && width != 2 && width != 4 { return false }
+        depth += width
+        path = path >> 3
+    }
+    depth == 22 && counts == 0 && limit >= 64
+}
+
+const fn placement<const N: usize>(_ finalists: [u32; 2], _ limit: u32, _ prices: [[u32; 3]; N]) -> [u32; 3] {
+    var best: [u32; 3] = [0; 3]
+    var i: usize = 0
+    while i < N {
+        let row = prices[i]
+        if (row[0] == finalists[0] || row[0] == finalists[1]) && row[2] != 0
+            && legal_tiles(row[0], row[1], limit) && (best[2] == 0 || row[2] < best[2]) {
+            best = row
+        }
+        i += 1
+    }
+    if best[2] == 0 {
+        // No observations for either cover. Use one tile per exchange.
+        var path = finalists[0]
+        var packed: u32 = 0
+        while path != 0 {
+            if path & 7 == 7 { packed = (packed << 3) | 1 }
+            path = path >> 3
+        }
+        assert(legal_tiles(finalists[0], packed, limit))
+        return [finalists[0], packed, 0]
+    }
+    best
+}
+
+// cross_report.py --train. Mirrored runs are held out.
+const PLACEMENTS: [[u32; 3]; 18] = [
+    [17879, 9, 307072],
+    [17879, 17, 288448],
+    [17879, 33, 282896],
+    [17879, 10, 306256],
+    [17879, 18, 279088],
+    [17879, 34, 273120],
+    [17879, 12, 299872],
+    [17879, 20, 272256],
+    [17879, 36, 266848],
+    [2367, 9, 344784],
+    [2367, 17, 304080],
+    [2367, 33, 283584],
+    [2367, 10, 369056],
+    [2367, 18, 316128],
+    [2367, 34, 294256],
+    [2367, 12, 362688],
+    [2367, 20, 310848],
+    [2367, 36, 291088],
+]
+const PLACED22: [u32; 3] = placement<18>(FINALISTS, 256, PLACEMENTS)
+const RTX22: u32 = PLACED22[0]
+
+#[test]
+fn placement_laws() {
+    let a: u32 = 17879
+    let b: u32 = 2367
+    assert(!legal_tiles(a, 1, 256) && !legal_tiles(a, 73, 256))
+    assert(!legal_tiles(a, 27, 256) && !legal_tiles(a, 36, 255))
+    assert(!legal_tiles(7, 1, 256) && !legal_tiles(0, 0, 256))
+    assert(legal_tiles(a, 36, 256) && legal_tiles(b, 33, 256))
+    assert(PLACED22[1] == 36)
+    assert(placement<18>([b, b], 256, PLACEMENTS)[1] == 33)
+    assert(placement<18>([a, b], 128, PLACEMENTS)[1] == 18)
+    assert(placement<18>([a, b], 64, PLACEMENTS)[1] == 9)
+    let unknown = placement<2>([a, a], 256, [[b, 33, 1], [a, 36, 0]])
+    assert(unknown[0] == a && unknown[1] == 9 && unknown[2] == 0)
+    let changed = placement<3>([a, b], 256, [[a, 36, 8], [a, 3, 1], [b, 33, 6]])
+    assert(changed[0] == b && changed[1] == 33)
+}
 
 // Select a common layout for all cooperative passes on one measured
 // path. A missing price or a different path cannot authorize a new
@@ -926,9 +1025,9 @@ fn dispatch<const D: usize, const TAIL: bool>(_ layers: [Layer; D], _ canonical:
     let root = K::from_rep(canonical)
     // Opt-in layout setup. Word zero is reused for the first layer
     // index only after the host has read the physical tile count.
-    let layout = op == 0xfffffff5 && D == 22
+    let layout = (op == 0xfffffff5 || op == 0xfffffff4) && D == 22
     if layout && i == 0 {
-        dst.store(0, TILES22)
+        dst.store(0, if op == 0xfffffff4 { PLACED22[1] } else { TILES22 })
         dst.store(n+1, native_word)
     }
     if op >= 0xfffffff6 && op < 0xfffffffc {

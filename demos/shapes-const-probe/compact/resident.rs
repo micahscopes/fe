@@ -47,7 +47,8 @@ fn main() {
         "tiles-8" => 8,
         _ => 1,
     };
-    let placed = probe == "placed-auto";
+    let pricing = probe == "price-tiles";
+    let placed = pricing || probe == "placed-auto";
     let generated = placed || probe == "generated-auto";
     let specialized = generated || probe == "edge-auto";
     let auto = specialized || matches!(probe.as_str(), "tiles-auto" | "shared-auto");
@@ -259,7 +260,11 @@ fn main() {
         });
         let resolve = buf(512, BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC);
         let read = buf(size + 768, BufferUsages::COPY_DST | BufferUsages::MAP_READ);
-        let command = if use_plan {
+        let joint = placed && !pricing;
+        let mut packed_layout = None;
+        let command = if joint {
+            0xfffffff4u32
+        } else if use_plan {
             0xfffffff5u32
         } else if native {
             0xfffffff6u32
@@ -293,7 +298,9 @@ fn main() {
             let view = read.slice(..).get_mapped_range();
             assert_eq!(&view[4..8], &[0; 4]);
             let radix = u32::from_le_bytes(view[..4].try_into().unwrap());
-            if use_plan {
+            if joint {
+                packed_layout = Some(u32::from_le_bytes(view[8..12].try_into().unwrap()));
+            } else if use_plan {
                 tiles = u32::from_le_bytes(view[8..12].try_into().unwrap());
                 assert!(matches!(tiles, 1 | 2 | 4 | 8));
                 let limits = d.limits();
@@ -412,19 +419,62 @@ fn main() {
                     .collect();
             }
         }
-        // Preserve which cover came from setup even when the largest
-        // width coincides with the reference or the run order changes.
-        let selected_index = if reverse {
-            0
-        } else {
-            cuts.len().saturating_sub(1)
-        };
-        if reverse {
-            cuts.reverse();
-        }
+        // Price physical choices independently of the logical cover.
+        // At depth 22 there are at most three seven-layer passes.
+        let selected_index = cuts.len().saturating_sub(1);
+        let mut jobs = Vec::new();
         for (index, steps) in cuts.into_iter().enumerate() {
+            let selected = specialized && index == selected_index;
+            let mut layouts = vec![vec![per_group; steps.len()]];
+            if let Some(mut word) = packed_layout
+                && selected
+            {
+                let mut plan = Vec::new();
+                for (i, &width) in steps.iter().enumerate() {
+                    if width == 7 {
+                        let count = word & 7;
+                        assert!(matches!(count, 1 | 2 | 4));
+                        assert!(count * 64 <= d.limits().max_compute_invocations_per_workgroup);
+                        assert!(count * 64 <= d.limits().max_compute_workgroup_size_x);
+                        layouts[0][i] = count;
+                        plan.push(count);
+                        word >>= 3;
+                    }
+                }
+                assert_eq!(word, 0, "trailing tile counts");
+                eprintln!("{name} Fe selected per pass {plan:?}");
+            } else if pricing && selected {
+                for (i, &width) in steps.iter().enumerate() {
+                    if width == 7 {
+                        layouts = layouts
+                            .into_iter()
+                            .flat_map(|counts| {
+                                [1, 2, 4].map(|tiles| {
+                                    let mut next = counts.clone();
+                                    next[i] = tiles;
+                                    next
+                                })
+                            })
+                            .collect();
+                    }
+                }
+            }
+            for counts in layouts {
+                jobs.push((steps.clone(), selected, counts));
+            }
+        }
+        if reverse {
+            jobs.reverse();
+        }
+        for (steps, use_variants, counts) in jobs {
             let passes = steps.len() as u32;
-            let label = if sweep || trial.is_some() {
+            let label = if pricing && use_variants {
+                steps
+                    .iter()
+                    .zip(&counts)
+                    .filter(|(w, _)| **w == 7)
+                    .fold(0, |label, (_, tiles)| 10 * label + tiles)
+            } else if sweep || trial.is_some() {
                 steps.iter().fold(0, |acc, width| 10 * acc + width)
             } else {
                 steps.iter().copied().max().unwrap()
@@ -463,11 +513,10 @@ fn main() {
             let mut immutable = Vec::new();
             // Only the Fe-selected schedule has specialized artifacts.
             // Keep the width-two reference on the original ABI.
-            let use_variants = specialized && index == selected_index;
             let mut split = Vec::new();
             if shared {
                 let mut begin = 0;
-                for &width in &steps {
+                for (&width, &tiles) in steps.iter().zip(&counts) {
                     let file = match (use_variants, width) {
                         (true, _) if !generated => format!("edge-{tiles}-{begin}-{width}"),
                         (true, 7) if placed => format!("placed-{tiles}-{begin}"),
@@ -560,7 +609,7 @@ fn main() {
                 for i in 0..passes {
                     let width = steps[i as usize];
                     let count = if width == 7 {
-                        n / (128 * per_group)
+                        n / (128 * counts[i as usize])
                     } else {
                         n / (64 << width)
                     };

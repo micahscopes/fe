@@ -252,13 +252,13 @@ fn nested_products() {
 // The setup invocation that publishes the GPU plan also determines
 // which specializations to export. Interpret only lane zero. Its root
 // table writes still need a full-size destination.
-fn selected_stages(setup: &Lowered) -> (u32, Vec<(u32, u32)>) {
+fn selected_stages(setup: &Lowered) -> (Vec<u32>, Vec<(u32, u32)>) {
     let n = 1 << 22;
     let mut state = StageState {
         buffers: BTreeMap::from([
             (0, vec![POISON]),
             (1, vec![POISON; n + 2]),
-            (2, vec![0xffff_fff5]),
+            (2, vec![0xffff_fff4]),
         ]),
         global_x: 0,
     };
@@ -266,19 +266,26 @@ fn selected_stages(setup: &Lowered) -> (u32, Vec<(u32, u32)>) {
         run_dispatch(&setup.module, setup.root, &mut state, 1).unwrap(),
         Dispatch::Completed
     );
-    let tiles = state.buffers[&1][0];
-    assert!(matches!(tiles, 1 | 2 | 4));
+    let mut packed = state.buffers[&1][0];
+    let mut tiles = Vec::new();
     let mut word = state.buffers[&1][n + 1];
     let mut stages = Vec::new();
     let mut start = 0;
     while word != 0 {
         let width = word & 7;
         assert!(matches!(width, 1 | 2 | 4 | 7));
+        if width == 7 {
+            let count = packed & 7;
+            assert!(matches!(count, 1 | 2 | 4));
+            tiles.push(count);
+            packed >>= 3;
+        }
         stages.push((start, width));
         word >>= 3;
         start += width;
     }
     assert_eq!(start, 22);
+    assert_eq!(packed, 0);
     (tiles, stages)
 }
 
@@ -341,7 +348,7 @@ fn check_positions<'db>(
     }
 }
 
-fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> (u32, Vec<(u32, u32)>) {
+fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> (Vec<u32>, Vec<(u32, u32)>) {
     let ingot = db.workspace().containing_ingot(db, url.clone()).unwrap();
     let diags = db.run_on_ingot(ingot);
     assert!(!diags.has_errors(db), "{}", diags.format_diags(db));
@@ -352,7 +359,7 @@ fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> (u32, Vec<(u32
     let top = ingot.root_mod(db);
     let setup = lower_function(db, find_func(db, top, "mixed22").unwrap()).unwrap();
     let (tiles, stages) = selected_stages(&setup);
-    println!("setup selected {tiles} tiles and stages {stages:?}");
+    println!("setup selected {tiles:?} tiles and stages {stages:?}");
     let output = common::out_dir().map(|dir| if repriced { dir.join("repriced") } else { dir });
     check_positions(db, top, &stages);
     let base: &[&str] = if repriced {
@@ -367,13 +374,18 @@ fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> (u32, Vec<(u32
     for &(start, width) in &stages {
         if width == 7 {
             let large = find_func(db, top, "large_round").unwrap();
-            let fixed =
-                fe_gpu::lower::lower_split_exchange_at(db, large, 22, tiles, 256, start).unwrap();
-            common::naga_roundtrip(&fixed).unwrap();
-            if let Some(dir) = output.as_ref() {
-                std::fs::create_dir_all(dir).unwrap();
-                let file = format!("placed-{tiles}-{start}.wgsl");
-                std::fs::write(dir.join(file), fixed).unwrap();
+            // Keep the logical cover fixed while pricing each legal
+            // workgroup size. The selected one is in this same family.
+            for count in [1, 2, 4] {
+                let fixed = fe_gpu::lower::lower_split_exchange_at(
+                    db, large, 22, count, 256, start,
+                ).unwrap();
+                common::naga_roundtrip(&fixed).unwrap();
+                if let Some(dir) = output.as_ref() {
+                    std::fs::create_dir_all(dir).unwrap();
+                    let file = format!("placed-{count}-{start}.wgsl");
+                    std::fs::write(dir.join(file), fixed).unwrap();
+                }
             }
         } else {
             entries.push((format!("pass{start:02}"), Some((start, 1u32 << width))));

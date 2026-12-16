@@ -22,8 +22,12 @@ for i, key in enumerate(order + order[::-1] + ["cuda"] * 2, 1):
         plan, = (line for line in err if line.startswith("mixed22 CTFE "))
         layout, = (line for line in err if line.startswith("mixed22 Fe selected "))
         widths = tuple(ast.literal_eval(plan.removeprefix("mixed22 CTFE ")))
-        tiles = int(layout.split()[3])
-        assert tiles in (1, 2, 4) and sum(widths) == 22
+        if "per pass " in layout:
+            tiles = tuple(ast.literal_eval(layout.split("per pass ")[1]))
+        else:
+            tiles = (int(layout.split()[3]),) * widths.count(7)
+        assert len(tiles) == widths.count(7) and sum(widths) == 22
+        assert all(type(t) is int and t in (1, 2, 4) for t in tiles)
         assert all(type(w) is int and w in (1, 2, 4, 7) for w in widths)
         plans.add((tiles, widths))
         for mode in (2, max(widths)):
