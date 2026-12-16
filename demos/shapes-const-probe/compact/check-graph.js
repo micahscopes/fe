@@ -39,10 +39,10 @@ async function checkGraph(bytes, receipt, exhaustive=false) {
             const stride=65536/2**width
             for (let d=start;d<start+width;d++) {
                 let lo=0, hi=16
-                if(name==='grid@measured'){
-                    // Fold four two-leaf factors on each axis from the left.
+                if(name==='grid@measured'||name==='axes@measured'){
+                    // Fold quartets on each axis from the left.
                     if(d%2){lo=d-1;hi=d+1}
-                    else if(d%8){lo=start;hi=d+2}
+                    else if(d!==start){lo=start;hi=d+2}
                 } else if(grouped) [lo,hi]=grouped[d]
                 else if (d!==0) {
                     while (d!==(lo+hi)/2) {

@@ -1486,14 +1486,14 @@ same test host for every program.
 
 ### Inspect the two-pass transform
 
-Select Four values per lane in the explorer. Each pass covers eight
+Select Square split (8 + 8) in the explorer. Each pass covers eight
 binary layers. Pick a butterfly to see its workgroup, lane and quartet,
 including the alternating scratch pages. The first pass applies the
 cross-factor weight on output. Layer nine reads the weighted value.
 The private plan cannot supply an intermediate snapshot. Select an
 exposed profile to request one.
 
-The generated browser host runs all eight profiles. The register plan
+The generated browser host runs all nine profiles. The square plan
 uses a fixed 8 + 8 split and chooses tile count using the recorded
 calibration in register-profile.json. Packaging checks the winning
 geometry and all three measured shader bodies up to temporary names.
@@ -1505,7 +1505,7 @@ and built Wasm to the independent replay and Lean certificate generator.
     node check-launch.mjs shapes_const_compact.wasm trace.json --exhaustive
     node launch-certificate.mjs shapes_const_compact.wasm trace.json > Replay.lean
 
-Exhaustive replay compares 19 fields per butterfly across 4,194,304
+Exhaustive replay compares 19 fields per butterfly across 4,718,592
 nodes. The certificate checks launch structure. Device output checks
 and deliberate shader mutations separately exercise numerical results.
 
@@ -1538,7 +1538,7 @@ run rotates eight variants through 36 timed rounds after warmup.
 Fe uses the forward sum medians rounded to ns. The reverse order
 confirms the ranking. The time from submission through readback shows
 no clear advantage. The external comparison runs the six specialized
-shaders. The published explorer retains its shared square shader.
+shaders. The explorer also retains its shared square shader.
 
 Run shapes_matrix with FE_GPU_OUT_DIR set, then in this directory run
 
@@ -1563,3 +1563,26 @@ For the recorded calibration pair only, append `calibration` after
 `axes` in the Python command. This additionally checks that the
 device family and forward medians match the Fe price table. Use the
 ordinary command for independent repeat measurements.
+
+### Inspect the selected pair
+
+Measured factor split opens on the private 10 + 6 plan. At layer ten
+the last register round writes the transposed and weighted intermediate.
+Follow an output to layer eleven. The next shader reads a column of the
+same buffer with a different lane assignment. The footer reports the
+physical workgroup and invocation. The four-port table shows the actual
+buffer or alternating workgroup page offsets in words.
+
+Fe chooses the ordered pair at compile time. The receipt encodes both
+depths, tile counts and digit width. The browser uses the generated plan
+for the pipeline slot, pass boundaries, group counts and publication.
+Packaging checks the receipt, price table and six calibrated shader
+bodies against axis-profile.json before including only the winning pair.
+The page reports recorded AMD RDNA 3 prices. It verifies results locally
+on three inputs without recalibrating the user's device.
+
+The launch certificate checks the captured calls against the display
+and the selected split against the three recorded medians. Its
+completeness claim covers two private passes of whole two-bit digits
+under the ten-bit axis bound. Tile counts are fixed per split. A
+first-layer reader still requires a different profile.

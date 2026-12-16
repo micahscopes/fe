@@ -109,7 +109,7 @@ async function runProfiles(assets,options) {
         let pending=fe.pipeline_batch()>>>0
         const sources=[assets.base,assets.cached,assets.winner,assets.tile,
             assets.active_private,assets.active_private_round,assets.active_visible,assets.active_visible_round,
-            assets.register_setup,assets.register_round]
+            assets.register_setup,assets.register_round,assets.axis_setup,assets.axis_first,assets.axis_second]
         const compiled=[], requests=[]
         if(!pending||words.length!==3*sources.length)throw Error('Incomplete pipeline batch.')
         for(let i=0;i<words.length;i+=3){
@@ -155,8 +155,8 @@ async function runProfiles(assets,options) {
         let failed
         async function run({command,n,setupGroups,count,option,base,product}){
             const pair=product?0:fe.shader_pair(command)>>>0
-            const pipelines=product?[product.pipeline]:compiled.slice(2*pair,2*pair+2)
-            if(!product&&pipelines.length!==2)throw Error('Unknown shader pair.')
+            const pipelines=product?[product.pipeline]:compiled.slice(2*pair,2*pair+(pair===5?3:2))
+            if(!product&&pipelines.length!==(pair===5?3:2))throw Error('Unknown shader pair.')
             const size=n*4, arena=[]
             try {
                 await performProfile({command,n,setupGroups,count,option,base,pipelines,size,arena,product})
@@ -187,6 +187,7 @@ async function runProfiles(assets,options) {
             const buffers=[first,second]
             words=[]
             if(product)fe.product_groups()
+            else if(pipelines.length===3)fe.axis_groups()
             else fe.bind_groups()
             const handles=new Map()
             for(let pc=0;pc<words.length;){
@@ -194,21 +195,22 @@ async function runProfiles(assets,options) {
                 pc+=4
                 const ids=words.slice(pc,pc+count)
                 pc+=count
-                if(handles.has(slot)||slot>6||pipe>1||layout>1||
+                if(handles.has(slot)||slot>8||pipe>=pipelines.length||layout>1||
                    count!==(layout?1:3)||ids.length!==count||
                    ids.some(i=>i>=5)||new Set(ids).size!==count)
                     throw Error('Invalid binding record.')
                 const resources=ids.map(i=>arena[i])
                 const [a,b,c]=resources
                 // Check the binding contract before handing the descriptor to WebGPU.
-                const valid=layout ? slot===4+pipe&&a===status :
+                const valid=pipe===2 ? (layout ? slot===8&&a===status :
+                    slot===7&&a===second&&b===first&&c===params) : layout ? slot===4+pipe&&a===status :
                     slot===6 ? pipe===0&&a===first&&b===params&&c===config :
                     slot<4&&pipe===(slot>>1)&&a===buffers[slot%2]&&buffers.includes(b)&&c===params
                 if(!valid)throw Error('Wrong binding role.')
                 handles.set(slot,bind(pipelines[pipe],layout,resources))
             }
-            if(product ? handles.size!==2||!handles.has(0)||!handles.has(4) : handles.size!==7)throw Error('Incomplete bindings.')
-            const flags=[handles.get(4),handles.get(5)]
+            if(product ? handles.size!==2||!handles.has(0)||!handles.has(4) : handles.size!==(pipelines.length===3?9:7))throw Error('Incomplete bindings.')
+            const flags=[handles.get(4),handles.get(5),handles.get(8)]
             // One in-flight request per buffer set. Copy guards and status
             // before releasing any readback, even on a private transition.
             async function launch(id,group,extent,destination,vector,publication) {
@@ -384,11 +386,11 @@ async function runProfiles(assets,options) {
                 }
                 if(action!==2||words.length<10)throw Error('Fe rejected the GPU schedule.')
                 const [vector,upload,start,width,id,extent,src,dst,radix,publish]=words
-                if(src>1||dst!==1-src||id>1||!extent||upload>1||publish>2)
+                if(src>1||dst!==1-src||id>=pipelines.length||(id===2&&src!==1)||!extent||upload>1||publish>2)
                     throw Error('Malformed launch descriptor.')
                 writeBatch(words.slice(10),{vector,upload,start,src,radix})
                 if(!vector)steps.push(width)
-                previous=await launch(id,handles.get(2*id+src),extent,dst,vector,publish)
+                previous=await launch(id,handles.get(id===2?7:2*id+src),extent,dst,vector,publish)
             }
             if(failed)return
             if(steps.length!==count)throw Error('Incomplete profile.')

@@ -220,6 +220,17 @@ pub fn bindings(_ product: bool) uses (log: mut Log) {
     })
 }
 
+// The second axis can only consume the first pass's private buffer.
+pub fn second_axis() uses (log: mut Log) {
+    let _ = gpu::createBindGroup(7, GroupDescriptor {
+        pipeline: 2, layout: 0, count: 3,
+        entries: [Buffer { slot: FIRST+1 }, Buffer { slot: FIRST }, Buffer { slot: PARAMS }],
+    })
+    let _ = gpu::createBindGroup(8, GroupDescriptor {
+        pipeline: 2, layout: 1, count: 1, entries: [Buffer { slot: STATUS }; 3],
+    })
+}
+
 fn scalar(_ slot: u32, _ offset: u32, _ value: u32) uses (log: mut Log) {
     gpu::writeBuffer(Buffer { slot }, offset, Payload { bytes: 4, value })
 }

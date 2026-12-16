@@ -22,7 +22,8 @@ const checkPreview = async html=>{
  const prior=[el('[aria-current]').textContent,el('input').value]
  el('select').value=opt.value;el('select').dispatchEvent(new Event('change'))
  if(el('[aria-current]').textContent!==prior[0]||el('input').value!==prior[1])throw Error('cursor moved')
- const grid=opt.value==='grid@measured'
+ const axes=opt.value==='axes@measured'
+ const grid=axes||opt.value==='grid@measured'
  const grouped=opt.value.startsWith('groups@')
  const replay=opt.dataset.entry==='rtx_replay'
  if(replay && (!el('.note').textContent.includes('selected the bush') ||
@@ -49,7 +50,7 @@ const checkPreview = async html=>{
  panel.open=true
  const row=el('tr[aria-current]')
  if(doc.querySelectorAll('article details tbody tr').length!==(grid||replay?3:grouped?2:4)||
-    !el('#status').textContent.startsWith(row.cells[1].textContent+' layers'))throw Error('wrong comparison')
+    !el('#status').textContent.startsWith(row.cells[axes?0:1].textContent+' layers'))throw Error('wrong comparison')
  const expected=grid?2:replay?3:opt.value.includes('exposed')?(grouped||opt.value.startsWith('cached')?4:9):(grouped||opt.value.startsWith('cached')?3:8)
  if(doc.querySelectorAll('.pass').length!==expected)throw Error('passes '+el('#status').textContent)
  const before=el('article').innerHTML
@@ -109,22 +110,24 @@ const checkPreview = async html=>{
    for(let round=0;round<width;round++,layer++){
     buttons()[layer].click()
     if(!!el('.exchange')!==(width===7))throw Error('wrong exchange visibility')
-    if(width===8){
-     const p=layer>>3, r=round>>1, stride=4**r
+    if(widths.length===2){
+     const p=+(layer>=widths[0]), r=round>>1, stride=4**r
+     const size=2**width, cols=65536/size, lanes=size/4
+     const tiles=1024/size
      // Reconstruct the high unprocessed row and low transformed
      // frequency directly from the natural-order butterfly index.
-     const col=p?index%256:Math.floor(index/2**round)%256
-     const row=p?Math.floor(index/256):Math.floor(index/2**(8+round))*2**round+index%2**round
-     const lane=Math.floor(row/2**round)%(64/stride)*stride+row%stride
+     const col=p?index%cols:Math.floor(index/2**round)%cols
+     const row=p?Math.floor(index/cols):Math.floor(index/(cols*2**round))*2**round+index%2**round
+     const lane=Math.floor(row/2**round)%(lanes/stride)*stride+row%stride
      const text=el('footer').textContent
-     if(!text.includes('Workgroup '+Math.floor(col/4)+' · Lane '+(lane*4+col%4)+' · Column '+col))
+     if(!text.includes('Workgroup '+Math.floor(col/tiles)+' · Lane '+(lane*tiles+col%tiles)+' · Column '+col))
         throw Error('wrong quartet placement '+layer+' '+index+' '+text)
      const lines=doc.querySelectorAll('.grid-map tbody tr')
      if(lines.length!==4)throw Error('missing register ports')
      for(let port=0;port<4;port++){
-      const offset=lane+64*port, base=256*(col%4)
-      const read=r?base+offset+((r-1)%2)*1024:256*offset+col
-      const write=r===3?(p?256*offset+col:256*col+offset):
+      const offset=lane+lanes*port, base=size*(col%tiles)
+      const read=r?base+offset+((r-1)%2)*1024:cols*offset+col
+      const write=r+1===width/2?(p?cols*offset+col:size*col+offset):
           base+(r%2)*1024+(lane-lane%stride)*4+lane%stride+port*stride
       if([...lines[port].cells].map(c=>+c.textContent).join()!==[port,read,write].join())
           throw Error('register route '+layer+' '+index+' '+port)
@@ -221,9 +224,11 @@ async function checkRefusal(html){
         // The grid setup and its two passes must reject a wrong output port.
         ['grid-route','] = digit3[1];','] = digit3[2];',112,'Output mismatch'],
         ['grid-status','var digit3: array<u32, 4>;', 'atomicStore(&failed[tile_index], 50u); var digit3: array<u32, 4>;',111],
-        ['product-price','assets.product.index)', 'assets.product.index+1)',116,'Stale product profile'],
-        ['product-write','fe.product_uploads()', 'fe.product_uploads();words[7]=0',116,'Invalid upload record'],
-        ['product-result','const checked=(product?', 'if(product)new Uint8Array(fe.memory.buffer,ptr,bytes)[0]^=1;const checked=(product?',117,'Output mismatch at slot 0'],
+        ['axis-swapped','assets.axis_first,assets.axis_second','assets.axis_second,assets.axis_first',118,'GPU pass failed'],
+        ['axis-binding','else if(pipelines.length===3)fe.axis_groups()','else if(pipelines.length===3){fe.axis_groups();words[words.length-8]=3}',116,'binding'],
+        ['product-price','assets.product.index)', 'assets.product.index+1)',123,'Stale product profile'],
+        ['product-write','fe.product_uploads()', 'fe.product_uploads();words[7]=0',123,'Invalid upload record'],
+        ['product-result','const checked=(product?', 'if(product)new Uint8Array(fe.memory.buffer,ptr,bytes)[0]^=1;const checked=(product?',124,'Output mismatch at slot 0'],
         ['stale','schedule=previous.value','schedule=previous.value^1',1]
     ]
     const results=[]
@@ -283,7 +288,7 @@ async function tracePreview(html) {
                 const [inputSlot,outputSlot,tableSlot]=bound.get(group)
                 const expectedWrites=[]
                 if(product)expectedWrites.push([3,0,size,null],[2,0,size,null],[4,size,4,guard])
-                else if(tableSlot===config)expectedWrites.push([1,0,4,(option.value.startsWith('groups@')||option.value==='grid@measured')?0xfffffff6:command],[2,0,4,guard])
+                else if(tableSlot===config)expectedWrites.push([1,0,4,(option.value.startsWith('groups@')||option.value==='grid@measured'||option.value==='axes@measured')?0xfffffff6:command],[2,0,4,guard])
                 else{
                     const prior=trace.length%count
                     if(!prior)expectedWrites.push([arena.indexOf(inputSlot),0,size,null],[3,size,4,guard],[4,size,4,guard])
@@ -301,9 +306,10 @@ async function tracePreview(html) {
             }
             if(liveBuffers.size>12)throw Error('arena budget exceeded')
             const buffers=[first,second]`)
-    inject('const flags=[handles.get(4),handles.get(5)]',`const flags=[handles.get(4),handles.get(5)]
+    inject('const flags=[handles.get(4),handles.get(5),handles.get(8)]',`const flags=[handles.get(4),handles.get(5),handles.get(8)]
             const expectedGroups=[[first,second,params],[second,first,params],
                 [first,second,params],[second,first,params],[status],[status],[first,params,config]]
+            if(pipelines.length===3)expectedGroups.push([second,first,params],[status])
             expectedGroups.forEach((expected,key)=>{
                 if(product&&key!==0&&key!==4)return
                 const actual=bound.get(handles.get(key))
@@ -360,11 +366,13 @@ async function tracePreview(html) {
                         if(vector!==Math.floor(trace.length/count))throw Error('wrong verification input')
                         const controls=writes.get(table)
                         const kernel=pipelines.indexOf(used)
-                        const radix=kernel===1?0:controls.get(size+4)
+                        const radix=kernel>0?0:controls.get(size+4)
                         if(bytes!==(publication?size:0))throw Error('wrong readback size')
-                        trace.push([controls.get(0),kernel===1?(option.value==='grid@measured'?8:7):Math.log2(radix),
+                        const axisWidth=option.value==='axes@measured'?
+                            2*(sources[compiled.indexOf(used)].match(/digit\\d+ = \\w+_round/g)||[]).length:0
+                        trace.push([controls.get(0),axisWidth|| (kernel===1?(option.value==='grid@measured'?8:7):Math.log2(radix)),
                             kernel,groupsX,buffers.indexOf(src),buffers.indexOf(dst),radix,publication])
-                    }else if(table!==config || writes.get(table).get(0)!==((option.value.startsWith('groups@')||option.value==='grid@measured')?0xfffffff6:command) ||
+                    }else if(table!==config || writes.get(table).get(0)!==((option.value.startsWith('groups@')||option.value==='grid@measured'||option.value==='axes@measured')?0xfffffff6:command) ||
                               groupsX!==512 || used!==pipelines[0]) throw Error('bad setup')
                     return {fault,sentinel,value}`)
     inject('return {draw,setup}', 'if(peak!==width||liveTickets.size||liveBuffers.size)throw Error("bad overlap");window.completed={setup,traces};return {draw,setup}')
@@ -479,7 +487,7 @@ async function checkCompilation(html){
                 if(frame.contentWindow.atDestroy!==undefined)break
             }
             const w=frame.contentWindow, doc=frame.contentDocument
-            if(w.atDestroy!=='9,8,7,6,5,4,3,2,1,0'||!!w.sent===reject||
+            if(w.atDestroy!=='12,11,10,9,8,7,6,5,4,3,2,1,0'||!!w.sent===reject||
                 (reject?!doc.querySelector('#status').textContent.includes('ordered rejection'):!doc.querySelector('footer')))
                 throw Error('pipeline retirement '+w.atDestroy+' '+doc.querySelector('#status').textContent)
             results.push([reject,w.atDestroy,!!w.sent])
@@ -501,10 +509,10 @@ async function checkDevice(html){
         ['loss','host.GPUDevice_get_lost(device).then','window.lose=info=>{loss=Error("WebGPU device lost. "+info.message)};host.GPUDevice_get_lost(device).then',
             '123456',1,'WebGPU device lost. test'],
         ['validation','const error=await host.GPUDevice_popErrorScope(device)','await host.GPUDevice_popErrorScope(device);const error=Error("validation failed")',
-            '123456',117,'validation failed'],
+            '123456',124,'validation failed'],
         ['cleanup','const error=await host.GPUDevice_popErrorScope(device)','await host.GPUDevice_popErrorScope(device);throw Error("cleanup")',
             '123456',0,'primary'],
-        ['success','let released=false','let released=false','123456',117,'']
+        ['success','let released=false','let released=false','123456',124,'']
     ]
     const results=[]
     for(const [name,original,mutation,sequence,submits,message] of cases){
@@ -547,7 +555,7 @@ async function checkRelease(html) {
     for(const [name,count,needle,change] of [
         ['partial',3,'arena.push(host.GPUDevice_createBuffer','if(slot===3)throw Error("partial");arena.push(host.GPUDevice_createBuffer'],
         ['readback',6,'await host.GPUBuffer_mapAsync(read,mode,offset,length)','throw Error("readback")'],
-        ['complete',54,'const jobs=[]','const jobs=[]']
+        ['complete',60,'const jobs=[]','const jobs=[]']
     ]){
         const frame=document.createElement('iframe')
         try{
@@ -588,11 +596,11 @@ async function checkCatalogHost(html){
         }
         const hits=frame.contentWindow.hits
         if(!frame.contentDocument.querySelector('footer')||Object.keys(hits).length!==36||
-           hits.GPUBufferDescriptor_make_size_usage!==54||hits.GPUComputePipelineDescriptor_make_layout_compute!==11||
+           hits.GPUBufferDescriptor_make_size_usage!==60||hits.GPUComputePipelineDescriptor_make_layout_compute!==14||
            hits.Navigator_get_gpu!==1||hits.GPUDevice_get_lost!==1||
-           hits.GPUBuffer_get_size!==552||!hits.GPUDevice_get_queue||
-           hits.GPUQueue_submit!==117||hits.GPUComputePassEncoder_dispatchWorkgroups!==117||
-           hits.GPUCommandEncoder_copyBufferToBuffer!==276||hits.GPUBuffer_destroy!==54||
+           hits.GPUBuffer_get_size!==588||!hits.GPUDevice_get_queue||
+           hits.GPUQueue_submit!==124||hits.GPUComputePassEncoder_dispatchWorkgroups!==124||
+           hits.GPUCommandEncoder_copyBufferToBuffer!==294||hits.GPUBuffer_destroy!==60||
            hits.GPUDevice_destroy!==1)throw Error('Incomplete generated host replay')
         return hits
     } finally {frame.remove()}

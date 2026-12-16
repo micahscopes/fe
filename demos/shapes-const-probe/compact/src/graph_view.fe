@@ -4,7 +4,7 @@ use std::wasm::{Log, log_u64}
 use ingot::{leading_op, digit_slot, graph_value, WINNER, NativePlan, PRICE_B, PRICE_L, PRICE_R}
 use ingot::{COOPERATIVE_PLAN, COOPERATIVE_EXPOSED_PLAN, MEASURED_PLAN, EXPOSED_PLAN}
 use core::num::IntDowncast
-use ingot::{GRID_ID, GRID_NAME, GRID, GRID_PRICES}
+use ingot::{GRID_ID, GRID_NAME, GRID, GRID_PRICES, AXIS_ID, AXIS_NAME, AXIS_INDEX, AXIS_NS, AXES}
 use ingot::{GROUP_PRIVATE_NAME, GROUP_VISIBLE_NAME, GROUP_PRIVATE_ID, GROUP_VISIBLE_ID, ACTIVE_PLAN, ACTIVE_FIRST}
 use ingot::{CACHED_PRIVATE_NAME, CACHED_VISIBLE_NAME, LOCAL_PRIVATE_NAME, LOCAL_VISIBLE_NAME, RTX_REPLAY_NAME}
 
@@ -176,44 +176,48 @@ fn exchange_view(_ d: u32, _ step: u32, _ local: u32, _ tile: u32, _ tiles: u32,
 
 // In each quartet the first two pairs differ in input branch.
 // The next two differ in the low bit of the output digit.
-fn grid_lane(_ d: u32, _ local: u32) -> u32 {
-    let stride: u32 = 1 << (d%8- d%2)
-    if d%2 == 0 { local%64 }
+fn grid_lane(_ step: u32, _ local: u32, _ lanes: u32) -> u32 {
+    let stride: u32 = 1 << (step-step%2)
+    if step%2 == 0 { local%lanes }
     else { local/(2*stride)*stride + local%stride }
 }
 
-fn grid_view(_ d: u32, _ column: u32, _ local: u32) uses (log: mut Log) {
-    let lane = grid_lane(d,local)
-    let round = (d%8)/2
+fn grid_view(_ step: u32, _ first: bool, _ column: u32, _ local: u32,
+    _ grid: parallel_plan::exchange::RegisterGrid) uses (log: mut Log) {
+    let size: u32 = 1 << (grid.rounds*grid.digit_bits)
+    let columns: u32 = 65536/size
+    let lanes = size/4
+    let lane = grid_lane(step,local,lanes)
+    let round = step/2
     let stride: u32 = 1 << (2*round)
-    let base = 256*(column%GRID.tiles)
-    let page = 256*GRID.tiles
+    let base = size*(column%grid.tiles)
+    let page = size*grid.tiles
     emit(b"<div class='registers grid-map'><strong>Register round ")
     decimal(round+1)
     emit(b" of ")
-    decimal(GRID.rounds)
+    decimal(grid.rounds)
     emit(b"</strong><p>These four values stay together for two layers. ")
-    if d%2 == 0 {
+    if step%2 == 0 {
         emit(b"This butterfly combines inputs ")
-        decimal(local/64)
+        decimal(local/lanes)
         emit(b" and ")
-        decimal(local/64+2)
+        decimal(local/lanes+2)
         emit(b".")
     } else if local/stride%2 == 0 { emit(b"This butterfly combines the two sums.") }
     else { emit(b"This butterfly combines the differences with a quarter turn.") }
-    if d == 8 { emit(b" These input weights were applied by the previous pass before its transpose.") }
+    if !first && step == 0 { emit(b" These input weights were applied by the previous pass before its transpose.") }
     emit(b"</p><table><thead><tr><th>Port</th><th>")
     if round == 0 { emit(b"Buffer read") } else { emit(b"Scratch read") }
     emit(b"</th><th>")
-    if round == 3 { emit(b"Buffer write") } else { emit(b"Scratch write") }
+    if round+1 == grid.rounds { emit(b"Buffer write") } else { emit(b"Scratch write") }
     emit(b"</th></tr></thead><tbody>")
     var k: u32 = 0
     while k < 4 {
-        let row = lane + 64*k
-        let src = if round == 0 { column + 256*row } else { base + row + ((round-1)%2)*page }
-        let dst = if round < 3 {
+        let row = lane + lanes*k
+        let src = if round == 0 { column + columns*row } else { base + row + ((round-1)%2)*page }
+        let dst = if round+1 < grid.rounds {
             base + (round%2)*page + lane/stride*(4*stride) + lane%stride + k*stride
-        } else if d < 8 { 256*column + row } else { 256*row + column }
+        } else if first { size*column + row } else { columns*row + column }
         emit(b"<tr><td>")
         decimal(k)
         emit(b"</td><td>")
@@ -224,8 +228,8 @@ fn grid_view(_ d: u32, _ column: u32, _ local: u32) uses (log: mut Log) {
         k += 1
     }
     emit(b"</tbody></table><p>")
-    if round < 3 { emit(b"The next round reads these slots after a workgroup barrier.") }
-    else if d < 8 { emit(b"Each output is weighted by its row times its column in the root exponent, then transposed.") }
+    if round+1 < grid.rounds { emit(b"The next round reads these slots after a workgroup barrier.") }
+    else if first { emit(b"Each output is weighted by its row times its column in the root exponent, then transposed.") }
     else { emit(b"These are final frequencies in natural order.") }
     emit(b"</p></div>")
 }
@@ -286,11 +290,14 @@ pub fn render(_ command: u32, _ schedule: u32, _ d: u32, _ i: u32) -> u32 uses (
     decimal(d+1)
     let region = graph_value(command, schedule, d, i, 9)
     let local = graph_value(command, schedule, d, i, 10)
-    if command == GRID_ID {
+    let register = command == GRID_ID || command == AXIS_ID
+    let grid = if command != AXIS_ID { GRID } else if pass == 0 { AXES.first } else { AXES.second }
+    let step = d-graph_value(command,schedule,d,i,7)
+    if register {
         emit(b" &middot; Workgroup ")
-        decimal(region / GRID.tiles)
+        decimal(region / grid.tiles)
         emit(b" &middot; Lane ")
-        decimal(grid_lane(d,local)*GRID.tiles+region%GRID.tiles)
+        decimal(grid_lane(step,local,(1 << width)/4)*grid.tiles+region%grid.tiles)
         emit(b" &middot; Column ")
         decimal(region)
     } else if width == 7 {
@@ -327,7 +334,7 @@ pub fn render(_ command: u32, _ schedule: u32, _ d: u32, _ i: u32) -> u32 uses (
     if registers_at(command,schedule,d,i) {
         register_view(d, graph_value(command,schedule,d,i,10))
     }
-    if command == GRID_ID { grid_view(d,region,local) }
+    if register { grid_view(step,pass == 0,region,local,grid) }
     nesting(command,schedule,d,i)
     compare(command)
     0
@@ -399,7 +406,8 @@ pub fn page() -> u32 uses (log: mut Log) {
     emit(b"<h1>Follow a butterfly</h1>")
     emit(b"<p>Explore a 65,536-point number-theoretic transform. Each butterfly combines two weighted inputs into a sum and a difference.</p>")
     emit(b"<form hidden><label>Execution<select id='profile'>")
-    option(GRID_NAME, b"grid@measured", b"Four values per lane")
+    option(AXIS_NAME, b"axes@measured", b"Measured factor split")
+    option(GRID_NAME, b"grid@measured", b"Square split (8 + 8)")
     option(GROUP_PRIVATE_NAME, b"groups@measured", b"Active lanes")
     option(GROUP_VISIBLE_NAME, b"groups@exposed", b"Active lanes + snapshot")
     option(CACHED_PRIVATE_NAME, b"cached@measured", b"Cooperative")
@@ -415,7 +423,7 @@ pub fn page() -> u32 uses (log: mut Log) {
     emit(b"<aside>Use Left, Right, Home or End on a layer, or follow an input or output to its neighbor. Slot numbers start at zero. The exponent on each input gives the power of the transform root used as its weight.</aside>")
     product_panel()
     emit(b"</main>")
-    8
+    9
 }
 
 // Read the selected cover and its price from the same CTFE result.
@@ -447,6 +455,28 @@ fn row<const N: usize>(_ label: [u8; N], _ plan: NativePlan, _ encoding: u32, _ 
 }
 
 fn compare(_ command: u32) uses (log: mut Log) {
+    if command == AXIS_ID {
+        emit(b"<details><summary>How Fe chose the split</summary>")
+        emit(b"<p>Each pass transforms one axis. The first also weights and transposes its outputs, so reversing the factors changes the cost. Fe compares whole transforms measured on AMD RDNA 3. These times exclude transfers.</p>")
+        emit(b"<table><thead><tr><th>Layers</th><th>Factors</th><th>GPU time (ns)</th></tr></thead><tbody>")
+        for i in 0..3 {
+            let cut: u32 = [6,8,10][i]
+            if i == AXIS_INDEX { emit(b"<tr aria-current='true'>") } else { emit(b"<tr>") }
+            emit(b"<th>")
+            decimal(cut)
+            emit(b" + ")
+            decimal(16-cut)
+            emit(b"</th><td>")
+            decimal(1 << cut)
+            emit(b" &times; ")
+            decimal(1 << (16-cut))
+            emit(b"</td><td>")
+            decimal(AXIS_NS[i])
+            emit(b"</td></tr>")
+        }
+        emit(b"</tbody></table></details>")
+        return
+    }
     if command == GRID_ID {
         emit(b"<details><summary>How Fe chose the workgroup size</summary>")
         emit(b"<p>Two 256-point factors fix the pass boundaries. Fe chooses how many columns to run together using GPU times measured on AMD RDNA 3. A snapshot requires a different schedule.</p>")

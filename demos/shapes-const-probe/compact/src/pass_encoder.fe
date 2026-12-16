@@ -5,7 +5,7 @@ use std::wasm::{Log, log_u64}
 
 // Slots refer only to the capabilities supplied for one launch.
 fn valid_pass(_ pipeline: u32, _ extent: u32) -> bool {
-    pipeline <= 1 && extent > 0 && extent <= 512
+    (pipeline <= 1 && extent > 0 && extent <= 512) || (pipeline == 2 && extent == ingot::AXES.second.groups)
 }
 
 pub fn encode(_ pipeline: u32, _ extent: u32) -> u32 uses (log: mut Log) {
@@ -70,6 +70,7 @@ pub fn record(_ pipeline: u32, _ extent: u32, _ destination: u32, _ publication:
     uses (log: mut Log) {
     if !valid_pass(pipeline, extent) || !ingot::buffer_bridge::valid_readback(destination, publication)
         || (publication == 3 && (pipeline != 0 || extent != (ingot::PRODUCT_WORDS/16+63)/64))
+        || (pipeline == 2 && (destination != 0 || publication != 2))
         || (destination == 2 && pipeline != 0) { return 1 }
     commands::createCommandEncoder()
     commands::clearBuffer(ingot::buffer_bridge::status_buffer())
