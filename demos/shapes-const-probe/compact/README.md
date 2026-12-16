@@ -824,3 +824,29 @@ all legal workgroup starts for three shapes. At 22 layers it samples
 endpoints, single bits and their complements. The Lean browser and
 register certificates cover placement and the leading private region.
 They do not prove this new workgroup arithmetic.
+
+### Recalibrating placement after packing the masks
+
+On the RTX 5090, repeat both sweep orders above with the packed kernels.
+Rotate the first three paths in the order 72724,27724,7744 then
+27724,7744,72724 then 7744,72724,27724. Use
+`sweep22.py DIRECTORY --holdout --fe` to regenerate OBSERVED22.
+Only the two training runs supply prices. All 92 training and nine
+holdout executions checked the full dense output before timing.
+
+| Widths | Training GPU µs | Holdout GPU µs | Holdout host ms |
+| --- | ---: | ---: | ---: |
+| 72724 | 389.632 | 376.016 | 5.138 |
+| 27724 | 395.520 | 382.800 | 5.002 |
+| 7744 | 408.480 | 399.024 | 5.122 |
+
+Moving the first workgroup pass ahead of the first pair wins in all
+three holdout positions, saving 1.77% on device. Host latency increased.
+The arithmetic, pass count and set of widths stayed fixed.
+
+Rebuilding from the new prices and running native-reverse and native
+confirmed that Fe emitted 72724. Across 20 timed 4M transforms the
+median was 376.368 µs GPU and 5.489 ms host. The corresponding sppark
+CUDA NN runs measured 61.872 µs GPU and 7.025 ms host. The GPU gap is
+6.08×. The host numbers include each harness's own transfer and
+synchronization costs and cannot isolate kernel performance.
