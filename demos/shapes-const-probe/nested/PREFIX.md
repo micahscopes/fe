@@ -123,9 +123,82 @@ enumerates 81 paths per client. It uses direct insertion for the
 transform and block endpoints for scan.
 
 Run the fe-gpu shapes_matrix prefix_exchange test with FE_GPU_OUT_DIR
-set to an output directory. It checks all four shaders through Naga and
+set to an output directory. It checks all ten shaders through Naga and
 Vulkan. For WebGPU load ../compact/check-tile.js and check-prefix.js
 then call checkLayouts with the text of moving_round.wgsl and
 moving_ntt.wgsl. The independent transform oracle evaluates the
 polynomial by Horner's rule. Each kernel passed 131 workgroups on
 AMD RDNA 3, covering 16,768 output words and two short-binding cases.
+
+## Separating layout from literal placement
+
+The original moving_ntt reads four fields by indexing one CTFE constant.
+local_ntt names the same constant once before the first checked operation.
+table_ntt passes it to a helper. packed_ntt stores each pair of F17 factors
+and each pair of successor addresses in four bytes of a single word.
+The packer checks the range of every field at compile time. fixed_ntt
+uses the same packing with an identity layout throughout. For scan the
+packed format uses two bytes per word. fixed_round keeps adjacent owners.
+
+From this directory, after emitting the ten shaders with prefix_exchange,
+generate two async functions for a Chromium page with WebGPU timestamps.
+
+```sh
+node time-layout.mjs "$FE_GPU_OUT_DIR" 1024 forward > forward.js
+node time-layout.mjs "$FE_GPU_OUT_DIR" 1024 reverse > reverse.js
+```
+
+Evaluate each function with DevTools and save its returned object as
+forward.json or reverse.json. Run
+`python3 layout-report.py forward.json reverse.json`. The report checks
+adapter family, shader hashes, group count and exact sample order before
+pooling the two runs. Each run warms up twice and rotates eight kernels
+over 16 blocks, reversing neighboring kernels on alternate blocks.
+Every dispatch checks all 131,072 outputs against an independent oracle,
+an extra sentinel and a fault word. The host uses the generated WebGPU
+bindings plus direct timestamp instrumentation.
+
+GPU timestamps cover a single compute pass of 1,024 workgroups. Each
+workgroup runs eight independent size-16 transforms or four affine scans.
+Host time starts at input upload after queuing the sentinel writes and
+ends when the readback maps. This includes query resolution and readback,
+excluding pipeline setup and CPU verification.
+
+### AMD RDNA 3, Chromium WebGPU
+
+With the same Fe source at 7001bc3231 and 1905f70779, the four
+projections initially materialized four 128-word literals. Sharing
+the literal left one initialization after three checked operations.
+Moving the pure initialization to function entry recovered the speed
+of the explicitly named Fe table. No fault check was removed.
+
+To run all three versions together, append two directories to each
+time-layout.mjs command above, first the original and then a sharing-only
+export. To reproduce that intermediate control in 1905f70779, disable
+the branch that pushes the first initializer to entry in
+crates/gpu/src/simplify/tables.rs, retaining duplicate elimination and
+renumbering. Omit the test assertion about initialization preceding the
+first fault for this control. Each of four variants now runs in eight
+blocks per direction. The two earlier exports supply moving_ntt.wgsl
+unchanged. The other two kernels come from the current export.
+
+| Same-session variant | Forward µs | Reverse µs | Pooled µs | Upload to mapped readback ms |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 16932.191 | 16578.367 | 16675.529 | 19.85 |
+| Shared at first use | 3816.080 | 4239.695 | 3816.080 | 7.15 |
+| Shared at entry | 79.749 | 79.749 | 79.749 | 4.60 |
+| Explicit Fe local | 80.210 | 79.769 | 79.890 | 4.10 |
+
+In the eight-kernel run, only moving_ntt changed shader bytes between
+the original and final versions. The final pooled GPU medians in µs were
+80.030 for moving_ntt, 80.150 for local_ntt, 80.531 for table_ntt,
+77.686 for packed_ntt and 77.585 for fixed_ntt. For scan they were
+48.511 for moving_round, 48.251 for packed_round and 48.451 for
+fixed_round. The moving and fixed packed layouts have very similar
+timings. Both use the same workgroup exchanges even for cheap logical
+routes. This does not validate the abstract routing prices as time
+estimates. A useful next test changes the transport for local reads.
+
+These results apply to batched small transforms on this adapter.
+The shader text and timings do not identify the driver's machine-level
+mechanism. See the compact experiment for a separate large transform.

@@ -1059,3 +1059,31 @@ before timing. GPU timestamps cover the whole five-dispatch transform.
 Host timing excludes input construction, pipeline creation and result
 verification. The difference is small and specific to this device
 and schedule. This experiment does not select a new browser default.
+
+### Replaying the 4M schedule after literal sharing
+
+The small F17 case in ../nested/PREFIX.md changed dramatically with
+literal sharing and early initialization. To check the effect on the
+larger application, repeat the basis8 export above with the new
+shapes_matrix shaders as SRC, targeting hoist-basis8 with the same
+Wasm planner. Use the same route_probe and spv_probe runner.
+
+```sh
+set -eu
+i=0
+for mode in basis8 hoist-basis8 hoist-basis8 basis8; do
+    i=$((i+1))
+    base="$OUT/late-$i-$mode"
+    gpu-run --timeout 100 "$RUNNER" "$OUT/$mode" native poll placed-auto fe >"$base.log" 2>"$base.err"
+done
+python3 route_report.py "$OUT" late
+```
+
+The original basis8 export predates intervening Fe client changes.
+This comparison checks the resulting application across revisions.
+All six validated SPIR-V module fingerprints agreed in all four runs.
+Both schedules checked every output before timing. The RTX 5090
+five-dispatch medians over two blocks of ten timed transforms were
+205.600 µs before and 205.680 µs after, with 12.698 and 12.724 ms
+respectively from upload through mapped readback. There is no evidence
+of a speedup for the large transform.

@@ -3,14 +3,17 @@
 import {readFileSync} from 'node:fs'
 import {join} from 'node:path'
 import {createHash} from 'node:crypto'
-const [dir, size='1024', order='forward']=process.argv.slice(2)
+const [dir, size='1024', order='forward', original, shared]=process.argv.slice(2)
 const groups=Number(size)
 if(!Number.isInteger(groups)||groups<1||groups>8192||!['forward','reverse'].includes(order))
     throw Error('Expected 1..8192 groups and forward or reverse')
-const names=['moving_ntt','local_ntt','table_ntt','packed_ntt','fixed_ntt','moving_round','packed_round','fixed_round']
+if(Boolean(original)!==Boolean(shared))throw Error('Supply both comparison directories')
+const names=original?['original_ntt','shared_ntt','moving_ntt','local_ntt']:['moving_ntt','local_ntt','table_ntt','packed_ntt','fixed_ntt','moving_round','packed_round','fixed_round']
 const shaders=names.map(name=>{
-    const code=readFileSync(join(dir,name+'.wgsl'),'utf8')
-    if(!code.includes('fn '+name+'('))throw Error('Mismatched shader '+name)
+    const comparison={original_ntt:original,shared_ntt:shared}[name]
+    const entry=comparison?'moving_ntt':name
+    const code=readFileSync(join(comparison||dir,entry+'.wgsl'),'utf8')
+    if(!code.includes('fn '+entry+'('))throw Error('Mismatched shader '+entry)
     return {name,code,sha256:createHash('sha256').update(code).digest('hex')}
 })
 const local=f=>readFileSync(new URL(f,import.meta.url),'utf8')
