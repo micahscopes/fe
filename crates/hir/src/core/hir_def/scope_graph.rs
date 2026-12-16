@@ -65,6 +65,17 @@ pub(crate) enum DeclarationElement {
     Field(usize),
     Variant(usize),
     VariantField(usize, usize),
+    Recv(usize),
+    RecvArm(usize, usize),
+    Requirement(RequirementList, usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) enum RequirementList {
+    Item,
+    Init,
+    RecvArm(usize, usize),
+    AssocRow(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
@@ -556,7 +567,7 @@ impl<'db> ScopeId<'db> {
             ScopeId::Block(body, expr) => format!("{{block{}}}", body.iter_block(db)[&expr]),
             ScopeId::Item(ItemKind::Body(body)) => match body.body_kind(db) {
                 BodyKind::FuncBody => "{fn_body}".to_string(),
-                BodyKind::Anonymous => "{anonymous_body}".to_string(),
+                BodyKind::Anonymous | BodyKind::QuoteTemplate => "{anonymous_body}".to_string(),
             },
             _ => self.name(db)?.data(db).clone(),
         };

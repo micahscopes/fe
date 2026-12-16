@@ -19,6 +19,7 @@ use crate::{
     hir_def::{
         Body, Const, Contract, Enum, Func, Impl, ImplTrait, ItemKind, Mod, StaticAssert, Struct,
         TopLevelMod, Trait, TypeAlias, TypeFnDef, Use,
+        scope_graph::{DeclarationElement, RequirementList},
     },
     span::{
         DesugaredOrigin, DesugaredUseFocus, MsgDesugaredFocus,
@@ -86,11 +87,19 @@ impl<'db> LazyModSpan<'db> {
                         .or_else(|| module.name().map(Into::into))
                 })
                 .map_desugared(|root, desugared| match desugared {
-                    DesugaredOrigin::Msg(msg) => msg
-                        .msg
-                        .to_node(&root)
-                        .name()
-                        .map_or(ResolvedOriginKind::None, ResolvedOriginKind::Token),
+                    DesugaredOrigin::Msg(msg) => {
+                        let super::MsgDesugaredSource::Block(ptr) = msg.source else {
+                            return ResolvedOriginKind::None;
+                        };
+                        let block = ptr.to_node(&root);
+                        if let Some(hole) = block.name_hole() {
+                            ResolvedOriginKind::Node(hole.syntax().clone())
+                        } else {
+                            block
+                                .name()
+                                .map_or(ResolvedOriginKind::None, ResolvedOriginKind::Token)
+                        }
+                    }
                     other => ResolvedOriginKind::Desugared(root, other),
                 })
         }
@@ -543,7 +552,7 @@ impl<'db> LazyTraitItemListSpan<'db> {
 
         fn f(origin: ResolvedOrigin, arg: LazyArg) -> ResolvedOrigin {
             let idx = match arg {
-                LazyArg::Idx(idx) => idx,
+                LazyArg::RequirementSite(RequirementList::AssocRow(idx)) => idx,
                 _ => unreachable!(),
             };
 
@@ -563,7 +572,7 @@ impl<'db> LazyTraitItemListSpan<'db> {
 
         let lazy_transition = LazyTransitionFn {
             f,
-            arg: LazyArg::Idx(idx),
+            arg: LazyArg::RequirementSite(RequirementList::AssocRow(idx)),
         };
         self.0.push(lazy_transition);
         LazyTraitUsesSpan(self.0)
@@ -586,7 +595,7 @@ impl<'db> LazyTraitUsesSpan<'db> {
 
         fn f(origin: ResolvedOrigin, arg: LazyArg) -> ResolvedOrigin {
             let idx = match arg {
-                LazyArg::Idx(idx) => idx,
+                LazyArg::DeclarationElement(DeclarationElement::Requirement(_, idx)) => idx,
                 _ => unreachable!(),
             };
             origin.map(|node| {
@@ -604,7 +613,10 @@ impl<'db> LazyTraitUsesSpan<'db> {
 
         self.0.push(LazyTransitionFn {
             f,
-            arg: LazyArg::Idx(idx),
+            arg: LazyArg::DeclarationElement(DeclarationElement::Requirement(
+                RequirementList::Item,
+                idx,
+            )),
         });
         LazyUsesParamSpan(self.0)
     }
@@ -652,14 +664,7 @@ impl<'db> LazyTraitTypeSpan<'db> {
                 })
                 .map_desugared(|root, desugared| match desugared {
                     DesugaredOrigin::Msg(msg) => {
-                        let ret_ty = msg.variant_idx.and_then(|idx| {
-                            msg.msg
-                                .to_node(&root)
-                                .variants()?
-                                .into_iter()
-                                .nth(idx)?
-                                .ret_ty()
-                        });
+                        let ret_ty = msg.variant(&root).and_then(|variant| variant.ret_ty());
                         match ret_ty {
                             Some(ty) => ResolvedOriginKind::Node(ty.syntax().clone()),
                             None => ResolvedOriginKind::Desugared(root, DesugaredOrigin::Msg(msg)),
@@ -846,23 +851,57 @@ impl<'db> LazyBodySpan<'db> {
     }
 }
 
-define_lazy_span_node!(
-    LazyContractFieldsSpan,
-    ast::ContractFields,
-    @idx {
-        (field, LazyFieldDefSpan),
+define_lazy_span_node!(LazyContractFieldsSpan, ast::ContractFields, @idx {});
+
+impl<'db> LazyContractFieldsSpan<'db> {
+    pub fn field(mut self, idx: usize) -> LazyFieldDefSpan<'db> {
+        use crate::hir_def::scope_graph::DeclarationElement;
+
+        fn f(origin: ResolvedOrigin, arg: LazyArg) -> ResolvedOrigin {
+            let LazyArg::DeclarationElement(DeclarationElement::Field(idx)) = arg else {
+                unreachable!()
+            };
+            origin.map(|node| {
+                ast::ContractFields::cast(node)?
+                    .into_iter()
+                    .nth(idx)
+                    .map(|field| field.syntax().clone().into())
+            })
+        }
+
+        self.0.push(LazyTransitionFn {
+            f,
+            arg: LazyArg::DeclarationElement(DeclarationElement::Field(idx)),
+        });
+        LazyFieldDefSpan(self.0)
     }
-);
+}
 
 define_lazy_span_node!(
     LazyContractInitSpan,
     ast::ContractInit,
     @node {
         (params, params, LazyFuncParamListSpan),
-        (effects, uses_clause, LazyUsesClauseSpan),
         (body, body, LazyBodySpan),
     }
 );
+
+impl<'db> LazyContractInitSpan<'db> {
+    pub fn effects(mut self) -> LazyUsesClauseSpan<'db> {
+        fn f(origin: ResolvedOrigin, _: LazyArg) -> ResolvedOrigin {
+            origin.map(|node| {
+                ast::ContractInit::cast(node)?
+                    .uses_clause()
+                    .map(|uses| uses.syntax().clone().into())
+            })
+        }
+        self.0.push(LazyTransitionFn {
+            f,
+            arg: LazyArg::RequirementSite(RequirementList::Init),
+        });
+        LazyUsesClauseSpan(self.0)
+    }
+}
 
 impl<'db> LazyContractSpan<'db> {
     /// Nth recv span
@@ -871,9 +910,8 @@ impl<'db> LazyContractSpan<'db> {
         use parser::ast::prelude::*;
 
         fn f(origin: ResolvedOrigin, arg: LazyArg) -> ResolvedOrigin {
-            let idx = match arg {
-                crate::span::transition::LazyArg::Idx(i) => i,
-                _ => 0,
+            let LazyArg::DeclarationElement(DeclarationElement::Recv(idx)) = arg else {
+                unreachable!()
             };
             origin.map(|node| {
                 ast::Contract::cast(node)
@@ -884,7 +922,7 @@ impl<'db> LazyContractSpan<'db> {
 
         self.0.push(LazyTransitionFn {
             f,
-            arg: LazyArg::Idx(idx),
+            arg: LazyArg::DeclarationElement(DeclarationElement::Recv(idx)),
         });
         LazyContractRecvSpan(self.0)
     }
@@ -902,10 +940,32 @@ define_lazy_span_node!(
 define_lazy_span_node!(
     LazyRecvArmListSpan,
     ast::RecvArmList,
-    @idx {
-        (arm, LazyRecvArmSpan),
-    }
+    @idx {}
 );
+
+impl<'db> LazyRecvArmListSpan<'db> {
+    pub fn arm(mut self, idx: usize) -> LazyRecvArmSpan<'db> {
+        use crate::hir_def::scope_graph::DeclarationElement;
+
+        fn f(origin: ResolvedOrigin, arg: LazyArg) -> ResolvedOrigin {
+            let LazyArg::DeclarationElement(DeclarationElement::RecvArm(_, idx)) = arg else {
+                unreachable!()
+            };
+            origin.map(|node| {
+                ast::RecvArmList::cast(node)?
+                    .into_iter()
+                    .nth(idx)
+                    .map(|arm| arm.syntax().clone().into())
+            })
+        }
+
+        self.0.push(LazyTransitionFn {
+            f,
+            arg: LazyArg::DeclarationElement(DeclarationElement::RecvArm(0, idx)),
+        });
+        LazyRecvArmSpan(self.0)
+    }
+}
 
 define_lazy_span_node!(
     LazyRecvArmSpan,

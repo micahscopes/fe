@@ -5,7 +5,7 @@
 //! provenance for private and dependency definitions without exposing
 //! implementation sets or layout internals.
 
-use common::generation::RequestSite;
+use common::generation::{RequestSite, ScopedBindingKind};
 use common::persistent_list::{PersistentList, StepMeter};
 use num_bigint::Sign;
 use parser::ast::{self, prelude::*};
@@ -26,7 +26,8 @@ use crate::{
         },
     },
     hir_def::{
-        Enum, EnumVariant, FieldParent, GenericParamOwner, IdentId, ItemKind, Struct, VariantKind,
+        Enum, EnumVariant, FieldParent, GenericParamOwner, IdentId, ItemKind, StringId, Struct,
+        VariantKind,
         scope_graph::{ModuleItemOrigin, ScopeId},
     },
     span::{DynLazySpan, HirOrigin},
@@ -1383,13 +1384,21 @@ pub(crate) fn hole_slot(
                 FrozenCodeKind::Item
                     | FrozenCodeKind::Params
                     | FrozenCodeKind::Fields
+                    | FrozenCodeKind::PatFields
                     | FrozenCodeKind::Variants
+                    | FrozenCodeKind::MsgVariants
+                    | FrozenCodeKind::RecvArms
+                    | FrozenCodeKind::Uses
+                    | FrozenCodeKind::Stmts
             ),
         },
         parser::SyntaxKind::QuoteHolePat => HoleSlot::Pat,
         parser::SyntaxKind::QuoteHoleArm => HoleSlot::Arm,
         parser::SyntaxKind::QuoteHole => match syntax_hole.syntax().parent().map(|p| p.kind()) {
             Some(parser::SyntaxKind::WhereClause) => HoleSlot::Where,
+            Some(parser::SyntaxKind::BlockExpr) if syntax_hole.is_spread() => {
+                HoleSlot::DeclarationSpread(FrozenCodeKind::Stmts)
+            }
             Some(parent) if syntax_hole.is_spread() && declaration_list_kind(parent).is_some() => {
                 HoleSlot::DeclarationSpread(declaration_list_kind(parent).unwrap())
             }
@@ -1399,6 +1408,12 @@ pub(crate) fn hole_slot(
                 | parser::SyntaxKind::ImplItemList
                 | parser::SyntaxKind::TraitItemList,
             ) => HoleSlot::Items,
+            Some(parser::SyntaxKind::RecordPatField)
+                if kind == FrozenCodeKind::PatFields
+                    && syntax_hole.syntax().ancestors().nth(3).as_ref() == Some(quote.syntax()) =>
+            {
+                HoleSlot::Name
+            }
             Some(
                 parser::SyntaxKind::FieldExpr
                 | parser::SyntaxKind::RecordField
@@ -1480,11 +1495,26 @@ impl HoleSlot {
             HoleSlot::DeclarationSpread(FrozenCodeKind::Params) => {
                 "parameter list splice requires a `Code<Params>` splice"
             }
+            HoleSlot::DeclarationSpread(FrozenCodeKind::PatFields) => {
+                "record pattern field list splice requires a `Code<PatFields>` splice"
+            }
             HoleSlot::DeclarationSpread(FrozenCodeKind::Fields) => {
                 "field list splice requires a `Code<Fields>` splice"
             }
             HoleSlot::DeclarationSpread(FrozenCodeKind::Variants) => {
                 "variant list splice requires a `Code<Variants>` splice"
+            }
+            HoleSlot::DeclarationSpread(FrozenCodeKind::MsgVariants) => {
+                "message variant list splice requires a `Code<MsgVariants>` splice"
+            }
+            HoleSlot::DeclarationSpread(FrozenCodeKind::Stmts) => {
+                "statement list splice requires a `Code<Stmts>` splice"
+            }
+            HoleSlot::DeclarationSpread(FrozenCodeKind::RecvArms) => {
+                "receiver arm list splice requires a `Code<RecvArms>` splice"
+            }
+            HoleSlot::DeclarationSpread(FrozenCodeKind::Uses) => {
+                "requirement list splice requires a `Code<Uses>` splice"
             }
             HoleSlot::DeclarationSpread(_) => unreachable!("expected a declaration list kind"),
             HoleSlot::Pat | HoleSlot::PatExpr => {
@@ -1650,8 +1680,15 @@ fn declaration_list_kind(kind: parser::SyntaxKind) -> Option<common::generation:
     use common::generation::FrozenCodeKind;
     Some(match kind {
         parser::SyntaxKind::FuncParamList => FrozenCodeKind::Params,
-        parser::SyntaxKind::RecordFieldDefList => FrozenCodeKind::Fields,
+        parser::SyntaxKind::RecordFieldDefList
+        | parser::SyntaxKind::ContractFields
+        | parser::SyntaxKind::MsgVariantParams => FrozenCodeKind::Fields,
+        parser::SyntaxKind::RecordPatFieldList => FrozenCodeKind::PatFields,
         parser::SyntaxKind::VariantDefList => FrozenCodeKind::Variants,
+        parser::SyntaxKind::MsgVariantList => FrozenCodeKind::MsgVariants,
+        parser::SyntaxKind::RecvArmList => FrozenCodeKind::RecvArms,
+        parser::SyntaxKind::UsesParamList => FrozenCodeKind::Uses,
+        parser::SyntaxKind::QuoteStmtList => FrozenCodeKind::Stmts,
         _ => return None,
     })
 }
@@ -2296,7 +2333,12 @@ pub fn code_kind_from_ty<'db>(
         ("core::meta::TyList", FrozenCodeKind::TyList),
         ("core::meta::Params", FrozenCodeKind::Params),
         ("core::meta::Fields", FrozenCodeKind::Fields),
+        ("core::meta::PatFields", FrozenCodeKind::PatFields),
         ("core::meta::Variants", FrozenCodeKind::Variants),
+        ("core::meta::MsgVariants", FrozenCodeKind::MsgVariants),
+        ("core::meta::RecvArms", FrozenCodeKind::RecvArms),
+        ("core::meta::Uses", FrozenCodeKind::Uses),
+        ("core::meta::Stmts", FrozenCodeKind::Stmts),
     ] {
         if resolve_lib_type_path(db, scope, path) == Some(marker) {
             return Some(kind);
@@ -2307,6 +2349,18 @@ pub fn code_kind_from_ty<'db>(
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum CodeData<'db> {
+    StringLiteral(StringId<'db>),
+    BindScoped {
+        binder: ScopedBindingKind,
+        token: usize,
+        body: Box<ItemCode<'db>>,
+    },
+    ScopedBinding {
+        binder: ScopedBindingKind,
+        token: usize,
+        label: IdentHandle<'db>,
+        declaration: bool,
+    },
     Template {
         kind: common::generation::FrozenCodeKind,
         key: crate::analysis::semantic::SemanticInstanceKey<'db>,
@@ -2356,13 +2410,25 @@ pub enum CodeData<'db> {
 pub struct ItemCode<'db> {
     data: CodeData<'db>,
     expanded_nodes: usize,
+    contains_scoped_bindings: bool,
 }
 
 impl<'db> ItemCode<'db> {
+    pub(crate) fn string_literal(db: &'db dyn HirAnalysisDb, text: String) -> Self {
+        // Each expanded occurrence carries the text as well as the literal node.
+        let expanded_nodes = text.len().saturating_add(1);
+        Self {
+            data: CodeData::StringLiteral(StringId::new(db, text)),
+            expanded_nodes,
+            contains_scoped_bindings: false,
+        }
+    }
+
     pub fn empty(kind: common::generation::FrozenCodeKind) -> Self {
         Self {
             data: CodeData::Empty { kind },
             expanded_nodes: 0,
+            contains_scoped_bindings: false,
         }
     }
 
@@ -2376,12 +2442,134 @@ impl<'db> ItemCode<'db> {
             CodeData::Template { kind, .. }
             | CodeData::Empty { kind }
             | CodeData::Concat { kind, .. } => *kind,
+            CodeData::BindScoped { body, .. } => body.kind(),
+            CodeData::ScopedBinding {
+                declaration: true, ..
+            } => FrozenCodeKind::Pat,
+            CodeData::ScopedBinding {
+                declaration: false, ..
+            } => FrozenCodeKind::Expr,
             CodeData::InitList(_) => FrozenCodeKind::Init,
-            CodeData::ConstructType { .. }
+            CodeData::StringLiteral(_)
+            | CodeData::ConstructType { .. }
             | CodeData::ConstructVariant { .. }
             | CodeData::FieldBinding { .. } => FrozenCodeKind::Expr,
             CodeData::TypePat { .. } | CodeData::VariantPat { .. } => FrozenCodeKind::Pat,
         }
+    }
+
+    pub(crate) fn scoped_binding(
+        binder: ScopedBindingKind,
+        token: usize,
+        label: IdentHandle<'db>,
+        declaration: bool,
+    ) -> Self {
+        Self {
+            data: CodeData::ScopedBinding {
+                binder,
+                token,
+                label,
+                declaration,
+            },
+            expanded_nodes: 1,
+            contains_scoped_bindings: true,
+        }
+    }
+
+    pub(crate) fn close_scoped_binding(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        binder: ScopedBindingKind,
+        token: usize,
+        active: &[usize],
+    ) -> Result<Self, &'static str> {
+        use common::generation::FrozenCodeKind;
+        match (binder, self.kind()) {
+            (ScopedBindingKind::Receiver, FrozenCodeKind::Item | FrozenCodeKind::RecvArms)
+            | (ScopedBindingKind::Local, FrozenCodeKind::Stmts) => {}
+            (ScopedBindingKind::Receiver, _) => {
+                return Err("receiver binding callback must return Code<Item> or Code<RecvArms>");
+            }
+            (ScopedBindingKind::Local, _) => {
+                return Err("local binding callback must return Code<Stmts>");
+            }
+        }
+        let mut declarations = 0;
+        self.visit_free_scoped_bindings(db, &mut |found, declaration| {
+            if !active.contains(&found) {
+                return Err("scoped binding escaped its callback");
+            }
+            declarations += usize::from(found == token && declaration);
+            Ok(())
+        })?;
+        if declarations != 1 {
+            return Err(match binder {
+                ScopedBindingKind::Receiver => {
+                    "callback must return exactly one declaring receiver pattern for its binding"
+                }
+                ScopedBindingKind::Local => {
+                    "callback must return exactly one declaring local pattern for its binding"
+                }
+            });
+        }
+        let expanded_nodes = self.expanded_nodes.saturating_add(1);
+        Ok(Self {
+            data: CodeData::BindScoped {
+                binder,
+                token,
+                body: Box::new(self),
+            },
+            expanded_nodes,
+            contains_scoped_bindings: true,
+        })
+    }
+
+    pub(crate) fn visit_free_scoped_bindings(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        visit: &mut impl FnMut(usize, bool) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        self.visit_scoped_bindings(db, &mut Vec::new(), visit)
+    }
+
+    fn visit_scoped_bindings(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        enclosing: &mut Vec<usize>,
+        visit: &mut impl FnMut(usize, bool) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        match &self.data {
+            CodeData::BindScoped { token, body, .. } => {
+                enclosing.push(*token);
+                let result = body.visit_scoped_bindings(db, enclosing, visit);
+                enclosing.pop();
+                result?;
+            }
+            CodeData::ScopedBinding {
+                token, declaration, ..
+            } if !enclosing.contains(token) => {
+                visit(*token, *declaration)?;
+            }
+            CodeData::Template { holes, .. } => {
+                for hole in holes.iter() {
+                    if let SemConstValue::ItemCode { code, .. } = hole.value(db) {
+                        code.visit_scoped_bindings(db, enclosing, visit)?;
+                    }
+                }
+            }
+            CodeData::InitList(items) | CodeData::Concat { parts: items, .. } => {
+                for item in items.iter() {
+                    item.visit_scoped_bindings(db, enclosing, visit)?;
+                }
+            }
+            CodeData::ConstructType { inits, .. } | CodeData::ConstructVariant { inits, .. } => {
+                for item in inits.iter() {
+                    item.visit_scoped_bindings(db, enclosing, visit)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// The templates of a list fragment, one per occurrence: nothing for an
@@ -2448,10 +2636,17 @@ impl<'db> ItemCode<'db> {
                 | FrozenCodeKind::TyList
                 | FrozenCodeKind::Params
                 | FrozenCodeKind::Fields
+                | FrozenCodeKind::PatFields
                 | FrozenCodeKind::Variants
+                | FrozenCodeKind::MsgVariants
+                | FrozenCodeKind::RecvArms
+                | FrozenCodeKind::Uses
+                | FrozenCodeKind::Stmts
         ) {
             return Err(AppendError::Invalid("append requires list fragments"));
         }
+        let contains_scoped_bindings =
+            first.contains_scoped_bindings || second.contains_scoped_bindings;
         let expanded_nodes = first
             .expanded_nodes
             .saturating_add(second.expanded_nodes)
@@ -2474,6 +2669,7 @@ impl<'db> ItemCode<'db> {
             return Ok(Self {
                 data: CodeData::InitList(items),
                 expanded_nodes,
+                contains_scoped_bindings,
             });
         }
         let (first_parts, second_parts) = (first.list_parts(), second.list_parts());
@@ -2489,6 +2685,7 @@ impl<'db> ItemCode<'db> {
                 Ok(Self {
                     data: CodeData::Empty { kind },
                     expanded_nodes,
+                    contains_scoped_bindings,
                 })
             }
             1 => {
@@ -2512,6 +2709,7 @@ impl<'db> ItemCode<'db> {
                 Ok(Self {
                     data: CodeData::Concat { kind, parts },
                     expanded_nodes,
+                    contains_scoped_bindings,
                 })
             }
         }
@@ -2545,12 +2743,15 @@ impl<'db> ItemCode<'db> {
         let debit = meter
             .charge(expanded_nodes)
             .map_err(|_| AppendError::BudgetExceeded)?;
+        let contains_scoped_bindings =
+            list.contains_scoped_bindings || expr.contains_scoped_bindings;
         let items = existing
             .concat(&PersistentList::singleton(expr), debit)
             .map_err(|_| AppendError::Invalid(LIST_TOO_LONG))?;
         Ok(Self {
             data: CodeData::InitList(items),
             expanded_nodes,
+            contains_scoped_bindings,
         })
     }
 
@@ -2564,15 +2765,20 @@ impl<'db> ItemCode<'db> {
         if items.len() != count {
             return Err("initializer count does not match struct or tuple field count");
         }
-        let expanded_nodes = items
-            .iter()
-            .fold(1usize, |acc, item| acc.saturating_add(item.expanded_nodes));
+        let (expanded_nodes, contains_scoped_bindings) =
+            items.iter().fold((1usize, false), |(nodes, scoped), item| {
+                (
+                    nodes.saturating_add(item.expanded_nodes),
+                    scoped || item.contains_scoped_bindings,
+                )
+            });
         Ok(Self {
             data: CodeData::ConstructType {
                 ty,
                 inits: items.iter().cloned().collect(),
             },
             expanded_nodes,
+            contains_scoped_bindings,
         })
     }
 
@@ -2587,15 +2793,20 @@ impl<'db> ItemCode<'db> {
         if items.len() != count {
             return Err("initializer count does not match enum variant field count");
         }
-        let expanded_nodes = items
-            .iter()
-            .fold(1usize, |acc, item| acc.saturating_add(item.expanded_nodes));
+        let (expanded_nodes, contains_scoped_bindings) =
+            items.iter().fold((1usize, false), |(nodes, scoped), item| {
+                (
+                    nodes.saturating_add(item.expanded_nodes),
+                    scoped || item.contains_scoped_bindings,
+                )
+            });
         Ok(Self {
             data: CodeData::ConstructVariant {
                 variant,
                 inits: items.iter().cloned().collect(),
             },
             expanded_nodes,
+            contains_scoped_bindings,
         })
     }
 
@@ -2608,6 +2819,7 @@ impl<'db> ItemCode<'db> {
         Ok(Self {
             data: CodeData::TypePat { ty, slot },
             expanded_nodes: count.saturating_add(1),
+            contains_scoped_bindings: false,
         })
     }
 
@@ -2621,6 +2833,7 @@ impl<'db> ItemCode<'db> {
         Ok(Self {
             data: CodeData::VariantPat { variant, slot },
             expanded_nodes: count.saturating_add(1),
+            contains_scoped_bindings: false,
         })
     }
 
@@ -2633,6 +2846,7 @@ impl<'db> ItemCode<'db> {
         Ok(Self {
             data: CodeData::FieldBinding { field, slot },
             expanded_nodes: 1,
+            contains_scoped_bindings: false,
         })
     }
 
@@ -2673,12 +2887,13 @@ impl<'db> ItemCode<'db> {
                 elem_kinds: Box::new([]),
             },
             expanded_nodes: 0,
+            contains_scoped_bindings: false,
         };
         let mut rejected_operand = None;
         value
             .validate_with_site(db, &mut rejected_operand)
             .map_err(|reason| (rejected_operand, reason))?;
-        value.expanded_nodes = value
+        (value.expanded_nodes, value.contains_scoped_bindings) = value
             .expanded_node_count(db)
             .map_err(|reason| (None, reason))?;
         Ok(value)
@@ -2698,25 +2913,34 @@ impl<'db> ItemCode<'db> {
         Ok(self)
     }
 
+    pub(crate) fn contains_scoped_bindings(&self) -> bool {
+        self.contains_scoped_bindings
+    }
+
     pub(crate) fn expanded_nodes(&self) -> usize {
         self.expanded_nodes
     }
 
-    fn expanded_node_count(&self, db: &'db dyn HirAnalysisDb) -> Result<usize, &'static str> {
+    fn expanded_node_count(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Result<(usize, bool), &'static str> {
         match &self.data {
             CodeData::Template { holes, .. } => {
                 let own_nodes = self.syntax(db)?.syntax().descendants().count();
-                let nodes = holes
+                Ok(holes
                     .iter()
-                    .fold(own_nodes, |nodes, hole| match hole.value(db) {
-                        SemConstValue::ItemCode { code, .. } => {
-                            nodes.saturating_add(code.expanded_nodes())
+                    .fold((own_nodes, false), |(nodes, scoped), hole| {
+                        match hole.value(db) {
+                            SemConstValue::ItemCode { code, .. } => (
+                                nodes.saturating_add(code.expanded_nodes()),
+                                scoped || code.contains_scoped_bindings,
+                            ),
+                            _ => (nodes, scoped),
                         }
-                        _ => nodes,
-                    });
-                Ok(nodes)
+                    }))
             }
-            _ => Ok(self.expanded_nodes),
+            _ => Ok((self.expanded_nodes, self.contains_scoped_bindings)),
         }
     }
 
@@ -2931,7 +3155,7 @@ impl<'db> ItemCode<'db> {
     > {
         self.validate(db)?;
         let mut sink = EvidenceSink::for_query();
-        let frozen = self.freeze_validated(db, header, header, &mut sink);
+        let frozen = self.freeze_validated(db, header, header, &mut sink, &[]);
         let evidence = sink.finish(db);
         frozen.map(|code| (code, evidence))
     }
@@ -2953,7 +3177,7 @@ impl<'db> ItemCode<'db> {
     > {
         self.validate(db)?;
         let mut sink = EvidenceSink::for_query();
-        let frozen = self.freeze_validated(db, header, Some(requester), &mut sink);
+        let frozen = self.freeze_validated(db, header, Some(requester), &mut sink, &[]);
         let evidence = sink.finish(db);
         frozen.map(|code| (code, evidence))
     }
@@ -2964,33 +3188,65 @@ impl<'db> ItemCode<'db> {
         header: Option<ScopeId<'db>>,
         requester: Option<ScopeId<'db>>,
         sink: &mut EvidenceSink<'db>,
+        enclosing: &[usize],
     ) -> Result<common::generation::FrozenCode, &'static str> {
         use common::generation::{FrozenCode, FrozenHoleValue};
         match &self.data {
+            CodeData::BindScoped {
+                binder,
+                token,
+                body,
+            } => {
+                let mut local = enclosing.to_vec();
+                local.push(*token);
+                Ok(FrozenCode::BindScoped {
+                    binder: *binder,
+                    body: Box::new(body.freeze_validated(db, header, requester, sink, &local)?),
+                })
+            }
+            CodeData::ScopedBinding {
+                binder,
+                token,
+                label,
+                declaration,
+            } => {
+                let depth = enclosing
+                    .iter()
+                    .rev()
+                    .position(|current| current == token)
+                    .ok_or("scoped binding escaped its callback")?;
+                Ok(FrozenCode::ScopedBinding {
+                    binder: *binder,
+                    depth,
+                    label: label.freeze(db),
+                    declaration: *declaration,
+                })
+            }
+            CodeData::StringLiteral(text) => Ok(FrozenCode::StringLiteral(text.data(db).clone())),
             CodeData::Empty { kind } => Ok(FrozenCode::Empty { kind: *kind }),
             // The frozen list keeps the shape of the evaluated one, and each
             // shared fragment is frozen once however often it occurs.
             CodeData::InitList(items) => {
                 Ok(FrozenCode::InitList(items.try_map(|item| {
-                    item.freeze_validated(db, header, requester, sink)
+                    item.freeze_validated(db, header, requester, sink, enclosing)
                 })?))
             }
             CodeData::Concat { kind, parts } => Ok(FrozenCode::Concat {
                 kind: *kind,
-                parts: parts.try_map(|part| part.freeze_validated(db, header, requester, sink))?,
+                parts: parts.try_map(|part| part.freeze_validated(db, header, requester, sink, enclosing))?,
             }),
             CodeData::ConstructType { ty, inits } => Ok(FrozenCode::ConstructType {
                 ty: freeze_raw_ty(db, ty.ty(), header, ty.requesting_scope(), sink)?,
                 inits: inits
                     .iter()
-                    .map(|item| item.freeze_validated(db, header, requester, sink))
+                    .map(|item| item.freeze_validated(db, header, requester, sink, enclosing))
                     .collect::<Result<Vec<_>, _>>()?,
             }),
             CodeData::ConstructVariant { variant, inits } => Ok(FrozenCode::ConstructVariant {
                 variant: freeze_variant_handle(db, *variant, header, sink)?,
                 inits: inits
                     .iter()
-                    .map(|item| item.freeze_validated(db, header, requester, sink))
+                    .map(|item| item.freeze_validated(db, header, requester, sink, enclosing))
                     .collect::<Result<Vec<_>, _>>()?,
             }),
             CodeData::TypePat { ty, slot } => Ok(FrozenCode::TypePat {
@@ -3047,7 +3303,7 @@ impl<'db> ItemCode<'db> {
                             }
                         },
                         SemConstValue::ItemCode { code, .. } => Ok(FrozenHoleValue::Code(
-                            code.freeze_validated(db, header, requester, sink)?,
+                            code.freeze_validated(db, header, requester, sink, enclosing)?,
                         )),
                         _ => Err("unsupported quotation splice value"),
                     })
@@ -3160,7 +3416,9 @@ impl<'db> ItemCode<'db> {
     ) -> Result<(), &'static str> {
         use common::generation::FrozenCodeKind;
         match &self.data {
-            CodeData::Empty { .. } => return Ok(()),
+            CodeData::BindScoped { body, .. } => return body.validate(db),
+            CodeData::ScopedBinding { label, .. } => return label.validate(db),
+            CodeData::Empty { .. } | CodeData::StringLiteral(_) => return Ok(()),
             // A fragment shared by several occurrences is checked once.
             CodeData::InitList(items) => {
                 for item in items.iter_distinct() {
@@ -3330,7 +3588,14 @@ impl<'db> ItemCode<'db> {
                     }
                 }
             }
-            FrozenCodeKind::Params | FrozenCodeKind::Fields | FrozenCodeKind::Variants => {
+            FrozenCodeKind::Params
+            | FrozenCodeKind::Fields
+            | FrozenCodeKind::PatFields
+            | FrozenCodeKind::Variants
+            | FrozenCodeKind::MsgVariants
+            | FrozenCodeKind::RecvArms
+            | FrozenCodeKind::Uses
+            | FrozenCodeKind::Stmts => {
                 if quote_declaration_list(&quote)
                     .and_then(|list| declaration_list_kind(list.kind()))
                     != Some(*kind)

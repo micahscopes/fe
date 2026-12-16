@@ -331,8 +331,13 @@ pub enum NumericExternIntrinsic {
 
 #[derive(Clone, Copy)]
 pub(crate) enum MetaExternIntrinsic {
+    OpenRecvBinding,
+    OpenLocalBinding,
+    ScopedBindingExpr,
+    CloseScopedBinding,
     Ident,
     IdentOf,
+    StringLiteral,
     FieldName,
     VariantName,
     TypeOf,
@@ -464,6 +469,10 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Ident))
     } else if lib_func_matches(db, func, "core::meta::ident_of") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::IdentOf))
+    } else if lib_func_matches(db, func, "core::meta::string_literal") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::StringLiteral,
+        ))
     } else if lib_func_matches(db, func, "core::meta::field_name") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::FieldName))
     } else if lib_func_matches(db, func, "core::meta::variant_name") {
@@ -484,6 +493,22 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::TypePat))
     } else if lib_func_matches(db, func, "core::meta::variant_pat") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::VariantPat))
+    } else if lib_func_matches(db, func, "core::meta::open_recv_binding") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::OpenRecvBinding,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::open_local_binding") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::OpenLocalBinding,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::scoped_binding_expr") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::ScopedBindingExpr,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::close_scoped_binding") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::CloseScopedBinding,
+        ))
     } else if lib_func_matches(db, func, "core::meta::field_binding") {
         Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::FieldBinding))
     } else if lib_func_matches(db, func, "core::intrinsic::size_of") {

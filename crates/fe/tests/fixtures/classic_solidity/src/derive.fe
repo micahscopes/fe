@@ -1,0 +1,159 @@
+//! Compile-time `core::derive::Derive` providers for `classic-sol-fe`.
+//!
+//! Uses Fe's typed quotation (`quote { ... }`) and structural reflection
+//! (`core::meta`) to eliminate handwritten enum tag tables (`TokKind`,
+//! `ExprKind`, `StmtKind`, etc.) and derive Solidity ABI/storage metadata
+//! directly from Fe struct definitions.
+
+use core::derive::Derive
+use core::meta::{
+    Arm,
+    Code,
+    Expr,
+    Init,
+    Item,
+    Pat,
+    Type,
+    construct,
+    empty,
+    field,
+    field_binding,
+    field_count,
+    field_type,
+    push_init,
+    type_pat,
+    variant,
+    variant_count,
+    variant_pat,
+}
+use core::ops::Eq
+
+/// Derives `core::ops::Eq` for any unit-variant enum via a single tuple `match`.
+pub struct EnumEqDerive {}
+
+impl Derive<trait Eq> for EnumEqDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        var arms: Code<Arm> = empty<Arm>()
+        var i: usize = 0
+        while i < variant_count(ty) {
+            let v = variant(ty, i)
+            let p0: Code<Pat> = variant_pat(v, 0)
+            let p1: Code<Pat> = variant_pat(v, 1)
+            arms = quote {
+                ${arms}
+                (${p0}, ${p1}) => true,
+            }
+            i = i + 1
+        }
+        quote {
+            const fn eq(self, _ other: Self) -> bool {
+                match (self, other) {
+                    ${arms}
+                    _ => false,
+                }
+            }
+
+            const fn ne(self, _ other: Self) -> bool {
+                !self.eq(other)
+            }
+        }
+    }
+}
+
+/// Trait providing compile-time Solidity ABI/storage field count for a struct.
+pub trait SolStructMeta {
+    const fn sol_field_count() -> usize
+}
+
+/// Derives `SolStructMeta` for any Fe struct using `core::meta::field_count`.
+pub struct SolStructMetaDerive {}
+
+impl Derive<trait SolStructMeta> for SolStructMetaDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let count = field_count(ty)
+        quote {
+            const fn sol_field_count() -> usize {
+                ${count}
+            }
+        }
+    }
+}
+
+/// Derives structural `Eq` for any Fe struct using `type_pat` and `field_binding`.
+pub struct StructEqDerive {}
+
+impl Derive<trait Eq> for StructEqDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let p0: Code<Pat> = type_pat(ty, 0)
+        let p1: Code<Pat> = type_pat(ty, 1)
+        var body: Code<Expr> = quote { true }
+        var i: usize = 0
+        while i < field_count(ty) {
+            let f = field(ty, i)
+            let lhs: Code<Expr> = field_binding(f, 0)
+            let rhs: Code<Expr> = field_binding(f, 1)
+            body = quote { ${body} && (${lhs} == ${rhs}) }
+            i = i + 1
+        }
+        quote {
+            const fn eq(self, _ other: Self) -> bool {
+                let ${p0} = self
+                let ${p1} = other
+                ${body}
+            }
+
+            const fn ne(self, _ other: Self) -> bool {
+                !self.eq(other)
+            }
+        }
+    }
+}
+
+/// Trait providing Solidity default zero-initialization for a type.
+pub trait SolZero {
+    const fn sol_zero() -> Self
+}
+
+impl SolZero for bool {
+    const fn sol_zero() -> bool { false }
+}
+
+impl SolZero for u8 {
+    const fn sol_zero() -> u8 { 0 }
+}
+
+impl SolZero for u32 {
+    const fn sol_zero() -> u32 { 0 }
+}
+
+impl SolZero for u64 {
+    const fn sol_zero() -> u64 { 0 }
+}
+
+impl SolZero for u256 {
+    const fn sol_zero() -> u256 { 0 }
+}
+
+impl SolZero for usize {
+    const fn sol_zero() -> usize { 0 }
+}
+
+/// Derives `SolZero` for any Fe struct whose fields implement `SolZero`.
+pub struct SolZeroDerive {}
+
+impl Derive<trait SolZero> for SolZeroDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        var inits: Code<Init> = empty<Init>()
+        var i: usize = 0
+        while i < field_count(ty) {
+            inits = push_init(inits, quote { SolZero::sol_zero() })
+            i = i + 1
+        }
+        let expr: Code<Expr> = construct(ty, inits)
+        quote {
+            const fn sol_zero() -> Self {
+                ${expr}
+            }
+        }
+    }
+}

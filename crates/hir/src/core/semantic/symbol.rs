@@ -420,7 +420,7 @@ fn get_item_signature_with_span<'db>(
         item,
         ItemKind::Struct(s) if matches!(
             s.origin(db),
-            HirOrigin::Desugared(DesugaredOrigin::Msg(m)) if m.variant_idx.is_some()
+            HirOrigin::Desugared(DesugaredOrigin::Msg(m)) if m.is_variant()
         )
     );
 
@@ -616,7 +616,7 @@ pub fn item_kind_to_url_suffix(db: &dyn SpannedHirDb, item: ItemKind) -> Option<
         ItemKind::Struct(s) => {
             if matches!(
                 struct_ast(db, s),
-                HirOrigin::Desugared(DesugaredOrigin::Msg(msg)) if msg.variant_idx.is_some()
+                HirOrigin::Desugared(DesugaredOrigin::Msg(msg)) if msg.is_variant()
             ) {
                 Some("msg_variant")
             } else {

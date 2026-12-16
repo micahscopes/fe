@@ -442,6 +442,7 @@ fn fragment_of_splice(
 ) -> Option<(url::Url, parser::TextRange)> {
     use common::generation::{FrozenCodeKind, FrozenHoleValue};
     match code {
+        FrozenCode::BindScoped { body, .. } => fragment_of_splice(db, body, url, range),
         FrozenCode::Concat { parts, .. } => parts
             .iter()
             .find_map(|part| fragment_of_splice(db, part, url, range)),
@@ -888,7 +889,7 @@ fn evaluation_error<'db>(
             *origin,
             "initialize this local before reading it during provider evaluation".into(),
         ),
-        CtfeError::NonConstCall { origin } => (
+        CtfeError::NonConstCall { origin, .. } => (
             *origin,
             "cannot call non-const function in const context".to_string(),
         ),
@@ -928,14 +929,30 @@ fn evaluation_error<'db>(
         | CtfeError::CalleeError { .. } => return fallback,
     };
 
-    match resolve_origin_span(owner, origin) {
+    let mut failure = match resolve_origin_span(owner, origin) {
         Some(span) => GenerationError::simple(
             span.file.url(db).unwrap_or(fallback.file),
             span.range,
             cause,
         ),
         None => GenerationError { cause, ..fallback },
+    };
+    if let CtfeError::NonConstCall {
+        implementation: Some(func),
+        ..
+    } = error
+        && let Some(span) = hir::hir_def::CallableDef::Func(*func)
+            .name_span()
+            .resolve(db)
+        && let Some(file) = span.file.url(db)
+    {
+        failure.details.related.push((
+            file,
+            span.range,
+            "selected implementation is not a `const fn`".into(),
+        ));
     }
+    failure
 }
 
 struct FileRequests {

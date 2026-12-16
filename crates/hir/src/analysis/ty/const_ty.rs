@@ -2607,7 +2607,11 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
             InvalidCause::ConstEvalRecursionLimitExceeded { body, expr }
         }
         CtfeError::RecursiveConst { .. } => InvalidCause::ConstEvalRecursiveConst { body, expr },
-        CtfeError::NonConstCall { .. } => InvalidCause::ConstEvalNonConstCall { body, expr },
+        CtfeError::NonConstCall { implementation, .. } => InvalidCause::ConstEvalNonConstCall {
+            body,
+            expr,
+            implementation: *implementation,
+        },
         CtfeError::InvalidBody { .. } => InvalidCause::Other,
         CtfeError::BodyCheckFailed { diagnostic, .. } => InvalidCause::ConstEvalBodyCheck {
             body,
@@ -2674,7 +2678,7 @@ pub(crate) fn root_ctfe_error<'a, 'db>(
         | CtfeError::InvalidOperation { origin, .. }
         | CtfeError::InvalidBorrow { origin }
         | CtfeError::InvalidProviderUse { origin }
-        | CtfeError::NonConstCall { origin }
+        | CtfeError::NonConstCall { origin, .. }
         | CtfeError::InvalidBody { origin }
         | CtfeError::BodyCheckFailed { origin, .. }
         | CtfeError::PendingProvider { origin, .. }

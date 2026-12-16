@@ -23,6 +23,11 @@ impl<'db> Expr<'db> {
                 let types = Self::lower_quote_types(ctxt, &quote);
                 Self::ItemQuote(holes, types)
             }
+            ast::ExprKind::QuoteHole(_) if ctxt.f_ctxt.writer_side() => {
+                // A const expression inside the written type template has no
+                // splice value until the template is instantiated.
+                return ctxt.push_invalid_expr(HirOrigin::raw(&ast));
+            }
             ast::ExprKind::QuoteHole(hole) => {
                 use common::generation::{FrozenHoleValue, FrozenScalar};
                 match ctxt.f_ctxt.current_hole(hole.syntax().text_range()) {
@@ -400,29 +405,42 @@ impl<'db> Expr<'db> {
         ctxt.f_ctxt.enter_block_scope();
         let saved_local_len = ctxt.local_binders.len();
         let mut stmts = leading;
-        for stmt in block.stmts() {
+        let mut spread_tail = false;
+        for element in block
+            .syntax()
+            .children()
+            .filter_map(ast::DeclListElement::cast)
+        {
+            let stmt: ast::Stmt = match element {
+                ast::DeclListElement::Element(stmt) => stmt,
+                ast::DeclListElement::Spread(hole) => {
+                    Self::lower_stmt_spread(ctxt, hole, &mut stmts);
+                    spread_tail = true;
+                    continue;
+                }
+            };
             if let ast::StmtKind::Expr(expr_stmt) = stmt.kind()
                 && let Some(expr) = expr_stmt.expr()
                 && let ast::ExprKind::QuoteHole(hole) = expr.kind()
                 && let Some(common::generation::FrozenHoleValue::Code(code)) =
                     ctxt.f_ctxt.current_hole(hole.syntax().text_range())
-                && matches!(
-                    code,
-                    common::generation::FrozenCode::Empty {
-                        kind: common::generation::FrozenCodeKind::Item
-                    } | common::generation::FrozenCode::Concat {
-                        kind: common::generation::FrozenCodeKind::Item,
-                        ..
-                    } | common::generation::FrozenCode::Template {
-                        kind: common::generation::FrozenCodeKind::Item,
-                        ..
-                    }
-                )
+                && code.kind() == common::generation::FrozenCodeKind::Item
             {
-                Self::lower_block_item_code(ctxt.f_ctxt, &code);
+                Self::lower_block_item_code(ctxt.f_ctxt, &code, hole.syntax().text_range());
                 continue;
             }
             stmts.push(Stmt::push_to_body(ctxt, stmt));
+            spread_tail = false;
+        }
+        // A final spread supplies statements, even if its last statement is
+        // an expression or the spread is empty. Neither gives the block a value.
+        if spread_tail
+            && stmts
+                .last()
+                .is_some_and(|&id| matches!(ctxt.stmts[id], Partial::Present(Stmt::Expr(_))))
+        {
+            let unit = ctxt.push_expr(Self::Tuple(Vec::new()), HirOrigin::Synthetic);
+            stmts.push(ctxt.push_stmt(Stmt::Expr(unit), HirOrigin::Synthetic));
         }
         ctxt.local_binders.truncate(saved_local_len);
         let expr_id = ctxt.push_expr(Self::Block(stmts, kind), HirOrigin::raw(ast));
@@ -435,32 +453,76 @@ impl<'db> Expr<'db> {
         expr_id
     }
 
+    fn lower_stmt_spread(
+        ctxt: &mut BodyCtxt<'_, 'db>,
+        hole: ast::QuoteHole,
+        stmts: &mut Vec<StmtId>,
+    ) {
+        let frame_count = ctxt.f_ctxt.quote_frames.len();
+        super::generated::lower_declaration_spread(
+            ctxt,
+            hole,
+            common::generation::FrozenCodeKind::Stmts,
+            &mut |ctxt, stmt: ast::Stmt| {
+                // Keep each statement's existing writer-frame isolation while
+                // scoped bindings stay live across the statements they enclose.
+                let frames = ctxt.f_ctxt.quote_frames[frame_count..].to_vec();
+                stmts.push(Stmt::push_to_body(ctxt, stmt));
+                while ctxt.f_ctxt.quote_frames.len() > frame_count {
+                    ctxt.f_ctxt.pop_quote_frame();
+                }
+                ctxt.f_ctxt.quote_frames.extend(frames);
+            },
+        );
+    }
+
     fn lower_block_item_code(
         ctxt: &mut super::FileLowerCtxt<'db>,
         code: &common::generation::FrozenCode,
+        range: parser::TextRange,
     ) {
-        use common::generation::{FrozenCode, FrozenCodeKind, FrozenHoleValue};
-        if let FrozenCode::Concat {
-            kind: FrozenCodeKind::Item,
-            parts,
-        } = code
-        {
-            for part in parts {
-                Self::lower_block_item_code(ctxt, part);
+        use common::generation::{FrozenCode, FrozenCodeKind, FrozenHoleValue, ScopedBindingKind};
+        let (quote_file, quote_range, producer_module, producer_block, holes) = match code {
+            FrozenCode::BindScoped {
+                binder: ScopedBindingKind::Receiver,
+                body,
+            } if body.kind() == FrozenCodeKind::Item => {
+                ctxt.lower_receiver_items(Some(range), |ctxt| {
+                    Self::lower_block_item_code(ctxt, body, range);
+                });
+                return;
             }
-            return;
-        }
-        let FrozenCode::Template {
-            kind: FrozenCodeKind::Item,
-            quote_file,
-            quote_range,
-            producer_module,
-            producer_block,
-            holes,
-            ..
-        } = code
-        else {
-            return;
+            FrozenCode::Empty {
+                kind: FrozenCodeKind::Item,
+            } => return,
+            FrozenCode::Concat {
+                kind: FrozenCodeKind::Item,
+                parts,
+            } => {
+                for part in parts {
+                    Self::lower_block_item_code(ctxt, part, range);
+                }
+                return;
+            }
+            FrozenCode::Template {
+                kind: FrozenCodeKind::Item,
+                quote_file,
+                quote_range,
+                producer_module,
+                producer_block,
+                holes,
+                ..
+            } => (
+                quote_file,
+                quote_range,
+                producer_module,
+                producer_block,
+                holes,
+            ),
+            _ => {
+                ctxt.record_generation_error(range, "block item splice requires Code<Item>");
+                return;
+            }
         };
         let (quote, frame) = ctxt.resolve_quote_template(
             quote_file,
@@ -479,7 +541,7 @@ impl<'db> Expr<'db> {
                     && let Some(FrozenHoleValue::Code(nested)) =
                         ctxt.current_hole(hole.syntax().text_range())
                 {
-                    Self::lower_block_item_code(ctxt, &nested);
+                    Self::lower_block_item_code(ctxt, &nested, hole.syntax().text_range());
                 }
             }
         } else if let Some(block) = quote.body() {
@@ -493,7 +555,7 @@ impl<'db> Expr<'db> {
                     && let Some(FrozenHoleValue::Code(nested)) =
                         ctxt.current_hole(hole.syntax().text_range())
                 {
-                    Self::lower_block_item_code(ctxt, &nested);
+                    Self::lower_block_item_code(ctxt, &nested, hole.syntax().text_range());
                 }
             }
         }
@@ -601,6 +663,57 @@ impl<'db> Expr<'db> {
         use common::generation::{FrozenCode, FrozenCodeKind, FrozenDeclKind, FrozenTy};
         let db = ctxt.f_ctxt.db();
         match code {
+            FrozenCode::StringLiteral(value) => ctxt.push_expr(
+                Self::Lit(LitKind::String(StringId::from_str(db, value))),
+                HirOrigin::raw(origin_ast),
+            ),
+            FrozenCode::ScopedBinding {
+                binder: common::generation::ScopedBindingKind::Local,
+                depth,
+                label,
+                declaration: false,
+            } => {
+                let origin = HirOrigin::raw(origin_ast);
+                let range = origin_ast.syntax().text_range();
+                let Some(name) =
+                    ctxt.f_ctxt
+                        .lower_local_binding(*depth, &label.spelling, ctxt.id, false, range)
+                else {
+                    return ctxt.push_invalid_expr(origin);
+                };
+                if !ctxt.local_binders.iter().any(|binder| binder.ident == name) {
+                    ctxt.f_ctxt.record_generation_error(
+                        range,
+                        "local binding is not in scope in this initializer or sibling block",
+                    );
+                    return ctxt.push_invalid_expr(origin);
+                }
+                ctxt.push_expr(
+                    Self::Path(Partial::Present(PathId::from_ident(db, name))),
+                    origin,
+                )
+            }
+            FrozenCode::ScopedBinding {
+                binder: common::generation::ScopedBindingKind::Receiver,
+                depth,
+                label,
+                declaration: false,
+            } => {
+                let origin = HirOrigin::raw(origin_ast);
+                match ctxt.f_ctxt.lower_receiver_binding(
+                    *depth,
+                    &label.spelling,
+                    false,
+                    ctxt.receiver_site.map(|pattern| (ctxt.id, pattern)),
+                    origin_ast.syntax().text_range(),
+                ) {
+                    Some(name) => ctxt.push_expr(
+                        Self::Path(Partial::Present(PathId::from_ident(db, name))),
+                        origin,
+                    ),
+                    None => ctxt.push_invalid_expr(origin),
+                }
+            }
             FrozenCode::FieldBinding { field, slot } => {
                 let ident = super::field_binding_ident(db, *slot, field.index);
                 let expr = ctxt.push_expr(

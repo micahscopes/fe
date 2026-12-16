@@ -150,6 +150,31 @@ where
         }
     }
 
+    pub(super) fn lower_declaration_elements<T: AstNode<Language = parser::FeLang>>(
+        &mut self,
+        list: &SyntaxNode,
+        kind: common::generation::FrozenCodeKind,
+        mut lower: impl FnMut(&mut HirBuilder<'_, 'db, O>, T),
+    ) {
+        let roots = self.roots;
+        let reserved = &self.reserved;
+        let desugared = &self.desugared;
+        super::generated::lower_declaration_elements(
+            self.ctxt,
+            list,
+            kind,
+            &mut |ctxt, element| {
+                let mut builder = HirBuilder {
+                    ctxt,
+                    roots,
+                    desugared: desugared.clone(),
+                    reserved: Rc::clone(reserved),
+                };
+                lower(&mut builder, element);
+            },
+        );
+    }
+
     pub(super) fn empty_attrs(&self) -> AttrListId<'db> {
         AttrListId::new(self.db(), vec![])
     }
@@ -386,21 +411,6 @@ where
         })
     }
 
-    pub(super) fn struct_item(
-        &mut self,
-        name: Partial<IdentId<'db>>,
-        attributes: AttrListId<'db>,
-        vis: Visibility,
-        generic_params: GenericParamListId<'db>,
-        where_clause: WhereClauseId<'db>,
-        fields: FieldDefListId<'db>,
-    ) -> Struct<'db> {
-        self.struct_item_with_fields(name, attributes, vis, generic_params, where_clause, |_| {
-            (fields, ())
-        })
-        .0
-    }
-
     pub(super) fn struct_item_with_fields<T>(
         &mut self,
         name: Partial<IdentId<'db>>,
@@ -429,30 +439,21 @@ where
         (self.ctxt.leave_item_scope(item), extra)
     }
 
-    pub(super) fn struct_simple(
-        &mut self,
-        name: Partial<IdentId<'db>>,
-        attributes: AttrListId<'db>,
-        vis: Visibility,
-        fields: FieldDefListId<'db>,
-    ) -> Struct<'db> {
-        self.struct_item(
-            name,
-            attributes,
-            vis,
-            self.empty_generic_params(),
-            self.empty_where_clause(),
-            fields,
-        )
-    }
-
     pub(super) fn pub_struct(
         &mut self,
         name: Partial<IdentId<'db>>,
         attributes: AttrListId<'db>,
-        fields: FieldDefListId<'db>,
+        lower_fields: impl FnOnce(&mut FileLowerCtxt<'db>) -> FieldDefListId<'db>,
     ) -> Struct<'db> {
-        self.struct_simple(name, attributes, Visibility::Public, fields)
+        self.struct_item_with_fields(
+            name,
+            attributes,
+            Visibility::Public,
+            self.empty_generic_params(),
+            self.empty_where_clause(),
+            |ctxt| (lower_fields(ctxt), ()),
+        )
+        .0
     }
 
     pub(super) fn new_impl_trait(

@@ -1,0 +1,302 @@
+//! Build the checked names and types shared by a message variant and its receiver.
+
+use classic_sol_dsl::{
+    CanonicalSignature, KParam, ParsedUnit, Span, build_selector_table, buf_push_u64, canonical_signature, spans_eq,
+}
+use core::meta::{Code, Ident, Ty, TyList, append, empty, ident}
+use ingot::quote_types::{QuoteTypeErrorKind, quote_type}
+
+pub enum EntryErrorKind {
+    SelectorCollision(u32),
+    InvalidCanonicalSignature,
+    UnsupportedSpecialEntry,
+    UnsupportedAppliedModifier,
+    DuplicateVariant,
+    DuplicateParameter,
+    Type(QuoteTypeErrorKind),
+}
+
+pub struct EntryError {
+    pub kind: EntryErrorKind,
+    pub span: Span,
+    pub related: Option<Span>,
+}
+
+pub struct EntryParameter {
+    pub label: Ident,
+    pub ty: Code<Ty>,
+    /// Empty for an unnamed Solidity parameter. Its Fe label is still present.
+    pub source_name: Span,
+}
+
+impl Copy for EntryParameter {}
+
+pub struct Entry {
+    pub variant: Ident,
+    pub selector: u32,
+    pub signature: CanonicalSignature,
+    /// Index into the parsed contract's function table, also used to find the body.
+    pub function_index: u16,
+    pub source_name: Span,
+    /// The same input interval as the parsed function, in EntryDescriptors.params.
+    pub param_start: usize,
+    pub param_count: usize,
+    pub reply: Code<Ty>,
+}
+
+impl Copy for Entry {}
+
+pub struct EntryDescriptors<const MAX_FNS: usize, const PCAP: usize> {
+    pub contract_name: Ident,
+    pub message_name: Ident,
+    /// The first count elements are present, in selector-table order.
+    pub entries: [Option<Entry>; MAX_FNS],
+    pub count: usize,
+    /// Indexed by parsed parameter index. Return and unexported parameters are absent.
+    pub params: [Option<EntryParameter>; PCAP],
+}
+
+/// Translate a parser-produced unit. The selector table checks collisions before
+/// descriptors are built. The same descriptor supplies both entry destinations.
+pub const fn describe_entries<
+    const N: usize,
+    const TCAP: usize,
+    const PCAP: usize,
+    const MAX_VARS: usize,
+    const MAX_FNS: usize,
+    const MAX_EVS: usize,
+    const MAX_ERRS: usize,
+>(
+    _ src: [u8; N],
+    _ unit: ParsedUnit<TCAP, PCAP, MAX_VARS, MAX_FNS, MAX_EVS, MAX_ERRS>,
+) -> Result<EntryError, EntryDescriptors<MAX_FNS, PCAP>> {
+    var function_index: usize = 0
+    while function_index < unit.target.function_count {
+        let function = unit.target.functions[function_index]
+        if function.is_constructor || function.is_fallback || function.is_receive {
+            return Result::Err(EntryError {
+                kind: EntryErrorKind::UnsupportedSpecialEntry,
+                span: function.name,
+                related: Option::None,
+            })
+        }
+        if let Option::Some(span) = function.modifier_span {
+            return Result::Err(EntryError {
+                kind: EntryErrorKind::UnsupportedAppliedModifier,
+                span,
+                related: Option::None,
+            })
+        }
+        function_index += 1
+    }
+
+    let selectors = match build_selector_table(src, unit.types, unit.params, unit.target) {
+        Result::Ok(selectors) => selectors,
+        Result::Err(collision) => {
+            return Result::Err(EntryError {
+                kind: EntryErrorKind::SelectorCollision(collision.selector),
+                span: unit.target.functions[collision.second_fn as usize].name,
+                related: Option::Some(unit.target.functions[collision.first_fn as usize].name),
+            })
+        }
+    }
+    let name = unit.target.name
+    let contract_name = ident(src, name.start, name.end())
+    let message_name = derive_message_name(src, name)
+    var entries: [Option<Entry>; MAX_FNS] = [Option::None; MAX_FNS]
+    var params: [Option<EntryParameter>; PCAP] = [Option::None; PCAP]
+
+    var index: usize = 0
+    while index < selectors.count {
+        let selected = selectors.entries[index]
+        let function = unit.target.functions[selected.fn_index as usize]
+        let variant = variant_name(src, function.name)
+
+        var earlier: usize = 0
+        while earlier < index {
+            let previous = selectors.entries[earlier].name
+            if same_variant_name(src, previous, function.name) {
+                return Result::Err(EntryError {
+                    kind: EntryErrorKind::DuplicateVariant,
+                    span: function.name,
+                    related: Option::Some(previous),
+                })
+            }
+            earlier += 1
+        }
+
+        let param_start = function.param_start as usize
+        let param_count = function.param_count as usize
+        var ordinal: usize = 0
+        while ordinal < param_count {
+            let parsed = unit.params[param_start + ordinal]
+            let label = match parameter_label(src, unit.params, param_start, param_count, ordinal, function.name) {
+                Result::Ok(label) => label,
+                Result::Err(error) => return Result::Err(error),
+            }
+            let ty = match quote_type(unit.types, parsed.ty) {
+                Result::Ok(ty) => ty,
+                Result::Err(error) => return Result::Err(EntryError {
+                    kind: EntryErrorKind::Type(error.kind),
+                    span: error.span,
+                    related: Option::None,
+                }),
+            }
+            params[param_start + ordinal] = Option::Some(EntryParameter {
+                label,
+                ty,
+                source_name: parsed.name,
+            })
+            ordinal += 1
+        }
+        let reply = match reply_type(unit.types, unit.params, function.ret_start as usize, function.ret_count as usize) {
+            Result::Ok(ty) => ty,
+            Result::Err(error) => return Result::Err(error),
+        }
+        let signature = match canonical_signature(src, unit.types, unit.params, function.name, function.param_start, function.param_count) {
+            Option::Some(signature) => signature,
+            Option::None => return Result::Err(EntryError {
+                kind: EntryErrorKind::InvalidCanonicalSignature,
+                span: function.name,
+                related: Option::None,
+            }),
+        }
+        entries[index] = Option::Some(Entry {
+            variant,
+            selector: selected.selector,
+            signature,
+            function_index: selected.fn_index,
+            source_name: function.name,
+            param_start,
+            param_count,
+            reply,
+        })
+        index += 1
+    }
+    Result::Ok(EntryDescriptors { contract_name, message_name, entries, count: selectors.count, params })
+}
+
+const fn derive_message_name<const N: usize>(_ src: [u8; N], _ name: Span) -> Ident {
+    // A parsed contract includes the `contract` introducer, so its name plus
+    // the three suffix bytes fit in the original source capacity.
+    var bytes: [u8; N] = [0; N]
+    var index: usize = 0
+    while index < name.len {
+        bytes[index] = src[name.start + index]
+        index += 1
+    }
+    bytes[index] = b'M'
+    bytes[index + 1] = b's'
+    bytes[index + 2] = b'g'
+    ident(bytes, 0, index + 3)
+}
+
+const fn upper_initial(_ byte: u8) -> u8 {
+    if byte >= b'a' && byte <= b'z' { byte - (b'a' - b'A') } else { byte }
+}
+
+const fn variant_name<const N: usize>(_ src: [u8; N], _ name: Span) -> Ident {
+    var bytes = src
+    bytes[name.start] = upper_initial(bytes[name.start])
+    ident(bytes, name.start, name.end())
+}
+
+const fn same_variant_name<const N: usize>(_ src: [u8; N], _ left: Span, _ right: Span) -> bool {
+    left.len == right.len
+        && upper_initial(src[left.start]) == upper_initial(src[right.start])
+        && spans_eq(src, Span::new(left.start + 1, left.len - 1), Span::new(right.start + 1, right.len - 1))
+}
+
+const fn parameter_label<const N: usize, const PCAP: usize>(
+    _ src: [u8; N],
+    _ params: [KParam; PCAP],
+    _ start: usize,
+    _ count: usize,
+    _ ordinal: usize,
+    _ function_name: Span,
+) -> Result<EntryError, Ident> {
+    let name = params[start + ordinal].name
+    if name.len > 0 {
+        var earlier: usize = 0
+        while earlier < ordinal {
+            let previous = params[start + earlier].name
+            if spans_eq(src, previous, name) {
+                return Result::Err(EntryError {
+                    kind: EntryErrorKind::DuplicateParameter,
+                    span: name,
+                    related: Option::Some(previous),
+                })
+            }
+            earlier += 1
+        }
+        return Result::Ok(ident(src, name.start, name.end()))
+    }
+
+    // The ordinal fits u16 (the parsed count does), so five digits suffice.
+    var bytes: [u8; 6] = [0; 6]
+    bytes[0] = b'p'
+    var length: usize = 1
+    let _ = buf_push_u64(mut bytes, mut length, ordinal.downcast_truncate())
+    var other: usize = 0
+    while other < count {
+        let named = params[start + other].name
+        if label_matches(src, named, bytes, length) {
+            return Result::Err(EntryError {
+                kind: EntryErrorKind::DuplicateParameter,
+                span: named,
+                related: Option::Some(function_name),
+            })
+        }
+        other += 1
+    }
+    Result::Ok(ident(bytes, 0, length))
+}
+
+const fn label_matches<const N: usize>(
+    _ src: [u8; N],
+    _ named: Span,
+    _ bytes: [u8; 6],
+    _ length: usize,
+) -> bool {
+    if named.len != length {
+        return false
+    }
+    var index: usize = 0
+    while index < length {
+        if src[named.start + index] != bytes[index] {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+const fn reply_type<const TCAP: usize, const PCAP: usize>(
+    _ types: classic_sol_dsl::TypeArena<TCAP>,
+    _ params: [KParam; PCAP],
+    _ start: usize,
+    _ count: usize,
+) -> Result<EntryError, Code<Ty>> {
+    if count == 0 {
+        return Result::Ok(quote type { () })
+    }
+    var types_out: Code<TyList> = empty<TyList>()
+    var ordinal: usize = 0
+    while ordinal < count {
+        let ty = match quote_type(types, params[start + ordinal].ty) {
+            Result::Ok(ty) => ty,
+            Result::Err(error) => return Result::Err(EntryError {
+                kind: EntryErrorKind::Type(error.kind),
+                span: error.span,
+                related: Option::None,
+            }),
+        }
+        if count == 1 {
+            return Result::Ok(ty)
+        }
+        let element: Code<TyList> = quote type { ${ty} }
+        types_out = append(types_out, element)
+        ordinal += 1
+    }
+    Result::Ok(quote type { (${..types_out}) })
+}

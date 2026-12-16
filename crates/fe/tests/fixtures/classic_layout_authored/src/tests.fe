@@ -1,0 +1,56 @@
+use ingot::token::{Packed, PackedMsg}
+use ingot::pair::{PackedPair, PackedPairMsg}
+use ingot::bodies::{Bodies, BodiesMsg}
+use std::evm::{Address, Evm}
+
+#[test]
+fn classic_packed_dispatch() uses (evm: mut Evm) {
+    let first = evm.create2<Packed>(value: Wei::zero(), args: (), salt: 0)
+    let second = evm.create2<Packed>(value: Wei::zero(), args: (), salt: 1)
+    assert!(first != second)
+
+    for addr in [first, second] {
+        let foo: u256 = evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: PackedMsg::Foo { x: 9 })
+        let bar: u256 = evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: PackedMsg::Bar { x: 11 })
+        assert!(foo == 9)
+        assert!(bar == 11)
+    }
+}
+
+fn pair(_ addr: Address) -> (u8, u8) uses (evm: mut Evm) {
+    let left: u8 = evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: PackedPairMsg::GetLeft {})
+    let right: u8 = evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: PackedPairMsg::GetRight {})
+    (left, right)
+}
+
+#[test]
+fn classic_packed_writes_preserve_other_lanes_and_instances() uses (evm: mut Evm) {
+    let first = evm.create2<PackedPair>(value: Wei::zero(), args: (), salt: 0)
+    let second = evm.create2<PackedPair>(value: Wei::zero(), args: (), salt: 1)
+    assert!(first != second)
+
+    evm.call(addr: first, gas: 100000, value: Wei::zero(), message: PackedPairMsg::SetLeft { value: 23 })
+    let (left, right) = pair(first)
+    assert!(left == 23 && right == 0)
+
+    evm.call(addr: first, gas: 100000, value: Wei::zero(), message: PackedPairMsg::SetRight { value: 41 })
+    let (left, right) = pair(first)
+    assert!(left == 23 && right == 41)
+
+    evm.call(addr: second, gas: 100000, value: Wei::zero(), message: PackedPairMsg::SetRight { value: 13 })
+    let (left, right) = pair(second)
+    assert!(left == 0 && right == 13)
+
+    evm.call(addr: first, gas: 100000, value: Wei::zero(), message: PackedPairMsg::SetLeft { value: 19 })
+    let (left, right) = pair(first)
+    assert!(left == 19 && right == 41)
+}
+
+#[test]
+fn classic_unnamed_parameter_and_loop() uses (evm: mut Evm) {
+    let addr = evm.create2<Bodies>(value: Wei::zero(), args: (), salt: 0)
+    let unnamed: u256 = evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: BodiesMsg::Unnamed { p0: 9 })
+    let result: u256 = evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: BodiesMsg::Run {})
+    assert!(unnamed == 17)
+    assert!(result == 12)
+}

@@ -206,6 +206,8 @@ impl<'db> Body<'db> {
 pub enum BodyKind {
     FuncBody,
     Anonymous,
+    /// The writer-side form of a const expression that contains a quotation hole.
+    QuoteTemplate,
 }
 
 #[derive(Debug, Hash, Clone, PartialEq, Eq, SalsaValue)]
@@ -281,6 +283,7 @@ pub struct BodySourceMap {
     pub stmt_map: SourceNodeMap<ast::Stmt, StmtId>,
     pub expr_map: SourceNodeMap<ast::Expr, ExprId>,
     pub pat_map: SourceNodeMap<ast::Pat, PatId>,
+    pub record_pat_fields: SourceNodeMap<ast::RecordPatField, PatId>,
     pub quote_mods: Vec<u16>,
     /// Open names of spliced quotes bound only by bare pattern names.
     pub open_name_binders: Vec<OpenNameBinders>,

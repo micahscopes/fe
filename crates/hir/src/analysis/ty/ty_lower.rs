@@ -1,8 +1,8 @@
 use crate::core::hir_def::{
-    AuthoredFieldType, Body, CallableDef, Expr, GenericArg, GenericArgListId, GenericParam,
-    GenericParamOwner, GenericParamView, IdentId, ItemKind, KindBound as HirKindBound, Partial,
-    PathId, Stmt, TypeAlias as HirTypeAlias, TypeBound, TypeId as HirTyId, TypeKind as HirTyKind,
-    TypeMode, scope_graph::ScopeId,
+    AuthoredFieldType, Body, BodyKind, CallableDef, Expr, GenericArg, GenericArgListId,
+    GenericParam, GenericParamOwner, GenericParamView, IdentId, ItemKind,
+    KindBound as HirKindBound, Partial, PathId, Stmt, TypeAlias as HirTypeAlias, TypeBound,
+    TypeId as HirTyId, TypeKind as HirTyKind, TypeMode, scope_graph::ScopeId,
 };
 use salsa::SalsaValue;
 use smallvec::smallvec;
@@ -313,8 +313,10 @@ pub(crate) fn lower_opt_const_body<'db>(
     let Some(body) = body.to_opt() else {
         return ConstTyId::invalid(db, InvalidCause::ParseError);
     };
-    if lowering_cx.const_bodies() == ConstBodyLowering::Deferred {
-        if let Some(path) = const_body_simple_path(db, body)
+    let quote_template = body.body_kind(db) == BodyKind::QuoteTemplate;
+    if quote_template || lowering_cx.const_bodies() == ConstBodyLowering::Deferred {
+        if !quote_template
+            && let Some(path) = const_body_simple_path(db, body)
             && path.parent(db).is_none()
             && matches!(
                 resolve_ident_to_bucket(db, path, scope)

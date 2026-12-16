@@ -8,7 +8,7 @@ use super::{
     },
 };
 use crate::{
-    hir_def::scope_graph::DeclarationElement,
+    hir_def::scope_graph::{DeclarationElement, RequirementList},
     hir_def::{
         AttrListId, Body, BodyKind, CompBinOp, EffectParamListId, FuncParamListId, GenericArg,
         GenericArgListId, GenericParamListId, IdentId, IntegerId, ModeMarker, Partial, PathId,
@@ -25,8 +25,8 @@ pub struct MsgDiagnostic {
     pub file: common::file::File,
     /// Range of the primary span.
     pub primary_range: parser::TextRange,
-    /// Range of the secondary span, when the diagnostic relates two declarations.
-    pub secondary_range: Option<parser::TextRange>,
+    /// The other declaration in a diagnostic spanning two declarations.
+    pub secondary_span: Option<common::diagnostics::Span>,
     pub variant_name: String,
 }
 
@@ -424,6 +424,24 @@ pub(super) fn report_unsupported_member_attrs<'db>(
     );
 }
 
+/// Check the destination restriction when fields are written in another quote.
+pub(super) fn report_unsupported_entry_field_unsafe(
+    ctxt: &mut FileLowerCtxt<'_>,
+    field: &ast::RecordFieldDef,
+) {
+    if field
+        .syntax()
+        .parent()
+        .is_some_and(|parent| parent.kind() == parser::SyntaxKind::RecordFieldDefList)
+        && let Some(keyword) = field.unsafe_kw()
+    {
+        ctxt.record_generation_error(
+            keyword.text_range(),
+            "only struct and enum variant fields can be `unsafe`",
+        );
+    }
+}
+
 pub(super) fn report_unsupported_field_mut<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     field: &ast::RecordFieldDef,
@@ -435,7 +453,7 @@ pub(super) fn report_unsupported_field_mut<'db>(
     let db = ctxt.db();
     ctxt.report(FieldModifierError {
         kind: FieldModifierErrorKind::UnsupportedMut,
-        file: ctxt.top_mod().file(db),
+        file: ctxt.syntax_top_mod().file(db),
         primary_range: mut_kw.text_range(),
         field_kind,
         field_name: field.name().map(|name| name.text().to_string()),
@@ -739,7 +757,7 @@ impl<'db> Func<'db> {
             .map(|params| FuncParamListId::lower_ast(ctxt, params, is_extern))
             .into();
         let ret_ty = sig.ret_ty().map(|ty| TypeId::lower_ast(ctxt, ty));
-        let effects = lower_uses_clause_opt(ctxt, ast.sig().uses_clause());
+        let effects = lower_uses_clause_opt(ctxt, ast.sig().uses_clause(), RequirementList::Item);
         let vis = super::lower_visibility(&ast);
         let is_unsafe = super::lower_is_unsafe(&ast);
         let is_const = ast.const_kw().is_some();
@@ -870,9 +888,10 @@ impl<'db> Struct<'db> {
 pub(super) fn lower_uses_clause_opt<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     uses: Option<ast::UsesClause>,
+    site: RequirementList,
 ) -> EffectParamListId<'db> {
     let (list, param) = uses.map_or((None, None), |uses| (uses.param_list(), uses.param()));
-    lower_uses_params(ctxt, list, param)
+    lower_uses_params(ctxt, list, param, site)
 }
 
 /// Lowers the effects of a `uses` clause or row: a list or a single entry.
@@ -880,14 +899,17 @@ fn lower_uses_params<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     list: Option<ast::UsesParamList>,
     param: Option<ast::UsesParam>,
+    site: RequirementList,
 ) -> EffectParamListId<'db> {
     use crate::hir_def::EffectParam;
 
-    let data: Vec<_> = list
-        .into_iter()
-        .flatten()
-        .chain(param)
-        .map(|p| EffectParam {
+    let mut data = Vec::new();
+    let mut lower = |ctxt: &mut FileLowerCtxt<'db>, p: ast::UsesParam| {
+        ctxt.record_declaration_element(
+            DeclarationElement::Requirement(site, data.len()),
+            p.syntax(),
+        );
+        data.push(EffectParam {
             name: ctxt
                 .lower_name(p.name().map(|n| n.syntax()), p.name_hole())
                 .to_opt(),
@@ -899,13 +921,23 @@ fn lower_uses_params<'db>(
             } else {
                 ModeMarker::None
             },
-        })
-        .collect();
+        });
+    };
+    if let Some(list) = list {
+        super::generated::lower_declaration_elements(
+            ctxt,
+            list.syntax(),
+            common::generation::FrozenCodeKind::Uses,
+            &mut lower,
+        );
+    } else if let Some(param) = param {
+        lower(ctxt, param);
+    }
     EffectParamListId::new(ctxt.db(), data)
 }
 
 impl<'db> AssocRow<'db> {
-    fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitUsesItem) -> Self {
+    fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::TraitUsesItem, index: usize) -> Self {
         validate_assoc_item_attrs(
             ctxt,
             ast.attr_list(),
@@ -914,9 +946,14 @@ impl<'db> AssocRow<'db> {
         );
         AssocRow {
             name: ctxt.lower_name(ast.name(), ast.name_hole()),
-            effects: ast
-                .eq()
-                .map(|_| lower_uses_params(ctxt, ast.param_list(), ast.param())),
+            effects: ast.eq().map(|_| {
+                lower_uses_params(
+                    ctxt,
+                    ast.param_list(),
+                    ast.param(),
+                    RequirementList::AssocRow(index),
+                )
+            }),
         }
     }
 }
@@ -1182,7 +1219,9 @@ impl<'db> Trait<'db> {
                     );
                     consts.push(AssocConstDecl::lower_ast(ctxt, c));
                 }
-                ast::TraitItemKind::Uses(row) => rows.push(AssocRow::lower_ast(ctxt, row)),
+                ast::TraitItemKind::Uses(row) => {
+                    rows.push(AssocRow::lower_ast(ctxt, row, rows.len()))
+                }
                 ast::TraitItemKind::Shape(shape) => {
                     validate_assoc_item_attrs(
                         ctxt,
@@ -1338,7 +1377,7 @@ impl<'db> ImplTrait<'db> {
                                             });
                                         }
                                         ast::TraitItemKind::Uses(row) => {
-                                            rows.push(AssocRow::lower_ast(ctxt, row));
+                                            rows.push(AssocRow::lower_ast(ctxt, row, rows.len()));
                                         }
                                         _ => ctxt.record_generation_error(
                                             member.syntax().text_range(),
@@ -1400,7 +1439,9 @@ impl<'db> ImplTrait<'db> {
                         );
                         consts.push(AssocConstDef::lower_ast(ctxt, c));
                     }
-                    ast::TraitItemKind::Uses(row) => rows.push(AssocRow::lower_ast(ctxt, row)),
+                    ast::TraitItemKind::Uses(row) => {
+                        rows.push(AssocRow::lower_ast(ctxt, row, rows.len()))
+                    }
                     ast::TraitItemKind::Shape(shape) => {
                         validate_assoc_item_attrs(
                             ctxt,

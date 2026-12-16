@@ -4,7 +4,7 @@ use crate::{
     hir_def::{
         AttrListId, BlockKind, Body, BodyKind, Contract, ContractInit, ContractRecv,
         ContractRecvArm, ContractRecvArmListId, ContractRecvListId, Expr, FieldDef, FieldDefListId,
-        FuncParamListId, Pat, TrackedItemVariant, TypeId,
+        FuncParamListId, Pat, TrackedItemVariant, TypeId, scope_graph::RequirementList,
     },
     lower::{
         FileLowerCtxt,
@@ -20,11 +20,20 @@ pub(super) const SLOT_TARGETS: &str = "`mut` contract fields";
 
 impl<'db> ContractRecvArmListId<'db> {
     fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, recv_idx: usize, ast: ast::RecvArmList) -> Self {
-        let arms = ast
-            .into_iter()
-            .enumerate()
-            .map(|(idx, arm)| ContractRecvArm::lower_ast(ctxt, recv_idx, idx, arm))
-            .collect::<Vec<_>>();
+        let mut arms = Vec::new();
+        super::generated::lower_declaration_elements(
+            ctxt,
+            ast.syntax(),
+            common::generation::FrozenCodeKind::RecvArms,
+            &mut |ctxt, arm: ast::RecvArm| {
+                let arm_idx = arms.len();
+                ctxt.record_declaration_element(
+                    crate::hir_def::scope_graph::DeclarationElement::RecvArm(recv_idx, arm_idx),
+                    arm.syntax(),
+                );
+                arms.push(ContractRecvArm::lower_ast(ctxt, recv_idx, arm_idx, arm));
+            },
+        );
         Self::new(ctxt.db(), arms)
     }
 }
@@ -42,8 +51,10 @@ impl<'db> ContractRecvArm<'db> {
         };
         let id = ctxt.joined_id(variant);
         let mut body_ctxt = BodyCtxt::new(ctxt, id);
+        body_ctxt.receiver_site = Some(true);
 
         let pat = Pat::lower_ast_opt(&mut body_ctxt, ast.pat());
+        body_ctxt.receiver_site = Some(false);
         let lets = body_ctxt.lower_field_lets(pat, ast.pat());
         let body_ast = ast
             .body()
@@ -62,7 +73,11 @@ impl<'db> ContractRecvArm<'db> {
         };
         let body = body_ctxt.build(body_ast.as_ref(), body_expr, BodyKind::FuncBody);
         let ret_ty = ast.ret_ty().map(|ty| TypeId::lower_ast(ctxt, ty));
-        let effects = lower_uses_clause_opt(ctxt, ast.uses_clause());
+        let effects = lower_uses_clause_opt(
+            ctxt,
+            ast.uses_clause(),
+            RequirementList::RecvArm(recv_idx, arm_idx),
+        );
         let attributes =
             super::payable::lower_contract_entry_attrs_opt(ctxt, ast.attr_list(), "recv arm");
 
@@ -86,7 +101,7 @@ impl<'db> Contract<'db> {
         let vis = super::lower_visibility(&ast);
         let fields = lower_contract_fields_opt(ctxt, ast.fields());
         // Contract-level uses clause
-        let effects = lower_uses_clause_opt(ctxt, ast.uses_clause());
+        let effects = lower_uses_clause_opt(ctxt, ast.uses_clause(), RequirementList::Item);
 
         let init = ast
             .init_block()
@@ -143,10 +158,19 @@ fn lower_contract_fields_opt<'db>(
 ) -> FieldDefListId<'db> {
     match ast {
         Some(cf) => {
-            let fields = cf
-                .into_iter()
-                .map(|field| lower_contract_field_def(ctxt, field))
-                .collect::<Vec<_>>();
+            let mut fields = Vec::new();
+            super::generated::lower_declaration_elements(
+                ctxt,
+                cf.syntax(),
+                common::generation::FrozenCodeKind::Fields,
+                &mut |ctxt, field: ast::RecordFieldDef| {
+                    ctxt.record_declaration_element(
+                        crate::hir_def::scope_graph::DeclarationElement::Field(fields.len()),
+                        field.syntax(),
+                    );
+                    fields.push(lower_contract_field_def(ctxt, field));
+                },
+            );
             FieldDefListId::new(ctxt.db(), fields)
         }
         None => FieldDefListId::new(ctxt.db(), Vec::new()),
@@ -157,6 +181,7 @@ fn lower_contract_field_def<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     ast: ast::RecordFieldDef,
 ) -> FieldDef<'db> {
+    super::item::report_unsupported_entry_field_unsafe(ctxt, &ast);
     super::item::report_unsupported_member_attrs(ctxt, ast.attr_list(), "field", None);
     let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
     let name = ctxt.lower_name(ast.name(), ast.name_hole());
@@ -226,7 +251,7 @@ fn lower_contract_init<'db>(
         .params()
         .map(|p| FuncParamListId::lower_ast(ctxt, p, false))
         .unwrap_or_else(|| FuncParamListId::new(db, vec![]));
-    let effects = lower_uses_clause_opt(ctxt, init_ast.uses_clause());
+    let effects = lower_uses_clause_opt(ctxt, init_ast.uses_clause(), RequirementList::Init);
     let body_ast = init_ast
         .body()
         .map(|b| ast::Expr::cast(b.syntax().clone()).unwrap());

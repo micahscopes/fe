@@ -1,0 +1,474 @@
+//! Classic layout descriptors and the physical contract fields they require.
+
+use classic_sol_dsl::{
+    ExprKind,
+    ParsedFullUnit,
+    ParsedUnit,
+    Span,
+    TypeArena,
+    TypeTag,
+    buf_push_bytes,
+    buf_push_u64,
+    compute_storage_layout,
+    spans_eq,
+}
+use core::meta::{Code, Fields, Ident, Item, Stmts, Ty, Uses, append, empty, ident}
+use ingot::quote_types::{QuoteTypeErrorKind, quote_type}
+use std::evm::{Address, TSlot}
+
+pub enum StorageErrorKind {
+    UnsupportedStorageType,
+    DuplicateName,
+    PhysicalNameCollision,
+    MissingLayoutBinding,
+    ConstantInitializerUnavailable,
+    UnsupportedConstantInitializer,
+    ConstantOutOfRange,
+    UnsupportedInitializer,
+    UnsupportedImmutableType,
+    ImmutableInitializerUnavailable,
+    PublicGetterUnavailable,
+    Type(QuoteTypeErrorKind),
+}
+
+pub struct StorageError {
+    pub kind: StorageErrorKind,
+    pub span: Span,
+    pub related: Option<Span>,
+}
+
+pub enum StorageSpace { Persistent, Transient }
+impl Copy for StorageSpace {}
+
+pub enum ScalarEncoding { Unsigned, Signed, Boolean, Address }
+impl Copy for ScalarEncoding {}
+
+pub struct SlotAccess {
+    /// The field to request as an ordinary Fe effect, for either reads or writes.
+    pub physical_index: usize,
+    pub encoding: ScalarEncoding,
+    pub bit_shift: u256,
+    pub bit_width: u256,
+    pub value_mask: u256,
+    pub slot_mask: u256,
+}
+impl Copy for SlotAccess {}
+
+pub enum LogicalAccess {
+    Direct(SlotAccess),
+    Packed(SlotAccess),
+    Constant,
+    Immutable,
+}
+impl Copy for LogicalAccess {}
+
+pub struct LogicalStorage {
+    pub name: Ident,
+    pub source_name: Span,
+    pub ty: Code<Ty>,
+    pub access: LogicalAccess,
+    pub needs_public_getter: bool,
+}
+impl Copy for LogicalStorage {}
+
+pub struct PhysicalStorage {
+    pub name: Ident,
+    pub source_name: Span,
+    pub ty: Code<Ty>,
+    pub space: StorageSpace,
+    pub slot: u16,
+}
+impl Copy for PhysicalStorage {}
+
+pub struct StorageDescriptors<const MAX_VARS: usize> {
+    /// Indexed by the original state variable ordinal.
+    pub logical: [Option<LogicalStorage>; MAX_VARS],
+    pub logical_count: usize,
+    /// Dense, ordered by the first logical declaration using the field.
+    pub physical: [Option<PhysicalStorage>; MAX_VARS],
+    pub physical_count: usize,
+    pub persistent_slots: u16,
+    pub transient_slots: u16,
+}
+impl<const MAX_VARS: usize> Copy for StorageDescriptors<MAX_VARS> {}
+
+const fn storage_error(_ kind: own StorageErrorKind, _ span: Span) -> StorageError {
+    StorageError { kind, span, related: Option::None }
+}
+
+/// Record the original layout's roles and dimensions. Initializer AST nodes
+/// are consumed separately when placing the declarations.
+pub const fn describe_storage<
+    const N: usize,
+    const TCAP: usize,
+    const PCAP: usize,
+    const MAX_VARS: usize,
+    const MAX_FNS: usize,
+    const MAX_EVS: usize,
+    const MAX_ERRS: usize,
+>(
+    _ src: [u8; N],
+    _ unit: ParsedUnit<TCAP, PCAP, MAX_VARS, MAX_FNS, MAX_EVS, MAX_ERRS>,
+) -> Result<StorageError, StorageDescriptors<MAX_VARS>> {
+    let count = unit.target.state_var_count
+    var index: usize = 0
+    while index < count {
+        let field = unit.target.state_vars[index]
+        if !field.is_constant && !field.is_immutable {
+            // Reject unsupported shapes before asking the layout to size them.
+            match scalar_encoding(unit.types, field.ty, field.name) {
+                Result::Ok(_) => (),
+                Result::Err(error) => return Result::Err(error),
+            }
+        }
+        var earlier: usize = 0
+        while earlier < index {
+            let previous = unit.target.state_vars[earlier].name
+            if spans_eq(src, previous, field.name) {
+                return Result::Err(StorageError {
+                    kind: StorageErrorKind::DuplicateName,
+                    span: field.name,
+                    related: Option::Some(previous),
+                })
+            }
+            earlier += 1
+        }
+        index += 1
+    }
+
+    let layout = compute_storage_layout(unit.types, unit.target)
+    var result: StorageDescriptors<MAX_VARS> = StorageDescriptors {
+        logical: [Option::None; MAX_VARS],
+        logical_count: count,
+        physical: [Option::None; MAX_VARS],
+        physical_count: 0,
+        persistent_slots: layout.persistent_slots,
+        transient_slots: layout.transient_slots,
+    }
+    var binding_index: usize = 0
+    var last_packed: Option<(u16, usize)> = Option::None
+    index = 0
+    while index < count {
+        let field = unit.target.state_vars[index]
+        let name = ident(src, field.name.start, field.name.end())
+        let ty = match quote_type(unit.types, field.ty) {
+            Result::Ok(ty) => ty,
+            Result::Err(error) => return Result::Err(storage_error(StorageErrorKind::Type(error.kind), error.span)),
+        }
+        let access = if field.is_constant {
+            LogicalAccess::Constant
+        } else if field.is_immutable {
+            LogicalAccess::Immutable
+        } else {
+            if binding_index >= layout.binding_count {
+                return Result::Err(storage_error(StorageErrorKind::MissingLayoutBinding, field.name))
+            }
+            let binding = layout.bindings[binding_index]
+            if (binding.var_index as usize) != index {
+                return Result::Err(storage_error(StorageErrorKind::MissingLayoutBinding, field.name))
+            }
+            binding_index += 1
+
+            var physical_index = result.physical_count
+            if binding.is_packed {
+                if let Option::Some((slot, previous)) = last_packed {
+                    if slot == binding.slot {
+                        physical_index = previous
+                    }
+                }
+            }
+
+            if physical_index == result.physical_count {
+                let physical_name = if binding.is_packed {
+                    let (bytes, length) = packed_name(binding.slot)
+                    var i: usize = 0
+                    while i < layout.binding_count {
+                        let other = layout.bindings[i]
+                        if !other.is_packed {
+                            let original = unit.target.state_vars[other.var_index as usize].name
+                            if matches_name(src, original, bytes, length) {
+                                return Result::Err(StorageError {
+                                    kind: StorageErrorKind::PhysicalNameCollision,
+                                    span: original,
+                                    related: Option::Some(field.name),
+                                })
+                            }
+                        }
+                        i += 1
+                    }
+                    last_packed = Option::Some((binding.slot, physical_index))
+                    ident(bytes, 0, length)
+                } else {
+                    name
+                }
+                let physical_ty: Code<Ty> = if binding.is_packed {
+                    quote type { u256 }
+                } else if binding.is_transient {
+                    quote type { TSlot<${ty}> }
+                } else {
+                    ty
+                }
+                result.physical[physical_index] = Option::Some(PhysicalStorage {
+                    name: physical_name,
+                    source_name: field.name,
+                    ty: physical_ty,
+                    space: if binding.is_transient { StorageSpace::Transient } else { StorageSpace::Persistent },
+                    slot: binding.slot,
+                })
+                result.physical_count += 1
+            }
+            let encoding = match scalar_encoding(unit.types, field.ty, field.name) {
+                Result::Ok(encoding) => encoding,
+                Result::Err(error) => return Result::Err(error),
+            }
+            let bit_shift = (binding.byte_offset as u256) * 8
+            let width = (binding.byte_width as u256) * 8
+            let value_mask = u256::max() >> (256 - width)
+            let slot_access = SlotAccess {
+                physical_index,
+                encoding,
+                bit_shift,
+                bit_width: width,
+                value_mask,
+                slot_mask: value_mask << bit_shift,
+            }
+            if binding.is_packed { LogicalAccess::Packed(slot_access) } else { LogicalAccess::Direct(slot_access) }
+        }
+        result.logical[index] = Option::Some(LogicalStorage {
+            name,
+            source_name: field.name,
+            ty,
+            access,
+            needs_public_getter: field.visibility == classic_sol_dsl::Visibility::Public,
+        })
+        index += 1
+    }
+
+    Result::Ok(result)
+}
+
+pub struct StorageInitialization {
+    pub requirements: Code<Uses>,
+    pub statements: Code<Stmts>,
+}
+impl Copy for StorageInitialization {}
+
+pub struct StorageDeclarations<const MAX_VARS: usize> {
+    pub descriptors: StorageDescriptors<MAX_VARS>,
+    pub constants: Code<Item>,
+    pub fields: Code<Fields>,
+    /// Supplies the body and effects for one ordinary init when required.
+    pub initialization: Option<StorageInitialization>,
+}
+
+/// Build storage declarations and retain the exact layout they came from.
+pub const fn fold_storage<
+    const N: usize,
+    const TCAP: usize,
+    const PCAP: usize,
+    const MAX_VARS: usize,
+    const MAX_FNS: usize,
+    const MAX_EVS: usize,
+    const MAX_ERRS: usize,
+    const ECAP: usize,
+    const SCAP: usize,
+>(
+    _ src: [u8; N],
+    _ full: ParsedFullUnit<TCAP, PCAP, MAX_VARS, MAX_FNS, MAX_EVS, MAX_ERRS, ECAP, SCAP>,
+) -> Result<StorageError, StorageDeclarations<MAX_VARS>> {
+    let unit = full.unit
+    let descriptors = match describe_storage(src, unit) {
+        Result::Ok(descriptors) => descriptors,
+        Result::Err(error) => return Result::Err(error),
+    }
+    var constants = empty<Item>()
+    var fields = empty<Fields>()
+    var initialization: Option<StorageInitialization> = Option::None
+
+    var index: usize = 0
+    while index < descriptors.logical_count {
+        if let Option::Some(logical) = descriptors.logical[index] {
+            let original = unit.target.state_vars[index]
+            let name = logical.name
+            let ty = logical.ty
+            if logical.needs_public_getter {
+                return Result::Err(storage_error(StorageErrorKind::PublicGetterUnavailable, logical.source_name))
+            }
+            match logical.access {
+                LogicalAccess::Constant => {
+                    let span = match original.initializer_span {
+                        Option::Some(span) => span,
+                        Option::None => return Result::Err(storage_error(StorageErrorKind::ConstantInitializerUnavailable, logical.source_name)),
+                    }
+                    let expr_index = match original.initializer_expr {
+                        Option::Some(id) => id as usize,
+                        Option::None => return Result::Err(storage_error(StorageErrorKind::UnsupportedConstantInitializer, span)),
+                    }
+                    if expr_index >= full.ast.expr_count || expr_index >= ECAP {
+                        return Result::Err(storage_error(StorageErrorKind::UnsupportedConstantInitializer, span))
+                    }
+                    let expr = full.ast.exprs[expr_index]
+                    let parsed_ty = unit.types.nodes[original.ty as usize]
+                    if parsed_ty.tag != TypeTag::Uint || !native_word(parsed_ty.width) {
+                        return Result::Err(storage_error(StorageErrorKind::UnsupportedStorageType, parsed_ty.span))
+                    }
+                    if expr.kind != ExprKind::NumberLit {
+                        return Result::Err(storage_error(StorageErrorKind::UnsupportedConstantInitializer, span))
+                    }
+                    let value = match unsigned_literal(src, expr.span, parsed_ty.width) {
+                        Result::Ok(value) => value,
+                        Result::Err(error) => return Result::Err(error),
+                    }
+                    constants = append(constants, quote { const ${name}: ${ty} = ${value}.downcast_truncate() })
+                }
+                LogicalAccess::Immutable => {
+                    if let Option::Some(span) = original.initializer_span {
+                        return Result::Err(storage_error(StorageErrorKind::UnsupportedInitializer, span))
+                    }
+                    let parsed_ty = unit.types.nodes[original.ty as usize]
+                    if parsed_ty.tag != TypeTag::Address {
+                        return Result::Err(storage_error(StorageErrorKind::UnsupportedImmutableType, parsed_ty.span))
+                    }
+                    var function: usize = 0
+                    while function < unit.target.function_count {
+                        // Until constructor translation can supply the immutable's
+                        // assignments, do not replace written initialization.
+                        if unit.target.functions[function].is_constructor {
+                            return Result::Err(storage_error(StorageErrorKind::ImmutableInitializerUnavailable, logical.source_name))
+                        }
+                        function += 1
+                    }
+                    fields = append(fields, quote fields { ${name}: ${ty} })
+                    let requirement: Code<Uses> = quote uses { mut ${name} }
+                    let statement: Code<Stmts> = quote stmts {
+                        ${name} = Address::new(0)
+                    }
+                    let init = match initialization {
+                        Option::None => StorageInitialization { requirements: requirement, statements: statement },
+                        Option::Some(current) => StorageInitialization {
+                            requirements: append(current.requirements, requirement),
+                            statements: append(current.statements, statement),
+                        },
+                    }
+                    initialization = Option::Some(init)
+                }
+                _ => {
+                    if let Option::Some(span) = original.initializer_span {
+                        return Result::Err(storage_error(StorageErrorKind::UnsupportedInitializer, span))
+                    }
+                }
+            }
+        }
+        index += 1
+    }
+
+    var physical_fields = empty<Fields>()
+    index = 0
+    while index < descriptors.physical_count {
+        if let Option::Some(physical) = descriptors.physical[index] {
+            let name = physical.name
+            let slot = physical.slot as u256
+            let ty = physical.ty
+            physical_fields = append(physical_fields, quote fields {
+                #[slot(${slot})]
+                mut ${name}: ${ty}
+            })
+        }
+        index += 1
+    }
+    Result::Ok(StorageDeclarations {
+        descriptors,
+        constants,
+        fields: append(physical_fields, fields),
+        initialization,
+    })
+}
+
+const fn native_word(_ width: u16) -> bool {
+    width == 8 || width == 16 || width == 32 || width == 64 || width == 128 || width == 256
+}
+
+/// Decode a NumberLit's decimal digits. Check the target range before any
+/// narrowing cast and before multiplying, even for a full-width uint256.
+const fn unsigned_literal<const N: usize>(
+    _ src: [u8; N],
+    _ span: Span,
+    _ width: u16,
+) -> Result<StorageError, u256> {
+    let limit = u256::max() >> (256 - (width as u256))
+    var value: u256 = 0
+    var index = span.start
+    while index < span.end() {
+        let byte = src[index]
+        if byte < b'0' || byte > b'9' {
+            return Result::Err(storage_error(StorageErrorKind::UnsupportedConstantInitializer, span))
+        }
+        let digit = (byte - b'0') as u256
+        if value > (limit - digit) / 10 {
+            return Result::Err(storage_error(StorageErrorKind::ConstantOutOfRange, span))
+        }
+        value = value * 10 + digit
+        index += 1
+    }
+    Result::Ok(value)
+}
+
+const fn scalar_encoding<const TCAP: usize>(
+    _ types: TypeArena<TCAP>,
+    _ id: u16,
+    _ name: Span,
+) -> Result<StorageError, ScalarEncoding> {
+    let index = id as usize
+    if index >= types.count || index >= TCAP {
+        return Result::Err(storage_error(StorageErrorKind::UnsupportedStorageType, name))
+    }
+    let ty = types.nodes[index]
+    let native_width = native_word(ty.width)
+    match ty.tag {
+        TypeTag::Bool => Result::Ok(ScalarEncoding::Boolean),
+        TypeTag::Address => Result::Ok(ScalarEncoding::Address),
+        TypeTag::Uint => {
+            if native_width {
+                return Result::Ok(ScalarEncoding::Unsigned)
+            }
+            Result::Err(storage_error(StorageErrorKind::UnsupportedStorageType, ty.span))
+        }
+        TypeTag::Int => {
+            if native_width {
+                return Result::Ok(ScalarEncoding::Signed)
+            }
+            Result::Err(storage_error(StorageErrorKind::UnsupportedStorageType, ty.span))
+        }
+        _ => {
+            let span = if ty.span.len == 0 { name } else { ty.span }
+            Result::Err(storage_error(StorageErrorKind::UnsupportedStorageType, span))
+        }
+    }
+}
+
+const fn packed_name(_ slot: u16) -> ([u8; 17], usize) {
+    var bytes: [u8; 17] = [0; 17]
+    var length: usize = 0
+    let _ = buf_push_bytes(mut bytes, mut length, b"packed_slot_")
+    let _ = buf_push_u64(mut bytes, mut length, slot as u64)
+    (bytes, length)
+}
+
+const fn matches_name<const N: usize>(
+    _ src: [u8; N],
+    _ original: Span,
+    _ name: [u8; 17],
+    _ length: usize,
+) -> bool {
+    if original.len != length {
+        return false
+    }
+    var index: usize = 0
+    while index < length {
+        if src[original.start + index] != name[index] {
+            return false
+        }
+        index += 1
+    }
+    true
+}

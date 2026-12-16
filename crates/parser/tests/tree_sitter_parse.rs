@@ -1449,7 +1449,7 @@ fn parser_splice_positions(source: &str) -> Vec<&'static str> {
                 .children_with_tokens()
                 .any(|element| element.kind() == SyntaxKind::Dot2)
         })
-        .map(|node| match node.parent().map(|parent| parent.kind()) {
+        .map(|node| match node.parent().as_ref().map(SyntaxNode::kind) {
             Some(SyntaxKind::TupleType) => "tuple_type",
             Some(SyntaxKind::TypeGenericArg) => "generic_arg_list",
             Some(SyntaxKind::TupleExpr) => "tuple_expression",
@@ -1458,6 +1458,33 @@ fn parser_splice_positions(source: &str) -> Vec<&'static str> {
             Some(SyntaxKind::WhereClause) => "where_clause",
             Some(SyntaxKind::QuoteItemList) => "quote_items",
             Some(SyntaxKind::QuoteTypeList) => "quote_type_list",
+            Some(SyntaxKind::UsesParamList) => {
+                if node
+                    .ancestors()
+                    .nth(2)
+                    .is_some_and(|node| node.kind() == SyntaxKind::QuoteExpr)
+                {
+                    "quote_uses_list"
+                } else {
+                    "uses_param_list"
+                }
+            }
+            Some(SyntaxKind::QuoteStmtList) => "quote_statement_list",
+            Some(SyntaxKind::BlockExpr) => "block",
+            Some(SyntaxKind::RecordPatFieldList) => {
+                match node.ancestors().nth(2).map(|node| node.kind()) {
+                    Some(SyntaxKind::QuoteExpr) => "quote_pattern_field_list",
+                    Some(SyntaxKind::RecordPat)
+                        if node
+                            .ancestors()
+                            .nth(3)
+                            .is_some_and(|node| node.kind() == SyntaxKind::RecvArm) =>
+                    {
+                        "recv_arm_pattern"
+                    }
+                    _ => "record_pattern",
+                }
+            }
             other => panic!("{source}: a list splice in {other:?}"),
         })
         .collect()
@@ -1554,6 +1581,26 @@ fn tree_sitter_holds_a_list_splice_in_the_positions_the_parser_accepts() {
             vec!["quote_items"],
         ),
         (
+            "const fn m() { quote! { ${..items}\n fn f() { ${..steps} } } }",
+            vec!["quote_items", "block"],
+        ),
+        (
+            "const fn m() { quote { const fn f() { ${..steps} } } }",
+            vec!["block"],
+        ),
+        (
+            "const fn m() { quote { const fn f() { let y = 1\n ${..steps}\n y } } }",
+            vec!["block"],
+        ),
+        (
+            "const fn m() { quote { if true { ${..steps} } } }",
+            vec!["block"],
+        ),
+        (
+            "const fn m() { quote stmts { ${..steps} } }",
+            vec!["quote_statement_list"],
+        ),
+        (
             "const fn m() { quote type { u8, ${..ts} } }",
             vec!["quote_type_list"],
         ),
@@ -1642,15 +1689,14 @@ fn tree_sitter_and_the_parser_refuse_a_list_splice_outside_a_list() {
         "const fn m() { quote { fn f(_ x: ${..t}) {} } }",
         "const fn m() { quote { type S = Pair<A = ${..ts}> } }",
         // a labeled call argument, an operand, an index, a field receiver,
-        // an initializer, a record field value, a statement of a block
+        // an initializer, a record field value or a return value
         "const fn m() { quote { const fn f() -> u8 { g(a: ${..xs}) } } }",
         "const fn m() { quote { const fn f() { ${..a} + 1 } } }",
         "const fn m() { quote { const fn f() { x[${..i}] } } }",
         "const fn m() { quote { const fn f() { ${..a}.x } } }",
         "const fn m() { quote { const fn f() { let y = ${..xs} } } }",
         "const fn m() { quote { const fn f() { S { x: ${..v} } } } }",
-        "const fn m() { quote { const fn f() { ${..a} } } }",
-        "const fn m() { quote { const fn f() { let y = 1\n ${..xs} } } }",
+        "const fn m() { quote { const fn f() { return ${..xs} } } }",
         // a pattern
         "const fn m() { quote { (_, ${..p}) } }",
         // outside any quotation
@@ -1675,6 +1721,7 @@ fn tree_sitter_and_the_parser_refuse_a_list_splice_outside_a_list() {
         "const fn m() { quote { const fn f() -> u8 { g(a: ${xs}) } } }",
         "const fn m() { quote { const fn f() { ${a} + 1 } } }",
         "const fn m() { quote { const fn f() { S { x: ${v} } } } }",
+        "const fn m() { quote { const fn f() { return ${xs} } } }",
         "const fn m() { quote { const fn f() { let y = 1\n ${xs} } } }",
         "const fn m() { quote { (_, ${p}) } }",
         "const fn m() { quote { impl S { ${ms} } } }",
@@ -1694,13 +1741,20 @@ fn tree_sitter_and_the_parser_refuse_a_quotation_of_only_marked_splices() {
     assert!(errors.is_empty(), "{ordinary}: {errors:?}");
     assert!(parse_errors(&mut parser, ordinary).is_empty(), "{ordinary}");
 
-    let marked = "const fn m() { quote { ${..xs} } }";
-    let (_, errors) = parse_source_file(marked, RecoveryMode::NoRecover);
-    assert!(!errors.is_empty(), "the parser accepted {marked}");
-    assert!(
-        !parse_errors(&mut parser, marked).is_empty(),
-        "tree-sitter accepted {marked}"
-    );
+    for marked in [
+        "const fn m() { quote { ${..xs} } }",
+        "const fn m() { quote! { ${..xs}\n ${..ys} } }",
+        "const fn m() { quote(v) { ${..xs} } }",
+        "const fn m() { quote { ${..xs}\n v } }",
+        "const fn m() { quote { let v = 1\n ${..xs} } }",
+    ] {
+        let (_, errors) = parse_source_file(marked, RecoveryMode::NoRecover);
+        assert!(!errors.is_empty(), "the parser accepted {marked}");
+        assert!(
+            !parse_errors(&mut parser, marked).is_empty(),
+            "tree-sitter accepted {marked}"
+        );
+    }
 }
 
 #[test]
@@ -1805,6 +1859,247 @@ fn tree_sitter_agrees_on_record_initializer_brace_line() {
             tree_sitter_records(&mut parser, source),
             expected,
             "tree-sitter: {name}",
+        );
+    }
+}
+
+#[test]
+fn tree_sitter_agrees_on_message_variant_and_receiver_arm_quotations() {
+    use fe_parser::{SyntaxKind, SyntaxNode};
+
+    let mut parser = new_parser();
+    let cases = [
+        (
+            "const fn make() { quote recv_arms { Ping { x: y } } }",
+            &["recv_arm_list"][..],
+            0,
+        ),
+        (
+            "const fn make() { quote msg_variants { Ping { #[example]\nx: u256 } } }",
+            &["msg_variant_list"][..],
+            0,
+        ),
+        (
+            "const fn make() { quote msg_variants {} }",
+            &["msg_variant_list"][..],
+            0,
+        ),
+        (
+            "const fn make() { quote recv_arms {} }",
+            &["recv_arm_list"][..],
+            0,
+        ),
+        (
+            r#"const fn make() {
+    quote msg_variants {
+        #[selector = 1]
+        ${variant} { ${field}: u256 } -> u256,
+        // Additional variants
+        ${..variants},
+        #[selector = 2]
+        Last,
+    }
+    quote recv_arms {
+        #[payable]
+        CounterMsg::Inc { x } -> u256 { x }
+        // Additional arms
+        ${..arms}
+        _ { () }
+    }
+}"#,
+            &["msg_variant_list", "recv_arm_list"][..],
+            2,
+        ),
+        (
+            r#"const fn make() {
+    quote {
+        pub msg ${message} {
+            #[selector = 1]
+            ${variant} { ${field}: u256, ${..fields} } -> u256,
+            ${..variants},
+            #[selector = 2]
+            Last,
+        }
+        pub contract Counter {
+            ${..storage}
+            recv {
+                CounterMsg::Inc { x } -> u256 { x }
+                ${..arms}
+                _ { () }
+            }
+        }
+    }
+}"#,
+            &[][..],
+            4,
+        ),
+        (
+            r#"msg CounterMsg {
+    #[selector = 1]
+    Inc { x: u256 } -> u256,
+}
+contract Counter {
+    recv {
+        CounterMsg::Inc { x } -> u256 { x }
+    }
+}
+fn msg_variants() {}
+fn recv_arms() {}"#,
+            &[][..],
+            0,
+        ),
+    ];
+
+    for (source, bodies, spread_count) in cases {
+        let (green, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let root = SyntaxNode::new_root(green);
+        let native_bodies: Vec<_> = root
+            .descendants()
+            .filter(|node| node.kind() == SyntaxKind::QuoteExpr)
+            .flat_map(|node| node.children())
+            .filter_map(|node| match node.kind() {
+                SyntaxKind::MsgVariantList => Some("msg_variant_list"),
+                SyntaxKind::RecvArmList => Some("recv_arm_list"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(native_bodies, bodies, "{source}");
+        let native_spreads = root
+            .descendants_with_tokens()
+            .filter(|element| element.kind() == SyntaxKind::Dot2)
+            .count();
+        assert_eq!(native_spreads, spread_count, "{source}");
+
+        let tree = parser.parse(source, None).unwrap();
+        let mut errors = Vec::new();
+        collect_errors(tree.root_node(), source, &mut errors);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let mut found_bodies = Vec::new();
+        let mut found_spreads = 0;
+        let mut pending = vec![tree.root_node()];
+        while let Some(node) = pending.pop() {
+            if source.contains("Ping { x: y }") && node.kind() == "recv_arm" {
+                assert!(node.child_by_field_name("body").is_none(), "{source}");
+            }
+            if node.kind() == "quote_expression"
+                && let Some(body) = node.child_by_field_name("body")
+                && matches!(body.kind(), "msg_variant_list" | "recv_arm_list")
+            {
+                found_bodies.push(body.kind());
+            }
+            if node.kind() == "quote_splice" && node.child_by_field_name("spread").is_some() {
+                found_spreads += 1;
+            }
+            let mut cursor = node.walk();
+            pending.extend(node.children(&mut cursor));
+        }
+        found_bodies.sort_unstable();
+        assert_eq!(found_bodies, bodies, "{source}");
+        assert_eq!(found_spreads, spread_count, "{source}");
+    }
+
+    for source in [
+        "msg CounterMsg { ${..variants} }",
+        "contract Counter { recv { ${..arms} } }",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(!errors.is_empty(), "native parser accepted {source}");
+        assert!(
+            !parse_errors(&mut parser, source).is_empty(),
+            "tree-sitter accepted {source}"
+        );
+    }
+}
+
+#[test]
+fn tree_sitter_agrees_on_uses_statement_and_pattern_field_lists() {
+    let mut parser = new_parser();
+    let cases: [(&str, &[&str]); 9] = [
+        ("const fn make() { quote uses {} }", &[]),
+        ("const fn make() { quote stmts {} }", &[]),
+        ("const fn make() { quote pat_fields {} }", &[]),
+        (
+            "const fn make() { quote uses { mut ${key}, ${..requirements}, } }",
+            &["quote_uses_list"],
+        ),
+        (
+            "const fn make() { quote stmts { let local = 1\n ${..steps}\n return local } }",
+            &["quote_statement_list"],
+        ),
+        (
+            "const fn make() { quote pat_fields { ${label}: ${pat}, ${..fields}, } }",
+            &["quote_pattern_field_list"],
+        ),
+        (
+            "const fn make() { quote { fn f() uses (${..requirements}) { ${..steps}\n match x { Row { ${..fields}, .. } => 1 } } } }",
+            &["uses_param_list", "block", "record_pattern"],
+        ),
+        (
+            "const fn make() { quote recv_arms { Api::Read { ${..fields}, amount: ${bound.pattern()} } -> u256 uses (mut ${key}, ${..requirements}) { ${..steps} } } }",
+            &["recv_arm_pattern", "uses_param_list", "block"],
+        ),
+        (
+            "fn stmts() uses (mut Key) { quote(pat_fields) }\ncontract A { recv Api { Read { amount: value, .. } -> u256 { value } } }",
+            &[],
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(parser_splice_positions(source), expected);
+        assert_eq!(tree_sitter_splice_positions(&mut parser, source), expected);
+        let tree = parser.parse(source, None).unwrap();
+        for (head, body) in [
+            ("quote uses ", "quote_uses_list"),
+            ("quote stmts ", "quote_statement_list"),
+            ("quote pat_fields ", "quote_pattern_field_list"),
+        ] {
+            if source.contains(head) {
+                assert!(tree.root_node().to_sexp().contains(body), "{source}");
+            }
+        }
+    }
+    for source in [
+        "const fn make() { quote { fn f() uses ${..requirements} {} } }",
+        "const fn make() { quote uses { mut ${..requirements} } }",
+        "const fn make() { quote uses { name: own u256 } }",
+        "const fn make() { quote stmts { fn generated() {} } }",
+        "const fn make() { quote pat_fields { ${..fields}: _ } }",
+        "fn f() uses (${..requirements}) {}",
+        "fn f() { ${..steps} }",
+        "contract A { recv Api { Read { ${..fields} } { () } } }",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(!errors.is_empty(), "native parser accepted {source}");
+        assert!(
+            !parse_errors(&mut parser, source).is_empty(),
+            "tree-sitter accepted {source}"
+        );
+    }
+}
+
+#[test]
+fn tree_sitter_agrees_on_scoped_var_pattern_quotes() {
+    let mut parser = new_parser();
+    for source in [
+        "const fn make() { quote { var ${bound.pattern()} = 1 } }",
+        "const fn make() { quote stmts { var ${bound.pattern()} = 1 } }",
+    ] {
+        use fe_parser::{SyntaxKind, SyntaxNode};
+        let (green, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let root = SyntaxNode::new_root(green);
+        assert!(root.descendants().any(|node| {
+            node.kind() == SyntaxKind::LetStmt
+                && node
+                    .children()
+                    .any(|child| child.kind() == SyntaxKind::QuoteHolePat)
+        }));
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        assert!(!root.has_error(), "{source}: {}", root.to_sexp());
+        assert!(
+            root.to_sexp()
+                .contains("(let_statement name: (quote_splice")
         );
     }
 }

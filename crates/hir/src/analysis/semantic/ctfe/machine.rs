@@ -34,7 +34,10 @@ use crate::{
             wrapping_pow,
         },
         ty::{
-            const_check::const_effects_supported,
+            const_check::{
+                InstanceEffects, const_closure_parent, const_instance_effects,
+                non_const_implementation,
+            },
             const_ty::{ConstTyData, ConstTyId},
             corelib::{
                 AbortIntrinsic, CtfeExternIntrinsic, MetaExternIntrinsic, NumericExternIntrinsic,
@@ -54,7 +57,7 @@ use crate::{
         },
         semantic::storage_slot_span,
     },
-    hir_def::{ArithBinOp, CompBinOp, EnumVariant, scope_graph::ScopeId},
+    hir_def::{ArithBinOp, CompBinOp, EnumVariant, Func, scope_graph::ScopeId},
     projection::{IndexSource, Projection},
     span::HirOrigin,
 };
@@ -111,6 +114,7 @@ pub enum CtfeError<'db> {
     },
     NonConstCall {
         origin: SemOrigin<'db>,
+        implementation: Option<Func<'db>>,
     },
     InvalidBody {
         origin: SemOrigin<'db>,
@@ -182,6 +186,18 @@ pub enum CtfeError<'db> {
 }
 
 impl<'db> CtfeError<'db> {
+    /// Name the selected trait implementation as well as the call site.
+    pub(super) fn non_const_call(
+        db: &'db dyn HirAnalysisDb,
+        origin: SemOrigin<'db>,
+        func: Func<'db>,
+    ) -> Self {
+        Self::NonConstCall {
+            origin,
+            implementation: non_const_implementation(db, func),
+        }
+    }
+
     /// Whether the root error (through any `CalleeError` chain) is a
     /// recursive-const error.
     pub fn root_is_recursive_const(&self) -> bool {
@@ -352,7 +368,7 @@ pub(super) fn execute_resolved_const_computation_with_steps<'db>(
     });
     let args = args
         .into_iter()
-        .map(|arg| machine.load_sem_const(arg, origin))
+        .map(|arg| machine.load_boundary_const(arg, origin))
         .collect::<EvalResult<'db, Vec<_>>>();
     let result = match args {
         Ok(args) => machine.eval_root(SemanticInstance::new(db, key), args, origin),
@@ -385,20 +401,23 @@ pub(super) fn attempt_optional_const_fold<'db>(
     origin: SemOrigin<'db>,
 ) -> FoldAttempt<'db> {
     let mut machine = CtfeMachine::new(db, CtfeConfig::default());
-    match machine.eval_expr_with_locals(body, result_ty, expr.clone(), locals, origin) {
-        Ok(value) if sem_const_dependency(db, value).is_none() => {
-            match VerifiedConstValueId::from_complete_execution(db, value) {
-                Ok(value) => FoldAttempt::Folded(value),
-                Err(message) => FoldAttempt::InvariantFailure(EvalFailure::Invariant {
-                    origin,
-                    message: message.into(),
-                }),
-            }
-        }
-        Ok(_) => FoldAttempt::InvariantFailure(EvalFailure::Invariant {
-            origin,
-            message: "optional CTFE fold completed with a dependent value".into(),
-        }),
+    let result = machine
+        .eval_expr_with_locals(body, result_ty, expr.clone(), locals, origin)
+        .and_then(|value| {
+            machine.complete_boundary_const(
+                value,
+                origin,
+                "optional CTFE fold completed with a dependent value",
+            )
+        });
+    match result {
+        Ok(value) => match VerifiedConstValueId::from_complete_execution(db, value) {
+            Ok(value) => FoldAttempt::Folded(value),
+            Err(message) => FoldAttempt::InvariantFailure(EvalFailure::Invariant {
+                origin,
+                message: message.into(),
+            }),
+        },
         Err(EvalStop::Blocked(info)) => FoldAttempt::NotFoldable(FoldMissReason::Dependent(info)),
         Err(EvalStop::Failed(EvalFailure::Ctfe(CtfeError::UninitializedLocal { .. }))) => {
             FoldAttempt::NotFoldable(FoldMissReason::UnknownRuntimeInput)
@@ -414,6 +433,10 @@ struct CtfeMachine<'db, 'body> {
     db: &'db dyn HirAnalysisDb,
     config: CtfeConfig,
     steps: usize,
+    // Tokens name active invocations in this machine only. Freeze replaces
+    // them with lexical references, and no open value can leave a root.
+    next_scoped_binding: usize,
+    scoped_bindings: Vec<usize>,
     instance_cache: FxHashMap<SemanticInstanceKey<'db>, SemanticInstance<'db>>,
     frames: Vec<CtfeFrame<'db, 'body>>,
     /// Memoized results of const-item references evaluated by this machine.
@@ -1135,6 +1158,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             db,
             config,
             steps: 0,
+            next_scoped_binding: 0,
+            scoped_bindings: Vec::new(),
             instance_cache: FxHashMap::default(),
             frames: Vec::new(),
             opened_session: None,
@@ -1184,7 +1209,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             match arg {
                 CtfeValue::Value(value) => {
                     if let Some(dependency) =
-                        sem_const_dependency(self.db, value.materialize(self.db))
+                        self.inspect_boundary_const(value.materialize(self.db), origin)?
                     {
                         return Err(EvalStop::Blocked(BlockedInfo::new(
                             ConstDemandKind::Value,
@@ -1205,8 +1230,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             && func.is_extern(self.db)
         {
             if !func.is_const(self.db) {
-                return Err(CtfeError::NonConstCall { origin }.into());
+                return Err(CtfeError::non_const_call(self.db, origin, func).into());
             }
+            self.admit_instance_effects(instance.key(self.db), origin)?;
             let body = instance
                 .admitted_body(self.db)
                 .map_err(|_| CtfeError::InvalidBody { origin })?;
@@ -1230,14 +1256,81 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let CtfeValue::Value(value) = value else {
             return Err(CtfeError::InvalidBorrow { origin }.into());
         };
-        let value = value.materialize(self.db);
-        if sem_const_dependency(self.db, value).is_some() {
+        self.complete_boundary_const(
+            value.materialize(self.db),
+            origin,
+            "CTFE completed with a symbolic machine value",
+        )
+    }
+
+    fn complete_boundary_const(
+        &mut self,
+        value: SemConstId<'db>,
+        origin: SemOrigin<'db>,
+        dependent_message: &'static str,
+    ) -> EvalResult<'db, SemConstId<'db>> {
+        if self.inspect_boundary_const(value, origin)?.is_some() {
             return Err(EvalStop::Failed(EvalFailure::Invariant {
                 origin,
-                message: "CTFE completed with a symbolic machine value".into(),
+                message: dependent_message.into(),
             }));
         }
         Ok(value)
+    }
+
+    /// Follow the existing dependency walk and check scoped code on the same
+    /// pass. A dependent sibling does not hide an open fragment.
+    fn inspect_boundary_const(
+        &mut self,
+        value: SemConstId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, Option<ConstDependency<'db>>> {
+        match value.value(self.db) {
+            SemConstValue::Description(term) => {
+                Ok(Some(ConstDependency::Value(TyId::const_ty(self.db, *term))))
+            }
+            SemConstValue::ItemCode { code, .. } if code.contains_scoped_bindings() => {
+                self.charge_steps(code.expanded_nodes(), origin)?;
+                code.visit_free_scoped_bindings(self.db, &mut |_, _| {
+                    Err("scoped binding escaped its callback")
+                })
+                .map_err(|message| CtfeError::InvalidOperation {
+                    origin,
+                    message: message.into(),
+                })?;
+                Ok(None)
+            }
+            SemConstValue::Struct { fields, .. }
+            | SemConstValue::Enum { fields, .. }
+            | SemConstValue::Tuple { elems: fields, .. }
+            | SemConstValue::Array { elems: fields, .. } => {
+                let mut dependency = None;
+                for &field in fields.iter() {
+                    dependency = dependency.or(self.inspect_boundary_const(field, origin)?);
+                }
+                Ok(dependency)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn load_boundary_const(
+        &mut self,
+        value: SemConstId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, CtfeValue<'db>> {
+        let dependency = self.inspect_boundary_const(value, origin)?;
+        let loaded = self.load_const_with_dependency(value, dependency, origin)?;
+        if dependency.is_some()
+            && let CtfeValue::Value(resolved) = &loaded
+        {
+            self.complete_boundary_const(
+                resolved.materialize(self.db),
+                origin,
+                "CTFE input remained dependent after evaluation",
+            )?;
+        }
+        Ok(loaded)
     }
 
     fn load_sem_const(
@@ -1245,7 +1338,16 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         value: SemConstId<'db>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeValue<'db>> {
-        if sem_const_dependency(self.db, value).is_some() {
+        self.load_const_with_dependency(value, sem_const_dependency(self.db, value), origin)
+    }
+
+    fn load_const_with_dependency(
+        &mut self,
+        value: SemConstId<'db>,
+        dependency: Option<ConstDependency<'db>>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, CtfeValue<'db>> {
+        if dependency.is_some() {
             let term = ConstTyId::new(self.db, ConstTyData::Description(value));
             let value = self.force_term(term, ConstDemandKind::Value, origin)?;
             return Ok(CtfeValue::concrete(self.db, value));
@@ -1298,7 +1400,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             if let Some(value) = value
                 && let Some(slot) = frame_locals.get_mut(idx)
             {
-                *slot = CtfeSlot::Init(self.load_sem_const(value, origin)?);
+                *slot = CtfeSlot::Init(self.load_boundary_const(value, origin)?);
             }
         }
         let frame_idx = self.frames.len();
@@ -1345,17 +1447,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 origin,
             )
             .and_then(|value| match value {
-                CtfeValue::Value(value) => {
-                    let value = value.materialize(self.db);
-                    if sem_const_dependency(self.db, value).is_some() {
-                        Err(EvalStop::Failed(EvalFailure::Invariant {
-                            origin,
-                            message: "nested CTFE completed with a symbolic value".into(),
-                        }))
-                    } else {
-                        Ok(value)
-                    }
-                }
+                CtfeValue::Value(value) => self.complete_boundary_const(
+                    value.materialize(self.db),
+                    origin,
+                    "nested CTFE completed with a symbolic value",
+                ),
                 CtfeValue::Ref(_) => Err(CtfeError::InvalidBorrow { origin }.into()),
             });
         self.const_stack.pop();
@@ -1409,11 +1505,32 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     | LocalBinding::ParamPart { .. } => None,
                 })
                 .collect::<Vec<_>>(),
+            // A closure's inputs are its environment, then its parameters.
+            BodyOwner::Closure { def, .. } => body
+                .entry_locals
+                .iter()
+                .filter_map(|local| match body.local(*local)?.source? {
+                    binding @ (LocalBinding::Param {
+                        site: ParamSite::Closure(candidate) | ParamSite::ClosureEnv(candidate),
+                        ..
+                    }
+                    | LocalBinding::ParamPart {
+                        site: ParamSite::Closure(candidate) | ParamSite::ClosureEnv(candidate),
+                        ..
+                    }) if candidate == def => Some((
+                        instance
+                            .key(self.db)
+                            .typed_body(self.db)
+                            .input_index(binding)?,
+                        *local,
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
             BodyOwner::Const(_)
             | BodyOwner::AnonConstBody { .. }
             | BodyOwner::ContractInit { .. }
-            | BodyOwner::ContractRecvArm { .. }
-            | BodyOwner::Closure { .. } => Vec::new(),
+            | BodyOwner::ContractRecvArm { .. } => Vec::new(),
         };
         arg_locals.sort_unstable_by_key(|(idx, _)| *idx);
         if args.len() != arg_locals.len()
@@ -1453,6 +1570,17 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 } if matches!(
                     instance.key(self.db).owner(self.db),
                     BodyOwner::Func(owner, owner_mode) if owner == func && owner_mode == mode
+                ) =>
+                {
+                    Some((idx as u32, *local))
+                }
+                LocalBinding::EffectParam {
+                    site: EffectParamSite::Closure(def),
+                    idx,
+                    ..
+                } if matches!(
+                    instance.key(self.db).owner(self.db),
+                    BodyOwner::Closure { def: owner, .. } if owner == def
                 ) =>
                 {
                     Some((idx as u32, *local))
@@ -1542,31 +1670,58 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         Ok(())
     }
 
+    /// Expand an instance's effect row for this use, and refuse a use whose
+    /// row has a component other than an immutable trait provider. A row that
+    /// still depends on a parameter waits for the instance that runs.
+    fn admit_instance_effects(
+        &self,
+        key: SemanticInstanceKey<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, ()> {
+        match const_instance_effects(self.db, key) {
+            InstanceEffects::Pure | InstanceEffects::ImmutableProviders => Ok(()),
+            InstanceEffects::Unsupported => Err(CtfeError::NotConstEvaluable { origin }.into()),
+            InstanceEffects::Blocked(ty) => Err(EvalStop::Blocked(BlockedInfo::new(
+                ConstDemandKind::CallableSelection,
+                ConstDependency::Type(ty),
+                origin,
+            ))),
+        }
+    }
+
     fn const_evaluable_body(
         &self,
         instance: SemanticInstance<'db>,
         origin: SemOrigin<'db>,
-    ) -> Result<&'body SemanticBody<'db>, CtfeError<'db>> {
+    ) -> EvalResult<'db, &'body SemanticBody<'db>> {
         match instance.key(self.db).owner(self.db) {
             BodyOwner::Func(func, _) if !func.is_const(self.db) => {
-                Err(CtfeError::NonConstCall { origin })
+                Err(CtfeError::non_const_call(self.db, origin, func).into())
             }
-            BodyOwner::Func(func, mode) if !const_effects_supported(self.db, func, mode) => {
-                Err(CtfeError::NotConstEvaluable { origin })
+            BodyOwner::ContractInit { .. } | BodyOwner::ContractRecvArm { .. } => {
+                Err(CtfeError::NotConstEvaluable { origin }.into())
             }
-            BodyOwner::ContractInit { .. }
-            | BodyOwner::ContractRecvArm { .. }
-            | BodyOwner::Closure { .. } => Err(CtfeError::NotConstEvaluable { origin }),
+            BodyOwner::Closure { def, .. } if const_closure_parent(self.db, def).is_none() => {
+                Err(CtfeError::NonConstCall {
+                    origin,
+                    implementation: None,
+                }
+                .into())
+            }
             owner @ (BodyOwner::Func(_, _)
+            | BodyOwner::Closure { .. }
             | BodyOwner::Const(_)
             | BodyOwner::AnonConstBody { .. }) => {
+                if matches!(owner, BodyOwner::Func(..) | BodyOwner::Closure { .. }) {
+                    self.admit_instance_effects(instance.key(self.db), origin)?;
+                }
                 // A body whose typing is part of a cycle is provisional, and
                 // evaluating it is part of that cycle. Refusing it the same way
                 // in every iteration, including when only its admission check
                 // sees the cycle, keeps the cycle named whichever query starts
                 // it.
                 if instance.in_typing_cycle(self.db) {
-                    return Err(CtfeError::TypingCycle { origin });
+                    return Err(CtfeError::TypingCycle { origin }.into());
                 }
                 // An instance that reaches the instance limits recurses
                 // without end, as evaluation past its own limit does.
@@ -1583,11 +1738,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 match body_check(self.db, instance) {
                     SemanticAccessCheckResult::Ok { .. } => Ok(body),
                     // A blocked body's errors are reported upstream.
-                    SemanticAccessCheckResult::Blocked(_) => Err(CtfeError::InvalidBody { origin }),
+                    SemanticAccessCheckResult::Blocked(_) => {
+                        Err(CtfeError::InvalidBody { origin }.into())
+                    }
                     SemanticAccessCheckResult::Err(diagnostic) => Err(CtfeError::BodyCheckFailed {
                         origin: SemOrigin::Body(owner),
                         diagnostic: *diagnostic,
-                    }),
+                    }
+                    .into()),
                 }
             }
         }
@@ -1770,20 +1928,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     .into_iter()
                     .collect::<Vec<_>>();
                 let instance = self.instance_for_key(callee.key);
-                if !effect_args.is_empty() {
-                    let BodyOwner::Func(func, mode) = instance.key(self.db).owner(self.db) else {
-                        return Err(CtfeError::NotConstEvaluable { origin }.into());
-                    };
-                    if !const_effects_supported(self.db, func, mode) {
-                        return Err(CtfeError::NotConstEvaluable { origin }.into());
-                    }
-                }
                 if let BodyOwner::Func(func, _) = instance.key(self.db).owner(self.db)
                     && func.is_extern(self.db)
                 {
                     if !func.is_const(self.db) {
-                        return Err(CtfeError::NonConstCall { origin }.into());
+                        return Err(CtfeError::non_const_call(self.db, origin, func).into());
                     }
+                    self.admit_instance_effects(instance.key(self.db), origin)?;
                     let value_args = self.value_args(args, origin)?;
                     self.record_entered(instance);
                     return self
@@ -1793,7 +1944,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 if let BodyOwner::Func(func, _) = instance.key(self.db).owner(self.db)
                     && !func.is_const(self.db)
                 {
-                    return Err(CtfeError::NonConstCall { origin }.into());
+                    return Err(CtfeError::non_const_call(self.db, origin, func).into());
                 }
                 match self.eval_instance(instance, args, effects, origin) {
                     Ok(value) => Ok(value),
@@ -2249,10 +2400,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             .ok_or(CtfeError::OutOfBounds { origin })
     }
 
-    fn identifier_bytes(
+    fn byte_interval(
         &mut self,
         bytes: &CtfeConstValue<'db>,
         bounds: Option<(&CtfeConstValue<'db>, &CtfeConstValue<'db>)>,
+        out_of_bounds: &'static str,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, (Vec<u8>, (usize, usize))> {
         let invalid = || CtfeError::NotConstEvaluable { origin };
@@ -2267,7 +2419,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         };
         let bad_span = || CtfeError::InvalidOperation {
             origin,
-            message: "identifier span out of bounds".into(),
+            message: out_of_bounds.into(),
         };
         let (start, end) = if let Some((start, end)) = bounds {
             (
@@ -2391,7 +2543,72 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         args: &[CtfeConstValue<'db>],
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeConstValue<'db>> {
+        use crate::core::meta::{CodeData, ItemCode};
+        let invalid = |message: &'static str| CtfeError::InvalidOperation {
+            origin,
+            message: message.into(),
+        };
         match kind {
+            MetaExternIntrinsic::OpenRecvBinding | MetaExternIntrinsic::OpenLocalBinding => {
+                let [label] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let label = label.materialize(self.db);
+                let SemConstValue::Meta {
+                    value: MetaValue::Ident(label),
+                    ..
+                } = label.value(self.db)
+                else {
+                    return Err(invalid("scoped binding needs a checked name").into());
+                };
+                let binder = if matches!(kind, MetaExternIntrinsic::OpenLocalBinding) {
+                    common::generation::ScopedBindingKind::Local
+                } else {
+                    common::generation::ScopedBindingKind::Receiver
+                };
+                let token = self.next_scoped_binding;
+                self.next_scoped_binding += 1;
+                self.scoped_bindings.push(token);
+                self.pack_item_code(
+                    result_ty,
+                    ItemCode::scoped_binding(binder, token, *label, true),
+                    origin,
+                )
+            }
+            MetaExternIntrinsic::ScopedBindingExpr | MetaExternIntrinsic::CloseScopedBinding => {
+                let Some(pat) = args.first() else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let pat = self.expect_item_code(pat, origin)?;
+                let CodeData::ScopedBinding {
+                    binder,
+                    token,
+                    label,
+                    declaration: true,
+                } = pat.data()
+                else {
+                    return Err(invalid("expected a scoped binding issued by this callback").into());
+                };
+                if self.scoped_bindings.last() != Some(token) {
+                    return Err(invalid("scoped binding escaped its callback").into());
+                }
+                let code = match (kind, args) {
+                    (MetaExternIntrinsic::ScopedBindingExpr, [_]) => {
+                        ItemCode::scoped_binding(*binder, *token, *label, false)
+                    }
+                    (MetaExternIntrinsic::CloseScopedBinding, [_, result]) => {
+                        let result = self.expect_item_code(result, origin)?;
+                        self.charge_steps(result.expanded_nodes(), origin)?;
+                        let result = result
+                            .close_scoped_binding(self.db, *binder, *token, &self.scoped_bindings)
+                            .map_err(invalid)?;
+                        self.scoped_bindings.pop();
+                        result
+                    }
+                    _ => return Err(CtfeError::NotConstEvaluable { origin }.into()),
+                };
+                self.pack_item_code(result_ty, code, origin)
+            }
             MetaExternIntrinsic::Ident | MetaExternIntrinsic::IdentOf => {
                 let (bytes, bounds) = match (kind, args) {
                     (MetaExternIntrinsic::Ident, [bytes, start, end]) => {
@@ -2400,13 +2617,31 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     (MetaExternIntrinsic::IdentOf, [bytes]) => (bytes, None),
                     _ => return Err(CtfeError::NotConstEvaluable { origin }.into()),
                 };
-                let (bytes, interval) = self.identifier_bytes(bytes, bounds, origin)?;
+                let (bytes, interval) =
+                    self.byte_interval(bytes, bounds, "identifier span out of bounds", origin)?;
                 let spelling =
                     std::str::from_utf8(&bytes).map_err(|_| CtfeError::InvalidOperation {
                         origin,
                         message: "expected one Fe identifier".into(),
                     })?;
                 self.pack_ident(instance, result_ty, spelling, Some(interval), origin)
+            }
+            MetaExternIntrinsic::StringLiteral => {
+                let [bytes, start, end] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let (bytes, _) = self.byte_interval(
+                    bytes,
+                    Some((start, end)),
+                    "string literal span out of bounds",
+                    origin,
+                )?;
+                let text = String::from_utf8(bytes).map_err(|_| CtfeError::InvalidOperation {
+                    origin,
+                    message: "string literal span is not valid UTF-8".into(),
+                })?;
+                let code = ItemCode::string_literal(self.db, text);
+                self.pack_item_code(result_ty, code, origin)
             }
             MetaExternIntrinsic::FieldName => {
                 let [field] = args else {
@@ -4146,6 +4381,92 @@ mod tests {
             Err(EvalStop::Failed(EvalFailure::Invariant { .. }))
         ));
         assert!(machine.frames.is_empty());
+    }
+
+    #[test]
+    fn open_scoped_code_cannot_cross_root_or_optional_fold_boundaries() {
+        use crate::{core::meta::CodeData, test_db::find_func};
+
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "scoped_boundary.fe".into(),
+            r#"
+use core::meta::{Code, Stmts, bind_local, ident_of}
+const fn closed() -> Code<Stmts> {
+    bind_local(ident_of([120]), |x| quote stmts { let ${x.pattern()}: u256 = 1 })
+}
+const fn identity(value: (Code<Stmts>,)) -> (Code<Stmts>,) { value }
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let instance = |name| {
+            SemanticInstance::new(
+                &db,
+                identity_semantic_instance_key(
+                    &db,
+                    BodyOwner::Func(find_func(&db, module, name), None),
+                ),
+            )
+        };
+        let closed = eval_const_instance(&db, instance("closed"))
+            .outcome
+            .into_ready()
+            .unwrap();
+        let SemConstValue::ItemCode { ty, code } = closed.value(&db) else {
+            panic!("expected a closed statement fragment");
+        };
+        let CodeData::BindScoped { body: open, .. } = code.data() else {
+            panic!("expected a scope wrapper");
+        };
+        let open = SemConstId::new(
+            &db,
+            SemConstValue::ItemCode {
+                ty: *ty,
+                code: (**open).clone(),
+            },
+        );
+        let identity = instance("identity");
+        let body = identity.admitted_body(&db).unwrap();
+        let local = body.entry_locals[0];
+        let tuple_ty = body.locals[local.index()].ty;
+        let expr = SExpr::ReadPlace {
+            place: SPlace::new(local),
+        };
+        for (element, is_closed) in [(open, false), (closed, true)] {
+            let tuple = tuple_const(&db, tuple_ty, Box::new([element]));
+            let outcome = execute_resolved_const_computation(
+                &db,
+                identity.key(&db),
+                vec![tuple],
+                CtfeConfig::default(),
+                SemOrigin::Synthetic,
+            )
+            .outcome;
+            let mut locals = vec![None; body.locals.len()];
+            locals[local.index()] = Some(tuple);
+            let folded = attempt_optional_const_fold(
+                &db,
+                body,
+                tuple_ty,
+                &expr,
+                &locals,
+                SemOrigin::Synthetic,
+            );
+            if is_closed {
+                assert!(matches!(outcome, EvalOutcome::Ready(value) if value == tuple));
+                assert!(matches!(folded, FoldAttempt::Folded(value) if value.value() == tuple));
+            } else {
+                assert!(matches!(outcome,
+                    EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::InvalidOperation { message, .. }))
+                    if message.contains("scoped binding escaped")
+                ));
+                assert!(matches!(folded,
+                    FoldAttempt::NotFoldable(FoldMissReason::ReachedFailure(CtfeError::InvalidOperation { message, .. }))
+                    if message.contains("scoped binding escaped")
+                ));
+            }
+        }
     }
 
     #[test]

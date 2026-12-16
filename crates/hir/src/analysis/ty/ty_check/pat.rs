@@ -4,7 +4,7 @@ use crate::core::hir_def::{
     BindingMarker, Func, IdentId, IntegerId, ItemKind, LitKind, Partial, Pat, PatId, PathId,
     TupleTypeId, VariantKind, scope_graph::ScopeId,
 };
-use crate::span::{DynLazySpan, HirOrigin};
+use crate::span::{DynLazySpan, HirOrigin, pat::LazyRecordPatFieldSpan};
 use either::Either;
 use num_bigint::BigUint;
 
@@ -479,11 +479,12 @@ impl<'db> TyChecker<'db> {
         // functions can also introduce fresh names with no written scope.
         if let Some(name) = path.as_ident(self.db) {
             let writer_scope = path.hygiene_scope(self.db);
-            let fresh = writer_scope.is_none()
-                && matches!(
-                    self.env.owner(),
-                    BodyOwner::Func(func, _) if is_generated_func(self.db, func)
-                );
+            let fresh = name.is_scoped_binding(self.db)
+                || (writer_scope.is_none()
+                    && matches!(
+                        self.env.owner(),
+                        BodyOwner::Func(func, _) if is_generated_func(self.db, func)
+                    ));
             let shadowed = |res: &NameRes<'db>| {
                 matches!(
                     res.scope(),
@@ -1263,15 +1264,21 @@ impl<'db> TyChecker<'db> {
             } else {
                 field_pat.label(hir_db, rec_checker.tc.body())
             };
-            let expected =
-                match rec_checker.feed_label(label, pat_span.clone().fields().field(i).into()) {
-                    Ok(ty) => ty,
-                    Err(diag) => {
-                        rec_checker.tc.push_diag(diag);
-                        invalid = true;
-                        TyId::invalid(rec_checker.tc.db, InvalidCause::Other)
-                    }
-                };
+            let field_span = LazyRecordPatFieldSpan::for_lowered(
+                hir_db,
+                rec_checker.tc.body(),
+                field_pat.pat,
+                pat,
+                i,
+            );
+            let expected = match rec_checker.feed_label(label, field_span.into()) {
+                Ok(ty) => ty,
+                Err(diag) => {
+                    rec_checker.tc.push_diag(diag);
+                    invalid = true;
+                    TyId::invalid(rec_checker.tc.db, InvalidCause::Other)
+                }
+            };
             let field_idx = label.and_then(|label| record_like.record_field_idx(hir_db, label));
 
             let result = rec_checker.tc.check_pat(field_pat.pat, expected);

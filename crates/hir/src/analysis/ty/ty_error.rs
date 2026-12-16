@@ -1912,9 +1912,15 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         }
         .into(),
 
-        InvalidCause::ConstEvalNonConstCall { body, expr } => {
-            TyLowerDiag::ConstEvalNonConstCall(expr.span(body).into()).into()
+        InvalidCause::ConstEvalNonConstCall {
+            body,
+            expr,
+            implementation,
+        } => TyLowerDiag::ConstEvalNonConstCall {
+            span: expr.span(body).into(),
+            implementation,
         }
+        .into(),
 
         InvalidCause::ConstEvalDivisionByZero { body, expr } => {
             TyLowerDiag::ConstEvalDivisionByZero(expr.span(body).into()).into()

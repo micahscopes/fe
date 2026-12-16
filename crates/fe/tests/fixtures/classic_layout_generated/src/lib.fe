@@ -1,0 +1,81 @@
+use classic_generation::generate_contract
+use classic_sol_dsl::parse_solidity_full
+use core::meta::{Code, Generate, Item}
+
+pub const PACKED: [u8; 291] = b"contract Packed {
+    address a;
+    uint64 b;
+    bool c;
+    uint256 d;
+    uint8 constant K = 7;
+    address immutable IMM;
+    uint256 transient t0;
+    function foo(uint256 x) external returns (uint256) { return x; }
+    function bar(uint256 x) public returns (uint256) { return x; }
+}
+"
+
+const PAIR: [u8; 323] = b"contract PackedPair {
+    uint8 left;
+    uint8 right;
+    function setLeft(uint8 value) external { left = value; }
+    function setRight(uint8 value) external { right = value; }
+    function getLeft() external view returns (uint8) { return left; }
+    function getRight() external view returns (uint8) { return right; }
+}
+"
+
+const BODIES: [u8; 327] = b"contract Bodies {
+    function unnamed(uint256) external pure returns (uint256) { return 17; }
+    function run() external pure returns (uint256) {
+        uint256 n = 1;
+        while (n < 8) {
+            n *= 2;
+        }
+        if (n == 8) {
+            return 12;
+        } else {
+            return 0;
+        }
+    }
+}
+"
+
+pub struct PackedSol {}
+
+impl Generate for PackedSol {
+    const fn generate() -> Code<Item> {
+        match parse_solidity_full<291, 96, 32, 16, 8, 4, 2, 2, 48, 24>(PACKED) {
+            Result::Ok(full) => generate_contract(PACKED, full),
+            Result::Err(error) => core::panic_with_value((0 as u8, error.span.start, error.span.len)),
+        }
+    }
+}
+
+pub mod token with (PackedSol)
+
+pub struct PairSol {}
+
+impl Generate for PairSol {
+    const fn generate() -> Code<Item> {
+        match parse_solidity_full<323, 120, 24, 16, 4, 4, 2, 2, 48, 24>(PAIR) {
+            Result::Ok(full) => generate_contract(PAIR, full),
+            Result::Err(error) => core::panic_with_value((0 as u8, error.span.start, error.span.len)),
+        }
+    }
+}
+
+pub mod pair with (PairSol)
+
+pub struct BodiesSol {}
+
+impl Generate for BodiesSol {
+    const fn generate() -> Code<Item> {
+        match parse_solidity_full<327, 96, 16, 8, 2, 4, 2, 2, 48, 24>(BODIES) {
+            Result::Ok(full) => generate_contract(BODIES, full),
+            Result::Err(error) => core::panic_with_value((0 as u8, error.span.start, error.span.len)),
+        }
+    }
+}
+
+pub mod bodies with (BodiesSol)

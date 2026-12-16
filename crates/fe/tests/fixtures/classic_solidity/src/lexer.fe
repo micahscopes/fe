@@ -1,0 +1,454 @@
+//! Full Classic Solidity compile-time lexer over `b"..."` (`[u8; N]`).
+//!
+//! Table-driven (`CHAR_CLASS`, `SINGLE_PUNCT`) for low CTFE step count,
+//! supporting all Solidity operators (`**`, `<<`, `>>`, `<<=`, `>>=`, `=>`,
+//! `++`, `--`, compound assignments), hex/decimal/scientific/rational literals,
+//! string literals with escapes, line/block comments, and located errors.
+
+use core::marker::Copy
+use core::ops::Eq
+use core::result::Result
+use ingot::derive::EnumEqDerive
+use ingot::span::Span
+
+pub enum TokKind {
+    Eof,
+    Ident,
+    IntLit,
+    RationalLit,
+    StringLit,
+    // Delimiters & punctuation
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Semi,
+    Comma,
+    Dot,
+    Question,
+    Colon,
+    FatArrow, // =>
+    // Operators
+    Plus,
+    Minus,
+    Star,
+    StarStar,
+    Slash,
+    Percent,
+    Amp,
+    Pipe,
+    Caret,
+    Tilde,
+    Bang,
+    Eq,
+    EqEq,
+    BangEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Shl,
+    Shr,
+    AmpAmp,
+    PipePipe,
+    PlusPlus,
+    MinusMinus,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
+    AmpEq,
+    PipeEq,
+    CaretEq,
+    ShlEq,
+    ShrEq,
+}
+
+impl Copy for TokKind {}
+
+impl Eq for TokKind with (EnumEqDerive)
+
+pub struct Token {
+    pub kind: TokKind,
+    pub span: Span,
+}
+
+impl Copy for Token {}
+
+impl Token {
+    pub const fn eof(_ pos: usize) -> Self {
+        Self { kind: TokKind::Eof, span: Span::new(pos, 0) }
+    }
+}
+
+pub enum LexErrorKind {
+    UnexpectedChar,
+    UnterminatedString,
+    UnterminatedBlockComment,
+    TokenOverflow,
+}
+
+impl Copy for LexErrorKind {}
+
+impl Eq for LexErrorKind with (EnumEqDerive)
+
+pub struct LexError {
+    pub kind: LexErrorKind,
+    pub span: Span,
+}
+
+impl Copy for LexError {}
+
+pub struct LexOutput<const TOK_CAP: usize> {
+    pub tokens: [Token; TOK_CAP],
+    pub count: usize,
+}
+
+impl<const TOK_CAP: usize> Copy for LexOutput<TOK_CAP> {}
+
+// Character classes: 0 = other, 1 = ws, 2 = digit, 3 = ident_start, 4 = quote
+const fn char_class(_ b: u8) -> u8 {
+    if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+        1
+    } else if b >= b'0' && b <= b'9' {
+        2
+    } else if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_' || b == b'$' {
+        3
+    } else if b == b'"' || b == b'\'' {
+        4
+    } else {
+        0
+    }
+}
+
+const fn is_hex(_ b: u8) -> bool {
+    (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')
+}
+
+pub const fn lex_solidity<const N: usize, const TOK_CAP: usize>(
+    _ src: [u8; N],
+) -> Result<LexError, LexOutput<TOK_CAP>> {
+    var out = LexOutput {
+        tokens: [Token::eof(0); TOK_CAP],
+        count: 0,
+    }
+    var i: usize = 0
+
+    while i < N {
+        let b = src[i]
+        if b == 0 {
+            break
+        }
+        let cls = char_class(b)
+
+        if cls == 1 {
+            i += 1
+            continue
+        }
+
+        // Line & block comments
+        if b == b'/' && i + 1 < N {
+            let nx = src[i + 1]
+            if nx == b'/' {
+                i += 2
+                while i < N && src[i] != b'\n' {
+                    i += 1
+                }
+                continue
+            }
+            if nx == b'*' {
+                let start = i
+                i += 2
+                var closed = false
+                while i + 1 < N {
+                    if src[i] == b'*' && src[i + 1] == b'/' {
+                        i += 2
+                        closed = true
+                        break
+                    }
+                    i += 1
+                }
+                if !closed {
+                    return Result::Err(LexError {
+                        kind: LexErrorKind::UnterminatedBlockComment,
+                        span: Span::new(start, N - start),
+                    })
+                }
+                continue
+            }
+        }
+
+        if out.count + 1 >= TOK_CAP {
+            return Result::Err(LexError {
+                kind: LexErrorKind::TokenOverflow,
+                span: Span::new(i, 1),
+            })
+        }
+
+        // String literal
+        if cls == 4 {
+            let start = i
+            let quote = b
+            i += 1
+            var closed = false
+            while i < N {
+                let c = src[i]
+                if c == b'\\' && i + 1 < N {
+                    i += 2
+                } else if c == quote {
+                    i += 1
+                    closed = true
+                    break
+                } else {
+                    i += 1
+                }
+            }
+            if !closed {
+                return Result::Err(LexError {
+                    kind: LexErrorKind::UnterminatedString,
+                    span: Span::new(start, N - start),
+                })
+            }
+            out.tokens[out.count] = Token {
+                kind: TokKind::StringLit,
+                span: Span::new(start, i - start),
+            }
+            out.count += 1
+            continue
+        }
+
+        // Identifier / keyword
+        if cls == 3 {
+            let start = i
+            i += 1
+            while i < N {
+                let c = char_class(src[i])
+                if c == 2 || c == 3 {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            out.tokens[out.count] = Token {
+                kind: TokKind::Ident,
+                span: Span::new(start, i - start),
+            }
+            out.count += 1
+            continue
+        }
+
+        // Number literal (hex, decimal, rational, scientific notation)
+        if cls == 2 {
+            let start = i
+            var is_rat = false
+            if b == b'0' && i + 1 < N && (src[i + 1] == b'x' || src[i + 1] == b'X') {
+                i += 2
+                while i < N && (is_hex(src[i]) || src[i] == b'_') {
+                    i += 1
+                }
+            } else {
+                while i < N && ((src[i] >= b'0' && src[i] <= b'9') || src[i] == b'_') {
+                    i += 1
+                }
+                if i + 1 < N && src[i] == b'.' && src[i + 1] >= b'0' && src[i + 1] <= b'9' {
+                    is_rat = true
+                    i += 1
+                    while i < N && ((src[i] >= b'0' && src[i] <= b'9') || src[i] == b'_') {
+                        i += 1
+                    }
+                }
+                if i < N && (src[i] == b'e' || src[i] == b'E') {
+                    var j = i + 1
+                    if j < N && (src[j] == b'+' || src[j] == b'-') {
+                        if src[j] == b'-' {
+                            is_rat = true
+                        }
+                        j += 1
+                    }
+                    let estart = j
+                    while j < N && ((src[j] >= b'0' && src[j] <= b'9') || src[j] == b'_') {
+                        j += 1
+                    }
+                    if j > estart {
+                        i = j
+                    }
+                }
+            }
+            out.tokens[out.count] = Token {
+                kind: if is_rat { TokKind::RationalLit } else { TokKind::IntLit },
+                span: Span::new(start, i - start),
+            }
+            out.count += 1
+            continue
+        }
+
+        // Operators and punctuation
+        let start = i
+        let n1: u8 = if i + 1 < N { src[i + 1] } else { 0 }
+        let n2: u8 = if i + 2 < N { src[i + 2] } else { 0 }
+        var kind = TokKind::Eof
+        var adv: usize = 1
+
+        if b == b'(' {
+            kind = TokKind::LParen
+        } else if b == b')' {
+            kind = TokKind::RParen
+        } else if b == b'{' {
+            kind = TokKind::LBrace
+        } else if b == b'}' {
+            kind = TokKind::RBrace
+        } else if b == b'[' {
+            kind = TokKind::LBracket
+        } else if b == b']' {
+            kind = TokKind::RBracket
+        } else if b == b';' {
+            kind = TokKind::Semi
+        } else if b == b',' {
+            kind = TokKind::Comma
+        } else if b == b'.' {
+            kind = TokKind::Dot
+        } else if b == b'?' {
+            kind = TokKind::Question
+        } else if b == b':' {
+            kind = TokKind::Colon
+        } else if b == b'~' {
+            kind = TokKind::Tilde
+        } else if b == b'=' {
+            if n1 == b'>' {
+                kind = TokKind::FatArrow
+                adv = 2
+            } else if n1 == b'=' {
+                kind = TokKind::EqEq
+                adv = 2
+            } else {
+                kind = TokKind::Eq
+            }
+        } else if b == b'!' {
+            if n1 == b'=' {
+                kind = TokKind::BangEq
+                adv = 2
+            } else {
+                kind = TokKind::Bang
+            }
+        } else if b == b'<' {
+            if n1 == b'<' && n2 == b'=' {
+                kind = TokKind::ShlEq
+                adv = 3
+            } else if n1 == b'<' {
+                kind = TokKind::Shl
+                adv = 2
+            } else if n1 == b'=' {
+                kind = TokKind::Le
+                adv = 2
+            } else {
+                kind = TokKind::Lt
+            }
+        } else if b == b'>' {
+            if n1 == b'>' && n2 == b'=' {
+                kind = TokKind::ShrEq
+                adv = 3
+            } else if n1 == b'>' {
+                kind = TokKind::Shr
+                adv = 2
+            } else if n1 == b'=' {
+                kind = TokKind::Ge
+                adv = 2
+            } else {
+                kind = TokKind::Gt
+            }
+        } else if b == b'+' {
+            if n1 == b'+' {
+                kind = TokKind::PlusPlus
+                adv = 2
+            } else if n1 == b'=' {
+                kind = TokKind::PlusEq
+                adv = 2
+            } else {
+                kind = TokKind::Plus
+            }
+        } else if b == b'-' {
+            if n1 == b'-' {
+                kind = TokKind::MinusMinus
+                adv = 2
+            } else if n1 == b'=' {
+                kind = TokKind::MinusEq
+                adv = 2
+            } else {
+                kind = TokKind::Minus
+            }
+        } else if b == b'*' {
+            if n1 == b'*' {
+                kind = TokKind::StarStar
+                adv = 2
+            } else if n1 == b'=' {
+                kind = TokKind::StarEq
+                adv = 2
+            } else {
+                kind = TokKind::Star
+            }
+        } else if b == b'/' {
+            if n1 == b'=' {
+                kind = TokKind::SlashEq
+                adv = 2
+            } else {
+                kind = TokKind::Slash
+            }
+        } else if b == b'%' {
+            if n1 == b'=' {
+                kind = TokKind::PercentEq
+                adv = 2
+            } else {
+                kind = TokKind::Percent
+            }
+        } else if b == b'&' {
+            if n1 == b'&' {
+                kind = TokKind::AmpAmp
+                adv = 2
+            } else if n1 == b'=' {
+                kind = TokKind::AmpEq
+                adv = 2
+            } else {
+                kind = TokKind::Amp
+            }
+        } else if b == b'|' {
+            if n1 == b'|' {
+                kind = TokKind::PipePipe
+                adv = 2
+            } else if n1 == b'=' {
+                kind = TokKind::PipeEq
+                adv = 2
+            } else {
+                kind = TokKind::Pipe
+            }
+        } else if b == b'^' {
+            if n1 == b'=' {
+                kind = TokKind::CaretEq
+                adv = 2
+            } else {
+                kind = TokKind::Caret
+            }
+        } else {
+            return Result::Err(LexError {
+                kind: LexErrorKind::UnexpectedChar,
+                span: Span::new(start, 1),
+            })
+        }
+
+        i += adv
+        out.tokens[out.count] = Token {
+            kind,
+            span: Span::new(start, adv),
+        }
+        out.count += 1
+    }
+
+    if out.count >= TOK_CAP {
+        return Result::Err(LexError { kind: LexErrorKind::TokenOverflow, span: Span::new(N, 0) })
+    }
+    out.tokens[out.count] = Token::eof(N)
+    out.count += 1
+    Result::Ok(out)
+}

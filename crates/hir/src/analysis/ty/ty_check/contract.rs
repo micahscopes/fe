@@ -340,12 +340,18 @@ pub fn recv_arm_resolution<'db>(
     else {
         return resolution;
     };
-    let lookup = match (recv.msg_path, path.kind(db)) {
+    // A bare quoted identifier carries its writer as a lexical root. In a
+    // named recv it is a member segment instead, with the message path as root.
+    let arm_kind = match path.kind(db) {
+        PathKind::InScope { display, .. } => display.kind(db),
+        kind => kind,
+    };
+    let lookup = match (recv.msg_path, arm_kind) {
         (Some(msg_path), kind @ PathKind::Ident { .. })
             if named.is_some() && path.parent(db).is_none() =>
         {
             RecvArmLookup {
-                path: msg_path.push(db, kind),
+                path: PathId::intern(db, kind, Some(msg_path), None, msg_path.destination(db)),
                 offset: msg_path.len(db),
             }
         }

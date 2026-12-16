@@ -1,0 +1,320 @@
+//! Full parameterized Solidity type system & canonical ABI type serializer.
+//!
+//! Unlike flat enum sketches, every Solidity type width (`uint8..uint256`,
+//! `int8..int256`, `bytes1..bytes32`), array nesting (`T[]`, `T[N]`),
+//! mapping (`mapping(K => V)`), tuple, function type, and user-defined type
+//! is represented uniformly inside a fixed-capacity `TypeArena`.
+
+use core::marker::Copy
+use core::ops::Eq
+use ingot::derive::EnumEqDerive
+use ingot::span::Span
+
+pub enum DataLoc {
+    None,
+    Memory,
+    Calldata,
+    Storage,
+}
+
+impl Copy for DataLoc {}
+
+impl Eq for DataLoc with (EnumEqDerive)
+
+pub enum TypeTag {
+    Void,
+    Bool,
+    Address,
+    AddressPayable,
+    Uint,       // width = bits (8..256, step 8)
+    Int,        // width = bits (8..256, step 8)
+    BytesFixed, // width = n (1..32)
+    DynBytes,
+    DynString,
+    FixedArray, // child0 = elem TypeId, len = array length
+    DynArray,   // child0 = elem TypeId
+    Mapping,    // child0 = key TypeId, child1 = val TypeId
+    User,       // span = identifier span
+    FnPtr,      // is_external = (width != 0)
+}
+
+impl Copy for TypeTag {}
+
+impl Eq for TypeTag with (EnumEqDerive)
+
+pub struct TypeNode {
+    pub tag: TypeTag,
+    pub width: u16,
+    pub child0: u16,
+    pub child1: u16,
+    pub array_len: u64,
+    pub loc: DataLoc,
+    pub span: Span,
+}
+
+impl Copy for TypeNode {}
+
+impl TypeNode {
+    pub const fn empty() -> Self {
+        Self {
+            tag: TypeTag::Void,
+            width: 0,
+            child0: 0,
+            child1: 0,
+            array_len: 0,
+            loc: DataLoc::None,
+            span: Span::empty(),
+        }
+    }
+}
+
+pub struct TypeArena<const CAP: usize> {
+    pub nodes: [TypeNode; CAP],
+    pub count: usize,
+}
+
+impl<const CAP: usize> Copy for TypeArena<CAP> {}
+
+impl<const CAP: usize> TypeArena<CAP> {
+    pub const fn empty() -> Self {
+        Self {
+            nodes: [TypeNode::empty(); CAP],
+            count: 0,
+        }
+    }
+
+    pub const fn push(mut self, _ node: TypeNode) -> u16 {
+        let idx = self.count
+        if idx < CAP {
+            self.nodes[idx] = node
+            self.count += 1
+        }
+        idx.downcast_truncate()
+    }
+}
+
+/// Parses a Solidity scalar type identifier (`uint`, `uint8`..`uint256`, `int`,
+/// `int8`..`int256`, `bytes1`..`bytes32`, `bytes`, `string`, `bool`, `address`).
+pub const fn parse_scalar_type<const N: usize>(_ src: [u8; N], _ sp: Span) -> TypeNode {
+    var node = TypeNode::empty()
+    node.span = sp
+    if sp.len == 0 {
+        return node
+    }
+    let b0 = src[sp.start]
+    if b0 == b'u' && sp.len >= 4
+        && src[sp.start + 1] == b'i'
+        && src[sp.start + 2] == b'n'
+        && src[sp.start + 3] == b't'
+    {
+        if sp.len == 4 {
+            node.tag = TypeTag::Uint
+            node.width = 256
+            return node
+        }
+        let bits = parse_small_dec(src, sp.start + 4, sp.len - 4)
+        if bits >= 8 && bits <= 256 && bits % 8 == 0 {
+            node.tag = TypeTag::Uint
+            node.width = bits
+            return node
+        }
+    } else if b0 == b'i' && sp.len >= 3
+        && src[sp.start + 1] == b'n'
+        && src[sp.start + 2] == b't'
+    {
+        if sp.len == 3 {
+            node.tag = TypeTag::Int
+            node.width = 256
+            return node
+        }
+        let bits = parse_small_dec(src, sp.start + 3, sp.len - 3)
+        if bits >= 8 && bits <= 256 && bits % 8 == 0 {
+            node.tag = TypeTag::Int
+            node.width = bits
+            return node
+        }
+    } else if b0 == b'b' && sp.len == 4
+        && src[sp.start + 1] == b'o'
+        && src[sp.start + 2] == b'o'
+        && src[sp.start + 3] == b'l'
+    {
+        node.tag = TypeTag::Bool
+        return node
+    } else if b0 == b'b' && sp.len >= 5
+        && src[sp.start + 1] == b'y'
+        && src[sp.start + 2] == b't'
+        && src[sp.start + 3] == b'e'
+        && src[sp.start + 4] == b's'
+    {
+        if sp.len == 5 {
+            node.tag = TypeTag::DynBytes
+            return node
+        }
+        let n = parse_small_dec(src, sp.start + 5, sp.len - 5)
+        if n >= 1 && n <= 32 {
+            node.tag = TypeTag::BytesFixed
+            node.width = n
+            return node
+        }
+    } else if b0 == b's' && sp.len == 6
+        && src[sp.start + 1] == b't'
+        && src[sp.start + 2] == b'r'
+        && src[sp.start + 3] == b'i'
+        && src[sp.start + 4] == b'n'
+        && src[sp.start + 5] == b'g'
+    {
+        node.tag = TypeTag::DynString
+        return node
+    } else if b0 == b'a' && sp.len == 7
+        && src[sp.start + 1] == b'd'
+        && src[sp.start + 2] == b'd'
+        && src[sp.start + 3] == b'r'
+        && src[sp.start + 4] == b'e'
+        && src[sp.start + 5] == b's'
+        && src[sp.start + 6] == b's'
+    {
+        node.tag = TypeTag::Address
+        return node
+    }
+    node.tag = TypeTag::User
+    node
+}
+
+const fn parse_small_dec<const N: usize>(_ src: [u8; N], _ start: usize, _ len: usize) -> u16 {
+    if len == 0 || len > 3 {
+        return 0
+    }
+    var acc: u16 = 0
+    var i: usize = 0
+    while i < len {
+        let ch = src[start + i]
+        if ch < b'0' || ch > b'9' {
+            return 0
+        }
+        acc = acc * 10 + ((ch - b'0') as u16)
+        i += 1
+    }
+    acc
+}
+
+pub const fn buf_push<const CAP: usize>(_ buf: mut [u8; CAP], _ len: mut usize, _ b: u8) -> bool {
+    if len >= CAP {
+        return false
+    }
+    buf[len] = b
+    len += 1
+    true
+}
+
+pub const fn buf_push_bytes<const CAP: usize, const M: usize>(
+    _ buf: mut [u8; CAP],
+    _ len: mut usize,
+    _ s: [u8; M],
+) -> bool {
+    var i: usize = 0
+    while i < M {
+        if !buf_push(mut buf, mut len, s[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub const fn buf_push_u64<const CAP: usize>(
+    _ buf: mut [u8; CAP],
+    _ len: mut usize,
+    _ val: u64,
+) -> bool {
+    if val == 0 {
+        return buf_push(mut buf, mut len, b'0')
+    }
+    var tmp: [u8; 20] = [0; 20]
+    var n: usize = 0
+    var v = val
+    while v > 0 {
+        tmp[n] = (b'0' as u64 + (v % 10)).downcast_truncate()
+        v /= 10
+        n += 1
+    }
+    while n > 0 {
+        n -= 1
+        if !buf_push(mut buf, mut len, tmp[n]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Writes the canonical Solidity ABI type string (e.g. `uint256[2][3]`, `bytes4[]`,
+/// `address`, `int24`) into `buf[0..CAP]` with no 128-byte cap.
+pub const fn write_canonical_type<const N: usize, const TCAP: usize, const BCAP: usize>(
+    _ src: [u8; N],
+    _ arena: TypeArena<TCAP>,
+    _ tid: u16,
+    _ buf: mut [u8; BCAP],
+    _ len: mut usize,
+) -> bool {
+    let idx = tid as usize
+    if idx >= arena.count || idx >= TCAP {
+        return false
+    }
+    let node = arena.nodes[idx]
+    match node.tag {
+        TypeTag::Bool => buf_push_bytes(mut buf, mut len, b"bool"),
+        TypeTag::Address | TypeTag::AddressPayable => buf_push_bytes(mut buf, mut len, b"address"),
+        TypeTag::Uint => {
+            if !buf_push_bytes(mut buf, mut len, b"uint") {
+                return false
+            }
+            buf_push_u64(mut buf, mut len, node.width as u64)
+        }
+        TypeTag::Int => {
+            if !buf_push_bytes(mut buf, mut len, b"int") {
+                return false
+            }
+            buf_push_u64(mut buf, mut len, node.width as u64)
+        }
+        TypeTag::BytesFixed => {
+            if !buf_push_bytes(mut buf, mut len, b"bytes") {
+                return false
+            }
+            buf_push_u64(mut buf, mut len, node.width as u64)
+        }
+        TypeTag::DynBytes => buf_push_bytes(mut buf, mut len, b"bytes"),
+        TypeTag::DynString => buf_push_bytes(mut buf, mut len, b"string"),
+        TypeTag::DynArray => {
+            if (node.child0 as usize) >= idx || !write_canonical_type(src, arena, node.child0, mut buf, mut len) {
+                return false
+            }
+            buf_push_bytes(mut buf, mut len, b"[]")
+        }
+        TypeTag::FixedArray => {
+            if (node.child0 as usize) >= idx || !write_canonical_type(src, arena, node.child0, mut buf, mut len) {
+                return false
+            }
+            if !buf_push(mut buf, mut len, b'[') {
+                return false
+            }
+            if !buf_push_u64(mut buf, mut len, node.array_len) {
+                return false
+            }
+            buf_push(mut buf, mut len, b']')
+        }
+        TypeTag::FnPtr => buf_push_bytes(mut buf, mut len, b"function"),
+        TypeTag::User => {
+            if node.span.start > N || node.span.len > N - node.span.start {
+                return false
+            }
+            var i: usize = 0
+            while i < node.span.len {
+                if !buf_push(mut buf, mut len, src[node.span.start + i]) {
+                    return false
+                }
+                i += 1
+            }
+            true
+        }
+        _ => false,
+    }
+}

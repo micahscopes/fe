@@ -88,13 +88,7 @@ impl<'db> Pat<'db> {
 
             ast::PatKind::Record(record) => {
                 let path = PathId::lower_ast_partial(ctxt.f_ctxt, record.path());
-                let fields = match record.fields() {
-                    Some(fields) => fields
-                        .iter()
-                        .map(|f| RecordPatField::lower_ast(ctxt, &f))
-                        .collect(),
-                    None => vec![],
-                };
+                let fields = ctxt.lower_record_pat_fields(record.fields());
                 Pat::Record(path, fields)
             }
 
@@ -118,6 +112,43 @@ impl<'db> Pat<'db> {
         let Some(ast) = ast else {
             return ctxt.push_missing_pat();
         };
+        use common::generation::{FrozenCode, FrozenHoleValue, ScopedBindingKind};
+        if let ast::PatKind::QuoteHole(hole) = ast.kind()
+            && let Some(FrozenHoleValue::Code(FrozenCode::ScopedBinding {
+                binder: ScopedBindingKind::Local,
+                depth,
+                label,
+                declaration: true,
+            })) = ctxt.f_ctxt.current_hole(hole.syntax().text_range())
+        {
+            let Some(name) = ctxt.f_ctxt.lower_local_binding(
+                depth,
+                &label.spelling,
+                ctxt.id,
+                true,
+                hole.syntax().text_range(),
+            ) else {
+                return ctxt.push_missing_pat();
+            };
+            let path = PathId::from_ident(ctxt.f_ctxt.db(), name);
+            ctxt.record_local_binder(name, None);
+            let marker = if is_var {
+                BindingMarker::Var
+            } else {
+                BindingMarker::Plain
+            };
+            return ctxt.push_pat(
+                Pat::Path(Partial::Present(path), marker),
+                HirOrigin::raw(&ast),
+            );
+        }
+        if is_var && let ast::PatKind::QuoteHole(hole) = ast.kind() {
+            ctxt.f_ctxt.record_generation_error(
+                hole.syntax().text_range(),
+                "quoted `var` pattern requires a scoped local binding",
+            );
+            return ctxt.push_missing_pat();
+        }
         if let ast::PatKind::Path(path_ast) = ast.kind()
             && (is_var || path_ast.mut_token().is_some())
         {
@@ -152,6 +183,29 @@ impl<'db> Pat<'db> {
         use common::generation::{FrozenCode, FrozenCodeKind, FrozenDeclKind, FrozenTy};
         let db = ctxt.f_ctxt.db();
         match code {
+            FrozenCode::ScopedBinding {
+                binder: common::generation::ScopedBindingKind::Receiver,
+                depth,
+                label,
+                declaration: true,
+            } => {
+                match ctxt.f_ctxt.lower_receiver_binding(
+                    *depth,
+                    &label.spelling,
+                    true,
+                    ctxt.receiver_site.map(|pattern| (ctxt.id, pattern)),
+                    origin_ast.syntax().text_range(),
+                ) {
+                    Some(name) => ctxt.push_pat(
+                        Pat::Path(
+                            Partial::Present(PathId::from_ident(db, name)),
+                            BindingMarker::Plain,
+                        ),
+                        HirOrigin::raw(origin_ast),
+                    ),
+                    None => ctxt.push_missing_pat(),
+                }
+            }
             FrozenCode::TypePat { ty, slot } => match ty {
                 FrozenTy::Tuple(elems) => {
                     let pats = (0..elems.len())
@@ -554,7 +608,10 @@ impl<'db> Pat<'db> {
 }
 
 impl<'db> RecordPatField<'db> {
-    fn lower_ast(ctxt: &mut BodyCtxt<'_, 'db>, ast: &ast::RecordPatField) -> RecordPatField<'db> {
+    pub(super) fn lower_ast(
+        ctxt: &mut BodyCtxt<'_, 'db>,
+        ast: &ast::RecordPatField,
+    ) -> RecordPatField<'db> {
         let range = ast
             .syntax()
             .children()

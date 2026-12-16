@@ -88,6 +88,67 @@ define_lazy_span_node!(
     }
 );
 
+impl<'db> LazyRecordPatFieldSpan<'db> {
+    /// For a lowered field, use its own source even if a spread supplied it.
+    pub(crate) fn for_lowered(
+        db: &'db dyn crate::HirDb,
+        body: Body<'db>,
+        pat: PatId,
+        parent: PatId,
+        index: usize,
+    ) -> Self {
+        Self(SpanTransitionChain::new(RecordFieldRoot::new(
+            db, body, pat, parent, index,
+        )))
+    }
+}
+
+// Keep the fallback coordinates out of PatRoot. Every lazy span carries a
+// ChainRoot, even on paths that never need to resolve a record pattern.
+#[salsa::interned]
+#[derive(Debug)]
+pub(crate) struct RecordFieldRoot<'db> {
+    #[returns(copy)]
+    pub(crate) body: Body<'db>,
+    #[returns(copy)]
+    pat: PatId,
+    #[returns(copy)]
+    parent: PatId,
+    #[returns(copy)]
+    index: usize,
+}
+
+impl ChainInitiator for RecordFieldRoot<'_> {
+    fn init(&self, db: &dyn SpannedHirDb) -> ResolvedOrigin {
+        let body = self.body(db);
+        let pat = self.pat(db);
+        let source_map = body_source_map(db, body);
+        let fields = &source_map.record_pat_fields;
+        if fields.node_to_source.get(pat).is_none() {
+            use parser::ast::prelude::*;
+            return PatRoot {
+                body,
+                pat: self.parent(db),
+            }
+            .init(db)
+            .map(|node| {
+                ast::RecordPat::cast(node)?
+                    .fields()?
+                    .into_iter()
+                    .nth(self.index(db))
+                    .map(|field| field.syntax().clone().into())
+            });
+        }
+        ResolvedOrigin::resolve_with_quote_mods(
+            db,
+            body,
+            fields.node_to_source(pat),
+            fields.node_to_quote_mod(pat),
+            &source_map.quote_mods,
+        )
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, SalsaValue)]
 pub(crate) struct PatRoot<'db> {
     pat: PatId,

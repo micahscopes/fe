@@ -247,6 +247,9 @@ impl RequirementFailure<'_> {
                 "constant evaluation exceeded its recursion limit"
             }
             Self::Evaluation(EvaluationStop::RecursiveConst) => "recursive constant evaluation",
+            Self::Evaluation(EvaluationStop::NonConstCall(_)) => {
+                "constant evaluation reached a function that is not a `const fn`"
+            }
             Self::Evaluation(EvaluationStop::BodyCheck(_)) => {
                 "constant evaluation runs a body that fails its analysis"
             }
@@ -792,12 +795,12 @@ impl DiagnosticVoucher for crate::MsgDiagnostic {
                     self.variant_name, selector, first_variant_name
                 ),
                 vec!["each variant in a msg block must have a unique selector".to_string()],
-                self.secondary_range.map(|range| SubDiagnostic {
+                self.secondary_span.clone().map(|span| SubDiagnostic {
                     style: LabelStyle::Secondary,
                     message: format!(
                         "`{first_variant_name}` with selector {selector:#010x} declared here"
                     ),
-                    span: Some(Span::new(self.file, range, SpanKind::Original)),
+                    span: Some(span),
                 }),
             ),
             MsgDiagnosticKind::AbiTypeMismatch {
@@ -3026,13 +3029,26 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             ),
 
-            Self::ConstEvalNonConstCall(span) => primary_diag(
-                Severity::Error,
-                "non-const function call in const context",
-                "calls in const context must be `const fn`",
-                span.resolve(db),
-                error_code,
-            ),
+            Self::ConstEvalNonConstCall {
+                span,
+                implementation,
+            } => {
+                let mut diagnostic = primary_diag(
+                    Severity::Error,
+                    "non-const function call in const context",
+                    "calls in const context must be `const fn`",
+                    span.resolve(db),
+                    error_code,
+                );
+                if let Some(implementation) = implementation {
+                    diagnostic.sub_diagnostics.push(SubDiagnostic::new(
+                        LabelStyle::Secondary,
+                        "this implementation runs here, and it is not a `const fn`".into(),
+                        CallableDef::Func(*implementation).name_span().resolve(db),
+                    ));
+                }
+                diagnostic
+            }
 
             Self::ConstEvalDivisionByZero(span) => primary_diag(
                 Severity::Error,
@@ -4354,6 +4370,13 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         db,
                     ),
                 };
+                if let RequirementFailure::Evaluation(EvaluationStop::NonConstCall(Some(func))) = reason {
+                    diag.sub_diagnostics.push(SubDiagnostic::new(
+                        LabelStyle::Secondary,
+                        "selected implementation is not a `const fn`".into(),
+                        crate::hir_def::CallableDef::Func(*func).name_span().resolve(db),
+                    ));
+                }
                 if let Some(ty) = inferred {
                     diag.notes.push(format!(
                         "the type `{}` is inferred here",
@@ -6512,8 +6535,8 @@ impl DiagnosticVoucher for BodyDiag<'_> {
 
             BodyDiag::ClosureInConstContext { primary } => primary_diag(
                 severity,
-                "closures cannot be used in constant contexts",
-                "constant evaluation cannot evaluate a closure",
+                "closures cannot be written in a constant's initializer",
+                "write the closure in a `const fn` that the constant calls",
                 primary.resolve(db),
                 error_code,
             ),

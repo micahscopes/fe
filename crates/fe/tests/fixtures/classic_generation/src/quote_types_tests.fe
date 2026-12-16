@@ -1,0 +1,92 @@
+use core::meta::{Code, Generate, Item, Ty}
+use classic_sol_dsl::parse_solidity_unit
+use ingot::quote_types::{QuoteTypeErrorKind, quote_type}
+use classic_sol_dsl::span_eq_bytes
+use classic_sol_dsl::TypeArena
+use std::abi::{Bytes, Bytes4, DynArray, DynString, Int24, Uint40}
+use std::evm::{Address, StorageMap}
+
+const SOURCE: [u8; 223] = b"contract Types { mapping(address => mapping(uint8 => uint256)) entries; function f(bool b, int24 s, uint40 u, address a, bytes4 f, bytes memory d, string memory t, uint16[2][3] memory arr, int16[] memory list) external {} }"
+const UNSUPPORTED: [u8; 62] = b"contract Types { function f(Unknown[2] memory x) external {} }"
+
+pub struct ParsedTypes {}
+
+impl Generate for ParsedTypes {
+    const fn generate() -> Code<Item> {
+        let unit = match parse_solidity_unit<223, 96, 24, 16, 4, 4, 2, 2>(SOURCE) {
+            Result::Ok(unit) => unit,
+            Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
+        }
+        let flag = require_type(unit.types, unit.params[0].ty)
+        let signed = require_type(unit.types, unit.params[1].ty)
+        let unsigned = require_type(unit.types, unit.params[2].ty)
+        let address = require_type(unit.types, unit.params[3].ty)
+        let fixed_bytes = require_type(unit.types, unit.params[4].ty)
+        let bytes = require_type(unit.types, unit.params[5].ty)
+        let string = require_type(unit.types, unit.params[6].ty)
+        let nested = require_type(unit.types, unit.params[7].ty)
+        let dynamic = require_type(unit.types, unit.params[8].ty)
+        let table = require_type(unit.types, unit.target.state_vars[0].ty)
+        quote {
+            pub type Flag = ${flag}
+            pub type Signed = ${signed}
+            pub type Unsigned = ${unsigned}
+            pub type Account = ${address}
+            pub type FixedBlob = ${fixed_bytes}
+            pub type Blob = ${bytes}
+            pub type Text = ${string}
+            pub type Nested = ${nested}
+            pub type Dynamic = ${dynamic}
+            pub type Table = ${table}
+        }
+    }
+}
+
+const fn require_type<const CAP: usize>(_ arena: TypeArena<CAP>, _ tid: u16) -> Code<Ty> {
+    match quote_type(arena, tid) {
+        Result::Ok(ty) => ty,
+        Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
+    }
+}
+
+pub mod translated with (ParsedTypes)
+
+trait Same<T> {}
+impl<T> Same<T> for T {}
+
+fn require_same<T, U>() where T: Same<U> {}
+
+#[test]
+fn classic_quoted_types_match_written_types() {
+    require_same<translated::Flag, bool>()
+    require_same<translated::Signed, Int24>()
+    require_same<translated::Unsigned, Uint40>()
+    require_same<translated::Account, Address>()
+    require_same<translated::FixedBlob, Bytes4>()
+    require_same<translated::Blob, Bytes>()
+    require_same<translated::Text, DynString>()
+    require_same<translated::Nested, [[u16; 2]; 3]>()
+    require_same<translated::Dynamic, DynArray<i16>>()
+    require_same<translated::Table, StorageMap<Address, StorageMap<u8, u256>>>()
+}
+
+const fn unsupported_has_original_span() -> bool {
+    let unit = match parse_solidity_unit<62, 32, 4, 4, 1, 1, 1, 1>(UNSUPPORTED) {
+        Result::Ok(unit) => unit,
+        Result::Err(_) => return false,
+    }
+    match quote_type(unit.types, unit.params[0].ty) {
+        Result::Err(error) => match error.kind {
+            QuoteTypeErrorKind::UnsupportedType => span_eq_bytes(UNSUPPORTED, error.span, b"Unknown"),
+            _ => false,
+        },
+        Result::Ok(_) => false,
+    }
+}
+
+const UNSUPPORTED_HAS_ORIGINAL_SPAN: bool = unsupported_has_original_span()
+
+#[test]
+fn classic_quoted_type_error_keeps_solidity_span() {
+    assert(UNSUPPORTED_HAS_ORIGINAL_SPAN)
+}

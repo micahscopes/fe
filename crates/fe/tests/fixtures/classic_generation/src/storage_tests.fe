@@ -1,0 +1,305 @@
+use classic_sol_dsl::{parse_solidity_full, span_eq_bytes}
+use core::meta::{Code, Fields, Generate, Item, append}
+use ingot::storage::{
+    LogicalAccess,
+    LogicalStorage,
+    SlotAccess,
+    StorageError,
+    StorageErrorKind,
+    StorageSpace,
+    describe_storage,
+    fold_storage,
+}
+use std::evm::{Address, Evm}
+
+const COUNTER: [u8; 116] = b"contract Counter { uint256 count; function inc(uint256 x) external returns (uint256) { count += x; return count; } }"
+const PACKED: [u8; 291] = b"contract Packed {
+    address a;
+    uint64 b;
+    bool c;
+    uint256 d;
+    uint8 constant K = 7;
+    address immutable IMM;
+    uint256 transient t0;
+    function foo(uint256 x) external returns (uint256) { return x; }
+    function bar(uint256 x) public returns (uint256) { return x; }
+}
+"
+const PAIR: [u8; 79] = b"contract Physical { uint8 left; uint256 transient t0; uint8 right; uint256 d; }"
+const IMMUTABLE: [u8; 54] = b"contract Invalid { uint256 immutable immutableValue; }"
+const UNSUPPORTED: [u8; 36] = b"contract Invalid { uint24 unusual; }"
+const COLLISION: [u8; 68] = b"contract Invalid { uint8 left; uint8 right; uint256 packed_slot_0; }"
+const PUBLIC: [u8; 44] = b"contract Invalid { uint256 public exposed; }"
+const OVERFLOW: [u8; 44] = b"contract Invalid { uint8 constant K = 256; }"
+const UNSUPPORTED_CONSTANT: [u8; 46] = b"contract Invalid { uint8 constant K = 7 + 1; }"
+const MUTABLE_INITIALIZER: [u8; 37] = b"contract Invalid { uint8 count = 1; }"
+const IMMUTABLE_INITIALIZER: [u8; 56] = b"contract Invalid { address immutable IMM = address(1); }"
+const CONSTRUCTOR: [u8; 79] = b"contract Invalid { address immutable IMM; constructor() { IMM = address(1); } }"
+
+const fn require_some<T>(_ value: own Option<T>) -> T {
+    match value {
+        Option::Some(value) => value,
+        Option::None => core::panic_with_value(1 as u8),
+    }
+}
+
+const fn require_storage<T>(_ value: own Result<StorageError, T>) -> T {
+    match value {
+        Result::Ok(value) => value,
+        Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
+    }
+}
+
+const fn packed_access(_ logical: LogicalStorage) -> SlotAccess {
+    match logical.access {
+        LogicalAccess::Packed(access) => access,
+        _ => core::panic_with_value(2 as u8),
+    }
+}
+
+const fn counter_fields() -> Code<Fields> {
+    let full = match parse_solidity_full<116, 64, 16, 8, 4, 4, 2, 2, 32, 16>(COUNTER) {
+        Result::Ok(full) => full,
+        Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
+    }
+    let declarations = require_storage(fold_storage(COUNTER, full))
+    let descriptor = declarations.descriptors
+    let logical = require_some(descriptor.logical[0])
+    let physical = require_some(descriptor.physical[0])
+    let direct = match logical.access {
+        LogicalAccess::Direct(access) => access,
+        _ => core::panic_with_value(3 as u8),
+    }
+    if descriptor.persistent_slots != 1 || descriptor.transient_slots != 0
+        || descriptor.physical_count != 1 || descriptor.logical_count != 1
+        || !span_eq_bytes(COUNTER, logical.source_name, b"count")
+        || physical.slot != 0 || direct.physical_index != 0
+        || direct.bit_width != 256 || direct.value_mask != u256::max() {
+        core::panic_with_value(4 as u8)
+    }
+    match declarations.initialization {
+        Option::None => declarations.fields,
+        Option::Some(_) => core::panic_with_value(8 as u8),
+    }
+}
+
+const fn pair_fields() -> Code<Fields> {
+    let full = match parse_solidity_full<79, 48, 12, 8, 4, 4, 2, 2, 16, 8>(PAIR) {
+        Result::Ok(full) => full,
+        Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
+    }
+    let declarations = require_storage(fold_storage(PAIR, full))
+    let descriptor = declarations.descriptors
+    let left = packed_access(require_some(descriptor.logical[0]))
+    let right = packed_access(require_some(descriptor.logical[2]))
+    let cell = require_some(descriptor.physical[1])
+    let transient_cell = match cell.space {
+        StorageSpace::Transient => true,
+        _ => false,
+    }
+    if descriptor.physical_count != 3 || descriptor.persistent_slots != 2 || descriptor.transient_slots != 1
+        || left.physical_index != 0 || right.physical_index != 0
+        || left.slot_mask != 0xff || right.slot_mask != 0xff00
+        || !transient_cell || cell.slot != 0 || require_some(descriptor.physical[2]).slot != 1 {
+        core::panic_with_value(5 as u8)
+    }
+    // Exercise the descriptor's proposed extraction and replacement on a word.
+    let word = (23 as u256 & left.value_mask) << left.bit_shift
+    let word = (word & (u256::max() ^ right.slot_mask)) | ((41 as u256 & right.value_mask) << right.bit_shift)
+    if ((word >> left.bit_shift) & left.value_mask) != 23
+        || ((word >> right.bit_shift) & right.value_mask) != 41 {
+        core::panic_with_value(6 as u8)
+    }
+    match declarations.initialization {
+        Option::None => declarations.fields,
+        Option::Some(_) => core::panic_with_value(9 as u8),
+    }
+}
+
+struct StorageFields {}
+
+impl Generate for StorageFields {
+    const fn generate() -> Code<Item> {
+        let counter = counter_fields()
+        let pair = pair_fields()
+        append(
+            quote { pub contract Counter { ${..counter} } },
+            quote { pub contract Physical { ${..pair} } },
+        )
+    }
+}
+
+pub mod physical with (StorageFields)
+
+const fn original_packed_matches() -> bool {
+    let full = match parse_solidity_full<291, 96, 32, 16, 8, 4, 2, 2, 32, 16>(PACKED) {
+        Result::Ok(full) => full,
+        Result::Err(_) => return false,
+    }
+    let descriptor = require_storage(describe_storage(PACKED, full.unit))
+    let a = packed_access(require_some(descriptor.logical[0]))
+    let b = packed_access(require_some(descriptor.logical[1]))
+    let c = packed_access(require_some(descriptor.logical[2]))
+    let d = require_some(descriptor.physical[1])
+    let k = require_some(descriptor.logical[4])
+    let immutable = require_some(descriptor.logical[5])
+    let t0 = require_some(descriptor.physical[2])
+    let preserved_k = match k.access {
+        LogicalAccess::Constant => span_eq_bytes(PACKED, k.source_name, b"K"),
+        _ => false,
+    }
+    let preserved_immutable = match immutable.access {
+        LogicalAccess::Immutable => span_eq_bytes(PACKED, immutable.source_name, b"IMM"),
+        _ => false,
+    }
+    let transient_t0 = match t0.space {
+        StorageSpace::Transient => t0.slot == 0 && span_eq_bytes(PACKED, t0.source_name, b"t0"),
+        _ => false,
+    }
+    descriptor.logical_count == 7 && descriptor.physical_count == 3
+        && descriptor.persistent_slots == 2 && descriptor.transient_slots == 1
+        && a.physical_index == 0 && b.physical_index == 0 && c.physical_index == 0
+        && a.bit_shift == 0 && b.bit_shift == 160 && c.bit_shift == 224
+        && a.bit_width == 160 && b.bit_width == 64 && c.bit_width == 8
+        && d.slot == 1 && span_eq_bytes(PACKED, d.source_name, b"d")
+        && preserved_k && preserved_immutable && transient_t0
+}
+
+const fn storage_failure<const N: usize>(_ src: [u8; N]) -> StorageError {
+    let full = match parse_solidity_full<N, 48, 12, 8, 4, 4, 2, 2, 24, 12>(src) {
+        Result::Ok(full) => full,
+        Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
+    }
+    match fold_storage(src, full) {
+        Result::Err(error) => error,
+        Result::Ok(_) => core::panic_with_value(7 as u8),
+    }
+}
+
+const fn unsupported_preserves_spans() -> bool {
+    let immutable = storage_failure(IMMUTABLE)
+    let unsupported = storage_failure(UNSUPPORTED)
+    let collision = storage_failure(COLLISION)
+    let public = storage_failure(PUBLIC)
+    let immutable_error = match immutable.kind {
+        StorageErrorKind::UnsupportedImmutableType => span_eq_bytes(IMMUTABLE, immutable.span, b"uint256"),
+        _ => false,
+    }
+    let type_error = match unsupported.kind {
+        StorageErrorKind::UnsupportedStorageType => span_eq_bytes(UNSUPPORTED, unsupported.span, b"uint24"),
+        _ => false,
+    }
+    let name_error = match collision.kind {
+        StorageErrorKind::PhysicalNameCollision => {
+            span_eq_bytes(COLLISION, collision.span, b"packed_slot_0")
+                && span_eq_bytes(COLLISION, require_some(collision.related), b"left")
+        }
+        _ => false,
+    }
+    let getter_error = match public.kind {
+        StorageErrorKind::PublicGetterUnavailable => span_eq_bytes(PUBLIC, public.span, b"exposed"),
+        _ => false,
+    }
+    immutable_error && type_error && name_error && getter_error
+}
+
+const PACKED_MATCHES: bool = original_packed_matches()
+const LOCATED_ERRORS: bool = unsupported_preserves_spans()
+
+#[test]
+fn classic_storage_descriptors_preserve_layout_and_publish_fields() {
+    assert(PACKED_MATCHES)
+}
+
+#[test]
+fn classic_storage_descriptors_refuse_unavailable_storage_semantics() {
+    assert(LOCATED_ERRORS)
+}
+
+struct PackedStorage {}
+
+impl Generate for PackedStorage {
+    const fn generate() -> Code<Item> {
+        let full = match parse_solidity_full<291, 96, 32, 16, 8, 4, 2, 2, 32, 16>(PACKED) {
+            Result::Ok(full) => full,
+            Result::Err(error) => core::panic_with_value((error.span.start, error.span.len)),
+        }
+        let storage = require_storage(fold_storage(PACKED, full))
+        let init = require_some(storage.initialization)
+        let requirements = init.requirements
+        let statements = init.statements
+        let fields = storage.fields
+        let constant = require_some(storage.descriptors.logical[4]).name
+        let immutable = require_some(storage.descriptors.logical[5]).name
+        let transient = require_some(storage.descriptors.logical[6]).name
+        append(storage.constants, quote {
+            pub fn observed_constant() -> u8 { ${constant} }
+
+            pub msg StorageProbe {
+                #[selector = 1]
+                Observe {} -> (Address, u256),
+            }
+
+            pub contract Packed {
+                ${..fields}
+                init() uses (${..requirements}) {
+                    ${..statements}
+                }
+                recv StorageProbe {
+                    Observe {} -> (Address, u256) uses (${immutable}, ${transient}) {
+                        (${immutable}, ${transient}.value)
+                    }
+                }
+            }
+        })
+    }
+}
+
+pub mod packed with (PackedStorage)
+
+#[test]
+fn classic_packed_initializer_fold_publishes_typed_constant_and_code_field() uses (evm: mut Evm) {
+    assert(packed::observed_constant() == 7)
+    let addr = evm.create2<packed::Packed>(value: Wei::zero(), args: (), salt: 0)
+    let (immutable, transient): (Address, u256) =
+        evm.call(addr: addr, gas: 100000, value: Wei::zero(), message: packed::StorageProbe::Observe {})
+    assert(immutable == Address::new(0))
+    assert(transient == 0)
+}
+
+
+const fn initializer_errors_are_located() -> bool {
+    let overflow = storage_failure(OVERFLOW)
+    let unsupported = storage_failure(UNSUPPORTED_CONSTANT)
+    let mutable = storage_failure(MUTABLE_INITIALIZER)
+    let immutable = storage_failure(IMMUTABLE_INITIALIZER)
+    let constructor = storage_failure(CONSTRUCTOR)
+    let overflow_error = match overflow.kind {
+        StorageErrorKind::ConstantOutOfRange => span_eq_bytes(OVERFLOW, overflow.span, b"256"),
+        _ => false,
+    }
+    let constant_error = match unsupported.kind {
+        StorageErrorKind::UnsupportedConstantInitializer => span_eq_bytes(UNSUPPORTED_CONSTANT, unsupported.span, b"7 + 1"),
+        _ => false,
+    }
+    let mutable_error = match mutable.kind {
+        StorageErrorKind::UnsupportedInitializer => span_eq_bytes(MUTABLE_INITIALIZER, mutable.span, b"1"),
+        _ => false,
+    }
+    let immutable_error = match immutable.kind {
+        StorageErrorKind::UnsupportedInitializer => span_eq_bytes(IMMUTABLE_INITIALIZER, immutable.span, b"address(1)"),
+        _ => false,
+    }
+    let constructor_error = match constructor.kind {
+        StorageErrorKind::ImmutableInitializerUnavailable => span_eq_bytes(CONSTRUCTOR, constructor.span, b"IMM"),
+        _ => false,
+    }
+    overflow_error && constant_error && mutable_error && immutable_error && constructor_error
+}
+
+const LOCATED_INITIALIZER_ERRORS: bool = initializer_errors_are_located()
+
+#[test]
+fn classic_packed_initializer_fold_rejects_unsupported_initialization() {
+    assert(LOCATED_INITIALIZER_ERRORS)
+}

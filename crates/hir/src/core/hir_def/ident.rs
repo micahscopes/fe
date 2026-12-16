@@ -1,9 +1,29 @@
-use crate::HirDb;
+use crate::{HirDb, hir_def::TrackedItemId};
 
-#[salsa::interned]
+#[salsa::interned(constructor = intern)]
 #[derive(Debug, PartialOrd, Ord)]
 pub struct IdentId<'db> {
     pub data: String,
+    scoped_binding: Option<(TrackedItemId<'db>, usize)>,
+}
+
+impl<'db> IdentId<'db> {
+    pub fn new(db: &'db dyn salsa::Database, data: impl Into<String>) -> Self {
+        Self::intern(db, data.into(), None)
+    }
+
+    pub(crate) fn is_scoped_binding(self, db: &dyn HirDb) -> bool {
+        self.scoped_binding(db).is_some()
+    }
+
+    pub(crate) fn for_scoped_binding(
+        db: &'db dyn HirDb,
+        label: String,
+        receiver: TrackedItemId<'db>,
+        identity: usize,
+    ) -> Self {
+        Self::intern(db, label, Some((receiver, identity)))
+    }
 }
 
 macro_rules! define_keywords {

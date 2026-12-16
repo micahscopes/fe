@@ -519,9 +519,18 @@ static bool scan_quote_keyword(TSLexer *lexer) {
   const char *list_head = NULL;
   switch (lexer->lookahead) {
     case 't': list_head = "type"; break;
-    case 'p': list_head = "params"; break;
+    case 'p':
+      advance(lexer);
+      if (lexer->lookahead != 'a') return false;
+      advance(lexer);
+      list_head = lexer->lookahead == 't' ? "t_fields" : "rams";
+      break;
     case 'f': list_head = "fields"; break;
     case 'v': list_head = "variants"; break;
+    case 'm': list_head = "msg_variants"; break;
+    case 'r': list_head = "recv_arms"; break;
+    case 's': list_head = "stmts"; break;
+    case 'u': list_head = "uses"; break;
   }
   if (list_head) {
     if (!scan_word(lexer, list_head)) return false;

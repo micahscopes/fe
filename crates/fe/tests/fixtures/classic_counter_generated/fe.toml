@@ -1,0 +1,7 @@
+[ingot]
+name = "classic_counter"
+version = "0.1.0"
+
+[dependencies]
+classic_generation = { path = "../classic_generation" }
+classic_sol_dsl = { path = "../classic_solidity" }

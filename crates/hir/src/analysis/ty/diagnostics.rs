@@ -309,7 +309,10 @@ pub enum TyLowerDiag<'db> {
         span: DynLazySpan<'db>,
         abort: ConstAbort<'db>,
     },
-    ConstEvalNonConstCall(DynLazySpan<'db>),
+    ConstEvalNonConstCall {
+        span: DynLazySpan<'db>,
+        implementation: Option<Func<'db>>,
+    },
     ConstEvalDivisionByZero(DynLazySpan<'db>),
     ConstEvalOutOfBounds(DynLazySpan<'db>),
     ConstEvalInvalidOperation {
@@ -614,7 +617,7 @@ impl TyLowerDiag<'_> {
             Self::ConstEvalUnsupported(_) => 23,
             Self::ConstEvalAssertionFailed { .. } => 36,
             Self::ConstEvalAborted { .. } => 72,
-            Self::ConstEvalNonConstCall(_) => 24,
+            Self::ConstEvalNonConstCall { .. } => 24,
             Self::ConstEvalDivisionByZero(_) => 25,
             Self::ConstEvalOutOfBounds(_) => 50,
             Self::ConstEvalInvalidOperation { .. } => 52,

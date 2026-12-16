@@ -1,0 +1,138 @@
+//! Compose checked Classic Solidity declarations from one parsed contract.
+
+use classic_sol_dsl::ParsedFullUnit
+use core::meta::{Code, Fields, Item, MsgVariants, append, empty, string_literal}
+use ingot::bodies::translate_arms
+use ingot::entries::{EntryErrorKind, describe_entries}
+use ingot::storage::fold_storage
+use std::abi::sol
+
+pub const fn generate_contract<
+    const N: usize,
+    const TCAP: usize,
+    const PCAP: usize,
+    const MAX_VARS: usize,
+    const MAX_FNS: usize,
+    const MAX_EVS: usize,
+    const MAX_ERRS: usize,
+    const ECAP: usize,
+    const SCAP: usize,
+>(
+    _ src: [u8; N],
+    _ full: ParsedFullUnit<TCAP, PCAP, MAX_VARS, MAX_FNS, MAX_EVS, MAX_ERRS, ECAP, SCAP>,
+) -> Code<Item> {
+    let entries = match describe_entries(src, full.unit) {
+        Result::Ok(entries) => entries,
+        Result::Err(error) => match error.kind {
+            EntryErrorKind::SelectorCollision(_) => {
+                let first = match error.related {
+                    Option::Some(span) => span,
+                    Option::None => core::panic(),
+                }
+                core::panic_with_value((1 as u8, error.span.start, error.span.len, first.start, first.len))
+            }
+            _ => core::panic_with_value((3 as u8, error.span.start, error.span.len)),
+        },
+    }
+    let storage = match fold_storage(src, full) {
+        Result::Ok(storage) => storage,
+        Result::Err(error) => core::panic_with_value((4 as u8, error.span.start, error.span.len)),
+    }
+
+    let contract_name = entries.contract_name
+    let message_name = entries.message_name
+    let has_message = entries.count != 0
+    var variants = empty<MsgVariants>()
+    var index: usize = 0
+    while index < entries.count {
+        let entry = match entries.entries[index] {
+            Option::Some(entry) => entry,
+            Option::None => core::panic(),
+        }
+        var params = empty<Fields>()
+        var ordinal: usize = 0
+        while ordinal < entry.param_count {
+            let param = match entries.params[entry.param_start + ordinal] {
+                Option::Some(param) => param,
+                Option::None => core::panic(),
+            }
+            let label = param.label
+            let ty = param.ty
+            params = append(params, quote fields { ${label}: ${ty} })
+            ordinal += 1
+        }
+
+        let variant = entry.variant
+        let signature = string_literal(entry.signature.bytes, 0, entry.signature.len)
+        let reply = entry.reply
+        let has_params = entry.param_count != 0
+        let has_reply = full.unit.target.functions[entry.function_index as usize].ret_count != 0
+        let item = match (has_params, has_reply) {
+            (false, false) => quote msg_variants {
+                #[selector = sol(${signature})]
+                ${variant},
+            },
+            (false, true) => quote msg_variants {
+                #[selector = sol(${signature})]
+                ${variant} -> ${reply},
+            },
+            (true, false) => quote msg_variants {
+                #[selector = sol(${signature})]
+                ${variant} { ${..params} },
+            },
+            (true, true) => quote msg_variants {
+                #[selector = sol(${signature})]
+                ${variant} { ${..params} } -> ${reply},
+            },
+        }
+        variants = append(variants, item)
+        index += 1
+    }
+
+    let arms = match translate_arms(src, full, entries, storage.descriptors) {
+        Result::Ok(arms) => arms,
+        Result::Err(error) => core::panic_with_value((2 as u8, error.span.start, error.span.len)),
+    }
+
+    let fields = storage.fields
+    let contract_item = match (has_message, storage.initialization) {
+        (true, Option::Some(initialization)) => {
+            let requirements = initialization.requirements
+            let statements = initialization.statements
+            quote {
+                pub contract ${contract_name} {
+                    ${..fields}
+                    init() uses (${..requirements}) { ${..statements} }
+                    recv ${message_name} { ${..arms} }
+                }
+            }
+        }
+        (true, Option::None) => quote {
+            pub contract ${contract_name} {
+                ${..fields}
+                recv ${message_name} { ${..arms} }
+            }
+        },
+        (false, Option::Some(initialization)) => {
+            let requirements = initialization.requirements
+            let statements = initialization.statements
+            quote {
+                pub contract ${contract_name} {
+                    ${..fields}
+                    init() uses (${..requirements}) { ${..statements} }
+                }
+            }
+        }
+        (false, Option::None) => quote {
+            pub contract ${contract_name} { ${..fields} }
+        },
+    }
+    if has_message {
+        let message: Code<Item> = quote {
+            pub msg ${message_name} { ${..variants} }
+        }
+        append(append(storage.constants, message), contract_item)
+    } else {
+        append(storage.constants, contract_item)
+    }
+}

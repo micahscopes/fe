@@ -1,8 +1,10 @@
 //! Output HIR is built from the original checked quote syntax, never from an
 //! emitted source string. Provider evaluation has completed before this query.
-use super::FileLowerCtxt;
-use crate::hir_def::{QuotedPathOrigin, TopLevelMod};
-use common::generation::{FrozenCode, FrozenCodeKind, FrozenHoleValue, RequestSite};
+use super::{FileLowerCtxt, body::BodyCtxt};
+use crate::hir_def::{IdentId, QuotedPathOrigin, TopLevelMod, TrackedItemId};
+use common::generation::{
+    FrozenCode, FrozenCodeKind, FrozenHoleValue, RequestSite, ScopedBindingKind,
+};
 use parser::ast::{self, prelude::*};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -73,6 +75,125 @@ impl QuotedMember {
     }
 }
 
+pub(super) struct ScopedBinding<'db> {
+    kind: ScopedBindingKind,
+    identity: usize,
+    declared_in: Option<TrackedItemId<'db>>,
+}
+
+impl<'db> FileLowerCtxt<'db> {
+    fn enter_scoped_binding(&mut self, kind: ScopedBindingKind) {
+        let identity = self.next_quote_frame_id();
+        self.scoped_bindings.push(ScopedBinding {
+            kind,
+            identity,
+            declared_in: None,
+        });
+    }
+
+    fn leave_scoped_binding(&mut self) -> bool {
+        self.scoped_bindings
+            .pop()
+            .is_some_and(|binding| binding.declared_in.is_some())
+    }
+
+    pub(super) fn lower_receiver_items(
+        &mut self,
+        range: Option<parser::TextRange>,
+        lower: impl FnOnce(&mut Self),
+    ) {
+        let diagnostics_before = self.diagnostics.len();
+        self.enter_scoped_binding(ScopedBindingKind::Receiver);
+        lower(self);
+        if !self.leave_scoped_binding() && self.diagnostics.len() == diagnostics_before {
+            let range = range
+                .or_else(|| self.quote_frames.last().map(|frame| frame.quote_range))
+                .or_else(|| {
+                    self.module_request
+                        .or(self.derive_header)
+                        .map(RequestSite::display_range)
+                })
+                .unwrap_or_else(|| parser::TextRange::empty(0.into()));
+            self.record_generation_error(
+                range,
+                "closed receiver binding did not declare a receiver arm parameter",
+            );
+        }
+    }
+
+    pub(super) fn lower_receiver_binding(
+        &mut self,
+        depth: usize,
+        label: &str,
+        declaration: bool,
+        receiver_site: Option<(TrackedItemId<'db>, bool)>,
+        range: parser::TextRange,
+    ) -> Option<IdentId<'db>> {
+        let binding = self
+            .scoped_bindings
+            .iter_mut()
+            .rev()
+            .nth(depth)
+            .filter(|binding| binding.kind == ScopedBindingKind::Receiver);
+        let Some((binding, (receiver, in_pattern))) = binding.zip(receiver_site) else {
+            self.record_generation_error(range, "receiver binding is outside its receiver");
+            return None;
+        };
+        if declaration && in_pattern && binding.declared_in.is_none() {
+            binding.declared_in = Some(receiver);
+        } else if declaration || in_pattern || binding.declared_in != Some(receiver) {
+            self.record_generation_error(
+                range,
+                "receiver binding must be declared once and may only be used in that receiver arm",
+            );
+            return None;
+        }
+        let identity = binding.identity;
+        Some(IdentId::for_scoped_binding(
+            self.db(),
+            label.to_owned(),
+            receiver,
+            identity,
+        ))
+    }
+
+    pub(super) fn lower_local_binding(
+        &mut self,
+        depth: usize,
+        label: &str,
+        owner: TrackedItemId<'db>,
+        declaration: bool,
+        range: parser::TextRange,
+    ) -> Option<IdentId<'db>> {
+        let binding = self
+            .scoped_bindings
+            .iter_mut()
+            .rev()
+            .nth(depth)
+            .filter(|binding| binding.kind == ScopedBindingKind::Local);
+        let Some(binding) = binding else {
+            self.record_generation_error(range, "local binding is outside its statement scope");
+            return None;
+        };
+        if declaration && binding.declared_in.is_none() {
+            binding.declared_in = Some(owner);
+        } else if declaration || binding.declared_in != Some(owner) {
+            self.record_generation_error(
+                range,
+                "local binding must be declared once before it is used",
+            );
+            return None;
+        }
+        let identity = binding.identity;
+        Some(IdentId::for_scoped_binding(
+            self.db(),
+            label.to_owned(),
+            owner,
+            identity,
+        ))
+    }
+}
+
 /// Lower member code into the already-entered destination declaration, in
 /// order. Each template resolves its free names in its own producer; nested
 /// `Code<Item>` holes splice their members in place; any other block statement
@@ -83,6 +204,12 @@ fn lower_member_code<'db>(
     lower: &mut dyn FnMut(&mut FileLowerCtxt<'db>, QuotedMember),
 ) {
     match value {
+        FrozenCode::BindScoped {
+            binder: ScopedBindingKind::Receiver,
+            body,
+        } if body.kind() == FrozenCodeKind::Item => {
+            ctxt.lower_receiver_items(None, |ctxt| lower_member_code(ctxt, body, lower));
+        }
         FrozenCode::Empty {
             kind: FrozenCodeKind::Item,
         } => {}
@@ -215,42 +342,106 @@ pub(super) fn lower_member_hole<'db>(
     }
 }
 
+/// A declaration list can lower directly into its file or into an active body.
+pub(super) trait DeclarationContext<'db> {
+    fn file_context(&mut self) -> &mut FileLowerCtxt<'db>;
+}
+
+impl<'db> DeclarationContext<'db> for FileLowerCtxt<'db> {
+    fn file_context(&mut self) -> &mut FileLowerCtxt<'db> {
+        self
+    }
+}
+
+impl<'db> DeclarationContext<'db> for BodyCtxt<'_, 'db> {
+    fn file_context(&mut self) -> &mut FileLowerCtxt<'db> {
+        self.f_ctxt
+    }
+}
+
 /// Lower complete elements in destination order. Each fragment contributes
 /// its own writer frame while the destination retains its enclosing scope.
-pub(super) fn lower_declaration_elements<'db, T: AstNode<Language = parser::FeLang>>(
-    ctxt: &mut FileLowerCtxt<'db>,
+pub(super) fn lower_declaration_elements<
+    'db,
+    C: DeclarationContext<'db>,
+    T: AstNode<Language = parser::FeLang>,
+>(
+    ctxt: &mut C,
     list: &parser::SyntaxNode,
     kind: FrozenCodeKind,
-    lower: &mut dyn FnMut(&mut FileLowerCtxt<'db>, T),
+    lower: &mut dyn FnMut(&mut C, T),
 ) {
     for element in list.children().filter_map(ast::DeclListElement::cast) {
         match element {
             ast::DeclListElement::Element(element) => lower(ctxt, element),
-            ast::DeclListElement::Spread(hole) => {
-                let range = hole.syntax().text_range();
-                match ctxt.current_hole(range) {
-                    Some(FrozenHoleValue::Code(code)) => {
-                        lower_declaration_code(ctxt, &code, kind, range, lower);
-                    }
-                    _ => ctxt.record_generation_error(range, "expected a declaration list splice"),
-                }
-            }
+            ast::DeclListElement::Spread(hole) => lower_declaration_spread(ctxt, hole, kind, lower),
         }
     }
 }
 
-fn lower_declaration_code<'db, T: AstNode<Language = parser::FeLang>>(
-    ctxt: &mut FileLowerCtxt<'db>,
+pub(super) fn lower_declaration_spread<
+    'db,
+    C: DeclarationContext<'db>,
+    T: AstNode<Language = parser::FeLang>,
+>(
+    ctxt: &mut C,
+    hole: ast::QuoteHole,
+    kind: FrozenCodeKind,
+    lower: &mut dyn FnMut(&mut C, T),
+) {
+    let range = hole.syntax().text_range();
+    match ctxt.file_context().current_hole(range) {
+        Some(FrozenHoleValue::Code(code)) => {
+            lower_declaration_code(ctxt, &code, kind, range, lower)
+        }
+        _ => ctxt
+            .file_context()
+            .record_generation_error(range, "expected a declaration list splice"),
+    }
+}
+
+fn lower_declaration_code<
+    'db,
+    C: DeclarationContext<'db>,
+    T: AstNode<Language = parser::FeLang>,
+>(
+    ctxt: &mut C,
     code: &FrozenCode,
     kind: FrozenCodeKind,
     range: parser::TextRange,
-    lower: &mut dyn FnMut(&mut FileLowerCtxt<'db>, T),
+    lower: &mut dyn FnMut(&mut C, T),
 ) {
     if code.kind() != kind {
-        ctxt.record_generation_error(range, "declaration list splice has the wrong list category");
+        ctxt.file_context()
+            .record_generation_error(range, "declaration list splice has the wrong list category");
         return;
     }
     match code {
+        FrozenCode::BindScoped { binder, body }
+            if matches!(
+                (binder, kind),
+                (ScopedBindingKind::Receiver, FrozenCodeKind::RecvArms)
+                    | (ScopedBindingKind::Local, FrozenCodeKind::Stmts)
+            ) =>
+        {
+            let file = ctxt.file_context();
+            let diagnostics_before = file.diagnostics.len();
+            file.enter_scoped_binding(*binder);
+            lower_declaration_code(ctxt, body, kind, range, lower);
+            let file = ctxt.file_context();
+            let declared = file.leave_scoped_binding();
+            if !declared && file.diagnostics.len() == diagnostics_before {
+                let message = match binder {
+                    ScopedBindingKind::Receiver => {
+                        "closed receiver binding did not declare a receiver arm parameter"
+                    }
+                    ScopedBindingKind::Local => {
+                        "closed local binding did not declare a statement local"
+                    }
+                };
+                file.record_generation_error(range, message);
+            }
+        }
         FrozenCode::Empty { .. } => {}
         FrozenCode::Concat { parts, .. } => {
             for part in parts {
@@ -265,7 +456,8 @@ fn lower_declaration_code<'db, T: AstNode<Language = parser::FeLang>>(
             holes,
             ..
         } => {
-            let (quote, frame) = ctxt.resolve_quote_template(
+            let file = ctxt.file_context();
+            let (quote, frame) = file.resolve_quote_template(
                 quote_file,
                 *quote_range,
                 *producer_module,
@@ -273,14 +465,17 @@ fn lower_declaration_code<'db, T: AstNode<Language = parser::FeLang>>(
                 true,
                 holes.clone(),
             );
-            ctxt.quote_frames.push(frame);
+            file.quote_frames.push(frame);
             if let Some(list) = crate::core::meta::quote_declaration_list(&quote) {
                 lower_declaration_elements(ctxt, &list, kind, lower);
             } else {
-                ctxt.record_generation_error(*quote_range, "expected a declaration list quotation");
+                ctxt.file_context()
+                    .record_generation_error(*quote_range, "expected a declaration list quotation");
             }
-            ctxt.quote_frames.pop();
+            ctxt.file_context().quote_frames.pop();
         }
-        _ => ctxt.record_generation_error(range, "expected a declaration list fragment"),
+        _ => ctxt
+            .file_context()
+            .record_generation_error(range, "expected a declaration list fragment"),
     }
 }

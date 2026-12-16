@@ -19,7 +19,7 @@ impl Copy for Variant {}
 
 /// Fe syntax held as a compile-time value, built by `quote { .. }` or
 /// structural constructors. `K` is its category: `Expr`, `Pat`, `Arm`,
-/// `Item`, `Where`, `Init`, `Ty`, `TyList`, `Params`, `Fields`, or `Variants`.
+/// `Item`, `Where`, `Init`, `Ty`, `TyList`, `Params`, `Fields`, `PatFields`, `Variants`, `MsgVariants`, `RecvArms`, `Uses`, or `Stmts`.
 /// A code value has no runtime representation.
 pub struct Code<K> { seal: bool }
 impl<K> Copy for Code<K> {}
@@ -53,8 +53,18 @@ pub struct TyList {}
 pub struct Params {}
 /// Named fields of a record or enum variant.
 pub struct Fields {}
+/// Complete fields of a record pattern.
+pub struct PatFields {}
 /// Variants of an enum.
 pub struct Variants {}
+/// Variants of a message declaration.
+pub struct MsgVariants {}
+/// Arms of a receiver block.
+pub struct RecvArms {}
+/// Effect requirements in a uses row.
+pub struct Uses {}
+/// Complete statements to insert before a block's trailing value.
+pub struct Stmts {}
 
 /// The kinds of code that a fold starts from: `empty<K>()` takes only these.
 pub trait Seed {}
@@ -65,13 +75,79 @@ impl Seed for Init {}
 impl Seed for TyList {}
 impl Seed for Params {}
 impl Seed for Fields {}
+impl Seed for PatFields {}
 impl Seed for Variants {}
+impl Seed for MsgVariants {}
+impl Seed for RecvArms {}
+impl Seed for Uses {}
+impl Seed for Stmts {}
+
+/// A scoped binding for a generated receiver parameter or statement local.
+pub struct ParamBinding {
+    pat: Code<Pat>,
+    expr: Code<Expr>,
+}
+
+impl Copy for ParamBinding {}
+
+impl ParamBinding {
+    /// Declare the binding in a receiver pattern or a statement declaration.
+    pub const fn pattern(self) -> Code<Pat> {
+        self.pat
+    }
+
+    /// Refer to the binding where its declaration is in scope.
+    pub const fn value(self) -> Code<Expr> {
+        self.expr
+    }
+}
+
+mod param_result {
+    pub trait Sealed {}
+    impl Sealed for ingot::meta::Item {}
+    impl Sealed for ingot::meta::RecvArms {}
+}
+
+/// Code categories that can contain a scoped receiver binding.
+pub trait ParamResult: param_result::Sealed {}
+impl ParamResult for Item {}
+impl ParamResult for RecvArms {}
+
+/// Bind one local in a generated receiver pattern and close it around the returned code.
+/// The callback returns a receiver arm list or items containing the receiver.
+pub const fn bind_param<K: ParamResult, F: Fn(ParamBinding) -> Code<K>>(
+    _ label: Ident,
+    _ body: F,
+) -> Code<K> uses F::E {
+    let pat = open_recv_binding(label)
+    let expr = scoped_binding_expr(pat)
+    close_scoped_binding<K>(pat, body(ParamBinding { pat, expr }))
+}
+
+/// Bind one local declaration in the returned statements. Its initializer
+/// cannot name the binding. Use `var` in the quotation to make it mutable.
+pub const fn bind_local<F: Fn(ParamBinding) -> Code<Stmts>>(
+    _ label: Ident,
+    _ body: F,
+) -> Code<Stmts> uses F::E {
+    let pat = open_local_binding(label)
+    let expr = scoped_binding_expr(pat)
+    close_scoped_binding<Stmts>(pat, body(ParamBinding { pat, expr }))
+}
 
 extern {
+    const fn open_recv_binding(_ label: Ident) -> Code<Pat>
+    const fn open_local_binding(_ label: Ident) -> Code<Pat>
+    const fn scoped_binding_expr(_ pat: Code<Pat>) -> Code<Expr>
+    const fn close_scoped_binding<K>(_ pat: Code<Pat>, _ result: Code<K>) -> Code<K>
+
     /// Check the half-open byte interval for one Fe identifier.
     pub const fn ident<const N: usize>(_ bytes: [u8; N], _ start: usize, _ end: usize) -> Ident
     /// Check the entire byte array for one Fe identifier.
     pub const fn ident_of<const N: usize>(_ bytes: [u8; N]) -> Ident
+
+    /// Build a string literal from a half-open byte interval containing valid UTF-8.
+    pub const fn string_literal<const N: usize>(_ bytes: [u8; N], _ start: usize, _ end: usize) -> Code<Expr>
 
     /// Obtain the compiler-issued `Type` handle for `T`, retaining its identity.
     pub const fn type_of<T>() -> Type

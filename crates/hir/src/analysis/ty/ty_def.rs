@@ -3,8 +3,8 @@
 use crate::analysis::semantic::{Escape, EvidenceSink};
 use crate::{
     hir_def::{
-        Body, Enum, ExprId, GenericParamOwner, IdentId, ItemKind, ModeMarker, PathId, Struct,
-        Trait, TypeAlias as HirTypeAlias, TypeFnDef, VariantKind,
+        Body, BodyKind, Enum, ExprId, Func, GenericParamOwner, IdentId, ItemKind, ModeMarker,
+        PathId, Struct, Trait, TypeAlias as HirTypeAlias, TypeFnDef, VariantKind,
         prim_ty::{IntTy as HirIntTy, PrimTy as HirPrimTy, UintTy as HirUintTy},
         scope_graph::ScopeId,
     },
@@ -1348,6 +1348,13 @@ impl<'db> TyId<'db> {
     ) -> Result<TyId<'db>, ArgumentFailure<'db>> {
         match (expected_ty, self.data(db)) {
             (Some(expected_const_ty), TyData::ConstTy(const_ty)) => {
+                // A writer-side template has a const argument position, but
+                // no expression to evaluate until its holes are filled.
+                if matches!(const_ty.data(db), ConstTyData::UnEvaluated { body, .. }
+                    if body.body_kind(db) == BodyKind::QuoteTemplate)
+                {
+                    return self.check_const_metadata(db, expected_ty);
+                }
                 if expected_const_ty.has_invalid(db) {
                     Err(ArgumentFailure::Unavailable(InvalidCause::Other))
                 } else {
@@ -1913,6 +1920,7 @@ pub enum InvalidCause<'db> {
     ConstEvalNonConstCall {
         body: Body<'db>,
         expr: ExprId,
+        implementation: Option<Func<'db>>,
     },
 
     ConstEvalDivisionByZero {
@@ -2123,7 +2131,7 @@ impl<'db> InvalidCause<'db> {
             InvalidCause::ConstEvalAborted { body, expr, abort } => {
                 Some((*body, *expr, abort.headline().to_string()))
             }
-            InvalidCause::ConstEvalNonConstCall { body, expr } => Some((
+            InvalidCause::ConstEvalNonConstCall { body, expr, .. } => Some((
                 *body,
                 *expr,
                 "non-const function call in const context".to_string(),

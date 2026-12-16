@@ -90,7 +90,14 @@ impl<'db> PathId<'db> {
                         generic_args,
                     };
                     if is_bound {
-                        let local_quote_origin = segments.peek().is_some().then_some(origin);
+                        // A named recv path also qualifies its shorthand arm paths.
+                        let qualifies_arm = seg
+                            .syntax()
+                            .parent()
+                            .and_then(|path| path.parent())
+                            .is_some_and(|owner| ast::ContractRecv::cast(owner).is_some());
+                        let local_quote_origin =
+                            (segments.peek().is_some() || qualifies_arm).then_some(origin);
                         path = Some(Self::intern(db, kind, None, local_quote_origin, false));
                         continue;
                     }
@@ -387,6 +394,9 @@ fn block_splice_declares(ctxt: &FileLowerCtxt<'_>, stmt: &ast::Stmt, name: &str)
 /// Whether the items that the item code `code` splices into a block include one
 /// that declares `name`, directly or through the item code it splices in turn.
 fn item_code_declares(ctxt: &FileLowerCtxt<'_>, code: &FrozenCode, name: &str) -> bool {
+    if let FrozenCode::BindScoped { body, .. } = code {
+        return item_code_declares(ctxt, body, name);
+    }
     if let FrozenCode::Concat {
         kind: FrozenCodeKind::Item,
         parts,

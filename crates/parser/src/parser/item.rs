@@ -3,7 +3,7 @@ use super::{
     attr::{self, parse_attr_list, parse_inner_attr_list},
     define_scope,
     expr::parse_expr,
-    expr_atom::BlockExprScope,
+    expr_atom::{BlockExprScope, parse_declaration_list_element},
     func::FuncDefScope,
     param::{
         FuncParamListScope, ItemBlock, TraitRefScope, TypeBoundListScope, parse_generic_params_opt,
@@ -516,7 +516,9 @@ impl super::Parse for ContractFieldsScope {
                 _ => {}
             }
 
-            parser.parse(RecordFieldDefScope::new(false))?;
+            parse_declaration_list_element(parser, |parser| {
+                parser.parse(RecordFieldDefScope::new(false))
+            })?;
 
             // Optional comma between fields
             let _ = parser.bump_if(SyntaxKind::Comma);
@@ -578,14 +580,16 @@ impl super::Parse for ContractRecvScope {
     }
 }
 
-define_scope! { RecvArmListScope, RecvArmList }
+define_scope! { pub(super) RecvArmListScope, RecvArmList }
 impl super::Parse for RecvArmListScope {
     type Error = Recovery<ErrProof>;
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
         parser.bump_expected(SyntaxKind::LBrace);
         while parser.current_kind() != Some(SyntaxKind::RBrace) && parser.current_kind().is_some() {
-            parser.parse(RecvArmScope::default())?;
+            super::expr_atom::parse_declaration_list_element(parser, |parser| {
+                parser.parse(RecvArmScope::default())
+            })?;
         }
         parser.bump_or_recover(SyntaxKind::RBrace, "expected `}` to close recv block")?;
         Ok(())
@@ -641,7 +645,7 @@ impl super::Parse for MsgScope {
     }
 }
 
-define_scope! { MsgVariantListScope, MsgVariantList, (Comma, RBrace) }
+define_scope! { pub(super) MsgVariantListScope, MsgVariantList, (Comma, RBrace) }
 impl super::Parse for MsgVariantListScope {
     type Error = Recovery<ErrProof>;
 
@@ -651,7 +655,11 @@ impl super::Parse for MsgVariantListScope {
             true,
             SyntaxKind::MsgVariantList,
             (SyntaxKind::LBrace, SyntaxKind::RBrace),
-            |parser| parser.parse(MsgVariantScope::default()),
+            |parser| {
+                super::expr_atom::parse_declaration_list_element(parser, |parser| {
+                    parser.parse(MsgVariantScope::default())
+                })
+            },
         )
     }
 }
@@ -695,7 +703,11 @@ impl super::Parse for MsgVariantParamsScope {
             true,
             SyntaxKind::MsgVariantParams,
             (SyntaxKind::LBrace, SyntaxKind::RBrace),
-            |parser| parser.parse(RecordFieldDefScope::new(false)),
+            |parser| {
+                parse_declaration_list_element(parser, |parser| {
+                    parser.parse(RecordFieldDefScope::new(false))
+                })
+            },
         )
     }
 }
@@ -740,7 +752,7 @@ impl super::Parse for VariantDefListScope {
             SyntaxKind::VariantDefList,
             (SyntaxKind::LBrace, SyntaxKind::RBrace),
             |parser| {
-                super::expr_atom::parse_declaration_list_element(parser, |parser| {
+                parse_declaration_list_element(parser, |parser| {
                     parser.parse(VariantDefScope::default())
                 })
             },

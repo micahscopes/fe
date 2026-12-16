@@ -61,8 +61,15 @@ pub enum FrozenCodeKind {
     Params,
     /// Complete named field declarations.
     Fields,
+    /// Complete record pattern fields.
+    PatFields,
     /// Complete enum variant declarations.
     Variants,
+    MsgVariants,
+    RecvArms,
+    Uses,
+    /// Ordered block statements, without a trailing block value.
+    Stmts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -195,8 +202,28 @@ pub enum FrozenHoleValue {
     Code(FrozenCode),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum ScopedBindingKind {
+    Receiver,
+    Local,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FrozenCode {
+    /// Decoded UTF-8 data for an ordinary string literal (`Code<Expr>`).
+    StringLiteral(String),
+    /// A locally closed binder. Its installation gets its own identity.
+    BindScoped {
+        binder: ScopedBindingKind,
+        body: Box<FrozenCode>,
+    },
+    /// A reference counted outward from the nearest enclosing `BindScoped`.
+    ScopedBinding {
+        binder: ScopedBindingKind,
+        depth: usize,
+        label: FrozenIdent,
+        declaration: bool,
+    },
     Template {
         kind: FrozenCodeKind,
         quote_file: Url,
@@ -261,8 +288,16 @@ impl FrozenCode {
     pub fn kind(&self) -> FrozenCodeKind {
         match self {
             Self::Template { kind, .. } | Self::Empty { kind } | Self::Concat { kind, .. } => *kind,
+            Self::BindScoped { body, .. } => body.kind(),
+            Self::ScopedBinding {
+                declaration: true, ..
+            } => FrozenCodeKind::Pat,
+            Self::ScopedBinding {
+                declaration: false, ..
+            } => FrozenCodeKind::Expr,
             Self::InitList(_) => FrozenCodeKind::Init,
-            Self::ConstructType { .. }
+            Self::StringLiteral(_)
+            | Self::ConstructType { .. }
             | Self::ConstructVariant { .. }
             | Self::FieldBinding { .. } => FrozenCodeKind::Expr,
             Self::TypePat { .. } | Self::VariantPat { .. } => FrozenCodeKind::Pat,

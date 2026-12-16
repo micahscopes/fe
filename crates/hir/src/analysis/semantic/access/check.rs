@@ -51,6 +51,7 @@ use crate::{
         },
         ty::{
             adt_def::AdtRef,
+            const_check::const_closure_parent,
             corelib::{
                 MemoryAccessKind, bounded_by_sealed_capabilities, effect_key_state_access,
                 external_call_state_access, is_sealed_evm_capability,
@@ -2214,9 +2215,8 @@ impl<'a, 'db> Analysis<'a, 'db> {
             && match self.instance.key(self.db).owner(self.db) {
                 BodyOwner::Func(func, _) => func.is_const(self.db),
                 BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } => true,
-                BodyOwner::ContractInit { .. }
-                | BodyOwner::ContractRecvArm { .. }
-                | BodyOwner::Closure { .. } => false,
+                BodyOwner::Closure { def, .. } => const_closure_parent(self.db, def).is_some(),
+                BodyOwner::ContractInit { .. } | BodyOwner::ContractRecvArm { .. } => false,
             }
         {
             return Err(self.diag(

@@ -19,7 +19,7 @@ use crate::{
     hir_def::{
         Body, Const, Contract, Enum, Func, Impl, ImplTrait, ItemKind, Mod, StaticAssert, Struct,
         TopLevelMod, Trait, TypeAlias, TypeFnDef, Use,
-        scope_graph::{DeclarationElement, ScopeId},
+        scope_graph::{DeclarationElement, RequirementList, ScopeId},
     },
     lower::top_mod_ast,
 };
@@ -42,6 +42,7 @@ pub(crate) struct LazyTransitionFn {
 pub(crate) enum LazyArg {
     Idx(usize),
     DeclarationElement(DeclarationElement),
+    RequirementSite(RequirementList),
     None,
 }
 
@@ -92,6 +93,7 @@ impl<'db> SpanTransitionChain<'db> {
             ChainRoot::Stmt(s) => s.body.top_mod(db),
             ChainRoot::Expr(e) => e.body.top_mod(db),
             ChainRoot::Pat(p) => p.body.top_mod(db),
+            ChainRoot::RecordField(p) => p.body(db).top_mod(db),
             ChainRoot::AssocMember(m) => m.item().top_mod(db),
             ChainRoot::Generated(g) => g.home(db),
         }
@@ -121,6 +123,7 @@ impl<'db> SpanTransitionChain<'db> {
             ChainRoot::Stmt(s) => s.body.scope(),
             ChainRoot::Expr(e) => e.body.scope(),
             ChainRoot::Pat(p) => p.body.scope(),
+            ChainRoot::RecordField(p) => p.body(db).scope(),
             ChainRoot::AssocMember(m) => ScopeId::from_item(m.item()),
             ChainRoot::Generated(g) => g.scope(db),
         }
@@ -143,6 +146,7 @@ impl<'db> SpanTransitionChain<'db> {
             ChainRoot::Stmt(stmt) => Some(stmt.body),
             ChainRoot::Expr(expr) => Some(expr.body),
             ChainRoot::Pat(pat) => Some(pat.body),
+            ChainRoot::RecordField(p) => Some(p.body(db)),
             ChainRoot::Generated(generated) => generated.body(db),
             _ => None,
         };
@@ -177,6 +181,7 @@ pub(crate) enum ChainRoot<'db> {
     Stmt(StmtRoot<'db>),
     Expr(ExprRoot<'db>),
     Pat(PatRoot<'db>),
+    RecordField(super::pat::RecordFieldRoot<'db>),
     AssocMember(AssocMemberRoot<'db>),
     Generated(GeneratedRoot<'db>),
 }
@@ -323,6 +328,12 @@ impl ResolvedOrigin {
     where
         T: AstNode<Language = FeLang>,
     {
+        let top_mod = match origin {
+            HirOrigin::Desugared(DesugaredOrigin::Msg(msg)) if msg.file != top_mod.file(db) => {
+                crate::lower::map_file_to_mod_in_impl(db, msg.file, top_mod.stage(db))
+            }
+            _ => top_mod,
+        };
         let root = top_mod_ast(db, top_mod).syntax().clone();
         let kind = match origin {
             HirOrigin::Raw(ptr) => match ptr.syntax_node_ptr().try_to_node(&root) {
@@ -472,6 +483,7 @@ impl ChainInitiator for ChainRoot<'_> {
             Self::Stmt(stmt) => stmt.init(db),
             Self::Expr(expr) => expr.init(db),
             Self::Pat(pat) => pat.init(db),
+            Self::RecordField(p) => p.init(db),
             Self::AssocMember(member) => member.init(db),
             Self::Generated(generated) => generated.init(db),
         }
@@ -483,7 +495,12 @@ impl LazySpan for SpanTransitionChain<'_> {
         let mut resolved = self.root.init(db);
 
         let mut variant = None;
+        let mut recv = 0;
+        let mut requirement_site = RequirementList::Item;
         for LazyTransitionFn { f, arg } in &self.chain {
+            if let LazyArg::RequirementSite(site) = *arg {
+                requirement_site = site;
+            }
             if let LazyArg::DeclarationElement(element) = *arg {
                 let element = match element {
                     DeclarationElement::Variant(index) => {
@@ -492,6 +509,17 @@ impl LazySpan for SpanTransitionChain<'_> {
                     }
                     DeclarationElement::Field(index) if let Some(variant) = variant => {
                         DeclarationElement::VariantField(variant, index)
+                    }
+                    DeclarationElement::Recv(index) => {
+                        recv = index;
+                        element
+                    }
+                    DeclarationElement::RecvArm(_, arm) => {
+                        requirement_site = RequirementList::RecvArm(recv, arm);
+                        DeclarationElement::RecvArm(recv, arm)
+                    }
+                    DeclarationElement::Requirement(_, idx) => {
+                        DeclarationElement::Requirement(requirement_site, idx)
                     }
                     _ => element,
                 };
@@ -759,68 +787,30 @@ impl DesugaredOrigin {
                     }
                 }
             },
-            Self::Msg(super::MsgDesugared {
-                msg,
-                variant_idx,
-                focus,
-            }) => {
-                use super::MsgDesugaredFocus;
-
-                let msg_node = msg.to_node(&root);
-
-                // If we have a variant index, try to get the specific variant
-                let variant = variant_idx
-                    .and_then(|idx| msg_node.variants().and_then(|v| v.into_iter().nth(idx)));
-
-                match focus {
-                    MsgDesugaredFocus::Block => {
-                        // Point to the variant if available, otherwise the whole msg
-                        if let Some(v) = variant {
-                            v.syntax().text_range()
-                        } else {
-                            msg_node.syntax().text_range()
+            Self::Msg(msg) => {
+                use super::{MsgDesugaredFocus, MsgDesugaredSource};
+                match &msg.source {
+                    MsgDesugaredSource::Block(ptr) => {
+                        let node = ptr.to_node(&root);
+                        match msg.focus {
+                            MsgDesugaredFocus::VariantName => node.name().map_or_else(
+                                || node.syntax().text_range(),
+                                |name| name.text_range(),
+                            ),
+                            _ => node.syntax().text_range(),
                         }
                     }
-                    MsgDesugaredFocus::VariantName => {
-                        // Point to the variant name token
-                        if let Some(v) = variant
-                            && let Some(name) = v.name()
-                        {
-                            return Span::new(file, name.text_range(), SpanKind::Original);
-                        }
-                        // Fallback to msg name
-                        if let Some(name) = msg_node.name() {
-                            name.text_range()
-                        } else {
-                            msg_node.syntax().text_range()
-                        }
-                    }
-                    MsgDesugaredFocus::Selector => {
-                        // Point to the selector attribute if present
-                        if let Some(v) = &variant
-                            && let Some(attr_list) = v.attr_list()
-                        {
-                            for attr in attr_list {
-                                if let ast::AttrKind::Normal(normal) = attr.kind()
-                                    && let Some(path) = normal.path()
-                                    && path.text() == "selector"
-                                {
-                                    return Span::new(
-                                        file,
-                                        attr.syntax().text_range(),
-                                        SpanKind::Original,
-                                    );
-                                }
-                            }
-                        }
-                        // Fallback to variant name or msg
-                        if let Some(v) = variant {
-                            if let Some(name) = v.name() {
-                                return Span::new(file, name.text_range(), SpanKind::Original);
-                            }
-                            v.syntax().text_range()
-                        } else {
-                            msg_node.syntax().text_range()
+                    MsgDesugaredSource::Variant(_) => {
+                        let Some(variant) = msg.variant(&root) else {
+                            return Span::new(file, TextRange::empty(0.into()), SpanKind::NotFound);
+                        };
+                        match msg.focus {
+                            MsgDesugaredFocus::Block => variant.syntax().text_range(),
+                            MsgDesugaredFocus::VariantName => variant.name().map_or_else(
+                                || variant.syntax().text_range(),
+                                |name| name.text_range(),
+                            ),
+                            MsgDesugaredFocus::Selector => super::msg_selector_range(&variant),
                         }
                     }
                 }
