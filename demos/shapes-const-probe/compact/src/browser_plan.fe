@@ -170,29 +170,102 @@ pub const DONE: u32 = 0
 pub const SETUP: u32 = 1
 pub const TRANSFORM: u32 = 2
 
+// The queue receipt is the actor's persisted state. The handler is a
+// pure transition. Only the wire adapter below has the log capability.
+struct Executor {
+    base: u32,
+    ready: u32,
+    expected: u32,
+    count: u32,
+    publishes: bool,
+}
+
+struct Advance<const SNAPSHOT: bool> {
+    word: u32,
+    fault: u32,
+    guard: u32,
+}
+
+enum Decision {
+    Reject,
+    Setup,
+    LaunchPass(u32, u32),
+    Finished,
+}
+
+impl<const SNAPSHOT: bool> core::actor::Request for Advance<SNAPSHOT> {
+    type Reply = Decision
+}
+
+impl<const SNAPSHOT: bool> core::actor::Handles<Advance<SNAPSHOT>> for Executor {
+    uses E = ()
+
+    fn handle(mut self, _ m: own Advance<SNAPSHOT>) -> Decision uses E {
+        if SNAPSHOT != self.publishes { return Decision::Reject }
+        if self.base < 2 || self.base%2 != 0 || self.ready < self.base || self.ready%2 != 0 {
+            return Decision::Reject
+        }
+        if m.fault != 0 || m.guard != GUARD { return Decision::Reject }
+        let total = 1 + VECTORS*self.count
+        if self.base > 0xfffffffe - 2*total { return Decision::Reject }
+        let completed = (self.ready-self.base)/2
+        if completed == 0 {
+            if m.word != 0 { return Decision::Reject }
+            return Decision::Setup
+        }
+        if m.word != self.expected || completed > total { return Decision::Reject }
+        if completed == total { return Decision::Finished }
+        Decision::LaunchPass((completed-1)%self.count, (completed-1)/self.count)
+    }
+}
+
+fn deliver<M: core::actor::Request, A: core::actor::Handles<M>>(_ a: mut A, _ m: own M) -> M::Reply
+    uses A::E {
+    a.handle(m)
+}
+
+fn decide(_ p: Plan, _ word: u32, _ base: u32, _ ready: u32, _ fault: u32, _ guard: u32) -> Decision {
+    var executor = Executor { base, ready, expected: p.word, count: p.count,
+        publishes: p.entries[0].publish == 1 }
+    if p.command == 0xfffffff7 || p.command == 0xfffffff9 {
+        deliver(mut executor, Advance<true> { word, fault, guard })
+    } else {
+        deliver(mut executor, Advance<false> { word, fault, guard })
+    }
+}
+
 pub fn drive(_ p: Plan, _ word: u32, _ base: u32, _ ready: u32, _ fault: u32, _ guard: u32) -> u32
     uses (log: mut Log) {
-    if base < 2 || base%2 != 0 || ready < base || ready%2 != 0 { return REJECT }
-    if fault != 0 || guard != GUARD { return REJECT }
-    let total = 1 + VECTORS*p.count
-    if base > 0xfffffffe - 2*total { return REJECT }
-    let completed = (ready-base)/2
-    if completed == 0 {
-        if word != 0 { return REJECT }
-        log_u64(p.command as u64)
-        log_u64((N/128) as u64)
-        ingot::buffer_bridge::setup_writes(p.command)
-        return SETUP
+    match decide(p, word, base, ready, fault, guard) {
+        Decision::Reject => REJECT
+        Decision::Finished => DONE
+        Decision::Setup => {
+            log_u64(p.command as u64)
+            log_u64((N/128) as u64)
+            ingot::buffer_bridge::setup_writes(p.command)
+            SETUP
+        }
+        Decision::LaunchPass(pass, vector) => {
+            log_u64(vector as u64)
+            log_u64(if pass == 0 { 1 } else { 0 })
+            let _ = send(p, word, pass, fault, guard)
+            ingot::buffer_bridge::pass_writes(p.entries[pass as usize], vector)
+            TRANSFORM
+        }
     }
-    if word != p.word || completed > total { return REJECT }
-    if completed == total { return DONE }
-    let pass = (completed-1)%p.count
-    let vector = (completed-1)/p.count
-    log_u64(vector as u64)
-    log_u64(if pass == 0 { 1 } else { 0 })
-    let _ = send(p, word, pass, fault, guard)
-    ingot::buffer_bridge::pass_writes(p.entries[pass as usize], vector)
-    TRANSFORM
+}
+
+#[test]
+fn actor_reader_contract() {
+    var executor = Executor { base: 2, ready: 4, expected: 62, count: 3, publishes: false }
+    match deliver(mut executor, Advance<true> { word: 62, fault: 0, guard: GUARD }) {
+        Decision::Reject => ()
+        _ => assert(false)
+    }
+    match deliver(mut executor, Advance<false> { word: 62, fault: 0, guard: GUARD }) {
+        Decision::LaunchPass(pass, vector) => assert(pass == 0 && vector == 0)
+        _ => assert(false)
+    }
 }
 
 // Equal-size independent arenas. Sort descending and take contiguous
