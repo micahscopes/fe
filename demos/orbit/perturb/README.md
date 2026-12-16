@@ -125,3 +125,28 @@ module and manifest. It checks 500 seeded gestures against an independent
 grid and logarithm calculation, wheel boundaries, failed installation,
 capture refusal, duplicate and late delivery, and teardown. See the
 WebIDL catalog README for the pinned DOM surface and negative control.
+
+## Original explorer acceptance
+
+The target is the root viewer from micahscopes/fe-mandelbrot at
+9409d6b3042036b5ac106adcd2467c0d108d3a77. Use its published program
+as a differential control. Build both Wasm modules as above, then run
+from the Fe checkout with MB2 pointing to the original Git repository.
+
+```sh
+git -C "$MB2" show 9409d6b3042036b5ac106adcd2467c0d108d3a77:artifacts/renderer/module.wasm > "$out/mb2-original.wasm"
+node demos/orbit/perturb/check-explorer.mjs "$out/mb2-original.wasm" "$out/orbit_camera.wasm"
+node demos/orbit/perturb/probe-home.mjs "$out"
+```
+
+The first check compares the exact home camera and automatic square
+extent against the original Wasm. The depth check uses the doubling rule
+in its policy.fe. The second check evaluates a 3 by 3 stencil at offsets
+of zero and plus or minus half the original zoom. The interval oracle
+checks both the exact expansion and coordinates rounded to 96 fractional
+bits. Agreement at these points does not establish whole-frame accuracy.
+
+The deep sample export uses a flat 33-word magnitude and an explicit
+iteration bound. It serves as a slow acceptance check. It is unsuitable
+for an interactive pixel loop. The page renderer still uses its previous
+camera protocol, per-frame limit and precision ladder.

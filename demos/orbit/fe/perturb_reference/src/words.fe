@@ -153,3 +153,29 @@ pub(ingot) fn product<W: Limbs, M: MulWide32>(_ a: W, _ b: W) -> W::Double {
 pub(ingot) fn single<W: Limbs>(_ index: usize, _ value: u32) -> W {
     W::zero().with_word(index, value)
 }
+
+/// A long host-side reference has the same carry laws as Word<T>.
+/// Index directly so a product of N limbs need not instantiate a
+/// recursive type of depth 2*N.
+pub(ingot) struct Flat<const N: usize> { limbs: [u32;N] }
+impl<const N: usize> Copy for Flat<N> {}
+impl<const N: usize> Limbs for Flat<N> {
+    type Double = Flat<{N+N}>
+    const SIZE: usize = N
+    fn zero() -> Self { Flat<N> { limbs: [0; N] } }
+    fn compare(self, _ other: Self) -> WordOrder {
+        var i = N
+        while i > 0 {
+            i -= 1
+            if self.limbs[i] < other.limbs[i] { return WordOrder::Less }
+            if self.limbs[i] > other.limbs[i] { return WordOrder::Greater }
+        }
+        WordOrder::Equal
+    }
+    fn at(self, _ index: usize) -> u32 { self.limbs[index] }
+    fn with_word(self, _ index: usize, _ value: u32) -> Self {
+        var out = self
+        out.limbs[index] = value
+        out
+    }
+}

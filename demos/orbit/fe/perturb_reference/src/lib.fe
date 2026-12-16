@@ -550,10 +550,16 @@ fn disk_radius<W: Limbs, M: MulWide32>(
 fn retry_disk<A: RootArithmetic, W: Limbs>(
     _ arithmetic: A, _ coordinate: OrbitCenter<W>, _ steps: usize,
 ) -> RetryResult {
+    bounded_disk(arithmetic, coordinate, steps, MAX_STEPS)
+}
+
+fn bounded_disk<A: RootArithmetic, W: Limbs>(
+    _ arithmetic: A, _ coordinate: OrbitCenter<W>, _ steps: usize, _ cap: usize,
+) -> RetryResult {
     var center = OrbitCenter<W>::zero()
     var radius = words::zero<W>()
     var certified_steps: usize = 0
-    while certified_steps < steps && certified_steps < MAX_STEPS {
+    while certified_steps < steps && certified_steps < cap {
         let (next, e, classification) = match disk_step<W,A::Provider>(center,radius,coordinate) {
             Option::Some(result) => result,
             Option::None => return RetryResult { status: Status::ArithmeticOverflow, certified_steps },
@@ -1201,4 +1207,24 @@ fn dispatch_bounds() {
         assert(pixel_groups(end) == groups+1)
     }
     assert(pixel_groups(65534*64+1) == 0)
+}
+
+// Independent deep-camera acceptance path. No image-wide allocation or
+// implicit fallback in the interactive renderer.
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_deep_sample(_ steps: u32, _ a: u32, _ b: u32, _ c: u32, _ d: u32,
+    _ e: u32, _ f: u32, _ g: u32, _ h: u32,
+) -> u32 uses (arithmetic: RootArithmetic) {
+    assert(steps <= 8192)
+    let point = OrbitCenter {
+        re: widen<words::Flat<33>>(component(a,b,c,d)),
+        im: widen<words::Flat<33>>(component(e,f,g,h)),
+    }
+    let result = bounded_disk(arithmetic, point, steps as usize, 8192)
+    match result.status {
+        Status::Escaped => result.certified_steps.downcast().unwrap(),
+        Status::Complete => 0,
+        _ => PENDING,
+    }
 }

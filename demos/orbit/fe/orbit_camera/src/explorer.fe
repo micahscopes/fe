@@ -1,0 +1,91 @@
+//! fe-mandelbrot 9409d6b, app/renderer/src/policy.fe.
+//! Preserve binary32 words across the host boundary. In particular the
+//! low three components of each coordinate must survive a restore.
+use core::num::IntDowncast
+
+pub struct ExplorerCamera {
+    pub re: [u32;4],
+    pub im: [u32;4],
+    pub zoom: u32,
+    pub orientation: [u32;2],
+}
+
+pub const HOME: ExplorerCamera = ExplorerCamera {
+    re: [0xbf960edd,0xb214a970,0x253e3631,0x17a3a810],
+    im: [0x3e97762f,0xb1928121,0xa57b5246,0x9891c941],
+    zoom: 0x33271301,
+    orientation: [0x3f800000,0],
+}
+
+/// Positive normal zoom in [1e-27,3]. Doubling until at least one is
+/// exact, so only the unbiased exponent contributes to the step count.
+/// Preview and refinement use the same depth.
+pub const fn explorer_steps(_ zoom: u32) -> u32 {
+    assert(zoom >= 0x129e74d2 && zoom <= 0x40400000)
+    let exponent = zoom >> 23
+    if exponent >= 127 { return 256 }
+    256 + (127-exponent)*64
+}
+
+fn round_even(_ value: u64, _ shift: u64) -> u64 {
+    let head = value >> shift
+    let tail = value - (head << shift)
+    let half: u64 = 1 << (shift-1)
+    if tail > half || (tail == half && head & 1 == 1) { head+1 } else { head }
+}
+
+// The original surface rounds the product to binary32 before rounding
+// to whole pixels. Preserve both decisions even near a half-pixel tie.
+fn pixels(_ css: u32, _ ratio: u32) -> u32 {
+    if css == 0 { return 1 }
+    var normalized = css
+    var shift: u64 = 0
+    while normalized < 0x00800000 {
+        normalized = normalized << 1
+        shift += 1
+    }
+    let a = ((normalized & 0x7fffff) | 0x800000) as u64
+    let b = ((ratio & 0x7fffff) | 0x800000) as u64
+    let product = a*b
+    let drop: u64 = if product >= 1 << 47 { 24 } else { 23 }
+    let exponent = ((normalized >> 23) as u64) + ((ratio >> 23) as u64) + drop - shift
+    if exponent >= 288 { return 2048 }
+    if exponent < 275 { return 1 }
+    let rounded = round_even(round_even(product,drop),300-exponent)
+    if rounded < 1 { 1 } else { rounded.downcast_truncate() }
+}
+
+/// A square covers the longest screen axis. Fixed sides are restored
+/// from the address. Zero selects automatic sizing or an unknown device cap.
+pub fn explorer_side(_ width: u32, _ height: u32, _ density: u32,
+    _ declared: u32, _ device: u32, _ fixed: u32) -> u32 {
+    assert(width < 0x7f800000 && height < 0x7f800000 && density < 0x7f800000)
+    assert(declared >= 1 && fixed <= 2048)
+    let css = if width > height { width } else { height }
+    let ratio = if density < 0x3f800000 { 0x3f800000 } else { density }
+    let request = if fixed > 0 { fixed } else { pixels(css,ratio) }
+    var limit: u32 = 2048
+    if declared < limit { limit = declared }
+    if device != 0 && device < limit { limit = device }
+    if request < limit { request } else { limit }
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_explorer_side(_ width: u32, _ height: u32, _ density: u32,
+    _ declared: u32, _ device: u32, _ fixed: u32) -> u32 {
+    explorer_side(width,height,density,declared,device,fixed)
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_explorer_steps(_ zoom: u32) -> u32 { explorer_steps(zoom) }
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_explorer_home() uses (log: mut std::wasm::Log) {
+    for i in 0..4 { log.log_u64(value: HOME.re[i] as u64) }
+    for i in 0..4 { log.log_u64(value: HOME.im[i] as u64) }
+    log.log_u64(value: HOME.zoom as u64)
+    for i in 0..2 { log.log_u64(value: HOME.orientation[i] as u64) }
+}
