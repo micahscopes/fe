@@ -1518,9 +1518,10 @@ pub fn bush_round(_ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: 
 }
 
 #[cfg(target = "gpu")]
-fn cached_region<const D: usize>(_ layers: [Layer; D], _ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: u32, _ right: u32) -> [u32; 4]
+fn cached_region<const D: usize>(_ masks: [usize; D], _ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: u32, _ right: u32) -> [u32; 4]
     uses (params: ReadBuffer<2, u32>) {
-    let powers = region_phases(layers, start, group, step, lane)
+    let slot = tile_slot<D>(group as usize, start as usize, step as usize, lane as usize)
+    let powers = masked_phases<D>(masks, (start+step) as usize, slot)
     exchange_pair(step, lane, K::from_residue(left) * K::from_residue(params.load(1+powers[0])),
         K::from_residue(right) * K::from_residue(params.load(1+powers[1])))
 }
@@ -1528,31 +1529,105 @@ fn cached_region<const D: usize>(_ layers: [Layer; D], _ start: u32, _ group: u3
 #[cfg(target = "gpu")]
 pub fn win_round(_ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: u32, _ right: u32) -> [u32; 4]
     uses (params: ReadBuffer<2, u32>) {
-    cached_region(WIN_LAYERS, start, group, step, lane, left, right)
+    cached_region(MASK_WIN_LAYERS, start, group, step, lane, left, right)
 }
 
 #[cfg(target = "gpu")]
 pub fn l_round(_ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: u32, _ right: u32) -> [u32; 4]
     uses (params: ReadBuffer<2, u32>) {
-    cached_region(L65536, start, group, step, lane, left, right)
+    cached_region(MASK_L65536, start, group, step, lane, left, right)
 }
 
 #[cfg(target = "gpu")]
 pub fn r_round(_ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: u32, _ right: u32) -> [u32; 4]
     uses (params: ReadBuffer<2, u32>) {
-    cached_region(R65536, start, group, step, lane, left, right)
+    cached_region(MASK_R65536, start, group, step, lane, left, right)
 }
 
 #[cfg(target = "gpu")]
 pub fn table_round(_ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: u32, _ right: u32) -> [u32; 4]
     uses (params: ReadBuffer<2, u32>) {
-    cached_region(B65536, start, group, step, lane, left, right)
+    cached_region(MASK_B65536, start, group, step, lane, left, right)
+}
+
+// The frequency and remaining-input masks occupy opposite sides of
+// the cut. Their union fits in the address width of the transform.
+const fn phase_masks<const D: usize>(_ layers: [Layer; D]) -> [usize; D] {
+    var out = [0; D]
+    var d: usize = 0
+    while d < D {
+        let layer = layers[d]
+        let low = layer.prefix - layer.before
+        let high = (layer.suffix - layer.after) << d
+        assert(layer.prefix == 1 << d && layer.suffix == 1 << (D-d))
+        assert((low & high) == 0)
+        out[d] = low | high
+        d += 1
+    }
+    out
+}
+
+// The group occupies D-7 bits. Its low start bits stay fixed and
+// the remaining bits shift up by step. The lane supplies both gaps.
+fn tile_slot<const D: usize>(_ group: usize, _ start: usize, _ step: usize, _ lane: usize) -> usize {
+    let bottom = (1 << start) - 1
+    let middle = (1 << step) - 1
+    let g = (group & bottom) | ((group & !bottom) << step)
+    let k = ((lane & middle) << start) | ((lane & !middle) << (D-7))
+    g | k
+}
+
+const MASK_WIN_LAYERS: [usize; 16] = phase_masks<16>(WIN_LAYERS)
+const MASK_L65536: [usize; 16] = phase_masks<16>(L65536)
+const MASK_R65536: [usize; 16] = phase_masks<16>(R65536)
+const MASK_B65536: [usize; 16] = phase_masks<16>(B65536)
+const MASK22: [usize; 22] = phase_masks<22>(MIXED22)
+
+fn masked_phases<const D: usize>(_ masks: [usize; D], _ d: usize, _ slot: usize) -> [usize; 2] {
+    let mask = masks[d]
+    let filtered = slot & mask
+    let u = filtered & ((1 << d)-1)
+    let partner = filtered | (mask & (1 << (D-1)))
+    [u.wrapping_mul(filtered >> d), u.wrapping_mul(partner >> d)]
+}
+
+// Compare against the division-based definition. At 16 layers visit every
+// group. At 22 exercise all single-bit groups, complements, and endpoints.
+fn check_tile_masks<const D: usize>(_ layers: [Layer; D], _ masks: [usize; D]) {
+    let stride: usize = 1 << (D-7)
+    let count = if D == 16 { stride } else { 2*(D-7)+2 }
+    for start in 0..D-6 {
+        for step in 0..7 {
+            let d = start + step
+            for sample in 0..count {
+                let bit: usize = if sample < 2 { 0 } else { 1 << ((sample-2)/2) }
+                let group = if D == 16 { sample }
+                    else if sample%2 == 0 { bit } else { stride-1-bit }
+                for lane in 0..64 {
+                    let slot = tile_slot<D>(group, start, step, lane)
+                    assert(slot == digit_slot(group, stride, start, step, lane))
+                    assert(slot < (1 << (D-1)))
+                    let pair = masked_phases<D>(masks, d, slot)
+                    assert(pair[0] == phase(layers[d], slot))
+                    assert(pair[1] == phase(layers[d], slot + (1 << (D-1))))
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn workgroup_twiddle_law() {
+    check_tile_masks<16>(B65536, MASK_B65536)
+    check_tile_masks<16>(R65536, MASK_R65536)
+    check_tile_masks<16>(L65536, MASK_L65536)
+    check_tile_masks<22>(MIXED22, MASK22)
 }
 
 #[cfg(target = "gpu")]
 pub fn large_round(_ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: u32, _ right: u32) -> [u32; 4]
     uses (params: ReadBuffer<2, u32>) {
-    cached_region(MIXED22, start, group, step, lane, left, right)
+    cached_region(MASK22, start, group, step, lane, left, right)
 }
 
 // Check one nontrivial group at every legal position against the ordinary

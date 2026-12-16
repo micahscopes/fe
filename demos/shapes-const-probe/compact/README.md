@@ -784,3 +784,43 @@ selected five-pass path and verified dense outputs. Pooled medians over
 NN runs measured 62.272 µs GPU and 6.903 ms host. Host paths differ in
 transfer, synchronization and validation. The 1.4% GPU improvement over
 the previous path in the holdout does not establish a host improvement.
+
+### Workgroup address and phase specialization
+
+A layer at depth d uses a frequency mask below bit d and a remaining
+input mask above that cut. Fe CTFE shifts the second mask into global
+slot coordinates and stores the union as one word per layer. Each
+butterfly filters its low slot once. Setting the masked top bit recovers
+the partner, since the low operand is in the first half. Both inputs
+share the low frequency digit. The workgroup address calculation
+interleaves the group and lane fields with disjoint ORs. The shader
+wrapper checks the grid and cut bounds before entering the round loop.
+Both twiddle loads, all fault checks on those loads and both barriers
+remain in the workgroup program.
+
+Use the previous commit cd9f80c340 as the control. Export compact_ntt
+and cooperative_tile at both revisions. Run resident on the RTX 5090
+with each directory and arguments `sweep22 poll 27724,7744,244444`
+and `winner poll`, in new, old, old, new order. GPU medians in µs,
+20 trials per cell after warmups, same placement prices throughout.
+
+| Size and widths | Prior | Packed masks and split address |
+|---|---:|---:|
+| 4M 27724 | 431.632 | 382.688 |
+| 4M 7744 | 446.960 | 399.104 |
+| 4M 244444 (no workgroup pass) | 437.872 | 438.384 |
+| 65K 277 | 23.536 | 23.312 |
+
+A preliminary masks-only run of 27724 took 392.992 µs. No register
+allocation or occupancy measurements were taken. The ABBA host medians
+for 27724 were 4.935 and 4.991 ms respectively. A separate native and
+native-reverse rerun returned 382.512 µs GPU and 5.028 ms host against
+67.856 µs and 7.394 ms for sppark. CUDA timing varied between runs.
+The prior sweep does not establish optimal placement for this new code.
+
+The native workgroup_twiddle_law compares the addresses and both
+exponents with the division-based phase at all 16-layer groups and
+all legal workgroup starts for three shapes. At 22 layers it samples
+endpoints, single bits and their complements. The Lean browser and
+register certificates cover placement and the leading private region.
+They do not prove this new workgroup arithmetic.
