@@ -189,6 +189,17 @@ for(const [entry,name] of Object.entries({cached_private:'cached@measured',cache
         return row
     })
     assert.deepEqual(traces[name],[...trace,...trace,...trace],entry+" differs from WebGPU calls")
+    if(entry==='cached_private'){
+        const cover=trace.flatMap(([start,width,,groups])=>[start,width,groups])
+        for(const stale of [0,schedule^1]){
+            log=[]
+            assert.equal(fe.square_launches(stale),0)
+            assert.deepEqual(log,[])
+        }
+        log=[]
+        assert.equal(fe.square_launches(schedule),2*count+1)
+        assert.deepEqual(log,[...cover,0,0,65536/64,...cover])
+    }
     // Walk the serial driver independently, using the recorded launches
     // and the per-entry CTFE cover as separate oracles.
     const base=bases.get(command), end=base+2*(1+traces[name].length)

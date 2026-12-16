@@ -100,6 +100,10 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
             })
             const statusGroup=group(1,[status])
             let layer=command
+            const policy=name.split('@')[2]
+            const square=['resident','sync','download','roundtrip'].includes(policy)
+            if(square && (name.split('@')[1]!=='measured'||!resident||request||scaling||n!==65536))
+                throw Error('invalid square profile')
             const mode=name.split('@')[1]
             const layout=name.split('@')[0]
             const pair=/^pair([124])([124])$/.exec(layout)
@@ -206,7 +210,30 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                 }
                 if(pair) log.setup[name].counts=exchanges.map(step=>step.digit.tiles)
             }
-            programs.push({pipeline,statusGroup,layer,steps,sequence,
+            const boundary=steps.length
+            if(square) {
+                const launches=digitShader.launches(log.setup[name].schedule)
+                if(launches.length!==2*boundary+1||launches.length>depth)throw Error('invalid composition')
+                const module=device.createShaderModule({code:digitShader.square16})
+                const point=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'main'}})
+                const bind=(index,bs)=>device.createBindGroup({layout:point.getBindGroupLayout(index),
+                    entries:bs.map((buffer,binding)=>({binding,resource:{buffer}}))})
+                const squareKernel={pipeline:point,statusGroup:bind(1,[status]),
+                    groups:[bind(0,[data[0],data[1]]),bind(0,[data[1],data[0]])]}
+                const passes=launches.map(([begin,width,count],k)=>{
+                    if(k===boundary) {
+                        if(begin||width||count!==n/64) throw Error('invalid pointwise launch')
+                        return {begin,width,count,point:squareKernel}
+                    }
+                    const ref=steps[k<boundary?k:k-boundary-1]
+                    const expected=width===7?n/(128*ref.digit.tiles):n/(64*(1<<width))
+                    if(ref.begin!==begin||ref.width!==width||count!==expected)throw Error('changed cover')
+                    return {...ref,count}
+                })
+                steps.splice(0,boundary,...passes)
+                log.setup[name].launches=launches
+            }
+            programs.push({pipeline,statusGroup,layer,steps,sequence,square,policy,boundary,
                 groups:[group(0,[data[0],data[1],layer]),group(0,[data[1],data[0],layer])]})
         }
         const guard = 0xdeadbeef
@@ -219,32 +246,37 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
             wants.push(...vectors.wants)
             log.input='ones, perturbed warmup'
         }
+        const squared=programs.some(p=>p.square)?inputs.map((xs,i)=>squareReference(xs,wants[i])):[]
         for(let round=0;round<=repeats;round++) {
             const index=scaling?Math.min(1,round):round%inputs.length
             for(let j=0;j<names.length;j++) {
                 const i=(round+j)%names.length,name=names[i]
-                const {layer,steps,sequence}=programs[i]
+                const {layer,steps,sequence,square,policy,boundary}=programs[i]
                 const start=performance.now()
                 device.queue.writeBuffer(data[0],0,seed)
                 device.queue.writeBuffer(data[0],0,inputs[index])
                 device.queue.writeBuffer(data[1],0,seed)
                 let ns=0
-                const passes=steps.length, batch=resident?passes:1
-                for(let first=0;first<passes;first+=batch) {
+                const passes=steps.length, split=square&&policy!=='resident'
+                const expected=square?squared[index]:wants[index]
+                let spanTotal=0, checkpoint=null
+                const durations=[]
+                for(let first=0;first<passes;) {
+                    const batch=!resident?1:split&&first===0?boundary:passes-first
                     const enc=device.createCommandEncoder()
                     for(let k=0;k<batch;k++) {
                         const step=first+k
-                        const {begin,width,digit}=steps[step]
-                        enc.copyBufferToBuffer(layers,4*begin,layer,0,4)
-                        if(sequence && width!==7) enc.copyBufferToBuffer(layers,4*(depth+width),layer,bytes,4)
+                        const {begin,width,digit,point,count}=steps[step]
+                        if(!point) enc.copyBufferToBuffer(layers,4*begin,layer,0,4)
+                        if(!point && sequence && width!==7) enc.copyBufferToBuffer(layers,4*(depth+width),layer,bytes,4)
                         enc.clearBuffer(status)
                         const pass=enc.beginComputePass({timestampWrites:{
                             querySet:queries,beginningOfPassWriteIndex:2*k,endOfPassWriteIndex:2*k+1}})
-                        const {pipeline,statusGroup,groups}=width===7?digit:programs[i]
+                        const {pipeline,statusGroup,groups}=point??(width===7?digit:programs[i])
                         pass.setPipeline(pipeline)
                         pass.setBindGroup(0,groups[step%2])
                         pass.setBindGroup(1,statusGroup)
-                        pass.dispatchWorkgroups(width===7?n/(128*digit.tiles):Math.ceil(n/(64*(1<<width))))
+                        pass.dispatchWorkgroups(count??(width===7?n/(128*digit.tiles):Math.ceil(n/(64*(1<<width)))))
                         pass.end()
                         if(step===0 && name.endsWith('@exposed'))
                             enc.copyBufferToBuffer(data[1],0,read,snapshot,n*4)
@@ -257,19 +289,29 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                     enc.resolveQuerySet(queries,0,2*batch,times,0)
                     enc.copyBufferToBuffer(times,0,read,0,16*batch)
                     const last=first+batch===passes
-                    if(last) enc.copyBufferToBuffer(data[passes%2],0,read,24*batch,n*4)
+                    const download=split&&!last&&policy!=='sync'
+                    if(last||download) enc.copyBufferToBuffer(data[(first+batch)%2],0,read,24*batch,n*4)
                     device.queue.submit([enc.finish()])
-                    await read.mapAsync(GPUMapMode.READ)
-                    const mapped=read.getMappedRange()
+                    const mappedSize=24*batch+(last||download?n*4:0)+(last&&name.endsWith('@exposed')?snapshot-24*batch:0)
+                    await read.mapAsync(GPUMapMode.READ,0,mappedSize)
+                    const mapped=read.getMappedRange(0,mappedSize)
                     const ms=performance.now()-start
                     const ticks=new BigUint64Array(mapped,0,2*batch)
+                    spanTotal+=Number(ticks[ticks.length-1]-ticks[0])
                     for(let k=0;k<batch;k++) {
+                        durations.push(Number(ticks[2*k+1]-ticks[2*k]))
                         const [fault,sentinel]=new Uint32Array(mapped,16*batch+8*k,2)
                         if(fault || sentinel!==guard)
                             throw Error(name+' layer ' +steps[first+k].begin+' fault '+fault+' guard '+sentinel)
                         ns+=Number(ticks[2*k+1]-ticks[2*k])
                     }
+                    if(download) {
+                        checkpoint=new Uint32Array(mapped,24*batch,n).slice()
+                        if(policy==='roundtrip') device.queue.writeBuffer(data[boundary%2],0,checkpoint)
+                    }
                     if(last) {
+                        if(checkpoint) for(let k=0;k<n;k++)
+                            if(checkpoint[k]!==wants[index][k])throw Error('checkpoint '+k)
                         if(name.endsWith('@exposed')) {
                             const first=new Uint32Array(mapped,snapshot,n), p=2013265921
                             for(let j=0;j<n/2;j++) {
@@ -282,13 +324,14 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                         }
                         const got=new Uint32Array(mapped,24*batch,n)
                         if(request) log.result=got.slice()
-                        else for(let k=0;k<n;k++) if(got[k]!==wants[index][k])
-                            throw Error(name+' coefficient '+k+': '+got[k]+' expected '+wants[index][k])
-                        const spanNs=resident?Number(ticks[ticks.length-1]-ticks[0]):null
-                        const passNs=sequence&&resident?steps.map((_,j)=>Number(ticks[2*j+1]-ticks[2*j])):undefined
+                        else for(let k=0;k<n;k++) if(got[k]!==expected[k])
+                            throw Error(name+' coefficient '+k+': '+got[k]+' expected '+expected[k])
+                        const spanNs=resident?spanTotal:null
+                        const passNs=sequence&&resident?durations:undefined
                         log.samples.push({name,round,index,ns,ms,spanNs,passNs})
                     }
                     read.unmap()
+                    first+=batch
                 }
             }
         }
@@ -323,4 +366,38 @@ async function compareTiles(b65536, layouts, mode, reverse=false) {
     const r=await check(Object.fromEntries(names.map(n=>[n,b65536])),65536,27,false,true,null,layouts)
     return [r.vendor,r.architecture,r.setup,
         r.samples.filter(s=>s.round).map(s=>[names.indexOf(s.name),s.round,s.ns,s.spanNs,s.ms])]
+}
+
+// Independent inverse via forward transform, reversal on the output,
+// and Fermat inversion. Check selected outputs by direct convolution.
+function squareReference(xs,spectrum) {
+    const p=2013265921n,n=xs.length
+    let norm=1n
+    for(let a=BigInt(n),e=p-2n;e;e>>=1n,a=a*a%p) if(e&1n)norm=norm*a%p
+    const back=reference(Uint32Array.from(spectrum,x=>Number(BigInt(x)**2n%p)))
+    const result=Uint32Array.from(back,(_,k)=>Number(BigInt(back[(n-k)%n])*norm%p))
+    for(const k of [0,1,31,255,n/2,n-1]) {
+        let sum=0n
+        for(let i=0;i<n;i++)sum+=BigInt(xs[i])*BigInt(xs[(n+k-i)%n])
+        if(sum%p!==BigInt(result[k]))throw Error('direct square '+k)
+    }
+    return result
+}
+
+async function compareSquare(b65536,cached4,square16,encoded,reverse=false,repeats=24) {
+    const words=[]
+    const {instance:{exports:fe}}=await WebAssembly.instantiate(
+        Uint8Array.from(atob(encoded),x=>x.charCodeAt(0)),{env:{
+            __fe_revert(){throw Error('revert')},sys_wasm_log_u64(x){words.push(Number(x))}}})
+    if(fe.square_launches(0)!==0||words.length)throw Error('accepted empty plan')
+    function launches(plan) {
+        words.length=0
+        const n=fe.square_launches(plan)
+        if(n<=0||words.length!==3*n)throw Error('invalid plan')
+        return Array.from({length:n},(_,i)=>words.slice(3*i,3*i+3))
+    }
+    const policies=['resident','sync','download','roundtrip']
+    if(reverse)policies.reverse()
+    const programs=Object.fromEntries(policies.map(p=>['cached4@measured@'+p,b65536]))
+    return check(programs,65536,repeats,false,true,null,{cached4,square16,launches})
 }

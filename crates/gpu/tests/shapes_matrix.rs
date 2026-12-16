@@ -367,7 +367,7 @@ fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> (Vec<u32>, Vec
     } else {
         &[
             "b256", "l256", "r256", "b65536", "l65536", "r65536", "win65536", "mixed18", "mixed20",
-            "mixed22", "shared22",
+            "mixed22", "shared22", "square16",
         ]
     };
     let mut entries: Vec<_> = base.iter().map(|name| (name.to_string(), None)).collect();
@@ -395,6 +395,26 @@ fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> (Vec<u32>, Vec
         let entry = find_func(db, top, &name).unwrap();
         let stage = lower_function(db, entry).unwrap_or_else(|d| panic!("{name}: {d}"));
         let (wgsl, _) = wgsl_roundtrip(&stage.module);
+        if name == "square16" {
+            // A single workgroup reads DC and the high end of the spectrum.
+            let n = 65536usize;
+            let p = 2013265921u128;
+            let inverse = p - (p - 1) / n as u128;
+            let input: Vec<_> = (0..n as u32)
+                .map(|i| i.wrapping_mul(2654435761) % p as u32)
+                .collect();
+            let mut want = vec![POISON; 65];
+            for (i, slot) in want[..64].iter_mut().enumerate() {
+                let x = u128::from(input[(n - i) % n]);
+                *slot = (x * x * inverse % p) as u32;
+            }
+            let buffers = BTreeMap::from([(0, input), (1, vec![POISON; 65])]);
+            let (state, dispatch, gpu) = run(&stage, &wgsl, buffers);
+            assert_eq!(dispatch, Dispatch::Completed);
+            assert_eq!(gpu.status, Some(0));
+            assert_eq!(state.buffers[&1], want);
+            assert_eq!(gpu.output, want);
+        }
         if let Some((start, radix)) = header {
             // A mismatched artifact must fail before any source or table
             // access. The one-word buffers would otherwise fault or change.

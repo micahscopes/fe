@@ -558,3 +558,44 @@ bound across all three edge sets for each contract. This depends on
 the price model and budget. At 128 threads the native sensitivity
 test finds a strictly cheaper mixed layout. The preview still ships
 one shared pipeline for the measured 256-thread budget.
+
+### Cyclic square on browser WebGPU
+
+For a forward transform F of size N, F² is N times index negation.
+Thus for y = F(x), the coefficients of x² modulo X^N − 1 are
+F(k ↦ y[−k]²/N). This lets the two transforms share the selected
+cover and roots. Fe emits the seven launches (2,7,7 / point / 2,7,7).
+The pointwise kernel folds reversal and scaling into one pass.
+The browser harness varies only how the first spectrum crosses the
+submission boundary. This is a diagnostic outside the preview.
+
+Run check.js compareSquare(b65536, cached4, square16, encoded, reverse, 24)
+with the three WGSL texts and base64 compact Wasm, once per Boolean
+reverse setting. Chromium on AMD RDNA 3, BabyBear, N = 65536.
+Medians of 48 timed samples per row after one warmup per run,
+rotating order and three inputs.
+
+| First spectrum | Pass sum µs | GPU span µs | Host ms |
+|---|---:|---:|---:|
+| Single submission | 518 | 636 | 3.4 |
+| Wait for status and guards | 522 | 626 | 6.3 |
+| Also download and copy spectrum | 520 | 626 | 6.6 |
+| Also reupload spectrum | 520 | 625 | 6.9 |
+
+Span sums first-to-last pass intervals per submission, excluding the
+host wait between submissions. Host time starts before input and guard
+uploads and ends at final mapping, before CPU validation. Every run
+checks statuses, output guards and every coefficient against a BigInt
+reference that reverses after the second transform. Six positions per
+input also use direct cyclic convolution. Downloads check the full first
+spectrum. The largest observed host penalty came from waiting even
+without downloading that spectrum. These timings include browser
+synchronization and depend on the device and runtime.
+
+The launch certificate script checks both covers against the recorded
+forward calls and rejects stale plan words. Lean checks the underlying
+forward plans. Run `lean -DwarningAsError=true Square.lean` in this
+directory for the conditional composition proof, reversal bounds and
+concrete normalization factor. The convolution theorem, inversion
+and commutation laws for the concrete transform remain hypotheses.
+The Fe and browser tests exercise the instantiated identity.

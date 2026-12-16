@@ -1352,6 +1352,16 @@ impl Generate for Family {
             }
         }
         let transforms = append(append(append(bush, left), append(right, append(big, append(big_l, append(big_r, win))))), append(append(m18, m20), append(m22, append(shared, private_stages(RTX22)))))
+        let square: Code<Item> = quote {
+            pub fn square16() uses (
+                at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>,
+            ) {
+                let i = at.global_x() as usize
+                if i < 65536 {
+                    dst.store(i, normalized_square<16>(src.load(negative_frequency<16>(i))))
+                }
+            }
+        }
         let mm = stage_entry(ident_of(b"poly_mm"), quote { product_batch<{ MM[0] }, { MM[1] }, { MM[2] }>() })
         let mc = stage_entry(ident_of(b"poly_mc"), quote { product_batch<{ MC[0] }, { MC[1] }, { MC[2] }>() })
         let cc = stage_entry(ident_of(b"poly_cc"), quote { product_batch<{ CC[0] }, { CC[1] }, { CC[2] }>() })
@@ -1365,7 +1375,7 @@ impl Generate for Family {
         let guard = stage_entry(ident_of(b"guarded16"), quote { witnessed<{ GUARDED.cuts.path }, { GUARDED.cuts.single }, { GUARDED.cuts.pair }>(GUARDED_LAYERS) })
         let choices = append(guard, append(l16, r16))
         let checks = append(middle, append(append(split, private), append(kept, blocked)))
-        append(choices, append(checks, append(transforms, append(mm, append(mc, cc)))))
+        append(choices, append(checks, append(transforms, append(square, append(mm, append(mc, cc))))))
     }
 }
 
@@ -1383,6 +1393,47 @@ const ROOT20: u32 = babybear_root<1048576>()
 type Mixed22 = Comp<Bush<4>, RPow<Pair, 6>>
 const MIXED22: [Layer; 22] = stages<Mixed22, 22>()
 const ROOT22: u32 = babybear_root<4194304>()
+
+// F^-1(y) = F(k ↦ y[-k]/N). Folding reversal and normalization
+// into pointwise multiplication lets both calls share F and its roots.
+const fn negative_frequency<const D: usize>(_ k: usize) -> usize {
+    if k == 0 { 0 } else { (1 << D) - k }
+}
+
+// Two Montgomery reductions on canonical x introduce R^-2.
+// from_rep(R/N) supplies R²/N. The output is canonical again.
+fn normalized_square<const D: usize>(_ x: u32) -> u32 {
+    let a = K::from_residue(x)
+    let shift: u32 = (32-D).downcast_truncate()
+    (a * a * K::from_rep(1 << shift)).residue()
+}
+
+#[test]
+fn forward_square_law() {
+    let x = ramp<K, 16>()
+    let w = K::primitive_root(16)
+    let y = execute<16, 4>(B, x, w)
+    var z = [K::zero(); 16]
+    for i in 0..16 {
+        let j = negative_frequency<4>(i)
+        assert(negative_frequency<4>(j) == i)
+        z[i] = K::from_rep(normalized_square<4>(y[j].to_rep()))
+    }
+    let got = execute<16, 4>(L, z, w)
+    var want = [K::zero(); 16]
+    for i in 0..16 {
+        for j in 0..16 {
+            let k = (i + j) % 16
+            want[k] = want[k] + x[i] * x[j]
+        }
+    }
+    assert(same(got, want))
+    for word in [0, 1, 2013265920, 2013265921, 4294967295] {
+        let v = K::from_rep(word)
+        let out = K::from_rep(normalized_square<16>(word))
+        assert(out * K::from_rep(65536) == v * v)
+    }
+}
 
 // The three transforms may choose their factorizations independently.
 // Natural order and the field representation are their shared contract.
@@ -2137,6 +2188,33 @@ const fn browser_entry(_ name: Ident, _ command: Code<Expr>) -> Code<Item> {
 
 const REPLAY: browser_plan::Plan = browser_plan::plan(0xfffffff6)
 const CACHED: browser_plan::Plan = browser_plan::plan(0xfffffff8)
+
+// Compose two instances of the selected cover with one pointwise pass.
+// A width-zero entry has no butterfly layers. Both calls use the same
+// roots and their own local frequency coordinates.
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn square_launches(_ word: u32) -> u32 uses (log: mut std::wasm::Log) {
+    if word != CACHED.word { return 0 }
+    let plan = CACHED
+    var index: u32 = 0
+    while index < 2 * plan.count + 1 {
+        if index == plan.count {
+            std::wasm::log_u64(0)
+            std::wasm::log_u64(0)
+            std::wasm::log_u64(65536 / 64)
+        } else {
+            let local = if index < plan.count { index } else { index - plan.count - 1 }
+            let step = plan.entries[local as usize]
+            std::wasm::log_u64(step.start as u64)
+            std::wasm::log_u64(step.width as u64)
+            std::wasm::log_u64(step.groups as u64)
+        }
+        index += 1
+    }
+    index
+}
+
 const CACHED_VISIBLE: browser_plan::Plan = browser_plan::plan(0xfffffff7)
 const LOCAL: browser_plan::Plan = browser_plan::plan(0xfffffffb)
 const LOCAL_VISIBLE: browser_plan::Plan = browser_plan::plan(0xfffffff9)
