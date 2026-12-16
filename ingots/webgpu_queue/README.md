@@ -14,3 +14,11 @@ original buffer and keep that buffer alive through resolution.
 The pure functions `begin` and `complete` specify the transitions. The
 effectful wrappers log operations generated from WebIDL. See the compact
 NTT explorer and Orbit for two consumers with different acceptance rules.
+
+## Compute passes
+
+`compute` records one pipeline selection, a data group, a fault group,
+a one-dimensional dispatch and an end marker. Group slots are local to
+the pass. Each caller validates its own pipeline index and extent before
+recording. Orbit projects the data group from a frame arena. The NTT
+explorer selects it from the current transform step.

@@ -1149,3 +1149,54 @@ pub fn orbit_queue_resolve(_ state: u32, _ ticket: u32, _ mapped: bool, _ epoch:
     uses (log: mut std::wasm::Log) {
     webgpu_queue::resolve(state, ticket, mapped, epoch != 0 && epoch == active)
 }
+
+// A pass covers the pixels and one extra workgroup to exercise the
+// out-of-range guard. Keep the count within a single WebGPU dimension.
+const fn pixel_groups(_ pixels: u32) -> u32 {
+    if pixels == 0 || pixels > 65534*64 { return 0 }
+    (pixels-1)/64 + 2
+}
+
+#[cfg(target = "wasm")]
+fn pixel_pass<const K: usize>(_ pipeline: u32, _ slots: [u32; K], _ groups: u32)
+    uses (log: mut std::wasm::Log) {
+    std::wasm::log_u64(K.downcast().unwrap())
+    for i in 0..K { std::wasm::log_u64(slots[i] as u64) }
+    webgpu_queue::compute(pipeline, groups)
+}
+
+// The host supplies the resources for a whole operation. Each pass
+// borrows a projection of that arena, with a separate shared fault slot.
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_dispatch(_ operation: u32, _ pixels: u32) -> u32 uses (log: mut std::wasm::Log) {
+    let groups = pixel_groups(pixels)
+    if groups == 0 { return 0 }
+    if operation == 0 {
+        pixel_pass(0, [0,1], groups)
+        return 1
+    }
+    if operation == 1 {
+        // Both axes share the epoch and geometry. The horizontal result
+        // in slot 3 feeds the vertical pass without a host round trip.
+        pixel_pass(1, [0,1,2,3], groups)
+        pixel_pass(2, [0,1,3,4], groups)
+        return 2
+    }
+    if operation == 2 {
+        pixel_pass(3, [0,1,2,3,4,5,6], groups)
+        return 1
+    }
+    0
+}
+
+#[test]
+fn dispatch_bounds() {
+    assert(pixel_groups(0) == 0 && pixel_groups(0xffffffff) == 0)
+    for groups in [1,2,3,64,1024,65534] {
+        let end: u32 = groups * 64
+        assert(pixel_groups(end-63) == groups+1)
+        assert(pixel_groups(end) == groups+1)
+    }
+    assert(pixel_groups(65534*64+1) == 0)
+}

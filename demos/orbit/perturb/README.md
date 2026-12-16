@@ -54,3 +54,16 @@ manifest from perturb_reference. The controllable host exercises partial
 allocation, failed compilation, submission and mapping, stale replies and
 two reads finishing in reverse order. In time-packet.mjs the timestamp
 read follows pixel readback. Wall time includes both waits.
+
+## Compute passes
+
+The Fe export `orbit_dispatch` maps a pixel operation to a sequence of
+passes. The blur borrows the same temporary as the horizontal output and
+vertical input. Both axes share the frame validity, geometry and fault
+buffer. Fe encodes each pass with the same WebIDL-generated operations
+as the NTT explorer. The host supplies the arena and replays the commands.
+
+Run `node check-dispatch.mjs <artifact-directory>` to compare the emitted
+routes, binding access and dispatch counts against the four WGSL files.
+The extra workgroup exercises the shaders' bounds checks. Empty or
+oversized launches and unknown operations must emit no commands.

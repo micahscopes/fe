@@ -37,13 +37,30 @@ async function openOrbit(wasm, code, preview=[]) {
         host.GPUBindGroupDescriptor_make_layout_entries(
             host.GPUComputePipeline_getBindGroupLayout(pipeline,i),bs.map((b,j)=>
                 host.GPUBindGroupEntry_make_binding_resource(j,host.GPUBufferBinding_make_buffer(b)))))
-    function dispatch(enc,pipeline,slots,status,n) {
-        const pass=host.GPUCommandEncoder_beginComputePass(enc)
-        host.GPUComputePassEncoder_setPipeline(pass,pipeline)
-        host.GPUComputePassEncoder_setBindGroup(pass,0,bind(pipeline,0,slots))
-        host.GPUComputePassEncoder_setBindGroup(pass,1,bind(pipeline,1,[status]))
-        host.GPUComputePassEncoder_dispatchWorkgroups(pass,Math.ceil(n/64)+1)
-        host.GPUComputePassEncoder_end(pass)
+    const pipelines=[pipe,...stages]
+    function dispatch(enc,operation,arena,status,n) {
+        packet=[]
+        const count=fe.orbit_dispatch(operation,n)
+        const words=packet
+        let pc=0
+        if(!count)throw Error('Invalid pixel dispatch')
+        for(let i=0;i<count;i++){
+            const size=words[pc++],slots=words.slice(pc,pc+size).map(k=>arena[k])
+            pc+=size
+            const [select,id,first,a,x,second,b,y,send,groups,end]=words.slice(pc,pc+11)
+            pc+=11
+            const pipeline=pipelines[id]
+            if(!size||size>arena.length||slots.some(v=>!v)||!pipeline||
+                select!==1||first!==2||a!==0||x!==0||second!==2||b!==1||y!==1||
+                send!==3||!groups||groups>65535||end!==4)throw Error('Invalid compute pass')
+            const pass=host.GPUCommandEncoder_beginComputePass(enc)
+            host.GPUComputePassEncoder_setPipeline(pass,pipeline)
+            host.GPUComputePassEncoder_setBindGroup(pass,a,bind(pipeline,a,slots))
+            host.GPUComputePassEncoder_setBindGroup(pass,b,bind(pipeline,b,[status]))
+            host.GPUComputePassEncoder_dispatchWorkgroups(pass,groups)
+            host.GPUComputePassEncoder_end(pass)
+        }
+        if(pc!==words.length)throw Error('Trailing compute commands')
     }
     // Each suspended read owns its own reader and ticket. No Wasm log
     // or view is retained while another profile can use the instance.
@@ -132,8 +149,7 @@ async function openOrbit(wasm, code, preview=[]) {
             const src=upload(pixels),temp=storage(n)
             blurred=storage(n)
             return run(n,blurred,download(n),enc=>{
-                dispatch(enc,stages[0],[valid,coarse,src,temp],status,n)
-                dispatch(enc,stages[1],[valid,coarse,temp,blurred],status,n)
+                dispatch(enc,1,[valid,coarse,src,temp,blurred],status,n)
             })
         }
         function settle(width,height,pixels) {
@@ -143,7 +159,7 @@ async function openOrbit(wasm, code, preview=[]) {
             return async ticket=>{
                 write(valid,new BigUint64Array([ticket.epoch,current()]))
                 write(amount,Uint32Array.of(ticket.progress))
-                const data=await run(n,dst,read,enc=>dispatch(enc,stages[2],
+                const data=await run(n,dst,read,enc=>dispatch(enc,2,
                     [valid,coarse,sharp,blurred,src,amount,dst],status,n))
                 return {ticket,data}
             }
@@ -171,7 +187,7 @@ async function openOrbit(wasm, code, preview=[]) {
             words=await readback(read,size+4,epoch,current,enc=>{
                 host.GPUQueue_writeBuffer(queue,src,0,input)
                 host.GPUQueue_writeBuffer(queue,dst,0,new Uint32Array(n+1).fill(sentinel))
-                dispatch(enc,pipe,[src,dst],status,n)
+                dispatch(enc,0,[src,dst],status,n)
                 host.GPUCommandEncoder_copyBufferToBuffer(enc,dst,0,read,0,size)
                 host.GPUCommandEncoder_copyBufferToBuffer(enc,status,0,read,size,4)
             })
