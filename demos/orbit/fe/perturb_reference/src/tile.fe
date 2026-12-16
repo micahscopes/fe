@@ -1,0 +1,106 @@
+//! One orbit encloses a whole tile. A successful prefix certifies
+//! continuation only. It supplies no escape time or colour estimate.
+use ingot::{Complex, Fixed, Magnitude, component, grid_component, grid_delta, grid_shift, norm_q13}
+use ingot::words::Limbs
+use core::ops::{WrappingAdd, WrappingSub}
+use structure::{LimbMul32, MulWide32}
+
+const ONE: u32 = 1 << 27
+const LIMIT: u32 = 2*ONE
+const SIGN: u32 = 0x80000000
+
+fn neg(_ x: u32) -> u32 { let zero: u32 = 0
+    zero.wrapping_sub(x) }
+fn abs(_ x: u32) -> u32 { if x >= SIGN { neg(x) } else { x } }
+
+fn project(_ x: Fixed<Magnitude>) -> u32 {
+    let v = x.magnitude()
+    let p = (v.at(3)<<27) | (v.at(2)>>5)
+    if x.negative() { neg(p) } else { p }
+}
+
+// Magnitudes at multiplication are bounded by 4 and 2. The unsigned
+// product truncates, the signed products truncate toward zero.
+fn product(_ a: u32, _ b: u32) -> u32 {
+    let (hi,lo) = LimbMul32::mul_wide(a,b)
+    (hi<<5) | (lo>>27)
+}
+fn times(_ a: u32, _ b: u32) -> u32 {
+    let p = product(abs(a),abs(b))
+    if (a^b) >= SIGN { neg(p) } else { p }
+}
+
+struct Point { x: u32, y: u32 }
+impl core::Copy for Point {}
+
+// At c = centre + reach*h with |h| <= 1, enclose z(c) by z + b*h
+// with absolute error e. b is already scaled by reach. Updating b
+// uses the old z. Both complex coefficients and e use Q27.
+struct Disk { z: Point, b: Point, e: u32 }
+impl core::Copy for Disk {}
+
+fn prefix(_ centre: Point, _ reach: u32, _ budget: u32) -> u32 {
+    let zero = Point { x: 0, y: 0 }
+    var state = Disk { z: zero, b: zero, e: 0 }
+    var bound: u32 = 0
+    var spread: u32 = 0
+    var count: u32 = 0
+    while count < budget {
+        let z = state.z
+        let b = state.b
+        // |2*z*error + (b*h+error)^2| <= 2*bound*e + spread².
+        // The two omitted positive tails cost at most two units.
+        // Four doubled products in b cost <8 units in L1. Two
+        // squares and a doubled product in z' cost <4 more.
+        let e = product(2*bound,state.e)+product(spread,spread)+14
+        if e >= LIMIT { break }
+        let x = times(z.x,z.x).wrapping_sub(times(z.y,z.y)).wrapping_add(centre.x)
+        let y = (times(z.x,z.y)<<1).wrapping_add(centre.y)
+        let u = (times(z.x,b.x).wrapping_sub(times(z.y,b.y))<<1).wrapping_add(reach)
+        let v = times(z.x,b.y).wrapping_add(times(z.y,b.x))<<1
+        if abs(x) >= LIMIT || abs(y) >= LIMIT || abs(u) >= LIMIT || abs(v) >= LIMIT { break }
+        spread = abs(u)+abs(v)+e
+        if spread >= LIMIT { break }
+        bound = norm_q13((abs(x)>>14)+1,(abs(y)>>14)+1)<<14
+        if bound+spread >= LIMIT { break }
+        state = Disk { z: Point { x, y }, b: Point { x: u, y: v }, e }
+        count += 1
+    }
+    count
+}
+
+// Every valid grid position at Chebyshev distance <= edge/2 from i
+// lies in this disk. The rounded centre differs by <2 Q27 units.
+// The positive axis offset uses at least edge half-pixel spacings.
+// Four extra units cover both camera projections and grid rounding.
+pub fn through(_ i: u32, _ edge: u32, _ side: u32, _ budget: u32, _ zoom: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
+) -> u32 {
+    let shift = grid_shift(side,zoom)
+    assert(i < side*side && budget > 0 && budget <= 8192)
+    assert(edge > 0 && edge < side && edge%2 == 0)
+    let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h) }
+    let point = match anchor.fixed().plus(grid_delta(i,side,zoom,shift).fixed()) {
+        Option::Some(p) => p,
+        Option::None => return 0,
+    }
+    if point.re.magnitude().at(3) >= 2 || point.im.magnitude().at(3) >= 2 { return 0 }
+    let centre = Point { x: project(point.re), y: project(point.im) }
+    let axis = project(grid_component((side+edge)/2,side,zoom,shift).value)
+    if axis >= ONE { return 0 }
+    prefix(centre,((3*axis+1)>>1)+4,budget)
+}
+
+#[test]
+fn continuation_is_strict_and_budget_limited() {
+    assert(prefix(Point { x: 0, y: 0 },8,832) == 832)
+    assert(prefix(Point { x: LIMIT, y: 0 },0,8) == 0)
+    assert(prefix(Point { x: neg(LIMIT), y: 0 },0,8) == 0)
+    assert(prefix(Point { x: ONE, y: 0 },0,8) == 1)
+    assert(prefix(Point { x: ONE, y: 0 },ONE,8) == 0)
+    let p = Point { x: ONE/2, y: 0 }
+    let n = prefix(p,0,32)
+    assert(n == 4)
+    assert(prefix(p,0,3) == 3)
+    assert(prefix(p,ONE/16,32) <= n)
+}

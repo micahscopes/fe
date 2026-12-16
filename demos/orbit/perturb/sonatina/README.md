@@ -185,3 +185,52 @@ fixture against the Q1024 oracle. Run check-interior.mjs with the probe
 directory to exercise both interior tests on the independent CPU path.
 The new interior tests apply only to the portable grid entry and have
 no effect on the compatibility shader.
+
+### Device-resident tile experiment
+
+A tile proposes a common lower bound on the first escape. Only a prefix
+covering the entire requested budget can replace a pixel computation.
+A partial prefix has no outgoing state. Every pixel there starts from
+zero and retains the usual precision escalation. This tests escape mode.
+
+In Q27 units the tile encloses the orbit at centre + reach h, |h| ≤ 1,
+by z + b h with residual at most e. Start all three at zero. Update
+z by the centre's ordinary recurrence and b by 2 z b + reach with the
+old z. The residual is bounded by 2 |z| e + (|b| + e)² plus rounding.
+Charge 2 units for the truncated positive bounds, 8 for the four doubled
+products of the linear coefficient and 4 for the constant term. Accept
+a step only when the resulting disk is strictly within radius two.
+A full prefix says nothing about membership beyond this finite budget.
+
+The producer stores the origin and a continuation flag. Its output and
+status are private to this request. Bind both to the following dispatch
+with the same immutable camera and tile size. Expansion width must equal
+the square of that size. Lane j denotes row j / edge, column j % edge.
+Producer failure propagates to every child before any parent value load.
+Never import a flag from a host request or reuse it across camera changes.
+
+After building the probe above, run the following from the Fe root.
+
+```sh
+node "$probe/check-prefix.mjs" "$OUT"
+for target in wgsl spv; do
+    "$EMIT" "$OUT/sona_orbit.wasm.sona" "$OUT/orbit_tile.$target" orbit_tile 12
+    "$EMIT" "$OUT/sona_orbit.wasm.sona" "$OUT/orbit_region.$target" orbit_region 13
+    for edge in 4 8 16 32; do
+        "$EMIT" "$OUT/sona_orbit.wasm.sona" "$OUT/child-$edge.$target" orbit_child 12 --expand "$((edge*edge))"
+    done
+done
+node "$probe/check-tiles.mjs" "$OUT" > "$OUT/tiles.js"
+for edge in 4 8 16 32; do
+    node "$probe/check-regions.mjs" "$OUT" "$edge" > "$OUT/regions$edge.js"
+done
+```
+
+Invoke the generated async functions on the Orbit origin with timestamp
+queries available. The first checks prefixes against visible escape
+counts. Each regions probe warms once and compares disabled and enabled
+in AB, BA, AB order. Rows give the enable flag, producer milliseconds,
+summed GPU milliseconds, elapsed through queue completion and elapsed
+through validation mapping. The last tile row includes padding outside
+the visible crop. Every valid output must match the reference on the crop.
+One invalid origin tests status propagation and untouched values.

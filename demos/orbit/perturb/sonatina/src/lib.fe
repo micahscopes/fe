@@ -76,3 +76,40 @@ pub fn orbit_refined(_ i: u32, _ side: u32, _ budget: u32, _ zoom: u32,
 pub fn orbit_interior(_ pair: u32) -> u32 {
     if perturb_reference::interior_q15(pair >> 31 != 0,(pair>>15)&65535,pair&32767) { 1 } else { 0 }
 }
+
+// Each input names a tile centre. The returned prefix is the number
+// of steps that every pixel in that tile is certified to survive.
+#[unsafe(export)]
+pub fn orbit_tile(_ i: u32, _ edge: u32, _ side: u32, _ budget: u32, _ zoom: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
+) -> u32 {
+    perturb_reference::tile::through(i,edge,side,budget,zoom,a,b,c,d,e,f,g,h)
+}
+
+// Trusted intermediate between two ordered dispatches for one immutable
+// request. Only this producer may set the high bit. The status plane
+// independently guards every read. The low 22 bits are the tile origin.
+#[unsafe(export)]
+pub fn orbit_region(_ first: u32, _ enabled: u32, _ edge: u32, _ side: u32, _ budget: u32, _ zoom: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
+) -> u32 {
+    assert(side > 0 && side <= 2048 && enabled <= 1)
+    assert(edge > 0 && edge < side && edge%2 == 0)
+    assert(first%side <= side-edge && first/side <= side-edge)
+    if enabled == 0 { return first }
+    let middle = first+(edge/2)*(side+1)
+    let through = orbit_tile(middle,edge,side,budget,zoom,a,b,c,d,e,f,g,h)
+    if through == budget { first | 0x80000000 } else { first }
+}
+
+#[unsafe(export)]
+pub fn orbit_child(_ region: u32, _ lane: u32, _ edge: u32, _ side: u32, _ budget: u32, _ zoom: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
+) -> u32 {
+    let first = region & 0x7fffffff
+    assert(side > 0 && side <= 2048 && edge > 0 && edge < side)
+    assert(lane < edge*edge && first%side <= side-edge && first/side <= side-edge)
+    if region >> 31 != 0 { return 0 }
+    let i = first+(lane/edge)*side+lane%edge
+    orbit_refined(i,side,budget,zoom,a,b,c,d,e,f,g,h)
+}
