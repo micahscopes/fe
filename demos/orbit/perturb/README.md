@@ -256,3 +256,44 @@ comparison alternates direct retry and distance calls on the same grid.
 The derivative is approximate, especially after cancellation. It carries
 no certified error bound. The sample test does not justify skipping a
 block, inferring a common colour, or declaring an interior region.
+
+## Adaptive opening blocks
+
+Run `node demos/orbit/perturb/check-block.mjs "$out"` on the same Wasm
+build. The Fe generator specializes its dual step for a second arithmetic
+provider. This one retains Q96 product tails for outward rounding. The
+planner instantiates linear and quadratic orders at compile time. It
+chooses a cut at runtime because both the camera and orbit affect it.
+
+For an offset h from the anchor, the model after a cut is
+Z + B h + C h² with derivative B + 2 C h. The linear variant sets C to
+zero. Both begin at zero. The coefficient updates in exact arithmetic are
+
+~~~text
+Z' = Z² + c
+B' = 2 Z B + 1
+C' = 2 Z C + B²
+~~~
+
+The planner tracks an absolute radius E for the orbit and F for the
+derivative over the whole rounded pixel grid. It compares E with
+`2^(-orbitBits)` and F with the larger absolute component of B scaled by
+`2^(-slopeBits)`. The second test is relative to the anchor coefficient.
+It does not bound relative error near a zero of the pixel derivative.
+For the quadratic order let R bound |h| and L = |C| R² + E.
+The discarded square contributes at most L (2 |B| R + L).
+Half its derivative contributes at most L |B| + (|B| R + L)(2 |C| R + F).
+The implementation also charges the transported errors and local
+roundoff. It checks the entire disk against escape at every step.
+An ambiguous decision or arithmetic failure stops candidate construction.
+
+The Wasm diagnostic returns the last acceptable cut and its coefficients.
+The batch control shares one cut across 64 positions including corners.
+It applies the polynomial with a fresh error charge, resumes direct
+iteration with that disk, and requests retries on ambiguity. The independent
+check follows the orbit and derivative with 1,024 fractional bits, checks
+both error radii and compares the final escape counts to interval iteration.
+It rotates five strategies through five timing runs, including planning
+and direct retries. An unchanged iteration budget isolates camera scale.
+The batch measures escape counts only. Final distance shading, interior
+block composition, GPU execution and the live viewer are separate work.

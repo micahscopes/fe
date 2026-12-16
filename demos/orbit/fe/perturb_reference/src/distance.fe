@@ -270,27 +270,49 @@ fn upper_product(_ x: Magnitude, _ y: Magnitude) -> Option<Magnitude> {
 fn twice_bound(_ x: Magnitude) -> Option<Magnitude> { words::add(x,x) }
 fn size_bound(_ z: Z) -> Option<Magnitude> { words::add(z.re.magnitude(),z.im.magnitude()) }
 
-// For every |h| <= reach, enclose both z(c+h) = z + b*h + e and
-// z'(c+h) = b + f. Errors are absolute Euclidean radii in Q96.
-struct Block { z: Z, b: Coefficient, e: Magnitude, f: Magnitude }
+// For every |h| <= reach, enclose both z(c+h) = z + b*h + q*h² + e and
+// z'(c+h) = b + 2*q*h + f. Errors are absolute Euclidean radii in Q96.
+struct Block { z: Z, b: Coefficient, q: Coefficient, e: Magnitude, f: Magnitude }
 impl core::Copy for Block {}
 
-fn advance(_ state: Block, _ c: Z, _ reach: Magnitude) -> Option<Block> {
+fn advance<const SECOND: bool>(_ state: Block, _ c: Z, _ reach: Magnitude) -> Option<Block> {
     let ((z,local),b) = analytic::step(state.z,c,state.b)?
     let l = norm_upper(state.z)
     let m = size_bound(state.b.value)?
-    let t = words::add(upper_product(m,reach)?,state.e)?
+    let bh = upper_product(m,reach)?
     let round_b = words::single<Magnitude>(0,b.local)
-    // e' = 2*z*e + (b*h+e)^2 plus both local defects.
-    let noise = words::add(words::single<Magnitude>(0,local),upper_product(round_b,reach)?)?
+    let round_z = words::single<Magnitude>(0,local)
     let linear = twice_bound(upper_product(l,state.e)?)?
-    let e = words::add(words::add(linear,upper_product(t,t)?)?,noise)?
-    // f' = 2*(z*f + (b*h+e)*(b+f)) plus the coefficient defect.
-    let cross = upper_product(t,words::add(m,state.f)?)?
-    let f = words::add(twice_bound(words::add(upper_product(l,state.f)?,cross)?)?,round_b)?
-    let radius = words::add(upper_product(size_bound(b.value)?,reach)?,e)?
+    let (q,tail,cross,noise_z,noise_b) = if SECOND {
+        // Squaring the jet retains b² + 2*z*q as the next coefficient.
+        // Factor the discarded square as (q*h²+e)*(2*b*h+q*h²+e).
+        let square_b = product(state.b.value,state.b.value)?
+        let q = state.q.twice(state.z)?.combine(square_b)?
+        let qh = upper_product(size_bound(state.q.value)?,reach)?
+        let residual = words::add(upper_product(qh,reach)?,state.e)?
+        let tail = upper_product(residual,words::add(twice_bound(bh)?,residual)?)?
+        // Differentiate the discarded square. Its half derivative is
+        // (q*h²+e)*b + (b*h+q*h²+e)*(2*q*h+f).
+        let t = words::add(bh,residual)?
+        let df = words::add(twice_bound(qh)?,state.f)?
+        let cross = words::add(upper_product(residual,m)?,upper_product(t,df)?)?
+        let defect = upper_product(words::single<Magnitude>(0,q.local),reach)?
+        let noise_z = upper_product(words::add(round_b,defect)?,reach)?
+        let noise_b = words::add(round_b,twice_bound(defect)?)?
+        (q,tail,cross,noise_z,noise_b)
+    } else {
+        let t = words::add(bh,state.e)?
+        let tail = upper_product(t,t)?
+        let cross = upper_product(t,words::add(m,state.f)?)?
+        (state.q,tail,cross,upper_product(round_b,reach)?,round_b)
+    }
+    let e = words::add(words::add(linear,tail)?,words::add(round_z,noise_z)?)?
+    let f = words::add(twice_bound(words::add(upper_product(l,state.f)?,cross)?)?,noise_b)?
+    let slope = if SECOND { words::add(size_bound(b.value)?,upper_product(size_bound(q.value)?,reach)?)? }
+        else { size_bound(b.value)? }
+    let radius = words::add(upper_product(slope,reach)?,e)?
     match classify_disk<Magnitude,LimbMul32>(z,radius)? {
-        Decision::Continue => Option::Some(Block { z, b, e, f }),
+        Decision::Continue => Option::Some(Block { z, b, q, e, f }),
         _ => Option::None,
     }
 }
@@ -312,18 +334,20 @@ fn write_radius(_ value: Magnitude) uses (log: mut Log) {
     for i in 0..4 { log_u64(value.at(i) as u64) }
 }
 
-// One shared linearization for the entire rounded square lattice.
+// One shared expansion for the entire rounded square lattice.
 // Return the last acceptable cut. A failed step ends the search, even
 // when a later iterate might fall back inside the escape circle.
 #[unsafe(export)]
 pub fn distance_plan(_ side: u32, _ budget: u32, _ zoom: u32,
     _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
-    _ orbit_bits: u32, _ slope_bits: u32,
+    _ orbit_bits: u32, _ slope_bits: u32, _ order: u32,
 ) -> u32 uses (log: mut Log) {
     let shift = grid_shift(side,zoom)
     assert(budget > 0 && budget <= 8192 && orbit_bits <= 96 && slope_bits <= 96)
     let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h) }
-    let (best,count) = plan(side,budget,zoom,shift,anchor,orbit_bits,slope_bits)
+    assert(order == 1 || order == 2)
+    let (best,count) = if order == 2 { plan<true>(side,budget,zoom,shift,anchor,orbit_bits,slope_bits) }
+        else { plan<false>(side,budget,zoom,shift,anchor,orbit_bits,slope_bits) }
     if count > 0 {
         let center = Complex { re: Real { value: best.z.re }, im: Real { value: best.z.im } }
         let slope = Complex { re: Real { value: best.b.value.re }, im: Real { value: best.b.value.im } }
@@ -331,16 +355,19 @@ pub fn distance_plan(_ side: u32, _ budget: u32, _ zoom: u32,
         slope.put()
         write_radius(best.e)
         write_radius(best.f)
+        let curvature = Complex { re: Real { value: best.q.value.re }, im: Real { value: best.q.value.im } }
+        curvature.put()
     }
     count
 }
 
 fn initial() -> Block {
     let zero = words::zero<Magnitude>()
-    Block { z: Z::zero(), b: Coefficient { value: Z::zero(), local: 0 }, e: zero, f: zero }
+    let nil = Coefficient { value: Z::zero(), local: 0 }
+    Block { z: Z::zero(), b: nil, q: nil, e: zero, f: zero }
 }
 
-fn plan(_ side: u32, _ budget: u32, _ zoom: u32, _ shift: u32, _ anchor: Complex,
+fn plan<const SECOND: bool>(_ side: u32, _ budget: u32, _ zoom: u32, _ shift: u32, _ anchor: Complex,
     _ orbit_bits: u32, _ slope_bits: u32,
 ) -> (Block,u32) {
     let reach = twice_bound(grid_component(side-1,side,zoom,shift).value.magnitude()).unwrap()
@@ -351,7 +378,7 @@ fn plan(_ side: u32, _ budget: u32, _ zoom: u32, _ shift: u32, _ anchor: Complex
     var count: u32 = 0
     var i: u32 = 0
     while i < budget {
-        block = match advance(block,anchor.fixed(),reach) {
+        block = match advance<SECOND>(block,anchor.fixed(),reach) {
             Option::Some(next) => next,
             Option::None => break,
         }
@@ -367,11 +394,16 @@ fn plan(_ side: u32, _ budget: u32, _ zoom: u32, _ shift: u32, _ anchor: Complex
 // Evaluate the linear prediction once and charge its own product tails.
 // Resume from the entire disk. Overlapping the bailout circle is a
 // request for an exact retry, even if the predicted center has escaped.
-fn resume(_ block: Block, _ count: u32, _ budget: u32, _ anchor: Z, _ h: Z) -> Option<u32> {
+fn resume<const SECOND: bool>(_ block: Block, _ count: u32, _ budget: u32, _ anchor: Z, _ h: Z) -> Option<u32> {
     let point = anchor.plus(h)?
-    let offset = product(block.b.value,h)?
+    let (linear,error) = if SECOND {
+        let p = product(block.q.value,h)?
+        let noise = upper_product(words::single<Magnitude>(0,p.local),size_bound(h)?)?
+        (block.b.value.plus(p.value)?,words::add(block.e,noise)?)
+    } else { (block.b.value,block.e) }
+    let offset = product(linear,h)?
     var z = block.z.plus(offset.value)?
-    var radius = words::add(block.e,words::single<Magnitude>(0,offset.local))?
+    var radius = words::add(error,words::single<Magnitude>(0,offset.local))?
     var k = count
     while k < budget {
         // The first approximate center can be just outside the circle
@@ -399,15 +431,18 @@ pub fn distance_batch(_ side: u32, _ budget: u32, _ zoom: u32,
     let shift = grid_shift(side,zoom)
     assert(budget > 0 && budget <= 8192 && orbit_bits <= 96 && slope_bits <= 96)
     let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h) }
-    assert(skip <= 1)
-    let (block,count) = if skip == 1 { plan(side,budget,zoom,shift,anchor,orbit_bits,slope_bits) }
+    assert(skip <= 2)
+    let (block,count) = if skip == 2 { plan<true>(side,budget,zoom,shift,anchor,orbit_bits,slope_bits) }
+        else if skip == 1 { plan<false>(side,budget,zoom,shift,anchor,orbit_bits,slope_bits) }
         else { (initial(),0) }
     for i in 0..64 {
         let j: u32 = i.downcast().unwrap()
         let x = (j%8)*(side-1)/7
         let y = (j/8)*(side-1)/7
         let delta = grid_delta(x+side*y,side,zoom,shift)
-        let result = match resume(block,count,budget,anchor.fixed(),delta.fixed()) {
+        let resumed = if skip == 2 { resume<true>(block,count,budget,anchor.fixed(),delta.fixed()) }
+            else { resume<false>(block,count,budget,anchor.fixed(),delta.fixed()) }
+        let result = match resumed {
             Option::Some(n) => n,
             Option::None => 0xffffffff,
         }

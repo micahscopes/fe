@@ -18,15 +18,17 @@ const max=(x,y)=>x>y?x:y
 const abs=x=>x<0n?-x:x
 const reference=new Map()
 let checked=0
-function verify(power,orbitBits,slopeBits){
+function verify(power,orbitBits,slopeBits,order=1){
     const args=[side,budget,zoomBits-power*2**23,...center,orbitBits,slopeBits]
     packet.length=0
     const start=performance.now()
-    const n=api.distance_plan(...args)
+    const n=api.distance_plan(...args,order)
     const ms=performance.now()-start
     assert.ok(n>0 && n<=budget)
-    assert.equal(packet.length,24)
+    assert.equal(packet.length,32)
     const [x,y,u,v]=[0,4,8,12].map(i=>word(i))
+    const cr=word(24),ci=word(28)
+    if(order===1)assert.equal(sq(cr,ci),0n)
     const e=word(16,false),f=word(20,false)
     assert.ok(e<<BigInt(orbitBits)<=one)
     assert.ok(f<<BigInt(slopeBits)<=max(abs(u),abs(v)))
@@ -35,7 +37,7 @@ function verify(power,orbitBits,slopeBits){
     assert.equal(packet.length,64)
     const direct=packet.slice()
     packet.length=0
-    assert.equal(api.distance_batch(...args,1),n)
+    assert.equal(api.distance_batch(...args,order),n)
     assert.equal(packet.length,64)
     let retry=0,baseline=0,extra=0
     for(let j=0;j<64;j++){
@@ -47,9 +49,11 @@ function verify(power,orbitBits,slopeBits){
             ;[r,s]=[((r*r-s*s)>>1024n)+a+p,((r*s)>>1023n)+b+q]
             assert.ok(sq(r,s)<=4n*one*one)
         }
-        const dr=(r-x)*one-(u*p-v*q),di=(s-y)*one-(v*p+u*q)
-        assert.ok(sq(dr,di)<=e*e*one*one,'orbit outside bound')
-        assert.ok(sq(dx-u,dy-v)<=f*f,'tangent outside bound')
+        const cp=cr*p-ci*q,cq=ci*p+cr*q
+        const dr=((r-x)*one-(u*p-v*q))*one-(cp*p-cq*q)
+        const di=((s-y)*one-(v*p+u*q))*one-(cp*q+cq*p)
+        assert.ok(sq(dr,di)<=(e*one*one)**2n,'orbit outside bound')
+        assert.ok(sq((dx-u)*one-2n*cp,(dy-v)*one-2n*cq)<=(f*one)**2n,'tangent outside bound')
         const key=power*64+j
         if(!reference.has(key))reference.set(key,escape(a+p,b+q,budget))
         const expected=reference.get(key)
@@ -62,7 +66,7 @@ function verify(power,orbitBits,slopeBits){
         else assert.equal(packet[j],expected)
         checked++
     }
-    console.log({power,orbitBits,slopeBits,n,ms:+ms.toFixed(2),baseline,retry,extra})
+    console.log(order,power,orbitBits,slopeBits,n,ms.toFixed(2),baseline,retry,extra)
     return {n,retry}
 }
 const base=verify(0,26,10)
@@ -71,13 +75,18 @@ const slope=verify(0,26,16)
 const deep=verify(8,26,10)
 assert.ok(strict.n<base.n && slope.n<base.n && deep.n>base.n)
 assert.ok(strict.retry<64)
+const curved=verify(0,40,10,2)
+assert.ok(curved.n>strict.n)
+verify(0,52,10,2)
+verify(8,40,10,2)
+verify(8,52,10,2)
 packet.length=0
 const outside=[1,64,zoomBits,...component(3n*one),...component(0n),26,10]
-assert.equal(api.distance_plan(...outside),0)
+assert.equal(api.distance_plan(...outside,1),0)
 assert.equal(packet.length,0)
 assert.equal(api.distance_batch(...outside,1),0)
 assert.deepEqual(packet,Array(64).fill(1))
-assert.throws(()=>api.distance_plan(...outside.slice(0,-1),97))
+assert.throws(()=>api.distance_plan(...outside.slice(0,-1),97,1))
 console.log({checked})
 
 // Include the actual cost of recomputing every unresolved result.
@@ -98,15 +107,15 @@ function run(power,bits,skip){
     return elapsed
 }
 for(const power of [0,8]){
-    const timings=[[],[],[]]
-    for(let k=0;k<6;k++)for(let j=0;j<3;j++){
-        const index=(j+k)%3
-        timings[index].push(run(power,index===2?40:26,Number(index!==0)))
+    const timings=[[],[],[],[],[]]
+    for(let k=0;k<5;k++)for(let j=0;j<5;j++){
+        const index=(j+k)%5
+        timings[index].push(run(power,[26,26,40,40,52][index],[0,1,1,2,2][index]))
     }
     const median=values=>{
         values.sort((a,b)=>a-b)
-        return Math.round((values[2]+values[3])*5)/10
+        return Math.round(values[2]*10)/10
     }
-    const [direct,loose,tight]=timings.map(median)
-    console.log({power,direct,loose,tight})
+    const [direct,loose,tight,second40,second52]=timings.map(median)
+    console.log({power,direct,loose,tight,second40,second52})
 }
