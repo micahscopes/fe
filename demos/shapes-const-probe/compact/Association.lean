@@ -105,4 +105,129 @@ theorem attained : Cost price 0 16 74185864 := by
   exact Cost.join (by decide : 0 < 14) (by decide : 14 < 16) d (pair 14)
 
 end Blocks
+
+-- For adjacent subtrees A,B,C, reassociation transfers just the
+-- A × C rectangle between the two prices. x and y are the low-digit
+-- weights of A and B, u and v the high-digit weights of B and C.
+-- Thus a minimum-priced gap can rotate to the root without increasing
+-- work. Repeating within each child gives the Cartesian decomposition.
+theorem rotate (x y u v a b : Nat) (cheaper : a ≤ b) :
+    x*(u+v)*a + y*v*b ≤ x*u*a + (x+y)*v*b := by
+  rw [Nat.mul_add x, Nat.add_mul x y, Nat.add_mul, Nat.add_mul]
+  rw [Nat.add_assoc]
+  exact Nat.add_le_add_left (Nat.add_le_add_right (Nat.mul_le_mul_left _ cheaper) _) _
+
+-- The concrete weights telescope. This covers arbitrary depths and
+-- nonnegative prices, without the separate opening bonus.
+def weighted (D i k j r : Nat) := (2^k-2^i)*(2^(D-k)-2^(D-j))*r
+
+theorem rotatePhase (D i k l j a b : Nat)
+    (hi : i < k) (hk : k < l) (hj : l < j) (cheap : a ≤ b) :
+    weighted D i k j a + weighted D k l j b ≤
+      weighted D i k l a + weighted D i l j b := by
+  have h1 : 2^i ≤ 2^k := Nat.pow_le_pow_right (by decide) (Nat.le_of_lt hi)
+  have h2 : 2^k ≤ 2^l := Nat.pow_le_pow_right (by decide) (Nat.le_of_lt hk)
+  have h3 : 2^(D-j) ≤ 2^(D-l) := Nat.pow_le_pow_right (by decide) (by omega)
+  have h4 : 2^(D-l) ≤ 2^(D-k) := Nat.pow_le_pow_right (by decide) (by omega)
+  have left : 2^l-2^i = (2^k-2^i)+(2^l-2^k) := by omega
+  have right : 2^(D-k)-2^(D-j) = (2^(D-k)-2^(D-l))+(2^(D-l)-2^(D-j)) := by omega
+  unfold weighted
+  rw [left, right]
+  exact rotate _ _ _ _ _ _ cheap
+
+-- Joint choice. The measurements are parameters of the model. A
+-- certificate consists of one interval potential per legal cover.
+namespace Joint
+
+def fee (start width : Nat) : Nat × Nat :=
+  match start, width with
+  | 0,1 => (21305062,0) | 0,2 => (24636250,0) | 0,7 => (85245709,122)
+  | 1,1 => (17263017,193) | 1,7 => (58437256,241) | 2,7 => (105234406,34)
+  | 7,1 => (20160438,0) | 7,2 => (43243438,76) | 7,7 => (72947975,150)
+  | 8,1 => (18711699,27) | 8,7 => (87994624,97) | 9,7 => (101543174,27)
+  | 14,1 => (19942125,0) | 14,2 => (42416966,81) | 15,1 => (19167854,6)
+  | _,_ => (0,0)
+
+def costs (pos : Nat) : List Nat → Nat × List Nat
+  | [] => (0, [])
+  | w::ws =>
+    let (b,r) := fee pos w
+    let (rest,rs) := costs (pos+w) ws
+    (b + rest + (if ws.isEmpty then 0 else 22542250), List.replicate w r ++ rs)
+
+def price (ws : List Nat) (i k j : Nat) : Nat :=
+  (2^k - 2^i) * (2^(16-k) - 2^(16-j)) * (costs 0 ws).2[k]! +
+    (if ws.head? = some 2 ∧ k = 1 ∧ j ≠ 2 then 23849750 else 0)
+
+def paths : Nat → List (List Nat)
+  | 0 => [[]]
+  | n+1 => [1,2,7].flatMap fun w => (paths n).map (w :: ·)
+
+def legal (visible : Bool) :=
+  (paths 4 ++ paths 3).filter fun ws =>
+    ws.sum == 16 && (!visible || ws.head? == some 1)
+
+def read (t : Array Nat) (i j : Nat) := t[17*i+j]!
+
+-- Construction is outside the trusted argument. Check each inequality
+-- again, independently of how the potential was obtained.
+def table (ws : List Nat) : Array Nat := Id.run do
+  let mut t := Array.replicate 289 0
+  for span in [2:17] do
+    for i in [0:17-span] do
+      let j := i+span
+      let mut best := 2^64
+      for k in [i+1:j] do
+        best := min best (read t i k + read t k j + price ws i k j)
+      t := t.set! (17*i+j) best
+  return t
+
+def target (v : Bool) := if v then 322139168 else 289934133
+
+def valid (v : Bool) (ws : List Nat) (t : Array Nat) : Bool :=
+  decide ((∀ i : Fin 16, read t i (i.val+1) = 0) ∧
+    (∀ i k j : Fin 17, i < k → k < j →
+      read t i j ≤ read t i k + read t k j + price ws i k j) ∧
+    target v ≤ (costs 0 ws).1 + read t 0 16)
+
+private theorem checked : ∀ v : Bool, (legal v).all (fun ws => valid v ws (table ws)) = true := by
+  native_decide
+
+theorem optimal {v : Bool} {ws : List Nat} {n : Nat} (legalPath : ws ∈ legal v)
+    (t : Cost (price ws) 0 16 n) : target v ≤ (costs 0 ws).1 + n := by
+  have cert : valid v ws (table ws) = true := List.all_eq_true.mp (checked v) ws legalPath
+  unfold valid at cert
+  obtain ⟨leaf,join,lower⟩ := of_decide_eq_true cert
+  exact Nat.le_trans lower (Nat.add_le_add (Nat.le_refl _) (bound leaf join t (by decide)))
+
+-- Right-associated runs used in PrivateShape and PublishedShape.
+def runPrice (ws : List Nat) (i : Nat) : Nat → Nat
+  | 0 => 0
+  | n+1 => 0 + runPrice ws (i+1) n + price ws i (i+1) (i+n+2)
+
+theorem chain (ws : List Nat) (i n : Nat) :
+    Cost (price ws) i (i+n+1) (runPrice ws i n) := by
+  induction n generalizing i with
+  | zero => exact .leaf i
+  | succ n ih =>
+    have r := ih (i+1)
+    rw [show i+1+n+1 = i+n+2 by omega] at r
+    exact Cost.join (by omega : i < i+1) (by omega : i+1 < i+n+2) (.leaf i) r
+
+theorem hidden :
+    [2,7,7] ∈ legal false ∧ ∃ n, Cost (price [2,7,7]) 0 16 n ∧
+    (costs 0 [2,7,7]).1 + n = target false := by
+  let ws := [2,7,7]
+  have h := Cost.join (by decide : 0 < 2) (by decide : 2 < 9) (chain ws 0 1) (chain ws 2 6)
+  have r := Cost.join (by decide : 0 < 9) (by decide : 9 < 16) h (chain ws 9 6)
+  exact ⟨by native_decide, _, r, by decide⟩
+
+theorem published :
+    [1,7,1,7] ∈ legal true ∧ ∃ n, Cost (price [1,7,1,7]) 0 16 n ∧
+    (costs 0 [1,7,1,7]).1 + n = target true := by
+  let ws := [1,7,1,7]
+  have r := Cost.join (by decide : 0 < 8) (by decide : 8 < 16) (chain ws 0 7) (chain ws 8 7)
+  exact ⟨by native_decide, _, r, by decide⟩
+
+end Joint
 end Association

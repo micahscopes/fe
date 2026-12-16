@@ -5,7 +5,7 @@ from statistics import mean, median
 import sys
 
 
-def counts(shape, lanes=1, enumerate_slots=False):
+def counts(shape, lanes=1, enumerate_slots=False, per_layer=False):
     # Independent tree recursion. Count all copies of a join with nonzero
     # local digits. A leaf has no twiddles. Element zero is the first layer.
     def visit(n, start=0):
@@ -56,6 +56,8 @@ def counts(shape, lanes=1, enumerate_slots=False):
             count += (2**left if start < low else 2**left-1)*2**(16-n)
         return visit(left, start) + [count] + visit(right, start+left)
     layers = [0] + visit(16)
+    if per_layer:
+        return layers
     return [sum(layers[i:i+2]) for i in range(0, 16, 2)]
 
 

@@ -657,13 +657,34 @@ fn association_blocks() {
     let diags = db.run_on_ingot(ingot);
     assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
     let mut unique = std::collections::BTreeSet::new();
-    for i in 0..8 {
-        let name = format!("block{i}");
+    let fixtures = (0..8).map(|i| (format!("block{i}"), format!("tile{i}"), None));
+    let choices = [
+        ("joint_private".to_string(), "private_round".to_string(), Some(62)),
+        ("joint_visible".to_string(), "visible_round".to_string(), Some(221)),
+    ];
+    for (name, round_name, expected) in fixtures.chain(choices) {
         let entry = find_func(&db, ingot.root_mod(&db), &name).unwrap();
         let stage = lower_function(&db, entry).unwrap_or_else(|d| panic!("{name}: {d}"));
         let (wgsl, _) = wgsl_roundtrip(&stage.module);
+        if let Some(word) = expected {
+            let mut state = StageState {
+                buffers: BTreeMap::from([
+                    (0, vec![0]),
+                    (1, vec![POISON; 65539]),
+                    (2, vec![0xfffffff6]),
+                ]),
+                global_x: 0,
+            };
+            assert_eq!(run_dispatch(&stage.module, stage.root, &mut state, 1).unwrap(), Dispatch::Completed);
+            assert_eq!(state.buffers[&1][65537..], [word, POISON]);
+        }
+        let round = find_func(&db, ingot.root_mod(&db), &round_name).unwrap();
+        let tile = fe_gpu::lower::lower_striped_exchange(&db, round, 16, 4, 256).unwrap();
+        common::naga_roundtrip(&tile).unwrap();
+        assert!(!tile.contains("array<array<u32, 16>"), "unfolded masks in {name}");
         if let Some(dir) = common::out_dir() {
             std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{round_name}.wgsl")), &tile).unwrap();
             std::fs::write(dir.join(format!("{name}.wgsl")), &wgsl).unwrap();
         }
         assert!(!wgsl.contains("array<array<Layer"), "unfolded table in {name}");

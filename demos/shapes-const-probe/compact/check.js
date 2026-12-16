@@ -114,11 +114,11 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
             const tiles=layout==='cached4'?4:layout==='cached2'?2:1
             const cooperative=cached || name.startsWith('digit@')
             const tileSource=typeof digitShader==='string' ? (cached?null:digitShader) :
-                digitShader?.[plan||pair?'cached':cached?layout:'digit']
+                digitShader?.byName?.[name] ?? digitShader?.[plan||pair?'cached':cached?layout:'digit']
             const calibration=!!plan || cached && /^s[1247]+$/.test(mode)
-            if(cooperative && (!resident || !tileSource || n!==65536 || (!calibration && !['measured','exposed'].includes(mode))))
+            if(cooperative && (!resident || !tileSource || n!==65536 || (!calibration && !['measured','exposed','joint'].includes(mode))))
                 throw Error('invalid exchange profile')
-            const interval=!plan && (mode==='exposed'||mode==='measured'||mode==='sensitivity')
+            const interval=!plan && (mode==='joint'||mode==='exposed'||mode==='measured'||mode==='sensitivity')
             let sequence=plan?plan.steps.map(s=>s.width):!interval&&mode?.startsWith('s') ? [...mode.slice(1)].map(Number) : null
             if(sequence && (!resident || sequence.some(x=>![1,2,4].includes(x) && !(calibration && x===7)) ||
                 sequence.reduce((x,y)=>x+y,0)!==depth)) throw Error('invalid segmentation')
@@ -128,7 +128,7 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
             if(name.includes('@')) {
                 layer=buffer(bytes+(auto||sequence||cut>1?4:0),U.STORAGE|U.COPY_SRC|U.COPY_DST)
                 const t=performance.now()
-                const opcode=plan?0xffffffff:cooperative&&!calibration?(mode==='exposed'?0xfffffff7:0xfffffff8):mode==='exposed'?0xfffffff9:mode==='measured'?0xfffffffb:mode==='sensitivity'?0xfffffffa:mode==='gpu'?0xfffffffe:mode==='host'?0xfffffffd:0xffffffff
+                const opcode=mode==='joint'?0xfffffff6:plan?0xffffffff:cooperative&&!calibration?(mode==='exposed'?0xfffffff7:0xfffffff8):mode==='exposed'?0xfffffff9:mode==='measured'?0xfffffffb:mode==='sensitivity'?0xfffffffa:mode==='gpu'?0xfffffffe:mode==='host'?0xfffffffd:0xffffffff
                 device.queue.writeBuffer(command,0,new Uint32Array([opcode]))
                 const enc=device.createCommandEncoder()
                 enc.clearBuffer(status)
@@ -165,7 +165,7 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                         word>>>=2
                     }
                     if(total!==depth) throw Error('incomplete schedule')
-                    if(mode==='exposed' && (!resident || sequence[0]!==1)) throw Error('missing first publication')
+                    if((mode==='exposed'||name.endsWith('@exposed')) && (!resident || sequence[0]!==1)) throw Error('missing first publication')
                     log.setup[name].steps=sequence
                 } else if(auto) {
                     const radix=new Uint32Array(mapped,20,1)[0]
@@ -444,4 +444,52 @@ async function compareBlocks(shaders, reverse=false) {
         return [name+'@s22222222',shaders[name]]
     }))
     return {...await check(programs,65536,24,false,true), reverse}
+}
+
+// Fixed covers isolate association, while each entry uses its own masks
+// for the cooperative passes. The caller can also mix covers and readers.
+async function compareJoint(entries, repeats=12, reverse=false) {
+    const shaders={}, byName={}
+    for(const {label,kernel,tile,cover,visible} of reverse?[...entries].reverse():entries) {
+        if(!kernel || !tile?.includes('@workgroup_size(256)') || label.includes('@') ||
+            !/^[127]+$/.test(cover) || (visible && !cover.startsWith('1')))
+            throw Error('invalid joint entry '+label)
+        const name='cached4@s'+cover+'@'+label+(visible?'@exposed':'')
+        if(name in shaders) throw Error('duplicate joint entry')
+        shaders[name]=kernel
+        byName[name]=tile
+    }
+    const result=await check(shaders,65536,repeats,false,true,null,{byName})
+    return {...result,reverse}
+}
+
+async function calibrateJoint(shaders, cover, reverse=false) {
+    return compareJoint(Array.from({length:8},(_,i)=>({
+        label:'block'+i,kernel:shaders['block'+i],tile:shaders['tile'+i],cover,
+        visible:cover.startsWith('1')
+    })),12,reverse)
+}
+
+// The joint entry returns its own packed schedule during table setup.
+// Cross the two shapes with the old and new schedules, checking the
+// independent reference on all four combinations. The explicit cover
+// is a control supplied by joint_report.py, never used by the winner.
+async function validateJoint(shaders, visible, control, reverse=false) {
+    const bush = [shaders.b65536, shaders.cached4]
+    const selected = visible ? [shaders.joint_visible, shaders.visible_round]
+        : [shaders.joint_private, shaders.private_round]
+    const original = visible ? 'exposed' : 'measured'
+    const entries = [['baseline',bush,original],['cover',bush,'s'+control],
+                     ['shape',selected,original],['both',selected,'joint']]
+    const programs={}, byName={}
+    for(const [label,[kernel,tile],mode] of reverse?entries.reverse():entries) {
+        if(!kernel || !tile?.includes('@workgroup_size(256)')) throw Error(label)
+        const name='cached4@'+mode+'@'+label+(visible?'@exposed':'')
+        programs[name]=kernel
+        byName[name]=tile
+    }
+    const result=await check(programs,65536,36,false,true,null,{byName})
+    const setup=Object.entries(result.setup).find(([key])=>key.startsWith('cached4@joint@'))[1]
+    if(setup.steps.join('')!==control) throw Error('schedule mismatch')
+    return {...result,reverse,visible}
 }

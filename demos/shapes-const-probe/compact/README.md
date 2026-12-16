@@ -165,6 +165,35 @@ A replay with just these three entries and 60 warm rounds gave 368.35 / 368.47 �
 
 The native basis test checks the phase relation, final coefficients and a distinguishing intermediate. The browser uses direct sums with the residual phase and compares every slot at each completed cut. The shader takes only the projected layer table and scalar schedule. CTFE work scores use u64 and stay on the host.
 
+### Joint association and cooperative fusion
+
+For this experiment a pass owns one, two or seven binary layers. Seven uses four 128-point tiles per workgroup. With at most four passes there are nine covers of sixteen layers. Requiring a first-layer snapshot leaves three. That layer has no phase, so every tree supplies the same values. A reader at a later boundary would also constrain the tree.
+
+Fe enumerates legal covers with `parallel_plan::frontier::covers`. Each sets an intercept and a price per nonidentity phase for each of its intervals. Only an opening of width two can claim the specialized pair price. `joint_candidate` solves a new association problem for each cover. The private shader and the cooperative round derive their layer descriptors and bit masks from the same selected tree. The setup command 0xfffffff6 on these two experimental entries returns the packed cover via the existing setup buffer.
+
+**Why the association search is linear.** A split k of leaves [i,j) has (2^k − 2^i)(2^(16−k) − 2^(16−j)) nonidentity phases. Expand the product. Each pair of leaves p < q contributes weight 2^p × 2^(15−q) at its unique separating split. That split must lie in (p,q]. The min-Cartesian tree on the gap prices puts a cheapest gap in that interval at the pair's least common ancestor. It achieves all pairwise lower bounds at once. A monotone stack builds the tree in one pass, keeping earlier gaps on ties.
+
+The opening specialization adds one exception. Compare the unconstrained optimum, paying the penalty if necessary, with the best tree in which leaves zero and one are siblings. Giving gap one a key above every other key forces those siblings while leaving the other pairs free to choose the cheapest remaining gap. Charge the true price for the forced pair. Neither shortcut assumes that the general cubic solver works within a combined CTFE budget. Nine cubic searches together exceeded that budget here. Native tests compare both algorithms on all nine covers, plus 256 small pricing cases. The library checks every separating gap for 243 six-leaf profiles.
+
+Lean checks the local rotation inequality for arbitrary depths. For this device profile it independently enumerates the covers and checks interval lower bounds for every allowed split, plus witnesses attaining both optima. The prices, geometry and reader contract are inputs. This proves optimality in the model and leaves physical performance to measurement.
+
+**Replay.** Export shaders for the three Rust tests `association_blocks`, `compact_ntt` and `cooperative_tile` with the same FE_GPU_OUT_DIR. Load check.js on a secure WebGPU page with timestamps. Key the WGSL strings by file stem. The original and reversed orders use suffixes f and r. Save each returned object as JSON under the indicated name.
+
+1. Call `calibrateJoint(shaders, cover, reverse)` for each cover in 277, 1177, 727, 1717, 7117, 7171, 1771, 7711, 772 as a string. Reverse the list on the second sweep. Save joint-277f.json etc. Eight block shapes train each pass. The report pools identical intervals, fits nonnegative slopes and uses the median inter-pass gap from runs without publication. Snapshot copy time is common to mandatory publication and omitted from ranking.
+2. Run `python3 -B joint_report.py LOGS` to regenerate the prices and independent cubic optimum. The checked-in calibration selects 277 for final-only (289934133 ps) and 1717 for a snapshot (322139168 ps).
+3. Run `validateJoint(shaders, visible, control, reverse)` for each order and visibility, using the corresponding control string from step 2. Save joint-privatef.json, joint-publishf.json and the r counterparts. Validation reads the selected cover from Fe. Run `python3 -B joint_report.py LOGS --validate`, `python3 -B joint_access.py LOGS SHADERS` and `lean Association.lean`. The access check expects the exported WGSL strings in their original files.
+
+**Slab Chromium, AMD RDNA 3.** All 1,872 calibration and 592 validation transforms matched the BigInt reference, including intermediate coefficients when requested. Warm medians below use 36 rounds per order. Both selectors chose the same pass widths. Replaying one choice at a time isolates the loss to association.
+
+| Reader | Shape | GPU µs | Span µs | Wall ms |
+|---|---|---|---|---|
+| Final | Bush | 243.32 / 243.22 | 280.45 / 280.47 | 4.15 / 4.25 |
+| Final | Joint | 266.56 / 269.33 | 303.47 / 306.42 | 4.00 / 4.20 |
+| First and final | Bush | 273.19 / 271.15 | 354.32 / 348.39 | 3.90 / 3.75 |
+| First and final | Joint | 290.22 / 289.70 | 370.96 / 368.89 | 4.00 / 3.55 |
+
+For the snapshot path the two trees had exactly 196,864 nonidentity phases in each cooperative pass. On the first pass the selected tree touched fewer distinct table words within groups of 32 invocations, yet required 10,240 groups with a nonidentity operand against 7,680. An exploratory fit with active groups reduced mean absolute error from 4.75 to 2.62 µs over eight observations. The final private exchange still missed by 14.33 µs. These counts model the emitted address pattern. No hardware counters were collected. Keep the bush default. A group-sensitive price needs its own optimization argument because the charge can depend on the whole local interval.
+
 ### Cooperative exchange experiment
 
 Run the compact native tests including `tile_round_contract` and the GPU
