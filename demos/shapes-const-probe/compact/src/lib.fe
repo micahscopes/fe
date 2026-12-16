@@ -2733,3 +2733,64 @@ pub fn exchange_partner(_ step: u32) -> u32 {
     assert(step < 7)
     PARTNERS[step as usize].downcast_truncate()
 }
+
+// Independent physical cost indicator. Count aligned 32-byte sectors
+// touched by one load of 32 words, assuming an aligned base. This
+// measures address spread, not issued transactions or elapsed time.
+const fn sectors(_ columns: [usize; 5]) -> usize {
+    var seen: [usize; 32] = [0; 32]
+    var count: usize = 0
+    var i: usize = 0
+    while i < 32 {
+        let sector = structure::exchange::apply_bits<5>(columns, i)/8
+        var j: usize = 0
+        while j < count && seen[j] != sector { j += 1 }
+        if j == count {
+            seen[count] = sector
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+const fn load_columns(_ tiles: usize) -> [usize; 5] {
+    assert(tiles == 1 || tiles == 2 || tiles == 4 || tiles == 8)
+    var columns: [usize; 5] = [0; 5]
+    var d: usize = 0
+    while d < 5 {
+        let p: usize = 1 << d
+        columns[d] = p%tiles + (p/tiles)*32768
+        d += 1
+    }
+    columns
+}
+
+static_assert(sectors(load_columns(1)) == 32 && sectors(load_columns(4)) == 8)
+
+#[test]
+fn bit_layout_laws() {
+    // Consecutive logical reads compose backwards as index functions.
+    var cumulative = structure::exchange::identity<128>()
+    var columns: [usize; 7] = [1,2,4,8,16,32,64]
+    for d in 0..7 {
+        let route = structure::exchange::butterfly_route<128>(d)
+        var basis: [usize; 7] = [0; 7]
+        for i in 0..7 { basis[i] = route[1 << i] }
+        assert(structure::exchange::agrees_bits<7,128>(basis, route))
+        columns = structure::exchange::then_bits<7,7>(basis, columns)
+        cumulative = structure::exchange::compose<128>(cumulative, route)
+        assert(structure::exchange::agrees_bits<7,128>(columns, cumulative))
+    }
+    var bad = cumulative
+    bad[3] = bad[3] ^ 1
+    assert(!structure::exchange::agrees_bits<7,128>(columns, bad))
+    for d in 0..4 {
+        let tiles: usize = 1 << d
+        let load = load_columns(tiles)
+        for i in 0..32 {
+            assert(structure::exchange::apply_bits<5>(load, i) == i%tiles+(i/tiles)*32768)
+        }
+        assert(sectors(load) == 32/tiles)
+    }
+}

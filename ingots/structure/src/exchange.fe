@@ -169,3 +169,44 @@ pub const fn paired_mask<const N: usize>(_ reads: [usize; N]) -> usize {
     }
     mask
 }
+
+/// A binary linear map is determined by its images of the input bits.
+/// Columns can mix bits or drop them. Bijectivity is a separate layout law.
+pub const fn apply_bits<const D: usize>(_ columns: [usize; D], _ x: usize) -> usize {
+    var y: usize = 0
+    var bits = x
+    var i: usize = 0
+    while i < D {
+        if bits%2 != 0 { y = y ^ columns[i] }
+        bits = bits >> 1
+        i += 1
+    }
+    assert(bits == 0)
+    y
+}
+
+/// Apply first and then second, with no intermediate table.
+pub const fn then_bits<const D: usize, const E: usize>(
+    _ first: [usize; D], _ second: [usize; E],
+) -> [usize; D] {
+    var out: [usize; D] = [0; D]
+    var i: usize = 0
+    while i < D {
+        out[i] = apply_bits<E>(second, first[i])
+        i += 1
+    }
+    out
+}
+
+/// A basis sample alone cannot certify an arbitrary route.
+pub const fn agrees_bits<const D: usize, const N: usize>(
+    _ columns: [usize; D], _ table: [usize; N],
+) -> bool {
+    if D >= 32 || N != (1 << D) { return false }
+    var i: usize = 0
+    while i < N {
+        if apply_bits<D>(columns, i) != table[i] { return false }
+        i += 1
+    }
+    true
+}
