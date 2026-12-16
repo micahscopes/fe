@@ -739,3 +739,48 @@ writes in 86 submissions. checkRefusal counts writes before rejecting
 wrong roles, duplicates, omissions, offsets and vector identities. The
 Node certificate checks each Wasm upload list against the recorded
 schedule. Lean checks the schedule and register trace separately.
+
+### Four-million-point placement sweep
+
+The RTX 5090 profile now compares whole-path observations for private
+22-layer transforms. INTERVAL22 retains the earlier additive fallback.
+The candidate set includes all 40 schedules of at most five passes with
+widths 1, 2, 4 or 7 and the six permutations of the previous private
+control. This is a bounded search. It makes no optimality claim for
+longer paths, other devices or intermediate publications.
+
+Build resident.rs as above. Run the following modes with the same
+shader directory. Save stdout and stderr as MODE.log and MODE.err,
+then run `python3 sweep22.py DIRECTORY --fe` to regenerate OBSERVED22.
+Prices are nanoseconds from both sweep orders. Fe validates the packed
+widths and total depth, then picks the lowest nonzero price.
+
+```sh
+resident SHADERS sweep22 poll
+resident SHADERS sweep22-reverse poll
+```
+
+For the three fastest paths, rotate each into every position in fresh
+runs. The commands below use the original sweep ranking. Capture as
+hold22-1 through hold22-3 and check with `sweep22.py DIRECTORY --holdout`.
+
+```sh
+resident SHADERS sweep22 poll 244444,27724,7744
+resident SHADERS sweep22 poll 27724,7744,244444
+resident SHADERS sweep22 poll 7744,244444,27724
+```
+
+Each digit denotes one pass width. Medians exclude setup and warmup.
+
+| Path | Sweep GPU µs (20) | Holdout GPU µs (30) | Holdout host ms |
+|---|---:|---:|---:|
+| 27724 | 444.592 | 431.296 | 4.932 |
+| 244444 | 450.656 | 437.376 | 4.978 |
+| 7744 | 456.528 | 447.680 | 4.924 |
+
+After rebuilding the shader, native and native-reverse returned the
+selected five-pass path and verified dense outputs. Pooled medians over
+20 timed trials were 431.296 µs GPU and 4.924 ms host. Matching sppark
+NN runs measured 62.272 µs GPU and 6.903 ms host. Host paths differ in
+transfer, synchronization and validation. The 1.4% GPU improvement over
+the previous path in the holdout does not establish a host improvement.

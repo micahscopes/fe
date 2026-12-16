@@ -1,6 +1,35 @@
 // Native timing fixture for Fe-generated WGSL. Each pass gets its own fault word.
 use std::time::Instant;
 use wgpu::*;
+// Independent exhaustive oracle for short 22-layer schedules.
+// Also include each permutation of the six-pass private control.
+fn sweep22() -> Vec<Vec<u32>> {
+    fn extend(left: u32, prefix: &mut Vec<u32>, paths: &mut Vec<Vec<u32>>) {
+        if left == 0 {
+            paths.push(prefix.clone());
+            return;
+        }
+        if left > 7 * (5 - prefix.len() as u32) {
+            return;
+        }
+        for width in [1, 2, 4, 7] {
+            if width <= left {
+                prefix.push(width);
+                extend(left - width, prefix, paths);
+                prefix.pop();
+            }
+        }
+    }
+    let mut paths = Vec::new();
+    extend(22, &mut Vec::new(), &mut paths);
+    for i in 0..6 {
+        let mut path = vec![4; 6];
+        path[i] = 2;
+        paths.push(path);
+    }
+    paths
+}
+
 fn main() {
     let dir = std::env::args().nth(1).unwrap();
     let wide = std::env::args().nth(2).as_deref() == Some("wide");
@@ -17,8 +46,12 @@ fn main() {
             .map(|s| s.parse::<usize>().unwrap())
     };
     let shapes = trial.is_some() || matches!(mode.as_str(), "shapes" | "price-shapes");
-    let native = winner || shapes || matches!(mode.as_str(), "native" | "native-reverse");
-    let reverse = matches!(mode.as_str(), "cooperative-reverse" | "native-reverse");
+    let sweep = matches!(mode.as_str(), "sweep22" | "sweep22-reverse");
+    let native = sweep || winner || shapes || matches!(mode.as_str(), "native" | "native-reverse");
+    let reverse = matches!(
+        mode.as_str(),
+        "cooperative-reverse" | "native-reverse" | "sweep22-reverse"
+    );
     let calibrate = matches!(mode.as_str(), "calibrate" | "price-shapes");
     let cooperative =
         native || calibrate || reverse || std::env::args().nth(2).as_deref() == Some("cooperative");
@@ -53,6 +86,9 @@ fn main() {
         entries[1..4].rotate_left(index % 3);
     }
     for (name, n) in entries {
+        if sweep && n != 1 << 22 {
+            continue;
+        }
         if winner != (name == "win65536") {
             continue;
         }
@@ -263,12 +299,29 @@ fn main() {
         for width in [1u32, 2, 4] {
             q.write_buffer(&radices, 4 * width as u64, &(1u32 << width).to_le_bytes());
         }
+        if sweep {
+            cuts = sweep22();
+            // A comma-separated holdout order must be drawn from the audited set.
+            if let Some(requested) = std::env::args().nth(4) {
+                cuts = requested
+                    .split(',')
+                    .map(|label| {
+                        cuts.iter()
+                            .find(|path| {
+                                path.iter().map(u32::to_string).collect::<String>() == label
+                            })
+                            .expect("unknown sweep path")
+                            .clone()
+                    })
+                    .collect();
+            }
+        }
         if reverse {
             cuts.reverse();
         }
         for steps in cuts {
             let passes = steps.len() as u32;
-            let label = if trial.is_some() {
+            let label = if sweep || trial.is_some() {
                 steps.iter().fold(0, |acc, width| 10 * acc + width)
             } else {
                 steps.iter().copied().max().unwrap()
