@@ -5,6 +5,40 @@
 use core::num::IntDowncast
 use core::Copy
 
+/// A measured zero denotes missing data. Derived work may genuinely be free.
+pub struct Score { pub feasible: bool, pub work: u64 }
+impl Copy for Score {}
+pub const fn measured_offer(_ ns: u32) -> Score {
+    Score { feasible: ns != 0, work: ns as u64 }
+}
+
+/// First feasible minimum. Returning count leaves the fallback to the caller.
+pub const fn cheapest<F: Fn(usize) -> Score>(_ count: usize, _ price: F) -> usize uses F::E {
+    var best = count
+    var cost: u64 = 0
+    var i: usize = 0
+    while i < count {
+        let candidate = price(i)
+        if candidate.feasible && (best == count || candidate.work < cost) {
+            cost = candidate.work
+            best = i
+        }
+        i += 1
+    }
+    best
+}
+
+#[test]
+fn offer_laws() {
+    let free = Score { feasible: true, work: 0 }
+    let expensive = Score { feasible: true, work: 4294967297 }
+    let rows = [measured_offer(0), expensive, measured_offer(2), free, free]
+    assert(cheapest(0, |i: usize| { rows[i] }) == 0)
+    assert(cheapest(1, |i: usize| { rows[i] }) == 1)
+    assert(cheapest(3, |i: usize| { rows[i] }) == 2)
+    assert(cheapest(5, |i: usize| { rows[i] }) == 3)
+}
+
 pub const fn bit_in_word(_ byte: u32) -> u32 {
     (byte % 4) * 8
 }
