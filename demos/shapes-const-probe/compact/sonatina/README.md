@@ -44,3 +44,28 @@ secure WebGPU context. Each backend must match the same 65537 pairs
 of exact BigInt results, including all combinations of seven boundary
 words and a partial last workgroup. The oracle computes the modular
 product using the inverse Montgomery scale independently of limb code.
+
+## Full sixteen-point transform
+
+The nt_bush record function uses the library FFT on Bush<2> and the
+canonical BabyBear root. Its two operands hold the first and second
+eight input words. The result is a record of sixteen natural-order bins.
+The scalar frequency export exists solely for the Wasm comparison.
+
+```sh
+fe build transform --backend wasm --emit ir,wasm -O 2 --out-dir "$OUT"
+node --input-type=module - "$OUT" <<'JS'
+import {readFileSync} from 'node:fs'
+import {checkWasm} from './check-transform.mjs'
+console.log(await checkWasm(readFileSync(process.argv[2]+'/sona_transform.wasm')))
+JS
+"$EMIT_RECORD" "$OUT/sona_transform.wasm.sona" "$OUT/transform.wgsl" nt_bush
+```
+
+The Wasm check compares 4112 bins to direct BigInt sums, including
+all impulses, zero, boundary words and 238 dense vectors. The GPU
+acceptance check is checkGpu in check-transform.mjs on the same inputs.
+The optimized portable IR retains 33 calls to host_revert on this
+compiler revision. Shader emission must preserve observable faults or
+prove them unreachable. A successful Wasm run alone cannot justify
+dropping the calls.

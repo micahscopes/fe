@@ -1,0 +1,33 @@
+use structure::{BabyBear31, LimbMul32, Field, Fft, Bush, from_array, to_array}
+use structure::field32::babybear_root
+
+type K = BabyBear31<LimbMul32>
+pub struct Half { pub words: [u32; 8] }
+pub struct Spectrum { pub words: [u32; 16] }
+
+// The two halves are consecutive in natural order. Only the record
+// boundary knows the storage ABI. The transform works on the bush.
+#[inline(never)]
+pub fn nt_bush(_ left: own Half, _ right: own Half) -> Spectrum {
+    var xs = [K::zero(); 16]
+    for i in 0..8 {
+        xs[i] = K::from_rep(left.words[i])
+        xs[i+8] = K::from_rep(right.words[i])
+    }
+    let x = from_array<Bush<2>, K, 16>(xs)
+    let y = x.fft(K::from_rep(babybear_root<16>()))
+    let ys = to_array<Bush<2>, K, 16>(y)
+    var words: [u32; 16] = [0; 16]
+    for i in 0..16 { words[i] = ys[i].to_rep() }
+    Spectrum { words }
+}
+
+#[unsafe(export)]
+pub fn frequency(
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
+    _ i: u32, _ j: u32, _ k: u32, _ l: u32, _ m: u32, _ n: u32, _ o: u32, _ p: u32,
+    _ bin: u32,
+) -> u32 {
+    let spectrum = nt_bush(Half { words: [a,b,c,d,e,f,g,h] }, Half { words: [i,j,k,l,m,n,o,p] })
+    spectrum.words[(bin & 15) as usize]
+}
