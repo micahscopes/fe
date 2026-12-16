@@ -5,8 +5,15 @@ import vm from 'node:vm'
 const reference=vm.runInNewContext(readFileSync(new URL('check.js',import.meta.url),'utf8')+'\nreference')
 const [file,receipt]=process.argv.slice(2)
 const {setup:profiles,traces}=JSON.parse(readFileSync(receipt))
-let log=[]
+let log=[], received, accept=true
 const {instance:{exports:fe}}=await WebAssembly.instantiate(readFileSync(file),{env:{
+    receive_input(vector,address,count){
+        assert.equal(received,undefined)
+        assert.equal(count,65536)
+        assert.equal(address&3,0)
+        received={vector,input:new Uint32Array(fe.memory.buffer,address>>>0,count).slice()}
+        return +accept
+    },
     sys_wasm_log_u64:x=>log.push(Number(x)), __fe_revert(){throw Error('Fe trap')}
 }})
 const tiles=fe.web_tiles()
@@ -49,9 +56,18 @@ for(const [entry,key] of Object.entries({cached_private:'cached@measured',cached
 }
 for(let vector=0;vector<3;vector++){
     log=[]
+    received=undefined
     const n=fe.browser_input(vector)
-    assert.equal(log.length,n)
-    const input=Uint32Array.from(log)
+    assert.equal(n,65536)
+    assert.equal(log.length,0)
+    assert.equal(received.vector,vector)
+    const {input}=received
+    let power=1
+    for(let j=0;j<n;j++){
+        const expected=vector===0?+(j===1):vector===1?1+ +(j===n-1):power
+        assert.equal(input[j],expected)
+        power=power*2%2013265921
+    }
     const snapshot=new Uint32Array(n)
     for(let i=0;i<n/2;i++){
         const a=input[i],b=input[i+n/2],p=2013265921
@@ -69,6 +85,24 @@ for(let vector=0;vector<3;vector++){
     }
     console.log('vector',vector,'verified')
 }
+
+received=undefined
+for(const v of [-1,3]){
+    assert.equal(fe.browser_input(v)>>>0,0xffffffff)
+    assert.equal(received,undefined)
+}
+// Alternate accepted and refused calls without a host arena rewind.
+// A dropped vector must release its allocation on either return path.
+const high=fe.arena_mark()
+for(let i=0;i<32;i++){
+    received=undefined
+    accept=i%2===0
+    assert.equal(fe.browser_input(i%3)>>>0,accept?65536:0xffffffff)
+    assert.equal(received.vector,i%3)
+    assert.equal(fe.arena_mark(),high)
+}
+assert.equal(log.length,0)
+console.log('input lifetime verified')
 
 if(process.argv.includes('--exhaustive')){
     const checkGraph=vm.runInNewContext(readFileSync(new URL('check-graph.js',import.meta.url),'utf8')+'\ncheckGraph')

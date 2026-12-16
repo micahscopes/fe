@@ -15,7 +15,7 @@ const gapNs=Number(source.match(/const BROWSER_GAP: u32 = ([0-9]+)/)[1])
 assert.deepEqual(layouts.map(row=>row.length),[10,10,10])
 const {setup,traces}=JSON.parse(raw)
 let log=[]
-const {instance:{exports:fe}}=await WebAssembly.instantiate(bytes,{env:{
+const {instance:{exports:fe}}=await WebAssembly.instantiate(bytes,{env:{receive_input(){throw Error('Unexpected input vector')},
     sys_wasm_log_u64:x=>log.push(Number(x)),__fe_revert(){throw Error('trap')}
 }})
 assert.equal(fe.explorer_page(),5)

@@ -1314,6 +1314,8 @@ The interactive explorer waits between passes and keeps its own model.
 
 ### Explorer with acknowledged submissions
 
+For the historical scalar input ABI, use the harness at f08e40f791
+or point FE_PROFILE_CLIENT at launch.js from that revision.
 Use Fe 9c57e5e090 as the interval control and 260b4a7fef on
 local/web-gpu-snapshot-ack for the experimental reader. The second
 build repacks the selected physical passes in the browser encoding
@@ -1356,3 +1358,19 @@ iframe creation to observing a verified graph and visible product went
 from 576.1 to 315.4 ms. The candidate won all 12 pairs after warm-up.
 The Wasm includes newer planner code as well as -O 2. This measurement
 excludes network time and uses five-millisecond polling.
+
+### Bulk verification inputs
+
+Compare the optimized scalar bundle at f08e40f791 with the bulk bundle
+using timeBundles(before,after) on Slab Chromium. Each profile receives
+three arrays of 65,536 u32 words. The 15 transfers now use 15 borrowed
+vector callbacks instead of 983,040 scalar callbacks. A synchronous copy
+preserves ownership across the generated writeBuffer batch.
+
+In 12 fresh pairs after warm-up, median time to the first verified graph
+was 400 ms scalar and 338 ms bulk. Bulk won all 12 pairs. A separate
+timeBundles(before,after,12,true) run instrumented preparation through
+the end of each upload batch's assembly. Its median sum over the 15
+vectors was 71.35 ms scalar and 14.30 ms bulk. This includes generation
+and the host copy. It excludes queue writes, GPU work and network time.
+Use paired comparisons within each run because baseline timings varied.

@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto'
 
 const bytes = readFileSync(process.argv[2])
 const words = []
-const {instance:{exports:fe}} = await WebAssembly.instantiate(bytes, {env:{
+const {instance:{exports:fe}} = await WebAssembly.instantiate(bytes, {env:{receive_input(){throw Error('Unexpected input vector')},
     sys_wasm_log_u64:x => words.push(Number(x)),
     __fe_revert(){ throw Error('Fe trap') },
 }})

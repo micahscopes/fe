@@ -5,7 +5,7 @@ import {readFileSync, writeFileSync, readdirSync, mkdirSync} from 'node:fs'
 import {join, resolve} from 'node:path'
 const [wasm, src, dst] = process.argv.slice(2)
 assert.notEqual(resolve(src),resolve(dst))
-const {instance:{exports:fe}} = await WebAssembly.instantiate(readFileSync(wasm),{env:{
+const {instance:{exports:fe}} = await WebAssembly.instantiate(readFileSync(wasm),{env:{receive_input(){throw Error('Unexpected input vector')},
   sys_wasm_log_u64(){throw Error('unexpected log')}, __fe_revert(){throw Error('Fe trap')},
 }})
 const specialized=process.argv[6]==='basis'

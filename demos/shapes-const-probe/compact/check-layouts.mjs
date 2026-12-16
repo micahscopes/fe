@@ -10,7 +10,7 @@ assert.ok(['json','forward','reverse'].includes(mode)||(mode==='verify'&&control
 const read=name=>readFileSync(join(dir,name))
 const wasm=read('shapes_const_compact.wasm')
 let words=[]
-const {instance:{exports:fe}}=await WebAssembly.instantiate(wasm,{env:{
+const {instance:{exports:fe}}=await WebAssembly.instantiate(wasm,{env:{receive_input(){throw Error('Unexpected input vector')},
     __fe_revert(){throw Error('Fe trap')},sys_wasm_log_u64:x=>words.push(Number(x))
 }})
 let plans={}

@@ -149,6 +149,13 @@ async function checkRefusal(html){
         ['copy','let cursor=0','words[6]=3;let cursor=0',0,'Invalid copy range'],
         ['alias','let cursor=0','words[5]=0;let cursor=0',0,'Invalid copy range'],
         ['omitted','const result=destination','words.pop();const result=destination',0,'Missing readback'],
+        ['upload-address','const start=address>>>0','const start=0xfffffffc',1,'Invalid input range'],
+        ['upload-align','const item=pendingInput','address|=1;const item=pendingInput',1,'Invalid input range'],
+        ['upload-count','const item=pendingInput','count--;const item=pendingInput',1,'Invalid input range'],
+        ['upload-identity','const item=pendingInput','vector++;const item=pendingInput',1,'Invalid input range'],
+        ['upload-repeat','const item=pendingInput','pendingInput.data=[];const item=pendingInput',1,'Invalid input range'],
+        ['upload-rejected','item.data=new Uint32Array(memory,start,count).slice()','return 0',1,'Invalid input'],
+        ['upload-missing','item.data=new Uint32Array(memory,start,count).slice()','return 1',1,'Invalid input'],
         ['upload-role','writeBatch(words.slice(2),null)','words[6]=0;writeBatch(words.slice(2),null)',0,'Invalid upload record'],
         ['upload-duplicate','writeBatch(words.slice(2),null)','words.push(...words.slice(2,6));writeBatch(words.slice(2),null)',0,'Invalid upload record'],
         ['upload-incomplete','writeBatch(words.slice(2),null)','writeBatch(words.slice(2,6),null)',0,'Incomplete upload batch'],
@@ -608,7 +615,22 @@ async function checkExchange(html){
 // Time unmodified, already downloaded bundles to the first verified graph.
 // The checked product must also be visible. Alternate pair order and
 // discard round zero. The GPU driver may retain compiled pipelines.
-async function timeBundles(before,after,rounds=12){
+async function timeBundles(before,after,rounds=12,profileInputs=false){
+    if(profileInputs){
+        const time=html=>{
+            const start='const vector=item.value'
+            const end='for(const {buffer,offset,data} of batch)'
+            if(html.split(start).length!==2||html.split(end).length!==2)throw Error('Missing timing point')
+            return html.replace(start,start+';window.inputStart=performance.now()')
+                .replace(end,`if(window.inputStart!==undefined){
+                    (window.inputs??=[]).push(performance.now()-window.inputStart)
+                    window.inputStart=undefined
+                }
+                `+end)
+        }
+        before=time(before)
+        after=time(after)
+    }
     const samples=[]
     for(let round=0;round<=rounds;round++){
         for(const index of round%2?[1,0]:[0,1]){
@@ -620,7 +642,12 @@ async function timeBundles(before,after,rounds=12){
                 for(;;){
                     const doc=frame.contentDocument
                     if(doc.querySelector('footer')&&doc.querySelector('#product')?.hidden===false){
-                        samples.push({index,round,ms:performance.now()-start})
+                        const sample={index,round,ms:performance.now()-start}
+                        if(profileInputs){
+                            sample.inputs=frame.contentWindow.inputs
+                            if(sample.inputs?.length!==15)throw Error('Incomplete input timings')
+                        }
+                        samples.push(sample)
                         break
                     }
                     const status=doc.querySelector('#status')?.textContent

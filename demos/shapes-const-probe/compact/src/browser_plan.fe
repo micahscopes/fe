@@ -2,6 +2,8 @@
 // before asking for the successor. A failed pass has no successor.
 use ingot::{browser_schedule, WEB_TILES}
 use std::wasm::{Log, log_u64}
+use core::ptr::MemVec
+use core::num::IntDowncast
 
 pub const GUARD: u32 = 0xdeadbeef
 pub const REJECT: u32 = 0xffffffff
@@ -142,16 +144,39 @@ fn sample(_ vector: u32, _ index: u32, _ geometric: u64) -> u64 {
     else { geometric }
 }
 
-pub fn input(_ vector: u32) -> u32 uses (log: mut Log) {
+// The sink borrows a complete vector during this call. It cannot
+// retain a view across a drop, memory growth or asynchronous submission.
+pub trait InputSink {
+    fn receive(mut self, _ vector: u32, _ values: MemVec<u32>) -> bool
+}
+
+#[cfg(target = "wasm")]
+extern {
+    fn receive_input(_ vector: u32, _ address: u32, _ count: u32) -> bool
+}
+
+#[cfg(target = "wasm")]
+impl InputSink for std::wasm::Host {
+    fn receive(mut self, _ vector: u32, _ values: MemVec<u32>) -> bool {
+        // The initialized vector stays live through the synchronous import.
+        // The receiver copies its words before returning.
+        let address: u32 = (values.ptr() as usize).downcast().unwrap()
+        let count: u32 = values.len().downcast().unwrap()
+        unsafe { receive_input(vector, address, count) }
+    }
+}
+
+pub fn input(_ vector: u32) -> u32 uses (sink: mut InputSink) {
     if vector >= VECTORS { return REJECT }
+    var values = MemVec<u32>::with_capacity(N as usize)
     var geometric: u64 = 1
     var i: u32 = 0
     while i < N {
-        log_u64(sample(vector, i, geometric))
+        values.push(sample(vector, i, geometric).downcast().unwrap())
         geometric = geometric*2%P
         i += 1
     }
-    N
+    if sink.receive(vector, values) { N } else { REJECT }
 }
 
 pub fn verify(_ vector: u32, _ publication: u32, _ result: std::wasm::HostText) -> u32 {

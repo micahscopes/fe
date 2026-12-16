@@ -787,9 +787,13 @@ A successful profile_step appends queue writes after the two setup
 words or ten transform words. The reduced GPUQueue.writeBuffer binding
 emits the arena slot, byte offset, byte length and payload. Four bytes
 denote a scalar. A whole vector denotes a verification input by index.
-The adapter snapshots the records before invoking browser_input because
-both Wasm calls share a log. It validates the complete batch and prepares
-every payload before writing. This prevents a malformed record from
+The adapter checks the complete batch before delivery. For each vector
+browser_input fills a MemVec of u32 values and calls the InputSink effect.
+Its Wasm provider calls env.receive_input(vector, address, count) once.
+The host accepts exactly one reply for the pending input and copies the
+aligned, in-bounds words before returning. Fe drops the vector on both
+success and refusal. No view survives the call. The generated writeBuffer
+method receives the prepared copy after the entire batch is ready. This prevents a malformed record from
 causing partial writes. A browser exception during delivery can still
 leave writes in the retiring arena.
 

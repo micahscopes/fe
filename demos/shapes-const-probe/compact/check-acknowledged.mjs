@@ -11,7 +11,10 @@ const local=name=>readFileSync(new URL(name,import.meta.url),'utf8')
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex')
 const profile=JSON.parse(local('snapshot-profile.json'))
 const host=local('gpu-host.js')
-let runner=local('launch.js')
+// Historical snapshots used the scalar log. Supply their matching
+// client to reproduce the archived comparisons without changing the app.
+let runner=process.env.FE_PROFILE_CLIENT
+    ?readFileSync(process.env.FE_PROFILE_CLIENT,'utf8'):local('launch.js')
 const hashes={host:sha(host),client:sha(runner)}
 function instrument(where,extra){
     assert.equal(runner.split(where).length,2,where)
@@ -24,7 +27,8 @@ instrument('let queueState=base',`
     if(product)throw Error('Unexpected product')
     trial.traces[option.value]=trace`)
 instrument('if(fe.browser_input(vector)!==n', 'const began=performance.now()')
-instrument('item.data=Uint32Array.from(words)', 'inputs.push(performance.now()-began)')
+instrument(runner.includes('receive_input(')?'}finally{pendingInput=undefined}':'item.data=Uint32Array.from(words)',
+    'inputs.push(performance.now()-began)')
 instrument('host.GPUQueue_submit(', 'const submitted=performance.now()')
 instrument('let fault=0xffffffff', 'maps.push(performance.now()-submitted)')
 instrument('verified=1', 'if(publication)checks.push(performance.now()-checkedAt)')
@@ -41,9 +45,11 @@ async function variant(dir,index){
     const wasm=readFileSync(join(dir,'shapes_const_compact.wasm'))
     const base=readFileSync(join(mode?baseline:dir,'b65536.wgsl'),'utf8')
     const words=[]
-    const {instance:{exports:fe}}=await WebAssembly.instantiate(wasm,{env:{
+    const {instance:{exports:fe}}=await WebAssembly.instantiate(wasm,{env:{receive_input(){throw Error('Unexpected input vector')},
         __fe_revert(){throw Error('Fe trap')},sys_wasm_log_u64:x=>words.push(Number(x))
     }})
+    assert.equal(WebAssembly.Module.imports(new WebAssembly.Module(wasm)).some(x=>x.name==='receive_input'),
+        runner.includes('receive_input('),'Use the matching FE_PROFILE_CLIENT')
     assert.equal(fe.web_tiles(),4)
     fe.explorer_page()
     const options=[...String.fromCharCode(...words).matchAll(/<option data-entry='([a-z_]+)' value='([^']+)'>/g)]

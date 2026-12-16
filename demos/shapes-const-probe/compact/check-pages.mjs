@@ -7,7 +7,7 @@ import {join} from 'node:path'
 const [wasm, dir] = process.argv.slice(2)
 const trap=()=>{ throw Error('unexpected Fe trap') }
 const {instance:{exports:fe}} = await WebAssembly.instantiate(readFileSync(wasm),
-    {env:{sys_wasm_log_u64:trap,__fe_revert:trap}})
+    {env:{receive_input(){throw Error('Unexpected input vector')},sys_wasm_log_u64:trap,__fe_revert:trap}})
 
 function check(code, form, start) {
     const pages = form+1

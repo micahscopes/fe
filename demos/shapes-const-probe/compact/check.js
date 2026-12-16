@@ -404,7 +404,7 @@ function squareReference(xs,spectrum) {
 async function compareSquare(b65536,cached4,square16,encoded,reverse=false,repeats=24) {
     const words=[]
     const {instance:{exports:fe}}=await WebAssembly.instantiate(
-        Uint8Array.from(atob(encoded),x=>x.charCodeAt(0)),{env:{
+        Uint8Array.from(atob(encoded),x=>x.charCodeAt(0)),{env:{receive_input(){throw Error('Unexpected input vector')},
             __fe_revert(){throw Error('revert')},sys_wasm_log_u64(x){words.push(Number(x))}}})
     if(fe.square_launches(0)!==0||words.length)throw Error('accepted empty plan')
     function launches(plan) {

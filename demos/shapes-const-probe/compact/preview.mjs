@@ -11,7 +11,7 @@ const bytes=artifact(wasm.file)
 if(createHash('sha256').update(bytes).digest('hex')!==wasm.sha256) throw Error('Wasm digest mismatch')
 // Render static controls once using the very same Wasm shipped to the browser.
 const words=[]
-const {instance:{exports:fe}}=await WebAssembly.instantiate(bytes,{env:{
+const {instance:{exports:fe}}=await WebAssembly.instantiate(bytes,{env:{receive_input(){throw Error('Unexpected input vector')},
     __fe_revert(){throw Error('Fe rejected the page')},
     sys_wasm_log_u64(x){
         if(x<0n||x>0xffffffffn||words.length>=16384)throw Error('Invalid page data')
