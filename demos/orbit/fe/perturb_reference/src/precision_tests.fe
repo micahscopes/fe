@@ -1,0 +1,166 @@
+//! Exact dyadic coordinate and precision boundary controls.
+#![cfg(target = "wasm")]
+use ingot::{
+    Complex, Decision, Fixed, Magnitude, OrbitCenter, Real, RootArithmetic, Status, disk_step,
+    expect_retry, offset, orbit_band, orbit_focus, orbit_level, orbit_retry, retry_disk, retry_pixel,
+}
+use ingot::words::{self, Limbs, Words}
+use std::wasm::Log
+use structure::LimbMul32
+
+struct ViewLog {
+    words: [u32; 12],
+    len: usize,
+}
+
+impl Log for ViewLog {
+    fn log_i32(mut self, value: i32) {
+        assert(false)
+    }
+
+    fn log_u64(mut self, value: u64) {
+        self.words[self.len] = value.downcast().unwrap()
+        self.len += 1
+    }
+}
+
+fn view_log() -> ViewLog {
+    ViewLog { words: [0; 12], len: 0 }
+}
+
+fn signed(_ value: u32) -> i32 { value.downcast().unwrap() }
+
+fn low_word_units(_ value: Real) -> i32 {
+    let limbs = value.scaled_magnitude()
+    assert(limbs[1] == 0 && limbs[2] == 0 && limbs[3] == 0)
+    let units = signed(limbs[0])
+    if value.negative() { -units } else { units }
+}
+
+fn logged_units(_ low: u32, _ middle: u32, _ high: u32, _ tag: u32) -> i32 {
+    assert(middle == 0 && high == 0 && (tag == 0 || tag == 0x80000000))
+    let units = signed(low)
+    if tag == 0 { units } else { -units }
+}
+
+#[test]
+fn bands_match_exact_full_view_pixels() {
+    // All three refinements reach exponent 96. Include a shortened last band.
+    let levels: [u32; 3] = [0, 1, 2]
+    for level in levels {
+        let width: u32 = 448 << level
+        let height: u32 = 320 << level
+        let rows: u32 = 320 >> level
+        for first in [0, height / 2 - 1, height - 3] {
+            var capture = view_log()
+            with (Log = capture) {
+                orbit_band(448, 320, 13, 96 - level, 7, 0, 0, 0, 11, 0, 0, 0x80000000, level, first)
+            }
+            let count = if first + rows <= height { rows } else { height - first }
+            assert(capture.len == 12)
+            assert(capture.words[0] == width && capture.words[1] == count)
+            assert(capture.words[2] == 13 && capture.words[3] == 96)
+            let re = logged_units(capture.words[4], capture.words[5], capture.words[6], capture.words[7])
+            let im = logged_units(capture.words[8], capture.words[9], capture.words[10], capture.words[11])
+            for x in [0, width / 2, width - 1] {
+                for y in [0, count / 2, count - 1] {
+                    let local = offset(y * width + x, width, count, capture.words[3])
+                    let global = offset((first + y) * width + x, width, height, 96)
+                    // Independent signed integer oracle, in units of 2^-96.
+                    let expected_re = 7 + 2 * signed(x) + 1 - signed(width)
+                    let expected_im = -11 + signed(height) - 2 * signed(first + y) - 1
+                    assert(re + low_word_units(local.re) == expected_re)
+                    assert(im + low_word_units(local.im) == expected_im)
+                    assert(7 + low_word_units(global.re) == expected_re)
+                    assert(-11 + low_word_units(global.im) == expected_im)
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn camera_exponent_cap_keeps_extreme_pixels_exact() {
+    assert(orbit_level(449, 94) == 1)
+    assert(orbit_level(897, 94) == 2)
+    assert(orbit_level(897, 95) == 1)
+    assert(orbit_level(897, 96) == 0)
+    for exponent in [95, 96] {
+        var capture = view_log()
+        // At the largest allowed extent the bottom-right and top-left
+        // samples stay strictly inside the view edges, one half pixel in.
+        let size: u32 = 8192
+        let last = size * size - 1
+        with (Log = capture) {
+            orbit_focus(size, size, 1, exponent, 1, 0, 0, 0, 1, 0, 0, 0x80000000, last)
+        }
+        let half_pixel: u32 = 1 << (96 - exponent)
+        let units_per_half_pixel = signed(half_pixel)
+        let edge = signed(size * half_pixel)
+        let low = offset(0, size, size, exponent)
+        assert(low_word_units(low.re) == -edge + units_per_half_pixel)
+        assert(low_word_units(low.im) == edge - units_per_half_pixel)
+        assert(capture.len == 12 && capture.words[0] == size && capture.words[1] == size)
+        assert(capture.words[2] == 1 && capture.words[3] == 96)
+        let re = logged_units(capture.words[4], capture.words[5], capture.words[6], capture.words[7])
+        let im = logged_units(capture.words[8], capture.words[9], capture.words[10], capture.words[11])
+        assert(re == 1 + edge - units_per_half_pixel)
+        assert(im == -1 - edge + units_per_half_pixel)
+    }
+
+    // An anchor 8191 units below the positive limit fits the entire
+    // 8192-pixel row, including its rightmost sample at the limit.
+    var capture = view_log()
+    with (Log = capture) {
+        orbit_focus(8192, 1, 1, 96, 0xffffe000, 0xffffffff, 0xffffffff, 0x7fffffff,
+            0, 0, 0, 0, 8191)
+    }
+    assert(capture.len == 12 && capture.words[3] == 96)
+    assert(capture.words[4] == 0xffffffff && capture.words[5] == 0xffffffff)
+    assert(capture.words[6] == 0xffffffff && capture.words[7] == 0x7fffffff)
+}
+
+fn one_plus_tiny_imaginary<W: Limbs>(_ imaginary_word: usize) -> OrbitCenter<W> {
+    OrbitCenter {
+        re: Fixed<W>::from_magnitude(false, words::single<W>(W::SIZE - 1, 1)).unwrap(),
+        im: Fixed<W>::from_magnitude(false, words::single<W>(imaginary_word, 1)).unwrap(),
+    }
+}
+
+#[test]
+fn precision_threshold_separates_retry_from_escape() uses (arithmetic: RootArithmetic) {
+    // For c = 1 + iu at step two, |z|² = 4 + 5u² + u⁴. At 192 fractional
+    // bits, u = 2^-192 needs a retry. With 384 bits its square is exact.
+    expect_retry(retry_disk(arithmetic, one_plus_tiny_imaginary<Words<7>>(0), 2), Status::Ambiguous, 1)
+    expect_retry(retry_disk(arithmetic, one_plus_tiny_imaginary<Words<13>>(6), 2), Status::Escaped, 2)
+
+    // At the public coordinate limit, the represented centre c = -2 lies
+    // exactly on the boundary. A radius of zero certifies continuation.
+    let center = Complex { re: Real::from_scaled(true, [0, 0, 0, 2]).unwrap(), im: Real::zero() }
+    expect_retry(retry_pixel(center, 2), Status::Complete, 2)
+    // Two neighbours are distinguished even at the last representable bit.
+    assert(orbit_retry(3, 1, 1, 96, 0, 0, 0, 0x80000002, 0, 0, 0, 0, 0) == 1)
+    assert(orbit_retry(3, 1, 1, 96, 0, 0, 0, 0x80000002, 0, 0, 0, 0, 1) == 0)
+    assert(orbit_retry(3, 1, 1, 96, 0, 0, 0, 0x80000002, 0, 0, 0, 0, 2) == 0)
+}
+
+#[test]
+fn resuming_an_enclosed_center_requires_its_radius() {
+    // For c = -2 and saved center z = -2, the next center is exactly 2.
+    // Dropping one unit of incoming uncertainty would wrongly certify it.
+    let minus_two = OrbitCenter {
+        re: Fixed<Magnitude>::from_magnitude(true, words::single<Magnitude>(3, 2)).unwrap(),
+        im: Fixed<Magnitude>::zero(),
+    }
+    let (_, kept_radius, kept) = disk_step<Magnitude, LimbMul32>(
+        minus_two, words::single<Magnitude>(0, 1), minus_two,
+    ).unwrap()
+    assert(kept_radius.at(0) == 5)
+    match kept { Decision::Ambiguous => {}, _ => assert(false) }
+
+    let (_, reset_radius, reset) = disk_step<Magnitude, LimbMul32>(
+        minus_two, words::zero<Magnitude>(), minus_two,
+    ).unwrap()
+    assert(words::is_zero(reset_radius))
+    match reset { Decision::Continue => {}, _ => assert(false) }
+}
