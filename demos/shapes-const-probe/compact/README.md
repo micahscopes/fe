@@ -1387,3 +1387,45 @@ and 239.6 and 239.9 for bush. With a reader the active policy took
 timestamped passes. The separate span includes inter-pass gaps and the
 wall timer runs through output mapping. Compilation and setup are
 separate. There was no consistent wall-time win.
+
+## Same-device radix-four control
+
+Run the full shapes_matrix integration suite with FE_GPU_OUT_DIR
+set to an absolute directory. Evaluate the DevTools function emitted by
+`node time-radix4.mjs "$FE_GPU_OUT_DIR" forward` in a WebGPU browser with
+timestamp queries. Repeat with reverse. Save the returned JSON objects and
+run `python3 radix4_report.py "$FE_GPU_OUT_DIR" forward.json reverse.json`.
+The timing control lives outside the deployed demo.
+
+All five programs run the forward 65,536-point BabyBear transform on
+natural-order input and return natural-order canonical residues. They
+share the verified Montgomery root table format, command submission,
+per-pass guard and status checks, and full BigInt reference. The three
+inputs exercise arbitrary words, an impulse and values at field boundaries.
+Each run rotates the order for one warmup and 36 measured rounds.
+
+The handwritten WGSL factors the transform as 256 by 256. Each pass
+computes 256 independent transforms of length 256. The first transforms columns
+and multiplies by the cross factors before transposing. The second
+transforms the remaining coordinate. Each workgroup processes four
+columns with four coefficients per invocation and three barriers across
+alternating scratch arrays. The two additional controls insert the emitted
+Fe arithmetic unchanged into that schedule. One passes canonical operands
+directly to mul. The other calls scaled_word, including its reduction and
+identity test. These are diagnostic hybrids.
+
+| RDNA 3 WebGPU | GPU sum µs F/R | GPU span µs F/R | Wall ms F/R |
+|---|---|---|---|
+| Generated active | 246.90 / 247.75 | 284.05 / 285.12 | 3.70 / 3.50 |
+| Generated bush | 243.60 / 243.28 | 280.69 / 280.77 | 3.70 / 3.65 |
+| Handwritten | 82.31 / 80.89 | 100.95 / 99.71 | 3.70 / 3.50 |
+| Hand schedule + Fe mul | 83.00 / 84.26 | 101.57 / 102.89 | 3.70 / 3.60 |
+| Hand schedule + Fe scaled_word | 106.64 / 105.62 | 125.09 / 124.23 | 3.70 / 3.60 |
+
+F/R denotes forward and reversed benchmark order. Wall time includes
+upload and readback through map completion, excluding compilation, root
+setup and CPU verification. The direct multiply costs little on this
+schedule. The scaling helper costs about 30% here. Neither measurement
+isolates its cost in the generated 2+7+7 plan. The remaining differences
+include root loads, checked indexing, synchronization, addressing,
+dispatch count and register use. No production CUDA comparison follows.

@@ -227,6 +227,27 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                 }
                 if(pair) log.setup[name].counts=exchanges.map(step=>step.digit.tiles)
             }
+            // The control shares the checked Fe root table and the same
+            // upload, timing, fault and readback path as the generated NTT.
+            if(layout==='radix4') {
+                if(n!==65536 || mode!=='1' || !resident || !digitShader?.radix4)
+                    throw Error('invalid radix-four control')
+                const before=performance.now()
+                const code=digitShader.radix4[policy]
+                if(!code)throw Error("missing radix-four variant")
+                const module=device.createShaderModule({code})
+                const hand=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'main'}})
+                log.compileMs[name]+=performance.now()-before
+                const bind=(index,bs)=>device.createBindGroup({
+                    layout:hand.getBindGroupLayout(index),
+                    entries:bs.map((buffer,binding)=>({binding,resource:{buffer}})),
+                })
+                const kernel={pipeline:hand,statusGroup:bind(1,[status]),
+                    groups:[bind(0,[data[0],data[1],layer]),bind(0,[data[1],data[0],layer])]}
+                steps.splice(0,steps.length,...[0,8].map(begin=>({begin,width:8,hand:kernel,count:64})))
+                sequence=[8,8]
+                log.setup[name].steps=sequence
+            }
             const boundary=steps.length
             if(square) {
                 const launches=digitShader.launches(log.setup[name].schedule)
@@ -283,13 +304,13 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                     const enc=device.createCommandEncoder()
                     for(let k=0;k<batch;k++) {
                         const step=first+k
-                        const {begin,width,digit,point,count}=steps[step]
+                        const {begin,width,digit,point,count,hand}=steps[step]
                         if(!point) enc.copyBufferToBuffer(layers,4*begin,layer,0,4)
-                        if(!point && sequence && width!==7) enc.copyBufferToBuffer(layers,4*(depth+width),layer,bytes,4)
+                        if(!point && !hand && sequence && width!==7) enc.copyBufferToBuffer(layers,4*(depth+width),layer,bytes,4)
                         enc.clearBuffer(status)
                         const pass=enc.beginComputePass({timestampWrites:{
                             querySet:queries,beginningOfPassWriteIndex:2*k,endOfPassWriteIndex:2*k+1}})
-                        const {pipeline,statusGroup,groups}=point??(width===7?digit:programs[i])
+                        const {pipeline,statusGroup,groups}=point??hand??(width===7?digit:programs[i])
                         pass.setPipeline(pipeline)
                         pass.setBindGroup(0,groups[step%2])
                         pass.setBindGroup(1,statusGroup)
