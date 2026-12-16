@@ -9,9 +9,12 @@ import vm from 'node:vm'
 import assert from 'node:assert/strict'
 
 const args=process.argv.slice(2)
+const bench=args.at(-1)==='--bench'
+if(bench) args.pop()
 const specialize=args.at(-1)==='--units'
 if(specialize) args.pop()
 const [dir,emit,graph,key,native]=args
+assert.ok(!bench||!native)
 if(native) mkdirSync(join(native,key),{recursive:true})
 const local=name=>readFileSync(new URL(name,import.meta.url),'utf8')
 const proof=local('../verification/OrbitPaths.lean')
@@ -46,20 +49,21 @@ for(const [i,width] of steps.entries()) {
         const row=traces[key][i+j*steps.length]
         assert.deepEqual([row[0],row[1],row[7]],[start,width,publication])
     }
+    const program=layerProgram(ports,start,width)
     const shaders={}
     for(const mode of ['trace','scheduled']) {
         const mask=mode==='trace'?(1<<width)-1:cuts.reduce((m,j)=>m|(1<<j),0)
         const name='pass-'+start+'-'+width+'-'+mask+'-'+mode
         const file=native?join(native,key,name+'.spv'):join(dir,name+'.wgsl')
-        execFileSync(emit,[join(dir,'sona_butterfly.wasm.sona'),file,layerProgram(ports,start,width).entry,'16',String(start),String(width),String(mask)])
+        execFileSync(emit,[join(dir,'sona_butterfly.wasm.sona'),file,program.entry,'16',String(start),String(width),String(mask)])
         if(native) manifest.push([mode,start,width,mask,name+'.spv'].join(' '))
         else shaders[mode]=readFileSync(file,'utf8')
     }
-    plan.push({start,width,cuts,...shaders})
+    plan.push({start,width,cuts,parameters:program.entry.split(',').some(f=>f!=='nt_units'),...shaders})
     start+=width
 }
 assert.equal(start,16)
-const fixture={key,command,schedule,plan,graph:wasm.toString('base64'),pair:pair.toString('base64')}
+const fixture={key,bench,specialize,command,schedule,plan,graph:wasm.toString('base64'),pair:pair.toString('base64')}
 const oracle=local('../check.js').split('async function check(')[0]
 if(native) {
     const {reference,variedInputs}=vm.runInNewContext(oracle+'\n;({reference,variedInputs})')
@@ -75,7 +79,7 @@ if(native) {
     assert.equal(i,3)
     write('plan',manifest.join('\n')+'\n')
 } else console.log(`async()=>{
-${local('../gpu-host.js')}
+${local('pass-host.js')}
 ${oracle}
 ${local('pass-fixture.mjs').replace('export async','async')}
 ${local('check-pass.js')}

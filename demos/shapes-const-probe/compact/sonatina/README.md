@@ -233,7 +233,7 @@ If the graph changes, regenerate and verify the certificate first.
 
 The replay takes layer boundaries and publication requests from the Fe
 graph and recorded dispatches. Binding 0 reads the data, binding 1 writes
-selected layers in increasing order, and binding 2 reads the parameters
+selected layers in increasing order, and binding 2, when used, reads the parameters
 for both ports in global slot order. Each row has 65,536 words. The mask
 always includes the final layer. For prefix@exposed the first pass uses
 129 to keep layers one and eight. Every pass dispatches an additional
@@ -247,9 +247,9 @@ comparison uses the Montgomery representation at the GPU boundary.
 
 This checks logical schedules with a common physical implementation.
 For instance, cached and uncached profiles can emit identical passes.
-The diagnostic uploads expanded parameters, copies buffers between
-passes and reads back every requested cut. Measure optimized device
-execution separately. The Lean result covers the mathematical tile model.
+The diagnostic uploads expanded parameters and groups dispatches in
+one compute pass. Each successor reads the final row of its predecessor
+directly. The host reads all requested cuts after dispatch. The Lean result covers the mathematical tile model.
 
 ## Direct SPIR-V and native Vulkan
 
@@ -493,3 +493,31 @@ in ABBA order with the same matched executable and fixtures. At 64 rows,
 respective sppark controls were 7.289 and 7.286 µs. Warm host times in
 the specialized run were 39.443 µs for Fe and 38.434 µs for sppark.
 These measurements include neither compilation nor parameter validation.
+
+### WebGPU identity replay
+
+To regenerate pass-host.js, follow the WebIDL catalog README to produce
+batch.tsv. In that same catalog output directory run
+
+```sh
+LC_ALL=C ./catalog --surface GPUDeviceDescriptor,GPUQuerySetDescriptor,GPUComputePassDescriptor,GPUComputePassTimestampWrites idl/*.idl > extra.tsv
+cat batch.tsv extra.tsv > all.tsv
+node "$SRC/preview-host.mjs" "$COMPACT/sonatina/check-pass.js" pass-host.js all.tsv 39
+cmp pass-host.js "$COMPACT/sonatina/pass-host.js"
+```
+
+Append `--units` to replay-pass.mjs for specialization. For grid@measured
+and axes@measured append `--bench` last to collect WebGPU timestamps.
+Record the JSON results of the async function in LOGS. Use
+web-units-KEY.json for untimed profiles and web-RUN-VARIANT-KEY.json for
+timed profiles. Alternate grid-first and axes-first over runs 1 through 4.
+Run units first on 1 and 4 and generic first on 2 and 3.
+Run `python3 browser-report.py "$LOGS"` to check the complete set.
+
+On AMD RDNA 3 Chromium all ten specialized profiles passed. At 32
+replays per sample the median device µs per transform fell from 574.249
+to 431.309 for 8 + 8 and from 327.386 to 229.221 for 10 + 6. The
+specialized 10 + 6 single-transform median was 235.261 µs on device
+and 3.6 ms from upload to mapping. Each count has 48 measured samples.
+Repeated dispatches share a single input and one readback. The last
+spectrum is checked for each sample. Timing excludes setup and validation.
