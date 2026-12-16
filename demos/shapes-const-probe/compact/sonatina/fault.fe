@@ -1,0 +1,15 @@
+// Minimal observable versions of both faults in the portable bush FFT.
+// A high index can fail either check. Source order decides which one.
+#[unsafe(export)]
+pub fn add_first(_ index: u32) -> u32 {
+    let value = index + 1
+    let xs: [u32; 4] = [11, 13, 17, 19]
+    value ^ xs[index as usize]
+}
+
+#[unsafe(export)]
+pub fn index_first(_ index: u32) -> u32 {
+    let xs: [u32; 4] = [11, 13, 17, 19]
+    let value = xs[index as usize]
+    value ^ (index + 1)
+}

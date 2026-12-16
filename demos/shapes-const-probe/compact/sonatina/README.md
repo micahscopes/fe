@@ -69,3 +69,29 @@ The optimized portable IR retains 33 calls to host_revert on this
 compiler revision. Shader emission must preserve observable faults or
 prove them unreachable. A successful Wasm run alone cannot justify
 dropping the calls.
+
+## Ordered faults
+
+The portable IR inventory follows direct calls and counts each static
+site once. This diagnostic recognizes the current constant panic
+payload pattern. It neither establishes dynamic reachability nor
+licenses removing a guard.
+
+```sh
+fe build --standalone fault.fe --backend wasm --emit ir,wasm -O 2 --out-dir "$OUT"
+node check-fault.mjs "$OUT/fault.wasm"
+node fault-inventory.mjs "$OUT/fault.wasm.sona" add_first
+node fault-inventory.mjs "$OUT/fault.wasm.sona" index_first
+node fault-inventory.mjs "$OUT/sona_transform.wasm.sona" nt_bush
+```
+
+The optimized bush helper graph contains 29 arithmetic overflow sites
+(0x11) and four array bounds sites (0x32). The four bounds checks
+guard accesses to the 16-element input in the container map helper.
+For the reduced input 0xffffffff the addition-first function reports
+0x11 and the indexing-first function reports 0x32. In the latter
+function the successful index check implies the addition fits, and the
+optimizer eliminates its overflow branch. Both functions report 0x32
+on index four. A shader implementation must preserve the first fault
+and leave the output sentinel intact on a failing invocation. A target
+without that contract must refuse these entries.
