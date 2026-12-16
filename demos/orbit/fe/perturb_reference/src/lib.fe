@@ -1206,11 +1206,46 @@ pub fn orbit_dispatch(_ operation: u32, _ pixels: u32) -> u32 uses (log: mut std
         pixel_pass(2, [0,1,3,4], groups)
         return 2
     }
+    if operation == 3 {
+        pixel_pass(0, [0,1,2], groups)
+        return 1
+    }
     if operation == 2 {
         pixel_pass(3, [0,1,2,3,4,5,6], groups)
         return 1
     }
     0
+}
+
+// Split the original lattice without changing its origin or sample spacing.
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn explorer_window(_ side: u32, _ first: u32, _ limit: u32) -> u32 {
+    if side == 0 || side > 2048 || (side & (side-1)) != 0 { return 0 }
+    if first >= side*side { return 0 }
+    let left = side*side-first
+    let cap = if limit > 65534*64 { 65534*64 } else { limit }
+    if left < cap { left } else { cap }
+}
+
+#[cfg(target = "wasm")]
+#[test]
+fn window_bounds() {
+    assert(explorer_window(3,0,1) == 0 && explorer_window(2048,0,0) == 0)
+    assert(explorer_window(2048,0,0xffffffff) == 65534*64)
+    assert(explorer_window(2048,65534*64,0xffffffff) == 128)
+    assert(explorer_window(2048,0xffffffff,8) == 0)
+    var side: u32 = 1
+    while side <= 2048 {
+        var first: u32 = 0
+        while first < side*side {
+            let n = explorer_window(side,first,16381)
+            assert(n > 0 && n <= 16381 && pixel_groups(n) != 0)
+            first += n
+        }
+        assert(first == side*side && explorer_window(side,first,1) == 0)
+        side *= 2
+    }
 }
 
 #[test]
@@ -1316,7 +1351,7 @@ fn grid_component(_ x: u32, _ side: u32, _ zoom: u32, _ shift: u32) -> Real {
 #[cfg(target = "gpu")]
 pub fn explorer_pixels() uses (
     at: std::gpu::Invocation, src: std::gpu::ReadBuffer<0,u32>,
-    dst: mut std::gpu::WriteBuffer<1,u32>,
+    window: std::gpu::ReadBuffer<1,u32>, dst: mut std::gpu::WriteBuffer<2,u32>,
 ) {
     let frame = Geometry::take(0)
     let side = frame.width
@@ -1326,13 +1361,18 @@ pub fn explorer_pixels() uses (
     assert(frame.height == side && steps > 0 && steps <= 8192)
     assert(src.len() >= HEADER && (src.len()-HEADER)%STRIDE == 0)
     assert((src.len()-HEADER)/STRIDE <= (steps as usize))
-    let i = at.global_x()
-    if i < side*side {
+    assert(window.len() == 2)
+    let first = window.load(0)
+    let count = window.load(1)
+    assert(first < side*side && count > 0 && count <= side*side-first)
+    let lane = at.global_x()
+    if lane < count {
+        let i = first+lane
         let delta = Complex {
             re: grid_component(i%side,side,zoom,shift),
             im: grid_component(i/side,side,zoom,shift).negated(),
         }
-        dst.store(i as usize, follow_packet<LimbMul32,true>(delta.fixed(),steps))
+        dst.store(lane as usize, follow_packet<LimbMul32,true>(delta.fixed(),steps))
     }
 }
 

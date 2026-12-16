@@ -194,17 +194,33 @@ fn check_explorer(stage: &Lowered) {
         input[slot] = value;
         input.resize(header.len() + extra, 0);
         let mut state = StageState {
-            buffers: [(0, input), (1, vec![EMPTY; 2])].into(),
+            buffers: [(0, input), (1, vec![0, 1]), (2, vec![EMPTY; 2])].into(),
             global_x: 0,
         };
         let result = run_dispatch(&stage.module, stage.root, &mut state, 2).unwrap();
         if (slot, value, extra) == (0, 1, 0) {
             assert_eq!(result, Dispatch::Completed);
-            assert_eq!(state.buffers[&1], [3, EMPTY]);
+            assert_eq!(state.buffers[&2], [3, EMPTY]);
         } else {
             assert!(matches!(result, Dispatch::Faulted { invocation: 0, .. }));
-            assert_eq!(state.buffers[&1], [EMPTY; 2]);
+            assert_eq!(state.buffers[&2], [EMPTY; 2]);
         }
+    }
+    for window in [
+        vec![0],
+        vec![0, 0],
+        vec![1, 1],
+        vec![0, 2],
+        vec![u32::MAX, 2],
+        vec![0, 1, 0],
+    ] {
+        let mut state = StageState {
+            buffers: [(0, header.to_vec()), (1, window), (2, vec![EMPTY; 2])].into(),
+            global_x: 0,
+        };
+        let result = run_dispatch(&stage.module, stage.root, &mut state, 2).unwrap();
+        assert!(matches!(result, Dispatch::Faulted { invocation: 0, .. }));
+        assert_eq!(state.buffers[&2], [EMPTY; 2]);
     }
 }
 

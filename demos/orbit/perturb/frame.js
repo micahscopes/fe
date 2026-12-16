@@ -174,20 +174,22 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
         }
         return {blur,settle,close}
     }
-    async function evaluate(input,n,epoch,current) {
+    async function evaluate(input,n,epoch,current,region) {
         const size=4*(n+1)
         const sentinel=0xdeadbeef
         const {allocate,close}=arena()
         let words
         try {
-            const src=allocate(input.byteLength,U.STORAGE|U.COPY_DST)
+            const src=region?.src??allocate(input.byteLength,U.STORAGE|U.COPY_DST)
             const dst=allocate(size,U.STORAGE|U.COPY_SRC|U.COPY_DST)
             const status=allocate(4,U.STORAGE|U.COPY_SRC)
             const read=allocate(size+4,U.COPY_DST|U.MAP_READ)
             words=await readback(read,size+4,epoch,current,enc=>{
-                host.GPUQueue_writeBuffer(queue,src,0,input)
+                if(!region||region.upload)host.GPUQueue_writeBuffer(queue,src,0,input)
+                if(region)host.GPUQueue_writeBuffer(queue,region.window,0,new Uint32Array([region.first,n]))
                 host.GPUQueue_writeBuffer(queue,dst,0,new Uint32Array(n+1).fill(sentinel))
-                dispatch(enc,0,[src,dst],status,n)
+                if(region)dispatch(enc,3,[src,region.window,dst],status,n)
+                else dispatch(enc,0,[src,dst],status,n)
                 host.GPUCommandEncoder_copyBufferToBuffer(enc,dst,0,read,0,size)
                 host.GPUCommandEncoder_copyBufferToBuffer(enc,status,0,read,size,4)
             })
@@ -195,7 +197,13 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
         if(words[n]!==sentinel || words[n+1]!==0) throw Error('GPU fault or guard overwrite '+words[n+1])
         return words.subarray(0,n)
     }
-    async function explorer(view,maxPrefix=Infinity,epoch=1n,current=()=>epoch) {
+    async function explorer(view,maxPrefix=Infinity,epoch=1n,current=()=>epoch,
+        {limit=4096,first=0,length=view[0]*view[0]-first,progress=()=>{}}={}) {
+        const check=()=>{if(current()!==epoch)throw Error('Superseded')}
+        check()
+        if(![view[0],limit,first,length].every(x=>Number.isSafeInteger(x)&&x>=0&&x<=0xffffffff)||
+            !length||!fe.explorer_window(view[0],first,limit)||length>view[0]*view[0]-first)
+            throw Error('Invalid grid window')
         if(maxPrefix!==Infinity&&(!Number.isSafeInteger(maxPrefix)||maxPrefix<0))
             throw Error('Invalid reference extent')
         const [side,budget]=view
@@ -206,8 +214,26 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
         const prefix=Math.min((payload.length-header)/stride,maxPrefix)
         const input=payload.subarray(0,header+prefix*stride)
         const sent=performance.now()
-        const counts=await evaluate(input,side*side,epoch,current)
-        return {counts,prefix,buildMs:sent-start,dispatchMs:performance.now()-sent}
+        const counts=new Uint32Array(length)
+        const {allocate,close}=arena()
+        let windows=0
+        try{
+            const src=allocate(input.byteLength,U.STORAGE|U.COPY_DST)
+            const window=allocate(8,U.STORAGE|U.COPY_DST)
+            for(let done=0;done<length;){
+                check()
+                const n=fe.explorer_window(side,first+done,Math.min(limit,length-done))
+                if(!n||n>length-done)throw Error('Invalid grid plan')
+                const part=await evaluate(input,n,epoch,current,{src,window,first:first+done,upload:done===0})
+                check()
+                counts.set(part,done)
+                done+=n
+                windows++
+                progress(done,length)
+            }
+            check()
+            return {first,counts,windows,prefix,buildMs:sent-start,dispatchMs:performance.now()-sent}
+        }finally{close()}
     }
     async function frame(view, maxPrefix=Infinity, progress=()=>{},epoch=1n,current=()=>epoch) {
         const request = [...view]
