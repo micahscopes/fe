@@ -33,6 +33,16 @@ fn sweep22() -> Vec<Vec<u32>> {
 fn main() {
     let dir = std::env::args().nth(1).unwrap();
     let wide = std::env::args().nth(2).as_deref() == Some("wide");
+    let probe = if std::env::args().nth(2).as_deref() == Some("trace-native") {
+        std::env::args().nth(4).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let fixed = probe == "fixed";
+    let int64 = probe == "int64";
+    let eight = matches!(probe.as_str(), "striped8" | "linear8");
+    let subgroup = matches!(probe.as_str(), "paired" | "subgroup");
+    assert!(fixed || int64 || eight || subgroup || probe.is_empty());
     let bounded = std::env::args().nth(2).as_deref() == Some("bounded");
     let mode = std::env::args().nth(2).unwrap_or_default();
     // Diagnostic only. Active polling trades CPU for readback latency.
@@ -66,8 +76,14 @@ fn main() {
         .unwrap();
     println!("{}", a.get_info().name);
     let (d, q) = pollster::block_on(a.request_device(&DeviceDescriptor {
+        required_limits: if eight { a.limits() } else { Limits::default() },
         required_features: Features::TIMESTAMP_QUERY
-            | if wide {
+            | if subgroup {
+                Features::SUBGROUP
+            } else {
+                Features::empty()
+            }
+            | if wide || int64 {
                 Features::SHADER_INT64
             } else {
                 Features::empty()
@@ -135,7 +151,30 @@ fn main() {
         } else {
             code
         };
-        let compile = |code: String| {
+        let compile = |mut code: String| {
+            // Native Vulkan diagnostic. Replace precisely one product body.
+            if int64 {
+                assert_eq!(code.matches("fn mul_wide(").count(), 1);
+                let begin = code.find("fn mul_wide(").unwrap();
+                let end = begin + code[begin..].find("\n}").unwrap() + 2;
+                let tuple = code[begin..end]
+                    .split(" -> ")
+                    .nth(1)
+                    .unwrap()
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .to_owned();
+                code.replace_range(
+                    begin..end,
+                    &format!(
+                        "fn mul_wide(lhs: u32, rhs: u32) -> {tuple} {{
+                    let product = u64(lhs) * u64(rhs);
+                    return {tuple}(u32(product >> 32u), u32(product));
+                }}"
+                    ),
+                );
+            }
             let module = d.create_shader_module(ShaderModuleDescriptor {
                 label: None,
                 source: ShaderSource::Wgsl(code.into()),
@@ -358,6 +397,29 @@ fn main() {
                 let status: Vec<_> = flags.iter().map(|f| bind(t, 1, &[f])).collect();
                 (t, groups, status)
             });
+            // Control for command-buffer copies. Duplicate the table only
+            // for this experiment. All setup precedes the dense check.
+            let mut immutable = Vec::new();
+            if fixed {
+                let mut enc = d.create_command_encoder(&Default::default());
+                let mut begin = 0;
+                for (i, &width) in steps.iter().enumerate() {
+                    let table = storage(size + 8);
+                    enc.copy_buffer_to_buffer(&params, 0, &table, 0, size + 8);
+                    enc.copy_buffer_to_buffer(&layers, 4 * begin, &table, 0, 4);
+                    if width != 7 {
+                        enc.copy_buffer_to_buffer(&radices, 4 * width as u64, &table, size + 4, 4);
+                    }
+                    let pipeline = if width == 7 {
+                        tile.as_ref().unwrap()
+                    } else {
+                        &pipe
+                    };
+                    immutable.push(bind(pipeline, 0, &[&x[i % 2], &x[1 - i % 2], &table]));
+                    begin += width as u64;
+                }
+                q.submit([enc.finish()]);
+            }
             let p = 2013265921u64;
             for round in (if cooperative { -1i32 } else { 0 })..=10 {
                 let mut input = vec![1u32; n as usize];
@@ -389,14 +451,22 @@ fn main() {
                     let width = steps[i as usize];
                     let (pipeline, groups, status, count) = if width == 7 {
                         let (t, g, s) = tile_bindings.as_ref().unwrap();
-                        (*t, g, s, n / 128)
+                        (*t, g, s, n / if eight { 1024 } else { 128 })
                     } else {
                         (&pipe, &groups, &status, n / (64 << width))
                     };
-                    enc.copy_buffer_to_buffer(&layers, (begin * 4) as u64, &params, 0, 4);
-                    if mixed && width != 7 && width != current {
-                        enc.copy_buffer_to_buffer(&radices, 4 * width as u64, &params, size + 4, 4);
-                        current = width;
+                    if !fixed {
+                        enc.copy_buffer_to_buffer(&layers, (begin * 4) as u64, &params, 0, 4);
+                        if mixed && width != 7 && width != current {
+                            enc.copy_buffer_to_buffer(
+                                &radices,
+                                4 * width as u64,
+                                &params,
+                                size + 4,
+                                4,
+                            );
+                            current = width;
+                        }
                     }
                     begin += width;
                     let mut p = enc.begin_compute_pass(&ComputePassDescriptor {
@@ -416,7 +486,15 @@ fn main() {
                         ..Default::default()
                     });
                     p.set_pipeline(pipeline);
-                    p.set_bind_group(0, &groups[(i % 2) as usize], &[]);
+                    p.set_bind_group(
+                        0,
+                        if fixed {
+                            &immutable[i as usize]
+                        } else {
+                            &groups[(i % 2) as usize]
+                        },
+                        &[],
+                    );
                     p.set_bind_group(1, &status[i as usize + 1], &[]);
                     p.dispatch_workgroups(count, 1, 1);
                 }

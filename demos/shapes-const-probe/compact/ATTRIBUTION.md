@@ -1,0 +1,127 @@
+# What the RTX 5090 measurements tell the Fe compiler
+
+All runs here use the forward BabyBear NTT at 4,194,304 elements in
+natural order, with Fe pass widths 7,2,7,2,4. The host is resident.rs
+over wgpu Vulkan. Start with the emitted shaders from 0183bdaa62.
+The times are GPU timestamps in microseconds, with one timestamp pair
+per pass. Read a row as a comparison within its experiment. These are
+separate runs, so adding savings across rows is unjustified. Every
+reported native trial passed the full dense check before timing ten
+all-ones iterations. No browser overhead is present.
+
+## Which layer knows enough to act?
+
+The Fe definition owns transform meaning. Its CTFE specialization can
+recognize the terminal phase law and derive which twiddle factors are
+one. A loaded parameter table requires a value check or a contract.
+A buffer of the right size alone does not establish that contract.
+The terminal simplification reduced the last pass from 39.2 to 32.1 µs.
+
+The compiler owns integer semantics, target features and effect
+preservation. The GIR simplifier can discharge a repeated underflow
+check using a dominating comparison and stable operands. No field
+knowledge is needed. Guard.lean proves the arithmetic implication.
+It also lists sufficient bounds for carries. Using those bounds in
+general requires evidence of canonical residues and a widening
+product contract. The proof does not verify the Rust traversal.
+
+The backend can implement an exact widening product differently by
+target, conditional on capability. Subgroup operations need a uniform
+collective and a checked width. Scope, ordering, ownership and visible
+intermediate results constrain the admissible schedules. A schedule
+chooses among those legal implementations using device costs. The
+host bridge owns parameter bindings and reuse across submissions.
+
+## Code generation and parameter traffic
+
+Run resident SHADERS trace-native poll with no extra argument or
+append fixed or int64. Run in baseline, fixed, int64, int64, fixed,
+baseline order. Report with python3 trace_native.py SHADERS LOG.
+
+| Probe | Compute | Between passes | Total |
+| --- | ---: | ---: | ---: |
+| Original | 300.688 | 62.384 | 362.880 |
+| Fixed bindings | 300.048 | 46.400 | 346.784 |
+| Native u64 product | 292.752 | 54.736 | 347.616 |
+| Native u64 product | 293.008 | 54.336 | 347.184 |
+| Fixed bindings | 299.792 | 46.272 | 345.488 |
+| Original | 300.864 | 56.144 | 357.184 |
+
+The fixed variant preallocates a whole root table per pass to move
+parameter copies out of the timing window. This costs about 80 MiB
+extra at 4M for the five-pass path. A separate small immutable
+dispatch binding is the practical experiment to try next. The int64
+control substitutes only the body of mul_wide in both shaders. This
+uses a native capability beyond the portable browser path.
+
+With the GIR guard optimization, the cooperative and private SPIR-V
+each lost 79 words. Median compute times in ABBA order were 300.944,
+300.576, 300.720 and 300.752. There is no material gain here.
+
+## Layout and collective scope
+
+Generate controls with python3 layout_probe.py SHADERS OUT VARIANT,
+then resident OUT trace-native poll VARIANT. Use a different output
+directory per variant. Variants wrap the emitted Fe function in
+experimental WGSL. The two eight-tile controls need 512 invocations
+per workgroup. The other two require 32-lane subgroups. The experiment
+covers valid transforms. Fault equivalence on malformed inputs remains
+a gate before adopting any of these wrappers.
+
+| Variant | First tile pass | Second tile pass | Total |
+| --- | ---: | ---: | ---: |
+| linear8 | 83.360 | 87.888 | 343.920 |
+| striped8 | 83.200 | 77.632 | 333.200 |
+| paired | 101.552 | 109.296 | 382.560 |
+| subgroup | 104.560 | 112.656 | 389.808 |
+| subgroup | 104.720 | 112.608 | 388.800 |
+| paired | 101.776 | 109.360 | 383.120 |
+| striped8 | 83.248 | 77.616 | 333.328 |
+| linear8 | 83.664 | 87.920 | 343.744 |
+
+Striping assigns adjacent invocations to adjacent tiles. It changes
+both global access and scratch access. The second pass benefits most,
+consistent with the first pass already having contiguous stores.
+Without transaction counters this does not isolate coalescing.
+The paired control assigns two logical butterflies to each invocation.
+Replacing its shared memory with a general four-way shuffle gather
+slowed both passes. That result concerns this particular gather.
+More specialized routes may need fewer shuffles.
+
+## Driver evidence
+
+Build pipeline_stats.rs with ash 0.38 and naga 29.0.4 with WGSL input
+and SPIR-V output. Pass shader paths as arguments. This creates
+standalone sibling pipelines using VK_KHR_pipeline_executable_properties.
+The driver returned no internal representations. Its reported local
+memory sizes exceeded 68 billion, so no spill counts are inferred.
+Binary sizes and register counts are aggregate evidence only.
+
+| Shader | Registers | Binary bytes | Shared bytes |
+| --- | ---: | ---: | ---: |
+| Private before terminal specialization | 64 | 68736 | 512 |
+| Private after | 64 | 89344 | 0 |
+| Original cooperative | 26 | 7680 | 528 |
+| linear8 | 28 | 11392 | 4128 |
+| striped8 | 28 | 11520 | 4128 |
+| paired | 34 | 13952 | 512 |
+| subgroup | 38 | 13696 | 0 |
+
+The guard optimization left binary sizes and register counts unchanged
+in both original pipelines. The standalone compilation can differ from
+wgpu's internal compilation and equal sizes do not prove identical code.
+
+## Terminal identity specialization
+
+For an eligible terminal cut, the last layer's low mask is N/4
+and its high mask is N/2. Both bits are in the register digit.
+Twelve of sixteen positions have exponent zero, the remaining four
+have exponent N/4. The terminal fast path checks the actual reduced
+identity once, then emits four plain butterflies and four with one
+weighted operand. A non-identity table entry uses the full expression.
+The trace script counts mathematical factors before this rewrite.
+
+In a separate ABBA trace, the terminal pass took 32.032, 27.584,
+27.616 and 32.096 µs. The totals were 356.720, 351.472, 358.944
+and 363.664 µs. The timings for layout and int64 above predate
+this last specialization. No combined speedup is assumed.
