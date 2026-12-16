@@ -1747,7 +1747,7 @@ fn predicted(_ opening: Opening, _ delta: OrbitCenter<Magnitude>) -> Option<Orbi
     opening.center.fixed().plus(offset.value)
 }
 
-use orbit_math::{Point, Slope, Prices, three_products}
+use orbit_math::{Point, Slope, Prices, Schedule, schedule}
 
 // Only the orbit decides when to stop. A lighting interpretation
 // observes the old state once per step and the escape value once.
@@ -1762,7 +1762,9 @@ impl Lighting for EscapeTime {
     fn shade(self, _ count: u32, _ x: [u32;8], _ y: [u32;8]) -> u32 { smooth_escape(count,x,y) }
 }
 
-const LIMBS: bool = three_products(Prices { multiply: 12, add: 1, carry: 4 })
+// Retain the original preview's minimum useful run of 64 steps.
+const PREVIEW_PLAN: Schedule = schedule(Prices { multiply: 12, add: 1, carry: 4 },63)
+const LIMBS: bool = PREVIEW_PLAN.three
 const DISTANCE: u32 = 0x40000000
 fn signed_q26(_ x: [u32;8]) -> u32 { (x[7] << 26) | (x[6] << 13) | x[5] }
 impl Lighting for Slope {

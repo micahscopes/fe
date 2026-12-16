@@ -24,7 +24,7 @@ function estimate(a,b,n){
 }
 const {budget,re,im,zoom,zoomBits}=await home(dir)
 const view=[128,budget,zoomBits,...component(round(re)),...component(round(im))]
-const powers=[0,8,12,16,20,28]
+const powers=[0,8,12,16,20,28,32,36]
 const {api}=await load(dir,'orbit_camera')
 const cases=powers.map(power=>{
     const request=view.slice()
@@ -94,7 +94,7 @@ try{
             if(rgba.length!==sample.counts.length)throw Error('Invalid colour length')
             let pixels=0
             for(let i=0;i<rgba.length;i++)if(rgba[i]!==colours[i])pixels++
-            report.runs.push({worst,tones,pixels,power,opening,skip:sample.skipped,retries:sample.retries,changed,delta:distance?null:delta,
+            report.runs.push({worst,tones,pixels,power,opening,skip:sample.skipped,retries:sample.retries,changed,delta:${distance}?null:delta,
                 plan:sample.buildMs,gpuRead:sample.dispatchMs,ms})
         }
         const sparse=await orbit.resolvedPreview(request,1n,()=>1n,

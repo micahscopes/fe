@@ -451,8 +451,13 @@ pub fn explorer_opening(_ side: u32, _ budget: u32, _ zoom: u32,
     let shift = grid_shift(side,zoom)
     assert(budget > 0 && budget <= 8192)
     let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h) }
-    let (best,count) = plan<true>(side,budget,zoom,shift,anchor,76,10)
-    if count < 64 { return 0 }
+    // Curvature can overflow before the linear coefficient. Compare
+    // actual certified lengths, never infer the winner from zoom.
+    let (line,n) = plan<false>(side,budget,zoom,shift,anchor,76,10)
+    let (curve,m) = plan<true>(side,budget,zoom,shift,anchor,76,10)
+    let order = orbit_math::opening_order(ingot::PREVIEW_PLAN,n,m)
+    if order == 0 { return 0 }
+    let (best,count) = if order == 1 { (line,n) } else { (curve,m) }
     // Two complex products each discard <4 Q96 units. The inner
     // defect is scaled by |h| <= 6. Truncating both coordinates
     // to Q91 costs <64 further Q96 units. One extra Q86 unit

@@ -341,3 +341,21 @@ The preview encodes an approximate exterior distance in log space. The
 Wasm colour worker maps it into the palette. Uncertain points still use the
 escape-time retry. Escape decisions are independent of the colour estimate.
 Generate the Slab differential check with `node check-opening.mjs DIR --distance`.
+
+### Measuring the orbit separately
+
+From this directory, pipe `node check-opening.mjs DIR --distance | node profile.mjs`
+and evaluate the resulting async function on an isolated WebGPU page with
+timestamp-query. This diagnostic uses raw JS and WGSL for timing and the
+comparison texture only. The input shaders, camera and palette come from
+the Fe build. It times one 128² dispatch per request with no pending points
+expected at home. It checks the two count grids agree. GPU time excludes
+upload and readback. Dispatch includes both. Colour includes worker messaging.
+The texture test uploads the returned samples again and reads back RGBA,
+so wall time is specific to that experiment. Baking and pipeline creation
+are outside the texture measurements. The 32 KiB texture represents distance
+exactly. Escape uses a truncated phase for comparison only.
+
+From the Fe root, `sh demos/orbit/perturb/check-dual.sh PATH_TO_FE` tests
+complex dual multiplication with the December sparse Clifford control
+(requires its git object locally). The browser does not evaluate that table.

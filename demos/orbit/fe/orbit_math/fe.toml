@@ -4,3 +4,4 @@ version = "0.1.0"
 
 [dependencies]
 wide32 = { path = "../../../../ingots/wide32" }
+parallel_plan = { path = "../../../../ingots/parallel_plan" }

@@ -4,6 +4,7 @@
 use core::Copy
 use core::ops::{WrappingAdd, WrappingSub, WrappingMul}
 use wide32::MulWide32
+use parallel_plan::{Score, cheapest}
 
 pub struct Prices { pub multiply: u32, pub add: u32, pub carry: u32 }
 impl Copy for Prices {}
@@ -11,7 +12,37 @@ impl Copy for Prices {}
 // Four products and two wide sums, or three products, three narrow
 // sums and three wide sums. Ties prefer fewer dependent operations.
 pub const fn three_products(_ cost: Prices) -> bool {
-    (cost.multiply as u64) > 3*(cost.add as u64)+(cost.carry as u64)
+    let m = cost.multiply as u64
+    let a = cost.add as u64
+    let c = cost.carry as u64
+    let work = [4*m + 2*c, 3*m + 3*a + 3*c]
+    cheapest(2, |i: usize| { Score { feasible: true, work: work[i] } }) == 1
+}
+
+// Both expansions enter the same GPU instruction sequence with the
+// same packet size. A linear expansion has zero curvature. Charge the
+// same setup cost in units of ordinary iterations. Prefer direct on ties.
+pub struct Schedule { pub three: bool, pub setup: u32 }
+impl Copy for Schedule {}
+pub const fn schedule(_ cost: Prices, _ setup: u32) -> Schedule {
+    Schedule { three: three_products(cost), setup }
+}
+pub const fn opening_order(_ policy: Schedule, _ linear: u32, _ quadratic: u32) -> usize {
+    let longest = if linear > quadratic { linear } else { quadratic }
+    let work = [longest as u64, (longest-linear) as u64 + policy.setup as u64,
+        (longest-quadratic) as u64 + policy.setup as u64]
+    cheapest(3, |i: usize| { Score { feasible: true, work: work[i] } })
+}
+
+#[test]
+fn certified_lengths_price_the_same_exit() {
+    let policy = schedule(Prices { multiply: 7, add: 1, carry: 4 },63)
+    assert(!policy.three)
+    assert(opening_order(policy,63,63) == 0)
+    assert(opening_order(policy,64,64) == 1)
+    assert(opening_order(policy,841,293) == 1)
+    assert(opening_order(policy,1,73) == 2)
+    assert(opening_order(policy,0xffffffff,0) == 1)
 }
 
 pub struct Point { pub x: u32, pub y: u32 }
