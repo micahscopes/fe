@@ -620,6 +620,12 @@ fn factor<M: MulWide32>(_ root: BabyBear31<M>, _ exponent: usize) -> BabyBear31<
     else { BabyBear31<M>::from_residue(params.load(1 + exponent)) }
 }
 
+#[cfg(target = "gpu")]
+fn scale_private<M: MulWide32>(_ x: BabyBear31<M>, _ root: BabyBear31<M>, _ exponent: usize) -> BabyBear31<M> uses (params: ReadBuffer<2, u32>) {
+    let power = factor<M>(root, exponent)
+    if power.residue() == BabyBear31<M>::one().residue() { x } else { x * power }
+}
+
 // The final optional word of the table selects a legal cut. One
 // invocation owns a complete independent subgraph for the whole pass.
 #[cfg(target = "gpu")]
@@ -638,8 +644,8 @@ fn fused<M: MulWide32, const D: usize, const R: usize, const PUBLISH: usize>(_ l
             var ys = [BabyBear31<M>::zero(); R]
             for k in 0..R/2 {
                 let slot = digit_slot(i, stride, start, step, k)
-                let a = xs[k] * factor<M>(root, digit_phase(layer, d, slot))
-                let b = xs[k+R/2] * factor<M>(root, digit_phase(layer, d, slot + (1 << D) / 2))
+                let a = scale_private<M>(xs[k], root, digit_phase(layer, d, slot))
+                let b = scale_private<M>(xs[k+R/2], root, digit_phase(layer, d, slot + (1 << D) / 2))
                 let target = insert_digit(k, step, 1, 0)
                 ys[target] = a + b
                 ys[target+width] = a - b
@@ -1517,13 +1523,19 @@ pub fn bush_round(_ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: 
         K::from_residue(right) * pow_size(w, powers[1]))
 }
 
+fn scaled_word(_ x: u32, _ power: u32) -> K {
+    let value = K::from_residue(x)
+    if power == K::one().residue() { value }
+    else { value * K::from_residue(power) }
+}
+
 #[cfg(target = "gpu")]
 fn cached_region<const D: usize>(_ masks: [usize; D], _ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: u32, _ right: u32) -> [u32; 4]
     uses (params: ReadBuffer<2, u32>) {
     let slot = tile_slot<D>(group as usize, start as usize, step as usize, lane as usize)
     let powers = masked_phases<D>(masks, (start+step) as usize, slot)
-    exchange_pair(step, lane, K::from_residue(left) * K::from_residue(params.load(1+powers[0])),
-        K::from_residue(right) * K::from_residue(params.load(1+powers[1])))
+    exchange_pair(step, lane, scaled_word(left, params.load(1+powers[0])),
+        scaled_word(right, params.load(1+powers[1])))
 }
 
 #[cfg(target = "gpu")]
@@ -2068,4 +2080,18 @@ fn register_tile_law() {
         }
     }
     assert(count == 21)
+}
+
+#[test]
+fn scaled_word_law() {
+    // Include zero, one in ordinary and Montgomery form, and noncanonical
+    // encodings. The table entry at exponent zero is still an input.
+    let words: [u32; 8] = [0, 1, K::one().residue(), 2013265920, 2013265921,
+        2013265921 + K::one().residue(), 4026531842, 4294967295]
+    for i in 0..8 {
+        for j in 0..8 {
+            let expected = K::from_residue(words[i]) * K::from_residue(words[j])
+            assert(scaled_word(words[i], words[j]).residue() == expected.residue())
+        }
+    }
 }

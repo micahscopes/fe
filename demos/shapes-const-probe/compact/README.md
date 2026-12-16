@@ -907,3 +907,37 @@ identities given a guaranteed root table. Arbitrary table contents,
 bounds failures and observable intermediate outputs need separate
 treatment. Lane-varying tests may diverge. This count is an opportunity
 bound, not a prediction of speedup.
+
+### Skipping multiplication by the field identity
+
+The cooperative path compares the loaded word to the Montgomery
+representation of one. The private fused path compares the reduced
+factor. Both retain the load, including its bounds check. The
+cooperative path takes the full product for noncanonical encodings
+of one. The law test includes those encodings and several possible values for
+the zero-exponent entry. These branches concern public NTT factors.
+They would need a separate timing analysis for secret tables.
+
+For consecutive blocks of 32 logical lanes, trace_native.py predicts
+12,582,912 of 29,360,128 operands per seven-layer pass are identities
+across the entire block. This is a model of the lane mapping. It
+does not certify subgroup placement or actual executed instructions.
+
+Repeat the native poll run on RTX 5090 in ABBA order with A at
+569440e99a and B with both changes. Each invocation checks dense
+outputs before timing. Pool the ten timed iterations per run by variant.
+
+| Shape and widths | A GPU µs | B GPU µs | A host ms | B host ms |
+| --- | ---: | ---: | ---: | ---: |
+| 4M 72724 | 375.984 | 358.912 | 5.533 | 5.286 |
+| 65K 772 | 27.360 | 27.376 | 0.196 | 0.275 |
+
+GPU time fell 4.54% at 4M. The 65K timing was effectively flat.
+The two 4M baseline host medians were 6.022 and 4.861 ms, so the
+observed host difference is too small for a speedup claim.
+
+For attribution, repeat with trace-native, first enabling only
+scaled_word in cached_region, then also scale_private in fused.
+The two workgroup passes went from about 98 and 97 µs to 92 and
+95 µs. Adding the private change reduced the last four-layer pass
+from 44.1 to 39.2 µs. These runs include extra timestamp queries.

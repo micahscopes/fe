@@ -48,3 +48,33 @@ for column in zip(*runs):
 for label, indices in [("compute", [3]), ("gap", [4]), ("total", [3, 4])]:
     print(label, median(sum(r[i] for r in run for i in indices) for run in runs)/1000)
 print("identity", sum(ones), "of", n*22)
+
+
+def uniform_identities(mask, layer, varying):
+    """Count words whose entire lane block has exponent zero."""
+    low = mask & ((1 << layer) - 1)
+    high = mask ^ low
+    # The block visits every combination of the varying bits. If a
+    # field varies, one assignment makes it nonzero. Disjoint fields
+    # can attain both nonzero values together. Only fixed zero fields
+    # can therefore justify skipping the product for the entire block.
+    a = 0 if low & varying else n >> low.bit_count()
+    b = 0 if high & varying else n >> high.bit_count()
+    return a + b - (a * b // n)
+
+
+# Model consecutive blocks of 32 logical lanes, separately for each
+# butterfly operand. This mapping is not guaranteed by WebGPU.
+for _, start, width, _, _ in runs[0]:
+    if width != 7:
+        continue
+    counts = []
+    for step in range(width):
+        middle = (1 << step) - 1
+        varying = ((31 & middle) << start) | ((31 & ~middle) << 15)
+        d = start + step
+        assert varying.bit_count() == 5 and varying < n // 2
+        count = uniform_identities(masks[d], d, varying)
+        assert 0 <= count <= ones[d] and count % 32 == 0
+        counts.append(count)
+    print("block32", start, counts, sum(counts), "of", n * width)
