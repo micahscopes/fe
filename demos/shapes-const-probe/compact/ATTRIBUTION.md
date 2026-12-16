@@ -260,3 +260,48 @@ are medians across 72 held-out runs per schedule on AMD RDNA 3 WebGPU.
 The ordinary schedule gains 10.4% in GPU span. Placing the pair first
 uses the specialized four-point implementation. The snapshot gain is
 only 0.6%. There is no consistent improvement in host latency.
+
+## Five dispatches with the arithmetic removed
+
+Compile traffic.rs with the same wgpu and pollster as resident.rs.
+Run on Vulkan with support for 1024 invocations per workgroup.
+Each sample reads and writes 4,194,304 words five times, 160 MiB of
+logical traffic. The diagnostic preserves the pass widths and global
+address sets. It omits field operations, local exchange, twiddles and
+fault reporting. It checks every final word against the inverse
+permutation after filling the destination with a sentinel. Each case
+runs twice in mirrored order with one warmup and ten timed iterations.
+
+| Diagnostic | Median GPU span µs |
+| --- | ---: |
+| Contiguous copy | 75.46 |
+| Permutation with one tile | 220.88 |
+| Four tiles | 109.89 |
+| Eight tiles | 84.26 |
+| Sixteen tiles | 88.06 |
+| Four tiles with immutable parameters | 100.48 |
+| Same, one compute pass | 74.11 |
+| Contiguous, immutable, one compute pass | 34.14 |
+
+One compute pass still contains five dependent dispatches. It also
+removes intermediate timestamp pairs in this diagnostic. These times
+describe executable controls. They cannot establish DRAM bandwidth
+or a lower bound for all schedules. Eight tiles win over four here
+but lose in the full transform. Price complete compositions in CTFE.
+
+Repeat with full Fe shaders via resident SHADERS native poll PROBE.
+Use tiles-4, fixed-4, joined-4 and then reverse that order. All three
+use two outer timestamps only. All six dense checks passed. Medians
+exclude round zero and include 20 measurements each.
+
+| Probe | GPU µs | Host ms |
+| --- | ---: | ---: |
+| tiles-4 | 321.024 | 7.187 |
+| fixed-4 | 306.576 | 7.078 |
+| joined-4 | 286.336 | 4.652 |
+
+The fixed and joined controls duplicate the entire parameter table
+per dispatch outside timing. A practical implementation should split
+the small per-dispatch header from shared roots. Group dispatches only
+when their dependencies and observable effects permit it. Host times
+varied substantially. Compare GPU spans for this experiment.

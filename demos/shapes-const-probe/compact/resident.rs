@@ -43,12 +43,13 @@ fn main() {
     };
     let tiles = match probe.as_str() {
         "tiles-2" => 2,
-        "tiles-4" => 4,
+        "tiles-4" | "fixed-4" | "joined-4" => 4,
         "tiles-8" => 8,
         _ => 1,
     };
     let auto = probe == "tiles-auto";
-    let fixed = probe == "fixed";
+    let joined = probe == "joined-4";
+    let fixed = joined || matches!(probe.as_str(), "fixed" | "fixed-4");
     let int64 = probe == "int64";
     let eight = matches!(probe.as_str(), "striped8" | "linear8");
     let subgroup = matches!(probe.as_str(), "paired" | "subgroup");
@@ -58,6 +59,9 @@ fn main() {
     // Diagnostic only. Active polling trades CPU for readback latency.
     let poll = std::env::args().nth(3).as_deref() == Some("poll");
     let winner = mode == "winner";
+    if joined {
+        assert!(matches!(mode.as_str(), "native" | "native-reverse"));
+    }
     let trace = matches!(mode.as_str(), "trace-shapes" | "trace-native");
     let trial = if mode == "trace-shapes" {
         Some(0)
@@ -490,6 +494,17 @@ fn main() {
                 let mut enc = d.create_command_encoder(&Default::default());
                 let mut begin = 0;
                 let mut current = 0;
+                let mut combined = joined.then(|| {
+                    enc.begin_compute_pass(&ComputePassDescriptor {
+                        label: None,
+                        timestamp_writes: Some(ComputePassTimestampWrites {
+                            query_set: &queries,
+                            beginning_of_pass_write_index: Some(0),
+                            end_of_pass_write_index: Some(1),
+                        }),
+                    })
+                    .forget_lifetime()
+                });
                 for i in 0..passes {
                     let width = steps[i as usize];
                     let (pipeline, groups, status, count) = if width == 7 {
@@ -512,22 +527,32 @@ fn main() {
                         }
                     }
                     begin += width;
-                    let mut p = enc.begin_compute_pass(&ComputePassDescriptor {
-                        timestamp_writes: if calibrate || trace {
-                            Some(ComputePassTimestampWrites {
-                                query_set: &queries,
-                                beginning_of_pass_write_index: Some(2 * i),
-                                end_of_pass_write_index: Some(2 * i + 1),
+                    let mut individual;
+                    let p = if let Some(pass) = combined.as_mut() {
+                        pass
+                    } else {
+                        individual = enc
+                            .begin_compute_pass(&ComputePassDescriptor {
+                                timestamp_writes: if calibrate || trace {
+                                    Some(ComputePassTimestampWrites {
+                                        query_set: &queries,
+                                        beginning_of_pass_write_index: Some(2 * i),
+                                        end_of_pass_write_index: Some(2 * i + 1),
+                                    })
+                                } else {
+                                    (i == 0 || i + 1 == passes).then_some(
+                                        ComputePassTimestampWrites {
+                                            query_set: &queries,
+                                            beginning_of_pass_write_index: (i == 0).then_some(0),
+                                            end_of_pass_write_index: (i + 1 == passes).then_some(1),
+                                        },
+                                    )
+                                },
+                                ..Default::default()
                             })
-                        } else {
-                            (i == 0 || i + 1 == passes).then_some(ComputePassTimestampWrites {
-                                query_set: &queries,
-                                beginning_of_pass_write_index: (i == 0).then_some(0),
-                                end_of_pass_write_index: (i + 1 == passes).then_some(1),
-                            })
-                        },
-                        ..Default::default()
-                    });
+                            .forget_lifetime();
+                        &mut individual
+                    };
                     p.set_pipeline(pipeline);
                     p.set_bind_group(
                         0,
@@ -541,6 +566,7 @@ fn main() {
                     p.set_bind_group(1, &status[i as usize + 1], &[]);
                     p.dispatch_workgroups(count, 1, 1);
                 }
+                drop(combined);
                 let count = if calibrate || trace { 2 * passes } else { 2 };
                 enc.resolve_query_set(&queries, 0..count, &resolve, 0);
                 enc.copy_buffer_to_buffer(&resolve, 0, &read, 256, 8 * count as u64);
