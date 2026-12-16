@@ -39,3 +39,34 @@ This checks mathematical values for a private leading region with a
 four-point first subtree. It assumes the shape guard and valid inputs.
 It does not prove that Fe quotation, Wasm, GPU lowering or field arithmetic
 implement the model, or license dropping faults or visible writes.
+
+## Packed workgroup masks
+
+Use Lean 4.35.0 in the compact directory with D set to a build
+directory and SHADERS pointing to the cooperative_tile WGSL exports.
+
+```sh
+export LEAN_PATH="$D"
+lean -o "$D/Layer.olean" Layer.lean
+lean -DwarningAsError=true -o "$D/Packed.olean" Packed.lean
+node packed-certificate.mjs "$SHADERS" > "$D/PackedTables.lean"
+lean -DwarningAsError=true "$D/PackedTables.lean"
+```
+
+Packed.address_eq identifies the interleaved group and lane fields with
+Layer.embed. Packed.both recovers the two division-based phase exponents
+from the union mask. Packed.workgroup combines these facts and bounds
+the products so reduction modulo 2^32 preserves them. The hypotheses
+cover all 64 lanes, all seven steps and every legal group and start.
+Here s is the start, j is the step and s+t is the group index width.
+
+The extractor reads literal arguments of cached_region in five shaders.
+Lean independently builds the shapes, descends to the composition at
+each cut, checks all table words and specializes the theorem to each
+table. In the negative check, replacing the 4M layer-two word 3145731
+with 3145730 makes the kernel decide that the table check is false.
+
+The trust boundary includes extraction and connecting the model to the
+Fe and WGSL operations. The shader digests identify the exact inputs.
+The proof covers addresses and exponents. It does not verify barrier
+execution, field multiplication, general compiler lowering or hardware.
