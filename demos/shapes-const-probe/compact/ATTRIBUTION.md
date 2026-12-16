@@ -1106,3 +1106,42 @@ synchronization or resource transitions. Preserve mask 5. A cost model
 adding independent pass times would miss the interaction. Check adjacent
 pipeline transitions under the actual grouping before generalizing
 these prices to new schedules.
+
+### Compute-pass boundaries under two outer timestamps
+
+Use the same runner and directory as above. Bit i ends the current
+compute pass after dispatch i. The control keeps its original grouping.
+Every variant retains the same five dispatches, bindings and one queue
+submission. Only the first and last compute passes write timestamps.
+
+```bash
+for cuts in 0 8 15; do
+    i=0
+    for policy in fe fe-terminal fe-terminal fe; do
+        i=$((i+1))
+        stem="$LOGS/cuts-$cuts-$i"
+        gpu-run -- "$OUT/terminal" "$LOGS/shared" native poll placed-auto "$policy" "$cuts" \
+            >"$stem.log" 2>"$stem.err" || exit 1
+    done
+done
+python3 terminal_report.py "$LOGS" 0 8 15
+```
+
+RTX 5090, 20 measured transforms per cell, all 12 processes passed
+dense verification. FNV-1a fingerprints over validated SPIR-V agree
+across groupings and differ between policies only for the final module.
+
+| Dispatches per compute pass | Mask 5 GPU µs | Mask 21 GPU µs | Mask 5 host ms | Mask 21 host ms |
+|---|---:|---:|---:|---:|
+| 5 | 209.584 | 244.640 | 12.6207 | 13.3370 |
+| 4 + 1 | 214.432 | 214.576 | 12.7239 | 12.9145 |
+| 1 + 1 + 1 + 1 + 1 | 237.776 | 238.048 | 12.8855 | 12.9039 |
+
+One boundary before the final dispatch removes 34.912 µs of the
+35.056 µs difference without adding timestamp queries. The boundary
+costs 4.848 µs for mask 5 and saves 30.064 µs for mask 21. A constant
+boundary charge independent of adjacent implementations cannot model
+both signs. Keep the joined mask 5. This experiment identifies an
+interaction at the compute-pass level. It does not distinguish Vulkan
+command generation from driver decisions or localize the effect to
+the immediately preceding dispatch.

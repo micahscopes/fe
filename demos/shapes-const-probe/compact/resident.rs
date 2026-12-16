@@ -284,6 +284,12 @@ fn main() {
         let mut round_form = None;
         let terminal_probe = policy.as_deref() == Some("fe-terminal");
         assert!(!terminal_probe || from_fe);
+        // Bit i ends a compute pass after dispatch i. Keep outer timestamps only.
+        let pass_cuts = if from_fe && mode == "native" {
+            std::env::args().nth(6).map(|s| s.parse::<u32>().unwrap())
+        } else {
+            None
+        };
         let mut products = 0u32;
         let command = if select_rounds {
             0xfffffff2u32
@@ -685,6 +691,12 @@ fn main() {
                 }
                 q.submit([enc.finish()]);
             }
+            let boundaries = if use_variants { pass_cuts.unwrap_or(0) } else { 0 };
+            if pass_cuts.is_some() && use_variants {
+                assert_eq!(steps.as_slice(), &[7, 2, 7, 2, 4]);
+                assert!(boundaries < 16);
+                eprintln!("{name} boundaries {boundaries}");
+            }
             let p = 2013265921u64;
             for round in (if cooperative { -1i32 } else { 0 })..=10 {
                 let mut input = vec![1u32; n as usize];
@@ -713,18 +725,25 @@ fn main() {
                 let mut begin = 0;
                 let mut current = 0;
                 // Separate passes only for attribution. Preserve fixed bindings.
-                let mut combined = (joined && !trace).then(|| {
-                    enc.begin_compute_pass(&ComputePassDescriptor {
-                        label: None,
-                        timestamp_writes: Some(ComputePassTimestampWrites {
-                            query_set: &queries,
-                            beginning_of_pass_write_index: Some(0),
-                            end_of_pass_write_index: Some(1),
-                        }),
-                    })
-                    .forget_lifetime()
-                });
+                let mut combined = None;
                 for i in 0..passes {
+                    if joined && !trace && (i == 0 || boundaries & (1 << (i - 1)) != 0) {
+                        drop(combined.take());
+                        let last = boundaries >> i == 0;
+                        combined = Some(
+                            enc.begin_compute_pass(&ComputePassDescriptor {
+                                label: None,
+                                timestamp_writes: (i == 0 || last).then_some(
+                                    ComputePassTimestampWrites {
+                                        query_set: &queries,
+                                        beginning_of_pass_write_index: (i == 0).then_some(0),
+                                        end_of_pass_write_index: last.then_some(1),
+                                    },
+                                ),
+                            })
+                            .forget_lifetime(),
+                        );
+                    }
                     let width = steps[i as usize];
                     let count = if let Some(groups) = launches[i as usize] {
                         groups

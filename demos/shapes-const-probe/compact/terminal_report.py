@@ -4,11 +4,14 @@ from statistics import median
 import sys
 
 root = Path(sys.argv[1])
-for mode in ("trace-native", "native"):
+cuts = sys.argv[2:]
+fingerprints = {}
+for mode in cuts or ("trace-native", "native"):
     for policy, blocks in (("fe", (1, 4)), ("fe-terminal", (2, 3))):
         samples = []
         for block in blocks:
-            base = root / f"terminal-{mode}-{block}"
+            series = "cuts" if cuts else "terminal"
+            base = root / f"{series}-{mode}-{block}"
             err = base.with_suffix(".err").read_text()
             lines = base.with_suffix(".log").read_text().splitlines()
             assert lines[0] == "NVIDIA GeForce RTX 5090"
@@ -21,6 +24,13 @@ for mode in ("trace-native", "native"):
             assert err.count(f"validated {policy} ") == 6
             assert err.count("cooperative=false extended=true") == int(wide)
             assert err.count("cooperative=true extended=true") == 2
+            if cuts:
+                assert f"mixed22 boundaries {mode}" in err.splitlines()
+                modules = [line.split()[-1] for line in err.splitlines()
+                           if line.startswith("module fnv1a ")]
+                assert len(modules) == 6
+                assert fingerprints.setdefault(policy, modules) == modules
+                assert not any(line.startswith("sample ") for line in lines)
             rows = [(i, line.split()) for i, line in enumerate(lines)
                     if line.startswith("mixed22 7 ")]
             assert [int(r[2]) for _, r in rows] == list(range(11))
@@ -34,3 +44,6 @@ for mode in ("trace-native", "native"):
                         passes.append(int(parts[5]) / 1000)
                 samples.append([float(row[3])*1000, float(row[4]), *passes])
         print(mode, policy, *(round(median(xs), 4) for xs in zip(*samples)))
+if cuts:
+    assert fingerprints["fe"][:-1] == fingerprints["fe-terminal"][:-1]
+    assert fingerprints["fe"][-1] != fingerprints["fe-terminal"][-1]

@@ -153,5 +153,13 @@ pub fn validated(text: &str, mode: &str, planned: bool) -> Vec<u32> {
         spvContextDestroy(ctx);
         eprintln!("validated {mode} {} words", words.len());
     }
+    // Stable diagnostic fingerprint over the exact little-endian module.
+    let hash = words
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        });
+    eprintln!("module fnv1a {hash:016x}");
     words
 }
