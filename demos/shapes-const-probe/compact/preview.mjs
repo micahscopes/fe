@@ -45,7 +45,7 @@ const commands=new Set()
 for(const [,entry] of controls){
     words.length=0
     const passes=fe[entry](0,-1,0,0xdeadbeef)>>>0
-    if(!passes||passes>16||words.length!==3||(fe.shader_pair(words[0])>>>0)>5||
+    if(!passes||passes>16||words.length!==3||(fe.shader_pair(words[0])>>>0)>6||
         commands.has(words[0]))throw Error('Invalid profile '+entry)
     commands.add(words[0])
 }
@@ -122,45 +122,55 @@ const prices=gridProfile.rows.map(({columns:t,alpha256,ns},i)=>{
 if(columns!==2**prices.indexOf(Math.min(...prices)))throw Error('Wrong register choice')
 // Bind the ordered pair of specialized shaders to its actual calibration.
 // A different pass tag, root expression or scratch layout invalidates it.
-const axisID=[...commands].find(id=>fe.shader_pair(id)===5)
-inputs.axis_setup=artifact('axis_setup.wgsl').toString()
-const axisWord=Number(inputs.axis_setup.match(/dispatch\(array<Layer, 16>.*?, (\d+)u\);/)?.[1])
-const cut=axisWord>>>28
-const axisProfile=JSON.parse(local('axis-profile.json'))
-words.length=0
-if(!axisID||fe.draw_graph(axisID,axisWord,cut,137)!==0||axisProfile.vendor!=='amd'||
-   axisProfile.architecture!=='rdna-3'||axisProfile.points!==65536||axisProfile.rows.length!==3)
-    throw Error('Stale axis plan')
-const axisRows=[...String.fromCharCode(...words).matchAll(/<tr( aria-current='true')?><th>(\d+) \+ (\d+)<\/th><td>(\d+) &times; (\d+)<\/td><td>(\d+)<\/td>/g)]
-if(axisRows.length!==3)throw Error('Missing axis costs')
-const axisPrices=axisProfile.rows.map(({cut:split,alpha256,ns},i)=>{
-    const row=axisRows[i]
-    if(split!==6+2*i||!!row[1] !== (split===cut)||
-       row.slice(2,6).map(Number).join()!==[split,16-split,2**split,2**(16-split)].join()||
-       ns.length!==36||ns.some(n=>!Number.isSafeInteger(n)||n<=0))throw Error('Invalid axis calibration')
-    const sorted=ns.slice().sort((a,b)=>a-b)
-    if(Math.abs(2*Number(row[6])-sorted[17]-sorted[18])>1)throw Error('Wrong axis median')
-    for(const [pass,start] of [0,split].entries()){
-        const code=artifact('axis_'+split+'_'+start+'.wgsl').toString()
-        const ids=new Map()
-        const normalized=code.replace(/\bv\d+\b/g,key=>{
-            if(!ids.has(key))ids.set(key,'v'+ids.size)
-            return ids.get(key)
-        })
-        if(createHash('sha256').update(normalized).digest('hex')!==alpha256[pass])
-            throw Error('Stale axis shader')
-        if(split===cut)inputs[pass?'axis_second':'axis_first']=code
-    }
-    return Number(row[6])
-})
-if(cut!==6+2*axisPrices.indexOf(Math.min(...axisPrices))||
-    axisWord!==cut*2**28+(16-cut)*2**24+(1024>>cut)*65536+(1024>>(16-cut))*256+2)
-    throw Error('Wrong axis choice')
-for(const i of [0,1]){
+for(const key of ['axis','prefix']){
+    const saved=key==='prefix'
+    const axisID=[...commands].find(id=>fe.shader_pair(id)===(saved?6:5))
+    inputs[key+'_setup']=artifact(key+'_setup.wgsl').toString()
+    const axisWord=Number(inputs[key+'_setup'].match(/dispatch\(array<Layer, 16>.*?, (\d+)u\);/)?.[1])
+    const cut=axisWord>>>28
+    const axisProfile=JSON.parse(local(key+'-profile.json'))
     words.length=0
-    if(fe.axis_private(axisWord,i,0,0xdeadbeef)!==2||
-        words.join()!==[i*cut,i?16-cut:cut,1+i,64,i,1-i,0,2*i].join())
-        throw Error('Stale axis descriptor')
+    if(!axisID||fe.draw_graph(axisID,axisWord,cut,137)!==0||axisProfile.vendor!=='amd'||
+       axisProfile.architecture!=='rdna-3'||axisProfile.points!==65536||axisProfile.rows.length!==(saved?4:3))
+        throw Error('Stale axis plan')
+    const graph=String.fromCharCode(...words)
+    const axisRows=[...graph.matchAll(/<tr( aria-current='true')?><th>(\d+) \+ (\d+)<\/th><td>(\d+) &times; (\d+)<\/td><td>(\d+)<\/td>/g)]
+    if(axisRows.length!==3)throw Error('Missing axis costs')
+    const axisPrices=axisProfile.rows.map(({cut:split,alpha256,ns},i)=>{
+        const control=i===3
+        const row=axisRows[i]
+        if(control){
+            if(split!==0||!graph.includes('<th>1 + 7 + 1 + 7</th><td>Cut</td><td>'))throw Error('Missing cut')
+        }else if(split!==6+2*i||!!row[1] !== (split===cut)||
+                 row.slice(2,6).map(Number).join()!==[split,16-split,2**split,2**(16-split)].join())
+            throw Error('Invalid split')
+        if(ns.length!==36||ns.some(n=>!Number.isSafeInteger(n)||n<=0))throw Error('Invalid axis calibration')
+        const sorted=ns.slice().sort((a,b)=>a-b)
+        const price=Number(control?graph.match(/<td>Cut<\/td><td>(\d+)<\/td>/)?.[1]:row[6])
+        if(!price||Math.abs(2*price-sorted[17]-sorted[18])>1)throw Error('Wrong axis median')
+        for(const [pass,start] of [0,split].entries()){
+            const code=artifact(control?(pass?'active_visible_round.wgsl':'active_visible.wgsl'):
+                saved&&!pass?'snapshot_'+split+'.wgsl':'axis_'+split+'_'+start+'.wgsl').toString()
+            const ids=new Map()
+            const normalized=code.replace(/\bv\d+\b/g,key=>{
+                if(!ids.has(key))ids.set(key,'v'+ids.size)
+                return ids.get(key)
+            })
+            if(createHash('sha256').update(normalized).digest('hex')!==alpha256[pass])
+                throw Error('Stale axis shader')
+            if(split===cut)inputs[key+(pass?'_second':'_first')]=code
+        }
+        return price
+    })
+    if(cut!==6+2*axisPrices.indexOf(Math.min(...axisPrices))||
+        axisWord!==cut*2**28+(16-cut)*2**24+(1024>>cut)*65536+(1024>>(16-cut))*256+(saved?0x82:2))
+        throw Error('Wrong axis choice')
+    for(const i of [0,1]){
+        words.length=0
+        if((saved?fe.saved_snapshot:fe.axis_private)(axisWord,i,0,0xdeadbeef)!==2||
+            words.join()!==[i*cut,i?16-cut:cut,1+i,64,i,1-i,0,saved&&!i?4:2*i].join())
+            throw Error('Stale axis descriptor')
+    }
 }
 // The Wasm planner and the GPU specialization must name the same winner.
 // Compare the complete shader, permitting only the generated function name.

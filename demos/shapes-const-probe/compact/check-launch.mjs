@@ -18,10 +18,10 @@ const {instance:{exports:fe}}=await WebAssembly.instantiate(readFileSync(file),{
 }})
 const tiles=fe.web_tiles()
 assert.ok([1,2,4].includes(tiles))
-for(const [entry,key] of Object.entries({axis_private:'axes@measured',register_private:'grid@measured',group_private:'groups@measured',group_visible:'groups@exposed',cached_private:'cached@measured',cached_visible:'cached@exposed',
+for(const [entry,key] of Object.entries({saved_snapshot:'prefix@exposed',axis_private:'axes@measured',register_private:'grid@measured',group_private:'groups@measured',group_visible:'groups@exposed',cached_private:'cached@measured',cached_visible:'cached@exposed',
         local_private:'b65536@measured',local_visible:'b65536@exposed',rtx_replay:'rtx@replay'})) {
     const {command,schedule,steps}=profiles[key]
-    assert.equal(fe.setup_opcode(command)>>>0,command===4||command===3||key.startsWith('groups@')?0xfffffff6:command)
+    assert.equal(fe.setup_opcode(command)>>>0,(command===4||command===5)||command===3||key.startsWith('groups@')?0xfffffff6:command)
     const call=(word,next,status=0,guard=0xdeadbeef)=>{
         log=[]
         return fe[entry](word,next,status,guard)>>>0
@@ -32,8 +32,8 @@ for(const [entry,key] of Object.entries({axis_private:'axes@measured',register_p
     let start=0
     for(const [i,width] of steps.entries()){
         assert.equal(call(schedule,i),steps.length)
-        assert.deepEqual(log,[start,width,command===4?i+1:+(width>=7),command===4||width===8?64:width===7?512/(entry==='rtx_replay'?1:tiles):1024/(2**width),i%2,1-i%2,
-            command===4||width>=7?0:2**width,i===steps.length-1?2:i===0&&key.endsWith('@exposed')?1:0])
+        assert.deepEqual(log,[start,width,(command===4||command===5)?i+1:+(width>=7),(command===4||command===5)||width===8?64:width===7?512/(entry==='rtx_replay'?1:tiles):1024/(2**width),i%2,1-i%2,
+            (command===4||command===5)||width>=7?0:2**width,i===steps.length-1?2:i===0&&key.endsWith('@exposed')?command===5?4:1:0])
         // Check every layer, including the interior of a fused dispatch.
         // The independently captured trace records the actual GPU calls.
         for(let d=start;d<start+width;d++){
@@ -75,7 +75,7 @@ for(let vector=0;vector<3;vector++){
         snapshot[2*i]=(a+b)%p
         snapshot[2*i+1]=(a+p-b)%p
     }
-    for(const [kind,expected] of [[1,snapshot],[2,reference(input)]]){
+    for(const [kind,expected] of [[1,snapshot],[4,snapshot],[2,reference(input)]]){
         const mark=fe.arena_mark(),ptr=fe.alloc(4*n)>>>0
         new Uint8Array(fe.memory.buffer,ptr,4*n).set(new Uint8Array(expected.buffer))
         assert.equal(fe.browser_verify(vector,kind,ptr,4*n),n)
@@ -108,8 +108,8 @@ console.log('input lifetime verified')
 if(process.argv.includes('--exhaustive')){
     const checkGraph=vm.runInNewContext(readFileSync(new URL('check-graph.js',import.meta.url),'utf8')+'\ncheckGraph')
     const summary=await checkGraph(readFileSync(file),{setup:profiles,traces},true)
-    assert.equal(summary.paths,9)
-    assert.equal(summary.nodes,9*16*32768)
+    assert.equal(summary.paths,10)
+    assert.equal(summary.nodes,10*16*32768)
     assert.equal(summary.fields,19)
     console.log(summary)
 }

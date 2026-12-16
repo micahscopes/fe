@@ -70,6 +70,7 @@ pub fn record(_ pipeline: u32, _ extent: u32, _ destination: u32, _ publication:
     uses (log: mut Log) {
     if !valid_pass(pipeline, extent) || !ingot::buffer_bridge::valid_readback(destination, publication)
         || (publication == 3 && (pipeline != 0 || extent != (ingot::PRODUCT_WORDS/16+63)/64))
+        || (publication == ingot::browser_plan::SAVED && (pipeline != 1 || extent != ingot::PREFIX_AXES.first.groups))
         || (pipeline == 2 && (destination != 0 || publication != 2))
         || (destination == 2 && pipeline != 0) { return 1 }
     commands::createCommandEncoder()

@@ -2,7 +2,7 @@ use std::wasm::Log
 use ingot::browser_plan::{N, GUARD}
 
 pub const fn begin(_ state: u32, _ bytes: u32) -> u32 {
-    if bytes != 8 && bytes != 12 && bytes != 8+4*N && bytes != 8+4*ingot::PRODUCT_WORDS { return 0 }
+    if bytes != 8 && bytes != 12 && bytes != 8+4*N && bytes != 12+4*N && bytes != 8+4*ingot::PRODUCT_WORDS { return 0 }
     webgpu_queue::begin(state)
 }
 

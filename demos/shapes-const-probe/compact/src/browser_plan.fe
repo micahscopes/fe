@@ -7,11 +7,18 @@ use core::ptr::MemVec
 use core::num::IntDowncast
 
 const fn needs_snapshot(_ command: u32) -> bool {
-    command == 0xfffffff7 || command == 0xfffffff9 || command == GROUP_VISIBLE_ID
+    command == 0xfffffff7 || command == 0xfffffff9 || command == GROUP_VISIBLE_ID || command == ingot::PREFIX_ID
 }
 
 pub const fn setup_opcode(_ command: u32) -> u32 {
-    if command == GROUP_PRIVATE_ID || command == GROUP_VISIBLE_ID || command == ingot::GRID_ID || command == ingot::AXIS_ID { 0xfffffff6 } else { command }
+    if command == GROUP_PRIVATE_ID || command == GROUP_VISIBLE_ID || command == ingot::GRID_ID || command == ingot::AXIS_ID || command == ingot::PREFIX_ID { 0xfffffff6 } else { command }
+}
+
+// The logical snapshot is identical. SAVED reads it from the extra
+// immutable output while the ordinary destination remains private.
+pub const SAVED: u32 = 4
+pub const fn snapshot(_ publication: u32) -> bool {
+    publication == 1 || publication == SAVED
 }
 
 pub const GUARD: u32 = 0xdeadbeef
@@ -52,8 +59,8 @@ pub const fn grid_plan(_ command: u32, _ word: u32, _ first: RegisterGrid, _ sec
         let grid = if k == 0 { first } else { second }
         entries[k as usize] = Launch {
             start: k*cut, width: grid.digit_bits*grid.rounds,
-            pipeline: if command == ingot::AXIS_ID { 1+k } else { 1 }, groups: grid.groups,
-            source: k, destination: 1-k, radix: 0, publish: 2*k,
+            pipeline: if command == ingot::AXIS_ID || command == ingot::PREFIX_ID { 1+k } else { 1 }, groups: grid.groups,
+            source: k, destination: 1-k, radix: 0, publish: if k == 0 && command == ingot::PREFIX_ID { SAVED } else { 2*k },
         }
         k += 1
     }
@@ -191,7 +198,7 @@ pub fn input(_ vector: u32) -> u32 uses (sink: mut wasm_words::WordSink) {
 }
 
 pub fn verify(_ vector: u32, _ publication: u32, _ result: std::wasm::HostText) -> u32 {
-    if vector >= VECTORS || result.len() != 4*N || (publication != 1 && publication != 2) { return REJECT }
+    if vector >= VECTORS || result.len() != 4*N || (!snapshot(publication) && publication != 2) { return REJECT }
     let bytes = result.copy()
     let factor = if vector == 1 { power(ROOT, N-1) } else { ROOT }
     var w: u64 = 1
@@ -202,7 +209,7 @@ pub fn verify(_ vector: u32, _ publication: u32, _ result: std::wasm::HostText) 
         let value = (bytes.byte_at(j) as u64) | ((bytes.byte_at(j+1) as u64) << 8)
             | ((bytes.byte_at(j+2) as u64) << 16) | ((bytes.byte_at(j+3) as u64) << 24)
         if value >= P { return i }
-        if publication == 1 {
+        if snapshot(publication) {
             let a = sample(vector, i/2, geometric)
             let b = sample(vector, i/2+N/2, (geometric*HALF)%P)
             let expected = if i%2 == 0 { (a+b)%P } else { (a+P-b)%P }
@@ -287,7 +294,7 @@ fn deliver<M: core::actor::Request, A: core::actor::Handles<M>>(_ a: mut A, _ m:
 
 fn decide(_ p: Plan, _ word: u32, _ base: u32, _ ready: u32, _ fault: u32, _ guard: u32) -> Decision {
     var executor = Executor { base, ready, expected: p.word, count: p.count,
-        publishes: p.entries[0].publish == 1 }
+        publishes: snapshot(p.entries[0].publish) }
     if needs_snapshot(p.command) {
         deliver(mut executor, Advance<true> { word, fault, guard })
     } else {

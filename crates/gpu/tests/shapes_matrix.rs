@@ -1257,6 +1257,8 @@ fn register_grid() {
     let diags = db.run_on_ingot(ingot);
     assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
     let find = |name| find_func(&db, ingot.root_mod(&db), name).unwrap();
+    let prefix_setup = lower_function(&db, find("prefix_setup")).unwrap();
+    let (prefix_shader, _) = wgsl_roundtrip(&prefix_setup.module);
     let axis_setup = lower_function(&db, find("axis_setup")).unwrap();
     let (axis_shader, _) = wgsl_roundtrip(&axis_setup.module);
     let setup = lower_function(&db, find("register_setup")).unwrap();
@@ -1308,6 +1310,7 @@ fn register_grid() {
     common::naga_roundtrip(&shader).unwrap();
     if let Some(dir) = common::out_dir() {
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("prefix_setup.wgsl"), prefix_shader).unwrap();
         std::fs::write(dir.join("axis_setup.wgsl"), axis_shader).unwrap();
         std::fs::write(dir.join("register_setup.wgsl"), setup_shader).unwrap();
         std::fs::write(dir.join("register_round.wgsl"), &shader).unwrap();

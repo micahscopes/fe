@@ -18,9 +18,9 @@ let log=[]
 const {instance:{exports:fe}}=await WebAssembly.instantiate(bytes,{env:{receive_input(){throw Error('Unexpected input vector')},
     sys_wasm_log_u64:x=>log.push(Number(x)),__fe_revert(){throw Error('trap')}
 }})
-assert.equal(fe.explorer_page(),9)
+assert.equal(fe.explorer_page(),10)
 const controls=String.fromCharCode(...log)
-assert.equal((controls.match(/<option /g)??[]).length,9)
+assert.equal((controls.match(/<option /g)??[]).length,10)
 // Cover every listener, graph button and key, plus unknown handles
 // and both sides of the input bound. Check the emitted operation order.
 for(const handler of [0,1,2,3,4,5,0xffffffff])
@@ -43,18 +43,18 @@ for(const [id,x] of [[2,1],[0,0],[1,513],[0xffffffff,512]]){
     assert.equal(fe.encode_pass(id,x),1)
     assert.deepEqual(log,[])
 }
-// Exhaust all thirteen-pipeline reply orders and every invalid single reply
+// Exhaust all sixteen-pipeline reply orders and every invalid single reply
 // at each pending set. This check exercises the emitted Wasm directly.
 log=[]
 const initial=fe.pipeline_batch()
-assert.equal(initial,16383)
-const slots=Array.from({length:13},(_,i)=>i)
+assert.equal(initial,131071)
+const slots=Array.from({length:16},(_,i)=>i)
 assert.deepEqual(log,slots.flatMap(x=>[x,x,x]))
 const counted=new Map()
 function completions(state,slots){
-    assert.equal(state,8192+slots.reduce((mask,x)=>mask|(1<<x),0))
+    assert.equal(state,65536+slots.reduce((mask,x)=>mask|(1<<x),0))
     if(counted.has(state))return counted.get(state)
-    for(const x of [...Array(14).keys(),0xffffffff]){
+    for(const x of [...Array(17).keys(),0xffffffff]){
         assert.equal(fe.pipeline_reply(state,x,x,0),0)
         assert.equal(fe.pipeline_reply(state,x,x^1,1),0)
         if(!slots.includes(x))assert.equal(fe.pipeline_reply(state,x,x,1),0)
@@ -65,7 +65,7 @@ function completions(state,slots){
     counted.set(state,count)
     return count
 }
-assert.equal(completions(initial,slots),6227020800)
+assert.equal(completions(initial,slots),20922789888000)
 assert.equal(fe.pipeline_reply(0,0,0,1),0)
 function checkEncoder(id,x){
     log=[]
@@ -85,7 +85,7 @@ function queue(name,args,state,commands){
     assert.deepEqual(log,commands)
 }
 const guard=0xdeadbeef
-for(const size of [8,12,bytesPerVector+8]){
+for(const size of [8,12,bytesPerVector+8,bytesPerVector+12]){
     queue('queue_issue',[2,size],3,[1,0,2,1,0,size])
     queue('queue_issue',[3,size],0,[])
 }
@@ -103,6 +103,11 @@ for(const n of [7,0xffffffff])queue("release_buffers",[n],1,[])
 layout('allocate_buffers',[65536],[0,4,140,1,4,136,2,bytesPerVector+8,140,
     3,bytesPerVector+4,140,4,bytesPerVector+4,140,5,bytesPerVector+8,9])
 for(const n of [0,65535,65537,0xffffffff])layout('allocate_buffers',[n],[])
+for(let n=0;n<=7;n++)queue('release_saved',[n],0,Array.from({length:n},(_,i)=>n-i-1))
+queue('release_saved',[8],1,[])
+layout('allocate_saved',[65536],[0,4,140,1,4,136,2,bytesPerVector+8,140,
+    3,bytesPerVector+4,140,4,bytesPerVector+4,140,5,bytesPerVector+12,9,6,bytesPerVector+4,140])
+for(const n of [0,65535,65537,0xffffffff])layout('allocate_saved',[n],[])
 // Check the complete descriptor stream, including groups unused by a profile.
 log=[]
 fe.bind_groups()
@@ -115,10 +120,18 @@ const sharedBindings=log.slice()
 log=[]
 fe.axis_groups()
 assert.deepEqual(log,[...sharedBindings,7,2,0,3,4,3,2,8,2,1,1,0])
+const axes=log.slice()
+log=[]
+fe.saved_groups()
+assert.deepEqual(log,[...axes.slice(0,19),2,1,0,4,3,4,2,6,...axes.slice(33)])
 const statusCopy=[0,0,5,0,4]
 const record=(id,x,copy)=>[5,6,0,7,1,id,2,0,0,2,1,1,3,x,4,...copy,8]
 layout('record_commands',[0,512,2,0],record(0,512,[...statusCopy,2,0,5,4,4,2,bytesPerVector+4,5,8,4]))
-for(const args of [[1,1,2,0],[0,1,2,1],[0,1,3,0],[1,1,0,3],[0,0,0,0],[1,513,1,1],[2,1,0,0]])
+const savedCopy=[...statusCopy,4,bytesPerVector,5,4,4,6,0,5,8,bytesPerVector,6,bytesPerVector,5,bytesPerVector+8,4]
+layout('readback_copies',[1,4],savedCopy)
+layout('readback_copies',[0,4],[])
+layout('record_commands',[1,64,1,4],record(1,64,savedCopy))
+for(const args of [[0,64,1,4],[1,63,1,4],[1,64,0,4],[2,64,1,4],[1,1,2,0],[0,1,2,1],[0,1,3,0],[1,1,0,3],[0,0,0,0],[1,513,1,1],[2,1,0,0]])
     layout('record_commands',args,[])
 layout('readback_copies',[2,0],[...statusCopy,2,0,5,4,4,2,bytesPerVector+4,5,8,4])
 for(const dst of [0,1])for(const publication of [0,1,2]){
@@ -165,15 +178,16 @@ const arena=4*65536*4+32
 function waves(budget,width){
     log=[]
     assert.equal(fe.profile_waves(budget),width)
-    assert.equal(log.length,width?18:0)
+    assert.equal(log.length,width?20:0)
     return Array.from({length:log.length/2},(_,i)=>log.slice(i*2,i*2+2))
 }
-waves(arena-1,0)
-const serial=waves(arena,1), paired=waves(2*arena,2)
-assert.deepEqual(waves(2*arena-1,1),serial)
+const savedArena=arena+bytesPerVector+8
+waves(savedArena-1,0)
+const serial=waves(savedArena,1), paired=waves(savedArena+arena,2)
+assert.deepEqual(waves(savedArena+arena-1,1),serial)
 assert.deepEqual(waves(3*1024*1024,2),paired)
 const bases=new Map(serial)
-assert.equal(bases.size,9)
+assert.equal(bases.size,10)
 assert.deepEqual([...paired].sort(),[...serial].sort())
 const waits=new Map(Object.values(setup).map(({command,steps})=>[command,1+3*steps.length]))
 function span(list){
@@ -197,11 +211,13 @@ for(const [c,b] of paired)for(const [d,e] of paired)if(c!==d){
 }
 for(const [entry,name] of Object.entries({cached_private:'cached@measured',cached_visible:'cached@exposed',
         local_private:'b65536@measured',local_visible:'b65536@exposed',rtx_replay:'rtx@replay',
-        axis_private:'axes@measured',register_private:'grid@measured',group_private:'groups@measured',group_visible:'groups@exposed'})){
+        saved_snapshot:'prefix@exposed',axis_private:'axes@measured',register_private:'grid@measured',group_private:'groups@measured',group_visible:'groups@exposed'})){
     assert(controls.includes(`<option data-entry='${entry}' value='${name}'>`))
     const {command,schedule,steps}=setup[name]
     const grouped=name.startsWith('groups@')
-    assert.equal(fe.shader_pair(command),command===4?5:command===3?4:grouped?(entry==='group_visible'?3:2):entry==='rtx_replay'?1:0)
+    assert.equal(fe.shader_pair(command),command===5?6:command===4?5:command===3?4:grouped?(entry==='group_visible'?3:2):entry==='rtx_replay'?1:0)
+    const pair=fe.shader_pair(command)
+    queue('pipeline_range',[command],pair>=5?3:2,[pair===6?13:2*pair,+(pair===6)])
     for(const [cursor,event,value,word] of [
         [0,16,0,schedule],[15*32768,19,0,schedule],[0,20,32768,schedule],
         [16*32768,21,0,schedule],[0,23,0,schedule],[0,22,0,schedule^1]
@@ -291,7 +307,7 @@ for(const [entry,name] of Object.entries({cached_private:'cached@measured',cache
         assert.deepEqual(log,expected)
     }
     const reject=0xffffffff
-    drive(base,0,1,[command,512,1,0,4,grouped||command===4||command===3?0xfffffff6:command,2,0,4,guard])
+    drive(base,0,1,[command,512,1,0,4,grouped||command===5||command===4||command===3?0xfffffff6:command,2,0,4,guard])
     drive(base,schedule,reject,[])
     drive(base-2,0,reject,[])
     drive(0xfffffffc,0,reject,[],0,guard,0xfffffffc)
@@ -300,6 +316,7 @@ for(const [entry,name] of Object.entries({cached_private:'cached@measured',cache
         const vector=Math.floor(index/count), first=index%count===0
         const writes=first?[3+row[4],0,bytesPerVector,vector,
             3,bytesPerVector,4,guard,4,bytesPerVector,4,guard]:[]
+        if(row[7]===4)writes.push(6,bytesPerVector,4,guard)
         writes.push(2,0,4,row[0])
         if(row[6])writes.push(2,bytesPerVector+4,4,row[6])
         drive(ready,schedule,2,[vector,+first,...row,...writes])
@@ -311,32 +328,33 @@ for(const [entry,name] of Object.entries({cached_private:'cached@measured',cache
     drive(end,schedule,0,[])
     drive(end,schedule,reject,[],50)
     drive(end+2,schedule,reject,[])
-    if(entry==='axis_private'||entry==='register_private'){
-        if(entry==='axis_private'){
+    const saved=entry==='saved_snapshot'
+    if(saved||entry==='axis_private'||entry==='register_private'){
+        if(saved||entry==='axis_private'){
             const cut=schedule>>>28
             assert([6,8,10].includes(cut))
-            assert.deepEqual(trace,[[0,cut,1,64,0,1,0,0],[cut,16-cut,2,64,1,0,0,2]])
-            const observations=JSON.parse(readFileSync(new URL('axis-profile.json',import.meta.url))).rows
+            assert.deepEqual(trace,[[0,cut,1,64,0,1,0,saved?4:0],[cut,16-cut,2,64,1,0,0,2]])
+            const observations=JSON.parse(readFileSync(new URL(saved?'prefix-profile.json':'axis-profile.json',import.meta.url))).rows
             const medians=observations.map(({cut,ns})=>{
                 assert.equal(ns.length,36)
                 const samples=ns.slice().sort((a,b)=>a-b)
                 return [cut,Math.round((samples[17]+samples[18])/2)]
             })
-            assert.deepEqual(medians.map(row=>row[0]),[6,8,10])
-            console.log(`namespace axis_private
+            assert.deepEqual(medians.map(row=>row[0]),saved?[6,8,10,0]:[6,8,10])
+            console.log(`namespace ${entry}
 def offers : List (List Nat) := ${lean(medians)}
 def chosen : Nat := ${cut}
 -- Each side has at least two whole quartets and at most ten bits.
 theorem complete (k : Nat) (lo : 4 ≤ k) (hi : k ≤ 10)
     (other : 16 - k ≤ 10) (even : k % 2 = 0) :
     k ∈ offers.map (fun row => row.headD 0) := by
-  change k ∈ [6,8,10]
+  change k ∈ ${lean(medians.map(row=>row[0]))}
   simp
   omega
 theorem cheapest : offers.any (fun row => row.headD 0 == chosen &&
     offers.all (fun alt => (row[1]?).getD 0 ≤ (alt[1]?).getD 0)) = true := by decide +kernel
 #print axioms cheapest
-end axis_private`)
+end ${entry}`)
         }else{
             assert.deepEqual(trace,[[0,8,1,64,0,1,0,0],[8,8,1,64,1,0,0,2]])
         }

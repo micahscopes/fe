@@ -12,7 +12,7 @@ pub struct BindBuffers {}
 // A whole immutable verification vector or a single scalar, in bytes.
 pub struct Payload { pub bytes: u32, pub value: u32 }
 pub struct GroupDescriptor {
-    pub pipeline: u32, pub layout: u32, pub entries: [Buffer; 3], pub count: u32,
+    pub pipeline: u32, pub layout: u32, pub entries: [Buffer; 4], pub count: u32,
 }
 pub struct Group { pub slot: u32 }
 impl core::Copy for Buffer {}
@@ -67,7 +67,7 @@ const fn bind<const L: usize>(_ src: [u8; L]) -> Code<Item> {
                     log_u64(d.pipeline as u64)
                     log_u64(d.layout as u64)
                     log_u64(d.count as u64)
-                    for i in 0..3 {
+                    for i in 0..4 {
                         if i < (d.count as usize) { log_u64(d.entries[i].slot as u64) }
                     }
                     Group { slot }
@@ -138,9 +138,11 @@ const CONFIG: u32 = 1
 const PARAMS: u32 = 2
 const FIRST: u32 = 3
 const READ: u32 = 5
+const COPY: u32 = 6
 
-pub fn allocate(_ n: u32) -> u32 uses (log: mut Log) {
+pub fn allocate(_ n: u32, _ saved: bool) -> u32 uses (log: mut Log) {
     if n != N && n != ingot::PRODUCT_WORDS { return 1 }
+    if saved && n != N { return 1 }
     let size = 4*n
     // The product consumes two exact-length inputs and one guarded output.
     let extra = if n == N { 4 } else { 0 }
@@ -149,14 +151,17 @@ pub fn allocate(_ n: u32) -> u32 uses (log: mut Log) {
     let _ = gpu::createBuffer(Descriptor { slot: PARAMS, bytes: size+2*extra, usage: DATA })
     let _ = gpu::createBuffer(Descriptor { slot: FIRST, bytes: size+extra, usage: DATA })
     let _ = gpu::createBuffer(Descriptor { slot: FIRST+1, bytes: size+4, usage: DATA })
-    let _ = gpu::createBuffer(Descriptor { slot: READ, bytes: size+8, usage: MAP_READ | COPY_DST })
+    let staging = if saved { size+12 } else { size+8 }
+    let _ = gpu::createBuffer(Descriptor { slot: READ, bytes: staging, usage: MAP_READ | COPY_DST })
+    if saved { let _ = gpu::createBuffer(Descriptor { slot: COPY, bytes: size+4, usage: DATA }) }
     0
 }
 
 // Creation commits a prefix of slots. Reverse that prefix on every
 // exit, including partial allocation. No uncreated slot may be released.
-pub fn release(_ created: u32) -> u32 uses (log: mut Log) {
-    if created > READ+1 { return 1 }
+pub fn release(_ created: u32, _ saved: bool) -> u32 uses (log: mut Log) {
+    let last = if saved { COPY } else { READ }
+    if created > last+1 { return 1 }
     var remaining = created
     while remaining > 0 {
         remaining -= 1
@@ -171,7 +176,7 @@ pub fn status_buffer() -> Buffer { Buffer { slot: STATUS } }
 
 pub fn valid_readback(_ destination: u32, _ publication: u32) -> bool {
     (destination <= 2 && publication <= 2 && (destination != 2 || publication == 0))
-        || (destination == 1 && publication == 3)
+        || (destination == 1 && (publication == 3 || publication == ingot::browser_plan::SAVED))
 }
 
 pub fn readback(_ destination: u32, _ publication: u32) -> u32 uses (log: mut Log) {
@@ -184,6 +189,9 @@ pub fn readback(_ destination: u32, _ publication: u32) -> u32 uses (log: mut Lo
     gpu::copyBufferToBuffer(Buffer { slot }, guard, Buffer { slot: READ }, 4, 4)
     if setup {
         gpu::copyBufferToBuffer(Buffer { slot }, size+4, Buffer { slot: READ }, 8, 4)
+    } else if publication == ingot::browser_plan::SAVED {
+        gpu::copyBufferToBuffer(Buffer { slot: COPY }, 0, Buffer { slot: READ }, 8, size)
+        gpu::copyBufferToBuffer(Buffer { slot: COPY }, size, Buffer { slot: READ }, size+8, 4)
     } else if publication != 0 {
         gpu::copyBufferToBuffer(Buffer { slot }, 0, Buffer { slot: READ }, 8, size)
     }
@@ -193,30 +201,31 @@ pub fn readback(_ destination: u32, _ publication: u32) -> u32 uses (log: mut Lo
 // Result handles 0..3 are indexed by pipeline and input side. Each
 // pipeline has an independent status layout. Setup uses the ordinary
 // pipeline with the parameter table bound as its output.
-pub fn bindings(_ product: bool) uses (log: mut Log) {
+pub fn bindings(_ product: bool, _ saved: bool) uses (log: mut Log) {
     let status = Buffer { slot: STATUS }
     let table = Buffer { slot: PARAMS }
     var pipe: u32 = 0
     let count: u32 = if product { 1 } else { 2 }
     while pipe < count {
         var side: u32 = 0
-        while side < count {
+        let copy = saved && pipe == 1
+        while side < count && (!copy || side == 0) {
             let src = Buffer { slot: FIRST + side }
             let dst = Buffer { slot: FIRST + (1-side) }
             let _ = gpu::createBindGroup(2*pipe+side, GroupDescriptor {
-                pipeline: pipe, layout: 0, entries: [src, dst, table], count: 3,
+                pipeline: pipe, layout: 0, entries: [src, dst, table, Buffer { slot: COPY }], count: if copy { 4 } else { 3 },
             })
             side += 1
         }
         let _ = gpu::createBindGroup(4+pipe, GroupDescriptor {
-            pipeline: pipe, layout: 1, entries: [status; 3], count: 1,
+            pipeline: pipe, layout: 1, entries: [status; 4], count: 1,
         })
         pipe += 1
     }
     if product { return }
     let _ = gpu::createBindGroup(6, GroupDescriptor {
         pipeline: 0, layout: 0, count: 3,
-        entries: [Buffer { slot: FIRST }, table, Buffer { slot: CONFIG }],
+        entries: [Buffer { slot: FIRST }, table, Buffer { slot: CONFIG }, status],
     })
 }
 
@@ -224,10 +233,10 @@ pub fn bindings(_ product: bool) uses (log: mut Log) {
 pub fn second_axis() uses (log: mut Log) {
     let _ = gpu::createBindGroup(7, GroupDescriptor {
         pipeline: 2, layout: 0, count: 3,
-        entries: [Buffer { slot: FIRST+1 }, Buffer { slot: FIRST }, Buffer { slot: PARAMS }],
+        entries: [Buffer { slot: FIRST+1 }, Buffer { slot: FIRST }, Buffer { slot: PARAMS }, Buffer { slot: STATUS }],
     })
     let _ = gpu::createBindGroup(8, GroupDescriptor {
-        pipeline: 2, layout: 1, count: 1, entries: [Buffer { slot: STATUS }; 3],
+        pipeline: 2, layout: 1, count: 1, entries: [Buffer { slot: STATUS }; 4],
     })
 }
 
@@ -252,6 +261,9 @@ pub fn pass_writes(_ step: ingot::browser_plan::Launch, _ vector: u32) uses (log
         gpu::writeBuffer(Buffer { slot: FIRST + step.source }, 0, Payload { bytes: BYTES, value: vector })
         scalar(FIRST, BYTES, ingot::browser_plan::GUARD)
         scalar(FIRST+1, BYTES, ingot::browser_plan::GUARD)
+        if step.publish == ingot::browser_plan::SAVED {
+            scalar(COPY, BYTES, ingot::browser_plan::GUARD)
+        }
     }
     scalar(PARAMS, 0, step.start)
     if step.radix != 0 { scalar(PARAMS, BYTES+4, step.radix) }

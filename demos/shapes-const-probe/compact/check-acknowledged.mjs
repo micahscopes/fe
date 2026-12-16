@@ -63,16 +63,16 @@ async function variant(dir,index){
     const options=[...String.fromCharCode(...words).matchAll(/<option data-entry='([a-z_]+)' value='([^']+)'>/g)]
         .map(([,entry,value])=>({dataset:{entry},value}))
     const grouped=runner.includes('assets.active_private')
-    assert.equal(options.length,runner.includes('assets.axis_setup')?9:runner.includes('assets.register_setup')?8:grouped?7:5)
+    assert.equal(options.length,runner.includes('assets.prefix_setup')?10:runner.includes('assets.axis_setup')?9:runner.includes('assets.register_setup')?8:grouped?7:5)
     if(grouped && index===0){
-        if(runner.includes('assets.axis_setup')){
-            common.axis_setup=readFileSync(join(shared,'axis_setup.wgsl'),'utf8')
-            const word=Number(common.axis_setup.match(/dispatch\(array<Layer, 16>.*?, (\d+)u\);/)?.[1])
+        for(const kind of ['axis','prefix'])if(runner.includes('assets.'+kind+'_setup')){
+            common[kind+'_setup']=readFileSync(join(shared,kind+'_setup.wgsl'),'utf8')
+            const word=Number(common[kind+'_setup'].match(/dispatch\(array<Layer, 16>.*?, (\d+)u\);/)?.[1])
             const cut=word>>>28
             assert.ok([6,8,10].includes(cut))
-            for(const [key,start] of [['axis_first',0],['axis_second',cut]])
-                common[key]=readFileSync(join(shared,'axis_'+cut+'_'+start+'.wgsl'),'utf8')
-            for(const key of ['axis_setup','axis_first','axis_second'])hashes[key]=sha(common[key])
+            for(const [key,start] of [[kind+'_first',0],[kind+'_second',cut]])
+                common[key]=readFileSync(join(shared,kind==='prefix'&&!start?'snapshot_'+cut+'.wgsl':'axis_'+cut+'_'+start+'.wgsl'),'utf8')
+            for(const key of [kind+'_setup',kind+'_first',kind+'_second'])hashes[key]=sha(common[key])
         }
         if(runner.includes('assets.register_setup'))for(const key of ['register_setup','register_round']){
             common[key]=readFileSync(join(shared,key+'.wgsl'),'utf8')

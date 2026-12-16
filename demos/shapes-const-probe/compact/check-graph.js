@@ -39,7 +39,7 @@ async function checkGraph(bytes, receipt, exhaustive=false) {
             const stride=65536/2**width
             for (let d=start;d<start+width;d++) {
                 let lo=0, hi=16
-                if(name==='grid@measured'||name==='axes@measured'){
+                if(name==='grid@measured'||name==='axes@measured'||name==='prefix@exposed'){
                     // Fold quartets on each axis from the left.
                     if(d%2){lo=d-1;hi=d+1}
                     else if(d!==start){lo=start;hi=d+2}

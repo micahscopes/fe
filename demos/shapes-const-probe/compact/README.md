@@ -1493,7 +1493,7 @@ cross-factor weight on output. Layer nine reads the weighted value.
 The private plan cannot supply an intermediate snapshot. Select an
 exposed profile to request one.
 
-The generated browser host runs all nine profiles. The square plan
+The generated browser host runs all ten profiles. The square plan
 uses a fixed 8 + 8 split and chooses tile count using the recorded
 calibration in register-profile.json. Packaging checks the winning
 geometry and all three measured shader bodies up to temporary names.
@@ -1505,7 +1505,7 @@ and built Wasm to the independent replay and Lean certificate generator.
     node check-launch.mjs shapes_const_compact.wasm trace.json --exhaustive
     node launch-certificate.mjs shapes_const_compact.wasm trace.json > Replay.lean
 
-Exhaustive replay compares 19 fields per butterfly across 4,718,592
+Exhaustive replay compares 19 fields per butterfly across 5,242,880
 nodes. The certificate checks launch structure. Device output checks
 and deliberate shader mutations separately exercise numerical results.
 
@@ -1639,5 +1639,20 @@ receive the same extra buffer initialization in the timing fixture.
 Fe chooses 8 + 8 on this AMD RDNA 3 calibration. The paired GPU
 speedup over the four-pass control is 1.95 in both orders. The
 difference from 10 + 6 is under a microsecond, with no consistent
-end-to-end win. This is an external resident benchmark. The live
-explorer still uses an explicit boundary for the snapshot profiles.
+end-to-end win. This is an external resident benchmark. The explorer
+uses a different acknowledgement protocol and makes no wall-time claim.
+
+Select **Measured split + snapshot** in the explorer. The Fe host
+allocates a seventh buffer and reserves an extra staging word for its
+guard. The first dispatch computes eight layers. It writes layer one
+to the separate buffer and layer eight to the next pass's input. The
+host checks both guards and compares all 65,536 saved words against
+the direct butterfly before it permits the second dispatch. Select
+**Inspect layer 1** to see both saved addresses for the current index.
+
+Packaging binds the three ordered pairs and the four-pass alternative
+to prefix-profile.json. The rows contain the forward samples above,
+without warmup, and SHA-256 hashes after renaming generated temporaries
+in first-use order. Cut zero labels the four-pass control. Lean checks
+the selected price against all four medians. The other exposed profiles
+retain a dispatch boundary after layer one.

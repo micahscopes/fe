@@ -22,7 +22,8 @@ const checkPreview = async html=>{
  const prior=[el('[aria-current]').textContent,el('input').value]
  el('select').value=opt.value;el('select').dispatchEvent(new Event('change'))
  if(el('[aria-current]').textContent!==prior[0]||el('input').value!==prior[1])throw Error('cursor moved')
- const axes=opt.value==='axes@measured'
+ const saved=opt.value==='prefix@exposed'
+ const axes=saved||opt.value==='axes@measured'
  const grid=axes||opt.value==='grid@measured'
  const grouped=opt.value.startsWith('groups@')
  const replay=opt.dataset.entry==='rtx_replay'
@@ -49,7 +50,7 @@ const checkPreview = async html=>{
  const panel=el('details')
  panel.open=true
  const row=el('tr[aria-current]')
- if(doc.querySelectorAll('article details tbody tr').length!==(grid||replay?3:grouped?2:4)||
+ if(doc.querySelectorAll('article details tbody tr').length!==(saved?4:grid||replay?3:grouped?2:4)||
     !el('#status').textContent.startsWith(row.cells[axes?0:1].textContent+' layers'))throw Error('wrong comparison')
  const expected=grid?2:replay?3:opt.value.includes('exposed')?(grouped||opt.value.startsWith('cached')?4:9):(grouped||opt.value.startsWith('cached')?3:8)
  if(doc.querySelectorAll('.pass').length!==expected)throw Error('passes '+el('#status').textContent)
@@ -110,6 +111,8 @@ const checkPreview = async html=>{
    for(let round=0;round<width;round++,layer++){
     buttons()[layer].click()
     if(!!el('.exchange')!==(width===7))throw Error('wrong exchange visibility')
+    if(saved&&!layer&&[...doc.querySelectorAll('.saved strong')].map(x=>+x.textContent).join()!==[2*index,2*index+1].join())
+        throw Error('wrong saved slots')
     if(widths.length===2){
      const p=+(layer>=widths[0]), r=round>>1, stride=4**r
      const size=2**width, cols=65536/size, lanes=size/4
@@ -210,9 +213,9 @@ async function checkRefusal(html){
         ['group-duplicate','fe.bind_groups()','fe.bind_groups();words[7]=0',0,'Invalid binding record'],
         ['group-omitted','fe.bind_groups()','fe.bind_groups();words.splice(-7)',0,'Incomplete bindings'],
         ['size','const [slot,bytes,usage]','words[1]=0;const [slot,bytes,usage]',0,'Invalid allocation'],
-        ['encoder-clear','const copies=destination','words[2]=1;const copies=destination',0,'Invalid encoder lifetime'],
-        ['encoder-end','const copies=destination','words.pop();const copies=destination',0,'Invalid encoder lifetime'],
-        ['encoder-order','const copies=destination','words[3]=8;const copies=destination',0,'Invalid encoder lifetime'],
+        ['encoder-clear','const copies=publication','words[2]=1;const copies=publication',0,'Invalid encoder lifetime'],
+        ['encoder-end','const copies=publication','words.pop();const copies=publication',0,'Invalid encoder lifetime'],
+        ['encoder-order','const copies=publication','words[3]=8;const copies=publication',0,'Invalid encoder lifetime'],
         ['copy-payload','let cursor=0','words[11]=0;let cursor=0',0,'Invalid copy range'],
         ['duplicate','const slots=[group,flags[id]]','words.splice(-1,0,3,extent);const slots=[group,flags[id]]',0,'Invalid dispatch'],
         ['missing','const slots=[group,flags[id]]','words.splice(-3,2);const slots=[group,flags[id]]',0,'Unfinished pass'],
@@ -226,9 +229,14 @@ async function checkRefusal(html){
         ['grid-status','var digit3: array<u32, 4>;', 'atomicStore(&failed[tile_index], 50u); var digit3: array<u32, 4>;',111],
         ['axis-swapped','assets.axis_first,assets.axis_second','assets.axis_second,assets.axis_first',118,'GPU pass failed'],
         ['axis-binding','else if(pipelines.length===3)fe.axis_groups()','else if(pipelines.length===3){fe.axis_groups();words[words.length-8]=3}',116,'binding'],
-        ['product-price','assets.product.index)', 'assets.product.index+1)',123,'Stale product profile'],
-        ['product-write','fe.product_uploads()', 'fe.product_uploads();words[7]=0',123,'Invalid upload record'],
-        ['product-result','const checked=(product?', 'if(product)new Uint8Array(fe.memory.buffer,ptr,bytes)[0]^=1;const checked=(product?',124,'Output mismatch at slot 0'],
+        ['saved-binding','else if(saved)fe.saved_groups()','else if(saved){fe.saved_groups();words[26]=4}',123,'binding'],
+        ['saved-copy','let cursor=0','if(publication===4)words[10]=4;let cursor=0',124,'Invalid copy range'],
+        ['saved-publication','const [vector,upload,start','if(words[9]===4)words[9]=1;const [vector,upload,start',124,'Malformed launch'],
+        ['saved-slot','* 2u + 1u] = digit0[5];','* 2u + 1u] = digit0[5] + 1u;',125,'Output mismatch'],
+        ['saved-guard','* 2u + 1u] = digit0[5];','* 2u + 1u] = digit0[5]; if lane == 0u && column == 0u { tile_snapshot[65536u] = 0u; }',125,'GPU pass failed'],
+        ['product-price','assets.product.index)', 'assets.product.index+1)',130,'Stale product profile'],
+        ['product-write','fe.product_uploads()', 'fe.product_uploads();words[7]=0',130,'Invalid upload record'],
+        ['product-result','const checked=(product?', 'if(product)new Uint8Array(fe.memory.buffer,ptr,bytes)[0]^=1;const checked=(product?',131,'Output mismatch at slot 0'],
         ['stale','schedule=previous.value','schedule=previous.value^1',1]
     ]
     const results=[]
@@ -288,10 +296,11 @@ async function tracePreview(html) {
                 const [inputSlot,outputSlot,tableSlot]=bound.get(group)
                 const expectedWrites=[]
                 if(product)expectedWrites.push([3,0,size,null],[2,0,size,null],[4,size,4,guard])
-                else if(tableSlot===config)expectedWrites.push([1,0,4,(option.value.startsWith('groups@')||option.value==='grid@measured'||option.value==='axes@measured')?0xfffffff6:command],[2,0,4,guard])
+                else if(tableSlot===config)expectedWrites.push([1,0,4,(option.value.startsWith('groups@')||option.value==='grid@measured'||(option.value==='axes@measured'||option.value==='prefix@exposed'))?0xfffffff6:command],[2,0,4,guard])
                 else{
                     const prior=trace.length%count
                     if(!prior)expectedWrites.push([arena.indexOf(inputSlot),0,size,null],[3,size,4,guard],[4,size,4,guard])
+                    if(!prior&&saved)expectedWrites.push([6,size,4,guard])
                     const begin=prior?trace.slice(-prior).reduce((sum,row)=>sum+row[1],0):0
                     expectedWrites.push([2,0,4,begin])
                     if(id===0)expectedWrites.push([2,size+4,4,n/(64*extent)])
@@ -304,14 +313,15 @@ async function tracePreview(html) {
                 if(liveBuffers.has(b))throw Error('shared mutable buffer')
                 liveBuffers.add(b)
             }
-            if(liveBuffers.size>12)throw Error('arena budget exceeded')
+            if(liveBuffers.size>13)throw Error('arena budget exceeded')
             const buffers=[first,second]`)
     inject('const flags=[handles.get(4),handles.get(5),handles.get(8)]',`const flags=[handles.get(4),handles.get(5),handles.get(8)]
             const expectedGroups=[[first,second,params],[second,first,params],
                 [first,second,params],[second,first,params],[status],[status],[first,params,config]]
             if(pipelines.length===3)expectedGroups.push([second,first,params],[status])
+            if(saved)expectedGroups[2].push(arena[6])
             expectedGroups.forEach((expected,key)=>{
-                if(product&&key!==0&&key!==4)return
+                if(saved&&key===3||product&&key!==0&&key!==4)return
                 const actual=bound.get(handles.get(key))
                 if(actual.length!==expected.length||expected.some((buf,i)=>buf!==actual[i]))
                     throw Error('unexpected bind group '+key)
@@ -334,18 +344,19 @@ async function tracePreview(html) {
                         groupsX=x
                         host.GPUComputePassEncoder_dispatchWorkgroups(pass,groupsX)`)
     inject('const [status,config,params,first,second,read]=arena',`
-            if(arena.some((buf,i)=>buf.size!==(product?[4,4,size,size,size+4,size+8]:[4,4,size+8,size+4,size+4,size+8])[i]||
-                buf.usage!==[140,136,140,140,140,9][i]))throw Error('unexpected GPU allocation')
+            if(arena.some((buf,i)=>buf.size!==(product?[4,4,size,size,size+4,size+8]:[4,4,size+8,size+4,size+4,saved?size+12:size+8,size+4])[i]||
+                buf.usage!==[140,136,140,140,140,9,140][i]))throw Error('unexpected GPU allocation')
             const [status,config,params,first,second,read]=arena`)
     inject('host.GPUCommandEncoder_copyBufferToBuffer(encoder,source,from,read,to,length)',`
-                    const expected=to===0?0:to===4?(result===params?0:size):(result===params?size+4:0)
+                    if(publication===4&&to>=8&&source!==arena[6])throw Error("wrong snapshot buffer")
+                    const expected=to===size+8?size:to===0?0:to===4?(result===params?0:size):(result===params?size+4:0)
                     if(from!==expected)throw Error('wrong source offset')
                     host.GPUCommandEncoder_copyBufferToBuffer(encoder,source,from,read,to,length)`)
     inject('return port.readback(read,ticket,',`
                 if(liveTickets.has(ticket))throw Error('ticket collision')
                 liveTickets.add(ticket)
                 peak=Math.max(peak,liveTickets.size)
-                if(mode!==GPUMapMode.READ||offset!==0||length!==8+bytes||
+                if(mode!==GPUMapMode.READ||offset!==0||length!==(publication===4?12:8)+bytes||
                     read.mapState!=='unmapped')throw Error('bad map')
                 const outcome=await port.readback(read,ticket,`)
     inject('                })\n            }\n            // Copy the stream',`                })
@@ -368,11 +379,11 @@ async function tracePreview(html) {
                         const kernel=pipelines.indexOf(used)
                         const radix=kernel>0?0:controls.get(size+4)
                         if(bytes!==(publication?size:0))throw Error('wrong readback size')
-                        const axisWidth=option.value==='axes@measured'?
-                            2*(sources[compiled.indexOf(used)].match(/digit\\d+ = \\w+_round/g)||[]).length:0
+                        const axisWidth=(option.value==='axes@measured'||option.value==='prefix@exposed')?
+                            2*(sources[compiled.indexOf(used)].match(/digit\\d+ = \\w+_(?:round|snapshot)/g)||[]).length:0
                         trace.push([controls.get(0),axisWidth|| (kernel===1?(option.value==='grid@measured'?8:7):Math.log2(radix)),
                             kernel,groupsX,buffers.indexOf(src),buffers.indexOf(dst),radix,publication])
-                    }else if(table!==config || writes.get(table).get(0)!==((option.value.startsWith('groups@')||option.value==='grid@measured'||option.value==='axes@measured')?0xfffffff6:command) ||
+                    }else if(table!==config || writes.get(table).get(0)!==((option.value.startsWith('groups@')||option.value==='grid@measured'||(option.value==='axes@measured'||option.value==='prefix@exposed'))?0xfffffff6:command) ||
                               groupsX!==512 || used!==pipelines[0]) throw Error('bad setup')
                     return {fault,sentinel,value}`)
     inject('return {draw,setup}', 'if(peak!==width||liveTickets.size||liveBuffers.size)throw Error("bad overlap");window.completed={setup,traces};return {draw,setup}')
@@ -390,7 +401,7 @@ async function tracePreview(html) {
                     select.value=key
                     select.dispatchEvent(new Event('change'))
                     for(const [start,width,,groups,src,dst,,publication] of traces[key].slice(0,steps.length)){
-                        const action=['Keep on GPU','Save snapshot','Return result'][publication]
+                        const action=['Keep on GPU','Save snapshot','Return result',null,'Save layer 1 separately'][publication]
                         const expected=groups+' workgroups · Buffer '+src+' → '+dst+' · '+action
                         for(let depth=start;depth<start+width;depth++){
                             doc.querySelectorAll('nav button')[depth].click()
@@ -487,7 +498,7 @@ async function checkCompilation(html){
                 if(frame.contentWindow.atDestroy!==undefined)break
             }
             const w=frame.contentWindow, doc=frame.contentDocument
-            if(w.atDestroy!=='12,11,10,9,8,7,6,5,4,3,2,1,0'||!!w.sent===reject||
+            if(w.atDestroy!=='15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0'||!!w.sent===reject||
                 (reject?!doc.querySelector('#status').textContent.includes('ordered rejection'):!doc.querySelector('footer')))
                 throw Error('pipeline retirement '+w.atDestroy+' '+doc.querySelector('#status').textContent)
             results.push([reject,w.atDestroy,!!w.sent])
@@ -509,10 +520,10 @@ async function checkDevice(html){
         ['loss','host.GPUDevice_get_lost(device).then','window.lose=info=>{loss=Error("WebGPU device lost. "+info.message)};host.GPUDevice_get_lost(device).then',
             '123456',1,'WebGPU device lost. test'],
         ['validation','const error=await host.GPUDevice_popErrorScope(device)','await host.GPUDevice_popErrorScope(device);const error=Error("validation failed")',
-            '123456',124,'validation failed'],
+            '123456',131,'validation failed'],
         ['cleanup','const error=await host.GPUDevice_popErrorScope(device)','await host.GPUDevice_popErrorScope(device);throw Error("cleanup")',
             '123456',0,'primary'],
-        ['success','let released=false','let released=false','123456',124,'']
+        ['success','let released=false','let released=false','123456',131,'']
     ]
     const results=[]
     for(const [name,original,mutation,sequence,submits,message] of cases){
@@ -555,7 +566,7 @@ async function checkRelease(html) {
     for(const [name,count,needle,change] of [
         ['partial',3,'arena.push(host.GPUDevice_createBuffer','if(slot===3)throw Error("partial");arena.push(host.GPUDevice_createBuffer'],
         ['readback',6,'await host.GPUBuffer_mapAsync(read,mode,offset,length)','throw Error("readback")'],
-        ['complete',60,'const jobs=[]','const jobs=[]']
+        ['complete',67,'const jobs=[]','const jobs=[]']
     ]){
         const frame=document.createElement('iframe')
         try{
@@ -570,7 +581,7 @@ async function checkRelease(html) {
                 if(doc.querySelector('footer')||doc.querySelector('#status')?.textContent.startsWith('Unable'))break
             }
             const log=frame.contentWindow.events, doc=frame.contentDocument
-            if(log?.length!==count||log.some((slot,i)=>slot!==(count-i-1)%6)||
+            if(log?.length!==count||log.some((slot,i)=>slot!==(count===67&&i<61?(i<54?5-i%6:60-i):(count-i-1)%6))||
                (name==='complete'?!doc.querySelector('footer'):!doc.querySelector('#status').textContent.includes(name)))
                 throw Error('release '+name+' '+log+' '+doc.querySelector('#status')?.textContent)
             results.push([name,log.length])
@@ -596,11 +607,11 @@ async function checkCatalogHost(html){
         }
         const hits=frame.contentWindow.hits
         if(!frame.contentDocument.querySelector('footer')||Object.keys(hits).length!==36||
-           hits.GPUBufferDescriptor_make_size_usage!==60||hits.GPUComputePipelineDescriptor_make_layout_compute!==14||
+           hits.GPUBufferDescriptor_make_size_usage!==67||hits.GPUComputePipelineDescriptor_make_layout_compute!==17||
            hits.Navigator_get_gpu!==1||hits.GPUDevice_get_lost!==1||
-           hits.GPUBuffer_get_size!==588||!hits.GPUDevice_get_queue||
-           hits.GPUQueue_submit!==124||hits.GPUComputePassEncoder_dispatchWorkgroups!==124||
-           hits.GPUCommandEncoder_copyBufferToBuffer!==294||hits.GPUBuffer_destroy!==60||
+           hits.GPUBuffer_get_size!==636||!hits.GPUDevice_get_queue||
+           hits.GPUQueue_submit!==131||hits.GPUComputePassEncoder_dispatchWorkgroups!==131||
+           hits.GPUCommandEncoder_copyBufferToBuffer!==318||hits.GPUBuffer_destroy!==67||
            hits.GPUDevice_destroy!==1)throw Error('Incomplete generated host replay')
         return hits
     } finally {frame.remove()}

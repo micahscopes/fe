@@ -109,7 +109,8 @@ async function runProfiles(assets,options) {
         let pending=fe.pipeline_batch()>>>0
         const sources=[assets.base,assets.cached,assets.winner,assets.tile,
             assets.active_private,assets.active_private_round,assets.active_visible,assets.active_visible_round,
-            assets.register_setup,assets.register_round,assets.axis_setup,assets.axis_first,assets.axis_second]
+            assets.register_setup,assets.register_round,assets.axis_setup,assets.axis_first,assets.axis_second,
+            assets.prefix_setup,assets.prefix_first,assets.prefix_second]
         const compiled=[], requests=[]
         if(!pending||words.length!==3*sources.length)throw Error('Incomplete pipeline batch.')
         for(let i=0;i<words.length;i+=3){
@@ -154,32 +155,36 @@ async function runProfiles(assets,options) {
         }
         let failed
         async function run({command,n,setupGroups,count,option,base,product}){
-            const pair=product?0:fe.shader_pair(command)>>>0
-            const pipelines=product?[product.pipeline]:compiled.slice(2*pair,2*pair+(pair===5?3:2))
-            if(!product&&pipelines.length!==(pair===5?3:2))throw Error('Unknown shader pair.')
+            words=[]
+            const length=product?1:fe.pipeline_range(command)
+            const [start,saved]=product?[0,0]:words
+            if(!product&&(words.length!==2||![0,2,4,6,8,10,13].includes(start)||
+                length!==(start>=10?3:2)||saved!==+(start===13)))throw Error('Unknown shader range.')
+            const pipelines=product?[product.pipeline]:compiled.slice(start,start+length)
+            if(pipelines.length!==length)throw Error('Missing shader.')
             const size=n*4, arena=[]
             try {
-                await performProfile({command,n,setupGroups,count,option,base,pipelines,size,arena,product})
+                await performProfile({command,n,setupGroups,count,option,base,pipelines,size,arena,saved,product})
             } catch(error) {
                 failed??=error
             } finally {
                 // Validate the complete Fe destruction stream before touching
                 // a handle. The device remains the fallback on a Wasm trap.
                 words=[]
-                if(fe.release_buffers(arena.length)!==0||words.length!==arena.length||
+                if((saved?fe.release_saved(arena.length):fe.release_buffers(arena.length))!==0||words.length!==arena.length||
                     words.some((slot,i)=>slot!==arena.length-1-i))
                     throw Error('Invalid buffer release.')
                 for(const slot of words)host.GPUBuffer_destroy(arena[slot])
             }
         }
-        async function performProfile({command,n,setupGroups,count,option,base,pipelines,size,arena,product}){
+        async function performProfile({command,n,setupGroups,count,option,base,pipelines,size,arena,saved,product}){
             let queueState=base
             words=[]
-            if(fe.allocate_buffers(n)!==0||words.length!==18)throw Error('Invalid arena.')
+            if((saved?fe.allocate_saved(n):fe.allocate_buffers(n))!==0||words.length!==(saved?21:18))throw Error('Invalid arena.')
             for(let i=0;i<words.length;i+=3){
                 const [slot,bytes,usage]=words.slice(i,i+3)
                 const allowed=slot===5?U.MAP_READ|U.COPY_DST:U.STORAGE|U.COPY_DST|(slot===1?0:U.COPY_SRC)
-                if(slot!==arena.length||!bytes||bytes%4||bytes>size+8||usage!==allowed)
+                if(slot!==arena.length||!bytes||bytes%4||bytes>size+(saved&&slot===5?12:8)||usage!==allowed)
                     throw Error('Invalid allocation.')
                 arena.push(host.GPUDevice_createBuffer(device,host.GPUBufferDescriptor_make_size_usage(bytes,usage)))
             }
@@ -187,6 +192,7 @@ async function runProfiles(assets,options) {
             const buffers=[first,second]
             words=[]
             if(product)fe.product_groups()
+            else if(saved)fe.saved_groups()
             else if(pipelines.length===3)fe.axis_groups()
             else fe.bind_groups()
             const handles=new Map()
@@ -195,21 +201,22 @@ async function runProfiles(assets,options) {
                 pc+=4
                 const ids=words.slice(pc,pc+count)
                 pc+=count
-                if(handles.has(slot)||slot>8||pipe>=pipelines.length||layout>1||
-                   count!==(layout?1:3)||ids.length!==count||
-                   ids.some(i=>i>=5)||new Set(ids).size!==count)
+                const extra=saved&&slot===2
+                if((saved&&slot===3)||handles.has(slot)||slot>8||pipe>=pipelines.length||layout>1||
+                   count!==(layout?1:extra?4:3)||ids.length!==count||
+                   ids.some((id,i)=>i===3?id!==6:id>=5)||new Set(ids).size!==count)
                     throw Error('Invalid binding record.')
                 const resources=ids.map(i=>arena[i])
                 const [a,b,c]=resources
                 // Check the binding contract before handing the descriptor to WebGPU.
-                const valid=pipe===2 ? (layout ? slot===8&&a===status :
+                const valid=extra ? pipe===1&&!layout&&a===first&&b===second&&c===params : pipe===2 ? (layout ? slot===8&&a===status :
                     slot===7&&a===second&&b===first&&c===params) : layout ? slot===4+pipe&&a===status :
                     slot===6 ? pipe===0&&a===first&&b===params&&c===config :
                     slot<4&&pipe===(slot>>1)&&a===buffers[slot%2]&&buffers.includes(b)&&c===params
                 if(!valid)throw Error('Wrong binding role.')
                 handles.set(slot,bind(pipelines[pipe],layout,resources))
             }
-            if(product ? handles.size!==2||!handles.has(0)||!handles.has(4) : handles.size!==(pipelines.length===3?9:7))throw Error('Incomplete bindings.')
+            if(product ? handles.size!==2||!handles.has(0)||!handles.has(4) : handles.size!==(saved?8:pipelines.length===3?9:7))throw Error('Incomplete bindings.')
             const flags=[handles.get(4),handles.get(5),handles.get(8)]
             // One in-flight request per buffer set. Copy guards and status
             // before releasing any readback, even on a private transition.
@@ -219,7 +226,7 @@ async function runProfiles(assets,options) {
                     throw Error('Invalid command request.')
                 // One encoder, a clear of the status capability, one compute
                 // pass, a bounded copy list, then exactly one finish.
-                const copies=destination===2||publication?15:10
+                const copies=publication===4?20:destination===2||publication?15:10
                 if(words.length!==16+copies||words[0]!==5||words[1]!==6||
                    arena[words[2]]!==status||words[3]!==7||words.at(-1)!==8)
                     throw Error('Invalid encoder lifetime.')
@@ -263,14 +270,14 @@ async function runProfiles(assets,options) {
                 words=readback
                 const result=destination===2?params:buffers[destination]
                 const bytes=destination===2?4:publication?size:0
-                if(words.length!==(bytes?15:10))throw Error('Missing readback.')
+                if(words.length!==copies)throw Error('Missing readback.')
                 let cursor=0
                 for(let pc=0;pc<words.length;pc+=5){
                     const [src,from,dst,to,length]=words.slice(pc,pc+5)
                     const source=arena[src]
-                    if(source!==(pc===0?status:result)||arena[dst]!==read||to!==cursor||
-                        length!==(pc<10?4:bytes)||from%4||from+length>host.GPUBuffer_get_size(source)||
-                        (pc===0&&from!==0)||(pc===10&&from!==(destination===2?size+4:0))||
+                    if(source!==(pc===0?status:publication===4&&pc>=10?arena[6]:result)||arena[dst]!==read||to!==cursor||
+                        length!==(pc===10?bytes:4)||from%4||from+length>host.GPUBuffer_get_size(source)||
+                        (pc===15&&from!==size)||(pc===0&&from!==0)||(pc===10&&from!==(destination===2?size+4:0))||
                         (pc===5&&from!==(destination===2?0:size))||
                         to+length>host.GPUBuffer_get_size(read))throw Error('Invalid copy range.')
                     host.GPUCommandEncoder_copyBufferToBuffer(encoder,source,from,read,to,length)
@@ -296,6 +303,7 @@ async function runProfiles(assets,options) {
                         const header=new Uint32Array(mapped,0,2)
                         fault=header[0]
                         sentinel=header[1]
+                        if(publication===4&&new Uint32Array(mapped,size+8,1)[0]!==guard)sentinel=0
                         const value=destination===2?new Uint32Array(mapped,8,1)[0]:0
                         if(fault||sentinel!==guard)throw Error('GPU pass failed or wrote past its output.')
                         if(publication){
@@ -341,12 +349,13 @@ async function runProfiles(assets,options) {
                         if(buffer===buffers[step.src]&&!offset&&bytes===size&&value===step.vector)role=4
                         if(buffers.includes(buffer)&&offset===size&&bytes===4&&value===guard)
                             role=buffer===first?8:16
+                        if(saved&&buffer===arena[6]&&offset===size&&bytes===4&&value===guard)role=32
                     }
                     if(!role||(mask&role))throw Error('Invalid upload record.')
                     mask|=role
                     batch.push({buffer,offset,bytes,value})
                 }
-                const required=product?7:step?1|(step.radix?2:0)|(step.upload?28:0):3
+                const required=product?7:step?1|(step.radix?2:0)|(step.upload?(saved?60:28):0):3
                 if(mask!==required)throw Error('Incomplete upload batch.')
                 for(const item of batch){
                     if(item.bytes===4)item.data=Uint32Array.of(item.value)
@@ -386,7 +395,8 @@ async function runProfiles(assets,options) {
                 }
                 if(action!==2||words.length<10)throw Error('Fe rejected the GPU schedule.')
                 const [vector,upload,start,width,id,extent,src,dst,radix,publish]=words
-                if(src>1||dst!==1-src||id>=pipelines.length||(id===2&&src!==1)||!extent||upload>1||publish>2)
+                if(src>1||dst!==1-src||id>=pipelines.length||(id===2&&src!==1)||!extent||upload>1||
+                    (saved&&!start ? publish!==4||id!==1||dst!==1||!upload : publish>2))
                     throw Error('Malformed launch descriptor.')
                 writeBatch(words.slice(10),{vector,upload,start,src,radix})
                 if(!vector)steps.push(width)
