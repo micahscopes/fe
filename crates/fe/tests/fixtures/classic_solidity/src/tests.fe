@@ -223,6 +223,27 @@ fn test_canonical_signature_refuses_out_of_range_input() {
 }
 
 #[test]
+fn test_line_comment_endings() {
+    // A padded source ends even when the last token is a comment.
+    let padded: [u8; 5] = [47, 47, 0, 10, 97]
+    match lex_solidity<5, 4>(padded) {
+        Result::Ok(out) => assert(out.count == 1),
+        Result::Err(_) => assert(false),
+    }
+    let src = b"//x\ra//y\r\nb//z\nc"
+    match lex_solidity<16, 8>(src) {
+        Result::Ok(out) => {
+            assert(out.count == 4)
+            assert(out.tokens[0].span.start == 4)
+            assert(out.tokens[1].span.start == 10)
+            assert(out.tokens[2].span.start == 15)
+            assert(out.tokens[3].kind == TokKind::Eof)
+        }
+        Result::Err(_) => assert(false),
+    }
+}
+
+#[test]
 fn test_lexer_errors_and_tokens() {
     let bad_str = b"contract A { string s = \"unterminated; }"
     match lex_solidity<40, 32>(bad_str) {

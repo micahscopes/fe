@@ -154,7 +154,7 @@ pub const fn lex_solidity<const N: usize, const TOK_CAP: usize>(
             let nx = src[i + 1]
             if nx == b'/' {
                 i += 2
-                while i < N && src[i] != b'\n' {
+                while i < N && src[i] != b'\n' && src[i] != b'\r' && src[i] != 0 {
                     i += 1
                 }
                 continue
