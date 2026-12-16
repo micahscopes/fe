@@ -1416,6 +1416,8 @@ pub fn explorer_retry(_ side: u32, _ steps: u32, _ zoom: u32,
         Option::Some(value) => value,
         Option::None => return PENDING,
     }
+    let fast = repair_sample(point,steps)
+    if fast != PENDING { return fast }
     let sample = resolve_point(point,steps)
     if sample != PENDING { return sample }
     // Keep the same rounded coordinate. Only widen the orbit enclosure.
@@ -1600,7 +1602,24 @@ pub struct PreviewSquare {}
 pub mod preview_math with (PreviewSquare)
 impl Generate for PreviewSquare {
     const fn generate() -> Code<Item> {
-        let digits: [Code<Expr>;8] = [quote { 0 },quote { 1 },quote { 2 },quote { 3 },quote { 4 },quote { 5 },quote { 6 },quote { 7 }]
+        square_code<16>(8)
+    }
+}
+#[cfg(target = "wasm")]
+pub struct RepairSquare {}
+#[cfg(target = "wasm")]
+pub mod repair_math with (RepairSquare)
+#[cfg(target = "wasm")]
+impl Generate for RepairSquare {
+    const fn generate() -> Code<Item> { square_code<24>(12) }
+}
+
+// A signed diagonal has at most 12 terms each bounded by 2*8191².
+// Including the entering carry and the constant still fits i32.
+const fn square_code<const TERMS: usize>(_ width: usize) -> Code<Item> where TERMS > 0 {
+        assert(width == 8 || width == 12)
+        let digits: [Code<Expr>;13] = [quote { 0 },quote { 1 },quote { 2 },quote { 3 },quote { 4 },quote { 5 },quote { 6 },quote { 7 },quote { 8 },quote { 9 },quote { 10 },quote { 11 },quote { 12 }]
+        let size = digits[width]
         let x = ident_of(b"x")
         let y = ident_of(b"y")
         let a = ident_of(b"a")
@@ -1613,12 +1632,12 @@ impl Generate for PreviewSquare {
         // The mixed terms of (x+y)*(x-y) cancel within that diagonal
         // even modulo 2^32, before the signed carry. This also holds
         // for the guard digit. Compute each sum and difference once.
-        let generated = core::meta::bind_locals([ident_of(b"term");16], |terms| {
+        let generated = core::meta::bind_locals([ident_of(b"term");TERMS], |terms| {
             var declarations = core::meta::empty<core::meta::Stmts>()
             var j: usize = 0
-            while j < 8 {
+            while j < width {
                 let plus = terms[j].pattern()
-                let minus = terms[j+8].pattern()
+                let minus = terms[j+width].pattern()
                 let slot = digits[j]
                 declarations = core::meta::append(declarations,quote stmts {
                     let ${plus} = ${x}[${slot}].wrapping_add(${y}[${slot}])
@@ -1627,28 +1646,28 @@ impl Generate for PreviewSquare {
                 j += 1
             }
             var body: Code<Expr> = quote { () }
-            var k: usize = 6
-            while k <= 14 {
+            var k: usize = width-2
+            while k <= 2*width-2 {
                 var re = quote { ${u} }
                 var im = quote { ${v} }
                 var i: usize = 0
-                while i < 8 && i <= k {
-                    if k-i < 8 {
+                while i < width && i <= k {
+                    if k-i < width {
                         let m = digits[i]
                         let n = digits[k-i]
                         let plus = terms[i].value()
-                        let minus = terms[8+k-i].value()
+                        let minus = terms[width+k-i].value()
                         re = quote { ${re}.wrapping_add(${plus}.wrapping_mul(${minus})) }
                         im = quote { ${im}.wrapping_add(${x}[${m}].wrapping_mul(${y}[${n}]) << 1) }
                     }
                     i += 1
                 }
                 var write: Code<Expr> = quote { () }
-                if k >= 7 {
-                    let pos = digits[k-7]
+                if k >= width-1 {
+                    let pos = digits[k-(width-1)]
                     re = quote { ${re}.wrapping_add(${a}[${pos}]) }
                     im = quote { ${im}.wrapping_add(${b}[${pos}]) }
-                    let mask: Code<Expr> = if k == 14 { quote { 0xffffffff } } else { quote { 8191 } }
+                    let mask: Code<Expr> = if k == 2*width-2 { quote { 0xffffffff } } else { quote { 8191 } }
                     write = quote { {
                         ${r}[${pos}] = ${u} & ${mask}
                         ${s}[${pos}] = ${v} & ${mask}
@@ -1670,12 +1689,11 @@ impl Generate for PreviewSquare {
             }
         })
         quote {
-            pub fn step(_ ${x}: [u32;8], _ ${y}: [u32;8], _ ${a}: [u32;8], _ ${b}: [u32;8],
-                _ ${u}: mut u32, _ ${v}: mut u32, _ ${r}: mut [u32;8], _ ${s}: mut [u32;8]) {
+            pub fn step(_ ${x}: [u32;${size}], _ ${y}: [u32;${size}], _ ${a}: [u32;${size}], _ ${b}: [u32;${size}],
+                _ ${u}: mut u32, _ ${v}: mut u32, _ ${r}: mut [u32;${size}], _ ${s}: mut [u32;${size}]) {
                 ${..generated}
             }
         }
-    }
 }
 
 fn orbit_digits<W: Limbs>(_ z: Fixed<W>) -> [u32;8] {
@@ -1730,7 +1748,7 @@ fn smooth_escape(_ count: u32, _ x: [u32;8], _ y: [u32;8]) -> u32 {
 }
 
 /// Scalar grid evaluator for hosts that supply a camera by value.
-pub fn grid_sample(_ index: u32, _ side: u32, _ budget: u32, _ zoom: u32,
+pub fn grid_sample<const WITH_SLOPE: bool>(_ index: u32, _ side: u32, _ budget: u32, _ zoom: u32,
     _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
 ) -> u32 {
     let shift = grid_shift(side,zoom)
@@ -1738,7 +1756,9 @@ pub fn grid_sample(_ index: u32, _ side: u32, _ budget: u32, _ zoom: u32,
     let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h) }
     let delta = grid_delta(index,side,zoom,shift)
     match anchor.fixed().plus(delta.fixed()) {
-        Option::Some(point) => preview_sample(point,budget),
+        Option::Some(point) => if WITH_SLOPE {
+            preview_from(point,budget,OrbitCenter<Magnitude>::zero(),0,0,0,Slope::zero())
+        } else { preview_sample(point,budget) },
         Option::None => PENDING,
     }
 }
@@ -2091,4 +2111,71 @@ fn preview_diagonals() {
         }
         assert(u == real && v == imag)
     }
+}
+
+// Q96 sits exactly on the Q143 lattice. The seven top fractional
+// digits come from the preview. Its negative inputs truncate toward zero,
+// so borrow one high unit when the discarded low five bits are nonzero.
+#[cfg(target = "wasm")]
+fn repair_digits(_ value: Fixed<Magnitude>) -> [u32;12] {
+    var high = orbit_digits(value)
+    let low = value.magnitude().at(0) & 31
+    if value.negative() && low != 0 {
+        var borrow: u32 = 1
+        for j in 0..7 {
+            let n = high[j]
+            high[j] = (8192+n-borrow)&8191
+            borrow = if n < borrow { 1 } else { 0 }
+        }
+        high[7] = high[7].wrapping_sub(borrow)
+    }
+    let tail = if value.negative() { (32-low)&31 } else { low }
+    [0,0,0,tail<<8,high[0],high[1],high[2],high[3],high[4],high[5],high[6],high[7]]
+}
+
+#[cfg(target = "wasm")]
+fn leading(_ v: [u32;12]) -> [u32;8] {
+    [v[4],v[5],v[6],v[7],v[8],v[9],v[10],v[11]]
+}
+
+// Same square schedule at eleven fractional digits. The guard discards
+// less than 12 Q143 units per scalar product. Four such errors and
+// both final floors fit one Q136 unit. Radius means m * 2^(e-136).
+// Keep it below 2^-28. Otherwise leave the point to the wider resolver.
+#[cfg(target = "wasm")]
+fn repair_sample(_ point: OrbitCenter<Magnitude>, _ steps: u32) -> u32 {
+    let a = repair_digits(point.re)
+    let b = repair_digits(point.im)
+    var x = a
+    var y = b
+    var m: u64 = 0
+    var e: u32 = 0
+    var i: u32 = 1
+    while i <= steps {
+        let p = leading(x)
+        let q = leading(y)
+        // Projection drops <2 Q26 units in norm. Including the radius,
+        // a margin of four Q20 units covers the squared threshold.
+        // Two high-word products can lose two more units downward.
+        let square = escape_square(p,q)
+        if square >= 4194308 { return smooth_escape(i,p,q) }
+        if square+6 > 4194304 { return PENDING }
+        if i == steps { return 0 }
+        let factor = 2*norm_q13(preview_abs(p)+1,preview_abs(q)+1)+1
+        m = ((m*(factor as u64)+8191)>>13)+1
+        if m >= 1073741824 {
+            m = (m+8191)>>13
+            e += 13
+            if e > 78 { return PENDING }
+        }
+        var u: u32 = 0
+        var v: u32 = 0
+        var r: [u32;12] = [0;12]
+        var s: [u32;12] = [0;12]
+        repair_math::step(x,y,a,b,mut u,mut v,mut r,mut s)
+        x = r
+        y = s
+        i += 1
+    }
+    PENDING
 }

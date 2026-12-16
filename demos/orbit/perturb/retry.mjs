@@ -7,7 +7,7 @@ function retrySide(){
     const colours=new Map(),samples=new Map()
     const unexpected=()=>{throw Error('Unexpected Fe retry effect')}
     self.onmessageerror=()=>host.reply(null)
-    self.onmessage=({data:{module,ticket,epoch,view,index}})=>{
+    self.onmessage=({data:{module,ticket,epoch,view,index,repairView}})=>{
         if(!fe){
             fe=new WebAssembly.Instance(module,{env:{
                 __fe_revert:unexpected,receive_input:unexpected,sys_wasm_log_u64:unexpected,
@@ -19,10 +19,15 @@ function retrySide(){
             if(samples.size>65536)samples.clear()
             const inside=fe.explorer_lab(0)>>>0
             for(let i=0;i<view.length;i++){
-                let pixel=view[i]===0?inside:samples.get(view[i])
+                const sample=repairView?fe.explorer_retry(...repairView,view[i])>>>0:view[i]
+                if(sample===0xffffffff){
+                    if(repairView)throw Error('Unresolved explorer pixel '+view[i])
+                    continue
+                }
+                let pixel=sample===0?inside:samples.get(sample)
                 if(pixel===undefined){
-                    pixel=fe.explorer_lab(view[i])>>>0
-                    samples.set(view[i],pixel)
+                    pixel=fe.explorer_lab(sample)>>>0
+                    samples.set(sample,pixel)
                 }
                 lab[i]=pixel
                 if(!colours.has(pixel))colours.set(pixel,fe.explorer_display(pixel)>>>0)
@@ -48,7 +53,7 @@ function retryPort(module){
         endpoint=undefined
         job?.reject(Error(message))
     }
-    function run(view,index,epoch){
+    function run(view,index,epoch,repairView){
         if(pending)stop()
         const first=!endpoint
         if(first){
@@ -73,7 +78,7 @@ function retryPort(module){
         const ticket=++serial
         return new Promise((resolve,reject)=>{
             pending={resolve,reject,ticket,epoch,index,view}
-            try{host.send(endpoint,{module:first?module:undefined,ticket,epoch,view,index})}
+            try{host.send(endpoint,{module:first?module:undefined,ticket,epoch,view,index,repairView})}
             catch{stop('Fe retry submission failed')}
         })
     }

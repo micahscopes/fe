@@ -169,6 +169,7 @@ async function draw(){
                 const covered=plane.style.transform!==''&&tx<=0&&ty<=0&&tx+scale>=1&&ty+scale>=1
                 const retained=displayed===snapshot?canvas.width:displayed?(covered?192:64):0
                 const start=performance.now()
+                const holes=[]
                 let image,words,completed=0,lastPaint=-Infinity
                 function request(pass){
                     const plan=clock.record(7,()=>camera.orbit_explorer_pass(target,pass,retained,width,height))
@@ -179,12 +180,28 @@ async function draw(){
                     if(!pass)status.textContent='Rendering '+side+' × '+side+'…'
                     return {side,first,w,h,stride,left,length,overlap,
                         start:()=>orbit.samplePreview([side,...snapshot],epoch,current,{
-                            first,length,limit:length,signal,grid:[w,stride],
+                            first,length,limit:length,signal,defer:true,grid:[w,stride],
                         }),
                     }
                 }
                 for await(const {job,value} of orderedJobs(request,signal)){
                     const {side,first,w,h,stride,left,length}=job
+                    // Only a temporary preview may borrow a neighbour.
+                    // The final lattice keeps its own absolute repair indices.
+                    if(left===0){
+                        const pixels=value.samples
+                        for(let row=0;row<pixels.length;row+=w){
+                            let previous=0xffffffff
+                            for(let i=row;i<row+w;i++){
+                                if(pixels[i]===0xffffffff)pixels[i]=previous
+                                else previous=pixels[i]
+                            }
+                            for(let i=row+w-1,next=0;i>=row;i--){
+                                if(pixels[i]===0xffffffff)pixels[i]=next
+                                else next=pixels[i]
+                            }
+                        }
+                    }
                     const {rgba}=await orbit.colourPreview(value.samples,epoch,current,signal)
                     if(signal.aborted||epoch!==revision||closed)break
                     if(!left){
@@ -204,7 +221,10 @@ async function draw(){
                         }
                         for(let y=0,k=0;y<h;y++){
                             let slot=first+y*side*stride
-                            for(let x=0;x<w;x++,slot+=stride)words[slot]=rgba[k++]
+                            for(let x=0;x<w;x++,slot+=stride,k++){
+                                if(value.samples[k]===0xffffffff)holes.push(slot)
+                                else words[slot]=rgba[k]
+                            }
                         }
                         completed+=length
                         // Fold fast completions into one reveal. Never delay
@@ -219,6 +239,22 @@ async function draw(){
                     clearPlacement()
                     displayed=snapshot
                     canvas.dataset.side=String(side)
+                    if(left===1&&holes.length){
+                        canvas.dataset.rows='0'
+                        canvas.dataset.remaining='repair'
+                        for(let i=0;i<holes.length;i+=32){
+                            status.textContent='Repairing '+(holes.length-i)+' pixels…'
+                            const indices=new Uint32Array(holes.slice(i,i+32))
+                            const fixed=await orbit.colourPreview(indices,epoch,current,signal,[side,...snapshot])
+                            if(signal.aborted||epoch!==revision||closed)throw Error('Superseded')
+                            for(let j=0;j<indices.length;j++)words[indices[j]]=fixed.rgba[j]
+                            const now=performance.now()
+                            if(i+32>=holes.length||now-lastPaint>=110){
+                                ctx.putImageData(image,0,0)
+                                lastPaint=now
+                            }
+                        }
+                    }
                     canvas.dataset.rows=String(left===1?target:0)
                     canvas.dataset.remaining=String(left)
                     status.textContent=left===1?

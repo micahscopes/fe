@@ -311,7 +311,7 @@ async function openOrbit(wasm, code, preview=[], lazy=false, useOpening=false) {
         const finish=await samplePreview(view,epoch,current,options)
         return finish()
     }
-    async function samplePreview(view,epoch,current,{onRetry=()=>{},signal,...options}={}){
+    async function samplePreview(view,epoch,current,{onRetry=()=>{},signal,defer=false,...options}={}){
         const check=()=>{
             if(closed)throw Error('Orbit closed')
             if(signal?.aborted||current()!==epoch)throw Error('Superseded')
@@ -320,6 +320,7 @@ async function openOrbit(wasm, code, preview=[], lazy=false, useOpening=false) {
         const request=[...view]
         const active=()=>closed||signal?.aborted?0n:current()
         const result=await previewGrid(request,epoch,active,options)
+        if(defer)return ()=>{check();return result}
         return ()=>resolveSamples(result,request,epoch,signal,check,onRetry,options.grid)
     }
     async function resolveSamples(result,request,epoch,signal,check,onRetry,grid){
@@ -351,7 +352,7 @@ async function openOrbit(wasm, code, preview=[], lazy=false, useOpening=false) {
         check()
         return {...result,retries,retryMs:performance.now()-start}
     }
-    async function colourPreview(samples,epoch,current,signal){
+    async function colourPreview(samples,epoch,current,signal,repairView){
         const check=()=>{
             if(closed)throw Error('Orbit closed')
             if(signal?.aborted||current()!==epoch)throw Error('Superseded')
@@ -361,7 +362,7 @@ async function openOrbit(wasm, code, preview=[], lazy=false, useOpening=false) {
         const abort=()=>retry.cancel(samples)
         signal?.addEventListener('abort',abort,{once:true})
         try{
-            const result=await retry.run(samples,-1,epoch)
+            const result=await retry.run(samples,-1,epoch,repairView)
             check()
             return result
         }finally{signal?.removeEventListener('abort',abort)}
