@@ -162,3 +162,26 @@ indices and a single shared camera buffer. Every output and every status
 word is read back for verification. Device timestamps include the compute
 passes. The host timing includes queue waits and final readback, excludes
 initial uploads and excludes compilation. Neither measures presentation.
+
+### Sparse production pass
+
+To add the wider Sonatina shader to the compatibility viewer, copy
+orbit_repair.wgsl into its asset directory and add --repair to deep.mjs.
+The standard input shader, camera and Fe Wasm worker can be retained.
+The worker is the final fallback for PENDING. The first repair compiles
+the pipeline. Each batch passes up to 4,096 absolute pixel indices,
+and checks the status plane and both guard words before painting.
+Compilation failure retains the old Wasm path. A runtime fault stops
+publication. A superseded frame cannot publish an old result.
+
+The sparse kernel computes a Q169 orbit rounded on the same Q96 camera
+grid. The last outward radius scale allows a larger margin near escape.
+Escape counts are certified. The fractional phase is a colour estimate.
+As with the previous Wasm repair, the fallback shade uses the smooth
+escape phase even when distance shading was requested.
+
+Set ALL_POINTS=1 to check every resolved sample in a large captured
+fixture against the Q1024 oracle. Run check-interior.mjs with the probe
+directory to exercise both interior tests on the independent CPU path.
+The new interior tests apply only to the portable grid entry and have
+no effect on the compatibility shader.

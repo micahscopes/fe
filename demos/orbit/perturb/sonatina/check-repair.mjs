@@ -21,7 +21,7 @@ let pending=0,checked=0
 const expected=indices.map((i,k)=>{
     const sample=api.orbit_repair(i,...req)>>>0
     if(sample===0xffffffff)pending++
-    else if(!fixture||k%64===0){
+    else if(!fixture||process.env.ALL_POINTS||k%64===0){
         const detail={}
         const count=escape(coordinate(i%side,3),coordinate(side-1-Math.floor(i/side),7),budget,detail)
         assert.equal(sample>>>16,count,'iteration '+i)

@@ -1611,14 +1611,14 @@ pub struct RepairSquare {}
 pub mod repair_math with (RepairSquare)
 #[cfg(target = "wasm")]
 impl Generate for RepairSquare {
-    const fn generate() -> Code<Item> { square_code<24>(12) }
+    const fn generate() -> Code<Item> { square_code<28>(14) }
 }
 
-// A signed diagonal has at most 12 terms each bounded by 2*8191².
-// Including the entering carry and the constant still fits i32.
+// A signed diagonal has at most 16 terms each bounded by 2*8191².
+// 16*2*8191² + 262144 carry + 8191 constant still fits i32.
 const fn square_code<const TERMS: usize>(_ width: usize) -> Code<Item> where TERMS > 0 {
-        assert(width == 8 || width == 12)
-        let digits: [Code<Expr>;13] = [quote { 0 },quote { 1 },quote { 2 },quote { 3 },quote { 4 },quote { 5 },quote { 6 },quote { 7 },quote { 8 },quote { 9 },quote { 10 },quote { 11 },quote { 12 }]
+        assert(width == 8 || width == 14)
+        let digits: [Code<Expr>;15] = [quote { 0 },quote { 1 },quote { 2 },quote { 3 },quote { 4 },quote { 5 },quote { 6 },quote { 7 },quote { 8 },quote { 9 },quote { 10 },quote { 11 },quote { 12 },quote { 13 },quote { 14 }]
         let size = digits[width]
         let x = ident_of(b"x")
         let y = ident_of(b"y")
@@ -1650,16 +1650,15 @@ const fn square_code<const TERMS: usize>(_ width: usize) -> Code<Item> where TER
             while k <= 2*width-2 {
                 var re = quote { ${u} }
                 var im = quote { ${v} }
-                var i: usize = 0
+                // Visit only the retained portion of this diagonal.
+                var i: usize = if k < width { 0 } else { k+1-width }
                 while i < width && i <= k {
-                    if k-i < width {
-                        let m = digits[i]
-                        let n = digits[k-i]
-                        let plus = terms[i].value()
-                        let minus = terms[width+k-i].value()
-                        re = quote { ${re}.wrapping_add(${plus}.wrapping_mul(${minus})) }
-                        im = quote { ${im}.wrapping_add(${x}[${m}].wrapping_mul(${y}[${n}]) << 1) }
-                    }
+                    let m = digits[i]
+                    let n = digits[k-i]
+                    let plus = terms[i].value()
+                    let minus = terms[width+k-i].value()
+                    re = quote { ${re}.wrapping_add(${plus}.wrapping_mul(${minus})) }
+                    im = quote { ${im}.wrapping_add(${x}[${m}].wrapping_mul(${y}[${n}]) << 1) }
                     i += 1
                 }
                 var write: Code<Expr> = quote { () }
@@ -1747,6 +1746,35 @@ fn smooth_escape(_ count: u32, _ x: [u32;8], _ y: [u32;8]) -> u32 {
     (count << 16) | phase
 }
 
+// Sufficient interior tests for the attracting fixed point and
+// period-two component. x and y are truncated absolute Q15 magnitudes.
+// The untested strip at a boundary always goes to the orbit evaluator.
+pub fn interior_q15(_ negative: bool, _ x: u32, _ y: u32) -> bool {
+    if x >= 49152 || y >= 32768 { return false }
+    let y_hi = y+1
+    if negative {
+        let dx = if x > 32768 { x-32768 } else { 32768-x }
+        if (dx+1)*(dx+1)+y_hi*y_hi < 8192*8192 { return true }
+    }
+    // With u = Re(c)-1/4 and q = u²+Im(c)² the cardioid is
+    // 4q(q+u) < Im(c)². Bound each nonnegative factor outward.
+    let offset = if negative { 65536-x } else { 65536+x }
+    let u_hi = if offset > 73728 { offset-73728+1 } else { 73728-offset+1 }
+    if u_hi > 32768 { return false }
+    let q = (u_hi*u_hi+y_hi*y_hi+32767)>>15
+    if q >= 32768 { return false }
+    let sum = q+offset+1
+    if sum < 73728 { return true }
+    q*(sum-73728) < ((y*y)>>2)
+}
+
+fn interior(_ point: OrbitCenter<Magnitude>) -> bool {
+    let x = point.re.magnitude()
+    let y = point.im.magnitude()
+    if x.at(3) > 1 || y.at(3) != 0 { return false }
+    interior_q15(point.re.negative(),(x.at(3)<<15)|(x.at(2)>>17),y.at(2)>>17)
+}
+
 /// Scalar grid evaluator for hosts that supply a camera by value.
 pub fn grid_sample<const WITH_SLOPE: bool>(_ index: u32, _ side: u32, _ budget: u32, _ zoom: u32,
     _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
@@ -1756,7 +1784,7 @@ pub fn grid_sample<const WITH_SLOPE: bool>(_ index: u32, _ side: u32, _ budget: 
     let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h) }
     let delta = grid_delta(index,side,zoom,shift)
     match anchor.fixed().plus(delta.fixed()) {
-        Option::Some(point) => if WITH_SLOPE {
+        Option::Some(point) => if interior(point) { 0 } else if WITH_SLOPE {
             preview_from(point,budget,OrbitCenter<Magnitude>::zero(),0,0,0,Slope::zero())
         } else { preview_sample(point,budget) },
         Option::None => PENDING,
@@ -2113,11 +2141,11 @@ fn preview_diagonals() {
     }
 }
 
-// Q96 sits exactly on the Q143 lattice. The seven top fractional
+// Q96 sits exactly on the Q169 lattice. The seven top fractional
 // digits come from the preview. Its negative inputs truncate toward zero,
 // so borrow one high unit when the discarded low five bits are nonzero.
 #[cfg(target = "wasm")]
-fn repair_digits(_ value: Fixed<Magnitude>) -> [u32;12] {
+fn repair_digits(_ value: Fixed<Magnitude>) -> [u32;14] {
     var high = orbit_digits(value)
     let low = value.magnitude().at(0) & 31
     if value.negative() && low != 0 {
@@ -2130,18 +2158,19 @@ fn repair_digits(_ value: Fixed<Magnitude>) -> [u32;12] {
         high[7] = high[7].wrapping_sub(borrow)
     }
     let tail = if value.negative() { (32-low)&31 } else { low }
-    [0,0,0,tail<<8,high[0],high[1],high[2],high[3],high[4],high[5],high[6],high[7]]
+    [0,0,0,0,0,tail<<8,high[0],high[1],high[2],high[3],high[4],high[5],high[6],high[7]]
 }
 
 #[cfg(target = "wasm")]
-fn leading(_ v: [u32;12]) -> [u32;8] {
-    [v[4],v[5],v[6],v[7],v[8],v[9],v[10],v[11]]
+fn leading(_ v: [u32;14]) -> [u32;8] {
+    [v[6],v[7],v[8],v[9],v[10],v[11],v[12],v[13]]
 }
 
-// Same square schedule at eleven fractional digits. The guard discards
-// less than 12 Q143 units per scalar product. Four such errors and
-// both final floors fit one Q136 unit. Radius means m * 2^(e-136).
-// Keep it below 2^-28. Otherwise leave the point to the wider resolver.
+// Same square schedule at thirteen fractional digits. The guard discards
+// less than 14 Q169 units per scalar product. Four such errors and
+// both final floors fit one Q162 unit. Radius means m * 2^(e-162).
+// The final scale has radius below 2^-16, still less than the
+// Q13 unit added to the propagation factor. Earlier scales stay below 2^-29.
 #[cfg(target = "wasm")]
 fn repair_sample(_ point: OrbitCenter<Magnitude>, _ steps: u32) -> u32 {
     let a = repair_digits(point.re)
@@ -2154,12 +2183,14 @@ fn repair_sample(_ point: OrbitCenter<Magnitude>, _ steps: u32) -> u32 {
     while i <= steps {
         let p = leading(x)
         let q = leading(y)
-        // Projection drops <2 Q26 units in norm. Including the radius,
-        // a margin of four Q20 units covers the squared threshold.
-        // Two high-word products can lose two more units downward.
+        // Projection drops <2 Q26 units in norm. At the final scale,
+        // d < 1026 Q26 units including radius. The squared threshold
+        // shifts by at most 5*d/64 Q20 units. Allow two more units
+        // downward for the two high-word products.
+        let margin = if e == 117 { 82 } else { 4 }
         let square = escape_square(p,q)
-        if square >= 4194308 { return smooth_escape(i,p,q) }
-        if square+6 > 4194304 { return PENDING }
+        if square >= 4194304+margin { return smooth_escape(i,p,q) }
+        if square+2+margin > 4194304 { return PENDING }
         if i == steps { return 0 }
         let factor = 2*norm_q13(preview_abs(p)+1,preview_abs(q)+1)+1
         // At most 2^29 * 40000 before the Q13 shift. Keep at least
@@ -2169,12 +2200,12 @@ fn repair_sample(_ point: OrbitCenter<Magnitude>, _ steps: u32) -> u32 {
         if m >= 536870912 {
             m = (m+8191)>>13
             e += 13
-            if e > 78 { return PENDING }
+            if e > 117 { return PENDING }
         }
         var u: u32 = 0
         var v: u32 = 0
-        var r: [u32;12] = [0;12]
-        var s: [u32;12] = [0;12]
+        var r: [u32;14] = [0;14]
+        var s: [u32;14] = [0;14]
         repair_math::step(x,y,a,b,mut u,mut v,mut r,mut s)
         x = r
         y = s

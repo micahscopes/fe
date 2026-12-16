@@ -25,7 +25,7 @@ for(const action of ['complete','abort','change','fail']){
         }
     }
     const repair=new Function('navigator','repairs','retryPort',
-        'const closed=false,compiled=null;'+body+';return repairPreview')({hardwareConcurrency:12},repairs,retryPort)
+        'const closed=false,compiled=null,repairShader=null;'+body+';return repairPreview')({hardwareConcurrency:12},repairs,retryPort)
     const done=repair(view,holes,1n,()=>epoch,controller.signal,(indices,rgba)=>{
         if(action==='fail')throw Error('paint failed')
         for(let j=0;j<indices.length;j++){
@@ -51,3 +51,41 @@ for(const action of ['complete','abort','change','fail']){
     assert.ok(stopped>=opened)
 }
 console.log('Repair pool passed reordering, abort, epoch change and paint failure')
+
+// The sparse GPU pass may transfer only explicitly undecided indices
+// to Wasm. A device fault or a stale epoch invalidates the whole reply.
+for(const action of ['mixed','abort','fault','unsupported']){
+    const controller=new AbortController(),painted=[],fallback=[]
+    let calls=0
+    const run=new Function('compile','checkedSamples','colourPreview','repairOnCpu','console',
+        'const closed=false,repairShader="shader";let repairPipeline;'+
+        body.slice(0,body.indexOf('    async function repairOnCpu'))+';return repairPreview')(
+        async()=>{if(action==='unsupported')throw Error('compile');return 42},
+        async(pipeline,view,indices)=>{
+            calls++
+            assert.equal(pipeline,42)
+            assert.ok(indices.length<=4096)
+            if(action==='abort')controller.abort()
+            if(action==='fault')throw Error('device fault')
+            return indices.map(x=>x%1024===0?0xffffffff:x)
+        },
+        async values=>({rgba:values}),
+        async(view,indices)=>fallback.push(...indices),
+        {warn(){}},
+    )
+    const holes=Array.from({length:4100},(_,i)=>i)
+    const done=run([840],holes,1n,()=>1n,controller.signal,(indices,rgba)=>{
+        assert.deepEqual(indices,[...rgba])
+        painted.push(...indices)
+    })
+    if(action==='abort'||action==='fault'){
+        await assert.rejects(done,/Superseded|device fault/)
+        assert.equal(painted.length+fallback.length,0)
+    }else{
+        await done
+        assert.equal(calls,action==='mixed'?2:0)
+        assert.deepEqual(fallback,action==='mixed'?holes.filter(x=>x%1024===0):holes)
+        assert.deepEqual([...painted,...fallback].sort((a,b)=>a-b),holes)
+    }
+}
+console.log('Sparse GPU repair passed split, cancellation, fault and unsupported compiler')

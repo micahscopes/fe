@@ -1,6 +1,6 @@
 // Transport for an immutable frame request. All WebGPU calls use the
 // generated catalog bindings. Reuse the pipeline across requests.
-async function openOrbit(wasm, code, preview=[], lazy=false, useOpening=false) {
+async function openOrbit(wasm, code, preview=[], lazy=false, useOpening=false, repairShader=null) {
     const port=wordPort(()=>fe)
     let packet = []
     const {module:compiled,instance:{exports:fe}} = await WebAssembly.instantiate(wasm,{env:{
@@ -15,12 +15,12 @@ async function openOrbit(wasm, code, preview=[], lazy=false, useOpening=false) {
     const buffer = (size,usage)=>host.GPUDevice_createBuffer(d,
         host.GPUBufferDescriptor_make_size_usage(size,usage))
     const U = GPUBufferUsage
-    async function compile(source) {
+    async function compile(source,entry='main') {
         host.GPUDevice_pushErrorScope(d,'validation')
         let pipeline,err
         try{
             const module=host.GPUDevice_createShaderModule(d,host.GPUShaderModuleDescriptor_make_code(source))
-            const stage=host.GPUProgrammableStage_make_module_entryPoint(module,'main')
+            const stage=host.GPUProgrammableStage_make_module_entryPoint(module,entry)
             pipeline=await host.GPUDevice_createComputePipelineAsync(d,
                 host.GPUComputePipelineDescriptor_make_layout_compute('auto',stage))
         }finally{err=await host.GPUDevice_popErrorScope(d)}
@@ -368,9 +368,75 @@ async function openOrbit(wasm, code, preview=[], lazy=false, useOpening=false) {
             return result
         }finally{signal?.removeEventListener('abort',abort)}
     }
+    // Sonatina checked maps bind indices, results, status and one
+    // immutable environment shared by every invocation of this pass.
+    let repairPipeline
+    async function checkedSamples(pipeline,view,indices,epoch,current){
+        const n=indices.length,bytes=(n+1)*4,sentinel=0xdeadbeef
+        const {allocate,close}=arena()
+        try{
+            const src=allocate(n*4,U.STORAGE|U.COPY_DST)
+            const params=allocate(view.length*4,U.STORAGE|U.COPY_DST)
+            const plane=()=>allocate(bytes,U.STORAGE|U.COPY_SRC|U.COPY_DST)
+            const dst=plane(),status=plane(),guard=new Uint32Array(n+1).fill(sentinel)
+            const read=allocate(2*bytes,U.COPY_DST|U.MAP_READ)
+            const words=await readback(read,2*bytes,epoch,current,enc=>{
+                host.GPUQueue_writeBuffer(queue,src,0,indices)
+                host.GPUQueue_writeBuffer(queue,params,0,Uint32Array.from(view))
+                host.GPUQueue_writeBuffer(queue,dst,0,guard)
+                host.GPUQueue_writeBuffer(queue,status,0,guard)
+                const pass=host.GPUCommandEncoder_beginComputePass(enc)
+                host.GPUComputePassEncoder_setPipeline(pass,pipeline)
+                host.GPUComputePassEncoder_setBindGroup(pass,0,bind(pipeline,0,[src,dst,status,params]))
+                host.GPUComputePassEncoder_dispatchWorkgroups(pass,Math.ceil(n/16))
+                host.GPUComputePassEncoder_end(pass)
+                host.GPUCommandEncoder_copyBufferToBuffer(enc,dst,0,read,0,bytes)
+                host.GPUCommandEncoder_copyBufferToBuffer(enc,status,0,read,bytes,bytes)
+            })
+            if(words[n]!==sentinel||words[2*n+1]!==sentinel)throw Error('Repair guard overwrite')
+            for(let i=0;i<n;i++){
+                if(words[n+1+i]!==0||words[i]===sentinel)throw Error('Repair fault at '+indices[i])
+            }
+            return words.subarray(0,n)
+        }finally{close()}
+    }
+    async function repairPreview(view,holes,epoch,current,signal,paint){
+        const check=()=>{
+            if(closed||signal.aborted||current()!==epoch)throw Error('Superseded')
+        }
+        check()
+        if(repairShader){
+            repairPipeline??=compile(repairShader,'orbit_repair').catch(error=>{
+                console.warn('Wide Orbit shader unavailable. Using Fe Wasm.',error)
+                return null
+            })
+            const pipeline=await repairPipeline
+            check()
+            if(!pipeline)return repairOnCpu(view,holes,epoch,current,signal,paint)
+            const pending=[]
+            for(let i=0;i<holes.length;i+=4096){
+                check()
+                const batch=new Uint32Array(holes.slice(i,i+4096))
+                const samples=await checkedSamples(pipeline,view,batch,epoch,current)
+                check()
+                const resolved=[],values=[]
+                for(let j=0;j<batch.length;j++){
+                    if(samples[j]===0xffffffff)pending.push(batch[j])
+                    else {resolved.push(batch[j]);values.push(samples[j])}
+                }
+                if(resolved.length){
+                    const result=await colourPreview(Uint32Array.from(values),epoch,current,signal)
+                    check()
+                    paint(resolved,result.rgba)
+                }
+            }
+            holes=pending
+        }
+        if(holes.length)await repairOnCpu(view,holes,epoch,current,signal,paint)
+    }
     // Disjoint absolute indices allow out-of-order completion. Keep
     // one logical processor free and release the pool after this view.
-    async function repairPreview(view,holes,epoch,current,signal,paint){
+    async function repairOnCpu(view,holes,epoch,current,signal,paint){
         const lanes=Math.min(4,Math.max(1,(navigator.hardwareConcurrency||2)-1),Math.ceil(holes.length/64))
         const ports=Array.from({length:lanes},()=>retryPort(compiled))
         for(const port of ports)repairs.add(port)

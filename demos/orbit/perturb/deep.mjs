@@ -30,6 +30,7 @@ const preview=selectable?readFileSync(join(dir,'distance.png')):null
 if(preview&&createHash('sha256').update(preview).digest('hex')!=='95aee2d2cd079588b9f78a1fd01be8a82602e828996642a91bb2cbf4a9e35502')
     throw Error('Unexpected distance preview')
 const image=bytes=>JSON.stringify(bytes?'data:image/png;base64,'+bytes.toString('base64'):null)
+const repair=process.argv.includes('--repair')?readFileSync(join(dir,'orbit_repair.wgsl'),'utf8'):null
 const load=`${animationBinding(camera,cameraManifest)}
 ${deepInputBinding(cameraManifest)}
 const cameraBytes=Uint8Array.from(atob('${camera.toString('base64')}'),c=>c.charCodeAt(0))
@@ -43,5 +44,5 @@ const selectable=${selectable}
 const distanceMode=selectable&&new URLSearchParams(location.search).get('shade')==='distance'
 const startup=distanceMode?${image(preview)}:${image(png)}
 const shader=distanceMode?${JSON.stringify(alternate)}:${JSON.stringify(code)}
-const create=()=>openOrbit(Uint8Array.from(atob('${wasm.toString('base64')}'),c=>c.charCodeAt(0)),shader,[],true,distanceMode||${opening})`
+const create=()=>openOrbit(Uint8Array.from(atob('${wasm.toString('base64')}'),c=>c.charCodeAt(0)),shader,[],true,distanceMode||${opening},${JSON.stringify(repair)})`
 console.log(local('deep.html').replace('/* LOAD */',()=>load))

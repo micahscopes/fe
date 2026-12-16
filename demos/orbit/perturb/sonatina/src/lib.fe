@@ -71,3 +71,8 @@ pub fn orbit_refined(_ i: u32, _ side: u32, _ budget: u32, _ zoom: u32,
     if sample != 0xffffffff { return sample }
     orbit_repair(i,side,budget,zoom,a,b,c,d,e,f,g,h)
 }
+
+#[unsafe(export)]
+pub fn orbit_interior(_ pair: u32) -> u32 {
+    if perturb_reference::interior_q15(pair >> 31 != 0,(pair>>15)&65535,pair&32767) { 1 } else { 0 }
+}
