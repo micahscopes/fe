@@ -366,7 +366,9 @@ fn checkpoint_chains() {
     let (wgsl, _) = wgsl_roundtrip(&kernel.module);
     let status = kernel.manifest.as_ref().unwrap().status;
     assert!(status);
-    for (i, pair) in stops.chunks_exact(2).enumerate() {
+    let (pairs, remainder) = stops.as_chunks::<2>();
+    assert!(remainder.is_empty());
+    for (i, pair) in pairs.iter().enumerate() {
         let k = i as u32 + 1;
         assert!(pair.contains(&k));
         let row = 31 + i % 2;

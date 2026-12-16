@@ -781,7 +781,7 @@ fn cooperative_tile() {
         common::naga_roundtrip(&split).unwrap();
         assert!(split.contains("let digit_pos = tile_header[0]"));
         if let Some(dir) = common::out_dir() {
-            std::fs::write(PathBuf::from(dir).join(format!("shared_tile{width}.wgsl")), split).unwrap();
+            std::fs::write(dir.join(format!("shared_tile{width}.wgsl")), split).unwrap();
         }
     }
     let cached22 = lower_table_exchange(&db, large, 22).unwrap();
@@ -858,7 +858,9 @@ fn cooperative_tile() {
     common::naga_roundtrip(&text).unwrap();
     let input: Vec<u32> = (1..=256u32).map(|i| i.wrapping_mul(2654435761)).collect();
     let mut expected: Vec<_> = input
-        .chunks_exact(128)
+        .as_chunks::<128>()
+        .0
+        .iter()
         .flat_map(|xs| direct_sum(xs, 2_013_265_921, 31))
         .collect();
     expected.push(POISON);
