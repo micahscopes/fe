@@ -21,6 +21,21 @@ const {instance:{exports:fe}}=await WebAssembly.instantiate(bytes,{env:{
 assert.equal(fe.explorer_page(),5)
 const controls=String.fromCharCode(...log)
 assert.equal((controls.match(/<option /g)??[]).length,5)
+// Cover every listener, graph button and key, plus unknown handles
+// and both sides of the input bound. Check the emitted operation order.
+for(const handler of [0,1,2,3,4,5,0xffffffff])
+for(const button of [...Array(30).keys(),0xffffffff])
+for(const key of [0,1,2,3,4,5])
+for(const index of [0,32767,32768,0xffffffff]){
+    const action=fe.explorer_route(handler,button,key,index)>>>0
+    const expected=action&1024?[1]:[]
+    if((action&255)!==255)expected.push(2,action&255)
+    if(action&256)expected.push(3,0,1)
+    if(action&512)expected.push(3,1,0)
+    log=[]
+    fe.explorer_respond(handler,button,key,index)
+    assert.deepEqual(log,expected)
+}
 for(const unknown of [0,0xfffffff5,0xfffffffa,0xfffffffc,0xffffffff])
     assert.equal(fe.shader_pair(unknown)>>>0,0xffffffff)
 for(const [id,x] of [[2,1],[0,0],[1,513],[0xffffffff,512]]){

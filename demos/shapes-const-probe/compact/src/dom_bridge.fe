@@ -1,6 +1,6 @@
 // Reduced DOM event binding. The browser supplies a target, an event
 // and a callback handle. No listener options are needed here.
-use core::meta::{Code, Generate, Item, ident}
+use core::meta::{Code, Generate, Item, append, ident}
 use core::result::Result
 use ctfe_lexer::{parse_webidl, span_eq_bytes, IdlInterface, IdlTypeKind, ParseError}
 use std::wasm::{Log, log_u64}
@@ -13,17 +13,37 @@ const fn bind<const L: usize>(_ src: [u8; L]) -> Code<Item> {
         Result::Ok(value) => value,
         Result::Err(_) => { panic() },
     }
-    assert(span_eq_bytes(src, iface.name, b"EventTarget"))
     assert(iface.op_count == 1 && iface.attr_count == 0 && iface.const_count == 0)
     let op = iface.operations[0]
-    assert(!op.is_static && op.param_count == 2 && !op.return_ty.nullable)
+    assert(!op.is_static && !op.return_ty.nullable)
     assert(op.return_ty.kind == IdlTypeKind::Undefined)
+    let method = ident(src, op.name.start, op.name.end())
+    if span_eq_bytes(src, iface.name, b"Event") {
+        assert(span_eq_bytes(src, op.name, b"preventDefault") && op.param_count == 0)
+        return quote {
+            pub fn ${method}() uses (log: mut Log) { log_u64(1) }
+        }
+    }
+    // Flatten HTMLOrSVGElement onto HTMLElement. This client always
+    // supplies FocusOptions and uses only its preventScroll member.
+    if span_eq_bytes(src, iface.name, b"HTMLElement") {
+        assert(span_eq_bytes(src, op.name, b"focus") && op.param_count == 1)
+        let param = iface.params[0]
+        assert(!param.is_optional && !param.ty.nullable && span_eq_bytes(src, param.ty.span, b"FocusOptions"))
+        return quote {
+            pub fn ${method}(_ target: u32, _ prevent_scroll: bool) uses (log: mut Log) {
+                log_u64(3)
+                log_u64(target as u64)
+                log_u64(if prevent_scroll { 1 } else { 0 })
+            }
+        }
+    }
+    assert(span_eq_bytes(src, iface.name, b"EventTarget") && op.param_count == 2)
     assert(span_eq_bytes(src, op.name, b"addEventListener"))
     let name = iface.params[0]
     let callback = iface.params[1]
     assert(!name.is_optional && !name.ty.nullable && span_eq_bytes(src, name.ty.span, b"DOMString"))
     assert(!callback.is_optional && callback.ty.nullable && span_eq_bytes(src, callback.ty.span, b"EventListener"))
-    let method = ident(src, op.name.start, op.name.end())
     quote {
         pub fn ${method}(_ target: u32, _ kind: u32, _ handler: u32) uses (log: mut Log) {
             log_u64(target as u64)
@@ -35,7 +55,10 @@ const fn bind<const L: usize>(_ src: [u8; L]) -> Code<Item> {
 
 impl Generate for Events {
     const fn generate() -> Code<Item> {
-        bind(b"interface EventTarget { undefined addEventListener(DOMString type, EventListener? callback); };")
+        let listen = bind(b"interface EventTarget { undefined addEventListener(DOMString type, EventListener? callback); };")
+        let cancel = bind(b"interface Event { undefined preventDefault(); };")
+        let focus = bind(b"interface HTMLElement { undefined focus(FocusOptions options); };")
+        append(append(listen, cancel), focus)
     }
 }
 pub mod dom with (Events)
@@ -87,6 +110,18 @@ pub const fn route(_ handler: u32, _ button: u32, _ key: u32, _ index: u32) -> u
         if key == 4 { return CANCEL + LAYER + 15 }
     }
     IGNORE
+}
+
+// Focus handles refer to the new frame, never to the detached event target.
+pub fn respond(_ handler: u32, _ button: u32, _ key: u32, _ index: u32) uses (log: mut Log) {
+    let action = route(handler, button, key, index)
+    if (action & CANCEL) != 0 { dom::preventDefault() }
+    let event = action & 255
+    if event == IGNORE { return }
+    log_u64(2)
+    log_u64(event as u64)
+    if (action & LAYER) != 0 { dom::focus(0, true) }
+    if (action & REGISTER) != 0 { dom::focus(1, false) }
 }
 
 #[test]

@@ -978,3 +978,21 @@ the fallback if the Wasm call traps. Run checkRelease(html) from
 check-preview.js alongside checkDevice and checkRefusal. It covers
 three buffers allocated before failure, six on readback failure and
 thirty across the five successful profiles.
+
+### Generated DOM responses
+
+The explorer_respond export interprets the pure graph routing decision.
+Fe generates addEventListener, preventDefault and focus from reduced
+WebIDL. A response can request cancellation [1], rendering [2, event]
+and focus [3, handle, preventScroll], in that order. An invalid submit
+only cancels. Modified navigation keys produce no operations. Layer
+navigation keeps scroll position and register inspection permits scrolling.
+The adapter snapshots the response before rendering reuses the Wasm log.
+Focus handles resolve against the freshly rendered article.
+
+launch-certificate.mjs compares the generated response to explorer_route
+for 5,208 combinations of handler, button, key and index. checkPreview
+exercises actual keyboard and pointer interactions in Chromium, including
+invalid submissions and modified navigation. Lean checks the schedule
+receipt separately. The DOM selector table, browser event decoding and
+actual calls remain in the preview adapter.

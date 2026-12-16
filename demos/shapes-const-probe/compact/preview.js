@@ -26,7 +26,7 @@ async function startPreview() {
     const names=['change','submit','click','keydown']
     const keys=['','ArrowLeft','ArrowRight','Home','End']
     const seen=new Set()
-    const {listeners,route,open}=receipt
+    const {listeners,respond,open}=receipt
     if(listeners.length!==15)throw Error('Missing event bindings.')
     for(let i=0;i<listeners.length;i+=3){
         const [target,kind,handler]=listeners.slice(i,i+3)
@@ -40,15 +40,16 @@ async function startPreview() {
             const key=event.altKey||event.metaKey||event.ctrlKey?0:Math.max(0,keys.indexOf(event.key))
             const x=input.valueAsNumber
             const value=input.validity.valid&&Number.isInteger(x)?x:0xffffffff
-            const action=route(handler,code,key,value)>>>0
-            if(action&1024)event.preventDefault()
-            if((action&255)===255)return
-            render(action&255,value)
-            if(action&768){
-                const inspect=!!(action&512)
-                const focus=article.querySelector(inspect?'.pairs [aria-pressed=true]':'nav [aria-current]')
-                focus?.focus({preventScroll:!inspect})
-            }
+            try {
+                const reply=respond(handler,code,key,value)
+                if(reply.cancel)event.preventDefault()
+                if(reply.event===undefined)return
+                render(reply.event,value)
+                if(reply.focus!==undefined&&!form.hidden){
+                    const selectors=['nav [aria-current]','.pairs [aria-pressed=true]']
+                    article.querySelector(selectors[reply.focus])?.focus({preventScroll:reply.preventScroll})
+                }
+            } catch(error) { fail(error) }
         })
     }
     form.hidden=false

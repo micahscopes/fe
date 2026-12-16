@@ -29,7 +29,12 @@ const checkPreview = async html=>{
  if(doc.querySelectorAll('.pass').length!==expected)throw Error('passes '+el('#status').textContent)
  const before=el('article').innerHTML
  el('input').value=32768;el('input').dispatchEvent(new Event('change'))
- if(before!==el('article').innerHTML)throw Error('invalid edit changed view')
+ const invalid=new Event('submit',{bubbles:true,cancelable:true})
+ el('form').dispatchEvent(invalid)
+ if(!invalid.defaultPrevented||before!==el('article').innerHTML)throw Error('invalid edit changed view')
+ const modified=new frame.contentWindow.KeyboardEvent('keydown',{key:'Home',ctrlKey:true,bubbles:true,cancelable:true})
+ el('nav [aria-current]').dispatchEvent(modified)
+ if(modified.defaultPrevented||before!==el('article').innerHTML)throw Error('modified navigation')
  el('input').value=32767;el('input').dispatchEvent(new Event('change'))
  const buttons=()=>[...doc.querySelectorAll('nav button')]
  if(buttons().length!==16)throw Error('layers')

@@ -62,7 +62,23 @@ async function runProfiles(assets,options) {
         if(state!==7||!released||!receipt)throw Error('Incomplete device lifetime.')
         words=[]
         const open=fe.explorer_listeners()
-        return {...receipt,open,listeners:words.slice(),route:fe.explorer_route}
+        const respond=(handler,button,key,index)=>{
+            words=[]
+            fe.explorer_respond(handler,button,key,index)
+            // Keep a snapshot across draw(), which uses the same log.
+            const reply=words.slice()
+            let pc=0
+            const cancel=reply[pc]===1
+            if(cancel)pc++
+            if(pc===reply.length)return {cancel}
+            if(reply[pc++]!==2||!(reply[pc]<28))throw Error('Invalid render request.')
+            const event=reply[pc++]
+            if(pc===reply.length)return {cancel,event}
+            if(reply.length!==pc+3||reply[pc]!==3||reply[pc+1]>1||reply[pc+2]>1)
+                throw Error('Invalid focus request.')
+            return {cancel,event,focus:reply[pc+1],preventScroll:!!reply[pc+2]}
+        }
+        return {...receipt,open,listeners:words.slice(),respond}
     }finally{
         // A Wasm trap can bypass the normal release request.
         if(device&&!released)device.destroy()
