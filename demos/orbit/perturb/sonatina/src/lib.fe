@@ -20,3 +20,10 @@ pub fn orbit_order(_ x: u32) -> u32 {
     let quotient: u32 = 0xffffffff / x
     quotient + 1
 }
+
+// The second factor crosses zero. A constant factor then tests a
+// different overflow threshold using the same portable operation.
+#[unsafe(export)]
+pub fn orbit_product(_ x: u32) -> u32 {
+    x * (x & 65535) * 3
+}

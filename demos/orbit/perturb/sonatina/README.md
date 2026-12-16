@@ -28,7 +28,7 @@ emit_checked_map. OUT is an absolute build directory.
 ```sh
 probe=demos/orbit/perturb/sonatina
 fe build "$probe" --backend wasm -O 2 --emit ir,wasm --out-dir "$OUT"
-for entry in orbit_norm orbit_order; do
+for entry in orbit_norm orbit_order orbit_product; do
     "$EMIT" "$OUT/sona_orbit.wasm.sona" "$OUT/$entry.wgsl" "$entry"
     "$EMIT" "$OUT/sona_orbit.wasm.sona" "$OUT/$entry.spv" "$entry"
     node "$probe/check.mjs" "$OUT" "$entry" > "$OUT/$entry.js"
@@ -53,3 +53,23 @@ The generator checks 32 interval witnesses with 1,024 fractional bits.
 The resulting async function checks all 16,384 packed Wasm outputs against
 the compatibility renderer. It is a prerequisite for interpreting a
 difference in the new GPU backend. It does not execute a Sonatina shader.
+
+### Native replay
+
+Each control writes a little-endian cases file with one input, expected
+fault and expected output per row. The NTT and checked-map replays use
+the same SPIRV-Tools validator. Build
+`demos/shapes-const-probe/compact/sonatina/checked-vulkan.rs` with Rust
+2024, wgpu 29, pollster 0.4 and the SPIRV-Tools C library. Run only on
+the trusted compiler artifacts produced above. The replay binds the input
+at its exact size and extends both output bindings by one sentinel word.
+
+```sh
+checked-vulkan "$OUT" orbit_norm orbit_order orbit_product
+```
+
+On the RTX 5090 and Slab RDNA3 the three controls each matched all
+4,097 rows, including 1,761 norm assertions, three ordered arithmetic
+failures and 2,046 product overflows. The product oracle uses BigInt.
+These results establish agreement on the tested cases. No speed
+comparison between devices follows from them.

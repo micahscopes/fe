@@ -1,9 +1,13 @@
 // Compare portable Wasm and the checked WebGPU ABI with one independent oracle.
-import {readFileSync} from 'node:fs'
+import {readFileSync,writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 import assert from 'node:assert/strict'
 const [dir,entry]=process.argv.slice(2)
 const cases={
+    orbit_product(x){
+        const n=BigInt(x)*BigInt(x&65535)*3n
+        return n>0xffffffffn?[17,0]:[0,Number(n)]
+    },
     orbit_norm(x){
         const a=x>>>16,b=x&65535
         if(Math.max(a,b)>25000||!(a||b))return [1,0]
@@ -17,8 +21,8 @@ const cases={
         return [0,Math.floor(0xffffffff/x)+1]
     },
 }
-const edges=[0,1,2,3,0xffffffff,0x80000000,0x7fffffff,65536,25000,25001,25000*65537,25001*65536]
-const input=Uint32Array.from({length:4097},(_,i)=>i<edges.length?edges[i]:Math.imul(0x9e3779b9,i))
+const edges=[0,1,2,3,0xffffffff,0x80000000,0x7fffffff,65536,25000,25001,25000*65537,25001*65536,37837,37838,65535,65537,0xffff0000,0xffff0001,0xffff0002]
+const input=Uint32Array.from({length:4097},(_,i)=>i<edges.length?edges[i]:i%2?Math.imul(0x9e3779b9,i):Math.imul(0x9e3779b9,i)&(entry==='orbit_norm'?0x3fff3fff:0x7fff))
 const oracle=Array.from(input,cases[entry])
 const trap=Symbol('panic')
 let reason
@@ -38,6 +42,14 @@ for(const [i,x] of input.entries()){
     }
 }
 console.error(entry,'Wasm matched',input.length,'inputs')
+// Native replay consumes the identical oracle, including failed lanes.
+const rows=Buffer.alloc(12*input.length)
+for(const [i,x] of input.entries()){
+    rows.writeUInt32LE(x,12*i)
+    rows.writeUInt32LE(oracle[i][0],12*i+4)
+    rows.writeUInt32LE(oracle[i][1],12*i+8)
+}
+writeFileSync(join(dir,entry+'.cases'),rows)
 const local=path=>readFileSync(new URL('../../../shapes-const-probe/compact/'+path,import.meta.url),'utf8')
 const code=readFileSync(join(dir,entry+'.wgsl'),'utf8')
 console.log(`async()=>{
