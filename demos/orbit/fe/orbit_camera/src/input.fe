@@ -1,0 +1,236 @@
+// A discrete gesture produces a single change to the deep-zoom grid.
+// The DOM holds the registration and an opaque copy of these words.
+use core::derive::Derive
+use core::marker::Copy
+use core::meta::{Code, Expr, Init, Item, Pat, Type, construct, empty, field, field_binding, field_count, ident_of, push_init, type_pat}
+use core::num::IntDowncast
+use ingot::numbers::{ONE, ZOOM_GRID, clamp, max, number_from_bits, round_grid, sqrt_floor}
+use ingot::view::{BoxSize, CssPoint, box_size, midpoint, point_from_client, squared_distance}
+use std::wasm::{Log, log_u64}
+use web_events::dom
+
+const DOWN: u32 = 1
+const MOVE: u32 = 2
+const UP: u32 = 3
+const CANCEL: u32 = 4
+const WHEEL: u32 = 5
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_listeners() uses (log: mut Log) {
+    dom::addEventListener(0, 0, DOWN)
+    dom::addEventListener(0, 1, MOVE)
+    dom::addEventListener(0, 2, UP)
+    dom::addEventListener(0, 3, CANCEL)
+    dom::addEventListener(0, 4, CANCEL)
+    dom::addEventListener(0, 5, WHEEL)
+}
+
+const WORDS: usize = 17
+trait Snapshot {
+    fn restore(_ words: own [u64; WORDS]) -> Self
+    fn save(self) uses (log: mut Log)
+}
+
+struct SnapshotFields {}
+impl Derive<trait Snapshot> for SnapshotFields {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        assert(field_count(ty) == WORDS)
+        let name = ident_of(b"words")
+        let pat: Code<Pat> = type_pat(ty, 0)
+        var writes: Code<Expr> = quote { () }
+        var reads: Code<Init> = empty<Init>()
+        var offset: Code<Expr> = quote { 0 }
+        var i: usize = 0
+        while i < WORDS {
+            let value: Code<Expr> = field_binding(field(ty, i), 0)
+            writes = quote { { ${writes}
+                log_u64(${value})
+            } }
+            reads = push_init(reads, quote { ${name}[${offset}] })
+            offset = quote { ${offset} + 1 }
+            i += 1
+        }
+        let record: Code<Expr> = construct(ty, reads)
+        quote {
+            fn restore(_ ${name}: own [u64; WORDS]) -> Self { ${record} }
+            fn save(self) uses (log: mut Log) {
+                let ${pat} = self
+                ${writes}
+            }
+        }
+    }
+}
+
+struct Gesture {
+    count: u64, first: u64, second: u64,
+    ax: u64, ay: u64, bx: u64, by: u64,
+    ax0: u64, ay0: u64, bx0: u64, by0: u64,
+    left: u64, top: u64, width: u64, height: u64,
+    wheeled: u64, last: u64,
+}
+impl Copy for Gesture {}
+impl Snapshot for Gesture with (SnapshotFields)
+
+struct Contact { point: CssPoint, span2: i256 }
+struct Input {
+    kind: u32, id: u64, primary: bool, x: u64, y: u64, delta: u64, time: u64,
+    left: u64, top: u64, width: u64, height: u64,
+}
+impl Copy for Input {}
+
+enum Action {
+    Ignore,
+    Capture,
+    Preview(CssPoint, CssPoint, i256),
+    Clear,
+    Focus(u32),
+    Move(u32, u32, i256),
+}
+
+fn cell(_ x: i256, _ size: i256, _ count: u32) -> u32 {
+    clamp(x * (count as i256) / size, 0, (count as i256) - 1).downcast_truncate()
+}
+
+fn index(_ p: CssPoint, _ size: BoxSize, _ w: u32, _ h: u32) -> u32 {
+    cell(p.y, size.height, h) * w + cell(p.x, size.width, w)
+}
+
+// Round log2(new span / old span) to the nearest integer. Compare
+// squared distances to powers of four, with ties toward positive infinity.
+fn zoom_step(_ before: i256, _ after: i256) -> i256 {
+    var a = before
+    var b = after
+    var step: i256 = 0
+    while b >= 2*a {
+        a *= 4
+        step += 1
+    }
+    while a > 2*b {
+        b *= 4
+        step -= 1
+    }
+    step
+}
+
+impl Gesture {
+    fn contact(self, _ ax: u64, _ ay: u64, _ bx: u64, _ by: u64) -> Contact {
+        let a = point_from_client(ax, ay, self.left, self.top)
+        if self.count == 1 { return Contact { point: a, span2: ONE * ONE } }
+        let b = point_from_client(bx, by, self.left, self.top)
+        Contact { point: midpoint(a, b), span2: max(ONE * ONE, squared_distance(a, b)) }
+    }
+
+    fn apply(mut self, _ e: Input, _ w: u32, _ h: u32) -> Action {
+        if e.kind == WHEEL {
+            // Wheel magnitude is immaterial. Retain even subnormal deltas.
+            if self.count != 0 || (e.delta & 0x7fffffffffffffff) == 0 { return Action::Ignore }
+            if self.wheeled != 0 && number_from_bits(e.time) - number_from_bits(self.last) < 140*ONE {
+                return Action::Ignore
+            }
+            self.wheeled = 1
+            self.last = e.time
+            let p = point_from_client(e.x, e.y, e.left, e.top)
+            let i = index(p, box_size(e.width, e.height), w, h)
+            return Action::Move(i, i, if e.delta >> 63 != 0 { 1 } else { -1 })
+        }
+        let first = self.count > 0 && self.first == e.id
+        let second = self.count == 2 && self.second == e.id
+        if e.kind == DOWN {
+            if !e.primary || first || second || self.count >= 2 { return Action::Ignore }
+            if self.count == 0 {
+                self.first = e.id
+                self.ax = e.x
+                self.ay = e.y
+            } else {
+                self.second = e.id
+                self.bx = e.x
+                self.by = e.y
+            }
+            self.count += 1
+            self.ax0 = self.ax
+            self.ay0 = self.ay
+            self.bx0 = self.bx
+            self.by0 = self.by
+            self.left = e.left
+            self.top = e.top
+            self.width = e.width
+            self.height = e.height
+            return Action::Capture
+        }
+        if !first && !second { return Action::Ignore }
+        if e.kind == CANCEL {
+            self.count = 0
+            return Action::Clear
+        }
+        if first {
+            self.ax = e.x
+            self.ay = e.y
+        } else {
+            self.bx = e.x
+            self.by = e.y
+        }
+        let start = self.contact(self.ax0, self.ay0, self.bx0, self.by0)
+        let end = self.contact(self.ax, self.ay, self.bx, self.by)
+        if e.kind == MOVE {
+            let scale = sqrt_floor(end.span2) * ZOOM_GRID / sqrt_floor(start.span2)
+            return Action::Preview(start.point, end.point, scale)
+        }
+        let tap = self.count == 1 && squared_distance(start.point, end.point) < 25*ONE*ONE
+        self.count = 0
+        let size = box_size(self.width, self.height)
+        let from = index(start.point, size, w, h)
+        if tap { return Action::Focus(from) }
+        Action::Move(from, index(end.point, size, w, h), zoom_step(start.span2, end.span2))
+    }
+}
+
+fn signed(_ x: i256) uses (log: mut Log) {
+    log_u64(x.downcast_truncate())
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_input(
+    _ kind: u32, _ id: u64, _ primary: bool, _ x: u64, _ y: u64, _ delta: u64, _ time: u64,
+    _ left: u64, _ top: u64, _ width: u64, _ height: u64, _ w: u32, _ h: u32,
+    _ s0: u64, _ s1: u64, _ s2: u64, _ s3: u64, _ s4: u64, _ s5: u64, _ s6: u64, _ s7: u64,
+    _ s8: u64, _ s9: u64, _ s10: u64, _ s11: u64, _ s12: u64, _ s13: u64, _ s14: u64,
+    _ s15: u64, _ s16: u64,
+) uses (log: mut Log) {
+    assert(kind >= DOWN && kind <= WHEEL && w > 0 && h > 0 && w <= 4096 && h <= 4096)
+    var state = Gesture::restore([s0,s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11,s12,s13,s14,s15,s16])
+    let action = state.apply(Input { kind,id,primary,x,y,delta,time,left,top,width,height }, w, h)
+    state.save()
+    match action {
+        Action::Ignore => log_u64(0),
+        Action::Capture => log_u64(1),
+        Action::Preview(a,b,scale) => {
+            log_u64(2)
+            signed(round_grid(a.x, ONE / ZOOM_GRID))
+            signed(round_grid(a.y, ONE / ZOOM_GRID))
+            signed(round_grid(b.x-a.x, ONE / ZOOM_GRID))
+            signed(round_grid(b.y-a.y, ONE / ZOOM_GRID))
+            signed(max(1, scale))
+        },
+        Action::Clear => log_u64(3),
+        Action::Focus(i) => {
+            log_u64(4)
+            log_u64(i as u64)
+        },
+        Action::Move(from,to,step) => {
+            log_u64(5)
+            log_u64(from as u64)
+            log_u64(to as u64)
+            signed(step)
+        },
+    }
+}
+
+#[test]
+fn grid_rounding() {
+    assert(zoom_step(1,2) == 1 && zoom_step(2,1) == 0)
+    assert(zoom_step(8,1) == -1 && zoom_step(9,1) == -2)
+    assert(zoom_step(1,8) == 2 && zoom_step(4,4) == 0)
+    assert(cell(-ONE,10*ONE,10) == 0 && cell(10*ONE,10*ONE,10) == 9)
+}

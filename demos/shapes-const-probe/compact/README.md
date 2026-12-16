@@ -1216,3 +1216,13 @@ Fe compiler, GPU arithmetic or optimality on other devices. The nested
 scan uses the same search with three blocks, four possible widths, a cut
 after eight values and a bound of 4 + 16 + 64 attempts. Its six recipes
 all agree with the bush scan on noncommuting affine maps.
+
+### Shared listener lifetime
+
+The explorer uses `web_events` with Orbit. Regenerate the explorer Wasm
+before packaging. Its method table now includes removeEventListener.
+The five graph registrations share one lifetime. Failed installation
+unwinds already installed callbacks, and failure or a non-persisted
+page exit closes the group. A persisted page keeps its callbacks for
+history restoration. Use checkPreview and tracePreview to replay the
+graph controls and compare the actual schedule after rebuilding.

@@ -1,3 +1,4 @@
+import {inputBinding} from '../../webidl-catalog/input.mjs'
 import {animationBinding} from '../../webidl-catalog/animation.mjs'
 import {completion} from './reply.mjs'
 import {wordBinding} from '../../webidl-catalog/word-binding.mjs'
@@ -17,7 +18,8 @@ ${local('frame.js')}
 const orbit=await openOrbit(Uint8Array.from(atob('${wasm}'),c=>c.charCodeAt(0)),${JSON.stringify(shader)},${JSON.stringify(preview)})`
 if(process.argv[3]==='page') {
     const module=readFileSync(join(dir,'orbit_camera.wasm'))
-    const binding=animationBinding(module,JSON.parse(readFileSync(join(dir,'orbit_camera.manifest.json'))))
+    const cameraManifest=JSON.parse(readFileSync(join(dir,'orbit_camera.manifest.json')))
+    const binding=animationBinding(module,cameraManifest)+'\n'+inputBinding(cameraManifest)
     const camera=module.toString('base64')
     const load=`${binding}
     const clock=animationPort(window,()=>camera,()=>revision)

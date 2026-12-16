@@ -213,3 +213,35 @@ the request and cancellation commands. The packager checks the Wasm
 digest and the order, labels and widths of the two camera exports before
 embedding the adapter. This projection handles one timestamp callback
 per request. It does not cover general callback conversion or EventTarget.
+
+### Persistent input subscriptions
+
+Orbit and the NTT explorer both use `ingots/web_events`. Its Fe
+metaprogram parses reduced WebIDL and emits listener registrations as
+target, event kind and handler triples. The shared `subscribeEvents`
+adapter checks every slot and rejects duplicate target and kind pairs
+before registering. It holds the exact callback objects for removal,
+unwinds a failed registration prefix and ignores late deliveries.
+Both clients use capture=false. Orbit explicitly sets passive=false
+for wheel events. Pointer capture is a separate Element operation.
+
+To regenerate Orbit's receiver calls and field projections, run the
+following from the pinned Webref directory with SRC and OUT as above.
+
+```sh
+types=EventTarget,Element,Event,PointerEvent,WheelEvent,MouseEvent,DOMRect,AddEventListenerOptions
+LC_ALL=C ./catalog --surface "$types" idl/*.idl >"$OUT/input.tsv"
+node "$SRC/input-provider.mjs" "$OUT/input.tsv" "$OUT/input-host.js"
+cmp "$OUT/input-host.js" "$SRC/input-host.js"
+sed '/WheelEvent.*MouseEvent.*clientX/d' "$OUT/input.tsv" >"$OUT/missing-input.tsv"
+if node "$SRC/input-provider.mjs" "$OUT/missing-input.tsv" "$OUT/bad.js" 2>"$OUT/missing-input.log"
+then
+    exit 1
+fi
+grep WheelEvent.clientX "$OUT/missing-input.log"
+```
+
+The generator checks the pinned declarations, including inherited
+members, against the types consumed by this adapter. The event names
+and the typed projection are still selected explicitly. It supports the
+two input families here, with the browser supplying native event objects.

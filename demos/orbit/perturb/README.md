@@ -92,3 +92,26 @@ the real camera, GPU and canvas. It checks every intermediate RGBA byte
 against the two shader endpoints. Canvas readback differences are recorded
 separately. A real display that delivers callbacks more than 160 ms apart
 can show just the two endpoints. This control does not measure frame rate.
+
+### Discrete gestures
+
+The camera exports a listener plan and a reducer for the deep-zoom grid.
+A tap focuses the initial cell. A drag of at least five CSS pixels moves
+the anchor from the starting cell to the release cell. Two contacts
+move the midpoint and select the nearest power-of-two scale by comparing
+squared distances. Wheel events move one level around the pointed cell,
+at least 140 ms apart, while no contacts are active. Cancellation clears
+the preview transform without changing the view.
+
+The adapter sends browser numbers as raw binary64 words. A Fe derive
+writes and restores the same opaque gesture snapshot in declaration order.
+The adapter commits the result of a pointer down after successful capture.
+It interprets temporary CSS offsets and scale in units of 2⁻²⁰ and sends
+committed cell operations to the perturbation renderer. The continuous
+camera fold is still available for clients using that coordinate model.
+
+Run `node check-input.mjs DIR` from this directory with the built camera
+module and manifest. It checks 500 seeded gestures against an independent
+grid and logarithm calculation, wheel boundaries, failed installation,
+capture refusal, duplicate and late delivery, and teardown. See the
+WebIDL catalog README for the pinned DOM surface and negative control.

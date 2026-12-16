@@ -1,0 +1,6 @@
+[ingot]
+name = "web_events"
+version = "0.1.0"
+
+[dependencies]
+ctfe_lexer = { path = "../../examples/ctfe-lexer" }

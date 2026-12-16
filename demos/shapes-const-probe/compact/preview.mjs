@@ -1,3 +1,4 @@
+import {subscribeEvents} from '../../webidl-catalog/subscriptions.mjs'
 import {completion} from './reply.mjs'
 import {wordBinding} from '../../webidl-catalog/word-binding.mjs'
 // Standalone test harness only. Keep the diagnostic WebGPU runner out of
@@ -25,7 +26,7 @@ const {instance:{exports:fe}}=await WebAssembly.instantiate(bytes,{env:{receive_
 // Bind the prototype methods once, preserving the browser's receiver check.
 fe.explorer_methods()
 const fields=String.fromCharCode(...words).split('\0')
-if(fields.pop()!==''||fields.length!==6||fields.some(x=>!/^[_A-Za-z][_A-Za-z0-9]*$/.test(x)))
+if(fields.pop()!==''||fields.length!==8||fields.some(x=>!/^[_A-Za-z][_A-Za-z0-9]*$/.test(x)))
     throw Error('Invalid browser method table')
 const methods=[]
 for(let i=0;i<fields.length;i+=2){
@@ -84,6 +85,6 @@ const requested=new Set(Array.from((client+'\n'+bridge).matchAll(/\bhost\.(\w+)\
 const provided=new Set(Array.from(host.matchAll(/((?:GPU|Navigator)\w+):\((?:self,)?\.\.\.args/g), m=>m[1]))
 if(!requested.size||requested.size!==provided.size||[...requested].some(name=>!provided.has(name)))
     throw Error('Regenerate the WebGPU host for this client')
-const script=[browser,host,bridge,client,'const assets='+JSON.stringify(inputs),local('preview.js')].join('\n')
+const script=[browser,host,bridge,client,subscribeEvents,'const assets='+JSON.stringify(inputs),local('preview.js')].join('\n')
 if(/<\/script/i.test(script)) throw Error('unexpected closing tag')
 writeFileSync(destination,local('preview.html').replace('<!-- controls -->',()=>page).replace('<!-- runner -->',()=>'<script type="module">'+script+'</script>'))

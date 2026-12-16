@@ -2850,7 +2850,7 @@ fn round_trip_ports() {
 #[cfg(target = "wasm")]
 #[unsafe(export)]
 pub fn explorer_methods() uses (log: mut std::wasm::Log) {
-    dom_bridge::methods()
+    web_events::methods()
 }
 
 #[cfg(target = "wasm")]

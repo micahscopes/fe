@@ -6,17 +6,22 @@ import {createHash} from 'node:crypto'
 // each one-shot callback also closes over its own registration object.
 function animationPort(scope,exports,current){
     const provider=frameProvider(scope)
-    let pending,packet
+    let pending,packet,capacity
     function sys_wasm_log_u64(word){
-        if(!packet||packet.length>=2)throw Error('Unexpected animation command')
+        if(!packet||packet.length>=capacity)throw Error('Unexpected animation command')
         packet.push(word)
     }
-    function watch(owner,registered,handle){
+    function record(limit,invoke){
+        if(packet)throw Error('Nested camera command')
         packet=[]
+        capacity=limit
         try{
-            exports().orbit_watch_frame(current(),owner,registered,handle)
+            invoke()
             return packet
         }finally{packet=undefined}
+    }
+    function watch(owner,registered,handle){
+        return record(2,()=>exports().orbit_watch_frame(current(),owner,registered,handle))
     }
     function sync(){
         const job=pending
@@ -61,7 +66,7 @@ function animationPort(scope,exports,current){
             })
         }
     }
-    return {imports:{sys_wasm_log_u64},sequence,sync}
+    return {imports:{sys_wasm_log_u64},sequence,sync,record}
 }
 
 export function animationBinding(bytes,manifest){

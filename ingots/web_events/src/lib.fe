@@ -1,0 +1,106 @@
+// Reduced DOM methods shared by Wasm clients. Each subscription emits
+// the target slot, event kind and handler. The adapter retains the exact
+// callback object for removal, with capture=false throughout.
+use core::meta::{Code, Generate, Item, append, ident}
+use core::result::Result
+use ctfe_lexer::{parse_webidl, span_eq_bytes, IdlInterface, IdlTypeKind, ParseError}
+use std::wasm::{Log, log_u64}
+
+pub struct Events {}
+
+const fn bind<const L: usize>(_ src: [u8; L]) -> Code<Item> {
+    let parsed: Result<ParseError, IdlInterface<1,1,2>> = parse_webidl<L,64,1,1,2>(src)
+    let iface = match parsed {
+        Result::Ok(value) => value,
+        Result::Err(_) => { panic() },
+    }
+    assert(iface.op_count == 1 && iface.attr_count == 0 && iface.const_count == 0)
+    let op = iface.operations[0]
+    assert(!op.is_static && !op.return_ty.nullable)
+    assert(op.return_ty.kind == IdlTypeKind::Undefined)
+    let method = ident(src, op.name.start, op.name.end())
+    if span_eq_bytes(src, iface.name, b"Event") {
+        assert(span_eq_bytes(src, op.name, b"preventDefault") && op.param_count == 0)
+        return quote {
+            pub fn ${method}() uses (log: mut Log) { log_u64(1) }
+        }
+    }
+    // Flatten HTMLOrSVGElement onto HTMLElement. This client always
+    // supplies FocusOptions and uses only its preventScroll member.
+    if span_eq_bytes(src, iface.name, b"HTMLElement") {
+        assert(span_eq_bytes(src, op.name, b"focus") && op.param_count == 1)
+        let param = iface.params[0]
+        assert(!param.is_optional && !param.ty.nullable && span_eq_bytes(src, param.ty.span, b"FocusOptions"))
+        return quote {
+            pub fn ${method}(_ target: u32, _ prevent_scroll: bool) uses (log: mut Log) {
+                log_u64(3)
+                log_u64(target as u64)
+                log_u64(if prevent_scroll { 1 } else { 0 })
+            }
+        }
+    }
+    assert(span_eq_bytes(src, iface.name, b"EventTarget") && op.param_count == 2)
+    assert(span_eq_bytes(src, op.name, b"addEventListener"))
+    let name = iface.params[0]
+    let callback = iface.params[1]
+    assert(!name.is_optional && !name.ty.nullable && span_eq_bytes(src, name.ty.span, b"DOMString"))
+    assert(!callback.is_optional && callback.ty.nullable && span_eq_bytes(src, callback.ty.span, b"EventListener"))
+    quote {
+        pub fn ${method}(_ target: u32, _ kind: u32, _ handler: u32) uses (log: mut Log) {
+            log_u64(target as u64)
+            log_u64(kind as u64)
+            log_u64(handler as u64)
+        }
+    }
+}
+
+const LISTEN_IDL: [u8; 95] = b"interface EventTarget { undefined addEventListener(DOMString type, EventListener? callback); };"
+const REMOVE_IDL: [u8; 98] = b"interface EventTarget { undefined removeEventListener(DOMString type, EventListener? callback); };"
+const CANCEL_IDL: [u8; 48] = b"interface Event { undefined preventDefault(); };"
+const FOCUS_IDL: [u8; 65] = b"interface HTMLElement { undefined focus(FocusOptions options); };"
+
+// Same schemas feed the typed caller and the browser method table.
+struct Operation { bytes: [u8; 64], len: usize }
+const fn operation<const L: usize>(_ src: [u8; L]) -> Operation {
+    let parsed: Result<ParseError, IdlInterface<1,1,2>> = parse_webidl<L,64,1,1,2>(src)
+    let iface = match parsed {
+        Result::Ok(value) => value,
+        Result::Err(_) => { panic() },
+    }
+    assert(iface.op_count == 1)
+    let op = iface.operations[0]
+    var bytes: [u8; 64] = [0; 64]
+    var i: usize = 0
+    var j = iface.name.start
+    while j < iface.name.end() {
+        bytes[i] = src[j]
+        i += 1
+        j += 1
+    }
+    i += 1
+    j = op.name.start
+    while j < op.name.end() {
+        bytes[i] = src[j]
+        i += 1
+        j += 1
+    }
+    Operation { bytes, len: i }
+}
+const METHODS: [Operation; 4] = [operation(LISTEN_IDL), operation(CANCEL_IDL), operation(FOCUS_IDL), operation(REMOVE_IDL)]
+
+pub fn methods() uses (log: mut Log) {
+    for i in 0..4 {
+        for j in 0..METHODS[i].len { log_u64(METHODS[i].bytes[j] as u64) }
+        log_u64(0)
+    }
+}
+
+impl Generate for Events {
+    const fn generate() -> Code<Item> {
+        let listen = bind(LISTEN_IDL)
+        let cancel = bind(CANCEL_IDL)
+        let focus = bind(FOCUS_IDL)
+        append(append(listen, cancel), focus)
+    }
+}
+pub mod dom with (Events)
