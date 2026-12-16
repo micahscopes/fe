@@ -87,7 +87,7 @@ cmp gpu-host.js "$COMPACT/gpu-host.js"
 ```
 
 Fe resolves member spans and projects callable metadata. The generator reads
-explicit host calls in launch.js, writes the 25 methods, five getters and seven dictionary constructors
+explicit host calls in launch.js and its readback adapter, writes the 25 methods, five getters and seven dictionary constructors
 and records their overloads in gpu-host.js.json. The standard preview
 bundles the checked-in gpu-host.js directly. No client rewriting occurs.
 Removing the binding mixin from the compute pass surface must fail
@@ -95,7 +95,7 @@ generation at setBindGroup.
 Browser overload conversion and exception handling still apply. Dictionary projections list fields in argument order. Inherited required
 fields must be present. Optional fields absent from the projection keep
 browser defaults. WebIDL2 is only a comparison oracle. The JavaScript
-client still chooses arguments and sequences asynchronous replies.
+client chooses arguments. The shared generated adapter routes asynchronous replies.
 
 Check a missing inherited field from the catalog output directory.
 
@@ -155,3 +155,33 @@ The tests include simulated memory growth, stale metadata and invalid
 nested calls. The explorer's check-launch and Orbit's check-packet
 independently check actual contents. This adapter supports synchronous,
 nonempty u32 buffers. Callers still provide the semantic extent and key.
+
+
+### Asynchronous GPU readback
+
+Pass a completion descriptor as the fourth argument to `wordBinding`.
+The two `reply.mjs` files describe the Fe resolver name and its ordered
+fields after state and ticket. The packager checks names, Fe types and
+Wasm widths against the manifest. Exchanging the two u64 epochs or the
+two u32 result fields must fail even though their Wasm widths agree.
+This check assumes the manifest was generated with the module.
+
+The generated port retains one ticket per reader across submission and
+mapping. It lends the range synchronously, then unmaps once even on a
+trap. Rejection supplies no range and never unmaps. Orbit resolves the
+original epoch against the current epoch before copying pixels. The NTT
+explorer checks the result before resolving a successful mapping and
+aborts the profile on rejection. Run the word binding checks above and
+`node demos/orbit/perturb/check-lifetime.mjs DIR` to exercise the two
+protocols. The preview generator now refuses an unsupported explicit
+host call. Test this in the same catalog output directory as above.
+
+```sh
+cp "$COMPACT/launch.js" unsupported.js
+echo 'host.Window_requestAnimationFrame(window, callback)' >>unsupported.js
+if node "$SRC/preview-host.mjs" unsupported.js rejected.js batch.tsv 2>unsupported.log
+then
+    exit 1
+fi
+grep 'unsupported preview binding Window_requestAnimationFrame' unsupported.log
+```

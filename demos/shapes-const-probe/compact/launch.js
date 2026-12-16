@@ -280,35 +280,38 @@ async function runProfiles(assets,options) {
                     throw Error('Invalid queue request.')
                 queueState=ticket
                 live()
-                host.GPUQueue_submit(host.GPUDevice_get_queue(device),[host.GPUCommandEncoder_finish(encoder)])
-                await host.GPUBuffer_mapAsync(read,mode,offset,length)
-                let fault=0xffffffff,sentinel=0,verified=0
-                try{
-                    live()
-                    const mapped=host.GPUBuffer_getMappedRange(read,offset,length)
-                    const header=new Uint32Array(mapped,0,2)
-                    fault=header[0]
-                    sentinel=header[1]
-                    const value=destination===2?new Uint32Array(mapped,8,1)[0]:0
-                    if(fault||sentinel!==guard)throw Error('GPU pass failed or wrote past its output.')
-                    if(publication){
-                        const mark=fe.arena_mark()
-                        try{
-                            const ptr=fe.alloc(bytes)>>>0
-                            new Uint8Array(fe.memory.buffer,ptr,bytes).set(new Uint8Array(mapped,8,bytes))
-                            const checked=(product?fe.product_verify(ptr,bytes):fe.browser_verify(vector,publication,ptr,bytes))>>>0
-                            if(checked!==n)throw Error('Output mismatch at slot '+checked)
-                        }finally{fe.arena_release(mark)}
-                    }
-                    verified=1
-                    return {fault,sentinel,value}
-                }finally{
-                    words=[]
-                    queueState=fe.queue_resolve(queueState,ticket,fault,sentinel,verified)>>>0
-                    if(words.length!==1||words[0]!==3)throw Error('Stale map reply.')
-                    host.GPUBuffer_unmap(read)
-                    if(verified&&!queueState)throw Error('Invalid queue completion.')
+                const submit=()=>{
+                    host.GPUQueue_submit(host.GPUDevice_get_queue(device),[host.GPUCommandEncoder_finish(encoder)])
                 }
+                return port.readback(read,ticket,mode,offset,length,submit,(reply,range)=>{
+                    if(!range)return // A rejected submission or map aborts this profile.
+                    let fault=0xffffffff,sentinel=0,verified=0
+                    try{
+                        live()
+                        const mapped=range()
+                        const header=new Uint32Array(mapped,0,2)
+                        fault=header[0]
+                        sentinel=header[1]
+                        const value=destination===2?new Uint32Array(mapped,8,1)[0]:0
+                        if(fault||sentinel!==guard)throw Error('GPU pass failed or wrote past its output.')
+                        if(publication){
+                            const mark=fe.arena_mark()
+                            try{
+                                const ptr=fe.alloc(bytes)>>>0
+                                new Uint8Array(fe.memory.buffer,ptr,bytes).set(new Uint8Array(mapped,8,bytes))
+                                const checked=(product?fe.product_verify(ptr,bytes):fe.browser_verify(vector,publication,ptr,bytes))>>>0
+                                if(checked!==n)throw Error('Output mismatch at slot '+checked)
+                            }finally{fe.arena_release(mark)}
+                        }
+                        verified=1
+                        return {fault,sentinel,value}
+                    }finally{
+                        words=[]
+                        queueState=reply(fault,sentinel,verified)
+                        if(words.length!==1||words[0]!==3)throw Error('Stale map reply.')
+                        if(verified&&!queueState)throw Error('Invalid queue completion.')
+                    }
+                })
             }
             // Copy the stream before a nested Wasm call replaces the log.
             // Check every role and range before delivering any writes.

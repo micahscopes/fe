@@ -1,3 +1,4 @@
+import {completion} from './reply.mjs'
 // Run the page transport and its real Fe exports against a controllable
 // WebGPU host. No GPU or timing assumptions are needed for these failures.
 import assert from 'node:assert/strict'
@@ -8,7 +9,7 @@ import {wordBinding} from '../../webidl-catalog/word-binding.mjs'
 const dir=process.argv[2]
 const wasm=readFileSync(join(dir,'perturb_reference.wasm'))
 const manifest=JSON.parse(readFileSync(join(dir,'perturb_reference.manifest.json')))
-const source=wordBinding(wasm,manifest,'orbit_frame')+'\n'+readFileSync(new URL('frame.js',import.meta.url),'utf8')
+const source=wordBinding(wasm,manifest,'orbit_frame',completion)+'\n'+readFileSync(new URL('frame.js',import.meta.url),'utf8')
 const open=new Function('host','navigator','GPUBufferUsage','GPUMapMode',source+'\nreturn openOrbit')
 const view=[1,1,1,8,0,0,0,0,0,0,0,0]
 const epoch=(1n<<42n)+7n

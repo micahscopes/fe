@@ -1,3 +1,4 @@
+import {completion} from './reply.mjs'
 import {wordBinding} from '../../webidl-catalog/word-binding.mjs'
 // Compare two packet readers or vary band partition with a single shader.
 // Keep the timing hooks out of the shipped host.
@@ -39,7 +40,7 @@ hook('        if(words[n]!==sentinel',`
 hook('return {width,height,counts','return {gpu,width,height,counts')
 const prefix=`async()=>{
 ${local('../../shapes-const-probe/compact/gpu-host.js')}
-${wordBinding(bytes,manifest,'orbit_frame')}
+${wordBinding(bytes,manifest,'orbit_frame',completion)}
 ${code}
 const wasm=Uint8Array.from(atob('${bytes.toString('base64')}'),c=>c.charCodeAt(0))
 const shaders=${JSON.stringify(shaders)}

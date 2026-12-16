@@ -1,3 +1,4 @@
+import {bindReadback} from './readback.mjs'
 // The Wasm import carries a temporary word slice. WebIDL consumes the
 // resulting owned Uint32Array through the existing writeBuffer binding.
 import assert from 'node:assert/strict'
@@ -32,7 +33,7 @@ function bindWords(memory){
 
 // Bind only the selected producer. Its Fe signature fixes the arity,
 // signedness and result count. Wrapping it closes the synchronous loan.
-export function wordBinding(bytes,manifest,producer){
+export function wordBinding(bytes,manifest,producer,completion){
     assert.equal(createHash('sha256').update(bytes).digest('hex'),manifest.module.sha256)
     const incoming=manifest.imports.filter(i=>i.name==='receive_input')
     assert.deepEqual(incoming,[{module:'env',name:'receive_input',kind:'function',
@@ -48,12 +49,31 @@ export function wordBinding(bytes,manifest,producer){
     assert.ok(WebAssembly.Module.exports(module).some(e=>e.name===producer&&e.kind==='function'))
     for(const p of entry.params)assert.deepEqual([p.type,p.wasm],['u32',['i32']])
     assert.deepEqual(entry.result,{type:'u32',wasm:['i32']})
-    return `${bindWords}
+    const readback=completion?replyBinding(module,manifest,completion):''
+    return `${completion?bindReadback:''}
+${bindWords}
 function wordPort(exports){
     const port=bindWords(()=>exports().memory)
-    return {imports:port.imports,${producer}(key,min,max,stride,...args){
+    return {imports:port.imports,${readback}${producer}(key,min,max,stride,...args){
         if(args.length!==${entry.params.length})throw Error('Invalid producer arity.')
         return port.read(key,min,max,stride,()=>exports().${producer}(...args))
     }}
 }`
+}
+
+// Labels matter even when adjacent arguments have the same Wasm type.
+function replyBinding(module,manifest,{resolver,fields}){
+    assert.match(resolver,/^[a-z][a-z0-9_]*$/)
+    for(const [,type] of fields)assert.ok(['u32','bool','u64'].includes(type))
+    const params=[['state','u32'],['ticket','u32'],...fields]
+    assert.deepEqual(manifest.exports.filter(e=>e.name===resolver),[{
+        name:resolver,kind:'function',
+        params:params.map(([name,type])=>({name,type,wasm:[type==='u64'?'i64':'i32']})),
+        result:{type:'u32',wasm:['i32']}
+    }])
+    assert.ok(WebAssembly.Module.exports(module).some(e=>e.name===resolver&&e.kind==='function'))
+    return `readback:bindReadback((state,ticket,...args)=>{
+        if(args.length!==${fields.length})throw Error('Invalid reply arity.')
+        return exports().${resolver}(state,ticket,...args)
+    }),`
 }

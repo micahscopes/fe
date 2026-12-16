@@ -1,3 +1,4 @@
+import {completion} from './reply.mjs'
 import {wordBinding} from '../../webidl-catalog/word-binding.mjs'
 import {readFileSync} from 'node:fs'
 import {createHash} from 'node:crypto'
@@ -10,7 +11,7 @@ const wasm=bytes.toString('base64')
 const shader=readFileSync(join(dir,'orbit_pixels.wgsl'),'utf8')
 const preview=['horizontal','vertical','fade'].map(name=>readFileSync(join(dir,'orbit_'+name+'.wgsl'),'utf8'))
 const start=`${local('../../shapes-const-probe/compact/gpu-host.js')}
-${wordBinding(bytes,manifest,'orbit_frame')}
+${wordBinding(bytes,manifest,'orbit_frame',completion)}
 ${local('frame.js')}
 const orbit=await openOrbit(Uint8Array.from(atob('${wasm}'),c=>c.charCodeAt(0)),${JSON.stringify(shader)},${JSON.stringify(preview)})`
 if(process.argv[3]==='page') {

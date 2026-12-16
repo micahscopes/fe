@@ -142,7 +142,7 @@ async function checkRefusal(html){
         ['pipeline-rejected','pipeline=await compile(sources[source])','if(slot===2)throw Error("compile rejected");pipeline=await compile(sources[source])',0,'compile rejected'],
         ['pending','profile_step(command,schedule,base,queueState,','profile_step(command,schedule,base,queueState|1,',0,'Fe rejected'],
         ['before-base','profile_step(command,schedule,base,queueState,','profile_step(command,schedule,base+2,queueState,',0,'Fe rejected'],
-        ['reply','queue_resolve(queueState,ticket,','queue_resolve(queueState,ticket-2,',1,'Stale map reply'],
+        ['reply','queue_resolve(state,ticket,','queue_resolve(state,ticket-2,',1,'Stale map reply'],
         ['busy','queue_issue(queueState,cursor)','queue_issue(queueState|1,cursor)',0,'Invalid queue request'],
         ['rejection','await host.GPUBuffer_mapAsync(read,mode,offset,length)','await Promise.reject(Error("map rejected"))',1,'map rejected'],
         ['wrong-word','let cursor=0','words[6]=4;let cursor=0',0,'Invalid copy range'],
@@ -290,15 +290,19 @@ async function tracePreview(html) {
                     const expected=to===0?0:to===4?(result===params?0:size):(result===params?size+4:0)
                     if(from!==expected)throw Error('wrong source offset')
                     host.GPUCommandEncoder_copyBufferToBuffer(encoder,source,from,read,to,length)`)
-    inject('await host.GPUBuffer_mapAsync(read,mode,offset,length)',`
+    inject('return port.readback(read,ticket,',`
                 if(liveTickets.has(ticket))throw Error('ticket collision')
                 liveTickets.add(ticket)
                 peak=Math.max(peak,liveTickets.size)
                 if(mode!==GPUMapMode.READ||offset!==0||length!==8+bytes||
                     read.mapState!=='unmapped')throw Error('bad map')
-                await host.GPUBuffer_mapAsync(read,mode,offset,length)`)
-    inject('host.GPUBuffer_unmap(read)',`liveTickets.delete(ticket);host.GPUBuffer_unmap(read)
-                    if(read.mapState!=='unmapped'||queueState!==ticket+1)throw Error('bad release')`)
+                const outcome=await port.readback(read,ticket,`)
+    inject('                })\n            }\n            // Copy the stream',`                })
+                liveTickets.delete(ticket)
+                if(read.mapState!=='unmapped'||queueState!==ticket+1)throw Error('bad release')
+                return outcome
+            }
+            // Copy the stream`)
     inject('item.data=port.browser_input(',`if(trace.length!==vector*count)throw Error('bad upload order')
                     item.data=port.browser_input(`)
     inject('return {fault,sentinel,value}',`
@@ -356,13 +360,14 @@ async function tracePreview(html) {
 async function checkCrossed(html){
     const frame=document.createElement('iframe')
     try{
-        frame.srcdoc=html.replace('const setup={}',`const setup={}, tickets=[]
+        frame.srcdoc=html.replace('const setup={}',`const setup={};window.tickets=[]
             let release
-            const both=new Promise(r=>release=r)
+            window.both=new Promise(r=>release=r)
             window.submits=0`)
-            .replace('host.GPUQueue_submit(host.GPUDevice_get_queue(device),', 'window.submits++;tickets.push(ticket);if(tickets.length===2)release();host.GPUQueue_submit(host.GPUDevice_get_queue(device),')
-            .replace('await host.GPUBuffer_mapAsync(read,mode,offset,length)','await host.GPUBuffer_mapAsync(read,mode,offset,length);await both')
-            .replace('queue_resolve(queueState,ticket,','queue_resolve(queueState,tickets.find(t=>t!==ticket),')
+            .replace('host.GPUQueue_submit(host.GPUDevice_get_queue(device),', 'window.submits++;host.GPUQueue_submit(host.GPUDevice_get_queue(device),')
+            .replace('const submit=()=>{','tickets.push(ticket);if(tickets.length===2)release();const submit=()=>{')
+            .replace('await host.GPUBuffer_mapAsync(read,mode,offset,length)','await host.GPUBuffer_mapAsync(read,mode,offset,length);await window.both')
+            .replace('queue_resolve(state,ticket,','queue_resolve(state,window.tickets.find(t=>t!==ticket),')
             .replace('host.GPUDevice_destroy(device)', 'window.retired=true;host.GPUDevice_destroy(device)')
         document.body.append(frame)
         for(let t=0;t<200;t++){
@@ -371,7 +376,7 @@ async function checkCrossed(html){
             if(!w.retired)continue
             if(w.submits!==2||!doc.querySelector('#status').textContent.includes('Stale map reply')||
                 !doc.querySelector('form').hidden||doc.querySelector('article').children.length)
-                throw Error('unexpected crossed reply outcome')
+                throw Error('unexpected crossed reply outcome '+w.submits+' '+doc.querySelector('#status').textContent)
             return w.submits
         }
         throw Error('crossed reply timeout')

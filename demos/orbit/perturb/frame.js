@@ -64,10 +64,8 @@ async function openOrbit(wasm, code, preview=[]) {
     }
     // Each suspended read owns its own reader and ticket. No Wasm log
     // or view is retained while another profile can use the instance.
-    const pending=new WeakMap()
     let ready=2
     async function readback(reader,bytes,epoch,current,record){
-        if(pending.has(reader))throw Error('Readback already pending')
         packet=[]
         const ticket=fe.orbit_queue_issue(ready,bytes)>>>0
         const [submit,slot,map,mode,offset,length]=packet
@@ -75,9 +73,7 @@ async function openOrbit(wasm, code, preview=[]) {
             mode!==GPUMapMode.READ||offset!==0||length!==bytes)
             throw Error('Invalid readback request')
         ready=ticket+1
-        pending.set(reader,ticket)
-        let mapped=false
-        try{
+        return port.readback(reader,ticket,mode,offset,length,async()=>{
             host.GPUDevice_pushErrorScope(d,'validation')
             let error
             try{
@@ -86,25 +82,17 @@ async function openOrbit(wasm, code, preview=[]) {
                 host.GPUQueue_submit(queue,[host.GPUCommandEncoder_finish(enc)])
             }finally{error=await host.GPUDevice_popErrorScope(d)}
             if(error)throw Error(error.message)
-            await host.GPUBuffer_mapAsync(reader,mode,offset,length)
-            mapped=true
-        }finally{
+        },(reply,range)=>{
             packet=[]
-            try{
-                const state=pending.get(reader)
-                pending.delete(reader)
-                const next=fe.orbit_queue_resolve(state,ticket,mapped,epoch,current())>>>0
-                if(mapped){
-                    if(packet.length!==1||packet[0]!==3)throw Error('Invalid unmap request')
-                    if(next!==ticket+1)throw Error('Superseded')
-                }else if(packet.length||next)throw Error('Invalid rejection')
-            }catch(error){
-                if(mapped)host.GPUBuffer_unmap(reader)
-                throw error
+            const next=reply(!!range,epoch,current())
+            if(!range){
+                if(packet.length||next)throw Error('Invalid rejection')
+                return
             }
-        }
-        try{return new Uint32Array(host.GPUBuffer_getMappedRange(reader,offset,length)).slice()}
-        finally{host.GPUBuffer_unmap(reader)}
+            if(packet.length!==1||packet[0]!==3)throw Error('Invalid unmap request')
+            if(next!==ticket+1)throw Error('Superseded')
+            return new Uint32Array(range()).slice()
+        })
     }
     function arena(){
         const owned=[]

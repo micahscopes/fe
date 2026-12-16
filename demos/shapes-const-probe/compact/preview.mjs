@@ -1,3 +1,4 @@
+import {completion} from './reply.mjs'
 import {wordBinding} from '../../webidl-catalog/word-binding.mjs'
 // Standalone test harness only. Keep the diagnostic WebGPU runner out of
 // the application bundle. All graph geometry and navigation come from Fe.
@@ -78,10 +79,11 @@ if(source.replaceAll('poly_selected',name)!==artifact(name+'.wgsl').toString())
     throw Error('Product shader does not match Fe selection')
 inputs.product={index,source}
 const host=local('gpu-host.js'),client=local('launch.js')
-const requested=new Set(Array.from(client.matchAll(/\bhost\.(\w+)\(/g), m=>m[1]))
+const bridge=wordBinding(bytes,manifest,'browser_input',completion)
+const requested=new Set(Array.from((client+'\n'+bridge).matchAll(/\bhost\.(\w+)\(/g), m=>m[1]))
 const provided=new Set(Array.from(host.matchAll(/((?:GPU|Navigator)\w+):\((?:self,)?\.\.\.args/g), m=>m[1]))
 if(!requested.size||requested.size!==provided.size||[...requested].some(name=>!provided.has(name)))
     throw Error('Regenerate the WebGPU host for this client')
-const script=[browser,host,wordBinding(bytes,manifest,'browser_input'),client,'const assets='+JSON.stringify(inputs),local('preview.js')].join('\n')
+const script=[browser,host,bridge,client,'const assets='+JSON.stringify(inputs),local('preview.js')].join('\n')
 if(/<\/script/i.test(script)) throw Error('unexpected closing tag')
 writeFileSync(destination,local('preview.html').replace('<!-- controls -->',()=>page).replace('<!-- runner -->',()=>'<script type="module">'+script+'</script>'))

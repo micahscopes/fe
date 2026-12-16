@@ -1,3 +1,4 @@
+import {completion} from './reply.mjs'
 import {wordBinding} from '../../webidl-catalog/word-binding.mjs'
 // Generate an external timing probe. Retain the generated host, the Fe
 // ordering of the five profiles and every publication and fault check.
@@ -36,7 +37,7 @@ if(generated){
     instrument(runner.includes('receive_input(')?'}finally{pendingInput=undefined}':'item.data=Uint32Array.from(words)',
         'inputs.push(performance.now()-began)')
 }
-instrument('host.GPUQueue_submit(', 'const submitted=performance.now()')
+instrument(runner.includes('port.readback(')?'const submit=()=>':'host.GPUQueue_submit(', 'const submitted=performance.now()')
 instrument('let fault=0xffffffff', 'maps.push(performance.now()-submitted)')
 instrument('verified=1', 'if(publication)checks.push(performance.now()-checkedAt)')
 instrument('if(publication){', 'const checkedAt=performance.now()')
@@ -67,7 +68,7 @@ async function variant(dir,index){
     assert.equal(count,4)
     const trained=Array.from({length:count},(_,i)=>words[3+4*i])
     if(generated){
-        const source=wordBinding(wasm,JSON.parse(readFileSync(join(dir,'shapes_const_compact.manifest.json'))),'browser_input')
+        const source=wordBinding(wasm,JSON.parse(readFileSync(join(dir,'shapes_const_compact.manifest.json'))),'browser_input',completion)
         if(index===0)runner=source+'\n'+runner
         else assert.ok(runner.startsWith(source))
     }

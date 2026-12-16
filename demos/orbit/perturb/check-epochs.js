@@ -15,14 +15,15 @@ async function checkEpochs(html,interruptFade=false) {
     inject('ctx.putImageData(new ImageData(pixels,width,height),0,0)', 'if(token===3n)window.record.preview??=performance.now();window.record.paint.push([Number(token),width]);ctx.putImageData(new ImageData(pixels,width,height),0,0)')
     const target=interruptFade?'bytes===4*1792*1280+4':
         'window.record.pending.width===1792 && window.record.pending.y<=520 && window.record.pending.y+(bytes-8)/(4*1792)>520'
-    inject('await host.GPUBuffer_mapAsync(reader,mode,offset,length)',`
+    inject('await host.GPUBuffer_mapAsync(read,mode,offset,length)',`
+        const bytes=length
         if(window.record.interrupt && ${target}){
             window.record.interrupt=false
             window.record.hit={...window.record.pending,bytes}
             window.record.reset=performance.now()
             document.querySelector('#reset').click()
         }
-        await host.GPUBuffer_mapAsync(reader,mode,offset,length)
+        await host.GPUBuffer_mapAsync(read,mode,offset,length)
         if(window.record.reset)window.record.mapped??=performance.now()`)
     inject('paint(data)\n', 'window.record.progress??=[];window.record.progress.push([Number(token),progress]);paint(data)\n')
     inject("output.textContent='Rendering…'",`
