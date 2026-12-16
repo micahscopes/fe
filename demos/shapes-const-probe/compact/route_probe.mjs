@@ -8,11 +8,37 @@ assert.notEqual(resolve(src),resolve(dst))
 const {instance:{exports:fe}} = await WebAssembly.instantiate(readFileSync(wasm),{env:{
   sys_wasm_log_u64(){throw Error('unexpected log')}, __fe_revert(){throw Error('Fe trap')},
 }})
+const specialized=process.argv[6]==='basis'
+const columns=specialized && Array.from({length:8},(_,d)=>
+  Array.from({length:6},(_,i)=>fe.exchange_owner_column(d,i)))
+// Each output bit has exactly one source in these layouts. Combine
+// input bits with equal displacement into one masked shift.
+function ownerExpr(row,local){
+  assert.deepEqual([...row].sort((a,b)=>a-b),[1,2,4,8,16,32])
+  const groups=new Map()
+  for(let i=0;i<5;i++){
+    const shift=Math.log2(row[i+1])-i
+    groups.set(shift,(groups.get(shift)??0)|(1<<i))
+  }
+  const terms=Array.from(groups,([shift,mask])=>{
+    const x=mask===31?'p':`(p & ${mask}u)`
+    return shift===0?x:`(${x} ${shift>0?'<<':'>>'} ${Math.abs(shift)}u)`
+  })
+  if(local)terms.push(row[0]+'u')
+  return terms.join(' | ')
+}
+function checkOwners(row,expected){
+  for(let t=0;t<64;t++){
+    const actual=row.reduce((v,c,i)=>v^((t>>i&1)*c),0)
+    assert.equal(actual,expected[t],`wrong logical butterfly at physical pair ${t}`)
+  }
+}
 const masks = Array.from({length:7},(_,i)=>fe.exchange_partner(i))
 assert.equal(masks[0],0)
 assert.equal(masks[6],0)
 // Independent insertion oracle for every port before emitting a shader.
 let k = Array.from({length:64},(_,t)=>(t>>1)+32*(t%2))
+if(specialized)checkOwners(columns[0],k)
 for (const [d,m] of masks.entries()) {
   const next = []
   for(let t=0;t<64;t++){
@@ -27,10 +53,17 @@ for (const [d,m] of masks.entries()) {
     next.push(dest[0])
   }
   assert.equal(new Set(next).size,64)
+  if(specialized)checkOwners(columns[d+1],next)
   k=next
+}
+if(specialized){
+  const swapped=columns[7].slice()
+  ;[swapped[1],swapped[2]]=[swapped[2],swapped[1]]
+  assert.throws(()=>checkOwners(swapped,k),/wrong logical butterfly/)
 }
 const mode=process.argv[5] ?? 'direct1'
 assert(mode==='shared' || /^(direct[148]|stripe[48])$/.test(mode))
+if(specialized)assert.notEqual(mode,'shared')
 const tiles=mode==='shared'?4:Number(mode.at(-1))
 const striped=mode.startsWith('stripe')
 const groups=32768/tiles, threads=32*tiles, scratch=striped?threads*16:0
@@ -100,8 +133,7 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
     atomicStore(&status.code,50u);
     return;
   }
-  var x = p;
-  var y = p+32u;
+  ${specialized?'':'var x = p;\n  var y = p+32u;'}
   var live = true;
   let masks = array<u32,7>(${masks.map(m=>m+'u').join(',')});
   for(var d=0u; d<7u; d++) {
@@ -117,7 +149,7 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
     live = live && ok;
     if d == 0u {
       a=lo[0]; b=hi[0]; c=lo[1]; e=hi[1];
-      x=2u*p; y=x+1u;
+      ${specialized?'':'x=2u*p; y=x+1u;'}
     } else if d == 6u {
       a=lo[0]; b=lo[1]; c=hi[0]; e=hi[1];
     } else {
@@ -127,13 +159,14 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
       let v=subgroupShuffleXor(select(hi[1],hi[0],high),m);
       a=select(lo[0],u,high); b=select(u,lo[1],high);
       c=select(hi[0],v,high); e=select(v,hi[1],high);
-      let bit=1u<<d;
+      ${specialized?'':`let bit=1u<<d;
       let low=bit-1u;
       x=(x&low)|((x&31u&~low)<<1u)|select(0u,bit,high);
-      y=x+1u;
+      y=x+1u;`}
     }
   }
   if live {
+    ${specialized?`let x=${ownerExpr(columns[7],0)}; let y=${ownerExpr(columns[7],1)};`:''}
     let mask=(1u<<pos)-1u;
     let dest=((g&~mask)<<7u)|(g&mask);
     tile_out[dest+(x<<pos)] = a;
@@ -143,7 +176,7 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
   }
 }
 `
-    if(process.argv[6]==='unroll'){
+    if(specialized || process.argv[6]==='unroll'){
       // Hold the helpers and memory operations fixed, specialize only
       // the loop index. The validated masks are now compile-time literals.
       const loop=code.indexOf('  for(var d=0u; d<7u; d++) {')
@@ -152,6 +185,7 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
       assert(loop>0 && body>loop && end>body)
       const rounds=masks.map((m,d)=>`  {
     let d=${d}u;
+    ${specialized?`let x=${ownerExpr(columns[d],0)}; let y=${ownerExpr(columns[d],1)};`:''}
 ${code.slice(body,end).replace("masks[d]",m+"u")}
   }`)
       code=code.slice(0,loop)+rounds.join('\n')+code.slice(end+4)

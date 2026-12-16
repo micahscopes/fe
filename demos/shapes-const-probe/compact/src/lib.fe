@@ -2711,7 +2711,35 @@ fn terminal_cut_law() {
 
 // A compact witness for the 128-word tile. The shuffle masks are
 // consequences of the ordered routes and the initial register placement.
-const fn partner_masks() -> [usize; 7] {
+struct TileExchange {
+    masks: [usize; 7],
+    owners: [[usize; 6]; 8],
+}
+
+// Invert the logical-to-physical layout on whole butterflies. The low
+// physical bit selects a local butterfly, the upper five select a lane.
+// Only compress a layout after checking all 64 owners against its basis.
+const fn owner_basis(_ layout: [usize; 128]) -> [usize; 6] {
+    var owners: [usize; 64] = [64; 64]
+    var k: usize = 0
+    while k < 64 {
+        let slot = layout[2*k]
+        assert(slot < 128 && slot%2 == 0 && layout[2*k+1] == slot+1)
+        assert(owners[slot/2] == 64)
+        owners[slot/2] = k
+        k += 1
+    }
+    var columns: [usize; 6] = [0; 6]
+    var bit: usize = 0
+    while bit < 6 {
+        columns[bit] = owners[1 << bit]
+        bit += 1
+    }
+    assert(structure::exchange::agrees_bits<6,64>(columns, owners))
+    columns
+}
+
+const fn tile_exchange_plan() -> TileExchange {
     var layout: [usize; 128] = [0; 128]
     var i: usize = 0
     while i < 128 {
@@ -2719,6 +2747,8 @@ const fn partner_masks() -> [usize; 7] {
         i += 1
     }
     var masks: [usize; 7] = [0; 7]
+    var owners: [[usize; 6]; 8] = [[0; 6]; 8]
+    owners[0] = owner_basis(layout)
     var d: usize = 0
     while d < 7 {
         let route = structure::exchange::butterfly_route<128>(d)
@@ -2730,10 +2760,12 @@ const fn partner_masks() -> [usize; 7] {
         masks[d] = mask
         layout = next
         d += 1
+        owners[d] = owner_basis(layout)
     }
-    masks
+    TileExchange { masks, owners }
 }
-const PARTNERS: [usize; 7] = partner_masks()
+const EXCHANGE: TileExchange = tile_exchange_plan()
+const PARTNERS: [usize; 7] = EXCHANGE.masks
 static_assert(PARTNERS[0] == 0 && PARTNERS[1] == 16 && PARTNERS[5] == 1 && PARTNERS[6] == 0)
 
 #[test]
@@ -2835,6 +2867,13 @@ fn changing_ownership() {
 pub fn exchange_partner(_ step: u32) -> u32 {
     assert(step < 7)
     PARTNERS[step as usize].downcast_truncate()
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn exchange_owner_column(_ boundary: u32, _ bit: u32) -> u32 {
+    assert(boundary <= 7 && bit < 6)
+    EXCHANGE.owners[boundary as usize][bit as usize].downcast_truncate()
 }
 
 // Independent physical cost indicator. Count aligned 32-byte sectors

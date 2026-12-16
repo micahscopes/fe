@@ -995,3 +995,52 @@ exercises actual keyboard and pointer interactions in Chromium, including
 invalid submissions and modified navigation. Lean checks the schedule
 receipt separately. The DOM selector table, browser event decoding and
 actual calls remain in the preview adapter.
+
+### Deriving the butterfly owners inside a cooperative pass
+
+For seven layers the Fe constant `EXCHANGE` contains seven partner
+masks and eight maps from physical pair number to logical butterfly.
+Each map includes the local pair bit and five lane bits. Fe inverts
+the current layout, checks that each pair is intact and certifies
+all 64 images before retaining six basis columns. Each layer can now
+compute its own logical index directly, without waiting on an index
+from the preceding layer. The final map drives scatter.
+
+The native diagnostic still uses a JS wrapper to emit WGSL. In
+`basis` mode it checks the Fe columns against independent bit insertion
+for 896 ordered reads and rejects a deliberate swap at the last
+boundary. The wrapper groups bits with equal displacement into masked
+shifts. Both variants require 32 participating lanes per subgroup.
+The Fe arithmetic, phase function and remaining passes stay fixed.
+
+With WASM built from this ingot, SRC containing the original mixed22
+shaders including placed-4-0.wgsl and placed-4-9.wgsl, and RUNNER the
+resident executable built with route_probe and spv_probe, run from
+this directory with an empty absolute output directory OUT.
+
+```sh
+set -eu
+node route_probe.mjs "$WASM" "$SRC" "$OUT/recurrence8" direct8 unroll
+node route_probe.mjs "$WASM" "$SRC" "$OUT/basis8" direct8 basis
+i=0
+for mode in recurrence8 basis8 basis8 recurrence8; do
+    i=$((i+1))
+    base="$OUT/ownership-$i-$mode"
+    gpu-run --timeout 100 "$RUNNER" "$OUT/$mode" native poll placed-auto fe >"$base.log" 2>"$base.err"
+done
+python3 route_report.py "$OUT" ownership
+```
+
+One RTX 5090 run with cuts [7, 2, 7, 2, 4] and product mask 5
+gave the following medians over ten timed transforms per block.
+
+| Logical index | GPU first block µs | GPU second block µs | GPU pooled µs | Upload through mapped readback ms |
+| --- | ---: | ---: | ---: | ---: |
+| Recurrence | 207.680 | 207.712 | 207.680 | 12.567 |
+| Fe layout columns | 205.392 | 205.248 | 205.360 | 12.548 |
+
+Each block checked all 4,194,304 outputs of a dense geometric input
+before timing. GPU timestamps cover the whole five-dispatch transform.
+Host timing excludes input construction, pipeline creation and result
+verification. The difference is small and specific to this device
+and schedule. This experiment does not select a new browser default.
