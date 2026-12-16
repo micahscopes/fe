@@ -42,6 +42,39 @@ theorem root (s : Nat) (hs : s = 1 ∨ s = 4 ∨ s = 16 ∨ s = 64 ∨ s = 256) 
     s * (65536 / (4 * s)) = 16384 := by
   rcases hs with rfl | rfl | rfl | rfl | rfl <;> decide
 
+-- Routing the upper four results of the first invocation. For each
+-- original layer-one input pair, the second argument is half a vector
+-- away and the two output slots are adjacent in the snapshot.
+def saved (cols lanes lane col pair port : Nat) :=
+  ((lane + pair * lanes) * cols + col) * 2 + port
+
+theorem pair_distance (cols lanes lane col pair : Nat) :
+    (lane + (pair + 2) * lanes) * cols + col =
+    (lane + pair * lanes) * cols + col + 2 * lanes * cols := by
+  grind
+
+-- The physical writer has a left inverse at every supported size.
+theorem saved_owner (cols lanes lane col pair port : Nat)
+    (shape : (cols = 1024 ∧ lanes = 16) ∨ (cols = 256 ∧ lanes = 64) ∨
+             (cols = 64 ∧ lanes = 256))
+    (hl : lane < lanes) (hc : col < cols) (hp : pair < 2) (ho : port < 2) :
+    let slot := saved cols lanes lane col pair port
+    slot < 65536 ∧ slot % 2 = port ∧ slot / 2 % cols = col ∧
+    slot / (2 * cols) % lanes = lane ∧ slot / (2 * cols * lanes) = pair := by
+  rcases shape with ⟨rfl,rfl⟩ | ⟨rfl,rfl⟩ | ⟨rfl,rfl⟩ <;> simp [saved] <;> omega
+
+-- The same two child results supply the observation and the join.
+-- No property of the butterfly or field is needed for this projection.
+theorem observations {A B C : Type} (child : A → A → B) (join : B → B → C)
+    (a b c d : A) :
+    (let even := child a c
+     let odd := child b d
+     (join even odd, even, odd)) =
+    (join (child a c) (child b d), child a c, child b d) := rfl
+
+#print axioms saved_owner
+#print axioms pair_distance
+#print axioms observations
 #print axioms factors
 #print axioms phase
 #print axioms scratch

@@ -4,12 +4,13 @@ import re
 import sys
 
 
-def verify(source, tiles, depth=8, start=None):
+def verify(source, tiles, depth=8, start=None, snapshot=False):
     size = 1 << depth
     columns = 65536 // size
     lanes = size // 4
     count = depth // 2
     kernel = {6: 'short', 8: 'register', 10: 'long'}[depth]
+    kernel = {6: 'short_snapshot', 8: 'square_snapshot', 10: 'long_snapshot'}[depth] if snapshot else kernel+'_round'
     main = source.split('fn main(')[1]
     assert f'array<u32, {2*size*tiles}>;' in source
     assert f'let tile_index = physical_lane % {tiles}u;' in main
@@ -20,13 +21,35 @@ def verify(source, tiles, depth=8, start=None):
         assert f'var live = digit_pos == {start}u;' in main
     assert f'group_count.x != {columns//tiles}u' in main
     assert f'@workgroup_size({lanes*tiles})' in source
+    if snapshot:
+        assert start == 0
+        assert '@binding(3) var<storage, read_write> tile_snapshot' in source
+        assert 'arrayLength(&tile_snapshot) < 65536u' in main
+        last = main.split('workgroupBarrier();')[-1]
+        assert last.index('live && atomicLoad') < last.index('if live') < last.index('tile_snapshot[')
+        stores = re.findall(
+            r'tile_snapshot\[\(\(lane \+ (\d+)u\) \* (\d+)u \+ column\) \* (\d+)u \+ (\d+)u\]'
+            r' = digit0\[(\d+)\];', last)
+        assert len(stores) == main.count('tile_snapshot[') == 4
+        owners = {}
+        for offset, pitch, step, freq, port in stores:
+            for col in range(columns):
+                for lane in range(lanes):
+                    address = ((lane + int(offset))*int(pitch)+col)*int(step)+int(freq)
+                    pair, sign = divmod(int(port)-4, 2)
+                    first = col + (lane + pair*lanes)*columns
+                    assert address not in owners
+                    owners[address] = (first, first+32768, sign)
+        assert owners == {i: (i//2, i//2+32768, i%2) for i in range(65536)}
+    else:
+        assert 'tile_snapshot[' not in main
     # Each dictionary represents a sum of distinct inputs with a root
     # exponent modulo the local order. Repeated and missing terms are both errors.
     pages = {}
     rounds = main.split('workgroupBarrier();')
     assert len(rounds) == count+1
     for r, text in enumerate(rounds[:count]):
-        calls = re.findall(rf'digit(\d) = {kernel}_round\(digit_pos, column, (\d)u, lane, (.*)\);', text)
+        calls = re.findall(rf'digit(\d) = {kernel}\(digit_pos, column, (\d)u, lane, (.*)\);', text)
         (dest, phase, args), = calls
         assert int(dest) == int(phase) == r
         pattern = (r'scratch\[base \+ lane \+ (\d+)u\]' if r else
@@ -105,6 +128,18 @@ def main(directory):
         print(tiles, 'tiles, 65536 local coefficients checked, five mutations rejected')
 
     for cut in (6, 8, 10):
+        saved = (Path(directory) / f'snapshot_{cut}.wgsl').read_text()
+        verify(saved, 1024 >> cut, cut, 0, True)
+        for old, new in [('= digit0[4];', '= digit0[5];'),
+                         ('* 2u + 1u] = digit0[5]', '* 2u + 0u] = digit0[5]'),
+                         ('&tile_snapshot) < 65536u', '&tile_snapshot) < 65535u')]:
+            assert old in saved
+            try:
+                verify(saved.replace(old, new, 1), 1024 >> cut, cut, 0, True)
+            except AssertionError:
+                continue
+            raise ValueError(f'missed snapshot mutation at {old}')
+        print(cut, 'snapshot, 65536 writers checked, three mutations rejected')
         for start in (0, cut):
             depth = cut if start == 0 else 16-cut
             tiles = 1024 >> depth

@@ -126,13 +126,17 @@ pub enum RegisterPass {
     Square,
     First { second_bits: u32 },
     Second { first_bits: u32 },
+    /// A late reader of a proper prefix of the first digit. The upper
+    /// half of the register result supplies the copy on round zero.
+    /// Binding 3 must be disjoint from the input, output and table.
+    FirstWithSnapshot { second_bits: u32, prefix_bits: u32 },
 }
 
 impl RegisterPass {
     pub(crate) fn column_bits(self, depth: u32) -> u32 {
         match self {
             Self::Square => depth,
-            Self::First { second_bits } => second_bits,
+            Self::First { second_bits } | Self::FirstWithSnapshot { second_bits, .. } => second_bits,
             Self::Second { first_bits } => first_bits,
         }
     }
@@ -178,6 +182,15 @@ impl RegisterGrid {
         {
             return Err("register grid exceeds enabled workgroup limits".into());
         }
+        let results = match pass {
+            RegisterPass::FirstWithSnapshot { prefix_bits, .. } => {
+                if prefix_bits == 0 || prefix_bits >= digit_bits {
+                    return Err("snapshot must be a proper prefix of the first digit".into());
+                }
+                2 * radix
+            }
+            _ => radix,
+        };
         let Some(f) = m.functions.get(root) else {
             return Err("missing register function".into());
         };
@@ -188,7 +201,7 @@ impl RegisterGrid {
                 .any(|f| exceeds_exchange_rights(&f.body, true))
             || f.params.len() != 4 + radix as usize
             || f.params.iter().any(|p| p.by_ref || p.ty != Ty::U32)
-            || f.ret != Some(Ty::array(Ty::U32, radix))
+            || f.ret != Some(Ty::array(Ty::U32, results))
         {
             return Err("expected one register digit and an immutable parameter table".into());
         }

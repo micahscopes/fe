@@ -140,6 +140,41 @@ pub const fn register_split<const D: usize>(
     }
 }
 
+// A late immutable reader can take a copy of a prefix inside the
+// first register digit. Reuse the private planner only after checking
+// that the producer can supply the complete observed vector.
+pub const fn register_snapshot<const D: usize>(
+    _ cut: u32, _ bits: u32, _ readers: [super::Demand;D],
+    _ threads: u32, _ scratch_bytes: u32, _ left: u32, _ right: u32,
+    _ prefix: u32, _ output_words: u32,
+) -> RegisterSplit {
+    let none = RegisterSplit { first: EMPTY_GRID, second: EMPTY_GRID }
+    if D > 20 || D < 4 || prefix == 0 || prefix >= bits || prefix as usize >= D { return none }
+    let depth: u32 = D.downcast_truncate()
+    if output_words < (1 << depth) { return none }
+    let slot = (prefix-1) as usize
+    if !readers[slot].visible || readers[slot].early { return none }
+    var remaining = readers
+    remaining[slot] = super::UNUSED
+    register_split<D>(cut,bits,remaining,threads,scratch_bytes,left,right)
+}
+
+#[test]
+fn snapshot_grid_contract() {
+    var readers = [super::UNUSED;16]
+    readers[0] = super::SNAPSHOT
+    assert(register_split<16>(10,2,readers,256,16384,1,16).first.tiles == 0)
+    assert(register_snapshot<16>(10,2,readers,256,16384,1,16,1,65536).second.tiles == 16)
+    assert(register_snapshot<16>(10,2,readers,256,16384,1,16,1,65535).first.tiles == 0)
+    assert(register_snapshot<16>(10,2,readers,256,16384,1,16,0,65536).first.tiles == 0)
+    assert(register_snapshot<16>(10,2,readers,256,16384,1,16,2,65536).first.tiles == 0)
+    for i in 0..16 {
+        var more = readers
+        more[i] = super::BEFORE_NEXT
+        assert((register_snapshot<16>(10,2,more,256,16384,1,16,1,65536).first.tiles != 0) == (i == 15))
+    }
+}
+
 pub const fn register_grid<const D: usize>(
     _ bits: u32, _ readers: [super::Demand;D], _ threads: u32,
     _ scratch_bytes: u32, _ prices: [u32;3],

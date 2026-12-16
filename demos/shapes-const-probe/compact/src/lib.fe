@@ -4050,13 +4050,64 @@ fn exhaustive_associations() {
 
 // A register holds Comp<Pair, Pair>. Specialize its two transposes and
 // omit the three identity twiddles. The remaining root is of order four.
-fn quartet(_ a: K, _ b: K, _ c: K, _ d: K, _ w: K) -> [K;4] {
-    let even = Pair { a, b: c }.fft(w)
-    let odd = Pair { a: b, b: d }.fft(w)
-    let low = Pair { a: even.a, b: odd.a }.fft(w)
-    let high = Pair { a: even.b, b: odd.b * w }.fft(w)
-    [low.a, high.a, low.b, high.b]
+// Generate the same four butterflies for either observable boundary.
+// A snapshot changes only the result projection. Both pairs are already
+// available in the register digit, before the quarter-turn weight.
+struct Quartets {}
+use core::meta::{bind_local, Stmts}
+
+// Name a computed value once. The continuation can reuse its expression
+// without duplicating its computation or capturing a caller's local.
+const fn share_value(_ binding: core::meta::ParamBinding, _ expression: Code<Expr>,
+    _ tail: Code<Stmts>) -> Code<Stmts> {
+    let pattern = binding.pattern()
+    quote stmts {
+        let ${pattern} = ${expression}
+        ${..tail}
+    }
 }
+
+const fn quartet_entry(_ name: Ident, _ copy: bool) -> Code<Item> {
+    let a = ident_of(b"a")
+    let b = ident_of(b"b")
+    let c = ident_of(b"c")
+    let d = ident_of(b"d")
+    let w = ident_of(b"w")
+    let width: Code<Expr> = if copy { quote { 8 } } else { quote { 4 } }
+    let body = bind_local(ident_of(b"even"), |e| {
+        let even = e.value()
+        let tail = bind_local(ident_of(b"odd"), |o| {
+            let odd = o.value()
+            let tail = bind_local(ident_of(b"low"), |l| {
+                let low = l.value()
+                let tail = bind_local(ident_of(b"high"), |h| {
+                    let high = h.value()
+                    let result: Code<Expr> = if copy {
+                        quote { [${low}.a,${high}.a,${low}.b,${high}.b,${even}.a,${even}.b,${odd}.a,${odd}.b] }
+                    } else { quote { [${low}.a,${high}.a,${low}.b,${high}.b] } }
+                    share_value(h,quote { Pair { a: ${even}.b, b: ${odd}.b * ${w} }.fft(${w}) },
+                        quote stmts { return ${result} })
+                })
+                share_value(l,quote { Pair { a: ${even}.a, b: ${odd}.a }.fft(${w}) },tail)
+            })
+            share_value(o,quote { Pair { a: ${b}, b: ${d} }.fft(${w}) },tail)
+        })
+        share_value(e,quote { Pair { a: ${a}, b: ${c} }.fft(${w}) },tail)
+    })
+    quote {
+        pub fn ${name}(_ ${a}: K, _ ${b}: K, _ ${c}: K, _ ${d}: K, _ ${w}: K) -> [K;${width}] {
+            ${..body}
+        }
+    }
+}
+
+impl Generate for Quartets {
+    const fn generate() -> Code<Item> {
+        append(quartet_entry(ident_of(b"quartet"),false),quartet_entry(ident_of(b"with_prefix"),true))
+    }
+}
+
+pub mod quartets with (Quartets)
 
 use structure::Fft
 const QUARTER_ROOT: u32 = babybear_root<4>()
@@ -4103,7 +4154,7 @@ const fn grid_axis(_ shape: parallel_plan::exchange::RegisterGrid, _ descriptor:
                 z = z * K::from_residue(params.load(1+2*k))
                 t = t * K::from_residue(params.load(1+3*k))
             }
-            let q = quartet(x,y,z,t,K::from_rep(QUARTER_ROOT))
+            let q = quartets::quartet(x,y,z,t,K::from_rep(QUARTER_ROOT))
             if start == 0 && round == ${last} {
                 let j = column as usize
                 let i = lane as usize
@@ -4169,6 +4220,77 @@ const fn selected_axes() -> Code<Item> {
     }
 }
 
+// At the first digit there is no incoming phase. Keep both child
+// results in natural order for a late reader of the first layer.
+fn observed_quartet(_ a: K, _ b: K, _ c: K, _ d: K) -> [u32;8] {
+    let w = K::from_rep(QUARTER_ROOT)
+    let q = quartets::with_prefix(a,b,c,d,w)
+    [q[0].residue(),q[1].residue(),q[2].residue(),q[3].residue(),
+     q[4].residue(),q[5].residue(),q[6].residue(),q[7].residue()]
+}
+
+const fn observed_offer(_ i: usize, _ demand: Demand, _ words: u32) -> parallel_plan::exchange::RegisterSplit {
+    let shape = axis_offer(i,[UNUSED;16],256,16384)
+    let cut = shape.first.rounds * shape.first.digit_bits
+    parallel_plan::exchange::register_snapshot<16>(cut,2,at_layer<16>(1,demand),
+        256,16384,shape.first.tiles,shape.second.tiles,1,words)
+}
+
+// Separate calibration for whole transforms with a layer-one reader.
+// The last offer is the active four-pass plan, which exposes a cut.
+const PREFIX_NS: [u32;4] = [143409,137819,138661,269708]
+
+const fn choose_prefix(_ reader: Demand, _ words: u32, _ ns: [u32;4]) -> usize {
+    if !reader.visible { return 4 }
+    var blocked: [u32;4] = [0;4]
+    var i: usize = 0
+    while i < 3 {
+        if observed_offer(i,reader,words).first.tiles == 0 { blocked[i] = 1 }
+        i += 1
+    }
+    parallel_plan::calibrated<4>(ns,blocked,0)
+}
+
+const PREFIX_INDEX: usize = choose_prefix(SNAPSHOT,65536,PREFIX_NS)
+
+#[test]
+fn prefix_selection() {
+    assert(PREFIX_INDEX == 1)
+    assert(choose_prefix(SNAPSHOT,65536,[1,2,3,4]) == 0)
+    assert(choose_prefix(SNAPSHOT,65536,[3,2,1,4]) == 2)
+    assert(choose_prefix(SNAPSHOT,65536,[2,3,4,1]) == 3)
+    assert(choose_prefix(SNAPSHOT,65535,PREFIX_NS) == 3)
+    assert(choose_prefix(BEFORE_NEXT,65536,PREFIX_NS) == 3)
+    assert(choose_prefix(UNUSED,65536,PREFIX_NS) == 4)
+    assert(choose_prefix(SNAPSHOT,65536,[0,2,3,4]) == 4)
+}
+
+const fn observed_axis(_ index: usize, _ name: Ident, _ step: Ident) -> Code<Item> {
+    let plan = observed_offer(index,SNAPSHOT,65536)
+    if plan.first.tiles == 0 { return core::meta::empty<Item>() }
+    quote {
+        pub fn ${name}(_ start: u32, _ column: u32, _ round: u32, _ lane: u32,
+            _ a: u32, _ b: u32, _ c: u32, _ d: u32) -> [u32;8] uses (params: ReadBuffer<2,u32>) {
+            if round == 0 {
+                return observed_quartet(K::from_residue(a),K::from_residue(b),K::from_residue(c),K::from_residue(d))
+            }
+            let q = ${step}(start,column,round,lane,a,b,c,d)
+            [q[0],q[1],q[2],q[3],0,0,0,0]
+        }
+    }
+}
+
+const fn observed_entries() -> Code<Item> {
+    let short = observed_axis(0,ident_of(b"short_snapshot"),ident_of(b"short_round"))
+    let square = observed_axis(1,ident_of(b"square_snapshot"),ident_of(b"register_round"))
+    let long = observed_axis(2,ident_of(b"long_snapshot"),ident_of(b"long_round"))
+    let choice = stage_number(PREFIX_INDEX.downcast_truncate())
+    let descriptor: Code<Item> = quote {
+        pub fn prefix_choice() -> u32 { ${choice} }
+    }
+    append(descriptor,append(short,append(square,long)))
+}
+
 const fn grid_entries() -> Code<Item> {
     if GRID.tiles == 0 { return core::meta::empty<Item>() }
     let square = grid_axis(GRID,ident_of(b"register_geometry"),ident_of(b"register_round"))
@@ -4183,7 +4305,7 @@ const fn grid_entries() -> Code<Item> {
     let axes = stage_entry(ident_of(b"axis_setup"), quote {
         dispatch<16, { chain_tail<16>(B65536) }>(B65536, ROOT65536, POLICY16, AXIS_WORD)
     })
-    append(axes,append(setup,append(square,append(short,append(long,selected_axes())))))
+    append(axes,append(setup,append(square,append(short,append(long,append(selected_axes(),observed_entries()))))))
 }
 
 #[test]
@@ -4197,7 +4319,11 @@ fn quartet_law() {
         let d = K::from_rep(n*n)
         let xs: Comp<Pair,Pair,K> = Comp { inner: Pair { a: Pair { a,b }, b: Pair { a: c,b: d } } }
         let want = xs.fft(w).inner
-        let got = quartet(a,b,c,d,w)
+        let got = quartets::quartet(a,b,c,d,w)
+        let both = observed_quartet(a,b,c,d)
+        for j in 0..4 { assert(both[j] == got[j].residue()) }
+        assert(both[4] == (a+c).residue() && both[5] == (a-c).residue())
+        assert(both[6] == (b+d).residue() && both[7] == (b-d).residue())
         assert(got[0].residue() == want.a.a.residue())
         assert(got[1].residue() == want.a.b.residue())
         assert(got[2].residue() == want.b.a.residue())

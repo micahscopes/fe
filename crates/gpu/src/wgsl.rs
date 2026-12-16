@@ -249,6 +249,7 @@ fn print_with_entry(
             names.insert(format!("digit{r}"));
         }
         names.insert("column".to_owned());
+        names.insert("tile_snapshot".to_owned());
         names.insert("first".to_owned());
     }
     if exchange.is_some() {
@@ -391,6 +392,14 @@ impl<'m> Printer<'m> {
         let status = &self.status.as_ref().unwrap().1;
         let kernel = &self.func_names[root];
         let code = FaultKind::IndexOutOfBounds.code();
+        let mut snapshot_check = String::new();
+        let results = if let RegisterPass::FirstWithSnapshot { .. } = pass {
+            writeln!(out, "@group(0) @binding(3) var<storage, read_write> tile_snapshot: array<u32>;").unwrap();
+            snapshot_check = format!("arrayLength(&tile_snapshot) < {}u || ", size * columns);
+            2 * radix
+        } else {
+            radix
+        };
         writeln!(
             out,
             r#"
@@ -405,7 +414,7 @@ fn main(@builtin(local_invocation_index) physical_lane: u32,
         @builtin(num_workgroups) group_count: vec3<u32>) {{
   if group_count.x != {groups}u || group_count.y != 1u || group_count.z != 1u ||
      arrayLength(&tile_in) < {length}u || arrayLength(&tile_out) < {length}u ||
-     arrayLength(&tile_params) < 1u {{
+     {snapshot_check}arrayLength(&tile_params) < 1u {{
     atomicStore(&{status}.code, {code}u);
     return;
   }}
@@ -424,7 +433,7 @@ fn main(@builtin(local_invocation_index) physical_lane: u32,
         // immutable but uniformity analysis need not infer that fact.
         let valid = match pass {
             RegisterPass::Square => format!("digit_pos == 0u || digit_pos == {depth}u"),
-            RegisterPass::First { .. } => "digit_pos == 0u".into(),
+            RegisterPass::First { .. } | RegisterPass::FirstWithSnapshot { .. } => "digit_pos == 0u".into(),
             RegisterPass::Second { first_bits } => format!("digit_pos == {first_bits}u"),
         };
         writeln!(out, "  var live = {valid};").unwrap();
@@ -446,7 +455,7 @@ fn main(@builtin(local_invocation_index) physical_lane: u32,
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            writeln!(out, "  var digit{r}: array<u32, {radix}>;").unwrap();
+            writeln!(out, "  var digit{r}: array<u32, {results}>;").unwrap();
             writeln!(out, "  if live {{").unwrap();
             writeln!(
                 out,
@@ -480,6 +489,18 @@ fn main(@builtin(local_invocation_index) physical_lane: u32,
             }
         }
         writeln!(out, "  if live {{").unwrap();
+        // The producer returns prefix ports in residual-row-major order.
+        // Publish only after the same tile-wide fault check as the main
+        // result. Each (row, column, prefix frequency) has a unique owner.
+        if let RegisterPass::FirstWithSnapshot { prefix_bits, .. } = pass {
+            let prefix = 1u32 << prefix_bits;
+            for i in 0..radix {
+                let offset = i / prefix * lanes;
+                let frequency = i % prefix;
+                let port = radix + i;
+                writeln!(out, "    tile_snapshot[((lane + {offset}u) * {columns}u + column) * {prefix}u + {frequency}u] = digit0[{port}];").unwrap();
+            }
+        }
         for i in 0..radix {
             let k = format!("(lane + {}u)", i * lanes);
             writeln!(out, "    tile_out[select({k} * {columns}u + column, column * {size}u + {k}, digit_pos == 0u)] = digit{}[{i}];", rounds-1).unwrap();

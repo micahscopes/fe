@@ -1340,6 +1340,9 @@ fn register_grid() {
         .collect();
     let numerator = (p + 1 - power) % p;
     assert_ne!(numerator, 0);
+    let prefix = lower_function(&db, find("prefix_choice")).unwrap();
+    let selected = fe_gpu::interp::run(&prefix.module, prefix.root, vec![]).unwrap();
+    assert!(matches!(selected.ret, Some(U32(1))));
     let plan = lower_function(&db, find("axis_plan")).unwrap();
     let result = fe_gpu::interp::run(&plan.module, plan.root, vec![]).unwrap();
     let Some(Array(selected)) = result.ret else {
@@ -1404,6 +1407,55 @@ fn register_grid() {
             assert_eq!(actual.status, Some(0));
             assert_eq!(actual.output.pop(), Some(POISON));
             input = actual.output;
+            if start == 0 {
+                let observer = find(match cut {
+                    6 => "short_snapshot",
+                    8 => "square_snapshot",
+                    10 => "long_snapshot",
+                    _ => unreachable!(),
+                });
+                let observed = |prefix_bits| RegisterGrid {
+                    pass: RegisterPass::FirstWithSnapshot {
+                        second_bits: 16 - cut,
+                        prefix_bits,
+                    },
+                    ..spec
+                };
+                assert!(lower_register_grid(&db, observer, spec, 256).is_err());
+                assert!(lower_register_grid(&db, find(kernel), observed(1), 256).is_err());
+                for invalid in [0, 2, u32::MAX] {
+                    assert!(lower_register_grid(&db, observer, observed(invalid), 256).is_err());
+                }
+                let copied = lower_register_grid(&db, observer, observed(1), 256).unwrap();
+                common::naga_roundtrip(&copied).unwrap();
+                if let Some(dir) = common::out_dir() {
+                    std::fs::write(dir.join(format!("snapshot_{cut}.wgsl")), &copied).unwrap();
+                }
+                buffers.insert(3, vec![POISON; n + 1]);
+                let main = device::run_stage(&copied, &buffers, 1, count, true);
+                assert_eq!(main.status, Some(0));
+                assert_eq!(main.output[n], POISON);
+                assert_eq!(main.output[..n], input);
+                let snapshot = device::run_stage(&copied, &buffers, 3, count, true);
+                assert_eq!(snapshot.status, Some(0));
+                assert_eq!(snapshot.output[n], POISON);
+                for j in 0..n / 2 {
+                    let (a, b) = (u64::from(dense[j]), u64::from(dense[j + n / 2]));
+                    assert_eq!(u64::from(snapshot.output[2 * j]), (a + b) % p);
+                    assert_eq!(u64::from(snapshot.output[2 * j + 1]), (a + p - b) % p);
+                }
+                // A late table fault must suppress the saved first round as
+                // well. A short snapshot must refuse the entire dispatch.
+                buffers.insert(2, vec![0]);
+                let failed = device::run_stage(&copied, &buffers, 3, count, true);
+                assert_eq!(failed.status, Some(FaultKind::IndexOutOfBounds.code()));
+                assert!(failed.output.iter().all(|&x| x == POISON));
+                buffers.insert(2, table.clone());
+                buffers.insert(3, vec![POISON; n - 1]);
+                let short = device::run_stage(&copied, &buffers, 1, count, true);
+                assert_eq!(short.status, Some(FaultKind::IndexOutOfBounds.code()));
+                assert!(short.output.iter().all(|&x| x == POISON));
+            }
             let stride = if start == 0 { columns as usize } else { 1 };
             let mut q = 31;
             for k in 0..n / stride {

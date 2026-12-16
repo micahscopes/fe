@@ -88,6 +88,7 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
         const layers=buffer(4*(depth+5),U.COPY_SRC|U.COPY_DST)
         device.queue.writeBuffer(layers,0,Uint32Array.from({length:depth+5},(_,i)=>i<depth?i:1<<(i-depth)))
         const snapshot = bytes+24*depth
+        const saved=digitShader?.snapshots?buffer(bytes,U.COPY_SRC|U.COPY_DST|U.STORAGE):null
         const read = buffer(snapshot+(Object.keys(shaders).some(s=>s.endsWith("@exposed"))?4*n:0),U.COPY_DST|U.MAP_READ)
         const names = Object.keys(shaders)
         const programs = []
@@ -235,7 +236,9 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                 const before=performance.now()
                 const variant=digitShader.radix4[policy]
                 if(!variant)throw Error("missing radix-four variant")
-                const build=async code=>{
+                if(!!variant.snapshot!==name.endsWith('@exposed')||variant.snapshot&&!saved)
+                    throw Error('snapshot binding mismatch')
+                const build=async (code,copy=false)=>{
                     const threads=Number(/@workgroup_size\((\d+)\)/.exec(code)?.[1])
                     if(![64,128,256].includes(threads))throw Error('invalid register grid size')
                     const module=device.createShaderModule({code})
@@ -245,15 +248,16 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                         entries:bs.map((buffer,binding)=>({binding,resource:{buffer}})),
                     })
                     const kernel={pipeline:hand,statusGroup:bind(1,[status]),
-                        groups:[bind(0,[data[0],data[1],layer]),bind(0,[data[1],data[0],layer])]}
+                        groups:copy?[bind(0,[data[0],data[1],layer,saved])]:
+                            [bind(0,[data[0],data[1],layer]),bind(0,[data[1],data[0],layer])]}
                     return {hand:kernel,count:n/(4*threads),threads}
                 }
                 const cut=variant.cut??8
                 if(![6,8,10].includes(cut))throw Error('invalid register cut')
-                const first=await build(variant.first??variant)
+                const first=await build(variant.first??variant,variant.snapshot)
                 const second=variant.second?await build(variant.second):first
                 log.compileMs[name]+=performance.now()-before
-                steps.splice(0,steps.length,{begin:0,width:cut,...first},{begin:cut,width:16-cut,...second})
+                steps.splice(0,steps.length,{begin:0,width:cut,copy:variant.snapshot,...first},{begin:cut,width:16-cut,...second})
                 log.setup[name].threads=variant.second?[first.threads,second.threads]:first.threads
                 sequence=[cut,16-cut]
                 log.setup[name].steps=sequence
@@ -304,6 +308,7 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                 device.queue.writeBuffer(data[0],0,seed)
                 device.queue.writeBuffer(data[0],0,inputs[index])
                 device.queue.writeBuffer(data[1],0,seed)
+                if(saved)device.queue.writeBuffer(saved,0,seed)
                 let ns=0
                 const passes=steps.length, split=square&&policy!=='resident'
                 const expected=square?squared[index]:wants[index]
@@ -326,8 +331,11 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                         pass.setBindGroup(1,statusGroup)
                         pass.dispatchWorkgroups(count??(width===7?n/(128*digit.tiles):Math.ceil(n/(64*(1<<width)))))
                         pass.end()
-                        if(step===0 && name.endsWith('@exposed'))
-                            enc.copyBufferToBuffer(data[1],0,read,snapshot,n*4)
+                        if(step===0 && name.endsWith('@exposed')){
+                            const published=steps[step].copy?saved:data[1]
+                            enc.copyBufferToBuffer(published,0,read,snapshot,n*4)
+                            if(saved)enc.copyBufferToBuffer(published,n*4,read,snapshot-4,4)
+                        }
                         // Snapshot each pass before reusing its buffers. A fault
                         // invalidates the entire private result before publication.
                         const offset=16*batch+8*k
@@ -361,6 +369,8 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                         if(checkpoint) for(let k=0;k<n;k++)
                             if(checkpoint[k]!==wants[index][k])throw Error('checkpoint '+k)
                         if(name.endsWith('@exposed')) {
+                            if(saved&&new Uint32Array(mapped,snapshot-4,1)[0]!==guard)
+                                throw Error(name+' publication guard')
                             const first=new Uint32Array(mapped,snapshot,n), p=2013265921
                             for(let j=0;j<n/2;j++) {
                                 const a=inputs[index][j]%p,b=inputs[index][j+n/2]%p

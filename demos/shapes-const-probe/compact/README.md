@@ -1586,3 +1586,58 @@ and the selected split against the three recorded medians. Its
 completeness claim covers two private passes of whole two-bit digits
 under the ten-bit axis bound. Tile counts are fixed per split. A
 first-layer reader still requires a different profile.
+
+### A layer-one reader inside the first register digit
+
+The observable result is the spectrum together with the first layer
+in natural order. A late reader accepts a saved copy. An early reader
+must see that layer before the next one executes. Only the former
+admits fusion through the first layer. The four-pass plan retains the
+boundary required for the latter. No early-reader latency was measured.
+
+The Fe generator binds the even and odd child transforms once using
+`bind_local`. Both result forms share the two joins. The observed
+form also returns each child's sum and difference in the upper half
+of its result. The first round keeps those four words until the tile's
+last fault check. The wrapper owns a separate output at binding 3.
+For column c, lane l, lane count L and column count C, pair j starts
+at input (l+jL)C+c. Its other input is 32,768 positions away. Store
+the sum and difference at twice the first position and its successor.
+
+The host supplies disjoint resources, including 65,536 extra words for
+the saved layer, and discards both outputs on any fault. A faulting
+tile stores neither. A different tile may already have written its
+own values. The plan withholds the fused offer if the buffer is short,
+if the observer is early, or if another intermediate is required.
+In the browser experiment each snapshot travels to staging before the
+second pass. One map at the end reads both results.
+
+Run the full shapes_matrix suite, RegisterGrid.lean and register_replay.py
+as above. The device test checks the intermediate against the private
+program and the saved layer against direct modular arithmetic. Replay
+reconstructs every snapshot owner from the emitted WGSL. Generate the
+two external browser functions, run them on one device and save the
+returned objects.
+
+    node time-prefix.mjs "$FE_GPU_OUT_DIR" forward
+    node time-prefix.mjs "$FE_GPU_OUT_DIR" reverse
+    python3 prefix_report.py "$FE_GPU_OUT_DIR" forward.json reverse.json
+
+Append `calibration` to the report command for the recorded pair. This
+also compares forward medians with PREFIX_NS. Each order rotates four
+programs over one warmup and 36 timed runs on three inputs. Each run
+checks all 65,536 words of both outputs and the guards. All four paths
+receive the same extra buffer initialization in the timing fixture.
+
+| Layers | GPU sum µs F/R | GPU span µs F/R | Wall ms F/R |
+|---|---:|---:|---:|
+| 1 + 7 + 1 + 7 | 269.71 / 270.05 | 354.89 / 356.65 | 4.05 / 4.30 |
+| 6 + 10 | 143.41 / 143.39 | 188.65 / 189.80 | 4.10 / 4.05 |
+| 8 + 8 | 137.82 / 138.26 | 183.28 / 184.87 | 4.20 / 3.95 |
+| 10 + 6 | 138.66 / 138.86 | 183.45 / 185.01 | 3.95 / 4.20 |
+
+Fe chooses 8 + 8 on this AMD RDNA 3 calibration. The paired GPU
+speedup over the four-pass control is 1.95 in both orders. The
+difference from 10 + 6 is under a microsecond, with no consistent
+end-to-end win. This is an external resident benchmark. The live
+explorer still uses an explicit boundary for the snapshot profiles.
