@@ -164,3 +164,42 @@ scaled_word_law and forward_square_law exercise the corresponding client
 operations. Check the printed axioms for each theorem. The arithmetic
 substitution uses propext and Quot.sound. The combined results also
 use Classical.choice.
+
+## From Orbit's layer strides to the Fourier coefficients
+
+For any binary composition of pairs, PathPhase.lean splits the input
+and frequency digits at each join. The two child exponents and the
+twiddle account for their product up to a multiple of the period.
+At a leaf, raising the root to the half-period supplies the minus sign.
+The resulting path sum equals the forward transform for every input
+vector and frequency at size 65,536.
+
+Run from the compact directory with Lean 4.35.0 and D set to a build
+directory. The checked-in certificate alone suffices for the Lean steps.
+
+```sh
+export LEAN_PATH="$D"
+for m in Layer Square PathPhase; do
+  lean -o "$D/$m.olean" "$m.lean" || exit 1
+done
+lean -DautoImplicit=false -DwarningAsError=true verification/OrbitPaths.lean
+```
+
+Set WASM to the explorer's shapes_const_compact.wasm to repeat extraction.
+
+```sh
+node path-certificate.mjs "$WASM" verification/orbit-trace.json > "$D/OrbitPaths.lean"
+diff -u verification/OrbitPaths.lean "$D/OrbitPaths.lean"
+node check-launch.mjs "$WASM" verification/orbit-trace.json --exhaustive
+```
+
+The certificate records both file hashes. For each of ten profiles the
+extractor samples the first and last butterfly's stride fields per layer
+and proposes a tree. Lean checks all sixteen rows against the tree,
+checks the decoded terms and rejects a changed stride. Several physical
+schedules share a mathematical decomposition. The separate exhaustive
+test checks every node against an independent model.
+
+The port and twiddle lemmas describe individual steps. A proof that the
+array loop visits precisely these paths, and a proof of backend lowering,
+remain open. Each backend still needs output and intermediate checks.
