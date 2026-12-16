@@ -57,3 +57,35 @@ theorem optimal (n k a b c : Nat) (tight : peak a b c = lowerBound n k)
 #print axioms necessary
 #print axioms publications
 end Checkpoints
+
+namespace Checkpoints
+variable {α : Type} (step : Nat → α → α)
+
+/-- A region of twice the pass limit has exactly one two-pass split.
+    Only a reader at that split can run immediately without a third pass. -/
+theorem midpoint {limit a b : Nat} (size : a+b = limit+limit)
+    (left : a ≤ limit) (right : b ≤ limit) : a = limit ∧ b = limit := by
+  omega
+
+/-- Preserve a full intermediate value during whichever pass contains
+    the requested step. At the midpoint the endpoint itself suffices. -/
+def retained (first limit k : Nat) (x : α) : α × α :=
+  if k ≤ limit then
+    let (saved, _, final) := split step first k (limit-k) limit x
+    (saved, final)
+  else
+    let (_, saved, final) := split step first limit (k-limit) (limit+limit-k) x
+    (saved, final)
+
+theorem retainedMeaning (first limit k : Nat) (within : k ≤ limit+limit) (x : α) :
+    retained step first limit k x =
+      (run step first x k, run step first x (limit+limit)) := by
+  unfold retained
+  split
+  · rw [publications, show k+(limit-k) = limit by omega]
+  · rw [publications, show limit+(k-limit) = k by omega,
+        show k+(limit+limit-k) = limit+limit by omega]
+
+#print axioms midpoint
+#print axioms retainedMeaning
+end Checkpoints

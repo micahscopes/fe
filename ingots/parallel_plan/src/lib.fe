@@ -889,3 +889,63 @@ fn exit_witnesses() {
     let empty = by_exit([dead; 1], 0, |i: usize| { candidates[i] })
     assert(empty[0].words == 0)
 }
+
+/// Return the first pass endpoint for a visible interior checkpoint in
+/// a region requiring exactly two passes. Zero means no such plan.
+/// Prefer a direct boundary to allocating a copy, then balance work.
+/// The caller supplies the width of the complete saved representation.
+pub const fn observed_split(
+    _ steps: usize, _ cap: usize, _ stop: usize,
+    _ reader: Demand, _ words: u32, _ available: u32,
+) -> usize {
+    if steps <= cap || stop == 0 || stop >= steps || !reader.visible { return 0 }
+    if steps-cap > cap { return 0 }
+    if stop <= cap && steps-stop <= cap { return stop }
+    if Publication::Retain(words).serves(reader, available) { return steps/2 }
+    0
+}
+
+pub const fn observed_splits<const D: usize>(
+    _ cap: usize, _ reader: Demand, _ words: u32, _ available: u32,
+) -> [usize; D] {
+    var cuts: [usize; D] = [0; D]
+    var k: usize = 1
+    while k < D {
+        cuts[k] = observed_split(D, cap, k, reader, words, available)
+        k += 1
+    }
+    cuts
+}
+
+#[test]
+fn two_pass_observations() {
+    for n in 2..17 {
+        for cap in 1..n {
+            for k in 1..n {
+                for reader in [BEFORE_NEXT, SNAPSHOT] {
+                    let budgets: [u32; 2] = [4,5]
+                    for budget in budgets {
+                        let cut = observed_split(n, cap, k, reader, 5, budget)
+                        var possible = false
+                        for a in 1..n {
+                            if a <= cap && n-a <= cap {
+                                if a == k { assert(cut == k) }
+                                if a == k || (!reader.early && budget >= 5) { possible = true }
+                            }
+                        }
+                        assert((cut != 0) == possible)
+                        if possible {
+                            assert(cut <= cap && n-cut <= cap)
+                            if cut != k { assert(cut == n/2 && !reader.early && budget >= 5) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert(observed_split(4,2,1,UNUSED,1,1) == 0)
+    assert(observed_split(4,2,1,SNAPSHOT,0,1) == 0)
+    assert(observed_split(4,2,0,SNAPSHOT,1,1) == 0)
+    assert(observed_split(4,2,4,SNAPSHOT,1,1) == 0)
+    assert(observed_split(4,4,1,SNAPSHOT,1,1) == 0)
+}

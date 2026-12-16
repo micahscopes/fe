@@ -269,6 +269,12 @@ fn generated_round_law() {
 const ROUND_CUTS: [[usize; 2]; 24] = parallel_plan::frontier::checkpoints<24,12,88>(
     [1,2,3,4,5,6,7,8,9,10,11,12], 1884)
 
+// The alternative two-pass contract reserves one complete saved value.
+// Zero selects the existing three-interval fallback.
+const LATE: [usize; 24] = parallel_plan::observed_splits<24>(12, parallel_plan::SNAPSHOT, 50, 50)
+const EARLY: [usize; 24] = parallel_plan::observed_splits<24>(12, parallel_plan::BEFORE_NEXT, 50, 50)
+const SHORT: [usize; 24] = parallel_plan::observed_splits<24>(12, parallel_plan::SNAPSHOT, 50, 49)
+
 #[test]
 fn checkpoint_rounds() {
     var original: State = [ZERO; 25]
@@ -283,6 +289,26 @@ fn checkpoint_rounds() {
         let shuffled = pi(ref prefix)
         chi(ref shuffled, mut prefix)
         iota(mut prefix, stop-1)
+        let cut = LATE[stop]
+        assert(cut == 12)
+        assert(EARLY[stop] == if stop == cut { cut } else { 0 })
+        assert(SHORT[stop] == EARLY[stop])
+        var running = original
+        var saved = original
+        var begin: usize = 0
+        for end in [cut,24] {
+            if begin < stop && stop <= end {
+                rounds(mut running, begin, stop)
+                saved = running
+                begin = stop
+            }
+            rounds(mut running, begin, end)
+            begin = end
+        }
+        for i in 0..25 {
+            assert(saved[i].lo == prefix[i].lo && saved[i].hi == prefix[i].hi)
+            assert(running[i].lo == expected[i].lo && running[i].hi == expected[i].hi)
+        }
         let cuts = ROUND_CUTS[stop]
         assert(cuts[0] == stop || cuts[1] == stop)
         var state = original

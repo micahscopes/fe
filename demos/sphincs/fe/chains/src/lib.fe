@@ -501,6 +501,12 @@ fn schedule_laws() {
     assert(fuse(STEPS, TILE * COLUMNS, 32768) == 7)
 }
 
+// The alternative two-pass contract reserves one complete saved value.
+// Zero selects the existing three-interval fallback.
+const LATE: [usize; 15] = parallel_plan::observed_splits<15>(8, parallel_plan::SNAPSHOT, 5, 5)
+const EARLY: [usize; 15] = parallel_plan::observed_splits<15>(8, parallel_plan::BEFORE_NEXT, 5, 5)
+const SHORT: [usize; 15] = parallel_plan::observed_splits<15>(8, parallel_plan::SNAPSHOT, 5, 4)
+
 #[test]
 fn checkpoint_law() {
     let seed: Digest = [11; 18]
@@ -511,6 +517,24 @@ fn checkpoint_law() {
         let cuts = STOPS[k]
         assert(cuts[0] == k || cuts[1] == k)
         let expected_prefix = chain(ref seed, ref label, start, 0, k.downcast_truncate())
+        let cut = LATE[k]
+        assert(cut == if k == 8 { 8 } else { 7 })
+        assert(EARLY[k] == if k == 7 || k == 8 { k } else { 0 })
+        assert(SHORT[k] == EARLY[k])
+        var running = start
+        var saved = start
+        var begin: usize = 0
+        for end in [cut,15] {
+            if begin < k && k <= end {
+                running = chain(ref seed, ref label, running, begin.downcast_truncate(), k.downcast_truncate())
+                saved = running
+                begin = k
+            }
+            running = chain(ref seed, ref label, running, begin.downcast_truncate(), end.downcast_truncate())
+            begin = end
+        }
+        assert_digest(ref saved, ref expected_prefix)
+        assert_digest(ref running, ref full)
         var digest = start
         var first: usize = 0
         var peak: usize = 0
