@@ -1,0 +1,26 @@
+use core::meta::{Arm, Code, Generate, Item, append, empty}
+
+pub struct AppendArms<const N: usize> {}
+
+impl<const N: usize> Generate for AppendArms<N> {
+    const fn generate() -> Code<Item> {
+        let arm: Code<Arm> = quote { _ => 1, }
+        var arms = empty<Arm>()
+        var count: usize = 0
+        while count < N {
+            arms = append(arms, arm)
+            count = count + 1
+        }
+        core::assert(count == N)
+        // Leave out destination expansion so this measures the append fold.
+        quote { pub fn completed() {} }
+    }
+}
+
+pub mod single with (AppendArms<1>)
+pub mod full with (AppendArms<1024>)
+
+pub fn use_both() {
+    single::completed()
+    full::completed()
+}

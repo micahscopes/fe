@@ -1,0 +1,95 @@
+use core::meta::{Arm, Code, Generate, Item, append, empty}
+
+const fn emit_arm(_ index: usize, _ uniform: bool) -> Code<Arm> {
+    if uniform {
+        return quote { _ => 1, }
+    }
+    if index == 0 {
+        return quote { 0 | 1 => 7, }
+    }
+    if index == 1 {
+        return quote { 1 | 2 | 3 => 2, }
+    }
+    quote { 3 | 4 => 9, }
+}
+
+const fn fold_range(_ start: usize, _ end: usize, _ uniform: bool) -> (Code<Arm>, usize) {
+    if start == end {
+        return (empty<Arm>(), 0)
+    }
+    let len = end - start
+    if len == 1 {
+        return (emit_arm(start, uniform), 1)
+    }
+
+    let middle = start + len / 2
+    let (left, left_count) = fold_range(start, middle, uniform)
+    let (right, right_count) = fold_range(middle, end, uniform)
+    (append(left, right), left_count + right_count)
+}
+
+pub struct BalancedArms {}
+impl Generate for BalancedArms {
+    const fn generate() -> Code<Item> {
+        let (_arms, count) = fold_range(0, 1024, true)
+        core::assert(count == 1024)
+        // Only construct the 1024-arm fragment, leaving destination expansion out.
+        quote { pub fn completed() {} }
+    }
+}
+
+pub struct OrderControls {}
+impl Generate for OrderControls {
+    const fn generate() -> Code<Item> {
+        let (ordered, count) = fold_range(0, 3, false)
+        let (none, empty_count) = fold_range(1, 1, false)
+        let (one, singleton_count) = fold_range(2, 3, false)
+        core::assert(count == 3 && empty_count == 0 && singleton_count == 1)
+        let reordered = append(emit_arm(1, false), append(emit_arm(0, false), one))
+        quote {
+            pub fn ordered(_ input: u256) -> u256 {
+                match input {
+                    ${ordered}
+                    _ => 0
+                }
+            }
+            pub fn reordered(_ input: u256) -> u256 {
+                match input {
+                    ${reordered}
+                    _ => 0
+                }
+            }
+            pub fn none(_ input: u256) -> u256 {
+                match input {
+                    ${none}
+                    _ => 0
+                }
+            }
+            pub fn one(_ input: u256) -> u256 {
+                match input {
+                    ${one}
+                    _ => 0
+                }
+            }
+        }
+    }
+}
+
+pub mod full with (BalancedArms)
+pub mod controls with (OrderControls)
+
+#[test]
+fn balanced_range_preserves_arm_order() {
+    full::completed()
+    // The overlaps at 1 and 3 expose the relative order of both adjacent pairs.
+    let expected: [u256; 6] = [7, 7, 2, 2, 9, 0]
+    let singleton: [u256; 6] = [0, 0, 0, 9, 9, 0]
+    var i: usize = 0
+    while i < 6 {
+        assert(controls::ordered(i as u256) == expected[i])
+        assert(controls::none(i as u256) == 0)
+        assert(controls::one(i as u256) == singleton[i])
+        i += 1
+    }
+    assert(controls::reordered(1) != expected[1])
+}

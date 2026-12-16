@@ -1,0 +1,1082 @@
+// Derived form, balanced provider: arms are joined pairwise (depth log n) instead of re-spliced one at a time.
+use core::abi::{Abi, AbiSize, ByteInput, Encode, decode_frame_from, encode_return_alloc}
+use core::derive::Derive
+use core::message::MsgVariant
+use core::meta::{Arm, Code, Item, Type, empty, field_type, type_of, variant, variant_count, variant_field}
+use core::ptr::MemBuffer
+use std::abi::Sol
+
+pub trait Request { type Reply }
+pub trait Handles<M: Request> {
+    fn handle(mut self, _ m: own M) -> M::Reply
+}
+pub trait Entry<A, W: Abi> {
+    fn route<I: ByteInput>(_ a: mut A, _ sel: W::Selector, _ input: I) -> Option<MemBuffer>
+}
+
+const fn arms_between(_ ty: Type, _ ta: Type, _ tw: Type, _ lo: usize, _ hi: usize) -> Code<Arm> {
+    if hi - lo == 1 {
+        let m = field_type(variant_field(variant(ty, lo), 0))
+        quote(a, input) {
+            <${m} as MsgVariant<${tw}>>::SELECTOR => {
+                let len = input.len()
+                let req: ${m} = decode_frame_from<${tw}, ${m}, _>(input, <${tw} as Abi>::SELECTOR_SIZE, len)
+                Option::Some(encode_return_alloc<${tw}, <${m} as Request>::Reply>(<${ta} as Handles<${m}>>::handle(mut a, req)))
+            }
+        }
+    } else {
+        let mid = lo + (hi - lo) / 2
+        let l = arms_between(ty, ta, tw, lo, mid)
+        let r = arms_between(ty, ta, tw, mid, hi)
+        quote(a, input) {
+            ${l}
+            ${r}
+        }
+    }
+}
+
+pub struct EntryDerive {}
+impl<A, W: Abi> Derive<trait Entry<A, W>> for EntryDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let ta = type_of<A>()
+        let tw = type_of<W>()
+        let arms = arms_between(ty, ta, tw, 0, variant_count(ty))
+        quote {
+            fn route<I: ByteInput>(_ a: mut ${ta}, _ sel: <${tw} as Abi>::Selector, _ input: I) -> Option<MemBuffer> {
+                match sel {
+                    ${arms}
+                    _ => Option::None
+                }
+            }
+        }
+    }
+}
+msg P {
+    #[selector = 0x10000000]
+    R0 { x: u256 } -> u256,
+    #[selector = 0x10001eef]
+    R1 { x: u256 } -> u256,
+    #[selector = 0x10003dde]
+    R2 { x: u256 } -> u256,
+    #[selector = 0x10005ccd]
+    R3 { x: u256 } -> u256,
+    #[selector = 0x10007bbc]
+    R4 { x: u256 } -> u256,
+    #[selector = 0x10009aab]
+    R5 { x: u256 } -> u256,
+    #[selector = 0x1000b99a]
+    R6 { x: u256 } -> u256,
+    #[selector = 0x1000d889]
+    R7 { x: u256 } -> u256,
+    #[selector = 0x1000f778]
+    R8 { x: u256 } -> u256,
+    #[selector = 0x10011667]
+    R9 { x: u256 } -> u256,
+    #[selector = 0x10013556]
+    R10 { x: u256 } -> u256,
+    #[selector = 0x10015445]
+    R11 { x: u256 } -> u256,
+    #[selector = 0x10017334]
+    R12 { x: u256 } -> u256,
+    #[selector = 0x10019223]
+    R13 { x: u256 } -> u256,
+    #[selector = 0x1001b112]
+    R14 { x: u256 } -> u256,
+    #[selector = 0x1001d001]
+    R15 { x: u256 } -> u256,
+    #[selector = 0x1001eef0]
+    R16 { x: u256 } -> u256,
+    #[selector = 0x10020ddf]
+    R17 { x: u256 } -> u256,
+    #[selector = 0x10022cce]
+    R18 { x: u256 } -> u256,
+    #[selector = 0x10024bbd]
+    R19 { x: u256 } -> u256,
+    #[selector = 0x10026aac]
+    R20 { x: u256 } -> u256,
+    #[selector = 0x1002899b]
+    R21 { x: u256 } -> u256,
+    #[selector = 0x1002a88a]
+    R22 { x: u256 } -> u256,
+    #[selector = 0x1002c779]
+    R23 { x: u256 } -> u256,
+    #[selector = 0x1002e668]
+    R24 { x: u256 } -> u256,
+    #[selector = 0x10030557]
+    R25 { x: u256 } -> u256,
+    #[selector = 0x10032446]
+    R26 { x: u256 } -> u256,
+    #[selector = 0x10034335]
+    R27 { x: u256 } -> u256,
+    #[selector = 0x10036224]
+    R28 { x: u256 } -> u256,
+    #[selector = 0x10038113]
+    R29 { x: u256 } -> u256,
+    #[selector = 0x1003a002]
+    R30 { x: u256 } -> u256,
+    #[selector = 0x1003bef1]
+    R31 { x: u256 } -> u256,
+    #[selector = 0x1003dde0]
+    R32 { x: u256 } -> u256,
+    #[selector = 0x1003fccf]
+    R33 { x: u256 } -> u256,
+    #[selector = 0x10041bbe]
+    R34 { x: u256 } -> u256,
+    #[selector = 0x10043aad]
+    R35 { x: u256 } -> u256,
+    #[selector = 0x1004599c]
+    R36 { x: u256 } -> u256,
+    #[selector = 0x1004788b]
+    R37 { x: u256 } -> u256,
+    #[selector = 0x1004977a]
+    R38 { x: u256 } -> u256,
+    #[selector = 0x1004b669]
+    R39 { x: u256 } -> u256,
+    #[selector = 0x1004d558]
+    R40 { x: u256 } -> u256,
+    #[selector = 0x1004f447]
+    R41 { x: u256 } -> u256,
+    #[selector = 0x10051336]
+    R42 { x: u256 } -> u256,
+    #[selector = 0x10053225]
+    R43 { x: u256 } -> u256,
+    #[selector = 0x10055114]
+    R44 { x: u256 } -> u256,
+    #[selector = 0x10057003]
+    R45 { x: u256 } -> u256,
+    #[selector = 0x10058ef2]
+    R46 { x: u256 } -> u256,
+    #[selector = 0x1005ade1]
+    R47 { x: u256 } -> u256,
+    #[selector = 0x1005ccd0]
+    R48 { x: u256 } -> u256,
+    #[selector = 0x1005ebbf]
+    R49 { x: u256 } -> u256,
+    #[selector = 0x10060aae]
+    R50 { x: u256 } -> u256,
+    #[selector = 0x1006299d]
+    R51 { x: u256 } -> u256,
+    #[selector = 0x1006488c]
+    R52 { x: u256 } -> u256,
+    #[selector = 0x1006677b]
+    R53 { x: u256 } -> u256,
+    #[selector = 0x1006866a]
+    R54 { x: u256 } -> u256,
+    #[selector = 0x1006a559]
+    R55 { x: u256 } -> u256,
+    #[selector = 0x1006c448]
+    R56 { x: u256 } -> u256,
+    #[selector = 0x1006e337]
+    R57 { x: u256 } -> u256,
+    #[selector = 0x10070226]
+    R58 { x: u256 } -> u256,
+    #[selector = 0x10072115]
+    R59 { x: u256 } -> u256,
+    #[selector = 0x10074004]
+    R60 { x: u256 } -> u256,
+    #[selector = 0x10075ef3]
+    R61 { x: u256 } -> u256,
+    #[selector = 0x10077de2]
+    R62 { x: u256 } -> u256,
+    #[selector = 0x10079cd1]
+    R63 { x: u256 } -> u256,
+    #[selector = 0x1007bbc0]
+    R64 { x: u256 } -> u256,
+    #[selector = 0x1007daaf]
+    R65 { x: u256 } -> u256,
+    #[selector = 0x1007f99e]
+    R66 { x: u256 } -> u256,
+    #[selector = 0x1008188d]
+    R67 { x: u256 } -> u256,
+    #[selector = 0x1008377c]
+    R68 { x: u256 } -> u256,
+    #[selector = 0x1008566b]
+    R69 { x: u256 } -> u256,
+    #[selector = 0x1008755a]
+    R70 { x: u256 } -> u256,
+    #[selector = 0x10089449]
+    R71 { x: u256 } -> u256,
+    #[selector = 0x1008b338]
+    R72 { x: u256 } -> u256,
+    #[selector = 0x1008d227]
+    R73 { x: u256 } -> u256,
+    #[selector = 0x1008f116]
+    R74 { x: u256 } -> u256,
+    #[selector = 0x10091005]
+    R75 { x: u256 } -> u256,
+    #[selector = 0x10092ef4]
+    R76 { x: u256 } -> u256,
+    #[selector = 0x10094de3]
+    R77 { x: u256 } -> u256,
+    #[selector = 0x10096cd2]
+    R78 { x: u256 } -> u256,
+    #[selector = 0x10098bc1]
+    R79 { x: u256 } -> u256,
+    #[selector = 0x1009aab0]
+    R80 { x: u256 } -> u256,
+    #[selector = 0x1009c99f]
+    R81 { x: u256 } -> u256,
+    #[selector = 0x1009e88e]
+    R82 { x: u256 } -> u256,
+    #[selector = 0x100a077d]
+    R83 { x: u256 } -> u256,
+    #[selector = 0x100a266c]
+    R84 { x: u256 } -> u256,
+    #[selector = 0x100a455b]
+    R85 { x: u256 } -> u256,
+    #[selector = 0x100a644a]
+    R86 { x: u256 } -> u256,
+    #[selector = 0x100a8339]
+    R87 { x: u256 } -> u256,
+    #[selector = 0x100aa228]
+    R88 { x: u256 } -> u256,
+    #[selector = 0x100ac117]
+    R89 { x: u256 } -> u256,
+    #[selector = 0x100ae006]
+    R90 { x: u256 } -> u256,
+    #[selector = 0x100afef5]
+    R91 { x: u256 } -> u256,
+    #[selector = 0x100b1de4]
+    R92 { x: u256 } -> u256,
+    #[selector = 0x100b3cd3]
+    R93 { x: u256 } -> u256,
+    #[selector = 0x100b5bc2]
+    R94 { x: u256 } -> u256,
+    #[selector = 0x100b7ab1]
+    R95 { x: u256 } -> u256,
+    #[selector = 0x100b99a0]
+    R96 { x: u256 } -> u256,
+    #[selector = 0x100bb88f]
+    R97 { x: u256 } -> u256,
+    #[selector = 0x100bd77e]
+    R98 { x: u256 } -> u256,
+    #[selector = 0x100bf66d]
+    R99 { x: u256 } -> u256,
+    #[selector = 0x100c155c]
+    R100 { x: u256 } -> u256,
+    #[selector = 0x100c344b]
+    R101 { x: u256 } -> u256,
+    #[selector = 0x100c533a]
+    R102 { x: u256 } -> u256,
+    #[selector = 0x100c7229]
+    R103 { x: u256 } -> u256,
+    #[selector = 0x100c9118]
+    R104 { x: u256 } -> u256,
+    #[selector = 0x100cb007]
+    R105 { x: u256 } -> u256,
+    #[selector = 0x100ccef6]
+    R106 { x: u256 } -> u256,
+    #[selector = 0x100cede5]
+    R107 { x: u256 } -> u256,
+    #[selector = 0x100d0cd4]
+    R108 { x: u256 } -> u256,
+    #[selector = 0x100d2bc3]
+    R109 { x: u256 } -> u256,
+    #[selector = 0x100d4ab2]
+    R110 { x: u256 } -> u256,
+    #[selector = 0x100d69a1]
+    R111 { x: u256 } -> u256,
+    #[selector = 0x100d8890]
+    R112 { x: u256 } -> u256,
+    #[selector = 0x100da77f]
+    R113 { x: u256 } -> u256,
+    #[selector = 0x100dc66e]
+    R114 { x: u256 } -> u256,
+    #[selector = 0x100de55d]
+    R115 { x: u256 } -> u256,
+    #[selector = 0x100e044c]
+    R116 { x: u256 } -> u256,
+    #[selector = 0x100e233b]
+    R117 { x: u256 } -> u256,
+    #[selector = 0x100e422a]
+    R118 { x: u256 } -> u256,
+    #[selector = 0x100e6119]
+    R119 { x: u256 } -> u256,
+    #[selector = 0x100e8008]
+    R120 { x: u256 } -> u256,
+    #[selector = 0x100e9ef7]
+    R121 { x: u256 } -> u256,
+    #[selector = 0x100ebde6]
+    R122 { x: u256 } -> u256,
+    #[selector = 0x100edcd5]
+    R123 { x: u256 } -> u256,
+    #[selector = 0x100efbc4]
+    R124 { x: u256 } -> u256,
+    #[selector = 0x100f1ab3]
+    R125 { x: u256 } -> u256,
+    #[selector = 0x100f39a2]
+    R126 { x: u256 } -> u256,
+    #[selector = 0x100f5891]
+    R127 { x: u256 } -> u256,
+}
+impl Request for P::R0 { type Reply = u256 }
+impl Request for P::R1 { type Reply = u256 }
+impl Request for P::R2 { type Reply = u256 }
+impl Request for P::R3 { type Reply = u256 }
+impl Request for P::R4 { type Reply = u256 }
+impl Request for P::R5 { type Reply = u256 }
+impl Request for P::R6 { type Reply = u256 }
+impl Request for P::R7 { type Reply = u256 }
+impl Request for P::R8 { type Reply = u256 }
+impl Request for P::R9 { type Reply = u256 }
+impl Request for P::R10 { type Reply = u256 }
+impl Request for P::R11 { type Reply = u256 }
+impl Request for P::R12 { type Reply = u256 }
+impl Request for P::R13 { type Reply = u256 }
+impl Request for P::R14 { type Reply = u256 }
+impl Request for P::R15 { type Reply = u256 }
+impl Request for P::R16 { type Reply = u256 }
+impl Request for P::R17 { type Reply = u256 }
+impl Request for P::R18 { type Reply = u256 }
+impl Request for P::R19 { type Reply = u256 }
+impl Request for P::R20 { type Reply = u256 }
+impl Request for P::R21 { type Reply = u256 }
+impl Request for P::R22 { type Reply = u256 }
+impl Request for P::R23 { type Reply = u256 }
+impl Request for P::R24 { type Reply = u256 }
+impl Request for P::R25 { type Reply = u256 }
+impl Request for P::R26 { type Reply = u256 }
+impl Request for P::R27 { type Reply = u256 }
+impl Request for P::R28 { type Reply = u256 }
+impl Request for P::R29 { type Reply = u256 }
+impl Request for P::R30 { type Reply = u256 }
+impl Request for P::R31 { type Reply = u256 }
+impl Request for P::R32 { type Reply = u256 }
+impl Request for P::R33 { type Reply = u256 }
+impl Request for P::R34 { type Reply = u256 }
+impl Request for P::R35 { type Reply = u256 }
+impl Request for P::R36 { type Reply = u256 }
+impl Request for P::R37 { type Reply = u256 }
+impl Request for P::R38 { type Reply = u256 }
+impl Request for P::R39 { type Reply = u256 }
+impl Request for P::R40 { type Reply = u256 }
+impl Request for P::R41 { type Reply = u256 }
+impl Request for P::R42 { type Reply = u256 }
+impl Request for P::R43 { type Reply = u256 }
+impl Request for P::R44 { type Reply = u256 }
+impl Request for P::R45 { type Reply = u256 }
+impl Request for P::R46 { type Reply = u256 }
+impl Request for P::R47 { type Reply = u256 }
+impl Request for P::R48 { type Reply = u256 }
+impl Request for P::R49 { type Reply = u256 }
+impl Request for P::R50 { type Reply = u256 }
+impl Request for P::R51 { type Reply = u256 }
+impl Request for P::R52 { type Reply = u256 }
+impl Request for P::R53 { type Reply = u256 }
+impl Request for P::R54 { type Reply = u256 }
+impl Request for P::R55 { type Reply = u256 }
+impl Request for P::R56 { type Reply = u256 }
+impl Request for P::R57 { type Reply = u256 }
+impl Request for P::R58 { type Reply = u256 }
+impl Request for P::R59 { type Reply = u256 }
+impl Request for P::R60 { type Reply = u256 }
+impl Request for P::R61 { type Reply = u256 }
+impl Request for P::R62 { type Reply = u256 }
+impl Request for P::R63 { type Reply = u256 }
+impl Request for P::R64 { type Reply = u256 }
+impl Request for P::R65 { type Reply = u256 }
+impl Request for P::R66 { type Reply = u256 }
+impl Request for P::R67 { type Reply = u256 }
+impl Request for P::R68 { type Reply = u256 }
+impl Request for P::R69 { type Reply = u256 }
+impl Request for P::R70 { type Reply = u256 }
+impl Request for P::R71 { type Reply = u256 }
+impl Request for P::R72 { type Reply = u256 }
+impl Request for P::R73 { type Reply = u256 }
+impl Request for P::R74 { type Reply = u256 }
+impl Request for P::R75 { type Reply = u256 }
+impl Request for P::R76 { type Reply = u256 }
+impl Request for P::R77 { type Reply = u256 }
+impl Request for P::R78 { type Reply = u256 }
+impl Request for P::R79 { type Reply = u256 }
+impl Request for P::R80 { type Reply = u256 }
+impl Request for P::R81 { type Reply = u256 }
+impl Request for P::R82 { type Reply = u256 }
+impl Request for P::R83 { type Reply = u256 }
+impl Request for P::R84 { type Reply = u256 }
+impl Request for P::R85 { type Reply = u256 }
+impl Request for P::R86 { type Reply = u256 }
+impl Request for P::R87 { type Reply = u256 }
+impl Request for P::R88 { type Reply = u256 }
+impl Request for P::R89 { type Reply = u256 }
+impl Request for P::R90 { type Reply = u256 }
+impl Request for P::R91 { type Reply = u256 }
+impl Request for P::R92 { type Reply = u256 }
+impl Request for P::R93 { type Reply = u256 }
+impl Request for P::R94 { type Reply = u256 }
+impl Request for P::R95 { type Reply = u256 }
+impl Request for P::R96 { type Reply = u256 }
+impl Request for P::R97 { type Reply = u256 }
+impl Request for P::R98 { type Reply = u256 }
+impl Request for P::R99 { type Reply = u256 }
+impl Request for P::R100 { type Reply = u256 }
+impl Request for P::R101 { type Reply = u256 }
+impl Request for P::R102 { type Reply = u256 }
+impl Request for P::R103 { type Reply = u256 }
+impl Request for P::R104 { type Reply = u256 }
+impl Request for P::R105 { type Reply = u256 }
+impl Request for P::R106 { type Reply = u256 }
+impl Request for P::R107 { type Reply = u256 }
+impl Request for P::R108 { type Reply = u256 }
+impl Request for P::R109 { type Reply = u256 }
+impl Request for P::R110 { type Reply = u256 }
+impl Request for P::R111 { type Reply = u256 }
+impl Request for P::R112 { type Reply = u256 }
+impl Request for P::R113 { type Reply = u256 }
+impl Request for P::R114 { type Reply = u256 }
+impl Request for P::R115 { type Reply = u256 }
+impl Request for P::R116 { type Reply = u256 }
+impl Request for P::R117 { type Reply = u256 }
+impl Request for P::R118 { type Reply = u256 }
+impl Request for P::R119 { type Reply = u256 }
+impl Request for P::R120 { type Reply = u256 }
+impl Request for P::R121 { type Reply = u256 }
+impl Request for P::R122 { type Reply = u256 }
+impl Request for P::R123 { type Reply = u256 }
+impl Request for P::R124 { type Reply = u256 }
+impl Request for P::R125 { type Reply = u256 }
+impl Request for P::R126 { type Reply = u256 }
+impl Request for P::R127 { type Reply = u256 }
+pub struct Act {}
+impl Handles<P::R0> for Act {
+    fn handle(mut self, _ m: own P::R0) -> u256 {
+        m.x + 0
+    }
+}
+impl Handles<P::R1> for Act {
+    fn handle(mut self, _ m: own P::R1) -> u256 {
+        m.x + 1
+    }
+}
+impl Handles<P::R2> for Act {
+    fn handle(mut self, _ m: own P::R2) -> u256 {
+        m.x + 2
+    }
+}
+impl Handles<P::R3> for Act {
+    fn handle(mut self, _ m: own P::R3) -> u256 {
+        m.x + 3
+    }
+}
+impl Handles<P::R4> for Act {
+    fn handle(mut self, _ m: own P::R4) -> u256 {
+        m.x + 4
+    }
+}
+impl Handles<P::R5> for Act {
+    fn handle(mut self, _ m: own P::R5) -> u256 {
+        m.x + 5
+    }
+}
+impl Handles<P::R6> for Act {
+    fn handle(mut self, _ m: own P::R6) -> u256 {
+        m.x + 6
+    }
+}
+impl Handles<P::R7> for Act {
+    fn handle(mut self, _ m: own P::R7) -> u256 {
+        m.x + 7
+    }
+}
+impl Handles<P::R8> for Act {
+    fn handle(mut self, _ m: own P::R8) -> u256 {
+        m.x + 8
+    }
+}
+impl Handles<P::R9> for Act {
+    fn handle(mut self, _ m: own P::R9) -> u256 {
+        m.x + 9
+    }
+}
+impl Handles<P::R10> for Act {
+    fn handle(mut self, _ m: own P::R10) -> u256 {
+        m.x + 10
+    }
+}
+impl Handles<P::R11> for Act {
+    fn handle(mut self, _ m: own P::R11) -> u256 {
+        m.x + 11
+    }
+}
+impl Handles<P::R12> for Act {
+    fn handle(mut self, _ m: own P::R12) -> u256 {
+        m.x + 12
+    }
+}
+impl Handles<P::R13> for Act {
+    fn handle(mut self, _ m: own P::R13) -> u256 {
+        m.x + 13
+    }
+}
+impl Handles<P::R14> for Act {
+    fn handle(mut self, _ m: own P::R14) -> u256 {
+        m.x + 14
+    }
+}
+impl Handles<P::R15> for Act {
+    fn handle(mut self, _ m: own P::R15) -> u256 {
+        m.x + 15
+    }
+}
+impl Handles<P::R16> for Act {
+    fn handle(mut self, _ m: own P::R16) -> u256 {
+        m.x + 16
+    }
+}
+impl Handles<P::R17> for Act {
+    fn handle(mut self, _ m: own P::R17) -> u256 {
+        m.x + 17
+    }
+}
+impl Handles<P::R18> for Act {
+    fn handle(mut self, _ m: own P::R18) -> u256 {
+        m.x + 18
+    }
+}
+impl Handles<P::R19> for Act {
+    fn handle(mut self, _ m: own P::R19) -> u256 {
+        m.x + 19
+    }
+}
+impl Handles<P::R20> for Act {
+    fn handle(mut self, _ m: own P::R20) -> u256 {
+        m.x + 20
+    }
+}
+impl Handles<P::R21> for Act {
+    fn handle(mut self, _ m: own P::R21) -> u256 {
+        m.x + 21
+    }
+}
+impl Handles<P::R22> for Act {
+    fn handle(mut self, _ m: own P::R22) -> u256 {
+        m.x + 22
+    }
+}
+impl Handles<P::R23> for Act {
+    fn handle(mut self, _ m: own P::R23) -> u256 {
+        m.x + 23
+    }
+}
+impl Handles<P::R24> for Act {
+    fn handle(mut self, _ m: own P::R24) -> u256 {
+        m.x + 24
+    }
+}
+impl Handles<P::R25> for Act {
+    fn handle(mut self, _ m: own P::R25) -> u256 {
+        m.x + 25
+    }
+}
+impl Handles<P::R26> for Act {
+    fn handle(mut self, _ m: own P::R26) -> u256 {
+        m.x + 26
+    }
+}
+impl Handles<P::R27> for Act {
+    fn handle(mut self, _ m: own P::R27) -> u256 {
+        m.x + 27
+    }
+}
+impl Handles<P::R28> for Act {
+    fn handle(mut self, _ m: own P::R28) -> u256 {
+        m.x + 28
+    }
+}
+impl Handles<P::R29> for Act {
+    fn handle(mut self, _ m: own P::R29) -> u256 {
+        m.x + 29
+    }
+}
+impl Handles<P::R30> for Act {
+    fn handle(mut self, _ m: own P::R30) -> u256 {
+        m.x + 30
+    }
+}
+impl Handles<P::R31> for Act {
+    fn handle(mut self, _ m: own P::R31) -> u256 {
+        m.x + 31
+    }
+}
+impl Handles<P::R32> for Act {
+    fn handle(mut self, _ m: own P::R32) -> u256 {
+        m.x + 32
+    }
+}
+impl Handles<P::R33> for Act {
+    fn handle(mut self, _ m: own P::R33) -> u256 {
+        m.x + 33
+    }
+}
+impl Handles<P::R34> for Act {
+    fn handle(mut self, _ m: own P::R34) -> u256 {
+        m.x + 34
+    }
+}
+impl Handles<P::R35> for Act {
+    fn handle(mut self, _ m: own P::R35) -> u256 {
+        m.x + 35
+    }
+}
+impl Handles<P::R36> for Act {
+    fn handle(mut self, _ m: own P::R36) -> u256 {
+        m.x + 36
+    }
+}
+impl Handles<P::R37> for Act {
+    fn handle(mut self, _ m: own P::R37) -> u256 {
+        m.x + 37
+    }
+}
+impl Handles<P::R38> for Act {
+    fn handle(mut self, _ m: own P::R38) -> u256 {
+        m.x + 38
+    }
+}
+impl Handles<P::R39> for Act {
+    fn handle(mut self, _ m: own P::R39) -> u256 {
+        m.x + 39
+    }
+}
+impl Handles<P::R40> for Act {
+    fn handle(mut self, _ m: own P::R40) -> u256 {
+        m.x + 40
+    }
+}
+impl Handles<P::R41> for Act {
+    fn handle(mut self, _ m: own P::R41) -> u256 {
+        m.x + 41
+    }
+}
+impl Handles<P::R42> for Act {
+    fn handle(mut self, _ m: own P::R42) -> u256 {
+        m.x + 42
+    }
+}
+impl Handles<P::R43> for Act {
+    fn handle(mut self, _ m: own P::R43) -> u256 {
+        m.x + 43
+    }
+}
+impl Handles<P::R44> for Act {
+    fn handle(mut self, _ m: own P::R44) -> u256 {
+        m.x + 44
+    }
+}
+impl Handles<P::R45> for Act {
+    fn handle(mut self, _ m: own P::R45) -> u256 {
+        m.x + 45
+    }
+}
+impl Handles<P::R46> for Act {
+    fn handle(mut self, _ m: own P::R46) -> u256 {
+        m.x + 46
+    }
+}
+impl Handles<P::R47> for Act {
+    fn handle(mut self, _ m: own P::R47) -> u256 {
+        m.x + 47
+    }
+}
+impl Handles<P::R48> for Act {
+    fn handle(mut self, _ m: own P::R48) -> u256 {
+        m.x + 48
+    }
+}
+impl Handles<P::R49> for Act {
+    fn handle(mut self, _ m: own P::R49) -> u256 {
+        m.x + 49
+    }
+}
+impl Handles<P::R50> for Act {
+    fn handle(mut self, _ m: own P::R50) -> u256 {
+        m.x + 50
+    }
+}
+impl Handles<P::R51> for Act {
+    fn handle(mut self, _ m: own P::R51) -> u256 {
+        m.x + 51
+    }
+}
+impl Handles<P::R52> for Act {
+    fn handle(mut self, _ m: own P::R52) -> u256 {
+        m.x + 52
+    }
+}
+impl Handles<P::R53> for Act {
+    fn handle(mut self, _ m: own P::R53) -> u256 {
+        m.x + 53
+    }
+}
+impl Handles<P::R54> for Act {
+    fn handle(mut self, _ m: own P::R54) -> u256 {
+        m.x + 54
+    }
+}
+impl Handles<P::R55> for Act {
+    fn handle(mut self, _ m: own P::R55) -> u256 {
+        m.x + 55
+    }
+}
+impl Handles<P::R56> for Act {
+    fn handle(mut self, _ m: own P::R56) -> u256 {
+        m.x + 56
+    }
+}
+impl Handles<P::R57> for Act {
+    fn handle(mut self, _ m: own P::R57) -> u256 {
+        m.x + 57
+    }
+}
+impl Handles<P::R58> for Act {
+    fn handle(mut self, _ m: own P::R58) -> u256 {
+        m.x + 58
+    }
+}
+impl Handles<P::R59> for Act {
+    fn handle(mut self, _ m: own P::R59) -> u256 {
+        m.x + 59
+    }
+}
+impl Handles<P::R60> for Act {
+    fn handle(mut self, _ m: own P::R60) -> u256 {
+        m.x + 60
+    }
+}
+impl Handles<P::R61> for Act {
+    fn handle(mut self, _ m: own P::R61) -> u256 {
+        m.x + 61
+    }
+}
+impl Handles<P::R62> for Act {
+    fn handle(mut self, _ m: own P::R62) -> u256 {
+        m.x + 62
+    }
+}
+impl Handles<P::R63> for Act {
+    fn handle(mut self, _ m: own P::R63) -> u256 {
+        m.x + 63
+    }
+}
+impl Handles<P::R64> for Act {
+    fn handle(mut self, _ m: own P::R64) -> u256 {
+        m.x + 64
+    }
+}
+impl Handles<P::R65> for Act {
+    fn handle(mut self, _ m: own P::R65) -> u256 {
+        m.x + 65
+    }
+}
+impl Handles<P::R66> for Act {
+    fn handle(mut self, _ m: own P::R66) -> u256 {
+        m.x + 66
+    }
+}
+impl Handles<P::R67> for Act {
+    fn handle(mut self, _ m: own P::R67) -> u256 {
+        m.x + 67
+    }
+}
+impl Handles<P::R68> for Act {
+    fn handle(mut self, _ m: own P::R68) -> u256 {
+        m.x + 68
+    }
+}
+impl Handles<P::R69> for Act {
+    fn handle(mut self, _ m: own P::R69) -> u256 {
+        m.x + 69
+    }
+}
+impl Handles<P::R70> for Act {
+    fn handle(mut self, _ m: own P::R70) -> u256 {
+        m.x + 70
+    }
+}
+impl Handles<P::R71> for Act {
+    fn handle(mut self, _ m: own P::R71) -> u256 {
+        m.x + 71
+    }
+}
+impl Handles<P::R72> for Act {
+    fn handle(mut self, _ m: own P::R72) -> u256 {
+        m.x + 72
+    }
+}
+impl Handles<P::R73> for Act {
+    fn handle(mut self, _ m: own P::R73) -> u256 {
+        m.x + 73
+    }
+}
+impl Handles<P::R74> for Act {
+    fn handle(mut self, _ m: own P::R74) -> u256 {
+        m.x + 74
+    }
+}
+impl Handles<P::R75> for Act {
+    fn handle(mut self, _ m: own P::R75) -> u256 {
+        m.x + 75
+    }
+}
+impl Handles<P::R76> for Act {
+    fn handle(mut self, _ m: own P::R76) -> u256 {
+        m.x + 76
+    }
+}
+impl Handles<P::R77> for Act {
+    fn handle(mut self, _ m: own P::R77) -> u256 {
+        m.x + 77
+    }
+}
+impl Handles<P::R78> for Act {
+    fn handle(mut self, _ m: own P::R78) -> u256 {
+        m.x + 78
+    }
+}
+impl Handles<P::R79> for Act {
+    fn handle(mut self, _ m: own P::R79) -> u256 {
+        m.x + 79
+    }
+}
+impl Handles<P::R80> for Act {
+    fn handle(mut self, _ m: own P::R80) -> u256 {
+        m.x + 80
+    }
+}
+impl Handles<P::R81> for Act {
+    fn handle(mut self, _ m: own P::R81) -> u256 {
+        m.x + 81
+    }
+}
+impl Handles<P::R82> for Act {
+    fn handle(mut self, _ m: own P::R82) -> u256 {
+        m.x + 82
+    }
+}
+impl Handles<P::R83> for Act {
+    fn handle(mut self, _ m: own P::R83) -> u256 {
+        m.x + 83
+    }
+}
+impl Handles<P::R84> for Act {
+    fn handle(mut self, _ m: own P::R84) -> u256 {
+        m.x + 84
+    }
+}
+impl Handles<P::R85> for Act {
+    fn handle(mut self, _ m: own P::R85) -> u256 {
+        m.x + 85
+    }
+}
+impl Handles<P::R86> for Act {
+    fn handle(mut self, _ m: own P::R86) -> u256 {
+        m.x + 86
+    }
+}
+impl Handles<P::R87> for Act {
+    fn handle(mut self, _ m: own P::R87) -> u256 {
+        m.x + 87
+    }
+}
+impl Handles<P::R88> for Act {
+    fn handle(mut self, _ m: own P::R88) -> u256 {
+        m.x + 88
+    }
+}
+impl Handles<P::R89> for Act {
+    fn handle(mut self, _ m: own P::R89) -> u256 {
+        m.x + 89
+    }
+}
+impl Handles<P::R90> for Act {
+    fn handle(mut self, _ m: own P::R90) -> u256 {
+        m.x + 90
+    }
+}
+impl Handles<P::R91> for Act {
+    fn handle(mut self, _ m: own P::R91) -> u256 {
+        m.x + 91
+    }
+}
+impl Handles<P::R92> for Act {
+    fn handle(mut self, _ m: own P::R92) -> u256 {
+        m.x + 92
+    }
+}
+impl Handles<P::R93> for Act {
+    fn handle(mut self, _ m: own P::R93) -> u256 {
+        m.x + 93
+    }
+}
+impl Handles<P::R94> for Act {
+    fn handle(mut self, _ m: own P::R94) -> u256 {
+        m.x + 94
+    }
+}
+impl Handles<P::R95> for Act {
+    fn handle(mut self, _ m: own P::R95) -> u256 {
+        m.x + 95
+    }
+}
+impl Handles<P::R96> for Act {
+    fn handle(mut self, _ m: own P::R96) -> u256 {
+        m.x + 96
+    }
+}
+impl Handles<P::R97> for Act {
+    fn handle(mut self, _ m: own P::R97) -> u256 {
+        m.x + 97
+    }
+}
+impl Handles<P::R98> for Act {
+    fn handle(mut self, _ m: own P::R98) -> u256 {
+        m.x + 98
+    }
+}
+impl Handles<P::R99> for Act {
+    fn handle(mut self, _ m: own P::R99) -> u256 {
+        m.x + 99
+    }
+}
+impl Handles<P::R100> for Act {
+    fn handle(mut self, _ m: own P::R100) -> u256 {
+        m.x + 100
+    }
+}
+impl Handles<P::R101> for Act {
+    fn handle(mut self, _ m: own P::R101) -> u256 {
+        m.x + 101
+    }
+}
+impl Handles<P::R102> for Act {
+    fn handle(mut self, _ m: own P::R102) -> u256 {
+        m.x + 102
+    }
+}
+impl Handles<P::R103> for Act {
+    fn handle(mut self, _ m: own P::R103) -> u256 {
+        m.x + 103
+    }
+}
+impl Handles<P::R104> for Act {
+    fn handle(mut self, _ m: own P::R104) -> u256 {
+        m.x + 104
+    }
+}
+impl Handles<P::R105> for Act {
+    fn handle(mut self, _ m: own P::R105) -> u256 {
+        m.x + 105
+    }
+}
+impl Handles<P::R106> for Act {
+    fn handle(mut self, _ m: own P::R106) -> u256 {
+        m.x + 106
+    }
+}
+impl Handles<P::R107> for Act {
+    fn handle(mut self, _ m: own P::R107) -> u256 {
+        m.x + 107
+    }
+}
+impl Handles<P::R108> for Act {
+    fn handle(mut self, _ m: own P::R108) -> u256 {
+        m.x + 108
+    }
+}
+impl Handles<P::R109> for Act {
+    fn handle(mut self, _ m: own P::R109) -> u256 {
+        m.x + 109
+    }
+}
+impl Handles<P::R110> for Act {
+    fn handle(mut self, _ m: own P::R110) -> u256 {
+        m.x + 110
+    }
+}
+impl Handles<P::R111> for Act {
+    fn handle(mut self, _ m: own P::R111) -> u256 {
+        m.x + 111
+    }
+}
+impl Handles<P::R112> for Act {
+    fn handle(mut self, _ m: own P::R112) -> u256 {
+        m.x + 112
+    }
+}
+impl Handles<P::R113> for Act {
+    fn handle(mut self, _ m: own P::R113) -> u256 {
+        m.x + 113
+    }
+}
+impl Handles<P::R114> for Act {
+    fn handle(mut self, _ m: own P::R114) -> u256 {
+        m.x + 114
+    }
+}
+impl Handles<P::R115> for Act {
+    fn handle(mut self, _ m: own P::R115) -> u256 {
+        m.x + 115
+    }
+}
+impl Handles<P::R116> for Act {
+    fn handle(mut self, _ m: own P::R116) -> u256 {
+        m.x + 116
+    }
+}
+impl Handles<P::R117> for Act {
+    fn handle(mut self, _ m: own P::R117) -> u256 {
+        m.x + 117
+    }
+}
+impl Handles<P::R118> for Act {
+    fn handle(mut self, _ m: own P::R118) -> u256 {
+        m.x + 118
+    }
+}
+impl Handles<P::R119> for Act {
+    fn handle(mut self, _ m: own P::R119) -> u256 {
+        m.x + 119
+    }
+}
+impl Handles<P::R120> for Act {
+    fn handle(mut self, _ m: own P::R120) -> u256 {
+        m.x + 120
+    }
+}
+impl Handles<P::R121> for Act {
+    fn handle(mut self, _ m: own P::R121) -> u256 {
+        m.x + 121
+    }
+}
+impl Handles<P::R122> for Act {
+    fn handle(mut self, _ m: own P::R122) -> u256 {
+        m.x + 122
+    }
+}
+impl Handles<P::R123> for Act {
+    fn handle(mut self, _ m: own P::R123) -> u256 {
+        m.x + 123
+    }
+}
+impl Handles<P::R124> for Act {
+    fn handle(mut self, _ m: own P::R124) -> u256 {
+        m.x + 124
+    }
+}
+impl Handles<P::R125> for Act {
+    fn handle(mut self, _ m: own P::R125) -> u256 {
+        m.x + 125
+    }
+}
+impl Handles<P::R126> for Act {
+    fn handle(mut self, _ m: own P::R126) -> u256 {
+        m.x + 126
+    }
+}
+impl Handles<P::R127> for Act {
+    fn handle(mut self, _ m: own P::R127) -> u256 {
+        m.x + 127
+    }
+}
+pub enum PMsg { R0(P::R0), R1(P::R1), R2(P::R2), R3(P::R3), R4(P::R4), R5(P::R5), R6(P::R6), R7(P::R7), R8(P::R8), R9(P::R9), R10(P::R10), R11(P::R11), R12(P::R12), R13(P::R13), R14(P::R14), R15(P::R15), R16(P::R16), R17(P::R17), R18(P::R18), R19(P::R19), R20(P::R20), R21(P::R21), R22(P::R22), R23(P::R23), R24(P::R24), R25(P::R25), R26(P::R26), R27(P::R27), R28(P::R28), R29(P::R29), R30(P::R30), R31(P::R31), R32(P::R32), R33(P::R33), R34(P::R34), R35(P::R35), R36(P::R36), R37(P::R37), R38(P::R38), R39(P::R39), R40(P::R40), R41(P::R41), R42(P::R42), R43(P::R43), R44(P::R44), R45(P::R45), R46(P::R46), R47(P::R47), R48(P::R48), R49(P::R49), R50(P::R50), R51(P::R51), R52(P::R52), R53(P::R53), R54(P::R54), R55(P::R55), R56(P::R56), R57(P::R57), R58(P::R58), R59(P::R59), R60(P::R60), R61(P::R61), R62(P::R62), R63(P::R63), R64(P::R64), R65(P::R65), R66(P::R66), R67(P::R67), R68(P::R68), R69(P::R69), R70(P::R70), R71(P::R71), R72(P::R72), R73(P::R73), R74(P::R74), R75(P::R75), R76(P::R76), R77(P::R77), R78(P::R78), R79(P::R79), R80(P::R80), R81(P::R81), R82(P::R82), R83(P::R83), R84(P::R84), R85(P::R85), R86(P::R86), R87(P::R87), R88(P::R88), R89(P::R89), R90(P::R90), R91(P::R91), R92(P::R92), R93(P::R93), R94(P::R94), R95(P::R95), R96(P::R96), R97(P::R97), R98(P::R98), R99(P::R99), R100(P::R100), R101(P::R101), R102(P::R102), R103(P::R103), R104(P::R104), R105(P::R105), R106(P::R106), R107(P::R107), R108(P::R108), R109(P::R109), R110(P::R110), R111(P::R111), R112(P::R112), R113(P::R113), R114(P::R114), R115(P::R115), R116(P::R116), R117(P::R117), R118(P::R118), R119(P::R119), R120(P::R120), R121(P::R121), R122(P::R122), R123(P::R123), R124(P::R124), R125(P::R125), R126(P::R126), R127(P::R127), }
+impl Entry<Act, Sol> for PMsg with (EntryDerive)

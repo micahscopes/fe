@@ -1,0 +1,57 @@
+// Both requests reply bool. Only the CanSpend continuation is implemented.
+// The same delivery function accepts CanSpend and refuses IsFrozen.
+trait Request { type Reply }
+trait Handles<M: Request> {
+    uses E
+    fn handle(mut self, _ m: own M) -> M::Reply uses E
+}
+trait ReplyTo<M: Request> {
+    fn put(mut self, _ reply: own M::Reply)
+}
+
+pub struct CanSpend {}
+pub struct IsFrozen {}
+impl Request for CanSpend {
+    type Reply = bool
+}
+impl Request for IsFrozen {
+    type Reply = bool
+}
+
+pub struct Acct {}
+impl Handles<CanSpend> for Acct {
+    uses E = ()
+    fn handle(mut self, _ m: own CanSpend) -> bool uses E {
+        true
+    }
+}
+impl Handles<IsFrozen> for Acct {
+    uses E = ()
+    fn handle(mut self, _ m: own IsFrozen) -> bool uses E {
+        true
+    }
+}
+
+pub struct OnlyCanSpend { pub puts: u32 }
+impl ReplyTo<CanSpend> for OnlyCanSpend {
+    fn put(mut self, _ r: own bool) {
+        self.puts += 1
+    }
+}
+
+fn deliver<M, A, K>(_ a: mut A, _ m: own M, _ k: mut K) uses A::E
+where M: Request, A: Handles<M>, K: ReplyTo<M> {
+    k.put(a.handle(m))
+}
+
+pub fn accepted() {
+    var a = Acct {}
+    var k = OnlyCanSpend { puts: 0 }
+    deliver(mut a, CanSpend {}, mut k)
+}
+
+pub fn refused() {
+    var a = Acct {}
+    var k = OnlyCanSpend { puts: 0 }
+    deliver(mut a, IsFrozen {}, mut k)
+}

@@ -1,0 +1,62 @@
+use core::abi::{Abi, ByteInput, decode_frame_from, encode_return_alloc}
+use core::ptr::MemBuffer
+use std::abi::Sol
+use std::evm::{Call, Evm, encode_msg_calldata}
+
+msg ProbeMsg {
+    #[selector = sol("probe(uint256)")]
+    Probe { value: u256 } -> u256,
+}
+
+// Use the same frame bounds and return encoding as the generated G-2b arm.
+fn reply<I: ByteInput>(_ input: I) -> MemBuffer {
+    let req: ProbeMsg::Probe = decode_frame_from<Sol, ProbeMsg::Probe, _>(
+        input, <Sol as Abi>::SELECTOR_SIZE, input.len(),
+    )
+    encode_return_alloc<Sol, u256>(req.value + 0x1000)
+}
+
+#[contract_init(ProbeContract)]
+fn init() uses (evm: mut Evm) {
+    let len = evm.code_region_len(runtime)
+    let offset = evm.code_region_offset(runtime)
+    var dest = MemBuffer::new(len.downcast_unchecked())
+    evm.codecopy(dest: mut dest, dest_offset: 0, src_offset: offset, len)
+    evm.return_data(data: dest.span())
+}
+
+#[contract_runtime(ProbeContract)]
+fn runtime() uses (evm: mut Evm) {
+    let buf = reply(evm.input())
+    evm.return_data(data: buf.span())
+}
+
+#[test]
+fn trailing_byte_returns_member_marker() uses (evm: mut Evm) {
+    let len = evm.code_region_len(init)
+    let offset = evm.code_region_offset(init)
+    var code = MemBuffer::new(len.downcast_unchecked())
+    evm.codecopy(dest: mut code, dest_offset: 0, src_offset: offset, len)
+    let addr = evm.create2_raw(value: Wei::zero(), init_code: code.span(), salt: 1)
+
+    let exact = encode_msg_calldata(ProbeMsg::Probe { value: 1 })
+    assert(exact.len() == 36)
+    var trailing = MemBuffer::new(exact.len() + 1)
+    trailing.copy_from(dest_offset: 0, exact.span())
+    trailing.write_be(offset: exact.len(), value: 0xff as u8)
+    assert(trailing.len() == 37)
+
+    let baseline = evm.try_call_raw(addr, gas: 100000, value: Wei::zero(), args: exact.span())
+    assert(baseline.success())
+    assert(baseline.returndata_len() == 32)
+    assert(baseline.returndata().word_at(0) == 0x1001)
+
+    let extra = evm.try_call_raw(addr, gas: 100000, value: Wei::zero(), args: trailing.span())
+    assert(extra.success())
+    assert(extra.returndata_len() == 32)
+    assert(extra.returndata().word_at(0) == 0x1001)
+
+    let short = evm.try_call_raw(addr, gas: 100000, value: Wei::zero(), args: exact.span().slice(offset: 0, len: 35))
+    assert(!short.success())
+    assert(short.returndata_len() == 0)
+}

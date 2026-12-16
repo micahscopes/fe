@@ -1,0 +1,76 @@
+// p06 with the family arguments reached through type_of. Probe (derive binary): a provider over an ordinary enum whose variants wrap request types
+// emits ONE match; each arm calls the handler chosen by the payload type and hands the reply
+// to a request-keyed continuation. Rows are left out here (see p04: qualified row names are defect (a)).
+use core::derive::Derive
+use core::meta::{Arm, Code, Item, Type, empty, type_of, field_binding, field_type, variant, variant_count, variant_field, variant_pat}
+
+pub trait Request { type Reply }
+pub trait Handles<M: Request> {
+    fn handle(mut self, _ m: own M) -> M::Reply
+}
+pub trait ReplyTo<M: Request> {
+    fn put(mut self, _ r: own M::Reply)
+}
+pub trait Serve<A, K> {
+    fn serve(own self, _ a: mut A, _ k: mut K)
+}
+
+pub struct ServeDerive {}
+impl<A, K> Derive<trait Serve<A, K>> for ServeDerive {
+    const fn derive(_ ty: Type) -> Code<Item> {
+        let ta = type_of<A>()
+        let tk = type_of<K>()
+        var arms: Code<Arm> = empty<Arm>()
+        var vi: usize = 0
+        while vi < variant_count(ty) {
+            let v = variant(ty, vi)
+            let f = variant_field(v, 0)
+            let m = field_type(f)
+            let pat = variant_pat(v, 0)
+            let req = field_binding(f, 0)
+            arms = quote(a, k) {
+                ${arms}
+                ${pat} => <${tk} as ReplyTo<${m}>>::put(mut k, <${ta} as Handles<${m}>>::handle(mut a, ${req}))
+            }
+            vi = vi + 1
+        }
+        quote {
+            fn serve(own self, _ a: mut ${ta}, _ k: mut ${tk}) {
+                match self { ${arms} }
+            }
+        }
+    }
+}
+
+// user
+pub struct Blur { pub radius: u32 }
+pub struct Threshold { pub level: u32 }
+impl Request for Blur { type Reply = u32 }
+impl Request for Threshold { type Reply = u32 }   // same reply type on purpose: the sink keeps identity
+pub enum Pass { Blur(Blur), Threshold(Threshold) }
+
+pub struct Stage { pub px: u32 }
+impl Handles<Blur> for Stage {
+    fn handle(mut self, _ m: own Blur) -> u32 {
+        self.px += m.radius
+        self.px
+    }
+}
+impl Handles<Threshold> for Stage {
+    fn handle(mut self, _ m: own Threshold) -> u32 { if self.px > m.level { 1 } else { 0 } }
+}
+pub struct Out { pub blurred: u32, pub thresholded: u32 }
+impl ReplyTo<Blur> for Out { fn put(mut self, _ r: own u32) { self.blurred = r } }
+impl ReplyTo<Threshold> for Out { fn put(mut self, _ r: own u32) { self.thresholded = r } }
+
+impl Serve<Stage, Out> for Pass with (ServeDerive)
+
+#[test]
+fn one_match_serves_both_and_keeps_request_identity() {
+    var s = Stage { px: 1 }
+    var o = Out { blurred: 0, thresholded: 0 }
+    Pass::Blur(Blur { radius: 3 }).serve(mut s, mut o)
+    Pass::Threshold(Threshold { level: 2 }).serve(mut s, mut o)
+    assert(o.blurred == 4)
+    assert(o.thresholded == 1)
+}
