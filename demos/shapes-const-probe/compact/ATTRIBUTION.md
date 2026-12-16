@@ -1030,3 +1030,39 @@ validation. The under-0.4% device change does not justify a compiler
 policy on this evidence. This comparison measures replacing remainder
 with equivalent arithmetic. Eliminating normalization entirely would
 require separate evidence of canonical input at every use.
+
+### Matched Vulkan pipeline statistics for the 4M schedule
+
+The earlier statistics helper used a three-buffer group zero. Discard
+its results for four-buffer shaders. The corrected helper binds four
+storage buffers plus status and shares SPIR-V emission, scratch layout,
+product selection and Vulkan validation with the timing runner. Link
+pipeline_stats.rs with libspv as above. Use the shared and route
+directories prepared for the register exchange series.
+
+```bash
+gpu-run -- "$OUT/stats" --extended \
+  "$LOGS"/{shared,direct8,direct4,stripe8}/placed-4-{0,9}.wgsl \
+  --limbs "$LOGS"/shared/pass{07,16,18}.wgsl
+gpu-run -- "$OUT/stats" --extended "$LOGS"/shared/pass{07,16,18}.wgsl
+```
+
+RTX 5090 driver statistics for mask 5, in starting-layer order within
+each row. Binary size is bytes. These are standalone Vulkan pipelines.
+
+| Pass | Registers | Binary size | Shared bytes |
+|---|---:|---:|---:|
+| Shared 0, 9 | 22, 22 | 21760, 22016 | 2064 |
+| Direct4 and direct8 0, 9 | 22, 24 | 35584, 36480 | 0 |
+| Staged8 0, 9 | 23, 24 | 40064, 41088 | 4096 |
+| Private 7, 16 | 40, 40 | 16128, 16128 | 0 |
+| Private 18 | 56 | 43392 | 512 |
+
+Changing only the private products to extended gave 39, 39, 48
+registers and 14336, 14336, 45184 bytes. No speedup follows from
+register counts alone. The highest count occurs outside the cooperative
+exchange. Check terminal-pass cost separately before changing the plan.
+The rebuilt route runner verified all 4194304 outputs for both control
+and selected schedules. The selected median was 209.696 µs over ten
+warm measurements. SPIR-V word counts agreed with the statistics path
+in dispatch order (6782, 17750, 6786, 17746, 17746).

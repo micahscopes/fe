@@ -1,7 +1,7 @@
 // Compile the emitted WGSL through standalone Naga and inspect a Vulkan
 // compute pipeline. These are sibling pipelines, not wgpu handles.
 use ash::{khr::pipeline_executable_properties as props, vk};
-use naga::{back::spv, valid::*};
+mod spv_words;
 fn main() {
     // No dispatch. Both binding layouts mirror the NTT's storage ABI.
     unsafe {
@@ -38,7 +38,7 @@ fn main() {
             )
             .unwrap();
         let query = props::Device::new(&instance, &device);
-        let sets = [3, 1].map(|n| {
+        let sets = [4, 1].map(|n| {
             let bindings: Vec<_> = (0..n)
                 .map(|i| {
                     vk::DescriptorSetLayoutBinding::default()
@@ -61,29 +61,21 @@ fn main() {
                 None,
             )
             .unwrap();
+        let mut mode = "limbs";
         for file in std::env::args().skip(1) {
-            let text = std::fs::read_to_string(&file).unwrap();
-            let m = naga::front::wgsl::parse_str(&text).unwrap();
-            let info = Validator::new(ValidationFlags::all(), Capabilities::all())
-                .validate(&m)
-                .unwrap();
-            let mut opts = spv::Options {
-                lang_version: (1, 3),
-                ..Default::default()
-            };
-            for (_, v) in m.global_variables.iter() {
-                if let Some(k) = v.binding {
-                    opts.binding_map.insert(
-                        k,
-                        spv::BindingInfo {
-                            descriptor_set: k.group,
-                            binding: k.binding,
-                            binding_array_size: None,
-                        },
-                    );
+            match file.as_str() {
+                "--extended" => {
+                    mode = "extended";
+                    continue;
                 }
+                "--limbs" => {
+                    mode = "limbs";
+                    continue;
+                }
+                _ => {}
             }
-            let words = spv::write_vec(&m, &info, &opts, None).unwrap();
+            let text = std::fs::read_to_string(&file).unwrap();
+            let words = spv_words::validated(&text, mode, false);
             println!("{file} {} SPIR-V words", words.len());
             let shader = device
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
