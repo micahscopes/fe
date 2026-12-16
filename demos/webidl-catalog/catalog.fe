@@ -670,7 +670,7 @@ pub fn main() -> i32 uses (args: Args, fs: Fs, out: mut Stdout, err: mut Stderr)
     let surface = getters || (args.count() > 1 && args.get(1) == "--surface")
     let first_file: usize = if surface { 3 } else { 1 }
     if args.count() <= first_file {
-        eprintln!("usage: catalog [--surface TYPE|--getters INTERFACE] INPUT.idl...")
+        eprintln!("usage: catalog [--surface TYPE[,TYPE...]|--getters INTERFACE] INPUT.idl...")
         return 2
     }
     var catalog = Catalog { definitions: MemVec::new(), members: MemVec::new() }
@@ -695,7 +695,7 @@ pub fn main() -> i32 uses (args: Args, fs: Fs, out: mut Stdout, err: mut Stderr)
     }
     let start = bytes.len()
     if surface { bytes.extend_from(args.get(2).span()) }
-    let name = Span { start, end: bytes.len() }
+    let limit = bytes.len()
     match catalog.link(bytes.span()) {
         Result::Ok(edges) => {
             if !surface {
@@ -704,16 +704,26 @@ pub fn main() -> i32 uses (args: Args, fs: Fs, out: mut Stdout, err: mut Stderr)
                     return 1
                 }
             } else {
-                match catalog.print_surface(bytes.span(), edges, name, getters) {
-                    Result::Ok(true) => {},
-                    Result::Ok(false) => {
-                        eprintln!("no matching surface: ", args.get(2))
-                        return 1
-                    },
-                    Result::Err(_) => {
-                        eprintln!("malformed selected member on ", args.get(2))
-                        return 1
-                    },
+                var offset = start
+                while true {
+                    var end = offset
+                    while end < limit && bytes.span().byte_at(end) != 44 { end += 1 }
+                    let name = Span { start: offset, end }
+                    if end == offset { eprintln!("empty surface name")
+                        return 2 }
+                    match catalog.print_surface(bytes.span(), edges, name, getters) {
+                        Result::Ok(true) => {},
+                        Result::Ok(false) => {
+                            eprintln!("no matching surface: ", name.text(bytes.span()))
+                            return 1
+                        },
+                        Result::Err(_) => {
+                            eprintln!("malformed selected member on ", name.text(bytes.span()))
+                            return 1
+                        },
+                    }
+                    if end == limit { break }
+                    offset = end + 1
                 }
             }
         },

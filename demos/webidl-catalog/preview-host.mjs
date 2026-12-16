@@ -3,17 +3,28 @@
 // Only the closed set of preview call sites may request a host operation.
 import {readFileSync,writeFileSync} from 'node:fs'
 import assert from 'node:assert/strict'
-const [client,output]=process.argv.slice(2)
+const [client,output,batch]=process.argv.slice(2)
+const files=new Map(),rows=new Map()
+if(batch){
+    for(const line of readFileSync(batch,'utf8').trimEnd().split('\n')){
+        const receiver=line.split('\t',2)[1]
+        if(!rows.has(receiver))rows.set(receiver,[])
+        rows.get(receiver).push(line)
+    }
+}
 const surfaces=new Map()
 function surface(receiver,kind="interface"){
     const id=kind+' '+receiver
     if(surfaces.has(id))return surfaces.get(id)
     const methods=new Map()
-    for(const line of readFileSync(receiver+'.tsv','utf8').trimEnd().split('\n')){
+    const lines=batch?rows.get(receiver):readFileSync(receiver+'.tsv','utf8').trimEnd().split('\n')
+    assert(lines,'missing surface '+receiver)
+    for(const line of lines){
         const [tag,type,relation,owner,file,start,end,...metadata]=line.split('\t')
         assert(tag===(kind==='dictionary'?'field':'surface')&&type===receiver&&/^[1-4]$/.test(relation))
         assert.match(file,/^idl\/[\w.-]+\.idl$/)
-        const source=readFileSync(file).subarray(Number(start),Number(end)).toString()
+        if(!files.has(file))files.set(file,readFileSync(file))
+        const source=files.get(file).subarray(Number(start),Number(end)).toString()
         if(kind==='dictionary'){
             const [field,required]=metadata
             assert(field && /^(true|false)$/.test(required))
