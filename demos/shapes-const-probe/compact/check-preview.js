@@ -69,6 +69,50 @@ const checkPreview = async html=>{
   el('.inspect').click()
   if(doc.activeElement!==el('.pairs [aria-pressed=true]'))throw Error('register focus')
  }else if(el('.inspect'))throw Error('wrong kernel link')
+ // Follow both operands to their physical writers and follow the
+ // matching sum or difference back to this same logical butterfly.
+ const widths=[...doc.querySelectorAll('.pass')].map(pass=>pass.children.length)
+ let reads=0
+ const setIndex=i=>{
+  el('input').value=i
+  el('input').dispatchEvent(new Event('change'))
+ }
+ for(const index of [0,137,32767]){
+  setIndex(index)
+  let layer=0
+  for(const width of widths){
+   for(let round=0;round<width;round++,layer++){
+    buttons()[layer].click()
+    if(!!el('.exchange')!==(width===7))throw Error('wrong exchange visibility')
+    if(width!==7)continue
+    if(!el('.exchange p').textContent.startsWith('Round '+(round+1)+' of 7.'))throw Error('round')
+    if(doc.documentElement.scrollWidth>w)throw Error('exchange overflow')
+    for(const j of [0,1]){
+     const button=doc.querySelectorAll('.reads button')[j]
+     const slot=index+j*32768
+     if(button.querySelector('small').textContent!=='Input '+slot)throw Error('wrong slot')
+     if(!round){
+      if(button.querySelector('b').textContent!=='Buffer slot '+slot)throw Error('buffer load')
+      continue
+     }
+     const [,lane,kind,word]=button.textContent.match(/Lane (\d+) · (sum|difference)Shared word (\d+)$/)||[]
+     const output=Math.floor(slot/2**(layer-1))%2
+     if(kind!==(output?'difference':'sum'))throw Error('port order')
+     button.click()
+     const [,writer,tile,tiles]=el('footer').textContent.match(/Lane (\d+) · Tile (\d+) of (\d+)/)||[]
+     if(writer!==lane||Number(word)!==(tile-1)*128+2*Math.floor(writer/tiles)+output)
+      throw Error('writer mismatch')
+     const back=doc.querySelectorAll('.ports:last-child button')[output]
+     if(Number(back.querySelector('strong').textContent)!==slot)throw Error('wrong producer')
+     back.click()
+     if(Number(el('input').value)!==index||Number(el('nav [aria-current]').textContent)!==layer+1)
+      throw Error('exchange round trip')
+     reads++
+    }
+   }
+  }
+ }
+ if(reads!==((replay||opt.value.startsWith('cached'))?72:0))throw Error('exchange count '+reads)
  buttons()[0].click()
  for(let j=0;j<15;j++)el('.ports:last-child button:last-child').click()
  if(el('[aria-current]').textContent!=='16'||doc.querySelectorAll('.port:disabled').length!==2)throw Error('sink')
@@ -76,7 +120,7 @@ const checkPreview = async html=>{
  if(el('[aria-current]').textContent!=='1'||el('input').value!=='32767')throw Error('reverse')
  if(!el('details').open)throw Error('lost comparison')
  if(doc.documentElement.scrollWidth>w)throw Error('horizontal overflow')
- results.push([w,opt.value,doc.documentElement.scrollWidth,el('footer').textContent])
+ results.push([w,opt.value,doc.documentElement.scrollWidth,el('footer').textContent,reads])
  }
  }
  return results
@@ -494,4 +538,38 @@ async function checkCatalogLoss(html) {
         }
         return {reason:info.reason,rejected:5}
     } finally {frame.remove()}
+}
+
+// Instrument disposable shader copies only. Invert insertion by division
+// independently of the Fe bit operations. Swap the two valid addresses
+// for one lane, then restore them before the real loads. Only the extra
+// assertion can turn that mutation into a failed run.
+async function checkExchange(html){
+    const anchor='if ports[2] >= 128u || ports[3] >= 128u {'
+    if(html.split(anchor).length!==3)throw Error('Expected both cooperative kernels')
+    const observed=[]
+    for(const target of ['none','table_round','win_round']){
+        let kernel=0
+        const instrumented=html.replaceAll(anchor,(_,offset)=>{
+            const name=html.slice(0,offset).split('ports = ').at(-1).split('(')[0]
+            if(name!==['table_round','win_round'][kernel++])throw Error('Unexpected tile kernel')
+            const swap=target===name?
+                'if phase == 3u && lane == 27u { let tmp = ports[2]; ports[2] = ports[3]; ports[3] = tmp; } ':''
+            const check=[0,1].map(j=>{
+                const slot='(lane + '+(64*j)+'u)'
+                return 'if ports['+(2+j)+'] != 2u * ('+slot+' / (2u * span) * span + '+slot+
+                    ' % span) + ('+slot+' / span) % 2u { atomicStore(&status.code, 50u); } '
+            }).join('')
+            return 'let span = 1u << phase; '+swap+check+swap+anchor
+        })
+        try{
+            await checkCatalogHost(instrumented)
+            if(target!=='none')throw Error('Missed port swap in '+target)
+            observed.push('both routes verified')
+        }catch(error){
+            if(target==='none'||!error.message.includes('GPU pass failed'))throw error
+            observed.push(target+' swap rejected')
+        }
+    }
+    return observed
 }

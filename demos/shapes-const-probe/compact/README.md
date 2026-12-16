@@ -278,6 +278,15 @@ output before allowing navigation. Select a schedule, type a butterfly
 index or follow a port to a neighboring layer. The snapshot options
 require an additional visible result after the first layer.
 
+In a seven-layer pass, **Inside the workgroup** follows the two inputs
+of the selected butterfly. The first round loads from the pass buffer.
+Later rounds use the same Fe `source_word` function as the shader to
+identify the previous sum or difference, the physical writer lane and
+the workgroup scratch address. Click a word to navigate to its writer.
+The addresses describe the verified plan. No per-lane values are captured
+during execution. In particular the RTX profile executes its schedule
+using the local browser kernel with its own workgroup layout.
+
 The Fe graph_event export emits the index, a status line and a bounded ASCII fragment through the Wasm
 log effect. It owns the pass grouping, labels, SVG and destination links.
 The preview shell supplies styling and DOM events. The Fe generator emits
@@ -302,6 +311,12 @@ does not implement the full shared protocol. Keep it out of Orbit.
 
 On a secure test page call checkPreview(html) and checkRefusal(html) from
 check-preview.js for the two viewport sizes and injected failures.
+The navigation check follows both inputs at indices 0, 137 and 32767,
+checking the writer and returning via the corresponding output port.
+Run `checkExchange(html)` separately to check both cooperative shaders
+against division-based reconstruction on the GPU. The negative controls
+swap two in-range ports at lane 27 in round four, undoing the swap
+before the loads so only the extra route check can detect it.
 Run `node check-launch.mjs MODULE.wasm RECEIPT.json` with a recent
 six-profile check.js receipt to compare the generated launch records
 against independently decoded hardware schedules. It also checks every

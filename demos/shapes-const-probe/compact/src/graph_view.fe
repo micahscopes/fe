@@ -127,6 +127,51 @@ fn register_view(_ d: u32, _ local: u32) uses (log: mut Log) {
     emit(b"</div></div>")
 }
 
+// In a cooperative pass the shader writes consecutive sum/difference
+// pairs, then gathers both operands for the next round. Use the same
+// pullback as exchange_pair. Each packed tile owns its own scratch page.
+fn exchange_view(_ d: u32, _ step: u32, _ local: u32, _ tile: u32, _ tiles: u32,
+    _ i: u32) uses (log: mut Log) {
+    emit(b"<div class='exchange'><strong>Inside the workgroup</strong><p>Round ")
+    decimal(step+1)
+    emit(b" of 7. ")
+    if step == 0 {
+        emit(b"This lane loads both inputs from the pass buffer.")
+    } else {
+        emit(b"After the previous round, this lane reads two words from shared memory. Follow either word to its writer.")
+    }
+    emit(b"</p><div class='reads'>")
+    var port: u32 = 0
+    while port < 2 {
+        if d == 0 { emit(b"<button disabled") } else { node(16+port) }
+        emit(b"><small>Input ")
+        decimal(i+port*HALF)
+        emit(b"</small><b>")
+        if step == 0 {
+            emit(b"Buffer slot ")
+            decimal(i+port*HALF)
+        } else {
+            let source = structure::exchange::source_word(step-1,local+64*port)
+            emit(b"Lane ")
+            decimal(source/2*tiles+tile)
+            if source%2 == 0 { emit(b" &middot; sum") }
+            else { emit(b" &middot; difference") }
+            emit(b"</b>Shared word ")
+            decimal(tile*128+source)
+            emit(b"</button>")
+        }
+        if step == 0 { emit(b"</b></button>") }
+        port += 1
+    }
+    emit(b"</div><p>This lane writes its sum to shared word ")
+    let word = tile*128+2*local
+    decimal(word)
+    emit(b" and its difference to word ")
+    decimal(word+1)
+    if step == 6 { emit(b" before copying both to the output buffer") }
+    emit(b".</p></div>")
+}
+
 pub fn render(_ command: u32, _ schedule: u32, _ d: u32, _ i: u32) -> u32 uses (log: mut Log) {
     let pass = graph_value(command, schedule, d, i, 6)
     if pass == 0xffffffff { return 1 }
@@ -200,6 +245,10 @@ pub fn render(_ command: u32, _ schedule: u32, _ d: u32, _ i: u32) -> u32 uses (
         decimal(local)
     }
     emit(b"</footer>")
+    if width == 7 {
+        let tiles: u32 = if command == 0xfffffff6 { 1 } else { WEB_TILES }
+        exchange_view(d, d-graph_value(command,schedule,d,i,7), local, region%tiles, tiles, i)
+    }
     if registers_at(command,schedule,d,i) {
         register_view(d, graph_value(command,schedule,d,i,10))
     }
