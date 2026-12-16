@@ -1,0 +1,15 @@
+use structure::{BabyBear31, LimbMul32, Field}
+
+type K = BabyBear31<LimbMul32>
+
+fn scale(_ x: u32, _ w: u32) -> K {
+    let v = K::from_residue(x)
+    if w == K::one().residue() { v } else { v * K::from_residue(w) }
+}
+
+#[unsafe(export)]
+pub fn pair_words(_ x: u32, _ y: u32, _ alpha: u32, _ beta: u32) -> u64 {
+    let a = scale(x, alpha)
+    let b = scale(y, beta)
+    ((a+b).residue() as u64) | (((a-b).residue() as u64) << 32)
+}
