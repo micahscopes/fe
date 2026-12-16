@@ -197,11 +197,46 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
         if(words[n]!==sentinel || words[n+1]!==0) throw Error('GPU fault or guard overwrite '+words[n+1])
         return words.subarray(0,n)
     }
+    // The two banks belong to one immutable reference and range. Only
+    // fault status crosses the device boundary before the last slice.
+    async function resumeGrid(input,n,epoch,current,region,budget,limit,onSlice){
+        const {allocate,close}=arena()
+        try{
+            const size=4*fe.explorer_bank_words(n)
+            if(!size)throw Error('Invalid checkpoint extent')
+            const bank=()=>allocate(size,U.STORAGE|U.COPY_SRC)
+            let prev=bank(),next=bank()
+            const status=allocate(4,U.STORAGE|U.COPY_SRC)
+            const ack=allocate(4,U.COPY_DST|U.MAP_READ)
+            const result=allocate(4*(n+1),U.COPY_DST|U.MAP_READ)
+            for(let start=0;start<budget;){
+                if(current()!==epoch)throw Error('Superseded')
+                const stop=fe.explorer_stop(start,budget,limit)
+                if(stop<=start||stop>budget)throw Error('Invalid checkpoint plan')
+                const last=stop===budget,bytes=last?4*n:0
+                const reader=last?result:ack
+                const words=await readback(reader,bytes+4,epoch,current,enc=>{
+                    if(!start&&region.upload)host.GPUQueue_writeBuffer(queue,region.src,0,input)
+                    host.GPUQueue_writeBuffer(queue,region.window,0,new Uint32Array([region.first,n,start,stop]))
+                    dispatch(enc,4,[region.src,region.window,prev,next],status,n)
+                    if(last)host.GPUCommandEncoder_copyBufferToBuffer(enc,next,0,reader,0,bytes)
+                    host.GPUCommandEncoder_copyBufferToBuffer(enc,status,0,reader,bytes,4)
+                })
+                if(words[bytes/4]!==0)throw Error('GPU checkpoint fault '+words[bytes/4])
+                onSlice(start,stop)
+                if(last)return words.subarray(0,n)
+                const old=prev
+                prev=next
+                next=old
+                start=stop
+            }
+        }finally{close()}
+    }
     async function explorer(view,maxPrefix=Infinity,epoch=1n,current=()=>epoch,
-        {limit=4096,first=0,length=view[0]*view[0]-first,progress=()=>{}}={}) {
+        {limit=4096,slice=0,onSlice=()=>{},first=0,length=view[0]*view[0]-first,progress=()=>{}}={}) {
         const check=()=>{if(current()!==epoch)throw Error('Superseded')}
         check()
-        if(![view[0],limit,first,length].every(x=>Number.isSafeInteger(x)&&x>=0&&x<=0xffffffff)||
+        if(![view[0],limit,first,length,slice].every(x=>Number.isSafeInteger(x)&&x>=0&&x<=0xffffffff)||
             !length||!fe.explorer_window(view[0],first,limit)||length>view[0]*view[0]-first)
             throw Error('Invalid grid window')
         if(maxPrefix!==Infinity&&(!Number.isSafeInteger(maxPrefix)||maxPrefix<0))
@@ -219,12 +254,14 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
         let windows=0
         try{
             const src=allocate(input.byteLength,U.STORAGE|U.COPY_DST)
-            const window=allocate(8,U.STORAGE|U.COPY_DST)
+            const window=allocate(slice?16:8,U.STORAGE|U.COPY_DST)
             for(let done=0;done<length;){
                 check()
                 const n=fe.explorer_window(side,first+done,Math.min(limit,length-done))
                 if(!n||n>length-done)throw Error('Invalid grid plan')
-                const part=await evaluate(input,n,epoch,current,{src,window,first:first+done,upload:done===0})
+                const region={src,window,first:first+done,upload:done===0}
+                const part=slice?await resumeGrid(input,n,epoch,current,region,budget,slice,onSlice):
+                    await evaluate(input,n,epoch,current,region)
                 check()
                 counts.set(part,done)
                 done+=n

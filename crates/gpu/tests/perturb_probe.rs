@@ -224,6 +224,39 @@ fn check_explorer(stage: &Lowered) {
     }
 }
 
+fn check_slices(stage: &Lowered) {
+    const EMPTY: u32 = 0xdead_beef;
+    let header = vec![1, 1, 4, 0x33271301, 0, 0, 0, 1, 0, 0, 0, 0];
+    let run = |start, stop, bank: Vec<u32>| {
+        let mut state = StageState {
+            buffers: [
+                (0, header.clone()),
+                (1, vec![0, 1, start, stop]),
+                (2, bank),
+                (3, vec![EMPTY; 15]),
+            ]
+            .into(),
+            global_x: 0,
+        };
+        let result = run_dispatch(&stage.module, stage.root, &mut state, 2).unwrap();
+        (result, state.buffers.remove(&3).unwrap())
+    };
+    let mut bank = vec![0; 14];
+    for start in 0..4 {
+        let (result, mut output) = run(start, start + 1, bank);
+        assert_eq!(result, Dispatch::Completed);
+        assert_eq!(output.pop(), Some(EMPTY));
+        assert_eq!(output[0], if start < 2 { 0 } else { 3 });
+        assert_eq!(output[1], start + 1);
+        bank = output;
+    }
+    for (start, stop, size) in [(0, 0, 14), (0, 5, 14), (1, 2, 14), (0, 1, 13)] {
+        let (result, output) = run(start, stop, vec![0; size]);
+        assert!(matches!(result, Dispatch::Faulted { invocation: 0, .. }));
+        assert_eq!(output, [EMPTY; 15]);
+    }
+}
+
 #[test]
 fn perturb_probe() {
     probe_controls();
@@ -282,6 +315,13 @@ fn perturb_probe() {
     let (code, _) = wgsl_roundtrip(&explorer.module);
     if let Some(dir) = out_dir() {
         std::fs::write(dir.join("explorer_pixels.wgsl"), &code).unwrap();
+    }
+
+    let sliced = lower(&db, ingot.root_mod(&db), "explorer_slice").expect("checkpoint stage");
+    check_slices(&sliced);
+    let (code, _) = wgsl_roundtrip(&sliced.module);
+    if let Some(dir) = out_dir() {
+        std::fs::write(dir.join("explorer_slice.wgsl"), &code).unwrap();
     }
 
     let consumer_url = url.join("src/pixel_probe.fe").expect("pixel consumer URL");

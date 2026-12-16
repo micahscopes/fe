@@ -1012,12 +1012,36 @@ pub fn orbit_colour(_ count: u32) -> u32 {
 fn follow_packet<M: MulWide32, const TIGHT: bool>(_ delta: OrbitCenter<Magnitude>, _ steps: u32) -> u32
     uses (src: std::gpu::ReadBuffer<0,u32>)
 {
+    let (count,_,_) = advance_packet<M,TIGHT>(delta,0,steps,OrbitCenter<Magnitude>::zero(),words::zero<Magnitude>())
+    count
+}
+
+// State after start steps is relative to edge start-1, including when
+// start is exactly the reference length. Rebase only on the next step.
+#[cfg(target = "gpu")]
+fn advance_packet<M: MulWide32, const TIGHT: bool>(
+    _ delta: OrbitCenter<Magnitude>, _ start: u32, _ steps: u32,
+    _ saved: OrbitCenter<Magnitude>, _ error: Magnitude,
+) -> (u32,OrbitCenter<Magnitude>,Magnitude)
+    uses (src: std::gpu::ReadBuffer<0,u32>)
+{
     let zero = OrbitCenter<Magnitude>::zero()
     var previous = zero
     var shift = delta
-    var difference = zero
-    var radius = words::zero<Magnitude>()
-    var i: u32 = 0
+    var difference = saved
+    var radius = error
+    var i = start
+    if start > 0 {
+        let cursor = HEADER + STRIDE*(start as usize)
+        if cursor <= src.len() {
+            previous = Edge::take(cursor-STRIDE).center.fixed()
+        } else {
+            shift = match Header::take(0).anchor.fixed().plus(delta) {
+                Option::Some(value) => value,
+                Option::None => return (PENDING,zero,error),
+            }
+        }
+    }
     while i < steps {
         let at = HEADER + STRIDE*(i as usize)
         var point = zero
@@ -1033,11 +1057,11 @@ fn follow_packet<M: MulWide32, const TIGHT: bool>(_ delta: OrbitCenter<Magnitude
             let anchor = Header::take(0).anchor.fixed()
             shift = match anchor.plus(delta) {
                 Option::Some(value) => value,
-                Option::None => return PENDING,
+                Option::None => return (PENDING,zero,error),
             }
             difference = match previous.plus(difference) {
                 Option::Some(value) => value,
-                Option::None => return PENDING,
+                Option::None => return (PENDING,zero,error),
             }
             previous = zero
         }
@@ -1045,7 +1069,7 @@ fn follow_packet<M: MulWide32, const TIGHT: bool>(_ delta: OrbitCenter<Magnitude
             previous,point,defect,shift,difference,
         ) {
             Option::Some(result) => result,
-            Option::None => return PENDING,
+            Option::None => return (PENDING,zero,error),
         }
         let growth = if TIGHT {
             grow_disk<Magnitude,M>(norm_upper(center),radius,local)
@@ -1054,23 +1078,23 @@ fn follow_packet<M: MulWide32, const TIGHT: bool>(_ delta: OrbitCenter<Magnitude
         }
         radius = match growth {
             Option::Some(value) => value,
-            Option::None => return PENDING,
+            Option::None => return (PENDING,zero,error),
         }
         let classification = match classify_disk<Magnitude,M>(next,radius) {
             Option::Some(value) => value,
-            Option::None => return PENDING,
+            Option::None => return (PENDING,zero,error),
         }
         i += 1
         match classification {
-            Decision::Ambiguous => return PENDING,
-            Decision::Escape => return i,
+            Decision::Ambiguous => return (PENDING,zero,error),
+            Decision::Escape => return (i,zero,error),
             Decision::Continue => {
                 previous = point
                 difference = d
             }
         }
     }
-    0
+    (0,difference,radius)
 }
 
 #[cfg(target = "gpu")]
@@ -1205,6 +1229,10 @@ pub fn orbit_dispatch(_ operation: u32, _ pixels: u32) -> u32 uses (log: mut std
         pixel_pass(1, [0,1,2,3], groups)
         pixel_pass(2, [0,1,3,4], groups)
         return 2
+    }
+    if operation == 4 {
+        pixel_pass(0, [0,1,2,3], groups)
+        return 1
     }
     if operation == 3 {
         pixel_pass(0, [0,1,2], groups)
@@ -1373,6 +1401,88 @@ pub fn explorer_pixels() uses (
             im: grid_component(i/side,side,zoom,shift).negated(),
         }
         dst.store(lane as usize, follow_packet<LimbMul32,true>(delta.fixed(),steps))
+    }
+}
+
+// Two private banks. Counts occupy the first plane, so only that
+// plane returns to the host. The cursor and three exact magnitudes stay
+// on the device. Terminal decisions are absorbing.
+const BANK_WORDS: usize = 14
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn explorer_bank_words(_ count: u32) -> u32 {
+    if pixel_groups(count) == 0 { return 0 }
+    count * BANK_WORDS.downcast().unwrap()
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn explorer_stop(_ start: u32, _ budget: u32, _ limit: u32) -> u32 {
+    if start >= budget || budget > 8192 || limit == 0 { return 0 }
+    if limit >= budget-start { budget } else { start+limit }
+}
+
+#[cfg(target = "gpu")]
+pub fn explorer_slice() uses (
+    at: std::gpu::Invocation, src: std::gpu::ReadBuffer<0,u32>,
+    window: std::gpu::ReadBuffer<1,u32>, bank: std::gpu::ReadBuffer<2,u32>,
+    dst: mut std::gpu::WriteBuffer<3,u32>,
+) {
+    let frame = Geometry::take(0)
+    let side = frame.width
+    let steps = frame.budget
+    let zoom = frame.exponent
+    let shift = grid_shift(side,zoom)
+    assert(frame.height == side && steps > 0 && steps <= 8192)
+    assert(src.len() >= HEADER && (src.len()-HEADER)%STRIDE == 0)
+    assert((src.len()-HEADER)/STRIDE <= (steps as usize))
+    assert(window.len() == 4)
+    let first = window.load(0)
+    let count = window.load(1)
+    let start = window.load(2)
+    let stop = window.load(3)
+    assert(first < side*side && count > 0 && count <= side*side-first)
+    assert(start < stop && stop <= steps)
+    let n = count as usize
+    assert(bank.len() == BANK_WORDS*n)
+    let lane = at.global_x()
+    if lane >= count { return }
+    let k = lane as usize
+    let base = 2*n + 12*k
+    var re = words::zero<Magnitude>()
+    var im = re
+    var radius = re
+    if start > 0 {
+        assert(bank.load(n+k) == start)
+        let done = bank.load(k)
+        if done != 0 {
+            assert(done <= start || done == PENDING)
+            dst.store(k,done)
+            dst.store(n+k,stop)
+            return
+        }
+        for j in 0..COMPONENT_WORDS {
+            re = re.with_word(j,bank.load(base+j))
+            im = im.with_word(j,bank.load(base+4+j))
+            radius = radius.with_word(j,bank.load(base+8+j))
+        }
+    }
+    let i = first+lane
+    let delta = Complex {
+        re: grid_component(i%side,side,zoom,shift),
+        im: grid_component(i/side,side,zoom,shift).negated(),
+    }
+    let saved = OrbitCenter { re: Fixed { bits: re }, im: Fixed { bits: im } }
+    let (result,d,r) = advance_packet<LimbMul32,true>(delta.fixed(),start,stop,saved,radius)
+    dst.store(k,result)
+    dst.store(n+k,stop)
+    if result == 0 && stop < steps {
+        for j in 0..COMPONENT_WORDS {
+            dst.store(base+j,d.re.bits.at(j))
+            dst.store(base+4+j,d.im.bits.at(j))
+            dst.store(base+8+j,r.at(j))
+        }
     }
 }
 

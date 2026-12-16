@@ -9,7 +9,7 @@ import {wordBinding} from '../../webidl-catalog/word-binding.mjs'
 import {home,component,round,escape} from './home-oracle.mjs'
 const [dir,size='8',mode]=process.argv.slice(2)
 const side=Number(size)
-assert.ok(!mode||(['scale','depth'].includes(mode)&&side===2048))
+assert.ok(!mode||mode==='slice'||(['scale','depth','cadence'].includes(mode)&&side===2048))
 assert.ok(Number.isInteger(side)&&side>0&&(side<=64||side===2048)&&(side&(side-1))===0)
 const {budget,re,im,zoom,zoomBits}=await home(dir)
 const view=[side,budget,zoomBits,...component(round(re)),...component(round(im))]
@@ -29,7 +29,7 @@ const samples=ranges.map(([first,length])=>{
 const local=name=>readFileSync(new URL(name,import.meta.url),'utf8')
 const wasm=readFileSync(join(dir,'perturb_reference.wasm'))
 const manifest=JSON.parse(readFileSync(join(dir,'perturb_reference.manifest.json')))
-const code=readFileSync(join(dir,'explorer_pixels.wgsl'),'utf8')
+const code=readFileSync(join(dir,['slice','cadence'].includes(mode)?'explorer_slice.wgsl':'explorer_pixels.wgsl'),'utf8')
 console.log(`async()=>{
 ${local('../../shapes-const-probe/compact/gpu-host.js')}
 ${wordBinding(wasm,manifest,'explorer_frame',completion)}
@@ -39,6 +39,52 @@ const start=performance.now()
 const orbit=await openOrbit(Uint8Array.from(atob('${wasm.toString('base64')}'),c=>c.charCodeAt(0)),${JSON.stringify(code)})
 try{
     const ready=performance.now(),runs=[]
+    if(${mode==='cadence'}){
+        let baseline
+        for(const slice of [1856,128,64,32,32,64,128,1856]){
+            const times=[]
+            let last=performance.now()
+            const onSlice=()=>{
+                const now=performance.now()
+                times.push(now-last)
+                last=now
+            }
+            const {counts,dispatchMs,buildMs}=await orbit.explorer(view,Infinity,1n,()=>1n,{length:4096,slice,onSlice})
+            if(samples[0].expected.some((x,i)=>x!==counts[i])||times.length!==Math.ceil(view[1]/slice))
+                throw Error('incorrect slice plan')
+            baseline??=counts
+            if(counts.some((x,i)=>x!==baseline[i]))throw Error('changed count')
+            runs.push({slice,buildMs,dispatchMs,times,pending:counts.filter(x=>x===0xffffffff).length})
+        }
+        return runs
+    }
+    if(${mode==='slice'}){
+        for(const {first,length,expected} of samples){
+            for(const [cap,slice] of [[Infinity,1856],[Infinity,64],[64,64],[0,127],[63,64],[65,64]]){
+                const times=[]
+                let last=performance.now(),cursor=0
+                const onSlice=(a,b)=>{
+                    if(a!==cursor||b!==Math.min(a+slice,view[1]))throw Error('wrong checkpoint boundary')
+                    cursor=b
+                    const now=performance.now()
+                    times.push(now-last)
+                    last=now
+                }
+                const {counts,prefix,dispatchMs}=await orbit.explorer(view,cap,1n,()=>1n,{first,length,slice,onSlice})
+                if(cursor!==view[1]||counts.length!==length||prefix!==Math.min(cap,1286))
+                    throw Error('incomplete checkpoint sequence')
+                const bad=expected.findIndex((x,i)=>counts[i]!==x)
+                if(bad!==-1)throw Error('slice '+slice+' prefix '+prefix+' pixel '+(first+bad)+' got '+counts[bad]+' expected '+expected[bad])
+                runs.push({first,length,prefix,slice,dispatchMs,times})
+            }
+        }
+        let epoch=1n,acks=0
+        try{
+            await orbit.explorer(view,Infinity,epoch,()=>epoch,{limit:8,slice:64,onSlice:()=>{acks++;epoch++}})
+            throw Error('published stale checkpoint')
+        }catch(e){if(e.message!=='Superseded'||acks!==1)throw e}
+        return {vendor:orbit.vendor,architecture:orbit.architecture,view,acks,setup:ready-start,runs}
+    }
     if(${mode==='depth'}){
         const depths=[1,16,64,128,256,512,1024,1856]
         for(const steps of [...depths,...depths.reverse()]){
