@@ -55,6 +55,43 @@ for(const [entry,key] of Object.entries({saved_snapshot:'prefix@exposed',axis_pr
     assert.equal(start,16)
     console.log(entry,steps)
 }
+// Compare the Fe-rendered ports with the exported graph and traverse
+// both outgoing edges. The exhaustive check below validates the graph
+// itself against independently reconstructed shapes and dispatch traces.
+let frames=0
+for(const [key,{command,schedule}] of Object.entries(profiles)){
+    const follow=(cursor,event)=>{
+        log=[]
+        return fe.graph_event(command,schedule,cursor,event,0)>>>0
+    }
+    for(let d=0;d<16;d++) for(const i of [0,137,32767]){
+        const cursor=d*32768+i
+        const field=n=>fe.graph_word(command,schedule,d,i,n)>>>0
+        assert.equal(follow(cursor,21),cursor)
+        assert.equal(log[0],i)
+        const start=log.indexOf(0,1)+1
+        assert.ok(start>1)
+        const html=Buffer.from(log.slice(start)).toString()
+        const ports=[...html.matchAll(/class='port'><small>(\w+)<\/small><strong>(\d+)<\/strong><span>(?:&times; &omega;<sup>(\d+)<\/sup>)?/g)]
+        assert.deepEqual(ports.map(p=>p[1]),['Input','Input','Sum','Difference'])
+        assert.deepEqual(ports.map(p=>Number(p[2])),[0,1,2,3].map(field))
+        assert.deepEqual(ports.slice(0,2).map(p=>Number(p[3])),[4,5].map(field))
+        if(key==='prefix@exposed' && d===0)
+            assert.ok(html.includes(`Snapshot slots <strong>${field(2)}</strong> and <strong>${field(3)}</strong>`))
+        for(const side of [0,1]){
+            const slot=field(2+side)
+            const next=follow(cursor,18+side)
+            if(d===15) assert.equal(next,0xffffffff)
+            else {
+                assert.equal(next,(d+1)*32768+slot%32768)
+                assert.equal(follow(next,16+Math.floor(slot/32768)),cursor)
+            }
+        }
+        frames++
+    }
+}
+assert.equal(frames,480)
+console.log(frames,'rendered butterflies verified')
 for(let vector=0;vector<3;vector++){
     log=[]
     received=undefined

@@ -139,7 +139,21 @@ in the structure tests for an example up to `Bush<4>` (65,536 positions).
 
 The same generator accepts `RPow<Pair,3>`. The test `register_eight_law`
 checks all eight unit vectors and a ramp. The shape supplies the phases and destinations
-through `register_op`. The two operands of pair k are k and k + N/2.
+through [`structure::stage::butterfly`](../../ingots/structure/src/stage.fe).
+The two operands of pair k are k and k + N/2. The same record supplies
+both phase exponents and both destinations to the CPU evaluator, the
+register generator and [the interactive view](compact/src/graph_view.fe).
+The view computes only the selected node. It obtains physical placement
+separately from the selected launch plan.
+
+With a Wasm build and the JSON returned by `tracePreview`, run
+`node compact/check-launch.mjs MODULE.wasm TRACE.json --exhaustive`.
+It checks rendered labels and follows both output edges at three
+positions in every layer. It also checks all 19 exported fields at
+each position against independently reconstructed trees and the
+recorded dispatches. This compares logical wiring and dispatch
+metadata. It cannot inspect the instructions executed inside a GPU lane.
+
 `register_pair` omits unit weights and invokes the ordinary Fe pair FFT.
 `register_body` binds each pair once and names its two destinations
 in a CTFE table of projections. The generated sixteen-point body contains no loop
