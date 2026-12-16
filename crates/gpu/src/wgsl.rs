@@ -342,8 +342,17 @@ impl<'m> Printer<'m> {
         let code = FaultKind::IndexOutOfBounds.code();
         // Consecutive physical invocations span adjacent logical tiles.
         // Each tile retains its own fault word and 128-word scratch slice.
-        let words = 128 * tiles;
-        let threads = 64 * tiles;
+        let fixed = match (depth, table) {
+            (Some(d), Some(TableHeader::At(start))) => {
+                let plan = crate::dispatch::DigitDispatch::new(d, tiles, start)
+                    .expect("checked digit geometry");
+                out.insert_str(0, &plan.header());
+                Some(plan)
+            }
+            _ => None,
+        };
+        let words = fixed.map_or(128 * tiles, |p| p.words());
+        let threads = fixed.map_or(64 * tiles, |p| p.threads());
         let (failure_ty, failed, index, remap, group, offset) = if tiles == 1 {
             (
                 "atomic<u32>".to_string(),
@@ -373,7 +382,7 @@ impl<'m> Printer<'m> {
         let (binding, layout, args) = if let Some(depth) = depth {
             let stride = 1u32 << (depth - 7);
             let limit = depth - 7;
-            let groups = stride / tiles;
+            let groups = fixed.map_or(stride / tiles, |p| p.groups());
             (
                 "@group(0) @binding(2) var<storage, read> tile_params: array<u32>;",
                 format!(

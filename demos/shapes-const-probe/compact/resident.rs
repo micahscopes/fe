@@ -1,3 +1,5 @@
+#[path = "../../../crates/gpu/src/dispatch.rs"]
+mod dispatch;
 #[cfg(spv_probe)]
 mod spv_probe;
 // Native timing fixture for Fe-generated WGSL. Each pass gets its own fault word.
@@ -539,6 +541,7 @@ fn main() {
             // Only the Fe-selected schedule has specialized artifacts.
             // Keep the width-two reference on the original ABI.
             let mut split = Vec::new();
+            let mut launches = vec![None; steps.len()];
             if shared {
                 let mut begin = 0;
                 if use_variants {
@@ -553,12 +556,30 @@ fn main() {
                         _ => "shared22".to_string(),
                     };
                     let extended = use_variants && products & (1 << index) != 0;
-                    let pipeline = kernels.entry((file.clone(), extended)).or_insert_with(|| {
-                        compile(
-                            std::fs::read_to_string(format!("{dir}/{file}.wgsl")).unwrap(),
-                            extended,
-                        )
-                    });
+                    let source = std::fs::read_to_string(format!("{dir}/{file}.wgsl")).unwrap();
+                    if placed && use_variants && width == 7 {
+                        let plan = dispatch::DigitDispatch::new(n.ilog2(), tiles, begin).unwrap();
+                        let limits = d.limits();
+                        let groups = plan
+                            .check(
+                                &source,
+                                limits
+                                    .max_compute_invocations_per_workgroup
+                                    .min(limits.max_compute_workgroup_size_x),
+                                limits.max_compute_workgroups_per_dimension,
+                                limits.max_compute_workgroup_storage_size,
+                            )
+                            .expect("exchange launch contract");
+                        eprintln!(
+                            "checked {file} groups={groups} threads={} shared={}",
+                            plan.threads(),
+                            plan.shared_bytes()
+                        );
+                        launches[index] = Some(groups);
+                    }
+                    let pipeline = kernels
+                        .entry((file.clone(), extended))
+                        .or_insert_with(|| compile(source, extended));
                     split.push(pipeline.clone());
                     begin += width;
                 }
@@ -640,7 +661,9 @@ fn main() {
                 });
                 for i in 0..passes {
                     let width = steps[i as usize];
-                    let count = if width == 7 {
+                    let count = if let Some(groups) = launches[i as usize] {
+                        groups
+                    } else if width == 7 {
                         n / (128 * counts[i as usize])
                     } else {
                         n / (64 << width)

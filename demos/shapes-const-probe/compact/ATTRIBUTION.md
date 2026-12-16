@@ -737,3 +737,20 @@ geometry precede WGSL emission or inspection. The consumer chooses
 its return type. A future binary backend must implement the storage,
 barrier, fault and output semantics independently. This interface
 does not provide a direct SPIR-V emitter.
+
+### Cooperative dispatch contract
+
+The compiler and resident host share DigitDispatch for fixed-position
+exchanges. Regenerate the placed exports before running this host.
+The first line carries the depth, tiles, position, threads, groups
+and shared bytes. The host compares the requested layout and device
+limits before compiling that exchange. The shader still checks the
+runtime header. The record is a compatibility check for trusted
+artifacts, with no guarantee against edits to the shader body.
+
+On the RTX 5090 the Fe-selected 4M pass pair used 8192 groups of
+256 threads with 2064 shared bytes each. Both dense checks passed.
+As a negative control copy the exported directory, replace
+placed-4-0.wgsl with placed-4-9.wgsl, and repeat placed-auto fe.
+The width-two reference still runs. The selected program must stop
+with a stale exchange descriptor before launching its first exchange.

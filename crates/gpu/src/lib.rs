@@ -1,3 +1,4 @@
+pub mod dispatch;
 pub mod dump;
 pub mod exchange;
 pub mod gir;
