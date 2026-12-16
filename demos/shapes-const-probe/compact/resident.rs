@@ -386,8 +386,9 @@ fn main() {
             compile(std::fs::read_to_string(format!("{dir}/{file}.wgsl")).unwrap())
         });
         let split = shared.then(|| {
-            let load =
-                |name: &str| compile(std::fs::read_to_string(format!("{dir}/{name}.wgsl")).unwrap());
+            let load = |name: &str| {
+                compile(std::fs::read_to_string(format!("{dir}/{name}.wgsl")).unwrap())
+            };
             [load("shared22"), load(&format!("shared_tile{tiles}"))]
         });
         let radices = storage(20);

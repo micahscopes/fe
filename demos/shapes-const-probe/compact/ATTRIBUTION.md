@@ -331,3 +331,8 @@ The 0.53 µs difference from joined-4 is small. The slower host median
 does not support claiming an end-to-end improvement. Use shared-auto
 to read both the cover and the tile count from Fe setup on the 4M path.
 The native runner is an experiment. The browser ABI is unchanged.
+
+In a separate shared-auto run, Fe selected four tiles and widths
+7,2,7,2,4. Both the width-two reference and the selected schedule
+passed the dense check. The selected GPU median was 285.856 µs over
+ten timed trials after warmup.
