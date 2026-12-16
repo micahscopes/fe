@@ -279,3 +279,22 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
         return log
     } finally { device.destroy() }
 }
+
+// Collect the inputs to layout_report.py in small batches. Offset 10
+// measures all starts of the private widths, including the leading pair.
+async function calibrateLayouts(kernel, layouts, offset) {
+    if (![0,2,4,6,8,10].includes(offset)) throw Error('calibration offset')
+    const entries = {}
+    if (offset < 10) {
+        for (let start=offset;start<offset+2;start++) {
+            for (const key of ['cached','cached2','cached4'])
+                entries[key+'@s'+'1'.repeat(start)+'7'+'1'.repeat(9-start)]=kernel
+        }
+    } else {
+        for (const width of [1,2,4]) for (let i=0;i<width;i++)
+            entries['private@s'+'1'.repeat(i)+String(width).repeat(Math.floor((16-i)/width))+
+                '1'.repeat((16-i)%width)]=kernel
+    }
+    const r=await check(entries,65536,15,false,true,null,layouts)
+    return [r.vendor,r.architecture,r.samples.filter(s=>s.round).map(s=>[s.name,s.passNs,s.spanNs-s.ns])]
+}

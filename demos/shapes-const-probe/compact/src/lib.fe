@@ -249,22 +249,22 @@ fn digit_slots_match_composition() {
 // Measured pass times indexed by starting layer and depth (1, 2, 4).
 // Missing intervals are zero. See intervals.py for the independent oracle.
 const INTERVALS: [[u32; 3]; 16] = [
-    [21581, 49553, 149080],
-    [20338, 49653, 146655],
-    [20198, 47569, 153248],
-    [20298, 47870, 146054],
-    [20319, 47770, 140964],
-    [20258, 47990, 142147],
-    [20138, 47790, 143409],
-    [20438, 50836, 141125],
-    [22782, 50936, 143730],
-    [20398, 48531, 140304],
-    [20178, 47610, 142387],
-    [20278, 48470, 141806],
-    [20418, 47670, 141004],
-    [20318, 47570, 0],
-    [20398, 47570, 0],
-    [20318, 0, 0],
+    [22642, 23605, 142427],
+    [20759, 52018, 143189],
+    [20839, 50855, 141105],
+    [20759, 46728, 141586],
+    [20679, 46447, 134412],
+    [20679, 46407, 137618],
+    [20719, 45525, 135895],
+    [20558, 48732, 136657],
+    [23284, 49573, 137739],
+    [20759, 45485, 136336],
+    [20718, 45766, 134653],
+    [20719, 47088, 136496],
+    [20839, 45926, 135134],
+    [20679, 45124, 0],
+    [20678, 44684, 0],
+    [20639, 0, 0],
 ]
 
 // An observer names the output of a logical layer. The enclosing
@@ -276,16 +276,18 @@ const fn at_layer<const D: usize>(_ completed: usize, _ demand: Demand) -> [Dema
     ports
 }
 
-// AMD RDNA 3, WebGPU, medians of 15 cached seven-layer passes per start.
-// See digit_report.py for the independent reconstruction.
-const SEVEN: [u32; 10] = [
-    142707, 141706, 143630, 144912, 145352,
-    145112, 146555, 146675, 155411, 152967,
+// AMD RDNA 3 WebGPU. Rows use one, two and four tiles per group.
+// Columns are the start of a seven-layer pass. See layout_report.py.
+const TILE_COSTS: [[u32; 10]; 3] = [
+    [113614, 112571, 118382, 116539, 118703, 114575, 118302, 118061, 134613, 127399],
+    [115697, 118181, 120547, 119465, 119664, 119023, 119464, 118423, 124354, 118742],
+    [113934, 111529, 117260, 113292, 117260, 111409, 116618, 112572, 120025, 111328],
 ]
+const BROWSER_GAP: u32 = 22905
 
 // Little-endian tags 1, 2 and 3 select the profile's three candidates.
 // Every path covers exactly 16 layers. No tag may straddle the last layer.
-const fn packed_steps(_ boundary: u32, _ observers: [Demand; 16], _ cooperative: bool) -> NativePlan {
+const fn packed_steps(_ boundary: u32, _ observers: [Demand; 16], _ cooperative: bool, _ seven: [u32; 10]) -> NativePlan {
     let ports = together<16>(at_layer<16>(16, SNAPSHOT), observers)
     let readers = requirements<16>(ports, [false; 16], [0; 16])
     // For this profile two two-layer passes dominate each four-layer
@@ -298,7 +300,7 @@ const fn packed_steps(_ boundary: u32, _ observers: [Demand; 16], _ cooperative:
             if j <= 12 {
                 assert(costs[j][1] + boundary + costs[j+2][1] < costs[j][2])
             }
-            costs[j][2] = if j <= 9 { SEVEN[j] } else { 0 }
+            costs[j][2] = if j <= 9 { seven[j] } else { 0 }
             j += 1
         }
     }
@@ -632,28 +634,49 @@ const fn pack_cover<const D: usize>(_ path: [usize; D], _ wide: usize) -> u32 {
     result
 }
 
-const COOPERATIVE_PLAN: NativePlan = packed_steps(23642, [UNUSED; 16], true)
+// A single physical pipeline serves both reader contracts. Compare
+// layouts only after each contract has optimized its own legal cuts.
+struct BrowserChoice { tiles: u32, hidden: NativePlan, visible: NativePlan }
+const fn browser_choice(_ prices: [[u32; 10]; 3], _ limit: usize) -> BrowserChoice {
+    assert(limit >= 64)
+    var layout: usize = 0
+    var best: usize = 0
+    var cost: u64 = 0
+    while layout < 3 && (64 << layout) <= limit {
+        let a = packed_steps(BROWSER_GAP, [UNUSED; 16], true, prices[layout])
+        let b = packed_steps(BROWSER_GAP, at_layer<16>(1, SNAPSHOT), true, prices[layout])
+        let total = a.work+b.work
+        if layout == 0 || total < cost {
+            best = layout
+            cost = total
+        }
+        layout += 1
+    }
+    BrowserChoice {
+        tiles: if best == 0 { 1 } else if best == 1 { 2 } else { 4 },
+        hidden: packed_steps(BROWSER_GAP, [UNUSED; 16], true, prices[best]),
+        visible: packed_steps(BROWSER_GAP, at_layer<16>(1, SNAPSHOT), true, prices[best]),
+    }
+}
+const WEB_CHOICE: BrowserChoice = browser_choice(TILE_COSTS, 256)
+const WEB_TILES: u32 = WEB_CHOICE.tiles
+const COOPERATIVE_PLAN: NativePlan = WEB_CHOICE.hidden
 const COOPERATIVE: u32 = COOPERATIVE_PLAN.word
-const COOPERATIVE_EXPOSED_PLAN: NativePlan = packed_steps(23642, at_layer<16>(1, SNAPSHOT), true)
+const COOPERATIVE_EXPOSED_PLAN: NativePlan = WEB_CHOICE.visible
 const COOPERATIVE_EXPOSED: u32 = COOPERATIVE_EXPOSED_PLAN.word
 static_assert((COOPERATIVE_EXPOSED & 3) == 1 && COOPERATIVE_EXPOSED != COOPERATIVE)
-// The two browser paths share one compiled cooperative pipeline.
-// Sum their median pass times on RDNA 3. Reject stale path prices.
-const WEB_TILES: u32 = if COOPERATIVE_EXPOSED == 245 {
-    tile_count(COOPERATIVE, 47, 256, [564680, 563458, 544964, 0])
-} else { 1 }
 
 #[cfg(target = "wasm")]
 #[unsafe(export)]
 pub fn web_tiles() -> u32 { WEB_TILES }
 
-const MEASURED_PLAN: NativePlan = packed_steps(23642, [UNUSED; 16], false)
+const MEASURED_PLAN: NativePlan = packed_steps(BROWSER_GAP, [UNUSED; 16], false, [0; 10])
 const MEASURED: u32 = MEASURED_PLAN.word
-const EXPOSED_PLAN: NativePlan = packed_steps(23642, at_layer<16>(1, SNAPSHOT), false)
+const EXPOSED_PLAN: NativePlan = packed_steps(BROWSER_GAP, at_layer<16>(1, SNAPSHOT), false, [0; 10])
 const EXPOSED: u32 = EXPOSED_PLAN.word
 static_assert((EXPOSED & 3) == 1 && EXPOSED != MEASURED)
 // A hypothetical lower boundary cost for a sensitivity test only.
-const SENSITIVITY_PLAN: NativePlan = packed_steps(7500, [UNUSED; 16], false)
+const SENSITIVITY_PLAN: NativePlan = packed_steps(7500, [UNUSED; 16], false, [0; 10])
 const SENSITIVITY: u32 = SENSITIVITY_PLAN.word
 
 // The optional table is produced once by the same Fe entry. Its first word
@@ -1377,10 +1400,10 @@ fn measured_certificates() {
     for i in 0..16 {
         var readers = [COPYABLE; 16]
         readers[i] = REQUIRED
-        check_certificate(readers, 23642)
+        check_certificate(readers, BROWSER_GAP)
         check_certificate(readers, 7500)
     }
-    check_certificate([HIDDEN; 16], 23642)
+    check_certificate([HIDDEN; 16], BROWSER_GAP)
     check_certificate([REQUIRED; 16], 0xffffffff)
 }
 

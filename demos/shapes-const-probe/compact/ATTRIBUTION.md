@@ -219,3 +219,44 @@ the workgroup. The separate RTX replay retains one tile. The Lean
 launch certificates verify the physical extents and optimality under
 the recorded interval prices. The layout selection is a subsequent
 measurement on the chosen paths, with no claim of joint optimality.
+
+## Joint choice of browser layout and pass boundaries
+
+The earlier two-step choice is superseded by a nested Fe CTFE search.
+For each of three layouts Fe solves two independent shortest-path
+problems, one with a required publication after layer one. It chooses
+the layout minimizing the sum for one run of each profile. Each
+nonfinal edge pays a 22,905 ns gap. The terminal layer, observer and
+capability constraints apply before pricing. This model assumes a
+shared pipeline and equal profile weights.
+
+| Tiles | Private path | Snapshot path | Combined modeled ns |
+| --- | --- | --- | ---: |
+| 1 | 277 | 1717 | 669807 |
+| 2 | 277 | 1177 | 660109 |
+| 4 | 277 | 1717 | 635501 |
+
+The independent enumeration includes 5,593 ordinary and 3,152 snapshot
+covers per layout, including the width-four candidates pruned by Fe.
+BrowserPlans.lean checks both actual launch traces and the lower bounds
+for competing paths at all three layouts under the recorded prices.
+The theorem concerns modeled work. Real GPU performance requires a run.
+
+For the paired comparison, use check.js with four entries mapped to
+b65536.wgsl in this order, then in reverse order. Use cached4@measured,
+cached4@s772, cached4@exposed and cached4@s1177@exposed. Pass 65536,
+36, false, true, null and {cached4}. The explicit paths are the previous
+schedules. The exposed suffix requests a full first-layer snapshot check.
+Round zero is excluded and the order rotates each round. The following
+are medians across 72 held-out runs per schedule on AMD RDNA 3 WebGPU.
+
+| Widths | Compute µs | GPU span µs | Host ms |
+| --- | ---: | ---: | ---: |
+| 772 | 272.692 | 327.415 | 3.4 |
+| 277 | 252.134 | 293.231 | 3.5 |
+| 1177 | 271.771 | 352.562 | 3.5 |
+| 1717 | 269.546 | 350.538 | 3.4 |
+
+The ordinary schedule gains 10.4% in GPU span. Placing the pair first
+uses the specialized four-point implementation. The snapshot gain is
+only 0.6%. There is no consistent improvement in host latency.

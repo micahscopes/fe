@@ -141,13 +141,14 @@ one-based candidate index. The browser consumes the cuts computed by Fe.
 
 Run the full GPU shapes_matrix test with FE_GPU_OUT_DIR set. On a secure
 WebGPU page with timestamp queries, load check.js. Supply the emitted
-b65536.wgsl, digit.wgsl and cached.wgsl as base, digit and cached strings.
+b65536.wgsl, digit.wgsl, cached.wgsl, cached2.wgsl and cached4.wgsl
+as base, digit, cached, cached2 and cached4 strings.
 
 ```js
-const programs = {"b65536@measured":base, "digit@measured":base, "cached@measured":base}
-const correctness = await check({...programs, "cached@exposed":base,
-    "digit@exposed":base, "b65536@exposed":base}, 65536, 2, false, true, null, {digit,cached})
-const timing = await check(programs, 65536, 42, false, true, null, {digit,cached})
+const programs = {"b65536@measured":base, "digit@measured":base, "cached4@measured":base}
+const correctness = await check({...programs, "cached4@exposed":base,
+    "digit@exposed":base, "b65536@exposed":base}, 65536, 2, false, true, null, {digit,cached4})
+const timing = await check(programs, 65536, 42, false, true, null, {digit,cached4})
 ```
 
 Save each returned object as JSON and run `python3 digit_report.py receipt.json`.
@@ -160,17 +161,15 @@ baseline variants read the same Fe-generated table format. Only the cached
 lane declares ReadBuffer<2, u32>. The backend refuses invocation access,
 writes and other slots for this lane.
 
-To remeasure the seven-layer fixture run the following separately for
-offsets 0 and 5. Save as cal7-0.json and cal7-5.json. A second argument
-to digit_report.py names their directory and checks that the medians
+Collect the current interval fixture with
+`await calibrateLayouts(base,{cached,cached2,cached4},offset)` for
+offsets 0, 2, 4, 6, 8 and 10. Save the results as tilecal0.json
+through tilecal10.json using those even suffixes. Run
+`python3 layout_report.py DIRECTORY` to reconstruct the private and
+cooperative prices and the median gap. A second argument to
+digit_report.py names that directory and checks that the medians
 reproduce the embedded fixture. New runs will vary with device and load.
-
-```js
-const trials = {}
-for (let i = offset; i < offset + 5; ++i)
-    trials["cached@s" + "1".repeat(i) + "7" + "1".repeat(9-i)] = base
-await check(trials, 65536, 15, false, true, null, {cached})
-```
+See ATTRIBUTION.md for the joint choice and its held-out comparison.
 
 ### Comparing cooperative Vulkan with native CUDA
 

@@ -45,7 +45,8 @@ const checkPreview = async html=>{
  if(!submit.defaultPrevented)throw Error('form navigation')
  buttons()[0].click()
  if(doc.querySelectorAll('.port:disabled').length!==2)throw Error('source')
- if(replay){
+ const leading=row.cells[1].textContent.startsWith('2 + ')
+ if(leading){
   const slots=[16383,32767,32766,32767]
   for(const j of [0,2,3,1]){
    el('.pairs button[data-event="'+(24+j)+'"]').click()
@@ -59,7 +60,7 @@ const checkPreview = async html=>{
  }
  buttons()[2].click()
  if(el('.registers'))throw Error('unexpected register schedule')
- if(replay || opt.value==='b65536@measured'){
+ if(leading){
   el('.inspect').click()
   if(doc.activeElement!==el('.pairs [aria-pressed=true]'))throw Error('register focus')
  }else if(el('.inspect'))throw Error('wrong kernel link')
@@ -107,8 +108,9 @@ async function checkRefusal(html){
         ['duplicate','const slots=[group,flags[id]]','words.splice(-1,0,3,extent);const slots=[group,flags[id]]',0,'Invalid dispatch'],
         ['missing','const slots=[group,flags[id]]','words.splice(-3,2);const slots=[group,flags[id]]',0,'Unfinished pass'],
         ['slot','const slots=[group,flags[id]]','words[4]=1;const slots=[group,flags[id]]',0,'Invalid group'],
-        ['status','tile_out[tile_dest] = a;', 'atomicStore(&status.code, 50u); tile_out[tile_dest] = a;',2],
-        ['guard','tile_out[tile_dest] = a;', 'if tile_dest == 0u { tile_out[65536u] = 0u; } tile_out[tile_dest] = a;',2],
+        // Setup and the leading private pair precede the first tile.
+        ['status','tile_out[tile_dest] = a;', 'atomicStore(&status.code, 50u); tile_out[tile_dest] = a;',3],
+        ['guard','tile_out[tile_dest] = a;', 'if tile_dest == 0u { tile_out[65536u] = 0u; } tile_out[tile_dest] = a;',3],
         ['stale','schedule=previous.value','schedule=previous.value^1',1]
     ]
     const results=[]

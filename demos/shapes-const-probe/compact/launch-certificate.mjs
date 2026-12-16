@@ -9,9 +9,10 @@ const bytes=readFileSync(file), raw=readFileSync(receipt)
 const source=readFileSync(new URL('src/lib.fe',import.meta.url),'utf8')
 const hash=data=>createHash('sha256').update(data).digest('hex')
 const rows=name=>JSON.parse(source.split('const '+name+':')[1].split('=')[1].split('\n]')[0].replace(/,\s*$/,'')+']')
-const regular=rows('INTERVALS'), tiles=rows('SEVEN')
+const regular=rows('INTERVALS'), layouts=rows('TILE_COSTS')
 assert.equal(regular.length,16)
-assert.equal(tiles.length,10)
+const gapNs=Number(source.match(/const BROWSER_GAP: u32 = ([0-9]+)/)[1])
+assert.deepEqual(layouts.map(row=>row.length),[10,10,10])
 const {setup,traces}=JSON.parse(raw)
 let log=[]
 const {instance:{exports:fe}}=await WebAssembly.instantiate(bytes,{env:{
@@ -216,10 +217,11 @@ for(const [entry,name] of Object.entries({cached_private:'cached@measured',cache
     drive(end,schedule,reject,[],50)
     drive(end+2,schedule,reject,[])
     const visible=name.endsWith('@exposed'), cached=name.startsWith('cached@')
-    assert.equal(fe.web_tiles(),4)
+    const tiles=layouts[Math.log2(fe.web_tiles())]
+    assert(tiles)
     const replay=entry==="rtx_replay"
     const costs=replay?outgoing("B"):regular.map((row,i)=>[...row,cached?(tiles[i]??0):0])
-    const gap=replay?0:23642
+    const gap=replay?0:gapNs
     const v=lowerBounds(costs,gap,visible)
     log=[]
     assert.equal(fe.draw_graph(command,schedule,8,137),0)
@@ -257,4 +259,30 @@ example : lower prices ${lean(wrong)} = false := by decide +kernel
 #print axioms checked
 #print axioms best
 end ${entry}`)
+}
+
+// Each alternative must use one common physical layout. Give Lean
+// lower bounds for both independently chosen paths at that layout.
+const chosen=layouts[Math.log2(fe.web_tiles())]
+const costsFor=row=>regular.map((p,i)=>[...p,row[i]??0])
+const [a,b]=[false,true].map(vis=>lowerBounds(costsFor(chosen),gapNs,vis)[0])
+for(const [i,row] of layouts.entries()){
+    const costs=costsFor(row)
+    const [u,v]=[false,true].map(vis=>lowerBounds(costs,gapNs,vis))
+    console.log(`namespace layout${2**i}
+def hidden : Profile := ⟨${lean(costs)}, ${gapNs}, false, ${2**i}⟩
+def visible : Profile := ⟨${lean(costs)}, ${gapNs}, true, ${2**i}⟩
+def h : List Nat := ${lean(u)}
+def v : List Nat := ${lean(v)}
+theorem joint (x y : Nat) (px : Path (edge hidden) 0 16 x)
+    (py : Path (edge visible) 0 16 y) :
+    Path (edge cached_private.prices) 0 16 ${a} ∧
+    Path (edge cached_visible.prices) 0 16 ${b} ∧ ${a} + ${b} ≤ x + y := by
+  have hx : lower hidden h = true := by decide +kernel
+  have hy : lower visible v = true := by decide +kernel
+  exact ⟨cached_private.best.1, cached_visible.best.1,
+    Nat.le_trans (show ${a} + ${b} ≤ value h 0 + value v 0 by decide +kernel)
+      (Nat.add_le_add (alternative hx rfl px) (alternative hy rfl py))⟩
+#print axioms joint
+end layout${2**i}`)
 }
