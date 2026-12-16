@@ -19,10 +19,14 @@ def cuda(tag):
 
 
 def vk(tag):
-    info, options, *rows = lines(tag)
-    assert "backend: Vulkan" in info
-    varied = tag == "varied" or tag.startswith("pair-")
-    assert options == f"poll={str(tag!='wait').lower()} ones={str(not varied).lower()}"
+    varied = tag == "varied" or tag.startswith(("pair-", "triple-"))
+    if tag.endswith("-nv"):
+        info, *rows = lines(tag)
+        assert info.startswith("CUDA ")
+    else:
+        info, options, *rows = lines(tag)
+        assert "backend: Vulkan" in info
+        assert options == f"poll={str(tag!='wait').lower()} ones={str(not varied).lower()}"
     names = setup if tag == "varied" else ["axes@measured", "grid@measured"]
     values = {key: [] for key in names}
     checked = set()
@@ -48,17 +52,24 @@ def report(label, samples):
 
 
 print("variant                         n    gpu_us    host_us")
-if "--paired" in argv:
+triple = "--three-way" in argv
+if "--paired" in argv or triple:
     groups = {"sppark": [], "axes@measured": [], "grid@measured": []}
-    for i in range(1, 5):
-        tag = f"pair-{i}"
+    if triple:
+        groups = {"sppark": []}
+    for i in range(1, 7 if triple else 5):
+        tag = f"triple-{i}" if triple else f"pair-{i}"
         rows = [x.split() for x in lines(tag+"-cuda")]
         assert all(x[:2] == ["65536", "NN"] for x in rows)
         assert [int(x[2]) for x in rows] == list(range(-2, 22))
         timings = [(float(x[3])*1000, float(x[4])*1000) for x in rows[3:]]
-        for key, samples in {"sppark": timings, **vk(tag+"-vk")}.items():
+        results = {"sppark": timings}
+        for backend in (["vk", "nv"] if triple else ["vk"]):
+            for name, values in vk(tag+"-"+backend).items():
+                results[backend+" "+name if triple else name] = values
+        for key, samples in results.items():
             report(f"{i} {key}", samples)
-            groups[key].extend(samples)
+            groups.setdefault(key, []).extend(samples)
     for key, samples in groups.items():
         report("combined "+key, samples)
     raise SystemExit

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run two orders of each Vulkan schedule on either side of the CUDA control.
+# Balance backend order and alternate the order of the two Fe schedules.
 set -eu
 root=$1
 logs=$2
@@ -10,20 +10,34 @@ for i in 0 1 2; do
     cmp "$axes/input$i" "$grid/input$i"
     cmp <(tail -c 262144 "$axes/cuts$i") <(tail -c 262144 "$grid/cuts$i")
 done
-for i in 1 2 3 4; do
-    case "$i" in
-        1|4) order="cuda vk" ;;
-        2|3) order="vk cuda" ;;
-    esac
+if [[ ${3:-} == --three-way ]]; then
+    orders=("cuda vk nv" "nv vk cuda" "vk nv cuda" "cuda nv vk" "nv cuda vk" "vk cuda nv")
+    name=triple
+elif [[ $# == 2 ]]; then
+    orders=("cuda vk" "vk cuda" "vk cuda" "cuda vk")
+    name=pair
+else
+    exit 2
+fi
+for index in "${!orders[@]}"; do
+    i=$((index+1))
+    order=${orders[index]}
     for target in $order; do
         if [[ "$target" == cuda ]]; then
             args=("$root/paired-cuda" "$axes")
-        elif (( i % 2 )); then
-            args=("$root/vulkan" --poll "$axes" "$grid")
         else
-            args=("$root/vulkan" --poll "$grid" "$axes")
+            if [[ "$target" == nv ]]; then
+                args=("$root/replay-cuda" "$root")
+            else
+                args=("$root/vulkan" --poll)
+            fi
+            if (( i % 2 )); then
+                args+=("$axes" "$grid")
+            else
+                args+=("$grid" "$axes")
+            fi
         fi
-        base="$logs/sona-vulkan-pair-$i-$target"
+        base="$logs/sona-vulkan-$name-$i-$target"
         gpu-run --timeout 100 "${args[@]}" > "$base.log" 2> "$base.err" || { cat "$base.err" >&2; exit 1; }
         head -1 "$base.log"
     done

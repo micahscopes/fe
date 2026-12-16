@@ -322,3 +322,52 @@ The 8 + 8 device median ranged from 8.352 to 8.416 µs across rounds,
 and sppark from 9.344 to 9.888 µs. Both Vulkan variants had higher
 combined median host time than sppark. Device clocks were unlocked.
 These measurements apply to this size, card, harness and library revision.
+
+### Sonatina CUDA replay
+
+Sonatina 7bc587a8 adds LLVM NVPTX emission for cooperative pair passes.
+The same Fe butterfly, validated physical region, schedule and publication
+mask feed all three targets. The CUDA path accepts straight-line arithmetic
+on unsigned words and records. Only the generated kernel can touch buffers
+or synchronize. The C++ driver is a measurement harness.
+
+After preparing the ten Vulkan fixture directories and paired-cuda above,
+put LLVM 21.1.8 and CUDA 13.1 tools on PATH and set CUDA_HOME to the toolkit.
+This configuration emits PTX for sm_90 and assembles for sm_120.
+
+```sh
+node build-cuda.mjs "$OUT" "$EMIT_PASS" "$OUT/vk"
+g++ -std=c++20 -O3 -Wall -Wextra -Werror -I"$CUDA_HOME/include" replay-cuda.cpp -ldl -o "$OUT/replay-cuda"
+gpu-run --timeout 100 "$OUT/replay-cuda" "$OUT" "$OUT"/vk/*
+gpu-run --timeout 100 "$OUT/replay-cuda" "$OUT" --lift "$OUT"/vk/*
+bash compare-vulkan.sh "$OUT" "$LOGS" --three-way
+python3 vulkan-report.py "$LOGS" --three-way
+```
+
+All 34 kernels passed LLVM verification and the PTX launch and barrier
+checks. The driver checks the three vectors at every diagnostic cut and
+every scheduled publication, with a surplus block and an output guard.
+The second invocation adds one or two moduli to selected inputs and
+factors where representable, then checks against the unchanged answers.
+Every timed transform also checks the final spectrum outside the timer.
+
+Six rounds cover all backend orders. The table gives medians over 126
+samples per variant on the same shared RTX 5090. CUDA driver events
+bracket the launches. Host time includes synchronous copies in both
+directions with the factor table resident. Setup and compilation are
+excluded. Host timings varied significantly across rounds.
+
+| Forward BabyBear, 65,536 | GPU µs | Upload through readback µs |
+| --- | ---: | ---: |
+| Sonatina Vulkan 8 + 8 | 8.384 | 167.835 |
+| Sonatina Vulkan 10 + 6 | 10.528 | 136.917 |
+| Upstream sppark NN | 9.792 | 128.832 |
+| Sonatina CUDA 10 + 6 | 13.296 | 136.997 |
+| Sonatina CUDA 8 + 8 | 13.536 | 133.851 |
+
+An experimental replacement for unsigned remainder selected the largest
+multiple of d below or equal to x from 0, d, 2d when UINT32_MAX / d = 2.
+Run `lean -DautoImplicit=false -DwarningAsError=true Reduction.lean` to
+check the arithmetic lemma. It covers the identity and subtraction bounds
+only. The CUDA medians changed to 13.264 and 13.440 µs respectively,
+within round variation. The emitter retains LLVM urem.
