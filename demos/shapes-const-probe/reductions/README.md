@@ -58,5 +58,14 @@ Run `fe test --backend native forward_count.fe`. On f12fe425a6 the
 forwarder calls first before invoking a callback. The checker rejects
 the forwarded bound with 8-0093. Replacing `scoped(|| quote stmts { return })`
 with `quote stmts { return }` passes. The callback captures nothing.
-In the register generator this prevented forwarding the nonempty group
-requirement, so bind_locals checks it with an assertion at CTFE.
+
+The closure and its enclosing function share typed expression tables.
+The checker now looks up the enclosing declaration when discharging
+those calls for a closure. The example passes. Removing the bound or
+weakening it to `M >= 0` still gives 8-0093.
+
+A separate case remains. In `first([3; M/2])` the parameter of
+`first` becomes a computed constant. The caller's `where M/2 > 0`
+does not match it syntactically after substitution. The register
+generator names this quantity with a defaulted parameter and checks
+both positivity and exact coverage.

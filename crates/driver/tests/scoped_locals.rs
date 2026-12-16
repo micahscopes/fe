@@ -29,6 +29,10 @@ fn setup(body: &str) -> (DriverDataBase, File) {
     let source = format!(
         "{SUPPORT}\nimpl Generate for Generator {{\nconst fn generate() -> Code<Item> {{\n{body}\n}}\n}}\npub mod result with (Generator)"
     );
+    source_file(source)
+}
+
+fn source_file(source: String) -> (DriverDataBase, File) {
     let (_, errors) = parser::parse_source_file(&source, parser::RecoveryMode::Recover);
     assert!(errors.is_empty(), "{errors:?}\n{source}");
     let mut db = DriverDataBase::default();
@@ -223,4 +227,49 @@ fn local_group_checks_each_declaration_and_its_visibility() {
         let report = error.located(&db);
         assert!(report.contains(expected), "{report}");
     }
+}
+
+#[test]
+fn scoped_local_callback_preserves_only_declared_const_requirements() {
+    let source = r#"
+use core::meta::{Code, Generate, Item, Stmts}
+const fn first<const N: usize>(_ xs: [u32; N]) -> u32 where N > 0 { xs[0] }
+const fn scoped<F: Fn() -> Code<Stmts>>(_ body: F) -> Code<Stmts> uses F::E { body() }
+const fn forward<const M: usize>(_ xs: [u32; M]) -> Code<Stmts> where M > 0 {
+    assert(first<M>(xs) == 3)
+    scoped(|| quote stmts { return })
+}
+struct Probe {}
+impl Generate for Probe {
+    const fn generate() -> Code<Item> {
+        let body = forward<2>([3,7])
+        quote { pub fn check() { ${..body} } }
+    }
+}
+pub mod result with (Probe)
+"#;
+    let (mut db, file) = source_file(source.to_owned());
+    assert!(prepare_file(&mut db, file).unwrap_or_else(|err| panic!("{}", err.located(&db))));
+    for bound in ["", "where M >= 0"] {
+        let (mut db, file) = source_file(source.replace("where M > 0", bound));
+        let error = prepare_file(&mut db, file).expect_err("missing premise was accepted");
+        let report = error.located(&db);
+        assert!(report.contains("no matching const requirement"), "{report}");
+    }
+}
+
+#[test]
+fn local_group_rejects_zero_at_the_call_site() {
+    let (mut db, file) = setup(
+        r#"
+let body = bind_locals([ident_of([120]); 0], |xs| quote stmts { return })
+quote { pub fn attempt() { ${..body} } }
+"#,
+    );
+    let error = prepare_file(&mut db, file).expect_err("empty group was published");
+    let report = error.located(&db);
+    assert!(
+        report.contains("condition evaluated to `false`"),
+        "{report}"
+    );
 }

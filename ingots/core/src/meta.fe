@@ -141,8 +141,7 @@ pub const fn bind_local<F: Fn(ParamBinding) -> Code<Stmts>>(
 pub const fn bind_locals<const N: usize, F: Fn([ParamBinding; N]) -> Code<Stmts>>(
     _ labels: [Ident; N],
     _ body: F,
-) -> Code<Stmts> uses F::E {
-    ingot::assert(N > 0)
+) -> Code<Stmts> uses F::E where N > 0 {
     let first = open_local_binding(labels[0])
     var locals = [ParamBinding { pat: first, expr: scoped_binding_expr(first) }; N]
     var i: usize = 1

@@ -4170,16 +4170,16 @@ const fn register_pair<const N: usize>(
 // Each layer introduces one hygienic local per independent pair. Only
 // the references cross the layer boundary. None of these CTFE tables
 // become arrays in the generated program.
-const fn register_body<const N: usize, const D: usize>(
+const fn register_body<const N: usize, const D: usize, const Pairs: usize = { N/2 }>(
     _ layers: [Layer;D], _ factors: [Code<Expr>;N], _ step: usize,
     _ src: [Code<Expr>;N], _ saved: [Code<Expr>;N], _ copy: bool,
-) -> Code<Stmts> {
-    assert(N > 0 && N%2 == 0 && step < D)
-    bind_locals([ident_of(b"butterfly");N/2], |pairs| {
+) -> Code<Stmts> where Pairs > 0, 2*Pairs == N {
+    assert(step < D)
+    bind_locals([ident_of(b"butterfly");Pairs], |pairs| {
         var declarations = core::meta::empty<Stmts>()
         var next = src
         var i: usize = 0
-        while i < N/2 {
+        while i < Pairs {
             let op = register_op(layers[step],i)
             let pair = register_pair<N>(op,src,factors)
             let pattern = pairs[i].pattern()
@@ -4191,7 +4191,7 @@ const fn register_body<const N: usize, const D: usize>(
         }
         let snapshot = if step == 0 && copy { next } else { saved }
         let tail = if step+1 < D {
-            register_body<N,D>(layers,factors,step+1,next,snapshot,copy)
+            register_body<N,D,Pairs>(layers,factors,step+1,next,snapshot,copy)
         } else {
             register_result<N>(next,snapshot,copy)
         }

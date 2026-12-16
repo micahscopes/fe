@@ -141,6 +141,9 @@ over stages or pairs. The input conversion and power table are separate.
 The four-value digit used inside the 65,536-point GPU program has the
 same generator. `core::meta::bind_locals` supplies one fresh variable
 per butterfly in a single callback, even when all labels are identical.
+The pair count defaults to `N/2`. Its two conditions, `Pairs > 0` and
+`2*Pairs == N`, require a nonempty layer with exactly two slots per
+butterfly. The first condition also satisfies the binder's requirement.
 A request for the first layer keeps its references alongside the final
 values. The GPU test checks that no temporary arrays remain in the
 sixteen-point body. See [the depth reduction](reductions/README.md).

@@ -494,6 +494,12 @@ fn requirement_premise_owner<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
 ) -> Option<GenericParamOwner<'db>> {
+    // A closure's typed tables still contain the enclosing body's calls.
+    // Discharge them under the same lexical premises as inline inference.
+    let owner = match owner {
+        BodyOwner::Closure { def, .. } => BodyOwner::closure_parent(db, def)?,
+        other => other,
+    };
     if !matches!(
         owner,
         BodyOwner::Func(_, _) | BodyOwner::AnonConstBody { .. }
