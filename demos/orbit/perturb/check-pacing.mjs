@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs'
 import assert from 'node:assert/strict'
 const [file,target,subdivisions]=process.argv.slice(2)
 const {instance:{exports:camera}}=await WebAssembly.instantiate(readFileSync(file),{
-    env:{__fe_revert(){throw Error('camera trap')}},
+    env:{sys_wasm_log_u64(){throw Error('Unexpected animation command')},__fe_revert(){throw Error('camera trap')}},
 })
 const t=BigInt(target),pieces=Number(subdivisions)
 const times=[1n,t/2n-1n,t/2n,t/2n+1n,t-1n,t,t+1n,2n*t-1n,2n*t,2n*t+1n,2n**64n-1n]

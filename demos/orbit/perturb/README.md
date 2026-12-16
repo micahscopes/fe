@@ -71,3 +71,24 @@ The extra workgroup exercises the shaders' bounds checks. Empty or
 oversized launches and unknown operations must emit no commands.
 
 Run `node check-pacing.mjs <path-to-orbit_camera.wasm> 150000 8` here to check the shipped row controller across timer boundaries. Its target applies to subsequent bands. The first full band and coarse preview can exceed it.
+
+### Animation clock
+
+Keep orbit_camera.manifest.json next to orbit_camera.wasm. Build the page
+as above. The camera ingot uses the checked-in Window projection documented
+in ../../webidl-catalog/README.md. It decides when to request, cancel or
+retry a callback. The adapter retains the handle, delivers whole milliseconds
+and releases a pending waiter when a newer view supersedes it.
+
+Run `node check-animation.mjs DIR` here against the built camera. The
+controlled provider exercises a zero handle, handle reuse, full-width
+epochs, delayed and duplicate replies, rejection and invalid clocks.
+Use `await checkEpochs(html,'callback')` in the browser to reset after
+registration and before delivery. Compare its image digest to the two
+GPU interruption cases above.
+
+`await checkFadeSamples(html)` supplies controlled timestamps while using
+the real camera, GPU and canvas. It checks every intermediate RGBA byte
+against the two shader endpoints. Canvas readback differences are recorded
+separately. A real display that delivers callbacks more than 160 ms apart
+can show just the two endpoints. This control does not measure frame rate.

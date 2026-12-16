@@ -170,3 +170,21 @@ retains the epoch counter, readiness and pending tuples between calls. The typed
 `PresentationPolicy` owns those values when used directly in Fe.
 
 Run `fe test --backend wasm demos/orbit/fe/orbit_camera`.
+
+## Frame callback ownership
+
+The Wasm module now imports `env.sys_wasm_log_u64` for animation commands.
+Only `orbit_watch_frame(active, owner, registered, handle)` emits commands.
+A current owner without a registration emits a request carrying the
+owner's 64-bit epoch. An obsolete owner with a registration emits a
+cancellation carrying the browser handle. The other two cases emit
+nothing. Zero is a valid handle. Epoch zero is inactive.
+
+`orbit_tick(active, owner, begun, start, last, now)` takes whole
+milliseconds. Code 0 retires an obsolete delivery, 1 requests another
+tick, and 2 through 257 encode an accepted sample plus two. The typed
+presentation policy and this boundary share the clock rules. Equal and
+backward timestamps leave the previous accepted sample unchanged.
+A frame registration can complete once even if the browser reuses its
+handle. The adapter keeps the callback identity separate from the
+handle and the owner epoch.

@@ -1,3 +1,4 @@
+import {animationBinding} from '../../webidl-catalog/animation.mjs'
 import {completion} from './reply.mjs'
 import {wordBinding} from '../../webidl-catalog/word-binding.mjs'
 import {readFileSync} from 'node:fs'
@@ -15,10 +16,14 @@ ${wordBinding(bytes,manifest,'orbit_frame',completion)}
 ${local('frame.js')}
 const orbit=await openOrbit(Uint8Array.from(atob('${wasm}'),c=>c.charCodeAt(0)),${JSON.stringify(shader)},${JSON.stringify(preview)})`
 if(process.argv[3]==='page') {
-    const camera=readFileSync(join(dir,'orbit_camera.wasm')).toString('base64')
-    const load=`const {instance:{exports:camera}}=await WebAssembly.instantiate(
+    const module=readFileSync(join(dir,'orbit_camera.wasm'))
+    const binding=animationBinding(module,JSON.parse(readFileSync(join(dir,'orbit_camera.manifest.json'))))
+    const camera=module.toString('base64')
+    const load=`${binding}
+    const clock=animationPort(window,()=>camera,()=>revision)
+    const {instance:{exports:camera}}=await WebAssembly.instantiate(
         Uint8Array.from(atob('${camera}'),c=>c.charCodeAt(0)),
-        {env:{__fe_revert(){throw Error('Fe camera rejected the request')}}})
+        {env:{...clock.imports,__fe_revert(){throw Error('Fe camera rejected the request')}}})
 ${start}`
     console.log(local('page.html').replace('/* LOAD */',()=>load).replace('/* CONTROLS */',()=>local('controls.js')))
     process.exitCode=0

@@ -1,7 +1,7 @@
     const stack=[initial], contacts=new Map()
     const ctx=canvas.getContext('2d')
     const current=()=>stack.at(-1)
-    let revision=0n, running=false, gesture=null, lastWheel=-Infinity
+    let revision=0n, running=false, closed=false, gesture=null, lastWheel=-Infinity
     const active=token=>camera.orbit_is_current(revision,token)
     const target=()=>Math.ceil(canvas.getBoundingClientRect().width*devicePixelRatio)
     async function render(view,token){
@@ -51,12 +51,11 @@
                     paint(layer)
                 }else{
                     const blend=transition.settle(width,height,layer)
-                    let start
+                    const next=clock.sequence(token)
                     for(;;){
-                        const time=BigInt(Math.floor(await new Promise(requestAnimationFrame)))
-                        if(!active(token))return
-                        start??=time
-                        const progress=camera.orbit_fade_progress(time-start)
+                        const tick=await next()
+                        if(!tick||!active(token))return
+                        const {time,progress}=tick
                         const preview=progress===255?0n:token
                         const {ticket,data}=await blend({epoch:token,preview,time,progress})
                         if(!camera.orbit_accept_presentation(revision,true,token,preview,time,progress,
@@ -73,7 +72,9 @@
         } finally { transition.close() }
     }
     async function requestFrame(){
+        if(closed)return
         revision=camera.orbit_next_epoch(revision)
+        clock.sync()
         if(!revision)throw Error('Frame counter exhausted')
         back.disabled=reset.disabled=stack.length<2
         if(running)return
@@ -84,7 +85,7 @@
             output.textContent='Rendering…'
             try{await render(current(),token)}
             catch(e){if(active(token))output.textContent=e.message}
-            if(active(token))break
+            if(closed||active(token))break
         }
         running=false
         canvas.setAttribute('aria-busy','false')
@@ -150,3 +151,11 @@
         if(level!==lastLevel){lastLevel=level;requestFrame()}
     })
     resize.observe(canvas)
+
+    function close(){
+        if(closed)return
+        closed=true
+        revision=0n
+        resize.disconnect()
+        try{clock.sync()}finally{orbit.close()}
+    }

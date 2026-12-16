@@ -37,7 +37,7 @@ async function startPreview(){
     /* LOAD */
     const initial=[448,320,128,8,0,0,0xc0000000,0x80000000,0,0,0,0]
     /* CONTROLS */
-    addEventListener('pagehide',e=>{if(!e.persisted)orbit.close()})
+    addEventListener('pagehide',e=>{if(!e.persisted)close()})
     requestFrame()
 }
 startPreview().catch(e=>{output.textContent=e.message})

@@ -59,6 +59,15 @@ pub(ingot) fn fade_progress(_ elapsed: u64) -> u8 {
     if elapsed >= FADE_MS { 255 } else { (elapsed * 255 / FADE_MS).downcast_truncate() }
 }
 
+pub(ingot) fn begin_progress(_ time_ms: u64) -> u8 {
+    if time_ms <= MAX_TIME_MS - FADE_MS { 0 } else { 255 }
+}
+
+pub(ingot) fn next_progress(_ start: u64, _ last: u64, _ time_ms: u64) -> Option<u8> {
+    if last < start || time_ms <= last { return Option::None }
+    Option::Some(fade_progress(time_ms - start))
+}
+
 impl PresentationPolicy {
     pub fn new() -> Self {
         Self {
@@ -147,7 +156,7 @@ impl PresentationPolicy {
             return Option::None
         }
         self.begun = true
-        if self.retained.is_some() && time_ms <= MAX_TIME_MS - FADE_MS {
+        if self.retained.is_some() && begin_progress(time_ms) == 0 {
             self.fade_times = Option::Some((time_ms, time_ms))
             return self.issue(epoch, time_ms, 0)
         }
@@ -161,11 +170,11 @@ impl PresentationPolicy {
             Option::Some(times) => times,
             Option::None => return Option::None,
         }
-        if !self.ready(epoch) || time_ms <= last {
-            return Option::None
+        if !self.ready(epoch) { return Option::None }
+        let progress = match next_progress(start, last, time_ms) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
         }
-        let elapsed = time_ms - start
-        let progress = fade_progress(elapsed)
         if progress == 255 {
             self.fade_times = Option::None
             self.retained = Option::None

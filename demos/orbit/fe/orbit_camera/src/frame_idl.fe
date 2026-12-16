@@ -1,0 +1,2 @@
+// Generated from Window via webidl-catalog/frame-provider.mjs.
+pub const WINDOW: [u8; 143] = b"interface Window { unsigned long requestAnimationFrame(FrameRequestCallback callback); undefined cancelAnimationFrame(unsigned long handle); };"

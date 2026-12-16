@@ -185,3 +185,31 @@ then
 fi
 grep 'unsupported preview binding Window_requestAnimationFrame' unsupported.log
 ```
+
+### One-shot Window animation callbacks
+
+The GPU preview table still rejects Window operations. Orbit uses a
+separate projection for this callback pair. From the pinned Webref
+directory, with SRC as above and OUT an absolute output directory, run
+
+```sh
+LC_ALL=C ./catalog --surface Window idl/*.idl >"$OUT/window.tsv"
+node "$SRC/frame-provider.mjs" "$OUT/window.tsv" "$OUT"
+cmp "$OUT/frame-host.js" "$SRC/frame-host.js"
+cmp "$OUT/frame_idl.fe" "$SRC/../orbit/fe/orbit_camera/src/frame_idl.fe"
+sed '/AnimationFrameProvider.*cancelAnimationFrame/d' "$OUT/window.tsv" >"$OUT/missing.tsv"
+if node "$SRC/frame-provider.mjs" "$OUT/missing.tsv" "$OUT" 2>"$OUT/missing.log"
+then
+    exit 1
+fi
+grep cancelAnimationFrame "$OUT/missing.log"
+```
+
+The Fe linker supplies Window's two mixin members and byte ranges.
+The projector checks their exact signatures and the callback declaration
+in the pinned HTML IDL. It writes the flattened interface and receiver
+calls. The camera parses that interface at compile time and generates
+the request and cancellation commands. The packager checks the Wasm
+digest and the order, labels and widths of the two camera exports before
+embedding the adapter. This projection handles one timestamp callback
+per request. It does not cover general callback conversion or EventTarget.

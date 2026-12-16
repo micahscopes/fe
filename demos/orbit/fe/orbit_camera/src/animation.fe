@@ -1,0 +1,89 @@
+// The Window mixin projection is regenerated from the linked Fe catalog.
+// The callback is identified by the full owner epoch. A handle is a
+// separate browser value, and zero is a valid handle.
+use core::meta::{Code, Generate, Item, append, ident}
+use core::result::Result
+use ctfe_lexer::{parse_webidl, span_eq_bytes, IdlInterface, IdlTypeKind, ParseError}
+use std::wasm::{Log, log_u64}
+use ingot::bands::current_epoch
+
+pub struct FrameProvider {}
+
+const fn bind<const N: usize>(_ src: [u8; N]) -> Code<Item> {
+    let parsed: Result<ParseError, IdlInterface<1,2,2>> = parse_webidl<N,64,1,2,2>(src)
+    let iface = match parsed {
+        Result::Ok(value) => value,
+        Result::Err(_) => { panic() },
+    }
+    assert(span_eq_bytes(src, iface.name, b"Window"))
+    assert(iface.op_count == 2 && iface.attr_count == 0 && iface.const_count == 0)
+    let ask = iface.operations[0]
+    let stop = iface.operations[1]
+    assert(!ask.is_static && !stop.is_static && ask.param_count == 1 && stop.param_count == 1)
+    let cb = iface.params[ask.param_start]
+    let id = iface.params[stop.param_start]
+    assert(!cb.is_optional && !id.is_optional && !cb.ty.nullable && !id.ty.nullable)
+    assert(!ask.return_ty.nullable && !stop.return_ty.nullable)
+    assert(ask.return_ty.kind == IdlTypeKind::UnsignedLong && id.ty.kind == IdlTypeKind::UnsignedLong)
+    assert(span_eq_bytes(src, cb.ty.span, b"FrameRequestCallback"))
+    assert(stop.return_ty.kind == IdlTypeKind::Undefined)
+    let request = ident(src, ask.name.start, ask.name.end())
+    let cancel = ident(src, stop.name.start, stop.name.end())
+    append(quote {
+        pub fn ${request}(_ epoch: u64) uses (log: mut Log) {
+            log_u64(1)
+            log_u64(epoch)
+        }
+    }, quote {
+        pub fn ${cancel}(_ handle: u32) uses (log: mut Log) {
+            log_u64(2)
+            log_u64(handle as u64)
+        }
+    })
+}
+
+impl Generate for FrameProvider {
+    const fn generate() -> Code<Item> {
+        bind(ingot::frame_idl::WINDOW)
+    }
+}
+pub mod window with (FrameProvider)
+
+// Reconcile one outstanding registration with the current camera.
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_watch_frame(_ active: u64, _ owner: u64, _ registered: bool, _ handle: u32)
+    uses (log: mut Log) {
+    if current_epoch(active, owner) {
+        if !registered { window::requestAnimationFrame(owner) }
+    } else if registered {
+        window::cancelAnimationFrame(handle)
+    }
+}
+
+// 0 retires a stale callback, 1 asks for another tick. The remaining
+// codes carry an accepted fade sample, including both endpoints.
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_tick(_ active: u64, _ owner: u64, _ begun: bool, _ start: u64, _ last: u64, _ now: u64) -> u32 {
+    if !current_epoch(active, owner) { return 0 }
+    if !begun { return 2 + ingot::present::begin_progress(now) as u32 }
+    match ingot::present::next_progress(start, last, now) {
+        Option::Some(value) => 2 + value as u32,
+        Option::None => 1,
+    }
+}
+
+#[cfg(target = "wasm")]
+#[test]
+fn animation_samples() {
+    let e: u64 = 0x100000007
+    assert(orbit_tick(7, e, false, 0, 0, 0) == 0)
+    assert(orbit_tick(0, 0, false, 0, 0, 0) == 0)
+    assert(orbit_tick(e, e, false, 0, 0, 0) == 2)
+    assert(orbit_tick(e, e, false, 0, 0, 0xffffffffffffffff) == 257)
+    assert(orbit_tick(e, e, true, 20, 40, 39) == 1)
+    assert(orbit_tick(e, e, true, 20, 40, 40) == 1)
+    assert(orbit_tick(e, e, true, 20, 40, 100) == 129)
+    assert(orbit_tick(e, e, true, 20, 100, 180) == 257)
+}
