@@ -19,3 +19,19 @@ pub fn component(_ left: u32, _ right: u32, _ factor: u32, _ high: bool) -> u32 
     let pair = nt_pair(Inputs { left, right }, Phase { factor })
     if high { pair.difference } else { pair.sum }
 }
+
+// The same field and Pair transform with a phase on each port. A cut
+// inside a composition can weight both inputs, including the low word.
+#[inline(never)]
+pub fn nt_weighted(_ xs: own Inputs, _ factors: own Inputs) -> Outputs {
+    let a = K::from_residue(xs.left) * K::from_residue(factors.left)
+    let b = K::from_residue(xs.right) * K::from_residue(factors.right)
+    let pair = Pair { a, b }.fft(K::from_rep(2013265920))
+    Outputs { sum: pair.a.residue(), difference: pair.b.residue() }
+}
+
+#[unsafe(export)]
+pub fn weighted_component(_ x: u32, _ y: u32, _ a: u32, _ b: u32, _ high: bool) -> u32 {
+    let result = nt_weighted(Inputs { left: x, right: y }, Inputs { left: a, right: b })
+    if high { result.difference } else { result.sum }
+}

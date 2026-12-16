@@ -204,3 +204,49 @@ Each invocation computes an entire Bush<2> transform privately. The
 oracle checks natural-order bins against a direct finite Fourier sum.
 Cooperative dispatch, barriers and large transforms remain separate
 acceptance cases. This run makes no performance claim.
+
+## Cooperative 65,536-point pass replay
+
+The pair function in butterfly/src/lib.fe weights both ports before the
+library Pair FFT. Sonatina lowers that Fe function and surrounds it with
+a binary network. Each workgroup owns one logical tile, with alternating
+workgroup arrays and one barrier after each nonfinal layer. Up to 256
+invocations service a tile. For width ten, each invocation computes two
+pairs before each exchange. Helpers with a reachable host revert are
+refused on this path.
+
+Build Sonatina's emit_pair_pass example with shader-backend and set
+EMIT_PASS to its absolute path. Use the Fe compiler and graph export
+recorded by the Lean certificate. From this directory with OUT set to
+an absolute output directory, run
+
+```sh
+fe build butterfly --backend wasm --emit ir,wasm -O 2 --out-dir "$OUT"
+fe build .. --backend wasm --emit wasm -O 0 --out-dir "$OUT"
+node replay-pass.mjs "$OUT" "$EMIT_PASS" "$OUT/shapes_const_compact.wasm" prefix@exposed > "$OUT/pass.js"
+```
+
+Invoke the resulting async function in a secure Chromium WebGPU context.
+Repeat with each key in ../verification/orbit-trace.json under setup.
+The driver checks both artifact hashes in ../verification/OrbitPaths.lean.
+If the graph changes, regenerate and verify the certificate first.
+
+The replay takes layer boundaries and publication requests from the Fe
+graph and recorded dispatches. Binding 0 reads the data, binding 1 writes
+selected layers in increasing order, and binding 2 reads the parameters
+for both ports in global slot order. Each row has 65,536 words. The mask
+always includes the final layer. For prefix@exposed the first pass uses
+129 to keep layers one and eight. Every pass dispatches an additional
+workgroup to exercise the uniform bounds check.
+
+For each of three vectors, trace mode compares all sixteen layers to the
+Fe graph interpreted with the Wasm pair. Scheduled mode checks just the
+pass outputs and requested snapshots. A separate BigInt transform checks
+every final frequency and direct sums check nine selected bins. Each
+comparison uses the Montgomery representation at the GPU boundary.
+
+This checks logical schedules with a common physical implementation.
+For instance, cached and uncached profiles can emit identical passes.
+The diagnostic uploads expanded parameters, copies buffers between
+passes and reads back every requested cut. Measure optimized device
+execution separately. The Lean result covers the mathematical tile model.
