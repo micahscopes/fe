@@ -92,7 +92,7 @@ fn lower_msg_variant<'db>(
     // Create the struct for this variant
     let struct_ = lower_msg_variant_struct(builder, variant);
 
-    lower_msg_variant_request_impl(&mut builder, &variant, struct_);
+    lower_msg_variant_request_impl(builder, variant, struct_);
 
     // Create the impl MsgVariant for this variant
     lower_msg_variant_impl(builder, variant, struct_);
