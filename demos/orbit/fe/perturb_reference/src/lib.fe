@@ -975,7 +975,8 @@ pub fn orbit_retry(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32,
     let delta = offset(i,w,h,exponent)
     let point = Complex { re: component(a,b,c,d).plus(delta.re).unwrap(),
         im: component(e,f,g,h0).plus(delta.im).unwrap() }
-    let retry = retry_pixel(point,steps as usize)
+    let refined = refine_pixel(point, steps as usize, RetryPrecision::Bits384)
+    let retry = refined.result
     match retry.status {
         Status::Escaped => retry.certified_steps.downcast().unwrap(),
         Status::Complete => 0,

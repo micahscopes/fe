@@ -148,6 +148,14 @@ fn precision_threshold_separates_retry_from_escape() uses (arithmetic: RootArith
 }
 
 #[test]
+fn frame_retry_refines_the_exact_pixel() uses (arithmetic: RootArithmetic) {
+    // With exponent 96, the right-hand sample is -2 + 2^-96.
+    // At 147 steps it needs 384-bit arithmetic; at 343 it still overlaps bailout.
+    assert(orbit_retry(3, 1, 147, 96, 0, 0, 0, 0x80000002, 0, 0, 0, 0, 2) == 0)
+    assert(orbit_retry(3, 1, 343, 96, 0, 0, 0, 0x80000002, 0, 0, 0, 0, 2) == 0xffffffff)
+}
+
+#[test]
 fn resuming_an_enclosed_center_requires_its_radius() {
     // For c = -2 and saved center z = -2, the next center is exactly 2.
     // Dropping one unit of incoming uncertainty would wrongly certify it.

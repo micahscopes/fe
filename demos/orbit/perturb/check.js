@@ -70,6 +70,23 @@ for(const [name,view,cap] of [
     }
     frames.push({name,checked:counts.length,escaped,retries,prefix,ms})
 }
+// Around c = -2 at exponent 96, the left sample escapes at step one.
+// The center is exact equality and the right sample stays in [c, -c].
+const precisionView=[3,1,147,96,0,0,0,0x80000002,0,0,0,0]
+const recovered=await orbit.frame(precisionView)
+if(recovered.retries!==1||recovered.counts.some((count,i)=>count!==(i===0?1:0)))
+    throw Error('Precision retry did not certify the expected samples')
+const cappedView=[...precisionView]
+cappedView[2]=343
+let precisionLimit
+try {
+    await orbit.submit(cappedView,1n,0,()=>{},()=>1n)
+} catch(error) {
+    precisionLimit=error.message
+}
+if(precisionLimit!=='Unresolved pixel 2 at precision limit')
+    throw Error('Expected an unresolved sample to block band completion: '+precisionLimit)
+const refinement={certified:[...recovered.counts],retries:recovered.retries,precisionLimit}
 // Compare all channels against an independent separable convolution
 // and nearest-centre resampling at a non-integral magnification.
 const epoch=(1n<<36n)+9n
@@ -101,4 +118,4 @@ try {
         previewChecks.push(progress)
     }
 } finally { transition.close() }
-return {vendor:orbit.vendor,architecture:orbit.architecture,frames,previewChecks}
+return {vendor:orbit.vendor,architecture:orbit.architecture,frames,refinement,previewChecks}

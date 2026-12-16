@@ -182,12 +182,13 @@ async function openOrbit(wasm, code, preview=[]) {
         } finally { close() }
         if(words[n]!==sentinel || words[n+1]!==0) throw Error('GPU fault or guard overwrite '+words[n+1])
         const counts=words.subarray(0,n)
+        const pending=0xffffffff
         let retries=0
         let last=performance.now()
         const colours=new Uint32Array(n)
         const palette=Uint32Array.from({length:budget+1},(_,i)=>fe.orbit_colour(i))
         for(let i=0;i<n;i++) {
-            if(counts[i]===0xffffffff) {
+            if(counts[i]===pending) {
                 if(performance.now()-last>32) {
                     progress(i,retries)
                     await new Promise(resolve=>setTimeout(resolve,0))
@@ -196,8 +197,10 @@ async function openOrbit(wasm, code, preview=[]) {
                 retries++
                 counts[i]=fe.orbit_retry(...request,i)
             }
-            if(counts[i]>budget) throw Error('Unresolved pixel '+i)
-            colours[i]=palette[counts[i]]
+            const count=counts[i]
+            if(count===pending) throw Error('Unresolved pixel '+i+' at precision limit')
+            if(count>budget) throw Error('Invalid pixel count '+count+' at '+i)
+            colours[i]=palette[count]
         }
         return {width,height,counts,colours,retries,prefix}
     }
