@@ -8,6 +8,10 @@ use ingot::parse_error::ParseError
 use ingot::span::{Span, span_eq_bytes}
 use ingot::webidl::{IdlDefault, IdlInterface, IdlType, IdlTypeKind, parse_webidl}
 
+// A pending reply carries a typed ticket. The transport owns completion.
+pub struct Pending<T> { ticket: u32 }
+pub struct AdapterHandle { slot: u32 }
+pub struct DeviceHandle { slot: u32 }
 pub struct GPUBufferDescriptor { pub size: u256 }
 pub struct GPUBuffer { pub size: u256 }
 
@@ -31,6 +35,18 @@ const fn bind_type<const N: usize>(_ src: [u8; N], _ ty: IdlType, _ is_result: b
             }
         },
         IdlTypeKind::Boolean => { return quote type { bool } },
+        IdlTypeKind::Promise => {
+            if !is_result { input_error(UNSUPPORTED_TYPE, ty.span) }
+            if let Option::Some(IdlTypeKind::Named) = ty.inner_kind {
+                var reply = if span_eq_bytes(src, ty.inner_span, b"GPUAdapter") {
+                    quote type { AdapterHandle }
+                } else if span_eq_bytes(src, ty.inner_span, b"GPUDevice") {
+                    quote type { DeviceHandle }
+                } else { input_error(UNSUPPORTED_TYPE, ty.inner_span) }
+                if ty.inner_nullable { reply = quote type { Option<${reply}> } }
+                return quote type { Pending<${reply}> }
+            }
+        },
         IdlTypeKind::Named => {
             if span_eq_bytes(src, ty.span, b"GPUBufferDescriptor") {
                 return quote type { GPUBufferDescriptor }
@@ -127,4 +143,33 @@ fn generated_gpu_device() {
     first.destroy()
     let buffer = second.createBuffer(GPUBufferDescriptor { size: 17 })
     assert(buffer.size == 17)
+}
+
+// No-argument projections of the WebGPU operations with default options.
+pub struct Discovery {}
+impl Generate for Discovery {
+    const fn generate() -> Code<Item> {
+        append(bind_interface(b"interface GPU { Promise<GPUAdapter?> requestAdapter(); };"),
+            bind_interface(b"interface GPUAdapter { Promise<GPUDevice> requestDevice(); };"))
+    }
+}
+pub mod discovery with (Discovery)
+use discovery::{GPU, GPUAdapter}
+
+pub struct Browser {}
+impl GPU for Browser {
+    fn requestAdapter(self) -> Pending<Option<AdapterHandle>> { Pending { ticket: 1 } }
+}
+impl GPUAdapter for AdapterHandle {
+    fn requestDevice(self) -> Pending<DeviceHandle> { Pending { ticket: self.slot + 2 } }
+}
+
+#[test]
+fn generated_discovery_replies() {
+    let browser = Browser {}
+    let adapter: Pending<Option<AdapterHandle>> = browser.requestAdapter()
+    assert(adapter.ticket == 1)
+    let available = AdapterHandle { slot: 7 }
+    let device: Pending<DeviceHandle> = available.requestDevice()
+    assert(device.ticket == 9)
 }

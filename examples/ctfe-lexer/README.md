@@ -38,3 +38,13 @@ fe test examples/ctfe-lexer
 fe test --backend native examples/ctfe-lexer
 fe fmt --check examples/ctfe-lexer
 ```
+
+### Typed discovery replies
+
+The discovery example projects the default-argument forms of requestAdapter
+and requestDevice. The generated traits distinguish a promise resolving to
+a nullable adapter from one resolving to a device. The parser retains
+inner nullability separately from the outer marker. Pending<T> is a typed
+ticket in a test transport. The fixture exercises method generation and
+static reply types only. It does not implement browser promise delivery,
+rejection or handle lifetime.

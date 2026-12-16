@@ -84,6 +84,7 @@ pub struct IdlType {
     pub span: Span,
     pub inner_kind: Option<IdlTypeKind>,
     pub inner_span: Span,
+    pub inner_nullable: bool,
     pub nullable: bool,
 }
 
@@ -96,6 +97,7 @@ impl IdlType {
             span: Span::empty(),
             inner_kind: Option::None,
             inner_span: Span::empty(),
+            inner_nullable: false,
             nullable: false,
         }
     }
@@ -330,8 +332,8 @@ const fn parse_idl_type<const CAP: usize>(
                 return Result::Err(err)
             },
         }
-        // Optional nullable marker on inner type is consumed if present.
-        cur.eat(tokens, TokenKind::Question)
+        // Promise<T?> and Promise<T>? have different reply contracts.
+        let inner_nullable = cur.eat(tokens, TokenKind::Question)
         let gt = match cur.expect(tokens, TokenKind::Gt) {
             Result::Ok(t) => t,
             Result::Err(err) => {
@@ -345,6 +347,7 @@ const fn parse_idl_type<const CAP: usize>(
                 span: span_cover(tok.span, gt.span),
                 inner_kind: Option::Some(inner.0),
                 inner_span: inner.1,
+                inner_nullable,
                 nullable,
             },
         )
@@ -363,6 +366,7 @@ const fn parse_idl_type<const CAP: usize>(
             span: simple.1,
             inner_kind: Option::None,
             inner_span: Span::empty(),
+            inner_nullable: false,
             nullable,
         },
     )
