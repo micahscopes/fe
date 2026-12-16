@@ -1948,23 +1948,35 @@ fn region_phases<const D: usize>(_ layers: [Layer; D], _ start: u32, _ group: u3
     [digit_phase(layer, d, slot), digit_phase(layer, d, slot+(1 << D)/2)]
 }
 
-fn exchange_pair(_ step: u32, _ lane: u32, _ a: K, _ b: K) -> [u32; 4] {
+fn exchange_pair<M: MulWide32>(_ step: u32, _ lane: u32, _ a: BabyBear31<M>, _ b: BabyBear31<M>) -> [u32; 4] {
     let x = structure::exchange::source_word(step, lane)
     let y = structure::exchange::source_word(step, lane+64)
     [(a+b).residue(), (a-b).residue(), x, y]
 }
 
 pub fn bush_round(_ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ left: u32, _ right: u32) -> [u32; 4] {
-    let powers = region_phases(B65536, start, group, step, lane)
-    let w = K::from_rep(ROOT65536)
-    exchange_pair(step, lane, K::from_residue(left) * pow_size(w, powers[0]),
-        K::from_residue(right) * pow_size(w, powers[1]))
+    computed_region<LimbMul32>(start, group, step, lane, left, right)
 }
 
-fn scaled_word(_ x: u32, _ power: u32) -> K {
-    let value = K::from_residue(x)
-    if power == K::one().residue() { value }
-    else { value * K::from_residue(power) }
+fn computed_region<M: MulWide32>(_ start: u32, _ group: u32, _ step: u32, _ lane: u32,
+    _ left: u32, _ right: u32) -> [u32; 4] {
+    let powers = region_phases(B65536, start, group, step, lane)
+    let w = BabyBear31<M>::from_rep(ROOT65536)
+    weighted_pair<M>(step, lane, left, right,
+        pow_size(w, powers[0]).residue(), pow_size(w, powers[1]).residue())
+}
+
+fn scaled_word<M: MulWide32>(_ x: u32, _ power: u32) -> BabyBear31<M> {
+    let value = BabyBear31<M>::from_residue(x)
+    if power == BabyBear31<M>::one().residue() { value }
+    else { value * BabyBear31<M>::from_residue(power) }
+}
+
+// A pass supplies two residues and two factors. The arithmetic provider
+// changes neither the Montgomery representation nor the exchange ports.
+pub fn weighted_pair<M: MulWide32>(_ step: u32, _ lane: u32, _ left: u32, _ right: u32,
+    _ alpha: u32, _ beta: u32) -> [u32; 4] {
+    exchange_pair<M>(step, lane, scaled_word<M>(left, alpha), scaled_word<M>(right, beta))
 }
 
 #[cfg(target = "gpu")]
@@ -1972,8 +1984,7 @@ fn cached_region<const D: usize>(_ masks: [usize; D], _ start: u32, _ group: u32
     uses (params: ReadBuffer<2, u32>) {
     let slot = tile_slot<D>(group as usize, start as usize, step as usize, lane as usize)
     let powers = masked_phases<D>(masks, (start+step) as usize, slot)
-    exchange_pair(step, lane, scaled_word(left, params.load(1+powers[0])),
-        scaled_word(right, params.load(1+powers[1])))
+    weighted_pair<LimbMul32>(step, lane, left, right, params.load(1+powers[0]), params.load(1+powers[1]))
 }
 
 #[cfg(target = "gpu")]
@@ -2096,6 +2107,9 @@ fn bush_region_contract() {
             var expected: [u32; 128] = [0; 128]
             for k in 0..64 {
                 let r = bush_round(start.downcast_truncate(), 341, step.downcast_truncate(), k.downcast_truncate(), values[k], values[k+64])
+                let cpu = computed_region<structure::NativeMul32>(start.downcast_truncate(), 341,
+                    step.downcast_truncate(), k.downcast_truncate(), values[k], values[k+64])
+                for port in 0..4 { assert(cpu[port] == r[port]) }
                 ports[2*k] = r[0]
                 ports[2*k+1] = r[1]
                 reads[k] = r[2]
@@ -2554,6 +2568,30 @@ fn register_tile_law() {
 }
 
 #[test]
+fn provider_law() {
+    let words: [u32; 8] = [0, 1, K::one().residue(), 2013265920, 2013265921,
+        2013265921 + K::one().residue(), 4026531842, 4294967295]
+    for step in 0..7 {
+        for lane in 0..64 {
+            let i = lane % 8
+            let j = lane / 8
+            let a = words[i]
+            let b = words[j]
+            let x = words[(j+step)%8]
+            let y = words[(i+step)%8]
+            let d: u32 = step.downcast_truncate()
+            let k: u32 = lane.downcast_truncate()
+            let portable = weighted_pair<LimbMul32>(d, k, a, b, x, y)
+            let serial = weighted_pair<structure::field32::Serial>(d, k, a, b, x, y)
+            let native = weighted_pair<structure::field32::NativeMul32>(d, k, a, b, x, y)
+            for port in 0..4 {
+                assert(portable[port] == native[port] && serial[port] == native[port])
+            }
+        }
+    }
+}
+
+#[test]
 fn scaled_word_law() {
     // Include zero, one in ordinary and Montgomery form, and noncanonical
     // encodings. The table entry at exponent zero is still an input.
@@ -2562,7 +2600,7 @@ fn scaled_word_law() {
     for i in 0..8 {
         for j in 0..8 {
             let expected = K::from_residue(words[i]) * K::from_residue(words[j])
-            assert(scaled_word(words[i], words[j]).residue() == expected.residue())
+            assert(scaled_word<LimbMul32>(words[i], words[j]).residue() == expected.residue())
         }
     }
 }

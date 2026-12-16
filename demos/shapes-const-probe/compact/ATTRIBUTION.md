@@ -709,3 +709,27 @@ calibration files byte for byte. The repriced 7,7,4,4 export with
 one and four tiles returned mask zero and passed the dense check.
 The binary substitution remains a Rust diagnostic. The browser
 certificates cover the browser plans only.
+
+### Shared arithmetic and exchange entry
+
+The pure Fe operation weighted_pair<M: MulWide32> accepts two
+Montgomery residues and their two factors. computed_region derives
+the factors from the root. cached_region obtains them through its
+read-only table effect. The same weighted_pair produces the pair
+of values and both source ports for either case. provider_law checks
+all seven phases and 64 lanes across three providers. The region
+test compares native widening and limb products across every legal
+start of the seven-layer pass in the 16-layer transform.
+
+With this code the repeated four-run --fe comparison measured
+268.064 µs for limbs and 257.280 µs for Fe selection, with host
+medians 12.360 and 12.451 ms. The native SPIR-V diagnostic still
+uses a binary substitution. NativeMul32 in Fe exercises the CPU
+path, while the portable GPU path uses LimbMul32.
+
+For table-based exchanges, fe_gpu::lower::lower_table_with accepts
+a consumer of CheckedExchange. The same verified access rights and
+geometry precede WGSL emission or inspection. The consumer chooses
+its return type. A future binary backend must implement the storage,
+barrier, fault and output semantics independently. This interface
+does not provide a direct SPIR-V emitter.
