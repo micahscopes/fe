@@ -1,0 +1,26 @@
+// A fault in either helper must leave both result words untouched.
+// The second helper would report a different fault on a double failure.
+pub struct Operand { pub value: u32 }
+pub struct Pair { pub low: u32, pub high: u32 }
+
+#[inline(never)]
+fn increment(_ x: u32) -> u32 { x + 1 }
+
+#[inline(never)]
+fn lookup(_ x: u32) -> u32 {
+    let xs: [u32; 4] = [11, 13, 17, 19]
+    xs[x as usize]
+}
+
+#[inline(never)]
+pub fn checked_pair(_ a: own Operand, _ b: own Operand) -> Pair {
+    let low = increment(a.value)
+    let high = lookup(b.value)
+    Pair { low, high }
+}
+
+#[unsafe(export)]
+pub fn component(_ a: u32, _ b: u32, _ high: bool) -> u32 {
+    let result = checked_pair(Operand { value: a }, Operand { value: b })
+    if high { result.high } else { result.low }
+}

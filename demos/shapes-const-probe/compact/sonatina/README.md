@@ -104,3 +104,66 @@ remainder by a known nonzero constant in the Sonatina target. The same
 record emitter refused the optimized nt_bush entry at host_revert,
 which has no result. The 16-point Wasm oracle is independent of that
 GPU acceptance gate.
+
+## Checked maps and storage reductions
+
+Run from this directory using one output directory for the fault,
+butterfly and transform builds above. The two extra standalone inputs
+isolate fault propagation across helpers and the storage requirements
+of the transform.
+
+```sh
+for file in ordered objects; do
+    fe build --standalone "$file.fe" --backend wasm --emit ir,wasm -O 2 --out-dir "$OUT"
+done
+node check-portable.mjs "$OUT"
+node fault-inventory.mjs "$OUT/ordered.wasm.sona" checked_pair
+for entry in borrowed_pair loop_pair unrolled_pair; do
+    node fault-inventory.mjs "$OUT/objects.wasm.sona" "$entry"
+done
+"$EMIT_RECORD" "$OUT/objects.wasm.sona" "$OUT/unrolled_pair.wgsl" unrolled_pair
+node browser-map.mjs unrolled_pair "$OUT/unrolled_pair.wgsl" > "$OUT/unrolled.js"
+node browser-map.mjs nt_pair "$OUT/butterfly.wgsl" > "$OUT/butterfly.js"
+```
+
+Call each printed async function in a secure Chromium WebGPU context.
+The functions include the generated WebIDL host from ../gpu-host.js.
+When importing the checks directly in a browser, load that file as a
+classic script first. The adapter exercises the same generated buffer,
+pipeline, queue and readback calls as the preview.
+
+At Sonatina c0af40ff the two successful GPU controls matched 1,025
+unrolled pairs and 65,537 butterflies on AMD RDNA 3. The output binding
+has an extra record filled with distinct sentinels. The partial last
+workgroup must leave that record unchanged. Two other entries supplied
+to the same record emitter isolated separate refusals.
+
+| Entry | Optimized portable IR | Result at c0af40ff |
+| --- | --- | --- |
+| borrowed_pair | noalias nocapture readonly object reference to read_pair | Refused as a mutable object reference |
+| loop_pair | Allocation followed by whole-object store in the loop body | Refused outside the entry block |
+| unrolled_pair | Same fold with four fixed rounds, allocations in the entry block | Passed |
+
+All three have zero host_revert sites. All three Wasm entries matched
+1,025 records each, including every combination of starting lane and
+loop count from zero to fifteen. The read-only control selects two
+words four positions apart. The loop controls accumulate the same two
+streams in order. These tests do not justify lifting allocations whose
+references escape or whose initial contents are observed.
+
+For checked shaders use the same browser-map.mjs command with add_first,
+index_first, checked_pair or nt_bush and the corresponding checked WGSL.
+The acceptance ABI uses width 16 and group zero. Binding zero contains
+inputs, binding one holds results and binding two holds one u32 status
+per invocation. Success must overwrite a poisoned status with zero.
+A failing lane must return the first Fe panic code and preserve every
+word of its output record. Both writable bindings expose one extra
+record to detect an inactive invocation that writes past the input.
+
+The Wasm reference checks all 36 bytes of each panic payload. Of the
+771 inputs across the three ordered-fault cases, 400 fault. For
+checked_pair the first helper can overflow on increment, and the second
+can index outside the array. The cases include double failure, failure
+after a successful first field, and successful neighbors in the same
+workgroup. A clean Wasm run establishes the reference only. The GPU
+must pass the separate status and output checks.

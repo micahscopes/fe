@@ -46,6 +46,6 @@ export async function checkWasm(bytes) {
     return verify(result)
 }
 
-export function checkGpu(code) {
-    return checkRecords(code, input, count, 16, verify)
+export function checkGpu(code, checked=false) {
+    return checkRecords(code, input, count, 16, verify, checked ? new Uint32Array(count) : null)
 }

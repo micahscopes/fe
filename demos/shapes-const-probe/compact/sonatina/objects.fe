@@ -1,0 +1,48 @@
+// Isolate two storage operations used in the portable 16-point transform.
+// Mask every index explicitly so these controls need no panic lowering.
+pub struct Half { pub words: [u32; 8] }
+pub struct Offset { pub value: u32 }
+pub struct Pair { pub low: u32, pub high: u32 }
+
+#[inline(never)]
+fn read_pair(_ xs: ref Half, _ i: u32) -> Pair {
+    Pair { low: xs.words[(i & 7) as usize], high: xs.words[((i & 7) ^ 4) as usize] }
+}
+
+#[inline(never)]
+pub fn borrowed_pair(_ xs: own Half, _ offset: own Offset) -> Pair {
+    read_pair(ref xs, offset.value)
+}
+
+fn fold_pairs(_ xs: own Half, _ offset: own Offset, _ rounds: usize) -> Pair {
+    var low: u32 = 0
+    var high: u32 = 0
+    for j in 0..rounds {
+        let i = j ^ ((offset.value & 7) as usize)
+        low = (low << 1) ^ xs.words[i & 7]
+        high = (high << 1) ^ xs.words[(i & 7) ^ 4]
+    }
+    Pair { low, high }
+}
+
+#[inline(never)]
+pub fn loop_pair(_ xs: own Half, _ offset: own Offset) -> Pair {
+    let rounds = ((offset.value >> 3) & 15) as usize
+    fold_pairs(xs, offset, rounds)
+}
+
+#[inline(never)]
+pub fn unrolled_pair(_ xs: own Half, _ offset: own Offset) -> Pair {
+    fold_pairs(xs, offset, 4)
+}
+
+#[unsafe(export)]
+pub fn component(_ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32,
+    _ h: u32, _ index: u32, _ mode: u32, _ high: bool) -> u32 {
+    let xs = Half { words: [a,b,c,d,e,f,g,h] }
+    let offset = Offset { value: index }
+    let result = if mode == 0 { borrowed_pair(xs,offset) }
+        else if mode == 1 { loop_pair(xs,offset) }
+        else { unrolled_pair(xs,offset) }
+    if high { result.high } else { result.low }
+}
