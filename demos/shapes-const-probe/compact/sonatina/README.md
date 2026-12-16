@@ -451,3 +451,45 @@ took 1.407 times the device time and 1.068 times the host time of sppark
 graph replay. This gap persists with the submissions captured. Each
 batch runs 64 separate transforms in sequence. A kernel with a physical
 batch dimension would need a separate measurement.
+
+### Specializing identity factors
+
+Use Sonatina e43359d6 and the graph and butterfly builds above. The graph
+certificate was regenerated with Fe 5642040af0. Use separate output
+directories for generic and specialized timings. The CUDA hosts look up
+matching specialized files first. Keep the generic cubins available in
+a deployment that accepts arbitrary tables.
+
+```sh
+lean -DautoImplicit=false -DwarningAsError=true UnitPorts.lean
+node check-unit-ports.mjs "$OUT" "$OUT/vk"
+node build-cuda.mjs "$OUT" "$EMIT_PASS" "$OUT/vk" --units
+gpu-run --timeout 100 "$OUT/replay-cuda" "$OUT" "$OUT"/vk/*
+gpu-run --timeout 100 "$OUT/replay-cuda" "$OUT" --lift "$OUT"/vk/*
+```
+
+Append `--units` to replay-pass.mjs for the corresponding WGSL or SPIR-V
+helper sequence. Use the matched CUDA commands above for measurements.
+
+The last slot of each half has both maximal digits. UnitPorts.lean proves
+the phase bound and checks the endpoint condition for all sixteen layers.
+A zero phase at that endpoint certifies every factor on the port is one.
+Fe evaluates this rule once per selected shape. The graph exports two bits
+per layer. The builder checks every exponent against that claim and checks
+existing CUDA parameter tables. Each cubin name includes the local pattern
+when nonzero. The CUDA host recomputes it from the actual residues before
+binding. The full table remains resident in this experiment.
+
+The same generic Fe butterfly supplies both specializations. Sonatina
+checks one total helper per layer and allows a parameter-free helper when
+Fe drops both factors. The ordered list is fixed before code generation.
+The mathematical certificate covers the graph. The compiler and hardware
+are tested separately. In the 8 + 8 PTX the two passes together have 26
+global load instructions, down from 36.
+
+Four runs per variant alternated generic-first and specialized-first
+in ABBA order with the same matched executable and fixtures. At 64 rows,
+8 + 8 CUDA Graphs dropped from 10.225 to 8.234 µs per transform. The
+respective sppark controls were 7.289 and 7.286 µs. Warm host times in
+the specialized run were 39.443 µs for Fe and 38.434 µs for sppark.
+These measurements include neither compilation nor parameter validation.

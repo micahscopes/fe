@@ -3137,6 +3137,44 @@ fn graph_layer(_ command: u32, _ d: usize) -> Layer {
         else if replay { WIN_LAYERS[d] } else { B65536[d] }
 }
 
+// On each half of a layer the last slot maximizes both factors in
+// phase: the prefix divides the half size and both digits are maximal.
+// A zero exponent there certifies multiplication by one on that port.
+const fn identity_ports(_ layers: [Layer;16]) -> u32 {
+    var mask: u32 = 0
+    var d: usize = 0
+    while d < 16 {
+        let layer = layers[d]
+        assert(layer.prefix == 1 << d && layer.suffix == 65536 >> d)
+        let last = butterfly(layer,32767)
+        let bit: u32 = (2*d).downcast_truncate()
+        if last.left == 0 { mask |= 1 << bit }
+        if last.right == 0 { mask |= 2 << bit }
+        d += 1
+    }
+    mask
+}
+
+const PREFIX_UNITS: u32 = identity_ports(PREFIX_LAYERS)
+const AXIS_UNITS: u32 = identity_ports(AXIS_LAYERS)
+const GRID_UNITS: u32 = identity_ports(GRID_LAYERS)
+const PRIVATE_UNITS: u32 = identity_ports(ACTIVE_TREE)
+const VISIBLE_UNITS: u32 = identity_ports(ACTIVE_VISIBLE)
+const WIN_UNITS: u32 = identity_ports(WIN_LAYERS)
+const BUSH_UNITS: u32 = identity_ports(B65536)
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn graph_identity_ports(_ command: u32, _ schedule: u32) -> u32 {
+    if schedule == 0 || schedule != browser_schedule(command) { return 0 }
+    if command == PREFIX_ID { PREFIX_UNITS }
+        else if command == AXIS_ID { AXIS_UNITS }
+        else if command == GRID_ID { GRID_UNITS }
+        else if command == GROUP_PRIVATE_ID { PRIVATE_UNITS }
+        else if command == GROUP_VISIBLE_ID { VISIBLE_UNITS }
+        else if command == 0xfffffff6 { WIN_UNITS } else { BUSH_UNITS }
+}
+
 // One node at a time keeps the graph proportional to the visible window.
 // The index is the first operand's global slot at the requested layer.
 fn graph_value(_ command: u32, _ schedule: u32, _ depth: u32, _ index: u32, _ field: u32) -> u32 {

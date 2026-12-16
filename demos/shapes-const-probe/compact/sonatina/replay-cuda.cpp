@@ -1,4 +1,5 @@
 // CUDA driver replay of generated cubins using the Vulkan fixture files.
+#include "pair-cubin.hpp"
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -131,9 +132,7 @@ int main(int argc, char **argv) try {
             p.start + p.width > 16 || (p.mask >> (p.width - 1)) != 1 ||
             (trace && p.mask != (1u << p.width) - 1))
           throw runtime_error("bad region");
-        const auto cubin = path(argv[1]) / ("cuda-" + to_string(depth) + "-" +
-                                            to_string(p.width) + "-" +
-                                            to_string(p.mask) + ".cubin");
+        const auto cubin = pair_cubin(argv[1], depth, p.width, p.mask, factors);
         CHECK(cuModuleLoad, &p.module, cubin.c_str());
         CHECK(cuModuleGetFunction, &p.kernel, p.module, "pair_pass");
         CHECK(cuMemAlloc_v2, &p.output, p.rows() * ROW + 4);

@@ -1,4 +1,5 @@
 // One CUDA runtime, stream and timing protocol for generated cubins and sppark.
+#include "pair-cubin.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -46,6 +47,7 @@ struct Schedule {
   uint32_t *params = nullptr;
 
   void load(const std::string &root, const std::string &dir) {
+    auto table = read_words(dir + "/params", 16);
     std::ifstream plan(dir + "/plan");
     unsigned depth = 0, start, width, mask;
     std::string kind, file;
@@ -58,8 +60,7 @@ struct Schedule {
       Pass pass{};
       pass.start = start;
       pass.width = width;
-      auto path = root + "/cuda-" + std::to_string(start) + "-" +
-                  std::to_string(width) + "-" + std::to_string(mask) + ".cubin";
+      auto path = pair_cubin(root, start, width, mask, table);
       CUDA_OK(cudaLibraryLoadFromFile(&pass.lib, path.c_str(), nullptr, nullptr,
                                       0, nullptr, nullptr, 0));
       CUDA_OK(cudaLibraryGetKernel(&pass.kernel, pass.lib, "pair_pass"));
@@ -68,7 +69,6 @@ struct Schedule {
     }
     if (depth != 16 || passes.size() != 2)
       throw std::runtime_error("expected two passes");
-    auto table = read_words(dir + "/params", 16);
     CUDA_OK(cudaMalloc(&params, table.size() * 4));
     CUDA_OK(cudaMemcpy(params, table.data(), table.size() * 4,
                        cudaMemcpyHostToDevice));

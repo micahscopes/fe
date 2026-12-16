@@ -1,3 +1,4 @@
+import {checkedPorts,layerProgram} from './pair-program.mjs'
 // Build a self-contained WebGPU test from the exact certified graph export.
 import {execFileSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
@@ -7,7 +8,10 @@ import {passFixture} from './pass-fixture.mjs'
 import vm from 'node:vm'
 import assert from 'node:assert/strict'
 
-const [dir,emit,graph,key,native]=process.argv.slice(2)
+const args=process.argv.slice(2)
+const specialize=args.at(-1)==='--units'
+if(specialize) args.pop()
+const [dir,emit,graph,key,native]=args
 if(native) mkdirSync(join(native,key),{recursive:true})
 const local=name=>readFileSync(new URL(name,import.meta.url),'utf8')
 const proof=local('../verification/OrbitPaths.lean')
@@ -25,6 +29,7 @@ const trap=()=>{throw Error('Fe fault')}
 const {instance:{exports:fe}}=await WebAssembly.instantiate(wasm,{env:{
     __fe_revert:trap,receive_input:trap,sys_wasm_log_u64:trap,
 }})
+const ports=specialize?checkedPorts(fe,setup,key):0
 const plan=[]
 let start=0
 for(const [i,width] of steps.entries()) {
@@ -46,7 +51,7 @@ for(const [i,width] of steps.entries()) {
         const mask=mode==='trace'?(1<<width)-1:cuts.reduce((m,j)=>m|(1<<j),0)
         const name='pass-'+start+'-'+width+'-'+mask+'-'+mode
         const file=native?join(native,key,name+'.spv'):join(dir,name+'.wgsl')
-        execFileSync(emit,[join(dir,'sona_butterfly.wasm.sona'),file,'nt_weighted','16',String(start),String(width),String(mask)])
+        execFileSync(emit,[join(dir,'sona_butterfly.wasm.sona'),file,layerProgram(ports,start,width).entry,'16',String(start),String(width),String(mask)])
         if(native) manifest.push([mode,start,width,mask,name+'.spv'].join(' '))
         else shaders[mode]=readFileSync(file,'utf8')
     }
