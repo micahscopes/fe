@@ -77,12 +77,16 @@ const ZERO_ANSWER: State = [
 ];
 
 // Work in native u64 lanes and apply theta, rho/pi, chi and iota in coordinate order.
-fn keccak_f1600(mut state: State) -> State {
+fn keccak_f1600(state: State) -> State {
+    keccak_prefix(state, 24)
+}
+
+fn keccak_prefix(mut state: State, end: usize) -> State {
     const RHO: [u32; 25] = [
         0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56,
         14,
     ];
-    for rc in ROUND_CONSTANTS {
+    for &rc in &ROUND_CONSTANTS[..end] {
         let parity: [u64; 5] =
             std::array::from_fn(|x| (0..5).fold(0, |sum, y| sum ^ state[x + 5 * y]));
         let mut rotated = [0; 25];
@@ -427,5 +431,122 @@ fn checkpoint_chains() {
         )
         .unwrap();
         std::fs::write(path, wgsl).unwrap();
+    }
+}
+
+#[test]
+fn observed_rounds() {
+    check_observer(false);
+}
+
+#[test]
+fn observed_chains() {
+    check_observer(true);
+}
+
+// Two independently labelled inputs. Keep the same output buffer between
+// launches so the second pass must preserve a first-pass observation.
+fn check_observer(chains: bool) {
+    let (package, entry, steps, width, header) = if chains {
+        ("chains", "observed_chains", 15, 5, 10)
+    } else {
+        ("permutation", "observed_rounds", 24, WORDS, 3)
+    };
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Gpu);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../demos/sphincs/fe")
+        .join(package)
+        .canonicalize()
+        .unwrap();
+    let url = Url::from_directory_path(path).unwrap();
+    assert!(!driver::init_ingot(&mut db, &url));
+    driver::generation::prepare_ingots(&mut db, std::slice::from_ref(&url)).unwrap();
+    let ingot = db.workspace().containing_ingot(&db, url).unwrap();
+    let diags = db.run_on_ingot(ingot);
+    assert!(diags.is_empty(), "{}", diags.format_diags(&db));
+    let top = db.top_mod(ingot.root_file(&db).unwrap());
+    let kernel = lower_function(&db, find_func(&db, top, entry).unwrap()).unwrap();
+    let (wgsl, _) = wgsl_roundtrip(&kernel.module);
+    assert!(kernel.manifest.as_ref().unwrap().status);
+    let mut cases = Vec::new();
+    let initial = [
+        [0; 25],
+        std::array::from_fn(|i| (i as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15)),
+    ];
+    let empty = vec![SENTINEL; 5 * width];
+    for k in 1..steps {
+        let cut = if chains {
+            if k == 8 { 8 } else { 7 }
+        } else {
+            12
+        };
+        let reference = |end| {
+            if chains {
+                vector::chain_case(31 + k % 2, true, 0, end).1
+            } else {
+                initial
+                    .iter()
+                    .flat_map(|s| words(keccak_prefix(*s, end)))
+                    .collect()
+            }
+        };
+        let mut current = reference(0);
+        let mut output = empty.clone();
+        for (start, end) in [(0, cut), (cut, steps)] {
+            let mut input = if chains {
+                let mut v = vector::chain_case(31 + k % 2, true, start, end).0;
+                v.insert(9, k as u32);
+                v
+            } else {
+                let mut v = vec![2, k as u32, start as u32];
+                v.extend(reference(start));
+                v
+            };
+            assert_eq!(&input[header..], current);
+            input[header..].copy_from_slice(&current);
+            let mut expected = empty.clone();
+            expected[..2 * width].copy_from_slice(&reference(end));
+            if k <= end {
+                expected[2 * width..4 * width].copy_from_slice(&reference(k));
+            }
+            let mut stage = StageState {
+                buffers: BTreeMap::from([(0, input.clone()), (1, output)]),
+                global_x: 0,
+            };
+            if [1, cut, steps - 1].contains(&k) {
+                let gpu = device::run_stage(&wgsl, &stage.buffers, 1, 1, true);
+                assert_eq!(gpu.status, Some(0));
+                assert_eq!(gpu.output, expected, "device {entry} k={k} start={start}");
+            }
+            assert_eq!(
+                run_dispatch(&kernel.module, kernel.root, &mut stage, 3).unwrap(),
+                Dispatch::Completed
+            );
+            output = stage.buffers.remove(&1).unwrap();
+            assert_eq!(output, expected, "GIR {entry} k={k} start={start}");
+            current.copy_from_slice(&output[..2 * width]);
+            cases.push([input, expected]);
+        }
+    }
+    for (k, start) in [(0, 0), (steps, 0), (1, 1)] {
+        let mut input = cases[0][0].clone();
+        input[if chains { 9 } else { 1 }] = k as u32;
+        input[2] = start;
+        let mut stage = StageState {
+            buffers: BTreeMap::from([(0, input), (1, empty.clone())]),
+            global_x: 0,
+        };
+        assert!(matches!(
+            run_dispatch(&kernel.module, kernel.root, &mut stage, 3).unwrap(),
+            Dispatch::Faulted { .. }
+        ));
+        assert_eq!(stage.buffers[&1], empty);
+    }
+    if let Some(dir) = common::out_dir() {
+        std::fs::write(dir.join(format!("{entry}.wgsl")), wgsl).unwrap();
+        std::fs::write(dir.join(format!("{entry}.json")), format!("{cases:?}")).unwrap();
     }
 }

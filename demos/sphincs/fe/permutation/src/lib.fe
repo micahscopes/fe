@@ -326,3 +326,43 @@ fn checkpoint_rounds() {
         }
     }
 }
+
+/// A late observer reads the second bank only after both passes finish.
+/// The first bank feeds the next pass. Only the pass containing the
+/// requested round may write the second bank, including at a direct cut.
+#[cfg(target = "gpu")]
+pub fn observed_rounds() uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>,
+) {
+    let index = at.global_x()
+    let count = src.load(0)
+    if index >= count { return }
+    let k = src.load(1) as usize
+    let start = src.load(2) as usize
+    assert(k > 0 && k < 24)
+    let cut = LATE[k]
+    assert(cut != 0 && (start == 0 || start == cut))
+    let end: usize = if start == 0 { cut } else { 24 }
+    let base = (index as usize) * 50
+    var state: State = [ZERO; 25]
+    for i in 0..25 {
+        let offset = base + 3 + 2*i
+        state[i] = Lane { lo: src.load(offset), hi: src.load(offset+1) }
+    }
+    var first = start
+    if start < k && k <= end {
+        rounds(mut state, start, k)
+        write_state(ref state, (count as usize)*50 + base)
+        first = k
+    }
+    rounds(mut state, first, end)
+    write_state(ref state, base)
+}
+
+#[cfg(target = "gpu")]
+fn write_state(_ state: ref State, _ base: usize) uses (dst: mut WriteBuffer<1, u32>) {
+    for i in 0..25 {
+        dst.store(base + 2*i, state[i].lo)
+        dst.store(base + 2*i + 1, state[i].hi)
+    }
+}

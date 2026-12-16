@@ -403,17 +403,22 @@ pub fn checkpoint_chains() uses (
 fn lower_chain(_ index: u32, _ group: u32, _ extra: usize) uses (
     src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>,
 ) {
+    let label = lower_label(index)
+    map_chain(index, ref label, group, extra)
+}
+
+#[cfg(target = "gpu")]
+fn lower_label(_ index: u32) -> ChainLabel uses (src: ReadBuffer<0, u32>) {
     let row = src.load(1) + index / COLUMNS
     let second = row >= LOWER_WIDTH
     let tree = src.load(8)
     let layer: u8 = if second { 1 } else { 0 }
-    let label = ChainLabel {
+    ChainLabel {
         layer: layer,
         tree: TreeId { high: 0, low: if second { tree / LOWER_WIDTH } else { tree } },
         keypair: row % LOWER_WIDTH,
         chain_index: index % COLUMNS,
     }
-    map_chain(index, ref label, group, extra)
 }
 
 #[cfg(target = "gpu")]
@@ -553,4 +558,54 @@ fn checkpoint_law() {
             }
         }
     }
+}
+
+#[cfg(target = "gpu")]
+fn read_digest(_ base: usize) -> Digest uses (src: ReadBuffer<0, u32>) {
+    var value: Digest = [0; 18]
+    for i in 0..18 {
+        value[i] = low_byte(src.load(base+i/4) >> byte_shift(i))
+    }
+    value
+}
+
+#[cfg(target = "gpu")]
+fn write_digest(_ value: ref Digest, _ base: usize) uses (dst: mut WriteBuffer<1, u32>) {
+    for i in 0..5 {
+        var word: u32 = 0
+        for j in 0..4 {
+            let byte = 4*i+j
+            if byte < 18 { word = word | ((value[byte] as u32) << byte_shift(j)) }
+        }
+        dst.store(base+i, word)
+    }
+}
+
+/// Same header as checkpoint_chains. Pack the late observation after
+/// the endpoint bank. Resume with the absolute chain address at the cut.
+#[cfg(target = "gpu")]
+pub fn observed_chains() uses (
+    at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>,
+) {
+    let index = at.global_x()
+    let count = src.load(0)
+    if index >= count { return }
+    let k = src.load(9)
+    let start = src.load(2)
+    assert(k > 0 && k < STEPS)
+    let cut: u32 = LATE[k as usize].downcast_truncate()
+    assert(cut != 0 && (start == 0 || start == cut))
+    let end = if start == 0 { cut } else { STEPS }
+    let label = lower_label(index)
+    let seed = read_digest(3)
+    let base = (index as usize)*5
+    var value = read_digest(10+base)
+    var first = start
+    if start < k && k <= end {
+        value = chain(ref seed, ref label, value, start, k)
+        write_digest(ref value, (count as usize)*5+base)
+        first = k
+    }
+    value = chain(ref seed, ref label, value, first, end)
+    write_digest(ref value, base)
 }
