@@ -3422,6 +3422,53 @@ pub fn release_saved(_ created: u32) -> u32 uses (log: mut std::wasm::Log) {
     buffer_bridge::release(created,true)
 }
 
+// Project the exact set of bindings from the selected launch witness.
+// Setup always consumes group 6 and status 4. Axis two has its own ABI.
+fn profile_groups(_ plan: browser_plan::Plan) -> u32 {
+    var mask: u32 = 80
+    var i: u32 = 0
+    while i < plan.count {
+        let pass = plan.entries[i as usize]
+        let pipe = pass.pipeline
+        if pipe == 2 { mask |= 384 }
+        else {
+            mask |= (1 << (2*pipe + pass.source)) | (1 << (4+pipe))
+        }
+        i += 1
+    }
+    mask
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn selected_groups(_ command: u32) -> u32 uses (log: mut std::wasm::Log) {
+    if profile_base(command) == 0 { return 0 }
+    let mask = profile_groups(launch_plan_for(command))
+    buffer_bridge::selected_bindings(false,command == PREFIX_ID,mask)
+    if (mask & 384) != 0 { buffer_bridge::second_axis() }
+    mask
+}
+
+// Reject an underfunded request before emitting even the setup module.
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn selected_batch(_ command: u32, _ budget: u32) -> u32 uses (log: mut std::wasm::Log) {
+    let base = profile_base(command)
+    let bytes = if command == PREFIX_ID { SAVED_BYTES } else { ARENA_BYTES }
+    if base == 0 || budget < bytes { return 0 }
+    let plan = launch_plan_for(command)
+    let groups = profile_groups(plan)
+    let pair = shader_pair(command)
+    let start: u32 = if pair == 6 { 13 } else { 2*pair }
+    var kernels: u32 = 1
+    if (groups & 32) != 0 { kernels |= 2 }
+    if (groups & 256) != 0 { kernels |= 4 }
+    std::wasm::log_u64(base as u64)
+    std::wasm::log_u64(plan.word as u64)
+    std::wasm::log_u64(bytes as u64)
+    pipeline_bridge::issue_mask(kernels << start)
+}
+
 // Start, length and presence of a separate first-layer output.
 #[cfg(target = "wasm")]
 #[unsafe(export)]

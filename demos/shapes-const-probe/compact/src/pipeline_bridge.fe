@@ -62,13 +62,20 @@ const SOURCES: [u32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
 pub const READY: u32 = 65536
 
 pub fn issue() -> u32 uses (log: mut Log) {
+    issue_mask(READY-1)
+}
+
+pub fn issue_mask(_ mask: u32) -> u32 uses (log: mut Log) {
+    if mask == 0 || mask >= READY { return 0 }
     var slot: u32 = 0
     while slot < 16 {
-        let shader = gpu::createShaderModule(SOURCES[slot as usize])
-        gpu::createComputePipelineAsync(slot, PipelineDescriptor { shader })
+        if (mask & (1 << slot)) != 0 {
+            let shader = gpu::createShaderModule(SOURCES[slot as usize])
+            gpu::createComputePipelineAsync(slot, PipelineDescriptor { shader })
+        }
         slot += 1
     }
-    READY*2 - 1
+    READY + mask
 }
 
 // Pending bits can be discharged in any order. Zero is absorbing failure.

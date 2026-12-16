@@ -1,6 +1,7 @@
 // Run on a secure WebGPU origin with the complete local preview HTML.
 // The temporary frame is always removed, including after an assertion.
 const checkPreview = async html=>{
+    html=html.replace('const verifyAll=false','const verifyAll=true')
  const frame=document.createElement('iframe')
  frame.style='position:fixed;inset:0;z-index:999999;width:900px;height:800px;background:white'
  frame.srcdoc=html; document.body.append(frame)
@@ -199,6 +200,7 @@ const checkPreview = async html=>{
 // Instrument only the disposable test frame. An injected lane fault, a
 // stale schedule or a guard overwrite must stop before the next submit.
 async function checkRefusal(html){
+    html=html.replace('const verifyAll=false','const verifyAll=true')
     const cases=[
         ['shader-ref','const sources=[assets','words[1]=3;const sources=[assets',0,'Invalid shader reference'],
         ['pipeline-duplicate','const sources=[assets','words[5]=0;const sources=[assets',0,'Invalid pipeline completion'],
@@ -286,6 +288,7 @@ async function checkRefusal(html){
 // Reconstruct launch fields from bindings and queue writes, independently
 // of the words array passed back by the Wasm entry.
 async function tracePreview(html) {
+    html=html.replace('const verifyAll=false','const verifyAll=true')
     function inject(needle,replacement) {
         if (html.split(needle).length!==2) throw Error('missing or ambiguous trace point '+needle)
         html=html.replace(needle,()=>replacement)
@@ -439,6 +442,7 @@ async function tracePreview(html) {
 // Hold the first two setup replies until both requests are in flight,
 // then exchange their tickets. Neither may authorize another dispatch.
 async function checkCrossed(html){
+    html=html.replace('const verifyAll=false','const verifyAll=true')
     const frame=document.createElement('iframe')
     try{
         frame.srcdoc=html.replace('const setup={}',`const setup={};window.tickets=[]
@@ -466,6 +470,7 @@ async function checkCrossed(html){
 
 // Fresh device per sample. Exclude module compilation and page rendering.
 async function timeWaves(html){
+    html=html.replace('const verifyAll=false','const verifyAll=true')
     const results=[]
     for(const width of [1,2,2,1,1,2,2,1]){
         const frame=document.createElement('iframe')
@@ -487,6 +492,7 @@ async function timeWaves(html){
 // Let WebGPU compile normally but release replies in descending slot order.
 // In the rejection case the last two successful requests must still retire.
 async function checkCompilation(html){
+    html=html.replace('const verifyAll=false','const verifyAll=true')
     const results=[]
     for(const reject of [false,true]){
         const frame=document.createElement('iframe')
@@ -527,6 +533,7 @@ async function checkCompilation(html){
 // Exercise the device driver in disposable frames. Inject loss at a map
 // boundary without destroying the desktop session's actual adapter.
 async function checkDevice(html){
+    html=html.replace('const verifyAll=false','const verifyAll=true')
     const cases=[
         ['no adapter','await host.GPU_requestAdapter(host.Navigator_get_gpu(navigator))','null','1',0,'No WebGPU adapter'],
         ['adapter rejection','await host.GPU_requestAdapter(host.Navigator_get_gpu(navigator))',
@@ -579,6 +586,7 @@ async function checkDevice(html){
 
 // Observe actual release calls after success and failed prefixes.
 async function checkRelease(html) {
+    html=html.replace('const verifyAll=false','const verifyAll=true')
     const results=[]
     for(const [name,count,needle,change] of [
         ['partial',3,'arena.push(host.GPUDevice_createBuffer','if(slot===3)throw Error("partial");arena.push(host.GPUDevice_createBuffer'],
@@ -609,6 +617,7 @@ async function checkRelease(html) {
 
 // Instrument only the generated wrappers in a disposable frame.
 async function checkCatalogHost(html){
+    html=html.replace('const verifyAll=false','const verifyAll=true')
     const instrumented=html.replace('const host={','window.hits={};const host={')
         .replace(/((?:GPU|Navigator)\w+):\((?:self,)?\.\.\.args\)=>\{/g,'$&window.hits.$1=(window.hits.$1||0)+1;')
     const frame=document.createElement('iframe')
@@ -637,6 +646,7 @@ async function checkCatalogHost(html){
 // Exercise the error-only getter using a separate disposable device.
 // Do not disturb any device used by the surrounding page.
 async function checkCatalogLoss(html) {
+    html=html.replace('const verifyAll=false','const verifyAll=true')
     const frame=document.createElement('iframe')
     try {
         frame.srcdoc=html.replace('const assets=', 'window.testHost=host;const assets=')
@@ -669,6 +679,7 @@ async function checkCatalogLoss(html) {
 // for one lane, then restore them before the real loads. Only the extra
 // assertion can turn that mutation into a failed run.
 async function checkExchange(html){
+    html=html.replace('const verifyAll=false','const verifyAll=true')
     const anchor='if ports[2] >= 128u || ports[3] >= 128u {'
     const kernels=['table_round','win_round','active_private_round','active_visible_round']
     if(html.split(anchor).length!==kernels.length+1)throw Error('Expected all cooperative kernels')
@@ -746,4 +757,128 @@ async function timeBundles(before,after,rounds=12,profileInputs=false){
         }
     }
     return samples
+}
+
+// Observe actual WebGPU calls in a disposable frame. Keep the shipped
+// demand path enabled, including product verification on the first visit.
+async function checkDemand(html){
+    const frame=document.createElement('iframe')
+    const wait=ms=>new Promise(r=>setTimeout(r,ms))
+    frame.srcdoc=html.replace('<script type="module">',`<script>
+    window.calls=[]
+    for(const [type,name] of [[GPUDevice,'createShaderModule'],[GPUDevice,'createBuffer'],
+        [GPUDevice,'createBindGroup'],[GPUQueue,'submit'],[GPUBuffer,'destroy'],[GPUDevice,'destroy']]){
+        const action=type.prototype[name]
+        type.prototype[name]=function(...args){
+            calls.push([type.name+'.'+name,args[0]?.size??0])
+            return action.apply(this,args)
+        }
+    }
+    </script><script type="module">`)
+    document.body.append(frame)
+    try{
+        const results=[]
+        const doc=()=>frame.contentDocument
+        const el=q=>doc().querySelector(q)
+        const choose=i=>{
+            const s=el('select')
+            s.selectedIndex=i
+            s.dispatchEvent(new Event('change'))
+        }
+        let offset=0
+        async function verify(name,modules,slots,submits,buffers,bytes){
+            for(let i=0;i<600;i++){
+                await wait(25)
+                const status=el('#status')?.textContent
+                if(status?.startsWith('Unable'))throw Error(status)
+                if(el('footer')&&el('select').value===name&&status.includes('65,536 outputs verified on 3 inputs'))break
+                if(i===599)throw Error('Timeout '+name+' '+status)
+            }
+            const calls=frame.contentWindow.calls.slice(offset)
+            offset+=calls.length
+            const count=key=>calls.filter(([op])=>op===key).length
+            const observed=[count('GPUDevice.createShaderModule'),count('GPUDevice.createBindGroup'),
+                count('GPUQueue.submit'),count('GPUDevice.createBuffer'),calls.reduce((sum,[,n])=>sum+n,0)]
+            if(observed.join()!==[modules,slots,submits,buffers,bytes].join()||
+                count('GPUBuffer.destroy')!==buffers||count('GPUDevice.destroy')!==+(modules>0))
+                throw Error(name+' resources '+observed)
+            results.push([name,...observed])
+        }
+        const base=4*4*65536+32
+        const ask=i=>doc().querySelectorAll('fieldset button')[i].click()
+        await verify('axes@measured',4,8,8,12,base+16*1040+20)
+        ask(0)
+        await verify('prefix@exposed',3,6,7,7,base+4*65536+8)
+        ask(1)
+        await verify('groups@exposed',2,5,13,6,base)
+        ask(2)
+        await verify('groups@exposed',0,0,0,0,0)
+        if(el('fieldset [aria-pressed=true]').dataset.event!=='2')throw Error('stale demand')
+        // Supersede two unstarted requests within the same task.
+        choose(2);choose(3);choose(7)
+        await verify('b65536@measured',1,4,25,6,base)
+        choose(2)
+        await verify('grid@measured',2,5,7,6,base)
+        choose(3)
+        await verify('groups@measured',2,6,10,6,base)
+        choose(5)
+        await verify('cached@measured',2,6,10,6,base)
+        choose(6)
+        await verify('cached@exposed',2,5,13,6,base)
+        choose(8)
+        await verify('b65536@exposed',1,4,28,6,base)
+        choose(9)
+        await verify('rtx@replay',2,6,10,6,base)
+        ask(0)
+        await verify('prefix@exposed',0,0,0,0,0)
+        return results
+    }finally{frame.remove()}
+}
+
+// Neither a forged receipt nor an underfunded job may start compiling.
+// A superseded job already on the device must drain without replacing a
+// newer cached view, even when its compilation fails.
+async function checkDemandFailure(html){
+    const results=[]
+    for(const test of ['word','space','group','superseded','device']){
+        const frame=document.createElement('iframe')
+        const wait=ms=>new Promise(r=>setTimeout(r,ms))
+        try{
+            let source=html.replace('async function execute(){',`async function execute(){
+                if(selection.name==='prefix@exposed')window.attempt={compiled:0,sent:0,released:0}`)
+                .replace('const shader=host.', 'if(window.attempt)attempt.compiled++;const shader=host.')
+                .replace('host.GPUQueue_submit(host.GPUDevice_get_queue(device),',
+                    'if(window.attempt)attempt.sent++;host.GPUQueue_submit(host.GPUDevice_get_queue(device),')
+                .replace('host.GPUDevice_destroy(device)','if(window.attempt)attempt.released++;host.GPUDevice_destroy(device)')
+            if(test==='word')source=source.replace('profile,command,schedule}', 'profile,command,schedule:schedule^1}')
+            if(test==='space')source=source.replace('const budget=3*1024*1024','const budget=1310759')
+            if(test==='group')source=source.replace('needed=fe.selected_groups(command)','needed=fe.selected_groups(command);if(saved)words[0]=3')
+            if(test==='device')source=source.replace('schedule=previous.value','schedule=(previous.value^(saved?1:0))>>>0')
+            if(test==='superseded')source=source.replace('pipeline=await compile(sources[source])',
+                'if(window.attempt&&slot===13){await new Promise(done=>window.drain=done);throw Error("late error")}pipeline=await compile(sources[source])')
+            frame.srcdoc=source
+            document.body.append(frame)
+            const w=frame.contentWindow,el=q=>frame.contentDocument.querySelector(q)
+            for(let i=0;i<400&&!el('footer');i++)await wait(25)
+            if(!el('footer'))throw Error('initial view '+el('#status')?.textContent)
+            el('fieldset button').click()
+            if(test==='superseded'){
+                for(let i=0;i<400&&!w.drain;i++)await wait(25)
+                const select=el('select')
+                select.selectedIndex=0
+                select.dispatchEvent(new Event('change'))
+                w.drain()
+            }
+            for(let i=0;i<400&&!w.attempt?.released;i++)await wait(25)
+            await wait(40)
+            const {compiled,sent,released}=w.attempt
+            const message=el('#status').textContent
+            const reason={word:'Invalid selected schedule',space:'Invalid selected schedule',group:'Invalid binding',device:'Unexpected device schedule',superseded:'10 + 6 layers'}
+            if(released!==1||compiled!==(test==='word'||test==='space'?0:test==='superseded'?2:3)||sent!==+(test==='device')||
+               !!el('footer')!==(test==='superseded')||!message.includes(reason[test]))
+                throw Error(test+' '+JSON.stringify(w.attempt)+' '+message)
+            results.push([test,compiled,sent,released,message])
+        }finally{frame.remove()}
+    }
+    return results
 }

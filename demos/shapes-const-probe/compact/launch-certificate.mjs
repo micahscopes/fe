@@ -523,3 +523,43 @@ theorem routes : firstServes retained 65536 (.snapshot) = true ∧
     firstServes boundary 0 (.snapshot) = true := by decide +kernel
 #print axioms routes
 end first_layer`)
+
+// An isolated job must consume precisely the pipelines and bindings
+// used in the independently captured full batch, with the same epoch.
+log=[]
+assert.equal(fe.profile_waves(3*1024*1024),2)
+const epochs=new Map()
+for(let i=0;i<log.length;i+=2)epochs.set(log[i],log[i+1])
+for(const [name,{command,schedule}] of Object.entries(setup)){
+    const saved=name==='prefix@exposed'
+    const bytes=4*4*65536+32+(saved?4*65536+8:0)
+    log=[]
+    assert.equal(fe.selected_batch(command,bytes-1),0)
+    assert.deepEqual(log,[])
+    const start=({prefix:13,axes:10,grid:8,rtx:2})[name.split('@')[0]]??
+        (name.startsWith('groups@')?(name.endsWith('exposed')?6:4):0)
+    const slots=new Set([start]), groups=new Set([4,6])
+    for(const [,,pipe,,src] of traces[name]){
+        slots.add(start+pipe)
+        groups.add(pipe===2?7:2*pipe+src)
+        groups.add(pipe===2?8:4+pipe)
+    }
+    let state=fe.selected_batch(command,bytes)
+    const ordered=[...slots].sort((x,y)=>x-y)
+    assert.deepEqual(log,[epochs.get(command),schedule,bytes,...ordered.flatMap(x=>[x,x,x])])
+    assert.equal(state,65536+ordered.reduce((m,x)=>m|(1<<x),0))
+    for(let i=0;i<16;i++)if(!slots.has(i))assert.equal(fe.pipeline_reply(state,i,i,1),0)
+    for(const slot of ordered.reverse())state=fe.pipeline_reply(state,slot,slot,1)
+    assert.equal(state,65536)
+    log=[]
+    assert.equal(fe.selected_groups(command),[...groups].reduce((m,x)=>m|(1<<x),0))
+    const seen=[]
+    for(let pc=0;pc<log.length;pc+=4+log[pc+3])seen.push(log[pc])
+    assert.deepEqual(seen.sort(),[...groups].sort())
+}
+for(const unknown of [0,0xfffffffa,0xffffffff]){
+    log=[]
+    assert.equal(fe.selected_batch(unknown,0xffffffff),0)
+    assert.equal(fe.selected_groups(unknown),0)
+    assert.deepEqual(log,[])
+}

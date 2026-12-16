@@ -202,6 +202,10 @@ pub fn readback(_ destination: u32, _ publication: u32) -> u32 uses (log: mut Lo
 // pipeline has an independent status layout. Setup uses the ordinary
 // pipeline with the parameter table bound as its output.
 pub fn bindings(_ product: bool, _ saved: bool) uses (log: mut Log) {
+    selected_bindings(product,saved,127)
+}
+
+pub fn selected_bindings(_ product: bool, _ saved: bool, _ mask: u32) uses (log: mut Log) {
     let status = Buffer { slot: STATUS }
     let table = Buffer { slot: PARAMS }
     var pipe: u32 = 0
@@ -210,6 +214,10 @@ pub fn bindings(_ product: bool, _ saved: bool) uses (log: mut Log) {
         var side: u32 = 0
         let copy = saved && pipe == 1
         while side < count && (!copy || side == 0) {
+            if (mask & (1 << (2*pipe+side))) == 0 {
+                side += 1
+                continue
+            }
             let src = Buffer { slot: FIRST + side }
             let dst = Buffer { slot: FIRST + (1-side) }
             let _ = gpu::createBindGroup(2*pipe+side, GroupDescriptor {
@@ -217,9 +225,11 @@ pub fn bindings(_ product: bool, _ saved: bool) uses (log: mut Log) {
             })
             side += 1
         }
-        let _ = gpu::createBindGroup(4+pipe, GroupDescriptor {
-            pipeline: pipe, layout: 1, entries: [status; 4], count: 1,
-        })
+        if (mask & (1 << (4+pipe))) != 0 {
+            let _ = gpu::createBindGroup(4+pipe, GroupDescriptor {
+                pipeline: pipe, layout: 1, entries: [status; 4], count: 1,
+            })
+        }
         pipe += 1
     }
     if product { return }

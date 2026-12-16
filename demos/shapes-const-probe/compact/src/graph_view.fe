@@ -442,7 +442,7 @@ pub fn page() -> u32 uses (log: mut Log) {
     emit(b"<button type='button' data-event='1' aria-pressed='false'>Needs it immediately</button>")
     emit(b"<button type='button' data-event='2' aria-pressed='false'>Can wait, one word short</button>")
     emit(b"<p>Keeping a copy takes 65,536 extra words. Try changing the deadline or removing one word. Fe shows the cheapest eligible run from the measured profiles.</p></fieldset></form>")
-    emit(b"<div id='status' role='status'>Running the schedules and checking every output&hellip;</div>")
+    emit(b"<div id='status' role='status'>Running the selected schedule and checking every output&hellip;</div>")
     emit(b"<article></article>")
     emit(b"<aside>Use Left, Right, Home or End on a layer, or follow an input or output to its neighbor. Slot numbers start at zero. The exponent on each input gives the power of the transform root used as its weight.</aside>")
     product_panel()

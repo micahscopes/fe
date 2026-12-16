@@ -1,6 +1,6 @@
 // Generated WebGPU method bindings. Fe owns the profiles, command stream, launch
 // geometry, input data and output validation. Await each individual reply.
-async function runProfiles(assets,options) {
+async function runProfiles(assets,options,selection) {
     const wasm=Uint8Array.from(atob(assets.wasm),c=>c.charCodeAt(0))
     let words=[]
     const port=wordPort(()=>fe)
@@ -21,6 +21,19 @@ async function runProfiles(assets,options) {
         return {next,index:words[0],status:String.fromCharCode(...words.slice(1,sep)),
             html:String.fromCharCode(...words.slice(sep+1))}
     }
+    const guard=0xdeadbeef,profiles=new Map()
+    for(const option of options){
+        const entry=fe[option.dataset.entry]
+        words=[]
+        const count=entry(0,-1,0,guard)>>>0
+        if(count<1||count>16||words.length!==3) throw Error('Invalid profile.')
+        const [command,n,setupGroups]=words
+        if(profiles.has(command))throw Error('Duplicate profile.')
+        profiles.set(command,{command,n,setupGroups,count,option})
+    }
+    const names=new Map([...profiles].map(([command,p])=>[command,p.option.value]))
+    const selected=selection&&[...profiles.values()].find(p=>p.option.value===selection.name)
+    if(selection&&!selected)throw Error('Unknown selected profile.')
     let adapter,device,loss,receipt,failure
     const live=()=>{if(loss)throw loss}
     let state=fe.device_step(0,1)
@@ -79,13 +92,10 @@ async function runProfiles(assets,options) {
             if(pc===reply.length)return {cancel}
             if(reply[pc]===4){
                 const [,command,schedule,op,event]=reply
-                const matches=Object.keys(receipt.setup).filter(name=>{
-                    const run=receipt.setup[name]
-                    return run.command===command&&run.schedule===schedule
-                })
-                if(cancel||reply.length!==5||op!==2||event!==0||matches.length!==1)
-                    throw Error('No unique verified reader schedule.')
-                return {cancel,event,profile:matches[0]}
+                const profile=names.get(command)
+                if(cancel||reply.length!==5||op!==2||event!==0||!profile)
+                    throw Error('Invalid reader request.')
+                return {cancel,event,profile,command,schedule}
             }
             if(reply[pc++]!==2||!(reply[pc]<28))throw Error('Invalid render request.')
             const event=reply[pc++]
@@ -101,7 +111,7 @@ async function runProfiles(assets,options) {
     }
     async function execute(){
         live()
-        const U=GPUBufferUsage, guard=0xdeadbeef
+        const U=GPUBufferUsage
         const compile=code=>{
             const shader=host.GPUDevice_createShaderModule(device,host.GPUShaderModuleDescriptor_make_code(code))
             const stage=host.GPUProgrammableStage_make_module_entryPoint(shader,'main')
@@ -116,19 +126,28 @@ async function runProfiles(assets,options) {
         const budget=3*1024*1024
         const setup={}
         words=[]
-        let pending=fe.pipeline_batch()>>>0
+        let pending=(selected?fe.selected_batch(selected.command,budget):fe.pipeline_batch())>>>0
+        const [base,expected,required]=selected?words.splice(0,3):[]
+        if(selected&&(!base||!expected||!required||required>budget||
+            (selection.schedule!==undefined&&(selection.command!==selected.command||selection.schedule!==expected))))
+            throw Error('Invalid selected schedule.')
         const sources=[assets.base,assets.cached,assets.winner,assets.tile,
             assets.active_private,assets.active_private_round,assets.active_visible,assets.active_visible_round,
             assets.register_setup,assets.register_round,assets.axis_setup,assets.axis_first,assets.axis_second,
             assets.prefix_setup,assets.prefix_first,assets.prefix_second]
         const compiled=[], requests=[]
-        if(!pending||words.length!==3*sources.length)throw Error('Incomplete pipeline batch.')
+        const ready=1<<sources.length
+        let remaining=pending-ready
+        if(remaining<=0||remaining>=ready||words.length%3||(!selected&&words.length!==3*sources.length))throw Error('Incomplete pipeline batch.')
         for(let i=0;i<words.length;i+=3){
             const [source,module,slot]=words.slice(i,i+3)
             if(source!==module||!sources[source]||slot>=sources.length)
                 throw Error('Invalid shader reference.')
+            if(source!==slot||!(remaining&(1<<slot)))throw Error('Invalid pipeline completion.')
+            remaining&=~(1<<slot)
             requests.push({source,slot})
         }
+        if(remaining)throw Error('Incomplete pipeline batch.')
         // A failed compile must drain its siblings before device teardown.
         const replies=await Promise.allSettled(requests.map(async ({source,slot})=>{
             let pipeline
@@ -143,18 +162,13 @@ async function runProfiles(assets,options) {
         const rejection=replies.find(r=>r.status==='rejected')
         if(rejection)throw rejection.reason
         if(pending!==(1<<sources.length))throw Error('Invalid pipeline completion.')
-        const profiles=new Map()
-        for(const option of options){
-            const entry=fe[option.dataset.entry]
-            words=[]
-            const count=entry(0,-1,0,guard)>>>0
-            if(count<1||count>16||words.length!==3) throw Error('Invalid profile.')
-            const [command,n,setupGroups]=words
-            if(profiles.has(command))throw Error('Duplicate profile.')
-            profiles.set(command,{command,n,setupGroups,count,option})
-        }
         words=[]
-        const width=fe.profile_waves(budget)
+        if(selected){
+            profiles.clear()
+            profiles.set(selected.command,selected)
+            words.push(selected.command,base)
+        }
+        const width=selected?1:fe.profile_waves(budget)
         if(!width||words.length!==2*profiles.size)throw Error('Invalid wave plan.')
         const jobs=[]
         for(let i=0;i<words.length;i+=2){
@@ -171,7 +185,7 @@ async function runProfiles(assets,options) {
             if(!product&&(words.length!==2||![0,2,4,6,8,10,13].includes(start)||
                 length!==(start>=10?3:2)||saved!==+(start===13)))throw Error('Unknown shader range.')
             const pipelines=product?[product.pipeline]:compiled.slice(start,start+length)
-            if(pipelines.length!==length)throw Error('Missing shader.')
+            if(!pipelines[0]||(!selected&&pipelines.length!==length))throw Error('Missing shader.')
             const size=n*4, arena=[]
             try {
                 await performProfile({command,n,setupGroups,count,option,base,pipelines,size,arena,saved,product})
@@ -191,6 +205,8 @@ async function runProfiles(assets,options) {
             let queueState=base
             words=[]
             if((saved?fe.allocate_saved(n):fe.allocate_buffers(n))!==0||words.length!==(saved?21:18))throw Error('Invalid arena.')
+            if(selected&&!product&&words.reduce((sum,x,i)=>sum+(i%3===1?x:0),0)!==required)
+                throw Error('Unexpected arena size.')
             for(let i=0;i<words.length;i+=3){
                 const [slot,bytes,usage]=words.slice(i,i+3)
                 const allowed=slot===5?U.MAP_READ|U.COPY_DST:U.STORAGE|U.COPY_DST|(slot===1?0:U.COPY_SRC)
@@ -201,7 +217,12 @@ async function runProfiles(assets,options) {
             const [status,config,params,first,second,read]=arena
             const buffers=[first,second]
             words=[]
+            let needed=0
             if(product)fe.product_groups()
+            else if(selected){
+                needed=fe.selected_groups(command)
+                if(!needed)throw Error('Missing binding plan.')
+            }
             else if(saved)fe.saved_groups()
             else if(pipelines.length===3)fe.axis_groups()
             else fe.bind_groups()
@@ -216,6 +237,10 @@ async function runProfiles(assets,options) {
                    count!==(layout?1:extra?4:3)||ids.length!==count||
                    ids.some((id,i)=>i===3?id!==6:id>=5)||new Set(ids).size!==count)
                     throw Error('Invalid binding record.')
+                if(selected&&!product){
+                    if(!(needed&(1<<slot))||!pipelines[pipe])throw Error('Unexpected binding.')
+                    needed&=~(1<<slot)
+                }
                 const resources=ids.map(i=>arena[i])
                 const [a,b,c]=resources
                 // Check the binding contract before handing the descriptor to WebGPU.
@@ -226,7 +251,7 @@ async function runProfiles(assets,options) {
                 if(!valid)throw Error('Wrong binding role.')
                 handles.set(slot,bind(pipelines[pipe],layout,resources))
             }
-            if(product ? handles.size!==2||!handles.has(0)||!handles.has(4) : handles.size!==(saved?8:pipelines.length===3?9:7))throw Error('Incomplete bindings.')
+            if(product ? handles.size!==2||!handles.has(0)||!handles.has(4) : selected?needed!==0 : handles.size!==(saved?8:pipelines.length===3?9:7))throw Error('Incomplete bindings.')
             const flags=[handles.get(4),handles.get(5),handles.get(8)]
             // One in-flight request per buffer set. Copy guards and status
             // before releasing any readback, even on a private transition.
@@ -401,6 +426,7 @@ async function runProfiles(assets,options) {
                     const init=handles.get(6)
                     previous=await launch(0,init,setupGroups,2,0,0)
                     schedule=previous.value
+                    if(selected&&schedule!==expected)throw Error('Unexpected device schedule.')
                     continue
                 }
                 if(action!==2||words.length<10)throw Error('Fe rejected the GPU schedule.')
