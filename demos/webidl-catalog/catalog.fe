@@ -442,9 +442,11 @@ impl Catalog {
                         fragment.name.text(source), "\t", args.get(fragment.file))
                 }
             } else {
+                let op = callable(source, member.span)?
                 println!("surface\t", receiver.name.text(source), "\t", member.relation, "\t", fragment.name.text(source),
                     "\t", args.get(fragment.file), "\t", member.span.start - fragment.file_start,
-                    "\t", member.span.end - fragment.file_start)
+                    "\t", member.span.end - fragment.file_start,
+                    "\t", op.kind, "\t", op.name.text(source), "\t", op.minimum, "\t", op.count, "\t", op.variadic)
             }
         }
         Result::Ok(true)
@@ -469,6 +471,11 @@ impl Catalog {
                     println!("member\t", file, "\t", item.name.text(source), "\t",
                         member.start - item.file_start, "\t", member.end - item.file_start,
                         "\t", field.text(source), "\t", required)
+                } else if item.kind == INTERFACE || item.kind == MIXIN || item.kind == CALLBACK_INTERFACE || item.kind == NAMESPACE {
+                    let op = callable(source, member)?
+                    println!("member\t", file, "\t", item.name.text(source), "\t",
+                        member.start - item.file_start, "\t", member.end - item.file_start,
+                        "\t", op.kind, "\t", op.name.text(source), "\t", op.minimum, "\t", op.count, "\t", op.variadic)
                 } else {
                     println!("member\t", file, "\t", item.name.text(source), "\t",
                         member.start - item.file_start, "\t", member.end - item.file_start)
@@ -485,6 +492,87 @@ impl Catalog {
         }
         Result::Ok(true)
     }
+}
+
+// Project ordinary named operations and readonly attributes. Special
+// operations and constructors have different calling conventions.
+struct Callable { kind: u8, name: Span, minimum: usize, count: usize, variadic: bool }
+
+fn callable(_ source: MemSpan, _ span: Span) -> Result<ParseError, Callable> {
+    var cursor = Cursor { offset: span.start, end: span.end }
+    var op = Callable { kind: 0, name: EMPTY, minimum: 0, count: 0, variadic: false }
+    var first = cursor.next(source)?
+    if first.tag == 91 {
+        cursor.range_end(source, 93)?
+        first = cursor.next(source)?
+    }
+    let word = first.span
+    if word.is(source, "readonly") {
+        if cursor.next(source)?.span.is(source, "attribute") {
+            let (_, name) = cursor.range_end(source, 59)?
+            if name.start == name.end { return Result::Err(ParseError { offset: span.start }) }
+            op.kind = 2
+            op.name = name.identifier(source)
+        }
+        return Result::Ok(op)
+    }
+    if word.is(source, "static") || word.is(source, "getter") || word.is(source, "setter")
+        || word.is(source, "deleter") || word.is(source, "stringifier") || word.is(source, "constructor")
+        || word.is(source, "const") || word.is(source, "attribute") || word.is(source, "iterable")
+        || word.is(source, "async_iterable") || word.is(source, "async") || word.is(source, "maplike") || word.is(source, "setlike") {
+        return Result::Ok(op)
+    }
+    if first.tag == 40 { cursor.range_end(source, 41)? }
+    var previous = EMPTY
+    while true {
+        let token = cursor.next(source)?
+        if token.tag == 59 { return Result::Ok(op) }
+        if token.tag == END { return Result::Err(ParseError { offset: span.start }) }
+        if token.tag == 40 {
+            if previous.start == previous.end { return Result::Err(ParseError { offset: token.span.start }) }
+            op.kind = 1
+            op.name = previous.identifier(source)
+            break
+        }
+        if token.tag == 60 { cursor.range_end(source, 62)? }
+        previous = if token.tag == NAME { token.span } else { EMPTY }
+    }
+    var start = true
+    var optional = false
+    var defaulted = false
+    while true {
+        let token = cursor.next(source)?
+        if token.tag == END { return Result::Err(ParseError { offset: span.start }) }
+        if token.tag == 41 || token.tag == 44 {
+            if start {
+                if op.count != 0 || token.tag != 41 { return Result::Err(ParseError { offset: token.span.start }) }
+            } else {
+                op.count += 1
+                if !optional && !op.variadic { op.minimum += 1 }
+            }
+            if token.tag == 41 { break }
+            if op.variadic { return Result::Err(ParseError { offset: token.span.start }) }
+            start = true
+            optional = false
+            defaulted = false
+        } else if token.tag == 91 {
+            let _ = cursor.range_end(source, 93)?
+        } else {
+            if start { optional = token.span.is(source, "optional") }
+            start = false
+            if token.tag == 60 { cursor.range_end(source, 62)? }
+            if token.tag == 40 { cursor.range_end(source, 41)? }
+            if token.tag == 123 { cursor.range_end(source, 125)? }
+            if token.tag == 61 { defaulted = true }
+            if token.tag == 46 && !defaulted {
+                cursor.need(source, 46)?
+                cursor.need(source, 46)?
+                op.variadic = true
+            }
+        }
+    }
+    cursor.need(source, 59)?
+    Result::Ok(op)
 }
 
 // Extract the outer field name before any default. The member scanner
@@ -612,7 +700,7 @@ pub fn main() -> i32 uses (args: Args, fs: Fs, out: mut Stdout, err: mut Stderr)
         Result::Ok(edges) => {
             if !surface {
                 if let Result::Err(error) = catalog.print(bytes.span(), edges) {
-                    eprintln!("malformed dictionary field at byte ", error.offset)
+                    eprintln!("malformed member at byte ", error.offset)
                     return 1
                 }
             } else {

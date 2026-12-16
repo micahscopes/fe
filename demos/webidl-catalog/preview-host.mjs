@@ -1,44 +1,43 @@
 // Generate the preview method table. The Fe linker resolves the effective receiver.
-// WebIDL2 decodes member spans until the Fe member parser covers this syntax.
+// Fe supplies operation arities, readonly getters and dictionary fields.
 // Only the closed set of preview call sites may request a host operation.
 import {readFileSync,writeFileSync} from 'node:fs'
-import {createRequire} from 'node:module'
 import assert from 'node:assert/strict'
-import {resolve} from 'node:path'
-const [client,output,parser]=process.argv.slice(2)
-const {parse}=createRequire(import.meta.url)(resolve(parser))
+const [client,output]=process.argv.slice(2)
 const surfaces=new Map()
 function surface(receiver,kind="interface"){
     const id=kind+' '+receiver
     if(surfaces.has(id))return surfaces.get(id)
     const methods=new Map()
     for(const line of readFileSync(receiver+'.tsv','utf8').trimEnd().split('\n')){
-        const [tag,type,relation,owner,file,start,end,field,required]=line.split('\t')
+        const [tag,type,relation,owner,file,start,end,...metadata]=line.split('\t')
         assert(tag===(kind==='dictionary'?'field':'surface')&&type===receiver&&/^[1-4]$/.test(relation))
         assert.match(file,/^idl\/[\w.-]+\.idl$/)
         const source=readFileSync(file).subarray(Number(start),Number(end)).toString()
         if(kind==='dictionary'){
+            const [field,required]=metadata
             assert(field && /^(true|false)$/.test(required))
             assert(!methods.has(field),'duplicate dictionary field '+field)
             methods.set(field,{owner,file,start:Number(start),end:Number(end),source,
                 name:field,required:required==='true'})
             continue
         }
-        const [iface]=parse(kind+' '+receiver+' { '+source+' };')
-        assert.equal(iface.members.length,1)
-        const member=iface.members[0]
-        if(member.type==='attribute'&&member.readonly&&!member.special&&member.name){
-            const key='get_'+member.name
-            assert(!methods.has(key),'ambiguous getter '+receiver+'.'+member.name)
-            methods.set(key,[{owner,file,start:Number(start),end:Number(end),source,getter:member.name}])
+        const [category,name,minimum,count,variadic]=metadata
+        assert(metadata.length===5 && /^[012]$/.test(category))
+        if(category==='0')continue
+        assert.match(name,/^[A-Za-z_][A-Za-z_0-9-]*$/)
+        if(category==='2'){
+            const key='get_'+name
+            assert(!methods.has(key),'ambiguous getter '+receiver+'.'+name)
+            methods.set(key,[{owner,file,start:Number(start),end:Number(end),source,getter:name}])
+            continue
         }
-        if(member.type!=='operation'||member.special||!member.name)continue
-        const args=member.arguments
-        const min=args.filter(x=>!x.optional&&!x.variadic).length
-        const max=args.some(x=>x.variadic)?null:args.length
-        const family=methods.get(member.name)??[]
+        assert(/^\d+$/.test(minimum)&&/^\d+$/.test(count)&&/^(true|false)$/.test(variadic))
+        const min=Number(minimum),max=variadic==='true'?null:Number(count)
+        assert(min<=Number(count))
+        const family=methods.get(name)??[]
         family.push({owner,file,start:Number(start),end:Number(end),min,max,source})
-        methods.set(member.name,family)
+        methods.set(name,family)
     }
     surfaces.set(id,methods)
     return methods

@@ -33,6 +33,7 @@ const records = readFileSync(ledger, 'utf8').trimEnd().split('\n');
 let current = 0;
 let definitions = 0;
 let members = 0, fields = 0, requiredFields = 0;
+let operations = 0, getters = 0, variadics = 0;
 let links = 0;
 let crossFilePartials = 0;
 function consume(type, expected) {
@@ -70,6 +71,19 @@ for (const [file, ast] of tree) {
                 assert.deepEqual(metadata, [member.name, String(member.required)], name+'.'+member.name);
                 fields++;
                 if (member.required) requiredFields++;
+            } else if (['interface','interface mixin','callback interface','namespace'].includes(def.type)) {
+                let expected = [0,'',0,0,false];
+                if (member.type === 'operation' && !member.special && member.name) {
+                    const args = member.arguments;
+                    const variadic = args.some(a => a.variadic);
+                    expected = [1,member.name,args.filter(a=>!a.optional&&!a.variadic).length,args.length,variadic];
+                    operations++;
+                    if (variadic) variadics++;
+                } else if (member.type === 'attribute' && member.readonly && !member.special) {
+                    expected = [2,member.name,0,0,false];
+                    getters++;
+                }
+                assert.deepEqual(metadata, expected.map(String), file+' '+name+' '+write([member]));
             } else assert.deepEqual(metadata, []);
             assert(memberStart >= previousMemberEnd && memberEnd < end, `member outside ${name} in ${file}`);
             checkSpan(bytes, memberStart, memberEnd, write([member]));
@@ -88,4 +102,4 @@ for (const [file, ast] of tree) {
     }
 }
 assert.equal(current, records.length);
-console.log(JSON.stringify({ files: files.length, definitions, members, fields, requiredFields, links, crossFilePartials }));
+console.log(JSON.stringify({ files: files.length, definitions, members, fields, requiredFields, operations, getters, variadics, links, crossFilePartials }));

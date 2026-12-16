@@ -10,7 +10,7 @@ This restores the inventory checkpoint from the 2026-11-21 session
 01a1fe37-9db1-7f73-80a0-d4d329032994, lines 10395 and 42491–42675.
 The identifier helper is inlined and mutable locals use current Fe syntax.
 The inventory preserves member spans and extracts dictionary field names
-and required flags. It does not validate arbitrary
+and required flags, ordinary operation arities and readonly getters. It does not validate arbitrary
 Web IDL, resolve every type or generate an adapter. A matching corpus
 ledger alone cannot establish callable coverage. In particular the simple
 primary lookup uses a linear scan and rejects duplicate primary names.
@@ -35,8 +35,9 @@ tar -xzf parser.tgz package/dist/webidl2.js
 export LC_ALL=C
 ./catalog idl/*.idl > corpus.tsv
 node "$src/verify.mjs" idl corpus.tsv "$PWD/package/dist/webidl2.js"
-echo 'e32dbcf134aa485ceb8497d614b2def92d529a30a5c71c27deedc475eb1e09ef  corpus.tsv' | sha256sum -c
+echo 'e1ffbcbd0bd741f3d9b596a0944e0225469eee66e293c0e066fdb4a5da16a9ee  corpus.tsv' | sha256sum -c
 node "$src/check-fields.mjs"
+node "$src/check-calls.mjs"
 ```
 
 Replay on synthesis 3 matched 352 files, 3,736 declaration fragments,
@@ -49,6 +50,13 @@ The linked ledger counts both receiver and mixin edges of each includes
 declaration. This adds 272 edges over the initial inventory. The command
 rejects duplicate primaries, unknown targets, kind conflicts and inheritance
 cycles before emitting a surface.
+
+The same comparison matched 2,407 named ordinary operations (46 variadic)
+and 2,692 readonly attributes. Interface surface rows append category
+(0 excluded, 1 operation, 2 getter), normalized name, minimum argument
+count, declared argument count and variadic flag. Special members such as
+constructors, indexed getters and async iterables need separate handling.
+This projection does not establish argument types or exposure.
 
 From the same output directory run
 ```sh
@@ -78,11 +86,11 @@ for i in Navigator GPU GPUAdapter GPUDevice GPUDeviceLostInfo GPUQueue GPUBuffer
 do
     ./catalog --surface "$i" idl/*.idl >"$i.tsv" || exit 1
 done
-node "$SRC/preview-host.mjs" "$COMPACT/launch.js" gpu-host.js package/dist/webidl2.js
+node "$SRC/preview-host.mjs" "$COMPACT/launch.js" gpu-host.js
 cmp gpu-host.js "$COMPACT/gpu-host.js"
 ```
 
-Fe resolves member spans. WebIDL2 decodes signatures. The generator reads
+Fe resolves member spans and projects callable metadata. The generator reads
 explicit host calls in launch.js, writes the 25 methods, five getters and seven dictionary constructors
 and records their overloads in gpu-host.js.json. The standard preview
 bundles the checked-in gpu-host.js directly. No client rewriting occurs.
@@ -90,7 +98,7 @@ Removing the binding mixin from the compute pass surface must fail
 generation at setBindGroup.
 Browser overload conversion and exception handling still apply. Dictionary projections list fields in argument order. Inherited required
 fields must be present. Optional fields absent from the projection keep
-browser defaults. WebIDL2 still parses interface members and the JavaScript
+browser defaults. WebIDL2 is only a comparison oracle. The JavaScript
 client still chooses arguments and sequences asynchronous replies.
 
 Check a missing inherited field from the catalog output directory.
@@ -98,7 +106,7 @@ Check a missing inherited field from the catalog output directory.
 ```sh
 sed 's/GPUComputePipelineDescriptor_make_layout_compute/GPUComputePipelineDescriptor_make_compute/' \
     "$COMPACT/launch.js" >missing.js
-if node "$SRC/preview-host.mjs" missing.js rejected.js package/dist/webidl2.js 2>missing.log
+if node "$SRC/preview-host.mjs" missing.js rejected.js 2>missing.log
 then
     exit 1
 fi
