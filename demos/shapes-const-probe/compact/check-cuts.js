@@ -1,4 +1,4 @@
-// Browser oracle for the generated 16-point bush entries. No framework required.
+// Browser oracle for the generated 16-point entries. No framework required.
 async function checkCuts(shaders) {
     const adapter = await navigator.gpu.requestAdapter()
     if (!adapter || adapter.info.isFallbackAdapter) throw Error('hardware WebGPU required')
@@ -23,7 +23,7 @@ async function checkCuts(shaders) {
             // The third layer is inside the second half of the bush.
             // Its lower two frequency bits have already acquired the
             // outer phase for the remaining input digit.
-            if (end===3 || (end===2 && name==='right16')) {
+            if (end===3 || (end===2 && (name==='right16' || name==='hybrid16'))) {
                 let w=1n
                 for(let a=31n,e=(p-1n)/16n;e;e>>=1n,a=a*a%p)
                     if(e&1n) w=w*a%p
@@ -44,7 +44,7 @@ async function checkCuts(shaders) {
     try {
         const src=data(16), dst=data(34), cmd=data(1), status=data(1)
         const read=device.createBuffer({size:140,usage:U.COPY_DST|U.MAP_READ})
-        for (const name of ['split16','private16','publish16','observed16','middle16','left16','right16','guarded16']) {
+        for (const name of ['split16','private16','publish16','observed16','middle16','left16','right16','hybrid16','guarded16']) {
             const module=device.createShaderModule({code:shaders[name]})
             const pipe=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'main'}})
             const group=(index,buffers)=>device.createBindGroup({

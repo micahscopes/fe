@@ -4,6 +4,7 @@
 
 use core::num::IntDowncast
 use core::Copy
+pub use association::{self, Join, Tree, associate}
 pub use path::{self}
 pub use exchange::{self}
 pub use frontier::{self}

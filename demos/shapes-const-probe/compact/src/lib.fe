@@ -1,4 +1,4 @@
-use parallel_plan::{Resident, Offer, Joint, pair_in, by_exit, Ranked, Score, minimum, cheapest, measured_offer}
+use parallel_plan::{Join, associate, Resident, Offer, Joint, pair_in, by_exit, Ranked, Score, minimum, cheapest, measured_offer}
 use arithmetic::{priced, Product, Select}
 use structure::MulWide32
 use core::meta::{Code, Generate, Item, Ident, Expr, append, ident_of}
@@ -58,6 +58,8 @@ fn matches_wires() {
     matches<RPow<Pair, 4>>(R)
     matches<LPow<Pair, 4>>(L)
     matches<Bush<2>>(B)
+    matches<Zig>(HYBRID.layers)
+    matches<Zag>(MIRROR.layers)
 }
 
 fn execute<const N: usize, const D: usize>(_ layers: [Layer; D], _ xs: [K; N], _ root: K) -> [K; N] {
@@ -1529,28 +1531,76 @@ const fn phase_work(_ layers: [Layer; 4], _ prices: [u32; 4]) -> u64 {
     }
     work
 }
-struct Selected { tree: usize, layers: [Layer; 4], cuts: Recipe, work: u64 }
-const fn select_shape(_ prices: [u32; 4], _ budget: usize, _ boundary: u32, _ ports: [Demand; 4]) -> Selected {
-    let trees = [B, L, R]
-    let cuts = recipe(budget, boundary, ports)
-    var best: usize = 0
-    var score = phase_work(B, prices)
-    var t: usize = 1
-    while t < 3 {
-        let work = phase_work(trees[t], prices)
-        if work < score && compatible(trees[t], ports) {
-            best = t
-            score = work
-        }
-        t += 1
-    }
-    let work = score + cuts.work
-    Selected { tree: best, layers: trees[best], cuts, work }
+// Every cut has a unique least enclosing composition. Its exterior
+// digits replicate the local action. The two active digits must both
+// be nonzero, leaving (prefix-before)*(suffix-after) charged slots.
+const fn join_layer<const D: usize>(_ j: Join) -> Layer {
+    Layer { prefix: 1 << j.cut, suffix: 1 << (D-j.cut),
+            before: 1 << j.first, after: 1 << (D-j.end) }
 }
+
+struct ShapeChoice<const D: usize> { layers: [Layer; D], work: u64 }
+
+const fn choose_tree<const D: usize>(_ reference: [Layer; D], _ prices: [u32; D], _ ports: [Demand; D]) -> ShapeChoice<D> {
+    assert(D > 0 && D <= 27)
+    var locked: usize = 0
+    var k: usize = 1
+    while k < D {
+        if ports[k-1].visible { locked = k }
+        k += 1
+    }
+    let limit = locked
+    let tree = associate<D>(|j: Join| {
+        let layer = join_layer<D>(j)
+        let want = reference[j.cut]
+        let same = layer.before == want.before && layer.after == want.after
+        let count: u64 = ((layer.prefix-layer.before)*(layer.suffix-layer.after)).downcast_truncate()
+        Score { feasible: j.cut >= limit || same, work: count * (prices[j.cut] as u64) }
+    })
+    assert(tree.score.feasible)
+    var layers = reference
+    var d: usize = 1
+    while d < D {
+        layers[d] = join_layer<D>(tree.nodes[d])
+        d += 1
+    }
+    ShapeChoice { layers, work: tree.score.work }
+}
+
+type Zig = Comp<Pair, Comp<Comp<Pair, Pair>, Pair>>
+type Zag = Comp<Comp<Pair, Comp<Pair, Pair>>, Pair>
+const ZIG: [Layer; 4] = stages<Zig, 4>()
+const ZAG: [Layer; 4] = stages<Zag, 4>()
+const fn same_layers<const D: usize>(_ a: [Layer; D], _ b: [Layer; D]) -> bool {
+    var i: usize = 0
+    while i < D {
+        if a[i].before != b[i].before || a[i].after != b[i].after ||
+           a[i].prefix != b[i].prefix || a[i].suffix != b[i].suffix { return false }
+        i += 1
+    }
+    true
+}
+
+struct Selected { layers: [Layer; 4], cuts: Recipe, work: u64 }
+const fn select_shape(_ prices: [u32; 4], _ budget: usize, _ boundary: u32, _ ports: [Demand; 4]) -> Selected {
+    let chosen = choose_tree<4>(B, prices, ports)
+    let cuts = recipe(budget, boundary, ports)
+    let work = chosen.work + cuts.work
+    Selected { layers: chosen.layers, cuts, work }
+}
+const HYBRID: Selected = select_shape([0,1,5,2], 24, 4, [UNUSED; 4])
+const MIRROR: Selected = select_shape([0,2,5,1], 24, 4, [UNUSED; 4])
+const HYBRID_LAYERS: [Layer; 4] = HYBRID.layers
+static_assert(same_layers<4>(HYBRID.layers, ZIG) && same_layers<4>(MIRROR.layers, ZAG))
+const SEARCH65536: ShapeChoice<16> = choose_tree<16>(B65536, [0,1,5,2,0,1,5,2,0,1,5,2,0,1,5,2], [UNUSED; 16])
+static_assert(SEARCH65536.work == 638976)
+// Zero-priced gaps between four copies give the earliest root at cut 4.
+type Repeated = Comp<Zig, Comp<Zig, Comp<Zig, Zig>>>
+static_assert(same_layers<16>(SEARCH65536.layers, stages<Repeated, 16>()))
 const LEFT_CHOICE: Selected = select_shape([0,5,2,1], 24, 4, [UNUSED; 4])
 const RIGHT_CHOICE: Selected = select_shape([0,1,2,5], 24, 4, [UNUSED; 4])
 const GUARDED: Selected = select_shape([0,1,2,5], 24, 4, at_layer<4>(2, SNAPSHOT))
-static_assert(LEFT_CHOICE.tree == 1 && RIGHT_CHOICE.tree == 2 && GUARDED.tree == 0)
+static_assert(same_layers<4>(LEFT_CHOICE.layers, L) && same_layers<4>(RIGHT_CHOICE.layers, R) && same_layers<4>(GUARDED.layers, B))
 static_assert(LEFT_CHOICE.cuts.path == RIGHT_CHOICE.cuts.path && GUARDED.cuts.path == PRIVATE.path)
 static_assert(GUARDED.work == RIGHT_CHOICE.work + 3)
 static_assert(select_shape([0,1,2,5], 12, 4, [UNUSED; 4]).cuts.path == 0x55)
@@ -1691,7 +1741,8 @@ impl Generate for Family {
         let l16 = stage_entry(ident_of(b"left16"), quote { witnessed<{ LEFT_CHOICE.cuts.path }, { LEFT_CHOICE.cuts.single }, { LEFT_CHOICE.cuts.pair }>(LEFT_LAYERS) })
         let r16 = stage_entry(ident_of(b"right16"), quote { witnessed<{ RIGHT_CHOICE.cuts.path }, { RIGHT_CHOICE.cuts.single }, { RIGHT_CHOICE.cuts.pair }>(RIGHT_LAYERS) })
         let guard = stage_entry(ident_of(b"guarded16"), quote { witnessed<{ GUARDED.cuts.path }, { GUARDED.cuts.single }, { GUARDED.cuts.pair }>(GUARDED_LAYERS) })
-        let choices = append(guard, append(l16, r16))
+        let hybrid = stage_entry(ident_of(b"hybrid16"), quote { witnessed<{ HYBRID.cuts.path }, { HYBRID.cuts.single }, { HYBRID.cuts.pair }>(HYBRID_LAYERS) })
+        let choices = append(hybrid, append(guard, append(l16, r16)))
         let checks = append(middle, append(append(split, private), append(kept, blocked)))
         append(choices, append(checks, append(transforms, append(square, append(mm, append(mc, append(cm, append(cc, selected))))))))
     }
@@ -2239,17 +2290,17 @@ fn intermediate_changes_choice() {
         xs[j] = K::one()
         let expected = dft<K, 16>(xs, w)
         let reference = execute_range<K, 16, 4>(B, xs, w, 0, 2)
-        let alternatives = [LEFT_CHOICE.layers, RIGHT_CHOICE.layers, GUARDED.layers]
-        for t in 0..3 {
+        let alternatives = [LEFT_CHOICE.layers, RIGHT_CHOICE.layers, GUARDED.layers, HYBRID.layers, MIRROR.layers]
+        for t in 0..5 {
             let mid = execute_range<K, 16, 4>(alternatives[t], xs, w, 0, 2)
             let end = execute_range<K, 16, 4>(alternatives[t], mid, w, 2, 4)
             assert(same(end, expected))
-            if t == 1 {
+            if t == 1 || t == 3 {
                 if !same(mid, reference) { differs = true }
                 for i in 0..16 {
                     assert(mid[i] == reference[i] * pow_size(w, (i/4)*(i%2)))
                 }
-            } else { assert(same(mid, reference)) }
+            } else if t != 4 { assert(same(mid, reference)) }
         }
     }
     assert(differs)
@@ -3384,4 +3435,29 @@ pub fn digit_reuse_barrier(_ form: u32, _ round: u32) -> u32 {
 pub fn digit_shared_bytes(_ form: u32) -> u32 {
     assert(form < 2)
     DIGIT_STORAGE[form as usize].bytes.downcast_truncate()
+}
+
+// Independent oracle. Enumerate the Catalan family using the type-level
+// decomposition and inspect every slot, including ties and visible prefixes.
+#[test]
+fn exhaustive_associations() {
+    let trees = [B, L, R, ZIG, ZAG]
+    for code in 0..64 {
+        let x: u32 = code.downcast_truncate()
+        let prices = [0, x%4, (x/4)%4, x/16]
+        for depth in 0..5 {
+            let ports = if depth == 0 { [UNUSED; 4] } else { at_layer<4>(depth, SNAPSHOT) }
+            let chosen = choose_tree<4>(B, prices, ports)
+            assert(compatible(chosen.layers, ports))
+            assert(phase_work(chosen.layers, prices) == chosen.work)
+            var found = false
+            for t in 0..5 {
+                if same_layers<4>(chosen.layers, trees[t]) { found = true }
+                if compatible(trees[t], ports) {
+                    assert(chosen.work <= phase_work(trees[t], prices))
+                }
+            }
+            assert(found)
+        }
+    }
 }

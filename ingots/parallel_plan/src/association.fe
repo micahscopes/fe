@@ -1,0 +1,87 @@
+//! Parenthesize a fixed sequence of D leaves. A node spans [first,end)
+//! with children [first,cut) and [cut,end). An interval must have the
+//! same observable interface for all retained implementations. Its parent
+//! may charge or forbid a split, but cannot inspect a discarded child.
+use core::Copy
+use ingot::{Score, Ranked}
+
+pub struct Join { pub first: usize, pub cut: usize, pub end: usize }
+impl Copy for Join {}
+
+pub struct Tree<const D: usize> {
+    pub score: Score,
+    // Every interior gap belongs to exactly one node. Slot zero is unused.
+    pub nodes: [Join; D],
+}
+
+// Leaves have zero cost. Costs must fit u64 under addition. Ties prefer
+// the first split at the root, then recursively in each child. There are
+// D*(D-1)*(D+1)/6 possible splits, regardless of the number of trees.
+pub const fn associate<const D: usize, F: Fn(Join) -> Score>(_ charge: F) -> Tree<D> uses F::E {
+    assert(D > 0)
+    let absent = Score { feasible: false, work: 0 }
+    // Index columns by the final included leaf to keep the array square.
+    var costs = [[absent; D]; D]
+    var roots: [[usize; D]; D] = [[0; D]; D]
+    var span: usize = 1
+    while span <= D {
+        var first: usize = 0
+        while first + span <= D {
+            let end = first + span
+            var best = Score { feasible: span == 1, work: 0 }
+            var cut = first + 1
+            while cut < end {
+                let left = costs[first][cut-1]
+                let right = costs[cut][end-1]
+                if left.feasible && right.feasible {
+                    let node = charge(Join { first, cut, end })
+                    if node.feasible {
+                        let total = Score { feasible: true, work: left.work + right.work + node.work }
+                        if total.improves(best) {
+                            best = total
+                            roots[first][end-1] = cut
+                        }
+                    }
+                }
+                cut += 1
+            }
+            costs[first][end-1] = best
+            first += 1
+        }
+        span += 1
+    }
+    let score = costs[0][D-1]
+    var nodes = [Join { first: 0, cut: 0, end: 0 }; D]
+    if score.feasible {
+        var gap: usize = 1
+        while gap < D {
+            var first: usize = 0
+            var end = D
+            var cut = roots[first][end-1]
+            while cut != gap {
+                assert(first < cut && cut < end)
+                if gap < cut { end = cut } else { first = cut }
+                cut = roots[first][end-1]
+            }
+            nodes[gap] = Join { first, cut, end }
+            gap += 1
+        }
+    }
+    Tree { score, nodes }
+}
+
+#[test]
+fn ordered_trees() {
+    let leaf = associate<1>(|_: Join| Score { feasible: false, work: 0 })
+    assert(leaf.score.feasible && leaf.score.work == 0)
+    let blocked = associate<4>(|j: Join| Score { feasible: j.cut != 2, work: 0 })
+    assert(!blocked.score.feasible && blocked.nodes[1].end == 0)
+    let ties = associate<4>(|_: Join| Score { feasible: true, work: 0 })
+    assert(ties.score.feasible && ties.nodes[1].end == 4 && ties.nodes[2].first == 1)
+    let fixed = associate<4>(|j: Join| Score {
+        feasible: j.cut != 2 || (j.first == 0 && j.end == 4),
+        work: if j.end - j.first == 4 { 4 } else { 2 },
+    })
+    assert(fixed.score.feasible && fixed.score.work == 8)
+    assert(fixed.nodes[1].end == 2 && fixed.nodes[3].first == 2)
+}
