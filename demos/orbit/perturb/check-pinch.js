@@ -7,8 +7,8 @@ async function checkPinch(path='/',width=390,height=844,density=1){
     frame.style='position:fixed;inset:0;border:0;z-index:99999;width:'+width+'px;height:'+height+'px'
     frame.srcdoc=html.replace('<script type="module">','<script type="module">'+
         'Object.defineProperty(window,"devicePixelRatio",{value:'+Number(density)+'});window.jobs=[];window.paints=[];')
-        .replace('const result=await orbit.resolvedPreview',
-            'jobs.push(performance.now());const result=await orbit.resolvedPreview')
+        .replace('start:()=>orbit.samplePreview',
+            'start:()=>(jobs.push(performance.now()),orbit).samplePreview')
         .replace('displayed=snapshot','paints.push([performance.now(),side,left]);displayed=snapshot')
     document.body.append(frame)
     try{
@@ -38,7 +38,7 @@ async function checkPinch(path='/',width=390,height=844,density=1){
             poses.add(plane.style.transform)
         }
         const pose=plane.style.transform,release=w.performance.now()
-        if(poses.size!==30||w.jobs.length!==jobs)throw Error('Dropped input or premature render')
+        if(!jobs||poses.size!==30||w.jobs.length!==jobs)throw Error('Dropped input or premature render')
         send('pointerup',2,350)
         send('pointerup',1,100)
         if(!pose||plane.style.transform!==pose)throw Error('Release lost the contact pose')

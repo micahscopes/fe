@@ -13,11 +13,12 @@ for(let side=1;side<=2048;side++)for(const retained of [0,64,192,2048]){
         packet.length=0
         api.orbit_explorer_pass(side,pass,retained,width,height)
         if(!packet.length)break
-        assert.equal(packet.length,6)
-        const [size,first,w,h,stride,left]=packet
+        assert.equal(packet.length,7)
+        const [size,first,w,h,stride,left,overlap]=packet
+        assert.equal(overlap,Number(pass>0&&left>1))
         if(!left){
             const level=levels.shift()
-            assert.deepEqual(packet,[level,0,level,level,1,0])
+            assert.deepEqual(packet,[level,0,level,level,1,0,0])
             previews++
             continue
         }

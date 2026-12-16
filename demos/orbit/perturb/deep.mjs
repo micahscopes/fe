@@ -29,6 +29,7 @@ ${local('../../shapes-const-probe/compact/gpu-host.js')}
 ${wordBinding(wasm,manifest,'explorer_frame',completion)}
 ${retryBinding(manifest)}
 ${local('frame.js')}
+${local('ordered.js')}
 const preset=${JSON.stringify(preset)}
 const startup=${JSON.stringify(png?'data:image/png;base64,'+png.toString('base64'):null)}
 const create=()=>openOrbit(Uint8Array.from(atob('${wasm.toString('base64')}'),c=>c.charCodeAt(0)),${JSON.stringify(code)},[],true)`

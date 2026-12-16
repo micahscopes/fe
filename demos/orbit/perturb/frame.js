@@ -288,7 +288,11 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
     }
     // The generated preview has no reference edges. A suspended retry
     // must keep the same camera, absolute grid index and epoch.
-    async function resolvedPreview(view,epoch,current,{onRetry=()=>{},signal,...options}={}){
+    async function resolvedPreview(view,epoch,current,options){
+        const finish=await samplePreview(view,epoch,current,options)
+        return finish()
+    }
+    async function samplePreview(view,epoch,current,{onRetry=()=>{},signal,...options}={}){
         const check=()=>{
             if(closed)throw Error('Orbit closed')
             if(signal?.aborted||current()!==epoch)throw Error('Superseded')
@@ -297,13 +301,17 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
         const request=[...view]
         const active=()=>closed||signal?.aborted?0n:current()
         const result=await previewGrid(request,epoch,active,options)
+        return ()=>resolveSamples(result,request,epoch,signal,check,onRetry,options.grid)
+    }
+    async function resolveSamples(result,request,epoch,signal,check,onRetry,grid){
+        check()
         const {counts,samples,first}=result
         const start=performance.now()
         let retries=0
         for(let i=0;i<counts.length;i++){
             if(counts[i]===0xffffffff){
                 check()
-                const [width,stride]=options.grid??[counts.length,1]
+                const [width,stride]=grid??[counts.length,1]
                 const index=first+stride*(i%width+Math.floor(i/width)*request[0])
                 onRetry(index)
                 check()
@@ -389,6 +397,6 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
         fe.orbit_focus(...view,index)
         return packet
     }
-    return {...(port.explorer_frame?{explorer,previewGrid,resolvedPreview,colourPreview}:{frame,submit}),transition,focus,level,move,band,prepare,close,
+    return {...(port.explorer_frame?{explorer,previewGrid,samplePreview,resolvedPreview,colourPreview}:{frame,submit}),transition,focus,level,move,band,prepare,close,
         vendor:adapter.info.vendor,architecture:adapter.info.architecture}
 }

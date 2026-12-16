@@ -165,17 +165,22 @@ async function draw(){
                 const retained=displayed===snapshot?canvas.width:displayed?(covered?192:64):0
                 const start=performance.now()
                 let image,words,completed=0,lastPaint=-Infinity
-                for(let pass=0;!signal.aborted;pass++){
-                    const plan=clock.record(6,()=>camera.orbit_explorer_pass(target,pass,retained,width,height))
-                    if(!plan.length)break
-                    if(plan.length!==6)throw Error('Invalid refinement plan')
-                    const [side,first,w,h,stride,left]=plan.map(Number)
+                function request(pass){
+                    const plan=clock.record(7,()=>camera.orbit_explorer_pass(target,pass,retained,width,height))
+                    if(!plan.length)return
+                    if(plan.length!==7)throw Error('Invalid refinement plan')
+                    const [side,first,w,h,stride,left,overlap]=plan.map(Number)
                     const length=w*h
                     if(!pass)status.textContent='Rendering '+side+' × '+side+'…'
-                    const result=await orbit.resolvedPreview([side,...snapshot],epoch,current,{
-                        first,length,limit:length,signal,grid:[w,stride],
-                    })
-                    const {rgba}=await orbit.colourPreview(result.samples,epoch,current,signal)
+                    return {side,first,w,h,stride,left,length,overlap,
+                        start:()=>orbit.samplePreview([side,...snapshot],epoch,current,{
+                            first,length,limit:length,signal,grid:[w,stride],
+                        }),
+                    }
+                }
+                for await(const {job,value} of orderedJobs(request,signal)){
+                    const {side,first,w,h,stride,left,length}=job
+                    const {rgba}=await orbit.colourPreview(value.samples,epoch,current,signal)
                     if(signal.aborted||epoch!==revision||closed)break
                     if(!left){
                         retain(350)

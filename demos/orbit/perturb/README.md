@@ -207,3 +207,21 @@ An escaped preview or retry word has the iteration in the upper 16 bits and the 
 Run `node demos/orbit/perturb/check-colour.mjs "$out"` for one full cycle at 256 samples per iteration plus the interior. This compares against a floating-point transcription of the original palette and transfer functions. The grid and sparse checks additionally compare the smooth offset with an independent high-precision orbit. Drag to pan, tap to double magnification, scroll to zoom continuously or use two pointers to pan and scale. The camera maps raw browser inputs to a new binary32 span, integer centre, iteration budget and a temporary placement of the last image. Home restores the exported preset. The smallest span is 2^-62 so a 2048 grid has exact half-pixel offsets. Other grid sizes round each signed offset once to Q96. The current axes remain horizontal and vertical. Rotation, saved views on this route, AA and filtered reprojection remain open.
 
 Run `node demos/orbit/perturb/check-motion.mjs "$out"` for a replay against independent BigInt plane coordinates, including all three wheel modes, grab and release, reanchoring on a pinch, cancellation and zoom bounds. The deep exporter also requires the matching orbit_camera.manifest.json.
+
+## Ordered sampling on the continuous camera
+
+A Fe refinement plan gives the browser an overlap permission along with
+the grid. The first complete image and previews take priority. After that,
+disjoint grids may use two slots. One is in WebGPU, the other in the
+precision and colour worker. The browser waits for the current readback
+before issuing the next one. A result always passes through the same
+precision check before display. A new camera invalidates the old epoch.
+The adapter drains a submitted successor before handing off the queue.
+
+Run `node check-ordered.mjs` in this directory for cancellation and
+failure cases. In the served browser, load check-pipeline.js and compare
+`await checkPipeline('/',3,true)` with `await checkPipeline('/',3,false)`.
+The first call ignores overlap permissions. Repeat in reverse order.
+The pixel hashes, area and retry counts must agree. The timings include
+host work through the final canvas write and exclude pipeline compilation.
+Individual stage times overlap, so adding them overstates elapsed time.

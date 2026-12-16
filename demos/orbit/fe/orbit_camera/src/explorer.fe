@@ -195,4 +195,10 @@ pub fn orbit_explorer_pass(_ side: u32, _ pass: u32, _ retained: u32, _ width: u
     log.log_u64(value: grid.rows as u64)
     log.log_u64(value: grid.stride as u64)
     log.log_u64(value: grid.remaining as u64)
+    // A preview or the first useful image has a presentation deadline.
+    // After it, two disjoint sample sets may occupy different stages:
+    // GPU sampling of the successor and worker resolution of this set.
+    // A third set must wait for a slot. No successor follows the last.
+    let overlap: u64 = if pass > 0 && grid.remaining > 1 { 1 } else { 0 }
+    log.log_u64(value: overlap)
 }
