@@ -33,16 +33,26 @@ fn sweep22() -> Vec<Vec<u32>> {
 fn main() {
     let dir = std::env::args().nth(1).unwrap();
     let wide = std::env::args().nth(2).as_deref() == Some("wide");
-    let probe = if std::env::args().nth(2).as_deref() == Some("trace-native") {
+    let probe = if matches!(
+        std::env::args().nth(2).as_deref(),
+        Some("trace-native" | "native" | "native-reverse")
+    ) {
         std::env::args().nth(4).unwrap_or_default()
     } else {
         String::new()
     };
+    let tiles = match probe.as_str() {
+        "tiles-2" => 2,
+        "tiles-4" => 4,
+        "tiles-8" => 8,
+        _ => 1,
+    };
+    let auto = probe == "tiles-auto";
     let fixed = probe == "fixed";
     let int64 = probe == "int64";
     let eight = matches!(probe.as_str(), "striped8" | "linear8");
     let subgroup = matches!(probe.as_str(), "paired" | "subgroup");
-    assert!(fixed || int64 || eight || subgroup || probe.is_empty());
+    assert!(fixed || int64 || eight || subgroup || auto || tiles > 1 || probe.is_empty());
     let bounded = std::env::args().nth(2).as_deref() == Some("bounded");
     let mode = std::env::args().nth(2).unwrap_or_default();
     // Diagnostic only. Active polling trades CPU for readback latency.
@@ -76,7 +86,15 @@ fn main() {
         .unwrap();
     println!("{}", a.get_info().name);
     let (d, q) = pollster::block_on(a.request_device(&DeviceDescriptor {
-        required_limits: if eight { a.limits() } else { Limits::default() },
+        required_limits: if eight || tiles == 8 {
+            Limits {
+                max_compute_invocations_per_workgroup: 512,
+                max_compute_workgroup_size_x: 512,
+                ..Limits::default()
+            }
+        } else {
+            Limits::default()
+        },
         required_features: Features::TIMESTAMP_QUERY
             | if subgroup {
                 Features::SUBGROUP
@@ -189,20 +207,8 @@ fn main() {
             })
         };
         let pipe = compile(code);
-        let tile = cooperative.then(|| {
-            let file = if winner {
-                "cachedWin"
-            } else if name == "l65536" {
-                "cachedL"
-            } else if name == "r65536" {
-                "cachedR"
-            } else if n.ilog2() == 16 {
-                "cached"
-            } else {
-                "cached22"
-            };
-            compile(std::fs::read_to_string(format!("{dir}/{file}.wgsl")).unwrap())
-        });
+        let use_plan = auto && n == 1 << 22;
+        let mut tiles = tiles;
         let buf = |size, usage| {
             d.create_buffer(&BufferDescriptor {
                 label: None,
@@ -245,7 +251,9 @@ fn main() {
         });
         let resolve = buf(512, BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC);
         let read = buf(size + 768, BufferUsages::COPY_DST | BufferUsages::MAP_READ);
-        let command = if native {
+        let command = if use_plan {
+            0xfffffff5u32
+        } else if native {
             0xfffffff6u32
         } else if cooperative {
             0xfffffff8u32
@@ -265,6 +273,9 @@ fn main() {
         }
         if planned || cooperative {
             enc.copy_buffer_to_buffer(&params, size + 4, &read, 0, 4);
+            if use_plan {
+                enc.copy_buffer_to_buffer(&params, 0, &read, 8, 4);
+            }
             enc.copy_buffer_to_buffer(&flags[0], 0, &read, 4, 4);
         }
         q.submit([enc.finish()]);
@@ -274,6 +285,14 @@ fn main() {
             let view = read.slice(..).get_mapped_range();
             assert_eq!(&view[4..8], &[0; 4]);
             let radix = u32::from_le_bytes(view[..4].try_into().unwrap());
+            if use_plan {
+                tiles = u32::from_le_bytes(view[8..12].try_into().unwrap());
+                assert!(matches!(tiles, 1 | 2 | 4 | 8));
+                let limits = d.limits();
+                assert!(tiles * 64 <= limits.max_compute_invocations_per_workgroup);
+                assert!(tiles * 64 <= limits.max_compute_workgroup_size_x);
+                eprintln!("{name} Fe selected {tiles} tiles");
+            }
             drop(view);
             read.unmap();
             if cooperative {
@@ -337,6 +356,30 @@ fn main() {
         for i in 0..n.ilog2() {
             q.write_buffer(&layers, 4 * i as u64, &i.to_le_bytes());
         }
+        let per_group = if eight {
+            8
+        } else if n == 1 << 22 {
+            tiles
+        } else {
+            1
+        };
+        let tile = cooperative.then(|| {
+            let striped = format!("striped{tiles}");
+            let file = if tiles > 1 && n == 1 << 22 {
+                &striped
+            } else if winner {
+                "cachedWin"
+            } else if name == "l65536" {
+                "cachedL"
+            } else if name == "r65536" {
+                "cachedR"
+            } else if n.ilog2() == 16 {
+                "cached"
+            } else {
+                "cached22"
+            };
+            compile(std::fs::read_to_string(format!("{dir}/{file}.wgsl")).unwrap())
+        });
         let radices = storage(20);
         for width in [1u32, 2, 4] {
             q.write_buffer(&radices, 4 * width as u64, &(1u32 << width).to_le_bytes());
@@ -451,7 +494,7 @@ fn main() {
                     let width = steps[i as usize];
                     let (pipeline, groups, status, count) = if width == 7 {
                         let (t, g, s) = tile_bindings.as_ref().unwrap();
-                        (*t, g, s, n / if eight { 1024 } else { 128 })
+                        (*t, g, s, n / (128 * per_group))
                     } else {
                         (&pipe, &groups, &status, n / (64 << width))
                     };

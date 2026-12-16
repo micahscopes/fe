@@ -553,6 +553,44 @@ const OBSERVED22: [[u32; 2]; 46] = [
 
 const RTX22: u32 = observed_path<46>(22, INTERVAL22, OBSERVED22)
 
+// Select a common layout for all cooperative passes on one measured
+// path. A missing price or a different path cannot authorize a new
+// layout. One tile is the baseline implementation.
+const fn tile_count(_ path: u32, _ measured: u32, _ limit: u32, _ ns: [u32; 4]) -> u32 {
+    assert(limit >= 64)
+    if path != measured { return 1 }
+    var best: u32 = 1
+    var price: u32 = 0
+    var tiles: u32 = 1
+    var i: usize = 0
+    while i < 4 {
+        if tiles <= limit/64 && ns[i] > 0 && (price == 0 || ns[i] < price) {
+            price = ns[i]
+            best = tiles
+        }
+        tiles = tiles * 2
+        i += 1
+    }
+    best
+}
+
+// Sum the two cooperative pass medians from the ascending RTX sweep.
+// The descending sweep and end-to-end validation are held out.
+const TILES22: u32 = tile_count(RTX22, 17879, 256, [186784, 162864, 153920, 161776])
+
+#[test]
+fn tile_budget_law() {
+    assert(TILES22 == 4)
+    let ns: [u32; 4] = [20, 15, 10, 5]
+    assert(tile_count(1, 1, 127, ns) == 1)
+    assert(tile_count(1, 1, 128, ns) == 2)
+    assert(tile_count(1, 1, 511, ns) == 4)
+    assert(tile_count(1, 1, 512, ns) == 8)
+    assert(tile_count(2, 1, 512, ns) == 1)
+    assert(tile_count(1, 1, 512, [0, 4, 0, 4]) == 2)
+    assert(tile_count(1, 1, 512, [0; 4]) == 1)
+}
+
 #[test]
 fn whole_path_prices() {
     // At equal depth a pair can win or lose against two singles.
@@ -853,6 +891,13 @@ fn dispatch<const D: usize, const TAIL: bool>(_ layers: [Layer; D], _ canonical:
     let op = params.load(0)
     let n: usize = 1 << D
     let root = K::from_rep(canonical)
+    // Opt-in layout setup. Word zero is reused for the first layer
+    // index only after the host has read the physical tile count.
+    let layout = op == 0xfffffff5 && D == 22
+    if layout && i == 0 {
+        dst.store(0, TILES22)
+        dst.store(n+1, native_word)
+    }
     if op >= 0xfffffff6 && op < 0xfffffffc {
         assert(D == 16 || (D == 22 && (op == 0xfffffff8 || op == 0xfffffff6)))
         if i == 0 {
@@ -863,7 +908,7 @@ fn dispatch<const D: usize, const TAIL: bool>(_ layers: [Layer; D], _ canonical:
             dst.store(n+1, steps)
         }
     }
-    if op >= 0xfffffff6 {
+    if layout || op >= 0xfffffff6 {
         if op >= 0xfffffffc && op != 0xffffffff && i == 0 {
             let radix = if op == 0xfffffffe { policy.gpu }
                 else if op == 0xfffffffd { policy.host } else { policy.vulkan }

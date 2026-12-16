@@ -141,3 +141,47 @@ fixture twice. Each median excludes warmup and pools 20 samples.
 The 4M device reduction is 3.57%. The 65K path has no terminal
 four-layer pass. Host latencies include harness-specific transfers
 and synchronization. The 4M host result regressed in this sample.
+
+## Backend-generated interleaving and Fe selection
+
+The compiler's lower_striped_exchange takes a logical tile count and
+an enabled thread budget. For T in {1,2,4,8}, physical invocation x
+owns logical lane x/T in tile x%T. Group g covers logical groups
+g*T through g*T+T-1. Each tile has its own atomic failure flag and
+128-word scratch slice. Every invocation reaches both barriers even
+if its own logical tile failed. Striped.lean checks the bijection and
+scratch disjointness. The cooperative_faults integration test rotates
+an assertion failure through all four tiles in a 256-thread workgroup
+and checks every word of the result against the sentinel or identity.
+
+Use the shapes_matrix cooperative_tile and compact_ntt exports.
+Run resident SHADERS trace-native poll with no extra argument and
+then tiles-2, tiles-4 and tiles-8, then in reverse order. Eight
+requires 512 threads. These are direct compiler outputs. The earlier
+layout_probe.py controls are unnecessary for this experiment.
+
+| Tiles | Threads | Pass at 0 µs | Pass at 9 µs | Total µs | Reverse total µs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 64 | 92.016 | 94.768 | 351.952 | 352.992 |
+| 2 | 128 | 84.272 | 78.592 | 330.240 | 328.672 |
+| 4 | 256 | 80.400 | 73.520 | 319.840 | 320.816 |
+| 8 | 512 | 83.968 | 77.808 | 337.008 | 332.016 |
+
+Fe CTFE takes the ascending pass sums in nanoseconds for path 72724
+(encoded as 17879). It selects a common layout within a 256-thread
+budget. Other paths fall back to a single tile. The reverse sweep
+is excluded from pricing. For 4M, resident SHADERS native poll
+tiles-auto requests command 0xfffffff5. The Fe setup shader writes
+the selected tile count into word zero of the parameter buffer and
+the path into word N+1. The host checks the count against the
+enabled device limits before the first layer overwrites word zero.
+The default command, smaller transforms and browser retain their
+previous layout. No adoption of this NVIDIA profile on AMD is implied.
+
+With outer timestamps alone, compare native poll in ABBA order,
+A with no extra argument, B with tiles-auto. Both B runs reported
+four tiles. The dense result passed all four times. Medians of 20
+timed 4M runs per variant were 347.088 µs and 318.368 µs on device
+(8.27% reduction), 5.640 ms and 6.946 ms host. A fresh two-run
+sppark NN control measured 59.328 µs and 6.596 ms. The device gap
+is 5.37×. The slower host sample warrants separate investigation.
