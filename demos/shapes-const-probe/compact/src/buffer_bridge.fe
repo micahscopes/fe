@@ -164,9 +164,15 @@ pub fn release(_ created: u32) -> u32 uses (log: mut Log) {
 
 // Destination 2 denotes setup only. Ordinary launches name a ping-pong
 // destination and may publish a snapshot (1) or the final transform (2).
+pub fn status_buffer() -> Buffer { Buffer { slot: STATUS } }
+
+pub fn valid_readback(_ destination: u32, _ publication: u32) -> bool {
+    destination <= 2 && publication <= 2 && (destination != 2 || publication == 0)
+}
+
 pub fn readback(_ destination: u32, _ publication: u32) -> u32 uses (log: mut Log) {
     let setup = destination == 2
-    if destination > 2 || publication > 2 || (setup && publication != 0) { return 1 }
+    if !valid_readback(destination, publication) { return 1 }
     let slot = if setup { PARAMS } else { FIRST + destination }
     let guard = if setup { 0 } else { BYTES }
     gpu::copyBufferToBuffer(Buffer { slot: STATUS }, 0, Buffer { slot: READ }, 0, 4)

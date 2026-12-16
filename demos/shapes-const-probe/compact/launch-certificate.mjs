@@ -92,12 +92,18 @@ assert.deepEqual(log,[
     6,0,0,3,3,2,1,
 ])
 const statusCopy=[0,0,5,0,4]
+const record=(id,x,copy)=>[5,6,0,7,1,id,2,0,0,2,1,1,3,x,4,...copy,8]
+layout('record_commands',[0,512,2,0],record(0,512,[...statusCopy,2,0,5,4,4,2,bytesPerVector+4,5,8,4]))
+for(const args of [[1,1,2,0],[0,1,2,1],[0,1,3,0],[1,1,0,3],[0,0,0,0],[1,513,1,1],[2,1,0,0]])
+    layout('record_commands',args,[])
 layout('readback_copies',[2,0],[...statusCopy,2,0,5,4,4,2,bytesPerVector+4,5,8,4])
 for(const dst of [0,1])for(const publication of [0,1,2]){
     const slot=3+dst
     const message=[...statusCopy,slot,bytesPerVector,5,4,4]
     if(publication)message.push(slot,0,5,8,bytesPerVector)
     layout('readback_copies',[dst,publication],message)
+    for(const id of [0,1])for(const x of [1,512])
+        layout('record_commands',[id,x,dst,publication],record(id,x,message))
 }
 for(const pair of [[2,1],[2,2],[3,0],[0,3],[0xffffffff,0],[0,0xffffffff]])
     layout('readback_copies',pair,[])

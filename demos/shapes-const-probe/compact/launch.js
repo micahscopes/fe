@@ -183,7 +183,16 @@ async function runProfiles(assets,options) {
             // before releasing any readback, even on a private transition.
             async function launch(id,group,extent,destination,vector,publication) {
                 words=[]
-                if(fe.encode_pass(id,extent)!==0)throw Error('Invalid pass request.')
+                if(fe.record_commands(id,extent,destination,publication)!==0)
+                    throw Error('Invalid command request.')
+                // One encoder, a clear of the status capability, one compute
+                // pass, a bounded copy list, then exactly one finish.
+                const copies=destination===2||publication?15:10
+                if(words.length!==16+copies||words[0]!==5||words[1]!==6||
+                   arena[words[2]]!==status||words[3]!==7||words.at(-1)!==8)
+                    throw Error('Invalid encoder lifetime.')
+                const readback=words.slice(15,-1)
+                words=words.slice(4,15)
                 // The operation stream cannot address objects outside this launch.
                 const slots=[group,flags[id]]
                 const encoder=device.createCommandEncoder()
@@ -219,8 +228,7 @@ async function runProfiles(assets,options) {
                     }
                 }
                 if(!ended||!dispatched)throw Error('Unfinished pass.')
-                words=[]
-                if(fe.readback_copies(destination,publication)!==0)throw Error('Invalid readback.')
+                words=readback
                 const result=destination===2?params:buffers[destination]
                 const bytes=destination===2?4:publication?size:0
                 if(words.length!==(bytes?15:10))throw Error('Missing readback.')
@@ -230,6 +238,7 @@ async function runProfiles(assets,options) {
                     const source=arena[src]
                     if(source!==(pc===0?status:result)||arena[dst]!==read||to!==cursor||
                         length!==(pc<10?4:bytes)||from%4||from+length>source.size||
+                        (pc===0&&from!==0)||(pc===10&&from!==(destination===2?size+4:0))||
                         (pc===5&&from!==(destination===2?0:size))||
                         to+length>read.size)throw Error('Invalid copy range.')
                     encoder.copyBufferToBuffer(source,from,read,to,length)

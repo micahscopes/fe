@@ -82,12 +82,81 @@ impl Generate for BindPass {
 pub mod pass with (BindPass)
 
 // Slots refer only to the capabilities supplied for one launch.
+fn valid_pass(_ pipeline: u32, _ extent: u32) -> bool {
+    pipeline <= 1 && extent > 0 && extent <= 512
+}
+
 pub fn encode(_ pipeline: u32, _ extent: u32) -> u32 uses (log: mut Log) {
-    if pipeline > 1 || extent == 0 || extent > 512 { return 1 }
+    if !valid_pass(pipeline, extent) { return 1 }
     pass::setPipeline(Pipeline { slot: pipeline })
     pass::setBindGroup(0, Group { slot: 0 })
     pass::setBindGroup(1, Group { slot: 1 })
     pass::dispatchWorkgroups(extent)
     pass::end()
+    0
+}
+
+// Reduced command encoder protocol. Default descriptors, one local encoder,
+// one compute pass and one command buffer. The adapter owns the handles.
+pub struct CommandBindings {}
+
+const fn command_method<const L: usize>(_ src: [u8; L]) -> Code<Item> {
+    let parsed: Result<ParseError, IdlInterface<1,1,1>> = parse_webidl<L,64,1,1,1>(src)
+    let iface = match parsed {
+        Result::Ok(value) => value,
+        Result::Err(_) => { panic() },
+    }
+    assert(iface.op_count == 1 && iface.attr_count == 0 && iface.const_count == 0)
+    let op = iface.operations[0]
+    assert(!op.is_static && !op.return_ty.nullable)
+    let method = ident(src, op.name.start, op.name.end())
+    if span_eq_bytes(src, iface.name, b"GPUDevice") {
+        assert(span_eq_bytes(src, op.name, b"createCommandEncoder") && op.param_count == 0)
+        assert(span_eq_bytes(src, op.return_ty.span, b"GPUCommandEncoder"))
+        return quote { pub fn ${method}() uses (log: mut Log) { log_u64(5) } }
+    }
+    assert(span_eq_bytes(src, iface.name, b"GPUCommandEncoder"))
+    if span_eq_bytes(src, op.name, b"clearBuffer") {
+        assert(op.param_count == 1 && op.return_ty.kind == IdlTypeKind::Undefined)
+        let arg = iface.params[0]
+        assert(!arg.is_optional && !arg.ty.nullable && span_eq_bytes(src, arg.ty.span, b"GPUBuffer"))
+        return quote {
+            pub fn ${method}(_ buffer: ingot::buffer_bridge::Buffer) uses (log: mut Log) {
+                log_u64(6)
+                log_u64(buffer.slot as u64)
+            }
+        }
+    }
+    assert(op.param_count == 0)
+    if span_eq_bytes(src, op.name, b"beginComputePass") {
+        assert(span_eq_bytes(src, op.return_ty.span, b"GPUComputePassEncoder"))
+        return quote { pub fn ${method}() uses (log: mut Log) { log_u64(7) } }
+    }
+    assert(span_eq_bytes(src, op.name, b"finish"))
+    assert(span_eq_bytes(src, op.return_ty.span, b"GPUCommandBuffer"))
+    quote { pub fn ${method}() uses (log: mut Log) { log_u64(8) } }
+}
+
+impl Generate for CommandBindings {
+    const fn generate() -> Code<Item> {
+        let create = command_method(b"interface GPUDevice { GPUCommandEncoder createCommandEncoder(); };")
+        let clear = command_method(b"interface GPUCommandEncoder { undefined clearBuffer(GPUBuffer buffer); };")
+        let begin = command_method(b"interface GPUCommandEncoder { GPUComputePassEncoder beginComputePass(); };")
+        let finish = command_method(b"interface GPUCommandEncoder { GPUCommandBuffer finish(); };")
+        append(append(create, clear), append(begin, finish))
+    }
+}
+pub mod commands with (CommandBindings)
+
+pub fn record(_ pipeline: u32, _ extent: u32, _ destination: u32, _ publication: u32) -> u32
+    uses (log: mut Log) {
+    if !valid_pass(pipeline, extent) || !ingot::buffer_bridge::valid_readback(destination, publication)
+        || (destination == 2 && pipeline != 0) { return 1 }
+    commands::createCommandEncoder()
+    commands::clearBuffer(ingot::buffer_bridge::status_buffer())
+    commands::beginComputePass()
+    assert(encode(pipeline, extent) == 0)
+    assert(ingot::buffer_bridge::readback(destination, publication) == 0)
+    commands::finish()
     0
 }

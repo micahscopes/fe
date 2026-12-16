@@ -2323,6 +2323,13 @@ pub fn browser_verify(_ vector: u32, _ publication: u32, _ result: std::wasm::Ho
 
 #[cfg(target = "wasm")]
 #[unsafe(export)]
+pub fn record_commands(_ pipeline: u32, _ extent: u32, _ destination: u32, _ publication: u32) -> u32
+    uses (log: mut std::wasm::Log) {
+    pass_encoder::record(pipeline, extent, destination, publication)
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
 pub fn encode_pass(_ pipeline: u32, _ extent: u32) -> u32 uses (log: mut std::wasm::Log) {
     pass_encoder::encode(pipeline, extent)
 }

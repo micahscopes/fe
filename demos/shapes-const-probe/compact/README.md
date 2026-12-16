@@ -466,8 +466,18 @@ dispatches once and ends the pass. Pipeline and group slots refer only to
 objects provided for that launch. Invalid pipeline or extent requests
 produce no commands. The interpreter checks the slots and extent, and
 requires exactly one dispatch with both bindings before submission.
-The host still owns device setup, promise delivery, event
-handling and DOM updates. This is the pass encoder portion of the bridge.
+The preview calls record_commands for the entire encoder lifetime.
+CommandBindings generates createCommandEncoder, clearBuffer,
+beginComputePass and finish from four reduced WebIDL signatures.
+Fe validates the pipeline, extent and readback request before emitting
+anything. Setup requires pipeline zero. The record is a four-word
+prefix [5, 6, status slot, 7], eleven pass words, two or three five-word
+copy records, then finish [8]. Both component exports remain available
+for independent tests. The adapter checks the exact envelope, buffer
+roles, offsets and lengths before submission. The negative cases include
+clearing the wrong buffer, an early or missing finish, and a wrong
+payload offset. The browser adapter retains object handles and performs
+the actual WebGPU calls, promise delivery, event handling and DOM updates.
 The actor lifetime protocol remains separate.
 
 Run checkPreview, checkRefusal and tracePreview on the packaged HTML.
