@@ -195,8 +195,8 @@ pub fn emit_exchange(checked: CheckedExchange<'_>) -> Result<String, PrintError>
     emit_exchange_rounds(checked, RoundForm::Loop)
 }
 
-/// Only specialize the phase index. Keep every synchronization, fault
-/// check and publication in the same order in both realizations.
+/// Specializing the phase index also exposes the last scratch use.
+/// Both forms preserve the fault check before publication.
 #[derive(Clone, Copy)]
 pub enum RoundForm {
     Loop,
@@ -431,8 +431,8 @@ impl<'m> Printer<'m> {
                 String::new(),
             )
         };
-        // A lane fault ends the pure call only. All lanes still reach both
-        // barriers, so no lane reuses scratch while another is reading it.
+        // A lane fault ends the pure call only. All lanes reach each
+        // emitted barrier, including after a failure.
         // The second barrier also separates the last read of failed from
         // the next round's writes. No failed tile publishes any results.
         writeln!(
@@ -471,6 +471,14 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
                 RoundForm::Unrolled => writeln!(out, "  {{\n    let phase={phase}u;"),
             }
             .unwrap();
+            // No subsequent phase overwrites either scratch or failed
+            // after the final gather. Each lane publishes only its own
+            // registers. The store-to-gather barrier is still mandatory.
+            let reuse = if matches!(form, RoundForm::Unrolled) && phase + 1 == rounds {
+                ""
+            } else {
+                "    workgroupBarrier();\n"
+            };
             writeln!(
                 out,
                 r#"    var ports: array<u32, 4>;
@@ -489,8 +497,7 @@ fn main(@builtin(workgroup_id) group_id: vec3<u32>,
       a = scratch[{offset}ports[2]];
       b = scratch[{offset}ports[3]];
     }}
-    workgroupBarrier();
-  }}"#
+{reuse}  }}"#
             )
             .unwrap();
         }

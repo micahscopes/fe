@@ -444,7 +444,7 @@ fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> NativeChoice {
                 )
                 .unwrap();
                 common::naga_roundtrip(&specialized).unwrap();
-                assert_eq!(specialized.matches("workgroupBarrier();").count(), 14);
+                assert_eq!(specialized.matches("workgroupBarrier();").count(), 13);
                 // The real limb product must bound both Montgomery additions.
                 // Address arithmetic remains checked for arbitrary round inputs.
                 for shader in [&fixed, &specialized] {
@@ -880,7 +880,7 @@ use std::gpu::{Invocation, ReadBuffer, WriteBuffer}
 pub fn isolated(_ start: u32, _ group: u32, _ step: u32, _ lane: u32, _ a: u32, _ b: u32) -> [u32; 4]
     uses (data: ReadBuffer<2, u32>) {
     let bad = data.load(1)
-    assert(group != bad || step != 3 || lane != 37)
+    assert(group != bad || step != data.load(2) || lane != 37)
     [a, b, 2*lane, 2*lane+1]
 }
 pub fn wrong_slot() uses (data: ReadBuffer<3, u32>) {}
@@ -982,11 +982,12 @@ pub fn early(_ step: u32, _ lane: u32, _ a: u32, _ b: u32) -> [u32; 4] {
         let invalid = device::run_stage(&split, &separate, 1, 1, true);
         assert_eq!(invalid.status, Some(FaultKind::IndexOutOfBounds.code()));
         assert_eq!(invalid.output, separate[&1]);
-        for bad in 0..4 {
+        // A fault on the final write still suppresses the entire tile.
+        for (bad, phase) in (0..4).flat_map(|tile| [0, 3, 6].map(|step| (tile, step))) {
             let buffers = BTreeMap::from([
                 (0, (0..512).collect()),
                 (1, vec![POISON; 512]),
-                (2, vec![2, bad]),
+                (2, vec![2, bad, phase]),
             ]);
             let run = device::run_stage(&shader, &buffers, 1, 1, true);
             assert_eq!(run.status, Some(FaultKind::AssertFailed.code()));

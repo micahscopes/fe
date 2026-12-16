@@ -958,3 +958,15 @@ instrumented runProfiles wall medians were 531.0 and 528.7 ms for
 device setup, pipeline creation, all five profiles, checks and release.
 No material startup gain established. This uses the temporary preview
 adapter and does not measure the production bridge.
+
+### Last scratch use
+
+Unrolled exchanges retain each store-to-read barrier and all reuse
+barriers except the terminal one. ExchangeOrder.lean checks the
+2n−1 bound under explicit all-lane epoch ordering assumptions. It
+does not prove a GPU memory model. The matrix checks failure on each
+tile in the first, middle and final rounds. On the RTX 5090 the two
+14-barrier process medians were 209.696 and 209.760 µs, versus 209.680
+and 209.568 µs for 13 barriers, ABBA, ten measured transforms per
+process. All five shader files of the experimental variant matched
+the subsequent compiler output byte for byte. No meaningful speedup.
