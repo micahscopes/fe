@@ -1,6 +1,6 @@
 ---
 source: crates/codegen/tests/sonatina_ir.rs
-assertion_line: 678
+assertion_line: 792
 expression: output
 input_file: crates/codegen/tests/fixtures/sonatina_ir_bogota/tx_trace_check.fe
 ---
@@ -306,24 +306,19 @@ func private %contract_runtime_root_TraceCheck() {
         jump block1;
 
     block1:
-        v1.i256 = evm_calldata_size;
-        v2.i1 = lt v1 4.i256;
-        br v2 block3 block2;
+        v1.i256 = evm_calldata_load 0.i256;
+        v3.i256 = shr 224.i256 v1;
+        v4.i32 = trunc v3 i32;
+        br_table v4 block2 (1005084581.i32 block3) (1908289098.i32 block4);
 
     block2:
-        v4.i256 = evm_calldata_load 0.i256;
-        v6.i256 = shr 224.i256 v4;
-        v7.i32 = trunc v6 i32;
-        br_table v7 block3 (1005084581.i32 block4) (1908289098.i32 block5);
-
-    block3:
         evm_revert 0.i256 0.i256;
 
-    block4:
+    block3:
         call %contract_recv_abi_TraceCheck_1005084581;
         unreachable;
 
-    block5:
+    block4:
         call %contract_recv_abi_TraceCheck_1908289098;
         unreachable;
 }
