@@ -629,3 +629,64 @@ the observed saving from removing the barriers. Neither remapping
 improved the complete transform. This leaves the cost of avoiding
 shared exchanges altogether open. No fault-equivalence claim on
 invalid inputs is made and none of the variants ship.
+
+### Selecting a widening multiply by enclosing pass
+
+This standalone diagnostic takes the same trusted 4M artifacts as
+placed-auto. It emits SPIR-V 1.3 through Naga 29.0.4, then optionally
+substitutes OpUMulExtended for the two-u32 mul_wide body. The result
+is reordered from low/high to Fe's high/low pair. Both arms remove
+OpName records and omit ArrayStride on the workgroup scratch types.
+SPIRV-Tools rejected the explicit stride on Workgroup arrays under
+Vulkan 1.1 validation. The check runs on every final binary before the
+driver receives it. The probe assumes the exact reviewed mul_wide
+body, storage ABI and full-sized buffers. A name match alone could
+never justify this rewrite in the compiler.
+
+Build resident.rs as above with --cfg spv_probe, adding --extern naga
+with wgsl-in and spv-out, and linking the SPIRV-Tools C API. The run
+used the sources in spirv-tools-sys 0.13.2. To build a local shared
+validator with Bash from that package's root use
+
+```sh
+mkdir -p obj
+for src in spirv-tools/source/{,val/,util/}*.cpp; do
+  [[ $src == */mimalloc.cpp ]] && continue
+  g++ -std=c++17 -fPIC -DSPIRV_LINUX -Igenerated -Ispirv-tools \
+    -Ispirv-tools/include -Ispirv-headers/include \
+    -Ispirv-headers/include/spirv/unified1 -c "$src" -o "obj/$(basename "$src").o"
+done
+g++ -shared obj/*.o -Wl,--no-undefined -o "$OUT/libspv.so"
+```
+
+Add `-L native="$OUT" -l dylib=spv -C link-arg=-Wl,-rpath,"$OUT"`
+to rustc. Use a separate executable for the probe. It requires
+wgpu's PASSTHROUGH_SHADERS feature and explicit pipeline layouts.
+The usual resident build has no such dependency.
+
+```sh
+i=0
+for p in limbs cooperative private extended extended private cooperative limbs; do
+  i=$((i+1))
+  gpu-run -- "$OUT/bench" "$DIR" native poll placed-auto "$p" \
+    >"$LOGS/splitspv-$i-$p.log" 2>"$LOGS/splitspv-$i-$p.err" || exit 1
+done
+python3 spv_report.py "$LOGS"
+```
+
+Each policy has two runs in mirrored order, with a dense correctness
+check and ten timed all-ones trials after warmup in each. Medians on
+the RTX 5090, same 7,2,7,2,4 schedule and four tiles per exchange.
+
+| Passes using OpUMulExtended | GPU µs | Host ms |
+|---|---:|---:|
+| None | 267.456 | 12.432 |
+| Both cooperative passes | 257.296 | 12.525 |
+| Three private passes | 302.064 | 12.831 |
+| All five | 291.456 | 12.499 |
+
+The narrower policy saved 3.8% on device with no host improvement.
+The two effects have opposite signs. A single device-wide arithmetic
+price would miss this. These data do not identify a register spill,
+prove the machine instructions selected by the driver, or measure
+a direct Fe SPIR-V backend. No browser artifact changed.

@@ -1,3 +1,5 @@
+#[cfg(spv_probe)]
+mod spv_probe;
 // Native timing fixture for Fe-generated WGSL. Each pass gets its own fault word.
 use std::time::Instant;
 use wgpu::*;
@@ -105,6 +107,11 @@ fn main() {
             Limits::default()
         },
         required_features: Features::TIMESTAMP_QUERY
+            | if cfg!(spv_probe) {
+                Features::PASSTHROUGH_SHADERS
+            } else {
+                Features::empty()
+            }
             | if subgroup {
                 Features::SUBGROUP
             } else {
@@ -179,6 +186,10 @@ fn main() {
             code
         };
         let compile = |mut code: String| {
+            #[cfg(spv_probe)]
+            if probe == "placed-auto" && code.contains("@binding(3)") {
+                return spv_probe::compile(&d, &code);
+            }
             // Native Vulkan diagnostic. Replace precisely one product body.
             if int64 {
                 assert_eq!(code.matches("fn mul_wide(").count(), 1);
