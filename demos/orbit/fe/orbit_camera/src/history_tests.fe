@@ -1,0 +1,90 @@
+use ingot::{HistoryEdit, HistoryPolicy, HistoryWrite}
+
+#[test]
+fn wheel_burst_keeps_first_push_until_written() {
+    let epoch: u64 = 1 << 40
+    let start: (i256, u64) = (0, 8)
+    let first: (i256, u64) = (1 << 141, 9)
+    let second: (i256, u64) = ((1 << 141) + 1, 10)
+    var history = HistoryPolicy::new(start)
+
+    assert(history.edit(epoch, first, HistoryEdit::Wheel(800)))
+    assert(history.edit(epoch + 1, second, HistoryEdit::Wheel(999)))
+    assert(history.view() == second)
+    assert(history.write_after_present(epoch).is_none() && !history.written(epoch))
+    let crossed = epoch + 1 - (1 << 32)
+    assert(history.write_after_present(crossed).is_none() && !history.written(crossed))
+    assert(match history.write_after_present(epoch + 1).unwrap() {
+        HistoryWrite::Push(view) => view == second,
+        _ => false,
+    })
+    assert(history.written(epoch + 1) && !history.written(epoch + 1))
+
+    // Each wheel observation extends the burst even when 200 ms has passed since it began.
+    assert(history.edit(epoch + 2, first, HistoryEdit::Wheel(1198)))
+    assert(match history.write_after_present(epoch + 2).unwrap() {
+        HistoryWrite::Replace(view) => view == first,
+        _ => false,
+    })
+    assert(history.written(epoch + 2))
+    assert(history.edit(epoch + 3, second, HistoryEdit::Wheel(1398)))
+    assert(match history.write_after_present(epoch + 3).unwrap() {
+        HistoryWrite::Push(view) => view == second,
+        _ => false,
+    })
+}
+
+#[test]
+fn pop_cancels_pending_writes_and_replays_without_echo() {
+    var history: HistoryPolicy<u32> = HistoryPolicy::new(0)
+    assert(history.edit(1, 1, HistoryEdit::Wheel(890)))
+    assert(match history.write_after_present(1).unwrap() {
+        HistoryWrite::Push(view) => view == 1,
+        _ => false,
+    })
+    assert(history.written(1))
+    assert(history.edit(2, 2, HistoryEdit::Wheel(900)))
+    assert(history.pop(3, 0) && history.view() == 0)
+    assert(history.write_after_present(2).is_none() && !history.written(2))
+    assert(history.write_after_present(3).is_none() && !history.written(3))
+    assert(!history.pop(2, 2) && history.view() == 0)
+    assert(history.pop(4, 1) && history.view() == 1)
+    assert(history.write_after_present(4).is_none())
+    assert(history.edit(5, 2, HistoryEdit::Wheel(1010)))
+    assert(match history.write_after_present(5).unwrap() {
+        HistoryWrite::Push(view) => view == 2,
+        _ => false,
+    })
+}
+
+#[test]
+fn resize_moves_pending_write_to_new_epoch() {
+    var history: HistoryPolicy<u32> = HistoryPolicy::new(0)
+    assert(history.write_after_present(0).is_none())
+    assert(history.edit(1, 7, HistoryEdit::Discrete))
+    assert(history.refresh(2) && !history.refresh(2))
+    assert(history.write_after_present(1).is_none() && !history.written(1))
+    assert(match history.write_after_present(2).unwrap() {
+        HistoryWrite::Push(view) => view == 7,
+        _ => false,
+    })
+    assert(history.written(2))
+    assert(history.refresh(3) && history.write_after_present(3).is_none())
+}
+
+#[test]
+fn duplicate_and_reverted_views_do_not_create_entries() {
+    var history: HistoryPolicy<u32> = HistoryPolicy::new(0)
+    assert(!history.edit(1, 0, HistoryEdit::Discrete))
+    assert(history.edit(1, 1, HistoryEdit::Wheel(900)))
+    assert(!history.edit(2, 1, HistoryEdit::Wheel(910)))
+    // A failed browser write leaves the entry unchanged.
+    assert(history.write_after_present(1).is_some())
+    assert(history.edit(2, 0, HistoryEdit::Wheel(920)))
+    assert(history.view() == 0 && history.write_after_present(2).is_none())
+    assert(history.edit(3, 2, HistoryEdit::Wheel(930)))
+    assert(match history.write_after_present(3).unwrap() {
+        HistoryWrite::Push(view) => view == 2,
+        _ => false,
+    })
+}

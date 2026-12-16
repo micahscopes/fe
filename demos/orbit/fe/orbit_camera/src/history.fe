@@ -1,0 +1,107 @@
+use core::marker::Copy
+use core::ops::Eq
+use ingot::bands::current_epoch
+
+const WHEEL_GAP_MS: u64 = 200
+
+pub enum HistoryEdit {
+    Discrete,
+    /// Monotonic whole milliseconds from the wheel event.
+    Wheel(u64),
+}
+
+pub enum HistoryWrite<View> {
+    Push(View),
+    Replace(View),
+}
+
+struct WheelBurst {
+    last_ms: u64,
+    written: bool,
+}
+
+impl Copy for WheelBurst {}
+
+/// The accepted browser entry and the requested view are independent.
+/// View equality is exact and independent of the browser's address format.
+pub struct HistoryPolicy<View: Copy + Eq> {
+    entry: View,
+    pending: Option<View>,
+    epoch: u64,
+    wheel: Option<WheelBurst>,
+}
+
+impl<View: Copy + Eq> HistoryPolicy<View> {
+    /// The initial entry is already selected by the browser.
+    pub fn new(_ entry: View) -> Self {
+        Self { entry, pending: Option::None, epoch: 0, wheel: Option::None }
+    }
+
+    pub fn view(self) -> View {
+        self.pending.unwrap_or(default: self.entry)
+    }
+
+    /// Enqueue a real view change before scheduling its render.
+    /// Preview transforms, ignored input and repeated views do not create entries.
+    pub fn edit(mut self, _ epoch: u64, _ view: View, _ edit: HistoryEdit) -> bool {
+        if epoch <= self.epoch || view == self.view() {
+            return false
+        }
+        self.epoch = epoch
+        self.pending = if view == self.entry { Option::None } else { Option::Some(view) }
+        self.wheel = match edit {
+            HistoryEdit::Discrete => Option::None,
+            HistoryEdit::Wheel(time_ms) => {
+                let written = match self.wheel {
+                    Option::Some(burst) => time_ms >= burst.last_ms
+                        && time_ms - burst.last_ms < WHEEL_GAP_MS && burst.written,
+                    Option::None => false,
+                }
+                Option::Some(WheelBurst { last_ms: time_ms, written })
+            }
+        }
+        true
+    }
+
+    /// A new render of the same requested view can finish the pending write.
+    pub fn refresh(mut self, _ epoch: u64) -> bool {
+        if epoch <= self.epoch { return false }
+        self.epoch = epoch
+        true
+    }
+
+    /// Adopt the selected browser entry and discard the old pending write.
+    pub fn pop(mut self, _ epoch: u64, _ view: View) -> bool {
+        if !self.refresh(epoch) { return false }
+        self.entry = view
+        self.pending = Option::None
+        self.wheel = Option::None
+        true
+    }
+
+    /// Call after presenting the complete final frame, before touching browser history.
+    /// Only acknowledge a successful synchronous write with written(epoch).
+    pub fn write_after_present(self, _ epoch: u64) -> Option<HistoryWrite<View>> {
+        if !current_epoch(self.epoch, epoch) { return Option::None }
+        let view = self.pending?
+        let replace = match self.wheel {
+            Option::Some(burst) => burst.written,
+            Option::None => false,
+        }
+        Option::Some(if replace { HistoryWrite::Replace(view) } else { HistoryWrite::Push(view) })
+    }
+
+    pub fn written(mut self, _ epoch: u64) -> bool {
+        if !current_epoch(self.epoch, epoch) { return false }
+        let view = match self.pending {
+            Option::Some(view) => view,
+            Option::None => return false,
+        }
+        self.entry = view
+        self.pending = Option::None
+        if let Option::Some(burst) = self.wheel {
+            self.wheel = Option::Some(WheelBurst { last_ms: burst.last_ms, written: true })
+        }
+        true
+    }
+}

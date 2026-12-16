@@ -9,3 +9,4 @@ pub use frame::{FrameMode, FramePixels, DevicePixels}
 pub use bands::Band
 pub use jobs::{Backend, JobInputs, RenderJob, JobPolicy, iteration_limit}
 pub use present::{Presentation, PresentationPolicy, PreviewTransition}
+pub use history::{HistoryEdit, HistoryPolicy, HistoryWrite}
