@@ -131,7 +131,7 @@ pub fn validated(text: &str, mode: &str, planned: bool) -> Vec<u32> {
     words = implicit_scratch(&words);
     let cooperative = text.contains("fn large_round(");
     let extended = match mode {
-        "fe" | "fe-terminal" | "fe-rounds" => planned,
+        "fe" | "fe-group" | "fe-group-wide" | "fe-terminal" | "fe-rounds" => planned,
         "extended" => true,
         "limbs" => false,
         "cooperative" => cooperative,

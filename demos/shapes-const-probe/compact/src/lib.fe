@@ -667,6 +667,51 @@ const fn expand_rounds(_ placed: [u32; 3], _ products: u32, _ copies: usize, _ n
 const ROUND_NS: [u32; 2] = [256784, 220480]
 const EXPAND22: bool = expand_rounds(PLACED22, PRODUCTS22, 7, ROUND_NS)
 
+// Forward blocks only. Each row prices a complete implementation on
+// the expanded RTX 5090 cover. Bits in cuts end a compute pass after
+// the corresponding dispatch. A required cut may also serve an observer.
+const GROUP_NS: [[u32; 3]; 6] = [
+    [5, 0, 209840], [5, 8, 214448], [5, 15, 237104],
+    [21, 0, 244768], [21, 8, 214512], [21, 15, 237952],
+]
+
+const fn grouped_plan(_ placed: [u32; 3], _ expanded: bool, _ allowed: u32,
+    _ required: u32, _ cuts: u32, _ rows: [[u32; 3]; 6]) -> u32 {
+    if !expanded || placed[0] != 17879 || placed[1] != 36 { return 0 }
+    let index = cheapest(6, |i: usize| {
+        let row = rows[i]
+        let products = row[0]
+        let ends = row[1]
+        if products < 32 && ends < 16 && products & allowed == products
+            && products & required == required && ends & cuts == cuts {
+            measured_offer(row[2])
+        } else { measured_offer(0) }
+    })
+    if index == 6 { return 0 }
+    let best = rows[index]
+    0xa0000000 | (best[1] << 24) | (best[0] << 16) | placed[1]
+}
+
+const GROUP22: u32 = grouped_plan(PLACED22, EXPAND22, 31, 0, 0, GROUP_NS)
+const WIDE_GROUP22: u32 = grouped_plan(PLACED22, EXPAND22, 31, 16, 0, GROUP_NS)
+
+#[test]
+fn grouping_laws() {
+    let p: [u32; 3] = [17879, 36, 1]
+    assert(grouped_plan(p, true, 31, 0, 0, GROUP_NS) == 0xa0050024)
+    assert(grouped_plan(p, true, 31, 16, 0, GROUP_NS) == 0xa8150024)
+    assert(grouped_plan(p, true, 5, 0, 8, GROUP_NS) == 0xa8050024)
+    assert(grouped_plan(p, true, 31, 0, 1, GROUP_NS) == 0xaf050024)
+    assert(grouped_plan(p, true, 5, 16, 0, GROUP_NS) == 0)
+    assert(grouped_plan(p, true, 31, 0, 16, GROUP_NS) == 0)
+    assert(grouped_plan(p, false, 31, 0, 0, GROUP_NS) == 0)
+    assert(grouped_plan([2367,36,1], true, 31, 0, 0, GROUP_NS) == 0)
+    let changed: [[u32; 3]; 6] = [
+        [32, 0, 1], [5, 16, 1], [5, 0, 0], [21, 0, 3], [21, 8, 4], [5, 15, 5],
+    ]
+    assert(grouped_plan(p, true, 63, 0, 0, changed) == 0xa0150024)
+}
+
 #[test]
 fn round_selection() {
     let layout: [u32; 3] = [17879,36,0]
@@ -1126,11 +1171,13 @@ fn dispatch<const D: usize, const TAIL: bool>(_ layers: [Layer; D], _ canonical:
     // index only after the host has read the physical tile count.
     var layout = false
     if D == 22 {
-        layout = op == 0xfffffff2 || op == 0xfffffff3 || op == 0xfffffff5 || op == 0xfffffff4
+        layout = op == 0xfffffff0 || op == 0xfffffff1 || op == 0xfffffff2 || op == 0xfffffff3 || op == 0xfffffff5 || op == 0xfffffff4
         if layout && i == 0 {
             // f2 adds a format bit and the round decision above the product
             // mask. A 32-bit cover holds at most ten complete 3-bit passes.
-            dst.store(0, if op == 0xfffffff2 {
+            dst.store(0, if op == 0xfffffff0 { WIDE_GROUP22 }
+            else if op == 0xfffffff1 { GROUP22 }
+            else if op == 0xfffffff2 {
                 let form: u32 = if EXPAND22 { 0xe0000000 } else { 0xc0000000 }
                 form | (PRODUCTS22 << 16) | PLACED22[1]
             } else if op == 0xfffffff3 { 0x80000000 | (PRODUCTS22 << 16) | PLACED22[1] }

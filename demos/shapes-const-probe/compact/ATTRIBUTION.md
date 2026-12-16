@@ -1145,3 +1145,24 @@ both signs. Keep the joined mask 5. This experiment identifies an
 interaction at the compute-pass level. It does not distinguish Vulkan
 command generation from driver decisions or localize the effect to
 the immediately preceding dispatch.
+
+### Fe selection of compute-pass groups
+
+GROUP_NS contains the first block median per cell above, in ns.
+The reverse blocks were held out. For masks 5 and 21 respectively,
+held-out medians for cuts 0, 8, 15 were (209488, 214416, 238288)
+and (244208, 214640, 238320). Both preserve the calibration winners.
+
+Re-export compact_ntt from shapes_matrix and use the same native
+SPIR-V runner with native poll placed-auto followed by fe-group or
+fe-group-wide. No trailing boundary argument is allowed. Setup words
+0xfffffff1 and 0xfffffff0 request free choice and a required final
+wide product respectively. The high nibble A identifies the expanded
+profile, bits 24..27 are cuts, bits 16..20 products and bits 0..15
+placement. Zero declines an unsupported request. The benchmark
+requires a successful selection. Existing setup commands are unchanged.
+
+On the RTX 5090 the regenerated Fe setup selected products 5 with no
+cut (209.552 µs) and products 21 with cut 8 (214.560 µs). Each ran ten
+warm measurements and verified all 4194304 outputs. These prices apply
+only to this measured device profile, cover and placement.

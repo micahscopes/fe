@@ -276,22 +276,39 @@ fn main() {
         let joint = placed && !pricing;
         let mut packed_layout = None;
         let policy = std::env::args().nth(5);
+        let grouped = matches!(policy.as_deref(), Some("fe-group" | "fe-group-wide"));
+        let require_wide = policy.as_deref() == Some("fe-group-wide");
+        assert!(
+            !grouped
+                || (cfg!(spv_probe)
+                    && joint
+                    && mode == "native"
+                    && std::env::args().nth(6).is_none())
+        );
         let select_rounds = policy.as_deref() == Some("fe-rounds");
         assert!(!select_rounds || (cfg!(spv_probe) && joint));
         let from_fe = cfg!(spv_probe)
             && joint
-            && (select_rounds || matches!(policy.as_deref(), Some("fe" | "fe-terminal")));
+            && (grouped
+                || select_rounds
+                || matches!(policy.as_deref(), Some("fe" | "fe-terminal")));
         let mut round_form = None;
         let terminal_probe = policy.as_deref() == Some("fe-terminal");
         assert!(!terminal_probe || from_fe);
         // Bit i ends a compute pass after dispatch i. Keep outer timestamps only.
-        let pass_cuts = if from_fe && mode == "native" {
+        let mut pass_cuts = if from_fe && mode == "native" {
             std::env::args().nth(6).map(|s| s.parse::<u32>().unwrap())
         } else {
             None
         };
         let mut products = 0u32;
-        let command = if select_rounds {
+        let command = if grouped {
+            if require_wide {
+                0xfffffff0u32
+            } else {
+                0xfffffff1u32
+            }
+        } else if select_rounds {
             0xfffffff2u32
         } else if from_fe {
             0xfffffff3u32
@@ -334,7 +351,15 @@ fn main() {
             if joint {
                 let mut packed = u32::from_le_bytes(view[8..12].try_into().unwrap());
                 if from_fe {
-                    if select_rounds {
+                    if grouped {
+                        assert_eq!(packed >> 28, 10, "missing measured grouping");
+                        assert_eq!(packed & 0x00e0_0000, 0, "reserved product bits");
+                        assert_eq!(packed & 0xffff, 36, "unmeasured placement");
+                        assert!(!require_wide || packed & 0x0010_0000 != 0);
+                        pass_cuts = Some((packed >> 24) & 15);
+                        round_form = Some("expanded");
+                        packed = 0x8000_0000 | (packed & 0x001f_ffff);
+                    } else if select_rounds {
                         assert_eq!(packed >> 30, 3, "missing round selection");
                         let form = if packed & 0x2000_0000 != 0 {
                             "expanded"
@@ -691,7 +716,11 @@ fn main() {
                 }
                 q.submit([enc.finish()]);
             }
-            let boundaries = if use_variants { pass_cuts.unwrap_or(0) } else { 0 };
+            let boundaries = if use_variants {
+                pass_cuts.unwrap_or(0)
+            } else {
+                0
+            };
             if pass_cuts.is_some() && use_variants {
                 assert_eq!(steps.as_slice(), &[7, 2, 7, 2, 4]);
                 assert!(boundaries < 16);
