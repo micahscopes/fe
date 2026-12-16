@@ -324,3 +324,20 @@ to 32 ms on Slab RDNA 3. First-use planning costs about 20 ms per view.
 At 2^12 two smooth fractions differed by at most three Q16 units. All
 98,304 escape counts and display pixels matched. These small controls
 do not establish a win for every camera, shader startup or phone.
+
+### Distance shading
+
+Build the home viewer with `node deep.mjs DIR DIR/home.png --switch > DIR/index.html`.
+DIR holds both explorer_preview.wgsl and explorer_distance.wgsl, the Fe
+Wasm modules and manifests, and the two pinned 256-square captures
+(home.png and distance.png). Open `/?shade=distance` for the experimental
+mode. The header button switches modes while retaining the camera link.
+Only the selected pipeline compiles.
+
+The GPU transports the parameter derivative with the orbit, starting with
+the derivative of the opening polynomial when the certified prefix applies.
+Fe CTFE prices three versus four products for each complex derivative step.
+The preview encodes an approximate exterior distance in log space. The
+Wasm colour worker maps it into the palette. Uncertain points still use the
+escape-time retry. Escape decisions are independent of the colour estimate.
+Generate the Slab differential check with `node check-opening.mjs DIR --distance`.

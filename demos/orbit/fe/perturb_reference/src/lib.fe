@@ -1726,7 +1726,7 @@ fn smooth_escape(_ count: u32, _ x: [u32;8], _ y: [u32;8]) -> u32 {
 // Omitted columns contribute < 7 units per product, then the guard
 // loses < 1. Both components together cost < 32 units, one Q86 unit.
 fn preview_sample(_ point: OrbitCenter<Magnitude>, _ steps: u32) -> u32 {
-    preview_from(point,steps,OrbitCenter<Magnitude>::zero(),0,0,0)
+    preview_from(point,steps,OrbitCenter<Magnitude>::zero(),0,0,0,EscapeTime { })
 }
 
 struct Coefficient { value: OrbitCenter<Magnitude>, local: u32 }
@@ -1747,8 +1747,68 @@ fn predicted(_ opening: Opening, _ delta: OrbitCenter<Magnitude>) -> Option<Orbi
     opening.center.fixed().plus(offset.value)
 }
 
-fn preview_from(_ point: OrbitCenter<Magnitude>, _ steps: u32, _ start: OrbitCenter<Magnitude>,
-    _ count: u32, _ upper: u32, _ lower: u32) -> u32 {
+use orbit_math::{Point, Slope, Prices, three_products}
+
+// Only the orbit decides when to stop. A lighting interpretation
+// observes the old state once per step and the escape value once.
+trait Lighting: Copy {
+    fn advance(self, _ x: [u32;8], _ y: [u32;8]) -> Self
+    fn shade(self, _ count: u32, _ x: [u32;8], _ y: [u32;8]) -> u32
+}
+struct EscapeTime {}
+impl Copy for EscapeTime {}
+impl Lighting for EscapeTime {
+    fn advance(self, _ x: [u32;8], _ y: [u32;8]) -> Self { self }
+    fn shade(self, _ count: u32, _ x: [u32;8], _ y: [u32;8]) -> u32 { smooth_escape(count,x,y) }
+}
+
+const LIMBS: bool = three_products(Prices { multiply: 12, add: 1, carry: 4 })
+const DISTANCE: u32 = 0x40000000
+fn signed_q26(_ x: [u32;8]) -> u32 { (x[7] << 26) | (x[6] << 13) | x[5] }
+impl Lighting for Slope {
+    fn advance(self, _ x: [u32;8], _ y: [u32;8]) -> Self {
+        let point = Point { x: signed_q26(x), y: signed_q26(y) }
+        self.advance<LimbMul32,LIMBS>(point)
+    }
+    fn shade(self, _ count: u32, _ x: [u32;8], _ y: [u32;8]) -> u32 {
+        match orbit_math::depth<LimbMul32>(escape_square(x,y),self) {
+            Option::Some(tone) => DISTANCE | (count << 16) | tone,
+            Option::None => smooth_escape(count,x,y),
+        }
+    }
+}
+
+fn mantissa(_ v: Fixed<Magnitude>, _ scale: u32) -> u32 {
+    let w = v.magnitude()
+    let shift = 6+scale
+    let n = if shift >= 32 { w.at(3) >> (shift-32) }
+        else { (w.at(3) << (32-shift)) | (w.at(2) >> shift) }
+    let zero: u32 = 0
+    if v.negative() { zero.wrapping_sub(n) } else { n }
+}
+
+fn slope_of(_ d: OrbitCenter<Magnitude>) -> Slope {
+    var high = d.re.magnitude().at(3) | d.im.magnitude().at(3)
+    var scale: u32 = 0
+    while high >= 2 {
+        high = high >> 1
+        scale += 1
+    }
+    Slope { value: Point { x: mantissa(d.re,scale), y: mantissa(d.im,scale) }, scale }
+}
+
+// Differentiate the opening polynomial at the pixel, in the same
+// coordinate system as its value. C=0 gives the affine case.
+fn jet(_ opening: Opening, _ h: OrbitCenter<Magnitude>) -> Option<(OrbitCenter<Magnitude>,Slope)> {
+    let bend = product(opening.curvature.fixed(),h)?
+    let slope = opening.slope.fixed().plus(bend.value)?
+    let offset = product(slope,h)?
+    let value = opening.center.fixed().plus(offset.value)?
+    Option::Some((value,slope_of(slope.plus(bend.value)?)))
+}
+
+fn preview_from<L: Lighting>(_ point: OrbitCenter<Magnitude>, _ steps: u32, _ start: OrbitCenter<Magnitude>,
+    _ count: u32, _ upper: u32, _ lower: u32, _ light: L) -> u32 {
     let a = orbit_digits(point.re)
     let b = orbit_digits(point.im)
     var x = orbit_digits(start.re)
@@ -1756,6 +1816,7 @@ fn preview_from(_ point: OrbitCenter<Magnitude>, _ steps: u32, _ start: OrbitCen
     var hi = upper
     var lo = lower
     var scale: u32 = 0
+    var lighting = light
     var i = count
     while i <= steps {
         let p = preview_abs(x)
@@ -1766,9 +1827,9 @@ fn preview_from(_ point: OrbitCenter<Magnitude>, _ steps: u32, _ start: OrbitCen
         let error = if scale == 2 { (hi >> 15)+1 } else { 1 }
         let outer = 16386+error
         let inner = 16382-error
-        if p > outer || q > outer { return smooth_escape(i,x,y) }
+        if p > outer || q > outer { return lighting.shade(i,x,y) }
         let square = p*p+q*q
-        if square > outer*outer { return smooth_escape(i,x,y) }
+        if square > outer*outer { return lighting.shade(i,x,y) }
         if square > inner*inner {
             // Recheck in Q26. With projection included, the norm
             // error is below d units. For d <= 2^26 the squared
@@ -1778,7 +1839,7 @@ fn preview_from(_ point: OrbitCenter<Magnitude>, _ steps: u32, _ start: OrbitCen
             if d > 67108864 { return PENDING }
             let margin = (5*d+63) >> 6
             let fine = escape_square(x,y)
-            if fine >= 4194304+margin { return smooth_escape(i,x,y) }
+            if fine >= 4194304+margin { return lighting.shade(i,x,y) }
             if fine+2+margin > 4194304 { return PENDING }
         }
         if i == steps { return 0 }
@@ -1806,6 +1867,7 @@ fn preview_from(_ point: OrbitCenter<Magnitude>, _ steps: u32, _ start: OrbitCen
         var v: u32 = 0
         var r: [u32;8] = [0;8]
         var s: [u32;8] = [0;8]
+        lighting = lighting.advance(x,y)
         preview_math::step(x,y,a,b,mut u,mut v,mut r,mut s)
         x = r
         y = s
@@ -1892,7 +1954,47 @@ pub fn explorer_opened() uses (
                     Option::None => {}
                 }
             }
-            preview_from(point,header.geometry.budget,start,skip,upper,lower)
+            preview_from(point,header.geometry.budget,start,skip,upper,lower,EscapeTime { })
+        },
+        Option::None => PENDING,
+    }
+    dst.store(lane as usize,result)
+}
+
+#[cfg(target = "gpu")]
+pub fn explorer_distance() uses (
+    at: std::gpu::Invocation, src: std::gpu::ReadBuffer<0,u32>,
+    window: std::gpu::ReadBuffer<1,u32>, dst: mut std::gpu::WriteBuffer<2,u32>,
+) {
+    assert(src.len() == HEADER || src.len() == HEADER+Opening::WORDS)
+    let header = Header::take(0)
+    let lane = at.global_x()
+    let delta = match preview_delta(header.geometry,lane) {
+        Option::Some(d) => d,
+        Option::None => return,
+    }
+    let result = match header.anchor.fixed().plus(delta.fixed()) {
+        Option::Some(point) => {
+            var start = OrbitCenter<Magnitude>::zero()
+            var light = Slope::zero()
+            var skip: u32 = 0
+            var upper: u32 = 0
+            var lower: u32 = 0
+            if src.len() > HEADER {
+                let expansion = Opening::take(HEADER)
+                assert(expansion.count <= header.geometry.budget && expansion.upper <= 4)
+                match jet(expansion,delta.fixed()) {
+                    Option::Some((seed,d)) => {
+                        light = d
+                        start = seed
+                        skip = expansion.count
+                        upper = expansion.upper
+                        lower = expansion.lower
+                    }
+                    Option::None => {}
+                }
+            }
+            preview_from(point,header.geometry.budget,start,skip,upper,lower,light)
         },
         Option::None => PENDING,
     }
@@ -1914,7 +2016,10 @@ fn preview_decisions() {
 
 #[cfg(target = "wasm")]
 #[unsafe(export)]
-pub fn explorer_lab(_ sample: u32) -> u32 { palette::lab(sample) }
+pub fn explorer_lab(_ sample: u32) -> u32 {
+    if sample & DISTANCE != 0 { palette::distance(sample & 65535) }
+    else { palette::lab(sample) }
+}
 
 #[cfg(target = "wasm")]
 #[unsafe(export)]

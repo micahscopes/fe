@@ -90,3 +90,10 @@ pub(ingot) fn display(_ pixel: u32) -> u32 {
     let blue = channel((-4196086*l-703418615*m+1707614701*s)/1000000000)
     0xff000000 | red | (green << 8) | (blue << 16)
 }
+
+// Traverse the same closed OKLCH ramp once per sixteen distance
+// octaves. Shifting the palette by an entire turn keeps zero depth
+// distinct from the interior sentinel.
+pub(ingot) fn distance(_ depth: u32) -> u32 {
+    lab((1 << 24) | ((depth & 8191) << 11))
+}

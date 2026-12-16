@@ -1,0 +1,150 @@
+//! Shade a certified escaping orbit. No device operations or camera state.
+//! Arithmetic choices affect cost only. All products are accumulated
+//! before the single fixed-point rounding at the end of the complex step.
+use core::Copy
+use core::ops::{WrappingAdd, WrappingSub, WrappingMul}
+use wide32::MulWide32
+
+pub struct Prices { pub multiply: u32, pub add: u32, pub carry: u32 }
+impl Copy for Prices {}
+
+// Four products and two wide sums, or three products, three narrow
+// sums and three wide sums. Ties prefer fewer dependent operations.
+pub const fn three_products(_ cost: Prices) -> bool {
+    (cost.multiply as u64) > 3*(cost.add as u64)+(cost.carry as u64)
+}
+
+pub struct Point { pub x: u32, pub y: u32 }
+impl Copy for Point {}
+pub struct Slope { pub value: Point, pub scale: u32 }
+impl Copy for Slope {}
+const ONE: u32 = 1 << 26
+const SIGN: u32 = 0x80000000
+
+fn neg(_ x: u32) -> u32 { let zero: u32 = 0
+    zero.wrapping_sub(x) }
+fn abs(_ x: u32) -> u32 { if x >= SIGN { neg(x) } else { x } }
+
+struct Wide { hi: u32, lo: u32 }
+impl Copy for Wide {}
+fn times<M: MulWide32>(_ x: u32, _ y: u32) -> Wide {
+    let (hi,lo) = M::mul_wide(x,y)
+    let a = if x >= SIGN { y } else { 0 }
+    let b = if y >= SIGN { x } else { 0 }
+    Wide { hi: hi.wrapping_sub(a).wrapping_sub(b), lo }
+}
+impl Wide {
+    fn minus(self, _ rhs: Wide) -> Self {
+        let borrow: u32 = if self.lo < rhs.lo { 1 } else { 0 }
+        Wide { hi: self.hi.wrapping_sub(rhs.hi).wrapping_sub(borrow), lo: self.lo.wrapping_sub(rhs.lo) }
+    }
+    fn twice_q26(self) -> u32 { (self.hi << 7) | (self.lo >> 25) }
+}
+
+// The signed Q26 inputs are bounded by two per component. The third
+// product has factors of magnitude at most four. All sums fit i64.
+fn twice_product<M: MulWide32, const THREE: bool>(_ z: Point, _ d: Point) -> Point {
+    let xx = times<M>(z.x,d.x)
+    let yy = times<M>(z.y,d.y)
+    let cross = if THREE {
+        times<M>(z.x.wrapping_add(z.y),d.x.wrapping_add(d.y)).minus(xx).minus(yy)
+    } else {
+        times<M>(z.x,d.y).minus(times<M>(neg(z.y),d.x))
+    }
+    Point { x: xx.minus(yy).twice_q26(), y: cross.twice_q26() }
+}
+
+fn half(_ x: u32) -> u32 { (x >> 1) | (x & SIGN) }
+impl Slope {
+    pub fn zero() -> Self { Slope { value: Point { x: 0, y: 0 }, scale: 0 } }
+    pub fn normalized(self) -> Self {
+        var x = self.value.x
+        var y = self.value.y
+        var s = self.scale
+        while abs(x) >= 2*ONE || abs(y) >= 2*ONE {
+            x = half(x)
+            y = half(y)
+            s += 1
+        }
+        while s > 0 && abs(x) < ONE && abs(y) < ONE {
+            x = x << 1
+            y = y << 1
+            s -= 1
+        }
+        Slope { value: Point { x,y }, scale: s }
+    }
+    // Apply the differential of z²+c with the parameter seeded at one.
+    pub fn advance<M: MulWide32, const THREE: bool>(self, _ z: Point) -> Self {
+        let p = twice_product<M,THREE>(z,self.value)
+        let seed = if self.scale > 26 { 0 } else { ONE >> self.scale }
+        Slope { value: Point { x: p.x.wrapping_add(seed), y: p.y }, scale: self.scale }.normalized()
+    }
+}
+
+// log2 of a positive word, in Q12. Normalize to [1,2) in Q15, then
+// recover one fractional bit per square. A square fits one u32.
+fn log2(_ word: u32) -> u32 {
+    var n = word
+    var exponent: u32 = 15
+    while n >= 65536 { n = n >> 1
+        exponent += 1 }
+    while n < 32768 { n = n << 1
+        exponent -= 1 }
+    var value = exponent << 12
+    var bit: u32 = 2048
+    while bit > 0 {
+        n = n.wrapping_mul(n) >> 15
+        if n >= 65536 {
+            n = n >> 1
+            value += bit
+        }
+        bit = bit >> 1
+    }
+    value
+}
+
+// Encode 8 - log2(|z| ln |z| / |D|) in Q9. Higher values are
+// nearer the boundary. Distance is an appearance estimate only.
+pub fn depth<M: MulWide32>(_ radius_squared: u32, _ d: Slope) -> Option<u32> {
+    let x = abs(d.value.x)
+    let y = abs(d.value.y)
+    let (xx,_) = M::mul_wide(x,x)
+    let (yy,_) = M::mul_wide(y,y)
+    let speed_squared = xx+yy
+    if speed_squared == 0 || radius_squared < (4 << 20) { return Option::None }
+    let r = (log2(radius_squared) >> 1) - (10 << 12)
+    let ln = (r*2839) >> 12
+    let size = r + log2(ln)
+    let speed = (log2(speed_squared) >> 1) + (d.scale << 12)
+    let biased = (10 << 12) + speed
+    if biased <= size { return Option::Some(0) }
+    let tone = (biased-size+4) >> 3
+    Option::Some(if tone > 65535 { 65535 } else { tone })
+}
+
+#[test]
+fn product_schedules_agree() {
+    let limbs = Prices { multiply: 12, add: 1, carry: 4 }
+    let native = Prices { multiply: 1, add: 1, carry: 1 }
+    assert(three_products(limbs) && !three_products(native))
+    let digits: [u32;6] = [0,1,ONE,0xffffffff,neg(ONE),2*ONE-1]
+    for i in 0..6 {
+        for j in 0..6 {
+            let z = Point { x: digits[i], y: digits[j] }
+            for k in 0..6 {
+                let d = Slope { value: Point { x: digits[k], y: digits[5-k] }, scale: 7 }
+                let a = d.advance<wide32::LimbMul32,true>(z)
+                let b = d.advance<wide32::Serial,false>(z)
+                assert(a.value.x == b.value.x && a.value.y == b.value.y && a.scale == b.scale)
+            }
+        }
+    }
+}
+#[test]
+fn escape_at_three() {
+    let d = Slope::zero().advance<wide32::LimbMul32,true>(Point { x: 0, y: 0 })
+    assert(d.value.x == ONE && d.value.y == 0 && d.scale == 0)
+    // 512*(8-log2(3*ln(3))) = 3215.0 to within one unit.
+    let n = depth<wide32::LimbMul32>(9 << 20,d).unwrap()
+    assert(n >= 3214 && n <= 3216)
+}

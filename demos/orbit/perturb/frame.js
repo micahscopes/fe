@@ -302,7 +302,7 @@ async function openOrbit(wasm, code, preview=[], lazy=false, useOpening=false) {
     async function previewGrid(view,epoch,current,options){
         const result=await explorer(view,0,epoch,current,options)
         const samples=result.counts
-        const counts=samples.map(word=>word===0xffffffff?word:word>>>16)
+        const counts=samples.map(word=>word===0xffffffff?word:(word>>>16)&0x3fff)
         return {...result,samples,counts}
     }
     // The generated preview has no reference edges. A suspended retry
@@ -341,7 +341,7 @@ async function openOrbit(wasm, code, preview=[], lazy=false, useOpening=false) {
                     const sample=await retry.run(request,index,epoch)
                     check()
                     samples[i]=sample
-                    counts[i]=sample===0xffffffff?sample:sample>>>16
+                    counts[i]=sample===0xffffffff?sample:(sample>>>16)&0x3fff
                 }finally{signal?.removeEventListener('abort',abort)}
                 retries++
                 if(counts[i]===0xffffffff)throw Error('Unresolved explorer pixel '+index)

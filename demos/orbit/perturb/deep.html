@@ -27,7 +27,7 @@ nav{gap:5px}
 @media(max-height:480px){small,nav span,h1{display:none}header,footer{padding:4px 8px}}
 </style>
 <main>
-<header><h1>Orbit</h1><button id="home">Home</button><button id="overview">Overview</button><small>77,120,816× · 1,856 iterations</small></header>
+<header><h1>Orbit</h1><button id="home">Home</button><button id="overview">Overview</button><button id="shade" hidden></button><small>77,120,816× · 1,856 iterations</small></header>
 <section><article><div class="plane"><canvas width="64" height="64" aria-label="Mandelbrot set · Drag to pan, tap, pinch or scroll to zoom"></canvas></div></article></section>
 <footer>
 <details><summary>Resolution</summary><nav aria-label="Render resolution"><span>Pixels</span><button data-auto>Auto</button><button>64</button><button>128</button><button>256</button><button>512</button></nav></details>
@@ -228,6 +228,19 @@ async function draw(){
     finally{running=false}
 }
 for(const b of buttons)b.onclick=()=>select(b.hasAttribute('data-auto')?0:Number(b.textContent))
+if(selectable){
+    const shade=document.querySelector('#shade')
+    shade.hidden=false
+    shade.textContent=distanceMode?'Distance':'Escape'
+    shade.setAttribute('aria-label','Switch to '+(distanceMode?'escape time':'distance')+' shading')
+    shade.onclick=()=>{
+        publish(view)
+        const url=new URL(location.href)
+        if(distanceMode)url.searchParams.delete('shade')
+        else url.searchParams.set('shade','distance')
+        location.assign(url)
+    }
+}
 function visit(next,write){
     unsubscribe?.reset()
     view=next
