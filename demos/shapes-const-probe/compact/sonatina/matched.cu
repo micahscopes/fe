@@ -37,13 +37,51 @@ Words read_words(const std::string &path, unsigned rows) {
   return result;
 }
 
+#ifdef NTT_LARGE
+struct Layout {
+  unsigned masks[Depth], offsets[Depth + 1] = {};
+  Words table;
+  uint32_t *device;
+  Layout(const std::string &root, bool compact) {
+    std::ifstream layout(root + "/layout");
+    for (unsigned d = 0; d < Depth; ++d) {
+      masks[d] = N - 1;
+      if (compact && (!(layout >> masks[d]) || masks[d] >= N))
+        throw std::runtime_error("invalid projection");
+      offsets[d + 1] = offsets[d] + (1u << __builtin_popcount(masks[d]));
+    }
+    table.resize(offsets[Depth]);
+    std::ifstream file(root + "/params", std::ios::binary);
+    if (!file.read(reinterpret_cast<char *>(table.data()), table.size() * 4) ||
+        file.peek() != EOF)
+      throw std::runtime_error("parameter length mismatch");
+    CUDA_OK(cudaMalloc(&device, table.size() * 4));
+    CUDA_OK(cudaMemcpy(device, table.data(), table.size() * 4,
+                       cudaMemcpyHostToDevice));
+  }
+  unsigned units(unsigned d) const {
+    unsigned length = offsets[d + 1] - offsets[d];
+    bool separate = (masks[d] & (N / 2)) != 0;
+    if (separate)
+      length /= 2;
+    auto first = table.begin() + offsets[d];
+    auto unit = [&](auto it) {
+      return std::all_of(it, it + length, [](uint32_t x) {
+        return x == (uint64_t{1} << 32) % P;
+      });
+    };
+    return unit(first) | (unsigned(unit(first + (separate ? length : 0))) << 1);
+  }
+};
+#endif
+
 struct Pass {
   cudaLibrary_t lib;
   cudaKernel_t kernel;
-  unsigned start, width;
+  unsigned start, width, offset;
   void launch(cudaStream_t stream, uint32_t *src, uint32_t *dst,
               uint32_t *params) const {
-    auto table = params + start * N;
+    auto table = params + offset;
     void *args[] = {&src, &dst, &table};
     CUDA_OK(cudaLaunchKernel(kernel, N >> width,
                              std::min(256u, 1u << (width - 1)), args, 0,
@@ -57,34 +95,29 @@ struct Schedule {
   uint32_t *params = nullptr;
 
 #ifdef NTT_LARGE
-  void load(const std::string &root, std::istream &plan, const Words &table,
-            uint32_t *resident) {
-    params = resident;
+  void load(const std::string &root, std::istream &plan, const Layout &layout) {
+    params = layout.device;
     unsigned depth = 0;
-    for (unsigned i = 0; i < 3; i++) {
+    const bool two = name == "compact-11+11";
+    for (unsigned i = 0; i < (two ? 2 : 3); ++i) {
       unsigned start, width, mask;
-      std::string name;
-      if (!(plan >> start >> width >> mask >> name) || start != depth ||
-          (width != 7 && width != 8) || start + width > Depth ||
-          name !=
+      std::string file;
+      unsigned wanted = two ? 11 : unsigned(name[name.size() - 3 + i] - '0');
+      if (!(plan >> start >> width >> mask >> file) || start != depth ||
+          width != wanted || start + width > Depth ||
+          file !=
               "large-" + std::to_string(start) + "-" + std::to_string(width))
         throw std::runtime_error("invalid region");
-      if (width != unsigned(this->name[i] - '0'))
-        throw std::runtime_error("incorrect schedule");
       unsigned actual = 0;
-      for (unsigned k = 0; k < 2 * width; k++) {
-        auto begin = table.begin() + (2 * start + k) * (N / 2);
-        if (std::all_of(begin, begin + N / 2, [](uint32_t x) {
-              return x == (uint64_t{1} << 32) % P;
-            }))
-          actual |= 1u << k;
-      }
+      for (unsigned j = 0; j < width; j++)
+        actual |= layout.units(start + j) << (2 * j);
       if (actual != mask)
         throw std::runtime_error("identity mismatch");
       Pass pass{};
       pass.start = start;
+      pass.offset = layout.offsets[start];
       pass.width = width;
-      auto path = root + "/" + name + ".cubin";
+      auto path = root + "/" + file + ".cubin";
       CUDA_OK(cudaLibraryLoadFromFile(&pass.lib, path.c_str(), nullptr, nullptr,
                                       0, nullptr, nullptr, 0));
       CUDA_OK(cudaLibraryGetKernel(&pass.kernel, pass.lib, "pair_pass"));
@@ -108,6 +141,7 @@ struct Schedule {
         throw std::runtime_error("unexpected cut");
       Pass pass{};
       pass.start = start;
+      pass.offset = start * N;
       pass.width = width;
       auto path = pair_cubin(root, start, width, mask, table);
       CUDA_OK(cudaLibraryLoadFromFile(&pass.lib, path.c_str(), nullptr, nullptr,
@@ -148,8 +182,13 @@ struct Trial {
 };
 
 int main(int argc, char **argv) try {
+#ifdef NTT_LARGE
+  if (argc != 2 && argc != 3)
+    throw std::runtime_error("expected EXPANDED_DIR [COMPACT_DIR]");
+#else
   if (argc != 2)
     throw std::runtime_error("expected CUBIN_DIR with vk fixtures");
+#endif
   const std::string root = argv[1];
   const auto &gpu = select_gpu();
   cudaStream_t stream = gpu;
@@ -158,17 +197,20 @@ int main(int argc, char **argv) try {
   printf("CUDA %s\n", props.name);
   Words inputs[3], expected[3];
 #ifdef NTT_LARGE
-  Schedule methods[] = {{"sppark"}, {"877"}, {"787"}, {"778"}};
-  uint32_t *resident_table;
-  {
-    auto table = read_words(root + "/params", Depth);
-    CUDA_OK(cudaMalloc(&resident_table, table.size() * 4));
-    CUDA_OK(cudaMemcpy(resident_table, table.data(), table.size() * 4,
-                       cudaMemcpyHostToDevice));
-    std::ifstream plan(root + "/plan");
-    for (auto &m : methods)
-      if (m.name != "sppark")
-        m.load(root, plan, table, resident_table);
+  std::vector<Schedule> methods = {{"sppark"}};
+  std::vector<uint32_t *> tables;
+  for (int arg = 1; arg < argc; arg++) {
+    bool compact = arg == 2;
+    std::string dir = argv[arg];
+    Layout layout(dir, compact);
+    tables.push_back(layout.device);
+    std::ifstream plan(dir + "/plan");
+    for (auto shape : {"877", "787", "778", "11+11"}) {
+      if (!compact && std::string(shape) == "11+11")
+        continue;
+      methods.push_back({std::string(compact ? "compact-" : "") + shape});
+      methods.back().load(dir, plan, layout);
+    }
   }
   fixtures(inputs, expected);
 #else
@@ -235,8 +277,9 @@ int main(int argc, char **argv) try {
       trials.push_back({&m, count, exec});
     }
   }
-  // 24 measured rounds balance all positions and the three fixture rotations.
-  for (unsigned round = 0; round < 27; round++) {
+  // Balance all trial positions and the three fixture rotations.
+  const unsigned rounds = trials.size() == 16 ? 48 : 24;
+  for (unsigned round = 0; round < 3 + rounds; round++) {
     unsigned v = round % 3;
     for (unsigned j = 0; j < trials.size(); j++) {
       // Balanced Latin square also balances immediate predecessors.
@@ -304,7 +347,8 @@ int main(int argc, char **argv) try {
 #endif
   }
 #ifdef NTT_LARGE
-  CUDA_OK(cudaFree(resident_table));
+  for (auto table : tables)
+    CUDA_OK(cudaFree(table));
 #endif
   CUDA_OK(cudaEventDestroy(begin));
   CUDA_OK(cudaEventDestroy(end));

@@ -32,3 +32,25 @@ pub fn identity(_ d: u32) -> u32 { UNITS[d as usize] }
 pub fn exponent(_ d: u32, _ slot: u32) -> u32 {
     phase(LAYERS[d as usize],slot as usize).downcast_truncate()
 }
+
+// phase(layer,slot) depends only on the two local digits at the cut.
+// Exterior copies of the same shape share their parameter table.
+const fn projections() -> [u32;22] {
+    var masks: [u32;22] = [0;22]
+    var d: usize = 0
+    while d < 22 {
+        let layer = LAYERS[d]
+        let low = layer.prefix - layer.before
+        let high = (layer.suffix - layer.after) << d
+        assert((low & high) == 0)
+        if low != 0 && high != 0 {
+            masks[d] = (low | high).downcast_truncate()
+        }
+        d += 1
+    }
+    masks
+}
+const PROJECTIONS: [u32;22] = projections()
+
+#[unsafe(export)]
+pub fn projection(_ d: u32) -> u32 { PROJECTIONS[d as usize] }

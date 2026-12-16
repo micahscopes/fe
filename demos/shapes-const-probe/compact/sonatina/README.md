@@ -572,3 +572,46 @@ For this size the best generated graph took 9.44 times the device time
 and 1.37 times the host time of the matched sppark graph. The expanded
 parameters and strided placement are candidates for separate experiments.
 These timings do not apportion the difference between them.
+
+### Projecting repeated factors at 4M
+
+For each layer, Fe computes the two local digits used by phase at compile
+time. If either digit is always zero the row is constant. Otherwise their
+union gives the slot bits to keep. The builder checks
+`factor[i] == factor[i & keep]` at every slot before packing each row.
+Sonatina 41619123 implements this projection for arbitrary parameter rows.
+The client owns the equality check. The resulting table occupies 17,042,292
+bytes, of which layer 16 accounts for 16 MiB. The two 11-layer regions
+now fit the binding budget. The split list is still chosen in the harness.
+
+Use the expanded OUT and freshly compiled NTT_LARGE executable above.
+Use separate empty COMPACT and LOGS directories. Keep each plan, layout,
+table and kernel set together because kernel filenames overlap.
+
+```sh
+mkdir -p "$COMPACT" "$LOGS"
+cp "$OUT/sona_large.wasm" "$OUT/sona_butterfly.wasm.sona" "$COMPACT/"
+node large/build.mjs "$COMPACT" "$EMIT_PASS" --compact
+for i in 1 2 3 4; do
+    gpu-run --exclusive --timeout 100 "$OUT/matched" "$OUT" "$COMPACT" > "$LOGS/matched-$i.log" || exit 1
+done
+python3 matched-report.py "$LOGS" --compact
+```
+
+| RTX 5090, median of 192 interleaved samples | Device µs | Upload through readback µs |
+| --- | ---: | ---: |
+| sppark graph | 75.376 | 1893.884 |
+| Expanded 8 + 7 + 7 graph | 657.200 | 2550.893 |
+| Projected 8 + 7 + 7 graph | 310.400 | 2152.650 |
+| Projected 7 + 8 + 7 graph | 316.352 | 2141.930 |
+| Projected 7 + 7 + 8 graph | 313.888 | 2149.979 |
+| Projected 11 + 11 graph | 231.680 | 2066.468 |
+| sppark stream | 85.744 | 1908.456 |
+| Expanded 8 + 7 + 7 stream | 665.920 | 2516.329 |
+| Projected 8 + 7 + 7 stream | 320.560 | 2149.164 |
+| Projected 11 + 11 stream | 240.960 | 2076.231 |
+
+Holding the 8 + 7 + 7 cuts fixed isolates the change in table layout and
+addressing. Separating cache effects from instruction costs would require
+additional measurements. The two-pass experiment changes region size,
+workgroup size and global transfers together.
