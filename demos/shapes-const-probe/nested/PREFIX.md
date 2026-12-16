@@ -252,3 +252,65 @@ For each of forward and reverse, evaluate the function emitted by
 corresponding order in a WebGPU browser. Supply the two returned JSON
 files after the directory to check-height.py to verify shader digests
 and reproduce the medians.
+
+## Asking for one intermediate
+
+A reader wants the inclusive prefixes within every group of four maps.
+At index i it sees the ordered composition from 4 floor(i/4) through i.
+The final result remains the ordinary sixteen exclusive prefixes and
+the total. Composition order matters. Applying 2x+1 then 3x+1 gives
+6x+4. Reversing those maps gives 6x+3.
+
+Fe first scans each natural four-element shape in the law test. The
+implementation uses block_cut to find where every interval has the
+requested left endpoint and verifies the complete remaining cover.
+The four-round plan supplies this value after round two. The first
+part uses interleaved storage. Its reader sees natural order. The
+second part uses adjacent storage, even when it resumes in a separate
+dispatch.
+
+The same parallel_plan::publication_choice as the NTT chooses the
+route. One retained row costs sixteen packed words. Two late readers
+share it. Fifteen words, an early reader or a cheaper boundary forces
+the cut. The single-dispatch entry returns 17 final words followed by
+16 checkpoint words per row. The boundary entry writes 16 checkpoint
+words per row. The resume entry reads those directly and returns 17
+final words per row. These kernels assign one row to each invocation.
+The cooperative exchange kernels above have a different output contract.
+
+### Reproduction
+
+Run the shapes_matrix test scan_publication with FE_GPU_OUT_DIR set.
+Run the nested native tests and lean Prefix.lean. Evaluate both
+generated functions in a secure WebGPU context with timestamps and
+save their results as forward.json and reverse.json.
+
+    node time-publication.mjs "$FE_GPU_OUT_DIR" forward
+    node time-publication.mjs "$FE_GPU_OUT_DIR" reverse
+    python3 check-publication.py "$FE_GPU_OUT_DIR" forward.json reverse.json
+
+The external probe uses the generated WebIDL host, with raw timestamp
+query calls. It recovers each affine map from its action on zero and
+one. Each sample checks every word, status and guard. The split path
+waits for the checkpoint to be verified before resuming on the same
+device buffer. Times exclude pipeline creation and initial poisoning.
+Wall time includes upload, readback and the independent observer. The
+two routes both serve a late reader. Only the boundary also allows an
+early reader. GPU time sums pass timestamps. Each order discards one
+warmup pair and alternates the next 24 pairs across three inputs.
+
+| Slab AMD RDNA 3, 4,096 rows | GPU µs F/R | Wall ms F/R |
+|---|---:|---:|
+| Retained | 163.31 / 163.01 | 3.30 / 2.95 |
+| Boundary and resume | 186.71 / 185.79 | 6.25 / 5.50 |
+
+SCAN_NS uses rounded forward GPU medians for this batch size. The
+reverse order is a separate check. Both runs favor retention in all
+pairs. This tests a choice between these two implementations only.
+
+The checker replays the emitted route tables with ordered lists and
+binds the measurements to exact shader hashes. Lean checks the ordered
+block and resumed definitions in the free monoid. Neither check proves
+the backend. In particular the boundary shader currently contains
+unreachable continuation text after an unconditional break. The
+execution checks establish which output words actually reach storage.

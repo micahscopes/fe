@@ -1513,3 +1513,73 @@ fn register_grid() {
         assert!(failed.output.iter().all(|&x| x == POISON));
     }
 }
+
+#[test]
+fn scan_publication() {
+    let dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demos/shapes-const-probe/nested");
+    let url = Url::from_directory_path(dir.canonicalize().unwrap()).unwrap();
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Gpu);
+    assert!(!init_ingot(&mut db, &url));
+    let ingot = db.workspace().containing_ingot(&db, url).unwrap();
+    let diags = db.run_on_ingot(ingot);
+    assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
+    let execute = |name: &str, input: &[u32], expected: &[u32]| {
+        let f = find_func(&db, ingot.root_mod(&db), name).unwrap();
+        let entry = lower_function(&db, f).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (wgsl, _) = wgsl_roundtrip(&entry.module);
+        let mut want = expected.to_vec();
+        want.push(POISON);
+        let buffers = BTreeMap::from([(0, input.to_vec()), (1, vec![POISON; want.len()])]);
+        let (state, dispatch, gpu) = run(&entry, &wgsl, buffers);
+        assert_eq!(dispatch, Dispatch::Completed);
+        assert_eq!(gpu.status, Some(0));
+        assert_eq!(state.buffers[&1], want, "{name} interpreter");
+        assert_eq!(gpu.output, want, "{name} device");
+        if let Some(dir) = common::out_dir() {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.wgsl")), &wgsl).unwrap();
+        }
+        println!("{name} {} bytes on {}", wgsl.len(), gpu.adapter);
+        gpu.output[..expected.len()].to_vec()
+    };
+    let mut input: Vec<_> = (0..16 * 13u32)
+        .map(|i| i.wrapping_mul(2654435761))
+        .collect();
+    input[..2].copy_from_slice(&[0x10002, 0x10003]);
+    input[16..32].fill(u32::MAX);
+    let mut full = Vec::new();
+    let mut block = Vec::new();
+    let mut saved = Vec::new();
+    for xs in input.as_chunks::<16>().0 {
+        let mut result = vec![1];
+        let mut checkpoint = Vec::new();
+        let mut total = (1u16, 0u16);
+        let mut local = total;
+        for (i, &word) in xs.iter().enumerate() {
+            if i % 4 == 0 {
+                local = (1, 0);
+            }
+            let m = word as u16;
+            let b = (word >> 16) as u16;
+            for (a, c) in [&mut total, &mut local] {
+                *a = m.wrapping_mul(*a);
+                *c = m.wrapping_mul(*c).wrapping_add(b);
+            }
+            let pack = |(a, c): (u16, u16)| u32::from(a) | (u32::from(c) << 16);
+            result.push(pack(total));
+            checkpoint.push(pack(local));
+        }
+        full.extend_from_slice(&result);
+        block.extend_from_slice(&checkpoint);
+        saved.extend(result);
+        saved.extend(checkpoint);
+    }
+    assert_eq!(block[1], 0x40006); // Reversing the first two maps gives 0x30006.
+    let actual = execute("scan_boundary", &input, &block);
+    execute("scan_resume", &actual, &full);
+    execute("scan_saved", &input, &saved);
+}

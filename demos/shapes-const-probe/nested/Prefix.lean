@@ -35,3 +35,22 @@ theorem ordered : ([] :: inclusive) = (List.range 17).map List.range := by decid
 #print axioms round
 #print axioms ordered
 end Prefix
+
+namespace Prefix
+
+-- At the reader port the free monoid records the indices in order,
+-- independently of the placement chosen for either half.
+def checkpoint := [1,2].foldl stage ((List.range 16).map fun i => [i])
+def blocks := (List.range 16).map fun i =>
+  (List.range (i%4+1)).map fun j => 4*(i/4)+j
+
+set_option maxRecDepth 4096 in
+theorem reader : checkpoint = blocks := by decide
+
+theorem resume : [] :: [4,8].foldl stage blocks = (List.range 17).map List.range := by
+  rw [← reader]
+  exact ordered
+
+#print axioms reader
+#print axioms resume
+end Prefix
