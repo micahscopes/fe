@@ -5,9 +5,10 @@ const [dir]=process.argv.slice(2)
 const local=f=>readFileSync(new URL(f,import.meta.url),'utf8')
 const wasm=readFileSync(join(dir,'perturb_reference.wasm')).toString('base64')
 const shader=readFileSync(join(dir,'orbit_pixels.wgsl'),'utf8')
+const preview=['horizontal','vertical','fade'].map(name=>readFileSync(join(dir,'orbit_'+name+'.wgsl'),'utf8'))
 const start=`${local('../../shapes-const-probe/compact/gpu-host.js')}
 ${local('frame.js')}
-const orbit=await openOrbit(Uint8Array.from(atob('${wasm}'),c=>c.charCodeAt(0)),${JSON.stringify(shader)})`
+const orbit=await openOrbit(Uint8Array.from(atob('${wasm}'),c=>c.charCodeAt(0)),${JSON.stringify(shader)},${JSON.stringify(preview)})`
 if(process.argv[3]==='page') {
     const camera=readFileSync(join(dir,'orbit_camera.wasm')).toString('base64')
     const load=`const {instance:{exports:camera}}=await WebAssembly.instantiate(

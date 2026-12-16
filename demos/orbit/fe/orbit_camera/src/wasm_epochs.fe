@@ -113,3 +113,19 @@ fn adaptive_gpu_rows() {
         assert(rows >= 40 && rows <= 80)
     }
 }
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn orbit_fade_progress(_ elapsed_ms: u64) -> u8 {
+    ingot::present::fade_progress(elapsed_ms)
+}
+
+#[cfg(target = "wasm")]
+#[test]
+fn fade_saturates_without_overflow() {
+    assert(orbit_fade_progress(0) == 0)
+    assert(orbit_fade_progress(80) == 127)
+    assert(orbit_fade_progress(159) == 253)
+    assert(orbit_fade_progress(160) == 255)
+    assert(orbit_fade_progress(0xffffffffffffffff) == 255)
+}

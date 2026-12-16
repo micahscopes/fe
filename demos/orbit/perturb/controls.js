@@ -7,40 +7,70 @@
     async function render(view,token){
         const final=orbit.level(view,target())
         const label='2^'+(view[3]-8)+'× · '
-        for(const level of final?[0,final]:[0]){
-            const width=view[0]<<level, height=view[1]<<level
-            const layer=document.createElement('canvas')
-            layer.width=width
-            layer.height=height
-            const g=layer.getContext('2d')
-            let preferred=height, capacity
-            for(let y=0;y<height;){
-                if(!active(token))return
-                const band=orbit.band(view,level,y,preferred)
-                capacity??=band[1]
-                const started=performance.now()
-                const result=await orbit.submit(band,token,y,()=>{
-                    if(!active(token))throw Error('Superseded')
-                })
-                if(!camera.orbit_accept_band(revision,y,band[1],result.epoch,result.first,result.height)){
-                    if(!active(token))return
-                    throw Error('Unexpected band completion')
+        const transition=orbit.transition(token,()=>revision)
+        try {
+            for(const level of final?[0,final]:[0]){
+                const width=view[0]<<level, height=view[1]<<level
+                const layer=new Uint32Array(width*height)
+                function paint(data){
+                    if(canvas.width!==width||canvas.height!==height){
+                        canvas.width=width
+                        canvas.height=height
+                    }
+                    const pixels=new Uint8ClampedArray(data.buffer,data.byteOffset,data.byteLength)
+                    ctx.putImageData(new ImageData(pixels,width,height),0,0)
                 }
-                if(result.width!==width||result.colours.length!==width*result.height)
-                    throw Error('Unexpected band extent')
-                const elapsed=BigInt(Math.round((performance.now()-started)*1000))
-                preferred=camera.orbit_gpu_rows(result.height,elapsed,capacity)
-                const pixels=new Uint8ClampedArray(result.colours.buffer)
-                g.putImageData(new ImageData(pixels,width,result.height),0,y)
-                y+=result.height
-                output.textContent=label+'Refining '+Math.round(100*y/height)+'%'
+                let preferred=height, capacity
+                for(let y=0;y<height;){
+                    if(!active(token))return
+                    const band=orbit.band(view,level,y,preferred)
+                    capacity??=band[1]
+                    const started=performance.now()
+                    const result=await orbit.submit(band,token,y,()=>{
+                        if(!active(token))throw Error('Superseded')
+                    })
+                    if(!camera.orbit_accept_band(revision,y,band[1],result.epoch,result.first,result.height)){
+                        if(!active(token))return
+                        throw Error('Unexpected band completion')
+                    }
+                    if(result.width!==width||result.colours.length!==width*result.height)
+                        throw Error('Unexpected band extent')
+                    const elapsed=BigInt(Math.round((performance.now()-started)*1000))
+                    preferred=camera.orbit_gpu_rows(result.height,elapsed,capacity)
+                    layer.set(result.colours,y*width)
+                    y+=result.height
+                    output.textContent=label+'Refining '+Math.round(100*y/height)+'%'
+                }
+                if(!active(token))return
+                if(!final)paint(layer)
+                else if(!level){
+                    const soft=await transition.blur(width,height,layer)
+                    if(!active(token))return
+                    paint(soft)
+                }else if(matchMedia('(prefers-reduced-motion: reduce)').matches){
+                    paint(layer)
+                }else{
+                    const blend=transition.settle(width,height,layer)
+                    let start
+                    for(;;){
+                        const time=BigInt(Math.floor(await new Promise(requestAnimationFrame)))
+                        if(!active(token))return
+                        start??=time
+                        const progress=camera.orbit_fade_progress(time-start)
+                        const preview=progress===255?0n:token
+                        const {ticket,data}=await blend({epoch:token,preview,time,progress})
+                        if(!camera.orbit_accept_presentation(revision,true,token,preview,time,progress,
+                            ticket.epoch,ticket.preview,ticket.time,ticket.progress)){
+                            if(!active(token))return
+                            throw Error('Unexpected presentation')
+                        }
+                        paint(data)
+                        if(progress===255)break
+                    }
+                }
+                output.textContent=label+width+' × '+height+(level===final?'':' · Refining…')
             }
-            if(!active(token))return
-            canvas.width=width
-            canvas.height=height
-            ctx.drawImage(layer,0,0)
-            output.textContent=label+width+' × '+height+(level===final?'':' · Refining…')
-        }
+        } finally { transition.close() }
     }
     async function requestFrame(){
         revision=camera.orbit_next_epoch(revision)

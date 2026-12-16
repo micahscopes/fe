@@ -1,6 +1,6 @@
 // Transport for an immutable frame request. All WebGPU calls use the
 // generated catalog bindings. Reuse the pipeline across requests.
-async function openOrbit(wasm, code) {
+async function openOrbit(wasm, code, preview=[]) {
     let packet = []
     const {instance:{exports:fe}} = await WebAssembly.instantiate(wasm,{env:{
         sys_wasm_log_u64:n=>packet.push(Number(n)),
@@ -13,20 +13,96 @@ async function openOrbit(wasm, code) {
     const buffer = (size,usage)=>host.GPUDevice_createBuffer(d,
         host.GPUBufferDescriptor_make_size_usage(size,usage))
     const U = GPUBufferUsage
-    let pipe
-    try {
+    async function compile(source) {
         host.GPUDevice_pushErrorScope(d,'validation')
-        const module = host.GPUDevice_createShaderModule(d,host.GPUShaderModuleDescriptor_make_code(code))
+        const module = host.GPUDevice_createShaderModule(d,host.GPUShaderModuleDescriptor_make_code(source))
         const stage = host.GPUProgrammableStage_make_module_entryPoint(module,'main')
-        pipe = await host.GPUDevice_createComputePipelineAsync(d,
+        const pipeline = await host.GPUDevice_createComputePipelineAsync(d,
             host.GPUComputePipelineDescriptor_make_layout_compute('auto',stage))
         const err = await host.GPUDevice_popErrorScope(d)
         if(err) throw Error(err.message)
+        return pipeline
+    }
+    let pipe
+    const stages=[]
+    try {
+        pipe=await compile(code)
+        for(const source of preview)stages.push(await compile(source))
     } catch(e) { host.GPUDevice_destroy(d); throw e }
-    const bind = (i,bs)=>host.GPUDevice_createBindGroup(d,
+    const bind = (pipeline,i,bs)=>host.GPUDevice_createBindGroup(d,
         host.GPUBindGroupDescriptor_make_layout_entries(
-            host.GPUComputePipeline_getBindGroupLayout(pipe,i),bs.map((b,j)=>
+            host.GPUComputePipeline_getBindGroupLayout(pipeline,i),bs.map((b,j)=>
                 host.GPUBindGroupEntry_make_binding_resource(j,host.GPUBufferBinding_make_buffer(b)))))
+    function dispatch(enc,pipeline,slots,status,n) {
+        const pass=host.GPUCommandEncoder_beginComputePass(enc)
+        host.GPUComputePassEncoder_setPipeline(pass,pipeline)
+        host.GPUComputePassEncoder_setBindGroup(pass,0,bind(pipeline,0,slots))
+        host.GPUComputePassEncoder_setBindGroup(pass,1,bind(pipeline,1,[status]))
+        host.GPUComputePassEncoder_dispatchWorkgroups(pass,Math.ceil(n/64)+1)
+        host.GPUComputePassEncoder_end(pass)
+    }
+    // One owner per view. The coarse image and the sharp upload stay
+    // resident across ticks. Only the image being presented comes back.
+    function transition(epoch,current) {
+        const owned=[]
+        function allocate(size,usage) {
+            const b=buffer(size,usage)
+            owned.push(b)
+            return b
+        }
+        const write=(b,data)=>host.GPUQueue_writeBuffer(queue,b,0,data)
+        function upload(data) {
+            const b=allocate(data.byteLength,U.STORAGE|U.COPY_DST)
+            write(b,data)
+            return b
+        }
+        const words=(...values)=>upload(Uint32Array.of(...values))
+        const storage=n=>allocate(4*n,U.STORAGE|U.COPY_SRC)
+        const download=n=>allocate(4*n+4,U.COPY_DST|U.MAP_READ)
+        async function run(n,output,reader,record) {
+            host.GPUDevice_pushErrorScope(d,'validation')
+            const enc=host.GPUDevice_createCommandEncoder(d)
+            record(enc)
+            host.GPUCommandEncoder_copyBufferToBuffer(enc,output,0,reader,0,n*4)
+            host.GPUCommandEncoder_copyBufferToBuffer(enc,status,0,reader,n*4,4)
+            host.GPUQueue_submit(queue,[host.GPUCommandEncoder_finish(enc)])
+            const err=await host.GPUDevice_popErrorScope(d)
+            if(err)throw Error(err.message)
+            await host.GPUBuffer_mapAsync(reader,GPUMapMode.READ)
+            try {
+                const data=new Uint32Array(host.GPUBuffer_getMappedRange(reader))
+                if(data[n]!==0)throw Error('Preview GPU fault '+data[n])
+                return data.slice(0,n)
+            } finally { host.GPUBuffer_unmap(reader) }
+        }
+        let valid,status,coarse,blurred
+        async function blur(width,height,pixels) {
+            const n=width*height
+            valid=upload(new BigUint64Array([epoch,current()]))
+            status=storage(1)
+            coarse=words(width,height)
+            const src=upload(pixels),temp=storage(n)
+            blurred=storage(n)
+            return run(n,blurred,download(n),enc=>{
+                dispatch(enc,stages[0],[valid,coarse,src,temp],status,n)
+                dispatch(enc,stages[1],[valid,coarse,temp,blurred],status,n)
+            })
+        }
+        function settle(width,height,pixels) {
+            const n=width*height
+            const sharp=words(width,height),src=upload(pixels),amount=words(0)
+            const dst=storage(n),read=download(n)
+            return async ticket=>{
+                write(valid,new BigUint64Array([ticket.epoch,current()]))
+                write(amount,Uint32Array.of(ticket.progress))
+                const data=await run(n,dst,read,enc=>dispatch(enc,stages[2],
+                    [valid,coarse,sharp,blurred,src,amount,dst],status,n))
+                return {ticket,data}
+            }
+        }
+        function close(){for(const b of owned.splice(0))host.GPUBuffer_destroy(b)}
+        return {blur,settle,close}
+    }
     async function frame(view, maxPrefix=Infinity, progress=()=>{}) {
         const request = [...view]
         packet=[]
@@ -45,12 +121,7 @@ async function openOrbit(wasm, code) {
         host.GPUQueue_writeBuffer(queue,src,0,input)
         host.GPUQueue_writeBuffer(queue,dst,0,new Uint32Array(n+1).fill(sentinel))
         const enc=host.GPUDevice_createCommandEncoder(d)
-        const pass=host.GPUCommandEncoder_beginComputePass(enc)
-        host.GPUComputePassEncoder_setPipeline(pass,pipe)
-        host.GPUComputePassEncoder_setBindGroup(pass,0,bind(0,[src,dst]))
-        host.GPUComputePassEncoder_setBindGroup(pass,1,bind(1,[status]))
-        host.GPUComputePassEncoder_dispatchWorkgroups(pass,Math.ceil(n/64)+1)
-        host.GPUComputePassEncoder_end(pass)
+        dispatch(enc,pipe,[src,dst],status,n)
         host.GPUCommandEncoder_copyBufferToBuffer(enc,dst,0,read,0,size)
         host.GPUCommandEncoder_copyBufferToBuffer(enc,status,0,read,size,4)
         host.GPUQueue_submit(queue,[host.GPUCommandEncoder_finish(enc)])
@@ -101,6 +172,6 @@ async function openOrbit(wasm, code) {
         fe.orbit_focus(...view,index)
         return packet
     }
-    return {frame,submit,focus,level,move,band,close:()=>host.GPUDevice_destroy(d),
+    return {frame,transition,submit,focus,level,move,band,close:()=>host.GPUDevice_destroy(d),
         vendor:adapter.info.vendor,architecture:adapter.info.architecture}
 }

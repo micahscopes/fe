@@ -70,4 +70,35 @@ for(const [name,view,cap] of [
     }
     frames.push({name,checked:counts.length,escaped,retries,prefix,ms})
 }
-return {vendor:orbit.vendor,architecture:orbit.architecture,frames}
+// Compare all channels against an independent separable convolution
+// and nearest-centre resampling at a non-integral magnification.
+const epoch=(1n<<36n)+9n
+const transition=orbit.transition(epoch,()=>epoch)
+const previewChecks=[]
+try {
+    const coarse=Uint32Array.of(0xff123400,0x001050fa,0x904a6233,0x03fe0540,0x803479af,0xffffffff)
+    const sharp=Uint32Array.from({length:35},(_,i)=>Math.imul(0x491d2f43,i+1))
+    const blur=await transition.blur(3,2,coarse)
+    const channels=(pixels,i,k)=>(pixels[i]>>>(8*k))&255
+    const pack=f=>[0,1,2,3].reduce((v,k)=>v|(f(k)<<(8*k)),0)>>>0
+    function soften(pixels,stride,size) {
+        return pixels.map((_,i)=>{
+            const x=Math.floor(i/stride)%size
+            const a=x?i-stride:i, b=x+1<size?i+stride:i
+            return pack(k=>Math.round((channels(pixels,a,k)+2*channels(pixels,i,k)+channels(pixels,b,k))/4))
+        })
+    }
+    const expected=soften(soften(coarse,1,3),3,2)
+    if(blur.some((x,i)=>x!==expected[i]))throw Error('Blur mismatch')
+    const blend=transition.settle(7,5,sharp)
+    for(const progress of [0,1,127,254,255]){
+        const {data}=await blend({epoch,progress})
+        for(let i=0;i<35;i++){
+            const j=Math.floor((i%7+.5)*3/7)+3*Math.floor((Math.floor(i/7)+.5)*2/5)
+            const want=pack(k=>Math.round(channels(expected,j,k)*(1-progress/255)+channels(sharp,i,k)*progress/255))
+            if(data[i]!==want)throw Error('Fade mismatch '+progress+' '+i)
+        }
+        previewChecks.push(progress)
+    }
+} finally { transition.close() }
+return {vendor:orbit.vendor,architecture:orbit.architecture,frames,previewChecks}

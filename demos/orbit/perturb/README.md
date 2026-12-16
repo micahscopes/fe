@@ -1,16 +1,21 @@
 # Orbit perturbation preview
 
-Build both Wasm ingots with the same Fe compiler and use the matching GPU kernel. From the repository root, with an output directory in $out and the selected compiler in $fe, run
+Build both Wasm ingots with the same Fe compiler and use the matching GPU kernels. From the repository root, with an output directory in $out and the selected compiler in $fe, run
 
 ```sh
 "$fe" build --backend wasm -O 2 --emit wasm --out-dir "$out" demos/orbit/fe/orbit_camera
 "$fe" build --backend wasm -O 2 --emit wasm --out-dir "$out" demos/orbit/fe/perturb_reference
 ```
 
-Place the compiled orbit_pixels.wgsl in that directory. Run `node demos/orbit/perturb/export.mjs "$out" page > "$out/orbit.html"`. Omitting the page argument emits the independent interval check for a WebGPU browser.
+Generate the shaders with `FE_GPU_OUT_DIR="$out" cargo test -p fe-gpu --test orbit_preview --test perturb_probe` using an absolute output path and a Vulkan adapter. The page consumes orbit_pixels.wgsl, orbit_horizontal.wgsl, orbit_vertical.wgsl and orbit_fade.wgsl. Run `node demos/orbit/perturb/export.mjs "$out" page > "$out/orbit.html"`. Omitting the page argument emits the independent interval check for a WebGPU browser.
 
 The camera exports allocate nonzero 64-bit epochs, reject late replies and pace the next band. The browser retains the epoch as a BigInt. A submitted promise retains its epoch and first row. An accepted readback advances the band cursor. Only a completely assembled layer may replace the canvas. The GPU work cannot be withdrawn once submitted.
 
 The frame producer caps each dispatch at 143,360 pixels. A 24 ms target is advisory. Preparing a fresh reference for every band has a fixed cost, so the Fe controller permits at most twice the normal number of dispatches per level. A shortened final band may be smaller. A different partition can change reference orbits and retries. Pixel coordinates and certified escape counts must stay invariant.
 
 In a secure desktop WebGPU context, evaluate check-epochs.js and call `await checkEpochs(html)` with the exported page text. This disposable iframe renders at 1792 × 1280, zooms and resets while a readback is pending. It checks the reset image digest and displayed generations. The timings include host work. Resume latency runs from the injected reset until the next render starts. It excludes time to display the next frame.
+
+
+For a settling view the GPU blurs the coarse image horizontally and vertically. Fe computes fade progress over 160 ms. The browser reuses GPU buffers for the preview and sharp pixels until the last readback or cancellation. The submission snapshot contains the submitted and current 64-bit epochs, low words first. Fe checks the ticket again after readback. Reduced motion skips the fade. A view already at target resolution goes straight to sharp pixels.
+
+With motion enabled, `await checkEpochs(html,true)` interrupts the first fade readback of a zoom. Verify that no full-size image from the cancelled view is painted and both completed fades run from 0 to 255.

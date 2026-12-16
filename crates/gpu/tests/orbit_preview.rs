@@ -1,7 +1,7 @@
 mod common;
 
 use ::common::{InputDb, compilation::Target};
-use common::{device, find_func, wgsl_roundtrip};
+use common::{device, find_func, out_dir, wgsl_roundtrip};
 use driver::DriverDataBase;
 use fe_gpu::{
     gir::FaultKind,
@@ -13,8 +13,9 @@ use std::{collections::BTreeMap, path::Path};
 use url::Url;
 
 const SENTINEL: u32 = 0xdead_beef;
-const CURRENT: &[u32] = &[19, 19];
-const STALE: &[u32] = &[18, 19];
+const CURRENT: &[u32] = &[19, 3, 19, 3];
+const STALE: &[u32] = &[18, 3, 19, 3];
+const STALE_HIGH: &[u32] = &[19, 2, 19, 3];
 const WORKGROUP: usize = 64;
 
 struct Stage {
@@ -168,6 +169,11 @@ fn orbit_preview() {
             "{name} buffer bindings"
         );
         let (wgsl, _) = wgsl_roundtrip(&lowered.module);
+        if let Some(dir) = out_dir() {
+            std::fs::create_dir_all(&dir).expect("create WGSL output directory");
+            std::fs::write(dir.join(format!("orbit_{name}.wgsl")), &wgsl)
+                .expect("write Orbit preview shader");
+        }
         Stage {
             lowered,
             wgsl,
@@ -299,6 +305,11 @@ fn orbit_preview() {
     ] {
         stage.check(&format!("stale {name}"), &[STALE, &[2], &[a]], Ok(&[]));
         stage.check(
+            &format!("stale high word {name}"),
+            &[STALE_HIGH, &[2], &[a]],
+            Ok(&[]),
+        );
+        stage.check(
             &format!("{name} truncated source"),
             &[CURRENT, &size, &[a]],
             Err((FaultKind::IndexOutOfBounds, 0)),
@@ -352,7 +363,7 @@ fn orbit_preview() {
 
     fade.check(
         "fade with oversized stale extents",
-        &[STALE, &[4097, 1], &[1, 4097], &[a], &[b], &[128]],
+        &[STALE_HIGH, &[4097, 1], &[1, 4097], &[a], &[b], &[128]],
         Ok(&[]),
     );
     horizontal.check("blur with empty output", &[CURRENT, &[0, 1], &[a]], Ok(&[]));

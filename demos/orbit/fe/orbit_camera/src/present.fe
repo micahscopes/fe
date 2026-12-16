@@ -54,6 +54,11 @@ fn same_view(_ a: JobInputs, _ b: JobInputs) -> bool {
         && a.camera.re == b.camera.re && a.camera.im == b.camera.im && a.camera.u == b.camera.u
 }
 
+/// Linear fade in whole milliseconds. Saturate before multiplying.
+pub(ingot) fn fade_progress(_ elapsed: u64) -> u8 {
+    if elapsed >= FADE_MS { 255 } else { (elapsed * 255 / FADE_MS).downcast_truncate() }
+}
+
 impl PresentationPolicy {
     pub fn new() -> Self {
         Self {
@@ -160,13 +165,14 @@ impl PresentationPolicy {
             return Option::None
         }
         let elapsed = time_ms - start
-        if elapsed >= FADE_MS {
+        let progress = fade_progress(elapsed)
+        if progress == 255 {
             self.fade_times = Option::None
             self.retained = Option::None
             return self.issue(epoch, time_ms, 255)
         }
         self.fade_times = Option::Some((start, time_ms))
-        self.issue(epoch, time_ms, (elapsed * 255 / FADE_MS).downcast_truncate())
+        self.issue(epoch, time_ms, progress)
     }
 
     fn issue(mut self, _ epoch: u64, _ time_ms: u64, _ progress: u8) -> Option<Presentation> {
