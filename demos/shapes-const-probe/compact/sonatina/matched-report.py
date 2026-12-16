@@ -17,8 +17,12 @@ if argv[2:] in (["--large"], ["--compact"]):
     if argv[2:] == ["--compact"]:
         rounds = 48
         nodes.update({"compact-877": 3, "compact-787": 3, "compact-778": 3, "compact-11+11": 2})
+elif argv[2:] == ["--placements"]:
+    counts = (1,)
+    rounds = 42
+    nodes = {"sppark": 4, **{f"low-{n}-11+11": 2 for n in (0,1,2,3,5,11)}}
 elif argv[2:]:
-    raise SystemExit("Expected LOGS [--large|--compact]")
+    raise SystemExit("Expected LOGS [--large|--compact|--placements]")
 methods = ("direct", "graph")
 variants = list(product(nodes, counts, methods))
 samples = defaultdict(list)

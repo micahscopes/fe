@@ -188,11 +188,12 @@ struct Trial {
 int main(int argc, char **argv) try {
 #ifdef NTT_LARGE
   if (argc != 2 && argc != 3)
-    throw std::runtime_error(
-        "expected EXPANDED_DIR [COMPACT_DIR] or --selected COMPACT_DIR");
+    throw std::runtime_error("expected EXPANDED_DIR [COMPACT_DIR] or "
+                             "(--selected|--placements) COMPACT_DIR");
   const bool selected = std::string(argv[1]) == "--selected";
-  if (selected && argc != 3)
-    throw std::runtime_error("expected --selected COMPACT_DIR");
+  const bool placed = std::string(argv[1]) == "--placements";
+  if ((selected || placed) && argc != 3)
+    throw std::runtime_error("expected a compact directory");
 #else
   if (argc != 2)
     throw std::runtime_error("expected CUBIN_DIR with vk fixtures");
@@ -207,11 +208,22 @@ int main(int argc, char **argv) try {
 #ifdef NTT_LARGE
   std::vector<Schedule> methods = {{"sppark"}};
   std::vector<uint32_t *> tables;
-  for (int arg = selected ? 2 : 1; arg < argc; arg++) {
+  for (int arg = (selected || placed) ? 2 : 1; arg < argc; arg++) {
     bool compact = arg == 2;
     std::string dir = argv[arg];
     Layout layout(dir, compact);
     tables.push_back(layout.device);
+    if (placed) {
+      for (unsigned digit : {0, 1, 2, 3, 5, 11}) {
+        auto path = dir + "/low-" + std::to_string(digit);
+        std::ifstream control(path + "/selected-plan");
+        methods.push_back({"low-" + std::to_string(digit) + "-"});
+        methods.back().load(path, control, layout);
+        if (!(control >> std::ws).eof() || methods.back().passes.size() != 2)
+          throw std::runtime_error("invalid placement control");
+      }
+      continue;
+    }
     std::ifstream plan(dir + (selected ? "/selected-plan" : "/plan"));
     unsigned loaded = 0;
     while (plan >> std::ws && !plan.eof()) {
@@ -289,7 +301,9 @@ int main(int argc, char **argv) try {
     }
   }
   // Balance all trial positions and the three fixture rotations.
-  const unsigned rounds = trials.size() == 16 ? 48 : 24;
+  const unsigned rounds = trials.size() == 14   ? 42
+                          : trials.size() == 16 ? 48
+                                                : 24;
   for (unsigned round = 0; round < 3 + rounds; round++) {
     unsigned v = round % 3;
     for (unsigned j = 0; j < trials.size(); j++) {
@@ -346,6 +360,41 @@ int main(int argc, char **argv) try {
                host_ns);
     }
   }
+#ifdef NTT_LARGE
+  // Keep the event at the shared cut out of all matched samples.
+  if (placed) {
+    cudaEvent_t cut;
+    CUDA_OK(cudaEventCreate(&cut));
+    const unsigned count = methods.size() - 1;
+    for (unsigned r = 0; r < 39; ++r) {
+      unsigned v = r % 3;
+      for (unsigned j = 0; j < count; ++j) {
+        unsigned delta = j % 2 ? (j + 1) / 2 : count - j / 2;
+        auto &m = methods[1 + (r + delta) % count];
+        CUDA_OK(cudaMemcpyAsync(rows, batch[v].data(), N * 4,
+                                cudaMemcpyHostToDevice, stream));
+        CUDA_OK(cudaStreamSynchronize(stream));
+        CUDA_OK(cudaEventRecord(begin, stream));
+        m.passes[0].launch(stream, rows, scratch, m.params);
+        CUDA_OK(cudaEventRecord(cut, stream));
+        m.passes[1].launch(stream, scratch, rows, m.params);
+        CUDA_OK(cudaEventRecord(end, stream));
+        CUDA_OK(cudaMemcpyAsync(result.data(), rows, N * 4,
+                                cudaMemcpyDeviceToHost, stream));
+        CUDA_OK(cudaStreamSynchronize(stream));
+        if (result != answer[v])
+          throw std::runtime_error("placement mismatch");
+        float first, second;
+        CUDA_OK(cudaEventElapsedTime(&first, begin, cut));
+        CUDA_OK(cudaEventElapsedTime(&second, cut, end));
+        if (r >= 3)
+          fprintf(stderr, "pass %s %u %.3f %.3f\n", m.name.c_str(), r - 3,
+                  1000 * first, 1000 * second);
+      }
+    }
+    CUDA_OK(cudaEventDestroy(cut));
+  }
+#endif
   for (auto &t : trials)
     if (t.graph)
       CUDA_OK(cudaGraphExecDestroy(t.graph));

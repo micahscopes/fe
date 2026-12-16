@@ -642,3 +642,54 @@ traversals, so the planner's shorter-first tie break selects 7 + 7 + 8.
 The timings above favor 8 + 7 + 7 among those controls. This objective
 captures the number of global passes and cannot distinguish their
 different placement costs.
+
+### Sharing a layout between passes
+
+Use Sonatina 15235fb8 or later and rebuild the Fe Wasm, compact artifacts
+and NTT_LARGE driver above. The placement experiment assumes the selected
+11 + 11 cover. Keep each layout's two kernels together. The outside order
+remains natural, and the intermediate order is private.
+
+```sh
+node large/place.mjs "$COMPACT" "$EMIT_PASS"
+for i in 1 2 3 4; do
+    gpu-run --exclusive --timeout 100 "$OUT/matched" --placements "$COMPACT" \
+        > "$LOGS/matched-$i.log" 2> "$LOGS/passes-$i.log" || exit 1
+done
+python3 matched-report.py "$LOGS" --placements
+python3 large/pass-report.py "$LOGS/passes-1.log"
+gpu-run --exclusive --timeout 100 "$OUT/matched" --selected "$COMPACT/chosen"
+```
+
+Write the logical slot as x + 2048 y. Adjacent producer lanes vary x.
+Adjacent consumer lanes vary y. For B = 2^r the common physical slot is
+
+    (y mod B) + B * (x + 2048 * floor(y/B)).
+
+Dividing by B recovers x in the low 11 quotient bits. The remaining
+quotient bits and the remainder recover y. The builder checks this inverse
+for every slot of every timed layout. The backend applies a stable
+partition of address bits at the two endpoints, preserving the logical
+indices for the twiddle factors and local exchanges.
+
+| r | Estimated store + load sectors | Graph µs | First pass µs | Second pass µs |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 4 + 32 | 225.008 | 93.712 | 143.360 |
+| 1 | 8 + 16 | 202.192 | 93.952 | 118.784 |
+| 2 | 16 + 8 | 194.048 | 96.512 | 108.544 |
+| 3 | 32 + 4 | 200.608 | 109.440 | 102.400 |
+| 5 | 32 + 4 | 209.536 | 120.960 | 98.304 |
+| 11 | 32 + 4 | 208.688 | 120.416 | 98.304 |
+
+Graph times are RTX 5090 medians over 168 samples per variant. The matched
+sppark graph took 66.752 µs. Upload through readback took 1978.129 µs
+at r = 0 and 1978.183 µs at r = 2. The pass columns are from a separate
+stream run with a timing event at the cut, 36 samples per variant.
+They include instrumentation and should not be added to predict graph time.
+
+Fe evaluates all twelve r values using distinct 32-byte sectors touched
+by a 32-lane instruction on each side of the cut. The JS check explicitly
+counts addresses. These estimates are not hardware counters. The model
+was added after the sweep. Equal weights tie r = 1 and 2. Preferring fewer
+load sectors breaks that tie. The model misses the differences among r >= 3.
+The search currently fixes the cover before considering placement.

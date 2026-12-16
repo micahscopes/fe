@@ -4,9 +4,9 @@ import {join} from 'node:path'
 import assert from 'node:assert/strict'
 
 const run=(exe,...args)=>execFileSync(exe,args,{stdio:'inherit'})
-export function compilePair(emit,out,name,entry,depth,start,width,mask,projections){
+export function compilePair(emit,out,name,entry,depth,start,width,mask,projections,placement=[]){
     run(emit,join(out,'sona_butterfly.wasm.sona'),name+'.ll',entry,String(depth),String(start),String(width),String(mask),
-        ...(projections?[projections.join(',')]:[]))
+        ...(projections?[projections.join(',')]:[]),...placement.map(String))
     run('llvm-as',name+'.ll','-o',name+'.bc')
     run('opt','-passes=default<O3>','-verify-each',name+'.bc','-o',name+'.opt.bc')
     run('llc','-mcpu=sm_90',name+'.opt.bc','-o',name+'.ptx')

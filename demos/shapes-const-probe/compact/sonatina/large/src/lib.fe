@@ -166,3 +166,55 @@ pub fn count(_ mode: u32) -> u32 { MENUS[mode as usize].count.downcast_truncate(
 pub fn candidate(_ mode: u32, _ index: u32) -> u32 { MENUS[mode as usize].cuts[index as usize] }
 #[unsafe(export)]
 pub fn selected(_ mode: u32) -> u32 { CHOSEN[mode as usize] }
+
+// At a two-region cut, move r low digits of the consumer's axis
+// below the producer's axis. The same permutation serves both ends.
+const fn placements(_ cuts: u32) -> [u32;12] {
+    var split: u32 = 0
+    while split < 22 && (cuts & (1 << split)) == 0 { split += 1 }
+    split += 1
+    assert(split == 11 && (cuts >> split) == (1 << 10))
+    var low: [u32;12] = [0;12]
+    var r: u32 = 0
+    while r <= 22-split {
+        low[r as usize] = ((1 << r)-1) << split
+        r += 1
+    }
+    low
+}
+const LOW: [u32;12] = placements(CHOSEN[1])
+#[unsafe(export)]
+pub fn placement(_ digits: u32) -> u32 { LOW[digits as usize] }
+
+// In a sector of 2^s words the chosen layout exposes r bits of the
+// consumer coordinate and s-r bits of the producer (saturating at s).
+// Count distinct aligned sectors per warp instruction. This ignores
+// caching, instruction costs and overlap, so it is a proxy for traffic.
+struct Traffic { stores: u32, loads: u32 }
+impl core::Copy for Traffic {}
+const fn traffic(_ r: u32, _ s: u32, _ lanes: u32) -> Traffic {
+    let low = if r < s { r } else { s }
+    Traffic { stores: lanes >> (s-low), loads: lanes >> low }
+}
+const fn layout_choice(_ read_cost: u32, _ write_cost: u32) -> u32 {
+    var r: u32 = 0
+    var best: u32 = 0
+    var total: u64 = 0
+    var loads: u32 = 0
+    while r < 12 {
+        let t = traffic(r,3,32)
+        let cost = (t.stores as u64)*(write_cost as u64) + (t.loads as u64)*(read_cost as u64)
+        if r == 0 || cost < total || (cost == total && t.loads < loads) {
+            best = r
+            total = cost
+            loads = t.loads
+        }
+        r += 1
+    }
+    best
+}
+const BALANCED: u32 = layout_choice(1,1)
+static_assert(layout_choice(1,10) == 0)
+static_assert(layout_choice(10,1) == 3)
+#[unsafe(export)]
+pub fn shared_digits() -> u32 { BALANCED }
