@@ -2215,7 +2215,7 @@ impl Generate for Family {
         let grouped = append(append(group_hidden, group_hidden_round), append(group_visible, group_visible_round))
         let small = append(bush, append(left, right))
         let measured = append(append(win, append(fit, trained)), append(zig, zag))
-        let large = append(append(big, append(big_l, big_r)), append(measured, append(append(cooperative, grouped), calibration_entries())))
+        let large = append(append(big, append(big_l, big_r)), append(measured, append(append(cooperative, grouped), append(calibration_entries(), grid_entries()))))
         let transforms = append(append(small, large), append(append(m18, m20), append(m22, append(shared, private_stages(RTX22)))))
         let square: Code<Item> = quote {
             pub fn square16() uses (
@@ -4006,5 +4006,92 @@ fn exhaustive_associations() {
             }
             assert(found)
         }
+    }
+}
+
+// A register holds Comp<Pair, Pair>. Specialize its two transposes and
+// omit the three identity twiddles. The remaining root is of order four.
+fn quartet(_ a: K, _ b: K, _ c: K, _ d: K, _ w: K) -> [K;4] {
+    let even = Pair { a, b: c }.fft(w)
+    let odd = Pair { a: b, b: d }.fft(w)
+    let low = Pair { a: even.a, b: odd.a }.fft(w)
+    let high = Pair { a: even.b, b: odd.b * w }.fft(w)
+    [low.a, high.a, low.b, high.b]
+}
+
+use structure::Fft
+const QUARTER_ROOT: u32 = babybear_root<4>()
+
+// The low digits already transformed select the phase of each child.
+// One full turn in the enclosing 256 by 256 transform is 65536 steps.
+const fn quarter_phase(_ round: usize, _ lane: usize) -> usize {
+    let prefix: usize = 1 << (2*round)
+    (lane % prefix) * (65536 / (4*prefix))
+}
+
+// Whole-transform GPU medians in ns from the forward RDNA 3 sweep.
+// The reverse capture is held out. Zero tiles withholds this private entry.
+const GRID_PRICES: [u32;3] = [195507,156334,133490]
+const GRID: parallel_plan::exchange::RegisterGrid =
+    parallel_plan::exchange::register_grid<16>(2,[UNUSED;16],256,16384,GRID_PRICES)
+
+const fn grid_entries() -> Code<Item> {
+    if GRID.tiles == 0 { return core::meta::empty<Item>() }
+    let last = stage_number(GRID.rounds-1)
+    let bits = stage_number(GRID.digit_bits)
+    let rounds = stage_number(GRID.rounds)
+    let tiles = stage_number(GRID.tiles)
+    let groups = stage_number(GRID.groups)
+    let geometry: Code<Item> = quote {
+        pub fn register_geometry() -> [u32;4] {
+            [${bits},${rounds},${tiles},${groups}]
+        }
+    }
+    let lane: Code<Item> = quote {
+        pub fn register_round(_ start: u32, _ column: u32, _ round: u32, _ lane: u32,
+            _ a: u32, _ b: u32, _ c: u32, _ d: u32) -> [u32;4] uses (params: ReadBuffer<2,u32>) {
+            let k = quarter_phase(round as usize,lane as usize)
+            let x = K::from_residue(a)
+            var y = K::from_residue(b)
+            var z = K::from_residue(c)
+            var t = K::from_residue(d)
+            if round != 0 {
+                y = y * K::from_residue(params.load(1+k))
+                z = z * K::from_residue(params.load(1+2*k))
+                t = t * K::from_residue(params.load(1+3*k))
+            }
+            let q = quartet(x,y,z,t,K::from_rep(QUARTER_ROOT))
+            if start == 0 && round == ${last} {
+                let j = column as usize
+                let i = lane as usize
+                return [
+                    (q[0] * K::from_residue(params.load(1+j*i))).residue(),
+                    (q[1] * K::from_residue(params.load(1+j*(i+64)))).residue(),
+                    (q[2] * K::from_residue(params.load(1+j*(i+128)))).residue(),
+                    (q[3] * K::from_residue(params.load(1+j*(i+192)))).residue(),
+                ]
+            }
+            [q[0].residue(),q[1].residue(),q[2].residue(),q[3].residue()]
+        }
+    }
+    append(geometry,lane)
+}
+
+#[test]
+fn quartet_law() {
+    let w = K::from_rep(QUARTER_ROOT)
+    for index in 0..16 {
+        let n: u32 = index.downcast_truncate()
+        let a = K::from_rep(n)
+        let b = K::from_rep(2013265920-n)
+        let c = K::from_rep(2*n+1)
+        let d = K::from_rep(n*n)
+        let xs: Comp<Pair,Pair,K> = Comp { inner: Pair { a: Pair { a,b }, b: Pair { a: c,b: d } } }
+        let want = xs.fft(w).inner
+        let got = quartet(a,b,c,d,w)
+        assert(got[0].residue() == want.a.a.residue())
+        assert(got[1].residue() == want.a.b.residue())
+        assert(got[2].residue() == want.b.a.residue())
+        assert(got[3].residue() == want.b.b.residue())
     }
 }

@@ -235,6 +235,8 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                 const before=performance.now()
                 const code=digitShader.radix4[policy]
                 if(!code)throw Error("missing radix-four variant")
+                const threads=Number(/@workgroup_size\((\d+)\)/.exec(code)?.[1])
+                if(![64,128,256].includes(threads))throw Error('invalid register grid size')
                 const module=device.createShaderModule({code})
                 const hand=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'main'}})
                 log.compileMs[name]+=performance.now()-before
@@ -244,7 +246,8 @@ async function check(shaders, n, repeats, scaling=false, resident=false, request
                 })
                 const kernel={pipeline:hand,statusGroup:bind(1,[status]),
                     groups:[bind(0,[data[0],data[1],layer]),bind(0,[data[1],data[0],layer])]}
-                steps.splice(0,steps.length,...[0,8].map(begin=>({begin,width:8,hand:kernel,count:64})))
+                steps.splice(0,steps.length,...[0,8].map(begin=>({begin,width:8,hand:kernel,count:n/(4*threads)})))
+                log.setup[name].threads=threads
                 sequence=[8,8]
                 log.setup[name].steps=sequence
             }

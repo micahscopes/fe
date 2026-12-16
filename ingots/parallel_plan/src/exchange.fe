@@ -82,3 +82,61 @@ fn page_lifetimes() {
         n += 1
     }
 }
+
+// Equal-size factors with a private transposed intermediate. Every
+// intermediate observer needs a different offer, including an observer
+// at the matrix boundary where the twist and layout are still private.
+pub struct RegisterGrid {
+    pub digit_bits: u32,
+    pub rounds: u32,
+    pub tiles: u32,
+    pub groups: u32,
+    pub ns: u32,
+}
+impl Copy for RegisterGrid {}
+
+pub const fn register_grid<const D: usize>(
+    _ bits: u32, _ readers: [super::Demand;D], _ threads: u32,
+    _ scratch_bytes: u32, _ prices: [u32;3],
+) -> RegisterGrid {
+    let none = RegisterGrid { digit_bits: 0, rounds: 0, tiles: 0, groups: 0, ns: 0 }
+    if D > 20 || D < 4 || D%2 != 0 || bits == 0 || bits > 3 { return none }
+    let depth: u32 = (D/2).downcast_truncate()
+    if depth % bits != 0 || depth / bits < 2 { return none }
+    var i: usize = 0
+    while i+1 < D {
+        if readers[i].visible || readers[i].early { return none }
+        i += 1
+    }
+    let side: u32 = 1 << depth
+    let lanes = side >> bits
+    // Two alternating data pages and a sticky failure word per tile.
+    let bytes = 4*(2*side+1)
+    let budget = if scratch_bytes < 16384 { scratch_bytes } else { 16384 }
+    let capacity = if threads/lanes < budget/bytes { threads/lanes } else { budget/bytes }
+    let counts: [u32;3] = [1,2,4]
+    let pick = super::calibrated<3>(prices,counts,capacity)
+    if pick == 3 { return none }
+    let tiles = counts[pick]
+    RegisterGrid { digit_bits: bits, rounds: depth/bits, tiles, groups: side/tiles, ns: prices[pick] }
+}
+
+use core::num::IntDowncast
+
+#[test]
+fn grid_contract() {
+    let hidden = [super::UNUSED;16]
+    let prices: [u32;3] = [100,80,70]
+    assert(register_grid<16>(2,hidden,256,8208,prices).tiles == 4)
+    assert(register_grid<16>(2,hidden,256,8207,prices).tiles == 2)
+    assert(register_grid<16>(2,hidden,127,16384,prices).tiles == 1)
+    assert(register_grid<16>(2,hidden,63,16384,prices).tiles == 0)
+    assert(register_grid<16>(2,hidden,256,16384,[40,45,60]).tiles == 1)
+    assert(register_grid<16>(2,hidden,256,16384,[40,0,60]).tiles == 0)
+    assert(register_grid<16>(3,hidden,256,16384,prices).tiles == 0)
+    for i in 0..16 {
+        var visible = hidden
+        visible[i] = super::SNAPSHOT
+        assert((register_grid<16>(2,visible,256,16384,prices).tiles != 0) == (i == 15))
+    }
+}

@@ -118,3 +118,52 @@ pub(crate) fn check(
         },
     })
 }
+
+/// A square matrix factored into equal power-of-two digits. A lane maps
+/// one digit in registers. Adjacent rounds rotate the next digit into
+/// those registers. The first pass transposes on store, the second keeps
+/// the column fixed. Each pass receives its start bit from table word 0.
+#[derive(Clone, Copy, Debug)]
+pub struct RegisterGrid {
+    pub digit_bits: u32,
+    pub rounds: u32,
+    pub tiles: u32,
+}
+
+impl RegisterGrid {
+    pub(crate) fn check(self, m: &Module, root: FuncId, max_threads: u32) -> Result<(), String> {
+        let Self {
+            digit_bits,
+            rounds,
+            tiles,
+        } = self;
+        if !(1..=3).contains(&digit_bits)
+            || !(2..=10).contains(&rounds)
+            || digit_bits * rounds > 10
+            || !tiles.is_power_of_two()
+        {
+            return Err("invalid register grid".into());
+        }
+        let size = 1u32 << (rounds * digit_bits);
+        let radix = 1u32 << digit_bits;
+        // Two pages and one failure word per tile, within 16 KiB.
+        if tiles > size || tiles * (2 * size + 1) > 4096 || tiles * (size / radix) > max_threads {
+            return Err("register grid exceeds enabled workgroup limits".into());
+        }
+        let Some(f) = m.functions.get(root) else {
+            return Err("missing register function".into());
+        };
+        if m.stage.is_some()
+            || m.entry.is_some()
+            || m.functions
+                .iter()
+                .any(|f| exceeds_exchange_rights(&f.body, true))
+            || f.params.len() != 4 + radix as usize
+            || f.params.iter().any(|p| p.by_ref || p.ty != Ty::U32)
+            || f.ret != Some(Ty::array(Ty::U32, radix))
+        {
+            return Err("expected one register digit and an immutable parameter table".into());
+        }
+        Ok(())
+    }
+}

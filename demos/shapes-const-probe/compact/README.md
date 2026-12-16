@@ -1429,3 +1429,58 @@ schedule. The scaling helper costs about 30% here. Neither measurement
 isolates its cost in the generated 2+7+7 plan. The remaining differences
 include root loads, checked indexing, synchronization, addressing,
 dispatch count and register use. No production CUDA comparison follows.
+
+## Generated register exchange
+
+The two-pass kernel now runs from Fe. Each invocation owns one
+`Comp<Pair, Pair>`. Its two pair transforms, one nontrivial twiddle and
+two more pair transforms preserve natural order. The native quartet_law
+compares the specialization with the ordinary shape transform. A 256-point
+factor uses four of these stages. The first pass multiplies its output
+by the cross twist and transposes. The second returns the natural spectrum.
+
+The square decomposition and four-value register factor are explicit
+choices for this candidate. Fe CTFE derives the round count and selects
+one, two or four tiles using the complete forward measurements for this
+device, the scratch budget and the workgroup limit. An intermediate reader
+rules out the entire private plan, including at the transposed boundary.
+The family emits the selected geometry and register map together.
+The integration test reads the geometry through GIR before lowering
+the map. The timing harness can also force each physical width.
+
+RegisterGrid checks dimensions, storage, arity and permissions.
+The lane can read only binding 2. The wrapper owns input, output,
+alternating scratch and a sticky failure word for each tile. It inserts
+the output digit above the completed low digits between rounds. Three
+exchange barriers separate the data pages. A fourth barrier ensures that
+a lane fault in the last round withholds the whole tile. As with other
+exchange entries, the host supplies disjoint input and output, initializes
+status to zero and discards all results on nonzero status.
+
+Run the full shapes_matrix suite with FE_GPU_OUT_DIR as above, then
+`lean RegisterGrid.lean` and `python3 register_replay.py "$FE_GPU_OUT_DIR"`.
+The proofs cover the root exponents and the inverse scratch map.
+The replay reads emitted addresses, propagates formal DFT coefficients
+and checks five deliberate mutations per width. It assumes the local
+DFT and checks its routing. Numerical verification separately checks
+the generated arithmetic. Compare register_round.wgsl with register_4.wgsl
+for this profile. Add `sweep` after the order argument of time-radix4.mjs
+and after the two JSON paths of radix4_report.py to include all widths.
+
+Fresh AMD RDNA 3 runs on the generated family, in microseconds unless
+marked otherwise. Each order rotates eight programs over 36 timed rounds
+and one warmup. Both use the same three inputs and guard checks.
+
+| Transform | GPU sum F/R | GPU span F/R | Wall ms F/R |
+|---|---:|---:|---:|
+| Previous active | 244.52 / 247.14 | 280.21 / 284.33 | 2.80 / 3.65 |
+| One tile | 189.94 / 193.91 | 206.69 / 212.56 | 2.80 / 3.50 |
+| Two tiles | 153.49 / 154.47 | 170.34 / 172.50 | 2.75 / 3.50 |
+| Selected four tiles | 127.98 / 132.69 | 144.47 / 151.22 | 2.80 / 3.50 |
+| Handwritten | 74.00 / 79.61 | 90.45 / 98.45 | 2.80 / 3.40 |
+
+Paired GPU ratios to the handwritten control were 1.736 and 1.666.
+The wall measurements show no consistent improvement. This is a private
+forward transform at one size on one device. The live explorer still
+describes its original profiles. The benchmark uses the same test host
+for every program.

@@ -1239,3 +1239,102 @@ fn prefix_exchange() {
         }
     }
 }
+
+#[test]
+fn register_grid() {
+    use fe_gpu::exchange::RegisterGrid;
+    use fe_gpu::lower::lower_register_grid;
+    let dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demos/shapes-const-probe/compact");
+    let url = Url::from_directory_path(dir.canonicalize().unwrap()).unwrap();
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Gpu);
+    assert!(!init_ingot(&mut db, &url));
+    driver::generation::prepare_ingots(&mut db, std::slice::from_ref(&url)).unwrap();
+    let ingot = db.workspace().containing_ingot(&db, url).unwrap();
+    let diags = db.run_on_ingot(ingot);
+    assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
+    let find = |name| find_func(&db, ingot.root_mod(&db), name).unwrap();
+    let geometry = lower_function(&db, find("register_geometry")).unwrap();
+    let result = fe_gpu::interp::run(&geometry.module, geometry.root, vec![]).unwrap();
+    use fe_gpu::gir::Val::{Array, U32};
+    let Some(Array(fields)) = result.ret else {
+        panic!("missing grid")
+    };
+    let &[U32(digit_bits), U32(rounds), U32(tiles), U32(groups)] = fields.as_slice() else {
+        panic!("invalid grid");
+    };
+    let grid = RegisterGrid {
+        digit_bits,
+        rounds,
+        tiles,
+    };
+    assert_eq!((digit_bits, rounds, tiles, groups), (2, 4, 4, 64));
+    let entry = find("register_round");
+    assert!(lower_register_grid(&db, find("bush_round"), grid, 256).is_err());
+    assert!(lower_register_grid(&db, find("table_round"), grid, 256).is_err());
+    assert!(lower_register_grid(&db, entry, grid, 255).is_err());
+    for bad in [
+        RegisterGrid { tiles: 3, ..grid },
+        RegisterGrid { tiles: 8, ..grid },
+        RegisterGrid { rounds: 0, ..grid },
+        RegisterGrid {
+            digit_bits: 1,
+            ..grid
+        },
+    ] {
+        assert!(lower_register_grid(&db, entry, bad, 1024).is_err());
+    }
+    let shader = lower_register_grid(&db, entry, grid, 256).unwrap();
+    common::naga_roundtrip(&shader).unwrap();
+    if let Some(dir) = common::out_dir() {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("register_round.wgsl"), &shader).unwrap();
+        for tiles in [1, 2, 4] {
+            let code =
+                lower_register_grid(&db, entry, RegisterGrid { tiles, ..grid }, 256).unwrap();
+            common::naga_roundtrip(&code).unwrap();
+            std::fs::write(dir.join(format!("register_{tiles}.wgsl")), code).unwrap();
+        }
+    }
+    let n = 65536;
+    let p = 2013265921u64;
+    let root = (0..(p - 1) / n as u64).fold(1, |w, _| w * 31 % p);
+    let mut table = vec![0];
+    let mut w = 1;
+    for _ in 0..n {
+        table.push(((w << 32) % p) as u32);
+        w = w * root % p;
+    }
+    let run = |xs: Vec<u32>, params: Vec<u32>, groups| {
+        let buffers = BTreeMap::from([(0, xs), (1, vec![POISON; n + 1]), (2, params)]);
+        device::run_stage(&shader, &buffers, 1, groups, true)
+    };
+    let mut xs = vec![0; n];
+    xs[1] = 1;
+    let mut first = run(xs.clone(), table.clone(), groups);
+    assert_eq!(first.status, Some(0));
+    assert_eq!(first.output.pop(), Some(POISON));
+    for (i, &word) in first.output.iter().enumerate() {
+        assert_eq!(u64::from(word), if i / 256 == 1 { w } else { 0 });
+        if i / 256 == 1 {
+            w = w * root % p;
+        }
+    }
+    table[0] = 8;
+    let second = run(first.output, table, groups);
+    assert_eq!(second.status, Some(0));
+    assert_eq!(second.output[n], POISON);
+    w = 1;
+    for &word in &second.output[..n] {
+        assert_eq!(u64::from(word), w);
+        w = w * root % p;
+    }
+    for (params, groups) in [(vec![0], 64), (vec![1], 64), (vec![8], 63)] {
+        let failed = run(xs.clone(), params, groups);
+        assert_eq!(failed.status, Some(FaultKind::IndexOutOfBounds.code()));
+        assert!(failed.output.iter().all(|&x| x == POISON));
+    }
+}

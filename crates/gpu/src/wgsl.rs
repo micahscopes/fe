@@ -212,15 +212,45 @@ pub fn emit_exchange_rounds(
 ) -> Result<String, PrintError> {
     let optimized = crate::bounds::optimize(checked.module(), checked.entry().root);
     let module = optimized.as_ref().unwrap_or(checked.module());
-    print_with_entry(module, Some(checked.entry()), form).map(|(text, _)| text)
+    print_with_entry(module, Some(Cooperative::Gather(checked.entry())), form).map(|(text, _)| text)
+}
+
+#[derive(Clone, Copy)]
+enum Cooperative {
+    Gather(ExchangeEntry),
+    Grid(FuncId, crate::exchange::RegisterGrid),
+}
+
+pub(crate) fn register_grid(
+    m: &Module,
+    root: FuncId,
+    grid: crate::exchange::RegisterGrid,
+    max_threads: u32,
+) -> Result<String, PrintError> {
+    grid.check(m, root, max_threads)
+        .map_err(PrintError::Malformed)?;
+    let optimized = crate::bounds::optimize(m, root);
+    print_with_entry(
+        optimized.as_ref().unwrap_or(m),
+        Some(Cooperative::Grid(root, grid)),
+        RoundForm::Alternating,
+    )
+    .map(|(text, _)| text)
 }
 
 fn print_with_entry(
     m: &Module,
-    exchange: Option<ExchangeEntry>,
+    exchange: Option<Cooperative>,
     form: RoundForm,
 ) -> Result<(String, PrintStats), PrintError> {
     let mut names = std::collections::HashSet::new();
+    if let Some(Cooperative::Grid(_, grid)) = exchange {
+        for r in 0..grid.rounds {
+            names.insert(format!("digit{r}"));
+        }
+        names.insert("column".to_owned());
+        names.insert("first".to_owned());
+    }
     if exchange.is_some() {
         names.extend(
             [
@@ -255,7 +285,9 @@ fn print_with_entry(
     }
     // Names of the stage's module-scope variables come first, so no item takes them.
     let mut buf_names = HashMap::new();
-    if let Some(ExchangeEntry { depth: Some(_), .. }) = exchange {
+    if let Some(Cooperative::Grid(..) | Cooperative::Gather(ExchangeEntry { depth: Some(_), .. })) =
+        exchange
+    {
         buf_names.insert(2, "tile_params".to_owned());
     }
     let invocation = unique(&mut names, "invocation_x");
@@ -330,12 +362,134 @@ fn print_with_entry(
         p.stage_entry(stage, &mut out)?;
     }
     if let Some(entry) = exchange {
-        p.exchange_entry(entry, form, &mut out);
+        match entry {
+            Cooperative::Gather(entry) => p.exchange_entry(entry, form, &mut out),
+            Cooperative::Grid(root, grid) => p.register_entry(root, grid, &mut out),
+        }
     }
     Ok((out, p.stats))
 }
 
 impl<'m> Printer<'m> {
+    // Scatter inserts the register digit above the already processed low
+    // bits. Every word has one writer, so alternating pages need only one
+    // barrier per transition. A failing tile must still reach every barrier.
+    fn register_entry(&self, root: FuncId, grid: crate::exchange::RegisterGrid, out: &mut String) {
+        let crate::exchange::RegisterGrid {
+            digit_bits,
+            rounds,
+            tiles,
+        } = grid;
+        let depth = digit_bits * rounds;
+        let size = 1 << depth;
+        let radix = 1 << digit_bits;
+        let lanes = size / radix;
+        let words = size * tiles;
+        let status = &self.status.as_ref().unwrap().1;
+        let kernel = &self.func_names[root];
+        let code = FaultKind::IndexOutOfBounds.code();
+        writeln!(
+            out,
+            r#"
+@group(0) @binding(0) var<storage, read> tile_in: array<u32>;
+@group(0) @binding(1) var<storage, read_write> tile_out: array<u32>;
+@group(0) @binding(2) var<storage, read> tile_params: array<u32>;
+var<workgroup> scratch: array<u32, {scratch}>;
+var<workgroup> failed: array<atomic<u32>, {tiles}>;
+@compute @workgroup_size({threads})
+fn main(@builtin(local_invocation_index) physical_lane: u32,
+        @builtin(workgroup_id) group_id: vec3<u32>,
+        @builtin(num_workgroups) group_count: vec3<u32>) {{
+  if group_count.x != {groups}u || group_count.y != 1u || group_count.z != 1u ||
+     arrayLength(&tile_in) < {length}u || arrayLength(&tile_out) < {length}u ||
+     arrayLength(&tile_params) < 1u {{
+    atomicStore(&{status}.code, {code}u);
+    return;
+  }}
+  let digit_pos = tile_params[0];
+  let tile_index = physical_lane % {tiles}u;
+  let lane = physical_lane / {tiles}u;
+  let column = group_id.x * {tiles}u + tile_index;
+  let base = tile_index * {size}u;"#,
+            scratch = 2 * words,
+            threads = lanes * tiles,
+            groups = size / tiles,
+            length = size * size
+        )
+        .unwrap();
+        // No early return on a table-dependent branch. The table is
+        // immutable but uniformity analysis need not infer that fact.
+        writeln!(
+            out,
+            "  var live = digit_pos == 0u || digit_pos == {depth}u;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "  if !live {{ atomicStore(&{status}.code, {code}u); }}"
+        )
+        .unwrap();
+        for r in 0..rounds {
+            let args = (0..radix)
+                .map(|i| {
+                    let offset = i * lanes;
+                    if r == 0 {
+                        format!("tile_in[column + (lane + {offset}u) * {size}u]")
+                    } else {
+                        let address = ((r - 1) % 2) * words + offset;
+                        format!("scratch[base + lane + {address}u]")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(out, "  var digit{r}: array<u32, {radix}>;").unwrap();
+            writeln!(out, "  if live {{").unwrap();
+            writeln!(
+                out,
+                "    digit{r} = {kernel}(digit_pos, column, {r}u, lane, {args});"
+            )
+            .unwrap();
+            if let Some(fault) = &self.fault {
+                writeln!(
+                    out,
+                    "    if {fault} != 0u {{ atomicStore(&failed[tile_index], {fault}); }}"
+                )
+                .unwrap();
+            }
+            writeln!(out, "  }}").unwrap();
+            if r + 1 < rounds {
+                let stride = 1 << (digit_bits * r);
+                for i in 0..radix {
+                    let offset = (r % 2) * words + i * stride;
+                    writeln!(out, "  scratch[base + (lane / {stride}u) * {}u + lane % {stride}u + {offset}u] = digit{r}[{i}];", stride*radix).unwrap();
+                }
+            }
+            if r + 1 < rounds || self.fault.is_some() {
+                writeln!(out, "  workgroupBarrier();").unwrap();
+            }
+            if self.fault.is_some() {
+                writeln!(
+                    out,
+                    "  live = live && atomicLoad(&failed[tile_index]) == 0u;"
+                )
+                .unwrap();
+            }
+        }
+        writeln!(out, "  if live {{").unwrap();
+        for i in 0..radix {
+            let k = format!("(lane + {}u)", i * lanes);
+            writeln!(out, "    tile_out[select({k} * {size}u + column, column * {size}u + {k}, digit_pos == 0u)] = digit{}[{i}];", rounds-1).unwrap();
+        }
+        writeln!(out, "  }} else if lane == 0u {{").unwrap();
+        writeln!(out, "    let first = atomicLoad(&failed[tile_index]);").unwrap();
+        writeln!(
+            out,
+            "    if first != 0u {{ atomicStore(&{status}.code, first); }}"
+        )
+        .unwrap();
+        writeln!(out, "  }}\n}}").unwrap();
+    }
+
     fn exchange_entry(&self, entry: ExchangeEntry, form: RoundForm, out: &mut String) {
         let ExchangeEntry {
             root,

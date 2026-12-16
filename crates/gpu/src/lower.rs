@@ -269,6 +269,23 @@ pub fn lower_function_with<'db>(
     lower_root(db, func, options, false)
 }
 
+/// Compile a register map with the same read-only authority as a table lane.
+/// Supply the lesser of the enabled invocation and X-axis limits.
+pub fn lower_register_grid<'db>(
+    db: &'db dyn SpannedHirAnalysisDb,
+    func: Func<'db>,
+    grid: crate::exchange::RegisterGrid,
+    max_threads: u32,
+) -> Result<String, LowerDiag> {
+    let lowered = lower_root(db, func, Options::default(), true)?;
+    crate::wgsl::register_grid(&lowered.module, lowered.root, grid, max_threads).map_err(|error| {
+        LowerDiag {
+            function: func_name(db, func),
+            message: error.to_string(),
+        }
+    })
+}
+
 /// Compile a lane with one immutable parameter table. The table is a
 /// source-level ability, never an implicit permission on a pure entry.
 pub fn lower_table_exchange<'db>(
