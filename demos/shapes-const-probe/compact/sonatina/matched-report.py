@@ -10,6 +10,11 @@ if not __debug__:
 
 counts = (1, 2, 8, 64)
 nodes = {"sppark": 3, "grid@measured": 2, "axes@measured": 2}
+if argv[2:] == ["--large"]:
+    counts = (1,)
+    nodes = {"sppark": 4, "877": 3, "787": 3, "778": 3}
+elif argv[2:]:
+    raise SystemExit("Expected LOGS [--large]")
 methods = ("direct", "graph")
 variants = list(product(nodes, counts, methods))
 samples = defaultdict(list)
@@ -44,8 +49,8 @@ for n, method in product(counts, methods):
         print(f"{n:4} {method:6} {name:14} {gpu:8.3f} {host:9.3f} "
               f"{gpu/ref_gpu:10.3f} {host/ref_host:11.3f}")
 
-print("64 rows, per-run device medians in microseconds")
+print(counts[-1], "rows, per-run device medians in microseconds")
 for method, name in product(methods, nodes):
-    values = samples[name, 64, method]
+    values = samples[name, counts[-1], method]
     medians = [median(gpu for gpu, _ in values[i:i+24]) for i in range(0, 96, 24)]
     print(f"{method:6} {name:14}", *(f"{m:7.3f}" for m in medians))

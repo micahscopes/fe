@@ -521,3 +521,54 @@ specialized 10 + 6 single-transform median was 235.261 µs on device
 and 3.6 ms from upload to mapping. Each count has 48 measured samples.
 Repeated dispatches share a single input and one readback. The last
 spectrum is checked for each sample. Timing excludes setup and validation.
+
+### 4,194,304-point Sonatina CUDA comparison
+
+From this directory, use a separate OUT and LOGS with the compiler,
+Sonatina emitter, LLVM, CUDA and sppark versions above. The shared card
+ran out of memory at initialization. The complete runs used exclusive
+access for every variant.
+
+```sh
+mkdir -p "$OUT" "$LOGS"
+fe build large --backend wasm --emit wasm -O 2 --out-dir "$OUT"
+fe build butterfly --backend wasm --emit ir,wasm -O 2 --out-dir "$OUT"
+node large/build.mjs "$OUT" "$EMIT_PASS"
+nvcc -std=c++17 -arch=sm_120 -O3 -DFEATURE_BABY_BEAR -DBABY_BEAR_CANONICAL -DNTT_LARGE \
+    -I"$SPPARK" -L"$CUDA_HOME/lib" matched.cu -o "$OUT/matched"
+for i in 1 2 3 4; do
+    gpu-run --exclusive --timeout 100 "$OUT/matched" "$OUT" > "$LOGS/matched-$i.log" || exit 1
+done
+python3 matched-report.py "$LOGS" --large
+```
+
+Fe derives the 22 layers and identity ports for the compact Mixed22
+shape. The builder checks the root (570250684) and all 92,274,688 port
+exponents for range and identity classification. It materializes 352 MiB
+of Montgomery factors. The current portable emitter limits each region to
+128 MiB of parameters and 65,535 workgroups in X. At this depth that
+allows widths seven and eight. The benchmark enumerates all three splits
+independently of the definition. This enumeration lives in the JS harness.
+
+The CPU reference uses iterative bit reversal and radix-two decimation in
+time with ordinary modular multiplication. Every warmup and measured
+spectrum is checked word for word on an impulse, deterministic pseudorandom
+words and a repeating boundary vector. Inputs and outputs are in natural
+order. Both implementations use the same pinned transfer protocol.
+One sample is one 4M transform. No 4M Lean correspondence claim is made.
+
+| RTX 5090, median of 96 samples | Device µs | Upload through readback µs |
+| --- | ---: | ---: |
+| sppark graph | 69.216 | 1650.602 |
+| Fe 8 + 7 + 7 graph | 653.456 | 2260.137 |
+| Fe 7 + 8 + 7 graph | 678.944 | 2309.274 |
+| Fe 7 + 7 + 8 graph | 681.968 | 2289.407 |
+| sppark stream | 79.984 | 1680.112 |
+| Fe 8 + 7 + 7 stream | 662.160 | 2270.912 |
+| Fe 7 + 8 + 7 stream | 687.536 | 2293.544 |
+| Fe 7 + 7 + 8 stream | 689.680 | 2287.548 |
+
+For this size the best generated graph took 9.44 times the device time
+and 1.37 times the host time of the matched sppark graph. The expanded
+parameters and strided placement are candidates for separate experiments.
+These timings do not apportion the difference between them.

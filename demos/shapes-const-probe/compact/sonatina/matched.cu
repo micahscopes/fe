@@ -15,8 +15,18 @@
 #include <util/all_gpus.cpp>
 
 using Words = std::vector<uint32_t>;
-constexpr unsigned N = 65536, Slots = 64;
+#ifdef NTT_LARGE
+constexpr unsigned Depth = 22, Slots = 1;
+constexpr unsigned Counts[] = {1};
+#else
+constexpr unsigned Depth = 16, Slots = 64;
+constexpr unsigned Counts[] = {1, 2, 8, 64};
+#endif
+constexpr unsigned N = 1u << Depth;
 constexpr uint64_t P = 2013265921;
+#ifdef NTT_LARGE
+#include "large/reference.hpp"
+#endif
 static_assert(sizeof(fr_t) == sizeof(uint32_t));
 
 Words read_words(const std::string &path, unsigned rows) {
@@ -46,6 +56,45 @@ struct Schedule {
   std::vector<Pass> passes;
   uint32_t *params = nullptr;
 
+#ifdef NTT_LARGE
+  void load(const std::string &root, std::istream &plan, const Words &table,
+            uint32_t *resident) {
+    params = resident;
+    unsigned depth = 0;
+    for (unsigned i = 0; i < 3; i++) {
+      unsigned start, width, mask;
+      std::string name;
+      if (!(plan >> start >> width >> mask >> name) || start != depth ||
+          (width != 7 && width != 8) || start + width > Depth ||
+          name !=
+              "large-" + std::to_string(start) + "-" + std::to_string(width))
+        throw std::runtime_error("invalid region");
+      if (width != unsigned(this->name[i] - '0'))
+        throw std::runtime_error("incorrect schedule");
+      unsigned actual = 0;
+      for (unsigned k = 0; k < 2 * width; k++) {
+        auto begin = table.begin() + (2 * start + k) * (N / 2);
+        if (std::all_of(begin, begin + N / 2, [](uint32_t x) {
+              return x == (uint64_t{1} << 32) % P;
+            }))
+          actual |= 1u << k;
+      }
+      if (actual != mask)
+        throw std::runtime_error("identity mismatch");
+      Pass pass{};
+      pass.start = start;
+      pass.width = width;
+      auto path = root + "/" + name + ".cubin";
+      CUDA_OK(cudaLibraryLoadFromFile(&pass.lib, path.c_str(), nullptr, nullptr,
+                                      0, nullptr, nullptr, 0));
+      CUDA_OK(cudaLibraryGetKernel(&pass.kernel, pass.lib, "pair_pass"));
+      passes.push_back(pass);
+      depth += width;
+    }
+    if (depth != Depth)
+      throw std::runtime_error("incomplete schedule");
+  }
+#else
   void load(const std::string &root, const std::string &dir) {
     auto table = read_words(dir + "/params", 16);
     std::ifstream plan(dir + "/plan");
@@ -74,15 +123,20 @@ struct Schedule {
                        cudaMemcpyHostToDevice));
   }
 
+#endif
   void run(const gpu_t &gpu, uint32_t *row, uint32_t *scratch) const {
     if (passes.empty()) {
-      NTT::Base_dev_ptr(gpu, reinterpret_cast<fr_t *>(row), 16,
+      NTT::Base_dev_ptr(gpu, reinterpret_cast<fr_t *>(row), Depth,
                         NTT::InputOutputOrder::NN, NTT::Direction::forward,
                         NTT::Type::standard);
     } else {
       // Both implementations leave the spectrum in the original row.
       passes[0].launch(gpu, row, scratch, params);
-      passes[1].launch(gpu, scratch, row, params);
+      if (passes.size() == 3) {
+        passes[1].launch(gpu, scratch, scratch + N, params);
+        passes[2].launch(gpu, scratch + N, row, params);
+      } else
+        passes[1].launch(gpu, scratch, row, params);
     }
   }
 };
@@ -102,8 +156,23 @@ int main(int argc, char **argv) try {
   cudaDeviceProp props;
   CUDA_OK(cudaGetDeviceProperties(&props, gpu.cid()));
   printf("CUDA %s\n", props.name);
-  Schedule methods[] = {{"sppark"}, {"grid@measured"}, {"axes@measured"}};
   Words inputs[3], expected[3];
+#ifdef NTT_LARGE
+  Schedule methods[] = {{"sppark"}, {"877"}, {"787"}, {"778"}};
+  uint32_t *resident_table;
+  {
+    auto table = read_words(root + "/params", Depth);
+    CUDA_OK(cudaMalloc(&resident_table, table.size() * 4));
+    CUDA_OK(cudaMemcpy(resident_table, table.data(), table.size() * 4,
+                       cudaMemcpyHostToDevice));
+    std::ifstream plan(root + "/plan");
+    for (auto &m : methods)
+      if (m.name != "sppark")
+        m.load(root, plan, table, resident_table);
+  }
+  fixtures(inputs, expected);
+#else
+  Schedule methods[] = {{"sppark"}, {"grid@measured"}, {"axes@measured"}};
   for (auto &m : methods) {
     if (m.name == "sppark")
       continue;
@@ -119,6 +188,7 @@ int main(int argc, char **argv) try {
       expected[v] = ys;
     }
   }
+#endif
   // NTT(k*x) = k*NTT(x). Slot zero always uses the original fixture.
   Words batch[3], answer[3], result(N * Slots);
   for (unsigned v = 0; v < 3; v++) {
@@ -139,7 +209,7 @@ int main(int argc, char **argv) try {
                            cudaHostRegisterDefault));
   uint32_t *rows, *scratch;
   CUDA_OK(cudaMalloc(&rows, N * Slots * 4));
-  CUDA_OK(cudaMalloc(&scratch, N * 4));
+  CUDA_OK(cudaMalloc(&scratch, N * 4 * (Depth == 22 ? 2 : 1)));
   cudaEvent_t begin, end;
   CUDA_OK(cudaEventCreate(&begin));
   CUDA_OK(cudaEventCreate(&end));
@@ -149,7 +219,7 @@ int main(int argc, char **argv) try {
                             cudaMemcpyHostToDevice, stream));
     m.run(gpu, rows, scratch);
     CUDA_OK(cudaStreamSynchronize(stream));
-    for (unsigned count : {1u, 2u, 8u, 64u}) {
+    for (unsigned count : Counts) {
       cudaGraph_t graph;
       cudaGraphExec_t exec;
       CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
@@ -228,9 +298,14 @@ int main(int argc, char **argv) try {
   for (auto &m : methods) {
     for (auto &p : m.passes)
       CUDA_OK(cudaLibraryUnload(p.lib));
+#ifndef NTT_LARGE
     if (m.params)
       CUDA_OK(cudaFree(m.params));
+#endif
   }
+#ifdef NTT_LARGE
+  CUDA_OK(cudaFree(resident_table));
+#endif
   CUDA_OK(cudaEventDestroy(begin));
   CUDA_OK(cudaEventDestroy(end));
   CUDA_OK(cudaHostUnregister(result.data()));

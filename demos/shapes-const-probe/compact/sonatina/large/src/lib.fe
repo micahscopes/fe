@@ -1,0 +1,34 @@
+// The same Mixed22 as the compact transform. The host consumes the
+// selected shape through a thin Wasm projection of its Fe layers.
+use structure::{Comp, Bush, RPow, Pair, Layer, stages, phase}
+use structure::field32::babybear_root
+use structure::stage::butterfly
+use core::num::IntDowncast
+
+type Mixed22 = Comp<Bush<4>, RPow<Pair,6>>
+const LAYERS: [Layer;22] = stages<Mixed22>()
+const ROOT: u32 = babybear_root<4194304>()
+
+const fn units() -> [u32;22] {
+    var out: [u32;22] = [0;22]
+    var d: usize = 0
+    while d < 22 {
+        let op = butterfly(LAYERS[d],2097151)
+        if op.left == 0 { out[d] |= 1 }
+        if op.right == 0 { out[d] |= 2 }
+        d += 1
+    }
+    out
+}
+const UNITS: [u32;22] = units()
+
+#[unsafe(export)]
+pub fn root() -> u32 { ROOT }
+
+#[unsafe(export)]
+pub fn identity(_ d: u32) -> u32 { UNITS[d as usize] }
+
+#[unsafe(export)]
+pub fn exponent(_ d: u32, _ slot: u32) -> u32 {
+    phase(LAYERS[d as usize],slot as usize).downcast_truncate()
+}
