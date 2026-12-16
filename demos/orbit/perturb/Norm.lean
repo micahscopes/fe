@@ -36,3 +36,38 @@ theorem fits (x y t : Nat) (hx : x ≤ 24576) (hy : y ≤ 24576) (ht : t ≤ 337
 #print axioms normUpper
 #print axioms fits
 end Orbit
+
+namespace Orbit.Preview
+
+-- Columns 0 through 5 contain respectively 1 through 6 products of
+-- fractional digits. The guard in column 6 is retained.
+def omitted (a b c d e f : Nat) : Nat :=
+  a + 8192 * (b + 8192 * (c + 8192 * (d + 8192 * (e + 8192 * f))))
+
+theorem tailBound (a b c d e f : Nat)
+    (ha : a ≤ 8191^2) (hb : b ≤ 2*8191^2) (hc : c ≤ 3*8191^2)
+    (hd : d ≤ 4*8191^2) (he : e ≤ 5*8191^2) (hf : f ≤ 6*8191^2) :
+    omitted a b c d e f < 6 * 8192^7 := by
+  unfold omitted
+  omega
+
+-- Four product tails plus two guard floors and two coordinate
+-- truncations. The charge of 32 Q91 units equals one Q86 unit.
+theorem localCharge (xx yy xy yx : Nat)
+    (hxx : xx < 6 * 8192^7) (hyy : yy < 6 * 8192^7)
+    (hxy : xy < 6 * 8192^7) (hyx : yx < 6 * 8192^7) :
+    xx + yy + xy + yx + 4*8192^7 < 32*8192^7 := by
+  omega
+
+theorem outward (radius factor : Nat) :
+    radius * factor + 8192 ≤ (radius * factor / 8192 + 2) * 8192 := by
+  omega
+
+theorem rescale (radius : Nat) : radius ≤ (radius / 8192 + 1) * 8192 := by
+  omega
+
+#print axioms tailBound
+#print axioms localCharge
+#print axioms outward
+#print axioms rescale
+end Orbit.Preview

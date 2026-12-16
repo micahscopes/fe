@@ -9,7 +9,7 @@ import {wordBinding} from '../../webidl-catalog/word-binding.mjs'
 import {home,component,round,escape} from './home-oracle.mjs'
 const [dir,size='8',mode]=process.argv.slice(2)
 const side=Number(size)
-assert.ok(!mode||mode==='slice'||(['scale','depth','cadence'].includes(mode)&&side===2048))
+assert.ok(!mode||mode==='preview'||mode==='slice'||(['scale','depth','cadence','compare'].includes(mode)&&side===2048))
 assert.ok(Number.isInteger(side)&&side>0&&(side<=64||side===2048)&&(side&(side-1))===0)
 const {budget,re,im,zoom,zoomBits}=await home(dir)
 const view=[side,budget,zoomBits,...component(round(re)),...component(round(im))]
@@ -29,16 +29,62 @@ const samples=ranges.map(([first,length])=>{
 const local=name=>readFileSync(new URL(name,import.meta.url),'utf8')
 const wasm=readFileSync(join(dir,'perturb_reference.wasm'))
 const manifest=JSON.parse(readFileSync(join(dir,'perturb_reference.manifest.json')))
-const code=readFileSync(join(dir,['slice','cadence'].includes(mode)?'explorer_slice.wgsl':'explorer_pixels.wgsl'),'utf8')
+const code=readFileSync(join(dir,['preview','compare'].includes(mode)?'explorer_preview.wgsl':['slice','cadence'].includes(mode)?'explorer_slice.wgsl':'explorer_pixels.wgsl'),'utf8')
 console.log(`async()=>{
 ${local('../../shapes-const-probe/compact/gpu-host.js')}
 ${wordBinding(wasm,manifest,'explorer_frame',completion)}
 ${local('frame.js')}
 const view=${JSON.stringify(view)},samples=${JSON.stringify(samples)}
 const start=performance.now()
-const orbit=await openOrbit(Uint8Array.from(atob('${wasm.toString('base64')}'),c=>c.charCodeAt(0)),${JSON.stringify(code)})
+const binary=Uint8Array.from(atob('${wasm.toString('base64')}'),c=>c.charCodeAt(0))
+const orbit=await openOrbit(binary,${JSON.stringify(code)})
 try{
     const ready=performance.now(),runs=[]
+    if(${mode==='compare'}){
+        const control=await openOrbit(binary,
+            ${JSON.stringify(mode==='compare'?readFileSync(join(dir,'explorer_pixels.wgsl'),'utf8'):'')})
+        try{
+            for(const side of [64,128,256]){
+                const request=view.slice()
+                request[0]=side
+                const fast=await orbit.explorer(request,0,1n,()=>1n,{limit:side*side})
+                const exact=await control.explorer(request)
+                let pending=0,unresolved=0,checked=0
+                for(let i=0;i<side*side;i++){
+                    if(fast.counts[i]===0xffffffff)pending++
+                    if(exact.counts[i]===0xffffffff)unresolved++
+                    else if(fast.counts[i]!==0xffffffff){
+                        if(fast.counts[i]!==exact.counts[i])throw Error('mismatch '+side+' at '+i)
+                        checked++
+                    }
+                }
+                if(unresolved||pending>Math.floor(side*side/1000))throw Error('incomplete coverage '+side)
+                runs.push({side,checked,pending,unresolved,fast:fast.dispatchMs,exact:exact.dispatchMs,windows:exact.windows})
+            }
+        }finally{control.close()}
+        return runs
+    }
+    if(${mode==='preview'}){
+        for(const {first,length,expected} of samples){
+            for(const limit of [length,Math.ceil(length/3)]){
+                const {counts,dispatchMs,buildMs}=await orbit.explorer(view,0,1n,()=>1n,{first,length,limit})
+                const bad=expected.findIndex((x,i)=>counts[i]!==0xffffffff&&counts[i]!==x)
+                if(bad!==-1)throw Error('wrong preview '+(first+bad)+' got '+counts[bad]+' expected '+expected[bad])
+                const pending=counts.filter(x=>x===0xffffffff).length
+                if(counts.length!==length||pending>Math.floor(length/1000))throw Error('incomplete preview '+pending)
+                runs.push({first,length,limit,dispatchMs,buildMs,pending})
+            }
+        }
+        if(view[0]===2048){
+            for(const side of [64,128,256]){
+                const request=view.slice()
+                request[0]=side
+                const {counts,dispatchMs,buildMs}=await orbit.explorer(request,0,1n,()=>1n,{limit:side*side})
+                runs.push({side,dispatchMs,buildMs,pending:counts.filter(x=>x===0xffffffff).length})
+            }
+        }
+        return {vendor:orbit.vendor,architecture:orbit.architecture,view,setup:ready-start,runs}
+    }
     if(${mode==='cadence'}){
         let baseline
         for(const slice of [1856,128,64,32,32,64,128,1856]){

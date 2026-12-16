@@ -942,17 +942,17 @@ pub fn orbit_frame(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32,
     assert(w > 0 && w <= 8192 && h > 0 && h <= 8192 && exponent <= 96)
     assert(steps <= 512)
     let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h0) }
-    send_orbit(w,h,steps,exponent,anchor)
+    send_orbit(w,h,steps,exponent,anchor,steps)
 }
 
 #[cfg(target = "wasm")]
-fn send_orbit(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32, _ anchor: Complex,
+fn send_orbit(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32, _ anchor: Complex, _ edges: u32,
 ) -> u32 uses (sink: mut wasm_words::WordSink) {
-    let capacity = HEADER + STRIDE * (steps as usize)
+    let capacity = HEADER + STRIDE * (edges as usize)
     var packet = PacketWriter { words: core::ptr::MemVec<u32>::with_capacity(capacity as usize) }
     with (std::wasm::Log = mut packet) {
         emit_view(w,h,steps,exponent,anchor)
-        stream_centers(anchor.fixed(),steps)
+        stream_centers(anchor.fixed(),edges)
     }
     let count: u32 = packet.words.len().downcast().unwrap()
     assert((count as usize) <= capacity)
@@ -1348,13 +1348,14 @@ fn grid_shift(_ side: u32, _ zoom: u32) -> u32 {
 
 #[cfg(target = "wasm")]
 #[unsafe(export)]
-pub fn explorer_frame(_ side: u32, _ steps: u32, _ zoom: u32,
+pub fn explorer_frame(_ edges: u32, _ side: u32, _ steps: u32, _ zoom: u32,
     _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
 ) -> u32 uses (sink: mut wasm_words::WordSink) {
     assert(steps > 0 && steps <= 8192)
     let _shift = grid_shift(side,zoom)
     let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h) }
-    send_orbit(side,side,steps,zoom,anchor)
+    assert(edges <= steps)
+    send_orbit(side,side,steps,zoom,anchor,edges)
 }
 
 fn grid_component(_ x: u32, _ side: u32, _ zoom: u32, _ shift: u32) -> Real {
@@ -1511,4 +1512,206 @@ fn explorer_offset_law() {
     assert(equal_real(first.negated(),last))
     assert(equal_real(last,real(false,2,0xffa00000,0)))
     assert(equal_real(grid_component(0,1,zoom,grid_shift(1,zoom)),Real::zero()))
+}
+
+// Generate the retained diagonals of z²+c in radix 8192. Each real
+// component has seven fractional digits and a signed integer digit.
+// Discard products below column 6 and carry that guard column into 7.
+use core::meta::{Generate, Item, Code, Expr, ident_of}
+use core::ops::{WrappingAdd, WrappingSub, WrappingMul}
+pub struct PreviewSquare {}
+pub mod preview_math with (PreviewSquare)
+impl Generate for PreviewSquare {
+    const fn generate() -> Code<Item> {
+        let digits: [Code<Expr>;8] = [quote { 0 },quote { 1 },quote { 2 },quote { 3 },quote { 4 },quote { 5 },quote { 6 },quote { 7 }]
+        let x = ident_of(b"x")
+        let y = ident_of(b"y")
+        let a = ident_of(b"a")
+        let b = ident_of(b"b")
+        let r = ident_of(b"r")
+        let s = ident_of(b"s")
+        let u = ident_of(b"u")
+        let v = ident_of(b"v")
+        var body: Code<Expr> = quote { () }
+        var k: usize = 6
+        while k <= 14 {
+            var re = quote { ${u} }
+            var im = quote { ${v} }
+            var i: usize = 0
+            while i < 8 && i <= k {
+                if k-i < 8 {
+                    let m = digits[i]
+                    let n = digits[k-i]
+                    re = quote { ${re}.wrapping_add(${x}[${m}].wrapping_mul(${x}[${n}])).wrapping_sub(${y}[${m}].wrapping_mul(${y}[${n}])) }
+                    im = quote { ${im}.wrapping_add(${x}[${m}].wrapping_mul(${y}[${n}]) << 1) }
+                }
+                i += 1
+            }
+            var write: Code<Expr> = quote { () }
+            if k >= 7 {
+                let pos = digits[k-7]
+                re = quote { ${re}.wrapping_add(${a}[${pos}]) }
+                im = quote { ${im}.wrapping_add(${b}[${pos}]) }
+                let mask: Code<Expr> = if k == 14 { quote { 0xffffffff } } else { quote { 8191 } }
+                write = quote { {
+                    ${r}[${pos}] = ${u} & ${mask}
+                    ${s}[${pos}] = ${v} & ${mask}
+                } }
+            }
+            body = quote { {
+                ${body}
+                ${u} = ${re}
+                ${v} = ${im}
+                ${write}
+                ${u} = (${u}.wrapping_add(0x80000000) >> 13).wrapping_sub(262144)
+                ${v} = (${v}.wrapping_add(0x80000000) >> 13).wrapping_sub(262144)
+            } }
+            k += 1
+        }
+        quote {
+            pub fn step(_ ${x}: [u32;8], _ ${y}: [u32;8], _ ${a}: [u32;8], _ ${b}: [u32;8],
+                _ ${u}: mut u32, _ ${v}: mut u32, _ ${r}: mut [u32;8], _ ${s}: mut [u32;8]) {
+                ${body}
+            }
+        }
+    }
+}
+
+fn preview_digits(_ z: Fixed<Magnitude>) -> [u32;8] {
+    let w = z.magnitude()
+    let a = w.at(0)
+    let b = w.at(1)
+    let c = w.at(2)
+    let d = w.at(3)
+    assert(d < 16)
+    var parts = [(a >> 5)&8191,(a >> 18)&8191,((a >> 31)|(b << 1))&8191,
+        (b >> 12)&8191,((b >> 25)|(c << 7))&8191,(c >> 6)&8191,c >> 19,d]
+    if z.negative() {
+        var borrow: u32 = 0
+        for j in 0..7 {
+            let n = parts[j]+borrow
+            parts[j] = (8192-n)&8191
+            borrow = if n == 0 { 0 } else { 1 }
+        }
+        let zero: u32 = 0
+        parts[7] = zero.wrapping_sub(d+borrow)
+    }
+    parts
+}
+
+fn preview_abs(_ x: [u32;8]) -> u32 {
+    let n = (x[7] << 13) | x[6]
+    let zero: u32 = 0
+    if n >= SIGN { zero.wrapping_sub(n) } else { n }
+}
+
+// Each component truncates its coordinate by less than one Q91 unit.
+// Omitted columns contribute < 7 units per product, then the guard
+// loses < 1. Both components together cost < 32 units, one Q86 unit.
+fn preview_count(_ point: OrbitCenter<Magnitude>, _ steps: u32) -> u32 {
+    let a = preview_digits(point.re)
+    let b = preview_digits(point.im)
+    var x: [u32;8] = [0;8]
+    var y: [u32;8] = [0;8]
+    var hi: u32 = 0
+    var lo: u32 = 0
+    var coarse = false
+    var i: u32 = 0
+    while i <= steps {
+        let p = preview_abs(x)
+        let q = preview_abs(y)
+        if p > 16387 || q > 16387 { return i }
+        let square = p*p+q*q
+        // The Q13 projection costs less than sqrt(2) grid units.
+        // The disk radius stays below 2^-13, hence 3 units suffice.
+        if square > 16387*16387 { return i }
+        if square > 16381*16381 {
+            if coarse && hi >= 32768 { return PENDING }
+            // Recheck only the narrow band at Q26. Each component
+            // loses < 1 unit and the disk adds < 1. The sum of high
+            // squares drops < 2 Q20 units. (2 ± 3/2^26)^2 differs
+            // from 4 by < 1 Q20 unit.
+            let xx = (x[7] << 26) | (x[6] << 13) | x[5]
+            let yy = (y[7] << 26) | (y[6] << 13) | y[5]
+            let zero: u32 = 0
+            let ax = if xx >= SIGN { zero.wrapping_sub(xx) } else { xx }
+            let ay = if yy >= SIGN { zero.wrapping_sub(yy) } else { yy }
+            let (sx,_) = LimbMul32::mul_wide(ax,ax)
+            let (sy,_) = LimbMul32::mul_wide(ay,ay)
+            if sx+sy > 4194304 { return i }
+            if sx+sy > 4194304-3 { return PENDING }
+        }
+        if i == steps { return 0 }
+        // Round the radius outward once from Q86 to Q73 before
+        // multiplying by the growth factor. The +2 charge still covers
+        // a discarded tail and at least one Q86 unit of local error.
+        if !coarse && hi >= 0x02000000 {
+            let bottom = (lo >> 13) | (hi << 19)
+            lo = bottom.wrapping_add(1)
+            hi = (hi >> 13) + (if lo < bottom { 1 } else { 0 })
+            coarse = true
+        }
+        let factor = 2*norm_q13(p+1,q+1)+1
+        let (mid,low) = LimbMul32::mul_wide(lo,factor)
+        let (top,high) = LimbMul32::mul_wide(hi,factor)
+        let middle = high.wrapping_add(mid)
+        let upper = top + (if middle < high { 1 } else { 0 })
+        if upper >= 512 { return PENDING }
+        let bottom = (low >> 13) | (middle << 19)
+        lo = bottom.wrapping_add(2)
+        hi = ((middle >> 13) | (upper << 19)) + (if lo < bottom { 1 } else { 0 })
+        if hi >= 0x10000000 { return PENDING }
+        var u: u32 = 0
+        var v: u32 = 0
+        var r: [u32;8] = [0;8]
+        var s: [u32;8] = [0;8]
+        preview_math::step(x,y,a,b,mut u,mut v,mut r,mut s)
+        x = r
+        y = s
+        i += 1
+    }
+    PENDING
+}
+
+#[cfg(target = "gpu")]
+pub fn explorer_preview() uses (
+    at: std::gpu::Invocation, src: std::gpu::ReadBuffer<0,u32>,
+    window: std::gpu::ReadBuffer<1,u32>, dst: mut std::gpu::WriteBuffer<2,u32>,
+) {
+    assert(src.len() == HEADER && window.len() == 2)
+    let header = Header::take(0)
+    let frame = header.geometry
+    let side = frame.width
+    let zoom = frame.exponent
+    let shift = grid_shift(side,zoom)
+    assert(frame.height == side && frame.budget > 0 && frame.budget <= 8192)
+    let first = window.load(0)
+    let count = window.load(1)
+    assert(first < side*side && count > 0 && count <= side*side-first)
+    let lane = at.global_x()
+    if lane < count {
+        let i = first+lane
+        let delta = Complex {
+            re: grid_component(i%side,side,zoom,shift),
+            im: grid_component(i/side,side,zoom,shift).negated(),
+        }
+        let result = match header.anchor.fixed().plus(delta.fixed()) {
+            Option::Some(point) => preview_count(point,frame.budget),
+            Option::None => PENDING,
+        }
+        dst.store(lane as usize,result)
+    }
+}
+
+#[cfg(target = "wasm")]
+#[test]
+fn preview_decisions() {
+    let z = OrbitCenter<Magnitude>::zero()
+    assert(preview_count(z,64) == 0)
+    let one = component(0,0,0,1).value
+    let two = component(0,0,0,2).value
+    assert(preview_count(OrbitCenter { re: two, im: z.im },4) == PENDING)
+    assert(preview_count(OrbitCenter { re: one, im: one },4) == 2)
+    assert(preview_count(OrbitCenter { re: one.negated(), im: z.im },32) == 0)
+    assert(preview_count(OrbitCenter { re: two.negated(), im: one },4) == 1)
 }

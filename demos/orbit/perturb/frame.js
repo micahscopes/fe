@@ -245,9 +245,9 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
         const header=fe.orbit_packet_words(0)
         const stride=fe.orbit_packet_words(1)-header
         const start=performance.now()
-        const payload=port.explorer_frame(0,header,header+budget*stride,stride,...view)
-        const prefix=Math.min((payload.length-header)/stride,maxPrefix)
-        const input=payload.subarray(0,header+prefix*stride)
+        const edges=Math.min(maxPrefix,budget)
+        const input=port.explorer_frame(0,header,header+edges*stride,stride,edges,...view)
+        const prefix=(input.length-header)/stride
         const sent=performance.now()
         const counts=new Uint32Array(length)
         const {allocate,close}=arena()
