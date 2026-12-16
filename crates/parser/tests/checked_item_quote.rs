@@ -539,3 +539,13 @@ fn item_quote_declarations_signatures_and_identifier_holes() {
         assert!(!errors.is_empty(), "{source}");
     }
 }
+
+#[test]
+fn quoted_array_elements_can_start_on_the_next_line() {
+    let source = "const fn terms() { [quote { 1 },\n quote { 2 }] }";
+    let (green, errors) = parse_source_file(source, RecoveryMode::Recover);
+    assert!(errors.is_empty(), "{errors:?}");
+    let root = SyntaxNode::new_root(green);
+    assert_eq!(root.to_string(), source);
+    assert_eq!(root.descendants().filter_map(QuoteExpr::cast).count(), 2);
+}

@@ -690,8 +690,10 @@ fn quote_opens_here<S: TokenStream>(parser: &mut Parser<S>) -> bool {
         .current_token()
         .is_some_and(|token| token.text() == "quote")
         && parser.dry_run(|p| {
-            let newline_as_trivia = p.set_newline_as_trivia(false);
+            // Consume the identifier with the enclosing expression's
+            // trivia policy. Only a newline *after* quote ends the head.
             p.bump_expected(SyntaxKind::Ident);
+            let newline_as_trivia = p.set_newline_as_trivia(false);
             let explicit = p.bump_if(SyntaxKind::Not);
             let opens_body = match p.current_kind() {
                 Some(SyntaxKind::LBrace) => explicit || !quote_body_looks_like_record_init(p),
