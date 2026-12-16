@@ -1835,7 +1835,7 @@ impl<'db> RecvArmView<'db> {
     /// Only the generated fieldwise decoder can be split into projections.
     pub(crate) fn has_generated_decoder(self, db: &'db dyn HirAnalysisDb) -> bool {
         variant_struct_from_ty(db, self.variant_ty(db)).is_some_and(|s| matches!(
-            s.origin(db), HirOrigin::Desugared(DesugaredOrigin::Msg(m)) if m.variant_idx.is_some()
+            s.origin(db), HirOrigin::Desugared(DesugaredOrigin::Msg(m)) if m.is_variant()
         ))
     }
 
