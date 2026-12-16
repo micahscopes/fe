@@ -95,3 +95,12 @@ optimizer eliminates its overflow branch. Both functions report 0x32
 on index four. A shader implementation must preserve the first fault
 and leave the output sentinel intact on a failing invocation. A target
 without that contract must refuse these entries.
+
+## Portable GPU replay at the synthesis pin
+
+On Chromium WebGPU (AMD RDNA 3) the scalar placement and the optimized
+record butterfly each passed 65,537 cases. The latter required unsigned
+remainder by a known nonzero constant in the Sonatina target. The same
+record emitter refused the optimized nt_bush entry at host_revert,
+which has no result. The 16-point Wasm oracle is independent of that
+GPU acceptance gate.
