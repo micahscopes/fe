@@ -268,7 +268,8 @@ fn compact_ntt() {
         .collect();
     let want = direct_sum(&input, 2_013_265_921, 31);
     for name in [
-        "b256", "l256", "r256", "b65536", "l65536", "r65536", "win65536", "mixed18", "mixed20", "mixed22",
+        "b256", "l256", "r256", "b65536", "l65536", "r65536", "win65536", "mixed18", "mixed20",
+        "mixed22", "shared22",
     ] {
         let entry = find_func(&db, ingot.root_mod(&db), name).unwrap();
         let stage = lower_function(&db, entry).unwrap_or_else(|d| panic!("{name}: {d}"));
@@ -514,6 +515,14 @@ fn cooperative_tile() {
         }
     }
     let large = find_func(&db, ingot.root_mod(&db), "large_round").unwrap();
+    for width in [1, 2, 4] {
+        let split = fe_gpu::lower::lower_split_exchange(&db, large, 22, width, 256).unwrap();
+        common::naga_roundtrip(&split).unwrap();
+        assert!(split.contains("let digit_pos = tile_header[0]"));
+        if let Some(dir) = common::out_dir() {
+            std::fs::write(PathBuf::from(dir).join(format!("shared_tile{width}.wgsl")), split).unwrap();
+        }
+    }
     let cached22 = lower_table_exchange(&db, large, 22).unwrap();
     common::naga_roundtrip(&cached22).unwrap();
     for width in [2, 4] {
@@ -648,6 +657,21 @@ pub fn early(_ step: u32, _ lane: u32, _ a: u32, _ b: u32) -> [u32; 4] {
         }
         let shader = emit(9, 4, 256).unwrap();
         common::naga_roundtrip(&shader).unwrap();
+        let split = fe_gpu::lower::lower_split_exchange(db, f, 9, 4, 256).unwrap();
+        common::naga_roundtrip(&split).unwrap();
+        let mut separate = BTreeMap::from([
+            (0, (0..512).collect()),
+            (1, vec![POISON; 512]),
+            (2, vec![POISON, 99]),
+            (3, vec![2, 128]),
+        ]);
+        let good = device::run_stage(&split, &separate, 1, 1, true);
+        assert_eq!(good.status, Some(0));
+        assert_eq!(good.output, separate[&0]);
+        separate.get_mut(&3).unwrap()[0] = 3;
+        let invalid = device::run_stage(&split, &separate, 1, 1, true);
+        assert_eq!(invalid.status, Some(FaultKind::IndexOutOfBounds.code()));
+        assert_eq!(invalid.output, separate[&1]);
         for bad in 0..4 {
             let buffers = BTreeMap::from([
                 (0, (0..512).collect()),
@@ -667,6 +691,8 @@ pub fn early(_ step: u32, _ lane: u32, _ a: u32, _ b: u32) -> [u32; 4] {
         }
         for name in ["wrong_slot", "writable", "device_id"] {
             let f = find_func(db, top, name).unwrap();
+            let denied = fe_gpu::lower::lower_split_exchange(db, f, 9, 4, 256).unwrap_err();
+            assert!(denied.to_string().contains("requires only ReadBuffer"));
             let err = fe_gpu::lower::lower_table_exchange(db, f, 16).unwrap_err();
             assert!(err.to_string().contains("requires only ReadBuffer"));
         }

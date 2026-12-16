@@ -43,12 +43,13 @@ fn main() {
     };
     let tiles = match probe.as_str() {
         "tiles-2" => 2,
-        "tiles-4" | "fixed-4" | "joined-4" => 4,
+        "tiles-4" | "fixed-4" | "joined-4" | "shared-4" => 4,
         "tiles-8" => 8,
         _ => 1,
     };
-    let auto = probe == "tiles-auto";
-    let joined = probe == "joined-4";
+    let auto = matches!(probe.as_str(), "tiles-auto" | "shared-auto");
+    let shared = matches!(probe.as_str(), "shared-4" | "shared-auto");
+    let joined = shared || probe == "joined-4";
     let fixed = joined || matches!(probe.as_str(), "fixed" | "fixed-4");
     let int64 = probe == "int64";
     let eight = matches!(probe.as_str(), "striped8" | "linear8");
@@ -127,7 +128,7 @@ fn main() {
         entries[1..4].rotate_left(index % 3);
     }
     for (name, n) in entries {
-        if sweep && n != 1 << 22 {
+        if (sweep || shared) && n != 1 << 22 {
             continue;
         }
         if winner != (name == "win65536") {
@@ -384,6 +385,11 @@ fn main() {
             };
             compile(std::fs::read_to_string(format!("{dir}/{file}.wgsl")).unwrap())
         });
+        let split = shared.then(|| {
+            let load =
+                |name: &str| compile(std::fs::read_to_string(format!("{dir}/{name}.wgsl")).unwrap());
+            [load("shared22"), load(&format!("shared_tile{tiles}"))]
+        });
         let radices = storage(20);
         for width in [1u32, 2, 4] {
             q.write_buffer(&radices, 4 * width as u64, &(1u32 << width).to_le_bytes());
@@ -447,7 +453,24 @@ fn main() {
             // Control for command-buffer copies. Duplicate the table only
             // for this experiment. All setup precedes the dense check.
             let mut immutable = Vec::new();
-            if fixed {
+            let mut split_status = Vec::new();
+            if let Some(kernels) = &split {
+                let mut begin = 0u32;
+                for (i, &width) in steps.iter().enumerate() {
+                    let pipeline = &kernels[usize::from(width == 7)];
+                    let header = storage(8);
+                    q.write_buffer(&header, 0, &begin.to_le_bytes());
+                    q.write_buffer(&header, 4, &(1u32 << width).to_le_bytes());
+                    immutable.push(bind(
+                        pipeline,
+                        0,
+                        &[&x[i % 2], &x[1 - i % 2], &params, &header],
+                    ));
+                    split_status.push(bind(pipeline, 1, &[&flags[i + 1]]));
+                    begin += width;
+                }
+                assert_eq!(begin, n.ilog2());
+            } else if fixed {
                 let mut enc = d.create_command_encoder(&Default::default());
                 let mut begin = 0;
                 for (i, &width) in steps.iter().enumerate() {
@@ -553,6 +576,11 @@ fn main() {
                             .forget_lifetime();
                         &mut individual
                     };
+                    let (pipeline, flag) = if let Some(kernels) = &split {
+                        (&kernels[usize::from(width == 7)], &split_status[i as usize])
+                    } else {
+                        (pipeline, &status[i as usize + 1])
+                    };
                     p.set_pipeline(pipeline);
                     p.set_bind_group(
                         0,
@@ -563,7 +591,7 @@ fn main() {
                         },
                         &[],
                     );
-                    p.set_bind_group(1, &status[i as usize + 1], &[]);
+                    p.set_bind_group(1, flag, &[]);
                     p.dispatch_workgroups(count, 1, 1);
                 }
                 drop(combined);

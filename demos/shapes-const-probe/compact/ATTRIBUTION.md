@@ -305,3 +305,29 @@ per dispatch outside timing. A practical implementation should split
 the small per-dispatch header from shared roots. Group dispatches only
 when their dependencies and observable effects permit it. Host times
 varied substantially. Compare GPU spans for this experiment.
+
+## Shared table and separate header
+
+Run resident SHADERS native poll with tiles-4, shared-4, joined-4
+and then in reverse order. The same RTX 5090 checked all six dense
+vectors. Each row includes 20 timed repetitions excluding warmups.
+
+| Probe | GPU µs | Host ms |
+| --- | ---: | ---: |
+| tiles-4 | 316.448 | 5.398 |
+| shared-4 | 286.896 | 6.894 |
+| joined-4 | 286.368 | 5.516 |
+
+The shared path keeps the setup table at binding 2 throughout. Each
+dispatch binds eight bytes at binding 3 for its starting layer and
+radix. The exchange wrapper reads the layer and checks its range.
+Fe lane code retains only its read access to binding 2. The shared22
+private stage consumes both header words. All five dispatches still
+have separate status buffers and a single outer timestamp pair.
+
+The new path removes five extra 16 MiB tables for 40 bytes of logical
+headers. Buffer allocation granularity and driver metadata are extra.
+The 0.53 µs difference from joined-4 is small. The slower host median
+does not support claiming an end-to-end improvement. Use shared-auto
+to read both the cover and the tile count from Fe setup on the 4M path.
+The native runner is an experiment. The browser ABI is unchanged.

@@ -957,25 +957,33 @@ fn dispatch<const D: usize, const TAIL: bool>(_ layers: [Layer; D], _ canonical:
         }
     } else {
         let radix = if params.len() == n + 2 { params.load(n+1) } else { 2 }
-        if radix == 2 {
-            if i < n / 2 {
-                let layer = layers[op as usize]
-                let a = K::from_residue(src.load(i)) * factor<LimbMul32>(root, digit_phase(layer, op as usize, i))
-                let b = K::from_residue(src.load(i+n/2)) * factor<LimbMul32>(root, digit_phase(layer, op as usize, i+n/2))
-                let s = insert_digit(i, op as usize, 1, 0)
-                let t = s + layer.prefix
-                dst.store(s, (a + b).residue())
-                dst.store(t, (a - b).residue())
-            }
-        } else if radix == 4 && op == 0 && layers[1].after == n / 4 {
-            private_pair<D>(i, root)
-        } else if radix == 4 {
-            fused<LimbMul32, D, 4, 0, false>(layers, op as usize, i, root)
-        } else {
-            assert(radix == 16)
-            if TAIL && op as usize == D-4 { fused<LimbMul32, D, 16, 0, true>(layers, D-4, i, root) }
-            else { fused<LimbMul32, D, 16, 0, false>(layers, op as usize, i, root) }
+        execute_pass<D, TAIL>(layers, root, op, radix, i)
+    }
+}
+
+#[cfg(target = "gpu")]
+fn execute_pass<const D: usize, const TAIL: bool>(_ layers: [Layer; D], _ root: K, _ op: u32, _ radix: u32, _ i: usize) uses (
+    src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>, params: ReadBuffer<2, u32>,
+) {
+    let n: usize = 1 << D
+    if radix == 2 {
+        if i < n / 2 {
+            let layer = layers[op as usize]
+            let a = K::from_residue(src.load(i)) * factor<LimbMul32>(root, digit_phase(layer, op as usize, i))
+            let b = K::from_residue(src.load(i+n/2)) * factor<LimbMul32>(root, digit_phase(layer, op as usize, i+n/2))
+            let s = insert_digit(i, op as usize, 1, 0)
+            let t = s + layer.prefix
+            dst.store(s, (a + b).residue())
+            dst.store(t, (a - b).residue())
         }
+    } else if radix == 4 && op == 0 && layers[1].after == n / 4 {
+        private_pair<D>(i, root)
+    } else if radix == 4 {
+        fused<LimbMul32, D, 4, 0, false>(layers, op as usize, i, root)
+    } else {
+        assert(radix == 16)
+        if TAIL && op as usize == D-4 { fused<LimbMul32, D, 16, 0, true>(layers, D-4, i, root) }
+        else { fused<LimbMul32, D, 16, 0, false>(layers, op as usize, i, root) }
     }
 }
 
@@ -1148,7 +1156,15 @@ impl Generate for Family {
         let m18 = stage_entry(ident_of(b"mixed18"), quote { dispatch<18, { chain_tail<18>(MIXED18) }>(MIXED18, ROOT18, POLICY18, RTX16) })
         let m20 = stage_entry(ident_of(b"mixed20"), quote { dispatch<20, { chain_tail<20>(MIXED20) }>(MIXED20, ROOT20, POLICY20, RTX16) })
         let m22 = stage_entry(ident_of(b"mixed22"), quote { dispatch<22, { chain_tail<22>(MIXED22) }>(MIXED22, ROOT22, POLICY22, RTX22) })
-        let transforms = append(append(append(bush, left), append(right, append(big, append(big_l, append(big_r, win))))), append(append(m18, m20), m22))
+        let shared = quote {
+            pub fn shared22() uses (
+                at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>,
+                params: ReadBuffer<2, u32>, header: ReadBuffer<3, u32>,
+            ) {
+                execute_pass<22, { chain_tail<22>(MIXED22) }>(MIXED22, K::from_rep(ROOT22), header.load(0), header.load(1), at.global_x() as usize)
+            }
+        }
+        let transforms = append(append(append(bush, left), append(right, append(big, append(big_l, append(big_r, win))))), append(append(m18, m20), append(m22, shared)))
         let mm = stage_entry(ident_of(b"poly_mm"), quote { product_batch<{ MM[0] }, { MM[1] }, { MM[2] }>() })
         let mc = stage_entry(ident_of(b"poly_mc"), quote { product_batch<{ MC[0] }, { MC[1] }, { MC[2] }>() })
         let cc = stage_entry(ident_of(b"poly_cc"), quote { product_batch<{ CC[0] }, { CC[1] }, { CC[2] }>() })

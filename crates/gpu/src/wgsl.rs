@@ -202,14 +202,20 @@ fn exceeds_exchange_rights(body: &[Stmt], table: bool) -> bool {
 /// storage and barriers. The caller supplies disjoint input/output bindings
 /// and a zeroed status word, and checks status before consuming any tile.
 pub fn print_exchange(m: &Module, root: FuncId, rounds: u32) -> Result<String, PrintError> {
-    checked_exchange(m, root, rounds, None, false, 1)
+    checked_exchange(m, root, rounds, None, None, 1)
 }
 
 /// Gather a seven-bit digit from the high end and insert it at the
 /// position in binding 2. Pass the insertion position and group index
 /// to the pure lane function before the usual four arguments.
 pub fn print_digit_exchange(m: &Module, root: FuncId, depth: u32) -> Result<String, PrintError> {
-    checked_exchange(m, root, 7, Some(depth), false, 1)
+    checked_exchange(m, root, 7, Some(depth), None, 1)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TableHeader {
+    Inline,
+    Separate,
 }
 
 pub(crate) fn print_table_exchange(
@@ -217,8 +223,9 @@ pub(crate) fn print_table_exchange(
     root: FuncId,
     depth: u32,
     tiles: u32,
+    header: TableHeader,
 ) -> Result<String, PrintError> {
-    checked_exchange(m, root, 7, Some(depth), true, tiles)
+    checked_exchange(m, root, 7, Some(depth), Some(header), tiles)
 }
 
 fn checked_exchange(
@@ -226,7 +233,7 @@ fn checked_exchange(
     root: FuncId,
     rounds: u32,
     depth: Option<u32>,
-    table: bool,
+    table: Option<TableHeader>,
     tiles: u32,
 ) -> Result<String, PrintError> {
     if depth.is_some_and(|d| !(7..=22).contains(&d)) {
@@ -248,7 +255,7 @@ fn checked_exchange(
         || !(1..=32).contains(&rounds)
         || m.functions
             .iter()
-            .any(|function| exceeds_exchange_rights(&function.body, table))
+            .any(|function| exceeds_exchange_rights(&function.body, table.is_some()))
         || f.params.len() != (if depth.is_some() { 6 } else { 4 })
         || f.params.iter().any(|p| p.by_ref || p.ty != Ty::U32)
         || f.ret != Some(Ty::array(Ty::U32, 4))
@@ -257,12 +264,29 @@ fn checked_exchange(
             "expected an authorized exchange function with matching layout and 1..32 rounds".into(),
         ));
     }
-    print_with_entry(m, Some((root, rounds, depth, tiles))).map(|(text, _)| text)
+    print_with_entry(
+        m,
+        Some(ExchangeEntry {
+            root,
+            rounds,
+            depth,
+            tiles,
+            split: table == Some(TableHeader::Separate),
+        }),
+    )
+    .map(|(text, _)| text)
 }
 
+struct ExchangeEntry {
+    root: FuncId,
+    rounds: u32,
+    depth: Option<u32>,
+    tiles: u32,
+    split: bool,
+}
 fn print_with_entry(
     m: &Module,
-    exchange: Option<(FuncId, u32, Option<u32>, u32)>,
+    exchange: Option<ExchangeEntry>,
 ) -> Result<(String, PrintStats), PrintError> {
     let mut names = std::collections::HashSet::new();
     if exchange.is_some() {
@@ -275,6 +299,7 @@ fn print_with_entry(
                 "digit_pos",
                 "low_mask",
                 "tile_params",
+                "tile_header",
                 "tile_dest",
                 "tile_out",
                 "scratch",
@@ -298,7 +323,7 @@ fn print_with_entry(
     }
     // Names of the stage's module-scope variables come first, so no item takes them.
     let mut buf_names = HashMap::new();
-    if let Some((_, _, Some(_), _)) = exchange {
+    if let Some(ExchangeEntry { depth: Some(_), .. }) = exchange {
         buf_names.insert(2, "tile_params".to_owned());
     }
     let invocation = unique(&mut names, "invocation_x");
@@ -372,21 +397,27 @@ fn print_with_entry(
     if let Some(stage) = &m.stage {
         p.stage_entry(stage, &mut out)?;
     }
-    if let Some((root, rounds, depth, tiles)) = exchange {
-        p.exchange_entry(root, rounds, depth, tiles, &mut out);
+    if let Some(entry) = exchange {
+        p.exchange_entry(entry, &mut out);
     }
     Ok((out, p.stats))
 }
 
 impl<'m> Printer<'m> {
-    fn exchange_entry(
-        &self,
-        root: FuncId,
-        rounds: u32,
-        depth: Option<u32>,
-        tiles: u32,
-        out: &mut String,
-    ) {
+    fn exchange_entry(&self, entry: ExchangeEntry, out: &mut String) {
+        let ExchangeEntry {
+            root,
+            rounds,
+            depth,
+            tiles,
+            split,
+        } = entry;
+        let header = if split {
+            "@group(0) @binding(3) var<storage, read> tile_header: array<u32>;"
+        } else {
+            ""
+        };
+        let position = if split { "tile_header" } else { "tile_params" };
         let status = &self.status.as_ref().unwrap().1;
         let kernel = &self.func_names[root];
         let code = FaultKind::IndexOutOfBounds.code();
@@ -428,7 +459,7 @@ impl<'m> Printer<'m> {
                 "@group(0) @binding(2) var<storage, read> tile_params: array<u32>;",
                 format!(
                     r#"
-  let digit_pos = tile_params[0];
+  let digit_pos = {position}[0];
   if group_count.x != {groups}u || digit_pos > {limit}u {{
     atomicStore(&{status}.code, {code}u);
     return;
@@ -464,6 +495,7 @@ impl<'m> Printer<'m> {
 @group(0) @binding(0) var<storage, read> tile_in: array<u32>;
 @group(0) @binding(1) var<storage, read_write> tile_out: array<u32>;
 {binding}
+{header}
 var<workgroup> scratch: array<u32, {words}>;
 var<workgroup> failed: {failure_ty};
 @compute @workgroup_size({threads})

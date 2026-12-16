@@ -289,6 +289,33 @@ pub fn lower_striped_exchange<'db>(
     tiles: u32,
     max_threads: u32,
 ) -> Result<String, LowerDiag> {
+    lower_table_layout(
+        db, func, depth, tiles, max_threads, crate::wgsl::TableHeader::Inline,
+    )
+}
+
+/// Bind the digit position at group 0 binding 3. Only the generated
+/// wrapper reads it. The Fe lane retains exactly its table read right.
+pub fn lower_split_exchange<'db>(
+    db: &'db dyn SpannedHirAnalysisDb,
+    func: Func<'db>,
+    depth: u32,
+    tiles: u32,
+    max_threads: u32,
+) -> Result<String, LowerDiag> {
+    lower_table_layout(
+        db, func, depth, tiles, max_threads, crate::wgsl::TableHeader::Separate,
+    )
+}
+
+fn lower_table_layout<'db>(
+    db: &'db dyn SpannedHirAnalysisDb,
+    func: Func<'db>,
+    depth: u32,
+    tiles: u32,
+    max_threads: u32,
+    header: crate::wgsl::TableHeader,
+) -> Result<String, LowerDiag> {
     if tiles > max_threads / 64 {
         return Err(LowerDiag {
             function: func_name(db, func),
@@ -296,7 +323,7 @@ pub fn lower_striped_exchange<'db>(
         });
     }
     let lowered = lower_root(db, func, Options::default(), true)?;
-    crate::wgsl::print_table_exchange(&lowered.module, lowered.root, depth, tiles).map_err(
+    crate::wgsl::print_table_exchange(&lowered.module, lowered.root, depth, tiles, header).map_err(
         |error| LowerDiag {
             function: func_name(db, func),
             message: error.to_string(),
