@@ -174,15 +174,7 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
         }
         return {blur,settle,close}
     }
-    async function frame(view, maxPrefix=Infinity, progress=()=>{},epoch=1n,current=()=>epoch) {
-        const request = [...view]
-        const [width,height,budget] = request
-        const header=fe.orbit_packet_words(0)
-        const stride=fe.orbit_packet_words(1)-header
-        const payload=port.orbit_frame(0,header,fe.orbit_packet_words(budget),stride,...request)
-        const n=width*height
-        const prefix=Math.min(fe.orbit_packet_steps(payload.length),maxPrefix)
-        const input=payload.subarray(0,fe.orbit_packet_words(prefix))
+    async function evaluate(input,n,epoch,current) {
         const size=4*(n+1)
         const sentinel=0xdeadbeef
         const {allocate,close}=arena()
@@ -201,7 +193,32 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
             })
         } finally { close() }
         if(words[n]!==sentinel || words[n+1]!==0) throw Error('GPU fault or guard overwrite '+words[n+1])
-        const counts=words.subarray(0,n)
+        return words.subarray(0,n)
+    }
+    async function explorer(view,maxPrefix=Infinity,epoch=1n,current=()=>epoch) {
+        if(maxPrefix!==Infinity&&(!Number.isSafeInteger(maxPrefix)||maxPrefix<0))
+            throw Error('Invalid reference extent')
+        const [side,budget]=view
+        const header=fe.orbit_packet_words(0)
+        const stride=fe.orbit_packet_words(1)-header
+        const start=performance.now()
+        const payload=port.explorer_frame(0,header,header+budget*stride,stride,...view)
+        const prefix=Math.min((payload.length-header)/stride,maxPrefix)
+        const input=payload.subarray(0,header+prefix*stride)
+        const sent=performance.now()
+        const counts=await evaluate(input,side*side,epoch,current)
+        return {counts,prefix,buildMs:sent-start,dispatchMs:performance.now()-sent}
+    }
+    async function frame(view, maxPrefix=Infinity, progress=()=>{},epoch=1n,current=()=>epoch) {
+        const request = [...view]
+        const [width,height,budget] = request
+        const header=fe.orbit_packet_words(0)
+        const stride=fe.orbit_packet_words(1)-header
+        const payload=port.orbit_frame(0,header,fe.orbit_packet_words(budget),stride,...request)
+        const n=width*height
+        const prefix=Math.min(fe.orbit_packet_steps(payload.length),maxPrefix)
+        const input=payload.subarray(0,fe.orbit_packet_words(prefix))
+        const counts=await evaluate(input,n,epoch,current)
         const pending=0xffffffff
         let retries=0
         let last=performance.now()
@@ -242,6 +259,6 @@ async function openOrbit(wasm, code, preview=[], lazy=false) {
         fe.orbit_focus(...view,index)
         return packet
     }
-    return {frame,transition,submit,focus,level,move,band,prepare,close,
+    return {...(port.explorer_frame?{explorer}:{frame,submit}),transition,focus,level,move,band,prepare,close,
         vendor:adapter.info.vendor,architecture:adapter.info.architecture}
 }

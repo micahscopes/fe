@@ -12,7 +12,7 @@ const SIGN: u32 = 0x80000000
 const MAX_STEPS: usize = 512
 const SAMPLE_CAPACITY: usize = MAX_STEPS + 1
 
-type Magnitude = Words<COMPONENT_WORDS>
+type Magnitude = words::Flat<COMPONENT_WORDS>
 type RetryMagnitude = Words<{RETRY_PRECISION / 32 + 1}>
 
 pub trait RootArithmetic {
@@ -541,6 +541,10 @@ fn disk_radius<W: Limbs, M: MulWide32>(
     _ center: OrbitCenter<W>, _ radius: W, _ local: u32,
 ) -> Option<W> {
     let l = words::add(center.re.magnitude(),center.im.magnitude())?
+    grow_disk<W,M>(l,radius,local)
+}
+
+fn grow_disk<W: Limbs, M: MulWide32>(_ l: W, _ radius: W, _ local: u32) -> Option<W> {
     let factor = words::add(words::add(l,l)?,radius)?
     let (growth, tail) = truncate<W>(words::product<W,M>(factor,radius))?
     let e = words::add(growth,words::single<W>(0,local + tail))?
@@ -938,14 +942,20 @@ pub fn orbit_frame(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32,
     assert(w > 0 && w <= 8192 && h > 0 && h <= 8192 && exponent <= 96)
     assert(steps <= 512)
     let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h0) }
-    let capacity = orbit_packet_words(steps)
+    send_orbit(w,h,steps,exponent,anchor)
+}
+
+#[cfg(target = "wasm")]
+fn send_orbit(_ w: u32, _ h: u32, _ steps: u32, _ exponent: u32, _ anchor: Complex,
+) -> u32 uses (sink: mut wasm_words::WordSink) {
+    let capacity = HEADER + STRIDE * (steps as usize)
     var packet = PacketWriter { words: core::ptr::MemVec<u32>::with_capacity(capacity as usize) }
     with (std::wasm::Log = mut packet) {
         emit_view(w,h,steps,exponent,anchor)
         stream_centers(anchor.fixed(),steps)
     }
     let count: u32 = packet.words.len().downcast().unwrap()
-    assert(orbit_packet_steps(count) <= steps)
+    assert((count as usize) <= capacity)
     if sink.receive(0, packet.words) { count } else { 0 }
 }
 
@@ -999,7 +1009,7 @@ pub fn orbit_colour(_ count: u32) -> u32 {
 
 // Stream the shared reference. No per-lane copy of the 513 sample array.
 #[cfg(target = "gpu")]
-fn follow_packet<M: MulWide32>(_ delta: OrbitCenter<Magnitude>, _ steps: u32) -> u32
+fn follow_packet<M: MulWide32, const TIGHT: bool>(_ delta: OrbitCenter<Magnitude>, _ steps: u32) -> u32
     uses (src: std::gpu::ReadBuffer<0,u32>)
 {
     let zero = OrbitCenter<Magnitude>::zero()
@@ -1037,7 +1047,12 @@ fn follow_packet<M: MulWide32>(_ delta: OrbitCenter<Magnitude>, _ steps: u32) ->
             Option::Some(result) => result,
             Option::None => return PENDING,
         }
-        radius = match disk_radius<Magnitude,M>(center,radius,local) {
+        let growth = if TIGHT {
+            grow_disk<Magnitude,M>(norm_upper(center),radius,local)
+        } else {
+            disk_radius<Magnitude,M>(center,radius,local)
+        }
+        radius = match growth {
             Option::Some(value) => value,
             Option::None => return PENDING,
         }
@@ -1069,7 +1084,7 @@ pub fn orbit_pixels() uses (
     assert(src.len() >= HEADER && (src.len()-HEADER)%STRIDE == 0 && steps <= 512)
     if i < frame.width*frame.height {
         let delta = offset(i,frame.width,frame.height,frame.exponent)
-        dst.store(i as usize, follow_packet<LimbMul32>(delta.fixed(),steps))
+        dst.store(i as usize, follow_packet<LimbMul32,false>(delta.fixed(),steps))
     }
 }
 
@@ -1227,4 +1242,123 @@ pub fn orbit_deep_sample(_ steps: u32, _ a: u32, _ b: u32, _ c: u32, _ d: u32,
         Status::Complete => 0,
         _ => PENDING,
     }
+}
+
+/// Outward Q13 component bound. Every previous center is zero or a
+/// certified continuation, hence at most two in magnitude.
+fn upper_component(_ value: Magnitude) -> u32 {
+    let whole = value.at(3)
+    assert(whole <= 2)
+    (whole << 13) + (value.at(2) >> 19) + 1
+}
+
+/// For any t>0, (x²+y²+t²)/(2t) >= sqrt(x²+y²).
+/// Choose t near the norm. x,y <= 24576 and t <= 33792 keep the
+/// numerator including the ceiling adjustment below 2^32.
+fn norm_q13(_ x: u32, _ y: u32) -> u32 {
+    let hi = if x > y { x } else { y }
+    let lo = if x > y { y } else { x }
+    let t = hi + ((3*lo) >> 3)
+    (x*x + y*y + t*t + (2*t-1)) / (2*t)
+}
+
+fn norm_upper(_ z: OrbitCenter<Magnitude>) -> Magnitude {
+    let n = norm_q13(upper_component(z.re.magnitude()),upper_component(z.im.magnitude()))
+    let fraction = words::single<Magnitude>(2,(n & 8191) << 19)
+    fraction.with_word(3,n >> 13)
+}
+
+// The explorer entry has its own geometry contract. The fourth word
+// encodes the binary32 half-span, not the discrete camera exponent.
+// Select only grids for which every offset is exactly representable.
+fn grid_shift(_ side: u32, _ zoom: u32) -> u32 {
+    assert(side > 0 && side <= 2048 && (side & (side-1)) == 0)
+    var n = side
+    var bits: u32 = 54
+    while n > 1 {
+        n = n >> 1
+        bits += 1
+    }
+    assert((zoom >> 23) >= bits && zoom <= 0x40400000)
+    (zoom >> 23)-bits
+}
+
+#[cfg(target = "wasm")]
+#[unsafe(export)]
+pub fn explorer_frame(_ side: u32, _ steps: u32, _ zoom: u32,
+    _ a: u32, _ b: u32, _ c: u32, _ d: u32, _ e: u32, _ f: u32, _ g: u32, _ h: u32,
+) -> u32 uses (sink: mut wasm_words::WordSink) {
+    assert(steps > 0 && steps <= 8192)
+    let _shift = grid_shift(side,zoom)
+    let anchor = Complex { re: component(a,b,c,d), im: component(e,f,g,h) }
+    send_orbit(side,side,steps,zoom,anchor)
+}
+
+fn grid_component(_ x: u32, _ side: u32, _ zoom: u32, _ shift: u32) -> Real {
+    let twice = 2*x+1
+    let negative = twice < side
+    let distance = if negative { side-twice } else { twice-side }
+    let (high,low) = LimbMul32::mul_wide(distance,(zoom & 0x7fffff) | 0x800000)
+    let i = (shift/32) as usize
+    let bits = shift%32
+    var limbs: [u32;4] = [0;4]
+    limbs[i] = low << bits
+    limbs[i+1] = high << bits
+    if bits != 0 {
+        limbs[i+1] = limbs[i+1] | (low >> (32-bits))
+        let carry = high >> (32-bits)
+        if carry != 0 { limbs[i+2] = carry }
+    }
+    let sign = if negative { SIGN } else { 0 }
+    component(limbs[0],limbs[1],limbs[2],limbs[3] | sign)
+}
+
+#[cfg(target = "gpu")]
+pub fn explorer_pixels() uses (
+    at: std::gpu::Invocation, src: std::gpu::ReadBuffer<0,u32>,
+    dst: mut std::gpu::WriteBuffer<1,u32>,
+) {
+    let frame = Geometry::take(0)
+    let side = frame.width
+    let steps = frame.budget
+    let zoom = frame.exponent
+    let shift = grid_shift(side,zoom)
+    assert(frame.height == side && steps > 0 && steps <= 8192)
+    assert(src.len() >= HEADER && (src.len()-HEADER)%STRIDE == 0)
+    assert((src.len()-HEADER)/STRIDE <= (steps as usize))
+    let i = at.global_x()
+    if i < side*side {
+        let delta = Complex {
+            re: grid_component(i%side,side,zoom,shift),
+            im: grid_component(i/side,side,zoom,shift).negated(),
+        }
+        dst.store(i as usize, follow_packet<LimbMul32,true>(delta.fixed(),steps))
+    }
+}
+
+#[cfg(target = "wasm")]
+#[test]
+fn explorer_norm_law() {
+    let values: [u32;9] = [1,2,3,4095,4096,8191,8192,16385,24576]
+    for x in values {
+        for y in values {
+            let bound = norm_q13(x,y)
+            assert(bound == norm_q13(y,x))
+            assert(bound*bound >= x*x+y*y)
+        }
+    }
+}
+
+#[cfg(target = "wasm")]
+#[test]
+fn explorer_offset_law() {
+    // At zoom 3 and width 2048, the outer sample lies at 3-3/2048.
+    let zoom: u32 = 0x40400000
+    let shift = grid_shift(2048,zoom)
+    let first = grid_component(0,2048,zoom,shift)
+    let last = grid_component(2047,2048,zoom,shift)
+    assert(first.negative() && !last.negative())
+    assert(equal_real(first.negated(),last))
+    assert(equal_real(last,real(false,2,0xffa00000,0)))
+    assert(equal_real(grid_component(0,1,zoom,grid_shift(1,zoom)),Real::zero()))
 }

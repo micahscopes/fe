@@ -150,3 +150,37 @@ The deep sample export uses a flat 33-word magnitude and an explicit
 iteration bound. It serves as a slow acceptance check. It is unsuitable
 for an interactive pixel loop. The page renderer still uses its previous
 camera protocol, per-frame limit and precision ladder.
+
+### Square deep-grid probe
+
+The experimental explorer_frame Wasm export and explorer_pixels GPU
+entry share the same record traversal as the older discrete view. Their
+fourth header word is the binary32 zoom. Do not mix producers and kernels.
+The grid is axis-aligned. A power-of-two side and a sufficiently large
+zoom exponent allow exact sample offsets on the Q96 grid. The test
+converts the original full expansion to a Q96 center and verifies every
+decision against **both** centers. It refuses an inconclusive interval
+or a pending GPU result.
+
+Build orbit_camera and perturb_reference as above. Run the fe-gpu
+perturb_probe test with FE_GPU_OUT_DIR pointing to the same directory.
+From this directory, run the following commands.
+
+```sh
+lean Norm.lean
+node check-grid.mjs "$out" 32 > "$out/grid.js"
+```
+
+Evaluate the emitted async function once in a hardware WebGPU context.
+The probe uses the generated word and WebIDL bindings. It transmits
+the available reference, the first 64 edges, no edges, then the whole
+reference again. The generated 4-limb product expands one row at a time.
+The independent oracle checks all 1024 counts at depth 1856. No colour
+or interaction equivalence follows. The 2048-square backing would need
+multiple dispatches under the current queue limit.
+
+The error update needs an upper bound for the center magnitude. Round
+both component magnitudes upward in Q13. For any positive estimate t,
+the ceiling of (x² + y² + t²)/(2t) bounds the Euclidean norm. Norm.lean
+checks the inequality and numerator capacity. It does not prove the GPU
+implementation, the reference recurrence or the camera conversion.

@@ -172,6 +172,42 @@ fn check_packet(stage: &Lowered) {
     }
 }
 
+// The square explorer interprets word three as a binary32 zoom. Old
+// discrete frames and off-grid zooms must fail before touching output.
+fn check_explorer(stage: &Lowered) {
+    const EMPTY: u32 = 0xdead_beef;
+    let header = [1, 1, 3, 0x33271301, 0, 0, 0, 1, 0, 0, 0, 0];
+    for (slot, value, extra) in [
+        (0, 1, 0),
+        (0, 0, 0),
+        (0, 3, 0),
+        (1, 2, 0),
+        (2, 0, 0),
+        (2, 8193, 0),
+        (3, 96, 0),
+        (3, 0x7f800000, 0),
+        (3, 0x129e74d2, 0),
+        (0, 1, 1),
+        (0, 1, 36),
+    ] {
+        let mut input = header.to_vec();
+        input[slot] = value;
+        input.resize(header.len() + extra, 0);
+        let mut state = StageState {
+            buffers: [(0, input), (1, vec![EMPTY; 2])].into(),
+            global_x: 0,
+        };
+        let result = run_dispatch(&stage.module, stage.root, &mut state, 2).unwrap();
+        if (slot, value, extra) == (0, 1, 0) {
+            assert_eq!(result, Dispatch::Completed);
+            assert_eq!(state.buffers[&1], [3, EMPTY]);
+        } else {
+            assert!(matches!(result, Dispatch::Faulted { invocation: 0, .. }));
+            assert_eq!(state.buffers[&1], [EMPTY; 2]);
+        }
+    }
+}
+
 #[test]
 fn perturb_probe() {
     probe_controls();
@@ -223,6 +259,13 @@ fn perturb_probe() {
     let (code, _) = wgsl_roundtrip(&stage.module);
     if let Some(dir) = out_dir() {
         std::fs::write(dir.join("orbit_pixels.wgsl"), &code).unwrap();
+    }
+
+    let explorer = lower(&db, ingot.root_mod(&db), "explorer_pixels").expect("explorer stage");
+    check_explorer(&explorer);
+    let (code, _) = wgsl_roundtrip(&explorer.module);
+    if let Some(dir) = out_dir() {
+        std::fs::write(dir.join("explorer_pixels.wgsl"), &code).unwrap();
     }
 
     let consumer_url = url.join("src/pixel_probe.fe").expect("pixel consumer URL");

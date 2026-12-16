@@ -132,17 +132,27 @@ pub(ingot) fn sub<W: Limbs>(_ a: W, _ b: W) -> W {
 }
 
 pub(ingot) fn product<W: Limbs, M: MulWide32>(_ a: W, _ b: W) -> W::Double {
+    if W::SIZE == 4 {
+        var result = W::Double::zero()
+        for row in 0..4 {
+            var carry: u32 = 0
+            scheduled::row4<W,M>(a.at(row),b,row,mut result,mut carry,Multiplier<M> {})
+            result = result.with_word(row+4,carry)
+        }
+        return result
+    }
+    schoolbook<W,M>(a,b)
+}
+
+fn schoolbook<W: Limbs, M: MulWide32>(_ a: W, _ b: W) -> W::Double {
     var result = W::Double::zero()
     for row in 0..W::SIZE {
         var carry: u32 = 0
         for col in 0..W::SIZE {
             let index = row + col
-            let (high, low) = M::mul_wide(a.at(row), b.at(col))
-            let (partial, first) = add_word(low, result.at(index))
-            let (word, second) = add_word(partial, carry)
+            let (word, next) = accumulate<M>(a.at(row),b.at(col),result.at(index),carry)
             result = result.with_word(index, word)
-            // (B - 1)^2 + 2(B - 1) = B^2 - 1 for B = 2^32.
-            carry = high + first + second
+            carry = next
         }
         result = result.with_word(row + W::SIZE, carry)
     }
@@ -178,4 +188,77 @@ impl<const N: usize> Limbs for Flat<N> {
         out.limbs[index] = value
         out
     }
+}
+
+// (B - 1)^2 + 2(B - 1) = B^2 - 1. Neither high addition overflows.
+fn accumulate<M: MulWide32>(_ a: u32, _ b: u32, _ old: u32, _ carry: u32) -> (u32,u32) {
+    let (high, low) = M::mul_wide(a,b)
+    let (partial, first) = add_word(low,old)
+    let (word, second) = add_word(partial,carry)
+    (word, high+first+second)
+}
+
+use core::meta::{Generate, Item, Code, Expr, ident_of}
+pub struct Multiplier<M> {}
+impl<M> Copy for Multiplier<M> {}
+impl<M: MulWide32> Multiplier<M> {
+    pub fn accumulate(self, _ a: u32, _ b: u32, _ old: u32, _ carry: u32) -> (u32,u32) {
+        accumulate<M>(a,b,old,carry)
+    }
+}
+
+pub struct Product4 {}
+pub mod scheduled with (Product4)
+
+impl Generate for Product4 {
+    const fn generate() -> Code<Item> {
+        let digits: [Code<Expr>;4] = [quote { 0 },quote { 1 },quote { 2 },quote { 3 }]
+        let row = ident_of(b"row")
+        let a = ident_of(b"a")
+        let b = ident_of(b"b")
+        let dst = ident_of(b"dst")
+        let carry = ident_of(b"carry")
+        let provider = ident_of(b"mul")
+        var body: Code<Expr> = quote { () }
+        var col: usize = 0
+        while col < 4 {
+            let j = digits[col]
+            body = quote { {
+                ${body}
+                let k = ${row} + ${j}
+                let (word,next) = ${provider}.accumulate(${a},${b}.at(${j}),${dst}.at(k),${carry})
+                ${dst} = ${dst}.with_word(k,word)
+                ${carry} = next
+            } }
+            col += 1
+        }
+        quote {
+            pub fn row4<W: Limbs, M: MulWide32>(_ ${a}: u32, _ ${b}: W, _ ${row}: usize,
+                _ ${dst}: mut W::Double, _ ${carry}: mut u32, _ ${provider}: Multiplier<M>) {
+                ${body}
+            }
+        }
+    }
+}
+
+#[cfg(target = "wasm")]
+#[test]
+fn generated_rows_match_products() {
+    let zeros: u32 = 0
+    let ones: u32 = 0xffffffff
+    let values = [
+        Flat<4> { limbs: [zeros;4] }, Flat<4> { limbs: [ones;4] },
+        Flat<4> { limbs: [1,ones,1,ones] }, Flat<4> { limbs: [0x80000000,1,0,1] },
+    ]
+    for a in values {
+        for b in values {
+            let actual = product<Flat<4>,structure::LimbMul32>(a,b)
+            let expected = schoolbook<Flat<4>,structure::LimbMul32>(a,b)
+            assert(equal(actual,expected))
+        }
+    }
+    let square = product<Flat<4>,structure::LimbMul32>(values[1],values[1])
+    // (2^128-1)^2 = 2^256 - 2^129 + 1.
+    assert(square.at(0) == 1 && square.at(4) == ones-1)
+    for i in 1..4 { assert(square.at(i) == 0 && square.at(i+4) == ones) }
 }
