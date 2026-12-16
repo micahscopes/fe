@@ -1,0 +1,21 @@
+use structure::{BabyBear31, LimbMul32, Field, Fft, Pair}
+type K = BabyBear31<LimbMul32>
+
+pub struct Inputs { pub left: u32, pub right: u32 }
+pub struct Phase { pub factor: u32 }
+pub struct Outputs { pub sum: u32, pub difference: u32 }
+
+#[inline(never)]
+pub fn nt_pair(_ xs: own Inputs, _ phase: own Phase) -> Outputs {
+    let a = K::from_residue(xs.left)
+    let b = K::from_residue(xs.right) * K::from_residue(phase.factor)
+    let pair = Pair { a, b }.fft(K::from_rep(2013265920))
+    Outputs { sum: pair.a.residue(), difference: pair.b.residue() }
+}
+
+// The Wasm entry requests one scalar. The shader entry is the record helper.
+#[unsafe(export)]
+pub fn component(_ left: u32, _ right: u32, _ factor: u32, _ high: bool) -> u32 {
+    let pair = nt_pair(Inputs { left, right }, Phase { factor })
+    if high { pair.difference } else { pair.sum }
+}

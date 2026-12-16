@@ -1,0 +1,6 @@
+[ingot]
+name = "sona_butterfly"
+version = "0.1.0"
+
+[dependencies]
+structure = { path = "../../../../../ingots/structure" }
