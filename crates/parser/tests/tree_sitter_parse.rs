@@ -1352,6 +1352,84 @@ fn tree_sitter_agrees_on_list_splices_and_type_quotations() {
     }
 }
 
+#[test]
+fn quotation_and_recursive_type_function_parse_alike_in_both_frontends() {
+    let mut parser = new_parser();
+    for source in [
+        "fn quote(recursive: u8) -> u8 {\n    recursive\n}",
+        "pub recursive type fn Fixed<const N: usize>() -> (*) { match N { 0 => u256, _ => Fixed<{N - 1}> } }",
+        "const fn splice_named_recursive() {\n    let recursive: u256 = 1\n    let _q = quote { ${recursive} + 1 }\n}",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let errors = parse_errors(&mut parser, source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+    }
+    // A type function is not a quotable item. The native parser refuses it.
+    // KNOWN DIFFERENCE: the tree-sitter grammar accepts it today; the two
+    // frontends should agree once the grammar refuses a quoted type function.
+    let source = "const fn quoted_type_fn() {\n    let _q = quote { recursive type fn Bad<const N: usize>() -> (*) { match N { _ => u8 } } }\n}";
+    let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+    assert!(!errors.is_empty(), "native parser accepted {source}");
+    assert!(
+        parse_errors(&mut parser, source).is_empty(),
+        "tree-sitter now refuses {source}; make the frontends agree and drop this note"
+    );
+}
+
+#[test]
+fn tree_sitter_agrees_on_declaration_list_quotations() {
+    let mut parser = new_parser();
+    for (source, spreads) in [
+        ("const fn m() { quote params {} }", 0),
+        ("const fn m() { quote fields { pub ${name}: u8 } }", 0),
+        ("const fn m() { quote variants { ${name} } }", 0),
+        (
+            "const fn m() { quote params { _ ${name}: u8, ${..ps} } }",
+            1,
+        ),
+        ("const fn m() { quote fields { ${..fs}, pub x: u8 } }", 1),
+        ("const fn m() { quote variants { A, ${..vs}, B } }", 1),
+        (
+            "const fn m() { quote { trait T { fn f(self, ${..ps})\n ${..ms} } } }",
+            2,
+        ),
+        ("const fn m() { quote { impl T { ${..ms} } } }", 1),
+        (
+            "const fn m() { quote { enum E { A { ${..fs} }, ${..vs} } } }",
+            2,
+        ),
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let errors = parse_errors(&mut parser, source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let tree = parser.parse(source, None).unwrap();
+        let sexp = tree.root_node().to_sexp();
+        assert!(sexp.contains("quote_expression"), "{source}: {sexp}");
+        let mut pending = vec![tree.root_node()];
+        let mut found_spreads = 0;
+        while let Some(node) = pending.pop() {
+            found_spreads += usize::from(
+                node.kind() == "quote_splice" && node.child_by_field_name("spread").is_some(),
+            );
+            let mut cursor = node.walk();
+            pending.extend(node.children(&mut cursor));
+        }
+        assert_eq!(found_spreads, spreads, "{source}: {sexp}");
+    }
+
+    for source in [
+        "const fn m() { quote params { _ ${..name}: u8 } }",
+        "const fn m() { quote fields { pub ${..name}: u8 } }",
+        "const fn m() { quote variants { ${..vs}(u8) } }",
+    ] {
+        let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        assert!(!errors.is_empty(), "{source}");
+        assert!(!parse_errors(&mut parser, source).is_empty(), "{source}");
+    }
+}
+
 /// The positions that the compiler's parser accepts a list splice in, each
 /// named by the tree-sitter node that holds the splice.
 fn parser_splice_positions(source: &str) -> Vec<&'static str> {
@@ -1573,8 +1651,7 @@ fn tree_sitter_and_the_parser_refuse_a_list_splice_outside_a_list() {
         "const fn m() { quote { const fn f() { S { x: ${..v} } } } }",
         "const fn m() { quote { const fn f() { ${..a} } } }",
         "const fn m() { quote { const fn f() { let y = 1\n ${..xs} } } }",
-        // a pattern; a member of an implementation takes a list splice since
-        // declaration lists were added, see the declaration list test below
+        // a pattern
         "const fn m() { quote { (_, ${..p}) } }",
         // outside any quotation
         "fn f() { g(${..xs}) }",
@@ -1610,103 +1687,68 @@ fn tree_sitter_and_the_parser_refuse_a_list_splice_outside_a_list() {
 }
 
 #[test]
-fn tree_sitter_reads_a_quotation_that_is_only_list_splices_like_an_unmarked_one() {
+fn tree_sitter_and_the_parser_refuse_a_quotation_of_only_marked_splices() {
     let mut parser = new_parser();
-    // A quotation body of splices alone is ambiguous in the grammar between an
-    // expression and a match arm list, and tree-sitter reads it as the arm list
-    // whether the splice is marked or not. The parser reads an ordinary splice
-    // there as an expression and refuses a marked one.
     let ordinary = "const fn m() { quote { ${x} } }";
     let (_, errors) = parse_source_file(ordinary, RecoveryMode::NoRecover);
     assert!(errors.is_empty(), "{ordinary}: {errors:?}");
     assert!(parse_errors(&mut parser, ordinary).is_empty(), "{ordinary}");
 
-    // KNOWN DIFFERENCE: tree-sitter accepts the marked form today. Drop this
-    // note when the grammar tells the two bodies apart.
     let marked = "const fn m() { quote { ${..xs} } }";
     let (_, errors) = parse_source_file(marked, RecoveryMode::NoRecover);
     assert!(!errors.is_empty(), "the parser accepted {marked}");
     assert!(
-        parse_errors(&mut parser, marked).is_empty(),
-        "tree-sitter now refuses {marked}; make the frontends agree and drop this note"
+        !parse_errors(&mut parser, marked).is_empty(),
+        "tree-sitter accepted {marked}"
     );
 }
 
 #[test]
-fn quotation_and_recursive_type_function_parse_alike_in_both_frontends() {
-    let mut parser = new_parser();
-    for source in [
-        "fn quote(recursive: u8) -> u8 {\n    recursive\n}",
-        "pub recursive type fn Fixed<const N: usize>() -> (*) { match N { 0 => u256, _ => Fixed<{N - 1}> } }",
-        "const fn splice_named_recursive() {\n    let recursive: u256 = 1\n    let _q = quote { ${recursive} + 1 }\n}",
-    ] {
-        let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
-        assert!(errors.is_empty(), "{source}: {errors:?}");
-        let errors = parse_errors(&mut parser, source);
-        assert!(errors.is_empty(), "{source}: {errors:?}");
-    }
-    // A type function is not a quotable item. The native parser refuses it.
-    // KNOWN DIFFERENCE: the tree-sitter grammar accepts it today; the two
-    // frontends should agree once the grammar refuses a quoted type function.
-    let source = "const fn quoted_type_fn() {\n    let _q = quote { recursive type fn Bad<const N: usize>() -> (*) { match N { _ => u8 } } }\n}";
-    let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
-    assert!(!errors.is_empty(), "native parser accepted {source}");
-    assert!(
-        parse_errors(&mut parser, source).is_empty(),
-        "tree-sitter now refuses {source}; make the frontends agree and drop this note"
-    );
-}
+fn tree_sitter_distinguishes_quoted_aliases_from_associated_types() {
+    use fe_parser::{SyntaxKind, SyntaxNode};
 
-#[test]
-fn tree_sitter_agrees_on_declaration_list_quotations() {
     let mut parser = new_parser();
-    for (source, spreads) in [
-        ("const fn m() { quote params {} }", 0),
-        ("const fn m() { quote fields { pub ${name}: u8 } }", 0),
-        ("const fn m() { quote variants { ${name} } }", 0),
+    for (source, native_kind, tree_sitter_kind) in [
         (
-            "const fn m() { quote params { _ ${name}: u8, ${..ps} } }",
-            1,
+            "const fn make() { quote { type S = u8 } }",
+            SyntaxKind::TypeAlias,
+            "type_alias",
         ),
-        ("const fn m() { quote fields { ${..fs}, pub x: u8 } }", 1),
-        ("const fn m() { quote variants { A, ${..vs}, B } }", 1),
         (
-            "const fn m() { quote { trait T { fn f(self, ${..ps})\n ${..ms} } } }",
-            2,
+            "const fn make() { quote { type A\n fn member(self) } }",
+            SyntaxKind::TraitTypeItem,
+            "trait_type_item",
         ),
-        ("const fn m() { quote { impl T { ${..ms} } } }", 1),
         (
-            "const fn m() { quote { enum E { A { ${..fs} }, ${..vs} } } }",
-            2,
+            "impl T for Receiver { type A = u8 }",
+            SyntaxKind::TraitTypeItem,
+            "trait_type_item",
         ),
+        ("pub type S = u8", SyntaxKind::TypeAlias, "type_alias"),
     ] {
-        let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
+        let (green, errors) = parse_source_file(source, RecoveryMode::NoRecover);
         assert!(errors.is_empty(), "{source}: {errors:?}");
-        let errors = parse_errors(&mut parser, source);
-        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let native_types: Vec<_> = SyntaxNode::new_root(green)
+            .descendants()
+            .map(|node| node.kind())
+            .filter(|kind| matches!(kind, SyntaxKind::TypeAlias | SyntaxKind::TraitTypeItem))
+            .collect();
+        assert_eq!(native_types, [native_kind], "{source}");
+
         let tree = parser.parse(source, None).unwrap();
-        let sexp = tree.root_node().to_sexp();
-        assert!(sexp.contains("quote_expression"), "{source}: {sexp}");
+        let mut errors = Vec::new();
+        collect_errors(tree.root_node(), source, &mut errors);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let mut types = Vec::new();
         let mut pending = vec![tree.root_node()];
-        let mut found_spreads = 0;
         while let Some(node) = pending.pop() {
-            found_spreads += usize::from(
-                node.kind() == "quote_splice" && node.child_by_field_name("spread").is_some(),
-            );
+            if matches!(node.kind(), "type_alias" | "trait_type_item") {
+                types.push(node.kind());
+            }
             let mut cursor = node.walk();
             pending.extend(node.children(&mut cursor));
         }
-        assert_eq!(found_spreads, spreads, "{source}: {sexp}");
-    }
-
-    for source in [
-        "const fn m() { quote params { _ ${..name}: u8 } }",
-        "const fn m() { quote fields { pub ${..name}: u8 } }",
-        "const fn m() { quote variants { ${..vs}(u8) } }",
-    ] {
-        let (_, errors) = parse_source_file(source, RecoveryMode::NoRecover);
-        assert!(!errors.is_empty(), "{source}");
-        assert!(!parse_errors(&mut parser, source).is_empty(), "{source}");
+        assert_eq!(types, [tree_sitter_kind], "{source}");
     }
 }
 

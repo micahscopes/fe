@@ -5,9 +5,15 @@ use std::{fs, path::Path, process::Command};
 
 use common::{
     InputDb,
+    diagnostics::{CompleteDiagnostic, Severity},
+    ingot::Stage,
     stdlib::{HasBuiltinCore, HasBuiltinStd},
 };
-use driver::{DriverDataBase, generation::prepare_ingots, init_ingot};
+use driver::{
+    DriverDataBase,
+    generation::{GenerationError, prepare_ingots},
+    init_ingot,
+};
 use hir::hir_def::{HirIngot, ItemKind};
 use tempfile::tempdir;
 use url::Url;
@@ -17,6 +23,11 @@ const CLIENT: &str = "src/webidl_interface.fe";
 const SCHEMA: &str = "interface GPUDevice {\n    undefined destroy();\n    GPUBuffer createBuffer(GPUBufferDescriptor descriptor);\n};";
 const ADAPTER_SIGNATURE: &str =
     "fn createBuffer(self, _ descriptor: GPUBufferDescriptor) -> GPUBuffer";
+const PLACEMENT: &str = "pub mod gpu with (Bindings)";
+const USE_TRAIT: &str = "\n\nuse gpu::GPUDevice";
+const RENAMED_SIGNATURE: &str = "fn allocate(self, _ input: GPUBufferDescriptor) -> GPUBuffer";
+const TWO_PARAM_SIGNATURE: &str =
+    "fn createBuffer(self, _ descriptor: GPUBufferDescriptor, _ enabled: bool) -> GPUBuffer";
 const CALL_ARGS: &str = "GPUBufferDescriptor { size: 17 }";
 
 fn copy_example(dir: &Path) -> String {
@@ -93,6 +104,137 @@ fn load_example(dir: &Path) -> (DriverDataBase, Url) {
     let root = Url::from_directory_path(dir.canonicalize().unwrap()).unwrap();
     assert!(!init_ingot(&mut db, &root));
     (db, root)
+}
+
+fn ordinary_diagnostics(db: &mut DriverDataBase, root: &Url) -> Vec<CompleteDiagnostic> {
+    match prepare_ingots(db, std::slice::from_ref(root)) {
+        Ok(_) => {
+            let ingot = db.workspace().containing_ingot(db, root.clone()).unwrap();
+            hir::analysis::initialize_analysis_pass()
+                .run_on_module_tree(db, hir::lower::module_tree(db, ingot))
+                .into_iter()
+                .map(|diagnostic| db.complete_diagnostic(diagnostic.as_ref(), Stage::Prepared))
+                .collect()
+        }
+        Err(failure) => GenerationError::merged_errors([&failure])
+            .iter()
+            .flat_map(|failure| failure.complete_diagnostics(db))
+            .collect(),
+    }
+}
+
+type LabelKey<'a> = (bool, &'a str, Option<(usize, usize)>);
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct DiagnosticKey<'a> {
+    code: String,
+    message: &'a str,
+    labels: Vec<LabelKey<'a>>,
+    notes: &'a [String],
+}
+
+fn diagnostic_keys<'a>(
+    db: &DriverDataBase,
+    root: &Url,
+    source: &str,
+    diagnostics: &'a [CompleteDiagnostic],
+) -> Vec<DiagnosticKey<'a>> {
+    let suffix_start = source.find(USE_TRAIT).expect("shared authored suffix");
+    let url = root.join(CLIENT).unwrap();
+    let mut keys: Vec<_> = diagnostics
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic.severity, Severity::Error, "{diagnostic:?}");
+            let mut labels = Vec::new();
+            for label in &diagnostic.sub_diagnostics {
+                if !label.is_primary()
+                    && label.message == "module requested here"
+                    && label
+                        .span
+                        .as_ref()
+                        .is_some_and(|span| span.generation_request().is_some())
+                {
+                    continue;
+                }
+                let range = label.is_primary().then(|| {
+                    let span = label.span.as_ref().expect("primary label has a range");
+                    assert_eq!(span.file.url(db).unwrap(), url);
+                    let start = usize::from(span.range.start());
+                    let end = usize::from(span.range.end());
+                    assert!(
+                        start >= suffix_start && end <= source.len(),
+                        "{diagnostic:?}"
+                    );
+                    (start - suffix_start, end - suffix_start)
+                });
+                // A secondary definition label may refer to the writer's
+                // quote hole or to the authored signature in the twin.
+                labels.push((label.is_primary(), label.message.as_str(), range));
+            }
+            labels.sort_unstable();
+            DiagnosticKey {
+                code: diagnostic.error_code.to_string(),
+                message: &diagnostic.message,
+                labels,
+                notes: &diagnostic.notes,
+            }
+        })
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+fn assert_ordinary_diagnostics(
+    dir: &Path,
+    generated: &str,
+    trait_method: &str,
+    primary_sites: &[(&str, &str, &str)],
+) {
+    let authored_module = format!(
+        "pub mod gpu {{\n    use super::{{GPUBufferDescriptor, GPUBuffer}}\n\n    pub trait GPUDevice {{\n        fn destroy(self) -> ()\n        {trait_method}\n    }}\n}}"
+    );
+    let authored = replace_once(generated, PLACEMENT, &authored_module);
+    let (mut generated_db, generated_root) = load_example(dir);
+    let actual = ordinary_diagnostics(&mut generated_db, &generated_root);
+    fs::write(dir.join(CLIENT), &authored).unwrap();
+    let (mut authored_db, authored_root) = load_example(dir);
+    let expected = ordinary_diagnostics(&mut authored_db, &authored_root);
+    fs::write(dir.join(CLIENT), generated).unwrap();
+
+    let actual_keys = diagnostic_keys(&generated_db, &generated_root, generated, &actual);
+    let expected_keys = diagnostic_keys(&authored_db, &authored_root, &authored, &expected);
+    let report = generated_db.format_complete_diagnostics(&actual);
+    assert_eq!(
+        actual_keys,
+        expected_keys,
+        "generated diagnostics\n{report}\nauthored diagnostics\n{}",
+        authored_db.format_complete_diagnostics(&expected),
+    );
+
+    assert_eq!(actual.len(), primary_sites.len(), "{report}");
+    let suffix = &generated[generated.find(USE_TRAIT).unwrap()..];
+    for (code, prefix, syntax) in primary_sites {
+        let occurrence = format!("{prefix}{syntax}");
+        assert_eq!(suffix.matches(&occurrence).count(), 1, "{occurrence}");
+        let start = suffix.find(&occurrence).unwrap() + prefix.len();
+        let range = Some((start, start + syntax.len()));
+        assert_eq!(
+            actual_keys
+                .iter()
+                .filter(|key| {
+                    key.code == *code
+                        && key
+                            .labels
+                            .iter()
+                            .filter(|(primary, _, _)| *primary)
+                            .map(|(_, _, range)| *range)
+                            .eq([range])
+                })
+                .count(),
+            1,
+            "expected {code} on {occurrence}\n{report}",
+        );
+    }
 }
 
 fn assert_input_label(dir: &Path, headline: &str, schema: &str) {
@@ -193,6 +335,13 @@ fn webidl_generates_typed_methods() {
         ],
     );
 
+    assert_ordinary_diagnostics(
+        dir,
+        &wrong_argument,
+        ADAPTER_SIGNATURE,
+        &[("8-0000", "second.createBuffer(", "17 as u256")],
+    );
+
     let renamed_schema = SCHEMA
         .replace("createBuffer", "allocate")
         .replace("descriptor", "input");
@@ -205,13 +354,25 @@ fn webidl_generates_typed_methods() {
             "missing implementations: allocate",
         ],
     );
-    let renamed_adapter = replace_once(
+    assert_ordinary_diagnostics(
+        dir,
         &renamed,
-        ADAPTER_SIGNATURE,
-        "fn allocate(self, _ input: GPUBufferDescriptor) -> GPUBuffer",
+        RENAMED_SIGNATURE,
+        &[
+            ("2-0010", "second.", "createBuffer"),
+            ("6-0001", "impl ", "GPUDevice"),
+            ("6-0002", "impl GPUDevice for ", "Device"),
+        ],
     );
+    let renamed_adapter = replace_once(&renamed, ADAPTER_SIGNATURE, RENAMED_SIGNATURE);
     let renamed_adapter = replace_once(&renamed_adapter, "descriptor.size", "input.size");
     check_fails(dir, &renamed_adapter, &["no method named `createBuffer`"]);
+    assert_ordinary_diagnostics(
+        dir,
+        &renamed_adapter,
+        RENAMED_SIGNATURE,
+        &[("2-0010", "second.", "createBuffer")],
+    );
     let renamed_call = replace_once(&renamed_adapter, "second.createBuffer(", "second.allocate(");
     fs::write(dir.join(CLIENT), &renamed_call).unwrap();
     run_test(dir, "generated_gpu_device");
@@ -219,11 +380,7 @@ fn webidl_generates_typed_methods() {
 
     let two_param_schema = SCHEMA.replace("descriptor)", "descriptor, boolean enabled)");
     let two_params = replace_once(&original, SCHEMA, &two_param_schema);
-    let two_params = replace_once(
-        &two_params,
-        ADAPTER_SIGNATURE,
-        "fn createBuffer(self, _ descriptor: GPUBufferDescriptor, _ enabled: bool) -> GPUBuffer",
-    );
+    let two_params = replace_once(&two_params, ADAPTER_SIGNATURE, TWO_PARAM_SIGNATURE);
     let two_params = replace_once(
         &two_params,
         "GPUBuffer { size: descriptor.size }",
@@ -233,6 +390,12 @@ fn webidl_generates_typed_methods() {
         dir,
         &two_params,
         &["error[8-0023]: argument number mismatch"],
+    );
+    assert_ordinary_diagnostics(
+        dir,
+        &two_params,
+        TWO_PARAM_SIGNATURE,
+        &[("8-0023", "second.createBuffer", &format!("({CALL_ARGS})"))],
     );
     let two_args = replace_once(&two_params, CALL_ARGS, &format!("{CALL_ARGS}, true"));
     fs::write(dir.join(CLIENT), two_args).unwrap();
