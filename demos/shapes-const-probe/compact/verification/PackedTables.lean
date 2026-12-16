@@ -3,7 +3,7 @@ open Layer.Packed
 set_option maxHeartbeats 4000000
 
 namespace cached
--- WGSL SHA-256 9ac2118ed45d51cf47a2a118418b9768ae5421681cf5a6f12ac7cb97a8ec10bf
+-- WGSL SHA-256 6368a9139f13cd00e6587a6e1b892aa9eb6eff418dead907d5961f09d9df67d9
 def tree := bush 4
 def words : List Nat := [65535, 32769, 49155, 32772, 61455, 32784, 49200, 32832, 65535, 33024, 49920, 33792, 65280, 36864, 61440, 49152]
 theorem checked : check tree words = true := by decide +kernel
@@ -19,7 +19,7 @@ theorem correct (r k s t j : Nat) (hr : r < 2^(s+t)) (hk : k < 64) (hj : j ≤ 6
 end cached
 
 namespace cachedWin
--- WGSL SHA-256 46cba2db806b9c2795cfb5f0ca7b05364037ad9785862057437b0cea94de409c
+-- WGSL SHA-256 21bfbdda0a5f0b55a3d7a6e0c83cf752021200109da97d349bc6bd76a8aea10b
 def tree := bush 4
 def words : List Nat := [65535, 32769, 49155, 32772, 61455, 32784, 49200, 32832, 65535, 33024, 49920, 33792, 65280, 36864, 61440, 49152]
 theorem checked : check tree words = true := by decide +kernel
@@ -35,7 +35,7 @@ theorem correct (r k s t j : Nat) (hr : r < 2^(s+t)) (hk : k < 64) (hj : j ≤ 6
 end cachedWin
 
 namespace cachedL
--- WGSL SHA-256 4f25b6ddff70a223013b48af6866e0c29584409e44c4daea1aea472b4fe709a0
+-- WGSL SHA-256 5ab590be4e02b58fd9c44911fd0cdf5722387fb9b3975eed53e51d1c5d6837bb
 def tree := chain true 15
 def words : List Nat := [65535, 32769, 32771, 32775, 32783, 32799, 32831, 32895, 33023, 33279, 33791, 34815, 36863, 40959, 49151, 65535]
 theorem checked : check tree words = true := by decide +kernel
@@ -51,7 +51,7 @@ theorem correct (r k s t j : Nat) (hr : r < 2^(s+t)) (hk : k < 64) (hj : j ≤ 6
 end cachedL
 
 namespace cachedR
--- WGSL SHA-256 41a77c1956aae70c1c99206da4df82a06e0bbf665f8009ba96416aa29914484b
+-- WGSL SHA-256 df05c22ed23d5cb8f415225f9b66e7a89318a1fcd0a872b2dd2fcfc3269f6527
 def tree := chain false 15
 def words : List Nat := [65535, 65535, 65534, 65532, 65528, 65520, 65504, 65472, 65408, 65280, 65024, 64512, 63488, 61440, 57344, 49152]
 theorem checked : check tree words = true := by decide +kernel
@@ -67,7 +67,7 @@ theorem correct (r k s t j : Nat) (hr : r < 2^(s+t)) (hk : k < 64) (hj : j ≤ 6
 end cachedR
 
 namespace cached22
--- WGSL SHA-256 64c0392e9c698a4fd28f73a3a4af5b241bb639e7b8f486ae607c1cf58069fafa
+-- WGSL SHA-256 0411650578e7d04bd542aab3d9f08176372afd14e35a0d43d9e4b3fb50d23cfd
 def tree := Shape.join (bush 4) (chain false 5)
 def words : List Nat := [4194303, 2097153, 3145731, 2097156, 3932175, 2097168, 3145776, 2097216, 4178175, 2097408, 3146496, 2098176, 3936000, 2101248, 3158016, 2113536, 4194303, 4128768, 4063232, 3932160, 3670016, 3145728]
 theorem checked : check tree words = true := by decide +kernel

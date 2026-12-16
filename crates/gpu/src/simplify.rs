@@ -21,7 +21,90 @@ pub fn simplify_function_with(f: &mut Function, writers: &HashSet<FuncId>) {
     fold_literal_branches(&mut f.body);
     strip_tails(&mut f.body);
     flatten_blocks(&mut f.body);
+    prune_impossible_guards(&mut f.body);
     remove_dead_locals(f, writers);
+}
+
+// A checked subtraction in the true arm of x >= y can introduce
+// a second guard y > x. Recognize the contradiction even if lowering
+// copied the operands to fresh locals first. Stop at any other effect.
+fn stable_operand(e: &Expr) -> bool {
+    match e {
+        Expr::ConstU32(_) | Expr::ConstI32(_) => true,
+        Expr::Read(p) => p.path.iter().all(|s| matches!(s, Step::Field(_))),
+        _ => false,
+    }
+}
+
+fn prune_arm(cond: &Expr, arm: &mut Vec<Stmt>) {
+    let Expr::Binary(op, a, b) = cond else { return };
+    let (high, low) = match op {
+        BinOp::Ge => (a, b),
+        BinOp::Le => (b, a),
+        _ => return,
+    };
+    if !stable_operand(high) || !stable_operand(low) {
+        return;
+    }
+    for (i, stmt) in arm.iter().take(3).enumerate() {
+        match stmt {
+            Stmt::Assign {
+                place:
+                    Place {
+                        var: Var::Local(_),
+                        path,
+                    },
+                value,
+            } if path.is_empty() && stable_operand(value) => continue,
+            Stmt::If {
+                cond: Expr::Binary(test, x, y),
+                then,
+                els,
+            } if matches!(then.as_slice(), [Stmt::Fault(_)]) && els.is_empty() => {
+                let (mut larger, mut smaller) = match test {
+                    BinOp::Gt => (&**x, &**y),
+                    BinOp::Lt => (&**y, &**x),
+                    _ => return,
+                };
+                // Substitute backwards. A read with a projection on a
+                // copied aggregate cannot be replaced as a whole.
+                for copy in arm[..i].iter().rev() {
+                    let Stmt::Assign { place, value } = copy else {
+                        return;
+                    };
+                    for operand in [&mut larger, &mut smaller] {
+                        if let Expr::Read(p) = *operand
+                            && p.var == place.var
+                        {
+                            if !p.path.is_empty() {
+                                return;
+                            }
+                            *operand = value;
+                        }
+                    }
+                }
+                if larger == &**low && smaller == &**high {
+                    arm.remove(i);
+                }
+                return;
+            }
+            _ => return,
+        }
+    }
+}
+
+fn prune_impossible_guards(body: &mut [Stmt]) {
+    for stmt in body {
+        match stmt {
+            Stmt::If { cond, then, els } => {
+                prune_arm(cond, then);
+                prune_impossible_guards(then);
+                prune_impossible_guards(els);
+            }
+            Stmt::Block { body } | Stmt::Loop { body } => prune_impossible_guards(body),
+            _ => {}
+        }
+    }
 }
 
 // An If introduces neither a leave target nor a loop. Its selected arm can
@@ -312,7 +395,9 @@ fn drop_dead_assigns(body: &mut Vec<Stmt>, read: &[bool], writers: &HashSet<Func
                 changed |= drop_dead_assigns(then, read, writers);
                 changed |= drop_dead_assigns(els, read, writers);
             }
-            Stmt::Loop { body } | Stmt::Block { body } => changed |= drop_dead_assigns(body, read, writers),
+            Stmt::Loop { body } | Stmt::Block { body } => {
+                changed |= drop_dead_assigns(body, read, writers)
+            }
             _ => {}
         }
         body.push(s);
@@ -426,4 +511,49 @@ fn mark_written(body: &[Stmt], used: &mut [bool]) {
             _ => {}
         }
     }
+}
+
+#[test]
+fn guarded_subtraction_respects_operand_versions() {
+    let x = Expr::read(Place::local(0));
+    let y = Expr::read(Place::param(0).field(0));
+    let bin = |op, x, y| Expr::Binary(op, Box::new(x), Box::new(y));
+    let cond = bin(BinOp::Ge, x.clone(), y.clone());
+    let guard = |a, b| Stmt::If {
+        cond: bin(BinOp::Gt, a, b),
+        then: vec![Stmt::Fault(17)],
+        els: vec![],
+    };
+    let assign = |i, value| Stmt::Assign {
+        place: Place::local(i),
+        value,
+    };
+    let mut copies = vec![
+        assign(1, x.clone()),
+        assign(2, y.clone()),
+        guard(Expr::read(Place::local(2)), Expr::read(Place::local(1))),
+    ];
+    prune_arm(&cond, &mut copies);
+    assert_eq!(copies.len(), 2);
+    let mut direct = vec![guard(y.clone(), x.clone())];
+    prune_arm(&cond, &mut direct);
+    assert!(direct.is_empty());
+    for mut arm in [
+        vec![assign(0, Expr::ConstU32(0)), guard(y.clone(), x.clone())],
+        vec![guard(x.clone(), y.clone())],
+        vec![Stmt::Fault(1), guard(y.clone(), x.clone())],
+        vec![
+            assign(1, x.clone()),
+            assign(1, y.clone()),
+            guard(y.clone(), Expr::read(Place::local(1))),
+        ],
+    ] {
+        let original = arm.clone();
+        prune_arm(&cond, &mut arm);
+        assert_eq!(arm, original);
+    }
+    let indexed = Expr::read(Place::param(1).index(x.clone()));
+    let mut arm = vec![guard(y.clone(), indexed.clone())];
+    prune_arm(&bin(BinOp::Ge, indexed, y), &mut arm);
+    assert_eq!(arm.len(), 1);
 }
