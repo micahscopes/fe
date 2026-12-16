@@ -587,18 +587,31 @@ const fn legal_tiles(_ cover: u32, _ packed: u32, _ limit: u32) -> bool {
     depth == 22 && counts == 0 && limit >= 64
 }
 
-const fn placement<const N: usize>(_ finalists: [u32; 2], _ limit: u32, _ prices: [[u32; 3]; N]) -> [u32; 3] {
-    var best: [u32; 3] = [0; 3]
+// Return the first minimum among feasible offers. A zero price is
+// unavailable. Returning count keeps the fallback in the caller.
+const fn cheapest<F: Fn(usize) -> u32>(_ count: usize, _ price: F) -> usize uses F::E {
+    var best = count
+    var cost: u32 = 0
     var i: usize = 0
-    while i < N {
-        let row = prices[i]
-        if (row[0] == finalists[0] || row[0] == finalists[1]) && row[2] != 0
-            && legal_tiles(row[0], row[1], limit) && (best[2] == 0 || row[2] < best[2]) {
-            best = row
+    while i < count {
+        let candidate = price(i)
+        if candidate != 0 && (cost == 0 || candidate < cost) {
+            cost = candidate
+            best = i
         }
         i += 1
     }
-    if best[2] == 0 {
+    best
+}
+
+const fn placement<const N: usize>(_ finalists: [u32; 2], _ limit: u32, _ prices: [[u32; 3]; N]) -> [u32; 3] {
+    let index = cheapest(N, |i: usize| {
+        let row = prices[i]
+        if (row[0] == finalists[0] || row[0] == finalists[1]) && legal_tiles(row[0], row[1], limit) {
+            row[2]
+        } else { 0 }
+    })
+    if index == N {
         // No observations for either cover. Use one tile per exchange.
         var path = finalists[0]
         var packed: u32 = 0
@@ -609,7 +622,7 @@ const fn placement<const N: usize>(_ finalists: [u32; 2], _ limit: u32, _ prices
         assert(legal_tiles(finalists[0], packed, limit))
         return [finalists[0], packed, 0]
     }
-    best
+    prices[index]
 }
 
 // cross_report.py --train. Mirrored runs are held out.
@@ -640,18 +653,12 @@ const RTX22: u32 = PLACED22[0]
 // Bit zero permits extended products in exchange passes, bit one in
 // private passes. A missing observation never authorizes a substitution.
 const fn product_plan(_ placed: [u32; 3], _ available: u32, _ prices: [[u32; 4]; 4]) -> u32 {
-    var policy: u32 = 0
-    var cost: u32 = 0
-    var i: usize = 0
-    while i < 4 {
+    let index = cheapest(4, |i: usize| {
         let row = prices[i]
         if row[0] == placed[0] && row[1] == placed[1] && row[2] < 4
-            && (row[2] & available) == row[2] && row[3] != 0 && (cost == 0 || row[3] < cost) {
-            cost = row[3]
-            policy = row[2]
-        }
-        i += 1
-    }
+            && (row[2] & available) == row[2] { row[3] } else { 0 }
+    })
+    let policy: u32 = if index == 4 { 0 } else { prices[index][2] }
     var cover = placed[0]
     var mask: u32 = 0
     var bit: u32 = 1
