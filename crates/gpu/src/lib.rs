@@ -1,3 +1,5 @@
+//! Deprecated GPU code generator. See the crate README for the Sonatina migration.
+
 mod bounds;
 pub mod dispatch;
 pub mod dump;
