@@ -116,3 +116,51 @@ It establishes no claim about fault propagation, collective participation,
 GPU code generation, timing or the field implementation. The finite check
 uses propext. The value and separation proofs also use Classical.choice
 and Quot.sound.
+
+## Nested arithmetic and exchange
+
+Use Lean 4.35.0 and the same directory D as the subgroup check, with
+Layer.olean, Owners.olean and the just-generated OwnerPlan.lean in D.
+Run the following from the compact directory.
+
+```sh
+export LEAN_PATH="$D"
+lean --root=../nested -o "$D/Nested.olean" ../nested/Nested.lean
+lean -o "$D/Guard.olean" Guard.lean
+lean -o "$D/Square.olean" Square.lean
+lean -DwarningAsError=true -o "$D/Montgomery.olean" Montgomery.lean
+lean --root="$D" -DwarningAsError=true -o "$D/OwnerPlan.olean" "$D/OwnerPlan.lean"
+lean -DwarningAsError=true verification/WeightedTile.lean
+```
+
+Montgomery.lean models the two carry orders in ingots/wide32 and the
+BabyBear instance of Mont31 in ingots/structure/src/field32.fe. The
+word model uses natural numbers with explicit truncation. Nested.bounds
+covers the 16-bit partial products and carry sums. Guard.reducedProduct
+and Guard.addSub supply the separate word bounds. For a low word lo,
+correction proves that lo plus the low word of the Montgomery correction
+is exactly zero or 2^32 according to whether lo is zero. This justifies
+skipping the low product when only the carry is needed.
+
+Theorem bothProducts connects each provider to CyclicSquare.mont on
+all canonical residues. Theorem scaled_eq covers noncanonical input
+words and the fast path for a twiddle encoded as 268435454. Theorem
+cyclic composes the two word multiplications in normalized_square at
+depth 16 with the existing mathematical Fourier convolution theorem.
+The provider for each multiplication can vary independently by frequency.
+
+WeightedTile.lean uses the emitted schedule from OwnerPlan.lean.
+Theorem weightedTile permits independent provider choices for every
+operand at every logical butterfly. It proves agreement of the physical
+word replay with the global sum and difference of field products for the
+two seven-layer regions of the 4M plan. The twiddle table is arbitrary
+but shared between the two sides. This leaves table generation and
+indexing as separate obligations.
+
+The word functions are handwritten Lean models. The proof does not
+translate the Fe bodies or establish correctness of lowering, subgroup
+participation or fault propagation. The native Fe tests provider_law,
+scaled_word_law and forward_square_law exercise the corresponding client
+operations. Check the printed axioms for each theorem. The arithmetic
+substitution uses propext and Quot.sound. The combined results also
+use Classical.choice.
