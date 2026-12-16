@@ -424,6 +424,7 @@ async function compareSquare(b65536,cached4,square16,encoded,reverse=false,repea
 async function compareAssociations(shaders, reverse=false, repeats=30) {
     const names = ['b65536','l65536','r65536','zig65536','zag65536']
     if (shaders.fit65536) names.push('fit65536')
+    if (shaders.trained65536) names.push("trained65536")
     if (reverse) names.reverse()
     const programs = Object.fromEntries(names.map(name=>{
         if (!shaders[name]) throw Error('missing '+name)
@@ -431,4 +432,16 @@ async function compareAssociations(shaders, reverse=false, repeats=30) {
     }))
     const result = await check(programs,65536,repeats,false,true)
     return {...result, reverse}
+}
+
+// Train on eight structural shapes with independent inner associations.
+// Neither the bush nor the previously measured choices enter calibration.
+async function compareBlocks(shaders, reverse=false) {
+    const names = Array.from({length:8}, (_,i)=>'block'+i)
+    if (reverse) names.reverse()
+    const programs = Object.fromEntries(names.map(name=>{
+        if (!shaders[name]) throw Error('missing '+name)
+        return [name+'@s22222222',shaders[name]]
+    }))
+    return {...await check(programs,65536,24,false,true), reverse}
 }

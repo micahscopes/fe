@@ -217,6 +217,7 @@ fn digit_phases_match_division() {
     check_digits(ZIG_LARGE)
     check_digits(ZAG_LARGE)
     check_digits(FIT_LARGE)
+    check_digits(BLOCK_LARGE)
 }
 
 // Insert the low bits of a local index between the completed
@@ -1602,6 +1603,28 @@ const HYBRID: Selected = select_shape([0,1,5,2], 24, 4, [UNUSED; 4])
 const MIRROR: Selected = select_shape([0,2,5,1], 24, 4, [UNUSED; 4])
 const HYBRID_LAYERS: [Layer; 4] = HYBRID.layers
 static_assert(same_layers<4>(HYBRID.layers, ZIG) && same_layers<4>(MIRROR.layers, ZAG))
+// Calibration family. Reassociate within equal-sized blocks, keeping
+// their outer composition right-associated. The last block may be short.
+recursive type fn Blocks<H: * -> *, T: * -> *, const N: usize>() -> (* -> *) {
+    match N { 0 => T, _ => Comp<H, Blocks<H, T, {N-1}>> }
+}
+
+const BLOCKS: [[Layer; 16]; 8] = [
+    stages<Blocks<LPow<Pair, 3>, Pair, 5>, 16>(),
+    stages<Blocks<RPow<Pair, 3>, Pair, 5>, 16>(),
+    stages<RPow<LPow<Pair, 4>, 4>, 16>(),
+    stages<RPow<RPow<Pair, 4>, 4>, 16>(),
+    stages<Blocks<LPow<Pair, 5>, Pair, 3>, 16>(),
+    stages<Blocks<RPow<Pair, 5>, Pair, 3>, 16>(),
+    stages<Blocks<LPow<Pair, 6>, LPow<Pair, 4>, 2>, 16>(),
+    stages<Blocks<RPow<Pair, 6>, RPow<Pair, 4>, 2>, 16>(),
+]
+
+#[test]
+fn block_digits() {
+    for i in 0..8 { check_digits(BLOCKS[i]) }
+}
+
 const SEARCH65536: ShapeChoice<16> = choose_tree<16>(B65536, [0,1,5,2,0,1,5,2,0,1,5,2,0,1,5,2], [UNUSED; 16])
 static_assert(SEARCH65536.work == 638976)
 // RDNA 3 calibration from association_report.py. Relative picoseconds,
@@ -1615,6 +1638,15 @@ type FitSeven = Comp<RPow<Pair, 3>, RPow<Pair, 4>>
 type FitEleven = Comp<FitSeven, RPow<Pair, 4>>
 type FitTree = Comp<Comp<Pair, Pair>, Comp<Pair, Comp<Pair, Comp<Pair, FitEleven>>>>
 static_assert(same_layers<16>(FIT_LARGE, stages<FitTree, 16>()))
+// Independent block calibration. Each pair has one marginal price.
+const BLOCK_FIT: ShapeChoice<16> = priced_tree<16>(B65536,
+    [0,0,250,250,314,314,389,389,99,99,81,81,75,75,44,44], [UNUSED; 16], 24866688)
+const BLOCK_LARGE: [Layer; 16] = BLOCK_FIT.layers
+type TwoLeaves = Comp<Pair, Pair>
+type OpeningEight = Comp<TwoLeaves, RPow<Pair, 6>>
+type BlockTree = Comp<Comp<Comp<Comp<OpeningEight, TwoLeaves>, TwoLeaves>, TwoLeaves>, TwoLeaves>
+static_assert(BLOCK_FIT.work == 74185864)
+static_assert(same_layers<16>(BLOCK_LARGE, stages<BlockTree, 16>()))
 const ZIG_LARGE: [Layer; 16] = SEARCH65536.layers
 const ZAG_LARGE: [Layer; 16] = choose_tree<16>(B65536, [0,2,5,1,0,2,5,1,0,2,5,1,0,2,5,1], [UNUSED; 16]).layers
 type Reflected = Comp<Zag, Comp<Zag, Comp<Zag, Zag>>>
@@ -1720,6 +1752,22 @@ const fn private_stages(_ path: u32) -> Code<Item> {
     items
 }
 
+const fn calibration_entries() -> Code<Item> {
+    var entries = core::meta::empty<Item>()
+    var i: u32 = 0
+    while i < 8 {
+        var label = b"block0"
+        label[5] = (48 + i).downcast_truncate()
+        let index = stage_number(i)
+        let entry = stage_entry(ident_of(label), quote {
+            dispatch<16, { chain_tail<16>(BLOCKS[${index}]) }>(BLOCKS[${index}], ROOT65536, POLICY16, RTX16)
+        })
+        entries = append(entries, entry)
+        i += 1
+    }
+    entries
+}
+
 impl Generate for Family {
     const fn generate() -> Code<Item> {
         let bush = stage_entry(ident_of(b"b256"), quote { dispatch<8, { chain_tail<8>(B256) }>(B256, ROOT256, POLICY8, RTX16) })
@@ -1728,6 +1776,7 @@ impl Generate for Family {
         let big = stage_entry(ident_of(b"b65536"), quote { dispatch<16, { chain_tail<16>(B65536) }>(B65536, ROOT65536, POLICY16, RTX16) })
         let big_l = stage_entry(ident_of(b"l65536"), quote { dispatch<16, { chain_tail<16>(L65536) }>(L65536, ROOT65536, POLICY16, RTX16) })
         let big_r = stage_entry(ident_of(b"r65536"), quote { dispatch<16, { chain_tail<16>(R65536) }>(R65536, ROOT65536, POLICY16, RTX16) })
+        let trained = stage_entry(ident_of(b"trained65536"), quote { dispatch<16, { chain_tail<16>(BLOCK_LARGE) }>(BLOCK_LARGE, ROOT65536, POLICY16, RTX16) })
         let fit = stage_entry(ident_of(b"fit65536"), quote { dispatch<16, { chain_tail<16>(FIT_LARGE) }>(FIT_LARGE, ROOT65536, POLICY16, RTX16) })
         let zig = stage_entry(ident_of(b"zig65536"), quote { dispatch<16, { chain_tail<16>(ZIG_LARGE) }>(ZIG_LARGE, ROOT65536, POLICY16, RTX16) })
         let zag = stage_entry(ident_of(b"zag65536"), quote { dispatch<16, { chain_tail<16>(ZAG_LARGE) }>(ZAG_LARGE, ROOT65536, POLICY16, RTX16) })
@@ -1743,7 +1792,10 @@ impl Generate for Family {
                 execute_pass<22, { chain_tail<22>(MIXED22) }>(MIXED22, K::from_rep(ROOT22), header.load(0), header.load(1), at.global_x() as usize)
             }
         }
-        let transforms = append(append(append(bush, left), append(right, append(big, append(big_l, append(big_r, append(append(win, fit), append(zig, zag))))))), append(append(m18, m20), append(m22, append(shared, private_stages(RTX22)))))
+        let small = append(bush, append(left, right))
+        let measured = append(append(win, append(fit, trained)), append(zig, zag))
+        let large = append(append(big, append(big_l, big_r)), append(measured, calibration_entries()))
+        let transforms = append(append(small, large), append(append(m18, m20), append(m22, append(shared, private_stages(RTX22)))))
         let square: Code<Item> = quote {
             pub fn square16() uses (
                 at: Invocation, src: ReadBuffer<0, u32>, dst: mut WriteBuffer<1, u32>,

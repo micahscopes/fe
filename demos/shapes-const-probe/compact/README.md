@@ -140,6 +140,29 @@ The opening specialization saved about 25 µs in calibration. On the withheld hy
 
 The per-position model assigned zero marginal cost to passes two and three. On validation the selected tree spent 54.20 / 54.70 µs in pass two against 50.23 / 50.15 for bush. Its paired median total deficit was 4.39 / 4.03 µs. This is evidence against promoting the profile. A stronger model needs more independent training shapes at those positions.
 
+### Training with repeated blocks
+
+To vary the two underdetermined prices, compose blocks of three through six leaves on the right. Within each block choose left or right association. A short tail follows the same convention. Fe generates eight entries from the type-level shapes and checks each layer against the digit formula. The compiler projects the chosen constant row before shader emission. The GPU test rejects an entry that still carries all eight rows.
+
+Run the same exporter with the `association_blocks` test in addition to `compact_ntt`. Run `compareBlocks(shaders, reverse)` for each order with the eight WGSL strings keyed by block0 through block7. These are the only training inputs. For validation run `compareAssociations` in both orders with the six previous entries and trained65536. Replay the four JSON logs with the command below.
+
+```sh
+python3 association_report.py --blocks blocks.json blocks-reversed.json validation.json validation-reversed.json
+lean Association.lean
+```
+
+The report checks phase counts against explicit slots, derives the opening penalty and seven slopes, and independently reconstructs the optimum. The Fe static assertions check the whole layer witness against BlockTree. Lean checks that the tree attains 74,185,864 relative picoseconds and proves a lower bound for every association under this profile. The fitted constants are inputs to that proof. A different device or session can produce different prices.
+
+Slab Chromium AMD RDNA 3, fixed two-layer passes, 24 warm rounds per training shape and 30 per validation shape in each order. The paired median improvement over bush was 18.25 / 13.21 µs. The selected tree won 27 / 30 and 26 / 30 paired rounds. Its second pass still cost more than bush. The third and fifth passes accounted for most of the saving.
+
+| Withheld comparison | GPU µs | Span µs | Wall ms |
+|---|---|---|---|
+| Bush | 385.30 / 381.60 | 545.00 / 539.79 | 3.25 / 3.00 |
+| Previous fit | 385.20 / 383.04 | 544.48 / 536.75 | 3.15 / 3.00 |
+| Block fit | 367.15 / 366.73 | 525.83 / 524.04 | 3.20 / 3.00 |
+
+A replay with just these three entries and 60 warm rounds gave 368.35 / 368.47 µs for the block fit versus 387.35 / 384.60 for bush. All six prior validation shaders were byte-identical across sessions, yet the earlier bush medians were around 351 µs. Compare within a run. A separate interleaved check of the projection optimization alone gave mixed timing changes, including variation on an unchanged control. The smaller emitted programs are verified. The timing evidence supports neither a general compiler speedup nor a browser round-trip win. This experiment leaves the cooperative profile unchanged.
+
 The native basis test checks the phase relation, final coefficients and a distinguishing intermediate. The browser uses direct sums with the residual phase and compares every slot at each completed cut. The shader takes only the projected layer table and scalar schedule. CTFE work scores use u64 and stay on the host.
 
 ### Cooperative exchange experiment

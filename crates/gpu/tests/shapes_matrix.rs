@@ -412,7 +412,7 @@ fn check_cover(db: &DriverDataBase, url: &Url, repriced: bool) -> NativeChoice {
     } else {
         &[
             "b256", "l256", "r256", "b65536", "l65536", "r65536", "win65536", "mixed18", "mixed20",
-            "mixed22", "shared22", "square16", "zig65536", "zag65536", "fit65536",
+            "mixed22", "shared22", "square16", "zig65536", "zag65536", "fit65536", "trained65536",
         ]
     };
     let mut entries: Vec<_> = base.iter().map(|name| (name.to_string(), None)).collect();
@@ -639,6 +639,35 @@ fn compact_ntt_products() {
             std::fs::write(dir.join(format!("{name}.wgsl")), &wgsl).unwrap();
         }
         println!("{name} {} bytes, three verified products", wgsl.len());
+    }
+}
+
+#[test]
+fn association_blocks() {
+    let dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demos/shapes-const-probe/compact");
+    let url = Url::from_directory_path(dir.canonicalize().unwrap()).unwrap();
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Gpu);
+    assert!(!init_ingot(&mut db, &url));
+    driver::generation::prepare_ingots(&mut db, std::slice::from_ref(&url)).unwrap();
+    let ingot = db.workspace().containing_ingot(&db, url).unwrap();
+    let diags = db.run_on_ingot(ingot);
+    assert!(!diags.has_errors(&db), "{}", diags.format_diags(&db));
+    let mut unique = std::collections::BTreeSet::new();
+    for i in 0..8 {
+        let name = format!("block{i}");
+        let entry = find_func(&db, ingot.root_mod(&db), &name).unwrap();
+        let stage = lower_function(&db, entry).unwrap_or_else(|d| panic!("{name}: {d}"));
+        let (wgsl, _) = wgsl_roundtrip(&stage.module);
+        if let Some(dir) = common::out_dir() {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.wgsl")), &wgsl).unwrap();
+        }
+        assert!(!wgsl.contains("array<array<Layer"), "unfolded table in {name}");
+        assert!(unique.insert(wgsl), "duplicate shader for {name}");
     }
 }
 

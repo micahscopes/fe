@@ -11,7 +11,13 @@ def counts(shape, lanes=1, enumerate_slots=False):
     def visit(n, start=0):
         if n == 1:
             return []
-        if shape in ("zig", "zag"):
+        if shape.startswith("block"):
+            index = int(shape[5:])
+            width = 3 + index//2
+            # The final block may be short. A partial subtree inside
+            # a block keeps that block's inner association.
+            left = width if n > width else 1 if index % 2 else n-1
+        elif shape in ("zig", "zag"):
             left = 4 if n > 4 else {4: 1 if shape == "zig" else 3,
                                      3: 2 if shape == "zig" else 1, 2: 1}[n]
         else:
@@ -58,7 +64,7 @@ TEST = ("zig", "zag")
 NAMES = TRAIN + TEST
 
 
-def report(path, reverse, validate=False):
+def report(path, reverse, validate=False, trained=False):
     with open(path) as f:
         run = json.load(f)
     assert run["reverse"] is reverse and run["resident"] and run["n"] == 65536
@@ -66,6 +72,8 @@ def report(path, reverse, validate=False):
     rows = {}
     print("tree   GPU us   span us   wall ms   median pair times (us)")
     names = NAMES + ("fit",) if validate else NAMES
+    if trained:
+        names += ("trained",)
     assert len(run["samples"]) == 31 * len(names)
     elapsed = {}
     for shape in names:
@@ -81,9 +89,10 @@ def report(path, reverse, validate=False):
               "  ", *(f'{v:.2f}' for v in rows[shape]))
 
     if validate:
-        for shape in NAMES:
-            diff = [(a-b)/1000 for a,b in zip(elapsed["fit"], elapsed[shape])]
-            print(f'fit minus {shape} paired median {median(diff):+.2f} us, faster {sum(d < 0 for d in diff)}/30')
+        target = names[-1]
+        for shape in names[:-1]:
+            diff = [(a-b)/1000 for a,b in zip(elapsed[target], elapsed[shape])]
+            print(f'{target} minus {shape} paired median {median(diff):+.2f} us, faster {sum(d < 0 for d in diff)}/30')
         return run["vendor"], run["architecture"]
 
     # Withhold both hybrids. Estimate a common slope with one intercept per
@@ -117,16 +126,44 @@ def report(path, reverse, validate=False):
     return (run["vendor"], run["architecture"]), [penalty] + prices
 
 
+def calibrate_blocks(path, reverse):
+    with open(path) as f:
+        run = json.load(f)
+    assert run["reverse"] is reverse and run["resident"] and run["n"] == 65536
+    assert len(run["samples"]) == 200
+    rows = []
+    xs = []
+    for i in range(8):
+        shape = f"block{i}"
+        samples = [s for s in run["samples"] if s["name"] == shape+"@s22222222"]
+        assert [s["round"] for s in samples] == list(range(25))
+        assert all(s["index"] == s["round"] % 3 and len(s["passNs"]) == 8
+                   and sum(s["passNs"]) == s["ns"] <= s["spanNs"] for s in samples)
+        rows.append([median(v)/1000 for v in zip(*(s["passNs"] for s in samples[1:]))])
+        xs.append(counts(shape))
+    penalty = mean(row[0] for row in rows[1::2]) - mean(row[0] for row in rows[::2])
+    slopes = []
+    for j in range(1, 8):
+        x = [row[j] for row in xs]
+        y = [row[j] for row in rows]
+        slopes.append(sum((a-mean(x))*(b-mean(y)) for a,b in zip(x,y)) /
+                      sum((a-mean(x))**2 for a in x))
+    print("block medians us", [[round(t, 2) for t in r] for r in rows])
+    return (run["vendor"], run["architecture"]), [penalty] + slopes
+
+
 if __name__ == "__main__":
-    _, forward, backward, *checks = sys.argv
-    for shape in NAMES:
+    blocks = sys.argv[1] == "--blocks"
+    forward, backward, *checks = sys.argv[2 if blocks else 1:]
+    calibrate = calibrate_blocks if blocks else report
+    for shape in ([f"block{i}" for i in range(8)] if blocks else NAMES):
         for width in (1, 32, 64):
             assert counts(shape, width) == counts(shape, width, enumerate_slots=True)
-    device, a = report(forward, False)
-    other, b = report(backward, True)
+    device, a = calibrate(forward, False)
+    other, b = calibrate(backward, True)
     assert device == other
 
-    rates = [max(0, round(mean(pair)*1e6)) for pair in zip(a, b)]
+    rates = [max(0, round(round(mean(pair)*1e6, 6))) for pair in zip(a, b)]
     print("opening penalty ps", rates[0], "prices ps", [0, 0]+[p for p in rates[1:] for _ in range(2)])
 
     @cache
@@ -145,5 +182,5 @@ if __name__ == "__main__":
     if checks:
         fwd, rev = checks
         for order, path in enumerate((fwd, rev)):
-            observed = report(path, bool(order), validate=True)
+            observed = report(path, bool(order), validate=True, trained=blocks)
             assert observed == device
