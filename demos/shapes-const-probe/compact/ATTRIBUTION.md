@@ -602,3 +602,30 @@ convolution law for all pairs of vectors over Fin 2013265921 with
 inversion with normalization and reversal between the two transforms.
 The Fe and browser tests exercise the instantiated identity. Relating
 the direct Lean sum to the generated shader remains separate work.
+
+### Isolating workgroup barriers and scratch layout
+
+Use `python3 barrier_probe.py DIR OUT MODE` with separate directories
+for fenced, double, stripe and xor. These are diagnostic rewrites of
+the two placed-4 shaders in the selected five-pass export. Run
+`resident DIR native poll placed-auto` on the RTX 5090 for each row
+in a series, then reverse the order. Every run verified all 4194304
+dense results before timing. GPU medians exclude warmup and pool 20
+samples per row.
+
+| Series | Scratch layout | Barriers per cooperative pass | µs |
+|---|---|---:|---:|
+| A | Original | 14 | 266.560 |
+| A | Alternating pages, separate phase fault slots (fenced) | 14 | 277.808 |
+| A | Same, omit second barrier (double) | 7 | 276.784 |
+| B | Original | 14 | 266.336 |
+| B | Tile in low bits (stripe) | 14 | 266.512 |
+| B | Same with slot XOR (xor) | 14 | 272.288 |
+
+The next phase's first barrier protects the previous reads before
+the same page is reused. The last phase has no later reuse. The
+extra storage and changed fault bookkeeping together cost more than
+the observed saving from removing the barriers. Neither remapping
+improved the complete transform. This leaves the cost of avoiding
+shared exchanges altogether open. No fault-equivalence claim on
+invalid inputs is made and none of the variants ship.
