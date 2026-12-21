@@ -2510,11 +2510,25 @@ fn select_inherent_const_candidate<'db>(
             let constraints = collect_constraints(db, impl_.into())
                 .instantiate(db, &fresh_args)
                 .fold_with(db, &mut table);
+            let discard_trait = crate::analysis::ty::corelib::resolve_core_trait(
+                db,
+                impl_.scope(),
+                &["marker", "Discard"],
+            );
             let satisfied = constraints.list(db).iter().all(|&constraint| {
-                matches!(
-                    is_goal_satisfiable(db, solve_cx, constraint),
-                    GoalSatisfiability::Satisfied(_) | GoalSatisfiability::ContainsInvalid
-                )
+                match is_goal_satisfiable(db, solve_cx, constraint) {
+                    GoalSatisfiability::Satisfied(_) | GoalSatisfiability::ContainsInvalid => true,
+                    GoalSatisfiability::NeedsConfirmation {
+                        completion:
+                            crate::analysis::ty::trait_resolution::TraitSolveCompletion::UndecidedProjection,
+                        ..
+                    } if Some(constraint.def(db)) == discard_trait
+                        && constraint.self_ty(db).is_ty_var(db) =>
+                    {
+                        true
+                    }
+                    _ => false,
+                }
             });
             if satisfied {
                 return Some(impl_);

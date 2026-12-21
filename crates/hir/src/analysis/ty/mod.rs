@@ -46,6 +46,7 @@ pub mod msg_selector;
 
 pub mod decision_tree;
 pub mod diagnostics;
+pub(crate) mod discard;
 pub mod drop_glue;
 pub(crate) mod family_fault;
 pub mod fold;
@@ -116,6 +117,35 @@ pub fn ty_is_copy<'db>(
     }
 
     ty_is_copy_query(db, scope, ty, assumptions)
+}
+
+/// Whether `ty` implements `core::marker::Discard` in `(scope, assumptions)`.
+pub fn ty_is_discard<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    ty: TyId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> bool {
+    let ty = normalize::normalize_ty(db, ty, scope, assumptions);
+    if ty.is_view(db)
+        || ty.as_capability(db).is_some()
+        || ty == TyId::unit(db)
+        || ty.is_bool(db)
+        || ty.is_integral(db)
+        || ty.is_string(db)
+        || ty.as_ptr(db).is_some()
+    {
+        return true;
+    }
+    let Some(discard) = corelib::resolve_core_trait(db, scope, &["marker", "Discard"]) else {
+        return true;
+    };
+    let inst = trait_def::TraitInstId::new_simple(db, discard, vec![ty]);
+    goal_holds(
+        db,
+        TraitSolveCx::new(db, scope).with_assumptions(assumptions),
+        inst,
+    )
 }
 
 /// Whether a view parameter takes a value of `ty` by copy, a *snapshot*: a

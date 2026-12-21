@@ -2141,6 +2141,16 @@ pub enum ImplDiag<'db> {
         ty: TyId<'db>,
     },
 
+    DropOnLinear {
+        primary: DynLazySpan<'db>,
+        ty: TyId<'db>,
+    },
+
+    CopyOnLinear {
+        primary: DynLazySpan<'db>,
+        ty: TyId<'db>,
+    },
+
     /// An effect row whose components, expanded through the rows they name,
     /// come back to it.
     CyclicEffectRow {
@@ -2186,6 +2196,8 @@ impl ImplDiag<'_> {
             Self::DropImplNotGeneric { .. } => 37,
             Self::DropStricterBound { .. } => 38,
             Self::DropOnCopy { .. } => 39,
+            Self::DropOnLinear { .. } => 41,
+            Self::CopyOnLinear { .. } => 42,
             Self::DropEffects { .. } => 40,
             Self::CyclicEffectRow { .. } => 34,
             Self::MethodMaybeMutMismatch { .. } => 35,

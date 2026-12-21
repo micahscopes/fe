@@ -710,6 +710,14 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                     let field_ty = project_pattern_child_source_ty(self.db, ty, step);
                     self.bind_validated_pattern_place(field_pat, component, provider, field_ty);
                 }
+                if matches!(ctor, ConstructorKind::Type(_))
+                    && let Some(adt) = ty.adt_def(self.db)
+                    && adt.adt_ref(self.db).is_linear(self.db)
+                    && !self.adt_fields_may_be_linear(ty)
+                    && !self.validated_pat_has_access_binding(pat)
+                {
+                    self.discharge_linear_place(place, ty);
+                }
             }
             ValidatedPatKind::Or(pats) => {
                 if let Some(first) = pats.first() {
@@ -721,6 +729,25 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
 
     /// Binds `pat` to the component `place`: its access for a `ref` or `mut`
     /// binding, or its value.
+    fn validated_pat_has_access_binding(&self, pat: ValidatedPatId) -> bool {
+        let store = self.typed_body.pattern_store();
+        match store.node(pat).kind() {
+            ValidatedPatKind::Wildcard {
+                binding: Some(binding),
+            } => matches!(
+                self.typed_body.pat_binding_mode(binding.representative_pat),
+                Some(PatBindingMode::Access { .. })
+            ),
+            ValidatedPatKind::Wildcard { binding: None } => false,
+            ValidatedPatKind::Constructor { fields, .. } => fields
+                .iter()
+                .any(|&field| self.validated_pat_has_access_binding(field)),
+            ValidatedPatKind::Or(pats) => pats
+                .iter()
+                .any(|&inner| self.validated_pat_has_access_binding(inner)),
+        }
+    }
+
     fn bind_place_component(
         &mut self,
         pat: PatId,

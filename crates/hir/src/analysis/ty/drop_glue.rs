@@ -10,7 +10,7 @@ use super::{
     trait_lower::lower_impl_trait,
     trait_resolution::PredicateListId,
     ty_def::{PrimTy, ShapeCon, TyBase, TyData, TyId},
-    ty_is_copy,
+    ty_is_copy, ty_is_discard,
 };
 use crate::{
     analysis::HirAnalysisDb,
@@ -161,6 +161,163 @@ pub fn ty_destructor_status<'db>(
     };
     if status == DestructorStatus::Unresolved && ty_is_copy(db, scope, ty, assumptions) {
         DestructorStatus::Trivial
+    } else {
+        status
+    }
+}
+
+/// Whether a value of a type may be implicitly discarded (dropped at scope
+/// exit, overwrite, or unused expression position), orthogonal to
+/// [`DestructorStatus`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum DiscardStatus {
+    /// Values of this type may be implicitly discarded (trivially or via `Drop`).
+    Discardable,
+    /// Whether this type implements `Discard` cannot yet be proved under the
+    /// current assumptions (for example a `T: ?Discard` type parameter or an
+    /// unknown-length array of a linear element).
+    Unresolved,
+    /// Values of this type are proved linear and must be explicitly consumed.
+    Linear,
+}
+
+impl DiscardStatus {
+    pub fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Linear, _) | (_, Self::Linear) => Self::Linear,
+            (Self::Unresolved, _) | (_, Self::Unresolved) => Self::Unresolved,
+            (Self::Discardable, Self::Discardable) => Self::Discardable,
+        }
+    }
+
+    pub fn may_be_linear(self) -> bool {
+        self != Self::Discardable
+    }
+}
+
+fn ty_discard_status_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: ScopeId<'db>,
+    _: PredicateListId<'db>,
+    _: TyId<'db>,
+) -> DiscardStatus {
+    DiscardStatus::Discardable
+}
+
+fn ty_discard_status_list<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    tys: &[TyId<'db>],
+) -> DiscardStatus {
+    let mut status = DiscardStatus::Discardable;
+    for &ty in tys {
+        status = status.combine(ty_discard_status(db, scope, assumptions, ty));
+        if status == DiscardStatus::Linear {
+            return DiscardStatus::Linear;
+        }
+    }
+    status
+}
+
+/// Proves whether values of `ty` may be implicitly discarded in
+/// `(scope, assumptions)`.
+#[salsa::tracked(returns(copy), cycle_initial = ty_discard_status_cycle_initial)]
+pub fn ty_discard_status<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    ty: TyId<'db>,
+) -> DiscardStatus {
+    if ty.is_view(db) || ty.as_capability(db).is_some() {
+        return DiscardStatus::Discardable;
+    }
+
+    let status = match ty.base_ty(db).data(db) {
+        TyData::TyBase(TyBase::Adt(adt)) => {
+            if adt.adt_ref(db).is_linear(db) {
+                DiscardStatus::Linear
+            } else if adt_drop_impl(db, adt.adt_ref(db)).is_some() {
+                DiscardStatus::Discardable
+            } else {
+                let args = ty.generic_args(db);
+                let mut status = DiscardStatus::Discardable;
+                'fields: for variant in adt.fields(db) {
+                    for field in variant.iter_types(db) {
+                        status = status.combine(ty_discard_status(
+                            db,
+                            scope,
+                            assumptions,
+                            field.instantiate(db, args),
+                        ));
+                        if status == DiscardStatus::Linear {
+                            break 'fields;
+                        }
+                    }
+                }
+                status
+            }
+        }
+        TyData::TyBase(TyBase::Prim(PrimTy::Array)) => {
+            if let Some(&elem) = ty.generic_args(db).first() {
+                let elem_status = ty_discard_status(db, scope, assumptions, elem);
+                if elem_status == DiscardStatus::Discardable {
+                    DiscardStatus::Discardable
+                } else {
+                    let len = ty.array_len(db).or_else(|| {
+                        let &len_ty = ty.generic_args(db).get(1)?;
+                        let norm_len =
+                            normalize_ty_preserving_validity(db, len_ty, scope, assumptions);
+                        let TyData::ConstTy(const_ty) = norm_len.data(db) else {
+                            return None;
+                        };
+                        const_ty.integer_value(db)?.to_usize()
+                    });
+                    match len {
+                        Some(0) => DiscardStatus::Discardable,
+                        Some(_) => elem_status,
+                        None => DiscardStatus::Unresolved,
+                    }
+                }
+            } else {
+                DiscardStatus::Discardable
+            }
+        }
+        TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_))) => {
+            ty_discard_status_list(db, scope, assumptions, ty.generic_args(db))
+        }
+        TyData::TyBase(TyBase::Closure(closure)) => {
+            ty_discard_status_list(db, scope, assumptions, closure.captures(db))
+        }
+        TyData::TyBase(
+            TyBase::Prim(_) | TyBase::Contract(_) | TyBase::Func(_) | TyBase::TraitFamily(_),
+        ) => DiscardStatus::Discardable,
+        TyData::TyBase(TyBase::Shape(ShapeCon::Value)) => {
+            let star_args: Vec<_> = ty
+                .generic_args(db)
+                .iter()
+                .copied()
+                .filter(|arg| matches!(arg.kind(db), crate::analysis::ty::ty_def::Kind::Star))
+                .collect();
+            ty_discard_status_list(db, scope, assumptions, &star_args)
+        }
+        TyData::TyBase(TyBase::Shape(_)) => DiscardStatus::Discardable,
+        TyData::AssocTy(_) | TyData::QualifiedTy(_) => {
+            let normalized = normalize_ty_preserving_validity(db, ty, scope, assumptions);
+            if normalized != ty {
+                ty_discard_status(db, scope, assumptions, normalized)
+            } else {
+                DiscardStatus::Unresolved
+            }
+        }
+        TyData::TyVar(_) | TyData::TyParam(_) => DiscardStatus::Unresolved,
+        TyData::TyApp(..) | TyData::ConstTy(_) | TyData::Never | TyData::Invalid(_) => {
+            DiscardStatus::Discardable
+        }
+    };
+    if status == DiscardStatus::Unresolved && ty_is_discard(db, scope, ty, assumptions) {
+        DiscardStatus::Discardable
     } else {
         status
     }

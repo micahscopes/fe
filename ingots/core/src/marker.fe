@@ -5,7 +5,14 @@
 // parameter). Values of non-`Copy` types are moved (consumed) implicitly when
 // used in an owned context.
 
-pub trait Copy {}
+/// A type whose values may be implicitly discarded (dropped at scope exit,
+/// overwrite, or unused expression position, either trivially or via `Drop`).
+/// The compiler implements this trait structurally for all non-`#[linear]`
+/// types whose fields are `Discard`, and for types with an explicit `Drop`
+/// implementation; it cannot be implemented manually.
+pub trait Discard {}
+
+pub trait Copy: Discard {}
 
 /// A `Copy` type a view parameter takes by copy, a *snapshot*: a scalar or a
 /// handle, such as `Address` or `CallData`, whose copy is all a

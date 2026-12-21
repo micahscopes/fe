@@ -193,6 +193,7 @@ impl DiagnosticVoucher for SemanticDiagnostic<'_> {
             SemanticDiagnosticKind::InstanceLimit => 16,
             SemanticDiagnosticKind::ConstDestructor => 17,
             SemanticDiagnosticKind::UnencodablePanic => 18,
+            SemanticDiagnosticKind::LinearValueDropped => 19,
         };
         let severity = match self.kind {
             SemanticDiagnosticKind::DiscardedWrites => Severity::Warning,
@@ -249,6 +250,7 @@ impl SemanticDiagnosticKind {
             Self::InstanceLimit => format!("instantiation limit exceeded in `{item}`"),
             Self::ConstDestructor => format!("compile-time destructor in `{item}`"),
             Self::UnencodablePanic => format!("panic value without revert data in `{item}`"),
+            Self::LinearValueDropped => format!("linear value discarded in `{item}`"),
         }
     }
 }
@@ -437,4 +439,7 @@ pub enum SemanticDiagnosticKind {
     /// A call reaching `panic_with_value` with a type that has no Sol encoding,
     /// on a target where that encoding is the panic's revert data.
     UnencodablePanic,
+    /// A reachable normal drop site discarding a linear (non-`Discard`) value
+    /// that was not consumed on every path.
+    LinearValueDropped,
 }

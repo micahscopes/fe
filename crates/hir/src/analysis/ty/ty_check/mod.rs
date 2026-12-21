@@ -2556,6 +2556,58 @@ impl<'db> TyChecker<'db> {
                     .trait_bound()
                     .into(),
             },
+            PredicateSource::ImplicitDiscard { owner, param_idx } => match owner {
+                GenericParamOwner::Func(func) => func
+                    .span()
+                    .generic_params()
+                    .param(param_idx)
+                    .into_type_param()
+                    .name()
+                    .into(),
+                GenericParamOwner::Struct(struct_) => struct_
+                    .span()
+                    .generic_params()
+                    .param(param_idx)
+                    .into_type_param()
+                    .name()
+                    .into(),
+                GenericParamOwner::Enum(enum_) => enum_
+                    .span()
+                    .generic_params()
+                    .param(param_idx)
+                    .into_type_param()
+                    .name()
+                    .into(),
+                GenericParamOwner::TypeAlias(type_alias) => type_alias
+                    .span()
+                    .generic_params()
+                    .param(param_idx)
+                    .into_type_param()
+                    .name()
+                    .into(),
+                GenericParamOwner::Impl(impl_) => impl_
+                    .span()
+                    .generic_params()
+                    .param(param_idx)
+                    .into_type_param()
+                    .name()
+                    .into(),
+                GenericParamOwner::Trait(trait_) => trait_
+                    .span()
+                    .generic_params()
+                    .param(param_idx)
+                    .into_type_param()
+                    .name()
+                    .into(),
+                GenericParamOwner::ImplTrait(impl_trait) => impl_trait
+                    .span()
+                    .generic_params()
+                    .param(param_idx)
+                    .into_type_param()
+                    .name()
+                    .into(),
+            },
+            PredicateSource::ImplicitTraitSelfDiscard(trait_) => trait_.span().name().into(),
             PredicateSource::WherePredicateBound {
                 owner,
                 pred_idx,

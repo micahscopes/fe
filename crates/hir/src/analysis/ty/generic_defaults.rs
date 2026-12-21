@@ -1172,7 +1172,7 @@ where
         // depend on them.
         assert_eq!(
             const_body_assumptions(&db, value.scope()).pretty_print(&db),
-            "{T: Earlier, T: Tag<const K: usize>, T: Tag<(const K: usize + 1)>, T: Tag<T::C>, T: Width}",
+            "{T: Earlier, T: Tag<const K: usize>, T: Tag<(const K: usize + 1)>, T: Tag<T::C>, T: Width, T: Discard, T::Item: Discard}",
         );
     }
 

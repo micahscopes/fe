@@ -954,7 +954,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         // has one owner: the tests read it and the bindings move its parts
         // out. A value has no `ref` or `mut` binding to borrow it.
         let ty = self.locals[value.index()].ty;
-        if self.needs_destroying(ty) {
+        if self.needs_destroying(ty) || self.may_be_linear(ty) {
             let local = self.alloc_temp(ty);
             self.push_stmt(
                 SemOrigin::Expr(expr),

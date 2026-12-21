@@ -1,14 +1,16 @@
 use ingot::Default
 use ingot::Fn
+use ingot::FnOnce
 use ingot::Functor
 use ingot::Applicative
 use ingot::Monad
 use ingot::Option
+use ingot::marker::Discard
 use ingot::panic
 use ingot::panic_unwrap_err
 
 #[must_use]
-pub enum Result<E, T> {
+pub enum Result<E: ?Discard, T: ?Discard> {
     Ok(T),
     Err(E),
 }
@@ -17,7 +19,7 @@ impl<E, T> ingot::marker::Copy for Result<E, T>
     where E: ingot::marker::Copy, T: ingot::marker::Copy
 {}
 
-impl<E, T> Result<E, T> {
+impl<E: ?Discard, T: ?Discard> Result<E, T> {
     pub fn is_ok(self) -> bool {
         match self {
             Self::Ok(_) => true
@@ -29,14 +31,18 @@ impl<E, T> Result<E, T> {
         !self.is_ok()
     }
 
-    pub fn ok(own self) -> Option<T> {
+    pub fn ok(own self) -> Option<T>
+        where E: Discard
+    {
         match self {
             Self::Ok(value) => Option::Some(value)
             Self::Err(_) => Option::None
         }
     }
 
-    pub fn err(own self) -> Option<E> {
+    pub fn err(own self) -> Option<E>
+        where T: Discard
+    {
         match self {
             Self::Err(error) => Option::Some(error)
             Self::Ok(_) => Option::None
@@ -57,35 +63,37 @@ impl<E, T> Result<E, T> {
         }
     }
 
-    pub fn unwrap_or(own self, default: own T) -> T {
+    pub fn unwrap_or(own self, default: own T) -> T
+        where E: Discard, T: Discard
+    {
         match self {
             Self::Ok(value) => value
             Self::Err(_) => default
         }
     }
 
-    pub fn map<U, F: Fn(own T) -> U>(own self, _ func: F) -> Result<E, U> uses F::E {
+    pub fn map<U: ?Discard, F: FnOnce(own T) -> U>(own self, _ func: own F) -> Result<E, U> uses F::E {
         match self {
             Self::Ok(value) => Result::Ok(func(value))
             Self::Err(error) => Result::Err(error)
         }
     }
 
-    pub fn map_err<FError, F: Fn(own E) -> FError>(own self, _ func: F) -> Result<FError, T> uses F::E {
+    pub fn map_err<FError: ?Discard, F: FnOnce(own E) -> FError>(own self, _ func: own F) -> Result<FError, T> uses F::E {
         match self {
             Self::Ok(value) => Result::Ok(value)
             Self::Err(error) => Result::Err(func(error))
         }
     }
 
-    pub fn and_then<U, F: Fn(own T) -> Result<E, U>>(own self, _ func: F) -> Result<E, U> uses F::E {
+    pub fn and_then<U: ?Discard, F: FnOnce(own T) -> Result<E, U>>(own self, _ func: own F) -> Result<E, U> uses F::E {
         match self {
             Self::Ok(value) => func(value)
             Self::Err(error) => Result::Err(error)
         }
     }
 
-    pub fn or_else<E2, F: Fn(own E) -> Result<E2, T>>(own self, _ func: F) -> Result<E2, T> uses F::E {
+    pub fn or_else<E2: ?Discard, F: FnOnce(own E) -> Result<E2, T>>(own self, _ func: own F) -> Result<E2, T> uses F::E {
         match self {
             Self::Ok(value) => Result::Ok(value)
             Self::Err(error) => func(error)
@@ -93,7 +101,7 @@ impl<E, T> Result<E, T> {
     }
 }
 
-impl<E, T> Result<E, T> where T: Default {
+impl<E, T: ?Discard> Result<E, T> where T: Default {
     pub fn unwrap_or_default(own self) -> T {
         match self {
             Self::Ok(value) => value
@@ -102,7 +110,7 @@ impl<E, T> Result<E, T> where T: Default {
     }
 }
 
-impl<E, T> Default for Result<E, T> where T: Default {
+impl<E: ?Discard, T: ?Discard> Default for Result<E, T> where T: Default {
     fn default() -> Self {
         Result::Ok(T::default())
     }

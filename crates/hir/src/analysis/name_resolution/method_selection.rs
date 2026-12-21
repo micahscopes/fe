@@ -141,7 +141,10 @@ pub(crate) fn select_callable_value_method<'db>(
         )
     };
     match select("call") {
-        Err(MethodSelectionError::NotFound) => select("call_mut"),
+        Err(MethodSelectionError::NotFound) => match select("call_mut") {
+            Err(MethodSelectionError::NotFound) => select("call_once"),
+            selected => selected,
+        },
         selected => selected,
     }
 }

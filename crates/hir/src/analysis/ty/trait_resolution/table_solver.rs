@@ -37,6 +37,7 @@ use crate::analysis::{
             ConstTyData, ConstTyId, abstract_const_ty_from_assoc_const_use,
             const_ty_or_abstract_from_assoc_const_use,
         },
+        discard::discard_implementor,
         fold::{TyFoldable, TyFolder},
         normalize::PROJECTION_WORK_LIMIT,
         shape::Shape,
@@ -964,6 +965,9 @@ enum Clause<'db> {
     /// The compiler's `Clearable` implementation for the goal's self type
     /// (`ty::clearable`), proved through its component types.
     Clearable,
+    /// The compiler's `Discard` implementation for the goal's self type
+    /// (`ty::discard`), proved through its component types.
+    Discard,
     /// The compiler's structural `Copy` implementation for a callable value
     /// (`ty::closure`), proved through each capture's type.
     CallableCopy,
@@ -2707,6 +2711,19 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 if clearable_implementor(self.db, structural_goal).is_some() {
                     clauses.push(Clause::Clearable);
                 }
+                let is_discard_ty_var = structural_goal.self_ty(self.db).is_ty_var(self.db)
+                    && crate::analysis::ty::corelib::resolve_core_trait(
+                        self.db,
+                        structural_goal.def(self.db).scope(),
+                        &["marker", "Discard"],
+                    ) == Some(structural_goal.def(self.db));
+                if is_discard_ty_var {
+                    clauses.push(Clause::Discard);
+                    return Ok(CallbackOutcome::Continue(clauses));
+                }
+                if discard_implementor(self.db, structural_goal).is_some() {
+                    clauses.push(Clause::Discard);
+                }
                 if callable_copy_implementor(self.db, structural_goal).is_some() {
                     clauses.push(Clause::CallableCopy);
                 }
@@ -2977,11 +2994,19 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                             vec![(assumption, structural_goal)],
                         ))
                     }
-                    Clause::Clearable | Clause::CallableCopy => {
-                        let implementor = if matches!(clause, Clause::Clearable) {
-                            clearable_implementor(self.db, structural_goal)
-                        } else {
-                            callable_copy_implementor(self.db, structural_goal)
+                    Clause::Clearable | Clause::Discard | Clause::CallableCopy => {
+                        if matches!(clause, Clause::Discard)
+                            && structural_goal.self_ty(self.db).is_ty_var(self.db)
+                        {
+                            return Ok(self.answer_trait_undecided(key, &mut table, query.goal));
+                        }
+                        let implementor = match clause {
+                            Clause::Clearable => clearable_implementor(self.db, structural_goal),
+                            Clause::Discard => discard_implementor(self.db, structural_goal),
+                            Clause::CallableCopy => {
+                                callable_copy_implementor(self.db, structural_goal)
+                            }
+                            _ => unreachable!(),
                         };
                         let Some((selected_impl, remaining_goals)) = implementor else {
                             return Ok(Transition::Reject);
@@ -3182,6 +3207,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     | Clause::Assumption(_)
                     | Clause::Callable
                     | Clause::Clearable
+                    | Clause::Discard
                     | Clause::CallableCopy
                     | Clause::SolCodec
                     | Clause::NormalizeEitherSide(_) => unreachable!(),
@@ -3654,7 +3680,15 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 if table.unify(pending_folded, solution_folded).is_err() {
                     return Ok(Transition::Reject);
                 }
-                let force_binds_query_var = force_binds_query_var || is_undecided;
+                let is_discard_var_subgoal = is_undecided
+                    && pending_folded.self_ty(self.db).is_ty_var(self.db)
+                    && crate::analysis::ty::corelib::resolve_core_trait(
+                        self.db,
+                        pending_folded.def(self.db).scope(),
+                        &["marker", "Discard"],
+                    ) == Some(pending_folded.def(self.db));
+                let force_binds_query_var =
+                    force_binds_query_var || (is_undecided && !is_discard_var_subgoal);
                 let header_answer = if force_binds_query_var {
                     None
                 } else {

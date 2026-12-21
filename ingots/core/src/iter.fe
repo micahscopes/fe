@@ -1,5 +1,5 @@
 use ingot::option::Option
-use ingot::marker::Copy
+use ingot::marker::{Copy, Discard}
 use ingot::ops::{WrappingAdd, WrappingSub}
 use ingot::ptr::{MemArray, MemSlice, MemVec}
 use ingot::{assert, panic_code}
@@ -367,7 +367,7 @@ pub trait Producer {
     uses E
     type Base: Collection
     type State: Copy
-    type Out
+    type Out: ?Discard
 
     /// The first state; one that names no element if there are none.
     fn start(self, _ base: Self::Base) -> Self::State uses (Self::Base::E, E)

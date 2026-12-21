@@ -18,16 +18,17 @@
 //! cannot be moved out of one.
 
 use ingot::Default
+use ingot::marker::Discard
 
 /// Moves `value` into `dest` and returns the value `dest` held.
-pub fn replace<T>(_ dest: mut T, _ value: own T) -> T {
+pub fn replace<T: ?Discard>(_ dest: mut T, _ value: own T) -> T {
     let old = dest
     dest = value
     old
 }
 
 /// Moves the value out of `dest`, leaving `T::default()` in its place.
-pub fn take<T: Default>(_ dest: mut T) -> T {
+pub fn take<T: ?Discard + Default>(_ dest: mut T) -> T {
     replace(mut dest, T::default())
 }
 
@@ -42,5 +43,5 @@ extern {
     /// Whether destroying a `T` does anything on the target being compiled.
     /// Code that destroys values in bulk, such as a collection's elements,
     /// skips the work when it does not.
-    pub fn needs_drop<T>() -> bool
+    pub fn needs_drop<T: ?Discard>() -> bool
 }

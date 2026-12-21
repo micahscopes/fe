@@ -1,6 +1,9 @@
 use super::abi::{Bytes, DynString}
+use super::marker::Discard
 
-pub trait Default {
+pub trait Default
+    where Self: ?Discard
+{
     fn default() -> Self
 }
 

@@ -7346,6 +7346,38 @@ impl DiagnosticVoucher for ImplDiag<'_> {
                 diag
             }
 
+            Self::DropOnLinear { primary, ty } => {
+                let ty = ty.pretty_print(db);
+                let mut diag = primary_diag(
+                    severity,
+                    format!("`{ty}` cannot implement `Drop` because it is `#[linear]`"),
+                    format!("`{ty}` is marked `#[linear]`"),
+                    primary.resolve(db),
+                    error_code,
+                );
+                diag.notes.push(
+                    "a `#[linear]` type must be consumed explicitly and cannot be implicitly dropped"
+                        .to_string(),
+                );
+                diag
+            }
+
+            Self::CopyOnLinear { primary, ty } => {
+                let ty = ty.pretty_print(db);
+                let mut diag = primary_diag(
+                    severity,
+                    format!("`{ty}` cannot implement `Copy` because it is `#[linear]`"),
+                    format!("`{ty}` is marked `#[linear]`"),
+                    primary.resolve(db),
+                    error_code,
+                );
+                diag.notes.push(
+                    "a `#[linear]` type is use-once and cannot be implicitly duplicated"
+                        .to_string(),
+                );
+                diag
+            }
+
             Self::BlanketCopy { primary } => {
                 let mut diag = primary_diag(
                     severity,

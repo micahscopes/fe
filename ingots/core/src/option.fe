@@ -1,14 +1,16 @@
 use ingot::Default
 use ingot::Eq
 use ingot::Fn
+use ingot::FnOnce
 use ingot::Functor
 use ingot::Applicative
 use ingot::Monad
 use ingot::Result
+use ingot::marker::Discard
 use ingot::mem::replace
 use ingot::panic
 
-pub enum Option<T> {
+pub enum Option<T: ?Discard> {
     None,
     Some(T)
 }
@@ -17,7 +19,7 @@ impl<T> ingot::marker::Copy for Option<T>
     where T: ingot::marker::Copy
 {}
 
-impl<T> Option<T> {
+impl<T: ?Discard> Option<T> {
     pub fn is_some(self) -> bool {
         match self {
             Self::Some(_) => true
@@ -29,14 +31,14 @@ impl<T> Option<T> {
         !self.is_some()
     }
 
-    pub fn map<U, F: Fn(own T) -> U>(own self, _ func: F) -> Option<U> uses F::E {
+    pub fn map<U: ?Discard, F: FnOnce(own T) -> U>(own self, _ func: own F) -> Option<U> uses F::E {
         match self {
             Self::Some(value) => Option::Some(func(value))
             Self::None => Option::None
         }
     }
 
-    pub fn and_then<U, F: Fn(own T) -> Option<U>>(own self, _ func: F) -> Option<U> uses F::E {
+    pub fn and_then<U: ?Discard, F: FnOnce(own T) -> Option<U>>(own self, _ func: own F) -> Option<U> uses F::E {
         match self {
             Self::Some(value) => func(value)
             Self::None => Option::None
@@ -50,7 +52,7 @@ impl<T> Option<T> {
         }
     }
 
-    pub fn ok_or_else<E, F: Fn() -> E>(own self, _ err_func: F) -> Result<E, T> uses F::E {
+    pub fn ok_or_else<E: ?Discard, F: FnOnce() -> E>(own self, _ err_func: own F) -> Result<E, T> uses F::E {
         match self {
             Self::Some(value) => Result::Ok(value)
             Self::None => Result::Err(err_func())
@@ -64,14 +66,16 @@ impl<T> Option<T> {
         }
     }
 
-    pub fn unwrap_or(own self, default: own T) -> T {
+    pub fn unwrap_or(own self, default: own T) -> T
+        where T: Discard
+    {
         match self {
             Self::Some(x) => x
             Self::None => default
         }
     }
 
-    pub fn unwrap_or_else<F: Fn() -> T>(own self, _ default_func: F) -> T uses F::E {
+    pub fn unwrap_or_else<F: FnOnce() -> T>(own self, _ default_func: own F) -> T uses F::E {
         match self {
             Self::Some(value) => value
             Self::None => default_func()
@@ -83,7 +87,7 @@ impl<T> Option<T> {
     }
 }
 
-impl<T> Option<T> where T: Default {
+impl<T: ?Discard> Option<T> where T: Default {
     pub fn unwrap_or_default(own self) -> T {
         match self {
             Self::Some(x) => x
@@ -92,7 +96,7 @@ impl<T> Option<T> where T: Default {
     }
 }
 
-impl<T> Default for Option<T> {
+impl<T: ?Discard> Default for Option<T> {
     fn default() -> Self {
         Self::None
     }

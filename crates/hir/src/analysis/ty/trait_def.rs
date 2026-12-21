@@ -1506,7 +1506,7 @@ impl<'db> TraitInstId<'db> {
                     _ => param.pretty_print_product(db),
                 })
                 .collect();
-            let name = if callable.mut_receiver { "FnMut" } else { "Fn" };
+            let name = callable.name();
             let ret = match ret {
                 Some(ret) if ret == TyId::unit(db) => String::new(),
                 Some(ret) => format!(" -> {}", ret.pretty_print(db)),

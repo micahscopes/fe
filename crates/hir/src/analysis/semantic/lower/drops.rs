@@ -259,7 +259,7 @@ impl<'db> SmirLowerCtxt<'_, 'db> {
         place: &SPlace<'db>,
         ty: TyId<'db>,
     ) {
-        if self.needs_destroying(ty)
+        if (self.needs_destroying(ty) || self.may_be_linear(ty))
             && !place
                 .path
                 .iter()
@@ -405,6 +405,40 @@ impl<'db> SmirLowerCtxt<'_, 'db> {
             != DestructorStatus::Trivial
     }
 
+    /// Whether a value of `ty` may be linear (not proved `Discard`), so normal
+    /// exits and overwrites must be tracked for consumption.
+    pub(super) fn may_be_linear(&self, ty: TyId<'db>) -> bool {
+        crate::analysis::ty::drop_glue::ty_discard_status(
+            self.db,
+            self.body.scope(),
+            self.assumptions,
+            ty,
+        )
+        .may_be_linear()
+    }
+
+    /// Whether any field of the ADT `ty` may itself be linear.
+    pub(super) fn adt_fields_may_be_linear(&self, ty: TyId<'db>) -> bool {
+        let Some(adt) = ty.adt_def(self.db) else {
+            return false;
+        };
+        let args = ty.generic_args(self.db);
+        adt.fields(self.db).iter().any(|variant| {
+            variant
+                .iter_types(self.db)
+                .any(|field| self.may_be_linear(field.instantiate(self.db, args)))
+        })
+    }
+
+    /// Moves `place` into an untracked temporary to mark a destructured
+    /// `#[linear]` shell whose fields are all discardable as consumed.
+    pub(super) fn discharge_linear_place(&mut self, place: SPlace<'db>, ty: TyId<'db>) {
+        let dst = self.emit_expr(ty, SExpr::ReadPlace { place });
+        for scope in &mut self.drop_scopes {
+            scope.owners.retain(|&owner| owner != dst);
+        }
+    }
+
     fn is_held(&self, local: SLocalId) -> bool {
         self.drop_scopes
             .iter()
@@ -418,7 +452,8 @@ impl<'db> SmirLowerCtxt<'_, 'db> {
     }
 
     /// Makes the scope at `depth` the owner of `local`'s value, if the value
-    /// may need destroying and no scope holds it yet.
+    /// may need destroying or linear consumption tracking and no scope holds
+    /// it yet.
     pub(super) fn hold_in(&mut self, local: SLocalId, depth: usize) {
         let data = &self.locals[local.index()];
         if matches!(
@@ -426,7 +461,7 @@ impl<'db> SmirLowerCtxt<'_, 'db> {
             SemanticLocalRole::DirectValue {
                 provenance: ValueProvenance::Ordinary
             }
-        ) && self.needs_destroying(data.ty)
+        ) && (self.needs_destroying(data.ty) || self.may_be_linear(data.ty))
             && !self.is_held(local)
         {
             self.drop_scopes[depth].owners.push(local);

@@ -126,6 +126,14 @@ struct State {
     moved: BTreeSet<(MoveKey, Path)>,
     /// The entries of `moved` moved on every path, which a drop skips.
     definitely_moved: BTreeSet<(MoveKey, Path)>,
+    /// Variant-payload paths proved impossible on every path reaching this
+    /// point (for example `Option::Some`'s payload on the `Option::None` arm),
+    /// kept separate from `definitely_moved` so `DropPart` elaboration is
+    /// unchanged.
+    linear_discharged: BTreeSet<(MoveKey, Path)>,
+    /// `#[linear]` enum places whose outer shell has been discharged by
+    /// matching a concrete variant on every path reaching this point.
+    linear_discharged_shells: BTreeSet<(MoveKey, Path)>,
 }
 
 impl State {
@@ -134,9 +142,30 @@ impl State {
             self.open.len(),
             self.moved.len(),
             self.definitely_moved.len(),
+            self.linear_discharged.len(),
+            self.linear_discharged_shells.len(),
         );
         self.open.extend(other.open.iter().copied());
         self.moved.extend(other.moved.iter().cloned());
+        // An entry discharged on one branch and definitely moved on the other
+        // is discharged on both branches; compute this before narrowing
+        // `self.definitely_moved`.
+        self.linear_discharged.retain(|entry| {
+            other.linear_discharged.contains(entry) || other.definitely_moved.contains(entry)
+        });
+        for entry in &other.linear_discharged {
+            if self.definitely_moved.contains(entry) {
+                self.linear_discharged.insert(entry.clone());
+            }
+        }
+        self.linear_discharged_shells.retain(|entry| {
+            other.linear_discharged_shells.contains(entry) || other.definitely_moved.contains(entry)
+        });
+        for entry in &other.linear_discharged_shells {
+            if self.definitely_moved.contains(entry) {
+                self.linear_discharged_shells.insert(entry.clone());
+            }
+        }
         self.definitely_moved
             .retain(|entry| other.definitely_moved.contains(entry));
         before
@@ -144,6 +173,8 @@ impl State {
                 self.open.len(),
                 self.moved.len(),
                 self.definitely_moved.len(),
+                self.linear_discharged.len(),
+                self.linear_discharged_shells.len(),
             )
     }
 
@@ -156,6 +187,9 @@ impl State {
     fn initialize(&mut self, initialized: impl Fn(&(MoveKey, Path)) -> bool) {
         self.moved.retain(|entry| !initialized(entry));
         self.definitely_moved.retain(|entry| !initialized(entry));
+        self.linear_discharged.retain(|entry| !initialized(entry));
+        self.linear_discharged_shells
+            .retain(|entry| !initialized(entry));
     }
 }
 
@@ -1293,6 +1327,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
                     edge.record_move((MoveKey::Value(arg.value), Path::new()));
                 }
             }
+            self.narrow_enum_edge(kind, successor.block, &mut edge);
             match &mut self.entry[successor.block.index()] {
                 Some(existing) => changed |= existing.join(&edge),
                 slot @ None => {
@@ -1302,6 +1337,131 @@ impl<'a, 'db> Analysis<'a, 'db> {
             }
         }
         changed
+    }
+
+    /// Resolves `value` back to the tracked `(MoveKey, Path)` it was loaded
+    /// from, if any.
+    fn value_place_key_path(&self, value: NValueId) -> Option<(MoveKey, Path)> {
+        match self.body.defining_expr(value) {
+            Some((
+                _,
+                NExpr::Load { place, .. }
+                | NExpr::Borrow { place, .. }
+                | NExpr::MakeView { place, .. },
+            )) => self.place_key_path(place),
+            Some((_, NExpr::Forward { src })) if src.mode == ReadMode::Read => {
+                self.value_place_key_path(src.value)
+            }
+            _ => Some((MoveKey::Value(value), Path::new())),
+        }
+    }
+
+    fn place_key_path(&self, place: &NPlace<'db>) -> Option<(MoveKey, Path)> {
+        let mut suffix = self.path(&place.path);
+        match place.base {
+            NPlaceBase::Root(root) if self.root_domain[root.index()].is_none() => {
+                Some((MoveKey::Root(root.index() as u32), suffix))
+            }
+            NPlaceBase::Root(_) | NPlaceBase::Deref { .. } => None,
+            NPlaceBase::CapabilityTarget { carrier } => {
+                if let Some(key) = self.carrier_key(carrier) {
+                    return Some((key, suffix));
+                }
+                let (key, mut base_path) = self.value_place_key_path(carrier)?;
+                base_path.append(&mut suffix);
+                Some((key, base_path))
+            }
+        }
+    }
+
+    /// Discharges impossible enum variant payload paths on `MatchEnum` and
+    /// `Branch` (over `IsEnumVariant`) edges for linearity checking without
+    /// altering `definitely_moved` used by `DropPart` elaboration.
+    fn narrow_enum_edge(
+        &self,
+        kind: &NTerminatorKind<'db>,
+        target_block: NBlockId,
+        edge: &mut State,
+    ) {
+        match kind {
+            NTerminatorKind::MatchEnum {
+                value,
+                enum_ty,
+                cases,
+                default,
+            } => {
+                let Some((key, path)) = self.value_place_key_path(value.value) else {
+                    return;
+                };
+                if let Some((matched_variant, _)) =
+                    cases.iter().find(|(_, succ)| succ.block == target_block)
+                {
+                    edge.linear_discharged_shells.insert((key, path.clone()));
+                    for (step, _) in drop_components(self.db, self.instance, *enum_ty) {
+                        if let Step::Variant { variant, .. } = step
+                            && VariantIndex(variant) != *matched_variant
+                        {
+                            let mut comp = path.clone();
+                            comp.push(step);
+                            edge.linear_discharged.insert((key, comp));
+                        }
+                    }
+                } else if default.as_ref().is_some_and(|d| d.block == target_block) {
+                    for (step, _) in drop_components(self.db, self.instance, *enum_ty) {
+                        if let Step::Variant { variant, .. } = step
+                            && cases.iter().any(|(v, _)| *v == VariantIndex(variant))
+                        {
+                            let mut comp = path.clone();
+                            comp.push(step);
+                            edge.linear_discharged.insert((key, comp));
+                        }
+                    }
+                }
+            }
+            NTerminatorKind::Branch {
+                cond,
+                then_target,
+                else_target,
+            } => {
+                let Some((
+                    _,
+                    NExpr::IsEnumVariant {
+                        value,
+                        variant: matched_variant,
+                    },
+                )) = self.body.defining_expr(cond.value)
+                else {
+                    return;
+                };
+                let enum_ty = self.body.values[value.value.index()].ty;
+                let Some((key, path)) = self.value_place_key_path(value.value) else {
+                    return;
+                };
+                if then_target.block == target_block {
+                    edge.linear_discharged_shells.insert((key, path.clone()));
+                    for (step, _) in drop_components(self.db, self.instance, enum_ty) {
+                        if let Step::Variant { variant, .. } = step
+                            && VariantIndex(variant) != *matched_variant
+                        {
+                            let mut comp = path.clone();
+                            comp.push(step);
+                            edge.linear_discharged.insert((key, comp));
+                        }
+                    }
+                } else if else_target.block == target_block {
+                    for (step, _) in drop_components(self.db, self.instance, enum_ty) {
+                        if let Step::Variant { variant, .. } = step
+                            && VariantIndex(variant) == *matched_variant
+                        {
+                            let mut comp = path.clone();
+                            comp.push(step);
+                            edge.linear_discharged.insert((key, comp));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     // --- checks -----------------------------------------------------------
@@ -1744,7 +1904,10 @@ impl<'a, 'db> Analysis<'a, 'db> {
                 // inspection reads it in place.
                 if let NExpr::Forward { src } = expr
                     && src.mode == ReadMode::Copy
-                    && self.owns_drop_glue(self.body.values[src.value.index()].ty)
+                    && {
+                        let ty = self.body.values[src.value.index()].ty;
+                        self.owns_drop_glue(ty) || self.may_be_linear(ty)
+                    }
                 {
                     let moved = (MoveKey::Value(src.value), Path::new());
                     self.moved_at.entry(moved.clone()).or_insert(origin);
@@ -2129,6 +2292,9 @@ impl<'a, 'db> Analysis<'a, 'db> {
                 let entry = (MoveKey::Value(*value), Path::new());
                 if self.checking {
                     let ty = self.body.values[value.index()].ty;
+                    if self.value_owns(*value) {
+                        self.check_linear_drop(Some(entry.0), &entry.1, ty, state, origin)?;
+                    }
                     let parts = if self.value_owns(*value) {
                         self.drop_parts(Some(entry.0), &entry.1, ty, state)
                     } else {
@@ -2166,7 +2332,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
                                 .into_iter()
                                 .find_map(|(component, ty)| (component == *step).then_some(ty))
                         })
-                        .is_none_or(|ty| self.owns_drop_glue(ty))
+                        .is_none_or(|ty| self.owns_drop_glue(ty) || self.may_be_linear(ty))
             })
         {
             return Err(self.moved_diag(
@@ -2176,6 +2342,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
             ));
         }
         if self.checking {
+            self.check_linear_drop(key, &path, place.ty, state, origin)?;
             let parts = self.drop_parts(key, &path, place.ty, state);
             self.record_drop(statement, parts, place.ty, origin)?;
         }
@@ -2198,6 +2365,129 @@ impl<'a, 'db> Analysis<'a, 'db> {
             MemoryAccessKind::Write,
             origin,
         )
+    }
+
+    /// Verifies that no unconsumed linear (non-`Discard`) value is discarded
+    /// at a reachable normal drop site.
+    fn check_linear_drop(
+        &self,
+        key: Option<MoveKey>,
+        path: &Path,
+        ty: TyId<'db>,
+        state: &State,
+        origin: SemOrigin<'db>,
+    ) -> Result<(), Diag<'db>> {
+        if !self.may_be_linear(ty) {
+            return Ok(());
+        }
+        let Some(key) = key else {
+            return Ok(());
+        };
+        let mut cond_moved = false;
+        for len in 0..path.len() {
+            let enclosing = (key, path[..len].iter().copied().collect());
+            if state.definitely_moved.contains(&enclosing)
+                || state.linear_discharged.contains(&enclosing)
+            {
+                return Ok(());
+            }
+            if state.moved.contains(&enclosing) {
+                cond_moved = true;
+            }
+        }
+        if let Some((leaked_ty, was_cond_moved)) =
+            self.find_linear_drop_part(key, path, ty, state, cond_moved)
+        {
+            let msg = if was_cond_moved {
+                format!(
+                    "linear value of type `{}` may be unconsumed on some paths",
+                    leaked_ty.pretty_print(self.db)
+                )
+            } else {
+                format!(
+                    "linear value of type `{}` must be consumed before being discarded",
+                    leaked_ty.pretty_print(self.db)
+                )
+            };
+            return Err(self.diag(SemanticDiagnosticKind::LinearValueDropped, origin, msg));
+        }
+        Ok(())
+    }
+
+    fn may_be_linear(&self, ty: TyId<'db>) -> bool {
+        let scope = self.instance.key(self.db).owner(self.db).scope();
+        let assumptions = self.instance.assumptions(self.db);
+        crate::analysis::ty::drop_glue::ty_discard_status(self.db, scope, assumptions, ty)
+            .may_be_linear()
+    }
+
+    fn find_linear_drop_part(
+        &self,
+        key: MoveKey,
+        path: &Path,
+        ty: TyId<'db>,
+        state: &State,
+        mut cond_moved: bool,
+    ) -> Option<(TyId<'db>, bool)> {
+        if !self.may_be_linear(ty) {
+            return None;
+        }
+        let entry = (key, path.clone());
+        if state.definitely_moved.contains(&entry) || state.linear_discharged.contains(&entry) {
+            return None;
+        }
+        if state.moved.contains(&entry) {
+            cond_moved = true;
+        }
+        let adt = ty.adt_def(self.db);
+        let is_enum = adt.is_some_and(|a| matches!(a.adt_ref(self.db), AdtRef::Enum(_)));
+        let is_linear_adt = adt.is_some_and(|a| a.adt_ref(self.db).is_linear(self.db));
+
+        if is_enum {
+            if is_linear_adt && !state.linear_discharged_shells.contains(&entry) {
+                return Some((ty, cond_moved));
+            }
+            for (step, component_ty) in drop_components(self.db, self.instance, ty) {
+                let mut component = path.clone();
+                component.push(step);
+                if let Some(found) =
+                    self.find_linear_drop_part(key, &component, component_ty, state, cond_moved)
+                {
+                    return Some(found);
+                }
+            }
+            return None;
+        }
+
+        let partly_moved = state.moved.iter().any(|(moved, moved_path)| {
+            *moved == key && moved_path.len() > path.len() && moved_path.starts_with(path)
+        });
+        if !partly_moved {
+            return Some((ty, cond_moved));
+        }
+
+        let components = drop_components(self.db, self.instance, ty);
+        if is_linear_adt {
+            let all_moved = !components.is_empty()
+                && components.iter().all(|(step, _)| {
+                    let mut component = path.clone();
+                    component.push(*step);
+                    state.definitely_moved.contains(&(key, component))
+                });
+            if !all_moved {
+                return Some((ty, cond_moved));
+            }
+        }
+        for (step, component_ty) in components {
+            let mut component = path.clone();
+            component.push(step);
+            if let Some(found) =
+                self.find_linear_drop_part(key, &component, component_ty, state, cond_moved)
+            {
+                return Some(found);
+            }
+        }
+        None
     }
 
     /// Records the parts the drop `statement` destroys. Compile-time code

@@ -1,7 +1,7 @@
 pub use super::{
     clone::Clone,
     default::Default,
-    marker::{Copy, Snapshot},
+    marker::{Copy, Discard, Snapshot},
     error::ErrorVariant,
     map::HashMap,
     message::MsgVariant,

@@ -13,13 +13,14 @@ use crate::analysis::{
     ty::{
         binder::Binder,
         const_ty::{ConstBodyLowering, LoweringContext, RebaseConstUseEnv},
+        corelib::resolve_core_trait,
         effects::{canonical_effect_identity_for_binding, place_effect_provider_param_index_map},
         fold::TyFoldable,
         instantiate_trait_self,
         trait_def::TraitInstId,
         trait_lower::{lower_impl_trait, lower_trait_ref, lower_trait_ref_with_minter},
         trait_resolution::PredicateListId,
-        ty_def::{TyBase, TyData, TyId, TyVarSort},
+        ty_def::{Kind, TyBase, TyData, TyId, TyVarSort},
         ty_lower::{collect_generic_params, lower_hir_ty, lower_hir_ty_with_minter},
         unify::InferenceKey,
     },
@@ -168,9 +169,11 @@ pub(crate) fn collect_func_decl_constraints<'db>(
                 .filter(|(_, source)| {
                     include_parent
                         || match source {
-                            PredicateSource::GenericParamBound { owner, .. } => {
+                            PredicateSource::GenericParamBound { owner, .. }
+                            | PredicateSource::ImplicitDiscard { owner, .. } => {
                                 *owner == GenericParamOwner::Func(hir_func)
                             }
+                            PredicateSource::ImplicitTraitSelfDiscard(_) => false,
                             PredicateSource::WherePredicateBound { owner, .. } => {
                                 *owner == WhereClauseOwner::Func(hir_func)
                             }
@@ -265,11 +268,67 @@ pub(crate) enum PredicateSource<'db> {
         param_idx: usize,
         bound_idx: usize,
     },
+    ImplicitDiscard {
+        owner: GenericParamOwner<'db>,
+        param_idx: usize,
+    },
+    ImplicitTraitSelfDiscard(Trait<'db>),
     WherePredicateBound {
         owner: WhereClauseOwner<'db>,
         pred_idx: usize,
         bound_idx: usize,
     },
+}
+
+/// Whether `trait_` carries an implicit `Self: Discard` bound (i.e. `self_ty`
+/// has kind `*`, the trait is not `Discard` itself, and its `where` clause does
+/// not opt out via `Self: ?Discard`).
+pub(crate) fn trait_has_implicit_self_discard<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: Trait<'db>,
+    self_ty: TyId<'db>,
+) -> bool {
+    let scope = trait_.scope();
+    let Some(discard_trait) = resolve_core_trait(db, scope, &["marker", "Discard"]) else {
+        return false;
+    };
+    if trait_ == discard_trait {
+        return false;
+    }
+    if !matches!(self_ty.kind(db), Kind::Star) {
+        return false;
+    }
+    let where_clause = WhereClauseOwner::Trait(trait_).where_clause(db);
+    for (_, pred) in where_clause.type_predicates(db) {
+        let Some(hir_ty) = pred.ty.to_opt() else {
+            continue;
+        };
+        let crate::core::hir_def::TypeKind::Path(path) = hir_ty.data(db) else {
+            continue;
+        };
+        let Some(ident) = path.to_opt().and_then(|p| p.as_ident(db)) else {
+            continue;
+        };
+        if ident.data(db) != "Self" {
+            continue;
+        }
+        let relaxes_discard = pred.bounds.iter().any(|bound| {
+            let TypeBound::Relaxed(tr) = bound else {
+                return false;
+            };
+            let Some(path) = tr.path(db).to_opt() else {
+                return false;
+            };
+            matches!(
+                resolve_path(db, path, scope, PredicateListId::empty_list(db), false),
+                Ok(PathRes::Trait(t)) if t.def(db) == discard_trait
+            )
+        });
+        if relaxes_discard {
+            return false;
+        }
+    }
+    true
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=collect_constraints_cycle_initial)]
@@ -416,6 +475,84 @@ fn collect_decl_constraint_pairs_impl<'db>(
         );
         if deferred.len() == before {
             break;
+        }
+    }
+
+    // Inject implicit `T: Discard` for every kind-`*` type parameter that has
+    // not opted out via `T: ?Discard` (on the parameter or in a where clause).
+    if let Some(discard_trait) = resolve_core_trait(db, owner_scope, &["marker", "Discard"]) {
+        let relaxes_discard = |trait_ref: TraitRefId<'db>| -> bool {
+            let Some(path) = trait_ref.path(db).to_opt() else {
+                return false;
+            };
+            matches!(
+                resolve_path(db, path, owner_scope, PredicateListId::empty_list(db), false),
+                Ok(PathRes::Trait(t)) if t.def(db) == discard_trait
+            )
+        };
+
+        let mut relaxed_where_names: IndexSet<IdentId<'db>> = IndexSet::new();
+        if let Some(w_owner) = owner.where_clause_owner() {
+            let where_clause = w_owner.where_clause(db);
+            for (_, pred) in where_clause.type_predicates(db) {
+                let Some(hir_ty) = pred.ty.to_opt() else {
+                    continue;
+                };
+                if pred
+                    .bounds
+                    .iter()
+                    .any(|bound| matches!(bound, TypeBound::Relaxed(tr) if relaxes_discard(*tr)))
+                    && let crate::core::hir_def::TypeKind::Path(path) = hir_ty.data(db)
+                    && let Some(ident) = path.to_opt().and_then(|p| p.as_ident(db))
+                {
+                    relaxed_where_names.insert(ident);
+                }
+            }
+        }
+
+        for (idx, GenericParamView { param, .. }) in owner.params(db).enumerate() {
+            let GenericParam::Type(hir_param) = param else {
+                continue;
+            };
+            let Some(ty) = param_set.param_by_original_idx(db, idx) else {
+                continue;
+            };
+            if !matches!(ty.kind(db), Kind::Star) {
+                continue;
+            }
+            let opted_out = hir_param
+                .bounds
+                .iter()
+                .any(|bound| matches!(bound, TypeBound::Relaxed(tr) if relaxes_discard(*tr)))
+                || hir_param
+                    .name
+                    .to_opt()
+                    .is_some_and(|name| relaxed_where_names.contains(&name));
+            if !opted_out {
+                let inst = TraitInstId::new_simple(db, discard_trait, vec![ty]);
+                all_predicates
+                    .entry(inst)
+                    .or_insert(PredicateSource::ImplicitDiscard {
+                        owner,
+                        param_idx: idx,
+                    });
+            }
+        }
+
+        if let GenericParamOwner::Trait(trait_) = owner
+            && trait_ != discard_trait
+            && let Some(&self_ty) = param_set.params(db).first()
+            && self_ty.is_trait_self(db)
+        {
+            let self_opted_out = relaxed_where_names
+                .iter()
+                .any(|ident| ident.data(db) == "Self");
+            if matches!(self_ty.kind(db), Kind::Star) && !self_opted_out {
+                let inst = TraitInstId::new_simple(db, discard_trait, vec![self_ty]);
+                all_predicates
+                    .entry(inst)
+                    .or_insert(PredicateSource::ImplicitTraitSelfDiscard(trait_));
+            }
         }
     }
 

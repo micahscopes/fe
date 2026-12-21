@@ -9,26 +9,44 @@
 /// These traits are designed for types of kind `* -> *`, such as `Option`
 /// or partially applied types like `Result<E>`.
 
+use ingot::marker::Discard
+
 /// A callable value taking the parameters its shape `A` lists:
 /// `Fn(own T, U) -> R` is `Fn<(own T, U), Out = R>`, and `-> _` leaves
 /// `Out` open. A call `f(x)` of a callable value runs its `Fn` `call`, or
 /// its `FnMut` `call_mut`. Closures and function items implement both traits
 /// at the shape of their own parameters. `uses E` is the row of effects a
 /// call runs: those a closure's body uses, or a function's own.
-pub trait Fn<shape A> {
+pub trait Fn<shape A>
+    where Self: ?Discard
+{
     uses E
-    type Out
+    type Out: ?Discard
 
     fn call(self, ..A) -> Self::Out uses E
 }
 
 /// A callable value whose call may mutate it: `FnMut(own T, U) -> R` is
 /// `FnMut<(own T, U), Out = R>`.
-pub trait FnMut<shape A> {
+pub trait FnMut<shape A>
+    where Self: ?Discard
+{
     uses E
-    type Out
+    type Out: ?Discard
 
     fn call_mut(mut self, ..A) -> Self::Out uses E
+}
+
+/// A callable value whose call consumes it: `FnOnce(own T, U) -> R` is
+/// `FnOnce<(own T, U), Out = R>`. Closures capturing linear values by move
+/// implement only `FnOnce`.
+pub trait FnOnce<shape A>
+    where Self: ?Discard
+{
+    uses E
+    type Out: ?Discard
+
+    fn call_once(own self, ..A) -> Self::Out uses E
 }
 
 /// A type constructor that can be mapped over.

@@ -17,9 +17,11 @@ use salsa::SalsaValue;
 use super::{
     binder::Binder,
     corelib::resolve_core_trait,
+    drop_glue::{DiscardStatus, ty_discard_status},
     effects::rows::RowComponent,
     shape::Shape,
     trait_def::{AssocBinding, ImplementorId, ImplementorOrigin, TraitInstId},
+    trait_resolution::{PredicateListId, constraint::collect_func_def_constraints},
     ty_check::{BodyOwner, EffectParamSite, infer_body},
     ty_def::{ClosureDef, ClosureTy, TyBase, TyData, TyId},
 };
@@ -32,40 +34,66 @@ use crate::{
     },
 };
 
-/// A core callable trait, `Fn` or `FnMut`: whether its receiver is
-/// `mut self`.
+/// A core callable trait: `Fn` (`self`), `FnMut` (`mut self`), or `FnOnce` (`own self`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CallableTrait {
-    pub(crate) mut_receiver: bool,
+pub(crate) enum CallableTrait {
+    Fn,
+    FnMut,
+    FnOnce,
 }
 
 impl CallableTrait {
-    /// The callable trait `trait_` is, if it is `Fn` or `FnMut` of
+    /// The callable trait `trait_` is, if it is `Fn`, `FnMut`, or `FnOnce` of
     /// `core::functional`.
     pub(crate) fn of<'db>(db: &'db dyn HirAnalysisDb, trait_: Trait<'db>) -> Option<Self> {
         let this = match trait_.name(db).to_opt()?.data(db).as_str() {
-            "Fn" => Self {
-                mut_receiver: false,
-            },
-            "FnMut" => Self { mut_receiver: true },
+            "Fn" => Self::Fn,
+            "FnMut" => Self::FnMut,
+            "FnOnce" => Self::FnOnce,
             _ => return None,
         };
         (this.trait_(db, trait_.scope()) == Some(trait_)).then_some(this)
     }
 
-    fn trait_<'db>(self, db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> Option<Trait<'db>> {
-        let name = if self.mut_receiver { "FnMut" } else { "Fn" };
-        resolve_core_trait(db, scope, &["functional", name])
-    }
-
-    /// The trait's method: `call`, or `call_mut` for a `mut` receiver.
-    pub(crate) fn method(self) -> &'static str {
-        if self.mut_receiver {
-            "call_mut"
-        } else {
-            "call"
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Fn => "Fn",
+            Self::FnMut => "FnMut",
+            Self::FnOnce => "FnOnce",
         }
     }
+
+    fn trait_<'db>(self, db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> Option<Trait<'db>> {
+        resolve_core_trait(db, scope, &["functional", self.name()])
+    }
+
+    /// The trait's method: `call`, `call_mut`, or `call_once`.
+    pub(crate) fn method(self) -> &'static str {
+        match self {
+            Self::Fn => "call",
+            Self::FnMut => "call_mut",
+            Self::FnOnce => "call_once",
+        }
+    }
+}
+
+/// Whether `closure` captures at least one value that is not proved `Discard`,
+/// restricting it to `FnOnce` (consuming its environment via `own self`).
+pub(crate) fn closure_is_once_only<'db>(
+    db: &'db dyn HirAnalysisDb,
+    closure: ClosureTy<'db>,
+) -> bool {
+    let scope = closure.def(db).body.scope();
+    let assumptions = match BodyOwner::closure_parent(db, closure.def(db)) {
+        Some(BodyOwner::Func(func, _)) => {
+            collect_func_def_constraints(db, func.into(), true).instantiate_identity()
+        }
+        _ => PredicateListId::empty_list(db),
+    };
+    closure
+        .captures(db)
+        .iter()
+        .any(|&ty| ty_discard_status(db, scope, assumptions, ty) != DiscardStatus::Discardable)
 }
 
 /// The parameters an instance of a callable trait takes: those its shape
@@ -164,7 +192,13 @@ impl<'db> CallableValue<'db> {
         self_ty: TyId<'db>,
         trait_: Trait<'db>,
     ) -> Option<TraitInstId<'db>> {
-        CallableTrait::of(db, trait_)?;
+        let callable = CallableTrait::of(db, trait_)?;
+        if let Self::Closure(closure) = self
+            && callable != CallableTrait::FnOnce
+            && closure_is_once_only(db, closure)
+        {
+            return None;
+        }
         Some(TraitInstId::new(
             db,
             trait_,
@@ -188,8 +222,8 @@ pub(crate) fn func_item_callable_inst<'db>(
     value.callable_inst(db, self_ty, goal.def(db))
 }
 
-/// Both callable trait instances a value of type `ty` implements, `Fn` and
-/// `FnMut`, if it is a callable value.
+/// The callable trait instances a value of type `ty` implements (`Fn`,
+/// `FnMut`, and `FnOnce`, or `FnOnce` only for a linear-capturing closure).
 pub(crate) fn callable_insts<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
@@ -197,13 +231,17 @@ pub(crate) fn callable_insts<'db>(
     let Some(value) = CallableValue::of(db, ty) else {
         return Vec::new();
     };
-    [false, true]
-        .into_iter()
-        .filter_map(|mut_receiver| {
-            let trait_ = CallableTrait { mut_receiver }.trait_(db, value.scope(db))?;
-            value.callable_inst(db, ty, trait_)
-        })
-        .collect()
+    [
+        CallableTrait::Fn,
+        CallableTrait::FnMut,
+        CallableTrait::FnOnce,
+    ]
+    .into_iter()
+    .filter_map(|callable| {
+        let trait_ = callable.trait_(db, value.scope(db))?;
+        value.callable_inst(db, ty, trait_)
+    })
+    .collect()
 }
 
 /// The builtin implementor of `goal` when its self type is a callable value
@@ -265,7 +303,13 @@ pub(crate) fn callable_out_ty<'db>(
     name: IdentId<'db>,
 ) -> Option<TyId<'db>> {
     let value = CallableValue::of(db, self_ty)?;
-    CallableTrait::of(db, trait_)?;
+    let callable = CallableTrait::of(db, trait_)?;
+    if let CallableValue::Closure(closure) = value
+        && callable != CallableTrait::FnOnce
+        && closure_is_once_only(db, closure)
+    {
+        return None;
+    }
     let params = value.params(db);
     let same_modes = shape.as_params_shape(db).is_none_or(|listed| {
         listed.len() == params.len()
@@ -432,10 +476,10 @@ pub(crate) fn callee_closure<'db>(
     if func.name(db).to_opt()?.data(db) != callable.method() {
         return None;
     }
-    let receiver = if callable.mut_receiver {
-        FuncParamMode::Mut
-    } else {
-        FuncParamMode::View
+    let receiver = match callable {
+        CallableTrait::Fn => FuncParamMode::View,
+        CallableTrait::FnMut => FuncParamMode::Mut,
+        CallableTrait::FnOnce => FuncParamMode::Own,
     };
     Some((closure, receiver))
 }

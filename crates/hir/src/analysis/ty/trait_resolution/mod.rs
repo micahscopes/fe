@@ -1761,6 +1761,27 @@ impl<'db> PredicateListId<'db> {
                 }
             }
 
+            if let Some(discard_trait) =
+                crate::analysis::ty::corelib::resolve_core_trait(db, hir_trait.scope(), &["marker", "Discard"])
+                && hir_trait != discard_trait
+                && crate::analysis::ty::trait_resolution::constraint::trait_has_implicit_self_discard(
+                    db,
+                    hir_trait,
+                    pred.self_ty(db),
+                )
+            {
+                let self_ty = pred.self_ty(db);
+                let concrete = !self_ty.has_invalid(db)
+                    && !self_ty.has_param(db)
+                    && !self_ty.has_projection(db);
+                if !concrete {
+                    let inst = TraitInstId::new_simple(db, discard_trait, vec![self_ty]);
+                    if all_predicates.insert(inst) {
+                        worklist.push(inst);
+                    }
+                }
+            }
+
             // 2. Collect associated type bounds
             let formal_trait =
                 TraitInstId::new_simple(db, hir_trait, hir_trait.params(db).to_vec());
@@ -2473,8 +2494,8 @@ fn unsupported<T>() {}
             r#"
 trait Picks {}
 struct Wrap<T> {}
-impl<T> Picks for Wrap<T> {}
-impl<T> Picks for Wrap<T> {}
+impl<T: ?Discard> Picks for Wrap<T> {}
+impl<T: ?Discard> Picks for Wrap<T> {}
 fn probe<T>() {}
 "#,
         );

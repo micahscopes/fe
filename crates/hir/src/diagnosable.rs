@@ -1295,6 +1295,9 @@ impl<'db> ImplTrait<'db> {
         let Some(adt) = ty.adt_def(db).filter(|_| distinct_params) else {
             return Some(ty::diagnostics::ImplDiag::DropImplNotGeneric { primary, ty }.into());
         };
+        if adt.adt_ref(db).is_linear(db) {
+            return Some(ty::diagnostics::ImplDiag::DropOnLinear { primary, ty }.into());
+        }
         // Any `Copy` implementation counts, whatever its bounds: a conditional
         // one would still make some instances both copied and destroyed. Only
         // the type's own ingot can implement a core trait for it.
@@ -1373,20 +1376,46 @@ impl<'db> ImplTrait<'db> {
         })
     }
 
+    fn diags_linear_copy(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        implementor: ImplementorId<'db>,
+    ) -> Option<TyDiagCollection<'db>> {
+        let copy = ty::corelib::resolve_core_trait(db, self.scope(), &["marker", "Copy"])?;
+        if implementor.trait_def(db) != copy {
+            return None;
+        }
+        let ty = implementor.self_ty(db);
+        let adt = ty.adt_def(db)?;
+        adt.adt_ref(db).is_linear(db).then(|| {
+            ty::diagnostics::ImplDiag::CopyOnLinear {
+                primary: self.span().ty().into(),
+                ty,
+            }
+            .into()
+        })
+    }
+
     fn diags_compiler_implemented_trait(
         self,
         db: &'db dyn HirAnalysisDb,
         implementor: ImplementorId<'db>,
     ) -> Option<TyDiagCollection<'db>> {
-        let clearable =
-            ty::corelib::resolve_core_trait(db, self.scope(), &["marker", "Clearable"])?;
-        (implementor.trait_def(db) == clearable).then(|| {
-            ty::diagnostics::ImplDiag::CompilerImplementedTrait {
-                primary: self.span().trait_ref().into(),
-                trait_: clearable,
+        for name in ["Clearable", "Discard"] {
+            if let Some(trait_) =
+                ty::corelib::resolve_core_trait(db, self.scope(), &["marker", name])
+                && implementor.trait_def(db) == trait_
+            {
+                return Some(
+                    ty::diagnostics::ImplDiag::CompilerImplementedTrait {
+                        primary: self.span().trait_ref().into(),
+                        trait_,
+                    }
+                    .into(),
+                );
             }
-            .into()
-        })
+        }
+        None
     }
 
     /// Lower the implementor view and report validity diagnostics (WF, conflicts, kind mismatch).
@@ -2688,6 +2717,7 @@ impl<'db> Diagnosable<'db> for ImplTrait<'db> {
             }
             out.extend(self.diags_blanket_copy(db, implementor));
             out.extend(self.diags_view_copy(db, implementor));
+            out.extend(self.diags_linear_copy(db, implementor));
             out.extend(self.diags_state_only_copy(db, implementor));
             out.extend(self.diags_copy_fields(db, implementor));
             out.extend(self.diags_drop(db, implementor));

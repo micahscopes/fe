@@ -623,13 +623,15 @@ pub fn bounded_by_sealed_capabilities<'db>(
     let Some(seal) = resolve_lib_trait_path(db, scope, EVM_CAPABILITY_SEAL) else {
         return false;
     };
+    let discard = resolve_core_trait(db, scope, &["marker", "Discard"]);
     let own = params(ty);
     !own.is_empty()
         && assumptions.list(db).iter().all(|bound| {
-            bound
-                .args(db)
-                .iter()
-                .all(|arg| params(*arg).is_disjoint(&own))
+            Some(bound.def(db)) == discard
+                || bound
+                    .args(db)
+                    .iter()
+                    .all(|arg| params(*arg).is_disjoint(&own))
                 || trait_reaches(db, bound.def(db), seal)
         })
 }
