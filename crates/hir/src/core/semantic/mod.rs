@@ -5822,9 +5822,39 @@ impl<'db> AssocTypeBounds<'db> {
         let owner_trait = self.base.owner;
         let scope = owner_trait.scope();
         let assumptions = constraints_for(db, owner_trait.into());
-        self.base.bounds(db).filter_map(move |b| {
+        let explicit = self.base.bounds(db).filter_map(move |b| {
             b.to_trait_inst(db, self.subject, self.owner_self, scope, assumptions)
-        })
+        });
+        let implicit_discard = if matches!(
+            self.subject.kind(db),
+            crate::analysis::ty::ty_def::Kind::Star
+        ) && let Some(discard_trait) =
+            crate::analysis::ty::corelib::resolve_core_trait(db, scope, &["marker", "Discard"])
+        {
+            let opted_out = self.base.bounds_raw(db).iter().any(|bound| {
+                let TypeBound::Relaxed(tr) = bound else {
+                    return false;
+                };
+                let Some(path) = tr.path(db).to_opt() else {
+                    return false;
+                };
+                matches!(
+                    crate::analysis::name_resolution::resolve_path(
+                        db,
+                        path,
+                        scope,
+                        PredicateListId::empty_list(db),
+                        false,
+                    ),
+                    Ok(crate::analysis::name_resolution::PathRes::Trait(t))
+                        if t.def(db) == discard_trait
+                )
+            });
+            (!opted_out).then(|| TraitInstId::new_simple(db, discard_trait, vec![self.subject]))
+        } else {
+            None
+        };
+        explicit.chain(implicit_discard)
     }
 }
 

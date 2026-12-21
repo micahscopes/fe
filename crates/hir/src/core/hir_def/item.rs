@@ -970,6 +970,12 @@ impl<'db> Struct<'db> {
         self.attributes(db).has_marker_attr(db, "view")
     }
 
+    /// A `#[linear]` struct cannot be implicitly discarded: every value must
+    /// be consumed along every normal control-flow path.
+    pub fn is_linear(self, db: &'db dyn HirDb) -> bool {
+        self.attributes(db).has_marker_attr(db, "linear")
+    }
+
     /// Returns the human readable string of the expected struct initializer.
     /// ## Example
     /// When `S` is a struct defined as below:
@@ -1176,6 +1182,12 @@ impl<'db> Enum<'db> {
     /// `own` parameter and no `mut` yield.
     pub fn is_view(self, db: &'db dyn HirDb) -> bool {
         self.attributes(db).has_marker_attr(db, "view")
+    }
+
+    /// A `#[linear]` enum cannot be implicitly discarded: every value must be
+    /// consumed along every normal control-flow path.
+    pub fn is_linear(self, db: &'db dyn HirDb) -> bool {
+        self.attributes(db).has_marker_attr(db, "linear")
     }
 }
 

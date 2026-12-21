@@ -338,6 +338,9 @@ impl<'db> TypeBound<'db> {
             TypeBound::Trait(trait_ref, mode) => {
                 format!("{}{}", mode.prefix(), trait_ref.pretty_print(db))
             }
+            TypeBound::Relaxed(trait_ref) => {
+                format!("?{}", trait_ref.pretty_print(db))
+            }
             TypeBound::Kind(kind) => {
                 let kind = unwrap_partial_ref(kind, "TypeBound::Kind");
                 match kind {

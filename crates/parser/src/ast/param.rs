@@ -573,6 +573,11 @@ impl TypeBound {
         support::child(self.syntax())
     }
 
+    /// The `?` before a relaxed default trait bound, such as `?Discard`.
+    pub fn question_token(&self) -> Option<SyntaxToken> {
+        support::token(self.syntax(), SK::Question)
+    }
+
     /// The `mut` or `mut?` before a trait bound: the modes it grants the
     /// trait's `mut?` methods at.
     pub fn mode_token(&self) -> Option<SyntaxToken> {
