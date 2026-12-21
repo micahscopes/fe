@@ -1,5 +1,6 @@
 mod corelib;
 mod drops;
+mod linear_types;
 mod operators;
 mod repeated_updates;
 mod runtime_body;

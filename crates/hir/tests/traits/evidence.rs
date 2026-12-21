@@ -168,11 +168,11 @@ fn a_proof_names_the_body_assumptions_it_uses() {
     // body's own bound.
     let (typed_body, callable) = method_call(&db, func(&db, top_mod, "wrapped"));
     let evidence = callable.evidence().expect("the call's goal is proved");
-    let [wrap_copy] = conds(&db, evidence) else {
-        panic!("the blanket implementation has one condition");
+    let [wrap_copy, _wrap_discard] = conds(&db, evidence) else {
+        panic!("the blanket implementation has Copy and implicit Discard conditions");
     };
-    let [t_copy] = conds(&db, *wrap_copy) else {
-        panic!("`Copy for Wrap<T>` has one condition");
+    let [t_copy, _t_discard] = conds(&db, *wrap_copy) else {
+        panic!("`Copy for Wrap<T>` has Copy and implicit Discard conditions");
     };
     assert_eq!(assumption(&db, &typed_body, *t_copy), "T: Copy");
 
@@ -319,11 +319,11 @@ fn an_instance_receives_its_callers_proofs_of_its_bounds() {
         .and_then(Callable::bound_evidence)
         .and_then(|bound| bound.entries(&db).iter().flatten().next().copied())
         .expect("the call records its proof of `T: Grow`");
-    let [wrap_copy] = conds(&db, recorded) else {
-        panic!("the blanket implementation has one condition");
+    let [wrap_copy, _wrap_discard] = conds(&db, recorded) else {
+        panic!("the blanket implementation has Copy and implicit Discard conditions");
     };
-    let [t_copy] = conds(&db, *wrap_copy) else {
-        panic!("`Copy for Wrap<T>` has one condition");
+    let [t_copy, _t_discard] = conds(&db, *wrap_copy) else {
+        panic!("`Copy for Wrap<T>` has Copy and implicit Discard conditions");
     };
     assert_eq!(assumption(&db, &outer_body, *t_copy), "T: Copy");
 
@@ -360,11 +360,11 @@ fn an_instance_receives_its_callers_proofs_of_its_bounds() {
         .callable_expr(call)
         .and_then(Callable::evidence)
         .expect("the call's goal is proved");
-    let [wrap_copy] = conds(&db, evidence) else {
-        panic!("the blanket implementation has one condition");
+    let [wrap_copy, _wrap_discard] = conds(&db, evidence) else {
+        panic!("the blanket implementation has Copy and implicit Discard conditions");
     };
-    let [u256_copy] = conds(&db, *wrap_copy) else {
-        panic!("`Copy for Wrap<T>` has one condition");
+    let [u256_copy, _u256_discard] = conds(&db, *wrap_copy) else {
+        panic!("`Copy for Wrap<T>` has Copy and implicit Discard conditions");
     };
     assert!(conds(&db, *u256_copy).is_empty());
 }
@@ -400,7 +400,7 @@ fn a_constant_body_receives_proofs_of_its_assumptions() {
     // condition `T: Copy`: the selection's proof of the condition supplies
     // it.
     let root_d = typed_body_template(&db, BodyOwner::Func(func(&db, top_mod, "root_d"), None));
-    assert_eq!(const_body_evidence(&db, &root_d.body), vec![true]);
+    assert_eq!(const_body_evidence(&db, &root_d.body), vec![true, true]);
 
     // `T::E` in `generic_e` is the trait's default once `T` is known: in
     // `generic_e<u256>`, which `root_e` makes, the use's proof of

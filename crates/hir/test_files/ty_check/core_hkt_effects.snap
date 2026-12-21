@@ -1,5 +1,5 @@
 ---
-source: crates/hir/tests/ty_check.rs
+source: crates/hir/tests/frontend/ty_check.rs
 expression: res
 input_file: test_files/ty_check/core_hkt_effects.fe
 ---
@@ -31,757 +31,784 @@ note:
   │                 ^ i32
 
 note:
-   ┌─ core_hkt_effects.fe:14:52
+   ┌─ core_hkt_effects.fe:12:53
    │
-14 │       fn call(self, _ value: own i32) -> Option<i32> {
-   │ ╭────────────────────────────────────────────────────^
-15 │ │         if value > 0 {
-16 │ │             Some(value)
-17 │ │         } else {
-18 │ │             None
-19 │ │         }
-20 │ │     }
+12 │       fn call_once(own self, _ value: own i32) -> i32 {
+   │ ╭─────────────────────────────────────────────────────^
+13 │ │         value + 1
+14 │ │     }
+   │ ╰─────^ i32
+
+note:
+   ┌─ core_hkt_effects.fe:13:9
+   │
+13 │         value + 1
+   │         ^^^^^ i32
+
+note:
+   ┌─ core_hkt_effects.fe:13:9
+   │
+13 │         value + 1
+   │         ^^^^^^^^^ i32
+
+note:
+   ┌─ core_hkt_effects.fe:13:17
+   │
+13 │         value + 1
+   │                 ^ i32
+
+note:
+   ┌─ core_hkt_effects.fe:19:61
+   │
+19 │       fn call_once(own self, _ value: own i32) -> Option<i32> {
+   │ ╭─────────────────────────────────────────────────────────────^
+20 │ │         if value > 0 {
+21 │ │             Some(value)
+22 │ │         } else {
+23 │ │             None
+24 │ │         }
+25 │ │     }
    │ ╰─────^ Option<i32>
 
 note:
-   ┌─ core_hkt_effects.fe:15:9
+   ┌─ core_hkt_effects.fe:20:9
    │
-15 │ ╭         if value > 0 {
-16 │ │             Some(value)
-17 │ │         } else {
-18 │ │             None
-19 │ │         }
+20 │ ╭         if value > 0 {
+21 │ │             Some(value)
+22 │ │         } else {
+23 │ │             None
+24 │ │         }
    │ ╰─────────^ Option<i32>
 
 note:
-   ┌─ core_hkt_effects.fe:15:12
+   ┌─ core_hkt_effects.fe:20:12
    │
-15 │         if value > 0 {
+20 │         if value > 0 {
    │            ^^^^^ i32
 
 note:
-   ┌─ core_hkt_effects.fe:15:12
+   ┌─ core_hkt_effects.fe:20:12
    │
-15 │         if value > 0 {
+20 │         if value > 0 {
    │            ^^^^^^^^^ bool
 
 note:
-   ┌─ core_hkt_effects.fe:15:20
+   ┌─ core_hkt_effects.fe:20:20
    │
-15 │         if value > 0 {
+20 │         if value > 0 {
    │                    ^ i32
 
 note:
-   ┌─ core_hkt_effects.fe:15:22
+   ┌─ core_hkt_effects.fe:20:22
    │
-15 │           if value > 0 {
+20 │           if value > 0 {
    │ ╭──────────────────────^
-16 │ │             Some(value)
-17 │ │         } else {
+21 │ │             Some(value)
+22 │ │         } else {
    │ ╰─────────^ Option<i32>
 
 note:
-   ┌─ core_hkt_effects.fe:16:13
+   ┌─ core_hkt_effects.fe:21:13
    │
-16 │             Some(value)
+21 │             Some(value)
    │             ^^^^ fn Some<i32>
 
 note:
-   ┌─ core_hkt_effects.fe:16:13
+   ┌─ core_hkt_effects.fe:21:13
    │
-16 │             Some(value)
+21 │             Some(value)
    │             ^^^^^^^^^^^ Option<i32>
 
 note:
-   ┌─ core_hkt_effects.fe:16:18
+   ┌─ core_hkt_effects.fe:21:18
    │
-16 │             Some(value)
+21 │             Some(value)
    │                  ^^^^^ i32
 
 note:
-   ┌─ core_hkt_effects.fe:17:16
+   ┌─ core_hkt_effects.fe:22:16
    │
-17 │           } else {
+22 │           } else {
    │ ╭────────────────^
-18 │ │             None
-19 │ │         }
+23 │ │             None
+24 │ │         }
    │ ╰─────────^ Option<i32>
 
 note:
-   ┌─ core_hkt_effects.fe:18:13
+   ┌─ core_hkt_effects.fe:23:13
    │
-18 │             None
+23 │             None
    │             ^^^^ Option<i32>
 
 note:
-   ┌─ core_hkt_effects.fe:25:56
+   ┌─ core_hkt_effects.fe:30:56
    │
-25 │       fn call(self, _ value: own i32) -> Result<(), i32> {
+30 │       fn call(self, _ value: own i32) -> Result<(), i32> {
    │ ╭────────────────────────────────────────────────────────^
-26 │ │         if value % 2 == 0 {
-27 │ │             Ok(value)
-28 │ │         } else {
-29 │ │             Err(())
-30 │ │         }
-31 │ │     }
+31 │ │         if value % 2 == 0 {
+32 │ │             Ok(value)
+33 │ │         } else {
+34 │ │             Err(())
+35 │ │         }
+36 │ │     }
    │ ╰─────^ Result<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:26:9
+   ┌─ core_hkt_effects.fe:31:9
    │
-26 │ ╭         if value % 2 == 0 {
-27 │ │             Ok(value)
-28 │ │         } else {
-29 │ │             Err(())
-30 │ │         }
+31 │ ╭         if value % 2 == 0 {
+32 │ │             Ok(value)
+33 │ │         } else {
+34 │ │             Err(())
+35 │ │         }
    │ ╰─────────^ Result<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:26:12
+   ┌─ core_hkt_effects.fe:31:12
    │
-26 │         if value % 2 == 0 {
+31 │         if value % 2 == 0 {
    │            ^^^^^ i32
 
 note:
-   ┌─ core_hkt_effects.fe:26:12
+   ┌─ core_hkt_effects.fe:31:12
    │
-26 │         if value % 2 == 0 {
+31 │         if value % 2 == 0 {
    │            ^^^^^^^^^ i32
 
 note:
-   ┌─ core_hkt_effects.fe:26:12
+   ┌─ core_hkt_effects.fe:31:12
    │
-26 │         if value % 2 == 0 {
+31 │         if value % 2 == 0 {
    │            ^^^^^^^^^^^^^^ bool
 
 note:
-   ┌─ core_hkt_effects.fe:26:20
+   ┌─ core_hkt_effects.fe:31:20
    │
-26 │         if value % 2 == 0 {
+31 │         if value % 2 == 0 {
    │                    ^ i32
 
 note:
-   ┌─ core_hkt_effects.fe:26:25
+   ┌─ core_hkt_effects.fe:31:25
    │
-26 │         if value % 2 == 0 {
+31 │         if value % 2 == 0 {
    │                         ^ i32
 
 note:
-   ┌─ core_hkt_effects.fe:26:27
+   ┌─ core_hkt_effects.fe:31:27
    │
-26 │           if value % 2 == 0 {
+31 │           if value % 2 == 0 {
    │ ╭───────────────────────────^
-27 │ │             Ok(value)
-28 │ │         } else {
+32 │ │             Ok(value)
+33 │ │         } else {
    │ ╰─────────^ Result<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:27:13
+   ┌─ core_hkt_effects.fe:32:13
    │
-27 │             Ok(value)
+32 │             Ok(value)
    │             ^^ fn Ok<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:27:13
+   ┌─ core_hkt_effects.fe:32:13
    │
-27 │             Ok(value)
+32 │             Ok(value)
    │             ^^^^^^^^^ Result<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:27:16
+   ┌─ core_hkt_effects.fe:32:16
    │
-27 │             Ok(value)
+32 │             Ok(value)
    │                ^^^^^ i32
 
 note:
-   ┌─ core_hkt_effects.fe:28:16
+   ┌─ core_hkt_effects.fe:33:16
    │
-28 │           } else {
+33 │           } else {
    │ ╭────────────────^
-29 │ │             Err(())
-30 │ │         }
+34 │ │             Err(())
+35 │ │         }
    │ ╰─────────^ Result<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:29:13
+   ┌─ core_hkt_effects.fe:34:13
    │
-29 │             Err(())
+34 │             Err(())
    │             ^^^ fn Err<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:29:13
+   ┌─ core_hkt_effects.fe:34:13
    │
-29 │             Err(())
+34 │             Err(())
    │             ^^^^^^^ Result<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:29:17
+   ┌─ core_hkt_effects.fe:34:17
    │
-29 │             Err(())
+34 │             Err(())
    │                 ^^ ()
 
 note:
-   ┌─ core_hkt_effects.fe:34:62
+   ┌─ core_hkt_effects.fe:39:62
    │
-34 │   fn option_monad_chain(start: own Option<i32>) -> Option<i32> {
+39 │   fn option_monad_chain(start: own Option<i32>) -> Option<i32> {
    │ ╭──────────────────────────────────────────────────────────────^
-35 │ │     let mapped = start.map(AddOne{})
-36 │ │     mapped.and_then(ToPositive{})
-37 │ │ }
+40 │ │     let mapped = start.map(AddOne{})
+41 │ │     mapped.and_then(ToPositive{})
+42 │ │ }
    │ ╰─^ Option<i32>
-
-note:
-   ┌─ core_hkt_effects.fe:35:9
-   │
-35 │     let mapped = start.map(AddOne{})
-   │         ^^^^^^ Option<i32>
-
-note:
-   ┌─ core_hkt_effects.fe:35:18
-   │
-35 │     let mapped = start.map(AddOne{})
-   │                  ^^^^^ Option<i32>
-
-note:
-   ┌─ core_hkt_effects.fe:35:18
-   │
-35 │     let mapped = start.map(AddOne{})
-   │                  ^^^^^^^^^^^^^^^^^^^ Option<i32>
-
-note:
-   ┌─ core_hkt_effects.fe:35:28
-   │
-35 │     let mapped = start.map(AddOne{})
-   │                            ^^^^^^^^ AddOne
-
-note:
-   ┌─ core_hkt_effects.fe:36:5
-   │
-36 │     mapped.and_then(ToPositive{})
-   │     ^^^^^^ Option<i32>
-
-note:
-   ┌─ core_hkt_effects.fe:36:5
-   │
-36 │     mapped.and_then(ToPositive{})
-   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Option<i32>
-
-note:
-   ┌─ core_hkt_effects.fe:36:21
-   │
-36 │     mapped.and_then(ToPositive{})
-   │                     ^^^^^^^^^^^^ ToPositive
-
-note:
-   ┌─ core_hkt_effects.fe:39:70
-   │
-39 │   fn result_monad_chain(start: own Result<(), i32>) -> Result<(), i32> {
-   │ ╭──────────────────────────────────────────────────────────────────────^
-40 │ │     let functor_mapped = start.map(AddOne{})
-41 │ │
-42 │ │     let func: Result<(), AddOne> = Ok(AddOne{})
-   · │
-46 │ │     applied.bind(ToEvenResult{})
-47 │ │ }
-   │ ╰─^ Result<(), i32>
 
 note:
    ┌─ core_hkt_effects.fe:40:9
    │
-40 │     let functor_mapped = start.map(AddOne{})
+40 │     let mapped = start.map(AddOne{})
+   │         ^^^^^^ Option<i32>
+
+note:
+   ┌─ core_hkt_effects.fe:40:18
+   │
+40 │     let mapped = start.map(AddOne{})
+   │                  ^^^^^ Option<i32>
+
+note:
+   ┌─ core_hkt_effects.fe:40:18
+   │
+40 │     let mapped = start.map(AddOne{})
+   │                  ^^^^^^^^^^^^^^^^^^^ Option<i32>
+
+note:
+   ┌─ core_hkt_effects.fe:40:28
+   │
+40 │     let mapped = start.map(AddOne{})
+   │                            ^^^^^^^^ AddOne
+
+note:
+   ┌─ core_hkt_effects.fe:41:5
+   │
+41 │     mapped.and_then(ToPositive{})
+   │     ^^^^^^ Option<i32>
+
+note:
+   ┌─ core_hkt_effects.fe:41:5
+   │
+41 │     mapped.and_then(ToPositive{})
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Option<i32>
+
+note:
+   ┌─ core_hkt_effects.fe:41:21
+   │
+41 │     mapped.and_then(ToPositive{})
+   │                     ^^^^^^^^^^^^ ToPositive
+
+note:
+   ┌─ core_hkt_effects.fe:44:70
+   │
+44 │   fn result_monad_chain(start: own Result<(), i32>) -> Result<(), i32> {
+   │ ╭──────────────────────────────────────────────────────────────────────^
+45 │ │     let functor_mapped = start.map(AddOne{})
+46 │ │
+47 │ │     let func: Result<(), AddOne> = Ok(AddOne{})
+   · │
+51 │ │     applied.bind(ToEvenResult{})
+52 │ │ }
+   │ ╰─^ Result<(), i32>
+
+note:
+   ┌─ core_hkt_effects.fe:45:9
+   │
+45 │     let functor_mapped = start.map(AddOne{})
    │         ^^^^^^^^^^^^^^ Result<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:40:26
+   ┌─ core_hkt_effects.fe:45:26
    │
-40 │     let functor_mapped = start.map(AddOne{})
+45 │     let functor_mapped = start.map(AddOne{})
    │                          ^^^^^ Result<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:40:26
+   ┌─ core_hkt_effects.fe:45:26
    │
-40 │     let functor_mapped = start.map(AddOne{})
+45 │     let functor_mapped = start.map(AddOne{})
    │                          ^^^^^^^^^^^^^^^^^^^ Result<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:40:36
+   ┌─ core_hkt_effects.fe:45:36
    │
-40 │     let functor_mapped = start.map(AddOne{})
+45 │     let functor_mapped = start.map(AddOne{})
    │                                    ^^^^^^^^ AddOne
 
 note:
-   ┌─ core_hkt_effects.fe:42:9
+   ┌─ core_hkt_effects.fe:47:9
    │
-42 │     let func: Result<(), AddOne> = Ok(AddOne{})
+47 │     let func: Result<(), AddOne> = Ok(AddOne{})
    │         ^^^^ Result<(), AddOne>
 
 note:
-   ┌─ core_hkt_effects.fe:42:36
+   ┌─ core_hkt_effects.fe:47:36
    │
-42 │     let func: Result<(), AddOne> = Ok(AddOne{})
+47 │     let func: Result<(), AddOne> = Ok(AddOne{})
    │                                    ^^ fn Ok<(), AddOne>
 
 note:
-   ┌─ core_hkt_effects.fe:42:36
+   ┌─ core_hkt_effects.fe:47:36
    │
-42 │     let func: Result<(), AddOne> = Ok(AddOne{})
+47 │     let func: Result<(), AddOne> = Ok(AddOne{})
    │                                    ^^^^^^^^^^^^ Result<(), AddOne>
 
 note:
-   ┌─ core_hkt_effects.fe:42:39
+   ┌─ core_hkt_effects.fe:47:39
    │
-42 │     let func: Result<(), AddOne> = Ok(AddOne{})
+47 │     let func: Result<(), AddOne> = Ok(AddOne{})
    │                                       ^^^^^^^^ AddOne
 
 note:
-   ┌─ core_hkt_effects.fe:43:9
+   ┌─ core_hkt_effects.fe:48:9
    │
-43 │     let value: Result<(), i32> = functor_mapped
+48 │     let value: Result<(), i32> = functor_mapped
    │         ^^^^^ Result<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:43:34
+   ┌─ core_hkt_effects.fe:48:34
    │
-43 │     let value: Result<(), i32> = functor_mapped
+48 │     let value: Result<(), i32> = functor_mapped
    │                                  ^^^^^^^^^^^^^^ Result<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:44:9
+   ┌─ core_hkt_effects.fe:49:9
    │
-44 │     let applied = func.ap(value)
+49 │     let applied = func.ap(value)
    │         ^^^^^^^ Result<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:44:19
+   ┌─ core_hkt_effects.fe:49:19
    │
-44 │     let applied = func.ap(value)
+49 │     let applied = func.ap(value)
    │                   ^^^^ Result<(), AddOne>
 
 note:
-   ┌─ core_hkt_effects.fe:44:19
+   ┌─ core_hkt_effects.fe:49:19
    │
-44 │     let applied = func.ap(value)
+49 │     let applied = func.ap(value)
    │                   ^^^^^^^^^^^^^^ Result<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:44:27
+   ┌─ core_hkt_effects.fe:49:27
    │
-44 │     let applied = func.ap(value)
+49 │     let applied = func.ap(value)
    │                           ^^^^^ Result<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:46:5
+   ┌─ core_hkt_effects.fe:51:5
    │
-46 │     applied.bind(ToEvenResult{})
+51 │     applied.bind(ToEvenResult{})
    │     ^^^^^^^ Result<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:46:5
+   ┌─ core_hkt_effects.fe:51:5
    │
-46 │     applied.bind(ToEvenResult{})
+51 │     applied.bind(ToEvenResult{})
    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Result<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:46:18
+   ┌─ core_hkt_effects.fe:51:18
    │
-46 │     applied.bind(ToEvenResult{})
+51 │     applied.bind(ToEvenResult{})
    │                  ^^^^^^^^^^^^^^ ToEvenResult
 
 note:
-   ┌─ core_hkt_effects.fe:55:22
+   ┌─ core_hkt_effects.fe:60:22
    │
-55 │     fn log(mut self) {}
+60 │     fn log(mut self) {}
    │                      ^^ ()
 
 note:
-   ┌─ core_hkt_effects.fe:60:1
+   ┌─ core_hkt_effects.fe:65:1
    │
-60 │ ╭ {
-61 │ │     logger.log()
-62 │ │
-63 │ │     let opt = Some(x)
+65 │ ╭ {
+66 │ │     logger.log()
+67 │ │
+68 │ │     let opt = Some(x)
    · │
-72 │ │     }
-73 │ │ }
+77 │ │     }
+78 │ │ }
    │ ╰─^ Result<(), Option<i32>>
 
 note:
-   ┌─ core_hkt_effects.fe:61:5
+   ┌─ core_hkt_effects.fe:66:5
    │
-61 │     logger.log()
+66 │     logger.log()
    │     ^^^^^^ logger
 
 note:
-   ┌─ core_hkt_effects.fe:61:5
+   ┌─ core_hkt_effects.fe:66:5
    │
-61 │     logger.log()
+66 │     logger.log()
    │     ^^^^^^^^^^^^ ()
 
 note:
-   ┌─ core_hkt_effects.fe:63:9
+   ┌─ core_hkt_effects.fe:68:9
    │
-63 │     let opt = Some(x)
+68 │     let opt = Some(x)
    │         ^^^ Option<i32>
 
 note:
-   ┌─ core_hkt_effects.fe:63:15
+   ┌─ core_hkt_effects.fe:68:15
    │
-63 │     let opt = Some(x)
+68 │     let opt = Some(x)
    │               ^^^^ fn Some<i32>
 
 note:
-   ┌─ core_hkt_effects.fe:63:15
+   ┌─ core_hkt_effects.fe:68:15
    │
-63 │     let opt = Some(x)
+68 │     let opt = Some(x)
    │               ^^^^^^^ Option<i32>
 
 note:
-   ┌─ core_hkt_effects.fe:63:20
+   ┌─ core_hkt_effects.fe:68:20
    │
-63 │     let opt = Some(x)
+68 │     let opt = Some(x)
    │                    ^ i32
 
 note:
-   ┌─ core_hkt_effects.fe:64:9
+   ┌─ core_hkt_effects.fe:69:9
    │
-64 │     let opt_chain = option_monad_chain(start: opt)
+69 │     let opt_chain = option_monad_chain(start: opt)
    │         ^^^^^^^^^ Option<i32>
 
 note:
-   ┌─ core_hkt_effects.fe:64:21
+   ┌─ core_hkt_effects.fe:69:21
    │
-64 │     let opt_chain = option_monad_chain(start: opt)
+69 │     let opt_chain = option_monad_chain(start: opt)
    │                     ^^^^^^^^^^^^^^^^^^ fn option_monad_chain
 
 note:
-   ┌─ core_hkt_effects.fe:64:21
+   ┌─ core_hkt_effects.fe:69:21
    │
-64 │     let opt_chain = option_monad_chain(start: opt)
+69 │     let opt_chain = option_monad_chain(start: opt)
    │                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Option<i32>
 
 note:
-   ┌─ core_hkt_effects.fe:64:47
+   ┌─ core_hkt_effects.fe:69:47
    │
-64 │     let opt_chain = option_monad_chain(start: opt)
+69 │     let opt_chain = option_monad_chain(start: opt)
    │                                               ^^^ Option<i32>
-
-note:
-   ┌─ core_hkt_effects.fe:66:9
-   │
-66 │     let base = Ok(x)
-   │         ^^^^ Result<(), i32>
-
-note:
-   ┌─ core_hkt_effects.fe:66:16
-   │
-66 │     let base = Ok(x)
-   │                ^^ fn Ok<(), i32>
-
-note:
-   ┌─ core_hkt_effects.fe:66:16
-   │
-66 │     let base = Ok(x)
-   │                ^^^^^ Result<(), i32>
-
-note:
-   ┌─ core_hkt_effects.fe:66:19
-   │
-66 │     let base = Ok(x)
-   │                   ^ i32
-
-note:
-   ┌─ core_hkt_effects.fe:67:9
-   │
-67 │     let res_chain = result_monad_chain(start: base)
-   │         ^^^^^^^^^ Result<(), i32>
-
-note:
-   ┌─ core_hkt_effects.fe:67:21
-   │
-67 │     let res_chain = result_monad_chain(start: base)
-   │                     ^^^^^^^^^^^^^^^^^^ fn result_monad_chain
-
-note:
-   ┌─ core_hkt_effects.fe:67:21
-   │
-67 │     let res_chain = result_monad_chain(start: base)
-   │                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Result<(), i32>
-
-note:
-   ┌─ core_hkt_effects.fe:67:47
-   │
-67 │     let res_chain = result_monad_chain(start: base)
-   │                                               ^^^^ Result<(), i32>
-
-note:
-   ┌─ core_hkt_effects.fe:69:5
-   │
-69 │ ╭     match res_chain {
-70 │ │         Ok(_) => Ok(opt_chain)
-71 │ │         Err(e) => Err(e)
-72 │ │     }
-   │ ╰─────^ Result<(), Option<i32>>
-
-note:
-   ┌─ core_hkt_effects.fe:69:11
-   │
-69 │     match res_chain {
-   │           ^^^^^^^^^ Result<(), i32>
-
-note:
-   ┌─ core_hkt_effects.fe:70:9
-   │
-70 │         Ok(_) => Ok(opt_chain)
-   │         ^^^^^ Result<(), i32>
-
-note:
-   ┌─ core_hkt_effects.fe:70:12
-   │
-70 │         Ok(_) => Ok(opt_chain)
-   │            ^ i32
-
-note:
-   ┌─ core_hkt_effects.fe:70:18
-   │
-70 │         Ok(_) => Ok(opt_chain)
-   │                  ^^ fn Ok<(), Option<i32>>
-
-note:
-   ┌─ core_hkt_effects.fe:70:18
-   │
-70 │         Ok(_) => Ok(opt_chain)
-   │                  ^^^^^^^^^^^^^ Result<(), Option<i32>>
-
-note:
-   ┌─ core_hkt_effects.fe:70:21
-   │
-70 │         Ok(_) => Ok(opt_chain)
-   │                     ^^^^^^^^^ Option<i32>
 
 note:
    ┌─ core_hkt_effects.fe:71:9
    │
-71 │         Err(e) => Err(e)
-   │         ^^^^^^ Result<(), i32>
+71 │     let base = Ok(x)
+   │         ^^^^ Result<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:71:13
+   ┌─ core_hkt_effects.fe:71:16
    │
-71 │         Err(e) => Err(e)
-   │             ^ ()
+71 │     let base = Ok(x)
+   │                ^^ fn Ok<(), i32>
+
+note:
+   ┌─ core_hkt_effects.fe:71:16
+   │
+71 │     let base = Ok(x)
+   │                ^^^^^ Result<(), i32>
 
 note:
    ┌─ core_hkt_effects.fe:71:19
    │
-71 │         Err(e) => Err(e)
-   │                   ^^^ fn Err<(), Option<i32>>
+71 │     let base = Ok(x)
+   │                   ^ i32
 
 note:
-   ┌─ core_hkt_effects.fe:71:19
+   ┌─ core_hkt_effects.fe:72:9
    │
-71 │         Err(e) => Err(e)
-   │                   ^^^^^^ Result<(), Option<i32>>
+72 │     let res_chain = result_monad_chain(start: base)
+   │         ^^^^^^^^^ Result<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:71:23
+   ┌─ core_hkt_effects.fe:72:21
    │
-71 │         Err(e) => Err(e)
-   │                       ^ ()
+72 │     let res_chain = result_monad_chain(start: base)
+   │                     ^^^^^^^^^^^^^^^^^^ fn result_monad_chain
 
 note:
-   ┌─ core_hkt_effects.fe:75:89
+   ┌─ core_hkt_effects.fe:72:21
    │
-75 │   pub fn with_logger<R, L: Logger, F: Fn() -> R>(logger: own L, _ func: F) -> R uses F::E {
-   │ ╭─────────────────────────────────────────────────────────────────────────────────────────^
-76 │ │     with (Logger = logger) {
-77 │ │         func()
-78 │ │     }
-79 │ │ }
-   │ ╰─^ R
+72 │     let res_chain = result_monad_chain(start: base)
+   │                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Result<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:76:5
+   ┌─ core_hkt_effects.fe:72:47
    │
-76 │ ╭     with (Logger = logger) {
-77 │ │         func()
-78 │ │     }
-   │ ╰─────^ R
+72 │     let res_chain = result_monad_chain(start: base)
+   │                                               ^^^^ Result<(), i32>
 
 note:
-   ┌─ core_hkt_effects.fe:76:20
+   ┌─ core_hkt_effects.fe:74:5
    │
-76 │     with (Logger = logger) {
-   │                    ^^^^^^ L
-
-note:
-   ┌─ core_hkt_effects.fe:76:28
-   │
-76 │       with (Logger = logger) {
-   │ ╭────────────────────────────^
-77 │ │         func()
-78 │ │     }
-   │ ╰─────^ R
-
-note:
-   ┌─ core_hkt_effects.fe:77:9
-   │
-77 │         func()
-   │         ^^^^ F
-
-note:
-   ┌─ core_hkt_effects.fe:77:9
-   │
-77 │         func()
-   │         ^^^^^^ R
-
-note:
-   ┌─ core_hkt_effects.fe:83:1
-   │
-83 │ ╭ {
-84 │ │     logger.log()
-85 │ │ }
-   │ ╰─^ ()
-
-note:
-   ┌─ core_hkt_effects.fe:84:5
-   │
-84 │     logger.log()
-   │     ^^^^^^ logger
-
-note:
-   ┌─ core_hkt_effects.fe:84:5
-   │
-84 │     logger.log()
-   │     ^^^^^^^^^^^^ ()
-
-note:
-   ┌─ core_hkt_effects.fe:89:46
-   │
-89 │       fn call(self) -> Result<(), Option<i32>> {
-   │ ╭──────────────────────────────────────────────^
-90 │ │         with (Logger = ConsoleLogger {}) {
-91 │ │             log_once()
-92 │ │             log_and_chain(x: 10)
-93 │ │         }
-94 │ │     }
+74 │ ╭     match res_chain {
+75 │ │         Ok(_) => Ok(opt_chain)
+76 │ │         Err(e) => Err(e)
+77 │ │     }
    │ ╰─────^ Result<(), Option<i32>>
 
 note:
-   ┌─ core_hkt_effects.fe:90:9
+   ┌─ core_hkt_effects.fe:74:11
    │
-90 │ ╭         with (Logger = ConsoleLogger {}) {
-91 │ │             log_once()
-92 │ │             log_and_chain(x: 10)
-93 │ │         }
+74 │     match res_chain {
+   │           ^^^^^^^^^ Result<(), i32>
+
+note:
+   ┌─ core_hkt_effects.fe:75:9
+   │
+75 │         Ok(_) => Ok(opt_chain)
+   │         ^^^^^ Result<(), i32>
+
+note:
+   ┌─ core_hkt_effects.fe:75:12
+   │
+75 │         Ok(_) => Ok(opt_chain)
+   │            ^ i32
+
+note:
+   ┌─ core_hkt_effects.fe:75:18
+   │
+75 │         Ok(_) => Ok(opt_chain)
+   │                  ^^ fn Ok<(), Option<i32>>
+
+note:
+   ┌─ core_hkt_effects.fe:75:18
+   │
+75 │         Ok(_) => Ok(opt_chain)
+   │                  ^^^^^^^^^^^^^ Result<(), Option<i32>>
+
+note:
+   ┌─ core_hkt_effects.fe:75:21
+   │
+75 │         Ok(_) => Ok(opt_chain)
+   │                     ^^^^^^^^^ Option<i32>
+
+note:
+   ┌─ core_hkt_effects.fe:76:9
+   │
+76 │         Err(e) => Err(e)
+   │         ^^^^^^ Result<(), i32>
+
+note:
+   ┌─ core_hkt_effects.fe:76:13
+   │
+76 │         Err(e) => Err(e)
+   │             ^ ()
+
+note:
+   ┌─ core_hkt_effects.fe:76:19
+   │
+76 │         Err(e) => Err(e)
+   │                   ^^^ fn Err<(), Option<i32>>
+
+note:
+   ┌─ core_hkt_effects.fe:76:19
+   │
+76 │         Err(e) => Err(e)
+   │                   ^^^^^^ Result<(), Option<i32>>
+
+note:
+   ┌─ core_hkt_effects.fe:76:23
+   │
+76 │         Err(e) => Err(e)
+   │                       ^ ()
+
+note:
+   ┌─ core_hkt_effects.fe:80:89
+   │
+80 │   pub fn with_logger<R, L: Logger, F: Fn() -> R>(logger: own L, _ func: F) -> R uses F::E {
+   │ ╭─────────────────────────────────────────────────────────────────────────────────────────^
+81 │ │     with (Logger = logger) {
+82 │ │         func()
+83 │ │     }
+84 │ │ }
+   │ ╰─^ R
+
+note:
+   ┌─ core_hkt_effects.fe:81:5
+   │
+81 │ ╭     with (Logger = logger) {
+82 │ │         func()
+83 │ │     }
+   │ ╰─────^ R
+
+note:
+   ┌─ core_hkt_effects.fe:81:20
+   │
+81 │     with (Logger = logger) {
+   │                    ^^^^^^ L
+
+note:
+   ┌─ core_hkt_effects.fe:81:28
+   │
+81 │       with (Logger = logger) {
+   │ ╭────────────────────────────^
+82 │ │         func()
+83 │ │     }
+   │ ╰─────^ R
+
+note:
+   ┌─ core_hkt_effects.fe:82:9
+   │
+82 │         func()
+   │         ^^^^ F
+
+note:
+   ┌─ core_hkt_effects.fe:82:9
+   │
+82 │         func()
+   │         ^^^^^^ R
+
+note:
+   ┌─ core_hkt_effects.fe:88:1
+   │
+88 │ ╭ {
+89 │ │     logger.log()
+90 │ │ }
+   │ ╰─^ ()
+
+note:
+   ┌─ core_hkt_effects.fe:89:5
+   │
+89 │     logger.log()
+   │     ^^^^^^ logger
+
+note:
+   ┌─ core_hkt_effects.fe:89:5
+   │
+89 │     logger.log()
+   │     ^^^^^^^^^^^^ ()
+
+note:
+   ┌─ core_hkt_effects.fe:94:46
+   │
+94 │       fn call(self) -> Result<(), Option<i32>> {
+   │ ╭──────────────────────────────────────────────^
+95 │ │         with (Logger = ConsoleLogger {}) {
+96 │ │             log_once()
+97 │ │             log_and_chain(x: 10)
+98 │ │         }
+99 │ │     }
+   │ ╰─────^ Result<(), Option<i32>>
+
+note:
+   ┌─ core_hkt_effects.fe:95:9
+   │
+95 │ ╭         with (Logger = ConsoleLogger {}) {
+96 │ │             log_once()
+97 │ │             log_and_chain(x: 10)
+98 │ │         }
    │ ╰─────────^ Result<(), Option<i32>>
 
 note:
-   ┌─ core_hkt_effects.fe:90:24
+   ┌─ core_hkt_effects.fe:95:24
    │
-90 │         with (Logger = ConsoleLogger {}) {
+95 │         with (Logger = ConsoleLogger {}) {
    │                        ^^^^^^^^^^^^^^^^ ConsoleLogger
 
 note:
-   ┌─ core_hkt_effects.fe:90:42
+   ┌─ core_hkt_effects.fe:95:42
    │
-90 │           with (Logger = ConsoleLogger {}) {
+95 │           with (Logger = ConsoleLogger {}) {
    │ ╭──────────────────────────────────────────^
-91 │ │             log_once()
-92 │ │             log_and_chain(x: 10)
-93 │ │         }
+96 │ │             log_once()
+97 │ │             log_and_chain(x: 10)
+98 │ │         }
    │ ╰─────────^ Result<(), Option<i32>>
 
 note:
-   ┌─ core_hkt_effects.fe:91:13
+   ┌─ core_hkt_effects.fe:96:13
    │
-91 │             log_once()
+96 │             log_once()
    │             ^^^^^^^^ fn log_once
 
 note:
-   ┌─ core_hkt_effects.fe:91:13
+   ┌─ core_hkt_effects.fe:96:13
    │
-91 │             log_once()
+96 │             log_once()
    │             ^^^^^^^^^^ ()
 
 note:
-   ┌─ core_hkt_effects.fe:92:13
+   ┌─ core_hkt_effects.fe:97:13
    │
-92 │             log_and_chain(x: 10)
+97 │             log_and_chain(x: 10)
    │             ^^^^^^^^^^^^^ fn log_and_chain
 
 note:
-   ┌─ core_hkt_effects.fe:92:13
+   ┌─ core_hkt_effects.fe:97:13
    │
-92 │             log_and_chain(x: 10)
+97 │             log_and_chain(x: 10)
    │             ^^^^^^^^^^^^^^^^^^^^ Result<(), Option<i32>>
 
 note:
-   ┌─ core_hkt_effects.fe:92:30
+   ┌─ core_hkt_effects.fe:97:30
    │
-92 │             log_and_chain(x: 10)
+97 │             log_and_chain(x: 10)
    │                              ^^ i32
 
 note:
-    ┌─ core_hkt_effects.fe:97:26
+    ┌─ core_hkt_effects.fe:102:26
     │
- 97 │   pub fn use_with_logger() {
+102 │   pub fn use_with_logger() {
     │ ╭──────────────────────────^
- 98 │ │     let logger = ConsoleLogger {}
- 99 │ │     let result: Result<(), Option<i32>> = with_logger(logger, RunWithLogger{})
-100 │ │     let _ = result
-101 │ │ }
+103 │ │     let logger = ConsoleLogger {}
+104 │ │     let result: Result<(), Option<i32>> = with_logger(logger, RunWithLogger{})
+105 │ │     let _ = result
+106 │ │ }
     │ ╰─^ ()
 
 note:
-   ┌─ core_hkt_effects.fe:98:9
-   │
-98 │     let logger = ConsoleLogger {}
-   │         ^^^^^^ ConsoleLogger
-
-note:
-   ┌─ core_hkt_effects.fe:98:18
-   │
-98 │     let logger = ConsoleLogger {}
-   │                  ^^^^^^^^^^^^^^^^ ConsoleLogger
-
-note:
-   ┌─ core_hkt_effects.fe:99:9
-   │
-99 │     let result: Result<(), Option<i32>> = with_logger(logger, RunWithLogger{})
-   │         ^^^^^^ Result<(), Option<i32>>
-
-note:
-   ┌─ core_hkt_effects.fe:99:43
-   │
-99 │     let result: Result<(), Option<i32>> = with_logger(logger, RunWithLogger{})
-   │                                           ^^^^^^^^^^^ fn with_logger<Result<(), Option<i32>>, ConsoleLogger, RunWithLogger>
-
-note:
-   ┌─ core_hkt_effects.fe:99:43
-   │
-99 │     let result: Result<(), Option<i32>> = with_logger(logger, RunWithLogger{})
-   │                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Result<(), Option<i32>>
-
-note:
-   ┌─ core_hkt_effects.fe:99:55
-   │
-99 │     let result: Result<(), Option<i32>> = with_logger(logger, RunWithLogger{})
-   │                                                       ^^^^^^ ConsoleLogger
-
-note:
-   ┌─ core_hkt_effects.fe:99:63
-   │
-99 │     let result: Result<(), Option<i32>> = with_logger(logger, RunWithLogger{})
-   │                                                               ^^^^^^^^^^^^^^^ RunWithLogger
-
-note:
-    ┌─ core_hkt_effects.fe:100:9
+    ┌─ core_hkt_effects.fe:103:9
     │
-100 │     let _ = result
+103 │     let logger = ConsoleLogger {}
+    │         ^^^^^^ ConsoleLogger
+
+note:
+    ┌─ core_hkt_effects.fe:103:18
+    │
+103 │     let logger = ConsoleLogger {}
+    │                  ^^^^^^^^^^^^^^^^ ConsoleLogger
+
+note:
+    ┌─ core_hkt_effects.fe:104:9
+    │
+104 │     let result: Result<(), Option<i32>> = with_logger(logger, RunWithLogger{})
+    │         ^^^^^^ Result<(), Option<i32>>
+
+note:
+    ┌─ core_hkt_effects.fe:104:43
+    │
+104 │     let result: Result<(), Option<i32>> = with_logger(logger, RunWithLogger{})
+    │                                           ^^^^^^^^^^^ fn with_logger<Result<(), Option<i32>>, ConsoleLogger, RunWithLogger>
+
+note:
+    ┌─ core_hkt_effects.fe:104:43
+    │
+104 │     let result: Result<(), Option<i32>> = with_logger(logger, RunWithLogger{})
+    │                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Result<(), Option<i32>>
+
+note:
+    ┌─ core_hkt_effects.fe:104:55
+    │
+104 │     let result: Result<(), Option<i32>> = with_logger(logger, RunWithLogger{})
+    │                                                       ^^^^^^ ConsoleLogger
+
+note:
+    ┌─ core_hkt_effects.fe:104:63
+    │
+104 │     let result: Result<(), Option<i32>> = with_logger(logger, RunWithLogger{})
+    │                                                               ^^^^^^^^^^^^^^^ RunWithLogger
+
+note:
+    ┌─ core_hkt_effects.fe:105:9
+    │
+105 │     let _ = result
     │         ^ Result<(), Option<i32>>
 
 note:
-    ┌─ core_hkt_effects.fe:100:13
+    ┌─ core_hkt_effects.fe:105:13
     │
-100 │     let _ = result
+105 │     let _ = result
     │             ^^^^^^ Result<(), Option<i32>>

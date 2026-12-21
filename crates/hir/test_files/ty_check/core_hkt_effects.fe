@@ -1,6 +1,6 @@
 use core::option::Option::{self, Some, None}
 use core::result::Result::{self, Ok, Err}
-use core::functional::{Fn, Functor, Applicative, Monad}
+use core::functional::{Fn, FnOnce, Functor, Applicative, Monad}
 
 struct AddOne {}
 impl Fn(own i32) -> i32 for AddOne {
@@ -8,10 +8,15 @@ impl Fn(own i32) -> i32 for AddOne {
         value + 1
     }
 }
+impl FnOnce(own i32) -> i32 for AddOne {
+    fn call_once(own self, _ value: own i32) -> i32 {
+        value + 1
+    }
+}
 
 struct ToPositive {}
-impl Fn(own i32) -> Option<i32> for ToPositive {
-    fn call(self, _ value: own i32) -> Option<i32> {
+impl FnOnce(own i32) -> Option<i32> for ToPositive {
+    fn call_once(own self, _ value: own i32) -> Option<i32> {
         if value > 0 {
             Some(value)
         } else {

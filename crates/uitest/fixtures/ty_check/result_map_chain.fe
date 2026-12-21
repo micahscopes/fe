@@ -1,4 +1,4 @@
-use core::functional::Fn
+use core::functional::FnOnce
 use core::result::Result::{self, Ok}
 
 struct Wrap {
@@ -6,15 +6,15 @@ struct Wrap {
 }
 
 struct ToWrap {}
-impl Fn(own u256) -> Wrap for ToWrap {
-    fn call(self, _ x: own u256) -> Wrap {
+impl FnOnce(own u256) -> Wrap for ToWrap {
+    fn call_once(own self, _ x: own u256) -> Wrap {
         Wrap { val: x }
     }
 }
 
 struct FromWrap {}
-impl Fn(own Wrap) -> u256 for FromWrap {
-    fn call(self, _ w: own Wrap) -> u256 {
+impl FnOnce(own Wrap) -> u256 for FromWrap {
+    fn call_once(own self, _ w: own Wrap) -> u256 {
         w.val
     }
 }

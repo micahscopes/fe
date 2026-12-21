@@ -1,13 +1,13 @@
 ---
-source: crates/hir/tests/ty_check.rs
+source: crates/hir/tests/frontend/ty_check.rs
 expression: res
 input_file: test_files/ty_check/result_map_chain.fe
 ---
 note:
-   ┌─ result_map_chain.fe:10:42
+   ┌─ result_map_chain.fe:10:51
    │
-10 │       fn call(self, _ x: own u256) -> Wrap {
-   │ ╭──────────────────────────────────────────^
+10 │       fn call_once(own self, _ x: own u256) -> Wrap {
+   │ ╭───────────────────────────────────────────────────^
 11 │ │         Wrap { val: x }
 12 │ │     }
    │ ╰─────^ Wrap
@@ -25,10 +25,10 @@ note:
    │                     ^ u256
 
 note:
-   ┌─ result_map_chain.fe:17:42
+   ┌─ result_map_chain.fe:17:51
    │
-17 │       fn call(self, _ w: own Wrap) -> u256 {
-   │ ╭──────────────────────────────────────────^
+17 │       fn call_once(own self, _ w: own Wrap) -> u256 {
+   │ ╭───────────────────────────────────────────────────^
 18 │ │         w.val
 19 │ │     }
    │ ╰─────^ u256

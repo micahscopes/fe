@@ -276,7 +276,7 @@ fn f<X: A>() -> bool {
 
     assert_eq!(
         preds,
-        vec!["X: A".to_string()],
-        "module-level function param env should be exactly its declared bounds"
+        vec!["X: A".to_string(), "X: Discard".to_string()],
+        "module-level function param env should be its declared bounds plus implicit Discard"
     );
 }
