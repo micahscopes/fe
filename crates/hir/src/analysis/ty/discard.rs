@@ -104,13 +104,13 @@ fn discard_components<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<
             // when it does not normalize further (e.g. an abstract `P::Out` or
             // a stuck/divergent projection), so normalizable projections like
             // `<Src<P> as Make>::Value` resolve uniquely via normalization.
-            if normalize_ty(
+            let norm = normalize_ty(
                 db,
                 ty,
                 assoc.trait_.def(db).scope(),
                 PredicateListId::empty_list(db),
-            ) != ty
-            {
+            );
+            if norm != ty && !norm.has_projection(db) && !norm.has_invalid(db) {
                 return None;
             }
             Some(
@@ -124,7 +124,7 @@ fn discard_components<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<
             if adt.adt_ref(db).is_linear(db) || args.len() != adt.params(db).len() {
                 return None;
             }
-            if adt_drop_impl(db, adt.adt_ref(db)).is_some() {
+            if adt_drop_impl(db, adt.adt_ref(db)).is_some() || adt.recursive_cycle(db).is_some() {
                 return Some(Vec::new());
             }
             Some(

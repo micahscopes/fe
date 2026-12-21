@@ -2620,7 +2620,7 @@ pub(crate) fn const_body_resolution_reenters<'db>(
                     // Instantiate with the args this body is evaluated under
                     // so impl overrides resolve (a default-body cycle only
                     // closes through the concrete impl's override).
-                    let assoc = assoc.with_inst(capture.specialize(db, assoc.inst()));
+                    let assoc = capture.specialize(db, assoc);
                     const_ty_from_assoc_const_use(db, assoc).and_then(|const_ty| {
                         match const_ty.data(db) {
                             ConstTyData::UnEvaluated {

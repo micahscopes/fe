@@ -10,4 +10,4 @@ error[6-0003]: trait bound is not satisfied
    │     ^^^^^
    │     │
    │     `Memory<Memory<Memory<T>>>` doesn't implement `Trait1`
-   │     trait bound `T: Trait2<_>` is not satisfied
+   │     trait bound `_: Discard` is not satisfied

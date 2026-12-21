@@ -10,4 +10,4 @@ error[6-0003]: trait bound is not satisfied
    │                ^^^^^^^^^^^^^^^^^^^^^^^
    │                │
    │                `W<T::Tail>` doesn't implement `Tr`
-   │                trait bound `T::Tail: Seq` is not satisfied
+   │                trait bound `T::Tail: Discard` is not satisfied
