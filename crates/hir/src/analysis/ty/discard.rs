@@ -63,7 +63,9 @@ fn discard_components<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<
         ),
         TyData::TyBase(TyBase::Prim(_))
         | TyData::TyBase(TyBase::Func(_) | TyBase::Contract(_) | TyBase::TraitFamily(_))
-        | TyData::Never => Some(Vec::new()),
+        | TyData::Never
+        | TyData::Invalid(_)
+        | TyData::TyVar(_) => Some(Vec::new()),
         TyData::TyBase(TyBase::Shape(ShapeCon::Value)) => Some(
             args.iter()
                 .copied()
@@ -72,12 +74,52 @@ fn discard_components<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<
         ),
         TyData::TyBase(TyBase::Shape(_)) => Some(Vec::new()),
         TyData::TyBase(TyBase::Closure(closure)) => Some(closure.captures(db).to_vec()),
-        TyData::TyParam(_) | TyData::AssocTy(_) if !args.is_empty() => Some(
+        TyData::TyParam(param)
+            if param.is_trait_self()
+                && matches!(
+                    param.owner,
+                    crate::hir_def::scope_graph::ScopeId::Item(crate::hir_def::ItemKind::Trait(
+                        trait_,
+                    ))
+                        if super::trait_resolution::constraint::trait_has_implicit_self_discard(
+                            db,
+                            trait_,
+                            ty,
+                        )
+                ) =>
+        {
+            Some(Vec::new())
+        }
+        TyData::TyParam(_) if !args.is_empty() => Some(
             args.iter()
                 .copied()
                 .filter(|arg| matches!(arg.kind(db), Kind::Star))
                 .collect(),
         ),
+        TyData::AssocTy(assoc) => {
+            if !assoc_ty_has_implicit_discard(db, *assoc) {
+                return None;
+            }
+            // Only prove `Discard` directly for an unnormalized associated type
+            // when it does not normalize further (e.g. an abstract `P::Out` or
+            // a stuck/divergent projection), so normalizable projections like
+            // `<Src<P> as Make>::Value` resolve uniquely via normalization.
+            if normalize_ty(
+                db,
+                ty,
+                assoc.trait_.def(db).scope(),
+                PredicateListId::empty_list(db),
+            ) != ty
+            {
+                return None;
+            }
+            Some(
+                args.iter()
+                    .copied()
+                    .filter(|arg| matches!(arg.kind(db), Kind::Star))
+                    .collect(),
+            )
+        }
         TyData::TyBase(TyBase::Adt(adt)) => {
             if adt.adt_ref(db).is_linear(db) || args.len() != adt.params(db).len() {
                 return None;
@@ -102,4 +144,39 @@ fn discard_components<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<
         }
         _ => None,
     }
+}
+
+/// Whether an abstract associated type `assoc` carries an implicit `Discard`
+/// bound (i.e. its declaration on the trait does not opt out via `: ?Discard`).
+fn assoc_ty_has_implicit_discard<'db>(
+    db: &'db dyn HirAnalysisDb,
+    assoc: super::ty_def::AssocTy<'db>,
+) -> bool {
+    let trait_ = assoc.trait_.def(db);
+    let scope = trait_.scope();
+    let Some(discard_trait) = resolve_core_trait(db, scope, &["marker", "Discard"]) else {
+        return false;
+    };
+    let Some(decl) = trait_.assoc_ty(db, assoc.name) else {
+        return false;
+    };
+    let opted_out = decl.bounds.iter().any(|bound| {
+        let crate::hir_def::TypeBound::Relaxed(tr) = bound else {
+            return false;
+        };
+        let Some(path) = tr.path(db).to_opt() else {
+            return false;
+        };
+        matches!(
+            crate::analysis::name_resolution::resolve_path(
+                db,
+                path,
+                scope,
+                PredicateListId::empty_list(db),
+                false,
+            ),
+            Ok(crate::analysis::name_resolution::PathRes::Trait(t)) if t.def(db) == discard_trait
+        )
+    });
+    !opted_out
 }

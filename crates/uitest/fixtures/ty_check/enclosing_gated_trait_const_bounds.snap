@@ -1,8 +1,14 @@
 ---
-source: crates/uitest/tests/ty_check.rs
+source: tests/ty_check.rs
 expression: diags
 input_file: fixtures/ty_check/enclosing_gated_trait_const_bounds.fe
 ---
+error[2-0002]: `LEN` is not found
+   ┌─ enclosing_gated_trait_const_bounds.fe:81:55
+   │
+81 │     fn need<const N: usize, U: Has<{ Marker<Self, N>::LEN }>>() {}
+   │                                                       ^^^ `LEN` is not found
+
 error[6-0003]: trait bound is not satisfied
    ┌─ enclosing_gated_trait_const_bounds.fe:50:34
    │

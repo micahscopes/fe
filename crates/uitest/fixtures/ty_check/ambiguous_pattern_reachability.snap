@@ -1,5 +1,5 @@
 ---
-source: crates/uitest/tests/ty_check.rs
+source: tests/ty_check.rs
 expression: diags
 input_file: fixtures/ty_check/ambiguous_pattern_reachability.fe
 ---
@@ -12,9 +12,9 @@ error[2-0004]: `Some` is ambiguous
 10 │         Some(x) => x
    │         ^^^^ `Some` is ambiguous
    │
-   ┌─ src/option.fe:13:5
+   ┌─ src/option.fe:15:5
    │
-13 │     Some(T)
+15 │     Some(T)
    │     ---- candidate 1 (from implicit import)
 
 error[2-0004]: `None` is ambiguous
@@ -26,9 +26,9 @@ error[2-0004]: `None` is ambiguous
 11 │         None => 0
    │         ^^^^ `None` is ambiguous
    │
-   ┌─ src/option.fe:12:5
+   ┌─ src/option.fe:14:5
    │
-12 │     None,
+14 │     None,
    │     ---- candidate 1 (from implicit import)
 
 error[2-0004]: `Some` is ambiguous
@@ -40,7 +40,7 @@ error[2-0004]: `Some` is ambiguous
 16 │     let _ = Some(1)
    │             ^^^^ `Some` is ambiguous
    │
-   ┌─ src/option.fe:13:5
+   ┌─ src/option.fe:15:5
    │
-13 │     Some(T)
+15 │     Some(T)
    │     ---- candidate 1 (from implicit import)

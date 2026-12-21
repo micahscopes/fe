@@ -2711,16 +2711,6 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 if clearable_implementor(self.db, structural_goal).is_some() {
                     clauses.push(Clause::Clearable);
                 }
-                let is_discard_ty_var = structural_goal.self_ty(self.db).is_ty_var(self.db)
-                    && crate::analysis::ty::corelib::resolve_core_trait(
-                        self.db,
-                        structural_goal.def(self.db).scope(),
-                        &["marker", "Discard"],
-                    ) == Some(structural_goal.def(self.db));
-                if is_discard_ty_var {
-                    clauses.push(Clause::Discard);
-                    return Ok(CallbackOutcome::Continue(clauses));
-                }
                 if discard_implementor(self.db, structural_goal).is_some() {
                     clauses.push(Clause::Discard);
                 }
@@ -2995,11 +2985,6 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         ))
                     }
                     Clause::Clearable | Clause::Discard | Clause::CallableCopy => {
-                        if matches!(clause, Clause::Discard)
-                            && structural_goal.self_ty(self.db).is_ty_var(self.db)
-                        {
-                            return Ok(self.answer_trait_undecided(key, &mut table, query.goal));
-                        }
                         let implementor = match clause {
                             Clause::Clearable => clearable_implementor(self.db, structural_goal),
                             Clause::Discard => discard_implementor(self.db, structural_goal),

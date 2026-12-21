@@ -1,5 +1,5 @@
 ---
-source: crates/uitest/tests/ty_check.rs
+source: tests/ty_check.rs
 expression: diags
 input_file: fixtures/ty_check/sum_shape_methods.fe
 ---
@@ -15,9 +15,9 @@ error[8-0023]: argument number mismatch
 33 │     v.get(0).unwrap(1)
    │                    ^^^ expected 1 arguments, but 2 given
    │
-   ┌─ src/option.fe:60:12
+   ┌─ src/option.fe:62:12
    │
-60 │     pub fn unwrap(own self) -> T {
+62 │     pub fn unwrap(own self) -> T {
    │            ------ function defined here
 
 error[8-0070]: an access is not a value

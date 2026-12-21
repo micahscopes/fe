@@ -560,3 +560,35 @@ pub fn dynamic_overwrite(_ arr: mut [Tok; 2], _ i: usize) {{
         "linear value of type `Tok` must be consumed before being discarded",
     );
 }
+
+#[test]
+fn assoc_ty_opt_out_rejects_discard_and_default_accepts() {
+    // Associated type opting out with `: ?Discard` cannot be dropped in generic code.
+    assert_err_contains(
+        r#"
+pub trait Producer {
+    type Out: ?Discard
+    fn make() -> Self::Out
+}
+
+pub fn leak<P: Producer>() {
+    let x: P::Out = P::make()
+}
+"#,
+        "linear value discarded",
+    );
+
+    // Associated type without `?Discard` carries implicit `Discard` and may be dropped.
+    assert_ok(
+        r#"
+pub trait DefaultProducer {
+    type Out
+    fn make() -> Self::Out
+}
+
+pub fn drop_ok<P: DefaultProducer>() {
+    let x: P::Out = P::make()
+}
+"#,
+    );
+}

@@ -1771,10 +1771,11 @@ impl<'db> PredicateListId<'db> {
                 )
             {
                 let self_ty = pred.self_ty(db);
-                let concrete = !self_ty.has_invalid(db)
-                    && !self_ty.has_param(db)
-                    && !self_ty.has_projection(db);
-                if !concrete {
+                if matches!(
+                    self_ty.data(db),
+                    crate::analysis::ty::ty_def::TyData::TyParam(_)
+                        | crate::analysis::ty::ty_def::TyData::AssocTy(_)
+                ) {
                     let inst = TraitInstId::new_simple(db, discard_trait, vec![self_ty]);
                     if all_predicates.insert(inst) {
                         worklist.push(inst);
