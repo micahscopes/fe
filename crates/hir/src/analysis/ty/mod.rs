@@ -47,6 +47,7 @@ pub mod msg_selector;
 pub mod decision_tree;
 pub mod diagnostics;
 pub mod drop_glue;
+pub(crate) mod family_fault;
 pub mod fold;
 pub(crate) mod generic_defaults;
 
@@ -205,6 +206,9 @@ fn copy_goal_has_possible_impl<'db>(
     solve_cx: TraitSolveCx<'db>,
     inst: trait_def::TraitInstId<'db>,
 ) -> bool {
+    if closure::callable_copy_implementor(db, inst).is_some() {
+        return true;
+    }
     let Some(self_base) = concrete_copy_candidate_base(db, inst.self_ty(db)) else {
         return true;
     };
@@ -1199,7 +1203,7 @@ impl ModuleAnalysisPass for TypeAliasAnalysisPass {
             }
 
             let ta = lower_type_alias(db, alias);
-            let ty = ta.alias_to.skip_binder();
+            let ty = ta.alias_to(db).instantiate_identity();
             if let TyData::Invalid(InvalidCause::AliasCycle(cycle)) = ty.data(db) {
                 if let Some(diag) = ty.emit_diag(db, alias.span().ty().into()) {
                     diags.push(diag.to_voucher());

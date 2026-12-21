@@ -326,3 +326,147 @@ mod wasm {
         db.run_on_top_mod(top_mod);
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn effect_blanket_provider() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/effect_blanket_provider.fe"
+    );
+    let source = include_str!("../fixtures/effect_blanket_provider.fe");
+    let result = diagnostics(&mut DriverDataBase::default(), path, source);
+    assert!(result.is_empty(), "{result}");
+
+    let errors = error_headlines(
+        &mut DriverDataBase::default(),
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/fixtures/effect_blanket_errors.fe"
+        ),
+        include_str!("../fixtures/effect_blanket_errors.fe"),
+    );
+    assert_eq!(
+        errors,
+        [
+            "error[8-0036]: missing effect `Access<H>` required by `read`",
+            "error[8-0075]: keyed effect binding `Access<u32>` requires `bool` to implement `Access<u32>`",
+        ]
+    );
+}
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn partial_providers_report_the_missing_effect_before_const_evaluation() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/partial_providers.fe");
+    let source = include_str!("../fixtures/partial_providers.fe");
+    let errors = error_headlines(&mut DriverDataBase::default(), path, source);
+    assert_eq!(
+        errors,
+        ["error[8-0036]: missing effect `Left` required by `total`"]
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn partial_providers_on_loop_steps_report_missing_effects() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/partial_loop_providers.fe"
+    );
+    let source = include_str!("../fixtures/partial_loop_providers.fe");
+    let errors = error_headlines(&mut DriverDataBase::default(), path, source);
+    assert_eq!(
+        errors,
+        ["start", "has", "next", "at"]
+            .map(|step| format!("error[8-0036]: missing effect `Left` required by `{step}`"))
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn array_repeat_diagnostics() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/array_repeat_diagnostics.fe"
+    );
+    let content = include_str!("../fixtures/array_repeat_diagnostics.fe");
+    let mut headlines = error_headlines(&mut DriverDataBase::default(), path, content);
+    headlines.sort();
+    assert_eq!(
+        headlines,
+        [
+            "error[8-0000]: type mismatch",
+            "error[8-0071]: array repetition requires `Copy`",
+            "error[8-0071]: array repetition requires `Copy`",
+            "error[8-0071]: array repetition requires `Copy`",
+        ]
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn closure_access_capture_diagnostics() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/closure_access_capture_diagnostics.fe"
+    );
+    let content = include_str!("../fixtures/closure_access_capture_diagnostics.fe");
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::from_file_path(path).expect("path should be absolute"),
+        Some(content.to_string()),
+    );
+    let top_mod = db.top_mod(file);
+
+    let mut hir_headlines: Vec<String> = db
+        .run_on_top_mod(top_mod)
+        .format_diags(&db)
+        .lines()
+        .filter(|line| line.starts_with("error[") || line.starts_with("warning["))
+        .map(str::to_string)
+        .collect();
+    hir_headlines.sort();
+    assert_eq!(
+        hir_headlines,
+        [
+            "error[8-0111]: a closure cannot capture the access `r`",
+            "error[8-0111]: a closure cannot capture the access `rest`",
+            "error[8-0111]: a closure cannot capture the access `rest`",
+            "error[8-0147]: a value of `D::Step<ref>` can only be passed on",
+        ]
+    );
+
+    let mir_diags = db.mir_diagnostics_for_top_mod(top_mod);
+    let mut mir_headlines: Vec<String> = db
+        .format_complete_diagnostics(&mir_diags)
+        .lines()
+        .filter(|line| line.starts_with("error[") || line.starts_with("warning["))
+        .map(str::to_string)
+        .collect();
+    mir_headlines.sort();
+    assert_eq!(
+        mir_headlines,
+        ["error[16-0002]: move conflict in `fn real_move_conflict`"]
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn size_equalities_compose_only_through_shared_paths() {
+    let source = include_str!("../fixtures/size_equalities.fe");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/size_equalities.fe");
+    let result = diagnostics(&mut DriverDataBase::default(), path, source);
+    assert!(result.is_empty(), "{result}");
+    let errors = error_headlines(
+        &mut DriverDataBase::default(),
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/fixtures/size_equalities_errors.fe"
+        ),
+        include_str!("../fixtures/size_equalities_errors.fe"),
+    );
+    assert_eq!(
+        errors,
+        ["error[8-0093]: const requirement is not satisfied"; 5]
+    );
+}

@@ -143,6 +143,24 @@ pub enum TyLowerDiag<'db> {
         name: IdentId<'db>,
         mode: Option<TypeMode>,
     },
+    /// A binding of an associated item that `trait_` does not declare;
+    /// `declared_by` is a super trait that does.
+    UnknownAssocBinding {
+        span: DynLazySpan<'db>,
+        name: IdentId<'db>,
+        trait_: Trait<'db>,
+        declared_by: Option<Trait<'db>>,
+        /// The binding names a shape, written at a mode.
+        shape: bool,
+    },
+    /// A trait family formed from a trait whose const parameter's declared
+    /// type is not plain (or is invalid without a declaration diagnostic).
+    FamilyNonPlainConstParam {
+        span: DynLazySpan<'db>,
+        trait_: Trait<'db>,
+        param_idx: usize,
+        param: Option<IdentId<'db>>,
+    },
     /// A `mut?` function whose result has no `mut?` part, so no call uses it
     /// at `mut`.
     MaybeMutWithoutResult(DynLazySpan<'db>),
@@ -451,6 +469,8 @@ impl TyLowerDiag<'_> {
             Self::MaybeMutBound(_) => 71,
             Self::MaybeMutInShape(_) => 85,
             Self::DuplicateAssocBinding { .. } => 86,
+            Self::UnknownAssocBinding { .. } => 97,
+            Self::FamilyNonPlainConstParam { .. } => 98,
             Self::ViewTypeMode { .. } => 59,
             Self::StateOnlyValue { .. } => 61,
             Self::InvalidTypeArgKind { .. } => 1,
@@ -952,6 +972,11 @@ pub enum BodyDiag<'db> {
     /// values: a plain binding takes a value, and a value would discard the
     /// writes the call asks for, so the access is written `let x = mut …`.
     MutBindingRequired {
+        primary: DynLazySpan<'db>,
+        ty: TyId<'db>,
+    },
+
+    MissingRecvView {
         primary: DynLazySpan<'db>,
         ty: TyId<'db>,
     },
@@ -1669,6 +1694,7 @@ impl<'db> BodyDiag<'db> {
             Self::UnsafeSplitOperand { .. } => 118,
             Self::RefBindingRequired { .. } => 119,
             Self::MutBindingRequired { .. } => 129,
+            Self::MissingRecvView { .. } => 164,
             Self::MarkedBindingWithoutAccess { .. } => 120,
             Self::MutAccessCopied { .. } => 121,
             Self::VarOfAccess { .. } => 122,
@@ -1957,6 +1983,8 @@ pub enum ImplDiag<'db> {
         primary: DynLazySpan<'db>,
         ty: String,
         is_nominal: bool,
+        /// The type is a trait family or a goal, written in full in `ty`.
+        is_goal: bool,
     },
 
     TypeNotDefinedInTrait {

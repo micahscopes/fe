@@ -100,9 +100,9 @@ use super::{
     instantiate_trait_self,
     trait_def::{TraitInstId, selected_assoc_const_body_template},
     trait_resolution::{
-        CanonicalGoalQuery, GoalSatisfiability, PredicateListId, TraitSolveCx, WellFormedness,
-        check_goals_wf, check_trait_requirements_without_self, check_ty_wf,
-        explicit_trait_ty_arg_count, goal_query_has_no_distinct_solution,
+        CanonicalGoalQuery, FamilyGoalError, GoalSatisfiability, PredicateListId, TraitSolveCx,
+        WellFormedness, check_goals_wf, check_trait_requirements_without_self, check_ty_wf,
+        check_written_type_wf, explicit_trait_ty_arg_count, goal_query_has_no_distinct_solution,
         is_goal_query_satisfiable, is_goal_satisfiable,
     },
     ty_def::{
@@ -477,17 +477,15 @@ pub(crate) fn check_generic_default_body_types<'db>(
     owner: GenericParamOwner<'db>,
     param_idx: usize,
 ) -> Vec<DefaultConstBodyCheck<'db>> {
-    let Ok(Some(default)) = generic_default(db, owner, param_idx) else {
-        return Vec::new();
-    };
+    let default = generic_default(db, owner, param_idx);
     let bodies = match default {
-        GenericDefault::Const { value, expected } => {
+        Ok(Some(GenericDefault::Const { value, expected })) => {
             vec![(*value, expected.instantiate_identity())]
         }
         // The constants written in the default, not only those its lowering
         // holds: an alias can drop one, and a qualifier can use one only to
         // select an impl.
-        GenericDefault::Type(_) => {
+        _ => {
             let view = owner.param_view(db, param_idx);
             let GenericParam::Type(param) = view.param else {
                 return Vec::new();
@@ -495,12 +493,20 @@ pub(crate) fn check_generic_default_body_types<'db>(
             let Some(hir_ty) = param.default_ty else {
                 return Vec::new();
             };
+            // Refusal rejects the family but still leaves types for some of
+            // its written const slots. Check those even if no default formed.
+            let slots = if matches!(default, Ok(Some(GenericDefault::Type { .. }))) {
+                const_requirements::TypeDefaultConstSlots::All
+            } else {
+                const_requirements::TypeDefaultConstSlots::RefusedFamilies
+            };
             const_requirements::written_type_const_args(
                 db,
                 hir_ty,
                 view.span().into_type_param().default_ty(),
                 owner.scope(),
                 default_assumptions(db, owner),
+                slots,
             )
         }
     };
@@ -879,7 +885,7 @@ pub(crate) fn effect_key_wf_diag<'db>(
         ),
         explicit_trait_ty_arg_count(db, key_ty),
     );
-    wf.diag(span.into(), true).map(FuncBodyDiag::Ty)
+    wf.diag(db, span.into(), true).map(FuncBodyDiag::Ty)
 }
 
 fn check_effect_key_at<'db>(
@@ -1046,7 +1052,10 @@ fn static_assert_bool_value<'db>(
 /// Whether a const body with these diagnostics can still be evaluated: it
 /// has none, or only integer literals whose type inference left open, which
 /// evaluation defaults.
-fn diags_allow_evaluation<'db>(db: &'db dyn HirAnalysisDb, diags: &[FuncBodyDiag<'db>]) -> bool {
+pub(super) fn diags_allow_evaluation<'db>(
+    db: &'db dyn HirAnalysisDb,
+    diags: &[FuncBodyDiag<'db>],
+) -> bool {
     diags.iter().all(|diag| {
         matches!(
             diag,
@@ -1603,6 +1612,7 @@ fn typed_body_for_bodyless_func<'db>(
         assumptions,
         pat_ty: SecondaryMap::new(),
         expr_ty: SecondaryMap::new(),
+        rejected_exprs: FxHashSet::default(),
         yield_shapes: SecondaryMap::new(),
         place_entries: FxHashSet::default(),
         never_coercions: FxHashSet::default(),
@@ -1613,6 +1623,7 @@ fn typed_body_for_bodyless_func<'db>(
         operator_assigns: FxHashSet::default(),
         matched_places: FxHashSet::default(),
         inspected_places: FxHashSet::default(),
+        rejected_effect_calls: FxHashSet::default(),
         covered_providers: FxHashSet::default(),
         const_refs: SecondaryMap::new(),
         value_path_refs: SecondaryMap::new(),
@@ -1634,8 +1645,20 @@ fn typed_body_for_bodyless_func<'db>(
         expr_place: SecondaryMap::new(),
         expr_places: PrimaryMap::new(),
         path_applications: Vec::new(),
+        const_dependencies: Vec::new(),
     }
     .into()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum BodyPathSite<'db> {
+    Expr(Body<'db>, ExprId),
+    Pat(Body<'db>, PatId),
+}
+
+struct PathFormedTypes<'db> {
+    scope: ScopeId<'db>,
+    types: Vec<TyId<'db>>,
 }
 
 pub struct TyChecker<'db> {
@@ -1787,7 +1810,11 @@ impl<'db> TyChecker<'db> {
             let (pat_ty, ret_ty) =
                 self.resolve_recv_arm_types(contract, recv_idx, arm_idx, arm, arm_span);
             self.expected = ret_ty;
-            self.check_recv_arm_pat(arm.pat, pat_ty);
+            let view = contract
+                .recv(self.db, recv_idx)
+                .and_then(|recv| recv.arm(self.db, arm_idx))
+                .expect("recv arm exists");
+            self.check_recv_arm_pat(view, arm.pat, pat_ty);
             // A message selects its arm by its variant alone, so the arm's
             // pattern must match every value of that variant.
             if let Some(root) = self.env.pattern_store().root(arm.pat)
@@ -1828,6 +1855,7 @@ impl<'db> TyChecker<'db> {
             let ty = ty.fold_with(self.db, &mut self.table);
             let ty = self.normalize_ty(ty);
             if !ty.has_var(self.db) && !ty.has_invalid(self.db) && !self.ty_is_copy(ty) {
+                self.env.reject_expr_for_lowering(expr);
                 self.push_diag(BodyDiag::AccessCapture {
                     primary: expr.span(self.body()).into(),
                     name: binding.binding_name(&self.env),
@@ -3114,7 +3142,12 @@ impl<'db> TyChecker<'db> {
             call_span.into_call_expr().args()
         } else {
             let call_span = call_span.into_method_call_expr();
-            if !callable.unify_generic_args(self, generic_args, call_span.clone().generic_args()) {
+            if !callable.unify_generic_args(
+                self,
+                expr,
+                generic_args,
+                call_span.clone().generic_args(),
+            ) {
                 return;
             }
             call_span.args()
@@ -3507,6 +3540,7 @@ impl<'db> TyChecker<'db> {
         // The arm's pattern doesn't resolve its path again, so what the path
         // requires is checked from here.
         self.env.register_path_requirements(
+            BodyPathSite::Pat(self.body(), arm.pat),
             arm.pat.span(self.body()).into(),
             resolution.requirements.clone(),
         );
@@ -3683,8 +3717,30 @@ impl<'db> TyChecker<'db> {
             )
     }
 
+    fn records_const_dependencies(&self) -> bool {
+        matches!(self.env.owner(), BodyOwner::AnonConstBody { .. })
+    }
+
+    fn operand_lowering_context(&self) -> LoweringContext<'db> {
+        let cx = LoweringContext::new().recording_formed_types();
+        if self.records_const_dependencies() {
+            cx.recording_const_dependencies()
+        } else {
+            cx
+        }
+    }
+
     fn lower_ty(&mut self, hir_ty: HirTyId<'db>, span: LazyTySpan<'db>) -> TyId<'db> {
-        let ty = lower_hir_ty(self.db, hir_ty, self.env.scope(), self.env.assumptions());
+        let scope = self.env.scope();
+        let assumptions = self.env.assumptions();
+        let ty = if self.records_const_dependencies() {
+            let (ty, operands) =
+                super::ty_lower::lower_const_body_type(self.db, hir_ty, scope, assumptions);
+            self.env.const_dependencies.extend(operands);
+            *ty
+        } else {
+            lower_hir_ty(self.db, hir_ty, scope, assumptions)
+        };
 
         // The written type's errors; its bounds are checked with every other
         // type written where it is (`written_types`).
@@ -4540,6 +4596,7 @@ impl<'db> TyChecker<'db> {
         resolve_tail_as_value: bool,
         span: LazyPathSpan<'db>,
         site: DynLazySpan<'db>,
+        site_node: BodyPathSite<'db>,
         lowering_cx: &LoweringContext<'db>,
     ) -> Result<PathRes<'db>, PathResError<'db>> {
         let db = self.db;
@@ -4548,36 +4605,36 @@ impl<'db> TyChecker<'db> {
         let table = &mut self.table;
         let mut invisible = None;
         let mut requirements = PathRequirements::default();
-        let mut observe_segment = |path: PathId<'db>,
-                                   reso: &mut PathRes<'db>,
-                                   assoc_trait_nameable| {
-            // An alias named without all its arguments infers the rest, as a
-            // generic type named without its arguments does.
-            if let PathRes::TyAlias(alias, ty, args) = reso
-                && let Some(InvalidCause::UnboundTypeAliasParam { .. }) = ty.invalid_cause(db)
-            {
-                let given = lower_generic_arg_list(
-                    db,
-                    path.generic_args(db),
-                    scope,
-                    assumptions,
-                    lowering_cx,
-                );
-                // A parameter whose declaration is invalid stands for itself.
-                (*ty, *args) = alias.instantiate(db, &given, lowering_cx, |param| {
-                    Some(if param.invalid_cause(db).is_some() {
-                        param
-                    } else {
-                        table.new_var_from_param(param)
-                    })
-                });
-            }
-            requirements.add(db, reso);
-            if invisible.is_some() {
-                return;
-            }
-            invisible = segment_visibility_error(self.db, path, reso, assoc_trait_nameable, scope);
-        };
+        let mut observe_segment =
+            |segment: PathId<'db>, reso: &mut PathRes<'db>, assoc_trait_nameable| {
+                // An alias named without all its arguments infers the rest, as a
+                // generic type named without its arguments does.
+                if let PathRes::TyAlias(alias, ty, args) = reso
+                    && let Some(InvalidCause::UnboundTypeAliasParam { .. }) = ty.invalid_cause(db)
+                {
+                    let given = lower_generic_arg_list(
+                        db,
+                        segment.generic_args(db),
+                        scope,
+                        assumptions,
+                        lowering_cx,
+                    );
+                    // A parameter whose declaration is invalid stands for itself.
+                    (*ty, *args) = alias.instantiate(db, &given, lowering_cx, |param| {
+                        Some(if param.invalid_cause(db).is_some() {
+                            param
+                        } else {
+                            table.new_var_from_param(param)
+                        })
+                    });
+                }
+                requirements.add(db, segment, reso, || segment != path);
+                if invisible.is_some() {
+                    return;
+                }
+                invisible =
+                    segment_visibility_error(self.db, segment, reso, assoc_trait_nameable, scope);
+            };
 
         let res = resolve_path_with_observer_and_minter(
             db,
@@ -4588,6 +4645,9 @@ impl<'db> TyChecker<'db> {
             &mut observe_segment,
             lowering_cx,
         );
+        self.env
+            .const_dependencies
+            .extend(lowering_cx.take_const_dependencies());
 
         if let Some((path, deriv_span)) = invisible {
             let span = span.clone().segment(path.segment_index(self.db)).ident();
@@ -4632,7 +4692,11 @@ impl<'db> TyChecker<'db> {
         }
 
         let res = res?;
-        self.env.register_path_requirements(site, requirements);
+        requirements
+            .formed_types
+            .extend(lowering_cx.take_formed_types());
+        self.env
+            .register_path_requirements(site_node, site, requirements);
         Ok(match res {
             // The receiver of a trait constant is the trait's `Self`, so it is
             // applied only as far as that `Self` is. A container-kinded trait
@@ -5037,6 +5101,8 @@ mod typed_body_tables {
         pub(super) assumptions: PredicateListId<'db>,
         pub(super) pat_ty: SecondaryMap<PatId, Option<TyId<'db>>>,
         pub(super) expr_ty: SecondaryMap<ExprId, Option<ExprProp<'db>>>,
+        /// Diagnosed expressions whose types remain available for error recovery.
+        pub(super) rejected_exprs: FxHashSet<ExprId>,
         pub(super) yield_shapes: SecondaryMap<ExprId, Option<Shape<'db>>>,
         /// Index expressions naming an entry of a collection whose elements
         /// are places.
@@ -5063,6 +5129,8 @@ mod typed_body_tables {
         pub(super) matched_places: FxHashSet<ExprId>,
         /// The matched places whose patterns have no `ref` or `mut` binding.
         pub(super) inspected_places: FxHashSet<ExprId>,
+        /// Calls that could not supply all of the callee's effects.
+        pub(super) rejected_effect_calls: FxHashSet<env::PendingEffectsTarget>,
         /// `with` values whose resources the function's own authority covers.
         pub(super) covered_providers: FxHashSet<ExprId>,
         pub(super) const_refs: SecondaryMap<ExprId, Option<ConstRef<'db>>>,
@@ -5099,6 +5167,7 @@ mod typed_body_tables {
         /// expression or pattern whose path it is. Const requirements check
         /// them there (`check_body_requirements`).
         pub(super) path_applications: Vec<(DynLazySpan<'db>, TyId<'db>)>,
+        pub(super) const_dependencies: Vec<TyId<'db>>,
     }
 }
 use typed_body_tables::TypedBodyTables;
@@ -5640,6 +5709,10 @@ impl<'db> TypedBody<'db> {
         &self.tables.path_applications
     }
 
+    pub(super) fn const_dependency_operands(&self) -> &[TyId<'db>] {
+        &self.tables.const_dependencies
+    }
+
     pub fn body(&self) -> Option<Body<'db>> {
         self.tables.body
     }
@@ -5724,6 +5797,14 @@ impl<'db> TypedBody<'db> {
         expr: ExprId,
         expr_data: &Expr<'db>,
     ) -> Option<SmirLoweringIssue> {
+        if self
+            .tables
+            .rejected_effect_calls
+            .contains(&env::PendingEffectsTarget::Call(expr))
+            || self.tables.rejected_exprs.contains(&expr)
+        {
+            return Some(SmirLoweringIssue::InvalidExpr(expr));
+        }
         let expr_ty = self.expr_ty(db, expr);
         let missing_plan = || {
             Some(if expr_ty.has_invalid(db) || expr_ty.has_var(db) {
@@ -5809,6 +5890,13 @@ impl<'db> TypedBody<'db> {
         stmt: StmtId,
         stmt_data: &Stmt<'db>,
     ) -> Option<SmirLoweringIssue> {
+        if self
+            .tables
+            .rejected_effect_calls
+            .contains(&env::PendingEffectsTarget::Loop(stmt))
+        {
+            return Some(SmirLoweringIssue::InvalidStmt(stmt));
+        }
         match stmt_data {
             Stmt::For(pat, expr, ..) if self.for_loop_plan(stmt).is_none() => {
                 let iterable_ty = self.expr_ty(db, *expr);
@@ -7580,6 +7668,7 @@ impl<'db> TypedBody<'db> {
             assumptions: PredicateListId::empty_list(db),
             pat_ty: SecondaryMap::new(),
             expr_ty: SecondaryMap::new(),
+            rejected_exprs: FxHashSet::default(),
             yield_shapes: SecondaryMap::new(),
             place_entries: FxHashSet::default(),
             never_coercions: FxHashSet::default(),
@@ -7590,6 +7679,7 @@ impl<'db> TypedBody<'db> {
             operator_assigns: FxHashSet::default(),
             matched_places: FxHashSet::default(),
             inspected_places: FxHashSet::default(),
+            rejected_effect_calls: FxHashSet::default(),
             covered_providers: FxHashSet::default(),
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
@@ -7611,6 +7701,7 @@ impl<'db> TypedBody<'db> {
             expr_place: SecondaryMap::new(),
             expr_places: PrimaryMap::new(),
             path_applications: Vec::new(),
+            const_dependencies: Vec::new(),
         }
         .into()
     }
@@ -7877,11 +7968,16 @@ struct TyCheckerFinalizer<'db> {
     /// statement they are written in, which the types of that statement's
     /// expressions, nested ones included, are not reported for again.
     written_goals: FxHashSet<(Option<StmtId>, TraitInstId<'db>)>,
+    /// Unformable applied-family goal errors reported where a type is written
+    /// in the body, by statement, so expressions carrying that type do not
+    /// report them again.
+    written_unformable: FxHashSet<(Option<StmtId>, FamilyGoalError<'db>)>,
     /// The statements enclosing the one being visited, innermost last.
     stmts: Vec<StmtId>,
     /// The alias bounds that the body's paths require, with inference's
     /// arguments (`TyCheckEnv::register_path_requirements`).
     path_bounds: Vec<(DynLazySpan<'db>, TraitInstId<'db>)>,
+    path_formed_types: FxHashMap<BodyPathSite<'db>, PathFormedTypes<'db>>,
     diags: Vec<FuncBodyDiag<'db>>,
 }
 
@@ -7905,6 +8001,11 @@ impl<'db> Visitor<'db> for TyCheckerFinalizer<'db> {
         let ty = self.body.pat_ty(self.db, pat);
         let span = ctxt.span().unwrap();
         self.check_unknown(ty, span.clone().into(), false);
+        self.check_wf(
+            BodyPathSite::Pat(ctxt.body(), pat),
+            None,
+            span.clone().into(),
+        );
         if let Pat::Lit(Partial::Present(LitKind::Int(int))) = pat_data
             && self.body.body() == Some(ctxt.body())
         {
@@ -7956,8 +8057,26 @@ impl<'db> Visitor<'db> for TyCheckerFinalizer<'db> {
             }
             let is_direct_call_callee =
                 matches!(expr_data, Expr::Path(..)) && self.direct_call_callees.contains(&expr);
-            if prop.binding.is_none() && !is_direct_call_callee {
-                self.check_wf(prop.ty, span.into());
+            let checked_ty = (prop.binding.is_none() && !is_direct_call_callee).then_some(prop.ty);
+            // The resulting type of a call can still carry the callee path's
+            // receiver. Check both at the call, using the callee's written
+            // span for that path.
+            if let Expr::Call(callee, ..) = expr_data
+                && self
+                    .path_formed_types
+                    .contains_key(&BodyPathSite::Expr(ctxt.body(), *callee))
+            {
+                self.check_wf(
+                    BodyPathSite::Expr(ctxt.body(), *callee),
+                    checked_ty,
+                    callee.span(ctxt.body()).into(),
+                );
+            } else {
+                self.check_wf(
+                    BodyPathSite::Expr(ctxt.body(), expr),
+                    checked_ty,
+                    span.into(),
+                );
             }
         }
 
@@ -8135,6 +8254,16 @@ impl<'db> TyCheckerFinalizer<'db> {
             .into_iter()
             .map(|(site, bound)| (site, bound.fold_with(checker.db, &mut prober)))
             .collect();
+        let mut path_formed_types = checker.env.take_path_formed_types();
+        path_formed_types.retain(|_, entry| {
+            entry.types.retain_mut(|receiver| {
+                *receiver = receiver.fold_with(checker.db, &mut prober);
+                receiver
+                    .flags(checker.db)
+                    .intersects(TyFlags::HAS_FAMILY | TyFlags::HAS_PROJECTION)
+            });
+            !entry.types.is_empty()
+        });
         let mut body = checker.env.finish(&mut checker.table);
         body.tables_mut().return_borrow_provider = checker.first_return_borrow_provider;
         let direct_call_callees = body.body().map_or_else(FxHashSet::default, |body_id| {
@@ -8173,8 +8302,10 @@ impl<'db> TyCheckerFinalizer<'db> {
             direct_call_callees,
             range_checked_literals,
             written_goals: FxHashSet::default(),
+            written_unformable: FxHashSet::default(),
             stmts: Vec::new(),
             path_bounds,
+            path_formed_types,
             diags: checker.diags,
         }
     }
@@ -8202,14 +8333,19 @@ impl<'db> TyCheckerFinalizer<'db> {
             )
         });
         for (entry, failure) in entries.iter().zip(failures) {
-            if let (const_requirements::WrittenEntry::Type(written), Some(diag)) = (entry, failure)
+            if let (const_requirements::WrittenEntry::Type(written), Some((wf, diag))) =
+                (entry, failure)
             {
-                if let TyDiagCollection::Satisfiability(TraitConstraintDiag::TraitBoundNotSat {
-                    primary_goal,
-                    ..
-                }) = &diag
-                {
-                    self.written_goals.insert((written.stmt, *primary_goal));
+                if !written.in_untyped_const {
+                    match wf {
+                        WellFormedness::IllFormed { goal, .. } => {
+                            self.written_goals.insert((written.stmt, goal));
+                        }
+                        WellFormedness::UnformableGoal(err) => {
+                            self.written_unformable.insert((written.stmt, err));
+                        }
+                        WellFormedness::WellFormed => {}
+                    }
                 }
                 self.diags.push(diag.into());
             }
@@ -8236,11 +8372,20 @@ impl<'db> TyCheckerFinalizer<'db> {
                     TraitSolveCx::new(self.db, projection.scope).with_assumptions(self.assumptions),
                     ty,
                 )
-                && let WellFormedness::IllFormed { goal, .. } = wf
-                && self.written_goals.insert((projection.stmt, goal))
+                && match wf {
+                    WellFormedness::IllFormed { goal, .. } => {
+                        self.written_goals.insert((projection.stmt, goal))
+                    }
+                    WellFormedness::UnformableGoal(err) => {
+                        self.written_unformable.insert((projection.stmt, err))
+                    }
+                    WellFormedness::WellFormed => false,
+                }
             {
-                self.diags
-                    .extend(wf.diag(projection.span.clone(), true).map(Into::into));
+                self.diags.extend(
+                    wf.diag(self.db, projection.span.clone(), true)
+                        .map(Into::into),
+                );
             }
         }
     }
@@ -8269,7 +8414,7 @@ impl<'db> TyCheckerFinalizer<'db> {
                 .find(|ty| ty.has_var(db))
             {
                 self.check_unknown(unknown, site, false);
-            } else if let Some(diag) = check_goals_wf(db, solve_cx, &[goal]).diag(site, true) {
+            } else if let Some(diag) = check_goals_wf(db, solve_cx, &[goal]).diag(db, site, true) {
                 self.diags.push(diag.into());
             }
         }
@@ -8498,14 +8643,20 @@ impl<'db> TyCheckerFinalizer<'db> {
         }
     }
 
-    fn check_wf(&mut self, ty: TyId<'db>, span: DynLazySpan<'db>) {
-        let flags = ty.flags(self.db);
-        if flags.contains(TyFlags::HAS_INVALID) || flags.contains(TyFlags::HAS_VAR) {
+    fn check_wf(&mut self, site: BodyPathSite<'db>, ty: Option<TyId<'db>>, span: DynLazySpan<'db>) {
+        let receivers = self.path_formed_types.remove(&site);
+        let ty = ty.filter(|ty| {
+            !ty.flags(self.db)
+                .intersects(TyFlags::HAS_INVALID | TyFlags::HAS_VAR)
+        });
+        if ty.is_none() && receivers.is_none() {
             return;
         }
 
-        let solve_cx = TraitSolveCx::new(self.db, self.body.body().unwrap().scope())
-            .with_assumptions(self.assumptions);
+        let scope = receivers
+            .as_ref()
+            .map_or_else(|| self.body.body().unwrap().scope(), |entry| entry.scope);
+        let solve_cx = TraitSolveCx::new(self.db, scope).with_assumptions(self.assumptions);
         // A bound reported where a type is written in a statement
         // (`check_written_tys`), as in `let x: Foo<Bad> = make()`, is not
         // reported again for the statement's expressions whose types have it,
@@ -8520,12 +8671,35 @@ impl<'db> TyCheckerFinalizer<'db> {
                     .any(|&stmt| self.written_goals.contains(&(Some(stmt), goal)))
             }
         };
-        let wf = check_ty_wf(self.db, solve_cx, ty);
-        if let WellFormedness::IllFormed { goal, .. } = wf
-            && !reported_where_written(goal)
-            && !projection_trait_insts(self.db, ty).contains(&goal)
-        {
-            self.diags.extend(wf.diag(span, true).map(Into::into));
+        let reported_unformable_where_written = |err| {
+            if self.stmts.is_empty() {
+                self.written_unformable.contains(&(None, err))
+            } else {
+                self.stmts
+                    .iter()
+                    .any(|&stmt| self.written_unformable.contains(&(Some(stmt), err)))
+            }
+        };
+        let wf = match receivers {
+            Some(entry) => {
+                check_written_type_wf(self.db, solve_cx, ty, &entry.types, scope, self.assumptions)
+            }
+            None => check_ty_wf(self.db, solve_cx, ty.unwrap()),
+        };
+        match wf {
+            WellFormedness::IllFormed { goal, .. }
+                if !reported_where_written(goal)
+                    && !ty
+                        .is_some_and(|ty| projection_trait_insts(self.db, ty).contains(&goal)) =>
+            {
+                self.diags
+                    .extend(wf.diag(self.db, span, true).map(Into::into));
+            }
+            WellFormedness::UnformableGoal(err) if !reported_unformable_where_written(err) => {
+                self.diags
+                    .extend(wf.diag(self.db, span, true).map(Into::into));
+            }
+            _ => {}
         }
     }
 }

@@ -4,12 +4,15 @@ use crate::core::hir_def::{
     BindingMarker, Func, IdentId, IntegerId, ItemKind, LitKind, Partial, Pat, PatId, PathId,
     TupleTypeId, VariantKind, scope_graph::ScopeId,
 };
+use crate::semantic::RecvArmView;
 use crate::span::{DynLazySpan, HirOrigin};
 use either::Either;
 use num_bigint::BigUint;
 
 use super::{
-    BodyOwner, ConstRef, RecordLike, TyChecker, env::LocalBinding, path::RecordInitChecker,
+    BodyOwner, BodyPathSite, ConstRef, RecordLike, TyChecker,
+    env::{LocalBinding, PatBindingMode},
+    path::RecordInitChecker,
 };
 use crate::analysis::{
     HirAnalysisDb,
@@ -24,9 +27,7 @@ use crate::analysis::{
     ty::adt_def::instantiate_adt_field_shape,
     ty::{
         assoc_const::{AssocConstUse, InherentConstUse},
-        const_ty::{
-            LoweringContext, instantiate_inherent_const_decl_ty, invalid_cause_from_eval_failure,
-        },
+        const_ty::{instantiate_inherent_const_decl_ty, invalid_cause_from_eval_failure},
         diagnostics::{BodyDiag, RevealedBy, TraitConstraintDiag, TyDiagCollection, TyLowerDiag},
         fold::TyFoldable,
         pattern_ir::{
@@ -34,7 +35,7 @@ use crate::analysis::{
         },
         trait_def::TraitInstId,
         trait_resolution::{GoalSatisfiability, TraitSolveCx, is_goal_satisfiable},
-        ty_def::{InvalidCause, Kind, TyFlags, TyId, TyVarSort},
+        ty_def::{BorrowKind, InvalidCause, Kind, TyFlags, TyId, TyVarSort},
         visitor::collect_flags,
     },
 };
@@ -553,12 +554,13 @@ impl<'db> TyChecker<'db> {
             }
         }
 
-        let lowering_cx = LoweringContext::new();
+        let lowering_cx = self.operand_lowering_context();
         let res = self.resolve_path(
             *path,
             true,
             span.clone().path(),
             span.clone().into(),
+            BodyPathSite::Pat(self.body(), pat),
             &lowering_cx,
         );
 
@@ -888,12 +890,13 @@ impl<'db> TyChecker<'db> {
         path: PathId<'db>,
     ) -> TupleVariantResolution<'db> {
         let span = pat.span(self.body()).into_path_tuple_pat();
-        let lowering_cx = LoweringContext::new();
+        let lowering_cx = self.operand_lowering_context();
         match self.resolve_path(
             path,
             true,
             span.clone().path(),
             span.clone().into(),
+            BodyPathSite::Pat(self.body(), pat),
             &lowering_cx,
         ) {
             Ok(res) => match res {
@@ -1048,12 +1051,13 @@ impl<'db> TyChecker<'db> {
 
         // The record the pattern names, with its type, or the diagnostic for
         // a path that names no record.
-        let lowering_cx = LoweringContext::new();
+        let lowering_cx = self.operand_lowering_context();
         let (actual, record_like) = match self.resolve_path(
             *path,
             true,
             span.clone().path(),
             span.clone().into(),
+            BodyPathSite::Pat(self.body(), pat),
             &lowering_cx,
         ) {
             Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _))
@@ -1112,7 +1116,7 @@ impl<'db> TyChecker<'db> {
         };
 
         let analysis = match record_like {
-            Some(record_like) => self.check_record_pat_fields(record_like, pat, actual),
+            Some(record_like) => self.check_record_pat_fields(record_like, pat, actual, None),
             None => {
                 self.check_unknown_record_pat_fields(pat);
                 PatternAnalysisStatus::Invalid
@@ -1128,6 +1132,7 @@ impl<'db> TyChecker<'db> {
     /// the recv block reports.
     pub(super) fn check_recv_arm_pat(
         &mut self,
+        arm: RecvArmView<'db>,
         pat: PatId,
         expected: TyId<'db>,
     ) -> PatCheckResult<'db> {
@@ -1147,7 +1152,7 @@ impl<'db> TyChecker<'db> {
             ),
             Partial::Present(Pat::Record(..)) if record_like.is_record(self.db) => (
                 expected,
-                self.check_record_pat_fields(record_like, pat, expected),
+                self.check_record_pat_fields(record_like, pat, expected, Some(arm)),
             ),
             Partial::Present(Pat::Record(..)) => {
                 self.check_unknown_record_pat_fields(pat);
@@ -1184,6 +1189,7 @@ impl<'db> TyChecker<'db> {
         record_like: RecordLike<'db>,
         pat: PatId,
         semantic_ty: TyId<'db>,
+        recv: Option<RecvArmView<'db>>,
     ) -> PatternAnalysisStatus {
         let Partial::Present(Pat::Record(_, fields)) = pat.data(self.db, self.body()) else {
             unreachable!()
@@ -1228,7 +1234,34 @@ impl<'db> TyChecker<'db> {
                 };
             let field_idx = label.and_then(|label| record_like.record_field_idx(hir_db, label));
 
-            let result = rec_checker.tc.check_pat(field_pat.pat, expected);
+            let binding = field_pat.pat;
+            let result = if let Some(arm) = recv
+                && matches!(
+                    binding.data(hir_db, rec_checker.tc.body()),
+                    Partial::Present(Pat::Path(_, BindingMarker::Ref))
+                )
+                && arm.has_generated_decoder(hir_db)
+                && !expected.has_invalid(hir_db)
+            {
+                let view = arm.field_view_ty(hir_db, expected).unwrap_or_else(|| {
+                    rec_checker.tc.push_diag(BodyDiag::MissingRecvView {
+                        primary: binding.span(rec_checker.tc.body()).into(),
+                        ty: expected,
+                    });
+                    TyId::invalid(hir_db, InvalidCause::Other)
+                });
+                let result = rec_checker.tc.check_pat(binding, view);
+                rec_checker.tc.env.set_pat_binding_mode(
+                    binding,
+                    PatBindingMode::Access {
+                        kind: BorrowKind::Ref,
+                        authority: false,
+                    },
+                );
+                result
+            } else {
+                rec_checker.tc.check_pat(binding, expected)
+            };
             if let Some(field_idx) = field_idx {
                 field_status_by_idx.insert(field_idx, result.analysis);
             }

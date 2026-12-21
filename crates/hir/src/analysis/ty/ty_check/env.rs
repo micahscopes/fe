@@ -20,9 +20,10 @@ use thin_vec::ThinVec;
 use super::effect_env as keyed_effect_env;
 use super::owner::BodyOwner;
 use super::{
-    BuiltinOp, Callable, ConstIntrinsicKind, ConstRef, SemanticExprLowering, SumShapeOp, TyChecker,
-    TypedBody, TypedBodyTables, ValuePathRef, callable::EffectProviderSpecialization,
-    const_requirements::PathRequirements, stmt::ForLoopPlan, written_type_bounds,
+    BodyPathSite, BuiltinOp, Callable, ConstIntrinsicKind, ConstRef, PathFormedTypes,
+    SemanticExprLowering, SumShapeOp, TyChecker, TypedBody, TypedBodyTables, ValuePathRef,
+    callable::EffectProviderSpecialization, const_requirements::PathRequirements,
+    stmt::ForLoopPlan, written_type_bounds,
 };
 use crate::analysis::ty::pattern_ir::{
     PatternAnalysisStatus, PatternStore, ValidatedPat, ValidatedPatId,
@@ -146,6 +147,7 @@ pub(crate) struct TyCheckEnv<'db> {
 
     pat_ty: SecondaryMap<PatId, Option<TyId<'db>>>,
     expr_ty: SecondaryMap<ExprId, Option<ExprProp<'db>>>,
+    rejected_exprs: FxHashSet<ExprId>,
     const_refs: SecondaryMap<ExprId, Option<ConstRef<'db>>>,
     value_path_refs: SecondaryMap<ExprId, Option<ValuePathRef<'db>>>,
     callables: SecondaryMap<ExprId, Option<Callable<'db>>>,
@@ -237,6 +239,7 @@ pub(crate) struct TyCheckEnv<'db> {
     /// The compound assignments that assign their operator method's result
     /// (`x = x.wrapping_add(y)`) rather than call an `*Assign` method.
     operator_assigns: FxHashSet<ExprId>,
+    rejected_effect_calls: FxHashSet<PendingEffectsTarget>,
     covered_providers: FxHashSet<ExprId>,
     /// The part of a projection's return shape each yield site grants.
     yield_shapes: SecondaryMap<ExprId, Option<Shape<'db>>>,
@@ -248,6 +251,8 @@ pub(crate) struct TyCheckEnv<'db> {
     /// passed through, each with the span of the expression or pattern whose
     /// path it is.
     path_applications: Vec<(DynLazySpan<'db>, TyId<'db>)>,
+    path_formed_types: FxHashMap<BodyPathSite<'db>, PathFormedTypes<'db>>,
+    pub(super) const_dependencies: Vec<TyId<'db>>,
 
     /// The bounds of the alias parameters that resolving the body's paths
     /// passed through, on their arguments, each with the span of the
@@ -329,6 +334,7 @@ impl<'db> TyCheckEnv<'db> {
             body,
             pat_ty: SecondaryMap::new(),
             expr_ty: SecondaryMap::new(),
+            rejected_exprs: FxHashSet::default(),
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
             callables: SecondaryMap::new(),
@@ -375,11 +381,14 @@ impl<'db> TyCheckEnv<'db> {
             value_calls: FxHashSet::default(),
             builtin_ops: FxHashMap::default(),
             operator_assigns: FxHashSet::default(),
+            rejected_effect_calls: FxHashSet::default(),
             covered_providers: FxHashSet::default(),
             yield_shapes: SecondaryMap::new(),
             for_loop_plans: SecondaryMap::new(),
             path_applications: Vec::new(),
+            path_formed_types: FxHashMap::default(),
             path_bounds: Vec::new(),
+            const_dependencies: Vec::new(),
         };
 
         env.enter_scope(body.expr(db));
@@ -743,12 +752,14 @@ impl<'db> TyCheckEnv<'db> {
 
     pub(super) fn register_path_requirements(
         &mut self,
+        site_node: BodyPathSite<'db>,
         site: DynLazySpan<'db>,
         requirements: PathRequirements<'db>,
     ) {
         let PathRequirements {
             applications,
             bounds,
+            formed_types,
         } = requirements;
         self.path_applications.extend(
             applications
@@ -757,6 +768,31 @@ impl<'db> TyCheckEnv<'db> {
         );
         self.path_bounds
             .extend(bounds.into_iter().map(|bound| (site.clone(), bound)));
+        self.register_path_formed_types(site_node, formed_types);
+    }
+
+    pub(super) fn register_path_formed_types(
+        &mut self,
+        site_node: BodyPathSite<'db>,
+        formed_types: Vec<TyId<'db>>,
+    ) {
+        if !formed_types.is_empty() {
+            let scope = self.scope();
+            self.path_formed_types
+                .entry(site_node)
+                .or_insert_with(|| PathFormedTypes {
+                    scope,
+                    types: Vec::new(),
+                })
+                .types
+                .extend(formed_types);
+        }
+    }
+
+    pub(super) fn take_path_formed_types(
+        &mut self,
+    ) -> FxHashMap<BodyPathSite<'db>, PathFormedTypes<'db>> {
+        std::mem::take(&mut self.path_formed_types)
     }
 
     pub(super) fn take_path_bounds(&mut self) -> Vec<(DynLazySpan<'db>, TraitInstId<'db>)> {
@@ -1106,6 +1142,10 @@ impl<'db> TyCheckEnv<'db> {
 
     pub(crate) fn effect_env(&self) -> &keyed_effect_env::EffectEnv<'db> {
         &self.effect_env
+    }
+
+    pub(super) fn reject_effect_call(&mut self, call: PendingEffectsTarget) {
+        self.rejected_effect_calls.insert(call);
     }
 
     pub(super) fn call_effect_args_mut(
@@ -1473,6 +1513,10 @@ impl<'db> TyCheckEnv<'db> {
         self.expr_stack.iter().nth_back(1).copied()
     }
 
+    pub(super) fn reject_expr_for_lowering(&mut self, expr: ExprId) {
+        self.rejected_exprs.insert(expr);
+    }
+
     pub(super) fn type_expr(&mut self, expr: ExprId, typed: ExprProp<'db>) {
         self.expr_ty[expr] = Some(typed);
     }
@@ -1794,6 +1838,7 @@ impl<'db> TyCheckEnv<'db> {
             assumptions,
             pat_ty: self.pat_ty,
             expr_ty: self.expr_ty,
+            rejected_exprs: self.rejected_exprs,
             yield_shapes: self.yield_shapes,
             place_entries: self.place_entries,
             never_coercions: self.never_coercions,
@@ -1804,6 +1849,7 @@ impl<'db> TyCheckEnv<'db> {
             operator_assigns: self.operator_assigns,
             matched_places: self.matched_places,
             inspected_places: self.inspected_places,
+            rejected_effect_calls: self.rejected_effect_calls,
             covered_providers: self.covered_providers,
             const_refs: self.const_refs,
             value_path_refs: self.value_path_refs,
@@ -1825,6 +1871,7 @@ impl<'db> TyCheckEnv<'db> {
             expr_place,
             expr_places,
             path_applications: self.path_applications,
+            const_dependencies: self.const_dependencies,
         }
         .into()
     }
@@ -2728,7 +2775,7 @@ pub(super) struct PendingEffects<'db> {
     pub site: CallSite<'db>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum PendingEffectsTarget {
     Call(ExprId),
     Loop(StmtId),

@@ -340,7 +340,11 @@ impl<'db> TypeBound<'db> {
             }
             TypeBound::Kind(kind) => {
                 let kind = unwrap_partial_ref(kind, "TypeBound::Kind");
-                kind.pretty_print()
+                match kind {
+                    // A bare Constraint in a bound names a trait.
+                    KindBound::Constraint => "(Constraint)".to_string(),
+                    _ => kind.pretty_print(),
+                }
             }
         }
     }
@@ -351,11 +355,17 @@ impl KindBound {
     pub fn pretty_print(&self) -> String {
         match self {
             KindBound::Mono => "*".to_string(),
+            KindBound::Constraint => "Constraint".to_string(),
             KindBound::Shape => "shape".to_string(),
             KindBound::Abs(lhs, rhs) => {
-                let lhs = unwrap_partial_ref(lhs, "KindBound::Abs lhs").pretty_print();
+                let lhs = unwrap_partial_ref(lhs, "KindBound::Abs lhs");
                 let rhs = unwrap_partial_ref(rhs, "KindBound::Abs rhs").pretty_print();
-                format!("{lhs} -> {rhs}")
+                let lhs_str = lhs.pretty_print();
+                if matches!(lhs.as_ref(), KindBound::Abs(..)) {
+                    format!("({lhs_str}) -> {rhs}")
+                } else {
+                    format!("{lhs_str} -> {rhs}")
+                }
             }
         }
     }

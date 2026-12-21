@@ -25,6 +25,7 @@ pub mod reference;
 mod storage_layout;
 pub mod symbol;
 use crate::analysis::HirAnalysisDb;
+use crate::analysis::semantic::recv_arm_host_ty;
 use crate::analysis::ty::AddressSpace;
 use crate::analysis::ty::closure::closure_effect_requirements;
 use crate::analysis::ty::corelib::{resolve_core_trait, resolve_lib_func_path};
@@ -40,6 +41,7 @@ use crate::analysis::ty::shape::{
     lower_opaque_param, lower_param_product, lower_return_shape, lower_shape_value, may_name_shape,
     names_assoc_ty, names_shape_without_mode,
 };
+use crate::analysis::ty::trait_resolution::{GoalSatisfiability, is_goal_satisfiable};
 use crate::analysis::ty::ty_def::{AssocTy, BorrowKind, Kind, ShapeMode};
 use crate::analysis::ty::{
     ty_check::written_type_bounds,
@@ -48,6 +50,7 @@ use crate::analysis::ty::{
 use crate::hir_def::params::{FuncParamMode, KindBound as HirKindBound};
 use crate::hir_def::scope_graph::ScopeId;
 use crate::span::types::LazyTySpan;
+use crate::span::{DesugaredOrigin, HirOrigin};
 use crate::{HirDb, SpannedHirDb};
 pub use reference::{
     FieldAccessView, HasReferences, MethodCallView, PathView, ReferenceView, Target, UsePathView,
@@ -70,6 +73,7 @@ pub fn lower_hir_kind_local<'db>(k: &HirKindBound) -> Kind<'db> {
     use crate::hir_def::Partial;
     match k {
         HirKindBound::Mono => Kind::Star,
+        HirKindBound::Constraint => Kind::Constraint,
         HirKindBound::Shape => Kind::Shape,
         HirKindBound::Abs(lhs, rhs) => {
             let lhs_k = match lhs {
@@ -1814,6 +1818,53 @@ impl<'db> RecvArmView<'db> {
         }
     }
 
+    pub(crate) fn borrows_fields(self, db: &'db dyn HirAnalysisDb) -> bool {
+        self.arg_bindings(db).iter().any(|arg| arg.borrowed) && self.has_generated_decoder(db)
+    }
+
+    /// A handwritten MsgVariant may have its own whole-message decoder.
+    /// Only the generated fieldwise decoder can be split into projections.
+    pub(crate) fn has_generated_decoder(self, db: &'db dyn HirAnalysisDb) -> bool {
+        variant_struct_from_ty(db, self.variant_ty(db)).is_some_and(|s| matches!(
+            s.origin(db), HirOrigin::Desugared(DesugaredOrigin::Msg(m)) if m.variant_idx.is_some()
+        ))
+    }
+
+    pub(crate) fn input_ty(self, db: &'db dyn HirAnalysisDb) -> Option<TyId<'db>> {
+        let scope = self.contract(db).scope();
+        let host = resolve_core_trait(db, scope, &["contracts", "ContractHost"])?;
+        let inst = TraitInstId::new_simple(db, host, vec![recv_arm_host_ty(db, self).ok()?]);
+        let input = TyId::assoc_ty(db, inst.trait_ref(db), IdentId::new(db, "Input"));
+        Some(normalize_ty(
+            db,
+            input,
+            scope,
+            PredicateListId::empty_list(db),
+        ))
+    }
+
+    /// The type exposed in the arm, independent of the declared wire type.
+    pub(crate) fn field_view_ty(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+    ) -> Option<TyId<'db>> {
+        let scope = self.contract(db).scope();
+        let assumptions = PredicateListId::empty_list(db);
+        let abi = resolve_sol_abi_ty(db, scope, assumptions)?;
+        let view = resolve_core_trait(db, scope, &["abi", "DecodeView"])?;
+        let inst = TraitInstId::new_simple(db, view, vec![ty, abi, self.input_ty(db)?]);
+        if !matches!(
+            is_goal_satisfiable(db, TraitSolveCx::new(db, scope), inst),
+            GoalSatisfiability::Satisfied(_)
+        ) {
+            return None;
+        }
+        let assoc = TyId::assoc_ty(db, inst.trait_ref(db), IdentId::new(db, "View"));
+        let view = normalize_ty(db, assoc, scope, assumptions);
+        view.is_view(db).then_some(view)
+    }
+
     #[salsa::tracked]
     pub fn arg_bindings(self, db: &'db dyn HirAnalysisDb) -> Vec<ArgBinding<'db>> {
         if self.is_fallback(db) {
@@ -1881,6 +1932,7 @@ pub struct ContractFieldInfo<'db> {
 pub struct ArgBinding<'db> {
     pub pat: PatId,
     pub tuple_index: u32,
+    pub borrowed: bool,
     pub ty: TyId<'db>,
 }
 
@@ -2771,6 +2823,10 @@ fn compute_arg_bindings<'db>(
                 out.push(ArgBinding {
                     pat: f.pat,
                     tuple_index: field_idx as u32,
+                    borrowed: matches!(
+                        f.pat.data(db, arm_body),
+                        Partial::Present(Pat::Path(_, BindingMarker::Ref))
+                    ),
                     ty: elem_ty,
                 });
             }
@@ -2784,6 +2840,7 @@ fn compute_arg_bindings<'db>(
                 Some(ArgBinding {
                     pat: *pat,
                     tuple_index: idx as u32,
+                    borrowed: false,
                     ty,
                 })
             })
@@ -3642,7 +3699,7 @@ impl<'db> TypeAlias<'db> {
     /// Semantic alias target type (convenience over lower_type_alias).
     pub fn ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
         let ta = lower_type_alias(db, self);
-        *ta.alias_to.skip_binder()
+        ta.alias_to(db).instantiate_identity()
     }
 
     /// Type lowering errors for the alias target type.
@@ -4050,7 +4107,8 @@ pub fn ingot_growing_cycles<'db>(
             TyData::TyBase(TyBase::Adt(applied)) => {
                 Some(params.get_index_of(&applied.params(db)[arity - 1]).unwrap())
             }
-            TyData::TyBase(TyBase::Prim(_)) => None,
+            // A family head exposes all its arguments, as a builtin one does.
+            TyData::TyBase(TyBase::Prim(_) | TyBase::TraitFamily(_)) => None,
             _ => continue,
         };
         let array = head.is_array(db) && arity == 2;
@@ -4894,7 +4952,11 @@ impl<'db> ImplTrait<'db> {
         Self::impl_trait_local_nominal_root(db, impl_trait).is_some_and(|root| match root {
             TyBase::Adt(adt) => adt.ingot(db) == impl_trait_ingot,
             TyBase::Contract(contract) => contract.top_mod(db).ingot(db) == impl_trait_ingot,
-            TyBase::Prim(_) | TyBase::Func(_) | TyBase::Closure(_) | TyBase::Shape(_) => false,
+            TyBase::Prim(_)
+            | TyBase::Func(_)
+            | TyBase::Closure(_)
+            | TyBase::Shape(_)
+            | TyBase::TraitFamily(_) => false,
         })
     }
 
@@ -5079,7 +5141,7 @@ impl<'db> ImplTrait<'db> {
             TraitSolveCx::new(db, self.scope()).with_assumptions(param_env(db, self.into())),
             ty,
         )
-        .diag(self.span().ty().into(), true)
+        .diag(db, self.span().ty().into(), true)
         {
             errors.push(diag);
             return (None, errors);

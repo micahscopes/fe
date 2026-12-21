@@ -47,12 +47,12 @@ use crate::{
                 NStatementKind, NormalizedBody, SemanticBodyAdmission, normalize_semantic_body,
                 runtime_semantic_body_admission, semantic_body_admission,
             },
-            panic_payload_revert_key, recv_arm_decode_args_key, recv_arm_return_value_key,
-            root_semantic_instance_key,
+            panic_payload_revert_key, recv_arm_decode_args_key, recv_arm_field_decoders,
+            recv_arm_return_value_key, root_semantic_instance_key,
         },
         ty::{
             corelib::{RuntimeBuiltinFuncKind, runtime_builtin_func_kind},
-            drop_glue::{adt_drop_impl, ty_has_drop_glue},
+            drop_glue::{DestructorStatus, adt_drop_impl, ty_destructor_status},
             provider::AddressSpace,
             ty_check::{BodyOwner, ReturnProjectionStep},
         },
@@ -658,10 +658,15 @@ fn generated_callees<'db>(
                 .recv(db, recv_idx)
                 .and_then(|recv| recv.arm(db, arm_idx))
                 .map_or_else(Vec::new, |arm| {
-                    vec![
+                    let mut calls = vec![
                         recv_arm_decode_args_key(db, arm),
                         recv_arm_return_value_key(db, arm),
-                    ]
+                    ];
+                    for field in recv_arm_field_decoders(db, arm).unwrap_or_default() {
+                        calls.push(Ok(Some(field.decode)));
+                        calls.push(Ok(field.advance));
+                    }
+                    calls
                 }),
             BodyOwner::Func(..)
             | BodyOwner::Const(_)
@@ -750,7 +755,10 @@ fn generated_callees<'db>(
                 // field by field.
                 let mut parts = vec![instance.normalized_ty(db, ty)];
                 while let Some(ty) = parts.pop() {
-                    if !dropped.insert(ty) || !ty_has_drop_glue(db, ty) {
+                    if !dropped.insert(ty)
+                        || ty_destructor_status(db, scope, assumptions, ty)
+                            == DestructorStatus::Trivial
+                    {
                         continue;
                     }
                     if ty
