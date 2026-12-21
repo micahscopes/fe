@@ -279,46 +279,94 @@ Defaults:
 
 ### EVM version and proposals
 
-`--evm-version <fork>` selects `osaka` (the default), `amsterdam`, or `bogota` for
-`fe build`, `fe check`, and `fe test` with the Sonatina EVM backend. Bogota enables the
-execution-layer proposals of `hegota-devnet-0` by default. Add or remove proposals
-with `+NUMBER` or `-NUMBER` suffixes on `bogota`.
+`--evm-version <fork>` selects an explicit target combination from
+`crates/common/data/evm-proposals.toml` (shared byte-identically with Sonatina)
+for `fe build`, `fe check`, and `fe test` with the Sonatina EVM backend. The
+default is `osaka`. Accepted targets are exact canonical names or explicit
+aliases from the table; ad-hoc `+N`/`-N` algebra is rejected.
+
+- Base forks: `osaka`, `amsterdam`.
+- Master snapshot targets (`bogota@70b153fe`, alias `bogota@latest`):
+  - `bogota@70b153fe`: EIP-7851, EIP-8141 (with variable-length `HASCLAIM`,
+    `TXPARAM(0x08)` removed, and `SELFDESTRUCT` reverting in frame
+    transactions), EIP-8151, EIP-8483, and EIP-8565 (tentative opcode `0xa5`
+    `VOUCH`).
+  - `bogota@70b153fe+12932`: adds pinned PR #12932 (`4cebdca7`).
+  - `bogota@70b153fe+12907`: adds PR #12907 (`81110233`).
+- `bogota@c3fefb29`: PR #12845 snapshot base (with variable-length `HASCLAIM`
+  and `TXPARAM(0x08)` removed; no EIP-8565 `VOUCH`).
+- Legacy frozen targets: `bogota` (aliases `hegota-devnet-0`, `bogota+8141`),
+  `bogota-7851+8298` (aliases `bogota+8298-7851`, `bogota-eip8298`),
+  `bogota+4758+7906+8250+8253+8272` (alias `bogota-provisional`),
+  `bogota+12930`, `bogota+12907`, `bogota+12907+12930`,
+  `bogota+12930+12931+12932`, `bogota+12845`, `bogota+8250+12845`,
+  `bogota+8250+12930+12931+12932`, `hegota-v0.1.0`, `bogota-frames`,
+  `bogota+7906`, `bogota+8250`, `bogota-7851`, `bogota-8151`, `bogota-8483`,
+  `bogota+7906+12930`, and `bogota+12907+12845`.
 
 ```sh
 fe build --evm-version bogota account.fe
+fe build --evm-version bogota@70b153fe account.fe
 fe build --evm-version bogota+7906 trace.fe
 fe build --evm-version bogota-7851+8298 migrator.fe
 fe build --evm-version bogota+12930 variable_claim.fe
 ```
 
-| Proposal | Enabled by Bogota | Instructions and scope |
-| --- | --- | --- |
-| EIP-8141 | Yes | `TXPARAM`, `FRAMEDATALOAD`, `FRAMEDATACOPY`, `FRAMEPARAM`, `HASCLAIM`, `APPROVE` |
-| EIP-7851 | Yes | `SETSELFDELEGATE` |
-| EIP-8151 | Yes | ECRECOVER rules |
-| EIP-8483 | Yes | Post-quantum registration system contracts |
-| EIP-7906 | No | `TXTRACE`, `EVENTDATACOPY`, ASSERT frames |
-| EIP-8298 | No | `SETCODEFROM` |
-| EIP-8250 | No | Keyed nonces |
-| EIPs PR #12907 | No | VERIFY-only approval |
-| EIPs PR #12930 | No | Memory-based `HASCLAIM` |
-| EIPs PR #12931 | No | 40-byte signing hash |
-| EIPs PR #12932 | No | 40-byte leanSPHINCS verification |
-| EIPs PR #12845 | No | SSZ frame transactions |
+#### Master snapshot citations (`70b153fe`)
 
-`bogota+12930+12931+12932` pairs the 40-byte signing hash with its verifier.
-Both require variable claims. The SSZ draft uses fixed claims, so select
-`bogota+12845` separately. Transaction encoding and proof verification run
-in the execution client.
+| Revision | Instructions and scope |
+| --- | --- |
+| `eip-8141@70b153fe` | `TXPARAM`, `FRAMEDATALOAD`, `FRAMEDATACOPY`, `FRAMEPARAM`, `HASCLAIM` (memory form), `APPROVE` |
+| `eip-7851@70b153fe` | `SETSELFDELEGATE` |
+| `eip-8151@70b153fe` | ECRECOVER rules |
+| `eip-8483@70b153fe` | Post-quantum registration system contracts |
+| `eip-8565@70b153fe` | `VOUCH` (`0xa5`, tentative) |
+| `pr-12932@4cebdca7` | 40-byte leanSPHINCS verification |
+| `pr-12907@81110233` | VERIFY-only approval |
 
-`bogota+12930` requires EIP-8141. Use `FrameTx::has_claim_encoded` with
-the resolved claim bytes, including the two length bytes.
+#### PR #12845 snapshot base (`c3fefb29`)
+
+| Revision | Instructions and scope |
+| --- | --- |
+| `eip-8141@c3fefb29` | `TXPARAM`, `FRAMEDATALOAD`, `FRAMEDATACOPY`, `FRAMEPARAM`, `HASCLAIM` (memory form), `APPROVE` |
+| `eip-7851@c3fefb29` | `SETSELFDELEGATE` |
+| `eip-8151@c3fefb29` | ECRECOVER rules |
+| `eip-8483@c3fefb29` | Post-quantum registration system contracts |
+| `pr-12845@c3fefb29` | SSZ tree hashes with RLP on wire |
+
+#### Legacy frozen revisions
+
+| Revision | Instructions and scope |
+| --- | --- |
+| `eip-8141@4ac9c0fd` | `TXPARAM`, `FRAMEDATALOAD`, `FRAMEDATACOPY`, `FRAMEPARAM`, `HASCLAIM` (word form), `APPROVE` |
+| `eip-8141@2a8d5a46` | `TXPARAM`, `FRAMEDATALOAD`, `FRAMEDATACOPY`, `FRAMEPARAM`, `HASCLAIM` (word form), `APPROVE` |
+| `eip-7851@3e077bf4` | `SETSELFDELEGATE` |
+| `eip-8151@78597b80` | ECRECOVER rules |
+| `eip-8483@05c188b0` | Post-quantum registration system contracts |
+| `eip-7906@7188434f` | `TXTRACE`, `EVENTDATACOPY`, ASSERT frames |
+| `eip-8298@43032fdb` | `SETCODEFROM` |
+| `eip-8250@247fb3ff` | Keyed nonces |
+| `eip-4758@3dd83967` | `SENDALL` |
+| `eip-8253@0cc66cb8` | Zero-nonce storage account upgrade |
+| `eip-8272@5e32ce9a` | Recent root contract and verifier convention |
+| `pr-12907@81110233` | VERIFY-only approval |
+| `pr-12930@f052d78b` | Memory-based `HASCLAIM` |
+| `pr-12931@3930777c` | 40-byte signing hash |
+| `pr-12932@ee55b436` | 40-byte leanSPHINCS verification |
+| `pr-12845@03f379c3` | SSZ frame transactions |
+
+Use `FrameTx::has_claim_encoded` with the resolved claim bytes (including the
+two length bytes) on `bogota@70b153fe*`, `bogota@c3fefb29`, and legacy
+`+12930` targets. `TXPARAM(0x08)` (`TXPARAM_SIG_HASH`) is rejected statically
+on `bogota@70b153fe*` and `bogota@c3fefb29`, where it was removed from EIP-8141.
+`FrameTx::vouch` emits `VOUCH` (`0xa5`, tentative) and requires EIP-8565
+(`bogota@70b153fe*`).
 
 `SETSELFDELEGATE` and `SETCODEFROM` share opcode `0xa7`. For an instruction whose
 proposal is off, Fe points to the call and reports the target value that enables
-it. Test compilation
-uses that target, and the test interpreter runs on Osaka rules. Building from
-metadata restores the combined value recorded in `settings.evmVersion`.
+it. Test compilation uses that target, and the test interpreter runs on Osaka
+rules. Building from metadata restores the canonical target recorded in
+`settings.evmVersion` and checks `settings.evmProposals` when present.
 
 ### Artifacts and filenames
 
@@ -567,7 +615,8 @@ The `metadata.json` artifact follows the Solidity Contract Metadata schema (`ver
     "optimizer": { "level": "0|1|2|s" },
     "arithmetic": "checked|unchecked",
     "dependencyArithmetic": "defer|checked|unchecked",
-    "evmVersion": "osaka|amsterdam|bogota",
+    "evmVersion": "<canonical target from evm-proposals.toml, e.g. osaka|amsterdam|bogota|bogota@70b153fe>",
+    "evmProposals": "<sha256 of evm-proposals.toml>",
     "ingots": [
       {
         "name": "<ingot>", "version": "<semver>|null", "namespace": "<prefix>",
@@ -621,7 +670,10 @@ Behavior:
   `--contract <name>` overrides it.
 - **Optimizer level**: defaults to `settings.optimizer.level`; an explicit `-O`/`--optimize` wins,
   with a warning on stderr that the rebuilt bytecode will not match the verified artifact.
-- **EVM version**: `settings.evmVersion` stores the fork and optional proposal suffixes.
+- **EVM version**: `settings.evmVersion` stores the canonical target name from
+  `evm-proposals.toml` (aliases resolve before writing). `settings.evmProposals`
+  records the SHA-256 digest of the vendored proposal table and is checked on
+  rebuild when present; older metadata without `evmProposals` remains readable.
 - **Arithmetic**: the per-ingot effective `arithmetic` values from the metadata are applied via
   the regenerated `fe.toml` files (`dependency-arithmetic` is deliberately not re-applied; the
   metadata records post-forcing values).

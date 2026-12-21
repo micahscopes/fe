@@ -82,7 +82,7 @@ use sonatina_ir::{
             EvmReturn, EvmReturnCode, EvmReturnDataCopy, EvmReturnDataSize, EvmRevert, EvmSdiv,
             EvmSelfBalance, EvmSelfDestruct, EvmSetCodeFrom, EvmSetSelfDelegate, EvmSignExtend,
             EvmSload, EvmSmod, EvmSstore, EvmStaticCall, EvmStop, EvmTimestamp, EvmTload,
-            EvmTstore, EvmTxParam, EvmTxTrace, EvmUdiv, EvmUmod,
+            EvmTstore, EvmTxParam, EvmTxTrace, EvmUdiv, EvmUmod, EvmVouch,
         },
         logic::{And, Bswap, Clz, Ctz, Not, Or, Xor},
     },
@@ -264,10 +264,25 @@ fn check_evm_proposals(db: &DriverDataBase, module: &Module) -> Result<(), Lower
 
     for func in module.funcs() {
         let error = module.func_store.view(func, |function| {
-            function
-                .layout
-                .iter_all_insts()
-                .find_map(|inst| target.instruction_error(function.dfg.inst(inst).as_text()))
+            function.layout.iter_all_insts().find_map(|inst| {
+                let data = function.dfg.inst(inst);
+                if let Some(error) = target.instruction_error(data.as_text()) {
+                    return Some(error);
+                }
+                if let Some(tx_param) = function.dfg.downcast::<&EvmTxParam>(inst)
+                    && target.combo().has(8141)
+                    && !target.combo().has_txparam_sig_hash()
+                    && function
+                        .dfg
+                        .value_imm(*tx_param.param())
+                        .is_some_and(|imm| imm.as_i256() == I256::from(0x08))
+                {
+                    return Some(
+                        "TXPARAM(0x08) (TXPARAM_SIG_HASH) was removed in this target revision; use HASCLAIM with a zero msg".to_string(),
+                    );
+                }
+                None
+            })
         });
         if let Some(error) = error {
             return Err(LowerError::Unsupported(error));
@@ -3475,6 +3490,16 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     ),
                     Type::I256,
                 )
+            }
+            RuntimeBuiltin::Vouch { key, val } => {
+                let key = self.local_value(*key)?;
+                let val = self.local_value(*val)?;
+                self.fb.insert_inst_no_result(EvmVouch::new(
+                    self.module.required_inst::<EvmVouch>()?,
+                    key,
+                    val,
+                ));
+                zero_for_type(&mut self.fb, Type::Unit)
             }
             RuntimeBuiltin::SetCodeFrom { source } => {
                 let source = self.local_value(*source)?;

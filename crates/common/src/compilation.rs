@@ -6,7 +6,10 @@ use smol_str::SmolStr;
 use crate::{InputDb, layout::MemoryLayout};
 
 mod evm;
-pub use evm::{EVM_PROPOSALS, EvmProposal, EvmTarget, EvmVersion, evm_instruction_mnemonic};
+pub use evm::{
+    EVM_PROPOSALS_TOML, EVM_PROPOSALS_TOML_SHA256, EvmTarget, EvmVersion, ProposalCombo,
+    VENDORED_EVM_PROPOSALS_TOML, evm_instruction_mnemonic,
+};
 
 /// The machine a compilation is for. Integer widths, layouts and destruction
 /// depend on it, so a database compiles for one target at a time.

@@ -273,7 +273,7 @@ pub struct OptimizeArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct EvmTargetArgs {
-    /// EVM fork with optional +EIP and -EIP suffixes, such as bogota+7906.
+    /// EVM fork or explicit proposal combination, such as bogota, bogota+7906, or bogota@70b153fe.
     #[arg(long, value_name = "FORK")]
     evm_version: Option<EvmTarget>,
 }

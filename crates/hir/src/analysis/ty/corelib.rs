@@ -258,6 +258,7 @@ define_runtime_intrinsics! {
     EventDataCopy => (Std, ["evm", "ops", "eventdatacopy"]),
     HasClaim => (Std, ["evm", "ops", "hasclaim"]),
     HasClaimMem => (Std, ["evm", "ops", "hasclaim_mem"]),
+    Vouch => (Std, ["evm", "ops", "vouch"]),
     SetCodeFrom => (Std, ["evm", "ops", "setcodefrom"]),
     SetSelfDelegate => (Std, ["evm", "ops", "setselfdelegate"]),
     Gas => (Std, ["evm", "ops", "gas"]),

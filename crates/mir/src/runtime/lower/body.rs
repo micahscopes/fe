@@ -4235,6 +4235,16 @@ impl<'db> RmirEmitter<'db> {
                     Some(word.clone()),
                 )
             }
+            RuntimeBuiltinFuncKind::Vouch => {
+                let [key, val] = args else { return None };
+                builtin(
+                    crate::runtime::RuntimeBuiltin::Vouch {
+                        key: *key,
+                        val: *val,
+                    },
+                    None,
+                )
+            }
             RuntimeBuiltinFuncKind::SetCodeFrom => {
                 let [source] = args else { return None };
                 builtin(

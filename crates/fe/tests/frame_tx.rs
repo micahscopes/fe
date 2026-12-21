@@ -1,9 +1,8 @@
 use codegen::trace::evm_push_immediate_len;
-use common::compilation::{EVM_PROPOSALS, evm_instruction_mnemonic};
+use common::compilation::{EvmTarget, VENDORED_EVM_PROPOSALS_TOML};
 use dir_test::{Fixture, dir_test};
 use serde_json::Value;
 use std::{
-    fmt::Write,
     fs,
     path::{Path, PathBuf},
 };
@@ -18,6 +17,7 @@ mod op {
     pub const PUSH0: u8 = 0x5f;
     pub const PUSH1: u8 = 0x60;
     pub const SWAP3: u8 = 0x92;
+    pub const VOUCH: u8 = 0xa5;
     pub const DELEGATION: u8 = 0xa7;
     pub const APPROVE: u8 = 0xaa;
     pub const TXPARAM: u8 = 0xb0;
@@ -108,6 +108,10 @@ fn bogota_emits_frame_transaction_opcodes() {
         serde_json::from_slice(&fs::read(out.path().join("FrameAccount.metadata.json")).unwrap())
             .unwrap();
     assert_eq!(metadata["settings"]["evmVersion"], "bogota");
+    assert_eq!(
+        metadata["settings"]["evmProposals"],
+        EvmTarget::proposals_sha256()
+    );
     assert!(!out.path().join("FrameAccount.geas").exists());
 }
 
@@ -169,7 +173,7 @@ fn frame_instructions_need_bogota() {
     ]);
     assert_eq!(code, 2, "{output}");
     assert!(
-        output.contains("invalid value 'frontier'") && output.contains("bogota"),
+        output.contains("invalid value 'frontier'") && output.contains("unknown_combo"),
         "{output}"
     );
 }
@@ -182,24 +186,24 @@ fn test_cli_eip_intrinsics(fixture: Fixture<&str>) {
     let path = Path::new(fixture.path());
     let instruction = path.file_stem().unwrap().to_str().unwrap();
     let (opcode, eip, function, enabled, disabled) = match instruction {
-        "txparam" => (op::TXPARAM, 8141, "tx_param", "bogota", "bogota-8141"),
+        "txparam" => (op::TXPARAM, 8141, "tx_param", "bogota", "osaka"),
         "framedataload" => (
             op::FRAMEDATALOAD,
             8141,
             "frame_data_load",
             "bogota",
-            "bogota-8141",
+            "osaka",
         ),
         "framedatacopy" => (
             op::FRAMEDATACOPY,
             8141,
             "frame_data_copy",
             "bogota",
-            "bogota-8141",
+            "osaka",
         ),
-        "frameparam" => (op::FRAMEPARAM, 8141, "frame_param", "bogota", "bogota-8141"),
-        "hasclaim" => (op::HASCLAIM, 8141, "has_claim", "bogota", "bogota-8141"),
-        "approve" => (op::APPROVE, 8141, "approve", "bogota", "bogota-8141"),
+        "frameparam" => (op::FRAMEPARAM, 8141, "frame_param", "bogota", "osaka"),
+        "hasclaim" => (op::HASCLAIM, 8141, "has_claim", "bogota", "osaka"),
+        "approve" => (op::APPROVE, 8141, "approve", "bogota", "osaka"),
         "setselfdelegate" => (
             op::DELEGATION,
             7851,
@@ -222,6 +226,7 @@ fn test_cli_eip_intrinsics(fixture: Fixture<&str>) {
             "bogota+7906",
             "bogota",
         ),
+        "vouch" => (op::VOUCH, 8565, "vouch", "bogota@70b153fe", "bogota"),
         _ => panic!("missing expected opcode for {instruction}"),
     };
     let out = tempdir().unwrap();
@@ -290,23 +295,15 @@ fn test_cli_eip_test_uses_proposal_selection() {
 fn test_cli_eip_validation_and_help() {
     for subcommand in ["build", "check", "test"] {
         for (target, message) in [
-            (
-                "bogota+8298",
-                "EIP-8298 and EIP-7851 both define opcode 0xa7; write bogota-7851+8298",
-            ),
-            (
-                "bogota-7906",
-                "EIP-7906 is already off; write bogota to leave it off",
-            ),
-            (
-                "amsterdam+7906",
-                "proposal suffixes require `bogota`; write `amsterdam` without a suffix",
-            ),
-            (
-                "bogota+9999",
-                "use one of 8141, 7851, 8151, 8483, 7906, 8298, 8250",
-            ),
-            ("bogota+", "expected a proposal number after `+`"),
+            ("bogota+8298", "conflicting_opcodes"),
+            ("bogota-7906", "not_in_table"),
+            ("amsterdam+7906", "not_in_table"),
+            ("bogota+9999", "not_in_table"),
+            ("bogota+", "unknown_combo"),
+            ("Bogota", "case_mismatch"),
+            ("bogota+07906", "leading_zero"),
+            ("bogota@70b153fe+12930", "merged_pr_on_master"),
+            ("bogota-8141+8250", "legacy_missing_8141"),
         ] {
             let (output, code) = run_fe_main(&[subcommand, "--evm-version", target]);
             assert_eq!(code, 2, "{subcommand} {target}: {output}");
@@ -316,7 +313,7 @@ fn test_cli_eip_validation_and_help() {
         assert_eq!(code, 0, "{output}");
         for expected in [
             "--evm-version <FORK>",
-            "EVM fork with optional +EIP and -EIP suffixes, such as bogota+7906",
+            "EVM fork or explicit proposal combination, such as bogota, bogota+7906, or bogota@70b153fe",
         ] {
             assert!(output.contains(expected), "missing {expected} in {output}");
         }
@@ -343,17 +340,69 @@ fn test_cli_evm_version_requires_evm_backend() {
 
 #[test]
 fn test_frame_revision_dependencies() {
-    use common::compilation::EvmTarget;
-    for version in [
-        "bogota+12930+12931+12932",
-        "bogota+12907+12845",
-        "bogota-7851+8298",
+    for (version, canonical, variable_claims, vouch, txparam_sig_hash) in [
+        ("bogota", "bogota", false, false, true),
+        ("bogota+8141", "bogota", false, false, true),
+        ("hegota-devnet-0", "bogota", false, false, true),
+        ("bogota@70b153fe", "bogota@70b153fe", true, true, false),
+        ("bogota@latest", "bogota@70b153fe", true, true, false),
+        (
+            "bogota@70b153fe+12932",
+            "bogota@70b153fe+12932",
+            true,
+            true,
+            false,
+        ),
+        (
+            "bogota@70b153fe+12907",
+            "bogota@70b153fe+12907",
+            true,
+            true,
+            false,
+        ),
+        ("bogota@c3fefb29", "bogota@c3fefb29", true, false, false),
+        (
+            "bogota+12930+12931+12932",
+            "bogota+12930+12931+12932",
+            true,
+            false,
+            true,
+        ),
+        (
+            "bogota+12932+12930+12931",
+            "bogota+12930+12931+12932",
+            true,
+            false,
+            true,
+        ),
+        (
+            "bogota+12907+12845",
+            "bogota+12907+12845",
+            false,
+            false,
+            true,
+        ),
+        ("bogota-7851+8298", "bogota-7851+8298", false, false, true),
+        ("bogota-eip8298", "bogota-7851+8298", false, false, true),
     ] {
         let target = version.parse::<EvmTarget>().unwrap();
+        assert_eq!(target.to_string(), canonical, "{version}");
         let triple = target.sonatina_target().unwrap();
         assert_eq!(
+            triple.to_string(),
+            format!("evm-ethereum-{canonical}"),
+            "{version}"
+        );
+        assert_eq!(
             triple.operating_system.has_variable_claims(),
-            version.contains("+12930")
+            variable_claims,
+            "{version}"
+        );
+        assert_eq!(triple.operating_system.has_vouch(), vouch, "{version}");
+        assert_eq!(
+            triple.operating_system.has_txparam_sig_hash(),
+            txparam_sig_hash,
+            "{version}"
         );
         assert_eq!(target.to_string().parse::<EvmTarget>().unwrap(), target);
     }
@@ -363,6 +412,11 @@ fn test_frame_revision_dependencies() {
         "bogota+12930+12845",
         "bogota+12845+12930",
         "bogota-8141+12907",
+        "bogota-8141+8250",
+        "bogota@70b153fe+12930",
+        "bogota@70b153fe+12931",
+        "bogota@70b153fe+12845",
+        "bogota@latest+12932",
     ] {
         assert!(version.parse::<EvmTarget>().is_err(), "{version}");
     }
@@ -372,81 +426,150 @@ fn test_frame_revision_dependencies() {
 fn test_cli_variable_claims() {
     let fixture = frame_tx_fixture("variable_claim.fe");
     let out = tempdir().unwrap();
-    let (output, status) = build(&fixture, out.path(), "bogota+12930", &[]);
-    assert_eq!(status, 0, "{output}");
-    assert_counts(&runtime(out.path(), "Probe"), &[(op::HASCLAIM, 1)]);
+    for target in [
+        "bogota+12930",
+        "bogota@70b153fe",
+        "bogota@70b153fe+12932",
+        "bogota@c3fefb29",
+    ] {
+        let (output, status) = build(&fixture, out.path(), target, &[]);
+        assert_eq!(status, 0, "{target}: {output}");
+        assert_counts(&runtime(out.path(), "Probe"), &[(op::HASCLAIM, 1)]);
+    }
 
     for (fixture, target, message) in [
-        (fixture, "bogota", "requires EIPs PR #12930"),
+        (fixture, "bogota", "EIPs PR #12930"),
         (
             frame_tx_fixture("eip_gates/hasclaim.fe"),
             "bogota+12930",
             "Word-based HASCLAIM requires the legacy claim format",
         ),
         (
+            frame_tx_fixture("eip_gates/hasclaim.fe"),
+            "bogota@70b153fe",
+            "Word-based HASCLAIM requires the legacy claim format",
+        ),
+        (
             frame_tx_fixture("variable_claim.fe"),
             "bogota-8141+12930",
-            "requires EIP-8141",
+            "legacy_missing_8141",
         ),
     ] {
         let (output, status) = build(&fixture, out.path(), target, &[]);
-        assert_ne!(status, 0, "{output}");
-        assert!(output.contains(message), "{output}");
+        assert_ne!(status, 0, "{target}: {output}");
+        assert!(output.contains(message), "{target}: {output}");
     }
 }
 
 #[test]
-fn test_cli_eip_documentation_matches_proposals() {
-    let mut table = String::from(
-        "| Proposal | Enabled by Bogota | Instructions and scope |\n| --- | --- | --- |\n",
-    );
-    for proposal in EVM_PROPOSALS {
-        let mut scope: Vec<_> = proposal
-            .instructions
-            .iter()
-            .map(|&(name, _)| format!("`{}`", evm_instruction_mnemonic(name)))
-            .collect();
-        scope.extend(proposal.additional_scope.map(str::to_owned));
-        let default = if proposal.bogota_default { "Yes" } else { "No" };
-        let name = if proposal.number >= 10000 {
-            format!("EIPs PR #{}", proposal.number)
-        } else {
-            format!("EIP-{}", proposal.number)
-        };
-        writeln!(table, "| {name} | {default} | {} |", scope.join(", ")).unwrap();
+fn test_cli_txparam_sig_hash_rejected_on_master_and_ssz() {
+    let fixture = frame_tx_fixture("txparam_sighash.fe");
+    let out = tempdir().unwrap();
+    for target in [
+        "bogota@70b153fe",
+        "bogota@70b153fe+12932",
+        "bogota@70b153fe+12907",
+        "bogota@c3fefb29",
+    ] {
+        let (output, status) = build(&fixture, out.path(), target, &[]);
+        assert_ne!(status, 0, "{target}: {output}");
+        assert!(output.contains("TXPARAM(0x08)"), "{target}: {output}");
     }
-    let cli = include_str!("../../../CLI.md");
-    let crlf = normalize_newlines(cli).replace('\n', "\r\n");
-    for contents in [cli, &crlf] {
+    for target in ["bogota", "bogota+12930+12931+12932"] {
+        let (output, status) = build(&fixture, out.path(), target, &[]);
+        assert_eq!(status, 0, "{target}: {output}");
+        assert_counts(&runtime(out.path(), "Probe"), &[(op::TXPARAM, 1)]);
+    }
+}
+
+#[test]
+fn test_cli_vouch_stack_order_and_gating() {
+    let fixture = frame_tx_fixture("eip_gates/vouch.fe");
+    let out = tempdir().unwrap();
+    for target in [
+        "bogota@70b153fe",
+        "bogota@70b153fe+12932",
+        "bogota@70b153fe+12907",
+    ] {
+        let (output, status) = build(&fixture, out.path(), target, &[]);
+        assert_eq!(status, 0, "{target}: {output}");
+        let code = runtime(out.path(), "Probe");
+        assert_counts(&code, &[(op::VOUCH, 1)]);
+        // EIP-8565 pops key (1) from top, then value (2).
+        assert_instruction_bytes(&code, &[op::PUSH1, 2, op::PUSH1, 1, op::VOUCH]);
+    }
+    for target in ["bogota", "bogota@c3fefb29"] {
+        let (output, status) = build(&fixture, out.path(), target, &[]);
+        assert_ne!(status, 0, "{target}: {output}");
         assert!(
-            normalize_newlines(contents).contains(&table),
-            "expected the following proposal table in CLI.md:\n{table}",
+            output.contains("VOUCH requires EIP-8565"),
+            "{target}: {output}"
         );
     }
 }
 
 #[test]
+fn test_cli_eip_documentation_matches_proposals() {
+    let cli = normalize_newlines(include_str!("../../../CLI.md"));
+    let crlf = cli.replace('\n', "\r\n");
+    for line in VENDORED_EVM_PROPOSALS_TOML.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("id = \"")
+            && let Some(id) = rest.strip_suffix('"')
+        {
+            for contents in [cli.as_ref(), crlf.as_str()] {
+                let needle = format!("`{id}`");
+                assert!(
+                    normalize_newlines(contents).contains(&needle),
+                    "expected revision {needle} in CLI.md"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn test_cli_eip_metadata_round_trips_the_selected_proposals() {
-    for (fixture, target, contract) in [
+    for (fixture, target, canonical, contract) in [
         (
             "eip_gates/setcodefrom.fe",
-            "bogota-7851-8151-8483+7906+8298+8250",
+            "bogota-7851+8298",
+            "bogota-7851+8298",
             "Probe",
         ),
-        ("frame_account.fe", "bogota", "FrameAccount"),
+        ("frame_account.fe", "bogota", "bogota", "FrameAccount"),
+        ("frame_account.fe", "bogota+8141", "bogota", "FrameAccount"),
         (
             "variable_claim.fe",
-            "bogota+7906+12907+12930+12931+12932",
+            "bogota+12930+12931+12932",
+            "bogota+12930+12931+12932",
+            "Probe",
+        ),
+        (
+            "variable_claim.fe",
+            "bogota@latest",
+            "bogota@70b153fe",
+            "Probe",
+        ),
+        (
+            "variable_claim.fe",
+            "bogota@70b153fe+12932",
+            "bogota@70b153fe+12932",
             "Probe",
         ),
     ] {
         let original = tempdir().unwrap();
         let rebuilt = tempdir().unwrap();
         let (output, code) = build(&frame_tx_fixture(fixture), original.path(), target, &[]);
-        assert_eq!(code, 0, "{output}");
+        assert_eq!(code, 0, "{target}: {output}");
         let path = original.path().join(format!("{contract}.metadata.json"));
         let mut metadata: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(metadata["settings"]["evmVersion"], target);
+        assert_eq!(metadata["settings"]["evmVersion"], canonical, "{target}");
+        assert_eq!(
+            metadata["settings"]["evmProposals"],
+            EvmTarget::proposals_sha256(),
+            "{target}"
+        );
         let rebuild = || {
             run_fe_main(&[
                 "build",
@@ -459,16 +582,37 @@ fn test_cli_eip_metadata_round_trips_the_selected_proposals() {
             ])
         };
         let (output, code) = rebuild();
-        assert_eq!(code, 0, "{output}");
+        assert_eq!(code, 0, "{target}: {output}");
         assert_eq!(
             runtime(original.path(), contract),
             runtime(rebuilt.path(), contract)
         );
+        // Older metadata lacking `settings.evmProposals` stays readable.
+        let mut without_hash = metadata.clone();
+        without_hash["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("evmProposals");
+        fs::write(&path, serde_json::to_vec(&without_hash).unwrap()).unwrap();
+        let (output, code) = rebuild();
+        assert_eq!(code, 0, "{target} (no evmProposals): {output}");
+        assert_eq!(
+            runtime(original.path(), contract),
+            runtime(rebuilt.path(), contract)
+        );
+        // Mismatched `settings.evmProposals` is rejected.
+        let mut wrong_hash = metadata.clone();
+        wrong_hash["settings"]["evmProposals"] = Value::from("deadbeef");
+        fs::write(&path, serde_json::to_vec(&wrong_hash).unwrap()).unwrap();
+        let (output, code) = rebuild();
+        assert_eq!(code, 1, "{target} (wrong evmProposals): {output}");
+        assert!(output.contains("evmProposals"), "{output}");
+        // Invalid `settings.evmVersion` is rejected.
         metadata["settings"]["evmVersion"] = Value::from("frontier");
         fs::write(&path, serde_json::to_vec(&metadata).unwrap()).unwrap();
         let (output, code) = rebuild();
-        assert_eq!(code, 1, "{output}");
-        assert!(output.contains("unknown EVM fork `frontier`"), "{output}");
+        assert_eq!(code, 1, "{target}: {output}");
+        assert!(output.contains("unknown_combo"), "{output}");
     }
 }
 

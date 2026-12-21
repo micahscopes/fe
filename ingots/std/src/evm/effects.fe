@@ -1571,6 +1571,10 @@ pub trait FrameTx: EvmCapabilitySeal {
     /// Tests for an encoded resolved claim (EIPs PR #12930). The span holds
     /// the key length, message length, key, and message, in that order.
     fn has_claim_encoded(self, verifier: Address, claim: MemSpan) -> bool
+    /// Records `(key, value)` in the current account's transaction-scoped
+    /// vouch storage consulted by `ecRecover` (EIP-8565, tentative opcode
+    /// `0xa5`). Halts in static calls.
+    fn vouch(mut self, key: u256, value: u256)
     /// Ends the frame successfully with empty return data, and approves the
     /// transaction as `scope` says. Reverts when the frame may not give that
     /// scope.
@@ -1663,6 +1667,9 @@ impl FrameTx for Evm {
                 len: claim.len() as u256,
             ) != 0
         }
+    }
+    fn vouch(mut self, key: u256, value: u256) {
+        ops::vouch(key, value)
     }
     fn approve(mut self, _ scope: Grant) -> ! {
         self.approve_raw(scope.scope())

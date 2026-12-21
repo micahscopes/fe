@@ -1310,6 +1310,8 @@ fn evm_mnemonic(opcode: u8) -> String {
         0x5d => "TSTORE",
         0x5e => "MCOPY",
         0x5f => "PUSH0",
+        // Tentative opcode byte per EIP-8565.
+        0xa5 => "VOUCH",
         // The two selectable delegation proposals share one opcode.
         0xa7 => "SETCODEFROM/SETSELFDELEGATE",
         0xaa => "APPROVE",
@@ -1403,6 +1405,7 @@ fn evm_static_gas(opcode: u8) -> Option<(u64, Option<DynamicGasKind>)> {
             375 * (1 + u64::from(opcode - 0xa0)),
             Some(DynamicGasKind::Unknown),
         ),
+        0xa5 => (100, None), // VOUCH (EIP-8565, tentative byte 0xa5)
         // Bogota alone cannot distinguish EIP-8298 and EIP-7851 dynamic costs
         // at this byte.
         0xa7 => (0, Some(DynamicGasKind::Unknown)),

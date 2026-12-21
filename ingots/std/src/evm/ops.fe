@@ -171,4 +171,12 @@ extern {
     /// Schedules a delegation update with ECDSA disabled and exits the
     /// current call frame cleanly with empty return data (EIP-7851).
     pub(ingot) fn setselfdelegate(_ delegate: u256) -> !
+
+    // -------------------------------------------------------------------------
+    // ecRecover vouch storage (EIP-8565, tentative opcode 0xa5)
+    // -------------------------------------------------------------------------
+    /// Records `(key, value)` in the current account's transaction-scoped
+    /// vouch storage consulted by `ecRecover`. Pops `key` from the top of the
+    /// stack, then `value`. Halts in static calls.
+    pub(ingot) fn vouch(key: u256, value: u256)
 }

@@ -648,13 +648,31 @@ pub fn build_from_metadata(
     let out_dir = out_dir.cloned().unwrap_or_else(|| Utf8PathBuf::from("out"));
 
     // Rebuild using the fork and proposals captured when the artifact was emitted.
-    let evm_target = match metadata["settings"]["evmVersion"].as_str() {
+    let evm_target: EvmTarget = match metadata["settings"]["evmVersion"].as_str() {
         None => EvmTarget::default(),
         Some(value) => value.parse().unwrap_or_else(|err| {
             eprintln!("Error: invalid metadata `settings.evmVersion` `{value}`: {err}");
             std::process::exit(1);
         }),
     };
+    let current_proposals = EvmTarget::proposals_sha256();
+    match &metadata["settings"]["evmProposals"] {
+        serde_json::Value::Null => {}
+        serde_json::Value::String(recorded) if recorded == current_proposals => {}
+        serde_json::Value::String(recorded) => {
+            eprintln!(
+                "Error: metadata `settings.evmProposals` `{recorded}` does not match this \
+                 compiler's proposal table `{current_proposals}`"
+            );
+            std::process::exit(1);
+        }
+        other => {
+            eprintln!(
+                "Error: invalid metadata `settings.evmProposals` {other}; expected a SHA-256 string"
+            );
+            std::process::exit(1);
+        }
+    }
 
     let mut db = backend.database(profile, use_recovery_mode);
     db.compilation_settings()
@@ -2486,6 +2504,7 @@ fn write_metadata_artifacts(
                 "arithmetic": root_arithmetic,
                 "dependencyArithmetic": root_dep_arithmetic,
                 "evmVersion": db.compilation_settings().evm_target(db).to_string(),
+                "evmProposals": EvmTarget::proposals_sha256(),
                 "ingots": ingots_arr.clone(),
             },
             "output": { "abi": abi_value },

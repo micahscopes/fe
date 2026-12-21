@@ -913,6 +913,9 @@ fn format_builtin<'db>(db: &'db dyn MirDb, builtin: &RuntimeBuiltin<'db>) -> Str
             format_local_id(*offset),
             format_local_id(*len)
         ),
+        RuntimeBuiltin::Vouch { key, val } => {
+            format!("vouch {}, {}", format_local_id(*key), format_local_id(*val))
+        }
         RuntimeBuiltin::SetCodeFrom { source } => {
             format!("setcodefrom {}", format_local_id(*source))
         }

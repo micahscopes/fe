@@ -494,6 +494,11 @@ fn builtin_result_class<'db>(
             verify_word_value(body, *len)?;
             Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
         }
+        RuntimeBuiltin::Vouch { key, val } => {
+            verify_word_value(body, *key)?;
+            verify_word_value(body, *val)?;
+            Ok(None)
+        }
         RuntimeBuiltin::FrameDataCopy {
             dst,
             offset,

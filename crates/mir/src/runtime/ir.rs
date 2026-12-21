@@ -1440,6 +1440,12 @@ pub enum RuntimeBuiltin<'db> {
         offset: RValueId,
         len: RValueId,
     },
+    /// `VOUCH` (EIP-8565, tentative opcode `0xa5`): records `(key, val)` in
+    /// transaction-scoped vouch storage consulted by `ecRecover`.
+    Vouch {
+        key: RValueId,
+        val: RValueId,
+    },
     /// Records replacement code from an eligible account.
     SetCodeFrom {
         source: RValueId,
@@ -1853,6 +1859,7 @@ impl<'db> RuntimeBuiltin<'db> {
             | Self::TxTrace { .. }
             | Self::HasClaim { .. }
             | Self::HasClaimMem { .. }
+            | Self::Vouch { .. }
             | Self::SetCodeFrom { .. }
             | Self::ExtCodeCopy { .. }
             | Self::BlackBox { .. }
@@ -1997,6 +2004,7 @@ macro_rules! walks {
                         param: a,
                         index: b,
                     }
+                    | Self::Vouch { key: a, val: b }
                     | Self::Log0 { offset: a, len: b } => vec![a, b],
                     Self::Mcopy {
                         dst: a,
