@@ -416,7 +416,7 @@ impl<'db> FileLowerCtxt<'db> {
             }
             FrozenTy::Tuple(_) | FrozenTy::Array { .. } | FrozenTy::Ptr(_) | FrozenTy::Never => {
                 let type_ = self.lower_frozen_ty(ty);
-                Some(PathId::new(db, PathKind::TypeBase { type_ }, None))
+                Some(PathId::new(db, PathKind::Type(type_), None))
             }
             _ => None,
         }

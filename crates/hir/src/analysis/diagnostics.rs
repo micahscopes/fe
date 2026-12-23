@@ -308,6 +308,16 @@ fn revealed_const_fault(
     use_span: &crate::span::DynLazySpan,
     error_code: GlobalErrorCode,
 ) -> CompleteDiagnostic {
+    revealed_const_fault_with_span(db, fault, use_label, use_span.resolve(db), error_code)
+}
+
+pub(crate) fn revealed_const_fault_with_span(
+    db: &dyn SpannedHirAnalysisDb,
+    fault: &TyDiagCollection,
+    use_label: &str,
+    use_span: Option<Span>,
+    error_code: GlobalErrorCode,
+) -> CompleteDiagnostic {
     let mut diag = fault.to_complete(db);
     for sub in &mut diag.sub_diagnostics {
         if sub.style == LabelStyle::Primary {
@@ -316,7 +326,7 @@ fn revealed_const_fault(
     }
     diag.sub_diagnostics.insert(
         0,
-        SubDiagnostic::new(LabelStyle::Primary, use_label.into(), use_span.resolve(db)),
+        SubDiagnostic::new(LabelStyle::Primary, use_label.into(), use_span),
     );
     diag.error_code = error_code;
     diag
@@ -1212,24 +1222,27 @@ impl DiagnosticVoucher for PathResDiag<'_> {
             }
 
             Self::Invisible(prim_span, ident, span) => {
-                let ident = ident.data(db);
+                let subject = ident.map_or_else(
+                    || "computed type".to_owned(),
+                    |id| format!("`{}`", id.data(db)),
+                );
 
                 let mut sub_diagnostics = vec![SubDiagnostic {
                     style: LabelStyle::Primary,
-                    message: format!("`{ident}` is not visible"),
+                    message: format!("{subject} is not visible"),
                     span: prim_span.resolve(db),
                 }];
                 if let Some(span) = span {
                     sub_diagnostics.push(SubDiagnostic {
                         style: LabelStyle::Secondary,
-                        message: format!("`{ident}` is defined here"),
+                        message: format!("{subject} is defined here"),
                         span: span.resolve(db),
                     });
                 }
 
                 CompleteDiagnostic {
                     severity,
-                    message: format!("`{ident}` is not visible"),
+                    message: format!("{subject} is not visible"),
                     sub_diagnostics,
                     notes: vec![],
                     error_code,
@@ -1351,7 +1364,16 @@ impl DiagnosticVoucher for PathResDiag<'_> {
                         let trait_name = trait_.pretty_print(db);
                         format!("<{ty} as {trait_name}>")
                     }
-                    PathKind::TypeBase { type_ } => type_.pretty_print(db),
+                    PathKind::Type(type_) => {
+                        let printed = type_.pretty_print(db);
+                        if matches!(type_.data(db), crate::hir_def::TypeKind::Expr(_, _))
+                            && (printed.starts_with("if ") || printed.starts_with("match "))
+                        {
+                            format!("({printed})")
+                        } else {
+                            printed
+                        }
+                    }
                 };
                 let mut labels = vec![SubDiagnostic {
                     style: LabelStyle::Primary,
@@ -1771,7 +1793,13 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             ),
 
-            Self::CompileTimeOnlyType { span, ty, position } => primary_diag(
+            Self::CompileTimeOnlyType { span, ty, shape: crate::analysis::ty::adt_def::RuntimeShape::LimitExceeded, .. } => primary_diag(
+                Severity::Error,
+                format!("runtime shape traversal limit exceeded for `{}`", ty.pretty_print(db)),
+                "could not verify the runtime representation of this type".to_string(),
+                span.resolve(db), error_code,
+            ),
+            Self::CompileTimeOnlyType { span, ty, position, .. } => primary_diag(
                 Severity::Error,
                 format!("`{}` is a compile-time-only type", ty.pretty_print(db)),
                 format!("a compile-time-only type cannot be {position}"),
@@ -1856,6 +1884,13 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             ),
 
+            Self::KindArgOutsideType(span) => primary_diag(
+                Severity::Error,
+                "kind arguments are only allowed on `Type`",
+                "use a kind argument in `Type<K>`",
+                span.resolve(db),
+                error_code,
+            ),
             Self::InferArgOutsideCall(span) => primary_diag(
                 Severity::Error,
                 "`_` is only allowed as a call's generic argument",
@@ -3750,8 +3785,10 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 func,
                 key,
                 mode,
-                in_drop,
+                site,
+                compile_time_only,
             } => {
+                use crate::analysis::ty::diagnostics::MissingEffectSite;
                 let func_name = func
                     .name(db)
                     .to_opt().map_or_else(|| "<unknown>".to_string(), |n| n.data(db).to_string());
@@ -3767,16 +3804,45 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         ),
                         span: primary.resolve(db),
                     }],
-                    notes: if *in_drop {
-                        vec![
-                            "a `drop` declares no effects: it runs where no call is written, so no caller provides one"
-                                .to_string(),
+                    notes: match site {
+                        MissingEffectSite::AnonConst => {
+                            let mut notes = vec![
+                                "type-level constant expressions cannot inherit effects from the enclosing item".to_string(),
+                            ];
+                            if *compile_time_only {
+                                notes.push(format!(
+                                    "compute the value in a named constant with `const NAME: ... uses ({key_str}) = ...` and use `NAME` here"
+                                ));
+                            }
+                            notes
+                        }
+                        MissingEffectSite::Const if *compile_time_only => vec![
+                            format!("only the compile-time root can provide `{key_str}`"),
+                            format!("request it on this constant with `uses ({key_str})` before `=`"),
+                        ],
+                        MissingEffectSite::Const => vec![format!(
+                            "provide a local `{key_str}` in the constant initializer with `with (provider) {{ .. }}`"
+                        )],
+                        MissingEffectSite::Function if *compile_time_only => vec![
+                            format!("only the compile-time root can provide `{key_str}`"),
                             format!(
-                                "provide it to a block of this `drop` with `with ({key_str} = value) {{ .. }}`"
+                                "require it in this function's signature with `uses {}`",
+                                effect_clause(db, *func, *key, *mode)
                             ),
-                        ]
-                    } else {
-                        vec![
+                        ],
+                        MissingEffectSite::Drop => {
+                            let mut notes = vec![
+                                "a `drop` declares no effects: it runs where no call is written, so no caller provides one"
+                                    .to_string(),
+                            ];
+                            if !compile_time_only {
+                                notes.push(format!(
+                                    "provide it to a block of this `drop` with `with ({key_str} = value) {{ .. }}`"
+                                ));
+                            }
+                            notes
+                        }
+                        MissingEffectSite::Function => vec![
                             format!(
                                 "require it in this function's signature with `uses {}`, so that its callers provide it",
                                 effect_clause(db, *func, *key, *mode)
@@ -3784,7 +3850,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                             format!(
                                 "or provide it to a block of this function with `with ({key_str} = value) {{ .. }}`"
                             ),
-                        ]
+                        ],
                     },
                     error_code,
                 }
@@ -6379,6 +6445,13 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
             }
 
+            BodyDiag::ConstItemMutableEffect(primary) => primary_diag(
+                severity,
+                "mutable effect in a `const` item",
+                "compile-time root effects cannot be requested mutably",
+                primary.resolve(db),
+                error_code,
+            ),
             BodyDiag::ConstFnEffectsNotAllowed(primary) => primary_diag(
                 severity,
                 "unsupported effects in a `const fn`",
@@ -6901,6 +6974,28 @@ impl DiagnosticVoucher for TraitConstraintDiag<'_> {
                 span.resolve(db),
                 error_code,
             ),
+
+            Self::SelfDefinedAssocTy(span, ty) => {
+                let (kind, name) = match ty.data(db) {
+                    TyData::AssocTy(assoc) => (
+                        if assoc.is_shape(db) { "shape" } else { "type" },
+                        format!(
+                            "<{} as {}>::{}",
+                            assoc.trait_.self_ty(db).pretty_print(db),
+                            assoc.trait_.as_predicate(db).pretty_print(db, false),
+                            assoc.name.data(db)
+                        ),
+                    ),
+                    _ => ("type", ty.pretty_print(db).to_string()),
+                };
+                primary_diag(
+                    severity,
+                    format!("associated {kind} is defined by itself"),
+                    format!("`{name}` is given a {kind} that contains it"),
+                    span.resolve(db),
+                    error_code,
+                )
+            }
         }
     }
 }

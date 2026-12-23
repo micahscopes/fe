@@ -293,11 +293,18 @@ impl<'db> TyId<'db> {
         }
     }
 
-    /// Returns `true` if `self` is or structurally contains a compile-time-only
-    /// type (such as `Type`), which cannot appear in runtime data structures,
-    /// ABI/storage layout, or runtime codegen.
+    /// Reject uncertain shapes at runtime boundaries too.
     pub fn contains_compile_time_only(self, db: &'db dyn HirAnalysisDb) -> bool {
-        super::adt_def::ty_contains_compile_time_only(db, self)
+        self.runtime_shape(db, PredicateListId::empty_list(db))
+            != super::adt_def::RuntimeShape::Representable
+    }
+
+    pub fn runtime_shape(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        assumptions: PredicateListId<'db>,
+    ) -> super::adt_def::RuntimeShape {
+        super::adt_def::runtime_shape(db, self, assumptions)
     }
 
     pub fn contains_root_only_provider(self, db: &'db dyn HirAnalysisDb) -> bool {
@@ -2068,6 +2075,7 @@ pub enum InvalidCause<'db> {
 
     /// `_` as a generic argument of anything but a call.
     InferArgOutsideCall,
+    KindArgOutsideType,
 
     /// An associated type binding as a generic argument of anything but a
     /// trait.
@@ -2118,10 +2126,6 @@ pub enum InvalidCause<'db> {
     NormalTypeExpected {
         given: TyId<'db>,
     },
-
-    /// Deferred placeholder for a `TypeKind::Expr` during structural scans
-    /// (e.g. `adt_field_params`), where `holds()` must stay conservative.
-    DeferredTypeExpr,
 
     /// Type alias parameter is not bound.
     /// NOTE: In our type system, type alias is a macro, so we can't perform
@@ -2468,6 +2472,7 @@ impl InvalidCause<'_> {
             | InvalidCause::ModeNotType
             | InvalidCause::ModeArgNotShape
             | InvalidCause::InferArgOutsideCall
+            | InvalidCause::KindArgOutsideType
             | InvalidCause::AssocBindingNotOnTrait
             | InvalidCause::TooManyGenericArgs { .. }
             | InvalidCause::InvalidConstParamTy
@@ -2511,7 +2516,6 @@ impl InvalidCause<'_> {
             InvalidCause::ConstEvalRecursiveConst { .. } => "ConstEvalRecursiveConst".into(),
             InvalidCause::ConstEvalBodyCheck { .. } => "ConstEvalBodyCheck".into(),
             InvalidCause::TypeLoweringCycle => "TypeLoweringCycle".into(),
-            InvalidCause::DeferredTypeExpr => "DeferredTypeExpr".into(),
             InvalidCause::TypeNormalizationLimit => "TypeNormalizationLimit".into(),
             InvalidCause::Family(fault) => fault.describe(db),
             InvalidCause::DivergentAssocTy => "DivergentAssocTy".into(),
@@ -3900,7 +3904,7 @@ impl<'db> HasKind<'db> for PrimTy {
     }
 }
 
-fn kind_from_params<'db>(db: &'db dyn HirAnalysisDb, params: &[TyId<'db>]) -> Kind<'db> {
+pub(crate) fn kind_from_params<'db>(db: &'db dyn HirAnalysisDb, params: &[TyId<'db>]) -> Kind<'db> {
     let mut kind = Kind::Star;
     for param in params.iter().rev() {
         kind = if let Some(const_ty) = param.const_ty_ty(db) {

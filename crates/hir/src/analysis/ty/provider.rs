@@ -9,7 +9,7 @@ use crate::{
         ty::{
             corelib::{resolve_core_trait, resolve_lib_type_path},
             normalize::normalize_ty,
-            trait_def::{TraitInstId, resolve_trait_impl_instance},
+            trait_def::{ImplementorOrigin, TraitInstId, resolve_trait_impl_instance},
             trait_lower::lower_impl_trait,
             trait_resolution::{
                 GoalSatisfiability, PredicateListId, Selection, TraitSolveCx, goal_holds,
@@ -728,6 +728,24 @@ pub fn is_state_pin<'db>(db: &'db dyn HirAnalysisDb, impl_trait: ImplTrait<'db>)
                     normalize_ty(db, bound_space, scope, assumptions) == space
                 })
         })
+        || matches!(
+            space.data(db),
+            TyData::AssocTy(assoc)
+                if assoc.trait_.def(db) == pinned
+                    && assoc.name == name
+                    && matches!(
+                        resolve_trait_impl_instance(
+                            db,
+                            TraitSolveCx::new(db, scope).with_assumptions(assumptions),
+                            assoc.trait_.as_predicate(db),
+                        ),
+                        Selection::Unique(resolved)
+                            if matches!(
+                                resolved.selected().origin(db),
+                                ImplementorOrigin::Assumption
+                            )
+                    )
+        )
 }
 
 /// How a collection whose elements are places (`core::ops::StateIndex`)

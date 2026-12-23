@@ -2302,43 +2302,43 @@ pub(crate) fn owner_has_core_reflect_effect<'db>(
     use crate::analysis::ty::ty_check::BodyOwner;
     use crate::hir_def::{Partial, TypeKind};
 
-    match owner {
-        BodyOwner::Func(func, _) => (0..func.effects(db).data(db).len())
-            .any(|idx| is_core_reflect_effect_param(db, func, idx)),
-        BodyOwner::Const(const_) => const_.effects(db).data(db).iter().any(|effect| {
-            let Some(key_ty) = effect.key_ty.to_opt() else {
-                return false;
-            };
-            let TypeKind::Path(Partial::Present(path)) = key_ty.data(db) else {
-                return false;
-            };
-            let Ok(res) = resolve_path(
-                db,
-                *path,
-                const_.scope(),
-                PredicateListId::empty_list(db),
-                false,
-            ) else {
-                return false;
-            };
-            let scope = match res {
-                PathRes::Trait(trait_inst) => trait_inst.def(db).scope(),
-                PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
-                    let Some(adt_ref) = ty.adt_ref(db) else {
-                        return false;
-                    };
-                    adt_ref.scope()
-                }
-                _ => return false,
-            };
-            scope.ingot(db).kind(db) == IngotKind::Core
-                && scope.top_mod(db).name(db).data(db) == "reflect"
-                && scope
-                    .name(db)
-                    .is_some_and(|name| name.data(db) == "Reflect")
-        }),
-        _ => false,
-    }
+    let effects = match owner {
+        BodyOwner::Func(func, _) => func.effects(db),
+        BodyOwner::Const(item) => item.effects(db),
+        _ => return false,
+    };
+    effects.data(db).iter().any(|effect| {
+        let Some(key_ty) = effect.key_ty.to_opt() else {
+            return false;
+        };
+        let TypeKind::Path(Partial::Present(path)) = key_ty.data(db) else {
+            return false;
+        };
+        let Ok(res) = resolve_path(
+            db,
+            *path,
+            owner.scope(),
+            PredicateListId::empty_list(db),
+            false,
+        ) else {
+            return false;
+        };
+        let scope = match res {
+            PathRes::Trait(trait_inst) => trait_inst.def(db).scope(),
+            PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
+                let Some(adt_ref) = ty.adt_ref(db) else {
+                    return false;
+                };
+                adt_ref.scope()
+            }
+            _ => return false,
+        };
+        scope.ingot(db).kind(db) == IngotKind::Core
+            && scope.top_mod(db).name(db).data(db) == "reflect"
+            && scope
+                .name(db)
+                .is_some_and(|name| name.data(db) == "Reflect")
+    })
 }
 
 /// Resolves `core::derive::Derive` directly from the builtin `core` ingot.

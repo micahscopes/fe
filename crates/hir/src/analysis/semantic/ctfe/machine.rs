@@ -25,7 +25,7 @@ use crate::{
             SLocalId, SOperand, SPlace, SStmt, SStmtId, SStmtKind, STerminatorKind, SemConstId,
             SemConstScalar, SemConstValue, SemOrigin, SemanticAccessCheckResult, SemanticBody,
             SemanticConstRef, SemanticDiagnosticId, UnaryOp, VariantIndex,
-            access::{body_check, first_non_trivial_drop_diag},
+            access::{body_check, check_const_drops},
             array_const, bool_const, bytes_const,
             consts::instantiate_const_template,
             enum_const, execute_scalar_cast, execute_source_int_binary, execute_source_int_unary,
@@ -46,6 +46,7 @@ use crate::{
             evidence::EvidenceList,
             normalize::normalize_ty,
             provider::AddressSpace,
+            trait_resolution::PredicateListId,
             ty_check::{
                 BodyOwner, EffectParamSite, LocalBinding, ParamSite, infer_body,
                 inference_met_lowering_cycle,
@@ -60,7 +61,9 @@ use crate::{
 };
 
 use super::{
-    outcome::{EvalEvidence, EvalReport, EvalResult, EvalStop, FoldAttempt, FoldMissReason},
+    outcome::{
+        BlockedFrame, EvalEvidence, EvalReport, EvalResult, EvalStop, FoldAttempt, FoldMissReason,
+    },
     request::VerifiedConstValueId,
     service::force_const_term_value_with_steps,
 };
@@ -171,6 +174,22 @@ pub enum CtfeError<'db> {
 }
 
 impl<'db> CtfeError<'db> {
+    fn from_invalid_type(
+        db: &'db dyn HirAnalysisDb,
+        origin: SemOrigin<'db>,
+        cause: InvalidCause<'db>,
+    ) -> Self {
+        match cause {
+            InvalidCause::ConstEvalDivisionByZero { .. } => Self::DivisionByZero { origin },
+            InvalidCause::ConstEvalArithmeticOverflow { .. } => Self::ArithmeticOverflow { origin },
+            InvalidCause::ConstEvalNegativeExponent { .. } => Self::NegativeExponent { origin },
+            cause => Self::InvalidOperation {
+                origin,
+                message: cause.pretty_print(db),
+            },
+        }
+    }
+
     /// Whether the root error (through any `CalleeError` chain) is a
     /// recursive-const error.
     pub fn root_is_recursive_const(&self) -> bool {
@@ -640,6 +659,24 @@ pub(super) fn attempt_optional_const_fold<'db>(
     attempt
 }
 
+#[cfg(test)]
+thread_local! {
+    static REFLECTION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+macro_rules! reflected_kinds {
+    ($($name:ident),+) => {
+        #[repr(u16)]
+        enum ReflectedKind { $($name),+ }
+        impl ReflectedKind {
+            const NAMES: &'static [&'static str] = &[$(stringify!($name)),+];
+        }
+    };
+}
+reflected_kinds!(
+    Unit, Bool, Int, String, Tuple, Array, Struct, Enum, Contract, Func, Never, Other
+);
+
 struct CtfeMachine<'db, 'body> {
     db: &'db dyn HirAnalysisDb,
     config: CtfeConfig,
@@ -684,6 +721,7 @@ struct CtfeFrame<'db, 'body> {
     current: usize,
     /// Caller expression/statement origin that entered this frame.
     call_origin: Option<SemOrigin<'db>>,
+    statement: usize,
     /// A projection frame that yielded and waits for its caller to end the
     /// session; `current` is the slide's first block.
     suspended: bool,
@@ -701,6 +739,7 @@ impl<'db, 'body> CtfeFrame<'db, 'body> {
             locals,
             current: 0,
             call_origin: None,
+            statement: 0,
             suspended: false,
             finished: false,
             sessions: FxHashMap::default(),
@@ -1466,6 +1505,22 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         Ok(value)
     }
 
+    // A Type operand may name a caller's parameter. Suspended projection
+    // sessions outlive their calls and cannot supply proofs to siblings.
+    fn active_assumptions(&self) -> PredicateListId<'db> {
+        self.frames
+            .iter()
+            .filter(|frame| !frame.suspended && !frame.finished)
+            .map(|frame| {
+                let key = frame.body.owner.key(self.db);
+                key.instantiate_typed_body(self.db)
+                    .assumptions()
+                    .merge(self.db, key.impl_env(self.db).assumptions(self.db))
+            })
+            .reduce(|a, b| a.merge(self.db, b))
+            .unwrap_or_else(|| PredicateListId::empty_list(self.db))
+    }
+
     fn load_sem_const(
         &mut self,
         value: SemConstId<'db>,
@@ -1505,10 +1560,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     origin,
                 )));
             }
-            if ty.contains_compile_time_only(self.db) {
+            if let Some(message) = ty
+                .runtime_shape(self.db, self.active_assumptions())
+                .type_value_error()
+            {
                 return Err(CtfeError::InvalidOperation {
                     origin,
-                    message: "compile-time-only type cannot be a `Type` value".into(),
+                    message: message.into(),
                 }
                 .into());
             }
@@ -1876,7 +1934,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let frame_idx = self.frames.len();
         self.frames
             .push(CtfeFrame::new(body, locals).with_call_origin(origin));
-        let result = self.run_frame(frame_idx).and_then(|value| {
+        let mut result = self.run_frame(frame_idx).and_then(|value| {
             // A projection's frame outlives the call: its caller's `end`
             // runs the slide, and the yield may name the frame's locals.
             if self.frames[frame_idx].suspended {
@@ -1910,6 +1968,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 Ok(value)
             }
         });
+        if let Err(EvalStop::Blocked(info)) = &mut result {
+            let frame = &self.frames[frame_idx];
+            info.frontier.push(BlockedFrame {
+                key: instance.key(self.db),
+                block: frame.current,
+                statement: frame.statement,
+            });
+        }
         if !(result.is_ok() && self.frames[frame_idx].suspended) {
             self.frames.truncate(frame_idx);
         }
@@ -2033,14 +2099,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 // compile-time trivial-destruction discharge for this instance.
                 match body_check(self.db, instance) {
                     SemanticAccessCheckResult::Ok { drops, .. } => {
-                        if let Some(diagnostic) =
-                            first_non_trivial_drop_diag(self.db, instance, drops)
+                        if let Some(ty) =
+                            check_const_drops(self.db, instance, drops).map_err(|diagnostic| {
+                                CtfeError::BodyCheckFailed {
+                                    origin: SemOrigin::Body(owner),
+                                    diagnostic,
+                                }
+                            })?
                         {
-                            return Err(CtfeError::BodyCheckFailed {
-                                origin: SemOrigin::Body(owner),
-                                diagnostic,
-                            }
-                            .into());
+                            return Err(EvalStop::Blocked(BlockedInfo::new(
+                                ConstDemandKind::Value,
+                                ConstDependency::Type(ty),
+                                origin,
+                            )));
                         }
                         Ok(body)
                     }
@@ -2061,10 +2132,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     fn run_frame(&mut self, frame_idx: usize) -> EvalResult<'db, CtfeValue<'db>> {
         let body = self.frames[frame_idx].body;
         loop {
-            let block = &body.blocks[self.frames[frame_idx].current];
-            for stmt in &block.stmts {
+            let block = body.blocks[self.frames[frame_idx].current].clone();
+            self.frames[frame_idx].statement = 0;
+            for stmt in block.stmts {
                 self.bump(stmt.origin)?;
-                self.exec_stmt(frame_idx, stmt.clone())?;
+                self.exec_stmt(frame_idx, stmt)?;
+                self.frames[frame_idx].statement += 1;
             }
             let term_origin = block.terminator.origin;
             self.bump(term_origin)?;
@@ -2102,9 +2175,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     cases,
                     default,
                 } => {
-                    let value = self.load_value(frame_idx, value, term_origin)?;
+                    let value = self.load_value(frame_idx, *value, term_origin)?;
                     let mut value = self.expect_int(value, term_origin)?;
-                    if let Some((bits, signed)) = int_ty_shape(self.db, ty) {
+                    if let Some((bits, signed)) = int_ty_shape(self.db, *ty) {
                         value = normalize_int_to_shape(value, bits, signed);
                     }
                     let target = cases
@@ -2116,7 +2189,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                             } => *key == value,
                             _ => false,
                         })
-                        .map_or(default, |(_, target)| *target);
+                        .map_or(*default, |(_, target)| *target);
                     self.frames[frame_idx].current = target.index();
                 }
                 STerminatorKind::Fail(FailReason::Assert { message }) => {
@@ -2352,7 +2425,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             SExpr::ConstructType { op, args } => {
                 let args = self.eval_value_args(frame_idx, &args, origin)?;
-                Ok(self.eval_construct_type(result_ty, op, args, origin)?)
+                Ok(self.eval_construct_type(
+                    self.frames[frame_idx].body.owner,
+                    result_ty,
+                    op,
+                    args,
+                    origin,
+                )?)
             }
             SExpr::ItemQuote { expression, holes } => {
                 use crate::core::meta::{
@@ -3061,19 +3140,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     origin,
                     message: "concrete type size could not be determined".to_string(),
                 },
-                RuntimeSizeError::InvalidType(InvalidCause::ConstEvalDivisionByZero { .. }) => {
-                    CtfeError::DivisionByZero { origin }
+                RuntimeSizeError::InvalidType(cause) => {
+                    CtfeError::from_invalid_type(self.db, origin, cause)
                 }
-                RuntimeSizeError::InvalidType(InvalidCause::ConstEvalArithmeticOverflow {
-                    ..
-                }) => CtfeError::ArithmeticOverflow { origin },
-                RuntimeSizeError::InvalidType(InvalidCause::ConstEvalNegativeExponent {
-                    ..
-                }) => CtfeError::NegativeExponent { origin },
-                RuntimeSizeError::InvalidType(cause) => CtfeError::InvalidOperation {
-                    origin,
-                    message: cause.pretty_print(self.db),
-                },
             })?
             // Only a type that still names a parameter has no size yet.
             .ok_or_else(|| {
@@ -3101,15 +3170,292 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
     }
 
-    fn record_reflected_ty(&mut self, ty: TyId<'db>) {
+    fn record_reflected_ty(
+        &mut self,
+        ty: TyId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, ()> {
         use crate::analysis::ty::trait_resolution::PredicateListId;
-        use crate::analysis::ty::visitor::{TyVisitable, TyVisitor, walk_ty};
+        use crate::analysis::ty::visitor::{TyVisitor, walk_ty};
         use rustc_hash::FxHashSet;
 
+        use crate::analysis::ty::adt_def::AdtDef;
+
+        type EmbedMemo<'db> = FxHashMap<(TyId<'db>, TyId<'db>), bool>;
+
+        fn ty_embeds<'db>(
+            db: &'db dyn HirAnalysisDb,
+            small: TyId<'db>,
+            large: TyId<'db>,
+            memo: &mut EmbedMemo<'db>,
+        ) -> bool {
+            // Revisit each pair once the next required subproblem is cached.
+            if small == large {
+                return true;
+            }
+            if let Some(&result) = memo.get(&(small, large)) {
+                return result;
+            }
+            let mut pending = vec![(small, large)];
+            while let Some(&(s, l)) = pending.last() {
+                let result = if s == l {
+                    true
+                } else if let TyData::TyApp(head, arg) = *l.data(db) {
+                    macro_rules! embedded {
+                        ($left:expr, $right:expr) => {{
+                            let pair = ($left, $right);
+                            let Some(&value) = memo.get(&pair) else {
+                                pending.push(pair);
+                                continue;
+                            };
+                            value
+                        }};
+                    }
+                    embedded!(s, head)
+                        || embedded!(s, arg)
+                        || matches!(*s.data(db), TyData::TyApp(h, a) if embedded!(h, head) && embedded!(a, arg))
+                } else {
+                    false
+                };
+                memo.insert((s, l), result);
+                pending.pop();
+            }
+            memo[&(small, large)]
+        }
+
+        fn args_embed<'db>(
+            db: &'db dyn HirAnalysisDb,
+            small: &[TyId<'db>],
+            large: &[TyId<'db>],
+            memo: &mut EmbedMemo<'db>,
+        ) -> bool {
+            small.len() == large.len()
+                && small
+                    .iter()
+                    .zip(large)
+                    .all(|(&s, &l)| ty_embeds(db, s, l, memo))
+        }
+
+        type ProjectionKey<'db> = (AdtDef<'db>, Vec<Option<TyId<'db>>>);
+
+        fn adt_may_project<'db>(
+            db: &'db dyn HirAnalysisDb,
+            root: AdtDef<'db>,
+            args: &'db [TyId<'db>],
+            steps: &mut usize,
+            limit: usize,
+            memo: &mut FxHashMap<ProjectionKey<'db>, bool>,
+        ) -> bool {
+            use crate::analysis::ty::ty_def::Kind;
+
+            // Only constructor arguments can change which ADT a field applies.
+            // Ordinary arguments can grow indefinitely along a recursive edge.
+            fn key<'db>(
+                db: &'db dyn HirAnalysisDb,
+                adt: AdtDef<'db>,
+                args: &[TyId<'db>],
+            ) -> ProjectionKey<'db> {
+                let constructors = adt
+                    .params(db)
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, param)| !matches!(param.kind(db), Kind::Star))
+                    .map(|(i, _)| args.get(i).copied())
+                    .collect();
+                (adt, constructors)
+            }
+
+            struct References<'db, 'a> {
+                steps: &'a mut usize,
+                limit: usize,
+                db: &'db dyn HirAnalysisDb,
+                may_project: bool,
+                pending: Vec<(AdtDef<'db>, &'db [TyId<'db>], usize)>,
+                depth: usize,
+                seen: FxHashSet<TyId<'db>>,
+            }
+            impl<'db> TyVisitor<'db> for References<'db, '_> {
+                fn db(&self) -> &'db dyn HirAnalysisDb {
+                    self.db
+                }
+
+                fn visit_ty(&mut self, ty: TyId<'db>) {
+                    if *self.steps >= self.limit {
+                        self.may_project = true;
+                        return;
+                    }
+                    *self.steps += 1;
+                    if self.seen.insert(ty) {
+                        // An applied parameter can hide an ADT with projected fields.
+                        if matches!(ty.data(self.db), TyData::TyApp(..))
+                            && matches!(
+                                ty.base_ty(self.db).data(self.db),
+                                TyData::TyParam(_) | TyData::TypeEval(_) | TyData::AssocTy(_)
+                            )
+                        {
+                            self.may_project = true;
+                            return;
+                        }
+                        let (head, args) = ty.decompose_ty_app(self.db);
+                        if let TyData::TyBase(TyBase::Adt(adt)) = head.data(self.db) {
+                            // Visit the application once, without its partial prefixes.
+                            self.pending.push((*adt, args, self.depth + 1));
+                            for &arg in args {
+                                self.visit_ty(arg);
+                            }
+                            return;
+                        }
+                        walk_ty(self, ty);
+                    }
+                }
+            }
+
+            let mut refs = References {
+                steps,
+                limit,
+                db,
+                may_project: false,
+                pending: vec![(root, args, 0)],
+                depth: 0,
+                seen: FxHashSet::default(),
+            };
+            let mut visited = FxHashSet::default();
+            let root = key(db, root, args);
+            while let Some((adt, cur_args, depth)) = refs.pending.pop() {
+                if *refs.steps >= limit {
+                    return true;
+                }
+                *refs.steps += 1;
+                if cur_args.len() > adt.params(db).len() {
+                    return true;
+                }
+                let current = key(db, adt, cur_args);
+                if visited.contains(&current) {
+                    continue;
+                }
+                if let Some(&projects) = memo.get(&current) {
+                    if projects {
+                        memo.insert(root, true);
+                        return true;
+                    }
+                    continue;
+                }
+                // Partially applied constructors can themselves grow recursively.
+                if depth >= MAX_REFLECT_EVIDENCE_DEPTH {
+                    return true;
+                }
+                // Keep supplied constructors bound and leave missing parameters generic.
+                let mut subst = cur_args.to_vec();
+                subst.extend_from_slice(&adt.params(db)[cur_args.len()..]);
+                visited.insert(current);
+                refs.depth = depth;
+                for fields in adt.fields(db) {
+                    for field in fields.iter_types(db) {
+                        let ty = field.instantiate(db, &subst);
+                        refs.visit_ty(ty);
+                        if refs.may_project || ty.has_projection(db) {
+                            memo.insert(root, true);
+                            return true;
+                        }
+                    }
+                }
+            }
+            // A cycle is only known to be projection-free after the whole search.
+            memo.extend(visited.into_iter().map(|adt| (adt, false)));
+            false
+        }
+
+        // Active ADT depth, projection epoch, and type arguments.
+        type ActiveAdtInst<'db> = (usize, usize, &'db [TyId<'db>]);
+
+        // Projections can grow forever across epochs. Bound the path independently
+        // of CTFE fuel because normalization still recursively folds field types.
+        const MAX_REFLECT_EVIDENCE_DEPTH: usize = 256;
+        // Follow type structure only, never the fields of referenced definitions.
+        // Use an explicit stack so the check itself handles deeply nested inputs.
+        fn ty_nesting_exceeds<'db>(
+            db: &'db dyn HirAnalysisDb,
+            ty: TyId<'db>,
+            max_depth: usize,
+        ) -> bool {
+            struct Nesting<'db> {
+                db: &'db dyn HirAnalysisDb,
+                pending: Vec<(TyId<'db>, usize)>,
+                depth: usize,
+            }
+            impl<'db> TyVisitor<'db> for Nesting<'db> {
+                fn db(&self) -> &'db dyn HirAnalysisDb {
+                    self.db
+                }
+                fn visit_ty(&mut self, ty: TyId<'db>) {
+                    self.pending.push((ty, self.depth + 1));
+                }
+            }
+            let mut nesting = Nesting {
+                db,
+                pending: vec![(ty, 1)],
+                depth: 0,
+            };
+            let mut deepest = FxHashMap::default();
+            while let Some((ty, depth)) = nesting.pending.pop() {
+                if depth > max_depth {
+                    return true;
+                }
+                let seen = deepest.entry(ty).or_insert(0);
+                if depth > *seen {
+                    *seen = depth;
+                    nesting.depth = depth;
+                    walk_ty(&mut nesting, ty);
+                }
+            }
+            false
+        }
+
+        enum CollectorAction<'db> {
+            EnterTy(TyId<'db>, usize),
+            ExpandAdt(TyId<'db>, usize),
+            Field(
+                AdtDef<'db>,
+                &'db [TyId<'db>],
+                crate::analysis::ty::binder::Binder<'db, TyId<'db>>,
+                usize,
+            ),
+            PopAdt(AdtDef<'db>),
+            FinishTy {
+                ty: TyId<'db>,
+                depth: usize,
+                previous: usize,
+            },
+        }
+        use CollectorAction::*;
         struct IngotCollector<'db, 'a> {
+            work: Vec<CollectorAction<'db>>,
             db: &'db dyn HirAnalysisDb,
             ingots: &'a mut Vec<Ingot<'db>>,
-            visited_adts: FxHashSet<TyId<'db>>,
+            expanded_tys: FxHashSet<TyId<'db>>,
+            active_ty_depths: FxHashMap<TyId<'db>, usize>,
+            active_adt_reentries: usize,
+            active_adt_insts: FxHashMap<AdtDef<'db>, Vec<ActiveAdtInst<'db>>>,
+            project_memo: FxHashMap<ProjectionKey<'db>, bool>,
+            embed_memo: EmbedMemo<'db>,
+            min_blocked_depth: usize,
+            projection_epoch: usize,
+            steps: &'a mut usize,
+            step_limit: usize,
+            origin: SemOrigin<'db>,
+            step_error: Option<CtfeError<'db>>,
+        }
+        impl IngotCollector<'_, '_> {
+            fn charge_step(&mut self) -> bool {
+                *self.steps += 1;
+                if *self.steps > self.step_limit {
+                    self.step_error = Some(CtfeError::StepLimitExceeded {
+                        origin: self.origin,
+                    });
+                    return false;
+                }
+                true
+            }
         }
         impl<'db> TyVisitor<'db> for IngotCollector<'db, '_> {
             fn db(&self) -> &'db dyn HirAnalysisDb {
@@ -3117,56 +3463,175 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
 
             fn visit_ty(&mut self, ty: TyId<'db>) {
+                self.work.push(EnterTy(ty, self.projection_epoch));
+            }
+        }
+        impl<'db> IngotCollector<'db, '_> {
+            fn check_nesting(&mut self, ty: TyId<'db>) -> bool {
+                if ty_nesting_exceeds(self.db, ty, MAX_REFLECT_EVIDENCE_DEPTH * 4) {
+                    self.step_error = Some(CtfeError::StepLimitExceeded {
+                        origin: self.origin,
+                    });
+                    return false;
+                }
+                true
+            }
+
+            fn run(&mut self) {
+                while let Some(action) = self.work.pop() {
+                    match action {
+                        EnterTy(ty, epoch) => self.enter(ty, epoch),
+                        ExpandAdt(ty, epoch) => self.expand_adt(ty, epoch),
+                        Field(adt, args, field, epoch) => {
+                            let inst = field.instantiate(self.db, args);
+                            if !self.check_nesting(inst) {
+                                break;
+                            }
+                            let inst = normalize_ty(
+                                self.db,
+                                inst,
+                                adt.scope(self.db),
+                                PredicateListId::empty_list(self.db),
+                            );
+                            let projected = field.skip_binder().has_projection(self.db);
+                            self.work
+                                .push(EnterTy(inst, epoch + usize::from(projected)));
+                        }
+                        PopAdt(adt) => {
+                            let path = self.active_adt_insts.get_mut(&adt).unwrap();
+                            path.pop();
+                            if !path.is_empty() {
+                                self.active_adt_reentries -= 1;
+                            }
+                        }
+                        FinishTy {
+                            ty,
+                            depth,
+                            previous,
+                        } => {
+                            self.active_ty_depths.remove(&ty);
+                            // Only a guard outside this subtree can disappear on a sibling path.
+                            let blocked = self.min_blocked_depth;
+                            self.min_blocked_depth = previous.min(blocked);
+                            if blocked >= depth {
+                                self.expanded_tys.insert(ty);
+                            }
+                        }
+                    }
+                    if self.step_error.is_some() {
+                        break;
+                    }
+                }
+            }
+            fn enter(&mut self, ty: TyId<'db>, epoch: usize) {
+                #[cfg(test)]
+                REFLECTION_VISITS.set(REFLECTION_VISITS.get() + 1);
+                if self.expanded_tys.contains(&ty) {
+                    return;
+                }
+                if let Some(&depth) = self.active_ty_depths.get(&ty) {
+                    self.min_blocked_depth = self.min_blocked_depth.min(depth);
+                    return;
+                }
+                if !self.charge_step() || !self.check_nesting(ty) {
+                    return;
+                }
+                let depth = self.active_ty_depths.len();
+                self.active_ty_depths.insert(ty, depth);
+                let previous = std::mem::replace(&mut self.min_blocked_depth, usize::MAX);
+                self.work.push(FinishTy {
+                    ty,
+                    depth,
+                    previous,
+                });
                 if let Some(ingot) = ty.ingot(self.db)
                     && !self.ingots.contains(&ingot)
                 {
                     self.ingots.push(ingot);
                 }
-                if let TyData::TyBase(TyBase::Adt(adt)) = ty.base_ty(self.db).data(self.db)
-                    && self.visited_adts.insert(ty)
+                // Walk arguments before pushing this ADT, including on incomplete retries.
+                self.work.push(ExpandAdt(ty, epoch));
+                self.projection_epoch = epoch;
+                let start = self.work.len();
+                walk_ty(self, ty);
+                self.work[start..].reverse();
+            }
+            fn expand_adt(&mut self, ty: TyId<'db>, projection_epoch: usize) {
+                let TyData::TyBase(TyBase::Adt(adt)) = ty.base_ty(self.db).data(self.db) else {
+                    return;
+                };
+                let args = if CtfeMachine::as_unapplied_unary_adt(self.db, ty).is_some() {
+                    // Inspect an open constructor with its own formal parameter.
+                    adt.params(self.db)
+                } else {
+                    ty.generic_args(self.db)
+                };
+                if args.len() != adt.params(self.db).len() {
+                    return;
+                }
+                // A projection can grow arguments and still terminate, even through
+                // intervening ADTs. Only compare ancestors since the last projection.
+                if let Some(active) = self.active_adt_insts.get(adt)
+                    // Even within one epoch, a sibling field can project differently
+                    // for the larger arguments and introduce another ingot.
+                    && !active.is_empty()
+                    && !adt_may_project(self.db, *adt, args, self.steps, self.step_limit, &mut self.project_memo)
+                    && let Some(&(depth, _, _)) = active.iter().find(|(_, epoch, ancestor)| {
+                        *epoch == projection_epoch
+                            && args_embed(self.db, ancestor, args, &mut self.embed_memo)
+                    })
                 {
-                    let args = ty.generic_args(self.db);
-                    let formal_params = adt.params(self.db);
-                    let inst_args: Option<&[TyId<'db>]> = if args.len() == formal_params.len() {
-                        Some(args)
-                    } else if args.is_empty()
-                        && formal_params.len() == 1
-                        && matches!(
-                            ty.kind(self.db),
-                            crate::analysis::ty::ty_def::Kind::Abs(inner)
-                                if inner.0 == crate::analysis::ty::ty_def::Kind::Star
-                                    && inner.1 == crate::analysis::ty::ty_def::Kind::Star
-                        )
-                    {
-                        Some(formal_params)
-                    } else {
-                        None
-                    };
-                    if let Some(inst_args) = inst_args {
-                        let scope = adt.scope(self.db);
-                        let empty = PredicateListId::empty_list(self.db);
-                        for variant_fields in adt.fields(self.db) {
-                            for field_ty in variant_fields.iter_types(self.db) {
-                                let inst = normalize_ty(
-                                    self.db,
-                                    field_ty.instantiate(self.db, inst_args),
-                                    scope,
-                                    empty,
-                                );
-                                self.visit_ty(inst);
-                            }
-                        }
+                    self.min_blocked_depth = self.min_blocked_depth.min(depth);
+                    return;
+                }
+                if !self.charge_step() {
+                    return;
+                }
+                // Share one budget across a mutual cycle. First visits are free
+                // so long chains of distinct definitions can still finish.
+                let path = self.active_adt_insts.entry(*adt).or_default();
+                if !path.is_empty() {
+                    self.active_adt_reentries += 1;
+                    if self.active_adt_reentries >= MAX_REFLECT_EVIDENCE_DEPTH {
+                        self.step_error = Some(CtfeError::StepLimitExceeded {
+                            origin: self.origin,
+                        });
+                        return;
                     }
                 }
-                walk_ty(self, ty);
+                path.push((self.active_ty_depths.len() - 1, projection_epoch, args));
+                self.work.push(PopAdt(*adt));
+                let start = self.work.len();
+                for fields in adt.fields(self.db) {
+                    for field in fields.iter_types(self.db) {
+                        self.work.push(Field(*adt, args, field, projection_epoch));
+                    }
+                }
+                self.work[start..].reverse();
             }
         }
         let mut collector = IngotCollector {
+            work: vec![EnterTy(ty, 0)],
             db: self.db,
             ingots: &mut self.reflected_ingots,
-            visited_adts: FxHashSet::default(),
+            expanded_tys: FxHashSet::default(),
+            active_ty_depths: FxHashMap::default(),
+            active_adt_reentries: 0,
+            active_adt_insts: FxHashMap::default(),
+            project_memo: FxHashMap::default(),
+            embed_memo: FxHashMap::default(),
+            min_blocked_depth: usize::MAX,
+            projection_epoch: 0,
+            steps: &mut self.steps,
+            step_limit: self.config.step_limit,
+            origin,
+            step_error: None,
         };
-        ty.visit_with(&mut collector);
+        collector.run();
+        if let Some(error) = collector.step_error {
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     fn require_finished_type(
@@ -3202,11 +3667,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 ) {
                     return Err(CtfeError::RecursiveConst { origin }.into());
                 }
-                return Err(CtfeError::InvalidOperation {
-                    origin,
-                    message: cause.pretty_print(self.db),
-                }
-                .into());
+                return Err(CtfeError::from_invalid_type(self.db, origin, cause).into());
             }
             return Err(CtfeError::InvalidOperation {
                 origin,
@@ -3261,7 +3722,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 origin,
             )));
         }
-        self.record_reflected_ty(ty);
+        self.record_reflected_ty(ty, origin)?;
         Ok(ty)
     }
 
@@ -3442,7 +3903,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 origin,
             )));
         }
-        self.record_reflected_ty(ty);
+        self.record_reflected_ty(ty, origin)?;
         Ok(ty)
     }
 
@@ -3564,12 +4025,30 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 };
                 let ty = self.expect_type_const(arg, origin)?;
                 let ty = self.require_non_opaque_head_type(instance, ty, origin)?;
+                self.validate_type_kind(result_ty, origin)?;
                 let tag = self.classify_type_kind(ty);
                 Ok(CtfeConstValue::enum_(
                     result_ty,
                     VariantIndex(tag),
                     Vec::new(),
                 ))
+            }
+            ReflectIntrinsic::Describe => {
+                let [arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let ty = self.expect_type_const(arg, origin)?;
+                let ty = self.require_finished_type(instance, ty, origin)?;
+                self.eval_reflect_describe(instance, ty, result_ty, origin)
+            }
+            ReflectIntrinsic::FieldType => {
+                let [ty_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let ty = self.expect_type_const(ty_arg, origin)?;
+                let ty = self.require_finished_type(instance, ty, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.eval_reflect_field_type(instance, ty, index, origin)
             }
             ReflectIntrinsic::FieldCount => {
                 let [ty_arg] = args else {
@@ -6342,41 +6821,343 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
     }
 
+    fn fixed_string_const(
+        &self,
+        ty: TyId<'db>,
+        text: &str,
+        origin: SemOrigin<'db>,
+    ) -> Result<CtfeConstValue<'db>, CtfeError<'db>> {
+        let max_len = crate::analysis::semantic::consts::fixed_string_capacity_bytes(self.db, ty)
+            .ok_or_else(|| CtfeError::InvalidOperation {
+            origin,
+            message: "expected fixed string for reflected name".into(),
+        })?;
+        let bytes = text.as_bytes();
+        if bytes.len() > max_len {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: format!("reflected name `{text}` exceeds MAX_NAME_LEN ({max_len})"),
+            });
+        }
+        let mut padded = vec![0u8; max_len - bytes.len()];
+        padded.extend_from_slice(bytes);
+        Ok(CtfeConstValue {
+            kind: CtfeConstKind::Bytes {
+                ty,
+                bytes: Rc::from(padded.as_slice()),
+            },
+        })
+    }
+
+    fn visible_fields_for_ty(
+        &self,
+        ty: TyId<'db>,
+        caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+    ) -> Vec<(String, TyId<'db>, bool)> {
+        use crate::analysis::name_resolution::is_scope_visible_from;
+        use crate::analysis::ty::adt_def::AdtRef;
+        use crate::hir_def::{FieldParent, Visibility, scope_graph::ScopeId};
+
+        let ty = ty.as_view(self.db).unwrap_or(ty);
+        if let Some(AdtRef::Struct(struct_)) = ty.adt_ref(self.db) {
+            let field_tys = ty.field_types(self.db);
+            let mut visible = Vec::new();
+            for (idx, (field_view, &field_ty)) in FieldParent::Struct(struct_)
+                .fields(self.db)
+                .zip(field_tys.iter())
+                .enumerate()
+            {
+                let field_scope = ScopeId::Field(FieldParent::Struct(struct_), idx as u16);
+                if !is_scope_visible_from(self.db, field_scope, caller_scope) {
+                    continue;
+                }
+                let name = field_view
+                    .name(self.db)
+                    .map_or_else(String::new, |ident| ident.data(self.db).to_string());
+                let is_public = field_view.vis(self.db) == Visibility::Public;
+                visible.push((name, field_ty, is_public));
+            }
+            visible
+        } else if ty.is_tuple(self.db) {
+            ty.field_types(self.db)
+                .into_iter()
+                .map(|elem_ty| (String::new(), elem_ty, true))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn eval_reflect_field_type(
+        &mut self,
+        instance: SemanticInstance<'db>,
+        ty: TyId<'db>,
+        index: usize,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, CtfeConstValue<'db>> {
+        let caller_scope = self.reflection_caller_scope(instance);
+        let visible_fields = self.visible_fields_for_ty(ty, caller_scope);
+        let Some((_, field_ty, _)) = visible_fields.get(index) else {
+            return Err(CtfeError::OutOfBounds { origin }.into());
+        };
+        let field_ty = self.require_finished_type(instance, *field_ty, origin)?;
+        if let Some(cause) =
+            crate::analysis::ty::ty_error::demanded_ground_const_cause(self.db, field_ty)
+        {
+            return Err(CtfeError::from_invalid_type(self.db, origin, cause).into());
+        }
+        Ok(CtfeConstValue {
+            kind: CtfeConstKind::Type(field_ty),
+        })
+    }
+
+    fn eval_reflect_describe(
+        &self,
+        instance: SemanticInstance<'db>,
+        ty: TyId<'db>,
+        result_ty: TyId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, CtfeConstValue<'db>> {
+        use crate::analysis::ty::adt_def::AdtRef;
+
+        let caller_scope = self.reflection_caller_scope(instance);
+        let desc_field_tys = result_ty.field_types(self.db);
+        let [
+            name_ty,
+            kind_ty,
+            usize_ty,
+            _field_count_ty,
+            fields_arr_ty,
+            _variant_count_ty,
+            variants_arr_ty,
+        ] = desc_field_tys.as_slice()
+        else {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: "unexpected `TypeDesc` layout".into(),
+            }
+            .into());
+        };
+        let max_fields =
+            fields_arr_ty
+                .array_len(self.db)
+                .ok_or_else(|| CtfeError::InvalidOperation {
+                    origin,
+                    message: "expected fixed array for TypeDesc.fields".into(),
+                })?;
+        let max_variants =
+            variants_arr_ty
+                .array_len(self.db)
+                .ok_or_else(|| CtfeError::InvalidOperation {
+                    origin,
+                    message: "expected fixed array for TypeDesc.variants".into(),
+                })?;
+        let (_, fields_arr_args) = fields_arr_ty.decompose_ty_app(self.db);
+        let Some(&field_desc_ty) = fields_arr_args.first() else {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: "unexpected `TypeDesc.fields` layout".into(),
+            }
+            .into());
+        };
+        let (_, variants_arr_args) = variants_arr_ty.decompose_ty_app(self.db);
+        let Some(&variant_desc_ty) = variants_arr_args.first() else {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: "unexpected `TypeDesc.variants` layout".into(),
+            }
+            .into());
+        };
+
+        let field_types = field_desc_ty.field_types(self.db);
+        let variant_types = variant_desc_ty.field_types(self.db);
+        if field_types.first() != Some(name_ty)
+            || variant_types.first() != Some(name_ty)
+            || field_types.get(3) != Some(kind_ty)
+        {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: "inconsistent reflection descriptor layout".into(),
+            }
+            .into());
+        }
+        self.validate_type_kind(*kind_ty, origin)?;
+        let type_name = if let Some(name) = ty.adt_ref(self.db).and_then(|adt| adt.name(self.db)) {
+            name.data(self.db).to_string()
+        } else {
+            let max_len =
+                crate::analysis::semantic::consts::fixed_string_capacity_bytes(self.db, *name_ty)
+                    .ok_or_else(|| CtfeError::InvalidOperation {
+                    origin,
+                    message: "expected fixed string for reflected name".into(),
+                })?;
+            let mut out = String::new();
+            if write_reflected_name(self.db, ty, max_len, &mut out).is_err() {
+                return Err(CtfeError::InvalidOperation {
+                    origin,
+                    message: format!("reflected name `{out}...` exceeds MAX_NAME_LEN ({max_len})"),
+                }
+                .into());
+            }
+            out
+        };
+        let kind_tag = self.classify_type_kind(ty);
+        let size = self.reflect_type_size_bytes(ty, origin)?;
+
+        let visible_fields = self.visible_fields_for_ty(ty, caller_scope);
+        if visible_fields.len() > max_fields {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: format!("reflected type exceeds MAX_FIELDS ({max_fields})"),
+            }
+            .into());
+        }
+        let field_count = visible_fields.len();
+        let mut field_elems = Vec::with_capacity(max_fields);
+        for (visible_idx, (field_name, field_ty, is_public)) in
+            visible_fields.into_iter().enumerate()
+        {
+            let field_size = self.reflect_type_size_bytes(field_ty, origin)?;
+            let field_kind = self.classify_type_kind(field_ty);
+            field_elems.push(CtfeConstValue::struct_(
+                field_desc_ty,
+                vec![
+                    self.fixed_string_const(*name_ty, &field_name, origin)?,
+                    CtfeConstValue::int(self.db, *usize_ty, BigInt::from(visible_idx)),
+                    CtfeConstValue::int(self.db, *usize_ty, BigInt::from(field_size)),
+                    CtfeConstValue::enum_(*kind_ty, VariantIndex(field_kind), Vec::new()),
+                    CtfeConstValue::bool(is_public),
+                ],
+            ));
+        }
+        let empty_field_desc = CtfeConstValue::struct_(
+            field_desc_ty,
+            vec![
+                self.fixed_string_const(*name_ty, "", origin)?,
+                CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
+                CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
+                CtfeConstValue::enum_(
+                    *kind_ty,
+                    VariantIndex(ReflectedKind::Unit as u16),
+                    Vec::new(),
+                ),
+                CtfeConstValue::bool(false),
+            ],
+        );
+        while field_elems.len() < max_fields {
+            field_elems.push(empty_field_desc.clone());
+        }
+
+        let mut variant_elems = Vec::with_capacity(max_variants);
+        let mut variant_count = 0usize;
+        if let Some(AdtRef::Enum(enum_)) = ty.adt_ref(self.db) {
+            let adt_def = ty.adt_def(self.db);
+            let variants: Vec<_> = enum_.variants(self.db).collect();
+            if variants.len() > max_variants {
+                return Err(CtfeError::InvalidOperation {
+                    origin,
+                    message: format!("reflected enum exceeds MAX_VARIANTS ({max_variants})"),
+                }
+                .into());
+            }
+            variant_count = variants.len();
+            for (v_idx, variant) in variants.into_iter().enumerate() {
+                let v_name = variant
+                    .name(self.db)
+                    .map_or_else(String::new, |ident| ident.data(self.db).to_string());
+                let v_field_count = adt_def
+                    .and_then(|adt| adt.fields(self.db).get(v_idx))
+                    .map_or(0, |fields| fields.iter_types(self.db).count());
+                variant_elems.push(CtfeConstValue::struct_(
+                    variant_desc_ty,
+                    vec![
+                        self.fixed_string_const(*name_ty, &v_name, origin)?,
+                        CtfeConstValue::int(self.db, *usize_ty, BigInt::from(v_idx)),
+                        CtfeConstValue::int(self.db, *usize_ty, BigInt::from(v_field_count)),
+                    ],
+                ));
+            }
+        }
+        let empty_variant_desc = CtfeConstValue::struct_(
+            variant_desc_ty,
+            vec![
+                self.fixed_string_const(*name_ty, "", origin)?,
+                CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
+                CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
+            ],
+        );
+        while variant_elems.len() < max_variants {
+            variant_elems.push(empty_variant_desc.clone());
+        }
+
+        Ok(CtfeConstValue::struct_(
+            result_ty,
+            vec![
+                self.fixed_string_const(*name_ty, &type_name, origin)?,
+                CtfeConstValue::enum_(*kind_ty, VariantIndex(kind_tag), Vec::new()),
+                CtfeConstValue::int(self.db, *usize_ty, BigInt::from(size)),
+                CtfeConstValue::int(self.db, *usize_ty, BigInt::from(field_count)),
+                CtfeConstValue::array(*fields_arr_ty, field_elems),
+                CtfeConstValue::int(self.db, *usize_ty, BigInt::from(variant_count)),
+                CtfeConstValue::array(*variants_arr_ty, variant_elems),
+            ],
+        ))
+    }
+
+    fn validate_type_kind(
+        &self,
+        ty: TyId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<(), CtfeError<'db>> {
+        if let Some(def) = ty.as_enum(self.db)
+            && def
+                .variants(self.db)
+                .map(|v| v.name(self.db).map(|n| n.data(self.db).as_str()))
+                .eq(ReflectedKind::NAMES.iter().copied().map(Some))
+        {
+            return Ok(());
+        }
+        Err(CtfeError::InvalidOperation {
+            origin,
+            message: "unexpected core::reflect::TypeKind variants".into(),
+        })
+    }
+
     fn classify_type_kind(&self, ty: TyId<'db>) -> u16 {
         let ty = self.open_unary_constructor_if_needed(ty.as_view(self.db).unwrap_or(ty));
         if ty.kind(self.db) != &crate::analysis::ty::ty_def::Kind::Star {
             return 11; // TypeKind::Other
         }
         if ty == TyId::unit(self.db) {
-            0 // TypeKind::Unit
+            ReflectedKind::Unit as u16
         } else if ty.is_bool(self.db) {
-            1 // TypeKind::Bool
+            ReflectedKind::Bool as u16
         } else if int_ty_shape(self.db, ty).is_some() {
-            2 // TypeKind::Int
+            ReflectedKind::Int as u16
         } else if ty.is_string(self.db) {
-            3 // TypeKind::String
+            ReflectedKind::String as u16
         } else if ty.is_tuple(self.db) {
-            4 // TypeKind::Tuple
+            ReflectedKind::Tuple as u16
         } else if ty.is_array(self.db) {
-            5 // TypeKind::Array
+            ReflectedKind::Array as u16
         } else if ty.is_struct(self.db) {
-            6 // TypeKind::Struct
+            ReflectedKind::Struct as u16
         } else if ty.as_enum(self.db).is_some() {
-            7 // TypeKind::Enum
+            ReflectedKind::Enum as u16
         } else if matches!(
             ty.base_ty(self.db).data(self.db),
             TyData::TyBase(TyBase::Contract(_))
         ) {
-            8 // TypeKind::Contract
+            ReflectedKind::Contract as u16
         } else if matches!(
             ty.base_ty(self.db).data(self.db),
             TyData::TyBase(TyBase::Func(_) | TyBase::Closure(_))
         ) {
-            9 // TypeKind::Func
+            ReflectedKind::Func as u16
         } else if matches!(ty.data(self.db), TyData::Never) {
-            10 // TypeKind::Never
+            ReflectedKind::Never as u16
         } else {
-            11 // TypeKind::Other
+            ReflectedKind::Other as u16
         }
     }
 
@@ -7130,6 +7911,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
 
     fn eval_construct_type(
         &self,
+        instance: SemanticInstance<'db>,
         expected_ty: TyId<'db>,
         op: crate::analysis::semantic::TypeConstructOp<'db>,
         args: Vec<CtfeConstValue<'db>>,
@@ -7140,7 +7922,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
 
         let ty = match op {
             TypeConstructOp::Apply { base } => {
-                let mut acc = base;
+                use crate::analysis::ty::ty_check::{
+                    TypeConstructor, instantiate_constructed_alias,
+                };
+                let mut operands = Vec::with_capacity(args.len());
                 for arg in args {
                     let arg_ty = match arg.kind {
                         CtfeConstKind::Type(ty) => ty,
@@ -7157,11 +7942,93 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                             TyId::const_ty(self.db, const_ty)
                         }
                     };
-                    acc = TyId::app(self.db, acc, arg_ty);
-                    if acc.has_invalid(self.db) {
+                    operands.push(arg_ty);
+                }
+                let key = instance.key(self.db);
+                let scope = key.owner(self.db).scope();
+                let assumptions = self.active_assumptions();
+                // Generic operands are expressed in the outer caller's parameter space.
+                let premise_scope = self
+                    .frames
+                    .iter()
+                    .find(|frame| !frame.suspended && !frame.finished)
+                    .map_or(scope, |frame| {
+                        frame
+                            .body
+                            .owner
+                            .key(self.db)
+                            .impl_env(self.db)
+                            .normalization_scope(self.db)
+                    });
+                let application = match base {
+                    TypeConstructor::Base(ty) => {
+                        use crate::analysis::ty::{
+                            const_ty::LoweringContext, generic_defaults::DefaultApplication,
+                        };
+                        let lowering = LoweringContext::new().recording_formed_types();
+                        let (adt_base, prefix_args) = ty.decompose_ty_app(self.db);
+                        operands.splice(..0, prefix_args.iter().copied());
+                        if let TyData::TyBase(TyBase::Adt(adt)) = adt_base.data(self.db) {
+                            operands = adt
+                                .param_set(self.db)
+                                .complete_args(
+                                    self.db,
+                                    &[],
+                                    &operands,
+                                    DefaultApplication::StructuralMetadata(&lowering),
+                                )
+                                .map_err(|_| CtfeError::InvalidOperation {
+                                    origin,
+                                    message: "invalid compile-time ADT arguments".into(),
+                                })?;
+                        }
+                        let mut forms = lowering.take_formed_types();
+                        forms.extend_from_slice(&operands);
+                        Some((
+                            operands
+                                .into_iter()
+                                .fold(adt_base, |ty, arg| TyId::app(self.db, ty, arg)),
+                            forms,
+                        ))
+                    }
+                    TypeConstructor::Alias(alias) => instantiate_constructed_alias(
+                        self.db,
+                        &alias,
+                        key.subst(self.db).mapping(self.db).as_ref(),
+                        &operands,
+                        scope,
+                        premise_scope,
+                        assumptions,
+                    ),
+                };
+                let Some((acc, forms)) = application.filter(|(ty, _)| !ty.has_invalid(self.db))
+                else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "invalid compile-time type application".into(),
+                    });
+                };
+                for form in forms {
+                    use crate::analysis::ty::ty_error::{
+                        demanded_ground_const_cause, first_invalid_ty_cause,
+                    };
+                    let form = normalize_ty(self.db, form, scope, assumptions);
+                    if let Some(cause) = first_invalid_ty_cause(self.db, form)
+                        .or_else(|| demanded_ground_const_cause(self.db, form))
+                    {
+                        return Err(CtfeError::from_invalid_type(self.db, origin, cause));
+                    }
+                    if !crate::analysis::ty::ty_check::constructed_type_is_valid(
+                        self.db,
+                        form,
+                        scope,
+                        premise_scope,
+                        assumptions,
+                    ) {
                         return Err(CtfeError::InvalidOperation {
                             origin,
-                            message: "invalid compile-time type application".into(),
+                            message: "invalid type formed during compile-time type application"
+                                .into(),
                         });
                     }
                 }
@@ -7170,6 +8037,18 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     return Err(CtfeError::InvalidOperation {
                         origin,
                         message: "incomplete compile-time type application".into(),
+                    });
+                }
+                if !crate::analysis::ty::ty_check::constructed_type_is_valid(
+                    self.db,
+                    acc,
+                    scope,
+                    premise_scope,
+                    assumptions,
+                ) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "compile-time type application does not satisfy its declaration requirements".into(),
                     });
                 }
                 acc
@@ -7229,10 +8108,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 array_ty
             }
         };
-        if ty.contains_compile_time_only(self.db) {
+        if let Some(message) = ty
+            .runtime_shape(self.db, self.active_assumptions())
+            .type_value_error()
+        {
             return Err(CtfeError::InvalidOperation {
                 origin,
-                message: "compile-time-only type cannot be a `Type` value".into(),
+                message: message.into(),
             });
         }
         Ok(CtfeValue::Value(CtfeConstValue {
@@ -7411,6 +8293,58 @@ fn first_const_eval_invalid_op<'db>(
         }
     }
     None
+}
+
+/// Stream concrete type applications into the descriptor. Even a small
+/// interned tuple graph can have an exponentially long spelling.
+fn write_reflected_name<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    max_len: usize,
+    out: &mut String,
+) -> std::fmt::Result {
+    use crate::analysis::ty::ty_def::{PrimTy, ShapeCon};
+    let push = |out: &mut String, text: &str| {
+        let remaining = max_len - out.len();
+        if text.len() > remaining {
+            out.push_str(&text[..text.floor_char_boundary(remaining)]);
+            return Err(std::fmt::Error);
+        }
+        out.push_str(text);
+        Ok(())
+    };
+    let (base, args) = ty.decompose_ty_app(db);
+    let Some(&first) = args.first() else {
+        return push(out, base.pretty_print(db));
+    };
+    let (open, separator, close) = match base.data(db) {
+        TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_)) | TyBase::Shape(ShapeCon::Params(_))) => {
+            ("(", ", ", ")")
+        }
+        TyData::TyBase(TyBase::Prim(PrimTy::Array)) => ("[", "; ", "]"),
+        TyData::TyBase(
+            TyBase::Prim(PrimTy::View) | TyBase::Shape(ShapeCon::Value | ShapeCon::Carrier),
+        ) => return write_reflected_name(db, first, max_len, out),
+        TyData::TyBase(TyBase::Prim(PrimTy::BorrowMut)) => ("mut ", "", ""),
+        TyData::TyBase(TyBase::Prim(PrimTy::BorrowRef)) => ("ref ", "", ""),
+        TyData::TyBase(TyBase::Prim(PrimTy::Ptr(AddressSpace::Memory))) => ("*", "", ""),
+        TyData::TyBase(TyBase::Shape(_)) => {
+            push(out, base.pretty_print(db))?;
+            (" ", "", "")
+        }
+        _ => {
+            push(out, base.pretty_print(db))?;
+            ("<", ", ", ">")
+        }
+    };
+    push(out, open)?;
+    for (i, &arg) in args.iter().enumerate() {
+        if i > 0 {
+            push(out, separator)?;
+        }
+        write_reflected_name(db, arg, max_len, out)?;
+    }
+    push(out, close)
 }
 
 #[cfg(test)]
@@ -7767,6 +8701,201 @@ mod tests {
     }
 
     #[test]
+    fn reflect_core_descriptor_contract() {
+        let mut source = String::from(
+            r#"use core::reflect::{Reflect, TypeKind, FieldDesc, VariantDesc, describe, MAX_FIELDS, MAX_VARIANTS, MAX_NAME_LEN}
+struct Example { pub value: u8 }
+const CHECK: bool uses (Reflect) = {
+    let d = describe(Example)
+    let fields: [FieldDesc; MAX_FIELDS] = d.fields
+    let variants: [VariantDesc; MAX_VARIANTS] = d.variants
+    let name: String<MAX_NAME_LEN> = d.name
+    core::assert(d.kind == TypeKind::Struct)
+    core::assert(fields[0].kind == TypeKind::Int)
+"#,
+        );
+        for (index, name) in ReflectedKind::NAMES.iter().enumerate() {
+            source.push_str(&format!(
+                "    core::assert(TypeKind::{name}.tag() == {index})\n"
+            ));
+        }
+        source.push_str("    true\n}\n");
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("descriptor_contract.fe".into(), &source);
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+    }
+
+    #[test]
+    fn reflect_field_type_validates_extracted_field() {
+        for n in [0, 1] {
+            let mut db = HirAnalysisTestDb::default();
+            let source = r#"use core::reflect::{Reflect, field_type}
+struct S<const N: usize> { pub a: [u8; 1 / N] }
+fn ignore(_ t: Type) -> bool { true }
+const CHECK: bool uses (Reflect) = ignore(field_type(S<ARG>, 0))
+"#
+            .replace("ARG", &n.to_string());
+            let file = db.new_stand_alone("field.fe".into(), &source);
+            let (module, _) = db.top_mod(file);
+
+            let const_ = module
+                .children_non_nested(&db)
+                .find_map(|item| match item {
+                    crate::hir_def::ItemKind::Const(c) => Some(c),
+                    _ => None,
+                })
+                .expect("expected CHECK const item");
+            let report = eval_body_owner_const_with_evidence(
+                &db,
+                BodyOwner::Const(const_),
+                GenericSubst::none(&db),
+                EvalProfile::Reflect,
+            );
+            if n == 1 {
+                assert!(
+                    matches!(report.outcome, EvalOutcome::Ready(_)),
+                    "{:?}",
+                    report.outcome
+                );
+                continue;
+            }
+            let EvalOutcome::Failed(EvalFailure::Ctfe(mut error)) = report.outcome else {
+                panic!("expected division by zero, got {:?}", report.outcome);
+            };
+            while let CtfeError::CalleeError { source, .. } = error {
+                error = *source;
+            }
+            assert!(
+                matches!(error, CtfeError::DivisionByZero { .. }),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reflect_shared_tree_has_linear_visits() {
+        check_shared_tree(20);
+    }
+
+    #[test]
+    fn reflect_shared_tree_depth_forty_stays_bounded() {
+        check_shared_tree(40);
+    }
+
+    fn check_shared_tree(depth: usize) {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "shared.fe".into(),
+            &r#"use core::reflect::{Reflect, TypeKind, TypeDesc, kind_of, type_eq, size_of, describe}
+type Pair<T> = (T, T)
+struct Node<L, R> {
+    pub left: L,
+    pub right: R,
+}
+fn tree(_ t: Type, _ depth: usize) -> Type {
+    if depth == 0 { t } else {
+        let sub = tree(t, depth - 1)
+        Node<sub, sub>
+    }
+}
+const WARM: TypeKind uses (Reflect) = kind_of(u8)
+const K: TypeKind uses (Reflect) = kind_of(tree(u8, DEPTH))
+const EQ: bool uses (Reflect) = type_eq(tree(u8, DEPTH), tree(u8, DEPTH))
+const SIZE: usize uses (Reflect) = size_of(tree(u8, DEPTH))
+fn tuple_tree(_ t: Type, _ depth: usize) -> Type {
+    if depth == 0 { t } else {
+        let sub = tuple_tree(t, depth - 1)
+        Pair<sub>
+    }
+}
+const DESC: TypeDesc uses (Reflect) = describe(tuple_tree(u8, DEPTH))
+"#
+            .replace("DEPTH", &depth.to_string()),
+        );
+        let (module, _) = db.top_mod(file);
+
+        let mut constants = module
+            .children_non_nested(&db)
+            .filter_map(|item| match item {
+                crate::hir_def::ItemKind::Const(c) => Some(c),
+                _ => None,
+            });
+        // Load core reflection before timing construction and reflection of the tree.
+        let warm = constants.next().unwrap();
+        let const_ = constants.next().unwrap();
+        assert!(matches!(
+            eval_body_owner_const_with_profile(
+                &db,
+                BodyOwner::Const(warm),
+                GenericSubst::none(&db),
+                EvalProfile::Reflect
+            ),
+            EvalOutcome::Ready(_)
+        ));
+        REFLECTION_VISITS.set(0);
+        let start = std::time::Instant::now();
+        let report = eval_body_owner_const_with_evidence(
+            &db,
+            BodyOwner::Const(const_),
+            GenericSubst::none(&db),
+            EvalProfile::Reflect,
+        );
+        eprintln!(
+            "tree depth {depth} construction and reflection took {:?}",
+            start.elapsed()
+        );
+        let EvalOutcome::Ready(val) = report.outcome else {
+            panic!("expected Ready outcome, got {:?}", report.outcome);
+        };
+        assert!(
+            matches!(val.value(&db), SemConstValue::Enum {variant, ..} if variant.0 == ReflectedKind::Struct as u16)
+        );
+        let visits = REFLECTION_VISITS.get();
+        assert!((1..=1 + 6 * depth).contains(&visits), "{visits} visits");
+
+        let mut evaluate = |label: &str| {
+            let start = std::time::Instant::now();
+            let outcome = eval_body_owner_const_with_profile(
+                &db,
+                BodyOwner::Const(constants.next().unwrap()),
+                GenericSubst::none(&db),
+                EvalProfile::Reflect,
+            );
+            eprintln!("{label} depth {depth} took {:?}", start.elapsed());
+            outcome
+        };
+        for (label, expected) in [
+            ("type_eq", SemConstScalar::Bool(true)),
+            (
+                "size_of",
+                SemConstScalar::Int {
+                    value: BigInt::from(1u8) << depth,
+                },
+            ),
+        ] {
+            let outcome = evaluate(label);
+            let EvalOutcome::Ready(val) = outcome else {
+                panic!("{label}: {outcome:?}")
+            };
+            assert!(
+                matches!(val.value(&db), SemConstValue::Scalar { value, .. } if *value == expected)
+            );
+        }
+        let outcome = evaluate("describe");
+        let EvalOutcome::Failed(EvalFailure::Ctfe(mut error)) = outcome else {
+            panic!("expected name overflow, got {outcome:?}");
+        };
+        while let CtfeError::CalleeError { source, .. } = error {
+            error = *source;
+        }
+        assert!(
+            matches!(error, CtfeError::InvalidOperation { ref message, .. } if message.contains("exceeds MAX_NAME_LEN (31)")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn reflect_records_defining_ingot_evidence() {
         let mut db = HirAnalysisTestDb::default();
         let file = db.new_stand_alone(
@@ -7807,6 +8936,485 @@ mod tests {
                 .reflected_ingots
                 .contains(&module.ingot(&db)),
             "expected defining ingot to be recorded in reflection evidence"
+        );
+    }
+
+    #[test]
+    fn reflect_records_sibling_projection_ingot_evidence() {
+        assert_projection_ingot_evidence(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct LocalA {}
+struct LocalB {}
+impl Trait for LocalA { type Output = u256 }
+impl Trait for LocalB { type Output = core::Option<u256> }
+struct Wrapper<T: Trait> { value: T::Output }
+struct Both { a: Wrapper<LocalA>, b: Wrapper<LocalB> }
+const K: TypeKind uses (Reflect) = kind_of(Both)
+"#,
+        );
+    }
+
+    #[test]
+    fn reflect_records_nested_same_adt_projection_ingot_evidence() {
+        assert_projection_ingot_evidence(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct LocalB {}
+impl Trait for LocalB { type Output = core::Option<u256> }
+struct Wrapper<T: Trait> { pub inner: T, pub value: T::Output }
+impl Trait for Wrapper<LocalB> { type Output = u256 }
+const K: TypeKind uses (Reflect) = kind_of(Wrapper<Wrapper<LocalB>>)
+"#,
+        );
+    }
+
+    #[test]
+    fn reflect_records_assoc_projection_reentrant_adt_ingot_evidence() {
+        assert_projection_ingot_evidence(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct A {}
+struct B {}
+struct Wrapper<T: Trait> { pub value: T::Output }
+impl Trait for A { type Output = Wrapper<B> }
+impl Trait for B { type Output = core::Option<u256> }
+const K: TypeKind uses (Reflect) = kind_of(Wrapper<A>)
+"#,
+        );
+    }
+
+    const PROJECTED_WRAPPERS: &str = r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct Wrapper<T: Trait> { pub value: T::Output }
+struct A1 {}
+struct A2 {}
+struct A3 {}
+struct A4 {}
+struct A5 {}
+struct A6 {}
+struct A7 {}
+struct A8 {}
+struct A9 {}
+impl Trait for A1 { type Output = Wrapper<A2> }
+impl Trait for A2 { type Output = Wrapper<A3> }
+impl Trait for A3 { type Output = Wrapper<A4> }
+impl Trait for A4 { type Output = Wrapper<A5> }
+impl Trait for A5 { type Output = Wrapper<A6> }
+impl Trait for A6 { type Output = Wrapper<A7> }
+impl Trait for A7 { type Output = Wrapper<A8> }
+impl Trait for A8 { type Output = Wrapper<A9> }
+impl Trait for A9 { type Output = core::Option<u256> }
+"#;
+
+    #[test]
+    fn reflect_records_ninth_projected_wrapper() {
+        assert_projection_ingot_evidence(&format!(
+            "{PROJECTED_WRAPPERS}const K: TypeKind uses (Reflect) = kind_of(Wrapper<A1>)\n"
+        ));
+    }
+
+    #[test]
+    fn reflect_records_projected_wrappers_in_either_sibling_order() {
+        for (first, second) in [("A1", "A5"), ("A5", "A1")] {
+            assert_projection_ingot_evidence(&format!(
+                "{PROJECTED_WRAPPERS}struct Outer {{ a: Wrapper<{first}>, b: Wrapper<{second}> }}\n\
+                 const K: TypeKind uses (Reflect) = kind_of(Outer)\n"
+            ));
+        }
+    }
+
+    const GROWING_PROJECTION: &str = r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct A {}
+struct B {}
+struct Container<T> { pub inner: T }
+struct Wrapper<T: Trait> { pub value: T::Output }
+impl Trait for A { type Output = Wrapper<B> }
+impl Trait for B { type Output = Wrapper<Container<A>> }
+impl Trait for Container<A> { type Output = core::Option<u256> }
+"#;
+
+    #[test]
+    fn reflect_records_growing_projection_through_intermediate_adt() {
+        assert_projection_ingot_evidence(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct A {}
+struct Container<T> { pub inner: T }
+struct Wrapper<T: Trait> { pub value: T::Output }
+struct Bridge<T: Trait> { pub inner: Wrapper<T> }
+impl Trait for A { type Output = Bridge<Container<A>> }
+impl Trait for Container<A> { type Output = core::Option<u256> }
+const K: TypeKind uses (Reflect) = kind_of(Wrapper<A>)
+"#,
+        );
+    }
+
+    #[test]
+    fn reflect_records_growing_projection_without_sibling() {
+        assert_projection_ingot_evidence(&format!(
+            "{GROWING_PROJECTION}const K: TypeKind uses (Reflect) = kind_of(Wrapper<A>)\n"
+        ));
+    }
+
+    #[test]
+    fn reflect_records_growing_projection_with_shallower_sibling() {
+        assert_projection_ingot_evidence(&format!(
+            "{GROWING_PROJECTION}struct Outer {{ a: Wrapper<A>, b: Wrapper<B> }}\n\
+             const K: TypeKind uses (Reflect) = kind_of(Outer)\n"
+        ));
+    }
+
+    #[test]
+    fn reflect_charges_ctfe_step_budget_on_exponential_adt_expansion() {
+        assert_reflection_budget(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+struct Left<T> { pub value: T }
+struct Right<T> { pub value: T }
+struct D0<T> { pub a: D1<Left<T>>, pub b: D1<Right<T>> }
+struct D1<T> { pub a: D2<Left<T>>, pub b: D2<Right<T>> }
+struct D2<T> { pub a: D3<Left<T>>, pub b: D3<Right<T>> }
+struct D3<T> { pub value: T }
+const K: TypeKind uses (Reflect) = kind_of(D0<u8>)
+"#,
+            20,
+            false,
+        );
+    }
+
+    #[test]
+    fn reflect_shared_tuples_cache_internally_guarded_leaf() {
+        let tree = tuple_tree("R<u8>", 20);
+        let source = format!(
+            "use core::reflect::{{Reflect, TypeKind, kind_of}}
+             type Pair<T> = (T, T)
+             struct R<T> {{ next: R<[T; 1]> }}
+             const K: TypeKind uses (Reflect) = kind_of({tree})"
+        );
+        assert_reflection_budget(&source, 200, true);
+        assert!(REFLECTION_VISITS.get() <= 6 * 20);
+    }
+
+    #[test]
+    fn reflect_charges_retries_of_externally_guarded_tuples() {
+        let tree = tuple_tree("R<[T; 1]>", 8);
+        let source = format!(
+            "use core::reflect::{{Reflect, TypeKind, kind_of}}
+             type Pair<T> = (T, T)
+             struct R<T> {{ next: {tree} }}
+             const K: TypeKind uses (Reflect) = kind_of(R<u8>)"
+        );
+        assert_reflection_budget(&source, 100, false);
+    }
+
+    fn tuple_tree(leaf: &str, depth: usize) -> String {
+        (0..depth).fold(leaf.to_owned(), |sub, _| format!("Pair<{sub}>"))
+    }
+
+    fn assert_reflection_budget(source: &str, step_limit: usize, should_finish: bool) {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("budget.fe".into(), source);
+        let (module, _) = db.top_mod(file);
+        let owner = module
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                crate::hir_def::ItemKind::Const(c) => Some(BodyOwner::Const(c)),
+                _ => None,
+            })
+            .expect("expected K");
+        REFLECTION_VISITS.set(0);
+        let outcome = execute_resolved_const_computation(
+            &db,
+            identity_semantic_instance_key(&db, owner),
+            vec![],
+            CtfeConfig {
+                profile: EvalProfile::Reflect,
+                step_limit,
+                ..CtfeConfig::default()
+            },
+            SemOrigin::Body(owner),
+        );
+        assert!(
+            REFLECTION_VISITS.get() > 0,
+            "budget exhausted before reflection"
+        );
+        if should_finish {
+            assert!(matches!(outcome, EvalOutcome::Ready(_)), "{outcome:?}");
+            return;
+        }
+        assert_step_limit(outcome);
+    }
+
+    fn assert_step_limit(outcome: EvalOutcome<'_, impl std::fmt::Debug>) {
+        let EvalOutcome::Failed(EvalFailure::Ctfe(mut error)) = outcome else {
+            panic!("expected CTFE failure, got {outcome:?}");
+        };
+        while let CtfeError::CalleeError { source, .. } = error {
+            error = *source;
+        }
+        assert!(
+            matches!(error, CtfeError::StepLimitExceeded { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn reflect_records_nested_projection_after_finite_structural_growth() {
+        assert_projection_ingot_evidence(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct A {}
+struct Container<T> { pub inner: T }
+struct Phantom<T> {}
+impl Trait for A { type Output = u8 }
+impl Trait for Container<A> { type Output = core::Option<u256> }
+struct Wrapper<T: Trait> { value: T::Output }
+struct R<T: Trait> {
+    next: *Phantom<R<Container<A>>>,
+    value: Wrapper<T>,
+}
+const K: TypeKind uses (Reflect) = kind_of(R<A>)
+"#,
+        );
+    }
+
+    #[test]
+    fn reflect_allows_projection_free_hkt_growth() {
+        assert_reflection_budget(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+struct Phantom<T> {}
+struct Container<T> {}
+struct R<F: * -> *, T> {
+    next: *Phantom<R<F, Container<T>>>,
+    value: F<T>,
+}
+const K: TypeKind uses (Reflect) = kind_of(R<Phantom, u8>)
+"#,
+            200,
+            true,
+        );
+    }
+
+    #[test]
+    fn reflect_nested_relay_allows_projection_free_hkt_growth() {
+        assert_reflection_budget(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+struct Phantom<T> {}
+struct Container<T> {}
+struct Relay<F: * -> *, T> { value: F<T> }
+struct R<F: * -> *, T> {
+    next: *Phantom<R<F, Container<T>>>,
+    value: F<T>,
+}
+const K: TypeKind uses (Reflect) = kind_of(R<Relay<Phantom>, u8>)
+"#,
+            200,
+            true,
+        );
+    }
+
+    #[test]
+    fn reflect_records_higher_kinded_projection_after_finite_structural_growth() {
+        assert_projection_ingot_evidence(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct A {}
+struct Container<T> { pub inner: T }
+struct Phantom<T> {}
+impl Trait for A { type Output = u8 }
+impl Trait for Container<A> { type Output = core::Option<u256> }
+struct Wrapper<T: Trait> { value: T::Output }
+struct R<F: * -> *, T: Trait> {
+    next: *Phantom<R<F, Container<A>>>,
+    value: F<T>,
+}
+const K: TypeKind uses (Reflect) = kind_of(R<Wrapper, A>)
+"#,
+        );
+    }
+
+    #[test]
+    fn reflect_nested_relay_records_higher_kinded_projection_after_finite_structural_growth() {
+        assert_projection_ingot_evidence(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct A {}
+struct Container<T> { pub inner: T }
+struct Phantom<T> {}
+impl Trait for A { type Output = u8 }
+impl Trait for Container<A> { type Output = core::Option<u256> }
+struct Wrapper<T: Trait> { value: T::Output }
+struct Relay<F: * -> *, T> { value: F<T> }
+struct R<F: * -> *, T: Trait> {
+    next: *Phantom<R<F, Container<A>>>,
+    value: F<T>,
+}
+const K: TypeKind uses (Reflect) = kind_of(R<Relay<Wrapper>, A>)
+"#,
+        );
+    }
+
+    #[test]
+    fn reflect_limits_structural_growth_with_projected_sibling() {
+        assert_reflection_budget(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct A {}
+struct Container<T> { pub inner: T }
+struct Phantom<T> {}
+impl Trait for A { type Output = u8 }
+impl<T> Trait for Container<T> { type Output = core::Option<u256> }
+struct R<T: Trait> {
+    next: *Phantom<R<Container<T>>>,
+    value: T::Output,
+}
+const K: TypeKind uses (Reflect) = kind_of(R<A>)
+"#,
+            1_000_000,
+            false,
+        );
+    }
+
+    #[test]
+    fn reflect_limits_unbounded_projection_growth() {
+        let source = r#"trait Trait { type Output }
+struct Container<T> { pub inner: T }
+struct Wrapper<T: Trait> { pub value: T::Output }
+impl<T> Trait for Container<T> { type Output = Wrapper<Container<Container<T>>> }
+"#;
+        assert_projection_growth_limited(source);
+    }
+
+    #[test]
+    fn reflect_limits_mutually_recursive_projection_growth() {
+        use std::fmt::Write;
+
+        let mut source = String::from(
+            r#"trait Trait { type Output }
+struct Container<T> { pub inner: T }
+struct Wrapper<T: Trait> { pub value: T::Output }
+impl<T> Trait for Container<T> { type Output = A0<Container<Container<T>>> }
+"#,
+        );
+        for i in 0..15 {
+            writeln!(source, "struct A{i}<T: Trait> {{ next: A{}<T> }}", i + 1).unwrap();
+        }
+        source.push_str("struct A15<T: Trait> { next: Wrapper<T> }\n");
+        REFLECTION_VISITS.set(0);
+        assert_projection_growth_limited(&source);
+        // A per-definition limit would allow thousands of expansions.
+        assert!(REFLECTION_VISITS.get() < 2000);
+    }
+
+    fn assert_projection_growth_limited(source: &str) {
+        use crate::analysis::ty::adt_def::AdtRef;
+
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("reflect_projection_evidence.fe".into(), source);
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+
+        // The compile-time-only scan exhausts its budget before this type
+        // can reach kind_of as a Type value. Exercise the evidence walk directly.
+        let structs = module.all_structs(&db);
+        let [container, wrapper] =
+            [structs[0], structs[1]].map(|item| TyId::adt(&db, AdtRef::Struct(item).as_adt(&db)));
+        let ty = TyId::app(&db, wrapper, TyId::app(&db, container, TyId::u8(&db)));
+        let mut machine = CtfeMachine::new(
+            &db,
+            CtfeConfig {
+                profile: EvalProfile::Reflect,
+                ..CtfeConfig::default()
+            },
+        );
+        let result = machine.record_reflected_ty(ty, SemOrigin::Synthetic);
+        assert!(
+            matches!(
+                result,
+                Err(EvalStop::Failed(EvalFailure::Ctfe(
+                    CtfeError::StepLimitExceeded { .. }
+                )))
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn reflect_long_finite_chain() {
+        use std::fmt::Write;
+        let mut source = String::from("use core::reflect::{Reflect, TypeKind, kind_of}\n");
+        for i in 0..299 {
+            writeln!(source, "struct W{i} {{ next: W{} }}", i + 1).unwrap();
+        }
+        source.push_str("struct W299 { value: core::Option<u8> }\nconst K: TypeKind uses (Reflect) = kind_of(W0)\n");
+        assert_projection_ingot_evidence(&source);
+    }
+
+    #[test]
+    fn reflect_records_fifty_projected_wrappers() {
+        use std::fmt::Write;
+        let mut source = String::from(
+            r#"use core::reflect::{Reflect, TypeKind, kind_of}
+trait Trait { type Output }
+struct Wrapper<T: Trait> { pub value: T::Output }
+struct A0 {}
+"#,
+        );
+        for i in 0..49 {
+            writeln!(
+                source,
+                "struct A{next} {{}}
+impl Trait for A{i} {{ type Output = Wrapper<A{next}> }}",
+                next = i + 1
+            )
+            .unwrap();
+        }
+        source.push_str(
+            "impl Trait for A49 { type Output = core::Option<u256> }
+const K: TypeKind uses (Reflect) = kind_of(Wrapper<A0>)
+",
+        );
+        assert_projection_ingot_evidence(&source);
+    }
+
+    fn assert_projection_ingot_evidence(source: &str) {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("reflect_projection_evidence.fe".into(), source);
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let const_ = module
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                crate::hir_def::ItemKind::Const(c) => Some(c),
+                _ => None,
+            })
+            .expect("expected K const item");
+        let report = eval_body_owner_const_with_evidence(
+            &db,
+            BodyOwner::Const(const_),
+            GenericSubst::none(&db),
+            EvalProfile::Reflect,
+        );
+        assert!(
+            matches!(report.outcome, EvalOutcome::Ready(_)),
+            "expected Ready outcome, got {:?}",
+            report.outcome
+        );
+        assert!(
+            report
+                .evidence
+                .reflected_ingots
+                .contains(&module.ingot(&db)),
+            "expected local defining ingot in reflection evidence"
+        );
+        assert!(
+            report
+                .evidence
+                .reflected_ingots
+                .iter()
+                .any(|ingot| ingot.kind(&db) == common::ingot::IngotKind::Core),
+            "expected projected type defining ingot (core) in reflection evidence"
         );
     }
 
@@ -7966,9 +9574,14 @@ mod tests {
             generic_args: Vec::new(),
             args: vec![TypeEvalArg::Type(var_ty)],
         };
+        let assumptions = PredicateListId::empty_list(&db);
+        let scope = func.scope();
         let pure_eval = TypeEvalId::new(&db, data.clone(), Kind::Star, EvalProfile::PureType);
-        assert_eq!(eval_type_eval(&db, pure_eval), Some(var_ty));
+        assert_eq!(
+            eval_type_eval(&db, pure_eval, scope, assumptions),
+            Some(var_ty)
+        );
         let reflect_eval = TypeEvalId::new(&db, data, Kind::Star, EvalProfile::Reflect);
-        assert_eq!(eval_type_eval(&db, reflect_eval), None);
+        assert_eq!(eval_type_eval(&db, reflect_eval, scope, assumptions), None);
     }
 }

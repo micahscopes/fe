@@ -3,7 +3,7 @@
 //! real manifest-declared `.webidl` and `.json` assets.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use tempfile::tempdir;
 
@@ -541,7 +541,7 @@ mod wasm_execution {
             ],
             0,
         );
-        let wasm_path: PathBuf = out_dir.join(format!("{name}.wasm"));
+        let wasm_path = out_dir.join(format!("{name}.wasm"));
         fs::read(&wasm_path).unwrap_or_else(|e| panic!("read {}: {e}", wasm_path.display()))
     }
 

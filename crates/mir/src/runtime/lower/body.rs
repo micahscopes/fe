@@ -8,8 +8,9 @@ use hir::analysis::{
         BinaryOp, DropFlagPoint, EvalOutcome, FailReason, FieldIndex, GeneratedCallError, Overflow,
         RuntimeSizeError, SConst, SLocalId, SStmtId, SemConstId, SemConstScalar, SemConstValue,
         SemOrigin, SemanticCalleeRef, SemanticCodeRegionRef, SemanticCodeRegionTarget,
-        SemanticConstRef, SemanticInstance, SemanticInstanceKey, SemanticLocalRole, VariantIndex,
-        core_method_callee_key, eval_const_ref, generated_callee_key,
+        SemanticConstRef, SemanticDiagnosticSpan, SemanticInstance, SemanticInstanceKey,
+        SemanticLocalRole, VariantIndex, const_eval_failure_diagnostic, core_method_callee_key,
+        eval_const_ref, generated_callee_key,
         normalized::{
             NBlockId, NDataPath, NDataProjection, NEffectArg, NExpr, NIndex, NOperand, NPlace,
             NPlaceBase, NRootKind, NStatement, NStatementId, NStatementKind, NSuccessor,
@@ -18,6 +19,7 @@ use hir::analysis::{
         panic_payload_revert_key, reify_runtime_const_for_ty, runtime_size_bytes, sem_const_ty,
     },
     ty::{
+        adt_def::RuntimeShape,
         const_expr::ConstExpr,
         const_ty::ConstTyData,
         corelib::{
@@ -100,6 +102,7 @@ use super::{
 };
 
 mod drops;
+pub use drops::runtime_needs_drop;
 
 pub fn lower_to_rmir<'db>(
     db: &'db dyn MirDb,
@@ -119,11 +122,20 @@ pub fn lower_to_rmir<'db>(
         .chain(normalized_body.normalized.roots.iter().map(|root| root.ty))
         .chain(normalized_body.locals.iter().map(|local| local.ty))
     {
-        if ty.contains_compile_time_only(db) {
-            return Err(LowerError::Unsupported(format!(
-                "compile-time-only type `{}` cannot be lowered to runtime code",
-                ty.pretty_print(db)
-            )));
+        match ty.runtime_shape(db, semantic.assumptions(db)) {
+            RuntimeShape::Representable => {}
+            RuntimeShape::CompileTimeOnly => {
+                return Err(LowerError::Unsupported(format!(
+                    "compile-time-only type `{}` cannot be lowered to runtime code",
+                    ty.pretty_print(db)
+                )));
+            }
+            RuntimeShape::LimitExceeded => {
+                return Err(LowerError::Unsupported(format!(
+                    "runtime shape traversal limit exceeded for `{}`",
+                    ty.pretty_print(db)
+                )));
+            }
         }
         validate_runtime_array_extents_in_env(db, type_env, ty)?;
     }
@@ -230,9 +242,20 @@ pub(super) fn check_runtime_body_supported<'db>(
                         )));
                     }
                     EvalOutcome::Failed(failure) => {
+                        let site = SemanticDiagnosticSpan::Origin {
+                            owner: key.owner(db),
+                            origin: cref.origin(db),
+                        };
+                        if let Some(diag) = const_eval_failure_diagnostic(
+                            db,
+                            cref.instance(db).owner(db),
+                            failure.clone(),
+                            Some(site),
+                        ) {
+                            return Err(LowerError::Analysis(diag));
+                        }
                         return Err(LowerError::Unsupported(format!(
-                            "semantic constant `{const_name}` referenced from {:?} failed CTFE: {failure:?}",
-                            cref.origin(db)
+                            "semantic constant `{const_name}` failed compile-time evaluation"
                         )));
                     }
                 };
@@ -4377,16 +4400,8 @@ impl<'db> RmirEmitter<'db> {
         func: Func<'db>,
         args: &[NOperand],
     ) -> Option<RLocalId> {
-        let path = match (
-            runtime_builtin_func_kind(self.db, func)?,
-            self.target() == Target::Evm,
-        ) {
-            (RuntimeBuiltinFuncKind::Keccak256, false) => "core::hash::keccak_raw",
-            (RuntimeBuiltinFuncKind::IntrinsicKeccak256, false) => "core::hash::keccak_packed",
-            (RuntimeBuiltinFuncKind::IntrinsicKeccakWords, false) => "core::hash::keccak_words",
-            (RuntimeBuiltinFuncKind::Sha256Compress, true) => "core::hash::sha256_compress_routine",
-            _ => return None,
-        };
+        let path = runtime_builtin_func_kind(self.db, func)?
+            .hash_routine_path(self.target() == Target::Evm)?;
         let routine = resolve_lib_func_path(self.db, func.scope(), path)
             .unwrap_or_else(|| panic!("missing {path}"));
         let env = RuntimeTypeEnv::for_semantic(self.db, semantic);
@@ -5679,6 +5694,26 @@ impl<'db> RmirEmitter<'db> {
             },
         );
         let addr = self.coerce_value(bb, addr, &word_class());
+        // A clear of more words than this loops. The loop is smaller than one
+        // store per word from about five words on, but costs about 30 gas
+        // more per word, so narrower clears keep the stores.
+        const UNROLLED_WORDS: u64 = 16;
+        if size > UNROLLED_WORDS {
+            let len = self.alloc_word_const(bb, size);
+            let done = self.alloc_runtime_temp(TyId::unit(self.db), RuntimeCarrier::Erased);
+            self.push_stmt(
+                bb,
+                RStmt::Assign {
+                    dst: done,
+                    expr: RExpr::Builtin(RuntimeBuiltin::ZeroState {
+                        space,
+                        slot: addr,
+                        len,
+                    }),
+                },
+            );
+            return;
+        }
         let word_ref =
             provider_class_for_target_in_env(self.db, self.env, Some(TyId::u256(self.db)), space);
         let zero = self.alloc_word_const(bb, 0);

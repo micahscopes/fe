@@ -153,3 +153,99 @@ fn fail_ty() -> Type {
 }
 
 type BadLeaf = Leaf<fail_ty()>
+
+fn convert<const B: bool>(
+    _ x: own match (B, true) { (true, _) => u256, _ => u64 }
+) -> match (B, true) { (false, _) => u256, _ => u64 } {
+    x
+}
+
+fn different_projection<const B: bool>(
+    _ x: own if B && FLAGS.a { u256 } else { u64 }
+) -> if B && FLAGS.b { u256 } else { u64 } {
+    x
+}
+
+fn different_reference<const B: bool>(
+    _ x: own match (B, true) { (a, b) => if a { u256 } else { u64 } }
+) -> match (B, true) { (a, b) => if b { u256 } else { u64 } } {
+    x
+}
+
+enum Choice {
+    Left,
+    Right
+}
+
+fn different_variant<const B: bool>(
+    _ x: own match (B, Choice::Left) { (true, Choice::Left) => u256, _ => u64 }
+) -> match (B, Choice::Left) { (true, Choice::Right) => u256, _ => u64 } {
+    x
+}
+
+mod first {
+    pub const FLAG: bool = true
+}
+
+mod second {
+    pub const FLAG: bool = false
+}
+
+fn different_const<const B: bool>(
+    _ x: own match B { first::FLAG => u256, _ => u64 }
+) -> match B { second::FLAG => u256, _ => u64 } {
+    x
+}
+
+enum Payload {
+    Left(bool),
+    Right(bool)
+}
+
+struct Flags {
+    a: bool,
+    b: bool
+}
+
+const fn flags() -> Flags {
+    Flags { a: true, b: false }
+}
+
+fn different_payload<const B: bool>(
+    _ x: own match (B, Payload::Left(true)) { (true, Payload::Left(true)) => u256, _ => u64 }
+) -> match (B, Payload::Left(true)) { (true, Payload::Left(false)) => u256, _ => u64 } {
+    x
+}
+
+fn different_constructor<const B: bool>(
+    _ x: own match (B, Payload::Left(true)) { (true, Payload::Left(_)) => u256, _ => u64 }
+) -> match (B, Payload::Left(true)) { (true, Payload::Right(_)) => u256, _ => u64 } {
+    x
+}
+
+fn different_field<const B: bool>(
+    _ x: own match (B, flags()) { (true, Flags { a: true, .. }) => u256, _ => u64 }
+) -> match (B, flags()) { (true, Flags { b: true, .. }) => u256, _ => u64 } {
+    x
+}
+
+fn different_field_pattern<const B: bool>(
+    _ x: own match (B, flags()) { (true, Flags { a: true, .. }) => u256, _ => u64 }
+) -> match (B, flags()) { (true, Flags { a: false, .. }) => u256, _ => u64 } {
+    x
+}
+
+const FLAGS: Flags = Flags { a: true, b: false }
+const OTHER_FLAGS: Flags = Flags { a: false, b: false }
+
+fn different_record_const<const B: bool>(
+    _ x: own match (B, FLAGS) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 }
+) -> match (B, OTHER_FLAGS) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 } {
+    x
+}
+
+fn different_inline_record<const B: bool>(
+    _ x: own match (B, Flags { a: true, b: false }) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 }
+) -> match (B, Flags { a: false, b: false }) { (true, Flags { a: flag, .. }) => if flag { u256 } else { u64 }, _ => u64 } {
+    x
+}

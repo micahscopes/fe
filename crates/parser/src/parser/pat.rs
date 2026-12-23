@@ -46,6 +46,9 @@ pub(crate) fn parse_pat_operand<S: TokenStream>(
                 Some(checkpoint),
             )?
         }
+        Some(LParen) if super::path::is_paren_type_path(parser) => {
+            parser.parse_cp(PathPatScope::default(), Some(checkpoint))?
+        }
         Some(LParen) => parser.parse_cp(TuplePatScope::default(), Some(checkpoint))?,
         Some(kind) if is_lit(kind) => parser
             .parse_cp(LitPatScope::default(), Some(checkpoint))

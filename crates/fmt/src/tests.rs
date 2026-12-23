@@ -120,3 +120,23 @@ fn test_mod_with_provider_formatting_idempotent() {
     assert!(once.contains("pub mod generated with (dep::MyGen<u256>)"));
     assert!(once.contains("mod with {"));
 }
+
+#[test]
+fn test_computed_type_path_roots_idempotent() {
+    let config = crate::Config::default();
+    let cases = [
+        "fn f() -> u32 {\n    rpow(Pair, 3)::fft(5)\n}\n",
+        "fn g() -> Pair<u256> {\n    rpow(Pair, 1)<u256>::make(1, 2)\n}\n",
+        "fn h() -> u32 {\n    (if true { A } else { B })::new()\n}\n",
+        "fn with_comments() -> u32 {\n    (\n        // c\n        if true { A } else { B }\n    )::new()\n}\n",
+    ];
+    for source in cases {
+        let first = crate::format_str(source, &config).unwrap();
+        assert!(
+            !first.contains("\n    ::"),
+            "formatter dropped computed path root! got:\n{first}"
+        );
+        let second = crate::format_str(&first, &config).unwrap();
+        assert_eq!(first, second, "formatter not idempotent on:\n{source}");
+    }
+}

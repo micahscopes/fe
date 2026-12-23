@@ -810,8 +810,8 @@ fn evm_tokens(code: &[u8]) -> Vec<String> {
     tokens
 }
 
-/// The comparisons that choose an arm: each push of one of `keys` with the
-/// four tokens after it (`PUSH4 key; DUP; LT or EQ; PUSH destination; JUMPI`),
+/// The comparisons that choose an arm: each push of one of `keys` followed by
+/// its comparison and branch (`PUSH4 key; [DUP]; LT or EQ; PUSH destination; JUMPI`),
 /// in code order. The code of the arms between the tests is not included.
 fn key_tests(tokens: &[String], keys: &[String]) -> Vec<Vec<String>> {
     let is_key = |token: &String| {
@@ -819,12 +819,33 @@ fn key_tests(tokens: &[String], keys: &[String]) -> Vec<Vec<String>> {
             .strip_prefix("PUSH4 ")
             .is_some_and(|immediate| keys.iter().any(|key| key == immediate))
     };
-    tokens
-        .iter()
-        .enumerate()
-        .filter(|(_, token)| is_key(token))
-        .map(|(at, _)| tokens[at..(at + 5).min(tokens.len())].to_vec())
-        .collect()
+    let mut tests = Vec::new();
+    for i in 0..tokens.len() {
+        if !is_key(&tokens[i]) {
+            continue;
+        }
+        if let Some(window) = tokens.get(i..i + 5)
+            && matches!(window[2].as_str(), "10" | "14")
+            && window[3] == "PUSH destination"
+            && window[4] == "57"
+        {
+            tests.push(window.to_vec());
+        } else if let Some(window) = tokens.get(i..i + 4)
+            && matches!(window[1].as_str(), "10" | "14")
+            && window[2] == "PUSH destination"
+            && window[3] == "57"
+        {
+            tests.push(window.to_vec());
+        }
+    }
+    for key in keys {
+        let push = format!("PUSH4 {key}");
+        assert!(
+            tests.iter().any(|test| test[0] == push),
+            "missing comparison for selector {key}"
+        );
+    }
+    tests
 }
 
 #[dir_test(dir: "$CARGO_MANIFEST_DIR/tests/fixtures/sonatina_ir_semantic", glob: "dispatch_match_twin.fe")]

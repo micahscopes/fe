@@ -16,11 +16,14 @@ use crate::analysis::ty::trait_resolution::{
     check_written_type_wf, constraint::collect_constraints,
 };
 use crate::analysis::ty::{
-    const_ty::ConstBodyLowering,
+    const_ty::{ConstBodyLowering, ConstTyData, LoweringContext},
     subst::substitute_complete,
     ty_def::TyFlags,
-    ty_error::{check_written_ty, has_non_visibility_written_ty_error},
-    ty_lower::{CompleteSubst, SubstError, lower_hir_ty_with_resolutions, lower_type_alias},
+    ty_error::{check_written_ty, diag_from_invalid_cause, has_non_visibility_written_ty_error},
+    ty_lower::{
+        CompleteSubst, SubstError, lower_hir_ty_with_resolutions, lower_opt_const_body,
+        lower_type_alias,
+    },
 };
 use crate::hir_def::{
     CompBinOp, GenericArg, GenericArgListId, ItemKind, UnOp, scope_graph::ScopeId,
@@ -1156,26 +1159,85 @@ fn anon_const_position_check<'db>(
     body: Body<'db>,
     expected: TyId<'db>,
 ) -> RequirementCheck<'db> {
-    use crate::analysis::ty::const_ty::{ConstBodyFailure, const_body_failure};
     let owner = BodyOwner::AnonConstBody { body, expected };
     let (diags, typed) = infer_body(db, owner);
     if diags_allow_evaluation(db, diags) {
-        return check_body_requirements(db, owner, typed);
+        // Evaluation defaults an integer literal's open type, but a copied
+        // mutable access is an error all the same.
+        let mut check = check_body_requirements(db, owner, typed);
+        check.diags.extend(
+            diags
+                .iter()
+                .filter(|diag| matches!(diag, FuncBodyDiag::Body(BodyDiag::MutAccessCopied { .. })))
+                .cloned(),
+        );
+        return check;
     }
-    // A lone path to a constant is read as that constant, not checked as a
-    // body, so its failures are reported where the constant is.
+    // The type reports a failure only if the constant lowers to an invalid
+    // one whose error renders, never one of name resolution, of a path's
+    // segments or of its generic arguments; the parser reports a parse error.
+    // A constant that lowers to a valid, evaluated one although its body
+    // failed was read without inference: a lone path as what it names, an
+    // integer expression evaluated directly, either retyped to `expected`,
+    // and the type checks what it read. Then the body's other diagnostics
+    // are the type's or false. A qualified path that names no constant is
+    // left unevaluated for its uses to check, and nothing has validated the
+    // body: then they are all the position's.
     let position = body.scope().parent(db).unwrap_or(body.scope());
-    let mut check = RequirementCheck::default();
-    if !crate::analysis::ty::ty_lower::const_body_names_a_constant(
+    let lowered = lower_opt_const_body(
         db,
-        body,
+        Partial::Present(body),
         position,
         typed.assumptions(),
-    ) && let ConstBodyFailure::AtPosition(_) = const_body_failure(db, body, diags, typed)
-    {
-        check.diags = diags.clone();
+        &LoweringContext::new(),
+    )
+    .evaluate(db, Some(expected));
+    let const_mismatch = lowered
+        .ty(db)
+        .invalid_cause(db)
+        .and_then(|cause| match cause {
+            InvalidCause::ConstTyMismatch { expected, given } => Some((expected, given)),
+            _ => None,
+        });
+    let owns_all = matches!(lowered.data(db), ConstTyData::UnEvaluated { .. })
+        || lowered.ty(db).invalid_cause(db).is_some_and(|cause| {
+            !matches!(cause, InvalidCause::ParseError)
+                && diag_from_invalid_cause(DynLazySpan::invalid(), &cause).is_none()
+        });
+    let mut skipped_const_mismatch = false;
+    let diags = diags
+        .iter()
+        .filter(|diag| {
+            if owns_all {
+                return true;
+            }
+            if let Some((m_exp, m_giv)) = const_mismatch {
+                if !skipped_const_mismatch
+                    && matches!(
+                        diag,
+                        FuncBodyDiag::Body(BodyDiag::TypeMismatch { expected: e, given: g, .. })
+                            if *e == m_exp && *g == m_giv
+                    )
+                {
+                    skipped_const_mismatch = true;
+                    return false;
+                }
+                return true;
+            }
+            matches!(
+                diag,
+                FuncBodyDiag::NameRes(_) | FuncBodyDiag::Ty(TyDiagCollection::PathRes(_))
+            ) || matches!(
+                diag,
+                FuncBodyDiag::Body(BodyDiag::TypeMismatch { expected: e, .. }) if *e != expected
+            )
+        })
+        .cloned()
+        .collect();
+    RequirementCheck {
+        diags,
+        ..RequirementCheck::default()
     }
-    check
 }
 
 /// The anonymous constants written directly in `path`'s segments, such as
@@ -1435,7 +1497,15 @@ fn expression_const_bodies<'db>(
                 }
             }
             Expr::MethodCall(receiver, Partial::Present(name), _, _) => {
-                let receiver_ty = typed.expr_ty(db, *receiver);
+                let mut receiver_ty = typed.expr_ty(db, *receiver);
+                if receiver_ty.contains_type_eval(db) {
+                    receiver_ty = crate::analysis::ty::normalize::normalize_ty(
+                        db,
+                        receiver_ty,
+                        body.scope(),
+                        typed.assumptions(),
+                    );
+                }
                 if receiver_ty.has_invalid(db) {
                     return None;
                 }
@@ -1691,6 +1761,80 @@ pub(super) struct TypeRequirementFailure<'db> {
     failure: RequirementFailure<'db>,
 }
 
+pub(crate) fn instantiate_constructed_alias<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: &crate::analysis::ty::ty_lower::TyAlias<'db>,
+    enclosing: Option<&crate::analysis::ty::ty_lower::CompleteSubst<'db>>,
+    args: &[TyId<'db>],
+    scope: ScopeId<'db>,
+    premise_scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> Option<(TyId<'db>, Vec<TyId<'db>>)> {
+    if args.len() > alias.param_set.explicit_param_count(db) {
+        return None;
+    }
+    use crate::analysis::ty::generic_defaults::DefaultApplication;
+
+    let owner = alias.alias.into();
+    let mut ty = alias.alias_to(db).instantiate_identity();
+    let mut forms = alias.formed_types(db).to_vec();
+    let mut bounds = collect_constraints(db, owner).instantiate_identity();
+    // Like the RHS, erased default operands must see the enclosing
+    // substitution before the alias arguments are inserted.
+    use crate::analysis::ty::generic_defaults::{GenericDefault, generic_default};
+    for index in args.len()..alias.param_set.explicit_param_count(db) {
+        if let Some(GenericDefault::Type { formed_types, .. }) =
+            generic_default(db, owner, index).as_ref().ok()?
+        {
+            forms.extend(formed_types.clone().instantiate_identity());
+        }
+    }
+    let lowering = LoweringContext::new();
+    let application = if let Some(enclosing) = enclosing {
+        // These templates still contain the alias's own parameters. The
+        // enclosing substitution must never see the caller's operands.
+        ty = substitute_complete(db, ty, enclosing).ok()?;
+        forms = substitute_complete(db, forms, enclosing).ok()?;
+        bounds = substitute_complete(db, bounds, enclosing).ok()?;
+        DefaultApplication::ConstructedAlias(enclosing)
+    } else {
+        DefaultApplication::StructuralMetadata(&lowering)
+    };
+    let args = alias
+        .param_set
+        .complete_args(db, &[], args, application)
+        .ok()?;
+    let subst = CompleteSubst::for_owner(db, owner, args).ok()?;
+    let ty = substitute_complete(db, ty, &subst).ok()?;
+    let forms = substitute_complete(db, forms, &subst).ok()?;
+    let bounds = substitute_complete(db, bounds, &subst).ok()?;
+    let args = subst.values();
+    let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+    (check_goals_wf(db, cx, bounds.list(db)).is_wf()
+        // A computed default can itself fault even if the RHS erases it
+        // and none of its nested forms have requirements.
+        && args.iter().all(|&arg| {
+            use crate::analysis::ty::ty_error::{demanded_ground_const_cause, first_invalid_ty_cause};
+            let arg = normalize_ty(db, arg, scope, assumptions);
+            first_invalid_ty_cause(db, arg).is_none()
+                && demanded_ground_const_cause(db, arg).is_none()
+                && constructed_type_is_valid(db, arg, scope, premise_scope, assumptions)
+        }))
+    .then_some((ty, forms))
+}
+
+pub(crate) fn constructed_type_is_valid<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    scope: ScopeId<'db>,
+    premise_scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> bool {
+    let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+    check_ty_wf(db, solve_cx, ty).is_wf()
+        && check_type_requirements(db, ty, premise_scope, &FxHashSet::default()).is_none()
+}
+
 /// Returns the first unmet requirement in `ty`. Failures of the
 /// applications in `reported` were already reported where those types
 /// entered, so the search continues past them.
@@ -1700,9 +1844,22 @@ fn check_type_requirements<'db>(
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
 ) -> Option<TypeRequirementFailure<'db>> {
+    check_type_requirements_inner(db, ty, scope, reported, &mut FxHashSet::default())
+}
+
+fn check_type_requirements_inner<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    scope: ScopeId<'db>,
+    reported: &FxHashSet<TyId<'db>>,
+    seen: &mut FxHashSet<TyId<'db>>,
+) -> Option<TypeRequirementFailure<'db>> {
+    if !seen.insert(ty) {
+        return None;
+    }
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
-        if let Some(failure) = check_type_requirements(db, arg, scope, reported) {
+        if let Some(failure) = check_type_requirements_inner(db, arg, scope, reported, seen) {
             return Some(failure);
         }
     }
@@ -2234,7 +2391,10 @@ fn collect_written<'db>(
                 for segment in
                     std::iter::successors(Some(path), |path| path.parent(db)).filter(|segment| {
                         segment.parent(db).is_some_and(|parent| {
-                            matches!(parent.kind(db), PathKind::QualifiedType { .. })
+                            matches!(
+                                parent.kind(db),
+                                PathKind::QualifiedType { .. } | PathKind::Type(_)
+                            )
                         })
                     })
                 {
@@ -2972,4 +3132,38 @@ fn written_const_args<'db>(
         }
         _ => Vec::new(),
     }
+}
+
+#[test]
+fn recursive_call_preserves_swapped_alias_operand() {
+    let mut db = crate::test_db::HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "swap.fe".into(),
+        "fn swap<T, U>(_ t: Type, _ done: bool) -> Type {
+            type Pair<X, Y = (U, X)> = (T, X, Y)
+            if done { Pair<t> } else { swap<U, T>(U, true) }
+        }",
+    );
+    let (module, _) = db.top_mod(file);
+    let func = module.all_funcs(&db)[0];
+    let &[t, u] = collect_generic_params(&db, func.into()).params(&db) else {
+        panic!()
+    };
+    let alias = lower_type_alias(&db, module.all_type_aliases(&db)[0]);
+    let swapped = CompleteSubst::for_owner(&db, func.into(), vec![u, t]).unwrap();
+    // In the recursive call, the callee's T has already evaluated to U.
+    let actual = instantiate_constructed_alias(
+        &db,
+        alias,
+        Some(&swapped),
+        &[u],
+        func.scope(),
+        func.scope(),
+        PredicateListId::empty_list(&db),
+    );
+    let default = TyId::tuple_with_elems(&db, &[t, u]);
+    assert_eq!(
+        actual.map(|(ty, _)| ty),
+        Some(TyId::tuple_with_elems(&db, &[u, u, default]))
+    );
 }

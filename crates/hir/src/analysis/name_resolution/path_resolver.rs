@@ -38,11 +38,12 @@ use crate::analysis::{
         fold::TyFoldable as _,
         generic_defaults::{DefaultApplication, visit_trait_default_types},
         method_table::{MethodProbe, probe_method},
-        normalize::normalize_ty,
+        normalize::{normalize_from_assumptions, normalize_ty},
+        scratch::MaterializedCx,
         trait_def::{
             AssocBinding, ImplementorId, ImplementorOrigin, TraitInstId,
             impls_for_ty_with_satisfied_constraints,
-            impls_for_ty_with_satisfied_constraints_reporting,
+            impls_for_ty_with_satisfied_constraints_reporting, resolve_trait_impl_instance,
         },
         trait_lower::{
             TraitRefLowerError, complete_candidate_impl_assoc_ty, complete_impl_assoc_ty,
@@ -50,13 +51,15 @@ use crate::analysis::{
             lower_trait_ref_impl_with_minter, lower_trait_ref_with_minter,
         },
         trait_resolution::{
-            GoalSatisfiability, PredicateListId, TraitSolveCx, constraint::collect_constraints,
+            GoalSatisfiability, PredicateListId, Selection, TraitSolveCx,
+            assoc_type_implied_supertrait_bounds, constraint::collect_constraints,
             explicit_trait_ref_arg_count, is_goal_satisfiable,
         },
         ty_def::{
-            ArgumentFailureOrigin, InvalidCause, Kind, ShapeMode, TyBase, TyData, TyFlags, TyId,
+            ArgumentFailureOrigin, AssocTy, InvalidCause, Kind, ShapeMode, TyBase, TyData, TyFlags,
+            TyId,
         },
-        ty_error::emit_invalid_ty_error,
+        ty_error::{emit_invalid_ty_error, first_invalid_ty_cause},
         ty_lower::{
             TyAlias, collect_generic_params, lower_generic_arg_list,
             lower_generic_arg_list_reporting, lower_hir_ty_with_minter, lower_type_alias,
@@ -146,6 +149,10 @@ pub enum PathResErrorKind<'db> {
         applied_default: bool,
     },
 
+    /// A computed or qualified receiver type failed evaluation; report its
+    /// underlying diagnostic instead of a secondary missing-member error.
+    InvalidReceiverType(TyId<'db>),
+
     /// A path written in a type argument or associated type binding of a
     /// trait path, the `nth` that `find_written_path` visits there, names
     /// no type where it is written: `Ok` with what it names instead, `Err`
@@ -217,6 +224,9 @@ impl<'db> PathResError<'db> {
             PathResErrorKind::InvalidFamilyArg => "Invalid trait family argument".to_string(),
             PathResErrorKind::InvalidTraitArg { .. } => {
                 "Trait argument failed compile-time evaluation".to_string()
+            }
+            PathResErrorKind::InvalidReceiverType(_) => {
+                "Receiver type failed compile-time evaluation".to_string()
             }
             PathResErrorKind::Ambiguous(v) => format!("Ambiguous; {} options.", v.len()),
             PathResErrorKind::AmbiguousAssociatedType {
@@ -318,7 +328,10 @@ impl<'db> PathResError<'db> {
         let seg_span = path_span.clone().segment(failed_idx);
         let seg_path = path.segment(db, failed_idx).unwrap_or(self.failed_at);
 
-        let (span, ident) = if matches!(seg_path.kind(db), PathKind::QualifiedType { .. }) {
+        let (span, ident) = if matches!(
+            seg_path.kind(db),
+            PathKind::QualifiedType { .. } | PathKind::Type(_)
+        ) {
             (seg_span.clone().into_atom().into(), IdentId::new(db, "")) // ident is unused in this case
         } else {
             (
@@ -331,6 +344,9 @@ impl<'db> PathResError<'db> {
             PathResErrorKind::ParseError
             | PathResErrorKind::InvalidGenericArg
             | PathResErrorKind::InvalidFamilyArg => return None,
+            PathResErrorKind::InvalidReceiverType(ty) => {
+                return emit_invalid_ty_error(db, ty, seg_span.into_atom().into());
+            }
             PathResErrorKind::InvalidTraitArg {
                 arg,
                 applied_default,
@@ -485,7 +501,7 @@ impl<'db> PathResError<'db> {
                             }
                             PathKind::Ident { .. }
                             | PathKind::BoundItem { .. }
-                            | PathKind::TypeBase { .. } => ident,
+                            | PathKind::Type(_) => ident,
                         };
                         let span = trait_span.name().into();
                         PathResDiag::ExpectedTrait(span, trait_ident, res.kind_name())
@@ -515,7 +531,7 @@ impl<'db> PathResError<'db> {
                     }
                 }
                 MethodSelectionError::InvisibleInherentMethod(func) => {
-                    PathResDiag::Invisible(span, ident, func.name_span().into())
+                    PathResDiag::Invisible(span, Some(ident), func.name_span().into())
                 }
                 MethodSelectionError::InvisibleTraitMethod(traits) => {
                     PathResDiag::InvisibleAmbiguousTrait {
@@ -1789,11 +1805,11 @@ fn find_segment_written_path<'db, R>(
                     )
                 })
             }
-            PathKind::TypeBase { type_ } => find_written_path(
+            PathKind::Type(type_) => find_written_path(
                 db,
                 type_,
                 TypePosition::Type,
-                segment_span.map(|span| span.qualified_type().ty()),
+                segment_span.map(|span| span.ty()),
                 walk,
                 visit,
             ),
@@ -2109,7 +2125,7 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         return Out::finish_name_res(db, res, path, cx);
     }
 
-    if let PathKind::TypeBase { type_ } = path.kind(db) {
+    if let PathKind::Type(type_) = path.kind(db) {
         if path.parent(db).is_some() {
             return Err(PathResError::new(
                 PathResErrorKind::InvalidPathSegment(PathRes::Ty(TyId::invalid(
@@ -2468,11 +2484,52 @@ fn resolve_type_member<'db>(
         }
     }
 
+    if ty.has_invalid(db) {
+        let parent_has_args = path
+            .parent(db)
+            .is_some_and(|parent| parent.generic_args(db).is_given(db));
+        if matches!(parent_res, Some(PathRes::TyAlias(ref alias, _, ref args)) if !parent_has_args
+            && args.as_ref().is_none_or(Vec::is_empty)
+            || alias.alias_to(db).skip_binder().has_invalid(db))
+        {
+            return Err(PathResError::new(PathResErrorKind::InvalidGenericArg, path));
+        }
+        let is_computed_root = path
+            .parent(db)
+            .is_some_and(|parent| matches!(parent.kind(db), PathKind::Type(_)));
+        let is_const_fault =
+            first_invalid_ty_cause(db, ty).is_some_and(|cause| cause.const_eval_fault().is_some());
+        if is_computed_root || (is_const_fault && matches!(parent_res, Some(PathRes::TyAlias(..))))
+        {
+            return Err(PathResError::new(
+                PathResErrorKind::InvalidReceiverType(ty),
+                path.parent(db).unwrap_or(path),
+            ));
+        }
+    }
+
+    // Implementations and variants are indexed by the resulting constructor.
+    // Normalize computed receivers (`TyData::TypeEval`) for candidate discovery
+    // while retaining the written receiver `ty` for diagnostics and call checking.
+    let lookup_ty =
+        if ty.contains_type_eval(db) && lowering_cx.const_bodies() == ConstBodyLowering::Eager {
+            let normalized = normalize_ty(db, ty, scope, assumptions);
+            if normalized.has_invalid(db) {
+                return Err(PathResError::new(
+                    PathResErrorKind::InvalidReceiverType(normalized),
+                    path.parent(db).unwrap_or(path),
+                ));
+            }
+            normalized
+        } else {
+            ty
+        };
+
     // Try to resolve as an enum variant. Variants take precedence over
     // associated consts so that a const sharing a variant's name can
     // never change the meaning of `E::Variant` (the collision itself is
     // reported at the const definition).
-    if let Some(enum_) = ty.as_enum(db) {
+    if let Some(enum_) = lookup_ty.as_enum(db) {
         // We need to use the concrete enum scope instead of
         // parent_scope to resolve the variants in all cases,
         // eg when parent is `Self`
@@ -2484,7 +2541,7 @@ fn resolve_type_member<'db>(
             // Generic arguments belong on the enum (`E<T>::V`).
             reject_generic_args(db, path)?;
             return Ok(PathRes::EnumVariant(ResolvedVariant {
-                ty,
+                ty: lookup_ty,
                 variant: var,
                 path,
             }));
@@ -2496,19 +2553,37 @@ fn resolve_type_member<'db>(
         // Inherent impl consts take precedence over trait impl consts.
         // Conflicting inherent impls are rejected at their definition,
         // so resolve to the first applicable impl here.
-        if let Some(impl_) = select_inherent_const_candidate(db, ty, ident, scope, assumptions) {
+        if let Some(impl_) =
+            select_inherent_const_candidate(db, lookup_ty, ident, scope, assumptions)
+        {
             *decided_by_value = true;
             reject_generic_args(db, path)?;
-            return Ok(PathRes::InherentConst(ty, impl_, ident));
+            return Ok(PathRes::InherentConst(lookup_ty, impl_, ident));
         }
 
         // Probe impls across both the call-site scope and the receiver type's ingot so
         // `OtherIngotType::CONST` and `ExternalType::LOCAL_TRAIT_CONST` both resolve.
-        match select_assoc_const_candidate(db, ty, ident, scope, assumptions) {
+        match select_assoc_const_candidate(db, lookup_ty, ident, scope, assumptions) {
             AssocConstSelection::Found(inst) => {
                 *decided_by_value = true;
                 reject_generic_args(db, path)?;
-                return Ok(PathRes::TraitConst(ty, inst, ident));
+                // Keep the projection as Self when its constructor owns the
+                // constant. Downstream checks substitute this receiver into inst.
+                let base_ty = ty.base_ty(db);
+                let receiver = if matches!(base_ty.data(db), TyData::AssocTy(_))
+                    && (inst.self_ty(db) == base_ty
+                        || inst.self_ty(db)
+                            == normalize_from_assumptions(
+                                db,
+                                base_ty,
+                                scope,
+                                assumptions.extend_all_bounds(db),
+                            )) {
+                    inst.self_ty(db)
+                } else {
+                    ty
+                };
+                return Ok(PathRes::TraitConst(receiver, inst, ident));
             }
             AssocConstSelection::Ambiguous(traits) => {
                 *decided_by_value = true;
@@ -2530,7 +2605,7 @@ fn resolve_type_member<'db>(
     if is_tail && resolve_tail_as_value && lowering_cx.const_bodies() == ConstBodyLowering::Eager {
         // Select from the call-site scope, as for associated consts, so impls
         // in the caller's ingot are found for a type from another ingot.
-        let receiver_ty = Canonicalized::new(db, ty);
+        let receiver_ty = Canonicalized::new(db, lookup_ty);
         match select_method_candidate(db, &receiver_ty, ident, scope, assumptions, None) {
             Ok(cand) => {
                 *decided_by_value = true;
@@ -2587,7 +2662,7 @@ fn resolve_type_member<'db>(
     let assoc_tys = match find_associated_type_in_mode(
         db,
         scope,
-        Canonicalized::new(db, ty),
+        Canonicalized::new(db, lookup_ty),
         ident,
         assumptions,
         lowering_cx.const_bodies(),
@@ -2622,7 +2697,7 @@ fn resolve_type_member<'db>(
     // like `T::IntoIter::Item` into `T::Item`.
     let seg_args =
         lower_generic_arg_list(db, path.generic_args(db), scope, assumptions, lowering_cx);
-    let evidence = assoc_ty_candidate_evidence(db, ty, assumptions);
+    let evidence = assoc_ty_candidate_evidence(db, lookup_ty, assumptions);
     let mut dedup: IndexMap<TyId<'db>, AssociatedTypeCandidate<'db>> = IndexMap::new();
     let record_operands = lowering_cx.records_const_dependencies();
     for (inst, ty_candidate) in assoc_tys.iter().copied() {
@@ -3014,6 +3089,31 @@ fn inherent_impl_self_types_unify<'db>(
     table.unify(a_self, b_self).is_ok()
 }
 
+fn assoc_ty_owner_holds_by_assumption<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    assoc_ty: &AssocTy<'db>,
+) -> Option<PredicateListId<'db>> {
+    let mut solve_assumptions = assumptions;
+    let mut item = Some(scope.item());
+    while let Some(current) = item {
+        if let ItemKind::Trait(trait_) = current {
+            let pred = trait_self_predicate(db, trait_);
+            solve_assumptions = solve_assumptions.merge(db, PredicateListId::new(db, vec![pred]));
+            break;
+        }
+        item = current.scope().parent_item(db);
+    }
+    let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(solve_assumptions);
+    matches!(
+        resolve_trait_impl_instance(db, solve_cx, assoc_ty.trait_.as_predicate(db)),
+        Selection::Unique(resolved)
+            if matches!(resolved.selected().origin(db), ImplementorOrigin::Assumption)
+    )
+    .then(|| solve_assumptions.extend_all_bounds(db))
+}
+
 fn select_assoc_const_candidate<'db>(
     db: &'db dyn HirAnalysisDb,
     receiver_ty: TyId<'db>,
@@ -3037,18 +3137,25 @@ fn select_assoc_const_candidate<'db>(
     // In that case, rely on in-scope bounds (`assumptions`) to provide
     // candidates. The list is elaborated so constants inherited through
     // transitive super-trait bounds are visible.
-    let receiver_is_ty_param = matches!(
-        receiver_ty.base_ty(db).data(db),
+    let (base_ty, _) = receiver_ty.decompose_ty_app(db);
+    let base = base_ty.data(db);
+    let bounds_only = matches!(
+        base,
         TyData::TyParam(_) | TyData::AssocTy(_) | TyData::QualifiedTy(_)
     );
-    if receiver_is_ty_param {
+    if bounds_only || matches!(base, TyData::TypeEval(_)) {
         let assumptions = assumptions.extend_all_bounds(db);
         let mut matches: IndexSet<TraitInstId<'db>> = IndexSet::default();
         let receiver = Canonicalized::new(db, receiver_ty);
         receiver.with_materialized(db, |cx| {
-            let receiver = cx.query();
-            for &pred in assumptions.list(db) {
+            let match_bound = |cx: &mut MaterializedCx<'_, 'db, TyId<'db>>,
+                               normalized: Option<TyId<'db>>,
+                               pred: TraitInstId<'db>| {
                 let snapshot = cx.snapshot();
+                let receiver = match normalized {
+                    Some(ty) => cx.materialize(ty),
+                    None => cx.query(),
+                };
                 // A `*`-kinded receiver needs a fully applied bound `Self`; a
                 // container-kinded one is compared as the bound states it.
                 let self_ty = if receiver.is_star_kind(db) {
@@ -3058,45 +3165,89 @@ fn select_assoc_const_candidate<'db>(
                 };
 
                 let pred = cx.materialize(pred);
-                if cx.unify::<TyId<'db>>(receiver, self_ty).is_ok()
+                let candidate = if cx.unify::<TyId<'db>>(receiver, self_ty).is_ok()
                     && let Some(pred) = cx.try_extract::<TraitInstId<'db>>(pred)
                     && pred.def(db).const_(db, name).is_some()
                 {
                     // Constants inherited through super-trait bounds are
                     // covered by the elaborated assumption list.
-                    matches.insert(pred);
-                }
+                    Some(normalize_from_assumptions(db, pred, scope, assumptions))
+                } else {
+                    None
+                };
 
                 cx.rollback_to(snapshot);
-            }
+                candidate
+            };
+            matches.extend(
+                assumptions
+                    .list(db)
+                    .iter()
+                    .filter_map(|&pred| match_bound(cx, None, pred)),
+            );
 
-            if let TyData::AssocTy(assoc_ty) = receiver_ty.data(db) {
+            // Applied projections must match the full receiver, just like explicit bounds.
+            let recover = |cx: &mut MaterializedCx<'_, 'db, TyId<'db>>, bound, evidence| {
+                if receiver_ty == base_ty {
+                    Some(bound)
+                } else {
+                    let normalized = normalize_from_assumptions(db, receiver_ty, scope, evidence);
+                    match_bound(cx, Some(normalized), bound)
+                }
+            };
+            if let TyData::AssocTy(assoc_ty) = base_ty.data(db) {
                 let trait_ = assoc_ty.trait_.def(db);
                 let assoc_name = assoc_ty.name;
                 if let Some(decl) = trait_.assoc_ty(db, assoc_name) {
-                    // Bounds on the associated type are interpreted in the
-                    // owner trait's `Self` context, not the projected subject.
-                    let owner_self = cx.materialize(assoc_ty.trait_.self_ty(db));
+                    let formal_trait =
+                        TraitInstId::new_simple(db, trait_, trait_.params(db).to_vec());
+                    let formal_assoc_ty =
+                        cx.materialize(TyId::assoc_ty(db, formal_trait.trait_ref(db), assoc_name));
+                    let formal_self = cx.materialize(formal_trait.self_ty(db));
+                    let decl_scope = trait_.scope();
+                    let decl_assumptions =
+                        collect_constraints(db, trait_.into()).instantiate_identity();
                     for bound in &decl.bounds {
                         if let TypeBound::Trait(trait_ref, _) = *bound
                             && let Ok(inst) = cx.lower_trait_ref(
-                                receiver,
+                                formal_assoc_ty,
                                 trait_ref,
-                                scope,
-                                assumptions,
-                                Some(owner_self),
+                                decl_scope,
+                                decl_assumptions,
+                                Some(formal_self),
                             )
                             && let Some(inst) = cx.try_extract::<TraitInstId<'db>>(inst)
                         {
-                            if inst.def(db).const_(db, name).is_some() {
-                                matches.insert(inst);
-                            }
-
-                            for super_trait in inst.def(db).super_traits(db) {
-                                let super_inst = super_trait.instantiate(db, inst.args(db));
-                                if super_inst.def(db).const_(db, name).is_some() {
-                                    matches.insert(super_inst);
+                            let inst = Binder::bind(trait_.into(), inst)
+                                .instantiate(db, assoc_ty.trait_.args(db));
+                            for &bound_inst in PredicateListId::new(db, vec![inst])
+                                .extend_supertraits_only(db)
+                                .list(db)
+                            {
+                                let bound_inst =
+                                    normalize_from_assumptions(db, bound_inst, scope, assumptions);
+                                if bound_inst.def(db).const_(db, name).is_some() {
+                                    matches.extend(recover(cx, bound_inst, assumptions));
                                 }
+                            }
+                        }
+                    }
+                    if let Some(norm_assumptions) =
+                        assoc_ty_owner_holds_by_assumption(db, scope, assumptions, assoc_ty)
+                    {
+                        let normalized_base =
+                            normalize_from_assumptions(db, base_ty, scope, norm_assumptions);
+                        for &bound in
+                            assoc_type_implied_supertrait_bounds(db, trait_, assoc_name).list(db)
+                        {
+                            let bound_inst = Binder::bind(trait_.into(), bound)
+                                .instantiate(db, assoc_ty.trait_.args(db));
+                            let bound_inst =
+                                normalize_from_assumptions(db, bound_inst, scope, norm_assumptions);
+                            if bound_inst.self_ty(db) == normalized_base
+                                && bound_inst.def(db).const_(db, name).is_some()
+                            {
+                                matches.extend(recover(cx, bound_inst, norm_assumptions));
                             }
                         }
                     }
@@ -3104,11 +3255,14 @@ fn select_assoc_const_candidate<'db>(
             }
         });
 
-        return match matches.len() {
-            0 => AssocConstSelection::NotFound,
-            1 => AssocConstSelection::Found(*matches.iter().next().unwrap()),
-            _ => AssocConstSelection::Ambiguous(matches.into_iter().collect()),
-        };
+        // A neutral computation can still match a blanket impl.
+        if bounds_only || !matches.is_empty() {
+            return match matches.len() {
+                0 => AssocConstSelection::NotFound,
+                1 => AssocConstSelection::Found(*matches.iter().next().unwrap()),
+                _ => AssocConstSelection::Ambiguous(matches.into_iter().collect()),
+            };
+        }
     }
 
     let receiver = Canonicalized::new(db, receiver_ty);
@@ -3184,11 +3338,8 @@ fn visible_trait_candidates<'db, T>(
     inst: impl Fn(&T) -> TraitInstId<'db>,
 ) -> Vec<T> {
     visible_candidates(candidates, || {
-        let available = traits_available_for_selection(
-            db,
-            scope,
-            assumptions.list(db).iter().map(|pred| pred.def(db)),
-        );
+        let available =
+            traits_available_for_selection(db, scope, assumptions.implied_trait_defs(db));
         move |candidate: &T| {
             let inst = inst(candidate);
             enclosing.contains(&inst) || available.contains(&inst.def(db))
@@ -3366,15 +3517,19 @@ fn find_associated_type_in_mode<'db>(
             .filter(|&view| view != scope_view),
     ];
 
+    let is_param = matches!(original_ty.data(db), TyData::TyParam(_));
+    let is_computed = matches!(original_ty.base_ty(db).data(db), TyData::TypeEval(_));
+    let mut search_impls = !is_param;
+
     ty.with_materialized(db, |cx| -> Result<(), FindAssociatedTypeError> {
         let lhs_ty = cx.query();
 
-        // Only consult explicit bounds for type-parameter receivers; concrete
+        // Parameters and neutral computations use explicit bounds. Concrete
         // receivers get their candidates from impl lookup to avoid spurious
         // ambiguity between bounds and implementations. The parameters in
         // these bounds are the ones in scope, so they are matched as they
         // are: freshening them would let a bound on `T` match `U` or `Self`.
-        if let TyData::TyParam(_) = original_ty.data(db) {
+        if is_param || is_computed {
             for &trait_inst in assumptions.list(db) {
                 let snapshot = cx.snapshot();
                 let pred_self_ty = cx.materialize(trait_inst.self_ty(db));
@@ -3392,11 +3547,13 @@ fn find_associated_type_in_mode<'db>(
                 }
                 cx.rollback_to(snapshot);
             }
+            // Prefer matching bounds over blanket impls for neutral computations.
+            search_impls = is_computed && candidates.is_empty();
         }
 
         // Search both the call-site ingot and the receiver's ingot so local
         // traits on external types and external traits on local types are both visible.
-        if !matches!(original_ty.data(db), TyData::TyParam(_)) {
+        if search_impls {
             for view in search_views.into_iter().flatten() {
                 for impl_ in impls_for_ty_with_satisfied_constraints_reporting(
                     db,
@@ -3447,13 +3604,12 @@ fn find_associated_type_in_mode<'db>(
                 if cx
                     .unify::<TyId<'db>>(lhs_ty, trait_inst.self_ty(db))
                     .is_ok()
-                    && let Some(assoc_ty) = trait_inst.project_assoc_ty(db, name)
-                    && let (Some(inst), Some(assoc_ty)) = (
-                        cx.try_extract::<TraitInstId<'db>>(trait_inst),
-                        cx.try_extract::<TyId<'db>>(assoc_ty),
-                    )
+                    && let Some(inst) = cx.try_extract::<TraitInstId<'db>>(trait_inst)
                 {
-                    candidates.push((inst, assoc_ty));
+                    let inst = normalize_from_assumptions(db, inst, scope, assumptions);
+                    if let Some(assoc_ty) = inst.project_assoc_ty(db, name) {
+                        candidates.push((inst, assoc_ty));
+                    }
                 }
                 cx.rollback_to(snapshot);
             }
@@ -3461,20 +3617,28 @@ fn find_associated_type_in_mode<'db>(
             let trait_ = assoc_ty.trait_.def(db);
             let assoc_name = assoc_ty.name;
             if let Some(decl) = trait_.assoc_ty(db, assoc_name) {
-                // Bounds like `type Assoc: Encode<Self>` are lowered in the
-                // owner trait's `Self` environment.
-                let owner_self = cx.materialize(assoc_ty.trait_.self_ty(db));
+                // Lower bounds in the owner trait's declaration scope so
+                // generic parameters like `X` in `type Out: Derived<X>` bind
+                // to the trait's parameters rather than caller parameters of
+                // the same name, then instantiate with `assoc_ty.trait_.args`.
+                let formal_trait = TraitInstId::new_simple(db, trait_, trait_.params(db).to_vec());
+                let formal_assoc_ty =
+                    cx.materialize(TyId::assoc_ty(db, formal_trait.trait_ref(db), assoc_name));
+                let formal_self = cx.materialize(formal_trait.self_ty(db));
+                let decl_scope = trait_.scope();
+                let decl_assumptions =
+                    collect_constraints(db, trait_.into()).instantiate_identity();
                 for bound in &decl.bounds {
                     let TypeBound::Trait(trait_ref, _) = *bound else {
                         continue;
                     };
 
                     let inst = match cx.lower_trait_ref(
-                        lhs_ty,
+                        formal_assoc_ty,
                         trait_ref,
-                        scope,
-                        assumptions,
-                        Some(owner_self),
+                        decl_scope,
+                        decl_assumptions,
+                        Some(formal_self),
                     ) {
                         Ok(inst) => inst,
                         Err(TraitRefLowerError::Cycle) => {
@@ -3488,10 +3652,42 @@ fn find_associated_type_in_mode<'db>(
                         Err(_) => continue,
                     };
 
-                    if inst.def(db).assoc_ty(db, name).is_some()
-                        && let Some(inst) = cx.try_extract::<TraitInstId<'db>>(inst)
+                    if let Some(inst) = cx.try_extract::<TraitInstId<'db>>(inst) {
+                        let inst = Binder::bind(trait_.into(), inst)
+                            .instantiate(db, assoc_ty.trait_.args(db));
+                        for &bound_inst in PredicateListId::new(db, vec![inst])
+                            .extend_supertraits_only(db)
+                            .list(db)
+                        {
+                            let bound_inst =
+                                normalize_from_assumptions(db, bound_inst, scope, assumptions);
+                            if bound_inst.def(db).assoc_ty(db, name).is_some() {
+                                candidates.push((
+                                    bound_inst,
+                                    TyId::assoc_ty(db, bound_inst.trait_ref(db), name),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(norm_assumptions) =
+                    assoc_ty_owner_holds_by_assumption(db, scope, assumptions, assoc_ty)
+                {
+                    for &bound in
+                        assoc_type_implied_supertrait_bounds(db, trait_, assoc_name).list(db)
                     {
-                        candidates.push((inst, TyId::assoc_ty(db, inst.trait_ref(db), name)));
+                        let bound_inst = Binder::bind(trait_.into(), bound)
+                            .instantiate(db, assoc_ty.trait_.args(db));
+                        let bound_inst =
+                            normalize_from_assumptions(db, bound_inst, scope, norm_assumptions);
+                        if bound_inst.self_ty(db) == original_ty
+                            && bound_inst.def(db).assoc_ty(db, name).is_some()
+                        {
+                            candidates.push((
+                                bound_inst,
+                                TyId::assoc_ty(db, bound_inst.trait_ref(db), name),
+                            ));
+                        }
                     }
                 }
             }
@@ -3506,12 +3702,8 @@ fn find_associated_type_in_mode<'db>(
     let mut seen = IndexSet::new();
     candidates.retain(|candidate| seen.insert(*candidate));
 
-    // The implementations of a concrete type are narrowed as associated
-    // consts are; the candidates of a parameter come from its bounds.
-    if !matches!(
-        original_ty.data(db),
-        TyData::TyParam(_) | TyData::AssocTy(_)
-    ) {
+    // Apply trait visibility to impl candidates, including blanket impls.
+    if search_impls && !matches!(original_ty.data(db), TyData::AssocTy(_)) {
         candidates = visible_trait_candidates(
             db,
             scope,
@@ -3615,6 +3807,9 @@ fn resolve_name_res_reporting<'db>(
             ScopeId::Item(item) => match item {
                 ItemKind::Struct(_) | ItemKind::Enum(_) => {
                     let adt_ref = AdtRef::try_from_item(item).unwrap();
+                    if lowering_cx.constructor_head == Some(path) {
+                        return Ok(PathRes::Ty(TyId::adt(db, adt_ref.as_adt(db))));
+                    }
                     PathRes::Ty(ty_from_adtref(
                         db,
                         path,
@@ -3658,6 +3853,13 @@ fn resolve_name_res_reporting<'db>(
                         ConstBodyLowering::Eager => lower_type_alias(db, type_alias),
                         ConstBodyLowering::Deferred => lower_type_alias_deferred(db, type_alias),
                     };
+                    if lowering_cx.constructor_head == Some(path) {
+                        return Ok(PathRes::TyAlias(
+                            alias.clone(),
+                            alias.alias_to(db).instantiate_identity(),
+                            None,
+                        ));
+                    }
                     let expected = alias.params(db).len();
                     let given = path.generic_args(db).len(db);
                     if given > expected {

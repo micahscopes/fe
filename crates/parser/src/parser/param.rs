@@ -476,6 +476,31 @@ impl super::Parse for TypeBoundScope {
     }
 }
 
+// Alone, Constraint can name a trait or type. Look for an arrow on the
+// same line, allowing parentheses around its argument.
+fn starts_constraint_arrow<S: TokenStream>(parser: &mut Parser<S>) -> bool {
+    if !parser.is_ident("Constraint") && parser.current_kind() != Some(SyntaxKind::LParen) {
+        return false;
+    }
+    let previous = parser.set_newline_as_trivia(false);
+    let arrow = parser.dry_run(|p| {
+        let mut depth = 0;
+        while p.bump_if(SyntaxKind::LParen) {
+            depth += 1;
+        }
+        if !p.is_ident("Constraint") {
+            return false;
+        }
+        p.bump();
+        while depth > 0 && p.bump_if(SyntaxKind::RParen) {
+            depth -= 1;
+        }
+        p.current_kind() == Some(SyntaxKind::Arrow)
+    });
+    parser.set_newline_as_trivia(previous);
+    arrow
+}
+
 fn parse_kind_bound<S: TokenStream>(parser: &mut Parser<S>) -> Result<(), Recovery<ErrProof>> {
     let checkpoint = parser.checkpoint();
     let is_newline_trivia = parser.set_newline_as_trivia(false);
@@ -642,20 +667,19 @@ impl super::Parse for GenericArgScope {
             parser.current_kind(),
             Some(SyntaxKind::Star | SyntaxKind::LParen)
         ) && {
-            let tokens = parser.peek_n_non_trivia(8);
-            let mut iter = tokens.iter().skip_while(|&&k| k == SyntaxKind::LParen);
-            matches!(iter.next(), Some(&SyntaxKind::Star))
+            let mut iter = parser
+                .remaining_kinds()
+                .filter(|&kind| !parser.is_trivia(kind))
+                .skip_while(|&kind| kind == SyntaxKind::LParen);
+            iter.next() == Some(SyntaxKind::Star)
                 && matches!(
                     iter.next(),
                     Some(
-                        &SyntaxKind::Arrow
-                            | &SyntaxKind::Gt
-                            | &SyntaxKind::Comma
-                            | &SyntaxKind::RParen
+                        SyntaxKind::Arrow | SyntaxKind::Gt | SyntaxKind::Comma | SyntaxKind::RParen
                     )
                 )
         };
-        if starts_kind {
+        if starts_kind || starts_constraint_arrow(parser) {
             parser.set_scope_kind(SyntaxKind::KindGenericArg);
             parse_kind_bound(parser)?;
             return Ok(());

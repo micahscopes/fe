@@ -542,6 +542,11 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     fn alloc_entry_binding_local(&mut self, binding: LocalBinding<'db>) -> SLocalId {
         let local = self.alloc_binding_local(binding);
         if !self.entry_locals.contains(&local) {
+            // Entry is already a definition, even when it has no snapshot or
+            // backing. Merge later writes with that initial fact so an earlier
+            // read cannot depend on a value defined by a later assignment.
+            self.assigned_snapshots[local.index()] = true;
+            self.assigned_layout_backing_sources[local.index()] = true;
             self.entry_locals.push(local);
         }
         local
@@ -1890,7 +1895,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                         let arg_ty = this.instance.normalized_ty(this.db, arg_ty);
                         this.emit_expr_with_origin(
                             origin,
-                            TyId::type_ty(this.db),
+                            TyId::type_of_kind(this.db, arg_ty.kind(this.db).clone()),
                             SExpr::Const(SConst::from_trusted_source(
                                 this.db,
                                 type_const(this.db, arg_ty),
@@ -1904,7 +1909,13 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
 
         match lowering {
             TypeConstructLowering::Apply { base, args } => {
-                let base = self.instance.normalized_ty(self.db, base);
+                use crate::analysis::ty::ty_check::TypeConstructor;
+                let base = match base {
+                    TypeConstructor::Base(ty) => {
+                        TypeConstructor::Base(self.instance.normalized_ty(self.db, ty))
+                    }
+                    alias => alias,
+                };
                 let lowered_args = args
                     .into_iter()
                     .map(|arg| lower_arg(self, arg))

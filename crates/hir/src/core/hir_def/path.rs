@@ -29,9 +29,7 @@ pub enum PathKind<'db> {
         type_: TypeId<'db>,
         trait_: TraitRefId<'db>,
     },
-    /// A direct non-nominal type head lowered from a captured `FrozenTy`
-    /// (e.g. `[u8; 32]` in `H::CHUNK_BYTES`).
-    TypeBase { type_: TypeId<'db> },
+    Type(TypeId<'db>),
 }
 
 impl<'db> PathId<'db> {
@@ -136,7 +134,7 @@ impl<'db> PathId<'db> {
             match self.kind(db) {
                 PathKind::Ident { ident, .. } => ident.to_opt(),
                 PathKind::BoundItem { display, .. } => Some(display),
-                PathKind::QualifiedType { .. } | PathKind::TypeBase { .. } => None,
+                PathKind::QualifiedType { .. } | PathKind::Type(_) => None,
             }
         }
     }
@@ -251,7 +249,7 @@ impl<'db> PathId<'db> {
         match self.kind(db) {
             PathKind::Ident { ident, .. } => ident,
             PathKind::BoundItem { display, .. } => Partial::Present(display),
-            PathKind::QualifiedType { .. } | PathKind::TypeBase { .. } => Partial::Absent,
+            PathKind::QualifiedType { .. } | PathKind::Type(_) => Partial::Absent,
         }
     }
 
@@ -260,9 +258,7 @@ impl<'db> PathId<'db> {
             PathKind::Ident { generic_args, .. } | PathKind::BoundItem { generic_args, .. } => {
                 generic_args
             }
-            PathKind::QualifiedType { .. } | PathKind::TypeBase { .. } => {
-                GenericArgListId::none(db)
-            }
+            PathKind::QualifiedType { .. } | PathKind::Type(_) => GenericArgListId::none(db),
         }
     }
 
@@ -278,7 +274,7 @@ impl<'db> PathId<'db> {
                 generic_args: GenericArgListId::none(db),
                 display,
             },
-            kind @ (PathKind::QualifiedType { .. } | PathKind::TypeBase { .. }) => kind,
+            kind @ (PathKind::QualifiedType { .. } | PathKind::Type(_)) => kind,
         };
         PathId::intern(db, kind, parent, self.local_quote_origin(db))
     }
@@ -322,7 +318,16 @@ impl<'db> PathId<'db> {
                     trait_.pretty_print(db)
                 )
             }
-            PathKind::TypeBase { type_ } => type_.pretty_print(db),
+            PathKind::Type(type_) => {
+                let printed = type_.pretty_print(db);
+                if matches!(type_.data(db), super::TypeKind::Expr(_, _))
+                    && (printed.starts_with("if ") || printed.starts_with("match "))
+                {
+                    format!("({printed})")
+                } else {
+                    printed
+                }
+            }
         };
 
         if let Some(parent) = self.parent(db) {

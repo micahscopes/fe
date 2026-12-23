@@ -53,6 +53,21 @@ impl<'db> PathId<'db> {
                         ));
                     }
                 }
+                Some(ast::PathSegmentKind::Type(ty)) => {
+                    let type_ = TypeId::lower_ast_partial(ctxt, Some(ty));
+                    if let Partial::Present(type_) = type_ {
+                        path = Some(Self::new(db, PathKind::Type(type_), path));
+                    } else {
+                        path = Some(Self::new(
+                            db,
+                            PathKind::Ident {
+                                ident: Partial::Absent,
+                                generic_args: GenericArgListId::none(db),
+                            },
+                            path,
+                        ));
+                    }
+                }
                 Some(seg_kind) => {
                     let generic_args = GenericArgListId::lower_ast_opt(ctxt, seg.generic_args());
                     if path.is_none()
@@ -76,7 +91,9 @@ impl<'db> PathId<'db> {
                         ast::PathSegmentKind::Ident(ident) => {
                             Some(IdentId::lower_token(ctxt, ident))
                         }
-                        ast::PathSegmentKind::QualifiedType(_) => unreachable!(),
+                        ast::PathSegmentKind::QualifiedType(_) | ast::PathSegmentKind::Type(_) => {
+                            unreachable!()
+                        }
                     }
                     .into();
 

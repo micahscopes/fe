@@ -86,6 +86,7 @@ pub enum TyLowerDiag<'db> {
     ModeArgNotShape(DynLazySpan<'db>),
     /// `_` as a generic argument of anything but a call.
     InferArgOutsideCall(DynLazySpan<'db>),
+    KindArgOutsideType(DynLazySpan<'db>),
     /// An associated type binding as a generic argument of anything but a
     /// trait.
     AssocBindingNotOnTrait(DynLazySpan<'db>),
@@ -207,6 +208,7 @@ pub enum TyLowerDiag<'db> {
     },
     /// A compile-time-only type (such as `Type`) used in a runtime position.
     CompileTimeOnlyType {
+        shape: super::adt_def::RuntimeShape,
         span: DynLazySpan<'db>,
         ty: TyId<'db>,
         position: &'static str,
@@ -479,6 +481,7 @@ impl TyLowerDiag<'_> {
             Self::ModeOnProduct { .. } => 82,
             Self::ModeArgNotShape(_) => 83,
             Self::InferArgOutsideCall(_) => 94,
+            Self::KindArgOutsideType(_) => 100,
             Self::AssocBindingNotOnTrait(_) => 89,
             Self::ShapeWithoutMode(_) => 84,
             Self::ProductReceiver(_) => 74,
@@ -642,6 +645,14 @@ pub enum MarkerPosition {
     LoopBase,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum MissingEffectSite {
+    Const,
+    AnonConst,
+    Drop,
+    Function,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub enum BodyDiag<'db> {
     TypeMismatch {
@@ -767,7 +778,8 @@ pub enum BodyDiag<'db> {
         func: Func<'db>,
         key: HirTypeId<'db>,
         mode: ModeMarker,
-        in_drop: bool,
+        site: MissingEffectSite,
+        compile_time_only: bool,
     },
 
     /// A call needs an abstract row, which only the caller's own can supply.
@@ -1509,6 +1521,7 @@ pub enum BodyDiag<'db> {
     },
 
     // Const fn / const-check diagnostics -----------------------------------
+    ConstItemMutableEffect(DynLazySpan<'db>),
     ConstFnEffectsNotAllowed(DynLazySpan<'db>),
     ConstFnNonConstCall {
         primary: DynLazySpan<'db>,
@@ -1829,9 +1842,10 @@ impl<'db> BodyDiag<'db> {
             Self::RecvFallbackOnlyInBareBlock { .. } => 78,
             Self::RecvDuplicateFallback { .. } => 79,
             Self::RecvFallbackReturnTypeNotAllowed { .. } => 80,
+            Self::ConstItemMutableEffect(_) => 166,
             Self::ConstFnEffectsNotAllowed(_) => 55,
             Self::ConstFnNonConstCall { .. } => 62,
-            Self::ConstFnCapabilityDenied { .. } => 165,
+            Self::ConstFnCapabilityDenied { .. } => 167,
             Self::ConstFnEffectfulCall { .. } => 63,
             Self::UnsafeDerefRequiresUnsafe { .. } => 96,
             Self::UnsafeCallRequiresUnsafe { .. } => 97,
@@ -1916,6 +1930,9 @@ pub enum TraitConstraintDiag<'db> {
     ConcreteTypeBound(DynLazySpan<'db>, TyId<'db>),
 
     ConstTyBound(DynLazySpan<'db>, TyId<'db>),
+
+    /// An associated type is bound to a type that contains it.
+    SelfDefinedAssocTy(DynLazySpan<'db>, TyId<'db>),
 }
 
 impl TraitConstraintDiag<'_> {
@@ -1928,6 +1945,7 @@ impl TraitConstraintDiag<'_> {
             Self::InfiniteBoundRecursion(..) => 4,
             Self::ConcreteTypeBound(..) => 5,
             Self::ConstTyBound(..) => 6,
+            Self::SelfDefinedAssocTy(..) => 7,
         }
     }
 }

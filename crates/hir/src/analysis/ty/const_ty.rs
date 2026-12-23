@@ -36,20 +36,23 @@ use super::{
 };
 use crate::analysis::{
     HirAnalysisDb,
+    diagnostics::{DiagnosticVoucher, SpannedHirAnalysisDb, revealed_const_fault_with_span},
     name_resolution::{PathRes, resolve_path},
     semantic::{
         BinaryOp, ConstDesc, ConstRepr, CtfeConfig, CtfeError, EffectProviderSubst, EvalFailure,
         EvalOutcome, GenericSubst, ImplEnv, PrimitiveFault, SConst, SemConstId, SemConstScalar,
-        SemConstValue, SemOrigin, SemanticInstanceKey, UnaryOp, VariantIndex, VerifiedConstValueId,
-        const_computation_for_instance, describe_const_computation, enum_const,
-        eval_body_owner_const, execute_source_int_binary, execute_source_int_unary,
-        force_const_description, force_const_term_value, int_const, int_ty_shape,
-        normalize_int_to_shape, sem_const_from_ty,
+        SemConstValue, SemOrigin, SemanticDiagnosticSpan, SemanticInstanceKey, UnaryOp,
+        VariantIndex, VerifiedConstValueId, const_computation_for_instance,
+        describe_const_computation, enum_const, eval_body_owner_const, execute_source_int_binary,
+        execute_source_int_unary, force_const_description, force_const_term_value, int_const,
+        int_ty_shape, normalize_int_to_shape, sem_const_from_ty,
     },
     ty::trait_resolution::PredicateListId,
     ty::ty_def::{ArgumentFailure, ArgumentFailureOrigin, Kind, TyBase, TyData, TyVarSort},
 };
 use crate::hir_def::{CallableDef, ItemKind, scope_graph::ScopeId};
+use crate::span::DynLazySpan;
+use common::diagnostics::{CompleteDiagnostic, DiagnosticPass, GlobalErrorCode};
 use common::indexmap::{IndexMap, IndexSet};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -124,6 +127,9 @@ pub(crate) enum ConstBodyLowering {
 /// Policy for lowering types and paths.
 #[derive(Debug)]
 pub(crate) struct LoweringContext<'db> {
+    /// Only the stripped final segment skips default application. Parent
+    /// segments still resolve with their own arguments and defaults.
+    pub(crate) constructor_head: Option<PathId<'db>>,
     const_bodies: ConstBodyLowering,
     /// The impl whose associated type this lowering lowers: there `Self::A`
     /// is the impl's own binding of `A`.
@@ -153,6 +159,7 @@ impl<'db> LoweringContext<'db> {
     pub(crate) fn for_const_bodies(const_bodies: ConstBodyLowering) -> Self {
         Self {
             const_bodies,
+            constructor_head: None,
             impl_assoc_type: None,
             resolutions: None,
             formed_types: None,
@@ -502,6 +509,8 @@ pub fn demand_concrete_array_length<'db>(
     }
 }
 
+// Deferred const captures can share entire constructed type subgraphs.
+#[salsa::tracked(returns(copy))]
 pub(crate) fn ty_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
     match ty.data(db) {
         TyData::TyVar(_)
@@ -1567,28 +1576,18 @@ pub(crate) struct ValidatedUnEvaluatedConst<'db> {
     pub body_expected_ty: TyId<'db>,
 }
 
-/// How type lowering reports a constant whose body failed inference.
-pub(crate) enum ConstBodyFailure<'db> {
-    /// Inference succeeded.
-    None,
-    /// The type's error, which renders where the type is written.
-    AtType(InvalidCause<'db>),
-    /// The type's error renders nothing, because the failure has no
-    /// type-level form. An anonymous constant's position then reports the
-    /// body's own diagnostics (`check_declared_type_requirements`,
-    /// `check_body_requirements`); a named constant's declaration reports
-    /// them in any case.
-    AtPosition(InvalidCause<'db>),
-    /// The trait impl's associated const value check reports this mismatch.
-    Elsewhere,
-}
-
+/// Why type lowering rejects a constant whose body failed inference, or
+/// `None` if inference succeeded. Only a type mismatch has a form at the
+/// type. The body's owner, a named constant's declaration or an anonymous
+/// constant's position, reports any other failure and a trait impl's
+/// conformance check its mismatched constants, so their cause is `Other`,
+/// which renders nothing; the parser reports a parse error.
 pub(crate) fn const_body_failure<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
     diags: &[FuncBodyDiag<'db>],
     typed_body: &super::ty_check::TypedBody<'db>,
-) -> ConstBodyFailure<'db> {
+) -> Option<InvalidCause<'db>> {
     if let Some((expected, given)) = diags.iter().find_map(|diag| match diag {
         FuncBodyDiag::Body(BodyDiag::TypeMismatch {
             expected, given, ..
@@ -1600,23 +1599,17 @@ pub(crate) fn const_body_failure<'db>(
                 .assoc_consts(db)
                 .any(|assoc_const| assoc_const.value_body(db) == Some(body))
         {
-            return ConstBodyFailure::Elsewhere;
+            return Some(InvalidCause::Other);
         }
-        return ConstBodyFailure::AtType(InvalidCause::ConstTyMismatch { expected, given });
+        return Some(InvalidCause::ConstTyMismatch { expected, given });
     }
-    if diags.is_empty() {
-        return ConstBodyFailure::None;
+    if super::ty_check::diags_allow_evaluation(db, diags) {
+        return None;
     }
-    let cause = const_body_result_cause(db, body, typed_body);
-    // The parser reports a parse error.
-    if matches!(cause, InvalidCause::ParseError)
-        || super::ty_error::diag_from_invalid_cause(crate::span::DynLazySpan::invalid(), &cause)
-            .is_some()
-    {
-        ConstBodyFailure::AtType(cause)
-    } else {
-        ConstBodyFailure::AtPosition(cause)
-    }
+    Some(match const_body_result_cause(db, body, typed_body) {
+        InvalidCause::ParseError => InvalidCause::ParseError,
+        _ => InvalidCause::Other,
+    })
 }
 
 fn const_body_result_cause<'db>(
@@ -1670,17 +1663,14 @@ pub(crate) fn validate_unevaluated_const_arg<'db>(
         },
     };
     let (diags, typed_body) = infer_body(db, owner);
-    match const_body_failure(db, *body, diags, typed_body) {
-        ConstBodyFailure::None => {}
-        ConstBodyFailure::AtType(cause) if const_def.is_none() => {
-            return Err(ArgumentFailure::Local(cause));
-        }
-        ConstBodyFailure::AtType(cause) | ConstBodyFailure::AtPosition(cause) => {
-            return Err(ArgumentFailure::Forwarded(cause));
-        }
-        ConstBodyFailure::Elsewhere => {
+    if let Some(cause) = const_body_failure(db, *body, diags, typed_body) {
+        if matches!(cause, InvalidCause::Other) {
             return Err(ArgumentFailure::Unavailable(InvalidCause::Other));
         }
+        if const_def.is_none() {
+            return Err(ArgumentFailure::Local(cause));
+        }
+        return Err(ArgumentFailure::Forwarded(cause));
     }
     // A named constant's checked body also rejects an invalid declared type.
     if const_def.is_some_and(|const_def| const_def.ty(db).has_invalid(db)) {
@@ -1977,14 +1967,97 @@ pub(super) fn try_eval_const_int_expr<'db>(
     .ok()
 }
 
-#[salsa::tracked(returns(copy), cycle_initial=evaluate_const_ty_cycle_initial)]
 pub(crate) fn evaluate_const_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
+    evaluate_const_ty_with_assumptions(db, const_ty, expected_ty, PredicateListId::empty_list(db))
+}
+
+pub(super) fn evaluate_const_ty_with_assumptions<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_ty: ConstTyId<'db>,
+    expected_ty: Option<TyId<'db>>,
+    assumptions: PredicateListId<'db>,
+) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
+    let caller_policy = match const_ty.data(db) {
+        ConstTyData::UnEvaluated { policy, .. } => Some(*policy),
+        _ => None,
+    };
+    let (key_const_ty, key_expected_ty) = match const_ty.data(db) {
+        ConstTyData::UnEvaluated {
+            body,
+            ty,
+            template_ty,
+            const_def,
+            capture,
+            policy,
+        } => {
+            let normalized = if *policy == UnevaluatedConstPolicy::Evaluate {
+                const_ty
+            } else {
+                ConstTyId::new(
+                    db,
+                    ConstTyData::UnEvaluated {
+                        body: *body,
+                        ty: *ty,
+                        template_ty: *template_ty,
+                        const_def: *const_def,
+                        capture: capture.clone(),
+                        policy: UnevaluatedConstPolicy::Evaluate,
+                    },
+                )
+            };
+            (normalized, expected_ty.or(*ty))
+        }
+        _ => (const_ty, expected_ty),
+    };
+    let (evaluated, origin) =
+        evaluate_const_ty_tracked(db, key_const_ty, key_expected_ty, assumptions);
+    if evaluated == key_const_ty {
+        (const_ty, origin)
+    } else if let Some(policy) = caller_policy
+        && let ConstTyData::UnEvaluated {
+            body,
+            ty,
+            template_ty,
+            const_def,
+            capture,
+            policy: eval_policy,
+        } = evaluated.data(db)
+        && *eval_policy != policy
+    {
+        let restored = ConstTyId::new(
+            db,
+            ConstTyData::UnEvaluated {
+                body: *body,
+                ty: *ty,
+                template_ty: *template_ty,
+                const_def: *const_def,
+                capture: capture.clone(),
+                policy,
+            },
+        );
+        (restored, origin)
+    } else {
+        (evaluated, origin)
+    }
+}
+
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = evaluate_const_ty_cycle_initial,
+    cycle_fn = evaluate_const_ty_cycle_fn
+)]
+fn evaluate_const_ty_tracked<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_ty: ConstTyId<'db>,
+    expected_ty: Option<TyId<'db>>,
+    assumptions: PredicateListId<'db>,
+) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
     let mut origin = ArgumentFailureOrigin::Application;
-    let evaluated = evaluate_const_ty_impl(db, const_ty, expected_ty, &mut origin);
+    let evaluated = evaluate_const_ty_impl(db, const_ty, expected_ty, assumptions, &mut origin);
     (evaluated, origin)
 }
 
@@ -1992,10 +2065,11 @@ fn evaluate_const_ty_impl<'db>(
     db: &'db dyn HirAnalysisDb,
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
+    assumptions: PredicateListId<'db>,
     origin: &mut ArgumentFailureOrigin,
 ) -> ConstTyId<'db> {
     let evaluate = |value, expected, origin: &mut _| {
-        let (value, source) = evaluate_const_ty(db, value, expected);
+        let (value, source) = evaluate_const_ty_with_assumptions(db, value, expected, assumptions);
         *origin = source;
         value
     };
@@ -2192,7 +2266,7 @@ fn evaluate_const_ty_impl<'db>(
                         inst.mode(db),
                     );
                     let inst = capture.specialize(db, inst);
-                    let assumptions = capture.specialize(db, assumptions);
+                    let assumptions = capture.specialize_assumptions(db, assumptions);
 
                     let mk_abstract = |expected_ty: TyId<'db>| {
                         let expr = ConstExprId::new(
@@ -2225,7 +2299,7 @@ fn evaluate_const_ty_impl<'db>(
                 }
                 PathRes::InherentConst(recv_ty, impl_, name) => {
                     let recv_ty = capture.specialize(db, recv_ty);
-                    let assumptions = capture.specialize(db, assumptions);
+                    let assumptions = capture.specialize_assumptions(db, assumptions);
                     let mk_abstract = |expected_ty: TyId<'db>| {
                         let use_ = super::assoc_const::InherentConstUse::new(
                             use_scope,
@@ -2336,7 +2410,7 @@ fn evaluate_const_ty_impl<'db>(
         owner,
         capture.generic_subst(db),
         EffectProviderSubst::empty(db),
-        ImplEnv::empty(db, owner.scope()),
+        ImplEnv::new(db, owner.scope(), assumptions, vec![]),
         EvidenceList::none(db),
     );
     let request = const_computation_for_instance(db, key, Vec::new());
@@ -2471,6 +2545,37 @@ pub(crate) fn invalid_cause_from_eval_failure<'db>(
                 message,
             }
         }
+    }
+}
+
+/// Renders a compile-time evaluation failure on `const_owner` as a structured
+/// diagnostic, wrapping it with a primary label at `revealed_site` when that
+/// site resolves to a different span than the underlying fault.
+pub fn const_eval_failure_diagnostic<'db>(
+    db: &'db dyn SpannedHirAnalysisDb,
+    const_owner: BodyOwner<'db>,
+    failure: EvalFailure<'db>,
+    revealed_site: Option<SemanticDiagnosticSpan<'db>>,
+) -> Option<CompleteDiagnostic> {
+    let cause = invalid_cause_from_eval_failure(db, const_owner, failure);
+    let fallback_span = const_owner
+        .body(db)
+        .map(|body| body.span().into())
+        .unwrap_or_else(DynLazySpan::invalid);
+    let fault = TyId::invalid(db, cause).emit_diag(db, fallback_span)?;
+    let diag = fault.to_complete(db);
+    let site_span = revealed_site.and_then(|site| site.resolve(db));
+    match site_span {
+        Some(site_span) if diag.primary_span().as_ref() != Some(&site_span) => {
+            Some(revealed_const_fault_with_span(
+                db,
+                &fault,
+                "while evaluating this",
+                Some(site_span),
+                GlobalErrorCode::new(DiagnosticPass::TypeDefinition, 73),
+            ))
+        }
+        _ => Some(diag),
     }
 }
 
@@ -2648,8 +2753,39 @@ fn evaluate_const_ty_cycle_initial<'db>(
     _: salsa::Id,
     const_ty: ConstTyId<'db>,
     _expected_ty: Option<TyId<'db>>,
+    _assumptions: PredicateListId<'db>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
     (const_ty, ArgumentFailureOrigin::Application)
+}
+
+fn non_cycle_const_failure<'db>(db: &'db dyn HirAnalysisDb, const_ty: ConstTyId<'db>) -> bool {
+    let cause = match const_ty.data(db) {
+        ConstTyData::Invalid(ty) => ty.invalid_cause(db),
+        _ => const_ty.ty(db).invalid_cause(db),
+    };
+    matches!(
+        cause,
+        Some(cause) if !matches!(cause, InvalidCause::TypeLoweringCycle | InvalidCause::Other)
+    )
+}
+
+/// Keeps an oscillating ill-formed evaluation cycle from toggling between an
+/// invalid evaluation and a recovered value past the bounded fixpoint window,
+/// locking in the real failure once seen.
+fn evaluate_const_ty_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    cycle: &salsa::Cycle,
+    last: &(ConstTyId<'db>, ArgumentFailureOrigin),
+    value: (ConstTyId<'db>, ArgumentFailureOrigin),
+    _const_ty: ConstTyId<'db>,
+    _expected_ty: Option<TyId<'db>>,
+    _assumptions: PredicateListId<'db>,
+) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
+    if cycle.iteration() >= 8 && non_cycle_const_failure(db, last.0) {
+        *last
+    } else {
+        value
+    }
 }
 
 pub(crate) fn const_ty_from_assoc_const_use<'db>(
@@ -2889,6 +3025,16 @@ pub(crate) fn unify_inherent_impl_receiver<'db>(
     impl_: crate::hir_def::Impl<'db>,
     receiver_ty: TyId<'db>,
 ) -> Option<Vec<TyId<'db>>> {
+    let receiver_ty = if receiver_ty.contains_type_eval(db) {
+        crate::analysis::ty::normalize::normalize_ty(
+            db,
+            receiver_ty,
+            impl_.scope(),
+            PredicateListId::empty_list(db),
+        )
+    } else {
+        receiver_ty
+    };
     let impl_ty = impl_.admissible_inherent_impl_ty(db)?;
     let mut bound: Vec<TyId<'db>> = collect_generic_params(db, impl_.into()).params(db).to_vec();
     bound.push(impl_ty);
@@ -3315,6 +3461,10 @@ impl<'db> ConstCaptureDomain<'db> {
         self.owner
     }
 
+    pub(super) fn is_default(self) -> bool {
+        self.before.is_some()
+    }
+
     fn full(owner: GenericParamOwner<'db>, basis: ParamBasis) -> Self {
         Self {
             owner,
@@ -3422,7 +3572,40 @@ impl<'db> ConstCaptureEnv<'db> {
         };
         let identity = self.complete(db)?;
         let domain = identity.domain();
-        let subst_schema = subst.domain().schema(db);
+        let subst_domain = subst.domain();
+        let subst_schema = subst_domain.schema(db);
+        if domain.schema(db) == subst_schema
+            && domain.start(db) == 0
+            && subst_domain.start(db) > 0
+            && domain.len(db) >= subst_domain.start(db)
+        {
+            let target_start = subst_domain.start(db);
+            let bound_domain = ParamDomainId::range(
+                db,
+                domain.schema(db),
+                target_start,
+                domain.len(db) - target_start,
+            );
+            let values = bound_domain
+                .slots(db)
+                .map(|slot| {
+                    let key = domain
+                        .schema(db)
+                        .key_at(db, slot)
+                        .expect("capture slot has a key");
+                    subst.get(db, key).ok_or(SubstError::MissingArgument {
+                        domain: subst_domain,
+                        key,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>();
+            return Some(values.map(|values| {
+                Self::from_subst(
+                    db,
+                    CompleteSubst::new(bound_domain, db, values).expect("explicit capture domain"),
+                )
+            }));
+        }
         let mut affected = false;
         let values = domain
             .slots(db)
@@ -3437,7 +3620,7 @@ impl<'db> ConstCaptureEnv<'db> {
                     Ok(value)
                 } else if subst_schema.slot_for(db, key).is_some() {
                     Err(SubstError::MissingArgument {
-                        domain: subst.domain(),
+                        domain: subst_domain,
                         key,
                     })
                 } else {
@@ -3459,12 +3642,13 @@ impl<'db> ConstCaptureEnv<'db> {
     /// the declared formals is that domain's identity, so both spellings of
     /// one environment intern as the same type.
     pub(crate) fn from_subst(db: &'db dyn HirAnalysisDb, subst: CompleteSubst<'db>) -> Self {
-        if subst
-            .values()
-            .iter()
-            .all(|value| value.as_generic_param(db).is_some())
+        let domain = subst.domain();
+        if domain.start(db) == 0
+            && subst
+                .values()
+                .iter()
+                .all(|value| value.as_generic_param(db).is_some())
         {
-            let domain = subst.domain();
             let schema = domain.schema(db);
             let before = if domain.len(db) == schema.keys(db).len() {
                 Some(None)
@@ -3548,6 +3732,25 @@ impl<'db> ConstCaptureEnv<'db> {
         }
     }
 
+    /// Projects `assumptions` to the parameters covered by this capture
+    /// environment before specializing them. Explicit-only captures of
+    /// self-free trait defaults omit `Self`, so supertrait predicates on `Self`
+    /// must be dropped before substitution.
+    pub(crate) fn specialize_assumptions(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        assumptions: PredicateListId<'db>,
+    ) -> PredicateListId<'db> {
+        match self.complete(db) {
+            Some(subst) => {
+                let projected = project_assumptions(db, assumptions, &subst);
+                super::subst::substitute_complete(db, projected, &subst)
+                    .expect("projected assumptions are covered by capture domain")
+            }
+            None => assumptions,
+        }
+    }
+
     /// The semantic substitution a captured body is evaluated under.
     pub(crate) fn generic_subst(&self, db: &'db dyn HirAnalysisDb) -> GenericSubst<'db> {
         // An identity capture of formals that a cycle has not settled yet is not
@@ -3562,7 +3765,13 @@ impl<'db> ConstCaptureEnv<'db> {
             })
             .map_or_else(
                 || GenericSubst::none(db),
-                |subst| GenericSubst::complete(db, subst),
+                |subst| {
+                    // A self-free trait default captures only explicit arguments.
+                    // CTFE instantiates the entire declaration template, including
+                    // its signature and predicates like Self: Marker. Keep omitted
+                    // leading formals symbolic there without capturing a subject.
+                    GenericSubst::complete(db, subst.with_leading_formals(db))
+                },
             )
     }
 

@@ -85,8 +85,8 @@ use sonatina_verifier::{
 };
 
 use crate::{
-    OptLevel, TestMetadata, TestSuiteOutput, runtime_package::ensure_runtime_package_has_roots,
-    test_output::runtime_test_root_metadata,
+    OptLevel, Optimization, TestMetadata, TestSuiteOutput,
+    runtime_package::ensure_runtime_package_has_roots, test_output::runtime_test_root_metadata,
 };
 
 #[derive(Debug)]
@@ -294,9 +294,10 @@ fn to_sonatina_opt_level(opt_level: OptLevel) -> SonatinaOptLevel {
     }
 }
 
-fn evm_compile(module: Module, opt_level: OptLevel, emit_observability: bool) -> EvmCompile {
+fn evm_compile(module: Module, optimization: Optimization, emit_observability: bool) -> EvmCompile {
     EvmCompile::new(module)
-        .with_opt_level(to_sonatina_opt_level(opt_level))
+        .with_opt_level(to_sonatina_opt_level(optimization.level))
+        .with_optimize_runs(optimization.runs)
         .with_symbol_table(emit_observability)
         .with_observability(emit_observability)
 }
@@ -324,14 +325,18 @@ fn compile_runtime_objects(
     opt_level: OptLevel,
     emit_observability: bool,
 ) -> Result<Vec<sonatina_codegen::object::ObjectArtifact>, LowerError> {
-    let (artifacts, _) =
-        compile_runtime_objects_with_postopt_trace(module, opt_level, emit_observability, None)?;
+    let (artifacts, _) = compile_runtime_objects_with_postopt_trace(
+        module,
+        opt_level.into(),
+        emit_observability,
+        None,
+    )?;
     Ok(artifacts)
 }
 
 fn compile_runtime_objects_with_postopt_trace(
     module: Module,
-    opt_level: OptLevel,
+    optimization: Optimization,
     emit_observability: bool,
     postopt_trace_owner: Option<&str>,
 ) -> Result<
@@ -341,7 +346,7 @@ fn compile_runtime_objects_with_postopt_trace(
     ),
     LowerError,
 > {
-    let mut compile = evm_compile(module, opt_level, emit_observability);
+    let mut compile = evm_compile(module, optimization, emit_observability);
     debug_ensure_module_sonatina_ir_valid(compile.optimize())?;
     if emit_observability && let Some(owner) = postopt_trace_owner {
         stamp_postopt_instruction_provenance(owner, &mut compile);
@@ -391,30 +396,8 @@ fn merged_section_observability<'db>(
         let Some(mut merged) = section_artifact.observability.clone() else {
             return Ok(None);
         };
-        let mut embed_cursor = merged
-            .code_bytes
-            .checked_add(merged.data_bytes)
-            .ok_or_else(|| {
-                LowerError::Internal(format!(
-                    "observability section `{}` code/data layout overflows",
-                    merged.section.0
-                ))
-            })?;
-        let expected_section_bytes =
-            embed_cursor
-                .checked_add(merged.embed_bytes)
-                .ok_or_else(|| {
-                    LowerError::Internal(format!(
-                        "observability section `{}` embed layout overflows",
-                        merged.section.0
-                    ))
-                })?;
-        if expected_section_bytes != merged.section_bytes {
-            return Err(LowerError::Internal(format!(
-                "observability section `{}` layout describes {expected_section_bytes} bytes but reports {}",
-                merged.section.0, merged.section_bytes
-            )));
-        }
+        let embeds = observability::embed_range(&merged.section.0, &merged)?;
+        let mut embed_cursor = embeds.start;
 
         for embed in &section.embeds {
             if external_embeds == ExternalEmbeds::Data
@@ -465,10 +448,10 @@ fn merged_section_observability<'db>(
             path.remove(&embed_key);
         }
 
-        if embed_cursor != merged.section_bytes {
+        if embed_cursor != embeds.end {
             return Err(LowerError::Internal(format!(
-                "observability section `{}` merged embeds end at {embed_cursor} but section size is {}",
-                merged.section.0, merged.section_bytes
+                "observability section `{}` merged embeds end at {embed_cursor} but the embed region ends at {}",
+                merged.section.0, embeds.end
             )));
         }
 
@@ -573,10 +556,11 @@ fn merge_embedded_pc_map(
                 "observability embed {embed_key:?} symbol range overflows"
             ))
         })?;
-    if symbol_end > merged.section_bytes {
+    let embeds = observability::embed_range(&merged.section.0, merged)?;
+    if symbol_def.offset < embeds.start || symbol_end > embeds.end {
         return Err(LowerError::Internal(format!(
-            "observability embed {embed_key:?} symbol range [{}, {symbol_end}) exceeds section size {}",
-            symbol_def.offset, merged.section_bytes
+            "observability embed {embed_key:?} symbol range [{}, {symbol_end}) outside embed region {embeds:?}",
+            symbol_def.offset
         )));
     }
     if embedded.section_bytes != symbol_def.size {
@@ -585,6 +569,7 @@ fn merge_embedded_pc_map(
             embedded.section_bytes, symbol_def.size
         )));
     }
+    let child_end = observability::embed_range(&embedded.section.0, &embedded)?.end;
     for mut entry in embedded.pc_map {
         if entry.pc_end < entry.pc_start {
             return Err(LowerError::Internal(format!(
@@ -596,6 +581,11 @@ fn merge_embedded_pc_map(
             return Err(LowerError::Internal(format!(
                 "observability embed {embed_key:?} range [{}, {}) exceeds symbol size {}",
                 entry.pc_start, entry.pc_end, symbol_def.size
+            )));
+        }
+        if entry.pc_end > child_end {
+            return Err(LowerError::Internal(format!(
+                "observability embed {embed_key:?} range enters trailer"
             )));
         }
         entry.pc_start = entry
@@ -777,6 +767,7 @@ fn all_unmapped_observability(
         code_bytes,
         data_bytes: 0,
         embed_bytes: section_bytes.saturating_sub(code_bytes),
+        trailer_bytes: 0,
         mapped_code_bytes: 0,
         unmapped_code_bytes: code_bytes,
         unmapped_reason_coverage,
@@ -1450,12 +1441,12 @@ pub fn emit_runtime_package_sonatina_ir(
 pub fn emit_runtime_package_sonatina_ir_optimized(
     db: &DriverDataBase,
     package: &RuntimePackage<'_>,
-    opt_level: OptLevel,
+    optimization: impl Into<Optimization>,
 ) -> Result<String, LowerError> {
     ensure_runtime_package_has_roots(db, package, "Sonatina IR")?;
     let module = compile_runtime_package_sonatina(db, package)?;
     debug_ensure_module_sonatina_ir_valid(&module)?;
-    let mut compile = evm_compile(module, opt_level, false);
+    let mut compile = evm_compile(module, optimization.into(), false);
     let optimized = compile.optimize();
     debug_ensure_module_sonatina_ir_valid(optimized)?;
     let mut writer = ModuleWriter::new(optimized);
@@ -1474,14 +1465,14 @@ pub fn emit_runtime_package_sonatina_ir_optimized(
 fn emit_runtime_package_sonatina_bytecode_with_options(
     db: &DriverDataBase,
     package: &RuntimePackage<'_>,
-    opt_level: OptLevel,
+    optimization: Optimization,
     emit_observability: bool,
 ) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
     ensure_runtime_package_has_roots(db, package, "Sonatina bytecode")?;
     let mut compiler = IsolatedObjectCompiler {
         db,
         package,
-        opt_level,
+        optimization,
         emit_observability,
         compiled: HashMap::new(),
         trace_owner: None,
@@ -1514,7 +1505,7 @@ fn emit_runtime_package_sonatina_bytecode_with_options(
 struct IsolatedObjectCompiler<'db, 'a> {
     db: &'db DriverDataBase,
     package: &'a RuntimePackage<'db>,
-    opt_level: OptLevel,
+    optimization: Optimization,
     emit_observability: bool,
     compiled: HashMap<String, ObjectArtifact>,
     trace_owner: Option<String>,
@@ -1598,12 +1589,13 @@ impl<'db> IsolatedObjectCompiler<'db, '_> {
                     .iter()
                     .map(|&index| (index, self.lower(&order[index].name)))
                     .collect();
-                let (opt_level, emit_observability) = (self.opt_level, self.emit_observability);
+                let (optimization, emit_observability) =
+                    (self.optimization, self.emit_observability);
                 let compile = |(index, lowered): (usize, Result<LoweredObject, LowerError>)| {
                     (
                         index,
                         lowered.and_then(|lowered| {
-                            compile_lowered_object(lowered, opt_level, emit_observability)
+                            compile_lowered_object(lowered, optimization, emit_observability)
                         }),
                     )
                 };
@@ -1749,7 +1741,7 @@ impl<'db> IsolatedObjectCompiler<'db, '_> {
 /// trace facts to its trace.
 fn compile_lowered_object(
     lowered: LoweredObject,
-    opt_level: OptLevel,
+    optimization: Optimization,
     emit_observability: bool,
 ) -> Result<(ObjectArtifact, Option<ObjectTrace>), LowerError> {
     let LoweredObject {
@@ -1758,8 +1750,12 @@ fn compile_lowered_object(
         mut trace,
     } = lowered;
     let owner = trace.as_ref().map(|(owner, _)| owner.as_str());
-    let (artifacts, postopt) =
-        compile_runtime_objects_with_postopt_trace(module, opt_level, emit_observability, owner)?;
+    let (artifacts, postopt) = compile_runtime_objects_with_postopt_trace(
+        module,
+        optimization,
+        emit_observability,
+        owner,
+    )?;
     if let Some((_, facts)) = &mut trace {
         facts.extend(postopt);
     }
@@ -1788,7 +1784,7 @@ pub(crate) fn emit_runtime_package_sonatina_bytecode_with_trace(
     let mut compiler = IsolatedObjectCompiler {
         db,
         package,
-        opt_level,
+        optimization: opt_level.into(),
         emit_observability: true,
         compiled: HashMap::new(),
         trace_owner: Some(trace_owner.to_string()),
@@ -1843,7 +1839,7 @@ fn emit_runtime_module_sonatina_bytecode_with_options(
     ensure_module_sonatina_ir_valid(&module)?;
     let (artifacts, postopt_trace_facts) = compile_runtime_objects_with_postopt_trace(
         module,
-        opt_level,
+        opt_level.into(),
         emit_observability,
         postopt_trace_owner,
     )?;
@@ -1985,17 +1981,17 @@ fn root_contract_bytecode<'db>(
 pub fn emit_runtime_package_sonatina_bytecode(
     db: &DriverDataBase,
     package: &RuntimePackage<'_>,
-    opt_level: OptLevel,
+    optimization: impl Into<Optimization>,
 ) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
-    emit_runtime_package_sonatina_bytecode_with_options(db, package, opt_level, false)
+    emit_runtime_package_sonatina_bytecode_with_options(db, package, optimization.into(), false)
 }
 
 pub fn emit_runtime_package_sonatina_bytecode_with_observability(
     db: &DriverDataBase,
     package: &RuntimePackage<'_>,
-    opt_level: OptLevel,
+    optimization: impl Into<Optimization>,
 ) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
-    emit_runtime_package_sonatina_bytecode_with_options(db, package, opt_level, true)
+    emit_runtime_package_sonatina_bytecode_with_options(db, package, optimization.into(), true)
 }
 
 pub fn emit_module_sonatina_ir(
@@ -2009,12 +2005,12 @@ pub fn emit_module_sonatina_ir(
 pub fn emit_module_sonatina_ir_optimized(
     db: &DriverDataBase,
     top_mod: TopLevelMod<'_>,
-    opt_level: OptLevel,
+    optimization: impl Into<Optimization>,
     contract: Option<&str>,
 ) -> Result<String, LowerError> {
     let package = build_runtime_package(db, top_mod)?;
     let package = select_runtime_package_contract(db, package, contract)?;
-    emit_runtime_package_sonatina_ir_optimized(db, &package, opt_level)
+    emit_runtime_package_sonatina_ir_optimized(db, &package, optimization)
 }
 
 pub fn emit_ingot_sonatina_ir(db: &DriverDataBase, ingot: Ingot<'_>) -> Result<String, LowerError> {
@@ -2038,13 +2034,16 @@ pub fn emit_ingot_sonatina_ir(db: &DriverDataBase, ingot: Ingot<'_>) -> Result<S
 pub fn emit_ingot_sonatina_ir_optimized(
     db: &DriverDataBase,
     ingot: Ingot<'_>,
-    opt_level: OptLevel,
+    optimization: impl Into<Optimization>,
     contract: Option<&str>,
 ) -> Result<String, LowerError> {
     let mut modules = Vec::new();
+    let optimization = optimization.into();
     for package in select_ingot_runtime_packages(db, ingot, contract)? {
         modules.push(emit_runtime_package_sonatina_ir_optimized(
-            db, &package, opt_level,
+            db,
+            &package,
+            optimization,
         )?);
     }
     if modules.is_empty() {
@@ -2069,47 +2068,47 @@ pub fn validate_module_sonatina_ir(
 pub fn emit_module_sonatina_bytecode(
     db: &DriverDataBase,
     top_mod: TopLevelMod<'_>,
-    opt_level: OptLevel,
+    optimization: impl Into<Optimization>,
     contract: Option<&str>,
 ) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
     let package = build_runtime_package(db, top_mod)?;
     let package = select_runtime_package_contract(db, package, contract)?;
-    emit_runtime_package_sonatina_bytecode(db, &package, opt_level)
+    emit_runtime_package_sonatina_bytecode(db, &package, optimization)
 }
 
 pub fn emit_module_sonatina_bytecode_with_observability(
     db: &DriverDataBase,
     top_mod: TopLevelMod<'_>,
-    opt_level: OptLevel,
+    optimization: impl Into<Optimization>,
     contract: Option<&str>,
 ) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
     let package = build_runtime_package(db, top_mod)?;
     let package = select_runtime_package_contract(db, package, contract)?;
-    emit_runtime_package_sonatina_bytecode_with_observability(db, &package, opt_level)
+    emit_runtime_package_sonatina_bytecode_with_observability(db, &package, optimization)
 }
 
 pub fn emit_ingot_sonatina_bytecode(
     db: &DriverDataBase,
     ingot: Ingot<'_>,
-    opt_level: OptLevel,
+    optimization: impl Into<Optimization>,
     contract: Option<&str>,
 ) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
-    emit_ingot_sonatina_bytecode_with_options(db, ingot, opt_level, contract, false)
+    emit_ingot_sonatina_bytecode_with_options(db, ingot, optimization.into(), contract, false)
 }
 
 pub fn emit_ingot_sonatina_bytecode_with_observability(
     db: &DriverDataBase,
     ingot: Ingot<'_>,
-    opt_level: OptLevel,
+    optimization: impl Into<Optimization>,
     contract: Option<&str>,
 ) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
-    emit_ingot_sonatina_bytecode_with_options(db, ingot, opt_level, contract, true)
+    emit_ingot_sonatina_bytecode_with_options(db, ingot, optimization.into(), contract, true)
 }
 
 fn emit_ingot_sonatina_bytecode_with_options(
     db: &DriverDataBase,
     ingot: Ingot<'_>,
-    opt_level: OptLevel,
+    optimization: Optimization,
     contract: Option<&str>,
     emit_observability: bool,
 ) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
@@ -2118,7 +2117,7 @@ fn emit_ingot_sonatina_bytecode_with_options(
         for (name, bytecode) in emit_runtime_package_sonatina_bytecode_with_options(
             db,
             &package,
-            opt_level,
+            optimization,
             emit_observability,
         )? {
             if outputs.insert(name.clone(), bytecode).is_some() {
@@ -2184,7 +2183,7 @@ pub fn emit_test_suite_sonatina(
     let mut compiler = IsolatedObjectCompiler {
         db,
         package: &package,
-        opt_level,
+        optimization: opt_level.into(),
         emit_observability: options.emit_observability,
         compiled: HashMap::new(),
         trace_owner: None,
@@ -2374,6 +2373,7 @@ pub fn replace(_ ptr: *u8, _ value: u32) -> u32 {
             code_bytes: 0,
             data_bytes: 0,
             embed_bytes: section_bytes,
+            trailer_bytes: 0,
             mapped_code_bytes: 0,
             unmapped_code_bytes: 0,
             unmapped_reason_coverage: Default::default(),
@@ -2460,6 +2460,27 @@ pub fn replace(_ ptr: *u8, _ value: u32) -> u32 {
         )
         .unwrap_err();
         assert!(err.to_string().contains("reversed range"));
+
+        let mut root = test_embed_observability(8, &[]);
+        root.embed_bytes = 7;
+        root.trailer_bytes = 1;
+        let mut child = test_embed_observability(4, &[(0, 4)]);
+        child.embed_bytes = 3;
+        child.trailer_bytes = 1;
+        let symbol = SymbolDef { offset: 3, size: 4 };
+        assert!(merge_embedded_pc_map(&mut root, child.clone(), symbol, &embed_key).is_err());
+        child.pc_map[0].pc_end = 3;
+        assert!(
+            merge_embedded_pc_map(
+                &mut root,
+                child.clone(),
+                SymbolDef { offset: 4, size: 4 },
+                &embed_key
+            )
+            .is_err()
+        );
+        merge_embedded_pc_map(&mut root, child, symbol, &embed_key).unwrap();
+        assert_eq!(root.pc_map[0].pc_end, 6);
 
         let mut root = test_embed_observability(u32::MAX, &[]);
         let err = merge_embedded_pc_map(

@@ -742,6 +742,7 @@ fn is_direct_quote_type_hole_value<'db>(
                 }
             }
             NTerminatorKind::MatchEnum { value, .. }
+            | NTerminatorKind::SwitchInt { value, .. }
             | NTerminatorKind::Return(Some(value))
             | NTerminatorKind::Yield { value, .. } => {
                 if value.value == target {

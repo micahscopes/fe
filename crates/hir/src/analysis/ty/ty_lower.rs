@@ -37,7 +37,7 @@ use super::{
 };
 use crate::analysis::name_resolution::{
     NameDomain, NameResKind, PathRes, TypePosition, path_resolver::PathResolutionResult,
-    resolve_ident_to_bucket, resolve_path_with_minter, resolve_type_path_definition,
+    resolve_ident_to_bucket, resolve_path, resolve_path_with_minter, resolve_type_path_definition,
     resolve_type_position_path_with_minter, resolve_valid_trait_path,
     traits_in_scope::declared_super_traits,
 };
@@ -394,12 +394,6 @@ pub(crate) fn lower_type_expr_body<'db>(
     let Some(body) = body.to_opt() else {
         return TyId::invalid(db, InvalidCause::ParseError);
     };
-    if mode == ConstBodyLowering::Deferred {
-        // Deferred lowering (used for structural/cycle scans) avoids running
-        // CTFE before the surrounding definitions are indexed, while signalling
-        // to `adt_field_params` that this field may hold any parameter.
-        return TyId::invalid(db, InvalidCause::DeferredTypeExpr);
-    }
     lower_type_expr_body_with_capture(
         db,
         Partial::Present(body),
@@ -422,7 +416,21 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
         return TyId::invalid(db, InvalidCause::ParseError);
     };
     if mode == ConstBodyLowering::Deferred {
-        return TyId::invalid(db, InvalidCause::DeferredTypeExpr);
+        // Structural scans treat a neutral expression as holding every parameter.
+        // Avoid resolving its callee during discovery, which can reenter lowering.
+        // Defaults also support higher-kinded results after substitution.
+        let kind = if matches!(&capture, ConstCaptureEnv::Identity(domain) if domain.is_default()) {
+            infer_type_expr_expected_ty(db, body)
+                .is_type_val(db)
+                .unwrap_or(Kind::Star)
+        } else {
+            Kind::Star
+        };
+        return TyId::type_eval(
+            db,
+            super::ty_def::TypeEvalData::Expr { body, capture },
+            kind,
+        );
     }
     let expected = infer_type_expr_expected_ty(db, body);
     let const_ty = ConstTyId::unevaluated(
@@ -445,6 +453,23 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
                 },
             ),
         },
+        // Unlike a braced const argument, a type expression has no separate
+        // position check to report inference failures suppressed by lowering.
+        ConstTyData::Invalid(ty) if matches!(ty.invalid_cause(db), Some(InvalidCause::Other)) => {
+            use super::ty_check::{BodyOwner, diags_allow_evaluation, infer_body};
+            let (diags, _) = infer_body(db, BodyOwner::AnonConstBody { body, expected });
+            if diags_allow_evaluation(db, diags) {
+                *ty
+            } else {
+                TyId::invalid(
+                    db,
+                    InvalidCause::ConstEvalUnsupported {
+                        body,
+                        expr: body.expr(db),
+                    },
+                )
+            }
+        }
         ConstTyData::Invalid(ty) => *ty,
         _ => build_stuck_type_eval(db, body, expected, capture),
     }
@@ -460,18 +485,60 @@ fn lower_type_expr_body_with_capture_cycle_initial<'db>(
     TyId::invalid(db, InvalidCause::TypeLoweringCycle)
 }
 
-fn infer_type_expr_expected_ty<'db>(db: &'db dyn HirAnalysisDb, body: Body<'db>) -> TyId<'db> {
-    use crate::hir_def::Expr;
-    let exprs = body.exprs(db);
-    if let Some(Expr::Call(callee_expr, _)) =
-        exprs.get(body.expr(db)).and_then(|e| e.clone().to_opt())
-        && let Some(Expr::Path(Partial::Present(callee_path))) =
-            exprs.get(callee_expr).and_then(|e| e.clone().to_opt())
-        && let Ok(NameResKind::Scope(ScopeId::Item(ItemKind::Func(func)))) =
-            resolve_ident_to_bucket(db, callee_path, body.scope())
-                .pick(NameDomain::VALUE)
-                .as_ref()
-                .map(|res| res.kind)
+pub(super) fn infer_type_expr_expected_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Body<'db>,
+) -> TyId<'db> {
+    probe_type_expr_result(db, body, body.expr(db)).unwrap_or_else(|| TyId::type_ty(db))
+}
+
+fn probe_type_expr_result<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Body<'db>,
+    expr: crate::hir_def::ExprId,
+) -> Option<TyId<'db>> {
+    // Follow result positions only. The body checker unifies all branches.
+    let probe = |expr| probe_type_expr_result(db, body, expr);
+    let callee = match expr.data(db, body) {
+        Partial::Present(Expr::Block(stmts, _)) => {
+            let Partial::Present(Stmt::Expr(tail)) = stmts.last()?.data(db, body) else {
+                return None;
+            };
+            return probe(*tail);
+        }
+        Partial::Present(Expr::If(_, then, Some(other))) => {
+            return probe(*then).or_else(|| probe(*other));
+        }
+        Partial::Present(Expr::Match(_, Partial::Present(arms))) => {
+            return arms.iter().find_map(|arm| probe(arm.body));
+        }
+        Partial::Present(Expr::Path(Partial::Present(path))) => {
+            let res = resolve_path(
+                db,
+                *path,
+                body.scope(),
+                super::const_ty::assumptions_for_body(db, body),
+                false,
+            )
+            .ok()?;
+            let (PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) = res else {
+                return None;
+            };
+            return Some(TyId::type_of_kind(db, ty.kind(db).clone()));
+        }
+        Partial::Present(Expr::Call(callee, _)) => callee,
+        _ => return None,
+    };
+    let Partial::Present(Expr::Path(Partial::Present(callee_path))) = callee.data(db, body) else {
+        return None;
+    };
+    if let Ok(res) = resolve_path(
+        db,
+        *callee_path,
+        body.scope(),
+        super::const_ty::assumptions_for_body(db, body),
+        true,
+    ) && let Some(ScopeId::Item(ItemKind::Func(func))) = res.as_scope(db)
         && let Some(hir_ret_ty) = func.ret_type_ref(db)
     {
         let ret_ty = lower_hir_ty(
@@ -481,13 +548,60 @@ fn infer_type_expr_expected_ty<'db>(db: &'db dyn HirAnalysisDb, body: Body<'db>)
             PredicateListId::empty_list(db),
         );
         if ret_ty.is_type_val(db).is_some() {
-            return ret_ty;
+            return Some(ret_ty);
+        }
+        let owner = GenericParamOwner::Func(func);
+        let params = collect_generic_params(db, owner);
+        let offset = params.offset_to_explicit_params_position(db);
+        let cx = LoweringContext::new();
+        let written = lower_generic_arg_list(
+            db,
+            callee_path.generic_args(db),
+            body.scope(),
+            super::const_ty::assumptions_for_body(db, body),
+            &cx,
+        );
+        use super::{canonical::Canonicalized, unify::UnificationTable};
+        use crate::analysis::name_resolution::method_selection::MethodCandidate;
+
+        // Only inherit the receiver bindings. Complete the method's own
+        // arguments from the written path and its defaults below.
+        let resolved: &[TyId<'db>] = match res {
+            PathRes::Func(ty) => ty.generic_args(db),
+            PathRes::TraitMethod(inst, _) => inst.args(db),
+            PathRes::Method(_, MethodCandidate::InherentMethod(cand)) => cand
+                .extract(&mut UnificationTable::new(db))
+                .func_ty
+                .generic_args(db),
+            PathRes::Method(
+                receiver,
+                MethodCandidate::TraitMethod(cand) | MethodCandidate::NeedsConfirmation(cand),
+            ) => Canonicalized::new(db, receiver)
+                .extract_solution(&mut UnificationTable::new(db), cand.inst)
+                .args(db),
+            _ => &[],
+        };
+        let parent = resolved
+            .get(..offset)
+            .unwrap_or_else(|| &params.params(db)[..offset]);
+        // complete_args uses the parent for defaults but returns only
+        // explicit arguments. The return binder needs the full schema.
+        if let Ok(explicit) = params.complete_args(
+            db,
+            parent,
+            &written,
+            DefaultApplication::StructuralMetadata(&cx),
+        ) && let Ok(subst) = CompleteSubst::for_owner(db, owner, [parent, &explicit].concat())
+            && let Ok(ret_ty) = Binder::bind(owner, ret_ty).instantiate_subst(db, &subst)
+            && ret_ty.is_type_val(db).is_some()
+        {
+            return Some(ret_ty);
         }
     }
-    TyId::type_ty(db)
+    None
 }
 
-fn build_stuck_type_eval<'db>(
+pub(super) fn build_stuck_type_eval<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
     expected: TyId<'db>,
@@ -507,7 +621,10 @@ fn build_stuck_type_eval<'db>(
         .exprs(db)
         .get(root_expr)
         .and_then(|e| e.clone().to_opt())
+        // Call stores neither a value receiver nor the trait dispatch context.
+        && typed_body.call_receiver(db, root_expr).is_none()
         && let Some(callable) = typed_body.callable_expr(root_expr)
+        && callable.trait_inst().is_none()
     {
         let mut extracted_args = Vec::with_capacity(call_args.len());
         let mut all_extracted = true;
@@ -561,7 +678,7 @@ fn build_stuck_type_eval<'db>(
             return match capture {
                 ConstCaptureEnv::Bound(subst) => {
                     crate::analysis::ty::subst::substitute_complete(db, eval_ty, &subst)
-                        .unwrap_or(eval_ty)
+                        .unwrap_or_else(|_| TyId::invalid(db, InvalidCause::Other))
                 }
                 ConstCaptureEnv::Empty | ConstCaptureEnv::Identity(_) => eval_ty,
             };
@@ -583,19 +700,6 @@ fn lower_type_expr_body_cycle_initial<'db>(
     _: ConstBodyLowering,
 ) -> TyId<'db> {
     TyId::invalid(db, InvalidCause::TypeLoweringCycle)
-}
-
-/// Whether lowering reads an anonymous constant as the constant, trait
-/// constant, const type or unit variant its lone path names, rather than
-/// checking it as a body (see `lower_const_body_path`).
-pub(crate) fn const_body_names_a_constant<'db>(
-    db: &'db dyn HirAnalysisDb,
-    body: Body<'db>,
-    scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
-) -> bool {
-    const_body_simple_path(db, body).is_some()
-        && lower_const_body_path(db, body, scope, assumptions, &LoweringContext::new()).is_some()
 }
 
 /// How an anonymous constant that is a lone path lowers: to the constant,
@@ -764,6 +868,7 @@ fn lower_trait_family<'db>(
         bindings,
         ..
     } = parts;
+    super::generic_defaults::complete_closed_family_defaults(db, trait_, lowering_cx, &mut args);
     let mut bindings: Vec<(AssocBinding<'db>, TyId<'db>)> = bindings.into_iter().collect();
     bindings.sort_by(|(lhs, _), (rhs, _)| lhs.canonical_cmp(db, rhs));
     let head = TyId::new(
@@ -1180,11 +1285,6 @@ fn lower_type_alias_from_hir_in_mode<'db>(
         )
     ) {
         TyId::invalid(db, InvalidCause::AliasCycle(smallvec![alias]))
-    } else if matches!(
-        alias_to.data(db),
-        TyData::Invalid(InvalidCause::DeferredTypeExpr)
-    ) {
-        alias_to
     } else if alias_to.has_invalid(db) {
         if let Some(ref cause @ InvalidCause::ConstEvalInvalidOperation { ref message, .. }) =
             crate::analysis::ty::ty_error::first_invalid_ty_cause(db, alias_to)
@@ -1288,6 +1388,10 @@ impl<'db> TyAlias<'db> {
 
     pub fn alias_to(&self, db: &'db dyn HirAnalysisDb) -> Binder<'db, TyId<'db>> {
         Binder::bind(self.alias.into(), self.template.rhs(db))
+    }
+
+    pub(crate) fn formed_types(&self, db: &'db dyn HirAnalysisDb) -> &'db [TyId<'db>] {
+        self.template.formed_types(db)
     }
 
     pub(crate) fn instantiated_formed_types(
@@ -1409,7 +1513,7 @@ pub(crate) fn lower_generic_arg_list_reporting<'db>(
                 invalid_argument(index, InvalidCause::AssocBindingNotOnTrait)
             }
             // Kind arguments are only valid on `Type<K>`, handled in path resolution.
-            GenericArg::Kind(_) => invalid_argument(index, InvalidCause::Other),
+            GenericArg::Kind(_) => invalid_argument(index, InvalidCause::KindArgOutsideType),
         })
         .collect()
 }
@@ -1628,6 +1732,17 @@ impl<'db> ParamSchemaId<'db> {
         })
     }
 
+    pub(crate) fn explicit_default_dependencies(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        index: SourceParamIndex,
+    ) -> Option<ParamDomainId<'db>> {
+        let set = self.param_set(db);
+        let offset = set.offset_to_explicit_params_position(db);
+        (index.0 < set.explicit_param_count(db))
+            .then(|| ParamDomainId::range(db, self, offset, index.0))
+    }
+
     /// The source parameter whose allowed default dependencies are the
     /// leading `len` slots; the inverse of `allowed_default_dependencies`.
     pub(crate) fn default_dependency_index(
@@ -1642,20 +1757,23 @@ impl<'db> ParamSchemaId<'db> {
     }
 }
 
-/// The leading `len` slots of one parameter schema: the full schema, a
-/// default's allowed prefix, or a deferred const's capture set.
+/// A contiguous slice `start..start + len` of one parameter schema: the full
+/// schema, a default's allowed prefix, an explicit-only default slice, or a
+/// deferred const's capture set.
 #[salsa::interned]
 #[derive(Debug)]
 pub struct ParamDomainId<'db> {
     #[returns(copy)]
     pub schema: ParamSchemaId<'db>,
     #[returns(copy)]
+    pub start: usize,
+    #[returns(copy)]
     pub len: usize,
 }
 
 impl<'db> ParamDomainId<'db> {
     pub fn full(db: &'db dyn HirAnalysisDb, schema: ParamSchemaId<'db>) -> Self {
-        Self::prefix(db, schema, schema.keys(db).len())
+        Self::range(db, schema, 0, schema.keys(db).len())
     }
 
     pub(crate) fn prefix(
@@ -1663,20 +1781,31 @@ impl<'db> ParamDomainId<'db> {
         schema: ParamSchemaId<'db>,
         len: usize,
     ) -> Self {
+        Self::range(db, schema, 0, len)
+    }
+
+    pub(crate) fn range(
+        db: &'db dyn HirAnalysisDb,
+        schema: ParamSchemaId<'db>,
+        start: usize,
+        len: usize,
+    ) -> Self {
         assert!(
-            len <= schema.keys(db).len(),
+            start + len <= schema.keys(db).len(),
             "parameter domain exceeds schema"
         );
-        Self::new(db, schema, len)
+        Self::new(db, schema, start, len)
     }
 
     pub fn slots(self, db: &'db dyn HirAnalysisDb) -> impl Iterator<Item = LoweredSlot> {
-        (0..self.len(db)).map(LoweredSlot)
+        let start = self.start(db);
+        (start..start + self.len(db)).map(LoweredSlot)
     }
 
     pub fn position_for(self, db: &'db dyn HirAnalysisDb, key: ParamKey<'db>) -> Option<usize> {
         let slot = self.schema(db).slot_for(db, key)?;
-        (slot.0 < self.len(db)).then_some(slot.0)
+        let start = self.start(db);
+        (slot.0 >= start && slot.0 < start + self.len(db)).then(|| slot.0 - start)
     }
 }
 
@@ -1763,7 +1892,8 @@ impl<'db> PartialSubst<'db> {
     /// Completes the substitution, leaving unbound slots at their declaration
     /// formals.
     pub fn residualize(&self, db: &'db dyn HirAnalysisDb) -> CompleteSubst<'db> {
-        CompleteSubst::from_optional_values(db, self.domain, |slot| self.values[slot.0])
+        let start = self.domain.start(db);
+        CompleteSubst::from_optional_values(db, self.domain, |slot| self.values[slot.0 - start])
     }
 }
 
@@ -1813,7 +1943,8 @@ impl<'db> CompleteSubst<'db> {
             prefix.len() <= domain.len(db),
             "substitution prefix exceeds its domain"
         );
-        Self::from_optional_values(db, domain, |slot| prefix.get(slot.0).copied())
+        let start = domain.start(db);
+        Self::from_optional_values(db, domain, |slot| prefix.get(slot.0 - start).copied())
     }
 
     fn from_optional_values(
@@ -1833,6 +1964,18 @@ impl<'db> CompleteSubst<'db> {
             })
             .collect();
         Self { domain, values }
+    }
+
+    /// Extend a slice to a prefix, leaving earlier slots at their formals.
+    pub(crate) fn with_leading_formals(self, db: &'db dyn HirAnalysisDb) -> Self {
+        let start = self.domain.start(db);
+        if start == 0 {
+            return self;
+        }
+        let prefix = ParamDomainId::prefix(db, self.domain.schema(db), start + self.domain.len(db));
+        Self::from_optional_values(db, prefix, |slot| {
+            self.values.get(slot.0.checked_sub(start)?).copied()
+        })
     }
 
     /// Maps each value while keeping the domain.
@@ -2952,6 +3095,25 @@ mod m {
                 expected: usize_ty,
                 given: u8_ty,
             })
+        );
+    }
+
+    #[test]
+    fn explicit_only_domain_position_for_excluded_self_slot_returns_none() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("excluded_self_slot.fe".into(), "trait Foo<T, U> {}\n");
+        let (top_mod, _) = db.top_mod(file);
+        let trait_ = top_mod.all_traits(&db)[0];
+        let owner = GenericParamOwner::Trait(trait_);
+        let schema = ParamSchemaId::full(&db, owner);
+        let explicit_domain = ParamDomainId::range(&db, schema, 1, schema.keys(&db).len() - 1);
+        let self_key = schema.keys(&db)[0];
+        assert_eq!(explicit_domain.start(&db), 1);
+        assert_eq!(explicit_domain.position_for(&db, self_key), None);
+        let first_explicit_key = schema.keys(&db)[1];
+        assert_eq!(
+            explicit_domain.position_for(&db, first_explicit_key),
+            Some(0)
         );
     }
 }

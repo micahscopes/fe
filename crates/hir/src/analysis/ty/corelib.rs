@@ -278,6 +278,17 @@ define_runtime_intrinsics! {
 }
 
 impl RuntimeBuiltinFuncKind {
+    /// The Fe routine substituted for this builtin during runtime lowering.
+    pub fn hash_routine_path(self, evm: bool) -> Option<&'static str> {
+        match (self, evm) {
+            (Self::Keccak256, false) => Some("core::hash::keccak_raw"),
+            (Self::IntrinsicKeccak256, false) => Some("core::hash::keccak_packed"),
+            (Self::IntrinsicKeccakWords, false) => Some("core::hash::keccak_words"),
+            (Self::Sha256Compress, true) => Some("core::hash::sha256_compress_routine"),
+            _ => None,
+        }
+    }
+
     /// Whether this is a panic with a payload value: `panic_with_value`, or
     /// `panic_unwrap_err`, which `Result::unwrap` panics with. Both revert
     /// with the payload's encoding and behave alike everywhere, except for
@@ -305,6 +316,8 @@ pub(crate) enum ReflectIntrinsic {
     TypeEq,
     SizeOf,
     KindOf,
+    Describe,
+    FieldType,
     FieldCount,
     Field,
     FieldIndex,
@@ -481,6 +494,10 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::SizeOf))
     } else if lib_func_matches(db, func, "core::reflect::__reflect_kind_of") {
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::KindOf))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_describe") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Describe))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_field_type") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FieldType))
     } else if lib_func_matches(db, func, "core::reflect::__reflect_field_count") {
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FieldCount))
     } else if lib_func_matches(db, func, "core::reflect::__reflect_field") {

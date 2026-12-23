@@ -1,7 +1,7 @@
 use common::layout::{EnumMemoryLayout, MemoryLayout, PlacedFields, enum_tag_bits};
 use num_bigint::{BigInt, Sign};
 use num_traits::ToPrimitive;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use salsa::SalsaValue;
 
 use crate::analysis::{
@@ -221,15 +221,23 @@ pub(crate) fn fixed_string_capacity_bytes<'db>(
 /// Compares types by their const identities, so a deferred extent and the
 /// value it evaluates to name the same type.
 pub(crate) fn const_identity_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
-    struct ConstIdentity;
+    #[derive(Default)]
+    struct ConstIdentity<'db> {
+        memo: FxHashMap<TyId<'db>, TyId<'db>>,
+    }
 
-    impl<'db> TyFolder<'db> for ConstIdentity {
+    impl<'db> TyFolder<'db> for ConstIdentity<'db> {
         fn fold_ty(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
-            normalize_const_tys_for_comparison(db, ty.super_fold_with(db, self))
+            if let Some(&normalized) = self.memo.get(&ty) {
+                return normalized;
+            }
+            let normalized = normalize_const_tys_for_comparison(db, ty.super_fold_with(db, self));
+            self.memo.insert(ty, normalized);
+            normalized
         }
     }
 
-    ty.fold_with(db, &mut ConstIdentity)
+    ty.fold_with(db, &mut ConstIdentity::default())
 }
 
 fn verify_sem_const_children<'db>(
@@ -287,8 +295,14 @@ fn verify_sem_const_shape_impl<'db>(
         SemConstValue::Type(inner) => {
             if inner.has_invalid(db) {
                 Err("compile-time type value contains an invalid type")
-            } else if inner.contains_compile_time_only(db) {
-                Err("compile-time-only type cannot be a `Type` value")
+            } else if let Some(message) = inner
+                .runtime_shape(
+                    db,
+                    crate::analysis::ty::trait_resolution::PredicateListId::empty_list(db),
+                )
+                .type_value_error()
+            {
+                Err(message)
             } else {
                 Ok(())
             }
@@ -1039,16 +1053,22 @@ pub(crate) fn runtime_size_bytes_with_source<'db>(
             .transpose()
     }
 
+    #[derive(Default)]
+    struct LayoutState<'db> {
+        visiting: FxHashSet<TyId<'db>>,
+        completed: FxHashMap<(TyId<'db>, TyId<'db>), (MemoryLayout, bool)>,
+    }
+
     /// `fields` placed like a struct's, if every field has a layout, together
     /// with whether any field is uninhabited.
     fn place_fields<'db>(
         db: &'db dyn HirAnalysisDb,
         fields: impl IntoIterator<Item = ConcreteTypeView<'db>>,
-        visiting: &mut FxHashSet<TyId<'db>>,
+        state: &mut LayoutState<'db>,
     ) -> Result<Option<(PlacedFields, bool)>, RuntimeSizeError<'db>> {
         let Some(entries) = fields
             .into_iter()
-            .map(|field| inner(db, field.canonical, field.source, visiting))
+            .map(|field| inner(db, field.canonical, field.source, state))
             .collect::<Result<Option<Vec<_>>, _>>()?
         else {
             return Ok(None);
@@ -1065,9 +1085,9 @@ pub(crate) fn runtime_size_bytes_with_source<'db>(
     fn struct_layout<'db>(
         db: &'db dyn HirAnalysisDb,
         fields: impl IntoIterator<Item = ConcreteTypeView<'db>>,
-        visiting: &mut FxHashSet<TyId<'db>>,
+        state: &mut LayoutState<'db>,
     ) -> Result<Option<(MemoryLayout, bool)>, RuntimeSizeError<'db>> {
-        place_fields(db, fields, visiting)?
+        place_fields(db, fields, state)?
             .map(|(fields, uninhabited)| {
                 if uninhabited {
                     Ok((EMPTY, true))
@@ -1087,10 +1107,14 @@ pub(crate) fn runtime_size_bytes_with_source<'db>(
         db: &'db dyn HirAnalysisDb,
         ty: TyId<'db>,
         source: TyId<'db>,
-        visiting: &mut FxHashSet<TyId<'db>>,
+        state: &mut LayoutState<'db>,
     ) -> Result<Option<(MemoryLayout, bool)>, RuntimeSizeError<'db>> {
-        if !visiting.insert(ty) {
+        if !state.visiting.insert(ty) {
             return Ok(None);
+        }
+        if let Some(&layout) = state.completed.get(&(ty, source)) {
+            state.visiting.remove(&ty);
+            return Ok(Some(layout));
         }
         let target = db.compilation_settings().target(db);
 
@@ -1118,7 +1142,7 @@ pub(crate) fn runtime_size_bytes_with_source<'db>(
                     .into_iter()
                     .zip(source_fields)
                     .map(|(canonical, source)| ConcreteTypeView::new(canonical, source)),
-                visiting,
+                state,
             )?
         } else if matches!(
             ty.base_ty(db).data(db),
@@ -1134,7 +1158,7 @@ pub(crate) fn runtime_size_bytes_with_source<'db>(
             match (args.first().copied(), array_len(db, ty, source)?) {
                 (Some(elem), Some(len)) => {
                     let source_elem = source_args.first().copied().unwrap_or(elem);
-                    inner(db, elem, source_elem, visiting)?
+                    inner(db, elem, source_elem, state)?
                         .map(|(elem, elem_uninhabited)| {
                             let uninhabited = len > 0 && elem_uninhabited;
                             if uninhabited {
@@ -1166,15 +1190,13 @@ pub(crate) fn runtime_size_bytes_with_source<'db>(
                     match args.first().copied() {
                         Some(inner_ty) => {
                             let source_inner_ty = source_args.first().copied().unwrap_or(inner_ty);
-                            inner(db, inner_ty, source_inner_ty, visiting)?.map(
-                                |(_, uninhabited)| {
-                                    if uninhabited {
-                                        (EMPTY, true)
-                                    } else {
-                                        (target.pointer_memory_layout(), false)
-                                    }
-                                },
-                            )
+                            inner(db, inner_ty, source_inner_ty, state)?.map(|(_, uninhabited)| {
+                                if uninhabited {
+                                    (EMPTY, true)
+                                } else {
+                                    (target.pointer_memory_layout(), false)
+                                }
+                            })
                         }
                         None => Some((target.pointer_memory_layout(), false)),
                     }
@@ -1188,18 +1210,14 @@ pub(crate) fn runtime_size_bytes_with_source<'db>(
             }
         } else if ty.is_struct(db) {
             let adt = ty.adt_def(db).expect("struct has an ADT definition");
-            struct_layout(
-                db,
-                adt_variant_field_views(db, adt, 0, ty, source)?,
-                visiting,
-            )?
+            struct_layout(db, adt_variant_field_views(db, adt, 0, ty, source)?, state)?
         } else if let Some(enum_) = ty.as_enum(db) {
             let adt = enum_.as_adt(db);
             let tag = target.scalar_memory_layout(enum_tag_bits(enum_.len_variants(db)));
             (0..adt.fields(db).len())
                 .map(|variant_idx| {
                     let fields = adt_variant_field_views(db, adt, variant_idx, ty, source)?;
-                    place_fields(db, fields, visiting)
+                    place_fields(db, fields, state)
                 })
                 .collect::<Result<Option<Vec<_>>, _>>()?
                 .map(|variants| {
@@ -1220,11 +1238,15 @@ pub(crate) fn runtime_size_bytes_with_source<'db>(
         if result.is_some_and(|(layout, _)| layout.size > target.max_memory_size()) {
             return Err(RuntimeSizeError::Overflow);
         }
-        visiting.remove(&ty);
+        state.visiting.remove(&ty);
+        // A back edge propagates None through every enclosing layout.
+        if let Some(layout) = result {
+            state.completed.insert((ty, source), layout);
+        }
         Ok(result)
     }
 
-    let layout = inner(db, view.canonical, view.source, &mut FxHashSet::default())?;
+    let layout = inner(db, view.canonical, view.source, &mut LayoutState::default())?;
     if layout.is_none() && ty_is_fully_ground(db, view.canonical) {
         return Err(RuntimeSizeError::UnavailableConcrete);
     }
