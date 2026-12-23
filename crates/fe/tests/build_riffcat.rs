@@ -133,53 +133,112 @@ fn riffcat_passes_link_snapshots_and_filter_contracts() {
     let dir = build("ir,riffcat-sonatina,riffcat-passes", false);
     let passes = dir.join("embedded_contract_bytecode.passes");
     let store = passes.join("graph");
-    let snapshots = rows(passes.join("units.jsonl"));
+    use std::io::{BufRead, BufReader};
+    let mut snapshots = BufReader::new(fs::File::open(passes.join("units.jsonl")).unwrap()).lines();
     let optimized = rows(dir.join("embedded_contract_bytecode.units.jsonl"));
     let units = rows(store.join("units.jsonl"));
     let edges = rows(store.join("edges.jsonl"));
     let witnesses = rows(passes.join("witnesses.jsonl"));
-    assert_eq!(
-        (snapshots.len(), units.len(), edges.len(), optimized.len()),
-        (4, 4, 2, 2)
-    );
+    assert_eq!(optimized.len(), 2);
+    assert_eq!(units.len(), edges.len() + optimized.len());
     assert!(dir.join("embedded_contract_bytecode.sona").is_file());
-    for (i, unit) in units.iter().enumerate() {
-        let mut graph = snapshots[i]["graph"].clone();
-        graph["graph_key"]["local"] = "entry".into();
+    let mut keys = std::collections::HashSet::new();
+    let mut terminals = Vec::new();
+    let mut cursor = 0;
+    let mut edges = edges.iter();
+    for (package, optimized) in optimized.iter().enumerate() {
+        let prefix = format!("embedded_contract_bytecode:{package}:");
+        let mut count = 0;
+        let mut previous = None;
+        let mut terminal = None;
+        while let Some(unit) = units
+            .get(cursor)
+            .filter(|u| u["label"].as_str().unwrap().starts_with(&prefix))
+        {
+            let mut snapshot: Value =
+                serde_json::from_str(&snapshots.next().unwrap().unwrap()).unwrap();
+            let graph = &mut snapshot["graph"];
+            assert!(keys.insert(graph["graph_key"]["local"].clone()));
+            graph["graph_key"]["local"] = "entry".into();
+            let bytes = fs::read(
+                store
+                    .join("blobs")
+                    .join(unit["payload_sha256"].as_str().unwrap()),
+            )
+            .unwrap();
+            assert_eq!(&serde_json::from_slice::<Value>(&bytes).unwrap(), graph);
+            let hash = hex::encode(Sha256::digest(&bytes));
+            assert_eq!(unit["payload_sha256"], hash);
+            let address = hex::encode(Sha256::digest(
+                serde_json::to_vec(&("artifact/1", "sonatina-ir/1", hash)).unwrap(),
+            ));
+            assert_eq!(unit["address"], address);
+            if let Some(src) = previous {
+                let edge = edges.next().unwrap();
+                assert_eq!(edge["src"], src);
+                assert_eq!(edge["dst"], address);
+                assert_eq!(edge["evidence"], "unverified_attempt");
+                assert_ne!(edge["rule_or_pass"], "evm-optimize");
+                assert_eq!(
+                    unit["label"],
+                    format!("{prefix}{count}:{}", edge["rule_or_pass"].as_str().unwrap())
+                );
+                assert!(
+                    edge["scope_note"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("pass={count} changed="))
+                );
+                terminal = Some(&edge["id"]);
+                count += 1;
+            }
+            previous = Some(address);
+            cursor += 1;
+        }
+        assert!(count > 1);
+        let mut post = optimized["graph"].clone();
+        post["graph_key"]["local"] = "entry".into();
         let bytes = fs::read(
             store
                 .join("blobs")
-                .join(unit["payload_sha256"].as_str().unwrap()),
+                .join(units[cursor - 1]["payload_sha256"].as_str().unwrap()),
         )
         .unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), graph);
-        let hash = hex::encode(Sha256::digest(&bytes));
-        assert_eq!(unit["payload_sha256"], hash);
-        let address = hex::encode(Sha256::digest(
-            serde_json::to_vec(&("artifact/1", "sonatina-ir/1", hash)).unwrap(),
-        ));
-        let edge = &edges[i / 2];
-        assert_eq!(unit["address"], address);
-        assert_eq!(edge[if i % 2 == 0 { "src" } else { "dst" }], address);
-        assert_eq!(edge["evidence"], "unverified_attempt");
-        if i % 2 == 1 {
-            let mut post = optimized[i / 2]["graph"].clone();
-            post["graph_key"]["local"] = "entry".into();
-            assert_eq!(post, graph);
-            assert!(
-                witnesses
-                    .iter()
-                    .any(|w| w["edge_id"] == edge["id"] && w["kind"] == "backend_layout")
-            );
+        assert_eq!(post, serde_json::from_slice::<Value>(&bytes).unwrap());
+        let id = terminal.unwrap();
+        assert!(witnesses.iter().any(|w| &w["edge_id"] == id));
+        terminals.push(id);
+    }
+    assert!(snapshots.next().is_none() && edges.next().is_none());
+    let mut recorded = 0;
+    for w in witnesses {
+        assert!(terminals.contains(&&w["edge_id"]));
+        assert_eq!(w["kind"], "backend_layout");
+        for f in w["functions"].as_array().unwrap() {
+            for b in f["blocks"].as_array().unwrap() {
+                assert_eq!(b["entry_stack_recorded"], true);
+                assert!(b["entry_stack"].is_array());
+                assert_eq!(b["offset"].is_null(), b["byte_len"].is_null());
+                if let Some(start) = b["offset"].as_u64() {
+                    assert!(
+                        start + b["byte_len"].as_u64().unwrap() <= w["code_size"].as_u64().unwrap()
+                    );
+                }
+                recorded += 1;
+            }
         }
     }
+    assert!(recorded > 0);
     let child = build("riffcat-passes", true);
     assert_eq!(fs::read_dir(&child).unwrap().count(), 1);
-    let selected = rows(child.join("embedded_contract_bytecode.passes/units.jsonl"));
-    assert_eq!(selected.len(), 2);
-    for unit in selected {
-        let text = unit.to_string();
+    let selected =
+        fs::File::open(child.join("embedded_contract_bytecode.passes/units.jsonl")).unwrap();
+    let mut count = 0;
+    for line in BufReader::new(selected).lines() {
+        let text = line.unwrap();
         assert!(text.contains("contract_runtime_root_Child"));
         assert!(!text.contains("contract_runtime_root_Factory"));
+        count += 1;
     }
+    assert!(count > 2);
 }

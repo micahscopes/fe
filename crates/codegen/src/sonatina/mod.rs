@@ -4,7 +4,8 @@ mod native_tests;
 pub(crate) mod observability;
 mod riffcat;
 mod snapshots;
-pub use snapshots::{PipelineSnapshot, SnapshotOptions, Snapshots};
+pub use riffcat::PassGraph;
+pub use snapshots::{PassSnapshot, PipelineSnapshot, SnapshotOptions, Snapshots};
 #[cfg(feature = "wasm")]
 mod wasm;
 #[cfg(feature = "wasm")]

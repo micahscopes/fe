@@ -5,12 +5,17 @@ use codegen::Snapshots;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{fs, io, sync::Arc};
+use std::{
+    fs,
+    io::{self, BufWriter, Write},
+    sync::Arc,
+};
 
 const RECIPE: &str = "sonatina-ir/1";
 
-fn envelope(graph: &Value, label: &str, ordinal: usize) -> Value {
-    let mut unit = json!({"recipe":RECIPE,"population":"sonatina-validate/battery-1","name":label,"graph":graph});
+fn envelope(graph: Value, label: &str, ordinal: usize) -> Value {
+    let mut unit = json!({"recipe":RECIPE,"population":"sonatina-validate/battery-1","name":label});
+    unit["graph"] = graph;
     // Only the admission envelope needs a file-local key. The graph blob
     // keeps the reference entry key regardless of its position or label.
     if ordinal != 0 {
@@ -22,7 +27,7 @@ fn envelope(graph: &Value, label: &str, ordinal: usize) -> Value {
 pub(super) fn optimized_units(stem: &str, modules: &[Arc<Snapshots>]) -> String {
     let mut lines = String::new();
     for (i, module) in modules.iter().enumerate() {
-        lines.push_str(&envelope(&module.post, &format!("{stem}:{i}"), i).to_string());
+        lines.push_str(&envelope(module.post.clone(), &format!("{stem}:{i}"), i).to_string());
         lines.push('\n');
     }
     lines
@@ -56,10 +61,9 @@ fn hash(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn row(out: &mut Vec<u8>, value: impl Serialize) -> io::Result<()> {
+fn row(out: &mut impl Write, value: impl Serialize) -> io::Result<()> {
     serde_json::to_writer(&mut *out, &value)?;
-    out.push(b'\n');
-    Ok(())
+    out.write_all(b"\n")
 }
 
 fn fact(out: &mut Vec<u8>, kind: &str, data: impl Serialize) -> io::Result<String> {
@@ -70,9 +74,8 @@ fn fact(out: &mut Vec<u8>, kind: &str, data: impl Serialize) -> io::Result<Strin
     Ok(id)
 }
 
-#[derive(Default)]
 struct Streams {
-    snapshots: Vec<u8>,
+    snapshots: BufWriter<fs::File>,
     units: Vec<u8>,
     edges: Vec<u8>,
     witnesses: Vec<u8>,
@@ -82,15 +85,16 @@ impl Streams {
     fn snapshot(
         &mut self,
         store: &Utf8Path,
-        graph: &Value,
+        graph: &codegen::PassGraph,
         label: &str,
         ordinal: usize,
     ) -> io::Result<String> {
-        row(&mut self.snapshots, envelope(graph, label, ordinal))?;
-        let bytes = serde_json::to_vec(graph)?;
+        let graph = graph.to_json();
+        let bytes = serde_json::to_vec(&graph)?;
         let digest = hash(&bytes);
         let address = hash(&serde_json::to_vec(&("artifact/1", RECIPE, &digest))?);
         fs::write(store.join("blobs").join(&digest), &bytes)?;
+        row(&mut self.snapshots, envelope(graph, label, ordinal))?;
         fact(
             &mut self.units,
             "unit",
@@ -115,40 +119,56 @@ pub(super) fn write_passes(
 ) -> io::Result<()> {
     let store = dir.join("graph");
     fs::create_dir_all(store.join("blobs"))?;
-    let mut streams = Streams::default();
+    let mut streams = Streams {
+        snapshots: BufWriter::new(fs::File::create(dir.join("units.jsonl"))?),
+        units: Vec::new(),
+        edges: Vec::new(),
+        witnesses: Vec::new(),
+    };
     for (i, module) in modules.iter().enumerate() {
         let pipeline = module
             .pipeline
             .as_ref()
-            .ok_or_else(|| io::Error::other("missing pre-opt snapshot"))?;
+            .ok_or_else(|| io::Error::other("missing pass chain"))?;
         let label = format!("{stem}:{i}");
-        let src = streams.snapshot(&store, &pipeline.pre, &format!("{label}:pre-opt"), 2 * i)?;
-        let dst = streams.snapshot(
-            &store,
-            &module.post,
-            &format!("{label}:post-opt"),
-            2 * i + 1,
-        )?;
-        let edge_id = fact(
-            &mut streams.edges,
-            "edge",
-            Edge {
-                src: &src,
-                dst: &dst,
-                kind: "optimization",
-                producer: "fe/sonatina",
-                rule_or_pass: "evm-optimize",
-                evidence: "unverified_attempt",
-                fork_env: &pipeline.fork,
-                scope_note: &format!("{label} {settings}"),
-            },
-        )?;
+        // Interleave ordinals by package, so an edit changing one chain's
+        // length does not renumber its siblings. No passes means no edge
+        // and therefore no edge-linked layout witness.
+        let mut src = streams.snapshot(&store, &pipeline.pre, &format!("{label}:start"), i)?;
+        let mut terminal = None;
+        for (index, pass) in pipeline.passes.iter().enumerate() {
+            let dst = streams.snapshot(
+                &store,
+                &pass.post,
+                &format!("{label}:{index}:{}", pass.name),
+                (index + 1) * modules.len() + i,
+            )?;
+            terminal = Some(fact(
+                &mut streams.edges,
+                "edge",
+                Edge {
+                    src: &src,
+                    dst: &dst,
+                    kind: "optimization",
+                    producer: "fe/sonatina",
+                    rule_or_pass: pass.name,
+                    evidence: "unverified_attempt",
+                    fork_env: &pipeline.fork,
+                    scope_note: &format!(
+                        "{label} pass={index} changed={} {settings}",
+                        pass.changed
+                    ),
+                },
+            )?);
+            src = dst;
+        }
+        let Some(edge_id) = terminal else { continue };
         for mut witness in pipeline.layouts.iter().cloned() {
             witness["edge_id"] = json!(edge_id);
             row(&mut streams.witnesses, witness)?;
         }
     }
-    fs::write(dir.join("units.jsonl"), streams.snapshots)?;
+    streams.snapshots.flush()?;
     fs::write(dir.join("witnesses.jsonl"), streams.witnesses)?;
     fs::write(store.join("units.jsonl"), streams.units)?;
     fs::write(store.join("edges.jsonl"), streams.edges)?;

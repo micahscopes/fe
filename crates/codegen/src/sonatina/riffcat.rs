@@ -17,6 +17,7 @@ fn field(dimension: &str, name: &str, kind: &str, value: Json) -> Json {
     json!({"dimension":dimension,"name":name,"value":{"kind":kind,"value":value}})
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Node {
     fields: Vec<Json>,
     children: Vec<Node>,
@@ -275,7 +276,18 @@ fn function(symbols: &Symbols, id: FuncRef, func: &Function) -> Result<Node, Low
     Ok(node)
 }
 
-pub(super) fn graph(module: &Module) -> Result<Json, LowerError> {
+/// Ordered IR before expansion into path-keyed entities. Long list spines
+/// repeat their prefixes in the external graph, so cache the tree instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PassGraph(Node);
+
+impl PassGraph {
+    pub fn to_json(&self) -> Json {
+        Graph::default().finish(self.0.clone())
+    }
+}
+
+pub(super) fn graph(module: &Module) -> Result<PassGraph, LowerError> {
     let ctx = &module.ctx;
     let mut program = Node::statement("program")
         .key(&format!("\"{}\"", ctx.triple))
@@ -355,7 +367,7 @@ pub(super) fn graph(module: &Module) -> Result<Json, LowerError> {
         }
     });
     program.children.extend(extra);
-    Ok(Graph::default().finish(program))
+    Ok(PassGraph(program))
 }
 
 #[cfg(test)]
