@@ -929,6 +929,10 @@ pub enum QuoteHoleExpect {
     /// Non-spread expression hole in statement position (`ExprStmt`, `BlockExpr`,
     /// `QuoteStmtList`): expects `Code<Stmts>` or any `Expr` splice.
     StmtOrExpr,
+    /// Non-spread hole directly inside an unmarked `quote { ... }` block:
+    /// expects `Code<Item>` when the quote is typed as `Code<Item>`,
+    /// `Code<Pat>`/`Ident` when typed as `Code<Pat>`, or `StmtOrExpr` otherwise.
+    BlockTopLevel,
     /// Non-spread hole in an item list (`QuoteItemList`, `ItemList`,
     /// `ImplItemList`, `TraitItemList`, `ExternBlock`): expects `Code<Item>`.
     Item,
@@ -945,40 +949,74 @@ pub enum QuoteHoleExpect {
     Ident,
 }
 
+fn is_top_level_quote_block_hole(node: &parser::SyntaxNode) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let block = match parent.kind() {
+        SyntaxKind::BlockExpr => parent,
+        SyntaxKind::ExprStmt => {
+            let Some(grandparent) = parent.parent() else {
+                return false;
+            };
+            if grandparent.kind() != SyntaxKind::BlockExpr {
+                return false;
+            }
+            grandparent
+        }
+        _ => return false,
+    };
+    block
+        .parent()
+        .is_some_and(|p| p.kind() == SyntaxKind::QuoteExpr)
+}
+
 fn single_hole_expect(node: &parser::SyntaxNode) -> QuoteHoleExpect {
     let parent_kind = node.parent().map(|p| p.kind());
     match node.kind() {
-        SyntaxKind::QuoteHoleExpr => match parent_kind {
-            Some(
-                SyntaxKind::QuoteItemList
-                | SyntaxKind::ItemList
-                | SyntaxKind::ImplItemList
-                | SyntaxKind::TraitItemList
-                | SyntaxKind::Extern
-                | SyntaxKind::ExternItemList,
-            ) => QuoteHoleExpect::Item,
-            Some(SyntaxKind::ExprStmt | SyntaxKind::BlockExpr | SyntaxKind::QuoteStmtList) => {
-                QuoteHoleExpect::StmtOrExpr
+        SyntaxKind::QuoteHoleExpr => {
+            if is_top_level_quote_block_hole(node) {
+                return QuoteHoleExpect::BlockTopLevel;
             }
-            _ => QuoteHoleExpect::Expr,
-        },
+            match parent_kind {
+                Some(
+                    SyntaxKind::QuoteItemList
+                    | SyntaxKind::ItemList
+                    | SyntaxKind::ImplItemList
+                    | SyntaxKind::TraitItemList
+                    | SyntaxKind::Extern
+                    | SyntaxKind::ExternItemList,
+                ) => QuoteHoleExpect::Item,
+                Some(SyntaxKind::ExprStmt | SyntaxKind::BlockExpr | SyntaxKind::QuoteStmtList) => {
+                    QuoteHoleExpect::StmtOrExpr
+                }
+                _ => QuoteHoleExpect::Expr,
+            }
+        }
         SyntaxKind::QuoteHoleType => QuoteHoleExpect::Type,
         SyntaxKind::QuoteHolePat => QuoteHoleExpect::Pat,
         SyntaxKind::QuoteHoleArm => QuoteHoleExpect::Arm,
-        SyntaxKind::QuoteHole => match parent_kind {
-            Some(SyntaxKind::FieldExpr) => QuoteHoleExpect::FieldAccess,
-            Some(SyntaxKind::WhereClause) => QuoteHoleExpect::Spread(CodeKind::Where),
-            Some(
-                SyntaxKind::QuoteItemList
-                | SyntaxKind::ItemList
-                | SyntaxKind::ImplItemList
-                | SyntaxKind::TraitItemList
-                | SyntaxKind::Extern
-                | SyntaxKind::ExternItemList,
-            ) => QuoteHoleExpect::Item,
-            Some(SyntaxKind::BlockExpr | SyntaxKind::QuoteStmtList) => QuoteHoleExpect::StmtOrExpr,
-            _ => QuoteHoleExpect::Ident,
-        },
+        SyntaxKind::QuoteHole => {
+            if is_top_level_quote_block_hole(node) {
+                return QuoteHoleExpect::BlockTopLevel;
+            }
+            match parent_kind {
+                Some(SyntaxKind::FieldExpr) => QuoteHoleExpect::FieldAccess,
+                Some(SyntaxKind::WhereClause) => QuoteHoleExpect::Spread(CodeKind::Where),
+                Some(
+                    SyntaxKind::QuoteItemList
+                    | SyntaxKind::ItemList
+                    | SyntaxKind::ImplItemList
+                    | SyntaxKind::TraitItemList
+                    | SyntaxKind::Extern
+                    | SyntaxKind::ExternItemList,
+                ) => QuoteHoleExpect::Item,
+                Some(SyntaxKind::BlockExpr | SyntaxKind::QuoteStmtList) => {
+                    QuoteHoleExpect::StmtOrExpr
+                }
+                _ => QuoteHoleExpect::Ident,
+            }
+        }
         _ => QuoteHoleExpect::Expr,
     }
 }
@@ -1943,11 +1981,11 @@ fn collect_hook_generic_args<'db>(
         for &param in &full_params[args.len()..] {
             let is_effect = matches!(param.data(db), TyData::TyParam(p) if p.is_effect_provider());
             if is_effect {
-                if is_core_reflect_effect_param(db, hook_fn, effect_idx) {
+                if core_ctfe_root_effect_caps(db, hook_fn, effect_idx).is_some() {
                     args.push(compile_time_ty.unwrap_or(param));
                 } else {
                     return Err(format!(
-                        "`{protocol_label}` may only use the `core::reflect::Reflect` effect"
+                        "`{protocol_label}` may only use compile-time root effects (`Reflect`, `Assets`, or `CompileTime`)"
                     ));
                 }
                 effect_idx += 1;
@@ -2190,24 +2228,26 @@ fn format_eval_failure_diag<'db>(
 }
 
 /// Returns `true` if the `effect_idx`-th effect parameter of `func` resolves to
-/// the builtin `core::reflect::Reflect` definition.
-pub(crate) fn is_core_reflect_effect_param<'db>(
+/// Returns the compile-time root capability flags granted by `func`'s
+/// `effect_idx`-th `uses (...)` entry if it names `core::reflect::Reflect`,
+/// `core::reflect::CompileTime`, or `core::asset::Assets`.
+pub(crate) fn core_ctfe_root_effect_caps<'db>(
     db: &'db dyn HirAnalysisDb,
     func: crate::hir_def::Func<'db>,
     effect_idx: usize,
-) -> bool {
+) -> Option<crate::analysis::ty::const_check::EvalCaps> {
     use crate::analysis::name_resolution::{PathRes, resolve_path};
+    use crate::analysis::ty::const_check::EvalCaps;
     use crate::analysis::ty::trait_resolution::PredicateListId;
     use crate::hir_def::{Partial, TypeKind};
 
-    let Some(effect) = func.effects(db).data(db).get(effect_idx) else {
-        return false;
-    };
-    let Some(key_ty) = effect.key_ty.to_opt() else {
-        return false;
-    };
+    let effect = func.effects(db).data(db).get(effect_idx)?;
+    if effect.is_mut() {
+        return None;
+    }
+    let key_ty = effect.key_ty.to_opt()?;
     let TypeKind::Path(Partial::Present(path)) = key_ty.data(db) else {
-        return false;
+        return None;
     };
     let Ok(res) = resolve_path(
         db,
@@ -2216,24 +2256,39 @@ pub(crate) fn is_core_reflect_effect_param<'db>(
         PredicateListId::empty_list(db),
         false,
     ) else {
-        return false;
+        return None;
     };
-    let scope = match res {
-        PathRes::Trait(trait_inst) => trait_inst.def(db).scope(),
-        PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
-            if let Some(adt_ref) = ty.adt_ref(db) {
-                adt_ref.scope()
-            } else {
-                return false;
+    match res {
+        PathRes::Trait(trait_inst) => {
+            let def = trait_inst.def(db);
+            let scope = def.scope();
+            if scope.ingot(db).kind(db) != IngotKind::Core {
+                return None;
+            }
+            let top_mod = scope.top_mod(db).name(db).data(db).as_str();
+            let name = def.name(db).to_opt()?.data(db).as_str();
+            match (top_mod, name) {
+                ("reflect", "Reflect") => Some(EvalCaps::REFLECT),
+                ("asset", "Assets") => Some(EvalCaps::ASSETS),
+                _ => None,
             }
         }
-        _ => return false,
-    };
-    scope.ingot(db).kind(db) == IngotKind::Core
-        && scope.top_mod(db).name(db).data(db) == "reflect"
-        && scope
-            .name(db)
-            .is_some_and(|name| name.data(db) == "Reflect")
+        PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
+            let adt_ref = ty.adt_ref(db)?;
+            let scope = adt_ref.scope();
+            if scope.ingot(db).kind(db) != IngotKind::Core {
+                return None;
+            }
+            let top_mod = scope.top_mod(db).name(db).data(db).as_str();
+            let name = adt_ref.name(db)?.data(db).as_str();
+            if (top_mod, name) == ("reflect", "CompileTime") {
+                Some(EvalCaps::REFLECT_AND_ASSETS)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Returns `true` if `owner` explicitly declares a `core::reflect::Reflect` effect

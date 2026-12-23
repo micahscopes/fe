@@ -1033,6 +1033,7 @@ impl<'db> TyId<'db> {
         matches!(
             (top_mod, name.data(db).as_str()),
             ("reflect", "Field" | "Variant" | "Attr")
+                | ("asset", "Asset")
                 | (
                     "meta",
                     "Ident" | "Code" | "ParamBinding" | "PatScope" | "DiagSite"
