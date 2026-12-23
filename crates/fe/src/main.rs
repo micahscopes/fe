@@ -12,6 +12,7 @@ mod metadata_input;
 #[cfg(feature = "cranelift")]
 mod native;
 mod report;
+mod riffcat;
 mod test;
 mod trace;
 #[cfg(not(target_arch = "wasm32"))]
@@ -59,6 +60,8 @@ pub enum BuildEmit {
     Ir,
     /// Ordered sonatina-ir/1 graphs, one per optimized EVM module (<name>.units.jsonl).
     RiffcatSonatina,
+    /// Before and after Sonatina optimization, with graph facts and layout witnesses.
+    RiffcatPasses,
     Abi,
     Metadata,
     /// Code bytes of each function in a contract (`<Contract>.sizes.txt`).

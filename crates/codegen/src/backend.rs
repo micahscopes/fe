@@ -1,6 +1,6 @@
 use std::fmt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum OptLevel {
     O0,
     O1,
@@ -40,7 +40,7 @@ pub use sonatina_codegen::RunsTarget;
 
 /// Code generation settings. Without an explicit runs target, the backend
 /// uses the selected optimization level's normal policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Optimization {
     pub level: OptLevel,
     pub runs: Option<RunsTarget>,

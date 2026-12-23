@@ -9,6 +9,7 @@ sp1 = ["cranelift", "sonatina-cranelift/sp1"]
 wasm = ["dep:sonatina-wasm"]
 
 [dependencies]
+salsa.workspace = true
 driver = { path = "../driver", package = "fe-driver" }
 mir = { path = "../mir", package = "fe-mir" }
 hir.workspace = true
@@ -35,7 +36,6 @@ tracing.workspace = true
 [dev-dependencies]
 contract-harness = { path = "../contract-harness", package = "fe-contract-harness" }
 dir-test.workspace = true
-salsa.workspace = true
 test-utils.workspace = true
 url.workspace = true
 hir = { workspace = true, features = ["testutils"] }

@@ -199,6 +199,25 @@ module. Combine it with `ir` as `--emit ir,riffcat-sonatina` to also write
 Riffcat computes addresses on admission. Export does not run validation or
 claim that the module is executable by a scalar interpreter.
 
+Use `fe build --emit riffcat-passes` for the Sonatina optimization pipeline.
+It composes with `ir` and `riffcat-sonatina`. Each `<name>.passes/` contains
+
+- `units.jsonl` with paired pre-opt and post-opt graphs in module order.
+- `graph/` with content-addressed graph blobs, unit and edge facts, and
+  an empty metrics stream for `riffcat-graph merge`. Each edge records an
+  `unverified_attempt` across the whole pipeline. Its endpoints address
+  the compact graph JSON before file-local admission keys are assigned.
+- `witnesses.jsonl` with available backend section layouts keyed by edge ID.
+  These describe the snapshot module compiled as a whole. Fe can compile
+  deployment objects separately. Layouts include code and trailer sizes,
+  memory bases, function offsets and spill counts. A missing layout makes
+  no claim about stack placement.
+
+Only pass export requests backend lowering records. If a size retry changes
+the optimized graph, export fails to prevent a mismatched witness. Large
+unoptimized modules can produce large files because graph keys contain the
+full path to each node.
+
 ### Synopsis
 
 ```

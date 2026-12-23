@@ -101,26 +101,14 @@ impl Graph {
         self.add(&tail, "sonatina.nil", vec![]);
     }
 
-    fn unit(mut self, name: &str, ordinal: usize, program: Node) -> String {
+    fn finish(mut self, program: Node) -> Json {
         self.add("root", "sonatina.ir", vec![]);
         let body = self.child("root", "body");
         self.append(&body, program);
-        // Admission requires distinct graph keys within a JSONL file. Keep the
-        // reference key for the first module, independent of the display name.
-        let local = if ordinal == 0 {
-            "entry".to_owned()
-        } else {
-            format!("entry-{ordinal}")
-        };
-        let mut unit = json!({
-            "recipe":"sonatina-ir/1", "population":"sonatina-validate/battery-1", "name":format!("{name}:{ordinal}"),
-            "graph":{"graph_key":{"owner":{"kind":"lingo.entry","owner":"sonatina","local":"entry"},"local":local},
-            "edges":[]}
-        });
-        // Move the path-heavy arrays into the envelope without cloning them.
-        unit["graph"]["nodes"] = Json::Array(self.nodes);
-        unit["graph"]["children"] = Json::Array(self.children);
-        unit.to_string()
+        let mut graph = json!({"graph_key":{"owner":{"kind":"lingo.entry","owner":"sonatina","local":"entry"},"local":"entry"},"edges":[]});
+        graph["nodes"] = Json::Array(self.nodes);
+        graph["children"] = Json::Array(self.children);
+        graph
     }
 }
 
@@ -287,7 +275,7 @@ fn function(symbols: &Symbols, id: FuncRef, func: &Function) -> Result<Node, Low
     Ok(node)
 }
 
-pub(super) fn unit(module: &Module, name: &str, ordinal: usize) -> Result<String, LowerError> {
+pub(super) fn graph(module: &Module) -> Result<Json, LowerError> {
     let ctx = &module.ctx;
     let mut program = Node::statement("program")
         .key(&format!("\"{}\"", ctx.triple))
@@ -367,7 +355,7 @@ pub(super) fn unit(module: &Module, name: &str, ordinal: usize) -> Result<String
         }
     });
     program.children.extend(extra);
-    Ok(Graph::default().unit(name, ordinal, program))
+    Ok(Graph::default().finish(program))
 }
 
 #[cfg(test)]

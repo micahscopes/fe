@@ -71,6 +71,7 @@ struct EmitSelection {
     runtime_bytecode: bool,
     ir: bool,
     riffcat_sonatina: bool,
+    riffcat_passes: bool,
     abi: bool,
     metadata: bool,
     sizes: bool,
@@ -88,6 +89,7 @@ impl EmitSelection {
             runtime_bytecode: false,
             ir: false,
             riffcat_sonatina: false,
+            riffcat_passes: false,
             abi: false,
             metadata: false,
             sizes: false,
@@ -103,6 +105,7 @@ impl EmitSelection {
                 BuildEmit::RuntimeBytecode => selection.runtime_bytecode = true,
                 BuildEmit::Ir => selection.ir = true,
                 BuildEmit::RiffcatSonatina => selection.riffcat_sonatina = true,
+                BuildEmit::RiffcatPasses => selection.riffcat_passes = true,
                 BuildEmit::Abi => selection.abi = true,
                 BuildEmit::Metadata => selection.metadata = true,
                 BuildEmit::Sizes => selection.sizes = true,
@@ -116,8 +119,17 @@ impl EmitSelection {
         selection
     }
 
+    fn riffcat(self) -> Option<codegen::RiffcatMode> {
+        if self.riffcat_passes {
+            Some(codegen::RiffcatMode::Passes)
+        } else {
+            self.riffcat_sonatina
+                .then_some(codegen::RiffcatMode::Optimized)
+        }
+    }
+
     fn writes_ir(self) -> bool {
-        self.ir || self.riffcat_sonatina
+        self.ir || self.riffcat().is_some()
     }
 
     fn writes_any_bytecode(self) -> bool {
@@ -196,8 +208,8 @@ fn validate_build_request(
     #[cfg(not(feature = "cranelift"))]
     let _ = contract;
 
-    if emit.riffcat_sonatina && !matches!(backend, BuildBackend::Sonatina) {
-        return Err("`--emit riffcat-sonatina` requires `--backend sonatina`".to_string());
+    if emit.riffcat().is_some() && !matches!(backend, BuildBackend::Sonatina) {
+        return Err("Riffcat export requires `--backend sonatina`".to_string());
     }
     if emit.elf && backend.name() != "sp1" {
         return Err("`--emit elf` requires `--backend sp1`".to_string());
@@ -1549,7 +1561,7 @@ fn build_ingot(
                 optimization,
                 contract,
                 emit.ir,
-                emit.riffcat_sonatina.then_some(ir_file_stem),
+                emit.riffcat(),
             ) {
                 Ok(ir) => ir,
                 Err(err) => {
@@ -1557,7 +1569,14 @@ fn build_ingot(
                     return BuildSummary { had_errors: true };
                 }
             };
-            if let Err(err) = write_sonatina_artifacts(ir_out_dir, report_dir, ir_file_stem, ir) {
+            if let Err(err) = write_sonatina_artifacts(
+                ir_out_dir,
+                report_dir,
+                ir_file_stem,
+                ir,
+                emit,
+                optimization,
+            ) {
                 eprintln!("Error: {err}");
                 had_errors = true;
             }
@@ -1741,7 +1760,7 @@ fn build_top_mod(
                 optimization,
                 contract,
                 emit.ir,
-                emit.riffcat_sonatina.then_some(ir_file_stem),
+                emit.riffcat(),
             ) {
                 Ok(ir) => ir,
                 Err(err) => {
@@ -1750,7 +1769,14 @@ fn build_top_mod(
                     return BuildSummary { had_errors: true };
                 }
             };
-            if let Err(err) = write_sonatina_artifacts(ir_out_dir, report_dir, ir_file_stem, ir) {
+            if let Err(err) = write_sonatina_artifacts(
+                ir_out_dir,
+                report_dir,
+                ir_file_stem,
+                ir,
+                emit,
+                optimization,
+            ) {
                 eprintln!("Error: {err}");
                 had_errors = true;
             }
@@ -2589,12 +2615,26 @@ fn write_sonatina_artifacts(
     report_dir: Option<&Utf8Path>,
     stem: &str,
     artifacts: codegen::SonatinaArtifacts,
+    emit: EmitSelection,
+    optimization: Optimization,
 ) -> Result<(), String> {
     if let Some(ir) = artifacts.ir {
         write_named_ir_artifact(out_dir, report_dir, stem, "sona", &ir)?;
     }
-    if let Some(units) = artifacts.units {
+    if emit.riffcat_sonatina {
+        let units = crate::riffcat::optimized_units(stem, &artifacts.snapshots);
         write_named_ir_artifact(out_dir, report_dir, stem, "units.jsonl", &units)?;
+    }
+    if emit.riffcat_passes {
+        let dir = out_dir.join(format!("{stem}.passes"));
+        crate::riffcat::write_passes(
+            &dir,
+            stem,
+            &artifacts.snapshots,
+            optimizer_metadata(optimization),
+        )
+        .map_err(|err| format!("Failed to write {dir}: {err}"))?;
+        println!("Wrote {dir}");
     }
     Ok(())
 }
@@ -2703,6 +2743,9 @@ fn describe_emit_selection(emit: EmitSelection) -> String {
     }
     if emit.riffcat_sonatina {
         parts.push("riffcat-sonatina");
+    }
+    if emit.riffcat_passes {
+        parts.push("riffcat-passes");
     }
     if emit.abi {
         parts.push("abi");
@@ -2938,6 +2981,7 @@ mod tests {
             runtime_bytecode: false,
             ir: false,
             riffcat_sonatina: false,
+            riffcat_passes: false,
             abi: true,
             metadata: false,
             sizes: false,

@@ -3,6 +3,8 @@ mod lower_runtime;
 mod native_tests;
 pub(crate) mod observability;
 mod riffcat;
+mod snapshots;
+pub use snapshots::{PipelineSnapshot, SnapshotOptions, Snapshots};
 #[cfg(feature = "wasm")]
 mod wasm;
 #[cfg(feature = "wasm")]
@@ -90,7 +92,7 @@ use crate::{
     runtime_package::ensure_runtime_package_has_roots, test_output::runtime_test_root_metadata,
 };
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LowerError {
     RuntimeLower(mir::LowerError),
     Unsupported(String),
@@ -1444,14 +1446,22 @@ pub fn emit_runtime_package_sonatina_ir_optimized(
     package: &RuntimePackage<'_>,
     optimization: impl Into<Optimization>,
 ) -> Result<String, LowerError> {
-    with_optimized_module(db, package, optimization.into(), |module| {
-        Ok(ModuleWriter::new(module).dump_string())
-    })
+    let module = snapshot_source(db, package)?;
+    let mut compile = evm_compile(module, optimization.into(), false);
+    let optimized = compile.optimize();
+    debug_ensure_module_sonatina_ir_valid(optimized)?;
+    Ok(ModuleWriter::new(optimized).dump_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RiffcatMode {
+    Optimized,
+    Passes,
 }
 
 pub struct SonatinaArtifacts {
     pub ir: Option<String>,
-    pub units: Option<String>,
+    pub snapshots: Vec<std::sync::Arc<Snapshots>>,
 }
 
 /// Produce either or both views from the very same optimized modules.
@@ -1462,7 +1472,7 @@ pub fn emit_sonatina_artifacts<'db>(
     optimization: impl Into<Optimization>,
     contract: Option<&str>,
     emit_ir: bool,
-    riffcat_name: Option<&str>,
+    riffcat: Option<RiffcatMode>,
 ) -> Result<SonatinaArtifacts, LowerError> {
     let packages = match target {
         Some(top_mod) => vec![select_runtime_package_contract(
@@ -1481,38 +1491,44 @@ pub fn emit_sonatina_artifacts<'db>(
     }
     let optimization = optimization.into();
     let mut ir = Vec::new();
-    let mut units = String::new();
-    for (i, package) in packages.iter().enumerate() {
-        with_optimized_module(db, package, optimization, |module| {
-            if emit_ir {
-                ir.push(ModuleWriter::new(module).dump_string());
+    let mut snapshots = Vec::new();
+    for package in packages {
+        if let Some(mode) = riffcat {
+            let data = snapshots::get(
+                db,
+                package,
+                SnapshotOptions {
+                    optimization,
+                    ir: emit_ir,
+                    passes: mode == RiffcatMode::Passes,
+                },
+            )?;
+            if let Some(text) = &data.ir {
+                ir.push(text.clone());
             }
-            if let Some(name) = riffcat_name {
-                units.push_str(&riffcat::unit(module, name, i)?);
-                units.push('\n');
-            }
-            Ok(())
-        })?;
+            snapshots.push(data);
+        } else if emit_ir {
+            ir.push(emit_runtime_package_sonatina_ir_optimized(
+                db,
+                &package,
+                optimization,
+            )?);
+        }
     }
     Ok(SonatinaArtifacts {
         ir: emit_ir.then(|| ir.join("\n\n")),
-        units: riffcat_name.map(|_| units),
+        snapshots,
     })
 }
 
-fn with_optimized_module<T>(
+fn snapshot_source(
     db: &DriverDataBase,
     package: &RuntimePackage<'_>,
-    optimization: Optimization,
-    emit: impl FnOnce(&Module) -> Result<T, LowerError>,
-) -> Result<T, LowerError> {
+) -> Result<Module, LowerError> {
     ensure_runtime_package_has_roots(db, package, "Sonatina IR")?;
     let module = compile_runtime_package_sonatina(db, package)?;
     debug_ensure_module_sonatina_ir_valid(&module)?;
-    let mut compile = evm_compile(module, optimization, false);
-    let optimized = compile.optimize();
-    debug_ensure_module_sonatina_ir_valid(optimized)?;
-    emit(optimized)
+    Ok(module)
 }
 
 /// Compile every root object of `package` into contract bytecode.
