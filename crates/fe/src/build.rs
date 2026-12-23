@@ -70,6 +70,7 @@ struct EmitSelection {
     bytecode: bool,
     runtime_bytecode: bool,
     ir: bool,
+    riffcat_sonatina: bool,
     abi: bool,
     metadata: bool,
     sizes: bool,
@@ -86,6 +87,7 @@ impl EmitSelection {
             bytecode: false,
             runtime_bytecode: false,
             ir: false,
+            riffcat_sonatina: false,
             abi: false,
             metadata: false,
             sizes: false,
@@ -100,6 +102,7 @@ impl EmitSelection {
                 BuildEmit::Bytecode => selection.bytecode = true,
                 BuildEmit::RuntimeBytecode => selection.runtime_bytecode = true,
                 BuildEmit::Ir => selection.ir = true,
+                BuildEmit::RiffcatSonatina => selection.riffcat_sonatina = true,
                 BuildEmit::Abi => selection.abi = true,
                 BuildEmit::Metadata => selection.metadata = true,
                 BuildEmit::Sizes => selection.sizes = true,
@@ -111,6 +114,10 @@ impl EmitSelection {
             }
         }
         selection
+    }
+
+    fn writes_ir(self) -> bool {
+        self.ir || self.riffcat_sonatina
     }
 
     fn writes_any_bytecode(self) -> bool {
@@ -189,6 +196,9 @@ fn validate_build_request(
     #[cfg(not(feature = "cranelift"))]
     let _ = contract;
 
+    if emit.riffcat_sonatina && !matches!(backend, BuildBackend::Sonatina) {
+        return Err("`--emit riffcat-sonatina` requires `--backend sonatina`".to_string());
+    }
     if emit.elf && backend.name() != "sp1" {
         return Err("`--emit elf` requires `--backend sp1`".to_string());
     }
@@ -1134,7 +1144,7 @@ fn build_workspace(
     {
         return true;
     }
-    if emit.ir
+    if emit.writes_ir()
         && let Err(()) = check_workspace_ir_output_name_collisions(&contract_names_by_member)
     {
         return true;
@@ -1530,26 +1540,24 @@ fn build_ingot(
     let report_dir = report_dir.map(Utf8PathBuf::as_path);
 
     let mut had_errors = false;
-    if emit.ir || emit.writes_any_bytecode() {
-        if emit.ir {
-            let ir = match target_mod {
-                Some(top_mod) => {
-                    codegen::emit_module_sonatina_ir_optimized(db, top_mod, optimization, contract)
-                }
-                None => {
-                    codegen::emit_ingot_sonatina_ir_optimized(db, ingot, optimization, contract)
-                }
-            };
-            let ir = match ir {
+    if emit.writes_ir() || emit.writes_any_bytecode() {
+        if emit.writes_ir() {
+            let ir = match codegen::emit_sonatina_artifacts(
+                db,
+                ingot,
+                target_mod,
+                optimization,
+                contract,
+                emit.ir,
+                emit.riffcat_sonatina.then_some(ir_file_stem),
+            ) {
                 Ok(ir) => ir,
                 Err(err) => {
                     emit_lowering_error(db, ingot, "Failed to compile Sonatina IR", &err);
                     return BuildSummary { had_errors: true };
                 }
             };
-            if let Err(err) =
-                write_named_ir_artifact(ir_out_dir, report_dir, ir_file_stem, "sona", &ir)
-            {
+            if let Err(err) = write_sonatina_artifacts(ir_out_dir, report_dir, ir_file_stem, ir) {
                 eprintln!("Error: {err}");
                 had_errors = true;
             }
@@ -1724,13 +1732,16 @@ fn build_top_mod(
     let report_dir = report_dir.map(Utf8PathBuf::as_path);
 
     let mut had_errors = false;
-    if emit.ir || emit.writes_any_bytecode() {
-        if emit.ir {
-            let ir = match codegen::emit_module_sonatina_ir_optimized(
+    if emit.writes_ir() || emit.writes_any_bytecode() {
+        if emit.writes_ir() {
+            let ir = match codegen::emit_sonatina_artifacts(
                 db,
-                top_mod,
+                top_mod.ingot(db),
+                Some(top_mod),
                 optimization,
                 contract,
+                emit.ir,
+                emit.riffcat_sonatina.then_some(ir_file_stem),
             ) {
                 Ok(ir) => ir,
                 Err(err) => {
@@ -1739,9 +1750,7 @@ fn build_top_mod(
                     return BuildSummary { had_errors: true };
                 }
             };
-            if let Err(err) =
-                write_named_ir_artifact(ir_out_dir, report_dir, ir_file_stem, "sona", &ir)
-            {
+            if let Err(err) = write_sonatina_artifacts(ir_out_dir, report_dir, ir_file_stem, ir) {
                 eprintln!("Error: {err}");
                 had_errors = true;
             }
@@ -2043,7 +2052,7 @@ fn workspace_member_ir_out_dir(
     out_dir: &Utf8Path,
     member_name: &str,
 ) -> Option<Utf8PathBuf> {
-    emit.ir
+    emit.writes_ir()
         .then(|| out_dir.join(sanitize_filename(member_name)))
 }
 
@@ -2123,7 +2132,7 @@ fn ensure_output_dirs(
         fs::create_dir_all(out_dir.as_std_path())
             .map_err(|err| format!("Failed to create output directory {out_dir}: {err}"))?;
     }
-    if emit.ir {
+    if emit.writes_ir() {
         fs::create_dir_all(ir_out_dir.as_std_path())
             .map_err(|err| format!("Failed to create output directory {ir_out_dir}: {err}"))?;
     }
@@ -2575,6 +2584,21 @@ fn remove_file_if_exists(path: &Utf8Path) -> std::io::Result<()> {
     }
 }
 
+fn write_sonatina_artifacts(
+    out_dir: &Utf8Path,
+    report_dir: Option<&Utf8Path>,
+    stem: &str,
+    artifacts: codegen::SonatinaArtifacts,
+) -> Result<(), String> {
+    if let Some(ir) = artifacts.ir {
+        write_named_ir_artifact(out_dir, report_dir, stem, "sona", &ir)?;
+    }
+    if let Some(units) = artifacts.units {
+        write_named_ir_artifact(out_dir, report_dir, stem, "units.jsonl", &units)?;
+    }
+    Ok(())
+}
+
 fn write_named_ir_artifact(
     out_dir: &Utf8Path,
     report_dir: Option<&Utf8Path>,
@@ -2585,14 +2609,17 @@ fn write_named_ir_artifact(
     let file_name = format!("{ir_file_stem}.{extension}");
     let path = out_dir.join(&file_name);
     let ir_with_newline = if ir.ends_with('\n') {
-        ir.to_string()
+        std::borrow::Cow::Borrowed(ir)
     } else {
-        format!("{ir}\n")
+        std::borrow::Cow::Owned(format!("{ir}\n"))
     };
-    fs::write(path.as_std_path(), &ir_with_newline)
+    fs::write(path.as_std_path(), ir_with_newline.as_bytes())
         .map_err(|err| format!("Failed to write {path}: {err}"))?;
     if let Some(dir) = report_dir {
-        let _ = fs::write(dir.join(&file_name).as_std_path(), ir_with_newline);
+        let _ = fs::write(
+            dir.join(&file_name).as_std_path(),
+            ir_with_newline.as_bytes(),
+        );
     }
     println!("Wrote {out_dir}/{file_name}");
     Ok(())
@@ -2673,6 +2700,9 @@ fn describe_emit_selection(emit: EmitSelection) -> String {
     }
     if emit.ir {
         parts.push("ir");
+    }
+    if emit.riffcat_sonatina {
+        parts.push("riffcat-sonatina");
     }
     if emit.abi {
         parts.push("abi");
@@ -2907,6 +2937,7 @@ mod tests {
             bytecode: false,
             runtime_bytecode: false,
             ir: false,
+            riffcat_sonatina: false,
             abi: true,
             metadata: false,
             sizes: false,

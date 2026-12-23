@@ -2,6 +2,7 @@ mod lower_runtime;
 #[cfg(feature = "cranelift")]
 mod native_tests;
 pub(crate) mod observability;
+mod riffcat;
 #[cfg(feature = "wasm")]
 mod wasm;
 #[cfg(feature = "wasm")]
@@ -1443,14 +1444,75 @@ pub fn emit_runtime_package_sonatina_ir_optimized(
     package: &RuntimePackage<'_>,
     optimization: impl Into<Optimization>,
 ) -> Result<String, LowerError> {
+    with_optimized_module(db, package, optimization.into(), |module| {
+        Ok(ModuleWriter::new(module).dump_string())
+    })
+}
+
+pub struct SonatinaArtifacts {
+    pub ir: Option<String>,
+    pub units: Option<String>,
+}
+
+/// Produce either or both views from the very same optimized modules.
+pub fn emit_sonatina_artifacts<'db>(
+    db: &'db DriverDataBase,
+    ingot: Ingot<'db>,
+    target: Option<TopLevelMod<'db>>,
+    optimization: impl Into<Optimization>,
+    contract: Option<&str>,
+    emit_ir: bool,
+    riffcat_name: Option<&str>,
+) -> Result<SonatinaArtifacts, LowerError> {
+    let packages = match target {
+        Some(top_mod) => vec![select_runtime_package_contract(
+            db,
+            build_runtime_package(db, top_mod)?,
+            contract,
+        )?],
+        None => select_ingot_runtime_packages(db, ingot, contract)?,
+    };
+    if packages.is_empty() {
+        return Err(mir::LowerError::Unsupported(
+            "runtime package has no root objects; refusing to emit target-only Sonatina IR"
+                .to_string(),
+        )
+        .into());
+    }
+    let optimization = optimization.into();
+    let mut ir = Vec::new();
+    let mut units = String::new();
+    for (i, package) in packages.iter().enumerate() {
+        with_optimized_module(db, package, optimization, |module| {
+            if emit_ir {
+                ir.push(ModuleWriter::new(module).dump_string());
+            }
+            if let Some(name) = riffcat_name {
+                units.push_str(&riffcat::unit(module, name, i)?);
+                units.push('\n');
+            }
+            Ok(())
+        })?;
+    }
+    Ok(SonatinaArtifacts {
+        ir: emit_ir.then(|| ir.join("\n\n")),
+        units: riffcat_name.map(|_| units),
+    })
+}
+
+fn with_optimized_module<T>(
+    db: &DriverDataBase,
+    package: &RuntimePackage<'_>,
+    optimization: Optimization,
+    emit: impl FnOnce(&Module) -> Result<T, LowerError>,
+) -> Result<T, LowerError> {
     ensure_runtime_package_has_roots(db, package, "Sonatina IR")?;
     let module = compile_runtime_package_sonatina(db, package)?;
     debug_ensure_module_sonatina_ir_valid(&module)?;
-    let mut compile = evm_compile(module, optimization.into(), false);
+    let mut compile = evm_compile(module, optimization, false);
     let optimized = compile.optimize();
     debug_ensure_module_sonatina_ir_valid(optimized)?;
-    let mut writer = ModuleWriter::new(optimized);
-    Ok(writer.dump_string())
+    emit(optimized)
 }
 
 /// Compile every root object of `package` into contract bytecode.

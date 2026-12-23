@@ -57,6 +57,8 @@ pub enum BuildEmit {
     Bytecode,
     RuntimeBytecode,
     Ir,
+    /// Ordered sonatina-ir/1 graphs, one per optimized EVM module (<name>.units.jsonl).
+    RiffcatSonatina,
     Abi,
     Metadata,
     /// Code bytes of each function in a contract (`<Contract>.sizes.txt`).

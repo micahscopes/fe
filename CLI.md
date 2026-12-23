@@ -192,6 +192,13 @@ Compiles Fe contracts to EVM bytecode.
 
 Builds use the Sonatina codegen pipeline and generate EVM bytecode directly.
 
+Use `fe build --emit riffcat-sonatina` to write `<name>.units.jsonl` beside
+the usual IR location. Each line is a `sonatina-ir/1` graph for one optimized
+module. Combine it with `ir` as `--emit ir,riffcat-sonatina` to also write
+`.sona`. The graph excludes the display name from its content address.
+Riffcat computes addresses on admission. Export does not run validation or
+claim that the module is executable by a scalar interpreter.
+
 ### Synopsis
 
 ```
