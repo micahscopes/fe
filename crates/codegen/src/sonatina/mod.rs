@@ -1,4 +1,5 @@
 mod lower_runtime;
+mod mir_snapshot;
 #[cfg(feature = "cranelift")]
 mod native_tests;
 pub(crate) mod observability;

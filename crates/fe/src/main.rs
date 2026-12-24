@@ -60,7 +60,7 @@ pub enum BuildEmit {
     Ir,
     /// Ordered sonatina-ir/1 graphs, one per optimized EVM module (<name>.units.jsonl).
     RiffcatSonatina,
-    /// Ordered Sonatina pass boundaries, graph edges and final block layout witnesses.
+    /// Runtime MIR, its lowering attempt, Sonatina pass boundaries and final layout witnesses.
     RiffcatPasses,
     Abi,
     Metadata,

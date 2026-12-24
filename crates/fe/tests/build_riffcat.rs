@@ -1,5 +1,16 @@
 use std::{fs, process::Command};
 
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+fn rows(path: std::path::PathBuf) -> Vec<Value> {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect()
+}
+
 #[test]
 fn riffcat_is_opt_in_and_reuses_optimized_ir() {
     let dir = tempfile::tempdir().unwrap();
@@ -100,17 +111,6 @@ fn riffcat_ingot_modules_have_distinct_admission_keys() {
 
 #[test]
 fn riffcat_passes_link_snapshots_and_filter_contracts() {
-    use serde_json::Value;
-    use sha2::{Digest, Sha256};
-
-    fn rows(path: std::path::PathBuf) -> Vec<Value> {
-        fs::read_to_string(path)
-            .unwrap()
-            .lines()
-            .map(|s| serde_json::from_str(s).unwrap())
-            .collect()
-    }
-
     let out = tempfile::tempdir().unwrap();
     let build = |emit: &str, child: bool| {
         let dest = out.path().join(emit);
@@ -148,6 +148,17 @@ fn riffcat_passes_link_snapshots_and_filter_contracts() {
     let mut edges = edges.iter();
     for (package, optimized) in optimized.iter().enumerate() {
         let prefix = format!("embedded_contract_bytecode:{package}:");
+        let mir = &units[cursor];
+        assert_eq!(mir["recipe"], "fe-mir/1");
+        assert_eq!(mir["label"], format!("{prefix}mir"));
+        cursor += 1;
+        let lowering = edges.next().unwrap();
+        assert_eq!(lowering["src"], mir["address"]);
+        assert_eq!(lowering["dst"], units[cursor]["address"]);
+        assert_eq!(units[cursor]["label"], format!("{prefix}start"));
+        assert_eq!(lowering["kind"], "lowering");
+        assert_eq!(lowering["rule_or_pass"], "fe-mir-to-sonatina");
+        assert_eq!(lowering["evidence"], "unverified_attempt");
         let mut count = 0;
         let mut previous = None;
         let mut terminal = None;
@@ -231,6 +242,16 @@ fn riffcat_passes_link_snapshots_and_filter_contracts() {
     assert!(recorded > 0);
     let child = build("riffcat-passes", true);
     assert_eq!(fs::read_dir(&child).unwrap().count(), 1);
+    let graph = child.join("embedded_contract_bytecode.passes/graph");
+    let selected_units = rows(graph.join("units.jsonl"));
+    let mut frontends = selected_units.iter().filter(|u| u["recipe"] == "fe-mir/1");
+    let unit = frontends.next().unwrap();
+    assert!(frontends.next().is_none());
+    let blob = graph
+        .join("blobs")
+        .join(unit["payload_sha256"].as_str().unwrap());
+    let payload: Value = serde_json::from_slice(&fs::read(blob).unwrap()).unwrap();
+    assert_eq!(payload["roots"], serde_json::json!(["Child"]));
     let selected =
         fs::File::open(child.join("embedded_contract_bytecode.passes/units.jsonl")).unwrap();
     let mut count = 0;
@@ -241,4 +262,99 @@ fn riffcat_passes_link_snapshots_and_filter_contracts() {
         count += 1;
     }
     assert!(count > 2);
+}
+
+#[test]
+fn frontend_is_relocatable_and_links_even_without_optimization() {
+    fn digest(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    // Fact IDs use declaration order, independent of the JSONL map order.
+    fn check_id(row: &Value, kind: &str, keys: &str) {
+        let fields = keys
+            .split_whitespace()
+            .map(|key| format!(r#""{key}":{}"#, row[key]))
+            .collect::<Vec<_>>()
+            .join(",");
+        let data = format!(r#"["riffcat-graph/1","{kind}",{{{fields}}}]"#);
+        assert_eq!(row["id"], digest(data.as_bytes()));
+    }
+
+    let build = || {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("branch.fe");
+        fs::write(
+            &input,
+            r#"
+msg M {
+    #[selector = sol("get(uint256)")]
+    Get { x: u256 } -> u256,
+}
+pub contract Branch {
+    recv M { Get { x } -> u256 { if x > 9 { x - 9 } else { x + 42 } } }
+}
+"#,
+        )
+        .unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_fe"))
+            .args(["build", "-O", "0", "--emit", "riffcat-passes", "--out-dir"])
+            .arg(dir.path())
+            .arg(input)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let passes = dir.path().join("branch.passes");
+        let graph = passes.join("graph");
+        let units = rows(graph.join("units.jsonl"));
+        let edges = rows(graph.join("edges.jsonl"));
+        assert_eq!(units.len(), 2);
+        assert_eq!(edges.len(), 1);
+        assert!(rows(passes.join("witnesses.jsonl")).is_empty());
+        let mir = &units[0];
+        let edge = &edges[0];
+        assert_eq!(mir["language_or_ir"], "fe-mir");
+        assert_eq!(units[1]["recipe"], "sonatina-ir/1");
+        assert_eq!(edge["src"], mir["address"]);
+        assert_eq!(edge["dst"], units[1]["address"]);
+        assert_eq!(edge["producer"], "fe");
+        assert_eq!(edge["evidence"], "unverified_attempt");
+        check_id(
+            mir,
+            "unit",
+            "address recipe language_or_ir label payload_sha256 payload_size",
+        );
+        check_id(
+            edge,
+            "edge",
+            "src dst kind producer rule_or_pass evidence fork_env scope_note",
+        );
+        let bytes = fs::read(
+            graph
+                .join("blobs")
+                .join(mir["payload_sha256"].as_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(mir["payload_size"], bytes.len());
+        assert_eq!(mir["payload_sha256"], digest(&bytes));
+        let address = serde_json::to_vec(&("artifact/1", "fe-mir/1", digest(&bytes))).unwrap();
+        assert_eq!(mir["address"], digest(&address));
+        let mut payload: Value = serde_json::from_slice(&bytes).unwrap();
+        payload.sort_all_objects();
+        assert_eq!(payload["recipe"], "fe-mir/1");
+        assert_eq!(serde_json::to_vec(&payload).unwrap(), bytes);
+        assert!(payload["functions"].as_object().unwrap().values().any(|f| {
+            f["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["terminator"]["tag"] == "Branch")
+        }));
+        (units, edges, bytes)
+    };
+    assert_eq!(build(), build());
 }

@@ -91,17 +91,29 @@ impl Streams {
     ) -> io::Result<String> {
         let graph = graph.to_json();
         let bytes = serde_json::to_vec(&graph)?;
-        let digest = hash(&bytes);
-        let address = hash(&serde_json::to_vec(&("artifact/1", RECIPE, &digest))?);
-        fs::write(store.join("blobs").join(&digest), &bytes)?;
+        let address = self.unit(store, RECIPE, "sonatina", label, &bytes)?;
         row(&mut self.snapshots, envelope(graph, label, ordinal))?;
+        Ok(address)
+    }
+
+    fn unit(
+        &mut self,
+        store: &Utf8Path,
+        recipe: &str,
+        language_or_ir: &str,
+        label: &str,
+        bytes: &[u8],
+    ) -> io::Result<String> {
+        let digest = hash(bytes);
+        let address = hash(&serde_json::to_vec(&("artifact/1", recipe, &digest))?);
+        fs::write(store.join("blobs").join(&digest), bytes)?;
         fact(
             &mut self.units,
             "unit",
             Unit {
                 address: &address,
-                recipe: RECIPE,
-                language_or_ir: "sonatina",
+                recipe,
+                language_or_ir,
                 label,
                 payload_sha256: &digest,
                 payload_size: bytes.len(),
@@ -131,10 +143,29 @@ pub(super) fn write_passes(
             .as_ref()
             .ok_or_else(|| io::Error::other("missing pass chain"))?;
         let label = format!("{stem}:{i}");
+        let bytes = module
+            .mir
+            .as_deref()
+            .ok_or_else(|| io::Error::other("missing frontend MIR"))?;
+        let mir = streams.unit(&store, "fe-mir/1", "fe-mir", &format!("{label}:mir"), bytes)?;
         // Interleave ordinals by package, so an edit changing one chain's
-        // length does not renumber its siblings. No passes means no edge
+        // length does not renumber its siblings. No passes means no optimization edge
         // and therefore no edge-linked layout witness.
         let mut src = streams.snapshot(&store, &pipeline.pre, &format!("{label}:start"), i)?;
+        fact(
+            &mut streams.edges,
+            "edge",
+            Edge {
+                src: &mir,
+                dst: &src,
+                kind: "lowering",
+                producer: "fe",
+                rule_or_pass: "fe-mir-to-sonatina",
+                evidence: "unverified_attempt",
+                fork_env: &pipeline.fork,
+                scope_note: &format!("{label} {settings}"),
+            },
+        )?;
         let mut terminal = None;
         for (index, pass) in pipeline.passes.iter().enumerate() {
             let dst = streams.snapshot(

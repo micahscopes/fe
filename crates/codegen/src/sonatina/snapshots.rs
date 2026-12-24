@@ -35,6 +35,7 @@ pub struct SnapshotOptions {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Snapshots {
+    pub mir: Option<Arc<Vec<u8>>>,
     pub ir: Option<String>,
     pub post: Value,
     pub pipeline: Option<PipelineSnapshot>,
@@ -216,6 +217,17 @@ fn recorded_block(block: &BlockLowering, code_size: u32) -> Result<Option<Value>
 #[cfg(test)]
 thread_local! {
     pub(super) static EXECUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FRONTENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[salsa::tracked(returns(clone))]
+fn frontend<'db>(
+    db: &'db dyn SnapshotDb,
+    package: RuntimePackage<'db>,
+) -> Result<Arc<Vec<u8>>, LowerError> {
+    #[cfg(test)]
+    FRONTENDS.set(FRONTENDS.get() + 1);
+    super::mir_snapshot::snapshot(db.driver(), package).map(Arc::new)
 }
 
 #[salsa::tracked(returns(clone))]
@@ -226,7 +238,8 @@ fn query<'db>(
 ) -> Result<Arc<Snapshots>, LowerError> {
     #[cfg(test)]
     EXECUTIONS.set(EXECUTIONS.get() + 1);
-    capture(db.driver(), package, options).map(Arc::new)
+    let mir = options.passes.then(|| frontend(db, package)).transpose()?;
+    capture(db.driver(), package, options, mir).map(Arc::new)
 }
 
 pub(super) fn get<'db>(
@@ -241,6 +254,7 @@ fn capture(
     db: &DriverDataBase,
     package: RuntimePackage<'_>,
     options: SnapshotOptions,
+    mir: Option<Arc<Vec<u8>>>,
 ) -> Result<Snapshots, LowerError> {
     let module = snapshot_source(db, &package)?;
     let mut observer = options.passes.then(Observer::default);
@@ -308,6 +322,7 @@ fn capture(
         None
     };
     Ok(Snapshots {
+        mir,
         ir,
         post: post.to_json(),
         pipeline,
@@ -443,9 +458,17 @@ mod tests {
             Some(input("B", 2)),
         );
         EXECUTIONS.set(0);
+        FRONTENDS.set(0);
         assert!(export(&db, a, None).is_empty());
         assert!(export(&db, a, None).is_empty());
         assert_eq!(EXECUTIONS.get(), 0);
+        assert!(
+            export(&db, a, Some(RiffcatMode::Optimized))[0]
+                .mir
+                .is_none()
+        );
+        assert_eq!(FRONTENDS.get(), 0);
+        EXECUTIONS.set(0);
         let first = export(&db, a, Some(RiffcatMode::Passes));
         let second = export(&db, b, Some(RiffcatMode::Passes));
         assert!(Arc::ptr_eq(
@@ -453,6 +476,22 @@ mod tests {
             &export(&db, a, Some(RiffcatMode::Passes))[0]
         ));
         assert_eq!(EXECUTIONS.get(), 2);
+        let top = db.top_mod(a);
+        let other = emit_sonatina_artifacts(
+            &db,
+            top.ingot(&db),
+            Some(top),
+            OptLevel::O0,
+            None,
+            false,
+            Some(RiffcatMode::Passes),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(
+            first[0].mir.as_ref().unwrap(),
+            other.snapshots[0].mir.as_ref().unwrap()
+        ));
+        assert_eq!(FRONTENDS.get(), 2);
         let a = db.workspace().update(&mut db, url, input("A", 3));
         assert!(Arc::ptr_eq(
             &second[0],
@@ -462,6 +501,11 @@ mod tests {
             first[0].post,
             export(&db, a, Some(RiffcatMode::Passes))[0].post
         );
-        assert_eq!(EXECUTIONS.get(), 3);
+        assert_ne!(
+            first[0].mir,
+            export(&db, a, Some(RiffcatMode::Passes))[0].mir
+        );
+        assert_eq!(EXECUTIONS.get(), 4);
+        assert_eq!(FRONTENDS.get(), 3);
     }
 }

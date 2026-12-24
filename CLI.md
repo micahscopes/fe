@@ -199,19 +199,28 @@ module. Combine it with `ir` as `--emit ir,riffcat-sonatina` to also write
 Riffcat computes addresses on admission. Export does not run validation or
 claim that the module is executable by a scalar interpreter.
 
-Use `fe build --emit riffcat-passes` for the Sonatina optimization pipeline.
-It composes with `ir` and `riffcat-sonatina`. Each `<name>.passes/` contains
+Use `fe build --emit riffcat-passes` to inspect runtime MIR lowering and
+Sonatina optimization. It composes with `ir` and `riffcat-sonatina`.
+Each `<name>.passes/` contains
 
-- `units.jsonl` with paired pre-opt and post-opt graphs in module order.
-- `graph/` with content-addressed graph blobs, unit and edge facts, and
-  an empty metrics stream for `riffcat-graph merge`. Each edge records an
-  `unverified_attempt` across the whole pipeline. Its endpoints address
-  the compact graph JSON before file-local admission keys are assigned.
-- `witnesses.jsonl` with available backend section layouts keyed by edge ID.
-  These describe the snapshot module compiled as a whole. Fe can compile
-  deployment objects separately. Layouts include code and trailer sizes,
-  memory bases, function offsets and spill counts. A missing layout makes
-  no claim about stack placement.
+- `units.jsonl` with the Sonatina entry and pass snapshots in module order.
+- `graph/` with content-addressed blobs, unit and edge facts and an empty
+  metrics stream for `riffcat-graph merge`. For each selected package the
+  `:mir` unit links to the `:start` Sonatina unit via `fe-mir-to-sonatina`.
+  This edge survives even with zero optimization passes. All lowering and
+  optimization edges carry `unverified_attempt` evidence.
+- `witnesses.jsonl` with available backend layouts keyed by the last
+  optimization edge ID. With no optimization edges the stream is empty.
+  Layouts describe the snapshot module compiled as a whole. Fe can compile
+  deployment objects separately.
+
+The `fe-mir/1` blob is compact UTF-8 JSON with sorted object keys and no
+trailing newline. It records roots, objects, sections, regions, constants
+and functions. Function bodies retain MIR order and use local indices for
+blocks and locals. Symbols connect functions and code regions. Source spans,
+session IDs and output paths are excluded. Look up the blob by its SHA-256
+hex digest in `graph/blobs/`. The unit address hashes the compact JSON
+array `["artifact/1","fe-mir/1","<digest>"]` with SHA-256.
 
 Only pass export requests backend lowering records. If a size retry changes
 the optimized graph, export fails to prevent a mismatched witness. Large
