@@ -62,6 +62,8 @@ pub enum BuildEmit {
     RiffcatSonatina,
     /// Runtime MIR, its lowering attempt, Sonatina pass boundaries and final layout witnesses.
     RiffcatPasses,
+    /// Function-deduplicated pass stream (<name>.passes.jsonl.zst). Requires zstd on PATH.
+    RiffcatPassesZstd,
     Abi,
     Metadata,
     /// Code bytes of each function in a contract (`<Contract>.sizes.txt`).

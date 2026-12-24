@@ -222,10 +222,56 @@ session IDs and output paths are excluded. Look up the blob by its SHA-256
 hex digest in `graph/blobs/`. The unit address hashes the compact JSON
 array `["artifact/1","fe-mir/1","<digest>"]` with SHA-256.
 
+In `MatchEnumTag`, the string `tag` identifies the terminator and
+`discriminant` holds the local operand. Older numeric `tag` values lost
+the constructor name. Reject these ambiguous records and re-export them.
+Other `fe-mir/1` variants are unchanged.
+
 Only pass export requests backend lowering records. If a size retry changes
 the optimized graph, export fails to prevent a mismatched witness. Large
 unoptimized modules can produce large files because graph keys contain the
 full path to each node.
+
+### Compressed pass export
+
+Use `fe build --emit riffcat-passes-zstd` for a single
+`<name>.passes.jsonl.zst` file. It requires the `zstd` executable on PATH.
+Inspect it with `zstd -dc <name>.passes.jsonl.zst`. The existing
+`riffcat-passes` directory remains available for graph consumers. Request
+both outputs with `--emit riffcat-passes,riffcat-passes-zstd` to share one
+compiler snapshot query. Only the directory writer expands paths.
+
+The packed stream uses compact UTF-8 JSON arrays, one per line. Every
+digest is lowercase SHA-256 hex over uncompressed compact JSON with
+sorted object keys, ordered arrays and no trailing newline. The file
+starts with `["fe-pass-pack/1","sha256","fe-mir/1","sonatina-ir/1",packages]`.
+Read records in order.
+
+| Record | Meaning |
+| --- | --- |
+| `["mir",digest,label,payload]` | Original frontend payload and its digest, one per package |
+| `["def",id,[domain,payload]]` | A definition hashed over `[domain,payload]`, emitted once before use |
+| `["boundary",root,label,ordinal]` | A module reference for every start and post-pass snapshot, including no-ops |
+| `["transition",id,edge]` | The hash covers `["fe-pass-transition/1",edge]`. The source and destination use MIR digests or module roots |
+| `["witness",layout]` | The layout references the terminal optimization transition by `edge_id` |
+| `["end",definitions,boundaries,transitions,witnesses]` | Final counts, required even for zero optimization passes |
+
+A `fe-pass-function/1` or `fe-pass-item/1` definition is a relative tree
+with ordered `children` and `fields` arrays. A `fe-pass-module/1` payload
+is `[programFields,childIds]`. Resolve each child in order. Function trees
+include linkage, signature, operands, instructions and contextual indexes.
+A changed index changes the digest. Readers should verify digests, reject
+missing or duplicate definitions and check the footer and frame checksum.
+
+To recover a legacy snapshot, assemble a program node from the module
+fields and resolved children. Apply the `sonatina-ir/1` expansion from
+`root/body`. Each node has a `children` list of `sonatina.cons` cells
+with `item` and `next` children ending in `sonatina.nil`. Compute ordinary
+graph addresses with the local key `entry`. Only the admission envelope
+uses `entry-<ordinal>` for nonzero ordinals. Recompute graph fact IDs
+with those addresses and map terminal witness IDs to the resulting
+optimization edge IDs. Pack IDs are specific to this transport. All
+transitions retain `unverified_attempt` evidence.
 
 ### Synopsis
 

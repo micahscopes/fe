@@ -1,6 +1,6 @@
 use std::{fs, process::Command};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 fn rows(path: std::path::PathBuf) -> Vec<Value> {
@@ -130,7 +130,18 @@ fn riffcat_passes_link_snapshots_and_filter_contracts() {
         );
         dest
     };
-    let dir = build("ir,riffcat-sonatina,riffcat-passes", false);
+    let dir = build(
+        "ir,riffcat-sonatina,riffcat-passes,riffcat-passes-zstd",
+        false,
+    );
+    let pack = unpack(&dir, "embedded_contract_bytecode");
+    assert_eq!(pack[0][4], 2);
+    let starts: Vec<_> = pack
+        .iter()
+        .filter(|r| r[0] == "boundary" && r[2].as_str().unwrap().ends_with(":start"))
+        .map(|r| r[3].as_u64().unwrap())
+        .collect();
+    assert_eq!(starts, [0, 1]);
     let passes = dir.join("embedded_contract_bytecode.passes");
     let store = passes.join("graph");
     use std::io::{BufRead, BufReader};
@@ -240,8 +251,11 @@ fn riffcat_passes_link_snapshots_and_filter_contracts() {
         }
     }
     assert!(recorded > 0);
-    let child = build("riffcat-passes", true);
-    assert_eq!(fs::read_dir(&child).unwrap().count(), 1);
+    let child = build("riffcat-passes,riffcat-passes-zstd", true);
+    assert_eq!(fs::read_dir(&child).unwrap().count(), 2);
+    let filtered = unpack(&child, "embedded_contract_bytecode");
+    assert_eq!(filtered[0][4], 1);
+    assert_eq!(filtered[1][3]["roots"], json!(["Child"]));
     let graph = child.join("embedded_contract_bytecode.passes/graph");
     let selected_units = rows(graph.join("units.jsonl"));
     let mut frontends = selected_units.iter().filter(|u| u["recipe"] == "fe-mir/1");
@@ -298,7 +312,14 @@ pub contract Branch {
         )
         .unwrap();
         let result = Command::new(env!("CARGO_BIN_EXE_fe"))
-            .args(["build", "-O", "0", "--emit", "riffcat-passes", "--out-dir"])
+            .args([
+                "build",
+                "-O",
+                "0",
+                "--emit",
+                "riffcat-passes,riffcat-passes-zstd",
+                "--out-dir",
+            ])
             .arg(dir.path())
             .arg(input)
             .output()
@@ -354,7 +375,248 @@ pub contract Branch {
                 .iter()
                 .any(|b| b["terminator"]["tag"] == "Branch")
         }));
-        (units, edges, bytes)
+        let pack = unpack(dir.path(), "branch");
+        assert_eq!(pack.iter().filter(|r| r[0] == "boundary").count(), 1);
+        assert_eq!(pack.iter().filter(|r| r[0] == "transition").count(), 1);
+        assert!(!pack.iter().any(|r| r[0] == "witness"));
+        (units, edges, bytes, pack)
     };
     assert_eq!(build(), build());
+}
+
+fn unpack(dir: &std::path::Path, stem: &str) -> Vec<Value> {
+    let output = Command::new("zstd")
+        .args(["-q", "-dc"])
+        .arg(dir.join(format!("{stem}.passes.jsonl.zst")))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect()
+}
+
+fn digest_json(v: &Value) -> String {
+    hex::encode(Sha256::digest(serde_json::to_vec(v).unwrap()))
+}
+
+type Definitions = std::collections::HashMap<String, Value>;
+
+fn definitions(pack: &[Value]) -> Option<Definitions> {
+    let mut defs = Definitions::new();
+    for row in pack.iter().filter(|r| r[0] == "def") {
+        let id = row[1].as_str()?;
+        if digest_json(&row[2]) != id {
+            return None;
+        }
+        match row[2][0].as_str()? {
+            "fe-pass-module/1" => {
+                for key in row[2][1][1].as_array()? {
+                    if !defs.contains_key(key.as_str()?) {
+                        return None;
+                    }
+                }
+            }
+            "fe-pass-item/1" | "fe-pass-function/1" => {}
+            _ => return None,
+        }
+        if defs.insert(id.to_owned(), row[2].clone()).is_some() {
+            return None;
+        }
+    }
+    Some(defs)
+}
+
+// Independent expansion of the list-spine encoding documented in CLI.md.
+fn expanded(module: &Value, defs: &Definitions) -> Value {
+    fn entity(path: &str) -> Value {
+        json!({"entity":{"kind":"lingo.node","local":path,"owner":"sonatina"}})
+    }
+    fn emit(graph: &mut Value, parent: &str, label: &str, kind: &str, fields: &Value) -> String {
+        let path = format!("{parent}/{label}");
+        let key = entity(&path);
+        graph["children"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"parent":entity(parent),"label":label,"ordinal":0,"child":key}));
+        graph["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!([key,{"key":key,"kind":kind,"fields":fields}]));
+        path
+    }
+    fn append(graph: &mut Value, parent: &str, label: &str, node: &Value) {
+        let mut path = emit(graph, parent, label, "sonatina.node", &node["fields"]);
+        let mut link = "children";
+        for child in node["children"].as_array().unwrap() {
+            path = emit(graph, &path, link, "sonatina.cons", &json!([]));
+            append(graph, &path, "item", child);
+            link = "next";
+        }
+        emit(graph, &path, link, "sonatina.nil", &json!([]));
+    }
+    let root = entity("root");
+    let mut graph = json!({"graph_key":{"local":"entry","owner":{"kind":"lingo.entry","owner":"sonatina","local":"entry"}},
+        "nodes":[[root,{"key":root,"fields":[],"kind":"sonatina.ir"}]],"children":[],"edges":[]});
+    let children: Vec<_> = module[1]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| &defs[key.as_str().unwrap()][1])
+        .collect();
+    append(
+        &mut graph,
+        "root",
+        "body",
+        &json!({"fields":module[0],"children":children}),
+    );
+    graph
+}
+
+#[test]
+fn pack_reconstructs_every_boundary_edge_and_witness() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("empty.fe");
+    fs::write(&input, "pub contract Empty {}\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_fe"))
+        .args([
+            "build",
+            "--emit",
+            "riffcat-passes,riffcat-passes-zstd",
+            "--out-dir",
+        ])
+        .arg(dir.path())
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let pack = unpack(dir.path(), "empty");
+    let defs = definitions(&pack).unwrap();
+    // A new root can change a single body without copying its neighbors.
+    let functions: Vec<Vec<_>> = pack
+        .iter()
+        .filter(|r| r[0] == "def" && r[2][0] == "fe-pass-module/1")
+        .map(|r| {
+            r[2][1][1]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|id| defs[*id][0] == "fe-pass-function/1")
+                .collect()
+        })
+        .collect();
+    assert!(functions.windows(2).any(|w| w[0].len() > 1
+        && w[0].len() == w[1].len()
+        && w[0].iter().zip(&w[1]).filter(|(a, b)| a != b).count() == 1));
+    assert!(functions.iter().enumerate().any(|(i, ids)| {
+        functions
+            .iter()
+            .skip(i + 2)
+            .any(|later| ids.iter().any(|id| later.contains(id)))
+    }));
+    let passes = dir.path().join("empty.passes");
+    let store = passes.join("graph");
+    let units = rows(store.join("units.jsonl"));
+    let edges = rows(store.join("edges.jsonl"));
+    let witnesses = rows(passes.join("witnesses.jsonl"));
+    let envelopes = rows(passes.join("units.jsonl"));
+    assert_eq!(
+        pack[0],
+        json!(["fe-pass-pack/1", "sha256", "fe-mir/1", "sonatina-ir/1", 1])
+    );
+    assert_eq!(
+        pack.last().unwrap(),
+        &json!([
+            "end",
+            defs.len(),
+            envelopes.len(),
+            edges.len(),
+            witnesses.len()
+        ])
+    );
+    assert_eq!(pack[1][0], "mir");
+    assert_eq!(pack[1][1], units[0]["payload_sha256"]);
+    assert_eq!(pack[1][1], digest_json(&pack[1][3]));
+    let mut previous = &pack[1][1];
+    let mut transitions = pack.iter().filter(|r| r[0] == "transition");
+    let mut terminal = None;
+    let mut roots = std::collections::HashSet::new();
+    let mut count = 0;
+    for r in pack.iter().filter(|r| r[0] == "boundary") {
+        let unit = &units[count + 1];
+        assert_eq!(r[2], unit["label"]);
+        assert_eq!(r[3], count);
+        let root = r[1].as_str().unwrap();
+        roots.insert(root);
+        let mut graph = expanded(&defs[root][1], &defs);
+        assert_eq!(digest_json(&graph), unit["payload_sha256"]);
+        if count != 0 {
+            graph["graph_key"]["local"] = json!(format!("entry-{count}"));
+        }
+        assert_eq!(
+            envelopes[count],
+            json!({"recipe":"sonatina-ir/1","population":"sonatina-validate/battery-1","name":r[2],"graph":graph})
+        );
+        let t = transitions.next().unwrap();
+        assert_eq!(t[1], digest_json(&json!(["fe-pass-transition/1", t[2]])));
+        assert_eq!(t[2]["src"], *previous);
+        assert_eq!(t[2]["dst"], root);
+        let mut edge = t[2].clone();
+        edge["src"] = units[count]["address"].clone();
+        edge["dst"] = unit["address"].clone();
+        edge["id"] = edges[count]["id"].clone();
+        assert_eq!(edge, edges[count]);
+        previous = &r[1];
+        terminal = Some(&t[1]);
+        count += 1;
+    }
+    assert_eq!(count, envelopes.len());
+    assert!(transitions.next().is_none());
+    assert!(roots.len() < count);
+    let mut layouts = pack.iter().filter(|r| r[0] == "witness");
+    for legacy in witnesses {
+        let mut layout = layouts.next().unwrap()[1].clone();
+        assert_eq!(layout["edge_id"], *terminal.unwrap());
+        layout["edge_id"] = edges.last().unwrap()["id"].clone();
+        assert_eq!(layout, legacy);
+    }
+    assert!(layouts.next().is_none());
+    // Mutate a definition, then remove it. Both forms must fail resolution.
+    let mut broken = pack;
+    let i = broken
+        .iter()
+        .position(|r| r[0] == "def" && r[2][0] == "fe-pass-function/1")
+        .unwrap();
+    broken[i][2][1] = Value::Null;
+    assert!(definitions(&broken).is_none());
+    broken.remove(i);
+    assert!(definitions(&broken).is_none());
+}
+
+#[test]
+fn missing_zstd_preserves_previous_pack() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("empty.fe");
+    let prior = dir.path().join("empty.passes.jsonl.zst");
+    fs::write(&input, "pub contract Empty {}\n").unwrap();
+    fs::write(&prior, "previous").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_fe"))
+        .env("PATH", dir.path())
+        .args(["build", "--emit", "riffcat-passes-zstd", "--out-dir"])
+        .arg(dir.path())
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let err = String::from_utf8_lossy(&result.stderr);
+    assert!(err.contains("cannot launch zstd"), "{err}");
+    assert_eq!(fs::read(&prior).unwrap(), b"previous");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }

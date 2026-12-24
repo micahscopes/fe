@@ -74,31 +74,56 @@ fn fact(out: &mut Vec<u8>, kind: &str, data: impl Serialize) -> io::Result<Strin
     Ok(id)
 }
 
-struct Streams {
+mod pack;
+pub(super) use pack::write_pack;
+
+trait PassWriter {
+    fn mir(&mut self, label: &str, bytes: &[u8]) -> io::Result<String>;
+    fn snapshot(
+        &mut self,
+        graph: &Arc<codegen::PassGraph>,
+        label: &str,
+        ordinal: usize,
+    ) -> io::Result<String>;
+    fn edge(&mut self, edge: Edge<'_>) -> io::Result<String>;
+    fn witness(&mut self, witness: Value) -> io::Result<()>;
+}
+
+struct Streams<'a> {
+    store: &'a Utf8Path,
     snapshots: BufWriter<fs::File>,
     units: Vec<u8>,
     edges: Vec<u8>,
     witnesses: Vec<u8>,
 }
 
-impl Streams {
+impl PassWriter for Streams<'_> {
+    fn mir(&mut self, label: &str, bytes: &[u8]) -> io::Result<String> {
+        self.unit("fe-mir/1", "fe-mir", label, bytes)
+    }
+    fn edge(&mut self, edge: Edge<'_>) -> io::Result<String> {
+        fact(&mut self.edges, "edge", edge)
+    }
+    fn witness(&mut self, witness: Value) -> io::Result<()> {
+        row(&mut self.witnesses, witness)
+    }
     fn snapshot(
         &mut self,
-        store: &Utf8Path,
-        graph: &codegen::PassGraph,
+        graph: &Arc<codegen::PassGraph>,
         label: &str,
         ordinal: usize,
     ) -> io::Result<String> {
         let graph = graph.to_json();
         let bytes = serde_json::to_vec(&graph)?;
-        let address = self.unit(store, RECIPE, "sonatina", label, &bytes)?;
+        let address = self.unit(RECIPE, "sonatina", label, &bytes)?;
         row(&mut self.snapshots, envelope(graph, label, ordinal))?;
         Ok(address)
     }
+}
 
+impl Streams<'_> {
     fn unit(
         &mut self,
-        store: &Utf8Path,
         recipe: &str,
         language_or_ir: &str,
         label: &str,
@@ -106,7 +131,7 @@ impl Streams {
     ) -> io::Result<String> {
         let digest = hash(bytes);
         let address = hash(&serde_json::to_vec(&("artifact/1", recipe, &digest))?);
-        fs::write(store.join("blobs").join(&digest), bytes)?;
+        fs::write(self.store.join("blobs").join(&digest), bytes)?;
         fact(
             &mut self.units,
             "unit",
@@ -132,11 +157,26 @@ pub(super) fn write_passes(
     let store = dir.join("graph");
     fs::create_dir_all(store.join("blobs"))?;
     let mut streams = Streams {
+        store: &store,
         snapshots: BufWriter::new(fs::File::create(dir.join("units.jsonl"))?),
         units: Vec::new(),
         edges: Vec::new(),
         witnesses: Vec::new(),
     };
+    write_chain(&mut streams, stem, modules, settings)?;
+    streams.snapshots.flush()?;
+    fs::write(dir.join("witnesses.jsonl"), streams.witnesses)?;
+    fs::write(store.join("units.jsonl"), streams.units)?;
+    fs::write(store.join("edges.jsonl"), streams.edges)?;
+    fs::write(store.join("metrics.jsonl"), [])
+}
+
+fn write_chain(
+    streams: &mut impl PassWriter,
+    stem: &str,
+    modules: &[Arc<Snapshots>],
+    settings: Value,
+) -> io::Result<()> {
     for (i, module) in modules.iter().enumerate() {
         let pipeline = module
             .pipeline
@@ -147,61 +187,45 @@ pub(super) fn write_passes(
             .mir
             .as_deref()
             .ok_or_else(|| io::Error::other("missing frontend MIR"))?;
-        let mir = streams.unit(&store, "fe-mir/1", "fe-mir", &format!("{label}:mir"), bytes)?;
+        let mir = streams.mir(&format!("{label}:mir"), bytes)?;
         // Interleave ordinals by package, so an edit changing one chain's
         // length does not renumber its siblings. No passes means no optimization edge
         // and therefore no edge-linked layout witness.
-        let mut src = streams.snapshot(&store, &pipeline.pre, &format!("{label}:start"), i)?;
-        fact(
-            &mut streams.edges,
-            "edge",
-            Edge {
-                src: &mir,
-                dst: &src,
-                kind: "lowering",
-                producer: "fe",
-                rule_or_pass: "fe-mir-to-sonatina",
-                evidence: "unverified_attempt",
-                fork_env: &pipeline.fork,
-                scope_note: &format!("{label} {settings}"),
-            },
-        )?;
+        let mut src = streams.snapshot(&pipeline.pre, &format!("{label}:start"), i)?;
+        streams.edge(Edge {
+            src: &mir,
+            dst: &src,
+            kind: "lowering",
+            producer: "fe",
+            rule_or_pass: "fe-mir-to-sonatina",
+            evidence: "unverified_attempt",
+            fork_env: &pipeline.fork,
+            scope_note: &format!("{label} {settings}"),
+        })?;
         let mut terminal = None;
         for (index, pass) in pipeline.passes.iter().enumerate() {
             let dst = streams.snapshot(
-                &store,
                 &pass.post,
                 &format!("{label}:{index}:{}", pass.name),
                 (index + 1) * modules.len() + i,
             )?;
-            terminal = Some(fact(
-                &mut streams.edges,
-                "edge",
-                Edge {
-                    src: &src,
-                    dst: &dst,
-                    kind: "optimization",
-                    producer: "fe/sonatina",
-                    rule_or_pass: pass.name,
-                    evidence: "unverified_attempt",
-                    fork_env: &pipeline.fork,
-                    scope_note: &format!(
-                        "{label} pass={index} changed={} {settings}",
-                        pass.changed
-                    ),
-                },
-            )?);
+            terminal = Some(streams.edge(Edge {
+                src: &src,
+                dst: &dst,
+                kind: "optimization",
+                producer: "fe/sonatina",
+                rule_or_pass: pass.name,
+                evidence: "unverified_attempt",
+                fork_env: &pipeline.fork,
+                scope_note: &format!("{label} pass={index} changed={} {settings}", pass.changed),
+            })?);
             src = dst;
         }
         let Some(edge_id) = terminal else { continue };
         for mut witness in pipeline.layouts.iter().cloned() {
             witness["edge_id"] = json!(edge_id);
-            row(&mut streams.witnesses, witness)?;
+            streams.witness(witness)?;
         }
     }
-    streams.snapshots.flush()?;
-    fs::write(dir.join("witnesses.jsonl"), streams.witnesses)?;
-    fs::write(store.join("units.jsonl"), streams.units)?;
-    fs::write(store.join("edges.jsonl"), streams.edges)?;
-    fs::write(store.join("metrics.jsonl"), [])
+    Ok(())
 }

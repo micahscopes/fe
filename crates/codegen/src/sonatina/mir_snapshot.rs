@@ -45,15 +45,24 @@ trait Encode<'db> {
 
 // Exhaustive destructuring makes new fields and variants a schema decision.
 // Named fields keep operand roles distinct even for equal-typed arguments.
+macro_rules! wire_key {
+    ($field:ident) => {
+        stringify!($field)
+    };
+    ($field:ident => $key:literal) => {
+        $key
+    };
+}
+
 macro_rules! variants {
-    ($ty:ty; $($name:ident $(($arg:ident))? $({$($field:ident),*})?),* $(,)?) => {
+    ($ty:ty; $($name:ident $(($arg:ident))? $({$($field:ident $(=> $key:literal)?),*})?),* $(,)?) => {
         impl<'db> Encode<'db> for $ty {
             fn encode(&self, _ctx: &Context<'db>) -> Encoded {
                 match self {
                     $(Self::$name $(($arg))? $({$($field),*})? => Ok(json!({
                         "tag": stringify!($name),
                         $("value": $arg.encode(_ctx)?,)?
-                        $($(stringify!($field): $field.encode(_ctx)?,)*)?
+                        $($(wire_key!($field $(=> $key)?): $field.encode(_ctx)?,)*)?
                     }))),*
                 }
             }
@@ -394,7 +403,7 @@ variants!(RTerminator<'db>;
     Goto(inner),
     Branch {cond, then_bb, else_bb},
     SwitchScalar {discr, cases, default},
-    MatchEnumTag {tag, enum_layout, cases, default},
+    MatchEnumTag {tag => "discriminant", enum_layout, cases, default},
     TerminalCall {callee, args},
     ReturnData {offset, len},
     ReturnCode {offset, len},
@@ -705,6 +714,60 @@ pub(super) fn snapshot<'db>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enum_operand_keeps_the_constructor_tag() {
+        let db = DriverDataBase::default();
+        let ctx = Context {
+            db: &db,
+            functions: HashMap::new(),
+            regions: HashMap::new(),
+            locals: 2,
+            blocks: 2,
+            bindings: 0,
+        };
+        let layout = LayoutId::new(
+            &db,
+            LayoutKey::Enum(EnumLayoutKey {
+                variants: Box::new([EnumVariantLayout {
+                    fields: Box::new([]),
+                }]),
+            }),
+        );
+        let operand = RLocalId::from_u32(1);
+        let target = RBlockId::from_u32(1);
+        let term = |tag, default| RTerminator::MatchEnumTag {
+            tag,
+            enum_layout: layout,
+            cases: Box::new([(
+                VariantId {
+                    enum_layout: layout,
+                    index: 0,
+                },
+                target,
+            )]),
+            default,
+        };
+        for default in [None, Some(target)] {
+            let v = term(operand, default).encode(&ctx).unwrap();
+            assert_eq!(v["tag"], "MatchEnumTag");
+            assert_eq!(v["discriminant"], 1);
+            assert_eq!(v["default"], json!(default.map(|b| b.as_u32())));
+            assert_eq!(v["cases"][0][0]["enum_layout"], v["enum_layout"]);
+            assert_eq!(v["cases"][0][1], 1);
+            assert_eq!(v.as_object().unwrap().len(), 5);
+        }
+        assert!(term(RLocalId::from_u32(2), None).encode(&ctx).is_err());
+        let switch = RTerminator::SwitchScalar {
+            discr: operand,
+            cases: Box::new([]),
+            default: target,
+        };
+        assert_eq!(
+            switch.encode(&ctx).unwrap(),
+            json!({"tag":"SwitchScalar","discr":1,"cases":[],"default":1})
+        );
+    }
 
     #[test]
     fn rejects_ambiguous_tables_and_invalid_body_references() {

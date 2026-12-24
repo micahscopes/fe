@@ -72,6 +72,7 @@ struct EmitSelection {
     ir: bool,
     riffcat_sonatina: bool,
     riffcat_passes: bool,
+    riffcat_pack: bool,
     abi: bool,
     metadata: bool,
     sizes: bool,
@@ -90,6 +91,7 @@ impl EmitSelection {
             ir: false,
             riffcat_sonatina: false,
             riffcat_passes: false,
+            riffcat_pack: false,
             abi: false,
             metadata: false,
             sizes: false,
@@ -105,6 +107,7 @@ impl EmitSelection {
                 BuildEmit::RuntimeBytecode => selection.runtime_bytecode = true,
                 BuildEmit::Ir => selection.ir = true,
                 BuildEmit::RiffcatSonatina => selection.riffcat_sonatina = true,
+                BuildEmit::RiffcatPassesZstd => selection.riffcat_pack = true,
                 BuildEmit::RiffcatPasses => selection.riffcat_passes = true,
                 BuildEmit::Abi => selection.abi = true,
                 BuildEmit::Metadata => selection.metadata = true,
@@ -120,7 +123,7 @@ impl EmitSelection {
     }
 
     fn riffcat(self) -> Option<codegen::RiffcatMode> {
-        if self.riffcat_passes {
+        if self.riffcat_passes || self.riffcat_pack {
             Some(codegen::RiffcatMode::Passes)
         } else {
             self.riffcat_sonatina
@@ -2625,6 +2628,17 @@ fn write_sonatina_artifacts(
         let units = crate::riffcat::optimized_units(stem, &artifacts.snapshots);
         write_named_ir_artifact(out_dir, report_dir, stem, "units.jsonl", &units)?;
     }
+    if emit.riffcat_pack {
+        let path = out_dir.join(format!("{stem}.passes.jsonl.zst"));
+        crate::riffcat::write_pack(
+            &path,
+            stem,
+            &artifacts.snapshots,
+            optimizer_metadata(optimization),
+        )
+        .map_err(|err| format!("Failed to write {path}: {err}"))?;
+        println!("Wrote {path}");
+    }
     if emit.riffcat_passes {
         let dir = out_dir.join(format!("{stem}.passes"));
         crate::riffcat::write_passes(
@@ -2746,6 +2760,9 @@ fn describe_emit_selection(emit: EmitSelection) -> String {
     }
     if emit.riffcat_passes {
         parts.push("riffcat-passes");
+    }
+    if emit.riffcat_pack {
+        parts.push("riffcat-passes-zstd");
     }
     if emit.abi {
         parts.push("abi");
@@ -2982,6 +2999,7 @@ mod tests {
             ir: false,
             riffcat_sonatina: false,
             riffcat_passes: false,
+            riffcat_pack: false,
             abi: true,
             metadata: false,
             sizes: false,

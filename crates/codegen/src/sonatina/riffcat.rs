@@ -17,10 +17,10 @@ fn field(dimension: &str, name: &str, kind: &str, value: Json) -> Json {
     json!({"dimension":dimension,"name":name,"value":{"kind":kind,"value":value}})
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct Node {
-    fields: Vec<Json>,
     children: Vec<Node>,
+    fields: Vec<Json>,
 }
 
 impl Node {
@@ -279,9 +279,27 @@ fn function(symbols: &Symbols, id: FuncRef, func: &Function) -> Result<Node, Low
 /// Ordered IR before expansion into path-keyed entities. Long list spines
 /// repeat their prefixes in the external graph, so cache the tree instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PassGraph(Node);
+pub struct PassGraph(Node, std::ops::Range<usize>);
 
 impl PassGraph {
+    /// Program metadata and ordered relative trees, before path expansion.
+    /// The flag marks functions by construction, independent of linkage names.
+    pub fn parts(
+        &self,
+    ) -> (
+        &[Json],
+        impl Iterator<Item = (bool, impl serde::Serialize + '_)>,
+    ) {
+        (
+            &self.0.fields,
+            self.0
+                .children
+                .iter()
+                .enumerate()
+                .map(|(i, child)| (self.1.contains(&i), child)),
+        )
+    }
+
     pub fn to_json(&self) -> Json {
         Graph::default().finish(self.0.clone())
     }
@@ -352,6 +370,7 @@ pub(super) fn graph(module: &Module) -> Result<PassGraph, LowerError> {
             .children
             .push(Node::statement("entry").index(symbols.functions[&entry]));
     }
+    let first_function = program.children.len();
     for id in funcs {
         program
             .children
@@ -366,8 +385,9 @@ pub(super) fn graph(module: &Module) -> Result<PassGraph, LowerError> {
             extra.push(Node::statement("type_definition").key(&ty.dump_string(ctx)));
         }
     });
+    let functions = first_function..program.children.len();
     program.children.extend(extra);
-    Ok(PassGraph(program))
+    Ok(PassGraph(program, functions))
 }
 
 #[cfg(test)]
