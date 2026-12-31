@@ -1,4 +1,4 @@
-use actor::{Direct, Handles, Request, Send, direct}
+use actor::{Direct, Handles, Request, Route, Routes, Send, Through, direct}
 use core::mem::replace
 use document::{Closed, Doc, Editor, SaveResult, Store}
 
@@ -154,8 +154,13 @@ uses (store: mut Store)
 
 // The library traits also accept an operation whose input and answer each
 // carry an obligation. Neither can disappear inside a generic adapter.
-carry struct Deposit { amount: u32 }
-carry struct Receipt { balance: u32 }
+carry struct Permit { id: u32 }
+carry struct Deposit { amount: u32, permit: Permit }
+carry struct Receipt { balance: u32, permit: Permit }
+
+fn deposit(_ amount: u32, _ id: u32) -> Deposit {
+    Deposit { amount, permit: Permit { id } }
+}
 
 impl Request for Deposit {
     type Reply = Receipt
@@ -166,18 +171,18 @@ impl Handles<Deposit> for Account {
     uses E = ()
 
     fn handle(mut self, _ request: own Deposit) -> Receipt {
-        let Deposit { amount } = request
+        let Deposit { amount, permit } = request
         self.balance += amount
-        Receipt { balance: self.balance }
+        Receipt { balance: self.balance, permit }
     }
 }
 
 #[test]
 fn rejection_returns_the_carried_request() {
-    match admit<(), Deposit>(Deposit { amount: 13 }, 3) {
+    match admit<(), Deposit>(deposit(13, 23), 3) {
         Result::Err(original) => {
-            let Deposit { amount } = original
-            assert(amount == 13)
+            let Deposit { amount, permit: Permit { id } } = original
+            assert(amount == 13 && id == 23)
         },
         Result::Ok(_) => core::panic(),
     }
@@ -186,19 +191,122 @@ fn rejection_returns_the_carried_request() {
 #[test]
 fn a_delivery_keeps_the_carried_input_and_reply() {
     var account = Account { balance: 10 }
-    let (ticket, delivery): (Ticket<(), Deposit>, Delivery<Deposit>) = accept(
-        Deposit { amount: 4 },
-        2,
-    )
+    let (ticket, delivery): (Ticket<(), Deposit>, Delivery<Deposit>) = accept(deposit(4, 31), 2)
     let Answer { pending: Pending { slot }, reply } = delivery.serve(mut account)
-    let Receipt { balance } = reply
+    let Receipt { balance, permit: Permit { id } } = reply
     assert(
-        slot == ticket.slot && balance == 14 && account.balance == 14,
+        slot == ticket.slot && id == 31 && balance == 14 && account.balance == 14,
     )
 
     var client = Direct { actor: account }
-    let Receipt { balance: next } = client.send(Deposit { amount: 3 })
-    assert(next == 17 && client.actor.balance == 17)
+    let Receipt { balance: next, permit: Permit { id: second } } = client.send(deposit(3, 32))
+    assert(second == 32 && next == 17 && client.actor.balance == 17)
+}
+
+// Routing can move an accepted call or a computed reply without opening either.
+enum Payment {
+    Waiting(Delivery<Deposit>),
+    Ready(Answer<Deposit>),
+}
+
+enum Address {
+    Here(Payment),
+    Away(Payment),
+}
+
+mod payment with (Routes<Payment>)
+mod address with (Routes<Address>)
+type Waiting = Through<payment::Waiting, address::Here>
+type Ready = Through<payment::Ready, address::Here>
+
+#[test]
+fn a_missed_route_keeps_the_request_and_then_the_reply() {
+    let (ticket, call): (Ticket<(), Deposit>, Delivery<Deposit>) = accept(deposit(7, 41), 2)
+    let mail = Address::Here(Payment::Waiting(call))
+    let waiting = match Ready::select(mail) {
+        Result::Err(original) => original,
+        Result::Ok(_) => core::panic(),
+    }
+    var account = Account { balance: 10 }
+    let answer = match Waiting::select(waiting) {
+        Result::Ok(delivery) => delivery.serve(mut account),
+        Result::Err(_) => core::panic(),
+    }
+    // Miss the outer route too. The original address must come back unchanged.
+    let sent = Address::Away(Payment::Ready(answer))
+    let returned = match Ready::select(sent) {
+        Result::Err(Address::Away(Payment::Ready(result))) => result,
+        _ => core::panic(),
+    }
+    let Answer { pending: Pending { slot }, reply } = returned
+    let Receipt { balance, permit: Permit { id } } = reply
+    assert(
+        slot == ticket.slot && id == 41 && balance == 17 && account.balance == 17,
+    )
+}
+
+// Before service, cancellation returns the original request. After service,
+// only Answer remains and the reply must reach its destination.
+impl<M: Request> Delivery<M> {
+    fn cancel(own self) -> (usize, M) {
+        let Delivery { request, pending: Pending { slot } } = self
+        (slot, request)
+    }
+}
+
+// Each account holds one accepted payment until its next turn or shutdown.
+carry struct OpenAccount { account: Account, waiting: Delivery<Deposit> }
+
+impl OpenAccount {
+    fn advance(mut self, _ next: own Delivery<Deposit>) -> Answer<Deposit> {
+        let ready = replace(mut self.waiting, next)
+        ready.serve(mut self.account)
+    }
+
+    fn close(own self) -> (u32, usize, Deposit) {
+        let OpenAccount { account, waiting } = self
+        let (slot, original) = waiting.cancel()
+        (account.balance, slot, original)
+    }
+}
+
+struct Accounts { left: OpenAccount, right: OpenAccount }
+
+fn payment_at(_ slot: usize, _ amount: u32, _ id: u32) -> Delivery<Deposit> {
+    let (_, delivery) = accept<(), Deposit>(deposit(amount, id), slot)
+    delivery
+}
+
+fn received(_ answer: own Answer<Deposit>, _ at: usize, _ expected: u32, _ permit_id: u32) {
+    let Answer { pending: Pending { slot }, reply } = answer
+    let Receipt { balance, permit: Permit { id } } = reply
+    assert(slot == at && balance == expected && id == permit_id)
+}
+
+#[test]
+fn closing_two_accounts_returns_only_the_unprocessed_permits() {
+    var accounts = Accounts {
+        left: OpenAccount { account: Account { balance: 10 }, waiting: payment_at(0, 4, 41) },
+        right: OpenAccount { account: Account { balance: 20 }, waiting: payment_at(0, 3, 51) },
+    }
+    let first = accounts.left.advance(payment_at(1, 5, 42))
+    let second = accounts.left.advance(payment_at(2, 6, 43))
+    assert(accounts.right.account.balance == 20)
+    let third = accounts.right.advance(payment_at(1, 7, 52))
+
+    // Shutdown can return the unprocessed payments, never a completed one.
+    let Accounts { left, right } = accounts
+    let (a, slot_a, last_a) = left.close()
+    let (b, slot_b, last_b) = right.close()
+    let Deposit { amount: x, permit: Permit { id: i } } = last_a
+    let Deposit { amount: y, permit: Permit { id: j } } = last_b
+    assert(a == 19 && slot_a == 2 && x == 6 && i == 43)
+    assert(b == 23 && slot_b == 1 && y == 7 && j == 52)
+
+    // Outstanding replies survive the actors. Read them out of order.
+    received(third, 0, 23, 51)
+    received(second, 1, 19, 42)
+    received(first, 0, 14, 41)
 }
 
 // A scheduled call owns its delivery. The executor only needs to know
