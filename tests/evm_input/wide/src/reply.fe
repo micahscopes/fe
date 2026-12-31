@@ -1,0 +1,100 @@
+use core::codec::{ByteSink, CodecError}
+use core::ptr::MemBuffer
+use core::result::Result
+
+// Hold the output until the encoder accounts for every promised byte.
+pub(ingot) carry struct ReplyBuffer { bytes: MemBuffer, written: usize }
+
+impl ReplyBuffer {
+    pub(ingot) fn new(_ len: usize) -> Self {
+        Self { bytes: MemBuffer::new(len), written: 0 }
+    }
+}
+
+impl ByteSink for ReplyBuffer {
+    type Output = MemBuffer
+
+    fn write_bytes<const N: usize>(own self, _ bytes: [u8; N]) -> Result<CodecError, Self> {
+        var next = self
+        if N > next.bytes.len() - next.written {
+            next.abort()
+            return Result::Err(CodecError::BufferOverflow)
+        }
+        var i: usize = 0
+        while i < N {
+            next.bytes.write_be(offset: next.written + i, value: bytes[i])
+            i += 1
+        }
+        next.written += N
+        Result::Ok(next)
+    }
+
+    fn write_be_u256(own self, _ word: u256) -> Result<CodecError, Self> {
+        var next = self
+        if 32 > next.bytes.len() - next.written {
+            next.abort()
+            return Result::Err(CodecError::BufferOverflow)
+        }
+        next.bytes.write_be(offset: next.written, value: word)
+        next.written += 32
+        Result::Ok(next)
+    }
+
+    fn finish(own self) -> Result<CodecError, MemBuffer> {
+        let ReplyBuffer { bytes, written } = self
+        if written != bytes.len() {
+            return Result::Err(CodecError::Underflow { written, expected: bytes.len() })
+        }
+        Result::Ok(bytes)
+    }
+
+    fn abort(own self) {
+        let ReplyBuffer { bytes: _, written: _ } = self
+    }
+}
+
+// The two writes exercise separate bounds checks and an unaligned word.
+fn framed_word(_ capacity: usize) -> Result<CodecError, MemBuffer> {
+    let prefix = match ReplyBuffer::new(capacity).write_bytes([0xfe, 0x01]) {
+        Result::Ok(next) => next,
+        Result::Err(error) => {
+            return Result::Err(error)
+        },
+    }
+    match prefix.write_be_u256(0x1234) {
+        Result::Ok(next) => next.finish(),
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+fn expect_reply(_ result: own Result<CodecError, MemBuffer>) -> MemBuffer {
+    match result {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => core::panic(),
+    }
+}
+
+#[test]
+fn reply_buffer_returns_exactly_the_written_bytes() {
+    let out = expect_reply(framed_word(34))
+    assert!(out.len() == 34)
+    assert!(out.read_be<u16>(0) == 0xfe01)
+    assert!(out.read_word(2) == 0x1234)
+    assert!(expect_reply(ReplyBuffer::new(0).finish()).len() == 0)
+}
+
+#[test]
+fn reply_buffer_rejects_either_overflow_and_a_short_finish() {
+    for capacity in [1 as usize, 33] {
+        match framed_word(capacity) {
+            Result::Err(CodecError::BufferOverflow) => {},
+            _ => core::panic(),
+        }
+    }
+    match framed_word(35) {
+        Result::Err(CodecError::Underflow { written, expected }) => {
+            assert!(written == 34 && expected == 35)
+        },
+        _ => core::panic(),
+    }
+}
