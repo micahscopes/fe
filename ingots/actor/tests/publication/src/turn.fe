@@ -1,0 +1,44 @@
+use actor_sol::publication::reject_value
+use core::abi::{Abi, ByteInput, ByteSource}
+use core::contracts::ContractHost
+use core::functional::FnOnce
+use counter::State
+use std::abi::Sol
+use std::evm::{Evm, RawStorage, storage_at}
+
+// The contract owns one State at slot zero. Lend it only for the duration
+// of the turn, after decoding and before the host returns the answer.
+pub(ingot) fn turn<R, F: FnOnce(mut State) -> R>(_ job: own F) -> R
+uses (evm: mut Evm, F::E)
+{
+    with (RawStorage = evm) {
+        let state = unsafe {
+            mut storage_at<State>(0)
+        }
+        job(mut state)
+    }
+}
+
+pub(ingot) fn initialize() uses (evm: mut Evm) {
+    reject_value()
+    turn(
+        |state: mut State| {
+            state.value = 10
+            state.marker = 97
+        },
+    )
+}
+
+pub(ingot) fn fallback() -> ! uses (evm: mut Evm) {
+    reject_value()
+    turn(|state: mut State| { state.marker += 1 })
+    evm.return_unit()
+}
+
+pub(ingot) fn selector() -> u32 uses (evm: mut Evm) {
+    let input = evm.input()
+    if input.len() < Sol::SELECTOR_SIZE {
+        fallback()
+    }
+    Sol::selector_from_prefix(input.word_at(0))
+}

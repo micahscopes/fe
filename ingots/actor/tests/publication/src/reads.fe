@@ -1,8 +1,10 @@
+use core::contracts::ContractHost
+use core::functional::FnOnce
 use core::meta::{Code, Expr, Generate, Item, Uses, ident_of}
 use core::reflect::Reflect
 use counter::{Count, Counter, State}
-use actor_sol::publication::{Payment, expose, publish, require}
-use std::evm::Ctx
+use actor_sol::publication::{Payment, expose, project, reject_value, require}
+use std::evm::{Ctx, Evm, RawStorage, storage_at}
 
 // Counter implements six operations. This endpoint deliberately offers only two.
 type Reads = (Count::Get, Count::Zero)
@@ -11,6 +13,33 @@ pub struct Owner { pub address: u256 }
 
 fn is_owner() -> bool uses (ctx: Ctx, owner: Owner) {
     ctx.caller().word() == owner.address
+}
+
+// Both fields belong to this contract. Only installation borrows them mutably.
+struct Stored { state: State, owner: Owner }
+
+fn initialize() uses (evm: mut Evm) {
+    reject_value()
+    let caller = evm.caller().word()
+    with (RawStorage = evm) {
+        let store = unsafe {
+            mut storage_at<Stored>(0)
+        }
+        store.state.value = 10
+        store.state.marker = 97
+        store.owner.address = caller
+    }
+}
+
+fn inspect<R, F: FnOnce(State, Owner, Evm) -> R>(_ read: own F) -> R
+uses (evm: Evm, F::E)
+{
+    with (RawStorage = evm) {
+        let store = unsafe {
+            ref storage_at<Stored>(0)
+        }
+        read(store.state, store.owner, evm)
+    }
 }
 
 impl Generate for PublishReads {
@@ -22,10 +51,40 @@ impl Generate for PublishReads {
         let target: Code<Expr> = quote { Counter {} }
         let get = expose(Count::Get, "Get", "get()", read, Payment::Reject)
         let zero = expose(Count::Zero, "Zero", "zero()", restricted, Payment::Reject)
-        let (methods, arms) = publish(Reads, wire, target, [get, require(zero, allowed)])
+        let ((methods, arms), (handlers, cases)) = project(
+            Reads,
+            wire,
+            Counter,
+            target,
+            [get, require(zero, allowed)],
+            |call: Code<Expr>| {
+                quote {
+                    inspect(|state: State, owner: Owner, context: Evm| {
+                        with (state, owner, Ctx = context) { ${call} }
+                    })
+                }
+            },
+        )
         quote {
             pub msg ${wire} {
                 ${..methods},
+            }
+
+            ${handlers}
+            #[contract_init(FunctionReadOnly)]
+            fn install() uses (evm: mut Evm) {
+                initialize()
+                evm.create_contract(dispatch)
+            }
+
+            #[contract_runtime(FunctionReadOnly)]
+            fn dispatch() uses (evm: mut Evm) {
+                match evm.runtime_selector<
+                    std::abi::Sol,
+                >() {
+                    ${cases}
+                    _ => evm.abort(),
+                }
             }
 
             pub contract ReadOnly uses (ctx: Ctx) {

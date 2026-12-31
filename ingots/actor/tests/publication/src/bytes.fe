@@ -1,10 +1,11 @@
 use actor::{Handles, Request}
 use core::abi::Bytes
-use core::meta::{Code, Expr, Generate, Item, Uses, empty, ident_of}
+use core::contracts::ContractHost
+use core::meta::{Code, Expr, Generate, Item, ident_of}
 use core::reflect::Reflect
-use actor_sol::publication::{Payment, expose, publish}
-use std::abi::sol
-use std::evm::{Call, Create, Evm}
+use actor_sol::publication::{project, pure, reject_value}
+use std::abi::{Sol, sol}
+use std::evm::{Call, Create, Ctx, Evm}
 
 // One dynamic result has an outer offset. Two results already form a list.
 pub msg Calls {
@@ -59,23 +60,21 @@ struct Publish {}
 impl Generate for Publish {
     fn generate() -> Code<Item> uses (Reflect) {
         let wire = ident_of("Methods")
-        let access = empty<Uses>()
         let target: Code<Expr> = quote { Mirror {} }
         // Reverse the descriptions. Declaration order still follows Family.
-        let (methods, arms) = publish(
+        let entries = [
+            pure(Tagged, "Tagged", "tagged(bytes,uint32)"),
+            pure(Echo, "Echo", "echo(bytes)"),
+        ]
+        let ((methods, arms), (handlers, cases)) = project(
             Family,
             wire,
+            Mirror,
             target,
-            [
-                expose(
-                    Tagged,
-                    "Tagged",
-                    "tagged(bytes,uint32)",
-                    access,
-                    Payment::Reject,
-                ),
-                expose(Echo, "Echo", "echo(bytes)", access, Payment::Reject),
-            ],
+            entries,
+            |call: Code<Expr>| {
+                call
+            },
         )
         quote {
             pub msg ${wire} {
@@ -86,11 +85,27 @@ impl Generate for Publish {
                     ${..arms}
                 }
             }
+
+            ${handlers}
+            #[contract_init(FunctionBytes)]
+            fn install() uses (evm: mut Evm) {
+                reject_value()
+                evm.create_contract(dispatch)
+            }
+            #[contract_runtime(FunctionBytes)]
+            fn dispatch() uses (evm: mut Evm) {
+                match evm.runtime_selector<
+                    Sol,
+                >() {
+                    ${cases}
+                    _ => evm.abort(),
+                }
+            }
         }
     }
 }
 
-// The declaration and receiver must agree on the reply type and field order.
+// The same operation list supplies both entry paths.
 pub mod published with (Publish)
 
 fn exercise(_ addr: Address) uses (evm: mut Evm) {
