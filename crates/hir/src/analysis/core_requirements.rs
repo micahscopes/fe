@@ -1,12 +1,8 @@
 use std::collections::HashSet;
 
 use crate::{
-    analysis::{
-        HirAnalysisDb,
-        name_resolution::{NameDomain, PathRes, resolve_ident_to_bucket, resolve_path},
-        ty::{corelib::lib_root_scope, trait_resolution::PredicateListId},
-    },
-    hir_def::{IdentId, PathId, Trait, scope_graph::ScopeId},
+    analysis::{HirAnalysisDb, ty::corelib::resolve_lib_trait_path},
+    hir_def::{IdentId, scope_graph::ScopeId},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +87,7 @@ pub fn check_core_requirements<'db>(
     let mut missing_traits = HashSet::new();
 
     for &path in CORE_TRAIT_REQUIREMENTS {
-        if resolve_trait_in_scope(db, scope, path).is_none() {
+        if resolve_lib_trait_path(db, scope, path).is_none() {
             missing.push(MissingCoreRequirement {
                 path: path.to_string(),
                 kind: CoreRequirementKind::Trait,
@@ -101,7 +97,7 @@ pub fn check_core_requirements<'db>(
     }
 
     for &(path, method) in CORE_OP_REQUIREMENTS {
-        match resolve_trait_in_scope(db, scope, path) {
+        match resolve_lib_trait_path(db, scope, path) {
             Some(trait_def) => {
                 let method_ident = IdentId::new(db, method.to_string());
                 if !trait_def.method_defs(db).contains_key(&method_ident) {
@@ -125,35 +121,4 @@ pub fn check_core_requirements<'db>(
     }
 
     missing
-}
-
-fn resolve_trait_in_scope<'db>(
-    db: &'db dyn HirAnalysisDb,
-    scope: ScopeId<'db>,
-    path: &str,
-) -> Option<Trait<'db>> {
-    let segments: Vec<_> = path.split("::").collect();
-    let (&root, rest) = segments.split_first()?;
-    let (&trait_name, module_segments) = rest.split_last()?;
-    let root_scope = lib_root_scope(db, scope, root)?;
-    let mut module_path = PathId::from_ident(db, IdentId::make_ingot(db));
-
-    for segment in module_segments {
-        module_path = module_path.push_str(db, segment);
-    }
-
-    let assumptions = PredicateListId::empty_list(db);
-    let Ok(PathRes::Mod(mod_scope)) = resolve_path(db, module_path, root_scope, assumptions, false)
-    else {
-        return None;
-    };
-
-    let trait_ident = IdentId::new(db, trait_name.to_string());
-    let bucket = resolve_ident_to_bucket(db, PathId::from_ident(db, trait_ident), mod_scope);
-    let nameres = match bucket.pick(NameDomain::TYPE) {
-        Ok(nameres) => nameres,
-        Err(_) => return None,
-    };
-    let trait_def = nameres.trait_()?;
-    Some(trait_def)
 }

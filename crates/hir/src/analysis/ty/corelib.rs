@@ -32,8 +32,20 @@ pub fn resolve_core_trait<'db>(
     scope: ScopeId<'db>,
     segments: &[&str],
 ) -> Option<Trait<'db>> {
-    let (module_segments, [trait_name]) = segments.split_last_chunk::<1>()?;
-    let root_scope = lib_root_scope(db, scope, "core")?;
+    let (&name, modules) = segments.split_last()?;
+    library_trait_definition(db, scope, "core", modules.iter().copied(), name)
+}
+
+// Looking up a declaration must not try to instantiate the trait with
+// zero arguments. The caller supplies its arguments when forming a goal.
+fn library_trait_definition<'db, 'a>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    root: &str,
+    module_segments: impl Iterator<Item = &'a str>,
+    trait_name: &str,
+) -> Option<Trait<'db>> {
+    let root_scope = lib_root_scope(db, scope, root)?;
     let mut module_path = PathId::from_ident(db, IdentId::make_ingot(db));
 
     for segment in module_segments {
@@ -1033,19 +1045,10 @@ fn resolve_lib_trait<'db>(
     scope: ScopeId<'db>,
     path: LibPath<'db>,
 ) -> Option<Trait<'db>> {
-    let mut segments = path.string(db).split("::");
-    let root_scope = lib_root_scope(db, scope, segments.next()?)?;
-    let mut path = PathId::from_ident(db, IdentId::make_ingot(db));
-
-    for segment in segments {
-        path = path.push_str(db, segment);
-    }
-
-    let assumptions = PredicateListId::empty_list(db);
-    match resolve_path(db, path, root_scope, assumptions, true).ok()? {
-        PathRes::Trait(trait_) => Some(trait_.def(db)),
-        _ => None,
-    }
+    let (modules, name) = path.string(db).rsplit_once("::")?;
+    let mut segments = modules.split("::");
+    let root = segments.next()?;
+    library_trait_definition(db, scope, root, segments, name)
 }
 
 fn is_lib_root(kind: IngotKind, root: &str) -> bool {
