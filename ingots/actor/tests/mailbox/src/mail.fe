@@ -201,6 +201,30 @@ fn a_delivery_keeps_the_carried_input_and_reply() {
     assert(next == 17 && client.actor.balance == 17)
 }
 
+// A scheduled call owns its delivery. The executor only needs to know
+// the receiver and result types, even when the result still owes a reply.
+fn apply<T, R, F: FnOnce(mut T) -> R>(_ target: mut T, _ job: own F) -> R
+uses F::E
+{
+    job(mut target)
+}
+
+#[test]
+fn a_closure_can_take_responsibility_for_an_accepted_call() {
+    let (ticket, delivery): (Ticket<(), Doc::Close>, Delivery<Doc::Close>) = accept(
+        Doc::Close {},
+        0,
+    )
+    let close = |target: mut Editor| delivery.serve(mut target)
+    let text = document::Text { bytes: [65, 0, 0, 0], len: 1 }
+    var editor = Editor { text, open: true }
+    var replies: Replies<()> = Replies { slots: [Option::None, Option::None, Option::None] }
+    let answer = apply(mut editor, close)
+    replies.put(answer)
+    let Closed {} = replies.take(ticket)
+    assert(!editor.open)
+}
+
 // Only this module can change the destination of an accepted request.
 // Exchange the two save ports while preserving the processing order.
 #[test]

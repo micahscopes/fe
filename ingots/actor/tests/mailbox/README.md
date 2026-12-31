@@ -27,6 +27,19 @@ two batches is a type error. The slot within a batch is still the
 runtime's responsibility. Reversing the save destinations inside
 `accept` must fail the test even though each port is consumed once.
 
+The looper can also hand a delivery to a closure. In the [one-shot
+example](src/mail.fe), a generic function calls it with a mutable editor.
+
+```fe
+let close = |target: mut Editor| delivery.serve(mut target)
+let answer = apply(mut editor, close)
+replies.put(answer)
+```
+
+Skipping the call loses the delivery. Calling twice reuses a moved
+closure. Even after the call, discarding the answer loses the pending
+reply. The compiler rejects all three edits.
+
 This example requires a compiler with `carry`. From the repository root
 run `fe test ingots/actor/tests/mailbox`. The example drains a local
 queue to completion. It does not model cancellation or transport failure.
