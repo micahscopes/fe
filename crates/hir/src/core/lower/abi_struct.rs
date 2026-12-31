@@ -196,7 +196,7 @@ fn lower_abi_span_impl<'db>(
     self_ty: TypeId<'db>,
     field_specs: &FieldSpecs<'db>,
 ) {
-    let trait_ref = builder.core_abi_trait_ref_sol("AbiSpan");
+    let trait_ref = builder.default_abi_trait_ref("AbiSpan");
     let field_specs = field_specs.to_vec();
     builder.impl_trait(trait_ref, self_ty, |builder| {
         let db = builder.db();
@@ -285,7 +285,7 @@ fn lower_abi_span_impl<'db>(
                         .push_str_args(
                             db,
                             "checked_frame_end",
-                            GenericArgListId::given_types(db, [body.sol_ty()]),
+                            GenericArgListId::given_types(db, [body.default_abi_ty()]),
                         ),
                 );
                 let args = vec![
@@ -310,7 +310,7 @@ fn lower_abi_span_impl<'db>(
                                 "abi_record_field_end",
                                 GenericArgListId::given_types(
                                     db,
-                                    [body.sol_ty(), field_ty, input_ty],
+                                    [body.default_abi_ty(), field_ty, input_ty],
                                 ),
                             ),
                     );
@@ -339,7 +339,7 @@ fn lower_encode_impl<'db>(
     self_ty: TypeId<'db>,
     field_specs: &FieldSpecs<'db>,
 ) {
-    let trait_ref = builder.core_abi_trait_ref_sol("Encode");
+    let trait_ref = builder.default_abi_trait_ref("Encode");
     builder.impl_trait(trait_ref, self_ty, |builder| {
         builder.encode_func(field_specs)
     });
@@ -350,14 +350,14 @@ fn lower_decode_impl<'db>(
     self_ty: TypeId<'db>,
     field_specs: &FieldSpecs<'db>,
 ) {
-    let trait_ref = builder.core_abi_trait_ref_sol("Decode");
+    let trait_ref = builder.default_abi_trait_ref("Decode");
     let field_specs = field_specs.to_vec();
     let field_names = field_specs
         .iter()
         .map(|(name, _)| *name)
         .collect::<Vec<_>>();
     builder.impl_trait(trait_ref, self_ty, |builder| {
-        let abi_decoder = builder.core_abi_trait_ref_sol("AbiDecoder");
+        let abi_decoder = builder.default_abi_trait_ref("AbiDecoder");
         let byte_input = builder.core_abi_trait_ref("ByteInput");
         let (generic_params, payload_tys) =
             builder.borrowed_type_params([("D", abi_decoder), ("I", byte_input)]);
@@ -461,7 +461,11 @@ fn lower_decode_impl<'db>(
                                 "decode_frame_from",
                                 GenericArgListId::given_types(
                                     db,
-                                    [body.sol_ty(), TypeId::fallback_self_ty(db), input_ty],
+                                    [
+                                        body.default_abi_ty(),
+                                        TypeId::fallback_self_ty(db),
+                                        input_ty,
+                                    ],
                                 ),
                             ),
                     );

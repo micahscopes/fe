@@ -118,6 +118,10 @@ pub enum TyLowerDiag<'db> {
         span: DynLazySpan<'db>,
         issue: VariadicIssue,
     },
+    InvalidTargetOperation {
+        site: super::target_operation::TargetOperationSite<'db>,
+        issue: super::target_operation::TargetOperationIssue,
+    },
     /// A native `main` that doesn't return `i32` or nothing.
     InvalidMainReturn {
         span: DynLazySpan<'db>,
@@ -521,6 +525,7 @@ impl TyLowerDiag<'_> {
             Self::InvalidCAbi { .. } => 90,
             Self::InvalidVariadic { .. } => 95,
             Self::InvalidMainReturn { .. } => 91,
+            Self::InvalidTargetOperation { .. } => 104,
             Self::MaybeMutWithoutResult(_) => 77,
             Self::MaybeMutRowEffect { .. } => 78,
             Self::EffectKeyNamedTwice { .. } => 92,

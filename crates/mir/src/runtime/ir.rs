@@ -1,6 +1,6 @@
 use common::layout::enum_tag_bits;
 use cranelift_entity::{EntityRef, entity_impl};
-use hir::analysis::ty::AddressSpace;
+use hir::analysis::ty::{AddressSpace, target_operation::TargetInstruction};
 use hir::analysis::{
     semantic::{FieldIndex, SemOrigin, SemanticInstance},
     ty::ty_def::TyId,
@@ -870,6 +870,7 @@ pub enum RuntimeSyntheticSpec<'db> {
     /// The entry of an EVM test suite. It runs the test root that the
     /// calldata selector names, and reverts for any other calldata.
     TestSuiteRoot {
+        top_mod: TopLevelMod<'db>,
         dispatch: Box<[DispatchArm<'db>]>,
     },
     ManualContractRoot {
@@ -1063,13 +1064,10 @@ impl RuntimeInputPlan<'_> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
-pub enum RuntimeReturnPlan<'db> {
-    Unit,
-    Value {
-        ty: TyId<'db>,
-        host: TargetRootProviderBinding<'db>,
-        return_value: RuntimeInstance<'db>,
-    },
+pub struct RuntimeReturnPlan<'db> {
+    pub ty: Option<TyId<'db>>,
+    pub host: TargetRootProviderBinding<'db>,
+    pub callee: RuntimeInstance<'db>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
@@ -1080,7 +1078,7 @@ pub struct DispatchArm<'db> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum DispatchDefault<'db> {
-    RevertEmpty,
+    Abort,
     Call { wrapper: RuntimeInstance<'db> },
 }
 
@@ -1228,14 +1226,8 @@ pub enum ResolvedPlaceElem<'db> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum RuntimeBuiltin<'db> {
-    Mload {
-        addr: RValueId,
-    },
+    Target(TargetInstruction<RValueId>),
     Mstore {
-        addr: RValueId,
-        value: RValueId,
-    },
-    Mstore8 {
         addr: RValueId,
         value: RValueId,
     },
@@ -1259,54 +1251,12 @@ pub enum RuntimeBuiltin<'db> {
         dst: RValueId,
         bytes: Box<[u8]>,
     },
-    Msize,
-    Sload {
-        slot: RValueId,
-    },
-    Sstore {
-        slot: RValueId,
-        value: RValueId,
-    },
     /// Zeroes the `len` words of storage or transient storage `space` from
     /// `slot` on, in a loop rather than one store per word.
     ZeroState {
         space: AddressSpace,
         slot: RValueId,
         len: RValueId,
-    },
-    CallValue,
-    ReturnDataSize,
-    ReturnDataCopy {
-        dst: RValueId,
-        offset: RValueId,
-        len: RValueId,
-    },
-    CallDataSize,
-    CallDataLoad {
-        offset: RValueId,
-    },
-    CallDataCopy {
-        dst: RValueId,
-        offset: RValueId,
-        len: RValueId,
-    },
-    CodeSize,
-    CodeCopy {
-        dst: RValueId,
-        offset: RValueId,
-        len: RValueId,
-    },
-    ExtCodeSize {
-        addr: RValueId,
-    },
-    ExtCodeCopy {
-        addr: RValueId,
-        dst: RValueId,
-        offset: RValueId,
-        len: RValueId,
-    },
-    ExtCodeHash {
-        addr: RValueId,
     },
     Keccak256 {
         offset: RValueId,
@@ -1350,14 +1300,6 @@ pub enum RuntimeBuiltin<'db> {
     BlackBox {
         value: RValueId,
     },
-    Byte {
-        pos: RValueId,
-        value: RValueId,
-    },
-    SignExtend {
-        byte: RValueId,
-        value: RValueId,
-    },
     IntrinsicArith {
         op: IntrinsicArithBinOp,
         checked: bool,
@@ -1380,29 +1322,6 @@ pub enum RuntimeBuiltin<'db> {
         class: ScalarClass<'db>,
         layout: LayoutId<'db>,
     },
-    Address,
-    Caller,
-    Origin,
-    GasPrice,
-    CoinBase,
-    Balance {
-        addr: RValueId,
-    },
-    Timestamp,
-    Number,
-    PrevRandao,
-    GasLimit,
-    ChainId,
-    BaseFee,
-    SelfBalance,
-    BlockHash {
-        block: RValueId,
-    },
-    BlobHash {
-        index: RValueId,
-    },
-    BlobBaseFee,
-    Gas,
     CurrentCodeRegionLen,
     CodeRegionOffset {
         region: RuntimeCodeRegion<'db>,
@@ -1450,73 +1369,6 @@ pub enum RuntimeBuiltin<'db> {
         value: RValueId,
         mutable: bool,
     },
-    Call {
-        gas: RValueId,
-        addr: RValueId,
-        value: RValueId,
-        args_offset: RValueId,
-        args_len: RValueId,
-        ret_offset: RValueId,
-        ret_len: RValueId,
-    },
-    StaticCall {
-        gas: RValueId,
-        addr: RValueId,
-        args_offset: RValueId,
-        args_len: RValueId,
-        ret_offset: RValueId,
-        ret_len: RValueId,
-    },
-    DelegateCall {
-        gas: RValueId,
-        addr: RValueId,
-        args_offset: RValueId,
-        args_len: RValueId,
-        ret_offset: RValueId,
-        ret_len: RValueId,
-    },
-    Create {
-        value: RValueId,
-        offset: RValueId,
-        len: RValueId,
-    },
-    Create2 {
-        value: RValueId,
-        offset: RValueId,
-        len: RValueId,
-        salt: RValueId,
-    },
-    Log0 {
-        offset: RValueId,
-        len: RValueId,
-    },
-    Log1 {
-        offset: RValueId,
-        len: RValueId,
-        topic0: RValueId,
-    },
-    Log2 {
-        offset: RValueId,
-        len: RValueId,
-        topic0: RValueId,
-        topic1: RValueId,
-    },
-    Log3 {
-        offset: RValueId,
-        len: RValueId,
-        topic0: RValueId,
-        topic1: RValueId,
-        topic2: RValueId,
-    },
-    Log4 {
-        offset: RValueId,
-        len: RValueId,
-        topic0: RValueId,
-        topic1: RValueId,
-        topic2: RValueId,
-        topic3: RValueId,
-    },
-    CallDataSelector,
     MakeContractFieldRef {
         slot: ContractFieldSlot,
         class: RuntimeClass<'db>,
@@ -1779,43 +1631,18 @@ impl<'db> RuntimeBuiltin<'db> {
     /// its operand from the optimizer.
     pub fn has_effect(&self) -> bool {
         match self {
+            Self::Target(inst) => inst.operation().has_effect(),
             Self::Mstore { .. }
-            | Self::Mstore8 { .. }
             | Self::Mcopy { .. }
             | Self::ZeroMem { .. }
             | Self::StoreConstBytes { .. }
-            | Self::Sstore { .. }
             | Self::ZeroState { .. }
-            | Self::ReturnDataCopy { .. }
-            | Self::CallDataCopy { .. }
-            | Self::CodeCopy { .. }
-            | Self::ExtCodeCopy { .. }
             | Self::BlackBox { .. }
             | Self::Free { .. }
             | Self::Realloc { .. }
-            | Self::TryRealloc { .. }
-            | Self::Call { .. }
-            | Self::StaticCall { .. }
-            | Self::DelegateCall { .. }
-            | Self::Create { .. }
-            | Self::Create2 { .. }
-            | Self::Log0 { .. }
-            | Self::Log1 { .. }
-            | Self::Log2 { .. }
-            | Self::Log3 { .. }
-            | Self::Log4 { .. } => true,
+            | Self::TryRealloc { .. } => true,
             Self::IntrinsicArith { checked, .. } => *checked,
-            Self::Mload { .. }
-            | Self::ReadPaddedWord { .. }
-            | Self::Msize
-            | Self::Sload { .. }
-            | Self::CallValue
-            | Self::ReturnDataSize
-            | Self::CallDataSize
-            | Self::CallDataLoad { .. }
-            | Self::CodeSize
-            | Self::ExtCodeSize { .. }
-            | Self::ExtCodeHash { .. }
+            Self::ReadPaddedWord { .. }
             | Self::Keccak256 { .. }
             | Self::KeccakWords { .. }
             | Self::Sha256Compress { .. }
@@ -1824,27 +1651,8 @@ impl<'db> RuntimeBuiltin<'db> {
             | Self::LeadingZeros { .. }
             | Self::TrailingZeros { .. }
             | Self::SwapBytes { .. }
-            | Self::Byte { .. }
-            | Self::SignExtend { .. }
             | Self::Saturating { .. }
             | Self::Overflowing { .. }
-            | Self::Address
-            | Self::Caller
-            | Self::Origin
-            | Self::GasPrice
-            | Self::CoinBase
-            | Self::Balance { .. }
-            | Self::Timestamp
-            | Self::Number
-            | Self::PrevRandao
-            | Self::GasLimit
-            | Self::ChainId
-            | Self::BaseFee
-            | Self::SelfBalance
-            | Self::BlockHash { .. }
-            | Self::BlobHash { .. }
-            | Self::BlobBaseFee
-            | Self::Gas
             | Self::CurrentCodeRegionLen
             | Self::CodeRegionOffset { .. }
             | Self::CodeRegionLen { .. }
@@ -1852,7 +1660,6 @@ impl<'db> RuntimeBuiltin<'db> {
             | Self::TryMalloc { .. }
             | Self::PtrOffsetBytes { .. }
             | Self::BytesPtr { .. }
-            | Self::CallDataSelector
             | Self::MakeContractFieldRef { .. } => false,
         }
     }
@@ -1889,57 +1696,30 @@ macro_rules! walks {
         impl<'db> RuntimeBuiltin<'db> {
             pub fn $values(& $($mut)? self) -> Vec<& $($mut)? RValueId> {
                 match self {
-                    Self::Mload { addr }
-                    | Self::ExtCodeSize { addr }
-                    | Self::ExtCodeHash { addr }
-                    | Self::Balance { addr }
-                    | Self::StoreConstBytes { dst: addr, .. } => vec![addr],
-                    Self::Sload { slot: value }
-                    | Self::CallDataLoad { offset: value }
-                    | Self::LeadingZeros { value }
+                    Self::Target(inst) => inst.$values(),
+                    Self::StoreConstBytes { dst: addr, .. } => vec![addr],
+                    Self::LeadingZeros { value }
                     | Self::TrailingZeros { value }
                     | Self::SwapBytes { value }
                     | Self::BlackBox { value }
-                    | Self::BlockHash { block: value }
-                    | Self::BlobHash { index: value }
                     | Self::Malloc { size: value }
                     | Self::TryMalloc { size: value }
                     | Self::Free { ptr: value }
                     | Self::BytesPtr { value, .. } => vec![value],
                     Self::Mstore { addr: a, value: b }
-                    | Self::Mstore8 { addr: a, value: b }
                     | Self::ZeroMem { dst: a, len: b }
                     | Self::ReadPaddedWord { ptr: a, len: b }
-                    | Self::Sstore { slot: a, value: b }
                     | Self::ZeroState {
                         slot: a, len: b, ..
                     }
                     | Self::Keccak256 { offset: a, len: b }
-                    | Self::Byte { pos: a, value: b }
-                    | Self::SignExtend { byte: a, value: b }
                     | Self::IntrinsicArith { lhs: a, rhs: b, .. }
                     | Self::Saturating { lhs: a, rhs: b, .. }
                     | Self::Overflowing { lhs: a, rhs: b, .. }
-                    | Self::PtrOffsetBytes { ptr: a, offset: b }
-                    | Self::Log0 { offset: a, len: b } => vec![a, b],
+                    | Self::PtrOffsetBytes { ptr: a, offset: b } => vec![a, b],
                     Self::Mcopy {
                         dst: a,
                         src: b,
-                        len: c,
-                    }
-                    | Self::ReturnDataCopy {
-                        dst: a,
-                        offset: b,
-                        len: c,
-                    }
-                    | Self::CallDataCopy {
-                        dst: a,
-                        offset: b,
-                        len: c,
-                    }
-                    | Self::CodeCopy {
-                        dst: a,
-                        offset: b,
                         len: c,
                     }
                     | Self::Realloc {
@@ -1961,100 +1741,12 @@ macro_rules! walks {
                         lhs: a,
                         rhs: b,
                         modulus: c,
-                    }
-                    | Self::Create {
-                        value: a,
-                        offset: b,
-                        len: c,
-                    }
-                    | Self::Log1 {
-                        offset: a,
-                        len: b,
-                        topic0: c,
                     } => vec![a, b, c],
-                    Self::ExtCodeCopy {
-                        addr: a,
-                        dst: b,
-                        offset: c,
-                        len: d,
-                    }
-                    | Self::Create2 {
-                        value: a,
-                        offset: b,
-                        len: c,
-                        salt: d,
-                    }
-                    | Self::Log2 {
-                        offset: a,
-                        len: b,
-                        topic0: c,
-                        topic1: d,
-                    } => vec![a, b, c, d],
-                    Self::Log3 {
-                        offset,
-                        len,
-                        topic0,
-                        topic1,
-                        topic2,
-                    } => vec![offset, len, topic0, topic1, topic2],
-                    Self::Log4 {
-                        offset,
-                        len,
-                        topic0,
-                        topic1,
-                        topic2,
-                        topic3,
-                    } => vec![offset, len, topic0, topic1, topic2, topic3],
-                    Self::StaticCall {
-                        gas,
-                        addr,
-                        args_offset,
-                        args_len,
-                        ret_offset,
-                        ret_len,
-                    }
-                    | Self::DelegateCall {
-                        gas,
-                        addr,
-                        args_offset,
-                        args_len,
-                        ret_offset,
-                        ret_len,
-                    } => vec![gas, addr, args_offset, args_len, ret_offset, ret_len],
-                    Self::Call {
-                        gas,
-                        addr,
-                        value,
-                        args_offset,
-                        args_len,
-                        ret_offset,
-                        ret_len,
-                    } => vec![gas, addr, value, args_offset, args_len, ret_offset, ret_len],
                     Self::KeccakWords { words } => words.$iter().collect(),
                     Self::Sha256Compress { state, block } => vec![state, block],
-                    Self::Msize
-                    | Self::CallValue
-                    | Self::ReturnDataSize
-                    | Self::CallDataSize
-                    | Self::CodeSize
-                    | Self::Address
-                    | Self::Caller
-                    | Self::Origin
-                    | Self::GasPrice
-                    | Self::CoinBase
-                    | Self::Timestamp
-                    | Self::Number
-                    | Self::PrevRandao
-                    | Self::GasLimit
-                    | Self::ChainId
-                    | Self::BaseFee
-                    | Self::SelfBalance
-                    | Self::BlobBaseFee
-                    | Self::Gas
-                    | Self::CurrentCodeRegionLen
+                    Self::CurrentCodeRegionLen
                     | Self::CodeRegionOffset { .. }
                     | Self::CodeRegionLen { .. }
-                    | Self::CallDataSelector
                     | Self::MakeContractFieldRef { .. } => Vec::new(),
                 }
             }

@@ -1,21 +1,25 @@
 use common::compilation::Target;
 use cranelift_entity::EntityRef;
-use hir::analysis::semantic::SemOrigin;
+use hir::analysis::semantic::{
+    FieldIndex, SemOrigin, SemanticInstance, contract_entry_check_key, contract_host_ty,
+    contract_install_key, dispatch_methods,
+};
 use hir::analysis::ty::AddressSpace;
 use hir::{
     analysis::ty::{
-        corelib::resolve_lib_type_path,
         trait_resolution::PredicateListId,
         ty_check::LocalBinding,
         ty_def::{InvalidCause, TyId},
     },
     hir_def::{
         Contract,
-        expr::{ArithBinOp, BinOp, CompBinOp},
+        expr::{ArithBinOp, BinOp},
     },
 };
 
-use crate::runtime::package::guard_value_at_dispatch;
+use crate::runtime::package::{
+    contract_host_binding, generated_call_error, runtime_instance_for_semantic, shared_entry_check,
+};
 use crate::{
     db::MirDb,
     instance::{
@@ -24,12 +28,12 @@ use crate::{
     runtime::{
         BorrowAccess, ConstScalar, ContractFieldSlot, ContractInitAbiPlan, ContractRecvAbiPlan,
         DispatchDefault, EntryEffectArgPlan, EntrySemanticArgsPlan, InitArgsPlan, LowerError,
-        PlaceElem, PlaceRoot, RBlock, RBlockId, RExpr, RLocal, RLocalId, RStmt, RTerminator,
-        RuntimeBody, RuntimeBoundarySpec, RuntimeBuiltin, RuntimeCarrier, RuntimeClass,
-        RuntimeExitBehavior, RuntimeInputPlan, RuntimeInterfaceSignature, RuntimeLocalRoot,
-        RuntimeMemoryLayout, RuntimeParam, RuntimeParamPlan, RuntimePlace, RuntimeReturnPlan,
-        RuntimeSyntheticSpec, ScalarClass, ScalarRepr, ScalarRole, TargetRootProviderBinding,
-        TargetRootProviderMaterialization, TrapKind,
+        PlaceRoot, RBlock, RBlockId, RExpr, RLocal, RLocalId, RStmt, RTerminator, RuntimeBody,
+        RuntimeBoundarySpec, RuntimeBuiltin, RuntimeCarrier, RuntimeClass, RuntimeExitBehavior,
+        RuntimeInputPlan, RuntimeInterfaceSignature, RuntimeLocalRoot, RuntimeMemoryLayout,
+        RuntimeParam, RuntimeParamPlan, RuntimePlace, RuntimeSyntheticSpec, ScalarClass,
+        ScalarRepr, ScalarRole, TargetRootProviderBinding, TargetRootProviderMaterialization,
+        TrapKind, VariantId,
         lower::{
             abi::runtime_declaration_signature,
             boundary::{RuntimeValueAddress, RuntimeValueSource},
@@ -73,6 +77,13 @@ pub(crate) fn runtime_synthetic_interface_signature<'db>(
     db: &'db dyn MirDb,
     spec: RuntimeSyntheticSpec<'db>,
 ) -> RuntimeInterfaceSignature<'db> {
+    if let RuntimeSyntheticSpec::ContractInitAbi { plan } = &spec {
+        return RuntimeInterfaceSignature {
+            params: Vec::new(),
+            ret: (plan.contract.code_address_space_slot_count(db) > 0)
+                .then(|| RuntimeClass::Scalar(pointer_class(db, AddressSpace::Memory))),
+        };
+    }
     let RuntimeSyntheticSpec::ExportRoot { callee, entry_args } = spec else {
         return RuntimeInterfaceSignature {
             params: Vec::new(),
@@ -134,14 +145,19 @@ pub(crate) fn lower_synthetic_runtime_body<'db>(
             init_abi,
             runtime_region,
             ..
-        } => builder.build_contract_init_root(contract, init_abi, runtime_region),
+        } => builder.build_contract_init_root(contract, init_abi, runtime_region)?,
         RuntimeSyntheticSpec::ContractRuntimeRoot {
             contract,
             dispatch,
             default,
-        } => builder.build_dispatch_root(&dispatch, default, guard_value_at_dispatch(db, contract)),
-        RuntimeSyntheticSpec::TestSuiteRoot { dispatch } => {
-            builder.build_dispatch_root(&dispatch, DispatchDefault::RevertEmpty, false)
+        } => {
+            if let Some(payable) = shared_entry_check(db, contract) {
+                builder.emit_entry_check(contract, payable)?;
+            }
+            builder.build_dispatch_root(contract.scope(), &dispatch, default)?;
+        }
+        RuntimeSyntheticSpec::TestSuiteRoot { top_mod, dispatch } => {
+            builder.build_dispatch_root(top_mod.scope(), &dispatch, DispatchDefault::Abort)?;
         }
     }
     let mut body = builder.finish();
@@ -463,12 +479,8 @@ impl<'db> SyntheticBodyBuilder<'db> {
         &mut self,
         plan: ContractInitAbiPlan<'db>,
     ) -> Result<(), LowerError> {
-        let zero = self.push_const_word(RBlockId::from_u32(0), 0);
-        let mut cont_bb = if plan.payable {
-            RBlockId::from_u32(0)
-        } else {
-            self.emit_nonpayable_guard(zero)
-        };
+        let cont_bb = RBlockId::from_u32(0);
+        let host = self.emit_entry_check(plan.contract, plan.payable)?;
 
         let mut call_args = Vec::new();
         if let InitArgsPlan::DecodeInitTail {
@@ -483,29 +495,10 @@ impl<'db> SyntheticBodyBuilder<'db> {
                 RuntimeClass::Scalar(word_scalar_class()),
                 RuntimeBuiltin::CurrentCodeRegionLen,
             );
-            let code_size = self.push_builtin_value(
-                cont_bb,
-                TyId::u256(self.db),
-                RuntimeClass::Scalar(word_scalar_class()),
-                RuntimeBuiltin::CodeSize,
-            );
-            let short_code = self.push_bool_binary(cont_bb, CompBinOp::Lt, code_size, self_len);
-            let revert_bb = self.new_block();
-            let decode_bb = self.new_block();
-            self.blocks[cont_bb.index()].terminator = RTerminator::Branch {
-                cond: short_code,
-                then_bb: revert_bb,
-                else_bb: decode_bb,
-            };
-            self.blocks[revert_bb.index()].terminator = RTerminator::RevertEmpty;
-            cont_bb = decode_bb;
-            let tail_len = self.push_binary_word(decode_bb, ArithBinOp::Sub, code_size, self_len);
-            // The arguments are decoded from the code where they lie.
-            let input = self.push_code_args_value(decode_bb, plan.contract.scope(), self_len);
-            if let Some(decoded) = self.push_call(decode_bb, decode_fn, vec![input, zero, tail_len])
-            {
+            let args = self.host_call_args(cont_bb, decode_fn, &host, &[self_len])?;
+            if let Some(decoded) = self.push_call(cont_bb, decode_fn, args) {
                 call_args.extend(self.extract_selected_tuple_fields(
-                    decode_bb,
+                    cont_bb,
                     decoded,
                     tuple_ty,
                     plan.contract.scope(),
@@ -517,16 +510,11 @@ impl<'db> SyntheticBodyBuilder<'db> {
         // If the contract has code-backed (immutable) fields, allocate a contiguous buffer for
         // their init-time values; the contract init root appends it to the returned runtime
         // bytecode.
-        let immut_slots = self.contract_code_address_space_slots(plan.contract);
-        let immut_ptr = if immut_slots == 0 {
+        let bytes = plan.contract.code_address_space_byte_len(self.db);
+        let immut_ptr = if bytes == 0 {
             None
         } else {
-            let immut_len = self.push_const_word(
-                cont_bb,
-                immut_slots
-                    .checked_mul(32)
-                    .expect("code-space byte extent was validated by contract layout"),
-            );
+            let immut_len = self.push_size(cont_bb, bytes);
             let immut_ptr = self.push_malloc_bytes(cont_bb, immut_len);
             // Zero the entire immutable buffer so unwritten padding or narrow-field
             // tail bytes never expose dirty heap memory in deployed bytecode.
@@ -555,19 +543,7 @@ impl<'db> SyntheticBodyBuilder<'db> {
             }
         }
 
-        // Publish the immutable buffer pointer at scratch 0x00, where the contract init root
-        // reads it after `init_abi` returns. This must happen after the user init runs, since
-        // init may clobber scratch memory.
-        if let Some(immut_ptr) = immut_ptr {
-            self.push_side_effect_builtin(
-                cont_bb,
-                RuntimeBuiltin::Mstore {
-                    addr: zero,
-                    value: immut_ptr,
-                },
-            );
-        }
-        self.blocks[cont_bb.index()].terminator = RTerminator::Return(None);
+        self.blocks[cont_bb.index()].terminator = RTerminator::Return(immut_ptr);
         Ok(())
     }
 
@@ -575,12 +551,10 @@ impl<'db> SyntheticBodyBuilder<'db> {
         &mut self,
         plan: ContractRecvAbiPlan<'db>,
     ) -> Result<(), LowerError> {
-        let zero = self.push_const_word(RBlockId::from_u32(0), 0);
-        let cont_bb = if plan.payable || guard_value_at_dispatch(self.db, plan.contract) {
-            RBlockId::from_u32(0)
-        } else {
-            self.emit_nonpayable_guard(zero)
-        };
+        let cont_bb = RBlockId::from_u32(0);
+        if shared_entry_check(self.db, plan.contract).is_none() {
+            self.emit_entry_check(plan.contract, plan.payable)?;
+        }
 
         let mut call_args = Vec::new();
         let mut sessions = Vec::new();
@@ -605,7 +579,7 @@ impl<'db> SyntheticBodyBuilder<'db> {
                 } else {
                     // The checked input is shared by all fields. A projection stays
                     // open through the handler, even when later fields are owned.
-                    let mut offset = zero;
+                    let mut offset = self.push_const_word(cont_bb, 0);
                     let mut values = Vec::with_capacity(fields.len());
                     for field in fields {
                         let value = self.push_call(cont_bb, field.decode, vec![decoded, offset]);
@@ -644,44 +618,27 @@ impl<'db> SyntheticBodyBuilder<'db> {
         for session in sessions.into_iter().rev() {
             self.push_stmt(cont_bb, RStmt::End { session });
         }
-        match plan.ret {
-            RuntimeReturnPlan::Unit => {
-                self.blocks[cont_bb.index()].terminator = RTerminator::ReturnData {
-                    offset: zero,
-                    len: zero,
-                };
-            }
-            RuntimeReturnPlan::Value {
-                host, return_value, ..
-            } => {
-                let ret_value = ret.expect("value-returning recv wrapper should produce a value");
-                let semantic = return_value
-                    .key(self.db)
-                    .semantic(self.db)
-                    .expect("ContractHost::return_value should be semantic");
-                let mut args = Vec::new();
-                for entry in runtime_visible_binding_plans(self.db, semantic) {
-                    let LocalBinding::Param { idx, .. } = entry.binding else {
-                        panic!("ContractHost::return_value should only have ordinary parameters")
-                    };
-                    args.push(match idx {
-                        0 => self.emit_target_root_provider(cont_bb, &host)?,
-                        1 => ret_value,
-                        _ => panic!("unexpected ContractHost::return_value parameter {idx}"),
-                    });
-                }
-                let (return_value, _, args) = self.prepare_call(cont_bb, return_value, args);
-                assert_eq!(
-                    return_value.exit_behavior(self.db),
-                    RuntimeExitBehavior::NeverReturns,
-                    "ContractHost::return_value must not return",
-                );
-                self.blocks[cont_bb.index()].terminator = RTerminator::TerminalCall {
-                    callee: return_value,
-                    args: args.into_boxed_slice(),
-                };
-            }
+        self.terminate_host_call(cont_bb, plan.ret.callee, &plan.ret.host, ret.as_slice())
+    }
+
+    fn terminate_host_call(
+        &mut self,
+        bb: RBlockId,
+        callee: RuntimeInstance<'db>,
+        host: &TargetRootProviderBinding<'db>,
+        values: &[RLocalId],
+    ) -> Result<(), LowerError> {
+        let args = self.host_call_args(bb, callee, host, values)?;
+        let (callee, _, args) = self.prepare_call(bb, callee, args);
+        if callee.exit_behavior(self.db) != RuntimeExitBehavior::NeverReturns {
+            return Err(LowerError::Unsupported(
+                "contract host exit must diverge".into(),
+            ));
         }
+        self.blocks[bb.index()].terminator = RTerminator::TerminalCall {
+            callee,
+            args: args.into_boxed_slice(),
+        };
         Ok(())
     }
 
@@ -690,12 +647,9 @@ impl<'db> SyntheticBodyBuilder<'db> {
         contract: Contract<'db>,
         init_abi: RuntimeInstance<'db>,
         runtime_region: crate::runtime::RuntimeCodeRegion<'db>,
-    ) {
+    ) -> Result<(), LowerError> {
         let entry = RBlockId::from_u32(0);
-        let zero = self.push_const_word(entry, 0);
-
-        let _ = self.push_ignored_call(entry, init_abi, Vec::new());
-
+        let data = self.push_call(entry, init_abi, Vec::new());
         let runtime_offset = self.push_builtin_value(
             entry,
             TyId::u256(self.db),
@@ -713,55 +667,20 @@ impl<'db> SyntheticBodyBuilder<'db> {
             },
         );
 
-        let immut_slots = self.contract_code_address_space_slots(contract);
-        if immut_slots == 0 {
-            self.blocks[entry.index()].terminator = RTerminator::ReturnCode {
-                offset: runtime_offset,
-                len: runtime_len,
-            };
-            return;
+        let mut args = vec![runtime_offset, runtime_len];
+        if let Some(data) = data {
+            let bytes = contract.code_address_space_byte_len(self.db);
+            args.push(data);
+            args.push(self.push_size(entry, bytes));
         }
-
-        let immut_ptr = self.push_builtin_value(
-            entry,
-            TyId::u256(self.db),
-            RuntimeClass::Scalar(word_scalar_class()),
-            RuntimeBuiltin::Mload { addr: zero },
-        );
-        let immut_len = self.push_const_word(
-            entry,
-            immut_slots
-                .checked_mul(32)
-                .expect("code-space byte extent was validated by contract layout"),
-        );
-
-        let out_len = self.push_binary_word(entry, ArithBinOp::Add, runtime_len, immut_len);
-        let out_ptr = self.push_malloc_bytes(entry, out_len);
-        self.push_side_effect_builtin(
-            entry,
-            RuntimeBuiltin::CodeCopy {
-                dst: out_ptr,
-                offset: runtime_offset,
-                len: runtime_len,
-            },
-        );
-        let immut_dst = self.push_ptr_offset_bytes(entry, out_ptr, runtime_len);
-        self.push_side_effect_builtin(
-            entry,
-            RuntimeBuiltin::Mcopy {
-                dst: immut_dst,
-                src: immut_ptr,
-                len: immut_len,
-            },
-        );
-        self.blocks[entry.index()].terminator = RTerminator::ReturnData {
-            offset: out_ptr,
-            len: out_len,
-        };
-    }
-
-    fn contract_code_address_space_slots(&self, contract: Contract<'db>) -> usize {
-        contract.code_address_space_slot_count(self.db)
+        let db = self.db;
+        let host_ty =
+            contract_host_ty(db, contract).map_err(|error| generated_call_error(db, error))?;
+        let host = contract_host_binding(db, contract.scope(), host_ty)?;
+        let install =
+            contract_install_key(db, contract).map_err(|error| generated_call_error(db, error))?;
+        let callee = runtime_instance_for_semantic(db, SemanticInstance::new(db, install));
+        self.terminate_host_call(entry, callee, &host, &args)
     }
 
     fn serialize_init_immutables_into_buffer(
@@ -848,46 +767,64 @@ impl<'db> SyntheticBodyBuilder<'db> {
         }
     }
 
-    /// Runs the wrapper that the calldata selector names, or `default`.
+    /// The host returns an optional selector. Missing and unknown selectors
+    /// both take the fallback, independently of how a target reads its input.
     fn build_dispatch_root(
         &mut self,
+        scope: hir::hir_def::scope_graph::ScopeId<'db>,
         dispatch: &[crate::runtime::DispatchArm<'db>],
         default: DispatchDefault<'db>,
-        guard_value: bool,
-    ) {
+    ) -> Result<(), LowerError> {
+        let db = self.db;
         let entry = RBlockId::from_u32(0);
-        let entry = if guard_value {
-            let zero = self.push_const_word(entry, 0);
-            self.emit_nonpayable_guard(zero)
-        } else {
-            entry
+        let methods = dispatch_methods(db, scope).map_err(|e| generated_call_error(db, e))?;
+        let host = contract_host_binding(db, scope, methods.host)?;
+        let callee = |key| runtime_instance_for_semantic(db, SemanticInstance::new(db, key));
+        let read = callee(methods.selector);
+        let args = self.host_call_args(entry, read, &host, &[])?;
+        let missing =
+            || LowerError::Unsupported("expected a host selector of type Option<u32>".into());
+        let value = self.push_call(entry, read, args).ok_or_else(missing)?;
+        let local = &self.locals[value.index()];
+        let variant = present_variant(db, local).ok_or_else(missing)?;
+        let [ty] = local.semantic_ty.generic_args(db) else {
+            return Err(missing());
         };
-        // CALLDATALOAD right-pads short inputs with zeros. A prefix shorter
-        // than four bytes can only match a selector whose final byte is zero.
-        // Otherwise the switch itself sends every short call to the default.
-        let check_len = dispatch.iter().any(|arm| arm.selector & 0xff == 0);
-        let selector_bb = if check_len { self.new_block() } else { entry };
+        let selector_bb = self.new_block();
         let default_bb = self.new_block();
-        if check_len {
-            let four = self.push_const_word(entry, 4);
-            let calldata_size = self.push_builtin_value(
-                entry,
-                TyId::u256(self.db),
-                RuntimeClass::Scalar(word_scalar_class()),
-                RuntimeBuiltin::CallDataSize,
-            );
-            let short = self.push_bool_binary(entry, CompBinOp::Lt, calldata_size, four);
-            self.blocks[entry.index()].terminator = RTerminator::Branch {
-                cond: short,
-                then_bb: default_bb,
-                else_bb: selector_bb,
-            };
-        }
-        let selector = self.push_builtin_value(
+        let present = self.push_local(
+            TyId::bool(db),
+            RuntimeCarrier::Value(RuntimeClass::Scalar(bool_scalar_class())),
+            RuntimeLocalRoot::None,
+        );
+        self.push_stmt(
+            entry,
+            RStmt::Assign {
+                dst: present,
+                expr: RExpr::EnumIsVariant { value, variant },
+            },
+        );
+        self.blocks[entry.index()].terminator = RTerminator::Branch {
+            cond: present,
+            then_bb: selector_bb,
+            else_bb: default_bb,
+        };
+        let selector = self.push_local(
+            *ty,
+            RuntimeCarrier::Value(RuntimeClass::Scalar(selector_scalar_class())),
+            RuntimeLocalRoot::None,
+        );
+        self.push_stmt(selector_bb, RStmt::EnumAssertVariant { value, variant });
+        self.push_stmt(
             selector_bb,
-            TyId::u256(self.db),
-            RuntimeClass::Scalar(selector_scalar_class()),
-            RuntimeBuiltin::CallDataSelector,
+            RStmt::Assign {
+                dst: selector,
+                expr: RExpr::EnumExtract {
+                    value,
+                    variant,
+                    field: FieldIndex(0),
+                },
+            },
         );
         let mut cases = Vec::with_capacity(dispatch.len());
         for arm in dispatch {
@@ -898,38 +835,65 @@ impl<'db> SyntheticBodyBuilder<'db> {
                 args: Box::default(),
             };
         }
-        self.blocks[default_bb.index()].terminator = match default {
-            DispatchDefault::RevertEmpty => RTerminator::RevertEmpty,
-            DispatchDefault::Call { wrapper } => RTerminator::TerminalCall {
-                callee: wrapper,
-                args: Box::default(),
-            },
-        };
+        match default {
+            DispatchDefault::Abort => {
+                self.terminate_host_call(default_bb, callee(methods.abort), &host, &[])?
+            }
+            DispatchDefault::Call { wrapper } => {
+                self.blocks[default_bb.index()].terminator = RTerminator::TerminalCall {
+                    callee: wrapper,
+                    args: Box::default(),
+                };
+            }
+        }
         self.blocks[selector_bb.index()].terminator = RTerminator::SwitchScalar {
             discr: selector,
             cases: cases.into_boxed_slice(),
             default: default_bb,
         };
+        Ok(())
     }
 
-    fn emit_nonpayable_guard(&mut self, zero: RLocalId) -> RBlockId {
+    // The host can be erased. Follow the same argument plan as a normal
+    // Fe call for entry checks, constructor decoding and returning a value.
+    fn host_call_args(
+        &mut self,
+        bb: RBlockId,
+        callee: RuntimeInstance<'db>,
+        host: &TargetRootProviderBinding<'db>,
+        values: &[RLocalId],
+    ) -> Result<Vec<RLocalId>, LowerError> {
+        let semantic = callee.key(self.db).semantic(self.db).expect("host method");
+        runtime_visible_binding_plans(self.db, semantic)
+            .iter()
+            .map(|entry| match entry.binding {
+                LocalBinding::Param { idx: 0, .. } => self.emit_target_root_provider(bb, host),
+                LocalBinding::Param { idx, .. } => values.get(idx - 1).copied().ok_or_else(|| {
+                    LowerError::Unsupported("missing contract host argument".into())
+                }),
+                _ => Err(LowerError::Unsupported(
+                    "unexpected contract host parameter".into(),
+                )),
+            })
+            .collect()
+    }
+
+    fn emit_entry_check(
+        &mut self,
+        contract: Contract<'db>,
+        payable: bool,
+    ) -> Result<TargetRootProviderBinding<'db>, LowerError> {
         let entry = RBlockId::from_u32(0);
-        let revert_bb = self.new_block();
-        let cont_bb = self.new_block();
-        let callvalue = self.push_builtin_value(
-            entry,
-            TyId::u256(self.db),
-            RuntimeClass::Scalar(word_scalar_class()),
-            RuntimeBuiltin::CallValue,
-        );
-        let cond = self.push_bool_binary(entry, CompBinOp::NotEq, callvalue, zero);
-        self.blocks[entry.index()].terminator = RTerminator::Branch {
-            cond,
-            then_bb: revert_bb,
-            else_bb: cont_bb,
-        };
-        self.blocks[revert_bb.index()].terminator = RTerminator::RevertEmpty;
-        cont_bb
+        let key = contract_entry_check_key(self.db, contract)
+            .map_err(|error| generated_call_error(self.db, error))?;
+        let callee = runtime_instance_for_semantic(self.db, SemanticInstance::new(self.db, key));
+        let host_ty = contract_host_ty(self.db, contract)
+            .map_err(|error| generated_call_error(self.db, error))?;
+        let host = contract_host_binding(self.db, contract.scope(), host_ty)?;
+        let flag = self.push_const_scalar(entry, ConstScalar::Bool(payable));
+        let args = self.host_call_args(entry, callee, &host, &[flag])?;
+        self.push_ignored_call(entry, callee, args);
+        Ok(host)
     }
 
     fn emit_entry_effect_args(
@@ -1045,9 +1009,15 @@ impl<'db> SyntheticBodyBuilder<'db> {
         let semantic = callee.key(self.db).semantic(self.db);
         let returns = sig.ret.is_some() || semantic.is_some_and(|f| f.is_projection(self.db));
         let dst = if let Some(class) = sig.ret {
-            let semantic_ty = semantic
-                .map(|semantic| semantic_return_ty(self.db, semantic))
-                .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
+            let semantic_ty = match callee.key(self.db).source(self.db) {
+                RuntimeInstanceSource::Semantic(f) => semantic_return_ty(self.db, f),
+                RuntimeInstanceSource::Synthetic(f) => match f.spec(self.db) {
+                    RuntimeSyntheticSpec::ContractInitAbi { .. } => {
+                        TyId::ptr_to(self.db, TyId::u8(self.db))
+                    }
+                    _ => unreachable!("only the initializer returns a value to a synthetic caller"),
+                },
+            };
             self.push_local(
                 semantic_ty,
                 RuntimeCarrier::Value(class),
@@ -1399,6 +1369,25 @@ impl<'db> SyntheticBodyBuilder<'db> {
         dst
     }
 
+    fn push_size(&mut self, bb: RBlockId, size: u64) -> RLocalId {
+        let dst = self.push_local(
+            TyId::usize(self.db),
+            RuntimeCarrier::Value(RuntimeClass::Scalar(address_int_class(
+                self.db,
+                AddressSpace::Memory,
+            ))),
+            RuntimeLocalRoot::None,
+        );
+        self.push_stmt(
+            bb,
+            RStmt::Assign {
+                dst,
+                expr: RExpr::ConstScalar(memory_int_const(self.db, size)),
+            },
+        );
+        dst
+    }
+
     fn push_const_word(&mut self, bb: RBlockId, value: usize) -> RLocalId {
         self.push_const_scalar(
             bb,
@@ -1419,9 +1408,13 @@ impl<'db> SyntheticBodyBuilder<'db> {
     }
 
     fn push_const_scalar(&mut self, bb: RBlockId, value: ConstScalar) -> RLocalId {
+        let (ty, class) = match value {
+            ConstScalar::Bool(_) => (TyId::bool(self.db), bool_scalar_class()),
+            _ => (TyId::u256(self.db), word_scalar_class()),
+        };
         let dst = self.push_local(
-            TyId::u256(self.db),
-            RuntimeCarrier::Value(RuntimeClass::Scalar(word_scalar_class())),
+            ty,
+            RuntimeCarrier::Value(RuntimeClass::Scalar(class)),
             RuntimeLocalRoot::None,
         );
         self.push_stmt(
@@ -1432,57 +1425,6 @@ impl<'db> SyntheticBodyBuilder<'db> {
             },
         );
         dst
-    }
-
-    /// A `std::evm::CodeArgs` of the running code's bytes from `base` on.
-    fn push_code_args_value(
-        &mut self,
-        bb: RBlockId,
-        scope: hir::hir_def::scope_graph::ScopeId<'db>,
-        base: RLocalId,
-    ) -> RLocalId {
-        let ty = code_args_ty(self.db, scope).expect("CodeArgs");
-        let class = top_level_class_for_ty_in_env(
-            self.db,
-            self.runtime_type_env(scope),
-            ty,
-            AddressSpace::Memory,
-        )
-        .expect("code args runtime class");
-        let root = match &class {
-            RuntimeClass::Ref { .. } => RuntimeLocalRoot::Ref(class.clone()),
-            _ => RuntimeLocalRoot::Slot(class.clone()),
-        };
-        let local = self.push_local(ty, RuntimeCarrier::Value(class.clone()), root);
-        let root = match class {
-            RuntimeClass::Ref { .. } => PlaceRoot::Ref(local),
-            RuntimeClass::Scalar(_)
-            | RuntimeClass::RawAddr { .. }
-            | RuntimeClass::AggregateValue { .. } => PlaceRoot::Slot(local),
-        };
-        let layout = class.aggregate_layout().expect("CodeArgs aggregate layout");
-        let crate::runtime::Layout::Struct(layout) = layout.data(self.db) else {
-            panic!("CodeArgs should lower as a struct layout");
-        };
-        assert_eq!(
-            layout.fields.len(),
-            1,
-            "CodeArgs should have a single base field"
-        );
-        let base =
-            self.coerce_runtime_value(bb, base, &layout.fields[0], ty.field_types(self.db)[0]);
-        self.push_stmt(
-            bb,
-            RStmt::Store {
-                dst: RuntimePlace {
-                    root,
-                    path: vec![PlaceElem::Field(hir::analysis::semantic::FieldIndex(0))]
-                        .into_boxed_slice(),
-                },
-                src: base,
-            },
-        );
-        local
     }
 
     /// The root of a zero-sized memory `TargetRootProvider` as a raw
@@ -1501,21 +1443,7 @@ impl<'db> SyntheticBodyBuilder<'db> {
                 semantic_ty.pretty_print(self.db)
             )));
         }
-        let size_local = self.push_local(
-            TyId::usize(self.db),
-            RuntimeCarrier::Value(RuntimeClass::Scalar(address_int_class(
-                self.db,
-                AddressSpace::Memory,
-            ))),
-            RuntimeLocalRoot::None,
-        );
-        self.push_stmt(
-            bb,
-            RStmt::Assign {
-                dst: size_local,
-                expr: RExpr::ConstScalar(memory_int_const(self.db, size)),
-            },
-        );
+        let size_local = self.push_size(bb, size);
         let addr = self.push_malloc_bytes(bb, size_local);
         let raw_class = RuntimeClass::raw_addr(
             self.db,
@@ -1580,32 +1508,6 @@ impl<'db> SyntheticBodyBuilder<'db> {
         dst
     }
 
-    fn push_bool_binary(
-        &mut self,
-        bb: RBlockId,
-        op: CompBinOp,
-        lhs: RLocalId,
-        rhs: RLocalId,
-    ) -> RLocalId {
-        let dst = self.push_local(
-            TyId::bool(self.db),
-            RuntimeCarrier::Value(RuntimeClass::Scalar(bool_scalar_class())),
-            RuntimeLocalRoot::None,
-        );
-        self.push_stmt(
-            bb,
-            RStmt::Assign {
-                dst,
-                expr: RExpr::Binary {
-                    op: BinOp::Comp(op),
-                    lhs,
-                    rhs,
-                },
-            },
-        );
-        dst
-    }
-
     fn push_local(
         &mut self,
         semantic_ty: TyId<'db>,
@@ -1647,7 +1549,7 @@ fn bool_scalar_class<'db>() -> ScalarClass<'db> {
     }
 }
 
-fn word_scalar_class<'db>() -> ScalarClass<'db> {
+pub(crate) fn word_scalar_class<'db>() -> ScalarClass<'db> {
     ScalarClass {
         repr: ScalarRepr::Int {
             bits: 256,
@@ -1655,6 +1557,26 @@ fn word_scalar_class<'db>() -> ScalarClass<'db> {
         },
         role: ScalarRole::Plain,
     }
+}
+
+/// Find the payload variant of the library's Option by declaration, so
+/// reordering the variants cannot change which branch has a selector.
+pub(crate) fn present_variant<'db>(
+    db: &'db dyn MirDb,
+    local: &RLocal<'db>,
+) -> Option<VariantId<'db>> {
+    let enum_layout = local.carrier.value_class()?.aggregate_layout()?;
+    let option = local.semantic_ty.as_enum(db)?;
+    let index = option
+        .variants(db)
+        .position(|v| v.name(db).is_some_and(|n| n.data(db) == "Some"))?;
+    let variant = VariantId {
+        enum_layout,
+        index: index.try_into().ok()?,
+    };
+    let layout = variant.layout(db)?;
+    (layout.variants.get(index)?.fields.as_ref() == [RuntimeClass::Scalar(selector_scalar_class())])
+        .then_some(variant)
 }
 
 fn selector_scalar_class<'db>() -> ScalarClass<'db> {
@@ -1677,13 +1599,6 @@ pub(crate) fn uint_scalar(bits: u16, value: u64) -> ConstScalar {
             .skip_while(|byte| *byte == 0)
             .collect(),
     }
-}
-
-fn code_args_ty<'db>(
-    db: &'db dyn MirDb,
-    scope: hir::hir_def::scope_graph::ScopeId<'db>,
-) -> Option<TyId<'db>> {
-    resolve_lib_type_path(db, scope, "std::evm::CodeArgs")
 }
 
 #[cfg(test)]
@@ -1741,15 +1656,10 @@ pub contract ReturnContract {
         else {
             unreachable!()
         };
-        let RuntimeReturnPlan::Value {
-            ty: declared_ty,
-            return_value,
-            ..
-        } = plan.ret
-        else {
-            panic!("recv wrapper should return a value")
-        };
-        let return_value_semantic = return_value
+        let declared_ty = plan.ret.ty.expect("recv wrapper should return a value");
+        let return_value_semantic = plan
+            .ret
+            .callee
             .key(&db)
             .semantic(&db)
             .expect("ContractHost::return_value should be semantic");
@@ -1930,6 +1840,44 @@ pub contract NarrowImmutable {
             zeroed_immut,
             "contract init ABI must zero-initialize the immutable buffer right after malloc: {body:#?}"
         );
+        assert_eq!(body.blocks[0].terminator, RTerminator::Return(malloc_dst));
+        let root = package
+            .functions(&db)
+            .iter()
+            .find(|function| {
+                matches!(
+                    function.owner(&db),
+                    RuntimeFunctionOwner::Synthetic(RuntimeSyntheticSpec::ContractInitRoot { .. })
+                )
+            })
+            .unwrap()
+            .instance(&db)
+            .body(&db);
+        let entry = &root.blocks[0];
+        let RStmt::Assign {
+            dst: data,
+            expr: RExpr::Call { callee, .. },
+        } = &entry.stmts[0]
+        else {
+            panic!("deployment must call the initializer")
+        };
+        assert_eq!(*callee, init_abi.instance(&db));
+        let RTerminator::TerminalCall { args, .. } = &entry.terminator else {
+            panic!("expected a call to the Fe installer")
+        };
+        assert_eq!(args[2], *data);
+        assert_eq!(
+            root.locals[data.index()].semantic_ty,
+            TyId::ptr_to(&db, TyId::u8(&db))
+        );
+        assert_eq!(root.locals[args[3].index()].semantic_ty, TyId::usize(&db));
+        assert!(!entry.stmts.iter().any(|statement| matches!(
+            statement,
+            RStmt::Assign {
+                expr: RExpr::Builtin(RuntimeBuiltin::Target(_)),
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -1966,24 +1914,32 @@ pub contract Store {
             })
             .expect("missing contract init abi wrapper");
         let body = init_abi.instance(&db).body(&db);
-        let copies = body
-            .blocks
-            .iter()
-            .flat_map(|block| &block.stmts)
-            .any(|stmt| {
-                matches!(
-                    stmt,
-                    RStmt::Assign {
-                        expr: RExpr::Builtin(
-                            RuntimeBuiltin::Malloc { .. } | RuntimeBuiltin::CodeCopy { .. }
-                        ),
-                        ..
+        let mut calls = 0;
+        for stmt in body.blocks.iter().flat_map(|block| &block.stmts) {
+            let RStmt::Assign { expr, .. } = stmt else {
+                continue;
+            };
+            match expr {
+                RExpr::Builtin(RuntimeBuiltin::Malloc { .. } | RuntimeBuiltin::Target(_)) => {
+                    panic!("the wrapper must leave creation input to the target: {stmt:#?}")
+                }
+                RExpr::Call { callee, args } => {
+                    let Some(semantic) = callee.key(&db).semantic(&db) else {
+                        continue;
+                    };
+                    if let BodyOwner::Func(func, _) = semantic.key(&db).owner(&db)
+                        && func
+                            .name(&db)
+                            .to_opt()
+                            .is_some_and(|name| name.data(&db) == "decode_init_args")
+                    {
+                        calls += 1;
+                        assert_eq!(args.len(), 1);
                     }
-                )
-            });
-        assert!(
-            !copies,
-            "the constructor arguments should be decoded from the code, not a copy: {body:#?}"
-        );
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(calls, 1, "expected one call to the selected Fe decoder");
     }
 }

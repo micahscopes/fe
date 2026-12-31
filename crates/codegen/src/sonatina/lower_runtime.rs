@@ -25,7 +25,7 @@ use driver::DriverDataBase;
 use hir::{
     analysis::{
         semantic::{FieldIndex, SemOrigin},
-        ty::{AddressSpace, ty_check::BodyOwner},
+        ty::{AddressSpace, target_operation::TargetInstruction, ty_check::BodyOwner},
     },
     hir_def::{ArithBinOp, BinOp, CompBinOp, Func, LogicalBinOp, UnOp},
     projection::IndexSource,
@@ -2680,78 +2680,174 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         Ok(Lowered::Value(value))
     }
 
-    /// `1` when `value < limit` and `0` otherwise, as an i256.
-    fn lower_below(&mut self, value: ValueId, limit: u64) -> ValueId {
-        let inst_set = self.module.inst_set();
-        let limit = self.fb.make_imm_value(I256::from(limit));
-        let below = self
-            .fb
-            .insert_inst(Lt::new(inst_set, value, limit), Type::I1);
-        self.fb
-            .insert_inst(Zext::new(inst_set, below, Type::I256), Type::I256)
-    }
-
-    /// Byte `pos` of `value`, counting from the most significant, as the EVM's
-    /// `BYTE`: zero when `pos` is past the word.
-    fn lower_byte(&mut self, pos: ValueId, value: ValueId) -> ValueId {
-        let inst_set = self.module.inst_set();
-        let in_word = self.lower_below(pos, 32);
-        let three = self.fb.make_imm_value(I256::from(3u64));
-        let bits = self
-            .fb
-            .insert_inst(Shl::new(inst_set, three, pos), Type::I256);
-        let raised = self
-            .fb
-            .insert_inst(Shl::new(inst_set, bits, value), Type::I256);
-        let top_byte = self.fb.make_imm_value(I256::from(248u64));
-        let byte = self
-            .fb
-            .insert_inst(Shr::new(inst_set, top_byte, raised), Type::I256);
-        self.fb
-            .insert_inst(Mul::new(inst_set, in_word, byte), Type::I256)
-    }
-
-    /// `value` sign-extended from its byte `byte`, counting from the least
-    /// significant, as the EVM's `SIGNEXTEND`: unchanged when `byte` is the
-    /// word's top byte or past it.
-    fn lower_sign_extend(&mut self, byte: ValueId, value: ValueId) -> ValueId {
-        let inst_set = self.module.inst_set();
-        let extends = self.lower_below(byte, 31);
-        let thirty_one = self.fb.make_imm_value(I256::from(31u64));
-        let bytes = self
-            .fb
-            .insert_inst(Sub::new(inst_set, thirty_one, byte), Type::I256);
-        let three = self.fb.make_imm_value(I256::from(3u64));
-        let bits = self
-            .fb
-            .insert_inst(Shl::new(inst_set, three, bytes), Type::I256);
-        let bits = self
-            .fb
-            .insert_inst(Mul::new(inst_set, extends, bits), Type::I256);
-        let raised = self
-            .fb
-            .insert_inst(Shl::new(inst_set, bits, value), Type::I256);
-        self.fb
-            .insert_inst(Sar::new(inst_set, bits, raised), Type::I256)
+    fn lower_target_instruction(
+        &mut self,
+        inst: &TargetInstruction<RLocalId>,
+    ) -> Result<ValueId, LowerError> {
+        use TargetInstruction as Op;
+        // Keep Sonatina's typed constructors at the backend boundary.
+        // Every argument here is named by the shipped Fe declaration.
+        macro_rules! word {
+            ($kind:ident $(, $arg:ident)*) => {
+                self.fb.insert_inst(
+                    $kind::new(self.module.required_inst::<$kind>()? $(, $arg)*),
+                    Type::I256,
+                )
+            };
+        }
+        macro_rules! effect {
+            ($kind:ident $(, $arg:ident)*) => {{
+                self.fb.insert_inst_no_result(
+                    $kind::new(self.module.required_inst::<$kind>()? $(, $arg)*)
+                );
+                zero_for_type(&mut self.fb, Type::Unit)
+            }};
+        }
+        let inst = inst.try_map(|value| self.local_value(*value))?;
+        Ok(match inst {
+            Op::EvmMsize {} => word!(EvmMsize),
+            Op::EvmSload { slot } | Op::EvmSloadHashed { slot } => word!(EvmSload, slot),
+            Op::EvmSstore { slot, value } | Op::EvmSstoreHashed { slot, value } => {
+                effect!(EvmSstore, slot, value)
+            }
+            Op::EvmCallvalue {} => word!(EvmCallValue),
+            Op::EvmReturndatasize {} => word!(EvmReturnDataSize),
+            Op::EvmCalldatasize {} => word!(EvmCalldataSize),
+            Op::EvmCalldataload { offset } => word!(EvmCalldataLoad, offset),
+            Op::EvmReturndatacopy { dest, offset, len } => {
+                effect!(EvmReturnDataCopy, dest, offset, len)
+            }
+            Op::EvmCalldatacopy { dest, offset, len } => {
+                effect!(EvmCalldataCopy, dest, offset, len)
+            }
+            Op::EvmCodesize {} => word!(EvmCodeSize),
+            Op::EvmCodecopy { dest, offset, len } => effect!(EvmCodeCopy, dest, offset, len),
+            Op::EvmExtcodesize { addr } => word!(EvmExtCodeSize, addr),
+            Op::EvmExtcodecopy {
+                addr,
+                dest,
+                offset,
+                len,
+            } => effect!(EvmExtCodeCopy, addr, dest, offset, len),
+            Op::EvmExtcodehash { addr } => word!(EvmExtCodeHash, addr),
+            Op::EvmKeccak256 { offset, len } => word!(EvmKeccak256, offset, len),
+            Op::EvmByte { pos, value } => word!(EvmByte, pos, value),
+            Op::EvmSignextend { byte, value } => word!(EvmSignExtend, byte, value),
+            Op::EvmAddress {} => word!(EvmAddress),
+            Op::EvmCaller {} => word!(EvmCaller),
+            Op::EvmOrigin {} => word!(EvmOrigin),
+            Op::EvmGasprice {} => word!(EvmGasPrice),
+            Op::EvmCoinbase {} => word!(EvmCoinBase),
+            Op::EvmBalance { addr } => word!(EvmBalance, addr),
+            Op::EvmTimestamp {} => word!(EvmTimestamp),
+            Op::EvmNumber {} => word!(EvmNumber),
+            Op::EvmPrevrandao {} => word!(EvmPrevRandao),
+            Op::EvmGaslimit {} => word!(EvmGasLimit),
+            Op::EvmChainid {} => word!(EvmChainId),
+            Op::EvmBasefee {} => word!(EvmBaseFee),
+            Op::EvmSelfbalance {} => word!(EvmSelfBalance),
+            Op::EvmBlockhash { block } => word!(EvmBlockHash, block),
+            Op::EvmBlobhash { index } => word!(EvmBlobHash, index),
+            Op::EvmBlobbasefee {} => word!(EvmBlobBaseFee),
+            Op::EvmGas {} => word!(EvmGas),
+            Op::EvmCall {
+                gas,
+                addr,
+                value,
+                args_offset,
+                args_len,
+                ret_offset,
+                ret_len,
+            } => word!(
+                EvmCall,
+                gas,
+                addr,
+                value,
+                args_offset,
+                args_len,
+                ret_offset,
+                ret_len
+            ),
+            Op::EvmStaticcall {
+                gas,
+                addr,
+                args_offset,
+                args_len,
+                ret_offset,
+                ret_len,
+            }
+            | Op::EvmStaticcallPrecompile {
+                gas,
+                addr,
+                args_offset,
+                args_len,
+                ret_offset,
+                ret_len,
+            } => word!(
+                EvmStaticCall,
+                gas,
+                addr,
+                args_offset,
+                args_len,
+                ret_offset,
+                ret_len
+            ),
+            Op::EvmDelegatecall {
+                gas,
+                addr,
+                args_offset,
+                args_len,
+                ret_offset,
+                ret_len,
+            } => word!(
+                EvmDelegateCall,
+                gas,
+                addr,
+                args_offset,
+                args_len,
+                ret_offset,
+                ret_len
+            ),
+            Op::EvmCreate { value, offset, len } => word!(EvmCreate, value, offset, len),
+            Op::EvmCreate2 {
+                value,
+                offset,
+                len,
+                salt,
+            } => word!(EvmCreate2, value, offset, len, salt),
+            Op::EvmLog0 { offset, len } => effect!(EvmLog0, offset, len),
+            Op::EvmLog1 {
+                offset,
+                len,
+                topic0,
+            } => effect!(EvmLog1, offset, len, topic0),
+            Op::EvmLog2 {
+                offset,
+                len,
+                topic0,
+                topic1,
+            } => effect!(EvmLog2, offset, len, topic0, topic1),
+            Op::EvmLog3 {
+                offset,
+                len,
+                topic0,
+                topic1,
+                topic2,
+            } => effect!(EvmLog3, offset, len, topic0, topic1, topic2),
+            Op::EvmLog4 {
+                offset,
+                len,
+                topic0,
+                topic1,
+                topic2,
+                topic3,
+            } => effect!(EvmLog4, offset, len, topic0, topic1, topic2, topic3),
+        })
     }
 
     fn lower_builtin(&mut self, builtin: &RuntimeBuiltin<'db>) -> Result<ValueId, LowerError> {
         Ok(match builtin {
-            // The EVM's word loads and stores are big-endian; native ones
-            // swap the bytes of the little-endian word.
-            RuntimeBuiltin::Mload { addr } => {
-                let addr = self.local_value(*addr)?;
-                let word = self.fb.insert_inst(
-                    Mload::new(self.module.inst_set(), addr, Type::I256),
-                    Type::I256,
-                );
-                if self.module.is_native_target() {
-                    self.fb
-                        .insert_inst(Bswap::new(self.module.inst_set(), word), Type::I256)
-                } else {
-                    word
-                }
-            }
+            RuntimeBuiltin::Target(inst) => self.lower_target_instruction(inst)?,
             RuntimeBuiltin::Mstore { addr, value } => {
                 let addr = self.local_value(*addr)?;
                 let mut value = self.local_value(*value)?;
@@ -2822,17 +2918,6 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                         }
                     }
                 }
-                zero_for_type(&mut self.fb, Type::Unit)
-            }
-            RuntimeBuiltin::Mstore8 { addr, value } => {
-                let addr = self.local_value(*addr)?;
-                let value = self.local_value(*value)?;
-                let value = self.cast_scalar(value, Type::I8)?;
-                self.fb.insert_inst_no_result(EvmMstore8::new(
-                    self.module.required_inst::<EvmMstore8>()?,
-                    addr,
-                    value,
-                ));
                 zero_for_type(&mut self.fb, Type::Unit)
             }
             RuntimeBuiltin::Mcopy { dst, src, len } => {
@@ -2983,27 +3068,6 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 self.fb
                     .insert_inst(Phi::new(inst_set, incoming), Type::I256)
             }
-            RuntimeBuiltin::Msize => self.fb.insert_inst(
-                EvmMsize::new(self.module.required_inst::<EvmMsize>()?),
-                Type::I256,
-            ),
-            RuntimeBuiltin::Sload { slot } => {
-                let slot = self.local_value(*slot)?;
-                self.fb.insert_inst(
-                    EvmSload::new(self.module.required_inst::<EvmSload>()?, slot),
-                    Type::I256,
-                )
-            }
-            RuntimeBuiltin::Sstore { slot, value } => {
-                let slot = self.local_value(*slot)?;
-                let value = self.local_value(*value)?;
-                self.fb.insert_inst_no_result(EvmSstore::new(
-                    self.module.required_inst::<EvmSstore>()?,
-                    slot,
-                    value,
-                ));
-                zero_for_type(&mut self.fb, Type::Unit)
-            }
             RuntimeBuiltin::ZeroState { space, slot, len } => {
                 let inst_set = self.module.inst_set();
                 let slot = self.local_value(*slot)?;
@@ -3038,105 +3102,11 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 self.fb.switch_to_block(done);
                 zero_for_type(&mut self.fb, Type::Unit)
             }
-            RuntimeBuiltin::CallValue => self.fb.insert_inst(
-                EvmCallValue::new(self.module.required_inst::<EvmCallValue>()?),
-                Type::I256,
-            ),
-            RuntimeBuiltin::ReturnDataSize => self.fb.insert_inst(
-                EvmReturnDataSize::new(self.module.required_inst::<EvmReturnDataSize>()?),
-                Type::I256,
-            ),
-            RuntimeBuiltin::CallDataSize => self.fb.insert_inst(
-                EvmCalldataSize::new(self.module.required_inst::<EvmCalldataSize>()?),
-                Type::I256,
-            ),
-            RuntimeBuiltin::CallDataLoad { offset } => {
-                let offset = self.local_value(*offset)?;
-                self.fb.insert_inst(
-                    EvmCalldataLoad::new(self.module.required_inst::<EvmCalldataLoad>()?, offset),
-                    Type::I256,
-                )
-            }
-            RuntimeBuiltin::ReturnDataCopy { dst, offset, len } => {
-                let dst = self.local_value(*dst)?;
-                let offset = self.local_value(*offset)?;
-                let len = self.local_value(*len)?;
-                self.fb.insert_inst_no_result(EvmReturnDataCopy::new(
-                    self.module.required_inst::<EvmReturnDataCopy>()?,
-                    dst,
-                    offset,
-                    len,
-                ));
-                zero_for_type(&mut self.fb, Type::Unit)
-            }
-            RuntimeBuiltin::CallDataCopy { dst, offset, len } => {
-                let dst = self.local_value(*dst)?;
-                let offset = self.local_value(*offset)?;
-                let len = self.local_value(*len)?;
-                self.fb.insert_inst_no_result(EvmCalldataCopy::new(
-                    self.module.required_inst::<EvmCalldataCopy>()?,
-                    dst,
-                    offset,
-                    len,
-                ));
-                zero_for_type(&mut self.fb, Type::Unit)
-            }
-            RuntimeBuiltin::CodeSize => self.fb.insert_inst(
-                EvmCodeSize::new(self.module.required_inst::<EvmCodeSize>()?),
-                Type::I256,
-            ),
-            RuntimeBuiltin::CodeCopy { dst, offset, len } => {
-                let dst = self.local_value(*dst)?;
-                let offset = self.local_value(*offset)?;
-                let len = self.local_value(*len)?;
-                self.fb.insert_inst_no_result(EvmCodeCopy::new(
-                    self.module.required_inst::<EvmCodeCopy>()?,
-                    dst,
-                    offset,
-                    len,
-                ));
-                zero_for_type(&mut self.fb, Type::Unit)
-            }
-            RuntimeBuiltin::ExtCodeSize { addr } => {
-                let addr = self.local_value(*addr)?;
-                self.fb.insert_inst(
-                    EvmExtCodeSize::new(self.module.required_inst::<EvmExtCodeSize>()?, addr),
-                    Type::I256,
-                )
-            }
-            RuntimeBuiltin::ExtCodeCopy {
-                addr,
-                dst,
-                offset,
-                len,
-            } => {
-                let addr = self.local_value(*addr)?;
-                let dst = self.local_value(*dst)?;
-                let offset = self.local_value(*offset)?;
-                let len = self.local_value(*len)?;
-                self.fb.insert_inst_no_result(EvmExtCodeCopy::new(
-                    self.module.required_inst::<EvmExtCodeCopy>()?,
-                    addr,
-                    dst,
-                    offset,
-                    len,
-                ));
-                zero_for_type(&mut self.fb, Type::Unit)
-            }
-            RuntimeBuiltin::ExtCodeHash { addr } => {
-                let addr = self.local_value(*addr)?;
-                self.fb.insert_inst(
-                    EvmExtCodeHash::new(self.module.required_inst::<EvmExtCodeHash>()?, addr),
-                    Type::I256,
-                )
-            }
             RuntimeBuiltin::Keccak256 { offset, len } => {
-                let offset = self.local_value(*offset)?;
-                let len = self.local_value(*len)?;
-                self.fb.insert_inst(
-                    EvmKeccak256::new(self.module.required_inst::<EvmKeccak256>()?, offset, len),
-                    Type::I256,
-                )
+                self.lower_target_instruction(&TargetInstruction::EvmKeccak256 {
+                    offset: *offset,
+                    len: *len,
+                })?
             }
             RuntimeBuiltin::KeccakWords { words } => {
                 let words = words
@@ -3208,34 +3178,6 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     ty,
                 )
             }
-            RuntimeBuiltin::Byte { pos, value } => {
-                let pos = self.local_value(*pos)?;
-                let value = self.local_value(*value)?;
-                if self.module.is_native_target() {
-                    self.lower_byte(pos, value)
-                } else {
-                    self.fb.insert_inst(
-                        EvmByte::new(self.module.required_inst::<EvmByte>()?, pos, value),
-                        Type::I256,
-                    )
-                }
-            }
-            RuntimeBuiltin::SignExtend { byte, value } => {
-                let byte = self.local_value(*byte)?;
-                let value = self.local_value(*value)?;
-                if self.module.is_native_target() {
-                    self.lower_sign_extend(byte, value)
-                } else {
-                    self.fb.insert_inst(
-                        EvmSignExtend::new(
-                            self.module.required_inst::<EvmSignExtend>()?,
-                            byte,
-                            value,
-                        ),
-                        Type::I256,
-                    )
-                }
-            }
             RuntimeBuiltin::IntrinsicArith {
                 op,
                 checked,
@@ -3296,83 +3238,6 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     ty,
                 )
             }
-            RuntimeBuiltin::Address => self.fb.insert_inst(
-                EvmAddress::new(self.module.required_inst::<EvmAddress>()?),
-                Type::I256,
-            ),
-            RuntimeBuiltin::Caller => self.fb.insert_inst(
-                EvmCaller::new(self.module.required_inst::<EvmCaller>()?),
-                Type::I256,
-            ),
-            RuntimeBuiltin::Origin => self.fb.insert_inst(
-                EvmOrigin::new(self.module.required_inst::<EvmOrigin>()?),
-                Type::I256,
-            ),
-            RuntimeBuiltin::GasPrice => self.fb.insert_inst(
-                EvmGasPrice::new(self.module.required_inst::<EvmGasPrice>()?),
-                Type::I256,
-            ),
-            RuntimeBuiltin::CoinBase => self.fb.insert_inst(
-                EvmCoinBase::new(self.module.required_inst::<EvmCoinBase>()?),
-                Type::I256,
-            ),
-            RuntimeBuiltin::Balance { addr } => {
-                let addr = self.local_value(*addr)?;
-                self.fb.insert_inst(
-                    EvmBalance::new(self.module.required_inst::<EvmBalance>()?, addr),
-                    Type::I256,
-                )
-            }
-            RuntimeBuiltin::Timestamp => self.fb.insert_inst(
-                EvmTimestamp::new(self.module.required_inst::<EvmTimestamp>()?),
-                Type::I256,
-            ),
-            RuntimeBuiltin::Number => self.fb.insert_inst(
-                EvmNumber::new(self.module.required_inst::<EvmNumber>()?),
-                Type::I256,
-            ),
-            RuntimeBuiltin::PrevRandao => self.fb.insert_inst(
-                EvmPrevRandao::new(self.module.required_inst::<EvmPrevRandao>()?),
-                Type::I256,
-            ),
-            RuntimeBuiltin::GasLimit => self.fb.insert_inst(
-                EvmGasLimit::new(self.module.required_inst::<EvmGasLimit>()?),
-                Type::I256,
-            ),
-            RuntimeBuiltin::ChainId => self.fb.insert_inst(
-                EvmChainId::new(self.module.required_inst::<EvmChainId>()?),
-                Type::I256,
-            ),
-            RuntimeBuiltin::BaseFee => self.fb.insert_inst(
-                EvmBaseFee::new(self.module.required_inst::<EvmBaseFee>()?),
-                Type::I256,
-            ),
-            RuntimeBuiltin::SelfBalance => self.fb.insert_inst(
-                EvmSelfBalance::new(self.module.required_inst::<EvmSelfBalance>()?),
-                Type::I256,
-            ),
-            RuntimeBuiltin::BlockHash { block } => {
-                let block = self.local_value(*block)?;
-                self.fb.insert_inst(
-                    EvmBlockHash::new(self.module.required_inst::<EvmBlockHash>()?, block),
-                    Type::I256,
-                )
-            }
-            RuntimeBuiltin::BlobHash { index } => {
-                let index = self.local_value(*index)?;
-                self.fb.insert_inst(
-                    EvmBlobHash::new(self.module.required_inst::<EvmBlobHash>()?, index),
-                    Type::I256,
-                )
-            }
-            RuntimeBuiltin::BlobBaseFee => self.fb.insert_inst(
-                EvmBlobBaseFee::new(self.module.required_inst::<EvmBlobBaseFee>()?),
-                Type::I256,
-            ),
-            RuntimeBuiltin::Gas => self.fb.insert_inst(
-                EvmGas::new(self.module.required_inst::<EvmGas>()?),
-                Type::I256,
-            ),
             RuntimeBuiltin::CurrentCodeRegionLen => self.fb.insert_inst(
                 SymSize::new(self.module.inst_set(), SymbolRef::CurrentSection),
                 Type::I256,
@@ -3512,227 +3377,6 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                         )));
                     }
                 }
-            }
-            RuntimeBuiltin::Call {
-                gas,
-                addr,
-                value,
-                args_offset,
-                args_len,
-                ret_offset,
-                ret_len,
-            } => {
-                let gas = self.local_value(*gas)?;
-                let addr = self.local_value(*addr)?;
-                let value = self.local_value(*value)?;
-                let args_offset = self.local_value(*args_offset)?;
-                let args_len = self.local_value(*args_len)?;
-                let ret_offset = self.local_value(*ret_offset)?;
-                let ret_len = self.local_value(*ret_len)?;
-                self.fb.insert_inst(
-                    EvmCall::new(
-                        self.module.required_inst::<EvmCall>()?,
-                        gas,
-                        addr,
-                        value,
-                        args_offset,
-                        args_len,
-                        ret_offset,
-                        ret_len,
-                    ),
-                    Type::I256,
-                )
-            }
-            RuntimeBuiltin::StaticCall {
-                gas,
-                addr,
-                args_offset,
-                args_len,
-                ret_offset,
-                ret_len,
-            } => {
-                let gas = self.local_value(*gas)?;
-                let addr = self.local_value(*addr)?;
-                let args_offset = self.local_value(*args_offset)?;
-                let args_len = self.local_value(*args_len)?;
-                let ret_offset = self.local_value(*ret_offset)?;
-                let ret_len = self.local_value(*ret_len)?;
-                self.fb.insert_inst(
-                    EvmStaticCall::new(
-                        self.module.required_inst::<EvmStaticCall>()?,
-                        gas,
-                        addr,
-                        args_offset,
-                        args_len,
-                        ret_offset,
-                        ret_len,
-                    ),
-                    Type::I256,
-                )
-            }
-            RuntimeBuiltin::DelegateCall {
-                gas,
-                addr,
-                args_offset,
-                args_len,
-                ret_offset,
-                ret_len,
-            } => {
-                let gas = self.local_value(*gas)?;
-                let addr = self.local_value(*addr)?;
-                let args_offset = self.local_value(*args_offset)?;
-                let args_len = self.local_value(*args_len)?;
-                let ret_offset = self.local_value(*ret_offset)?;
-                let ret_len = self.local_value(*ret_len)?;
-                self.fb.insert_inst(
-                    EvmDelegateCall::new(
-                        self.module.required_inst::<EvmDelegateCall>()?,
-                        gas,
-                        addr,
-                        args_offset,
-                        args_len,
-                        ret_offset,
-                        ret_len,
-                    ),
-                    Type::I256,
-                )
-            }
-            RuntimeBuiltin::Create { value, offset, len } => {
-                let value = self.local_value(*value)?;
-                let offset = self.local_value(*offset)?;
-                let len = self.local_value(*len)?;
-                self.fb.insert_inst(
-                    EvmCreate::new(
-                        self.module.required_inst::<EvmCreate>()?,
-                        value,
-                        offset,
-                        len,
-                    ),
-                    Type::I256,
-                )
-            }
-            RuntimeBuiltin::Create2 {
-                value,
-                offset,
-                len,
-                salt,
-            } => {
-                let value = self.local_value(*value)?;
-                let offset = self.local_value(*offset)?;
-                let len = self.local_value(*len)?;
-                let salt = self.local_value(*salt)?;
-                self.fb.insert_inst(
-                    EvmCreate2::new(
-                        self.module.required_inst::<EvmCreate2>()?,
-                        value,
-                        offset,
-                        len,
-                        salt,
-                    ),
-                    Type::I256,
-                )
-            }
-            RuntimeBuiltin::Log0 { offset, len } => {
-                let offset = self.local_value(*offset)?;
-                let len = self.local_value(*len)?;
-                self.fb.insert_inst_no_result(EvmLog0::new(
-                    self.module.required_inst::<EvmLog0>()?,
-                    offset,
-                    len,
-                ));
-                zero_for_type(&mut self.fb, Type::Unit)
-            }
-            RuntimeBuiltin::Log1 {
-                offset,
-                len,
-                topic0,
-            } => {
-                let offset = self.local_value(*offset)?;
-                let len = self.local_value(*len)?;
-                let topic0 = self.local_value(*topic0)?;
-                self.fb.insert_inst_no_result(EvmLog1::new(
-                    self.module.required_inst::<EvmLog1>()?,
-                    offset,
-                    len,
-                    topic0,
-                ));
-                zero_for_type(&mut self.fb, Type::Unit)
-            }
-            RuntimeBuiltin::Log2 {
-                offset,
-                len,
-                topic0,
-                topic1,
-            } => {
-                let offset = self.local_value(*offset)?;
-                let len = self.local_value(*len)?;
-                let topic0 = self.local_value(*topic0)?;
-                let topic1 = self.local_value(*topic1)?;
-                self.fb.insert_inst_no_result(EvmLog2::new(
-                    self.module.required_inst::<EvmLog2>()?,
-                    offset,
-                    len,
-                    topic0,
-                    topic1,
-                ));
-                zero_for_type(&mut self.fb, Type::Unit)
-            }
-            RuntimeBuiltin::Log3 {
-                offset,
-                len,
-                topic0,
-                topic1,
-                topic2,
-            } => {
-                let offset = self.local_value(*offset)?;
-                let len = self.local_value(*len)?;
-                let topic0 = self.local_value(*topic0)?;
-                let topic1 = self.local_value(*topic1)?;
-                let topic2 = self.local_value(*topic2)?;
-                self.fb.insert_inst_no_result(EvmLog3::new(
-                    self.module.required_inst::<EvmLog3>()?,
-                    offset,
-                    len,
-                    topic0,
-                    topic1,
-                    topic2,
-                ));
-                zero_for_type(&mut self.fb, Type::Unit)
-            }
-            RuntimeBuiltin::Log4 {
-                offset,
-                len,
-                topic0,
-                topic1,
-                topic2,
-                topic3,
-            } => {
-                let offset = self.local_value(*offset)?;
-                let len = self.local_value(*len)?;
-                let topic0 = self.local_value(*topic0)?;
-                let topic1 = self.local_value(*topic1)?;
-                let topic2 = self.local_value(*topic2)?;
-                let topic3 = self.local_value(*topic3)?;
-                self.fb.insert_inst_no_result(EvmLog4::new(
-                    self.module.required_inst::<EvmLog4>()?,
-                    offset,
-                    len,
-                    topic0,
-                    topic1,
-                    topic2,
-                    topic3,
-                ));
-                zero_for_type(&mut self.fb, Type::Unit)
-            }
-            RuntimeBuiltin::CallDataSelector => {
-                let zero = self.fb.make_imm_value(I256::zero());
-                let word = self.fb.insert_inst(
-                    EvmCalldataLoad::new(self.module.required_inst::<EvmCalldataLoad>()?, zero),
-                    Type::I256,
-                );
-                let shift = self.fb.make_imm_value(I256::from(224u64));
-                self.fb
-                    .insert_inst(Shr::new(self.module.inst_set(), shift, word), Type::I256)
             }
             RuntimeBuiltin::MakeContractFieldRef { slot, class, .. } => {
                 match class {

@@ -1,7 +1,8 @@
 use fe_hir::analysis::ty::corelib::{
     MemoryAccessKind, RuntimeBuiltinFuncKind, external_call_state_access, resolve_lib_func_path,
-    runtime_builtin_func_kind,
+    resolve_lib_trait_path, runtime_builtin_func_kind,
 };
+use fe_hir::analysis::ty::target_operation::TargetOperation;
 use fe_hir::test_db::HirAnalysisTestDb;
 
 #[test]
@@ -33,8 +34,6 @@ fn classifies_core_and_std_runtime_builtins() {
         .expect("failed to resolve core::ptr::bytes_mut_ptr");
     let copy_mem = resolve_lib_func_path(&db, func.scope(), "core::ptr::copy_mem")
         .expect("failed to resolve core::ptr::copy_mem");
-    let mload = resolve_lib_func_path(&db, func.scope(), "std::evm::ops::mload")
-        .expect("failed to resolve std::evm::ops::mload");
     let revert_empty = resolve_lib_func_path(&db, func.scope(), "std::evm::ops::revert_empty")
         .expect("failed to resolve std::evm::ops::revert_empty");
     let panic = resolve_lib_func_path(&db, func.scope(), "core::panic")
@@ -80,13 +79,17 @@ fn classifies_core_and_std_runtime_builtins() {
         runtime_builtin_func_kind(&db, copy_mem),
         Some(RuntimeBuiltinFuncKind::Mcopy)
     );
-    assert_eq!(
-        runtime_builtin_func_kind(&db, mload),
-        Some(RuntimeBuiltinFuncKind::Mload)
-    );
+    for name in ["mload", "mstore", "mstore8"] {
+        let path = format!("std::evm::ops::{name}");
+        let memory_op = resolve_lib_func_path(&db, func.scope(), &path).unwrap();
+        assert!(memory_op.body(&db).is_some(), "{path}");
+        assert_eq!(runtime_builtin_func_kind(&db, memory_op), None, "{path}");
+    }
     assert_eq!(
         runtime_builtin_func_kind(&db, revert_empty),
-        Some(RuntimeBuiltinFuncKind::RevertEmpty)
+        Some(RuntimeBuiltinFuncKind::Target(
+            TargetOperation::PortableRevertEmpty
+        ))
     );
     assert_eq!(
         runtime_builtin_func_kind(&db, panic),
@@ -109,6 +112,14 @@ fn external_executions_access_persistent_state() {
     let (top_mod, _) = db.top_mod(file);
     db.assert_no_diags(top_mod);
     let scope = top_mod.all_funcs(&db)[0].scope();
+    let metadata = resolve_lib_trait_path(&db, scope, "std::contracts::Contract").unwrap();
+    for path in ["std::evm::Contract", "std::evm::effects::Contract"] {
+        assert_eq!(
+            resolve_lib_trait_path(&db, scope, path),
+            Some(metadata),
+            "{path}"
+        );
+    }
     for (path, access) in [
         ("std::evm::ops::call", Some(MemoryAccessKind::Write)),
         ("std::evm::ops::delegatecall", Some(MemoryAccessKind::Write)),
@@ -129,6 +140,8 @@ fn external_executions_access_persistent_state() {
             Some(MemoryAccessKind::Write),
         ),
         ("std::evm::effects::RawStorage::sstore", None),
+        ("std::evm::effects::Ctx::value", None),
+        ("std::evm::effects::Log::log0", None),
     ] {
         let func = resolve_lib_func_path(&db, scope, path)
             .unwrap_or_else(|| panic!("failed to resolve {path}"));

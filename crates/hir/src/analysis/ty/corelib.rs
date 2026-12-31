@@ -11,6 +11,7 @@ use crate::{
         },
         ty::{
             const_ty::demand_concrete_specialized_const_ty,
+            target_operation::TargetOperation,
             trait_def::TraitInstId,
             trait_resolution::{
                 GoalSatisfiability, PredicateListId, TraitSolveCx, goal_holds, is_goal_satisfiable,
@@ -81,6 +82,28 @@ pub fn resolve_lib_type_path<'db>(
 ) -> Option<TyId<'db>> {
     let path_id = LibPath::new(db, path.to_string());
     resolve_lib_path(db, scope, path_id)
+}
+
+/// Resolve the Fe library's ABI choice once for message checking, entry
+/// lowering and interface generation. User imports cannot change this alias.
+pub fn contract_abi_ty<'db>(db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> Option<TyId<'db>> {
+    use super::provider::{RegisteredItemSpec, resolve_registered_item_ty};
+
+    let abi = resolve_registered_item_ty(
+        db,
+        scope,
+        RegisteredItemSpec {
+            ingot: IngotKind::Std,
+            module_path: &["contracts"],
+            item_name: "DefaultAbi",
+        },
+    )?;
+    Some(super::normalize::normalize_ty(
+        db,
+        abi,
+        scope,
+        PredicateListId::empty_list(db),
+    ))
 }
 
 /// The concrete value of `n`, a specialized `usize` const such as the `N` of
@@ -154,7 +177,7 @@ pub fn contract_metadata_kind<'db>(
     func: Func<'db>,
 ) -> Option<ContractMetadataKind> {
     let trait_ = func.containing_trait(db)?;
-    if !lib_trait_matches(db, trait_, "std::evm::Contract") {
+    if !super::trait_def::is_contract_metadata_trait(db, trait_) {
         return None;
     }
     match func.name(db).to_opt()?.data(db).as_str() {
@@ -182,9 +205,10 @@ impl MemoryAccessKind {
 }
 
 macro_rules! define_runtime_intrinsics {
-    ($($variant:ident => ($ingot:ident, [$($segment:literal),+])),+ $(,)?) => {
+    ($($variant:ident => [$($segment:literal),+]),+ $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
         pub enum RuntimeBuiltinFuncKind {
+            Target(TargetOperation),
             $($variant),+
         }
 
@@ -193,18 +217,18 @@ macro_rules! define_runtime_intrinsics {
             db: &'db dyn HirAnalysisDb,
             func: Func<'db>,
         ) -> Option<RuntimeBuiltinFuncKind> {
-            let ingot = func.top_mod(db).ingot(db).kind(db);
+            if let Some(binding) = super::target_operation::target_operation(db, func) {
+                return binding.ok().map(RuntimeBuiltinFuncKind::Target);
+            }
+            if func.top_mod(db).ingot(db).kind(db) != IngotKind::Core {
+                return None;
+            }
             let path = runtime_builtin_func_path(db, func)?;
-            let builtin = match (ingot, path.as_slice()) {
-                $((IngotKind::$ingot, [$($segment),+]) => RuntimeBuiltinFuncKind::$variant),+,
+            let builtin = match path.as_slice() {
+                $([$($segment),+] => RuntimeBuiltinFuncKind::$variant),+,
                 _ => return None,
             };
-            let root = match ingot {
-                IngotKind::Core => "core",
-                IngotKind::Std => "std",
-                _ => return None,
-            };
-            let mut stable_path = root.to_string();
+            let mut stable_path = "core".to_owned();
             for segment in path {
                 stable_path.push_str("::");
                 stable_path.push_str(segment);
@@ -217,101 +241,45 @@ macro_rules! define_runtime_intrinsics {
 }
 
 define_runtime_intrinsics! {
-    Malloc => (Core, ["ptr", "alloc_raw"]),
-    TryMalloc => (Core, ["ptr", "try_alloc_raw"]),
-    Free => (Core, ["ptr", "dealloc_raw"]),
-    Realloc => (Core, ["ptr", "realloc_raw"]),
-    TryRealloc => (Core, ["ptr", "try_realloc_raw"]),
-    Forget => (Core, ["mem", "forget"]),
-    NeedsDrop => (Core, ["mem", "needs_drop"]),
-    PtrOffsetBytes => (Core, ["ptr", "offset_bytes"]),
-    PtrEq => (Core, ["ptr", "addr_eq"]),
-    BytesPtr => (Core, ["ptr", "bytes_ptr"]),
-    BytesMutPtr => (Core, ["ptr", "bytes_mut_ptr"]),
-    Mload => (Std, ["evm", "ops", "mload"]),
-    Mstore => (Std, ["evm", "ops", "mstore"]),
-    Mstore8 => (Std, ["evm", "ops", "mstore8"]),
-    Mcopy => (Core, ["ptr", "copy_mem"]),
-    ZeroMem => (Core, ["ptr", "zero_mem"]),
-    ReadPaddedWord => (Core, ["ptr", "read_padded_word"]),
-    Msize => (Std, ["evm", "ops", "msize"]),
-    Sload => (Std, ["evm", "ops", "sload"]),
-    Sstore => (Std, ["evm", "ops", "sstore"]),
-    SloadHashed => (Std, ["evm", "ops", "sload_hashed"]),
-    SstoreHashed => (Std, ["evm", "ops", "sstore_hashed"]),
-    CallDataLoad => (Std, ["evm", "ops", "calldataload"]),
-    CallDataCopy => (Std, ["evm", "ops", "calldatacopy"]),
-    CallDataSize => (Std, ["evm", "ops", "calldatasize"]),
-    ReturnDataCopy => (Std, ["evm", "ops", "returndatacopy"]),
-    ReturnDataSize => (Std, ["evm", "ops", "returndatasize"]),
-    CodeCopy => (Std, ["evm", "ops", "codecopy"]),
-    CodeSize => (Std, ["evm", "ops", "codesize"]),
-    ExtCodeCopy => (Std, ["evm", "ops", "extcodecopy"]),
-    ExtCodeSize => (Std, ["evm", "ops", "extcodesize"]),
-    ExtCodeHash => (Std, ["evm", "ops", "extcodehash"]),
-    Keccak256 => (Std, ["evm", "ops", "keccak256"]),
-    AddMod => (Core, ["num", "addmod"]),
-    MulMod => (Core, ["num", "mulmod"]),
-    LeadingZeros => (Core, ["num", "leading_zeros"]),
-    TrailingZeros => (Core, ["num", "trailing_zeros"]),
-    ToBigEndian => (Core, ["num", "to_be"]),
-    FromBigEndian => (Core, ["num", "from_be"]),
-    ToLittleEndian => (Core, ["num", "to_le"]),
-    FromLittleEndian => (Core, ["num", "from_le"]),
-    SwapBytes => (Core, ["num", "swap_bytes"]),
-    BlackBox => (Core, ["hint", "black_box"]),
-    Sha256Compress => (Core, ["hash", "sha256_compress"]),
-    Byte => (Std, ["evm", "ops", "byte"]),
-    SignExtend => (Std, ["evm", "ops", "signextend"]),
-    Address => (Std, ["evm", "ops", "address"]),
-    Caller => (Std, ["evm", "ops", "caller"]),
-    CallValue => (Std, ["evm", "ops", "callvalue"]),
-    Origin => (Std, ["evm", "ops", "origin"]),
-    GasPrice => (Std, ["evm", "ops", "gasprice"]),
-    CoinBase => (Std, ["evm", "ops", "coinbase"]),
-    Balance => (Std, ["evm", "ops", "balance"]),
-    Timestamp => (Std, ["evm", "ops", "timestamp"]),
-    Number => (Std, ["evm", "ops", "number"]),
-    PrevRandao => (Std, ["evm", "ops", "prevrandao"]),
-    GasLimit => (Std, ["evm", "ops", "gaslimit"]),
-    ChainId => (Std, ["evm", "ops", "chainid"]),
-    BaseFee => (Std, ["evm", "ops", "basefee"]),
-    SelfBalance => (Std, ["evm", "ops", "selfbalance"]),
-    BlockHash => (Std, ["evm", "ops", "blockhash"]),
-    BlobHash => (Std, ["evm", "ops", "blobhash"]),
-    BlobBaseFee => (Std, ["evm", "ops", "blobbasefee"]),
-    Gas => (Std, ["evm", "ops", "gas"]),
-    Call => (Std, ["evm", "ops", "call"]),
-    StaticCall => (Std, ["evm", "ops", "staticcall"]),
-    StaticCallPrecompile => (Std, ["evm", "ops", "staticcall_precompile"]),
-    DelegateCall => (Std, ["evm", "ops", "delegatecall"]),
-    Create => (Std, ["evm", "ops", "create"]),
-    Create2 => (Std, ["evm", "ops", "create2"]),
-    Log0 => (Std, ["evm", "ops", "log0"]),
-    Log1 => (Std, ["evm", "ops", "log1"]),
-    Log2 => (Std, ["evm", "ops", "log2"]),
-    Log3 => (Std, ["evm", "ops", "log3"]),
-    Log4 => (Std, ["evm", "ops", "log4"]),
-    Revert => (Std, ["evm", "ops", "revert"]),
-    RevertEmpty => (Std, ["evm", "ops", "revert_empty"]),
-    ReturnData => (Std, ["evm", "ops", "return_data"]),
-    SelfDestruct => (Std, ["evm", "ops", "selfdestruct"]),
-    Stop => (Std, ["evm", "ops", "stop"]),
-    Panic => (Core, ["panic"]),
-    PanicWithValue => (Core, ["panic_with_value"]),
-    PanicUnwrapErr => (Core, ["panic_unwrap_err"]),
-    PanicCode => (Core, ["panic_code"]),
-    Todo => (Core, ["todo"]),
-    IntrinsicKeccak256 => (Core, ["intrinsic", "__keccak256"]),
-    IntrinsicKeccakWords => (Core, ["intrinsic", "__keccak_words"]),
-    Clear => (Core, ["intrinsic", "clear"]),
+    Malloc => ["ptr", "alloc_raw"],
+    TryMalloc => ["ptr", "try_alloc_raw"],
+    Free => ["ptr", "dealloc_raw"],
+    Realloc => ["ptr", "realloc_raw"],
+    TryRealloc => ["ptr", "try_realloc_raw"],
+    Forget => ["mem", "forget"],
+    NeedsDrop => ["mem", "needs_drop"],
+    PtrOffsetBytes => ["ptr", "offset_bytes"],
+    PtrEq => ["ptr", "addr_eq"],
+    BytesPtr => ["ptr", "bytes_ptr"],
+    BytesMutPtr => ["ptr", "bytes_mut_ptr"],
+    Mcopy => ["ptr", "copy_mem"],
+    ZeroMem => ["ptr", "zero_mem"],
+    ReadPaddedWord => ["ptr", "read_padded_word"],
+    AddMod => ["num", "addmod"],
+    MulMod => ["num", "mulmod"],
+    LeadingZeros => ["num", "leading_zeros"],
+    TrailingZeros => ["num", "trailing_zeros"],
+    ToBigEndian => ["num", "to_be"],
+    FromBigEndian => ["num", "from_be"],
+    ToLittleEndian => ["num", "to_le"],
+    FromLittleEndian => ["num", "from_le"],
+    SwapBytes => ["num", "swap_bytes"],
+    BlackBox => ["hint", "black_box"],
+    Sha256Compress => ["hash", "sha256_compress"],
+    Panic => ["panic"],
+    PanicWithValue => ["panic_with_value"],
+    PanicUnwrapErr => ["panic_unwrap_err"],
+    PanicCode => ["panic_code"],
+    Todo => ["todo"],
+    IntrinsicKeccak256 => ["intrinsic", "__keccak256"],
+    IntrinsicKeccakWords => ["intrinsic", "__keccak_words"],
+    Clear => ["intrinsic", "clear"],
 }
 
 impl RuntimeBuiltinFuncKind {
     /// The Fe routine substituted for this builtin during runtime lowering.
     pub fn hash_routine_path(self, evm: bool) -> Option<&'static str> {
         match (self, evm) {
-            (Self::Keccak256, false) => Some("core::hash::keccak_raw"),
             (Self::IntrinsicKeccak256, false) => Some("core::hash::keccak_packed"),
             (Self::IntrinsicKeccakWords, false) => Some("core::hash::keccak_words"),
             (Self::Sha256Compress, true) => Some("core::hash::sha256_compress_routine"),
@@ -476,7 +444,7 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(RuntimeBuiltinFuncKind::Todo) => {
             return Some(CtfeExternIntrinsic::Abort(AbortIntrinsic::Todo));
         }
-        Some(RuntimeBuiltinFuncKind::RevertEmpty) => {
+        Some(RuntimeBuiltinFuncKind::Target(TargetOperation::PortableRevertEmpty)) => {
             return Some(CtfeExternIntrinsic::Abort(AbortIntrinsic::RevertEmpty));
         }
         _ => {}
@@ -782,16 +750,11 @@ fn has_integer_numeric_suffix(suffix: &str) -> bool {
     )
 }
 
-/// Sealed std capabilities whose methods start external executions, which can
-/// reenter the contract and access any persistent or transient slot.
-const REENTRANT_CAPABILITIES: [&str; 3] = [
-    "std::evm::effects::Call",
-    "std::evm::effects::Create",
-    "std::evm::effects::Super",
-];
-
-/// The sealed std capability that addresses persistent slots directly.
-const RAW_STORAGE_CAPABILITY: &str = "std::evm::effects::RawStorage";
+// The target library supplies the concrete capabilities in each class.
+// A call can observe state indirectly, even without a raw state handle.
+const HOST_CAPABILITY: &str = "std::contracts::HostCapability";
+const STATE_ACCESS: &str = "std::contracts::StateAccess";
+const EXTERNAL_CALL: &str = "std::contracts::ExternalCall";
 
 /// Whether `trait_` is `target` or has it as a transitive super-trait.
 fn trait_reaches<'db>(db: &'db dyn HirAnalysisDb, trait_: Trait<'db>, target: Trait<'db>) -> bool {
@@ -812,21 +775,15 @@ pub fn external_call_state_access<'db>(
     mode: Option<BorrowKind>,
 ) -> Option<MemoryAccessKind> {
     match runtime_builtin_func_kind(db, func) {
-        Some(
-            RuntimeBuiltinFuncKind::Call
-            | RuntimeBuiltinFuncKind::DelegateCall
-            | RuntimeBuiltinFuncKind::Create
-            | RuntimeBuiltinFuncKind::Create2,
-        ) => return Some(MemoryAccessKind::Write),
-        Some(RuntimeBuiltinFuncKind::StaticCall) => return Some(MemoryAccessKind::Read),
+        Some(RuntimeBuiltinFuncKind::Target(operation)) => return operation.state_access(),
         Some(_) => return None,
         None => {}
     }
     let func = func.trait_method_def(db).unwrap_or(func);
     let containing_trait = func.containing_trait(db)?;
-    if !REENTRANT_CAPABILITIES
-        .iter()
-        .any(|path| resolve_lib_trait_path(db, func.scope(), path) == Some(containing_trait))
+    let external = resolve_lib_trait_path(db, func.scope(), EXTERNAL_CALL)?;
+    if containing_trait.top_mod(db).ingot(db) != external.top_mod(db).ingot(db)
+        || !trait_reaches(db, containing_trait, external)
     {
         return None;
     }
@@ -850,44 +807,31 @@ pub fn effect_key_state_access<'db>(
     key: EffectRequirementKey<'db>,
     is_mut: bool,
 ) -> Option<MemoryAccessKind> {
-    let reaches = |path: &&str| {
-        let Some(target) = resolve_lib_trait_path(db, scope, path) else {
-            return false;
-        };
-        match key {
-            EffectRequirementKey::Trait(inst) => trait_reaches(db, inst.def(db), target),
-            EffectRequirementKey::Type(ty) => matches!(
-                is_goal_satisfiable(
-                    db,
-                    TraitSolveCx::new(db, scope).with_assumptions(assumptions),
-                    TraitInstId::new_simple(db, target, vec![ty]),
-                ),
-                GoalSatisfiability::Satisfied(_)
+    let state = resolve_lib_trait_path(db, scope, STATE_ACCESS)?;
+    let reaches = match key {
+        EffectRequirementKey::Trait(inst) => trait_reaches(db, inst.def(db), state),
+        EffectRequirementKey::Type(ty) => matches!(
+            is_goal_satisfiable(
+                db,
+                TraitSolveCx::new(db, scope).with_assumptions(assumptions),
+                TraitInstId::new_simple(db, state, vec![ty]),
             ),
-            // A row reaches what its components reach, once it expands.
-            EffectRequirementKey::Row(_) | EffectRequirementKey::Other => false,
-        }
+            GoalSatisfiability::Satisfied(_)
+        ),
+        // A row reaches what its components reach, once it expands.
+        EffectRequirementKey::Row(_) | EffectRequirementKey::Other => false,
     };
-    REENTRANT_CAPABILITIES
-        .iter()
-        .chain([&RAW_STORAGE_CAPABILITY])
-        .any(reaches)
-        .then_some(if is_mut {
-            MemoryAccessKind::Write
-        } else {
-            MemoryAccessKind::Read
-        })
+    reaches.then_some(if is_mut {
+        MemoryAccessKind::Write
+    } else {
+        MemoryAccessKind::Read
+    })
 }
 
-/// The seal of the std EVM capabilities, which only the zero-sized
-/// `std::evm::Evm` implements.
-const EVM_CAPABILITY_SEAL: &str = "std::evm::effects::EvmCapabilitySeal";
-
 /// Whether every bound `assumptions` place on the type parameters of `ty`
-/// is a sealed std EVM capability trait, which only `std::evm::Evm`
-/// implements: a generic body then reaches no more through a value of `ty`
-/// than those bounds give it, whatever `ty` is instantiated with. A bound of
-/// any other trait could be implemented to reach more.
+/// is a capability sealed to the standard library's contract host. A generic
+/// body can then reach only what those bounds permit. An implementation of
+/// an unrelated trait could reach more.
 pub fn bounded_by_sealed_capabilities<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
@@ -917,7 +861,7 @@ pub fn bounded_by_sealed_capabilities<'db>(
         ty.visit_with(&mut params);
         params.found
     };
-    let Some(seal) = resolve_lib_trait_path(db, scope, EVM_CAPABILITY_SEAL) else {
+    let Some(seal) = resolve_lib_trait_path(db, scope, HOST_CAPABILITY) else {
         return false;
     };
     let own = params(ty);
@@ -931,15 +875,15 @@ pub fn bounded_by_sealed_capabilities<'db>(
         })
 }
 
-/// Whether `ty` implements the std EVM capability seal, so a place of it holds
-/// nothing even when `ty` is a type parameter bounded by `Ctx` or `Log`.
-pub fn is_sealed_evm_capability<'db>(
+/// A place of the sealed contract host type holds no data, including when
+/// a capability bound is the only evidence available for a type parameter.
+pub fn is_sealed_contract_host<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     ty: TyId<'db>,
 ) -> bool {
-    resolve_lib_trait_path(db, scope, EVM_CAPABILITY_SEAL).is_some_and(|seal| {
+    resolve_lib_trait_path(db, scope, HOST_CAPABILITY).is_some_and(|seal| {
         goal_holds(
             db,
             TraitSolveCx::new(db, scope).with_assumptions(assumptions),

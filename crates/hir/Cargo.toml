@@ -44,6 +44,9 @@ test-utils.workspace = true
 url.workspace = true
 codespan-reporting.workspace = true
 
+[build-dependencies]
+parser.workspace = true
+
 [features]
 testutils = []
 

@@ -39,13 +39,13 @@ use crate::{
         semantic::{
             EvalFailure, EvalOutcome, SConst, SExpr, SStmtKind, SemOrigin, SemanticCodeRegionRef,
             SemanticCodeRegionTarget, SemanticConstRef, SemanticInstance, SemanticInstanceKey,
-            VariantIndex, const_eval_failure_diagnostic, contract_init_decode_key,
-            core_method_callee_key,
+            VariantIndex, const_eval_failure_diagnostic, contract_entry_check_key,
+            contract_init_decode_key, contract_install_key, core_method_callee_key,
             diagnostics::{
                 BlockedSemanticBody, SemanticDiagnostic, SemanticDiagnosticId,
                 SemanticDiagnosticKind, SemanticDiagnosticSpan, SemanticNormalizationFailure,
             },
-            eval_const_ref, generated_callee_key, identity_semantic_instance_key,
+            dispatch_methods, eval_const_ref, generated_callee_key, identity_semantic_instance_key,
             normalized::{
                 NBlockId, NDataProjection, NDropTarget, NExpr, NPlace, NPlaceBase, NRootKind,
                 NStatement, NStatementId, NStatementKind, NTerminatorKind, NValueDefinition,
@@ -53,7 +53,7 @@ use crate::{
                 normalize_semantic_body, runtime_semantic_body_admission, semantic_body_admission,
             },
             panic_payload_revert_key, recv_arm_decode_args_key, recv_arm_field_decoders,
-            recv_arm_return_value_key, root_semantic_instance_key,
+            recv_arm_return_key, root_semantic_instance_key,
         },
         ty::{
             adt_def::AdtRef,
@@ -1721,12 +1721,7 @@ fn may_halt_successfully<'db>(
                 may_halt_successfully(db, SemanticInstance::new(db, key), HaltPhase::Entry)
             });
         }
-        return matches!(
-            kind,
-            RuntimeBuiltinFuncKind::ReturnData
-                | RuntimeBuiltinFuncKind::Stop
-                | RuntimeBuiltinFuncKind::SelfDestruct
-        );
+        return matches!(kind, RuntimeBuiltinFuncKind::Target(op) if op.is_successful_halt());
     }
     let Ok(artifacts) = normalize_runtime_semantic_body(db, instance) else {
         return false;
@@ -1807,11 +1802,20 @@ fn generated_boundary_callees<'db>(
     if db.compilation_settings().target(db) != Target::Evm {
         return boundary;
     }
-    match instance.key(db).owner(db) {
+    let owner = instance.key(db).owner(db);
+    if let BodyOwner::ContractInit { contract } | BodyOwner::ContractRecvArm { contract, .. } =
+        owner
+    {
+        boundary
+            .inputs
+            .extend(contract_entry_check_key(db, contract).ok());
+    }
+    match owner {
         BodyOwner::ContractInit { contract } => {
             boundary
                 .inputs
                 .extend(contract_init_decode_key(db, contract).ok().flatten());
+            boundary.output = contract_install_key(db, contract).ok();
         }
         BodyOwner::ContractRecvArm {
             contract,
@@ -1822,6 +1826,9 @@ fn generated_boundary_callees<'db>(
                 .recv(db, recv_idx)
                 .and_then(|recv| recv.arm(db, arm_idx))
             {
+                if let Ok(methods) = dispatch_methods(db, contract.scope()) {
+                    boundary.inputs.push(methods.selector);
+                }
                 boundary
                     .inputs
                     .extend(recv_arm_decode_args_key(db, arm).ok().flatten());
@@ -1829,7 +1836,7 @@ fn generated_boundary_callees<'db>(
                     boundary.inputs.push(field.decode);
                     boundary.inputs.extend(field.advance);
                 }
-                boundary.output = recv_arm_return_value_key(db, arm).ok().flatten();
+                boundary.output = recv_arm_return_key(db, arm).ok();
             }
         }
         _ => {}

@@ -25,7 +25,7 @@ use crate::{
             adt_def::AdtRef,
             canonical::Canonical,
             const_ty::{LoweringContext, invalid_cause_from_eval_failure},
-            corelib::{resolve_core_trait, resolve_sol_abi_ty},
+            corelib::{contract_abi_ty, resolve_core_trait},
             diagnostics::{
                 BodyDiag, FuncBodyDiag, TraitConstraintDiag, TyDiagCollection, TyLowerDiag,
             },
@@ -76,7 +76,7 @@ fn check_ty_decodable<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     decode_trait: crate::hir_def::Trait<'db>,
-    sol_ty: TyId<'db>,
+    abi_ty: TyId<'db>,
     ty: TyId<'db>,
     span: DynLazySpan<'db>,
     diags: &mut Vec<FuncBodyDiag<'db>>,
@@ -91,7 +91,7 @@ fn check_ty_decodable<'db>(
                 db,
                 solve_cx,
                 decode_trait,
-                sol_ty,
+                abi_ty,
                 elem,
                 span.clone(),
                 diags,
@@ -104,7 +104,7 @@ fn check_ty_decodable<'db>(
         return;
     }
 
-    let inst = TraitInstId::new_simple(db, decode_trait, vec![ty, sol_ty]);
+    let inst = TraitInstId::new_simple(db, decode_trait, vec![ty, abi_ty]);
     if let GoalSatisfiability::UnSat(_) = is_goal_satisfiable(db, solve_cx, inst) {
         diags.push(
             TyDiagCollection::from(TraitConstraintDiag::TraitBoundNotSat {
@@ -126,7 +126,7 @@ fn check_recv_variant_param_types_decodable<'db>(
     assumptions: PredicateListId<'db>,
     diags: &mut Vec<FuncBodyDiag<'db>>,
 ) {
-    let Some(sol_ty) = resolve_sol_abi_ty(db, contract.scope(), assumptions) else {
+    let Some(abi_ty) = contract_abi_ty(db, contract.scope()) else {
         return;
     };
     let Some(decode_trait) = resolve_core_trait(db, contract.scope(), &["abi", "Decode"]) else {
@@ -139,7 +139,7 @@ fn check_recv_variant_param_types_decodable<'db>(
             db,
             solve_cx,
             decode_trait,
-            sol_ty,
+            abi_ty,
             field_ty,
             span.clone(),
             diags,

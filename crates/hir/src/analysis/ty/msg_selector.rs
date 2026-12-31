@@ -12,7 +12,7 @@ use crate::analysis::ty::abi_ty::{
 use crate::analysis::ty::adt_def::{
     AdtRef, ConcreteTypeView, instantiate_adt_field_source_for_concrete_demand,
 };
-use crate::analysis::ty::corelib::{resolve_core_trait, resolve_lib_type_path};
+use crate::analysis::ty::corelib::{contract_abi_ty, resolve_core_trait};
 use crate::analysis::ty::diagnostics::FuncBodyDiag;
 use crate::analysis::ty::normalize::normalize_ty;
 use crate::analysis::ty::trait_def::TraitInstId;
@@ -150,7 +150,7 @@ fn field_abi_failures<'db>(
     struct_: Struct<'db>,
 ) -> Vec<(usize, TyId<'db>, FieldAbiFailure<'db>)> {
     let (Some(sol_ty), Some(abi_size_trait), Some(encode_trait), Some(decode_trait)) = (
-        resolve_lib_type_path(db, struct_.scope(), "std::abi::Sol"),
+        contract_abi_ty(db, struct_.scope()),
         resolve_core_trait(db, struct_.scope(), &["abi", "AbiSize"]),
         resolve_core_trait(db, struct_.scope(), &["abi", "Encode"]),
         resolve_core_trait(db, struct_.scope(), &["abi", "Decode"]),

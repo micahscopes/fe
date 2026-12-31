@@ -2211,6 +2211,18 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                     error_code,
                 )
             }
+            Self::InvalidTargetOperation { site, issue } => {
+                use super::ty::target_operation::{TargetOperationIssue, TargetOperationSite};
+                let (message, label) = issue.description();
+                let span = match site {
+                    TargetOperationSite::Attribute { func, index } => {
+                        let key = (*issue == TargetOperationIssue::UnknownOperation).then_some(0);
+                        crate::span::attr::function_attr(db, *func, *index, key)
+                    }
+                    TargetOperationSite::Span(span) => span.resolve(db),
+                };
+                primary_diag(Severity::Error, message, label, span, error_code)
+            }
             Self::InvalidMainReturn { span, ty } => CompleteDiagnostic {
                 severity: Severity::Error,
                 message: "a native `main` must return `i32` or nothing".to_string(),

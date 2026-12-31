@@ -48,7 +48,7 @@ pub enum RootProviderSource {
     /// Direct type path in a canonical built-in ingot (e.g. `std::native::Host`).
     Item(RegisteredItemSpec),
     /// `core::contracts::Target::RootEffect` associated type on the named target
-    /// type (e.g. `std::evm::EvmTarget`).
+    /// type (e.g. `std::contracts::DefaultTarget`).
     ContractTargetAssoc(RegisteredItemSpec),
 }
 
@@ -115,8 +115,8 @@ pub const TARGET_ROOT_SPECS: &[TargetRootSpec] = &[
         target: Target::Evm,
         source: RootProviderSource::ContractTargetAssoc(RegisteredItemSpec {
             ingot: IngotKind::Std,
-            module_path: &["evm"],
-            item_name: "EvmTarget",
+            module_path: &["contracts"],
+            item_name: "DefaultTarget",
         }),
     },
 ];

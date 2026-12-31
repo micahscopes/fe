@@ -669,17 +669,17 @@ fn format_terminator<'db>(db: &'db dyn MirDb, term: &RTerminator<'db>) -> String
 
 fn format_builtin<'db>(db: &'db dyn MirDb, builtin: &RuntimeBuiltin<'db>) -> String {
     match builtin {
-        RuntimeBuiltin::Mload { addr } => format!("mload {}", format_local_id(*addr)),
+        RuntimeBuiltin::Target(inst) => {
+            let mut text = inst.operation().name().to_owned();
+            for (i, value) in inst.values().into_iter().enumerate() {
+                text.push_str(if i == 0 { " " } else { ", " });
+                text.push_str(&format_local_id(*value));
+            }
+            text
+        }
         RuntimeBuiltin::Mstore { addr, value } => {
             format!(
                 "mstore {}, {}",
-                format_local_id(*addr),
-                format_local_id(*value)
-            )
-        }
-        RuntimeBuiltin::Mstore8 { addr, value } => {
-            format!(
-                "mstore8 {}, {}",
                 format_local_id(*addr),
                 format_local_id(*value)
             )
@@ -705,59 +705,11 @@ fn format_builtin<'db>(db: &'db dyn MirDb, builtin: &RuntimeBuiltin<'db>) -> Str
             format_local_id(*dst),
             format_bytes(bytes)
         ),
-        RuntimeBuiltin::Msize => "msize".to_string(),
-        RuntimeBuiltin::Sload { slot } => format!("sload {}", format_local_id(*slot)),
-        RuntimeBuiltin::Sstore { slot, value } => {
-            format!(
-                "sstore {}, {}",
-                format_local_id(*slot),
-                format_local_id(*value)
-            )
-        }
         RuntimeBuiltin::ZeroState { space, slot, len } => format!(
             "zero_state {space:?}, {}, {}",
             format_local_id(*slot),
             format_local_id(*len)
         ),
-        RuntimeBuiltin::CallValue => "callvalue".to_string(),
-        RuntimeBuiltin::ReturnDataSize => "returndatasize".to_string(),
-        RuntimeBuiltin::ReturnDataCopy { dst, offset, len } => format!(
-            "returndatacopy {}, {}, {}",
-            format_local_id(*dst),
-            format_local_id(*offset),
-            format_local_id(*len)
-        ),
-        RuntimeBuiltin::CallDataSize => "calldatasize".to_string(),
-        RuntimeBuiltin::CallDataLoad { offset } => {
-            format!("calldataload {}", format_local_id(*offset))
-        }
-        RuntimeBuiltin::CallDataCopy { dst, offset, len } => format!(
-            "calldatacopy {}, {}, {}",
-            format_local_id(*dst),
-            format_local_id(*offset),
-            format_local_id(*len)
-        ),
-        RuntimeBuiltin::CodeSize => "codesize".to_string(),
-        RuntimeBuiltin::CodeCopy { dst, offset, len } => format!(
-            "codecopy {}, {}, {}",
-            format_local_id(*dst),
-            format_local_id(*offset),
-            format_local_id(*len)
-        ),
-        RuntimeBuiltin::ExtCodeSize { addr } => format!("extcodesize {}", format_local_id(*addr)),
-        RuntimeBuiltin::ExtCodeCopy {
-            addr,
-            dst,
-            offset,
-            len,
-        } => format!(
-            "extcodecopy {}, {}, {}, {}",
-            format_local_id(*addr),
-            format_local_id(*dst),
-            format_local_id(*offset),
-            format_local_id(*len)
-        ),
-        RuntimeBuiltin::ExtCodeHash { addr } => format!("extcodehash {}", format_local_id(*addr)),
         RuntimeBuiltin::Keccak256 { offset, len } => format!(
             "keccak256 {}, {}",
             format_local_id(*offset),
@@ -800,16 +752,6 @@ fn format_builtin<'db>(db: &'db dyn MirDb, builtin: &RuntimeBuiltin<'db>) -> Str
         RuntimeBuiltin::BlackBox { value } => {
             format!("black_box {}", format_local_id(*value))
         }
-        RuntimeBuiltin::Byte { pos, value } => format!(
-            "byte {}, {}",
-            format_local_id(*pos),
-            format_local_id(*value)
-        ),
-        RuntimeBuiltin::SignExtend { byte, value } => format!(
-            "signextend {}, {}",
-            format_local_id(*byte),
-            format_local_id(*value)
-        ),
         RuntimeBuiltin::IntrinsicArith {
             op,
             checked,
@@ -832,23 +774,6 @@ fn format_builtin<'db>(db: &'db dyn MirDb, builtin: &RuntimeBuiltin<'db>) -> Str
             format_local_id(*lhs),
             format_local_id(*rhs)
         ),
-        RuntimeBuiltin::Address => "address".to_string(),
-        RuntimeBuiltin::Caller => "caller".to_string(),
-        RuntimeBuiltin::Origin => "origin".to_string(),
-        RuntimeBuiltin::GasPrice => "gasprice".to_string(),
-        RuntimeBuiltin::CoinBase => "coinbase".to_string(),
-        RuntimeBuiltin::Balance { addr } => format!("balance {}", format_local_id(*addr)),
-        RuntimeBuiltin::Timestamp => "timestamp".to_string(),
-        RuntimeBuiltin::Number => "number".to_string(),
-        RuntimeBuiltin::PrevRandao => "prevrandao".to_string(),
-        RuntimeBuiltin::GasLimit => "gaslimit".to_string(),
-        RuntimeBuiltin::ChainId => "chainid".to_string(),
-        RuntimeBuiltin::BaseFee => "basefee".to_string(),
-        RuntimeBuiltin::SelfBalance => "selfbalance".to_string(),
-        RuntimeBuiltin::BlockHash { block } => format!("blockhash {}", format_local_id(*block)),
-        RuntimeBuiltin::BlobHash { index } => format!("blobhash {}", format_local_id(*index)),
-        RuntimeBuiltin::BlobBaseFee => "blobbasefee".to_string(),
-        RuntimeBuiltin::Gas => "gas".to_string(),
         RuntimeBuiltin::CurrentCodeRegionLen => "current_code_region_len".to_string(),
         RuntimeBuiltin::CodeRegionOffset { region } => format!("code_region_offset {region:?}"),
         RuntimeBuiltin::CodeRegionLen { region } => format!("code_region_len {region:?}"),
@@ -880,134 +805,6 @@ fn format_builtin<'db>(db: &'db dyn MirDb, builtin: &RuntimeBuiltin<'db>) -> Str
             };
             format!("{name} {}", format_local_id(*value))
         }
-        RuntimeBuiltin::Call {
-            gas,
-            addr,
-            value,
-            args_offset,
-            args_len,
-            ret_offset,
-            ret_len,
-        } => format!(
-            "call {}, {}, {}, {}, {}, {}, {}",
-            format_local_id(*gas),
-            format_local_id(*addr),
-            format_local_id(*value),
-            format_local_id(*args_offset),
-            format_local_id(*args_len),
-            format_local_id(*ret_offset),
-            format_local_id(*ret_len)
-        ),
-        RuntimeBuiltin::StaticCall {
-            gas,
-            addr,
-            args_offset,
-            args_len,
-            ret_offset,
-            ret_len,
-        } => format!(
-            "staticcall {}, {}, {}, {}, {}, {}",
-            format_local_id(*gas),
-            format_local_id(*addr),
-            format_local_id(*args_offset),
-            format_local_id(*args_len),
-            format_local_id(*ret_offset),
-            format_local_id(*ret_len)
-        ),
-        RuntimeBuiltin::DelegateCall {
-            gas,
-            addr,
-            args_offset,
-            args_len,
-            ret_offset,
-            ret_len,
-        } => format!(
-            "delegatecall {}, {}, {}, {}, {}, {}",
-            format_local_id(*gas),
-            format_local_id(*addr),
-            format_local_id(*args_offset),
-            format_local_id(*args_len),
-            format_local_id(*ret_offset),
-            format_local_id(*ret_len)
-        ),
-        RuntimeBuiltin::Create { value, offset, len } => format!(
-            "create {}, {}, {}",
-            format_local_id(*value),
-            format_local_id(*offset),
-            format_local_id(*len)
-        ),
-        RuntimeBuiltin::Create2 {
-            value,
-            offset,
-            len,
-            salt,
-        } => format!(
-            "create2 {}, {}, {}, {}",
-            format_local_id(*value),
-            format_local_id(*offset),
-            format_local_id(*len),
-            format_local_id(*salt)
-        ),
-        RuntimeBuiltin::Log0 { offset, len } => {
-            format!(
-                "log0 {}, {}",
-                format_local_id(*offset),
-                format_local_id(*len)
-            )
-        }
-        RuntimeBuiltin::Log1 {
-            offset,
-            len,
-            topic0,
-        } => format!(
-            "log1 {}, {}, {}",
-            format_local_id(*offset),
-            format_local_id(*len),
-            format_local_id(*topic0)
-        ),
-        RuntimeBuiltin::Log2 {
-            offset,
-            len,
-            topic0,
-            topic1,
-        } => format!(
-            "log2 {}, {}, {}, {}",
-            format_local_id(*offset),
-            format_local_id(*len),
-            format_local_id(*topic0),
-            format_local_id(*topic1)
-        ),
-        RuntimeBuiltin::Log3 {
-            offset,
-            len,
-            topic0,
-            topic1,
-            topic2,
-        } => format!(
-            "log3 {}, {}, {}, {}, {}",
-            format_local_id(*offset),
-            format_local_id(*len),
-            format_local_id(*topic0),
-            format_local_id(*topic1),
-            format_local_id(*topic2)
-        ),
-        RuntimeBuiltin::Log4 {
-            offset,
-            len,
-            topic0,
-            topic1,
-            topic2,
-            topic3,
-        } => format!(
-            "log4 {}, {}, {}, {}, {}, {}",
-            format_local_id(*offset),
-            format_local_id(*len),
-            format_local_id(*topic0),
-            format_local_id(*topic1),
-            format_local_id(*topic2),
-            format_local_id(*topic3)
-        ),
-        RuntimeBuiltin::CallDataSelector => "calldata_selector".to_string(),
         RuntimeBuiltin::MakeContractFieldRef { slot, class, kind } => format!(
             "make_contract_field_ref slot={slot} {} {}",
             format_class(db, class),

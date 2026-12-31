@@ -849,6 +849,27 @@ fn key_tests(tokens: &[String], keys: &[String]) -> Vec<Vec<String>> {
     tests
 }
 
+#[dir_test(dir: "$CARGO_MANIFEST_DIR/tests/fixtures/sonatina_ir_semantic", glob: "ctx_value_emits_callvalue.fe")]
+fn ctx_value_emits_callvalue(fixture: Fixture<&str>) {
+    let bytecode = with_top_mod_for_source(&fixture, |db, top_mod| {
+        fe_codegen::emit_module_sonatina_bytecode(db, top_mod, OptLevel::O1, None)
+            .expect("bytecode should emit")
+    });
+
+    // Both handlers are payable, so runtime dispatch has no payment guard.
+    let reads_value = evm_tokens(&bytecode["ReadsValue"].runtime);
+    let returns_constant = evm_tokens(&bytecode["ReturnsConstant"].runtime);
+    assert_eq!(
+        reads_value.iter().filter(|op| *op == "34").count(),
+        1,
+        "ctx.value() should emit one CALLVALUE: {reads_value:?}"
+    );
+    assert!(
+        returns_constant.iter().all(|op| op != "34"),
+        "the constant-return handler should have no CALLVALUE: {returns_constant:?}"
+    );
+}
+
 #[dir_test(dir: "$CARGO_MANIFEST_DIR/tests/fixtures/sonatina_ir_semantic", glob: "dispatch_match_twin.fe")]
 fn dispatch_match_twin(fixture: Fixture<&str>) {
     let (ir, bytecode) = with_top_mod_for_source(&fixture, |db, top_mod| {

@@ -15,7 +15,7 @@ use crate::{
                 ConstCanonEnv, ConstCanonMode, canonicalize_ty_for_mode,
                 inherent_const_body_and_impl_args, inherent_const_decl_ty,
             },
-            corelib::{resolve_core_trait, resolve_lib_func_path, resolve_lib_type_path},
+            corelib::{contract_abi_ty, resolve_core_trait, resolve_lib_func_path},
             effects::{
                 place_effect_provider_param_index_map,
                 rows::{RowExpansion, RowKey, RowPath, expand_rows},
@@ -718,18 +718,100 @@ pub fn trait_method_callee_key<'db>(
     })
 }
 
-/// The type at `path` in `core` or `std`.
-fn lib_ty<'db>(
+fn entry_abi<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
-    path: &'static str,
 ) -> Result<TyId<'db>, GeneratedCallError<'db>> {
-    resolve_lib_type_path(db, scope, path).ok_or(GeneratedCallError::MissingItem(path))
+    contract_abi_ty(db, scope).ok_or(GeneratedCallError::MissingItem(
+        "std::contracts::DefaultAbi",
+    ))
 }
 
-/// The `Decode::decode_from_bounded` a contract's init decodes its arguments
-/// with, from the init code's tail via `std::evm::CodeArgs`; `None` for an
-/// init without arguments.
+fn host_method<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    host: TyId<'db>,
+    method: &'static str,
+    args: &[TyId<'db>],
+) -> Result<SemanticInstanceKey<'db>, GeneratedCallError<'db>> {
+    let trait_ = resolve_core_trait(db, scope, &["contracts", "ContractHost"]).ok_or(
+        GeneratedCallError::MissingItem("core::contracts::ContractHost"),
+    )?;
+    let inst = TraitInstId::new_simple(db, trait_, vec![host]);
+    trait_method_callee_key(db, scope, inst, method, args)
+}
+
+pub fn contract_host_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    contract: Contract<'db>,
+) -> Result<TyId<'db>, GeneratedCallError<'db>> {
+    registered_root_providers(db, EffectParamSite::Contract(contract))
+        .first()
+        .map(|registration| registration.provider_ty)
+        .ok_or(GeneratedCallError::NoRootProvider(contract))
+}
+
+/// Ordinary Fe methods shared by typed contracts and the test runner.
+pub struct DispatchMethods<'db> {
+    pub host: TyId<'db>,
+    pub selector: SemanticInstanceKey<'db>,
+    pub abort: SemanticInstanceKey<'db>,
+}
+
+pub fn dispatch_methods<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+) -> Result<DispatchMethods<'db>, GeneratedCallError<'db>> {
+    let host = crate::analysis::ty::resolve_contract_root_effect_ty(
+        db,
+        scope,
+        PredicateListId::empty_list(db),
+    )
+    .ok_or(GeneratedCallError::MissingItem("Target::RootEffect"))?;
+    let abi = entry_abi(db, scope)?;
+    Ok(DispatchMethods {
+        host,
+        selector: host_method(db, scope, host, "try_runtime_selector", &[abi])?,
+        abort: host_method(db, scope, host, "abort", &[])?,
+    })
+}
+
+/// The check performed before any user code or input decoding.
+pub fn contract_entry_check_key<'db>(
+    db: &'db dyn HirAnalysisDb,
+    contract: Contract<'db>,
+) -> Result<SemanticInstanceKey<'db>, GeneratedCallError<'db>> {
+    host_method(
+        db,
+        contract.scope(),
+        contract_host_ty(db, contract)?,
+        "check_entry",
+        &[],
+    )
+}
+
+/// The initializer returns its optional data to the installer. Both helpers
+/// end in the same host operation, with an empty or populated byte span.
+pub fn contract_install_key<'db>(
+    db: &'db dyn HirAnalysisDb,
+    contract: Contract<'db>,
+) -> Result<SemanticInstanceKey<'db>, GeneratedCallError<'db>> {
+    let method = if contract.code_address_space_slot_count(db) == 0 {
+        "finish_init"
+    } else {
+        "finish_init_with_data"
+    };
+    host_method(
+        db,
+        contract.scope(),
+        contract_host_ty(db, contract)?,
+        method,
+        &[],
+    )
+}
+
+/// Constructor decoding is an ordinary Fe call shared by analysis and MIR.
+/// An empty parameter list needs no decoder.
 pub fn contract_init_decode_key<'db>(
     db: &'db dyn HirAnalysisDb,
     contract: Contract<'db>,
@@ -739,11 +821,14 @@ pub fn contract_init_decode_key<'db>(
         return Ok(None);
     }
     let scope = contract.scope();
-    let decode = resolve_core_trait(db, scope, &["abi", "Decode"])
-        .ok_or(GeneratedCallError::MissingItem("core::abi::Decode"))?;
-    let inst = TraitInstId::new_simple(db, decode, vec![args, lib_ty(db, scope, "std::abi::Sol")?]);
-    let input = lib_ty(db, scope, "std::evm::CodeArgs")?;
-    trait_method_callee_key(db, scope, inst, "decode_from_bounded", &[input]).map(Some)
+    host_method(
+        db,
+        scope,
+        contract_host_ty(db, contract)?,
+        "decode_init_args",
+        &[entry_abi(db, scope)?, args],
+    )
+    .map(Some)
 }
 
 /// The type a contract's recv `arm` reaches its host through: its first
@@ -764,22 +849,19 @@ pub fn recv_arm_host_ty<'db>(
         .ok_or(GeneratedCallError::NoRootProvider(contract))
 }
 
-/// The `ContractHost::return_value` a contract's recv `arm` returns its
-/// result through, which encodes it; `None` for an arm without a result.
-pub fn recv_arm_return_value_key<'db>(
+/// The host sends both empty replies and encoded values. Specialize on
+/// the declared reply type, even when the handler inferred a narrower one.
+pub fn recv_arm_return_key<'db>(
     db: &'db dyn HirAnalysisDb,
     arm: RecvArmView<'db>,
-) -> Result<Option<SemanticInstanceKey<'db>>, GeneratedCallError<'db>> {
+) -> Result<SemanticInstanceKey<'db>, GeneratedCallError<'db>> {
     let scope = arm.contract(db).scope();
-    let abi = lib_ty(db, scope, "std::abi::Sol")?;
-    let Some(ret_ty) = arm.abi_info(db, abi).ret_ty else {
-        return Ok(None);
-    };
-    let host = resolve_core_trait(db, scope, &["contracts", "ContractHost"]).ok_or(
-        GeneratedCallError::MissingItem("core::contracts::ContractHost"),
-    )?;
-    let inst = TraitInstId::new_simple(db, host, vec![recv_arm_host_ty(db, arm)?]);
-    trait_method_callee_key(db, scope, inst, "return_value", &[abi, ret_ty]).map(Some)
+    let host = recv_arm_host_ty(db, arm)?;
+    let abi = entry_abi(db, scope)?;
+    match arm.abi_info(db, abi).ret_ty {
+        Some(reply) => host_method(db, scope, host, "return_value", &[abi, reply]),
+        None => host_method(db, scope, host, "return_unit", &[]),
+    }
 }
 
 /// Ordinary receivers use the message's Decode impl. A receiver with a
@@ -789,7 +871,7 @@ pub fn recv_arm_decode_args_key<'db>(
     arm: RecvArmView<'db>,
 ) -> Result<Option<SemanticInstanceKey<'db>>, GeneratedCallError<'db>> {
     let scope = arm.contract(db).scope();
-    let abi = lib_ty(db, scope, "std::abi::Sol")?;
+    let abi = entry_abi(db, scope)?;
     let args = arm.abi_info(db, abi).args_ty;
     if args == TyId::unit(db) {
         return Ok(None);
@@ -799,7 +881,7 @@ pub fn recv_arm_decode_args_key<'db>(
     } else {
         "core::contracts::decode_runtime_args"
     };
-    recv_helper(db, scope, path, &[recv_arm_host_ty(db, arm)?, abi, args]).map(Some)
+    contract_helper(db, scope, path, &[recv_arm_host_ty(db, arm)?, abi, args]).map(Some)
 }
 
 pub struct RecvFieldDecoder<'db> {
@@ -815,7 +897,7 @@ pub fn recv_arm_field_decoders<'db>(
         return Ok(Vec::new());
     }
     let scope = arm.contract(db).scope();
-    let abi = lib_ty(db, scope, "std::abi::Sol")?;
+    let abi = entry_abi(db, scope)?;
     let input = arm
         .input_ty(db)
         .ok_or(GeneratedCallError::MissingItem("ContractHost::Input"))?;
@@ -833,16 +915,16 @@ pub fn recv_arm_field_decoders<'db>(
             } else {
                 "core::contracts::runtime_field"
             };
-            let decode = recv_helper(db, scope, path, &[abi, input, ty])?;
+            let decode = contract_helper(db, scope, path, &[abi, input, ty])?;
             let advance = (index + 1 < fields.len())
-                .then(|| recv_helper(db, scope, "core::contracts::runtime_next_field", &[ty]))
+                .then(|| contract_helper(db, scope, "core::contracts::runtime_next_field", &[ty]))
                 .transpose()?;
             Ok(RecvFieldDecoder { decode, advance })
         })
         .collect()
 }
 
-fn recv_helper<'db>(
+fn contract_helper<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     path: &'static str,

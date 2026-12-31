@@ -2155,8 +2155,10 @@ pub fn emit_test_suite_sonatina(
             "the test suite object does not have exactly one section".to_string(),
         ));
     };
-    let mir::RuntimeFunctionOwner::Synthetic(mir::RuntimeSyntheticSpec::TestSuiteRoot { dispatch }) =
-        section.entry.owner(db)
+    let mir::RuntimeFunctionOwner::Synthetic(mir::RuntimeSyntheticSpec::TestSuiteRoot {
+        dispatch,
+        ..
+    }) = section.entry.owner(db)
     else {
         return Err(LowerError::Internal(
             "the test suite section is not entered through a TestSuiteRoot".to_string(),

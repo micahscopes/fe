@@ -8,7 +8,7 @@ use hir::{
         adt_def::AdtRef,
         binder::Binder,
         corelib::{
-            RuntimeBuiltinFuncKind, resolve_lib_trait_path, resolve_sol_abi_ty,
+            RuntimeBuiltinFuncKind, contract_abi_ty, resolve_lib_trait_path,
             runtime_builtin_func_kind,
         },
         normalize::normalize_from_assumptions,
@@ -149,8 +149,8 @@ pub fn generate_contract_abi(
         });
     }
 
-    let abi_ty = resolve_sol_abi_ty(db, contract.scope(), PredicateListId::empty_list(db))
-        .ok_or_else(|| "failed to resolve `std::abi::Sol`".to_string())?;
+    let abi_ty =
+        contract_abi_ty(db, contract.scope()).ok_or("missing std::contracts::DefaultAbi")?;
     for recv in contract.recv_views(db) {
         for arm_view in recv.arms(db) {
             match recv_arm_to_abi_entry(db, arm_view, abi_ty) {
@@ -173,8 +173,7 @@ fn generate_manual_abi<'db>(
     use hir::analysis::ty::provider::{RegisteredItemSpec, resolve_registered_item_ty};
 
     let scope = surface.runtime.scope();
-    let abi = resolve_sol_abi_ty(db, scope, PredicateListId::empty_list(db))
-        .ok_or_else(|| "failed to resolve `std::abi::Sol`".to_string())?;
+    let abi = contract_abi_ty(db, scope).ok_or("missing std::contracts::DefaultAbi")?;
     let item = |item_name: &'static str| {
         resolve_registered_item_ty(
             db,

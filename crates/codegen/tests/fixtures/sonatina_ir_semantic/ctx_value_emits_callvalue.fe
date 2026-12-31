@@ -1,0 +1,20 @@
+use std::evm::Ctx
+
+msg ReadMsg {
+    #[selector = sol("read()")]
+    Read -> u256,
+}
+
+pub contract ReadsValue uses (ctx: Ctx) {
+    recv ReadMsg {
+        #[payable]
+        Read -> u256 uses ctx { ctx.value().as_wei() }
+    }
+}
+
+pub contract ReturnsConstant {
+    recv ReadMsg {
+        #[payable]
+        Read -> u256 { 0x34 }
+    }
+}

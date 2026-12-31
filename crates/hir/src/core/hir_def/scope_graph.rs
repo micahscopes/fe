@@ -20,6 +20,15 @@ use crate::{
     span::DynLazySpan,
 };
 
+/// The syntax of a generated function is transient. Keep the locations of its
+/// authored attributes separate from the interned list shared by equal items.
+#[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
+pub(crate) struct QuotedAttrSource {
+    pub file: common::file::File,
+    pub range: parser::TextRange,
+    pub keys: Vec<Option<parser::TextRange>>,
+}
+
 /// Represents a scope relation graph in a top-level module, or in a function
 /// body that is lowered on its own (see [`Body::scope_graph`]).
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
@@ -32,6 +41,8 @@ pub struct ScopeGraph<'db> {
     pub scopes: IndexMap<ScopeId<'db>, Scope<'db>>,
     /// The all unresolved uses in the graph, this is used in name resolution.
     pub unresolved_uses: IndexSet<Use<'db>>,
+    /// Attribute ordinals include doc comments, as in `NormalAttr::source_idx`.
+    pub(crate) quoted_attrs: rustc_hash::FxHashMap<(Func<'db>, usize), QuotedAttrSource>,
     /// The diagnostics reported while lowering the graph's items.
     pub lower_diagnostics: Vec<LowerDiagnostic>,
     /// Generation-specific lowering errors (e.g., nested `with (Provider)` or

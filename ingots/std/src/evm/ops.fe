@@ -1,4 +1,8 @@
-/// Low-level EVM builtins exposed as `extern` functions.
+/// Low-level EVM operations.
+///
+/// A call that can enter the contract again declares whether the nested
+/// execution may read or write its state. A terminal operation declares
+/// whether the execution commits or aborts.
 ///
 /// Most functions in this module are internal to `std`; higher-level access is
 /// provided via `std::evm::effects`. Public functions expose pure raw EVM
@@ -7,13 +11,15 @@
 /// Raw memory operations require live allocations. Numeric state operations
 /// require appropriate tracked authority or a proof of disjoint access. These
 /// unsafe primitives stay behind the standard library's checked capabilities.
+// A storage operand is a slot address. At the Fe boundary its representation
+// is the same as a word. A byte pointer belongs to a different address space.
+pub(ingot) type StorageSlot = u256
+
 extern {
     // -------------------------------------------------------------------------
     // Memory
     // -------------------------------------------------------------------------
-    pub(ingot) unsafe fn mload(_: *u8) -> u256
-    pub(ingot) unsafe fn mstore(addr: *u8, value: u256)
-    pub(ingot) unsafe fn mstore8(addr: *u8, value: u8)
+    #[target_op(evm_msize)]
     pub(ingot) fn msize() -> u256
 
     // -------------------------------------------------------------------------
@@ -22,62 +28,90 @@ extern {
     /// Copies an arbitrary word, including declared state. The caller must
     /// hold tracked shared/exclusive state authority or prove that no live
     /// mutable access conflicts. No typed place is constructed.
-    pub(ingot) unsafe fn sload(_: u256) -> u256
-    pub(ingot) unsafe fn sstore(slot: u256, value: u256)
+    #[target_op(evm_sload)]
+    pub(ingot) unsafe fn sload(_ slot: StorageSlot) -> u256
+    #[target_op(evm_sstore)]
+    pub(ingot) unsafe fn sstore(slot: StorageSlot, value: u256)
     // Trusted: `slot` must be exactly the `keccak256` output of a
     // `storage_map` preimage (`key_encoding ++ salt`), with no arithmetic after
     // hashing. The borrow checker assumes such a slot never equals a
     // compiler-allocated contract-field slot. Only the `storage_map` word
     // helpers call these.
-    pub(ingot) unsafe fn sload_hashed(_: u256) -> u256
-    pub(ingot) unsafe fn sstore_hashed(slot: u256, value: u256)
+    #[target_op(evm_sload_hashed)]
+    pub(ingot) unsafe fn sload_hashed(_ slot: StorageSlot) -> u256
+    #[target_op(evm_sstore_hashed)]
+    pub(ingot) unsafe fn sstore_hashed(slot: StorageSlot, value: u256)
 
     // -------------------------------------------------------------------------
     // Calldata / returndata
     // -------------------------------------------------------------------------
-    pub(ingot) fn calldataload(_: u256) -> u256
+    #[target_op(evm_calldataload)]
+    pub(ingot) fn calldataload(_ offset: u256) -> u256
+    #[target_op(evm_calldatacopy)]
     pub(ingot) unsafe fn calldatacopy(dest: *u8, offset: u256, len: u256)
+    #[target_op(evm_calldatasize)]
     pub(ingot) fn calldatasize() -> u256
+    #[target_op(evm_returndatacopy)]
     pub(ingot) unsafe fn returndatacopy(dest: *u8, offset: u256, len: u256)
+    #[target_op(evm_returndatasize)]
     pub(ingot) fn returndatasize() -> u256
 
     // -------------------------------------------------------------------------
     // Code / hashing
     // -------------------------------------------------------------------------
+    #[target_op(evm_codecopy)]
     pub(ingot) unsafe fn codecopy(dest: *u8, offset: u256, len: u256)
+    #[target_op(evm_codesize)]
     pub(ingot) fn codesize() -> u256
+    #[target_op(evm_extcodecopy)]
     pub(ingot) unsafe fn extcodecopy(addr: u256, dest: *u8, offset: u256, len: u256)
+    #[target_op(evm_extcodesize)]
     pub(ingot) fn extcodesize(_ addr: u256) -> u256
+    #[target_op(evm_extcodehash)]
     pub(ingot) fn extcodehash(_ addr: u256) -> u256
-    pub(ingot) unsafe fn keccak256(offset: *u8, len: u256) -> u256
-    pub fn byte(pos: u256, value: u256) -> u256
-    pub fn signextend(byte: u256, value: u256) -> u256
 
     // -------------------------------------------------------------------------
     // Environment
     // -------------------------------------------------------------------------
+    #[target_op(evm_address)]
     pub(ingot) fn address() -> u256
+    #[target_op(evm_caller)]
     pub(ingot) fn caller() -> u256
-    pub(ingot) fn callvalue() -> u256
+    #[target_op(evm_origin)]
     pub(ingot) fn origin() -> u256
+    #[target_op(evm_gasprice)]
     pub(ingot) fn gasprice() -> u256
+    #[target_op(evm_coinbase)]
     pub(ingot) fn coinbase() -> u256
+    #[target_op(evm_balance)]
     pub(ingot) fn balance(_ addr: u256) -> u256
+    #[target_op(evm_timestamp)]
     pub(ingot) fn timestamp() -> u256
+    #[target_op(evm_number)]
     pub(ingot) fn number() -> u256
+    #[target_op(evm_prevrandao)]
     pub(ingot) fn prevrandao() -> u256
+    #[target_op(evm_gaslimit)]
     pub(ingot) fn gaslimit() -> u256
+    #[target_op(evm_chainid)]
     pub(ingot) fn chainid() -> u256
+    #[target_op(evm_basefee)]
     pub(ingot) fn basefee() -> u256
+    #[target_op(evm_selfbalance)]
     pub(ingot) fn selfbalance() -> u256
-    pub(ingot) fn blockhash(_: u256) -> u256
+    #[target_op(evm_blockhash)]
+    pub(ingot) fn blockhash(_ block: u256) -> u256
+    #[target_op(evm_blobhash)]
     pub(ingot) fn blobhash(_ index: u256) -> u256
+    #[target_op(evm_blobbasefee)]
     pub(ingot) fn blobbasefee() -> u256
+    #[target_op(evm_gas)]
     pub(ingot) fn gas() -> u256
 
     // -------------------------------------------------------------------------
     // Calls / create
     // -------------------------------------------------------------------------
+    #[target_op(evm_call, reenter_write)]
     pub(ingot) unsafe fn call(
         gas: u256,
         addr: u256,
@@ -87,6 +121,7 @@ extern {
         ret_offset: *u8,
         ret_len: u256,
     ) -> u256
+    #[target_op(evm_staticcall, reenter_read)]
     pub(ingot) unsafe fn staticcall(
         gas: u256,
         addr: u256,
@@ -98,6 +133,7 @@ extern {
     /// `STATICCALL` to a precompile. Unlike `staticcall`, the borrow checker
     /// does not treat it as reading contract state, since a precompile cannot
     /// call back into the contract. `addr` must be a precompile address.
+    #[target_op(evm_staticcall_precompile, write_memory)]
     pub(ingot) unsafe fn staticcall_precompile(
         gas: u256,
         addr: u256,
@@ -106,6 +142,7 @@ extern {
         ret_offset: *u8,
         ret_len: u256,
     ) -> u256
+    #[target_op(evm_delegatecall, reenter_write)]
     pub(ingot) unsafe fn delegatecall(
         gas: u256,
         addr: u256,
@@ -114,24 +151,132 @@ extern {
         ret_offset: *u8,
         ret_len: u256,
     ) -> u256
+    #[target_op(evm_create, reenter_write)]
     pub(ingot) unsafe fn create(value: u256, offset: *u8, len: u256) -> u256
+    #[target_op(evm_create2, reenter_write)]
     pub(ingot) unsafe fn create2(value: u256, offset: *u8, len: u256, salt: u256) -> u256
 
     // -------------------------------------------------------------------------
     // Logs
     // -------------------------------------------------------------------------
+    #[target_op(evm_log0)]
     pub(ingot) unsafe fn log0(offset: *u8, len: u256)
+    #[target_op(evm_log1)]
     pub(ingot) unsafe fn log1(offset: *u8, len: u256, topic0: u256)
+    #[target_op(evm_log2)]
     pub(ingot) unsafe fn log2(offset: *u8, len: u256, topic0: u256, topic1: u256)
+    #[target_op(evm_log3)]
     pub(ingot) unsafe fn log3(offset: *u8, len: u256, topic0: u256, topic1: u256, topic2: u256)
+    #[target_op(evm_log4)]
     pub(ingot) unsafe fn log4(offset: *u8, len: u256, topic0: u256, topic1: u256, topic2: u256, topic3: u256)
 
     // -------------------------------------------------------------------------
     // Control flow
     // -------------------------------------------------------------------------
+    #[target_op(portable_revert, abort)]
     pub(ingot) unsafe fn revert(offset: *u8, len: u256) -> !
+    #[target_op(portable_revert_empty, abort)]
     pub(ingot) const fn revert_empty() -> !
+    #[target_op(evm_return_data, commit)]
     pub(ingot) unsafe fn return_data(offset: *u8, len: u256) -> !
-    pub(ingot) fn selfdestruct(_: u256) -> !
+    #[target_op(evm_selfdestruct, commit)]
+    pub(ingot) fn selfdestruct(_ beneficiary: u256) -> !
+    #[target_op(evm_stop, commit)]
     pub(ingot) fn stop() -> !
 }
+
+use core::num::{from_be, to_be}
+use core::ptr::cast
+
+// Memory is byte addressed. The caller provides 32 live bytes for a
+// word, even when the first byte is not aligned.
+#[inline(always)]
+pub(ingot) unsafe fn mload(_ addr: *u8) -> u256 {
+    from_be(*cast<u8, u256>(addr))
+}
+
+#[inline(always)]
+pub(ingot) unsafe fn mstore(addr: *u8, value: u256) {
+    *cast<u8, u256>(addr) = to_be(value)
+}
+
+#[inline(always)]
+pub(ingot) unsafe fn mstore8(addr: *u8, value: u8) {
+    *addr = value
+}
+
+#[cfg(target = "evm")]
+extern {
+    #[target_op(evm_keccak256)]
+    pub(ingot) unsafe fn keccak256(offset: *u8, len: u256) -> u256
+    #[target_op(evm_byte)]
+    pub fn byte(pos: u256, value: u256) -> u256
+    #[target_op(evm_signextend)]
+    pub fn signextend(byte: u256, value: u256) -> u256
+}
+
+mod portable {
+    use core::num::sign_extend
+
+    #[inline(always)]
+    pub(ingot) unsafe fn keccak256(offset: *u8, len: u256) -> u256 {
+        core::hash::keccak_raw(offset, len)
+    }
+
+    /// Count from the most significant byte. Positions beyond the word read zero.
+    #[inline(always)]
+    pub fn byte(pos: u256, value: u256) -> u256 {
+        if pos >= 32 {
+            return 0
+        }
+        (value >> ((31 - pos) * 8)) & 0xff
+    }
+
+    /// Count from the least significant byte. Byte 31 already spans the word.
+    #[inline(always)]
+    pub fn signextend(byte: u256, value: u256) -> u256 {
+        if byte >= 31 {
+            return value
+        }
+        let sign: u256 = 1 << (byte * 8 + 7)
+        sign_extend(word: value, sign | (sign - 1), sign)
+    }
+}
+
+#[cfg(target = "native")]
+pub use portable::{byte, signextend}
+#[cfg(target = "native")]
+pub(ingot) use portable::keccak256
+#[cfg(target = "wasm")]
+pub use portable::{byte, signextend}
+#[cfg(target = "wasm")]
+pub(ingot) use portable::keccak256
+#[cfg(target = "gpu")]
+pub use portable::{byte, signextend}
+#[cfg(target = "gpu")]
+pub(ingot) use portable::keccak256
+
+use core::meta::{Code, Generate, Item}
+use core::reflect::Reflect
+
+extern {
+    #[target_op(evm_callvalue)]
+    fn read_call_value() -> u256
+}
+
+struct CallValueBinding {}
+
+impl Generate for CallValueBinding {
+    uses E = ()
+    fn generate() -> Code<Item> uses (Reflect) {
+        quote {
+            #[inline(always)]
+            pub(ingot) fn callvalue() -> u256 {
+                read_call_value()
+            }
+        }
+    }
+}
+
+mod call_value_binding with (CallValueBinding)
+pub(ingot) use call_value_binding::callvalue

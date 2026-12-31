@@ -9,7 +9,7 @@ use crate::{
         Body, Enum, EnumVariant, ExprId, FieldDefListId, FieldParent, Func, FuncParamListId,
         FuncParamName, GenericParamListId, GenericParamOwner, Impl, ItemKind, TopLevelMod,
         TrackedItemId, TrackedItemVariant, Trait, Use, VariantDefListId, VariantKind, Visibility,
-        scope_graph::{EdgeKind, Scope, ScopeEdge, ScopeGraph, ScopeId},
+        scope_graph::{EdgeKind, QuotedAttrSource, Scope, ScopeEdge, ScopeGraph, ScopeId},
     },
 };
 
@@ -42,6 +42,15 @@ pub(super) struct ScopeGraphBuilder<'db> {
 }
 
 impl<'db> ScopeGraphBuilder<'db> {
+    pub(super) fn record_quoted_attr(
+        &mut self,
+        func: Func<'db>,
+        index: usize,
+        source: QuotedAttrSource,
+    ) {
+        self.graph.quoted_attrs.insert((func, index), source);
+    }
+
     pub(super) fn enter_top_mod(db: &'db dyn HirDb, top_mod: TopLevelMod<'db>) -> Self {
         let mut builder = Self {
             db,
@@ -534,6 +543,7 @@ struct IntermediateScopeGraph<'db> {
     nodes: PrimaryMap<NodeId, (ScopeId<'db>, Scope<'db>)>,
     edges: FxHashMap<NodeId, Vec<(NodeId, EdgeKind<'db>)>>,
     unresolved_uses: IndexSet<Use<'db>>,
+    quoted_attrs: FxHashMap<(Func<'db>, usize), QuotedAttrSource>,
 }
 
 impl<'db> IntermediateScopeGraph<'db> {
@@ -564,6 +574,7 @@ impl<'db> IntermediateScopeGraph<'db> {
             root,
             scopes,
             unresolved_uses: self.unresolved_uses,
+            quoted_attrs: self.quoted_attrs,
             lower_diagnostics,
             generation_errors,
         }

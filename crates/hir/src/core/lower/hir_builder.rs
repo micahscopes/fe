@@ -195,20 +195,20 @@ where
         self.ty_path(PathId::from_ident(self.db(), ident))
     }
 
-    pub(super) fn sol_ty(&self) -> TypeId<'db> {
-        let path = self.path_from_root(self.roots.std, &["abi", "Sol"]);
+    pub(super) fn default_abi_ty(&self) -> TypeId<'db> {
+        let path = self.path_from_root(self.roots.std, &["contracts", "DefaultAbi"]);
         self.ty_path(path)
     }
 
-    pub(super) fn sol_args(&self) -> GenericArgListId<'db> {
-        GenericArgListId::given1_type(self.db(), self.sol_ty())
+    pub(super) fn default_abi_args(&self) -> GenericArgListId<'db> {
+        GenericArgListId::given1_type(self.db(), self.default_abi_ty())
     }
 
-    pub(super) fn core_abi_trait_ref_sol(&self, name: &str) -> TraitRefId<'db> {
+    pub(super) fn default_abi_trait_ref(&self, name: &str) -> TraitRefId<'db> {
         let db = self.db();
         let path = PathId::from_ident(db, self.roots.core)
             .push_str(db, "abi")
-            .push_str_args(db, name, self.sol_args());
+            .push_str_args(db, name, self.default_abi_args());
         TraitRefId::new(db, Partial::Present(path))
     }
 
@@ -680,10 +680,10 @@ where
         self.roots
     }
 
-    pub(super) fn sol_ty(&self) -> TypeId<'db> {
+    pub(super) fn default_abi_ty(&self) -> TypeId<'db> {
         let path = PathId::from_ident(self.db(), self.roots.std)
-            .push_str(self.db(), "abi")
-            .push_str(self.db(), "Sol");
+            .push_str(self.db(), "contracts")
+            .push_str(self.db(), "DefaultAbi");
         TypeId::new(self.db(), TypeKind::Path(Partial::Present(path)))
     }
 
@@ -851,7 +851,7 @@ where
                 db,
                 vec![
                     GenericArg::Type(TypeGenericArg {
-                        ty: Partial::Present(self.sol_ty()),
+                        ty: Partial::Present(self.default_abi_ty()),
                     }),
                     GenericArg::Type(TypeGenericArg {
                         ty: Partial::Present(field_ty),
@@ -928,7 +928,7 @@ where
     ) {
         let db = self.db();
         let decode_args =
-            GenericArgListId::given_types(db, [self.sol_ty(), ty, decoder_ty, input_ty]);
+            GenericArgListId::given_types(db, [self.default_abi_ty(), ty, decoder_ty, input_ty]);
         let decode_path = PathId::from_ident(db, self.roots.core)
             .push_str(db, "abi")
             .push_str_args(db, "decode_field", decode_args);
@@ -965,7 +965,8 @@ where
         head_pos: ExprId,
     ) {
         let db = self.db();
-        let decode_args = GenericArgListId::given_types(db, [self.sol_ty(), ty, input.input_ty]);
+        let decode_args =
+            GenericArgListId::given_types(db, [self.default_abi_ty(), ty, input.input_ty]);
         let decode_path = PathId::from_ident(db, self.roots.core)
             .push_str(db, "abi")
             .push_str_args(db, decode_fn, decode_args);

@@ -383,28 +383,27 @@ fn builtin_result_class<'db>(
     builtin: &RuntimeBuiltin<'db>,
 ) -> Result<Option<RuntimeClass<'db>>, VerifyError<'db>> {
     match builtin {
-        RuntimeBuiltin::Mload { addr } => {
-            verify_address_operand(db, body, *addr, AddressSpace::Memory)?;
-            Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
+        RuntimeBuiltin::Target(inst) => {
+            use hir::analysis::ty::target_operation::Operand;
+            let op = inst.operation();
+            for (value, operand) in inst.values().into_iter().zip(op.operands()) {
+                match operand {
+                    Operand::Word => verify_word_value(body, *value)?,
+                    Operand::StorageSlot => {
+                        verify_address_operand(db, body, *value, AddressSpace::Storage)?
+                    }
+                    Operand::Bytes => {
+                        verify_address_operand(db, body, *value, AddressSpace::Memory)?
+                    }
+                }
+            }
+            Ok(op
+                .returns_word()
+                .then(|| RuntimeClass::Scalar(word_scalar_class())))
         }
         RuntimeBuiltin::Mstore { addr, value } => {
             verify_address_operand(db, body, *addr, AddressSpace::Memory)?;
             verify_word_value(body, *value)?;
-            Ok(None)
-        }
-        RuntimeBuiltin::Mstore8 { addr, value } => {
-            verify_address_operand(db, body, *addr, AddressSpace::Memory)?;
-            let RuntimeClass::Scalar(ScalarClass {
-                repr:
-                    ScalarRepr::Int {
-                        bits: 8,
-                        signed: false,
-                    },
-                ..
-            }) = runtime_value_class(body, *value)?
-            else {
-                return Err(VerifyError::InvalidExprClass(*value));
-            };
             Ok(None)
         }
         RuntimeBuiltin::Mcopy { dst, src, len } => {
@@ -427,75 +426,11 @@ fn builtin_result_class<'db>(
             verify_address_operand(db, body, *dst, AddressSpace::Memory)?;
             Ok(None)
         }
-        RuntimeBuiltin::Msize
-        | RuntimeBuiltin::CallValue
-        | RuntimeBuiltin::ReturnDataSize
-        | RuntimeBuiltin::CallDataSize
-        | RuntimeBuiltin::CodeSize
-        | RuntimeBuiltin::Address
-        | RuntimeBuiltin::Caller
-        | RuntimeBuiltin::Origin
-        | RuntimeBuiltin::GasPrice
-        | RuntimeBuiltin::CoinBase
-        | RuntimeBuiltin::Timestamp
-        | RuntimeBuiltin::Number
-        | RuntimeBuiltin::PrevRandao
-        | RuntimeBuiltin::GasLimit
-        | RuntimeBuiltin::ChainId
-        | RuntimeBuiltin::BaseFee
-        | RuntimeBuiltin::BlobBaseFee
-        | RuntimeBuiltin::SelfBalance
-        | RuntimeBuiltin::Gas => Ok(Some(RuntimeClass::Scalar(word_scalar_class()))),
-        RuntimeBuiltin::Balance { addr } => {
-            verify_word_value(body, *addr)?;
-            Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
-        }
-        RuntimeBuiltin::ExtCodeSize { addr } | RuntimeBuiltin::ExtCodeHash { addr } => {
-            verify_word_value(body, *addr)?;
-            Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
-        }
-        RuntimeBuiltin::BlobHash { index } => {
-            verify_word_value(body, *index)?;
-            Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
-        }
-        RuntimeBuiltin::Sload { slot } => {
-            verify_address_operand(db, body, *slot, AddressSpace::Storage)?;
-            Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
-        }
-        RuntimeBuiltin::Sstore { slot, value } => {
-            verify_address_operand(db, body, *slot, AddressSpace::Storage)?;
-            verify_word_value(body, *value)?;
-            Ok(None)
-        }
         RuntimeBuiltin::ZeroState { space, slot, len } => {
             if !matches!(space, AddressSpace::Storage | AddressSpace::Transient) {
                 return Err(VerifyError::InvalidExprClass(*slot));
             }
             verify_address_operand(db, body, *slot, *space)?;
-            verify_word_value(body, *len)?;
-            Ok(None)
-        }
-        RuntimeBuiltin::CallDataLoad { offset } => {
-            verify_word_value(body, *offset)?;
-            Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
-        }
-        RuntimeBuiltin::ReturnDataCopy { dst, offset, len }
-        | RuntimeBuiltin::CallDataCopy { dst, offset, len }
-        | RuntimeBuiltin::CodeCopy { dst, offset, len } => {
-            verify_address_operand(db, body, *dst, AddressSpace::Memory)?;
-            verify_word_value(body, *offset)?;
-            verify_word_value(body, *len)?;
-            Ok(None)
-        }
-        RuntimeBuiltin::ExtCodeCopy {
-            addr,
-            dst,
-            offset,
-            len,
-        } => {
-            verify_word_value(body, *addr)?;
-            verify_address_operand(db, body, *dst, AddressSpace::Memory)?;
-            verify_word_value(body, *offset)?;
             verify_word_value(body, *len)?;
             Ok(None)
         }
@@ -537,16 +472,6 @@ fn builtin_result_class<'db>(
             class @ RuntimeClass::Scalar(_) => Ok(Some(class.clone())),
             _ => Err(VerifyError::InvalidExprClass(*value)),
         },
-        RuntimeBuiltin::Byte { pos, value } => {
-            verify_word_value(body, *pos)?;
-            verify_word_value(body, *value)?;
-            Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
-        }
-        RuntimeBuiltin::SignExtend { byte, value } => {
-            verify_word_value(body, *byte)?;
-            verify_word_value(body, *value)?;
-            Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
-        }
         RuntimeBuiltin::IntrinsicArith {
             lhs, rhs, class, ..
         } => {
@@ -576,10 +501,6 @@ fn builtin_result_class<'db>(
                 }
                 _ => expected,
             }))
-        }
-        RuntimeBuiltin::BlockHash { block } => {
-            verify_word_value(body, *block)?;
-            Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
         }
         RuntimeBuiltin::CurrentCodeRegionLen => Ok(Some(RuntimeClass::Scalar(word_scalar_class()))),
         RuntimeBuiltin::CodeRegionOffset { region } | RuntimeBuiltin::CodeRegionLen { region } => {
@@ -624,130 +545,6 @@ fn builtin_result_class<'db>(
                 AddressSpace::Memory,
             ))))
         }
-        RuntimeBuiltin::Call {
-            gas,
-            addr,
-            value,
-            args_offset,
-            args_len,
-            ret_offset,
-            ret_len,
-        } => {
-            verify_word_value(body, *gas)?;
-            verify_word_value(body, *addr)?;
-            verify_word_value(body, *value)?;
-            verify_address_operand(db, body, *args_offset, AddressSpace::Memory)?;
-            verify_word_value(body, *args_len)?;
-            verify_address_operand(db, body, *ret_offset, AddressSpace::Memory)?;
-            verify_word_value(body, *ret_len)?;
-            Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
-        }
-        RuntimeBuiltin::StaticCall {
-            gas,
-            addr,
-            args_offset,
-            args_len,
-            ret_offset,
-            ret_len,
-        }
-        | RuntimeBuiltin::DelegateCall {
-            gas,
-            addr,
-            args_offset,
-            args_len,
-            ret_offset,
-            ret_len,
-        } => {
-            verify_word_value(body, *gas)?;
-            verify_word_value(body, *addr)?;
-            verify_address_operand(db, body, *args_offset, AddressSpace::Memory)?;
-            verify_word_value(body, *args_len)?;
-            verify_address_operand(db, body, *ret_offset, AddressSpace::Memory)?;
-            verify_word_value(body, *ret_len)?;
-            Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
-        }
-        RuntimeBuiltin::Create { value, offset, len } => {
-            verify_word_value(body, *value)?;
-            verify_address_operand(db, body, *offset, AddressSpace::Memory)?;
-            verify_word_value(body, *len)?;
-            Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
-        }
-        RuntimeBuiltin::Create2 {
-            value,
-            offset,
-            len,
-            salt,
-        } => {
-            verify_word_value(body, *value)?;
-            verify_address_operand(db, body, *offset, AddressSpace::Memory)?;
-            verify_word_value(body, *len)?;
-            verify_word_value(body, *salt)?;
-            Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
-        }
-        RuntimeBuiltin::Log0 { offset, len } => {
-            verify_address_operand(db, body, *offset, AddressSpace::Memory)?;
-            verify_word_value(body, *len)?;
-            Ok(None)
-        }
-        RuntimeBuiltin::Log1 {
-            offset,
-            len,
-            topic0,
-        } => {
-            verify_address_operand(db, body, *offset, AddressSpace::Memory)?;
-            verify_word_value(body, *len)?;
-            verify_word_value(body, *topic0)?;
-            Ok(None)
-        }
-        RuntimeBuiltin::Log2 {
-            offset,
-            len,
-            topic0,
-            topic1,
-        } => {
-            verify_address_operand(db, body, *offset, AddressSpace::Memory)?;
-            verify_word_value(body, *len)?;
-            verify_word_value(body, *topic0)?;
-            verify_word_value(body, *topic1)?;
-            Ok(None)
-        }
-        RuntimeBuiltin::Log3 {
-            offset,
-            len,
-            topic0,
-            topic1,
-            topic2,
-        } => {
-            verify_address_operand(db, body, *offset, AddressSpace::Memory)?;
-            verify_word_value(body, *len)?;
-            verify_word_value(body, *topic0)?;
-            verify_word_value(body, *topic1)?;
-            verify_word_value(body, *topic2)?;
-            Ok(None)
-        }
-        RuntimeBuiltin::Log4 {
-            offset,
-            len,
-            topic0,
-            topic1,
-            topic2,
-            topic3,
-        } => {
-            verify_address_operand(db, body, *offset, AddressSpace::Memory)?;
-            verify_word_value(body, *len)?;
-            verify_word_value(body, *topic0)?;
-            verify_word_value(body, *topic1)?;
-            verify_word_value(body, *topic2)?;
-            verify_word_value(body, *topic3)?;
-            Ok(None)
-        }
-        RuntimeBuiltin::CallDataSelector => Ok(Some(RuntimeClass::Scalar(ScalarClass {
-            repr: ScalarRepr::Int {
-                bits: 32,
-                signed: false,
-            },
-            role: ScalarRole::Plain,
-        }))),
         RuntimeBuiltin::MakeContractFieldRef { class, kind, .. } => {
             if let RuntimeClass::Ref {
                 kind: actual_kind,

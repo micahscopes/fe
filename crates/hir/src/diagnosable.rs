@@ -3133,6 +3133,9 @@ impl<'db> Diagnosable<'db> for Func<'db> {
         out.extend(self.diags_export(db));
         out.extend(self.diags_native_signature(db));
         out.extend(self.diags_variadic(db));
+        if let Some(diagnostic) = ty::target_operation::declaration_diagnostic(db, self) {
+            out.push(diagnostic.into());
+        }
         out.extend(self.diags_view_types(db));
         out.extend(self.diags_state_only_types(db));
         out.extend(self.diags_root_effect_types(db));

@@ -288,6 +288,24 @@ pub(super) fn has_named_attr(attrs: Option<ast::AttrList>, name: &str) -> bool {
     attrs.is_some_and(|attrs| attrs.normal_attrs_named(name).next().is_some())
 }
 
+// The reserved root also covers qualified and generic spellings. An
+// identifier splice names the same attribute as its literal spelling.
+fn matches_attr_name(ctxt: Option<&FileLowerCtxt<'_>>, attr: &ast::NormalAttr, name: &str) -> bool {
+    if name != TARGET_OP_ATTR {
+        return attr.is_named(name);
+    }
+    let Some(root) = attr.path().and_then(|path| path.segments().next()) else {
+        return false;
+    };
+    if let Some(ast::PathSegmentKind::Ident(ident)) = root.kind() {
+        return ident.text() == name;
+    }
+    matches!(
+        root.name_hole().and_then(|hole| ctxt?.lookup_quote_hole(hole.syntax().text_range())),
+        Some(common::generation::FrozenHoleValue::Ident(ident)) if ident.spelling == name
+    )
+}
+
 pub(super) fn named_attr_specs(
     ctxt: Option<&FileLowerCtxt<'_>>,
     attrs: Option<ast::AttrList>,
@@ -297,7 +315,7 @@ pub(super) fn named_attr_specs(
         .into_iter()
         .flatten()
         .filter_map(|attr| match attr.kind() {
-            ast::AttrKind::Normal(normal_attr) if normal_attr.is_named(name) => {
+            ast::AttrKind::Normal(normal_attr) if matches_attr_name(ctxt, &normal_attr, name) => {
                 Some(AstAttrSpec::lower_ast(ctxt, normal_attr))
             }
             ast::AttrKind::Normal(_) | ast::AttrKind::DocComment(_) => None,
@@ -519,13 +537,16 @@ pub(super) fn validate_unknown_attrs_in_restricted_context<'db>(
         let ast::AttrKind::Normal(normal_attr) = attr.kind() else {
             continue;
         };
+        if allowed_names
+            .iter()
+            .any(|name| matches_attr_name(Some(ctxt), &normal_attr, name))
+        {
+            continue;
+        }
         let attr_name = normal_attr
             .path()
             .map(|path| path.text().to_string())
             .unwrap_or_default();
-        if allowed_names.contains(&attr_name.as_str()) {
-            continue;
-        }
         report_attr_misuse(
             ctxt,
             attr.syntax().text_range(),
@@ -567,6 +588,35 @@ fn report_attr_misuse<'db>(
         target: target.kind,
         item_name: target.name,
     });
+}
+
+pub(super) fn record_quoted_attrs<'db>(
+    ctxt: &mut FileLowerCtxt<'db>,
+    func: crate::hir_def::Func<'db>,
+    attrs: Option<ast::AttrList>,
+) {
+    use crate::hir_def::scope_graph::QuotedAttrSource;
+
+    if ctxt.active_quote_origin().is_none() {
+        return;
+    }
+    for (index, attr) in attrs.into_iter().flatten().enumerate() {
+        let ast::AttrKind::Normal(attr) = attr.kind() else {
+            continue;
+        };
+        let (file, range) = ctxt.source_location(attr.syntax().text_range());
+        let keys = attr
+            .args()
+            .into_iter()
+            .flatten()
+            .map(|arg| {
+                arg.key()
+                    .map(|key| ctxt.source_location(key.syntax().text_range()).1)
+            })
+            .collect();
+        ctxt.builder
+            .record_quoted_attr(func, index, QuotedAttrSource { file, range, keys });
+    }
 }
 
 pub(super) fn lower_attrs_without_named<'db>(

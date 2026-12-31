@@ -21,12 +21,13 @@ pub use diagnostics::{
 };
 pub(crate) use instance::{CallSiteProviderRefinement, RefinedInput};
 pub use instance::{
-    EffectProviderSubst, GeneratedCallError, GenericSubst, ImplEnv, InstantiatedEffectEnv,
-    RootSemanticInstanceError, SemanticEffectEnvInstantiationError, SemanticInstance,
-    SemanticInstanceKey, TypedBodyTemplate, contract_init_decode_key, core_method_callee_key,
-    generated_callee_key, identity_semantic_instance_key, instantiate_typed_body,
+    DispatchMethods, EffectProviderSubst, GeneratedCallError, GenericSubst, ImplEnv,
+    InstantiatedEffectEnv, RootSemanticInstanceError, SemanticEffectEnvInstantiationError,
+    SemanticInstance, SemanticInstanceKey, TypedBodyTemplate, contract_entry_check_key,
+    contract_host_ty, contract_init_decode_key, contract_install_key, core_method_callee_key,
+    dispatch_methods, generated_callee_key, identity_semantic_instance_key, instantiate_typed_body,
     instantiated_effect_env, panic_payload_revert_key, recv_arm_decode_args_key,
-    recv_arm_field_decoders, recv_arm_host_ty, recv_arm_return_value_key,
+    recv_arm_field_decoders, recv_arm_host_ty, recv_arm_return_key,
     resolved_provider_binding_for_instance_effect, root_semantic_instance_key,
     trait_method_callee_key, typed_body_template, validate_instantiated_effect_env_key,
 };

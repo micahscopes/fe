@@ -1,15 +1,24 @@
-use hir::hir_def::expr::{BinOp, CompBinOp};
+use hir::{
+    analysis::semantic::{
+        FieldIndex, contract_entry_check_key, contract_install_key, dispatch_methods,
+    },
+    hir_def::{Contract, scope_graph::ScopeId},
+};
 use rustc_hash::FxHashSet;
 
-use crate::runtime::package::guard_value_at_dispatch;
+use crate::runtime::{
+    RuntimeBuiltin,
+    lower::type_info::memory_int_const,
+    package::shared_entry_check,
+    synthetic::{present_variant, uint_scalar},
+};
 use crate::{
     db::MirDb,
     instance::{RuntimeInstance, runtime::runtime_body_with_lane_holds},
     runtime::{
-        ConstScalar, DispatchArm, DispatchDefault, RBlock, RBlockId, RExpr, RLocalId, RStmt,
-        RTerminator, ResolvedCodeRegion, RuntimeBuiltin, RuntimeCodeRegion, RuntimeFunctionOwner,
-        RuntimeInputPlan, RuntimeLinkage, RuntimeObject, RuntimePackage, RuntimeProgramView,
-        RuntimeReturnPlan, RuntimeSyntheticSpec,
+        ConstScalar, DispatchArm, DispatchDefault, RBlock, RBlockId, RExpr, RStmt, RTerminator,
+        ResolvedCodeRegion, RuntimeCodeRegion, RuntimeFunctionOwner, RuntimeInputPlan,
+        RuntimeLinkage, RuntimeObject, RuntimePackage, RuntimeProgramView, RuntimeSyntheticSpec,
         code_region::{code_region_runtime_entry, code_region_section_name, code_region_symbol},
     },
     verify::{VerifyError, storage_layout::verify_contract_storage_seam, verify_runtime_body},
@@ -129,10 +138,10 @@ fn verify_code_region_refs<'db>(
                 continue;
             };
             match expr {
-                RExpr::Builtin(crate::runtime::RuntimeBuiltin::CurrentCodeRegionLen) => {}
+                RExpr::Builtin(RuntimeBuiltin::CurrentCodeRegionLen) => {}
                 RExpr::Builtin(
-                    crate::runtime::RuntimeBuiltin::CodeRegionOffset { region }
-                    | crate::runtime::RuntimeBuiltin::CodeRegionLen { region },
+                    RuntimeBuiltin::CodeRegionOffset { region }
+                    | RuntimeBuiltin::CodeRegionLen { region },
                 ) if view.code_region(*region).is_none() => {
                     return Err(VerifyError::InvalidCodeRegion(*region));
                 }
@@ -155,21 +164,89 @@ fn verify_synthetic_function<'db>(
                 contract,
                 dispatch,
                 default,
-            } => verify_dispatch_root(
-                body,
-                &dispatch,
-                default,
-                guard_value_at_dispatch(db, contract),
-            ),
-            RuntimeSyntheticSpec::TestSuiteRoot { dispatch } => {
-                verify_dispatch_root(body, &dispatch, DispatchDefault::RevertEmpty, false)
-            }
-            RuntimeSyntheticSpec::ContractInitRoot { .. } => verify_has_terminator(body, |term| {
-                matches!(
-                    term,
-                    RTerminator::ReturnData { .. } | RTerminator::ReturnCode { .. }
+            } => {
+                let shared = shared_entry_check(db, contract);
+                if !valid_entry_check(db, body, contract, shared) {
+                    return Err(VerifyError::InvalidReturnClass);
+                }
+                verify_dispatch_root(
+                    db,
+                    contract.scope(),
+                    body,
+                    shared.is_some(),
+                    &dispatch,
+                    default,
                 )
-            }),
+            }
+            RuntimeSyntheticSpec::TestSuiteRoot { top_mod, dispatch } => verify_dispatch_root(
+                db,
+                top_mod.scope(),
+                body,
+                false,
+                &dispatch,
+                DispatchDefault::Abort,
+            ),
+            RuntimeSyntheticSpec::ContractInitRoot {
+                contract,
+                init_abi,
+                runtime_region,
+            } => {
+                let [block] = body.blocks.as_slice() else {
+                    return Err(VerifyError::InvalidReturnClass);
+                };
+                let [
+                    RStmt::Assign {
+                        dst: data,
+                        expr: RExpr::Call { callee, args },
+                    },
+                    start,
+                    length,
+                    suffix @ ..,
+                ] = block.stmts.as_slice()
+                else {
+                    return Err(VerifyError::InvalidReturnClass);
+                };
+                if *callee != init_abi || !args.is_empty() {
+                    return Err(VerifyError::InvalidReturnClass);
+                }
+                let RTerminator::TerminalCall { callee, args } = &block.terminator else {
+                    return Err(VerifyError::InvalidReturnClass);
+                };
+                let [offset, len, tail @ ..] = args.as_ref() else {
+                    return Err(VerifyError::InvalidReturnClass);
+                };
+                // All three lengths and offsets can have the same machine
+                // type. Check their sources and order, including the region.
+                let expected = contract_install_key(db, contract)
+                    .map_err(|_| VerifyError::InvalidReturnClass)?;
+                let region = runtime_region;
+                let binding = |dst, op| RStmt::Assign {
+                    dst,
+                    expr: RExpr::Builtin(op),
+                };
+                if callee.key(db).semantic(db).map(|f| f.key(db)) != Some(expected)
+                    || *start != binding(*offset, RuntimeBuiltin::CodeRegionOffset { region })
+                    || *length != binding(*len, RuntimeBuiltin::CodeRegionLen { region })
+                {
+                    return Err(VerifyError::InvalidReturnClass);
+                }
+                match (contract.code_address_space_byte_len(db), suffix, tail) {
+                    (0, [], []) => Ok(()),
+                    (
+                        n,
+                        [
+                            RStmt::Assign {
+                                dst,
+                                expr: RExpr::ConstScalar(size),
+                            },
+                        ],
+                        [buf, len],
+                    ) if n > 0 && data == buf && dst == len && *size == memory_int_const(db, n) => {
+                        Ok(())
+                    }
+                    _ => Err(VerifyError::InvalidReturnClass),
+                }
+            }
             RuntimeSyntheticSpec::ContractRecvAbi { plan } => {
                 // The payment guard precedes every decoder. Inlining a borrowed
                 // field projection can introduce branches before and after the
@@ -186,18 +263,15 @@ fn verify_synthetic_function<'db>(
                         })
                         .count()
                 };
-                let Some(entry) = body.blocks.first() else {
+                let expected = match shared_entry_check(db, plan.contract) {
+                    Some(flag) if flag == plan.payable => None,
+                    Some(_) => return Err(VerifyError::InvalidRecvAbiWrapper),
+                    None => Some(plan.payable),
+                };
+                if !valid_entry_check(db, body, plan.contract, expected) {
                     return Err(VerifyError::InvalidRecvAbiWrapper);
-                };
-                let start = if plan.payable || guard_value_at_dispatch(db, plan.contract) {
-                    // A payable or already guarded wrapper enters the decoder directly.
-                    if matches!(entry.terminator, RTerminator::Branch { .. }) {
-                        return Err(VerifyError::InvalidRecvAbiWrapper);
-                    }
-                    RBlockId::from_u32(0)
-                } else {
-                    payment_guard_continuation(body).ok_or(VerifyError::InvalidRecvAbiWrapper)?
-                };
+                }
+                let start = RBlockId::from_u32(0);
                 // A projection may reject its input through a diverging call
                 // (e.g. Sol::decode_error). Only accept terminal callees
                 // actually present in an inlined decoder, never an arbitrary
@@ -249,28 +323,20 @@ fn verify_synthetic_function<'db>(
                         work.extend(successors.into_iter().map(|&next| (next, called)));
                         continue;
                     }
-                    let returns = match (&plan.ret, &block.terminator) {
-                        (
-                            _,
-                            RTerminator::RevertEmpty
-                            | RTerminator::Revert { .. }
-                            | RTerminator::Trap(_)
-                            | RTerminator::Panic { .. },
-                        ) => continue,
-                        (_, RTerminator::TerminalCall { callee, .. })
+                    let returns = match &block.terminator {
+                        RTerminator::RevertEmpty
+                        | RTerminator::Revert { .. }
+                        | RTerminator::Trap(_)
+                        | RTerminator::Panic { .. } => continue,
+                        RTerminator::TerminalCall { callee, .. }
                             if semantic(*callee)
                                 .is_some_and(|exit| decoder_exits.contains(&exit)) =>
                         {
                             continue;
                         }
-                        (RuntimeReturnPlan::Unit, RTerminator::ReturnData { len, .. }) => is_zero(
-                            last_assignment(&block.stmts, *len)
-                                .or_else(|| last_assignment(&entry.stmts, *len)),
-                        ),
-                        (
-                            RuntimeReturnPlan::Value { return_value, .. },
-                            RTerminator::TerminalCall { callee, .. },
-                        ) => semantic(*callee) == semantic(*return_value),
+                        RTerminator::TerminalCall { callee, .. } => {
+                            semantic(*callee) == semantic(plan.ret.callee)
+                        }
                         _ => false,
                     };
                     if !called || !returns {
@@ -282,106 +348,165 @@ fn verify_synthetic_function<'db>(
                     .then_some(())
                     .ok_or(VerifyError::InvalidRecvAbiWrapper)
             }
+            RuntimeSyntheticSpec::ContractInitAbi { plan } => {
+                valid_entry_check(db, body, plan.contract, Some(plan.payable))
+                    .then_some(())
+                    .ok_or(VerifyError::InvalidReturnClass)
+            }
             RuntimeSyntheticSpec::MainRoot { .. }
             | RuntimeSyntheticSpec::TestRoot { .. }
             | RuntimeSyntheticSpec::ExportRoot { .. }
-            | RuntimeSyntheticSpec::ManualContractRoot { .. }
-            | RuntimeSyntheticSpec::ContractInitAbi { .. } => Ok(()),
+            | RuntimeSyntheticSpec::ManualContractRoot { .. } => Ok(()),
         },
     }
 }
 
-fn is_zero(def: Option<(usize, &RExpr<'_>)>) -> bool {
-    matches!(def, Some((_, RExpr::ConstScalar(ConstScalar::Int { words, .. }))) if words.iter().all(|byte| *byte == 0))
+/// The host is zero-sized. Only the declared flag may precede the call to
+/// its entry policy. Check the selected semantic method, not its spelling.
+fn valid_entry_check<'db>(
+    db: &'db dyn MirDb,
+    body: &crate::runtime::RuntimeBody<'db>,
+    contract: Contract<'db>,
+    expected: Option<bool>,
+) -> bool {
+    let Ok(key) = contract_entry_check_key(db, contract) else {
+        return false;
+    };
+    let checks = |stmt: &RStmt<'db>| {
+        matches!(stmt, RStmt::Assign { expr: RExpr::Call { callee, .. }, .. }
+            if callee.key(db).semantic(db).is_some_and(|f| f.key(db) == key))
+    };
+    let count = body
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter(|s| checks(s))
+        .count();
+    let Some(payable) = expected else {
+        return count == 0;
+    };
+    let Some(entry) = body.blocks.first() else {
+        return false;
+    };
+    let [
+        RStmt::Assign {
+            dst: flag,
+            expr: RExpr::ConstScalar(ConstScalar::Bool(value)),
+        },
+        call @ RStmt::Assign {
+            expr: RExpr::Call { args, .. },
+            ..
+        },
+        ..,
+    ] = entry.stmts.as_slice()
+    else {
+        return false;
+    };
+    count == 1 && checks(call) && *value == payable && args.as_ref() == [*flag]
 }
 
-fn payment_guard_continuation(body: &crate::runtime::RuntimeBody<'_>) -> Option<RBlockId> {
-    let entry = body.blocks.first()?;
+/// Verify that the selected host reads the key, only a present key reaches
+/// the switch, and both ways to miss reach the same fallback.
+fn verify_dispatch_root<'db>(
+    db: &'db dyn MirDb,
+    scope: ScopeId<'db>,
+    body: &crate::runtime::RuntimeBody<'db>,
+    checked_entry: bool,
+    dispatch: &[DispatchArm<'db>],
+    default: DispatchDefault<'db>,
+) -> Result<(), VerifyError<'db>> {
+    let invalid = || VerifyError::InvalidReturnClass;
+    let methods = dispatch_methods(db, scope).map_err(|_| invalid())?;
+    let entry = body.blocks.first().ok_or_else(invalid)?;
+    let [
+        RStmt::Assign {
+            dst: value,
+            expr: RExpr::Call { callee, args },
+        },
+        RStmt::Assign {
+            dst: present,
+            expr:
+                RExpr::EnumIsVariant {
+                    value: tested,
+                    variant,
+                },
+        },
+    ] = entry
+        .stmts
+        .get(if checked_entry { 2.. } else { 0.. })
+        .ok_or_else(invalid)?
+    else {
+        return Err(invalid());
+    };
     let RTerminator::Branch {
         cond,
         then_bb,
         else_bb,
     } = entry.terminator
     else {
-        return None;
+        return Err(invalid());
     };
-    let guarded = match last_assignment(&entry.stmts, cond) {
-        Some((
-            idx,
-            RExpr::Binary {
-                op: BinOp::Comp(CompBinOp::NotEq),
-                lhs,
-                rhs,
-            },
-        )) => {
-            matches!(
-                last_assignment(&entry.stmts[..idx], *lhs),
-                Some((_, RExpr::Builtin(RuntimeBuiltin::CallValue)))
-            ) && is_zero(last_assignment(&entry.stmts[..idx], *rhs))
-        }
-        _ => false,
-    };
-    let reverts = body.block(then_bb).is_some_and(|block| {
-        block.stmts.is_empty() && block.terminator == RTerminator::RevertEmpty
-    });
-    // Only the zero, CALLVALUE and comparison may run before rejection.
-    if !guarded || !reverts || entry.stmts.len() != 3 {
-        return None;
+    if callee.key(db).semantic(db).map(|f| f.key(db)) != Some(methods.selector)
+        || !args.is_empty()
+        || tested != value
+        || cond != *present
+        || body
+            .local(*value)
+            .and_then(|local| present_variant(db, local))
+            != Some(*variant)
+    {
+        return Err(invalid());
     }
-
-    Some(else_bb)
-}
-
-/// Checks that `body` runs the wrapper of `dispatch` that the calldata
-/// selector names, and `default` for any other calldata.
-fn verify_dispatch_root<'db>(
-    body: &crate::runtime::RuntimeBody<'db>,
-    dispatch: &[DispatchArm<'db>],
-    default: DispatchDefault<'db>,
-    guard_value: bool,
-) -> Result<(), VerifyError<'db>> {
-    let start = if guard_value {
-        payment_guard_continuation(body).ok_or(VerifyError::InvalidReturnClass)?
-    } else {
-        RBlockId::from_u32(0)
+    let branch = body
+        .block(then_bb)
+        .ok_or(VerifyError::MissingRuntimeBlock(then_bb))?;
+    let [
+        RStmt::EnumAssertVariant {
+            value: proved,
+            variant: proof,
+        },
+        RStmt::Assign {
+            dst: key,
+            expr:
+                RExpr::EnumExtract {
+                    value: source,
+                    variant: extracted,
+                    field: FieldIndex(0),
+                },
+        },
+    ] = branch.stmts.as_slice()
+    else {
+        return Err(invalid());
     };
-    let Some(entry) = body.block(start) else {
-        return Err(VerifyError::InvalidReturnClass);
+    let RTerminator::SwitchScalar {
+        discr,
+        cases,
+        default: default_bb,
+    } = &branch.terminator
+    else {
+        return Err(invalid());
     };
-    let (cases, default_bb) = match &entry.terminator {
-        RTerminator::SwitchScalar { cases, default, .. } => (cases, default),
-        RTerminator::Branch {
-            then_bb, else_bb, ..
-        } => {
-            let Some(selector_block) = body.block(*else_bb) else {
-                return Err(VerifyError::MissingRuntimeBlock(*else_bb));
-            };
-            let RTerminator::SwitchScalar {
-                cases,
-                default: default_bb,
-                ..
-            } = &selector_block.terminator
-            else {
-                return Err(VerifyError::InvalidReturnClass);
-            };
-            if then_bb != default_bb {
-                return Err(VerifyError::InvalidReturnClass);
-            }
-            (cases, default_bb)
-        }
-        _ => return Err(VerifyError::InvalidReturnClass),
-    };
-    if cases.len() != dispatch.len() {
-        return Err(VerifyError::InvalidReturnClass);
+    if proved != value
+        || proof != variant
+        || source != value
+        || extracted != variant
+        || key != discr
+        || else_bb != *default_bb
+        || cases.len() != dispatch.len()
+    {
+        return Err(invalid());
     }
-    for ((_, block), arm) in cases.iter().zip(dispatch.iter()) {
+    for ((selector, block), arm) in cases.iter().zip(dispatch.iter()) {
+        if *selector != uint_scalar(32, arm.selector.into()) {
+            return Err(VerifyError::InvalidReturnClass);
+        }
         let Some(target) = body.block(*block) else {
             return Err(VerifyError::MissingRuntimeBlock(*block));
         };
         let RTerminator::TerminalCall { callee, args } = &target.terminator else {
             return Err(VerifyError::InvalidReturnClass);
         };
-        if *callee != arm.wrapper || !args.is_empty() {
+        if !target.stmts.is_empty() || *callee != arm.wrapper || !args.is_empty() {
             return Err(VerifyError::InvalidReturnClass);
         }
     }
@@ -389,39 +514,18 @@ fn verify_dispatch_root<'db>(
     let Some(default_target) = body.block(*default_bb) else {
         return Err(VerifyError::MissingRuntimeBlock(*default_bb));
     };
+    if !default_target.stmts.is_empty() {
+        return Err(invalid());
+    }
     match (default, &default_target.terminator) {
-        (DispatchDefault::RevertEmpty, RTerminator::RevertEmpty) => {}
+        (DispatchDefault::Abort, RTerminator::TerminalCall { callee, args })
+            if callee.key(db).semantic(db).map(|f| f.key(db)) == Some(methods.abort)
+                && args.is_empty() => {}
         (DispatchDefault::Call { wrapper }, RTerminator::TerminalCall { callee, args })
             if *callee == wrapper && args.is_empty() => {}
         _ => return Err(VerifyError::InvalidReturnClass),
     }
     Ok(())
-}
-
-/// The latest assignment to `local` in `stmts`, with its statement index.
-fn last_assignment<'a, 'db>(
-    stmts: &'a [RStmt<'db>],
-    local: RLocalId,
-) -> Option<(usize, &'a RExpr<'db>)> {
-    stmts
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(idx, stmt)| match stmt {
-            RStmt::Assign { dst, expr } if *dst == local => Some((idx, expr)),
-            _ => None,
-        })
-}
-
-fn verify_has_terminator<'db>(
-    body: &crate::runtime::RuntimeBody<'db>,
-    pred: impl Fn(&RTerminator<'db>) -> bool,
-) -> Result<(), VerifyError<'db>> {
-    if body.blocks.iter().any(|block| pred(&block.terminator)) {
-        Ok(())
-    } else {
-        Err(VerifyError::InvalidReturnClass)
-    }
 }
 
 fn verify_object<'db>(
@@ -535,10 +639,9 @@ fn resolve_package_object<'db>(
 mod tests {
     use super::*;
     use crate::runtime::{
-        ContractRecvAbiPlan, RuntimeBody, synthetic::lower_synthetic_runtime_body,
+        ContractRecvAbiPlan, RLocalId, RuntimeBody, synthetic::lower_synthetic_runtime_body,
     };
     use common::InputDb;
-    use cranelift_entity::EntityRef;
     use driver::DriverDataBase;
     use url::Url;
 
@@ -662,10 +765,7 @@ pub contract C {
             .instance(&db);
         let helpers: Vec<_> = wrappers
             .iter()
-            .filter_map(|(_, plan, _)| match plan.ret {
-                RuntimeReturnPlan::Value { return_value, .. } => Some(return_value),
-                RuntimeReturnPlan::Unit => None,
-            })
+            .filter_map(|(_, plan, _)| plan.ret.ty.map(|_| plan.ret.callee))
             .collect();
         let (mut units, mut values) = (false, false);
         for (owner, plan, original) in &wrappers {
@@ -676,13 +776,10 @@ pub contract C {
             let exit = original
                 .blocks
                 .iter()
-                .position(|block| match (&plan.ret, &block.terminator) {
-                    (RuntimeReturnPlan::Unit, RTerminator::ReturnData { .. }) => true,
-                    (
-                        RuntimeReturnPlan::Value { return_value, .. },
-                        RTerminator::TerminalCall { callee, .. },
-                    ) => return_value.key(&db).semantic(&db) == callee.key(&db).semantic(&db),
-                    _ => false,
+                .position(|block| {
+                    matches!(&block.terminator,
+                    RTerminator::TerminalCall { callee, .. }
+                    if plan.ret.callee.key(&db).semantic(&db) == callee.key(&db).semantic(&db))
                 })
                 .unwrap();
             let mut wrong = vec![
@@ -691,8 +788,8 @@ pub contract C {
                 RTerminator::RevertEmpty,
                 RTerminator::Goto(RBlockId::from_u32(exit as u32)),
             ];
-            match (&plan.ret, &original.blocks[exit].terminator) {
-                (RuntimeReturnPlan::Unit, RTerminator::ReturnData { offset, len }) => {
+            match (plan.ret.ty, &original.blocks[exit].terminator) {
+                (None, RTerminator::TerminalCall { .. }) => {
                     units = true;
                     wrong.extend(helpers.iter().map(|&callee| RTerminator::TerminalCall {
                         callee,
@@ -701,18 +798,22 @@ pub contract C {
                     // A structurally valid non-empty return reveals memory
                     // instead of the unit arm's empty return data.
                     let mut body = original.clone();
+                    use crate::runtime::{
+                        RLocal, RuntimeCarrier, RuntimeClass, RuntimeLocalRoot,
+                        synthetic::word_scalar_class,
+                    };
                     let size = RLocalId::from_u32(body.locals.len() as u32);
-                    body.locals.push(body.locals[len.index()].clone());
+                    body.locals.push(RLocal {
+                        semantic_ty: hir::analysis::ty::ty_def::TyId::u256(&db),
+                        carrier: RuntimeCarrier::Value(RuntimeClass::Scalar(word_scalar_class())),
+                        root: RuntimeLocalRoot::None,
+                    });
                     body.blocks[exit].stmts.push(RStmt::Assign {
                         dst: size,
-                        expr: RExpr::ConstScalar(ConstScalar::Int {
-                            bits: 256,
-                            signed: false,
-                            words: vec![32],
-                        }),
+                        expr: RExpr::ConstScalar(uint_scalar(256, 32)),
                     });
                     body.blocks[exit].terminator = RTerminator::ReturnData {
-                        offset: *offset,
+                        offset: size,
                         len: size,
                     };
                     assert_eq!(verify_runtime_body(&db, &view, &body), Ok(()));
@@ -721,7 +822,7 @@ pub contract C {
                         Err(VerifyError::InvalidRecvAbiWrapper)
                     );
                 }
-                (RuntimeReturnPlan::Value { .. }, RTerminator::TerminalCall { callee, args }) => {
+                (Some(_), RTerminator::TerminalCall { callee, args }) => {
                     values = true;
                     wrong.push(RTerminator::ReturnData {
                         offset: RLocalId::from_u32(0),
@@ -776,9 +877,7 @@ pub contract C {
             .unwrap()
             .instance(&db);
         for (owner, plan, mut body) in wrappers {
-            let RuntimeReturnPlan::Value { return_value, .. } = plan.ret else {
-                continue;
-            };
+            let return_value = plan.ret.callee;
             if let Some(block) = body.blocks.iter_mut().find(|block| {
                 matches!(
                     block.terminator, RTerminator::TerminalCall { callee, .. }
@@ -797,6 +896,108 @@ pub contract C {
             }
         }
         panic!("expected the custom decoder's rejection path");
+    }
+
+    #[test]
+    fn installation_binds_the_code_region_and_initializer_result_in_order() {
+        let mut db = DriverDataBase::default();
+        let file = db.workspace().touch(
+            &mut db,
+            Url::parse(SOURCE_URL).unwrap(),
+            Some(
+                r#"
+pub contract Empty {}
+pub contract WithData {
+    x: u256,
+    init() uses (mut x) { x = 3 }
+}
+"#
+                .to_string(),
+            ),
+        );
+        let package = crate::build_runtime_package(&db, db.top_mod(file)).unwrap();
+        let mut arities = Vec::new();
+        for root in package.functions(&db) {
+            let owner = root.owner(&db);
+            if !matches!(
+                owner,
+                RuntimeFunctionOwner::Synthetic(RuntimeSyntheticSpec::ContractInitRoot { .. })
+            ) {
+                continue;
+            }
+            let original = root.instance(&db).body(&db);
+            assert_eq!(
+                verify_synthetic_function(&db, owner.clone(), original),
+                Ok(())
+            );
+            let RTerminator::TerminalCall { args, .. } = &original.blocks[0].terminator else {
+                panic!("expected the Fe installer")
+            };
+            arities.push(args.len());
+            let mut swapped = original.clone();
+            let RTerminator::TerminalCall { args, .. } = &mut swapped.blocks[0].terminator else {
+                unreachable!()
+            };
+            args.swap(0, 1);
+            let mut malformed = vec![swapped];
+            if original.blocks[0].stmts.len() == 4 {
+                let mut wrong_size = original.clone();
+                let RStmt::Assign {
+                    expr: RExpr::ConstScalar(size),
+                    ..
+                } = &mut wrong_size.blocks[0].stmts[3]
+                else {
+                    unreachable!()
+                };
+                *size = memory_int_const(&db, 1);
+                malformed.push(wrong_size);
+            }
+            for bad in malformed {
+                assert_eq!(
+                    verify_synthetic_function(&db, owner.clone(), &bad),
+                    Err(VerifyError::InvalidReturnClass)
+                );
+            }
+        }
+        arities.sort_unstable();
+        assert_eq!(arities, [2, 4]);
+    }
+
+    #[test]
+    fn dispatch_checks_the_selector_paired_with_each_wrapper() {
+        let db = recv_test_db();
+        let (package, _) = recv_wrappers(&db);
+        let root = package
+            .functions(&db)
+            .iter()
+            .find(|function| {
+                matches!(
+                    function.owner(&db),
+                    RuntimeFunctionOwner::Synthetic(
+                        RuntimeSyntheticSpec::ContractRuntimeRoot { .. }
+                    )
+                )
+            })
+            .unwrap();
+        let owner = root.owner(&db);
+        let mut body = root.instance(&db).body(&db).clone();
+        assert_eq!(verify_synthetic_function(&db, owner.clone(), &body), Ok(()));
+        let cases = body
+            .blocks
+            .iter_mut()
+            .find_map(|block| match &mut block.terminator {
+                RTerminator::SwitchScalar { cases, .. } => Some(cases),
+                _ => None,
+            })
+            .unwrap();
+        let [first, second, ..] = &mut cases[..] else {
+            panic!("expected two selectors")
+        };
+        std::mem::swap(&mut first.0, &mut second.0);
+        assert_eq!(
+            verify_synthetic_function(&db, owner.clone(), &body),
+            Err(VerifyError::InvalidReturnClass)
+        );
     }
 
     #[test]
@@ -836,19 +1037,26 @@ pub contract C {{
                 })
                 .unwrap();
             let body = root.instance(&db).body(&db);
-            let continuation = payment_guard_continuation(body);
-            assert_eq!(continuation.is_some(), shared);
+            let contract = wrappers[0].1.contract;
+            assert!(valid_entry_check(
+                &db,
+                body,
+                contract,
+                shared.then_some(false)
+            ));
             assert_eq!(wrappers.len(), 2);
             for (_, plan, wrapper) in wrappers {
-                assert_eq!(
-                    payment_guard_continuation(&wrapper).is_some(),
-                    !shared && !plan.payable
-                );
+                assert!(valid_entry_check(
+                    &db,
+                    &wrapper,
+                    contract,
+                    (!shared).then_some(plan.payable)
+                ));
             }
-            if let Some(next) = continuation {
-                // Bypassing the guard still leaves a valid short-input check.
+            if shared {
+                // Removing the check still leaves a valid short-input branch.
                 let mut broken = body.clone();
-                broken.blocks[0] = body.blocks[next.index()].clone();
+                broken.blocks[0].stmts.remove(1);
                 assert_eq!(
                     verify_synthetic_function(&db, root.owner(&db).clone(), &broken),
                     Err(VerifyError::InvalidReturnClass)
@@ -878,51 +1086,24 @@ pub contract C {{
                 )
                 .unwrap(),
             ];
-            if plan.payable {
-                payable = true;
-            } else {
-                nonpayable = true;
-                let RTerminator::Branch {
-                    cond,
-                    then_bb,
-                    else_bb,
-                } = original.blocks[0].terminator
-                else {
-                    panic!("nonpayable recv wrapper should start with its payment guard")
-                };
-                // Skip or invert the guard.
-                for terminator in [
-                    RTerminator::Goto(else_bb),
-                    RTerminator::Branch {
-                        cond,
-                        then_bb: else_bb,
-                        else_bb: then_bb,
-                    },
-                ] {
-                    let mut body = original.clone();
-                    body.blocks[0].terminator = terminator;
-                    mutated.push(body);
+            payable |= plan.payable;
+            nonpayable |= !plan.payable;
+            // A missing, repeated or late check cannot implement the entry.
+            let mut omitted = original.clone();
+            let call = omitted.blocks[0].stmts.remove(1);
+            assert!(matches!(
+                call,
+                RStmt::Assign {
+                    expr: RExpr::Call { .. },
+                    ..
                 }
-                // Let the guard's failure path succeed.
-                let mut body = original.clone();
-                body.blocks[then_bb.index()].terminator = RTerminator::Stop;
-                mutated.push(body);
-                // Compare a constant instead of the call value.
-                let mut body = original.clone();
-                for stmt in &mut body.blocks[0].stmts {
-                    if let RStmt::Assign { expr, .. } = stmt
-                        && matches!(expr, RExpr::Builtin(RuntimeBuiltin::CallValue))
-                    {
-                        *expr = RExpr::ConstScalar(ConstScalar::Int {
-                            bits: 256,
-                            signed: false,
-                            words: Vec::new(),
-                        });
-                    }
-                }
-                assert_ne!(body.blocks, original.blocks);
-                mutated.push(body);
-            }
+            ));
+            mutated.push(omitted.clone());
+            let mut repeated = original.clone();
+            repeated.blocks[0].stmts.insert(1, call.clone());
+            mutated.push(repeated);
+            omitted.blocks[0].stmts.push(call);
+            mutated.push(omitted);
             for body in mutated {
                 assert_eq!(verify_runtime_body(&db, &view, &body), Ok(()));
                 assert_eq!(

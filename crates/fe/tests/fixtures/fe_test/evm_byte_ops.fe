@@ -1,7 +1,7 @@
-// `byte` and `signextend` of values the optimizer cannot see, at the edges of
-// the word.
+// EVM byte order and word boundaries on each target.
 use core::hint::black_box
-use std::evm::{byte, signextend}
+use core::ptr::{MemBuffer, offset_bytes}
+use std::evm::{byte, signextend, zero_pad_memory_bytes}
 
 const WORD: u256 = 0x8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0
 const ALL_ONES: u256 = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
@@ -12,6 +12,20 @@ fn byte_of(_ pos: u256) -> u256 {
 
 fn extended(_ byte: u256, _ value: u256) -> u256 {
     signextend(byte: black_box(byte), value: black_box(value))
+}
+
+#[test]
+fn padding_an_unaligned_word_preserves_its_prefix_and_neighbors() {
+    var data = MemBuffer::new(34)
+    data.write_be<u8>(offset: 0, value: 0x61)
+    data.write_be<u256>(offset: 1, value: black_box(WORD))
+    data.write_be<u8>(offset: 33, value: 0x62)
+    unsafe {
+        zero_pad_memory_bytes(ptr: offset_bytes(data.ptr(), 1), len: black_box(3))
+    }
+    assert!(data.read_be<u8>(0) == 0x61)
+    assert!(data.read_be<u256>(1) == 0x818283 << 232)
+    assert!(data.read_be<u8>(33) == 0x62)
 }
 
 #[test]

@@ -53,7 +53,7 @@ use crate::{
             adt_def::AdtRef,
             corelib::{
                 MemoryAccessKind, bounded_by_sealed_capabilities, effect_key_state_access,
-                external_call_state_access, is_sealed_evm_capability,
+                external_call_state_access, is_sealed_contract_host,
             },
             disposal::{Disposal, ty_discard_status},
             drop_glue::{DestructorStatus, adt_drop_impl, implements_drop, ty_destructor_status},
@@ -418,10 +418,10 @@ impl<'a, 'db> Analysis<'a, 'db> {
     }
 
     /// Whether a place of `ty` holds nothing: a zero-sized type, or a sealed
-    /// std EVM capability, whose only implementor is zero-sized.
+    /// contract capability whose only implementor is zero-sized.
     fn holds_nothing(&self, ty: TyId<'db>) -> bool {
         ty.is_zero_sized(self.db)
-            || is_sealed_evm_capability(self.db, self.scope, self.assumptions, ty)
+            || is_sealed_contract_host(self.db, self.scope, self.assumptions, ty)
     }
 
     fn seed_entry(&mut self) {

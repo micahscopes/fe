@@ -1,6 +1,34 @@
-//! Ordered descriptions of the methods, constructor and fallback of an explicit entry.
+//! Contract host, deployment metadata and public entry descriptions.
 
-use ingot::abi::Sol
+use core::abi::Encode
+use core::contracts::Target
+use core::marker::Droppable
+
+// Contract syntax uses the same target for its host, entry points and ABI.
+pub use super::evm::target::EvmTarget as DefaultTarget
+
+/// The ABI shared by contract declarations and their message types.
+pub type DefaultAbi = <DefaultTarget as Target>::DefaultAbi
+
+/// Metadata supplied by a contract declaration. The caller encodes
+/// the arguments and locates the corresponding creation code.
+pub trait Contract {
+    type InitArgs: Encode<DefaultAbi> + Droppable
+
+    fn init_code_offset() -> u256
+    fn init_code_len() -> u256
+}
+
+/// Only a zero-sized contract host can provide these capabilities.
+/// The capabilities describe what the caller can observe through the host.
+pub(ingot) trait HostCapability {}
+
+/// Access to arbitrary state, including effects of a nested execution.
+pub(ingot) trait StateAccess: HostCapability {}
+
+/// This capability can start another execution that calls back into the
+/// contract. A shared receiver allows reads, a mutable receiver allows writes.
+pub(ingot) trait ExternalCall: StateAccess {}
 
 /// The same policy determines the entry check and its public description.
 pub trait EntryMode {
@@ -27,6 +55,6 @@ impl EntryMode for Pure {
 
 /// A public entry names its request and the policy checked at the call site.
 /// Constructor arguments and fallback have no runtime selector.
-pub struct Method<M: core::MsgVariant<Sol>, P: EntryMode> {}
+pub struct Method<M: core::MsgVariant<DefaultAbi>, P: EntryMode> {}
 pub struct Constructor<Args, P: EntryMode> {}
 pub struct Fallback<P: EntryMode> {}

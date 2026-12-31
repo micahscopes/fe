@@ -64,6 +64,7 @@ pub(crate) mod scratch;
 pub mod shape;
 pub(crate) mod sol_codec;
 pub(crate) mod subst;
+pub mod target_operation;
 pub mod trait_def;
 pub mod trait_lower;
 pub mod trait_resolution; // This line was previously 'pub mod name_resolution;'
@@ -502,7 +503,7 @@ pub(crate) fn abi_struct_field_checks<'db>(
             Some(decode),
             Some(sol_compat),
         ) = (
-            corelib::resolve_lib_type_path(db, scope, "std::abi::Sol"),
+            corelib::contract_abi_ty(db, scope),
             corelib::resolve_core_trait(db, scope, &["abi", "AbiSize"]),
             corelib::resolve_core_trait(db, scope, &["abi", "AbiSpan"]),
             corelib::resolve_core_trait(db, scope, &["abi", "Encode"]),
@@ -979,8 +980,7 @@ impl ModuleAnalysisPass for ContractAnalysisPass {
     }
 }
 
-/// The type contracts take their EVM capabilities from: the `RootEffect` of
-/// `std::evm::EvmTarget`, whatever the compilation target.
+/// The host selected by the standard library for a contract entry.
 #[salsa::tracked(returns(copy))]
 pub fn resolve_contract_root_effect_ty<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -996,7 +996,7 @@ pub fn resolve_contract_root_effect_ty<'db>(
 
 /// The type entries take their target capabilities from, resolved via the
 /// data-driven target root provider registry (`std::native::Host`,
-/// `std::wasm::Host`, `std::gpu::Host`, or `std::evm::EvmTarget::RootEffect`).
+/// `std::wasm::Host`, `std::gpu::Host`, or `std::contracts::DefaultTarget::RootEffect`).
 pub fn resolve_func_root_effect_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,

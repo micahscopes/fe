@@ -1,6 +1,6 @@
 use core::intrinsic::clear
 use core::marker::{Clearable, Droppable, Pinned, Transient}
-use core::{ptr, size_of}
+use core::ptr
 use core::abi::{
     Abi,
     AbiDecoder,
@@ -23,6 +23,8 @@ use ingot::evm::intrinsic::{
     code_region_offset as intrinsic_code_region_offset,
 }
 use ingot::abi::{ReplyBuffer, Sol}
+use ingot::contracts::{ExternalCall, HostCapability, StateAccess}
+pub use ingot::contracts::Contract
 use ingot::abi::sol::{decode_input_at, decode_output}
 use super::calldata::{CallData, CodeArgs}
 use super::contract_field_slot
@@ -197,10 +199,8 @@ impl<T: Droppable> TSlot<T> {
 // EVM effects
 // -----------------------------------------------------------------------------
 
-trait EvmCapabilitySeal {}
-
 /// EVM execution context (env access).
-pub trait Ctx: EvmCapabilitySeal {
+pub trait Ctx: HostCapability {
     fn address(self) -> Address
     fn caller(self) -> Address
     fn origin(self) -> Address
@@ -236,7 +236,7 @@ pub trait Ctx: EvmCapabilitySeal {
 /// A raw slot must not belong to anything the compiler allocated, such as a
 /// contract field: the access checker does not see accesses through it. The
 /// same authority covers `*p` of a storage pointer, `slot as StorPtr<T>`.
-pub trait RawStorage: EvmCapabilitySeal {
+pub trait RawStorage: StateAccess {
     unsafe fn sload(self, _: u256) -> u256
     unsafe fn sstore(mut self, slot: u256, value: u256)
 }
@@ -317,7 +317,7 @@ pub trait RawOps: RawStorage {
     fn code_region_len<F>(self, _: F) -> u256
 }
 
-pub trait Log: EvmCapabilitySeal {
+pub trait Log: HostCapability {
     fn log0(mut self, data: MemSpan)
 
     fn log1(mut self, data: MemSpan, topic0: u256)
@@ -340,23 +340,7 @@ pub trait Log: EvmCapabilitySeal {
     }
 }
 
-/// Metadata for deployable high-level contracts.
-///
-/// The compiler synthesizes an implementation of this trait for each high-level
-/// `contract` item, enabling typed `CREATE`/`CREATE2` from within other
-/// contracts.
-pub trait Contract {
-    /// Constructor argument tuple, ABI-encodable under the default ABI.
-    type InitArgs: Encode<Sol> + Droppable
-
-    /// Offset of this contract's initcode within the current artifact.
-    fn init_code_offset() -> u256
-
-    /// Length (in bytes) of this contract's initcode within the current artifact.
-    fn init_code_len() -> u256
-}
-
-pub trait Create: EvmCapabilitySeal {
+pub trait Create: ExternalCall {
     /// Low-level `CREATE` opcode.
     fn create_raw(mut self, value: Wei, init_code: MemSpan) -> Address {
         unsafe { Address { inner: ops::create(value: value.as_wei(), offset: init_code.ptr(), len: init_code.len() as u256) } }
@@ -413,22 +397,28 @@ fn contract_init_code<C: Contract>(_ args: own C::InitArgs) -> MemBuffer {
     let init_len = C::init_code_len()
     let init_off = C::init_code_offset()
     if !C::InitArgs::IS_DYNAMIC && C::InitArgs::HEAD_SIZE == 0 {
-        let init_code = unsafe { MemBuffer::new_uninit(init_len.downcast_unchecked()) }
-        unsafe { ops::codecopy(dest: init_code.ptr(), offset: init_off, len: init_len) }
-        init_code
+        code_with_suffix(init_off, init_len, MemSpan::empty())
     } else {
         let encoded = encode_abi_payload<C::InitArgs>(args)
-        let code_len: usize = init_len.downcast_unchecked()
-        let init_code = unsafe { MemBuffer::new_uninit(code_len + encoded.len()) }
-        unsafe {
-            ops::codecopy(dest: init_code.ptr(), offset: init_off, len: init_len)
-            ptr::copy(
-                dest: ptr::offset_bytes(init_code.ptr(), code_len),
-                source: encoded.span(),
-            )
-        }
-        init_code
+        code_with_suffix(init_off, init_len, encoded.span())
     }
+}
+
+/// Creation code is followed by arguments. Runtime code is followed by
+/// immutable fields. In both cases copy the region and the suffix once.
+#[inline(always)]
+fn code_with_suffix(_ offset: u256, _ len: u256, _ suffix: MemSpan) -> MemBuffer {
+    let code_len: usize = len.downcast_unchecked()
+    // The two copies initialize disjoint parts of the entire allocation
+    // before the buffer is read or returned.
+    let image = unsafe { MemBuffer::new_uninit(code_len + suffix.len()) }
+    unsafe {
+        ops::codecopy(dest: image.ptr(), offset, len)
+        if suffix.len() != 0 {
+            ptr::copy(dest: ptr::offset_bytes(image.ptr(), code_len), source: suffix)
+        }
+    }
+    image
 }
 
 /// Keccak256 of the init code `create2<C>(value, args, salt)` deploys: `C`'s
@@ -589,7 +579,7 @@ fn prepare_copy_destination(
 }
 
 /// High-level contract calls with ABI encoding/decoding.
-pub trait Call: EvmCapabilitySeal {
+pub trait Call: ExternalCall {
     /// Low-level `CALL` opcode with explicit input and output regions.
     ///
     /// The output buffer receives at most its capacity; the outcome retains
@@ -990,7 +980,9 @@ struct Private {}
 /// stands in for one.
 pub struct Evm { unsafe seal: Private }
 
-impl EvmCapabilitySeal for Evm {}
+impl HostCapability for Evm {}
+impl StateAccess for Evm {}
+impl ExternalCall for Evm {}
 
 impl Evm {
     /// Return the current Solidity selector from raw calldata.
@@ -1000,14 +992,14 @@ impl Evm {
 
     /// Return a calldata view over the current Solidity call arguments.
     pub fn args(self) -> CallData {
-        CallData::with_base(size_of<Sol::Selector>() as u256)
+        CallData::with_base(Sol::SELECTOR_SIZE)
     }
 
     /// Decode the current Solidity call arguments, skipping the 4-byte selector.
     pub fn decode_args<T>(self) -> T
         where T: Decode<Sol> + AbiSize
     {
-        decode_input_at(self.input(), size_of<Sol::Selector>() as u256)
+        decode_input_at(self.input(), Sol::SELECTOR_SIZE)
     }
 }
 
@@ -1281,7 +1273,7 @@ impl Create for Evm {}
 fn encode_calldata<M>(_ selector: u32, _ message: own M) -> MemBuffer
 where M: Encode<Sol> + Droppable
 {
-    let selector_size = size_of<Sol::Selector>()
+    let selector_size: usize = Sol::SELECTOR_SIZE.downcast_unchecked()
     let payload_size = abi_payload_size(message)
     let len = selector_size + payload_size.downcast_unchecked()
     // The selector is stored as a whole word, whose low bytes the payload
@@ -1431,37 +1423,65 @@ pub const fn revert_empty() -> ! {
 
 impl Super for Evm {}
 
+extern {
+    #[target_op(evm_returncode, commit)]
+    fn return_code(_ offset: u256, _ len: u256) -> !
+}
+
 impl ContractHost for Evm {
     type Input = CallData
     type InitInput = CodeArgs
+
+    #[inline(always)]
+    fn check_entry(self, _ payable: bool) {
+        if !payable && self.value().as_wei() != 0 {
+            self.abort()
+        }
+    }
 
     fn input(self) -> Self::Input {
         CallData::new()
     }
 
-    fn init_input<F>(mut self, _ runtime: F) -> ref Self::InitInput {
-        let args_offset = self.code_region_offset(runtime) + self.code_region_len(runtime)
-        if self.codesize() < args_offset {
+    #[inline(always)]
+    fn init_input_at(self, _ image_len: u256) -> Self::InitInput {
+        if self.codesize() < image_len {
             self.abort()
         }
-        CodeArgs { base: args_offset }
+        CodeArgs { base: image_len }
+    }
+
+    fn init_input<F>(mut self, _ runtime: F) -> ref Self::InitInput {
+        self.init_input_at(self.code_region_offset(runtime) + self.code_region_len(runtime))
+    }
+
+    #[inline(always)]
+    fn finish_init(self, _ offset: u256, _ len: u256) -> ! {
+        return_code(offset, len)
+    }
+
+    #[inline(always)]
+    unsafe fn finish_init_with_data(self, _ offset: u256, _ len: u256, _ data: *u8, _ size: usize) -> ! {
+        if size == 0 {
+            self.finish_init(offset, len)
+        }
+        let suffix = unsafe { MemSpan::from_raw_parts(ptr: data, len: size) }
+        let image = code_with_suffix(offset, len, suffix)
+        self.return_data(data: image.span())
     }
 
     fn create_contract<F>(mut self, _ runtime: F) -> ! {
-        let len = self.code_region_len(runtime)
         let offset = self.code_region_offset(runtime)
-        var buffer = MemBuffer::new(len.downcast_unchecked())
-        self.codecopy(
-            dest: mut buffer,
-            dest_offset: 0,
-            src_offset: offset,
-            len,
-        )
-        self.return_data(data: buffer.span())
+        let len = self.code_region_len(runtime)
+        self.finish_init(offset, len)
     }
 
     fn abort(self) -> ! {
         ops::revert_empty()
+    }
+
+    fn return_unit(self) -> ! {
+        ops::stop()
     }
 
     fn return_bytes(self, data: MemSpan) -> ! {

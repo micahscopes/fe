@@ -28,7 +28,7 @@ use crate::analysis::HirAnalysisDb;
 use crate::analysis::semantic::recv_arm_host_ty;
 use crate::analysis::ty::AddressSpace;
 use crate::analysis::ty::closure::closure_effect_requirements;
-use crate::analysis::ty::corelib::{resolve_core_trait, resolve_lib_func_path};
+use crate::analysis::ty::corelib::{contract_abi_ty, resolve_core_trait, resolve_lib_func_path};
 use crate::analysis::ty::diagnostics::{ContractFieldLayoutIssue, ImplDiag, TyLowerDiag};
 use crate::analysis::ty::effects::rows::RowKey;
 use crate::analysis::ty::fold::TyFoldable;
@@ -1880,7 +1880,7 @@ impl<'db> RecvArmView<'db> {
     ) -> Option<TyId<'db>> {
         let scope = self.contract(db).scope();
         let assumptions = PredicateListId::empty_list(db);
-        let abi = crate::analysis::ty::corelib::resolve_sol_abi_ty(db, scope, assumptions)?;
+        let abi = contract_abi_ty(db, scope)?;
         let view = resolve_core_trait(db, scope, &["abi", "DecodeView"])?;
         let inst = TraitInstId::new_simple(db, view, vec![ty, abi, self.input_ty(db)?]);
         if !matches!(
@@ -1900,13 +1900,7 @@ impl<'db> RecvArmView<'db> {
             return Vec::new();
         }
 
-        let assumptions = PredicateListId::empty_list(db);
-        let recv = self.recv(db);
-        let contract = recv.contract(db);
-
-        let Some(sol_ty) =
-            crate::analysis::ty::corelib::resolve_sol_abi_ty(db, contract.scope(), assumptions)
-        else {
+        let Some(abi) = contract_abi_ty(db, self.contract(db).scope()) else {
             return Vec::new();
         };
 
@@ -1919,7 +1913,7 @@ impl<'db> RecvArmView<'db> {
             return Vec::new();
         };
 
-        let abi_info = self.abi_info(db, sol_ty);
+        let abi_info = self.abi_info(db, abi);
         compute_arg_bindings(
             db,
             variant_struct,
@@ -2429,6 +2423,13 @@ impl<'db> Contract<'db> {
             .allocated
             .as_ref()
             .map_or(0, |layout| layout.code_slot_count)
+    }
+
+    /// Byte extent of the allocated code-backed fields, including padding.
+    pub fn code_address_space_byte_len(self, db: &'db dyn HirAnalysisDb) -> u64 {
+        self.code_address_space_slot_count(db)
+            .checked_mul(32)
+            .expect("code-space byte extent was validated by contract layout") as u64
     }
 
     #[salsa::tracked]

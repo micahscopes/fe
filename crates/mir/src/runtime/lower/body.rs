@@ -4,6 +4,7 @@ use std::mem::size_of;
 
 use cranelift_entity::EntityRef;
 use hir::analysis::{
+    diagnostics::DiagnosticVoucher,
     semantic::{
         BinaryOp, DropFlagPoint, EvalOutcome, FailReason, FieldIndex, GeneratedCallError, Overflow,
         RuntimeSizeError, SConst, SLocalId, SStmtId, SemConstId, SemConstScalar, SemConstValue,
@@ -25,6 +26,10 @@ use hir::analysis::{
         corelib::{
             RuntimeBuiltinFuncKind, concrete_usize, resolve_lib_func_path,
             runtime_builtin_func_kind,
+        },
+        diagnostics::TyLowerDiag,
+        target_operation::{
+            BoundOperation, TargetExit, TargetOperationIssue, TargetOperationSite, target_operation,
         },
         ty_check::{BodyOwner, LocalBinding},
         ty_def::{BorrowKind, TyId},
@@ -176,6 +181,7 @@ pub(super) fn check_runtime_body_supported<'db>(
     key: SemanticInstanceKey<'db>,
     body: &RuntimeSemanticBody<'db>,
 ) -> Result<(), LowerError> {
+    let target = db.compilation_settings().target(db);
     for block in &body.normalized.blocks {
         for stmt in &block.statements {
             if let NStatementKind::Define {
@@ -183,14 +189,39 @@ pub(super) fn check_runtime_body_supported<'db>(
                 ..
             } = &stmt.kind
                 && let BodyOwner::Func(func, _) = callee.key.owner(db)
-                && func.containing_trait(db).is_some()
-                && func.body(db).is_none()
-                && contract_metadata_builtin(db, SemanticInstance::new(db, callee.key)).is_none()
             {
-                return Err(LowerError::Unsupported(format!(
-                    "runtime call requires a selected implementation before layout planning: caller={key:?} callee={:?}",
-                    callee.key,
-                )));
+                if let Some(binding) = target_operation(db, func) {
+                    let issue = match binding {
+                        Err(issue) => Some(issue),
+                        Ok(operation) if !operation.is_available(target) => {
+                            Some(TargetOperationIssue::Unavailable(operation))
+                        }
+                        Ok(_) => None,
+                    };
+                    if let Some(issue) = issue {
+                        let span = match (stmt.origin, key.owner(db).body(db)) {
+                            (SemOrigin::Expr(expr), Some(body)) => expr.span(body).into(),
+                            _ => func.span().name().into(),
+                        };
+                        return Err(LowerError::Analysis(
+                            TyLowerDiag::InvalidTargetOperation {
+                                site: TargetOperationSite::Span(span),
+                                issue,
+                            }
+                            .to_complete(db),
+                        ));
+                    }
+                }
+                if func.containing_trait(db).is_some()
+                    && func.body(db).is_none()
+                    && contract_metadata_builtin(db, SemanticInstance::new(db, callee.key))
+                        .is_none()
+                {
+                    return Err(LowerError::Unsupported(format!(
+                        "runtime call requires a selected implementation before layout planning: caller={key:?} callee={:?}",
+                        callee.key,
+                    )));
+                }
             }
             if let NStatementKind::Define {
                 result: dst,
@@ -3767,6 +3798,28 @@ impl<'db> RmirEmitter<'db> {
         });
         let builtin = |builtin, class| LoweredBuiltinCall::Expr { builtin, class };
         Some(match kind {
+            RuntimeBuiltinFuncKind::Target(op) => match op.bind(args)? {
+                BoundOperation::Instruction(inst) => builtin(
+                    RuntimeBuiltin::Target(inst),
+                    op.returns_word().then_some(word),
+                ),
+                BoundOperation::Exit(exit) => LoweredBuiltinCall::Terminator(match exit {
+                    TargetExit::EvmReturncode { offset, len } => {
+                        RTerminator::ReturnCode { offset, len }
+                    }
+                    TargetExit::PortableRevert { offset, len } => {
+                        RTerminator::Revert { offset, len }
+                    }
+                    TargetExit::PortableRevertEmpty {} => RTerminator::RevertEmpty,
+                    TargetExit::EvmReturnData { offset, len } => {
+                        RTerminator::ReturnData { offset, len }
+                    }
+                    TargetExit::EvmSelfdestruct { beneficiary } => {
+                        RTerminator::SelfDestruct { beneficiary }
+                    }
+                    TargetExit::EvmStop {} => RTerminator::Stop,
+                }),
+            },
             RuntimeBuiltinFuncKind::Malloc | RuntimeBuiltinFuncKind::TryMalloc => {
                 let [size] = args else { return None };
                 let size = *size;
@@ -3841,33 +3894,6 @@ impl<'db> RmirEmitter<'db> {
                     rhs: *rhs,
                 }
             }
-            RuntimeBuiltinFuncKind::Mload => {
-                let [addr] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::Mload { addr: *addr },
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::Mstore => {
-                let [addr, value] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::Mstore {
-                        addr: *addr,
-                        value: *value,
-                    },
-                    None,
-                )
-            }
-            RuntimeBuiltinFuncKind::Mstore8 => {
-                let [addr, value] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::Mstore8 {
-                        addr: *addr,
-                        value: *value,
-                    },
-                    None,
-                )
-            }
             RuntimeBuiltinFuncKind::Mcopy => {
                 let [dst, src, len] = args else { return None };
                 builtin(
@@ -3894,130 +3920,6 @@ impl<'db> RmirEmitter<'db> {
                 builtin(
                     crate::runtime::RuntimeBuiltin::ReadPaddedWord {
                         ptr: *ptr,
-                        len: *len,
-                    },
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::Msize => {
-                let [] = args else { return None };
-                builtin(crate::runtime::RuntimeBuiltin::Msize, Some(word.clone()))
-            }
-            // Hashed-slot provenance only informs borrow checking.
-            RuntimeBuiltinFuncKind::Sload | RuntimeBuiltinFuncKind::SloadHashed => {
-                let [slot] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::Sload { slot: *slot },
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::Sstore | RuntimeBuiltinFuncKind::SstoreHashed => {
-                let [slot, value] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::Sstore {
-                        slot: *slot,
-                        value: *value,
-                    },
-                    None,
-                )
-            }
-            RuntimeBuiltinFuncKind::CallDataLoad => {
-                let [offset] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::CallDataLoad { offset: *offset },
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::CallDataCopy => {
-                let [dst, offset, len] = args else {
-                    return None;
-                };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::CallDataCopy {
-                        dst: *dst,
-                        offset: *offset,
-                        len: *len,
-                    },
-                    None,
-                )
-            }
-            RuntimeBuiltinFuncKind::CallDataSize => {
-                let [] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::CallDataSize,
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::ReturnDataCopy => {
-                let [dst, offset, len] = args else {
-                    return None;
-                };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::ReturnDataCopy {
-                        dst: *dst,
-                        offset: *offset,
-                        len: *len,
-                    },
-                    None,
-                )
-            }
-            RuntimeBuiltinFuncKind::ReturnDataSize => {
-                let [] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::ReturnDataSize,
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::CodeCopy => {
-                let [dst, offset, len] = args else {
-                    return None;
-                };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::CodeCopy {
-                        dst: *dst,
-                        offset: *offset,
-                        len: *len,
-                    },
-                    None,
-                )
-            }
-            RuntimeBuiltinFuncKind::CodeSize => {
-                let [] = args else { return None };
-                builtin(crate::runtime::RuntimeBuiltin::CodeSize, Some(word.clone()))
-            }
-            RuntimeBuiltinFuncKind::ExtCodeSize => {
-                let [addr] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::ExtCodeSize { addr: *addr },
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::ExtCodeCopy => {
-                let [addr, dst, offset, len] = args else {
-                    return None;
-                };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::ExtCodeCopy {
-                        addr: *addr,
-                        dst: *dst,
-                        offset: *offset,
-                        len: *len,
-                    },
-                    None,
-                )
-            }
-            RuntimeBuiltinFuncKind::ExtCodeHash => {
-                let [addr] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::ExtCodeHash { addr: *addr },
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::Keccak256 => {
-                let [offset, len] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::Keccak256 {
-                        offset: *offset,
                         len: *len,
                     },
                     Some(word.clone()),
@@ -4079,294 +3981,6 @@ impl<'db> RmirEmitter<'db> {
                     RuntimeBuiltin::BlackBox { value: *value },
                     Some(class.clone()),
                 )
-            }
-            RuntimeBuiltinFuncKind::Byte => {
-                let [pos, value] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::Byte {
-                        pos: *pos,
-                        value: *value,
-                    },
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::SignExtend => {
-                let [byte, value] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::SignExtend {
-                        byte: *byte,
-                        value: *value,
-                    },
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::Address => {
-                let [] = args else { return None };
-                builtin(crate::runtime::RuntimeBuiltin::Address, Some(word.clone()))
-            }
-            RuntimeBuiltinFuncKind::Caller => {
-                let [] = args else { return None };
-                builtin(crate::runtime::RuntimeBuiltin::Caller, Some(word.clone()))
-            }
-            RuntimeBuiltinFuncKind::CallValue => {
-                let [] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::CallValue,
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::Origin => {
-                let [] = args else { return None };
-                builtin(crate::runtime::RuntimeBuiltin::Origin, Some(word.clone()))
-            }
-            RuntimeBuiltinFuncKind::GasPrice => {
-                let [] = args else { return None };
-                builtin(crate::runtime::RuntimeBuiltin::GasPrice, Some(word.clone()))
-            }
-            RuntimeBuiltinFuncKind::CoinBase => {
-                let [] = args else { return None };
-                builtin(crate::runtime::RuntimeBuiltin::CoinBase, Some(word.clone()))
-            }
-            RuntimeBuiltinFuncKind::Balance => {
-                let [addr] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::Balance { addr: *addr },
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::Timestamp => {
-                let [] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::Timestamp,
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::Number => {
-                let [] = args else { return None };
-                builtin(crate::runtime::RuntimeBuiltin::Number, Some(word.clone()))
-            }
-            RuntimeBuiltinFuncKind::PrevRandao => {
-                let [] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::PrevRandao,
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::GasLimit => {
-                let [] = args else { return None };
-                builtin(crate::runtime::RuntimeBuiltin::GasLimit, Some(word.clone()))
-            }
-            RuntimeBuiltinFuncKind::ChainId => {
-                let [] = args else { return None };
-                builtin(crate::runtime::RuntimeBuiltin::ChainId, Some(word.clone()))
-            }
-            RuntimeBuiltinFuncKind::BaseFee => {
-                let [] = args else { return None };
-                builtin(crate::runtime::RuntimeBuiltin::BaseFee, Some(word.clone()))
-            }
-            RuntimeBuiltinFuncKind::SelfBalance => {
-                let [] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::SelfBalance,
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::BlockHash => {
-                let [block] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::BlockHash { block: *block },
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::BlobHash => {
-                let [index] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::BlobHash { index: *index },
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::BlobBaseFee => {
-                let [] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::BlobBaseFee,
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::Gas => {
-                let [] = args else { return None };
-                builtin(crate::runtime::RuntimeBuiltin::Gas, Some(word.clone()))
-            }
-            RuntimeBuiltinFuncKind::Call => {
-                let [gas, addr, value, args_offset, args_len, ret_offset, ret_len] = args else {
-                    return None;
-                };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::Call {
-                        gas: *gas,
-                        addr: *addr,
-                        value: *value,
-                        args_offset: *args_offset,
-                        args_len: *args_len,
-                        ret_offset: *ret_offset,
-                        ret_len: *ret_len,
-                    },
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::StaticCall | RuntimeBuiltinFuncKind::StaticCallPrecompile => {
-                let [gas, addr, args_offset, args_len, ret_offset, ret_len] = args else {
-                    return None;
-                };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::StaticCall {
-                        gas: *gas,
-                        addr: *addr,
-                        args_offset: *args_offset,
-                        args_len: *args_len,
-                        ret_offset: *ret_offset,
-                        ret_len: *ret_len,
-                    },
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::DelegateCall => {
-                let [gas, addr, args_offset, args_len, ret_offset, ret_len] = args else {
-                    return None;
-                };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::DelegateCall {
-                        gas: *gas,
-                        addr: *addr,
-                        args_offset: *args_offset,
-                        args_len: *args_len,
-                        ret_offset: *ret_offset,
-                        ret_len: *ret_len,
-                    },
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::Create => {
-                let [value, offset, len] = args else {
-                    return None;
-                };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::Create {
-                        value: *value,
-                        offset: *offset,
-                        len: *len,
-                    },
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::Create2 => {
-                let [value, offset, len, salt] = args else {
-                    return None;
-                };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::Create2 {
-                        value: *value,
-                        offset: *offset,
-                        len: *len,
-                        salt: *salt,
-                    },
-                    Some(word.clone()),
-                )
-            }
-            RuntimeBuiltinFuncKind::Log0 => {
-                let [offset, len] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::Log0 {
-                        offset: *offset,
-                        len: *len,
-                    },
-                    None,
-                )
-            }
-            RuntimeBuiltinFuncKind::Log1 => {
-                let [offset, len, topic0] = args else {
-                    return None;
-                };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::Log1 {
-                        offset: *offset,
-                        len: *len,
-                        topic0: *topic0,
-                    },
-                    None,
-                )
-            }
-            RuntimeBuiltinFuncKind::Log2 => {
-                let [offset, len, topic0, topic1] = args else {
-                    return None;
-                };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::Log2 {
-                        offset: *offset,
-                        len: *len,
-                        topic0: *topic0,
-                        topic1: *topic1,
-                    },
-                    None,
-                )
-            }
-            RuntimeBuiltinFuncKind::Log3 => {
-                let [offset, len, topic0, topic1, topic2] = args else {
-                    return None;
-                };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::Log3 {
-                        offset: *offset,
-                        len: *len,
-                        topic0: *topic0,
-                        topic1: *topic1,
-                        topic2: *topic2,
-                    },
-                    None,
-                )
-            }
-            RuntimeBuiltinFuncKind::Log4 => {
-                let [offset, len, topic0, topic1, topic2, topic3] = args else {
-                    return None;
-                };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::Log4 {
-                        offset: *offset,
-                        len: *len,
-                        topic0: *topic0,
-                        topic1: *topic1,
-                        topic2: *topic2,
-                        topic3: *topic3,
-                    },
-                    None,
-                )
-            }
-            RuntimeBuiltinFuncKind::Revert => {
-                let [offset, len] = args else { return None };
-                LoweredBuiltinCall::Terminator(RTerminator::Revert {
-                    offset: *offset,
-                    len: *len,
-                })
-            }
-            RuntimeBuiltinFuncKind::RevertEmpty => {
-                let [] = args else { return None };
-                LoweredBuiltinCall::Terminator(RTerminator::RevertEmpty)
-            }
-            RuntimeBuiltinFuncKind::ReturnData => {
-                let [offset, len] = args else { return None };
-                LoweredBuiltinCall::Terminator(RTerminator::ReturnData {
-                    offset: *offset,
-                    len: *len,
-                })
-            }
-            RuntimeBuiltinFuncKind::SelfDestruct => {
-                let [beneficiary] = args else { return None };
-                LoweredBuiltinCall::Terminator(RTerminator::SelfDestruct {
-                    beneficiary: *beneficiary,
-                })
-            }
-            RuntimeBuiltinFuncKind::Stop => {
-                let [] = args else { return None };
-                LoweredBuiltinCall::Terminator(RTerminator::Stop)
             }
             RuntimeBuiltinFuncKind::Panic => {
                 let [] = args else { return None };

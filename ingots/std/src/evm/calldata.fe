@@ -45,6 +45,23 @@ impl CallData {
     }
 }
 
+/// A codec cursor can read the same zero-copy view as the ABI decoder.
+impl core::codec::ByteSeq for CallData {
+    fn byte_len(self) -> usize {
+        self.size().downcast().unwrap()
+    }
+
+    fn byte_at(self, _ index: usize) -> u8 {
+        <Self as ByteSource>::byte_at(self, index as u256)
+    }
+
+    fn be_uint_at<const W: usize>(self, _ start: usize) -> u256 {
+        assert!(W <= 32)
+        if W == 0 { return 0 }
+        self.word_at(start as u256) >> ((32 - W) * 8) as u256
+    }
+}
+
 impl ByteSource for CallData {
     #[inline(always)]
     fn size(self) -> u64 {

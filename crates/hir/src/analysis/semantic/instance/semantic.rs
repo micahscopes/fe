@@ -26,8 +26,8 @@ use crate::{
             adt_def::{AdtDef, AdtRef, instantiate_adt_field_shape},
             closure::closure_regions,
             corelib::{
-                ContractMetadataKind, RuntimeBuiltinFuncKind, contract_metadata_kind,
-                resolve_core_trait, resolve_lib_func_path, resolve_lib_type_path,
+                ContractMetadataKind, RuntimeBuiltinFuncKind, contract_abi_ty,
+                contract_metadata_kind, resolve_core_trait, resolve_lib_func_path,
                 runtime_builtin_func_kind,
             },
             effects::{
@@ -2028,15 +2028,10 @@ impl<'db> SemanticInstance<'db> {
             return false;
         };
         kind.is_panic_with_value()
+            || matches!(kind, RuntimeBuiltinFuncKind::Target(op) if op.is_nonreturning())
             || matches!(
                 kind,
-                RuntimeBuiltinFuncKind::ReturnData
-                    | RuntimeBuiltinFuncKind::Revert
-                    | RuntimeBuiltinFuncKind::RevertEmpty
-                    | RuntimeBuiltinFuncKind::SelfDestruct
-                    | RuntimeBuiltinFuncKind::Stop
-                    | RuntimeBuiltinFuncKind::Panic
-                    | RuntimeBuiltinFuncKind::Todo
+                RuntimeBuiltinFuncKind::Panic | RuntimeBuiltinFuncKind::Todo
             )
     }
 }
@@ -2072,7 +2067,7 @@ fn panic_payload_encodable<'db>(
     assumptions: PredicateListId<'db>,
     ty: TyId<'db>,
 ) -> bool {
-    let Some(abi) = resolve_lib_type_path(db, scope, "std::abi::Sol") else {
+    let Some(abi) = contract_abi_ty(db, scope) else {
         return false;
     };
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
@@ -2104,7 +2099,7 @@ pub fn panic_payload_revert_key<'db>(
         return Ok(None);
     }
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
-    let error_variant = resolve_lib_type_path(db, scope, "std::abi::Sol")
+    let error_variant = contract_abi_ty(db, scope)
         .zip(resolve_core_trait(db, scope, &["error", "ErrorVariant"]))
         .is_some_and(|(abi, error_variant)| {
             matches!(

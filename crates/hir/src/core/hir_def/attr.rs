@@ -606,6 +606,8 @@ pub enum Attr<'db> {
     DocComment(DocCommentAttr<'db>),
 }
 
+pub(crate) const TARGET_OP_ATTR: &str = "target_op";
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct NormalAttr<'db> {
     /// Position in the original AST list, including docs and consumed attributes.

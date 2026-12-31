@@ -213,7 +213,7 @@ fn lower_msg_variant_encode_impl<'db>(
     let field_specs = lower_msg_variant_field_specs(builder.db(), struct_);
 
     let impl_trait_idx = builder.ctxt().next_impl_trait_idx();
-    let trait_ref = Partial::Present(builder.core_abi_trait_ref_sol("Encode"));
+    let trait_ref = Partial::Present(builder.default_abi_trait_ref("Encode"));
     let ty = Partial::Present(variant_struct_ty(builder.db(), struct_));
     builder.with_item_scope(
         TrackedItemVariant::ImplTrait(impl_trait_idx),
@@ -390,11 +390,11 @@ fn lower_msg_variant_decode_trait_impl<'db>(
     let fields = lower_msg_variant_field_specs(builder.db(), struct_);
     let field_names = fields.iter().map(|(name, _)| *name).collect::<Vec<_>>();
 
-    let trait_ref = builder.core_abi_trait_ref_sol("Decode");
+    let trait_ref = builder.default_abi_trait_ref("Decode");
     let ty = variant_struct_ty(db, struct_);
 
     builder.impl_trait(trait_ref, ty, |builder| {
-        let abi_decoder_trait_ref = builder.core_abi_trait_ref_sol("AbiDecoder");
+        let abi_decoder_trait_ref = builder.default_abi_trait_ref("AbiDecoder");
         let byte_input_trait_ref = builder.core_abi_trait_ref("ByteInput");
         let (payload_generic_params, payload_tys) = builder
             .borrowed_type_params([("D", abi_decoder_trait_ref), ("I", byte_input_trait_ref)]);
@@ -522,7 +522,7 @@ fn lower_msg_variant_impl<'db>(
 ) -> ImplTrait<'db> {
     let db = builder.db();
     let roots = builder.roots();
-    let abi_args = builder.sol_args();
+    let abi_args = builder.default_abi_args();
 
     let msg_variant_trait_path = PathId::from_ident(db, roots.core)
         .push_str(db, "message")

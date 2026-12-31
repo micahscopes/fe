@@ -78,7 +78,7 @@ pub(crate) fn impls_for_trait_def<'db>(
     let env = ingot_trait_env(db, view);
     let mut out = env.impls_for_trait(db, trait_def);
 
-    if is_std_evm_contract_trait_def(db, trait_def) {
+    if is_contract_metadata_trait(db, trait_def) {
         out.extend(contract_virtual_impls(db, view).iter().copied());
     }
 
@@ -175,17 +175,18 @@ fn impls_for_trait_in_ingots_cycle_initial<'db>(
     Vec::new()
 }
 
-fn is_std_evm_contract_trait_def<'db>(db: &'db dyn HirAnalysisDb, trait_def: Trait<'db>) -> bool {
-    let Some(name) = trait_def.name(db).to_opt() else {
-        return false;
-    };
-    if name.data(db) != "Contract" {
-        return false;
-    }
-    if trait_def.top_mod(db).ingot(db).kind(db) != IngotKind::Std {
-        return false;
-    }
-    true
+pub(super) fn is_contract_metadata_trait<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_def: Trait<'db>,
+) -> bool {
+    // Keep the fast path for unrelated traits. Only the definition exported
+    // by the contract library supplies metadata and virtual implementations.
+    trait_def
+        .name(db)
+        .to_opt()
+        .is_some_and(|name| name.data(db) == "Contract")
+        && trait_def.top_mod(db).ingot(db).kind(db) == IngotKind::Std
+        && contract_metadata_trait(db, trait_def.top_mod(db).ingot_view(db)) == Some(trait_def)
 }
 
 #[salsa::tracked]
@@ -193,7 +194,7 @@ fn contract_virtual_impls<'db>(
     db: &'db dyn HirAnalysisDb,
     view: crate::hir_def::IngotView<'db>,
 ) -> Vec<ImplementorId<'db>> {
-    let Some(contract_trait) = std_evm_contract_trait_def(db, view) else {
+    let Some(contract_trait) = contract_metadata_trait(db, view) else {
         return Vec::new();
     };
 
@@ -224,23 +225,15 @@ fn contract_virtual_impls<'db>(
 }
 
 #[salsa::tracked(returns(copy))]
-fn std_evm_contract_trait_def<'db>(
+fn contract_metadata_trait<'db>(
     db: &'db dyn HirAnalysisDb,
     view: crate::hir_def::IngotView<'db>,
 ) -> Option<Trait<'db>> {
-    use crate::analysis::name_resolution::resolve_path;
-
-    let std_scope = super::corelib::lib_root_scope_for_view(db, view, "std")?;
-    let assumptions = PredicateListId::empty_list(db);
-
-    let path = crate::hir_def::PathId::from_ident(db, IdentId::make_ingot(db))
-        .push_ident(db, IdentId::new(db, "evm".to_string()))
-        .push_ident(db, IdentId::new(db, "Contract".to_string()));
-
-    match resolve_path(db, path, std_scope, assumptions, false).ok()? {
-        crate::analysis::name_resolution::PathRes::Trait(inst) => Some(inst.def(db)),
-        _ => None,
-    }
+    super::corelib::resolve_lib_trait_path(
+        db,
+        view.root_mod_at(db).scope(),
+        "std::contracts::Contract",
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
@@ -781,7 +774,7 @@ fn impls_matching<'db>(
     };
 
     if ty.as_contract(db).is_some()
-        && trait_def.is_none_or(|trait_def| is_std_evm_contract_trait_def(db, trait_def))
+        && trait_def.is_none_or(|trait_def| is_contract_metadata_trait(db, trait_def))
     {
         raw_impls.extend(contract_virtual_impls(db, view).iter().copied());
     }

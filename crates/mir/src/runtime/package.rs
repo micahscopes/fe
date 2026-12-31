@@ -8,7 +8,7 @@ use hir::{
         semantic::{
             GeneratedCallError, ManualContractSection, RootSemanticInstanceError, SemanticInstance,
             contract_init_decode_key, recv_arm_decode_args_key, recv_arm_field_decoders,
-            recv_arm_host_ty, recv_arm_return_value_key, root_semantic_instance_key,
+            recv_arm_host_ty, recv_arm_return_key, root_semantic_instance_key,
             same_owner_effect_binding,
         },
         ty::{
@@ -416,7 +416,7 @@ pub fn build_test_runtime_package<'db>(
     if !dispatch.is_empty() {
         let root = synthetic_instance(
             db,
-            RuntimeSyntheticSpec::TestSuiteRoot { dispatch },
+            RuntimeSyntheticSpec::TestSuiteRoot { top_mod, dispatch },
             Vec::new(),
         );
         roots.push(root);
@@ -1314,18 +1314,16 @@ pub(crate) fn manual_contract_root_instance<'db>(
     ))
 }
 
-/// The default either reverts or calls a fallback included in this same scan.
-/// A single arm already has just one guard. Cache the decision across wrappers.
+/// When several arms have the same entry requirement, check it once.
+/// Include any fallback in the comparison. The target interprets the flag.
 #[salsa::tracked(returns(copy))]
-pub(crate) fn guard_value_at_dispatch<'db>(db: &'db dyn MirDb, contract: Contract<'db>) -> bool {
-    let mut count = 0;
-    for arm in contract.recv_views(db).flat_map(|recv| recv.arms(db)) {
-        if recv_is_payable(db, arm) {
-            return false;
-        }
-        count += 1;
-    }
-    count > 1
+pub(crate) fn shared_entry_check<'db>(db: &'db dyn MirDb, contract: Contract<'db>) -> Option<bool> {
+    let mut flags = contract
+        .recv_views(db)
+        .flat_map(|recv| recv.arms(db))
+        .map(|arm| recv_is_payable(db, arm));
+    let first = flags.next()?;
+    (flags.next()? == first && flags.all(|flag| flag == first)).then_some(first)
 }
 
 fn recv_is_payable<'db>(db: &'db dyn MirDb, arm: RecvArmView<'db>) -> bool {
@@ -1336,9 +1334,9 @@ fn contract_runtime_root<'db>(
     db: &'db dyn MirDb,
     contract: Contract<'db>,
 ) -> Result<RuntimeInstance<'db>, LowerError> {
-    let abi_ty = sol_abi_ty(db, contract.scope())?;
+    let abi_ty = entry_abi_ty(db, contract.scope())?;
     let mut dispatch = Vec::new();
-    let mut default = DispatchDefault::RevertEmpty;
+    let mut default = DispatchDefault::Abort;
     for arm in contract.recv_views(db).flat_map(|recv| recv.arms(db)) {
         let (abi_info, wrapper) = contract_recv_wrapper(db, arm, abi_ty)?;
         if abi_info.is_fallback {
@@ -1477,16 +1475,12 @@ fn contract_recv_wrapper<'db>(
         semantic,
     )?;
     let projected_fields = visible_recv_arg_fields(db, semantic, arm);
-    let host = if abi_info.args_ty != TyId::unit(db) || abi_info.ret_ty.is_some() {
-        Some(contract_recv_host_binding(db, arm)?)
-    } else {
-        None
-    };
+    let host = contract_recv_host_binding(db, arm)?;
     let input = match recv_arm_decode_args_key(db, arm)
         .map_err(|error| generated_call_error(db, error))?
     {
         Some(decode_args) => {
-            let host = host.clone().expect("non-unit recv args require a host");
+            let host = host.clone();
             let host_class = host.class.clone();
             let runtime = |key| runtime_instance_for_semantic(db, SemanticInstance::new(db, key));
             let fields = recv_arm_field_decoders(db, arm)
@@ -1514,20 +1508,11 @@ fn contract_recv_wrapper<'db>(
         }
         None => RuntimeInputPlan::None,
     };
-    let ret = match recv_arm_return_value_key(db, arm)
-        .map_err(|error| generated_call_error(db, error))?
-    {
-        Some(return_value) => RuntimeReturnPlan::Value {
-            ty: abi_info
-                .ret_ty
-                .expect("a recv that returns through its host has a result"),
-            host: host.expect("value-returning recv requires a host"),
-            return_value: runtime_instance_for_semantic(
-                db,
-                SemanticInstance::new(db, return_value),
-            ),
-        },
-        None => RuntimeReturnPlan::Unit,
+    let reply = recv_arm_return_key(db, arm).map_err(|error| generated_call_error(db, error))?;
+    let ret = RuntimeReturnPlan {
+        ty: abi_info.ret_ty,
+        host,
+        callee: runtime_instance_for_semantic(db, SemanticInstance::new(db, reply)),
     };
     let wrapper = synthetic_instance(
         db,
@@ -1553,16 +1538,19 @@ fn contract_recv_host_binding<'db>(
 ) -> Result<TargetRootProviderBinding<'db>, LowerError> {
     let contract = arm.contract(db);
     let declared_ty = recv_arm_host_ty(db, arm).map_err(|error| generated_call_error(db, error))?;
-    let env = RuntimeTypeEnv::new(
-        Some(contract.scope()),
-        hir::analysis::ty::trait_resolution::PredicateListId::empty_list(db),
-    );
+    contract_host_binding(db, contract.scope(), declared_ty)
+}
+
+pub(crate) fn contract_host_binding<'db>(
+    db: &'db dyn MirDb,
+    scope: hir::hir_def::scope_graph::ScopeId<'db>,
+    declared_ty: TyId<'db>,
+) -> Result<TargetRootProviderBinding<'db>, LowerError> {
+    let env = RuntimeTypeEnv::new(Some(scope), PredicateListId::empty_list(db));
     let class = provider_class_for_target_in_env(db, env, Some(declared_ty), AddressSpace::Memory);
     let materialization = target_root_provider_materialization(db, &class).ok_or_else(|| {
         LowerError::Unsupported(format!(
-            "contract `{}` recv root provider class `{:?}` has no supported entry materialization",
-            contract_name(db, contract),
-            class
+            "contract root provider class {class:?} has no supported entry materialization"
         ))
     })?;
     Ok(TargetRootProviderBinding {
@@ -2155,12 +2143,12 @@ pub(crate) fn generated_call_error<'db>(
     })
 }
 
-fn sol_abi_ty<'db>(
+fn entry_abi_ty<'db>(
     db: &'db dyn MirDb,
     scope: hir::hir_def::scope_graph::ScopeId<'db>,
 ) -> Result<TyId<'db>, LowerError> {
-    resolve_lib_type_path(db, scope, "std::abi::Sol")
-        .ok_or_else(|| LowerError::Unsupported("missing std::abi::Sol".to_string()))
+    hir::analysis::ty::corelib::contract_abi_ty(db, scope)
+        .ok_or_else(|| LowerError::Unsupported("missing std::contracts::DefaultAbi".to_string()))
 }
 
 fn visible_init_arg_fields<'db>(db: &'db dyn MirDb, semantic: SemanticInstance<'db>) -> Box<[u32]> {
@@ -2443,7 +2431,7 @@ fn runtime_synthetic_spec_key<'db>(
             instance_key(callee),
             entry_semantic_args_sort_key(db, &entry_args)
         ),
-        RuntimeSyntheticSpec::TestSuiteRoot { dispatch } => format!(
+        RuntimeSyntheticSpec::TestSuiteRoot { dispatch, .. } => format!(
             "__synthetic:test_suite_root:{}",
             dispatch
                 .iter()
@@ -2608,19 +2596,11 @@ fn runtime_return_plan_key<'db>(
     plan: &RuntimeReturnPlan<'db>,
     mode: IdentityMode,
 ) -> String {
-    match plan {
-        RuntimeReturnPlan::Unit => "unit".to_string(),
-        RuntimeReturnPlan::Value {
-            ty,
-            host,
-            return_value,
-        } => format!(
-            "value:{}:{}:{}",
-            type_identity(db, *ty),
-            target_root_provider_binding_sort_key(db, host),
-            runtime_instance_key_in_mode(db, *return_value, mode),
-        ),
-    }
+    format!(
+        "reply:{}:{}",
+        target_root_provider_binding_sort_key(db, &plan.host),
+        runtime_instance_key_in_mode(db, plan.callee, mode),
+    )
 }
 
 fn target_root_provider_binding_sort_key<'db>(
@@ -2641,7 +2621,7 @@ fn dispatch_default_key<'db>(
     mode: IdentityMode,
 ) -> String {
     match default {
-        DispatchDefault::RevertEmpty => "revert_empty".to_string(),
+        DispatchDefault::Abort => "abort".to_string(),
         DispatchDefault::Call { wrapper } => {
             format!("call:{}", runtime_instance_key_in_mode(db, *wrapper, mode))
         }
@@ -3069,7 +3049,7 @@ pub fn main() -> i32 {
             .first()
             .copied()
             .expect("fixture should define a contract");
-        let abi_ty = sol_abi_ty(db, contract.scope()).expect("Sol ABI type");
+        let abi_ty = entry_abi_ty(db, contract.scope()).expect("contract ABI type");
         let recv = hir::semantic::RecvView::new(db, contract, 0);
         let arm = recv
             .arms(db)
@@ -3138,6 +3118,7 @@ fn other() {}
                 assert_eq!(section.name, RuntimeSectionName::TestSuite);
                 let RuntimeFunctionOwner::Synthetic(RuntimeSyntheticSpec::TestSuiteRoot {
                     dispatch,
+                    ..
                 }) = section.entry.owner(db)
                 else {
                     panic!("the test suite section should be entered through its root");

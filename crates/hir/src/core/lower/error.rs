@@ -133,7 +133,7 @@ pub(super) fn lower_error_struct<'db>(
         Partial::Present(
             PathId::from_ident(db, builder.roots().core)
                 .push_str(db, "error")
-                .push_str_args(db, "ErrorVariant", builder.sol_args()),
+                .push_str_args(db, "ErrorVariant", builder.default_abi_args()),
         ),
     );
 
@@ -429,7 +429,7 @@ fn lower_error_encode_impl<'db>(
     field_specs: &[(IdentId<'db>, TypeId<'db>)],
 ) {
     let impl_trait_idx = builder.ctxt().next_impl_trait_idx();
-    let trait_ref = Partial::Present(builder.core_abi_trait_ref_sol("Encode"));
+    let trait_ref = Partial::Present(builder.default_abi_trait_ref("Encode"));
     let ty = Partial::Present(self_ty);
     builder.with_item_scope(
         TrackedItemVariant::ImplTrait(impl_trait_idx),

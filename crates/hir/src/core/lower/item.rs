@@ -178,6 +178,8 @@ const VIEW_TARGETS: &str = "structs and enums";
 const RAW_PLACE_TARGETS: &str = "functions";
 const COLD_TARGETS: &str = "functions";
 const PAYABLE_TARGETS: &str = "init blocks and recv arms";
+pub(super) const NO_TARGET_OP: AttrRule =
+    AttrRule::unsupported(crate::hir_def::TARGET_OP_ATTR, "extern functions");
 const EXPORT_TARGETS: &str = "free functions";
 const INDEXED_TARGETS: &str = "event fields";
 const POINTER_TARGETS: &str = "type aliases in `core`";
@@ -208,6 +210,7 @@ fn validate_mod_attrs<'db>(
             AttrRule::unsupported("cold", COLD_TARGETS),
             AttrRule::unsupported("export", EXPORT_TARGETS),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
+            NO_TARGET_OP,
             AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
             AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
         ],
@@ -227,6 +230,7 @@ pub(super) fn validate_module_inner_attrs<'db>(
             AttrRule::unsupported("must_use", MUST_USE_TARGETS),
             AttrRule::unsupported("cold", COLD_TARGETS),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
+            NO_TARGET_OP,
             AttrRule::unsupported("abi", ABI_TARGETS),
             AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
             AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
@@ -263,6 +267,16 @@ pub(super) fn validate_func_attrs<'db>(
     } else {
         "fn"
     };
+    // Check placement even when a derived interface contributes only its
+    // signature and the implementation supplies the final function.
+    if kind != FuncKind::Extern {
+        validate_attr_rules(
+            ctxt,
+            attrs.clone(),
+            target(target_kind, name.clone()),
+            &[NO_TARGET_OP],
+        );
+    }
     if kind != FuncKind::Free {
         report_unsupported_attr(
             ctxt,
@@ -312,6 +326,7 @@ fn validate_struct_attrs<'db>(
             AttrRule::unsupported("cold", COLD_TARGETS),
             AttrRule::unsupported("export", EXPORT_TARGETS),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
+            NO_TARGET_OP,
             AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
             AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
         ],
@@ -338,6 +353,7 @@ fn validate_enum_attrs<'db>(
             AttrRule::unsupported("cold", COLD_TARGETS),
             AttrRule::unsupported("export", EXPORT_TARGETS),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
+            NO_TARGET_OP,
             AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
             AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
         ],
@@ -371,6 +387,7 @@ fn validate_type_alias_attrs<'db>(
             AttrRule::unsupported("cold", COLD_TARGETS),
             AttrRule::unsupported("export", EXPORT_TARGETS),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
+            NO_TARGET_OP,
             AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
             AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
         ],
@@ -397,6 +414,7 @@ fn validate_unsupported_item_attrs<'db>(
             AttrRule::unsupported("cold", COLD_TARGETS),
             AttrRule::unsupported("export", EXPORT_TARGETS),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
+            NO_TARGET_OP,
             AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
             AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
         ],
@@ -432,6 +450,7 @@ pub(super) fn validate_for_loop_attrs<'db>(
         &[
             AttrRule::supported("unroll", UNROLL_FORM, "`#[unroll]` or `#[unroll(never)]`"),
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
+            NO_TARGET_OP,
             AttrRule::unsupported("cfg", CFG_TARGETS),
             AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
             AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
@@ -439,10 +458,15 @@ pub(super) fn validate_for_loop_attrs<'db>(
     );
 }
 
-pub(super) const UNSUPPORTED_MEMBER_ATTR_NAMES: &[&str] =
-    &["payable", "cfg", "contract_init", "contract_runtime"];
+pub(super) const UNSUPPORTED_MEMBER_ATTR_NAMES: &[&str] = &[
+    "payable",
+    crate::hir_def::TARGET_OP_ATTR,
+    "cfg",
+    "contract_init",
+    "contract_runtime",
+];
 
-/// Reports `payable`, `cfg`, and manual contract root attrs on a field, variant or other part of an item.
+/// Reports unsupported attributes on a field, variant or other part of an item.
 pub(super) fn report_unsupported_member_attrs<'db>(
     ctxt: &mut FileLowerCtxt<'db>,
     attrs: Option<ast::AttrList>,
@@ -455,6 +479,7 @@ pub(super) fn report_unsupported_member_attrs<'db>(
         target(kind, name),
         &[
             AttrRule::unsupported("payable", PAYABLE_TARGETS),
+            NO_TARGET_OP,
             AttrRule::unsupported("cfg", CFG_TARGETS),
             AttrRule::unsupported("contract_init", MANUAL_CONTRACT_ROOT_TARGETS),
             AttrRule::unsupported("contract_runtime", MANUAL_CONTRACT_ROOT_TARGETS),
@@ -855,6 +880,7 @@ impl<'db> Func<'db> {
         if pushed_shadows {
             ctxt.pop_quote_capture_shadows();
         }
+        super::attr::record_quoted_attrs(ctxt, fn_, ast.attr_list());
         ctxt.leave_item_scope(fn_)
     }
 }
@@ -1220,12 +1246,6 @@ impl<'db> Trait<'db> {
                             );
                             return;
                         }
-                        validate_assoc_item_attrs(
-                            ctxt,
-                            c.attr_list(),
-                            "const",
-                            c.name().map(|n| n.text().to_string()),
-                        );
                         let Some(constant) = AssocConstDef::lower_quoted(ctxt, c) else {
                             return;
                         };
@@ -1242,12 +1262,6 @@ impl<'db> Trait<'db> {
                             );
                             return;
                         }
-                        validate_assoc_item_attrs(
-                            ctxt,
-                            t.attr_list(),
-                            "type",
-                            t.alias().map(|n| n.text().to_string()),
-                        );
                         let Some(alias) = AssocTyDef::lower_quoted(ctxt, t) else {
                             return;
                         };

@@ -5,7 +5,7 @@ use crate::analysis::{
         abi_struct_field_checks,
         abi_ty::{is_composite_event_ty, is_dynamic_event_ty},
         adt_def::AdtRef,
-        corelib::{resolve_core_trait, resolve_lib_trait_path, resolve_lib_type_path},
+        corelib::{contract_abi_ty, resolve_core_trait, resolve_lib_trait_path},
         trait_def::TraitInstId,
         trait_resolution::{GoalSatisfiability, TraitSolveCx, is_goal_satisfiable},
         ty_lower::lower_hir_ty,
@@ -392,7 +392,7 @@ fn semantic_field_type_errors<'db>(
         let assumptions = constraints_for(db, abi_struct.into());
         let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
         let traits = (
-            resolve_lib_type_path(db, scope, "std::abi::Sol"),
+            contract_abi_ty(db, scope),
             resolve_core_trait(db, scope, &["abi", "AbiSize"]),
             resolve_core_trait(db, scope, &["abi", "Encode"]),
             resolve_lib_trait_path(db, scope, "std::abi::SolCompat"),

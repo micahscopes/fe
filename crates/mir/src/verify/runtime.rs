@@ -6,9 +6,9 @@ use crate::{
     db::MirDb,
     instance::RuntimeInstance,
     runtime::{
-        RExpr, RStmt, RTerminator, RuntimeBody, RuntimeBuiltin, RuntimeCarrier, RuntimeClass,
-        RuntimeExitBehavior, RuntimeInterfaceSignature, RuntimeLocalRoot, RuntimeProgramView,
-        ScalarClass, ScalarRepr, ScalarRole,
+        RExpr, RStmt, RTerminator, RuntimeBody, RuntimeCarrier, RuntimeClass, RuntimeExitBehavior,
+        RuntimeInterfaceSignature, RuntimeLocalRoot, RuntimeProgramView, ScalarClass, ScalarRepr,
+        ScalarRole,
         class::{expr_result_class, verify_address_operand, verify_word_value},
         place::{
             runtime_value_class, scalar_class_from_const, verify_enum_handle,
@@ -249,15 +249,7 @@ fn verify_assign<'db>(
     {
         return Err(VerifyError::InvalidExprClass(dst));
     }
-    if dst_class.is_none()
-        && matches!(
-            expr,
-            RExpr::Call { .. }
-                | RExpr::Builtin(
-                    RuntimeBuiltin::CallDataCopy { .. } | RuntimeBuiltin::CodeCopy { .. }
-                )
-        )
-    {
+    if dst_class.is_none() && matches!(expr, RExpr::Call { .. }) {
         return Ok(());
     }
     if dst_class.is_none() && expr_class.is_some() {

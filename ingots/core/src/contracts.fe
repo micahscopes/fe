@@ -1,5 +1,6 @@
 use super::abi::{Abi, AbiSize, ByteInput, Decode, Encode, encode_return_alloc}
 use super::marker::Droppable
+use super::option::Option
 use super::ptr::MemSpan
 
 /// Host interface required by compiler-generated contract entrypoints.
@@ -12,8 +13,28 @@ pub trait ContractHost {
     /// ABI input source for contract initialization (e.g. constructor args).
     type InitInput: ByteInput
 
+    /// Check the entry's payment declaration before reading any arguments.
+    fn check_entry(self, _ payable: bool)
+
     fn input(self) -> Self::Input
+    fn init_input_at(self, _ image_len: u256) -> Self::InitInput
     fn init_input<F>(mut self, _: F) -> ref Self::InitInput
+
+    #[inline(always)]
+    fn decode_init_args<A: Abi, T: Decode<A>>(self, _ image_len: u256) -> T
+        where Self::InitInput: Droppable
+    {
+        let input = self.init_input_at(image_len)
+        T::decode_from_bounded(input, 0, input.len())
+    }
+
+    /// Publish the runtime image as it stands.
+    fn finish_init(self, _ offset: u256, _ len: u256) -> !
+
+    /// Append the constructor's immutable data to the runtime image.
+    /// The caller supplies a live buffer of fully initialized bytes.
+    /// Its last use is the call to the host.
+    unsafe fn finish_init_with_data(self, _ offset: u256, _ len: u256, _ data: *u8, _ size: usize) -> !
 
     fn create_contract<F>(mut self, _: F) -> !
     fn abort(self) -> !
@@ -23,12 +44,23 @@ pub trait ContractHost {
         self.return_bytes(data: MemSpan::empty())
     }
 
-    fn runtime_selector<A: Abi>(self) -> A::Selector {
+    /// A short input selects the fallback. Reading a padded word first
+    /// could turn a short prefix into a valid selector ending in zero.
+    #[inline(always)]
+    fn try_runtime_selector<A: Abi>(self) -> Option<A::Selector> {
         let input = self.input()
         if input.len() < A::SELECTOR_SIZE {
-            self.abort()
+            Option::None
+        } else {
+            Option::Some(A::selector_from_prefix(input.word_at(0)))
         }
-        A::selector_from_prefix(input.word_at(0))
+    }
+
+    fn runtime_selector<A: Abi>(self) -> A::Selector {
+        match self.try_runtime_selector<A>() {
+            Option::Some(selector) => selector,
+            Option::None => self.abort(),
+        }
     }
 
     /// A decoder of `input()` positioned after the selector.

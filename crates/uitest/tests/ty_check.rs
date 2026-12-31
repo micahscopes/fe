@@ -1486,8 +1486,12 @@ struct DummyHost {}
 impl ContractHost for DummyHost {
     type Input = CallData
     type InitInput = CallData
+    fn check_entry(self, _: bool) { loop {} }
     fn input(self) -> Self::Input { loop {} }
+    fn init_input_at(self, _: u256) -> Self::InitInput { loop {} }
     fn init_input<F>(mut self, _: F) -> ref Self::InitInput { loop {} }
+    fn finish_init(self, _: u256, _: u256) -> ! { loop {} }
+    unsafe fn finish_init_with_data(self, _: u256, _: u256, _: *u8, _: usize) -> ! { loop {} }
     fn create_contract<F>(mut self, _: F) -> ! { loop {} }
     fn abort(self) -> ! { loop {} }
     fn return_bytes(self, data: MemSpan) -> ! { loop {} }

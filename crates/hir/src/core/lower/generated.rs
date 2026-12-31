@@ -1002,21 +1002,9 @@ impl<'db> FileLowerCtxt<'db> {
                 match item.kind() {
                     Some(ast::ItemKind::Func(f)) => func = Some(f),
                     Some(ast::ItemKind::TypeAlias(alias)) => {
-                        super::item::validate_assoc_item_attrs(
-                            ctxt,
-                            alias.attr_list(),
-                            "type",
-                            alias.alias().map(|n| n.text().to_string()),
-                        );
                         ty = AssocTyDef::lower_quoted(ctxt, alias)
                     }
                     Some(ast::ItemKind::Const(c)) => {
-                        super::item::validate_assoc_item_attrs(
-                            ctxt,
-                            c.attr_list(),
-                            "const",
-                            c.name().map(|n| n.text().to_string()),
-                        );
                         constant = AssocConstDef::lower_quoted(ctxt, c)
                     }
                     _ => ctxt.report_generation_error("item is not an associated member"),
@@ -2165,6 +2153,12 @@ impl<'db> AssocTyDef<'db> {
         alias: ast::TypeAlias,
     ) -> Option<Self> {
         use parser::ast::GenericParamsOwner;
+        super::item::validate_assoc_item_attrs(
+            ctxt,
+            alias.attr_list(),
+            "type",
+            alias.alias().map(|n| n.text().to_string()),
+        );
         if alias.generic_params().is_some() {
             ctxt.report_generation_error("associated types cannot declare generic parameters");
             return None;
@@ -2180,6 +2174,12 @@ impl<'db> AssocTyDef<'db> {
 
 impl<'db> AssocConstDef<'db> {
     pub(super) fn lower_quoted(ctxt: &mut FileLowerCtxt<'db>, c: ast::Const) -> Option<Self> {
+        super::item::validate_assoc_item_attrs(
+            ctxt,
+            c.attr_list(),
+            "const",
+            c.name().map(|n| n.text().to_string()),
+        );
         if c.uses_clause().is_some() {
             ctxt.report_generation_error("associated constants cannot declare effects");
             return None;
