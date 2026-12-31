@@ -264,41 +264,51 @@ fn manual_contract_root_attr_parses_valid_forms() {
 fn init() uses (evm: mut Evm) {}
 
 #[contract_runtime(Coin)]
-fn runtime() uses (evm: mut Evm) {}"#,
+fn runtime() uses (evm: mut Evm) {}
+
+struct Surface {}
+
+#[contract_init(Token, Surface)]
+fn install() uses (evm: mut Evm) {}
+
+#[contract_runtime(Token, Surface)]
+fn dispatch() uses (evm: mut Evm) {}"#,
     );
     let (top_mod, _) = db.top_mod(file);
     let funcs = top_mod.all_funcs(&db);
-    let init = funcs
-        .iter()
-        .copied()
-        .find(|func| {
-            func.name(&db)
-                .to_opt()
-                .is_some_and(|name| name.data(&db) == "init")
-        })
-        .expect("missing init");
-    let runtime = funcs
-        .iter()
-        .copied()
-        .find(|func| {
-            func.name(&db)
-                .to_opt()
-                .is_some_and(|name| name.data(&db) == "runtime")
-        })
-        .expect("missing runtime");
+    let attr = |name: &str| {
+        funcs
+            .iter()
+            .find(|func| {
+                func.name(&db)
+                    .to_opt()
+                    .is_some_and(|id| id.data(&db) == name)
+            })
+            .unwrap()
+            .manual_contract_root_attr(&db)
+    };
 
-    assert_eq!(
-        init.manual_contract_root_attr(&db),
-        Some(ManualContractRootAttr::Init {
-            contract_name: fe_hir::hir_def::StringId::new(&db, "Coin".to_string()),
-        })
-    );
-    assert_eq!(
-        runtime.manual_contract_root_attr(&db),
-        Some(ManualContractRootAttr::Runtime {
-            contract_name: fe_hir::hir_def::StringId::new(&db, "Coin".to_string()),
-        })
-    );
+    for (init, runtime, object, interface) in [
+        ("init", "runtime", "Coin", None),
+        ("install", "dispatch", "Token", Some("Surface")),
+    ] {
+        let contract_name = fe_hir::hir_def::StringId::new(&db, object.to_string());
+        let interface = interface.map(|name| fe_hir::hir_def::IdentId::new(&db, name.to_string()));
+        assert_eq!(
+            attr(init),
+            Some(ManualContractRootAttr::Init {
+                contract_name,
+                interface
+            })
+        );
+        assert_eq!(
+            attr(runtime),
+            Some(ManualContractRootAttr::Runtime {
+                contract_name,
+                interface
+            })
+        );
+    }
 }
 
 #[test]

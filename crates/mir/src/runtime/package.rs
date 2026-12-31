@@ -44,7 +44,7 @@ use crate::{
         RuntimeTypeEnv, provider_class_for_target_in_env, top_level_class_for_ty_in_env,
         validate_runtime_array_extents_in_env,
     },
-    runtime::object_name::{ObjectId, assign_object_names},
+    runtime::object_name::{IngotContract, ObjectId, assign_object_names},
     runtime::root_effects::{
         EntryEffectContext, entry_semantic_args_plan, target_root_provider_materialization,
     },
@@ -94,12 +94,42 @@ impl std::fmt::Display for LowerError {
 
 impl std::error::Error for LowerError {}
 
+/// One interface is shared by the two roots of a named object.
+/// Keep the original functions for consumers of their checked bodies.
 #[derive(Clone, Copy)]
-struct ManualContractRoot<'db> {
+pub struct ManualContractInterface<'db> {
+    pub ty: TyId<'db>,
+    pub init: Func<'db>,
+    pub runtime: Func<'db>,
+}
+
+#[derive(Default)]
+struct ManualRoots<'db> {
+    init: Option<ManualRoot<'db>>,
+    runtime: Option<ManualRoot<'db>>,
+}
+
+struct ManualRoot<'db> {
     func: Func<'db>,
-    instance: RuntimeInstance<'db>,
-    contract_name: &'db str,
-    section: ManualContractSection,
+    interface: Option<TyId<'db>>,
+}
+
+impl<'db> ManualRoots<'db> {
+    fn interface(&self, name: &str) -> Result<Option<ManualContractInterface<'db>>, LowerError> {
+        let published = |root: &ManualRoot<'db>| root.interface.map(|ty| (root.func, ty));
+        match (
+            self.init.as_ref().and_then(published),
+            self.runtime.as_ref().and_then(published),
+        ) {
+            (None, None) => Ok(None),
+            (Some((init, ty)), Some((runtime, other))) if ty == other => {
+                Ok(Some(ManualContractInterface { ty, init, runtime }))
+            }
+            _ => Err(LowerError::Unsupported(format!(
+                "both roots of `{name}` must name the same interface"
+            ))),
+        }
+    }
 }
 
 type ObjectSections<'db> = Vec<(RuntimeSectionName, RuntimeInstance<'db>)>;
@@ -1109,41 +1139,14 @@ fn manual_contract_objects<'db>(
     db: &'db dyn MirDb,
     top_mod: TopLevelMod<'db>,
 ) -> Result<Vec<ObjectSpecWithRoots<'db>>, LowerError> {
-    let roots = discover_manual_contract_roots(db, top_mod)?;
-    let mut by_contract =
-        FxHashMap::<String, (Option<RuntimeInstance<'db>>, Option<RuntimeInstance<'db>>)>::default(
-        );
-    for root in roots {
-        let entry = by_contract
-            .entry(root.contract_name.to_string())
-            .or_insert((None, None));
-        match root.section {
-            ManualContractSection::Init => {
-                if entry.0.replace(root.instance).is_some() {
-                    return Err(LowerError::Unsupported(format!(
-                        "duplicate #[contract_init({})] root in package",
-                        root.contract_name
-                    )));
-                }
-            }
-            ManualContractSection::Runtime => {
-                if entry.1.replace(root.instance).is_some() {
-                    return Err(LowerError::Unsupported(format!(
-                        "duplicate #[contract_runtime({})] root in package",
-                        root.contract_name
-                    )));
-                }
-            }
-        }
-    }
-
+    let by_contract = discover_manual_contract_roots(db, top_mod)?;
     let high_level_names = top_mod
         .all_contracts(db)
         .iter()
         .filter_map(|contract| contract.name(db).to_opt().map(|name| name.data(db).clone()))
         .collect::<FxHashSet<_>>();
     for contract_name in by_contract.keys() {
-        if high_level_names.contains(contract_name) {
+        if high_level_names.contains(*contract_name) {
             return Err(LowerError::Unsupported(format!(
                 "manual contract roots for `{contract_name}` conflict with a high-level contract of the same name"
             )));
@@ -1152,20 +1155,23 @@ fn manual_contract_objects<'db>(
 
     let mut objects = by_contract
         .into_iter()
-        .map(|(contract_name, (init, runtime))| {
+        .map(|(contract_name, pair)| {
+            pair.interface(contract_name)?;
             let mut sections = Vec::new();
             let mut roots = Vec::new();
-            if let Some(init) = init {
+            if let Some(ManualRoot { func, .. }) = pair.init {
+                let init = manual_contract_root_instance(db, func)?;
                 sections.push((RuntimeSectionName::Init, init));
                 roots.push(init);
             }
-            if let Some(runtime) = runtime {
+            if let Some(ManualRoot { func, .. }) = pair.runtime {
+                let runtime = manual_contract_root_instance(db, func)?;
                 sections.push((RuntimeSectionName::Runtime, runtime));
                 roots.push(runtime);
             }
-            (ObjectId::manual(top_mod, &contract_name), sections, roots)
+            Ok((ObjectId::manual(top_mod, contract_name), sections, roots))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, LowerError>>()?;
     objects.sort_by_cached_key(|(id, _, _)| id.sort_key(db));
     Ok(objects)
 }
@@ -1178,8 +1184,8 @@ fn manual_contract_object_for_root<'db>(
         return Ok(None);
     };
     let contract_name = match attr {
-        ManualContractRootAttr::Init { contract_name }
-        | ManualContractRootAttr::Runtime { contract_name } => contract_name.data(db),
+        ManualContractRootAttr::Init { contract_name, .. }
+        | ManualContractRootAttr::Runtime { contract_name, .. } => contract_name.data(db),
         ManualContractRootAttr::Error(err) => {
             return Err(LowerError::Unsupported(format!(
                 "invalid manual contract root attr on `{}`: {err:?}",
@@ -1196,11 +1202,31 @@ fn manual_contract_object_for_root<'db>(
         .find(|(candidate, _, _)| *candidate == id))
 }
 
+impl<'db> IngotContract<'db> {
+    pub fn manual_interface(
+        &self,
+        db: &'db dyn MirDb,
+    ) -> Result<Option<ManualContractInterface<'db>>, LowerError> {
+        let ObjectId::ManualContract { top_mod, .. } = self.id else {
+            return Ok(None);
+        };
+        let contracts = discover_manual_contract_roots(db, top_mod)?;
+        match contracts
+            .into_iter()
+            .find(|(name, _)| ObjectId::manual(top_mod, name) == self.id)
+        {
+            Some((name, pair)) => pair.interface(name),
+            None => Ok(None),
+        }
+    }
+}
+
+// ABI-only builds and object lowering must agree about each root pair.
 fn discover_manual_contract_roots<'db>(
     db: &'db dyn MirDb,
     top_mod: TopLevelMod<'db>,
-) -> Result<Vec<ManualContractRoot<'db>>, LowerError> {
-    let mut roots = Vec::new();
+) -> Result<FxHashMap<&'db str, ManualRoots<'db>>, LowerError> {
+    let mut roots = FxHashMap::<&str, ManualRoots<'db>>::default();
     for &func in top_mod.all_funcs(db) {
         if func.top_mod(db) != top_mod {
             continue;
@@ -1208,13 +1234,23 @@ fn discover_manual_contract_roots<'db>(
         let Some(attr) = func.manual_contract_root_attr(db) else {
             continue;
         };
-        let (contract_name, section) = match attr {
-            ManualContractRootAttr::Init { contract_name } => {
-                (contract_name.data(db), ManualContractSection::Init)
-            }
-            ManualContractRootAttr::Runtime { contract_name } => {
-                (contract_name.data(db), ManualContractSection::Runtime)
-            }
+        let (contract_name, section, interface) = match attr {
+            ManualContractRootAttr::Init {
+                contract_name,
+                interface,
+            } => (
+                contract_name.data(db).as_str(),
+                ManualContractSection::Init,
+                interface,
+            ),
+            ManualContractRootAttr::Runtime {
+                contract_name,
+                interface,
+            } => (
+                contract_name.data(db).as_str(),
+                ManualContractSection::Runtime,
+                interface,
+            ),
             ManualContractRootAttr::Error(err) => {
                 return Err(LowerError::Unsupported(format!(
                     "invalid manual contract root attr on `{}`: {err:?}",
@@ -1234,23 +1270,25 @@ fn discover_manual_contract_roots<'db>(
                     .unwrap_or_else(|| "<anonymous>".to_string())
             )));
         }
-        roots.push(ManualContractRoot {
-            func,
-            instance: manual_contract_root_instance(db, func)?,
-            contract_name,
-            section,
-        });
+        let pair = roots.entry(contract_name).or_default();
+        let (slot, attr_name) = match section {
+            ManualContractSection::Init => (&mut pair.init, "contract_init"),
+            ManualContractSection::Runtime => (&mut pair.runtime, "contract_runtime"),
+        };
+        if slot.is_some() {
+            return Err(LowerError::Unsupported(format!(
+                "duplicate #[{attr_name}({contract_name})] root in package"
+            )));
+        }
+        let interface = interface.map(|ident| {
+            hir::semantic::manual_interface_type(db, func, ident).ok_or_else(|| {
+                LowerError::Unsupported(format!(
+                    "#[{attr_name}({contract_name}, {})] requires a visible, non-generic interface struct or tuple", ident.data(db)
+                ))
+            })
+        }).transpose()?;
+        *slot = Some(ManualRoot { func, interface });
     }
-    roots.sort_by_key(|root| {
-        (
-            root.contract_name.to_string(),
-            matches!(root.section, ManualContractSection::Runtime),
-            root.func
-                .name(db)
-                .to_opt()
-                .map(|name| name.data(db).to_string()),
-        )
-    });
     Ok(roots)
 }
 
@@ -2866,10 +2904,10 @@ fn symbol_base_for_runtime_instance<'db>(
         RuntimeSyntheticSpec::TestSuiteRoot { .. } => "test_suite_root".to_string(),
         RuntimeSyntheticSpec::ManualContractRoot { func, .. } => {
             let (contract_name, section) = match func.manual_contract_root_attr(db) {
-                Some(ManualContractRootAttr::Init { contract_name }) => {
+                Some(ManualContractRootAttr::Init { contract_name, .. }) => {
                     (contract_name.data(db), ManualContractSection::Init)
                 }
-                Some(ManualContractRootAttr::Runtime { contract_name }) => {
+                Some(ManualContractRootAttr::Runtime { contract_name, .. }) => {
                     (contract_name.data(db), ManualContractSection::Runtime)
                 }
                 Some(ManualContractRootAttr::Error(_)) | None => {

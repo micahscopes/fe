@@ -188,8 +188,8 @@ pub fn ingot_contracts<'db>(db: &'db dyn MirDb, ingot: Ingot<'db>) -> Vec<IngotC
         for &func in top_mod.all_funcs(db) {
             if func.top_mod(db) == top_mod
                 && let Some(
-                    ManualContractRootAttr::Init { contract_name }
-                    | ManualContractRootAttr::Runtime { contract_name },
+                    ManualContractRootAttr::Init { contract_name, .. }
+                    | ManualContractRootAttr::Runtime { contract_name, .. },
                 ) = func.manual_contract_root_attr(db)
             {
                 manual.insert(ObjectId::manual(top_mod, contract_name.data(db)));

@@ -9,11 +9,12 @@ use common::ingot::IngotKind;
 use ruint::aliases::U256;
 
 use crate::analysis::HirAnalysisDb;
+use crate::analysis::semantic::consts::bool_const;
 use crate::analysis::semantic::{
-    EvalOutcome, GenericSubst, SemConstScalar, SemConstValue, eval_body_owner_const,
+    EvalOutcome, GenericSubst, SemConstId, SemConstScalar, SemConstValue, eval_body_owner_const,
     eval_body_owner_const_with_args, sem_const_ty,
 };
-use crate::analysis::ty::corelib::{concrete_usize, resolve_lib_trait_path};
+use crate::analysis::ty::corelib::{concrete_usize, resolve_lib_func_path, resolve_lib_trait_path};
 use crate::analysis::ty::evidence::prove;
 use crate::analysis::ty::normalize::normalize_ty;
 use crate::analysis::ty::trait_def::{TraitInstId, assoc_const_body_template_for_trait_inst};
@@ -22,7 +23,7 @@ use crate::analysis::ty::trait_resolution::TraitSolveCx;
 use crate::analysis::ty::ty_check::BodyOwner;
 use crate::analysis::ty::{
     adt_def::{AdtRef, ConcreteTypeView, instantiate_adt_field_for_concrete_demand},
-    const_ty::{ConcreteArrayLengthError, demand_concrete_array_length},
+    const_ty::{ConcreteArrayLengthError, const_ty_from_sem_const, demand_concrete_array_length},
     ty_def::{InvalidCause, PrimTy, TyBase, TyData, TyId},
 };
 use crate::core::hir_def::scope_graph::ScopeId;
@@ -489,20 +490,18 @@ pub(crate) fn is_composite_event_ty(db: &dyn HirAnalysisDb, ty: TyId<'_>) -> boo
         )
 }
 
-/// The value of `<ty as SolCompat>::SOL_TYPE` as a string, if `ty`
-/// implements `std::abi::SolCompat` and the value's `AsBytes` conversion
-/// evaluates at compile time.
-fn declared_sol_compat_abi_type<'db>(
+fn associated_value<'db>(
     db: &'db dyn HirAnalysisDb,
-    ty: TyId<'db>,
     scope: ScopeId<'db>,
-) -> Option<String> {
-    let solve_cx = TraitSolveCx::new(db, scope);
-    let sol_compat = resolve_lib_trait_path(db, scope, "std::abi::SolCompat")?;
-    let inst = TraitInstId::new_simple(db, sol_compat, vec![ty]);
-    let sol_type_name = IdentId::new(db, "SOL_TYPE".to_string());
-    let (body, template_ty, subst) =
-        assoc_const_body_template_for_trait_inst(db, solve_cx, inst, sol_type_name)?;
+    inst: TraitInstId<'db>,
+    name: &str,
+) -> Option<SemConstId<'db>> {
+    let (body, template_ty, subst) = assoc_const_body_template_for_trait_inst(
+        db,
+        TraitSolveCx::new(db, scope),
+        inst,
+        IdentId::new(db, name.to_owned()),
+    )?;
     let expected = normalize_ty(
         db,
         template_ty,
@@ -516,7 +515,77 @@ fn declared_sol_compat_abi_type<'db>(
     ) else {
         return None;
     };
+    Some(value)
+}
 
+fn label<'db>(db: &'db dyn HirAnalysisDb, value: SemConstId<'db>) -> Option<String> {
+    let SemConstValue::Scalar {
+        ty,
+        value: SemConstScalar::Bytes(bytes),
+    } = value.value(db)
+    else {
+        return None;
+    };
+    if !ty.is_string(db) {
+        return None;
+    }
+    // Fixed strings carry leading zero padding up to their capacity.
+    let text = std::str::from_utf8(bytes).ok()?.trim_start_matches('\0');
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// Ask the Fe ABI library for the description of a checked entry. A named
+/// method can have an empty effect list. Creation and fallback have no list.
+pub fn declaration_label<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    accepts_value: bool,
+    effects: Option<&[crate::semantic::EffectRequirement<'db>]>,
+) -> Option<String> {
+    let func = resolve_lib_func_path(db, scope, "std::abi::entry::declaration_label")?;
+    let args = [
+        accepts_value,
+        effects.is_some(),
+        effects.is_some_and(|row| !row.is_empty()),
+        effects.is_some_and(|row| row.iter().any(|effect| effect.is_mut)),
+    ]
+    .into_iter()
+    .map(|value| bool_const(db, value))
+    .collect();
+    let owner = BodyOwner::func(db, func);
+    let subst = GenericSubst::for_body_owner(db, owner, Vec::new());
+    let EvalOutcome::Ready(value) = eval_body_owner_const_with_args(db, owner, subst, args) else {
+        return None;
+    };
+    label(db, value)
+}
+
+/// Explicit roots name a policy. The library supplies a description only
+/// when that policy is meaningful for this kind of entry.
+pub fn publication_label<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    policy: TyId<'db>,
+    method: bool,
+) -> Option<String> {
+    let trait_ = resolve_lib_trait_path(db, scope, "std::abi::entry::Label")?;
+    let kind = TyId::const_ty(db, const_ty_from_sem_const(db, bool_const(db, method)));
+    let inst = TraitInstId::new_simple(db, trait_, vec![policy, kind]);
+    label(db, associated_value(db, scope, inst, "NAME")?)
+}
+
+/// The value of `<ty as SolCompat>::SOL_TYPE` as a string, if `ty`
+/// implements `std::abi::SolCompat` and the value's `AsBytes` conversion
+/// evaluates at compile time.
+fn declared_sol_compat_abi_type<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    scope: ScopeId<'db>,
+) -> Option<String> {
+    let solve_cx = TraitSolveCx::new(db, scope);
+    let sol_compat = resolve_lib_trait_path(db, scope, "std::abi::SolCompat")?;
+    let inst = TraitInstId::new_simple(db, sol_compat, vec![ty]);
+    let value = associated_value(db, scope, inst, "SOL_TYPE")?;
     // `SolCompat::S` is any `AsBytes` type, so read the bytes the way the
     // event `TOPIC0` hash does: through its `as_bytes` method.
     let as_bytes = resolve_lib_trait_path(db, scope, "core::AsBytes")?;

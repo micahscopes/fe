@@ -68,8 +68,14 @@ pub enum LoopUnrollAttr {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum ManualContractRootAttr<'db> {
-    Init { contract_name: StringId<'db> },
-    Runtime { contract_name: StringId<'db> },
+    Init {
+        contract_name: StringId<'db>,
+        interface: Option<IdentId<'db>>,
+    },
+    Runtime {
+        contract_name: StringId<'db>,
+        interface: Option<IdentId<'db>>,
+    },
     Error(ManualContractRootAttrError),
 }
 
@@ -222,21 +228,32 @@ fn parse_manual_contract_root_attr_spec<'db>(
     name: &str,
     attr: &KeywordAttrSpec,
 ) -> Result<ManualContractRootAttr<'db>, ManualContractRootAttrError> {
-    if attr.has_value || !attr.has_args || attr.args.len() != 1 {
-        return Err(ManualContractRootAttrError::InvalidForm);
+    let invalid = ManualContractRootAttrError::InvalidForm;
+    if attr.has_value || !attr.has_args || !(1..=2).contains(&attr.args.len()) {
+        return Err(invalid);
     }
-
-    let arg = &attr.args[0];
-    if arg.has_value {
-        return Err(ManualContractRootAttrError::InvalidForm);
-    }
-    let Some(key) = arg.key.as_deref() else {
-        return Err(ManualContractRootAttrError::InvalidForm);
+    let ident = |arg: &KeywordAttrArgSpec| {
+        if arg.has_value {
+            return Err(invalid);
+        }
+        arg.key.clone().ok_or(invalid)
     };
-    let contract_name = StringId::new(db, key.to_string());
+    let contract_name = StringId::new(db, ident(&attr.args[0])?);
+    let interface = attr
+        .args
+        .get(1)
+        .map(ident)
+        .transpose()?
+        .map(|key| IdentId::new(db, key));
     match name {
-        "contract_init" => Ok(ManualContractRootAttr::Init { contract_name }),
-        "contract_runtime" => Ok(ManualContractRootAttr::Runtime { contract_name }),
+        "contract_init" => Ok(ManualContractRootAttr::Init {
+            contract_name,
+            interface,
+        }),
+        "contract_runtime" => Ok(ManualContractRootAttr::Runtime {
+            contract_name,
+            interface,
+        }),
         _ => Err(ManualContractRootAttrError::InvalidForm),
     }
 }

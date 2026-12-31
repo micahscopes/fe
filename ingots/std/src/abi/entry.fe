@@ -1,0 +1,62 @@
+//! A public ABI has one mutability label. The receiver keeps its payment
+//! and access declarations separately, so accepting value never grants a write.
+
+use ingot::contracts::{NonPayable, Payable, Pure, View}
+
+pub enum Mutability {
+    Pure,
+    View,
+    NonPayable,
+    Payable,
+}
+
+/// Only methods with a selector can be declared pure or view.
+/// A payable reader may accept value without writing state.
+pub(ingot) const fn entry_mutability(
+    _ accepts_value: bool,
+    _ method: bool,
+    _ has_effects: bool,
+    _ writes: bool,
+) -> Mutability {
+    if accepts_value {
+        Mutability::Payable
+    } else if !method || writes {
+        Mutability::NonPayable
+    } else if has_effects {
+        Mutability::View
+    } else {
+        Mutability::Pure
+    }
+}
+
+// Only these policies can name an entry in the emitted interface.
+pub(ingot) trait Label<const METHOD: bool> {
+    const NAME: String<10>
+}
+
+impl<const METHOD: bool> Label<METHOD> for Payable {
+    const NAME: String<10> = "payable"
+}
+impl<const METHOD: bool> Label<METHOD> for NonPayable {
+    const NAME: String<10> = "nonpayable"
+}
+impl Label<true> for View {
+    const NAME: String<10> = "view"
+}
+impl Label<true> for Pure {
+    const NAME: String<10> = "pure"
+}
+
+pub(ingot) const fn declaration_label(
+    _ accepts_value: bool,
+    _ method: bool,
+    _ has_effects: bool,
+    _ writes: bool,
+) -> String<10> {
+    match entry_mutability(accepts_value, method, has_effects, writes) {
+        Mutability::Payable => <Payable as Label<true>>::NAME,
+        Mutability::NonPayable => <NonPayable as Label<true>>::NAME,
+        Mutability::View => <View as Label<true>>::NAME,
+        Mutability::Pure => <Pure as Label<true>>::NAME,
+    }
+}

@@ -1,0 +1,34 @@
+use core::MsgVariant
+use core::contracts::ContractHost
+use std::abi::{Sol, sol}
+use std::contracts::{Constructor, EntryMode, Method, NonPayable, View}
+use std::evm::{Ctx, Evm}
+
+pub msg Read {
+    #[selector = sol("height()")]
+    Height {} -> u256,
+}
+
+// The interface refers to a checked message. No wrapper contract is needed.
+pub struct Reader { creation: Constructor<(), NonPayable>, height: Method<Read::Height, View> }
+
+#[contract_init(Chain, Reader)]
+fn install() uses (evm: mut Evm) {
+    if !<NonPayable as EntryMode>::PAYABLE && evm.value().as_wei() != 0 {
+        evm.abort()
+    }
+    evm.create_contract(dispatch)
+}
+
+#[contract_runtime(Chain, Reader)]
+fn dispatch() uses (evm: mut Evm) {
+    let selector = evm.runtime_selector<Sol>()
+    if selector != <Read::Height as MsgVariant<Sol>>::SELECTOR {
+        evm.abort()
+    }
+    if !<View as EntryMode>::PAYABLE && evm.value().as_wei() != 0 {
+        evm.abort()
+    }
+    let height = evm.block_number()
+    evm.return_value<Sol, u256>(height)
+}

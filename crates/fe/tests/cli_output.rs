@@ -972,6 +972,45 @@ fn test_cli_build_actor_publication_abi() {
 }
 
 #[test]
+fn test_cli_build_manual_roots_emit_their_own_interface() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/cli_output/emit_abi/manual");
+    let tmp = tempdir().expect("tempdir");
+    let out = tmp.path().join("out");
+    let (output, status) = run_fe_main(&[
+        "build",
+        "--emit",
+        "bytecode,runtime-bytecode,abi,metadata",
+        "--out-dir",
+        out.to_str().unwrap(),
+        fixture.to_str().unwrap(),
+    ]);
+    assert_eq!(status, 0, "{output}");
+    for image in ["Chain.bin", "Chain.runtime.bin"] {
+        assert!(
+            !fs::read_to_string(out.join(image))
+                .unwrap()
+                .trim()
+                .is_empty(),
+            "{image}"
+        );
+    }
+    let json = |file: &str| -> Value {
+        serde_json::from_slice(&fs::read(out.join(file)).unwrap()).unwrap()
+    };
+    let abi = json("Chain.abi.json");
+    assert_eq!(
+        abi,
+        serde_json::json!([
+            {"type":"constructor", "inputs":[], "stateMutability":"nonpayable"},
+            {"type":"function", "name":"height", "inputs":[],
+             "outputs":[{"name":"", "type":"uint256"}], "stateMutability":"view"}
+        ])
+    );
+    assert_eq!(json("Chain.metadata.json")["output"]["abi"], abi);
+}
+
+#[test]
 fn test_cli_build_emit_abi_writes_json_artifact() {
     let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/cli_output/emit_abi/abi_contract.fe");
@@ -6033,6 +6072,63 @@ fn test_cli_build_workspace_collisions_are_rejected() {
     let (output, exit_code) = run_fe_main_in_dir(&["build"], &root);
     assert_ne!(exit_code, 0, "expected non-zero exit code:\n{output}");
     snap_test!(output, snapshot_path.to_str().unwrap());
+}
+
+#[test]
+fn test_cli_abi_cleanup_respects_the_publishing_workspace_member() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let out = root.join("out");
+    fs::write(
+        root.join("fe.toml"),
+        r#"[workspace]
+name = "readers"
+version = "0.1.0"
+members = [{ path = "a", name = "a" }, { path = "b", name = "b" }]
+"#,
+    )
+    .unwrap();
+
+    let reader = include_str!("fixtures/cli_output/emit_abi/manual/src/lib.fe");
+    // Each member publishes one of the names. The other name is a plain
+    // entry point. File ownership must be independent of iteration order.
+    for (member, name, other) in [("a", "Chain", "Block"), ("b", "Block", "Chain")] {
+        let dir = root.join(member);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("fe.toml"),
+            format!("[ingot]\nname = \"{member}\"\nversion = \"0.1.0\"\n"),
+        )
+        .unwrap();
+        let typed = reader.replace("Chain, Reader", &format!("{name}, Reader"));
+        fs::write(
+            dir.join("src/lib.fe"),
+            format!("{typed}\n#[contract_runtime({other})]\nfn legacy() {{}}\n"),
+        )
+        .unwrap();
+    }
+    let build = || {
+        let (output, status) = run_fe_main_in_dir(
+            &["build", "--emit", "abi", "--out-dir", out.to_str().unwrap()],
+            root,
+        );
+        assert_eq!(status, 0, "{output}");
+    };
+
+    build();
+    let chain = out.join("Chain.abi.json");
+    let block = out.join("Block.abi.json");
+    let bytes = fs::read(&chain).unwrap();
+    assert_eq!(bytes, fs::read(&block).unwrap());
+
+    let file = root.join("a/src/lib.fe");
+    let updated = fs::read_to_string(&file)
+        .unwrap()
+        .replace("Chain, Reader", "Chain");
+    fs::write(file, updated).unwrap();
+    build();
+    assert!(!chain.exists(), "a withdrawn interface left a stale ABI");
+    assert_eq!(bytes, fs::read(&block).unwrap());
 }
 
 #[test]
