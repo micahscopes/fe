@@ -1,7 +1,7 @@
 use core::meta::{Code, Expr, Generate, Item, Ty, ident_of}
 use core::reflect::Reflect
 use counter::{Count, Counter, State}
-use actor_sol::publication::{endpoint, expose, payable, project, read, write}
+use actor_sol::publication::{endpoint, expose, payable, project, read, setup, write}
 
 struct Publish {}
 
@@ -36,7 +36,7 @@ impl Generate for Publish {
         let entry = endpoint(
             ident_of("FunctionCounter"),
             functions,
-            initialize: Option::Some(quote { ingot::turn::initialize() }),
+            initialize: Option::Some(setup(quote { ingot::turn::initialize() })),
             fallback: Option::Some(quote { ingot::turn::fallback() }),
         )
         quote {

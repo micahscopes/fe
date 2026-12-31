@@ -1,0 +1,104 @@
+use actor_sol::publication::{constructor, endpoint, expose, project, read}
+use core::functional::FnOnce
+use core::meta::{Code, Expr, Generate, Item, ident_of}
+use core::reflect::Reflect
+use counter::{Count, Counter, State}
+use std::abi::sol
+use std::evm::{Evm, RawStorage, storage_at}
+
+#[abi]
+pub struct Seed { pub initial: u32, pub marker: u32 }
+
+fn initialize(_ seed: own Seed) uses (evm: mut Evm) {
+    with (RawStorage = evm) {
+        let state = unsafe {
+            mut storage_at<State>(0)
+        }
+        state.value = seed.initial
+        state.marker = seed.marker
+    }
+}
+
+fn inspect<R, F: FnOnce(State) -> R>(_ read: own F) -> R uses (evm: Evm, F::E) {
+    with (RawStorage = evm) {
+        let state = unsafe {
+            ref storage_at<State>(0)
+        }
+        read(state)
+    }
+}
+
+struct Install<const PAID: bool> {}
+
+impl<const PAID: bool> Generate for Install<PAID> {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let object = if PAID {
+            ident_of("PaidSeed")
+        } else {
+            ident_of("FreeSeed")
+        }
+        let wire = ident_of("Read")
+        let state = read("state", quote type { State })
+        let ((methods, _), functions) = project(
+            (Count::Get, Count::Zero),
+            wire,
+            Counter,
+            quote { Counter {} },
+            [
+                expose(Count::Get, "Get", "get()", [state]),
+                expose(Count::Zero, "Zero", "zero()", [state]),
+            ],
+            |call: Code<Expr>| {
+                quote {
+                    inspect(|state: State| {
+                        with (state) { ${call} }
+                    })
+                }
+            },
+        )
+        let entry = endpoint(
+            object,
+            functions,
+            initialize: Option::Some(constructor(Seed, quote { initialize }, payable: PAID)),
+            fallback: Option::None,
+        )
+        quote {
+            pub msg ${wire} {
+                ${..methods},
+            }
+            ${entry}
+        }
+    }
+}
+
+pub mod free with (Install<false>)
+pub mod paid with (Install<true>)
+
+// The existing contract path supplies an independent ABI and decoder.
+pub msg Query {
+    #[selector = sol("get()")]
+    Get {} -> u32,
+    #[selector = sol("zero()")]
+    Zero {} -> (u32, u32),
+}
+
+pub contract DeclaredSeed {
+    mut state: State,
+
+    #[payable]
+    init(initial: u32, marker: u32)
+    uses (mut state)
+    {
+        state.value = initial
+        state.marker = marker
+    }
+
+    recv {
+        Query::Get {} -> u32 uses (state) {
+            state.value
+        }
+        Query::Zero {} -> (u32, u32) uses (state) {
+            (9, state.marker)
+        }
+    }
+}

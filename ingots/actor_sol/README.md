@@ -49,6 +49,34 @@ or fallback. The library emits a wire `msg` and two entry functions.
 Build the [package](tests/echo/fe.toml) with `fe build --emit abi` to
 inspect the single public method in `FixedEcho.abi.json`.
 
+## Give an actor deployment arguments
+
+The [installation example](tests/installation/src/lib.fe) takes two
+`u32` fields in declaration order. A single choice supplies the argument
+type and payment rule to both the constructor and its public description.
+
+```fe
+let start = constructor(Seed, quote { initialize }, payable: true)
+let entry = endpoint(
+    object,
+    functions,
+    initialize: Option::Some(start),
+    fallback: Option::None,
+)
+```
+
+Here `initialize` takes one owned `Seed`. The generated installer reads
+the arguments after the runtime image, checks the input bounds and
+calls the function once. A payment at deployment grants no write access
+to the two read methods. For a nonpayable initializer with no arguments
+use `setup(quote { initialize() })`. Use `Option::None` to publish no
+constructor.
+
+The example includes an ordinary contract as a reference. Compare the
+interfaces with `fe build --emit abi ingots/actor_sol/tests/installation`
+from the repository root. `PaidSeed` and `DeclaredSeed` agree. Only the
+constructor payment rule changes in `FreeSeed`.
+
 ## Which operations appear in a contract?
 
 The [read-only endpoint](../actor/tests/publication/src/reads.fe) selects

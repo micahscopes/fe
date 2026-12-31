@@ -1,0 +1,7 @@
+[ingot]
+name = "installation"
+version = "0.1.0"
+
+[dependencies]
+actor_sol = { path = "../.." }
+counter = { path = "../../../actor/tests/counter" }

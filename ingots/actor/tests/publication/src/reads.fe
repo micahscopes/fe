@@ -2,7 +2,7 @@ use core::functional::FnOnce
 use core::meta::{Code, Expr, Generate, Item, ident_of}
 use core::reflect::Reflect
 use counter::{Count, Counter, State}
-use actor_sol::publication::{endpoint, expose, project, read, require}
+use actor_sol::publication::{endpoint, expose, project, read, setup, require}
 use std::evm::{Ctx, Evm, RawStorage, storage_at}
 
 // Counter implements six operations. This endpoint deliberately offers only two.
@@ -70,7 +70,7 @@ impl Generate for PublishReads {
         let entry = endpoint(
             ident_of("FunctionReadOnly"),
             functions,
-            initialize: Option::Some(quote { initialize() }),
+            initialize: Option::Some(setup(quote { initialize() })),
             fallback: Option::None,
         )
         quote {

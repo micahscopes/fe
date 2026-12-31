@@ -1,5 +1,5 @@
 use actor::{Request, direct, fold_requests}
-use core::abi::{Abi, AbiSize, ByteInput, ByteSource, Encode}
+use core::abi::{Abi, AbiSize, ByteInput, ByteSource, Decode, Encode}
 use core::contracts::{ContractHost, decode_runtime_args}
 use core::functional::Fn
 use core::marker::{Copy, Droppable}
@@ -425,21 +425,77 @@ uses F::E
     }
 }
 
+/// The optional record describes the arguments appended to the creation image.
+/// The same record and payment choice drive both installation and the ABI.
+pub type Initializer = (Option<Type>, Code<Expr>, bool)
+
+/// Run an expression at deployment without accepting arguments or payment.
+pub fn setup(_ call: Code<Expr>) -> Initializer {
+    (Option::None, call, false)
+}
+
+/// Decode one record and pass it to the installer exactly once.
+pub fn constructor(_ args: Type, _ install: Code<Expr>, payable: bool) -> Initializer {
+    (Option::Some(args), install, payable)
+}
+
+fn installation(_ initialize: Initializer) -> (Code<TyList>, Code<Stmts>) {
+    let (args, start, payable) = initialize
+    let mode = policy(if payable {
+            Mode::Payable
+        } else {
+            Mode::NonPayable
+        })
+    let guard = if payable {
+        empty<Stmts>()
+    } else {
+        quote stmts { reject_value() }
+    }
+    match args {
+        Option::None => {
+            let entry: Code<TyList> = quote type { Constructor<(), ${mode}>, }
+            (
+                entry,
+                quote stmts {
+                    ${..guard}
+                    let _: () = ${start}
+                },
+            )
+        },
+        Option::Some(params) => {
+            let entry: Code<TyList> = quote type { Constructor<${params}, ${mode}>, }
+            (
+                entry,
+                quote stmts {
+                    ${..guard}
+                    let input = evm.init_input(dispatch)
+                    let args = <${params} as Decode<Sol>>::decode_from_bounded(
+                        input,
+                        0,
+                        input.len(),
+                    )
+                    let _: () = ${start}(args)
+                },
+            )
+        },
+    }
+}
+
 /// Install the selected methods. Both roots use the same ordered interface.
-/// An initializer takes no arguments. A fallback handles short input and
-/// unknown selectors. Both reject payment and return no value.
+/// A fallback handles short input and unknown selectors. It rejects payment
+/// and returns no value.
 pub fn endpoint(
     _ object: Ident,
     _ functions: Functions,
-    initialize: Option<Code<Expr>>,
+    initialize: Option<Initializer>,
     fallback: Option<Code<Expr>>,
 ) -> Code<Item> {
     let (methods, handlers, cases) = functions
     let (surface, setup): (Code<TyList>, Code<Stmts>) = match initialize {
-        Option::None => (methods, empty<Stmts>()),
-        Option::Some(start) => {
-            let init: Code<TyList> = quote type { Constructor<(), NonPayable>, }
-            (append(init, methods), quote stmts { let _: () = ${start} })
+        Option::None => (methods, quote stmts { reject_value() }),
+        Option::Some(init) => {
+            let (entry, body) = installation(init)
+            (append(entry, methods), body)
         },
     }
     let (entries, otherwise): (Code<TyList>, Code<Stmts>) = match fallback {
@@ -460,7 +516,6 @@ pub fn endpoint(
 
         #[contract_init(${object}, Surface)]
         fn install() uses (evm: mut Evm) {
-            reject_value()
             ${..setup}
             evm.create_contract(dispatch)
         }

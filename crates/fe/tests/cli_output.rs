@@ -967,6 +967,26 @@ fn test_cli_build_single_actor_method_without_contract_syntax() {
 }
 
 #[test]
+fn test_cli_actor_constructor_uses_the_declared_record_and_payment_rule() {
+    let abi = build_actor_abi("actor_sol/tests/installation");
+    let mut expected = abi("DeclaredSeed");
+    assert_eq!(expected, abi("PaidSeed"));
+    assert_eq!(expected[0]["type"], "constructor");
+    assert_eq!(expected[0]["stateMutability"], "payable");
+    assert_eq!(
+        expected[0]["inputs"],
+        serde_json::json!([
+            {"name": "initial", "type": "uint32"},
+            {"name": "marker", "type": "uint32"}
+        ])
+    );
+
+    // Payment at installation must leave the two read methods unchanged.
+    expected[0]["stateMutability"] = Value::from("nonpayable");
+    assert_eq!(expected, abi("FreeSeed"));
+}
+
+#[test]
 fn test_cli_build_actor_publication_abi() {
     fn methods(abi: &[Value]) -> Vec<(&str, &str)> {
         abi.iter()
