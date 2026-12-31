@@ -30,3 +30,10 @@ From the repository root, run `fe test ingots/actor/tests/document`.
 The [tests](tests/document/src/tests.fe) use an editor through both entry
 points. Closing it rejects edits and prevents writes. Its text remains
 readable, and the other editor can still save.
+
+## When the caller returns before the reply
+
+The [mailbox](tests/mailbox/README.md) uses the same editor. Acceptance
+pairs a request with its own reply port. Serving it produces a carried
+answer. The queue still owes placement in the caller's slot until that
+step is complete. Moving the delivery or the answer transfers the obligation.
