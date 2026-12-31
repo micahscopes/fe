@@ -1,5 +1,6 @@
 use actor::{Direct, Handles, Request, Route, Routes, Send, Through, direct}
 use core::mem::replace
+use counter::{Count, Counter, State}
 use document::{Closed, Doc, Editor, SaveResult, Store}
 
 // One side can observe this call. Only the other side can answer it.
@@ -331,6 +332,23 @@ fn a_closure_can_take_responsibility_for_an_accepted_call() {
     replies.put(answer)
     let Closed {} = replies.take(ticket)
     assert(!editor.open)
+}
+
+// Direct clients, scheduled work and the contract all use this same handler.
+// The state is supplied by the executor, after the request has been accepted.
+#[test]
+fn a_queued_mix_uses_the_state_supplied_at_service() {
+    let mix = Count::Mix { a: 2, b: 7, c: 1 }
+    let (ticket, delivery): (Ticket<(), Count::Mix>, Delivery<Count::Mix>) = accept(mix, 1)
+    let queued = |target: mut Counter| delivery.serve(mut target)
+    var target = Counter {}
+    var state = State { value: 10, marker: 97 }
+    let answer = with (state) {
+        apply(mut target, queued)
+    }
+    let Answer { pending: Pending { slot }, reply } = answer
+    assert(slot == ticket.slot && reply == 281)
+    assert(state.value == 281 && state.marker == 97)
 }
 
 // Only this module can change the destination of an accepted request.
