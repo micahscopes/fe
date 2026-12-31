@@ -4262,6 +4262,24 @@ fn test_tree_output(fixture: Fixture<&str>) {
     snap_test!(output, snapshot_path.to_str().unwrap());
 }
 
+fn assert_ingot_tests_run(path: &Path) {
+    let (output, status) = run_fe_main_in_dir(&["test", "--jobs", "1", "."], path);
+    assert_eq!(status, 0, "fe test failed in {}:\n{output}", path.display());
+    assert!(
+        output.lines().any(|line| line.starts_with("PASS ")),
+        "no tests ran in {}:\n{output}",
+        path.display()
+    );
+}
+
+#[dir_test(
+    dir: "$CARGO_MANIFEST_DIR/../../ingots/actor/tests",
+    glob: "*/fe.toml",
+)]
+fn test_actor_example(fixture: Fixture<&str>) {
+    assert_ingot_tests_run(Path::new(fixture.path()).parent().unwrap());
+}
+
 #[dir_test(
     dir: "$CARGO_MANIFEST_DIR/tests/fixtures/fe_test",
     glob: "*.fe",
