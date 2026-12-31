@@ -1,4 +1,4 @@
-use actor::{Handles, Send}
+use actor::{Family, Handles, Send}
 
 // Four bytes make the insertion order visible without a string allocator.
 pub struct Text { pub bytes: [u8; 4], pub len: usize }
@@ -32,6 +32,9 @@ pub mod Doc {
 
     pub type Family = (GetText, InsertText, Save, Close)
 }
+
+// Connect an editor only if it can answer every request in the declaration.
+pub mod service with (Family<Doc::Family>)
 
 // A reader can use a snapshot or an editor. Only the latter can save.
 pub fn get_text<C: Send<Doc::GetText>>(_ client: mut C) -> Text

@@ -1,5 +1,5 @@
 use actor::{Direct, Send, direct}
-use ingot::{Closed, Doc, Editor, Snapshot, Store, Text, get_text}
+use ingot::{Closed, Doc, Editor, Snapshot, Store, Text, get_text, service}
 
 fn one(_ byte: u8) -> Text {
     Text { bytes: [byte, 0, 0, 0], len: 1 }
@@ -13,7 +13,7 @@ fn reader_needs_only_get_text() {
 
 #[test]
 fn direct_and_forwarded_calls_share_one_editor() {
-    var client = Direct { actor: Editor { text: one(66), open: true } }
+    var client = service::connect(Editor { text: one(66), open: true })
     let first = client.send(Doc::InsertText { position: 0, text: one(65) })
     assert(first.accepted)
     let bad = direct(

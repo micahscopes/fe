@@ -20,6 +20,12 @@ a mutable store. Reading either document needs no store.
 - `Doc::Family` lists the operations in declaration order. A reader has no
   bound on the rest of the family.
 
+The declaration `pub mod service with (Family<Doc::Family>)` generates
+one function. `service::connect(editor)` wraps the editor in `Direct` after
+checking one handler bound per listed request. Adding a fifth request
+requires its handler at this call. The snapshot reader still needs only
+`GetText`. A repeated request type, even through an alias, is an error.
+
 From the repository root, run `fe test ingots/actor/tests/document`.
 The [tests](tests/document/src/tests.fe) use an editor through both entry
 points. Closing it rejects edits and prevents writes. Its text remains
