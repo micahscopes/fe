@@ -1,5 +1,5 @@
 use super::{
-    adt_def::AdtCycleMember,
+    adt_def::{AdtCycleMember, AdtRef},
     effects::rows::RowKey,
     provider::AddressSpace,
     shape::Shape,
@@ -79,6 +79,11 @@ impl<'db> TyDiagCollection<'db> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub enum TyLowerDiag<'db> {
     ExpectedStarKind(DynLazySpan<'db>),
+    CarryConstruction {
+        span: DynLazySpan<'db>,
+        ty: TyId<'db>,
+        adt: AdtRef<'db>,
+    },
     /// `ref T`/`mut T` outside a parameter or projection return.
     ModeNotType(DynLazySpan<'db>),
     /// `ref` or `mut` as a generic argument of anything but an associated
@@ -136,6 +141,15 @@ pub enum TyLowerDiag<'db> {
     /// A `T: mut? Trait` bound of an item without a mode: one that is not a
     /// function or an implementation.
     MaybeMutBound(DynLazySpan<'db>),
+    InvalidOwnershipBound {
+        span: DynLazySpan<'db>,
+        reason: &'static str,
+    },
+    UnprovenDisposal {
+        span: DynLazySpan<'db>,
+        ty: TyId<'db>,
+        reason: String,
+    },
     /// `mut?` in a shape argument, `Fn(mut? u256)`, which names no mode.
     MaybeMutInShape(DynLazySpan<'db>),
     /// A bound fixing an associated item, at `mode`, a second time.
@@ -514,6 +528,8 @@ impl TyLowerDiag<'_> {
             Self::MisplacedSpread(_) => 80,
             Self::SpreadOfNonShape { .. } => 81,
             Self::MaybeMutBound(_) => 71,
+            Self::InvalidOwnershipBound { .. } => 105,
+            Self::UnprovenDisposal { .. } => 107,
             Self::MaybeMutInShape(_) => 85,
             Self::DuplicateAssocBinding { .. } => 86,
             Self::UnknownAssocBinding { .. } => 97,
@@ -549,6 +565,7 @@ impl TyLowerDiag<'_> {
             Self::ConstEvalOutOfBounds(_) => 50,
             Self::ConstEvalInvalidOperation { .. } => 52,
             Self::ConstEvalUserFail { .. } => 103,
+            Self::CarryConstruction { .. } => 106,
             Self::ConstEvalInvalidBorrow(_) => 53,
             Self::ConstEvalInvalidProviderUse(_) => 54,
             Self::ConstEvalVariantMismatch(_) => 55,
@@ -708,6 +725,12 @@ pub enum BodyDiag<'db> {
         primary: DynLazySpan<'db>,
         kind_name: Option<String>,
         hint: Option<String>,
+    },
+
+    CarryConstruction {
+        primary: DynLazySpan<'db>,
+        ty: TyId<'db>,
+        definition: DynLazySpan<'db>,
     },
 
     MismatchedFieldCount {
@@ -1723,6 +1746,7 @@ impl<'db> BodyDiag<'db> {
             Self::UnitVariantExpected { .. } => 4,
             Self::TupleVariantExpected { .. } => 5,
             Self::RecordExpected { .. } => 6,
+            Self::CarryConstruction { .. } => 171,
             Self::MismatchedFieldCount { .. } => 7,
             Self::DuplicatedRecordFieldBind { .. } => 8,
             Self::RecordFieldNotFound { .. } => 9,

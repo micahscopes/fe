@@ -321,6 +321,9 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                     SStmtKind::Store { dst, .. } if self.indirection_prefix_len(dst).is_none() => {
                         self.mark_address_root(dst.local, &mut needs_slot);
                     }
+                    SStmtKind::OpenCarry { place } => {
+                        self.mark_address_root(place.local, &mut needs_slot);
+                    }
                     SStmtKind::Store { .. } | SStmtKind::End { .. } | SStmtKind::Drop { .. } => {}
                 }
             }
@@ -641,6 +644,17 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                         self.current_values[dst.index()].push(value);
                         pushed.push(*dst);
                     }
+                }
+                SStmtKind::OpenCarry { place } => {
+                    let place = self.normalize_place(raw_block, statement.origin, place)?;
+                    let id = NStatementId::new(self.statement_count);
+                    self.statement_count += 1;
+                    self.blocks[block_index].statements.push(NStatement {
+                        id,
+                        source: Some(statement.id),
+                        origin: statement.origin,
+                        kind: NStatementKind::OpenCarry { place },
+                    });
                 }
                 SStmtKind::Drop { place } => {
                     let target = if place.path.is_empty() && !self.local_has_place(place.local) {
@@ -3123,7 +3137,7 @@ fn block_uses_and_defs(
                         }
                     }
                 }
-                SStmtKind::Drop { place } => {
+                SStmtKind::Drop { place } | SStmtKind::OpenCarry { place } => {
                     for local in place.used_locals() {
                         if !block_defs.contains(&local) {
                             block_uses.insert(local);
@@ -3350,6 +3364,7 @@ fn read_twice(var _ index: own usize, values: [u256; 2]) -> u256 {
                 | NStatementKind::Store { .. }
                 | NStatementKind::End { .. }
                 | NStatementKind::Drop { .. }
+                | NStatementKind::OpenCarry { .. }
                 | NStatementKind::CheckIndex { .. } => None,
             })
             .collect::<Vec<_>>();

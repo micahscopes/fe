@@ -2808,9 +2808,8 @@ impl<'db> LocalBinding<'db> {
     }
 
     /// The first parameter of a closure body: the closure value itself, its
-    /// environment of captures, viewed or `mut` as the callable trait's
-    /// receiver is. The body's lowering and its callers must agree on it, so
-    /// it is constructed only here.
+    /// environment of captures. The callable trait determines whether the
+    /// body's environment is viewed, mutable, or owned.
     pub fn closure_env(
         db: &'db dyn HirAnalysisDb,
         closure: ClosureTy<'db>,

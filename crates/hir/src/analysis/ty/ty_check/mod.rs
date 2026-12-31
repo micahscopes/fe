@@ -107,8 +107,7 @@ use super::{
         WellFormedness, check_goals_wf, check_trait_requirements_without_self, check_ty_wf,
         check_written_type_wf,
         constraint::{AssocItemPathRes, resolve_assoc_item_path},
-        explicit_trait_ty_arg_count, goal_query_has_no_distinct_solution,
-        is_goal_query_satisfiable, is_goal_satisfiable,
+        explicit_trait_ty_arg_count, is_goal_query_satisfiable, is_goal_satisfiable,
     },
     ty_def::{
         BorrowKind, InvalidCause, Kind, MAX_INLINE_STRING_BYTES, StringFallback, TyId, TyVarSort,
@@ -2879,7 +2878,16 @@ impl<'db> TyChecker<'db> {
 
     fn call_constraint_owner_bound_span(&self, bound: PredicateSource<'db>) -> DynLazySpan<'db> {
         match bound {
-            PredicateSource::GenericParamBound {
+            PredicateSource::Default { owner, ast_idx, .. } => match ast_idx {
+                Some(idx) => owner
+                    .params_span()
+                    .param(idx)
+                    .into_type_param()
+                    .name()
+                    .into(),
+                None => owner.params_span().into(),
+            },
+            PredicateSource::GenericParam {
                 owner,
                 ast_idx,
                 bound_idx,
@@ -2891,7 +2899,7 @@ impl<'db> TyChecker<'db> {
                 .bound(bound_idx)
                 .trait_bound()
                 .into(),
-            PredicateSource::WherePredicateBound {
+            PredicateSource::WherePredicate {
                 owner,
                 pred_idx,
                 bound_idx,
@@ -3017,35 +3025,8 @@ impl<'db> TyChecker<'db> {
                 solutions: ambiguous,
                 completion,
             } => {
-                // Answer identity includes the selected implementor, whereas
-                // inference below deduplicates by the resulting trait instance.
-                // If that proof-identity cutoff is reached with only one
-                // distinct inferred instance, ask a fair fallback search
-                // whether any different instance exists. `NotFound` is only
-                // returned after saturation; resource/depth stops remain
-                // incomplete and cannot justify committing inference.
-                let first_projected = ambiguous.first().map(|solution| {
-                    (
-                        Canonical::new(db, solution.value.inst),
-                        solution.refinements,
-                    )
-                });
-                let fallback_proved_complete = completion.hit_root_answer_limit()
-                    && first_projected.is_some_and(|first_projected| {
-                        ambiguous.iter().all(|solution| {
-                            (
-                                Canonical::new(db, solution.value.inst),
-                                solution.refinements,
-                            ) == first_projected
-                        }) && goal_query_has_no_distinct_solution(
-                            db,
-                            solve_cx,
-                            &query,
-                            first_projected,
-                        )
-                    });
                 let answers_complete_for_inference =
-                    completion.is_saturated() || fallback_proved_complete;
+                    completion.covers_projected_answers(db, solve_cx, &query, &ambiguous);
 
                 // Compare answers in the canonical universe. Applying an answer
                 // binds caller kinds, so only materialize a unique inference.

@@ -1573,12 +1573,14 @@ impl<'db> ImplTrait<'db> {
         db: &'db dyn HirAnalysisDb,
         implementor: ImplementorId<'db>,
     ) -> Option<TyDiagCollection<'db>> {
-        let clearable =
-            ty::corelib::resolve_core_trait(db, self.scope(), &["marker", "Clearable"])?;
-        (implementor.trait_def(db) == clearable).then(|| {
+        let trait_ = implementor.trait_def(db);
+        let structural = Some(trait_) == ty::ownership::marker(db, self.scope())
+            || Some(trait_)
+                == ty::corelib::resolve_core_trait(db, self.scope(), &["marker", "Clearable"]);
+        structural.then(|| {
             ty::diagnostics::ImplDiag::CompilerImplementedTrait {
                 primary: self.span().trait_ref().into(),
-                trait_: clearable,
+                trait_,
             }
             .into()
         })
@@ -2198,6 +2200,18 @@ impl<'db> ImplTrait<'db> {
         }
 
         let is_satisfied = |goal, span: DynLazySpan<'db>, out: &mut Vec<_>| {
+            if ty::disposal::is_disposal_goal(db, goal) {
+                // Only declared assumptions are in scope here. A candidate
+                // Copy or Drop implementation cannot prove its own premise.
+                out.extend(disposal_requirement(
+                    db,
+                    self.scope(),
+                    param_env(db, self.into()),
+                    goal.self_ty(db),
+                    span,
+                ));
+                return;
+            }
             match trait_resolution::is_goal_satisfiable(db, solve_cx, goal) {
                 GoalSatisfiability::Satisfied(_) | GoalSatisfiability::ContainsInvalid => {}
                 GoalSatisfiability::PendingDependency(_)
@@ -2462,6 +2476,37 @@ impl<'db> Diagnosable<'db> for Enum<'db> {
     }
 }
 
+/// State outlives a call. Neither a reset nor an uninitialized read can
+/// implement the protocol of an owned value which requires settlement.
+fn disposal_requirement<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    ty: TyId<'db>,
+    span: DynLazySpan<'db>,
+) -> Option<TyDiagCollection<'db>> {
+    if ty.has_invalid(db) {
+        return None;
+    }
+    let status = ty::disposal::ty_discard_status(db, scope, assumptions, ty);
+    if !status.may_be_linear() {
+        return None;
+    }
+    if let Some(reason) = status.interruption() {
+        return Some(TyLowerDiag::UnprovenDisposal { span, ty, reason }.into());
+    }
+    let marker = ty::ownership::marker(db, scope)?;
+    Some(
+        TraitConstraintDiag::TraitBoundNotSat {
+            span,
+            primary_goal: ty::trait_def::TraitInstId::new_simple(db, marker, vec![ty]),
+            unsat_subgoal: None,
+            required_by: None,
+        }
+        .into(),
+    )
+}
+
 impl<'db> Diagnosable<'db> for Contract<'db> {
     type Diagnostic = TyDiagCollection<'db>;
 
@@ -2472,7 +2517,27 @@ impl<'db> Diagnosable<'db> for Contract<'db> {
             |idxs| TyLowerDiag::DuplicateFieldName(FieldParent::Contract(self), idxs).into(),
         ));
         for v in FieldParent::Contract(self).fields(db) {
-            out.extend(v.diags(db));
+            let field_diags = v.diags(db);
+            if !field_diags.is_empty() || v.ty_is_ill_formed(db) {
+                out.extend(field_diags);
+                continue;
+            }
+            let ty = v.ty(db);
+            // A by-value cycle already has a declaration error. There is
+            // no finite storage value whose components could be checked.
+            if ty
+                .adt_def(db)
+                .is_some_and(|adt| adt.recursive_cycle(db).is_some())
+            {
+                continue;
+            }
+            out.extend(disposal_requirement(
+                db,
+                self.scope(),
+                PredicateListId::empty_list(db),
+                ty,
+                v.ty_span(),
+            ));
         }
         out
     }
@@ -2890,6 +2955,114 @@ impl<'db> GenericParamOwner<'db> {
     }
 }
 
+/// Check opt-outs on the owning declaration. Inline and where-clause
+/// spellings for the same binder form one list. An opt-out can never erase
+/// a contract on an inherited parameter or on a projection.
+fn check_disposal_bounds<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+) -> Vec<TyDiagCollection<'db>> {
+    use ty::ownership::{is_marker_ref, marker};
+    use ty::ty_def::Kind;
+
+    type Written<'db> = Vec<(&'db TypeBound<'db>, DynLazySpan<'db>)>;
+    let mut diags = Vec::new();
+    let mut check = |bounds: Written<'db>, eligible: bool, super_traits: Option<Trait<'db>>| {
+        if !bounds
+            .iter()
+            .any(|(b, _)| matches!(b, TypeBound::Relaxed(_)))
+        {
+            return;
+        }
+        let is_marker =
+            |r| marker(db, owner.scope()).is_some_and(|m| is_marker_ref(db, owner.scope(), r, m));
+        let positive = bounds
+            .iter()
+            .any(|(bound, _)| matches!(bound, TypeBound::Trait(r, _) if is_marker(*r)))
+            || super_traits
+                .is_some_and(|t| t.super_trait_refs(db).any(|tr| is_marker(tr.trait_ref(db))));
+        for (bound, span) in bounds {
+            let TypeBound::Relaxed(r) = bound else {
+                continue;
+            };
+            let reason = if !eligible {
+                "a default can only be relaxed on a proper type parameter declared here"
+            } else if !is_marker(*r) {
+                "only the core marker `?Droppable` can relax a default"
+            } else if positive {
+                "`Droppable` and `?Droppable` cannot be written on the same binder"
+            } else {
+                continue;
+            };
+            diags.push(TyLowerDiag::InvalidOwnershipBound { span, reason }.into());
+        }
+    };
+
+    let param_set = ty::ty_lower::collect_generic_params(db, owner);
+    let mut predicates = FxHashMap::<usize, Written<'db>>::default();
+    let mut self_bounds = Written::new();
+    if let Some(clause) = owner.where_clause_owner() {
+        for pred in clause.clause(db).predicates(db) {
+            let bounds = pred
+                .hir_pred(db)
+                .bounds
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (b, pred.span().bounds().bound(i).into()));
+            if pred.is_self_subject(db) {
+                self_bounds.extend(bounds);
+            } else if let Some(index) = pred.param_original_index(db) {
+                predicates.entry(index).or_default().extend(bounds);
+            } else {
+                check(bounds.collect(), false, None);
+            }
+        }
+    }
+    for view in owner.params(db) {
+        let GenericParam::Type(param) = view.param else {
+            continue;
+        };
+        let mut bounds = predicates.remove(&view.idx).unwrap_or_default();
+        bounds.extend(
+            param
+                .bounds
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (b, view.span().into_type_param().bounds().bound(i).into())),
+        );
+        let eligible = param_set
+            .param_by_original_idx(db, view.idx)
+            .is_some_and(|ty| matches!(ty.kind(db), Kind::Star));
+        check(bounds, eligible, None);
+    }
+    for bounds in predicates.into_values() {
+        check(bounds, false, None);
+    }
+    if let GenericParamOwner::Trait(t) = owner {
+        check(
+            self_bounds,
+            matches!(t.self_param(db).kind(db), Kind::Star),
+            Some(t),
+        );
+        for assoc in t.assoc_types(db) {
+            let raw = assoc.bounds_raw(db);
+            let eligible = matches!(
+                ty::ty_lower::lower_kind_in_bounds(raw).unwrap_or(Kind::Star),
+                Kind::Star
+            );
+            let bounds = raw
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (b, assoc.span().bounds().bound(i).into()))
+                .collect();
+            check(bounds, eligible, None);
+        }
+    } else {
+        check(self_bounds, false, None);
+    }
+    diags
+}
+
 impl<'db> Diagnosable<'db> for GenericParamOwner<'db> {
     type Diagnostic = TyDiagCollection<'db>;
 
@@ -2901,6 +3074,7 @@ impl<'db> Diagnosable<'db> for GenericParamOwner<'db> {
         out.extend(self.diags_kind_params(db));
         out.extend(self.diags_kind_bounds(db));
         out.extend(self.diags_trait_bounds(db));
+        out.extend(check_disposal_bounds(db, self));
         out.extend(self.diags_non_trailing_defaults(db));
         out.extend(self.diags_default_forward_refs(db));
         out.extend(type_default_diags(db, self));

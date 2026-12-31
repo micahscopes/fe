@@ -332,6 +332,35 @@ pub(crate) fn revealed_const_fault_with_span(
     diag
 }
 
+fn carry_construction_diag(
+    name: &str,
+    primary: Option<Span>,
+    definition: Option<Span>,
+    error_code: GlobalErrorCode,
+) -> CompleteDiagnostic {
+    CompleteDiagnostic {
+        severity: Severity::Error,
+        message: format!(
+            "carrying type `{}` can only be constructed in its defining module",
+            name
+        ),
+        sub_diagnostics: vec![
+            SubDiagnostic {
+                style: LabelStyle::Primary,
+                message: "constructor used outside the defining module".to_string(),
+                span: primary,
+            },
+            SubDiagnostic {
+                style: LabelStyle::Secondary,
+                message: "carrying type declared here".to_string(),
+                span: definition,
+            },
+        ],
+        notes: vec!["Use a factory function exposed by the defining module.".to_string()],
+        error_code,
+    }
+}
+
 /// A diagnostic whose only label is a primary one on `span`.
 fn primary_diag(
     severity: Severity,
@@ -1849,6 +1878,13 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
     fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let error_code = GlobalErrorCode::new(DiagnosticPass::TypeDefinition, self.local_code());
         match self {
+            Self::CarryConstruction { span, ty, adt } => carry_construction_diag(
+                ty.pretty_print(db),
+                span.resolve(db),
+                adt.name_span(db).resolve(db),
+                error_code,
+            ),
+
             Self::ViewTypeMode { span, ty, mode } => primary_diag(
                 Severity::Error,
                 format!("`{}` is a `#[view]` type", ty.pretty_print(db)),
@@ -2130,6 +2166,20 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 }
             }
 
+            Self::UnprovenDisposal { span, ty, reason } => primary_diag(
+                Severity::Error,
+                format!("cannot establish `Droppable` for `{}`", ty.pretty_print(db)),
+                reason.as_str(),
+                span.resolve(db),
+                error_code,
+            ),
+            Self::InvalidOwnershipBound { span, reason } => primary_diag(
+                Severity::Error,
+                "invalid disposal bound",
+                *reason,
+                span.resolve(db),
+                error_code,
+            ),
             Self::MaybeMutBound(span) => primary_diag(
                 Severity::Error,
                 "`mut?` bound of an item without a mode",
@@ -3515,6 +3565,17 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     error_code,
                 }
             }
+
+            Self::CarryConstruction {
+                primary,
+                ty,
+                definition,
+            } => carry_construction_diag(
+                ty.pretty_print(db),
+                primary.resolve(db),
+                definition.resolve(db),
+                error_code,
+            ),
 
             Self::MismatchedFieldCount {
                 primary,

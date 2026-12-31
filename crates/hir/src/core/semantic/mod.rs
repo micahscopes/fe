@@ -3933,6 +3933,15 @@ impl<'db> Trait<'db> {
             }
         }
 
+        // Reuse the elaborated predicate. A trait bound in another ingot
+        // carries the declaring trait's Self requirement with it.
+        for &pred in assumptions.list(db) {
+            if pred.self_ty(db) == self_param
+                && crate::analysis::ty::disposal::is_disposal_goal(db, pred)
+            {
+                super_traits.insert(pred);
+            }
+        }
         for pred in WhereClauseOwner::Trait(self).clause(db).predicates(db) {
             if !pred.is_self_subject(db) {
                 continue;
@@ -5860,7 +5869,7 @@ impl<'db> TraitAssocTypeView<'db> {
     }
 
     /// Raw bounds for this associated type (HIR). Prefer semantic checks where possible.
-    pub(in crate::core) fn bounds_raw(self, db: &'db dyn HirDb) -> &'db [TypeBound<'db>] {
+    pub(crate) fn bounds_raw(self, db: &'db dyn HirDb) -> &'db [TypeBound<'db>] {
         &self.decl(db).bounds
     }
 
@@ -6021,9 +6030,21 @@ impl<'db> AssocTypeBounds<'db> {
         let owner_trait = self.base.owner;
         let scope = owner_trait.scope();
         let assumptions = constraints_for(db, owner_trait.into());
-        self.base.bounds(db).filter_map(move |b| {
+        let written = self.base.bounds(db).filter_map(move |b| {
             b.to_trait_inst(db, self.subject, self.owner_self, scope, assumptions)
-        })
+        });
+        // Eligibility belongs to the associated declaration, even when the
+        // subject has already been replaced by a concrete implementation.
+        let bounds = self.base.bounds_raw(db);
+        let kind = crate::analysis::ty::ty_lower::lower_kind_in_bounds(bounds)
+            .unwrap_or(crate::analysis::ty::ty_def::Kind::Star);
+        let implicit =
+            crate::analysis::ty::ownership::default_for(db, owner_trait.into(), kind, bounds)
+                .map(|origin| TraitInstId::new_simple(db, origin.marker, vec![self.subject]));
+        let mut seen = rustc_hash::FxHashSet::default();
+        written
+            .chain(implicit)
+            .filter(move |inst| seen.insert(*inst))
     }
 }
 
