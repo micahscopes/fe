@@ -311,7 +311,13 @@ use fake_std as std
             assert_eq!(got_s, got_c, "{label}: shadowed mismatch for {fn_path}");
         }
 
-        for trait_path in ["core::ops::Drop", "std::evm::Contract"] {
+        // MsgVariant needs an ABI argument when it is used, but its
+        // declaration must be available before choosing that argument.
+        for trait_path in [
+            "core::ops::Drop",
+            "core::message::MsgVariant",
+            "std::evm::Contract",
+        ] {
             let got_s = resolve_lib_trait_path(&db, s, trait_path);
             let got_c = resolve_lib_trait_path(&db, c, trait_path);
             assert!(got_s.is_some(), "{label}: missing {trait_path}");
