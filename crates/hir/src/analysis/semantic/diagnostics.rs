@@ -17,7 +17,7 @@ use crate::{
                 NormalizedLayoutPlanVerifyError,
             },
         },
-        ty::ty_check::{BodyOwner, SmirLoweringIssue},
+        ty::ty_check::{BodyOwner, LocalBinding, SmirLoweringIssue},
     },
     hir_def::{Body, ExprId, Partial, scope_graph::ScopeId},
     span::LazySpan,
@@ -276,6 +276,7 @@ impl<'db> SemanticDiagnosticSpan<'db> {
             Self::LocalSourceOrBody { instance, local } => {
                 resolve_local_source_span(db, instance, local)
             }
+            Self::Binding { body, binding } => binding.def_span_in_body(db, body).resolve(db),
             Self::HirExpr { body, expr } => expr.span(body).resolve(db),
             Self::Declaration(scope) => scope.name_span(db)?.resolve(db),
         }
@@ -380,6 +381,10 @@ pub enum SemanticDiagnosticSpan<'db> {
     LocalSourceOrBody {
         instance: SemanticInstance<'db>,
         local: SLocalId,
+    },
+    Binding {
+        body: Body<'db>,
+        binding: LocalBinding<'db>,
     },
     HirExpr {
         body: Body<'db>,

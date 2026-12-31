@@ -60,7 +60,7 @@ use crate::{
             provider::{AddressSpace, provider_semantics},
             shape::Shape,
             trait_resolution::PredicateListId,
-            ty_check::{BindingAccess, BodyOwner, EffectArg, LocalBinding, infer_body},
+            ty_check::{BindingAccess, BodyOwner, EffectArg, LocalBinding, ParamSite, infer_body},
             ty_def::{BorrowKind, CapabilityKind, ShapeMode, TyData, TyId},
             ty_is_snapshot,
         },
@@ -2145,7 +2145,11 @@ impl<'a, 'db> Analysis<'a, 'db> {
         let BodyOwner::Func(func, _) = self.instance.key(self.db).owner(self.db) else {
             return false;
         };
-        let self_param = match key {
+        self.is_first_input(key) && implements_drop(self.db, func)
+    }
+
+    fn is_first_input(&self, key: MoveKey) -> bool {
+        match key {
             MoveKey::Value(value) => matches!(
                 self.body.values[value.index()].definition,
                 NValueDefinition::EntryParam { param: 0 }
@@ -2155,8 +2159,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
                 NRootKind::ParamPlace { param: 0 }
             ),
             MoveKey::Param(_) | MoveKey::Access(_) => false,
-        };
-        self_param && implements_drop(self.db, func)
+        }
     }
 
     /// Whether `value` owns what it holds, rather than reading a place or
@@ -2687,14 +2690,126 @@ impl<'a, 'db> Analysis<'a, 'db> {
         } else {
             None
         };
-        let (source, source_origin) = self.owned_source(key);
-        let mut subject = source.unwrap_or_else(|| "value".into());
-        let mut owner = match key {
-            Some(MoveKey::Root(root)) => Some(self.body.roots[root as usize].ty),
-            Some(MoveKey::Value(value)) => Some(self.body.values[value.index()].ty),
-            _ => None,
+        let ty_name = ty.pretty_print(self.db);
+        let action = if conditional {
+            "may be unconsumed on some paths"
+        } else {
+            "must be consumed before this exit or overwrite"
         };
-        for step in path {
+        let hint = if ty
+            .adt_def(self.db)
+            .is_some_and(|adt| adt.adt_ref(self.db).is_linear(self.db))
+        {
+            "Return it or pass it to an operation that consumes it."
+        } else if ty.has_param(self.db) {
+            "Return it or require `Droppable` if the operation should discard it."
+        } else {
+            "The live remainder does not have a `Droppable` proof."
+        };
+        let interruption = status.interruption();
+        let hint = interruption.as_deref().unwrap_or(hint);
+        let (origin, when) = match branch {
+            Some((guard, value)) => (guard, format!(" when this condition is {value}")),
+            None => {
+                let site = match origin {
+                    SemOrigin::Body(BodyOwner::Closure { def, .. }) => SemOrigin::Expr(def.expr),
+                    _ => origin,
+                };
+                (site, String::new())
+            }
+        };
+        let (subject, source) = self.describe_owned_place(key, &path, origin);
+        let mut diag = self.diag(
+            SemanticDiagnosticKind::CarryValueDropped,
+            origin,
+            format!("{subject} of type `{ty_name}` {action}{when}. {hint}"),
+        );
+        if let Some(source) = source {
+            diag.push_secondary("value originates here".into(), source);
+        }
+        if let Some(adt) = ty.adt_def(self.db).map(|adt| adt.adt_ref(self.db))
+            && adt.is_linear(self.db)
+        {
+            diag.push_secondary(
+                "carrying type declared here".into(),
+                SemanticDiagnosticSpan::Declaration(adt.scope()),
+            );
+        }
+        Err(diag)
+    }
+
+    /// A closure's environment is a parameter in the lowered body. Its first
+    /// projection selects a captured binding in the enclosing source body.
+    fn describe_owned_place(
+        &self,
+        key: Option<MoveKey>,
+        mut path: &[Step],
+        at: SemOrigin<'db>,
+    ) -> (String, Option<SemanticDiagnosticSpan<'db>>) {
+        let (mut binding, mut owner, origin) = match key {
+            Some(MoveKey::Value(id)) => {
+                let value = &self.body.values[id.index()];
+                (value.source, Some(value.ty), value.origin)
+            }
+            Some(MoveKey::Root(id)) => {
+                let root = &self.body.roots[id as usize];
+                let binding = match root.kind {
+                    NRootKind::LocalSlot { binding } => binding,
+                    NRootKind::ParamPlace { param } => self
+                        .instance
+                        .key(self.db)
+                        .typed_body(self.db)
+                        .input_bindings()
+                        .get(param as usize)
+                        .copied(),
+                    _ => None,
+                };
+                (binding, Some(root.ty), root.origin)
+            }
+            _ => (None, None, SemOrigin::Synthetic),
+        };
+        let mut body = self.body.template_owner.body(self.db);
+        if let Some(LocalBinding::Param {
+            site: ParamSite::ClosureEnv(def),
+            ..
+        }) = binding
+        {
+            // The implicit receiver has no source name of its own.
+            binding = None;
+            if let [Step::Field(field), rest @ ..] = path
+                && let Some(capture) = self
+                    .instance
+                    .key(self.db)
+                    .typed_body(self.db)
+                    .closure_info(def.expr)
+                    .and_then(|info| info.captures.get(*field as usize))
+            {
+                binding = Some(capture.binding);
+                body = Some(def.body);
+                owner = Some(capture.ty);
+                path = rest;
+            }
+        }
+        let (name, source) = match (binding, body) {
+            (Some(binding), Some(body)) => {
+                let name = binding.name_in_body(self.db, body);
+                let same = matches!(
+                    (binding, at),
+                    (LocalBinding::Local { pat, .. }, SemOrigin::Pat(site)) if pat == site
+                );
+                let span = (!same).then_some(SemanticDiagnosticSpan::Binding { body, binding });
+                (name, span)
+            }
+            _ => (
+                None,
+                (origin != SemOrigin::Synthetic && origin != at).then(|| self.span(origin)),
+            ),
+        };
+        let mut subject = name.map_or_else(
+            || "value".into(),
+            |name| format!("`{}`", name.data(self.db)),
+        );
+        for &step in path {
             use std::fmt::Write;
             match step {
                 Step::Field(field) => {
@@ -2736,75 +2851,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
                 Step::Index(_) => ty.generic_args(self.db).first().copied(),
             });
         }
-        let ty_name = ty.pretty_print(self.db);
-        let action = if conditional {
-            "may be unconsumed on some paths"
-        } else {
-            "must be consumed before this exit or overwrite"
-        };
-        let hint = if ty
-            .adt_def(self.db)
-            .is_some_and(|adt| adt.adt_ref(self.db).is_linear(self.db))
-        {
-            "Return it or pass it to an operation that consumes it."
-        } else if ty.has_param(self.db) {
-            "Return it or require `Droppable` if the operation should discard it."
-        } else {
-            "The live remainder does not have a `Droppable` proof."
-        };
-        let interruption = status.interruption();
-        let hint = interruption.as_deref().unwrap_or(hint);
-        let (origin, when) = match branch {
-            Some((guard, value)) => (guard, format!(" when this condition is {value}")),
-            None => (origin, String::new()),
-        };
-        let mut diag = self.diag(
-            SemanticDiagnosticKind::CarryValueDropped,
-            origin,
-            format!("{subject} of type `{ty_name}` {action}{when}. {hint}"),
-        );
-        if let Some(source_origin) = source_origin.filter(|&source| source != origin) {
-            diag.push_secondary("value originates here".into(), self.span(source_origin));
-        }
-        if let Some(adt) = ty.adt_def(self.db).map(|adt| adt.adt_ref(self.db))
-            && adt.is_linear(self.db)
-        {
-            diag.push_secondary(
-                "carrying type declared here".into(),
-                SemanticDiagnosticSpan::Declaration(adt.scope()),
-            );
-        }
-        Err(diag)
-    }
-
-    fn owned_source(&self, key: Option<MoveKey>) -> (Option<String>, Option<SemOrigin<'db>>) {
-        let (binding, origin) = match key {
-            Some(MoveKey::Value(value)) => {
-                let value = &self.body.values[value.index()];
-                (value.source, value.origin)
-            }
-            Some(MoveKey::Root(root)) => {
-                let root = &self.body.roots[root as usize];
-                let source = match root.kind {
-                    NRootKind::LocalSlot { binding } => binding,
-                    _ => None,
-                };
-                (source, root.origin)
-            }
-            _ => return (None, None),
-        };
-        let body = self.body.template_owner.body(self.db);
-        let name = match (binding, body) {
-            (Some(LocalBinding::Local { pat, .. }), Some(body)) => match pat.data(self.db, body) {
-                Partial::Present(crate::hir_def::Pat::Path(Partial::Present(path), ..)) => path
-                    .ident(self.db)
-                    .to_opt()
-                    .map(|ident| format!("`{}`", ident.data(self.db))),
-                _ => None,
-            },
-            _ => None,
-        };
-        (name, (origin != SemOrigin::Synthetic).then_some(origin))
+        (subject, source)
     }
 
     fn disposal(&self, ty: TyId<'db>) -> Disposal {
@@ -2843,7 +2890,17 @@ impl<'a, 'db> Analysis<'a, 'db> {
             .iter()
             .chain(&state.ended_shells)
             .any(|(root, part)| *root == key && part.len() > path.len() && part.starts_with(path));
-        if (is_carry && !state.ended_shells.contains(&entry)) || (!is_carry && !has_detail) {
+        // An intact environment has no user-written name. After a definite
+        // denial, identify a remaining capture just as for a partial move.
+        // Keep the original diagnostic if no field explains the denial.
+        let describe_capture = !has_detail
+            && status == Disposal::Denied
+            && path.is_empty()
+            && matches!(self.body.template_owner, BodyOwner::Closure { .. })
+            && self.is_first_input(key);
+        if (is_carry && !state.ended_shells.contains(&entry))
+            || (!is_carry && !has_detail && !describe_capture)
+        {
             return Some((path.clone(), ty, conditional, status));
         }
         let components = drop_components(self.db, self.instance, ty);
@@ -2859,7 +2916,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
                 return Some((field, found, conditional || branch, reason));
             }
         }
-        None
+        describe_capture.then(|| (path.clone(), ty, conditional, status))
     }
 
     /// Records the parts the drop `statement` destroys. Compile-time code

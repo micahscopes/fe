@@ -398,6 +398,8 @@ pub enum NRootKind<'db> {
     LocalSlot {
         binding: Option<LocalBinding<'db>>,
     },
+    /// The same entry index as `NValueDefinition::EntryParam` for an input
+    /// that needs an addressable slot.
     ParamPlace {
         param: u32,
     },

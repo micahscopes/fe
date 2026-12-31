@@ -605,9 +605,18 @@ impl TyLowerDiag<'_> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
-pub struct CallConstraintDiagInfo<'db> {
-    pub callable_def: CallableDef<'db>,
-    pub bound_span: DynLazySpan<'db>,
+pub enum ConstraintDiagInfo<'db> {
+    Call {
+        callable_def: CallableDef<'db>,
+        bound_span: DynLazySpan<'db>,
+    },
+    AssociatedType {
+        bound_span: DynLazySpan<'db>,
+    },
+    Default {
+        binder: DynLazySpan<'db>,
+        policy: crate::hir_def::TopLevelMod<'db>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
@@ -1426,7 +1435,7 @@ pub enum BodyDiag<'db> {
     AmbiguousTraitInst {
         primary: DynLazySpan<'db>,
         cands: ThinVec<TraitInstId<'db>>,
-        required_by: Option<CallConstraintDiagInfo<'db>>,
+        required_by: Option<ConstraintDiagInfo<'db>>,
     },
 
     InvisibleAmbiguousTrait {
@@ -1967,7 +1976,7 @@ pub enum TraitConstraintDiag<'db> {
         span: DynLazySpan<'db>,
         primary_goal: TraitInstId<'db>,
         unsat_subgoal: Option<TraitInstId<'db>>,
-        required_by: Option<CallConstraintDiagInfo<'db>>,
+        required_by: Option<ConstraintDiagInfo<'db>>,
     },
 
     InfiniteBoundRecursion(DynLazySpan<'db>, String),

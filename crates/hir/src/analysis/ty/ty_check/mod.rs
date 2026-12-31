@@ -91,7 +91,7 @@ use super::{
     assoc_const::{AssocConstUse, InherentConstUse},
     canonical::Canonical,
     diagnostics::{
-        BodyDiag, CallConstraintDiagInfo, FuncBodyDiag, MarkerPosition, RevealedBy,
+        BodyDiag, ConstraintDiagInfo, FuncBodyDiag, MarkerPosition, RevealedBy,
         StaticAssertComparisonValues, TraitConstraintDiag, TyDiagCollection, TyLowerDiag,
     },
     effects::{EffectKeyKind, ResolvedEffectKey, resolve_effect_key, rows::RowPath},
@@ -2859,34 +2859,30 @@ impl<'db> TyChecker<'db> {
         &self,
         callable_def: CallableDef<'db>,
         constraint_idx: usize,
-    ) -> Option<CallConstraintDiagInfo<'db>> {
-        Some(CallConstraintDiagInfo {
-            callable_def,
-            bound_span: self.call_constraint_bound_span(callable_def, constraint_idx)?,
-        })
-    }
-
-    fn call_constraint_bound_span(
-        &self,
-        callable_def: CallableDef<'db>,
-        constraint_idx: usize,
-    ) -> Option<DynLazySpan<'db>> {
+    ) -> Option<ConstraintDiagInfo<'db>> {
         let pairs = collect_func_decl_constraint_pairs(self.db, callable_def);
-        let (_, source) = pairs.get(constraint_idx)?;
-        Some(self.call_constraint_owner_bound_span(*source))
-    }
-
-    fn call_constraint_owner_bound_span(&self, bound: PredicateSource<'db>) -> DynLazySpan<'db> {
-        match bound {
-            PredicateSource::Default { owner, ast_idx, .. } => match ast_idx {
-                Some(idx) => owner
-                    .params_span()
-                    .param(idx)
-                    .into_type_param()
-                    .name()
-                    .into(),
-                None => owner.params_span().into(),
-            },
+        let &(_, source) = pairs.get(constraint_idx)?;
+        let bound_span = match source {
+            PredicateSource::Default {
+                owner,
+                ast_idx,
+                origin,
+            } => {
+                let binder = match (ast_idx, owner) {
+                    (Some(idx), _) => owner
+                        .params_span()
+                        .param(idx)
+                        .into_type_param()
+                        .name()
+                        .into(),
+                    (None, GenericParamOwner::Trait(trait_)) => trait_.span().name().into(),
+                    (None, _) => owner.params_span().into(),
+                };
+                return Some(ConstraintDiagInfo::Default {
+                    binder,
+                    policy: origin.file,
+                });
+            }
             PredicateSource::GenericParam {
                 owner,
                 ast_idx,
@@ -2953,7 +2949,11 @@ impl<'db> TyChecker<'db> {
                     .trait_bound()
                     .into(),
             },
-        }
+        };
+        Some(ConstraintDiagInfo::Call {
+            callable_def,
+            bound_span,
+        })
     }
 
     fn process_trait_obligation(

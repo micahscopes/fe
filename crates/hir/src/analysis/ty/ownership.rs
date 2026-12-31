@@ -56,13 +56,12 @@ fn core_view<'db>(db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> Option<Ing
     authorized_builtin_ingot_view_in_scope(db, scope, BuiltinLibrary::Core)
 }
 
-/// Track the declaring file and marker span alongside the predicate. Spans
-/// remain separate from the identity of the obligation used by the solver.
+/// Keep the defining file alongside the predicate. A diagnostic resolves
+/// the header's current location there, even after a whitespace-only edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub(crate) struct DefaultBound<'db> {
     pub(crate) file: TopLevelMod<'db>,
     pub(crate) marker: Trait<'db>,
-    pub(crate) range: parser::TextRange,
 }
 
 #[salsa::tracked(returns(copy))]
@@ -111,9 +110,9 @@ fn declared_default<'db>(
     ingot: IngotView<'db>,
 ) -> Option<DefaultBound<'db>> {
     let (file, header) = selected_header(db, ingot)?;
+    header.marker?;
     Some(DefaultBound {
         file,
-        range: header.marker?,
         marker: marker(db, ingot.root_mod_at(db).scope())?,
     })
 }

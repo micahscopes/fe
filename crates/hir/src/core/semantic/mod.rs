@@ -5931,13 +5931,7 @@ impl<'db> TraitAssocTypeView<'db> {
         db: &'db dyn HirAnalysisDb,
         subject: TyId<'db>,
     ) -> impl Iterator<Item = TraitInstId<'db>> + 'db {
-        let owner_self = self.owner.self_param(db);
-        AssocTypeBounds {
-            base: self,
-            subject,
-            owner_self,
-        }
-        .bounds(db)
+        self.bounds_on_subject_with_owner(db, subject, self.owner.self_param(db))
     }
 
     /// Semantic trait bounds for an explicit subject with an explicit owner
@@ -5948,12 +5942,9 @@ impl<'db> TraitAssocTypeView<'db> {
         subject: TyId<'db>,
         owner_self: TyId<'db>,
     ) -> impl Iterator<Item = TraitInstId<'db>> + 'db {
-        AssocTypeBounds {
-            base: self,
-            subject,
-            owner_self,
-        }
-        .bounds(db)
+        self.bound_pairs(db, subject, owner_self)
+            .into_iter()
+            .map(|(inst, _)| inst)
     }
 }
 
@@ -6019,32 +6010,46 @@ impl<'db> AssocTypeBoundView<'db> {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct AssocTypeBounds<'db> {
-    base: TraitAssocTypeView<'db>,
-    subject: TyId<'db>,
-    owner_self: TyId<'db>,
+pub(crate) enum AssocBoundSource<'db> {
+    Written(TraitAssocTypeView<'db>, usize),
+    Default(
+        TraitAssocTypeView<'db>,
+        crate::analysis::ty::ownership::DefaultBound<'db>,
+    ),
 }
 
-impl<'db> AssocTypeBounds<'db> {
-    fn bounds(self, db: &'db dyn HirAnalysisDb) -> impl Iterator<Item = TraitInstId<'db>> + 'db {
-        let owner_trait = self.base.owner;
+impl<'db> TraitAssocTypeView<'db> {
+    /// A written bound takes precedence over an identical default. Preserve
+    /// its position in the declaration, before substitution or deduplication.
+    pub(crate) fn bound_pairs(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        subject: TyId<'db>,
+        owner_self: TyId<'db>,
+    ) -> IndexMap<TraitInstId<'db>, AssocBoundSource<'db>> {
+        let owner_trait = self.owner;
         let scope = owner_trait.scope();
         let assumptions = constraints_for(db, owner_trait.into());
-        let written = self.base.bounds(db).filter_map(move |b| {
-            b.to_trait_inst(db, self.subject, self.owner_self, scope, assumptions)
-        });
+        let mut out = IndexMap::new();
+        for b in self.bounds(db) {
+            if let Some(inst) = b.to_trait_inst(db, subject, owner_self, scope, assumptions) {
+                out.entry(inst)
+                    .or_insert(AssocBoundSource::Written(self, b.index()));
+            }
+        }
         // Eligibility belongs to the associated declaration, even when the
         // subject has already been replaced by a concrete implementation.
-        let bounds = self.base.bounds_raw(db);
+        let bounds = self.bounds_raw(db);
         let kind = crate::analysis::ty::ty_lower::lower_kind_in_bounds(bounds)
             .unwrap_or(crate::analysis::ty::ty_def::Kind::Star);
-        let implicit =
+        if let Some(origin) =
             crate::analysis::ty::ownership::default_for(db, owner_trait.into(), kind, bounds)
-                .map(|origin| TraitInstId::new_simple(db, origin.marker, vec![self.subject]));
-        let mut seen = rustc_hash::FxHashSet::default();
-        written
-            .chain(implicit)
-            .filter(move |inst| seen.insert(*inst))
+        {
+            let inst = TraitInstId::new_simple(db, origin.marker, vec![subject]);
+            out.entry(inst)
+                .or_insert(AssocBoundSource::Default(self, origin));
+        }
+        out
     }
 }
 
@@ -6089,6 +6094,14 @@ impl<'db> ImplementorAssocTypeView<'db> {
     ) -> impl Iterator<Item = TraitInstId<'db>> + 'db {
         self.assoc
             .bounds_on_subject_with_owner(db, self.impl_ty, self.implementor.self_ty(db))
+    }
+
+    pub(crate) fn bound_pairs(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> IndexMap<TraitInstId<'db>, AssocBoundSource<'db>> {
+        self.assoc
+            .bound_pairs(db, self.impl_ty, self.implementor.self_ty(db))
     }
 
     pub fn impl_ty(self) -> TyId<'db> {

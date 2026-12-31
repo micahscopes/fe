@@ -15,8 +15,8 @@ use crate::analysis::name_resolution;
 use crate::analysis::ty;
 use crate::analysis::ty::const_ty::ConstBodyLowering;
 use crate::analysis::ty::diagnostics::{
-    ExportIssue, KindParamIssue, TraitConstraintDiag, TraitLowerDiag, TyDiagCollection,
-    TyLowerDiag, VariadicIssue,
+    ConstraintDiagInfo, ExportIssue, KindParamIssue, TraitConstraintDiag, TraitLowerDiag,
+    TyDiagCollection, TyLowerDiag, VariadicIssue,
 };
 use crate::analysis::ty::effects::EffectKeyKind;
 use crate::analysis::ty::generic_defaults::{default_dependencies, type_default_diags};
@@ -47,11 +47,26 @@ use crate::analysis::ty::adt_def::AdtRef;
 use crate::analysis::ty::binder::Binder;
 use crate::analysis::ty::trait_def::{ImplementorId, TraitInstId, impls_for_trait_def};
 use crate::semantic::{
-    EffectRequirementKey, FieldView, FuncParamView, ImplAssocTypeView, InherentImplAdmissibility,
-    VariantView, WherePredicateBoundView, WherePredicateView, assoc_ty_value_diags,
-    constraints_for, has_access_in_every_impl, header_constraints_for, param_env, returned_shapes,
-    shape_contract_diag, signature_mentions_maybe_mut, trait_returns_shape, trait_self_predicate,
+    AssocBoundSource, EffectRequirementKey, FieldView, FuncParamView, ImplAssocTypeView,
+    InherentImplAdmissibility, VariantView, WherePredicateBoundView, WherePredicateView,
+    assoc_ty_value_diags, constraints_for, has_access_in_every_impl, header_constraints_for,
+    param_env, returned_shapes, shape_contract_diag, signature_mentions_maybe_mut,
+    trait_returns_shape, trait_self_predicate,
 };
+
+impl<'db> From<AssocBoundSource<'db>> for ConstraintDiagInfo<'db> {
+    fn from(source: AssocBoundSource<'db>) -> Self {
+        match source {
+            AssocBoundSource::Written(assoc, idx) => Self::AssociatedType {
+                bound_span: assoc.span().bounds().bound(idx).trait_bound().into(),
+            },
+            AssocBoundSource::Default(assoc, origin) => Self::Default {
+                binder: assoc.span().name().into(),
+                policy: origin.file,
+            },
+        }
+    }
+}
 
 /// Unified "pull" diagnostics surface for HIR items and views.
 pub trait Diagnosable<'db> {
@@ -872,16 +887,16 @@ impl<'db> Trait<'db> {
                 diags.push(diag);
                 continue;
             }
-            for trait_inst in assoc.bounds_on_subject(db, default_ty) {
+            for (trait_inst, source) in assoc.bound_pairs(db, default_ty, self.self_param(db)) {
                 match ty::trait_resolution::is_goal_satisfiable(db, solve_cx, trait_inst) {
                     ty::trait_resolution::GoalSatisfiability::Satisfied(_) => {}
                     ty::trait_resolution::GoalSatisfiability::UnSat(_) => {
                         diags.push(
                             TraitConstraintDiag::TraitBoundNotSat {
-                                span: self.span().into(),
+                                span: assoc.span().ty().into(),
                                 primary_goal: trait_inst,
                                 unsat_subgoal: None,
-                                required_by: None,
+                                required_by: Some(source.into()),
                             }
                             .into(),
                         );
@@ -2141,7 +2156,7 @@ impl<'db> ImplTrait<'db> {
                 continue;
             }
 
-            for bound_inst in assoc.bounds(db) {
+            for (bound_inst, source) in assoc.bound_pairs(db) {
                 let bound_inst = Binder::bind(implementor.trait_def(db).into(), bound_inst)
                     .instantiate(db, trait_args);
                 use ty::trait_resolution::{GoalSatisfiability, TraitSolveCx, is_goal_satisfiable};
@@ -2159,7 +2174,7 @@ impl<'db> ImplTrait<'db> {
                             span: assoc_ty_span,
                             primary_goal: bound_inst,
                             unsat_subgoal: None,
-                            required_by: None,
+                            required_by: Some(source.into()),
                         }
                         .into(),
                     );

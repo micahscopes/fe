@@ -13,10 +13,10 @@ use crate::analysis::{
         AddressSpace,
         closure::func_item_callable_inst,
         diagnostics::{
-            BodyDiag, CallConstraintDiagInfo, ContractFieldLayoutIssue, DefConflictError,
-            ExportIssue, FuncBodyDiag, ImplDiag, KindParamIssue, MarkerPosition, MustUseSubject,
-            MutabilityFix, ReadOnlyProvider, RevealedBy, TraitConstraintDiag, TraitLowerDiag,
-            TyDiagCollection, TyLowerDiag, VariadicIssue,
+            BodyDiag, ConstraintDiagInfo, ContractFieldLayoutIssue, DefConflictError, ExportIssue,
+            FuncBodyDiag, ImplDiag, KindParamIssue, MarkerPosition, MustUseSubject, MutabilityFix,
+            ReadOnlyProvider, RevealedBy, TraitConstraintDiag, TraitLowerDiag, TyDiagCollection,
+            TyLowerDiag, VariadicIssue,
         },
         trait_def::TraitInstId,
         ty_check::{EffectParamOwner, EvaluationStop, RecordLike, RequirementFailure},
@@ -510,15 +510,47 @@ fn format_method_param_ty<'db>(
     format!("{mode}{ty}")
 }
 
-fn format_call_constraint_source<'db>(
-    db: &'db dyn SpannedHirAnalysisDb,
-    required_by: &CallConstraintDiagInfo<'db>,
-) -> String {
-    let callable_name = required_by
-        .callable_def
-        .name(db)
-        .map_or_else(|| "callable".to_string(), |name| name.data(db).to_string());
-    format!("required by this bound on `{callable_name}`")
+impl<'db> ConstraintDiagInfo<'db> {
+    fn label_source(&self, db: &'db dyn SpannedHirAnalysisDb, labels: &mut Vec<SubDiagnostic>) {
+        let mut add =
+            |message, span| labels.push(SubDiagnostic::new(LabelStyle::Secondary, message, span));
+        match self {
+            Self::Call {
+                callable_def,
+                bound_span,
+            } => {
+                let name = callable_def
+                    .name(db)
+                    .map_or_else(|| "callable".to_string(), |name| name.data(db).to_string());
+                add(
+                    format!("required by this bound on `{name}`"),
+                    bound_span.resolve(db),
+                );
+            }
+            Self::AssociatedType { bound_span } => {
+                add(
+                    "required by this associated type bound".into(),
+                    bound_span.resolve(db),
+                );
+            }
+            Self::Default { binder, policy } => {
+                add(
+                    "this declaration inherits the default bound".into(),
+                    binder.resolve(db),
+                );
+                // Resolve the current range in the selected file. An edit can
+                // move the header without changing the effective predicate.
+                if let Some(range) =
+                    crate::lower::default_bounds_header(db, *policy).and_then(|h| h.marker)
+                {
+                    add(
+                        "default bound declared here".into(),
+                        Some(Span::new(policy.file(db), range, SpanKind::Original)),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// All diagnostics stored in salsa-db should implement
@@ -6020,11 +6052,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }];
 
                 if let Some(required_by) = required_by {
-                    sub_diagnostics.push(SubDiagnostic {
-                        style: LabelStyle::Secondary,
-                        message: format_call_constraint_source(db, required_by),
-                        span: required_by.bound_span.resolve(db),
-                    });
+                    required_by.label_source(db, &mut sub_diagnostics);
                 }
 
                 let mut sorted: Vec<_> = cands.iter().copied().collect();
@@ -7054,11 +7082,7 @@ impl DiagnosticVoucher for TraitConstraintDiag<'_> {
                 }
 
                 if let Some(required_by) = required_by {
-                    sub_diagnostics.push(SubDiagnostic {
-                        style: LabelStyle::Secondary,
-                        message: format_call_constraint_source(db, required_by),
-                        span: required_by.bound_span.resolve(db),
-                    });
+                    required_by.label_source(db, &mut sub_diagnostics);
                 }
 
                 // A function item's type names it alone; give its shape.

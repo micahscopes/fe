@@ -136,6 +136,56 @@ fn trait_self_and_output_keep_their_defining_contracts() {
 }
 
 #[test]
+fn bound_errors_name_the_declaration_and_the_selected_header() {
+    fn sites(db: &HirAnalysisTestDb, file: File) -> Vec<String> {
+        let (module, _) = db.top_mod(file);
+        let diagnostics = initialize_analysis_pass().run_on_module(db, module);
+        let [diag] = diagnostics.as_slice() else {
+            panic!("{}", format_diagnostics(db, &diagnostics));
+        };
+        let diag = diag.to_complete(db);
+        assert_eq!(diag.message, "trait bound is not satisfied");
+        diag.sub_diagnostics
+            .iter()
+            .map(|label| {
+                let span = label.span.as_ref().expect("each bound label has a source");
+                span.file.text(db)[std::ops::Range::<usize>::from(span.range)].to_owned()
+            })
+            .collect()
+    }
+
+    let mut db = HirAnalysisTestDb::default();
+    let source = format!(
+        "{TICKET}\ntrait Source {{ type Out }}\nstruct X {{}}\nimpl Source for X {{ type Out = Ticket }}"
+    );
+    let output = db.new_stand_alone("output.fe".into(), &source);
+    // Even when the outcome stays the same, the label follows the moved header.
+    for prefix in ["", "// moved\n", ""] {
+        set_policy(&mut db, &format!("{prefix}{LIBRARY}"));
+        assert_eq!(
+            sites(&db, output),
+            ["Ticket", "Out", "ingot::marker::Droppable"]
+        );
+    }
+    // An identical written bound takes precedence over the default.
+    let written = db.new_stand_alone(
+        "written.fe".into(),
+        &format!("{CLIENT}\n{}", source.replace("Out }", "Out: Droppable }")),
+    );
+    assert_eq!(sites(&db, written), ["Ticket", "Droppable"]);
+    let default = db.new_stand_alone(
+        "default.fe".into(),
+        &format!("{CLIENT}\n{TICKET}\ntrait Source {{ type Out = Ticket }}"),
+    );
+    assert_eq!(
+        sites(&db, default),
+        ["Ticket", "Out", "core::marker::Droppable"]
+    );
+    let call = db.new_stand_alone("call.fe".into(), &format!("{CLIENT}\n{TICKET}{RELAY}"));
+    assert_eq!(sites(&db, call), ["relay", "T", "core::marker::Droppable"]);
+}
+
+#[test]
 fn invalid_relaxations_must_not_change_a_contract() {
     for case in [
         "fn bad<T: ?Copy>() {}",
