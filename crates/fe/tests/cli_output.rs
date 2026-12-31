@@ -1014,6 +1014,37 @@ fn test_cli_build_manual_roots_emit_their_own_interface() {
 }
 
 #[test]
+fn test_cli_rejects_an_invalid_interface_before_writing_metadata() {
+    let source = include_str!("fixtures/cli_output/emit_abi/manual/src/lib.fe").replace(
+        "height: Method<Read::Height, View>",
+        "height: Method<Read::Height, View>, again: Method<Read::Height, View>",
+    );
+    let tmp = tempdir().unwrap();
+    let input = tmp.path().join("reader.fe");
+    fs::write(&input, source).unwrap();
+    for emit in ["bytecode,abi,metadata", "metadata", "bytecode"] {
+        let out = tmp.path().join(emit);
+        let (output, status) = run_fe_main(&[
+            "build",
+            "--emit",
+            emit,
+            "--out-dir",
+            out.to_str().unwrap(),
+            input.to_str().unwrap(),
+        ]);
+        assert_ne!(status, 0, "{emit}: {output}");
+        assert_eq!(
+            output.matches("duplicate published selector").count(),
+            1,
+            "{emit}: {output}"
+        );
+        for name in ["Chain.bin", "Chain.abi.json", "Chain.metadata.json"] {
+            assert!(!out.join(name).exists(), "{emit} wrote {name}");
+        }
+    }
+}
+
+#[test]
 fn test_cli_build_emit_abi_writes_json_artifact() {
     let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/cli_output/emit_abi/abi_contract.fe");

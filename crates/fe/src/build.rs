@@ -1522,6 +1522,11 @@ fn build_ingot(
         Ok(names) => names,
         Err(summary) => return summary,
     };
+    let interfaces = match checked_interfaces(db, ingot, &names_to_build, emit.abi || emit.metadata)
+    {
+        Ok(interfaces) => interfaces,
+        Err(summary) => return summary,
+    };
     // `--contract` may give a source name; codegen selects by artifact name.
     let contract = contract.and_then(|_| names_to_build.first().map(String::as_str));
     if let Err(err) = ensure_output_dirs(emit, out_dir, ir_out_dir) {
@@ -1594,25 +1599,12 @@ fn build_ingot(
     }
 
     if emit.abi {
-        had_errors |= write_abi_artifacts(
-            db,
-            ingot,
-            &names_to_build,
-            out_dir,
-            report_dir,
-            workspace_abis,
-        );
+        had_errors |= write_abi_artifacts(&interfaces, out_dir, report_dir, workspace_abis);
     }
 
     if emit.metadata {
-        had_errors |= write_metadata_artifacts(
-            db,
-            ingot,
-            &names_to_build,
-            optimization,
-            out_dir,
-            report_dir,
-        );
+        had_errors |=
+            write_metadata_artifacts(db, ingot, &interfaces, optimization, out_dir, report_dir);
     }
 
     BuildSummary { had_errors }
@@ -1713,14 +1705,20 @@ fn build_top_mod(
         return BuildSummary { had_errors: true };
     }
 
+    let ingot = top_mod.ingot(db);
     let names_to_build = match resolve_names_to_build(
         db,
-        top_mod.ingot(db),
+        ingot,
         contract_names,
         contract,
         missing_contract_is_error,
     ) {
         Ok(names) => names,
+        Err(summary) => return summary,
+    };
+    let interfaces = match checked_interfaces(db, ingot, &names_to_build, emit.abi || emit.metadata)
+    {
+        Ok(interfaces) => interfaces,
         Err(summary) => return summary,
     };
     // `--contract` may give a source name; codegen selects by artifact name.
@@ -1784,26 +1782,12 @@ fn build_top_mod(
     }
 
     if emit.abi {
-        had_errors |= write_abi_artifacts(
-            db,
-            top_mod.ingot(db),
-            &names_to_build,
-            out_dir,
-            report_dir,
-            None,
-        );
+        had_errors |= write_abi_artifacts(&interfaces, out_dir, report_dir, None);
     }
 
     if emit.metadata {
-        let ingot = top_mod.ingot(db);
-        had_errors |= write_metadata_artifacts(
-            db,
-            ingot,
-            &names_to_build,
-            optimization,
-            out_dir,
-            report_dir,
-        );
+        had_errors |=
+            write_metadata_artifacts(db, ingot, &interfaces, optimization, out_dir, report_dir);
     }
 
     BuildSummary { had_errors }
@@ -2041,7 +2025,8 @@ fn collect_ingot_abi_artifact_names(
 ) -> Result<Vec<String>, String> {
     let mut names = BTreeSet::new();
     for declared in mir::ingot_contracts(db, ingot) {
-        if crate::abi::generate_object_abi(db, declared)?.is_some_and(|abi| abi.entry_count > 0) {
+        if crate::abi::generate_object_abi(db, declared)?.is_some_and(|abi| !abi.entries.is_empty())
+        {
             names.insert(declared.name.clone());
         }
     }
@@ -2141,39 +2126,55 @@ fn ensure_output_dirs(
     Ok(())
 }
 
-fn write_abi_artifacts(
-    db: &DriverDataBase,
-    ingot: hir::Ingot<'_>,
+struct ContractInterface<'db> {
+    declared: &'db mir::IngotContract<'db>,
+    abi: crate::abi::AbiResult,
+}
+
+/// Validate explicit interfaces even for a bytecode-only build. A failed
+/// declaration must never be published as an object with an empty interface.
+fn checked_interfaces<'db>(
+    db: &'db DriverDataBase,
+    ingot: hir::Ingot<'db>,
     names_to_build: &[String],
+    include_contract_abis: bool,
+) -> Result<Vec<ContractInterface<'db>>, BuildSummary> {
+    let contracts = mir::ingot_contracts(db, ingot);
+    let mut interfaces = Vec::new();
+    for name in names_to_build {
+        let Some(declared) = contracts.iter().find(|candidate| candidate.name == *name) else {
+            // A module's main function can also be a root object.
+            continue;
+        };
+        if !include_contract_abis && declared.contract().is_some() {
+            continue;
+        }
+        let abi = crate::abi::generate_object_abi(db, declared)
+            .map_err(|err| {
+                eprintln!("Error: Failed to generate ABI for {name}: {err}");
+                BuildSummary { had_errors: true }
+            })?
+            .unwrap_or_default();
+        for warning in &abi.warnings {
+            eprintln!("Warning: {warning}");
+        }
+        interfaces.push(ContractInterface { declared, abi });
+    }
+    Ok(interfaces)
+}
+
+fn write_abi_artifacts(
+    interfaces: &[ContractInterface<'_>],
     out_dir: &Utf8Path,
     report_dir: Option<&Utf8Path>,
     workspace_abis: Option<&BTreeSet<String>>,
 ) -> bool {
     let mut had_errors = false;
-    let contracts = mir::ingot_contracts(db, ingot);
-    for name in names_to_build {
-        let Some(declared) = contracts.iter().find(|candidate| candidate.name == *name) else {
-            continue;
-        };
-        let json = match crate::abi::generate_object_abi(db, declared) {
-            Ok(Some(result)) => {
-                for warning in &result.warnings {
-                    eprintln!("Warning: {warning}");
-                }
-                (result.entry_count > 0).then_some(result.json)
-            }
-            Ok(None) => None,
-            Err(err) => {
-                eprintln!("Error: Failed to generate ABI for {name}: {err}");
-                had_errors = true;
-                continue;
-            }
-        };
-
-        let base = sanitize_filename(name);
+    for ContractInterface { declared, abi } in interfaces {
+        let base = sanitize_filename(&declared.name);
         let abi_path = out_dir.join(format!("{base}.abi.json"));
         let report_path = report_dir.map(|dir| dir.join(format!("{base}.abi.json")));
-        let Some(json) = json else {
+        if abi.entries.is_empty() {
             // Another member may publish this name in the shared directory.
             // Each member has its own report directory.
             if !workspace_abis.is_some_and(|keys| keys.contains(&base.to_ascii_lowercase()))
@@ -2189,6 +2190,17 @@ fn write_abi_artifacts(
                 had_errors = true;
             }
             continue;
+        }
+        let json = match abi.json() {
+            Ok(json) => json,
+            Err(err) => {
+                eprintln!(
+                    "Error: Failed to serialize ABI for {}: {err}",
+                    declared.name
+                );
+                had_errors = true;
+                continue;
+            }
         };
         if let Err(err) = fs::write(abi_path.as_std_path(), &json) {
             eprintln!("Error: Failed to write ABI: {err}");
@@ -2406,7 +2418,7 @@ fn ingot_dependencies_json(
 fn write_metadata_artifacts(
     db: &DriverDataBase,
     ingot: hir::Ingot<'_>,
-    names_to_build: &[String],
+    interfaces: &[ContractInterface<'_>],
     optimization: Optimization,
     out_dir: &Utf8Path,
     report_dir: Option<&Utf8Path>,
@@ -2430,18 +2442,6 @@ fn write_metadata_artifacts(
         }
         let ns = namespaces.get(dep.base(db)).cloned().unwrap_or_default();
         collect_ingot_sources_prefixed(db, dep, Some(&ns), &mut all_sources);
-    }
-
-    // Map each root contract's artifact name to its source path and declaration.
-    let mut name_to_loc: BTreeMap<&str, (&str, &mir::IngotContract<'_>)> = BTreeMap::new();
-    for declared in mir::ingot_contracts(db, ingot) {
-        let Some((path_key, _)) = root_sources
-            .iter()
-            .find(|(_, (top_mod, _))| *top_mod == declared.top_mod)
-        else {
-            continue;
-        };
-        name_to_loc.insert(&declared.name, (path_key, declared));
     }
 
     // `sources` object (shared across this ingot's contracts), with keccak256 + content.
@@ -2510,25 +2510,13 @@ fn write_metadata_artifacts(
     }
     let compiler = serde_json::Value::Object(compiler);
 
-    for name in names_to_build {
-        let Some(&(source_path, declared)) = name_to_loc.get(name.as_str()) else {
+    for ContractInterface { declared, abi } in interfaces {
+        let name = &declared.name;
+        let Some((source_path, _)) = root_sources
+            .iter()
+            .find(|(_, (top_mod, _))| *top_mod == declared.top_mod)
+        else {
             continue;
-        };
-
-        let abi_value = match crate::abi::generate_object_abi(db, declared).transpose() {
-            Some(Ok(result)) => {
-                for warning in &result.warnings {
-                    eprintln!("Warning: {warning}");
-                }
-                serde_json::from_str::<serde_json::Value>(&result.json)
-                    .unwrap_or_else(|_| serde_json::json!([]))
-            }
-            None => serde_json::json!([]),
-            Some(Err(err)) => {
-                eprintln!("Error: Failed to generate ABI for {name}: {err}");
-                had_errors = true;
-                serde_json::json!([])
-            }
         };
 
         // The source file and the contract's path in it, which identify the
@@ -2552,7 +2540,7 @@ fn write_metadata_artifacts(
                 "evmVersion": "osaka",
                 "ingots": ingots_arr.clone(),
             },
-            "output": { "abi": abi_value },
+            "output": { "abi": &abi.entries },
         });
 
         let serialized = match serde_json::to_string_pretty(&value) {
@@ -2950,14 +2938,8 @@ mod tests {
         fs::create_dir_all(report_dir.as_std_path()).expect("create report dir");
 
         let names = vec!["Foo".to_string()];
-        let had_errors = write_abi_artifacts(
-            &db,
-            top_mod.ingot(&db),
-            &names,
-            &out_dir,
-            Some(&report_dir),
-            None,
-        );
+        let interfaces = checked_interfaces(&db, top_mod.ingot(&db), &names, true).unwrap();
+        let had_errors = write_abi_artifacts(&interfaces, &out_dir, Some(&report_dir), None);
         assert!(!had_errors, "unexpected ABI write error");
 
         let out_abi = out_dir.join("Foo.abi.json");
@@ -3000,14 +2982,9 @@ mod tests {
                 .touch(&mut first_db, url.clone(), Some(first_code.to_string()));
         let first_top_mod = first_db.top_mod(first_file);
         let names = vec!["Foo".to_string()];
-        let had_errors = write_abi_artifacts(
-            &first_db,
-            first_top_mod.ingot(&first_db),
-            &names,
-            &out_dir,
-            Some(&report_dir),
-            None,
-        );
+        let interfaces =
+            checked_interfaces(&first_db, first_top_mod.ingot(&first_db), &names, true).unwrap();
+        let had_errors = write_abi_artifacts(&interfaces, &out_dir, Some(&report_dir), None);
         assert!(!had_errors, "unexpected ABI write error");
         assert!(out_dir.join("Foo.abi.json").exists(), "missing output ABI");
         assert!(
@@ -3035,14 +3012,9 @@ pub contract Foo {
                 .workspace()
                 .touch(&mut second_db, url, Some(second_code.to_string()));
         let second_top_mod = second_db.top_mod(second_file);
-        let had_errors = write_abi_artifacts(
-            &second_db,
-            second_top_mod.ingot(&second_db),
-            &names,
-            &out_dir,
-            Some(&report_dir),
-            None,
-        );
+        let interfaces =
+            checked_interfaces(&second_db, second_top_mod.ingot(&second_db), &names, true).unwrap();
+        let had_errors = write_abi_artifacts(&interfaces, &out_dir, Some(&report_dir), None);
         assert!(!had_errors, "unexpected ABI cleanup error");
         assert!(
             !out_dir.join("Foo.abi.json").exists(),

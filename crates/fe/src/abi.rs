@@ -84,10 +84,17 @@ impl NamedAbiParamDesc {
     }
 }
 
+#[derive(Default)]
 pub struct AbiResult {
-    pub json: String,
-    pub entry_count: usize,
+    pub entries: Vec<AbiEntry>,
     pub warnings: Vec<String>,
+}
+
+impl AbiResult {
+    pub fn json(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(&self.entries)
+            .map_err(|err| format!("JSON serialization error: {err}"))
+    }
 }
 
 enum RecvArmAbiEmission {
@@ -297,14 +304,7 @@ fn finish_abi(
         entries.push(entry);
     }
 
-    let entry_count = entries.len();
-    let json = serde_json::to_string_pretty(&entries)
-        .map_err(|e| format!("JSON serialization error: {e}"))?;
-    Ok(AbiResult {
-        json,
-        entry_count,
-        warnings,
-    })
+    Ok(AbiResult { entries, warnings })
 }
 
 fn recv_arm_to_abi_entry(
@@ -925,7 +925,11 @@ mod tests {
     }
 
     fn generate_test_abi(code: &str, contract_name: &str) -> Result<String, String> {
-        generate_test_abi_result(code, contract_name).map(|r| r.json)
+        generate_test_abi_result(code, contract_name).and_then(|abi| abi.json())
+    }
+
+    fn rendered_entries(abi: &AbiResult) -> Vec<Value> {
+        serde_json::from_str(&abi.json().unwrap()).expect("parse ABI JSON")
     }
 
     fn abi_entries(code: &str, contract_name: &str) -> Vec<Value> {
@@ -949,7 +953,9 @@ mod tests {
                 .iter()
                 .find(|item| item.name == "Chain")
                 .unwrap();
-            Ok(generate_object_abi(&db, chain)?.map(|abi| abi.json))
+            generate_object_abi(&db, chain)?
+                .map(|abi| abi.json())
+                .transpose()
         };
         let initial = render(READER.into()).unwrap().unwrap();
         let entries: Vec<Value> = serde_json::from_str(&initial).unwrap();
@@ -1122,7 +1128,7 @@ fn other() { revert_error(Unused {}) }
             .find(|item| item.name == "EventsOnly")
             .unwrap();
         let abi = generate_object_abi(&db, contract).unwrap().unwrap();
-        let entries: Vec<Value> = serde_json::from_str(&abi.json).unwrap();
+        let entries = rendered_entries(&abi);
         assert_eq!(entries.len(), 4, "{entries:?}");
         assert_eq!(
             entries[1],
@@ -1153,7 +1159,7 @@ pub contract Foo {
 "#;
 
         let result = generate_test_abi_result(code, "Foo").expect("ABI generation should succeed");
-        let entries: Vec<Value> = serde_json::from_str(&result.json).expect("parse abi json");
+        let entries = rendered_entries(&result);
         assert!(
             entries.iter().all(|e| e["type"] != "function"),
             "hex-selector arm should be skipped"
@@ -1407,7 +1413,7 @@ pub contract Foo {
 
         let result = generate_test_abi_result(&code.replace("$helper", helper), "Foo").unwrap();
         assert!(result.warnings.is_empty(), "{:?}", result.warnings);
-        let entries: Vec<Value> = serde_json::from_str(&result.json).unwrap();
+        let entries = rendered_entries(&result);
         let function = entries
             .iter()
             .find(|entry| entry["type"] == "function")
@@ -1509,7 +1515,7 @@ pub contract GenericRecvContract {
 
         let result = generate_test_abi_result(code, "GenericRecvContract")
             .expect("ABI generation should succeed");
-        let entries: Vec<Value> = serde_json::from_str(&result.json).expect("parse abi json");
+        let entries = rendered_entries(&result);
         assert!(
             entries.iter().all(|entry| entry["type"] != "function"),
             "manual generic MsgVariant impls should be skipped"
@@ -1566,7 +1572,7 @@ pub contract Foo {
 "#;
 
         let result = generate_test_abi_result(code, "Foo").expect("ABI generation should succeed");
-        let entries: Vec<Value> = serde_json::from_str(&result.json).expect("parse abi json");
+        let entries = rendered_entries(&result);
         assert!(
             entries.iter().all(|e| e["type"] != "function"),
             "manual MsgVariant should be skipped"
@@ -1628,7 +1634,7 @@ pub contract Foo {
 "#;
 
         let result = generate_test_abi_result(code, "Foo").expect("ABI generation should succeed");
-        let entries: Vec<Value> = serde_json::from_str(&result.json).expect("parse abi json");
+        let entries = rendered_entries(&result);
         assert!(
             entries.iter().all(|e| e["type"] != "function"),
             "manual MsgVariant module should be skipped"
@@ -2494,7 +2500,7 @@ pub contract Vault {{
                 .expect("Vault contract");
             let abi = generate_contract_abi(&db, contract)
                 .unwrap_or_else(|err| panic!("{label}: ABI generation failed: {err}"));
-            let entries: Vec<Value> = serde_json::from_str(&abi.json).expect("parse abi json");
+            let entries = rendered_entries(&abi);
             assert!(
                 entries
                     .iter()
