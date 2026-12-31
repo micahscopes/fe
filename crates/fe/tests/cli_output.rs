@@ -925,10 +925,15 @@ pub contract Test {
 
 #[test]
 fn test_cli_build_actor_publication_abi() {
-    fn methods(abi: &[Value]) -> Vec<&str> {
+    fn methods(abi: &[Value]) -> Vec<(&str, &str)> {
         abi.iter()
             .filter(|item| item["type"] == "function")
-            .map(|item| item["name"].as_str().unwrap())
+            .map(|item| {
+                (
+                    item["name"].as_str().unwrap(),
+                    item["stateMutability"].as_str().unwrap(),
+                )
+            })
             .collect()
     }
 
@@ -957,21 +962,40 @@ fn test_cli_build_actor_publication_abi() {
     assert_eq!(full, abi("FunctionCounter"));
     assert_eq!(
         methods(&full),
-        ["add", "get", "mix", "forget", "zero", "overflow"]
+        [
+            ("add", "payable"),
+            ("get", "payable"),
+            ("mix", "nonpayable"),
+            ("forget", "view"),
+            ("zero", "view"),
+            ("overflow", "nonpayable"),
+        ]
     );
 
     // Returning a result must not add a state read to an otherwise pure arm.
     let echoes = abi("ProjectedBytes");
     assert_eq!(echoes, abi("DeclaredBytes"));
     assert_eq!(echoes, abi("FunctionBytes"));
-    assert_eq!(methods(&echoes), ["echo", "tagged"]);
-    assert!(echoes.iter().all(|item| item["stateMutability"] == "pure"));
+    assert_eq!(methods(&echoes), [("echo", "pure"), ("tagged", "pure")]);
+    assert_eq!(echoes.len(), 2);
 
     let reads = abi("ReadOnly");
     assert_eq!(reads, abi("FunctionReadOnly"));
-    assert_eq!(methods(&reads), ["get", "zero"]);
-    assert!(reads.iter().all(|item| item["type"] == "constructor"
-        || (item["type"] == "function" && item["stateMutability"] == "view")));
+    assert_eq!(methods(&reads), [("get", "view"), ("zero", "view")]);
+    assert_eq!(reads.len(), 3);
+    assert_eq!(reads[0]["type"], "constructor");
+}
+
+#[test]
+fn test_cli_actor_method_checks_its_grants_without_a_contract_receiver() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/cli_output/emit_abi/reader_access");
+    let (output, status) = run_fe_check(fixture.to_str().unwrap());
+    assert_eq!(status, 1, "{output}");
+    assert!(
+        output.contains("effect `State` must be mutable when calling `direct`"),
+        "{output}"
+    );
 }
 
 #[test]

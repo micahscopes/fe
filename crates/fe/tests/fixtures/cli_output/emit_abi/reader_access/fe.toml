@@ -1,0 +1,7 @@
+[ingot]
+name = "reader_access"
+version = "0.1.0"
+
+[dependencies]
+actor_sol = { path = "../../../../../../../ingots/actor_sol" }
+counter = { path = "../../../../../../../ingots/actor/tests/counter" }

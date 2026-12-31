@@ -1,10 +1,10 @@
 use std::contracts::{Constructor, NonPayable}
 use core::contracts::ContractHost
 use core::functional::FnOnce
-use core::meta::{Code, Expr, Generate, Item, Uses, ident_of}
+use core::meta::{Code, Expr, Generate, Item, ident_of}
 use core::reflect::Reflect
 use counter::{Count, Counter, State}
-use actor_sol::publication::{Mode, expose, project, reject_value, require}
+use actor_sol::publication::{expose, project, read, reject_value, require}
 use std::evm::{Ctx, Evm, RawStorage, storage_at}
 
 // Counter implements six operations. This endpoint deliberately offers only two.
@@ -46,12 +46,16 @@ uses (evm: Evm, F::E)
 impl Generate for PublishReads {
     fn generate() -> Code<Item> uses (Reflect) {
         let wire = ident_of("Read")
-        let read: Code<Uses> = quote uses { state }
-        let restricted: Code<Uses> = quote uses { state, owner, ctx }
+        let state = read("state", quote type { State })
+        let restricted = [
+            state,
+            read("owner", quote type { Owner }),
+            read("ctx", quote type { Ctx }),
+        ]
         let allowed: Code<Expr> = quote { is_owner() }
         let target: Code<Expr> = quote { Counter {} }
-        let get = expose(Count::Get, "Get", "get()", read, Mode::View)
-        let zero = expose(Count::Zero, "Zero", "zero()", restricted, Mode::View)
+        let get = expose(Count::Get, "Get", "get()", [state])
+        let zero = expose(Count::Zero, "Zero", "zero()", restricted)
         let ((methods, arms), (signature, handlers, cases)) = project(
             Reads,
             wire,

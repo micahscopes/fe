@@ -11,17 +11,10 @@ pub enum Mutability {
 }
 impl Copy for Mutability {}
 
-/// Only methods with a selector can be declared pure or view.
-/// A payable reader may accept value without writing state.
-pub(ingot) const fn entry_mutability(
-    _ accepts_value: bool,
-    _ method: bool,
-    _ has_effects: bool,
-    _ writes: bool,
-) -> Mutability {
-    if accepts_value {
-        Mutability::Payable
-    } else if !method || writes {
+/// Select the public label of a method that rejects payment.
+/// Reading any effect precludes pure, and writing one precludes view.
+pub const fn method_mutability(_ has_effects: bool, _ writes: bool) -> Mutability {
+    if writes {
         Mutability::NonPayable
     } else if has_effects {
         Mutability::View
@@ -54,7 +47,14 @@ pub(ingot) const fn declaration_label(
     _ has_effects: bool,
     _ writes: bool,
 ) -> String<10> {
-    match entry_mutability(accepts_value, method, has_effects, writes) {
+    let mode = if accepts_value {
+        Mutability::Payable
+    } else if method {
+        method_mutability(has_effects, writes)
+    } else {
+        Mutability::NonPayable
+    }
+    match mode {
         Mutability::Payable => <Payable as Label<true>>::NAME,
         Mutability::NonPayable => <NonPayable as Label<true>>::NAME,
         Mutability::View => <View as Label<true>>::NAME,
