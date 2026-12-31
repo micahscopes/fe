@@ -1011,6 +1011,24 @@ fn test_cli_build_manual_roots_emit_their_own_interface() {
         ])
     );
     assert_eq!(json("Chain.metadata.json")["output"]["abi"], abi);
+    let rebuilt = tmp.path().join("rebuilt");
+    let (output, status) = run_fe_main(&[
+        "build",
+        "--from-metadata",
+        out.join("Chain.metadata.json").to_str().unwrap(),
+        "--emit",
+        "bytecode,runtime-bytecode,abi",
+        "--out-dir",
+        rebuilt.to_str().unwrap(),
+    ]);
+    assert_eq!(status, 0, "{output}");
+    for name in ["Chain.bin", "Chain.runtime.bin", "Chain.abi.json"] {
+        assert_eq!(
+            fs::read(out.join(name)).unwrap(),
+            fs::read(rebuilt.join(name)).unwrap(),
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -1022,7 +1040,7 @@ fn test_cli_rejects_an_invalid_interface_before_writing_metadata() {
     let tmp = tempdir().unwrap();
     let input = tmp.path().join("reader.fe");
     fs::write(&input, source).unwrap();
-    for emit in ["bytecode,abi,metadata", "metadata", "bytecode"] {
+    for emit in ["bytecode,abi,metadata", "abi", "metadata", "bytecode"] {
         let out = tmp.path().join(emit);
         let (output, status) = run_fe_main(&[
             "build",
